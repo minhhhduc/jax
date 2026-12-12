@@ -1,6 +1,26 @@
 //! Bang-macro forwards for linear-util debug metadata.
 
 #[macro_export]
+macro_rules! linear_util_store {
+    () => {{ $crate::_src::linear_util::Store::new() }};
+}
+
+#[macro_export]
+macro_rules! linear_util_equal_store {
+    () => {{ $crate::_src::linear_util::EqualStore::new() }};
+}
+
+#[macro_export]
+macro_rules! linear_util_empty_store_value {
+    () => {{ $crate::_src::linear_util::empty_store_value() }};
+}
+
+#[macro_export]
+macro_rules! linear_util__empty_store_value {
+    () => {{ $crate::_src::linear_util::_empty_store_value() }};
+}
+
+#[macro_export]
 macro_rules! linear_util_initial_result_paths {
     () => {{ $crate::_src::linear_util::initial_result_paths() }};
 }
@@ -33,8 +53,11 @@ macro_rules! linear_util_clean_keystr_arg_names {
 }
 
 pub use crate::{
+    linear_util__empty_store_value as _empty_store_value,
     linear_util__missing_debug_info as _missing_debug_info,
     linear_util_clean_keystr_arg_names as clean_keystr_arg_names,
-    linear_util_debug_info as debug_info, linear_util_initial_result_paths as initial_result_paths,
-    linear_util_missing_debug_info as missing_debug_info,
+    linear_util_debug_info as debug_info, linear_util_empty_store_value as empty_store_value,
+    linear_util_equal_store as equal_store,
+    linear_util_initial_result_paths as initial_result_paths,
+    linear_util_missing_debug_info as missing_debug_info, linear_util_store as store,
 };
