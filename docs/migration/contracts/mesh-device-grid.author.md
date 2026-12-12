@@ -9,12 +9,15 @@ with `_TRAY_RING_ORDER` and `_TRAY_2x2_RING_ORDER`, to
 unchanged.
 
 `DeviceGrid<D>` is a thin typed wrapper over ndarray views. Its backing values
-are held in `Rc<RefCell<Vec<D>>>`, which keeps reshape and transpose views
-observably aliased even though ndarray `ArcArray` is copy-on-write. The wrapper
-stores only offset, shape, and strides; ndarray validates view construction,
-reshape, and advanced selection. `gather_axis` uses ndarray `select` and always
-creates independent storage, while cloning each identity-bearing `D` handle.
-`set` and `get` are host metadata accessors used to verify the alias contract.
+are identity-bearing `Rc<D>` slots inside `Rc<RefCell<...>>`; this keeps reshape
+and transpose views observably aliased even though ndarray `ArcArray` is
+copy-on-write. Slot references are cloned while the short storage borrow is
+held, then arbitrary `D::Clone` callbacks run only after that guard is dropped.
+The wrapper stores signed offset/shape/stride metadata; ndarray validates
+indexing, reshape, transpose, slicing, and advanced selection. `gather_axis`
+uses ndarray `select`, then allocates fresh slots while retaining each device
+object's `D` identity. `set` and `get` are thin ndarray accessors used to
+verify the alias contract, including negative/nonstandard strides.
 
 `MeshShapeInput` and `DeviceInput` are narrow Rust provider seams. Shape
 dimensions remain `BigInt` through product validation and are narrowed only at
@@ -33,4 +36,5 @@ Focused evidence is in `tests/mesh_device_grid_test.rs` and
 `tests/mesh_ring_test.rs`: ring values and shapes, all handler branches,
 provider call order, arbitrary-precision dimensions, macro single evaluation,
 shared reshape/transpose writes, gather copy isolation, and device handle
-identity.
+identity. Regression fixtures also verify empty-shape `IndexError` ordering,
+no eager view clones, reentrant clone callbacks, and signed-stride aliasing.
