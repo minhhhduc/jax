@@ -67,9 +67,9 @@ workspace Clippy. Commit `94f1982` and both remote checkpoint branches were
 verified on private `minhhhduc/jax`; reference/analysis/build/worktree data is
 excluded from Git.
 
-Current assignments are the PJRT device fix (`fix_pjrt_client`), Primitive
-translation contract (`primitive_contract`), and native/core thread-ownership
-audit (`native_value_thread_contract`); see
+The current handoff includes the technically reviewed native device branch,
+the completed Primitive contract, and the completed native/core ownership
+audit; see
 `dispatch.md` and `git-worktrees.md`. The primary checkout uses
 `work/jax-0.12.1-port` for reviewed integration. No branch implementation is
 counted as integrated or complete before review and root checks. Nested build-cache
@@ -82,9 +82,9 @@ Unix runtime verification, and native locale decoding remain active.
 | State | Owner | Actual work |
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. |
-| In progress | `fix_pjrt_client` | Fix device-array validation and ABI/error test gaps on `work/pjrt-native`; Q-06 remains pending. |
-| In progress | `primitive_contract` | Establish source-defined Primitive callback/trace/registration requirements before implementation. |
-| In progress | `native_value_thread_contract` | Audit CoreIrValue Send/Sync requirements against native client/device ownership without guessing unsafe guarantees. |
+| Pending user decision | Q-06 / native client | Device branch through `cdbf12f` has bounded technical acceptance; undefined callback-factory policy still prevents integration. |
+| Research complete | Primitive contract | Callback/trace/registration handoff is recorded; implementation is not claimed. |
+| Research complete | Native/core ownership audit | Source-backed thread/lifetime boundaries are recorded; no unsupported Send/Sync or array implementation was added. |
 | Bounded review complete | Axis and loader reviewers | Axis ordering/index diagnostics and loader closed-state/ownership fixes accepted; no full-module or backend completion. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; remaining provider/Unix limits stay active. |
 | Bounded graph verified | Root leader | 135 completion IDs verified; full-scope remaining work stays active. |

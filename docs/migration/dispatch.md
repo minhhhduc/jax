@@ -27,14 +27,16 @@ Current production work:
   still need investigation and a user question before choosing their handling.
 - Root explicitly dispatched each current worker into its assigned worktree.
   Earlier completed assignments are historical, not assumed still running.
-- `fix_pjrt_client` fixes the independent device review findings on `c4c768f`
-  in `.worktrees/pjrt-native`: pointer validation, actual ABI probe assertions,
-  and malformed-output/error-order regressions. Q-06 remains pending.
-- `primitive_contract` researches the next real Primitive implementation
-  contract, including callback replacement, trace dependencies, and decorator
-  registration semantics; no placeholder Primitive execution is authorized.
-- `native_value_thread_contract` audits the concrete CoreIrValue Send/Sync
-  and native client/device ownership boundary before Array integration.
+- Native device fixes through `cdbf12f` have independent bounded technical
+  acceptance: array validation, all 82 field-offset probes, zero/null and
+  getter error-order cases, provider status validation, ownership, and cache
+  guard scopes. Q-06 still prevents integration; this is not backend acceptance.
+- The Primitive implementation contract is complete as a research handoff,
+  including callback replacement, trace dependencies, and decorator forms;
+  no placeholder Primitive execution is authorized.
+- The native/core ownership audit is complete as a research handoff. It
+  preserves core bounds and records the concrete evidence needed for native
+  array/client integration rather than adding unsupported unsafe guarantees.
 - Native client fix `10ae143` passed technical re-review, but the missing
   callback-error-factory policy still awaits the user's answer and is not
   accepted for integration.
@@ -74,9 +76,9 @@ and all branch-only work remain active. Receipt:
 | Status | Agent/owner | Scope and where to observe |
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. Observe the [master plan](../superpowers/plans/2026-12-10-full-jax-port.md), [queue](work-queue.md), and [canonical decorator/macro map](decorator-macro-map.md). |
-| In progress | `fix_pjrt_client` | `work/pjrt-native`: fix device validation and conformance-test findings. |
-| In progress | `primitive_contract` | Primary contract: Primitive callbacks, traces, and decorator integration. |
-| In progress | `native_value_thread_contract` | Primary contract: native/core value ownership and thread guarantees. |
+| Pending user decision | Q-06 / native client | `work/pjrt-native`: technical review passed through `cdbf12f`; undefined callback-factory policy remains pending. |
+| Research complete | Primitive contract | Primary contract: callback, trace, and decorator implementation handoff; no evaluator claimed. |
+| Research complete | Native/core ownership audit | Primary contract: source-backed ownership/thread requirements before Array integration. |
 | Bounded review complete | Axis and loader reviewers | Accepted axis/index diagnostics and loader round 3; broader core/native capabilities stay active. |
 | Bounded review complete | `review_pjrt_error` | Accepted native error transport and 25 focused jaxlib tests/doc checks; no real backend claim. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; cross-target/native locale limits remain active. |
