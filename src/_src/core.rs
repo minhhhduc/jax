@@ -22,6 +22,7 @@ use super::effects::{
     DimensionOwnerError, DimensionOwnerErrorClass, Effect, OwnedDimensionValue, ShapeDim,
 };
 use super::linear_util::{DebugInfo, DebugInfoReplacement};
+pub use jax_macros::dataclass;
 
 /// An owned value passed through an abstract-value provider boundary.
 pub type CoreIrValue = Arc<dyn Any + Send + Sync>;
@@ -1322,6 +1323,7 @@ impl Primitive {
 /// evaluation.  The primitive handle is intentionally private: effect
 /// identity is the shared [`Primitive`] allocation, not mutable metadata.
 #[derive(Clone)]
+#[dataclass(frozen, slots, init = preserve, eq = preserve, hash = preserve, repr = preserve)]
 pub struct GenericEffect {
     prim: Primitive,
 }

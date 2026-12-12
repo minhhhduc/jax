@@ -13,6 +13,7 @@ use num_bigint::{BigInt, Sign};
 use super::core::{SourceError, SourceErrorClass};
 use super::deprecations::python_repr;
 use super::util::{IndexProtocol, PyIndex};
+pub use jax_macros::dataclass;
 
 /// A source name-stack scope.
 ///
@@ -307,6 +308,7 @@ impl fmt::Debug for NameStackEntry {
 /// The private `Vec` is the Rust representation of the source immutable tuple;
 /// all access is read-only and every operation returns a fresh stack.
 #[derive(Clone)]
+#[dataclass(frozen, slots, init = preserve, eq = preserve, hash = preserve, repr = preserve)]
 pub struct NameStack {
     stack: Vec<NameStackEntry>,
 }
