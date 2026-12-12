@@ -277,6 +277,12 @@ impl NameStack {
         step: Option<&dyn IndexProtocol>,
     ) -> Result<Self, SourceError> {
         let step = step.map(IndexProtocol::source_index).transpose()?;
+        if step
+            .as_ref()
+            .is_some_and(|value| value == &BigInt::from(0_u8))
+        {
+            return Err(slice_zero_step_error());
+        }
         let start = start.map(IndexProtocol::source_index).transpose()?;
         let stop = stop.map(IndexProtocol::source_index).transpose()?;
         self.slice_values(start, stop, step)
@@ -291,10 +297,7 @@ impl NameStack {
         let length = BigInt::from(self.stack.len());
         let step = step.unwrap_or_else(|| BigInt::from(1));
         if step == BigInt::from(0_u8) {
-            return Err(SourceError::new(
-                SourceErrorClass::ValueError,
-                "slice step cannot be zero",
-            ));
+            return Err(slice_zero_step_error());
         }
 
         let (start, stop) = if step.sign() == Sign::Minus {
@@ -437,6 +440,10 @@ impl<'b> Add<&'b NameStack> for &NameStack {
     fn add(self, other: &'b NameStack) -> Self::Output {
         NameStack::add(self, other)
     }
+}
+
+fn slice_zero_step_error() -> SourceError {
+    SourceError::new(SourceErrorClass::ValueError, "slice step cannot be zero")
 }
 
 fn slice_start(bound: Option<&BigInt>, length: &BigInt, reverse: bool) -> BigInt {
