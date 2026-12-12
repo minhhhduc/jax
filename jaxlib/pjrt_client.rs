@@ -854,6 +854,14 @@ pub struct PjrtDevice {
     inner: Rc<PjrtDeviceInner>,
 }
 
+impl fmt::Debug for PjrtDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PjrtDevice")
+            .field("device", &self.as_ptr())
+            .finish_non_exhaustive()
+    }
+}
+
 impl fmt::Debug for PjrtClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PjrtClient")
@@ -1241,6 +1249,20 @@ impl PjrtClientInner {
                 detail: "device array size exceeds addressable range",
             });
         }
+        let bytes = count * size_of::<*mut PJRT_Device>();
+        let address = pointers as usize;
+        if !address.is_multiple_of(align_of::<*mut PJRT_Device>()) {
+            return Err(PjrtClientError::InvalidOutput {
+                operation,
+                detail: "device array pointer is misaligned",
+            });
+        }
+        if address.checked_add(bytes).is_none() {
+            return Err(PjrtClientError::InvalidOutput {
+                operation,
+                detail: "device array address range overflows",
+            });
+        }
         let pointers = unsafe { std::slice::from_raw_parts(pointers, count) };
         pointers
             .iter()
@@ -1259,7 +1281,11 @@ impl PjrtClientInner {
                 detail: "null device output",
             });
         };
-        if let Some(existing) = self.devices.borrow().get(&device).and_then(Weak::upgrade) {
+        let existing = {
+            let cache = self.devices.borrow();
+            cache.get(&device).and_then(Weak::upgrade)
+        };
+        if let Some(existing) = existing {
             return Ok(PjrtDevice { inner: existing });
         }
         let inner = Rc::new(PjrtDeviceInner {
