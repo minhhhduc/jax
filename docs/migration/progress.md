@@ -15,15 +15,19 @@ integration. This follows the saved 428-test checkpoint and does not imply
 native policy acceptance or a finished Primitive interpreter.
 
 Latest verified canonical state (superseding the historical counts below):
-**135 deactive / 285,399 active nodes**, and **114 deactive / 355,033 active
+**160 deactive / 285,374 active nodes**, and **138 deactive / 355,009 active
 edges**, revision
-`b7a28e2d765db6def1206f49cdf41986e5a237eb11ee44ac0e3b950b0f477f8e`.
-The latest transaction adds only 14 reviewed nodes under `Scope`, `Transform`,
-and `new_name_stack`, retaining all prior 121. Root verified every persisted
-node/edge state, the unchanged reference checksum, active frontiers, and scoped
-source freshness. `NameStack` and its dataclass decorator, native source-info
-context, Store candidates, `OrderedSet`, callers, and other untranslated work
-remain active. Receipt: `.degraph/name-stack-deactivation-20261212.json`.
+`82a74710a32bf5b088467875e3c7e44b6a07ecbf28289a331e29d3169a811531`.
+The latest transaction adds 25 reviewed nodes under `last_used`,
+`clean_up_dead_vars`, `merge_linear_aux`, `_summarize_frame`, and `Frame`,
+retaining all prior 135. Root verified every persisted node/edge state, five
+successful MCP mutations, the unchanged reference checksum, source hashes,
+and the source-current isolated Rust index before integration.
+Store/EqualStore classes and their property decorators remain active because
+their attribute macros are unimplemented; map entries alone do not complete
+them. `NameStack` and its dataclass decorator, native source-info context,
+`OrderedSet`, callers, and other untranslated work also remain active.
+Receipt: `.degraph/helper-completion-deactivation-20261212.json`.
 
 The frozen CI snapshot passed **285 tests across 31 targets**, formatting,
 and strict Clippy for libraries/tests/binaries. The guarded index refresh
