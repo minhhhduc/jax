@@ -11,8 +11,9 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::hash::Hash;
-use std::sync::Arc;
+use std::sync::{Arc, RwLock};
 
+use indexmap::IndexMap;
 use num_bigint::BigInt;
 use num_bigint::Sign;
 
@@ -711,6 +712,501 @@ where
     fn source_identity(&self, other: &Self) -> bool {
         Arc::ptr_eq(self, other)
     }
+}
+
+/// The shared tuple storage used by [`PyArgs`].  Each element is an identity
+/// handle, so reading a value never clones an arbitrary user value.
+pub type PyArgsTuple<V> = Arc<[Arc<V>]>;
+
+/// The aliased, insertion-ordered keyword storage used by [`PyArgs`].
+pub type PyArgsDict<K, V> = Arc<RwLock<IndexMap<Arc<K>, Arc<V>>>>;
+
+/// A boxed source dictionary item iterator.
+pub type PyArgsDictIter<'a, K, V> =
+    Box<dyn Iterator<Item = Result<(Arc<K>, Arc<V>), SourceError>> + 'a>;
+
+/// A boxed source mask iterator.
+pub type PyArgsMaskIter<'a, M> = Box<dyn Iterator<Item = Result<M, SourceError>> + 'a>;
+
+/// A narrow fallible dictionary provider for dynamic `PyArgs` adapters.
+///
+/// The iterator is boxed only at this protocol boundary.  Implementations
+/// must acquire and release any source lock around each `next` operation and
+/// must not hold it while a caller invokes a callback.
+pub trait PyArgsDictProvider<K, V> {
+    fn len(&self) -> Result<usize, SourceError>;
+
+    fn is_empty(&self) -> Result<bool, SourceError> {
+        Ok(self.len()? == 0)
+    }
+
+    fn items(&self) -> Result<PyArgsDictIter<'_, K, V>, SourceError>;
+}
+
+/// A narrow fallible mask provider for `filter_with_mask`.
+pub trait PyArgsMaskProvider<M> {
+    fn len(&self) -> Result<usize, SourceError>;
+
+    fn is_empty(&self) -> Result<bool, SourceError> {
+        Ok(self.len()? == 0)
+    }
+
+    fn iter(&self) -> Result<PyArgsMaskIter<'_, M>, SourceError>;
+}
+
+impl PyArgsMaskProvider<bool> for [bool] {
+    fn len(&self) -> Result<usize, SourceError> {
+        Ok(<[bool]>::len(self))
+    }
+
+    fn iter(&self) -> Result<PyArgsMaskIter<'_, bool>, SourceError> {
+        Ok(Box::new(self.iter().copied().map(Ok)))
+    }
+}
+
+impl PyArgsMaskProvider<bool> for Vec<bool> {
+    fn len(&self) -> Result<usize, SourceError> {
+        Ok(self.as_slice().len())
+    }
+
+    fn iter(&self) -> Result<PyArgsMaskIter<'_, bool>, SourceError> {
+        Ok(Box::new(self.as_slice().iter().copied().map(Ok)))
+    }
+}
+
+/// A source-shaped `(args, kwargs)` container.
+///
+/// `kwargs` remains a shared mutable dictionary alias.  All operations read
+/// its keys and values through short guards and release the guard before
+/// invoking user callbacks or protocols.
+#[derive(Clone, Debug)]
+pub struct PyArgs<K, V> {
+    args: PyArgsTuple<V>,
+    kwargs: PyArgsDict<K, V>,
+}
+
+impl<K, V> PyArgs<K, V>
+where
+    K: Eq + Hash,
+{
+    /// Construct a typed value from owned arguments and an owned keyword map.
+    /// Hashing the owned map occurs before the shared lock is installed.
+    pub fn new<I>(args: I, kwargs: IndexMap<K, V>) -> Self
+    where
+        I: IntoIterator<Item = V>,
+    {
+        let args = Arc::from(
+            args.into_iter()
+                .map(Arc::new)
+                .collect::<Vec<_>>()
+                .into_boxed_slice(),
+        );
+        let kwargs = kwargs
+            .into_iter()
+            .map(|(key, value)| (Arc::new(key), Arc::new(value)))
+            .collect();
+        Self {
+            args,
+            kwargs: Arc::new(RwLock::new(kwargs)),
+        }
+    }
+
+    /// Construct from the original identity-bearing tuple and dictionary
+    /// handles.  No snapshot or conversion is performed.
+    pub fn from_shared(args: PyArgsTuple<V>, kwargs: PyArgsDict<K, V>) -> Self {
+        Self { args, kwargs }
+    }
+
+    /// Return the original tuple/dictionary handles.
+    pub fn args_kwargs(&self) -> (PyArgsTuple<V>, PyArgsDict<K, V>) {
+        (self.args.clone(), self.kwargs.clone())
+    }
+
+    /// Return the original tuple handle.
+    pub fn args(&self) -> PyArgsTuple<V> {
+        self.args.clone()
+    }
+
+    /// Return the original mutable dictionary handle.
+    pub fn kwargs(&self) -> PyArgsDict<K, V> {
+        self.kwargs.clone()
+    }
+
+    /// Return the source container length.
+    pub fn len(&self) -> Result<usize, SourceError> {
+        let kwargs = self.kwargs.read().map_err(py_args_lock_error)?;
+        Ok(self.args.len() + kwargs.len())
+    }
+
+    /// Return the source container length through an explicit keyword
+    /// provider, preserving the provider's fallible length operation.
+    pub fn len_with_dict_provider<P>(&self, provider: &P) -> Result<usize, SourceError>
+    where
+        P: PyArgsDictProvider<K, V>,
+    {
+        Ok(self.args.len() + provider.len()?)
+    }
+
+    /// Return whether the source container is empty.
+    pub fn is_empty(&self) -> Result<bool, SourceError> {
+        Ok(self.len()? == 0)
+    }
+
+    /// Apply a callback in source order and return fresh containers.
+    pub fn map<F>(&self, callback: F) -> Result<Self, SourceError>
+    where
+        F: FnMut(Arc<V>) -> Result<Arc<V>, SourceError>,
+    {
+        self.map_with_dict_provider(&SharedPyArgsDict(self.kwargs.clone()), callback)
+    }
+
+    /// Apply a callback using an explicit dynamic keyword provider.
+    pub fn map_with_dict_provider<P, F>(
+        &self,
+        provider: &P,
+        mut callback: F,
+    ) -> Result<Self, SourceError>
+    where
+        P: PyArgsDictProvider<K, V>,
+        F: FnMut(Arc<V>) -> Result<Arc<V>, SourceError>,
+    {
+        let mapped_args = self
+            .args
+            .iter()
+            .map(|value| callback(value.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut mapped_kwargs = Vec::new();
+        for item in provider.items()? {
+            let (key, value) = item?;
+            mapped_kwargs.push((key, callback(value)?));
+        }
+        Ok(Self::from_parts(mapped_args, mapped_kwargs))
+    }
+
+    /// Map one item from `ys` with every value, consuming no extra item.
+    pub fn map2<I, Y, F>(&self, ys: I, callback: F) -> Result<Self, SourceError>
+    where
+        I: IntoIterator<Item = Y>,
+        F: FnMut(Arc<V>, Y) -> Result<Arc<V>, SourceError>,
+    {
+        self.map2_with_dict_provider(ys, &SharedPyArgsDict(self.kwargs.clone()), callback)
+    }
+
+    /// `map2` with an explicit dynamic keyword provider.
+    pub fn map2_with_dict_provider<I, Y, P, F>(
+        &self,
+        ys: I,
+        provider: &P,
+        mut callback: F,
+    ) -> Result<Self, SourceError>
+    where
+        I: IntoIterator<Item = Y>,
+        P: PyArgsDictProvider<K, V>,
+        F: FnMut(Arc<V>, Y) -> Result<Arc<V>, SourceError>,
+    {
+        let mut values = ys.into_iter();
+        let mut mapped_args = Vec::with_capacity(self.args.len());
+        for value in self.args.iter() {
+            let next = values.next().ok_or_else(py_args_positional_stop)?;
+            mapped_args.push(callback(value.clone(), next)?);
+        }
+        let mut mapped_kwargs = Vec::new();
+        for item in provider.items()? {
+            let (key, value) = item?;
+            let next = values.next().ok_or_else(py_args_stop)?;
+            mapped_kwargs.push((key, callback(value, next)?));
+        }
+        Ok(Self::from_parts(mapped_args, mapped_kwargs))
+    }
+
+    /// Filter values with a provider, using source-order truthiness calls.
+    pub fn filter_with_mask<P>(&self, mask: &P) -> Result<Self, SourceError>
+    where
+        P: PyArgsMaskProvider<bool>,
+    {
+        self.filter_with_mask_provider(mask, Ok)
+    }
+
+    /// Fallible source hash/equality output path for filtered dynamic keys.
+    pub fn filter_with_mask_protocol<P>(&self, mask: &P) -> Result<Self, SourceError>
+    where
+        K: HashEqProtocol,
+        P: PyArgsMaskProvider<bool>,
+    {
+        let provider = SharedPyArgsDict(self.kwargs.clone());
+        self.filter_with_mask_and_dict_provider_protocol(mask, &provider, Ok)
+    }
+
+    /// Filter values with a dynamic mask and fallible truthiness callback.
+    pub fn filter_with_mask_provider<M, P, F>(
+        &self,
+        mask: &P,
+        truthy: F,
+    ) -> Result<Self, SourceError>
+    where
+        P: PyArgsMaskProvider<M>,
+        F: FnMut(M) -> Result<bool, SourceError>,
+    {
+        let provider = SharedPyArgsDict(self.kwargs.clone());
+        self.filter_with_mask_and_dict_provider(mask, &provider, truthy)
+    }
+
+    /// Filter with both explicit dynamic mask and dictionary providers.
+    pub fn filter_with_mask_and_dict_provider<M, P, D, F>(
+        &self,
+        mask: &P,
+        provider: &D,
+        mut truthy: F,
+    ) -> Result<Self, SourceError>
+    where
+        P: PyArgsMaskProvider<M>,
+        D: PyArgsDictProvider<K, V>,
+        F: FnMut(M) -> Result<bool, SourceError>,
+    {
+        let mask_len = mask.len()?;
+        let self_len = self.len_with_dict_provider(provider)?;
+        if mask_len != self_len {
+            return Err(py_args_assertion());
+        }
+        let mut keeps = mask.iter()?;
+        let mut kept_args = Vec::new();
+        for value in self.args.iter() {
+            let keep = truthy(keeps.next().ok_or_else(py_args_stop)??)?;
+            if keep {
+                kept_args.push(value.clone());
+            }
+        }
+        let mut kept_kwargs = Vec::new();
+        for item in provider.items()? {
+            let (key, value) = item?;
+            let keep = truthy(keeps.next().ok_or_else(py_args_stop)??)?;
+            if keep {
+                kept_kwargs.push((key, value));
+            }
+        }
+        Ok(Self::from_parts(kept_args, kept_kwargs))
+    }
+
+    /// Filter with dynamic providers and fallible output key protocols.
+    pub fn filter_with_mask_and_dict_provider_protocol<M, P, D, F>(
+        &self,
+        mask: &P,
+        provider: &D,
+        mut truthy: F,
+    ) -> Result<Self, SourceError>
+    where
+        K: HashEqProtocol,
+        P: PyArgsMaskProvider<M>,
+        D: PyArgsDictProvider<K, V>,
+        F: FnMut(M) -> Result<bool, SourceError>,
+    {
+        let mask_len = mask.len()?;
+        let self_len = self.len_with_dict_provider(provider)?;
+        if mask_len != self_len {
+            return Err(py_args_assertion());
+        }
+        let mut keeps = mask.iter()?;
+        let mut kept_args = Vec::new();
+        for value in self.args.iter() {
+            if truthy(keeps.next().ok_or_else(py_args_stop)??)? {
+                kept_args.push(value.clone());
+            }
+        }
+        let mut kept_kwargs = Vec::new();
+        for item in provider.items()? {
+            let (key, value) = item?;
+            if truthy(keeps.next().ok_or_else(py_args_stop)??)? {
+                insert_protocol_output(&mut kept_kwargs, key, value)?;
+            }
+        }
+        Ok(Self::from_parts(kept_args, kept_kwargs))
+    }
+
+    /// Fallible source hash/equality output path for dynamic keys.
+    pub fn map_protocol<F>(&self, callback: F) -> Result<Self, SourceError>
+    where
+        K: HashEqProtocol,
+        F: FnMut(Arc<V>) -> Result<Arc<V>, SourceError>,
+    {
+        self.map_protocol_with_dict_provider(&SharedPyArgsDict(self.kwargs.clone()), callback)
+    }
+
+    /// Fallible source hash/equality output path with an explicit provider.
+    pub fn map_protocol_with_dict_provider<P, F>(
+        &self,
+        provider: &P,
+        mut callback: F,
+    ) -> Result<Self, SourceError>
+    where
+        K: HashEqProtocol,
+        P: PyArgsDictProvider<K, V>,
+        F: FnMut(Arc<V>) -> Result<Arc<V>, SourceError>,
+    {
+        let mapped_args = self
+            .args
+            .iter()
+            .map(|value| callback(value.clone()))
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut mapped_kwargs = Vec::new();
+        for item in provider.items()? {
+            let (key, value) = item?;
+            let mapped = callback(value)?;
+            insert_protocol_output(&mut mapped_kwargs, key, mapped)?;
+        }
+        Ok(Self::from_parts(mapped_args, mapped_kwargs))
+    }
+
+    fn from_parts(args: Vec<Arc<V>>, kwargs: Vec<(Arc<K>, Arc<V>)>) -> Self {
+        let kwargs = kwargs.into_iter().collect();
+        Self {
+            args: Arc::from(args.into_boxed_slice()),
+            kwargs: Arc::new(RwLock::new(kwargs)),
+        }
+    }
+}
+
+fn insert_protocol_output<K, V>(
+    output: &mut Vec<(Arc<K>, Arc<V>)>,
+    key: Arc<K>,
+    value: Arc<V>,
+) -> Result<(), SourceError>
+where
+    K: HashEqProtocol,
+{
+    let hash = key.source_hash()?;
+    for (existing, existing_value) in output.iter_mut() {
+        if existing.source_hash()? == hash
+            && (Arc::ptr_eq(existing, &key) || existing.source_eq(&key)?)
+        {
+            *existing_value = value;
+            return Ok(());
+        }
+    }
+    output.push((key, value));
+    Ok(())
+}
+
+/// Function form shared by the `py_args_map!` facade.
+pub fn py_args_map<K, V, F>(args: &PyArgs<K, V>, callback: F) -> Result<PyArgs<K, V>, SourceError>
+where
+    K: Eq + Hash,
+    F: FnMut(Arc<V>) -> Result<Arc<V>, SourceError>,
+{
+    args.map(callback)
+}
+
+/// Function form shared by the `py_args_map2!` facade.
+pub fn py_args_map2<K, V, I, Y, F>(
+    args: &PyArgs<K, V>,
+    ys: I,
+    callback: F,
+) -> Result<PyArgs<K, V>, SourceError>
+where
+    K: Eq + Hash,
+    I: IntoIterator<Item = Y>,
+    F: FnMut(Arc<V>, Y) -> Result<Arc<V>, SourceError>,
+{
+    args.map2(ys, callback)
+}
+
+/// Function form shared by the `py_args_filter_with_mask!` facade.
+pub fn py_args_filter_with_mask<K, V, P>(
+    args: &PyArgs<K, V>,
+    mask: &P,
+) -> Result<PyArgs<K, V>, SourceError>
+where
+    K: Eq + Hash,
+    P: PyArgsMaskProvider<bool>,
+{
+    args.filter_with_mask(mask)
+}
+
+struct SharedPyArgsDict<K, V>(PyArgsDict<K, V>);
+
+impl<K, V> PyArgsDictProvider<K, V> for SharedPyArgsDict<K, V>
+where
+    K: Eq + Hash,
+{
+    fn len(&self) -> Result<usize, SourceError> {
+        Ok(self.0.read().map_err(py_args_lock_error)?.len())
+    }
+
+    fn items(&self) -> Result<PyArgsDictIter<'_, K, V>, SourceError> {
+        Ok(Box::new(SharedPyArgsItems {
+            map: self.0.clone(),
+            keys: None,
+            index: 0,
+        }))
+    }
+}
+
+struct SharedPyArgsItems<K, V> {
+    map: PyArgsDict<K, V>,
+    keys: Option<Vec<Arc<K>>>,
+    index: usize,
+}
+
+impl<K, V> Iterator for SharedPyArgsItems<K, V>
+where
+    K: Eq + Hash,
+{
+    type Item = Result<(Arc<K>, Arc<V>), SourceError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let map = match self.map.read() {
+            Ok(map) => map,
+            Err(_) => return Some(Err(py_args_lock_error(()))),
+        };
+        let current: Vec<Arc<K>> = map.keys().cloned().collect();
+        if let Some(expected) = &self.keys {
+            if expected.len() != current.len()
+                || expected
+                    .iter()
+                    .zip(&current)
+                    .any(|(left, right)| !Arc::ptr_eq(left, right))
+            {
+                return Some(Err(py_args_mutation_error()));
+            }
+        } else {
+            self.keys = Some(current);
+        }
+        let index = self.index;
+        let key = self.keys.as_ref()?.get(index)?.clone();
+        let (_, value) = map.get_index(index)?;
+        self.index += 1;
+        Some(Ok((key, value.clone())))
+    }
+}
+
+fn py_args_assertion() -> SourceError {
+    SourceError::new(super::core::SourceErrorClass::AssertionError, "")
+}
+
+fn py_args_stop() -> SourceError {
+    SourceError::new(super::core::SourceErrorClass::StopIteration, "")
+}
+
+fn py_args_positional_stop() -> SourceError {
+    let cause = py_args_stop();
+    SourceError::with_cause(
+        super::core::SourceErrorClass::RuntimeError,
+        "generator raised StopIteration",
+        cause,
+    )
+}
+
+fn py_args_lock_error<E>(_error: E) -> SourceError {
+    SourceError::new(
+        super::core::SourceErrorClass::RuntimeError,
+        "PyArgs dictionary lock poisoned",
+    )
+}
+
+fn py_args_mutation_error() -> SourceError {
+    SourceError::new(
+        super::core::SourceErrorClass::RuntimeError,
+        "dictionary changed size during iteration",
+    )
 }
 
 /// Eagerly consume an iterable using source-style fallible hash/equality.

@@ -146,10 +146,26 @@ macro_rules! ceil_of_ratio {
     ($x:expr, $y:expr $(,)?) => {{ $crate::_src::util::ceil_of_ratio($x, $y) }};
 }
 
+#[macro_export]
+macro_rules! py_args_map {
+    ($args:expr, $callback:expr $(,)?) => {{ $crate::_src::util::py_args_map($args, $callback) }};
+}
+
+#[macro_export]
+macro_rules! py_args_map2 {
+    ($args:expr, $ys:expr, $callback:expr $(,)?) => {{ $crate::_src::util::py_args_map2($args, $ys, $callback) }};
+}
+
+#[macro_export]
+macro_rules! py_args_filter_with_mask {
+    ($args:expr, $mask:expr $(,)?) => {{ $crate::_src::util::py_args_filter_with_mask($args, $mask) }};
+}
+
 pub use crate::{
     canonicalize_axis, canonicalize_axis_tuple, ceil_of_ratio, concatenate, fallible_ordered_set,
     flatten, fun_name, fun_qual_name, maybe_named_axis, merge_lists, ordered_set,
-    ordered_set_protocol, partition_list, split_list, split_list_checked, stable_unique,
-    stable_unique_fallible, stable_unique_protocol, subs_list, subs_list2, subvals, tuple_delete,
-    tuple_insert, tuple_update, unflatten, unzip2, unzip3, wrap_name,
+    ordered_set_protocol, partition_list, py_args_filter_with_mask, py_args_map, py_args_map2,
+    split_list, split_list_checked, stable_unique, stable_unique_fallible, stable_unique_protocol,
+    subs_list, subs_list2, subvals, tuple_delete, tuple_insert, tuple_update, unflatten, unzip2,
+    unzip3, wrap_name,
 };
