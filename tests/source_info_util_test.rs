@@ -7,7 +7,8 @@ use num_bigint::BigInt;
 
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::source_info_util::{
-    NameStack, NameStackEntry, Scope, Transform, new_name_stack, new_name_stack_with_name,
+    _summarize_frame, Frame, NameStack, NameStackEntry, Scope, Transform, new_name_stack,
+    new_name_stack_with_name,
 };
 use jax::_src::util::IndexProtocol;
 
@@ -295,4 +296,75 @@ fn function_and_source_shaped_bang_macro_share_the_constructor() {
     let bang_named = jax::macros::_src::source_info_util::new_name_stack!("macro");
     assert_eq!(function, bang_named);
     assert_eq!(bang_default, new_name_stack());
+}
+
+#[test]
+fn frame_preserves_fields_identity_equality_hash_and_python_repr() {
+    let frame = Frame::new(
+        "a'b.rs",
+        "f\nname",
+        BigInt::from(-7_i8),
+        BigInt::from(0_u8),
+        BigInt::from(10_u8).pow(30),
+        BigInt::from(-11_i8),
+    );
+    assert_eq!(frame.file_name(), "a'b.rs");
+    assert_eq!(frame.function_name(), "f\nname");
+    assert_eq!(frame.start_line(), &BigInt::from(-7_i8));
+    assert_eq!(frame.start_column(), &BigInt::from(0_u8));
+    assert_eq!(frame.end_line(), &BigInt::from(10_u8).pow(30));
+    assert_eq!(frame.end_column(), &BigInt::from(-11_i8));
+    assert_eq!(
+        format!("{:?}", frame),
+        "Frame(file_name=\"a'b.rs\", function_name='f\\nname', start_line=-7, start_column=0, end_line=1000000000000000000000000000000, end_column=-11)"
+    );
+    assert_eq!(frame, frame.clone());
+    assert_eq!(hash(&frame), hash(&frame.clone()));
+}
+
+#[test]
+fn summarize_frame_uses_start_column_only_and_exact_spacing() {
+    let zero = Frame::new(
+        "ümlaut/file.rs",
+        "fn name",
+        BigInt::from(12_u8),
+        BigInt::from(0_u8),
+        BigInt::from(99_u8),
+        BigInt::from(88_u8),
+    );
+    assert_eq!(_summarize_frame(&zero), "ümlaut/file.rs:12 (fn name)");
+
+    let column = Frame::new(
+        "",
+        "",
+        BigInt::from(-12_i8),
+        BigInt::from(10_u8).pow(30),
+        BigInt::from(1_u8),
+        BigInt::from(2_u8),
+    );
+    assert_eq!(
+        _summarize_frame(&column),
+        ":-12:1000000000000000000000000000000 ()"
+    );
+}
+
+#[test]
+fn summarize_frame_macro_shares_core_and_evaluates_frame_once() {
+    use std::sync::{Arc, Mutex};
+
+    let calls = Arc::new(Mutex::new(0_u8));
+    let seen = Arc::clone(&calls);
+    let summary = jax::macros::_src::source_info_util::_summarize_frame!({
+        *seen.lock().unwrap() += 1;
+        Frame::new(
+            "file",
+            "function",
+            BigInt::from(1_u8),
+            BigInt::from(2_u8),
+            BigInt::from(3_u8),
+            BigInt::from(4_u8),
+        )
+    });
+    assert_eq!(summary, "file:1:2 (function)");
+    assert_eq!(*calls.lock().unwrap(), 1);
 }
