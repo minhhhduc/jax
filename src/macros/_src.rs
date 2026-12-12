@@ -6,4 +6,5 @@ pub mod core;
 pub mod custom_api_util;
 pub mod dtypes;
 pub mod lib;
+pub mod linear_util;
 pub mod util;
