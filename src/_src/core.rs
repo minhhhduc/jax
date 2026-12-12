@@ -872,7 +872,36 @@ impl PrimitiveRef {
 }
 
 pub type OpaqueCoreRef = CoreIrValue;
-pub type JaxprParams = Arc<RwLock<BTreeMap<String, CoreIrValue>>>;
+/// The insertion-ordered, shared parameter mapping stored by a Jaxpr equation.
+pub type JaxprParams = Arc<RwLock<IndexMap<String, CoreIrValue>>>;
+
+/// Convert accepted Rust parameter inputs to the canonical shared mapping.
+///
+/// Existing callers may continue passing a `BTreeMap`; its own iteration order
+/// is preserved during conversion. Owned `IndexMap` values move directly into
+/// a fresh shared mapping, while an existing `JaxprParams` handle is retained
+/// by identity.
+pub trait IntoJaxprParams {
+    fn into_jaxpr_params(self) -> JaxprParams;
+}
+
+impl IntoJaxprParams for BTreeMap<String, CoreIrValue> {
+    fn into_jaxpr_params(self) -> JaxprParams {
+        Arc::new(RwLock::new(self.into_iter().collect()))
+    }
+}
+
+impl IntoJaxprParams for IndexMap<String, CoreIrValue> {
+    fn into_jaxpr_params(self) -> JaxprParams {
+        Arc::new(RwLock::new(self))
+    }
+}
+
+impl IntoJaxprParams for JaxprParams {
+    fn into_jaxpr_params(self) -> JaxprParams {
+        self
+    }
+}
 
 /// Storage-only Jaxpr equation. SourceInfo and context are injected opaque
 /// handles owned by their future source-shaped modules.
@@ -893,7 +922,7 @@ pub struct JaxprEqnReplacement {
     pub invars: Option<Vec<Atom>>,
     pub outvars: Option<Vec<Var>>,
     pub primitive: Option<PrimitiveRef>,
-    pub params: Option<BTreeMap<String, CoreIrValue>>,
+    pub params: Option<JaxprParams>,
     pub effects: Option<Effects>,
     pub source_info: Option<OpaqueCoreRef>,
     pub ctx: Option<OpaqueCoreRef>,
@@ -905,7 +934,7 @@ impl JaxprEqn {
         invars: Vec<Atom>,
         outvars: Vec<Var>,
         primitive: PrimitiveRef,
-        params: BTreeMap<String, CoreIrValue>,
+        params: impl IntoJaxprParams,
         effects: Effects,
         source_info: OpaqueCoreRef,
         ctx: OpaqueCoreRef,
@@ -915,7 +944,7 @@ impl JaxprEqn {
             invars: Arc::new(RwLock::new(invars)),
             outvars: Arc::new(RwLock::new(outvars)),
             primitive,
-            params: Arc::new(RwLock::new(params)),
+            params: params.into_jaxpr_params(),
             effects: Arc::new(effects),
             source_info,
             ctx,
@@ -970,10 +999,7 @@ impl JaxprEqn {
             primitive: replacement
                 .primitive
                 .unwrap_or_else(|| self.primitive.clone()),
-            params: replacement
-                .params
-                .map(|value| Arc::new(RwLock::new(value)))
-                .unwrap_or_else(|| self.params.clone()),
+            params: replacement.params.unwrap_or_else(|| self.params.clone()),
             effects: replacement
                 .effects
                 .map(Arc::new)

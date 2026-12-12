@@ -455,6 +455,7 @@ fn literal_and_equation_replacement_preserve_identity_storage() {
     let replaced = eqn.replace(JaxprEqnReplacement::default());
     assert!(Arc::ptr_eq(&eqn.invars(), &replaced.invars()));
     assert!(Arc::ptr_eq(&eqn.outvars(), &replaced.outvars()));
+    assert!(Arc::ptr_eq(&eqn.params(), &replaced.params()));
     assert!(eqn.primitive().same_identity(&replaced.primitive()));
     assert_eq!(primitive.name().unwrap(), "test_primitive");
 }

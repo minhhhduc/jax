@@ -5,9 +5,9 @@ use std::sync::{Arc, RwLock};
 
 use indexmap::IndexMap;
 use jax::_src::core::{
-    AbstractValue, AbstractValueRef, Atom, CoreIrError, Jaxpr, JaxprConstructionRuntime, JaxprEqn,
-    JaxprEqnReplacement, Literal, PrimitiveProvider, SourceError, SourceErrorClass, Var,
-    clean_up_dead_vars, last_used,
+    AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, Jaxpr,
+    JaxprConstructionRuntime, JaxprEqn, JaxprEqnReplacement, JaxprParams, Literal,
+    PrimitiveProvider, SourceError, SourceErrorClass, Var, clean_up_dead_vars, last_used,
 };
 use jax::_src::effects::Effects;
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
@@ -54,6 +54,10 @@ fn var() -> Var {
 
 fn failing_var() -> Var {
     Var::new(FailingAval)
+}
+
+fn value(value: i32) -> CoreIrValue {
+    Arc::new(value)
 }
 
 fn eqn(invars: Vec<Atom>, outvars: Vec<Var>) -> JaxprEqn {
@@ -179,6 +183,75 @@ fn jaxpr_eqn_identity_clones_alias_and_replace_is_fresh() {
     assert!(!equation.is_same(&newly_constructed));
     assert!(Arc::ptr_eq(&equation.invars(), &replaced.invars()));
     assert!(Arc::ptr_eq(&equation.outvars(), &replaced.outvars()));
+}
+
+#[test]
+fn jaxpr_eqn_params_preserve_owned_indexmap_order() {
+    let mut params = IndexMap::new();
+    params.insert("zeta".to_owned(), value(1));
+    params.insert("alpha".to_owned(), value(2));
+    params.insert("middle".to_owned(), value(3));
+    let equation = JaxprEqn::new(
+        Vec::new(),
+        Vec::new(),
+        jax::_src::core::PrimitiveRef::new(Primitive),
+        params,
+        Effects::new(),
+        Arc::new("source-info"),
+        Arc::new("context"),
+    );
+    let keys = equation
+        .params()
+        .read()
+        .unwrap()
+        .keys()
+        .cloned()
+        .collect::<Vec<_>>();
+    assert_eq!(keys, ["zeta", "alpha", "middle"]);
+}
+
+#[test]
+fn jaxpr_eqn_params_shared_constructor_and_replacement_retain_identity() {
+    let mut initial = IndexMap::new();
+    initial.insert("first".to_owned(), value(1));
+    let shared: JaxprParams = Arc::new(RwLock::new(initial));
+    let equation = JaxprEqn::new(
+        Vec::new(),
+        Vec::new(),
+        jax::_src::core::PrimitiveRef::new(Primitive),
+        Arc::clone(&shared),
+        Effects::new(),
+        Arc::new("source-info"),
+        Arc::new("context"),
+    );
+    assert!(Arc::ptr_eq(&shared, &equation.params()));
+    shared
+        .write()
+        .unwrap()
+        .insert("external".to_owned(), value(2));
+    assert!(equation.params().read().unwrap().contains_key("external"));
+
+    let replacement_params: JaxprParams = Arc::new(RwLock::new(IndexMap::new()));
+    replacement_params
+        .write()
+        .unwrap()
+        .insert("replacement".to_owned(), value(3));
+    let replaced = equation.replace(JaxprEqnReplacement {
+        params: Some(Arc::clone(&replacement_params)),
+        ..JaxprEqnReplacement::default()
+    });
+    assert!(Arc::ptr_eq(&replacement_params, &replaced.params()));
+    replacement_params
+        .write()
+        .unwrap()
+        .insert("after_replace".to_owned(), value(4));
+    assert!(
+        replaced
+            .params()
+            .read()
+            .unwrap()
+            .contains_key("after_replace")
+    );
 }
 
 #[test]
