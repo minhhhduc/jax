@@ -696,6 +696,12 @@ impl<D> DeviceGrid<D> {
     where
         D: Clone,
     {
+        if self.shape.is_empty() && axis == 0 {
+            return Err(SourceError::new(
+                SourceErrorClass::IndexError,
+                "too many indices for array: array is 0-dimensional, but 1 were indexed",
+            ));
+        }
         if axis >= self.shape.len() {
             return Err(value_error("gather axis is out of bounds"));
         }
@@ -754,7 +760,14 @@ where
     let last = mesh_shape.shape_at(shape_len - 1)?;
     let device_mesh = devices.as_device_grid()?.reshape(mesh_shape)?;
     if last == BigInt::from(8_u8) {
-        device_mesh.gather_axis(device_mesh.shape().len() - 1, &_TRAY_RING_ORDER[..])
+        let rank = device_mesh.shape().len();
+        if rank == 0 {
+            return Err(SourceError::new(
+                SourceErrorClass::IndexError,
+                "too many indices for array: array is 0-dimensional, but 1 were indexed",
+            ));
+        }
+        device_mesh.gather_axis(rank - 1, &_TRAY_RING_ORDER[..])
     } else {
         Ok(device_mesh)
     }

@@ -1,8 +1,9 @@
-use jax::_src::core::SourceErrorClass;
+use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::mesh_utils::{
     _TRAY_2x2_RING_ORDER, _TRAY_RING_ORDER, _tpu_v2_v3_create_device_mesh,
-    _v4i_v8i_create_device_mesh, DeviceGrid,
+    _v4i_v8i_create_device_mesh, DeviceGrid, DeviceInput, MeshShapeInput,
 };
+use num_bigint::BigInt;
 
 #[test]
 fn tray_orders_match_source() {
@@ -85,4 +86,63 @@ fn empty_shape_is_rejected_before_non_eight_conversion() {
         _tpu_v2_v3_create_device_mesh(&[] as &[usize], &(0..3).collect::<Vec<_>>()).unwrap_err();
     assert_eq!(error.class, SourceErrorClass::IndexError);
     assert_eq!(error.message, "tuple index out of range");
+}
+
+struct ScalarConversionInput {
+    length: usize,
+}
+
+impl DeviceInput<usize> for ScalarConversionInput {
+    fn device_len(&self) -> Result<usize, SourceError> {
+        Ok(self.length)
+    }
+
+    fn as_device_grid(&self) -> Result<DeviceGrid<usize>, SourceError> {
+        DeviceGrid::from_vec(vec![0], &[])
+    }
+}
+
+struct LateEmptyShape;
+
+impl MeshShapeInput for LateEmptyShape {
+    fn shape_len(&self) -> Result<usize, SourceError> {
+        Ok(1)
+    }
+
+    fn shape_at(&self, index: usize) -> Result<BigInt, SourceError> {
+        if index == 0 {
+            Ok(BigInt::from(8_u8))
+        } else {
+            Err(SourceError::new(
+                SourceErrorClass::IndexError,
+                "shape index",
+            ))
+        }
+    }
+
+    fn shape_values(&self) -> Result<Vec<BigInt>, SourceError> {
+        Ok(Vec::new())
+    }
+}
+
+#[test]
+fn eight_device_scalar_conversion_reports_numpy_rank_index_error() {
+    let error = _tpu_v2_v3_create_device_mesh(&[8_usize], &ScalarConversionInput { length: 8 })
+        .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::IndexError);
+    assert_eq!(
+        error.message,
+        "too many indices for array: array is 0-dimensional, but 1 were indexed"
+    );
+}
+
+#[test]
+fn non_eight_late_empty_shape_cannot_underflow_rank_dispatch() {
+    let error =
+        _tpu_v2_v3_create_device_mesh(&LateEmptyShape, &(0..1).collect::<Vec<_>>()).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::IndexError);
+    assert_eq!(
+        error.message,
+        "too many indices for array: array is 0-dimensional, but 1 were indexed"
+    );
 }

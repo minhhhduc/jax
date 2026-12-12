@@ -38,3 +38,11 @@ single and multiple unknown dimensions, zero-product inference failures,
 source-shaped gather errors, and v2/v4 handlers fed a `[4, 2]` grid. Existing
 view aliasing, negative strides, identity, reentrant clone, provider ordering,
 and v5 metadata tests remain in the focused suite.
+
+The final rank-compatibility correction also maps NumPy's rank-zero fancy
+indexing failure to `IndexError("too many indices for array: array is
+0-dimensional, but 1 were indexed")`. It guards both direct scalar gathers
+and the v2/v3 non-eight branch after a shape provider reports a last dimension
+of eight but later yields a zero-rank reshape. This prevents Rust rank
+underflow while retaining the source error phase; generic non-rank-zero axis
+validation remains unchanged.
