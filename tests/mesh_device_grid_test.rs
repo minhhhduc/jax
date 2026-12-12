@@ -147,6 +147,27 @@ fn signed_strided_views_delegate_indexing_and_preserve_aliases() {
 }
 
 #[test]
+fn invalid_mutable_overlap_and_raw_layout_limits_are_rejected_before_writes() {
+    let overlapping = DeviceGrid::from_strided(vec![0, 1, 2, 3], &[2, 2], 0, &[1, 1]).unwrap();
+    let error = overlapping.set(&[1, 1], 9).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert!(error.message.contains("overlapping"));
+
+    let extreme_stride = DeviceGrid::from_strided(vec![0, 1], &[2], 0, &[isize::MAX]);
+    assert_eq!(
+        extreme_stride.unwrap_err().class,
+        SourceErrorClass::ValueError
+    );
+
+    let extreme_dimension =
+        DeviceGrid::from_strided(Vec::<usize>::new(), &[usize::MAX, 0], 0, &[1, 1]);
+    assert_eq!(
+        extreme_dimension.unwrap_err().class,
+        SourceErrorClass::ValueError
+    );
+}
+
+#[test]
 fn function_and_macro_forms_evaluate_each_input_once() {
     let shape_calls = Rc::new(RefCell::new(0_u8));
     let device_calls = Rc::new(RefCell::new(0_u8));

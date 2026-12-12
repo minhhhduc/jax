@@ -5,6 +5,7 @@
 //! writes through one another, while advanced gathers allocate a new buffer.
 
 use std::cell::RefCell;
+use std::collections::HashSet;
 use std::fmt;
 use std::rc::Rc;
 
@@ -284,7 +285,7 @@ impl<D> DeviceGrid<D> {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.len() == 0
+        self.shape.contains(&0)
     }
 
     pub fn storage_id(&self) -> *const () {
@@ -293,26 +294,50 @@ impl<D> DeviceGrid<D> {
 
     fn validate_layout(&self) -> Result<(), SourceError> {
         let storage_len = self.storage.borrow().values.len();
-        let (min_offset, max_offset) = self
-            .shape
-            .iter()
-            .zip(&self.strides)
-            .try_fold(
-                (self.offset as i128, self.offset as i128),
-                |(min_offset, max_offset), (&dim, &stride)| {
-                    let delta = (dim.saturating_sub(1) as i128).checked_mul(stride as i128)?;
-                    Some((
-                        min_offset.min(min_offset + delta),
-                        max_offset.max(max_offset + delta),
-                    ))
-                },
-            )
-            .ok_or_else(|| value_error("grid stride overflow"))?;
+        let mut element_count = 1_usize;
+        for &dim in &self.shape {
+            if dim > isize::MAX as usize {
+                return Err(value_error("grid dimension exceeds ndarray limits"));
+            }
+            if dim != 0 {
+                element_count = element_count
+                    .checked_mul(dim)
+                    .ok_or_else(|| value_error("grid shape size overflow"))?;
+            }
+        }
+        if element_count > isize::MAX as usize || storage_len > isize::MAX as usize {
+            return Err(value_error("grid layout exceeds ndarray limits"));
+        }
+        let mut min_offset = self.offset as i128;
+        let mut max_offset = self.offset as i128;
+        for (&dim, &stride) in self.shape.iter().zip(&self.strides) {
+            if stride.unsigned_abs() > isize::MAX as usize {
+                return Err(value_error("grid stride exceeds ndarray limits"));
+            }
+            let delta = (dim.saturating_sub(1) as i128)
+                .checked_mul(stride as i128)
+                .ok_or_else(|| value_error("grid stride span overflow"))?;
+            if delta < 0 {
+                min_offset = min_offset
+                    .checked_add(delta)
+                    .ok_or_else(|| value_error("grid stride span overflow"))?;
+            } else {
+                max_offset = max_offset
+                    .checked_add(delta)
+                    .ok_or_else(|| value_error("grid stride span overflow"))?;
+            }
+        }
         if (self.is_empty() && self.offset > storage_len)
             || (!self.is_empty()
                 && (min_offset < 0 || max_offset < min_offset || max_offset >= storage_len as i128))
         {
             return Err(value_error("grid view exceeds its backing storage"));
+        }
+        if max_offset
+            .checked_sub(min_offset)
+            .is_none_or(|span| span > isize::MAX as i128)
+        {
+            return Err(value_error("grid stride span exceeds ndarray limits"));
         }
         Ok(())
     }
@@ -320,30 +345,16 @@ impl<D> DeviceGrid<D> {
     fn view<'a>(&self, values: &'a [Rc<D>]) -> Result<ArrayView<'a, Rc<D>, IxDyn>, SourceError> {
         self.validate_layout()?;
         let (base_offset, encoded_strides) = self.positive_layout()?;
+        if base_offset > values.len() {
+            return Err(value_error("grid view offset exceeds backing storage"));
+        }
         let shape = IxDyn(&self.shape).strides(IxDyn(&encoded_strides));
-        // Safety: validate_layout proves every logical element lies inside
-        // `values`; reversed axes are represented by ndarray slices below.
+        // Safety: validate_layout proves the nonzero shape product, signed
+        // span, absolute strides, and storage bounds fit ndarray/isize rules;
+        // positive_layout proves the base offset is in `values`. `Rc<D>` is
+        // aligned, and the returned view cannot outlive this slice borrow.
         let mut view =
             unsafe { ArrayView::from_shape_ptr(shape, values.as_ptr().add(base_offset)) };
-        for (axis, (&dim, &stride)) in self.shape.iter().zip(&self.strides).enumerate() {
-            if stride < 0 && dim > 0 {
-                view = view.slice_axis_move(Axis(axis), Slice::new(0, None, -1));
-            }
-        }
-        Ok(view)
-    }
-
-    fn view_mut<'a>(
-        &self,
-        values: &'a mut [Rc<D>],
-    ) -> Result<ndarray::ArrayViewMut<'a, Rc<D>, IxDyn>, SourceError> {
-        let (base_offset, encoded_strides) = self.positive_layout()?;
-        let shape = IxDyn(&self.shape).strides(IxDyn(&encoded_strides));
-        // Safety: the same bounds proof as `view`; the mutable borrow is
-        // exclusive for the duration of the ndarray view.
-        let mut view = unsafe {
-            ndarray::ArrayViewMut::from_shape_ptr(shape, values.as_mut_ptr().add(base_offset))
-        };
         for (axis, (&dim, &stride)) in self.shape.iter().zip(&self.strides).enumerate() {
             if stride < 0 && dim > 0 {
                 view = view.slice_axis_move(Axis(axis), Slice::new(0, None, -1));
@@ -357,13 +368,31 @@ impl<D> DeviceGrid<D> {
         let mut strides = Vec::with_capacity(self.strides.len());
         for (&dim, &stride) in self.shape.iter().zip(&self.strides) {
             if stride < 0 {
-                base_offset -= (dim.saturating_sub(1) as i128) * -(stride as i128);
+                let delta = (dim.saturating_sub(1) as i128)
+                    .checked_mul(-(stride as i128))
+                    .ok_or_else(|| value_error("grid stride span overflow"))?;
+                base_offset = base_offset
+                    .checked_sub(delta)
+                    .ok_or_else(|| value_error("grid stride span overflow"))?;
             }
             strides.push(stride.unsigned_abs());
         }
         usize::try_from(base_offset)
             .map(|offset| (offset, strides))
-            .map_err(|_| value_error("grid stride overflow"))
+            .map_err(|_| value_error("grid stride span overflow"))
+    }
+
+    fn validate_mutable_layout(&self) -> Result<(), SourceError> {
+        let storage = self.storage.borrow();
+        let view = self.view(&storage.values)?;
+        let mut seen = HashSet::new();
+        for slot in view.iter() {
+            if !seen.insert(Rc::as_ptr(slot)) {
+                return Err(value_error("grid view has overlapping elements"));
+            }
+        }
+        drop(storage);
+        Ok(())
     }
 
     pub fn get(&self, index: &[usize]) -> Result<D, SourceError>
@@ -382,13 +411,22 @@ impl<D> DeviceGrid<D> {
 
     pub fn set(&self, index: &[usize], value: D) -> Result<(), SourceError> {
         self.validate_layout()?;
+        let target = {
+            let storage = self.storage.borrow();
+            self.view(&storage.values)?
+                .get(IxDyn(index))
+                .cloned()
+                .ok_or_else(|| value_error(format!("index {index:?} is out of bounds")))?
+        };
+        self.validate_mutable_layout()?;
         let old = {
             let mut storage = self.storage.borrow_mut();
-            let mut view = self.view_mut(&mut storage.values)?;
-            let slot = view
-                .get_mut(IxDyn(index))
-                .ok_or_else(|| value_error(format!("index {index:?} is out of bounds")))?;
-            std::mem::replace(slot, Rc::new(value))
+            let position = storage
+                .values
+                .iter()
+                .position(|slot| Rc::ptr_eq(slot, &target))
+                .ok_or_else(|| value_error("grid index is no longer available"))?;
+            std::mem::replace(&mut storage.values[position], Rc::new(value))
         };
         drop(old);
         Ok(())
