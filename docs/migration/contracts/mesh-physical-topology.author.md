@@ -24,7 +24,12 @@ modular fixed-width multiplication and an object/BigInt fallback when numeric
 inference cannot represent a dimension. Python scalar multiplication against a
 fixed-width result reports `OverflowError`; shape coercion and allocation use
 the explicit overflow/memory error classes. No hardware-sized shortcut or
-forced huge allocation test is used.
+forced huge allocation test is used. The source supplies Python `int` values
+for both `dims` and `cores_per_chip`, so mixed signed/unsigned NumPy scalar and
+float-promotion cases are not reachable in this helper; if a future adapter
+admits pretyped NumPy scalars, it must apply NumPy's documented signed,
+unsigned, mixed, and object promotion rules rather than silently selecting
+`i64`.
 
 `mesh_physical_test.rs` is Rust-only host-provider evidence, not PJRT or real
 TPU backend validation. It covers v2/v3, v5p, ordinary, 7x/7 multi-ring,
