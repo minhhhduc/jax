@@ -20,13 +20,22 @@ Negative exponents therefore retain Python tuple negative-index behavior. A
 too-small positive float returns `IndexError: tuple index out of range`; the
 implementation does not replace this with a threshold table.
 
-For integers, logarithm calculation uses a rounded binary mantissa and
-exponent equivalent to CPython's `_PyLong_Frexp` path, allowing arbitrarily
-large positive integers to reach the source logarithm stage. Integer true
-division retains the separate CPython overflow diagnostic
-`integer division result too large for a float` when the quotient cannot fit
-in an IEEE double. NaN and positive infinity preserve the source floor
+For finite integers, logarithm calculation first follows CPython's direct
+integer-to-double path. Only values that overflow that conversion use the
+rounded binary mantissa/exponent `_PyLong_Frexp` fallback, with separate
+`log(mantissa) + exponent * log(2)` operations. Integer true division rounds
+the exact `BigInt / 1000**exponent` rational once to binary64 (including the
+finite-maximum/overflow boundary), rather than converting a quotient and
+remainder separately. It retains the CPython overflow diagnostic `integer
+division result too large for a float` when the exact result rounds outside
+finite IEEE double. NaN and positive infinity preserve the source floor
 conversion classes/messages.
+
+The source computes the scaled value before indexing the prefix tuple. Thus a
+subnormal positive float whose `1000**exponent` denominator underflows raises
+`ZeroDivisionError: float division by zero` before tuple lookup; a finite
+nonzero denominator with an out-of-range negative tuple index still raises
+`IndexError: tuple index out of range`.
 
 The CPython source path is documented in `Modules/mathmodule.c` at
 `loghelper_int`: positive `int` values use `_PyLong_Frexp` when direct double
@@ -39,14 +48,17 @@ division overflow wording is retained from CPython's `longobject.c`.
 
 `pprint_bytes(value)` and
 `jax::macros::_src::util::pprint_bytes!(value)` share one implementation;
-the macro forwards the expression once. `PprintBytesError` exposes source
-class (`IndexError`, `ValueError`, or `OverflowError`) and exact message.
-No source provider, native backend, Python runtime, or dependency was added.
+the macro forwards the expression once. Errors reuse the shared
+`SourceError`/`SourceErrorClass` family (including the narrowly added
+`OverflowError` and `ZeroDivisionError` classes) and preserve exact source
+messages. No source provider, native backend, Python runtime, or dependency
+was added.
 
 ## Verification
 
 `tests/util_pprint_bytes_test.rs` covers integer prefixes and rounding,
-negative exponent indexing, too-small exponents, signed zero, NaN/infinity,
-huge integer logarithm followed by true-division overflow, and direct/bang
-expression evaluation once. The helper remains limited to `pprint_bytes`; the
-MLIR callers and larger utility subtree remain active.
+negative exponent indexing, scaling-before-prefix error order, signed zero,
+NaN/infinity, exact rational half-ulp rounding, finite-maximum overflow
+threshold, huge integer logarithm followed by true-division overflow, and
+direct/bang expression evaluation once. The helper remains limited to
+`pprint_bytes`; the MLIR callers and larger utility subtree remain active.
