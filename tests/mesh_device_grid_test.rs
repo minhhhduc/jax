@@ -140,6 +140,17 @@ fn gather_reports_numpy_axis_size_and_index_order() {
 }
 
 #[test]
+fn gather_on_scalar_reports_numpy_rank_index_error() {
+    let grid = DeviceGrid::from_vec(vec![7_usize], &[]).unwrap();
+    let error = grid.gather(&[0]).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::IndexError);
+    assert_eq!(
+        error.message,
+        "too many indices for array: array is 0-dimensional, but 1 were indexed"
+    );
+}
+
+#[test]
 fn gather_preserves_identity_bearing_device_handles() {
     let source = handles(4);
     let grid = DeviceGrid::from_vec(source.clone(), &[4]).unwrap();
