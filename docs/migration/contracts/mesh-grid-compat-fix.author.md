@@ -10,12 +10,18 @@ raises `TypeError("len() of unsized object")` for a rank-zero array. Therefore
 The v2/v3 and v4i/v8i handlers consequently preserve their source branch
 selection for multidimensional device grids.
 
-Reshape normalization follows NumPy's `_fix_unknown_dimension`: any negative
-dimension is the one inferred dimension, at most one is allowed, and the
-inferred size is computed from the arbitrary-precision product before host
-narrowing. Zero-known-product and non-divisible cases retain the source
-`ValueError` class and tuple-shaped diagnostic. Actual view/copy reshape still
-delegates to ndarray; this helper only normalizes source shape metadata.
+Reshape normalization follows NumPy's `PyArray_IntpConverter` followed by
+`_fix_unknown_dimension`: dimensions are first converted to signed `npy_intp`
+(`isize` here), with oversized values returning the exact
+`ValueError("Maximum allowed dimension exceeded")`; rank 65 and above are
+rejected at NumPy's 64-axis boundary. Only then does the adapter scan for one
+negative inferred dimension and multiply nonnegative dimensions sequentially,
+returning the source mismatch before a later dimension can hide an earlier
+overflow. Zero-known-product and non-divisible cases retain the source
+`ValueError` class and NumPy's compact shape formatting (no spaces, leading
+negative axes omitted, later negatives rendered as `newaxis`). Actual
+view/copy reshape still delegates to ndarray; this helper only normalizes
+source shape metadata.
 
 Advanced gathers retain ndarray selection and copy behavior. Positive
 out-of-bounds indices now return `IndexError` with NumPy's axis/size/index
@@ -23,10 +29,9 @@ diagnostic ordering. Rank-zero length and shape errors are reported before
 conversion, preserving handler operation order.
 
 The implementation does not add a NumPy runtime, a custom array engine, or
-native/device behavior. Remaining uncertainty is limited to source `intp`
-overflow wording for dimensions beyond the host allocation boundary; the
-typed adapter keeps `BigInt` until that boundary and documents its existing
-host-limit diagnostic rather than silently narrowing.
+native/device behavior. The pinned NumPy 2.0 conversion and shape sources are
+the authority for the signed host boundary and diagnostics; `BigInt` is kept
+until that boundary rather than silently narrowed.
 
 Regression coverage adds axis-zero versus flattened length, rank-zero length,
 single and multiple unknown dimensions, zero-product inference failures,
