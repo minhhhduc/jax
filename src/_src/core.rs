@@ -1260,26 +1260,16 @@ pub fn primitive_is_high(
 pub type OpaqueCoreRef = CoreIrValue;
 /// The insertion-ordered, shared parameter mapping stored by a Jaxpr equation.
 pub type JaxprParams = Arc<RwLock<IndexMap<String, CoreIrValue>>>;
+pub type JaxprValueIterator = Box<dyn Iterator<Item = Result<CoreIrValue, SourceError>>>;
 
 /// The narrow fallible protocol used by the source-like traversal helpers.
 /// Iterators own their state, so no lock or provider borrow survives a yield.
 pub trait JaxprTraversalProvider {
-    fn values_iter(&self) -> Result<Box<dyn JaxprValuesIter>, SourceError>;
+    fn values_iter(&self) -> Result<JaxprValueIterator, SourceError>;
 
-    fn tuple_iter(
-        &self,
-        value: &CoreIrValue,
-    ) -> Result<Option<Box<dyn JaxprTupleItemsIter>>, SourceError>;
+    fn tuple_iter(&self, value: &CoreIrValue) -> Result<Option<JaxprValueIterator>, SourceError>;
 
     fn as_jaxpr(&self, value: &CoreIrValue) -> Result<Option<Jaxpr>, SourceError>;
-}
-
-pub trait JaxprValuesIter {
-    fn next_value(&mut self) -> Result<Option<CoreIrValue>, SourceError>;
-}
-
-pub trait JaxprTupleItemsIter {
-    fn next_item(&mut self) -> Result<Option<CoreIrValue>, SourceError>;
 }
 
 /// The explicit tuple adapter used by [`jaxprs_in_params`].
@@ -1288,13 +1278,13 @@ struct JaxprTupleItems {
     index: usize,
 }
 
-impl JaxprTupleItemsIter for JaxprTupleItems {
-    fn next_item(&mut self) -> Result<Option<CoreIrValue>, SourceError> {
-        let Some(item) = self.items.get(self.index) else {
-            return Ok(None);
-        };
+impl Iterator for JaxprTupleItems {
+    type Item = Result<CoreIrValue, SourceError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let item = self.items.get(self.index)?;
         self.index += 1;
-        Ok(Some(item.clone()))
+        Some(Ok(item.clone()))
     }
 }
 
@@ -1304,37 +1294,36 @@ struct JaxprParamsValues {
     index: usize,
 }
 
-impl JaxprValuesIter for JaxprParamsValues {
-    fn next_value(&mut self) -> Result<Option<CoreIrValue>, SourceError> {
+impl Iterator for JaxprParamsValues {
+    type Item = Result<CoreIrValue, SourceError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
         let values = self.params.read().map_err(|_| {
             SourceError::new(SourceErrorClass::RuntimeError, "Jaxpr params lock poisoned")
-        })?;
+        });
+        let Ok(values) = values else {
+            return Some(Err(values.unwrap_err()));
+        };
         let current_keys: Vec<String> = values.keys().cloned().collect();
         if let Some(expected) = &self.keys {
             if *expected != current_keys {
-                return Err(SourceError::new(
+                return Some(Err(SourceError::new(
                     SourceErrorClass::RuntimeError,
                     "dictionary changed size during iteration",
-                ));
+                )));
             }
         } else {
             self.keys = Some(current_keys);
         }
         let keys = self.keys.as_ref().expect("keys initialized above");
-        let Some(key) = keys.get(self.index) else {
-            return Ok(None);
-        };
+        let key = keys.get(self.index)?;
         self.index += 1;
-        values
-            .get(key)
-            .cloned()
-            .ok_or_else(|| {
-                SourceError::new(
-                    SourceErrorClass::RuntimeError,
-                    "dictionary changed size during iteration",
-                )
-            })
-            .map(Some)
+        Some(values.get(key).cloned().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::RuntimeError,
+                "dictionary changed size during iteration",
+            )
+        }))
     }
 }
 
@@ -1343,7 +1332,7 @@ struct JaxprParamsProvider {
 }
 
 impl JaxprTraversalProvider for JaxprParamsProvider {
-    fn values_iter(&self) -> Result<Box<dyn JaxprValuesIter>, SourceError> {
+    fn values_iter(&self) -> Result<JaxprValueIterator, SourceError> {
         Ok(Box::new(JaxprParamsValues {
             params: self.params.clone(),
             keys: None,
@@ -1351,15 +1340,12 @@ impl JaxprTraversalProvider for JaxprParamsProvider {
         }))
     }
 
-    fn tuple_iter(
-        &self,
-        value: &CoreIrValue,
-    ) -> Result<Option<Box<dyn JaxprTupleItemsIter>>, SourceError> {
+    fn tuple_iter(&self, value: &CoreIrValue) -> Result<Option<JaxprValueIterator>, SourceError> {
         Ok(value.downcast_ref::<JaxprTuple>().map(|tuple| {
             Box::new(JaxprTupleItems {
                 items: tuple.items(),
                 index: 0,
-            }) as Box<dyn JaxprTupleItemsIter>
+            }) as JaxprValueIterator
         }))
     }
 
@@ -1371,8 +1357,8 @@ impl JaxprTraversalProvider for JaxprParamsProvider {
 /// A lazy, one-level iterator over Jaxprs stored in source-shaped params.
 pub struct JaxprTraversalIter {
     provider: Arc<dyn JaxprTraversalProvider>,
-    values: Option<Box<dyn JaxprValuesIter>>,
-    tuple_items: Option<Box<dyn JaxprTupleItemsIter>>,
+    values: Option<JaxprValueIterator>,
+    tuple_items: Option<JaxprValueIterator>,
     done: bool,
 }
 
@@ -1385,8 +1371,8 @@ impl Iterator for JaxprTraversalIter {
         }
         loop {
             if let Some(items) = &mut self.tuple_items {
-                match items.next_item() {
-                    Ok(Some(item)) => match self.provider.as_jaxpr(&item) {
+                match items.next() {
+                    Some(Ok(item)) => match self.provider.as_jaxpr(&item) {
                         Ok(Some(jaxpr)) => return Some(Ok(jaxpr)),
                         Ok(None) => continue,
                         Err(error) => {
@@ -1394,11 +1380,11 @@ impl Iterator for JaxprTraversalIter {
                             return Some(Err(error));
                         }
                     },
-                    Ok(None) => self.tuple_items = None,
-                    Err(error) => {
+                    Some(Err(error)) => {
                         self.done = true;
                         return Some(Err(error));
                     }
+                    None => self.tuple_items = None,
                 }
             }
 
@@ -1412,13 +1398,13 @@ impl Iterator for JaxprTraversalIter {
                 }
             }
             let values = self.values.as_mut().expect("values initialized above");
-            let value = match values.next_value() {
-                Ok(Some(value)) => value,
-                Ok(None) => {
+            let value = match values.next() {
+                Some(Ok(value)) => value,
+                None => {
                     self.done = true;
                     return None;
                 }
-                Err(error) => {
+                Some(Err(error)) => {
                     self.done = true;
                     return Some(Err(error));
                 }
