@@ -5,6 +5,7 @@
 //! and abstract values are provider frontiers, not eager Rust fallbacks.
 
 use std::any::Any;
+use std::collections::BTreeMap;
 use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -13,9 +14,11 @@ use std::sync::{Arc, RwLock};
 use num_bigint::BigInt;
 
 use super::deprecations::python_repr;
+pub use super::effects::Effects;
 use super::effects::{
     DimensionOwnerError, DimensionOwnerErrorClass, OwnedDimensionValue, ShapeDim,
 };
+use super::linear_util::{DebugInfo, DebugInfoReplacement};
 
 /// An owned value passed through an abstract-value provider boundary.
 pub type CoreIrValue = Arc<dyn Any + Send + Sync>;
@@ -694,6 +697,756 @@ impl Error for SourceError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         self.cause()
     }
+}
+
+/// Shared mutable list storage used by the source Jaxpr containers.
+pub type SharedList<T> = Arc<RwLock<Vec<T>>>;
+
+/// Runtime seam for the source `config.enable_checks.value` reads. Each call
+/// site invokes this method independently, preserving observable providers.
+pub trait JaxprConstructionRuntime: Send + Sync {
+    fn enable_checks(&self) -> bool;
+}
+
+/// Errors from Jaxpr construction and compatibility operations.
+#[derive(Debug)]
+pub enum JaxprError {
+    Assertion { message: String },
+    ValueError { message: String },
+    Source(SourceError),
+    Core(CoreIrError),
+    Deprecation(super::deprecations::DeprecationError),
+}
+
+impl fmt::Display for JaxprError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Assertion { message } | Self::ValueError { message } => {
+                formatter.write_str(message)
+            }
+            Self::Source(error) => error.fmt(formatter),
+            Self::Core(error) => error.fmt(formatter),
+            Self::Deprecation(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl Error for JaxprError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Source(error) => Some(error),
+            Self::Core(error) => Some(error),
+            Self::Deprecation(error) => Some(error),
+            Self::Assertion { .. } | Self::ValueError { .. } => None,
+        }
+    }
+}
+
+/// A Jaxpr atom. Literal identity is retained through the shared handle.
+#[derive(Clone, Debug)]
+pub enum Atom {
+    Var(Var),
+    Literal(Literal),
+}
+
+impl PartialEq for Atom {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Var(left), Self::Var(right)) => left == right,
+            (Self::Literal(left), Self::Literal(right)) => left.same_identity(right),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Atom {}
+
+/// A raw literal value and its abstract value. NumPy-dependent conversions
+/// and literal hashing remain provider frontiers.
+#[derive(Clone)]
+pub struct Literal {
+    inner: Arc<LiteralInner>,
+}
+
+struct LiteralInner {
+    val: CoreIrValue,
+    aval: AbstractValueRef,
+}
+
+impl Literal {
+    pub fn new(val: CoreIrValue, aval: AbstractValueRef) -> Self {
+        Self {
+            inner: Arc::new(LiteralInner { val, aval }),
+        }
+    }
+
+    pub fn val(&self) -> CoreIrValue {
+        Arc::clone(&self.inner.val)
+    }
+
+    pub fn aval(&self) -> AbstractValueRef {
+        self.inner.aval.clone()
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl fmt::Debug for Literal {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Literal")
+            .field("identity", &(Arc::as_ptr(&self.inner) as usize))
+            .finish()
+    }
+}
+
+/// An identity-bearing primitive provider. Core stores it but never evaluates
+/// it; primitive semantics belong to the future primitive module/provider.
+pub trait PrimitiveProvider: Send + Sync {
+    fn name(&self) -> Result<String, SourceError>;
+}
+
+#[derive(Clone)]
+pub struct PrimitiveRef(Arc<dyn PrimitiveProvider>);
+
+impl PrimitiveRef {
+    pub fn new<P>(provider: P) -> Self
+    where
+        P: PrimitiveProvider + 'static,
+    {
+        Self(Arc::new(provider))
+    }
+
+    pub fn name(&self) -> Result<String, SourceError> {
+        self.0.name()
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+pub type OpaqueCoreRef = CoreIrValue;
+pub type JaxprParams = Arc<RwLock<BTreeMap<String, CoreIrValue>>>;
+
+/// Storage-only Jaxpr equation. SourceInfo and context are injected opaque
+/// handles owned by their future source-shaped modules.
+#[derive(Clone)]
+pub struct JaxprEqn {
+    invars: SharedList<Atom>,
+    outvars: SharedList<Var>,
+    primitive: PrimitiveRef,
+    params: JaxprParams,
+    effects: Arc<Effects>,
+    source_info: OpaqueCoreRef,
+    ctx: OpaqueCoreRef,
+}
+
+#[derive(Default)]
+pub struct JaxprEqnReplacement {
+    pub invars: Option<Vec<Atom>>,
+    pub outvars: Option<Vec<Var>>,
+    pub primitive: Option<PrimitiveRef>,
+    pub params: Option<BTreeMap<String, CoreIrValue>>,
+    pub effects: Option<Effects>,
+    pub source_info: Option<OpaqueCoreRef>,
+    pub ctx: Option<OpaqueCoreRef>,
+}
+
+impl JaxprEqn {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        invars: Vec<Atom>,
+        outvars: Vec<Var>,
+        primitive: PrimitiveRef,
+        params: BTreeMap<String, CoreIrValue>,
+        effects: Effects,
+        source_info: OpaqueCoreRef,
+        ctx: OpaqueCoreRef,
+    ) -> Self {
+        Self {
+            invars: Arc::new(RwLock::new(invars)),
+            outvars: Arc::new(RwLock::new(outvars)),
+            primitive,
+            params: Arc::new(RwLock::new(params)),
+            effects: Arc::new(effects),
+            source_info,
+            ctx,
+        }
+    }
+
+    pub fn invars(&self) -> SharedList<Atom> {
+        self.invars.clone()
+    }
+
+    pub fn outvars(&self) -> SharedList<Var> {
+        self.outvars.clone()
+    }
+
+    pub fn primitive(&self) -> PrimitiveRef {
+        self.primitive.clone()
+    }
+
+    pub fn params(&self) -> JaxprParams {
+        self.params.clone()
+    }
+
+    pub fn effects(&self) -> Arc<Effects> {
+        self.effects.clone()
+    }
+
+    pub fn source_info(&self) -> OpaqueCoreRef {
+        self.source_info.clone()
+    }
+
+    pub fn ctx(&self) -> OpaqueCoreRef {
+        self.ctx.clone()
+    }
+
+    pub fn replace(&self, replacement: JaxprEqnReplacement) -> Self {
+        Self {
+            invars: replacement
+                .invars
+                .map(|value| Arc::new(RwLock::new(value)))
+                .unwrap_or_else(|| self.invars.clone()),
+            outvars: replacement
+                .outvars
+                .map(|value| Arc::new(RwLock::new(value)))
+                .unwrap_or_else(|| self.outvars.clone()),
+            primitive: replacement
+                .primitive
+                .unwrap_or_else(|| self.primitive.clone()),
+            params: replacement
+                .params
+                .map(|value| Arc::new(RwLock::new(value)))
+                .unwrap_or_else(|| self.params.clone()),
+            effects: replacement
+                .effects
+                .map(Arc::new)
+                .unwrap_or_else(|| self.effects.clone()),
+            source_info: replacement
+                .source_info
+                .unwrap_or_else(|| self.source_info.clone()),
+            ctx: replacement.ctx.unwrap_or_else(|| self.ctx.clone()),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct JaxprInner {
+    all_invars: SharedList<Var>,
+    outvars: SharedList<Atom>,
+    eqns: SharedList<JaxprEqn>,
+    effects: Arc<Effects>,
+    debug_info: Arc<DebugInfo>,
+    is_high: bool,
+    consts: SharedList<CoreIrValue>,
+}
+
+/// A single Jaxpr representation. The legacy ClosedJaxpr layout is not
+/// recreated; legacy construction returns another handle to this layout.
+#[derive(Clone)]
+pub struct Jaxpr {
+    inner: Arc<JaxprInner>,
+}
+
+impl fmt::Debug for Jaxpr {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("Jaxpr")
+            .field("identity", &(Arc::as_ptr(&self.inner) as usize))
+            .finish()
+    }
+}
+
+impl PartialEq for Jaxpr {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Eq for Jaxpr {}
+
+impl Hash for Jaxpr {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.inner) as usize).hash(state);
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum JaxprFieldName {
+    Constvars,
+    Invars,
+    Outvars,
+    Eqns,
+    Effects,
+    DebugInfo,
+    IsHigh,
+    Consts,
+}
+
+pub enum JaxprField {
+    Constvars(Option<Vec<Var>>),
+    Invars(Option<Vec<Var>>),
+    Outvars(Option<Vec<Atom>>),
+    Eqns(Option<Vec<JaxprEqn>>),
+    Effects(Effects),
+    DebugInfo(DebugInfo),
+    IsHigh(bool),
+    Consts(Option<Vec<CoreIrValue>>),
+    Jaxpr(Option<Jaxpr>),
+}
+
+#[derive(Default)]
+pub struct JaxprReplacement {
+    pub constvars: Option<Option<Vec<Var>>>,
+    pub invars: Option<Option<Vec<Var>>>,
+    pub outvars: Option<Option<Vec<Atom>>>,
+    pub eqns: Option<Option<Vec<JaxprEqn>>>,
+    pub effects: Option<Effects>,
+    pub debug_info: Option<DebugInfo>,
+    pub is_high: Option<bool>,
+    pub consts: Option<Option<Vec<CoreIrValue>>>,
+}
+
+impl Jaxpr {
+    #[allow(clippy::too_many_arguments)]
+    pub fn new_normal(
+        runtime: &dyn JaxprConstructionRuntime,
+        constvars: Vec<Var>,
+        invars: Vec<Var>,
+        outvars: Vec<Atom>,
+        eqns: Vec<JaxprEqn>,
+        effects: Effects,
+        debug_info: Option<DebugInfo>,
+        is_high: bool,
+        consts: Option<Vec<CoreIrValue>>,
+    ) -> Result<Self, JaxprError> {
+        let consts = consts.unwrap_or_default();
+        if !consts.is_empty() && consts.len() != constvars.len() {
+            return Err(JaxprError::Assertion {
+                message: "consts, when attached, must pair with constvars".to_owned(),
+            });
+        }
+        let mut all_invars = constvars.clone();
+        all_invars.extend(invars);
+        let mut debug_info = match debug_info {
+            Some(value) => value,
+            None => super::linear_util::_missing_debug_info("core.Jaxpr")
+                .map_err(JaxprError::Deprecation)?,
+        };
+        debug_info = debug_info
+            .resolve_result_paths()
+            .map_err(JaxprError::Source)?;
+        if !constvars.is_empty() && consts.is_empty() {
+            debug_info = shift_jaxpr_arg_names(&debug_info, constvars.len() as isize);
+        }
+        if runtime.enable_checks() {
+            debug_info.assert_arg_names(all_invars.len() - consts.len());
+        }
+        if runtime.enable_checks() {
+            debug_info.assert_result_paths(outvars.len());
+        }
+        Ok(Self {
+            inner: Arc::new(JaxprInner {
+                all_invars: Arc::new(RwLock::new(all_invars)),
+                outvars: Arc::new(RwLock::new(outvars)),
+                eqns: Arc::new(RwLock::new(eqns)),
+                effects: Arc::new(effects),
+                debug_info: Arc::new(debug_info),
+                is_high,
+                consts: Arc::new(RwLock::new(consts)),
+            }),
+        })
+    }
+
+    pub fn from_legacy(jaxpr: &Self, consts: Vec<CoreIrValue>) -> Result<Self, JaxprError> {
+        let all_len = jaxpr
+            .inner
+            .all_invars
+            .read()
+            .map_err(|_| JaxprError::Assertion {
+                message: "all_invars lock poisoned".to_owned(),
+            })?
+            .len();
+        if consts.len() > all_len {
+            return Err(JaxprError::Assertion {
+                message: "consts cannot exceed all_invars".to_owned(),
+            });
+        }
+        let old_len = jaxpr.num_consts();
+        let delta = old_len as isize - consts.len() as isize;
+        let debug_info = if delta == 0 {
+            jaxpr.inner.debug_info.clone()
+        } else {
+            Arc::new(shift_jaxpr_arg_names(&jaxpr.inner.debug_info, delta))
+        };
+        Ok(Self {
+            inner: Arc::new(JaxprInner {
+                all_invars: jaxpr.inner.all_invars.clone(),
+                outvars: jaxpr.inner.outvars.clone(),
+                eqns: jaxpr.inner.eqns.clone(),
+                effects: jaxpr.inner.effects.clone(),
+                debug_info,
+                is_high: jaxpr.inner.is_high,
+                consts: Arc::new(RwLock::new(consts)),
+            }),
+        })
+    }
+
+    pub fn all_invars(&self) -> SharedList<Var> {
+        self.inner.all_invars.clone()
+    }
+
+    pub fn constvars(&self) -> SharedList<Var> {
+        let count = self.num_consts();
+        let values = self
+            .inner
+            .all_invars
+            .read()
+            .expect("Jaxpr all_invars lock poisoned");
+        Arc::new(RwLock::new(values[..count].to_vec()))
+    }
+
+    pub fn consts(&self) -> SharedList<CoreIrValue> {
+        self.inner.consts.clone()
+    }
+
+    pub fn literals(&self) -> SharedList<CoreIrValue> {
+        self.consts()
+    }
+
+    pub fn invars(&self) -> SharedList<Var> {
+        let count = self.num_consts();
+        if count == 0 {
+            return self.inner.all_invars.clone();
+        }
+        let values = self
+            .inner
+            .all_invars
+            .read()
+            .expect("Jaxpr all_invars lock poisoned");
+        Arc::new(RwLock::new(values[count..].to_vec()))
+    }
+
+    pub fn outvars(&self) -> SharedList<Atom> {
+        self.inner.outvars.clone()
+    }
+
+    pub fn eqns(&self) -> SharedList<JaxprEqn> {
+        self.inner.eqns.clone()
+    }
+
+    pub fn effects(&self) -> Arc<Effects> {
+        self.inner.effects.clone()
+    }
+
+    pub fn debug_info(&self) -> Arc<DebugInfo> {
+        self.inner.debug_info.clone()
+    }
+
+    pub fn is_high(&self) -> bool {
+        self.inner.is_high
+    }
+
+    pub fn num_consts(&self) -> usize {
+        self.inner
+            .consts
+            .read()
+            .expect("Jaxpr consts lock poisoned")
+            .len()
+    }
+
+    pub fn jaxpr(&self) -> Self {
+        self.clone()
+    }
+
+    pub fn in_avals(&self) -> Vec<AbstractValueRef> {
+        self.invars()
+            .read()
+            .expect("Jaxpr invars lock poisoned")
+            .iter()
+            .map(Var::aval)
+            .collect()
+    }
+
+    pub fn out_avals(&self) -> Vec<AbstractValueRef> {
+        self.outvars()
+            .read()
+            .expect("Jaxpr outvars lock poisoned")
+            .iter()
+            .map(|atom| match atom {
+                Atom::Var(value) => value.aval(),
+                Atom::Literal(value) => value.aval(),
+            })
+            .collect()
+    }
+
+    pub fn with_consts(&self, consts: Vec<CoreIrValue>) -> Result<Self, JaxprError> {
+        if consts.len()
+            > self
+                .inner
+                .all_invars
+                .read()
+                .expect("Jaxpr all_invars lock poisoned")
+                .len()
+        {
+            return Err(JaxprError::Assertion {
+                message: "consts cannot exceed all_invars".to_owned(),
+            });
+        }
+        let delta = self.num_consts() as isize - consts.len() as isize;
+        let debug_info = if delta == 0 {
+            self.inner.debug_info.clone()
+        } else {
+            Arc::new(shift_jaxpr_arg_names(&self.inner.debug_info, delta))
+        };
+        Ok(Self {
+            inner: Arc::new(JaxprInner {
+                all_invars: self.inner.all_invars.clone(),
+                outvars: self.inner.outvars.clone(),
+                eqns: self.inner.eqns.clone(),
+                effects: self.inner.effects.clone(),
+                debug_info,
+                is_high: self.inner.is_high,
+                consts: Arc::new(RwLock::new(consts)),
+            }),
+        })
+    }
+
+    pub fn map_jaxpr<F>(&self, f: F) -> Result<Self, JaxprError>
+    where
+        F: FnOnce(&Self) -> Result<Self, JaxprError>,
+    {
+        let mapped = f(self)?;
+        let consts = self
+            .consts()
+            .read()
+            .expect("Jaxpr consts lock poisoned")
+            .clone();
+        Self::from_legacy(&mapped, consts)
+    }
+
+    pub fn replace(
+        &self,
+        runtime: &dyn JaxprConstructionRuntime,
+        replacement: JaxprReplacement,
+    ) -> Result<Self, JaxprError> {
+        let old_invars = self
+            .invars()
+            .read()
+            .expect("Jaxpr invars lock poisoned")
+            .clone();
+        let old_outvars = self
+            .outvars()
+            .read()
+            .expect("Jaxpr outvars lock poisoned")
+            .clone();
+        let invars = replacement
+            .invars
+            .clone()
+            .unwrap_or_else(|| Some(old_invars.clone()));
+        let outvars = replacement
+            .outvars
+            .clone()
+            .unwrap_or_else(|| Some(old_outvars.clone()));
+        let Some(invars) = invars else {
+            return Err(JaxprError::Assertion {
+                message: "invars cannot be None".to_owned(),
+            });
+        };
+        let Some(outvars) = outvars else {
+            return Err(JaxprError::Assertion {
+                message: "outvars cannot be None".to_owned(),
+            });
+        };
+        let mut debug_info = replacement
+            .debug_info
+            .clone()
+            .unwrap_or_else(|| (*self.inner.debug_info).clone());
+        if invars != old_invars || outvars != old_outvars {
+            debug_info = debug_info.with_unknown_names();
+        }
+        let constvars = replacement.constvars.clone().unwrap_or_else(|| {
+            Some(
+                self.constvars()
+                    .read()
+                    .expect("Jaxpr constvars lock poisoned")
+                    .clone(),
+            )
+        });
+        let Some(constvars) = constvars else {
+            return Err(JaxprError::Assertion {
+                message: "constvars cannot be None".to_owned(),
+            });
+        };
+        let consts = replacement.consts.clone().unwrap_or_else(|| {
+            if replacement.constvars.is_some() {
+                Some(Vec::new())
+            } else {
+                Some(
+                    self.consts()
+                        .read()
+                        .expect("Jaxpr consts lock poisoned")
+                        .clone(),
+                )
+            }
+        });
+        let Some(consts) = consts else {
+            return Err(JaxprError::Assertion {
+                message: "consts cannot be None".to_owned(),
+            });
+        };
+        let share_debug_info =
+            replacement.debug_info.is_none() && invars == old_invars && outvars == old_outvars;
+        let share_effects = replacement.effects.is_none();
+        let eqns = replacement.eqns.clone().unwrap_or_else(|| {
+            Some(
+                self.eqns()
+                    .read()
+                    .expect("Jaxpr eqns lock poisoned")
+                    .clone(),
+            )
+        });
+        let Some(eqns) = eqns else {
+            return Err(JaxprError::Assertion {
+                message: "eqns cannot be None".to_owned(),
+            });
+        };
+        let mut result = Self::new_normal(
+            runtime,
+            constvars,
+            invars,
+            replacement
+                .outvars
+                .clone()
+                .unwrap_or_else(|| {
+                    Some(
+                        self.outvars()
+                            .read()
+                            .expect("Jaxpr outvars lock poisoned")
+                            .clone(),
+                    )
+                })
+                .expect("outvars validated above"),
+            eqns,
+            replacement
+                .effects
+                .unwrap_or_else(|| (*self.inner.effects).clone()),
+            Some(debug_info),
+            replacement.is_high.unwrap_or(self.is_high()),
+            Some(consts),
+        )?;
+        if share_debug_info || share_effects {
+            let inner = Arc::get_mut(&mut result.inner).expect("new Jaxpr must be unique");
+            if share_debug_info {
+                inner.debug_info = self.inner.debug_info.clone();
+            }
+            if share_effects {
+                inner.effects = self.inner.effects.clone();
+            }
+        }
+        Ok(result)
+    }
+
+    /// Dynamic keyword-shaped replacement used to preserve source unknown-key
+    /// behavior. Normal replacements construct before reporting unknown keys;
+    /// the legacy `jaxpr=` branch reports them before construction.
+    pub fn replace_named(
+        &self,
+        runtime: &dyn JaxprConstructionRuntime,
+        fields: BTreeMap<String, JaxprField>,
+    ) -> Result<Self, JaxprError> {
+        let legacy = fields.contains_key("jaxpr");
+        let mut unknown = Vec::new();
+        if legacy {
+            let base = match fields.get("jaxpr") {
+                Some(JaxprField::Jaxpr(Some(value))) => value,
+                Some(JaxprField::Jaxpr(None)) => self,
+                Some(_) => {
+                    return Err(JaxprError::Assertion {
+                        message: "jaxpr must be a Jaxpr or None".to_owned(),
+                    });
+                }
+                None => self,
+            };
+            let consts = match fields.get("consts") {
+                Some(JaxprField::Consts(Some(value))) => value.clone(),
+                Some(JaxprField::Consts(None)) | None => base
+                    .consts()
+                    .read()
+                    .expect("Jaxpr consts lock poisoned")
+                    .clone(),
+                Some(_) => {
+                    return Err(JaxprError::Assertion {
+                        message: "consts must be a list or None".to_owned(),
+                    });
+                }
+            };
+            for name in fields.keys() {
+                if name != "jaxpr" && name != "consts" {
+                    unknown.push(name.clone());
+                }
+            }
+            if !unknown.is_empty() {
+                return Err(unknown_jaxpr_fields(unknown));
+            }
+            return Self::from_legacy(base, consts);
+        }
+
+        let mut replacement = JaxprReplacement::default();
+        for (name, field) in fields {
+            match (name.as_str(), field) {
+                ("constvars", JaxprField::Constvars(value)) => replacement.constvars = Some(value),
+                ("invars", JaxprField::Invars(value)) => replacement.invars = Some(value),
+                ("outvars", JaxprField::Outvars(value)) => replacement.outvars = Some(value),
+                ("eqns", JaxprField::Eqns(value)) => replacement.eqns = Some(value),
+                ("effects", JaxprField::Effects(value)) => replacement.effects = Some(value),
+                ("debug_info", JaxprField::DebugInfo(value)) => {
+                    replacement.debug_info = Some(value)
+                }
+                ("is_high", JaxprField::IsHigh(value)) => replacement.is_high = Some(value),
+                ("consts", JaxprField::Consts(value)) => replacement.consts = Some(value),
+                (name, _) => unknown.push(name.to_owned()),
+            }
+        }
+        let result = self.replace(runtime, replacement)?;
+        if unknown.is_empty() {
+            Ok(result)
+        } else {
+            Err(unknown_jaxpr_fields(unknown))
+        }
+    }
+}
+
+fn unknown_jaxpr_fields(mut names: Vec<String>) -> JaxprError {
+    names.sort();
+    JaxprError::ValueError {
+        message: format!("Unknown keyword arguments: {:?}", names),
+    }
+}
+
+fn shift_jaxpr_arg_names(debug_info: &DebugInfo, delta: isize) -> DebugInfo {
+    let Some(names) = debug_info.arg_names() else {
+        return debug_info.clone();
+    };
+    if delta == 0 {
+        return debug_info.clone();
+    }
+    let names = if delta > 0 {
+        let mut shifted = vec![String::new(); delta as usize];
+        shifted.extend(names.iter().cloned());
+        shifted
+    } else {
+        let start = ((-delta) as usize).min(names.len());
+        names[start..].to_vec()
+    };
+    debug_info.replace(DebugInfoReplacement {
+        arg_names: Some(Some(names)),
+        ..DebugInfoReplacement::default()
+    })
 }
 
 /// Errors returned by the bounded core shape/memory slice.

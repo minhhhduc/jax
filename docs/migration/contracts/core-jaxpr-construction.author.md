@@ -1,0 +1,54 @@
+# Core Jaxpr construction implementation
+
+Status: bounded construction/sharing slice implemented. Full Jaxpr tracing,
+equation effect resolution, primitive evaluation, pretty printing, native
+contexts, and external-NumPy literal operations remain active frontiers.
+
+## Source mapping
+
+Pinned source: `jax/_src/core.py` at
+`f89b64d60e936e8612f15d8d5dd0c0003d5007fb`.
+
+- `Jaxpr` lines 99-299 -> `src/_src/core.rs::Jaxpr`.
+- `_shift_arg_names` lines 303-310 -> `shift_jaxpr_arg_names`.
+- `JaxprEqn` lines 411-461 -> storage-only `JaxprEqn` and replacement.
+- `Var`/`DropVar` identity handles are reused from the preceding core slice.
+- `AbstractValue` handles are reused through `AbstractValueRef`.
+- `DebugInfo` is reused from `linear_util.rs`; no duplicate debug metadata was
+  added to core. SourceInfo/context remain opaque injected handles owned by
+  future source-shaped modules.
+
+## Implemented source behavior
+
+Normal construction allocates fresh all-invar/outvar/equation/const
+containers, copies shallow handles, resolves result paths before independent
+check reads, performs exact const pairing, and shifts names when unattached
+constvars become ordinary inputs. Legacy construction and `with_consts` share
+structure/effects/highness while copying constants and shifting names.
+
+Properties preserve the source's asymmetric shallow-container behavior:
+`constvars` is always a new prefix list; attached-const `invars` is a new
+suffix list; zero-const `invars` aliases `all_invars`. Normal replacement
+routes through the normal constructor, freshening structure lists while
+sharing unchanged effects/debug metadata. Input/output name invalidation uses
+list content identity semantics. Named replacement preserves normal
+constructor-before-unknown-key ordering and legacy unknown-key-before-legacy
+construction ordering.
+
+Literal handles preserve allocation identity in Atom equality and retain raw
+values without NumPy conversion. Equation replacement shares unchanged
+storage fields and stores primitive/source/context objects without invoking
+them. Primitive evaluation, SourceInfo, context interning, and literal
+pretty-print/hash providers are intentionally not faked.
+
+## Verification
+
+- `cargo fmt --all -- --check`
+- `cargo test --test core_jaxpr_test` (5 passed)
+- `cargo clippy --test core_jaxpr_test -- -D warnings`
+
+The focused tests cover check-read count, debug shifts and result-path order,
+const/invar slice-container identity, legacy/`with_consts` sharing and copied
+constants, normal replacement freshening/debug sharing/content invalidation,
+legacy and normal unknown-key order, map callback sharing, literal identity,
+and equation replacement identity.
