@@ -1,0 +1,235 @@
+use std::collections::BTreeMap;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+use jax::_src::core::{
+    AbstractValueRef, Atom, CoreIrValue, Jaxpr, JaxprConstructionRuntime, JaxprEqn,
+    JaxprEqnReplacement, JaxprError, JaxprField, JaxprReplacement, Literal, PrimitiveProvider,
+    SourceError, Var,
+};
+use jax::_src::effects::Effects;
+use jax::_src::linear_util::{DebugInfo, ResultPaths};
+
+#[derive(Default)]
+struct Runtime {
+    checks: bool,
+    reads: AtomicUsize,
+}
+
+impl JaxprConstructionRuntime for Runtime {
+    fn enable_checks(&self) -> bool {
+        self.reads.fetch_add(1, Ordering::SeqCst);
+        self.checks
+    }
+}
+
+struct Aval;
+
+impl jax::_src::core::AbstractValue for Aval {
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok("aval".to_owned())
+    }
+}
+
+struct Primitive;
+
+impl PrimitiveProvider for Primitive {
+    fn name(&self) -> Result<String, SourceError> {
+        Ok("test_primitive".to_owned())
+    }
+}
+
+fn debug(names: &[&str], result_count: usize) -> DebugInfo {
+    DebugInfo::new(
+        "test",
+        "test at file.py:1",
+        Some(names.iter().map(|name| (*name).to_owned()).collect()),
+        ResultPaths::known((0..result_count).map(|index| format!("result{index}"))),
+    )
+}
+
+fn var() -> Var {
+    Var::new(Aval)
+}
+
+fn base_jaxpr(runtime: &Runtime, attached_consts: bool) -> Jaxpr {
+    let constvar = var();
+    let invar = var();
+    Jaxpr::new_normal(
+        runtime,
+        vec![constvar.clone()],
+        vec![invar.clone()],
+        vec![Atom::Var(invar)],
+        Vec::new(),
+        Effects::new(),
+        Some(debug(&["input"], 1)),
+        false,
+        attached_consts.then(|| vec![Arc::new(11_i32) as CoreIrValue]),
+    )
+    .unwrap()
+}
+
+#[test]
+fn normal_properties_match_source_container_aliasing_and_debug_order() {
+    let runtime = Runtime {
+        checks: true,
+        ..Runtime::default()
+    };
+    let jaxpr = base_jaxpr(&runtime, false);
+    assert_eq!(runtime.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(jaxpr.all_invars().read().unwrap().len(), 2);
+    assert_eq!(jaxpr.constvars().read().unwrap().len(), 0);
+    assert_eq!(jaxpr.invars().read().unwrap().len(), 2);
+    assert!(Arc::ptr_eq(&jaxpr.all_invars(), &jaxpr.invars()));
+    assert_eq!(
+        jaxpr.debug_info().arg_names().unwrap().as_ref(),
+        &[String::new(), "input".to_owned()]
+    );
+
+    let sliced = jaxpr.constvars();
+    sliced.write().unwrap().push(var());
+    assert_eq!(jaxpr.all_invars().read().unwrap().len(), 2);
+
+    let attached = base_jaxpr(&runtime, true);
+    assert_eq!(attached.num_consts(), 1);
+    assert_eq!(attached.invars().read().unwrap().len(), 1);
+    assert!(!Arc::ptr_eq(&attached.all_invars(), &attached.invars()));
+}
+
+#[test]
+fn normal_constructor_resolves_result_paths_before_the_two_check_reads() {
+    let runtime = Runtime {
+        checks: true,
+        ..Runtime::default()
+    };
+    let resolved = Arc::new(AtomicUsize::new(0));
+    let result_paths = Arc::clone(&resolved);
+    let info = DebugInfo::new(
+        "test",
+        "test at file.py:1",
+        Some(vec!["input".to_owned()]),
+        ResultPaths::callable(move || {
+            result_paths.fetch_add(1, Ordering::SeqCst);
+            Ok(vec!["result0".to_owned()])
+        }),
+    );
+    let invar = var();
+    let jaxpr = Jaxpr::new_normal(
+        &runtime,
+        Vec::new(),
+        vec![invar.clone()],
+        vec![Atom::Var(invar)],
+        Vec::new(),
+        Effects::new(),
+        Some(info),
+        false,
+        None,
+    )
+    .unwrap();
+    assert_eq!(resolved.load(Ordering::SeqCst), 1);
+    assert_eq!(runtime.reads.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        jaxpr.debug_info().result_paths().as_slice().unwrap(),
+        ["result0"]
+    );
+}
+
+#[test]
+fn legacy_and_with_consts_share_structure_but_copy_constants() {
+    let runtime = Runtime::default();
+    let base = base_jaxpr(&runtime, true);
+    let legacy = Jaxpr::from_legacy(&base, vec![Arc::new(22_i32)]).unwrap();
+    assert!(Arc::ptr_eq(&base.all_invars(), &legacy.all_invars()));
+    assert!(Arc::ptr_eq(&base.outvars(), &legacy.outvars()));
+    assert!(Arc::ptr_eq(&base.eqns(), &legacy.eqns()));
+    assert!(Arc::ptr_eq(&base.effects(), &legacy.effects()));
+    assert!(!Arc::ptr_eq(&base.consts(), &legacy.consts()));
+    assert_eq!(
+        legacy.debug_info().arg_names().unwrap().as_ref(),
+        &["input".to_owned()]
+    );
+
+    let same = base.with_consts(vec![Arc::new(33_i32)]).unwrap();
+    assert!(Arc::ptr_eq(&base.all_invars(), &same.all_invars()));
+    assert!(Arc::ptr_eq(&base.debug_info(), &same.debug_info()));
+    assert!(!Arc::ptr_eq(&base.consts(), &same.consts()));
+
+    let unclamped = base_jaxpr(&runtime, false);
+    let fully_const =
+        Jaxpr::from_legacy(&unclamped, vec![Arc::new(1_i32), Arc::new(2_i32)]).unwrap();
+    assert_eq!(fully_const.debug_info().arg_names().unwrap().len(), 0);
+}
+
+#[test]
+fn normal_replace_freshens_lists_but_shares_unchanged_effects_and_debug() {
+    let runtime = Runtime::default();
+    let base = base_jaxpr(&runtime, true);
+    let replaced = base.replace(&runtime, JaxprReplacement::default()).unwrap();
+    assert!(!Arc::ptr_eq(&base.all_invars(), &replaced.all_invars()));
+    assert!(!Arc::ptr_eq(&base.outvars(), &replaced.outvars()));
+    assert!(!Arc::ptr_eq(&base.eqns(), &replaced.eqns()));
+    assert!(Arc::ptr_eq(&base.effects(), &replaced.effects()));
+    assert!(Arc::ptr_eq(&base.debug_info(), &replaced.debug_info()));
+
+    let equal_invars = base.invars().read().unwrap().clone();
+    let replacement = JaxprReplacement {
+        invars: Some(Some(equal_invars)),
+        ..JaxprReplacement::default()
+    };
+    let same_names = base.replace(&runtime, replacement).unwrap();
+    assert!(Arc::ptr_eq(&base.debug_info(), &same_names.debug_info()));
+
+    let changed = JaxprReplacement {
+        invars: Some(Some(vec![var()])),
+        ..JaxprReplacement::default()
+    };
+    let unknown_names = base.replace(&runtime, changed).unwrap();
+    assert!(unknown_names.debug_info().arg_names().is_none());
+}
+
+#[test]
+fn map_and_named_replace_preserve_source_order_and_unknown_boundaries() {
+    let runtime = Runtime::default();
+    let base = base_jaxpr(&runtime, true);
+    let mapped = base.map_jaxpr(|jaxpr| Ok(jaxpr.clone())).unwrap();
+    assert!(Arc::ptr_eq(&base.all_invars(), &mapped.all_invars()));
+    assert!(!Arc::ptr_eq(&base.consts(), &mapped.consts()));
+
+    let mut normal_fields = BTreeMap::new();
+    normal_fields.insert("unknown".to_owned(), JaxprField::IsHigh(true));
+    let error = base.replace_named(&runtime, normal_fields).unwrap_err();
+    assert!(matches!(error, JaxprError::ValueError { .. }));
+
+    let mut legacy_fields = BTreeMap::new();
+    legacy_fields.insert("jaxpr".to_owned(), JaxprField::Jaxpr(None));
+    legacy_fields.insert("unknown".to_owned(), JaxprField::IsHigh(true));
+    let error = base.replace_named(&runtime, legacy_fields).unwrap_err();
+    assert!(matches!(error, JaxprError::ValueError { .. }));
+}
+
+#[test]
+fn literal_and_equation_replacement_preserve_identity_storage() {
+    let literal = Literal::new(Arc::new(1_i128), AbstractValueRef::new(Aval));
+    let atom = Atom::Literal(literal.clone());
+    assert_eq!(atom, Atom::Literal(literal.clone()));
+    assert_ne!(
+        atom,
+        Atom::Literal(Literal::new(Arc::new(1_i128), AbstractValueRef::new(Aval)))
+    );
+
+    let primitive = jax::_src::core::PrimitiveRef::new(Primitive);
+    let eqn = JaxprEqn::new(
+        vec![atom],
+        vec![var()],
+        primitive.clone(),
+        BTreeMap::new(),
+        Effects::new(),
+        Arc::new("source-info"),
+        Arc::new("context"),
+    );
+    let replaced = eqn.replace(JaxprEqnReplacement::default());
+    assert!(Arc::ptr_eq(&eqn.invars(), &replaced.invars()));
+    assert!(Arc::ptr_eq(&eqn.outvars(), &replaced.outvars()));
+    assert!(eqn.primitive().same_identity(&replaced.primitive()));
+    assert_eq!(primitive.name().unwrap(), "test_primitive");
+}
