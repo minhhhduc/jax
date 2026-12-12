@@ -6,6 +6,7 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -30,6 +31,7 @@ pub enum CoreIrError {
     NotImplemented { method: &'static str },
     UnsupportedProvider { operation: &'static str },
     ValueError { message: String },
+    KeyError { key: Var },
     Source(SourceError),
 }
 
@@ -38,6 +40,7 @@ impl CoreIrError {
         match self {
             Self::NotImplemented { .. } => Some(SourceErrorClass::NotImplementedError),
             Self::ValueError { .. } => Some(SourceErrorClass::ValueError),
+            Self::KeyError { .. } => Some(SourceErrorClass::KeyError),
             Self::Source(error) => Some(error.class),
             Self::UnsupportedProvider { .. } => None,
         }
@@ -55,7 +58,21 @@ impl fmt::Display for CoreIrError {
                 )
             }
             Self::ValueError { message } => formatter.write_str(message),
+            // Var formatting can itself fail through its aval provider. Use
+            // `try_source_message` when the source diagnostic is required.
+            Self::KeyError { .. } => formatter.write_str("KeyError"),
             Self::Source(error) => error.fmt(formatter),
+        }
+    }
+}
+
+impl CoreIrError {
+    /// Render a source-facing diagnostic without losing fallible Var repr
+    /// errors. Non-key errors use their ordinary non-fallible display form.
+    pub fn try_source_message(&self) -> Result<String, SourceError> {
+        match self {
+            Self::KeyError { key } => key.try_repr(),
+            _ => Ok(self.to_string()),
         }
     }
 }
@@ -1003,6 +1020,46 @@ pub fn last_used(jaxpr: &Jaxpr) -> IndexMap<Var, Option<JaxprEqn>> {
         }
     }
     last_used
+}
+
+/// Remove variables whose final use is the supplied equation.
+///
+/// Input atoms are snapshotted while the equation lock is held, then all
+/// equation guards are released before environment values are removed. The
+/// source set iteration order is intentionally unspecified; no sorting is
+/// imposed here. Earlier deletions remain if a later lookup or deletion fails.
+#[allow(clippy::mutable_key_type)]
+pub fn clean_up_dead_vars<V>(
+    eqn: &JaxprEqn,
+    env: &mut IndexMap<Var, V>,
+    last_used: &IndexMap<Var, Option<JaxprEqn>>,
+) -> Result<(), CoreIrError> {
+    let invars_handle = eqn.invars();
+    let invars = invars_handle
+        .read()
+        .expect("Jaxpr eqn invars lock poisoned");
+    let vars: HashSet<Var> = invars
+        .iter()
+        .filter_map(|atom| match atom {
+            Atom::Var(var) => Some(var.clone()),
+            Atom::Literal(_) => None,
+        })
+        .collect();
+    drop(invars);
+
+    for var in vars {
+        let Some(last_eqn) = last_used.get(&var) else {
+            return Err(CoreIrError::KeyError { key: var });
+        };
+        if last_eqn
+            .as_ref()
+            .is_some_and(|last_eqn| last_eqn.is_same(eqn))
+            && env.shift_remove(&var).is_none()
+        {
+            return Err(CoreIrError::KeyError { key: var });
+        }
+    }
+    Ok(())
 }
 
 #[derive(Clone)]
