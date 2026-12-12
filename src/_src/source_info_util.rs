@@ -12,7 +12,7 @@ use num_bigint::{BigInt, Sign};
 
 use super::core::{SourceError, SourceErrorClass};
 use super::deprecations::python_repr;
-use super::util::PyIndex;
+use super::util::{IndexProtocol, PyIndex};
 
 /// A source name-stack scope.
 ///
@@ -258,10 +258,38 @@ impl NameStack {
         stop: Option<&dyn PyIndex>,
         step: Option<&dyn PyIndex>,
     ) -> Result<Self, SourceError> {
+        self.slice_values(
+            start.map(PyIndex::to_bigint),
+            stop.map(PyIndex::to_bigint),
+            step.map(PyIndex::to_bigint),
+        )
+    }
+
+    /// Apply slice semantics through the fallible source `__index__` protocol.
+    ///
+    /// Providers are queried in source order: step, then start, then stop.
+    /// A provider error is returned unchanged, before any clamping or step
+    /// validation occurs.
+    pub fn slice_protocol(
+        &self,
+        start: Option<&dyn IndexProtocol>,
+        stop: Option<&dyn IndexProtocol>,
+        step: Option<&dyn IndexProtocol>,
+    ) -> Result<Self, SourceError> {
+        let step = step.map(IndexProtocol::source_index).transpose()?;
+        let start = start.map(IndexProtocol::source_index).transpose()?;
+        let stop = stop.map(IndexProtocol::source_index).transpose()?;
+        self.slice_values(start, stop, step)
+    }
+
+    fn slice_values(
+        &self,
+        start: Option<BigInt>,
+        stop: Option<BigInt>,
+        step: Option<BigInt>,
+    ) -> Result<Self, SourceError> {
         let length = BigInt::from(self.stack.len());
-        let step = step
-            .map(PyIndex::to_bigint)
-            .unwrap_or_else(|| BigInt::from(1));
+        let step = step.unwrap_or_else(|| BigInt::from(1));
         if step == BigInt::from(0_u8) {
             return Err(SourceError::new(
                 SourceErrorClass::ValueError,
@@ -271,13 +299,13 @@ impl NameStack {
 
         let (start, stop) = if step.sign() == Sign::Minus {
             (
-                slice_start(start, &length, true),
-                slice_stop(stop, &length, true),
+                slice_start(start.as_ref(), &length, true),
+                slice_stop(stop.as_ref(), &length, true),
             )
         } else {
             (
-                slice_start(start, &length, false),
-                slice_stop(stop, &length, false),
+                slice_start(start.as_ref(), &length, false),
+                slice_stop(stop.as_ref(), &length, false),
             )
         };
 
@@ -349,7 +377,12 @@ impl NameStack {
             .map(NameStackEntry::source_repr)
             .collect::<Vec<_>>()
             .join(", ");
-        format!("NameStack(stack=({entries},))")
+        let tuple = if self.stack.len() == 1 {
+            format!("({entries},)")
+        } else {
+            format!("({entries})")
+        };
+        format!("NameStack(stack={tuple})")
     }
 }
 
@@ -406,14 +439,14 @@ impl<'b> Add<&'b NameStack> for &NameStack {
     }
 }
 
-fn slice_start(bound: Option<&dyn PyIndex>, length: &BigInt, reverse: bool) -> BigInt {
+fn slice_start(bound: Option<&BigInt>, length: &BigInt, reverse: bool) -> BigInt {
     let default = if reverse {
         length - 1_u8
     } else {
         BigInt::from(0_u8)
     };
     let Some(bound) = bound else { return default };
-    let bound = bound.to_bigint();
+    let bound = bound.clone();
     if reverse {
         if bound >= *length {
             length - 1_u8
@@ -435,14 +468,14 @@ fn slice_start(bound: Option<&dyn PyIndex>, length: &BigInt, reverse: bool) -> B
     }
 }
 
-fn slice_stop(bound: Option<&dyn PyIndex>, length: &BigInt, reverse: bool) -> BigInt {
+fn slice_stop(bound: Option<&BigInt>, length: &BigInt, reverse: bool) -> BigInt {
     let default = if reverse {
         BigInt::from(-1_i8)
     } else {
         length.clone()
     };
     let Some(bound) = bound else { return default };
-    let bound = bound.to_bigint();
+    let bound = bound.clone();
     if reverse {
         if bound >= *length {
             length - 1_u8

@@ -13,7 +13,7 @@ follows:
 | `Transform(name)` | `Transform::new`, `Transform::name` | Immutable name; source-style repr; equality/hash by tuple field |
 | `NameStack(stack=())` | `NameStack::new`, `Default` | Private immutable storage and read-only `stack()` view |
 | `NameStack.extend` / `.transform` | `NameStack::extend` / `.transform` | Fresh value, preserved order, no input mutation |
-| `NameStack.__getitem__(slice)` | `NameStack::slice` / `slice_bigints` | Python start/stop/step defaults, negative bounds, arbitrary-width bounds, reverse steps, zero-step `ValueError` |
+| `NameStack.__getitem__(slice)` | `NameStack::slice` / `slice_protocol` / `slice_bigints` | Python start/stop/step defaults, negative bounds, arbitrary-width bounds, reverse steps, zero-step `ValueError`; fallible `__index__` providers are queried step/start/stop |
 | `NameStack.__len__` | `NameStack::len` | Entry count |
 | `NameStack.__add__` / `__radd__` | `add`, `radd`, `Add` implementations | Fresh concatenation preserving left/right order |
 | `NameStack.__str__` | `Display` | Reverse traversal, transform wrapping of the latest name, slash joining |
@@ -34,7 +34,16 @@ form supports both `new_name_stack!()` and `new_name_stack!(name)` under
 
 Slice endpoints remain arbitrary precision until source clamping. A zero
 step returns `SourceErrorClass::ValueError` with the source text
-`slice step cannot be zero`. Integer indexing is intentionally not invented.
+`slice step cannot be zero`. Integer indexing is intentionally not invented:
+the pinned annotation is slice-only even though Python's runtime may accept an
+integer through dynamic dispatch. The Rust adaptation exposes only the typed
+slice path.
+
+The infallible `PyIndex` path and fallible `IndexProtocol` path share the same
+arbitrary-precision normalization. `slice_protocol` converts providers in
+source order (step, start, stop), returns the original `SourceError` without
+normalization on failure, and only then applies zero-step validation and
+clamping.
 
 ## Untranslated remainder
 
