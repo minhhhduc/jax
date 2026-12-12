@@ -6,23 +6,29 @@ or whole-project completion.
 
 ## Current assignments
 
-Active dispatch after restoring the exact Primitive candidate:
+Active dispatch after bounded helper deactivation and Primitive integration:
 
-- `primitive_state_exact_review` independently checks committed `0f6f57b` in
-  `.worktrees/core-primitive-state`. A later uncommitted simplification broke
-  constructor identity; restoration matched the original committed blobs and
-  passed 44 focused tests, Clippy, and formatting. The author is interrupted.
-  Bind/tracing/callback initialization remains active.
-- `helper_graph_gate_prepare` verifies the seven-root completion audit against
-  decorator support, exact descendants, union-boundary edges, source hashes,
-  and the isolated Rust index. It prepares evidence only; root owns mutations.
-- `jaxpr_traversal_impl` implements lazy `jaxprs_in_params` and `subjaxprs` in
-  `.worktrees/core-traversal`, using the coordinator decisions in
-  `contracts/core-jaxpr-traversal.md`. It preserves live values and equation
-  lists, tuple discrimination, provider failures, and function/macro forms.
+- `jaxpr_traversal_review` rechecks the standard-iterator correction `695b41e`
+  in `.worktrees/core-traversal`. Ten focused tests pass; independent acceptance
+  is pending. Draft tracking: https://github.com/minhhhduc/jax/pull/2.
+- `primitive_state_exact_review` implements the corrected GenericEffect and
+  standalone abstract-evaluation wrappers in `.worktrees/core-generic-effects`.
+  The final stored Primitive callback ABI remains outside that assignment.
+- `util_names_axis` translates callable metadata helpers and `maybe_named_axis`
+  in `.worktrees/util-callable-names`, preserving provider errors and fallbacks.
 
-All three use GPT-5.6 Luna with high reasoning. The primary Rust source is
-unchanged from the latest indexed checkpoint; branch-only code is excluded.
+Primitive `0f6f57b` and its independent acceptance are integrated as `40baafd`
+and `8b24367`. Root workspace checks and the required isolated index refresh
+are pending. Bind/tracing/callback initialization remains active. The restored
+candidate passed 44 focused tests; the earlier uncommitted identity regression
+was excluded. Draft tracking: https://github.com/minhhhduc/jax/pull/1.
+
+The helper graph transaction is complete for five roots and 25 new nodes,
+bringing the working graph to 160 deactive nodes. Store/EqualStore and their
+property decorators remain active because their macros are unimplemented.
+
+All three use GPT-5.6 Luna with high reasoning. The primary Rust index must be
+refreshed for the integrated Primitive source; branch-only work is excluded.
 
 Latest integrated checkpoint: ordered/shared equation params through
 `48c34c1`, with **428 passing tests across 46 result summaries**, formatting,

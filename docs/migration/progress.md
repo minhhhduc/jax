@@ -7,12 +7,13 @@ there is no whole-project completion claim.
 
 ## Current state
 
-Current live work: exact-candidate Primitive state re-review, helper graph-gate
-preparation, and Jaxpr traversal implementation; see `dispatch.md`. The Primitive
-candidate `0f6f57b` is saved on its remote branch and in
-[draft PR #1](https://github.com/minhhhduc/jax/pull/1), pending acceptance and
-integration. This follows the saved 428-test checkpoint and does not imply
-native policy acceptance or a finished Primitive interpreter.
+Current live work: Jaxpr traversal fix re-review, GenericEffect/wrapper
+implementation, and util callable-name/axis translation; see `dispatch.md`.
+Accepted Primitive state is integrated as `40baafd` with review `8b24367`;
+root workspace checks and Rust index refresh are pending. Its saved source
+branch remains tracked in [draft PR #1](https://github.com/minhhhduc/jax/pull/1).
+This follows the saved 428-test checkpoint and does not imply native policy
+acceptance or a finished Primitive interpreter.
 
 Latest verified canonical state (superseding the historical counts below):
 **160 deactive / 285,374 active nodes**, and **138 deactive / 355,009 active
