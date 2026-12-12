@@ -73,8 +73,19 @@ sections below, not as current agent assignments.
 The latest integrated Store checkpoint passed **372 tests across 42 result
 summaries**, workspace formatting, and strict workspace Clippy. Receipt:
 `.gitnexus/rust-jax/leader-workspace-stores-integrated-summary-20261212.json`.
-The Rust index is awaiting a source-current guarded refresh; branch-only
-client, constructor, and NameStack work is intentionally absent from it.
+The guarded primary-checkout Rust refresh at `485ed6f` passed with 277 files
+and 6,072 nodes, unchanged upstream checksums, zero cycles/excluded paths,
+and resolved requested symbol identities. Receipt:
+`.gitnexus/rust-jax/leader-stores-integrated-gates-verified-20261212.json`.
+Branch-only client, constructor, and NameStack work is intentionally absent.
+
+Next ready work: the root sentinel-identity finding in
+`reviews/linear-util-marker.review.md` requires a Store fix and independent
+review before any Store deactivation. A clean `work/linear-aux` worktree at
+`.worktrees/linear-aux`, based on `485ed6f`, is prepared for the source-defined
+`merge_linear_aux` slice when an agent slot becomes available. It is not yet
+assigned or implemented. Existing constructor, client, and NameStack fixes
+retain priority; ready work is not a completion claim.
 
 The current pre-review snapshot passed 329 tests across 38 result summaries,
 workspace formatting, and strict workspace Clippy for libraries/tests/binaries.

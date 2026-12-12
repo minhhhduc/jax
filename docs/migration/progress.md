@@ -99,11 +99,20 @@ are integrated as `5110f29`, `3c2341b`, and review commit `0f2eb43`. Their
 integrated checkpoint passed **372 tests across 42 result summaries**,
 workspace formatting, and strict workspace Clippy. Receipt:
 `.gitnexus/rust-jax/leader-workspace-stores-integrated-summary-20261212.json`.
-These bounded deliveries do not
-complete their parent modules or authorize graph deactivation.
+These bounded deliveries do not complete their parent modules or authorize
+graph deactivation. A later root source review identified an additional open
+Store sentinel-identity finding in `reviews/linear-util-marker.review.md`;
+the passing checkpoint did not exercise that case. All Store candidates
+remain active pending a fix and independent review.
 
-The Rust index predates these integrations and must be refreshed before
-claiming current structural inspection. The upstream index is preserved.
+The subsequent guarded Rust refresh at `485ed6f` retained **277 files and
+6,072 nodes**, with upstream metadata/database checksums unchanged. Local MCP
+inspection found zero cycles, zero excluded reference/worktree/build paths,
+all seven requested source/test paths, and four exact symbol identities.
+Ambiguous names were resolved with UIDs; inferred edges and cross-language
+gaps remain subject to source inspection. Receipt:
+`.gitnexus/rust-jax/leader-stores-integrated-gates-verified-20261212.json`.
+Branch-only work is absent from this primary-checkout index by design.
 External NumPy is excluded from the port and runtime dependencies; **JAX's
 own `jax.numpy` remains fully required** under R-20.
 

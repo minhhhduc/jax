@@ -11,6 +11,14 @@ Depgraph is a persistent navigation aid for locating source symbols, following d
 - Ancestors are recomputed: an ancestor is `active` when any directly owned child is active, otherwise `deactive`. Parent status is therefore an aggregate, not an independent task flag.
 - Every edge is recomputed: it is `deactive` only when both endpoint nodes are deactive. Edges crossing between active and deactive nodes remain active.
 - Deactivation is a stored flag, not deletion. It does not prove that a dependency is unused or that the corresponding Rust code is complete.
+- MCP continuation revisions are specific to the query kind and filters:
+  `get_graph_info`, `get_node`, `get_children`, `get_edges`, and mutations do
+  not return interchangeable revision tokens. Start each distinct query
+  without `expected_revision`, then reuse that query's returned token only
+  for its continuation pages. Passing a mutation token to `get_node` can
+  report `STALE_RESULT` even when the graph file is unchanged. Use the
+  persisted graph checksum and exact state verification for comparisons
+  across query kinds.
 
 These behaviors were checked against the installed depgraph implementation. Recheck them after tool upgrades rather than assuming a future version has identical propagation rules.
 
