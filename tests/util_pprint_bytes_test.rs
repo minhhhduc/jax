@@ -31,6 +31,17 @@ fn float_negative_exponents_use_python_tuple_indexing() {
 }
 
 #[test]
+fn float_scaling_precedes_prefix_lookup_and_reports_zero_division() {
+    let error = pprint_bytes(f64::from_bits(1)).expect_err("scaling denominator underflows");
+    assert_eq!(error.class(), PprintBytesErrorClass::ZeroDivisionError);
+    assert_eq!(error.message(), "float division by zero");
+
+    let error = pprint_bytes(1e-18_f64).expect_err("prefix tuple index must still underflow");
+    assert_eq!(error.class(), PprintBytesErrorClass::IndexError);
+    assert_eq!(error.message(), "tuple index out of range");
+}
+
+#[test]
 fn float_special_values_and_signed_zero_preserve_source_errors() {
     assert_eq!(pprint_bytes(-0.0_f64).unwrap(), "0.00B");
     let nan = pprint_bytes(f64::NAN).expect_err("NaN floor conversion");

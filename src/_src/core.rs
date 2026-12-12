@@ -668,6 +668,8 @@ pub enum SourceErrorClass {
     TypeError,
     IndexError,
     ValueError,
+    OverflowError,
+    ZeroDivisionError,
     KeyError,
     NotImplementedError,
     JaxTypeError,
@@ -723,6 +725,14 @@ impl SourceError {
         self.cause
             .as_deref()
             .map(|error| error as &(dyn Error + 'static))
+    }
+
+    pub const fn class(&self) -> SourceErrorClass {
+        self.class
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
     }
 }
 
