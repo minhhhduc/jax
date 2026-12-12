@@ -420,16 +420,20 @@ pub struct PjrtKeyValueError {
 }
 
 impl PjrtKeyValueError {
-    /// Construct a provider failure. PJRT code zero denotes success and is
-    /// rejected because returning it as an error pointer would be normalized
-    /// to a null success by the pinned C++ `StatusToPjRtError` helper.
+    /// Construct a provider failure. PJRT code zero denotes success and the
+    /// pinned callback enum has no values outside 0 through 16; invalid input
+    /// is rejected before it can reach the foreign callback factory.
     pub fn new(
         code: i32,
         message: impl Into<Vec<u8>>,
     ) -> Result<Self, PjrtKeyValueErrorConstructionError> {
         let message = message.into();
-        if code == 0 {
-            return Err(PjrtKeyValueErrorConstructionError::SuccessCode { message });
+        if !(1..=16).contains(&code) {
+            return Err(if code == 0 {
+                PjrtKeyValueErrorConstructionError::SuccessCode { message }
+            } else {
+                PjrtKeyValueErrorConstructionError::InvalidCode { code, message }
+            });
         }
         Ok(Self { code, message })
     }
@@ -446,6 +450,7 @@ impl PjrtKeyValueError {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PjrtKeyValueErrorConstructionError {
     SuccessCode { message: Vec<u8> },
+    InvalidCode { code: i32, message: Vec<u8> },
 }
 
 impl fmt::Display for PjrtKeyValueErrorConstructionError {
@@ -454,18 +459,35 @@ impl fmt::Display for PjrtKeyValueErrorConstructionError {
             Self::SuccessCode { .. } => {
                 f.write_str("PJRT key-value provider error code 0 is success")
             }
+            Self::InvalidCode { code, .. } => {
+                write!(
+                    f,
+                    "PJRT key-value provider error code {code} is outside 1..=16"
+                )
+            }
         }
     }
 }
 
 impl PjrtKeyValueErrorConstructionError {
     pub fn code(&self) -> i32 {
-        0
+        match self {
+            Self::SuccessCode { .. } => 0,
+            Self::InvalidCode { code, .. } => *code,
+        }
     }
 
     pub fn message(&self) -> &[u8] {
         match self {
             Self::SuccessCode { message } => message,
+            Self::InvalidCode { message, .. } => message,
+        }
+    }
+
+    pub fn invalid_code(&self) -> Option<i32> {
+        match self {
+            Self::SuccessCode { .. } => None,
+            Self::InvalidCode { code, .. } => Some(*code),
         }
     }
 }
