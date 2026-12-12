@@ -124,13 +124,40 @@ fn second_non_store_error_propagates_after_first_store_error() {
 }
 
 #[test]
-fn wrapped_store_exception_is_classified_without_reading_message() {
+fn wrapper_with_store_exception_cause_propagates_without_calling_second() {
     let first = Store::<i32>::new();
-    let second = Store::new();
-    second.store(7).unwrap();
     let wrapped = WrappedStoreException(first.val().unwrap_err());
-    let (from_first, value) =
-        merge_linear_aux(|| Err::<Arc<i32>, _>(wrapped), || second.val()).unwrap();
-    assert!(!from_first);
-    assert_eq!(*value, 7);
+    let second_calls = Arc::new(Mutex::new(0_u8));
+    let observed = Arc::clone(&second_calls);
+    let error = merge_linear_aux(
+        || Err::<Arc<i32>, _>(wrapped),
+        move || {
+            *observed.lock().unwrap() += 1;
+            Ok::<Arc<i32>, StoreException>(Arc::new(7_i32))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(*second_calls.lock().unwrap(), 0);
+    let wrapped = error.downcast_ref::<WrappedStoreException>().unwrap();
+    assert_eq!(wrapped.to_string(), "Store empty");
+    assert_eq!(wrapped.source().unwrap().to_string(), "Store empty");
+}
+
+#[test]
+fn wrapper_with_store_exception_cause_from_second_propagates() {
+    let first = Store::<i32>::new();
+    let second = Store::<i32>::new();
+    let wrapped = WrappedStoreException(second.val().unwrap_err());
+    let second_calls = Arc::new(Mutex::new(0_u8));
+    let observed = Arc::clone(&second_calls);
+    let error = merge_linear_aux(
+        || first.val(),
+        move || {
+            *observed.lock().unwrap() += 1;
+            Err::<Arc<i32>, _>(wrapped)
+        },
+    )
+    .unwrap_err();
+    assert_eq!(*second_calls.lock().unwrap(), 1);
+    assert!(error.downcast_ref::<WrappedStoreException>().is_some());
 }

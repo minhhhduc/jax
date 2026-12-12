@@ -283,8 +283,8 @@ impl<T> Default for Store<T> {
 /// second callback must be attempted; any other error propagates immediately.
 /// A successful first read still probes the second callback once to ensure it
 /// is empty. Concrete error identity is retained in the boxed provider
-/// boundary, while StoreException classification uses downcasting rather than
-/// display text.
+/// boundary, while StoreException classification uses the outer concrete
+/// error identity rather than display text or an arbitrary source chain.
 pub fn merge_linear_aux<T, F1, F2, E1, E2>(
     aux1: F1,
     aux2: F2,
@@ -315,16 +315,8 @@ where
 }
 
 fn is_store_exception<E: std::error::Error + 'static>(error: &E) -> bool {
-    let mut current: &(dyn std::error::Error + 'static) = error;
-    loop {
-        if current.downcast_ref::<StoreException>().is_some() {
-            return true;
-        }
-        let Some(source) = current.source() else {
-            return false;
-        };
-        current = source;
-    }
+    let error = error as &(dyn std::error::Error + 'static);
+    error.downcast_ref::<StoreException>().is_some()
 }
 
 /// Equality-aware single-assignment storage.
