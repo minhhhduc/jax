@@ -96,23 +96,31 @@ fn callable_is_evaluated_once_only_by_resolution_and_keeps_errors() {
 
 #[test]
 fn fallible_checks_preserve_initial_and_callable_source_repr_boundaries() {
+    let marker = initial_result_paths();
+    let marker_repr = marker.try_source_repr().unwrap();
+    let marker_clone_repr = marker.clone().try_source_repr().unwrap();
+    assert_eq!(marker_repr, marker_clone_repr);
     let initial = DebugInfo::new(
         "jit",
         "f",
         Some(vec!["x".to_owned()]),
-        ResultPaths::initial(),
+        ResultPaths::Initial(marker),
     );
     let initial_arg = initial.try_assert_arg_names(0).unwrap_err();
     assert_eq!(initial_arg.class, SourceErrorClass::AssertionError);
     assert_eq!(
         initial_arg.to_string(),
-        "(0, DebugInfo(traced_for='jit', func_src_info='f', arg_names=('x',), result_paths=InitialResultPaths()))"
+        format!(
+            "(0, DebugInfo(traced_for='jit', func_src_info='f', arg_names=('x',), result_paths={marker_repr}))"
+        )
     );
     let initial_result = initial.try_assert_result_paths(1).unwrap_err();
     assert_eq!(initial_result.class, SourceErrorClass::AssertionError);
     assert_eq!(
         initial_result.to_string(),
-        "(1, DebugInfo(traced_for='jit', func_src_info='f', arg_names=('x',), result_paths=InitialResultPaths()))"
+        format!(
+            "DebugInfo(traced_for='jit', func_src_info='f', arg_names=('x',), result_paths={marker_repr})"
+        )
     );
 
     let callable = DebugInfo::new(
@@ -128,7 +136,7 @@ fn fallible_checks_preserve_initial_and_callable_source_repr_boundaries() {
     assert_eq!(callable_error.class, SourceErrorClass::AssertionError);
     assert_eq!(
         callable_error.to_string(),
-        "(0, DebugInfo(traced_for='jit', func_src_info='f', arg_names=('x',), result_paths=source_callable_repr()))"
+        "DebugInfo(traced_for='jit', func_src_info='f', arg_names=('x',), result_paths=source_callable_repr())"
     );
 
     let repr_failure = DebugInfo::new(

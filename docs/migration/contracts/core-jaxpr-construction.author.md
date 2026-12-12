@@ -52,8 +52,11 @@ when `jaxpr` changes and `consts` is omitted or explicitly `None`.
 Opaque dynamic values use `JaxprField::with_source_repr` rather than inferred
 Rust debug output. Deferred result paths use
 `ResultPaths::callable_with_repr` when public assertion diagnostics need to
-render the otherwise opaque callback identity; the normal Jaxpr constructor
-resolves callbacks before checking.
+render the otherwise opaque callback identity. The initial-result marker uses
+the real shared Rust identity address with the source module/class path as an
+explicit Rust-owned adaptation of Python's default object repr; callers may
+override its repr at a source boundary. The normal Jaxpr constructor resolves
+callbacks before checking.
 
 Literal handles preserve allocation identity in Atom equality and retain raw
 values without NumPy conversion. Equation replacement shares unchanged
