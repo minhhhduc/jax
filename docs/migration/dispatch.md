@@ -20,14 +20,16 @@ Current production work:
   Earlier completed assignments are historical, not assumed still running.
 - `fix_core_jaxpr` works in `.worktrees/core-ir` on `work/core-ir`, fixing
   the four independent findings on constructor commit `96c42ea`.
-- `fix_pjrt_client` works in `.worktrees/pjrt-native` on `work/pjrt-native`,
-  fixing callback failure handling and client verification findings on `9e7dc58`.
-- `review_core_jaxpr` now independently reviews NameStack commit `aa270aa`
-  in `.worktrees/source-info` on `work/source-info` while the constructor
-  fixes are implemented in the other worktree.
+- `fix_pjrt_client` now translates the independent `merge_linear_aux` slice
+  in `.worktrees/linear-aux` on `work/linear-aux`. Its native client fix
+  `10ae143` has passed technical re-review; the missing callback-error-factory
+  policy explicitly awaits the user's answer and is not accepted for integration.
+- `source_name_stack` now fixes canonical Store marker identity in
+  `.worktrees/debug-info` on `work/debug-info`. The accepted NameStack
+  implementation and both fixes are integrated in the primary checkout.
 - Earlier accepted core identity/provider, native attributes, and DebugInfo
   fixes are integrated. Store/EqualStore and its accepted context fix are
-  also integrated; the newer constructor, client, and NameStack slices remain
+  also integrated; the newer constructor and client slices remain
   unintegrated until their independent review gates pass.
 - PJRT initialization and the final ordered-set second-probe regression now
   have independent bounded acceptance. The central IR contract is complete
@@ -60,8 +62,8 @@ work remain active. Receipt:
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. Observe the [master plan](../superpowers/plans/2026-12-10-full-jax-port.md), [queue](work-queue.md), and [canonical decorator/macro map](decorator-macro-map.md). |
 | In progress | `fix_core_jaxpr` | `work/core-ir`: fix constructor defaults, classified validation errors, kwargs diagnostics, and malformed recognized fields. |
-| In progress | `fix_pjrt_client` | `work/pjrt-native`: fix callback failure handling and strengthen ABI, destruction, lease, and error-path evidence. |
-| In progress | `review_core_jaxpr` | `work/source-info`: independent review of pure Scope/Transform/NameStack translation. |
+| In progress | `fix_pjrt_client` | `work/linear-aux`: translate merge_linear_aux while native client policy awaits the user. |
+| In progress | `source_name_stack` | `work/debug-info`: fix canonical empty-marker identity in Store and EqualStore. |
 | Bounded review complete | Axis and loader reviewers | Accepted axis/index diagnostics and loader round 3; broader core/native capabilities stay active. |
 | Bounded review complete | `review_pjrt_error` | Accepted native error transport and 25 focused jaxlib tests/doc checks; no real backend claim. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; cross-target/native locale limits remain active. |
@@ -79,13 +81,12 @@ and resolved requested symbol identities. Receipt:
 `.gitnexus/rust-jax/leader-stores-integrated-gates-verified-20261212.json`.
 Branch-only client, constructor, and NameStack work is intentionally absent.
 
-Next ready work: the root sentinel-identity finding in
-`reviews/linear-util-marker.review.md` requires a Store fix and independent
-review before any Store deactivation. A clean `work/linear-aux` worktree at
-`.worktrees/linear-aux`, based on `485ed6f`, is prepared for the source-defined
-`merge_linear_aux` slice when an agent slot becomes available. It is not yet
-assigned or implemented. Existing constructor, client, and NameStack fixes
-retain priority; ready work is not a completion claim.
+The root sentinel-identity finding in `reviews/linear-util-marker.review.md`
+requires the assigned Store fix and independent review before any Store
+deactivation. `work/linear-aux`, based on `485ed6f`, is now assigned for the
+source-defined `merge_linear_aux` slice. Constructor residual fix `7ccd9b6`
+is under independent re-review; the client policy remains pending. These
+assignments and passing bounded checks do not establish whole-project completion.
 
 The current pre-review snapshot passed 329 tests across 38 result summaries,
 workspace formatting, and strict workspace Clippy for libraries/tests/binaries.

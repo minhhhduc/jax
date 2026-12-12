@@ -66,8 +66,8 @@ workspace Clippy. Commit `94f1982` and both remote checkpoint branches were
 verified on private `minhhhduc/jax`; reference/analysis/build/worktree data is
 excluded from Git.
 
-Current assignments are the Jaxpr constructor fix (`fix_core_jaxpr`), native
-client fix (`fix_pjrt_client`), and NameStack translation
+Current assignments are the Jaxpr constructor fix (`fix_core_jaxpr`),
+`merge_linear_aux` translation (`fix_pjrt_client`), and Store marker fix
 (`source_name_stack`), each using its assigned linked worktree; see
 `dispatch.md` and `git-worktrees.md`. The primary checkout uses
 `work/jax-0.12.1-port` for reviewed integration. No branch implementation is
@@ -82,13 +82,26 @@ Unix runtime verification, and native locale decoding remain active.
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. |
 | In progress | `fix_core_jaxpr` | Fix four independent constructor review findings on `work/core-ir`; constructors remain unintegrated. |
-| In progress | `fix_pjrt_client` | Fix callback failure handling and native client verification gaps on `work/pjrt-native`; client code remains unintegrated. |
-| In progress | `source_name_stack` | Translate pure Scope/Transform/NameStack behavior on `work/source-info`. |
+| In progress | `fix_pjrt_client` | Translate merge_linear_aux on `work/linear-aux`; the native client policy awaits the user's answer. |
+| In progress | `source_name_stack` | Fix Store canonical-marker identity on `work/debug-info`. |
 | Bounded review complete | Axis and loader reviewers | Axis ordering/index diagnostics and loader closed-state/ownership fixes accepted; no full-module or backend completion. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; remaining provider/Unix limits stay active. |
 | Bounded graph verified | Root leader | 121 completion IDs verified; full-scope remaining work stays active. |
 
 ## Earlier checkpoints
+
+The independently accepted NameStack slice is integrated through `e39bc4e`.
+Its checkpoint passed **384 tests across 43 result summaries**, workspace
+formatting, and strict workspace Clippy, with 95 source paths hashed in
+`.gitnexus/rust-jax/leader-workspace-name-stack-integrated-summary-20261212.json`.
+The primary Rust index must be refreshed after this source integration.
+NameStack's general dataclass decorator macro and all native traceback/context
+work remain active; bounded metadata behavior does not complete those gates.
+
+PJRT client fix `10ae143` passed technical re-review, but its undefined
+callback-error-factory abort policy remains an explicit user question under
+R-19. The client slice is not integrated or marked complete while that
+decision is pending. Independent work continues.
 
 The accepted core identity/provider, DebugInfo, and native attributes slices
 are integrated. Checkpoint `f66032b` passed **364 tests across 42 result

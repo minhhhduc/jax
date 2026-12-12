@@ -112,6 +112,7 @@ they do **not** establish a reusable cache or dataclass attribute macro.
 | `functools.cache` | `jax/jax/_src/deprecations.py:50` | `DeprecationLookup.cached: RefCell<HashMap<String, Arc<T>>>` in `src/_src/deprecations.rs:86`; successful values are cached and failed lookups are not | No general cache macro; source-specific manual cache remains under review for warning/filter parity |
 | `dataclasses.dataclass(slots=True)` | `jax/jax/_src/deprecations.py:89` | Explicit `DeprecationState` struct with `Clone`, `Copy`, `Debug`, `Default`, `PartialEq`, and `Eq` derives in `src/_src/deprecations.rs:172` | No general dataclass attribute macro; this is a source-specific value type |
 | `dataclasses.dataclass(frozen=True, slots=True)` | `jax/jax/_src/sourcemap.py:31` | Explicit `SourceMap` struct with `Clone`, `Debug`, `PartialEq`, and `Eq` derives in `src/_src/sourcemap.rs:29` | No general dataclass attribute macro; source-specific value type |
+| `dataclasses.dataclass(frozen=True, slots=True)` | `jax/jax/_src/source_info_util.py:100` | Private immutable `NameStack` storage, `Clone` derive, source-compatible custom equality/hash/repr, and explicit constructors in `src/_src/source_info_util.rs` | Reviewed source-specific value type; reusable decorator macro remains unimplemented, so its decorator node remains active |
 | `classmethod` | `jax/jax/_src/sourcemap.py:45` | `SourceMap::from_json` associated function in `src/_src/sourcemap.rs:110` | No general decorator macro; associated-function form only |
 
 ### Dtype-specific source decorator mappings
@@ -226,6 +227,14 @@ no whole-util or caller completion follows from these macro mappings.
 native bootstrap remains active.
 
 ## Pending mapping policy
+
+The reviewed `jax._src.source_info_util.new_name_stack` constructor maps to
+`jax::_src::source_info_util::new_name_stack()` and
+`new_name_stack_with_name(name)`, with shared-core
+`jax::macros::_src::source_info_util::new_name_stack!()` / `!(name)` forms in
+`src/macros/_src/source_info_util.rs`. The source-info focused tests cover
+constructor parity and expression forwarding. This function mapping does not
+complete the separate dataclass decorator macro or native source-info context.
 
 One internal Rust attribute macro now exists for
 `custom_api_util.register_custom_decorator_type`; there are still no verified
