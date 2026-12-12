@@ -180,10 +180,18 @@ pub fn property(attr: TokenStream, item: TokenStream) -> TokenStream {
     let name = ident.to_string();
     let descriptor_fn = format_ident!("__jax_property_{}", ident);
     let visibility = &item.vis;
+    // Conditional attributes control whether the original method exists at
+    // all.  Carry only those attributes to the generated constructor: copying
+    // every method attribute would duplicate unrelated metadata such as
+    // `inline`, `doc`, or `deprecated` on a synthetic item.
+    let conditional_attributes = item.attrs.iter().filter(|attribute| {
+        attribute.path().is_ident("cfg") || attribute.path().is_ident("cfg_attr")
+    });
 
     quote! {
         #item
 
+        #(#conditional_attributes)*
         #[doc(hidden)]
         #visibility fn #descriptor_fn #descriptor_generics(
         ) -> #root::_src::util::PropertyDescriptor<Self, #getter_type>
