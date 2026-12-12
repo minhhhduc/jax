@@ -391,6 +391,7 @@ impl<T> Default for EqualStore<T> {
 }
 
 type ResultPathThunk = Arc<dyn Fn() -> Result<Vec<String>, SourceError> + Send + Sync>;
+type ResultPathReprThunk = Arc<dyn Fn() -> Result<String, SourceError> + Send + Sync>;
 
 /// The four source representations accepted by `DebugInfo.result_paths`.
 pub enum ResultPaths {
@@ -401,6 +402,11 @@ pub enum ResultPaths {
     /// A deferred source callback. It is only evaluated by
     /// [`DebugInfo::resolve_result_paths`].
     Callable(ResultPathThunk),
+    /// A deferred callback with an explicit source representation provider.
+    CallableWithRepr {
+        callback: ResultPathThunk,
+        repr: ResultPathReprThunk,
+    },
     /// Unknown paths (`None` in the source named tuple).
     Unknown,
 }
@@ -411,6 +417,10 @@ impl Clone for ResultPaths {
             Self::Initial(value) => Self::Initial(value.clone()),
             Self::Known(value) => Self::Known(value.clone()),
             Self::Callable(value) => Self::Callable(value.clone()),
+            Self::CallableWithRepr { callback, repr } => Self::CallableWithRepr {
+                callback: callback.clone(),
+                repr: repr.clone(),
+            },
             Self::Unknown => Self::Unknown,
         }
     }
@@ -422,6 +432,7 @@ impl fmt::Debug for ResultPaths {
             Self::Initial(_) => formatter.write_str("InitialResultPaths"),
             Self::Known(value) => formatter.debug_tuple("Known").field(value).finish(),
             Self::Callable(_) => formatter.write_str("Callable(<thunk>)"),
+            Self::CallableWithRepr { .. } => formatter.write_str("Callable(<thunk>, <repr>)"),
             Self::Unknown => formatter.write_str("Unknown"),
         }
     }
@@ -439,6 +450,18 @@ impl ResultPaths {
         F: Fn() -> Result<Vec<String>, SourceError> + Send + Sync + 'static,
     {
         Self::Callable(Arc::new(callback))
+    }
+
+    /// Construct a deferred callback with an explicit source repr provider.
+    pub fn callable_with_repr<F, R>(callback: F, repr: R) -> Self
+    where
+        F: Fn() -> Result<Vec<String>, SourceError> + Send + Sync + 'static,
+        R: Fn() -> Result<String, SourceError> + Send + Sync + 'static,
+    {
+        Self::CallableWithRepr {
+            callback: Arc::new(callback),
+            repr: Arc::new(repr),
+        }
     }
 
     /// Construct the source singleton representation.
@@ -507,7 +530,10 @@ impl DebugInfo {
     }
 
     /// Render the NamedTuple representation used by source assertion
-    /// diagnostics rather than Rust's struct-style `Debug` form.
+    /// diagnostics rather than Rust's struct-style `Debug` form. A bare
+    /// callable result-path thunk has no representable source identity;
+    /// callers requiring an assertion diagnostic for it must construct the
+    /// value with [`ResultPaths::callable_with_repr`].
     pub fn try_source_repr(&self) -> Result<String, SourceError> {
         Ok(format!(
             "DebugInfo(traced_for={}, func_src_info={}, arg_names={}, result_paths={})",
@@ -524,10 +550,12 @@ impl DebugInfo {
         match &self.result_paths {
             ResultPaths::Unknown => Ok("None".to_owned()),
             ResultPaths::Known(values) => Ok(source_tuple_repr(values)),
-            ResultPaths::Initial(_) | ResultPaths::Callable(_) => Err(SourceError::new(
+            ResultPaths::Initial(_) => Ok("InitialResultPaths()".to_owned()),
+            ResultPaths::Callable(_) => Err(SourceError::new(
                 super::core::SourceErrorClass::ProviderError,
                 "DebugInfo result_paths requires a source representation provider",
             )),
+            ResultPaths::CallableWithRepr { repr, .. } => repr(),
         }
     }
 
@@ -564,6 +592,13 @@ impl DebugInfo {
                 unreachable!()
             }
             ResultPaths::Callable(callback) => {
+                let paths = callback()?;
+                Ok(self.replace(DebugInfoReplacement {
+                    result_paths: Some(ResultPaths::known(paths)),
+                    ..DebugInfoReplacement::default()
+                }))
+            }
+            ResultPaths::CallableWithRepr { callback, .. } => {
                 let paths = callback()?;
                 Ok(self.replace(DebugInfoReplacement {
                     result_paths: Some(ResultPaths::known(paths)),
@@ -683,7 +718,10 @@ impl DebugInfo {
         match &self.result_paths {
             ResultPaths::Unknown => Ok(()),
             ResultPaths::Known(paths) if paths.len() == expected_count => Ok(()),
-            ResultPaths::Known(_) | ResultPaths::Initial(_) | ResultPaths::Callable(_) => {
+            ResultPaths::Known(_)
+            | ResultPaths::Initial(_)
+            | ResultPaths::Callable(_)
+            | ResultPaths::CallableWithRepr { .. } => {
                 let repr = self.try_source_repr()?;
                 Err(SourceError::new(
                     super::core::SourceErrorClass::AssertionError,
