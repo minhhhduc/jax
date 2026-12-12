@@ -6,4 +6,15 @@ macro_rules! source_info_util_new_name_stack {
     ($name:expr $(,)?) => {{ $crate::_src::source_info_util::new_name_stack_with_name($name) }};
 }
 
-pub use crate::source_info_util_new_name_stack as new_name_stack;
+#[macro_export]
+macro_rules! source_info_util__summarize_frame {
+    ($frame:expr $(,)?) => {{
+        let frame = $frame;
+        $crate::_src::source_info_util::_summarize_frame(&frame)
+    }};
+}
+
+pub use crate::{
+    source_info_util__summarize_frame as _summarize_frame,
+    source_info_util_new_name_stack as new_name_stack,
+};

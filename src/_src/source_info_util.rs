@@ -136,6 +136,104 @@ impl fmt::Display for Transform {
     }
 }
 
+/// An immutable source frame adapted from the six-field Python `NamedTuple`.
+///
+/// Source line and column values use [`BigInt`] so the typed Rust boundary does
+/// not narrow Python's arbitrary-precision integers.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub struct Frame {
+    file_name: String,
+    function_name: String,
+    start_line: BigInt,
+    start_column: BigInt,
+    end_line: BigInt,
+    end_column: BigInt,
+}
+
+impl Frame {
+    /// Construct one immutable source frame.
+    pub fn new<SL, SC, EL, EC>(
+        file_name: impl Into<String>,
+        function_name: impl Into<String>,
+        start_line: SL,
+        start_column: SC,
+        end_line: EL,
+        end_column: EC,
+    ) -> Self
+    where
+        SL: Into<BigInt>,
+        SC: Into<BigInt>,
+        EL: Into<BigInt>,
+        EC: Into<BigInt>,
+    {
+        Self {
+            file_name: file_name.into(),
+            function_name: function_name.into(),
+            start_line: start_line.into(),
+            start_column: start_column.into(),
+            end_line: end_line.into(),
+            end_column: end_column.into(),
+        }
+    }
+
+    pub fn file_name(&self) -> &str {
+        &self.file_name
+    }
+
+    pub fn function_name(&self) -> &str {
+        &self.function_name
+    }
+
+    pub fn start_line(&self) -> &BigInt {
+        &self.start_line
+    }
+
+    pub fn start_column(&self) -> &BigInt {
+        &self.start_column
+    }
+
+    pub fn end_line(&self) -> &BigInt {
+        &self.end_line
+    }
+
+    pub fn end_column(&self) -> &BigInt {
+        &self.end_column
+    }
+
+    fn source_repr(&self) -> String {
+        format!(
+            "Frame(file_name={}, function_name={}, start_line={}, start_column={}, end_line={}, end_column={})",
+            python_repr(&self.file_name),
+            python_repr(&self.function_name),
+            self.start_line,
+            self.start_column,
+            self.end_line,
+            self.end_column,
+        )
+    }
+}
+
+impl fmt::Debug for Frame {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.source_repr())
+    }
+}
+
+/// Render one frame exactly as the source helper does.
+pub fn _summarize_frame(frame: &Frame) -> String {
+    if frame.start_column != BigInt::from(0_u8) {
+        format!(
+            "{}:{}:{} ({})",
+            frame.file_name, frame.start_line, frame.start_column, frame.function_name
+        )
+    } else {
+        format!(
+            "{}:{} ({})",
+            frame.file_name, frame.start_line, frame.function_name
+        )
+    }
+}
+
 /// One immutable entry in a [`NameStack`].
 #[derive(Clone)]
 pub enum NameStackEntry {
