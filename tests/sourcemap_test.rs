@@ -1,0 +1,157 @@
+use num_bigint::BigInt;
+
+use jax::_src::sourcemap::{self, MappingsGenerator, Segment, SourceMap, SourceMapError};
+
+fn integer(value: &str) -> BigInt {
+    BigInt::parse_bytes(value.as_bytes(), 10).expect("test integer should parse")
+}
+
+fn segment(values: &[i64]) -> Segment {
+    values.iter().map(|value| BigInt::from(*value)).collect()
+}
+
+#[test]
+fn vlq_round_trips_small_negative_and_unbounded_values() {
+    for value in [
+        BigInt::from(0_i8),
+        BigInt::from(1_i8),
+        BigInt::from(2_i8),
+        BigInt::from(3_i8),
+        BigInt::from(4_i8),
+        BigInt::from(5_i8),
+        BigInt::from(-1_i8),
+        BigInt::from(-2_i8),
+        BigInt::from(-3_i8),
+        BigInt::from(-4_i8),
+        BigInt::from(123_i64),
+        BigInt::from(456_i64),
+        BigInt::from(1024_i64),
+        BigInt::from(1025_i64),
+        integer("65536"),
+        integer("2147483647"),
+        integer("170141183460469231731687303715884105727"),
+    ] {
+        assert_eq!(
+            sourcemap::decode_vlq(sourcemap::encode_vlq(&value)),
+            Ok(value)
+        );
+    }
+}
+
+#[test]
+fn segments_round_trip_source_map_field_lengths() {
+    for encoded in [b"A".as_slice(), b"C", b"AAAA", b"ACDE", b"AACAA"] {
+        let decoded = sourcemap::decode_segment(encoded.iter().copied()).unwrap();
+        assert_eq!(sourcemap::encode_segment(&decoded), encoded);
+    }
+}
+
+#[test]
+fn mappings_generator_matches_upstream_relative_encoding() {
+    let mut generator = MappingsGenerator::new();
+    generator.new_group();
+    generator.new_segment(&segment(&[0])).unwrap();
+    generator.new_segment(&segment(&[0, 0, 0, 1])).unwrap();
+    generator.new_group();
+    generator.new_group();
+    generator.new_segment(&segment(&[0, 0, 1, 0, 2])).unwrap();
+
+    assert_eq!(
+        sourcemap::serialize_mappings(&generator.mappings()),
+        "A,AAAC;;AACDE"
+    );
+}
+
+#[test]
+fn source_map_json_round_trips_required_fields_and_null_sources() {
+    let source_map = SourceMap {
+        version: BigInt::from(3_i8),
+        sources: vec!["foo.js".to_owned(), "bar.js".to_owned()],
+        sources_content: vec![None, None],
+        names: vec![
+            "src".to_owned(),
+            "maps".to_owned(),
+            "are".to_owned(),
+            "fun".to_owned(),
+        ],
+        mappings: vec![
+            vec![segment(&[0]), segment(&[0, 0, 0, 1])],
+            Vec::new(),
+            vec![segment(&[0, 0, 1, 0, 2])],
+        ],
+    };
+
+    let json = source_map.to_json().unwrap();
+    assert_eq!(SourceMap::from_json(&json).unwrap(), source_map);
+}
+
+#[test]
+fn source_map_json_preserves_arbitrary_precision_version_and_nulls() {
+    let version = "170141183460469231731687303715884105727";
+    let json = format!(
+        r#"{{"version":{version},"sources":["foo.js"],"sourcesContent":[null],"names":[],"mappings":"A"}}"#
+    );
+
+    let source_map = SourceMap::from_json(&json).unwrap();
+    assert_eq!(source_map.version, integer(version));
+    assert_eq!(source_map.sources_content, vec![None]);
+    assert!(source_map.to_json().unwrap().contains(version));
+}
+
+#[test]
+fn invalid_vlq_mappings_and_generator_usage_are_reported() {
+    assert!(matches!(
+        sourcemap::decode_vlq([]),
+        Err(SourceMapError::TruncatedVlq)
+    ));
+    assert!(matches!(
+        sourcemap::decode_vlq(*b"!"),
+        Err(SourceMapError::InvalidVlqByte(b'!'))
+    ));
+    assert!(matches!(
+        sourcemap::deserialize_mappings("A,é"),
+        Err(SourceMapError::NonAsciiMappings)
+    ));
+    assert!(matches!(
+        sourcemap::deserialize_mappings("A,",),
+        Err(SourceMapError::TruncatedVlq)
+    ));
+
+    let mut generator = MappingsGenerator::new();
+    assert!(matches!(
+        generator.new_segment(&segment(&[0])),
+        Err(SourceMapError::MissingGroup)
+    ));
+    generator.new_group();
+    assert!(matches!(
+        generator.new_segment(&[]),
+        Err(SourceMapError::InvalidSegmentLength(0))
+    ));
+    assert!(matches!(
+        generator.new_segment(&segment(&[0, 0])),
+        Err(SourceMapError::InvalidSegmentLength(2))
+    ));
+    assert!(matches!(
+        generator.new_segment(&segment(&[0, 0, 0])),
+        Err(SourceMapError::InvalidSegmentLength(3))
+    ));
+    assert!(matches!(
+        generator.new_segment(&segment(&[0, 0, 0, 0, 0, 0])),
+        Err(SourceMapError::InvalidSegmentLength(6))
+    ));
+}
+
+#[test]
+fn function_like_macros_share_vlq_and_mapping_implementations() {
+    let value = BigInt::from(-123_i32);
+    assert_eq!(jax::decode_vlq!(jax::encode_vlq!(&value)), Ok(value));
+    let source_segment = segment(&[0, 0, 0, 1]);
+    assert_eq!(jax::encode_segment!(&source_segment), b"AAAC");
+    assert_eq!(
+        jax::decode_segment!(jax::encode_segment!(&source_segment).into_iter()).unwrap(),
+        source_segment
+    );
+    let mappings = vec![vec![segment(&[0])]];
+    assert_eq!(jax::serialize_mappings!(&mappings), "A");
+    assert_eq!(jax::deserialize_mappings!("A").unwrap(), mappings);
+}

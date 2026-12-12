@@ -1,0 +1,250 @@
+# Translation progress
+
+Baseline: JAX 0.12.1 / `f89b64d60e936e8612f15d8d5dd0c0003d5007fb`.
+
+Status snapshot: **2026-12-12**, resumed execution. Overall status: **IN PROGRESS**;
+there is no whole-project completion claim.
+
+## Current state
+
+Latest verified canonical state (superseding the historical counts below):
+**119 deactive / 285,415 active nodes**, and **100 deactive / 355,047 active
+edges**, revision
+`89761568db5abe691d9e91dc3dfa9a86a609f15bb0adcb83e3cc581561c6376c`.
+Root added exactly 13 independently reviewed axis/name nodes, retained all
+prior 106, verified every persisted node/edge state and unchanged reference
+checksum, and kept all five crossing edges and the util file parent active.
+Receipt: `.degraph/util-axis-deactivation-20261212.json`.
+
+The frozen CI snapshot passed **285 tests across 31 targets**, formatting,
+and strict Clippy for libraries/tests/binaries. The guarded index refresh
+recorded 200 files, 3,465 nodes, and 6,612 edges, with unchanged upstream
+checksums. Current util/version code matched that snapshot before deactivation;
+subsequent CI/native/axis edits require a later global refresh. Evidence:
+`.gitnexus/rust-jax/leader-test-summary-ci-final-20261211.json` and
+`.gitnexus/rust-jax/analyze-rust-guard-ci-final-20261211.json`.
+
+The axis/name helpers and primitive index diagnostics have independent bounded
+acceptance (21 util and 23 core-shape focused tests); their exact three helper
+subtrees are now included in the 119 verified deactive nodes above. PJRT
+ABI-prefix and loader round 3 reviews
+also have bounded acceptance. The latest `cargo test --workspace` run with
+the real MinGW C compiler exited zero; its log is
+`.gitnexus/rust-jax/leader-workspace-native-test-20261211.log`.
+Root counted **310 passing tests across 37 result summaries** in this run.
+This includes C ABI fixtures, not a real PJRT backend. The subsequent guarded
+index refresh retained 235 files, 5,137 nodes, and 8,504 edges with unchanged
+upstream checksums. Local MCP verified zero cycles, zero `/jax/` files, all
+nine requested core/util/native source and test paths, and both axis contexts.
+The loader's struct/impl name needs exact-UID disambiguation. Evidence:
+`.gitnexus/rust-jax/analyze-rust-guard-axis-native-20261211.json` and
+`.gitnexus/rust-jax/leader-axis-native-gates-verified-20261211.json`.
+Concurrent implementation requires another refresh before global acceptance.
+
+The current frozen snapshot passed 329 tests across 38 result summaries,
+workspace formatting, and strict workspace Clippy. A guarded refresh retained
+243 files, 5,396 nodes, and 8,991 edges with unchanged upstream checksums;
+current local MCP structural gates passed. Receipts are
+`.gitnexus/rust-jax/leader-workspace-error-ordered-summary-20261212.json` and
+`.gitnexus/rust-jax/analyze-rust-guard-error-ordered-20261212.json`.
+The tests did not detect a subsequently confirmed ordered-collection P2:
+the second insertion hash ran without the second equality probe. The fix is
+assigned and its nodes remain active.
+
+PJRT error transport now has independent bounded acceptance in
+`reviews/pjrt-error-transport.review.md`: 25 jaxlib tests/doc checks, strict
+focused Clippy, formatting, and warning-clean real C fixture compilation.
+This does not complete a Python wrapper or a real backend.
+
+Current assignments are the native initialization adapter (`pjrt_plugin_init`),
+the ordered-collection second-probe re-review (`review_ordered_protocol`), and
+central core IR contract research (`core_ir_contract`). Root rechecked the
+live registry on the user's continuation and found these three workers still
+running; their work was retained without restarting it. Nested build-cache
+ignoring and the corrected plugin-initialization contract are complete as
+bounded preparation. The CI UUID and
+ResultStore fixes and the final MSYS DWORD/signal fix have independent
+acceptance. Native backend execution, PyTree integration,
+Unix runtime verification, and native locale decoding remain active.
+
+| State | Owner | Actual work |
+| --- | --- | --- |
+| In progress | Root leader | Triage, shared integration decisions, and dispatch. |
+| In progress | `pjrt_plugin_init` | Native initialization ABI adapter and real C fixtures, reusing accepted error transport. |
+| In progress | `review_ordered_protocol` | Re-review the delivered second equality/probe fix and stateful regressions; author reports 33 focused tests. |
+| In progress | `core_ir_contract` | Central IR/tracing contracts and the next concrete implementation slice. |
+| Bounded review complete | Axis and loader reviewers | Axis ordering/index diagnostics and loader closed-state/ownership fixes accepted; no full-module or backend completion. |
+| Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; remaining provider/Unix limits stay active. |
+| Bounded graph verified | Root leader | 119 completion IDs verified; full-scope remaining work stays active. |
+
+## Earlier checkpoints
+
+Historical bounded assignments (`full_scope_queue_luna`, `cache_interface_luna`,
+and `lru_review_luna`) and their prior artifacts are described below as
+evidence, not as current agent assignments.
+
+The assignment rows were refreshed after root verified that earlier workers
+were unloaded. See [dispatch](dispatch.md) for current ownership; historical
+test results below do not prove that a worker is still running. Typing fix
+round 1 has an independent [review](reviews/typing-protocols-fix-round1.review.md)
+with all four findings addressed. Its concrete Rust enum-conversion error
+does not need an invented `EnumValueError` alias: the source behavior is the
+standard `ValueError` category. Dynamic protocols and native arrays remain
+active. Root's frozen integration snapshot passed 234 tests across 24 targets,
+formatting, and Clippy with warnings denied. A guarded Rust GitNexus refresh
+indexed 162 files / 3,082 nodes / 6,026 edges; zero cycles and zero `/jax/`
+files were verified, with unchanged upstream checksums. New core/CI/version
+work requires another global refresh. See [dispatch](dispatch.md) for receipts,
+the completed util graph mutation and its verification prerequisites.
+
+Earlier canonical working checkpoint: **64 deactive / 285,470 active nodes** and
+**55 deactive / 355,092 active edges**, revision
+`b79d411a5a1fa9b55651287ff11586b83ac7a41181b16595b9c38ee5afb656c4`.
+This retains the original 11 cache-interface nodes and adds only the 53
+owned util-helper nodes. All 24 util crossing edges and the util file parent
+remain active. Root verified exact node IDs, all edge-state rules, unchanged
+util source hashes, and the unchanged reference checksum; receipt:
+`.degraph/util-sequences-canonical-deactivation-20261211.json`.
+
+There is no three-translator batch claim. Hardware and sourcemap are in
+review/partial handoff, while deprecations has focused-green evidence with
+broader warning-provider parity still active; source translation continues
+under the confirmed semantic and native-boundary decisions.
+
+The compilation-cache interface slice is now a bounded completion only:
+`file:jax/jax/_src/compilation_cache_interface.py` and its verified 10
+descendants are deactive in `jax-v0-12-1-full-working-20261211` (11 nodes,
+10 internal edges). Its 12 crossing edges and all consumers remain active.
+The immutable reference graph remains fully active. Evidence is recorded in
+`.degraph/cache-interface-canonical-deactivation-20261211.json` and the
+facade review; this does not mark the project or any other source subtree
+complete.
+
+Independent re-review of only the path test helper/runtime assertion found no
+remaining finding: `cargo test --test path_test` passed 7/7 and
+`cargo clippy --test path_test -- -D warnings` passed. The hardware module is
+now exported and compiles. The hardware owner renamed the shadowing binding
+and replaced the hand-rolled
+statvfs ABI with `libc::statvfs`; `libc 0.2.191` is wired as a Unix-only target
+dependency. Windows-host focused hardware tests pass 9/9 and Clippy passes, but
+Linux execution and `/dev/shm` statvfs remain unverified on available targets.
+`cargo fmt --check` passes after the bounded worker edits.
+
+Independent source review routed one remaining hardware limit to root: Linux
+execution and `/dev/shm` statvfs behavior remain unverified because no Linux
+target is installed. The owner fixed OS traversal ordering, logging capture,
+and the Unix ABI; Windows tests cover those seams.
+
+Deprecations bounded behavior is now green (13/13, Clippy), including shared
+Python repr escaping, typed `KeyError` lookup failures, arbitrary class
+factories, callsite/module/once warning filters, error promotion, callback
+capture, category-aware UserWarning delivery, and default stderr delivery.
+Remaining active parity work is full
+Python warnings-stack/module integration and translated caller/provider
+coverage; no whole deprecation subtree completion is claimed.
+The LRU oversized-value default path now calls
+`deprecations::warn_with_category(message, "UserWarning", 1)` and maps provider
+promotion into `LruCacheError::Warning`; an explicitly supplied warning sink
+remains a separate adapter.
+
+## Where to observe
+
+- Rust implementation and focused tests: [src/_src](../../src/_src) and
+  [tests](../../tests).
+- Full allocation/path manifest: [work-queue.md](work-queue.md) and
+  [work-queue.json](work-queue.json).
+- Decorator lookup before decorator translation:
+  [decorator-macro-map.md](decorator-macro-map.md).
+- Provider questions/frontier: [foundation-frontier.md](contracts/foundation-frontier.md).
+- Plan, ownership, and acceptance gates:
+  [full-port plan](../superpowers/plans/2026-12-10-full-jax-port.md).
+- Live assignment snapshot: [dispatch.md](dispatch.md).
+
+## Confirmed user decisions
+
+- Use a fresh partition parse from the pinned JAX 0.12.1 checkout.
+- Preserve native C/C++ unchanged; no separate native-port project or platform
+  gate blocks Python-to-Rust translation. Native end-to-end claims still need
+  concrete adapter/provider evidence.
+- Preserve all JAX semantics, including Python integer precision/sentinels,
+  errors, logging, caching, decorators, and transformation composition.
+- Decorator map lookup is mandatory. When source/spec behavior is clear,
+  equivalent Rust macro forms are authorized and the map is updated after
+  review; only genuine semantic ambiguity requires user escalation.
+
+Only behavior genuinely indeterminate from source/spec blocks a dependent
+slice; ordinary Rust syntax and a missing prior macro-map entry do not.
+
+## Current bounded integration/review handoff
+
+- Version source `jax/jax/version.py` -> `src/version.rs`, exported by
+  `src/lib.rs::version`; `tests/version_test.rs` has 8/8 focused tests passing.
+  The version target's standalone Clippy and current all-target integration
+  checks pass.
+  Review remains active for source-equivalent local-date behavior on unsupported
+  operating-system families.
+
+- `jax/jax/_src/deprecations.py` -> `src/_src/deprecations.rs`, with focused
+  `tests/deprecation_test.rs` translated from `jax/tests/deprecation_test.py`.
+- Connected graph node `file:jax/_src/deprecations.py` is active with 10 owned
+  children. Implement the registry, acceleration, warning/error escalation,
+  deprecated-attribute lookup, eagerly registered IDs, and exact source-shaped
+  messages; test `x`, `y`, `z`, unknown `w`, lifecycle, and warning/error paths.
+- The implementation is present and focused-green (13/13 tests, Clippy);
+  `warn_with_category` now gives other providers (including LRU) a shared
+  category-aware UserWarning seam. Delivery/filtering remains active for full
+  source-provider parity.
+- Inspect `jax/jax/_src/internal_test_util/deprecation_module.py` as a fixture
+  caller but do not edit it. Preserve all source-defined semantics; report only
+  a truly indeterminate dynamic-value representation as a narrow blocker.
+
+## Scope and graph authority
+
+- The queue covers 1,281 inventory references as 1,278 canonical tasks,
+  including source files, stubs, notebooks, embedded fences, and generated
+  candidates. It is allocation/path coverage, not a second graph authority.
+- Canonical full-scope depgraph authority for current dispatch: reference and
+  working graphs `jax-v0-12-1-full-reference-20261211` and
+  `jax-v0-12-1-full-working-20261211`, source `D:/work/projects/rust-jax`,
+  pinned checkout revision `f89b64d60e936e8612f15d8d5dd0c0003d5007fb`.
+  Before the bounded mutation both were revision
+  `1b023c38462339b73882e2563159e44a09e4212176c07bad04a3925a7fbb9e00` with
+  285,534 nodes and 355,147 edges all active; the working graph now has only
+  the documented 11 nodes and 10 edges deactive. The reference graph and its
+  SHA-256 `536F5277DCFE59144E390088C2F7BFF69D5C20F7E8CCBC2ACDADC5C758F62C3A`
+  are unchanged. The older inventory/failure records remain historical and
+  are not treated as completion.
+- Scoped foundation evidence for frozen dictionary, compilation-cache
+  interface, and monitoring remains separate from full-project completion.
+  Active/deactive graph state is changed only by the coordinator with evidence.
+
+## Verification limits
+
+### GitNexus isolation incident (historical; current receipt supersedes it)
+
+The 2026-12-10 refresh initially exposed a default-store versus nested-store
+mismatch. That incident is resolved for current review: the guarded script
+now writes only `.gitnexus/rust-jax`, and its latest receipt reports 123 files,
+2,344 nodes, and 4,847 edges with upstream metadata/lbug hashes unchanged.
+The index excludes `/jax/`, has full source retention, and reports no import
+cycles. Whole-index semantic freshness is still not claimed while concurrent
+non-cache work is active; cache-slice freshness is separately proven in the
+facade review and deactivation receipt. The connected JAX upstream store and
+all immutable depgraph references remain preserved.
+
+- The nine currently implemented focused test targets pass 84 tests (10
+  compilation cache, 13 deprecations, 8 frozen dict, 9 hardware, 11
+  monitoring, 7 path, 7 sourcemap, 8 version, 12 LRU). Latest all-target
+  tests, all-target Clippy with `-D warnings`, and workspace formatting pass.
+  Linux-only statvfs behavior remains unverified because no Linux target is
+  installed.
+- Earlier integrated results (29 foundation tests and prior all-targets/doc/
+  Clippy runs) are historical and must be refreshed after current changes.
+- The latest guarded Rust receipt is
+  `.gitnexus/rust-jax/analyze-rust-guard.last.json`; it is structural review
+  evidence only, not semantic parity or whole-project completion evidence.
+- The LRU implementation/review remains a separate active slice. Its focused
+  cache-interface consumer was included in the cache facade verification, but
+  no LRU graph status was changed by that bounded mutation.
+- No graph state, source inventory status, or whole-project completion state is
+  changed by this progress document.

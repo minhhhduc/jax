@@ -1,0 +1,110 @@
+﻿# Requirements: JAX for Rust
+
+Status: the scope of translating all Python to Rust without using Python is confirmed. The initial implementation platform is still pending.
+
+Architecture documentation: [docs/architectures](architectures/README.md).
+
+## Objective
+
+Build JAX for Rust by translating all Python code within the baseline JAX scope into Rust, including public APIs and internal implementations. Preserve the native C/C++ implementations and other non-Python components. Replace the connection from Python APIs to native code with a connection from Rust APIs to native code.
+
+This repository does not use Python: no Python runtime, embedded interpreter, bridge that calls Python, or Python scripts for building, testing, benchmarking, or operating the Rust implementation. The upstream clone in `/jax/` is ignored reference source, not an executable or distributed component of the Rust implementation.
+
+Keep API names, namespaces, parameters, operators, and transformation composition as close as possible to JAX's Python syntax within Rust's constraints. Where equivalent expressions are impossible, document the differences and alternatives. Exact Python syntax is not promised.
+
+Map Python decorators to Rust attribute macros. Function APIs provide both function and macro forms, with macros sharing the implementation used by functions.
+
+The Rust directory, file, and module hierarchy must follow upstream JAX. Preserve names and parent-child relationships, adapting only what Rust/Cargo requires. Do not regroup the source into a different directory architecture.
+
+The final target covers the entire agreed API scope, beyond a subset such as `jit`, `grad`, and `vmap`. Incremental implementation is allowed, but missing functionality must remain explicit.
+
+## Reference source
+
+- Upstream: https://github.com/jax-ml/jax.
+- Reference checkout: `../jax/`, relative to `docs/`.
+- Baseline release: [JAX 0.12.1](https://github.com/jax-ml/jax/releases/tag/jax-v0.12.1), tag `jax-v0.12.1`.
+- Analyzed commit: `f89b64d60e936e8612f15d8d5dd0c0003d5007fb`.
+- The reference checkout is detached at the release tag to avoid following development-branch changes.
+- The upstream clone is excluded by `/jax/` in `.gitignore`. Do not implement the Rust port in that directory.
+- When changing the upstream baseline, update the documentation and reassess compatibility. New upstream APIs are not automatically supported.
+
+## Confirmed requirements
+
+| ID | Requirement |
+| --- | --- |
+| R-01 | Translate all baseline JAX Python into Rust: public/internal APIs, experimental APIs, wrappers, plugins, tests, executable fixtures, build logic, CI scripts, tools, benchmarks, and examples. |
+| R-02 | Preserve non-Python components and native implementations. Do not rewrite backend algorithms in Rust. |
+| R-03 | Python wrappers that handle arguments, types, tracing, or orchestration require Rust equivalents. Calling native code does not place an entire wrapper outside the translation scope. |
+| R-04 | Keep upstream reference source separate from the project's implementation. |
+| R-05 | Store analysis data in `/.gitnexus/` and `/.degraph/` at the workspace root, outside `/jax/`. |
+| R-06 | Connect Rust APIs to native C/C++ through Rust bindings/FFI, without going through Python APIs, CPython, or Python bindings. |
+| R-07 | The Rust implementation's build, tests, benchmarks, tools, and runtime must not require Python. Replace Python dependencies needed for those tasks with alternatives that do not use Python. |
+| R-08 | Keep API usage and syntax as close to upstream Python as Rust allows while preserving behavior. Document every difference required by the language. |
+| R-09 | Do not exclude a Python subsystem from the final target because translation is difficult. Track untranslated parts as incomplete rather than silently removing them from scope. |
+| R-10 | Function APIs provide both functions and function-like macros, such as `jax::jit(f)` and `jax::jit!(f)`. APIs used as Python decorators also provide attribute macros, such as `#[jax::jit]`. |
+| R-11 | Function/macro forms with equivalent inputs and configuration share logic and preserve behavior, options, and transformation composition. Verify application order for stacked decorators/macros. |
+| R-12 | Preserve upstream-like paths throughout translated code: public/internal modules, tests, tools, benchmarks, examples, plugins, and documentation. Map the Python `jax/` package to the Rust crate's `src/` to keep it separate from the `/jax/` clone, preserving package-relative paths. |
+| R-13 | Map `.py` files to `.rs` files with the same base name. Map `jax/__init__.py` to `src/lib.rs`, and subpackage `__init__.py` files to `mod.rs`. Exceptions required by Cargo, procedural macros, or embedded data must have explicit mappings and preserve upstream API namespaces. |
+| R-14 | Use upstream graphs parsed by depgraph and GitNexus to support translation: inspect definitions, callers/callees, dependencies, execution flows, and related tests, then compare them with the Rust equivalents. Check graph coverage and freshness before use. |
+| R-15 | Use GitNexus to support inspection of this repository's Rust code, excluding all of `/jax/`. Keep the Rust index separate from the upstream JAX index and do not overwrite reference data. |
+| R-16 | Use depgraph's persisted states for translation progress: `active` means translation or verification remains; `deactive` means the entire affected owned subtree is translated and verified. Inspect subtree/edge effects before updates and preserve baseline evidence separately from mutable working graphs. |
+| R-17 | Delegate bounded source-file translations to subagents with the owned file, source-to-Rust path mapping, verification contract, and only the dependency context needed for correctness. Use GitNexus for targeted searches instead of supplying the full repository context. |
+| R-18 | Declare the project complete only when the full Python inventory is covered, every node of the full-scope depgraph working graph is deactive, and a current Rust-only GitNexus check/review has no unresolved findings. Rust builds and behavior tests must also pass; a partial graph, filtered index, stub, or blanket state change cannot satisfy completion. |
+| R-19 | When the handling of a source construct or dependency is unresolved, ask the user before choosing a solution. This explicitly includes imports such as NumPy: do not silently remove them, select a replacement library, or change their behavior. Keep dependent work pending while continuing independent work. Existing source-defined, established technical decisions remain usable. |
+| R-20 | The Rust JAX implementation must be independent of external NumPy; porting the NumPy library is outside this project. JAX's own `jax.numpy` remains fully in scope and must preserve JAX tracing, transformation, and native execution behavior. Investigate individual external-NumPy usages in JAX to preserve their required behavior without adding a NumPy runtime; ask the user when the handling is unresolved. |
+
+## Functional areas to inventory
+
+The following areas must be checked against the baseline. This is not a complete API inventory:
+
+- Arrays, shapes, dtypes, type promotion, and tree structures.
+- Primitives, tracing, the Jaxpr program representation, and transformation rules.
+- `jit`, `grad`, `value_and_grad`, JVP/VJP, `vmap`, and transformation composition.
+- Numerical APIs including `jax.numpy`, `jax.scipy`, `jax.lax`, random, and neural networks.
+- Devices, data transfers, sharding, distributed execution, and configuration.
+- Lowering, compilation, caching, and native backend orchestration.
+- Custom derivatives, callbacks, extensions, and all experimental APIs.
+- Python modules in `jaxlib` and plugins. Do not exclude them merely because they are outside the `jax` package.
+- Tests, helpers, fixtures with Python logic, build/CI tools, benchmarks, examples, and utility scripts.
+- Python embedded in notebooks, documentation, templates, or generated code also requires Rust equivalents. Reference documentation may retain upstream examples for comparison, but must not execute them using Python.
+
+"All Python" refers to baseline JAX code and behavior, not rewriting every external Python library. Any behavior supplied by a Python dependency that the Rust implementation needs must be replaced by Rust or a native interface that does not depend on Python.
+
+Distinguish external NumPy (`import numpy as np`) from JAX's own
+`jax.numpy` (`import jax.numpy as jnp`). The latter is part of the full JAX
+API translation scope, including tracing and transformation behavior. The
+unresolved external NumPy dependency strategy does not remove `jax.numpy`
+from scope or authorize replacing its operations with host NumPy behavior.
+Resolve import provenance rather than classifying operations by alias alone.
+
+## Proposed verification approach
+
+The following criteria are proposals to finalize alongside the design:
+
+1. Maintain an upstream-to-Rust API mapping with implementation status and accepted differences.
+2. Use baseline source, specifications, and existing expected data as references for results, shapes, dtypes, errors, and transformation behavior. Translate test logic into Rust. Do not run Python JAX or use a Python oracle in this repository's tests/CI. Record missing reference data and obtain it through methods that do not use Python.
+3. Test transformation combinations such as `jit(grad(f))` and `vmap(grad(f))`, as well as individual APIs.
+4. Define numerical tolerances by dtype, operation, and backend. Do not assume all results must be bitwise identical.
+5. Document dynamic Python behavior that cannot yet be represented in Rust. Do not silently omit it or change its behavior.
+6. Verify complete flows from Rust APIs to native backends and back on each selected platform.
+7. Inventory `.py` files, embedded Python, and generated code. Every item needs a Rust mapping and status. Incremental delivery does not reduce the final scope.
+8. Verify the Rust build, tests, and runtime in an environment without Python. Native components that require CPython are integration blockers, not grounds for falling back to Python.
+9. Compare corresponding function, function-like macro, and attribute macro forms for results, shapes, dtypes, configuration, and transformation combinations. Add compilation checks for valid/invalid macro syntax, distinguishing compile-time syntax errors from runtime data errors.
+10. Check path mappings against the upstream tree: preserve modules and directory relationships, and justify structural differences required by Rust/Cargo. The responsibility groups in the architecture do not authorize reorganizing the source tree.
+11. For each translated part, compare upstream graph symbols and relationships with Rust symbols, recording dependencies, callers, and tests that remain untranslated. Relationships may pass through wrappers, macros, or adapters; the graphs need not match node for node or edge for edge.
+12. Once Rust code exists, create/update a separate GitNexus index for this repository and verify that it contains no files under `/jax/`. Use the graph to support caller/callee inspection, change impact analysis, and Rust execution-flow tracing. Cross-check results against source and executable tests.
+
+## Open decisions
+
+| ID | Decision needed | Impact |
+| --- | --- | --- |
+| Q-04 | Which platforms and backends are required, and in what order? | Determines CPU/GPU/TPU support, operating systems, build configuration, and testing. |
+
+Resolved Q-05 scope: the user confirmed that external NumPy is not to be
+ported and Rust JAX must stand independently of it, while `jax.numpy` must
+exist in full. The earlier NumPy-wide implementation alternatives are
+superseded by R-20. Individual unresolved host-value/coercion operations still
+require source investigation and a concrete question before choosing their
+handling; no replacement dependency has been selected.
+
+Confirmed: no Python, translation of all Python, an upstream-like path structure, APIs close to Python, and parallel function/macro forms with attribute macros for decorators. Crates/FFI tooling, detailed API signatures and macro option syntax, representations of other dynamic Python features, and performance commitments remain undecided.

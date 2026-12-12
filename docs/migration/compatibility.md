@@ -1,0 +1,35 @@
+# Declared Rust representation differences
+
+Baseline: JAX 0.12.1, `f89b64d60e936e8612f15d8d5dd0c0003d5007fb`.
+
+This document records language representations used by completed translation slices. A recorded limitation is not, by itself, permission to mark unsupported behavior complete. Outstanding behavior remains active in the progress inventory/working graph.
+
+## FrozenDict
+
+Source: `jax/_src/frozen_dict.py`; Rust: `src/_src/frozen_dict.rs`.
+
+- Python accepts a `Mapping` and copies its items. Rust accepts an owned iterator of key/value pairs; callers clone borrowed source items when they need an independently owned mapping. Interior-mutability wrappers can retain shallow value sharing, just as Python's copy does not deep-copy values.
+- Python iteration yields keys. Rust implements key iteration for `&FrozenDict`; its explicit `iter()` method yields pairs and `keys()` yields keys.
+- Python missing-key indexing raises `KeyError`. Rust `Index` follows Rust indexing convention and panics on a missing key; `get()` supplies the recoverable `Option` lookup.
+- Python `repr` and `str` use Python value formatting. Rust `Debug` and `Display` use the corresponding Rust traits: a string-key example is `FrozenDict({"a": 1})` in Debug and `FrozenDict({a: 1})` in Display. The output is not Python serialization and is not byte-for-byte compatible with Python repr/str.
+- Equality and hash equality are insertion-order independent. Rust's numeric hash output is not intended to match Python's process-dependent hash value.
+- The initial implementation uses ordered Vec storage, with linear lookup/duplicate replacement; it does not claim Python dict performance.
+
+The focused source/test review accepted these as the declared Rust container contract after explicit documentation and tests. This does not establish JAX tree registration or other untranslated consumers.
+
+## Compilation cache interface
+
+Source: `jax/_src/compilation_cache_interface.py`; Rust: `src/_src/compilation_cache_interface.rs`.
+
+- Python's abstract class becomes a Rust trait with `get` and `put` and an associated error type. Missing values are `Ok(None)`, present values are owned byte vectors, and failures propagate as `Result`.
+- The source `_path` annotation is implementer-owned metadata, not an abstract accessor. Rust does not add a required path method, thread-safety bound, or filesystem implementation to this interface.
+- A test-only in-memory implementation checks the contract. It is not a translated persistent cache or LRU backend; those source files remain active.
+
+## Monitoring
+
+Source: `jax/_src/monitoring.py`; public exports: `jax/monitoring.py`.
+
+- Callback ownership is represented by `Arc` and callback identity by pointer identity. The initial global API requires `Send + Sync + 'static` callback objects so registration can be held safely across calls and threads. Rust callers adapt captured state using owned/shared values.
+- Missing-callback unregistration returns a structured Rust error rather than a Python `AssertionError`.
+- The baseline `clear_event_listeners` function replaces three event-listener lists but does not replace the scalar list because `_scalar_listeners` is absent from its global declaration. The Rust translation preserves and tests this observable baseline behavior; it is not silently fixed during translation.
+- Ordered metadata, live-list/replacement behavior, and arbitrary-precision integers are tested using pure-Rust `num-bigint` 0.5.1. Macro positional arguments are evaluated before metadata, once each; Python bool values map to integer 0/1. Listener selection and mutation are serialized against list replacement. Focused re-review resolved the four reported cache/monitoring findings; concurrent linearizability was checked in source, without an adversarial multi-thread test.

@@ -1,0 +1,1168 @@
+//! Small, allocation-oriented sequence helpers from `jax._src.util`.
+//!
+//! The upstream helpers operate on Python sequences and Python's arbitrary
+//! precision `int`.  The Rust equivalents therefore use [`PyIndex`] and
+//! [`num_bigint::BigInt`] for positions instead of narrowing positions to
+//! `usize` at the API boundary.  Values are cloned from borrowed slices; this
+//! is the closest safe equivalent to constructing a new Python list while
+//! retaining Rust's static element types.
+
+use std::collections::HashSet;
+use std::error::Error;
+use std::fmt;
+use std::hash::Hash;
+use std::sync::Arc;
+
+use num_bigint::BigInt;
+use num_bigint::Sign;
+
+use super::core::{ShapeDimensionInput, ShapeIndexError, SourceError};
+
+/// The source-level failure category raised by a sequence helper.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum UtilErrorClass {
+    /// A source `assert` failed.
+    AssertionError,
+    /// A Python sequence index was outside the valid range.
+    IndexError,
+    /// A source iterator was exhausted while a value was required.
+    StopIteration,
+    /// A division by zero was requested.
+    ZeroDivisionError,
+}
+
+/// A bounded sequence-helper error retaining its Python-like class.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct UtilError {
+    class: UtilErrorClass,
+    message: String,
+}
+
+impl UtilError {
+    fn assertion() -> Self {
+        Self {
+            class: UtilErrorClass::AssertionError,
+            message: String::new(),
+        }
+    }
+
+    fn index() -> Self {
+        Self {
+            class: UtilErrorClass::IndexError,
+            message: "list index out of range".to_owned(),
+        }
+    }
+
+    fn index_overflow() -> Self {
+        Self {
+            class: UtilErrorClass::IndexError,
+            message: "cannot fit 'int' into an index-sized integer".to_owned(),
+        }
+    }
+
+    fn assignment_index() -> Self {
+        Self {
+            class: UtilErrorClass::IndexError,
+            message: "list assignment index out of range".to_owned(),
+        }
+    }
+
+    fn stop_iteration() -> Self {
+        Self {
+            class: UtilErrorClass::StopIteration,
+            message: String::new(),
+        }
+    }
+
+    fn zero_division() -> Self {
+        Self {
+            class: UtilErrorClass::ZeroDivisionError,
+            message: "integer division or modulo by zero".to_owned(),
+        }
+    }
+
+    fn tuple_assertion(index: &str, len: usize) -> Self {
+        Self {
+            class: UtilErrorClass::AssertionError,
+            message: format!("({index}, {len})"),
+        }
+    }
+
+    /// Return the source-level class of this failure.
+    pub const fn class(&self) -> UtilErrorClass {
+        self.class
+    }
+
+    /// Return the source-style diagnostic text.
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for UtilError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl Error for UtilError {}
+
+/// An exact, arbitrary-precision index accepted by the sequence helpers.
+///
+/// Primitive integer implementations are provided for Rust ergonomics.  They
+/// convert exactly to [`BigInt`], so a large or negative `BigInt` is never
+/// silently truncated before Python's index/slice rules are applied.
+pub trait PyIndex {
+    /// Convert this index without narrowing.
+    fn to_bigint(&self) -> BigInt;
+
+    /// Render the source index for diagnostics. Python bools retain `True`/
+    /// `False` rather than being rendered as their integer spellings.
+    fn source_repr(&self) -> String {
+        self.to_bigint().to_string()
+    }
+}
+
+impl PyIndex for BigInt {
+    fn to_bigint(&self) -> BigInt {
+        self.clone()
+    }
+}
+
+macro_rules! impl_py_index {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl PyIndex for $ty {
+                fn to_bigint(&self) -> BigInt {
+                    BigInt::from(*self)
+                }
+            }
+        )+
+    };
+}
+
+impl_py_index!(
+    i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
+);
+
+impl PyIndex for bool {
+    fn to_bigint(&self) -> BigInt {
+        BigInt::from(u8::from(*self))
+    }
+
+    fn source_repr(&self) -> String {
+        (if *self { "True" } else { "False" }).to_owned()
+    }
+}
+
+impl<T: PyIndex + ?Sized> PyIndex for &T {
+    fn to_bigint(&self) -> BigInt {
+        (**self).to_bigint()
+    }
+
+    fn source_repr(&self) -> String {
+        (**self).source_repr()
+    }
+}
+
+/// The fallible source `operator.index` protocol used by axis helpers.
+///
+/// This remains separate from [`PyIndex`], whose infallible conversion is the
+/// established contract for the sequence helpers below.  A source indexer may
+/// fail with a tracer, provider, or custom protocol error, so axis conversion
+/// must retain the project's [`SourceError`] rather than narrowing to a
+/// `BigInt` unconditionally.
+pub trait IndexProtocol {
+    fn source_index(&self) -> Result<BigInt, SourceError>;
+}
+
+macro_rules! impl_index_protocol_via_py_index {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl IndexProtocol for $ty {
+                fn source_index(&self) -> Result<BigInt, SourceError> {
+                    Ok(self.to_bigint())
+                }
+            }
+        )+
+    };
+}
+
+impl_index_protocol_via_py_index!(
+    BigInt, bool, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
+);
+
+impl<T: IndexProtocol + ?Sized> IndexProtocol for &T {
+    fn source_index(&self) -> Result<BigInt, SourceError> {
+        (**self).source_index()
+    }
+}
+
+impl<T: IndexProtocol + ?Sized> IndexProtocol for Box<T> {
+    fn source_index(&self) -> Result<BigInt, SourceError> {
+        (**self).source_index()
+    }
+}
+
+/// Explicit adapter for a value already participating in the core shape
+/// protocol.  Axis callers use only its fallible source-index operation; they
+/// do not need to implement symbolic-dimension or array behavior.
+pub struct ShapeDimensionIndex<'a> {
+    value: &'a dyn ShapeDimensionInput,
+}
+
+impl<'a> ShapeDimensionIndex<'a> {
+    pub fn new(value: &'a dyn ShapeDimensionInput) -> Self {
+        Self { value }
+    }
+}
+
+impl IndexProtocol for ShapeDimensionIndex<'_> {
+    fn source_index(&self) -> Result<BigInt, SourceError> {
+        match self.value.source_index() {
+            Ok(value) => Ok(value),
+            Err(ShapeIndexError::TypeError(error) | ShapeIndexError::NonTypeError(error)) => {
+                Err(error)
+            }
+        }
+    }
+}
+
+/// Axis-specific failures preserve source protocol errors and distinguish
+/// source `ValueError`, `OverflowError`, and allocation `MemoryError` paths.
+#[derive(Debug)]
+pub enum AxisError {
+    Source(SourceError),
+    ValueError { message: String },
+    OverflowError { message: String },
+    MemoryError { message: String },
+}
+
+impl AxisError {
+    fn value_error(message: impl Into<String>) -> Self {
+        Self::ValueError {
+            message: message.into(),
+        }
+    }
+
+    fn overflow_error(message: impl Into<String>) -> Self {
+        Self::OverflowError {
+            message: message.into(),
+        }
+    }
+
+    fn memory_error(message: impl Into<String>) -> Self {
+        Self::MemoryError {
+            message: message.into(),
+        }
+    }
+
+    /// Return the source protocol class when this is a propagated protocol
+    /// error.  Validation/allocation variants intentionally return `None`.
+    pub fn source_class(&self) -> Option<super::core::SourceErrorClass> {
+        match self {
+            Self::Source(error) => Some(error.class),
+            Self::ValueError { .. } | Self::OverflowError { .. } | Self::MemoryError { .. } => None,
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::Source(error) => &error.message,
+            Self::ValueError { message }
+            | Self::OverflowError { message }
+            | Self::MemoryError { message } => message,
+        }
+    }
+}
+
+impl fmt::Display for AxisError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl Error for AxisError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Source(error) => Some(error),
+            Self::ValueError { .. } | Self::OverflowError { .. } | Self::MemoryError { .. } => None,
+        }
+    }
+}
+
+/// A source `Sequence` adapter.  Implementations visit items in encounter
+/// order and may return a source/provider error while obtaining an item.
+pub trait AxisSequence {
+    fn visit_indices(
+        &self,
+        visit: &mut dyn FnMut(&dyn IndexProtocol) -> Result<(), AxisError>,
+    ) -> Result<(), AxisError>;
+}
+
+impl<I: IndexProtocol> AxisSequence for [I] {
+    fn visit_indices(
+        &self,
+        visit: &mut dyn FnMut(&dyn IndexProtocol) -> Result<(), AxisError>,
+    ) -> Result<(), AxisError> {
+        for item in self {
+            visit(item)?;
+        }
+        Ok(())
+    }
+}
+
+impl<I: IndexProtocol> AxisSequence for Vec<I> {
+    fn visit_indices(
+        &self,
+        visit: &mut dyn FnMut(&dyn IndexProtocol) -> Result<(), AxisError>,
+    ) -> Result<(), AxisError> {
+        self.as_slice().visit_indices(visit)
+    }
+}
+
+impl<I: IndexProtocol, const N: usize> AxisSequence for [I; N] {
+    fn visit_indices(
+        &self,
+        visit: &mut dyn FnMut(&dyn IndexProtocol) -> Result<(), AxisError>,
+    ) -> Result<(), AxisError> {
+        self.as_slice().visit_indices(visit)
+    }
+}
+
+/// Explicitly distinguish the three source branches of
+/// `canonicalize_axis_tuple`.
+pub enum AxisInput<'a> {
+    None,
+    Scalar(&'a dyn IndexProtocol),
+    Sequence(&'a dyn AxisSequence),
+}
+
+impl<'a> AxisInput<'a> {
+    pub fn scalar(value: &'a dyn IndexProtocol) -> Self {
+        Self::Scalar(value)
+    }
+
+    pub fn sequence(value: &'a dyn AxisSequence) -> Self {
+        Self::Sequence(value)
+    }
+}
+
+/// Format a canonical axis tuple using Python's tuple spelling.
+fn axis_tuple_repr(axes: &[BigInt]) -> String {
+    match axes {
+        [] => "()".to_owned(),
+        [axis] => format!("({},)", axis),
+        _ => format!(
+            "({})",
+            axes.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Wrap a transformed name using the source's exact formatting operation.
+pub fn wrap_name(transform_name: &str, name: &str) -> String {
+    format!("{transform_name}({name})")
+}
+
+/// Canonicalize one source axis without narrowing either the axis or rank.
+pub fn canonicalize_axis<I, N>(axis: &I, num_dims: &N) -> Result<BigInt, AxisError>
+where
+    I: IndexProtocol + ?Sized,
+    N: PyIndex + ?Sized,
+{
+    let axis = axis.source_index().map_err(AxisError::Source)?;
+    let num_dims_value = num_dims.to_bigint();
+    let lower = -&num_dims_value;
+    if axis < lower || axis >= num_dims_value {
+        return Err(AxisError::value_error(format!(
+            "axis {axis} is out of bounds for array of dimension {}",
+            num_dims.source_repr()
+        )));
+    }
+    if axis.sign() == Sign::Minus {
+        Ok(axis + num_dims_value)
+    } else {
+        Ok(axis)
+    }
+}
+
+const PY_SSIZE_OVERFLOW: &str = "Python int too large to convert to C ssize_t";
+
+/// Canonicalize a scalar, sequence, or `None` axis using the source default
+/// `allow_duplicate=False`.
+pub fn canonicalize_axis_tuple<N>(axis: AxisInput<'_>, ndim: &N) -> Result<Vec<BigInt>, AxisError>
+where
+    N: PyIndex + ?Sized,
+{
+    canonicalize_axis_tuple_with_options(axis, ndim, false)
+}
+
+/// Explicit option form shared by the default function and bang macro forms.
+pub fn canonicalize_axis_tuple_with_options<N>(
+    axis: AxisInput<'_>,
+    ndim: &N,
+    allow_duplicate: bool,
+) -> Result<Vec<BigInt>, AxisError>
+where
+    N: PyIndex + ?Sized,
+{
+    let mut canonical = Vec::new();
+    match axis {
+        AxisInput::None => {
+            let ndim_value = ndim.to_bigint();
+            if ndim_value.sign() == Sign::Minus {
+                return Ok(canonical);
+            }
+            let max = BigInt::from(isize::MAX);
+            if ndim_value > max {
+                return Err(AxisError::overflow_error(PY_SSIZE_OVERFLOW));
+            }
+            let count = usize::try_from(&ndim_value)
+                .map_err(|_| AxisError::overflow_error(PY_SSIZE_OVERFLOW))?;
+            canonical
+                .try_reserve(count)
+                .map_err(|error| AxisError::memory_error(error.to_string()))?;
+            for value in 0..count {
+                canonical.push(BigInt::from(value));
+            }
+            return Ok(canonical);
+        }
+        AxisInput::Scalar(value) => {
+            canonical
+                .try_reserve(1)
+                .map_err(|error| AxisError::memory_error(error.to_string()))?;
+            canonical.push(canonicalize_axis(value, ndim)?);
+        }
+        AxisInput::Sequence(sequence) => {
+            sequence.visit_indices(&mut |value| {
+                canonical
+                    .try_reserve(1)
+                    .map_err(|error| AxisError::memory_error(error.to_string()))?;
+                canonical.push(canonicalize_axis(value, ndim)?);
+                Ok(())
+            })?;
+        }
+    }
+
+    if !allow_duplicate {
+        for (position, value) in canonical.iter().enumerate() {
+            if canonical[..position]
+                .iter()
+                .any(|previous| previous == value)
+            {
+                return Err(AxisError::value_error(format!(
+                    "repeated axis: {}",
+                    axis_tuple_repr(&canonical)
+                )));
+            }
+        }
+    }
+    Ok(canonical)
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum IndexFailure {
+    Overflow,
+    OutOfRange,
+}
+
+/// Normalize a Python sequence index, including negative indices.
+///
+/// Python converts an index to `Py_ssize_t` before applying negative-index
+/// normalization. Keep that boundary explicit so an arbitrary-precision value
+/// outside `isize` retains the source overflow diagnostic instead of being
+/// conflated with an ordinary out-of-range list index.
+fn sequence_index<I: PyIndex + ?Sized>(index: &I, len: usize) -> Result<usize, IndexFailure> {
+    let original = index.to_bigint();
+    if original < BigInt::from(isize::MIN) || original > BigInt::from(isize::MAX) {
+        return Err(IndexFailure::Overflow);
+    }
+    let mut normalized = original.clone();
+    if normalized.sign() == Sign::Minus {
+        normalized += BigInt::from(len);
+    }
+    let length = BigInt::from(len);
+    if normalized.sign() == Sign::Minus || normalized >= length {
+        return Err(IndexFailure::OutOfRange);
+    }
+    usize::try_from(&normalized).map_err(|_| IndexFailure::OutOfRange)
+}
+
+/// Convert a Python slice endpoint to a bounded Rust offset.
+fn slice_endpoint<I: PyIndex + ?Sized>(endpoint: &I, len: usize) -> usize {
+    let endpoint = endpoint.to_bigint();
+    let length = BigInt::from(len);
+    let bounded = if endpoint.sign() == Sign::Minus {
+        let from_end = endpoint + &length;
+        if from_end.sign() == Sign::Minus {
+            BigInt::from(0_u8)
+        } else {
+            from_end
+        }
+    } else if endpoint > length {
+        length
+    } else {
+        endpoint
+    };
+    usize::try_from(&bounded).expect("bounded Python slice endpoint fits usize")
+}
+
+/// Unzip an iterable of pairs into two eagerly collected vectors.
+pub fn unzip2<I, T1, T2>(pairs: I) -> (Vec<T1>, Vec<T2>)
+where
+    I: IntoIterator<Item = (T1, T2)>,
+{
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    for (x, y) in pairs {
+        first.push(x);
+        second.push(y);
+    }
+    (first, second)
+}
+
+/// Unzip an iterable of triples into three eagerly collected vectors.
+pub fn unzip3<I, T1, T2, T3>(triples: I) -> (Vec<T1>, Vec<T2>, Vec<T3>)
+where
+    I: IntoIterator<Item = (T1, T2, T3)>,
+{
+    let mut first = Vec::new();
+    let mut second = Vec::new();
+    let mut third = Vec::new();
+    for (x, y, z) in triples {
+        first.push(x);
+        second.push(y);
+        third.push(z);
+    }
+    (first, second, third)
+}
+
+/// Return unique items in encounter order.
+///
+/// The source implementation is `dict.fromkeys(it).keys()`: constructing the
+/// dictionary consumes the input iterable eagerly, while the resulting keys
+/// view iterates in insertion order.  A `Vec` is the Rust equivalent of that
+/// ordered view for the homogeneous, statically hashable values represented
+/// here.  `Hash` and `Eq` are Rust's infallible value protocols; source objects
+/// whose dynamic `__hash__`/`__eq__` methods can raise remain outside this
+/// static adapter and are not silently represented as fallible callbacks.
+pub fn stable_unique<I, T>(items: I) -> Vec<T>
+where
+    I: IntoIterator<Item = T>,
+    T: Eq + Hash + Clone,
+{
+    let mut seen = HashSet::new();
+    let mut unique = Vec::new();
+    for item in items {
+        if seen.insert(item.clone()) {
+            // The source stores one object reference in both dictionary and
+            // keys view.  Cloning is the explicit homogeneous Rust value /
+            // aliasing adaptation.
+            unique.push(item);
+        }
+    }
+    unique
+}
+
+/// The source-level hash protocol used by dynamic ordered collections.
+///
+/// Unlike Rust's [`Hash`] trait, a source `__hash__` implementation can fail.
+/// The error is therefore returned unchanged, including its class and cause.
+pub trait HashProtocol {
+    fn source_hash(&self) -> Result<u64, SourceError>;
+}
+
+/// The source-level equality protocol used by dynamic ordered collections.
+///
+/// `source_identity` models Python's identity fast path.  It is deliberately
+/// separate from value equality: two references to the same source object are
+/// duplicates without invoking `__eq__`, while a hash collision invokes the
+/// fallible equality callback.
+pub trait EqProtocol {
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError>;
+
+    fn source_identity(&self, other: &Self) -> bool {
+        std::ptr::eq(self, other)
+    }
+}
+
+/// A value that can participate in source-style fallible hash/equality.
+pub trait HashEqProtocol: HashProtocol + EqProtocol {}
+
+impl<T> HashEqProtocol for T where T: HashProtocol + EqProtocol {}
+
+impl<T> HashProtocol for Arc<T>
+where
+    T: HashProtocol,
+{
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        T::source_hash(self)
+    }
+}
+
+impl<T> EqProtocol for Arc<T>
+where
+    T: EqProtocol,
+{
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        T::source_eq(self, other)
+    }
+
+    fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(self, other)
+    }
+}
+
+/// Eagerly consume an iterable using source-style fallible hash/equality.
+///
+/// This is the dynamic equivalent of `dict.fromkeys(it).keys()`: iterator
+/// failures and protocol failures are propagated, and the first object is
+/// retained for each unique key.  The fallible iterator form is separate from
+/// [`stable_unique`] so the static adapter keeps its existing signature.
+pub fn stable_unique_fallible<I, T>(items: I) -> Result<Vec<T>, SourceError>
+where
+    I: IntoIterator<Item = Result<T, SourceError>>,
+    T: HashEqProtocol,
+{
+    let mut unique = Vec::new();
+    for item in items {
+        let item = item?;
+        let (present, hash) = probe_protocol(&unique, &item)?;
+        if !present {
+            unique.push(ProtocolEntry { value: item, hash });
+        }
+    }
+    Ok(unique.into_iter().map(|entry| entry.value).collect())
+}
+
+/// Eager fallible-protocol variant for an infallible Rust iterator.
+pub fn stable_unique_protocol<I, T>(items: I) -> Result<Vec<T>, SourceError>
+where
+    I: IntoIterator<Item = T>,
+    T: HashEqProtocol,
+{
+    stable_unique_fallible(items.into_iter().map(Ok))
+}
+
+struct ProtocolEntry<T> {
+    value: T,
+    hash: u64,
+}
+
+fn probe_protocol<T>(values: &[ProtocolEntry<T>], candidate: &T) -> Result<(bool, u64), SourceError>
+where
+    T: HashEqProtocol,
+{
+    let candidate_hash = candidate.source_hash()?;
+    for value in values {
+        if value.hash != candidate_hash {
+            continue;
+        }
+        if value.value.source_identity(candidate) || value.value.source_eq(candidate)? {
+            return Ok((true, candidate_hash));
+        }
+    }
+    Ok((false, candidate_hash))
+}
+
+fn probe_protocol_indices<T>(
+    values: &[ProtocolEntry<T>],
+    indices: &[usize],
+    candidate: &T,
+) -> Result<(bool, u64), SourceError>
+where
+    T: HashEqProtocol,
+{
+    let candidate_hash = candidate.source_hash()?;
+    for &index in indices {
+        let value = &values[index];
+        if value.hash != candidate_hash {
+            continue;
+        }
+        if value.value.source_identity(candidate) || value.value.source_eq(candidate)? {
+            return Ok((true, candidate_hash));
+        }
+    }
+    Ok((false, candidate_hash))
+}
+
+/// An insertion-ordered set backed by a hash set for membership checks.
+///
+/// As in the source `OrderedSet`, iteration follows first-insertion order and
+/// repeated values do not add another entry.  The Rust representation is
+/// homogeneous and requires infallible `Hash`/`Eq`; it does not invent a
+/// dynamic Python object or callback-error model.
+pub struct OrderedSet<T> {
+    elts_set: HashSet<T>,
+    elts_list: Vec<T>,
+}
+
+impl<T> OrderedSet<T>
+where
+    T: Eq + Hash + Clone,
+{
+    /// Construct an empty ordered set.
+    pub fn new() -> Self {
+        Self {
+            elts_set: HashSet::new(),
+            elts_list: Vec::new(),
+        }
+    }
+
+    /// Add one value if it has not already been observed.
+    pub fn add(&mut self, elt: T) {
+        if self.elts_set.insert(elt.clone()) {
+            // Keep the insertion order in a separate owned vector.  The
+            // source stores the same object reference in both containers;
+            // cloning is the explicit Rust value / aliasing adaptation.
+            self.elts_list.push(elt);
+        }
+    }
+
+    /// Add each item in encounter order.
+    pub fn update<I>(&mut self, elts: I)
+    where
+        I: IntoIterator<Item = T>,
+    {
+        for elt in elts {
+            self.add(elt);
+        }
+    }
+
+    /// Iterate over values in first-insertion order.
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.elts_list.iter()
+    }
+
+    /// Return the number of unique values.
+    pub fn len(&self) -> usize {
+        self.elts_list.len()
+    }
+
+    /// Return whether no values have been inserted.
+    pub fn is_empty(&self) -> bool {
+        self.elts_list.is_empty()
+    }
+
+    /// Test membership using the source set semantics.
+    pub fn contains(&self, elt: &T) -> bool {
+        self.elts_set.contains(elt)
+    }
+}
+
+/// An insertion-ordered set backed by source fallible hash/equality methods.
+///
+/// The ordered vector is the sole owner of each value.  This preserves the
+/// source object's identity and avoids cloning an object into separate set and
+/// list containers.  A value is appended only after membership's hash and
+/// equality probes have succeeded, matching `OrderedSet.add` when a callback
+/// raises.
+pub struct OrderedSetProtocol<T> {
+    // Values are owned once.  The source set and ordered list both retain
+    // references to the same objects, so indices preserve that aliasing while
+    // still allowing the two containers to diverge in the stateful-protocol
+    // case where the second set.add probe finds an equal value.
+    entries: Vec<ProtocolEntry<T>>,
+    membership: Vec<usize>,
+    elts_list: Vec<usize>,
+}
+
+/// Alias emphasizing that this is the fallible/dynamic variant.
+pub type FallibleOrderedSet<T> = OrderedSetProtocol<T>;
+
+impl<T> OrderedSetProtocol<T>
+where
+    T: HashEqProtocol,
+{
+    pub fn new() -> Self {
+        Self {
+            entries: Vec::new(),
+            membership: Vec::new(),
+            elts_list: Vec::new(),
+        }
+    }
+
+    pub fn add(&mut self, elt: T) -> Result<(), SourceError> {
+        let (present, _) = probe_protocol_indices(&self.entries, &self.membership, &elt)?;
+        if !present {
+            // The source implementation tests membership and then calls
+            // `set.add` separately.  This is a complete second probe, not
+            // merely another hash: equality may run again and may fail.
+            // Nothing is mutated until that probe succeeds.
+            let (already_present, hash) =
+                probe_protocol_indices(&self.entries, &self.membership, &elt)?;
+            let index = self.entries.len();
+            self.entries.push(ProtocolEntry { value: elt, hash });
+            if !already_present {
+                self.membership.push(index);
+            }
+            // This append is unconditional after the first probe's false
+            // branch, matching OrderedSet.add even when the second set.add
+            // probe found an equal value.
+            self.elts_list.push(index);
+        }
+        Ok(())
+    }
+
+    pub fn update<I>(&mut self, elts: I) -> Result<(), SourceError>
+    where
+        I: IntoIterator<Item = Result<T, SourceError>>,
+    {
+        for elt in elts {
+            self.add(elt?)?;
+        }
+        Ok(())
+    }
+
+    pub fn update_values<I>(&mut self, elts: I) -> Result<(), SourceError>
+    where
+        I: IntoIterator<Item = T>,
+    {
+        self.update(elts.into_iter().map(Ok))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &T> {
+        self.elts_list
+            .iter()
+            .map(|&index| &self.entries[index].value)
+    }
+
+    pub fn len(&self) -> usize {
+        self.elts_list.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.elts_list.is_empty()
+    }
+
+    pub fn contains(&self, elt: &T) -> Result<bool, SourceError> {
+        Ok(probe_protocol_indices(&self.entries, &self.membership, elt)?.0)
+    }
+}
+
+impl<T> Default for OrderedSetProtocol<T>
+where
+    T: HashEqProtocol,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl<T> Default for OrderedSet<T>
+where
+    T: Eq + Hash + Clone,
+{
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Substitute values into a cloned sequence, in replacement-iterator order.
+pub fn subvals<N, T, I>(list: &[T], replacements: I) -> Result<Vec<T>, UtilError>
+where
+    I: IntoIterator<Item = (N, T)>,
+    N: PyIndex,
+    T: Clone,
+{
+    let mut output = list.to_vec();
+    for (index, value) in replacements {
+        let index = sequence_index(&index, output.len()).map_err(|failure| match failure {
+            IndexFailure::Overflow => UtilError::index_overflow(),
+            IndexFailure::OutOfRange => UtilError::assignment_index(),
+        })?;
+        output[index] = value;
+    }
+    Ok(output)
+}
+
+/// Split a sequence using Python's `args[:n]` and `args[n:]` slice rules.
+pub fn split_list<N, T>(args: &[T], sizes: &[N]) -> Vec<Vec<T>>
+where
+    N: PyIndex,
+    T: Clone,
+{
+    let mut remaining = args.to_vec();
+    let mut output = Vec::with_capacity(sizes.len() + 1);
+    for size in sizes {
+        let end = slice_endpoint(size, remaining.len());
+        output.push(remaining[..end].to_vec());
+        remaining = remaining[end..].to_vec();
+    }
+    output.push(remaining);
+    output
+}
+
+/// Split a sequence and assert that all non-negative sizes consume it exactly.
+pub fn split_list_checked<N, T>(args: &[T], sizes: &[N]) -> Result<Vec<Vec<T>>, UtilError>
+where
+    N: PyIndex,
+    T: Clone,
+{
+    let mut total = BigInt::from(0_u8);
+    for size in sizes {
+        let size = size.to_bigint();
+        if size.sign() == Sign::Minus {
+            return Err(UtilError::assertion());
+        }
+        total += size;
+    }
+    if total != BigInt::from(args.len()) {
+        return Err(UtilError::assertion());
+    }
+    let mut lists = split_list(args, sizes);
+    // Unlike `split_list`, the checked source helper returns only the
+    // requested partitions after proving that no remainder exists.
+    lists.pop();
+    Ok(lists)
+}
+
+/// Partition a sequence into false and true elements according to a mask.
+pub fn partition_list<T>(mask: &[bool], list: &[T]) -> Result<(Vec<T>, Vec<T>), UtilError>
+where
+    T: Clone,
+{
+    if mask.len() != list.len() {
+        return Err(UtilError::assertion());
+    }
+    let mut false_values = Vec::new();
+    let mut true_values = Vec::new();
+    for (&is_true, value) in mask.iter().zip(list) {
+        if is_true {
+            true_values.push(value.clone());
+        } else {
+            false_values.push(value.clone());
+        }
+    }
+    Ok((false_values, true_values))
+}
+
+/// A statically typed equivalent of a Python union-valued merged list item.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum MergeValue<T0, T1> {
+    /// Value consumed from the false branch (`l0`).
+    False(T0),
+    /// Value consumed from the true branch (`l1`).
+    True(T1),
+}
+
+/// Merge two sequences according to a boolean mask.
+pub fn merge_lists<T0, T1>(
+    mask: &[bool],
+    false_values: &[T0],
+    true_values: &[T1],
+) -> Result<Vec<MergeValue<T0, T1>>, UtilError>
+where
+    T0: Clone,
+    T1: Clone,
+{
+    let true_count = mask.iter().filter(|&&value| value).count();
+    let false_count = mask.len() - true_count;
+    if true_count != true_values.len() || false_count != false_values.len() {
+        return Err(UtilError::assertion());
+    }
+    let mut false_iter = false_values.iter();
+    let mut true_iter = true_values.iter();
+    let mut output = Vec::with_capacity(mask.len());
+    for &is_true in mask {
+        if is_true {
+            output.push(MergeValue::True(
+                true_iter.next().expect("mask count was checked").clone(),
+            ));
+        } else {
+            output.push(MergeValue::False(
+                false_iter.next().expect("mask count was checked").clone(),
+            ));
+        }
+    }
+    Ok(output)
+}
+
+/// Substitute source values, consuming one base value for each `None`.
+pub fn subs_list<I, T>(
+    substitutions: &[Option<I>],
+    source: &[T],
+    base: impl IntoIterator<Item = T>,
+) -> Result<Vec<T>, UtilError>
+where
+    I: PyIndex,
+    T: Clone,
+{
+    let mut base = base.into_iter();
+    let mut output = Vec::with_capacity(substitutions.len());
+    for substitution in substitutions {
+        match substitution {
+            Some(index) => {
+                let index =
+                    sequence_index(index, source.len()).map_err(|failure| match failure {
+                        IndexFailure::Overflow => UtilError::index_overflow(),
+                        IndexFailure::OutOfRange => UtilError::index(),
+                    })?;
+                output.push(source[index].clone());
+            }
+            None => output.push(base.next().ok_or_else(UtilError::stop_iteration)?),
+        }
+    }
+    if base.next().is_some() {
+        return Err(UtilError::assertion());
+    }
+    Ok(output)
+}
+
+/// Substitute from either of two source sequences, then consume base values.
+pub fn subs_list2<I1, I2, T>(
+    substitutions1: &[Option<I1>],
+    substitutions2: &[Option<I2>],
+    source1: &[T],
+    source2: &[T],
+    base: impl IntoIterator<Item = T>,
+) -> Result<Vec<T>, UtilError>
+where
+    I1: PyIndex,
+    I2: PyIndex,
+    T: Clone,
+{
+    if substitutions1.len() != substitutions2.len() {
+        return Err(UtilError::assertion());
+    }
+    let mut base = base.into_iter();
+    let mut output = Vec::with_capacity(substitutions1.len());
+    for (substitution1, substitution2) in substitutions1.iter().zip(substitutions2) {
+        if let Some(index) = substitution1 {
+            let index = sequence_index(index, source1.len()).map_err(|failure| match failure {
+                IndexFailure::Overflow => UtilError::index_overflow(),
+                IndexFailure::OutOfRange => UtilError::index(),
+            })?;
+            output.push(source1[index].clone());
+        } else if let Some(index) = substitution2 {
+            let index = sequence_index(index, source2.len()).map_err(|failure| match failure {
+                IndexFailure::Overflow => UtilError::index_overflow(),
+                IndexFailure::OutOfRange => UtilError::index(),
+            })?;
+            output.push(source2[index].clone());
+        } else {
+            output.push(base.next().ok_or_else(UtilError::stop_iteration)?);
+        }
+    }
+    if base.next().is_some() {
+        return Err(UtilError::assertion());
+    }
+    Ok(output)
+}
+
+/// Concatenate nested iterables in encounter order.
+pub fn concatenate<I, J, T>(sequences: I) -> Vec<T>
+where
+    I: IntoIterator<Item = J>,
+    J: IntoIterator<Item = T>,
+{
+    sequences
+        .into_iter()
+        .flat_map(IntoIterator::into_iter)
+        .collect()
+}
+
+/// Alias of [`concatenate`], matching the source `flatten = concatenate`.
+pub use concatenate as flatten;
+
+/// Split an iterator into subsequences of the requested lengths.
+pub fn unflatten<N, I, T>(values: I, lengths: &[N]) -> Result<Vec<Vec<T>>, UtilError>
+where
+    N: PyIndex,
+    I: IntoIterator<Item = T>,
+{
+    let mut values = values.into_iter();
+    let mut output = Vec::with_capacity(lengths.len());
+    for length in lengths {
+        let mut remaining = length.to_bigint();
+        let mut group = Vec::new();
+        while remaining.sign() != Sign::Minus && remaining != BigInt::from(0_u8) {
+            group.push(values.next().ok_or_else(UtilError::stop_iteration)?);
+            remaining -= 1_u8;
+        }
+        output.push(group);
+    }
+    if values.next().is_some() {
+        return Err(UtilError::assertion());
+    }
+    Ok(output)
+}
+
+/// Insert a value at a non-negative tuple position.
+pub fn tuple_insert<N, T>(tuple: &[T], index: N, value: T) -> Result<Vec<T>, UtilError>
+where
+    N: PyIndex,
+    T: Clone,
+{
+    let index_repr = index.source_repr();
+    let index = index.to_bigint();
+    let length = BigInt::from(tuple.len());
+    if index.sign() == Sign::Minus || index > length {
+        return Err(UtilError::tuple_assertion(&index_repr, tuple.len()));
+    }
+    let index = usize::try_from(&index).expect("validated tuple insertion index fits usize");
+    let mut output = Vec::with_capacity(tuple.len() + 1);
+    output.extend_from_slice(&tuple[..index]);
+    output.push(value);
+    output.extend_from_slice(&tuple[index..]);
+    Ok(output)
+}
+
+/// Delete a value at a non-negative tuple position.
+pub fn tuple_delete<N, T>(tuple: &[T], index: N) -> Result<Vec<T>, UtilError>
+where
+    N: PyIndex,
+    T: Clone,
+{
+    let index_repr = index.source_repr();
+    let index = index.to_bigint();
+    let length = BigInt::from(tuple.len());
+    if index.sign() == Sign::Minus || index >= length {
+        return Err(UtilError::tuple_assertion(&index_repr, tuple.len()));
+    }
+    let index = usize::try_from(&index).expect("validated tuple deletion index fits usize");
+    let mut output = Vec::with_capacity(tuple.len() - 1);
+    output.extend_from_slice(&tuple[..index]);
+    output.extend_from_slice(&tuple[index + 1..]);
+    Ok(output)
+}
+
+/// Replace a value at a non-negative tuple position.
+pub fn tuple_update<N, T>(tuple: &[T], index: N, value: T) -> Result<Vec<T>, UtilError>
+where
+    N: PyIndex,
+    T: Clone,
+{
+    let index_repr = index.source_repr();
+    let index = index.to_bigint();
+    let length = BigInt::from(tuple.len());
+    if index.sign() == Sign::Minus || index >= length {
+        return Err(UtilError::tuple_assertion(&index_repr, tuple.len()));
+    }
+    let index = usize::try_from(&index).expect("validated tuple update index fits usize");
+    let mut output = tuple.to_vec();
+    output[index] = value;
+    Ok(output)
+}
+
+/// Return the mathematical ceiling of `x / y` without floating-point loss.
+pub fn ceil_of_ratio<X, Y>(x: X, y: Y) -> Result<BigInt, UtilError>
+where
+    X: PyIndex,
+    Y: PyIndex,
+{
+    let x = x.to_bigint();
+    let y = y.to_bigint();
+    if y == BigInt::from(0_u8) {
+        return Err(UtilError::zero_division());
+    }
+    let mut quotient = &x / &y;
+    if &x % &y != BigInt::from(0_u8) && x.sign() == y.sign() {
+        quotient += 1_u8;
+    }
+    Ok(quotient)
+}

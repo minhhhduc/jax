@@ -1,0 +1,48 @@
+[package]
+name = "rust-jax"
+version = "0.1.0"
+edition = "2024"
+license = "Apache-2.0"
+publish = false
+
+[workspace]
+members = ["jax-macros", "jaxlib"]
+resolver = "3"
+
+[lib]
+name = "jax"
+path = "src/lib.rs"
+
+[dependencies]
+inventory = "0.3.25"
+jax-macros = { path = "jax-macros" }
+num-bigint = "0.5.1"
+serde_json = { version = "1.0.154", features = ["arbitrary_precision"] }
+unicode-general-category = "=0.6.0"
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2.191"
+
+[[bin]]
+name = "convert_msys_paths_to_win_paths"
+path = "ci/utilities/convert_msys_paths_to_win_paths.rs"
+
+[[test]]
+name = "convert_msys_paths_to_win_paths_test"
+path = "tests/ci/utilities/convert_msys_paths_to_win_paths_test.rs"
+
+[[bin]]
+name = "report_resultstore_link"
+path = "ci/utilities/report_resultstore_link.rs"
+
+[[test]]
+name = "report_resultstore_link_test"
+path = "tests/ci/utilities/report_resultstore_link_test.rs"
+
+[[bin]]
+name = "generate_invocation_id"
+path = "ci/utilities/generate_invocation_id.rs"
+
+[[test]]
+name = "generate_invocation_id_test"
+path = "tests/ci/utilities/generate_invocation_id_test.rs"

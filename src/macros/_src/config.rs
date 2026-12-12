@@ -1,0 +1,60 @@
+//! Function-like macro forms for `jax::_src::config` helpers.
+//!
+//! These macros are intentionally thin forwards to the source-facing
+//! functions.  Provider and enum types use a semicolon-separated type prefix
+//! when Rust cannot infer them from an associated `Value` type.
+
+#[macro_export]
+macro_rules! parse_bool_value {
+    ($value:expr $(,)?) => {{ $crate::_src::config::parse_bool_value($value) }};
+}
+
+#[macro_export]
+macro_rules! bool_state_parser {
+    ($provider:ty; $value:expr $(,)?) => {{ $crate::_src::config::bool_state_parser::<$provider>($value) }};
+}
+
+#[macro_export]
+macro_rules! enum_state_parser {
+    ($provider:ty, $enum:ty; $value:expr $(,)?) => {{ $crate::_src::config::enum_state_parser::<$provider, $enum>($value) }};
+}
+
+#[macro_export]
+macro_rules! enum_state_parser_with_validator {
+    ($provider:ty, $enum:ty; $value:expr, $validator:expr $(,)?) => {{
+        $crate::_src::config::enum_state_parser_with_validator::<$provider, $enum, _>(
+            $value, $validator,
+        )
+    }};
+}
+
+#[macro_export]
+macro_rules! bool_env {
+    ($varname:expr, $default:expr $(,)?) => {{ $crate::_src::config::bool_env($varname, $default) }};
+}
+
+#[macro_export]
+macro_rules! bool_env_from {
+    ($varname:expr, $default:expr, $lookup:expr $(,)?) => {{ $crate::_src::config::bool_env_from($varname, $default, $lookup) }};
+}
+
+#[macro_export]
+macro_rules! parse_enum_class {
+    ($value:expr $(,)?) => {{ $crate::_src::config::parse_enum_class($value) }};
+}
+
+#[macro_export]
+macro_rules! register_initial_states {
+    ($config:expr $(,)?) => {{ $crate::_src::config::register_initial_states($config) }};
+}
+
+#[macro_export]
+macro_rules! register_initial_states_from {
+    ($config:expr, $lookup:expr $(,)?) => {{ $crate::_src::config::register_initial_states_from($config, $lookup) }};
+}
+
+pub use crate::{
+    bool_env, bool_env_from, bool_state_parser, enum_state_parser,
+    enum_state_parser_with_validator, parse_bool_value, parse_enum_class, register_initial_states,
+    register_initial_states_from,
+};

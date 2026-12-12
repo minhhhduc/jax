@@ -1,0 +1,139 @@
+//! Function-like macro forwards for the bounded sequence helpers.
+//!
+//! Each argument appears exactly once in the forwarded call.  The canonical
+//! implementation remains in [`jax::_src::util`], so the function and bang
+//! forms have one validation and evaluation path.
+
+#[macro_export]
+macro_rules! wrap_name {
+    ($transform_name:expr, $name:expr $(,)?) => {{ $crate::_src::util::wrap_name($transform_name, $name) }};
+}
+
+#[macro_export]
+macro_rules! canonicalize_axis {
+    ($axis:expr, $num_dims:expr $(,)?) => {{ $crate::_src::util::canonicalize_axis($axis, $num_dims) }};
+}
+
+#[macro_export]
+macro_rules! canonicalize_axis_tuple {
+    ($axis:expr, $ndim:expr $(,)?) => {{ $crate::_src::util::canonicalize_axis_tuple($axis, $ndim) }};
+    ($axis:expr, $ndim:expr, $allow_duplicate:expr $(,)?) => {{ $crate::_src::util::canonicalize_axis_tuple_with_options($axis, $ndim, $allow_duplicate) }};
+}
+
+#[macro_export]
+macro_rules! unzip2 {
+    ($pairs:expr $(,)?) => {{ $crate::_src::util::unzip2($pairs) }};
+}
+
+#[macro_export]
+macro_rules! unzip3 {
+    ($triples:expr $(,)?) => {{ $crate::_src::util::unzip3($triples) }};
+}
+
+#[macro_export]
+macro_rules! stable_unique {
+    ($items:expr $(,)?) => {{ $crate::_src::util::stable_unique($items) }};
+}
+
+#[macro_export]
+macro_rules! stable_unique_fallible {
+    ($items:expr $(,)?) => {{ $crate::_src::util::stable_unique_fallible($items) }};
+}
+
+#[macro_export]
+macro_rules! stable_unique_protocol {
+    ($items:expr $(,)?) => {{ $crate::_src::util::stable_unique_protocol($items) }};
+}
+
+#[macro_export]
+macro_rules! ordered_set {
+    () => {{ $crate::_src::util::OrderedSet::new() }};
+}
+
+#[macro_export]
+macro_rules! ordered_set_protocol {
+    () => {{ $crate::_src::util::OrderedSetProtocol::new() }};
+}
+
+#[macro_export]
+macro_rules! fallible_ordered_set {
+    () => {{ $crate::_src::util::FallibleOrderedSet::new() }};
+}
+
+#[macro_export]
+macro_rules! subvals {
+    ($list:expr, $replacements:expr $(,)?) => {{ $crate::_src::util::subvals($list, $replacements) }};
+}
+
+#[macro_export]
+macro_rules! split_list {
+    ($args:expr, $sizes:expr $(,)?) => {{ $crate::_src::util::split_list($args, $sizes) }};
+}
+
+#[macro_export]
+macro_rules! split_list_checked {
+    ($args:expr, $sizes:expr $(,)?) => {{ $crate::_src::util::split_list_checked($args, $sizes) }};
+}
+
+#[macro_export]
+macro_rules! partition_list {
+    ($mask:expr, $list:expr $(,)?) => {{ $crate::_src::util::partition_list($mask, $list) }};
+}
+
+#[macro_export]
+macro_rules! merge_lists {
+    ($mask:expr, $false_values:expr, $true_values:expr $(,)?) => {{ $crate::_src::util::merge_lists($mask, $false_values, $true_values) }};
+}
+
+#[macro_export]
+macro_rules! subs_list {
+    ($substitutions:expr, $source:expr, $base:expr $(,)?) => {{ $crate::_src::util::subs_list($substitutions, $source, $base) }};
+}
+
+#[macro_export]
+macro_rules! subs_list2 {
+    ($substitutions1:expr, $substitutions2:expr, $source1:expr, $source2:expr, $base:expr $(,)?) => {{ $crate::_src::util::subs_list2($substitutions1, $substitutions2, $source1, $source2, $base) }};
+}
+
+#[macro_export]
+macro_rules! concatenate {
+    ($sequences:expr $(,)?) => {{ $crate::_src::util::concatenate($sequences) }};
+}
+
+#[macro_export]
+macro_rules! flatten {
+    ($sequences:expr $(,)?) => {{ $crate::_src::util::flatten($sequences) }};
+}
+
+#[macro_export]
+macro_rules! unflatten {
+    ($values:expr, $lengths:expr $(,)?) => {{ $crate::_src::util::unflatten($values, $lengths) }};
+}
+
+#[macro_export]
+macro_rules! tuple_insert {
+    ($tuple:expr, $index:expr, $value:expr $(,)?) => {{ $crate::_src::util::tuple_insert($tuple, $index, $value) }};
+}
+
+#[macro_export]
+macro_rules! tuple_delete {
+    ($tuple:expr, $index:expr $(,)?) => {{ $crate::_src::util::tuple_delete($tuple, $index) }};
+}
+
+#[macro_export]
+macro_rules! tuple_update {
+    ($tuple:expr, $index:expr, $value:expr $(,)?) => {{ $crate::_src::util::tuple_update($tuple, $index, $value) }};
+}
+
+#[macro_export]
+macro_rules! ceil_of_ratio {
+    ($x:expr, $y:expr $(,)?) => {{ $crate::_src::util::ceil_of_ratio($x, $y) }};
+}
+
+pub use crate::{
+    canonicalize_axis, canonicalize_axis_tuple, ceil_of_ratio, concatenate, fallible_ordered_set,
+    flatten, merge_lists, ordered_set, ordered_set_protocol, partition_list, split_list,
+    split_list_checked, stable_unique, stable_unique_fallible, stable_unique_protocol, subs_list,
+    subs_list2, subvals, tuple_delete, tuple_insert, tuple_update, unflatten, unzip2, unzip3,
+    wrap_name,
+};

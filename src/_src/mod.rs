@@ -1,0 +1,19 @@
+//! Internal modules following the upstream JAX layout.
+pub mod clusters;
+pub mod compilation_cache_interface;
+pub mod config;
+pub mod core;
+pub mod custom_api_util;
+pub mod deprecations;
+pub mod dtypes;
+pub mod effects;
+pub mod frozen_dict;
+pub mod hardware_utils;
+pub mod lib;
+pub mod logging_config;
+pub mod lru_cache;
+pub mod monitoring;
+pub mod path;
+pub mod sourcemap;
+pub mod typing;
+pub mod util;

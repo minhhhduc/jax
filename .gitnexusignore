@@ -1,0 +1,10 @@
+/jax/
+/.gitnexus/
+/.degraph/
+/target/
+/jaxlib/target/
+/.worktrees/
+!tests/
+!tests/**
+!benchmarks/
+!benchmarks/**

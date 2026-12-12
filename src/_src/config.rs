@@ -1,0 +1,1035 @@
+//! Rust-side orchestration for `jax._src.config`.
+//!
+//! Storage is supplied by an injected native provider. This module owns the
+//! option registry, source parsers, hooks, and scoped guards; it does not
+//! implement a second process-global store or a second TLS layer.
+
+use std::collections::{HashMap, HashSet};
+use std::error::Error;
+use std::fmt;
+use std::hash::Hash;
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex};
+use std::thread::{self, ThreadId};
+
+use super::deprecations::python_repr;
+pub use super::dtypes::{ExplicitX64Mode, NumpyDtypePromotion};
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct ConfigMetadata {
+    pub include_in_jit_key: bool,
+    pub include_in_trace_context: bool,
+    pub include_in_jaxpr_eqn_ctx: bool,
+}
+
+/// `Unset` is distinct from a valid native value representing Python `None`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum NativeSlot<V> {
+    Unset,
+    Value(V),
+}
+
+/// Native storage and snapshot operations. A concrete adapter owns all
+/// global/TLS storage and must preserve opaque value identity.
+pub trait NativeConfigProvider: 'static {
+    type Value: Clone + 'static;
+    type Id: Copy + Eq + Hash + 'static;
+    type Error: Error + 'static;
+
+    fn register(
+        &self,
+        name: &str,
+        default: Self::Value,
+        metadata: ConfigMetadata,
+    ) -> Result<Self::Id, Self::Error>;
+    fn is_none(&self, value: &Self::Value) -> bool;
+    fn get(&self, id: Self::Id) -> Result<Self::Value, Self::Error>;
+    fn get_global(&self, id: Self::Id) -> Result<Self::Value, Self::Error>;
+    fn get_local(&self, id: Self::Id) -> Result<NativeSlot<Self::Value>, Self::Error>;
+    fn set_global(&self, id: Self::Id, value: Self::Value) -> Result<(), Self::Error>;
+    fn set_local(&self, id: Self::Id, value: NativeSlot<Self::Value>) -> Result<(), Self::Error>;
+    fn swap_local(
+        &self,
+        id: Self::Id,
+        value: NativeSlot<Self::Value>,
+    ) -> Result<NativeSlot<Self::Value>, Self::Error>;
+
+    fn jit_configs(&self) -> Result<Vec<Self::Value>, Self::Error>;
+    fn jit_config_names(&self) -> Result<Vec<String>, Self::Error>;
+    fn trace_context(&self) -> Result<Vec<Self::Value>, Self::Error>;
+    fn trace_context_names(&self) -> Result<Vec<String>, Self::Error>;
+    fn jaxpr_eqn_ctx_vals(&self) -> Result<Vec<Self::Value>, Self::Error>;
+    fn jaxpr_eqn_ctx_names(&self) -> Result<Vec<String>, Self::Error>;
+    fn swap_local_jaxpr_eqn_ctx(
+        &self,
+        values: &[NativeSlot<Self::Value>],
+    ) -> Result<Vec<NativeSlot<Self::Value>>, Self::Error>;
+    fn set_local_jaxpr_eqn_ctx(
+        &self,
+        values: &[NativeSlot<Self::Value>],
+    ) -> Result<(), Self::Error>;
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfigParseError {
+    pub message: String,
+    source: Option<Arc<dyn Error + Send + Sync>>,
+}
+
+impl ConfigParseError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            source: None,
+        }
+    }
+    pub fn with_source<E>(message: impl Into<String>, source: E) -> Self
+    where
+        E: Error + Send + Sync + 'static,
+    {
+        Self {
+            message: message.into(),
+            source: Some(Arc::new(source)),
+        }
+    }
+}
+
+impl fmt::Display for ConfigParseError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+impl Error for ConfigParseError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|error| error as &(dyn Error + 'static))
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct ConfigHookError {
+    pub message: String,
+    source: Option<Arc<dyn Error + Send + Sync>>,
+}
+
+impl ConfigHookError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            source: None,
+        }
+    }
+    pub fn with_source<E>(message: impl Into<String>, source: E) -> Self
+    where
+        E: Error + Send + Sync + 'static,
+    {
+        Self {
+            message: message.into(),
+            source: Some(Arc::new(source)),
+        }
+    }
+}
+impl fmt::Display for ConfigHookError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+impl Error for ConfigHookError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        self.source
+            .as_deref()
+            .map(|error| error as &(dyn Error + 'static))
+    }
+}
+
+/// A typed convenience codec. The source-facing API remains raw; this trait
+/// only provides explicit typed read/write helpers for values with a verified
+/// native representation.
+pub trait NativeConfigCodec<P: NativeConfigProvider, T: Clone + 'static> {
+    fn encode(value: T) -> Result<P::Value, ConfigParseError>;
+    fn decode(value: P::Value) -> Result<T, ConfigParseError>;
+}
+
+pub type NativeParser<P> = Arc<
+    dyn Fn(
+        <P as NativeConfigProvider>::Value,
+    ) -> Result<<P as NativeConfigProvider>::Value, ConfigParseError>,
+>;
+pub type GlobalHook<P> =
+    Arc<dyn Fn(<P as NativeConfigProvider>::Value) -> Result<(), ConfigHookError>>;
+pub type ThreadHook<P> =
+    Arc<dyn Fn(Option<<P as NativeConfigProvider>::Value>) -> Result<(), ConfigHookError>>;
+pub type ConfigValues<P> = Vec<(String, <P as NativeConfigProvider>::Value)>;
+
+impl<P, T> NativeConfigCodec<P, T> for T
+where
+    P: NativeConfigProvider,
+    T: Clone + 'static,
+    P::Value: From<T> + TryInto<T>,
+    <P::Value as TryInto<T>>::Error: Error + Send + Sync + fmt::Display + 'static,
+{
+    fn encode(value: T) -> Result<P::Value, ConfigParseError> {
+        Ok(P::Value::from(value))
+    }
+
+    fn decode(value: P::Value) -> Result<T, ConfigParseError> {
+        value
+            .try_into()
+            .map_err(|error| ConfigParseError::with_source("native value conversion failed", error))
+    }
+}
+
+pub enum ConfigError<E> {
+    Provider(E),
+    Parse(ConfigParseError),
+    Hook(ConfigHookError),
+    UnknownOption(String),
+    DuplicateOption(String),
+    ContextManagerRead(String),
+    MissingContextValue(String),
+    AlreadyEntered,
+    NotEntered,
+    ThreadViolation,
+}
+
+impl<E: fmt::Debug> fmt::Debug for ConfigError<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Provider(value) => formatter.debug_tuple("Provider").field(value).finish(),
+            Self::Parse(value) => formatter.debug_tuple("Parse").field(value).finish(),
+            Self::Hook(value) => formatter.debug_tuple("Hook").field(value).finish(),
+            Self::UnknownOption(value) => {
+                formatter.debug_tuple("UnknownOption").field(value).finish()
+            }
+            Self::DuplicateOption(value) => formatter
+                .debug_tuple("DuplicateOption")
+                .field(value)
+                .finish(),
+            Self::ContextManagerRead(value) => formatter
+                .debug_tuple("ContextManagerRead")
+                .field(value)
+                .finish(),
+            Self::MissingContextValue(value) => formatter
+                .debug_tuple("MissingContextValue")
+                .field(value)
+                .finish(),
+            Self::AlreadyEntered => formatter.write_str("AlreadyEntered"),
+            Self::NotEntered => formatter.write_str("NotEntered"),
+            Self::ThreadViolation => formatter.write_str("ThreadViolation"),
+        }
+    }
+}
+
+impl<E: fmt::Display> fmt::Display for ConfigError<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Provider(value) => write!(formatter, "native config provider: {value}"),
+            Self::Parse(value) => value.fmt(formatter),
+            Self::Hook(value) => value.fmt(formatter),
+            Self::UnknownOption(name) => write!(formatter, "Unrecognized config option: {name}"),
+            Self::DuplicateOption(name) => {
+                write!(formatter, "Config option {name} already defined")
+            }
+            Self::ContextManagerRead(name) => write!(
+                formatter,
+                "For flags with a corresponding contextmanager, read their value via e.g. `config.{name}` rather than `config.FLAGS.{name}`."
+            ),
+            Self::MissingContextValue(name) => write!(
+                formatter,
+                "Context manager for {name} config option requires an argument representing the new value for the config option."
+            ),
+            Self::AlreadyEntered => {
+                formatter.write_str("config context manager is already entered")
+            }
+            Self::NotEntered => formatter.write_str("config context manager is not entered"),
+            Self::ThreadViolation => {
+                formatter.write_str("config context manager used from a different thread")
+            }
+        }
+    }
+}
+impl<E: Error + 'static> Error for ConfigError<E> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Provider(error) => Some(error),
+            Self::Parse(error) => Some(error),
+            Self::Hook(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+pub struct Config<P: NativeConfigProvider> {
+    provider: Arc<P>,
+    registry: Mutex<Registry<P>>,
+}
+
+struct Registry<P: NativeConfigProvider> {
+    entries: HashMap<String, Arc<dyn EntryOps<P>>>,
+    order: Vec<String>,
+    metadata: HashMap<String, ConfigMetadata>,
+    contextmanager_flags: HashSet<String>,
+}
+
+impl<P: NativeConfigProvider> Registry<P> {
+    fn new() -> Self {
+        Self {
+            entries: HashMap::new(),
+            order: Vec::new(),
+            metadata: HashMap::new(),
+            contextmanager_flags: HashSet::new(),
+        }
+    }
+}
+
+impl<P: NativeConfigProvider> Config<P> {
+    pub fn new(provider: Arc<P>) -> Self {
+        Self {
+            provider,
+            registry: Mutex::new(Registry::new()),
+        }
+    }
+
+    pub fn provider(&self) -> &Arc<P> {
+        &self.provider
+    }
+
+    pub fn register_state(
+        &self,
+        name: impl Into<String>,
+        default: P::Value,
+        options: StateOptions<P>,
+    ) -> Result<State<P>, ConfigError<P::Error>> {
+        let name = name.into();
+        if self
+            .registry
+            .lock()
+            .expect("config registry poisoned")
+            .entries
+            .contains_key(&name)
+        {
+            return Err(ConfigError::DuplicateOption(name));
+        }
+        let parser = options.parser.unwrap_or_else(|| Arc::new(Ok));
+        let parsed_default = parser(default).map_err(ConfigError::Parse)?;
+        let id = self
+            .provider
+            .register(&name, parsed_default.clone(), options.metadata)
+            .map_err(ConfigError::Provider)?;
+        let state = State {
+            inner: Arc::new(StateInner {
+                provider: Arc::clone(&self.provider),
+                id,
+                name: name.clone(),
+                parser,
+                global_hook: Mutex::new(options.global_hook),
+                thread_local_hook: Mutex::new(options.thread_local_hook),
+                default_context_manager_value: options.default_context_manager_value,
+            }),
+        };
+        let hook = state
+            .inner
+            .global_hook
+            .lock()
+            .expect("config global hook poisoned")
+            .clone();
+        if let Some(hook) = hook {
+            hook(parsed_default).map_err(ConfigError::Hook)?;
+        }
+        let mut registry = self.registry.lock().expect("config registry poisoned");
+        if registry.entries.contains_key(&name) {
+            return Err(ConfigError::DuplicateOption(name));
+        }
+        registry.order.push(name.clone());
+        registry.metadata.insert(name.clone(), options.metadata);
+        if options.contextmanager_flag {
+            registry.contextmanager_flags.insert(name.clone());
+        }
+        registry.entries.insert(name, state.inner.clone());
+        Ok(state)
+    }
+
+    pub fn remove_contextmanager_flag(&self, name: &str) {
+        self.registry
+            .lock()
+            .expect("config registry poisoned")
+            .contextmanager_flags
+            .remove(name);
+    }
+
+    pub fn update(&self, name: &str, value: P::Value) -> Result<(), ConfigError<P::Error>> {
+        self.entry(name)?.update_native(value)
+    }
+
+    pub fn read(&self, name: &str) -> Result<P::Value, ConfigError<P::Error>> {
+        let registry = self.registry.lock().expect("config registry poisoned");
+        if registry.contextmanager_flags.contains(name) {
+            return Err(ConfigError::ContextManagerRead(name.to_owned()));
+        }
+        let entry = registry
+            .entries
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ConfigError::UnknownOption(name.to_owned()))?;
+        drop(registry);
+        entry.read_native()
+    }
+
+    pub fn read_current(&self, name: &str) -> Result<P::Value, ConfigError<P::Error>> {
+        self.entry(name)?.read_native()
+    }
+
+    pub fn values(&self) -> Result<ConfigValues<P>, ConfigError<P::Error>> {
+        let registry = self.registry.lock().expect("config registry poisoned");
+        let entries = registry
+            .order
+            .iter()
+            .map(|name| (name.clone(), registry.entries[name].clone()))
+            .collect::<Vec<_>>();
+        drop(registry);
+        entries
+            .into_iter()
+            .map(|(name, entry)| entry.read_native().map(|value| (name, value)))
+            .collect()
+    }
+
+    pub fn metadata(&self, name: &str) -> Result<ConfigMetadata, ConfigError<P::Error>> {
+        self.registry
+            .lock()
+            .expect("config registry poisoned")
+            .metadata
+            .get(name)
+            .copied()
+            .ok_or_else(|| ConfigError::UnknownOption(name.to_owned()))
+    }
+
+    pub fn jit_configs(&self) -> Result<Vec<P::Value>, ConfigError<P::Error>> {
+        self.provider.jit_configs().map_err(ConfigError::Provider)
+    }
+    pub fn jit_config_names(&self) -> Result<Vec<String>, ConfigError<P::Error>> {
+        self.provider
+            .jit_config_names()
+            .map_err(ConfigError::Provider)
+    }
+    pub fn trace_context(&self) -> Result<Vec<P::Value>, ConfigError<P::Error>> {
+        self.provider.trace_context().map_err(ConfigError::Provider)
+    }
+    pub fn trace_context_names(&self) -> Result<Vec<String>, ConfigError<P::Error>> {
+        self.provider
+            .trace_context_names()
+            .map_err(ConfigError::Provider)
+    }
+    pub fn jaxpr_eqn_ctx_vals(&self) -> Result<Vec<P::Value>, ConfigError<P::Error>> {
+        self.provider
+            .jaxpr_eqn_ctx_vals()
+            .map_err(ConfigError::Provider)
+    }
+    pub fn jaxpr_eqn_ctx_names(&self) -> Result<Vec<String>, ConfigError<P::Error>> {
+        self.provider
+            .jaxpr_eqn_ctx_names()
+            .map_err(ConfigError::Provider)
+    }
+    pub fn swap_local_jaxpr_eqn_ctx(
+        &self,
+        values: &[NativeSlot<P::Value>],
+    ) -> Result<Vec<NativeSlot<P::Value>>, ConfigError<P::Error>> {
+        self.provider
+            .swap_local_jaxpr_eqn_ctx(values)
+            .map_err(ConfigError::Provider)
+    }
+    pub fn set_local_jaxpr_eqn_ctx(
+        &self,
+        values: &[NativeSlot<P::Value>],
+    ) -> Result<(), ConfigError<P::Error>> {
+        self.provider
+            .set_local_jaxpr_eqn_ctx(values)
+            .map_err(ConfigError::Provider)
+    }
+
+    fn entry(&self, name: &str) -> Result<Arc<dyn EntryOps<P>>, ConfigError<P::Error>> {
+        self.registry
+            .lock()
+            .expect("config registry poisoned")
+            .entries
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ConfigError::UnknownOption(name.to_owned()))
+    }
+}
+
+pub struct StateOptions<P: NativeConfigProvider> {
+    pub parser: Option<NativeParser<P>>,
+    pub global_hook: Option<GlobalHook<P>>,
+    pub thread_local_hook: Option<ThreadHook<P>>,
+    pub default_context_manager_value: Option<P::Value>,
+    pub contextmanager_flag: bool,
+    pub metadata: ConfigMetadata,
+}
+
+impl<P: NativeConfigProvider> Default for StateOptions<P> {
+    fn default() -> Self {
+        Self {
+            parser: None,
+            global_hook: None,
+            thread_local_hook: None,
+            default_context_manager_value: None,
+            contextmanager_flag: false,
+            metadata: ConfigMetadata::default(),
+        }
+    }
+}
+
+trait EntryOps<P: NativeConfigProvider> {
+    fn update_native(&self, value: P::Value) -> Result<(), ConfigError<P::Error>>;
+    fn read_native(&self) -> Result<P::Value, ConfigError<P::Error>>;
+}
+
+struct StateInner<P: NativeConfigProvider> {
+    provider: Arc<P>,
+    id: P::Id,
+    name: String,
+    parser: NativeParser<P>,
+    global_hook: Mutex<Option<GlobalHook<P>>>,
+    thread_local_hook: Mutex<Option<ThreadHook<P>>>,
+    default_context_manager_value: Option<P::Value>,
+}
+
+impl<P: NativeConfigProvider> EntryOps<P> for StateInner<P> {
+    fn update_native(&self, value: P::Value) -> Result<(), ConfigError<P::Error>> {
+        let parsed = (self.parser)(value).map_err(ConfigError::Parse)?;
+        self.provider
+            .set_global(self.id, parsed.clone())
+            .map_err(ConfigError::Provider)?;
+        let hook = self
+            .global_hook
+            .lock()
+            .expect("config global hook poisoned")
+            .clone();
+        if let Some(hook) = hook {
+            hook(parsed).map_err(ConfigError::Hook)?;
+        }
+        Ok(())
+    }
+
+    fn read_native(&self) -> Result<P::Value, ConfigError<P::Error>> {
+        self.provider.get(self.id).map_err(ConfigError::Provider)
+    }
+}
+
+/// Raw source-compatible native state handle.
+pub struct State<P: NativeConfigProvider> {
+    inner: Arc<StateInner<P>>,
+}
+
+impl<P: NativeConfigProvider> Clone for State<P> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<P: NativeConfigProvider> State<P> {
+    pub fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    /// Raw native `Config::Get`, preserving the provider value.
+    pub fn value(&self) -> Result<P::Value, ConfigError<P::Error>> {
+        self.inner
+            .provider
+            .get(self.inner.id)
+            .map_err(ConfigError::Provider)
+    }
+    pub fn get_global(&self) -> Result<P::Value, ConfigError<P::Error>> {
+        self.inner
+            .provider
+            .get_global(self.inner.id)
+            .map_err(ConfigError::Provider)
+    }
+    pub fn get_local(&self) -> Result<NativeSlot<P::Value>, ConfigError<P::Error>> {
+        self.inner
+            .provider
+            .get_local(self.inner.id)
+            .map_err(ConfigError::Provider)
+    }
+
+    /// Raw native `Config::SetGlobal`; it intentionally bypasses parser/hooks.
+    pub fn set_global(&self, value: P::Value) -> Result<(), ConfigError<P::Error>> {
+        self.inner
+            .provider
+            .set_global(self.inner.id, value)
+            .map_err(ConfigError::Provider)
+    }
+    /// Source `State._set`: parser, native set, then global hook.
+    pub fn set(&self, value: P::Value) -> Result<(), ConfigError<P::Error>> {
+        self.update_native(value)
+    }
+    pub fn update_native(&self, value: P::Value) -> Result<(), ConfigError<P::Error>> {
+        self.inner.update_native(value)
+    }
+    pub fn set_local(&self, value: NativeSlot<P::Value>) -> Result<(), ConfigError<P::Error>> {
+        self.inner
+            .provider
+            .set_local(self.inner.id, value)
+            .map_err(ConfigError::Provider)
+    }
+    pub fn swap_local(
+        &self,
+        value: NativeSlot<P::Value>,
+    ) -> Result<NativeSlot<P::Value>, ConfigError<P::Error>> {
+        self.inner
+            .provider
+            .swap_local(self.inner.id, value)
+            .map_err(ConfigError::Provider)
+    }
+
+    pub fn typed_value<T>(&self) -> Result<T, ConfigError<P::Error>>
+    where
+        T: Clone + 'static,
+        P: NativeConfigProvider,
+        T: NativeConfigCodec<P, T>,
+    {
+        T::decode(self.value()?).map_err(ConfigError::Parse)
+    }
+    pub fn typed_global<T>(&self) -> Result<T, ConfigError<P::Error>>
+    where
+        T: Clone + 'static,
+        T: NativeConfigCodec<P, T>,
+    {
+        T::decode(self.get_global()?).map_err(ConfigError::Parse)
+    }
+    pub fn typed_local<T>(&self) -> Result<Option<T>, ConfigError<P::Error>>
+    where
+        T: Clone + 'static,
+        T: NativeConfigCodec<P, T>,
+    {
+        match self.get_local()? {
+            NativeSlot::Unset => Ok(None),
+            NativeSlot::Value(value) => T::decode(value).map(Some).map_err(ConfigError::Parse),
+        }
+    }
+    pub fn set_typed<T>(&self, value: T) -> Result<(), ConfigError<P::Error>>
+    where
+        T: Clone + 'static,
+        T: NativeConfigCodec<P, T>,
+    {
+        self.set(T::encode(value).map_err(ConfigError::Parse)?)
+    }
+    pub fn with_typed<T>(&self, value: T) -> Result<StateContextManager<P>, ConfigError<P::Error>>
+    where
+        T: Clone + 'static,
+        T: NativeConfigCodec<P, T>,
+    {
+        self.with(NativeSlot::Value(
+            T::encode(value).map_err(ConfigError::Parse)?,
+        ))
+    }
+    pub fn with(
+        &self,
+        value: NativeSlot<P::Value>,
+    ) -> Result<StateContextManager<P>, ConfigError<P::Error>> {
+        let value = match value {
+            NativeSlot::Unset => {
+                return Err(ConfigError::MissingContextValue(self.name().to_owned()));
+            }
+            NativeSlot::Value(value) => (self.inner.parser)(value).map_err(ConfigError::Parse)?,
+        };
+        Ok(StateContextManager {
+            state: self.clone(),
+            new_value: value,
+            previous: None,
+            entered: false,
+            restored: false,
+            auto_drop: false,
+            thread_id: thread::current().id(),
+            _not_send: PhantomData,
+        })
+    }
+    pub fn with_default(&self) -> Result<StateContextManager<P>, ConfigError<P::Error>> {
+        self.with(
+            self.inner
+                .default_context_manager_value
+                .clone()
+                .map_or(NativeSlot::Unset, NativeSlot::Value),
+        )
+    }
+
+    pub fn add_hooks(
+        &self,
+        global_hook: Option<GlobalHook<P>>,
+        thread_local_hook: Option<ThreadHook<P>>,
+    ) -> Result<(), ConfigError<P::Error>> {
+        *self
+            .inner
+            .global_hook
+            .lock()
+            .expect("config global hook poisoned") = global_hook.clone();
+        *self
+            .inner
+            .thread_local_hook
+            .lock()
+            .expect("config thread-local hook poisoned") = thread_local_hook;
+        if let Some(hook) = global_hook {
+            hook(self.get_global()?).map_err(ConfigError::Hook)?;
+        }
+        Ok(())
+    }
+}
+
+impl<P: NativeConfigProvider> StateInner<P> {
+    fn update_native(&self, value: P::Value) -> Result<(), ConfigError<P::Error>> {
+        <Self as EntryOps<P>>::update_native(self, value)
+    }
+}
+
+pub struct StateContextManager<P: NativeConfigProvider> {
+    state: State<P>,
+    new_value: P::Value,
+    previous: Option<NativeSlot<P::Value>>,
+    entered: bool,
+    restored: bool,
+    auto_drop: bool,
+    thread_id: ThreadId,
+    _not_send: PhantomData<std::rc::Rc<()>>,
+}
+
+impl<P: NativeConfigProvider> StateContextManager<P> {
+    pub fn enter(&mut self) -> Result<(), ConfigError<P::Error>> {
+        self.check_thread()?;
+        if self.entered {
+            return Err(ConfigError::AlreadyEntered);
+        }
+        let previous = self
+            .state
+            .swap_local(NativeSlot::Value(self.new_value.clone()))?;
+        self.previous = Some(previous);
+        self.entered = true;
+        self.restored = false;
+        self.auto_drop = false;
+        self.call_thread_hook(NativeSlot::Value(self.new_value.clone()))?;
+        self.auto_drop = true;
+        Ok(())
+    }
+
+    /// Fallible restoration path. `Drop` below is necessarily best effort.
+    pub fn finish(&mut self) -> Result<(), ConfigError<P::Error>> {
+        self.check_thread()?;
+        if !self.entered {
+            return Err(ConfigError::NotEntered);
+        }
+        let previous = self
+            .previous
+            .clone()
+            .expect("entered context has previous slot");
+        // Disable Drop before any fallible provider or hook call. If either
+        // fails, a caller may retry finish explicitly without a double restore
+        // or a second panic during unwinding.
+        self.auto_drop = false;
+        if !self.restored {
+            self.state.set_local(previous.clone())?;
+            self.restored = true;
+        }
+        self.call_thread_hook(previous)?;
+        self.entered = false;
+        self.previous = None;
+        Ok(())
+    }
+
+    fn call_thread_hook(&self, slot: NativeSlot<P::Value>) -> Result<(), ConfigError<P::Error>> {
+        let hook = self
+            .state
+            .inner
+            .thread_local_hook
+            .lock()
+            .expect("config thread-local hook poisoned")
+            .clone();
+        if let Some(hook) = hook {
+            let value = match slot {
+                NativeSlot::Unset => None,
+                NativeSlot::Value(value) if self.state.inner.provider.is_none(&value) => None,
+                NativeSlot::Value(value) => Some(value),
+            };
+            hook(value).map_err(ConfigError::Hook)?;
+        }
+        Ok(())
+    }
+
+    fn check_thread(&self) -> Result<(), ConfigError<P::Error>> {
+        if thread::current().id() != self.thread_id {
+            return Err(ConfigError::ThreadViolation);
+        }
+        Ok(())
+    }
+}
+
+impl<P: NativeConfigProvider> Drop for StateContextManager<P> {
+    fn drop(&mut self) {
+        if self.entered && self.auto_drop {
+            let _ = self.finish();
+        }
+    }
+}
+
+pub trait SourceTruthiness {
+    fn source_truthy(&self) -> Result<bool, ConfigParseError>;
+}
+
+impl SourceTruthiness for bool {
+    fn source_truthy(&self) -> Result<bool, ConfigParseError> {
+        Ok(*self)
+    }
+}
+
+pub fn parse_bool_value<T: SourceTruthiness>(value: &T) -> Result<bool, ConfigParseError> {
+    value.source_truthy()
+}
+
+pub fn bool_state_parser<P>(value: P::Value) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceTruthiness + From<bool>,
+{
+    Ok(P::Value::from(value.source_truthy()?))
+}
+
+/// Source-level classification for an enum parser input.
+///
+/// For `Other`, `repr` is the provider's source `str(value)` text (the text
+/// interpolated as `{new_val}` by the Python diagnostic), not Rust `Debug`
+/// output or Python `repr(value)`. `type_name` is the source type text (the
+/// text interpolated as `{type(new_val)}`). The field names retain the
+/// historical codec shape; providers must supply these source-facing values.
+pub enum SourceEnumInput<E> {
+    String(String),
+    Enum(E),
+    Other { repr: String, type_name: String },
+}
+
+pub trait SourceEnumValue<E> {
+    fn source_enum_input(&self) -> SourceEnumInput<E>;
+}
+
+pub fn enum_state_parser<P, E>(value: P::Value) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    E: SourceEnum,
+    P::Value: SourceEnumValue<E> + From<E>,
+{
+    enum_state_parser_with_validator::<P, E, _>(value, |_| Ok(()))
+}
+
+/// Source `enum_class_state` parser. The string branch returns immediately
+/// after enum construction, matching the source quirk that skips
+/// `extra_validator` for strings; exact enum instances run the validator.
+pub fn enum_state_parser_with_validator<P, E, F>(
+    value: P::Value,
+    extra_validator: F,
+) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    E: SourceEnum,
+    P::Value: SourceEnumValue<E> + From<E>,
+    F: FnOnce(&E) -> Result<(), ConfigParseError>,
+{
+    let parsed = match value.source_enum_input() {
+        SourceEnumInput::String(value) => return Ok(P::Value::from(E::from_source_str(&value)?)),
+        SourceEnumInput::Enum(value) => value,
+        SourceEnumInput::Other { repr, type_name } => {
+            return Err(ConfigParseError::new(format!(
+                "new enum value must be an instance of {}, got {} of type {}.",
+                E::source_name(),
+                repr,
+                type_name
+            )));
+        }
+    };
+    extra_validator(&parsed)?;
+    Ok(P::Value::from(parsed))
+}
+
+pub fn bool_env(varname: &str, default: bool) -> Result<bool, ConfigParseError> {
+    bool_env_from(varname, default, |name| std::env::var(name).ok())
+}
+
+pub fn bool_env_from(
+    varname: &str,
+    default: bool,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<bool, ConfigParseError> {
+    let value = lookup(varname)
+        .unwrap_or_else(|| default.to_string())
+        .to_lowercase();
+    match value.as_str() {
+        "y" | "yes" | "t" | "true" | "on" | "1" => Ok(true),
+        "n" | "no" | "f" | "false" | "off" | "0" => Ok(false),
+        _ => Err(ConfigParseError::new(format!(
+            "invalid truth value {} for environment {}",
+            python_repr(&value),
+            python_repr(varname)
+        ))),
+    }
+}
+
+pub trait SourceEnum: Clone + 'static {
+    fn source_name() -> &'static str;
+    fn from_source_str(value: &str) -> Result<Self, ConfigParseError>;
+}
+
+pub fn parse_enum_class<E: SourceEnum>(
+    value: Result<E, ConfigParseError>,
+) -> Result<E, ConfigParseError> {
+    value
+}
+
+impl SourceEnum for ExplicitX64Mode {
+    fn source_name() -> &'static str {
+        "<enum 'ExplicitX64Mode'>"
+    }
+
+    fn from_source_str(value: &str) -> Result<Self, ConfigParseError> {
+        match value {
+            "warn" => Ok(Self::Warn),
+            "error" => Ok(Self::Error),
+            "allow" => Ok(Self::Allow),
+            _ => Err(ConfigParseError::new(format!(
+                "{} is not a valid ExplicitX64Mode",
+                python_repr(value)
+            ))),
+        }
+    }
+}
+
+impl SourceEnum for NumpyDtypePromotion {
+    fn source_name() -> &'static str {
+        "<enum 'NumpyDtypePromotion'>"
+    }
+
+    fn from_source_str(value: &str) -> Result<Self, ConfigParseError> {
+        match value {
+            "standard" => Ok(Self::Standard),
+            "strict" => Ok(Self::Strict),
+            _ => Err(ConfigParseError::new(format!(
+                "{} is not a valid NumpyDtypePromotion",
+                python_repr(value)
+            ))),
+        }
+    }
+}
+
+pub struct InitialStates<P: NativeConfigProvider> {
+    pub enable_x64: State<P>,
+    pub explicit_x64_dtypes: State<P>,
+    pub numpy_dtype_promotion: State<P>,
+}
+
+pub fn register_initial_states<P>(
+    config: &Config<P>,
+) -> Result<InitialStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool>
+        + SourceTruthiness
+        + TryInto<bool>
+        + From<ExplicitX64Mode>
+        + From<NumpyDtypePromotion>
+        + SourceEnumValue<ExplicitX64Mode>
+        + SourceEnumValue<NumpyDtypePromotion>,
+    <P::Value as TryInto<bool>>::Error: Error + Send + Sync + fmt::Display + 'static,
+{
+    register_initial_states_from(config, |name| std::env::var(name).ok())
+}
+
+pub fn register_initial_states_from<P>(
+    config: &Config<P>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<InitialStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool>
+        + SourceTruthiness
+        + TryInto<bool>
+        + From<ExplicitX64Mode>
+        + From<NumpyDtypePromotion>
+        + SourceEnumValue<ExplicitX64Mode>
+        + SourceEnumValue<NumpyDtypePromotion>,
+    <P::Value as TryInto<bool>>::Error: Error + Send + Sync + fmt::Display + 'static,
+{
+    let bool_default =
+        bool_env_from("JAX_ENABLE_X64", false, &lookup).map_err(ConfigError::Parse)?;
+    let explicit = lookup("JAX_EXPLICIT_X64_DTYPES")
+        .map(|value| {
+            ExplicitX64Mode::from_source_str(&value).map_err(|error| {
+                ConfigParseError::with_source(
+                    format!("Invalid value \"{value}\" for JAX flag jax_explicit_x64_dtypes"),
+                    error,
+                )
+            })
+        })
+        .transpose()
+        .map_err(ConfigError::Parse)?
+        .unwrap_or(ExplicitX64Mode::Warn);
+    let promotion = lookup("JAX_NUMPY_DTYPE_PROMOTION")
+        .map(|value| {
+            NumpyDtypePromotion::from_source_str(&value).map_err(|error| {
+                ConfigParseError::with_source(
+                    format!("Invalid value \"{value}\" for JAX flag jax_numpy_dtype_promotion"),
+                    error,
+                )
+            })
+        })
+        .transpose()
+        .map_err(ConfigError::Parse)?
+        .unwrap_or(NumpyDtypePromotion::Standard);
+
+    let explicit_x64_dtypes = config.register_state(
+        "jax_explicit_x64_dtypes",
+        P::Value::from(explicit),
+        StateOptions {
+            parser: Some(Arc::new(enum_state_parser::<P, ExplicitX64Mode>)),
+            contextmanager_flag: true,
+            metadata: ConfigMetadata {
+                include_in_jit_key: true,
+                include_in_trace_context: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )?;
+    let numpy_dtype_promotion = config.register_state(
+        "jax_numpy_dtype_promotion",
+        P::Value::from(promotion),
+        StateOptions {
+            parser: Some(Arc::new(enum_state_parser::<P, NumpyDtypePromotion>)),
+            contextmanager_flag: true,
+            metadata: ConfigMetadata {
+                include_in_jit_key: true,
+                include_in_trace_context: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )?;
+    let enable_x64 = config.register_state(
+        "jax_enable_x64",
+        P::Value::from(bool_default),
+        StateOptions {
+            parser: Some(Arc::new(bool_state_parser::<P>)),
+            default_context_manager_value: Some(P::Value::from(true)),
+            contextmanager_flag: true,
+            metadata: ConfigMetadata {
+                include_in_jit_key: true,
+                include_in_trace_context: true,
+                ..Default::default()
+            },
+            ..Default::default()
+        },
+    )?;
+    config.remove_contextmanager_flag("jax_enable_x64");
+    Ok(InitialStates {
+        enable_x64,
+        explicit_x64_dtypes,
+        numpy_dtype_promotion,
+    })
+}

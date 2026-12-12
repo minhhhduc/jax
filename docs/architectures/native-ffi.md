@@ -1,0 +1,37 @@
+﻿[Index](README.md) | [Requirements](../requirements.md)
+
+# Native integration: confirmed direction
+
+- Rust bindings/FFI call existing native components without embedding Python, calling Python APIs, or using Python bindings as a bridge.
+- Preserve native implementations and backend algorithms. Keep new Rust-facing integration separate from those implementations. Binding generators and dependencies have not been selected.
+- Prefer existing native interfaces where suitable. Do not assume the PJRT C API covers every capability JAX requires.
+- Where C++ access requires an adapter, limit it to interface, ownership, and error conversion. It must not replace or rewrite native logic. The specific ABI and adapter locations remain undecided.
+- Inventory Python dependencies within native code as well. `jaxlib` contains nanobind-based Python bindings, and some native execution paths may be coupled to CPython. Preserving those binaries does not automatically yield execution without Python.
+- Interfaces that only work with CPython are blockers requiring an independent integration design that preserves native implementations. Do not fall back to Python or declare the corresponding functionality outside scope.
+
+## Current bounded PJRT boundary
+
+The `jaxlib` workspace member uses the unchanged PJRT header from pinned XLA
+revision `97b8433b3ed82b78b742f751d2c7f510e5d78d25`. The ABI-prefix and OS
+loader have bounded independent acceptance; native error transport is under
+independent review. Refer to the implementation reports and reviews in
+`docs/migration/` for the exact checks and current findings.
+
+Loading is explicitly unsafe for a trusted native library. Prefix validation
+checks sizes and copies initialized scalar fields; it does not prove later
+function slots are physically readable or callable. The error adapter has a
+separate stronger unsafe binding contract and retains a borrow of the owner.
+Owned native errors use the same API's destructor, with sized message bytes
+copied before destruction. Foreign function pointers and error handles cannot
+gain validity merely from a non-null value or a large reported size.
+
+The next operation follows the
+[plugin-initialization contract](../migration/contracts/pjrt-plugin-initialize.md).
+Its low-level C call remains distinct from the existing C++ plugin registry,
+device-name canonicalization, compatibility policy, and successful-init flag.
+Those native behaviors must be preserved through an eventual thin binding;
+they are not authority to reimplement backend algorithms in Rust.
+
+Current Windows C fixtures prove bounded ABI, call, and cleanup paths. They
+do not prove real PJRT backend execution, Unix runtime behavior, clients,
+buffers, compilation, or Python-free construction of a complete native backend.

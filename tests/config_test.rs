@@ -1,0 +1,767 @@
+use std::collections::HashMap;
+use std::fmt;
+use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::ThreadId;
+
+use jax::_src::config::{
+    Config, ConfigHookError, ConfigMetadata, ConfigParseError, ExplicitX64Mode,
+    NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumInput, SourceEnumValue,
+    SourceTruthiness, StateOptions, bool_env_from, enum_state_parser_with_validator,
+    parse_bool_value, register_initial_states_from,
+};
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Value {
+    Bool(bool),
+    Int(i64),
+    Explicit(ExplicitX64Mode),
+    Promotion(NumpyDtypePromotion),
+    String(String),
+    Custom { repr: String, display: String },
+    None,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct CodecError(&'static str);
+impl fmt::Display for CodecError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for CodecError {}
+
+impl From<bool> for Value {
+    fn from(value: bool) -> Self {
+        Self::Bool(value)
+    }
+}
+impl From<ExplicitX64Mode> for Value {
+    fn from(value: ExplicitX64Mode) -> Self {
+        Self::Explicit(value)
+    }
+}
+impl From<NumpyDtypePromotion> for Value {
+    fn from(value: NumpyDtypePromotion) -> Self {
+        Self::Promotion(value)
+    }
+}
+
+impl TryFrom<Value> for bool {
+    type Error = CodecError;
+    fn try_from(value: Value) -> Result<Self, CodecError> {
+        match value {
+            Value::Bool(value) => Ok(value),
+            _ => Err(CodecError("not bool")),
+        }
+    }
+}
+impl TryFrom<Value> for ExplicitX64Mode {
+    type Error = CodecError;
+    fn try_from(value: Value) -> Result<Self, CodecError> {
+        match value {
+            Value::Explicit(value) => Ok(value),
+            Value::String(value) => match value.as_str() {
+                "warn" => Ok(Self::Warn),
+                "error" => Ok(Self::Error),
+                "allow" => Ok(Self::Allow),
+                _ => Err(CodecError("invalid explicit enum")),
+            },
+            _ => Err(CodecError("not explicit enum")),
+        }
+    }
+}
+impl TryFrom<Value> for NumpyDtypePromotion {
+    type Error = CodecError;
+    fn try_from(value: Value) -> Result<Self, CodecError> {
+        match value {
+            Value::Promotion(value) => Ok(value),
+            Value::String(value) => match value.as_str() {
+                "standard" => Ok(Self::Standard),
+                "strict" => Ok(Self::Strict),
+                _ => Err(CodecError("invalid promotion enum")),
+            },
+            _ => Err(CodecError("not promotion enum")),
+        }
+    }
+}
+impl SourceTruthiness for Value {
+    fn source_truthy(&self) -> Result<bool, ConfigParseError> {
+        match self {
+            Value::Bool(value) => Ok(*value),
+            Value::String(value) => Ok(!value.is_empty()),
+            Value::None => Ok(false),
+            Value::Explicit(_) | Value::Promotion(_) | Value::Int(_) | Value::Custom { .. } => {
+                Err(ConfigParseError::new("invalid truthiness"))
+            }
+        }
+    }
+}
+
+impl SourceEnumValue<ExplicitX64Mode> for Value {
+    fn source_enum_input(&self) -> SourceEnumInput<ExplicitX64Mode> {
+        match self {
+            Value::String(value) => SourceEnumInput::String(value.clone()),
+            Value::Explicit(value) => SourceEnumInput::Enum(*value),
+            Value::Bool(value) => SourceEnumInput::Other {
+                repr: if *value {
+                    "True".into()
+                } else {
+                    "False".into()
+                },
+                type_name: "<class 'bool'>".into(),
+            },
+            Value::Int(value) => SourceEnumInput::Other {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".into(),
+            },
+            Value::None => SourceEnumInput::Other {
+                repr: "None".into(),
+                type_name: "<class 'NoneType'>".into(),
+            },
+            Value::Promotion(_) => SourceEnumInput::Other {
+                repr: "<promotion>".into(),
+                type_name: "<enum 'NumpyDtypePromotion'>".into(),
+            },
+            Value::Custom { repr: _, display } => SourceEnumInput::Other {
+                repr: display.clone(),
+                type_name: "<class 'CustomValue'>".into(),
+            },
+        }
+    }
+}
+
+impl SourceEnumValue<NumpyDtypePromotion> for Value {
+    fn source_enum_input(&self) -> SourceEnumInput<NumpyDtypePromotion> {
+        match self {
+            Value::String(value) => SourceEnumInput::String(value.clone()),
+            Value::Promotion(value) => SourceEnumInput::Enum(*value),
+            Value::Bool(value) => SourceEnumInput::Other {
+                repr: if *value {
+                    "True".into()
+                } else {
+                    "False".into()
+                },
+                type_name: "<class 'bool'>".into(),
+            },
+            Value::Int(value) => SourceEnumInput::Other {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".into(),
+            },
+            Value::None => SourceEnumInput::Other {
+                repr: "None".into(),
+                type_name: "<class 'NoneType'>".into(),
+            },
+            Value::Explicit(_) => SourceEnumInput::Other {
+                repr: "<explicit>".into(),
+                type_name: "<enum 'ExplicitX64Mode'>".into(),
+            },
+            Value::Custom { repr: _, display } => SourceEnumInput::Other {
+                repr: display.clone(),
+                type_name: "<class 'CustomValue'>".into(),
+            },
+        }
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum Call {
+    Register(String),
+    Get(u64),
+    GetGlobal(u64),
+    GetLocal(u64),
+    SetGlobal(u64),
+    SetLocal(u64),
+    SwapLocal(u64),
+    Jit,
+    JitNames,
+    Trace,
+    TraceNames,
+    Jaxpr,
+    JaxprNames,
+    SwapJaxpr,
+    SetJaxpr,
+}
+
+#[derive(Default)]
+struct Inner {
+    next: u64,
+    names: Vec<String>,
+    metadata: Vec<ConfigMetadata>,
+    global: HashMap<u64, Value>,
+    local: HashMap<(ThreadId, u64), Value>,
+    calls: Vec<Call>,
+}
+#[derive(Default)]
+struct Provider {
+    inner: Mutex<Inner>,
+    fail_set_local: AtomicBool,
+}
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct ProviderError(&'static str);
+impl fmt::Display for ProviderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.0)
+    }
+}
+impl std::error::Error for ProviderError {}
+
+impl NativeConfigProvider for Provider {
+    type Value = Value;
+    type Id = u64;
+    type Error = ProviderError;
+    fn register(
+        &self,
+        name: &str,
+        default: Value,
+        metadata: ConfigMetadata,
+    ) -> Result<u64, ProviderError> {
+        let mut inner = self.inner.lock().unwrap();
+        let id = inner.next;
+        inner.next += 1;
+        inner.names.push(name.into());
+        inner.metadata.push(metadata);
+        inner.global.insert(id, default);
+        inner.calls.push(Call::Register(name.into()));
+        Ok(id)
+    }
+    fn is_none(&self, value: &Value) -> bool {
+        matches!(value, Value::None)
+    }
+    fn get(&self, id: u64) -> Result<Value, ProviderError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.calls.push(Call::Get(id));
+        inner
+            .local
+            .get(&(std::thread::current().id(), id))
+            .or_else(|| inner.global.get(&id))
+            .cloned()
+            .ok_or(ProviderError("unknown id"))
+    }
+    fn get_global(&self, id: u64) -> Result<Value, ProviderError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.calls.push(Call::GetGlobal(id));
+        inner
+            .global
+            .get(&id)
+            .cloned()
+            .ok_or(ProviderError("unknown id"))
+    }
+    fn get_local(&self, id: u64) -> Result<NativeSlot<Value>, ProviderError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.calls.push(Call::GetLocal(id));
+        Ok(inner
+            .local
+            .get(&(std::thread::current().id(), id))
+            .cloned()
+            .map_or(NativeSlot::Unset, NativeSlot::Value))
+    }
+    fn set_global(&self, id: u64, value: Value) -> Result<(), ProviderError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.calls.push(Call::SetGlobal(id));
+        inner.global.insert(id, value);
+        Ok(())
+    }
+    fn set_local(&self, id: u64, value: NativeSlot<Value>) -> Result<(), ProviderError> {
+        if self.fail_set_local.load(Ordering::SeqCst) {
+            return Err(ProviderError("set_local failed"));
+        }
+        let mut inner = self.inner.lock().unwrap();
+        inner.calls.push(Call::SetLocal(id));
+        let key = (std::thread::current().id(), id);
+        match value {
+            NativeSlot::Unset => {
+                inner.local.remove(&key);
+            }
+            NativeSlot::Value(value) => {
+                inner.local.insert(key, value);
+            }
+        }
+        Ok(())
+    }
+    fn swap_local(
+        &self,
+        id: u64,
+        value: NativeSlot<Value>,
+    ) -> Result<NativeSlot<Value>, ProviderError> {
+        let mut inner = self.inner.lock().unwrap();
+        inner.calls.push(Call::SwapLocal(id));
+        let key = (std::thread::current().id(), id);
+        let previous = inner
+            .local
+            .remove(&key)
+            .map_or(NativeSlot::Unset, NativeSlot::Value);
+        if let NativeSlot::Value(value) = value {
+            inner.local.insert(key, value);
+        }
+        Ok(previous)
+    }
+    fn jit_configs(&self) -> Result<Vec<Value>, ProviderError> {
+        self.inner.lock().unwrap().calls.push(Call::Jit);
+        Ok(Vec::new())
+    }
+    fn jit_config_names(&self) -> Result<Vec<String>, ProviderError> {
+        self.inner.lock().unwrap().calls.push(Call::JitNames);
+        Ok(Vec::new())
+    }
+    fn trace_context(&self) -> Result<Vec<Value>, ProviderError> {
+        self.inner.lock().unwrap().calls.push(Call::Trace);
+        Ok(Vec::new())
+    }
+    fn trace_context_names(&self) -> Result<Vec<String>, ProviderError> {
+        self.inner.lock().unwrap().calls.push(Call::TraceNames);
+        Ok(Vec::new())
+    }
+    fn jaxpr_eqn_ctx_vals(&self) -> Result<Vec<Value>, ProviderError> {
+        self.inner.lock().unwrap().calls.push(Call::Jaxpr);
+        Ok(Vec::new())
+    }
+    fn jaxpr_eqn_ctx_names(&self) -> Result<Vec<String>, ProviderError> {
+        self.inner.lock().unwrap().calls.push(Call::JaxprNames);
+        Ok(Vec::new())
+    }
+    fn swap_local_jaxpr_eqn_ctx(
+        &self,
+        values: &[NativeSlot<Value>],
+    ) -> Result<Vec<NativeSlot<Value>>, ProviderError> {
+        self.inner.lock().unwrap().calls.push(Call::SwapJaxpr);
+        Ok(values.iter().map(|_| NativeSlot::Unset).collect())
+    }
+    fn set_local_jaxpr_eqn_ctx(&self, _values: &[NativeSlot<Value>]) -> Result<(), ProviderError> {
+        self.inner.lock().unwrap().calls.push(Call::SetJaxpr);
+        Ok(())
+    }
+}
+
+fn config() -> (Arc<Provider>, Config<Provider>) {
+    let provider = Arc::new(Provider::default());
+    let config = Config::new(Arc::clone(&provider));
+    (provider, config)
+}
+
+#[test]
+fn bool_environment_and_custom_truthiness_preserve_source_errors() {
+    let values = HashMap::from([(String::from("FLAG"), String::from("YeS"))]);
+    assert!(bool_env_from("FLAG", false, |name| values.get(name).cloned()).unwrap());
+    assert_eq!(
+        bool_env_from("FLAG", false, |_| Some("é".into()))
+            .unwrap_err()
+            .to_string(),
+        "invalid truth value 'é' for environment 'FLAG'"
+    );
+    assert!(parse_bool_value(&Value::String("x".into())).unwrap());
+}
+
+#[test]
+fn initial_states_use_source_order_and_context_read_rules() {
+    let (provider, config) = config();
+    let initial = register_initial_states_from(&config, |name| {
+        Some(
+            match name {
+                "JAX_ENABLE_X64" => "true",
+                "JAX_EXPLICIT_X64_DTYPES" => "allow",
+                "JAX_NUMPY_DTYPE_PROMOTION" => "strict",
+                _ => unreachable!(),
+            }
+            .into(),
+        )
+    })
+    .unwrap();
+    assert!(initial.enable_x64.typed_value::<bool>().unwrap());
+    assert_eq!(
+        initial
+            .explicit_x64_dtypes
+            .typed_value::<ExplicitX64Mode>()
+            .unwrap(),
+        ExplicitX64Mode::Allow
+    );
+    assert_eq!(
+        initial
+            .numpy_dtype_promotion
+            .typed_value::<NumpyDtypePromotion>()
+            .unwrap(),
+        NumpyDtypePromotion::Strict
+    );
+    assert!(config.read("jax_enable_x64").is_ok());
+    assert!(config.read("jax_explicit_x64_dtypes").is_err());
+    assert!(config.read("jax_numpy_dtype_promotion").is_err());
+    config
+        .update("jax_numpy_dtype_promotion", Value::String("strict".into()))
+        .unwrap();
+    assert_eq!(
+        initial
+            .numpy_dtype_promotion
+            .typed_value::<NumpyDtypePromotion>()
+            .unwrap(),
+        NumpyDtypePromotion::Strict
+    );
+    assert_eq!(
+        provider.inner.lock().unwrap().names,
+        vec![
+            "jax_explicit_x64_dtypes",
+            "jax_numpy_dtype_promotion",
+            "jax_enable_x64"
+        ]
+    );
+}
+
+#[test]
+fn raw_set_bypasses_parser_while_update_preserves_original_input() {
+    let (provider, config) = config();
+    let hooks = Arc::new(Mutex::new(Vec::new()));
+    let state = config
+        .register_state(
+            "jax_bool",
+            Value::Bool(true),
+            StateOptions {
+                parser: Some(Arc::new(|value| {
+                    let value = value.source_truthy()?;
+                    Ok(Value::Bool(value))
+                })),
+                global_hook: Some({
+                    let hooks = Arc::clone(&hooks);
+                    Arc::new(move |value| {
+                        hooks.lock().unwrap().push(value);
+                        Ok(())
+                    })
+                }),
+                ..StateOptions::default()
+            },
+        )
+        .unwrap();
+    hooks.lock().unwrap().clear();
+    state.set_global(Value::String(String::new())).unwrap();
+    assert_eq!(state.value().unwrap(), Value::String(String::new()));
+    state.set(Value::String("truthy".into())).unwrap();
+    assert_eq!(state.value().unwrap(), Value::Bool(true));
+    assert_eq!(*hooks.lock().unwrap(), vec![Value::Bool(true)]);
+    config
+        .update("jax_bool", Value::String(String::new()))
+        .unwrap();
+    assert_eq!(state.value().unwrap(), Value::Bool(false));
+    assert!(
+        config
+            .update("jax_bool", Value::Explicit(ExplicitX64Mode::Warn))
+            .is_err()
+    );
+    assert_eq!(state.value().unwrap(), Value::Bool(false));
+    assert!(
+        provider
+            .inner
+            .lock()
+            .unwrap()
+            .calls
+            .contains(&Call::SetGlobal(0))
+    );
+}
+
+#[test]
+fn context_restoration_collapses_none_and_unset_for_source_hook() {
+    let (_provider, config) = config();
+    let hooks = Arc::new(Mutex::new(Vec::new()));
+    let state = config
+        .register_state(
+            "jax_context",
+            Value::Bool(false),
+            StateOptions {
+                default_context_manager_value: Some(Value::Bool(true)),
+                thread_local_hook: Some({
+                    let hooks = Arc::clone(&hooks);
+                    Arc::new(move |value| {
+                        hooks.lock().unwrap().push(value);
+                        Ok(())
+                    })
+                }),
+                ..StateOptions::default()
+            },
+        )
+        .unwrap();
+    let mut outer = state.with_default().unwrap();
+    outer.enter().unwrap();
+    let mut inner = state.with(NativeSlot::Value(Value::Bool(false))).unwrap();
+    inner.enter().unwrap();
+    inner.finish().unwrap();
+    outer.finish().unwrap();
+    assert_eq!(state.get_local().unwrap(), NativeSlot::Unset);
+    assert_eq!(
+        *hooks.lock().unwrap(),
+        vec![
+            Some(Value::Bool(true)),
+            Some(Value::Bool(false)),
+            Some(Value::Bool(true)),
+            None
+        ]
+    );
+    let mut none = state.with(NativeSlot::Value(Value::None)).unwrap();
+    none.enter().unwrap();
+    none.finish().unwrap();
+    assert_eq!(hooks.lock().unwrap().last(), Some(&None));
+}
+
+#[test]
+fn failed_enter_keeps_swap_without_drop_restore_but_manual_finish_works() {
+    let (_provider, config) = config();
+    let fail_once = Arc::new(AtomicBool::new(true));
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let state = config
+        .register_state(
+            "jax_failed_enter",
+            Value::Bool(false),
+            StateOptions {
+                thread_local_hook: Some({
+                    let fail_once = Arc::clone(&fail_once);
+                    let events = Arc::clone(&events);
+                    Arc::new(move |value| {
+                        events.lock().unwrap().push(value.clone());
+                        if value == Some(Value::Bool(true))
+                            && fail_once.swap(false, Ordering::SeqCst)
+                        {
+                            return Err(ConfigHookError::new("enter hook failed"));
+                        }
+                        Ok(())
+                    })
+                }),
+                ..StateOptions::default()
+            },
+        )
+        .unwrap();
+    let mut manager = state.with(NativeSlot::Value(Value::Bool(true))).unwrap();
+    assert!(manager.enter().is_err());
+    assert_eq!(
+        state.get_local().unwrap(),
+        NativeSlot::Value(Value::Bool(true))
+    );
+    manager.finish().unwrap();
+    assert_eq!(state.get_local().unwrap(), NativeSlot::Unset);
+    assert_eq!(*events.lock().unwrap(), vec![Some(Value::Bool(true)), None]);
+}
+
+#[test]
+fn panicking_enter_hook_is_not_retried_by_drop() {
+    let (_provider, config) = config();
+    let calls = Arc::new(AtomicUsize::new(0));
+    let state = config
+        .register_state(
+            "jax_panicking_enter",
+            Value::Bool(false),
+            StateOptions {
+                thread_local_hook: Some({
+                    let calls = Arc::clone(&calls);
+                    Arc::new(move |value| {
+                        if value == Some(Value::Bool(true)) {
+                            calls.fetch_add(1, Ordering::SeqCst);
+                            panic!("enter hook panic");
+                        }
+                        Ok(())
+                    })
+                }),
+                ..StateOptions::default()
+            },
+        )
+        .unwrap();
+    let mut manager = state.with(NativeSlot::Value(Value::Bool(true))).unwrap();
+    assert!(catch_unwind(AssertUnwindSafe(|| manager.enter())).is_err());
+    assert_eq!(
+        state.get_local().unwrap(),
+        NativeSlot::Value(Value::Bool(true))
+    );
+    drop(manager);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        state.get_local().unwrap(),
+        NativeSlot::Value(Value::Bool(true))
+    );
+}
+
+#[test]
+fn finish_disables_drop_retry_when_provider_restore_fails() {
+    let (provider, config) = config();
+    let state = config
+        .register_state(
+            "jax_finish_error",
+            Value::Bool(false),
+            StateOptions {
+                default_context_manager_value: Some(Value::Bool(true)),
+                ..StateOptions::default()
+            },
+        )
+        .unwrap();
+    let mut manager = state.with_default().unwrap();
+    manager.enter().unwrap();
+    provider.fail_set_local.store(true, Ordering::SeqCst);
+    let error = manager.finish().unwrap_err();
+    assert!(error.to_string().contains("set_local failed"));
+    assert_eq!(
+        std::error::Error::source(&error)
+            .expect("provider error source")
+            .to_string(),
+        "set_local failed"
+    );
+    drop(manager);
+    assert_eq!(
+        state.get_local().unwrap(),
+        NativeSlot::Value(Value::Bool(true))
+    );
+}
+
+#[test]
+fn enum_parser_reports_source_family_and_received_value() {
+    let (_provider, config) = config();
+    let initial = register_initial_states_from(&config, |_| None).unwrap();
+    let error = config
+        .update("jax_numpy_dtype_promotion", Value::String("bogus".into()))
+        .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("'bogus' is not a valid NumpyDtypePromotion")
+    );
+    let wrong_type = config
+        .update("jax_numpy_dtype_promotion", Value::Bool(true))
+        .unwrap_err();
+    assert!(
+        wrong_type
+            .to_string()
+            .contains("new enum value must be an instance of <enum 'NumpyDtypePromotion'>")
+    );
+    assert!(
+        wrong_type
+            .to_string()
+            .contains("got True of type <class 'bool'>.")
+    );
+    let wrong_int =
+        enum_state_parser_with_validator::<Provider, NumpyDtypePromotion, _>(Value::Int(7), |_| {
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        wrong_int
+            .to_string()
+            .contains("got 7 of type <class 'int'>.")
+    );
+    let wrong_none =
+        enum_state_parser_with_validator::<Provider, NumpyDtypePromotion, _>(Value::None, |_| {
+            Ok(())
+        })
+        .unwrap_err();
+    assert!(
+        wrong_none
+            .to_string()
+            .contains("got None of type <class 'NoneType'>.")
+    );
+    let custom = enum_state_parser_with_validator::<Provider, NumpyDtypePromotion, _>(
+        Value::Custom {
+            repr: "debug-repr".into(),
+            display: "source-str".into(),
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert!(
+        custom
+            .to_string()
+            .contains("got source-str of type <class 'CustomValue'>.")
+    );
+    assert!(!custom.to_string().contains("debug-repr"));
+    assert_eq!(
+        initial
+            .numpy_dtype_promotion
+            .typed_value::<NumpyDtypePromotion>()
+            .unwrap(),
+        NumpyDtypePromotion::Standard
+    );
+}
+
+#[test]
+fn enum_string_branch_skips_extra_validator_like_source() {
+    let string = enum_state_parser_with_validator::<Provider, NumpyDtypePromotion, _>(
+        Value::String("strict".into()),
+        |_| {
+            Err(ConfigParseError::new(
+                "validator should be skipped for strings",
+            ))
+        },
+    )
+    .unwrap();
+    assert_eq!(string, Value::Promotion(NumpyDtypePromotion::Strict));
+    let exact = enum_state_parser_with_validator::<Provider, NumpyDtypePromotion, _>(
+        Value::Promotion(NumpyDtypePromotion::Standard),
+        |_| Err(ConfigParseError::new("validator rejected exact enum")),
+    );
+    assert!(exact.is_err());
+}
+
+#[test]
+fn hook_error_preserves_source_and_mutation_order() {
+    let (_provider, config) = config();
+    let state = config
+        .register_state(
+            "jax_hook_error",
+            Value::Bool(false),
+            StateOptions::default(),
+        )
+        .unwrap();
+    let error = state
+        .add_hooks(
+            Some(Arc::new(|_| {
+                Err(ConfigHookError::with_source(
+                    "hook failed",
+                    CodecError("callback cause"),
+                ))
+            })),
+            None,
+        )
+        .unwrap_err();
+    assert!(error.to_string().contains("hook failed"));
+    let mut source = &error as &dyn std::error::Error;
+    while let Some(next) = source.source() {
+        source = next;
+    }
+    assert_eq!(source.to_string(), "callback cause");
+    assert!(state.set(Value::Bool(true)).is_err());
+    assert_eq!(state.value().unwrap(), Value::Bool(true));
+}
+
+#[test]
+fn snapshot_getters_and_jaxpr_operations_delegate() {
+    let (provider, config) = config();
+    let state = config
+        .register_state("jax_delegate", Value::Bool(false), StateOptions::default())
+        .unwrap();
+    state.value().unwrap();
+    state.get_global().unwrap();
+    state.get_local().unwrap();
+    state
+        .set_local(NativeSlot::Value(Value::Bool(true)))
+        .unwrap();
+    state.swap_local(NativeSlot::Unset).unwrap();
+    state.set_global(Value::Bool(false)).unwrap();
+    config.jit_configs().unwrap();
+    config.jit_config_names().unwrap();
+    config.trace_context().unwrap();
+    config.trace_context_names().unwrap();
+    config.jaxpr_eqn_ctx_vals().unwrap();
+    config.jaxpr_eqn_ctx_names().unwrap();
+    config.swap_local_jaxpr_eqn_ctx(&[]).unwrap();
+    config.set_local_jaxpr_eqn_ctx(&[]).unwrap();
+    let calls = provider.inner.lock().unwrap().calls.clone();
+    for call in [
+        Call::Jit,
+        Call::JitNames,
+        Call::Trace,
+        Call::TraceNames,
+        Call::Jaxpr,
+        Call::JaxprNames,
+        Call::SwapJaxpr,
+        Call::SetJaxpr,
+        Call::Get(0),
+        Call::GetGlobal(0),
+        Call::GetLocal(0),
+        Call::SetLocal(0),
+        Call::SwapLocal(0),
+        Call::SetGlobal(0),
+    ] {
+        assert!(calls.contains(&call), "missing delegation: {call:?}");
+    }
+}
