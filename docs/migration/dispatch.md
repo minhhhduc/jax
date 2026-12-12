@@ -8,13 +8,16 @@ or whole-project completion.
 
 Active dispatch after the 503-test integrated checkpoint:
 
-- `trace_state_review` implements real property/getter descriptors in
-  `.worktrees/property-descriptors`, retaining typed original callables and
-  preserving absent-getter construction versus unwrapping errors.
-- `helper_graph_gate_prepare` audits bounded prime-factor/ring completion and
-  prepares exact subtree/crossing-edge evidence. It cannot mutate graph states.
-- `primitive_state_exact_review` researches the next mesh handler batch using
-  the approved ndarray-backed DeviceGrid boundary.
+- `trace_state_review` fixes the reviewed property/getter descriptors in
+  `.worktrees/property-descriptors`: method-level `where` predicates must be
+  preserved and compile fixtures added. Its separate `pprint_bytes` worktree
+  resumes after this priority fix.
+- `helper_graph_gate_prepare` independently reviews property corrections.
+  Its completed mesh gate prepared the exact subtree/crossing evidence;
+  only root performed the verified graph mutation.
+- `primitive_state_exact_review` implements v5e/v5p mesh handlers in
+  `.worktrees/mesh-v5-handlers`, following the completed
+  [handler contract](contracts/mesh-next-handlers.md) and ndarray boundary.
 - Root refreshes and verifies the isolated Rust index, reviews candidates,
   integrates accepted work, and records exact Git checkpoints.
 
@@ -31,8 +34,14 @@ exact free-helper contexts, and unchanged reference/upstream checksums.
 GenericEffect dynamic incoming calls remain a documented lower bound.
 Receipt: `.gitnexus/rust-jax/leader-device-grid-integrated-gates-verified-20261213.json`.
 The old mesh-ndarray index failed source freshness verification and must not
-be cited as current. Canonical graph
-progress remains 200 deactive nodes and 174 deactive edges.
+be cited as current. Canonical graph progress is now **225 deactive nodes
+and 196 deactive edges**, verified by
+`.degraph/mesh-ring-deactivation-20261213.json`. The five new roots own 25
+nodes; nine crossing edges and the broader mesh/native frontiers stay active.
+The property candidate is published for history but remains unaccepted until
+its actual signature defect and compile evidence are corrected. Cached-value
+runtime and native `use_cpp_method` stacking remain separate active frontiers;
+their absence is not disguised as completed metadata support.
 
 ## Earlier dispatch snapshots
 

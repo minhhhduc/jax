@@ -17,8 +17,10 @@ coverage, the prime-factor helper, and ndarray-backed DeviceGrid/ring handlers
 with their reviewed safety fixes. R-21 selects ndarray; external NumPy remains
 outside scope while `jax.numpy` remains required.
 
-Current live work: property/getter descriptors in their isolated worktree,
-read-only mesh completion preparation, and next-handler contract research.
+Current live work: fixing the property getter macro's omitted method-level
+`where` predicates and adding compile fixtures; implementing the v5e/v5p
+handlers in an isolated mesh worktree. `pprint_bytes` is assigned separately
+and resumes after the property correction.
 The guarded Rust refresh and local MCP gates pass for this checkpoint: all
 95 Rust files are present, with 362 indexed files and 7,546 nodes, zero cycles
 and excluded paths, twelve exact free-helper contexts, and unchanged upstream
@@ -27,8 +29,21 @@ bound across nine Effect implementations. Receipt:
 `.gitnexus/rust-jax/leader-device-grid-integrated-gates-verified-20261213.json`.
 The earlier mesh-ndarray refresh failed its source-freeze gate and is not
 accepted evidence.
-No new depgraph roots have been deactivated since the verified 200-node state.
+The five reviewed prime-factor/ring roots have now been deactivated with
+complete before/after verification, adding 25 nodes and 22 edges.
 Miri and real native backend execution are not established by these tests.
+
+Latest verified canonical state: **225 deactive / 285,309 active nodes** and
+**196 deactive / 354,951 active edges**, revision
+`7ac8fc78b34b869f4685e794b31f5d73c0a2f60aa5662c952dba70cdc8817cdc`.
+Working SHA-256:
+`28e20ae74b383b83368e4251393d24f1c9159e621f1082ccf703744092426119`.
+Receipt: `.degraph/mesh-ring-deactivation-20261213.json`; detailed scope is
+[mesh completion review](reviews/mesh-ring-completion-20261213.review.md).
+All nine crossing edges remain active, with the immutable reference hash
+unchanged. The broader mesh file, dispatch, topology, and native frontiers
+remain active. Property candidate `c4aad14` is not integrated or closed:
+its independent review requires the `where` fix and compile-fixture evidence.
 
 The following checkpoint descriptions are historical evidence, not the current
 source or index status.
@@ -46,7 +61,7 @@ Receipts: `.gitnexus/rust-jax/leader-workspace-core-util-integrated-summary-2026
 and `.gitnexus/rust-jax/leader-core-util-integrated-gates-verified-20261212.json`.
 This does not imply native policy acceptance or a finished Primitive evaluator.
 
-Latest verified canonical state (superseding the historical counts below):
+Earlier verified canonical state before the mesh transaction:
 **200 deactive / 285,334 active nodes**, and **174 deactive / 354,973 active
 edges**, revision
 `157c235d6484cce3f9a81b56eac122ab7dfef973db445ec1f424ad3fe52d9c29`.
@@ -348,7 +363,7 @@ slice; ordinary Rust syntax and a missing prior macro-map entry do not.
   Before the first bounded mutation both were revision
   `1b023c38462339b73882e2563159e44a09e4212176c07bad04a3925a7fbb9e00` with
   285,534 nodes and 355,147 edges all active. The latest verified working
-  state has 200 nodes and 174 edges deactive, as recorded at the top of this
+  state has 225 nodes and 196 edges deactive, as recorded at the top of this
   ledger; the first 11-node/10-edge transaction is historical. The reference graph and its
   SHA-256 `536F5277DCFE59144E390088C2F7BFF69D5C20F7E8CCBC2ACDADC5C758F62C3A`
   are unchanged. The older inventory/failure records remain historical and
