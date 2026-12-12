@@ -282,10 +282,12 @@ executing Python or adding dependencies:
    explicit receiver lifetime, `where` clause, private field access, docs, and
    unrelated attributes. Assert that the original method remains callable and
    its return/borrow identity is unchanged.
-3. Compile a `cached_property` fixture and assert metadata kind only; do not
-   claim caching until storage/invalidation is separately implemented.
-4. Exercise `from_optional_getter(None)` and assert
-   `AssertionError` with an empty message. Compile-fail fixtures should cover
+3. Construct a typed cached-getter metadata fixture and unwrap its actual
+   callable; do not add a caching macro or claim caching until storage and
+   invalidation are separately implemented.
+4. Construct `from_optional_getter(None)` successfully, then call
+   `_original_func` and assert `AssertionError` with an empty message.
+   Compile-fail fixtures should cover
    attribute arguments, free functions, missing/by-value/`&mut` receivers,
    typed receivers, and extra arguments. There must be no compile-fail rule
    for a valid alias or borrowed return.

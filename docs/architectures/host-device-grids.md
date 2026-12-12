@@ -2,9 +2,11 @@
 
 # Host device grids
 
-Status: approved ndarray-based design under R-21, 2026-12-13. DeviceGrid implementation and
-the NumPy-dependent mesh handlers are pending. The existing mesh prime-factor
-helper is a separate implemented slice.
+Status: approved ndarray-based design under R-21, 2026-12-13. The bounded
+DeviceGrid and v2/v3/v4i/v8i ring-handler batch is integrated with independent
+safety review through `3c899ce`. The broader mesh handlers and assignment
+arrays remain active. The prime-factor helper is a separate reviewed slice.
+Current workspace evidence is recorded in [progress](../migration/progress.md).
 
 `jax/_src/mesh_utils.py` uses external NumPy for device topology grids and
 integer assignment matrices. Rust equivalents remain in
