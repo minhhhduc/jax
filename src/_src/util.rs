@@ -17,7 +17,9 @@ use indexmap::IndexMap;
 use num_bigint::Sign;
 use num_bigint::{BigInt, BigUint};
 
-use super::core::{CoreIrValue, ShapeDimensionInput, ShapeIndexError, SourceError};
+use super::core::{
+    CoreIrValue, ShapeDimensionInput, ShapeIndexError, SourceError, SourceErrorClass,
+};
 
 /// The source-level failure category raised by a sequence helper.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -67,47 +69,9 @@ impl_pprint_bytes_integer!(
     i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
 );
 
-/// Source-shaped failures from `pprint_bytes`.
-#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
-pub enum PprintBytesErrorClass {
-    IndexError,
-    ValueError,
-    OverflowError,
-}
-
-/// Source-shaped failures from `pprint_bytes`.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum PprintBytesError {
-    IndexError { message: String },
-    ValueError { message: String },
-    OverflowError { message: String },
-}
-
-impl PprintBytesError {
-    pub const fn class(&self) -> PprintBytesErrorClass {
-        match self {
-            Self::IndexError { .. } => PprintBytesErrorClass::IndexError,
-            Self::ValueError { .. } => PprintBytesErrorClass::ValueError,
-            Self::OverflowError { .. } => PprintBytesErrorClass::OverflowError,
-        }
-    }
-
-    pub fn message(&self) -> &str {
-        match self {
-            Self::IndexError { message }
-            | Self::ValueError { message }
-            | Self::OverflowError { message } => message,
-        }
-    }
-}
-
-impl fmt::Display for PprintBytesError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(self.message())
-    }
-}
-
-impl Error for PprintBytesError {}
+/// Compatibility aliases for the shared source error family.
+pub type PprintBytesError = SourceError;
+pub type PprintBytesErrorClass = SourceErrorClass;
 
 const PPRINT_BYTES_PREFIXES: [&str; 5] = ["", "K", "M", "G", "T"];
 const PPRINT_BYTES_INTEGER_DIVISION_OVERFLOW: &str =
@@ -135,19 +99,35 @@ where
         PprintBytesInput::Integer(value) => bigint_log_base_1000(value).floor() as i32,
         PprintBytesInput::Float(value) => {
             if value.is_nan() {
-                return Err(PprintBytesError::ValueError {
-                    message: "cannot convert float NaN to integer".to_owned(),
-                });
+                return Err(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    "cannot convert float NaN to integer",
+                ));
             }
             if value.is_infinite() {
-                return Err(PprintBytesError::OverflowError {
-                    message: "cannot convert float infinity to integer".to_owned(),
-                });
+                return Err(SourceError::new(
+                    SourceErrorClass::OverflowError,
+                    "cannot convert float infinity to integer",
+                ));
             }
             (value.ln() / 1000.0_f64.ln()).floor() as i32
         }
     }
     .min(PPRINT_BYTES_PREFIXES.len() as i32 - 1);
+
+    let scaled_value = match num_bytes {
+        PprintBytesInput::Integer(value) => bigint_true_divide(&value, exponent)?,
+        PprintBytesInput::Float(value) => {
+            let denominator = 1000.0_f64.powi(exponent);
+            if denominator == 0.0 {
+                return Err(SourceError::new(
+                    SourceErrorClass::ZeroDivisionError,
+                    "float division by zero",
+                ));
+            }
+            value / denominator
+        }
+    };
 
     let prefix_index = if exponent < 0 {
         PPRINT_BYTES_PREFIXES.len() as i32 + exponent
@@ -155,14 +135,10 @@ where
         exponent
     };
     let Some(prefix) = PPRINT_BYTES_PREFIXES.get(prefix_index as usize) else {
-        return Err(PprintBytesError::IndexError {
-            message: "tuple index out of range".to_owned(),
-        });
-    };
-
-    let scaled_value = match num_bytes {
-        PprintBytesInput::Integer(value) => bigint_true_divide(&value, exponent)?,
-        PprintBytesInput::Float(value) => value / 1000.0_f64.powi(exponent),
+        return Err(SourceError::new(
+            SourceErrorClass::IndexError,
+            "tuple index out of range",
+        ));
     };
     Ok(format!("{scaled_value:.2}{prefix}B"))
 }
@@ -217,9 +193,10 @@ fn bigint_true_divide(value: &BigInt, exponent: i32) -> Result<f64, PprintBytesE
     let result = rational_to_f64(&numerator, &denominator);
     match (sign, result) {
         (_, Some(value)) if value.is_finite() => Ok(value),
-        _ => Err(PprintBytesError::OverflowError {
-            message: PPRINT_BYTES_INTEGER_DIVISION_OVERFLOW.to_owned(),
-        }),
+        _ => Err(SourceError::new(
+            SourceErrorClass::OverflowError,
+            PPRINT_BYTES_INTEGER_DIVISION_OVERFLOW,
+        )),
     }
 }
 
