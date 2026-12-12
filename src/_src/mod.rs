@@ -15,6 +15,7 @@ pub mod logging_config;
 pub mod lru_cache;
 pub mod monitoring;
 pub mod path;
+pub mod source_info_util;
 pub mod sourcemap;
 pub mod typing;
 pub mod util;

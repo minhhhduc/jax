@@ -1,0 +1,159 @@
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+
+use num_bigint::BigInt;
+
+use jax::_src::core::SourceErrorClass;
+use jax::_src::source_info_util::{
+    NameStack, NameStackEntry, Scope, Transform, new_name_stack, new_name_stack_with_name,
+};
+
+fn hash<T: Hash>(value: &T) -> u64 {
+    let mut hasher = DefaultHasher::new();
+    value.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn names(stack: &NameStack) -> Vec<String> {
+    stack
+        .stack()
+        .iter()
+        .map(|entry| match entry {
+            NameStackEntry::Scope(scope) => format!("scope:{}", scope.name()),
+            NameStackEntry::Transform(transform) => format!("transform:{}", transform.name()),
+        })
+        .collect()
+}
+
+#[test]
+fn scope_transform_are_immutable_named_tuple_values() {
+    let scope = Scope::new("quoted 'name'");
+    let transform = Transform::new("quoted 'name'");
+    assert_eq!(scope.name(), "quoted 'name'");
+    assert_eq!(transform.name(), "quoted 'name'");
+    assert_eq!(scope, transform);
+    assert_eq!(hash(&scope), hash(&transform));
+    assert_eq!(format!("{scope:?}"), "Scope(name=\"quoted 'name'\")");
+    assert_eq!(
+        format!("{transform:?}"),
+        "Transform(name=\"quoted 'name'\")"
+    );
+}
+
+#[test]
+fn name_stack_rendering_is_reverse_and_transform_aware() {
+    let stack = NameStack::new()
+        .extend("outer")
+        .transform("jit")
+        .transform("grad")
+        .extend("inner")
+        .transform("vmap");
+    assert_eq!(stack.to_string(), "outer/jit(grad(inner))/vmap()");
+    assert_eq!(stack.len(), 5);
+    assert_eq!(
+        names(&stack),
+        [
+            "scope:outer",
+            "transform:jit",
+            "transform:grad",
+            "scope:inner",
+            "transform:vmap"
+        ]
+    );
+}
+
+#[test]
+fn empty_and_unicode_names_follow_source_behavior() {
+    assert_eq!(new_name_stack().to_string(), "");
+    assert_eq!(new_name_stack_with_name("").to_string(), "");
+    assert_eq!(new_name_stack_with_name("δοκιμή").to_string(), "δοκιμή");
+    assert_eq!(new_name_stack_with_name("δοκιμή").len(), 1);
+    assert_eq!(format!("{:?}", new_name_stack()), "NameStack(stack=())");
+    assert_eq!(
+        format!("{:?}", new_name_stack_with_name("δοκιμή")),
+        "NameStack(stack=(Scope(name='δοκιμή'),))"
+    );
+}
+
+#[test]
+fn name_stack_equality_ignores_entry_kind_but_rendering_does_not() {
+    let scopes = NameStack::from_entries([NameStackEntry::Scope(Scope::new("x"))]);
+    let transforms = NameStack::from_entries([NameStackEntry::Transform(Transform::new("x"))]);
+    assert_eq!(scopes, transforms);
+    assert_eq!(hash(&scopes), hash(&transforms));
+    assert_eq!(scopes.to_string(), "x");
+    assert_eq!(transforms.to_string(), "x()");
+}
+
+#[test]
+fn add_and_radd_preserve_order_and_inputs() {
+    let left = new_name_stack_with_name("left");
+    let right = NameStack::new().transform("right");
+    let expected_left = left.clone();
+    let expected_right = right.clone();
+    assert_eq!(left.add(&right).to_string(), "left/right()");
+    assert_eq!(right.radd(&left).to_string(), "left/right()");
+    assert_eq!(left.to_string(), expected_left.to_string());
+    assert_eq!(right.to_string(), expected_right.to_string());
+    assert_eq!((&left + &right).to_string(), "left/right()");
+    assert_eq!((left.clone() + right.clone()).to_string(), "left/right()");
+}
+
+#[test]
+fn slicing_matches_python_bounds_for_both_directions() {
+    let stack = NameStack::new()
+        .extend("a")
+        .transform("b")
+        .extend("c")
+        .transform("d")
+        .extend("e");
+    let minus_two = -2_i32;
+    let huge = BigInt::parse_bytes(b"999999999999999999999999", 10).unwrap();
+    let minus_one = -1_i32;
+    assert_eq!(
+        names(&stack.slice(Some(&minus_two), None, None).unwrap()),
+        ["transform:d", "scope:e"]
+    );
+    assert_eq!(
+        names(&stack.slice(None, None, Some(&minus_one)).unwrap()),
+        [
+            "scope:e",
+            "transform:d",
+            "scope:c",
+            "transform:b",
+            "scope:a"
+        ]
+    );
+    assert_eq!(
+        names(&stack.slice(Some(&huge), None, None).unwrap()),
+        Vec::<String>::new()
+    );
+    assert_eq!(
+        names(&stack.slice(Some(&huge), None, Some(&minus_one)).unwrap()),
+        [
+            "scope:e",
+            "transform:d",
+            "scope:c",
+            "transform:b",
+            "scope:a"
+        ]
+    );
+}
+
+#[test]
+fn zero_slice_step_is_a_source_value_error() {
+    let stack = new_name_stack_with_name("x");
+    let zero = 0_i32;
+    let error = stack.slice(None, None, Some(&zero)).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(error.to_string(), "slice step cannot be zero");
+}
+
+#[test]
+fn function_and_source_shaped_bang_macro_share_the_constructor() {
+    let function = new_name_stack_with_name("macro");
+    let bang_default = jax::macros::_src::source_info_util::new_name_stack!();
+    let bang_named = jax::macros::_src::source_info_util::new_name_stack!("macro");
+    assert_eq!(function, bang_named);
+    assert_eq!(bang_default, new_name_stack());
+}
