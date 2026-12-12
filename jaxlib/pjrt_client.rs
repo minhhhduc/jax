@@ -15,8 +15,8 @@ use std::sync::Arc;
 
 use crate::pjrt_c_api::{PJRT_API_PREFIX_SIZE, PJRT_Api};
 use crate::pjrt_error::{
-    NativePjrtError, PJRT_Error, PJRT_Extension_Base, PjrtErrorApiError, PjrtErrorConversionError,
-    error_api,
+    NativePjrtError, NativePjrtErrorCode, PJRT_Error, PJRT_Extension_Base, PjrtErrorApiError,
+    PjrtErrorConversionError, PjrtKnownErrorCode, error_api,
 };
 use crate::pjrt_loader::PjrtApi;
 use crate::pjrt_plugin::{
@@ -460,6 +460,11 @@ impl PjrtClient {
         match unsafe { error_api(&self.api) } {
             Ok(errors) => match unsafe { errors.convert_result(raw) } {
                 Ok(None) => self.callbacks = None,
+                Ok(Some(error))
+                    if error.code() == NativePjrtErrorCode::Known(PjrtKnownErrorCode::Ok) =>
+                {
+                    self.callbacks = None;
+                }
                 Ok(Some(error)) => fatal_destroy_error(error),
                 Err(error) => fatal_destroy_conversion(error),
             },
@@ -532,7 +537,11 @@ impl<'api, 'owner> PjrtClientApi<'api, 'owner> {
         let mut args = PJRT_Client_Create_Args {
             struct_size: PJRT_CLIENT_CREATE_ARGS_SIZE,
             extension_start: ptr::null_mut(),
-            create_options: encoded.records.as_ptr(),
+            create_options: if encoded.records.is_empty() {
+                ptr::null()
+            } else {
+                encoded.records.as_ptr()
+            },
             num_options: encoded.records.len(),
             kv_get_callback: get,
             kv_get_user_arg: get_arg,
@@ -576,33 +585,42 @@ fn callback_error(
     message: &[u8],
 ) -> *mut PJRT_Error {
     if callback_error.is_null() {
-        return ptr::null_mut();
+        fatal_callback_failure("native callback-error pointer is null");
     }
     // SAFETY: Native callback args provide a live pointer to a function
     // pointer for the duration of this callback. Reading it as Option first
     // makes a malformed null function pointer non-UB.
     let callback = unsafe { ptr::read(callback_error.cast::<Option<PJRT_CallbackError>>()) };
     let Some(callback) = callback else {
-        return ptr::null_mut();
+        fatal_callback_failure("native callback-error function pointer is null");
     };
     // SAFETY: The native callback-error ABI copies the message during this
     // call; the provider bytes remain live until it returns.
-    unsafe { callback(code, message.as_ptr().cast(), message.len()) }
+    let error = unsafe { callback(code, message.as_ptr().cast(), message.len()) };
+    if error.is_null() {
+        fatal_callback_failure("native callback-error factory returned null");
+    }
+    error
+}
+
+fn fatal_callback_failure(reason: &str) -> ! {
+    eprintln!("fatal PJRT key-value callback failure: {reason}");
+    std::process::abort();
 }
 
 unsafe extern "C" fn kv_get_callback(args: *mut PJRT_KeyValueGetCallback_Args) -> *mut PJRT_Error {
     catch_unwind(AssertUnwindSafe(|| unsafe { kv_get_callback_inner(args) }))
-        .unwrap_or(ptr::null_mut())
+        .unwrap_or_else(|_| fatal_callback_failure("PJRT KV get callback panicked"))
 }
 
 unsafe fn kv_get_callback_inner(args: *mut PJRT_KeyValueGetCallback_Args) -> *mut PJRT_Error {
     if args.is_null() {
-        return ptr::null_mut();
+        fatal_callback_failure("PJRT KV get received a null argument record");
     }
     // SAFETY: The callback contract requires a readable known prefix. Check
     // it before reading any later field.
     if unsafe { (*args).struct_size } < PJRT_KEY_VALUE_GET_ARGS_SIZE {
-        return ptr::null_mut();
+        fatal_callback_failure("PJRT KV get received a short argument record");
     }
     let (key, provider) =
         unsafe { callback_context((*args).key, (*args).key_size, (*args).user_arg) };
@@ -654,14 +672,17 @@ unsafe extern "C" fn kv_try_get_callback(
     catch_unwind(AssertUnwindSafe(|| unsafe {
         kv_try_get_callback_inner(args)
     }))
-    .unwrap_or(ptr::null_mut())
+    .unwrap_or_else(|_| fatal_callback_failure("PJRT KV try-get callback panicked"))
 }
 
 unsafe fn kv_try_get_callback_inner(
     args: *mut PJRT_KeyValueTryGetCallback_Args,
 ) -> *mut PJRT_Error {
-    if args.is_null() || unsafe { (*args).struct_size } < PJRT_KEY_VALUE_TRY_GET_ARGS_SIZE {
-        return ptr::null_mut();
+    if args.is_null() {
+        fatal_callback_failure("PJRT KV try-get received a null argument record");
+    }
+    if unsafe { (*args).struct_size } < PJRT_KEY_VALUE_TRY_GET_ARGS_SIZE {
+        fatal_callback_failure("PJRT KV try-get received a short argument record");
     }
     let (key, provider) =
         unsafe { callback_context((*args).key, (*args).key_size, (*args).user_arg) };
@@ -706,12 +727,15 @@ unsafe fn kv_try_get_callback_inner(
 
 unsafe extern "C" fn kv_put_callback(args: *mut PJRT_KeyValuePutCallback_Args) -> *mut PJRT_Error {
     catch_unwind(AssertUnwindSafe(|| unsafe { kv_put_callback_inner(args) }))
-        .unwrap_or(ptr::null_mut())
+        .unwrap_or_else(|_| fatal_callback_failure("PJRT KV put callback panicked"))
 }
 
 unsafe fn kv_put_callback_inner(args: *mut PJRT_KeyValuePutCallback_Args) -> *mut PJRT_Error {
-    if args.is_null() || unsafe { (*args).struct_size } < PJRT_KEY_VALUE_PUT_ARGS_SIZE {
-        return ptr::null_mut();
+    if args.is_null() {
+        fatal_callback_failure("PJRT KV put received a null argument record");
+    }
+    if unsafe { (*args).struct_size } < PJRT_KEY_VALUE_PUT_ARGS_SIZE {
+        fatal_callback_failure("PJRT KV put received a short argument record");
     }
     let (key, provider) =
         unsafe { callback_context((*args).key, (*args).key_size, (*args).user_arg) };
