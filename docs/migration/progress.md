@@ -95,8 +95,11 @@ Ordered/shared equation parameter mappings are integrated through `48c34c1`.
 The latest workspace passed **428 tests across 46 result summaries**,
 formatting, and strict Clippy; receipt:
 `.gitnexus/rust-jax/leader-workspace-core-params-summary-20261212.json`.
-The `75ce458` index described below is historical after this source change;
-a fresh guarded index is required before subsequent completion mutations.
+The guarded index at `4b7e574` retained **313 files and 6,640 nodes**. Local
+MCP verified all **83 Rust files**, five requested symbol identities, zero
+cycles/excluded paths, and unchanged upstream and canonical graph checksums.
+Receipt: `.gitnexus/rust-jax/leader-core-params-checkpoint-gates-verified-20261212.json`.
+Later documentation-only changes do not invalidate those scoped source hashes.
 
 The accepted eager/fallible effects projections, `last_used`, equation
 identity, and dead-variable cleanup are integrated through `e6dcbbf`. The

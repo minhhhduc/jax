@@ -10,8 +10,10 @@ Latest integrated checkpoint: ordered/shared equation params through
 `48c34c1`, with **428 passing tests across 46 result summaries**, formatting,
 and strict workspace Clippy. Receipt:
 `.gitnexus/rust-jax/leader-workspace-core-params-summary-20261212.json`.
-The prior index at `75ce458` is stale after this source integration; no
-completion mutation is permitted from that older index alone.
+The subsequent guarded index at `4b7e574` retained 313 files and 6,640 nodes.
+Local MCP verified all 83 Rust files, five requested symbol identities, zero
+cycles/excluded paths, and unchanged upstream/reference/working graph checksums.
+Receipt: `.gitnexus/rust-jax/leader-core-params-checkpoint-gates-verified-20261212.json`.
 
 Current production work:
 
