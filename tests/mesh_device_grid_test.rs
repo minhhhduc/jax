@@ -36,6 +36,52 @@ fn reshape_and_transpose_share_storage_but_gather_copies() {
 }
 
 #[test]
+fn device_len_uses_axis_zero_and_rank_zero_matches_numpy() {
+    let grid = DeviceGrid::from_vec((0..8).collect::<Vec<_>>(), &[4, 2]).unwrap();
+    assert_eq!(grid.device_len().unwrap(), 4);
+
+    let scalar = DeviceGrid::from_vec(vec![0], &[]).unwrap();
+    let error = scalar.device_len().unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::TypeError);
+    assert_eq!(error.message, "len() of unsized object");
+}
+
+#[test]
+fn reshape_accepts_one_unknown_dimension_and_preserves_source_errors() {
+    let grid = DeviceGrid::from_vec((0..8).collect::<Vec<_>>(), &[4, 2]).unwrap();
+    let inferred = grid.reshape(&[BigInt::from(-1_i8)]).unwrap();
+    assert_eq!(inferred.shape(), &[8]);
+    assert_eq!(inferred.to_vec().unwrap(), (0..8).collect::<Vec<_>>());
+
+    let multiple = grid
+        .reshape(&vec![BigInt::from(-1_i8), BigInt::from(-2_i8)])
+        .unwrap_err();
+    assert_eq!(multiple.class, SourceErrorClass::ValueError);
+    assert_eq!(multiple.message, "can only specify one unknown dimension");
+
+    let zero_unknown = DeviceGrid::from_vec(Vec::<i32>::new(), &[0]).unwrap();
+    let error = zero_unknown
+        .reshape(&vec![BigInt::from(0_i8), BigInt::from(-1_i8)])
+        .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        error.message,
+        "cannot reshape array of size 0 into shape (0, -1)"
+    );
+}
+
+#[test]
+fn gather_reports_numpy_axis_size_and_index_order() {
+    let grid = DeviceGrid::from_vec((0..4).collect::<Vec<_>>(), &[2, 2]).unwrap();
+    let error = grid.gather_axis(1, &[2]).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::IndexError);
+    assert_eq!(
+        error.message,
+        "index 2 is out of bounds for axis 1 with size 2"
+    );
+}
+
+#[test]
 fn gather_preserves_identity_bearing_device_handles() {
     let source = handles(4);
     let grid = DeviceGrid::from_vec(source.clone(), &[4]).unwrap();
