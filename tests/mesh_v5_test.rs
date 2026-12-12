@@ -214,6 +214,7 @@ fn assert_sorted_mesh(mesh: &DeviceGrid<i32>, expected: &[i32]) {
 struct LoggedShape {
     values: Vec<BigInt>,
     log: Rc<RefCell<Vec<String>>>,
+    fail_at: Option<usize>,
 }
 
 impl MeshShapeInput for LoggedShape {
@@ -224,6 +225,12 @@ impl MeshShapeInput for LoggedShape {
 
     fn shape_at(&self, index: usize) -> Result<BigInt, SourceError> {
         self.log.borrow_mut().push(format!("shape_at:{index}"));
+        if self.fail_at == Some(index) {
+            return Err(SourceError::new(
+                SourceErrorClass::ProviderError,
+                format!("shape failure at index {index}"),
+            ));
+        }
         self.values
             .get(index)
             .cloned()
@@ -307,6 +314,7 @@ fn v5e_four_by_four_preserves_repeated_len_and_mesh_max_order() {
     let shape = LoggedShape {
         values: vec![BigInt::from(16_u8)],
         log: shared_log.clone(),
+        fail_at: None,
     };
     let mesh = _v5e_create_device_mesh(&shape, &devices).unwrap().unwrap();
     assert_sorted_mesh(
@@ -330,6 +338,28 @@ fn v5e_four_by_four_preserves_repeated_len_and_mesh_max_order() {
         .unwrap();
     assert!(max_shape < final_len);
     assert!(final_len < conversion);
+}
+
+#[test]
+fn v5e_four_by_four_shape_failure_stops_final_length_and_conversion() {
+    let shared_log = Rc::new(RefCell::new(Vec::new()));
+    let devices = MetadataDevices::new(
+        ids_for_input_order(16),
+        reversed_coords_for_shape(&[4, 4, 1]),
+    )
+    .with_log(shared_log.clone());
+    let shape = LoggedShape {
+        values: vec![BigInt::from(16_u8)],
+        log: shared_log.clone(),
+        fail_at: Some(0),
+    };
+    let error = _v5e_create_device_mesh(&shape, &devices).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ProviderError);
+    assert_eq!(error.message, "shape failure at index 0");
+
+    let events = shared_log.borrow();
+    assert_eq!(events.iter().filter(|event| *event == "len").count(), 2);
+    assert!(!events.iter().any(|event| event.starts_with("convert:")));
 }
 
 #[test]
@@ -536,7 +566,7 @@ fn public_function_and_macro_forms_share_core_and_evaluate_once() {
     let macro_mesh = jax::macros::_src::mesh_utils::_v5p_create_device_mesh!(
         {
             shape_calls.set(shape_calls.get() + 1);
-            [8_usize]
+            &[8_usize]
         },
         {
             device_calls.set(device_calls.get() + 1);
@@ -560,6 +590,27 @@ fn public_function_and_macro_forms_share_core_and_evaluate_once() {
         .unwrap()
         .unwrap();
     assert_eq!(root_mesh.to_vec().unwrap(), function_mesh.to_vec().unwrap());
+
+    let direct_v5e_shape_calls = Cell::new(0_u8);
+    let direct_v5e_device_calls = Cell::new(0_u8);
+    let direct_v5e_devices = MetadataDevices::new(
+        ids_for_input_order(8),
+        reversed_coords_for_shape(&[2, 2, 2]),
+    );
+    let direct_v5e_mesh = _v5e_create_device_mesh(
+        {
+            direct_v5e_shape_calls.set(direct_v5e_shape_calls.get() + 1);
+            &[8_usize]
+        },
+        {
+            direct_v5e_device_calls.set(direct_v5e_device_calls.get() + 1);
+            &direct_v5e_devices
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(direct_v5e_shape_calls.get(), 1);
+    assert_eq!(direct_v5e_device_calls.get(), 1);
 
     let source_shape_calls = Cell::new(0_u8);
     let source_device_calls = Cell::new(0_u8);
@@ -602,6 +653,10 @@ fn public_function_and_macro_forms_share_core_and_evaluate_once() {
     .unwrap();
     assert_eq!(root_shape_calls.get(), 1);
     assert_eq!(root_device_calls.get(), 1);
+    assert_eq!(
+        direct_v5e_mesh.to_vec().unwrap(),
+        source_mesh.to_vec().unwrap()
+    );
     assert_eq!(
         source_mesh.to_vec().unwrap(),
         root_v5e_mesh.to_vec().unwrap()
