@@ -6,7 +6,8 @@ Review date: 2026-12-12.
 
 The seven requested roots have complete owned subtrees for the bounded
 translations reviewed here. I recommend that the coordinator deactivate these
-roots in the canonical working graph, preserving all crossing edges as active:
+roots in the canonical working graph, preserving edges across the union's
+boundary as active:
 
 - `core.last_used`
 - `core.clean_up_dead_vars`
@@ -389,8 +390,12 @@ checkpoint as proof of downstream caller completion or native/backend parity.
 ## Recommendation and remaining scope
 
 Approve bounded deactivation of all seven exact roots and their owned
-descendants as listed. Keep every crossing edge and every source caller
-active. In particular, do not deactivate `core.py`, `linear_util.py`, or
+descendants as listed. Keep edges across their union's boundary and every
+source caller active. Edges listed as crossings for one root can become
+internal to the union, such as Frame fields used by `_summarize_frame` and
+Store members used by EqualStore; those follow the global rule that an edge
+is deactive exactly when both endpoints are deactive.
+In particular, do not deactivate `core.py`, `linear_util.py`, or
 `source_info_util.py` wholesale; do not deactivate `StoreException`,
 `WrappedFun`, traceback/native source-info handling, or the active caller
 subtrees based on these helper results.

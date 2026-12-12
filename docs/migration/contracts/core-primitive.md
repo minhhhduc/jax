@@ -35,8 +35,9 @@ The upstream GitNexus repository is jax, sourced from the local jax/ checkout,
 indexed at the pinned commit. The preserved local receipt records 1,816 files,
 65,337 nodes, and 170,934 edges; FTS was disabled. The project Rust index is a
 separate rust-jax slot and is not upstream evidence. The project-local depgraph
-full-scope names are all-active reference/working names; their recorded source
-metadata must be rechecked before graph status operations. This contract makes
+full-scope names identify an immutable all-active reference and a mutable working
+graph with verified bounded deactivations; their recorded source metadata and
+current states must be rechecked before graph status operations. This contract makes
 no graph mutation or index refresh.
 
 The direct source and targeted inventory establish this frontier:
@@ -147,8 +148,8 @@ Python **params preserves insertion order. This is observable to callbacks,
 custom get_bind_params implementations, diagnostics, and parameter transforms.
 The Rust boundary therefore requires an ordered keyword sequence (name/value
 pairs or an order-preserving map); BTreeMap is not equivalent for callback
-parameters. Existing Jaxpr storage may remain a BTreeMap where its own contract
-permits sorted storage.
+parameters. The integrated `JaxprParams` uses shared insertion-ordered `IndexMap`
+storage; pass through that handle rather than sorting or copying its entries.
 
 Required order/evaluation behavior:
 
