@@ -28,14 +28,23 @@ aliases. `Var` equality and hashing use that same allocation identity.
 explicit drop predicate, `_` display/debug output, and context-independent
 pretty printing.
 
-The object-safe `AbstractValue` trait implements source defaults for
-`is_high`, weak-type/manual-axis no-ops, vspace aliases, one-value lowering,
-one-value raising, `lo_ty`, `leading_axis_spec`, and short spelling. Source
-required overrides return `CoreIrError::NotImplemented { method }` until a
-concrete provider exists. Rank, sharding, and value-space arithmetic report
-`CoreIrError::UnsupportedProvider` with the source provider operation name;
-they do not invent eager numerical behavior. `CoreIrValue` is an owned,
-Python-free type-erased value boundary for those provider methods.
+`AbstractValueRef` is the shared-handle boundary. Source self-defaults are
+implemented on that handle, so weak-type/manual-axis no-ops, normalization,
+and `lo_ty` return the exact existing allocation even when a provider's own
+clone operation would not. Concrete providers can opt into weak-type,
+manual-axis, `lo_ty`, and leading-axis overrides through explicit hooks, so
+metadata-changing implementations remain possible. Provider stringification is fallible and retains
+`SourceError` class/message/cause. Required overrides retain the source
+`NotImplementedError` class and exact `must override` text; arity failures
+retain the source `ValueError` unpacking text. Rank, sharding, and value-space
+arithmetic report `CoreIrError::UnsupportedProvider` with the source provider
+operation name; they do not invent eager numerical behavior.
+
+`FlatTreeProvider` is an explicit flatten/unflatten boundary. `raise_val2`
+calls provider unflattening and `lower_val2` lowers before provider flattening,
+returning `FlatTreeValues` with provider-owned metadata. No flat-vector alias
+is presented as a tree implementation. `CoreIrValue` is an owned, Python-free
+type-erased value boundary for these provider methods.
 
 ## Verification
 
@@ -45,4 +54,5 @@ Python-free type-erased value boundary for those provider methods.
 
 The focused tests cover fresh identity, clone aliasing, mutable aval sharing,
 DropVar predicate/repr/pretty-print behavior, constructor-valued `gensym`,
-source defaults, explicit provider frontiers, and Python-free value lowering.
+source errors and fallible repr/name boundaries, flat-tree call order, and
+reentrant provider destruction after the write lock is released.

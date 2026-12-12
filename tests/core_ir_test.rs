@@ -1,8 +1,11 @@
 use std::any::Any;
-use std::sync::Arc;
+use std::error::Error;
+use std::fmt;
+use std::sync::{Arc, Mutex};
 
 use jax::_src::core::{
-    AbstractValue, AbstractValueRef, CoreIrError, CoreIrValue, DropVar, Var, VarNameContext, gensym,
+    AbstractValue, AbstractValueRef, CoreIrError, CoreIrValue, DropVar, FlatTreeProvider,
+    SourceError, SourceErrorClass, Var, VarNameContext, gensym,
 };
 
 #[derive(Clone)]
@@ -11,12 +14,8 @@ struct TestAval {
 }
 
 impl AbstractValue for TestAval {
-    fn clone_aval(&self) -> AbstractValueRef {
-        Arc::new(self.clone())
-    }
-
-    fn str_short(&self, _short_dtypes: bool, _mesh_axis_types: bool) -> String {
-        self.label.to_owned()
+    fn source_repr(&self) -> Result<String, jax::_src::core::SourceError> {
+        Ok(self.label.to_owned())
     }
 }
 
@@ -24,8 +23,99 @@ impl AbstractValue for TestAval {
 struct Names;
 
 impl VarNameContext for Names {
-    fn var_name(&self, _var: &Var) -> String {
-        "v0".to_owned()
+    fn var_name(&self, _var: &Var) -> Result<String, jax::_src::core::SourceError> {
+        Ok("v0".to_owned())
+    }
+}
+
+struct FailingAval;
+
+#[derive(Debug)]
+struct ReprCause;
+
+impl fmt::Display for ReprCause {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("provider repr cause")
+    }
+}
+
+impl std::error::Error for ReprCause {}
+
+impl AbstractValue for FailingAval {
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Err(SourceError::with_cause(
+            SourceErrorClass::KeyError,
+            "missing aval repr",
+            ReprCause,
+        ))
+    }
+}
+
+struct MetadataAval;
+
+impl AbstractValue for MetadataAval {
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok("metadata".to_owned())
+    }
+
+    fn update_weak_type(&self, weak_type: bool) -> Option<AbstractValueRef> {
+        Some(AbstractValueRef::new(TestAval {
+            label: if weak_type { "weak" } else { "strong" },
+        }))
+    }
+}
+
+struct FailingNames;
+
+impl VarNameContext for FailingNames {
+    fn var_name(&self, _var: &Var) -> Result<String, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::KeyError,
+            "missing variable",
+        ))
+    }
+}
+
+struct ReentrantDropAval {
+    var: Arc<Mutex<Option<Var>>>,
+    observed: Arc<Mutex<Option<bool>>>,
+}
+
+impl AbstractValue for ReentrantDropAval {
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok("old".to_owned())
+    }
+}
+
+impl Drop for ReentrantDropAval {
+    fn drop(&mut self) {
+        let observed = self
+            .var
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(Var::try_aval))
+            .is_some();
+        if let Ok(mut slot) = self.observed.lock() {
+            *slot = Some(observed);
+        }
+    }
+}
+
+struct TestFlatTree;
+
+impl FlatTreeProvider for TestFlatTree {
+    fn unflatten(&self, values: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
+        Ok(Arc::new(values.len()))
+    }
+
+    fn flatten(
+        &self,
+        values: Vec<CoreIrValue>,
+    ) -> Result<jax::_src::core::FlatTreeValues, CoreIrError> {
+        Ok(jax::_src::core::FlatTreeValues {
+            values,
+            metadata: Arc::new("tree"),
+        })
     }
 }
 
@@ -46,7 +136,7 @@ fn aval_is_mutable_through_identity_aliases() {
     let first = Var::new(TestAval { label: "old" });
     let alias = first.clone();
     first.set_aval(TestAval { label: "new" });
-    assert_eq!(alias.aval().str_short(false, false), "new");
+    assert_eq!(alias.aval().str_short(false, false).unwrap(), "new");
 }
 
 #[test]
@@ -56,42 +146,131 @@ fn dropvar_is_a_var_with_drop_repr_and_ignored_context() {
     assert!(as_var.is_drop_var());
     assert!(drop.is_drop_var());
     assert_eq!(format!("{drop:?}"), "_");
-    assert_eq!(drop.pretty_print(&Names, false), "_");
-    assert_eq!(as_var.pretty_print(&Names, true), "v0");
+    assert_eq!(drop.pretty_print(&Names, false).unwrap(), "_");
+    assert_eq!(as_var.pretty_print(&Names, true).unwrap(), "_");
 }
 
 #[test]
 fn gensym_returns_constructor_instead_of_counter() {
     let constructor = gensym();
-    let value = constructor(Arc::new(TestAval { label: "bool[]" }));
+    let value = constructor(AbstractValueRef::new(TestAval { label: "bool[]" }));
     assert!(!value.is_drop_var());
-    assert_eq!(value.aval().str_short(false, false), "bool[]");
+    assert_eq!(value.aval().str_short(false, false).unwrap(), "bool[]");
 }
 
 #[test]
 fn abstract_value_source_defaults_and_frontiers_are_explicit() {
     let aval = TestAval { label: "aval" };
     assert!(!aval.is_high());
-    assert_eq!(aval.leading_axis_spec(), 0);
-    assert_eq!(aval.lo_ty().len(), 1);
+    let handle = AbstractValueRef::new(aval);
+    assert_eq!(handle.leading_axis_spec(), 0);
+    assert_eq!(handle.lo_ty().len(), 1);
     let value: CoreIrValue = Arc::new(7_i32);
-    assert_eq!(aval.lower_val(Arc::clone(&value)).unwrap().len(), 1);
+    assert_eq!(handle.lower_val(Arc::clone(&value)).unwrap().len(), 1);
     assert!(matches!(
-        aval.raise_val(&[]),
-        Err(CoreIrError::InvalidArity { .. })
+        handle.raise_val(&[]),
+        Err(CoreIrError::ValueError { .. })
     ));
     assert!(matches!(
-        aval.to_tangent_aval(),
+        handle.to_tangent_aval(),
         Err(CoreIrError::NotImplemented {
             method: "to_tangent_aval"
         })
     ));
     assert!(matches!(
-        aval.dec_rank(1, &()),
+        handle.dec_rank(1, &()),
         Err(CoreIrError::UnsupportedProvider {
             operation: "mapped_aval"
         })
     ));
+}
+
+#[test]
+fn source_self_defaults_return_the_existing_handle_and_flat_tree_calls_are_real() {
+    let handle = AbstractValueRef::new(TestAval { label: "aval" });
+    assert!(handle.ptr_eq(&handle.update_weak_type(true)));
+    assert!(handle.ptr_eq(&handle.update_manual_axis_type(&())));
+    assert!(handle.ptr_eq(&handle.strip_weak_type()));
+    assert!(handle.ptr_eq(&handle.normalize()));
+    assert!(handle.ptr_eq(&handle.lo_ty()[0]));
+    let metadata = AbstractValueRef::new(MetadataAval);
+    assert_eq!(
+        metadata
+            .update_weak_type(true)
+            .str_short(false, false)
+            .unwrap(),
+        "weak"
+    );
+
+    let value: CoreIrValue = Arc::new(1_i32);
+    let tree = TestFlatTree;
+    assert_eq!(
+        *handle
+            .raise_val2(&tree, &[Arc::clone(&value)])
+            .unwrap()
+            .downcast::<usize>()
+            .unwrap(),
+        1
+    );
+    let flat = handle.lower_val2(&tree, value).unwrap();
+    assert_eq!(flat.values.len(), 1);
+    assert_eq!(*flat.metadata.downcast::<&str>().unwrap(), "tree");
+}
+
+#[test]
+fn source_errors_keep_not_implemented_arity_and_repr_boundaries() {
+    let handle = AbstractValueRef::new(TestAval { label: "aval" });
+    let error = handle.to_tangent_aval().unwrap_err();
+    assert_eq!(error.to_string(), "must override");
+    assert_eq!(
+        error.source_class(),
+        Some(SourceErrorClass::NotImplementedError)
+    );
+    assert_eq!(
+        handle.raise_val(&[]).unwrap_err().to_string(),
+        "not enough values to unpack (expected 1, got 0)"
+    );
+    let two: Vec<CoreIrValue> = vec![Arc::new(1_i32), Arc::new(2_i32)];
+    assert_eq!(
+        handle.raise_val(&two).unwrap_err().to_string(),
+        "too many values to unpack (expected 1, got 2)"
+    );
+
+    let var = Var::new(FailingAval);
+    let repr_error = var.try_repr().unwrap_err();
+    assert_eq!(repr_error.class, SourceErrorClass::KeyError);
+    assert_eq!(repr_error.to_string(), "missing aval repr");
+    assert_eq!(
+        repr_error.source().unwrap().to_string(),
+        "provider repr cause"
+    );
+    let context_error = Var::new(TestAval { label: "aval" })
+        .pretty_print(&FailingNames, true)
+        .unwrap_err();
+    assert_eq!(context_error.class, SourceErrorClass::KeyError);
+}
+
+#[test]
+fn replacing_aval_drops_old_provider_after_releasing_var_lock() {
+    let var_slot = Arc::new(Mutex::new(None));
+    let observed = Arc::new(Mutex::new(None));
+    let var = Var::new(ReentrantDropAval {
+        var: Arc::clone(&var_slot),
+        observed: Arc::clone(&observed),
+    });
+    *var_slot.lock().unwrap() = Some(var.clone());
+    var.set_aval(TestAval { label: "new" });
+    assert_eq!(*observed.lock().unwrap(), Some(true));
+}
+
+#[test]
+fn gensym_macro_forwards_once_to_constructor() {
+    let function_constructor = gensym();
+    let macro_constructor = jax::gensym!();
+    let function_var = function_constructor(AbstractValueRef::new(TestAval { label: "f" }));
+    let macro_var = macro_constructor(AbstractValueRef::new(TestAval { label: "m" }));
+    assert!(!function_var.is_drop_var());
+    assert!(!macro_var.is_drop_var());
 }
 
 #[test]

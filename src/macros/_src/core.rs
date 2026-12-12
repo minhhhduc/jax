@@ -5,6 +5,11 @@
 //! the source evaluation count and order.
 
 #[macro_export]
+macro_rules! gensym {
+    () => {{ $crate::_src::core::gensym() }};
+}
+
+#[macro_export]
 macro_rules! is_symbolic_dim {
     ($value:expr $(,)?) => {{ $crate::_src::core::is_symbolic_dim($value) }};
 }
@@ -40,6 +45,6 @@ macro_rules! mem_space_to_kind {
 }
 
 pub use crate::{
-    canonicalize_dim, canonicalize_shape, is_constant_dim, is_dim, is_symbolic_dim,
+    canonicalize_dim, canonicalize_shape, gensym, is_constant_dim, is_dim, is_symbolic_dim,
     mem_kind_to_space, mem_space_to_kind,
 };

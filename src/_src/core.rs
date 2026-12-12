@@ -18,159 +18,135 @@ use super::effects::{
 };
 
 /// An owned value passed through an abstract-value provider boundary.
-///
-/// JAX uses Python objects for these values.  The Rust port keeps the
-/// boundary type-erased until the owning provider (arrays, tracing, or
-/// pytree flattening) is translated.
 pub type CoreIrValue = Arc<dyn Any + Send + Sync>;
 
-/// A shared abstract-value provider handle.
-pub type AbstractValueRef = Arc<dyn AbstractValue>;
-
 /// Errors from the bounded core IR provider frontier.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub enum CoreIrError {
-    /// The source method is required to be supplied by a concrete aval.
     NotImplemented { method: &'static str },
-    /// A method depends on a provider that has not crossed this slice's
-    /// boundary yet.
     UnsupportedProvider { operation: &'static str },
-    /// `raise_val` received a number of values other than one.
-    InvalidArity {
-        method: &'static str,
-        expected: usize,
-        actual: usize,
-    },
+    ValueError { message: String },
+    Source(SourceError),
+}
+
+impl CoreIrError {
+    pub fn source_class(&self) -> Option<SourceErrorClass> {
+        match self {
+            Self::NotImplemented { .. } => Some(SourceErrorClass::NotImplementedError),
+            Self::ValueError { .. } => Some(SourceErrorClass::ValueError),
+            Self::Source(error) => Some(error.class),
+            Self::UnsupportedProvider { .. } => None,
+        }
+    }
 }
 
 impl fmt::Display for CoreIrError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::NotImplemented { method } => write!(formatter, "{method}: must override"),
+            Self::NotImplemented { .. } => formatter.write_str("must override"),
             Self::UnsupportedProvider { operation } => {
                 write!(
                     formatter,
                     "core IR provider operation {operation} is not implemented"
                 )
             }
-            Self::InvalidArity {
-                method,
-                expected,
-                actual,
-            } => write!(
-                formatter,
-                "{method} expected {expected} value, got {actual}"
-            ),
+            Self::ValueError { message } => formatter.write_str(message),
+            Self::Source(error) => error.fmt(formatter),
         }
     }
 }
 
-impl Error for CoreIrError {}
+impl Error for CoreIrError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Source(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
-/// The object-safe abstract-value protocol used by the first core IR
-/// consumers.
-///
-/// `clone_aval` is the Rust ownership adapter for Python's identity-preserving
-/// `self` defaults.  Concrete avals should return a shared handle to
-/// themselves from it; it must not manufacture a numerically different aval.
+/// The object-safe provider hooks for an abstract value. Source self-defaults
+/// live on [`AbstractValueRef`] so identity is enforced by the shared handle.
 pub trait AbstractValue: Send + Sync {
-    /// Return a shared handle to this provider.
-    fn clone_aval(&self) -> AbstractValueRef;
-
-    /// Whether this aval is high-level.  The source default is false.
     fn is_high(&self) -> bool {
         false
     }
 
-    /// Convert to a tangent aval.  Concrete avals must override this method.
     fn to_tangent_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
         Err(CoreIrError::NotImplemented {
             method: "to_tangent_aval",
         })
     }
 
-    /// Convert to a cotangent aval.  Concrete avals must override this method.
     fn to_ct_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
         Err(CoreIrError::NotImplemented {
             method: "to_ct_aval",
         })
     }
 
-    /// Source compatibility alias for `to_tangent_aval`.
-    fn at_least_vspace(&self) -> Result<AbstractValueRef, CoreIrError> {
-        self.to_tangent_aval()
-    }
-
-    /// Source default: weak-type changes are a no-op for providers that do
-    /// not carry weak-type metadata.
-    fn update_weak_type(&self, _weak_type: bool) -> AbstractValueRef {
-        self.clone_aval()
-    }
-
-    /// Source default: manual-axis metadata changes are a no-op.
-    fn update_manual_axis_type(&self, _mat: &dyn Any) -> AbstractValueRef {
-        self.clone_aval()
-    }
-
-    fn strip_weak_type(&self) -> AbstractValueRef {
-        self.update_weak_type(false)
-    }
-
-    fn normalize(&self) -> AbstractValueRef {
-        self.strip_weak_type()
-    }
-
-    /// Concrete avals must implement source `update(**kwargs)` semantics.
     fn update(&self, _kwargs: &[(String, CoreIrValue)]) -> Result<AbstractValueRef, CoreIrError> {
         Err(CoreIrError::NotImplemented { method: "update" })
     }
 
-    fn lo_ty(&self) -> Vec<AbstractValueRef> {
-        vec![self.clone_aval()]
+    /// Return `Some` only when a concrete provider changes weak-type metadata;
+    /// `None` selects the source identity-preserving no-op on the handle.
+    fn update_weak_type(&self, _weak_type: bool) -> Option<AbstractValueRef> {
+        None
     }
 
-    /// Source default: lower a value as a one-element list.
+    /// Return `Some` only when a concrete provider changes manual-axis
+    /// metadata; `None` selects the source identity-preserving no-op.
+    fn update_manual_axis_type(&self, _mat: &dyn Any) -> Option<AbstractValueRef> {
+        None
+    }
+
+    fn lo_ty(&self) -> Option<Vec<AbstractValueRef>> {
+        None
+    }
+
+    fn leading_axis_spec(&self) -> Option<usize> {
+        None
+    }
+
     fn lower_val(&self, value: CoreIrValue) -> Result<Vec<CoreIrValue>, CoreIrError> {
         Ok(vec![value])
     }
 
-    /// Source default: exactly one lowered value is required.
     fn raise_val(&self, values: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
         match values {
             [value] => Ok(Arc::clone(value)),
-            values => Err(CoreIrError::InvalidArity {
-                method: "raise_val",
-                expected: 1,
-                actual: values.len(),
+            [] => Err(CoreIrError::ValueError {
+                message: "not enough values to unpack (expected 1, got 0)".to_owned(),
+            }),
+            values => Err(CoreIrError::ValueError {
+                message: format!(
+                    "too many values to unpack (expected 1, got {})",
+                    values.len()
+                ),
             }),
         }
     }
 
-    /// Short abstract-value spelling used by `Var`'s source-compatible repr.
-    fn str_short(&self, _short_dtypes: bool, _mesh_axis_types: bool) -> String {
-        std::any::type_name::<Self>()
-            .rsplit("::")
-            .next()
-            .unwrap_or("AbstractValue")
-            .to_owned()
+    fn str_short(
+        &self,
+        _short_dtypes: bool,
+        _mesh_axis_types: bool,
+    ) -> Result<String, SourceError> {
+        self.source_repr()
     }
 
-    /// Rank changes require the mapped-aval provider.
+    fn source_repr(&self) -> Result<String, SourceError>;
+
     fn dec_rank(&self, _size: usize, _spec: &dyn Any) -> Result<AbstractValueRef, CoreIrError> {
         Err(CoreIrError::UnsupportedProvider {
             operation: "mapped_aval",
         })
     }
 
-    /// Rank changes require the unmapped-aval provider.
     fn inc_rank(&self, _size: usize, _spec: &dyn Any) -> Result<AbstractValueRef, CoreIrError> {
         Err(CoreIrError::UnsupportedProvider {
             operation: "unmapped_aval",
         })
-    }
-
-    fn leading_axis_spec(&self) -> usize {
-        0
     }
 
     fn shard(
@@ -207,13 +183,164 @@ pub trait AbstractValue: Send + Sync {
             operation: "add_jaxvals",
         })
     }
+}
 
-    fn raise_val2(&self, values: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
-        self.raise_val(values)
+/// An object-safe provider for source flatten/unflatten operations.
+pub trait FlatTreeProvider: Send + Sync {
+    fn unflatten(&self, values: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError>;
+    fn flatten(&self, values: Vec<CoreIrValue>) -> Result<FlatTreeValues, CoreIrError>;
+}
+
+/// Flattened values plus provider-owned tree metadata.
+pub struct FlatTreeValues {
+    pub values: Vec<CoreIrValue>,
+    pub metadata: Arc<dyn Any + Send + Sync>,
+}
+
+/// A shared abstract-value handle.  Source self-defaults are implemented on
+/// this handle so they return this exact allocation, not a provider-created
+/// clone.
+#[derive(Clone)]
+pub struct AbstractValueRef(Arc<dyn AbstractValue>);
+
+impl AbstractValueRef {
+    pub fn new<A>(value: A) -> Self
+    where
+        A: AbstractValue + 'static,
+    {
+        Self(Arc::new(value))
     }
 
-    fn lower_val2(&self, value: CoreIrValue) -> Result<Vec<CoreIrValue>, CoreIrError> {
-        self.lower_val(value)
+    pub fn from_arc(value: Arc<dyn AbstractValue>) -> Self {
+        Self(value)
+    }
+
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn is_high(&self) -> bool {
+        self.0.is_high()
+    }
+
+    pub fn to_tangent_aval(&self) -> Result<Self, CoreIrError> {
+        self.0.to_tangent_aval()
+    }
+
+    pub fn to_ct_aval(&self) -> Result<Self, CoreIrError> {
+        self.0.to_ct_aval()
+    }
+
+    pub fn at_least_vspace(&self) -> Result<Self, CoreIrError> {
+        self.to_tangent_aval()
+    }
+
+    pub fn update_weak_type(&self, weak_type: bool) -> Self {
+        self.0
+            .update_weak_type(weak_type)
+            .unwrap_or_else(|| self.clone())
+    }
+
+    pub fn update_manual_axis_type(&self, mat: &dyn Any) -> Self {
+        self.0
+            .update_manual_axis_type(mat)
+            .unwrap_or_else(|| self.clone())
+    }
+
+    pub fn strip_weak_type(&self) -> Self {
+        self.update_weak_type(false)
+    }
+
+    pub fn normalize(&self) -> Self {
+        self.strip_weak_type()
+    }
+
+    pub fn update(&self, kwargs: &[(String, CoreIrValue)]) -> Result<Self, CoreIrError> {
+        self.0.update(kwargs)
+    }
+
+    pub fn lo_ty(&self) -> Vec<Self> {
+        self.0.lo_ty().unwrap_or_else(|| vec![self.clone()])
+    }
+
+    pub fn lower_val(&self, value: CoreIrValue) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        self.0.lower_val(value)
+    }
+
+    pub fn raise_val(&self, values: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
+        self.0.raise_val(values)
+    }
+
+    pub fn str_short(
+        &self,
+        short_dtypes: bool,
+        mesh_axis_types: bool,
+    ) -> Result<String, SourceError> {
+        self.0.str_short(short_dtypes, mesh_axis_types)
+    }
+
+    pub fn dec_rank(&self, size: usize, spec: &dyn Any) -> Result<Self, CoreIrError> {
+        self.0.dec_rank(size, spec)
+    }
+
+    pub fn inc_rank(&self, size: usize, spec: &dyn Any) -> Result<Self, CoreIrError> {
+        self.0.inc_rank(size, spec)
+    }
+
+    pub fn leading_axis_spec(&self) -> usize {
+        self.0.leading_axis_spec().unwrap_or(0)
+    }
+
+    pub fn shard(
+        &self,
+        mesh: &dyn Any,
+        manual_axes: &dyn Any,
+        check_vma: bool,
+        spec: &dyn Any,
+    ) -> Result<Self, CoreIrError> {
+        self.0.shard(mesh, manual_axes, check_vma, spec)
+    }
+
+    pub fn unshard(
+        &self,
+        mesh: &dyn Any,
+        check_vma: bool,
+        spec: &dyn Any,
+    ) -> Result<Self, CoreIrError> {
+        self.0.unshard(mesh, check_vma, spec)
+    }
+
+    pub fn reshard(&self, sharding: &dyn Any) -> Result<Self, CoreIrError> {
+        self.0.reshard(sharding)
+    }
+
+    pub fn vspace_add(&self, x: CoreIrValue, y: CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+        self.0.vspace_add(x, y)
+    }
+
+    pub fn raise_val2(
+        &self,
+        provider: &dyn FlatTreeProvider,
+        values: &[CoreIrValue],
+    ) -> Result<CoreIrValue, CoreIrError> {
+        provider.unflatten(values)
+    }
+
+    pub fn lower_val2(
+        &self,
+        provider: &dyn FlatTreeProvider,
+        value: CoreIrValue,
+    ) -> Result<FlatTreeValues, CoreIrError> {
+        provider.flatten(self.lower_val(value)?)
+    }
+}
+
+impl fmt::Debug for AbstractValueRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self.str_short(false, false) {
+            Ok(value) => formatter.write_str(&value),
+            Err(error) => write!(formatter, "<aval repr error: {error}>"),
+        }
     }
 }
 
@@ -228,7 +355,7 @@ where
     T: AbstractValue + 'static,
 {
     fn into_abstract_value(self) -> AbstractValueRef {
-        Arc::new(self)
+        AbstractValueRef::new(self)
     }
 }
 
@@ -237,7 +364,7 @@ where
     T: AbstractValue + 'static,
 {
     fn into_abstract_value(self) -> AbstractValueRef {
-        self
+        AbstractValueRef::from_arc(self)
     }
 }
 
@@ -249,7 +376,7 @@ impl IntoAbstractValue for AbstractValueRef {
 
 /// The naming context used by `Var::pretty_print`.
 pub trait VarNameContext {
-    fn var_name(&self, var: &Var) -> String;
+    fn var_name(&self, var: &Var) -> Result<String, SourceError>;
 }
 
 /// Identity-bearing Jaxpr variable shell.
@@ -301,15 +428,25 @@ impl Var {
             .clone()
     }
 
+    /// Non-blocking aval access used by provider teardown callbacks and
+    /// diagnostics that must not wait on a writer holding the lock.
+    pub fn try_aval(&self) -> Option<AbstractValueRef> {
+        self.inner.aval.try_read().ok().map(|guard| guard.clone())
+    }
+
     pub fn set_aval<A>(&self, aval: A)
     where
         A: IntoAbstractValue,
     {
-        *self
-            .inner
-            .aval
-            .write()
-            .expect("core Var aval lock poisoned") = aval.into_abstract_value();
+        let old = {
+            let mut guard = self
+                .inner
+                .aval
+                .write()
+                .expect("core Var aval lock poisoned");
+            std::mem::replace(&mut *guard, aval.into_abstract_value())
+        };
+        drop(old);
     }
 
     pub fn is_drop_var(&self) -> bool {
@@ -324,35 +461,44 @@ impl Var {
         Arc::as_ptr(&self.inner) as usize
     }
 
-    pub fn pretty_print<C>(&self, context: &C, _print_dtype: bool) -> String
+    pub fn pretty_print<C>(&self, context: &C, _print_dtype: bool) -> Result<String, SourceError>
     where
         C: VarNameContext + ?Sized,
     {
+        if self.is_drop_var() {
+            return Ok("_".to_owned());
+        }
         context.var_name(self)
     }
 
-    fn repr_value(&self) -> String {
+    pub fn try_repr(&self) -> Result<String, SourceError> {
         if self.is_drop_var() {
-            "_".to_owned()
+            Ok("_".to_owned())
         } else {
-            format!(
+            Ok(format!(
                 "Var(id={}):{}",
                 self.allocation_id(),
-                self.aval().str_short(false, false)
-            )
+                self.aval().str_short(false, false)?
+            ))
         }
     }
 }
 
 impl fmt::Debug for Var {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.repr_value())
+        match self.try_repr() {
+            Ok(repr) => formatter.write_str(&repr),
+            Err(error) => write!(formatter, "Var(<repr error: {error}>)"),
+        }
     }
 }
 
 impl fmt::Display for Var {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str(&self.repr_value())
+        match self.try_repr() {
+            Ok(repr) => formatter.write_str(&repr),
+            Err(error) => write!(formatter, "Var(<repr error: {error}>)"),
+        }
     }
 }
 
@@ -410,11 +556,15 @@ impl DropVar {
         self.var.same_identity(&other.var)
     }
 
-    pub fn pretty_print<C>(&self, _context: &C, _print_dtype: bool) -> String
+    pub fn pretty_print<C>(&self, _context: &C, _print_dtype: bool) -> Result<String, SourceError>
     where
         C: VarNameContext + ?Sized,
     {
-        "_".to_owned()
+        Ok("_".to_owned())
+    }
+
+    pub fn try_repr(&self) -> Result<String, SourceError> {
+        Ok("_".to_owned())
     }
 }
 
@@ -468,6 +618,9 @@ pub fn gensym() -> GensymConstructor {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SourceErrorClass {
     TypeError,
+    ValueError,
+    KeyError,
+    NotImplementedError,
     JaxTypeError,
     ConcretizationTypeError,
     TracerIntegerConversionError,
