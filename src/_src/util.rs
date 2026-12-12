@@ -16,7 +16,7 @@ use std::sync::Arc;
 use num_bigint::BigInt;
 use num_bigint::Sign;
 
-use super::core::{ShapeDimensionInput, ShapeIndexError, SourceError};
+use super::core::{CoreIrValue, ShapeDimensionInput, ShapeIndexError, SourceError};
 
 /// The source-level failure category raised by a sequence helper.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -366,6 +366,102 @@ fn axis_tuple_repr(axes: &[BigInt]) -> String {
 /// Wrap a transformed name using the source's exact formatting operation.
 pub fn wrap_name(transform_name: &str, name: &str) -> String {
     format!("{transform_name}({name})")
+}
+
+/// A fallible metadata/partial provider for source callable-name helpers.
+///
+/// Python's `getattr` can return any object, so metadata remains an owned
+/// [`CoreIrValue`] rather than being silently converted to a string.  The
+/// partial hook models `functools.partial.func`; providers return a borrow so
+/// recursive name lookup does not clone or eagerly inspect the wrapped value.
+pub trait CallableMetadataProvider {
+    /// Look up one attribute with the source `getattr(..., None)` boundary.
+    /// `AttributeError` is suppressed by the name helpers; every other error
+    /// is propagated unchanged.
+    fn callable_attribute(&self, name: &str) -> Result<Option<CoreIrValue>, SourceError>;
+
+    /// Return the wrapped callable when this value represents a partial.
+    fn partial_func(&self) -> Result<Option<&dyn CallableMetadataProvider>, SourceError> {
+        Ok(None)
+    }
+}
+
+impl<T: CallableMetadataProvider + ?Sized> CallableMetadataProvider for &T {
+    fn callable_attribute(&self, name: &str) -> Result<Option<CoreIrValue>, SourceError> {
+        (**self).callable_attribute(name)
+    }
+
+    fn partial_func(&self) -> Result<Option<&dyn CallableMetadataProvider>, SourceError> {
+        (**self).partial_func()
+    }
+}
+
+impl<T: CallableMetadataProvider + ?Sized> CallableMetadataProvider for Arc<T> {
+    fn callable_attribute(&self, name: &str) -> Result<Option<CoreIrValue>, SourceError> {
+        (**self).callable_attribute(name)
+    }
+
+    fn partial_func(&self) -> Result<Option<&dyn CallableMetadataProvider>, SourceError> {
+        (**self).partial_func()
+    }
+}
+
+const UNNAMED_FUNCTION: &str = "<unnamed function>";
+
+fn callable_attribute_or_absent<F: CallableMetadataProvider + ?Sized>(
+    fun: &F,
+    name: &str,
+) -> Result<Option<CoreIrValue>, SourceError> {
+    match fun.callable_attribute(name) {
+        Ok(value) => Ok(value),
+        Err(error) if error.class == super::core::SourceErrorClass::AttributeError => Ok(None),
+        Err(error) => Err(error),
+    }
+}
+
+/// Return a callable's source `__name__`, retaining arbitrary metadata values.
+///
+/// A partial without a name recursively uses the source standard default,
+/// even when the outer call supplied a custom default.
+pub fn fun_name<F: CallableMetadataProvider + ?Sized>(
+    fun: &F,
+    default_name: &str,
+) -> Result<CoreIrValue, SourceError> {
+    if let Some(name) = callable_attribute_or_absent(fun, "__name__")? {
+        return Ok(name);
+    }
+    if let Some(partial) = fun.partial_func()? {
+        return fun_name(partial, UNNAMED_FUNCTION);
+    }
+    Ok(Arc::new(default_name.to_owned()))
+}
+
+/// Return a callable's source `__qualname__`, with the source fallback order.
+pub fn fun_qual_name<F: CallableMetadataProvider + ?Sized>(
+    fun: &F,
+) -> Result<CoreIrValue, SourceError> {
+    if let Some(name) = callable_attribute_or_absent(fun, "__qualname__")? {
+        return Ok(name);
+    }
+    if let Some(partial) = fun.partial_func()? {
+        return fun_qual_name(partial);
+    }
+    fun_name(fun, UNNAMED_FUNCTION)
+}
+
+/// Dispatch an axis to the positional or named callback using one source
+/// `operator.index` probe. Only a `TypeError` selects the named branch.
+pub fn maybe_named_axis<A, T, P, N>(axis: &A, if_pos: P, if_named: N) -> Result<T, SourceError>
+where
+    A: IndexProtocol + ?Sized,
+    P: FnOnce(BigInt) -> Result<T, SourceError>,
+    N: FnOnce(&A) -> Result<T, SourceError>,
+{
+    match axis.source_index() {
+        Ok(position) => if_pos(position),
+        Err(error) if error.class == super::core::SourceErrorClass::TypeError => if_named(axis),
+        Err(error) => Err(error),
+    }
 }
 
 /// Canonicalize one source axis without narrowing either the axis or rank.
