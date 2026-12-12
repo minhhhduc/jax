@@ -118,11 +118,8 @@ pub trait AbstractValue: Send + Sync {
             [] => Err(CoreIrError::ValueError {
                 message: "not enough values to unpack (expected 1, got 0)".to_owned(),
             }),
-            values => Err(CoreIrError::ValueError {
-                message: format!(
-                    "too many values to unpack (expected 1, got {})",
-                    values.len()
-                ),
+            _values => Err(CoreIrError::ValueError {
+                message: "too many values to unpack (expected 1)".to_owned(),
             }),
         }
     }
@@ -187,7 +184,7 @@ pub trait AbstractValue: Send + Sync {
 
 /// An object-safe provider for source flatten/unflatten operations.
 pub trait FlatTreeProvider: Send + Sync {
-    fn unflatten(&self, values: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError>;
+    fn unflatten(&self, values: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>;
     fn flatten(&self, values: Vec<CoreIrValue>) -> Result<FlatTreeValues, CoreIrError>;
 }
 
@@ -323,7 +320,8 @@ impl AbstractValueRef {
         provider: &dyn FlatTreeProvider,
         values: &[CoreIrValue],
     ) -> Result<CoreIrValue, CoreIrError> {
-        provider.unflatten(values)
+        let values = provider.unflatten(values)?;
+        self.raise_val(&values)
     }
 
     pub fn lower_val2(
