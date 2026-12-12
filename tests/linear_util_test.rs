@@ -5,7 +5,8 @@ use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::deprecations;
 use jax::_src::linear_util::{
     DebugInfo, DebugInfoReplacement, EqualStore, KeyPathProvider, ResultPaths, Store,
-    clean_keystr_arg_names, empty_store_value, initial_result_paths, missing_debug_info,
+    StoreException, clean_keystr_arg_names, empty_store_value, initial_result_paths,
+    missing_debug_info,
 };
 use jax::macros::_src::linear_util::{
     clean_keystr_arg_names as clean_keystr_arg_names_macro,
@@ -267,6 +268,49 @@ fn equal_store_suppresses_comparison_and_truthiness_errors() {
 }
 
 #[test]
+fn equal_store_retains_provider_source_error_as_suppressed_context() {
+    let store = EqualStore::new();
+    store.store(1_i32).unwrap();
+    let provider_error = SourceError::with_cause(
+        SourceErrorClass::ProviderError,
+        "provider comparison failed",
+        ComparisonError,
+    );
+    let error = store
+        .store_with(2_i32, move |_old, _new| Err::<bool, _>(provider_error))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Store occupied");
+    assert!(error.source().is_none());
+    assert!(error.suppresses_context());
+    let context = error.handler_context().unwrap();
+    let source = context.provider_source_error().unwrap();
+    assert_eq!(source.class, SourceErrorClass::ProviderError);
+    assert_eq!(source.message, "provider comparison failed");
+    assert_eq!(source.cause().unwrap().to_string(), "comparison failed");
+}
+
+#[test]
+fn equal_store_false_comparison_retains_original_occupied_context() {
+    let store = EqualStore::new();
+    store.store(1_i32).unwrap();
+    let error = store
+        .store_with(2_i32, |_old, _new| Ok::<bool, StoreException>(false))
+        .unwrap_err();
+    assert_eq!(error.to_string(), "Store occupied with not-equal value");
+    assert!(error.source().is_none());
+    assert!(error.suppresses_context());
+    assert_eq!(
+        error
+            .handler_context()
+            .unwrap()
+            .occupied_error()
+            .unwrap()
+            .to_string(),
+        "Store occupied"
+    );
+}
+
+#[test]
 fn equal_store_provider_runs_without_lock_and_current_mutation_survives() {
     let store = Arc::new(EqualStore::<String>::new());
     store.store("old".to_owned()).unwrap();
@@ -275,7 +319,7 @@ fn equal_store_provider_runs_without_lock_and_current_mutation_survives() {
         .store_with("new".to_owned(), move |_old, _new| {
             callback_store.reset();
             callback_store.store("callback".to_owned()).unwrap();
-            Ok::<bool, ()>(true)
+            Ok::<bool, StoreException>(true)
         })
         .unwrap();
     assert_eq!(&*store.val().unwrap(), "callback");
