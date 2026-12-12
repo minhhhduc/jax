@@ -74,8 +74,18 @@ macro_rules! primitive_is_high {
     ($primitive:expr, $avals:expr, $params:expr $(,)?) => {{ $crate::_src::core::primitive_is_high($primitive, $avals, $params) }};
 }
 
+#[macro_export]
+macro_rules! jaxprs_in_params {
+    ($params:expr $(,)?) => {{ $crate::_src::core::jaxprs_in_params($params) }};
+}
+
+#[macro_export]
+macro_rules! subjaxprs {
+    ($jaxpr:expr $(,)?) => {{ $crate::_src::core::subjaxprs($jaxpr) }};
+}
+
 pub use crate::{
     canonicalize_dim, canonicalize_shape, clean_up_dead_vars, gensym, is_constant_dim, is_dim,
-    is_symbolic_dim, last_used, mem_kind_to_space, mem_space_to_kind, primitive,
-    primitive_get_bind_params, primitive_is_high, primitive_ref,
+    is_symbolic_dim, jaxprs_in_params, last_used, mem_kind_to_space, mem_space_to_kind, primitive,
+    primitive_get_bind_params, primitive_is_high, primitive_ref, subjaxprs,
 };

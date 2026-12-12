@@ -25,6 +25,34 @@ use super::linear_util::{DebugInfo, DebugInfoReplacement};
 /// An owned value passed through an abstract-value provider boundary.
 pub type CoreIrValue = Arc<dyn Any + Send + Sync>;
 
+/// An explicit source-level tuple value for Jaxpr parameter traversal.
+///
+/// Rust collections do not retain whether they originated as a Python tuple
+/// or list, so traversal only recognizes this tag and never treats a `Vec` as
+/// a tuple implicitly.
+#[derive(Clone, Debug)]
+pub struct JaxprTuple {
+    items: Arc<[CoreIrValue]>,
+}
+
+impl JaxprTuple {
+    pub fn new(items: Vec<CoreIrValue>) -> Self {
+        Self {
+            items: Arc::from(items),
+        }
+    }
+
+    pub fn items(&self) -> Arc<[CoreIrValue]> {
+        self.items.clone()
+    }
+}
+
+impl From<Vec<CoreIrValue>> for JaxprTuple {
+    fn from(items: Vec<CoreIrValue>) -> Self {
+        Self::new(items)
+    }
+}
+
 /// Errors from the bounded core IR provider frontier.
 #[derive(Debug)]
 pub enum CoreIrError {
@@ -646,6 +674,7 @@ pub enum SourceErrorClass {
     AttributeError,
     ProviderError,
     AssertionError,
+    RuntimeError,
 }
 
 impl SourceErrorClass {
@@ -1232,6 +1261,220 @@ pub type OpaqueCoreRef = CoreIrValue;
 /// The insertion-ordered, shared parameter mapping stored by a Jaxpr equation.
 pub type JaxprParams = Arc<RwLock<IndexMap<String, CoreIrValue>>>;
 
+/// The narrow fallible protocol used by the source-like traversal helpers.
+/// Iterators own their state, so no lock or provider borrow survives a yield.
+pub trait JaxprTraversalProvider {
+    fn values_iter(&self) -> Result<Box<dyn JaxprValuesIter>, SourceError>;
+
+    fn tuple_iter(
+        &self,
+        value: &CoreIrValue,
+    ) -> Result<Option<Box<dyn JaxprTupleItemsIter>>, SourceError>;
+
+    fn as_jaxpr(&self, value: &CoreIrValue) -> Result<Option<Jaxpr>, SourceError>;
+}
+
+pub trait JaxprValuesIter {
+    fn next_value(&mut self) -> Result<Option<CoreIrValue>, SourceError>;
+}
+
+pub trait JaxprTupleItemsIter {
+    fn next_item(&mut self) -> Result<Option<CoreIrValue>, SourceError>;
+}
+
+/// The explicit tuple adapter used by [`jaxprs_in_params`].
+struct JaxprTupleItems {
+    items: Arc<[CoreIrValue]>,
+    index: usize,
+}
+
+impl JaxprTupleItemsIter for JaxprTupleItems {
+    fn next_item(&mut self) -> Result<Option<CoreIrValue>, SourceError> {
+        let Some(item) = self.items.get(self.index) else {
+            return Ok(None);
+        };
+        self.index += 1;
+        Ok(Some(item.clone()))
+    }
+}
+
+struct JaxprParamsValues {
+    params: JaxprParams,
+    keys: Option<Vec<String>>,
+    index: usize,
+}
+
+impl JaxprValuesIter for JaxprParamsValues {
+    fn next_value(&mut self) -> Result<Option<CoreIrValue>, SourceError> {
+        let values = self.params.read().map_err(|_| {
+            SourceError::new(SourceErrorClass::RuntimeError, "Jaxpr params lock poisoned")
+        })?;
+        let current_keys: Vec<String> = values.keys().cloned().collect();
+        if let Some(expected) = &self.keys {
+            if *expected != current_keys {
+                return Err(SourceError::new(
+                    SourceErrorClass::RuntimeError,
+                    "dictionary changed size during iteration",
+                ));
+            }
+        } else {
+            self.keys = Some(current_keys);
+        }
+        let keys = self.keys.as_ref().expect("keys initialized above");
+        let Some(key) = keys.get(self.index) else {
+            return Ok(None);
+        };
+        self.index += 1;
+        values
+            .get(key)
+            .cloned()
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::RuntimeError,
+                    "dictionary changed size during iteration",
+                )
+            })
+            .map(Some)
+    }
+}
+
+struct JaxprParamsProvider {
+    params: JaxprParams,
+}
+
+impl JaxprTraversalProvider for JaxprParamsProvider {
+    fn values_iter(&self) -> Result<Box<dyn JaxprValuesIter>, SourceError> {
+        Ok(Box::new(JaxprParamsValues {
+            params: self.params.clone(),
+            keys: None,
+            index: 0,
+        }))
+    }
+
+    fn tuple_iter(
+        &self,
+        value: &CoreIrValue,
+    ) -> Result<Option<Box<dyn JaxprTupleItemsIter>>, SourceError> {
+        Ok(value.downcast_ref::<JaxprTuple>().map(|tuple| {
+            Box::new(JaxprTupleItems {
+                items: tuple.items(),
+                index: 0,
+            }) as Box<dyn JaxprTupleItemsIter>
+        }))
+    }
+
+    fn as_jaxpr(&self, value: &CoreIrValue) -> Result<Option<Jaxpr>, SourceError> {
+        Ok(value.downcast_ref::<Jaxpr>().cloned())
+    }
+}
+
+/// A lazy, one-level iterator over Jaxprs stored in source-shaped params.
+pub struct JaxprTraversalIter {
+    provider: Arc<dyn JaxprTraversalProvider>,
+    values: Option<Box<dyn JaxprValuesIter>>,
+    tuple_items: Option<Box<dyn JaxprTupleItemsIter>>,
+    done: bool,
+}
+
+impl Iterator for JaxprTraversalIter {
+    type Item = Result<Jaxpr, SourceError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        loop {
+            if let Some(items) = &mut self.tuple_items {
+                match items.next_item() {
+                    Ok(Some(item)) => match self.provider.as_jaxpr(&item) {
+                        Ok(Some(jaxpr)) => return Some(Ok(jaxpr)),
+                        Ok(None) => continue,
+                        Err(error) => {
+                            self.done = true;
+                            return Some(Err(error));
+                        }
+                    },
+                    Ok(None) => self.tuple_items = None,
+                    Err(error) => {
+                        self.done = true;
+                        return Some(Err(error));
+                    }
+                }
+            }
+
+            if self.values.is_none() {
+                match self.provider.values_iter() {
+                    Ok(values) => self.values = Some(values),
+                    Err(error) => {
+                        self.done = true;
+                        return Some(Err(error));
+                    }
+                }
+            }
+            let values = self.values.as_mut().expect("values initialized above");
+            let value = match values.next_value() {
+                Ok(Some(value)) => value,
+                Ok(None) => {
+                    self.done = true;
+                    return None;
+                }
+                Err(error) => {
+                    self.done = true;
+                    return Some(Err(error));
+                }
+            };
+            match self.provider.tuple_iter(&value) {
+                Ok(Some(items)) => self.tuple_items = Some(items),
+                Ok(None) => match self.provider.as_jaxpr(&value) {
+                    Ok(Some(jaxpr)) => return Some(Ok(jaxpr)),
+                    Ok(None) => {}
+                    Err(error) => {
+                        self.done = true;
+                        return Some(Err(error));
+                    }
+                },
+                Err(error) => {
+                    self.done = true;
+                    return Some(Err(error));
+                }
+            }
+        }
+    }
+}
+
+/// Build a lazy traversal over one level of a parameter mapping.
+pub fn jaxprs_in_params(params: &JaxprParams) -> JaxprTraversalIter {
+    jaxprs_in_params_with_provider(Arc::new(JaxprParamsProvider {
+        params: params.clone(),
+    }))
+}
+
+/// Build the same traversal from a source-like fallible provider.
+pub fn jaxprs_in_params_with_provider(
+    provider: Arc<dyn JaxprTraversalProvider>,
+) -> JaxprTraversalIter {
+    JaxprTraversalIter {
+        provider,
+        values: None,
+        tuple_items: None,
+        done: false,
+    }
+}
+
+/// Alias with an explicit provider-oriented name for adapter callers.
+pub fn jaxprs_in_params_provider(provider: Arc<dyn JaxprTraversalProvider>) -> JaxprTraversalIter {
+    jaxprs_in_params_with_provider(provider)
+}
+
+/// Build a traversal from an owned provider without requiring callers to
+/// spell out the erased `Arc` adapter.
+pub fn jaxprs_in_params_from_provider<P>(provider: P) -> JaxprTraversalIter
+where
+    P: JaxprTraversalProvider + 'static,
+{
+    jaxprs_in_params_with_provider(Arc::new(provider))
+}
+
 /// Convert accepted Rust parameter inputs to the canonical shared mapping.
 ///
 /// Existing callers may continue passing a `BTreeMap`; its own iteration order
@@ -1461,6 +1704,61 @@ struct JaxprInner {
 #[derive(Clone)]
 pub struct Jaxpr {
     inner: Arc<JaxprInner>,
+}
+
+/// Lazy equation cursor used by [`subjaxprs`]. Equation storage is read only
+/// for the current index, so appends/removals remain visible between yields.
+pub struct SubJaxprsIter {
+    jaxpr: Jaxpr,
+    eqn_index: usize,
+    params: Option<JaxprTraversalIter>,
+    done: bool,
+}
+
+impl Iterator for SubJaxprsIter {
+    type Item = Result<Jaxpr, SourceError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.done {
+            return None;
+        }
+        loop {
+            if let Some(params) = &mut self.params {
+                match params.next() {
+                    Some(result) => return Some(result),
+                    None => self.params = None,
+                }
+            }
+
+            let eqns = self.jaxpr.eqns();
+            let eqn = match eqns.read() {
+                Ok(eqns) => eqns.get(self.eqn_index).cloned(),
+                Err(_) => {
+                    self.done = true;
+                    return Some(Err(SourceError::new(
+                        SourceErrorClass::RuntimeError,
+                        "Jaxpr equations lock poisoned",
+                    )));
+                }
+            };
+            let Some(eqn) = eqn else {
+                self.done = true;
+                return None;
+            };
+            self.eqn_index += 1;
+            self.params = Some(jaxprs_in_params(&eqn.params()));
+        }
+    }
+}
+
+/// Lazily yield direct one-level sub-Jaxprs in equation and parameter order.
+pub fn subjaxprs(jaxpr: &Jaxpr) -> SubJaxprsIter {
+    SubJaxprsIter {
+        jaxpr: jaxpr.clone(),
+        eqn_index: 0,
+        params: None,
+        done: false,
+    }
 }
 
 impl fmt::Debug for Jaxpr {
