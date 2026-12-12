@@ -56,11 +56,20 @@ PJRT error transport now has independent bounded acceptance in
 focused Clippy, formatting, and warning-clean real C fixture compilation.
 This does not complete a Python wrapper or a real backend.
 
-Current assignments are the native initialization adapter (`pjrt_plugin_init`),
-the ordered-collection second-probe re-review (`review_ordered_protocol`), and
-central core IR contract research (`core_ir_contract`). Root rechecked the
-live registry on the user's continuation and found these three workers still
-running; their work was retained without restarting it. Nested build-cache
+The final ordered-set second-probe review has no remaining findings, including
+the decisive membership/list-divergence assertion (33 focused util tests).
+PJRT initialization also has bounded acceptance with five real fixture tests
+and the expected compile-fail lifetime diagnostic. The next root checkpoint
+passed 337 tests across 39 result summaries, workspace formatting, and strict
+workspace Clippy. Commit `94f1982` and both remote checkpoint branches were
+verified on private `minhhhduc/jax`; reference/analysis/build/worktree data is
+excluded from Git.
+
+Current assignments are `core_ir_identity`, `pjrt_plugin_attributes`, and
+`linear_debug_info`, each in its own linked worktree and branch; see
+`dispatch.md` and `git-worktrees.md`. The primary checkout uses
+`work/jax-0.12.1-port` for reviewed integration. No branch implementation is
+counted as integrated or complete before review and root checks. Nested build-cache
 ignoring and the corrected plugin-initialization contract are complete as
 bounded preparation. The CI UUID and
 ResultStore fixes and the final MSYS DWORD/signal fix have independent
@@ -70,9 +79,9 @@ Unix runtime verification, and native locale decoding remain active.
 | State | Owner | Actual work |
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. |
-| In progress | `pjrt_plugin_init` | Native initialization ABI adapter and real C fixtures, reusing accepted error transport. |
-| In progress | `review_ordered_protocol` | Re-review the delivered second equality/probe fix and stateful regressions; author reports 33 focused tests. |
-| In progress | `core_ir_contract` | Central IR/tracing contracts and the next concrete implementation slice. |
+| In progress | `core_ir_identity` | Isolated core IR identity worktree and branch. |
+| In progress | `pjrt_plugin_attributes` | Isolated native attributes worktree and branch. |
+| In progress | `linear_debug_info` | Isolated `linear_util` metadata worktree and branch. |
 | Bounded review complete | Axis and loader reviewers | Axis ordering/index diagnostics and loader closed-state/ownership fixes accepted; no full-module or backend completion. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; remaining provider/Unix limits stay active. |
 | Bounded graph verified | Root leader | 119 completion IDs verified; full-scope remaining work stays active. |

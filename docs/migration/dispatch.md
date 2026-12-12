@@ -16,14 +16,17 @@ Current production work:
   is independent of it and `jax.numpy` remains fully required. The earlier
   NumPy-wide alternatives are superseded. Individual unresolved operations
   still need investigation and a user question before choosing their handling.
-- Root rechecked the live registry on the latest user continuation: the three
-  currently listed workers were running and were retained without restart.
-- `pjrt_plugin_init`: implementing the native initialization ABI adapter and
-  real C fixtures using independently accepted PJRT error transport.
-- `review_ordered_protocol`: re-reviewing the delivered second-probe P2 fix
-  and its two new stateful regressions; the author reports 33 focused tests.
-- `core_ir_contract`: researching concrete central IR/tracing contracts from
-  the exact current `Jaxpr`, variable, literal, and abstract-value source.
+- Root explicitly dispatched each current worker into its assigned worktree.
+  Earlier completed assignments are historical, not assumed still running.
+- `core_ir_identity` works in `.worktrees/core-ir` on `work/core-ir`, owning
+  the bounded abstract-value/variable identity slice and focused tests.
+- `pjrt_plugin_attributes` works in `.worktrees/pjrt-native` on
+  `work/pjrt-native`, owning the next native attributes adapter and fixtures.
+- `linear_debug_info` works in `.worktrees/debug-info` on `work/debug-info`,
+  owning upstream-shaped `linear_util` metadata and its focused tests.
+- PJRT initialization and the final ordered-set second-probe regression now
+  have independent bounded acceptance. The central IR contract is complete
+  as a source research handoff; its implementation nodes remain active.
 - The axis/name completion review is accepted and its three-root mutation is
   complete. Root independently verified all 13 new and 106 retained node IDs,
   every edge-state rule, active crossings/parent, and unchanged reference hash.
@@ -49,9 +52,9 @@ Receipt: `.degraph/util-axis-deactivation-20261212.json`.
 | Status | Agent/owner | Scope and where to observe |
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. Observe the [master plan](../superpowers/plans/2026-12-10-full-jax-port.md), [queue](work-queue.md), and [canonical decorator/macro map](decorator-macro-map.md). |
-| In progress | `pjrt_plugin_init` | Native initialization adapter and fixtures; preserved native registry binding remains active. |
-| In progress | `review_ordered_protocol` | Independent re-review of the delivered second-probe fix and source-state regressions. |
-| In progress | `core_ir_contract` | Concrete central IR/tracing dependency contracts and next implementation slice. |
+| In progress | `core_ir_identity` | `work/core-ir`: bounded variable/abstract-value identity implementation. |
+| In progress | `pjrt_plugin_attributes` | `work/pjrt-native`: versioned attributes API and real C fixtures. |
+| In progress | `linear_debug_info` | `work/debug-info`: source-shaped metadata prerequisite for Jaxpr. |
 | Bounded review complete | Axis and loader reviewers | Accepted axis/index diagnostics and loader round 3; broader core/native capabilities stay active. |
 | Bounded review complete | `review_pjrt_error` | Accepted native error transport and 25 focused jaxlib tests/doc checks; no real backend claim. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; cross-target/native locale limits remain active. |
@@ -67,6 +70,16 @@ unchanged upstream checksums. This is evidence for the frozen snapshot, not
 acceptance of open semantic review findings. Receipts:
 `.gitnexus/rust-jax/leader-workspace-error-ordered-summary-20261212.json` and
 `.gitnexus/rust-jax/analyze-rust-guard-error-ordered-20261212.json`.
+
+The subsequent checkpoint passed 337 tests across 39 result summaries,
+workspace formatting, and strict workspace Clippy. Git commit `94f1982`
+records 274 audited project files, and root verified both `main` and
+`work/jax-0.12.1-port` at that exact commit on the private
+[`minhhhduc/jax`](https://github.com/minhhhduc/jax) remote. The primary checkout
+now uses the port integration branch. No `/jax/`, graph/index, build output,
+or linked worktree content is tracked. See [git-worktrees](git-worktrees.md)
+for ownership and integration rules. Evidence:
+`.gitnexus/rust-jax/leader-workspace-plugin-checkpoint-summary-20261212.json`.
 
 ## Earlier checkpoints and connection recovery
 
