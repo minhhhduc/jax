@@ -675,6 +675,7 @@ pub enum SourceErrorClass {
     AttributeError,
     ProviderError,
     AssertionError,
+    StopIteration,
     RuntimeError,
 }
 
