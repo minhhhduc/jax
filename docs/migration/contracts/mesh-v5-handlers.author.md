@@ -8,9 +8,12 @@ function-like macro forwards in src/macros/_src/mesh_utils.rs.
 DeviceMetadataInput is a narrow Rust seam for the source's two independent
 coordinate passes and ordered conversion. The first pass computes the
 lexicographic maximum tuple using arbitrary-precision BigInt values; only
-the winning tuple is destructured into three bounds. The second pass reads
-each coordinate once, caches its reversed-coordinate sort key, and uses stable
-sorting. Missing coordinates use the source (0, 0, 0) default. Provider
+the winning tuple is destructured into three bounds. The second pass first
+materializes a captured device-handle vector, then reads each coordinate once,
+caches its reversed-coordinate sort key, and uses stable sorting. Conversion
+consumes those captured handles rather than resolving sorted indices against a
+live provider, matching Python's `sorted(devices, key=...)` identity and phase
+boundary. Missing coordinates use the source (0, 0, 0) default. Provider
 errors and malformed winning tuples stop before conversion, while malformed
 non-winning tuples remain sortable as in the source.
 
@@ -22,10 +25,11 @@ DeviceGrid's accepted no-arbitrary-callback-under-borrow and raw-view safety
 invariants remain unchanged.
 
 The focused mesh_v5_test.rs suite covers v5e ring, iota, 2x2, and 4x4
-branches; v5p 2x2x2; stable identity-preserving sorting; default and
-malformed coordinates; two-pass provider failures; fallback conversion
-suppression; shape/error order; and direct/root/source-facade macro parity
-with single evaluation. No public dispatch, 7x physical topology,
+branches; v5p 2x2x2; stable equal-key sorting and captured Arc identity under
+key-time and later-length provider mutation; default and malformed
+coordinates; two-pass provider failures; fallback conversion suppression;
+shape/error order; and direct/root/source-facade macro parity with single
+evaluation. No public dispatch, 7x physical topology,
 assignment/splitting, hybrid mesh, native device descriptor, or experimental
 public alias is claimed. The source file has no decorators, so the
 decorator-to-macro map has no applicable entry; R-10 function-like macro parity
