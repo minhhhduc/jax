@@ -1,4 +1,5 @@
 use std::collections::BTreeMap;
+use std::error::Error;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -205,6 +206,112 @@ fn map_and_named_replace_preserve_source_order_and_unknown_boundaries() {
     legacy_fields.insert("unknown".to_owned(), JaxprField::IsHigh(true));
     let error = base.replace_named(&runtime, legacy_fields).unwrap_err();
     assert!(matches!(error, JaxprError::ValueError { .. }));
+}
+
+#[test]
+fn replacement_normalizes_explicit_none_consts() {
+    let runtime = Runtime::default();
+    let base = base_jaxpr(&runtime, true);
+
+    let typed = base
+        .replace(
+            &runtime,
+            JaxprReplacement {
+                consts: Some(None),
+                ..JaxprReplacement::default()
+            },
+        )
+        .unwrap();
+    assert_eq!(typed.num_consts(), 0);
+
+    let mut fields = BTreeMap::new();
+    fields.insert("consts".to_owned(), JaxprField::Consts(None));
+    let named = base.replace_named(&runtime, fields).unwrap();
+    assert_eq!(named.num_consts(), 0);
+}
+
+#[test]
+fn enabled_constructor_checks_return_classified_source_errors() {
+    let runtime = Runtime {
+        checks: true,
+        ..Runtime::default()
+    };
+    let invar = var();
+    let arg_mismatch = Jaxpr::new_normal(
+        &runtime,
+        Vec::new(),
+        vec![invar.clone()],
+        vec![Atom::Var(invar.clone())],
+        Vec::new(),
+        Effects::new(),
+        Some(DebugInfo::new(
+            "test",
+            "test at file.py:1",
+            Some(Vec::new()),
+            ResultPaths::known(["result0"]),
+        )),
+        false,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        arg_mismatch.source_class(),
+        Some(jax::_src::core::SourceErrorClass::AssertionError)
+    );
+    assert!(arg_mismatch.source().is_some());
+
+    let result_mismatch = Jaxpr::new_normal(
+        &runtime,
+        Vec::new(),
+        vec![invar.clone()],
+        vec![Atom::Var(invar)],
+        Vec::new(),
+        Effects::new(),
+        Some(debug(&["input"], 0)),
+        false,
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(
+        result_mismatch.source_class(),
+        Some(jax::_src::core::SourceErrorClass::AssertionError)
+    );
+}
+
+#[test]
+fn named_unknowns_preserve_order_and_python_value_repr() {
+    let runtime = Runtime::default();
+    let base = base_jaxpr(&runtime, false);
+    let error = base
+        .replace_named(
+            &runtime,
+            vec![
+                ("second".to_owned(), JaxprField::Consts(None)),
+                ("first".to_owned(), JaxprField::IsHigh(true)),
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Unknown keyword arguments: {'second': None, 'first': True}"
+    );
+}
+
+#[test]
+fn recognized_field_with_wrong_variant_is_not_reported_unknown() {
+    let runtime = Runtime::default();
+    let base = base_jaxpr(&runtime, false);
+    let error = base
+        .replace_named(
+            &runtime,
+            vec![("invars".to_owned(), JaxprField::IsHigh(true))],
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.source_class(),
+        Some(jax::_src::core::SourceErrorClass::TypeError)
+    );
+    assert!(!error.to_string().contains("Unknown keyword arguments"));
 }
 
 #[test]

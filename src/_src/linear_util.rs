@@ -256,14 +256,26 @@ impl DebugInfo {
     }
 
     pub fn assert_arg_names(&self, expected_count: usize) {
-        assert!(
-            self.arg_names
-                .as_deref()
-                .is_none_or(|names| names.len() == expected_count),
-            "({}, {:?})",
-            expected_count,
-            self
-        );
+        self.try_assert_arg_names(expected_count)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    /// Check the source argument-name invariant without unwinding.  The
+    /// constructor uses this form so a malformed debug payload remains a
+    /// classified source assertion failure.
+    pub fn try_assert_arg_names(&self, expected_count: usize) -> Result<(), SourceError> {
+        if self
+            .arg_names
+            .as_deref()
+            .is_none_or(|names| names.len() == expected_count)
+        {
+            Ok(())
+        } else {
+            Err(SourceError::new(
+                super::core::SourceErrorClass::AssertionError,
+                format!("({}, {:?})", expected_count, self),
+            ))
+        }
     }
 
     pub fn filter_arg_names(&self, keep: &[bool]) -> Option<Vec<String>> {
@@ -290,16 +302,21 @@ impl DebugInfo {
     }
 
     pub fn assert_result_paths(&self, expected_count: usize) {
+        self.try_assert_result_paths(expected_count)
+            .unwrap_or_else(|error| panic!("{error}"));
+    }
+
+    /// Check the source result-path invariant without unwinding.
+    pub fn try_assert_result_paths(&self, expected_count: usize) -> Result<(), SourceError> {
         match &self.result_paths {
-            ResultPaths::Unknown => {}
-            ResultPaths::Known(paths) => assert_eq!(
-                paths.len(),
-                expected_count,
-                "({}, {:?})",
-                expected_count,
-                self
-            ),
-            ResultPaths::Initial(_) | ResultPaths::Callable(_) => panic!("{:?}", self),
+            ResultPaths::Unknown => Ok(()),
+            ResultPaths::Known(paths) if paths.len() == expected_count => Ok(()),
+            ResultPaths::Known(_) | ResultPaths::Initial(_) | ResultPaths::Callable(_) => {
+                Err(SourceError::new(
+                    super::core::SourceErrorClass::AssertionError,
+                    format!("({}, {:?})", expected_count, self),
+                ))
+            }
         }
     }
 

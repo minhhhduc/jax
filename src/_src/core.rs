@@ -742,6 +742,31 @@ impl Error for JaxprError {
     }
 }
 
+impl JaxprError {
+    /// Return the source-facing exception class represented by this error.
+    pub fn source_class(&self) -> Option<SourceErrorClass> {
+        match self {
+            Self::Assertion { .. } => Some(SourceErrorClass::AssertionError),
+            Self::ValueError { .. } => Some(SourceErrorClass::ValueError),
+            Self::Source(error) => Some(error.class),
+            Self::Core(error) => error.source_class(),
+            Self::Deprecation(_) => None,
+        }
+    }
+
+    /// Return a classified source cause when this adapter wraps one.
+    pub fn cause_class(&self) -> Option<SourceErrorClass> {
+        match self {
+            Self::Source(error) => error
+                .cause()
+                .and_then(|cause| cause.downcast_ref::<SourceError>())
+                .map(|cause| cause.class),
+            Self::Core(error) => error.source_class(),
+            _ => None,
+        }
+    }
+}
+
 /// A Jaxpr atom. Literal identity is retained through the shared handle.
 #[derive(Clone, Debug)]
 pub enum Atom {
@@ -999,6 +1024,32 @@ pub enum JaxprField {
     Jaxpr(Option<Jaxpr>),
 }
 
+impl JaxprField {
+    /// The source-facing representation used when this typed value is
+    /// carried by an unknown keyword.  This is the representation boundary
+    /// for dynamic callers; typed replacement fields are never inspected by
+    /// the constructor as values of another field.
+    pub fn source_repr(&self) -> String {
+        match self {
+            Self::Constvars(None)
+            | Self::Invars(None)
+            | Self::Outvars(None)
+            | Self::Eqns(None)
+            | Self::Consts(None)
+            | Self::Jaxpr(None) => "None".to_owned(),
+            Self::Constvars(Some(_))
+            | Self::Invars(Some(_))
+            | Self::Outvars(Some(_))
+            | Self::Eqns(Some(_))
+            | Self::Consts(Some(_)) => "[...]".to_owned(),
+            Self::Effects(value) => format!("{value:?}"),
+            Self::DebugInfo(value) => format!("{value:?}"),
+            Self::IsHigh(value) => if *value { "True" } else { "False" }.to_owned(),
+            Self::Jaxpr(Some(_)) => "<Jaxpr>".to_owned(),
+        }
+    }
+}
+
 #[derive(Default)]
 pub struct JaxprReplacement {
     pub constvars: Option<Option<Vec<Var>>>,
@@ -1044,10 +1095,14 @@ impl Jaxpr {
             debug_info = shift_jaxpr_arg_names(&debug_info, constvars.len() as isize);
         }
         if runtime.enable_checks() {
-            debug_info.assert_arg_names(all_invars.len() - consts.len());
+            debug_info
+                .try_assert_arg_names(all_invars.len() - consts.len())
+                .map_err(JaxprError::Source)?;
         }
         if runtime.enable_checks() {
-            debug_info.assert_result_paths(outvars.len());
+            debug_info
+                .try_assert_result_paths(outvars.len())
+                .map_err(JaxprError::Source)?;
         }
         Ok(Self {
             inner: Arc::new(JaxprInner {
@@ -1294,11 +1349,10 @@ impl Jaxpr {
                 )
             }
         });
-        let Some(consts) = consts else {
-            return Err(JaxprError::Assertion {
-                message: "consts cannot be None".to_owned(),
-            });
-        };
+        // In the normal constructor, an explicit `consts=None` is the source
+        // spelling for an empty list.  Only the legacy `jaxpr=` branch treats
+        // None as "use the current constants".
+        let consts = consts.unwrap_or_default();
         let share_debug_info =
             replacement.debug_info.is_none() && invars == old_invars && outvars == old_outvars;
         let share_effects = replacement.effects.is_none();
@@ -1354,40 +1408,46 @@ impl Jaxpr {
     /// Dynamic keyword-shaped replacement used to preserve source unknown-key
     /// behavior. Normal replacements construct before reporting unknown keys;
     /// the legacy `jaxpr=` branch reports them before construction.
-    pub fn replace_named(
+    pub fn replace_named<I>(
         &self,
         runtime: &dyn JaxprConstructionRuntime,
-        fields: BTreeMap<String, JaxprField>,
-    ) -> Result<Self, JaxprError> {
-        let legacy = fields.contains_key("jaxpr");
+        fields: I,
+    ) -> Result<Self, JaxprError>
+    where
+        I: IntoIterator<Item = (String, JaxprField)>,
+    {
+        let fields: Vec<(String, JaxprField)> = fields.into_iter().collect();
+        let legacy = fields.iter().any(|(name, _)| name == "jaxpr");
         let mut unknown = Vec::new();
         if legacy {
-            let base = match fields.get("jaxpr") {
-                Some(JaxprField::Jaxpr(Some(value))) => value,
-                Some(JaxprField::Jaxpr(None)) => self,
+            let base = match fields.iter().find(|(name, _)| name == "jaxpr") {
+                Some((_, JaxprField::Jaxpr(Some(value)))) => value,
+                Some((_, JaxprField::Jaxpr(None))) => self,
                 Some(_) => {
-                    return Err(JaxprError::Assertion {
-                        message: "jaxpr must be a Jaxpr or None".to_owned(),
-                    });
+                    return Err(JaxprError::Source(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        "jaxpr must be a Jaxpr or None",
+                    )));
                 }
                 None => self,
             };
-            let consts = match fields.get("consts") {
-                Some(JaxprField::Consts(Some(value))) => value.clone(),
-                Some(JaxprField::Consts(None)) | None => base
+            let consts = match fields.iter().find(|(name, _)| name == "consts") {
+                Some((_, JaxprField::Consts(Some(value)))) => value.clone(),
+                Some((_, JaxprField::Consts(None))) | None => base
                     .consts()
                     .read()
                     .expect("Jaxpr consts lock poisoned")
                     .clone(),
                 Some(_) => {
-                    return Err(JaxprError::Assertion {
-                        message: "consts must be a list or None".to_owned(),
-                    });
+                    return Err(JaxprError::Source(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        "consts must be a list or None",
+                    )));
                 }
             };
-            for name in fields.keys() {
+            for (name, value) in &fields {
                 if name != "jaxpr" && name != "consts" {
-                    unknown.push(name.clone());
+                    unknown.push((name.clone(), value.source_repr()));
                 }
             }
             if !unknown.is_empty() {
@@ -1397,6 +1457,7 @@ impl Jaxpr {
         }
 
         let mut replacement = JaxprReplacement::default();
+        let mut malformed = None;
         for (name, field) in fields {
             match (name.as_str(), field) {
                 ("constvars", JaxprField::Constvars(value)) => replacement.constvars = Some(value),
@@ -1409,10 +1470,29 @@ impl Jaxpr {
                 }
                 ("is_high", JaxprField::IsHigh(value)) => replacement.is_high = Some(value),
                 ("consts", JaxprField::Consts(value)) => replacement.consts = Some(value),
-                (name, _) => unknown.push(name.to_owned()),
+                ("constvars", field)
+                | ("invars", field)
+                | ("outvars", field)
+                | ("eqns", field)
+                | ("effects", field)
+                | ("debug_info", field)
+                | ("is_high", field)
+                | ("consts", field) => {
+                    malformed.get_or_insert_with(|| {
+                        JaxprError::Source(SourceError::new(
+                            SourceErrorClass::TypeError,
+                            "invalid value for Jaxpr keyword argument".to_owned(),
+                        ))
+                    });
+                    let _ = field;
+                }
+                (name, field) => unknown.push((name.to_owned(), field.source_repr())),
             }
         }
         let result = self.replace(runtime, replacement)?;
+        if let Some(error) = malformed {
+            return Err(error);
+        }
         if unknown.is_empty() {
             Ok(result)
         } else {
@@ -1421,11 +1501,31 @@ impl Jaxpr {
     }
 }
 
-fn unknown_jaxpr_fields(mut names: Vec<String>) -> JaxprError {
-    names.sort();
+fn unknown_jaxpr_fields(fields: Vec<(String, String)>) -> JaxprError {
+    let kwargs = fields
+        .iter()
+        .map(|(name, value)| format!("{}: {value}", python_string_repr(name)))
+        .collect::<Vec<_>>()
+        .join(", ");
     JaxprError::ValueError {
-        message: format!("Unknown keyword arguments: {:?}", names),
+        message: format!("Unknown keyword arguments: {{{kwargs}}}"),
     }
+}
+
+fn python_string_repr(value: &str) -> String {
+    let mut result = String::from("'");
+    for character in value.chars() {
+        match character {
+            '\\' => result.push_str("\\\\"),
+            '\'' => result.push_str("\\'"),
+            '\n' => result.push_str("\\n"),
+            '\r' => result.push_str("\\r"),
+            '\t' => result.push_str("\\t"),
+            character => result.push(character),
+        }
+    }
+    result.push('\'');
+    result
 }
 
 fn shift_jaxpr_arg_names(debug_info: &DebugInfo, delta: isize) -> DebugInfo {
