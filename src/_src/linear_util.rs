@@ -4,7 +4,9 @@
 //! intentionally still active.  This file owns the small, immutable metadata
 //! value used by those consumers.
 
+use std::any::Any;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use num_bigint::BigInt;
@@ -157,9 +159,42 @@ impl std::error::Error for StoreException {}
 pub struct EmptyStoreValue(Arc<()>);
 
 impl EmptyStoreValue {
+    /// Construct a fresh marker object, analogous to `EmptyStoreValue()` in
+    /// the source. Only the process singleton returned by
+    /// [`empty_store_value`] represents an empty store.
+    pub fn new() -> Self {
+        Self(Arc::new(()))
+    }
+
+    /// Alias making the source distinction between fresh and canonical
+    /// marker instances explicit at Rust call sites.
+    pub fn fresh() -> Self {
+        Self::new()
+    }
+
     /// Test source identity rather than value equality.
     pub fn is_same(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl PartialEq for EmptyStoreValue {
+    fn eq(&self, other: &Self) -> bool {
+        self.is_same(other)
+    }
+}
+
+impl Eq for EmptyStoreValue {}
+
+impl Hash for EmptyStoreValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        Arc::as_ptr(&self.0).hash(state);
+    }
+}
+
+impl Default for EmptyStoreValue {
+    fn default() -> Self {
+        Self::new()
     }
 }
 
@@ -197,10 +232,16 @@ impl<T> Store<T> {
 
     /// Store one value. A second store attempt is rejected without replacing
     /// the original value.
-    pub fn store(&self, value: T) -> Result<(), StoreException> {
+    pub fn store(&self, value: T) -> Result<(), StoreException>
+    where
+        T: Any + 'static,
+    {
         let mut state = self.state.lock().expect("store mutex poisoned");
         if matches!(*state, StoreState::Occupied(_)) {
             return Err(StoreException::occupied());
+        }
+        if is_canonical_empty_value(&value) {
+            return Ok(());
         }
         *state = StoreState::Occupied(Arc::new(value));
         Ok(())
@@ -278,7 +319,7 @@ impl<T> EqualStore<T> {
     /// values whose comparison and truthiness are infallible.
     pub fn store(&self, value: T) -> Result<(), StoreException>
     where
-        T: PartialEq,
+        T: Any + 'static + PartialEq,
     {
         self.store_with(value, |old, new| Ok::<bool, StoreException>(old == new))
     }
@@ -291,6 +332,7 @@ impl<T> EqualStore<T> {
     /// not-equal message. A true result retains the original object.
     pub fn store_with<F, E>(&self, value: T, equal_truthy: F) -> Result<(), StoreException>
     where
+        T: Any + 'static,
         F: FnOnce(&T, &T) -> Result<bool, E>,
         E: std::error::Error + Send + Sync + 'static,
     {
@@ -313,6 +355,25 @@ impl<T> EqualStore<T> {
     pub fn is_occupied(&self) -> bool {
         self.store.is_occupied()
     }
+}
+
+/// Return whether an owned insertion value is the canonical source marker.
+///
+/// The direct marker and the established `Arc<dyn Any + Send + Sync>` object
+/// handle are the supported typed representations. Other wrappers are not
+/// recursively inspected or assigned marker semantics.
+fn is_canonical_empty_value<T: Any + 'static>(value: &T) -> bool {
+    let value = value as &dyn Any;
+    if let Some(marker) = value.downcast_ref::<EmptyStoreValue>() {
+        return marker.is_same(&empty_store_value());
+    }
+    if let Some(handle) = value.downcast_ref::<Arc<dyn Any + Send + Sync>>() {
+        return handle
+            .as_ref()
+            .downcast_ref::<EmptyStoreValue>()
+            .is_some_and(|marker| marker.is_same(&empty_store_value()));
+    }
+    false
 }
 
 impl<T> Default for EqualStore<T> {

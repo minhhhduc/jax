@@ -1,11 +1,12 @@
+use std::any::Any;
 use std::error::Error;
 use std::sync::{Arc, Mutex, Weak};
 
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::deprecations;
 use jax::_src::linear_util::{
-    DebugInfo, DebugInfoReplacement, EqualStore, KeyPathProvider, ResultPaths, Store,
-    StoreException, clean_keystr_arg_names, empty_store_value, initial_result_paths,
+    DebugInfo, DebugInfoReplacement, EmptyStoreValue, EqualStore, KeyPathProvider, ResultPaths,
+    Store, StoreException, clean_keystr_arg_names, empty_store_value, initial_result_paths,
     missing_debug_info,
 };
 use jax::macros::_src::linear_util::{
@@ -236,6 +237,73 @@ fn stores_distinguish_empty_from_valid_none_and_preserve_identity() {
     let empty_string_store = Store::new();
     empty_string_store.store(String::new()).unwrap();
     assert!(empty_string_store.is_occupied());
+}
+
+#[test]
+fn canonical_empty_marker_store_is_still_empty_but_fresh_marker_is_occupied() {
+    let canonical = empty_store_value();
+    let fresh = EmptyStoreValue::fresh();
+    assert!(canonical.is_same(&empty_store_value()));
+    assert!(!canonical.is_same(&fresh));
+
+    let store = Store::<EmptyStoreValue>::new();
+    store.store(canonical.clone()).unwrap();
+    assert!(!store.is_occupied());
+    assert_eq!(store.val().unwrap_err().to_string(), "Store empty");
+
+    store.store(fresh.clone()).unwrap();
+    assert!(store.is_occupied());
+    let stored = store.val().unwrap();
+    assert!(stored.is_same(&fresh));
+    assert_eq!(
+        store.store(canonical).unwrap_err().to_string(),
+        "Store occupied"
+    );
+}
+
+#[test]
+fn equal_store_applies_canonical_marker_identity_rule() {
+    let canonical = empty_store_value();
+    let store = EqualStore::<EmptyStoreValue>::new();
+    store.store(canonical.clone()).unwrap();
+    assert!(!store.is_occupied());
+    assert_eq!(store.val().unwrap_err().to_string(), "Store empty");
+
+    let fresh = EmptyStoreValue::new();
+    store.store(fresh.clone()).unwrap();
+    assert!(store.is_occupied());
+    assert!(store.val().unwrap().is_same(&fresh));
+    assert_eq!(
+        store.store(canonical).unwrap_err().to_string(),
+        "Store occupied with not-equal value"
+    );
+}
+
+#[test]
+fn core_ir_any_handle_detects_only_direct_canonical_marker() {
+    type CoreIrValue = Arc<dyn Any + Send + Sync>;
+
+    let store = Store::<CoreIrValue>::new();
+    let canonical: CoreIrValue = Arc::new(empty_store_value());
+    store.store(canonical).unwrap();
+    assert!(!store.is_occupied());
+
+    let fresh: CoreIrValue = Arc::new(EmptyStoreValue::fresh());
+    store.store(fresh.clone()).unwrap();
+    assert!(store.is_occupied());
+    let stored = store.val().unwrap();
+    let marker = stored
+        .as_ref()
+        .downcast_ref::<EmptyStoreValue>()
+        .expect("fresh marker remains the stored dynamic value");
+    assert!(
+        marker.is_same(
+            fresh
+                .as_ref()
+                .downcast_ref::<EmptyStoreValue>()
+                .expect("fresh handle contains marker")
+        )
+    );
 }
 
 #[test]
