@@ -170,18 +170,24 @@ where
 fn bigint_log_base_1000(value: &BigInt) -> f64 {
     let (_, bytes) = value.to_bytes_be();
     let magnitude = BigUint::from_bytes_be(&bytes);
+    if let Some(value) = bigint_to_f64_checked(value) {
+        return value.ln() / 1000.0_f64.ln();
+    }
+
+    // CPython's integer conversion falls back to a frexp-style calculation
+    // only when the integer cannot be represented as a finite double.  Keep
+    // the mantissa in [0.5, 1) and add the exponent term separately; using a
+    // fused multiply-add here changes the boundary rounding of floor().
     let (mantissa, exponent) = bigint_frexp_parts(&magnitude);
-    let natural_log = (exponent as f64).mul_add(2.0_f64.ln(), mantissa.ln());
-    natural_log / 1000.0_f64.ln()
+    (mantissa.ln() + (exponent as f64) * 2.0_f64.ln()) / 1000.0_f64.ln()
 }
 
 fn bigint_frexp_parts(magnitude: &BigUint) -> (f64, u64) {
     let bits = magnitude.bits();
     if bits <= 53 {
-        let exponent = bits.saturating_sub(1);
         return (
-            biguint_to_u64(magnitude) as f64 / 2.0_f64.powi(exponent as i32),
-            exponent,
+            biguint_to_u64(magnitude) as f64 / 2.0_f64.powi(bits as i32),
+            bits,
         );
     }
 
@@ -196,51 +202,93 @@ fn bigint_frexp_parts(magnitude: &BigUint) -> (f64, u64) {
     }
     let exponent = if top == (BigUint::from(1_u8) << 53) {
         top >>= 1;
-        bits
+        bits + 1
     } else {
-        bits - 1
+        bits
     };
-    (biguint_to_u64(&top) as f64 / 2.0_f64.powi(52), exponent)
+    (biguint_to_u64(&top) as f64 / 2.0_f64.powi(53), exponent)
 }
 
 fn bigint_true_divide(value: &BigInt, exponent: i32) -> Result<f64, PprintBytesError> {
     let denominator = BigInt::from(1000_u32).pow(exponent as u32);
-    let quotient = value / &denominator;
-    let remainder = value % &denominator;
-    let quotient_float =
-        bigint_to_f64_checked(&quotient).ok_or_else(|| PprintBytesError::OverflowError {
+    let (sign, bytes) = value.to_bytes_be();
+    let numerator = BigUint::from_bytes_be(&bytes);
+    let denominator = denominator.magnitude().clone();
+    let result = rational_to_f64(&numerator, &denominator);
+    match (sign, result) {
+        (_, Some(value)) if value.is_finite() => Ok(value),
+        _ => Err(PprintBytesError::OverflowError {
             message: PPRINT_BYTES_INTEGER_DIVISION_OVERFLOW.to_owned(),
-        })?;
-    let remainder_float = biguint_to_u64(remainder.magnitude()) as f64 / 1000.0_f64.powi(exponent);
-    let result = quotient_float + remainder_float;
-    if result.is_finite() {
-        Ok(result)
-    } else {
-        Err(PprintBytesError::OverflowError {
-            message: PPRINT_BYTES_INTEGER_DIVISION_OVERFLOW.to_owned(),
-        })
+        }),
     }
 }
 
 fn bigint_to_f64_checked(value: &BigInt) -> Option<f64> {
     let (sign, bytes) = value.to_bytes_be();
     let magnitude = BigUint::from_bytes_be(&bytes);
-    if magnitude == BigUint::from(0_u8) {
+    let value = rational_to_f64(&magnitude, &BigUint::from(1_u8))?;
+    Some(if sign == Sign::Minus { -value } else { value })
+}
+
+/// Convert a positive exact rational to the nearest IEEE-754 binary64 value.
+///
+/// This is deliberately a single rational rounding step.  Converting the
+/// integer quotient and then adding a separately rounded remainder can lose a
+/// half-ulp at the 53-bit boundary, which differs from Python's true division.
+fn rational_to_f64(numerator: &BigUint, denominator: &BigUint) -> Option<f64> {
+    if numerator == &BigUint::from(0_u8) {
         return Some(0.0);
     }
-    let bits = magnitude.bits();
-    if bits > 1024 {
+
+    let numerator_bits = numerator.bits() as i64;
+    let denominator_bits = denominator.bits() as i64;
+    let mut exponent = numerator_bits - denominator_bits;
+    let threshold = if exponent >= 0 {
+        denominator << (exponent as usize)
+    } else {
+        numerator << ((-exponent) as usize)
+    };
+    let at_threshold = if exponent >= 0 {
+        numerator >= &threshold
+    } else {
+        threshold >= *denominator
+    };
+    if !at_threshold {
+        exponent -= 1;
+    }
+
+    let shift = 52_i64 - exponent;
+    let (quotient, remainder, rounding_denominator) = if shift >= 0 {
+        let shifted = numerator << (shift as usize);
+        let quotient = &shifted / denominator;
+        let remainder = &shifted % denominator;
+        (quotient, remainder, denominator.clone())
+    } else {
+        let shifted_denominator = denominator << ((-shift) as usize);
+        let quotient = numerator / &shifted_denominator;
+        let remainder = numerator % &shifted_denominator;
+        (quotient, remainder, shifted_denominator)
+    };
+
+    let twice_remainder = &remainder << 1usize;
+    let round_up = twice_remainder > rounding_denominator
+        || (twice_remainder == rounding_denominator
+            && (&quotient & BigUint::from(1_u8)) != BigUint::from(0_u8));
+    let mut significand = quotient;
+    if round_up {
+        significand += BigUint::from(1_u8);
+    }
+    if significand == (BigUint::from(1_u8) << 53usize) {
+        significand >>= 1usize;
+        exponent += 1;
+    }
+
+    if !(-1022..=1023).contains(&exponent) {
         return None;
     }
-    if bits == 1024 {
-        let max = (BigUint::from(1_u8) << 1024) - (BigUint::from(1_u8) << 971);
-        if magnitude > max {
-            return None;
-        }
-    }
-    let (mantissa, exponent) = bigint_frexp_parts(&magnitude);
-    let value = mantissa * 2.0_f64.powi(exponent as i32);
-    Some(if sign == Sign::Minus { -value } else { value })
+    let significand = biguint_to_u64(&significand);
+    let bits = ((exponent + 1023) as u64) << 52 | (significand - (1_u64 << 52));
+    Some(f64::from_bits(bits))
 }
 
 fn biguint_to_u64(value: &BigUint) -> u64 {
