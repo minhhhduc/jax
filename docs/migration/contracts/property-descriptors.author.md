@@ -38,6 +38,11 @@ actual typed callable. `PropertyCallable::Property { fget: None }` is valid
 construction and raises a blank `AssertionError` only when unwrapped; it does
 not fail during descriptor creation.
 
+Conditional `cfg` and `cfg_attr` attributes are copied to the generated
+constructor so it is enabled or disabled with the original method. Other
+method attributes remain on the original item only; they are not duplicated
+onto synthetic metadata.
+
 ## Cached classification
 
 `PropertyKind::Cached` and `PropertyCallable::CachedProperty` preserve the
@@ -72,6 +77,9 @@ before explicit invocation, borrowed getter identity and return, generic
 monomorphization identity, same-name source-span distinction, delayed blank
 assertion, Store/EqualStore annotations, cached classification, and the bang
 forward. Store semantics are checked through the unchanged empty-store error.
-`tests/property_descriptor_compile_fixtures.rs` invokes the installed `rustc`
-without a test framework dependency to compile one valid external fixture and
-reject one fixture containing the parser-boundary forms.
+`tests/property_descriptor_compile_fixtures.rs` asks Cargo for the current
+`jax` compiler artifact using its JSON artifact stream, then invokes the
+installed `rustc` without a test framework dependency. It compiles valid,
+conditional-attribute, and custom-target fixtures and checks each rejected
+parser-boundary form for its own macro diagnostic. No stale artifact search or
+external fixture framework is required.
