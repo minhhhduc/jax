@@ -313,7 +313,7 @@ remains a separate adapter.
 Only behavior genuinely indeterminate from source/spec blocks a dependent
 slice; ordinary Rust syntax and a missing prior macro-map entry do not.
 
-## Current bounded integration/review handoff
+## Earlier bounded integration/review handoff
 
 - Version source `jax/jax/version.py` -> `src/version.rs`, exported by
   `src/lib.rs::version`; `tests/version_test.rs` has 8/8 focused tests passing.
@@ -345,10 +345,11 @@ slice; ordinary Rust syntax and a missing prior macro-map entry do not.
   working graphs `jax-v0-12-1-full-reference-20261211` and
   `jax-v0-12-1-full-working-20261211`, source `D:/work/projects/rust-jax`,
   pinned checkout revision `f89b64d60e936e8612f15d8d5dd0c0003d5007fb`.
-  Before the bounded mutation both were revision
+  Before the first bounded mutation both were revision
   `1b023c38462339b73882e2563159e44a09e4212176c07bad04a3925a7fbb9e00` with
-  285,534 nodes and 355,147 edges all active; the working graph now has only
-  the documented 11 nodes and 10 edges deactive. The reference graph and its
+  285,534 nodes and 355,147 edges all active. The latest verified working
+  state has 200 nodes and 174 edges deactive, as recorded at the top of this
+  ledger; the first 11-node/10-edge transaction is historical. The reference graph and its
   SHA-256 `536F5277DCFE59144E390088C2F7BFF69D5C20F7E8CCBC2ACDADC5C758F62C3A`
   are unchanged. The older inventory/failure records remain historical and
   are not treated as completion.
@@ -362,7 +363,7 @@ slice; ordinary Rust syntax and a missing prior macro-map entry do not.
 
 The 2026-12-10 refresh initially exposed a default-store versus nested-store
 mismatch. That incident is resolved for current review: the guarded script
-now writes only `.gitnexus/rust-jax`, and its latest receipt reports 123 files,
+now writes only `.gitnexus/rust-jax`. That historical receipt reported 123 files,
 2,344 nodes, and 4,847 edges with upstream metadata/lbug hashes unchanged.
 The index excludes `/jax/`, has full source retention, and reports no import
 cycles. Whole-index semantic freshness is still not claimed while concurrent

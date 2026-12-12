@@ -73,7 +73,7 @@ resolves to its exact type UID, but its incoming calls remain a lower bound
 because `Effect` has nine implementations; this is not complete dispatch proof.
 Receipt: `.gitnexus/rust-jax/leader-core-util-integrated-gates-verified-20261212.json`.
 
-Current production work:
+Historical production work at that checkpoint:
 
 - Latest user steering is recorded as requirement R-19: unresolved handling,
   explicitly including NumPy imports, is escalated to the user before choosing
