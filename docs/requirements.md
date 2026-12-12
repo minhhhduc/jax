@@ -73,7 +73,7 @@ The following areas must be checked against the baseline. This is not a complete
 Distinguish external NumPy (`import numpy as np`) from JAX's own
 `jax.numpy` (`import jax.numpy as jnp`). The latter is part of the full JAX
 API translation scope, including tracing and transformation behavior. The
-unresolved external NumPy dependency strategy does not remove `jax.numpy`
+investigation of individual external NumPy usages does not remove `jax.numpy`
 from scope or authorize replacing its operations with host NumPy behavior.
 Resolve import provenance rather than classifying operations by alias alone.
 
@@ -99,6 +99,7 @@ The following criteria are proposals to finalize alongside the design:
 | ID | Decision needed | Impact |
 | --- | --- | --- |
 | Q-04 | Which platforms and backends are required, and in what order? | Determines CPU/GPU/TPU support, operating systems, build configuration, and testing. |
+| Q-06 | If a native PJRT callback cannot materialize an error because its error factory is absent or invalid, should the adapter abort with a diagnostic or require factory validity as a native-binding precondition? | The header does not define this malformed-component policy. The user question remains pending; the native client/device branch is not accepted for integration. |
 
 Resolved Q-05 scope: the user confirmed that external NumPy is not to be
 ported and Rust JAX must stand independently of it, while `jax.numpy` must

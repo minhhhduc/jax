@@ -67,9 +67,9 @@ workspace Clippy. Commit `94f1982` and both remote checkpoint branches were
 verified on private `minhhhduc/jax`; reference/analysis/build/worktree data is
 excluded from Git.
 
-Current assignments are the last-use helper (`source_name_stack`), independent
-effects projection review (`review_effects_projection`), and PJRT device
-ownership contract validation (`pjrt_device_owner_contract`); see
+Current assignments are the PJRT device fix (`fix_pjrt_client`), Primitive
+translation contract (`primitive_contract`), and native/core thread-ownership
+audit (`native_value_thread_contract`); see
 `dispatch.md` and `git-worktrees.md`. The primary checkout uses
 `work/jax-0.12.1-port` for reviewed integration. No branch implementation is
 counted as integrated or complete before review and root checks. Nested build-cache
@@ -82,14 +82,27 @@ Unix runtime verification, and native locale decoding remain active.
 | State | Owner | Actual work |
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. |
-| In progress | `source_name_stack` | Translate core.last_used with source equation identity and ordered mapping on `work/core-utils`. |
-| In progress | `review_effects_projection` | Independently review eager comparison projection on `work/effects-order`. |
-| In progress | `pjrt_device_owner_contract` | Validate pinned device ABI and source client keepalive ownership in the next-worker contract. |
+| In progress | `fix_pjrt_client` | Fix device-array validation and ABI/error test gaps on `work/pjrt-native`; Q-06 remains pending. |
+| In progress | `primitive_contract` | Establish source-defined Primitive callback/trace/registration requirements before implementation. |
+| In progress | `native_value_thread_contract` | Audit CoreIrValue Send/Sync requirements against native client/device ownership without guessing unsafe guarantees. |
 | Bounded review complete | Axis and loader reviewers | Axis ordering/index diagnostics and loader closed-state/ownership fixes accepted; no full-module or backend completion. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; remaining provider/Unix limits stay active. |
 | Bounded graph verified | Root leader | 135 completion IDs verified; full-scope remaining work stays active. |
 
 ## Earlier checkpoints
+
+The accepted eager/fallible effects projections, `last_used`, equation
+identity, and dead-variable cleanup are integrated through `e6dcbbf`. The
+combined checkpoint passed **426 tests across 46 result summaries**,
+workspace formatting, and strict workspace Clippy; 98 source paths are hashed
+in `.gitnexus/rust-jax/leader-workspace-effects-last-use-cleanup-summary-20261212.json`.
+The prior index at `70c6677` predates these changes and needs a new guarded
+refresh. The new helper/effects graph nodes remain active pending completion
+audits; no global completion claim follows from the passing workspace.
+
+The device contract is audited through byte 296 and requires shared client
+ownership matching native PyDevice keepalive. Device implementation `c4c768f`
+has open validation/ABI-test findings under repair, in addition to Q-06.
 
 The accepted auxiliary merge, Jaxpr constructor corrections, Store marker fix,
 and Frame slice are integrated through `bd20619`. The combined checkpoint

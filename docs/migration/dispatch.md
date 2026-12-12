@@ -18,13 +18,14 @@ Current production work:
   still need investigation and a user question before choosing their handling.
 - Root explicitly dispatched each current worker into its assigned worktree.
   Earlier completed assignments are historical, not assumed still running.
-- `source_name_stack` translates `core.last_used` and the necessary equation
-  identity support in `.worktrees/core-utils` on `work/core-utils`.
-- `review_effects_projection` independently reviews `6d8e4fa` in
-  `.worktrees/effects-order` on `work/effects-order`.
-- `pjrt_device_owner_contract` validates the device ABI and native client
-  keepalive requirements in `contracts/pjrt-client-devices.md`. The earlier
-  researcher handle was missing; this is a fresh, explicitly assigned audit.
+- `fix_pjrt_client` fixes the independent device review findings on `c4c768f`
+  in `.worktrees/pjrt-native`: pointer validation, actual ABI probe assertions,
+  and malformed-output/error-order regressions. Q-06 remains pending.
+- `primitive_contract` researches the next real Primitive implementation
+  contract, including callback replacement, trace dependencies, and decorator
+  registration semantics; no placeholder Primitive execution is authorized.
+- `native_value_thread_contract` audits the concrete CoreIrValue Send/Sync
+  and native client/device ownership boundary before Array integration.
 - Native client fix `10ae143` passed technical re-review, but the missing
   callback-error-factory policy still awaits the user's answer and is not
   accepted for integration.
@@ -64,9 +65,9 @@ and all branch-only work remain active. Receipt:
 | Status | Agent/owner | Scope and where to observe |
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. Observe the [master plan](../superpowers/plans/2026-12-10-full-jax-port.md), [queue](work-queue.md), and [canonical decorator/macro map](decorator-macro-map.md). |
-| In progress | `source_name_stack` | `work/core-utils`: last-use mapping and exact equation identity. |
-| In progress | `review_effects_projection` | `work/effects-order`: independent source-order comparison review. |
-| In progress | `pjrt_device_owner_contract` | Primary contract: pinned device ABI and client keepalive audit. |
+| In progress | `fix_pjrt_client` | `work/pjrt-native`: fix device validation and conformance-test findings. |
+| In progress | `primitive_contract` | Primary contract: Primitive callbacks, traces, and decorator integration. |
+| In progress | `native_value_thread_contract` | Primary contract: native/core value ownership and thread guarantees. |
 | Bounded review complete | Axis and loader reviewers | Accepted axis/index diagnostics and loader round 3; broader core/native capabilities stay active. |
 | Bounded review complete | `review_pjrt_error` | Accepted native error transport and 25 focused jaxlib tests/doc checks; no real backend claim. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; cross-target/native locale limits remain active. |
@@ -91,6 +92,13 @@ Receipt: `.gitnexus/rust-jax/leader-workspace-constructors-marker-frame-summary-
 The primary Rust index is stale after these source changes; a new guarded
 refresh is required before completion-state updates. The client policy remains
 pending. These bounded checks do not establish whole-project completion.
+
+The next accepted effects projections, last-use mapping, and dead-variable
+cleanup are integrated through `e6dcbbf`. The current workspace passed
+**426 tests across 46 result summaries**, formatting, and strict Clippy.
+Receipt: `.gitnexus/rust-jax/leader-workspace-effects-last-use-cleanup-summary-20261212.json`.
+The preceding guarded index at `70c6677` verified all 82 Rust files then
+present; it is stale after this latest integration and needs refreshing.
 
 The current pre-review snapshot passed 329 tests across 38 result summaries,
 workspace formatting, and strict workspace Clippy for libraries/tests/binaries.
