@@ -1,0 +1,35 @@
+# PJRT client create implementation report
+
+This report accompanies `pjrt-client-create.md` and records the bounded Rust
+implementation on the pinned PJRT C ABI.
+
+## Fixed source policies
+
+- `PJRT_Client_Create` converts and returns a native error before inspecting
+  `args.client`, matching `WrapClientAroundCApi`. A non-null output alongside
+  that error is deliberately not adopted or destroyed.
+- `PJRT_Client_Destroy` is called once. A non-null native error is converted to
+  an owned diagnostic and then terminates the process, matching
+  `MakeClientDeleter`/`LogFatalIfPjrtError`; no retry policy is exposed.
+- Successful clients retain callback state and an `Rc`-backed loader lease.
+  Temporary API views remain non-owning weak views for compatibility; loader
+  close refuses active client leases, and loader drop cannot unmap a DSO held
+  by a forgotten client.
+
+## Implemented surface
+
+`jaxlib/pjrt_client.rs` binds the verified 64-bit slots 120 and 128 through
+byte 136, uses exact 88/24-byte argument records, encodes all five named-value
+tags with stable owned backing, and provides a thread-safe key-value provider.
+Get/try-get/put callbacks validate known prefixes, catch panics, preserve raw
+codes and message bytes, and return values through a header-based allocator
+whose deleter is invoked by native code exactly once per successful value.
+
+The C fixture covers ABI probes, all option kinds, empty values, callback
+success/error paths, non-null error output ignored on create failure, null
+success output, short-table validation, callback-state retention through
+destroy, and fatal destroy errors in a child process. The test also verifies
+active-lease close refusal and forgotten-client process cleanup.
+
+No backend, platform, registry, Python, NumPy, Cargo dependency, graph, or
+index behavior was added.

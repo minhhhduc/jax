@@ -6,6 +6,7 @@
 //! or expose a fake/default backend.
 
 pub mod pjrt_c_api;
+pub mod pjrt_client;
 pub mod pjrt_error;
 pub mod pjrt_loader;
 pub mod pjrt_plugin;

@@ -1,0 +1,374 @@
+#![cfg(windows)]
+
+use std::ffi::c_void;
+use std::mem::transmute_copy;
+use std::os::windows::ffi::OsStrExt;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use jaxlib::pjrt_client::{
+    PJRT_CLIENT_API_END, PJRT_CLIENT_CREATE_ARGS_SIZE, PJRT_CLIENT_DESTROY_ARGS_SIZE, PjrtClient,
+    PjrtClientApiError, PjrtKeyValueError, PjrtKeyValueStore,
+};
+use jaxlib::pjrt_loader::{PjrtApiLoader, PjrtLoaderError};
+use jaxlib::pjrt_plugin::{PjrtNamedValueInput, PjrtNamedValueValue};
+
+#[cfg(windows)]
+type Hmodule = *mut c_void;
+
+#[cfg(windows)]
+unsafe extern "system" {
+    fn LoadLibraryW(name: *const u16) -> Hmodule;
+    fn GetProcAddress(module: Hmodule, name: *const u8) -> *mut c_void;
+    fn FreeLibrary(module: Hmodule) -> i32;
+}
+
+struct Fixture {
+    root: PathBuf,
+    output: PathBuf,
+    module: Hmodule,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        let compiler = std::env::var_os("CC").expect("CC must name the MinGW fixture compiler");
+        let compiler = PathBuf::from(compiler);
+        let probe = Command::new(&compiler)
+            .arg("-dumpmachine")
+            .output()
+            .expect("probe fixture compiler");
+        assert!(probe.status.success());
+        assert_eq!(
+            String::from_utf8_lossy(&probe.stdout).trim(),
+            "x86_64-w64-mingw32"
+        );
+        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join("target")
+            .join(format!(
+                "pjrt-client-{}-{}",
+                std::process::id(),
+                SystemTime::now()
+                    .duration_since(UNIX_EPOCH)
+                    .unwrap()
+                    .as_nanos()
+            ));
+        std::fs::create_dir_all(&root).unwrap();
+        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("native/tests/pjrt_client.c");
+        let output = root.join("pjrt_client.dll");
+        let result = Command::new(&compiler)
+            .args(["-shared", "-O0"])
+            .arg(source)
+            .arg("-o")
+            .arg(&output)
+            .output()
+            .unwrap();
+        assert!(
+            result.status.success(),
+            "{}",
+            String::from_utf8_lossy(&result.stderr)
+        );
+        let wide: Vec<u16> = output
+            .as_os_str()
+            .encode_wide()
+            .chain(std::iter::once(0))
+            .collect();
+        // SAFETY: The fixture is compiled from the pinned header and the path
+        // is NUL-terminated for this exact Windows loader call.
+        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
+        assert!(!module.is_null(), "LoadLibraryW failed");
+        Self {
+            root,
+            output,
+            module,
+        }
+    }
+
+    unsafe fn function<T: Copy>(&self, name: &[u8]) -> T {
+        // SAFETY: The fixture exports each requested symbol with the declared
+        // ABI; callers request only symbols defined in pjrt_client.c.
+        let pointer = unsafe { GetProcAddress(self.module, name.as_ptr()) };
+        assert!(!pointer.is_null(), "fixture symbol missing: {name:?}");
+        // SAFETY: The caller's T is the exact exported C function pointer ABI.
+        unsafe { transmute_copy(&pointer) }
+    }
+
+    unsafe fn reset(&self) {
+        type Reset = unsafe extern "C" fn();
+        let reset: Reset = unsafe { self.function(b"pjrt_client_fixture_reset\0") };
+        // SAFETY: Exact fixture function pointer and loaded module.
+        unsafe { reset() };
+    }
+
+    unsafe fn set_mode(&self, mode: i32) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set = unsafe { self.function(b"pjrt_client_fixture_set_mode\0") };
+        unsafe { set(mode) };
+    }
+
+    unsafe fn count(&self, symbol: &[u8]) -> i32 {
+        type Count = unsafe extern "C" fn() -> i32;
+        let count: Count = unsafe { self.function(symbol) };
+        unsafe { count() }
+    }
+}
+
+impl Drop for Fixture {
+    fn drop(&mut self) {
+        // SAFETY: This is the module handle returned by LoadLibraryW.
+        let released = unsafe { FreeLibrary(self.module) };
+        assert_ne!(released, 0);
+        let _ = std::fs::remove_file(&self.output);
+        let _ = std::fs::remove_dir(&self.root);
+    }
+}
+
+#[derive(Default)]
+struct Store;
+
+impl PjrtKeyValueStore for Store {
+    fn get(&self, key: &[u8], timeout_in_ms: i32) -> Result<Vec<u8>, PjrtKeyValueError> {
+        if key == b"error" {
+            return Err(PjrtKeyValueError::new(7, b"provider failure\0".to_vec()));
+        }
+        assert_eq!(key, b"k\0y");
+        assert_eq!(timeout_in_ms, 17);
+        Ok(Vec::new())
+    }
+
+    fn try_get(&self, key: &[u8]) -> Result<Vec<u8>, PjrtKeyValueError> {
+        assert_eq!(key, b"k\0y");
+        Ok(b"try".to_vec())
+    }
+
+    fn put(&self, key: &[u8], value: &[u8]) -> Result<(), PjrtKeyValueError> {
+        assert_eq!(key, b"k\0y");
+        assert_eq!(value, b"v\0x");
+        Ok(())
+    }
+}
+
+fn options() -> Vec<PjrtNamedValueInput> {
+    vec![
+        PjrtNamedValueInput::new(
+            b"string\0".to_vec(),
+            PjrtNamedValueValue::String(b"v\0".to_vec()),
+        ),
+        PjrtNamedValueInput::new(b"int", PjrtNamedValueValue::Int64(-7)),
+        PjrtNamedValueInput::new(b"list", PjrtNamedValueValue::Int64List(vec![-1, 2])),
+        PjrtNamedValueInput::new(b"float", PjrtNamedValueValue::Float(1.5)),
+        PjrtNamedValueInput::new(b"bool", PjrtNamedValueValue::Bool(true)),
+    ]
+}
+
+#[test]
+fn probes_match_pinned_abi_and_success_destroy() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    assert_eq!(PJRT_CLIENT_CREATE_ARGS_SIZE, 88);
+    assert_eq!(PJRT_CLIENT_DESTROY_ARGS_SIZE, 24);
+    assert_eq!(PJRT_CLIENT_API_END, 136);
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &options(), None) }.unwrap();
+    drop(api);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_options_seen\0") },
+        1
+    );
+    assert!(matches!(
+        loader.close(),
+        Err(PjrtLoaderError::ActiveLeases { .. })
+    ));
+    client.destroy();
+    loader.close().unwrap();
+    drop(loader);
+}
+
+#[test]
+fn provider_callbacks_copy_empty_values_and_deleters_once() {
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(4);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let provider: Arc<dyn PjrtKeyValueStore> = Arc::new(Store);
+    let client = unsafe { PjrtClient::create(&api, &options(), Some(provider)) }.unwrap();
+    drop(api);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_callback_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_get_deleter_seen\0") },
+        1
+    );
+    client.destroy();
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_client_destroy_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_get_deleter_seen\0") },
+        2
+    );
+    loader.close().unwrap();
+}
+
+#[test]
+fn provider_error_uses_native_callback_error_factory() {
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(5);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let provider: Arc<dyn PjrtKeyValueStore> = Arc::new(Store);
+    let client = unsafe { PjrtClient::create(&api, &[], Some(provider)) }.unwrap();
+    drop(api);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_callback_error_calls\0") },
+        1
+    );
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn create_error_ignores_nonnull_output_and_destroys_only_error() {
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(8);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let error = unsafe { PjrtClient::create(&api, &[], None) }.unwrap_err();
+    assert!(error.to_string().contains("create failed with output"));
+    drop(api);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_client_destroy_calls\0") },
+        0
+    );
+    loader.close().unwrap();
+}
+
+#[test]
+fn destroy_error_is_fatal_in_a_child_process() {
+    if std::env::var_os("PJRT_CLIENT_DESTROY_FATAL_CHILD").is_some() {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(6);
+        }
+        let loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        drop(api);
+        client.destroy();
+        unreachable!("fatal destroy must abort the child");
+    }
+    let fixture = Fixture::new();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .env("PJRT_CLIENT_DESTROY_FATAL_CHILD", "1")
+        .env("PJRT_CLIENT_FIXTURE", &fixture.output)
+        .arg("--exact")
+        .arg("destroy_error_is_fatal_in_a_child_process")
+        .status()
+        .unwrap();
+    assert!(!child.success());
+}
+
+#[test]
+fn success_with_null_output_is_rejected() {
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(9);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let error = unsafe { PjrtClient::create(&api, &[], None) }.unwrap_err();
+    assert!(error.to_string().contains("null client"));
+    drop(api);
+    loader.close().unwrap();
+}
+
+#[test]
+fn short_table_and_null_slots_fail_closed() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let error = unsafe {
+        // The fixture's full table is shortened only after load; this test
+        // validates the actual bound metadata on a fresh loader below.
+        jaxlib::pjrt_client::client_api(&api)
+    };
+    assert!(error.is_ok());
+    drop(api);
+    loader.close().unwrap();
+
+    unsafe {
+        fixture.reset();
+        let set: unsafe extern "C" fn(usize) =
+            fixture.function(b"pjrt_client_fixture_set_table_size\0");
+        set(PJRT_CLIENT_API_END - 1);
+    }
+    let mut short = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = short.api().unwrap();
+    assert!(matches!(
+        unsafe { jaxlib::pjrt_client::client_api(&api) },
+        Err(PjrtClientApiError::SlotNotCovered { .. })
+    ));
+    drop(api);
+    short.close().unwrap();
+
+    unsafe {
+        fixture.reset();
+        let set: unsafe extern "C" fn(i32) =
+            fixture.function(b"pjrt_client_fixture_set_null_create\0");
+        set(1);
+    }
+    let mut null_slot = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = null_slot.api().unwrap();
+    assert!(matches!(
+        unsafe { jaxlib::pjrt_client::client_api(&api) },
+        Err(PjrtClientApiError::NullFunctionPointer { .. })
+    ));
+    drop(api);
+    null_slot.close().unwrap();
+}
+
+#[test]
+fn forgotten_client_keeps_loader_state_alive_until_process_exit() {
+    if std::env::var_os("PJRT_CLIENT_FORGET_CHILD").is_some() {
+        let fixture_path = std::env::var_os("PJRT_CLIENT_FIXTURE").unwrap();
+        let mut loader = unsafe { PjrtApiLoader::load(fixture_path) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        drop(api);
+        assert!(matches!(
+            loader.close(),
+            Err(PjrtLoaderError::ActiveLeases { .. })
+        ));
+        std::mem::forget(client);
+        drop(loader);
+        return;
+    }
+    let fixture = Fixture::new();
+    let child = Command::new(std::env::current_exe().unwrap())
+        .env("PJRT_CLIENT_FORGET_CHILD", "1")
+        .env("PJRT_CLIENT_FIXTURE", &fixture.output)
+        .arg("--exact")
+        .arg("forgotten_client_keeps_loader_state_alive_until_process_exit")
+        .status()
+        .unwrap();
+    assert!(child.success());
+}
