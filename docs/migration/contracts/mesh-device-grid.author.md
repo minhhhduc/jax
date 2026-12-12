@@ -1,0 +1,36 @@
+# DeviceGrid and initial ring-handler implementation
+
+Status: implemented in the first R-21 host-grid batch, 2026-12-13.
+
+This slice maps the pinned `jax/_src/mesh_utils.py` helpers
+`_tpu_v2_v3_create_device_mesh` and `_v4i_v8i_create_device_mesh`, together
+with `_TRAY_RING_ORDER` and `_TRAY_2x2_RING_ORDER`, to
+`src/_src/mesh_utils.rs`. The existing `_get_prime_factors` helper is retained
+unchanged.
+
+`DeviceGrid<D>` is a thin typed wrapper over ndarray views. Its backing values
+are held in `Rc<RefCell<Vec<D>>>`, which keeps reshape and transpose views
+observably aliased even though ndarray `ArcArray` is copy-on-write. The wrapper
+stores only offset, shape, and strides; ndarray validates view construction,
+reshape, and advanced selection. `gather_axis` uses ndarray `select` and always
+creates independent storage, while cloning each identity-bearing `D` handle.
+`set` and `get` are host metadata accessors used to verify the alias contract.
+
+`MeshShapeInput` and `DeviceInput` are narrow Rust provider seams. Shape
+dimensions remain `BigInt` through product validation and are narrowed only at
+the finite ndarray allocation/view boundary. Handler branch order is source
+order: probe device length, select the v2/v3 or v4i/v8i branch, convert with
+`as_device_grid`, then gather/reshape in the same order as the pinned source.
+Provider errors return the original `SourceError` class/message and stop later
+operations. A v4i/v8i non-four-device input returns `None` for caller fallback.
+
+Rust-specific differences are limited to typed shape/device inputs and
+`Result`-returning operations; Python `**unused_kwargs` has no Rust equivalent
+in this internal helper API. No public mesh dispatch, native device metadata,
+traced array, or numerical backend behavior is claimed by this batch.
+
+Focused evidence is in `tests/mesh_device_grid_test.rs` and
+`tests/mesh_ring_test.rs`: ring values and shapes, all handler branches,
+provider call order, arbitrary-precision dimensions, macro single evaluation,
+shared reshape/transpose writes, gather copy isolation, and device handle
+identity.

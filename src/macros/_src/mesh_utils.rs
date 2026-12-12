@@ -5,4 +5,15 @@ macro_rules! _get_prime_factors {
     ($x:expr $(,)?) => {{ $crate::_src::mesh_utils::_get_prime_factors($x) }};
 }
 
+#[macro_export]
+macro_rules! _tpu_v2_v3_create_device_mesh {
+    ($shape:expr, $devices:expr $(,)?) => {{ $crate::_src::mesh_utils::_tpu_v2_v3_create_device_mesh(&$shape, &$devices) }};
+}
+
+#[macro_export]
+macro_rules! _v4i_v8i_create_device_mesh {
+    ($shape:expr, $devices:expr $(,)?) => {{ $crate::_src::mesh_utils::_v4i_v8i_create_device_mesh(&$shape, &$devices) }};
+}
+
 pub use crate::_get_prime_factors;
+pub use crate::{_tpu_v2_v3_create_device_mesh, _v4i_v8i_create_device_mesh};
