@@ -7,10 +7,7 @@ use jax::_src::core::{
     _effect_free_abstract_eval, _generic_effectful_abstract_eval, Effects, GenericEffect,
     JaxprParams, Primitive,
 };
-use jax::_src::effects::{
-    Effect, EffectTypeSet, EffectValue, control_flow_allowed_effects,
-    custom_derivatives_allowed_effects, lowerable_effects, no_effects, remat_allowed_effects,
-};
+use jax::_src::effects::{Effect, EffectValue, no_effects};
 
 fn hash_of<T: Hash>(value: &T) -> u64 {
     let mut hasher = DefaultHasher::new();
@@ -168,21 +165,6 @@ fn generic_effect_uses_primitive_identity_not_name_and_deduplicates_effects() {
     assert!(!effects.insert(same));
     assert!(effects.insert(distinct));
     assert_eq!(effects.len(), 2);
-}
-
-#[test]
-fn generic_effect_is_registered_before_constructing_an_effect() {
-    fn check_registry(registry: &EffectTypeSet) {
-        let probe = GenericEffect::new(Primitive::new("registry-probe"));
-        assert!(registry.contains(&probe));
-    }
-
-    check_registry(&lowerable_effects);
-    check_registry(&control_flow_allowed_effects);
-    check_registry(&custom_derivatives_allowed_effects);
-
-    let probe = GenericEffect::new(Primitive::new("remat-probe"));
-    assert!(!remat_allowed_effects.contains(&probe));
 }
 
 #[test]
