@@ -415,18 +415,62 @@ const _: () = assert!(PJRT_CLIENT_DEVICES_API_END == 296);
 /// A callback-provider failure copied into the native callback error factory.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PjrtKeyValueError {
-    pub code: i32,
-    pub message: Vec<u8>,
+    code: i32,
+    message: Vec<u8>,
 }
 
 impl PjrtKeyValueError {
-    pub fn new(code: i32, message: impl Into<Vec<u8>>) -> Self {
-        Self {
-            code,
-            message: message.into(),
+    /// Construct a provider failure. PJRT code zero denotes success and is
+    /// rejected because returning it as an error pointer would be normalized
+    /// to a null success by the pinned C++ `StatusToPjRtError` helper.
+    pub fn new(
+        code: i32,
+        message: impl Into<Vec<u8>>,
+    ) -> Result<Self, PjrtKeyValueErrorConstructionError> {
+        let message = message.into();
+        if code == 0 {
+            return Err(PjrtKeyValueErrorConstructionError::SuccessCode { message });
+        }
+        Ok(Self { code, message })
+    }
+
+    pub fn code(&self) -> i32 {
+        self.code
+    }
+
+    pub fn message(&self) -> &[u8] {
+        &self.message
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PjrtKeyValueErrorConstructionError {
+    SuccessCode { message: Vec<u8> },
+}
+
+impl fmt::Display for PjrtKeyValueErrorConstructionError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SuccessCode { .. } => {
+                f.write_str("PJRT key-value provider error code 0 is success")
+            }
         }
     }
 }
+
+impl PjrtKeyValueErrorConstructionError {
+    pub fn code(&self) -> i32 {
+        0
+    }
+
+    pub fn message(&self) -> &[u8] {
+        match self {
+            Self::SuccessCode { message } => message,
+        }
+    }
+}
+
+impl std::error::Error for PjrtKeyValueErrorConstructionError {}
 
 /// Thread-safe key-value provider retained through native client destruction.
 pub trait PjrtKeyValueStore: Send + Sync {
@@ -1573,8 +1617,8 @@ unsafe fn kv_get_callback_inner(args: *mut PJRT_KeyValueGetCallback_Args) -> *mu
         }
         Ok(Err(error)) => callback_error(
             unsafe { (*args).callback_error },
-            error.code,
-            &error.message,
+            error.code(),
+            error.message(),
         ),
         Err(_) => callback_error(
             unsafe { (*args).callback_error },
@@ -1632,8 +1676,8 @@ unsafe fn kv_try_get_callback_inner(
         }
         Ok(Err(error)) => callback_error(
             unsafe { (*args).callback_error },
-            error.code,
-            &error.message,
+            error.code(),
+            error.message(),
         ),
         Err(_) => callback_error(
             unsafe { (*args).callback_error },
@@ -1682,8 +1726,8 @@ unsafe fn kv_put_callback_inner(args: *mut PJRT_KeyValuePutCallback_Args) -> *mu
         Ok(Ok(())) => ptr::null_mut(),
         Ok(Err(error)) => callback_error(
             unsafe { (*args).callback_error },
-            error.code,
-            &error.message,
+            error.code(),
+            error.message(),
         ),
         Err(_) => callback_error(
             unsafe { (*args).callback_error },

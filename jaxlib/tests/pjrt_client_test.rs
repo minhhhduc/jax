@@ -143,7 +143,7 @@ struct Store;
 impl PjrtKeyValueStore for Store {
     fn get(&self, key: &[u8], timeout_in_ms: i32) -> Result<Vec<u8>, PjrtKeyValueError> {
         if key == b"error" {
-            return Err(PjrtKeyValueError::new(7, b"provider failure\0".to_vec()));
+            return Err(PjrtKeyValueError::new(7, b"provider failure\0".to_vec()).unwrap());
         }
         assert_eq!(key, b"k\0y");
         assert_eq!(timeout_in_ms, 17);
@@ -152,7 +152,7 @@ impl PjrtKeyValueStore for Store {
 
     fn try_get(&self, key: &[u8]) -> Result<Vec<u8>, PjrtKeyValueError> {
         if key == b"error" {
-            return Err(PjrtKeyValueError::new(7, b"try-get failure\0".to_vec()));
+            return Err(PjrtKeyValueError::new(7, b"try-get failure\0".to_vec()).unwrap());
         }
         assert_eq!(key, b"k\0y");
         Ok(b"try".to_vec())
@@ -160,12 +160,26 @@ impl PjrtKeyValueStore for Store {
 
     fn put(&self, key: &[u8], value: &[u8]) -> Result<(), PjrtKeyValueError> {
         if key == b"error" {
-            return Err(PjrtKeyValueError::new(7, b"put failure\0".to_vec()));
+            return Err(PjrtKeyValueError::new(7, b"put failure\0".to_vec()).unwrap());
         }
         assert_eq!(key, b"k\0y");
         assert_eq!(value, b"v\0x");
         Ok(())
     }
+}
+
+#[test]
+fn provider_error_rejects_success_code_without_normalization() {
+    let error = PjrtKeyValueError::new(0, b"not an error".to_vec()).unwrap_err();
+    assert!(matches!(
+        &error,
+        PjrtKeyValueErrorConstructionError::SuccessCode { .. }
+    ));
+    assert_eq!(error.code(), 0);
+    assert_eq!(error.message(), b"not an error");
+    let error = PjrtKeyValueError::new(7, b"provider".to_vec()).unwrap();
+    assert_eq!(error.code(), 7);
+    assert_eq!(error.message(), b"provider");
 }
 
 fn options() -> Vec<PjrtNamedValueInput> {
