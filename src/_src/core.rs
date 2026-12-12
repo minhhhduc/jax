@@ -4,7 +4,7 @@
 //! canonicalization and memory-space conversion.  Tracers, arrays, sharding,
 //! and abstract values are provider frontiers, not eager Rust fallbacks.
 
-use std::any::Any;
+use std::any::{Any, TypeId};
 use std::collections::BTreeMap;
 use std::collections::HashSet;
 use std::error::Error;
@@ -18,7 +18,7 @@ use num_bigint::BigInt;
 use super::deprecations::python_repr;
 pub use super::effects::Effects;
 use super::effects::{
-    DimensionOwnerError, DimensionOwnerErrorClass, OwnedDimensionValue, ShapeDim,
+    DimensionOwnerError, DimensionOwnerErrorClass, Effect, OwnedDimensionValue, ShapeDim,
 };
 use super::linear_util::{DebugInfo, DebugInfoReplacement};
 
@@ -1077,6 +1077,104 @@ impl Primitive {
 
     pub fn same_identity(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+/// The source `GenericEffect` value attached by generic effectful abstract
+/// evaluation.  The primitive handle is intentionally private: effect
+/// identity is the shared [`Primitive`] allocation, not mutable metadata.
+#[derive(Clone)]
+pub struct GenericEffect {
+    prim: Primitive,
+}
+
+impl GenericEffect {
+    pub fn new(prim: Primitive) -> Self {
+        Self { prim }
+    }
+
+    /// Borrow the primitive identity carried by this effect.
+    pub fn primitive(&self) -> &Primitive {
+        &self.prim
+    }
+}
+
+impl PartialEq for GenericEffect {
+    fn eq(&self, other: &Self) -> bool {
+        self.prim.same_identity(&other.prim)
+    }
+}
+
+impl Eq for GenericEffect {}
+
+impl Hash for GenericEffect {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.prim.hash(state);
+    }
+}
+
+impl fmt::Debug for GenericEffect {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("GenericEffect")
+            .field("prim", &self.prim)
+            .finish()
+    }
+}
+
+impl fmt::Display for GenericEffect {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "GenericEffect(prim={})", self.prim.repr())
+    }
+}
+
+impl Effect for GenericEffect {
+    fn value_eq(&self, other: &dyn Effect) -> bool {
+        (other as &dyn Any)
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self == other)
+    }
+
+    fn value_hash(&self) -> Option<u64> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        self.hash(&mut hasher);
+        Some(hasher.finish())
+    }
+
+    fn is_instance_of(&self, effect_type: TypeId) -> bool {
+        TypeId::of::<Self>() == effect_type
+    }
+}
+
+/// Wrap an abstract-evaluation rule without invoking it during construction.
+/// The payload type is generic because the source helper accepts arbitrary
+/// positional arguments; `&[AbstractValueRef]` is one adapter used by core.
+pub fn _effect_free_abstract_eval<Args: ?Sized, F, Output, Error>(
+    mut rule: F,
+) -> impl FnMut(&Args, &JaxprParams) -> Result<(Output, &'static Effects), Error>
+where
+    F: FnMut(&Args, &JaxprParams) -> Result<Output, Error>,
+{
+    move |args, params| {
+        let output = rule(args, params)?;
+        Ok((output, &super::effects::no_effects))
+    }
+}
+
+/// Wrap an abstract-evaluation rule and attach one identity-bearing generic
+/// effect after the rule succeeds.
+pub fn _generic_effectful_abstract_eval<Args: ?Sized, F, Output, Error>(
+    mut rule: F,
+    prim: Primitive,
+) -> impl FnMut(&Args, &JaxprParams) -> Result<(Output, Effects), Error>
+where
+    F: FnMut(&Args, &JaxprParams) -> Result<Output, Error>,
+{
+    move |args, params| {
+        let output = rule(args, params)?;
+        let mut effects = Effects::new();
+        effects.insert(GenericEffect::new(prim.clone()));
+        Ok((output, effects))
     }
 }
 

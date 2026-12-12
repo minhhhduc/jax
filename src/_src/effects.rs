@@ -16,7 +16,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use num_bigint::BigInt;
 
-use super::core::{SourceError, SourceErrorClass};
+use super::core::{GenericEffect, SourceError, SourceErrorClass};
 use super::custom_api_util::ClassIdentity;
 
 /// A marker for a side effect.
@@ -1325,6 +1325,8 @@ impl IntoIterator for Effects {
 
 const ERROR_EFFECT_TYPE: TypeId = TypeId::of::<ErrorEffect>();
 static ERROR_EFFECT_TYPES: &[TypeId] = &[ERROR_EFFECT_TYPE];
+const GENERIC_EFFECT_TYPE: TypeId = TypeId::of::<GenericEffect>();
+static ERROR_AND_GENERIC_EFFECT_TYPES: &[TypeId] = &[ERROR_EFFECT_TYPE, GENERIC_EFFECT_TYPE];
 
 /// Empty effect collection, corresponding to Python's `frozenset()`.
 #[allow(non_upper_case_globals)]
@@ -1340,17 +1342,18 @@ pub static shardable_ordered_effects: EffectTypeSet = EffectTypeSet::new();
 
 /// Effects with a lowering rule.
 #[allow(non_upper_case_globals)]
-pub static lowerable_effects: EffectTypeSet = EffectTypeSet::with_initial(ERROR_EFFECT_TYPES);
+pub static lowerable_effects: EffectTypeSet =
+    EffectTypeSet::with_initial(ERROR_AND_GENERIC_EFFECT_TYPES);
 
 /// Effects allowed through control-flow transformations.
 #[allow(non_upper_case_globals)]
 pub static control_flow_allowed_effects: EffectTypeSet =
-    EffectTypeSet::with_initial(ERROR_EFFECT_TYPES);
+    EffectTypeSet::with_initial(ERROR_AND_GENERIC_EFFECT_TYPES);
 
 /// Effects allowed through custom derivative transformations.
 #[allow(non_upper_case_globals)]
 pub static custom_derivatives_allowed_effects: EffectTypeSet =
-    EffectTypeSet::with_initial(ERROR_EFFECT_TYPES);
+    EffectTypeSet::with_initial(ERROR_AND_GENERIC_EFFECT_TYPES);
 
 /// Effects retained by partial evaluation.
 #[allow(non_upper_case_globals)]

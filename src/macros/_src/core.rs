@@ -84,8 +84,19 @@ macro_rules! subjaxprs {
     ($jaxpr:expr $(,)?) => {{ $crate::_src::core::subjaxprs($jaxpr) }};
 }
 
+#[macro_export]
+macro_rules! _effect_free_abstract_eval {
+    ($rule:expr $(,)?) => {{ $crate::_src::core::_effect_free_abstract_eval($rule) }};
+}
+
+#[macro_export]
+macro_rules! _generic_effectful_abstract_eval {
+    ($rule:expr, $primitive:expr $(,)?) => {{ $crate::_src::core::_generic_effectful_abstract_eval($rule, $primitive) }};
+}
+
 pub use crate::{
-    canonicalize_dim, canonicalize_shape, clean_up_dead_vars, gensym, is_constant_dim, is_dim,
-    is_symbolic_dim, jaxprs_in_params, last_used, mem_kind_to_space, mem_space_to_kind, primitive,
-    primitive_get_bind_params, primitive_is_high, primitive_ref, subjaxprs,
+    _effect_free_abstract_eval, _generic_effectful_abstract_eval, canonicalize_dim, canonicalize_shape,
+    clean_up_dead_vars, gensym, is_constant_dim, is_dim, is_symbolic_dim, jaxprs_in_params, last_used,
+    mem_kind_to_space, mem_space_to_kind, primitive, primitive_get_bind_params, primitive_is_high,
+    primitive_ref, subjaxprs,
 };
