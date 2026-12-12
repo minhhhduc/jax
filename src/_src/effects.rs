@@ -795,11 +795,30 @@ impl ErrorEffect {
         other: &Self,
         provider: &P,
     ) -> Result<Ordering, SourceCompareError> {
-        let error_order = self.error_type.display().cmp(&other.error_type.display());
+        // The Python `unpack` helper eagerly builds the complete left key and
+        // then the complete right key before tuple comparison. In particular,
+        // display hooks run even when an earlier tuple component differs.
+        let left = self.source_projection();
+        let right = other.source_projection();
+        let error_order = left.error_type.cmp(&right.error_type);
         if error_order != Ordering::Equal {
             return Ok(error_order);
         }
-        compare_shape_dtypes(&self.shape_dtypes, &other.shape_dtypes, provider)
+        compare_shape_dtypes(&left.shape_dtypes, &right.shape_dtypes, provider)
+    }
+
+    fn source_projection(&self) -> ErrorEffectProjection<'_> {
+        ErrorEffectProjection {
+            error_type: self.error_type.display(),
+            shape_dtypes: self
+                .shape_dtypes
+                .iter()
+                .map(|shape_dtype| ShapeDtypeProjection {
+                    shape: &shape_dtype.shape,
+                    dtype: shape_dtype.dtype.display(),
+                })
+                .collect(),
+        }
     }
 }
 
@@ -922,21 +941,31 @@ impl ShapeComparisonProvider for DefaultShapeComparisonProvider {
 }
 
 fn compare_shape_dtypes(
-    left: &[ShapeDtype],
-    right: &[ShapeDtype],
+    left: &[ShapeDtypeProjection<'_>],
+    right: &[ShapeDtypeProjection<'_>],
     provider: &impl ShapeComparisonProvider,
 ) -> Result<Ordering, SourceCompareError> {
     for (left, right) in left.iter().zip(right) {
-        let shape_order = provider.compare_shape(&left.shape, &right.shape)?;
+        let shape_order = provider.compare_shape(left.shape, right.shape)?;
         if shape_order != Ordering::Equal {
             return Ok(shape_order);
         }
-        let dtype_order = left.dtype.display().cmp(&right.dtype.display());
+        let dtype_order = left.dtype.cmp(&right.dtype);
         if dtype_order != Ordering::Equal {
             return Ok(dtype_order);
         }
     }
     Ok(left.len().cmp(&right.len()))
+}
+
+struct ErrorEffectProjection<'a> {
+    error_type: String,
+    shape_dtypes: Vec<ShapeDtypeProjection<'a>>,
+}
+
+struct ShapeDtypeProjection<'a> {
+    shape: &'a [ShapeDim],
+    dtype: String,
 }
 
 /// Sort with the default source shape comparator.
