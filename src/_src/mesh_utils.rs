@@ -23,6 +23,16 @@ pub const _V5E_TRAY_RING_ORDER: &[usize; 8] = &[0, 1, 2, 3, 7, 6, 5, 4];
 pub const _V5E_TRAY_IOTA_ORDER: &[usize; 8] = &[0, 4, 2, 6, 1, 5, 3, 7];
 #[allow(non_upper_case_globals)]
 pub const _V5P_2x2x2_ORDER: &[usize; 8] = &[0, 1, 3, 2, 6, 7, 5, 4];
+#[allow(non_upper_case_globals)]
+pub const _7X_TRAY_2x2x2_RING_ORDER: &[usize; 8] = &[0, 1, 2, 3, 6, 7, 4, 5];
+
+const _TPU_V2: &str = "TPU v2";
+const _TPU_V3: &str = "TPU v3";
+const _TPU_V5P: &str = "TPU v5p";
+const _TPU_V5: &str = "TPU v5";
+const _TPU_7X: &str = "TPU7x";
+const _TPU_7: &str = "TPU7";
+const _TPU_8I: &str = "TPU8i";
 
 struct GridStorage<D> {
     values: Vec<Rc<D>>,
@@ -223,8 +233,66 @@ pub trait DeviceMetadataInput<D: Clone> {
     fn as_device_grid_in_order(&self, devices: &[D]) -> Result<DeviceGrid<D>, SourceError>;
 }
 
+/// A physical topology placement record from one live source iteration.
+///
+/// Coordinates and core metadata are intentionally carried for only the
+/// current placement phase. The physical helper separately reacquires the
+/// source for the coordinate list, max-core pass, min-core pass, and placement
+/// pass, matching the source's independent comprehensions/loops.
+#[derive(Debug)]
+pub struct PhysicalPlacement<D> {
+    pub device: D,
+    pub coords: Vec<BigInt>,
+    pub core_on_chip: BigInt,
+}
+
+pub type PhysicalCoordsIter<'a> = Box<dyn Iterator<Item = Result<Vec<BigInt>, SourceError>> + 'a>;
+pub type PhysicalCoreIter<'a> = Box<dyn Iterator<Item = Result<BigInt, SourceError>> + 'a>;
+pub type PhysicalPlacementIter<'a, D> =
+    Box<dyn Iterator<Item = Result<PhysicalPlacement<D>, SourceError>> + 'a>;
+
+/// Additional live metadata phases required by `_get_physical_tpu_mesh`.
+///
+/// This extends the v5 provider boundary without applying v5's sorted-list
+/// snapshot to physical topology. Each method represents a fresh source
+/// iterator/field-access phase. `DeviceInput::as_device_grid` remains the
+/// original-input conversion used by `_7x_create_device_mesh` after the
+/// physical-shape gate.
+pub trait PhysicalDeviceInput<D: Clone>: DeviceInput<D> {
+    fn first_device_kind(&self) -> Result<String, SourceError>;
+    fn physical_coordinates(&self) -> Result<PhysicalCoordsIter<'_>, SourceError>;
+    fn physical_core_on_chip(&self) -> Result<PhysicalCoreIter<'_>, SourceError>;
+    fn physical_placements(&self) -> Result<PhysicalPlacementIter<'_, D>, SourceError>;
+    fn physical_core_for_device(&self, device: &D) -> Result<BigInt, SourceError>;
+    fn physical_device_repr(&self, device: &D) -> Result<String, SourceError>;
+    fn physical_device_representations(&self) -> Result<Vec<String>, SourceError>;
+
+    /// Models the source object's comparison against canonical `None` during
+    /// `(out == None).any()`. The implementation must evaluate every occupied
+    /// slot before the aggregate hole result is consumed.
+    fn physical_compare_none(&self, _device: &D) -> Result<bool, SourceError> {
+        Ok(false)
+    }
+}
+
 fn value_error(message: impl Into<String>) -> SourceError {
     SourceError::new(SourceErrorClass::ValueError, message)
+}
+
+fn index_error(message: impl Into<String>) -> SourceError {
+    SourceError::new(SourceErrorClass::IndexError, message)
+}
+
+fn assertion_error(message: impl Into<String>) -> SourceError {
+    SourceError::new(SourceErrorClass::AssertionError, message)
+}
+
+fn overflow_error(message: impl Into<String>) -> SourceError {
+    SourceError::new(SourceErrorClass::OverflowError, message)
+}
+
+fn memory_error(message: impl Into<String>) -> SourceError {
+    SourceError::new(SourceErrorClass::MemoryError, message)
 }
 
 fn empty_max_error() -> SourceError {
@@ -717,6 +785,347 @@ impl<D> DeviceGrid<D> {
     {
         self.gather_axis(0, indices)
     }
+}
+
+#[cfg(target_pointer_width = "64")]
+type NumpyDefaultInt = i64;
+#[cfg(target_pointer_width = "32")]
+type NumpyDefaultInt = i32;
+
+enum PhysicalPopulation {
+    Fixed(NumpyDefaultInt),
+    Object(BigInt),
+}
+
+fn physical_tuple(values: &[BigInt]) -> String {
+    let body = values
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if values.len() == 1 {
+        format!("({body},)")
+    } else {
+        format!("({body})")
+    }
+}
+
+fn physical_device_list(representations: &[String]) -> String {
+    format!("[{}]", representations.join(", "))
+}
+
+fn physical_extreme<I>(iterator: I, maximum: bool) -> Result<BigInt, SourceError>
+where
+    I: Iterator<Item = Result<BigInt, SourceError>>,
+{
+    let mut iterator = iterator;
+    let mut result = iterator.next().ok_or_else(|| {
+        value_error(if maximum {
+            "max() arg is an empty sequence"
+        } else {
+            "min() arg is an empty sequence"
+        })
+    })??;
+    for value in iterator {
+        let value = value?;
+        if (maximum && value > result) || (!maximum && value < result) {
+            result = value;
+        }
+    }
+    Ok(result)
+}
+
+fn numpy_population_product(
+    dims: &[BigInt],
+    cores_per_chip: &BigInt,
+) -> Result<PhysicalPopulation, SourceError> {
+    let mut fixed = NumpyDefaultInt::from(1_i8);
+    let mut object = None;
+    for dimension in dims {
+        if let Ok(value) = NumpyDefaultInt::try_from(dimension) {
+            if let Some(product) = object.as_mut() {
+                *product *= dimension;
+            } else {
+                fixed = fixed.wrapping_mul(value);
+            }
+        } else {
+            let product = object.get_or_insert_with(|| BigInt::from(fixed));
+            *product *= dimension;
+        }
+    }
+
+    match object {
+        Some(mut product) => {
+            product *= cores_per_chip;
+            Ok(PhysicalPopulation::Object(product))
+        }
+        None => {
+            let cores = NumpyDefaultInt::try_from(cores_per_chip).map_err(|_| {
+                overflow_error("Python integer too large to convert to NumPy default integer")
+            })?;
+            Ok(PhysicalPopulation::Fixed(fixed.wrapping_mul(cores)))
+        }
+    }
+}
+
+fn physical_population_matches(population: &PhysicalPopulation, length: usize) -> bool {
+    match population {
+        PhysicalPopulation::Fixed(value) => BigInt::from(*value) == BigInt::from(length),
+        PhysicalPopulation::Object(value) => *value == BigInt::from(length),
+    }
+}
+
+fn physical_host_dimension(value: &BigInt) -> Result<usize, SourceError> {
+    usize::try_from(value)
+        .map_err(|_| overflow_error(format!("Python integer {value} out of bounds for shape")))
+}
+
+fn physical_linear_index(shape: &[usize], indices: &[usize]) -> Result<usize, SourceError> {
+    let mut linear = 0_usize;
+    for (&dimension, &index) in shape.iter().zip(indices) {
+        if index >= dimension {
+            return Err(index_error("index out of bounds"));
+        }
+        linear = linear
+            .checked_mul(dimension)
+            .and_then(|value| value.checked_add(index))
+            .ok_or_else(|| overflow_error("array index exceeds host limits"))?;
+    }
+    Ok(linear)
+}
+
+fn physical_coordinate_index(
+    coordinate: &BigInt,
+    minimum: &BigInt,
+    dimension: usize,
+) -> Result<usize, SourceError> {
+    let normalized = coordinate - minimum;
+    let index = usize::try_from(normalized).map_err(|_| index_error("index out of bounds"))?;
+    if index >= dimension {
+        return Err(index_error("index out of bounds"));
+    }
+    Ok(index)
+}
+
+fn physical_place_index(
+    shape: &[usize],
+    coords: &[BigInt],
+    minimums: &[BigInt],
+    core: Option<(&BigInt, &BigInt, usize)>,
+) -> Result<usize, SourceError> {
+    let mut indices = Vec::with_capacity(shape.len());
+    let coordinate_axes = shape.len() - usize::from(core.is_some());
+    for axis in 0..coordinate_axes {
+        let coordinate = coords
+            .get(axis)
+            .ok_or_else(|| index_error("tuple index out of range"))?;
+        indices.push(physical_coordinate_index(
+            coordinate,
+            &minimums[axis],
+            shape[axis],
+        )?);
+    }
+    if let Some((core_value, minimum_core, dimension)) = core {
+        indices.push(physical_coordinate_index(
+            core_value,
+            minimum_core,
+            dimension,
+        )?);
+    }
+    physical_linear_index(shape, &indices)
+}
+
+/// Rearrange a live sequence of TPU devices into its source physical object
+/// grid. Each metadata phase is intentionally reacquired independently.
+pub fn _get_physical_tpu_mesh<I, D>(devices: &I) -> Result<DeviceGrid<D>, SourceError>
+where
+    I: PhysicalDeviceInput<D> + ?Sized,
+    D: Clone,
+{
+    let device_kind = devices.first_device_kind()?;
+    let coordinates = devices
+        .physical_coordinates()?
+        .collect::<Result<Vec<_>, _>>()?;
+    let coord_size = coordinates
+        .first()
+        .ok_or_else(|| index_error("list index out of range"))?
+        .len();
+
+    let mut max_coords = Vec::with_capacity(coord_size);
+    for axis in 0..coord_size {
+        let values = coordinates.iter().map(|coords| {
+            coords
+                .get(axis)
+                .cloned()
+                .ok_or_else(|| index_error("tuple index out of range"))
+        });
+        max_coords.push(physical_extreme(values, true)?);
+    }
+    let mut min_coords = Vec::with_capacity(coord_size);
+    for axis in 0..coord_size {
+        let values = coordinates.iter().map(|coords| {
+            coords
+                .get(axis)
+                .cloned()
+                .ok_or_else(|| index_error("tuple index out of range"))
+        });
+        min_coords.push(physical_extreme(values, false)?);
+    }
+    let dims = max_coords
+        .iter()
+        .zip(&min_coords)
+        .map(|(high, low)| high - low + 1_u8)
+        .collect::<Vec<_>>();
+
+    let max_core = physical_extreme(devices.physical_core_on_chip()?, true)?;
+    let min_core = physical_extreme(devices.physical_core_on_chip()?, false)?;
+    let cores_per_chip = &max_core - &min_core + 1_u8;
+
+    if dims.len() != 3 {
+        return Err(assertion_error(physical_tuple(&dims)));
+    }
+    let device_len = devices.device_len()?;
+    let population = numpy_population_product(&dims, &cores_per_chip)?;
+    if !physical_population_matches(&population, device_len) {
+        let representations = devices.physical_device_representations()?;
+        return Err(assertion_error(format!(
+            "jax_devices={} dims={} cores_per_chip={}",
+            physical_device_list(&representations),
+            physical_tuple(&dims),
+            cores_per_chip,
+        )));
+    }
+
+    let output_shape = if device_kind == _TPU_V2 || device_kind == _TPU_V3 {
+        dims[..2]
+            .iter()
+            .map(physical_host_dimension)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .chain(std::iter::once(physical_host_dimension(&cores_per_chip)?))
+            .collect::<Vec<_>>()
+    } else if device_kind == _TPU_7X
+        || device_kind == _TPU_7
+        || device_kind == _TPU_8I
+        || ((device_kind == _TPU_V5P || device_kind == _TPU_V5)
+            && cores_per_chip == BigInt::from(2_u8))
+    {
+        dims.iter()
+            .map(physical_host_dimension)
+            .collect::<Result<Vec<_>, _>>()?
+            .into_iter()
+            .chain(std::iter::once(physical_host_dimension(&cores_per_chip)?))
+            .collect::<Vec<_>>()
+    } else {
+        dims.iter()
+            .map(physical_host_dimension)
+            .collect::<Result<Vec<_>, _>>()?
+    };
+
+    let slot_count = output_shape.iter().try_fold(1_usize, |size, &dimension| {
+        size.checked_mul(dimension)
+            .ok_or_else(|| overflow_error("physical mesh shape exceeds host limits"))
+    })?;
+    let mut slots = Vec::new();
+    slots
+        .try_reserve_exact(slot_count)
+        .map_err(|_| memory_error("unable to allocate physical mesh object grid"))?;
+    slots.resize_with(slot_count, || None::<D>);
+
+    for placement in devices.physical_placements()? {
+        let placement = placement?;
+        let core_axis = if device_kind == _TPU_V2 || device_kind == _TPU_V3 {
+            let z = placement
+                .coords
+                .get(2)
+                .ok_or_else(|| index_error("tuple index out of range"))?;
+            if *z != BigInt::from(0_u8) {
+                let repr = devices.physical_device_repr(&placement.device)?;
+                return Err(assertion_error(repr));
+            }
+            Some((&placement.core_on_chip, &min_core, output_shape[2]))
+        } else if device_kind == _TPU_7X
+            || device_kind == _TPU_7
+            || device_kind == _TPU_8I
+            || ((device_kind == _TPU_V5P || device_kind == _TPU_V5)
+                && cores_per_chip == BigInt::from(2_u8))
+        {
+            Some((
+                &placement.core_on_chip,
+                &min_core,
+                *output_shape.last().expect("core axis exists"),
+            ))
+        } else {
+            if placement.core_on_chip != BigInt::from(0_u8) {
+                let diagnostic_core = devices.physical_core_for_device(&placement.device)?;
+                let repr = devices.physical_device_repr(&placement.device)?;
+                return Err(assertion_error(format!(
+                    "Creating meshes for TPU >v3 requires one device per chip (\"megacore\" mode). Got device id {diagnostic_core} for a device of kind {device_kind}: {repr}."
+                )));
+            }
+            None
+        };
+        let index = physical_place_index(&output_shape, &placement.coords, &min_coords, core_axis)?;
+        slots[index] = Some(placement.device);
+    }
+
+    let mut has_hole = false;
+    for slot in &slots {
+        match slot {
+            None => has_hole = true,
+            Some(device) => {
+                if devices.physical_compare_none(device)? {
+                    has_hole = true;
+                }
+            }
+        }
+    }
+    if has_hole {
+        let representations = devices.physical_device_representations()?;
+        return Err(assertion_error(format!(
+            "Constructed mesh contains a \"hole\"; probable cause: coordinates of jax_devices are not a contiguous cuboid: {}",
+            physical_device_list(&representations)
+        )));
+    }
+
+    let values = slots
+        .into_iter()
+        .map(|slot| slot.expect("hole check completed"))
+        .collect::<Vec<_>>();
+    DeviceGrid::from_vec(values, &output_shape)
+}
+
+/// Create a device mesh for the source TPU7x/TPU7 small topologies.
+pub fn _7x_create_device_mesh<S, I, D>(
+    mesh_shape: &S,
+    devices: &I,
+) -> Result<Option<DeviceGrid<D>>, SourceError>
+where
+    S: MeshShapeInput + ?Sized,
+    I: PhysicalDeviceInput<D> + ?Sized,
+    D: Clone,
+{
+    let device_len = devices.device_len()?;
+    if device_len % 8 != 0 || device_len > 32 {
+        return Ok(None);
+    }
+
+    let physical_mesh = _get_physical_tpu_mesh(devices)?;
+    if physical_mesh.shape()[0] > 2 || physical_mesh.shape()[1] > 2 {
+        return Ok(None);
+    }
+
+    let mut indices = Vec::with_capacity(device_len);
+    for offset in (0..device_len).step_by(8) {
+        indices.extend(
+            _7X_TRAY_2x2x2_RING_ORDER
+                .iter()
+                .map(|&index| index + offset),
+        );
+    }
+    let device_mesh = devices.as_device_grid()?;
+    let device_mesh = device_mesh.gather(&indices)?;
+    Ok(Some(device_mesh.reshape(mesh_shape)?))
 }
 
 pub fn _tpu_v2_v3_create_device_mesh<S, I, D>(

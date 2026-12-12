@@ -671,6 +671,7 @@ pub enum SourceErrorClass {
     ValueError,
     OverflowError,
     ZeroDivisionError,
+    MemoryError,
     KeyError,
     NotImplementedError,
     JaxTypeError,
