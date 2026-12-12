@@ -14,18 +14,59 @@ use super::core::SourceError;
 use super::deprecations;
 use super::deprecations::python_repr;
 
+type SourceReprThunk = Arc<dyn Fn() -> Result<String, SourceError> + Send + Sync>;
+
 /// Identity-bearing marker used while a result tree is not available yet.
-#[derive(Clone, Debug)]
-pub struct InitialResultPaths(Arc<()>);
+/// Its source object repr is an explicit provider because Python's default
+/// object repr includes a process address that Rust must not fabricate.
+#[derive(Clone)]
+pub struct InitialResultPaths {
+    identity: Arc<()>,
+    repr: Option<SourceReprThunk>,
+}
+
+impl fmt::Debug for InitialResultPaths {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("InitialResultPaths")
+    }
+}
 
 impl InitialResultPaths {
     fn singleton() -> Self {
-        Self(Arc::new(()))
+        Self {
+            identity: Arc::new(()),
+            repr: None,
+        }
     }
 
     /// Returns whether two markers are the same source singleton.
     pub fn is_same(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        Arc::ptr_eq(&self.identity, &other.identity)
+    }
+
+    /// Attach the source object's repr supplied by the owning boundary.
+    pub fn with_source_repr<F>(&self, repr: F) -> Self
+    where
+        F: Fn() -> Result<String, SourceError> + Send + Sync + 'static,
+    {
+        Self {
+            identity: self.identity.clone(),
+            repr: Some(Arc::new(repr)),
+        }
+    }
+
+    /// Render the source object's identity repr. The default is the Rust
+    /// equivalent's real shared identity address; callers may override it at
+    /// an external source boundary when platform formatting must match a
+    /// different object-repr convention.
+    pub fn try_source_repr(&self) -> Result<String, SourceError> {
+        if let Some(repr) = &self.repr {
+            return repr();
+        }
+        Ok(format!(
+            "<jax._src.linear_util.InitialResultPaths object at 0x{:x}>",
+            Arc::as_ptr(&self.identity) as usize
+        ))
     }
 }
 
@@ -124,6 +165,14 @@ impl ResultPaths {
         Self::Initial(initial_result_paths())
     }
 
+    /// Construct the source singleton with an explicit object repr provider.
+    pub fn initial_with_repr<F>(repr: F) -> Self
+    where
+        F: Fn() -> Result<String, SourceError> + Send + Sync + 'static,
+    {
+        Self::Initial(initial_result_paths().with_source_repr(repr))
+    }
+
     /// Returns resolved paths when this value is known.
     pub fn as_slice(&self) -> Option<&[String]> {
         match self {
@@ -205,7 +254,7 @@ impl DebugInfo {
         match &self.result_paths {
             ResultPaths::Unknown => Ok("None".to_owned()),
             ResultPaths::Known(values) => Ok(source_tuple_repr(values)),
-            ResultPaths::Initial(_) => Ok("InitialResultPaths()".to_owned()),
+            ResultPaths::Initial(marker) => marker.try_source_repr(),
             ResultPaths::Callable(_) => Err(SourceError::new(
                 super::core::SourceErrorClass::ProviderError,
                 "DebugInfo result_paths requires a source representation provider",
@@ -373,17 +422,20 @@ impl DebugInfo {
         match &self.result_paths {
             ResultPaths::Unknown => Ok(()),
             ResultPaths::Known(paths) if paths.len() == expected_count => Ok(()),
-            ResultPaths::Known(_)
-            | ResultPaths::Initial(_)
+            ResultPaths::Known(_) => self.assertion_error(Some(expected_count)),
+            ResultPaths::Initial(_)
             | ResultPaths::Callable(_)
-            | ResultPaths::CallableWithRepr { .. } => {
-                let repr = self.try_source_repr()?;
-                Err(SourceError::new(
-                    super::core::SourceErrorClass::AssertionError,
-                    format!("({}, {repr})", expected_count),
-                ))
-            }
+            | ResultPaths::CallableWithRepr { .. } => self.assertion_error(None),
         }
+    }
+
+    fn assertion_error(&self, expected_count: Option<usize>) -> Result<(), SourceError> {
+        let repr = self.try_source_repr()?;
+        let message = expected_count.map_or(repr.clone(), |count| format!("({count}, {repr})"));
+        Err(SourceError::new(
+            super::core::SourceErrorClass::AssertionError,
+            message,
+        ))
     }
 
     pub fn filter_result_paths(&self, keep: &[bool]) -> Option<Vec<String>> {
