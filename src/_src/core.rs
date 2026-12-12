@@ -4,9 +4,11 @@
 //! canonicalization and memory-space conversion.  Tracers, arrays, sharding,
 //! and abstract values are provider frontiers, not eager Rust fallbacks.
 
+use std::any::Any;
 use std::error::Error;
 use std::fmt;
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, RwLock};
 
 use num_bigint::BigInt;
 
@@ -14,6 +16,453 @@ use super::deprecations::python_repr;
 use super::effects::{
     DimensionOwnerError, DimensionOwnerErrorClass, OwnedDimensionValue, ShapeDim,
 };
+
+/// An owned value passed through an abstract-value provider boundary.
+///
+/// JAX uses Python objects for these values.  The Rust port keeps the
+/// boundary type-erased until the owning provider (arrays, tracing, or
+/// pytree flattening) is translated.
+pub type CoreIrValue = Arc<dyn Any + Send + Sync>;
+
+/// A shared abstract-value provider handle.
+pub type AbstractValueRef = Arc<dyn AbstractValue>;
+
+/// Errors from the bounded core IR provider frontier.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum CoreIrError {
+    /// The source method is required to be supplied by a concrete aval.
+    NotImplemented { method: &'static str },
+    /// A method depends on a provider that has not crossed this slice's
+    /// boundary yet.
+    UnsupportedProvider { operation: &'static str },
+    /// `raise_val` received a number of values other than one.
+    InvalidArity {
+        method: &'static str,
+        expected: usize,
+        actual: usize,
+    },
+}
+
+impl fmt::Display for CoreIrError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::NotImplemented { method } => write!(formatter, "{method}: must override"),
+            Self::UnsupportedProvider { operation } => {
+                write!(
+                    formatter,
+                    "core IR provider operation {operation} is not implemented"
+                )
+            }
+            Self::InvalidArity {
+                method,
+                expected,
+                actual,
+            } => write!(
+                formatter,
+                "{method} expected {expected} value, got {actual}"
+            ),
+        }
+    }
+}
+
+impl Error for CoreIrError {}
+
+/// The object-safe abstract-value protocol used by the first core IR
+/// consumers.
+///
+/// `clone_aval` is the Rust ownership adapter for Python's identity-preserving
+/// `self` defaults.  Concrete avals should return a shared handle to
+/// themselves from it; it must not manufacture a numerically different aval.
+pub trait AbstractValue: Send + Sync {
+    /// Return a shared handle to this provider.
+    fn clone_aval(&self) -> AbstractValueRef;
+
+    /// Whether this aval is high-level.  The source default is false.
+    fn is_high(&self) -> bool {
+        false
+    }
+
+    /// Convert to a tangent aval.  Concrete avals must override this method.
+    fn to_tangent_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
+        Err(CoreIrError::NotImplemented {
+            method: "to_tangent_aval",
+        })
+    }
+
+    /// Convert to a cotangent aval.  Concrete avals must override this method.
+    fn to_ct_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
+        Err(CoreIrError::NotImplemented {
+            method: "to_ct_aval",
+        })
+    }
+
+    /// Source compatibility alias for `to_tangent_aval`.
+    fn at_least_vspace(&self) -> Result<AbstractValueRef, CoreIrError> {
+        self.to_tangent_aval()
+    }
+
+    /// Source default: weak-type changes are a no-op for providers that do
+    /// not carry weak-type metadata.
+    fn update_weak_type(&self, _weak_type: bool) -> AbstractValueRef {
+        self.clone_aval()
+    }
+
+    /// Source default: manual-axis metadata changes are a no-op.
+    fn update_manual_axis_type(&self, _mat: &dyn Any) -> AbstractValueRef {
+        self.clone_aval()
+    }
+
+    fn strip_weak_type(&self) -> AbstractValueRef {
+        self.update_weak_type(false)
+    }
+
+    fn normalize(&self) -> AbstractValueRef {
+        self.strip_weak_type()
+    }
+
+    /// Concrete avals must implement source `update(**kwargs)` semantics.
+    fn update(&self, _kwargs: &[(String, CoreIrValue)]) -> Result<AbstractValueRef, CoreIrError> {
+        Err(CoreIrError::NotImplemented { method: "update" })
+    }
+
+    fn lo_ty(&self) -> Vec<AbstractValueRef> {
+        vec![self.clone_aval()]
+    }
+
+    /// Source default: lower a value as a one-element list.
+    fn lower_val(&self, value: CoreIrValue) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(vec![value])
+    }
+
+    /// Source default: exactly one lowered value is required.
+    fn raise_val(&self, values: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
+        match values {
+            [value] => Ok(Arc::clone(value)),
+            values => Err(CoreIrError::InvalidArity {
+                method: "raise_val",
+                expected: 1,
+                actual: values.len(),
+            }),
+        }
+    }
+
+    /// Short abstract-value spelling used by `Var`'s source-compatible repr.
+    fn str_short(&self, _short_dtypes: bool, _mesh_axis_types: bool) -> String {
+        std::any::type_name::<Self>()
+            .rsplit("::")
+            .next()
+            .unwrap_or("AbstractValue")
+            .to_owned()
+    }
+
+    /// Rank changes require the mapped-aval provider.
+    fn dec_rank(&self, _size: usize, _spec: &dyn Any) -> Result<AbstractValueRef, CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "mapped_aval",
+        })
+    }
+
+    /// Rank changes require the unmapped-aval provider.
+    fn inc_rank(&self, _size: usize, _spec: &dyn Any) -> Result<AbstractValueRef, CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "unmapped_aval",
+        })
+    }
+
+    fn leading_axis_spec(&self) -> usize {
+        0
+    }
+
+    fn shard(
+        &self,
+        _mesh: &dyn Any,
+        _manual_axes: &dyn Any,
+        _check_vma: bool,
+        _spec: &dyn Any,
+    ) -> Result<AbstractValueRef, CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "shard_aval",
+        })
+    }
+
+    fn unshard(
+        &self,
+        _mesh: &dyn Any,
+        _check_vma: bool,
+        _spec: &dyn Any,
+    ) -> Result<AbstractValueRef, CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "unshard_aval",
+        })
+    }
+
+    fn reshard(&self, _sharding: &dyn Any) -> Result<AbstractValueRef, CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "reshard_aval",
+        })
+    }
+
+    fn vspace_add(&self, _x: CoreIrValue, _y: CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "add_jaxvals",
+        })
+    }
+
+    fn raise_val2(&self, values: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
+        self.raise_val(values)
+    }
+
+    fn lower_val2(&self, value: CoreIrValue) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        self.lower_val(value)
+    }
+}
+
+/// A conversion seam that keeps `Var::new` ergonomic for concrete and shared
+/// provider implementations alike.
+pub trait IntoAbstractValue {
+    fn into_abstract_value(self) -> AbstractValueRef;
+}
+
+impl<T> IntoAbstractValue for T
+where
+    T: AbstractValue + 'static,
+{
+    fn into_abstract_value(self) -> AbstractValueRef {
+        Arc::new(self)
+    }
+}
+
+impl<T> IntoAbstractValue for Arc<T>
+where
+    T: AbstractValue + 'static,
+{
+    fn into_abstract_value(self) -> AbstractValueRef {
+        self
+    }
+}
+
+impl IntoAbstractValue for AbstractValueRef {
+    fn into_abstract_value(self) -> AbstractValueRef {
+        self
+    }
+}
+
+/// The naming context used by `Var::pretty_print`.
+pub trait VarNameContext {
+    fn var_name(&self, var: &Var) -> String;
+}
+
+/// Identity-bearing Jaxpr variable shell.
+///
+/// Cloning a `Var` clones its handle, not its source identity.  The allocation
+/// address is used as the runtime identity adapter because the source uses
+/// Python's `id(self)` and does not maintain a gensym counter.
+#[derive(Clone)]
+pub struct Var {
+    inner: Arc<VarInner>,
+}
+
+struct VarInner {
+    aval: RwLock<AbstractValueRef>,
+    drop_var: bool,
+}
+
+impl Var {
+    pub fn new<A>(aval: A) -> Self
+    where
+        A: IntoAbstractValue,
+    {
+        Self::from_abstract_value(aval.into_abstract_value())
+    }
+
+    pub fn from_abstract_value(aval: AbstractValueRef) -> Self {
+        Self {
+            inner: Arc::new(VarInner {
+                aval: RwLock::new(aval),
+                drop_var: false,
+            }),
+        }
+    }
+
+    fn from_abstract_value_kind(aval: AbstractValueRef, drop_var: bool) -> Self {
+        Self {
+            inner: Arc::new(VarInner {
+                aval: RwLock::new(aval),
+                drop_var,
+            }),
+        }
+    }
+
+    pub fn aval(&self) -> AbstractValueRef {
+        self.inner
+            .aval
+            .read()
+            .expect("core Var aval lock poisoned")
+            .clone()
+    }
+
+    pub fn set_aval<A>(&self, aval: A)
+    where
+        A: IntoAbstractValue,
+    {
+        *self
+            .inner
+            .aval
+            .write()
+            .expect("core Var aval lock poisoned") = aval.into_abstract_value();
+    }
+
+    pub fn is_drop_var(&self) -> bool {
+        self.inner.drop_var
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
+    pub fn pretty_print<C>(&self, context: &C, _print_dtype: bool) -> String
+    where
+        C: VarNameContext + ?Sized,
+    {
+        context.var_name(self)
+    }
+
+    fn repr_value(&self) -> String {
+        if self.is_drop_var() {
+            "_".to_owned()
+        } else {
+            format!(
+                "Var(id={}):{}",
+                self.allocation_id(),
+                self.aval().str_short(false, false)
+            )
+        }
+    }
+}
+
+impl fmt::Debug for Var {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.repr_value())
+    }
+}
+
+impl fmt::Display for Var {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.repr_value())
+    }
+}
+
+impl PartialEq for Var {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_identity(other)
+    }
+}
+
+impl Eq for Var {}
+
+impl Hash for Var {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.allocation_id().hash(state);
+    }
+}
+
+/// A dead equation output.  It retains `Var` identity and aval mutability,
+/// while making the source drop predicate explicit in the handle.
+#[derive(Clone)]
+pub struct DropVar {
+    var: Var,
+}
+
+impl DropVar {
+    pub fn new<A>(aval: A) -> Self
+    where
+        A: IntoAbstractValue,
+    {
+        Self {
+            var: Var::from_abstract_value_kind(aval.into_abstract_value(), true),
+        }
+    }
+
+    pub fn as_var(&self) -> Var {
+        self.var.clone()
+    }
+
+    pub fn aval(&self) -> AbstractValueRef {
+        self.var.aval()
+    }
+
+    pub fn set_aval<A>(&self, aval: A)
+    where
+        A: IntoAbstractValue,
+    {
+        self.var.set_aval(aval);
+    }
+
+    pub fn is_drop_var(&self) -> bool {
+        true
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self.var.same_identity(&other.var)
+    }
+
+    pub fn pretty_print<C>(&self, _context: &C, _print_dtype: bool) -> String
+    where
+        C: VarNameContext + ?Sized,
+    {
+        "_".to_owned()
+    }
+}
+
+impl From<DropVar> for Var {
+    fn from(value: DropVar) -> Self {
+        value.var
+    }
+}
+
+impl From<&DropVar> for Var {
+    fn from(value: &DropVar) -> Self {
+        value.var.clone()
+    }
+}
+
+impl fmt::Debug for DropVar {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("_")
+    }
+}
+
+impl fmt::Display for DropVar {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("_")
+    }
+}
+
+impl PartialEq for DropVar {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_identity(other)
+    }
+}
+
+impl Eq for DropVar {}
+
+impl Hash for DropVar {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.var.allocation_id().hash(state);
+    }
+}
+
+/// Rust equivalent of source `gensym`: return the `Var` constructor rather
+/// than introducing a process-global integer counter.
+pub type GensymConstructor = fn(AbstractValueRef) -> Var;
+
+pub fn gensym() -> GensymConstructor {
+    Var::from_abstract_value
+}
 
 /// Source error classes used by core's dynamic protocols.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
