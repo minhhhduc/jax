@@ -184,14 +184,14 @@ fn probes_match_pinned_abi_and_success_destroy() {
     let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
     assert_eq!(PJRT_CLIENT_CREATE_ARGS_SIZE, 88);
     assert_eq!(PJRT_CLIENT_DESTROY_ARGS_SIZE, 24);
-    assert_eq!(PJRT_CLIENT_API_END, 136);
+    assert_eq!(PJRT_CLIENT_API_END, 296);
     assert_eq!(
         unsafe { fixture.size(b"pjrt_client_fixture_create_slot_offset\0") },
-        PJRT_CLIENT_API_END - 16
+        120
     );
     assert_eq!(
         unsafe { fixture.size(b"pjrt_client_fixture_destroy_slot_offset\0") },
-        PJRT_CLIENT_API_END - 8
+        128
     );
     assert_eq!(
         unsafe { fixture.size(b"pjrt_client_fixture_api_end\0") },
@@ -553,4 +553,73 @@ fn forgotten_client_keeps_loader_state_alive_until_process_exit() {
         .status()
         .unwrap();
     assert!(child.success());
+}
+
+#[test]
+fn devices_copy_metadata_preserve_identity_and_retain_client_owner() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    assert_eq!(client.raw_platform_name().unwrap(), b"cuda");
+    assert_eq!(client.platform().unwrap(), "gpu");
+    assert_eq!(client.platform_version().unwrap(), b"fixture-1.2");
+    assert_eq!(client.process_index().unwrap(), 3);
+    let all = client.devices().unwrap();
+    let addressable = client.addressable_devices().unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(addressable.len(), 2);
+    assert!(all[0].ptr_eq(&addressable[0]));
+    assert_eq!(all[0].id().unwrap(), 7);
+    assert_eq!(all[0].process_index().unwrap(), 3);
+    assert_eq!(all[0].device_kind().unwrap(), b"fixture-kind");
+    assert_eq!(all[0].debug_string().unwrap(), b"fixture-debug");
+    assert_eq!(all[0].to_string().unwrap(), b"FixtureDevice(id=7)");
+    assert!(all[0].is_addressable().unwrap());
+    assert_eq!(all[0].local_hardware_id().unwrap(), Some(17));
+    assert!(!all[1].is_addressable().unwrap());
+    assert_eq!(all[1].local_hardware_id().unwrap(), None);
+    assert!(all[0].ptr_eq(&client.lookup_device(7).unwrap()));
+    assert!(all[2].ptr_eq(&client.lookup_addressable_device(19).unwrap()));
+    drop(api);
+    drop(client);
+    assert!(matches!(
+        loader.close(),
+        Err(PjrtLoaderError::ActiveLeases { .. })
+    ));
+    assert_eq!(all[2].id().unwrap(), 9);
+    drop(addressable);
+    drop(all);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_client_destroy_calls\0") },
+        1
+    );
+    loader.close().unwrap();
+}
+
+#[test]
+fn device_outputs_and_native_errors_are_validated_without_adoption() {
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(20);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    assert!(client.raw_platform_name().is_err());
+    drop(client);
+    loader.close().unwrap();
+
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(22);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    assert!(client.devices().is_err());
+    client.destroy();
+    loader.close().unwrap();
 }
