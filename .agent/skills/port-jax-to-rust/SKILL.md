@@ -41,6 +41,14 @@ Before translating any Python decorator or decorator factory, read the canonical
 
 ## Verify and hand off
 
+Before reporting completion, record each owned source method's defaults,
+identity/aliasing, validation and error order, exact error class/message, and
+delegated calls beside its Rust implementation and behavior tests. A source
+delegation is not implemented by returning an intermediate value or aliasing
+another method. Use observable overriding providers and failure paths to test
+that the required delegation actually occurs. Do not encode an implementation's
+current behavior as an expected result without checking the pinned source.
+
 Add focused Rust checks for translated behavior and relevant combinations such as `jit(grad(f))`. Compare invocation forms and compile-check valid/invalid macro syntax. Use specifications and existing expected data without executing Python.
 
 Report mapped paths/symbols, implemented behavior, untranslated parts, actual check results, and blockers. Documentation examples express design intent, not proof that an API compiles. Do not introduce Python bridges or treat unavailable graph edges as evidence that code is unnecessary.
