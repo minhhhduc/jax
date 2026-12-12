@@ -24,8 +24,13 @@ This bounded implementation follows the source-verified contract in
 - `tests/core_generic_effects_test.rs` covers lazy construction, callback
   count/order, payload and parameter forwarding, canonical empty-effects
   identity, callback output/error preservation, Primitive identity and mutable
-  name/hash behavior, singleton deduplication, first-access registry
-  membership, and macro forwarding.
+  name/hash behavior, singleton deduplication, and macro forwarding.
+- `tests/core_generic_effects_registry_test.rs` is a dedicated one-test
+  integration binary. It forces first access and asserts the three allowed
+  registries start with exactly `ErrorEffect` and `GenericEffect`, while
+  rematerialization starts with `ErrorEffect` only and ordered, shardable, and
+  partial-evaluation registries start empty. Only after those assertions does
+  it construct probe effects and verify positive and negative membership.
 
 The generic callable payload is intentionally an adapter seam. It does not
 choose the unresolved callback storage ABI for a future Primitive evaluator,
