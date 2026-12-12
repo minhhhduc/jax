@@ -38,10 +38,12 @@ actual typed callable. `PropertyCallable::Property { fget: None }` is valid
 construction and raises a blank `AssertionError` only when unwrapped; it does
 not fail during descriptor creation.
 
-Conditional `cfg` and `cfg_attr` attributes are copied to the generated
-constructor so it is enabled or disabled with the original method. Other
-method attributes remain on the original item only; they are not duplicated
-onto synthetic metadata.
+Rust compiler configuration processing removes `cfg`-disabled methods before
+the procedural attribute receives an item, including when the conditional
+attribute is written before or after `#[property]`. The compile fixture covers
+both orders, including nested `cfg_attr` conditions. The macro therefore does
+not copy conditional attributes or unrelated method metadata onto its
+generated constructor.
 
 ## Cached classification
 

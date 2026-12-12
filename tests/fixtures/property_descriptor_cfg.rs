@@ -17,6 +17,18 @@ impl<'a> Conditional<'a> {
         self.value
     }
 
+    #[jax::_src::linear_util::property]
+    #[cfg(any())]
+    fn disabled_after(&self) -> &str {
+        self.value
+    }
+
+    #[jax::_src::linear_util::property]
+    #[cfg_attr(all(), cfg(any()))]
+    fn nested_disabled_after(&self) -> &str {
+        self.value
+    }
+
     #[cfg_attr(all(), inline)]
     #[jax::_src::linear_util::property]
     fn enabled<'b>(&'b self) -> &'b str
