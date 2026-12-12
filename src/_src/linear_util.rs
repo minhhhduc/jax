@@ -16,6 +16,8 @@ use super::core::SourceError;
 use super::deprecations;
 use super::deprecations::python_repr;
 
+pub use jax_macros::property;
+
 type SourceReprThunk = Arc<dyn Fn() -> Result<String, SourceError> + Send + Sync>;
 
 /// Identity-bearing marker used while a result tree is not available yet.
@@ -325,6 +327,7 @@ impl<T> Store<T> {
     }
 
     /// Return the stored value handle, preserving object identity.
+    #[property]
     pub fn val(&self) -> Result<Arc<T>, StoreException> {
         let state = self.state.lock().expect("store mutex poisoned");
         match &*state {
@@ -416,6 +419,7 @@ impl<T> EqualStore<T> {
     }
 
     /// Return the stored value handle, preserving object identity.
+    #[property]
     pub fn val(&self) -> Result<Arc<T>, StoreException> {
         self.store.val()
     }
