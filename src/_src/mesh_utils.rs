@@ -198,15 +198,27 @@ impl<T: DeviceInput<D> + ?Sized, D: Clone> DeviceInput<D> for &T {
 ///
 /// The coordinate iterator is acquired independently for each source pass:
 /// the v5e and v5p handlers first scan it for the lexicographic maximum and
-/// then acquire it again for stable sorting.
+/// then acquire a second iterator after materializing the device handles for
+/// stable sorting.
 pub type DeviceCoordsIter<'a> =
     Box<dyn Iterator<Item = Result<Option<Vec<BigInt>>, SourceError>> + 'a>;
 
 /// Narrow metadata/conversion seam for handlers that inspect device coordinates.
 pub trait DeviceMetadataInput<D: Clone> {
     fn coordinates(&self) -> Result<DeviceCoordsIter<'_>, SourceError>;
+    /// Materialize the source device sequence before any second-pass key read.
+    ///
+    /// This models Python's `sorted(devices, key=...)`: the sorted list owns
+    /// the original device handles, so later provider mutations cannot replace
+    /// the objects that are eventually converted.
+    fn capture_devices(&self) -> Result<Vec<D>, SourceError>;
+    /// Read second-pass keys from the already captured device sequence.
+    fn coordinates_for_devices<'a>(
+        &'a self,
+        devices: &'a [D],
+    ) -> Result<DeviceCoordsIter<'a>, SourceError>;
     fn device_len(&self) -> Result<usize, SourceError>;
-    fn as_device_grid_in_order(&self, order: &[usize]) -> Result<DeviceGrid<D>, SourceError>;
+    fn as_device_grid_in_order(&self, devices: &[D]) -> Result<DeviceGrid<D>, SourceError>;
 }
 
 fn value_error(message: impl Into<String>) -> SourceError {
@@ -240,7 +252,7 @@ struct CoordinateBounds {
     z: BigInt,
 }
 
-fn sorted_metadata_indices<I, D>(devices: &I) -> Result<(Vec<usize>, CoordinateBounds), SourceError>
+fn sorted_metadata_devices<I, D>(devices: &I) -> Result<(Vec<D>, CoordinateBounds), SourceError>
 where
     I: DeviceMetadataInput<D> + ?Sized,
     D: Clone,
@@ -258,18 +270,29 @@ where
     let maximum = maximum.ok_or_else(empty_max_error)?;
     let bounds = unpack_coordinate_bounds(maximum)?;
 
-    let mut keyed_indices = Vec::new();
-    for (index, coordinate) in devices.coordinates()?.enumerate() {
-        let coordinate = coordinate?.unwrap_or_else(|| vec![BigInt::from(0_u8); 3]);
+    // Python materializes `devices` before evaluating any key.  Keep those
+    // handles in the keyed list and never resolve sorted positions back
+    // through a live provider after key evaluation.
+    let captured_devices = devices.capture_devices()?;
+    let mut coordinates = devices.coordinates_for_devices(&captured_devices)?;
+    let mut keyed_devices = Vec::with_capacity(captured_devices.len());
+    for device in &captured_devices {
+        let coordinate = coordinates
+            .next()
+            .ok_or_else(|| value_error("coordinate sequence ended before captured devices"))??;
+        let coordinate = coordinate.unwrap_or_else(|| vec![BigInt::from(0_u8); 3]);
         let key = coordinate.into_iter().rev().collect::<Vec<_>>();
-        keyed_indices.push((key, index));
+        keyed_devices.push((key, device.clone()));
     }
     // sort_by is stable. Caching each reversed key before sorting is important:
     // a provider is called once per item in the source second pass, rather
     // than once per comparison.
-    keyed_indices.sort_by(|left, right| left.0.cmp(&right.0));
+    keyed_devices.sort_by(|left, right| left.0.cmp(&right.0));
     Ok((
-        keyed_indices.into_iter().map(|(_, index)| index).collect(),
+        keyed_devices
+            .into_iter()
+            .map(|(_, device)| device)
+            .collect(),
         CoordinateBounds {
             x: bounds.0,
             y: bounds.1,
@@ -690,7 +713,7 @@ where
     I: DeviceMetadataInput<D> + ?Sized,
     D: Clone,
 {
-    let (order, bounds) = sorted_metadata_indices(devices)?;
+    let (order, bounds) = sorted_metadata_devices(devices)?;
     let bound_x = bounds.x + 1_u8;
     let bound_y = bounds.y + 1_u8;
     let bound_z = bounds.z + 1_u8;
@@ -743,7 +766,7 @@ where
     I: DeviceMetadataInput<D> + ?Sized,
     D: Clone,
 {
-    let (order, bounds) = sorted_metadata_indices(devices)?;
+    let (order, bounds) = sorted_metadata_devices(devices)?;
     if bounds.x + 1_u8 == BigInt::from(2_u8)
         && bounds.y + 1_u8 == BigInt::from(2_u8)
         && bounds.z + 1_u8 == BigInt::from(2_u8)

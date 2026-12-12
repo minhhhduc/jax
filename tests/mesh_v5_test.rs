@@ -1,5 +1,6 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::mesh_utils::{
@@ -32,10 +33,44 @@ impl MetadataDevices {
         self.coordinate_error = Some((pass, index));
         self
     }
+
+    fn with_log(mut self, log: Rc<RefCell<Vec<String>>>) -> Self {
+        self.log = log;
+        self
+    }
 }
 
 impl DeviceMetadataInput<i32> for MetadataDevices {
     fn coordinates(&self) -> Result<DeviceCoordsIter<'_>, SourceError> {
+        let pass = self.coordinate_pass.get();
+        self.coordinate_pass.set(pass + 1);
+        self.log.borrow_mut().push(format!("coordinates:{pass}"));
+        let coordinates = self.coordinates.clone();
+        let log = self.log.clone();
+        let coordinate_error = self.coordinate_error;
+        Ok(Box::new(coordinates.into_iter().enumerate().map(
+            move |(index, coordinate)| {
+                log.borrow_mut().push(format!("coordinate:{pass}:{index}"));
+                if coordinate_error == Some((pass, index)) {
+                    return Err(SourceError::new(
+                        SourceErrorClass::ProviderError,
+                        format!("coordinate failure at pass {pass}, index {index}"),
+                    ));
+                }
+                Ok(coordinate)
+            },
+        )))
+    }
+
+    fn capture_devices(&self) -> Result<Vec<i32>, SourceError> {
+        self.log.borrow_mut().push("capture".to_owned());
+        Ok(self.values.clone())
+    }
+
+    fn coordinates_for_devices<'a>(
+        &'a self,
+        _devices: &'a [i32],
+    ) -> Result<DeviceCoordsIter<'a>, SourceError> {
         let pass = self.coordinate_pass.get();
         self.coordinate_pass.set(pass + 1);
         self.log.borrow_mut().push(format!("coordinates:{pass}"));
@@ -61,17 +96,87 @@ impl DeviceMetadataInput<i32> for MetadataDevices {
         Ok(self.values.len())
     }
 
-    fn as_device_grid_in_order(&self, order: &[usize]) -> Result<DeviceGrid<i32>, SourceError> {
-        self.log.borrow_mut().push(format!("convert:{order:?}"));
-        let values = order
-            .iter()
-            .map(|&index| {
-                self.values.get(index).copied().ok_or_else(|| {
-                    SourceError::new(SourceErrorClass::IndexError, "device index out of range")
-                })
-            })
-            .collect::<Result<Vec<_>, _>>()?;
-        DeviceGrid::from_vec(values, &[order.len()])
+    fn as_device_grid_in_order(&self, devices: &[i32]) -> Result<DeviceGrid<i32>, SourceError> {
+        self.log.borrow_mut().push(format!("convert:{devices:?}"));
+        let values = devices.to_vec();
+        DeviceGrid::from_vec(values, &[devices.len()])
+    }
+}
+
+#[derive(Debug)]
+struct IdentityDevice(usize);
+
+struct IdentityMetadataDevices {
+    live: Rc<RefCell<Vec<Arc<IdentityDevice>>>>,
+    coordinates: Vec<Option<Vec<BigInt>>>,
+    coordinate_pass: Cell<usize>,
+    mutate_on_key: bool,
+    mutate_on_len: bool,
+}
+
+impl IdentityMetadataDevices {
+    fn new(devices: Vec<Arc<IdentityDevice>>, coordinates: Vec<Option<Vec<BigInt>>>) -> Self {
+        Self {
+            live: Rc::new(RefCell::new(devices)),
+            coordinates,
+            coordinate_pass: Cell::new(0),
+            mutate_on_key: false,
+            mutate_on_len: false,
+        }
+    }
+
+    fn mutate_on_key(mut self) -> Self {
+        self.mutate_on_key = true;
+        self
+    }
+
+    fn mutate_on_len(mut self) -> Self {
+        self.mutate_on_len = true;
+        self
+    }
+}
+
+impl DeviceMetadataInput<Arc<IdentityDevice>> for IdentityMetadataDevices {
+    fn coordinates(&self) -> Result<DeviceCoordsIter<'_>, SourceError> {
+        let coordinates = self.coordinates.clone();
+        Ok(Box::new(coordinates.into_iter().map(Ok)))
+    }
+
+    fn capture_devices(&self) -> Result<Vec<Arc<IdentityDevice>>, SourceError> {
+        Ok(self.live.borrow().clone())
+    }
+
+    fn coordinates_for_devices<'a>(
+        &'a self,
+        _devices: &'a [Arc<IdentityDevice>],
+    ) -> Result<DeviceCoordsIter<'a>, SourceError> {
+        let pass = self.coordinate_pass.get();
+        self.coordinate_pass.set(pass + 1);
+        let coordinates = self.coordinates.clone();
+        let live = self.live.clone();
+        let mutate_on_key = self.mutate_on_key && pass == 0;
+        Ok(Box::new(coordinates.into_iter().enumerate().map(
+            move |(index, coordinate)| {
+                if mutate_on_key && index == 0 {
+                    live.borrow_mut()[0] = Arc::new(IdentityDevice(100));
+                }
+                Ok(coordinate)
+            },
+        )))
+    }
+
+    fn device_len(&self) -> Result<usize, SourceError> {
+        if self.mutate_on_len {
+            self.live.borrow_mut()[0] = Arc::new(IdentityDevice(200));
+        }
+        Ok(self.live.borrow().len())
+    }
+
+    fn as_device_grid_in_order(
+        &self,
+        devices: &[Arc<IdentityDevice>],
+    ) -> Result<DeviceGrid<Arc<IdentityDevice>>, SourceError> {
+        DeviceGrid::from_vec(devices.to_vec(), &[devices.len()])
     }
 }
 
@@ -193,14 +298,15 @@ fn v5e_four_by_four_requires_replica_mesh_shape() {
 
 #[test]
 fn v5e_four_by_four_preserves_repeated_len_and_mesh_max_order() {
+    let shared_log = Rc::new(RefCell::new(Vec::new()));
     let devices = MetadataDevices::new(
         ids_for_input_order(16),
         reversed_coords_for_shape(&[4, 4, 1]),
-    );
-    let shape_log = Rc::new(RefCell::new(Vec::new()));
+    )
+    .with_log(shared_log.clone());
     let shape = LoggedShape {
         values: vec![BigInt::from(16_u8)],
-        log: shape_log.clone(),
+        log: shared_log.clone(),
     };
     let mesh = _v5e_create_device_mesh(&shape, &devices).unwrap().unwrap();
     assert_sorted_mesh(
@@ -208,21 +314,22 @@ fn v5e_four_by_four_preserves_repeated_len_and_mesh_max_order() {
         &[0, 1, 2, 3, 7, 6, 5, 9, 10, 11, 15, 14, 13, 12, 8, 4],
     );
 
-    let events = devices.log.borrow();
+    let events = shared_log.borrow();
     assert_eq!(events.iter().filter(|event| *event == "len").count(), 3);
     let conversion = events
         .iter()
         .position(|event| event.starts_with("convert:"))
         .unwrap();
-    assert!(events.iter().position(|event| event == "len").unwrap() < conversion);
-    assert!(
-        shape_log
-            .borrow()
-            .iter()
-            .filter(|event| *event == "shape_len")
-            .count()
-            >= 2
-    );
+    let final_len = events[..conversion]
+        .iter()
+        .rposition(|event| event == "len")
+        .unwrap();
+    let max_shape = events[..final_len]
+        .iter()
+        .rposition(|event| event == "shape_len")
+        .unwrap();
+    assert!(max_shape < final_len);
+    assert!(final_len < conversion);
 }
 
 #[test]
@@ -268,7 +375,8 @@ fn metadata_passes_are_distinct_cached_and_source_ordered() {
 
     let events = log.borrow();
     assert_eq!(events[0], "coordinates:0");
-    assert_eq!(events[9], "coordinates:1");
+    assert_eq!(events[9], "capture");
+    assert_eq!(events[10], "coordinates:1");
     assert_eq!(
         events
             .iter()
@@ -297,6 +405,53 @@ fn metadata_passes_are_distinct_cached_and_source_ordered() {
         .unwrap();
     assert!(len_index > 16);
     assert!(convert_index > len_index);
+}
+
+#[test]
+fn second_pass_keeps_captured_identity_and_stable_equal_keys() {
+    let original = (0..8)
+        .map(|id| Arc::new(IdentityDevice(id)))
+        .collect::<Vec<_>>();
+    let equal_key_coordinates = vec![
+        Some(vec![0_u8.into(), 0_u8.into(), 0_u8.into()]),
+        Some(vec![0_u8.into(), 0_u8.into(), 0_u8.into()]),
+        Some(vec![1_u8.into(), 0_u8.into(), 0_u8.into()]),
+        Some(vec![1_u8.into(), 0_u8.into(), 0_u8.into()]),
+        Some(vec![0_u8.into(), 1_u8.into(), 1_u8.into()]),
+        Some(vec![0_u8.into(), 1_u8.into(), 1_u8.into()]),
+        Some(vec![1_u8.into(), 1_u8.into(), 1_u8.into()]),
+        Some(vec![1_u8.into(), 1_u8.into(), 1_u8.into()]),
+    ];
+    let devices = IdentityMetadataDevices::new(original.clone(), equal_key_coordinates.clone())
+        .mutate_on_key();
+    let mesh = _v5p_create_device_mesh(&[8_usize], &devices)
+        .unwrap()
+        .unwrap();
+    let sorted = mesh.to_vec().unwrap();
+    assert_eq!(
+        sorted.iter().map(|device| device.0).collect::<Vec<_>>(),
+        vec![0, 1, 3, 2, 6, 7, 5, 4]
+    );
+    let expected_order = [0_usize, 1, 3, 2, 6, 7, 5, 4];
+    assert!(
+        sorted
+            .iter()
+            .zip(expected_order)
+            .all(|(actual, expected)| Arc::ptr_eq(actual, &original[expected]))
+    );
+
+    let later_len =
+        IdentityMetadataDevices::new(original.clone(), equal_key_coordinates).mutate_on_len();
+    let mesh = _v5p_create_device_mesh(&[8_usize], &later_len)
+        .unwrap()
+        .unwrap();
+    let sorted = mesh.to_vec().unwrap();
+    assert!(
+        sorted
+            .iter()
+            .zip(expected_order)
+            .all(|(actual, expected)| Arc::ptr_eq(actual, &original[expected]))
+    );
 }
 
 #[test]
@@ -405,4 +560,50 @@ fn public_function_and_macro_forms_share_core_and_evaluate_once() {
         .unwrap()
         .unwrap();
     assert_eq!(root_mesh.to_vec().unwrap(), function_mesh.to_vec().unwrap());
+
+    let source_shape_calls = Cell::new(0_u8);
+    let source_device_calls = Cell::new(0_u8);
+    let source_devices = MetadataDevices::new(
+        ids_for_input_order(8),
+        reversed_coords_for_shape(&[2, 2, 2]),
+    );
+    let source_mesh = jax::macros::_src::mesh_utils::_v5e_create_device_mesh!(
+        {
+            source_shape_calls.set(source_shape_calls.get() + 1);
+            [8_usize]
+        },
+        {
+            source_device_calls.set(source_device_calls.get() + 1);
+            source_devices
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(source_shape_calls.get(), 1);
+    assert_eq!(source_device_calls.get(), 1);
+
+    let root_shape_calls = Cell::new(0_u8);
+    let root_device_calls = Cell::new(0_u8);
+    let root_devices = MetadataDevices::new(
+        ids_for_input_order(8),
+        reversed_coords_for_shape(&[2, 2, 2]),
+    );
+    let root_v5e_mesh = jax::_v5e_create_device_mesh!(
+        {
+            root_shape_calls.set(root_shape_calls.get() + 1);
+            [8_usize]
+        },
+        {
+            root_device_calls.set(root_device_calls.get() + 1);
+            root_devices
+        },
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(root_shape_calls.get(), 1);
+    assert_eq!(root_device_calls.get(), 1);
+    assert_eq!(
+        source_mesh.to_vec().unwrap(),
+        root_v5e_mesh.to_vec().unwrap()
+    );
 }
