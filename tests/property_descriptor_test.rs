@@ -25,6 +25,29 @@ struct Generic<T> {
     value: T,
 }
 
+struct WhereGetter<T> {
+    value: T,
+}
+
+impl<T> WhereGetter<T> {
+    #[inline]
+    #[jax::_src::linear_util::property]
+    pub fn borrowed<'a>(&'a self) -> &'a T
+    where
+        T: 'a,
+    {
+        &self.value
+    }
+
+    #[jax::_src::linear_util::property]
+    pub fn static_borrow(&self) -> &T
+    where
+        T: 'static,
+    {
+        &self.value
+    }
+}
+
 impl<T> Generic<T> {
     #[jax::_src::linear_util::property]
     pub fn value(&self) -> &T {
@@ -79,6 +102,20 @@ fn generic_monomorphizations_share_declaration_identity() {
 }
 
 #[test]
+fn method_lifetime_and_where_bounds_are_retained_by_descriptor_constructor() {
+    let owner = WhereGetter {
+        value: String::from("where-bound"),
+    };
+    let borrowed = WhereGetter::<String>::__jax_property_borrowed();
+    let borrowed_getter = _original_func(borrowed.as_callable()).expect("borrowed getter");
+    assert_eq!(borrowed_getter(&owner), "where-bound");
+
+    let static_borrow = WhereGetter::<String>::__jax_property_static_borrow();
+    let static_getter = _original_func(static_borrow.as_callable()).expect("static getter");
+    assert_eq!(static_getter(&owner), "where-bound");
+}
+
+#[test]
 fn same_named_getters_at_distinct_spans_are_distinct() {
     assert_ne!(
         SameNameA::__jax_property_value().identity(),
@@ -92,13 +129,11 @@ fn descriptor_equality_and_hash_use_declaration_identity() {
     let left = PropertyDescriptor::<SameNameA, _>::from_optional_getter(
         "property_descriptor_test:identity",
         "value",
-        PropertyKind::ReadOnly,
         Some(getter),
     );
     let right = PropertyDescriptor::<SameNameA, _>::from_optional_getter(
         "property_descriptor_test:identity",
         "value",
-        PropertyKind::Cached,
         None::<fn(&SameNameA) -> usize>,
     );
     assert_eq!(left, right);
@@ -110,7 +145,6 @@ fn missing_property_getter_fails_only_when_unwrapped() {
     let descriptor = PropertyDescriptor::<SameNameA, Getter>::from_optional_getter(
         "property_descriptor_test:missing",
         "value",
-        PropertyKind::ReadOnly,
         None,
     );
     let callable = descriptor.as_callable();
@@ -138,9 +172,7 @@ fn store_getters_are_annotated_without_changing_their_methods() {
 #[test]
 fn cached_callable_metadata_unwraps_without_claiming_caching() {
     let getter: fn(&SameNameA) -> usize = SameNameA::value;
-    let callable = PropertyCallable::CachedProperty {
-        func: Some(&getter),
-    };
+    let callable = PropertyCallable::CachedProperty { func: &getter };
     let original = _original_func(callable).expect("cached getter");
     assert_eq!(original(&SameNameA), 1);
 
