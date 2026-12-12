@@ -7,9 +7,11 @@ there is no whole-project completion claim.
 
 ## Current state
 
-Current live work: Primitive state implementation in its linked worktree,
-helper subtree completion audit, and Jaxpr traversal contract discovery; see
-`dispatch.md`. This follows the saved 428-test checkpoint and does not imply
+Current live work: exact-candidate Primitive state re-review, helper graph-gate
+preparation, and Jaxpr traversal implementation; see `dispatch.md`. The Primitive
+candidate `0f6f57b` is saved on its remote branch and in
+[draft PR #1](https://github.com/minhhhduc/jax/pull/1), pending acceptance and
+integration. This follows the saved 428-test checkpoint and does not imply
 native policy acceptance or a finished Primitive interpreter.
 
 Latest verified canonical state (superseding the historical counts below):
