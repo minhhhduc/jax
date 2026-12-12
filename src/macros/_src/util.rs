@@ -10,6 +10,22 @@ macro_rules! wrap_name {
 }
 
 #[macro_export]
+macro_rules! fun_name {
+    ($fun:expr $(,)?) => {{ $crate::_src::util::fun_name($fun, "<unnamed function>") }};
+    ($fun:expr, $default_name:expr $(,)?) => {{ $crate::_src::util::fun_name($fun, $default_name) }};
+}
+
+#[macro_export]
+macro_rules! fun_qual_name {
+    ($fun:expr $(,)?) => {{ $crate::_src::util::fun_qual_name($fun) }};
+}
+
+#[macro_export]
+macro_rules! maybe_named_axis {
+    ($axis:expr, $if_pos:expr, $if_named:expr $(,)?) => {{ $crate::_src::util::maybe_named_axis($axis, $if_pos, $if_named) }};
+}
+
+#[macro_export]
 macro_rules! canonicalize_axis {
     ($axis:expr, $num_dims:expr $(,)?) => {{ $crate::_src::util::canonicalize_axis($axis, $num_dims) }};
 }
@@ -132,8 +148,8 @@ macro_rules! ceil_of_ratio {
 
 pub use crate::{
     canonicalize_axis, canonicalize_axis_tuple, ceil_of_ratio, concatenate, fallible_ordered_set,
-    flatten, merge_lists, ordered_set, ordered_set_protocol, partition_list, split_list,
-    split_list_checked, stable_unique, stable_unique_fallible, stable_unique_protocol, subs_list,
-    subs_list2, subvals, tuple_delete, tuple_insert, tuple_update, unflatten, unzip2, unzip3,
-    wrap_name,
+    flatten, fun_name, fun_qual_name, maybe_named_axis, merge_lists, ordered_set,
+    ordered_set_protocol, partition_list, split_list, split_list_checked, stable_unique,
+    stable_unique_fallible, stable_unique_protocol, subs_list, subs_list2, subvals, tuple_delete,
+    tuple_insert, tuple_update, unflatten, unzip2, unzip3, wrap_name,
 };
