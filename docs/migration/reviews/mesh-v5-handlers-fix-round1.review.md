@@ -110,4 +110,3 @@ forms. The coordinator inspected this delta; it changes no production logic.
 The author reports 10 v5 plus 22 prior mesh tests, strict Clippy and format
 checks passing. Combined primary verification remains required before graph
 closure. No actionable production or bounded evidence finding remains.
-
