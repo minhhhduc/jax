@@ -6,8 +6,10 @@ Status: implemented bounded helper for JAX 0.12.1 at
 
 ## Source behavior preserved
 
-The Rust function accepts arbitrary-precision `BigInt` integers and `f64`
-values through `PprintBytesInput`, then follows the source sequence exactly:
+The Rust function accepts Python's `bool`/integer family as arbitrary-
+precision `BigInt` values, plus `f64`, through `PprintBytesInput`, then follows
+the source sequence exactly. `bool` is an `int` subtype in the source, so
+`False` renders `0.00B` and `True` renders `1.00B`:
 
 1. `num_bytes <= 0` returns `0.00B`.
 2. Otherwise it computes `floor(math.log(num_bytes, 1000))`, caps only the
@@ -57,7 +59,8 @@ was added.
 ## Verification
 
 `tests/util_pprint_bytes_test.rs` covers integer prefixes and rounding,
-negative exponent indexing, scaling-before-prefix error order, signed zero,
+boolean inputs and direct/bang boolean forwarding, negative exponent indexing,
+scaling-before-prefix error order, signed zero,
 NaN/infinity, exact rational half-ulp rounding, finite-maximum overflow
 threshold, huge integer logarithm followed by true-division overflow, and
 direct/bang expression evaluation once. The helper remains limited to

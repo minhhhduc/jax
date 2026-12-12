@@ -6,6 +6,8 @@ use jax::_src::util::{PprintBytesErrorClass, pprint_bytes};
 
 #[test]
 fn integer_prefixes_and_rounding_follow_logarithmic_source_order() {
+    assert_eq!(pprint_bytes(false).unwrap(), "0.00B");
+    assert_eq!(pprint_bytes(true).unwrap(), "1.00B");
     assert_eq!(pprint_bytes(0_i64).unwrap(), "0.00B");
     assert_eq!(pprint_bytes(-1_i64).unwrap(), "0.00B");
     assert_eq!(pprint_bytes(999_i64).unwrap(), "999.00B");
@@ -106,4 +108,9 @@ fn function_and_macro_forms_evaluate_the_input_once() {
     .unwrap();
     assert_eq!(forwarded, "1.00KB");
     assert_eq!(macro_count.get(), 1);
+
+    assert_eq!(
+        jax::macros::_src::util::pprint_bytes!(true).unwrap(),
+        "1.00B"
+    );
 }

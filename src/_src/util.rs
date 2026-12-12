@@ -53,6 +53,12 @@ impl From<f64> for PprintBytesInput {
     }
 }
 
+impl From<bool> for PprintBytesInput {
+    fn from(value: bool) -> Self {
+        Self::Integer(BigInt::from(u8::from(value)))
+    }
+}
+
 macro_rules! impl_pprint_bytes_integer {
     ($($ty:ty),+ $(,)?) => {
         $(
@@ -212,6 +218,9 @@ fn bigint_to_f64_checked(value: &BigInt) -> Option<f64> {
 /// This is deliberately a single rational rounding step.  Converting the
 /// integer quotient and then adding a separately rounded remainder can lose a
 /// half-ulp at the 53-bit boundary, which differs from Python's true division.
+/// The current caller supplies a selected SI denominator and therefore reaches
+/// only normal finite results or the overflow boundary; this helper is not a
+/// general subnormal-rational conversion API.
 fn rational_to_f64(numerator: &BigUint, denominator: &BigUint) -> Option<f64> {
     if numerator == &BigUint::from(0_u8) {
         return Some(0.0);
