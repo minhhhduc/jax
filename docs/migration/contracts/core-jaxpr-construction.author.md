@@ -50,7 +50,10 @@ the wrong field variant is rejected as a typed source error before
 unknown-key reporting. Legacy replacement retains the receiver's constants
 when `jaxpr` changes and `consts` is omitted or explicitly `None`.
 Opaque dynamic values use `JaxprField::with_source_repr` rather than inferred
-Rust debug output.
+Rust debug output. Deferred result paths use
+`ResultPaths::callable_with_repr` when public assertion diagnostics need to
+render the otherwise opaque callback identity; the normal Jaxpr constructor
+resolves callbacks before checking.
 
 Literal handles preserve allocation identity in Atom equality and retain raw
 values without NumPy conversion. Equation replacement shares unchanged

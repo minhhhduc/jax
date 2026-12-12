@@ -68,6 +68,64 @@ fn callable_is_evaluated_once_only_by_resolution_and_keeps_errors() {
 }
 
 #[test]
+fn fallible_checks_preserve_initial_and_callable_source_repr_boundaries() {
+    let initial = DebugInfo::new(
+        "jit",
+        "f",
+        Some(vec!["x".to_owned()]),
+        ResultPaths::initial(),
+    );
+    let initial_arg = initial.try_assert_arg_names(0).unwrap_err();
+    assert_eq!(initial_arg.class, SourceErrorClass::AssertionError);
+    assert_eq!(
+        initial_arg.to_string(),
+        "(0, DebugInfo(traced_for='jit', func_src_info='f', arg_names=('x',), result_paths=InitialResultPaths()))"
+    );
+    let initial_result = initial.try_assert_result_paths(1).unwrap_err();
+    assert_eq!(initial_result.class, SourceErrorClass::AssertionError);
+    assert_eq!(
+        initial_result.to_string(),
+        "(1, DebugInfo(traced_for='jit', func_src_info='f', arg_names=('x',), result_paths=InitialResultPaths()))"
+    );
+
+    let callable = DebugInfo::new(
+        "jit",
+        "f",
+        Some(vec!["x".to_owned()]),
+        ResultPaths::callable_with_repr(
+            || Ok(vec!["result".to_owned()]),
+            || Ok("source_callable_repr()".to_owned()),
+        ),
+    );
+    let callable_error = callable.try_assert_result_paths(0).unwrap_err();
+    assert_eq!(callable_error.class, SourceErrorClass::AssertionError);
+    assert_eq!(
+        callable_error.to_string(),
+        "(0, DebugInfo(traced_for='jit', func_src_info='f', arg_names=('x',), result_paths=source_callable_repr()))"
+    );
+
+    let repr_failure = DebugInfo::new(
+        "jit",
+        "f",
+        None,
+        ResultPaths::callable_with_repr(
+            || Ok(Vec::new()),
+            || {
+                Err(SourceError::with_cause(
+                    SourceErrorClass::ProviderError,
+                    "callable repr failed",
+                    std::io::Error::other("repr cause"),
+                ))
+            },
+        ),
+    );
+    let error = repr_failure.try_assert_result_paths(1).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ProviderError);
+    assert!(std::error::Error::source(&error).is_some());
+    assert_eq!(error.to_string(), "callable repr failed");
+}
+
+#[test]
 fn source_name_and_location_parsing_preserve_spacing_and_bigints() {
     let debug = DebugInfo::new(
         "jit",
