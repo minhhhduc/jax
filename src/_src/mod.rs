@@ -13,6 +13,7 @@ pub mod lib;
 pub mod linear_util;
 pub mod logging_config;
 pub mod lru_cache;
+pub mod mesh_utils;
 pub mod monitoring;
 pub mod path;
 pub mod source_info_util;
