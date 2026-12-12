@@ -33,6 +33,12 @@ Before translating any Python decorator or decorator factory, read the canonical
   runtime dependency. Rust JAX must be independent of it, and `jax.numpy`
   remains fully required. Investigate the behavior of individual NumPy usages
   in JAX; ask the user if their handling remains unresolved.
+- The `mesh_utils.py` host-array boundary is already approved in R-21: reuse
+  Rust `ndarray` and add only a thin DeviceGrid/provider compatibility layer.
+  Read [host device grids](../../../docs/architectures/host-device-grids.md).
+  Do not reopen that dependency choice or write a new reshape/view/stride
+  engine. Preserve device identity, source aliases/copies, errors, and operation
+  order; `jax.numpy` and native numerical execution remain separate scope.
 - Preserve validation, shapes, dtypes, promotion, effects, errors, and transformation composition. Do not substitute eager calculations for tracing or AD semantics merely to produce a working example.
 - Keep native algorithms in their existing implementation. Consult [integrate-jax-native](../integrate-jax-native/SKILL.md) at native boundaries.
 - Provide function and function-like macro forms, plus attribute macros for decorator usage, through one shared implementation. Preserve options/defaults, expression evaluation count/order, macro hygiene, and stacked transformation order.

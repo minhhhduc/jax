@@ -52,6 +52,7 @@ The final target covers the entire agreed API scope, beyond a subset such as `ji
 | R-18 | Declare the project complete only when the full Python inventory is covered, every node of the full-scope depgraph working graph is deactive, and a current Rust-only GitNexus check/review has no unresolved findings. Rust builds and behavior tests must also pass; a partial graph, filtered index, stub, or blanket state change cannot satisfy completion. |
 | R-19 | When the handling of a source construct or dependency is unresolved, ask the user before choosing a solution. This explicitly includes imports such as NumPy: do not silently remove them, select a replacement library, or change their behavior. Keep dependent work pending while continuing independent work. Existing source-defined, established technical decisions remain usable. |
 | R-20 | The Rust JAX implementation must be independent of external NumPy; porting the NumPy library is outside this project. JAX's own `jax.numpy` remains fully in scope and must preserve JAX tracing, transformation, and native execution behavior. Investigate individual external-NumPy usages in JAX to preserve their required behavior without adding a NumPy runtime; ask the user when the handling is unresolved. |
+| R-21 | For the external NumPy host-array operations used by `mesh_utils.py`, use Rust `ndarray` for the array operations and a thin `DeviceGrid` wrapper for JAX-specific identity, provider, and compatibility behavior. Reuse ndarray reshape, transpose, views, strides, and indexing instead of writing a new array engine. Preserve source view/copy behavior, device identity, errors, conversion order, and integer arithmetic semantics through the wrapper. This user-approved boundary does not port or require NumPy, replace `jax.numpy`, or implement a traced JAX array or native backend. |
 
 ## Functional areas to inventory
 
@@ -106,6 +107,7 @@ ported and Rust JAX must stand independently of it, while `jax.numpy` must
 exist in full. The earlier NumPy-wide implementation alternatives are
 superseded by R-20. Individual unresolved host-value/coercion operations still
 require source investigation and a concrete question before choosing their
-handling; no replacement dependency has been selected.
+handling. R-21 selects Rust `ndarray` with a thin DeviceGrid/provider wrapper
+for host mesh-array operations; this is separate from `jax.numpy` execution.
 
 Confirmed: no Python, translation of all Python, an upstream-like path structure, APIs close to Python, and parallel function/macro forms with attribute macros for decorators. Crates/FFI tooling, detailed API signatures and macro option syntax, representations of other dynamic Python features, and performance commitments remain undecided.
