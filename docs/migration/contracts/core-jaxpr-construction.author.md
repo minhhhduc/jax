@@ -1,6 +1,7 @@
 # Core Jaxpr construction implementation
 
-Status: bounded construction/sharing slice implemented. Full Jaxpr tracing,
+Status: bounded construction/sharing slice implemented and constructor
+validation/replacement diagnostics fixed. Full Jaxpr tracing,
 equation effect resolution, primitive evaluation, pretty printing, native
 contexts, and external-NumPy literal operations remain active frontiers.
 
@@ -33,7 +34,14 @@ routes through the normal constructor, freshening structure lists while
 sharing unchanged effects/debug metadata. Input/output name invalidation uses
 list content identity semantics. Named replacement preserves normal
 constructor-before-unknown-key ordering and legacy unknown-key-before-legacy
-construction ordering.
+construction ordering. Explicit normal replacement `consts=None` normalizes
+to an empty constants list, while legacy `jaxpr=` replacement keeps the
+source's `None`-means-current-constants behavior. Debug name/result count
+checks are fallible and return a classified `AssertionError` source error
+instead of unwinding. Dynamic replacement accepts ordered keyword entries;
+unknown diagnostics retain entry order and use each `JaxprField`'s
+source-representation boundary. A recognized keyword paired with the wrong
+field variant is rejected as a typed source error before unknown-key reporting.
 
 Literal handles preserve allocation identity in Atom equality and retain raw
 values without NumPy conversion. Equation replacement shares unchanged
@@ -44,7 +52,7 @@ pretty-print/hash providers are intentionally not faked.
 ## Verification
 
 - `cargo fmt --all -- --check`
-- `cargo test --test core_jaxpr_test` (5 passed)
+- `cargo test --test core_jaxpr_test` (10 passed)
 - `cargo clippy --test core_jaxpr_test -- -D warnings`
 
 The focused tests cover check-read count, debug shifts and result-path order,
@@ -52,3 +60,6 @@ const/invar slice-container identity, legacy/`with_consts` sharing and copied
 constants, normal replacement freshening/debug sharing/content invalidation,
 legacy and normal unknown-key order, map callback sharing, literal identity,
 and equation replacement identity.
+The regression additions cover explicit `consts=None`, non-panicking
+classified count failures, ordered/value-preserving unknown diagnostics, and
+malformed recognized field variants.
