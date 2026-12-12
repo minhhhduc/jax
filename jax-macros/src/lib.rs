@@ -19,6 +19,26 @@ fn jax_crate_path() -> proc_macro2::TokenStream {
     }
 }
 
+fn has_explicit_derive(attrs: &[syn::Attribute], trait_name: &str) -> bool {
+    attrs
+        .iter()
+        .filter(|attribute| attribute.path().is_ident("derive"))
+        .filter_map(|attribute| {
+            let Meta::List(list) = &attribute.meta else {
+                return None;
+            };
+            Punctuated::<syn::Path, Token![,]>::parse_terminated
+                .parse2(list.tokens.clone())
+                .ok()
+        })
+        .flatten()
+        .any(|path| {
+            path.segments
+                .last()
+                .is_some_and(|segment| segment.ident == trait_name)
+        })
+}
+
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum InitMode {
     Generated,
@@ -272,6 +292,27 @@ pub fn dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
         .into();
     }
 
+    if options.eq == EqMode::Derive
+        && (has_explicit_derive(&item.attrs, "PartialEq") || has_explicit_derive(&item.attrs, "Eq"))
+    {
+        return syn::Error::new_spanned(
+            &item,
+            "dataclass eq = derive conflicts with explicit PartialEq/Eq derive; use `eq = preserve`",
+        )
+        .into_compile_error()
+        .into();
+    }
+    if matches!(options.repr, ReprMode::SourceBool | ReprMode::RustDebug)
+        && has_explicit_derive(&item.attrs, "Debug")
+    {
+        return syn::Error::new_spanned(
+            &item,
+            "dataclass repr generation conflicts with explicit Debug derive; use `repr = preserve`",
+        )
+        .into_compile_error()
+        .into();
+    }
+
     let mut infos = Vec::new();
     for field in fields.named.iter_mut() {
         let Some(ident) = field.ident.clone() else {
@@ -302,6 +343,18 @@ pub fn dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
             .into_compile_error()
             .into();
         }
+    }
+
+    if options.init == InitMode::Generated
+        && infos.iter().all(|field| field.default.is_some())
+        && has_explicit_derive(&item.attrs, "Default")
+    {
+        return syn::Error::new_spanned(
+            &item,
+            "dataclass generated Default conflicts with explicit Default derive; remove the derive or use `init = preserve`",
+        )
+        .into_compile_error()
+        .into();
     }
 
     if options.hash == HashMode::Preserve && options.eq == EqMode::None {
@@ -379,11 +432,30 @@ pub fn dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
             let name = &field.ident;
             quote!(self.#name == other.#name)
         });
+        let mut partial_eq_generics = item.generics.clone();
+        for field in &infos {
+            let ty = &field.ty;
+            partial_eq_generics
+                .make_where_clause()
+                .predicates
+                .push(syn::parse_quote!(#ty: ::core::cmp::PartialEq));
+        }
+        let (partial_eq_impl_generics, partial_eq_type_generics, partial_eq_where_clause) =
+            partial_eq_generics.split_for_impl();
+        let mut eq_generics = item.generics.clone();
+        for field in &infos {
+            let ty = &field.ty;
+            eq_generics
+                .make_where_clause()
+                .predicates
+                .push(syn::parse_quote!(#ty: ::core::cmp::Eq));
+        }
+        let (eq_impl_generics, eq_type_generics, eq_where_clause) = eq_generics.split_for_impl();
         quote! {
-            impl #impl_generics ::core::cmp::PartialEq for #ident #type_generics #where_clause {
+            impl #partial_eq_impl_generics ::core::cmp::PartialEq for #ident #partial_eq_type_generics #partial_eq_where_clause {
                 fn eq(&self, other: &Self) -> bool { true #(&& #fields)* }
             }
-            impl #impl_generics ::core::cmp::Eq for #ident #type_generics #where_clause {}
+            impl #eq_impl_generics ::core::cmp::Eq for #ident #eq_type_generics #eq_where_clause {}
         }
     } else {
         quote!()
