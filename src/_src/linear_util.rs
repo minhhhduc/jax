@@ -49,6 +49,8 @@ pub trait KeyPathProvider {
 pub enum StoreHandlerContext {
     /// The comparison or truthiness provider failed.
     Provider(Arc<dyn std::error::Error + Send + Sync>),
+    /// The exception active while a source `raise ... from None` was issued.
+    Implicit(Arc<dyn std::error::Error + Send + Sync>),
     /// A false comparison handled the original occupied exception.
     Occupied(Arc<StoreException>),
 }
@@ -58,7 +60,7 @@ impl StoreHandlerContext {
     pub fn provider_error(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Provider(error) => Some(error.as_ref()),
-            Self::Occupied(_) => None,
+            Self::Implicit(_) | Self::Occupied(_) => None,
         }
     }
 
@@ -70,8 +72,16 @@ impl StoreHandlerContext {
     /// Return the original occupied exception handled by a false comparison.
     pub fn occupied_error(&self) -> Option<&StoreException> {
         match self {
-            Self::Provider(_) => None,
+            Self::Provider(_) | Self::Implicit(_) => None,
             Self::Occupied(error) => Some(error),
+        }
+    }
+
+    /// Return a source exception retained as implicit context.
+    pub fn implicit_error(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Implicit(error) => Some(error.as_ref()),
+            Self::Provider(_) | Self::Occupied(_) => None,
         }
     }
 }
@@ -122,6 +132,22 @@ impl StoreException {
     fn empty() -> Self {
         Self {
             message: "Store empty",
+            handler_context: None,
+            suppress_context: false,
+        }
+    }
+
+    fn neither_store_occupied() -> Self {
+        Self {
+            message: "neither store occupied",
+            handler_context: None,
+            suppress_context: true,
+        }
+    }
+
+    fn both_stores_occupied() -> Self {
+        Self {
+            message: "both stores occupied",
             handler_context: None,
             suppress_context: false,
         }
@@ -248,6 +274,56 @@ impl<T> Store<T> {
 impl<T> Default for Store<T> {
     fn default() -> Self {
         Self::new()
+    }
+}
+
+/// Merge two source auxiliary-store reads in source order.
+///
+/// The first callback runs exactly once. A `StoreException` from it means the
+/// second callback must be attempted; any other error propagates immediately.
+/// A successful first read still probes the second callback once to ensure it
+/// is empty. Concrete error identity is retained in the boxed provider
+/// boundary, while StoreException classification uses downcasting rather than
+/// display text.
+pub fn merge_linear_aux<T, F1, F2, E1, E2>(
+    aux1: F1,
+    aux2: F2,
+) -> Result<(bool, Arc<T>), Box<dyn std::error::Error + Send + Sync>>
+where
+    F1: FnOnce() -> Result<Arc<T>, E1>,
+    F2: FnOnce() -> Result<Arc<T>, E2>,
+    E1: std::error::Error + Send + Sync + 'static,
+    E2: std::error::Error + Send + Sync + 'static,
+{
+    match aux1() {
+        Ok(out1) => match aux2() {
+            Ok(_out2) => Err(Box::new(StoreException::both_stores_occupied())),
+            Err(error) if is_store_exception(&error) => Ok((true, out1)),
+            Err(error) => Err(Box::new(error)),
+        },
+        Err(error) if is_store_exception(&error) => match aux2() {
+            Ok(out2) => Ok((false, out2)),
+            Err(error) if is_store_exception(&error) => {
+                let neither = StoreException::neither_store_occupied()
+                    .with_context(StoreHandlerContext::Implicit(Arc::new(error)));
+                Err(Box::new(neither))
+            }
+            Err(error) => Err(Box::new(error)),
+        },
+        Err(error) => Err(Box::new(error)),
+    }
+}
+
+fn is_store_exception<E: std::error::Error + 'static>(error: &E) -> bool {
+    let mut current: &(dyn std::error::Error + 'static) = error;
+    loop {
+        if current.downcast_ref::<StoreException>().is_some() {
+            return true;
+        }
+        let Some(source) = current.source() else {
+            return false;
+        };
+        current = source;
     }
 }
 

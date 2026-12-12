@@ -11,6 +11,11 @@ macro_rules! linear_util_equal_store {
 }
 
 #[macro_export]
+macro_rules! linear_util_merge_linear_aux {
+    ($aux1:expr, $aux2:expr $(,)?) => {{ $crate::_src::linear_util::merge_linear_aux($aux1, $aux2) }};
+}
+
+#[macro_export]
 macro_rules! linear_util_empty_store_value {
     () => {{ $crate::_src::linear_util::empty_store_value() }};
 }
@@ -59,5 +64,6 @@ pub use crate::{
     linear_util_debug_info as debug_info, linear_util_empty_store_value as empty_store_value,
     linear_util_equal_store as equal_store,
     linear_util_initial_result_paths as initial_result_paths,
+    linear_util_merge_linear_aux as merge_linear_aux,
     linear_util_missing_debug_info as missing_debug_info, linear_util_store as store,
 };
