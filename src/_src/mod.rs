@@ -10,6 +10,7 @@ pub mod effects;
 pub mod frozen_dict;
 pub mod hardware_utils;
 pub mod lib;
+pub mod linear_util;
 pub mod logging_config;
 pub mod lru_cache;
 pub mod monitoring;

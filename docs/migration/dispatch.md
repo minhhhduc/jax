@@ -16,14 +16,21 @@ Current production work:
   is independent of it and `jax.numpy` remains fully required. The earlier
   NumPy-wide alternatives are superseded. Individual unresolved operations
   still need investigation and a user question before choosing their handling.
-- Root rechecked the live registry on the latest user continuation: the three
-  currently listed workers were running and were retained without restart.
-- `pjrt_plugin_init`: implementing the native initialization ABI adapter and
-  real C fixtures using independently accepted PJRT error transport.
-- `review_ordered_protocol`: re-reviewing the delivered second-probe P2 fix
-  and its two new stateful regressions; the author reports 33 focused tests.
-- `core_ir_contract`: researching concrete central IR/tracing contracts from
-  the exact current `Jaxpr`, variable, literal, and abstract-value source.
+- Root explicitly dispatched each current worker into its assigned worktree.
+  Earlier completed assignments are historical, not assumed still running.
+- `core_ir_identity` works in `.worktrees/core-ir` on `work/core-ir`, fixing
+  eight independently confirmed findings in the first identity/provider slice.
+  The initial WIP commit `eb675c6` is on GitHub and is not integrated.
+- `review_pjrt_attributes` reviews the delivered `9626f5a` native attributes
+  commit in `.worktrees/pjrt-native` on `work/pjrt-native`.
+- `review_linear_debug_info` re-reviews the metadata fix `b8ac772` in
+  `.worktrees/debug-info` on `work/debug-info`. Its first review found three
+  source-fidelity issues; the author reports all three fixed.
+- All three feature branches have WIP code checkpoints on GitHub and remain
+  unintegrated until their independent review gates pass.
+- PJRT initialization and the final ordered-set second-probe regression now
+  have independent bounded acceptance. The central IR contract is complete
+  as a source research handoff; its implementation nodes remain active.
 - The axis/name completion review is accepted and its three-root mutation is
   complete. Root independently verified all 13 new and 106 retained node IDs,
   every edge-state rule, active crossings/parent, and unchanged reference hash.
@@ -40,22 +47,24 @@ Current production work:
 - The final MSYS DWORD/signal fix, UUID, and ResultStore scoped fixes have
   independent acceptance; their remaining cross-target/provider limits stay active.
 
-The latest canonical working state is 119 deactive / 285,415 active nodes,
-100 deactive / 355,047 active edges, revision
-`89761568db5abe691d9e91dc3dfa9a86a609f15bb0adcb83e3cc581561c6376c`.
-All five axis/name crossing edges and the containing util file remain active.
-Receipt: `.degraph/util-axis-deactivation-20261212.json`.
+The latest canonical working state is 121 deactive / 285,413 active nodes,
+101 deactive / 355,046 active edges, revision
+`09a55fbdb315011d3bcf85db1fa7bdbd4c965b6673e089c1e3c71eee62ce43f1`.
+The latest transaction adds only two `stable_unique` nodes and retains the
+prior 119. The util parent, active crossings, `OrderedSet`, and all branch-only
+work remain active. Receipt:
+`.degraph/stable-unique-deactivation-20261212.json`.
 
 | Status | Agent/owner | Scope and where to observe |
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. Observe the [master plan](../superpowers/plans/2026-12-10-full-jax-port.md), [queue](work-queue.md), and [canonical decorator/macro map](decorator-macro-map.md). |
-| In progress | `pjrt_plugin_init` | Native initialization adapter and fixtures; preserved native registry binding remains active. |
-| In progress | `review_ordered_protocol` | Independent re-review of the delivered second-probe fix and source-state regressions. |
-| In progress | `core_ir_contract` | Concrete central IR/tracing dependency contracts and next implementation slice. |
+| In progress | `core_ir_identity` | `work/core-ir`: fix all eight independent review findings before integration. |
+| In progress | `review_pjrt_attributes` | `work/pjrt-native`: independent review of attributes commit `9626f5a`. |
+| In progress | `review_linear_debug_info` | `work/debug-info`: independent re-review of metadata fix `b8ac772`. |
 | Bounded review complete | Axis and loader reviewers | Accepted axis/index diagnostics and loader round 3; broader core/native capabilities stay active. |
 | Bounded review complete | `review_pjrt_error` | Accepted native error transport and 25 focused jaxlib tests/doc checks; no real backend claim. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; cross-target/native locale limits remain active. |
-| Bounded graph verified | Root leader | 119 completion IDs verified; unimplemented parents, callers, and native capabilities remain active. |
+| Bounded graph verified | Root leader | 121 completion IDs verified; unimplemented parents, callers, and native capabilities remain active. |
 
 Completed bounded artifacts are recorded in the history and verification
 sections below, not as current agent assignments.
@@ -67,6 +76,16 @@ unchanged upstream checksums. This is evidence for the frozen snapshot, not
 acceptance of open semantic review findings. Receipts:
 `.gitnexus/rust-jax/leader-workspace-error-ordered-summary-20261212.json` and
 `.gitnexus/rust-jax/analyze-rust-guard-error-ordered-20261212.json`.
+
+The subsequent checkpoint passed 337 tests across 39 result summaries,
+workspace formatting, and strict workspace Clippy. Git commit `94f1982`
+records 274 audited project files, and root verified both `main` and
+`work/jax-0.12.1-port` at that exact commit on the private
+[`minhhhduc/jax`](https://github.com/minhhhduc/jax) remote. The primary checkout
+now uses the port integration branch. No `/jax/`, graph/index, build output,
+or linked worktree content is tracked. See [git-worktrees](git-worktrees.md)
+for ownership and integration rules. Evidence:
+`.gitnexus/rust-jax/leader-workspace-plugin-checkpoint-summary-20261212.json`.
 
 ## Earlier checkpoints and connection recovery
 

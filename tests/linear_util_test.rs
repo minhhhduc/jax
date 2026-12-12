@@ -1,0 +1,179 @@
+use std::sync::{Arc, Mutex};
+
+use jax::_src::core::{SourceError, SourceErrorClass};
+use jax::_src::deprecations;
+use jax::_src::linear_util::{
+    DebugInfo, DebugInfoReplacement, KeyPathProvider, ResultPaths, clean_keystr_arg_names,
+    initial_result_paths, missing_debug_info,
+};
+use jax::macros::_src::linear_util::{
+    clean_keystr_arg_names as clean_keystr_arg_names_macro,
+    initial_result_paths as initial_result_paths_macro,
+};
+use num_bigint::BigInt;
+
+#[derive(Clone)]
+struct Paths(Vec<String>);
+
+impl KeyPathProvider for Paths {
+    fn generate_key_paths(&self) -> Result<Vec<String>, SourceError> {
+        Ok(self.0.clone())
+    }
+}
+
+#[test]
+fn marker_is_a_singleton_and_macros_forward() {
+    let first = initial_result_paths();
+    let second = initial_result_paths_macro!();
+    assert!(first.is_same(&second));
+    assert_eq!(
+        clean_keystr_arg_names("[<flat index 0>][<flat index 12>]"),
+        "[0][12]"
+    );
+    assert_eq!(clean_keystr_arg_names_macro!("<flat index 3>"), "3");
+}
+
+#[test]
+fn callable_is_evaluated_once_only_by_resolution_and_keeps_errors() {
+    let calls = Arc::new(Mutex::new(0_u8));
+    let seen = Arc::clone(&calls);
+    let debug = DebugInfo::new(
+        "jit",
+        "f at source.rs:12",
+        Some(vec!["x".to_owned()]),
+        ResultPaths::callable(move || {
+            *seen.lock().unwrap() += 1;
+            Ok(vec!["result".to_owned()])
+        }),
+    );
+    let resolved = debug.resolve_result_paths().unwrap();
+    assert_eq!(*calls.lock().unwrap(), 1);
+    assert_eq!(resolved.safe_result_paths(1), vec!["result"]);
+    assert_eq!(*calls.lock().unwrap(), 1);
+
+    let failure = DebugInfo::new(
+        "jit",
+        "f",
+        None,
+        ResultPaths::callable(move || {
+            Err(SourceError::new(
+                SourceErrorClass::ProviderError,
+                "provider failed",
+            ))
+        }),
+    );
+    let error = failure.resolve_result_paths().unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ProviderError);
+    assert_eq!(error.to_string(), "provider failed");
+}
+
+#[test]
+fn source_name_and_location_parsing_preserve_spacing_and_bigints() {
+    let debug = DebugInfo::new(
+        "jit",
+        "old  at file name:١٢٣٤٥٦٧٨٩٠١٢٣٤٥٦٧٨٩٠",
+        None,
+        ResultPaths::Unknown,
+    );
+    assert_eq!(debug.func_name(), "old");
+    assert_eq!(debug.func_filename(), None);
+
+    let debug = DebugInfo::new("jit", "old at file:name:12", None, ResultPaths::Unknown);
+    assert_eq!(debug.func_filename().as_deref(), Some("file:name"));
+    assert_eq!(debug.func_lineno(), Some(BigInt::from(12_u8)));
+    assert_eq!(
+        debug.replace_func_name("new").func_src_info().as_ref(),
+        "new at file:name:12"
+    );
+}
+
+#[test]
+fn source_regex_newline_and_cleaning_edges_match_python() {
+    let embedded_newline = DebugInfo::new("jit", "f at file\nname:12", None, ResultPaths::Unknown);
+    assert_eq!(embedded_newline.func_filename(), None);
+    assert_eq!(embedded_newline.func_lineno(), None);
+
+    let terminal_newline = DebugInfo::new("jit", "f at file:12\n", None, ResultPaths::Unknown);
+    assert_eq!(terminal_newline.func_filename().as_deref(), Some("file"));
+    assert_eq!(terminal_newline.func_lineno(), Some(BigInt::from(12_u8)));
+
+    let multiple_terminal_newlines =
+        DebugInfo::new("jit", "f at file:12\n\n", None, ResultPaths::Unknown);
+    assert_eq!(multiple_terminal_newlines.func_filename(), None);
+    assert_eq!(multiple_terminal_newlines.func_lineno(), None);
+
+    assert_eq!(clean_keystr_arg_names("a<flat index >b"), "a<flat index >b");
+    assert_eq!(clean_keystr_arg_names("a<flat index ١>b"), "a١b");
+}
+
+#[test]
+fn safety_checks_are_asymmetric_like_source() {
+    let debug = DebugInfo::new(
+        "jit",
+        "f",
+        Some(vec!["x".to_owned(), "y".to_owned()]),
+        ResultPaths::known(["a", "b"]),
+    );
+    assert_eq!(debug.safe_arg_names(2), vec!["x", "y"]);
+    assert_eq!(
+        debug.filter_arg_names(&[true, false]),
+        Some(vec!["x".to_owned()])
+    );
+    assert_eq!(debug.safe_result_paths(2), vec!["a", "b"]);
+    assert_eq!(
+        debug.filter_result_paths(&[true]),
+        Some(vec!["a".to_owned()])
+    );
+    assert_eq!(debug.with_unknown_names().safe_arg_names(1), vec![""]);
+    assert_eq!(debug.with_unknown_names().safe_result_paths(1), vec![""]);
+}
+
+#[test]
+fn provider_controls_result_tree_and_errors_are_not_normalized() {
+    let debug = DebugInfo::new("jit", "f", None, ResultPaths::Unknown);
+    let paths = Paths(vec!["[<flat index 0>]".to_owned(), "['x']".to_owned()]);
+    let result = debug.set_result_paths(&paths).unwrap();
+    assert_eq!(
+        result.safe_result_paths(2),
+        vec!["result[0]", "result['x']"]
+    );
+}
+
+#[test]
+fn missing_info_uses_shared_warning_provider_and_promotion() {
+    deprecations::clear_warnings();
+    deprecations::set_warning_filter(deprecations::WarningFilter::Always);
+    let debug = missing_debug_info("core.Jaxpr").unwrap();
+    assert_eq!(debug.func_name(), "<missing_debug_info>");
+    let warnings = deprecations::take_warnings();
+    assert_eq!(warnings.len(), 1);
+    assert_eq!(warnings[0].category, "DeprecationWarning");
+    assert!(
+        warnings[0]
+            .message
+            .starts_with("core.Jaxpr is missing a DebugInfo object.")
+    );
+
+    deprecations::set_warning_filter(deprecations::WarningFilter::Error);
+    let error = missing_debug_info("core.Jaxpr").unwrap_err();
+    assert_eq!(
+        error.class,
+        deprecations::ErrorClass::Custom("DeprecationWarning".to_owned())
+    );
+    deprecations::reset_warning_filter();
+    deprecations::clear_warnings();
+}
+
+#[test]
+fn replacement_shares_unchanged_named_tuple_fields() {
+    let debug = DebugInfo::new("jit", "f", Some(vec!["x".to_owned()]), ResultPaths::Unknown);
+    let replaced = debug.replace(DebugInfoReplacement {
+        func_src_info: Some("g".to_owned()),
+        ..DebugInfoReplacement::default()
+    });
+    assert!(Arc::ptr_eq(debug.traced_for(), replaced.traced_for()));
+    assert!(Arc::ptr_eq(
+        debug.arg_names().unwrap(),
+        replaced.arg_names().unwrap()
+    ));
+}

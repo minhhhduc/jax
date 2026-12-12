@@ -208,12 +208,15 @@ through `$crate` with each input expression appearing once.
 | `unzip2`, `unzip3`, `subvals`, `split_list`, `split_list_checked`, `partition_list`, `merge_lists`, `subs_list` | Same names under `jax::_src::util` and the macro namespace | `util-sequences-fix-round1.review.md`; reviewed sequence slice, with typed values and explicit cloning adaptation |
 | `subs_list2`, `concatenate`, `flatten`, `unflatten`, `tuple_insert`, `tuple_delete`, `tuple_update`, `ceil_of_ratio` | Same names under `jax::_src::util` and the macro namespace | `util-sequences-round2.review.md` and `util-bool-index.review.md`; reviewed pure helper slice; `flatten` remains a function alias |
 | `wrap_name`, `canonicalize_axis`, `canonicalize_axis_tuple` | Same names under `jax::_src::util` and the macro namespace | `util-axis-fix-round1.review.md` and `util-index-diagnostics.review.md`; reviewed axis/name slice; tuple macro accepts the source default or explicit `allow_duplicate` and shares the option core |
+| `stable_unique` | `stable_unique`, `stable_unique_protocol`, `stable_unique_fallible`, with matching bang forms under the same namespaces | `util-ordered-collections-fix-round1.review.md`; eager ordered unique values, static adapter and fallible hash/equality/iterator forms share their documented cores |
 
 The cited review artifacts are in `docs/migration/reviews/`. Their scoped
 acceptance does not cover untranslated callers, arrays, native providers, or
-the entire utility module. `stable_unique!` and `ordered_set!` also exist,
-but their fallible hash/equality protocol frontier is still under implementation
-and review; they are not verified complete mappings in this table.
+the entire utility module. `ordered_set!`, `ordered_set_protocol!`, and
+`fallible_ordered_set!` also have bounded constructor/protocol review in
+`util-ordered-collections-fix-round1.review.md`. The `OrderedSet` class
+subtree is not included in the separate `stable_unique` graph transaction;
+no whole-util or caller completion follows from these macro mappings.
 
 `jax._src.lib.check_jaxlib_version` maps to
 `jax::_src::lib::check_jaxlib_version` and

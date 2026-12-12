@@ -416,3 +416,14 @@ verified the unchanged immutable reference checksum, and retained all five
 crossing edges and the util file parent as active. Receipt:
 `.degraph/util-axis-deactivation-20261212.json`. Earlier counts above are
 historical transaction checkpoints, not the current state.
+
+The subsequent `stable_unique` transaction adds exactly two reviewed nodes
+and retains the prior 119. Current verified counts are 121 deactive /
+285,413 active nodes and 101 deactive / 355,046 active edges, revision
+`09a55fbdb315011d3bcf85db1fa7bdbd4c965b6673e089c1e3c71eee62ce43f1`.
+All node states and edge rules were checked, the reference checksum is
+unchanged, and the function's containing-file crossing remains active.
+`OrderedSet` and the util file were not included in this approved transaction.
+Scoped Rust/native source hashes and an empty source diff from the indexed
+commit establish freshness despite a documentation-only HEAD advance.
+Receipt: `.degraph/stable-unique-deactivation-20261212.json`.
