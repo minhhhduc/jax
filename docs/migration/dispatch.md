@@ -50,13 +50,14 @@ Current production work:
 - The final MSYS DWORD/signal fix, UUID, and ResultStore scoped fixes have
   independent acceptance; their remaining cross-target/provider limits stay active.
 
-The latest canonical working state is 121 deactive / 285,413 active nodes,
-101 deactive / 355,046 active edges, revision
-`09a55fbdb315011d3bcf85db1fa7bdbd4c965b6673e089c1e3c71eee62ce43f1`.
-The latest transaction adds only two `stable_unique` nodes and retains the
-prior 119. The util parent, active crossings, `OrderedSet`, and all branch-only
-work remain active. Receipt:
-`.degraph/stable-unique-deactivation-20261212.json`.
+The latest canonical working state is 135 deactive / 285,399 active nodes,
+114 deactive / 355,033 active edges, revision
+`b7a28e2d765db6def1206f49cdf41986e5a237eb11ee44ac0e3b950b0f477f8e`.
+The latest transaction adds only 14 `Scope`/`Transform`/`new_name_stack` nodes
+and retains the prior 121. NameStack's dataclass decorator and enclosing class,
+native source-info context, Store candidates, active crossings, `OrderedSet`,
+and all branch-only work remain active. Receipt:
+`.degraph/name-stack-deactivation-20261212.json`.
 
 | Status | Agent/owner | Scope and where to observe |
 | --- | --- | --- |
@@ -67,7 +68,7 @@ work remain active. Receipt:
 | Bounded review complete | Axis and loader reviewers | Accepted axis/index diagnostics and loader round 3; broader core/native capabilities stay active. |
 | Bounded review complete | `review_pjrt_error` | Accepted native error transport and 25 focused jaxlib tests/doc checks; no real backend claim. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; cross-target/native locale limits remain active. |
-| Bounded graph verified | Root leader | 121 completion IDs verified; unimplemented parents, callers, and native capabilities remain active. |
+| Bounded graph verified | Root leader | 135 completion IDs verified; unimplemented parents, callers, and native capabilities remain active. |
 
 Completed bounded artifacts are recorded in the history and verification
 sections below, not as current agent assignments.

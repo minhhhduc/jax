@@ -8,14 +8,15 @@ there is no whole-project completion claim.
 ## Current state
 
 Latest verified canonical state (superseding the historical counts below):
-**121 deactive / 285,413 active nodes**, and **101 deactive / 355,046 active
+**135 deactive / 285,399 active nodes**, and **114 deactive / 355,033 active
 edges**, revision
-`09a55fbdb315011d3bcf85db1fa7bdbd4c965b6673e089c1e3c71eee62ce43f1`.
-The latest transaction adds only the two reviewed `stable_unique` nodes,
-retaining all prior 119. Root verified every persisted node/edge state, the
-unchanged reference checksum, the active file crossing, and scoped source
-freshness. `OrderedSet`, the util parent, callers, and branch-only work remain
-active. Receipt: `.degraph/stable-unique-deactivation-20261212.json`.
+`b7a28e2d765db6def1206f49cdf41986e5a237eb11ee44ac0e3b950b0f477f8e`.
+The latest transaction adds only 14 reviewed nodes under `Scope`, `Transform`,
+and `new_name_stack`, retaining all prior 121. Root verified every persisted
+node/edge state, the unchanged reference checksum, active frontiers, and scoped
+source freshness. `NameStack` and its dataclass decorator, native source-info
+context, Store candidates, `OrderedSet`, callers, and other untranslated work
+remain active. Receipt: `.degraph/name-stack-deactivation-20261212.json`.
 
 The frozen CI snapshot passed **285 tests across 31 targets**, formatting,
 and strict Clippy for libraries/tests/binaries. The guarded index refresh
@@ -86,7 +87,7 @@ Unix runtime verification, and native locale decoding remain active.
 | In progress | `source_name_stack` | Fix Store canonical-marker identity on `work/debug-info`. |
 | Bounded review complete | Axis and loader reviewers | Axis ordering/index diagnostics and loader closed-state/ownership fixes accepted; no full-module or backend completion. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; remaining provider/Unix limits stay active. |
-| Bounded graph verified | Root leader | 121 completion IDs verified; full-scope remaining work stays active. |
+| Bounded graph verified | Root leader | 135 completion IDs verified; full-scope remaining work stays active. |
 
 ## Earlier checkpoints
 
@@ -94,7 +95,11 @@ The independently accepted NameStack slice is integrated through `e39bc4e`.
 Its checkpoint passed **384 tests across 43 result summaries**, workspace
 formatting, and strict workspace Clippy, with 95 source paths hashed in
 `.gitnexus/rust-jax/leader-workspace-name-stack-integrated-summary-20261212.json`.
-The primary Rust index must be refreshed after this source integration.
+The subsequent guarded primary Rust refresh at `540672d` retained **285 files
+and 6,193 nodes**, with unchanged upstream checksums. Local MCP verified zero
+cycles/excluded paths, the three source-info source/test paths, and four exact
+symbol identities. The same source snapshot supports the bounded 14-node
+deactivation receipt above; inferred graph edges remain subject to source checks.
 NameStack's general dataclass decorator macro and all native traceback/context
 work remain active; bounded metadata behavior does not complete those gates.
 
