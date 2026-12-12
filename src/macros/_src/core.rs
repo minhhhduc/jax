@@ -75,6 +75,16 @@ macro_rules! primitive_is_high {
 }
 
 #[macro_export]
+macro_rules! trace_new {
+    ($build:expr $(,)?) => {{ $crate::_src::core::trace_new($build) }};
+}
+
+#[macro_export]
+macro_rules! trace_weak {
+    ($trace:expr $(,)?) => {{ $crate::_src::core::trace_weak($trace) }};
+}
+
+#[macro_export]
 macro_rules! jaxprs_in_params {
     ($params:expr $(,)?) => {{ $crate::_src::core::jaxprs_in_params($params) }};
 }
@@ -98,5 +108,5 @@ pub use crate::{
     _effect_free_abstract_eval, _generic_effectful_abstract_eval, canonicalize_dim,
     canonicalize_shape, clean_up_dead_vars, gensym, is_constant_dim, is_dim, is_symbolic_dim,
     jaxprs_in_params, last_used, mem_kind_to_space, mem_space_to_kind, primitive,
-    primitive_get_bind_params, primitive_is_high, primitive_ref, subjaxprs,
+    primitive_get_bind_params, primitive_is_high, primitive_ref, subjaxprs, trace_new, trace_weak,
 };

@@ -10,7 +10,8 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, RwLock};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock, Weak};
 
 use indexmap::IndexMap;
 use num_bigint::BigInt;
@@ -872,6 +873,231 @@ impl fmt::Debug for Literal {
             .field("identity", &(Arc::as_ptr(&self.inner) as usize))
             .finish()
     }
+}
+
+/// An arbitrary source-level value returned by the `Trace.main` tag lookup.
+///
+/// Unlike [`CoreIrValue`], this deliberately does not impose `Send + Sync`:
+/// the source attribute may contain any Python object, including falsey
+/// values.  Cloning the handle preserves the value's identity.
+pub type TraceTagValue = Arc<dyn Any>;
+
+/// Shared state embedded in one concrete trace owner allocation.
+///
+/// The weak handle is initialized by [`TraceRef::new_cyclic`] and points at
+/// the owner allocation itself, never at a separately allocated base state.
+pub struct TraceBase<O: ?Sized + 'static> {
+    invalidated: AtomicBool,
+    requires_low: AtomicBool,
+    weak: Weak<O>,
+}
+
+impl<O: TraceOwner> TraceBase<O> {
+    pub fn new(weak: Weak<O>) -> Self {
+        Self {
+            invalidated: AtomicBool::new(false),
+            requires_low: AtomicBool::new(true),
+            weak,
+        }
+    }
+
+    pub fn invalidate(&self) {
+        self.invalidated.store(true, Ordering::Release);
+    }
+
+    pub fn is_valid(&self) -> bool {
+        !self.invalidated.load(Ordering::Acquire)
+    }
+
+    pub fn requires_low(&self) -> bool {
+        self.requires_low.load(Ordering::Acquire)
+    }
+
+    pub fn set_requires_low(&self, value: bool) {
+        self.requires_low.store(value, Ordering::Release);
+    }
+
+    pub fn weak(&self) -> TraceWeak<O> {
+        TraceWeak {
+            inner: self.weak.clone(),
+        }
+    }
+}
+
+/// Concrete-owner extension point for the bounded Trace base slice.
+///
+/// Dispatch methods that require the future tracer/Primitive ABI are
+/// intentionally not part of this trait yet.  Owners may override
+/// `invalidate` just as source derived traces do.
+pub trait TraceOwner: Sized + 'static {
+    fn trace_base(&self) -> &TraceBase<Self>;
+
+    fn source_name(&self) -> &str {
+        "Trace"
+    }
+
+    fn source_type_repr(&self) -> String {
+        "<class 'jax._src.core.Trace'>".to_owned()
+    }
+
+    fn trace_main_tag(&self) -> Result<Option<TraceTagValue>, SourceError> {
+        Ok(None)
+    }
+
+    fn invalidate(&self) {
+        self.trace_base().invalidate();
+    }
+}
+
+/// Strong identity-bearing handle for one concrete Trace owner.
+pub struct TraceRef<O: TraceOwner> {
+    inner: Arc<O>,
+}
+
+impl<O: TraceOwner> Clone for TraceRef<O> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+/// Weak handle to the same concrete owner allocation as [`TraceRef`].
+pub struct TraceWeak<O: TraceOwner> {
+    inner: Weak<O>,
+}
+
+impl<O: TraceOwner> Clone for TraceWeak<O> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: self.inner.clone(),
+        }
+    }
+}
+
+impl<O: TraceOwner> TraceRef<O> {
+    /// Build an owner and initialize its embedded weak handle from the same
+    /// allocation.  The owner constructor must store the supplied weak value
+    /// in its [`TraceBase`].
+    pub fn new_cyclic(build: impl FnOnce(Weak<O>) -> O) -> Self {
+        Self {
+            inner: Arc::new_cyclic(|weak| build(weak.clone())),
+        }
+    }
+
+    pub fn weak(&self) -> TraceWeak<O> {
+        self.inner.trace_base().weak()
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub fn invalidate(&self) {
+        self.inner.invalidate();
+    }
+
+    pub fn is_valid(&self) -> bool {
+        self.inner.trace_base().is_valid()
+    }
+
+    pub fn requires_low(&self) -> bool {
+        self.inner.trace_base().requires_low()
+    }
+
+    pub fn set_requires_low(&self, value: bool) {
+        self.inner.trace_base().set_requires_low(value);
+    }
+
+    /// Source `full_raise`: return the exact input without dispatch.
+    pub fn full_raise<T>(&self, value: T) -> T {
+        value
+    }
+
+    /// Source `main`: suppress only an AttributeError from tag lookup.
+    pub fn main(&self) -> Result<Option<TraceTagValue>, SourceError> {
+        match self.inner.trace_main_tag() {
+            Err(error) if error.class == SourceErrorClass::AttributeError => Ok(None),
+            result => result,
+        }
+    }
+
+    pub fn source_name(&self) -> String {
+        self.inner.source_name().to_owned()
+    }
+
+    pub fn source_type_repr(&self) -> String {
+        self.inner.source_type_repr()
+    }
+
+    pub fn repr(&self) -> String {
+        self.source_name()
+    }
+
+    pub fn stage_value_error(&self) -> SourceError {
+        trace_not_implemented_error()
+    }
+
+    pub fn process_primitive_error(&self) -> SourceError {
+        trace_not_implemented_error()
+    }
+
+    pub fn process_custom_jvp_call_error(&self) -> SourceError {
+        trace_custom_call_error(
+            &self.source_type_repr(),
+            "process_custom_jvp_call",
+            "custom_jvp",
+        )
+    }
+
+    pub fn process_custom_vjp_call_error(&self) -> SourceError {
+        trace_custom_call_error(
+            &self.source_type_repr(),
+            "process_custom_vjp_call",
+            "custom_vjp",
+        )
+    }
+}
+
+impl<O: TraceOwner> fmt::Debug for TraceRef<O> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.repr())
+    }
+}
+
+impl<O: TraceOwner> fmt::Display for TraceRef<O> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.repr())
+    }
+}
+
+impl<O: TraceOwner> TraceWeak<O> {
+    pub fn upgrade(&self) -> Option<TraceRef<O>> {
+        self.inner.upgrade().map(|inner| TraceRef { inner })
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self.inner.ptr_eq(&other.inner)
+    }
+}
+
+fn trace_not_implemented_error() -> SourceError {
+    SourceError::new(SourceErrorClass::NotImplementedError, "must override")
+}
+
+fn trace_custom_call_error(source_type: &str, method: &str, primitive_family: &str) -> SourceError {
+    SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        format!("{source_type} must override {method} to handle {primitive_family} primitives"),
+    )
+}
+
+pub fn trace_new<O: TraceOwner>(build: impl FnOnce(Weak<O>) -> O) -> TraceRef<O> {
+    TraceRef::new_cyclic(build)
+}
+
+pub fn trace_weak<O: TraceOwner>(trace: &TraceRef<O>) -> TraceWeak<O> {
+    trace.weak()
 }
 
 /// An identity-bearing primitive provider. Core stores it but never evaluates
