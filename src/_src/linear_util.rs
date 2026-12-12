@@ -5,7 +5,7 @@
 //! value used by those consumers.
 
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use num_bigint::BigInt;
 use unicode_general_category::{GeneralCategory, get_general_category};
@@ -42,6 +42,205 @@ pub fn initial_result_paths() -> InitialResultPaths {
 pub trait KeyPathProvider {
     /// Generate key strings in the source pytree leaf order.
     fn generate_key_paths(&self) -> Result<Vec<String>, SourceError>;
+}
+
+/// The exact exception raised by an occupied or empty source store.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct StoreException {
+    message: &'static str,
+}
+
+impl StoreException {
+    fn occupied() -> Self {
+        Self {
+            message: "Store occupied",
+        }
+    }
+
+    fn occupied_not_equal() -> Self {
+        Self {
+            message: "Store occupied with not-equal value",
+        }
+    }
+
+    fn empty() -> Self {
+        Self {
+            message: "Store empty",
+        }
+    }
+}
+
+impl fmt::Display for StoreException {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message)
+    }
+}
+
+impl std::error::Error for StoreException {}
+
+/// Identity-bearing adaptation of the source `_EMPTY_STORE_VALUE` object.
+#[derive(Clone, Debug)]
+pub struct EmptyStoreValue(Arc<()>);
+
+impl EmptyStoreValue {
+    /// Test source identity rather than value equality.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+/// Return the one process-wide empty-store marker.
+pub fn empty_store_value() -> EmptyStoreValue {
+    static EMPTY: OnceLock<EmptyStoreValue> = OnceLock::new();
+    EMPTY.get_or_init(|| EmptyStoreValue(Arc::new(()))).clone()
+}
+
+/// Source-spelled alias for the singleton empty marker.
+pub fn _empty_store_value() -> EmptyStoreValue {
+    empty_store_value()
+}
+
+enum StoreState<T> {
+    Empty(EmptyStoreValue),
+    Occupied(Arc<T>),
+}
+
+/// Single-assignment storage preserving stored-value identity through `Arc`.
+///
+/// `Store<Option<T>>` is the source-equivalent way to store a valid `None`;
+/// emptiness is represented by the separate identity-bearing marker.
+pub struct Store<T> {
+    state: Mutex<StoreState<T>>,
+}
+
+impl<T> Store<T> {
+    /// Create an empty store using the process singleton marker.
+    pub fn new() -> Self {
+        Self {
+            state: Mutex::new(StoreState::Empty(empty_store_value())),
+        }
+    }
+
+    /// Store one value. A second store attempt is rejected without replacing
+    /// the original value.
+    pub fn store(&self, value: T) -> Result<(), StoreException> {
+        let mut state = self.state.lock().expect("store mutex poisoned");
+        if matches!(*state, StoreState::Occupied(_)) {
+            return Err(StoreException::occupied());
+        }
+        *state = StoreState::Occupied(Arc::new(value));
+        Ok(())
+    }
+
+    /// Clear the store, dropping any old value after releasing the mutex.
+    pub fn reset(&self) {
+        let old = {
+            let mut state = self.state.lock().expect("store mutex poisoned");
+            std::mem::replace(&mut *state, StoreState::Empty(empty_store_value()))
+        };
+        drop(old);
+    }
+
+    /// Return the stored value handle, preserving object identity.
+    pub fn val(&self) -> Result<Arc<T>, StoreException> {
+        let state = self.state.lock().expect("store mutex poisoned");
+        match &*state {
+            StoreState::Occupied(value) => Ok(value.clone()),
+            StoreState::Empty(_) => Err(StoreException::empty()),
+        }
+    }
+
+    /// Source `__bool__`/`__nonzero__` equivalent.
+    pub fn is_occupied(&self) -> bool {
+        let state = self.state.lock().expect("store mutex poisoned");
+        match &*state {
+            StoreState::Occupied(_) => true,
+            StoreState::Empty(marker) => {
+                debug_assert!(marker.is_same(marker));
+                false
+            }
+        }
+    }
+
+    fn current(&self) -> Option<Arc<T>> {
+        let state = self.state.lock().expect("store mutex poisoned");
+        match &*state {
+            StoreState::Occupied(value) => Some(value.clone()),
+            StoreState::Empty(_) => None,
+        }
+    }
+}
+
+impl<T> Default for Store<T> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// Equality-aware single-assignment storage.
+pub struct EqualStore<T> {
+    store: Store<T>,
+}
+
+impl<T> EqualStore<T> {
+    /// Create an empty equality-aware store.
+    pub fn new() -> Self {
+        Self {
+            store: Store::new(),
+        }
+    }
+
+    /// Return the stored value handle, preserving object identity.
+    pub fn val(&self) -> Result<Arc<T>, StoreException> {
+        self.store.val()
+    }
+
+    /// Clear this store.
+    pub fn reset(&self) {
+        self.store.reset();
+    }
+
+    /// Store using ordinary Rust equality. This is the direct adaptation for
+    /// values whose comparison and truthiness are infallible.
+    pub fn store(&self, value: T) -> Result<(), StoreException>
+    where
+        T: PartialEq,
+    {
+        self.store_with(value, |old, new| Ok::<bool, ()>(old == new))
+    }
+
+    /// Store using one explicit source equality/truthiness provider.
+    ///
+    /// The provider runs outside all storage locks. Any provider failure is
+    /// suppressed exactly like `raise StoreException("Store occupied") from
+    /// None` in the source, while a false result raises the distinct
+    /// not-equal message. A true result retains the original object.
+    pub fn store_with<F, E>(&self, value: T, equal_truthy: F) -> Result<(), StoreException>
+    where
+        F: FnOnce(&T, &T) -> Result<bool, E>,
+    {
+        let Some(old) = self.store.current() else {
+            return self.store.store(value);
+        };
+
+        let occupied = StoreException::occupied();
+        match equal_truthy(old.as_ref(), &value) {
+            Ok(true) => Ok(()),
+            Ok(false) => Err(StoreException::occupied_not_equal()),
+            Err(_) => Err(occupied),
+        }
+    }
+
+    /// Whether this store currently contains a value.
+    pub fn is_occupied(&self) -> bool {
+        self.store.is_occupied()
+    }
+}
+
+impl<T> Default for EqualStore<T> {
+    fn default() -> Self {
+        Self::new()
+    }
 }
 
 type ResultPathThunk = Arc<dyn Fn() -> Result<Vec<String>, SourceError> + Send + Sync>;
