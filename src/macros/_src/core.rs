@@ -54,7 +54,28 @@ macro_rules! clean_up_dead_vars {
     ($eqn:expr, $env:expr, $last_used:expr $(,)?) => {{ $crate::_src::core::clean_up_dead_vars($eqn, $env, $last_used) }};
 }
 
+#[macro_export]
+macro_rules! primitive {
+    ($name:expr $(,)?) => {{ $crate::_src::core::primitive($name) }};
+}
+
+#[macro_export]
+macro_rules! primitive_ref {
+    ($primitive:expr $(,)?) => {{ $crate::_src::core::primitive_ref($primitive) }};
+}
+
+#[macro_export]
+macro_rules! primitive_get_bind_params {
+    ($primitive:expr, $params:expr $(,)?) => {{ $crate::_src::core::primitive_get_bind_params($primitive, $params) }};
+}
+
+#[macro_export]
+macro_rules! primitive_is_high {
+    ($primitive:expr, $avals:expr, $params:expr $(,)?) => {{ $crate::_src::core::primitive_is_high($primitive, $avals, $params) }};
+}
+
 pub use crate::{
     canonicalize_dim, canonicalize_shape, clean_up_dead_vars, gensym, is_constant_dim, is_dim,
-    is_symbolic_dim, last_used, mem_kind_to_space, mem_space_to_kind,
+    is_symbolic_dim, last_used, mem_kind_to_space, mem_space_to_kind, primitive,
+    primitive_get_bind_params, primitive_is_high, primitive_ref,
 };

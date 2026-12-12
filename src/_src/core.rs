@@ -852,23 +852,380 @@ pub trait PrimitiveProvider: Send + Sync {
 }
 
 #[derive(Clone)]
-pub struct PrimitiveRef(Arc<dyn PrimitiveProvider>);
+struct PrimitiveState {
+    name: String,
+    multiple_results: bool,
+    call_primitive: bool,
+    ref_primitive: bool,
+    skip_canonicalization: bool,
+    ref_allocating: bool,
+    is_effectful: Option<CoreIrValue>,
+}
+
+/// The identity-bearing state of a source `Primitive`.
+///
+/// Python exposes these as mutable instance attributes. Rust keeps the state
+/// behind one shared lock so clones and `PrimitiveRef` conversions observe the
+/// same updates; the explicit getters/setters are the Rust equivalent of
+/// reading or assigning those attributes.
+struct PrimitiveInner {
+    state: RwLock<PrimitiveState>,
+}
+
+/// A source-shaped primitive metadata handle.
+///
+/// This slice intentionally contains identity, metadata, and the Jaxpr
+/// parameter helpers only. Binding, tracing, callbacks, and eager execution
+/// remain active provider frontiers.
+#[derive(Clone)]
+pub struct Primitive {
+    inner: Arc<PrimitiveInner>,
+}
+
+impl Primitive {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            inner: Arc::new(PrimitiveInner {
+                state: RwLock::new(PrimitiveState {
+                    name: name.into(),
+                    multiple_results: false,
+                    call_primitive: false,
+                    ref_primitive: false,
+                    skip_canonicalization: false,
+                    ref_allocating: false,
+                    is_effectful: None,
+                }),
+            }),
+        }
+    }
+
+    /// Return the source name. This is infallible for the concrete primitive.
+    pub fn name(&self) -> Result<String, SourceError> {
+        Ok(self
+            .inner
+            .state
+            .read()
+            .expect("primitive state lock poisoned")
+            .name
+            .clone())
+    }
+
+    pub fn repr(&self) -> String {
+        self.name().expect("concrete primitive name is infallible")
+    }
+
+    pub fn try_repr(&self) -> Result<String, SourceError> {
+        self.name()
+    }
+
+    pub fn set_name(&self, name: impl Into<String>) {
+        let replacement = name.into();
+        let old = {
+            let mut state = self
+                .inner
+                .state
+                .write()
+                .expect("primitive state lock poisoned");
+            std::mem::replace(&mut state.name, replacement)
+        };
+        // Keep potentially user-owned values out of the lock's critical path.
+        drop(old);
+    }
+
+    pub fn multiple_results(&self) -> bool {
+        self.flag(|state| state.multiple_results)
+    }
+
+    pub fn set_multiple_results(&self, value: bool) {
+        self.set_flag(|state| &mut state.multiple_results, value);
+    }
+
+    pub fn call_primitive(&self) -> bool {
+        self.flag(|state| state.call_primitive)
+    }
+
+    pub fn set_call_primitive(&self, value: bool) {
+        self.set_flag(|state| &mut state.call_primitive, value);
+    }
+
+    pub fn ref_primitive(&self) -> bool {
+        self.flag(|state| state.ref_primitive)
+    }
+
+    pub fn set_ref_primitive(&self, value: bool) {
+        self.set_flag(|state| &mut state.ref_primitive, value);
+    }
+
+    pub fn skip_canonicalization(&self) -> bool {
+        self.flag(|state| state.skip_canonicalization)
+    }
+
+    pub fn set_skip_canonicalization(&self, value: bool) {
+        self.set_flag(|state| &mut state.skip_canonicalization, value);
+    }
+
+    pub fn ref_allocating(&self) -> bool {
+        self.flag(|state| state.ref_allocating)
+    }
+
+    pub fn set_ref_allocating(&self, value: bool) {
+        self.set_flag(|state| &mut state.ref_allocating, value);
+    }
+
+    pub fn is_effectful(&self) -> Option<CoreIrValue> {
+        self.inner
+            .state
+            .read()
+            .expect("primitive state lock poisoned")
+            .is_effectful
+            .clone()
+    }
+
+    pub fn set_is_effectful(&self, value: Option<CoreIrValue>) {
+        let old = {
+            let mut state = self
+                .inner
+                .state
+                .write()
+                .expect("primitive state lock poisoned");
+            std::mem::replace(&mut state.is_effectful, value)
+        };
+        // In particular, a re-entrant Drop implementation must not run while
+        // the state write guard is held.
+        drop(old);
+    }
+
+    fn flag(&self, read: impl FnOnce(&PrimitiveState) -> bool) -> bool {
+        let state = self
+            .inner
+            .state
+            .read()
+            .expect("primitive state lock poisoned");
+        read(&state)
+    }
+
+    fn set_flag(&self, write: impl FnOnce(&mut PrimitiveState) -> &mut bool, value: bool) {
+        let mut state = self
+            .inner
+            .state
+            .write()
+            .expect("primitive state lock poisoned");
+        *write(&mut state) = value;
+    }
+
+    /// Convert to the same identity-bearing provider allocation.
+    pub fn as_primitive_ref(&self) -> PrimitiveRef {
+        PrimitiveRef(PrimitiveRefInner::Primitive(Arc::clone(&self.inner)))
+    }
+
+    /// Recover a concrete primitive when the reference came from this type.
+    pub fn from_primitive_ref(reference: &PrimitiveRef) -> Option<Self> {
+        match &reference.0 {
+            PrimitiveRefInner::Primitive(inner) => Some(Self {
+                inner: Arc::clone(inner),
+            }),
+            PrimitiveRefInner::Provider(_) => None,
+        }
+    }
+
+    /// The parameter mapping is already shared and insertion ordered.
+    pub fn get_bind_params(&self, params: JaxprParams) -> JaxprParams {
+        params
+    }
+
+    /// Source `is_high`: input avals are intentionally ignored; only direct
+    /// Jaxpr parameter values participate, without recursive tuple traversal.
+    pub fn is_high(&self, _avals: &[AbstractValueRef], params: &JaxprParams) -> bool {
+        {
+            let values = params
+                .read()
+                .expect("primitive bind-parameter lock poisoned");
+            values
+                .values()
+                .any(|value| value.downcast_ref::<Jaxpr>().is_some_and(Jaxpr::is_high))
+        }
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl PrimitiveProvider for PrimitiveInner {
+    fn name(&self) -> Result<String, SourceError> {
+        Ok(self
+            .state
+            .read()
+            .expect("primitive state lock poisoned")
+            .name
+            .clone())
+    }
+}
+
+impl PartialEq for Primitive {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_identity(other)
+    }
+}
+
+impl Eq for Primitive {}
+
+impl Hash for Primitive {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.inner) as usize).hash(state);
+    }
+}
+
+impl fmt::Debug for Primitive {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.repr())
+    }
+}
+
+impl fmt::Display for Primitive {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.repr())
+    }
+}
+
+/// An opaque primitive provider used by existing Jaxpr callers.
+#[derive(Clone)]
+enum PrimitiveRefInner {
+    Primitive(Arc<PrimitiveInner>),
+    Provider(Arc<dyn PrimitiveProvider>),
+}
+
+#[derive(Clone)]
+pub struct PrimitiveRef(PrimitiveRefInner);
+
+/// Inputs accepted by [`PrimitiveRef::new`]. The concrete `Primitive` path
+/// retains its allocation; existing custom providers retain their old opaque
+/// provider allocation.
+pub trait IntoPrimitiveRef {
+    fn into_primitive_ref(self) -> PrimitiveRef;
+}
+
+impl IntoPrimitiveRef for Primitive {
+    fn into_primitive_ref(self) -> PrimitiveRef {
+        self.into()
+    }
+}
+
+impl<P> IntoPrimitiveRef for P
+where
+    P: PrimitiveProvider + 'static,
+{
+    fn into_primitive_ref(self) -> PrimitiveRef {
+        PrimitiveRef(PrimitiveRefInner::Provider(Arc::new(self)))
+    }
+}
 
 impl PrimitiveRef {
     pub fn new<P>(provider: P) -> Self
     where
-        P: PrimitiveProvider + 'static,
+        P: IntoPrimitiveRef,
     {
-        Self(Arc::new(provider))
+        provider.into_primitive_ref()
     }
 
     pub fn name(&self) -> Result<String, SourceError> {
-        self.0.name()
+        match &self.0 {
+            PrimitiveRefInner::Primitive(inner) => inner.name(),
+            PrimitiveRefInner::Provider(provider) => provider.name(),
+        }
     }
 
     pub fn same_identity(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        match (&self.0, &other.0) {
+            (PrimitiveRefInner::Primitive(left), PrimitiveRefInner::Primitive(right)) => {
+                Arc::ptr_eq(left, right)
+            }
+            (PrimitiveRefInner::Provider(left), PrimitiveRefInner::Provider(right)) => {
+                Arc::ptr_eq(left, right)
+            }
+            _ => false,
+        }
     }
+
+    pub fn as_primitive(&self) -> Option<Primitive> {
+        Primitive::from_primitive_ref(self)
+    }
+}
+
+impl From<Primitive> for PrimitiveRef {
+    fn from(primitive: Primitive) -> Self {
+        Self(PrimitiveRefInner::Primitive(primitive.inner))
+    }
+}
+
+impl From<&Primitive> for PrimitiveRef {
+    fn from(primitive: &Primitive) -> Self {
+        primitive.as_primitive_ref()
+    }
+}
+
+impl TryFrom<PrimitiveRef> for Primitive {
+    type Error = PrimitiveRef;
+
+    fn try_from(reference: PrimitiveRef) -> Result<Self, Self::Error> {
+        match reference.0 {
+            PrimitiveRefInner::Primitive(inner) => Ok(Self { inner }),
+            other => Err(PrimitiveRef(other)),
+        }
+    }
+}
+
+impl PartialEq for PrimitiveRef {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_identity(other)
+    }
+}
+
+impl Eq for PrimitiveRef {}
+
+impl Hash for PrimitiveRef {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match &self.0 {
+            PrimitiveRefInner::Primitive(inner) => (Arc::as_ptr(inner) as usize).hash(state),
+            PrimitiveRefInner::Provider(provider) => {
+                (Arc::as_ptr(provider) as *const () as usize).hash(state)
+            }
+        }
+    }
+}
+
+impl fmt::Debug for PrimitiveRef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_tuple("PrimitiveRef")
+            .field(&self.name())
+            .finish()
+    }
+}
+
+/// Source-shaped constructor shared by the function and bang forms.
+pub fn primitive(name: impl Into<String>) -> Primitive {
+    Primitive::new(name)
+}
+
+/// Source-shaped helper for preserving primitive identity through a provider
+/// reference conversion.
+pub fn primitive_ref(primitive: &Primitive) -> PrimitiveRef {
+    primitive.as_primitive_ref()
+}
+
+/// Source-shaped helper for the identity-preserving parameter pass-through.
+pub fn primitive_get_bind_params(primitive: &Primitive, params: JaxprParams) -> JaxprParams {
+    primitive.get_bind_params(params)
+}
+
+/// Source-shaped helper for the direct Jaxpr parameter scan.
+pub fn primitive_is_high(
+    primitive: &Primitive,
+    avals: &[AbstractValueRef],
+    params: &JaxprParams,
+) -> bool {
+    primitive.is_high(avals, params)
 }
 
 pub type OpaqueCoreRef = CoreIrValue;
