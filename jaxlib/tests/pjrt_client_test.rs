@@ -1,18 +1,15 @@
 #![cfg(windows)]
 
 use std::ffi::c_void;
-use std::mem::transmute_copy;
+use std::mem::{align_of, offset_of, size_of, transmute_copy};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use jaxlib::pjrt_client::{
-    PJRT_CLIENT_API_END, PJRT_CLIENT_CREATE_ARGS_SIZE, PJRT_CLIENT_DESTROY_ARGS_SIZE,
-    PJRT_KEY_VALUE_GET_ARGS_SIZE, PJRT_KEY_VALUE_PUT_ARGS_SIZE, PJRT_KEY_VALUE_TRY_GET_ARGS_SIZE,
-    PjrtClient, PjrtClientApiError, PjrtKeyValueError, PjrtKeyValueStore,
-};
+use jaxlib::pjrt_c_api::PJRT_Api;
+use jaxlib::pjrt_client::*;
 use jaxlib::pjrt_loader::{PjrtApiLoader, PjrtLoaderError};
 use jaxlib::pjrt_plugin::{PjrtNamedValueInput, PjrtNamedValueValue};
 
@@ -133,6 +130,13 @@ impl Drop for Fixture {
     }
 }
 
+fn fixture_size(fixture: &Fixture, symbol: &str) -> usize {
+    let mut name = symbol.as_bytes().to_vec();
+    name.push(0);
+    // SAFETY: `symbol` names an exported size probe from this fixture.
+    unsafe { fixture.size(&name) }
+}
+
 #[derive(Default)]
 struct Store;
 
@@ -184,14 +188,14 @@ fn probes_match_pinned_abi_and_success_destroy() {
     let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
     assert_eq!(PJRT_CLIENT_CREATE_ARGS_SIZE, 88);
     assert_eq!(PJRT_CLIENT_DESTROY_ARGS_SIZE, 24);
-    assert_eq!(PJRT_CLIENT_API_END, 136);
+    assert_eq!(PJRT_CLIENT_API_END, 296);
     assert_eq!(
         unsafe { fixture.size(b"pjrt_client_fixture_create_slot_offset\0") },
-        PJRT_CLIENT_API_END - 16
+        120
     );
     assert_eq!(
         unsafe { fixture.size(b"pjrt_client_fixture_destroy_slot_offset\0") },
-        PJRT_CLIENT_API_END - 8
+        128
     );
     assert_eq!(
         unsafe { fixture.size(b"pjrt_client_fixture_api_end\0") },
@@ -216,6 +220,688 @@ fn probes_match_pinned_abi_and_success_destroy() {
     assert_eq!(
         unsafe { fixture.size(b"pjrt_client_fixture_put_args_size\0") },
         PJRT_KEY_VALUE_PUT_ARGS_SIZE
+    );
+    let slots = [
+        (
+            "pjrt_client_fixture_platform_name_slot_offset",
+            PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_process_index_slot_offset",
+            PJRT_CLIENT_PROCESS_INDEX_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_platform_version_slot_offset",
+            PJRT_CLIENT_PLATFORM_VERSION_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_devices_slot_offset",
+            PJRT_CLIENT_DEVICES_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_addressable_devices_slot_offset",
+            PJRT_CLIENT_ADDRESSABLE_DEVICES_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_lookup_device_slot_offset",
+            PJRT_CLIENT_LOOKUP_DEVICE_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_lookup_addressable_device_slot_offset",
+            PJRT_CLIENT_LOOKUP_ADDRESSABLE_DEVICE_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_description_id_slot_offset",
+            PJRT_DEVICE_DESCRIPTION_ID_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_description_process_index_slot_offset",
+            PJRT_DEVICE_DESCRIPTION_PROCESS_INDEX_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_description_kind_slot_offset",
+            PJRT_DEVICE_DESCRIPTION_KIND_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_description_debug_string_slot_offset",
+            PJRT_DEVICE_DESCRIPTION_DEBUG_STRING_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_description_to_string_slot_offset",
+            PJRT_DEVICE_DESCRIPTION_TO_STRING_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_device_get_description_slot_offset",
+            PJRT_DEVICE_GET_DESCRIPTION_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_device_is_addressable_slot_offset",
+            PJRT_DEVICE_IS_ADDRESSABLE_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_device_local_hardware_id_slot_offset",
+            PJRT_DEVICE_LOCAL_HARDWARE_ID_SLOT_OFFSET,
+        ),
+    ];
+    for (symbol, expected) in slots {
+        assert_eq!(fixture_size(&fixture, symbol), expected, "{symbol}");
+    }
+    let skipped_slots = [
+        ("pjrt_client_fixture_addressable_memories_slot_offset", 192),
+        ("pjrt_client_fixture_compile_slot_offset", 200),
+        (
+            "pjrt_client_fixture_default_device_assignment_slot_offset",
+            208,
+        ),
+        (
+            "pjrt_client_fixture_buffer_from_host_buffer_slot_offset",
+            216,
+        ),
+    ];
+    for (symbol, expected) in skipped_slots {
+        assert_eq!(fixture_size(&fixture, symbol), expected, "{symbol}");
+    }
+    assert!(fixture_size(&fixture, "pjrt_client_fixture_api_sizeof") >= PJRT_CLIENT_API_END);
+    assert_eq!(
+        fixture_size(&fixture, "pjrt_client_fixture_api_alignof"),
+        align_of::<PJRT_Api>()
+    );
+    let records = [
+        (
+            "platform_name_args",
+            PJRT_CLIENT_PLATFORM_NAME_ARGS_SIZE,
+            size_of::<PJRT_Client_PlatformName_Args>(),
+            align_of::<PJRT_Client_PlatformName_Args>(),
+        ),
+        (
+            "process_index_args",
+            PJRT_CLIENT_PROCESS_INDEX_ARGS_SIZE,
+            size_of::<PJRT_Client_ProcessIndex_Args>(),
+            align_of::<PJRT_Client_ProcessIndex_Args>(),
+        ),
+        (
+            "platform_version_args",
+            PJRT_CLIENT_PLATFORM_VERSION_ARGS_SIZE,
+            size_of::<PJRT_Client_PlatformVersion_Args>(),
+            align_of::<PJRT_Client_PlatformVersion_Args>(),
+        ),
+        (
+            "devices_args",
+            PJRT_CLIENT_DEVICES_ARGS_SIZE,
+            size_of::<PJRT_Client_Devices_Args>(),
+            align_of::<PJRT_Client_Devices_Args>(),
+        ),
+        (
+            "addressable_devices_args",
+            PJRT_CLIENT_ADDRESSABLE_DEVICES_ARGS_SIZE,
+            size_of::<PJRT_Client_AddressableDevices_Args>(),
+            align_of::<PJRT_Client_AddressableDevices_Args>(),
+        ),
+        (
+            "lookup_device_args",
+            PJRT_CLIENT_LOOKUP_DEVICE_ARGS_SIZE,
+            size_of::<PJRT_Client_LookupDevice_Args>(),
+            align_of::<PJRT_Client_LookupDevice_Args>(),
+        ),
+        (
+            "lookup_addressable_device_args",
+            PJRT_CLIENT_LOOKUP_ADDRESSABLE_DEVICE_ARGS_SIZE,
+            size_of::<PJRT_Client_LookupAddressableDevice_Args>(),
+            align_of::<PJRT_Client_LookupAddressableDevice_Args>(),
+        ),
+        (
+            "description_id_args",
+            PJRT_DEVICE_DESCRIPTION_ID_ARGS_SIZE,
+            size_of::<PJRT_DeviceDescription_Id_Args>(),
+            align_of::<PJRT_DeviceDescription_Id_Args>(),
+        ),
+        (
+            "description_process_index_args",
+            PJRT_DEVICE_DESCRIPTION_PROCESS_INDEX_ARGS_SIZE,
+            size_of::<PJRT_DeviceDescription_ProcessIndex_Args>(),
+            align_of::<PJRT_DeviceDescription_ProcessIndex_Args>(),
+        ),
+        (
+            "description_kind_args",
+            PJRT_DEVICE_DESCRIPTION_KIND_ARGS_SIZE,
+            size_of::<PJRT_DeviceDescription_Kind_Args>(),
+            align_of::<PJRT_DeviceDescription_Kind_Args>(),
+        ),
+        (
+            "description_debug_string_args",
+            PJRT_DEVICE_DESCRIPTION_DEBUG_STRING_ARGS_SIZE,
+            size_of::<PJRT_DeviceDescription_DebugString_Args>(),
+            align_of::<PJRT_DeviceDescription_DebugString_Args>(),
+        ),
+        (
+            "description_to_string_args",
+            PJRT_DEVICE_DESCRIPTION_TO_STRING_ARGS_SIZE,
+            size_of::<PJRT_DeviceDescription_ToString_Args>(),
+            align_of::<PJRT_DeviceDescription_ToString_Args>(),
+        ),
+        (
+            "device_get_description_args",
+            PJRT_DEVICE_GET_DESCRIPTION_ARGS_SIZE,
+            size_of::<PJRT_Device_GetDescription_Args>(),
+            align_of::<PJRT_Device_GetDescription_Args>(),
+        ),
+        (
+            "device_is_addressable_args",
+            PJRT_DEVICE_IS_ADDRESSABLE_ARGS_SIZE,
+            size_of::<PJRT_Device_IsAddressable_Args>(),
+            align_of::<PJRT_Device_IsAddressable_Args>(),
+        ),
+        (
+            "device_local_hardware_id_args",
+            PJRT_DEVICE_LOCAL_HARDWARE_ID_ARGS_SIZE,
+            size_of::<PJRT_Device_LocalHardwareId_Args>(),
+            align_of::<PJRT_Device_LocalHardwareId_Args>(),
+        ),
+    ];
+    for (name, struct_size, rust_size, rust_align) in records {
+        assert_eq!(
+            fixture_size(&fixture, &format!("pjrt_client_fixture_{name}_size")),
+            struct_size,
+            "{name} macro size"
+        );
+        assert_eq!(
+            fixture_size(&fixture, &format!("pjrt_client_fixture_{name}_sizeof")),
+            rust_size,
+            "{name} sizeof"
+        );
+        assert_eq!(
+            fixture_size(&fixture, &format!("pjrt_client_fixture_{name}_alignof")),
+            rust_align,
+            "{name} alignof"
+        );
+    }
+    macro_rules! field_probe {
+        ($record:literal, $field:literal, $ty:ty, $member:ident) => {{
+            let symbol = format!("pjrt_client_fixture_{}_{}_offset", $record, $field);
+            assert_eq!(
+                fixture_size(&fixture, &symbol),
+                offset_of!($ty, $member),
+                "{symbol}"
+            );
+        }};
+    }
+    field_probe!(
+        "create_args",
+        "struct_size",
+        PJRT_Client_Create_Args,
+        struct_size
+    );
+    field_probe!(
+        "create_args",
+        "extension_start",
+        PJRT_Client_Create_Args,
+        extension_start
+    );
+    field_probe!(
+        "create_args",
+        "create_options",
+        PJRT_Client_Create_Args,
+        create_options
+    );
+    field_probe!(
+        "create_args",
+        "num_options",
+        PJRT_Client_Create_Args,
+        num_options
+    );
+    field_probe!(
+        "create_args",
+        "kv_get_callback",
+        PJRT_Client_Create_Args,
+        kv_get_callback
+    );
+    field_probe!(
+        "create_args",
+        "kv_get_user_arg",
+        PJRT_Client_Create_Args,
+        kv_get_user_arg
+    );
+    field_probe!(
+        "create_args",
+        "kv_put_callback",
+        PJRT_Client_Create_Args,
+        kv_put_callback
+    );
+    field_probe!(
+        "create_args",
+        "kv_put_user_arg",
+        PJRT_Client_Create_Args,
+        kv_put_user_arg
+    );
+    field_probe!("create_args", "client", PJRT_Client_Create_Args, client);
+    field_probe!(
+        "create_args",
+        "kv_try_get_callback",
+        PJRT_Client_Create_Args,
+        kv_try_get_callback
+    );
+    field_probe!(
+        "create_args",
+        "kv_try_get_user_arg",
+        PJRT_Client_Create_Args,
+        kv_try_get_user_arg
+    );
+    field_probe!(
+        "destroy_args",
+        "struct_size",
+        PJRT_Client_Destroy_Args,
+        struct_size
+    );
+    field_probe!(
+        "destroy_args",
+        "extension_start",
+        PJRT_Client_Destroy_Args,
+        extension_start
+    );
+    field_probe!("destroy_args", "client", PJRT_Client_Destroy_Args, client);
+    field_probe!(
+        "platform_name_args",
+        "struct_size",
+        PJRT_Client_PlatformName_Args,
+        struct_size
+    );
+    field_probe!(
+        "platform_name_args",
+        "extension_start",
+        PJRT_Client_PlatformName_Args,
+        extension_start
+    );
+    field_probe!(
+        "platform_name_args",
+        "client",
+        PJRT_Client_PlatformName_Args,
+        client
+    );
+    field_probe!(
+        "platform_name_args",
+        "platform_name",
+        PJRT_Client_PlatformName_Args,
+        platform_name
+    );
+    field_probe!(
+        "platform_name_args",
+        "platform_name_size",
+        PJRT_Client_PlatformName_Args,
+        platform_name_size
+    );
+    field_probe!(
+        "process_index_args",
+        "struct_size",
+        PJRT_Client_ProcessIndex_Args,
+        struct_size
+    );
+    field_probe!(
+        "process_index_args",
+        "extension_start",
+        PJRT_Client_ProcessIndex_Args,
+        extension_start
+    );
+    field_probe!(
+        "process_index_args",
+        "client",
+        PJRT_Client_ProcessIndex_Args,
+        client
+    );
+    field_probe!(
+        "process_index_args",
+        "process_index",
+        PJRT_Client_ProcessIndex_Args,
+        process_index
+    );
+    field_probe!(
+        "platform_version_args",
+        "struct_size",
+        PJRT_Client_PlatformVersion_Args,
+        struct_size
+    );
+    field_probe!(
+        "platform_version_args",
+        "extension_start",
+        PJRT_Client_PlatformVersion_Args,
+        extension_start
+    );
+    field_probe!(
+        "platform_version_args",
+        "client",
+        PJRT_Client_PlatformVersion_Args,
+        client
+    );
+    field_probe!(
+        "platform_version_args",
+        "platform_version",
+        PJRT_Client_PlatformVersion_Args,
+        platform_version
+    );
+    field_probe!(
+        "platform_version_args",
+        "platform_version_size",
+        PJRT_Client_PlatformVersion_Args,
+        platform_version_size
+    );
+    field_probe!(
+        "devices_args",
+        "struct_size",
+        PJRT_Client_Devices_Args,
+        struct_size
+    );
+    field_probe!(
+        "devices_args",
+        "extension_start",
+        PJRT_Client_Devices_Args,
+        extension_start
+    );
+    field_probe!("devices_args", "client", PJRT_Client_Devices_Args, client);
+    field_probe!("devices_args", "devices", PJRT_Client_Devices_Args, devices);
+    field_probe!(
+        "devices_args",
+        "num_devices",
+        PJRT_Client_Devices_Args,
+        num_devices
+    );
+    field_probe!(
+        "addressable_devices_args",
+        "struct_size",
+        PJRT_Client_AddressableDevices_Args,
+        struct_size
+    );
+    field_probe!(
+        "addressable_devices_args",
+        "extension_start",
+        PJRT_Client_AddressableDevices_Args,
+        extension_start
+    );
+    field_probe!(
+        "addressable_devices_args",
+        "client",
+        PJRT_Client_AddressableDevices_Args,
+        client
+    );
+    field_probe!(
+        "addressable_devices_args",
+        "addressable_devices",
+        PJRT_Client_AddressableDevices_Args,
+        addressable_devices
+    );
+    field_probe!(
+        "addressable_devices_args",
+        "num_addressable_devices",
+        PJRT_Client_AddressableDevices_Args,
+        num_addressable_devices
+    );
+    field_probe!(
+        "lookup_device_args",
+        "struct_size",
+        PJRT_Client_LookupDevice_Args,
+        struct_size
+    );
+    field_probe!(
+        "lookup_device_args",
+        "extension_start",
+        PJRT_Client_LookupDevice_Args,
+        extension_start
+    );
+    field_probe!(
+        "lookup_device_args",
+        "client",
+        PJRT_Client_LookupDevice_Args,
+        client
+    );
+    field_probe!(
+        "lookup_device_args",
+        "id",
+        PJRT_Client_LookupDevice_Args,
+        id
+    );
+    field_probe!(
+        "lookup_device_args",
+        "device",
+        PJRT_Client_LookupDevice_Args,
+        device
+    );
+    field_probe!(
+        "lookup_addressable_device_args",
+        "struct_size",
+        PJRT_Client_LookupAddressableDevice_Args,
+        struct_size
+    );
+    field_probe!(
+        "lookup_addressable_device_args",
+        "extension_start",
+        PJRT_Client_LookupAddressableDevice_Args,
+        extension_start
+    );
+    field_probe!(
+        "lookup_addressable_device_args",
+        "client",
+        PJRT_Client_LookupAddressableDevice_Args,
+        client
+    );
+    field_probe!(
+        "lookup_addressable_device_args",
+        "local_hardware_id",
+        PJRT_Client_LookupAddressableDevice_Args,
+        local_hardware_id
+    );
+    field_probe!(
+        "lookup_addressable_device_args",
+        "addressable_device",
+        PJRT_Client_LookupAddressableDevice_Args,
+        addressable_device
+    );
+    field_probe!(
+        "description_id_args",
+        "struct_size",
+        PJRT_DeviceDescription_Id_Args,
+        struct_size
+    );
+    field_probe!(
+        "description_id_args",
+        "extension_start",
+        PJRT_DeviceDescription_Id_Args,
+        extension_start
+    );
+    field_probe!(
+        "description_id_args",
+        "device_description",
+        PJRT_DeviceDescription_Id_Args,
+        device_description
+    );
+    field_probe!(
+        "description_id_args",
+        "id",
+        PJRT_DeviceDescription_Id_Args,
+        id
+    );
+    field_probe!(
+        "description_process_index_args",
+        "struct_size",
+        PJRT_DeviceDescription_ProcessIndex_Args,
+        struct_size
+    );
+    field_probe!(
+        "description_process_index_args",
+        "extension_start",
+        PJRT_DeviceDescription_ProcessIndex_Args,
+        extension_start
+    );
+    field_probe!(
+        "description_process_index_args",
+        "device_description",
+        PJRT_DeviceDescription_ProcessIndex_Args,
+        device_description
+    );
+    field_probe!(
+        "description_process_index_args",
+        "process_index",
+        PJRT_DeviceDescription_ProcessIndex_Args,
+        process_index
+    );
+    field_probe!(
+        "description_kind_args",
+        "struct_size",
+        PJRT_DeviceDescription_Kind_Args,
+        struct_size
+    );
+    field_probe!(
+        "description_kind_args",
+        "extension_start",
+        PJRT_DeviceDescription_Kind_Args,
+        extension_start
+    );
+    field_probe!(
+        "description_kind_args",
+        "device_description",
+        PJRT_DeviceDescription_Kind_Args,
+        device_description
+    );
+    field_probe!(
+        "description_kind_args",
+        "device_kind",
+        PJRT_DeviceDescription_Kind_Args,
+        device_kind
+    );
+    field_probe!(
+        "description_kind_args",
+        "device_kind_size",
+        PJRT_DeviceDescription_Kind_Args,
+        device_kind_size
+    );
+    field_probe!(
+        "description_debug_string_args",
+        "struct_size",
+        PJRT_DeviceDescription_DebugString_Args,
+        struct_size
+    );
+    field_probe!(
+        "description_debug_string_args",
+        "extension_start",
+        PJRT_DeviceDescription_DebugString_Args,
+        extension_start
+    );
+    field_probe!(
+        "description_debug_string_args",
+        "device_description",
+        PJRT_DeviceDescription_DebugString_Args,
+        device_description
+    );
+    field_probe!(
+        "description_debug_string_args",
+        "debug_string",
+        PJRT_DeviceDescription_DebugString_Args,
+        debug_string
+    );
+    field_probe!(
+        "description_debug_string_args",
+        "debug_string_size",
+        PJRT_DeviceDescription_DebugString_Args,
+        debug_string_size
+    );
+    field_probe!(
+        "description_to_string_args",
+        "struct_size",
+        PJRT_DeviceDescription_ToString_Args,
+        struct_size
+    );
+    field_probe!(
+        "description_to_string_args",
+        "extension_start",
+        PJRT_DeviceDescription_ToString_Args,
+        extension_start
+    );
+    field_probe!(
+        "description_to_string_args",
+        "device_description",
+        PJRT_DeviceDescription_ToString_Args,
+        device_description
+    );
+    field_probe!(
+        "description_to_string_args",
+        "to_string",
+        PJRT_DeviceDescription_ToString_Args,
+        to_string
+    );
+    field_probe!(
+        "description_to_string_args",
+        "to_string_size",
+        PJRT_DeviceDescription_ToString_Args,
+        to_string_size
+    );
+    field_probe!(
+        "device_get_description_args",
+        "struct_size",
+        PJRT_Device_GetDescription_Args,
+        struct_size
+    );
+    field_probe!(
+        "device_get_description_args",
+        "extension_start",
+        PJRT_Device_GetDescription_Args,
+        extension_start
+    );
+    field_probe!(
+        "device_get_description_args",
+        "device",
+        PJRT_Device_GetDescription_Args,
+        device
+    );
+    field_probe!(
+        "device_get_description_args",
+        "device_description",
+        PJRT_Device_GetDescription_Args,
+        device_description
+    );
+    field_probe!(
+        "device_is_addressable_args",
+        "struct_size",
+        PJRT_Device_IsAddressable_Args,
+        struct_size
+    );
+    field_probe!(
+        "device_is_addressable_args",
+        "extension_start",
+        PJRT_Device_IsAddressable_Args,
+        extension_start
+    );
+    field_probe!(
+        "device_is_addressable_args",
+        "device",
+        PJRT_Device_IsAddressable_Args,
+        device
+    );
+    field_probe!(
+        "device_is_addressable_args",
+        "is_addressable",
+        PJRT_Device_IsAddressable_Args,
+        is_addressable
+    );
+    field_probe!(
+        "device_local_hardware_id_args",
+        "struct_size",
+        PJRT_Device_LocalHardwareId_Args,
+        struct_size
+    );
+    field_probe!(
+        "device_local_hardware_id_args",
+        "extension_start",
+        PJRT_Device_LocalHardwareId_Args,
+        extension_start
+    );
+    field_probe!(
+        "device_local_hardware_id_args",
+        "device",
+        PJRT_Device_LocalHardwareId_Args,
+        device
+    );
+    field_probe!(
+        "device_local_hardware_id_args",
+        "local_hardware_id",
+        PJRT_Device_LocalHardwareId_Args,
+        local_hardware_id
     );
     let api = loader.api().unwrap();
     let client = unsafe { PjrtClient::create(&api, &options(), None) }.unwrap();
@@ -553,4 +1239,182 @@ fn forgotten_client_keeps_loader_state_alive_until_process_exit() {
         .status()
         .unwrap();
     assert!(child.success());
+}
+
+#[test]
+fn devices_copy_metadata_preserve_identity_and_retain_client_owner() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    assert_eq!(client.raw_platform_name().unwrap(), b"cuda");
+    assert_eq!(client.platform().unwrap(), "gpu");
+    assert_eq!(client.platform_version().unwrap(), b"fixture-1.2");
+    assert_eq!(client.process_index().unwrap(), 3);
+    let all = client.devices().unwrap();
+    let addressable = client.addressable_devices().unwrap();
+    assert_eq!(all.len(), 3);
+    assert_eq!(addressable.len(), 2);
+    assert!(all[0].ptr_eq(&addressable[0]));
+    assert_eq!(all[0].id().unwrap(), 7);
+    assert_eq!(all[0].process_index().unwrap(), 3);
+    assert_eq!(all[0].device_kind().unwrap(), b"fixture-kind");
+    assert_eq!(all[0].debug_string().unwrap(), b"fixture-debug");
+    assert_eq!(all[0].to_string().unwrap(), b"FixtureDevice(id=7)");
+    assert!(all[0].is_addressable().unwrap());
+    assert_eq!(all[0].local_hardware_id().unwrap(), Some(17));
+    assert!(!all[1].is_addressable().unwrap());
+    assert_eq!(all[1].local_hardware_id().unwrap(), None);
+    assert!(all[0].ptr_eq(&client.lookup_device(7).unwrap()));
+    assert!(all[2].ptr_eq(&client.lookup_addressable_device(19).unwrap()));
+    drop(api);
+    drop(client);
+    assert!(matches!(
+        loader.close(),
+        Err(PjrtLoaderError::ActiveLeases { .. })
+    ));
+    assert_eq!(all[2].id().unwrap(), 9);
+    drop(addressable);
+    drop(all);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_client_destroy_calls\0") },
+        1
+    );
+    loader.close().unwrap();
+}
+
+#[test]
+fn device_outputs_and_native_errors_are_validated_without_adoption() {
+    let fixture = Fixture::new();
+    for mode in [20, 21, 22, 23, 27, 28] {
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let error = match mode {
+            20 | 21 => client.raw_platform_name().unwrap_err(),
+            _ => client.devices().unwrap_err(),
+        };
+        assert!(
+            matches!(error, PjrtClientError::InvalidOutput { .. }),
+            "mode {mode}: {error}"
+        );
+        client.destroy();
+        assert_eq!(
+            fixture_size(&fixture, "pjrt_client_fixture_client_destroy_calls"),
+            1
+        );
+        loader.close().unwrap();
+    }
+
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(24);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    for error in [
+        client.lookup_device(7).unwrap_err(),
+        client.lookup_addressable_device(17).unwrap_err(),
+    ] {
+        assert!(matches!(error, PjrtClientError::InvalidOutput { .. }));
+    }
+    client.destroy();
+    loader.close().unwrap();
+
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(25);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let device = client.devices().unwrap().remove(0);
+    assert!(matches!(
+        device.id(),
+        Err(PjrtClientError::InvalidOutput { .. })
+    ));
+    client.destroy();
+    drop(device);
+    loader.close().unwrap();
+
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(0);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let device = client.devices().unwrap().remove(0);
+    unsafe { fixture.set_mode(26) };
+    for result in [
+        client.raw_platform_name().map(|_| ()),
+        client.platform_version().map(|_| ()),
+        client.process_index().map(|_| ()),
+        client.devices().map(|_| ()),
+        client.addressable_devices().map(|_| ()),
+        client.lookup_device(7).map(|_| ()),
+        client.lookup_addressable_device(17).map(|_| ()),
+        device.id().map(|_| ()),
+        device.is_addressable().map(|_| ()),
+    ] {
+        assert!(matches!(result, Err(PjrtClientError::Native(_))));
+    }
+    client.destroy();
+    drop(device);
+    loader.close().unwrap();
+
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(29);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    assert!(client.raw_platform_name().unwrap().is_empty());
+    assert!(client.platform_version().unwrap().is_empty());
+    assert!(client.devices().unwrap().is_empty());
+    assert!(client.addressable_devices().unwrap().is_empty());
+    client.destroy();
+    loader.close().unwrap();
+
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(0);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let device = client.devices().unwrap().remove(0);
+    macro_rules! native_error {
+        ($expression:expr, $message:literal) => {{
+            let error = $expression.unwrap_err();
+            assert!(matches!(error, PjrtClientError::Native(_)));
+            assert!(error.to_string().contains($message), "{error}");
+        }};
+    }
+    unsafe { fixture.set_mode(26) };
+    native_error!(device.id(), "description failed");
+    unsafe { fixture.set_mode(31) };
+    native_error!(device.id(), "id failed");
+    unsafe { fixture.set_mode(32) };
+    native_error!(device.process_index(), "description process failed");
+    unsafe { fixture.set_mode(33) };
+    native_error!(device.device_kind(), "kind failed");
+    unsafe { fixture.set_mode(34) };
+    native_error!(device.debug_string(), "debug failed");
+    unsafe { fixture.set_mode(35) };
+    native_error!(device.to_string(), "to string failed");
+    unsafe { fixture.set_mode(36) };
+    native_error!(device.is_addressable(), "addressability failed");
+    unsafe { fixture.set_mode(37) };
+    native_error!(device.local_hardware_id(), "local id failed");
+    client.destroy();
+    drop(device);
+    loader.close().unwrap();
 }

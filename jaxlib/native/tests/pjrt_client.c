@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-// PJRT client create/destroy ABI fixture; this is not a backend.
+// PJRT client/device ABI fixture; this is not a backend.
 #include "../xla/pjrt/c/pjrt_c_api.h"
 #include <stdint.h>
 #include <stdio.h>
@@ -28,6 +28,35 @@ typedef struct FixtureClient {
   PJRT_KeyValuePutCallback put;
   void* put_arg;
 } FixtureClient;
+
+typedef struct FixtureDescription {
+  int id;
+  int process_index;
+  const char* kind;
+  const char* debug;
+  const char* text;
+} FixtureDescription;
+typedef struct FixtureDevice {
+  FixtureDescription* description;
+  int addressable;
+  int local_hardware_id;
+} FixtureDevice;
+
+static FixtureDescription descriptions[3] = {
+    {7, 3, "fixture-kind", "fixture-debug", "FixtureDevice(id=7)"},
+    {8, 4, "remote-kind", "remote-debug", "FixtureDevice(id=8)"},
+    {9, 3, "fixture-kind-2", "fixture-debug-2", "FixtureDevice(id=9)"},
+};
+static FixtureDevice devices[3] = {
+    {&descriptions[0], 1, 17},
+    {&descriptions[1], 0, -1},
+    {&descriptions[2], 1, 19},
+};
+static PJRT_Device* all_devices[3] = {(PJRT_Device*)&devices[0],
+                                      (PJRT_Device*)&devices[1],
+                                      (PJRT_Device*)&devices[2]};
+static PJRT_Device* addressable_devices[2] = {(PJRT_Device*)&devices[0],
+                                              (PJRT_Device*)&devices[2]};
 
 static int mode;
 static int create_calls;
@@ -247,6 +276,131 @@ static PJRT_Error* fixture_client_create(PJRT_Client_Create_Args* args) {
   return NULL;
 }
 
+static PJRT_Error* fixture_client_platform_name(PJRT_Client_PlatformName_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Client_PlatformName_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short platform name args");
+  args->platform_name = "cuda";
+  args->platform_name_size = 4;
+  if (mode == 20) args->platform_name = NULL;
+  if (mode == 21) { args->platform_name = NULL; args->platform_name_size = 5; }
+  if (mode == 29) { args->platform_name = NULL; args->platform_name_size = 0; }
+  if (mode == 26) return make_error(PJRT_Error_Code_INTERNAL, "platform name failed");
+  return NULL;
+}
+static PJRT_Error* fixture_client_process_index(PJRT_Client_ProcessIndex_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Client_ProcessIndex_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short process index args");
+  args->process_index = 3;
+  if (mode == 26) return make_error(PJRT_Error_Code_INTERNAL, "process index failed");
+  return NULL;
+}
+static PJRT_Error* fixture_client_platform_version(PJRT_Client_PlatformVersion_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Client_PlatformVersion_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short platform version args");
+  args->platform_version = "fixture-1.2";
+  args->platform_version_size = strlen(args->platform_version);
+  if (mode == 29) { args->platform_version = NULL; args->platform_version_size = 0; }
+  if (mode == 26) return make_error(PJRT_Error_Code_INTERNAL, "platform version failed");
+  return NULL;
+}
+static PJRT_Error* fixture_client_devices(PJRT_Client_Devices_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Client_Devices_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short devices args");
+  args->devices = all_devices;
+  args->num_devices = 3;
+  if (mode == 22) args->devices = NULL;
+  if (mode == 23) { all_devices[1] = NULL; }
+  if (mode == 29) { args->devices = NULL; args->num_devices = 0; }
+  if (mode == 27) args->devices = (PJRT_Device* const*)(((const char*)all_devices) + 1);
+  if (mode == 28) { args->devices = (PJRT_Device* const*)(UINTPTR_MAX - 3); args->num_devices = 2; }
+  if (mode == 26) return make_error(PJRT_Error_Code_INTERNAL, "devices failed");
+  return NULL;
+}
+static PJRT_Error* fixture_client_addressable_devices(PJRT_Client_AddressableDevices_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Client_AddressableDevices_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short addressable args");
+  args->addressable_devices = addressable_devices;
+  args->num_addressable_devices = 2;
+  if (mode == 29) { args->addressable_devices = NULL; args->num_addressable_devices = 0; }
+  if (mode == 26) return make_error(PJRT_Error_Code_INTERNAL, "addressable devices failed");
+  return NULL;
+}
+static PJRT_Error* fixture_client_lookup_device(PJRT_Client_LookupDevice_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Client_LookupDevice_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short lookup args");
+  args->device = NULL;
+  for (int i = 0; i < 3; ++i) if (descriptions[i].id == args->id) args->device = all_devices[i];
+  if (args->device == NULL) return make_error(PJRT_Error_Code_NOT_FOUND, "device not found");
+  if (mode == 24) args->device = NULL;
+  if (mode == 26) return make_error(PJRT_Error_Code_INTERNAL, "lookup failed");
+  return NULL;
+}
+static PJRT_Error* fixture_client_lookup_addressable_device(PJRT_Client_LookupAddressableDevice_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Client_LookupAddressableDevice_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short local lookup args");
+  args->addressable_device = NULL;
+  for (int i = 0; i < 3; ++i)
+    if (devices[i].addressable && devices[i].local_hardware_id == args->local_hardware_id)
+      args->addressable_device = all_devices[i];
+  if (args->addressable_device == NULL) return make_error(PJRT_Error_Code_NOT_FOUND, "local device not found");
+  if (mode == 24) args->addressable_device = NULL;
+  if (mode == 26) return make_error(PJRT_Error_Code_INTERNAL, "local lookup failed");
+  return NULL;
+}
+static PJRT_Error* fixture_device_description(PJRT_Device_GetDescription_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Device_GetDescription_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short description args");
+  FixtureDevice* device = (FixtureDevice*)args->device;
+  if (device == NULL) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null device");
+  args->device_description = (PJRT_DeviceDescription*)device->description;
+  if (mode == 25) args->device_description = NULL;
+  if (mode == 26) return make_error(PJRT_Error_Code_INTERNAL, "description failed");
+  return NULL;
+}
+static PJRT_Error* fixture_description_id(PJRT_DeviceDescription_Id_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_DeviceDescription_Id_Args_STRUCT_SIZE) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short id args");
+  FixtureDescription* d = (FixtureDescription*)args->device_description; if (!d) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null description");
+  args->id = d->id; if (mode == 26 || mode == 31) return make_error(PJRT_Error_Code_INTERNAL, "id failed"); return NULL;
+}
+static PJRT_Error* fixture_description_process_index(PJRT_DeviceDescription_ProcessIndex_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_DeviceDescription_ProcessIndex_Args_STRUCT_SIZE) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short process index args");
+  FixtureDescription* d = (FixtureDescription*)args->device_description; if (!d) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null description");
+  args->process_index = d->process_index; if (mode == 26 || mode == 32) return make_error(PJRT_Error_Code_INTERNAL, "description process failed"); return NULL;
+}
+/* The header field names are intentionally spelled out below so this fixture
+ * also catches accidental Rust record-field substitutions. */
+static PJRT_Error* fixture_description_kind(PJRT_DeviceDescription_Kind_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_DeviceDescription_Kind_Args_STRUCT_SIZE) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short kind args");
+  FixtureDescription* d = (FixtureDescription*)args->device_description; if (!d) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null description");
+  args->device_kind = d->kind; args->device_kind_size = strlen(d->kind);
+  if (mode == 29) { args->device_kind = NULL; args->device_kind_size = 0; }
+  if (mode == 26 || mode == 33) return make_error(PJRT_Error_Code_INTERNAL, "kind failed"); return NULL;
+}
+static PJRT_Error* fixture_description_debug(PJRT_DeviceDescription_DebugString_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_DeviceDescription_DebugString_Args_STRUCT_SIZE) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short debug args");
+  FixtureDescription* d = (FixtureDescription*)args->device_description; if (!d) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null description");
+  args->debug_string = d->debug; args->debug_string_size = strlen(d->debug);
+  if (mode == 29) { args->debug_string = NULL; args->debug_string_size = 0; }
+  if (mode == 26 || mode == 34) return make_error(PJRT_Error_Code_INTERNAL, "debug failed"); return NULL;
+}
+static PJRT_Error* fixture_description_to_string(PJRT_DeviceDescription_ToString_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_DeviceDescription_ToString_Args_STRUCT_SIZE) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short tostring args");
+  FixtureDescription* d = (FixtureDescription*)args->device_description; if (!d) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null description");
+  args->to_string = d->text; args->to_string_size = strlen(d->text);
+  if (mode == 29) { args->to_string = NULL; args->to_string_size = 0; }
+  if (mode == 26 || mode == 35) return make_error(PJRT_Error_Code_INTERNAL, "to string failed"); return NULL;
+}
+static PJRT_Error* fixture_device_is_addressable(PJRT_Device_IsAddressable_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Device_IsAddressable_Args_STRUCT_SIZE) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short addressability args");
+  FixtureDevice* d = (FixtureDevice*)args->device; if (!d) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null device");
+  args->is_addressable = d->addressable != 0; if (mode == 26 || mode == 36) return make_error(PJRT_Error_Code_INTERNAL, "addressability failed"); return NULL;
+}
+static PJRT_Error* fixture_device_local_hardware_id(PJRT_Device_LocalHardwareId_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Device_LocalHardwareId_Args_STRUCT_SIZE) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short local id args");
+  FixtureDevice* d = (FixtureDevice*)args->device; if (!d) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null device");
+  args->local_hardware_id = d->local_hardware_id; if (mode == 26 || mode == 37) return make_error(PJRT_Error_Code_INTERNAL, "local id failed"); return NULL;
+}
+
 static PJRT_Error* fixture_client_destroy(PJRT_Client_Destroy_Args* args) {
   ++client_destroy_calls;
   if (args == NULL || args->struct_size < PJRT_Client_Destroy_Args_STRUCT_SIZE)
@@ -279,6 +433,21 @@ static PJRT_Api api = {
     .PJRT_Error_GetCode = fixture_error_code,
     .PJRT_Client_Create = fixture_client_create,
     .PJRT_Client_Destroy = fixture_client_destroy,
+    .PJRT_Client_PlatformName = fixture_client_platform_name,
+    .PJRT_Client_ProcessIndex = fixture_client_process_index,
+    .PJRT_Client_PlatformVersion = fixture_client_platform_version,
+    .PJRT_Client_Devices = fixture_client_devices,
+    .PJRT_Client_AddressableDevices = fixture_client_addressable_devices,
+    .PJRT_Client_LookupDevice = fixture_client_lookup_device,
+    .PJRT_Client_LookupAddressableDevice = fixture_client_lookup_addressable_device,
+    .PJRT_DeviceDescription_Id = fixture_description_id,
+    .PJRT_DeviceDescription_ProcessIndex = fixture_description_process_index,
+    .PJRT_DeviceDescription_Kind = fixture_description_kind,
+    .PJRT_DeviceDescription_DebugString = fixture_description_debug,
+    .PJRT_DeviceDescription_ToString = fixture_description_to_string,
+    .PJRT_Device_GetDescription = fixture_device_description,
+    .PJRT_Device_IsAddressable = fixture_device_is_addressable,
+    .PJRT_Device_LocalHardwareId = fixture_device_local_hardware_id,
 };
 
 EXPORT const PJRT_Api* GetPjrtApi(void) {
@@ -305,6 +474,24 @@ EXPORT void pjrt_client_fixture_reset(void) {
   callback_error_fn = callback_error;
   api.PJRT_Client_Create = fixture_client_create;
   api.PJRT_Client_Destroy = fixture_client_destroy;
+  api.PJRT_Client_PlatformName = fixture_client_platform_name;
+  api.PJRT_Client_ProcessIndex = fixture_client_process_index;
+  api.PJRT_Client_PlatformVersion = fixture_client_platform_version;
+  api.PJRT_Client_Devices = fixture_client_devices;
+  api.PJRT_Client_AddressableDevices = fixture_client_addressable_devices;
+  api.PJRT_Client_LookupDevice = fixture_client_lookup_device;
+  api.PJRT_Client_LookupAddressableDevice = fixture_client_lookup_addressable_device;
+  api.PJRT_DeviceDescription_Id = fixture_description_id;
+  api.PJRT_DeviceDescription_ProcessIndex = fixture_description_process_index;
+  api.PJRT_DeviceDescription_Kind = fixture_description_kind;
+  api.PJRT_DeviceDescription_DebugString = fixture_description_debug;
+  api.PJRT_DeviceDescription_ToString = fixture_description_to_string;
+  api.PJRT_Device_GetDescription = fixture_device_description;
+  api.PJRT_Device_IsAddressable = fixture_device_is_addressable;
+  api.PJRT_Device_LocalHardwareId = fixture_device_local_hardware_id;
+  all_devices[0] = (PJRT_Device*)&devices[0];
+  all_devices[1] = (PJRT_Device*)&devices[1];
+  all_devices[2] = (PJRT_Device*)&devices[2];
 }
 EXPORT void pjrt_client_fixture_set_mode(int value) {
   mode = value;
@@ -344,8 +531,27 @@ EXPORT size_t pjrt_client_fixture_create_slot_offset(void) {
 EXPORT size_t pjrt_client_fixture_destroy_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_Client_Destroy);
 }
+EXPORT size_t pjrt_client_fixture_platform_name_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_PlatformName); }
+EXPORT size_t pjrt_client_fixture_process_index_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_ProcessIndex); }
+EXPORT size_t pjrt_client_fixture_platform_version_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_PlatformVersion); }
+EXPORT size_t pjrt_client_fixture_devices_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_Devices); }
+EXPORT size_t pjrt_client_fixture_addressable_devices_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_AddressableDevices); }
+EXPORT size_t pjrt_client_fixture_lookup_device_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_LookupDevice); }
+EXPORT size_t pjrt_client_fixture_lookup_addressable_device_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_LookupAddressableDevice); }
+EXPORT size_t pjrt_client_fixture_addressable_memories_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_AddressableMemories); }
+EXPORT size_t pjrt_client_fixture_compile_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_Compile); }
+EXPORT size_t pjrt_client_fixture_default_device_assignment_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_DefaultDeviceAssignment); }
+EXPORT size_t pjrt_client_fixture_buffer_from_host_buffer_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_BufferFromHostBuffer); }
+EXPORT size_t pjrt_client_fixture_description_id_slot_offset(void) { return offsetof(PJRT_Api, PJRT_DeviceDescription_Id); }
+EXPORT size_t pjrt_client_fixture_description_process_index_slot_offset(void) { return offsetof(PJRT_Api, PJRT_DeviceDescription_ProcessIndex); }
+EXPORT size_t pjrt_client_fixture_description_kind_slot_offset(void) { return offsetof(PJRT_Api, PJRT_DeviceDescription_Kind); }
+EXPORT size_t pjrt_client_fixture_description_debug_string_slot_offset(void) { return offsetof(PJRT_Api, PJRT_DeviceDescription_DebugString); }
+EXPORT size_t pjrt_client_fixture_description_to_string_slot_offset(void) { return offsetof(PJRT_Api, PJRT_DeviceDescription_ToString); }
+EXPORT size_t pjrt_client_fixture_device_get_description_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Device_GetDescription); }
+EXPORT size_t pjrt_client_fixture_device_is_addressable_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Device_IsAddressable); }
+EXPORT size_t pjrt_client_fixture_device_local_hardware_id_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Device_LocalHardwareId); }
 EXPORT size_t pjrt_client_fixture_api_end(void) {
-  return PJRT_STRUCT_SIZE(PJRT_Api, PJRT_Client_Destroy);
+  return PJRT_STRUCT_SIZE(PJRT_Api, PJRT_Device_LocalHardwareId);
 }
 EXPORT size_t pjrt_client_fixture_create_args_size(void) {
   return PJRT_Client_Create_Args_STRUCT_SIZE;
@@ -353,6 +559,126 @@ EXPORT size_t pjrt_client_fixture_create_args_size(void) {
 EXPORT size_t pjrt_client_fixture_destroy_args_size(void) {
   return PJRT_Client_Destroy_Args_STRUCT_SIZE;
 }
+EXPORT size_t pjrt_client_fixture_platform_name_args_size(void) { return PJRT_Client_PlatformName_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_process_index_args_size(void) { return PJRT_Client_ProcessIndex_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_platform_version_args_size(void) { return PJRT_Client_PlatformVersion_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_devices_args_size(void) { return PJRT_Client_Devices_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_addressable_devices_args_size(void) { return PJRT_Client_AddressableDevices_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_lookup_device_args_size(void) { return PJRT_Client_LookupDevice_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_lookup_addressable_device_args_size(void) { return PJRT_Client_LookupAddressableDevice_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_description_id_args_size(void) { return PJRT_DeviceDescription_Id_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_description_process_index_args_size(void) { return PJRT_DeviceDescription_ProcessIndex_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_description_kind_args_size(void) { return PJRT_DeviceDescription_Kind_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_description_debug_string_args_size(void) { return PJRT_DeviceDescription_DebugString_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_description_to_string_args_size(void) { return PJRT_DeviceDescription_ToString_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_device_get_description_args_size(void) { return PJRT_Device_GetDescription_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_device_is_addressable_args_size(void) { return PJRT_Device_IsAddressable_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_device_local_hardware_id_args_size(void) { return PJRT_Device_LocalHardwareId_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_api_sizeof(void) { return sizeof(PJRT_Api); }
+EXPORT size_t pjrt_client_fixture_api_alignof(void) { return _Alignof(PJRT_Api); }
+#define EXPORT_LAYOUT(name, type) \
+  EXPORT size_t pjrt_client_fixture_##name##_sizeof(void) { return sizeof(type); } \
+  EXPORT size_t pjrt_client_fixture_##name##_alignof(void) { return _Alignof(type); }
+#define EXPORT_OFFSET(name, type, field) \
+  EXPORT size_t pjrt_client_fixture_##name##_##field##_offset(void) { return offsetof(type, field); }
+EXPORT_LAYOUT(platform_name_args, PJRT_Client_PlatformName_Args)
+EXPORT_LAYOUT(process_index_args, PJRT_Client_ProcessIndex_Args)
+EXPORT_LAYOUT(platform_version_args, PJRT_Client_PlatformVersion_Args)
+EXPORT_LAYOUT(devices_args, PJRT_Client_Devices_Args)
+EXPORT_LAYOUT(addressable_devices_args, PJRT_Client_AddressableDevices_Args)
+EXPORT_LAYOUT(lookup_device_args, PJRT_Client_LookupDevice_Args)
+EXPORT_LAYOUT(lookup_addressable_device_args, PJRT_Client_LookupAddressableDevice_Args)
+EXPORT_LAYOUT(description_id_args, PJRT_DeviceDescription_Id_Args)
+EXPORT_LAYOUT(description_process_index_args, PJRT_DeviceDescription_ProcessIndex_Args)
+EXPORT_LAYOUT(description_kind_args, PJRT_DeviceDescription_Kind_Args)
+EXPORT_LAYOUT(description_debug_string_args, PJRT_DeviceDescription_DebugString_Args)
+EXPORT_LAYOUT(description_to_string_args, PJRT_DeviceDescription_ToString_Args)
+EXPORT_LAYOUT(device_get_description_args, PJRT_Device_GetDescription_Args)
+EXPORT_LAYOUT(device_is_addressable_args, PJRT_Device_IsAddressable_Args)
+EXPORT_LAYOUT(device_local_hardware_id_args, PJRT_Device_LocalHardwareId_Args)
+EXPORT_OFFSET(create_args, PJRT_Client_Create_Args, struct_size)
+EXPORT_OFFSET(create_args, PJRT_Client_Create_Args, extension_start)
+EXPORT_OFFSET(create_args, PJRT_Client_Create_Args, create_options)
+EXPORT_OFFSET(create_args, PJRT_Client_Create_Args, num_options)
+EXPORT_OFFSET(create_args, PJRT_Client_Create_Args, kv_get_callback)
+EXPORT_OFFSET(create_args, PJRT_Client_Create_Args, kv_get_user_arg)
+EXPORT_OFFSET(create_args, PJRT_Client_Create_Args, kv_put_callback)
+EXPORT_OFFSET(create_args, PJRT_Client_Create_Args, kv_put_user_arg)
+EXPORT_OFFSET(create_args, PJRT_Client_Create_Args, client)
+EXPORT_OFFSET(create_args, PJRT_Client_Create_Args, kv_try_get_callback)
+EXPORT_OFFSET(create_args, PJRT_Client_Create_Args, kv_try_get_user_arg)
+EXPORT_OFFSET(destroy_args, PJRT_Client_Destroy_Args, struct_size)
+EXPORT_OFFSET(destroy_args, PJRT_Client_Destroy_Args, extension_start)
+EXPORT_OFFSET(destroy_args, PJRT_Client_Destroy_Args, client)
+EXPORT_OFFSET(platform_name_args, PJRT_Client_PlatformName_Args, struct_size)
+EXPORT_OFFSET(platform_name_args, PJRT_Client_PlatformName_Args, extension_start)
+EXPORT_OFFSET(platform_name_args, PJRT_Client_PlatformName_Args, client)
+EXPORT_OFFSET(platform_name_args, PJRT_Client_PlatformName_Args, platform_name)
+EXPORT_OFFSET(platform_name_args, PJRT_Client_PlatformName_Args, platform_name_size)
+EXPORT_OFFSET(process_index_args, PJRT_Client_ProcessIndex_Args, struct_size)
+EXPORT_OFFSET(process_index_args, PJRT_Client_ProcessIndex_Args, extension_start)
+EXPORT_OFFSET(process_index_args, PJRT_Client_ProcessIndex_Args, client)
+EXPORT_OFFSET(process_index_args, PJRT_Client_ProcessIndex_Args, process_index)
+EXPORT_OFFSET(platform_version_args, PJRT_Client_PlatformVersion_Args, struct_size)
+EXPORT_OFFSET(platform_version_args, PJRT_Client_PlatformVersion_Args, extension_start)
+EXPORT_OFFSET(platform_version_args, PJRT_Client_PlatformVersion_Args, client)
+EXPORT_OFFSET(platform_version_args, PJRT_Client_PlatformVersion_Args, platform_version)
+EXPORT_OFFSET(platform_version_args, PJRT_Client_PlatformVersion_Args, platform_version_size)
+EXPORT_OFFSET(devices_args, PJRT_Client_Devices_Args, struct_size)
+EXPORT_OFFSET(devices_args, PJRT_Client_Devices_Args, extension_start)
+EXPORT_OFFSET(devices_args, PJRT_Client_Devices_Args, client)
+EXPORT_OFFSET(devices_args, PJRT_Client_Devices_Args, devices)
+EXPORT_OFFSET(devices_args, PJRT_Client_Devices_Args, num_devices)
+EXPORT_OFFSET(addressable_devices_args, PJRT_Client_AddressableDevices_Args, struct_size)
+EXPORT_OFFSET(addressable_devices_args, PJRT_Client_AddressableDevices_Args, extension_start)
+EXPORT_OFFSET(addressable_devices_args, PJRT_Client_AddressableDevices_Args, client)
+EXPORT_OFFSET(addressable_devices_args, PJRT_Client_AddressableDevices_Args, addressable_devices)
+EXPORT_OFFSET(addressable_devices_args, PJRT_Client_AddressableDevices_Args, num_addressable_devices)
+EXPORT_OFFSET(lookup_device_args, PJRT_Client_LookupDevice_Args, struct_size)
+EXPORT_OFFSET(lookup_device_args, PJRT_Client_LookupDevice_Args, extension_start)
+EXPORT_OFFSET(lookup_device_args, PJRT_Client_LookupDevice_Args, client)
+EXPORT_OFFSET(lookup_device_args, PJRT_Client_LookupDevice_Args, id)
+EXPORT_OFFSET(lookup_device_args, PJRT_Client_LookupDevice_Args, device)
+EXPORT_OFFSET(lookup_addressable_device_args, PJRT_Client_LookupAddressableDevice_Args, struct_size)
+EXPORT_OFFSET(lookup_addressable_device_args, PJRT_Client_LookupAddressableDevice_Args, extension_start)
+EXPORT_OFFSET(lookup_addressable_device_args, PJRT_Client_LookupAddressableDevice_Args, client)
+EXPORT_OFFSET(lookup_addressable_device_args, PJRT_Client_LookupAddressableDevice_Args, local_hardware_id)
+EXPORT_OFFSET(lookup_addressable_device_args, PJRT_Client_LookupAddressableDevice_Args, addressable_device)
+EXPORT_OFFSET(description_id_args, PJRT_DeviceDescription_Id_Args, struct_size)
+EXPORT_OFFSET(description_id_args, PJRT_DeviceDescription_Id_Args, extension_start)
+EXPORT_OFFSET(description_id_args, PJRT_DeviceDescription_Id_Args, device_description)
+EXPORT_OFFSET(description_id_args, PJRT_DeviceDescription_Id_Args, id)
+EXPORT_OFFSET(description_process_index_args, PJRT_DeviceDescription_ProcessIndex_Args, struct_size)
+EXPORT_OFFSET(description_process_index_args, PJRT_DeviceDescription_ProcessIndex_Args, extension_start)
+EXPORT_OFFSET(description_process_index_args, PJRT_DeviceDescription_ProcessIndex_Args, device_description)
+EXPORT_OFFSET(description_process_index_args, PJRT_DeviceDescription_ProcessIndex_Args, process_index)
+EXPORT_OFFSET(description_kind_args, PJRT_DeviceDescription_Kind_Args, struct_size)
+EXPORT_OFFSET(description_kind_args, PJRT_DeviceDescription_Kind_Args, extension_start)
+EXPORT_OFFSET(description_kind_args, PJRT_DeviceDescription_Kind_Args, device_description)
+EXPORT_OFFSET(description_kind_args, PJRT_DeviceDescription_Kind_Args, device_kind)
+EXPORT_OFFSET(description_kind_args, PJRT_DeviceDescription_Kind_Args, device_kind_size)
+EXPORT_OFFSET(description_debug_string_args, PJRT_DeviceDescription_DebugString_Args, struct_size)
+EXPORT_OFFSET(description_debug_string_args, PJRT_DeviceDescription_DebugString_Args, extension_start)
+EXPORT_OFFSET(description_debug_string_args, PJRT_DeviceDescription_DebugString_Args, device_description)
+EXPORT_OFFSET(description_debug_string_args, PJRT_DeviceDescription_DebugString_Args, debug_string)
+EXPORT_OFFSET(description_debug_string_args, PJRT_DeviceDescription_DebugString_Args, debug_string_size)
+EXPORT_OFFSET(description_to_string_args, PJRT_DeviceDescription_ToString_Args, struct_size)
+EXPORT_OFFSET(description_to_string_args, PJRT_DeviceDescription_ToString_Args, extension_start)
+EXPORT_OFFSET(description_to_string_args, PJRT_DeviceDescription_ToString_Args, device_description)
+EXPORT_OFFSET(description_to_string_args, PJRT_DeviceDescription_ToString_Args, to_string)
+EXPORT_OFFSET(description_to_string_args, PJRT_DeviceDescription_ToString_Args, to_string_size)
+EXPORT_OFFSET(device_get_description_args, PJRT_Device_GetDescription_Args, struct_size)
+EXPORT_OFFSET(device_get_description_args, PJRT_Device_GetDescription_Args, extension_start)
+EXPORT_OFFSET(device_get_description_args, PJRT_Device_GetDescription_Args, device)
+EXPORT_OFFSET(device_get_description_args, PJRT_Device_GetDescription_Args, device_description)
+EXPORT_OFFSET(device_is_addressable_args, PJRT_Device_IsAddressable_Args, struct_size)
+EXPORT_OFFSET(device_is_addressable_args, PJRT_Device_IsAddressable_Args, extension_start)
+EXPORT_OFFSET(device_is_addressable_args, PJRT_Device_IsAddressable_Args, device)
+EXPORT_OFFSET(device_is_addressable_args, PJRT_Device_IsAddressable_Args, is_addressable)
+EXPORT_OFFSET(device_local_hardware_id_args, PJRT_Device_LocalHardwareId_Args, struct_size)
+EXPORT_OFFSET(device_local_hardware_id_args, PJRT_Device_LocalHardwareId_Args, extension_start)
+EXPORT_OFFSET(device_local_hardware_id_args, PJRT_Device_LocalHardwareId_Args, device)
+EXPORT_OFFSET(device_local_hardware_id_args, PJRT_Device_LocalHardwareId_Args, local_hardware_id)
 EXPORT size_t pjrt_client_fixture_get_args_size(void) {
   return PJRT_KeyValueGetCallback_Args_STRUCT_SIZE;
 }

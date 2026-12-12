@@ -1,8 +1,7 @@
-//! Direct PJRT client creation and destruction.
+//! Direct PJRT client creation, ownership, and bounded device operations.
 //!
-//! This module binds only the pinned `PJRT_Client_Create` and
-//! `PJRT_Client_Destroy` slots. It does not select a backend or reproduce the
-//! native plugin registry.
+//! This module binds the pinned client/device prefix through local hardware
+//! IDs. It does not select a backend or reproduce the native plugin registry.
 
 use core::ffi::{c_char, c_void};
 use core::fmt;
@@ -10,7 +9,10 @@ use core::marker::PhantomData;
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr::{self, NonNull};
 use std::alloc::{Layout, alloc, dealloc};
+use std::cell::Cell;
+use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 
 use crate::pjrt_c_api::{PJRT_API_PREFIX_SIZE, PJRT_Api};
@@ -27,6 +29,17 @@ use crate::pjrt_plugin::{
 /// Opaque native client object.
 #[repr(C)]
 pub struct PJRT_Client {
+    _private: [u8; 0],
+}
+
+/// Opaque native device and device-description objects.  Both are owned by
+/// the client and must never be destroyed by this adapter.
+#[repr(C)]
+pub struct PJRT_Device {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct PJRT_DeviceDescription {
     _private: [u8; 0],
 }
 
@@ -118,11 +131,198 @@ pub struct PJRT_Client_Destroy_Args {
     pub client: *mut PJRT_Client,
 }
 
+macro_rules! client_string_args {
+    ($name:ident, $field:ident, $size:ident) => {
+        #[repr(C)]
+        #[derive(Debug)]
+        pub struct $name {
+            pub struct_size: usize,
+            pub extension_start: *mut PJRT_Extension_Base,
+            pub client: *mut PJRT_Client,
+            pub $field: *const c_char,
+            pub $size: usize,
+        }
+    };
+}
+
+client_string_args!(
+    PJRT_Client_PlatformName_Args,
+    platform_name,
+    platform_name_size
+);
+client_string_args!(
+    PJRT_Client_PlatformVersion_Args,
+    platform_version,
+    platform_version_size
+);
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Client_ProcessIndex_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub client: *mut PJRT_Client,
+    pub process_index: i32,
+}
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Client_Devices_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub client: *mut PJRT_Client,
+    pub devices: *const *mut PJRT_Device,
+    pub num_devices: usize,
+}
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Client_AddressableDevices_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub client: *mut PJRT_Client,
+    pub addressable_devices: *const *mut PJRT_Device,
+    pub num_addressable_devices: usize,
+}
+macro_rules! client_lookup_args {
+    ($name:ident, $input:ident, $output:ident) => {
+        #[repr(C)]
+        #[derive(Debug)]
+        pub struct $name {
+            pub struct_size: usize,
+            pub extension_start: *mut PJRT_Extension_Base,
+            pub client: *mut PJRT_Client,
+            pub $input: i32,
+            pub $output: *mut PJRT_Device,
+        }
+    };
+}
+client_lookup_args!(PJRT_Client_LookupDevice_Args, id, device);
+client_lookup_args!(
+    PJRT_Client_LookupAddressableDevice_Args,
+    local_hardware_id,
+    addressable_device
+);
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_DeviceDescription_Id_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub device_description: *mut PJRT_DeviceDescription,
+    pub id: i32,
+}
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_DeviceDescription_ProcessIndex_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub device_description: *mut PJRT_DeviceDescription,
+    pub process_index: i32,
+}
+macro_rules! description_string_args {
+    ($name:ident, $field:ident, $size:ident) => {
+        #[repr(C)]
+        #[derive(Debug)]
+        pub struct $name {
+            pub struct_size: usize,
+            pub extension_start: *mut PJRT_Extension_Base,
+            pub device_description: *mut PJRT_DeviceDescription,
+            pub $field: *const c_char,
+            pub $size: usize,
+        }
+    };
+}
+description_string_args!(
+    PJRT_DeviceDescription_Kind_Args,
+    device_kind,
+    device_kind_size
+);
+description_string_args!(
+    PJRT_DeviceDescription_DebugString_Args,
+    debug_string,
+    debug_string_size
+);
+description_string_args!(
+    PJRT_DeviceDescription_ToString_Args,
+    to_string,
+    to_string_size
+);
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Device_GetDescription_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub device: *mut PJRT_Device,
+    pub device_description: *mut PJRT_DeviceDescription,
+}
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Device_IsAddressable_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub device: *mut PJRT_Device,
+    pub is_addressable: bool,
+}
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Device_LocalHardwareId_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub device: *mut PJRT_Device,
+    pub local_hardware_id: i32,
+}
+
 #[allow(non_camel_case_types)]
 pub type PJRT_Client_Create = unsafe extern "C" fn(*mut PJRT_Client_Create_Args) -> *mut PJRT_Error;
 #[allow(non_camel_case_types)]
 pub type PJRT_Client_Destroy =
     unsafe extern "C" fn(*mut PJRT_Client_Destroy_Args) -> *mut PJRT_Error;
+
+macro_rules! operation_type {
+    ($name:ident, $args:ty) => {
+        #[allow(non_camel_case_types)]
+        pub type $name = unsafe extern "C" fn(*mut $args) -> *mut PJRT_Error;
+    };
+}
+operation_type!(PJRT_Client_PlatformName, PJRT_Client_PlatformName_Args);
+operation_type!(PJRT_Client_ProcessIndex, PJRT_Client_ProcessIndex_Args);
+operation_type!(
+    PJRT_Client_PlatformVersion,
+    PJRT_Client_PlatformVersion_Args
+);
+operation_type!(PJRT_Client_Devices, PJRT_Client_Devices_Args);
+operation_type!(
+    PJRT_Client_AddressableDevices,
+    PJRT_Client_AddressableDevices_Args
+);
+operation_type!(PJRT_Client_LookupDevice, PJRT_Client_LookupDevice_Args);
+operation_type!(
+    PJRT_Client_LookupAddressableDevice,
+    PJRT_Client_LookupAddressableDevice_Args
+);
+operation_type!(PJRT_DeviceDescription_Id, PJRT_DeviceDescription_Id_Args);
+operation_type!(
+    PJRT_DeviceDescription_ProcessIndex,
+    PJRT_DeviceDescription_ProcessIndex_Args
+);
+operation_type!(
+    PJRT_DeviceDescription_Kind,
+    PJRT_DeviceDescription_Kind_Args
+);
+operation_type!(
+    PJRT_DeviceDescription_DebugString,
+    PJRT_DeviceDescription_DebugString_Args
+);
+operation_type!(
+    PJRT_DeviceDescription_ToString,
+    PJRT_DeviceDescription_ToString_Args
+);
+operation_type!(PJRT_Device_GetDescription, PJRT_Device_GetDescription_Args);
+operation_type!(PJRT_Device_IsAddressable, PJRT_Device_IsAddressable_Args);
+operation_type!(
+    PJRT_Device_LocalHardwareId,
+    PJRT_Device_LocalHardwareId_Args
+);
 
 pub const PJRT_KEY_VALUE_GET_ARGS_SIZE: usize =
     offset_of!(PJRT_KeyValueGetCallback_Args, value_deleter_callback)
@@ -136,16 +336,81 @@ pub const PJRT_CLIENT_CREATE_ARGS_SIZE: usize =
     offset_of!(PJRT_Client_Create_Args, kv_try_get_user_arg) + size_of::<*mut c_void>();
 pub const PJRT_CLIENT_DESTROY_ARGS_SIZE: usize =
     offset_of!(PJRT_Client_Destroy_Args, client) + size_of::<*mut PJRT_Client>();
+pub const PJRT_CLIENT_PLATFORM_NAME_ARGS_SIZE: usize =
+    offset_of!(PJRT_Client_PlatformName_Args, platform_name_size) + size_of::<usize>();
+pub const PJRT_CLIENT_PROCESS_INDEX_ARGS_SIZE: usize =
+    offset_of!(PJRT_Client_ProcessIndex_Args, process_index) + size_of::<i32>();
+pub const PJRT_CLIENT_PLATFORM_VERSION_ARGS_SIZE: usize =
+    offset_of!(PJRT_Client_PlatformVersion_Args, platform_version_size) + size_of::<usize>();
+pub const PJRT_CLIENT_DEVICES_ARGS_SIZE: usize =
+    offset_of!(PJRT_Client_Devices_Args, num_devices) + size_of::<usize>();
+pub const PJRT_CLIENT_ADDRESSABLE_DEVICES_ARGS_SIZE: usize =
+    offset_of!(PJRT_Client_AddressableDevices_Args, num_addressable_devices) + size_of::<usize>();
+pub const PJRT_CLIENT_LOOKUP_DEVICE_ARGS_SIZE: usize =
+    offset_of!(PJRT_Client_LookupDevice_Args, device) + size_of::<*mut PJRT_Device>();
+pub const PJRT_CLIENT_LOOKUP_ADDRESSABLE_DEVICE_ARGS_SIZE: usize =
+    offset_of!(PJRT_Client_LookupAddressableDevice_Args, addressable_device)
+        + size_of::<*mut PJRT_Device>();
+pub const PJRT_DEVICE_DESCRIPTION_ID_ARGS_SIZE: usize =
+    offset_of!(PJRT_DeviceDescription_Id_Args, id) + size_of::<i32>();
+pub const PJRT_DEVICE_DESCRIPTION_PROCESS_INDEX_ARGS_SIZE: usize =
+    offset_of!(PJRT_DeviceDescription_ProcessIndex_Args, process_index) + size_of::<i32>();
+pub const PJRT_DEVICE_DESCRIPTION_KIND_ARGS_SIZE: usize =
+    offset_of!(PJRT_DeviceDescription_Kind_Args, device_kind_size) + size_of::<usize>();
+pub const PJRT_DEVICE_DESCRIPTION_DEBUG_STRING_ARGS_SIZE: usize =
+    offset_of!(PJRT_DeviceDescription_DebugString_Args, debug_string_size) + size_of::<usize>();
+pub const PJRT_DEVICE_DESCRIPTION_TO_STRING_ARGS_SIZE: usize =
+    offset_of!(PJRT_DeviceDescription_ToString_Args, to_string_size) + size_of::<usize>();
+pub const PJRT_DEVICE_GET_DESCRIPTION_ARGS_SIZE: usize =
+    offset_of!(PJRT_Device_GetDescription_Args, device_description)
+        + size_of::<*mut PJRT_DeviceDescription>();
+pub const PJRT_DEVICE_IS_ADDRESSABLE_ARGS_SIZE: usize =
+    offset_of!(PJRT_Device_IsAddressable_Args, is_addressable) + size_of::<bool>();
+pub const PJRT_DEVICE_LOCAL_HARDWARE_ID_ARGS_SIZE: usize =
+    offset_of!(PJRT_Device_LocalHardwareId_Args, local_hardware_id) + size_of::<i32>();
 
 pub const PJRT_CLIENT_CREATE_SLOT_OFFSET: usize = PJRT_API_PREFIX_SIZE + 10 * size_of::<usize>();
 pub const PJRT_CLIENT_DESTROY_SLOT_OFFSET: usize =
     PJRT_CLIENT_CREATE_SLOT_OFFSET + size_of::<PJRT_Client_Create>();
-pub const PJRT_CLIENT_API_END: usize =
+pub const PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET: usize =
     PJRT_CLIENT_DESTROY_SLOT_OFFSET + size_of::<PJRT_Client_Destroy>();
+pub const PJRT_CLIENT_PROCESS_INDEX_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + size_of::<usize>();
+pub const PJRT_CLIENT_PLATFORM_VERSION_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 2 * size_of::<usize>();
+pub const PJRT_CLIENT_DEVICES_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 3 * size_of::<usize>();
+pub const PJRT_CLIENT_ADDRESSABLE_DEVICES_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 4 * size_of::<usize>();
+pub const PJRT_CLIENT_LOOKUP_DEVICE_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 5 * size_of::<usize>();
+pub const PJRT_CLIENT_LOOKUP_ADDRESSABLE_DEVICE_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 6 * size_of::<usize>();
+pub const PJRT_DEVICE_DESCRIPTION_ID_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 11 * size_of::<usize>();
+pub const PJRT_DEVICE_DESCRIPTION_PROCESS_INDEX_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 12 * size_of::<usize>();
+pub const PJRT_DEVICE_DESCRIPTION_KIND_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 14 * size_of::<usize>();
+pub const PJRT_DEVICE_DESCRIPTION_DEBUG_STRING_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 15 * size_of::<usize>();
+pub const PJRT_DEVICE_DESCRIPTION_TO_STRING_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 16 * size_of::<usize>();
+pub const PJRT_DEVICE_GET_DESCRIPTION_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 17 * size_of::<usize>();
+pub const PJRT_DEVICE_IS_ADDRESSABLE_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 18 * size_of::<usize>();
+pub const PJRT_DEVICE_LOCAL_HARDWARE_ID_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 19 * size_of::<usize>();
+pub const PJRT_CLIENT_DEVICES_API_END: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 20 * size_of::<usize>();
+/// End of the physically readable prefix required by this implementation.
+pub const PJRT_CLIENT_API_END: usize = PJRT_CLIENT_DEVICES_API_END;
 
 const _: () = assert!(PJRT_NAMED_VALUE_SIZE == 56);
 const _: () = assert!(PJRT_CLIENT_CREATE_ARGS_SIZE == 88);
 const _: () = assert!(PJRT_CLIENT_DESTROY_ARGS_SIZE == 24);
+const _: () = assert!(PJRT_CLIENT_DEVICES_API_END == 296);
 
 /// A callback-provider failure copied into the native callback error factory.
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -178,6 +443,10 @@ pub enum PjrtClientError {
     ErrorConversion(PjrtErrorConversionError),
     Native(Box<NativePjrtError>),
     NullClient,
+    InvalidOutput {
+        operation: &'static str,
+        detail: &'static str,
+    },
 }
 
 impl fmt::Display for PjrtClientError {
@@ -189,6 +458,9 @@ impl fmt::Display for PjrtClientError {
             Self::Native(error) => error.fmt(f),
             Self::NullClient => {
                 f.write_str("PJRT_Client_Create returned success with a null client")
+            }
+            Self::InvalidOutput { operation, detail } => {
+                write!(f, "PJRT {operation} returned malformed output: {detail}")
             }
         }
     }
@@ -202,6 +474,7 @@ impl std::error::Error for PjrtClientError {
             Self::ErrorConversion(error) => Some(error),
             Self::Native(error) => Some(error),
             Self::NullClient => None,
+            Self::InvalidOutput { .. } => None,
         }
     }
 }
@@ -209,6 +482,11 @@ impl std::error::Error for PjrtClientError {
 impl From<PjrtClientApiError> for PjrtClientError {
     fn from(error: PjrtClientApiError) -> Self {
         Self::Api(error)
+    }
+}
+impl From<PjrtErrorApiError> for PjrtClientError {
+    fn from(error: PjrtErrorApiError) -> Self {
+        Self::Api(PjrtClientApiError::ErrorApi(error))
     }
 }
 impl From<PjrtNamedValueEncodeError> for PjrtClientError {
@@ -226,6 +504,21 @@ impl From<PjrtErrorConversionError> for PjrtClientError {
 pub enum PjrtClientSlot {
     Create,
     Destroy,
+    PlatformName,
+    ProcessIndex,
+    PlatformVersion,
+    Devices,
+    AddressableDevices,
+    LookupDevice,
+    LookupAddressableDevice,
+    DeviceDescriptionId,
+    DeviceDescriptionProcessIndex,
+    DeviceDescriptionKind,
+    DeviceDescriptionDebugString,
+    DeviceDescriptionToString,
+    DeviceGetDescription,
+    DeviceIsAddressable,
+    DeviceLocalHardwareId,
 }
 
 impl fmt::Display for PjrtClientSlot {
@@ -233,6 +526,21 @@ impl fmt::Display for PjrtClientSlot {
         f.write_str(match self {
             Self::Create => "PJRT_Client_Create",
             Self::Destroy => "PJRT_Client_Destroy",
+            Self::PlatformName => "PJRT_Client_PlatformName",
+            Self::ProcessIndex => "PJRT_Client_ProcessIndex",
+            Self::PlatformVersion => "PJRT_Client_PlatformVersion",
+            Self::Devices => "PJRT_Client_Devices",
+            Self::AddressableDevices => "PJRT_Client_AddressableDevices",
+            Self::LookupDevice => "PJRT_Client_LookupDevice",
+            Self::LookupAddressableDevice => "PJRT_Client_LookupAddressableDevice",
+            Self::DeviceDescriptionId => "PJRT_DeviceDescription_Id",
+            Self::DeviceDescriptionProcessIndex => "PJRT_DeviceDescription_ProcessIndex",
+            Self::DeviceDescriptionKind => "PJRT_DeviceDescription_Kind",
+            Self::DeviceDescriptionDebugString => "PJRT_DeviceDescription_DebugString",
+            Self::DeviceDescriptionToString => "PJRT_DeviceDescription_ToString",
+            Self::DeviceGetDescription => "PJRT_Device_GetDescription",
+            Self::DeviceIsAddressable => "PJRT_Device_IsAddressable",
+            Self::DeviceLocalHardwareId => "PJRT_Device_LocalHardwareId",
         })
     }
 }
@@ -334,7 +642,7 @@ pub unsafe fn client_api<'api, 'owner>(
     let reported = api.metadata().reported_size;
     if reported < PJRT_CLIENT_API_END {
         return Err(PjrtClientApiError::SlotNotCovered {
-            slot: PjrtClientSlot::Destroy,
+            slot: PjrtClientSlot::DeviceLocalHardwareId,
             reported,
             required: PJRT_CLIENT_API_END,
         });
@@ -366,9 +674,105 @@ pub unsafe fn client_api<'api, 'owner>(
     .ok_or(PjrtClientApiError::NullFunctionPointer {
         slot: PjrtClientSlot::Destroy,
     })?;
+    macro_rules! read_slot {
+        ($ty:ty, $offset:expr, $slot:expr) => {
+            unsafe { ptr::read(pointer.cast::<u8>().add($offset).cast::<Option<$ty>>()) }
+                .ok_or(PjrtClientApiError::NullFunctionPointer { slot: $slot })?
+        };
+    }
+    let platform_name = read_slot!(
+        PJRT_Client_PlatformName,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET,
+        PjrtClientSlot::PlatformName
+    );
+    let process_index = read_slot!(
+        PJRT_Client_ProcessIndex,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + size_of::<usize>(),
+        PjrtClientSlot::ProcessIndex
+    );
+    let platform_version = read_slot!(
+        PJRT_Client_PlatformVersion,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 2 * size_of::<usize>(),
+        PjrtClientSlot::PlatformVersion
+    );
+    let devices = read_slot!(
+        PJRT_Client_Devices,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 3 * size_of::<usize>(),
+        PjrtClientSlot::Devices
+    );
+    let addressable_devices = read_slot!(
+        PJRT_Client_AddressableDevices,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 4 * size_of::<usize>(),
+        PjrtClientSlot::AddressableDevices
+    );
+    let lookup_device = read_slot!(
+        PJRT_Client_LookupDevice,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 5 * size_of::<usize>(),
+        PjrtClientSlot::LookupDevice
+    );
+    let lookup_addressable_device = read_slot!(
+        PJRT_Client_LookupAddressableDevice,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 6 * size_of::<usize>(),
+        PjrtClientSlot::LookupAddressableDevice
+    );
+    let description_id = read_slot!(
+        PJRT_DeviceDescription_Id,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 11 * size_of::<usize>(),
+        PjrtClientSlot::DeviceDescriptionId
+    );
+    let description_process_index = read_slot!(
+        PJRT_DeviceDescription_ProcessIndex,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 12 * size_of::<usize>(),
+        PjrtClientSlot::DeviceDescriptionProcessIndex
+    );
+    let description_kind = read_slot!(
+        PJRT_DeviceDescription_Kind,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 14 * size_of::<usize>(),
+        PjrtClientSlot::DeviceDescriptionKind
+    );
+    let description_debug_string = read_slot!(
+        PJRT_DeviceDescription_DebugString,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 15 * size_of::<usize>(),
+        PjrtClientSlot::DeviceDescriptionDebugString
+    );
+    let description_to_string = read_slot!(
+        PJRT_DeviceDescription_ToString,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 16 * size_of::<usize>(),
+        PjrtClientSlot::DeviceDescriptionToString
+    );
+    let device_get_description = read_slot!(
+        PJRT_Device_GetDescription,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 17 * size_of::<usize>(),
+        PjrtClientSlot::DeviceGetDescription
+    );
+    let device_is_addressable = read_slot!(
+        PJRT_Device_IsAddressable,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 18 * size_of::<usize>(),
+        PjrtClientSlot::DeviceIsAddressable
+    );
+    let device_local_hardware_id = read_slot!(
+        PJRT_Device_LocalHardwareId,
+        PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 19 * size_of::<usize>(),
+        PjrtClientSlot::DeviceLocalHardwareId
+    );
     Ok(PjrtClientApi {
         create,
         destroy,
+        platform_name,
+        process_index,
+        platform_version,
+        devices,
+        addressable_devices,
+        lookup_device,
+        lookup_addressable_device,
+        description_id,
+        description_process_index,
+        description_kind,
+        description_debug_string,
+        description_to_string,
+        device_get_description,
+        device_is_addressable,
+        device_local_hardware_id,
         errors,
         _owner: PhantomData,
         _not_send_sync: PhantomData,
@@ -378,6 +782,21 @@ pub unsafe fn client_api<'api, 'owner>(
 pub struct PjrtClientApi<'api, 'owner> {
     create: PJRT_Client_Create,
     destroy: PJRT_Client_Destroy,
+    platform_name: PJRT_Client_PlatformName,
+    process_index: PJRT_Client_ProcessIndex,
+    platform_version: PJRT_Client_PlatformVersion,
+    devices: PJRT_Client_Devices,
+    addressable_devices: PJRT_Client_AddressableDevices,
+    lookup_device: PJRT_Client_LookupDevice,
+    lookup_addressable_device: PJRT_Client_LookupAddressableDevice,
+    description_id: PJRT_DeviceDescription_Id,
+    description_process_index: PJRT_DeviceDescription_ProcessIndex,
+    description_kind: PJRT_DeviceDescription_Kind,
+    description_debug_string: PJRT_DeviceDescription_DebugString,
+    description_to_string: PJRT_DeviceDescription_ToString,
+    device_get_description: PJRT_Device_GetDescription,
+    device_is_addressable: PJRT_Device_IsAddressable,
+    device_local_hardware_id: PJRT_Device_LocalHardwareId,
     errors: crate::pjrt_error::PjrtErrorApi<'api, 'owner>,
     _owner: PhantomData<&'api PjrtApi<'owner>>,
     _not_send_sync: PhantomData<*mut ()>,
@@ -389,20 +808,64 @@ impl fmt::Debug for PjrtClientApi<'_, '_> {
     }
 }
 
-/// An owned PJRT client. Its API view and callback state retain the native
-/// library until the client has been destroyed, including after `mem::forget`.
+/// A cheap handle to a shared native client owner. Device handles clone the
+/// same owner, so dropping this handle does not invalidate them.
 pub struct PjrtClient {
+    inner: Rc<PjrtClientInner>,
+}
+
+struct PjrtClientInner {
     api: PjrtApi<'static>,
     destroy: PJRT_Client_Destroy,
-    client: Option<NonNull<PJRT_Client>>,
+    client: Cell<Option<NonNull<PJRT_Client>>>,
     callbacks: Option<Box<CallbackState>>,
+    operations: PjrtOperations,
+    devices: std::cell::RefCell<HashMap<NonNull<PJRT_Device>, Weak<PjrtDeviceInner>>>,
     _not_send_sync: PhantomData<*mut ()>,
+}
+
+#[derive(Clone, Copy)]
+struct PjrtOperations {
+    platform_name: PJRT_Client_PlatformName,
+    process_index: PJRT_Client_ProcessIndex,
+    platform_version: PJRT_Client_PlatformVersion,
+    devices: PJRT_Client_Devices,
+    addressable_devices: PJRT_Client_AddressableDevices,
+    lookup_device: PJRT_Client_LookupDevice,
+    lookup_addressable_device: PJRT_Client_LookupAddressableDevice,
+    description_id: PJRT_DeviceDescription_Id,
+    description_process_index: PJRT_DeviceDescription_ProcessIndex,
+    description_kind: PJRT_DeviceDescription_Kind,
+    description_debug_string: PJRT_DeviceDescription_DebugString,
+    description_to_string: PJRT_DeviceDescription_ToString,
+    device_get_description: PJRT_Device_GetDescription,
+    device_is_addressable: PJRT_Device_IsAddressable,
+    device_local_hardware_id: PJRT_Device_LocalHardwareId,
+}
+
+struct PjrtDeviceInner {
+    client: Rc<PjrtClientInner>,
+    device: NonNull<PJRT_Device>,
+}
+
+/// A device pointer owned by its shared [`PjrtClient`] owner.
+#[derive(Clone)]
+pub struct PjrtDevice {
+    inner: Rc<PjrtDeviceInner>,
+}
+
+impl fmt::Debug for PjrtDevice {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PjrtDevice")
+            .field("device", &self.as_ptr())
+            .finish_non_exhaustive()
+    }
 }
 
 impl fmt::Debug for PjrtClient {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.debug_struct("PjrtClient")
-            .field("client", &self.client)
+            .field("client", &self.as_ptr())
             .finish_non_exhaustive()
     }
 }
@@ -434,16 +897,101 @@ impl PjrtClient {
     /// Return the opaque native client pointer for subsequent audited PJRT
     /// operations.
     pub fn as_ptr(&self) -> *mut PJRT_Client {
-        self.client.map_or(ptr::null_mut(), NonNull::as_ptr)
+        self.inner
+            .client
+            .get()
+            .map_or(ptr::null_mut(), NonNull::as_ptr)
     }
 
-    /// Destroy exactly once. A native destroy error is fatal, matching the
-    /// pinned XLA `MakeClientDeleter` behavior; no retry is attempted.
-    pub fn destroy(mut self) {
-        self.destroy_native();
+    /// Relinquish this client handle. Native destruction is deferred when a
+    /// device handle still retains the shared owner.
+    pub fn destroy(self) {
+        drop(self);
     }
 
-    fn destroy_native(&mut self) {
+    pub fn raw_platform_name(&self) -> Result<Vec<u8>, PjrtClientError> {
+        self.inner
+            .client_string(self.inner.operations.platform_name, "platform_name")
+    }
+
+    pub fn platform(&self) -> Result<String, PjrtClientError> {
+        let raw = self.raw_platform_name()?;
+        let normalized = match raw.as_slice() {
+            b"cuda" | b"rocm" | b"oneapi" => b"gpu".as_slice(),
+            _ => raw.as_slice(),
+        };
+        String::from_utf8(normalized.to_vec()).map_err(|_| PjrtClientError::InvalidOutput {
+            operation: "platform_name",
+            detail: "platform name is not UTF-8",
+        })
+    }
+
+    pub fn platform_version(&self) -> Result<Vec<u8>, PjrtClientError> {
+        self.inner.platform_version()
+    }
+
+    pub fn process_index(&self) -> Result<i32, PjrtClientError> {
+        let mut args = PJRT_Client_ProcessIndex_Args {
+            struct_size: PJRT_CLIENT_PROCESS_INDEX_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            client: self.as_ptr(),
+            process_index: 0,
+        };
+        self.inner.call(
+            self.inner.operations.process_index,
+            &mut args,
+            "process_index",
+        )?;
+        Ok(args.process_index)
+    }
+
+    pub fn devices(&self) -> Result<Vec<PjrtDevice>, PjrtClientError> {
+        self.inner.client_devices(ClientDevicesOp::All)
+    }
+
+    pub fn addressable_devices(&self) -> Result<Vec<PjrtDevice>, PjrtClientError> {
+        self.inner.client_devices(ClientDevicesOp::Addressable)
+    }
+
+    pub fn lookup_device(&self, id: i32) -> Result<PjrtDevice, PjrtClientError> {
+        let mut args = PJRT_Client_LookupDevice_Args {
+            struct_size: PJRT_CLIENT_LOOKUP_DEVICE_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            client: self.as_ptr(),
+            id,
+            device: ptr::null_mut(),
+        };
+        self.inner.call(
+            self.inner.operations.lookup_device,
+            &mut args,
+            "lookup_device",
+        )?;
+        self.inner.device_from_raw(args.device, "lookup_device")
+    }
+
+    pub fn lookup_addressable_device(
+        &self,
+        local_hardware_id: i32,
+    ) -> Result<PjrtDevice, PjrtClientError> {
+        let mut args = PJRT_Client_LookupAddressableDevice_Args {
+            struct_size: PJRT_CLIENT_LOOKUP_ADDRESSABLE_DEVICE_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            client: self.as_ptr(),
+            local_hardware_id,
+            addressable_device: ptr::null_mut(),
+        };
+        self.inner.call(
+            self.inner.operations.lookup_addressable_device,
+            &mut args,
+            "lookup_addressable_device",
+        )?;
+        self.inner
+            .device_from_raw(args.addressable_device, "lookup_addressable_device")
+    }
+}
+
+impl Drop for PjrtClientInner {
+    fn drop(&mut self) {
         let Some(client) = self.client.take() else {
             return;
         };
@@ -457,17 +1005,17 @@ impl PjrtClient {
         let raw = unsafe { (self.destroy)(&mut args) };
         // SAFETY: The error callbacks came from the same leased API table and
         // the returned error is owned by this call.
-        match unsafe { error_api(&self.api) } {
-            Ok(errors) => match unsafe { errors.convert_result(raw) } {
-                Ok(None) => self.callbacks = None,
-                Ok(Some(error))
-                    if error.code() == NativePjrtErrorCode::Known(PjrtKnownErrorCode::Ok) =>
-                {
-                    self.callbacks = None;
-                }
-                Ok(Some(error)) => fatal_destroy_error(error),
-                Err(error) => fatal_destroy_conversion(error),
-            },
+        // SAFETY: the API lease remains live for this final conversion.
+        let errors =
+            unsafe { error_api(&self.api) }.unwrap_or_else(|error| fatal_destroy_conversion(error));
+        match unsafe { errors.convert_result(raw) } {
+            Ok(None) => self.callbacks = None,
+            Ok(Some(error))
+                if error.code() == NativePjrtErrorCode::Known(PjrtKnownErrorCode::Ok) =>
+            {
+                self.callbacks = None;
+            }
+            Ok(Some(error)) => fatal_destroy_error(error),
             Err(error) => fatal_destroy_conversion(error),
         }
     }
@@ -486,12 +1034,6 @@ pub unsafe fn create_pjrt_client(
 ) -> Result<PjrtClient, PjrtClientError> {
     // SAFETY: Forwarded to the caller's trusted-table/native-state contract.
     unsafe { PjrtClient::create(api, options, provider) }
-}
-
-impl Drop for PjrtClient {
-    fn drop(&mut self) {
-        self.destroy_native();
-    }
 }
 
 fn fatal_destroy_error(error: NativePjrtError) -> ! {
@@ -565,14 +1107,390 @@ impl<'api, 'owner> PjrtClientApi<'api, 'owner> {
             };
         }
         let client = NonNull::new(args.client).ok_or(PjrtClientError::NullClient)?;
+        let owned_api = api.owned();
+        // SAFETY: `owned_api` is a leased copy of the validated table and its
+        // error slots remain live for the inner owner's whole lifetime.
+        let operations = PjrtOperations {
+            platform_name: self.platform_name,
+            process_index: self.process_index,
+            platform_version: self.platform_version,
+            devices: self.devices,
+            addressable_devices: self.addressable_devices,
+            lookup_device: self.lookup_device,
+            lookup_addressable_device: self.lookup_addressable_device,
+            description_id: self.description_id,
+            description_process_index: self.description_process_index,
+            description_kind: self.description_kind,
+            description_debug_string: self.description_debug_string,
+            description_to_string: self.description_to_string,
+            device_get_description: self.device_get_description,
+            device_is_addressable: self.device_is_addressable,
+            device_local_hardware_id: self.device_local_hardware_id,
+        };
         Ok(PjrtClient {
-            api: api.owned(),
-            destroy: self.destroy,
-            client: Some(client),
-            callbacks,
-            _not_send_sync: PhantomData,
+            inner: Rc::new(PjrtClientInner {
+                api: owned_api,
+                destroy: self.destroy,
+                client: Cell::new(Some(client)),
+                callbacks,
+                operations,
+                devices: std::cell::RefCell::new(HashMap::new()),
+                _not_send_sync: PhantomData,
+            }),
         })
     }
+}
+
+impl PjrtClientInner {
+    fn call<A>(
+        &self,
+        operation: unsafe extern "C" fn(*mut A) -> *mut PJRT_Error,
+        args: &mut A,
+        _name: &'static str,
+    ) -> Result<(), PjrtClientError> {
+        // SAFETY: Each caller builds the exact pinned argument record and the
+        // inner owner keeps the table and error callbacks leased.
+        let raw = unsafe { operation(args) };
+        // SAFETY: `raw` belongs to this operation and exact API table.
+        let errors = unsafe { error_api(&self.api) }.map_err(PjrtClientError::from)?;
+        match unsafe { errors.convert_result(raw) }? {
+            None => Ok(()),
+            Some(error) => Err(PjrtClientError::Native(Box::new(error))),
+        }
+    }
+
+    fn client_string(
+        &self,
+        operation: unsafe extern "C" fn(*mut PJRT_Client_PlatformName_Args) -> *mut PJRT_Error,
+        name: &'static str,
+    ) -> Result<Vec<u8>, PjrtClientError> {
+        let mut args = PJRT_Client_PlatformName_Args {
+            struct_size: PJRT_CLIENT_PLATFORM_NAME_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            client: self.client.get().map_or(ptr::null_mut(), NonNull::as_ptr),
+            platform_name: ptr::null(),
+            platform_name_size: 0,
+        };
+        self.call(operation, &mut args, name)?;
+        copy_bytes(args.platform_name, args.platform_name_size, name)
+    }
+
+    fn platform_version(&self) -> Result<Vec<u8>, PjrtClientError> {
+        let mut args = PJRT_Client_PlatformVersion_Args {
+            struct_size: PJRT_CLIENT_PLATFORM_VERSION_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            client: self.client.get().map_or(ptr::null_mut(), NonNull::as_ptr),
+            platform_version: ptr::null(),
+            platform_version_size: 0,
+        };
+        self.call(
+            self.operations.platform_version,
+            &mut args,
+            "platform_version",
+        )?;
+        copy_bytes(
+            args.platform_version,
+            args.platform_version_size,
+            "platform_version",
+        )
+    }
+
+    fn client_devices(
+        self: &Rc<Self>,
+        kind: ClientDevicesOp,
+    ) -> Result<Vec<PjrtDevice>, PjrtClientError> {
+        let (pointers, count, operation) = match kind {
+            ClientDevicesOp::All => {
+                let mut args = PJRT_Client_Devices_Args {
+                    struct_size: PJRT_CLIENT_DEVICES_ARGS_SIZE,
+                    extension_start: ptr::null_mut(),
+                    client: self.client.get().map_or(ptr::null_mut(), NonNull::as_ptr),
+                    devices: ptr::null(),
+                    num_devices: 0,
+                };
+                self.call(self.operations.devices, &mut args, "devices")?;
+                (args.devices, args.num_devices, "devices")
+            }
+            ClientDevicesOp::Addressable => {
+                let mut args = PJRT_Client_AddressableDevices_Args {
+                    struct_size: PJRT_CLIENT_ADDRESSABLE_DEVICES_ARGS_SIZE,
+                    extension_start: ptr::null_mut(),
+                    client: self.client.get().map_or(ptr::null_mut(), NonNull::as_ptr),
+                    addressable_devices: ptr::null(),
+                    num_addressable_devices: 0,
+                };
+                self.call(
+                    self.operations.addressable_devices,
+                    &mut args,
+                    "addressable_devices",
+                )?;
+                (
+                    args.addressable_devices,
+                    args.num_addressable_devices,
+                    "addressable_devices",
+                )
+            }
+        };
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if pointers.is_null() {
+            return Err(PjrtClientError::InvalidOutput {
+                operation,
+                detail: "nonzero count with null array",
+            });
+        }
+        if count
+            .checked_mul(size_of::<*mut PJRT_Device>())
+            .is_none_or(|bytes| bytes > isize::MAX as usize)
+        {
+            return Err(PjrtClientError::InvalidOutput {
+                operation,
+                detail: "device array size exceeds addressable range",
+            });
+        }
+        let bytes = count * size_of::<*mut PJRT_Device>();
+        let address = pointers as usize;
+        if !address.is_multiple_of(align_of::<*mut PJRT_Device>()) {
+            return Err(PjrtClientError::InvalidOutput {
+                operation,
+                detail: "device array pointer is misaligned",
+            });
+        }
+        if address.checked_add(bytes).is_none() {
+            return Err(PjrtClientError::InvalidOutput {
+                operation,
+                detail: "device array address range overflows",
+            });
+        }
+        let pointers = unsafe { std::slice::from_raw_parts(pointers, count) };
+        pointers
+            .iter()
+            .map(|&raw| self.device_from_raw(raw, operation))
+            .collect()
+    }
+
+    fn device_from_raw(
+        self: &Rc<Self>,
+        raw: *mut PJRT_Device,
+        operation: &'static str,
+    ) -> Result<PjrtDevice, PjrtClientError> {
+        let Some(device) = NonNull::new(raw) else {
+            return Err(PjrtClientError::InvalidOutput {
+                operation,
+                detail: "null device output",
+            });
+        };
+        let existing = {
+            let cache = self.devices.borrow();
+            cache.get(&device).and_then(Weak::upgrade)
+        };
+        if let Some(existing) = existing {
+            return Ok(PjrtDevice { inner: existing });
+        }
+        let inner = Rc::new(PjrtDeviceInner {
+            client: Rc::clone(self),
+            device,
+        });
+        self.devices
+            .borrow_mut()
+            .insert(device, Rc::downgrade(&inner));
+        Ok(PjrtDevice { inner })
+    }
+}
+
+fn copy_bytes(
+    pointer: *const c_char,
+    size: usize,
+    operation: &'static str,
+) -> Result<Vec<u8>, PjrtClientError> {
+    if size == 0 {
+        return Ok(Vec::new());
+    }
+    if size > isize::MAX as usize {
+        return Err(PjrtClientError::InvalidOutput {
+            operation,
+            detail: "string size exceeds addressable range",
+        });
+    }
+    if pointer.is_null() {
+        return Err(PjrtClientError::InvalidOutput {
+            operation,
+            detail: "nonzero size with null pointer",
+        });
+    }
+    let _ = (pointer as usize)
+        .checked_add(size)
+        .ok_or(PjrtClientError::InvalidOutput {
+            operation,
+            detail: "string range overflow",
+        })?;
+    // SAFETY: PJRT promises the returned byte range remains client-owned;
+    // null and arithmetic overflow are rejected above.
+    Ok(unsafe { std::slice::from_raw_parts(pointer.cast::<u8>(), size) }.to_vec())
+}
+
+impl PjrtDevice {
+    pub fn as_ptr(&self) -> *mut PJRT_Device {
+        self.inner.device.as_ptr()
+    }
+    pub fn client(&self) -> PjrtClient {
+        PjrtClient {
+            inner: Rc::clone(&self.inner.client),
+        }
+    }
+    pub fn ptr_eq(&self, other: &Self) -> bool {
+        Rc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    fn description(&self) -> Result<NonNull<PJRT_DeviceDescription>, PjrtClientError> {
+        let mut args = PJRT_Device_GetDescription_Args {
+            struct_size: PJRT_DEVICE_GET_DESCRIPTION_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            device: self.as_ptr(),
+            device_description: ptr::null_mut(),
+        };
+        self.inner.client.call(
+            self.inner.client.operations.device_get_description,
+            &mut args,
+            "device_get_description",
+        )?;
+        NonNull::new(args.device_description).ok_or(PjrtClientError::InvalidOutput {
+            operation: "device_get_description",
+            detail: "null description output",
+        })
+    }
+    pub fn id(&self) -> Result<i32, PjrtClientError> {
+        let mut args = PJRT_DeviceDescription_Id_Args {
+            struct_size: PJRT_DEVICE_DESCRIPTION_ID_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            device_description: self.description()?.as_ptr(),
+            id: 0,
+        };
+        self.inner.client.call(
+            self.inner.client.operations.description_id,
+            &mut args,
+            "device_description_id",
+        )?;
+        Ok(args.id)
+    }
+    pub fn process_index(&self) -> Result<i32, PjrtClientError> {
+        let mut args = PJRT_DeviceDescription_ProcessIndex_Args {
+            struct_size: PJRT_DEVICE_DESCRIPTION_PROCESS_INDEX_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            device_description: self.description()?.as_ptr(),
+            process_index: 0,
+        };
+        self.inner.client.call(
+            self.inner.client.operations.description_process_index,
+            &mut args,
+            "device_description_process_index",
+        )?;
+        Ok(args.process_index)
+    }
+    fn description_string(&self, kind: DescriptionString) -> Result<Vec<u8>, PjrtClientError> {
+        let description = self.description()?.as_ptr();
+        match kind {
+            DescriptionString::Kind => {
+                let mut a = PJRT_DeviceDescription_Kind_Args {
+                    struct_size: PJRT_DEVICE_DESCRIPTION_KIND_ARGS_SIZE,
+                    extension_start: ptr::null_mut(),
+                    device_description: description,
+                    device_kind: ptr::null(),
+                    device_kind_size: 0,
+                };
+                self.inner.client.call(
+                    self.inner.client.operations.description_kind,
+                    &mut a,
+                    "device_kind",
+                )?;
+                copy_bytes(a.device_kind, a.device_kind_size, "device_kind")
+            }
+            DescriptionString::Debug => {
+                let mut a = PJRT_DeviceDescription_DebugString_Args {
+                    struct_size: PJRT_DEVICE_DESCRIPTION_DEBUG_STRING_ARGS_SIZE,
+                    extension_start: ptr::null_mut(),
+                    device_description: description,
+                    debug_string: ptr::null(),
+                    debug_string_size: 0,
+                };
+                self.inner.client.call(
+                    self.inner.client.operations.description_debug_string,
+                    &mut a,
+                    "debug_string",
+                )?;
+                copy_bytes(a.debug_string, a.debug_string_size, "debug_string")
+            }
+            DescriptionString::ToString => {
+                let mut a = PJRT_DeviceDescription_ToString_Args {
+                    struct_size: PJRT_DEVICE_DESCRIPTION_TO_STRING_ARGS_SIZE,
+                    extension_start: ptr::null_mut(),
+                    device_description: description,
+                    to_string: ptr::null(),
+                    to_string_size: 0,
+                };
+                self.inner.client.call(
+                    self.inner.client.operations.description_to_string,
+                    &mut a,
+                    "to_string",
+                )?;
+                copy_bytes(a.to_string, a.to_string_size, "to_string")
+            }
+        }
+    }
+    pub fn device_kind(&self) -> Result<Vec<u8>, PjrtClientError> {
+        self.description_string(DescriptionString::Kind)
+    }
+    pub fn debug_string(&self) -> Result<Vec<u8>, PjrtClientError> {
+        self.description_string(DescriptionString::Debug)
+    }
+    pub fn to_string(&self) -> Result<Vec<u8>, PjrtClientError> {
+        self.description_string(DescriptionString::ToString)
+    }
+    pub fn platform(&self) -> Result<String, PjrtClientError> {
+        self.client().platform()
+    }
+    pub fn is_addressable(&self) -> Result<bool, PjrtClientError> {
+        let mut a = PJRT_Device_IsAddressable_Args {
+            struct_size: PJRT_DEVICE_IS_ADDRESSABLE_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            device: self.as_ptr(),
+            is_addressable: false,
+        };
+        self.inner.client.call(
+            self.inner.client.operations.device_is_addressable,
+            &mut a,
+            "is_addressable",
+        )?;
+        Ok(a.is_addressable)
+    }
+    pub fn local_hardware_id(&self) -> Result<Option<i32>, PjrtClientError> {
+        if !self.is_addressable()? {
+            return Ok(None);
+        }
+        let mut a = PJRT_Device_LocalHardwareId_Args {
+            struct_size: PJRT_DEVICE_LOCAL_HARDWARE_ID_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            device: self.as_ptr(),
+            local_hardware_id: -1,
+        };
+        self.inner.client.call(
+            self.inner.client.operations.device_local_hardware_id,
+            &mut a,
+            "local_hardware_id",
+        )?;
+        Ok((a.local_hardware_id != -1).then_some(a.local_hardware_id))
+    }
+}
+
+enum DescriptionString {
+    Kind,
+    Debug,
+    ToString,
+}
+enum ClientDevicesOp {
+    All,
+    Addressable,
 }
 
 struct CallbackState {
