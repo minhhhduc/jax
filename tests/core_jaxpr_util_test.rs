@@ -1,10 +1,13 @@
 use std::cell::Cell;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, RwLock};
 
+use indexmap::IndexMap;
 use jax::_src::core::{
-    AbstractValue, AbstractValueRef, Atom, Jaxpr, JaxprConstructionRuntime, JaxprEqn,
-    JaxprEqnReplacement, Literal, PrimitiveProvider, SourceError, Var, last_used,
+    AbstractValue, AbstractValueRef, Atom, CoreIrError, Jaxpr, JaxprConstructionRuntime, JaxprEqn,
+    JaxprEqnReplacement, Literal, PrimitiveProvider, SourceError, SourceErrorClass, Var,
+    clean_up_dead_vars, last_used,
 };
 use jax::_src::effects::Effects;
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
@@ -14,6 +17,17 @@ struct Aval;
 impl AbstractValue for Aval {
     fn source_repr(&self) -> Result<String, SourceError> {
         Ok("aval".to_owned())
+    }
+}
+
+struct FailingAval;
+
+impl AbstractValue for FailingAval {
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::ProviderError,
+            "aval repr failed",
+        ))
     }
 }
 
@@ -36,6 +50,10 @@ impl JaxprConstructionRuntime for Runtime {
 
 fn var() -> Var {
     Var::new(Aval)
+}
+
+fn failing_var() -> Var {
+    Var::new(FailingAval)
 }
 
 fn eqn(invars: Vec<Atom>, outvars: Vec<Var>) -> JaxprEqn {
@@ -173,4 +191,170 @@ fn last_used_macro_evaluates_jaxpr_expression_once() {
     });
     assert!(mapping.is_empty());
     assert_eq!(calls.get(), 1);
+}
+
+#[test]
+fn clean_up_removes_each_duplicate_nonliteral_once_and_keeps_surviving_order() {
+    let first = var();
+    let removed = var();
+    let last = var();
+    let equation = eqn(
+        vec![
+            Atom::Var(removed.clone()),
+            Atom::Literal(Literal::new(Arc::new(3_i32), AbstractValueRef::new(Aval))),
+            Atom::Var(removed.clone()),
+        ],
+        vec![var()],
+    );
+    let mut env = IndexMap::new();
+    env.insert(first.clone(), "first");
+    env.insert(removed.clone(), "removed");
+    env.insert(last.clone(), "last");
+    let mut last_used_map = IndexMap::new();
+    last_used_map.insert(removed.clone(), Some(equation.clone()));
+
+    clean_up_dead_vars(&equation, &mut env, &last_used_map).unwrap();
+    assert_eq!(env.keys().collect::<Vec<_>>(), vec![&first, &last]);
+}
+
+#[test]
+fn clean_up_retains_literals_none_and_nonmatching_equation_entries() {
+    let retained_none = var();
+    let retained_other = var();
+    let equation = eqn(
+        vec![
+            Atom::Var(retained_none.clone()),
+            Atom::Literal(Literal::new(Arc::new(4_i32), AbstractValueRef::new(Aval))),
+            Atom::Var(retained_other.clone()),
+        ],
+        vec![var()],
+    );
+    let other_equation = eqn(Vec::new(), Vec::new());
+    let mut env = IndexMap::new();
+    env.insert(retained_none.clone(), 1_i32);
+    env.insert(retained_other.clone(), 2_i32);
+    let mut last_used_map = IndexMap::new();
+    last_used_map.insert(retained_none.clone(), None);
+    last_used_map.insert(retained_other.clone(), Some(other_equation));
+
+    clean_up_dead_vars(&equation, &mut env, &last_used_map).unwrap();
+    assert_eq!(
+        env.keys().collect::<Vec<_>>(),
+        vec![&retained_none, &retained_other]
+    );
+}
+
+fn assert_key_error(
+    result: Result<(), CoreIrError>,
+    expected_key: &Var,
+    expected_message: Option<&str>,
+) {
+    let error = result.unwrap_err();
+    assert_eq!(error.source_class(), Some(SourceErrorClass::KeyError));
+    let CoreIrError::KeyError { key } = &error else {
+        panic!("expected CoreIrError::KeyError")
+    };
+    assert!(key.same_identity(expected_key));
+    assert_eq!(format!("{error}"), "KeyError");
+    if let Some(message) = expected_message {
+        assert_eq!(error.try_source_message().unwrap(), message);
+    }
+}
+
+#[test]
+fn clean_up_missing_last_used_key_preserves_var_payload_without_formatting() {
+    let missing = var();
+    let equation = eqn(vec![Atom::Var(missing.clone())], vec![var()]);
+    let mut env = IndexMap::new();
+    env.insert(missing.clone(), 1_u8);
+    assert_key_error(
+        clean_up_dead_vars(&equation, &mut env, &IndexMap::new()),
+        &missing,
+        Some(&missing.try_repr().unwrap()),
+    );
+    assert!(env.contains_key(&missing));
+}
+
+#[test]
+fn clean_up_missing_environment_key_preserves_var_payload() {
+    let missing = var();
+    let equation = eqn(vec![Atom::Var(missing.clone())], vec![var()]);
+    let mut last_used_map = IndexMap::new();
+    last_used_map.insert(missing.clone(), Some(equation.clone()));
+    let mut env: IndexMap<Var, u8> = IndexMap::new();
+    assert_key_error(
+        clean_up_dead_vars(&equation, &mut env, &last_used_map),
+        &missing,
+        Some(&missing.try_repr().unwrap()),
+    );
+}
+
+#[test]
+fn clean_up_key_diagnostic_preserves_fallible_var_repr_error() {
+    let missing = failing_var();
+    let equation = eqn(vec![Atom::Var(missing.clone())], vec![var()]);
+    let mut env = IndexMap::new();
+    env.insert(missing.clone(), 1_u8);
+    let error = clean_up_dead_vars(&equation, &mut env, &IndexMap::new()).unwrap_err();
+    assert_eq!(error.source_class(), Some(SourceErrorClass::KeyError));
+    assert_eq!(
+        error.try_source_message().unwrap_err().class,
+        SourceErrorClass::ProviderError
+    );
+    assert!(env.contains_key(&missing));
+}
+
+struct DropProbe {
+    lock: Arc<RwLock<Vec<Atom>>>,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for DropProbe {
+    fn drop(&mut self) {
+        let _guard = self.lock.write().expect("equation lock poisoned");
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn clean_up_releases_equation_input_lock_before_dropping_environment_value() {
+    let removed = var();
+    let equation = eqn(vec![Atom::Var(removed.clone())], vec![var()]);
+    let lock = equation.invars();
+    let dropped = Arc::new(AtomicBool::new(false));
+    let mut env = IndexMap::new();
+    env.insert(
+        removed.clone(),
+        DropProbe {
+            lock,
+            dropped: Arc::clone(&dropped),
+        },
+    );
+    let mut last_used_map = IndexMap::new();
+    last_used_map.insert(removed, Some(equation.clone()));
+
+    clean_up_dead_vars(&equation, &mut env, &last_used_map).unwrap();
+    assert!(dropped.load(Ordering::SeqCst));
+}
+
+#[test]
+fn clean_up_macro_evaluates_equation_expression_once() {
+    let removed = var();
+    let equation = eqn(vec![Atom::Var(removed.clone())], vec![var()]);
+    let mut env = IndexMap::new();
+    env.insert(removed.clone(), 1_u8);
+    let mut last_used_map = IndexMap::new();
+    last_used_map.insert(removed, Some(equation.clone()));
+    let calls = Cell::new(0_u8);
+    jax::macros::_src::core::clean_up_dead_vars!(
+        {
+            calls.set(calls.get() + 1);
+            &equation
+        },
+        &mut env,
+        &last_used_map,
+    )
+    .unwrap();
+    assert_eq!(calls.get(), 1);
+    assert!(env.is_empty());
 }

@@ -49,7 +49,12 @@ macro_rules! last_used {
     ($jaxpr:expr $(,)?) => {{ $crate::_src::core::last_used($jaxpr) }};
 }
 
+#[macro_export]
+macro_rules! clean_up_dead_vars {
+    ($eqn:expr, $env:expr, $last_used:expr $(,)?) => {{ $crate::_src::core::clean_up_dead_vars($eqn, $env, $last_used) }};
+}
+
 pub use crate::{
-    canonicalize_dim, canonicalize_shape, gensym, is_constant_dim, is_dim, is_symbolic_dim,
-    last_used, mem_kind_to_space, mem_space_to_kind,
+    canonicalize_dim, canonicalize_shape, clean_up_dead_vars, gensym, is_constant_dim, is_dim,
+    is_symbolic_dim, last_used, mem_kind_to_space, mem_space_to_kind,
 };
