@@ -371,11 +371,16 @@ impl<Owner, Getter> Hash for PropertyDescriptor<Owner, Getter> {
 
 impl<Owner, Getter> PropertyDescriptor<Owner, Getter> {
     pub const fn read_only(declaration: &'static str, name: &'static str, getter: Getter) -> Self {
-        Self::from_optional_getter(declaration, name, PropertyKind::ReadOnly, Some(getter))
+        Self::from_optional_getter(declaration, name, Some(getter))
     }
 
     pub const fn cached(declaration: &'static str, name: &'static str, getter: Getter) -> Self {
-        Self::from_optional_getter(declaration, name, PropertyKind::Cached, Some(getter))
+        Self {
+            identity: PropertyGetterIdentity::new(declaration, name),
+            kind: PropertyKind::Cached,
+            getter: Some(getter),
+            _owner: PhantomData,
+        }
     }
 
     /// Construct descriptor metadata with an optional typed getter.
@@ -385,12 +390,11 @@ impl<Owner, Getter> PropertyDescriptor<Owner, Getter> {
     pub const fn from_optional_getter(
         declaration: &'static str,
         name: &'static str,
-        kind: PropertyKind,
         getter: Option<Getter>,
     ) -> Self {
         Self {
             identity: PropertyGetterIdentity::new(declaration, name),
-            kind,
+            kind: PropertyKind::ReadOnly,
             getter,
             _owner: PhantomData,
         }
@@ -416,7 +420,10 @@ impl<Owner, Getter> PropertyDescriptor<Owner, Getter> {
                 fget: self.getter.as_ref(),
             },
             PropertyKind::Cached => PropertyCallable::CachedProperty {
-                func: self.getter.as_ref(),
+                func: self
+                    .getter
+                    .as_ref()
+                    .expect("cached descriptors always retain a getter"),
             },
         }
     }
@@ -430,7 +437,7 @@ impl<Owner, Getter> PropertyDescriptor<Owner, Getter> {
 pub enum PropertyCallable<'a, F: ?Sized> {
     Function(&'a F),
     Property { fget: Option<&'a F> },
-    CachedProperty { func: Option<&'a F> },
+    CachedProperty { func: &'a F },
 }
 
 /// Return the original callable represented by a source function/property.
@@ -439,14 +446,11 @@ pub fn _original_func<'a, F: ?Sized>(
 ) -> Result<&'a F, SourceError> {
     match callable {
         PropertyCallable::Function(function)
-        | PropertyCallable::CachedProperty {
-            func: Some(function),
-        }
+        | PropertyCallable::CachedProperty { func: function }
         | PropertyCallable::Property {
             fget: Some(function),
         } => Ok(function),
-        PropertyCallable::Property { fget: None }
-        | PropertyCallable::CachedProperty { func: None } => Err(SourceError::new(
+        PropertyCallable::Property { fget: None } => Err(SourceError::new(
             super::core::SourceErrorClass::AssertionError,
             "",
         )),

@@ -152,16 +152,8 @@ pub fn property(attr: TokenStream, item: TokenStream) -> TokenStream {
         },
         _ => unreachable!("shared receiver validated above"),
     };
-    let lifetime_binder = if item.sig.generics.lifetimes().next().is_some() {
-        let lifetimes = item
-            .sig
-            .generics
-            .lifetimes()
-            .map(|parameter| &parameter.lifetime);
-        quote!(for<#(#lifetimes),*>)
-    } else {
-        quote!()
-    };
+    let mut descriptor_generics = item.sig.generics.clone();
+    let descriptor_where_clause = descriptor_generics.where_clause.take();
     let return_tokens = match &item.sig.output {
         ReturnType::Default => quote!(),
         ReturnType::Type(_, ty) => {
@@ -176,7 +168,7 @@ pub fn property(attr: TokenStream, item: TokenStream) -> TokenStream {
             quote!(-> #ty)
         }
     };
-    let getter_type = quote!(#lifetime_binder fn(#receiver_type) #return_tokens);
+    let getter_type = quote!(fn(#receiver_type) #return_tokens);
 
     let source_span = ident.span().unwrap();
     let declaration = format!(
@@ -193,8 +185,9 @@ pub fn property(attr: TokenStream, item: TokenStream) -> TokenStream {
         #item
 
         #[doc(hidden)]
-        #visibility fn #descriptor_fn(
-        ) -> #root::_src::util::PropertyDescriptor<Self, #getter_type> {
+        #visibility fn #descriptor_fn #descriptor_generics(
+        ) -> #root::_src::util::PropertyDescriptor<Self, #getter_type>
+        #descriptor_where_clause {
             #root::_src::util::PropertyDescriptor::read_only(
                 #declaration,
                 #name,
