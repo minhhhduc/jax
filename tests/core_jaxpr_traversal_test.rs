@@ -4,8 +4,8 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use jax::_src::core::{
     Atom, CoreIrValue, Jaxpr, JaxprConstructionRuntime, JaxprEqn, JaxprParams,
-    JaxprTraversalProvider, JaxprTuple, JaxprTupleItemsIter, JaxprValuesIter, PrimitiveProvider,
-    SourceError, SourceErrorClass, jaxprs_in_params, subjaxprs,
+    JaxprTraversalProvider, JaxprTuple, JaxprValueIterator, PrimitiveProvider, SourceError,
+    SourceErrorClass, jaxprs_in_params, subjaxprs,
 };
 use jax::_src::effects::Effects;
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
@@ -167,33 +167,60 @@ fn subjaxprs_removal_uses_the_live_index_cursor() {
 
 struct FailingValues;
 
-impl JaxprValuesIter for FailingValues {
-    fn next_value(&mut self) -> Result<Option<CoreIrValue>, SourceError> {
-        Err(SourceError::with_cause(
+impl Iterator for FailingValues {
+    type Item = Result<CoreIrValue, SourceError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(Err(SourceError::with_cause(
             SourceErrorClass::ProviderError,
             "values failed",
             std::io::Error::other("cause"),
-        ))
+        )))
     }
 }
 
 struct FailingProvider;
 
 impl JaxprTraversalProvider for FailingProvider {
-    fn values_iter(&self) -> Result<Box<dyn JaxprValuesIter>, SourceError> {
+    fn values_iter(&self) -> Result<JaxprValueIterator, SourceError> {
         Ok(Box::new(FailingValues))
     }
 
-    fn tuple_iter(
-        &self,
-        _value: &CoreIrValue,
-    ) -> Result<Option<Box<dyn JaxprTupleItemsIter>>, SourceError> {
+    fn tuple_iter(&self, _value: &CoreIrValue) -> Result<Option<JaxprValueIterator>, SourceError> {
         Ok(None)
     }
 
     fn as_jaxpr(&self, _value: &CoreIrValue) -> Result<Option<Jaxpr>, SourceError> {
         Ok(None)
     }
+}
+
+struct StandardProvider {
+    value: CoreIrValue,
+}
+
+impl JaxprTraversalProvider for StandardProvider {
+    fn values_iter(&self) -> Result<JaxprValueIterator, SourceError> {
+        Ok(Box::new(std::iter::once(Ok(self.value.clone()))))
+    }
+
+    fn tuple_iter(&self, _value: &CoreIrValue) -> Result<Option<JaxprValueIterator>, SourceError> {
+        Ok(None)
+    }
+
+    fn as_jaxpr(&self, value: &CoreIrValue) -> Result<Option<Jaxpr>, SourceError> {
+        Ok(value.downcast_ref::<Jaxpr>().cloned())
+    }
+}
+
+#[test]
+fn provider_accepts_standard_iterator_adapters() {
+    let value = jaxpr(Vec::new());
+    let mut iter = jax::_src::core::jaxprs_in_params_from_provider(StandardProvider {
+        value: direct(&value),
+    });
+    assert!(iter.next().unwrap().unwrap() == value);
+    assert!(iter.next().is_none());
 }
 
 #[derive(Clone, Copy)]
@@ -216,36 +243,40 @@ struct StageValues {
     yielded: bool,
 }
 
-impl JaxprValuesIter for StageValues {
-    fn next_value(&mut self) -> Result<Option<CoreIrValue>, SourceError> {
+impl Iterator for StageValues {
+    type Item = Result<CoreIrValue, SourceError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
         if matches!(self.stage, FailureStage::ValuesNext) {
-            return Err(SourceError::new(
+            return Some(Err(SourceError::new(
                 SourceErrorClass::ProviderError,
                 "values next failed",
-            ));
+            )));
         }
         if self.yielded {
-            Ok(None)
+            None
         } else {
             self.yielded = true;
-            Ok(Some(self.value.clone()))
+            Some(Ok(self.value.clone()))
         }
     }
 }
 
 struct StageItems;
 
-impl JaxprTupleItemsIter for StageItems {
-    fn next_item(&mut self) -> Result<Option<CoreIrValue>, SourceError> {
-        Err(SourceError::new(
+impl Iterator for StageItems {
+    type Item = Result<CoreIrValue, SourceError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        Some(Err(SourceError::new(
             SourceErrorClass::ProviderError,
             "tuple next failed",
-        ))
+        )))
     }
 }
 
 impl JaxprTraversalProvider for StageProvider {
-    fn values_iter(&self) -> Result<Box<dyn JaxprValuesIter>, SourceError> {
+    fn values_iter(&self) -> Result<JaxprValueIterator, SourceError> {
         if matches!(self.stage, FailureStage::ValuesFactory) {
             return Err(SourceError::new(
                 SourceErrorClass::ProviderError,
@@ -259,10 +290,7 @@ impl JaxprTraversalProvider for StageProvider {
         }))
     }
 
-    fn tuple_iter(
-        &self,
-        _value: &CoreIrValue,
-    ) -> Result<Option<Box<dyn JaxprTupleItemsIter>>, SourceError> {
+    fn tuple_iter(&self, _value: &CoreIrValue) -> Result<Option<JaxprValueIterator>, SourceError> {
         match self.stage {
             FailureStage::TupleClassification => Err(SourceError::new(
                 SourceErrorClass::ProviderError,

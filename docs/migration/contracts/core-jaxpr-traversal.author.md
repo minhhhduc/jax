@@ -15,10 +15,11 @@ iterator is fused. Equation traversal similarly reads the current list index
 between yields, exposing ordinary append/removal behavior without retaining a
 lock guard.
 
-The narrow provider protocol uses owned boxed fallible iterators and preserves
-the first provider `SourceError`, including its cause. Tuple iteration is
-completed before the next mapping value or equation is requested. Provider and
-iterator traits intentionally have no additional `Send`/`Sync` bounds.
+The narrow provider protocol uses owned boxed standard iterators with item type
+`Result<CoreIrValue, SourceError>` and preserves the first provider
+`SourceError`, including its cause. Tuple iteration is completed before the
+next mapping value or equation is requested. The provider and boxed iterators
+intentionally have no additional `Send`/`Sync` bounds.
 
 Function-like `jaxprs_in_params!` and `subjaxprs!` macros forward to these same
 functions. Focused tests cover classification, laziness, identity/order,
