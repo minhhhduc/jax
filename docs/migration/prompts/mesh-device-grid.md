@@ -1,8 +1,10 @@
 # DeviceGrid and initial ring-handler assignment
 
-Status: authorized by R-21, including the user's explicit choice of Rust
-`ndarray`. Implementation is not started. Dispatch with GPT-5.6 Luna, high
-reasoning, once subagent execution is available.
+Status: original assignment authorized by R-21, including the user's explicit
+choice of Rust `ndarray`. The bounded batch and reviewed safety fixes are
+integrated through `3c899ce`; this prompt is retained as the assignment
+contract, not an instruction to restart completed work. See the current
+progress ledger for verification and remaining handler frontiers.
 
 Read `AGENTS.md`, the requirements, local Rust/port skills,
 `docs/architectures/host-device-grids.md`, and

@@ -22,7 +22,10 @@
 - All workers/reviewers use **GPT-5.6 Luna, high reasoning**, with a fresh focused prompt. Never silently substitute another model or reasoning setting.
 - Documentation and prompts are English. Store analysis at root `/.gitnexus/` and `/.degraph/`; preserve immutable upstream evidence.
 - A worker is not alone: exclusive file ownership, no reverting others, coordinator alone edits shared Cargo/module/export files and graph states. The connected `jax` depgraph is the graph authority once its source, revision, and coverage are validated; a failed or stale scan is a recovery concern, not a prerequisite for independent dispatch when an authoritative graph is available.
-- This workspace currently belongs to an ancestor Git repository. Do not stage/commit that repository or initialize/reconfigure it as an incidental step. Keep results reviewable as local files.
+- The user authorized a project-local Git repository, isolated worktrees,
+  and GitHub work tracking. Use the project `.git` and exact work-branch
+  checkpoints; leave the ancestor `D:/work/projects` repository untouched.
+  Do not merge or force-push `main`.
 - Use `active` for remaining/unverified behavior and `deactive` only after whole owned-subtree verification. A partial graph cannot establish project completion.
 
 ## Execution artifacts and authority
