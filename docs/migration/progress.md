@@ -91,18 +91,31 @@ Unix runtime verification, and native locale decoding remain active.
 
 ## Earlier checkpoints
 
+Ordered/shared equation parameter mappings are integrated through `48c34c1`.
+The latest workspace passed **428 tests across 46 result summaries**,
+formatting, and strict Clippy; receipt:
+`.gitnexus/rust-jax/leader-workspace-core-params-summary-20261212.json`.
+The `75ce458` index described below is historical after this source change;
+a fresh guarded index is required before subsequent completion mutations.
+
 The accepted eager/fallible effects projections, `last_used`, equation
 identity, and dead-variable cleanup are integrated through `e6dcbbf`. The
 combined checkpoint passed **426 tests across 46 result summaries**,
 workspace formatting, and strict workspace Clippy; 98 source paths are hashed
 in `.gitnexus/rust-jax/leader-workspace-effects-last-use-cleanup-summary-20261212.json`.
-The prior index at `70c6677` predates these changes and needs a new guarded
-refresh. The new helper/effects graph nodes remain active pending completion
+The subsequent guarded index at `75ce458` retained **310 files and 6,610
+nodes**. Local MCP inspection verified all **83 Rust files**, no excluded
+paths or cycles, and five requested symbol identities; upstream checksums and
+the canonical graph/reference checksums stayed unchanged. Receipt:
+`.gitnexus/rust-jax/leader-latest-checkpoint-gates-verified-20261212.json`.
+The new helper/effects graph nodes remain active pending completion
 audits; no global completion claim follows from the passing workspace.
 
 The device contract is audited through byte 296 and requires shared client
-ownership matching native PyDevice keepalive. Device implementation `c4c768f`
-has open validation/ABI-test findings under repair, in addition to Q-06.
+ownership matching native PyDevice keepalive. The device branch's technical
+fixes are under re-review; Q-06 is still pending. Primitive and native/core
+thread-safety contracts record the next source-defined work and unresolved
+integration boundaries without adding a fake execution path.
 
 The accepted auxiliary merge, Jaxpr constructor corrections, Store marker fix,
 and Frame slice are integrated through `bd20619`. The combined checkpoint

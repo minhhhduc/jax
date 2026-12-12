@@ -6,6 +6,13 @@ or whole-project completion.
 
 ## Current assignments
 
+Latest integrated checkpoint: ordered/shared equation params through
+`48c34c1`, with **428 passing tests across 46 result summaries**, formatting,
+and strict workspace Clippy. Receipt:
+`.gitnexus/rust-jax/leader-workspace-core-params-summary-20261212.json`.
+The prior index at `75ce458` is stale after this source integration; no
+completion mutation is permitted from that older index alone.
+
 Current production work:
 
 - Latest user steering is recorded as requirement R-19: unresolved handling,
@@ -97,8 +104,11 @@ The next accepted effects projections, last-use mapping, and dead-variable
 cleanup are integrated through `e6dcbbf`. The current workspace passed
 **426 tests across 46 result summaries**, formatting, and strict Clippy.
 Receipt: `.gitnexus/rust-jax/leader-workspace-effects-last-use-cleanup-summary-20261212.json`.
-The preceding guarded index at `70c6677` verified all 82 Rust files then
-present; it is stale after this latest integration and needs refreshing.
+The subsequent guarded index at `75ce458` retained 310 files and 6,610 nodes.
+Local MCP verified all 83 Rust files, zero excluded paths/cycles, and five
+requested symbol identities, with upstream and canonical graph checksums
+unchanged. Receipt:
+`.gitnexus/rust-jax/leader-latest-checkpoint-gates-verified-20261212.json`.
 
 The current pre-review snapshot passed 329 tests across 38 result summaries,
 workspace formatting, and strict workspace Clippy for libraries/tests/binaries.
