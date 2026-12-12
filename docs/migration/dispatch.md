@@ -6,6 +6,21 @@ or whole-project completion.
 
 ## Current assignments
 
+Active dispatch after the saved checkpoint:
+
+- `primitive_state` implements constructor/identity/shared metadata and the
+  source-defined `get_bind_params`/`is_high` helpers in
+  `.worktrees/core-primitive-state`. Bind/tracing/callback initialization is
+  outside that milestone and remains active.
+- `helper_completion_audit` checks exact owned subtrees and crossing edges for
+  the already integrated last-use, cleanup, auxiliary-merge, and frame helpers.
+  It cannot mutate graph states.
+- `jaxpr_traversal_contract` establishes tuple/list discrimination, live
+  mapping traversal, and generator behavior before traversal implementation.
+
+All three use GPT-5.6 Luna with high reasoning. The primary Rust source is
+unchanged from the latest indexed checkpoint; branch-only code is excluded.
+
 Latest integrated checkpoint: ordered/shared equation params through
 `48c34c1`, with **428 passing tests across 46 result summaries**, formatting,
 and strict workspace Clippy. Receipt:

@@ -7,6 +7,11 @@ there is no whole-project completion claim.
 
 ## Current state
 
+Current live work: Primitive state implementation in its linked worktree,
+helper subtree completion audit, and Jaxpr traversal contract discovery; see
+`dispatch.md`. This follows the saved 428-test checkpoint and does not imply
+native policy acceptance or a finished Primitive interpreter.
+
 Latest verified canonical state (superseding the historical counts below):
 **135 deactive / 285,399 active nodes**, and **114 deactive / 355,033 active
 edges**, revision
