@@ -11,6 +11,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, RwLock};
 
+use indexmap::IndexMap;
 use num_bigint::BigInt;
 
 use super::deprecations::python_repr;
@@ -860,6 +861,7 @@ pub type JaxprParams = Arc<RwLock<BTreeMap<String, CoreIrValue>>>;
 /// handles owned by their future source-shaped modules.
 #[derive(Clone)]
 pub struct JaxprEqn {
+    identity: Arc<()>,
     invars: SharedList<Atom>,
     outvars: SharedList<Var>,
     primitive: PrimitiveRef,
@@ -892,6 +894,7 @@ impl JaxprEqn {
         ctx: OpaqueCoreRef,
     ) -> Self {
         Self {
+            identity: Arc::new(()),
             invars: Arc::new(RwLock::new(invars)),
             outvars: Arc::new(RwLock::new(outvars)),
             primitive,
@@ -930,8 +933,15 @@ impl JaxprEqn {
         self.ctx.clone()
     }
 
+    /// Test source object identity (`eqn_a is eqn_b`). Cloning aliases this
+    /// equation identity; construction and replacement create fresh objects.
+    pub fn is_same(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.identity, &other.identity)
+    }
+
     pub fn replace(&self, replacement: JaxprEqnReplacement) -> Self {
         Self {
+            identity: Arc::new(()),
             invars: replacement
                 .invars
                 .map(|value| Arc::new(RwLock::new(value)))
@@ -957,6 +967,42 @@ impl JaxprEqn {
             ctx: replacement.ctx.unwrap_or_else(|| self.ctx.clone()),
         }
     }
+}
+
+/// Return the equation that last consumes each non-literal Jaxpr variable.
+///
+/// Output variables are seeded first with `None`, then equations are visited
+/// from last to first and each equation's inputs from first to last. An
+/// insertion-ordered map preserves the source dictionary order; `entry` keeps
+/// the first insertion position and protects output variables from later
+/// equation uses.
+pub fn last_used(jaxpr: &Jaxpr) -> IndexMap<Var, Option<JaxprEqn>> {
+    let mut last_used = IndexMap::new();
+    let outvars_handle = jaxpr.outvars();
+    let outvars = outvars_handle.read().expect("Jaxpr outvars lock poisoned");
+    for atom in outvars.iter() {
+        if let Atom::Var(var) = atom {
+            last_used.entry(var.clone()).or_insert(None);
+        }
+    }
+    drop(outvars);
+
+    let eqns_handle = jaxpr.eqns();
+    let eqns = eqns_handle.read().expect("Jaxpr eqns lock poisoned");
+    for eqn in eqns.iter().rev() {
+        let invars_handle = eqn.invars();
+        let invars = invars_handle
+            .read()
+            .expect("Jaxpr eqn invars lock poisoned");
+        for atom in invars.iter() {
+            if let Atom::Var(var) = atom {
+                last_used
+                    .entry(var.clone())
+                    .or_insert_with(|| Some(eqn.clone()));
+            }
+        }
+    }
+    last_used
 }
 
 #[derive(Clone)]
