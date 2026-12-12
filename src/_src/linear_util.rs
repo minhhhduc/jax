@@ -44,29 +44,103 @@ pub trait KeyPathProvider {
     fn generate_key_paths(&self) -> Result<Vec<String>, SourceError>;
 }
 
+/// The separately retained handled exception behind a suppressed Store error.
+#[derive(Debug)]
+pub enum StoreHandlerContext {
+    /// The comparison or truthiness provider failed.
+    Provider(Arc<dyn std::error::Error + Send + Sync>),
+    /// A false comparison handled the original occupied exception.
+    Occupied(Arc<StoreException>),
+}
+
+impl StoreHandlerContext {
+    /// Return the original provider error, when this is a provider context.
+    pub fn provider_error(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Provider(error) => Some(error.as_ref()),
+            Self::Occupied(_) => None,
+        }
+    }
+
+    /// Return the provider's source error without erasing its source cause.
+    pub fn provider_source_error(&self) -> Option<&SourceError> {
+        self.provider_error()?.downcast_ref::<SourceError>()
+    }
+
+    /// Return the original occupied exception handled by a false comparison.
+    pub fn occupied_error(&self) -> Option<&StoreException> {
+        match self {
+            Self::Provider(_) => None,
+            Self::Occupied(error) => Some(error),
+        }
+    }
+}
+
 /// The exact exception raised by an occupied or empty source store.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Debug)]
 pub struct StoreException {
     message: &'static str,
+    handler_context: Option<Arc<StoreHandlerContext>>,
+    suppress_context: bool,
 }
+
+impl Clone for StoreException {
+    fn clone(&self) -> Self {
+        Self {
+            message: self.message,
+            handler_context: self.handler_context.clone(),
+            suppress_context: self.suppress_context,
+        }
+    }
+}
+
+impl PartialEq for StoreException {
+    fn eq(&self, other: &Self) -> bool {
+        self.message == other.message
+    }
+}
+
+impl Eq for StoreException {}
 
 impl StoreException {
     fn occupied() -> Self {
         Self {
             message: "Store occupied",
+            handler_context: None,
+            suppress_context: false,
         }
     }
 
     fn occupied_not_equal() -> Self {
         Self {
             message: "Store occupied with not-equal value",
+            handler_context: None,
+            suppress_context: false,
         }
     }
 
     fn empty() -> Self {
         Self {
             message: "Store empty",
+            handler_context: None,
+            suppress_context: false,
         }
+    }
+
+    fn with_context(mut self, context: StoreHandlerContext) -> Self {
+        self.handler_context = Some(Arc::new(context));
+        self.suppress_context = true;
+        self
+    }
+
+    /// Return the handled exception context, while `source()` remains `None`.
+    pub fn handler_context(&self) -> Option<&StoreHandlerContext> {
+        self.handler_context.as_deref()
+    }
+
+    /// Whether display should suppress the handled context (`raise ... from None`).
+    pub fn suppresses_context(&self) -> bool {
+        self.suppress_context
     }
 }
 
@@ -206,7 +280,7 @@ impl<T> EqualStore<T> {
     where
         T: PartialEq,
     {
-        self.store_with(value, |old, new| Ok::<bool, ()>(old == new))
+        self.store_with(value, |old, new| Ok::<bool, StoreException>(old == new))
     }
 
     /// Store using one explicit source equality/truthiness provider.
@@ -218,6 +292,7 @@ impl<T> EqualStore<T> {
     pub fn store_with<F, E>(&self, value: T, equal_truthy: F) -> Result<(), StoreException>
     where
         F: FnOnce(&T, &T) -> Result<bool, E>,
+        E: std::error::Error + Send + Sync + 'static,
     {
         let Some(old) = self.store.current() else {
             return self.store.store(value);
@@ -226,8 +301,11 @@ impl<T> EqualStore<T> {
         let occupied = StoreException::occupied();
         match equal_truthy(old.as_ref(), &value) {
             Ok(true) => Ok(()),
-            Ok(false) => Err(StoreException::occupied_not_equal()),
-            Err(_) => Err(occupied),
+            Ok(false) => Err(StoreException::occupied_not_equal()
+                .with_context(StoreHandlerContext::Occupied(Arc::new(occupied)))),
+            Err(error) => {
+                Err(occupied.with_context(StoreHandlerContext::Provider(Arc::new(error))))
+            }
         }
     }
 

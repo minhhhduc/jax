@@ -16,9 +16,13 @@ an explicit fallible equality/truthiness provider outside the storage mutex.
 `true` retains the original object; `false` raises
 `Store occupied with not-equal value`; any provider error raises the original
 `Store occupied` exception with no source cause, matching `raise ... from None`.
-Provider callbacks may reset or store into the same store, and that current
-mutation survives. Reset takes and drops old values after releasing the guard,
-so reentrant destructors cannot deadlock.
+The resulting error exposes the handled provider `SourceError` (including its
+class, message, and cause) through a separate `handler_context` channel while
+keeping `Error::source()`/display suppression equivalent to `from None`.
+False comparisons retain a separate handled context containing the original
+occupied exception. Provider callbacks may reset or store into the same store,
+and that current mutation survives. Reset takes and drops old values after
+releasing the guard, so reentrant destructors cannot deadlock.
 
 The source `WrappedFun` and transformation callers remain active; this slice
 does not invent a Python VM or dynamic equality runtime. The explicit provider
