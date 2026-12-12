@@ -7,28 +7,34 @@ there is no whole-project completion claim.
 
 ## Current state
 
-Current live work: Jaxpr traversal fix re-review, GenericEffect/wrapper
-implementation, and util callable-name/axis translation; see `dispatch.md`.
-Accepted Primitive state is integrated as `40baafd` with review `8b24367`;
-root workspace checks and Rust index refresh are pending. Its saved source
-branch remains tracked in [draft PR #1](https://github.com/minhhhduc/jax/pull/1).
-This follows the saved 428-test checkpoint and does not imply native policy
-acceptance or a finished Primitive interpreter.
+Current live work: `PyArgs` implementation, NumPy host-array contract research,
+and independent review of the NumPy-free prime-factor helper; see `dispatch.md`.
+Primitive state, Jaxpr traversal, util names/axis, and generic abstract-effect
+wrappers are integrated through `14c2432`. The current source checkpoint passes
+**458 tests across 51 result summaries**, formatting, and strict workspace
+Clippy. The isolated index covers all 88 Rust files and 103 hashed source
+paths, with 336 files and 7,007 nodes. Eleven function contexts are exact;
+GenericEffect's type UID is resolved but dynamic incoming calls through the
+nine `Effect` implementations remain a documented analysis boundary.
+Receipts: `.gitnexus/rust-jax/leader-workspace-core-util-integrated-summary-20261212.json`
+and `.gitnexus/rust-jax/leader-core-util-integrated-gates-verified-20261212.json`.
+This does not imply native policy acceptance or a finished Primitive evaluator.
 
 Latest verified canonical state (superseding the historical counts below):
-**160 deactive / 285,374 active nodes**, and **138 deactive / 355,009 active
+**200 deactive / 285,334 active nodes**, and **174 deactive / 354,973 active
 edges**, revision
-`82a74710a32bf5b088467875e3c7e44b6a07ecbf28289a331e29d3169a811531`.
-The latest transaction adds 25 reviewed nodes under `last_used`,
-`clean_up_dead_vars`, `merge_linear_aux`, `_summarize_frame`, and `Frame`,
-retaining all prior 135. Root verified every persisted node/edge state, five
-successful MCP mutations, the unchanged reference checksum, source hashes,
-and the source-current isolated Rust index before integration.
+`157c235d6484cce3f9a81b56eac122ab7dfef973db445ec1f424ad3fe52d9c29`.
+The latest transaction adds 40 reviewed nodes under eleven Primitive-state,
+traversal, util-name/axis, and generic-wrapper roots, retaining all prior 160.
+Root verified every persisted node/edge state, eleven successful MCP mutations,
+the unchanged reference/upstream checksums, all 103 source hashes, and the
+source-current isolated Rust index. Whole Primitive and GenericEffect remain
+active; only the exact reviewed helper subtrees were changed.
 Store/EqualStore classes and their property decorators remain active because
 their attribute macros are unimplemented; map entries alone do not complete
 them. `NameStack` and its dataclass decorator, native source-info context,
 `OrderedSet`, callers, and other untranslated work also remain active.
-Receipt: `.degraph/helper-completion-deactivation-20261212.json`.
+Receipt: `.degraph/primitive-traversal-deactivation-20261212.json`.
 
 The frozen CI snapshot passed **285 tests across 31 targets**, formatting,
 and strict Clippy for libraries/tests/binaries. The guarded index refresh
