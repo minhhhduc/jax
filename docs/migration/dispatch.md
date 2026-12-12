@@ -18,15 +18,16 @@ Current production work:
   still need investigation and a user question before choosing their handling.
 - Root explicitly dispatched each current worker into its assigned worktree.
   Earlier completed assignments are historical, not assumed still running.
-- `core_ir_identity` works in `.worktrees/core-ir` on `work/core-ir`, fixing
-  eight independently confirmed findings in the first identity/provider slice.
-  The initial WIP commit `eb675c6` is on GitHub and is not integrated.
-- `review_pjrt_attributes` reviews the delivered `9626f5a` native attributes
-  commit in `.worktrees/pjrt-native` on `work/pjrt-native`.
-- `review_linear_debug_info` re-reviews the metadata fix `b8ac772` in
-  `.worktrees/debug-info` on `work/debug-info`. Its first review found three
-  source-fidelity issues; the author reports all three fixed.
-- All three feature branches have WIP code checkpoints on GitHub and remain
+- `fix_core_jaxpr` works in `.worktrees/core-ir` on `work/core-ir`, fixing
+  the four independent findings on constructor commit `96c42ea`.
+- `fix_pjrt_client` works in `.worktrees/pjrt-native` on `work/pjrt-native`,
+  fixing callback failure handling and client verification findings on `9e7dc58`.
+- `review_core_jaxpr` now independently reviews NameStack commit `aa270aa`
+  in `.worktrees/source-info` on `work/source-info` while the constructor
+  fixes are implemented in the other worktree.
+- Earlier accepted core identity/provider, native attributes, and DebugInfo
+  fixes are integrated. Store/EqualStore and its accepted context fix are
+  also integrated; the newer constructor, client, and NameStack slices remain
   unintegrated until their independent review gates pass.
 - PJRT initialization and the final ordered-set second-probe regression now
   have independent bounded acceptance. The central IR contract is complete
@@ -58,9 +59,9 @@ work remain active. Receipt:
 | Status | Agent/owner | Scope and where to observe |
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. Observe the [master plan](../superpowers/plans/2026-12-10-full-jax-port.md), [queue](work-queue.md), and [canonical decorator/macro map](decorator-macro-map.md). |
-| In progress | `core_ir_identity` | `work/core-ir`: fix all eight independent review findings before integration. |
-| In progress | `review_pjrt_attributes` | `work/pjrt-native`: independent review of attributes commit `9626f5a`. |
-| In progress | `review_linear_debug_info` | `work/debug-info`: independent re-review of metadata fix `b8ac772`. |
+| In progress | `fix_core_jaxpr` | `work/core-ir`: fix constructor defaults, classified validation errors, kwargs diagnostics, and malformed recognized fields. |
+| In progress | `fix_pjrt_client` | `work/pjrt-native`: fix callback failure handling and strengthen ABI, destruction, lease, and error-path evidence. |
+| In progress | `review_core_jaxpr` | `work/source-info`: independent review of pure Scope/Transform/NameStack translation. |
 | Bounded review complete | Axis and loader reviewers | Accepted axis/index diagnostics and loader round 3; broader core/native capabilities stay active. |
 | Bounded review complete | `review_pjrt_error` | Accepted native error transport and 25 focused jaxlib tests/doc checks; no real backend claim. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; cross-target/native locale limits remain active. |
@@ -68,6 +69,12 @@ work remain active. Receipt:
 
 Completed bounded artifacts are recorded in the history and verification
 sections below, not as current agent assignments.
+
+The latest integrated Store checkpoint passed **372 tests across 42 result
+summaries**, workspace formatting, and strict workspace Clippy. Receipt:
+`.gitnexus/rust-jax/leader-workspace-stores-integrated-summary-20261212.json`.
+The Rust index is awaiting a source-current guarded refresh; branch-only
+client, constructor, and NameStack work is intentionally absent from it.
 
 The current pre-review snapshot passed 329 tests across 38 result summaries,
 workspace formatting, and strict workspace Clippy for libraries/tests/binaries.

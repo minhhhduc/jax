@@ -66,9 +66,9 @@ workspace Clippy. Commit `94f1982` and both remote checkpoint branches were
 verified on private `minhhhduc/jax`; reference/analysis/build/worktree data is
 excluded from Git.
 
-Current assignments are the core IR fix (`core_ir_identity`), native
-attributes review (`review_pjrt_attributes`), and independent debug metadata re-review
-(`review_linear_debug_info`), each using its assigned linked worktree; see
+Current assignments are the Jaxpr constructor fix (`fix_core_jaxpr`), native
+client fix (`fix_pjrt_client`), and NameStack translation
+(`source_name_stack`), each using its assigned linked worktree; see
 `dispatch.md` and `git-worktrees.md`. The primary checkout uses
 `work/jax-0.12.1-port` for reviewed integration. No branch implementation is
 counted as integrated or complete before review and root checks. Nested build-cache
@@ -81,14 +81,31 @@ Unix runtime verification, and native locale decoding remain active.
 | State | Owner | Actual work |
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. |
-| In progress | `core_ir_identity` | Fix eight independently confirmed source-fidelity findings on `work/core-ir`. |
-| In progress | `review_pjrt_attributes` | Independent review of `9626f5a` on `work/pjrt-native`. |
-| In progress | `review_linear_debug_info` | Independent re-review of fix `b8ac772` on `work/debug-info`. |
+| In progress | `fix_core_jaxpr` | Fix four independent constructor review findings on `work/core-ir`; constructors remain unintegrated. |
+| In progress | `fix_pjrt_client` | Fix callback failure handling and native client verification gaps on `work/pjrt-native`; client code remains unintegrated. |
+| In progress | `source_name_stack` | Translate pure Scope/Transform/NameStack behavior on `work/source-info`. |
 | Bounded review complete | Axis and loader reviewers | Axis ordering/index diagnostics and loader closed-state/ownership fixes accepted; no full-module or backend completion. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; remaining provider/Unix limits stay active. |
 | Bounded graph verified | Root leader | 121 completion IDs verified; full-scope remaining work stays active. |
 
 ## Earlier checkpoints
+
+The accepted core identity/provider, DebugInfo, and native attributes slices
+are integrated. Checkpoint `f66032b` passed **364 tests across 42 result
+summaries**, workspace formatting, and strict workspace Clippy. Receipt:
+`.gitnexus/rust-jax/leader-workspace-core-ir-integrated-summary-20261212.json`.
+The accepted Store/EqualStore implementation and suppressed-error-context fix
+are integrated as `5110f29`, `3c2341b`, and review commit `0f2eb43`. Their
+integrated checkpoint passed **372 tests across 42 result summaries**,
+workspace formatting, and strict workspace Clippy. Receipt:
+`.gitnexus/rust-jax/leader-workspace-stores-integrated-summary-20261212.json`.
+These bounded deliveries do not
+complete their parent modules or authorize graph deactivation.
+
+The Rust index predates these integrations and must be refreshed before
+claiming current structural inspection. The upstream index is preserved.
+External NumPy is excluded from the port and runtime dependencies; **JAX's
+own `jax.numpy` remains fully required** under R-20.
 
 Historical bounded assignments (`full_scope_queue_luna`, `cache_interface_luna`,
 and `lru_review_luna`) and their prior artifacts are described below as

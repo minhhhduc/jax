@@ -10,7 +10,7 @@
 ## Translating a Python component into Rust
 
 1. Identify the baseline source path and symbol. Query the upstream GitNexus index with repository `jax` explicitly selected.
-2. Use the corresponding depgraph graph to cross-check detailed dependencies within its scanned scope. The current graph only covers `interpreters`. For other components, read the source and add appropriate graph coverage where needed. Do not treat the existing graph as covering all JAX.
+2. Use the canonical full-scope reference and working depgraph graphs documented in [depgraph navigation](depgraph-navigation.md). Verify the pinned checkout, parser failures, and opaque coverage gates before relying on individual dependencies; full inventory coverage does not imply every construct parsed successfully. Older interpreter-only graphs are historical and are not the current translation authority.
 3. Follow callers, callees, and related tests to identify the complete translation scope. Map them to Rust paths using the repository's path rules.
 4. Once implemented, use the Rust GitNexus index to compare corresponding call paths. Identify paths through functions, macros, and FFI so structural differences between the language graphs are not mistaken for missing logic.
 5. Verify with Rust builds and tests. Graphs support inspection but do not prove behavioral equivalence or numerical correctness.
