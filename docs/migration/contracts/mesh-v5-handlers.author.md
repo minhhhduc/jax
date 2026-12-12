@@ -28,8 +28,9 @@ The focused mesh_v5_test.rs suite covers v5e ring, iota, 2x2, and 4x4
 branches; v5p 2x2x2; stable equal-key sorting and captured Arc identity under
 key-time and later-length provider mutation; default and malformed
 coordinates; two-pass provider failures; fallback conversion suppression;
-shape/error order; and direct/root/source-facade macro parity with single
-evaluation. No public dispatch, 7x physical topology,
+shape failure stopping the final length probe and conversion; and
+direct/root/source-facade macro parity with independently counted single
+evaluation for v5e and v5p. No public dispatch, 7x physical topology,
 assignment/splitting, hybrid mesh, native device descriptor, or experimental
 public alias is claimed. The source file has no decorators, so the
 decorator-to-macro map has no applicable entry; R-10 function-like macro parity
