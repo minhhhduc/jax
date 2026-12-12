@@ -29,6 +29,15 @@ You are not alone in this codebase. Preserve other workers' edits. Do not
 edit Cargo manifests, module/export wiring, another owner's files, or graph
 states. Request coordinator integration with exact changes when necessary.
 
+WORKTREE ISOLATION:
+Assigned worktree: {{absolute_worktree_path}}
+Pass this exact workdir to every shell command. Use absolute patch/file-write
+paths rooted inside it. A shell command's workdir does not change the patch
+tool's workspace root. Verify the resolved target stays inside the assigned
+worktree before each write; never format or patch the primary checkout.
+If a write escapes the worktree, stop and report the exact paths to root.
+Do not conceal it with an unreviewed restore while root checks are running.
+
 SOURCE AND COVERAGE:
 {{exact_upstream_paths_and_symbols}}
 {{source_to_target_mapping_and_stub_or_generated_merges}}

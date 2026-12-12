@@ -12,6 +12,12 @@ Before translating any Python decorator or decorator factory, read the canonical
 
 ## Establish the slice
 
+- In an assigned linked worktree, pass its absolute path to every shell
+  command and use absolute paths inside it for patches/file writes. Shell
+  working directories do not retarget the patch tool. Verify containment
+  before writing; report an accidental primary-checkout write immediately
+  and let the coordinator recover it before source/index checks resume.
+
 - Identify baseline source paths and symbols. Inspect implementations, callers, primitive rules, exports, configuration, and related tests. Use upstream GitNexus and depgraph after confirming the connected store, repository, freshness, and coverage; never assume a partial graph is full coverage or that an absent edge proves irrelevance.
 - Preserve upstream-relative paths: `jax/_src/interpreters/batching.py` maps to `src/_src/interpreters/batching.rs`. Keep `/jax/` unchanged as reference source. Do not create a different hierarchy to simplify one task.
 - Record required dependencies and missing behavior. Internal/experimental code, wrappers, tests, tools, and embedded/generated Python remain in final scope even when delivered incrementally.
