@@ -105,7 +105,7 @@ all generic Rust monomorphizations; display names are metadata only.
 
 These Python decorators occur in translated source but are not JAX public
 decorator APIs. The Rust mechanisms below are source-specific and verified;
-they do **not** establish a reusable cache or dataclass attribute macro.
+they do **not** establish reusable cache, dataclass, or property attribute macros.
 
 | Python decorator | Definition evidence | Verified Rust mechanism | Macro status |
 | --- | --- | --- | --- |
@@ -114,6 +114,8 @@ they do **not** establish a reusable cache or dataclass attribute macro.
 | `dataclasses.dataclass(frozen=True, slots=True)` | `jax/jax/_src/sourcemap.py:31` | Explicit `SourceMap` struct with `Clone`, `Debug`, `PartialEq`, and `Eq` derives in `src/_src/sourcemap.rs:29` | No general dataclass attribute macro; source-specific value type |
 | `dataclasses.dataclass(frozen=True, slots=True)` | `jax/jax/_src/source_info_util.py:100` | Private immutable `NameStack` storage, `Clone` derive, source-compatible custom equality/hash/repr, and explicit constructors in `src/_src/source_info_util.rs` | Reviewed source-specific value type; reusable decorator macro remains unimplemented, so its decorator node remains active |
 | `classmethod` | `jax/jax/_src/sourcemap.py:45` | `SourceMap::from_json` associated function in `src/_src/sourcemap.rs:110` | No general decorator macro; associated-function form only |
+| `property` (`Store.property`) | `jax/jax/_src/linear_util.py`, `Store.val` | Typed fallible `Store::val()` getter in `src/_src/linear_util.rs` | Property attribute macro remains unimplemented; the decorator and enclosing class remain active |
+| `property` (`EqualStore.property`) | `jax/jax/_src/linear_util.py`, `EqualStore.val` | Typed fallible `EqualStore::val()` delegates to the shared Store getter | Property attribute macro remains unimplemented; the decorator and enclosing class remain active |
 
 ### Dtype-specific source decorator mappings
 
