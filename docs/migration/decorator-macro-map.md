@@ -43,6 +43,8 @@ form is recorded separately after this table.
 
 | Upstream Python API/source | Existing Rust macro | Rust evidence | Forms/status |
 | --- | --- | --- | --- |
+| `jax._src.util._original_func` (`jax/jax/_src/util.py:728-735`) | `jax::_original_func!`; `jax::macros::_src::util::_original_func!` | `src/_src/util.rs`; `src/macros/_src/util.rs`; property runtime/compile fixtures | Shared function/bang returns the actual direct/property/cached callable; only missing ordinary property fget asserts. Cached storage/native collection remain active |
+| `jax._src.util.pprint_bytes` (`jax/jax/_src/util.py:808-814`) | `jax::pprint_bytes!`; `jax::macros::_src::util::pprint_bytes!` | `src/_src/util.rs`; `tests/util_pprint_bytes_test.rs`; numeric fix review | Shared bool/BigInt/f64 function/bang, exact rational rounding and scaling-before-prefix error order; MLIR callers remain active |
 | `jax._src.path.make_jax_dump_dir` (`jax/jax/_src/path.py:50`) | `jax::make_jax_dump_dir!` | `src/_src/path.rs:80` | Function + function-like macro; local filesystem slice only; cloud path behavior remains active |
 | `jax._src.compilation_cache_interface.CacheInterface.get` / helper (`jax/jax/_src/compilation_cache_interface.py:23`) | `jax::cache_get!`; `jax::macros::_src::compilation_cache_interface::get!` | `src/_src/compilation_cache_interface.rs:69`; `src/macros/_src/compilation_cache_interface.rs:4` | Trait helper + root and source-shaped function-like macro aliases; verified scoped interface |
 | `jax._src.compilation_cache_interface.CacheInterface.put` / helper (`jax/jax/_src/compilation_cache_interface.py:23`) | `jax::cache_put!`; `jax::macros::_src::compilation_cache_interface::put!` | `src/_src/compilation_cache_interface.rs:75`; `src/macros/_src/compilation_cache_interface.rs:7` | Trait helper + root and source-shaped function-like macro aliases; verified scoped interface |
@@ -101,11 +103,12 @@ all generic Rust monomorphizations; display names are metadata only.
 | --- | --- | --- | --- | --- | --- |
 | `jax._src.custom_api_util.register_custom_decorator_type` (`jax/jax/_src/custom_api_util.py:18-20`) | `jax::_src::custom_api_util::register_custom_decorator_type` | `jax::_src::custom_api_util::register_custom_decorator_type` with explicit `ClassToken` | `jax::macros::_src::custom_api_util::register_custom_decorator_type!` | `src/_src/custom_api_util.rs`; `jax-macros/src/lib.rs`; `src/macros/_src/custom_api_util.rs`; `tests/custom_api_util_test.rs` | verified attribute/function/bang identity, idempotent identity-keyed registration, distinct source-span/`TypeId` identity, display-metadata first-wins policy, and transparent GAT forwarding; custom_jvp/custom_vjp wrappers remain unmapped |
 
-## Source decorators with verified non-macro Rust mechanisms
+## Verified source decorator mechanisms
 
 These Python decorators occur in translated source but are not JAX public
-decorator APIs. The Rust mechanisms below are source-specific and verified;
-they do **not** establish reusable cache, dataclass, or property attribute macros.
+decorator APIs. Cache and dataclass mechanisms below remain source-specific;
+the property rows now use a real shared typed read-only attribute. This does
+not establish a Python descriptor runtime or cached-value implementation.
 
 | Python decorator | Definition evidence | Verified Rust mechanism | Macro status |
 | --- | --- | --- | --- |
@@ -114,8 +117,9 @@ they do **not** establish reusable cache, dataclass, or property attribute macro
 | `dataclasses.dataclass(frozen=True, slots=True)` | `jax/jax/_src/sourcemap.py:31` | Explicit `SourceMap` struct with `Clone`, `Debug`, `PartialEq`, and `Eq` derives in `src/_src/sourcemap.rs:29` | No general dataclass attribute macro; source-specific value type |
 | `dataclasses.dataclass(frozen=True, slots=True)` | `jax/jax/_src/source_info_util.py:100` | Private immutable `NameStack` storage, `Clone` derive, source-compatible custom equality/hash/repr, and explicit constructors in `src/_src/source_info_util.rs` | Reviewed source-specific value type; reusable decorator macro remains unimplemented, so its decorator node remains active |
 | `classmethod` | `jax/jax/_src/sourcemap.py:45` | `SourceMap::from_json` associated function in `src/_src/sourcemap.rs:110` | No general decorator macro; associated-function form only |
-| `property` (`Store.property`) | `jax/jax/_src/linear_util.py`, `Store.val` | Typed fallible `Store::val()` getter in `src/_src/linear_util.rs` | Property attribute macro remains unimplemented; the decorator and enclosing class remain active |
-| `property` (`EqualStore.property`) | `jax/jax/_src/linear_util.py`, `EqualStore.val` | Typed fallible `EqualStore::val()` delegates to the shared Store getter | Property attribute macro remains unimplemented; the decorator and enclosing class remain active |
+| `property` (`Store.property`) | `jax/jax/_src/linear_util.py`, `Store.val` | `#[jax::_src::linear_util::property]` preserves the fallible getter and emits a typed original-callable descriptor; shared implementation in `jax-macros/src/lib.rs`, also re-exported through `jax::_src::util` | Bounded read-only attribute verified with method lifetimes/where clauses, twelve invalid grammar fixtures and custom Cargo target layout; exact class closure still requires integrated source/index gates |
+| `property` (`EqualStore.property`) | `jax/jax/_src/linear_util.py`, `EqualStore.val` | Same shared attribute, retaining one-level Store delegation and getter return identity | Bounded read-only attribute verified; no native class collector or arbitrary Python descriptor lookup claim |
+| `functools.cached_property` unwrapping only | `jax/jax/_src/util.py:733-734` | Typed cached-callable metadata returns the actual stored callable without an ordinary-property missing-getter assertion | No cached_property attribute, cache storage/invalidation or native stacking implementation; those source frontiers remain active |
 
 ### Dtype-specific source decorator mappings
 
