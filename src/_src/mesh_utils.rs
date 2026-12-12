@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use ndarray::{ArrayView, Axis, IxDyn, ShapeBuilder};
+use ndarray::{ArrayView, Axis, IxDyn, ShapeBuilder, Slice};
 use num_bigint::BigInt;
 
 use super::core::{SourceError, SourceErrorClass};
@@ -18,7 +18,7 @@ pub const _TRAY_RING_ORDER: &[usize; 8] = &[0, 1, 2, 3, 6, 7, 4, 5];
 pub const _TRAY_2x2_RING_ORDER: &[usize; 4] = &[0, 1, 3, 2];
 
 struct GridStorage<D> {
-    values: Vec<D>,
+    values: Vec<Rc<D>>,
 }
 
 /// A typed host device grid with shared, view-aware storage.
@@ -26,7 +26,7 @@ pub struct DeviceGrid<D> {
     storage: Rc<RefCell<GridStorage<D>>>,
     offset: usize,
     shape: Vec<usize>,
-    strides: Vec<usize>,
+    strides: Vec<isize>,
 }
 
 impl<D> Clone for DeviceGrid<D> {
@@ -217,10 +217,10 @@ fn shape_usizes(values: &[BigInt], len: usize) -> Result<Vec<usize>, SourceError
         .collect()
 }
 
-fn c_strides(shape: &[usize]) -> Vec<usize> {
-    let mut strides = vec![1_usize; shape.len()];
+fn c_strides(shape: &[usize]) -> Vec<isize> {
+    let mut strides = vec![1_isize; shape.len()];
     for index in (0..shape.len()).rev().skip(1) {
-        strides[index] = strides[index + 1].saturating_mul(shape[index + 1]);
+        strides[index] = strides[index + 1].saturating_mul(shape[index + 1] as isize);
     }
     strides
 }
@@ -237,10 +237,35 @@ impl<D> DeviceGrid<D> {
             )));
         }
         let grid = Self {
-            storage: Rc::new(RefCell::new(GridStorage { values })),
+            storage: Rc::new(RefCell::new(GridStorage {
+                values: values.into_iter().map(Rc::new).collect(),
+            })),
             offset: 0,
             shape: shape.to_vec(),
             strides: c_strides(shape),
+        };
+        grid.validate_layout()?;
+        Ok(grid)
+    }
+
+    /// Build a view over caller-owned C-order storage with signed ndarray
+    /// strides. `offset` identifies the logical element at index zero.
+    pub fn from_strided(
+        values: Vec<D>,
+        shape: &[usize],
+        offset: usize,
+        strides: &[isize],
+    ) -> Result<Self, SourceError> {
+        if shape.len() != strides.len() {
+            return Err(value_error("grid shape and stride ranks differ"));
+        }
+        let grid = Self {
+            storage: Rc::new(RefCell::new(GridStorage {
+                values: values.into_iter().map(Rc::new).collect(),
+            })),
+            offset,
+            shape: shape.to_vec(),
+            strides: strides.to_vec(),
         };
         grid.validate_layout()?;
         Ok(grid)
@@ -250,7 +275,7 @@ impl<D> DeviceGrid<D> {
         &self.shape
     }
 
-    pub fn strides(&self) -> &[usize] {
+    pub fn strides(&self) -> &[isize] {
         &self.strides
     }
 
@@ -268,72 +293,104 @@ impl<D> DeviceGrid<D> {
 
     fn validate_layout(&self) -> Result<(), SourceError> {
         let storage_len = self.storage.borrow().values.len();
-        let max_offset = self.shape.iter().zip(&self.strides).try_fold(
-            self.offset,
-            |offset, (&dim, &stride)| {
-                if dim == 0 {
-                    Some(offset)
-                } else {
-                    offset.checked_add((dim - 1).checked_mul(stride)?)
-                }
-            },
-        );
-        if max_offset.is_none_or(|offset| offset >= storage_len && !self.is_empty()) {
+        let (min_offset, max_offset) = self
+            .shape
+            .iter()
+            .zip(&self.strides)
+            .try_fold(
+                (self.offset as i128, self.offset as i128),
+                |(min_offset, max_offset), (&dim, &stride)| {
+                    let delta = (dim.saturating_sub(1) as i128).checked_mul(stride as i128)?;
+                    Some((
+                        min_offset.min(min_offset + delta),
+                        max_offset.max(max_offset + delta),
+                    ))
+                },
+            )
+            .ok_or_else(|| value_error("grid stride overflow"))?;
+        if (self.is_empty() && self.offset > storage_len)
+            || (!self.is_empty()
+                && (min_offset < 0 || max_offset < min_offset || max_offset >= storage_len as i128))
+        {
             return Err(value_error("grid view exceeds its backing storage"));
         }
         Ok(())
     }
 
-    fn view<'a>(&self, values: &'a [D]) -> Result<ArrayView<'a, D, IxDyn>, SourceError> {
-        let values = values
-            .get(self.offset..)
-            .ok_or_else(|| value_error("grid offset exceeds backing storage"))?;
-        ArrayView::from_shape(IxDyn(&self.shape).strides(IxDyn(&self.strides)), values)
-            .map_err(|error| value_error(error.to_string()))
+    fn view<'a>(&self, values: &'a [Rc<D>]) -> Result<ArrayView<'a, Rc<D>, IxDyn>, SourceError> {
+        self.validate_layout()?;
+        let (base_offset, encoded_strides) = self.positive_layout()?;
+        let shape = IxDyn(&self.shape).strides(IxDyn(&encoded_strides));
+        // Safety: validate_layout proves every logical element lies inside
+        // `values`; reversed axes are represented by ndarray slices below.
+        let mut view =
+            unsafe { ArrayView::from_shape_ptr(shape, values.as_ptr().add(base_offset)) };
+        for (axis, (&dim, &stride)) in self.shape.iter().zip(&self.strides).enumerate() {
+            if stride < 0 && dim > 0 {
+                view = view.slice_axis_move(Axis(axis), Slice::new(0, None, -1));
+            }
+        }
+        Ok(view)
     }
 
-    fn logical_offset(&self, index: &[usize]) -> Result<usize, SourceError> {
-        if index.len() != self.shape.len()
-            || index
-                .iter()
-                .zip(&self.shape)
-                .any(|(&item, &dim)| item >= dim)
-        {
-            return Err(value_error(format!("index {index:?} is out of bounds")));
+    fn view_mut<'a>(
+        &self,
+        values: &'a mut [Rc<D>],
+    ) -> Result<ndarray::ArrayViewMut<'a, Rc<D>, IxDyn>, SourceError> {
+        let (base_offset, encoded_strides) = self.positive_layout()?;
+        let shape = IxDyn(&self.shape).strides(IxDyn(&encoded_strides));
+        // Safety: the same bounds proof as `view`; the mutable borrow is
+        // exclusive for the duration of the ndarray view.
+        let mut view = unsafe {
+            ndarray::ArrayViewMut::from_shape_ptr(shape, values.as_mut_ptr().add(base_offset))
+        };
+        for (axis, (&dim, &stride)) in self.shape.iter().zip(&self.strides).enumerate() {
+            if stride < 0 && dim > 0 {
+                view = view.slice_axis_move(Axis(axis), Slice::new(0, None, -1));
+            }
         }
-        index
-            .iter()
-            .zip(&self.strides)
-            .try_fold(self.offset, |offset, (&item, &stride)| {
-                offset
-                    .checked_add(
-                        item.checked_mul(stride)
-                            .ok_or_else(|| value_error("index overflow"))?,
-                    )
-                    .ok_or_else(|| value_error("index overflow"))
-            })
+        Ok(view)
+    }
+
+    fn positive_layout(&self) -> Result<(usize, Vec<usize>), SourceError> {
+        let mut base_offset = self.offset as i128;
+        let mut strides = Vec::with_capacity(self.strides.len());
+        for (&dim, &stride) in self.shape.iter().zip(&self.strides) {
+            if stride < 0 {
+                base_offset -= (dim.saturating_sub(1) as i128) * -(stride as i128);
+            }
+            strides.push(stride.unsigned_abs());
+        }
+        usize::try_from(base_offset)
+            .map(|offset| (offset, strides))
+            .map_err(|_| value_error("grid stride overflow"))
     }
 
     pub fn get(&self, index: &[usize]) -> Result<D, SourceError>
     where
         D: Clone,
     {
-        let offset = self.logical_offset(index)?;
-        self.storage
-            .borrow()
-            .values
-            .get(offset)
-            .cloned()
-            .ok_or_else(|| value_error("index exceeds backing storage"))
+        let slot = {
+            let storage = self.storage.borrow();
+            self.view(&storage.values)?
+                .get(IxDyn(index))
+                .cloned()
+                .ok_or_else(|| value_error(format!("index {index:?} is out of bounds")))?
+        };
+        Ok(slot.as_ref().clone())
     }
 
     pub fn set(&self, index: &[usize], value: D) -> Result<(), SourceError> {
-        let offset = self.logical_offset(index)?;
-        let mut storage = self.storage.borrow_mut();
-        *storage
-            .values
-            .get_mut(offset)
-            .ok_or_else(|| value_error("index exceeds backing storage"))? = value;
+        self.validate_layout()?;
+        let old = {
+            let mut storage = self.storage.borrow_mut();
+            let mut view = self.view_mut(&mut storage.values)?;
+            let slot = view
+                .get_mut(IxDyn(index))
+                .ok_or_else(|| value_error(format!("index {index:?} is out of bounds")))?;
+            std::mem::replace(slot, Rc::new(value))
+        };
+        drop(old);
         Ok(())
     }
 
@@ -341,8 +398,17 @@ impl<D> DeviceGrid<D> {
     where
         D: Clone,
     {
-        let storage = self.storage.borrow();
-        Ok(self.view(&storage.values)?.iter().cloned().collect())
+        let slots = {
+            let storage = self.storage.borrow();
+            self.view(&storage.values)?
+                .iter()
+                .cloned()
+                .collect::<Vec<_>>()
+        };
+        Ok(slots
+            .into_iter()
+            .map(|slot| slot.as_ref().clone())
+            .collect())
     }
 
     pub fn reshape<S: MeshShapeInput + ?Sized>(&self, shape: &S) -> Result<Self, SourceError>
@@ -352,15 +418,9 @@ impl<D> DeviceGrid<D> {
         let requested = shape_usizes(&shape.shape_values()?, self.len())?;
         let storage = self.storage.borrow();
         let view = self.view(&storage.values)?;
-        let values = view.iter().cloned().collect::<Vec<_>>();
+        let slots = view.iter().cloned().collect::<Vec<_>>();
         if let Ok(reshaped) = view.into_shape_with_order(IxDyn(&requested)) {
-            let strides = reshaped
-                .strides()
-                .iter()
-                .map(|&stride| {
-                    usize::try_from(stride).map_err(|_| value_error("negative grid stride"))
-                })
-                .collect::<Result<Vec<_>, _>>()?;
+            let strides = reshaped.strides().to_vec();
             return Ok(Self {
                 storage: Rc::clone(&self.storage),
                 offset: self.offset,
@@ -369,6 +429,10 @@ impl<D> DeviceGrid<D> {
             });
         }
         drop(storage);
+        let values = slots
+            .into_iter()
+            .map(|slot| slot.as_ref().clone())
+            .collect();
         Self::from_vec(values, &requested)
     }
 
@@ -385,11 +449,7 @@ impl<D> DeviceGrid<D> {
         let storage = self.storage.borrow();
         let transposed = self.view(&storage.values)?.permuted_axes(axes.to_vec());
         let shape = transposed.shape().to_vec();
-        let strides = transposed
-            .strides()
-            .iter()
-            .map(|&stride| usize::try_from(stride).map_err(|_| value_error("negative grid stride")))
-            .collect::<Result<Vec<_>, _>>()?;
+        let strides = transposed.strides().to_vec();
         drop(storage);
         let result = Self {
             storage: Rc::clone(&self.storage),
@@ -414,8 +474,12 @@ impl<D> DeviceGrid<D> {
         let storage = self.storage.borrow();
         let selected = self.view(&storage.values)?.select(Axis(axis), indices);
         let shape = selected.shape().to_vec();
-        let values = selected.iter().cloned().collect();
+        let slots = selected.iter().cloned().collect::<Vec<_>>();
         drop(storage);
+        let values = slots
+            .into_iter()
+            .map(|slot| slot.as_ref().clone())
+            .collect();
         Self::from_vec(values, &shape)
     }
 
@@ -445,7 +509,10 @@ where
 
     let shape_len = mesh_shape.shape_len()?;
     if shape_len == 0 {
-        return Err(value_error("tuple index out of range"));
+        return Err(SourceError::new(
+            SourceErrorClass::IndexError,
+            "tuple index out of range",
+        ));
     }
     let last = mesh_shape.shape_at(shape_len - 1)?;
     let device_mesh = devices.as_device_grid()?.reshape(mesh_shape)?;

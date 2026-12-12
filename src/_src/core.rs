@@ -666,6 +666,7 @@ pub fn gensym() -> GensymConstructor {
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SourceErrorClass {
     TypeError,
+    IndexError,
     ValueError,
     KeyError,
     NotImplementedError,

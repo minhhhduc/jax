@@ -61,6 +61,6 @@ fn invalid_shapes_fail_after_conversion_on_eight_device_branch() {
 fn empty_shape_is_rejected_before_non_eight_conversion() {
     let error =
         _tpu_v2_v3_create_device_mesh(&[] as &[usize], &(0..3).collect::<Vec<_>>()).unwrap_err();
-    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(error.class, SourceErrorClass::IndexError);
     assert_eq!(error.message, "tuple index out of range");
 }

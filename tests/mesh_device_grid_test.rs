@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -56,6 +56,94 @@ fn arbitrary_precision_shape_is_checked_before_host_narrowing() {
     let error = grid.reshape(&shape).unwrap_err();
     assert_eq!(error.class, SourceErrorClass::ValueError);
     assert!(error.message.contains("too large"));
+}
+
+#[derive(Debug)]
+struct CloneProbe {
+    clones: Rc<Cell<usize>>,
+}
+
+impl Clone for CloneProbe {
+    fn clone(&self) -> Self {
+        self.clones.set(self.clones.get() + 1);
+        Self {
+            clones: Rc::clone(&self.clones),
+        }
+    }
+}
+
+#[test]
+fn successful_view_reshape_does_not_clone_device_objects() {
+    let clones = Rc::new(Cell::new(0));
+    let grid = DeviceGrid::from_vec(
+        (0..6)
+            .map(|_| CloneProbe {
+                clones: Rc::clone(&clones),
+            })
+            .collect(),
+        &[2, 3],
+    )
+    .unwrap();
+    let view = grid.reshape(&[3, 2]).unwrap();
+    assert_eq!(view.shape(), &[3, 2]);
+    assert_eq!(clones.get(), 0);
+}
+
+type ReentryCallback = Rc<RefCell<Option<Rc<dyn Fn()>>>>;
+
+struct ReentrantClone {
+    callback: ReentryCallback,
+}
+
+impl Clone for ReentrantClone {
+    fn clone(&self) -> Self {
+        let callback = self.callback.borrow().clone();
+        if let Some(callback) = callback {
+            callback();
+        }
+        Self {
+            callback: Rc::clone(&self.callback),
+        }
+    }
+}
+
+#[test]
+fn cloning_a_device_can_reenter_grid_after_storage_borrow_is_released() {
+    let callback = Rc::new(RefCell::new(None));
+    let grid = DeviceGrid::from_vec(
+        vec![ReentrantClone {
+            callback: Rc::clone(&callback),
+        }],
+        &[1],
+    )
+    .unwrap();
+    let reentrant_grid = grid.clone();
+    let callback_for_reentry = Rc::clone(&callback);
+    *callback.borrow_mut() = Some(Rc::new(move || {
+        assert_eq!(reentrant_grid.shape(), &[1]);
+        let _ = reentrant_grid.set(
+            &[0],
+            ReentrantClone {
+                callback: Rc::clone(&callback_for_reentry),
+            },
+        );
+    }));
+    let values = grid.to_vec().unwrap();
+    assert_eq!(values.len(), 1);
+}
+
+#[test]
+fn signed_strided_views_delegate_indexing_and_preserve_aliases() {
+    let grid = DeviceGrid::from_strided((0..6).collect::<Vec<_>>(), &[2, 3], 5, &[-3, -1]).unwrap();
+    assert_eq!(grid.to_vec().unwrap().len(), 6);
+    assert_eq!(grid.get(&[0, 0]).unwrap(), 5);
+    assert_eq!(grid.get(&[1, 2]).unwrap(), 0);
+    let transposed = grid.transpose(&[1, 0]).unwrap();
+    transposed.set(&[2, 1], 42).unwrap();
+    assert_eq!(grid.get(&[1, 2]).unwrap(), 42);
+    let copied = grid.reshape(&[3, 2]).unwrap();
+    copied.set(&[0, 0], 99).unwrap();
+    assert_eq!(grid.get(&[0, 0]).unwrap(), 5);
 }
 
 #[test]
