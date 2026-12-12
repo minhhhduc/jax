@@ -1,7 +1,12 @@
 use proc_macro::TokenStream;
 use proc_macro_crate::{FoundCrate, crate_name};
 use quote::{format_ident, quote};
-use syn::{ImplItemFn, Item, ReceiverKind, ReturnType, Safety, Type, parse_macro_input};
+use syn::parse::{Parse, ParseStream, Parser};
+use syn::punctuated::Punctuated;
+use syn::{
+    Expr, ExprLit, Fields, Ident, ImplItemFn, Item, ItemStruct, Lit, Meta, ReceiverKind,
+    ReturnType, Safety, Token, Type, parse_macro_input,
+};
 
 fn jax_crate_path() -> proc_macro2::TokenStream {
     match crate_name("rust-jax") {
@@ -12,6 +17,430 @@ fn jax_crate_path() -> proc_macro2::TokenStream {
         }
         Err(_) => quote!(::jax),
     }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum InitMode {
+    Generated,
+    Preserve,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum EqMode {
+    Derive,
+    Preserve,
+    None,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HashMode {
+    Preserve,
+    None,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ReprMode {
+    SourceBool,
+    RustDebug,
+    Preserve,
+    None,
+}
+
+struct DataclassOptions {
+    frozen: bool,
+    _slots: bool,
+    init: InitMode,
+    eq: EqMode,
+    hash: HashMode,
+    repr: ReprMode,
+}
+
+impl Default for DataclassOptions {
+    fn default() -> Self {
+        Self {
+            frozen: false,
+            _slots: false,
+            init: InitMode::Generated,
+            eq: EqMode::Derive,
+            hash: HashMode::None,
+            repr: ReprMode::None,
+        }
+    }
+}
+
+impl Parse for DataclassOptions {
+    fn parse(input: ParseStream<'_>) -> syn::Result<Self> {
+        let mut options = Self::default();
+        let mut seen = Vec::<String>::new();
+        while !input.is_empty() {
+            let name: Ident = input.parse()?;
+            let option_name = name.to_string();
+            if seen.iter().any(|previous| previous == &option_name) {
+                return Err(syn::Error::new_spanned(name, "duplicate dataclass option"));
+            }
+            seen.push(option_name.clone());
+            if input.peek(Token![=]) {
+                input.parse::<Token![=]>()?;
+                let value: Ident = input.parse()?;
+                match option_name.as_str() {
+                    "init" => {
+                        options.init = match value.to_string().as_str() {
+                            "generated" => InitMode::Generated,
+                            "preserve" => InitMode::Preserve,
+                            _ => {
+                                return Err(syn::Error::new_spanned(
+                                    value,
+                                    "dataclass init must be `generated` or `preserve`",
+                                ));
+                            }
+                        };
+                    }
+                    "eq" => {
+                        options.eq = match value.to_string().as_str() {
+                            "derive" => EqMode::Derive,
+                            "preserve" => EqMode::Preserve,
+                            "none" => EqMode::None,
+                            _ => {
+                                return Err(syn::Error::new_spanned(
+                                    value,
+                                    "dataclass eq must be `derive`, `preserve`, or `none`",
+                                ));
+                            }
+                        };
+                    }
+                    "hash" => match value.to_string().as_str() {
+                        "preserve" => options.hash = HashMode::Preserve,
+                        "none" => options.hash = HashMode::None,
+                        "derive" => {
+                            return Err(syn::Error::new_spanned(
+                                value,
+                                "dataclass hash derive requires a source-proven hash adapter; use `hash = preserve` or `none` in this slice",
+                            ));
+                        }
+                        _ => {
+                            return Err(syn::Error::new_spanned(
+                                value,
+                                "dataclass hash must be `preserve` or `none`",
+                            ));
+                        }
+                    },
+                    "repr" => {
+                        options.repr = match value.to_string().as_str() {
+                            "source_bool" => ReprMode::SourceBool,
+                            "rust_debug" => ReprMode::RustDebug,
+                            "preserve" => ReprMode::Preserve,
+                            "none" => ReprMode::None,
+                            _ => {
+                                return Err(syn::Error::new_spanned(
+                                    value,
+                                    "dataclass repr must be `source_bool`, `rust_debug`, `preserve`, or `none`",
+                                ));
+                            }
+                        };
+                    }
+                    "order" => {
+                        if value != "preserve" {
+                            return Err(syn::Error::new_spanned(
+                                value,
+                                "dataclass order generation is not in this bounded slice; use `order = preserve`",
+                            ));
+                        }
+                    }
+                    _ => {
+                        return Err(syn::Error::new_spanned(name, "unknown dataclass option"));
+                    }
+                }
+            } else {
+                match option_name.as_str() {
+                    "frozen" => options.frozen = true,
+                    "slots" => options._slots = true,
+                    _ => {
+                        return Err(syn::Error::new_spanned(name, "unknown dataclass option"));
+                    }
+                }
+            }
+            if input.peek(Token![,]) {
+                input.parse::<Token![,]>()?;
+            }
+        }
+        Ok(options)
+    }
+}
+
+enum FieldDefault {
+    Bool(bool),
+    Factory(syn::Path),
+}
+
+struct FieldInfo {
+    ident: Ident,
+    ty: Type,
+    default: Option<FieldDefault>,
+}
+
+fn parse_field_attributes(field: &mut syn::Field) -> syn::Result<Option<FieldDefault>> {
+    let mut retained = Vec::new();
+    let mut default = None;
+    for attribute in field.attrs.drain(..) {
+        if !attribute.path().is_ident("dataclass") {
+            retained.push(attribute);
+            continue;
+        }
+        let Meta::List(list) = &attribute.meta else {
+            return Err(syn::Error::new_spanned(
+                attribute,
+                "dataclass field options require a list",
+            ));
+        };
+        let options =
+            Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone())?;
+        for option in options {
+            let Meta::NameValue(name_value) = option else {
+                return Err(syn::Error::new_spanned(
+                    list,
+                    "dataclass field options must be `default = false` or `default_factory = path`",
+                ));
+            };
+            if name_value.path.is_ident("default") {
+                let Expr::Lit(ExprLit {
+                    lit: Lit::Bool(ref value),
+                    ..
+                }) = name_value.value
+                else {
+                    return Err(syn::Error::new_spanned(
+                        name_value,
+                        "this bounded dataclass slice accepts only boolean immutable defaults",
+                    ));
+                };
+                if default.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        name_value,
+                        "dataclass field has more than one default",
+                    ));
+                }
+                default = Some(FieldDefault::Bool(value.value));
+            } else if name_value.path.is_ident("default_factory") {
+                let Expr::Path(ref path) = name_value.value else {
+                    return Err(syn::Error::new_spanned(
+                        name_value,
+                        "default_factory must be a function path",
+                    ));
+                };
+                if default.is_some() {
+                    return Err(syn::Error::new_spanned(
+                        name_value,
+                        "dataclass field has more than one default",
+                    ));
+                }
+                default = Some(FieldDefault::Factory(path.path.clone()));
+            } else {
+                return Err(syn::Error::new_spanned(
+                    name_value,
+                    "unknown dataclass field option",
+                ));
+            }
+        }
+    }
+    field.attrs = retained;
+    Ok(default)
+}
+
+#[proc_macro_attribute]
+pub fn dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
+    let options = parse_macro_input!(attr as DataclassOptions);
+    let mut item = parse_macro_input!(item as ItemStruct);
+    let Fields::Named(fields) = &mut item.fields else {
+        return syn::Error::new_spanned(
+            &item,
+            "dataclass requires a named-field struct in this bounded slice",
+        )
+        .into_compile_error()
+        .into();
+    };
+
+    if options.frozen
+        && fields
+            .named
+            .iter()
+            .any(|field| !matches!(field.vis, syn::Visibility::Inherited))
+    {
+        return syn::Error::new_spanned(
+            &item,
+            "dataclass frozen fields must be private; public mutable fields are not source-faithful",
+        )
+        .into_compile_error()
+        .into();
+    }
+
+    let mut infos = Vec::new();
+    for field in fields.named.iter_mut() {
+        let Some(ident) = field.ident.clone() else {
+            return syn::Error::new_spanned(field, "dataclass fields need names")
+                .into_compile_error()
+                .into();
+        };
+        let default = match parse_field_attributes(field) {
+            Ok(default) => default,
+            Err(error) => return error.into_compile_error().into(),
+        };
+        infos.push(FieldInfo {
+            ident,
+            ty: field.ty.clone(),
+            default,
+        });
+    }
+
+    let mut saw_default = false;
+    for field in &infos {
+        if field.default.is_some() {
+            saw_default = true;
+        } else if saw_default {
+            return syn::Error::new_spanned(
+                &field.ident,
+                "dataclass required fields cannot follow defaulted fields",
+            )
+            .into_compile_error()
+            .into();
+        }
+    }
+
+    if options.hash == HashMode::Preserve && options.eq == EqMode::None {
+        return syn::Error::new_spanned(
+            &item,
+            "dataclass hash preservation requires an equality contract",
+        )
+        .into_compile_error()
+        .into();
+    }
+    if options.repr == ReprMode::SourceBool
+        && infos
+            .iter()
+            .any(|field| !matches!(field.ty, Type::Path(ref path) if path.path.is_ident("bool")))
+    {
+        return syn::Error::new_spanned(&item, "dataclass source_bool repr requires bool fields")
+            .into_compile_error()
+            .into();
+    }
+
+    let ident = item.ident.clone();
+    let (impl_generics, type_generics, where_clause) = item.generics.split_for_impl();
+    let generated = if options.init == InitMode::Generated {
+        let required = infos
+            .iter()
+            .filter(|field| field.default.is_none())
+            .map(|field| {
+                let name = &field.ident;
+                let ty = &field.ty;
+                quote!(#name: #ty)
+            });
+        let assignments = infos.iter().map(|field| {
+            let name = &field.ident;
+            match &field.default {
+                None => quote!(#name),
+                Some(FieldDefault::Bool(value)) => quote!(#name: #value),
+                Some(FieldDefault::Factory(path)) => quote!(#name: #path()),
+            }
+        });
+        let all_args = infos.iter().map(|field| {
+            let name = &field.ident;
+            let ty = &field.ty;
+            quote!(#name: #ty)
+        });
+        let all_assignments = infos.iter().map(|field| {
+            let name = &field.ident;
+            quote!(#name)
+        });
+        let default_impl = if infos.iter().all(|field| field.default.is_some()) {
+            quote! {
+                impl #impl_generics ::core::default::Default for #ident #type_generics #where_clause {
+                    fn default() -> Self { Self::new() }
+                }
+            }
+        } else {
+            quote!()
+        };
+        quote! {
+            impl #impl_generics #ident #type_generics #where_clause {
+                pub fn new(#(#required),*) -> Self {
+                    Self { #(#assignments),* }
+                }
+                pub fn with_all(#(#all_args),*) -> Self {
+                    Self { #(#all_assignments),* }
+                }
+            }
+            #default_impl
+        }
+    } else {
+        quote!()
+    };
+
+    let equality = if options.eq == EqMode::Derive {
+        let fields = infos.iter().map(|field| {
+            let name = &field.ident;
+            quote!(self.#name == other.#name)
+        });
+        quote! {
+            impl #impl_generics ::core::cmp::PartialEq for #ident #type_generics #where_clause {
+                fn eq(&self, other: &Self) -> bool { true #(&& #fields)* }
+            }
+            impl #impl_generics ::core::cmp::Eq for #ident #type_generics #where_clause {}
+        }
+    } else {
+        quote!()
+    };
+
+    let repr = match options.repr {
+        ReprMode::SourceBool => {
+            let fields = infos.iter().map(|field| {
+                let name = &field.ident;
+                let label = name.to_string();
+                quote! {
+                    result.push_str(#label);
+                    result.push('=');
+                    result.push_str(if self.#name { "True" } else { "False" });
+                    result.push_str(", ");
+                }
+            });
+            quote! {
+                impl #impl_generics #ident #type_generics #where_clause {
+                    pub fn source_repr(&self) -> String {
+                        let mut result = concat!(stringify!(#ident), "(").to_owned();
+                        #(#fields)*
+                        if result.ends_with(", ") { result.truncate(result.len() - 2); }
+                        result.push(')');
+                        result
+                    }
+                }
+                impl #impl_generics ::core::fmt::Debug for #ident #type_generics #where_clause {
+                    fn fmt(&self, formatter: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                        formatter.write_str(&self.source_repr())
+                    }
+                }
+            }
+        }
+        ReprMode::RustDebug => {
+            let fields = infos.iter().map(|field| {
+                let name = &field.ident;
+                quote!(.field(stringify!(#name), &self.#name))
+            });
+            quote! {
+                impl #impl_generics ::core::fmt::Debug for #ident #type_generics #where_clause {
+                    fn fmt(&self, formatter: &mut ::core::fmt::Formatter<'_>) -> ::core::fmt::Result {
+                        formatter.debug_struct(stringify!(#ident)) #(#fields)* .finish()
+                    }
+                }
+            }
+        }
+        ReprMode::Preserve | ReprMode::None => quote!(),
+    };
+
+    quote! {
+        #item
+        #generated
+        #equality
+        #repr
+    }
+    .into()
 }
 
 /// Registers a Rust type as one source-level custom decorator family.

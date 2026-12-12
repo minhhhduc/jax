@@ -30,6 +30,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 use num_bigint::BigInt;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
+pub use jax_macros::dataclass;
+
 const CPYTHON_UNICODE_VERSION: (u64, u64, u64) = (15, 0, 0);
 const _: () = assert!(
     unicode_general_category::UNICODE_VERSION.0 == CPYTHON_UNICODE_VERSION.0,
@@ -212,9 +214,11 @@ pub fn is_accelerated_attribute<T>(
 }
 
 /// State for one named deprecation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[dataclass(slots, init = generated, eq = derive, repr = source_bool)]
 pub struct DeprecationState {
     /// Whether this deprecation has been accelerated from warning to error.
+    #[dataclass(default = false)]
     pub accelerated: bool,
 }
 

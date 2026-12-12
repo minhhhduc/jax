@@ -4,6 +4,7 @@ pub mod compilation_cache_interface;
 pub mod config;
 pub mod core;
 pub mod custom_api_util;
+pub mod deprecations;
 pub mod dtypes;
 pub mod lib;
 pub mod linear_util;
