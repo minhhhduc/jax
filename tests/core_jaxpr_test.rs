@@ -259,6 +259,10 @@ fn enabled_constructor_checks_return_classified_source_errors() {
         Some(jax::_src::core::SourceErrorClass::AssertionError)
     );
     assert!(arg_mismatch.source().is_some());
+    assert_eq!(
+        arg_mismatch.to_string(),
+        "(1, DebugInfo(traced_for='test', func_src_info='test at file.py:1', arg_names=(), result_paths=('result0',)))"
+    );
 
     let result_mismatch = Jaxpr::new_normal(
         &runtime,
@@ -275,6 +279,10 @@ fn enabled_constructor_checks_return_classified_source_errors() {
     assert_eq!(
         result_mismatch.source_class(),
         Some(jax::_src::core::SourceErrorClass::AssertionError)
+    );
+    assert_eq!(
+        result_mismatch.to_string(),
+        "(1, DebugInfo(traced_for='test', func_src_info='test at file.py:1', arg_names=('input',), result_paths=()))"
     );
 }
 
@@ -312,6 +320,116 @@ fn recognized_field_with_wrong_variant_is_not_reported_unknown() {
         Some(jax::_src::core::SourceErrorClass::TypeError)
     );
     assert!(!error.to_string().contains("Unknown keyword arguments"));
+}
+
+#[test]
+fn legacy_unknowns_precede_malformed_known_values() {
+    let runtime = Runtime::default();
+    let base = base_jaxpr(&runtime, true);
+    for known in ["jaxpr", "consts"] {
+        let error = base
+            .replace_named(
+                &runtime,
+                vec![
+                    ("jaxpr".to_owned(), JaxprField::Jaxpr(None)),
+                    (known.to_owned(), JaxprField::IsHigh(true)),
+                    ("unknown".to_owned(), JaxprField::IsHigh(true)),
+                ],
+            )
+            .unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            "Unknown keyword arguments: {'unknown': True}"
+        );
+    }
+}
+
+#[test]
+fn legacy_replacement_keeps_receiver_constants_when_jaxpr_changes() {
+    let runtime = Runtime::default();
+    let receiver = base_jaxpr(&runtime, true);
+    let replacement = receiver
+        .with_consts(vec![Arc::new(22_i32) as CoreIrValue, Arc::new(33_i32)])
+        .unwrap();
+
+    for explicit_none in [false, true] {
+        let mut fields = vec![(
+            "jaxpr".to_owned(),
+            JaxprField::Jaxpr(Some(replacement.clone())),
+        )];
+        if explicit_none {
+            fields.push(("consts".to_owned(), JaxprField::Consts(None)));
+        }
+        let result = receiver.replace_named(&runtime, fields).unwrap();
+        assert_eq!(result.num_consts(), 1);
+        let value = result.consts().read().unwrap()[0]
+            .downcast_ref::<i32>()
+            .copied();
+        assert_eq!(value, Some(11));
+    }
+}
+
+#[test]
+fn ordered_dynamic_entries_use_mapping_last_value_first_position_semantics() {
+    let runtime = Runtime::default();
+    let base = base_jaxpr(&runtime, false);
+    let error = base
+        .replace_named(
+            &runtime,
+            vec![
+                ("first".to_owned(), JaxprField::IsHigh(false)),
+                ("second".to_owned(), JaxprField::IsHigh(true)),
+                ("first".to_owned(), JaxprField::IsHigh(true)),
+            ],
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Unknown keyword arguments: {'first': True, 'second': True}"
+    );
+}
+
+#[test]
+fn opaque_unknown_value_uses_fallible_source_repr_provider() {
+    let runtime = Runtime::default();
+    let base = base_jaxpr(&runtime, false);
+    let error = base
+        .replace_named(
+            &runtime,
+            vec![(
+                "opaque".to_owned(),
+                JaxprField::with_source_repr(|| {
+                    Err(SourceError::with_cause(
+                        jax::_src::core::SourceErrorClass::ProviderError,
+                        "repr provider failed",
+                        std::io::Error::other("opaque source"),
+                    ))
+                }),
+            )],
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.source_class(),
+        Some(jax::_src::core::SourceErrorClass::ProviderError)
+    );
+    assert!(std::error::Error::source(&error).is_some());
+    assert_eq!(error.to_string(), "repr provider failed");
+}
+
+#[test]
+fn unknown_key_repr_uses_shared_python_quote_rules() {
+    let runtime = Runtime::default();
+    let base = base_jaxpr(&runtime, false);
+    let error = base
+        .replace_named(
+            &runtime,
+            vec![("odd'key\n".to_owned(), JaxprField::IsHigh(true))],
+        )
+        .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Unknown keyword arguments: {\"odd'key\\n\": True}"
+    );
 }
 
 #[test]

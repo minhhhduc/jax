@@ -12,6 +12,7 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 
 use super::core::SourceError;
 use super::deprecations;
+use super::deprecations::python_repr;
 
 /// Identity-bearing marker used while a result tree is not available yet.
 #[derive(Clone, Debug)]
@@ -160,6 +161,31 @@ impl DebugInfo {
         &self.result_paths
     }
 
+    /// Render the NamedTuple representation used by source assertion
+    /// diagnostics rather than Rust's struct-style `Debug` form.
+    pub fn try_source_repr(&self) -> Result<String, SourceError> {
+        Ok(format!(
+            "DebugInfo(traced_for={}, func_src_info={}, arg_names={}, result_paths={})",
+            python_repr(self.traced_for.as_ref()),
+            python_repr(self.func_src_info.as_ref()),
+            self.arg_names
+                .as_deref()
+                .map_or_else(|| "None".to_owned(), source_tuple_repr),
+            self.result_paths_source_repr()?,
+        ))
+    }
+
+    fn result_paths_source_repr(&self) -> Result<String, SourceError> {
+        match &self.result_paths {
+            ResultPaths::Unknown => Ok("None".to_owned()),
+            ResultPaths::Known(values) => Ok(source_tuple_repr(values)),
+            ResultPaths::Initial(_) | ResultPaths::Callable(_) => Err(SourceError::new(
+                super::core::SourceErrorClass::ProviderError,
+                "DebugInfo result_paths requires a source representation provider",
+            )),
+        }
+    }
+
     /// Explicit replacement, analogous to `NamedTuple._replace`.
     pub fn replace(&self, replacement: DebugInfoReplacement) -> Self {
         Self {
@@ -271,9 +297,10 @@ impl DebugInfo {
         {
             Ok(())
         } else {
+            let repr = self.try_source_repr()?;
             Err(SourceError::new(
                 super::core::SourceErrorClass::AssertionError,
-                format!("({}, {:?})", expected_count, self),
+                format!("({}, {repr})", expected_count),
             ))
         }
     }
@@ -312,9 +339,10 @@ impl DebugInfo {
             ResultPaths::Unknown => Ok(()),
             ResultPaths::Known(paths) if paths.len() == expected_count => Ok(()),
             ResultPaths::Known(_) | ResultPaths::Initial(_) | ResultPaths::Callable(_) => {
+                let repr = self.try_source_repr()?;
                 Err(SourceError::new(
                     super::core::SourceErrorClass::AssertionError,
-                    format!("({}, {:?})", expected_count, self),
+                    format!("({}, {repr})", expected_count),
                 ))
             }
         }
@@ -344,6 +372,21 @@ impl DebugInfo {
             result_paths: Some(ResultPaths::Unknown),
             ..DebugInfoReplacement::default()
         })
+    }
+}
+
+fn source_tuple_repr(values: &[String]) -> String {
+    match values {
+        [] => "()".to_owned(),
+        [value] => format!("({},)", python_repr(value)),
+        values => format!(
+            "({})",
+            values
+                .iter()
+                .map(|value| python_repr(value))
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
     }
 }
 

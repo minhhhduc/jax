@@ -1022,30 +1022,43 @@ pub enum JaxprField {
     IsHigh(bool),
     Consts(Option<Vec<CoreIrValue>>),
     Jaxpr(Option<Jaxpr>),
+    SourceRepr(Arc<dyn Fn() -> Result<String, SourceError> + Send + Sync>),
 }
 
 impl JaxprField {
-    /// The source-facing representation used when this typed value is
-    /// carried by an unknown keyword.  This is the representation boundary
-    /// for dynamic callers; typed replacement fields are never inspected by
-    /// the constructor as values of another field.
-    pub fn source_repr(&self) -> String {
+    /// Build an opaque dynamic value with an explicit, fallible source
+    /// representation provider. Provider errors retain their class and cause.
+    pub fn with_source_repr<F>(provider: F) -> Self
+    where
+        F: Fn() -> Result<String, SourceError> + Send + Sync + 'static,
+    {
+        Self::SourceRepr(Arc::new(provider))
+    }
+
+    /// The fallible source-facing representation used when this typed value
+    /// is carried by an unknown keyword. Opaque values require a provider;
+    /// this boundary never guesses from Rust's type/debug representation.
+    pub fn try_source_repr(&self) -> Result<String, SourceError> {
         match self {
             Self::Constvars(None)
             | Self::Invars(None)
             | Self::Outvars(None)
             | Self::Eqns(None)
             | Self::Consts(None)
-            | Self::Jaxpr(None) => "None".to_owned(),
+            | Self::Jaxpr(None) => Ok("None".to_owned()),
             Self::Constvars(Some(_))
             | Self::Invars(Some(_))
             | Self::Outvars(Some(_))
             | Self::Eqns(Some(_))
-            | Self::Consts(Some(_)) => "[...]".to_owned(),
-            Self::Effects(value) => format!("{value:?}"),
-            Self::DebugInfo(value) => format!("{value:?}"),
-            Self::IsHigh(value) => if *value { "True" } else { "False" }.to_owned(),
-            Self::Jaxpr(Some(_)) => "<Jaxpr>".to_owned(),
+            | Self::Consts(Some(_))
+            | Self::Effects(_)
+            | Self::DebugInfo(_)
+            | Self::Jaxpr(Some(_)) => Err(SourceError::new(
+                SourceErrorClass::ProviderError,
+                "JaxprField value requires a source representation provider",
+            )),
+            Self::IsHigh(value) => Ok(if *value { "True" } else { "False" }.to_owned()),
+            Self::SourceRepr(provider) => provider(),
         }
     }
 }
@@ -1416,10 +1429,35 @@ impl Jaxpr {
     where
         I: IntoIterator<Item = (String, JaxprField)>,
     {
-        let fields: Vec<(String, JaxprField)> = fields.into_iter().collect();
+        // Python's kwargs is a mapping: normalize repeated entries with
+        // dict's last-value/first-position behavior before either branch
+        // observes them.
+        let mut normalized_fields = Vec::new();
+        for (name, field) in fields {
+            if let Some((_, existing)) = normalized_fields
+                .iter_mut()
+                .find(|(existing_name, _)| *existing_name == name)
+            {
+                *existing = field;
+            } else {
+                normalized_fields.push((name, field));
+            }
+        }
+        let fields = normalized_fields;
         let legacy = fields.iter().any(|(name, _)| name == "jaxpr");
-        let mut unknown = Vec::new();
         if legacy {
+            let mut unknown = Vec::new();
+            for (name, value) in &fields {
+                if name != "jaxpr" && name != "consts" {
+                    unknown.push((
+                        name.clone(),
+                        value.try_source_repr().map_err(JaxprError::Source)?,
+                    ));
+                }
+            }
+            if !unknown.is_empty() {
+                return Err(unknown_jaxpr_fields(unknown));
+            }
             let base = match fields.iter().find(|(name, _)| name == "jaxpr") {
                 Some((_, JaxprField::Jaxpr(Some(value)))) => value,
                 Some((_, JaxprField::Jaxpr(None))) => self,
@@ -1433,7 +1471,7 @@ impl Jaxpr {
             };
             let consts = match fields.iter().find(|(name, _)| name == "consts") {
                 Some((_, JaxprField::Consts(Some(value)))) => value.clone(),
-                Some((_, JaxprField::Consts(None))) | None => base
+                Some((_, JaxprField::Consts(None))) | None => self
                     .consts()
                     .read()
                     .expect("Jaxpr consts lock poisoned")
@@ -1445,18 +1483,11 @@ impl Jaxpr {
                     )));
                 }
             };
-            for (name, value) in &fields {
-                if name != "jaxpr" && name != "consts" {
-                    unknown.push((name.clone(), value.source_repr()));
-                }
-            }
-            if !unknown.is_empty() {
-                return Err(unknown_jaxpr_fields(unknown));
-            }
             return Self::from_legacy(base, consts);
         }
 
         let mut replacement = JaxprReplacement::default();
+        let mut unknown = Vec::new();
         let mut malformed = None;
         for (name, field) in fields {
             match (name.as_str(), field) {
@@ -1486,7 +1517,7 @@ impl Jaxpr {
                     });
                     let _ = field;
                 }
-                (name, field) => unknown.push((name.to_owned(), field.source_repr())),
+                (name, field) => unknown.push((name.to_owned(), field)),
             }
         }
         let result = self.replace(runtime, replacement)?;
@@ -1496,7 +1527,16 @@ impl Jaxpr {
         if unknown.is_empty() {
             Ok(result)
         } else {
-            Err(unknown_jaxpr_fields(unknown))
+            let rendered = unknown
+                .into_iter()
+                .map(|(name, field)| {
+                    field
+                        .try_source_repr()
+                        .map(|value| (name, value))
+                        .map_err(JaxprError::Source)
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            Err(unknown_jaxpr_fields(rendered))
         }
     }
 }
@@ -1504,28 +1544,12 @@ impl Jaxpr {
 fn unknown_jaxpr_fields(fields: Vec<(String, String)>) -> JaxprError {
     let kwargs = fields
         .iter()
-        .map(|(name, value)| format!("{}: {value}", python_string_repr(name)))
+        .map(|(name, value)| format!("{}: {value}", python_repr(name)))
         .collect::<Vec<_>>()
         .join(", ");
     JaxprError::ValueError {
         message: format!("Unknown keyword arguments: {{{kwargs}}}"),
     }
-}
-
-fn python_string_repr(value: &str) -> String {
-    let mut result = String::from("'");
-    for character in value.chars() {
-        match character {
-            '\\' => result.push_str("\\\\"),
-            '\'' => result.push_str("\\'"),
-            '\n' => result.push_str("\\n"),
-            '\r' => result.push_str("\\r"),
-            '\t' => result.push_str("\\t"),
-            character => result.push(character),
-        }
-    }
-    result.push('\'');
-    result
 }
 
 fn shift_jaxpr_arg_names(debug_info: &DebugInfo, delta: isize) -> DebugInfo {
