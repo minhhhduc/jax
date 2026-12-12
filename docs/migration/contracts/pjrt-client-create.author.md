@@ -16,11 +16,12 @@ implementation on the pinned PJRT C ABI.
   Temporary API views remain non-owning weak views for compatibility; loader
   close refuses active client leases, and loader drop cannot unmap a DSO held
   by a forgotten client.
-- `PjrtKeyValueError::new` is fallible and rejects code `0`. The pinned C++
+- `PjrtKeyValueError::new` is fallible and accepts only the pinned non-OK
+  callback codes `1..=16`. It rejects code `0` and all out-of-range values,
+  preserving their original code/message diagnostics. The pinned C++
   `StatusToPjRtError` returns a null success pointer for an OK status, so a
-  Rust provider cannot represent `Err` with the success code; nonzero codes
-  and their original message bytes remain unchanged. This validation is
-  separate from the unresolved native callback-factory null/abort policy.
+  Rust provider cannot represent `Err` with the success code. This validation
+  is separate from the unresolved native callback-factory null/abort policy.
 
 ## Implemented surface
 

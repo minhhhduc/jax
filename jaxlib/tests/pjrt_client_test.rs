@@ -177,9 +177,17 @@ fn provider_error_rejects_success_code_without_normalization() {
     ));
     assert_eq!(error.code(), 0);
     assert_eq!(error.message(), b"not an error");
-    let error = PjrtKeyValueError::new(7, b"provider".to_vec()).unwrap();
-    assert_eq!(error.code(), 7);
-    assert_eq!(error.message(), b"provider");
+    for code in 1..=16 {
+        let error = PjrtKeyValueError::new(code, b"provider".to_vec()).unwrap();
+        assert_eq!(error.code(), code);
+        assert_eq!(error.message(), b"provider");
+    }
+    for code in [i32::MIN, -1, 17, i32::MAX] {
+        let error = PjrtKeyValueError::new(code, b"raw diagnostic".to_vec()).unwrap_err();
+        assert_eq!(error.code(), code);
+        assert_eq!(error.message(), b"raw diagnostic");
+        assert_eq!(error.invalid_code(), Some(code));
+    }
 }
 
 fn options() -> Vec<PjrtNamedValueInput> {
