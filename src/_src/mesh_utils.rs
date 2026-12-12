@@ -17,6 +17,13 @@ use super::core::{SourceError, SourceErrorClass};
 pub const _TRAY_RING_ORDER: &[usize; 8] = &[0, 1, 2, 3, 6, 7, 4, 5];
 #[allow(non_upper_case_globals)]
 pub const _TRAY_2x2_RING_ORDER: &[usize; 4] = &[0, 1, 3, 2];
+#[allow(non_upper_case_globals)]
+pub const _TRAY_4x4_RING_ORDER: &[usize; 16] =
+    &[0, 1, 2, 3, 7, 6, 5, 9, 10, 11, 15, 14, 13, 12, 8, 4];
+pub const _V5E_TRAY_RING_ORDER: &[usize; 8] = &[0, 1, 2, 3, 7, 6, 5, 4];
+pub const _V5E_TRAY_IOTA_ORDER: &[usize; 8] = &[0, 4, 2, 6, 1, 5, 3, 7];
+#[allow(non_upper_case_globals)]
+pub const _V5P_2x2x2_ORDER: &[usize; 8] = &[0, 1, 3, 2, 6, 7, 5, 4];
 
 struct GridStorage<D> {
     values: Vec<Rc<D>>,
@@ -187,8 +194,103 @@ impl<T: DeviceInput<D> + ?Sized, D: Clone> DeviceInput<D> for &T {
     }
 }
 
+/// Fallible coordinate sequence used by the coordinate-sorting TPU handlers.
+///
+/// The coordinate iterator is acquired independently for each source pass:
+/// the v5e and v5p handlers first scan it for the lexicographic maximum and
+/// then acquire it again for stable sorting.
+pub type DeviceCoordsIter<'a> =
+    Box<dyn Iterator<Item = Result<Option<Vec<BigInt>>, SourceError>> + 'a>;
+
+/// Narrow metadata/conversion seam for handlers that inspect device coordinates.
+pub trait DeviceMetadataInput<D: Clone> {
+    fn coordinates(&self) -> Result<DeviceCoordsIter<'_>, SourceError>;
+    fn device_len(&self) -> Result<usize, SourceError>;
+    fn as_device_grid_in_order(&self, order: &[usize]) -> Result<DeviceGrid<D>, SourceError>;
+}
+
 fn value_error(message: impl Into<String>) -> SourceError {
     SourceError::new(SourceErrorClass::ValueError, message)
+}
+
+fn empty_max_error() -> SourceError {
+    value_error("max() arg is an empty sequence")
+}
+
+fn unpack_coordinate_bounds(coords: Vec<BigInt>) -> Result<(BigInt, BigInt, BigInt), SourceError> {
+    match coords.len() {
+        3 => {
+            let mut coords = coords.into_iter();
+            Ok((
+                coords.next().expect("checked coordinate length"),
+                coords.next().expect("checked coordinate length"),
+                coords.next().expect("checked coordinate length"),
+            ))
+        }
+        length if length < 3 => Err(value_error(format!(
+            "not enough values to unpack (expected 3, got {length})"
+        ))),
+        _ => Err(value_error("too many values to unpack (expected 3)")),
+    }
+}
+
+struct CoordinateBounds {
+    x: BigInt,
+    y: BigInt,
+    z: BigInt,
+}
+
+fn sorted_metadata_indices<I, D>(devices: &I) -> Result<(Vec<usize>, CoordinateBounds), SourceError>
+where
+    I: DeviceMetadataInput<D> + ?Sized,
+    D: Clone,
+{
+    let mut maximum: Option<Vec<BigInt>> = None;
+    for coordinate in devices.coordinates()? {
+        let coordinate = coordinate?.unwrap_or_else(|| vec![BigInt::from(0_u8); 3]);
+        if maximum
+            .as_ref()
+            .is_none_or(|current| coordinate.as_slice() > current.as_slice())
+        {
+            maximum = Some(coordinate);
+        }
+    }
+    let maximum = maximum.ok_or_else(empty_max_error)?;
+    let bounds = unpack_coordinate_bounds(maximum)?;
+
+    let mut keyed_indices = Vec::new();
+    for (index, coordinate) in devices.coordinates()?.enumerate() {
+        let coordinate = coordinate?.unwrap_or_else(|| vec![BigInt::from(0_u8); 3]);
+        let key = coordinate.into_iter().rev().collect::<Vec<_>>();
+        keyed_indices.push((key, index));
+    }
+    // sort_by is stable. Caching each reversed key before sorting is important:
+    // a provider is called once per item in the source second pass, rather
+    // than once per comparison.
+    keyed_indices.sort_by(|left, right| left.0.cmp(&right.0));
+    Ok((
+        keyed_indices.into_iter().map(|(_, index)| index).collect(),
+        CoordinateBounds {
+            x: bounds.0,
+            y: bounds.1,
+            z: bounds.2,
+        },
+    ))
+}
+
+fn max_mesh_shape<S: MeshShapeInput + ?Sized>(mesh_shape: &S) -> Result<BigInt, SourceError> {
+    let length = mesh_shape.shape_len()?;
+    if length == 0 {
+        return Err(empty_max_error());
+    }
+    let mut maximum = mesh_shape.shape_at(0)?;
+    for index in 1..length {
+        let value = mesh_shape.shape_at(index)?;
+        if value > maximum {
+            maximum = value;
+        }
+    }
+    Ok(maximum)
 }
 
 fn shape_usizes(values: &[BigInt], len: usize) -> Result<Vec<usize>, SourceError> {
@@ -576,6 +678,82 @@ where
     let device_mesh = devices.as_device_grid()?;
     let device_mesh = device_mesh.gather(&_TRAY_2x2_RING_ORDER[..])?;
     Ok(Some(device_mesh.reshape(mesh_shape)?))
+}
+
+/// Coordinate-sorted host mesh handler for TPU v5e, v5 lite, and v6 lite.
+pub fn _v5e_create_device_mesh<S, I, D>(
+    mesh_shape: &S,
+    devices: &I,
+) -> Result<Option<DeviceGrid<D>>, SourceError>
+where
+    S: MeshShapeInput + ?Sized,
+    I: DeviceMetadataInput<D> + ?Sized,
+    D: Clone,
+{
+    let (order, bounds) = sorted_metadata_indices(devices)?;
+    let bound_x = bounds.x + 1_u8;
+    let bound_y = bounds.y + 1_u8;
+    let bound_z = bounds.z + 1_u8;
+
+    if bound_x == BigInt::from(2_u8)
+        && bound_y == BigInt::from(2_u8)
+        && bound_z == BigInt::from(1_u8)
+        && devices.device_len()? == 4
+    {
+        let device_mesh = devices.as_device_grid_in_order(&order)?;
+        let device_mesh = device_mesh.gather(&_TRAY_2x2_RING_ORDER[..])?;
+        return Ok(Some(device_mesh.reshape(mesh_shape)?));
+    }
+
+    if devices.device_len()? == 8 {
+        let gather_order = if bound_x == BigInt::from(2_u8)
+            && bound_y == BigInt::from(2_u8)
+            && bound_z == BigInt::from(2_u8)
+        {
+            &_V5E_TRAY_IOTA_ORDER[..]
+        } else {
+            &_V5E_TRAY_RING_ORDER[..]
+        };
+        let device_mesh = devices.as_device_grid_in_order(&order)?;
+        let device_mesh = device_mesh.gather(gather_order)?;
+        return Ok(Some(device_mesh.reshape(mesh_shape)?));
+    }
+
+    if bound_x == BigInt::from(4_u8)
+        && bound_y == BigInt::from(4_u8)
+        && bound_z == BigInt::from(1_u8)
+        && devices.device_len()? == 16
+        && max_mesh_shape(mesh_shape)? == BigInt::from(devices.device_len()?)
+    {
+        let device_mesh = devices.as_device_grid_in_order(&order)?;
+        let device_mesh = device_mesh.gather(&_TRAY_4x4_RING_ORDER[..])?;
+        return Ok(Some(device_mesh.reshape(mesh_shape)?));
+    }
+
+    Ok(None)
+}
+
+/// Coordinate-sorted host mesh handler for TPU v5p and v5.
+pub fn _v5p_create_device_mesh<S, I, D>(
+    mesh_shape: &S,
+    devices: &I,
+) -> Result<Option<DeviceGrid<D>>, SourceError>
+where
+    S: MeshShapeInput + ?Sized,
+    I: DeviceMetadataInput<D> + ?Sized,
+    D: Clone,
+{
+    let (order, bounds) = sorted_metadata_indices(devices)?;
+    if bounds.x + 1_u8 == BigInt::from(2_u8)
+        && bounds.y + 1_u8 == BigInt::from(2_u8)
+        && bounds.z + 1_u8 == BigInt::from(2_u8)
+        && devices.device_len()? == 8
+    {
+        let device_mesh = devices.as_device_grid_in_order(&order)?;
+        let device_mesh = device_mesh.gather(&_V5P_2x2x2_ORDER[..])?;
+        return Ok(Some(device_mesh.reshape(mesh_shape)?));
+    }
+    Ok(None)
 }
 
 pub fn _get_prime_factors(mut x: BigInt) -> Result<Vec<BigInt>, SourceError> {
