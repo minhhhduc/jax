@@ -82,9 +82,28 @@ fn source_name_and_location_parsing_preserve_spacing_and_bigints() {
     assert_eq!(debug.func_filename().as_deref(), Some("file:name"));
     assert_eq!(debug.func_lineno(), Some(BigInt::from(12_u8)));
     assert_eq!(
-        debug.replace_func_name("new").func_src_info.as_ref(),
+        debug.replace_func_name("new").func_src_info().as_ref(),
         "new at file:name:12"
     );
+}
+
+#[test]
+fn source_regex_newline_and_cleaning_edges_match_python() {
+    let embedded_newline = DebugInfo::new("jit", "f at file\nname:12", None, ResultPaths::Unknown);
+    assert_eq!(embedded_newline.func_filename(), None);
+    assert_eq!(embedded_newline.func_lineno(), None);
+
+    let terminal_newline = DebugInfo::new("jit", "f at file:12\n", None, ResultPaths::Unknown);
+    assert_eq!(terminal_newline.func_filename().as_deref(), Some("file"));
+    assert_eq!(terminal_newline.func_lineno(), Some(BigInt::from(12_u8)));
+
+    let multiple_terminal_newlines =
+        DebugInfo::new("jit", "f at file:12\n\n", None, ResultPaths::Unknown);
+    assert_eq!(multiple_terminal_newlines.func_filename(), None);
+    assert_eq!(multiple_terminal_newlines.func_lineno(), None);
+
+    assert_eq!(clean_keystr_arg_names("a<flat index >b"), "a<flat index >b");
+    assert_eq!(clean_keystr_arg_names("a<flat index ١>b"), "a١b");
 }
 
 #[test]
@@ -152,9 +171,9 @@ fn replacement_shares_unchanged_named_tuple_fields() {
         func_src_info: Some("g".to_owned()),
         ..DebugInfoReplacement::default()
     });
-    assert!(Arc::ptr_eq(&debug.traced_for, &replaced.traced_for));
+    assert!(Arc::ptr_eq(debug.traced_for(), replaced.traced_for()));
     assert!(Arc::ptr_eq(
-        debug.arg_names.as_ref().unwrap(),
-        replaced.arg_names.as_ref().unwrap()
+        debug.arg_names().unwrap(),
+        replaced.arg_names().unwrap()
     ));
 }
