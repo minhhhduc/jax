@@ -8,13 +8,14 @@ there is no whole-project completion claim.
 ## Current state
 
 Latest verified canonical state (superseding the historical counts below):
-**119 deactive / 285,415 active nodes**, and **100 deactive / 355,047 active
+**121 deactive / 285,413 active nodes**, and **101 deactive / 355,046 active
 edges**, revision
-`89761568db5abe691d9e91dc3dfa9a86a609f15bb0adcb83e3cc581561c6376c`.
-Root added exactly 13 independently reviewed axis/name nodes, retained all
-prior 106, verified every persisted node/edge state and unchanged reference
-checksum, and kept all five crossing edges and the util file parent active.
-Receipt: `.degraph/util-axis-deactivation-20261212.json`.
+`09a55fbdb315011d3bcf85db1fa7bdbd4c965b6673e089c1e3c71eee62ce43f1`.
+The latest transaction adds only the two reviewed `stable_unique` nodes,
+retaining all prior 119. Root verified every persisted node/edge state, the
+unchanged reference checksum, the active file crossing, and scoped source
+freshness. `OrderedSet`, the util parent, callers, and branch-only work remain
+active. Receipt: `.degraph/stable-unique-deactivation-20261212.json`.
 
 The frozen CI snapshot passed **285 tests across 31 targets**, formatting,
 and strict Clippy for libraries/tests/binaries. The guarded index refresh
@@ -65,8 +66,9 @@ workspace Clippy. Commit `94f1982` and both remote checkpoint branches were
 verified on private `minhhhduc/jax`; reference/analysis/build/worktree data is
 excluded from Git.
 
-Current assignments are `core_ir_identity`, `pjrt_plugin_attributes`, and
-`linear_debug_info`, each in its own linked worktree and branch; see
+Current assignments are the core IR fix (`core_ir_identity`), native
+attributes review (`review_pjrt_attributes`), and independent debug metadata re-review
+(`review_linear_debug_info`), each using its assigned linked worktree; see
 `dispatch.md` and `git-worktrees.md`. The primary checkout uses
 `work/jax-0.12.1-port` for reviewed integration. No branch implementation is
 counted as integrated or complete before review and root checks. Nested build-cache
@@ -79,12 +81,12 @@ Unix runtime verification, and native locale decoding remain active.
 | State | Owner | Actual work |
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. |
-| In progress | `core_ir_identity` | Isolated core IR identity worktree and branch. |
-| In progress | `pjrt_plugin_attributes` | Isolated native attributes worktree and branch. |
-| In progress | `linear_debug_info` | Isolated `linear_util` metadata worktree and branch. |
+| In progress | `core_ir_identity` | Fix eight independently confirmed source-fidelity findings on `work/core-ir`. |
+| In progress | `review_pjrt_attributes` | Independent review of `9626f5a` on `work/pjrt-native`. |
+| In progress | `review_linear_debug_info` | Independent re-review of fix `b8ac772` on `work/debug-info`. |
 | Bounded review complete | Axis and loader reviewers | Axis ordering/index diagnostics and loader closed-state/ownership fixes accepted; no full-module or backend completion. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; remaining provider/Unix limits stay active. |
-| Bounded graph verified | Root leader | 119 completion IDs verified; full-scope remaining work stays active. |
+| Bounded graph verified | Root leader | 121 completion IDs verified; full-scope remaining work stays active. |
 
 ## Earlier checkpoints
 
