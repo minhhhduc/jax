@@ -18,19 +18,21 @@ Current production work:
   still need investigation and a user question before choosing their handling.
 - Root explicitly dispatched each current worker into its assigned worktree.
   Earlier completed assignments are historical, not assumed still running.
-- `fix_core_jaxpr` works in `.worktrees/core-ir` on `work/core-ir`, fixing
-  the four independent findings on constructor commit `96c42ea`.
-- `fix_pjrt_client` now translates the independent `merge_linear_aux` slice
-  in `.worktrees/linear-aux` on `work/linear-aux`. Its native client fix
-  `10ae143` has passed technical re-review; the missing callback-error-factory
-  policy explicitly awaits the user's answer and is not accepted for integration.
-- `source_name_stack` now fixes canonical Store marker identity in
-  `.worktrees/debug-info` on `work/debug-info`. The accepted NameStack
-  implementation and both fixes are integrated in the primary checkout.
+- `source_name_stack` translates `core.last_used` and the necessary equation
+  identity support in `.worktrees/core-utils` on `work/core-utils`.
+- `review_effects_projection` independently reviews `6d8e4fa` in
+  `.worktrees/effects-order` on `work/effects-order`.
+- `pjrt_device_owner_contract` validates the device ABI and native client
+  keepalive requirements in `contracts/pjrt-client-devices.md`. The earlier
+  researcher handle was missing; this is a fresh, explicitly assigned audit.
+- Native client fix `10ae143` passed technical re-review, but the missing
+  callback-error-factory policy still awaits the user's answer and is not
+  accepted for integration.
 - Earlier accepted core identity/provider, native attributes, and DebugInfo
   fixes are integrated. Store/EqualStore and its accepted context fix are
-  also integrated; the newer constructor and client slices remain
-  unintegrated until their independent review gates pass.
+  also integrated. Auxiliary merge, constructor corrections, marker identity,
+  and Frame summaries have passed independent reviews and root integration
+  checks. The native client slice remains unintegrated behind its policy gate.
 - PJRT initialization and the final ordered-set second-probe regression now
   have independent bounded acceptance. The central IR contract is complete
   as a source research handoff; its implementation nodes remain active.
@@ -62,9 +64,9 @@ and all branch-only work remain active. Receipt:
 | Status | Agent/owner | Scope and where to observe |
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. Observe the [master plan](../superpowers/plans/2026-12-10-full-jax-port.md), [queue](work-queue.md), and [canonical decorator/macro map](decorator-macro-map.md). |
-| In progress | `fix_core_jaxpr` | `work/core-ir`: fix constructor defaults, classified validation errors, kwargs diagnostics, and malformed recognized fields. |
-| In progress | `fix_pjrt_client` | `work/linear-aux`: translate merge_linear_aux while native client policy awaits the user. |
-| In progress | `source_name_stack` | `work/debug-info`: fix canonical empty-marker identity in Store and EqualStore. |
+| In progress | `source_name_stack` | `work/core-utils`: last-use mapping and exact equation identity. |
+| In progress | `review_effects_projection` | `work/effects-order`: independent source-order comparison review. |
+| In progress | `pjrt_device_owner_contract` | Primary contract: pinned device ABI and client keepalive audit. |
 | Bounded review complete | Axis and loader reviewers | Accepted axis/index diagnostics and loader round 3; broader core/native capabilities stay active. |
 | Bounded review complete | `review_pjrt_error` | Accepted native error transport and 25 focused jaxlib tests/doc checks; no real backend claim. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; cross-target/native locale limits remain active. |
@@ -82,12 +84,13 @@ and resolved requested symbol identities. Receipt:
 `.gitnexus/rust-jax/leader-stores-integrated-gates-verified-20261212.json`.
 Branch-only client, constructor, and NameStack work is intentionally absent.
 
-The root sentinel-identity finding in `reviews/linear-util-marker.review.md`
-requires the assigned Store fix and independent review before any Store
-deactivation. `work/linear-aux`, based on `485ed6f`, is now assigned for the
-source-defined `merge_linear_aux` slice. Constructor residual fix `7ccd9b6`
-is under independent re-review; the client policy remains pending. These
-assignments and passing bounded checks do not establish whole-project completion.
+The auxiliary merge, final constructor fixes, Store sentinel fix, and Frame
+summaries are now integrated. Checkpoint `bd20619` passed **412 tests across
+45 result summaries**, workspace formatting, and strict workspace Clippy.
+Receipt: `.gitnexus/rust-jax/leader-workspace-constructors-marker-frame-summary-20261212.json`.
+The primary Rust index is stale after these source changes; a new guarded
+refresh is required before completion-state updates. The client policy remains
+pending. These bounded checks do not establish whole-project completion.
 
 The current pre-review snapshot passed 329 tests across 38 result summaries,
 workspace formatting, and strict workspace Clippy for libraries/tests/binaries.

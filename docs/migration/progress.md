@@ -67,9 +67,9 @@ workspace Clippy. Commit `94f1982` and both remote checkpoint branches were
 verified on private `minhhhduc/jax`; reference/analysis/build/worktree data is
 excluded from Git.
 
-Current assignments are the Jaxpr constructor fix (`fix_core_jaxpr`),
-`merge_linear_aux` translation (`fix_pjrt_client`), and Store marker fix
-(`source_name_stack`), each using its assigned linked worktree; see
+Current assignments are the last-use helper (`source_name_stack`), independent
+effects projection review (`review_effects_projection`), and PJRT device
+ownership contract validation (`pjrt_device_owner_contract`); see
 `dispatch.md` and `git-worktrees.md`. The primary checkout uses
 `work/jax-0.12.1-port` for reviewed integration. No branch implementation is
 counted as integrated or complete before review and root checks. Nested build-cache
@@ -82,14 +82,24 @@ Unix runtime verification, and native locale decoding remain active.
 | State | Owner | Actual work |
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. |
-| In progress | `fix_core_jaxpr` | Fix four independent constructor review findings on `work/core-ir`; constructors remain unintegrated. |
-| In progress | `fix_pjrt_client` | Translate merge_linear_aux on `work/linear-aux`; the native client policy awaits the user's answer. |
-| In progress | `source_name_stack` | Fix Store canonical-marker identity on `work/debug-info`. |
+| In progress | `source_name_stack` | Translate core.last_used with source equation identity and ordered mapping on `work/core-utils`. |
+| In progress | `review_effects_projection` | Independently review eager comparison projection on `work/effects-order`. |
+| In progress | `pjrt_device_owner_contract` | Validate pinned device ABI and source client keepalive ownership in the next-worker contract. |
 | Bounded review complete | Axis and loader reviewers | Axis ordering/index diagnostics and loader closed-state/ownership fixes accepted; no full-module or backend completion. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; remaining provider/Unix limits stay active. |
 | Bounded graph verified | Root leader | 135 completion IDs verified; full-scope remaining work stays active. |
 
 ## Earlier checkpoints
+
+The accepted auxiliary merge, Jaxpr constructor corrections, Store marker fix,
+and Frame slice are integrated through `bd20619`. The combined checkpoint
+passed **412 tests across 45 result summaries**, workspace formatting, and
+strict workspace Clippy; 97 source paths are hashed in
+`.gitnexus/rust-jax/leader-workspace-constructors-marker-frame-summary-20261212.json`.
+The new integrated source requires another guarded Rust index refresh before
+current structural/completion claims. The earlier Store sentinel finding is
+resolved by `8c2d74b` and its independent review `d293ad6`; its graph candidates
+are still active pending the next completion audit.
 
 The independently accepted NameStack slice is integrated through `e39bc4e`.
 Its checkpoint passed **384 tests across 43 result summaries**, workspace
