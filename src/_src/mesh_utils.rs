@@ -176,7 +176,10 @@ impl<D: Clone> DeviceInput<D> for Vec<D> {
 
 impl<D: Clone> DeviceInput<D> for DeviceGrid<D> {
     fn device_len(&self) -> Result<usize, SourceError> {
-        Ok(self.len())
+        self.shape
+            .first()
+            .copied()
+            .ok_or_else(|| SourceError::new(SourceErrorClass::TypeError, "len() of unsized object"))
     }
 
     fn as_device_grid(&self) -> Result<DeviceGrid<D>, SourceError> {
@@ -316,22 +319,53 @@ fn max_mesh_shape<S: MeshShapeInput + ?Sized>(mesh_shape: &S) -> Result<BigInt, 
     Ok(maximum)
 }
 
+fn shape_tuple(values: &[BigInt]) -> String {
+    match values {
+        [] => "()".to_owned(),
+        [value] => format!("({value},)"),
+        _ => format!(
+            "({})",
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn reshape_size_mismatch(values: &[BigInt], len: usize) -> SourceError {
+    value_error(format!(
+        "cannot reshape array of size {len} into shape {}",
+        shape_tuple(values)
+    ))
+}
+
 fn shape_usizes(values: &[BigInt], len: usize) -> Result<Vec<usize>, SourceError> {
     let mut product = BigInt::from(1_u8);
-    for value in values {
+    let mut unknown = None;
+    for (index, value) in values.iter().enumerate() {
         if value.sign() == num_bigint::Sign::Minus {
-            return Err(value_error(format!(
-                "negative dimensions are not allowed: {value}"
-            )));
+            if unknown.replace(index).is_some() {
+                return Err(value_error("can only specify one unknown dimension"));
+            }
+        } else {
+            product *= value;
         }
-        product *= value;
     }
-    if product != BigInt::from(len) {
-        return Err(value_error(format!(
-            "cannot reshape array of size {len} into shape {values:?}"
-        )));
+
+    let original = BigInt::from(len);
+    let mut normalized = values.to_vec();
+    if let Some(index) = unknown {
+        if product == BigInt::from(0_u8) || (&original % &product) != BigInt::from(0_u8) {
+            return Err(reshape_size_mismatch(values, len));
+        }
+        normalized[index] = &original / &product;
+    } else if product != original {
+        return Err(reshape_size_mismatch(values, len));
     }
-    values
+
+    normalized
         .iter()
         .map(|value| {
             usize::try_from(value).map_err(|_| {
@@ -631,8 +665,14 @@ impl<D> DeviceGrid<D> {
         if axis >= self.shape.len() {
             return Err(value_error("gather axis is out of bounds"));
         }
-        if indices.iter().any(|&index| index >= self.shape[axis]) {
-            return Err(value_error("gather index is out of bounds"));
+        if let Some(&index) = indices.iter().find(|&&index| index >= self.shape[axis]) {
+            return Err(SourceError::new(
+                SourceErrorClass::IndexError,
+                format!(
+                    "index {index} is out of bounds for axis {axis} with size {}",
+                    self.shape[axis]
+                ),
+            ));
         }
         let storage = self.storage.borrow();
         let selected = self.view(&storage.values)?.select(Axis(axis), indices);
