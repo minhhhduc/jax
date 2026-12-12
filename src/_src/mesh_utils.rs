@@ -320,17 +320,25 @@ fn max_mesh_shape<S: MeshShapeInput + ?Sized>(mesh_shape: &S) -> Result<BigInt, 
 }
 
 fn shape_tuple(values: &[BigInt]) -> String {
-    match values {
-        [] => "()".to_owned(),
-        [value] => format!("({value},)"),
-        _ => format!(
-            "({})",
-            values
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
+    let Some(first) = values
+        .iter()
+        .position(|value| value.sign() != num_bigint::Sign::Minus)
+    else {
+        return "()".to_owned();
+    };
+    let mut rendered = values[first].to_string();
+    for value in &values[first + 1..] {
+        if value.sign() == num_bigint::Sign::Minus {
+            rendered.push_str(",newaxis");
+        } else {
+            rendered.push(',');
+            rendered.push_str(&value.to_string());
+        }
+    }
+    if first == 0 && values.len() == 1 {
+        format!("({rendered},)")
+    } else {
+        format!("({rendered})")
     }
 }
 
@@ -342,20 +350,46 @@ fn reshape_size_mismatch(values: &[BigInt], len: usize) -> SourceError {
 }
 
 fn shape_usizes(values: &[BigInt], len: usize) -> Result<Vec<usize>, SourceError> {
+    const MAX_DIMS: usize = 64;
+    if values.len() > MAX_DIMS {
+        return Err(value_error(format!(
+            "maximum supported dimension for an ndarray is currently {MAX_DIMS}, found {}",
+            values.len()
+        )));
+    }
+
+    // NumPy's PyArray_IntpConverter converts every dimension to signed
+    // `npy_intp` before `_fix_unknown_dimension` examines negatives or
+    // computes the product.  Keep the arbitrary-precision input until that
+    // exact boundary, then retain the converted values for diagnostics.
+    let converted = values
+        .iter()
+        .map(|value| {
+            isize::try_from(value)
+                .map(BigInt::from)
+                .map_err(|_| value_error("Maximum allowed dimension exceeded"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
     let mut product = BigInt::from(1_u8);
     let mut unknown = None;
-    for (index, value) in values.iter().enumerate() {
+    let max_intp = BigInt::from(isize::MAX);
+    for (index, value) in converted.iter().enumerate() {
         if value.sign() == num_bigint::Sign::Minus {
             if unknown.replace(index).is_some() {
                 return Err(value_error("can only specify one unknown dimension"));
             }
         } else {
-            product *= value;
+            let next = &product * value;
+            if next > max_intp {
+                return Err(reshape_size_mismatch(&converted, len));
+            }
+            product = next;
         }
     }
 
     let original = BigInt::from(len);
-    let mut normalized = values.to_vec();
+    let mut normalized = converted;
     if let Some(index) = unknown {
         if product == BigInt::from(0_u8) || (&original % &product) != BigInt::from(0_u8) {
             return Err(reshape_size_mismatch(values, len));

@@ -66,7 +66,65 @@ fn reshape_accepts_one_unknown_dimension_and_preserves_source_errors() {
     assert_eq!(error.class, SourceErrorClass::ValueError);
     assert_eq!(
         error.message,
-        "cannot reshape array of size 0 into shape (0, -1)"
+        "cannot reshape array of size 0 into shape (0,newaxis)"
+    );
+}
+
+#[test]
+fn reshape_uses_numpy_dimension_conversion_and_compact_diagnostics() {
+    let grid = DeviceGrid::from_vec((0..8).collect::<Vec<_>>(), &[8]).unwrap();
+
+    let leading_unknown = grid
+        .reshape(&vec![BigInt::from(-1_i8), BigInt::from(0_i8)])
+        .unwrap_err();
+    assert_eq!(
+        leading_unknown.message,
+        "cannot reshape array of size 8 into shape (0)"
+    );
+
+    let later_unknown = grid
+        .reshape(&vec![BigInt::from(0_i8), BigInt::from(-1_i8)])
+        .unwrap_err();
+    assert_eq!(
+        later_unknown.message,
+        "cannot reshape array of size 8 into shape (0,newaxis)"
+    );
+
+    let positive = grid
+        .reshape(&[BigInt::from(3_i8), BigInt::from(3_i8)])
+        .unwrap_err();
+    assert_eq!(
+        positive.message,
+        "cannot reshape array of size 8 into shape (3,3)"
+    );
+
+    let huge_positive = grid
+        .reshape(&[BigInt::from(isize::MAX) + BigInt::from(1_u8)])
+        .unwrap_err();
+    assert_eq!(huge_positive.message, "Maximum allowed dimension exceeded");
+
+    let huge_negative = grid
+        .reshape(&[BigInt::from(isize::MIN) - BigInt::from(1_u8)])
+        .unwrap_err();
+    assert_eq!(huge_negative.message, "Maximum allowed dimension exceeded");
+
+    let overflow_before_zero = DeviceGrid::<usize>::from_vec(Vec::new(), &[0])
+        .unwrap()
+        .reshape(&[
+            BigInt::from(isize::MAX),
+            BigInt::from(2_u8),
+            BigInt::from(0_u8),
+        ])
+        .unwrap_err();
+    assert_eq!(
+        overflow_before_zero.message,
+        "cannot reshape array of size 0 into shape (9223372036854775807,2,0)"
+    );
+
+    let too_many_axes = grid.reshape(&vec![BigInt::from(1_u8); 65]).unwrap_err();
+    assert_eq!(
+        too_many_axes.message,
+        "maximum supported dimension for an ndarray is currently 64, found 65"
     );
 }
 
@@ -101,7 +159,7 @@ fn arbitrary_precision_shape_is_checked_before_host_narrowing() {
     let shape = vec![BigInt::from(1_u8) << 300_usize, BigInt::from(0_u8)];
     let error = grid.reshape(&shape).unwrap_err();
     assert_eq!(error.class, SourceErrorClass::ValueError);
-    assert!(error.message.contains("too large"));
+    assert_eq!(error.message, "Maximum allowed dimension exceeded");
 }
 
 #[derive(Debug)]
