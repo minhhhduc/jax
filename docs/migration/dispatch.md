@@ -6,17 +6,20 @@ or whole-project completion.
 
 ## Current assignments
 
-Active dispatch after the saved checkpoint:
+Active dispatch after restoring the exact Primitive candidate:
 
-- `primitive_state` implements constructor/identity/shared metadata and the
-  source-defined `get_bind_params`/`is_high` helpers in
-  `.worktrees/core-primitive-state`. Bind/tracing/callback initialization is
-  outside that milestone and remains active.
-- `helper_completion_audit` checks exact owned subtrees and crossing edges for
-  the already integrated last-use, cleanup, auxiliary-merge, and frame helpers.
-  It cannot mutate graph states.
-- `jaxpr_traversal_contract` establishes tuple/list discrimination, live
-  mapping traversal, and generator behavior before traversal implementation.
+- `primitive_state_exact_review` independently checks committed `0f6f57b` in
+  `.worktrees/core-primitive-state`. A later uncommitted simplification broke
+  constructor identity; restoration matched the original committed blobs and
+  passed 44 focused tests, Clippy, and formatting. The author is interrupted.
+  Bind/tracing/callback initialization remains active.
+- `helper_graph_gate_prepare` verifies the seven-root completion audit against
+  decorator support, exact descendants, union-boundary edges, source hashes,
+  and the isolated Rust index. It prepares evidence only; root owns mutations.
+- `jaxpr_traversal_impl` implements lazy `jaxprs_in_params` and `subjaxprs` in
+  `.worktrees/core-traversal`, using the coordinator decisions in
+  `contracts/core-jaxpr-traversal.md`. It preserves live values and equation
+  lists, tuple discrimination, provider failures, and function/macro forms.
 
 All three use GPT-5.6 Luna with high reasoning. The primary Rust source is
 unchanged from the latest indexed checkpoint; branch-only code is excluded.
