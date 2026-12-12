@@ -110,12 +110,18 @@ impl ResultPaths {
 }
 
 /// Immutable metadata about a traced function and its flattened arguments/results.
+///
+/// ```compile_fail
+/// use jax::_src::linear_util::{DebugInfo, ResultPaths};
+/// let mut info = DebugInfo::new("jit", "f", None, ResultPaths::Unknown);
+/// info.traced_for = "grad".into();
+/// ```
 #[derive(Clone, Debug)]
 pub struct DebugInfo {
-    pub traced_for: Arc<str>,
-    pub func_src_info: Arc<str>,
-    pub arg_names: Option<Arc<[String]>>,
-    pub result_paths: ResultPaths,
+    traced_for: Arc<str>,
+    func_src_info: Arc<str>,
+    arg_names: Option<Arc<[String]>>,
+    result_paths: ResultPaths,
 }
 
 impl DebugInfo {
@@ -132,6 +138,26 @@ impl DebugInfo {
             arg_names: arg_names.map(Into::into),
             result_paths,
         }
+    }
+
+    /// Read-only access to the source `traced_for` field.
+    pub fn traced_for(&self) -> &Arc<str> {
+        &self.traced_for
+    }
+
+    /// Read-only access to the source `func_src_info` field.
+    pub fn func_src_info(&self) -> &Arc<str> {
+        &self.func_src_info
+    }
+
+    /// Read-only access to the source `arg_names` field.
+    pub fn arg_names(&self) -> Option<&Arc<[String]>> {
+        self.arg_names.as_ref()
+    }
+
+    /// Read-only access to the source `result_paths` field.
+    pub fn result_paths(&self) -> &ResultPaths {
+        &self.result_paths
     }
 
     /// Explicit replacement, analogous to `NamedTuple._replace`.
@@ -359,6 +385,11 @@ pub fn clean_keystr_arg_names(path: &str) -> String {
             result.push_str(&rest[start..]);
             return result;
         };
+        if end == 0 {
+            result.push_str(&rest[start..start + 12 + end + 1]);
+            rest = &after[end + 1..];
+            continue;
+        }
         result.push_str(&after[..end]);
         rest = &after[end + 1..];
     }
@@ -367,6 +398,9 @@ pub fn clean_keystr_arg_names(path: &str) -> String {
 }
 
 fn parse_func_src_info(source: &str) -> Option<(String, BigInt)> {
+    // Python's `$` accepts one terminal newline, while `.` does not accept an
+    // embedded newline. Do exactly that rather than trimming arbitrary text.
+    let source = source.strip_suffix('\n').unwrap_or(source);
     let first_space = source.find(' ')?;
     if first_space == 0 {
         return None;
@@ -376,7 +410,11 @@ fn parse_func_src_info(source: &str) -> Option<(String, BigInt)> {
     let colon = location.rfind(':')?;
     let filename = &location[..colon];
     let digits = &location[colon + 1..];
-    if filename.is_empty() || digits.is_empty() || !digits.chars().all(is_decimal_digit) {
+    if filename.is_empty()
+        || filename.contains('\n')
+        || digits.is_empty()
+        || !digits.chars().all(is_decimal_digit)
+    {
         return None;
     }
     Some((filename.to_owned(), parse_unicode_integer(digits)))
