@@ -16,6 +16,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use num_bigint::BigInt;
 
+use super::core::{SourceError, SourceErrorClass};
 use super::custom_api_util::ClassIdentity;
 
 /// A marker for a side effect.
@@ -798,8 +799,8 @@ impl ErrorEffect {
         // The Python `unpack` helper eagerly builds the complete left key and
         // then the complete right key before tuple comparison. In particular,
         // display hooks run even when an earlier tuple component differs.
-        let left = self.source_projection();
-        let right = other.source_projection();
+        let left = self.source_projection(provider)?;
+        let right = other.source_projection(provider)?;
         let error_order = left.error_type.cmp(&right.error_type);
         if error_order != Ordering::Equal {
             return Ok(error_order);
@@ -807,18 +808,22 @@ impl ErrorEffect {
         compare_shape_dtypes(&left.shape_dtypes, &right.shape_dtypes, provider)
     }
 
-    fn source_projection(&self) -> ErrorEffectProjection<'_> {
-        ErrorEffectProjection {
-            error_type: self.error_type.display(),
-            shape_dtypes: self
-                .shape_dtypes
-                .iter()
-                .map(|shape_dtype| ShapeDtypeProjection {
-                    shape: &shape_dtype.shape,
-                    dtype: shape_dtype.dtype.display(),
-                })
-                .collect(),
+    fn source_projection<P: ShapeComparisonProvider>(
+        &self,
+        provider: &P,
+    ) -> Result<ErrorEffectProjection<'_>, SourceCompareError> {
+        let error_type = provider.error_type_display(&self.error_type)?;
+        let mut shape_dtypes = Vec::with_capacity(self.shape_dtypes.len());
+        for shape_dtype in &self.shape_dtypes {
+            shape_dtypes.push(ShapeDtypeProjection {
+                shape: &shape_dtype.shape,
+                dtype: provider.dtype_display(&shape_dtype.dtype)?,
+            });
         }
+        Ok(ErrorEffectProjection {
+            error_type,
+            shape_dtypes,
+        })
     }
 }
 
@@ -899,13 +904,63 @@ impl ErrorEffect {
 }
 
 /// A symbolic shape comparison needs a future owner-provided comparator.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum SourceCompareError {
     SymbolicShapeComparisonUnavailable,
+    Source(Arc<SourceError>),
+}
+
+impl SourceCompareError {
+    pub fn source_class(&self) -> Option<SourceErrorClass> {
+        match self {
+            Self::SymbolicShapeComparisonUnavailable => None,
+            Self::Source(error) => Some(error.class),
+        }
+    }
+
+    pub fn cause(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::SymbolicShapeComparisonUnavailable => None,
+            Self::Source(error) => error.cause(),
+        }
+    }
+}
+
+impl PartialEq for SourceCompareError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::SymbolicShapeComparisonUnavailable,
+                Self::SymbolicShapeComparisonUnavailable,
+            ) => true,
+            (Self::Source(left), Self::Source(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SourceCompareError {}
+
+impl From<SourceError> for SourceCompareError {
+    fn from(error: SourceError) -> Self {
+        Self::Source(Arc::new(error))
+    }
 }
 
 /// Provider contract for symbolic/future shape comparison.
 pub trait ShapeComparisonProvider {
+    /// Fallible source `str(error_type)` projection. The default retains the
+    /// existing infallible Rust Display boundary.
+    fn error_type_display(&self, value: &ErrorType) -> Result<String, SourceCompareError> {
+        Ok(value.display())
+    }
+
+    /// Fallible source `str(dtype)` projection. The default retains the
+    /// existing infallible Rust Display boundary.
+    fn dtype_display(&self, value: &DtypeValue) -> Result<String, SourceCompareError> {
+        Ok(value.display())
+    }
+
     fn compare_shape(
         &self,
         left: &[ShapeDim],

@@ -6,6 +6,7 @@ use std::sync::{Arc, Mutex};
 
 use num_bigint::BigInt;
 
+use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::effects::{
     Effect, EffectTypeSet, EffectValue, Effects, ErrorEffect, JaxprInputEffect,
     JaxprInputEffectAdapter, JaxprInputEffectClass, ShapeComparisonProvider, ShapeDim, ShapeDtype,
@@ -211,6 +212,119 @@ fn source_projection_completes_dtype_displays_before_shape_comparison() {
     );
     assert_eq!(
         *log.lock().unwrap(),
+        vec![
+            "left-error",
+            "left-dtype",
+            "right-error",
+            "right-dtype",
+            "shape-compare",
+        ]
+    );
+}
+
+struct FallibleProjectionProvider {
+    events: Arc<Mutex<Vec<&'static str>>>,
+    fail_at: Option<usize>,
+    failure: Arc<SourceError>,
+}
+
+impl FallibleProjectionProvider {
+    fn project(&self, kind: &'static str) -> Result<String, SourceCompareError> {
+        let mut events = self.events.lock().unwrap();
+        let index = events.len();
+        let label = match index {
+            0 => "left-error",
+            1 => "left-dtype",
+            2 => "right-error",
+            3 => "right-dtype",
+            _ => kind,
+        };
+        events.push(label);
+        if self.fail_at == Some(index) {
+            return Err(SourceCompareError::Source(Arc::clone(&self.failure)));
+        }
+        Ok("same".to_owned())
+    }
+}
+
+impl ShapeComparisonProvider for FallibleProjectionProvider {
+    fn error_type_display(
+        &self,
+        _value: &jax::_src::effects::ErrorType,
+    ) -> Result<String, SourceCompareError> {
+        self.project("error")
+    }
+
+    fn dtype_display(
+        &self,
+        _value: &jax::_src::effects::DtypeValue,
+    ) -> Result<String, SourceCompareError> {
+        self.project("dtype")
+    }
+
+    fn compare_shape(
+        &self,
+        _left: &[ShapeDim],
+        _right: &[ShapeDim],
+    ) -> Result<std::cmp::Ordering, SourceCompareError> {
+        self.events.lock().unwrap().push("shape-compare");
+        Ok(std::cmp::Ordering::Equal)
+    }
+}
+
+#[test]
+fn fallible_projection_preserves_source_error_and_stops_at_each_stage() {
+    let first = ErrorEffect::new("ignored", [ShapeDtype::new([1], "ignored")]);
+    let second = ErrorEffect::new("ignored", [ShapeDtype::new([1], "ignored")]);
+    let expected_prefixes = [
+        vec!["left-error"],
+        vec!["left-error", "left-dtype"],
+        vec!["left-error", "left-dtype", "right-error"],
+        vec!["left-error", "left-dtype", "right-error", "right-dtype"],
+    ];
+
+    for (fail_at, expected) in expected_prefixes.into_iter().enumerate() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let failure = Arc::new(SourceError::with_cause(
+            SourceErrorClass::ProviderError,
+            "display failed",
+            std::io::Error::other("display cause"),
+        ));
+        let provider = FallibleProjectionProvider {
+            events: Arc::clone(&events),
+            fail_at: Some(fail_at),
+            failure: Arc::clone(&failure),
+        };
+        let error = first.source_cmp_with(&second, &provider).unwrap_err();
+        match &error {
+            SourceCompareError::Source(actual) => {
+                assert!(Arc::ptr_eq(actual, &failure));
+            }
+            other => panic!("unexpected comparison error: {other:?}"),
+        }
+        assert_eq!(error.source_class(), Some(SourceErrorClass::ProviderError));
+        assert!(error.cause().is_some());
+        assert_eq!(*events.lock().unwrap(), expected);
+    }
+}
+
+#[test]
+fn fallible_projection_success_keeps_full_projection_before_shape_compare() {
+    let first = ErrorEffect::new("ignored", [ShapeDtype::new([1], "ignored")]);
+    let second = ErrorEffect::new("ignored", [ShapeDtype::new([1], "ignored")]);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let provider = FallibleProjectionProvider {
+        events: Arc::clone(&events),
+        fail_at: None,
+        failure: Arc::new(SourceError::new(SourceErrorClass::ProviderError, "unused")),
+    };
+
+    assert_eq!(
+        first.source_cmp_with(&second, &provider).unwrap(),
+        std::cmp::Ordering::Equal
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
         vec![
             "left-error",
             "left-dtype",
