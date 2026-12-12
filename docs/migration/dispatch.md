@@ -1,12 +1,42 @@
 # Actual full-port dispatch
 
-Status snapshot: **2026-12-12**. Worker model: **GPT-5.6 Luna,
+Status snapshot: **2026-12-13**. Worker model: **GPT-5.6 Luna,
 high reasoning**. This is an observation log, not a claim of unattended work
 or whole-project completion.
 
 ## Current assignments
 
-Active dispatch after the 458-test core/util checkpoint:
+Active dispatch after the 503-test integrated checkpoint:
+
+- `trace_state_review` implements real property/getter descriptors in
+  `.worktrees/property-descriptors`, retaining typed original callables and
+  preserving absent-getter construction versus unwrapping errors.
+- `helper_graph_gate_prepare` audits bounded prime-factor/ring completion and
+  prepares exact subtree/crossing-edge evidence. It cannot mutate graph states.
+- `primitive_state_exact_review` researches the next mesh handler batch using
+  the approved ndarray-backed DeviceGrid boundary.
+- Root refreshes and verifies the isolated Rust index, reviews candidates,
+  integrates accepted work, and records exact Git checkpoints.
+
+Integrated through `3c899ce`: reviewed Trace state, PyArgs fixes and function/
+macro coverage, prime factors, DeviceGrid/ring handlers, and safety corrections.
+Full workspace checks pass: 503 tests, 56 result summaries, strict Clippy and
+formatting, with 110 unchanged source hashes across the checks. Property and
+whole-class frontiers remain active. Credits were replenished by the user;
+the previous credit failure is not a current blocker.
+
+The guarded Rust index refresh and MCP gates pass at `3c899ce`: all 95 Rust
+files, 362 indexed files, 7,546 nodes, zero cycles or excluded paths, twelve
+exact free-helper contexts, and unchanged reference/upstream checksums.
+GenericEffect dynamic incoming calls remain a documented lower bound.
+Receipt: `.gitnexus/rust-jax/leader-device-grid-integrated-gates-verified-20261213.json`.
+The old mesh-ndarray index failed source freshness verification and must not
+be cited as current. Canonical graph
+progress remains 200 deactive nodes and 174 deactive edges.
+
+## Earlier dispatch snapshots
+
+Dispatch after the historical 458-test core/util checkpoint:
 
 - `helper_graph_gate_prepare` implements `PyArgs` in `.worktrees/util-pyargs`,
   preserving mutable dictionary aliases, protocol failures, and phase-specific

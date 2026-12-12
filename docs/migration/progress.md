@@ -2,12 +2,38 @@
 
 Baseline: JAX 0.12.1 / `f89b64d60e936e8612f15d8d5dd0c0003d5007fb`.
 
-Status snapshot: **2026-12-12**, resumed execution. Overall status: **IN PROGRESS**;
+Status snapshot: **2026-12-13**, resumed execution. Overall status: **IN PROGRESS**;
 there is no whole-project completion claim.
 
 ## Current state
 
-Current live work: `PyArgs` implementation, NumPy host-array contract research,
+Current integrated source checkpoint: `3c899ce164a8dbc634b5b798bb11af7e90581420`.
+The workspace passes **503 tests across 56 result summaries**, formatting,
+and strict workspace Clippy. All **110 hashed source paths** match before and
+after these checks. Receipt:
+`.gitnexus/rust-jax/leader-workspace-device-grid-integrated-summary-20261213.json`.
+This includes reviewed Trace state, corrected PyArgs with executable macro-form
+coverage, the prime-factor helper, and ndarray-backed DeviceGrid/ring handlers
+with their reviewed safety fixes. R-21 selects ndarray; external NumPy remains
+outside scope while `jax.numpy` remains required.
+
+Current live work: property/getter descriptors in their isolated worktree,
+read-only mesh completion preparation, and next-handler contract research.
+The guarded Rust refresh and local MCP gates pass for this checkpoint: all
+95 Rust files are present, with 362 indexed files and 7,546 nodes, zero cycles
+and excluded paths, twelve exact free-helper contexts, and unchanged upstream
+and canonical graph checksums. GenericEffect incoming calls remain a lower
+bound across nine Effect implementations. Receipt:
+`.gitnexus/rust-jax/leader-device-grid-integrated-gates-verified-20261213.json`.
+The earlier mesh-ndarray refresh failed its source-freeze gate and is not
+accepted evidence.
+No new depgraph roots have been deactivated since the verified 200-node state.
+Miri and real native backend execution are not established by these tests.
+
+The following checkpoint descriptions are historical evidence, not the current
+source or index status.
+
+Earlier live work included `PyArgs` implementation, NumPy host-array contract research,
 and independent review of the NumPy-free prime-factor helper; see `dispatch.md`.
 Primitive state, Jaxpr traversal, util names/axis, and generic abstract-effect
 wrappers are integrated through `14c2432`. The current source checkpoint passes
