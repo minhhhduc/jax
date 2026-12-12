@@ -1,10 +1,10 @@
 # PJRT client create and destroy contract research
 
-Status: source-bounded contract research. The ABI layout, callback protocols,
-option lifetimes, and native ownership boundary are established below. The
-client-operation implementation is intentionally blocked on the two explicit
-error-path ownership questions in [open decisions](#open-decisions); this
-document does not choose a retry or leak-handling policy.
+Status: source-bounded implementation contract. The ABI layout, callback
+protocols, option lifetimes, native ownership boundary, and loader lease
+requirements are established below. The two error-path policies are resolved
+by the pinned XLA callers and are recorded as fixed behavior; this document
+does not authorize adopt-on-error or destroy retry behavior.
 
 ## Source authority and wrapper boundary
 
@@ -187,37 +187,56 @@ member and owns the C client with an API-specific deleter
 equivalent callback state alive through the final destroy call, including a
 destroy call that reports an error.
 
-## Open decisions
+## Resolved error-path policy
 
-Two source gaps must be resolved before implementation chooses an error-path
-ownership policy:
+The pinned callers resolve the two error-path ownership questions as follows:
 
-1. The pinned `WrapClientAroundCApi` source initializes only the common create
-   fields, calls `PJRT_Client_Create`, and immediately returns a non-null error
-   (`xla/pjrt/c_api_client/pjrt_c_api_client.cc:5115-5143`). It does not inspect
-   or destroy a non-null `args.client` if a plugin returns both a client and an
-   error. The header does not guarantee that `client` is null on error. Root
-   must choose either: (A) require/validate null-on-error and report a native
-   contract violation, or (B) adopt and destroy a non-null client through the
-   same API before returning the primary error. B is leak-safe but differs from
-   the pinned wrapper's observable behavior.
-2. The header says `PJRT_Client_Destroy` shuts down and frees the client but
-   does not say whether a non-null error leaves the handle consumed or retryable.
-   The pinned `MakeClientDeleter` calls it once and treats an error as fatal
-   (`xla/pjrt/c/pjrt_c_api_helpers.cc:73-82`); the CPU wrapper always deletes
-   and returns null. Root must choose either: (A) consume once and return the
-   owned error with no automatic retry, matching the source wrapper's call
-   pattern, or (B) retain the handle for explicit retry, which requires a
-   native guarantee that failed destroy preserves ownership.
+1. The pinned `WrapClientAroundCApi` initializes its create record, calls
+   `PJRT_Client_Create`, and executes `RETURN_STATUS_IF_PJRT_ERROR` before
+   reading `init_args.client` (`xla/pjrt/c_api_client/pjrt_c_api_client.cc:5115-5143`).
+   Rust therefore converts and returns the primary native error immediately
+   and does not read, adopt, or destroy an output client on the error path.
+   This is the source-faithful trusted-component contract even though the
+   header does not explicitly promise null output on error. Callback state is
+   released with the failed C++ call's local scope and is not retained.
+2. The pinned `MakeClientDeleter` constructs one destroy record, calls
+   `PJRT_Client_Destroy` exactly once, and passes a non-null result to
+   `LogFatalIfPjrtError` (`xla/pjrt/c_api_client/pjrt_c_api_helpers.cc:73-82`).
+   Rust follows that source behavior: it makes no retry and treats a non-null
+   destroy error as fatal process termination. A destroy result with native
+   code `OK` is interpreted from the actual nullable error pointer, not from a
+   guessed client-pointer invariant.
 
-Until these choices are answered, no Rust client wrapper may claim safe
-failure cleanup or retry semantics. The create/destroy callbacks, table slots,
-argument sizes, option backing storage, and key-value callback lifetime are
-otherwise bounded by this document.
+The create/destroy callbacks, table slots, argument sizes, option backing
+storage, and key-value callback lifetime are otherwise bounded by this
+document.
+
+## Loader lease and forgotten-client contract
+
+`PjrtApi` currently borrows the loader, but a successful client can outlive
+that temporary borrow and native clients may retain background callback work.
+Each client must therefore hold a strong, non-`Send`/non-`Sync` library lease
+backed by shared loader state. Explicit loader `close` must return an active
+lease error without unmapping; loader `Drop` must likewise leave the DSO
+mapped when a client lease remains. The final lease drop, after client
+destruction, releases the DSO. A forgotten client thus pins the library and
+callback state instead of creating use-after-unload; `PhantomData` or a
+borrowed API lifetime alone is insufficient. Existing successful-close,
+close-retry, and closed-state semantics remain unchanged when no lease is
+active.
+
+The concrete proposal is an `Rc`-backed crate-private `LibraryState` holding
+the platform handle and path. A temporary `PjrtApi` view keeps only a weak
+reference so existing non-owning view/close behavior is preserved; successful
+client creation upgrades it into a strong lease, and `PjrtClient` retains that
+lease until its one destroy call completes. No
+`transmute`, `'static` lifetime extension, or unsafe `Send`/`Sync` impl is
+permitted. The client stores copied API callbacks plus this lease, not a
+foreign table reference.
 
 ## Bounded next implementation assignment
 
-After root resolves the two decisions, the smallest implementation slice is:
+The smallest implementation slice is:
 
 - bind only `PJRT_Client_Create` and `PJRT_Client_Destroy` plus the existing
   error callbacks, with a stronger table-readability/callability contract
@@ -225,10 +244,12 @@ After root resolves the two decisions, the smallest implementation slice is:
 - expose one explicit create operation that accepts owned/stable
   `PJRT_NamedValue` backing storage and an optional concrete key-value callback
   provider, initializes every field, makes exactly one foreign call, validates
-  the output pointer, and converts/destroys the returned error through the same
-  API;
-- expose one destroy operation with the selected consume/retry policy, keeping
-  callback state and the DSO owner alive until the call's documented end; and
+  the output pointer only after a null native error, and converts the returned
+  error through the same API. On create failure, `client` is not read or
+  adopted;
+- expose one destroy operation that calls the native slot once, keeps callback
+  state and the DSO lease alive through the call, and follows the fatal
+  non-null-error source policy; and
 - add a real C fixture with ABI probes, all five option kinds, callback get/
   try-get/put/deleter/error paths, callback-state lifetime through destroy,
   successful client ownership, null success output, create error with and
