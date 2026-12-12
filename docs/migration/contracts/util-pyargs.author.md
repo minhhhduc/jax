@@ -33,3 +33,10 @@ convenience constructor.
 The provider seam remains active for arbitrary dict subclasses and arbitrary
 mask truthiness providers. The attribute-property macro for `args_kwargs` is
 not implemented by this slice; the class and property mapping remain active.
+
+Executable coverage in `tests/util_pyargs_test.rs` invokes the canonical
+function forms plus both documented public macro paths for `map2` and
+`filter_with_mask`. The tests record argument, iterator/mask, and callback
+expression events to verify one evaluation in source order, assert the source
+outputs directly, and check positional `StopIteration` retains its PEP 479
+wrapper and original cause through the bang forms.
