@@ -19,6 +19,16 @@ uses ndarray `select`, then allocates fresh slots while retaining each device
 object's `D` identity. `set` and `get` are thin ndarray accessors used to
 verify the alias contract, including negative/nonstandard strides.
 
+The sole raw ndarray constructor is the read-only view path. Before it runs,
+the adapter checks every dimension, nonzero-shape product, signed span,
+absolute stride, storage length, and base offset against `isize` and backing
+allocation limits; the pointer remains local to the storage borrow. Mutation
+never constructs a mutable raw ndarray view: it resolves the target through
+the immutable ndarray view, rejects repeated slot addresses, replaces the
+unique slot, and releases the old slot after the storage guard. Thus a
+strided read view may be overlapping, but no overlapping layout can create
+mutable aliases or undefined behavior.
+
 `MeshShapeInput` and `DeviceInput` are narrow Rust provider seams. Shape
 dimensions remain `BigInt` through product validation and are narrowed only at
 the finite ndarray allocation/view boundary. Handler branch order is source
