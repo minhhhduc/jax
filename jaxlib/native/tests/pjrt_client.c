@@ -2,6 +2,7 @@
 // PJRT client create/destroy ABI fixture; this is not a backend.
 #include "../xla/pjrt/c/pjrt_c_api.h"
 #include <stdint.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -36,8 +37,13 @@ static int callback_calls;
 static int value_deleter_calls;
 static int get_error_calls;
 static int get_deleter_seen;
+static int try_get_error_calls;
+static int try_get_deleter_seen;
+static int put_error_calls;
 static int callback_error_calls;
 static int options_seen;
+static int zero_options_pointer_ok;
+static int lease_probe_calls;
 static size_t table_size = PJRT_Api_STRUCT_SIZE;
 
 static void error_destroy(FixtureError* error) {
@@ -88,6 +94,9 @@ static PJRT_Error* fixture_error_code(PJRT_Error_GetCode_Args* args) {
 
 static PJRT_Error* callback_error(PJRT_Error_Code code, const char* message,
                                   size_t message_size) {
+  ++callback_error_calls;
+  if (mode == 12) return NULL;
+  if (mode == 13) code = PJRT_Error_Code_OK;
   FixtureError* error = (FixtureError*)calloc(1, sizeof(FixtureError));
   if (error == NULL) return NULL;
   error->base.vtable = &error_vtable;
@@ -101,30 +110,28 @@ static PJRT_Error* callback_error(PJRT_Error_Code code, const char* message,
   error->message = copy;
   error->message_size = message_size;
   error->owns_message = 1;
-  ++callback_error_calls;
   return (PJRT_Error*)error;
 }
 static PJRT_CallbackError callback_error_fn = callback_error;
-
-static void value_deleter(char* value) {
-  ++value_deleter_calls;
-  free(value);
-}
 
 static void invoke_callbacks(FixtureClient* client, int error_mode) {
   static const char key[] = {'k', '\0', 'y'};
   static const char value[] = {'v', '\0', 'x'};
   ++callback_calls;
+  if (mode >= 10 && mode <= 12) {
+    fprintf(stderr, "PJRT_FIXTURE_CALLBACK_MODE=%d\n", mode);
+    fflush(stderr);
+  }
   if (client->get != NULL) {
     PJRT_KeyValueGetCallback_Args args = {
         .struct_size = PJRT_KeyValueGetCallback_Args_STRUCT_SIZE,
         .key = key,
         .key_size = sizeof(key),
         .timeout_in_ms = 17,
-        .callback_error = &callback_error_fn,
+        .callback_error = mode == 10 ? NULL : &callback_error_fn,
         .user_arg = client->get_arg,
     };
-    if (error_mode) {
+    if (error_mode == 5 || error_mode == 14) {
       args.key = "error";
       args.key_size = 5;
     }
@@ -138,34 +145,53 @@ static void invoke_callbacks(FixtureClient* client, int error_mode) {
       fixture_error_destroy(&destroy);
     } else if (!error_mode && args.value_deleter_callback != NULL) {
       ++get_deleter_seen;
+      ++value_deleter_calls;
       args.value_deleter_callback(args.value);
     }
   }
-  if (client->try_get != NULL && !error_mode) {
+  if (client->try_get != NULL) {
     PJRT_KeyValueTryGetCallback_Args args = {
         .struct_size = PJRT_KeyValueTryGetCallback_Args_STRUCT_SIZE,
         .key = key,
         .key_size = sizeof(key),
-        .callback_error = &callback_error_fn,
+        .callback_error = mode == 10 ? NULL : &callback_error_fn,
         .user_arg = client->try_get_arg,
     };
+    if (error_mode == 14) {
+      args.key = "error";
+      args.key_size = 5;
+    }
     PJRT_Error* error = client->try_get(&args);
-    if (error == NULL && args.value_deleter_callback != NULL) {
+    if (error != NULL) {
+      ++try_get_error_calls;
+      PJRT_Error_Destroy_Args destroy = {
+          .struct_size = PJRT_Error_Destroy_Args_STRUCT_SIZE,
+          .error = error,
+      };
+      fixture_error_destroy(&destroy);
+    } else if (args.value_deleter_callback != NULL) {
+      ++try_get_deleter_seen;
+      ++value_deleter_calls;
       args.value_deleter_callback(args.value);
     }
   }
-  if (client->put != NULL && !error_mode) {
+  if (client->put != NULL) {
     PJRT_KeyValuePutCallback_Args args = {
         .struct_size = PJRT_KeyValuePutCallback_Args_STRUCT_SIZE,
         .key = key,
         .key_size = sizeof(key),
         .value = value,
         .value_size = sizeof(value),
-        .callback_error = &callback_error_fn,
+        .callback_error = mode == 10 ? NULL : &callback_error_fn,
         .user_arg = client->put_arg,
     };
+    if (error_mode == 14) {
+      args.key = "error";
+      args.key_size = 5;
+    }
     PJRT_Error* error = client->put(&args);
     if (error != NULL) {
+      ++put_error_calls;
       PJRT_Error_Destroy_Args destroy = {
           .struct_size = PJRT_Error_Destroy_Args_STRUCT_SIZE,
           .error = error,
@@ -185,6 +211,12 @@ static PJRT_Error* fixture_client_create(PJRT_Client_Create_Args* args) {
     return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "create failed with output");
   }
   if (mode == 9) return NULL;
+  if (args->num_options == 0) {
+    zero_options_pointer_ok = args->create_options == NULL;
+    if (!zero_options_pointer_ok)
+      return make_error(PJRT_Error_Code_INVALID_ARGUMENT,
+                        "zero options pointer is non-null");
+  }
   if (args->num_options == 5) {
     const PJRT_NamedValue* options = args->create_options;
     const char string_name[] = {'s', 't', 'r', 'i', 'n', 'g', '\0'};
@@ -208,7 +240,10 @@ static PJRT_Error* fixture_client_create(PJRT_Client_Create_Args* args) {
   client->put = args->kv_put_callback;
   client->put_arg = args->kv_put_user_arg;
   args->client = (PJRT_Client*)client;
-  if (mode == 4 || mode == 5) invoke_callbacks(client, mode == 5);
+  if (mode == 4 || mode == 5 || mode == 10 || mode == 11 || mode == 12 ||
+      mode == 13 || mode == 14) {
+    invoke_callbacks(client, mode == 4 ? 0 : mode == 13 ? 5 : mode);
+  }
   return NULL;
 }
 
@@ -221,7 +256,14 @@ static PJRT_Error* fixture_client_destroy(PJRT_Client_Destroy_Args* args) {
     invoke_callbacks(client, 0);
     free(client);
   }
-  if (mode == 6) return make_error(PJRT_Error_Code_INTERNAL, "destroy failed");
+  if (mode == 6 || mode == 15) {
+    fprintf(stderr, "PJRT_FIXTURE_DESTROY_CALLS=%d MESSAGE=%s\n",
+            client_destroy_calls,
+            mode == 6 ? "destroy failed" : "destroy code ok");
+    fflush(stderr);
+    return make_error(mode == 6 ? PJRT_Error_Code_INTERNAL : PJRT_Error_Code_OK,
+                      mode == 6 ? "destroy failed" : "destroy code ok");
+  }
   return NULL;
 }
 
@@ -252,13 +294,22 @@ EXPORT void pjrt_client_fixture_reset(void) {
   value_deleter_calls = 0;
   get_error_calls = 0;
   get_deleter_seen = 0;
+  try_get_error_calls = 0;
+  try_get_deleter_seen = 0;
+  put_error_calls = 0;
   callback_error_calls = 0;
   options_seen = 0;
+  zero_options_pointer_ok = 0;
+  lease_probe_calls = 0;
   table_size = PJRT_Api_STRUCT_SIZE;
+  callback_error_fn = callback_error;
   api.PJRT_Client_Create = fixture_client_create;
   api.PJRT_Client_Destroy = fixture_client_destroy;
 }
-EXPORT void pjrt_client_fixture_set_mode(int value) { mode = value; }
+EXPORT void pjrt_client_fixture_set_mode(int value) {
+  mode = value;
+  callback_error_fn = value == 11 ? NULL : callback_error;
+}
 EXPORT void pjrt_client_fixture_set_table_size(size_t value) { table_size = value; }
 EXPORT void pjrt_client_fixture_set_null_create(int enabled) {
   api.PJRT_Client_Create = enabled ? NULL : fixture_client_create;
@@ -273,8 +324,20 @@ EXPORT int pjrt_client_fixture_callback_calls(void) { return callback_calls; }
 EXPORT int pjrt_client_fixture_value_deleter_calls(void) { return value_deleter_calls; }
 EXPORT int pjrt_client_fixture_get_error_calls(void) { return get_error_calls; }
 EXPORT int pjrt_client_fixture_get_deleter_seen(void) { return get_deleter_seen; }
+EXPORT int pjrt_client_fixture_try_get_error_calls(void) { return try_get_error_calls; }
+EXPORT int pjrt_client_fixture_try_get_deleter_seen(void) {
+  return try_get_deleter_seen;
+}
+EXPORT int pjrt_client_fixture_put_error_calls(void) { return put_error_calls; }
 EXPORT int pjrt_client_fixture_callback_error_calls(void) { return callback_error_calls; }
 EXPORT int pjrt_client_fixture_options_seen(void) { return options_seen; }
+EXPORT int pjrt_client_fixture_zero_options_pointer_ok(void) {
+  return zero_options_pointer_ok;
+}
+EXPORT int pjrt_client_fixture_lease_probe(void) {
+  ++lease_probe_calls;
+  return lease_probe_calls;
+}
 EXPORT size_t pjrt_client_fixture_create_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_Client_Create);
 }
@@ -289,4 +352,13 @@ EXPORT size_t pjrt_client_fixture_create_args_size(void) {
 }
 EXPORT size_t pjrt_client_fixture_destroy_args_size(void) {
   return PJRT_Client_Destroy_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_get_args_size(void) {
+  return PJRT_KeyValueGetCallback_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_try_get_args_size(void) {
+  return PJRT_KeyValueTryGetCallback_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_put_args_size(void) {
+  return PJRT_KeyValuePutCallback_Args_STRUCT_SIZE;
 }

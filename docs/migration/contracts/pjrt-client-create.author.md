@@ -8,9 +8,10 @@ implementation on the pinned PJRT C ABI.
 - `PJRT_Client_Create` converts and returns a native error before inspecting
   `args.client`, matching `WrapClientAroundCApi`. A non-null output alongside
   that error is deliberately not adopted or destroyed.
-- `PJRT_Client_Destroy` is called once. A non-null native error is converted to
-  an owned diagnostic and then terminates the process, matching
-  `MakeClientDeleter`/`LogFatalIfPjrtError`; no retry policy is exposed.
+- `PJRT_Client_Destroy` is called once. A non-null native error is converted and
+  destroyed; it terminates the process only when its converted status is not
+  OK, matching `MakeClientDeleter`/`LogFatalIfPjrtError`. No retry policy is
+  exposed.
 - Successful clients retain callback state and an `Rc`-backed loader lease.
   Temporary API views remain non-owning weak views for compatibility; loader
   close refuses active client leases, and loader drop cannot unmap a DSO held
@@ -25,11 +26,15 @@ Get/try-get/put callbacks validate known prefixes, catch panics, preserve raw
 codes and message bytes, and return values through a header-based allocator
 whose deleter is invoked by native code exactly once per successful value.
 
-The C fixture covers ABI probes, all option kinds, empty values, callback
-success/error paths, non-null error output ignored on create failure, null
-success output, short-table validation, callback-state retention through
-destroy, and fatal destroy errors in a child process. The test also verifies
-active-lease close refusal and forgotten-client process cleanup.
+The C fixture covers every exported ABI offset/size probe, all option kinds,
+null create-options for zero inputs, empty values, callback success/error paths
+for get/try-get/put, SDK `OK` callback errors, and fail-closed malformed
+callback-error materialization. It also covers non-null error output ignored on
+create failure, null success output, short-table and both operation-slot
+validation, callback-state retention through destroy, exact deleter counts, and
+fatal destroy errors with a fixture marker in a child process. The test verifies
+active-lease close refusal and calls an original fixture symbol after loader
+drop from a forgotten-client child.
 
 No backend, platform, registry, Python, NumPy, Cargo dependency, graph, or
 index behavior was added.

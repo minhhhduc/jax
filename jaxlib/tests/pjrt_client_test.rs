@@ -9,8 +9,9 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jaxlib::pjrt_client::{
-    PJRT_CLIENT_API_END, PJRT_CLIENT_CREATE_ARGS_SIZE, PJRT_CLIENT_DESTROY_ARGS_SIZE, PjrtClient,
-    PjrtClientApiError, PjrtKeyValueError, PjrtKeyValueStore,
+    PJRT_CLIENT_API_END, PJRT_CLIENT_CREATE_ARGS_SIZE, PJRT_CLIENT_DESTROY_ARGS_SIZE,
+    PJRT_KEY_VALUE_GET_ARGS_SIZE, PJRT_KEY_VALUE_PUT_ARGS_SIZE, PJRT_KEY_VALUE_TRY_GET_ARGS_SIZE,
+    PjrtClient, PjrtClientApiError, PjrtKeyValueError, PjrtKeyValueStore,
 };
 use jaxlib::pjrt_loader::{PjrtApiLoader, PjrtLoaderError};
 use jaxlib::pjrt_plugin::{PjrtNamedValueInput, PjrtNamedValueValue};
@@ -114,6 +115,12 @@ impl Fixture {
         let count: Count = unsafe { self.function(symbol) };
         unsafe { count() }
     }
+
+    unsafe fn size(&self, symbol: &[u8]) -> usize {
+        type Size = unsafe extern "C" fn() -> usize;
+        let size: Size = unsafe { self.function(symbol) };
+        unsafe { size() }
+    }
 }
 
 impl Drop for Fixture {
@@ -140,11 +147,17 @@ impl PjrtKeyValueStore for Store {
     }
 
     fn try_get(&self, key: &[u8]) -> Result<Vec<u8>, PjrtKeyValueError> {
+        if key == b"error" {
+            return Err(PjrtKeyValueError::new(7, b"try-get failure\0".to_vec()));
+        }
         assert_eq!(key, b"k\0y");
         Ok(b"try".to_vec())
     }
 
     fn put(&self, key: &[u8], value: &[u8]) -> Result<(), PjrtKeyValueError> {
+        if key == b"error" {
+            return Err(PjrtKeyValueError::new(7, b"put failure\0".to_vec()));
+        }
         assert_eq!(key, b"k\0y");
         assert_eq!(value, b"v\0x");
         Ok(())
@@ -172,6 +185,38 @@ fn probes_match_pinned_abi_and_success_destroy() {
     assert_eq!(PJRT_CLIENT_CREATE_ARGS_SIZE, 88);
     assert_eq!(PJRT_CLIENT_DESTROY_ARGS_SIZE, 24);
     assert_eq!(PJRT_CLIENT_API_END, 136);
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_create_slot_offset\0") },
+        PJRT_CLIENT_API_END - 16
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_destroy_slot_offset\0") },
+        PJRT_CLIENT_API_END - 8
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_api_end\0") },
+        PJRT_CLIENT_API_END
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_create_args_size\0") },
+        PJRT_CLIENT_CREATE_ARGS_SIZE
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_destroy_args_size\0") },
+        PJRT_CLIENT_DESTROY_ARGS_SIZE
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_get_args_size\0") },
+        PJRT_KEY_VALUE_GET_ARGS_SIZE
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_try_get_args_size\0") },
+        PJRT_KEY_VALUE_TRY_GET_ARGS_SIZE
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_put_args_size\0") },
+        PJRT_KEY_VALUE_PUT_ARGS_SIZE
+    );
     let api = loader.api().unwrap();
     let client = unsafe { PjrtClient::create(&api, &options(), None) }.unwrap();
     drop(api);
@@ -208,6 +253,10 @@ fn provider_callbacks_copy_empty_values_and_deleters_once() {
         unsafe { fixture.count(b"pjrt_client_fixture_get_deleter_seen\0") },
         1
     );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_try_get_deleter_seen\0") },
+        1
+    );
     client.destroy();
     assert_eq!(
         unsafe { fixture.count(b"pjrt_client_fixture_client_destroy_calls\0") },
@@ -217,6 +266,14 @@ fn provider_callbacks_copy_empty_values_and_deleters_once() {
         unsafe { fixture.count(b"pjrt_client_fixture_get_deleter_seen\0") },
         2
     );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_try_get_deleter_seen\0") },
+        2
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_value_deleter_calls\0") },
+        4
+    );
     loader.close().unwrap();
 }
 
@@ -225,7 +282,39 @@ fn provider_error_uses_native_callback_error_factory() {
     let fixture = Fixture::new();
     unsafe {
         fixture.reset();
-        fixture.set_mode(5);
+        fixture.set_mode(14);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let provider: Arc<dyn PjrtKeyValueStore> = Arc::new(Store);
+    let client = unsafe { PjrtClient::create(&api, &[], Some(provider)) }.unwrap();
+    drop(api);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_callback_error_calls\0") },
+        3
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_get_error_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_try_get_error_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_put_error_calls\0") },
+        1
+    );
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn callback_error_code_ok_is_observed_as_an_error_pointer() {
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(13);
     }
     let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
     let api = loader.api().unwrap();
@@ -236,7 +325,74 @@ fn provider_error_uses_native_callback_error_factory() {
         unsafe { fixture.count(b"pjrt_client_fixture_callback_error_calls\0") },
         1
     );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_get_error_calls\0") },
+        1
+    );
     client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn missing_callback_error_materialization_fails_closed() {
+    if let Some(mode) = std::env::var_os("PJRT_CLIENT_CALLBACK_FAILURE_MODE") {
+        let mode: i32 = mode.to_string_lossy().parse().unwrap();
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+        }
+        let loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let provider: Arc<dyn PjrtKeyValueStore> = Arc::new(Store);
+        let _ = unsafe { PjrtClient::create(&api, &[], Some(provider)) };
+        unreachable!("callback materialization failure must abort the child");
+    }
+    for mode in [10, 11, 12] {
+        let fixture = Fixture::new();
+        let child = Command::new(std::env::current_exe().unwrap())
+            .env("PJRT_CLIENT_CALLBACK_FAILURE_MODE", mode.to_string())
+            .env("PJRT_CLIENT_FIXTURE", &fixture.output)
+            .arg("--exact")
+            .arg("missing_callback_error_materialization_fails_closed")
+            .output()
+            .unwrap();
+        assert!(
+            !child.status.success(),
+            "mode {mode} unexpectedly succeeded"
+        );
+        let stderr = String::from_utf8_lossy(&child.stderr);
+        assert!(
+            stderr.contains(&format!("PJRT_FIXTURE_CALLBACK_MODE={mode}")),
+            "mode {mode}: {stderr}"
+        );
+    }
+}
+
+#[test]
+fn nonnull_destroy_code_ok_is_released_without_fatal_exit() {
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(15);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    drop(api);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_zero_options_pointer_ok\0") },
+        1
+    );
+    client.destroy();
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_client_destroy_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_error_destroy_calls\0") },
+        1
+    );
     loader.close().unwrap();
 }
 
@@ -280,9 +436,14 @@ fn destroy_error_is_fatal_in_a_child_process() {
         .env("PJRT_CLIENT_FIXTURE", &fixture.output)
         .arg("--exact")
         .arg("destroy_error_is_fatal_in_a_child_process")
-        .status()
+        .output()
         .unwrap();
-    assert!(!child.success());
+    assert!(!child.status.success());
+    let stderr = String::from_utf8_lossy(&child.stderr);
+    assert!(
+        stderr.contains("PJRT_FIXTURE_DESTROY_CALLS=1 MESSAGE=destroy failed"),
+        "{stderr}"
+    );
 }
 
 #[test]
@@ -344,6 +505,21 @@ fn short_table_and_null_slots_fail_closed() {
     ));
     drop(api);
     null_slot.close().unwrap();
+
+    unsafe {
+        fixture.reset();
+        let set: unsafe extern "C" fn(i32) =
+            fixture.function(b"pjrt_client_fixture_set_null_destroy\0");
+        set(1);
+    }
+    let mut null_destroy = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = null_destroy.api().unwrap();
+    assert!(matches!(
+        unsafe { jaxlib::pjrt_client::client_api(&api) },
+        Err(PjrtClientApiError::NullFunctionPointer { .. })
+    ));
+    drop(api);
+    null_destroy.close().unwrap();
 }
 
 #[test]
@@ -351,6 +527,8 @@ fn forgotten_client_keeps_loader_state_alive_until_process_exit() {
     if std::env::var_os("PJRT_CLIENT_FORGET_CHILD").is_some() {
         let fixture_path = std::env::var_os("PJRT_CLIENT_FIXTURE").unwrap();
         let mut loader = unsafe { PjrtApiLoader::load(fixture_path) }.unwrap();
+        type Probe = unsafe extern "C" fn() -> i32;
+        let probe: Probe = unsafe { loader.symbol(b"pjrt_client_fixture_lease_probe\0").unwrap() };
         let api = loader.api().unwrap();
         let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
         drop(api);
@@ -360,6 +538,10 @@ fn forgotten_client_keeps_loader_state_alive_until_process_exit() {
         ));
         std::mem::forget(client);
         drop(loader);
+        // The function pointer was resolved from this original module before
+        // loader drop. Calling it now proves the forgotten client's strong
+        // lease kept the DSO mapped; no second inspector handle is opened.
+        assert_eq!(unsafe { probe() }, 1);
         return;
     }
     let fixture = Fixture::new();

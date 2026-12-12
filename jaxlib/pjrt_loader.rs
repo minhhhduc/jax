@@ -9,7 +9,7 @@ use std::ffi::c_void;
 use std::ffi::{CStr, c_char, c_int};
 use std::fmt;
 use std::marker::PhantomData;
-use std::mem::transmute;
+use std::mem::{transmute, transmute_copy};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::rc::{Rc, Weak};
@@ -244,6 +244,25 @@ impl PjrtApiLoader {
             _owner: PhantomData,
             _not_send_sync: PhantomData,
         })
+    }
+
+    /// Resolve a caller-declared function pointer from the still-open module.
+    ///
+    /// The returned pointer does not hold a loader lease. It remains callable
+    /// after this loader is dropped only when another owned PJRT object retains
+    /// the same library state. The symbol name must be NUL-terminated and the
+    /// caller must choose `T` with the exact exported C ABI.
+    ///
+    /// # Safety
+    ///
+    /// The caller must provide a trusted module and an exact function-pointer
+    /// type for the requested symbol. The returned pointer must not be called
+    /// after the final library lease is dropped.
+    pub unsafe fn symbol<T: Copy>(&self, symbol: &[u8]) -> Result<T, PjrtLoaderError> {
+        let address = self.library.symbol(symbol)?;
+        // SAFETY: The caller promises that `T` is the exact function-pointer
+        // ABI exported by this symbol. Copying the pointer does not invoke it.
+        Ok(unsafe { transmute_copy(&address) })
     }
 
     /// Explicitly close the library. On a close error ownership is retained

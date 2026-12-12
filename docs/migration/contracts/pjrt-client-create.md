@@ -153,6 +153,15 @@ Callbacks must catch Rust panics and must never unwind across C. Callback
 execution is synchronous in this source path; asynchronous key-value access is
 not provided by the C++ adapter (`AsyncGet` returns unimplemented).
 
+The pinned header does not define behavior for a malformed callback-error
+pointer, a null function pointer stored through that pointer, or a factory that
+returns null. Returning null from a provider-failure path would be interpreted
+as success by the PJRT convention, while constructing a Rust-owned error would
+not establish the same-API allocation/deleter contract. The bounded adapter
+therefore uses a fail-closed process abort with a diagnostic for these malformed
+foreign inputs and for a panic escaping its callback boundary. This is an
+adapter safety policy, not a source-defined PJRT fallback behavior.
+
 The value-deleter ABI has only `char* value`, with no length or user argument.
 The Rust implementation must therefore use one explicit allocator/deleter pair
 for callback-produced values (for example, an internal allocation header that
@@ -202,10 +211,10 @@ The pinned callers resolve the two error-path ownership questions as follows:
 2. The pinned `MakeClientDeleter` constructs one destroy record, calls
    `PJRT_Client_Destroy` exactly once, and passes a non-null result to
    `LogFatalIfPjrtError` (`xla/pjrt/c_api_client/pjrt_c_api_helpers.cc:73-82`).
-   Rust follows that source behavior: it makes no retry and treats a non-null
-   destroy error as fatal process termination. A destroy result with native
-   code `OK` is interpreted from the actual nullable error pointer, not from a
-   guessed client-pointer invariant.
+   Rust follows that source behavior: it makes no retry, converts and destroys
+   a non-null result, and terminates only when the converted status is not OK.
+   A non-null result whose native code is `OK` is therefore released and
+   accepted, while a null result remains the normal success path.
 
 The create/destroy callbacks, table slots, argument sizes, option backing
 storage, and key-value callback lifetime are otherwise bounded by this
