@@ -1,6 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use indexmap::IndexMap;
 
@@ -36,6 +37,35 @@ fn aliases_are_live_and_outputs_are_fresh() {
 }
 
 #[test]
+fn validated_constructor_checks_tuple_before_dict_and_preserves_handles() {
+    let dict_called = Rc::new(Cell::new(false));
+    let dict_called_in_provider = dict_called.clone();
+    let error = PyArgs::<String, i32>::try_from_shared_providers(
+        || Err(SourceError::new(SourceErrorClass::AssertionError, "args")),
+        move || {
+            dict_called_in_provider.set(true);
+            Err(SourceError::new(SourceErrorClass::AssertionError, "kwargs"))
+        },
+    )
+    .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::AssertionError);
+    assert_eq!(error.message, "args");
+    assert!(!dict_called.get());
+
+    let original_args: jax::_src::util::PyArgsTuple<i32> =
+        Arc::from(vec![Arc::new(1)].into_boxed_slice());
+    let original_kwargs = Arc::new(std::sync::RwLock::new(IndexMap::new()));
+    let values: PyArgs<String, i32> = PyArgs::try_from_shared_providers(
+        || Ok(original_args.clone()),
+        || Ok(original_kwargs.clone()),
+    )
+    .unwrap();
+    let (args, kwargs) = values.args_kwargs();
+    assert!(Arc::ptr_eq(&args, &original_args));
+    assert!(Arc::ptr_eq(&kwargs, &original_kwargs));
+}
+
+#[test]
 fn function_and_macro_forms_share_the_pyargs_core() {
     let values = PyArgs::new([1], kwargs(&[]));
     let direct = jax::_src::util::py_args_map(&values, |value| Ok(Arc::new(*value + 1))).unwrap();
@@ -61,6 +91,54 @@ fn map_order_and_callback_failure_are_source_ordered() {
         .unwrap_err();
     assert_eq!(error.class, SourceErrorClass::ProviderError);
     assert_eq!(*calls.borrow(), [1, 2, 3]);
+}
+
+#[test]
+fn typed_output_inserts_each_key_before_later_callbacks() {
+    #[derive(Debug, Eq, PartialEq)]
+    struct OrderingKey {
+        name: &'static str,
+        events: Rc<RefCell<Vec<&'static str>>>,
+    }
+    impl std::hash::Hash for OrderingKey {
+        fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+            self.events.borrow_mut().push(self.name);
+            self.name.hash(state);
+        }
+    }
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut input = IndexMap::new();
+    input.insert(
+        OrderingKey {
+            name: "hash-a",
+            events: events.clone(),
+        },
+        1,
+    );
+    input.insert(
+        OrderingKey {
+            name: "hash-b",
+            events: events.clone(),
+        },
+        2,
+    );
+    let values = PyArgs::new([], input);
+    events.borrow_mut().clear();
+    let callback_events = events.clone();
+    values
+        .map(move |value| {
+            callback_events.borrow_mut().push(if *value == 1 {
+                "callback-a"
+            } else {
+                "callback-b"
+            });
+            Ok(value)
+        })
+        .unwrap();
+    assert_eq!(
+        *events.borrow(),
+        ["callback-a", "hash-a", "callback-b", "hash-b"]
+    );
 }
 
 struct FailingDictProvider {
@@ -138,6 +216,56 @@ fn map2_wraps_positional_exhaustion_but_not_keyword_exhaustion() {
         .map2([9], |value, next| Ok(Arc::new(*value + next)))
         .unwrap_err();
     assert_eq!(error.class, SourceErrorClass::StopIteration);
+}
+
+fn stop_error(message: &str) -> SourceError {
+    SourceError::new(SourceErrorClass::StopIteration, message)
+}
+
+#[test]
+fn positional_stopiteration_from_callbacks_and_masks_gets_pep479_cause() {
+    let positional = PyArgs::new([1], kwargs(&[("a", 2)]));
+    let error = positional
+        .map(|_| Err(stop_error("map callback")))
+        .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::RuntimeError);
+    assert_eq!(error.message, "generator raised StopIteration");
+    assert_eq!(error.cause().unwrap().to_string(), "map callback");
+
+    let error = positional
+        .map2([9, 10], |_, _| Err(stop_error("map2 callback")))
+        .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::RuntimeError);
+    assert_eq!(error.cause().unwrap().to_string(), "map2 callback");
+
+    struct ErrorMask;
+    impl PyArgsMaskProvider<bool> for ErrorMask {
+        fn len(&self) -> Result<usize, SourceError> {
+            Ok(2)
+        }
+
+        fn iter(&self) -> Result<jax::_src::util::PyArgsMaskIter<'_, bool>, SourceError> {
+            Ok(Box::new(std::iter::once(Err(stop_error("mask item")))))
+        }
+    }
+    let error = positional
+        .filter_with_mask_provider(&ErrorMask, Ok)
+        .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::RuntimeError);
+    assert_eq!(error.cause().unwrap().to_string(), "mask item");
+
+    let error = positional
+        .filter_with_mask_provider(&[true, true], |_| Err(stop_error("truthy")))
+        .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::RuntimeError);
+    assert_eq!(error.cause().unwrap().to_string(), "truthy");
+
+    let keyword = PyArgs::new([], kwargs(&[("a", 2)]));
+    let error = keyword
+        .filter_with_mask_provider(&[true], |_| Err(stop_error("keyword truthy")))
+        .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::StopIteration);
+    assert_eq!(error.message, "keyword truthy");
 }
 
 #[test]
@@ -267,6 +395,49 @@ impl EqProtocol for ProtocolKey {
     }
 }
 
+#[derive(Debug)]
+struct CountingKey {
+    id: i32,
+    calls: Arc<AtomicUsize>,
+}
+
+impl std::hash::Hash for CountingKey {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        0_i32.hash(state);
+    }
+}
+impl PartialEq for CountingKey {
+    fn eq(&self, _other: &Self) -> bool {
+        true
+    }
+}
+impl Eq for CountingKey {}
+impl HashProtocol for CountingKey {
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        Ok(0)
+    }
+}
+impl EqProtocol for CountingKey {
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        Ok(self.id == other.id)
+    }
+}
+
+struct SourceRelationProvider {
+    entries: Vec<(Arc<CountingKey>, Arc<i32>)>,
+}
+
+impl PyArgsDictProvider<CountingKey, i32> for SourceRelationProvider {
+    fn len(&self) -> Result<usize, SourceError> {
+        Ok(self.entries.len())
+    }
+
+    fn items(&self) -> Result<jax::_src::util::PyArgsDictIter<'_, CountingKey, i32>, SourceError> {
+        Ok(Box::new(self.entries.iter().cloned().map(Ok)))
+    }
+}
+
 #[test]
 fn protocol_output_failure_stops_before_later_callbacks() {
     let mut input = IndexMap::new();
@@ -340,4 +511,36 @@ fn protocol_filter_output_failure_stops_before_later_mask_items() {
     // The first truthiness item is consumed before the first output insertion;
     // the second item is never reached after the protocol failure.
     assert_eq!(mask_items.get(), 1);
+}
+
+#[test]
+fn protocol_output_caches_hashes_and_uses_source_equality() {
+    let first_calls = Arc::new(AtomicUsize::new(0));
+    let second_calls = Arc::new(AtomicUsize::new(0));
+    let provider = SourceRelationProvider {
+        entries: vec![
+            (
+                Arc::new(CountingKey {
+                    id: 1,
+                    calls: first_calls.clone(),
+                }),
+                Arc::new(1),
+            ),
+            (
+                Arc::new(CountingKey {
+                    id: 2,
+                    calls: second_calls.clone(),
+                }),
+                Arc::new(2),
+            ),
+        ],
+    };
+    let values = PyArgs::<CountingKey, i32>::new([], IndexMap::new());
+    let output = values.map_with_dict_provider(&provider, Ok).unwrap();
+    assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(second_calls.load(Ordering::SeqCst), 1);
+    let items = output.items().unwrap();
+    assert_eq!(items.len(), 2);
+    assert_eq!(*items[0].1, 1);
+    assert_eq!(*items[1].1, 2);
 }

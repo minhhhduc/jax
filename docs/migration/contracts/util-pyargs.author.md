@@ -12,11 +12,23 @@ the original handles. `PyArgsDictProvider` and `PyArgsMaskProvider` are the
 narrow boxed-iterator seams for dynamic providers; they preserve provider
 errors and acquisition/iteration order without introducing a Python runtime.
 
+Typed operations return the typed `PyArgs`; provider/protocol operations return
+`PyArgsProtocol`, whose ordered entries retain each incoming source hash and
+never recollect through Rust `Hash`/`Eq`. Source-equal keys retain their first
+key identity and receive the latest value. Existing hashes are cached, so a
+later insertion never rehashes an earlier key.
+
 `map2` creates the source iterator first, consumes exactly one item per value,
-and distinguishes positional generator exhaustion (`RuntimeError` with a
-`StopIteration` cause) from keyword-comprehension exhaustion (`StopIteration`).
-Mask length is read before iterator creation and truthiness is invoked only for
-reached items. Output maps are fresh insertion-ordered maps.
+and distinguishes positional generator exhaustion and positional callback or
+truthiness `StopIteration` (`RuntimeError` with the original cause) from
+keyword-comprehension exhaustion (`StopIteration`). Mask length is read before
+iterator creation and truthiness is invoked only for reached items. Output
+maps are fresh insertion-ordered maps.
+
+`try_from_shared_providers` performs the tuple provider validation before the
+dictionary provider validation and stores both original handles only after both
+checks succeed. The owned `new` constructor remains a separate typed Rust
+convenience constructor.
 
 The provider seam remains active for arbitrary dict subclasses and arbitrary
 mask truthiness providers. The attribute-property macro for `args_kwargs` is
