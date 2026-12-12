@@ -1,17 +1,41 @@
+use std::cell::RefCell;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
+use std::rc::Rc;
 
 use num_bigint::BigInt;
 
-use jax::_src::core::SourceErrorClass;
+use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::source_info_util::{
     NameStack, NameStackEntry, Scope, Transform, new_name_stack, new_name_stack_with_name,
 };
+use jax::_src::util::IndexProtocol;
 
 fn hash<T: Hash>(value: &T) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
+}
+
+struct RecordingIndex {
+    label: &'static str,
+    value: BigInt,
+    events: Rc<RefCell<Vec<&'static str>>>,
+    fails: bool,
+}
+
+impl IndexProtocol for RecordingIndex {
+    fn source_index(&self) -> Result<BigInt, SourceError> {
+        self.events.borrow_mut().push(self.label);
+        if self.fails {
+            Err(SourceError::new(
+                SourceErrorClass::ProviderError,
+                format!("{} failed", self.label),
+            ))
+        } else {
+            Ok(self.value.clone())
+        }
+    }
 }
 
 fn names(stack: &NameStack) -> Vec<String> {
@@ -72,6 +96,27 @@ fn empty_and_unicode_names_follow_source_behavior() {
     assert_eq!(
         format!("{:?}", new_name_stack_with_name("δοκιμή")),
         "NameStack(stack=(Scope(name='δοκιμή'),))"
+    );
+}
+
+#[test]
+fn name_stack_repr_uses_python_tuple_comma_rules_and_python_repr_quotes() {
+    let one = NameStack::new().extend("a'b");
+    let two = one
+        .clone()
+        .transform("\u{03b4}\u{03bf}\u{03ba}\u{03b9}\u{03bc}\u{03ae}");
+    let three = two.clone().extend("line\nnext");
+    assert_eq!(
+        format!("{one:?}"),
+        "NameStack(stack=(Scope(name=\"a'b\"),))"
+    );
+    assert_eq!(
+        format!("{two:?}"),
+        "NameStack(stack=(Scope(name=\"a'b\"), Transform(name='\u{03b4}\u{03bf}\u{03ba}\u{03b9}\u{03bc}\u{03ae}')))"
+    );
+    assert_eq!(
+        format!("{three:?}"),
+        "NameStack(stack=(Scope(name=\"a'b\"), Transform(name='\u{03b4}\u{03bf}\u{03ba}\u{03b9}\u{03bc}\u{03ae}'), Scope(name='line\\nnext')))"
     );
 }
 
@@ -147,6 +192,70 @@ fn zero_slice_step_is_a_source_value_error() {
     let error = stack.slice(None, None, Some(&zero)).unwrap_err();
     assert_eq!(error.class, SourceErrorClass::ValueError);
     assert_eq!(error.to_string(), "slice step cannot be zero");
+}
+
+#[test]
+fn fallible_slice_bounds_follow_step_start_stop_provider_order() {
+    let stack = new_name_stack_with_name("a")
+        .extend("b")
+        .extend("c")
+        .extend("d");
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let start = RecordingIndex {
+        label: "start",
+        value: BigInt::from(1_i32),
+        events: events.clone(),
+        fails: false,
+    };
+    let stop = RecordingIndex {
+        label: "stop",
+        value: BigInt::from(3_i32),
+        events: events.clone(),
+        fails: false,
+    };
+    let step = RecordingIndex {
+        label: "step",
+        value: BigInt::from(1_i32),
+        events: events.clone(),
+        fails: false,
+    };
+    assert_eq!(
+        names(
+            &stack
+                .slice_protocol(Some(&start), Some(&stop), Some(&step))
+                .unwrap()
+        ),
+        ["scope:b", "scope:c"]
+    );
+    assert_eq!(&*events.borrow(), &["step", "start", "stop"]);
+}
+
+#[test]
+fn fallible_slice_bound_errors_stop_in_source_order_and_preserve_source_error() {
+    let stack = new_name_stack_with_name("a");
+    for (failed_label, expected_events) in [
+        ("step", vec!["step"]),
+        ("start", vec!["step", "start"]),
+        ("stop", vec!["step", "start", "stop"]),
+    ] {
+        let events = Rc::new(RefCell::new(Vec::new()));
+        let make = |label| RecordingIndex {
+            label,
+            value: BigInt::from(0_i32),
+            events: events.clone(),
+            fails: label == failed_label,
+        };
+        let error = stack
+            .slice_protocol(
+                Some(&make("start")),
+                Some(&make("stop")),
+                Some(&make("step")),
+            )
+            .unwrap_err();
+        assert_eq!(error.class, SourceErrorClass::ProviderError);
+        assert_eq!(error.to_string(), format!("{failed_label} failed"));
+        assert_eq!(&*events.borrow(), &expected_events);
+    }
 }
 
 #[test]
