@@ -104,8 +104,8 @@ impl Drop for ReentrantDropAval {
 struct TestFlatTree;
 
 impl FlatTreeProvider for TestFlatTree {
-    fn unflatten(&self, values: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
-        Ok(Arc::new(values.len()))
+    fn unflatten(&self, values: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(values.to_vec())
     }
 
     fn flatten(
@@ -116,6 +116,48 @@ impl FlatTreeProvider for TestFlatTree {
             values,
             metadata: Arc::new("tree"),
         })
+    }
+}
+
+struct OrderedFlatTree {
+    events: Arc<Mutex<Vec<&'static str>>>,
+    fail: bool,
+}
+
+impl FlatTreeProvider for OrderedFlatTree {
+    fn unflatten(&self, values: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        self.events.lock().unwrap().push("unflatten");
+        if self.fail {
+            return Err(CoreIrError::UnsupportedProvider {
+                operation: "test_unflatten",
+            });
+        }
+        Ok(values.to_vec())
+    }
+
+    fn flatten(
+        &self,
+        values: Vec<CoreIrValue>,
+    ) -> Result<jax::_src::core::FlatTreeValues, CoreIrError> {
+        Ok(jax::_src::core::FlatTreeValues {
+            values,
+            metadata: Arc::new("ordered-tree"),
+        })
+    }
+}
+
+struct RaiseAval {
+    events: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl AbstractValue for RaiseAval {
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok("raise".to_owned())
+    }
+
+    fn raise_val(&self, values: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
+        self.events.lock().unwrap().push("raise_val");
+        Ok(Arc::new(values.len()))
     }
 }
 
@@ -208,7 +250,7 @@ fn source_self_defaults_return_the_existing_handle_and_flat_tree_calls_are_real(
         *handle
             .raise_val2(&tree, &[Arc::clone(&value)])
             .unwrap()
-            .downcast::<usize>()
+            .downcast::<i32>()
             .unwrap(),
         1
     );
@@ -233,7 +275,7 @@ fn source_errors_keep_not_implemented_arity_and_repr_boundaries() {
     let two: Vec<CoreIrValue> = vec![Arc::new(1_i32), Arc::new(2_i32)];
     assert_eq!(
         handle.raise_val(&two).unwrap_err().to_string(),
-        "too many values to unpack (expected 1, got 2)"
+        "too many values to unpack (expected 1)"
     );
 
     let var = Var::new(FailingAval);
@@ -261,6 +303,43 @@ fn replacing_aval_drops_old_provider_after_releasing_var_lock() {
     *var_slot.lock().unwrap() = Some(var.clone());
     var.set_aval(TestAval { label: "new" });
     assert_eq!(*observed.lock().unwrap(), Some(true));
+}
+
+#[test]
+fn raise_val2_unflattens_before_invoking_the_aval_and_stops_on_provider_error() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let aval = AbstractValueRef::new(RaiseAval {
+        events: Arc::clone(&events),
+    });
+    let provider = OrderedFlatTree {
+        events: Arc::clone(&events),
+        fail: false,
+    };
+    let value: CoreIrValue = Arc::new(1_i32);
+    assert_eq!(
+        *aval
+            .raise_val2(&provider, &[value])
+            .unwrap()
+            .downcast::<usize>()
+            .unwrap(),
+        1
+    );
+    assert_eq!(&*events.lock().unwrap(), &["unflatten", "raise_val"]);
+
+    let failed_events = Arc::new(Mutex::new(Vec::new()));
+    let failed_aval = AbstractValueRef::new(RaiseAval {
+        events: Arc::clone(&failed_events),
+    });
+    let failed_provider = OrderedFlatTree {
+        events: Arc::clone(&failed_events),
+        fail: true,
+    };
+    assert!(
+        failed_aval
+            .raise_val2(&failed_provider, &[Arc::new(1_i32)])
+            .is_err()
+    );
+    assert_eq!(&*failed_events.lock().unwrap(), &["unflatten"]);
 }
 
 #[test]

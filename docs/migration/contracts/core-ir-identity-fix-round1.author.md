@@ -9,11 +9,12 @@ This follow-up addresses the independent review of commit
   an `Arc` handle clone. Provider implementations cannot turn a no-op into a
   fresh provider allocation.
 - `FlatTreeProvider` is required for `raise_val2`/`lower_val2`; the methods
-  call `unflatten` and `flatten` in source order and preserve provider-owned
-  metadata in `FlatTreeValues`.
+  call `unflatten`, then the aval's `raise_val`, and call `lower_val` before
+  provider `flatten`, preserving provider-owned metadata in `FlatTreeValues`.
 - Required override errors expose source `NotImplementedError` metadata and
   display exactly `must override`. `raise_val` uses source zero/multiple
-  unpacking `ValueError` messages.
+  unpacking `ValueError` messages, including the source's distinct
+  too-many-values text.
 - `str_short`, `Var::try_repr`, and `VarNameContext::var_name` are fallible
   and preserve `SourceError` class/message/cause. Formatting traits provide
   only an explicitly marked diagnostic fallback because `fmt` cannot return a
