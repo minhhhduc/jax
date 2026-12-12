@@ -241,7 +241,7 @@ fn fallible_slice_bound_errors_stop_in_source_order_and_preserve_source_error() 
         let events = Rc::new(RefCell::new(Vec::new()));
         let make = |label| RecordingIndex {
             label,
-            value: BigInt::from(0_i32),
+            value: BigInt::from(if label == "step" { 1_i32 } else { 0_i32 }),
             events: events.clone(),
             fails: label == failed_label,
         };
@@ -256,6 +256,36 @@ fn fallible_slice_bound_errors_stop_in_source_order_and_preserve_source_error() 
         assert_eq!(error.to_string(), format!("{failed_label} failed"));
         assert_eq!(&*events.borrow(), &expected_events);
     }
+}
+
+#[test]
+fn fallible_zero_step_returns_before_start_or_stop_provider_calls() {
+    let stack = new_name_stack_with_name("x");
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let start = RecordingIndex {
+        label: "start",
+        value: BigInt::from(0_i32),
+        events: events.clone(),
+        fails: true,
+    };
+    let stop = RecordingIndex {
+        label: "stop",
+        value: BigInt::from(1_i32),
+        events: events.clone(),
+        fails: true,
+    };
+    let step = RecordingIndex {
+        label: "step",
+        value: BigInt::from(0_i32),
+        events: events.clone(),
+        fails: false,
+    };
+    let error = stack
+        .slice_protocol(Some(&start), Some(&stop), Some(&step))
+        .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(error.to_string(), "slice step cannot be zero");
+    assert_eq!(&*events.borrow(), &["step"]);
 }
 
 #[test]

@@ -42,7 +42,8 @@ slice path.
 The infallible `PyIndex` path and fallible `IndexProtocol` path share the same
 arbitrary-precision normalization. `slice_protocol` converts providers in
 source order (step, start, stop), returns the original `SourceError` without
-normalization on failure, and only then applies zero-step validation and
+normalization on failure. A converted zero step returns immediately before
+start or stop providers are queried; otherwise the shared normalizer applies
 clamping.
 
 ## Untranslated remainder
