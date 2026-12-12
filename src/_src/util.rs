@@ -774,6 +774,16 @@ impl PyArgsMaskProvider<bool> for Vec<bool> {
     }
 }
 
+impl<const N: usize> PyArgsMaskProvider<bool> for [bool; N] {
+    fn len(&self) -> Result<usize, SourceError> {
+        Ok(N)
+    }
+
+    fn iter(&self) -> Result<PyArgsMaskIter<'_, bool>, SourceError> {
+        Ok(Box::new(self.as_slice().iter().copied().map(Ok)))
+    }
+}
+
 /// A source-shaped `(args, kwargs)` container.
 ///
 /// `kwargs` remains a shared mutable dictionary alias.  All operations read
