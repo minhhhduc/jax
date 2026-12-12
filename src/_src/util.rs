@@ -11,6 +11,7 @@ use std::collections::HashSet;
 use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::marker::PhantomData;
 use std::sync::{Arc, RwLock};
 
 use indexmap::IndexMap;
@@ -20,6 +21,8 @@ use num_bigint::{BigInt, BigUint};
 use super::core::{
     CoreIrValue, ShapeDimensionInput, ShapeIndexError, SourceError, SourceErrorClass,
 };
+
+pub use jax_macros::property;
 
 /// The source-level failure category raised by a sequence helper.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -291,6 +294,163 @@ fn biguint_to_u64(value: &BigUint) -> u64 {
 pub struct UtilError {
     class: UtilErrorClass,
     message: String,
+}
+
+/// The source descriptor kind retained by a typed property declaration.
+///
+/// `Cached` records only the source decorator classification.  It does not
+/// provide storage or invalidation; those source semantics remain an active
+/// implementation boundary.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PropertyKind {
+    ReadOnly,
+    Cached,
+}
+
+/// Stable declaration metadata for a property getter.
+///
+/// The declaration string is a source-span family key.  It is deliberately
+/// independent of a Rust type name so generic monomorphizations of one
+/// declaration retain one semantic identity.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PropertyGetterIdentity {
+    declaration: &'static str,
+    name: &'static str,
+}
+
+impl PropertyGetterIdentity {
+    pub const fn new(declaration: &'static str, name: &'static str) -> Self {
+        Self { declaration, name }
+    }
+
+    pub const fn declaration(&self) -> &'static str {
+        self.declaration
+    }
+
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+/// A typed, read-only source descriptor retaining the original getter value.
+///
+/// `Getter` is intentionally a concrete function item/pointer type selected
+/// by the attribute expansion.  No erased callback, allocation, or registry
+/// is involved.  The descriptor constructor never invokes `getter`.
+#[derive(Clone, Copy)]
+pub struct PropertyDescriptor<Owner, Getter> {
+    identity: PropertyGetterIdentity,
+    kind: PropertyKind,
+    getter: Option<Getter>,
+    _owner: PhantomData<fn(&Owner)>,
+}
+
+impl<Owner, Getter> fmt::Debug for PropertyDescriptor<Owner, Getter> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PropertyDescriptor")
+            .field("identity", &self.identity)
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl<Owner, Getter> PartialEq for PropertyDescriptor<Owner, Getter> {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
+impl<Owner, Getter> Eq for PropertyDescriptor<Owner, Getter> {}
+
+impl<Owner, Getter> Hash for PropertyDescriptor<Owner, Getter> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.identity.hash(state);
+    }
+}
+
+impl<Owner, Getter> PropertyDescriptor<Owner, Getter> {
+    pub const fn read_only(declaration: &'static str, name: &'static str, getter: Getter) -> Self {
+        Self::from_optional_getter(declaration, name, PropertyKind::ReadOnly, Some(getter))
+    }
+
+    pub const fn cached(declaration: &'static str, name: &'static str, getter: Getter) -> Self {
+        Self::from_optional_getter(declaration, name, PropertyKind::Cached, Some(getter))
+    }
+
+    /// Construct descriptor metadata with an optional typed getter.
+    ///
+    /// A missing getter is intentionally retained until [`_original_func`]
+    /// performs the source-shaped unwrap.
+    pub const fn from_optional_getter(
+        declaration: &'static str,
+        name: &'static str,
+        kind: PropertyKind,
+        getter: Option<Getter>,
+    ) -> Self {
+        Self {
+            identity: PropertyGetterIdentity::new(declaration, name),
+            kind,
+            getter,
+            _owner: PhantomData,
+        }
+    }
+
+    pub const fn identity(&self) -> PropertyGetterIdentity {
+        self.identity
+    }
+
+    pub const fn kind(&self) -> PropertyKind {
+        self.kind
+    }
+
+    /// Borrow the actual typed getter value stored by this descriptor.
+    pub const fn getter(&self) -> Option<&Getter> {
+        self.getter.as_ref()
+    }
+
+    /// Adapt this descriptor to the source `_original_func` carrier.
+    pub const fn as_callable(&self) -> PropertyCallable<'_, Getter> {
+        match self.kind {
+            PropertyKind::ReadOnly => PropertyCallable::Property {
+                fget: self.getter.as_ref(),
+            },
+            PropertyKind::Cached => PropertyCallable::CachedProperty {
+                func: self.getter.as_ref(),
+            },
+        }
+    }
+}
+
+/// Typed source-shaped callable input accepted by [`_original_func`].
+///
+/// The variants hold references to the actual callable values.  A missing
+/// property getter is represented explicitly so construction can succeed and
+/// the source assertion is raised only when unwrapping is requested.
+pub enum PropertyCallable<'a, F: ?Sized> {
+    Function(&'a F),
+    Property { fget: Option<&'a F> },
+    CachedProperty { func: Option<&'a F> },
+}
+
+/// Return the original callable represented by a source function/property.
+pub fn _original_func<'a, F: ?Sized>(
+    callable: PropertyCallable<'a, F>,
+) -> Result<&'a F, SourceError> {
+    match callable {
+        PropertyCallable::Function(function)
+        | PropertyCallable::CachedProperty {
+            func: Some(function),
+        }
+        | PropertyCallable::Property {
+            fget: Some(function),
+        } => Ok(function),
+        PropertyCallable::Property { fget: None }
+        | PropertyCallable::CachedProperty { func: None } => Err(SourceError::new(
+            super::core::SourceErrorClass::AssertionError,
+            "",
+        )),
+    }
 }
 
 impl UtilError {
