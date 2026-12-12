@@ -14,8 +14,8 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, RwLock};
 
 use indexmap::IndexMap;
-use num_bigint::BigInt;
 use num_bigint::Sign;
+use num_bigint::{BigInt, BigUint};
 
 use super::core::{CoreIrValue, ShapeDimensionInput, ShapeIndexError, SourceError};
 
@@ -30,6 +30,226 @@ pub enum UtilErrorClass {
     StopIteration,
     /// A division by zero was requested.
     ZeroDivisionError,
+}
+
+/// The integer/float input family accepted by [`pprint_bytes`].
+#[derive(Clone, Debug)]
+pub enum PprintBytesInput {
+    Integer(BigInt),
+    Float(f64),
+}
+
+impl From<BigInt> for PprintBytesInput {
+    fn from(value: BigInt) -> Self {
+        Self::Integer(value)
+    }
+}
+
+impl From<f64> for PprintBytesInput {
+    fn from(value: f64) -> Self {
+        Self::Float(value)
+    }
+}
+
+macro_rules! impl_pprint_bytes_integer {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl From<$ty> for PprintBytesInput {
+                fn from(value: $ty) -> Self {
+                    Self::Integer(BigInt::from(value))
+                }
+            }
+        )+
+    };
+}
+
+impl_pprint_bytes_integer!(
+    i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
+);
+
+/// Source-shaped failures from `pprint_bytes`.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PprintBytesErrorClass {
+    IndexError,
+    ValueError,
+    OverflowError,
+}
+
+/// Source-shaped failures from `pprint_bytes`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PprintBytesError {
+    IndexError { message: String },
+    ValueError { message: String },
+    OverflowError { message: String },
+}
+
+impl PprintBytesError {
+    pub const fn class(&self) -> PprintBytesErrorClass {
+        match self {
+            Self::IndexError { .. } => PprintBytesErrorClass::IndexError,
+            Self::ValueError { .. } => PprintBytesErrorClass::ValueError,
+            Self::OverflowError { .. } => PprintBytesErrorClass::OverflowError,
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        match self {
+            Self::IndexError { message }
+            | Self::ValueError { message }
+            | Self::OverflowError { message } => message,
+        }
+    }
+}
+
+impl fmt::Display for PprintBytesError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.message())
+    }
+}
+
+impl Error for PprintBytesError {}
+
+const PPRINT_BYTES_PREFIXES: [&str; 5] = ["", "K", "M", "G", "T"];
+const PPRINT_BYTES_INTEGER_DIVISION_OVERFLOW: &str =
+    "integer division result too large for a float";
+
+/// Render a byte count using the pinned source's logarithmic SI prefixes.
+///
+/// The logarithm and true-division stages intentionally remain floating-point
+/// operations. In particular, negative exponents use Python tuple indexing
+/// (including its negative-index behavior) rather than a threshold table.
+pub fn pprint_bytes<N>(num_bytes: N) -> Result<String, PprintBytesError>
+where
+    N: Into<PprintBytesInput>,
+{
+    let num_bytes = num_bytes.into();
+    match &num_bytes {
+        PprintBytesInput::Integer(value) if value <= &BigInt::from(0_u8) => {
+            return Ok("0.00B".to_owned());
+        }
+        PprintBytesInput::Float(value) if *value <= 0.0 => return Ok("0.00B".to_owned()),
+        _ => {}
+    }
+
+    let exponent = match &num_bytes {
+        PprintBytesInput::Integer(value) => bigint_log_base_1000(value).floor() as i32,
+        PprintBytesInput::Float(value) => {
+            if value.is_nan() {
+                return Err(PprintBytesError::ValueError {
+                    message: "cannot convert float NaN to integer".to_owned(),
+                });
+            }
+            if value.is_infinite() {
+                return Err(PprintBytesError::OverflowError {
+                    message: "cannot convert float infinity to integer".to_owned(),
+                });
+            }
+            (value.ln() / 1000.0_f64.ln()).floor() as i32
+        }
+    }
+    .min(PPRINT_BYTES_PREFIXES.len() as i32 - 1);
+
+    let prefix_index = if exponent < 0 {
+        PPRINT_BYTES_PREFIXES.len() as i32 + exponent
+    } else {
+        exponent
+    };
+    let Some(prefix) = PPRINT_BYTES_PREFIXES.get(prefix_index as usize) else {
+        return Err(PprintBytesError::IndexError {
+            message: "tuple index out of range".to_owned(),
+        });
+    };
+
+    let scaled_value = match num_bytes {
+        PprintBytesInput::Integer(value) => bigint_true_divide(&value, exponent)?,
+        PprintBytesInput::Float(value) => value / 1000.0_f64.powi(exponent),
+    };
+    Ok(format!("{scaled_value:.2}{prefix}B"))
+}
+
+fn bigint_log_base_1000(value: &BigInt) -> f64 {
+    let (_, bytes) = value.to_bytes_be();
+    let magnitude = BigUint::from_bytes_be(&bytes);
+    let (mantissa, exponent) = bigint_frexp_parts(&magnitude);
+    let natural_log = (exponent as f64).mul_add(2.0_f64.ln(), mantissa.ln());
+    natural_log / 1000.0_f64.ln()
+}
+
+fn bigint_frexp_parts(magnitude: &BigUint) -> (f64, u64) {
+    let bits = magnitude.bits();
+    if bits <= 53 {
+        let exponent = bits.saturating_sub(1);
+        return (
+            biguint_to_u64(magnitude) as f64 / 2.0_f64.powi(exponent as i32),
+            exponent,
+        );
+    }
+
+    let shift = bits - 53;
+    let mut top = magnitude >> shift;
+    let remainder = magnitude - (&top << shift);
+    let half = BigUint::from(1_u8) << (shift - 1);
+    if remainder > half
+        || (remainder == half && (&top & BigUint::from(1_u8)) != BigUint::from(0_u8))
+    {
+        top += BigUint::from(1_u8);
+    }
+    let exponent = if top == (BigUint::from(1_u8) << 53) {
+        top >>= 1;
+        bits
+    } else {
+        bits - 1
+    };
+    (biguint_to_u64(&top) as f64 / 2.0_f64.powi(52), exponent)
+}
+
+fn bigint_true_divide(value: &BigInt, exponent: i32) -> Result<f64, PprintBytesError> {
+    let denominator = BigInt::from(1000_u32).pow(exponent as u32);
+    let quotient = value / &denominator;
+    let remainder = value % &denominator;
+    let quotient_float =
+        bigint_to_f64_checked(&quotient).ok_or_else(|| PprintBytesError::OverflowError {
+            message: PPRINT_BYTES_INTEGER_DIVISION_OVERFLOW.to_owned(),
+        })?;
+    let remainder_float = biguint_to_u64(remainder.magnitude()) as f64 / 1000.0_f64.powi(exponent);
+    let result = quotient_float + remainder_float;
+    if result.is_finite() {
+        Ok(result)
+    } else {
+        Err(PprintBytesError::OverflowError {
+            message: PPRINT_BYTES_INTEGER_DIVISION_OVERFLOW.to_owned(),
+        })
+    }
+}
+
+fn bigint_to_f64_checked(value: &BigInt) -> Option<f64> {
+    let (sign, bytes) = value.to_bytes_be();
+    let magnitude = BigUint::from_bytes_be(&bytes);
+    if magnitude == BigUint::from(0_u8) {
+        return Some(0.0);
+    }
+    let bits = magnitude.bits();
+    if bits > 1024 {
+        return None;
+    }
+    if bits == 1024 {
+        let max = (BigUint::from(1_u8) << 1024) - (BigUint::from(1_u8) << 971);
+        if magnitude > max {
+            return None;
+        }
+    }
+    let (mantissa, exponent) = bigint_frexp_parts(&magnitude);
+    let value = mantissa * 2.0_f64.powi(exponent as i32);
+    Some(if sign == Sign::Minus { -value } else { value })
+}
+
+fn biguint_to_u64(value: &BigUint) -> u64 {
+    value
+        .to_bytes_be()
+        .into_iter()
+        .fold(0_u64, |accumulator, byte| {
+            (accumulator << 8) | u64::from(byte)
+        })
 }
 
 /// A bounded sequence-helper error retaining its Python-like class.
