@@ -33,7 +33,7 @@ whose deleter is invoked by native code exactly once per successful value.
 
 The C fixture covers every exported ABI offset/size probe, all option kinds,
 null create-options for zero inputs, empty values, callback success/error paths
-for get/try-get/put, SDK `OK` callback errors, and fail-closed malformed
+for get/try-get/put, non-null code-OK pointer diagnostics, and fail-closed malformed
 callback-error materialization. It also covers non-null error output ignored on
 create failure, null success output, short-table and both operation-slot
 validation, callback-state retention through destroy, exact deleter counts, and
