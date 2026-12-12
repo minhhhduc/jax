@@ -130,6 +130,7 @@ dependencies = [
 name = "rust-jax"
 version = "0.1.0"
 dependencies = [
+ "indexmap",
  "inventory",
  "jax-macros",
  "libc",

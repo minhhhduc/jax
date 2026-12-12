@@ -44,7 +44,12 @@ macro_rules! mem_space_to_kind {
     ($space:expr $(,)?) => {{ $crate::_src::core::mem_space_to_kind($space) }};
 }
 
+#[macro_export]
+macro_rules! last_used {
+    ($jaxpr:expr $(,)?) => {{ $crate::_src::core::last_used($jaxpr) }};
+}
+
 pub use crate::{
     canonicalize_dim, canonicalize_shape, gensym, is_constant_dim, is_dim, is_symbolic_dim,
-    mem_kind_to_space, mem_space_to_kind,
+    last_used, mem_kind_to_space, mem_space_to_kind,
 };
