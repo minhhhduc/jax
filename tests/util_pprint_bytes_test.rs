@@ -56,6 +56,27 @@ fn huge_integer_log_is_finite_but_true_division_reports_overflow() {
 }
 
 #[test]
+fn huge_integer_true_division_rounds_the_exact_rational_once() {
+    let numerator =
+        ((BigInt::from(1_u64) << 53) + 1_u8) * 1_000_000_000_000_u64 + 500_000_000_000_u64;
+    assert_eq!(pprint_bytes(numerator).unwrap(), "9007199254740994.00TB");
+}
+
+#[test]
+fn integer_true_division_keeps_the_finite_maximum_at_the_rounding_boundary() {
+    let maximum: BigInt = (BigInt::from(1_u8) << 1024) - (BigInt::from(1_u8) << 971);
+    let scale = BigInt::from(1_000_000_000_000_u64);
+    assert!(pprint_bytes(maximum.clone() * &scale).is_ok());
+    let overflow_threshold = (BigInt::from(1_u8) << 1024) - (BigInt::from(1_u8) << 970);
+    assert_eq!(
+        pprint_bytes(overflow_threshold * scale)
+            .unwrap_err()
+            .class(),
+        PprintBytesErrorClass::OverflowError
+    );
+}
+
+#[test]
 fn function_and_macro_forms_evaluate_the_input_once() {
     let count = Cell::new(0_u8);
     let direct = pprint_bytes({
