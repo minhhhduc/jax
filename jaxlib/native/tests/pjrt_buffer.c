@@ -27,6 +27,7 @@ typedef struct FixtureBuffer {
   size_t num_dims;
   size_t size;
   int deleted;
+  uint8_t bytes[96];
 } FixtureBuffer;
 typedef struct FixtureEvent { int ready; } FixtureEvent;
 
@@ -44,6 +45,7 @@ static int forbidden_after_delete_calls;
 static int ready_event_destroy_calls;
 static int ready_event_calls;
 static int buffer_from_host_buffer_calls;
+static int buffer_to_host_buffer_calls;
 static const void* last_host_data;
 static const int64_t* last_host_dims;
 static size_t last_host_num_dims;
@@ -366,6 +368,9 @@ static PJRT_Error* client_buffer_from_host_buffer(
   last_host_device = args->device;
   last_host_memory = args->memory;
   last_host_layout = args->device_layout;
+  if (mode == 0 && args->data != NULL) {
+    memcpy(buffer_state.bytes, args->data, sizeof(buffer_state.bytes));
+  }
   if (mode == 12) {
     // Failed PJRT calls do not transfer ownership of partial output fields.
     // These sentinels prove the Rust wrapper never attempts to destroy them.
@@ -375,6 +380,27 @@ static PJRT_Error* client_buffer_from_host_buffer(
   }
   args->buffer = mode == 13 ? NULL : (PJRT_Buffer*)&buffer_state;
   args->done_with_host_buffer = mode == 14 ? NULL : (PJRT_Event*)&event_state;
+  return NULL;
+}
+
+static PJRT_Error* buffer_to_host_buffer(PJRT_Buffer_ToHostBuffer_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Buffer_ToHostBuffer_Args_STRUCT_SIZE)
+    return make_error("short buffer to host args");
+  ++buffer_to_host_buffer_calls;
+  if (mode == 15) {
+    args->event = (PJRT_Event*)(uintptr_t)3;
+    return make_error("buffer to host failed");
+  }
+  if (args->dst == NULL) {
+    args->dst_size = sizeof(buffer_state.bytes);
+    args->event = NULL;
+    return NULL;
+  }
+  if (args->dst_size < sizeof(buffer_state.bytes))
+    return make_error("destination too small");
+  memcpy(args->dst, buffer_state.bytes, sizeof(buffer_state.bytes));
+  event_state.ready = 0;
+  args->event = mode == 16 ? NULL : (PJRT_Event*)&event_state;
   return NULL;
 }
 
@@ -419,6 +445,7 @@ static PJRT_Api api = {
     .PJRT_Buffer_Delete = buffer_delete,
     .PJRT_Buffer_IsDeleted = buffer_is_deleted,
     .PJRT_Buffer_ReadyEvent = buffer_ready_event,
+    .PJRT_Buffer_ToHostBuffer = buffer_to_host_buffer,
 };
 
 EXPORT const PJRT_Api* GetPjrtApi(void) {
@@ -435,6 +462,7 @@ EXPORT void pjrt_buffer_fixture_reset(void) {
   ready_event_destroy_calls = 0;
   ready_event_calls = 0;
   buffer_from_host_buffer_calls = 0;
+  buffer_to_host_buffer_calls = 0;
   last_host_data = NULL;
   last_host_dims = NULL;
   last_host_num_dims = 0;
@@ -452,6 +480,7 @@ EXPORT void pjrt_buffer_fixture_reset(void) {
   buffer_state.num_dims = 3;
   buffer_state.size = 96;
   buffer_state.deleted = 0;
+  memset(buffer_state.bytes, 0, sizeof(buffer_state.bytes));
   table_size = PJRT_Api_STRUCT_SIZE;
 }
 EXPORT void pjrt_buffer_fixture_set_mode(int value) { mode = value; }
@@ -470,6 +499,7 @@ EXPORT void pjrt_buffer_fixture_set_null_event_slots(int mask) {
   api.PJRT_Event_Await = (mask & 8) ? NULL : event_await;
   api.PJRT_Buffer_IsOnCpu = (mask & 16) ? NULL : buffer_is_on_cpu;
   api.PJRT_Buffer_Device = (mask & 32) ? NULL : buffer_device;
+  api.PJRT_Buffer_ToHostBuffer = (mask & 64) ? NULL : buffer_to_host_buffer;
 }
 EXPORT PJRT_Buffer* pjrt_buffer_fixture_buffer(void) {
   return (PJRT_Buffer*)&buffer_state;
@@ -487,6 +517,9 @@ EXPORT int pjrt_buffer_fixture_ready_event_destroy_calls(void) {
 EXPORT int pjrt_buffer_fixture_ready_event_calls(void) { return ready_event_calls; }
 EXPORT int pjrt_buffer_fixture_buffer_from_host_buffer_calls(void) {
   return buffer_from_host_buffer_calls;
+}
+EXPORT int pjrt_buffer_fixture_buffer_to_host_buffer_calls(void) {
+  return buffer_to_host_buffer_calls;
 }
 EXPORT const void* pjrt_buffer_fixture_last_host_data(void) {
   return last_host_data;
@@ -520,6 +553,12 @@ EXPORT size_t pjrt_buffer_fixture_buffer_from_host_buffer_slot_offset(void) {
 }
 EXPORT size_t pjrt_buffer_fixture_buffer_from_host_buffer_args_size(void) {
   return PJRT_Client_BufferFromHostBuffer_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_buffer_fixture_buffer_to_host_buffer_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Buffer_ToHostBuffer);
+}
+EXPORT size_t pjrt_buffer_fixture_buffer_to_host_buffer_args_size(void) {
+  return PJRT_Buffer_ToHostBuffer_Args_STRUCT_SIZE;
 }
 EXPORT size_t pjrt_buffer_fixture_api_sizeof(void) { return sizeof(PJRT_Api); }
 EXPORT size_t pjrt_buffer_fixture_buffer_destroy_slot_offset(void) {

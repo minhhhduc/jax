@@ -9,6 +9,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use jaxlib::pjrt_buffer::*;
 use jaxlib::pjrt_client::{PjrtClientError, create_pjrt_client};
+use jaxlib::pjrt_event::{PjrtEventApiError, PjrtEventError, PjrtEventSlot};
 use jaxlib::pjrt_loader::{PjrtApiLoader, PjrtLoaderError};
 
 type Hmodule = *mut c_void;
@@ -178,6 +179,7 @@ fn buffer_probe_constants_match_pinned_header() {
     assert_eq!(PJRT_BUFFER_READY_EVENT_ARGS_SIZE, 32);
     assert_eq!(PJRT_BUFFER_IS_ON_CPU_ARGS_SIZE, 25);
     assert_eq!(PJRT_BUFFER_DEVICE_ARGS_SIZE, 32);
+    assert_eq!(PJRT_BUFFER_TO_HOST_BUFFER_ARGS_SIZE, 56);
     assert_eq!(PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_ARGS_SIZE, 120);
     unsafe {
         type Size = unsafe extern "C" fn() -> usize;
@@ -230,7 +232,160 @@ fn buffer_probe_constants_match_pinned_header() {
             fixture.size_symbol(b"pjrt_buffer_fixture_buffer_from_host_buffer_args_size\0"),
             PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_ARGS_SIZE
         );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_buffer_to_host_buffer_slot_offset\0"),
+            PJRT_BUFFER_TO_HOST_BUFFER_SLOT_OFFSET
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_buffer_to_host_buffer_args_size\0"),
+            PJRT_BUFFER_TO_HOST_BUFFER_ARGS_SIZE
+        );
     }
+}
+
+#[test]
+fn buffer_to_host_buffer_supports_query_copy_and_pending_completion() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (mut loader, client) = client_and_loader(&fixture);
+    let host_data: Vec<u8> = (0..96).map(|value| value as u8).collect();
+    let dims = [96_i64];
+    let input = unsafe {
+        client.buffer_from_host_buffer_raw(
+            host_data.as_ptr().cast(),
+            PjrtBufferType::U8,
+            dims.as_ptr(),
+            dims.len(),
+            std::ptr::null(),
+            0,
+            PjrtHostBufferSemantics::ImmutableOnlyDuringCall,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap();
+    let PjrtBufferFromHostBufferResult {
+        buffer,
+        done_with_host_buffer,
+    } = input;
+    drop(done_with_host_buffer);
+    let query = unsafe { buffer.to_host_buffer_raw(std::ptr::null_mut(), std::ptr::null_mut(), 0) }
+        .unwrap();
+    assert_eq!(query.required_size, 96);
+    assert!(query.event.is_none());
+
+    let mut output = [0_u8; 96];
+    let copy = unsafe {
+        buffer.to_host_buffer_raw(
+            std::ptr::null_mut(),
+            output.as_mut_ptr().cast(),
+            output.len(),
+        )
+    }
+    .unwrap();
+    assert_eq!(copy.required_size, 96);
+    assert_eq!(output, host_data.as_slice());
+    let event = copy.event.unwrap();
+    assert!(!event.is_ready().unwrap());
+    event.await_ready().unwrap();
+    drop(event);
+    drop(buffer);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_buffer_to_host_buffer_calls\0") },
+        2
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_ready_event_destroy_calls\0") },
+        2
+    );
+    drop(client);
+    loader.close().unwrap();
+}
+
+#[test]
+fn buffer_to_host_buffer_reports_size_and_native_errors_without_event_ownership() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (_loader, client) = client_and_loader(&fixture);
+    let raw_buffer = unsafe { fixture.buffer() };
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, raw_buffer) }.unwrap();
+
+    let mut too_small = [0_u8; 1];
+    let error = unsafe {
+        buffer.to_host_buffer_raw(
+            std::ptr::null_mut(),
+            too_small.as_mut_ptr().cast(),
+            too_small.len(),
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(error, PjrtBufferError::Client(_)));
+
+    unsafe { fixture.set_mode(15) };
+    let mut output = [0_u8; 96];
+    let error = unsafe {
+        buffer.to_host_buffer_raw(
+            std::ptr::null_mut(),
+            output.as_mut_ptr().cast(),
+            output.len(),
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(error, PjrtBufferError::Client(_)));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_ready_event_destroy_calls\0") },
+        0
+    );
+}
+
+#[test]
+fn buffer_to_host_buffer_is_deleted_and_slot_guards_precede_foreign_calls() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (_loader, client) = client_and_loader(&fixture);
+    let raw_buffer = unsafe { fixture.buffer() };
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, raw_buffer) }.unwrap();
+    buffer.delete().unwrap();
+    let mut output = [0_u8; 96];
+    assert!(matches!(
+        unsafe {
+            buffer.to_host_buffer_raw(
+                std::ptr::null_mut(),
+                output.as_mut_ptr().cast(),
+                output.len(),
+            )
+        },
+        Err(PjrtBufferError::Deleted {
+            operation: "buffer_to_host_buffer"
+        })
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_buffer_to_host_buffer_calls\0") },
+        0
+    );
+
+    drop(buffer);
+    unsafe { fixture.reset() };
+    unsafe { fixture.set_null_event_slots(1) };
+    let raw_buffer = unsafe { fixture.buffer() };
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, raw_buffer) }.unwrap();
+    let error = unsafe {
+        buffer.to_host_buffer_raw(
+            std::ptr::null_mut(),
+            output.as_mut_ptr().cast(),
+            output.len(),
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        PjrtBufferError::Event(PjrtEventError::Api(
+            PjrtEventApiError::NullFunctionPointer {
+                slot: PjrtEventSlot::Destroy
+            }
+        ))
+    ));
 }
 
 #[test]
