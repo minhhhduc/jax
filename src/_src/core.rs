@@ -1207,12 +1207,35 @@ pub type PrimitiveCallbackGetter = PrimitiveCallbackHandle;
 impl PrimitiveCallbackHandle {
     /// Compare the stable callable identity retained by repeated getters.
     pub fn same_identity(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.entry, &other.entry)
+        match (self.entry.policy, other.entry.policy) {
+            (
+                None | Some(PrimitiveAbstractEvalPolicy::DirectEffectful),
+                None | Some(PrimitiveAbstractEvalPolicy::DirectEffectful),
+            ) => Arc::ptr_eq(&self.entry.callback, &other.entry.callback),
+            (
+                Some(PrimitiveAbstractEvalPolicy::EffectFree),
+                Some(PrimitiveAbstractEvalPolicy::EffectFree),
+            )
+            | (
+                Some(PrimitiveAbstractEvalPolicy::GenericEffectful),
+                Some(PrimitiveAbstractEvalPolicy::GenericEffectful),
+            ) => Arc::ptr_eq(&self.entry, &other.entry),
+            _ => false,
+        }
     }
 
-    /// Return the original callback allocation captured by this handle.
-    pub fn callback(&self) -> PrimitiveCallback {
-        Arc::clone(&self.entry.callback)
+    /// Return the original callback allocation for direct policies.
+    ///
+    /// Wrapper policies intentionally expose no raw callback escape: callers
+    /// must use [`Self::call`] so source effects and owner lifetime apply.
+    pub fn callback(&self) -> Option<PrimitiveCallback> {
+        match self.entry.policy {
+            None | Some(PrimitiveAbstractEvalPolicy::DirectEffectful) => {
+                Some(Arc::clone(&self.entry.callback))
+            }
+            Some(PrimitiveAbstractEvalPolicy::EffectFree)
+            | Some(PrimitiveAbstractEvalPolicy::GenericEffectful) => None,
+        }
     }
 
     /// Borrow the owner retained by this extracted callable.
@@ -1953,13 +1976,13 @@ pub fn primitive_def_effectful_abstract_eval2(
     primitive.def_effectful_abstract_eval2(callback)
 }
 
-/// Extract a registered implementation callback while retaining its owner.
+/// Extract a registered implementation callback with source callback identity.
 pub fn primitive_get_impl(primitive: &Primitive) -> PrimitiveCallbackHandle {
     primitive.get_impl()
 }
 
-/// Extract a registered abstract-evaluation callback while retaining its
-/// owner and effect policy.
+/// Extract a registered abstract-evaluation callback and apply its source
+/// effect policy on invocation.
 pub fn primitive_get_abstract_eval(primitive: &Primitive) -> PrimitiveCallbackHandle {
     primitive.get_abstract_eval()
 }

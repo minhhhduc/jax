@@ -212,7 +212,7 @@ fn registered_getters_keep_identity_and_snapshot_replacements() {
     let first = primitive.get_impl();
     let second = primitive.get_impl();
     assert!(first.same_identity(&second));
-    assert!(Arc::ptr_eq(&first.callback(), &old));
+    assert!(Arc::ptr_eq(&first.callback().unwrap(), &old));
     assert!(Arc::ptr_eq(
         &first.call(&[], &params([])).unwrap(),
         &old_raw
@@ -246,7 +246,7 @@ fn extracted_abstract_getters_preserve_policy_and_owner_rules() {
         ))
     );
     assert!(pure_getter.primitive().is_none());
-    assert!(Arc::ptr_eq(&pure_getter.callback(), &pure_callback));
+    assert!(pure_getter.callback().is_none());
     let pure_result = pure_getter.call(&[], &params([])).unwrap();
     assert!(pure_result.downcast_ref::<JaxprTuple>().is_some());
 
@@ -255,10 +255,13 @@ fn extracted_abstract_getters_preserve_policy_and_owner_rules() {
     direct.def_effectful_abstract_eval(Arc::clone(&direct_callback));
     let direct_getter = direct.get_abstract_eval();
     assert!(direct_getter.primitive().is_none());
-    assert!(Arc::ptr_eq(&direct_getter.callback(), &direct_callback));
+    assert!(Arc::ptr_eq(
+        &direct_getter.callback().unwrap(),
+        &direct_callback
+    ));
     assert!(Arc::ptr_eq(
         &direct_getter.call(&[], &params([])).unwrap(),
-        &direct_getter.callback()(&[], &params([])).unwrap()
+        &direct_getter.callback().unwrap()(&[], &params([])).unwrap()
     ));
 
     let generic = Primitive::new("generic-getter");
@@ -266,6 +269,7 @@ fn extracted_abstract_getters_preserve_policy_and_owner_rules() {
     generic.def_effectful_abstract_eval2(Arc::clone(&generic_callback));
     let generic_getter = generic.get_abstract_eval();
     assert!(generic_getter.primitive().is_some());
+    assert!(generic_getter.callback().is_none());
     generic.set_name("renamed-generic");
     drop(generic);
     let generic_result = generic_getter.call(&[], &params([])).unwrap();
@@ -278,7 +282,37 @@ fn extracted_abstract_getters_preserve_policy_and_owner_rules() {
             .downcast_ref::<jax::_src::core::GenericEffect>()
             .is_some_and(|effect| effect.to_string() == "GenericEffect(prim=renamed-generic)")
     }));
-    assert!(Arc::ptr_eq(&generic_getter.callback(), &generic_callback));
+}
+
+#[test]
+fn direct_identity_is_callback_based_but_wrappers_are_registration_based() {
+    let callback = callback(raw("shared"));
+    let first_primitive = Primitive::new("first");
+    first_primitive.def_impl(Arc::clone(&callback));
+    let first = first_primitive.get_impl();
+
+    first_primitive.def_impl(Arc::clone(&callback));
+    let reregistered = first_primitive.get_impl();
+    assert!(first.same_identity(&reregistered));
+
+    let second_primitive = Primitive::new("second");
+    second_primitive.def_effectful_abstract_eval(Arc::clone(&callback));
+    let direct_other_policy = second_primitive.get_abstract_eval();
+    assert!(first.same_identity(&direct_other_policy));
+
+    let pure = Primitive::new("pure-wrapper");
+    pure.def_abstract_eval(Arc::clone(&callback));
+    let pure_first = pure.get_abstract_eval();
+    pure.def_abstract_eval(Arc::clone(&callback));
+    let pure_second = pure.get_abstract_eval();
+    assert!(!pure_first.same_identity(&pure_second));
+
+    let generic = Primitive::new("generic-wrapper");
+    generic.def_effectful_abstract_eval2(Arc::clone(&callback));
+    let generic_first = generic.get_abstract_eval();
+    generic.def_effectful_abstract_eval2(callback);
+    let generic_second = generic.get_abstract_eval();
+    assert!(!generic_first.same_identity(&generic_second));
 }
 
 #[test]
