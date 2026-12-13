@@ -22,7 +22,7 @@ use super::core::{
     CoreIrValue, ShapeDimensionInput, ShapeIndexError, SourceError, SourceErrorClass, dataclass,
 };
 
-pub use jax_macros::property;
+pub use jax_macros::{immutable, property};
 
 /// The source Either dataclass used to retain a value on either side of a
 /// filter operation.
@@ -115,6 +115,50 @@ pub fn either_left<T>(value: T) -> Either<T> {
 /// Function form of Either::right.
 pub fn either_right<T>(value: T) -> Either<T> {
     Either::right(value)
+}
+
+/// Function form of the source immutable decorator.  The declaration itself
+/// remains the same class/type; the attribute form adds only the protocol
+/// methods below through the same runtime helpers.
+pub fn immutable<T>(value: T) -> T {
+    value
+}
+
+/// Return the same identity-bearing object for an immutable deep copy.
+pub fn immutable_deepcopy<T>(value: &Arc<T>) -> Arc<T> {
+    Arc::clone(value)
+}
+
+/// Return the source immutable pickle state.
+pub fn immutable_getstate<T>(_value: &T) -> Option<CoreIrValue> {
+    None
+}
+
+/// Ignore the supplied source pickle state.
+pub fn immutable_setstate<T>(_value: &mut T, state: Option<CoreIrValue>) {
+    drop(state);
+}
+
+/// Reject source attribute assignment with Python-compatible field spelling.
+pub fn immutable_setattr(name: &str) -> Result<(), SourceError> {
+    Err(SourceError::new(
+        SourceErrorClass::AttributeError,
+        format!(
+            "cannot assign to field {}",
+            super::deprecations::python_repr(name)
+        ),
+    ))
+}
+
+/// Reject source attribute deletion with Python-compatible field spelling.
+pub fn immutable_delattr(name: &str) -> Result<(), SourceError> {
+    Err(SourceError::new(
+        SourceErrorClass::AttributeError,
+        format!(
+            "cannot delete field {}",
+            super::deprecations::python_repr(name)
+        ),
+    ))
 }
 
 /// Callback used by the source test-event hook.
