@@ -18,6 +18,7 @@ use indexmap::IndexMap;
 use num_bigint::Sign;
 use num_bigint::{BigInt, BigUint};
 
+use super::config::{NativeConfigProvider, State};
 use super::core::{
     CoreIrValue, ShapeDimensionInput, ShapeIndexError, SourceError, SourceErrorClass, dataclass,
 };
@@ -1172,6 +1173,119 @@ where
     }
 }
 
+/// Configuration seam for [`distributed_debug_log`].  The source reads the
+/// current state value before touching the variadic pairs, so the adapter is
+/// deliberately fallible and is queried exactly once per call.
+pub trait DistributedDebugConfig {
+    fn distributed_debug_enabled(&self) -> Result<bool, SourceError>;
+}
+
+impl DistributedDebugConfig for bool {
+    fn distributed_debug_enabled(&self) -> Result<bool, SourceError> {
+        Ok(*self)
+    }
+}
+
+impl<C: DistributedDebugConfig + ?Sized> DistributedDebugConfig for &C {
+    fn distributed_debug_enabled(&self) -> Result<bool, SourceError> {
+        (**self).distributed_debug_enabled()
+    }
+}
+
+impl<P> DistributedDebugConfig for State<P>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool> + TryInto<bool>,
+    <P::Value as TryInto<bool>>::Error: std::error::Error + Send + Sync + fmt::Display + 'static,
+{
+    fn distributed_debug_enabled(&self) -> Result<bool, SourceError> {
+        self.typed_value::<bool>().map_err(|error| {
+            SourceError::new(
+                SourceErrorClass::ProviderError,
+                format!("distributed debug config read failed: {error}"),
+            )
+        })
+    }
+}
+
+/// A typed pair accepted by [`distributed_debug_log`].  The `Result` form is
+/// the narrow adapter for source sequence indexing/unpacking: its failure is
+/// handled by the source formatting `except` boundary, after earlier lines
+/// have been retained.
+pub trait DistributedDebugPair {
+    fn source_pair_strings(self) -> Result<(String, String), SourceError>;
+}
+
+impl<L, V> DistributedDebugPair for (L, V)
+where
+    L: SourceStrProtocol,
+    V: SourceStrProtocol,
+{
+    fn source_pair_strings(self) -> Result<(String, String), SourceError> {
+        let label = self.0.source_str()?;
+        let value = self.1.source_str()?;
+        Ok((label, value))
+    }
+}
+
+impl<L, V> DistributedDebugPair for Result<(L, V), SourceError>
+where
+    L: SourceStrProtocol,
+    V: SourceStrProtocol,
+{
+    fn source_pair_strings(self) -> Result<(String, String), SourceError> {
+        self?.source_pair_strings()
+    }
+}
+
+fn distributed_debug_pair_index_error() -> SourceError {
+    SourceError::new(SourceErrorClass::IndexError, "tuple index out of range")
+}
+
+/// Format and warning-log distributed diagnostics using the source ordering
+/// and exception boundary.  Configuration and logger access are outside the
+/// formatting catch; only pair indexing, unpacking, and string conversion are
+/// converted into the source fallback lines.
+pub fn distributed_debug_log<C, I>(config: &C, pairs: I) -> Result<(), SourceError>
+where
+    C: DistributedDebugConfig + ?Sized,
+    I: IntoIterator,
+    I::Item: DistributedDebugPair,
+{
+    if !config.distributed_debug_enabled()? {
+        return Ok(());
+    }
+
+    let mut lines = vec!["\nDISTRIBUTED_DEBUG_BEGIN".to_owned()];
+    let formatting = (|| -> Result<(), SourceError> {
+        let mut pairs = pairs.into_iter();
+        let first = pairs
+            .next()
+            .ok_or_else(distributed_debug_pair_index_error)?;
+        let (label, value) = first.source_pair_strings()?;
+        lines.push(format!("{label}: {value}"));
+        for pair in pairs {
+            let (label, value) = pair.source_pair_strings()?;
+            lines.push(format!("  {label}: {value}"));
+        }
+        Ok(())
+    })();
+    if let Err(error) = formatting {
+        lines.push("DISTRIBUTED_DEBUG logging failed!".to_owned());
+        lines.push(error.to_string());
+    }
+    lines.push("DISTRIBUTED_DEBUG_END".to_owned());
+
+    let message = lines.join("\n");
+    super::logging_config::emit_log(
+        "jax._src.util",
+        super::logging_config::LogLevel::Warning,
+        line!(),
+        &message,
+    );
+    Ok(())
+}
+
 /// Canonicalize one source axis without narrowing either the axis or rank.
 pub fn canonicalize_axis<I, N>(axis: &I, num_dims: &N) -> Result<BigInt, AxisError>
 where
@@ -1490,6 +1604,30 @@ pub trait HashableFunctionCodeProvider: CallableMetadataProvider {
 impl SourceStrProtocol for String {
     fn source_str(&self) -> Result<String, SourceError> {
         Ok(self.clone())
+    }
+}
+
+impl SourceStrProtocol for str {
+    fn source_str(&self) -> Result<String, SourceError> {
+        Ok(self.to_owned())
+    }
+}
+
+impl<T> SourceStrProtocol for &T
+where
+    T: SourceStrProtocol + ?Sized,
+{
+    fn source_str(&self) -> Result<String, SourceError> {
+        (**self).source_str()
+    }
+}
+
+impl<T> SourceStrProtocol for Arc<T>
+where
+    T: SourceStrProtocol + ?Sized,
+{
+    fn source_str(&self) -> Result<String, SourceError> {
+        (**self).source_str()
     }
 }
 
