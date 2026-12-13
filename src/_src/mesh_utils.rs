@@ -74,7 +74,7 @@ pub trait MeshShapeInput {
     fn shape_at(&self, index: usize) -> Result<BigInt, SourceError>;
 
     fn shape_repr(&self, values: &[BigInt]) -> String {
-        shape_tuple(values)
+        python_shape_tuple(values)
     }
 
     fn shape_values(&self) -> Result<Vec<BigInt>, SourceError> {
@@ -429,6 +429,21 @@ fn shape_list(values: &[BigInt]) -> String {
         rendered.push_str(&value.to_string());
     }
     rendered.push(']');
+    rendered
+}
+
+fn python_shape_tuple(values: &[BigInt]) -> String {
+    let mut rendered = String::from("(");
+    for (index, value) in values.iter().enumerate() {
+        if index != 0 {
+            rendered.push_str(", ");
+        }
+        rendered.push_str(&value.to_string());
+    }
+    if values.len() == 1 {
+        rendered.push(',');
+    }
+    rendered.push(')');
     rendered
 }
 
@@ -1411,7 +1426,7 @@ where
     if !physical_populations_equal(&physical_device_count, &logical_device_count) {
         return Err(value_error(format!(
             "The number of devices in physical mesh {} does not match the number of devices in logical mesh {}.",
-            shape_tuple(&physical_shape_values),
+            python_shape_tuple(&physical_shape_values),
             mesh_shape.shape_repr(&logical_product_values)
         )));
     }

@@ -85,7 +85,7 @@ fn split_assignment_rejects_device_count_mismatch_before_enumeration() {
     assert_eq!(error.class, SourceErrorClass::ValueError);
     assert_eq!(
         error.message,
-        "The number of devices in physical mesh (4,4) does not match the number of devices in logical mesh (2,2,2)."
+        "The number of devices in physical mesh (4, 4) does not match the number of devices in logical mesh (2, 2, 2)."
     );
 }
 
@@ -194,7 +194,7 @@ fn split_assignment_mismatch_does_not_read_logical_tuple_again() {
     assert_eq!(error.class, SourceErrorClass::ValueError);
     assert_eq!(
         error.message,
-        "The number of devices in physical mesh (4,4) does not match the number of devices in logical mesh (2,2,2)."
+        "The number of devices in physical mesh (4, 4) does not match the number of devices in logical mesh (2, 2, 2)."
     );
     assert_eq!(&*events.lock().unwrap(), &["values1"]);
 }
@@ -207,7 +207,18 @@ fn split_assignment_uses_list_repr_for_vector_logical_shape() {
     assert_eq!(error.class, SourceErrorClass::ValueError);
     assert_eq!(
         error.message,
-        "The number of devices in physical mesh (4,4) does not match the number of devices in logical mesh [2, 2, 2]."
+        "The number of devices in physical mesh (4, 4) does not match the number of devices in logical mesh [2, 2, 2]."
+    );
+}
+
+#[test]
+fn split_assignment_uses_python_singleton_tuple_repr() {
+    let (physical, _) = grid(&[4]);
+    let error = _create_device_mesh_for_nd_torus_splitting_axes(&physical, &[2_usize]).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        error.message,
+        "The number of devices in physical mesh (4,) does not match the number of devices in logical mesh (2,)."
     );
 }
 
