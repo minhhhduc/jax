@@ -192,6 +192,11 @@ macro_rules! get_opaque_trace_state {
 }
 
 #[macro_export]
+macro_rules! opaque_trace_state {
+    ($provider:expr, $trace_ref:expr $(,)?) => {{ $crate::_src::core::opaque_trace_state($provider, $trace_ref) }};
+}
+
+#[macro_export]
 macro_rules! unsafe_get_current_trace {
     ($context:expr $(,)?) => {{ $crate::_src::core::unsafe_get_current_trace($context) }};
 }
@@ -266,7 +271,7 @@ pub use crate::{
     add_spmd_axis_names, canonicalize_dim, canonicalize_shape, clean_up_dead_vars,
     extend_axis_env_nd, find_top_trace, gensym, get_axis_env, get_opaque_trace_state,
     is_constant_dim, is_dim, is_symbolic_dim, jaxprs_in_params, last_used, mem_kind_to_space,
-    mem_space_to_kind, primitive, primitive_abstract_eval, primitive_call_impl,
+    mem_space_to_kind, opaque_trace_state, primitive, primitive_abstract_eval, primitive_call_impl,
     primitive_def_abstract_eval, primitive_def_effectful_abstract_eval,
     primitive_def_effectful_abstract_eval2, primitive_def_impl, primitive_get_abstract_eval,
     primitive_get_bind_params, primitive_get_impl, primitive_is_high, primitive_ref,

@@ -9,6 +9,7 @@ use jax::_src::config::{Config, ConfigMetadata, NativeConfigProvider, NativeSlot
 use jax::_src::core::{
     AxisEnvProvider, TraceLeakProvider, TraceStateProvider, TraceWeakRefProvider, tracing_context,
 };
+use jax::_src::util::HashProtocol;
 
 #[derive(Clone, Debug)]
 enum Value {
@@ -814,6 +815,32 @@ fn opaque_trace_state_rejects_empty_trace_and_direct_helpers_ignore_arguments() 
     assert!(matches!(current, Value::None(_)));
     let top = jax::macros::_src::core::find_top_trace!(&context, "ignored").unwrap();
     assert_eq!(top, current);
+}
+
+#[test]
+fn opaque_trace_state_constructor_alias_setter_and_hash_protocol() {
+    let (provider, context, eval, _) = context();
+    let first_ref = provider.trace_weak_ref(&eval).unwrap();
+    let second_value = object("second");
+    let second_ref = provider.trace_weak_ref(&second_value).unwrap();
+    let state =
+        jax::macros::_src::core::opaque_trace_state!(Arc::clone(&provider), first_ref.clone());
+    let alias = state.clone();
+    let other = jax::_src::core::OpaqueTraceState::new(Arc::clone(&provider), first_ref);
+    assert!(state.source_identity(&alias));
+    assert!(!state.source_identity(&other));
+    assert!(state.same(&other).unwrap());
+
+    alias.set_trace_ref(second_ref);
+    assert!(!state.same(&other).unwrap());
+    let error = state.source_hash().unwrap_err();
+    assert_eq!(error.class, jax::_src::core::SourceErrorClass::TypeError);
+    assert_eq!(error.message, "unhashable type: 'OpaqueTraceState'");
+
+    // The explicit constructor is independent from the context query but
+    // still uses the same provider-defined weak-reference equality.
+    let queried = jax::_src::core::get_opaque_trace_state(&context, None).unwrap();
+    assert!(!state.same(&queried).unwrap());
 }
 
 #[test]
