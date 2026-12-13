@@ -7,29 +7,30 @@ there is no whole-project completion claim.
 
 ## Current state
 
-Current integrated source checkpoint: `d66756041a358e7bd46848e0f6c1df08b5c3ef4f`.
-The workspace passes **534 tests across 60 result summaries**, formatting and
-strict workspace Clippy. All **128 hashed source paths** match before and
-after verification. The accepted property/getter implementation, corrected
-`pprint_bytes` and v5e/v5p handlers are integrated with their independent
-reviews. Receipt:
-`.gitnexus/rust-jax/leader-workspace-foundation-integrated-summary-20261213.json`.
+Current integrated source checkpoint: `8d7c8b0ec9e630e6a11e466aea2816e3c9058e30`.
+The workspace passes **559 tests across 63 result summaries**, formatting and
+strict workspace Clippy. All **145 hashed source paths** match before and
+after verification. Reviewed dataclass code generation, DeviceGrid conversion
+and shared-view fixes, physical TPU host topology and the 7x helper are now
+integrated alongside the earlier property, util and v5 implementations.
+Receipt:
+`.gitnexus/rust-jax/leader-workspace-mesh-dataclass-integrated-summary-20261213.json`.
 
-The guarded Rust index contains all **113 Rust files**, 395 indexed files and
-7,892 nodes. Local MCP gates report zero cycles/excluded paths and seventeen
+The guarded Rust index contains all **130 Rust files**, 425 indexed files and
+8,160 nodes. Local MCP gates report zero cycles/excluded paths and twenty-three
 exact helper/proc-macro contexts. GenericEffect incoming calls remain a lower
 bound across nine Effect implementations. Upstream index/reference checksums
 are preserved. Receipt:
-`.gitnexus/rust-jax/leader-foundation-integrated-gates-verified-20261213.json`.
+`.gitnexus/rust-jax/leader-mesh-dataclass-integrated-gates-verified-20261213.json`.
 These structural checks do not establish absence of semantic findings.
 
-Further review found DeviceGrid axis-zero length, inferred reshape and exact
-error-boundary defects missing from that green snapshot. Root reopened the
+Further review of the earlier `d667560` snapshot found DeviceGrid axis-zero
+length, inferred reshape and exact error-boundary defects. Root reopened the
 two initial ring-function subtrees (17 nodes) to active, retaining the prime
 helper and constants. Receipt:
 `.degraph/mesh-compat-reopen-20261213-verified.json`. The provisional ten-root
-foundation request was cancelled and must not run. Mesh compatibility fixes
-remain isolated until review and new integrated gates pass.
+foundation request was cancelled and must not run. The compatibility fixes
+are now reviewed and integrated; any new closure requires its own frozen gate.
 
 Root then closed only eight independently verified roots: Store, EqualStore,
 `_original_func`, `pprint_bytes` and four literal v5 order tables. The exact
@@ -38,17 +39,29 @@ states and the unchanged reference were checked against frozen prior IDs.
 Receipt: `.degraph/foundation-safe-20261213-verified.json`; scope:
 [foundation gate](reviews/foundation-safe-completion-20261213.review.md).
 
-Latest verified canonical state: **243 deactive / 285,291 active nodes** and
-**223 deactive / 354,924 active edges**, revision
-`559f9bcc7a3e2ab7f3dbb67c0de0761cda94f5dbd67376fa72f34e94a711e374`.
-Working SHA-256:
-`ea40fcf9b0b2be887daba489eae7c769310bca5baaa3b20c88fdbac88bce72b3`.
-Both initial ring functions, both v5 functions, physical topology, native
-providers and the broad source remainder stay active.
+After compatibility repair, independent reviews and the new combined gates,
+root closed only six mesh-function subtrees: the two initial ring handlers,
+v5e/v5p handlers, `_get_physical_tpu_mesh` and `_7x_create_device_mesh`.
+The 84-node union has 27 crossing edges. The controller self-test and all six
+MCP operations passed; every persisted node/edge and the immutable reference
+were verified. Receipt: `.degraph/mesh-topology-completion-20261213-verified.json`;
+scope: [mesh gate](reviews/mesh-topology-completion-20261213.review.md).
 
-Current work is dataclass fix review, physical topology dtype/field-order
-corrections, and DeviceGrid compatibility/overlap verification. SourceMap has
-a separate field/JSON compatibility contract and remains active. R-21 still
+Latest verified canonical state: **327 deactive / 285,207 active nodes** and
+**309 deactive / 354,838 active edges**, revision
+`0c91ecca50689463d10574ad88379960b92a00656ab5595fc25b8546df663122`.
+Working SHA-256:
+`dde75b42933d176beff78f71ceabed03fe926843dbea0b3299957f1a278beb1e`.
+Public mesh dispatch, general assignment, hybrid/process/slice assembly,
+native providers and the broad source remainder stay active.
+
+Current work is SourceMap implementation and research of the remaining mesh
+torus/assignment helpers. An earlier worker LRU test failure did not reproduce
+in seven focused reruns or root's independent 559-test run; its cause remains
+unresolved and its subtree remains active. See the
+[incident review](reviews/integrated-lru-cache-transient-20261213.review.md).
+SourceMap's corrected field/kind/live-alias batch is assigned in an isolated
+worktree; exact JSON and dynamic provider behavior remain active. R-21 still
 selects ndarray; external NumPy is not ported and `jax.numpy` remains required.
 Miri, real native backend execution and a Python-free clean-host build are
 not established by the current checks. Q-04/Q-06 remain pending.

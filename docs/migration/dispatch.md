@@ -6,36 +6,44 @@ or whole-project completion.
 
 ## Current assignments
 
-Dispatch after the 534-test integrated checkpoint:
+Dispatch after the 559-test integrated checkpoint:
 
-- `dataclass_final_review` reviews candidate `37cc94d` in
-  `.worktrees/dataclass-macro`, including generated generic bounds, derive
-  diagnostics, actual DeprecationState behavior and preserved source classes.
-- `physical_topology_fix` owns reviewed corrections in
-  `.worktrees/mesh-physical-topology`: dtype discovery, signed shape limits,
-  ndarray placement and deferred source field reads.
-- `trace_state_review` has a queued DeviceGrid overlap/set cleanup assignment
-  in `.worktrees/mesh-grid-compat-fix`; its initialization is pending at this
-  observation. Existing compatibility candidate is `77cd388`.
+- `dataclass_final_review` implements the corrected frozen-field, list/tuple
+  and live-alias SourceMap batch in `.worktrees/sourcemap-live-sequences`.
+  Ownership is limited to sourcemap implementation/tests/fixtures and its
+  author contract. JSON permissiveness and general providers remain active.
+- `physical_topology_fix` researches remaining mesh torus/assignment helpers
+  in `docs/migration/contracts/mesh-torus-assignment.md`; this is docs-only,
+  with no production or graph mutation authorized.
+- The old queued `trace_state_review` overlap task was withdrawn. The actual
+  cleanup was completed by the confirmed worker and independently reviewed;
+  that pending handle is not a separate implementation assignment.
 - Root refreshes and verifies the isolated Rust index, reviews candidates,
   integrates accepted work, and records exact Git checkpoints.
 
-Integrated source `d667560` includes reviewed property descriptors,
-`pprint_bytes` and v5 handlers. Workspace gates pass: 534 tests, 60 summaries,
-strict Clippy/formatting and 128 unchanged source hashes. The guarded index
-retains all 113 Rust files, 395 indexed files and 7,892 nodes; MCP found zero
-cycles/excluded paths and seventeen exact contexts, retaining the documented
+Integrated source `8d7c8b0` includes reviewed property descriptors,
+`pprint_bytes`, dataclass generation, DeviceGrid compatibility and six mesh
+topology functions. Workspace gates pass: 559 tests, 63 summaries,
+strict Clippy/formatting and 145 unchanged source hashes. The guarded index
+retains all 130 Rust files, 425 indexed files and 8,160 nodes; MCP found zero
+cycles/excluded paths and twenty-three exact contexts, retaining the documented
 Effect dispatch boundary. Receipt:
-`.gitnexus/rust-jax/leader-foundation-integrated-gates-verified-20261213.json`.
+`.gitnexus/rust-jax/leader-mesh-dataclass-integrated-gates-verified-20261213.json`.
 
 Semantic review found DeviceGrid cases absent from those tests. Root reopened
 the two initial ring functions to active, then verified an independent
-35-node closure excluding every ring function. Current canonical state is
-**243 deactive nodes / 223 deactive edges**. Receipts:
+35-node closure excluding every ring function. After repair, independent
+reviews and fresh combined gates, root verified a separate six-function
+84-node closure. Current canonical state is
+**327 deactive nodes / 309 deactive edges**. Latest receipt:
+`.degraph/mesh-topology-completion-20261213-verified.json`; prior receipts:
 `.degraph/mesh-compat-reopen-20261213-verified.json` and
 `.degraph/foundation-safe-20261213-verified.json`.
 Store/EqualStore, `_original_func`, `pprint_bytes` and four constant tables
-are closed; ring functions and the complete remaining port stay active.
+are closed, together with the six exact mesh-function subtrees. Public mesh
+dispatch/assignment/native frontiers and the remaining port stay active.
+The unlocalized earlier LRU test failure is recorded separately; passing
+reruns do not erase it, and no LRU node is included in this closure.
 The old ten-root foundation request is cancelled and must not run.
 Credits were replenished; the earlier credit failure is not a current blocker.
 

@@ -106,16 +106,17 @@ all generic Rust monomorphizations; display names are metadata only.
 ## Verified source decorator mechanisms
 
 These Python decorators occur in translated source but are not JAX public
-decorator APIs. Cache and dataclass mechanisms below remain source-specific;
-the property rows now use a real shared typed read-only attribute. This does
+decorator APIs. Cache mechanisms below remain source-specific; dataclass and
+property rows use shared attributes within the documented bounds. This does
 not establish a Python descriptor runtime or cached-value implementation.
 
 | Python decorator | Definition evidence | Verified Rust mechanism | Macro status |
 | --- | --- | --- | --- |
 | `functools.cache` | `jax/jax/_src/deprecations.py:50` | `DeprecationLookup.cached: RefCell<HashMap<String, Arc<T>>>` in `src/_src/deprecations.rs:86`; successful values are cached and failed lookups are not | No general cache macro; source-specific manual cache remains under review for warning/filter parity |
-| `dataclasses.dataclass(slots=True)` | `jax/jax/_src/deprecations.py:89` | Explicit `DeprecationState` struct with `Clone`, `Copy`, `Debug`, `Default`, `PartialEq`, and `Eq` derives in `src/_src/deprecations.rs:172` | No general dataclass attribute macro; this is a source-specific value type |
-| `dataclasses.dataclass(frozen=True, slots=True)` | `jax/jax/_src/sourcemap.py:31` | Explicit `SourceMap` struct with `Clone`, `Debug`, `PartialEq`, and `Eq` derives in `src/_src/sourcemap.rs:29` | No general dataclass attribute macro; source-specific value type |
-| `dataclasses.dataclass(frozen=True, slots=True)` | `jax/jax/_src/source_info_util.py:100` | Private immutable `NameStack` storage, `Clone` derive, source-compatible custom equality/hash/repr, and explicit constructors in `src/_src/source_info_util.rs` | Reviewed source-specific value type; reusable decorator macro remains unimplemented, so its decorator node remains active |
+| `dataclasses.dataclass(slots=True)` | `jax/jax/_src/deprecations.py:89` | Shared `#[dataclass]` generates `DeprecationState` construction, default, equality and Python boolean repr; function/bang constructor forwards share the implementation | Integrated at `8d7c8b0`; independent macro review accepted. Fresh 559-test workspace and isolated-index gates pass; reflection and arbitrary dataclass semantics remain active |
+| `dataclasses.dataclass(frozen=True, slots=True)` | `jax/jax/_src/sourcemap.py:31` | Existing explicit `SourceMap` value type awaits field-kind, aliasing, frozen-field and repr/hash corrections | Shared macro exists but is not applied here; whole SourceMap remains active under its field-semantics contract |
+| `dataclasses.dataclass(frozen=True, slots=True)` | `jax/jax/_src/source_info_util.py:100` | Shared attribute enforces private fields while preserving reviewed NameStack constructors, equality/hash/repr | Integrated bounded `init/eq/hash/repr = preserve` mode; source-defined operations remain explicit. No new graph closure before fresh gates |
+| `dataclasses.dataclass(frozen=True, slots=True)` | `jax/jax/_src/core.py`, `GenericEffect` | Same shared preserve mode retains primitive identity and current-name repr | Integrated bounded macro application; dataclass reflection, slots replacement identity and arbitrary runtime descriptors remain active |
 | `classmethod` | `jax/jax/_src/sourcemap.py:45` | `SourceMap::from_json` associated function in `src/_src/sourcemap.rs:110` | No general decorator macro; associated-function form only |
 | `property` (`Store.property`) | `jax/jax/_src/linear_util.py`, `Store.val` | `#[jax::_src::linear_util::property]` preserves the fallible getter and emits a typed original-callable descriptor; shared implementation in `jax-macros/src/lib.rs`, also re-exported through `jax::_src::util` | Bounded read-only attribute verified with method lifetimes/where clauses, twelve invalid grammar fixtures and custom target layout; exact Store subtree closed after integrated gates in foundation-safe receipt |
 | `property` (`EqualStore.property`) | `jax/jax/_src/linear_util.py`, `EqualStore.val` | Same shared attribute, retaining one-level Store delegation and getter return identity | Exact EqualStore subtree closed by foundation-safe receipt; no native class collector or arbitrary Python descriptor lookup claim |
@@ -239,11 +240,13 @@ The reviewed `jax._src.source_info_util.new_name_stack` constructor maps to
 `new_name_stack_with_name(name)`, with shared-core
 `jax::macros::_src::source_info_util::new_name_stack!()` / `!(name)` forms in
 `src/macros/_src/source_info_util.rs`. The source-info focused tests cover
-constructor parity and expression forwarding. This function mapping does not
-complete the separate dataclass decorator macro or native source-info context.
+constructor parity and expression forwarding. Its function mapping is separate
+from the bounded dataclass attribute now integrated; neither completes native
+source-info context or general dataclass reflection.
 
-One internal Rust attribute macro now exists for
-`custom_api_util.register_custom_decorator_type`; there are still no verified
+Internal Rust attributes now include
+`custom_api_util.register_custom_decorator_type`, bounded `property` and
+bounded `dataclass`; there are still no verified
 public JAX transformation attribute-macro mappings. A future public mapping
 may be added only after source evidence, an actual Rust macro implementation,
 shared-core parity, concrete option/default behavior, and stacked-order tests
