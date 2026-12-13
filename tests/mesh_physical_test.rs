@@ -5,7 +5,7 @@ use std::sync::Arc;
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::mesh_utils::{
     _7x_create_device_mesh, _get_physical_tpu_mesh, DeviceGrid, DeviceInput, PhysicalCoordsIter,
-    PhysicalCoreIter, PhysicalDeviceInput, PhysicalPlacement, PhysicalPlacementIter,
+    PhysicalCoreIter, PhysicalDeviceInput, PhysicalPlacementIter,
 };
 use num_bigint::BigInt;
 
@@ -22,6 +22,8 @@ struct PhysicalDevices {
     log: Rc<RefCell<Vec<String>>>,
     core_pass: Cell<usize>,
     compare_error_at: Option<usize>,
+    placement_coordinates: Option<Vec<Vec<BigInt>>>,
+    placement_core_error_at: Option<usize>,
 }
 
 impl PhysicalDevices {
@@ -37,11 +39,23 @@ impl PhysicalDevices {
             log: Rc::new(RefCell::new(Vec::new())),
             core_pass: Cell::new(0),
             compare_error_at: None,
+            placement_coordinates: None,
+            placement_core_error_at: None,
         }
     }
 
     fn with_compare_error(mut self, index: usize) -> Self {
         self.compare_error_at = Some(index);
+        self
+    }
+
+    fn with_placement_coordinates(mut self, coordinates: Vec<Vec<BigInt>>) -> Self {
+        self.placement_coordinates = Some(coordinates);
+        self
+    }
+
+    fn with_placement_core_error(mut self, index: usize) -> Self {
+        self.placement_core_error_at = Some(index);
         self
     }
 }
@@ -94,15 +108,41 @@ impl PhysicalDeviceInput<Arc<Device>> for PhysicalDevices {
     fn physical_placements(&self) -> Result<PhysicalPlacementIter<'_, Arc<Device>>, SourceError> {
         self.log.borrow_mut().push("placement".to_owned());
         let devices = self.devices.clone();
-        let coordinates = self.coordinates.clone();
-        let cores = self.cores.clone();
-        Ok(Box::new((0..devices.len()).map(move |index| {
-            Ok(PhysicalPlacement {
-                device: devices[index].clone(),
-                coords: coordinates[index].clone(),
-                core_on_chip: cores[index].clone(),
-            })
-        })))
+        Ok(Box::new(devices.into_iter().map(Ok)))
+    }
+
+    fn physical_coordinates_for_device(
+        &self,
+        device: &Arc<Device>,
+    ) -> Result<Vec<BigInt>, SourceError> {
+        self.log
+            .borrow_mut()
+            .push(format!("coords_for:{}", device.id));
+        self.placement_coordinates
+            .as_ref()
+            .unwrap_or(&self.coordinates)
+            .get(device.id)
+            .cloned()
+            .ok_or_else(|| SourceError::new(SourceErrorClass::IndexError, "coordinate index"))
+    }
+
+    fn physical_core_on_chip_for_device(
+        &self,
+        device: &Arc<Device>,
+    ) -> Result<BigInt, SourceError> {
+        self.log
+            .borrow_mut()
+            .push(format!("core_for:{}", device.id));
+        if self.placement_core_error_at == Some(device.id) {
+            return Err(SourceError::new(
+                SourceErrorClass::ProviderError,
+                format!("placement core failure at {}", device.id),
+            ));
+        }
+        self.cores
+            .get(device.id)
+            .cloned()
+            .ok_or_else(|| SourceError::new(SourceErrorClass::IndexError, "core index"))
     }
 
     fn physical_core_for_device(&self, device: &Arc<Device>) -> Result<BigInt, SourceError> {
@@ -357,4 +397,61 @@ fn population_product_keeps_bigint_fallback_and_scalar_overflow_boundary() {
     let devices = PhysicalDevices::new("TPU v4", coordinates, cores);
     let error = _get_physical_tpu_mesh(&devices).unwrap_err();
     assert_eq!(error.class, SourceErrorClass::OverflowError);
+}
+
+#[test]
+fn population_infers_unsigned_before_modular_product_and_shape_uses_intp() {
+    let dimensions = [
+        BigInt::from(9_223_372_036_854_775_809_u128),
+        BigInt::from(9_223_372_036_854_775_811_u128),
+        BigInt::from(12_297_829_382_473_034_411_u128),
+    ];
+    let coordinates = vec![
+        vec![BigInt::from(0_u8), BigInt::from(0_u8), BigInt::from(0_u8)],
+        dimensions
+            .iter()
+            .map(|dimension| dimension - 1_u8)
+            .collect(),
+    ];
+    let devices = PhysicalDevices::new(
+        "TPU v4",
+        coordinates,
+        vec![BigInt::from(0_u8), BigInt::from(1_u8)],
+    );
+    let error = _get_physical_tpu_mesh(&devices).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(error.message, "Maximum allowed dimension exceeded");
+}
+
+#[test]
+fn placement_getters_are_deferred_and_negative_indices_follow_ndarray_rules() {
+    let coordinates = vec![
+        vec![BigInt::from(0_u8), BigInt::from(0_u8), BigInt::from(0_u8)],
+        vec![BigInt::from(1_u8), BigInt::from(0_u8), BigInt::from(0_u8)],
+    ];
+    let placement_coordinates = vec![
+        vec![BigInt::from(-1_i8), BigInt::from(0_u8), BigInt::from(0_u8)],
+        coordinates[0].clone(),
+    ];
+    let devices = PhysicalDevices::new("TPU v4", coordinates, vec![0_u8.into(), 0_u8.into()])
+        .with_placement_coordinates(placement_coordinates);
+    let mesh = _get_physical_tpu_mesh(&devices).unwrap();
+    assert_eq!(ids(&mesh), vec![1, 0]);
+
+    let coordinates = vec![
+        vec![BigInt::from(0_u8), BigInt::from(0_u8), BigInt::from(0_u8)],
+        vec![BigInt::from(1_u8), BigInt::from(0_u8), BigInt::from(0_u8)],
+    ];
+    let devices = PhysicalDevices::new("TPU v2", coordinates, vec![0_u8.into(), 0_u8.into()])
+        .with_placement_core_error(0);
+    let error = _get_physical_tpu_mesh(&devices).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ProviderError);
+    assert!(error.message.contains("placement core failure at 0"));
+    let log = devices.log.borrow();
+    let coords = log
+        .iter()
+        .position(|event| event == "coords_for:0")
+        .unwrap();
+    let core = log.iter().position(|event| event == "core_for:0").unwrap();
+    assert!(coords < core);
 }
