@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use ndarray::{ArrayView, Axis, IxDyn, ShapeBuilder, Slice};
+use ndarray::{Array1, Array2, ArrayView, Axis, IxDyn, ShapeBuilder, Slice};
 use num_bigint::BigInt;
 
 use super::core::{SourceError, SourceErrorClass};
@@ -1326,4 +1326,170 @@ pub fn _get_prime_factors(mut x: BigInt) -> Result<Vec<BigInt>, SourceError> {
         factors.push(x);
     }
     Ok(factors)
+}
+
+/// Return whether the first logical-axis assignment is preferred by JAX's
+/// split-axis heuristics.
+///
+/// Products are performed as signed `np.int64` products, including wrapping
+/// overflow. An empty product has the source NumPy scalar identity (one), so
+/// it compares the same as the empty `float64` product in the source routine.
+pub fn _prefer_first_logical_axis_assignment(
+    x: &Array1<i64>,
+    y: &Array1<i64>,
+    physical_mesh_shape: &[usize],
+    assignment: &Array2<i64>,
+) -> Result<bool, SourceError> {
+    let product = |values: &[i64]| {
+        values
+            .iter()
+            .copied()
+            .fold(1_i64, |total, value| total.wrapping_mul(value))
+    };
+
+    let whole_axis_product = |values: &Array1<i64>| -> Result<i64, SourceError> {
+        let mut selected = Vec::new();
+        for (index, &value) in values.iter().enumerate() {
+            let shape = physical_mesh_shape.get(index).ok_or_else(|| {
+                index_error(format!(
+                    "physical mesh shape index {index} is out of bounds"
+                ))
+            })?;
+            if value
+                == i64::try_from(*shape)
+                    .map_err(|_| overflow_error("physical mesh shape does not fit in int64"))?
+            {
+                selected.push(value);
+            }
+        }
+        Ok(product(&selected))
+    };
+
+    let x_whole_axis_size = whole_axis_product(x)?;
+    let y_whole_axis_size = whole_axis_product(y)?;
+    if x_whole_axis_size != y_whole_axis_size {
+        return Ok(x_whole_axis_size > y_whole_axis_size);
+    }
+
+    let whole_axis_count = |values: &Array1<i64>| -> Result<usize, SourceError> {
+        let mut count = 0;
+        for (index, &value) in values.iter().enumerate() {
+            let shape = physical_mesh_shape.get(index).ok_or_else(|| {
+                index_error(format!(
+                    "physical mesh shape index {index} is out of bounds"
+                ))
+            })?;
+            if value
+                == i64::try_from(*shape)
+                    .map_err(|_| overflow_error("physical mesh shape does not fit in int64"))?
+                && value > 1
+            {
+                count += 1;
+            }
+        }
+        Ok(count)
+    };
+
+    let x_num_whole_axes = whole_axis_count(x)?;
+    let y_num_whole_axes = whole_axis_count(y)?;
+    if x_num_whole_axes != y_num_whole_axes {
+        return Ok(x_num_whole_axes > y_num_whole_axes);
+    }
+
+    // Keep the source's literal predicate. Although the source comment calls
+    // this a non-overlap score, it multiplies candidate entries at indices
+    // whose already-assigned row product is greater than one.
+    let assigned_physical_mesh_shape = assignment
+        .axis_iter(Axis(0))
+        .map(|row| product(&row.iter().copied().collect::<Vec<_>>()))
+        .collect::<Vec<_>>();
+    let selected_product = |values: &Array1<i64>| -> Result<i64, SourceError> {
+        let mut selected = Vec::new();
+        for (index, &value) in values.iter().enumerate() {
+            if *assigned_physical_mesh_shape.get(index).ok_or_else(|| {
+                index_error(format!("assignment row index {index} is out of bounds"))
+            })? > 1
+            {
+                selected.push(value);
+            }
+        }
+        Ok(product(&selected))
+    };
+
+    let x_non_overlapping_axis_size = selected_product(x)?;
+    let y_non_overlapping_axis_size = selected_product(y)?;
+    if x_non_overlapping_axis_size != y_non_overlapping_axis_size {
+        return Ok(x_non_overlapping_axis_size > y_non_overlapping_axis_size);
+    }
+
+    Ok(x.iter().cmp(y.iter()).is_gt())
+}
+
+/// Generate a logical device mesh from a physical mesh and int64 assignment.
+///
+/// Label construction, physical reshape, stable triple sort, transpose, and
+/// final reshape intentionally follow `_generate_logical_mesh` order.
+pub fn _generate_logical_mesh<S, D>(
+    physical_mesh: &DeviceGrid<D>,
+    logical_mesh_shape: &S,
+    assignment: &Array2<i64>,
+) -> Result<DeviceGrid<D>, SourceError>
+where
+    S: MeshShapeInput + ?Sized,
+    D: Clone,
+{
+    let physical_rank = physical_mesh.shape().len();
+    let logical_rank = logical_mesh_shape.shape_len()?;
+    let assignment_shape = assignment.raw_dim();
+
+    let physical_rank_i64 = i64::try_from(physical_rank)
+        .map_err(|_| overflow_error("physical mesh rank does not fit in int64"))?;
+    let logical_rank_i64 = i64::try_from(logical_rank)
+        .map_err(|_| overflow_error("logical mesh rank does not fit in int64"))?;
+
+    let physical_indices = Array1::from_iter(0_i64..physical_rank_i64)
+        .insert_axis(Axis(1))
+        .broadcast(assignment_shape)
+        .ok_or_else(|| value_error("assignment shape is not broadcastable to physical axes"))?
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+    let logical_indices = Array1::from_iter(0_i64..logical_rank_i64)
+        .insert_axis(Axis(0))
+        .broadcast(assignment_shape)
+        .ok_or_else(|| value_error("assignment shape is not broadcastable to logical axes"))?
+        .iter()
+        .copied()
+        .collect::<Vec<_>>();
+
+    let assignment_values = assignment
+        .as_standard_layout()
+        .iter()
+        .copied()
+        .map(BigInt::from)
+        .collect::<Vec<_>>();
+    let reshaped = physical_mesh.reshape(&assignment_values)?;
+
+    let mut triples = logical_indices
+        .into_iter()
+        .zip(physical_indices)
+        .enumerate()
+        .map(|(original_position, (logical_axis, physical_axis))| {
+            (logical_axis, physical_axis, original_position)
+        })
+        .collect::<Vec<_>>();
+    if triples.is_empty() {
+        return Err(value_error(
+            "not enough values to unpack (expected 3, got 0)",
+        ));
+    }
+    triples.sort();
+    let transpose_axes = triples
+        .into_iter()
+        .map(|(_, _, original_position)| original_position)
+        .collect::<Vec<_>>();
+    let transposed = reshaped.transpose(&transpose_axes)?;
+
+    let logical_shape_values = logical_mesh_shape.shape_values()?;
+    transposed.reshape(&logical_shape_values)
 }

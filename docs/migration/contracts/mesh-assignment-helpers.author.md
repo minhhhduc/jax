@@ -1,0 +1,61 @@
+# Mesh assignment helper implementation contract
+
+Status: bounded implementation slice on `work/mesh-assignment-helpers`, based
+on JAX 0.12.1 source revision
+`f89b64d60e936e8612f15d8d5dd0c0003d5007fb`. This slice implements only
+`_prefer_first_logical_axis_assignment` and `_generate_logical_mesh`.
+Enumeration, unsplit/split torus construction, public dispatch, and native
+provider boundaries remain active.
+
+## `_prefer_first_logical_axis_assignment`
+
+The function accepts owned `ndarray::Array1<i64>` candidates, a physical shape,
+and an `Array2<i64>` assignment matrix. It returns `Result<bool, SourceError>`
+so malformed rank/length inputs retain the crate's typed source taxonomy; valid
+source inputs return the same boolean preference.
+
+Its three comparisons are evaluated in source order:
+
+1. Multiply entries equal to their corresponding physical axis size.
+2. Count entries equal to a nontrivial physical axis size (`> 1`).
+3. Compute row products of the existing assignment and multiply candidate
+   entries exactly where the row product is `> 1`.
+
+The third predicate is intentionally literal, even though the source comment
+describes a non-overlap heuristic. Every product uses wrapping signed `i64`
+arithmetic, matching the internal NumPy `int64` product. Empty selections use
+the scalar identity one, which compares like NumPy's empty `float64` product.
+Ties use reverse lexicographic array order.
+
+## `_generate_logical_mesh`
+
+The helper first obtains the logical rank, then builds physical and logical axis
+labels with ndarray `insert_axis`/`broadcast` and flattens them in C order. It
+then reshapes the identity-bearing `DeviceGrid` using the C-order assignment
+values, stably sorts `(logical_axis, physical_axis, original_position)` triples,
+transposes through `DeviceGrid`, and performs the final requested reshape.
+The empty triple sequence returns the source-shaped unpack failure after the
+physical reshape step. Shape conversion, negative dimensions, product checks,
+rank checks, and transpose permutation errors are delegated to the existing
+`DeviceGrid`/`MeshShapeInput` boundary.
+
+Device values are never converted to strings or reconstructed. `DeviceGrid`
+views/copies and identity-bearing handles carry the source values through the
+transpose and reshape path; the helper does not introduce another array
+engine.
+
+## Function and macro forms
+
+Both helpers have hygienic function-like bang forwards in the root macro
+namespace and `macros::_src::mesh_utils`. Each macro binds every expression
+once before forwarding to the shared function. No decorator mapping applies:
+these are ordinary internal functions, not Python decorators.
+
+## Verification and active remainder
+
+`tests/mesh_assignment_test.rs` covers all three preference criteria, the
+literal third predicate, signed overflow, lexical ties, ndarray label order,
+identity-bearing handles, shape and empty-zip failures, BigInt shape inputs,
+and root/source macro evaluation count. The helper subtree remains active
+until the enumerator's CPython `set(combinations(...))` ordering, callers, and
+the full torus path are separately implemented and reviewed.
