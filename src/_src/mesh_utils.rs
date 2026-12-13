@@ -10,6 +10,7 @@ use std::rc::Rc;
 
 use ndarray::{Array1, Array2, ArrayView, Axis, IxDyn, ShapeBuilder, Slice};
 use num_bigint::BigInt;
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 use super::core::{SourceError, SourceErrorClass};
 
@@ -193,6 +194,324 @@ impl<T: MeshShapeInput + ?Sized> MeshShapeInput for &T {
     fn shape_values(&self) -> Result<Vec<BigInt>, SourceError> {
         (**self).shape_values()
     }
+}
+
+/// Distinguishes an item conversion failure (caught by the source helper) from
+/// an iterator/provider failure (raised outside that catch block).
+#[derive(Debug)]
+pub enum AxisSizeItemError {
+    Conversion(SourceError),
+    Iterator(SourceError),
+}
+
+impl AxisSizeItemError {
+    pub fn conversion(error: SourceError) -> Self {
+        Self::Conversion(error)
+    }
+
+    pub fn iterator(error: SourceError) -> Self {
+        Self::Iterator(error)
+    }
+}
+
+/// A narrow Rust representation of one value passed to Python `int(value)`.
+/// Implement this for a provider-backed value to model `__int__`/`__index__`.
+pub trait AxisSizeItem {
+    fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError>;
+}
+
+fn axis_size_value_error(message: impl Into<String>) -> AxisSizeItemError {
+    AxisSizeItemError::Conversion(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+impl AxisSizeItem for BigInt {
+    fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError> {
+        Ok(self)
+    }
+}
+
+impl AxisSizeItem for bool {
+    fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError> {
+        Ok(BigInt::from(u8::from(self)))
+    }
+}
+
+macro_rules! impl_axis_size_integer {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl AxisSizeItem for $ty {
+                fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError> {
+                    Ok(BigInt::from(self))
+                }
+            }
+        )+
+    };
+}
+
+impl_axis_size_integer!(
+    i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize
+);
+
+fn float_axis_size(value: f64) -> Result<BigInt, AxisSizeItemError> {
+    if value.is_nan() {
+        return Err(axis_size_value_error("cannot convert float NaN to integer"));
+    }
+    if value.is_infinite() {
+        return Err(axis_size_value_error(
+            "cannot convert float infinity to integer",
+        ));
+    }
+
+    let bits = value.to_bits();
+    let negative = bits >> 63 != 0;
+    let exponent = (bits >> 52) & 0x7ff;
+    let fraction = bits & ((1_u64 << 52) - 1);
+    if exponent == 0 {
+        return Ok(BigInt::from(0_u8));
+    }
+    let exponent = exponent as i32 - 1023;
+    let significand = BigInt::from(fraction | (1_u64 << 52));
+    let magnitude = if exponent < 0 {
+        BigInt::from(0_u8)
+    } else if exponent >= 52 {
+        significand << (exponent - 52) as usize
+    } else {
+        significand >> (52 - exponent) as usize
+    };
+    Ok(if negative { -magnitude } else { magnitude })
+}
+
+impl AxisSizeItem for f64 {
+    fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError> {
+        float_axis_size(self)
+    }
+}
+
+impl AxisSizeItem for f32 {
+    fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError> {
+        float_axis_size(f64::from(self))
+    }
+}
+
+fn axis_size_decimal_digit(character: char) -> Option<u8> {
+    let value = character as u32;
+    if get_general_category(character) != GeneralCategory::DecimalNumber {
+        return None;
+    }
+    const BLOCKS: &[(u32, u32)] = &[
+        (0x0030, 0x0039),
+        (0x0660, 0x0669),
+        (0x06f0, 0x06f9),
+        (0x07c0, 0x07c9),
+        (0x0966, 0x096f),
+        (0x09e6, 0x09ef),
+        (0x0a66, 0x0a6f),
+        (0x0ae6, 0x0aef),
+        (0x0b66, 0x0b6f),
+        (0x0be6, 0x0bef),
+        (0x0c66, 0x0c6f),
+        (0x0ce6, 0x0cef),
+        (0x0d66, 0x0d6f),
+        (0x0de6, 0x0def),
+        (0x0e50, 0x0e59),
+        (0x0ed0, 0x0ed9),
+        (0x0f20, 0x0f29),
+        (0x1040, 0x1049),
+        (0x1090, 0x1099),
+        (0x17e0, 0x17e9),
+        (0x1810, 0x1819),
+        (0x1946, 0x194f),
+        (0x19d0, 0x19d9),
+        (0x1a80, 0x1a89),
+        (0x1a90, 0x1a99),
+        (0x1b50, 0x1b59),
+        (0x1bb0, 0x1bb9),
+        (0x1c40, 0x1c49),
+        (0x1c50, 0x1c59),
+        (0xa620, 0xa629),
+        (0xa8d0, 0xa8d9),
+        (0xa900, 0xa909),
+        (0xa9d0, 0xa9d9),
+        (0xa9f0, 0xa9f9),
+        (0xaa50, 0xaa59),
+        (0xabf0, 0xabf9),
+        (0xff10, 0xff19),
+        (0x104a0, 0x104a9),
+        (0x10d30, 0x10d39),
+        (0x11066, 0x1106f),
+        (0x110f0, 0x110f9),
+        (0x11136, 0x1113f),
+        (0x111d0, 0x111d9),
+        (0x112f0, 0x112f9),
+        (0x11450, 0x11459),
+        (0x114d0, 0x114d9),
+        (0x11650, 0x11659),
+        (0x116c0, 0x116c9),
+        (0x11730, 0x11739),
+        (0x118e0, 0x118e9),
+        (0x11950, 0x11959),
+        (0x11c50, 0x11c59),
+        (0x11d50, 0x11d59),
+        (0x11da0, 0x11da9),
+        (0x11fc0, 0x11fc9),
+        (0x16a60, 0x16a69),
+        (0x16ac0, 0x16ac9),
+        (0x16b50, 0x16b59),
+        (0x1d7ce, 0x1d7d7),
+        (0x1d7d8, 0x1d7e1),
+        (0x1d7e2, 0x1d7eb),
+        (0x1d7ec, 0x1d7f5),
+        (0x1d7f6, 0x1d7ff),
+        (0x1e140, 0x1e149),
+        (0x1e2f0, 0x1e2f9),
+        (0x1e4f0, 0x1e4f9),
+        (0x1e950, 0x1e959),
+        (0x1fbf0, 0x1fbf9),
+    ];
+    BLOCKS.iter().find_map(|&(start, end)| {
+        (start..=end)
+            .contains(&value)
+            .then_some((value - start) as u8)
+    })
+}
+
+fn parse_axis_size_string(value: &str) -> Option<BigInt> {
+    let is_python_whitespace = |character: char| {
+        matches!(
+            character,
+            '\u{0009}'..='\u{000d}'
+                | '\u{0020}'
+                | '\u{0085}'
+                | '\u{00a0}'
+                | '\u{1680}'
+                | '\u{2000}'..='\u{200a}'
+                | '\u{2028}'
+                | '\u{2029}'
+                | '\u{202f}'
+                | '\u{205f}'
+                | '\u{3000}'
+        )
+    };
+    let value = value.trim_matches(is_python_whitespace);
+    let (negative, digits) = if let Some(rest) = value.strip_prefix('-') {
+        (true, rest)
+    } else if let Some(rest) = value.strip_prefix('+') {
+        (false, rest)
+    } else {
+        (false, value)
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut ascii = String::with_capacity(digits.len());
+    let mut previous_was_digit = false;
+    let mut saw_digit = false;
+    for character in digits.chars() {
+        if character == '_' {
+            if !previous_was_digit {
+                return None;
+            }
+            previous_was_digit = false;
+            continue;
+        }
+        let digit = axis_size_decimal_digit(character)?;
+        ascii.push(char::from(b'0' + digit));
+        previous_was_digit = true;
+        saw_digit = true;
+    }
+    if !saw_digit || !previous_was_digit {
+        return None;
+    }
+    // Python 3.12's default `int(str)` limit counts normalized decimal
+    // digits, excluding signs, separators, and surrounding whitespace.
+    if ascii.len() > 4300 {
+        return None;
+    }
+    let mut result = BigInt::parse_bytes(ascii.as_bytes(), 10)?;
+    if negative {
+        result = -result;
+    }
+    Some(result)
+}
+
+impl AxisSizeItem for String {
+    fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError> {
+        self.as_str().into_axis_size()
+    }
+}
+
+macro_rules! impl_axis_size_ref {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl AxisSizeItem for &$ty {
+                fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError> {
+                    (*self).into_axis_size()
+                }
+            }
+        )+
+    };
+}
+
+impl_axis_size_ref!(
+    bool, i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64
+);
+
+impl AxisSizeItem for &BigInt {
+    fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError> {
+        Ok(self.clone())
+    }
+}
+
+impl AxisSizeItem for &String {
+    fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError> {
+        self.as_str().into_axis_size()
+    }
+}
+
+impl AxisSizeItem for &str {
+    fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError> {
+        parse_axis_size_string(self).ok_or_else(|| axis_size_value_error("invalid integer string"))
+    }
+}
+
+impl<T: AxisSizeItem> AxisSizeItem for Option<T> {
+    fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError> {
+        match self {
+            Some(value) => value.into_axis_size(),
+            None => Err(axis_size_value_error(
+                "int() argument must be a string or a real number, not 'NoneType'",
+            )),
+        }
+    }
+}
+
+impl<T: AxisSizeItem> AxisSizeItem for Result<T, SourceError> {
+    fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError> {
+        match self {
+            Ok(value) => value.into_axis_size(),
+            Err(error) => Err(AxisSizeItemError::Iterator(error)),
+        }
+    }
+}
+
+/// Canonicalize axis-size items using the source `int(s)` loop.
+///
+/// Conversion failures are caught and return `Ok(None)`, while an iterator
+/// failure represented by `Err` is outside that catch and is propagated.
+pub fn _canonicalize_axis_sizes<I>(axis_sizes: I) -> Result<Option<Vec<BigInt>>, SourceError>
+where
+    I: IntoIterator,
+    I::Item: AxisSizeItem,
+{
+    let mut new_sizes = Vec::new();
+    for value in axis_sizes {
+        match value.into_axis_size() {
+            Ok(value) => new_sizes.push(value),
+            Err(AxisSizeItemError::Conversion(_)) => return Ok(None),
+            Err(AxisSizeItemError::Iterator(error)) => return Err(error),
+        }
+    }
+    Ok(Some(new_sizes))
 }
 
 /// Fallible typed device sequence/provider used by the ring handlers.
