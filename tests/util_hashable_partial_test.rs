@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use jax::_src::core::{CoreIrValue, SourceError, SourceErrorClass};
 use jax::_src::util::{
     CallableMetadataProvider, EqProtocol, HashProtocol, HashableFunctionCodeProvider,
-    HashablePartial, HashableWrapper, Unhashable,
+    HashablePartial, Unhashable,
 };
 
 struct Code {
@@ -136,7 +136,7 @@ impl EqProtocol for NestedCode {
     }
 }
 
-type NestedValue = HashableWrapper<Unhashable<Value>>;
+type NestedValue = Unhashable<Value>;
 
 struct NestedPartialFunction {
     code: Arc<NestedCode>,
@@ -167,13 +167,11 @@ impl HashableFunctionCodeProvider for NestedPartialFunction {
         _args: &[Arc<Self::Value>],
         _kwargs: Arc<RwLock<IndexMap<String, Arc<Self::Value>>>>,
     ) -> Result<Arc<Self::Value>, Self::CallError> {
-        Ok(Arc::new(HashableWrapper::from_value(
-            Unhashable::from_value(Value {
-                id: 0,
-                events: Arc::clone(&self.events),
-                nonreflexive: false,
-            }),
-        )))
+        Ok(Arc::new(Unhashable::from_value(Value {
+            id: 0,
+            events: Arc::clone(&self.events),
+            nonreflexive: false,
+        })))
     }
 
     fn duplicate_keyword_error(&self, name: &str) -> Self::CallError {
@@ -286,8 +284,8 @@ fn equality_uses_nested_source_identity_for_args_and_kwargs() {
         events: Arc::clone(&events),
         nonreflexive: true,
     }));
-    let left_value = Arc::new(HashableWrapper::from_value((*shared).clone()));
-    let right_value = Arc::new(HashableWrapper::from_value((*shared).clone()));
+    let left_value = Arc::new((*shared).clone());
+    let right_value = Arc::new((*shared).clone());
 
     let mut left_kwargs = IndexMap::new();
     left_kwargs.insert("x".to_owned(), Arc::clone(&left_value));
@@ -305,6 +303,7 @@ fn equality_uses_nested_source_identity_for_args_and_kwargs() {
     );
 
     assert!(left.source_eq(&right).unwrap());
+    assert!(events.lock().unwrap().is_empty());
 }
 
 #[test]
