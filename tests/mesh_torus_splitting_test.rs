@@ -207,7 +207,7 @@ fn split_assignment_uses_list_repr_for_vector_logical_shape() {
     assert_eq!(error.class, SourceErrorClass::ValueError);
     assert_eq!(
         error.message,
-        "The number of devices in physical mesh (4,4) does not match the number of devices in logical mesh [2,2,2]."
+        "The number of devices in physical mesh (4,4) does not match the number of devices in logical mesh [2, 2, 2]."
     );
 }
 

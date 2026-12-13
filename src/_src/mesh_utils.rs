@@ -424,7 +424,7 @@ fn shape_list(values: &[BigInt]) -> String {
     let mut rendered = String::from("[");
     for (index, value) in values.iter().enumerate() {
         if index != 0 {
-            rendered.push(',');
+            rendered.push_str(", ");
         }
         rendered.push_str(&value.to_string());
     }
