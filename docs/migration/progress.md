@@ -7,9 +7,9 @@ there is no whole-project completion claim.
 
 ## Current state
 
-Current integrated source checkpoint: `54f0cec88a23818952195febcbf77c34a9511f84`.
-The workspace passes **611 tests across 67 result summaries**, formatting and
-strict workspace Clippy. All **150 hashed source paths** match before and
+Current integrated source checkpoint: `85436b3c9ee8a5e2479454a02ceadcc37b2ba7e5`.
+The workspace passes **643 tests across 70 result summaries**, formatting and
+strict workspace Clippy. All **153 hashed source paths** match before and
 after verification. Reviewed SourceMap generator state/error order, optional
 VLQ EOF and the shared dataclass mapping are integrated, along with the two
 mesh preference/generation helpers and their provider-order/diagnostic fixes.
@@ -19,21 +19,20 @@ diagnostic-termination policy. Their Rust bindings and C fixtures are byte-ident
 previously reviewed `work/pjrt-native` candidate; C fixtures establish bounded
 ABI/ownership behavior, not a real CPU backend.
 Receipt:
-`.gitnexus/rust-jax/leader-workspace-enumerator-integrated-summary-20261213.json`.
+`.gitnexus/rust-jax/leader-workspace-mesh-json-integrated-summary-20261213.json`.
 
-The guarded Rust index contains all **134 Rust files**, 467 indexed files and
-9,018 nodes. Local MCP gates report zero cycles/excluded paths and thirty-five
+The guarded Rust index contains all **137 Rust files**, 482 indexed files and
+9,233 nodes. Local MCP gates report zero cycles/excluded paths and thirty-nine
 exact helper/proc-macro contexts. GenericEffect incoming calls remain a lower
 bound across nine Effect implementations. Upstream index/reference checksums
 are preserved. Receipt:
-`.gitnexus/rust-jax/leader-enumerator-integrated-gates-verified-20261213.json`.
+`.gitnexus/rust-jax/leader-mesh-json-integrated-gates-verified-20261213.json`.
 These structural checks do not establish absence of semantic findings.
 
-The accepted feasible enumerator, shared warning-handler lock fix and SourceMap
-current-line exhaustion behavior are integrated. A stored-iterator macro lifetime
-defect found during integration is fixed with a regression test. JSON fixes remain
-under independent review; torus splitting is in progress. No additional graph
-nodes are closed by this source checkpoint. Obsolete secondary Cargo outputs
+Reviewed JSON parser/formatter corrections, UTF-16 cross-view equality, hash
+invariants, split-axis torus orchestration and transpose are integrated. Unsplit
+torus metadata/traversal fixes and axis-size conversion remain in progress.
+Obsolete secondary Cargo outputs
 were removed: 27 directories totaling 27,563,627,598 bytes; source, refs and
 canonical evidence stores remain. See [cleanup receipt](reviews/cleanup-results-20261213.md).
 
@@ -66,27 +65,25 @@ persisted node/edge verification passed, preserving the immutable reference.
 Receipt: `.degraph/mesh-assignment-completion-20261213-verified.json`;
 scope: [assignment gate](reviews/mesh-assignment-completion-20261213.review.md).
 
-Latest verified canonical state: **351 deactive / 285,183 active nodes** and
-**331 deactive / 354,816 active edges**, revision
-`db1e542eb0af95494dd1eeb2879b29bac7135c3f9e93463c77d43461e728356c`.
+Root then closed only the transpose table and helper: nine nodes and five
+crossing edges, with all persisted node/edge states and the immutable reference
+verified. Receipt: .degraph/mesh-transpose-completion-20261213-verified.json.
+
+Latest verified canonical state: **360 deactive / 285,174 active nodes** and
+**339 deactive / 354,808 active edges**, revision
+`24492c314a060e8e8feff93fb4e45fc40452ba11264bbdce277d5d69e16c2ad5`.
 Working SHA-256:
-`824beac79d991d8db8db0c8503ca37acf82fb0099743c45d00f1b77708fae62d`.
+`372be7a868a3810955d71f0c311cc185da8abaf21d75a1a1f39f3e331863c22f`.
 Public mesh dispatch, general assignment, hybrid/process/slice assembly,
 native providers and the broad source remainder stay active.
 
-Current work is review of SourceMap JSON and the lazy feasible-assignment
-enumerator, plus read-only GCC/G++ native-build compatibility and cleanup
-inventory. An earlier worker LRU test failure did not reproduce
-in seven focused reruns or root's independent 559/582/596-test runs; its cause remains
-unresolved and its subtree remains active. See the
-[incident review](reviews/integrated-lru-cache-transient-20261213.review.md).
-SourceMap's field/kind/live-alias batch is integrated, while JSON candidate
-`96ecfad` and line-local iterator exhaustion candidate `d430a25` are separate
-from this source checkpoint. Provider/numeric-hash/source-mapper frontiers
-remain active. The shared warning-handler temporary-guard issue is recorded in
-[root findings](reviews/warning-handler-lock-root-findings.review.md); its fix
-is in the isolated enumerator candidate, not this checkpoint. No deprecation
-node was deactive, and the closed mesh helpers do not use that warning path.
+Current workers fix unsplit torus live metadata/traversals and axis-size
+conversion, with independent reviews. The earlier unlocalized LRU incident
+remains unresolved despite passing reruns; its subtree stays active. Reviewed
+SourceMap JSON/value/hash and line-exhaustion slices are integrated; broader
+constructor/classmethod/provider/source-mapper semantics remain active. The
+shared warning-handler lock fix is integrated. See the recorded reviews rather
+than treating passing structural checks as semantic completion.
 R-21 still
 selects ndarray; external NumPy is not ported and `jax.numpy` remains required.
 Miri, real native backend execution and a Python-free clean-host build are

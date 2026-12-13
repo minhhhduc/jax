@@ -6,27 +6,29 @@ or whole-project completion.
 
 ## Current assignments
 
-- `json_rereview` independently verifies the four corrected SourceMap JSON defects in
-  `.worktrees/sourcemap-json-compat`: UTF-16 object keys, exact numeric equality,
-  mappings errors, and malformed-number/codepoint diagnostics.
-- `integrate_enumerator` implements the source torus-splitting wrapper in
-  `.worktrees/mesh-torus-splitting`, reusing the accepted helpers.
-- `cleanup_builds` audits unchanged native GNU compatibility; no native edits,
-  installation, Python execution or unapproved build/query is allowed. Cleanup
-  completed: 27 obsolete target directories removed, retaining evidence.
+- `torus_split_review` reviews the live metadata and traversal corrections in
+  `.worktrees/mesh-torus-unsplit`; cached device-kind metadata was rejected.
+- `json_fix` re-reviews `_canonicalize_axis_sizes` digit-limit, Option and
+  conversion/iterator error behavior in `.worktrees/mesh-axis-sizes`.
+- `cleanup_builds` implements source-map function/bang macro facades in
+  `.worktrees/sourcemap-macro-facade`; general classmethod binding stays active.
 - Root manages acceptance, Git/GitHub checkpoints and canonical graph states.
 
-All three workers use GPT-5.6 Luna with high reasoning. Source checkpoint
-`54f0cec` passes 611 workspace tests, strict Clippy and formatting, with 150
-unchanged source hashes. The isolated index retains 134 Rust files, 467 indexed
-files and 9,018 nodes. The current canonical working graph has 351 deactive
-nodes and 331 deactive edges; all remaining scope stays active.
+All workers use GPT-5.6 Luna with high reasoning. Source checkpoint `85436b3`
+passes 643 tests across 70 summaries, strict Clippy and formatting; all 153
+source hashes are unchanged. The isolated index covers 137 Rust files,
+482 indexed files and 9,233 nodes, with zero cycles/excluded-path leaks and
+39 exact contexts. GenericEffect retains the documented dispatch boundary.
 
-Tracking draft: https://github.com/minhhhduc/jax/pull/3. The source checkpoint
-and documentation are pushed on `work/jax-0.12.1-port`; main remains unchanged.
-Windows CPU uses GCC/G++ and unchanged original native source/build files.
-Earlier MSVC/setup or native export patch proposals are superseded and must
-not be executed. A real native backend remains unverified.
+Root verified the nine-node transpose closure. Canonical status is 360 deactive
+nodes and 339 deactive edges; all remaining scope stays active. The immutable
+reference is preserved. Receipt: `.degraph/mesh-transpose-completion-20261213-verified.json`.
+
+Full-port tracking: https://github.com/minhhhduc/jax/pull/3 (draft). Main remains
+unchanged. Windows CPU uses GCC/G++ and unchanged original native sources/build
+files. Visual Studio installation and native patches are not selected. No real
+CPU backend is established. Cleanup removed 27 obsolete target directories
+(27,563,627,598 bytes), preserving source, refs and required evidence.
 
 ## Historical source-native dispatch
 

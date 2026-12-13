@@ -69,3 +69,7 @@ was touched. No build process referenced any removed worktree.
 - No worktree or Git ref operation was run; no source file was changed.
 - Temporary cleanup helper was removed after use. The only intended new
   artifact is this receipt.
+
+## GitHub tracking cleanup
+
+Historical draft PRs #1 (Primitive state) and #2 (Jaxpr traversal) were closed as superseded after root verified their accepted integration/correction commits are ancestors of the port branch. Their branches and review history remain intact. Draft PR #3 tracks the full port; main was not merged or changed.
