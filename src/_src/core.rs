@@ -917,6 +917,56 @@ pub trait TraceStateProvider: NativeConfigProvider {
     fn none_value(&self) -> Self::Value;
 }
 
+/// Required provider operations for the source axis-environment scopes.
+///
+/// Axis names and name/size pairs stay opaque to the core layer so a native
+/// adapter can preserve their iteration order, identity, and provider errors.
+/// In particular, `None` for the optional name sets is represented by the
+/// Rust `Option` and is not conflated with an empty provider value.
+pub trait AxisEnvProvider: TraceStateProvider {
+    type NameSizePairs: 'static;
+    type AxisNames: 'static;
+
+    fn extend_pure(
+        &self,
+        axis_env: &Self::Value,
+        name_size_pairs: &Self::NameSizePairs,
+    ) -> Result<Self::Value, Self::Error>;
+    fn add_spmd_axis_names(
+        &self,
+        axis_env: &Self::Value,
+        axis_names: &Self::AxisNames,
+    ) -> Result<Self::Value, Self::Error>;
+    fn add_explicit_mesh_axis_names(
+        &self,
+        axis_env: &Self::Value,
+        axis_names: &Self::AxisNames,
+    ) -> Result<Self::Value, Self::Error>;
+    fn remove_explicit_mesh_axis_names(
+        &self,
+        axis_env: &Self::Value,
+        axis_names: &Self::AxisNames,
+    ) -> Result<Self::Value, Self::Error>;
+}
+
+/// Required native/GC seam for source leak-checking trace scopes. There is no
+/// fallback: leak checking cannot claim success without these operations.
+pub trait TraceLeakProvider: TraceStateProvider {
+    fn check_tracer_leaks_enabled(&self) -> Result<bool, Self::Error>;
+    fn invalidate_trace(&self, trace: &Self::Value) -> Result<(), Self::Error>;
+    /// Return the weak reference stored by the trace object itself. This is
+    /// distinct from constructing a fresh provider weak reference.
+    fn trace_weak_ref(&self, trace: &Self::Value) -> Result<Self::Value, Self::Error>;
+    fn dereference_weak(&self, weak: &Self::Value) -> Result<Option<Self::Value>, Self::Error>;
+    fn find_leaked_tracers(&self, live_trace: &Self::Value) -> Result<Self::Value, Self::Error>;
+    fn value_truthy(&self, value: &Self::Value) -> Result<bool, Self::Error>;
+    fn leaked_tracer_error(
+        &self,
+        live_trace: &Self::Value,
+        leaked_tracers: &Self::Value,
+    ) -> Result<String, Self::Error>;
+}
+
 /// The three config-backed values that form one source tracing context.
 pub struct TracingContext<P: TraceStateProvider> {
     provider: Arc<P>,
@@ -1075,6 +1125,10 @@ pub fn tracing_context<P: TraceStateProvider>(
 pub enum TraceContextError<E> {
     Config(ConfigError<E>),
     MissingPrevious,
+    MissingSetPrevious,
+    MissingAxisPrevious(&'static str),
+    MissingTrace,
+    LeakDetected(String),
 }
 
 impl<E: fmt::Display> fmt::Display for TraceContextError<E> {
@@ -1083,6 +1137,14 @@ impl<E: fmt::Display> fmt::Display for TraceContextError<E> {
             Self::Config(error) => error.fmt(formatter),
             Self::MissingPrevious => formatter
                 .write_str("'TakeCurrentTraceContextManager' object has no attribute 'prev'"),
+            Self::MissingSetPrevious => formatter
+                .write_str("'SetCurrentTraceContextManager' object has no attribute 'prev'"),
+            Self::MissingAxisPrevious(name) => {
+                write!(formatter, "'{name}' object has no attribute 'prev'")
+            }
+            Self::MissingTrace => formatter
+                .write_str("'SetCurrentTraceContextManager' object has no attribute 'trace'"),
+            Self::LeakDetected(message) => formatter.write_str(message),
         }
     }
 }
@@ -1091,7 +1153,11 @@ impl<E: Error + 'static> Error for TraceContextError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Config(error) => Some(error),
-            Self::MissingPrevious => None,
+            Self::MissingPrevious
+            | Self::MissingSetPrevious
+            | Self::MissingAxisPrevious(_)
+            | Self::MissingTrace
+            | Self::LeakDetected(_) => None,
         }
     }
 }
@@ -1105,6 +1171,7 @@ impl<E> From<ConfigError<E>> for TraceContextError<E> {
 /// Source `take_current_trace` context manager over the injected tracing
 /// states. Manual entry has no implicit Drop restoration.
 type SharedTracePrevious<P> = Arc<RwLock<Option<Arc<Option<<P as NativeConfigProvider>::Value>>>>>;
+type SharedAxisPrevious<P> = Arc<RwLock<Option<Arc<<P as NativeConfigProvider>::Value>>>>;
 
 pub struct TakeCurrentTraceContextManager<P: TraceStateProvider> {
     context: TracingContext<P>,
@@ -1175,6 +1242,506 @@ pub fn take_current_trace<P: TraceStateProvider>(
     context: TracingContext<P>,
 ) -> TakeCurrentTraceContextManager<P> {
     TakeCurrentTraceContextManager::new(context)
+}
+
+/// Source `set_current_trace` context manager. Leak checking is delegated to
+/// required provider hooks and never treated as an empty-success fallback.
+pub struct SetCurrentTraceContextManager<P: TraceLeakProvider> {
+    context: TracingContext<P>,
+    trace: Arc<RwLock<Option<Arc<P::Value>>>>,
+    check_leaks: bool,
+    prev: SharedTracePrevious<P>,
+}
+
+impl<P: TraceLeakProvider> Clone for SetCurrentTraceContextManager<P> {
+    fn clone(&self) -> Self {
+        Self {
+            context: self.context.clone(),
+            trace: Arc::clone(&self.trace),
+            check_leaks: self.check_leaks,
+            prev: Arc::clone(&self.prev),
+        }
+    }
+}
+
+impl<P: TraceLeakProvider> SetCurrentTraceContextManager<P> {
+    pub fn new(context: TracingContext<P>, trace: P::Value, check_leaks: bool) -> Self {
+        Self {
+            context,
+            trace: Arc::new(RwLock::new(Some(Arc::new(trace)))),
+            check_leaks,
+            prev: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn enter(&mut self) -> Result<(), TraceContextError<P::Error>> {
+        let current = self.context.trace().map_err(TraceContextError::Config)?;
+        let previous = if self.context.provider.is_none(&current) {
+            None
+        } else {
+            Some(current)
+        };
+        let previous_handle = Arc::new(previous);
+        let old_previous = {
+            let mut previous_slot = self.prev.write().expect("trace context lock poisoned");
+            (*previous_slot).replace(previous_handle)
+        };
+        drop(old_previous);
+
+        let trace = {
+            let trace_slot = self.trace.read().expect("trace context lock poisoned");
+            trace_slot
+                .as_ref()
+                .cloned()
+                .ok_or(TraceContextError::MissingTrace)?
+        };
+        let next = if self.context.provider.is_none(&trace) {
+            None
+        } else {
+            Some((*trace).clone())
+        };
+        self.context
+            .set_trace(next)
+            .map_err(TraceContextError::Config)
+    }
+
+    pub fn exit(
+        &mut self,
+        _exc_type: Option<&P::Value>,
+        _exc_value: Option<&P::Value>,
+        _traceback: Option<&P::Value>,
+    ) -> Result<(), TraceContextError<P::Error>> {
+        let previous_handle = {
+            let previous_slot = self.prev.read().expect("trace context lock poisoned");
+            previous_slot
+                .as_ref()
+                .ok_or(TraceContextError::MissingSetPrevious)?
+                .clone()
+        };
+        let previous = (*previous_handle).clone();
+        self.context
+            .set_trace(previous)
+            .map_err(TraceContextError::Config)?;
+
+        if !self.check_leaks {
+            return Ok(());
+        }
+        let check_enabled = self
+            .context
+            .provider
+            .check_tracer_leaks_enabled()
+            .map_err(ConfigError::Provider)
+            .map_err(TraceContextError::Config)?;
+        if !check_enabled {
+            return Ok(());
+        }
+
+        {
+            let trace_handle = {
+                let trace_slot = self.trace.read().expect("trace context lock poisoned");
+                trace_slot
+                    .as_ref()
+                    .cloned()
+                    .ok_or(TraceContextError::MissingTrace)?
+            };
+            let trace = &*trace_handle;
+            self.context
+                .provider
+                .invalidate_trace(trace)
+                .map_err(ConfigError::Provider)
+                .map_err(TraceContextError::Config)?;
+        }
+        let weak_trace = {
+            let trace_handle = {
+                let trace_slot = self.trace.read().expect("trace context lock poisoned");
+                trace_slot
+                    .as_ref()
+                    .cloned()
+                    .ok_or(TraceContextError::MissingTrace)?
+            };
+            let trace = &*trace_handle;
+            self.context
+                .provider
+                .trace_weak_ref(trace)
+                .map_err(ConfigError::Provider)
+                .map_err(TraceContextError::Config)?
+        };
+        // Match ``del self.trace`` only after both source operations above
+        // succeed, so provider failures preserve the attribute for retry.
+        let removed_trace = {
+            let mut trace_slot = self.trace.write().expect("trace context lock poisoned");
+            trace_slot.take()
+        };
+        if removed_trace.is_none() {
+            return Err(TraceContextError::MissingTrace);
+        }
+        drop(removed_trace);
+        let Some(live_trace) = self
+            .context
+            .provider
+            .dereference_weak(&weak_trace)
+            .map_err(ConfigError::Provider)
+            .map_err(TraceContextError::Config)?
+        else {
+            return Ok(());
+        };
+        let leaked_tracers = self
+            .context
+            .provider
+            .find_leaked_tracers(&live_trace)
+            .map_err(ConfigError::Provider)
+            .map_err(TraceContextError::Config)?;
+        if self
+            .context
+            .provider
+            .value_truthy(&leaked_tracers)
+            .map_err(ConfigError::Provider)
+            .map_err(TraceContextError::Config)?
+        {
+            let message = self
+                .context
+                .provider
+                .leaked_tracer_error(&live_trace, &leaked_tracers)
+                .map_err(ConfigError::Provider)
+                .map_err(TraceContextError::Config)?;
+            return Err(TraceContextError::LeakDetected(message));
+        }
+        Ok(())
+    }
+
+    pub fn context(&self) -> &TracingContext<P> {
+        &self.context
+    }
+}
+
+pub fn set_current_trace<P: TraceLeakProvider>(
+    context: TracingContext<P>,
+    trace: P::Value,
+    check_leaks: bool,
+) -> SetCurrentTraceContextManager<P> {
+    SetCurrentTraceContextManager::new(context, trace, check_leaks)
+}
+
+fn save_axis_previous<P: AxisEnvProvider>(
+    context: &TracingContext<P>,
+    previous: &SharedAxisPrevious<P>,
+) -> Result<P::Value, TraceContextError<P::Error>> {
+    let current = context.axis_env().map_err(TraceContextError::Config)?;
+    let current_for_caller = current.clone();
+    let previous_handle = Arc::new(current);
+    let old_previous = {
+        let mut previous_slot = previous.write().expect("trace context lock poisoned");
+        (*previous_slot).replace(previous_handle)
+    };
+    drop(old_previous);
+    Ok(current_for_caller)
+}
+
+/// Source `extend_axis_env_nd` context manager.
+pub struct ExtendAxisEnvNdContextManager<P: AxisEnvProvider> {
+    context: TracingContext<P>,
+    prev: SharedAxisPrevious<P>,
+    name_size_pairs: Arc<P::NameSizePairs>,
+}
+
+impl<P: AxisEnvProvider> Clone for ExtendAxisEnvNdContextManager<P> {
+    fn clone(&self) -> Self {
+        Self {
+            context: self.context.clone(),
+            prev: Arc::clone(&self.prev),
+            name_size_pairs: Arc::clone(&self.name_size_pairs),
+        }
+    }
+}
+
+impl<P: AxisEnvProvider> ExtendAxisEnvNdContextManager<P> {
+    pub fn new(context: TracingContext<P>, name_size_pairs: P::NameSizePairs) -> Self {
+        Self {
+            context,
+            prev: Arc::new(RwLock::new(None)),
+            name_size_pairs: Arc::new(name_size_pairs),
+        }
+    }
+
+    pub fn enter(&mut self) -> Result<(), TraceContextError<P::Error>> {
+        let current = save_axis_previous(&self.context, &self.prev)?;
+        let next = self
+            .context
+            .provider
+            .extend_pure(&current, &self.name_size_pairs)
+            .map_err(ConfigError::Provider)
+            .map_err(TraceContextError::Config)?;
+        self.context
+            .set_axis_env(next)
+            .map_err(TraceContextError::Config)
+    }
+
+    pub fn exit(&mut self) -> Result<(), TraceContextError<P::Error>> {
+        let previous_handle = {
+            let previous_slot = self.prev.read().expect("trace context lock poisoned");
+            previous_slot
+                .as_ref()
+                .ok_or(TraceContextError::MissingAxisPrevious(
+                    "ExtendAxisEnvNdContextManager",
+                ))?
+                .clone()
+        };
+        let previous = (*previous_handle).clone();
+        self.context
+            .set_axis_env(previous)
+            .map_err(TraceContextError::Config)
+    }
+
+    pub fn context(&self) -> &TracingContext<P> {
+        &self.context
+    }
+}
+
+/// Source `add_spmd_axis_names` context manager.
+pub struct AddSpmdAxisNamesContextManager<P: AxisEnvProvider> {
+    context: TracingContext<P>,
+    prev: SharedAxisPrevious<P>,
+    axis_names: Arc<Option<P::AxisNames>>,
+}
+
+impl<P: AxisEnvProvider> Clone for AddSpmdAxisNamesContextManager<P> {
+    fn clone(&self) -> Self {
+        Self {
+            context: self.context.clone(),
+            prev: Arc::clone(&self.prev),
+            axis_names: Arc::clone(&self.axis_names),
+        }
+    }
+}
+
+impl<P: AxisEnvProvider> AddSpmdAxisNamesContextManager<P> {
+    pub fn new(context: TracingContext<P>, axis_names: Option<P::AxisNames>) -> Self {
+        Self {
+            context,
+            prev: Arc::new(RwLock::new(None)),
+            axis_names: Arc::new(axis_names),
+        }
+    }
+
+    pub fn enter(&mut self) -> Result<(), TraceContextError<P::Error>> {
+        let current = save_axis_previous(&self.context, &self.prev)?;
+        let Some(axis_names) = self.axis_names.as_ref() else {
+            return Ok(());
+        };
+        let next = self
+            .context
+            .provider
+            .add_spmd_axis_names(&current, axis_names)
+            .map_err(ConfigError::Provider)
+            .map_err(TraceContextError::Config)?;
+        self.context
+            .set_axis_env(next)
+            .map_err(TraceContextError::Config)
+    }
+
+    pub fn exit(&mut self) -> Result<(), TraceContextError<P::Error>> {
+        let previous_handle = {
+            let previous_slot = self.prev.read().expect("trace context lock poisoned");
+            previous_slot
+                .as_ref()
+                .ok_or(TraceContextError::MissingAxisPrevious(
+                    "AddSpmdAxisNamesContextManager",
+                ))?
+                .clone()
+        };
+        let previous = (*previous_handle).clone();
+        self.context
+            .set_axis_env(previous)
+            .map_err(TraceContextError::Config)
+    }
+
+    pub fn context(&self) -> &TracingContext<P> {
+        &self.context
+    }
+}
+
+/// Source `add_explicit_mesh_axis_names` context manager.
+pub struct AddExplicitMeshAxisNamesContextManager<P: AxisEnvProvider> {
+    context: TracingContext<P>,
+    prev: SharedAxisPrevious<P>,
+    axis_names: Arc<Option<P::AxisNames>>,
+}
+
+impl<P: AxisEnvProvider> Clone for AddExplicitMeshAxisNamesContextManager<P> {
+    fn clone(&self) -> Self {
+        Self {
+            context: self.context.clone(),
+            prev: Arc::clone(&self.prev),
+            axis_names: Arc::clone(&self.axis_names),
+        }
+    }
+}
+
+impl<P: AxisEnvProvider> AddExplicitMeshAxisNamesContextManager<P> {
+    pub fn new(context: TracingContext<P>, axis_names: Option<P::AxisNames>) -> Self {
+        Self {
+            context,
+            prev: Arc::new(RwLock::new(None)),
+            axis_names: Arc::new(axis_names),
+        }
+    }
+
+    pub fn enter(&mut self) -> Result<(), TraceContextError<P::Error>> {
+        let current = save_axis_previous(&self.context, &self.prev)?;
+        let Some(axis_names) = self.axis_names.as_ref() else {
+            return Ok(());
+        };
+        let next = self
+            .context
+            .provider
+            .add_explicit_mesh_axis_names(&current, axis_names)
+            .map_err(ConfigError::Provider)
+            .map_err(TraceContextError::Config)?;
+        self.context
+            .set_axis_env(next)
+            .map_err(TraceContextError::Config)
+    }
+
+    pub fn exit(&mut self) -> Result<(), TraceContextError<P::Error>> {
+        let previous_handle = {
+            let previous_slot = self.prev.read().expect("trace context lock poisoned");
+            previous_slot
+                .as_ref()
+                .ok_or(TraceContextError::MissingAxisPrevious(
+                    "AddExplicitMeshAxisNamesContextManager",
+                ))?
+                .clone()
+        };
+        let previous = (*previous_handle).clone();
+        self.context
+            .set_axis_env(previous)
+            .map_err(TraceContextError::Config)
+    }
+
+    pub fn context(&self) -> &TracingContext<P> {
+        &self.context
+    }
+}
+
+/// Source `remove_explicit_mesh_axis_names` context manager.
+pub struct RemoveExplicitMeshAxisNamesContextManager<P: AxisEnvProvider> {
+    context: TracingContext<P>,
+    prev: SharedAxisPrevious<P>,
+    axis_names: Arc<Option<P::AxisNames>>,
+}
+
+impl<P: AxisEnvProvider> Clone for RemoveExplicitMeshAxisNamesContextManager<P> {
+    fn clone(&self) -> Self {
+        Self {
+            context: self.context.clone(),
+            prev: Arc::clone(&self.prev),
+            axis_names: Arc::clone(&self.axis_names),
+        }
+    }
+}
+
+impl<P: AxisEnvProvider> RemoveExplicitMeshAxisNamesContextManager<P> {
+    pub fn new(context: TracingContext<P>, axis_names: Option<P::AxisNames>) -> Self {
+        Self {
+            context,
+            prev: Arc::new(RwLock::new(None)),
+            axis_names: Arc::new(axis_names),
+        }
+    }
+
+    pub fn enter(&mut self) -> Result<(), TraceContextError<P::Error>> {
+        let current = save_axis_previous(&self.context, &self.prev)?;
+        let Some(axis_names) = self.axis_names.as_ref() else {
+            return Ok(());
+        };
+        let next = self
+            .context
+            .provider
+            .remove_explicit_mesh_axis_names(&current, axis_names)
+            .map_err(ConfigError::Provider)
+            .map_err(TraceContextError::Config)?;
+        self.context
+            .set_axis_env(next)
+            .map_err(TraceContextError::Config)
+    }
+
+    pub fn exit(&mut self) -> Result<(), TraceContextError<P::Error>> {
+        let previous_handle = {
+            let previous_slot = self.prev.read().expect("trace context lock poisoned");
+            previous_slot
+                .as_ref()
+                .ok_or(TraceContextError::MissingAxisPrevious(
+                    "RemoveExplicitMeshAxisNamesContextManager",
+                ))?
+                .clone()
+        };
+        let previous = (*previous_handle).clone();
+        self.context
+            .set_axis_env(previous)
+            .map_err(TraceContextError::Config)
+    }
+
+    pub fn context(&self) -> &TracingContext<P> {
+        &self.context
+    }
+}
+
+pub fn extend_axis_env_nd<P: AxisEnvProvider>(
+    context: TracingContext<P>,
+    name_size_pairs: P::NameSizePairs,
+) -> ExtendAxisEnvNdContextManager<P> {
+    ExtendAxisEnvNdContextManager::new(context, name_size_pairs)
+}
+
+pub fn add_spmd_axis_names<P: AxisEnvProvider>(
+    context: TracingContext<P>,
+    axis_names: Option<P::AxisNames>,
+) -> AddSpmdAxisNamesContextManager<P> {
+    AddSpmdAxisNamesContextManager::new(context, axis_names)
+}
+
+pub fn add_explicit_mesh_axis_names<P: AxisEnvProvider>(
+    context: TracingContext<P>,
+    axis_names: Option<P::AxisNames>,
+) -> AddExplicitMeshAxisNamesContextManager<P> {
+    AddExplicitMeshAxisNamesContextManager::new(context, axis_names)
+}
+
+pub fn remove_explicit_mesh_axis_names<P: AxisEnvProvider>(
+    context: TracingContext<P>,
+    axis_names: Option<P::AxisNames>,
+) -> RemoveExplicitMeshAxisNamesContextManager<P> {
+    RemoveExplicitMeshAxisNamesContextManager::new(context, axis_names)
+}
+
+/// Return the current axis environment from the supplied tracing context.
+pub fn get_axis_env<P: TraceStateProvider>(
+    context: &TracingContext<P>,
+) -> Result<P::Value, ConfigError<P::Error>> {
+    context.axis_env()
+}
+
+/// Whether the tracing state is empty or already at the top-level context.
+/// The source short-circuits the top-level probe when the state is empty.
+pub fn trace_state_clean<P: TraceStateProvider>(
+    context: &TracingContext<P>,
+) -> Result<bool, ConfigError<P::Error>> {
+    if context.is_empty()? {
+        return Ok(true);
+    }
+    context.is_top_level()
+}
+
+/// Reset non-top-level tracing state and report whether it was already clean.
+pub fn reset_trace_state<P: TraceStateProvider>(
+    context: &TracingContext<P>,
+) -> Result<bool, ConfigError<P::Error>> {
+    if context.is_top_level()? {
+        Ok(true)
+    } else {
+        context.reset()?;
+        Ok(false)
+    }
 }
 
 #[derive(Debug)]
