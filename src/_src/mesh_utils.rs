@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::sync::OnceLock;
 
 use indexmap::IndexMap;
-use ndarray::{Array1, Array2, ArrayView, Axis, IxDyn, ShapeBuilder, Slice};
+use ndarray::{Array1, Array2, ArrayD, ArrayView, Axis, IxDyn, ShapeBuilder, Slice, concatenate};
 use num_bigint::BigInt;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
@@ -693,15 +693,18 @@ pub trait CreateDeviceMeshInput<D: Clone>: DeviceMetadataInput<D> + PhysicalDevi
 
 /// Additional metadata needed by the explicit-provider hybrid mesh path.
 ///
-/// `Ok(None)` models a missing granule attribute.  Other provider failures,
-/// including `AttributeError` when the source performs the actual `getattr`,
-/// remain visible to the caller.
+/// The separate first-device method preserves the source's initial
+/// `devices[0]`/`hasattr` phase before whole-sequence capture. Integer keys are
+/// the bounded adapter; arbitrary hashable source keys remain an active
+/// frontier.
 pub trait HybridDeviceMeshInput<D: Clone>: CreateDeviceMeshInput<D> {
+    fn first_device(&self) -> Result<D, SourceError>;
+
     fn hybrid_granule_key(
         &self,
         device: &D,
         process_is_granule: bool,
-    ) -> Result<Option<BigInt>, SourceError>;
+    ) -> Result<BigInt, SourceError>;
 }
 
 fn value_error(message: impl Into<String>) -> SourceError {
@@ -2237,16 +2240,54 @@ fn population_matches_len(population: &PhysicalPopulation, length: usize) -> boo
     }
 }
 
-fn linear_coordinates(mut index: usize, shape: &[usize]) -> Vec<usize> {
-    let mut coordinates = vec![0; shape.len()];
-    for axis in (0..shape.len()).rev() {
-        let dimension = shape[axis];
-        if dimension != 0 {
-            coordinates[axis] = index % dimension;
-            index /= dimension;
+fn hybrid_block_array<D: Clone>(mesh: &DeviceGrid<D>) -> Result<ArrayD<D>, SourceError> {
+    let values = mesh.to_vec()?;
+    ArrayD::from_shape_vec(IxDyn(mesh.shape()), values)
+        .map_err(|error| value_error(error.to_string()))
+}
+
+fn hybrid_block_tree<D: Clone>(
+    leaves: &[ArrayD<D>],
+    dcn_shape: &[usize],
+    depth: usize,
+    leaf_index: &mut usize,
+    result_rank: usize,
+    dcn_rank: usize,
+) -> Result<ArrayD<D>, SourceError> {
+    if depth == dcn_rank {
+        let leaf = leaves
+            .get(*leaf_index)
+            .ok_or_else(|| value_error("hybrid block leaf count mismatch"))?
+            .clone();
+        *leaf_index += 1;
+        if leaf.ndim() == result_rank {
+            return Ok(leaf);
         }
+        let mut padded_shape = vec![1; result_rank - leaf.ndim()];
+        padded_shape.extend_from_slice(leaf.shape());
+        return leaf
+            .into_shape_with_order(IxDyn(&padded_shape))
+            .map_err(|error| value_error(error.to_string()));
     }
-    coordinates
+
+    let children = dcn_shape
+        .get(depth)
+        .copied()
+        .ok_or_else(|| value_error("hybrid block nesting depth mismatch"))?;
+    let mut nested = Vec::with_capacity(children);
+    for _ in 0..children {
+        nested.push(hybrid_block_tree(
+            leaves,
+            dcn_shape,
+            depth + 1,
+            leaf_index,
+            result_rank,
+            dcn_rank,
+        )?);
+    }
+    let axis = result_rank - dcn_rank + depth;
+    let views = nested.iter().map(|array| array.view()).collect::<Vec<_>>();
+    concatenate(Axis(axis), &views).map_err(|error| value_error(error.to_string()))
 }
 
 /// Construct a hybrid mesh from an explicit provider-backed device sequence.
@@ -2269,23 +2310,20 @@ where
     I: HybridDeviceMeshInput<D> + ?Sized,
     D: Clone + DeviceKindInput,
 {
-    let captured_devices = devices.capture_devices()?;
-    let first_device = captured_devices
-        .first()
-        .ok_or_else(|| index_error("list index out of range"))?;
+    let first_device = devices.first_device()?;
     let attr = if process_is_granule {
         "process_index"
     } else {
         "slice_index"
     };
-    match devices.hybrid_granule_key(first_device, process_is_granule) {
-        Ok(Some(_)) => {}
-        Ok(None)
-        | Err(SourceError {
+    match devices.hybrid_granule_key(&first_device, process_is_granule) {
+        Ok(_) => {}
+        Err(SourceError {
             class: SourceErrorClass::AttributeError,
             ..
         }) => {
-            let device_repr = devices.physical_device_repr(first_device)?;
+            let diagnostic_device = devices.first_device()?;
+            let device_repr = devices.physical_device_repr(&diagnostic_device)?;
             return Err(value_error(format!(
                 "Device {device_repr} does not have attribute {attr}. See `process_is_granule` option."
             )));
@@ -2293,16 +2331,10 @@ where
         Err(error) => return Err(error),
     }
 
+    let captured_devices = devices.capture_devices()?;
     let mut granule_dict = IndexMap::<BigInt, Vec<D>>::new();
     for device in &captured_devices {
-        let key = devices
-            .hybrid_granule_key(device, process_is_granule)?
-            .ok_or_else(|| {
-                SourceError::new(
-                    SourceErrorClass::AttributeError,
-                    format!("device has no attribute {attr}"),
-                )
-            })?;
+        let key = devices.hybrid_granule_key(device, process_is_granule)?;
         granule_dict.entry(key).or_default().push(device.clone());
     }
     let granules = if should_sort_granules_by_key {
@@ -2315,15 +2347,7 @@ where
         granule_dict.into_values().collect::<Vec<_>>()
     };
 
-    let dcn_shape = match dcn_mesh_shape.canonical_axis_sizes()? {
-        Some(values) => values,
-        None => {
-            let repr = dcn_mesh_shape.source_repr()?;
-            return Err(value_error(format!(
-                "dcn_mesh_shape must be a sequence of ints. Got {repr}"
-            )));
-        }
-    };
+    let dcn_shape = dcn_mesh_shape.shape_values()?;
     let dcn_population = numpy_population_product(&dcn_shape, &BigInt::from(1_u8))?;
     if !population_matches_len(&dcn_population, granules.len()) {
         let repr = dcn_mesh_shape.source_repr()?;
@@ -2332,8 +2356,6 @@ where
             granules.len()
         )));
     }
-    let dcn_shape_usizes = shape_usizes(&dcn_shape, granules.len())?;
-
     let per_granule_meshes = granules
         .iter()
         .map(|granule| {
@@ -2344,43 +2366,35 @@ where
             create_device_mesh(mesh_shape, &granule_input, false, allow_split_physical_axes)
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let inner_shape = per_granule_meshes
-        .first()
-        .map(|mesh| mesh.shape().to_vec())
-        .ok_or_else(|| index_error("list index out of range"))?;
-    if inner_shape.len() != dcn_shape_usizes.len() {
-        return Err(value_error(
-            "mesh_shape and dcn_mesh_shape must have the same rank",
-        ));
+    let dcn_shape = dcn_mesh_shape.shape_values()?;
+    let dcn_shape_usizes = shape_usizes(&dcn_shape, granules.len())?;
+    if dcn_shape_usizes.is_empty() {
+        return per_granule_meshes
+            .into_iter()
+            .next()
+            .ok_or_else(|| index_error("list index out of range"));
     }
-    let output_shape = inner_shape
+    let leaves = per_granule_meshes
         .iter()
-        .zip(&dcn_shape_usizes)
-        .map(|(inner, outer)| {
-            inner
-                .checked_mul(*outer)
-                .ok_or_else(|| value_error("hybrid mesh shape size overflow"))
-        })
+        .map(hybrid_block_array)
         .collect::<Result<Vec<_>, _>>()?;
-    let output_len = output_shape
-        .iter()
-        .try_fold(1usize, |size, dimension| size.checked_mul(*dimension))
-        .ok_or_else(|| value_error("hybrid mesh shape size overflow"))?;
-    let mut values = Vec::with_capacity(output_len);
-    for index in 0..output_len {
-        let output_coordinates = linear_coordinates(index, &output_shape);
-        let mut outer_coordinates = Vec::with_capacity(output_shape.len());
-        let mut inner_coordinates = Vec::with_capacity(output_shape.len());
-        for (axis, coordinate) in output_coordinates.iter().enumerate() {
-            outer_coordinates.push(*coordinate / inner_shape[axis]);
-            inner_coordinates.push(*coordinate % inner_shape[axis]);
-        }
-        let mut granule_index = 0usize;
-        for (axis, coordinate) in outer_coordinates.iter().enumerate() {
-            granule_index = granule_index * dcn_shape_usizes[axis] + coordinate;
-        }
-        values.push(per_granule_meshes[granule_index].get(&inner_coordinates)?);
+    let inner_rank = leaves.first().map(ArrayD::ndim).unwrap_or(0);
+    let result_rank = inner_rank.max(dcn_shape_usizes.len());
+    let mut leaf_index = 0;
+    let assembled = hybrid_block_tree(
+        &leaves,
+        &dcn_shape_usizes,
+        0,
+        &mut leaf_index,
+        result_rank,
+        dcn_shape_usizes.len(),
+    )?;
+    if leaf_index != leaves.len() {
+        return Err(value_error("hybrid block leaf count mismatch"));
     }
+    let assembled = assembled.as_standard_layout().to_owned();
+    let output_shape = assembled.shape().to_vec();
+    let values = assembled.into_raw_vec_and_offset().0;
     DeviceGrid::from_vec(values, &output_shape)
 }
 

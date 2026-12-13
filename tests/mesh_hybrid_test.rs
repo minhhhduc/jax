@@ -4,8 +4,8 @@ use std::sync::Arc;
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::mesh_utils::{
     CreateDeviceMeshInput, DeviceCoordsIter, DeviceGrid, DeviceInput, DeviceKindInput,
-    DeviceMetadataInput, HybridDeviceMeshInput, PhysicalCoordsIter, PhysicalCoreIter,
-    PhysicalDeviceInput, PhysicalPlacementIter,
+    DeviceMetadataInput, HybridDeviceMeshInput, MeshShapeInput, PhysicalCoordsIter,
+    PhysicalCoreIter, PhysicalDeviceInput, PhysicalPlacementIter,
 };
 use num_bigint::BigInt;
 
@@ -24,6 +24,7 @@ impl DeviceKindInput for Device {
 
 struct Devices {
     values: Vec<Arc<Device>>,
+    first_reads: Cell<usize>,
     key_reads: Cell<usize>,
     missing_key: bool,
     error_on_key_read: Option<usize>,
@@ -41,10 +42,48 @@ impl Devices {
                     })
                 })
                 .collect(),
+            first_reads: Cell::new(0),
             key_reads: Cell::new(0),
             missing_key: false,
             error_on_key_read: None,
         }
+    }
+
+    fn one_slice() -> Self {
+        let mut devices = Self::two_slices();
+        for device in &mut devices.values {
+            Arc::make_mut(device).slice = 0;
+            Arc::make_mut(device).process = 0;
+        }
+        devices
+    }
+}
+
+struct ChangingShape {
+    probes: Cell<usize>,
+}
+
+impl MeshShapeInput for ChangingShape {
+    fn shape_len(&self) -> Result<usize, SourceError> {
+        let probe = self.probes.get();
+        self.probes.set(probe + 1);
+        if probe == 0 {
+            Ok(2)
+        } else {
+            Err(SourceError::new(
+                SourceErrorClass::ProviderError,
+                "dcn shape provider failed during reshape",
+            ))
+        }
+    }
+
+    fn shape_at(&self, index: usize) -> Result<BigInt, SourceError> {
+        [BigInt::from(2_u8), BigInt::from(1_u8)]
+            .get(index)
+            .cloned()
+            .ok_or_else(|| {
+                SourceError::new(SourceErrorClass::IndexError, "shape index out of range")
+            })
     }
 }
 
@@ -162,11 +201,18 @@ impl CreateDeviceMeshInput<Arc<Device>> for Devices {
 }
 
 impl HybridDeviceMeshInput<Arc<Device>> for Devices {
+    fn first_device(&self) -> Result<Arc<Device>, SourceError> {
+        self.first_reads.set(self.first_reads.get() + 1);
+        self.values.first().cloned().ok_or_else(|| {
+            SourceError::new(SourceErrorClass::IndexError, "list index out of range")
+        })
+    }
+
     fn hybrid_granule_key(
         &self,
         device: &Arc<Device>,
         process_is_granule: bool,
-    ) -> Result<Option<BigInt>, SourceError> {
+    ) -> Result<BigInt, SourceError> {
         let read = self.key_reads.get();
         self.key_reads.set(read + 1);
         if let Some(error_at) = self.error_on_key_read
@@ -178,13 +224,16 @@ impl HybridDeviceMeshInput<Arc<Device>> for Devices {
             ));
         }
         if self.missing_key {
-            return Ok(None);
+            return Err(SourceError::new(
+                SourceErrorClass::AttributeError,
+                "slice_index missing",
+            ));
         }
-        Ok(Some(BigInt::from(if process_is_granule {
+        Ok(BigInt::from(if process_is_granule {
             device.process
         } else {
             device.slice
-        })))
+        }))
     }
 }
 
@@ -228,6 +277,53 @@ fn hybrid_preserves_insertion_order_when_sorting_is_disabled() {
 }
 
 #[test]
+fn hybrid_pads_leading_axes_for_inner_rank_one() {
+    let devices = Devices::two_slices();
+    let mesh = jax::experimental::mesh_utils::create_hybrid_device_mesh(
+        &[4_usize],
+        &[2_usize, 1],
+        &devices,
+        false,
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(mesh.shape(), &[2, 4]);
+}
+
+#[test]
+fn hybrid_concatenates_inner_rank_two_along_trailing_axis() {
+    let devices = Devices::two_slices();
+    let mesh = jax::experimental::mesh_utils::create_hybrid_device_mesh(
+        &[2_usize, 2],
+        &[2_usize],
+        &devices,
+        false,
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(mesh.shape(), &[2, 4]);
+    assert_eq!(ids(&mesh), [4, 5, 0, 1, 6, 7, 2, 3]);
+}
+
+#[test]
+fn hybrid_rank_zero_dcn_returns_the_single_granule_mesh() {
+    let devices = Devices::one_slice();
+    let mesh = jax::experimental::mesh_utils::create_hybrid_device_mesh(
+        &[8_usize],
+        &[] as &[usize],
+        &devices,
+        false,
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(mesh.shape(), &[8]);
+    assert_eq!(ids(&mesh), (0..8).collect::<Vec<_>>());
+}
+
+#[test]
 fn hybrid_reports_dcn_mismatch_using_source_shape() {
     let devices = Devices::two_slices();
     let error = jax::experimental::mesh_utils::create_hybrid_device_mesh(
@@ -265,6 +361,7 @@ fn hybrid_suppresses_only_first_attribute_error() {
             .message
             .contains("does not have attribute slice_index")
     );
+    assert_eq!(devices.first_reads.get(), 2);
 }
 
 #[test]
@@ -282,6 +379,26 @@ fn hybrid_propagates_later_granule_provider_error() {
     .unwrap_err();
     assert_eq!(error.class, SourceErrorClass::ProviderError);
     assert_eq!(error.message, "granule getter failed");
+}
+
+#[test]
+fn hybrid_granule_failure_precedes_deferred_dcn_reshape_probe() {
+    let devices = Devices::two_slices();
+    let shape = ChangingShape {
+        probes: Cell::new(0),
+    };
+    let error = jax::experimental::mesh_utils::create_hybrid_device_mesh(
+        &[2_usize, 2],
+        &shape,
+        &devices,
+        false,
+        true,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ProviderError);
+    assert_eq!(error.message, "dcn shape provider failed during reshape");
+    assert_eq!(shape.probes.get(), 2);
 }
 
 #[test]
