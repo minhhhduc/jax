@@ -1104,9 +1104,11 @@ impl<E> From<ConfigError<E>> for TraceContextError<E> {
 
 /// Source `take_current_trace` context manager over the injected tracing
 /// states. Manual entry has no implicit Drop restoration.
+type SharedTracePrevious<P> = Arc<RwLock<Option<Arc<Option<<P as NativeConfigProvider>::Value>>>>>;
+
 pub struct TakeCurrentTraceContextManager<P: TraceStateProvider> {
     context: TracingContext<P>,
-    prev: Arc<RwLock<Option<Option<P::Value>>>>,
+    prev: SharedTracePrevious<P>,
 }
 
 impl<P: TraceStateProvider> Clone for TakeCurrentTraceContextManager<P> {
@@ -1133,9 +1135,10 @@ impl<P: TraceStateProvider> TakeCurrentTraceContextManager<P> {
         } else {
             Some(current)
         };
+        let previous_handle = Arc::new(previous.clone());
         let old_previous = {
             let mut previous_slot = self.prev.write().expect("trace context lock poisoned");
-            (*previous_slot).replace(previous.clone())
+            (*previous_slot).replace(previous_handle)
         };
         drop(old_previous);
         self.context
@@ -1150,13 +1153,14 @@ impl<P: TraceStateProvider> TakeCurrentTraceContextManager<P> {
         _exc_value: Option<&P::Value>,
         _traceback: Option<&P::Value>,
     ) -> Result<(), TraceContextError<P::Error>> {
-        let previous = {
+        let previous_handle = {
             let previous_slot = self.prev.read().expect("trace context lock poisoned");
             previous_slot
                 .as_ref()
                 .ok_or(TraceContextError::MissingPrevious)?
                 .clone()
         };
+        let previous = (*previous_handle).clone();
         self.context
             .set_trace(previous)
             .map_err(TraceContextError::Config)
