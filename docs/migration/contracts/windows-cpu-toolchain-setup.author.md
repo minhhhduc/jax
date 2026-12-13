@@ -97,6 +97,20 @@ particular, the current public component page lists later servicing package
 versions for the same IDs; silently accepting those as the pinned revisions
 would be incorrect.
 
+For concrete size/version evidence, I read the public evergreen 17.14.46
+`VisualStudio.vsman` without running setup. It is 17,957,816 bytes with
+SHA-256
+`dc30f7245f09744e1feaa15f122a6971280e9b72dd1090ce829213510bea0372`.
+That manifest currently resolves the same component ID to component version
+`17.14.36510.44`, the x64 MSVC tool payload
+`Microsoft.VC.14.44.17.14.Tools.HostX64.TargetX64.base` version
+`14.44.35230` (26,662,736 downloaded bytes, 62,398,045 target-drive bytes),
+and `Win11SDK_10.0.26100` version `10.0.26100.18` (536,078,977 payload
+bytes). These are actual manifest values but are **not** the required fixed
+catalog: the channel itself is now 17.14.46 and must not be substituted for
+the source's 14.44.35207 family. The fixed 17.14.0 catalog is therefore the
+remaining authoritative manifest to obtain before approval.
+
 The Microsoft [Build Tools workload/component
 catalog](https://learn.microsoft.com/en-us/visualstudio/install/workload-component-id-vs-build-tools)
 records these exact IDs in the 17.14 catalog:
