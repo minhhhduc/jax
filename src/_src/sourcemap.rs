@@ -620,15 +620,18 @@ pub fn encode_vlq(value: &BigInt) -> Vec<u8> {
 pub fn decode_segment(enc: impl IntoIterator<Item = u8>) -> Result<Segment, SourceMapError> {
     let mut bytes = enc.into_iter();
     let col = decode_vlq(&mut bytes)?;
-    let source = match bytes.next() {
-        Some(first) => decode_vlq(std::iter::once(first).chain(&mut bytes))?,
-        None => return Ok(vec![col]),
+    let source = match decode_vlq(&mut bytes) {
+        Ok(source) => source,
+        Err(SourceMapError::TruncatedVlq) => return Ok(vec![col]),
+        Err(error) => return Err(error),
     };
     let source_line = decode_vlq(&mut bytes)?;
     let source_col = decode_vlq(&mut bytes)?;
     let mut segment = vec![col, source, source_line, source_col];
-    if let Some(name) = bytes.next() {
-        segment.push(decode_vlq(std::iter::once(name).chain(&mut bytes))?);
+    match decode_vlq(&mut bytes) {
+        Ok(name) => segment.push(name),
+        Err(SourceMapError::TruncatedVlq) => {}
+        Err(error) => return Err(error),
     }
     Ok(segment)
 }
