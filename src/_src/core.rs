@@ -973,6 +973,62 @@ pub trait TraceOwner: Sized + 'static {
     }
 }
 
+/// Typed dispatch extension for one concrete trace owner.
+///
+/// The associated value intentionally has no `Send`, `Sync`, or `Clone`
+/// bound.  This keeps the provider boundary compatible with source tracer
+/// values while leaving erased tracing and cross-thread transport outside the
+/// bounded core slice.
+pub trait TraceDispatchOwner: TraceOwner {
+    type Value;
+
+    fn stage_value(&self, _value: Self::Value) -> Result<Self::Value, SourceError> {
+        Err(trace_not_implemented_error())
+    }
+
+    fn process_primitive(
+        &self,
+        _primitive: &Primitive,
+        _tracers: &[Self::Value],
+        _params: JaxprParams,
+    ) -> Result<Self::Value, SourceError> {
+        Err(trace_not_implemented_error())
+    }
+
+    fn process_custom_jvp_call(
+        &self,
+        _primitive: &Primitive,
+        _fun: Self::Value,
+        _jvp: Self::Value,
+        _tracers: &[Self::Value],
+        _symbolic_zeros: bool,
+    ) -> Result<Self::Value, SourceError> {
+        Err(trace_custom_call_error(
+            &self.source_type_repr(),
+            "process_custom_jvp_call",
+            "custom_jvp",
+        ))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn process_custom_vjp_call(
+        &self,
+        _primitive: &Primitive,
+        _fun: Self::Value,
+        _fwd: Self::Value,
+        _bwd: Self::Value,
+        _tracers: &[Self::Value],
+        _out_trees: Self::Value,
+        _symbolic_zeros: bool,
+    ) -> Result<Self::Value, SourceError> {
+        Err(trace_custom_call_error(
+            &self.source_type_repr(),
+            "process_custom_vjp_call",
+            "custom_vjp",
+        ))
+    }
+}
+
 /// Strong identity-bearing handle for one concrete Trace owner.
 pub struct TraceRef<O: TraceOwner> {
     inner: Arc<O>,
@@ -1083,6 +1139,55 @@ impl<O: TraceOwner> TraceRef<O> {
     }
 }
 
+impl<O: TraceDispatchOwner> TraceRef<O> {
+    pub fn stage_value(&self, value: O::Value) -> Result<O::Value, SourceError> {
+        self.inner.stage_value(value)
+    }
+
+    pub fn process_primitive(
+        &self,
+        primitive: &Primitive,
+        tracers: &[O::Value],
+        params: JaxprParams,
+    ) -> Result<O::Value, SourceError> {
+        self.inner.process_primitive(primitive, tracers, params)
+    }
+
+    pub fn process_custom_jvp_call(
+        &self,
+        primitive: &Primitive,
+        fun: O::Value,
+        jvp: O::Value,
+        tracers: &[O::Value],
+        symbolic_zeros: bool,
+    ) -> Result<O::Value, SourceError> {
+        self.inner
+            .process_custom_jvp_call(primitive, fun, jvp, tracers, symbolic_zeros)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn process_custom_vjp_call(
+        &self,
+        primitive: &Primitive,
+        fun: O::Value,
+        fwd: O::Value,
+        bwd: O::Value,
+        tracers: &[O::Value],
+        out_trees: O::Value,
+        symbolic_zeros: bool,
+    ) -> Result<O::Value, SourceError> {
+        self.inner.process_custom_vjp_call(
+            primitive,
+            fun,
+            fwd,
+            bwd,
+            tracers,
+            out_trees,
+            symbolic_zeros,
+        )
+    }
+}
+
 impl<O: TraceOwner> fmt::Debug for TraceRef<O> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.repr())
@@ -1122,6 +1227,47 @@ pub fn trace_new<O: TraceOwner>(build: impl FnOnce(Weak<O>) -> O) -> TraceRef<O>
 
 pub fn trace_weak<O: TraceOwner>(trace: &TraceRef<O>) -> TraceWeak<O> {
     trace.weak()
+}
+
+pub fn trace_stage_value<O: TraceDispatchOwner>(
+    trace: &TraceRef<O>,
+    value: O::Value,
+) -> Result<O::Value, SourceError> {
+    trace.stage_value(value)
+}
+
+pub fn trace_process_primitive<O: TraceDispatchOwner>(
+    trace: &TraceRef<O>,
+    primitive: &Primitive,
+    tracers: &[O::Value],
+    params: JaxprParams,
+) -> Result<O::Value, SourceError> {
+    trace.process_primitive(primitive, tracers, params)
+}
+
+pub fn trace_process_custom_jvp_call<O: TraceDispatchOwner>(
+    trace: &TraceRef<O>,
+    primitive: &Primitive,
+    fun: O::Value,
+    jvp: O::Value,
+    tracers: &[O::Value],
+    symbolic_zeros: bool,
+) -> Result<O::Value, SourceError> {
+    trace.process_custom_jvp_call(primitive, fun, jvp, tracers, symbolic_zeros)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn trace_process_custom_vjp_call<O: TraceDispatchOwner>(
+    trace: &TraceRef<O>,
+    primitive: &Primitive,
+    fun: O::Value,
+    fwd: O::Value,
+    bwd: O::Value,
+    tracers: &[O::Value],
+    out_trees: O::Value,
+    symbolic_zeros: bool,
+) -> Result<O::Value, SourceError> {
+    trace.process_custom_vjp_call(primitive, fun, fwd, bwd, tracers, out_trees, symbolic_zeros)
 }
 
 /// An identity-bearing primitive provider. Core stores it but never evaluates

@@ -125,6 +125,46 @@ macro_rules! trace_weak {
 }
 
 #[macro_export]
+macro_rules! trace_stage_value {
+    ($trace:expr, $value:expr $(,)?) => {{ $crate::_src::core::trace_stage_value($trace, $value) }};
+}
+
+#[macro_export]
+macro_rules! trace_process_primitive {
+    ($trace:expr, $primitive:expr, $tracers:expr, $params:expr $(,)?) => {{ $crate::_src::core::trace_process_primitive($trace, $primitive, $tracers, $params) }};
+}
+
+#[macro_export]
+macro_rules! trace_process_custom_jvp_call {
+    ($trace:expr, $primitive:expr, $fun:expr, $jvp:expr, $tracers:expr, $symbolic_zeros:expr $(,)?) => {{
+        $crate::_src::core::trace_process_custom_jvp_call(
+            $trace,
+            $primitive,
+            $fun,
+            $jvp,
+            $tracers,
+            $symbolic_zeros,
+        )
+    }};
+}
+
+#[macro_export]
+macro_rules! trace_process_custom_vjp_call {
+    ($trace:expr, $primitive:expr, $fun:expr, $fwd:expr, $bwd:expr, $tracers:expr, $out_trees:expr, $symbolic_zeros:expr $(,)?) => {{
+        $crate::_src::core::trace_process_custom_vjp_call(
+            $trace,
+            $primitive,
+            $fun,
+            $fwd,
+            $bwd,
+            $tracers,
+            $out_trees,
+            $symbolic_zeros,
+        )
+    }};
+}
+
+#[macro_export]
 macro_rules! jaxprs_in_params {
     ($params:expr $(,)?) => {{ $crate::_src::core::jaxprs_in_params($params) }};
 }
@@ -151,5 +191,6 @@ pub use crate::{
     primitive_abstract_eval, primitive_call_impl, primitive_def_abstract_eval,
     primitive_def_effectful_abstract_eval, primitive_def_effectful_abstract_eval2,
     primitive_def_impl, primitive_get_abstract_eval, primitive_get_bind_params, primitive_get_impl,
-    primitive_is_high, primitive_ref, subjaxprs, trace_new, trace_weak,
+    primitive_is_high, primitive_ref, subjaxprs, trace_new, trace_process_custom_jvp_call,
+    trace_process_custom_vjp_call, trace_process_primitive, trace_stage_value, trace_weak,
 };
