@@ -944,7 +944,16 @@ impl<D> DeviceGrid<D> {
     }
 
     pub fn len(&self) -> usize {
-        self.shape.iter().product()
+        let mut length = 1_usize;
+        for &dimension in &self.shape {
+            if dimension == 0 {
+                return 0;
+            }
+            length = length
+                .checked_mul(dimension)
+                .expect("validated grid shape product");
+        }
+        length
     }
 
     pub fn is_empty(&self) -> bool {
@@ -962,14 +971,24 @@ impl<D> DeviceGrid<D> {
             if dim > isize::MAX as usize {
                 return Err(value_error("grid dimension exceeds ndarray limits"));
             }
-            if dim != 0 {
+            if element_count != 0 && dim != 0 {
                 element_count = element_count
                     .checked_mul(dim)
                     .ok_or_else(|| value_error("grid shape size overflow"))?;
+            } else if dim == 0 {
+                // An empty dimension makes the virtual array size zero;
+                // later dimensions must not overflow while computing it.
+                element_count = 0;
             }
         }
         if element_count > isize::MAX as usize || storage_len > isize::MAX as usize {
             return Err(value_error("grid layout exceeds ndarray limits"));
+        }
+        if self.is_empty() {
+            if self.offset > storage_len {
+                return Err(value_error("grid view exceeds its backing storage"));
+            }
+            return Ok(());
         }
         let mut min_offset = self.offset as i128;
         let mut max_offset = self.offset as i128;
@@ -1451,6 +1470,24 @@ fn physical_populations_equal(left: &PhysicalPopulation, right: &PhysicalPopulat
         physical_population_float(left) == physical_population_float(right)
     } else {
         physical_population_integer(left) == physical_population_integer(right)
+    }
+}
+
+fn physical_population_equals_bigint(population: &PhysicalPopulation, value: &BigInt) -> bool {
+    match population {
+        PhysicalPopulation::Signed(number) => BigInt::from(*number) == *value,
+        PhysicalPopulation::Unsigned(number) => BigInt::from(*number) == *value,
+        PhysicalPopulation::Object(number) => number == value,
+        PhysicalPopulation::Float(number) => {
+            let value = value.to_string().parse::<f64>().unwrap_or_else(|_| {
+                if value.sign() == num_bigint::Sign::Minus {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                }
+            });
+            *number == value
+        }
     }
 }
 
@@ -1954,6 +1991,7 @@ where
 
     let logical_shape = mesh_shape.shape_values()?;
     let mut assignable_physical_mesh = physical_shape.clone();
+    let unit = BigInt::from(1_u8);
     let mut axis_assignment = vec![Vec::<usize>::new(); initial_rank];
     for logical_axis_index in (0..logical_shape.len()).rev() {
         let logical_axis_size = &logical_shape[logical_axis_index];
@@ -1978,12 +2016,12 @@ where
                 });
             }
             for candidate in candidates {
-                let candidate_product = candidate
+                let candidate_values = candidate
                     .iter()
-                    .fold(BigInt::from(1_u8), |product, &index| {
-                        product * BigInt::from(assignable_physical_mesh[index])
-                    });
-                if candidate_product == *logical_axis_size {
+                    .map(|&index| BigInt::from(assignable_physical_mesh[index]))
+                    .collect::<Vec<_>>();
+                let candidate_product = numpy_population_product(&candidate_values, &unit)?;
+                if physical_population_equals_bigint(&candidate_product, logical_axis_size) {
                     *axis_assignment
                         .get_mut(logical_axis_index)
                         .ok_or_else(|| index_error("list assignment index out of range"))? =
@@ -2019,7 +2057,9 @@ where
     for (logical_axis, physical_axes) in axis_assignment.iter().enumerate() {
         for &physical_axis in physical_axes {
             if logical_axis >= output_rank {
-                return Err(index_error("index out of bounds"));
+                return Err(index_error(format!(
+                    "index {logical_axis} is out of bounds for axis 1 with size {output_rank}"
+                )));
             }
             assignment[(physical_axis, logical_axis)] =
                 i64::try_from(physical_shape[physical_axis]).map_err(|_| {
