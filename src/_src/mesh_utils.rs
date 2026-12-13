@@ -1352,7 +1352,7 @@ pub fn _prefer_first_logical_axis_assignment(
         for (index, &value) in values.iter().enumerate() {
             let shape = physical_mesh_shape
                 .get(index)
-                .ok_or_else(|| index_error("list index out of range"))?;
+                .ok_or_else(|| index_error("tuple index out of range"))?;
             if value
                 == i64::try_from(*shape)
                     .map_err(|_| overflow_error("physical mesh shape does not fit in int64"))?
@@ -1374,7 +1374,7 @@ pub fn _prefer_first_logical_axis_assignment(
         for (index, &value) in values.iter().enumerate() {
             let shape = physical_mesh_shape
                 .get(index)
-                .ok_or_else(|| index_error("list index out of range"))?;
+                .ok_or_else(|| index_error("tuple index out of range"))?;
             if value
                 == i64::try_from(*shape)
                     .map_err(|_| overflow_error("physical mesh shape does not fit in int64"))?

@@ -107,7 +107,7 @@ fn preference_uses_source_index_diagnostics_at_typed_boundaries() {
     )
     .unwrap_err();
     assert_eq!(physical_shape_error.class, SourceErrorClass::IndexError);
-    assert_eq!(physical_shape_error.message, "list index out of range");
+    assert_eq!(physical_shape_error.message, "tuple index out of range");
 
     let assignment_row_error = _prefer_first_logical_axis_assignment(
         &Array1::from(vec![1_i64, 1]),
