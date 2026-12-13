@@ -24,10 +24,11 @@ the adapter checks every dimension, nonzero-shape product, signed span,
 absolute stride, storage length, and base offset against `isize` and backing
 allocation limits; the pointer remains local to the storage borrow. Mutation
 never constructs a mutable raw ndarray view: it resolves the target through
-the immutable ndarray view, rejects repeated slot addresses, replaces the
-unique slot, and releases the old slot after the storage guard. Thus a
-strided read view may be overlapping, but no overlapping layout can create
-mutable aliases or undefined behavior.
+the immutable ndarray view, drops the view and storage borrow, replaces the
+single identity-bearing `Rc` slot, and drops the old value after the mutable
+borrow. Repeated indices therefore retain NumPy-style shared-write behavior,
+including overlapping and zero-stride views, without creating mutable raw
+aliases or undefined behavior.
 
 `MeshShapeInput` and `DeviceInput` are narrow Rust provider seams. Shape
 dimensions remain `BigInt` through product validation and are narrowed only at
@@ -45,6 +46,7 @@ traced array, or numerical backend behavior is claimed by this batch.
 Focused evidence is in `tests/mesh_device_grid_test.rs` and
 `tests/mesh_ring_test.rs`: ring values and shapes, all handler branches,
 provider call order, arbitrary-precision dimensions, macro single evaluation,
-shared reshape/transpose writes, gather copy isolation, and device handle
-identity. Regression fixtures also verify empty-shape `IndexError` ordering,
-no eager view clones, reentrant clone callbacks, and signed-stride aliasing.
+shared reshape/transpose writes, overlapping/zero-stride shared writes, gather
+copy isolation, and `Arc` device-handle identity. Regression fixtures also
+verify empty-shape `IndexError` ordering, no eager view clones, reentrant
+clone/drop callbacks outside storage borrows, and signed-stride aliasing.

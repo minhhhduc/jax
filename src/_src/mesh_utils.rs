@@ -5,7 +5,6 @@
 //! writes through one another, while advanced gathers allocate a new buffer.
 
 use std::cell::RefCell;
-use std::collections::HashSet;
 use std::fmt;
 use std::rc::Rc;
 
@@ -575,19 +574,6 @@ impl<D> DeviceGrid<D> {
             .map_err(|_| value_error("grid stride span overflow"))
     }
 
-    fn validate_mutable_layout(&self) -> Result<(), SourceError> {
-        let storage = self.storage.borrow();
-        let view = self.view(&storage.values)?;
-        let mut seen = HashSet::new();
-        for slot in view.iter() {
-            if !seen.insert(Rc::as_ptr(slot)) {
-                return Err(value_error("grid view has overlapping elements"));
-            }
-        }
-        drop(storage);
-        Ok(())
-    }
-
     pub fn get(&self, index: &[usize]) -> Result<D, SourceError>
     where
         D: Clone,
@@ -611,7 +597,6 @@ impl<D> DeviceGrid<D> {
                 .cloned()
                 .ok_or_else(|| value_error(format!("index {index:?} is out of bounds")))?
         };
-        self.validate_mutable_layout()?;
         let old = {
             let mut storage = self.storage.borrow_mut();
             let position = storage
