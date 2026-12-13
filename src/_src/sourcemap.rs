@@ -14,29 +14,359 @@
 
 //! Source maps following the TC39 mappings representation.
 
+use std::collections::hash_map::DefaultHasher;
 use std::fmt;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, RwLock};
 
+use crate::_src::core::{SharedList, SourceError, SourceErrorClass};
+use crate::_src::deprecations::python_repr;
 use num_bigint::{BigInt, Sign};
 
-/// A source-map segment with one, four, or five VLQ fields.
+/// A raw source-map segment. Source annotations do not validate its length.
 pub type Segment = Vec<BigInt>;
 
-/// Mappings are sequences of segments for each generated line.
-pub type Mappings = Vec<Vec<Segment>>;
+/// A source sequence retaining Python list/tuple kind and list identity.
+pub enum SourceSequence<T> {
+    /// A mutable list whose element identities survive cloned sequence handles.
+    List(SharedList<Arc<T>>),
+    /// An immutable tuple-like sequence.
+    Tuple(Arc<[T]>),
+}
+
+impl<T> Clone for SourceSequence<T> {
+    fn clone(&self) -> Self {
+        match self {
+            Self::List(values) => Self::List(Arc::clone(values)),
+            Self::Tuple(values) => Self::Tuple(Arc::clone(values)),
+        }
+    }
+}
+
+/// Mappings are nested source sequences of raw segments.
+pub type Mappings = SourceSequence<SourceSequence<Segment>>;
+
+/// Failure from mutating an immutable source tuple.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceSequenceError {
+    /// Tuple-backed sequences cannot be mutated.
+    ImmutableTuple,
+}
+
+impl fmt::Display for SourceSequenceError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::ImmutableTuple => formatter.write_str("cannot mutate a tuple-backed sequence"),
+        }
+    }
+}
+
+impl std::error::Error for SourceSequenceError {}
+
+impl<T> SourceSequence<T> {
+    /// Creates a mutable list-backed sequence.
+    pub fn list(values: Vec<T>) -> Self {
+        Self::List(Arc::new(RwLock::new(
+            values.into_iter().map(Arc::new).collect(),
+        )))
+    }
+
+    /// Retains an existing identity-bearing list handle.
+    pub fn list_handle(values: SharedList<Arc<T>>) -> Self {
+        Self::List(values)
+    }
+
+    /// Creates an immutable tuple-backed sequence.
+    pub fn tuple(values: Vec<T>) -> Self {
+        Self::Tuple(Arc::from(values))
+    }
+
+    /// Returns whether this sequence has list kind.
+    pub fn is_list(&self) -> bool {
+        matches!(self, Self::List(_))
+    }
+
+    /// Returns whether this sequence has tuple kind.
+    pub fn is_tuple(&self) -> bool {
+        matches!(self, Self::Tuple(_))
+    }
+
+    /// Returns the current length using a short read guard.
+    pub fn len(&self) -> usize {
+        match self {
+            Self::List(values) => values.read().expect("source list lock poisoned").len(),
+            Self::Tuple(values) => values.len(),
+        }
+    }
+
+    /// Returns whether the current sequence is empty.
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
+    /// Appends to a list-backed sequence without exposing a callback under its guard.
+    pub fn push(&self, value: T) -> Result<(), SourceSequenceError> {
+        match self {
+            Self::List(values) => {
+                values
+                    .write()
+                    .expect("source list lock poisoned")
+                    .push(Arc::new(value));
+                Ok(())
+            }
+            Self::Tuple(_) => Err(SourceSequenceError::ImmutableTuple),
+        }
+    }
+
+    /// Copies list element handles while guarded, then clones values after unlock.
+    pub fn snapshot(&self) -> Vec<T>
+    where
+        T: Clone,
+    {
+        match self {
+            Self::List(values) => {
+                let handles = {
+                    let guard = values.read().expect("source list lock poisoned");
+                    guard.iter().cloned().collect::<Vec<_>>()
+                };
+                handles.iter().map(|value| value.as_ref().clone()).collect()
+            }
+            Self::Tuple(values) => values.iter().cloned().collect(),
+        }
+    }
+
+    fn handle_at(&self, index: usize) -> Option<Arc<T>> {
+        match self {
+            Self::List(values) => values
+                .read()
+                .expect("source list lock poisoned")
+                .get(index)
+                .cloned(),
+            Self::Tuple(_) => None,
+        }
+    }
+}
+
+impl<T> PartialEq for SourceSequence<T>
+where
+    T: Clone + PartialEq,
+{
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::List(_), Self::List(_)) | (Self::Tuple(_), Self::Tuple(_)) => {
+                self.snapshot() == other.snapshot()
+            }
+            _ => false,
+        }
+    }
+}
+
+impl<T> Eq for SourceSequence<T> where T: Clone + Eq {}
+
+impl<T> fmt::Debug for SourceSequence<T>
+where
+    T: Clone + fmt::Debug,
+{
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::List(_) => formatter.debug_list().entries(self.snapshot()).finish(),
+            Self::Tuple(_) => formatter
+                .debug_tuple("tuple")
+                .field(&self.snapshot())
+                .finish(),
+        }
+    }
+}
 
 /// A source map's JSON fields and decoded mappings.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct SourceMap {
-    /// Source-map format version.
-    pub version: BigInt,
-    /// Original source paths.
-    pub sources: Vec<String>,
-    /// Embedded source contents; JSON `null` is represented by `None`.
-    pub sources_content: Vec<Option<String>>,
-    /// Original symbol names.
-    pub names: Vec<String>,
-    /// Decoded generated-line mappings.
-    pub mappings: Mappings,
+    version: BigInt,
+    sources: SourceSequence<String>,
+    sources_content: SourceSequence<Option<String>>,
+    names: SourceSequence<String>,
+    mappings: Mappings,
+}
+
+impl SourceMap {
+    /// Creates a source map while retaining all supplied sequence handles.
+    pub fn new(
+        version: BigInt,
+        sources: SourceSequence<String>,
+        sources_content: SourceSequence<Option<String>>,
+        names: SourceSequence<String>,
+        mappings: Mappings,
+    ) -> Self {
+        Self {
+            version,
+            sources,
+            sources_content,
+            names,
+            mappings,
+        }
+    }
+
+    /// Returns the exact arbitrary-precision version value.
+    pub fn version(&self) -> BigInt {
+        self.version.clone()
+    }
+
+    /// Returns a cloned handle to the sources sequence.
+    pub fn sources(&self) -> SourceSequence<String> {
+        self.sources.clone()
+    }
+
+    /// Returns a cloned handle to the nullable source-content sequence.
+    pub fn sources_content(&self) -> SourceSequence<Option<String>> {
+        self.sources_content.clone()
+    }
+
+    /// Returns a cloned handle to the names sequence.
+    pub fn names(&self) -> SourceSequence<String> {
+        self.names.clone()
+    }
+
+    /// Returns a cloned handle to the nested mappings sequence.
+    pub fn mappings(&self) -> Mappings {
+        self.mappings.clone()
+    }
+
+    /// Formats the source-shaped frozen dataclass representation.
+    pub fn source_repr(&self) -> String {
+        format!(
+            "SourceMap(version={}, sources={}, sources_content={}, names={}, mappings={})",
+            self.version,
+            format_sequence(&self.sources, |value| python_repr(value)),
+            format_sequence(&self.sources_content, format_optional_string),
+            format_sequence(&self.names, |value| python_repr(value)),
+            format_sequence(&self.mappings, |line| format_sequence(line, format_segment)),
+        )
+    }
+
+    /// Computes a source-specific hash, rejecting every list-backed value.
+    pub fn source_hash(&self) -> Result<u64, SourceError> {
+        let mut hasher = DefaultHasher::new();
+        self.version.hash(&mut hasher);
+        hash_string_sequence(&self.sources, &mut hasher)?;
+        hash_optional_string_sequence(&self.sources_content, &mut hasher)?;
+        hash_string_sequence(&self.names, &mut hasher)?;
+        hash_mappings(&self.mappings, &mut hasher)?;
+        Ok(hasher.finish())
+    }
+}
+
+impl PartialEq for SourceMap {
+    fn eq(&self, other: &Self) -> bool {
+        self.version == other.version
+            && self.sources == other.sources
+            && self.sources_content == other.sources_content
+            && self.names == other.names
+            && self.mappings == other.mappings
+    }
+}
+
+impl Eq for SourceMap {}
+
+impl fmt::Debug for SourceMap {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.source_repr())
+    }
+}
+
+fn format_sequence<T, F>(sequence: &SourceSequence<T>, mut format_item: F) -> String
+where
+    T: Clone,
+    F: FnMut(&T) -> String,
+{
+    let values = sequence.snapshot();
+    let rendered = values
+        .iter()
+        .map(&mut format_item)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if sequence.is_list() {
+        format!("[{rendered}]")
+    } else {
+        match values.len() {
+            0 => "()".to_owned(),
+            1 => format!("({},)", rendered),
+            _ => format!("({rendered})"),
+        }
+    }
+}
+
+fn format_optional_string(value: &Option<String>) -> String {
+    value
+        .as_ref()
+        .map_or_else(|| "None".to_owned(), |value| python_repr(value))
+}
+
+fn format_segment(segment: &Segment) -> String {
+    let rendered = segment
+        .iter()
+        .map(ToString::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if segment.len() == 1 {
+        format!("({rendered},)")
+    } else {
+        format!("({rendered})")
+    }
+}
+
+fn unhashable_list() -> SourceError {
+    SourceError::new(SourceErrorClass::TypeError, "unhashable type: list")
+}
+
+fn hash_string_sequence(
+    sequence: &SourceSequence<String>,
+    hasher: &mut DefaultHasher,
+) -> Result<(), SourceError> {
+    if sequence.is_list() {
+        return Err(unhashable_list());
+    }
+    sequence
+        .snapshot()
+        .iter()
+        .for_each(|value| value.hash(hasher));
+    Ok(())
+}
+
+fn hash_optional_string_sequence(
+    sequence: &SourceSequence<Option<String>>,
+    hasher: &mut DefaultHasher,
+) -> Result<(), SourceError> {
+    if sequence.is_list() {
+        return Err(unhashable_list());
+    }
+    sequence
+        .snapshot()
+        .iter()
+        .for_each(|value| value.hash(hasher));
+    Ok(())
+}
+
+fn hash_segment_sequence(
+    sequence: &SourceSequence<Segment>,
+    hasher: &mut DefaultHasher,
+) -> Result<(), SourceError> {
+    if sequence.is_list() {
+        return Err(unhashable_list());
+    }
+    for segment in sequence.snapshot() {
+        segment.hash(hasher);
+    }
+    Ok(())
+}
+
+fn hash_mappings(mappings: &Mappings, hasher: &mut DefaultHasher) -> Result<(), SourceError> {
+    if mappings.is_list() {
+        return Err(unhashable_list());
+    }
+    for line in mappings.snapshot() {
+        hash_segment_sequence(&line, hasher)?;
+    }
+    Ok(())
 }
 
 /// Errors from VLQ, mapping, or source-map JSON operations.
@@ -129,13 +459,13 @@ impl SourceMap {
             .and_then(serde_json::Value::as_str)
             .ok_or(SourceMapError::InvalidJsonField("mappings"))?;
 
-        Ok(Self {
+        Ok(Self::new(
             version,
             sources,
             sources_content,
             names,
-            mappings: deserialize_mappings(mappings_text)?,
-        })
+            deserialize_mappings(mappings_text)?,
+        ))
     }
 
     /// Serialize a source map to JSON.
@@ -143,12 +473,18 @@ impl SourceMap {
         let version: serde_json::Value = serde_json::from_str(&self.version.to_string())?;
         let mut data = serde_json::Map::new();
         data.insert("version".to_owned(), version);
-        data.insert("sources".to_owned(), serde_json::to_value(&self.sources)?);
+        data.insert(
+            "sources".to_owned(),
+            serde_json::to_value(self.sources.snapshot())?,
+        );
         data.insert(
             "sourcesContent".to_owned(),
-            serde_json::to_value(&self.sources_content)?,
+            serde_json::to_value(self.sources_content.snapshot())?,
         );
-        data.insert("names".to_owned(), serde_json::to_value(&self.names)?);
+        data.insert(
+            "names".to_owned(),
+            serde_json::to_value(self.names.snapshot())?,
+        );
         data.insert(
             "mappings".to_owned(),
             serde_json::Value::String(serialize_mappings(&self.mappings)),
@@ -160,7 +496,7 @@ impl SourceMap {
 fn string_array(
     object: &serde_json::Map<String, serde_json::Value>,
     name: &'static str,
-) -> Result<Vec<String>, SourceMapError> {
+) -> Result<SourceSequence<String>, SourceMapError> {
     object
         .get(name)
         .and_then(serde_json::Value::as_array)
@@ -172,13 +508,14 @@ fn string_array(
                 .map(str::to_owned)
                 .ok_or(SourceMapError::InvalidJsonField(name))
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()
+        .map(SourceSequence::list)
 }
 
 fn nullable_string_array(
     object: &serde_json::Map<String, serde_json::Value>,
     name: &'static str,
-) -> Result<Vec<Option<String>>, SourceMapError> {
+) -> Result<SourceSequence<Option<String>>, SourceMapError> {
     object
         .get(name)
         .and_then(serde_json::Value::as_array)
@@ -194,7 +531,8 @@ fn nullable_string_array(
                     .ok_or(SourceMapError::InvalidJsonField(name))
             }
         })
-        .collect()
+        .collect::<Result<Vec<_>, _>>()
+        .map(SourceSequence::list)
 }
 
 const VLQ_MORE_MASK: u8 = 0x20;
@@ -280,12 +618,12 @@ pub fn encode_segment(segment: &[BigInt]) -> Vec<u8> {
     segment.iter().flat_map(encode_vlq).collect()
 }
 
-/// Decode TC39 mapping data into lines of segments.
+/// Decode TC39 mapping data into list-kind nested source sequences.
 pub fn deserialize_mappings(mappings: &str) -> Result<Mappings, SourceMapError> {
     if !mappings.is_ascii() {
         return Err(SourceMapError::NonAsciiMappings);
     }
-    mappings
+    let lines = mappings
         .split(';')
         .map(|line| {
             if line.is_empty() {
@@ -295,12 +633,43 @@ pub fn deserialize_mappings(mappings: &str) -> Result<Mappings, SourceMapError> 
                 .map(|segment| decode_segment(segment.bytes()))
                 .collect()
         })
-        .collect()
+        .collect::<Result<Vec<Vec<Segment>>, SourceMapError>>()?;
+    Ok(SourceSequence::list(
+        lines.into_iter().map(SourceSequence::list).collect(),
+    ))
+}
+
+/// A source-map value that can be serialized as mapping lines.
+pub trait MappingsInput {
+    /// Copies current mapping contents without retaining a lock.
+    fn snapshot_mappings(&self) -> Vec<Vec<Segment>>;
+}
+
+impl MappingsInput for Mappings {
+    fn snapshot_mappings(&self) -> Vec<Vec<Segment>> {
+        self.snapshot()
+            .into_iter()
+            .map(|line| line.snapshot())
+            .collect()
+    }
+}
+
+impl MappingsInput for [Vec<Segment>] {
+    fn snapshot_mappings(&self) -> Vec<Vec<Segment>> {
+        self.to_vec()
+    }
+}
+
+impl MappingsInput for Vec<Vec<Segment>> {
+    fn snapshot_mappings(&self) -> Vec<Vec<Segment>> {
+        self.as_slice().to_vec()
+    }
 }
 
 /// Encode lines of segments as TC39 mapping data.
-pub fn serialize_mappings(mappings: &[Vec<Segment>]) -> String {
+pub fn serialize_mappings<M: MappingsInput + ?Sized>(mappings: &M) -> String {
     mappings
+        .snapshot_mappings()
         .iter()
         .map(|line| {
             line.iter()
@@ -338,7 +707,7 @@ impl MappingsGenerator {
             last_source_line: BigInt::from(0_u8),
             last_source_col: BigInt::from(0_u8),
             last_name: BigInt::from(0_u8),
-            mappings: Vec::new(),
+            mappings: SourceSequence::list(Vec::new()),
             current_group: None,
         }
     }
@@ -346,8 +715,11 @@ impl MappingsGenerator {
     /// Starts a new generated-source line.
     pub fn new_group(&mut self) {
         self.last_col = Some(BigInt::from(0_u8));
-        self.mappings.push(Vec::new());
-        self.current_group = Some(self.mappings.len() - 1);
+        let group_index = self.mappings.len();
+        self.mappings
+            .push(SourceSequence::list(Vec::new()))
+            .expect("generator mappings must remain list-backed");
+        self.current_group = Some(group_index);
     }
 
     /// Adds an absolute one-, four-, or five-field segment.
@@ -356,12 +728,18 @@ impl MappingsGenerator {
             return Err(SourceMapError::InvalidSegmentLength(segment.len()));
         }
         let group_index = self.current_group.ok_or(SourceMapError::MissingGroup)?;
-        let last_col = self.last_col.as_ref().ok_or(SourceMapError::MissingGroup)?;
+        let group = self
+            .mappings
+            .handle_at(group_index)
+            .ok_or(SourceMapError::MissingGroup)?;
+        let last_col = self.last_col.clone().ok_or(SourceMapError::MissingGroup)?;
         let mut relative = Vec::with_capacity(segment.len());
         relative.push(segment[0].clone() - last_col);
         self.last_col = Some(segment[0].clone());
         if segment.len() == 1 {
-            self.mappings[group_index].push(relative);
+            group
+                .push(relative)
+                .expect("generator groups must remain list-backed");
             return Ok(());
         }
 
@@ -377,11 +755,13 @@ impl MappingsGenerator {
             self.last_name = segment[4].clone();
             relative.push(name);
         }
-        self.mappings[group_index].push(relative);
+        group
+            .push(relative)
+            .expect("generator groups must remain list-backed");
         Ok(())
     }
 
-    /// Returns a clone of the generated-line mappings.
+    /// Returns the live generated-line mappings handle.
     pub fn mappings(&self) -> Mappings {
         self.mappings.clone()
     }

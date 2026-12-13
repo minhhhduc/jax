@@ -1,6 +1,8 @@
 use num_bigint::BigInt;
 
-use jax::_src::sourcemap::{self, MappingsGenerator, Segment, SourceMap, SourceMapError};
+use jax::_src::sourcemap::{
+    self, Mappings, MappingsGenerator, Segment, SourceMap, SourceMapError, SourceSequence,
+};
 
 fn integer(value: &str) -> BigInt {
     BigInt::parse_bytes(value.as_bytes(), 10).expect("test integer should parse")
@@ -8,6 +10,10 @@ fn integer(value: &str) -> BigInt {
 
 fn segment(values: &[i64]) -> Segment {
     values.iter().map(|value| BigInt::from(*value)).collect()
+}
+
+fn mappings(lines: Vec<Vec<Segment>>) -> Mappings {
+    SourceSequence::list(lines.into_iter().map(SourceSequence::list).collect())
 }
 
 #[test]
@@ -64,22 +70,22 @@ fn mappings_generator_matches_upstream_relative_encoding() {
 
 #[test]
 fn source_map_json_round_trips_required_fields_and_null_sources() {
-    let source_map = SourceMap {
-        version: BigInt::from(3_i8),
-        sources: vec!["foo.js".to_owned(), "bar.js".to_owned()],
-        sources_content: vec![None, None],
-        names: vec![
+    let source_map = SourceMap::new(
+        BigInt::from(3_i8),
+        SourceSequence::list(vec!["foo.js".to_owned(), "bar.js".to_owned()]),
+        SourceSequence::list(vec![None, None]),
+        SourceSequence::list(vec![
             "src".to_owned(),
             "maps".to_owned(),
             "are".to_owned(),
             "fun".to_owned(),
-        ],
-        mappings: vec![
+        ]),
+        mappings(vec![
             vec![segment(&[0]), segment(&[0, 0, 0, 1])],
             Vec::new(),
             vec![segment(&[0, 0, 1, 0, 2])],
-        ],
-    };
+        ]),
+    );
 
     let json = source_map.to_json().unwrap();
     assert_eq!(SourceMap::from_json(&json).unwrap(), source_map);
@@ -93,8 +99,9 @@ fn source_map_json_preserves_arbitrary_precision_version_and_nulls() {
     );
 
     let source_map = SourceMap::from_json(&json).unwrap();
-    assert_eq!(source_map.version, integer(version));
-    assert_eq!(source_map.sources_content, vec![None]);
+    assert_eq!(source_map.version(), integer(version));
+    assert_eq!(source_map.sources_content().snapshot(), vec![None]);
+    assert!(source_map.sources_content().is_list());
     assert!(source_map.to_json().unwrap().contains(version));
 }
 
@@ -151,7 +158,84 @@ fn function_like_macros_share_vlq_and_mapping_implementations() {
         jax::decode_segment!(jax::encode_segment!(&source_segment).into_iter()).unwrap(),
         source_segment
     );
-    let mappings = vec![vec![segment(&[0])]];
-    assert_eq!(jax::serialize_mappings!(&mappings), "A");
-    assert_eq!(jax::deserialize_mappings!("A").unwrap(), mappings);
+    let raw_mappings = vec![vec![segment(&[0])]];
+    assert_eq!(jax::serialize_mappings!(&raw_mappings), "A");
+    assert_eq!(
+        sourcemap::serialize_mappings(&jax::deserialize_mappings!("A").unwrap()),
+        "A"
+    );
+}
+
+#[test]
+fn source_sequences_preserve_kind_and_live_list_aliases() {
+    let list = SourceSequence::list(vec!["foo.js".to_owned()]);
+    let alias = list.clone();
+    let tuple = SourceSequence::tuple(vec!["foo.js".to_owned()]);
+
+    assert_ne!(list, tuple);
+    alias.push("bar.js".to_owned()).unwrap();
+    assert_eq!(list.snapshot(), vec!["foo.js", "bar.js"]);
+    assert_eq!(alias.len(), 2);
+    assert_eq!(
+        tuple.push("bar.js".to_owned()),
+        Err(jax::_src::sourcemap::SourceSequenceError::ImmutableTuple)
+    );
+}
+
+#[test]
+fn source_map_getters_keep_live_content_and_python_repr() {
+    let sources = SourceSequence::list(vec!["foo.js".to_owned()]);
+    let source_map = SourceMap::new(
+        BigInt::from(3_i8),
+        sources.clone(),
+        SourceSequence::list(vec![None]),
+        SourceSequence::list(Vec::new()),
+        mappings(vec![vec![segment(&[0])]]),
+    );
+
+    sources.push("bar.js".to_owned()).unwrap();
+    assert_eq!(source_map.sources().snapshot(), vec!["foo.js", "bar.js"]);
+    assert_eq!(
+        format!("{source_map:?}"),
+        "SourceMap(version=3, sources=['foo.js', 'bar.js'], sources_content=[None], names=[], mappings=[[(0,)]])"
+    );
+}
+
+#[test]
+fn mappings_generator_returns_live_alias_and_raw_segments_remain_serializable() {
+    let mut generator = MappingsGenerator::new();
+    let live = generator.mappings();
+    generator.new_group();
+    generator.new_segment(&segment(&[0])).unwrap();
+    assert_eq!(sourcemap::serialize_mappings(&live), "A");
+
+    let six_field = segment(&[0, 0, 0, 0, 0, 0]);
+    assert!(!sourcemap::encode_segment(&six_field).is_empty());
+    assert_eq!(
+        sourcemap::serialize_mappings(&vec![vec![six_field]]),
+        "AAAAAA"
+    );
+}
+
+#[test]
+fn source_hash_uses_source_error_for_list_values() {
+    let list_map = SourceMap::new(
+        BigInt::from(3_i8),
+        SourceSequence::list(vec!["foo.js".to_owned()]),
+        SourceSequence::tuple(vec![None]),
+        SourceSequence::tuple(Vec::new()),
+        SourceSequence::tuple(vec![SourceSequence::tuple(vec![segment(&[0])])]),
+    );
+    let error = list_map.source_hash().unwrap_err();
+    assert_eq!(error.class, jax::_src::core::SourceErrorClass::TypeError);
+    assert_eq!(error.message, "unhashable type: list");
+
+    let tuple_map = SourceMap::new(
+        BigInt::from(3_i8),
+        SourceSequence::tuple(vec!["foo.js".to_owned()]),
+        SourceSequence::tuple(vec![None]),
+        SourceSequence::tuple(Vec::new()),
+        SourceSequence::tuple(vec![SourceSequence::tuple(vec![segment(&[0])])]),
+    );
+    assert!(tuple_map.source_hash().is_ok());
 }
