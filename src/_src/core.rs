@@ -682,6 +682,7 @@ pub enum SourceErrorClass {
     AssertionError,
     StopIteration,
     RuntimeError,
+    RuntimeWarning,
 }
 
 impl SourceErrorClass {
