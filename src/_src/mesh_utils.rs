@@ -16,6 +16,7 @@ use num_bigint::BigInt;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 use super::core::{SourceError, SourceErrorClass};
+use super::util::cpython_tuple_hash64;
 
 pub const _TRAY_RING_ORDER: &[usize; 8] = &[0, 1, 2, 3, 6, 7, 4, 5];
 #[allow(non_upper_case_globals)]
@@ -2977,25 +2978,8 @@ fn broadcast_length(left: usize, right: usize) -> Result<usize, SourceError> {
     }
 }
 
-const CPYTHON_TUPLE_HASH_PRIME_1: u64 = 11_400_714_785_074_694_791;
-const CPYTHON_TUPLE_HASH_PRIME_2: u64 = 14_029_467_366_897_019_727;
-const CPYTHON_TUPLE_HASH_PRIME_5: u64 = 2_870_177_450_012_600_261;
-
 fn cpython_axis_tuple_hash(value: &[usize]) -> u64 {
-    let mut accumulator = CPYTHON_TUPLE_HASH_PRIME_5;
-    for &axis in value {
-        accumulator =
-            accumulator.wrapping_add((axis as u64).wrapping_mul(CPYTHON_TUPLE_HASH_PRIME_2));
-        accumulator = accumulator.rotate_left(31);
-        accumulator = accumulator.wrapping_mul(CPYTHON_TUPLE_HASH_PRIME_1);
-    }
-    accumulator =
-        accumulator.wrapping_add((value.len() as u64) ^ (CPYTHON_TUPLE_HASH_PRIME_5 ^ 3_527_539));
-    if accumulator == u64::MAX {
-        1_546_275_796
-    } else {
-        accumulator
-    }
+    cpython_tuple_hash64(value.iter().map(|&axis| axis as u64))
 }
 
 enum CpythonTupleSlot {
