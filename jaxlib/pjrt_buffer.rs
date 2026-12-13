@@ -1,0 +1,583 @@
+//! Direct bindings for the ownership and metadata operations on a PJRT buffer.
+//!
+//! A buffer is tied to its creating client.  The client retains the loader/API
+//! lease and the buffer retains the client handle, so neither the API table nor
+//! the native client can be destroyed while a buffer is live.  This module
+//! intentionally exposes no `Send` or `Sync` implementation: the pinned header
+//! does not establish thread-safe access to a buffer handle.
+
+use core::fmt;
+use core::marker::PhantomData;
+use core::mem::{offset_of, size_of};
+use core::ptr::{self, NonNull};
+use std::cell::Cell;
+
+use crate::pjrt_c_api::PJRT_Api;
+use crate::pjrt_client::{PjrtClient, PjrtClientError};
+use crate::pjrt_error::PJRT_Extension_Base;
+use crate::pjrt_loader::PjrtApi;
+
+/// Opaque PJRT buffer object owned by its client/runtime.
+#[repr(C)]
+pub struct PJRT_Buffer {
+    _private: [u8; 0],
+}
+
+/// Raw PJRT element-type discriminants.  The C enum is represented as `i32`
+/// until it has been checked against the pinned set of values.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i32)]
+pub enum PjrtBufferType {
+    Invalid = 0,
+    Pred = 1,
+    S8 = 2,
+    S16 = 3,
+    S32 = 4,
+    S64 = 5,
+    U8 = 6,
+    U16 = 7,
+    U32 = 8,
+    U64 = 9,
+    F16 = 10,
+    F32 = 11,
+    F64 = 12,
+    Bf16 = 13,
+    C64 = 14,
+    C128 = 15,
+    F8e5m2 = 16,
+    F8e4m3fn = 17,
+    F8e4m3b11fnuz = 18,
+    F8e5m2fnuz = 19,
+    F8e4m3fnuz = 20,
+    S4 = 21,
+    U4 = 22,
+    Token = 23,
+    S2 = 24,
+    U2 = 25,
+    F8e4m3 = 26,
+    F8e3m4 = 27,
+    F8e8m0fn = 28,
+    F4e2m1fn = 29,
+    S1 = 30,
+    U1 = 31,
+    F6e2m3fn = 32,
+    F6e3m2fn = 33,
+}
+
+impl PjrtBufferType {
+    fn from_raw(raw: i32) -> Result<Self, PjrtBufferError> {
+        let value = match raw {
+            0 => Self::Invalid,
+            1 => Self::Pred,
+            2 => Self::S8,
+            3 => Self::S16,
+            4 => Self::S32,
+            5 => Self::S64,
+            6 => Self::U8,
+            7 => Self::U16,
+            8 => Self::U32,
+            9 => Self::U64,
+            10 => Self::F16,
+            11 => Self::F32,
+            12 => Self::F64,
+            13 => Self::Bf16,
+            14 => Self::C64,
+            15 => Self::C128,
+            16 => Self::F8e5m2,
+            17 => Self::F8e4m3fn,
+            18 => Self::F8e4m3b11fnuz,
+            19 => Self::F8e5m2fnuz,
+            20 => Self::F8e4m3fnuz,
+            21 => Self::S4,
+            22 => Self::U4,
+            23 => Self::Token,
+            24 => Self::S2,
+            25 => Self::U2,
+            26 => Self::F8e4m3,
+            27 => Self::F8e3m4,
+            28 => Self::F8e8m0fn,
+            29 => Self::F4e2m1fn,
+            30 => Self::S1,
+            31 => Self::U1,
+            32 => Self::F6e2m3fn,
+            33 => Self::F6e3m2fn,
+            _ => return Err(PjrtBufferError::InvalidElementType { raw }),
+        };
+        Ok(value)
+    }
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Buffer_Destroy_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub buffer: *mut PJRT_Buffer,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Buffer_ElementType_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub buffer: *mut PJRT_Buffer,
+    pub element_type: i32,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Buffer_Dimensions_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub buffer: *mut PJRT_Buffer,
+    pub dims: *const i64,
+    pub num_dims: usize,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Buffer_OnDeviceSizeInBytes_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub buffer: *mut PJRT_Buffer,
+    pub on_device_size_in_bytes: usize,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Buffer_Delete_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub buffer: *mut PJRT_Buffer,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Buffer_IsDeleted_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub buffer: *mut PJRT_Buffer,
+    pub is_deleted: u8,
+}
+
+#[allow(non_camel_case_types)]
+type PJRT_Buffer_Destroy =
+    unsafe extern "C" fn(*mut PJRT_Buffer_Destroy_Args) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Buffer_ElementType =
+    unsafe extern "C" fn(*mut PJRT_Buffer_ElementType_Args) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Buffer_Dimensions =
+    unsafe extern "C" fn(*mut PJRT_Buffer_Dimensions_Args) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Buffer_OnDeviceSizeInBytes = unsafe extern "C" fn(
+    *mut PJRT_Buffer_OnDeviceSizeInBytes_Args,
+) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Buffer_Delete =
+    unsafe extern "C" fn(*mut PJRT_Buffer_Delete_Args) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Buffer_IsDeleted =
+    unsafe extern "C" fn(*mut PJRT_Buffer_IsDeleted_Args) -> *mut crate::pjrt_error::PJRT_Error;
+
+pub const PJRT_BUFFER_DESTROY_ARGS_SIZE: usize =
+    offset_of!(PJRT_Buffer_Destroy_Args, buffer) + size_of::<*mut PJRT_Buffer>();
+pub const PJRT_BUFFER_ELEMENT_TYPE_ARGS_SIZE: usize =
+    offset_of!(PJRT_Buffer_ElementType_Args, element_type) + size_of::<i32>();
+pub const PJRT_BUFFER_DIMENSIONS_ARGS_SIZE: usize =
+    offset_of!(PJRT_Buffer_Dimensions_Args, num_dims) + size_of::<usize>();
+pub const PJRT_BUFFER_ON_DEVICE_SIZE_ARGS_SIZE: usize = offset_of!(
+    PJRT_Buffer_OnDeviceSizeInBytes_Args,
+    on_device_size_in_bytes
+) + size_of::<usize>();
+pub const PJRT_BUFFER_DELETE_ARGS_SIZE: usize =
+    offset_of!(PJRT_Buffer_Delete_Args, buffer) + size_of::<*mut PJRT_Buffer>();
+pub const PJRT_BUFFER_IS_DELETED_ARGS_SIZE: usize =
+    offset_of!(PJRT_Buffer_IsDeleted_Args, is_deleted) + size_of::<u8>();
+
+const PJRT_BUFFER_FIRST_SLOT_OFFSET: usize =
+    crate::pjrt_c_api::PJRT_API_PREFIX_SIZE + 58 * size_of::<usize>();
+pub const PJRT_BUFFER_DESTROY_SLOT_OFFSET: usize = PJRT_BUFFER_FIRST_SLOT_OFFSET;
+pub const PJRT_BUFFER_ELEMENT_TYPE_SLOT_OFFSET: usize =
+    PJRT_BUFFER_FIRST_SLOT_OFFSET + size_of::<usize>();
+pub const PJRT_BUFFER_DIMENSIONS_SLOT_OFFSET: usize =
+    PJRT_BUFFER_FIRST_SLOT_OFFSET + 2 * size_of::<usize>();
+pub const PJRT_BUFFER_ON_DEVICE_SIZE_SLOT_OFFSET: usize =
+    PJRT_BUFFER_FIRST_SLOT_OFFSET + 6 * size_of::<usize>();
+pub const PJRT_BUFFER_DELETE_SLOT_OFFSET: usize =
+    PJRT_BUFFER_FIRST_SLOT_OFFSET + 9 * size_of::<usize>();
+pub const PJRT_BUFFER_IS_DELETED_SLOT_OFFSET: usize =
+    PJRT_BUFFER_FIRST_SLOT_OFFSET + 10 * size_of::<usize>();
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum PjrtBufferSlot {
+    Destroy,
+    ElementType,
+    Dimensions,
+    OnDeviceSizeInBytes,
+    Delete,
+    IsDeleted,
+}
+
+impl fmt::Display for PjrtBufferSlot {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Destroy => "PJRT_Buffer_Destroy",
+            Self::ElementType => "PJRT_Buffer_ElementType",
+            Self::Dimensions => "PJRT_Buffer_Dimensions",
+            Self::OnDeviceSizeInBytes => "PJRT_Buffer_OnDeviceSizeInBytes",
+            Self::Delete => "PJRT_Buffer_Delete",
+            Self::IsDeleted => "PJRT_Buffer_IsDeleted",
+        })
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum PjrtBufferApiError {
+    SlotNotCovered {
+        slot: PjrtBufferSlot,
+        reported: usize,
+        required: usize,
+    },
+    NullFunctionPointer {
+        slot: PjrtBufferSlot,
+    },
+    MisalignedApiPointer {
+        address: usize,
+        alignment: usize,
+    },
+}
+
+impl fmt::Display for PjrtBufferApiError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::SlotNotCovered {
+                slot,
+                reported,
+                required,
+            } => write!(
+                f,
+                "PJRT API struct_size {reported} does not cover {slot} (requires {required})"
+            ),
+            Self::NullFunctionPointer { slot } => write!(f, "{slot} function pointer is null"),
+            Self::MisalignedApiPointer { address, alignment } => write!(
+                f,
+                "PJRT API pointer 0x{address:x} is not aligned to {alignment} bytes"
+            ),
+        }
+    }
+}
+
+impl std::error::Error for PjrtBufferApiError {}
+
+#[derive(Debug)]
+pub enum PjrtBufferError {
+    Api(PjrtBufferApiError),
+    Client(PjrtClientError),
+    NullBuffer,
+    InvalidElementType {
+        raw: i32,
+    },
+    InvalidOutput {
+        operation: &'static str,
+        detail: &'static str,
+    },
+}
+
+impl fmt::Display for PjrtBufferError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Api(error) => error.fmt(f),
+            Self::Client(error) => error.fmt(f),
+            Self::NullBuffer => f.write_str("PJRT buffer pointer is null"),
+            Self::InvalidElementType { raw } => {
+                write!(f, "PJRT buffer returned unknown element type {raw}")
+            }
+            Self::InvalidOutput { operation, detail } => {
+                write!(f, "PJRT {operation} returned malformed output: {detail}")
+            }
+        }
+    }
+}
+
+impl std::error::Error for PjrtBufferError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Api(error) => Some(error),
+            Self::Client(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<PjrtClientError> for PjrtBufferError {
+    fn from(error: PjrtClientError) -> Self {
+        Self::Client(error)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct PjrtBufferOperations {
+    destroy: PJRT_Buffer_Destroy,
+    element_type: PJRT_Buffer_ElementType,
+    dimensions: PJRT_Buffer_Dimensions,
+    on_device_size_in_bytes: PJRT_Buffer_OnDeviceSizeInBytes,
+    delete: PJRT_Buffer_Delete,
+    is_deleted: PJRT_Buffer_IsDeleted,
+}
+
+fn bind_buffer_operations(api: &PjrtApi<'static>) -> Result<PjrtBufferOperations, PjrtBufferError> {
+    let pointer = api.as_ptr();
+    let address = pointer as usize;
+    let alignment = core::mem::align_of::<PJRT_Api>();
+    if !address.is_multiple_of(alignment) {
+        return Err(PjrtBufferError::Api(
+            PjrtBufferApiError::MisalignedApiPointer { address, alignment },
+        ));
+    }
+    let reported = api.metadata().reported_size;
+    macro_rules! read_slot {
+        ($offset:expr, $slot:expr, $ty:ty) => {{
+            let required = $offset
+                .checked_add(size_of::<usize>())
+                .ok_or(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
+                    slot: $slot,
+                    reported,
+                    required: usize::MAX,
+                }))?;
+            if reported < required {
+                return Err(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
+                    slot: $slot,
+                    reported,
+                    required,
+                }));
+            }
+            // SAFETY: The caller's trusted PJRT table contract covers this
+            // individually size-checked, aligned function-pointer slot.
+            let value =
+                unsafe { ptr::read(pointer.cast::<u8>().add($offset).cast::<Option<$ty>>()) };
+            value.ok_or(PjrtBufferError::Api(
+                PjrtBufferApiError::NullFunctionPointer { slot: $slot },
+            ))
+        }};
+    }
+    Ok(PjrtBufferOperations {
+        destroy: read_slot!(
+            PJRT_BUFFER_DESTROY_SLOT_OFFSET,
+            PjrtBufferSlot::Destroy,
+            PJRT_Buffer_Destroy
+        )?,
+        element_type: read_slot!(
+            PJRT_BUFFER_ELEMENT_TYPE_SLOT_OFFSET,
+            PjrtBufferSlot::ElementType,
+            PJRT_Buffer_ElementType
+        )?,
+        dimensions: read_slot!(
+            PJRT_BUFFER_DIMENSIONS_SLOT_OFFSET,
+            PjrtBufferSlot::Dimensions,
+            PJRT_Buffer_Dimensions
+        )?,
+        on_device_size_in_bytes: read_slot!(
+            PJRT_BUFFER_ON_DEVICE_SIZE_SLOT_OFFSET,
+            PjrtBufferSlot::OnDeviceSizeInBytes,
+            PJRT_Buffer_OnDeviceSizeInBytes
+        )?,
+        delete: read_slot!(
+            PJRT_BUFFER_DELETE_SLOT_OFFSET,
+            PjrtBufferSlot::Delete,
+            PJRT_Buffer_Delete
+        )?,
+        is_deleted: read_slot!(
+            PJRT_BUFFER_IS_DELETED_SLOT_OFFSET,
+            PjrtBufferSlot::IsDeleted,
+            PJRT_Buffer_IsDeleted
+        )?,
+    })
+}
+
+/// A non-`Send`, non-`Sync` handle to a native PJRT buffer.
+pub struct PjrtBuffer {
+    client: PjrtClient,
+    operations: PjrtBufferOperations,
+    buffer: Cell<Option<NonNull<PJRT_Buffer>>>,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+impl fmt::Debug for PjrtBuffer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PjrtBuffer")
+            .field("buffer", &self.as_ptr())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PjrtBuffer {
+    /// Adopt a buffer returned by the same native client.
+    ///
+    /// # Safety
+    ///
+    /// `buffer` must be a live PJRT buffer owned by `client`, must not already
+    /// be owned by another Rust handle, and must remain valid until this handle
+    /// destroys it. The native implementation must not unwind through PJRT.
+    pub unsafe fn from_raw(
+        client: &PjrtClient,
+        buffer: *mut PJRT_Buffer,
+    ) -> Result<Self, PjrtBufferError> {
+        let buffer = NonNull::new(buffer).ok_or(PjrtBufferError::NullBuffer)?;
+        let operations = bind_buffer_operations(client.api_view())?;
+        Ok(Self {
+            client: client.clone_handle(),
+            operations,
+            buffer: Cell::new(Some(buffer)),
+            _not_send_sync: PhantomData,
+        })
+    }
+
+    pub fn as_ptr(&self) -> *mut PJRT_Buffer {
+        self.buffer.get().map_or(ptr::null_mut(), NonNull::as_ptr)
+    }
+
+    pub fn destroy(self) {
+        drop(self);
+    }
+
+    pub fn element_type(&self) -> Result<PjrtBufferType, PjrtBufferError> {
+        let mut args = PJRT_Buffer_ElementType_Args {
+            struct_size: PJRT_BUFFER_ELEMENT_TYPE_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: self.as_ptr(),
+            element_type: -1,
+        };
+        self.client.call_operation(
+            self.operations.element_type,
+            &mut args,
+            "buffer_element_type",
+        )?;
+        PjrtBufferType::from_raw(args.element_type)
+    }
+
+    pub fn dimensions(&self) -> Result<Vec<i64>, PjrtBufferError> {
+        let mut args = PJRT_Buffer_Dimensions_Args {
+            struct_size: PJRT_BUFFER_DIMENSIONS_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: self.as_ptr(),
+            dims: ptr::null(),
+            num_dims: 0,
+        };
+        self.client
+            .call_operation(self.operations.dimensions, &mut args, "buffer_dimensions")?;
+        copy_i64_output(args.dims, args.num_dims, "buffer_dimensions")
+    }
+
+    pub fn on_device_size_in_bytes(&self) -> Result<usize, PjrtBufferError> {
+        let mut args = PJRT_Buffer_OnDeviceSizeInBytes_Args {
+            struct_size: PJRT_BUFFER_ON_DEVICE_SIZE_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: self.as_ptr(),
+            on_device_size_in_bytes: 0,
+        };
+        self.client.call_operation(
+            self.operations.on_device_size_in_bytes,
+            &mut args,
+            "buffer_on_device_size_in_bytes",
+        )?;
+        Ok(args.on_device_size_in_bytes)
+    }
+
+    pub fn delete(&self) -> Result<(), PjrtBufferError> {
+        let mut args = PJRT_Buffer_Delete_Args {
+            struct_size: PJRT_BUFFER_DELETE_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: self.as_ptr(),
+        };
+        self.client
+            .call_operation(self.operations.delete, &mut args, "buffer_delete")?;
+        Ok(())
+    }
+
+    pub fn is_deleted(&self) -> Result<bool, PjrtBufferError> {
+        let mut args = PJRT_Buffer_IsDeleted_Args {
+            struct_size: PJRT_BUFFER_IS_DELETED_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: self.as_ptr(),
+            is_deleted: 0,
+        };
+        self.client
+            .call_operation(self.operations.is_deleted, &mut args, "buffer_is_deleted")?;
+        match args.is_deleted {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(PjrtBufferError::InvalidOutput {
+                operation: "buffer_is_deleted",
+                detail: "boolean output is neither 0 nor 1",
+            }),
+        }
+    }
+}
+
+fn copy_i64_output(
+    pointer: *const i64,
+    length: usize,
+    operation: &'static str,
+) -> Result<Vec<i64>, PjrtBufferError> {
+    if length == 0 {
+        return Ok(Vec::new());
+    }
+    if pointer.is_null() {
+        return Err(PjrtBufferError::InvalidOutput {
+            operation,
+            detail: "nonzero length with null pointer",
+        });
+    }
+    if !(pointer as usize).is_multiple_of(core::mem::align_of::<i64>()) {
+        return Err(PjrtBufferError::InvalidOutput {
+            operation,
+            detail: "output pointer is misaligned",
+        });
+    }
+    let bytes = length
+        .checked_mul(size_of::<i64>())
+        .ok_or(PjrtBufferError::InvalidOutput {
+            operation,
+            detail: "output length overflows byte range",
+        })?;
+    (pointer as usize)
+        .checked_add(bytes)
+        .ok_or(PjrtBufferError::InvalidOutput {
+            operation,
+            detail: "output pointer range overflows address space",
+        })?;
+    if bytes > isize::MAX as usize || length > isize::MAX as usize {
+        return Err(PjrtBufferError::InvalidOutput {
+            operation,
+            detail: "output length exceeds addressable range",
+        });
+    }
+    // SAFETY: The exact PJRT call promises a client-owned array for the
+    // buffer lifetime; null, alignment, and addressability are checked above.
+    Ok(unsafe { std::slice::from_raw_parts(pointer, length) }.to_vec())
+}
+
+impl Drop for PjrtBuffer {
+    fn drop(&mut self) {
+        let Some(buffer) = self.buffer.take() else {
+            return;
+        };
+        let mut args = PJRT_Buffer_Destroy_Args {
+            struct_size: PJRT_BUFFER_DESTROY_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: buffer.as_ptr(),
+        };
+        // SAFETY: The buffer was adopted under the constructor contract, and
+        // the client/API lease is retained in `self.client` for this call.
+        let result = unsafe { (self.operations.destroy)(&mut args) };
+        if let Err(error) = self.client.convert_operation_result(result) {
+            fatal_buffer_destroy(PjrtBufferError::Client(error));
+        }
+    }
+}
+
+fn fatal_buffer_destroy(error: PjrtBufferError) -> ! {
+    eprintln!("fatal PJRT_Buffer_Destroy error: {error}");
+    std::process::abort();
+}
