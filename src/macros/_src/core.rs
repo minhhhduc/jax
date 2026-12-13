@@ -75,6 +75,11 @@ macro_rules! primitive_is_high {
 }
 
 #[macro_export]
+macro_rules! primitive_to_lojax {
+    ($primitive:expr, $args:expr, $params:expr $(,)?) => {{ $crate::_src::core::primitive_to_lojax($primitive, $args, $params) }};
+}
+
+#[macro_export]
 macro_rules! primitive_def_impl {
     ($primitive:expr, $callback:expr $(,)?) => {{ $crate::_src::core::primitive_def_impl($primitive, $callback) }};
 }
@@ -122,6 +127,11 @@ macro_rules! trace_new {
 #[macro_export]
 macro_rules! trace_weak {
     ($trace:expr $(,)?) => {{ $crate::_src::core::trace_weak($trace) }};
+}
+
+#[macro_export]
+macro_rules! trace_tag {
+    () => {{ $crate::_src::core::trace_tag() }};
 }
 
 #[macro_export]
@@ -191,6 +201,7 @@ pub use crate::{
     primitive_abstract_eval, primitive_call_impl, primitive_def_abstract_eval,
     primitive_def_effectful_abstract_eval, primitive_def_effectful_abstract_eval2,
     primitive_def_impl, primitive_get_abstract_eval, primitive_get_bind_params, primitive_get_impl,
-    primitive_is_high, primitive_ref, subjaxprs, trace_new, trace_process_custom_jvp_call,
-    trace_process_custom_vjp_call, trace_process_primitive, trace_stage_value, trace_weak,
+    primitive_is_high, primitive_ref, primitive_to_lojax, subjaxprs, trace_new,
+    trace_process_custom_jvp_call, trace_process_custom_vjp_call, trace_process_primitive,
+    trace_stage_value, trace_tag, trace_weak,
 };

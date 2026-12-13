@@ -906,6 +906,74 @@ impl fmt::Debug for Literal {
 /// values.  Cloning the handle preserves the value's identity.
 pub type TraceTagValue = Arc<dyn Any>;
 
+#[derive(Debug)]
+struct TraceTagIdentity {
+    _marker: u8,
+}
+
+/// Identity-bearing tag used by trace metadata and transformation caches.
+///
+/// Cloning aliases one allocation; construction creates a distinct tag.  The
+/// weak handle permits metadata users to observe the source object's lifetime
+/// without retaining it.
+#[derive(Clone, Debug)]
+pub struct TraceTag {
+    inner: Arc<TraceTagIdentity>,
+}
+
+#[derive(Clone)]
+pub struct TraceTagWeak {
+    inner: Weak<TraceTagIdentity>,
+}
+
+impl TraceTag {
+    pub fn new() -> Self {
+        Self {
+            inner: Arc::new(TraceTagIdentity { _marker: 0 }),
+        }
+    }
+
+    pub fn weak(&self) -> TraceTagWeak {
+        TraceTagWeak {
+            inner: Arc::downgrade(&self.inner),
+        }
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+}
+
+impl Default for TraceTag {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PartialEq for TraceTag {
+    fn eq(&self, other: &Self) -> bool {
+        self.same_identity(other)
+    }
+}
+
+impl Eq for TraceTag {}
+
+impl std::hash::Hash for TraceTag {
+    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
+        (Arc::as_ptr(&self.inner) as usize).hash(state);
+    }
+}
+
+impl TraceTagWeak {
+    pub fn upgrade(&self) -> Option<TraceTag> {
+        self.inner.upgrade().map(|inner| TraceTag { inner })
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        self.inner.ptr_eq(&other.inner)
+    }
+}
+
 /// Shared state embedded in one concrete trace owner allocation.
 ///
 /// The weak handle is initialized by [`TraceRef::new_cyclic`] and points at
@@ -1759,6 +1827,26 @@ impl Primitive {
         }
     }
 
+    /// Source base lowering hook. The default always fails and does not
+    /// inspect `is_high`, positional values, or keyword parameters.
+    pub fn to_lojax(
+        &self,
+        _args: &[CoreIrValue],
+        _params: &JaxprParams,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        Err(self.missing_to_lojax_error())
+    }
+
+    fn missing_to_lojax_error(&self) -> CoreIrError {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!(
+                "Primitive '{}' has is_high=True but no to_lojax lowering rule.",
+                self.repr()
+            ),
+        ))
+    }
+
     pub fn same_identity(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
@@ -2089,6 +2177,20 @@ pub fn primitive_is_high(
     params: &JaxprParams,
 ) -> bool {
     primitive.is_high(avals, params)
+}
+
+/// Invoke the source default lowering hook.
+pub fn primitive_to_lojax(
+    primitive: &Primitive,
+    args: &[CoreIrValue],
+    params: &JaxprParams,
+) -> Result<CoreIrValue, CoreIrError> {
+    primitive.to_lojax(args, params)
+}
+
+/// Construct one identity-bearing trace tag.
+pub fn trace_tag() -> TraceTag {
+    TraceTag::new()
 }
 
 /// Register an implementation callback and return the original handle.
