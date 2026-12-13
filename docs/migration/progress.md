@@ -7,9 +7,9 @@ there is no whole-project completion claim.
 
 ## Current state
 
-Current integrated source checkpoint: `eb13c6efc52861e00460042cda87959568dbfd1f`.
-The workspace passes **596 tests across 66 result summaries**, formatting and
-strict workspace Clippy. All **149 hashed source paths** match before and
+Current integrated source checkpoint: `54f0cec88a23818952195febcbf77c34a9511f84`.
+The workspace passes **611 tests across 67 result summaries**, formatting and
+strict workspace Clippy. All **150 hashed source paths** match before and
 after verification. Reviewed SourceMap generator state/error order, optional
 VLQ EOF and the shared dataclass mapping are integrated, along with the two
 mesh preference/generation helpers and their provider-order/diagnostic fixes.
@@ -19,15 +19,23 @@ diagnostic-termination policy. Their Rust bindings and C fixtures are byte-ident
 previously reviewed `work/pjrt-native` candidate; C fixtures establish bounded
 ABI/ownership behavior, not a real CPU backend.
 Receipt:
-`.gitnexus/rust-jax/leader-workspace-source-fidelity-integrated-summary-20261213.json`.
+`.gitnexus/rust-jax/leader-workspace-enumerator-integrated-summary-20261213.json`.
 
-The guarded Rust index contains all **133 Rust files**, 456 indexed files and
-8,893 nodes. Local MCP gates report zero cycles/excluded paths and thirty-three
+The guarded Rust index contains all **134 Rust files**, 467 indexed files and
+9,018 nodes. Local MCP gates report zero cycles/excluded paths and thirty-five
 exact helper/proc-macro contexts. GenericEffect incoming calls remain a lower
 bound across nine Effect implementations. Upstream index/reference checksums
 are preserved. Receipt:
-`.gitnexus/rust-jax/leader-source-fidelity-integrated-gates-verified-20261213.json`.
+`.gitnexus/rust-jax/leader-enumerator-integrated-gates-verified-20261213.json`.
 These structural checks do not establish absence of semantic findings.
+
+The accepted feasible enumerator, shared warning-handler lock fix and SourceMap
+current-line exhaustion behavior are integrated. A stored-iterator macro lifetime
+defect found during integration is fixed with a regression test. JSON fixes remain
+under independent review; torus splitting is in progress. No additional graph
+nodes are closed by this source checkpoint. Obsolete secondary Cargo outputs
+were removed: 27 directories totaling 27,563,627,598 bytes; source, refs and
+canonical evidence stores remain. See [cleanup receipt](reviews/cleanup-results-20261213.md).
 
 Further review of the earlier `d667560` snapshot found DeviceGrid axis-zero
 length, inferred reshape and exact error-boundary defects. Root reopened the

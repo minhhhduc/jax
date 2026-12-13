@@ -6,20 +6,20 @@ or whole-project completion.
 
 ## Current assignments
 
-- `json_fix` fixes the four independently reviewed SourceMap JSON defects in
+- `json_rereview` independently verifies the four corrected SourceMap JSON defects in
   `.worktrees/sourcemap-json-compat`: UTF-16 object keys, exact numeric equality,
   mappings errors, and malformed-number/codepoint diagnostics.
-- `integrate_enumerator` combines the accepted enumerator/warning-lock fix and
-  SourceMap mapping-line stop slice in a new isolated integration worktree,
-  preserving the already integrated mesh assignment helpers.
-- `cleanup_builds` removes only verified obsolete, rebuildable secondary target
-  outputs. Sources, Git refs, active targets and native provenance caches remain.
+- `integrate_enumerator` implements the source torus-splitting wrapper in
+  `.worktrees/mesh-torus-splitting`, reusing the accepted helpers.
+- `cleanup_builds` audits unchanged native GNU compatibility; no native edits,
+  installation, Python execution or unapproved build/query is allowed. Cleanup
+  completed: 27 obsolete target directories removed, retaining evidence.
 - Root manages acceptance, Git/GitHub checkpoints and canonical graph states.
 
 All three workers use GPT-5.6 Luna with high reasoning. Source checkpoint
-`eb13c6e` passes 596 workspace tests, strict Clippy and formatting, with 149
-unchanged source hashes. The isolated index retains 133 Rust files, 456 indexed
-files and 8,893 nodes. The current canonical working graph has 351 deactive
+`54f0cec` passes 611 workspace tests, strict Clippy and formatting, with 150
+unchanged source hashes. The isolated index retains 134 Rust files, 467 indexed
+files and 9,018 nodes. The current canonical working graph has 351 deactive
 nodes and 331 deactive edges; all remaining scope stays active.
 
 Tracking draft: https://github.com/minhhhduc/jax/pull/3. The source checkpoint
