@@ -203,6 +203,20 @@ functions. They contain no independent protocol logic or eager fallback.
 | `jax._src.core.mem_kind_to_space` (`jax/jax/_src/core.py:1879-1882`) | `jax::_src::core::mem_kind_to_space` | `jax::macros::_src::core::mem_kind_to_space!` | `src/_src/core.rs`; `src/macros/_src/core.rs` | verified direct forward |
 | `jax._src.core.mem_space_to_kind` (`jax/jax/_src/core.py:1885-1898`) | `jax::_src::core::mem_space_to_kind` | `jax::macros::_src::core::mem_space_to_kind!` | `src/_src/core.rs`; `src/macros/_src/core.rs` | verified direct forward |
 
+## Primitive callback registration forms
+
+The pinned setters are used both as ordinary methods and as decorators (for
+example `ad_util.py:43`, `ad_checkpoint.py:558`, and
+`buffer_callback.py:192`). The Rust registration and direct invocation
+helpers below share one implementation and preserve callback-handle identity.
+They do not claim an attribute macro, automatic module registration, extracted
+callable getter, binding, or tracing support.
+
+| Upstream Python API/source | Rust function | Rust function-like macro | Rust evidence | Forms/status |
+| --- | --- | --- | --- | --- |
+| `Primitive.def_impl` / `Primitive.def_abstract_eval` / `Primitive.def_effectful_abstract_eval` / `Primitive.def_effectful_abstract_eval2` (`jax/jax/_src/core.py:686-700`) | `primitive_def_impl`, `primitive_def_abstract_eval`, `primitive_def_effectful_abstract_eval`, `primitive_def_effectful_abstract_eval2` | Matching `primitive_def_* !` forwards under `jax::macros::_src::core` | `src/_src/core.rs`; `src/macros/_src/core.rs`; `tests/core_primitive_callbacks_test.rs` | verified raw callback registration and exact `Arc` return identity; Python-style attribute/module registration remains active |
+| Primitive implementation/abstract invocation boundary (`core.py:706-712`, `729-744`) | `primitive_call_impl`, `primitive_abstract_eval` | `primitive_call_impl!`, `primitive_abstract_eval!` | Same files and focused tests | verified callback snapshot, fresh ordered kwargs, raw/effect policy phases; bind/trace/lowering remain active |
+
 ## Reviewed utility and native-version function forms
 
 These are ordinary function forwards, not Python decorator replacements.

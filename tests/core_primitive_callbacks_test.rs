@@ -1,0 +1,203 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+
+use indexmap::IndexMap;
+use jax::_src::core::{
+    CoreIrError, CoreIrValue, JaxprParams, JaxprTuple, Primitive, PrimitiveCallback, SourceError,
+    SourceErrorClass,
+};
+use jax::_src::effects::Effects;
+
+fn params(entries: impl IntoIterator<Item = (&'static str, CoreIrValue)>) -> JaxprParams {
+    let values = entries
+        .into_iter()
+        .map(|(key, value)| (key.to_owned(), value))
+        .collect::<IndexMap<_, _>>();
+    Arc::new(RwLock::new(values))
+}
+
+fn raw(value: impl Send + Sync + 'static) -> CoreIrValue {
+    Arc::new(value)
+}
+
+fn callback(value: CoreIrValue) -> PrimitiveCallback {
+    Arc::new(move |_, _| Ok(Arc::clone(&value)))
+}
+
+#[test]
+fn registration_is_lazy_and_returns_the_exact_callback_handle() {
+    let primitive = Primitive::new("callbacks");
+    let calls = Arc::new(AtomicUsize::new(0));
+    let callback_calls = Arc::clone(&calls);
+    let rule: PrimitiveCallback = Arc::new(move |args, _| {
+        callback_calls.fetch_add(1, Ordering::SeqCst);
+        assert_eq!(args.len(), 1);
+        Ok(Arc::clone(&args[0]))
+    });
+    let returned = primitive.def_impl(Arc::clone(&rule));
+    assert!(Arc::ptr_eq(&returned, &rule));
+    assert_eq!(calls.load(Ordering::SeqCst), 0);
+
+    let value = raw(17_i32);
+    let result = primitive
+        .call_impl(&[Arc::clone(&value)], &params([]))
+        .unwrap();
+    assert!(Arc::ptr_eq(&result, &value));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn implementation_preserves_arbitrary_raw_returns_and_fresh_keyword_snapshots() {
+    let primitive = Primitive::new("raw");
+    let original_value = raw(42_i32);
+    let original = params([("first", Arc::clone(&original_value))]);
+    let seen_params = Arc::new(AtomicBool::new(false));
+    let seen_params_callback = Arc::clone(&seen_params);
+    let rule: PrimitiveCallback = Arc::new(move |args, callback_params| {
+        assert_eq!(args.len(), 0);
+        let mut values = callback_params.write().unwrap();
+        assert_eq!(values.keys().cloned().collect::<Vec<_>>(), ["first"]);
+        assert!(Arc::ptr_eq(values.get("first").unwrap(), &original_value));
+        values.insert("callback_only".to_owned(), raw("local"));
+        seen_params_callback.store(true, Ordering::SeqCst);
+        Ok(Arc::new(JaxprTuple::new(vec![raw("opaque")])) as CoreIrValue)
+    });
+    primitive.def_impl(rule);
+
+    let result = primitive.call_impl(&[], &original).unwrap();
+    assert!(result.downcast_ref::<JaxprTuple>().is_some());
+    assert!(seen_params.load(Ordering::SeqCst));
+    assert!(!original.read().unwrap().contains_key("callback_only"));
+
+    let forwarded = primitive.get_bind_params(Arc::clone(&original));
+    assert!(Arc::ptr_eq(&forwarded, &original));
+}
+
+#[test]
+fn effect_policies_pair_only_after_success_and_preserve_raw_identity() {
+    let args = [raw("aval")];
+    let empty = params([]);
+
+    let pure = Primitive::new("pure");
+    let pure_raw = raw("pure-raw");
+    let pure_callback = callback(Arc::clone(&pure_raw));
+    let pure_returned = pure.def_abstract_eval(Arc::clone(&pure_callback));
+    assert!(Arc::ptr_eq(&pure_returned, &pure_callback));
+    let pure_result = pure.abstract_eval(&args, &empty).unwrap();
+    let pure_items = pure_result.downcast_ref::<JaxprTuple>().unwrap().items();
+    assert_eq!(pure_items.len(), 2);
+    assert!(Arc::ptr_eq(&pure_items[0], &pure_raw));
+    let no_effects = pure_items[1]
+        .downcast_ref::<&'static Effects>()
+        .expect("effect-free result should carry the canonical borrowed set");
+    assert!(no_effects.is_empty());
+    let second = pure.abstract_eval(&args, &empty).unwrap();
+    let second_items = second.downcast_ref::<JaxprTuple>().unwrap().items();
+    assert!(Arc::ptr_eq(&pure_items[1], &second_items[1]));
+
+    let generic = Primitive::new("generic");
+    let generic_raw = raw("generic-raw");
+    let generic_callback = callback(Arc::clone(&generic_raw));
+    let generic_returned = generic.def_effectful_abstract_eval2(Arc::clone(&generic_callback));
+    assert!(Arc::ptr_eq(&generic_returned, &generic_callback));
+    let generic_result = generic.abstract_eval(&args, &empty).unwrap();
+    let generic_items = generic_result.downcast_ref::<JaxprTuple>().unwrap().items();
+    assert!(Arc::ptr_eq(&generic_items[0], &generic_raw));
+    let generic_effects = generic_items[1].downcast_ref::<Effects>().unwrap();
+    assert_eq!(generic_effects.len(), 1);
+    assert!(generic_effects.iter().any(|effect| {
+        effect
+            .downcast_ref::<jax::_src::core::GenericEffect>()
+            .is_some_and(|value| value.primitive().same_identity(&generic))
+    }));
+
+    let direct = Primitive::new("direct");
+    let direct_raw = raw("direct-raw");
+    let direct_callback = callback(Arc::clone(&direct_raw));
+    let direct_returned = direct.def_effectful_abstract_eval(Arc::clone(&direct_callback));
+    assert!(Arc::ptr_eq(&direct_returned, &direct_callback));
+    let direct_result = direct.abstract_eval(&args, &empty).unwrap();
+    assert!(Arc::ptr_eq(&direct_result, &direct_raw));
+
+    let failed = Primitive::new("failed");
+    failed.def_effectful_abstract_eval2(Arc::new(|_, _| {
+        Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "callback failed",
+        )))
+    }));
+    let error = failed.abstract_eval(&args, &empty).unwrap_err();
+    assert_eq!(error.source_class(), Some(SourceErrorClass::ValueError));
+    assert_eq!(error.to_string(), "callback failed");
+}
+
+#[test]
+fn missing_rules_use_exact_source_diagnostics() {
+    let primitive = Primitive::new("missing");
+    let params = params([]);
+    let implementation = primitive.call_impl(&[], &params).unwrap_err();
+    assert_eq!(
+        implementation.source_class(),
+        Some(SourceErrorClass::NotImplementedError)
+    );
+    assert_eq!(
+        implementation.to_string(),
+        "Evaluation rule for 'missing' not implemented"
+    );
+    let abstract_eval = primitive.abstract_eval(&[], &params).unwrap_err();
+    assert_eq!(
+        abstract_eval.source_class(),
+        Some(SourceErrorClass::NotImplementedError)
+    );
+    assert_eq!(
+        abstract_eval.to_string(),
+        "Abstract evaluation for 'missing' not implemented"
+    );
+}
+
+struct ReentrantDrop {
+    primitive: Primitive,
+    dropped: Arc<AtomicBool>,
+}
+
+impl Drop for ReentrantDrop {
+    fn drop(&mut self) {
+        self.primitive.set_name("drop-reentered");
+        self.dropped.store(true, Ordering::SeqCst);
+    }
+}
+
+#[test]
+fn callback_invocation_and_replacement_drop_allow_reentry() {
+    let primitive = Primitive::new("reentry");
+    let callback_primitive = primitive.clone();
+    let invoking_callback: PrimitiveCallback = Arc::new(move |_, _| {
+        callback_primitive.set_name("callback-reentered");
+        Ok(raw("done"))
+    });
+    primitive.def_impl(invoking_callback);
+    primitive.call_impl(&[], &params([])).unwrap();
+    assert_eq!(primitive.repr(), "callback-reentered");
+
+    let dropped = Arc::new(AtomicBool::new(false));
+    let old = Arc::new(ReentrantDrop {
+        primitive: primitive.clone(),
+        dropped: Arc::clone(&dropped),
+    });
+    let old_callback: PrimitiveCallback = Arc::new(move |_, _| Ok(Arc::clone(&old) as CoreIrValue));
+    primitive.def_impl(old_callback);
+    primitive.def_impl(callback(raw("replacement")));
+    assert!(dropped.load(Ordering::SeqCst));
+    assert_eq!(primitive.repr(), "drop-reentered");
+}
+
+#[test]
+fn function_and_bang_registration_and_invocation_share_the_core() {
+    let primitive = Primitive::new("macros");
+    let rule = callback(raw("value"));
+    let returned = jax::macros::_src::core::primitive_def_impl!(&primitive, Arc::clone(&rule));
+    assert!(Arc::ptr_eq(&returned, &rule));
+    let result =
+        jax::macros::_src::core::primitive_call_impl!(&primitive, &[], &params([])).unwrap();
+    assert_eq!(result.downcast_ref::<&str>(), Some(&"value"));
+}

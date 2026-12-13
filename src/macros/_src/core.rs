@@ -75,6 +75,36 @@ macro_rules! primitive_is_high {
 }
 
 #[macro_export]
+macro_rules! primitive_def_impl {
+    ($primitive:expr, $callback:expr $(,)?) => {{ $crate::_src::core::primitive_def_impl($primitive, $callback) }};
+}
+
+#[macro_export]
+macro_rules! primitive_def_abstract_eval {
+    ($primitive:expr, $callback:expr $(,)?) => {{ $crate::_src::core::primitive_def_abstract_eval($primitive, $callback) }};
+}
+
+#[macro_export]
+macro_rules! primitive_def_effectful_abstract_eval {
+    ($primitive:expr, $callback:expr $(,)?) => {{ $crate::_src::core::primitive_def_effectful_abstract_eval($primitive, $callback) }};
+}
+
+#[macro_export]
+macro_rules! primitive_def_effectful_abstract_eval2 {
+    ($primitive:expr, $callback:expr $(,)?) => {{ $crate::_src::core::primitive_def_effectful_abstract_eval2($primitive, $callback) }};
+}
+
+#[macro_export]
+macro_rules! primitive_call_impl {
+    ($primitive:expr, $args:expr, $params:expr $(,)?) => {{ $crate::_src::core::primitive_call_impl($primitive, $args, $params) }};
+}
+
+#[macro_export]
+macro_rules! primitive_abstract_eval {
+    ($primitive:expr, $args:expr, $params:expr $(,)?) => {{ $crate::_src::core::primitive_abstract_eval($primitive, $args, $params) }};
+}
+
+#[macro_export]
 macro_rules! trace_new {
     ($build:expr $(,)?) => {{ $crate::_src::core::trace_new($build) }};
 }
@@ -108,5 +138,8 @@ pub use crate::{
     _effect_free_abstract_eval, _generic_effectful_abstract_eval, canonicalize_dim,
     canonicalize_shape, clean_up_dead_vars, gensym, is_constant_dim, is_dim, is_symbolic_dim,
     jaxprs_in_params, last_used, mem_kind_to_space, mem_space_to_kind, primitive,
-    primitive_get_bind_params, primitive_is_high, primitive_ref, subjaxprs, trace_new, trace_weak,
+    primitive_abstract_eval, primitive_call_impl, primitive_def_abstract_eval,
+    primitive_def_effectful_abstract_eval, primitive_def_effectful_abstract_eval2,
+    primitive_def_impl, primitive_get_bind_params, primitive_is_high, primitive_ref, subjaxprs,
+    trace_new, trace_weak,
 };
