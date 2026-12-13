@@ -1904,9 +1904,14 @@ where
     // absent, exactly like getattr(device, "device_kind", None).
     let priority_map = if physical_shape.len() == 4 {
         let first_handle = physical_mesh.first_handle()?;
-        match first_handle.device_kind()? {
-            Some(kind) if kind == _TPU_7X || kind == _TPU_7 => Some([1_usize, 2, 3, 0]),
-            _ => None,
+        match first_handle.device_kind() {
+            Ok(Some(kind)) if kind == _TPU_7X || kind == _TPU_7 => Some([1_usize, 2, 3, 0]),
+            Ok(_)
+            | Err(SourceError {
+                class: SourceErrorClass::AttributeError,
+                ..
+            }) => None,
+            Err(error) => return Err(error),
         }
     } else {
         None
