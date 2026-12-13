@@ -158,6 +158,19 @@ fn unsplit_can_delegate_infeasible_axis_to_split_helper() {
 }
 
 #[test]
+fn unsplit_candidate_products_keep_numpy_fixed_width_overflow() {
+    let physical = grid_with_shape(&[0, 1 << 32, 1 << 32]);
+    let logical = [BigInt::from(1_u8) << 64_u32];
+    let error = _create_device_mesh_for_nd_torus(&physical, &logical).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::NotImplementedError);
+    assert!(
+        error
+            .message
+            .contains("logical_axis_index 0 of size 18446744073709551616")
+    );
+}
+
+#[test]
 fn v7_priority_uses_core_axis_only_when_metadata_is_present() {
     let plain = grid(&[2, 2, 2, 2]);
     let (_, plain_assignment) = _create_device_mesh_for_nd_torus(&plain, &[2, 8]).unwrap();
@@ -317,6 +330,37 @@ struct CountingShape {
     accesses: std::cell::Cell<usize>,
 }
 
+fn grid_with_shape(shape: &[usize]) -> DeviceGrid<Rc<Handle>> {
+    let len = shape.iter().product();
+    DeviceGrid::from_vec(
+        (0..len).map(|id| Rc::new(Handle::plain(id))).collect(),
+        shape,
+    )
+    .unwrap()
+}
+
+struct ChangingRankShape {
+    phase: std::cell::Cell<usize>,
+}
+
+impl MeshShapeInput for ChangingRankShape {
+    fn shape_len(&self) -> Result<usize, SourceError> {
+        let phase = self.phase.get();
+        self.phase.set(phase + 1);
+        Ok(if phase < 2 { 2 } else { 1 })
+    }
+
+    fn shape_at(&self, index: usize) -> Result<BigInt, SourceError> {
+        if index >= 2 {
+            return Err(SourceError::new(
+                SourceErrorClass::IndexError,
+                "shape index out of range",
+            ));
+        }
+        Ok(BigInt::from(2_u8))
+    }
+}
+
 impl MeshShapeInput for CountingShape {
     fn shape_len(&self) -> Result<usize, jax::_src::core::SourceError> {
         self.lengths.set(self.lengths.get() + 1);
@@ -340,6 +384,20 @@ fn unsplit_reads_live_shape_once_for_assignment_and_again_for_reshape() {
     let _ = _create_device_mesh_for_nd_torus(&physical, &shape).unwrap();
     assert_eq!(shape.lengths.get(), 4);
     assert_eq!(shape.accesses.get(), 6);
+}
+
+#[test]
+fn unsplit_changed_output_rank_reports_numpy_assignment_axis_error() {
+    let physical = grid(&[2, 2]);
+    let shape = ChangingRankShape {
+        phase: std::cell::Cell::new(0),
+    };
+    let error = _create_device_mesh_for_nd_torus(&physical, &shape).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::IndexError);
+    assert_eq!(
+        error.message,
+        "index 1 is out of bounds for axis 1 with size 1"
+    );
 }
 
 #[test]
