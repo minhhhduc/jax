@@ -1,7 +1,7 @@
 # PJRT client create implementation report
 
-This report accompanies `pjrt-client-create.md` and records the bounded Rust
-implementation on the pinned PJRT C ABI.
+This report records the bounded Rust implementation on the pinned PJRT C ABI
+and its integration with the existing loader/error/attribute surfaces.
 
 ## Fixed source policies
 
@@ -21,7 +21,9 @@ implementation on the pinned PJRT C ABI.
   preserving their original code/message diagnostics. The pinned C++
   `StatusToPjRtError` returns a null success pointer for an OK status, so a
   Rust provider cannot represent `Err` with the success code. This validation
-  is separate from the unresolved native callback-factory null/abort policy.
+  is separate from the selected native callback-factory policy: a null
+  callback pointer, null function slot, or null factory result emits a
+  diagnostic and terminates the process rather than returning false success.
 
 ## Implemented surface
 
@@ -42,5 +44,7 @@ fatal destroy errors with a fixture marker in a child process. The test verifies
 active-lease close refusal and calls an original fixture symbol after loader
 drop from a forgotten-client child.
 
-No backend, platform, registry, Python, NumPy, Cargo dependency, graph, or
-index behavior was added.
+The user-selected Windows CPU target and process-termination policy for
+malformed callback-error factories are recorded in the primary native
+architecture. No backend artifact, platform runtime, registry, Python,
+NumPy, Cargo dependency, graph, or index behavior was added.

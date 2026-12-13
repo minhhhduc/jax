@@ -22,6 +22,6 @@ devices return `None`.
 
 The fixture is an ABI/ownership test double compiled against the pinned XLA
 header. Its successful operations do not claim a real backend or Python
-wrapper completion. The callback-error-factory policy remains the separate
-user decision recorded by the client-create review and is intentionally not
-selected here.
+wrapper completion. Under the user-selected native policy, malformed or null
+callback-error factories terminate with a diagnostic; this fixture exercises
+that behavior through the client callback child-process tests.
