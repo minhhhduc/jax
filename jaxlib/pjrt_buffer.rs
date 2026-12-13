@@ -15,6 +15,7 @@ use std::cell::Cell;
 use crate::pjrt_c_api::PJRT_Api;
 use crate::pjrt_client::{PjrtClient, PjrtClientError};
 use crate::pjrt_error::PJRT_Extension_Base;
+use crate::pjrt_event::{PJRT_Event, PjrtEvent, PjrtEventError};
 use crate::pjrt_loader::PjrtApi;
 
 /// Opaque PJRT buffer object owned by its client/runtime.
@@ -160,6 +161,15 @@ pub struct PJRT_Buffer_IsDeleted_Args {
     pub is_deleted: u8,
 }
 
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Buffer_ReadyEvent_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub buffer: *mut PJRT_Buffer,
+    pub event: *mut PJRT_Event,
+}
+
 #[allow(non_camel_case_types)]
 type PJRT_Buffer_Destroy =
     unsafe extern "C" fn(*mut PJRT_Buffer_Destroy_Args) -> *mut crate::pjrt_error::PJRT_Error;
@@ -179,6 +189,9 @@ type PJRT_Buffer_Delete =
 #[allow(non_camel_case_types)]
 type PJRT_Buffer_IsDeleted =
     unsafe extern "C" fn(*mut PJRT_Buffer_IsDeleted_Args) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Buffer_ReadyEvent =
+    unsafe extern "C" fn(*mut PJRT_Buffer_ReadyEvent_Args) -> *mut crate::pjrt_error::PJRT_Error;
 
 pub const PJRT_BUFFER_DESTROY_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_Destroy_Args, buffer) + size_of::<*mut PJRT_Buffer>();
@@ -194,6 +207,8 @@ pub const PJRT_BUFFER_DELETE_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_Delete_Args, buffer) + size_of::<*mut PJRT_Buffer>();
 pub const PJRT_BUFFER_IS_DELETED_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_IsDeleted_Args, is_deleted) + size_of::<u8>();
+pub const PJRT_BUFFER_READY_EVENT_ARGS_SIZE: usize =
+    offset_of!(PJRT_Buffer_ReadyEvent_Args, event) + size_of::<*mut PJRT_Event>();
 
 const PJRT_BUFFER_FIRST_SLOT_OFFSET: usize =
     crate::pjrt_c_api::PJRT_API_PREFIX_SIZE + 58 * size_of::<usize>();
@@ -208,6 +223,8 @@ pub const PJRT_BUFFER_DELETE_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 9 * size_of::<usize>();
 pub const PJRT_BUFFER_IS_DELETED_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 10 * size_of::<usize>();
+pub const PJRT_BUFFER_READY_EVENT_SLOT_OFFSET: usize =
+    PJRT_BUFFER_FIRST_SLOT_OFFSET + 14 * size_of::<usize>();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PjrtBufferSlot {
@@ -217,6 +234,7 @@ pub enum PjrtBufferSlot {
     OnDeviceSizeInBytes,
     Delete,
     IsDeleted,
+    ReadyEvent,
 }
 
 impl fmt::Display for PjrtBufferSlot {
@@ -228,11 +246,12 @@ impl fmt::Display for PjrtBufferSlot {
             Self::OnDeviceSizeInBytes => "PJRT_Buffer_OnDeviceSizeInBytes",
             Self::Delete => "PJRT_Buffer_Delete",
             Self::IsDeleted => "PJRT_Buffer_IsDeleted",
+            Self::ReadyEvent => "PJRT_Buffer_ReadyEvent",
         })
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PjrtBufferApiError {
     SlotNotCovered {
         slot: PjrtBufferSlot,
@@ -274,6 +293,7 @@ impl std::error::Error for PjrtBufferApiError {}
 pub enum PjrtBufferError {
     Api(PjrtBufferApiError),
     Client(PjrtClientError),
+    Event(PjrtEventError),
     NullBuffer,
     Deleted {
         operation: &'static str,
@@ -292,6 +312,7 @@ impl fmt::Display for PjrtBufferError {
         match self {
             Self::Api(error) => error.fmt(f),
             Self::Client(error) => error.fmt(f),
+            Self::Event(error) => error.fmt(f),
             Self::NullBuffer => f.write_str("PJRT buffer pointer is null"),
             Self::Deleted { operation } => {
                 write!(f, "PJRT buffer is deleted; {operation} is unavailable")
@@ -311,6 +332,7 @@ impl std::error::Error for PjrtBufferError {
         match self {
             Self::Api(error) => Some(error),
             Self::Client(error) => Some(error),
+            Self::Event(error) => Some(error),
             _ => None,
         }
     }
@@ -322,6 +344,12 @@ impl From<PjrtClientError> for PjrtBufferError {
     }
 }
 
+impl From<PjrtEventError> for PjrtBufferError {
+    fn from(error: PjrtEventError) -> Self {
+        Self::Event(error)
+    }
+}
+
 #[derive(Clone, Copy)]
 struct PjrtBufferOperations {
     destroy: PJRT_Buffer_Destroy,
@@ -330,6 +358,32 @@ struct PjrtBufferOperations {
     on_device_size_in_bytes: PJRT_Buffer_OnDeviceSizeInBytes,
     delete: PJRT_Buffer_Delete,
     is_deleted: PJRT_Buffer_IsDeleted,
+    ready_event: Result<Option<PJRT_Buffer_ReadyEvent>, PjrtBufferApiError>,
+}
+
+fn read_optional_slot<T>(
+    pointer: *const crate::pjrt_c_api::PJRT_Api,
+    reported: usize,
+    offset: usize,
+    slot: PjrtBufferSlot,
+) -> Result<Option<T>, PjrtBufferApiError>
+where
+    T: Copy,
+{
+    let required = offset + size_of::<usize>();
+    if reported < required {
+        return Err(PjrtBufferApiError::SlotNotCovered {
+            slot,
+            reported,
+            required,
+        });
+    }
+    // SAFETY: The caller's trusted PJRT table contract covers this
+    // individually size-checked function-pointer slot.
+    let value = unsafe { ptr::read(pointer.cast::<u8>().add(offset).cast::<Option<T>>()) };
+    value
+        .map(Some)
+        .ok_or(PjrtBufferApiError::NullFunctionPointer { slot })
 }
 
 fn bind_buffer_operations(api: &PjrtApi<'static>) -> Result<PjrtBufferOperations, PjrtBufferError> {
@@ -367,6 +421,12 @@ fn bind_buffer_operations(api: &PjrtApi<'static>) -> Result<PjrtBufferOperations
             ))
         }};
     }
+    let ready_event = read_optional_slot(
+        pointer,
+        reported,
+        PJRT_BUFFER_READY_EVENT_SLOT_OFFSET,
+        PjrtBufferSlot::ReadyEvent,
+    );
     Ok(PjrtBufferOperations {
         destroy: read_slot!(
             PJRT_BUFFER_DESTROY_SLOT_OFFSET,
@@ -398,6 +458,7 @@ fn bind_buffer_operations(api: &PjrtApi<'static>) -> Result<PjrtBufferOperations
             PjrtBufferSlot::IsDeleted,
             PJRT_Buffer_IsDeleted
         )?,
+        ready_event,
     })
 }
 
@@ -507,6 +568,37 @@ impl PjrtBuffer {
         self.client
             .call_operation(self.operations.delete, &mut args, "buffer_delete")?;
         Ok(())
+    }
+
+    /// Return the native event that signals this buffer's readiness.
+    ///
+    /// Unlike metadata access, the PJRT contract permits this operation after
+    /// deletion; the returned event then reports the native terminal status.
+    pub fn ready_event(&self) -> Result<PjrtEvent, PjrtBufferError> {
+        let operation = self
+            .operations
+            .ready_event
+            .map_err(PjrtBufferError::Api)?
+            .ok_or(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
+                slot: PjrtBufferSlot::ReadyEvent,
+                reported: 0,
+                required: PJRT_BUFFER_READY_EVENT_SLOT_OFFSET + size_of::<usize>(),
+            }))?;
+        let mut args = PJRT_Buffer_ReadyEvent_Args {
+            struct_size: PJRT_BUFFER_READY_EVENT_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: self.as_ptr(),
+            event: ptr::null_mut(),
+        };
+        self.client
+            .call_operation(operation, &mut args, "buffer_ready_event")?;
+        let event = NonNull::new(args.event).ok_or(PjrtBufferError::InvalidOutput {
+            operation: "buffer_ready_event",
+            detail: "null event output",
+        })?;
+        // SAFETY: PJRT returned this event for the same client/API lease, and
+        // the constructor transfers it to the owned event handle on success.
+        unsafe { PjrtEvent::from_raw(&self.client, event.as_ptr()) }.map_err(Into::into)
     }
 
     fn ensure_live(&self, operation: &'static str) -> Result<(), PjrtBufferError> {
