@@ -1852,9 +1852,10 @@ where
         let sorted_kwargs = self.sorted_kwargs();
         let f = self.f_handle();
         let code = f.source_code()?;
+        // Tuple members are captured before the first element hash callback.
+        let args = self.snapshot_args();
         let code_hash = code.source_hash()?;
 
-        let args = self.snapshot_args();
         let mut arg_hashes = Vec::with_capacity(args.len());
         for value in args {
             arg_hashes.push(value.source_hash()?);
@@ -1890,7 +1891,7 @@ where
             return Ok(false);
         }
         for (left, right) in left_args.iter().zip(right_args.iter()) {
-            if !left.source_eq(right)? {
+            if !Arc::ptr_eq(left, right) && !left.source_eq(right)? {
                 return Ok(false);
             }
         }
@@ -1900,10 +1901,14 @@ where
         if left_kwargs.len() != right_kwargs.len() {
             return Ok(false);
         }
-        for ((left_key, left_value), (right_key, right_value)) in
-            left_kwargs.iter().zip(right_kwargs.iter())
-        {
-            if left_key != right_key || !left_value.source_eq(right_value)? {
+        for (left_key, left_value) in &left_kwargs {
+            let Some((_, right_value)) = right_kwargs
+                .iter()
+                .find(|(right_key, _)| right_key == left_key)
+            else {
+                return Ok(false);
+            };
+            if !Arc::ptr_eq(left_value, right_value) && !left_value.source_eq(right_value)? {
                 return Ok(false);
             }
         }

@@ -11,11 +11,22 @@ use jax::_src::util::{
 struct Code {
     id: u64,
     events: Arc<Mutex<Vec<String>>>,
+    args_target: ArgsTarget,
 }
+
+type ArgsTarget = Arc<Mutex<Option<Arc<RwLock<Vec<Arc<Value>>>>>>>;
 
 impl HashProtocol for Code {
     fn source_hash(&self) -> Result<u64, SourceError> {
         self.events.lock().unwrap().push("code_hash".to_owned());
+        if let Some(args) = self.args_target.lock().unwrap().as_ref().cloned() {
+            args.write().unwrap().clear();
+            args.write().unwrap().push(Arc::new(Value {
+                id: 99,
+                events: Arc::clone(&self.events),
+                nonreflexive: false,
+            }));
+        }
         Ok(self.id)
     }
 }
@@ -30,6 +41,7 @@ impl EqProtocol for Code {
 struct Value {
     id: u64,
     events: Arc<Mutex<Vec<String>>>,
+    nonreflexive: bool,
 }
 
 impl HashProtocol for Value {
@@ -48,7 +60,7 @@ impl EqProtocol for Value {
             .lock()
             .unwrap()
             .push(format!("value_eq_{}", self.id));
-        Ok(self.id == other.id)
+        Ok(!self.nonreflexive && !other.nonreflexive && self.id == other.id)
     }
 }
 
@@ -93,6 +105,7 @@ impl HashableFunctionCodeProvider for PartialFunction {
         Ok(Arc::new(Value {
             id: 99,
             events: Arc::clone(&self.events),
+            nonreflexive: false,
         }))
     }
 
@@ -112,6 +125,7 @@ fn function(code: u64, events: &Arc<Mutex<Vec<String>>>) -> Arc<PartialFunction>
         code: Arc::new(Code {
             id: code,
             events: Arc::clone(events),
+            args_target: Arc::new(Mutex::new(None)),
         }),
         name: "partial_fn".to_owned(),
         events: Arc::clone(events),
@@ -123,6 +137,15 @@ fn value(id: u64, events: &Arc<Mutex<Vec<String>>>) -> Arc<Value> {
     Arc::new(Value {
         id,
         events: Arc::clone(events),
+        nonreflexive: false,
+    })
+}
+
+fn nonreflexive_value(id: u64, events: &Arc<Mutex<Vec<String>>>) -> Arc<Value> {
+    Arc::new(Value {
+        id,
+        events: Arc::clone(events),
+        nonreflexive: true,
     })
 }
 
@@ -161,6 +184,44 @@ fn equality_short_circuits_on_code_before_partial_values() {
     assert_eq!(
         *events.lock().unwrap(),
         vec!["code_get", "code_get", "code_eq"]
+    );
+}
+
+#[test]
+fn equality_uses_identity_for_values_and_ignores_keyword_insertion_order() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let shared = nonreflexive_value(7, &events);
+    let mut left_kwargs = IndexMap::new();
+    left_kwargs.insert("a".to_owned(), Arc::clone(&shared));
+    left_kwargs.insert("b".to_owned(), value(2, &events));
+    let mut right_kwargs = IndexMap::new();
+    right_kwargs.insert("b".to_owned(), value(2, &events));
+    right_kwargs.insert("a".to_owned(), Arc::clone(&shared));
+    let left = HashablePartial::new(function(8, &events), vec![Arc::clone(&shared)], left_kwargs);
+    let right = HashablePartial::new(
+        function(8, &events),
+        vec![Arc::clone(&shared)],
+        right_kwargs,
+    );
+
+    assert!(left.source_eq(&right).unwrap());
+}
+
+#[test]
+fn hash_captures_args_before_code_hash_can_mutate_live_storage() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let provider = function(9, &events);
+    let partial = HashablePartial::new(
+        Arc::clone(&provider),
+        vec![value(1, &events)],
+        IndexMap::new(),
+    );
+    *provider.code.args_target.lock().unwrap() = Some(partial.args());
+    events.lock().unwrap().clear();
+    let _ = partial.source_hash().unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["code_get", "code_hash", "value_hash_1"]
     );
 }
 
