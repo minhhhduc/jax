@@ -28,7 +28,7 @@ fn tpu_version_values_match_the_upstream_int_enum() {
 
 #[test]
 fn tpu_probe_reports_only_recognized_primary_pci_functions() {
-    let (chip_count, version) = num_available_tpu_chips_and_device_id();
+    let (chip_count, version) = num_available_tpu_chips_and_device_id().unwrap();
 
     assert_eq!(chip_count == BigInt::from(0_u8), version.is_none());
 }
@@ -54,20 +54,28 @@ fn tpu_probe_preserves_traversal_order_for_last_detected_version() {
     std::fs::write(second.join("device"), "0x007c\n").expect("write second device");
 
     let (count, last_version) =
-        scan_tpu_vendor_paths_for_test([second.join("vendor"), first.join("vendor")]);
+        scan_tpu_vendor_paths_for_test([second.join("vendor"), first.join("vendor")]).unwrap();
     assert_eq!(count, BigInt::from(2_u8));
     assert_eq!(last_version, Some(TpuVersion::v3));
 
     let (count, last_version) =
-        scan_tpu_vendor_paths_for_test([first.join("vendor"), second.join("vendor")]);
+        scan_tpu_vendor_paths_for_test([first.join("vendor"), second.join("vendor")]).unwrap();
     assert_eq!(count, BigInt::from(2_u8));
     assert_eq!(last_version, Some(TpuVersion::tpu8t));
 
     let missing = root.join("0000-00-03.0").join("vendor");
-    let (count, last_version) =
-        scan_tpu_vendor_paths_for_test([missing, first.join("vendor"), second.join("vendor")]);
-    assert_eq!(count, BigInt::from(2_u8));
-    assert_eq!(last_version, Some(TpuVersion::tpu8t));
+    let error = scan_tpu_vendor_paths_for_test([missing]).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+
+    let controls = root.join("0000-00-03.0");
+    std::fs::create_dir_all(&controls).expect("create control fixture");
+    std::fs::write(controls.join("vendor"), "\u{001c}0x1ae0\u{001f}")
+        .expect("write control vendor");
+    std::fs::write(controls.join("device"), "\u{001c}0x0027\u{001f}")
+        .expect("write control device");
+    let (count, last_version) = scan_tpu_vendor_paths_for_test([controls.join("vendor")]).unwrap();
+    assert_eq!(count, BigInt::from(1_u8));
+    assert_eq!(last_version, Some(TpuVersion::v3));
 
     std::fs::remove_dir_all(root).expect("remove TPU fixture");
 }
@@ -89,7 +97,7 @@ fn transparent_hugepage_probe_matches_the_kernel_setting_when_present() {
             .map(|contents| contents.trim() == "[always] madvise never")
             .unwrap_or(false);
 
-    assert_eq!(transparent_hugepages_enabled(), expected);
+    assert_eq!(transparent_hugepages_enabled().unwrap(), expected);
 }
 
 #[test]
@@ -152,9 +160,15 @@ fn amd_property_probe_preserves_ascii_errors_and_bigint_stop_thresholds() {
     let first = root.join("first");
     let second = root.join("second");
     let non_ascii = root.join("non_ascii");
+    let at_limit = root.join("at_limit");
+    let over_limit = root.join("over_limit");
     std::fs::write(&first, "simd_count 1\n").expect("write first properties");
     std::fs::write(&second, "simd_count 2\n").expect("write second properties");
     std::fs::write(&non_ascii, "simd_count 1\u{00a0}\n").expect("write non-ASCII properties");
+    std::fs::write(&at_limit, format!("simd_count {}\n", "7".repeat(4300)))
+        .expect("write 4300-digit properties");
+    std::fs::write(&over_limit, format!("simd_count {}\n", "7".repeat(4301)))
+        .expect("write 4301-digit properties");
 
     assert_eq!(
         scan_amd_gpu_properties_for_test([first.clone(), second.clone()], Some(BigInt::from(0))),
@@ -169,6 +183,10 @@ fn amd_property_probe_preserves_ascii_errors_and_bigint_stop_thresholds() {
         scan_amd_gpu_properties_for_test([first, second], Some(huge_stop)),
         BigInt::from(2_u8)
     );
+    assert_eq!(
+        scan_amd_gpu_properties_for_test([at_limit], None),
+        BigInt::from(1_u8)
+    );
 
     let _guard = LOG_TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
     let records = Arc::new(Mutex::new(Vec::<(LogLevel, String)>::new()));
@@ -177,14 +195,18 @@ fn amd_property_probe_preserves_ascii_errors_and_bigint_stop_thresholds() {
         captured.lock().unwrap().push((level, message.to_owned()));
     })));
     assert_eq!(
-        scan_amd_gpu_properties_for_test([non_ascii], None),
+        scan_amd_gpu_properties_for_test([non_ascii, over_limit], None),
         BigInt::from(0_u8)
     );
     set_log_handler(None);
     let records = records.lock().unwrap();
-    assert_eq!(records.len(), 1);
-    assert_eq!(records[0].0, LogLevel::Debug);
-    assert!(records[0].1.contains("Failed to read KFD node file"));
+    assert_eq!(records.len(), 2);
+    assert!(records.iter().all(|record| record.0 == LogLevel::Debug));
+    assert!(
+        records
+            .iter()
+            .all(|record| record.1.contains("Failed to read KFD node file"))
+    );
     drop(records);
     std::fs::remove_dir_all(root).expect("remove AMD fixture");
 }
@@ -244,13 +266,13 @@ fn linux_shared_memory_probe_reports_capacity_when_dev_shm_exists() {
 #[test]
 fn function_like_macros_forward_to_the_same_hardware_probes() {
     assert_eq!(
-        jax::num_available_tpu_chips_and_device_id!(),
-        num_available_tpu_chips_and_device_id()
+        jax::num_available_tpu_chips_and_device_id!().unwrap(),
+        num_available_tpu_chips_and_device_id().unwrap()
     );
     assert_eq!(jax::has_visible_nvidia_gpu!(), has_visible_nvidia_gpu());
     assert_eq!(
-        jax::transparent_hugepages_enabled!(),
-        transparent_hugepages_enabled()
+        jax::transparent_hugepages_enabled!().unwrap(),
+        transparent_hugepages_enabled().unwrap()
     );
     assert_eq!(
         jax::num_available_amd_gpus!(Some(BigInt::from(1_u8))),
