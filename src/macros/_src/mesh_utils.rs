@@ -10,6 +10,7 @@ macro_rules! _transpose_trick {
     ($physical_mesh:expr, $mesh_shape:expr $(,)?) => {{ $crate::_src::mesh_utils::_transpose_trick($physical_mesh, $mesh_shape) }};
 }
 
+#[macro_export]
 macro_rules! _enumerate_feasible_logical_axis_assignments {
     ($physical_mesh_shape:expr, $assignment:expr, $logical_axis_size:expr $(,)?) => {{
         $crate::_src::mesh_utils::_enumerate_feasible_logical_axis_assignments(
