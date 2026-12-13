@@ -99,6 +99,16 @@ macro_rules! maybe_named_axis {
 }
 
 #[macro_export]
+macro_rules! moveaxis {
+    ($x:expr, $src:expr, $dst:expr $(,)?) => {{
+        let x = $x;
+        let src = $src;
+        let dst = $dst;
+        $crate::_src::util::moveaxis(x, src, dst)
+    }};
+}
+
+#[macro_export]
 macro_rules! canonicalize_axis {
     ($axis:expr, $num_dims:expr $(,)?) => {{ $crate::_src::util::canonicalize_axis($axis, $num_dims) }};
 }
@@ -238,9 +248,9 @@ pub use crate::{
     _original_func, canonicalize_axis, canonicalize_axis_tuple, ceil_of_ratio, concatenate,
     distributed_debug_log, either_left, either_right, fallible_ordered_set, flatten, fun_name,
     fun_qual_name, hashable, hashable_function, hashable_partial, hashable_wrapper, immutable,
-    maybe_named_axis, merge_lists, ordered_set, ordered_set_protocol, partition_list, pprint_bytes,
-    py_args_filter_with_mask, py_args_map, py_args_map2, set_test_event_listener, split_list,
-    split_list_checked, stable_unique, stable_unique_fallible, stable_unique_protocol, subs_list,
-    subs_list2, subvals, test_event, tuple_delete, tuple_insert, tuple_update, unflatten,
-    unhashable, unzip2, unzip3, wrap_name,
+    maybe_named_axis, merge_lists, moveaxis, ordered_set, ordered_set_protocol, partition_list,
+    pprint_bytes, py_args_filter_with_mask, py_args_map, py_args_map2, set_test_event_listener,
+    split_list, split_list_checked, stable_unique, stable_unique_fallible, stable_unique_protocol,
+    subs_list, subs_list2, subvals, test_event, tuple_delete, tuple_insert, tuple_update,
+    unflatten, unhashable, unzip2, unzip3, wrap_name,
 };

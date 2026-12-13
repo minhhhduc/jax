@@ -1058,6 +1058,161 @@ impl<'a> AxisInput<'a> {
     }
 }
 
+/// The scalar/sequence axis forms accepted by [`moveaxis`].
+#[derive(Clone, Copy)]
+pub enum MoveAxisInput<'a> {
+    Scalar(&'a dyn IndexProtocol),
+    Sequence(&'a dyn AxisSequence),
+}
+
+impl<'a> MoveAxisInput<'a> {
+    pub fn scalar(value: &'a dyn IndexProtocol) -> Self {
+        Self::Scalar(value)
+    }
+
+    pub fn sequence(value: &'a dyn AxisSequence) -> Self {
+        Self::Sequence(value)
+    }
+
+    fn source_values(self) -> Result<Vec<BigInt>, SourceError> {
+        match self {
+            Self::Scalar(value) => Ok(vec![value.source_index()?]),
+            Self::Sequence(values) => {
+                let mut result = Vec::new();
+                values
+                    .visit_indices(&mut |value| {
+                        result.push(value.source_index().map_err(AxisError::Source)?);
+                        Ok(())
+                    })
+                    .map_err(axis_error_to_source)?;
+                Ok(result)
+            }
+        }
+    }
+
+    fn source_equal(self, other: Self) -> Result<bool, SourceError> {
+        match (self, other) {
+            (Self::Scalar(left), Self::Scalar(right)) => {
+                Ok(left.source_index()? == right.source_index()?)
+            }
+            (Self::Sequence(left), Self::Sequence(right)) => Ok(MoveAxisInput::Sequence(left)
+                .source_values()?
+                == MoveAxisInput::Sequence(right).source_values()?),
+            (Self::Scalar(_), Self::Sequence(_)) | (Self::Sequence(_), Self::Scalar(_)) => {
+                Ok(false)
+            }
+        }
+    }
+}
+
+/// Array/provider seam required by the source `x.ndim`, `np.ndim(x)`, and
+/// `x.transpose(perm)` operations.  `source_numpy_ndim` is intentionally
+/// separate: NumPy first reads `a.ndim` and falls back to array conversion on
+/// `AttributeError`, while the source helper's `x.ndim` reads are performed
+/// once per axis during canonicalization.
+pub trait MoveAxisArray: Sized {
+    fn source_ndim(&self) -> Result<BigInt, SourceError>;
+    fn source_numpy_ndim(&self) -> Result<BigInt, SourceError>;
+    fn source_transpose(self, permutation: &[usize]) -> Result<Self, SourceError>;
+}
+
+fn axis_error_to_source(error: AxisError) -> SourceError {
+    match error {
+        AxisError::Source(error) => error,
+        AxisError::ValueError { message } => {
+            SourceError::new(SourceErrorClass::ValueError, message)
+        }
+        AxisError::OverflowError { message } => {
+            SourceError::new(SourceErrorClass::OverflowError, message)
+        }
+        AxisError::MemoryError { message } => {
+            SourceError::new(SourceErrorClass::MemoryError, message)
+        }
+    }
+}
+
+fn canonicalize_moveaxis_values<A>(
+    x: &A,
+    input: MoveAxisInput<'_>,
+) -> Result<Vec<BigInt>, SourceError>
+where
+    A: MoveAxisArray,
+{
+    match input {
+        MoveAxisInput::Scalar(value) => {
+            let ndim = x.source_ndim()?;
+            canonicalize_axis(value, &ndim)
+                .map(|axis| vec![axis])
+                .map_err(axis_error_to_source)
+        }
+        MoveAxisInput::Sequence(values) => {
+            let mut axes = Vec::new();
+            values
+                .visit_indices(&mut |value| {
+                    let ndim = x.source_ndim().map_err(AxisError::Source)?;
+                    axes.push(canonicalize_axis(value, &ndim)?);
+                    Ok(())
+                })
+                .map_err(axis_error_to_source)?;
+            Ok(axes)
+        }
+    }
+}
+
+/// Move source axes without imposing validation absent from the Python
+/// helper.  In particular, `zip(dst, src)` truncates to the shorter input and
+/// duplicate axes are left for the transpose provider to diagnose.
+pub fn moveaxis<A>(x: A, src: MoveAxisInput<'_>, dst: MoveAxisInput<'_>) -> Result<A, SourceError>
+where
+    A: MoveAxisArray,
+{
+    if src.source_equal(dst)? {
+        return Ok(x);
+    }
+
+    let src = canonicalize_moveaxis_values(&x, src)?;
+    let dst = canonicalize_moveaxis_values(&x, dst)?;
+    let ndim = x.source_numpy_ndim()?;
+    let rank = usize::try_from(&ndim).map_err(|_| {
+        SourceError::new(
+            SourceErrorClass::OverflowError,
+            format!("ndim {ndim} is out of range for host indexing"),
+        )
+    })?;
+    let src_usize = src
+        .iter()
+        .map(|axis| {
+            usize::try_from(axis).map_err(|_| {
+                SourceError::new(
+                    SourceErrorClass::OverflowError,
+                    format!("axis {axis} is out of range for host indexing"),
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let dst_usize = dst
+        .iter()
+        .map(|axis| {
+            usize::try_from(axis).map_err(|_| {
+                SourceError::new(
+                    SourceErrorClass::OverflowError,
+                    format!("axis {axis} is out of range for host indexing"),
+                )
+            })
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+
+    let mut permutation = (0..rank)
+        .filter(|axis| !src_usize.contains(axis))
+        .collect::<Vec<_>>();
+    let mut moved = dst_usize.into_iter().zip(src_usize).collect::<Vec<_>>();
+    moved.sort_by_key(|(destination, _)| *destination);
+    for (destination, source) in moved {
+        permutation.insert(destination.min(permutation.len()), source);
+    }
+    x.source_transpose(&permutation)
+}
+
 /// Format a canonical axis tuple using Python's tuple spelling.
 fn axis_tuple_repr(axes: &[BigInt]) -> String {
     match axes {
