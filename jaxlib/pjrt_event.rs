@@ -294,6 +294,27 @@ impl PjrtEvent {
         })
     }
 
+    /// Destroy a native event that could not be adopted into a Rust handle.
+    /// The operation set must already have been validated for `client`.
+    pub(crate) unsafe fn destroy_raw_with_operations(
+        client: &PjrtClient,
+        event: *mut PJRT_Event,
+        operations: PjrtEventOperations,
+    ) {
+        let mut args = PJRT_Event_Destroy_Args {
+            struct_size: PJRT_EVENT_DESTROY_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            event,
+        };
+        // SAFETY: The caller supplies a live event returned by this client's
+        // API and the operation set was validated before the allocation.
+        let raw = unsafe { (operations.destroy)(&mut args) };
+        if let Err(error) = client.convert_operation_result(raw) {
+            eprintln!("fatal PJRT_Event_Destroy error: {error}");
+            std::process::abort();
+        }
+    }
+
     pub fn as_ptr(&self) -> *mut PJRT_Event {
         self.event.get().map_or(ptr::null_mut(), NonNull::as_ptr)
     }

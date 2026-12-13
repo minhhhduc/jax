@@ -113,6 +113,12 @@ impl Fixture {
         unsafe { set(enabled as i32) };
     }
 
+    unsafe fn set_null_buffer_from_host(&self, enabled: bool) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set = unsafe { self.function(b"pjrt_buffer_fixture_set_null_buffer_from_host\0") };
+        unsafe { set(enabled as i32) };
+    }
+
     unsafe fn set_null_event_slots(&self, mask: i32) {
         type Set = unsafe extern "C" fn(i32);
         let set: Set = unsafe { self.function(b"pjrt_buffer_fixture_set_null_event_slots\0") };
@@ -129,6 +135,18 @@ impl Fixture {
         type Count = unsafe extern "C" fn() -> i32;
         let count: Count = unsafe { self.function(name) };
         unsafe { count() }
+    }
+
+    unsafe fn size_symbol(&self, name: &[u8]) -> usize {
+        type Size = unsafe extern "C" fn() -> usize;
+        let size: Size = unsafe { self.function(name) };
+        unsafe { size() }
+    }
+
+    unsafe fn pointer_symbol<T>(&self, name: &[u8]) -> *mut T {
+        type Pointer<T> = unsafe extern "C" fn() -> *mut T;
+        let pointer: Pointer<T> = unsafe { self.function(name) };
+        unsafe { pointer() }
     }
 }
 
@@ -160,6 +178,7 @@ fn buffer_probe_constants_match_pinned_header() {
     assert_eq!(PJRT_BUFFER_READY_EVENT_ARGS_SIZE, 32);
     assert_eq!(PJRT_BUFFER_IS_ON_CPU_ARGS_SIZE, 25);
     assert_eq!(PJRT_BUFFER_DEVICE_ARGS_SIZE, 32);
+    assert_eq!(PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_ARGS_SIZE, 120);
     unsafe {
         type Size = unsafe extern "C" fn() -> usize;
         for (name, value) in [
@@ -203,7 +222,212 @@ fn buffer_probe_constants_match_pinned_header() {
             let probe: Size = fixture.function(name);
             assert_eq!(probe(), value);
         }
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_buffer_from_host_buffer_slot_offset\0"),
+            PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_SLOT_OFFSET
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_buffer_from_host_buffer_args_size\0"),
+            PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_ARGS_SIZE
+        );
     }
+}
+
+#[test]
+fn buffer_from_host_buffer_binds_raw_shape_layout_and_owned_outputs() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (mut loader, client) = client_and_loader(&fixture);
+    let data = [1_u8, 2, 3, 4, 5, 6];
+    let dims = [2_i64, 3];
+    let strides = [3_i64, 1];
+    let result = unsafe {
+        client.buffer_from_host_buffer_raw(
+            data.as_ptr().cast(),
+            PjrtBufferType::U8,
+            dims.as_ptr(),
+            dims.len(),
+            strides.as_ptr(),
+            strides.len(),
+            PjrtHostBufferSemantics::ImmutableUntilTransferCompletes,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap();
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_buffer_from_host_buffer_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.pointer_symbol::<u8>(b"pjrt_buffer_fixture_last_host_data\0") },
+        data.as_ptr().cast_mut()
+    );
+    assert_eq!(
+        unsafe { fixture.pointer_symbol::<i64>(b"pjrt_buffer_fixture_last_host_dims\0") },
+        dims.as_ptr().cast_mut()
+    );
+    assert_eq!(
+        unsafe { fixture.size_symbol(b"pjrt_buffer_fixture_last_host_num_dims\0") },
+        dims.len()
+    );
+    assert_eq!(
+        unsafe { fixture.pointer_symbol::<i64>(b"pjrt_buffer_fixture_last_host_strides\0") },
+        strides.as_ptr().cast_mut()
+    );
+    assert_eq!(
+        unsafe { fixture.size_symbol(b"pjrt_buffer_fixture_last_host_num_strides\0") },
+        strides.len()
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_last_host_semantics\0") },
+        1
+    );
+    assert_eq!(result.buffer.dimensions().unwrap(), [2, 3, 4]);
+    assert!(!result.done_with_host_buffer.is_ready().unwrap());
+    result.done_with_host_buffer.await_ready().unwrap();
+    drop(result);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_ready_event_destroy_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_destroy_calls\0") },
+        1
+    );
+    drop(client);
+    loader.close().unwrap();
+}
+
+#[test]
+fn buffer_from_host_buffer_rejects_bad_raw_shapes_before_native_call() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (_loader, client) = client_and_loader(&fixture);
+    let data = [0_u8; 1];
+    let dims = [1_i64];
+    let error = unsafe {
+        client.buffer_from_host_buffer_raw(
+            data.as_ptr().cast(),
+            PjrtBufferType::U8,
+            dims.as_ptr(),
+            dims.len(),
+            std::ptr::null(),
+            1,
+            PjrtHostBufferSemantics::ImmutableOnlyDuringCall,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        PjrtBufferError::InvalidInput {
+            operation: "client_buffer_from_host_buffer",
+            ..
+        }
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_buffer_from_host_buffer_calls\0") },
+        0
+    );
+}
+
+#[test]
+fn buffer_from_host_buffer_prevalidates_outputs_and_cleans_native_errors() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    unsafe { fixture.set_mode(12) };
+    let (_loader, client) = client_and_loader(&fixture);
+    let data = [0_u8; 1];
+    let dims = [1_i64];
+    let error = unsafe {
+        client.buffer_from_host_buffer_raw(
+            data.as_ptr().cast(),
+            PjrtBufferType::U8,
+            dims.as_ptr(),
+            dims.len(),
+            std::ptr::null(),
+            0,
+            PjrtHostBufferSemantics::ImmutableOnlyDuringCall,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    assert!(matches!(error, Err(PjrtBufferError::Client(_))));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_ready_event_destroy_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_destroy_calls\0") },
+        1
+    );
+
+    unsafe { fixture.reset() };
+    unsafe { fixture.set_null_buffer_from_host(true) };
+    let error = unsafe {
+        client.buffer_from_host_buffer_raw(
+            data.as_ptr().cast(),
+            PjrtBufferType::U8,
+            dims.as_ptr(),
+            dims.len(),
+            std::ptr::null(),
+            0,
+            PjrtHostBufferSemantics::ImmutableOnlyDuringCall,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        PjrtBufferError::Client(PjrtClientError::Api(
+            jaxlib::pjrt_client::PjrtClientApiError::NullFunctionPointer {
+                slot: jaxlib::pjrt_client::PjrtClientSlot::BufferFromHostBuffer,
+            }
+        ))
+    ));
+}
+
+#[test]
+fn buffer_from_host_buffer_rejects_null_event_output_without_leaking_buffer() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    unsafe { fixture.set_mode(14) };
+    let (_loader, client) = client_and_loader(&fixture);
+    let data = [0_u8; 1];
+    let dims = [1_i64];
+    let error = unsafe {
+        client.buffer_from_host_buffer_raw(
+            data.as_ptr().cast(),
+            PjrtBufferType::U8,
+            dims.as_ptr(),
+            dims.len(),
+            std::ptr::null(),
+            0,
+            PjrtHostBufferSemantics::ImmutableOnlyDuringCall,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        PjrtBufferError::InvalidOutput {
+            operation: "client_buffer_from_host_buffer",
+            ..
+        }
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_destroy_calls\0") },
+        1
+    );
 }
 
 #[test]
