@@ -406,6 +406,11 @@ fn parse_axis_size_string(value: &str) -> Option<BigInt> {
     if !saw_digit || !previous_was_digit {
         return None;
     }
+    // Python 3.12's default `int(str)` limit counts normalized decimal
+    // digits, excluding signs, separators, and surrounding whitespace.
+    if ascii.len() > 4300 {
+        return None;
+    }
     let mut result = BigInt::parse_bytes(ascii.as_bytes(), 10)?;
     if negative {
         result = -result;
@@ -450,6 +455,17 @@ impl AxisSizeItem for &String {
 impl AxisSizeItem for &str {
     fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError> {
         parse_axis_size_string(self).ok_or_else(|| axis_size_value_error("invalid integer string"))
+    }
+}
+
+impl<T: AxisSizeItem> AxisSizeItem for Option<T> {
+    fn into_axis_size(self) -> Result<BigInt, AxisSizeItemError> {
+        match self {
+            Some(value) => value.into_axis_size(),
+            None => Err(axis_size_value_error(
+                "int() argument must be a string or a real number, not 'NoneType'",
+            )),
+        }
     }
 }
 

@@ -27,6 +27,21 @@ fn canonicalizes_python_int_families_without_narrowing() {
         _canonicalize_axis_sizes(vec!["  +1_234  ".to_owned(), "١٢٣".to_owned()]).unwrap(),
         Some(vec![BigInt::from(1234_u16), BigInt::from(123_u16)])
     );
+    assert_eq!(
+        _canonicalize_axis_sizes(vec!["\u{00a0}١٢٣\u{2003}".to_owned()]).unwrap(),
+        Some(vec![BigInt::from(123_u16)])
+    );
+    let four_thousand_three_hundred = "١_٢".repeat(2150);
+    assert!(
+        _canonicalize_axis_sizes(vec![four_thousand_three_hundred])
+            .unwrap()
+            .is_some()
+    );
+    let four_thousand_three_hundred_one = format!("{}_٣", "١_٢".repeat(2150));
+    assert_eq!(
+        _canonicalize_axis_sizes(vec![four_thousand_three_hundred_one]).unwrap(),
+        None
+    );
 }
 
 #[test]
@@ -76,6 +91,40 @@ fn invalid_strings_and_nonfinite_floats_return_none() {
     );
     assert_eq!(_canonicalize_axis_sizes(vec![f64::NAN]).unwrap(), None);
     assert_eq!(_canonicalize_axis_sizes(vec![f64::INFINITY]).unwrap(), None);
+    assert_eq!(
+        _canonicalize_axis_sizes(vec!["\u{001c}123\u{001f}".to_owned()]).unwrap(),
+        None
+    );
+}
+
+#[test]
+fn option_none_is_a_conversion_failure_and_stops_the_one_shot_iterator() {
+    assert_eq!(
+        _canonicalize_axis_sizes(vec![Some(7_i32)]).unwrap(),
+        Some(vec![BigInt::from(7_i32)])
+    );
+
+    struct OneShot {
+        values: std::vec::IntoIter<Option<i32>>,
+        consumed: Arc<Mutex<usize>>,
+    }
+    impl Iterator for OneShot {
+        type Item = Option<i32>;
+
+        fn next(&mut self) -> Option<Self::Item> {
+            let value = self.values.next()?;
+            *self.consumed.lock().unwrap() += 1;
+            Some(value)
+        }
+    }
+
+    let consumed = Arc::new(Mutex::new(0_usize));
+    let result = _canonicalize_axis_sizes(OneShot {
+        values: vec![Some(7), None, Some(9)].into_iter(),
+        consumed: Arc::clone(&consumed),
+    });
+    assert_eq!(result.unwrap(), None);
+    assert_eq!(*consumed.lock().unwrap(), 2);
 }
 
 #[test]
