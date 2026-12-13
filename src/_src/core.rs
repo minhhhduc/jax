@@ -11,7 +11,7 @@ use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, OnceLock, RwLock, Weak};
 
 use indexmap::IndexMap;
 use num_bigint::BigInt;
@@ -26,6 +26,15 @@ pub use jax_macros::dataclass;
 
 /// An owned value passed through an abstract-value provider boundary.
 pub type CoreIrValue = Arc<dyn Any + Send + Sync>;
+
+/// The raw callback ABI shared by primitive implementation and
+/// abstract-evaluation rules.
+pub type PrimitiveCallback = Arc<
+    dyn Fn(&[CoreIrValue], &JaxprParams) -> Result<CoreIrValue, CoreIrError>
+        + Send
+        + Sync
+        + 'static,
+>;
 
 /// An explicit source-level tuple value for Jaxpr parameter traversal.
 ///
@@ -1132,6 +1141,19 @@ struct PrimitiveState {
     is_effectful: Option<CoreIrValue>,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PrimitiveAbstractEvalPolicy {
+    EffectFree,
+    DirectEffectful,
+    GenericEffectful,
+}
+
+#[derive(Default)]
+struct PrimitiveCallbacks {
+    implementation: Option<PrimitiveCallback>,
+    abstract_eval: Option<(PrimitiveCallback, PrimitiveAbstractEvalPolicy)>,
+}
+
 /// The identity-bearing state of a source `Primitive`.
 ///
 /// Python exposes these as mutable instance attributes. Rust keeps the state
@@ -1140,13 +1162,14 @@ struct PrimitiveState {
 /// reading or assigning those attributes.
 struct PrimitiveInner {
     state: RwLock<PrimitiveState>,
+    callbacks: RwLock<PrimitiveCallbacks>,
 }
 
 /// A source-shaped primitive metadata handle.
 ///
-/// This slice intentionally contains identity, metadata, and the Jaxpr
-/// parameter helpers only. Binding, tracing, callbacks, and eager execution
-/// remain active provider frontiers.
+/// This slice contains identity, metadata, callback registration and direct
+/// callback invocation. Binding, tracing, and eager execution remain active
+/// provider frontiers.
 #[derive(Clone)]
 pub struct Primitive {
     inner: Arc<PrimitiveInner>,
@@ -1165,6 +1188,7 @@ impl Primitive {
                     ref_allocating: false,
                     is_effectful: None,
                 }),
+                callbacks: RwLock::new(PrimitiveCallbacks::default()),
             }),
         }
     }
@@ -1265,6 +1289,121 @@ impl Primitive {
         drop(old);
     }
 
+    /// Register the implementation rule and return the exact supplied
+    /// callback handle, matching the source decorator return value.
+    pub fn def_impl(&self, callback: PrimitiveCallback) -> PrimitiveCallback {
+        let old = {
+            let mut callbacks = self
+                .inner
+                .callbacks
+                .write()
+                .expect("primitive callback lock poisoned");
+            callbacks.implementation.replace(Arc::clone(&callback))
+        };
+        drop(old);
+        callback
+    }
+
+    /// Register an effect-free abstract-evaluation rule.
+    pub fn def_abstract_eval(&self, callback: PrimitiveCallback) -> PrimitiveCallback {
+        self.set_abstract_eval(callback, PrimitiveAbstractEvalPolicy::EffectFree)
+    }
+
+    /// Register a callback whose caller supplies its own effects payload.
+    pub fn def_effectful_abstract_eval(&self, callback: PrimitiveCallback) -> PrimitiveCallback {
+        self.set_abstract_eval(callback, PrimitiveAbstractEvalPolicy::DirectEffectful)
+    }
+
+    /// Register a callback that receives one newly-created generic effect set
+    /// after the callback succeeds.
+    pub fn def_effectful_abstract_eval2(&self, callback: PrimitiveCallback) -> PrimitiveCallback {
+        self.set_abstract_eval(callback, PrimitiveAbstractEvalPolicy::GenericEffectful)
+    }
+
+    fn set_abstract_eval(
+        &self,
+        callback: PrimitiveCallback,
+        policy: PrimitiveAbstractEvalPolicy,
+    ) -> PrimitiveCallback {
+        let old = {
+            let mut callbacks = self
+                .inner
+                .callbacks
+                .write()
+                .expect("primitive callback lock poisoned");
+            callbacks
+                .abstract_eval
+                .replace((Arc::clone(&callback), policy))
+        };
+        drop(old);
+        callback
+    }
+
+    /// Invoke the registered implementation with a fresh keyword mapping.
+    pub fn call_impl(
+        &self,
+        args: &[CoreIrValue],
+        params: &JaxprParams,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        let callback = {
+            self.inner
+                .callbacks
+                .read()
+                .expect("primitive callback lock poisoned")
+                .implementation
+                .clone()
+        };
+        let callback = callback.ok_or_else(|| self.missing_impl_error())?;
+        let params = snapshot_jaxpr_params(params);
+        callback(args, &params)
+    }
+
+    /// Invoke the registered abstract-evaluation callback. Effect-free and
+    /// generic policies construct their pair only after the raw callback has
+    /// succeeded; the direct policy returns that raw handle unchanged.
+    pub fn abstract_eval(
+        &self,
+        args: &[CoreIrValue],
+        params: &JaxprParams,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        let callback = {
+            self.inner
+                .callbacks
+                .read()
+                .expect("primitive callback lock poisoned")
+                .abstract_eval
+                .clone()
+        };
+        let (callback, policy) = callback.ok_or_else(|| self.missing_abstract_eval_error())?;
+        let params = snapshot_jaxpr_params(params);
+        let raw = callback(args, &params)?;
+        match policy {
+            PrimitiveAbstractEvalPolicy::DirectEffectful => Ok(raw),
+            PrimitiveAbstractEvalPolicy::EffectFree => {
+                Ok(pair_raw_with_effects(raw, canonical_no_effects_value()))
+            }
+            PrimitiveAbstractEvalPolicy::GenericEffectful => {
+                let mut effects = Effects::new();
+                effects.insert(GenericEffect::new(self.clone()));
+                Ok(pair_raw_with_effects(raw, Arc::new(effects)))
+            }
+        }
+    }
+
+    fn missing_impl_error(&self) -> CoreIrError {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!("Evaluation rule for '{}' not implemented", self.repr()),
+        ))
+    }
+
+    fn missing_abstract_eval_error(&self) -> CoreIrError {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!("Abstract evaluation for '{}' not implemented", self.repr()),
+        ))
+    }
+
     fn flag(&self, read: impl FnOnce(&PrimitiveState) -> bool) -> bool {
         let state = self
             .inner
@@ -1319,6 +1458,27 @@ impl Primitive {
     pub fn same_identity(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
+}
+
+fn snapshot_jaxpr_params(params: &JaxprParams) -> JaxprParams {
+    let values = params
+        .read()
+        .expect("primitive bind-parameter lock poisoned")
+        .clone();
+    Arc::new(RwLock::new(values))
+}
+
+fn canonical_no_effects_value() -> CoreIrValue {
+    static VALUE: OnceLock<CoreIrValue> = OnceLock::new();
+    Arc::clone(VALUE.get_or_init(|| {
+        let effects: &'static Effects = std::sync::LazyLock::force(&super::effects::no_effects);
+        let value: CoreIrValue = Arc::new(effects);
+        value
+    }))
+}
+
+fn pair_raw_with_effects(raw: CoreIrValue, effects: CoreIrValue) -> CoreIrValue {
+    Arc::new(JaxprTuple::new(vec![raw, effects]))
 }
 
 /// The source `GenericEffect` value attached by generic effectful abstract
@@ -1595,6 +1755,56 @@ pub fn primitive_is_high(
     params: &JaxprParams,
 ) -> bool {
     primitive.is_high(avals, params)
+}
+
+/// Register an implementation callback and return the original handle.
+pub fn primitive_def_impl(primitive: &Primitive, callback: PrimitiveCallback) -> PrimitiveCallback {
+    primitive.def_impl(callback)
+}
+
+/// Register an effect-free abstract-evaluation callback and return its handle.
+pub fn primitive_def_abstract_eval(
+    primitive: &Primitive,
+    callback: PrimitiveCallback,
+) -> PrimitiveCallback {
+    primitive.def_abstract_eval(callback)
+}
+
+/// Register a direct effectful abstract-evaluation callback and return its
+/// handle unchanged.
+pub fn primitive_def_effectful_abstract_eval(
+    primitive: &Primitive,
+    callback: PrimitiveCallback,
+) -> PrimitiveCallback {
+    primitive.def_effectful_abstract_eval(callback)
+}
+
+/// Register a generic-effectful abstract-evaluation callback and return its
+/// original handle.
+pub fn primitive_def_effectful_abstract_eval2(
+    primitive: &Primitive,
+    callback: PrimitiveCallback,
+) -> PrimitiveCallback {
+    primitive.def_effectful_abstract_eval2(callback)
+}
+
+/// Invoke a primitive implementation callback.
+pub fn primitive_call_impl(
+    primitive: &Primitive,
+    args: &[CoreIrValue],
+    params: &JaxprParams,
+) -> Result<CoreIrValue, CoreIrError> {
+    primitive.call_impl(args, params)
+}
+
+/// Invoke a primitive abstract-evaluation callback and apply its registered
+/// effects policy.
+pub fn primitive_abstract_eval(
+    primitive: &Primitive,
+    args: &[CoreIrValue],
+    params: &JaxprParams,
+) -> Result<CoreIrValue, CoreIrError> {
+    primitive.abstract_eval(args, params)
 }
 
 pub type OpaqueCoreRef = CoreIrValue;
