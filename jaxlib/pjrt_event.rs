@@ -179,7 +179,7 @@ impl From<PjrtClientError> for PjrtEventError {
 }
 
 #[derive(Clone, Copy)]
-struct PjrtEventOperations {
+pub(crate) struct PjrtEventOperations {
     destroy: PjrtEventDestroy,
     is_ready: PjrtEventIsReady,
     error: PjrtEventErrorFn,
@@ -256,6 +256,12 @@ impl fmt::Debug for PjrtEvent {
 }
 
 impl PjrtEvent {
+    pub(crate) fn bind_operations(
+        client: &PjrtClient,
+    ) -> Result<PjrtEventOperations, PjrtEventError> {
+        bind_event_operations(client.api_view())
+    }
+
     /// Adopt a live event returned by the same native client.
     ///
     /// # Safety
@@ -268,7 +274,18 @@ impl PjrtEvent {
         event: *mut PJRT_Event,
     ) -> Result<Self, PjrtEventError> {
         let event = NonNull::new(event).ok_or(PjrtEventError::NullEvent)?;
-        let operations = bind_event_operations(client.api_view())?;
+        let operations = Self::bind_operations(client)?;
+        // SAFETY: The operation set was validated against the client's live
+        // API table and the raw event ownership contract is forwarded.
+        unsafe { Self::from_raw_with_operations(client, event.as_ptr(), operations) }
+    }
+
+    pub(crate) unsafe fn from_raw_with_operations(
+        client: &PjrtClient,
+        event: *mut PJRT_Event,
+        operations: PjrtEventOperations,
+    ) -> Result<Self, PjrtEventError> {
+        let event = NonNull::new(event).ok_or(PjrtEventError::NullEvent)?;
         Ok(Self {
             client: client.clone_handle(),
             operations,

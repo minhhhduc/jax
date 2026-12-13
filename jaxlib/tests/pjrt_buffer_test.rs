@@ -113,6 +113,12 @@ impl Fixture {
         unsafe { set(enabled as i32) };
     }
 
+    unsafe fn set_null_event_slots(&self, mask: i32) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set = unsafe { self.function(b"pjrt_buffer_fixture_set_null_event_slots\0") };
+        unsafe { set(mask) };
+    }
+
     unsafe fn buffer(&self) -> *mut PJRT_Buffer {
         type Get = unsafe extern "C" fn() -> *mut PJRT_Buffer;
         let get: Get = unsafe { self.function(b"pjrt_buffer_fixture_buffer\0") };
@@ -151,6 +157,7 @@ fn buffer_probe_constants_match_pinned_header() {
     assert_eq!(PJRT_BUFFER_ON_DEVICE_SIZE_ARGS_SIZE, 32);
     assert_eq!(PJRT_BUFFER_DELETE_ARGS_SIZE, 24);
     assert_eq!(PJRT_BUFFER_IS_DELETED_ARGS_SIZE, 25);
+    assert_eq!(PJRT_BUFFER_READY_EVENT_ARGS_SIZE, 32);
     unsafe {
         type Size = unsafe extern "C" fn() -> usize;
         for (name, value) in [
@@ -177,6 +184,10 @@ fn buffer_probe_constants_match_pinned_header() {
             (
                 b"pjrt_buffer_fixture_buffer_is_deleted_slot_offset\0".as_slice(),
                 PJRT_BUFFER_IS_DELETED_SLOT_OFFSET,
+            ),
+            (
+                b"pjrt_buffer_fixture_buffer_ready_event_slot_offset\0".as_slice(),
+                PJRT_BUFFER_READY_EVENT_SLOT_OFFSET,
             ),
         ] {
             let probe: Size = fixture.function(name);
@@ -303,6 +314,73 @@ fn buffer_native_errors_are_converted_through_the_same_api() {
     assert_eq!(
         unsafe { fixture.count(b"pjrt_buffer_fixture_error_destroy_calls\0") },
         3
+    );
+}
+
+#[test]
+fn buffer_ready_event_returns_owned_event_before_and_after_delete() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (_loader, client) = client_and_loader(&fixture);
+    let raw_buffer = unsafe { fixture.buffer() };
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, raw_buffer) }.unwrap();
+    let event = buffer.ready_event().unwrap();
+    assert!(!event.is_ready().unwrap());
+    event.await_ready().unwrap();
+    drop(event);
+    buffer.delete().unwrap();
+    let event = buffer.ready_event().unwrap();
+    assert!(event.is_ready().unwrap());
+    drop(event);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_ready_event_destroy_calls\0") },
+        2
+    );
+}
+
+#[test]
+fn buffer_ready_event_slot_is_checked_without_raising_client_minimum() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let existing_buffer_prefix = PJRT_BUFFER_IS_DELETED_SLOT_OFFSET + 8;
+    unsafe { fixture.set_table_size(existing_buffer_prefix) };
+    let (_loader, client) = client_and_loader(&fixture);
+    let raw_buffer = unsafe { fixture.buffer() };
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, raw_buffer) }.unwrap();
+    match buffer.ready_event() {
+        Err(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
+            slot: PjrtBufferSlot::ReadyEvent,
+            reported,
+            required,
+        })) => {
+            assert_eq!(reported, existing_buffer_prefix);
+            assert_eq!(required, PJRT_BUFFER_READY_EVENT_SLOT_OFFSET + 8);
+        }
+        other => panic!("unexpected ready-event binding result: {other:?}"),
+    }
+}
+
+#[test]
+fn ready_event_prevalidates_event_slots_before_native_allocation() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    unsafe { fixture.set_null_event_slots(1) };
+    let (_loader, client) = client_and_loader(&fixture);
+    let raw_buffer = unsafe { fixture.buffer() };
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, raw_buffer) }.unwrap();
+    assert!(matches!(
+        buffer.ready_event(),
+        Err(PjrtBufferError::Event(
+            jaxlib::pjrt_event::PjrtEventError::Api(
+                jaxlib::pjrt_event::PjrtEventApiError::NullFunctionPointer {
+                    slot: jaxlib::pjrt_event::PjrtEventSlot::Destroy,
+                }
+            )
+        ))
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_ready_event_calls\0") },
+        0
     );
 }
 

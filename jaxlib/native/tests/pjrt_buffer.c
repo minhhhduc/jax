@@ -28,10 +28,12 @@ typedef struct FixtureBuffer {
   size_t size;
   int deleted;
 } FixtureBuffer;
+typedef struct FixtureEvent { int ready; } FixtureEvent;
 
 static FixtureError error_state;
 static FixtureClient client_state;
 static FixtureBuffer buffer_state = {PJRT_Buffer_Type_F32, {2, 3, 4}, 3, 96, 0};
+static FixtureEvent event_state;
 static size_t table_size = PJRT_Api_STRUCT_SIZE;
 static int mode;
 static int destroy_calls;
@@ -39,6 +41,8 @@ static int delete_calls;
 static int client_destroy_calls;
 static int error_destroy_calls;
 static int forbidden_after_delete_calls;
+static int ready_event_destroy_calls;
+static int ready_event_calls;
 
 static void error_destroy(PJRT_Error* raw) {
   (void)raw;
@@ -283,6 +287,37 @@ static PJRT_Error* buffer_is_deleted(PJRT_Buffer_IsDeleted_Args* args) {
   return NULL;
 }
 
+static PJRT_Error* event_destroy(PJRT_Event_Destroy_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Event_Destroy_Args_STRUCT_SIZE)
+    return make_error("short ready event destroy args");
+  ++ready_event_destroy_calls;
+  return NULL;
+}
+static PJRT_Error* event_is_ready(PJRT_Event_IsReady_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Event_IsReady_Args_STRUCT_SIZE)
+    return make_error("short ready event status args");
+  args->is_ready = (bool)event_state.ready;
+  return NULL;
+}
+static PJRT_Error* event_error(PJRT_Event_Error_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Event_Error_Args_STRUCT_SIZE)
+    return make_error("short ready event error args");
+  return NULL;
+}
+static PJRT_Error* event_await(PJRT_Event_Await_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Event_Await_Args_STRUCT_SIZE)
+    return make_error("short ready event await args");
+  event_state.ready = 1;
+  return NULL;
+}
+static PJRT_Error* buffer_ready_event(PJRT_Buffer_ReadyEvent_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Buffer_ReadyEvent_Args_STRUCT_SIZE)
+    return make_error("short buffer ready event args");
+  ++ready_event_calls;
+  args->event = (PJRT_Event*)&event_state;
+  return NULL;
+}
+
 static PJRT_Api api = {
     .struct_size = PJRT_Api_STRUCT_SIZE,
     .pjrt_api_version = {
@@ -293,6 +328,10 @@ static PJRT_Api api = {
     .PJRT_Error_Destroy = api_error_destroy,
     .PJRT_Error_Message = api_error_message,
     .PJRT_Error_GetCode = api_error_code,
+    .PJRT_Event_Destroy = event_destroy,
+    .PJRT_Event_IsReady = event_is_ready,
+    .PJRT_Event_Error = event_error,
+    .PJRT_Event_Await = event_await,
     .PJRT_Client_Create = client_create,
     .PJRT_Client_Destroy = client_destroy,
     .PJRT_Client_PlatformName = client_platform_name,
@@ -316,6 +355,7 @@ static PJRT_Api api = {
     .PJRT_Buffer_OnDeviceSizeInBytes = buffer_size,
     .PJRT_Buffer_Delete = buffer_delete,
     .PJRT_Buffer_IsDeleted = buffer_is_deleted,
+    .PJRT_Buffer_ReadyEvent = buffer_ready_event,
 };
 
 EXPORT const PJRT_Api* GetPjrtApi(void) {
@@ -329,6 +369,9 @@ EXPORT void pjrt_buffer_fixture_reset(void) {
   client_destroy_calls = 0;
   error_destroy_calls = 0;
   forbidden_after_delete_calls = 0;
+  ready_event_destroy_calls = 0;
+  ready_event_calls = 0;
+  event_state.ready = 0;
   buffer_state.type = PJRT_Buffer_Type_F32;
   buffer_state.dims[0] = 2;
   buffer_state.dims[1] = 3;
@@ -343,6 +386,12 @@ EXPORT void pjrt_buffer_fixture_set_table_size(size_t value) { table_size = valu
 EXPORT void pjrt_buffer_fixture_set_null_destroy(int enabled) {
   api.PJRT_Buffer_Destroy = enabled ? NULL : buffer_destroy;
 }
+EXPORT void pjrt_buffer_fixture_set_null_event_slots(int mask) {
+  api.PJRT_Event_Destroy = (mask & 1) ? NULL : event_destroy;
+  api.PJRT_Event_IsReady = (mask & 2) ? NULL : event_is_ready;
+  api.PJRT_Event_Error = (mask & 4) ? NULL : event_error;
+  api.PJRT_Event_Await = (mask & 8) ? NULL : event_await;
+}
 EXPORT PJRT_Buffer* pjrt_buffer_fixture_buffer(void) {
   return (PJRT_Buffer*)&buffer_state;
 }
@@ -353,6 +402,10 @@ EXPORT int pjrt_buffer_fixture_error_destroy_calls(void) { return error_destroy_
 EXPORT int pjrt_buffer_fixture_forbidden_after_delete_calls(void) {
   return forbidden_after_delete_calls;
 }
+EXPORT int pjrt_buffer_fixture_ready_event_destroy_calls(void) {
+  return ready_event_destroy_calls;
+}
+EXPORT int pjrt_buffer_fixture_ready_event_calls(void) { return ready_event_calls; }
 EXPORT size_t pjrt_buffer_fixture_api_sizeof(void) { return sizeof(PJRT_Api); }
 EXPORT size_t pjrt_buffer_fixture_buffer_destroy_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_Buffer_Destroy);
@@ -371,6 +424,9 @@ EXPORT size_t pjrt_buffer_fixture_buffer_delete_slot_offset(void) {
 }
 EXPORT size_t pjrt_buffer_fixture_buffer_is_deleted_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_Buffer_IsDeleted);
+}
+EXPORT size_t pjrt_buffer_fixture_buffer_ready_event_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Buffer_ReadyEvent);
 }
 EXPORT size_t pjrt_buffer_fixture_destroy_args_size(void) {
   return PJRT_Buffer_Destroy_Args_STRUCT_SIZE;
