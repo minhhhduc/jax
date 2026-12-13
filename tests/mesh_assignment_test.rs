@@ -1,11 +1,30 @@
 use ndarray::{Array1, Array2};
 use num_bigint::BigInt;
+use std::cell::Cell;
 use std::sync::Arc;
 
-use jax::_src::core::SourceErrorClass;
+use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::mesh_utils::{
-    _generate_logical_mesh, _prefer_first_logical_axis_assignment, DeviceGrid,
+    _generate_logical_mesh, _prefer_first_logical_axis_assignment, DeviceGrid, MeshShapeInput,
 };
+
+struct CountingShape<'a> {
+    length_calls: &'a Cell<usize>,
+}
+
+impl MeshShapeInput for CountingShape<'_> {
+    fn shape_len(&self) -> Result<usize, SourceError> {
+        self.length_calls.set(self.length_calls.get() + 1);
+        Err(SourceError::new(
+            SourceErrorClass::ProviderError,
+            "logical mesh shape length failed",
+        ))
+    }
+
+    fn shape_at(&self, _index: usize) -> Result<BigInt, SourceError> {
+        unreachable!("shape_at must not be called after a failing shape_len")
+    }
+}
 
 fn assignment(rows: usize, columns: usize, values: &[i64]) -> Array2<i64> {
     Array2::from_shape_vec((rows, columns), values.to_vec()).unwrap()
@@ -79,6 +98,32 @@ fn preference_matches_all_three_source_criteria_and_lexical_tie() {
 }
 
 #[test]
+fn preference_uses_source_index_diagnostics_at_typed_boundaries() {
+    let physical_shape_error = _prefer_first_logical_axis_assignment(
+        &Array1::from(vec![1_i64, 1]),
+        &Array1::from(vec![1_i64, 1]),
+        &[2],
+        &assignment(1, 1, &[1]),
+    )
+    .unwrap_err();
+    assert_eq!(physical_shape_error.class, SourceErrorClass::IndexError);
+    assert_eq!(physical_shape_error.message, "list index out of range");
+
+    let assignment_row_error = _prefer_first_logical_axis_assignment(
+        &Array1::from(vec![1_i64, 1]),
+        &Array1::from(vec![1_i64, 1]),
+        &[2, 2],
+        &assignment(1, 1, &[1]),
+    )
+    .unwrap_err();
+    assert_eq!(assignment_row_error.class, SourceErrorClass::IndexError);
+    assert_eq!(
+        assignment_row_error.message,
+        "index 1 is out of bounds for axis 0 with size 1"
+    );
+}
+
+#[test]
 fn generated_mesh_preserves_source_axis_sort_and_device_identity() {
     let physical = DeviceGrid::from_vec((0_i32..384).map(Arc::new).collect(), &[12, 4, 8]).unwrap();
     let map = assignment(3, 3, &[2, 2, 3, 1, 2, 4, 1, 2, 2]);
@@ -134,6 +179,56 @@ fn generated_mesh_preserves_shape_conversion_errors() {
     let invalid = assignment(2, 2, &[-1, -1, 1, 1]);
     let error = _generate_logical_mesh(&physical, &[2_usize, 2], &invalid).unwrap_err();
     assert_eq!(error.class, SourceErrorClass::ValueError);
+}
+
+#[test]
+fn generated_mesh_broadcast_failure_precedes_logical_shape_probe() {
+    let physical = DeviceGrid::from_vec(vec![0_i32, 1], &[2, 1]).unwrap();
+    let length_calls = Cell::new(0);
+    let logical_shape = CountingShape {
+        length_calls: &length_calls,
+    };
+    let error =
+        _generate_logical_mesh(&physical, &logical_shape, &assignment(1, 1, &[2])).unwrap_err();
+
+    assert_eq!(length_calls.get(), 0);
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        error.message,
+        "operands could not be broadcast together with remapped shapes [original->remapped]: (2,1) and requested shape (1,1)"
+    );
+}
+
+#[test]
+fn generated_mesh_probes_logical_shape_only_after_physical_broadcast() {
+    let physical = DeviceGrid::from_vec(vec![0_i32, 1], &[2, 1]).unwrap();
+    let length_calls = Cell::new(0);
+    let logical_shape = CountingShape {
+        length_calls: &length_calls,
+    };
+    let error =
+        _generate_logical_mesh(&physical, &logical_shape, &assignment(2, 1, &[1, 1])).unwrap_err();
+
+    assert_eq!(length_calls.get(), 1);
+    assert_eq!(error.class, SourceErrorClass::ProviderError);
+    assert_eq!(error.message, "logical mesh shape length failed");
+}
+
+#[test]
+fn generated_mesh_reports_logical_broadcast_shape() {
+    let physical = DeviceGrid::from_vec((0_i32..2).collect(), &[2, 1]).unwrap();
+    let error = _generate_logical_mesh(
+        &physical,
+        &[2_usize, 2, 2],
+        &assignment(2, 2, &[1, 1, 1, 1]),
+    )
+    .unwrap_err();
+
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        error.message,
+        "operands could not be broadcast together with remapped shapes [original->remapped]: (1,3) and requested shape (2,2)"
+    );
 }
 
 #[test]
