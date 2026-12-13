@@ -1058,60 +1058,30 @@ impl<'a> AxisInput<'a> {
     }
 }
 
-/// Fallible source equality for the initial `src == dst` shortcut.  It is
-/// separate from `operator.index`: equality may succeed, fail, or short
-/// circuit without consuming an axis sequence.
-pub trait MoveAxisEquality {
-    fn scalar_equal(
-        &self,
-        left: &dyn IndexProtocol,
-        right: &dyn IndexProtocol,
-    ) -> Result<bool, SourceError>;
-
-    fn sequence_equal(
-        &self,
-        left: &dyn AxisSequence,
-        right: &dyn AxisSequence,
-    ) -> Result<bool, SourceError>;
-}
-
-struct DefaultMoveAxisEquality;
-
-static DEFAULT_MOVE_AXIS_EQUALITY: DefaultMoveAxisEquality = DefaultMoveAxisEquality;
-
-impl MoveAxisEquality for DefaultMoveAxisEquality {
-    fn scalar_equal(
-        &self,
-        left: &dyn IndexProtocol,
-        right: &dyn IndexProtocol,
-    ) -> Result<bool, SourceError> {
-        Ok(left.source_index()? == right.source_index()?)
-    }
-
-    fn sequence_equal(
-        &self,
-        left: &dyn AxisSequence,
-        right: &dyn AxisSequence,
-    ) -> Result<bool, SourceError> {
-        Ok(MoveAxisInput::Sequence {
-            values: left,
-            kind: MoveAxisSequenceKind::List,
-            equality: None,
-        }
-        .source_values()?
-            == MoveAxisInput::Sequence {
-                values: right,
-                kind: MoveAxisSequenceKind::List,
-                equality: None,
-            }
-            .source_values()?)
-    }
-}
-
 #[derive(Clone, Copy, Eq, PartialEq)]
 pub enum MoveAxisSequenceKind {
     List,
     Tuple,
+}
+
+/// Inputs presented to the required source equality provider.  Equality is
+/// intentionally independent from `operator.index` and sequence iteration;
+/// providers may short-circuit, fail, or distinguish list and tuple kinds.
+#[derive(Clone, Copy)]
+pub enum MoveAxisEqualityInput<'a> {
+    Scalar(&'a dyn IndexProtocol),
+    Sequence {
+        values: &'a dyn AxisSequence,
+        kind: MoveAxisSequenceKind,
+    },
+}
+
+pub trait MoveAxisEquality {
+    fn equal(
+        &self,
+        left: MoveAxisEqualityInput<'_>,
+        right: MoveAxisEqualityInput<'_>,
+    ) -> Result<bool, SourceError>;
 }
 
 /// The scalar/sequence axis forms accepted by [`moveaxis`].
@@ -1119,46 +1089,40 @@ pub enum MoveAxisSequenceKind {
 pub enum MoveAxisInput<'a> {
     Scalar {
         value: &'a dyn IndexProtocol,
-        equality: Option<&'a dyn MoveAxisEquality>,
+        equality: &'a dyn MoveAxisEquality,
     },
     Sequence {
         values: &'a dyn AxisSequence,
         kind: MoveAxisSequenceKind,
-        equality: Option<&'a dyn MoveAxisEquality>,
+        equality: &'a dyn MoveAxisEquality,
     },
 }
 
 impl<'a> MoveAxisInput<'a> {
-    pub fn scalar(value: &'a dyn IndexProtocol) -> Self {
-        Self::Scalar {
-            value,
-            equality: None,
-        }
+    pub fn scalar(value: &'a dyn IndexProtocol, equality: &'a dyn MoveAxisEquality) -> Self {
+        Self::Scalar { value, equality }
     }
 
     pub fn scalar_with_equality(
         value: &'a dyn IndexProtocol,
         equality: &'a dyn MoveAxisEquality,
     ) -> Self {
-        Self::Scalar {
-            value,
-            equality: Some(equality),
-        }
+        Self::scalar(value, equality)
     }
 
-    pub fn sequence(value: &'a dyn AxisSequence) -> Self {
+    pub fn sequence(value: &'a dyn AxisSequence, equality: &'a dyn MoveAxisEquality) -> Self {
         Self::Sequence {
             values: value,
             kind: MoveAxisSequenceKind::List,
-            equality: None,
+            equality,
         }
     }
 
-    pub fn tuple(value: &'a dyn AxisSequence) -> Self {
+    pub fn tuple(value: &'a dyn AxisSequence, equality: &'a dyn MoveAxisEquality) -> Self {
         Self::Sequence {
             values: value,
             kind: MoveAxisSequenceKind::Tuple,
-            equality: None,
+            equality,
         }
     }
 
@@ -1166,78 +1130,34 @@ impl<'a> MoveAxisInput<'a> {
         value: &'a dyn AxisSequence,
         equality: &'a dyn MoveAxisEquality,
     ) -> Self {
-        Self::Sequence {
-            values: value,
-            kind: MoveAxisSequenceKind::List,
-            equality: Some(equality),
-        }
+        Self::sequence(value, equality)
     }
 
     pub fn tuple_with_equality(
         value: &'a dyn AxisSequence,
         equality: &'a dyn MoveAxisEquality,
     ) -> Self {
-        Self::Sequence {
-            values: value,
-            kind: MoveAxisSequenceKind::Tuple,
-            equality: Some(equality),
-        }
-    }
-
-    fn source_values(self) -> Result<Vec<BigInt>, SourceError> {
-        match self {
-            Self::Scalar { value, .. } => Ok(vec![value.source_index()?]),
-            Self::Sequence { values, .. } => {
-                let mut result = Vec::new();
-                values
-                    .visit_indices(&mut |value| {
-                        result.push(value.source_index().map_err(AxisError::Source)?);
-                        Ok(())
-                    })
-                    .map_err(axis_error_to_source)?;
-                Ok(result)
-            }
-        }
+        Self::tuple(value, equality)
     }
 
     fn source_equal(self, other: Self) -> Result<bool, SourceError> {
-        match (self, other) {
-            (
-                Self::Scalar {
-                    value: left,
-                    equality: left_equality,
-                },
-                Self::Scalar {
-                    value: right,
-                    equality: right_equality,
-                },
-            ) => left_equality
-                .or(right_equality)
-                .unwrap_or(&DEFAULT_MOVE_AXIS_EQUALITY)
-                .scalar_equal(left, right),
-            (
-                Self::Sequence {
-                    values: left,
-                    kind: left_kind,
-                    equality: left_equality,
-                },
-                Self::Sequence {
-                    values: right,
-                    kind: right_kind,
-                    equality: right_equality,
-                },
-            ) => {
-                if left_kind != right_kind {
-                    return Ok(false);
-                }
-                left_equality
-                    .or(right_equality)
-                    .unwrap_or(&DEFAULT_MOVE_AXIS_EQUALITY)
-                    .sequence_equal(left, right)
-            }
-            (Self::Scalar { .. }, Self::Sequence { .. })
-            | (Self::Sequence { .. }, Self::Scalar { .. }) => Ok(false),
-        }
+        let (left_equality, left_input) = match self {
+            Self::Scalar { value, equality } => (equality, MoveAxisEqualityInput::Scalar(value)),
+            Self::Sequence {
+                values,
+                kind,
+                equality,
+            } => (equality, MoveAxisEqualityInput::Sequence { values, kind }),
+        };
+        let (_right_equality, right_input) = match other {
+            Self::Scalar { value, equality } => (equality, MoveAxisEqualityInput::Scalar(value)),
+            Self::Sequence {
+                values,
+                kind,
+                equality,
+            } => (equality, MoveAxisEqualityInput::Sequence { values, kind }),
+        };
+        left_equality.equal(left_input, right_input)
     }
 }
 

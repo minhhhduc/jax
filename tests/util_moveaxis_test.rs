@@ -3,8 +3,8 @@ use std::rc::Rc;
 
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::util::{
-    AxisError, AxisSequence, IndexProtocol, MoveAxisArray, MoveAxisEquality, MoveAxisInput,
-    moveaxis,
+    AxisError, AxisSequence, IndexProtocol, MoveAxisArray, MoveAxisEquality, MoveAxisEqualityInput,
+    MoveAxisInput, moveaxis,
 };
 use num_bigint::BigInt;
 
@@ -53,13 +53,74 @@ fn array(events: &Rc<RefCell<Vec<String>>>) -> Array {
     }
 }
 
+struct TestEquality;
+
+static TEST_EQUALITY: TestEquality = TestEquality;
+
+impl MoveAxisEquality for TestEquality {
+    fn equal(
+        &self,
+        left: MoveAxisEqualityInput<'_>,
+        right: MoveAxisEqualityInput<'_>,
+    ) -> Result<bool, SourceError> {
+        match (left, right) {
+            (MoveAxisEqualityInput::Scalar(left), MoveAxisEqualityInput::Scalar(right)) => {
+                Ok(left.source_index()? == right.source_index()?)
+            }
+            (
+                MoveAxisEqualityInput::Sequence {
+                    values: left,
+                    kind: left_kind,
+                },
+                MoveAxisEqualityInput::Sequence {
+                    values: right,
+                    kind: right_kind,
+                },
+            ) => {
+                if left_kind != right_kind {
+                    return Ok(false);
+                }
+                let mut left_values = Vec::new();
+                left.visit_indices(&mut |value| {
+                    left_values.push(value.source_index().map_err(AxisError::Source)?);
+                    Ok(())
+                })
+                .map_err(|error| match error {
+                    AxisError::Source(error) => error,
+                    AxisError::ValueError { message }
+                    | AxisError::OverflowError { message }
+                    | AxisError::MemoryError { message } => {
+                        SourceError::new(SourceErrorClass::RuntimeError, message)
+                    }
+                })?;
+                let mut right_values = Vec::new();
+                right
+                    .visit_indices(&mut |value| {
+                        right_values.push(value.source_index().map_err(AxisError::Source)?);
+                        Ok(())
+                    })
+                    .map_err(|error| match error {
+                        AxisError::Source(error) => error,
+                        AxisError::ValueError { message }
+                        | AxisError::OverflowError { message }
+                        | AxisError::MemoryError { message } => {
+                            SourceError::new(SourceErrorClass::RuntimeError, message)
+                        }
+                    })?;
+                Ok(left_values == right_values)
+            }
+            _ => Ok(false),
+        }
+    }
+}
+
 #[test]
 fn scalar_moveaxis_preserves_source_order_and_transpose_permutation() {
     let events = Rc::new(RefCell::new(Vec::new()));
     let result = moveaxis(
         array(&events),
-        MoveAxisInput::scalar(&0_i32),
-        MoveAxisInput::scalar(&2_i32),
+        MoveAxisInput::scalar(&0_i32, &TEST_EQUALITY),
+        MoveAxisInput::scalar(&2_i32, &TEST_EQUALITY),
     )
     .unwrap();
 
@@ -77,8 +138,8 @@ fn sequence_axes_read_ndim_per_axis_and_sort_zip_pairs() {
     let dst = vec![2_i32, 0];
     let result = moveaxis(
         array(&events),
-        MoveAxisInput::sequence(&src),
-        MoveAxisInput::sequence(&dst),
+        MoveAxisInput::sequence(&src, &TEST_EQUALITY),
+        MoveAxisInput::sequence(&dst, &TEST_EQUALITY),
     )
     .unwrap();
 
@@ -101,8 +162,8 @@ fn zip_truncation_and_insert_clamping_are_source_defined() {
     let dst = vec![1_i32, 2];
     let result = moveaxis(
         array(&events),
-        MoveAxisInput::sequence(&src),
-        MoveAxisInput::sequence(&dst),
+        MoveAxisInput::sequence(&src, &TEST_EQUALITY),
+        MoveAxisInput::sequence(&dst, &TEST_EQUALITY),
     )
     .unwrap();
 
@@ -114,8 +175,8 @@ fn equal_axes_return_before_any_array_provider_access() {
     let events = Rc::new(RefCell::new(Vec::new()));
     let result = moveaxis(
         array(&events),
-        MoveAxisInput::scalar(&1_i32),
-        MoveAxisInput::scalar(&1_i32),
+        MoveAxisInput::scalar(&1_i32, &TEST_EQUALITY),
+        MoveAxisInput::scalar(&1_i32, &TEST_EQUALITY),
     )
     .unwrap();
 
@@ -133,8 +194,8 @@ fn numpy_ndim_failure_happens_after_axis_canonicalization() {
     ));
     let error = moveaxis(
         value,
-        MoveAxisInput::scalar(&0_i32),
-        MoveAxisInput::scalar(&1_i32),
+        MoveAxisInput::scalar(&0_i32, &TEST_EQUALITY),
+        MoveAxisInput::scalar(&1_i32, &TEST_EQUALITY),
     )
     .unwrap_err();
 
@@ -153,8 +214,8 @@ fn transpose_provider_error_is_propagated_without_extra_validation() {
     ));
     let error = moveaxis(
         value,
-        MoveAxisInput::scalar(&0_i32),
-        MoveAxisInput::scalar(&1_i32),
+        MoveAxisInput::scalar(&0_i32, &TEST_EQUALITY),
+        MoveAxisInput::scalar(&1_i32, &TEST_EQUALITY),
     )
     .unwrap_err();
 
@@ -175,11 +236,11 @@ fn macro_forwards_once_to_shared_moveaxis_core() {
         },
         {
             src_calls += 1;
-            MoveAxisInput::scalar(&0_i32)
+            MoveAxisInput::scalar(&0_i32, &TEST_EQUALITY)
         },
         {
             dst_calls += 1;
-            MoveAxisInput::scalar(&1_i32)
+            MoveAxisInput::scalar(&1_i32, &TEST_EQUALITY)
         },
     )
     .unwrap();
@@ -205,21 +266,19 @@ struct EqualityProvider {
 }
 
 impl MoveAxisEquality for EqualityProvider {
-    fn scalar_equal(
+    fn equal(
         &self,
-        _left: &dyn IndexProtocol,
-        _right: &dyn IndexProtocol,
+        left: MoveAxisEqualityInput<'_>,
+        right: MoveAxisEqualityInput<'_>,
     ) -> Result<bool, SourceError> {
-        self.calls.borrow_mut().push("scalar_equal");
-        Ok(true)
-    }
-
-    fn sequence_equal(
-        &self,
-        _left: &dyn AxisSequence,
-        _right: &dyn AxisSequence,
-    ) -> Result<bool, SourceError> {
-        self.calls.borrow_mut().push("sequence_equal");
+        let label = match (left, right) {
+            (MoveAxisEqualityInput::Scalar(_), MoveAxisEqualityInput::Scalar(_)) => "scalar_equal",
+            (MoveAxisEqualityInput::Sequence { .. }, MoveAxisEqualityInput::Sequence { .. }) => {
+                "sequence_equal"
+            }
+            _ => "mixed_equal",
+        };
+        self.calls.borrow_mut().push(label);
         Ok(true)
     }
 }
@@ -283,13 +342,35 @@ fn explicit_sequence_equality_does_not_consume_sequences() {
 }
 
 #[test]
+fn explicit_mixed_kind_equality_runs_before_kind_or_index_access() {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let equality = EqualityProvider {
+        calls: Rc::clone(&calls),
+    };
+    let values = VisitProbe {
+        visits: Rc::new(Cell::new(0)),
+    };
+    let result = moveaxis(
+        array(&events),
+        MoveAxisInput::tuple_with_equality(&values, &equality),
+        MoveAxisInput::scalar_with_equality(&FailingIndex, &equality),
+    )
+    .unwrap();
+
+    assert!(result.permutation.is_none());
+    assert_eq!(&*calls.borrow(), &["mixed_equal"]);
+    assert!(events.borrow().is_empty());
+}
+
+#[test]
 fn tuple_and_list_axes_are_not_equal_even_with_equal_items() {
     let events = Rc::new(RefCell::new(Vec::new()));
     let values = [0_i32];
     let result = moveaxis(
         array(&events),
-        MoveAxisInput::tuple(&values),
-        MoveAxisInput::sequence(&values),
+        MoveAxisInput::tuple(&values, &TEST_EQUALITY),
+        MoveAxisInput::sequence(&values, &TEST_EQUALITY),
     )
     .unwrap();
 
@@ -303,8 +384,8 @@ fn tied_destinations_use_lexicographic_pair_order() {
     let dst = vec![1_i32, 1];
     let result = moveaxis(
         array(&events),
-        MoveAxisInput::sequence(&src),
-        MoveAxisInput::sequence(&dst),
+        MoveAxisInput::sequence(&src, &TEST_EQUALITY),
+        MoveAxisInput::sequence(&dst, &TEST_EQUALITY),
     )
     .unwrap();
 
@@ -318,8 +399,8 @@ fn negative_numpy_ndim_uses_empty_range_without_host_overflow() {
     value.numpy_ndim = Ok(BigInt::from(-1));
     let result = moveaxis(
         value,
-        MoveAxisInput::scalar(&0_i32),
-        MoveAxisInput::scalar(&1_i32),
+        MoveAxisInput::scalar(&0_i32, &TEST_EQUALITY),
+        MoveAxisInput::scalar(&1_i32, &TEST_EQUALITY),
     )
     .unwrap();
 
@@ -336,8 +417,8 @@ fn huge_canonical_axis_reaches_transpose_without_narrowing() {
     value.numpy_ndim = Ok(BigInt::from(-1));
     let result = moveaxis(
         value,
-        MoveAxisInput::scalar(&huge),
-        MoveAxisInput::scalar(&0_i32),
+        MoveAxisInput::scalar(&huge, &TEST_EQUALITY),
+        MoveAxisInput::scalar(&0_i32, &TEST_EQUALITY),
     )
     .unwrap();
 
