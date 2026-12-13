@@ -146,6 +146,7 @@ macro_rules! take_current_trace {
 
 #[macro_export]
 macro_rules! set_current_trace {
+    ($context:expr, $trace:expr $(,)?) => {{ $crate::_src::core::set_current_trace($context, $trace, false) }};
     ($context:expr, $trace:expr, $check_leaks:expr $(,)?) => {{ $crate::_src::core::set_current_trace($context, $trace, $check_leaks) }};
 }
 

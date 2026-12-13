@@ -924,8 +924,8 @@ pub trait TraceStateProvider: NativeConfigProvider {
 /// In particular, `None` for the optional name sets is represented by the
 /// Rust `Option` and is not conflated with an empty provider value.
 pub trait AxisEnvProvider: TraceStateProvider {
-    type NameSizePairs: Clone + 'static;
-    type AxisNames: Clone + 'static;
+    type NameSizePairs: 'static;
+    type AxisNames: 'static;
 
     fn extend_pure(
         &self,
@@ -1336,20 +1336,30 @@ impl<P: TraceLeakProvider> SetCurrentTraceContextManager<P> {
             return Ok(());
         }
 
-        let trace_handle = {
-            let trace_slot = self.trace.read().expect("trace context lock poisoned");
-            trace_slot
-                .as_ref()
-                .cloned()
-                .ok_or(TraceContextError::MissingTrace)?
-        };
-        let weak_trace = {
+        {
+            let trace_handle = {
+                let trace_slot = self.trace.read().expect("trace context lock poisoned");
+                trace_slot
+                    .as_ref()
+                    .cloned()
+                    .ok_or(TraceContextError::MissingTrace)?
+            };
             let trace = &*trace_handle;
             self.context
                 .provider
                 .invalidate_trace(trace)
                 .map_err(ConfigError::Provider)
                 .map_err(TraceContextError::Config)?;
+        }
+        let weak_trace = {
+            let trace_handle = {
+                let trace_slot = self.trace.read().expect("trace context lock poisoned");
+                trace_slot
+                    .as_ref()
+                    .cloned()
+                    .ok_or(TraceContextError::MissingTrace)?
+            };
+            let trace = &*trace_handle;
             self.context
                 .provider
                 .trace_weak_ref(trace)

@@ -2,18 +2,38 @@ use std::cell::RefCell;
 use std::error::Error;
 use std::fmt;
 use std::rc::Rc;
+use std::rc::Weak;
 use std::sync::Arc;
 
 use jax::_src::config::{Config, ConfigMetadata, NativeConfigProvider, NativeSlot};
 use jax::_src::core::{AxisEnvProvider, TraceLeakProvider, TraceStateProvider, tracing_context};
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 enum Value {
     Object(Rc<String>),
     Weak(Rc<String>),
+    WeakRef(Weak<String>),
     None(Rc<()>),
     Leaks(bool),
 }
+
+impl PartialEq for Value {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Object(left), Self::Object(right)) => left == right,
+            (Self::Weak(left), Self::Weak(right)) => left == right,
+            (Self::WeakRef(left), Self::WeakRef(right)) => left.ptr_eq(right),
+            (Self::None(left), Self::None(right)) => Rc::ptr_eq(left, right),
+            (Self::Leaks(left), Self::Leaks(right)) => left == right,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for Value {}
+
+struct NameSizePairs(Vec<(String, i64)>);
+struct AxisNames(Vec<String>);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct ProviderError(&'static str);
@@ -212,6 +232,7 @@ impl TraceStateProvider for Provider {
         Ok(match (left, right) {
             (Value::Object(left), Value::Object(right))
             | (Value::Weak(left), Value::Weak(right)) => Rc::ptr_eq(left, right),
+            (Value::WeakRef(left), Value::WeakRef(right)) => left.ptr_eq(right),
             (Value::None(left), Value::None(right)) => Rc::ptr_eq(left, right),
             _ => false,
         })
@@ -223,15 +244,15 @@ impl TraceStateProvider for Provider {
 }
 
 impl AxisEnvProvider for Provider {
-    type NameSizePairs = Vec<(String, i64)>;
-    type AxisNames = Vec<String>;
+    type NameSizePairs = NameSizePairs;
+    type AxisNames = AxisNames;
 
     fn extend_pure(
         &self,
         _axis_env: &Self::Value,
         name_size_pairs: &Self::NameSizePairs,
     ) -> Result<Self::Value, Self::Error> {
-        self.record(format!("extend_pure:{}", name_size_pairs.len()));
+        self.record(format!("extend_pure:{}", name_size_pairs.0.len()));
         if self.state.borrow().fail_axis == Some("extend_pure") {
             return Err(ProviderError("extend_pure failed"));
         }
@@ -243,7 +264,7 @@ impl AxisEnvProvider for Provider {
         _axis_env: &Self::Value,
         axis_names: &Self::AxisNames,
     ) -> Result<Self::Value, Self::Error> {
-        self.record(format!("add_spmd:{}", axis_names.len()));
+        self.record(format!("add_spmd:{}", axis_names.0.len()));
         if self.state.borrow().fail_axis == Some("add_spmd") {
             return Err(ProviderError("add_spmd failed"));
         }
@@ -255,7 +276,7 @@ impl AxisEnvProvider for Provider {
         _axis_env: &Self::Value,
         axis_names: &Self::AxisNames,
     ) -> Result<Self::Value, Self::Error> {
-        self.record(format!("add_explicit:{}", axis_names.len()));
+        self.record(format!("add_explicit:{}", axis_names.0.len()));
         if self.state.borrow().fail_axis == Some("add_explicit") {
             return Err(ProviderError("add_explicit failed"));
         }
@@ -267,7 +288,7 @@ impl AxisEnvProvider for Provider {
         _axis_env: &Self::Value,
         axis_names: &Self::AxisNames,
     ) -> Result<Self::Value, Self::Error> {
-        self.record(format!("remove_explicit:{}", axis_names.len()));
+        self.record(format!("remove_explicit:{}", axis_names.0.len()));
         if self.state.borrow().fail_axis == Some("remove_explicit") {
             return Err(ProviderError("remove_explicit failed"));
         }
@@ -292,7 +313,7 @@ impl TraceLeakProvider for Provider {
             return Err(ProviderError("trace weakref failed"));
         }
         match trace {
-            Value::Object(value) => Ok(Value::Weak(Rc::clone(value))),
+            Value::Object(value) => Ok(Value::WeakRef(Rc::downgrade(value))),
             _ => Err(ProviderError("not an object")),
         }
     }
@@ -301,6 +322,7 @@ impl TraceLeakProvider for Provider {
         self.record("deref");
         match weak {
             Value::Weak(value) => Ok(Some(Value::Object(Rc::clone(value)))),
+            Value::WeakRef(value) => Ok(value.upgrade().map(Value::Object)),
             _ => Ok(None),
         }
     }
@@ -525,7 +547,7 @@ fn set_current_trace_restores_before_optional_leak_checks_in_source_order() {
 fn set_current_trace_does_not_probe_leaks_when_disabled_and_clone_prev_aliases() {
     let (provider, context, eval, _) = context();
     let trace = object("set-trace");
-    let mut manager = jax::_src::core::set_current_trace(context.clone(), trace.clone(), false);
+    let mut manager = jax::macros::_src::core::set_current_trace!(context.clone(), trace.clone());
     manager.enter().unwrap();
     let mut alias = manager.clone();
     let replacement = object("replacement");
@@ -544,7 +566,8 @@ fn set_current_trace_leak_error_consumes_trace_and_preserves_restore() {
     let (provider, context, eval, _) = context();
     provider.set_check_leaks(true);
     provider.set_leaks(true);
-    let mut manager = jax::_src::core::set_current_trace(context.clone(), object("leaky"), true);
+    let trace = object("leaky");
+    let mut manager = jax::_src::core::set_current_trace(context.clone(), trace.clone(), true);
     manager.enter().unwrap();
     let error = manager.exit(None, None, None).unwrap_err();
     assert_eq!(error.to_string(), "leaked tracers");
@@ -569,6 +592,30 @@ fn set_current_trace_clones_share_trace_attribute_deletion() {
     assert_eq!(
         error.to_string(),
         "'SetCurrentTraceContextManager' object has no attribute 'trace'"
+    );
+}
+
+#[test]
+fn set_current_trace_drops_last_strong_trace_before_weak_deref() {
+    let (provider, context, eval, _) = context();
+    provider.set_check_leaks(true);
+    let mut manager = jax::_src::core::set_current_trace(context.clone(), object("trace"), true);
+    manager.enter().unwrap();
+    provider.clear_events();
+    manager.exit(None, None, None).unwrap();
+    let events = provider.events();
+    assert_eq!(context.trace().unwrap(), eval);
+    assert_eq!(
+        events,
+        [
+            "set:1:value",
+            "weak_ref",
+            "set:0:value",
+            "check_leaks",
+            "invalidate",
+            "trace_weak_ref",
+            "deref",
+        ]
     );
 }
 
@@ -638,7 +685,7 @@ fn axis_context_managers_delegate_optional_none_and_restore_alias_state() {
     provider.clear_events();
     let mut extend = jax::macros::_src::core::extend_axis_env_nd!(
         context.clone(),
-        vec![("a".to_owned(), 2_i64)]
+        NameSizePairs(vec![("a".to_owned(), 2_i64)])
     );
     extend.enter().unwrap();
     assert_eq!(context.axis_env().unwrap(), object("extended"));
@@ -658,22 +705,25 @@ fn axis_context_managers_delegate_optional_none_and_restore_alias_state() {
     provider.clear_events();
     let mut explicit = jax::macros::_src::core::add_explicit_mesh_axis_names!(
         context.clone(),
-        Some(names.clone())
+        Some(AxisNames(names.to_vec()))
     );
     explicit.enter().unwrap();
     assert_eq!(context.axis_env().unwrap(), object("explicit"));
     explicit.exit().unwrap();
 
     provider.clear_events();
-    let mut remove =
-        jax::macros::_src::core::remove_explicit_mesh_axis_names!(context.clone(), Some(names));
+    let mut remove = jax::macros::_src::core::remove_explicit_mesh_axis_names!(
+        context.clone(),
+        Some(AxisNames(names))
+    );
     remove.enter().unwrap();
     assert_eq!(context.axis_env().unwrap(), object("removed"));
     remove.exit().unwrap();
     assert_eq!(context.axis_env().unwrap(), axis);
 
     provider.fail_axis(Some("extend_pure"));
-    let mut failed = jax::_src::core::extend_axis_env_nd(context.clone(), Vec::new());
+    let mut failed =
+        jax::_src::core::extend_axis_env_nd(context.clone(), NameSizePairs(Vec::new()));
     assert!(failed.enter().is_err());
     provider.fail_axis(None);
     failed.exit().unwrap();
@@ -683,8 +733,10 @@ fn axis_context_managers_delegate_optional_none_and_restore_alias_state() {
 #[test]
 fn axis_context_manager_clone_aliases_share_previous_and_missing_errors_are_named() {
     let (_provider, context, _, _) = context();
-    let mut manager =
-        jax::_src::core::add_spmd_axis_names(context.clone(), Some(vec!["axis".to_owned()]));
+    let mut manager = jax::_src::core::add_spmd_axis_names(
+        context.clone(),
+        Some(AxisNames(vec!["axis".to_owned()])),
+    );
     manager.enter().unwrap();
     let mut alias = manager.clone();
     context.set_axis_env(object("replacement")).unwrap();
