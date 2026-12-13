@@ -27,20 +27,30 @@ size of one yields one all-ones vector.
 ## Fixed-width arithmetic boundary
 
 The assignment matrix is explicitly `i64`, so row products use wrapping signed
-int64 multiplication. Physical dimensions are converted at the existing
-signed NumPy-default-integer boundary. Division follows NumPy 2.0's signed
-integer floor-divide loop: zero divisor produces numeric zero, `i64::MIN / -1`
-produces `i64::MIN`, and mixed-sign non-exact quotients round toward negative
-infinity. NumPy records divide-by-zero/overflow floating status for those cases;
-this slice emits the shared `RuntimeWarning` category once per vectorized
-floor-divide, in divide-by-zero-then-overflow order. The existing warning
-filter, capture callback, default delivery, and promotion path are preserved;
-promotion is returned as `SourceErrorClass::RuntimeWarning` with the original
-warning error as its cause. NumPy's per-context `seterr` state is not invented
-here and remains a separate compatibility frontier.
+int64 multiplication. Physical dimensions follow NumPy's dtype discovery
+before division: all values that fit signed int64 use the signed path, while a
+wider nonnegative `usize` dimension selects the uint64 path. Uint64 physical
+values divided by the int64 row-product promote the operation to float64; the
+finite floor result is converted to the exact integer represented by that
+float before prime factorization. Thus `2**63 + 1` rounds to `2**63` for this
+operation, rather than raising or retaining an impossible low bit. Division
+follows NumPy 2.0's signed integer floor-divide loop on the signed path: zero
+divisor produces numeric zero, `i64::MIN / -1` produces `i64::MIN`, and
+mixed-sign non-exact quotients round toward negative infinity. NumPy records
+divide-by-zero/overflow floating status for those cases; this slice emits the
+shared `RuntimeWarning` category once per vectorized floor-divide, in
+divide-by-zero-then-overflow order. The existing warning filter, capture
+callback, default delivery, and promotion path are preserved; promotion is
+returned as `SourceErrorClass::RuntimeWarning` with the original warning error
+as its cause. NumPy's per-context `seterr` state is not invented here and
+remains a separate compatibility frontier.
 
 Zero or negative available dimensions are passed to the existing prime-factor
 helper, preserving its blank `AssertionError`; no silent candidate is dropped.
+For a wide physical value with a zero row product, NumPy's float divide yields
+non-finite input and the pinned Python factor helper does not terminate under
+its default warning policy. The Rust adapter does not invent a conversion
+limit; this non-finite typed-boundary behavior remains explicitly unresolved.
 Shape-length mismatch uses the one-dimensional NumPy broadcast class/message
 at this typed boundary. Dynamic Python coercion is outside this borrowed
 `&[usize]`/`Array2<i64>` adaptation.

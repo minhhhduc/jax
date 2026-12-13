@@ -1346,6 +1346,24 @@ fn floor_divide_int64(numerator: i64, denominator: i64) -> i64 {
     }
 }
 
+fn floor_float_to_bigint(value: f64) -> Result<BigInt, SourceError> {
+    if value.is_nan() {
+        return Err(assertion_error(""));
+    }
+    if value.is_infinite() {
+        // The pinned Python helper does not terminate for +inf.  Keep this
+        // non-finite boundary explicit until the shared host warning/runtime
+        // contract defines a representable Rust behavior.
+        return Err(assertion_error(""));
+    }
+    let value = value.floor();
+    if value >= 0.0 {
+        Ok(BigInt::from(value as u128))
+    } else {
+        Ok(BigInt::from(value as i128))
+    }
+}
+
 fn emit_floor_divide_warnings(divide_by_zero: bool, overflow: bool) -> Result<(), SourceError> {
     if divide_by_zero {
         super::deprecations::warn_with_category(
@@ -1578,6 +1596,10 @@ impl<'a> FeasibleLogicalAxisAssignments<'a> {
             }
         }
 
+        let physical_shape_is_uint64 = self
+            .physical_mesh_shape
+            .iter()
+            .any(|&value| value > i64::MAX as usize);
         let row_products = self
             .assignment
             .axis_iter(Axis(0))
@@ -1588,35 +1610,33 @@ impl<'a> FeasibleLogicalAxisAssignments<'a> {
             })
             .collect::<Vec<_>>();
         let output_len = broadcast_length(self.physical_mesh_shape.len(), row_products.len())?;
-        let mut physical_values = Vec::with_capacity(output_len);
-        let mut products = Vec::with_capacity(output_len);
+        let mut available_values = Vec::with_capacity(output_len);
         let mut divide_by_zero = false;
         let mut overflow = false;
         for index in 0..output_len {
-            physical_values.push(
-                i64::try_from(
-                    self.physical_mesh_shape[if self.physical_mesh_shape.len() == 1 {
-                        0
-                    } else {
-                        index
-                    }],
-                )
-                .map_err(|_| {
-                    overflow_error("Python integer too large to convert to NumPy default integer")
-                })?,
-            );
+            let physical_index = if self.physical_mesh_shape.len() == 1 {
+                0
+            } else {
+                index
+            };
             let product = row_products[if row_products.len() == 1 { 0 } else { index }];
             divide_by_zero |= product == 0;
-            overflow |= physical_values[index] == i64::MIN && product == -1;
-            products.push(product);
+            if physical_shape_is_uint64 {
+                let physical_value = self.physical_mesh_shape[physical_index] as f64;
+                let product_value = product as f64;
+                let quotient = physical_value / product_value;
+                available_values.push(floor_float_to_bigint(quotient)?);
+            } else {
+                let physical_value = i64::try_from(self.physical_mesh_shape[physical_index])
+                    .expect("signed dtype discovery checked above");
+                overflow |= physical_value == i64::MIN && product == -1;
+                available_values.push(BigInt::from(floor_divide_int64(physical_value, product)));
+            }
         }
 
         emit_floor_divide_warnings(divide_by_zero, overflow)?;
 
-        for (index, (physical_value, product)) in
-            physical_values.into_iter().zip(products).enumerate()
-        {
-            let available = BigInt::from(floor_divide_int64(physical_value, product));
+        for (index, available) in available_values.into_iter().enumerate() {
             for factor in _get_prime_factors(available)? {
                 if let Some((_, _, axes)) = factor_groups
                     .iter_mut()
@@ -1729,5 +1749,40 @@ where
         logical_axis_size: logical_axis_size.into(),
         state: None,
         failed: false,
+    }
+}
+
+#[cfg(test)]
+mod feasible_enumerator_tests {
+    use super::*;
+    use crate::_src::deprecations;
+
+    #[test]
+    fn signed_floor_divide_matches_numpy_edges() {
+        assert_eq!(floor_divide_int64(i64::MIN, -1), i64::MIN);
+        assert_eq!(floor_divide_int64(3, -2), -2);
+        assert_eq!(floor_divide_int64(-3, 2), -2);
+        assert_eq!(floor_divide_int64(3, 2), 1);
+    }
+
+    #[test]
+    fn combined_floor_divide_warnings_preserve_order_and_cause() {
+        deprecations::clear_warnings();
+        deprecations::set_warning_filter(deprecations::WarningFilter::Always);
+        emit_floor_divide_warnings(true, true).unwrap();
+        let warnings = deprecations::take_warnings();
+        assert_eq!(warnings.len(), 2);
+        assert_eq!(
+            warnings[0].message,
+            "divide by zero encountered in floor_divide"
+        );
+        assert_eq!(warnings[1].message, "overflow encountered in floor_divide");
+
+        deprecations::set_warning_filter(deprecations::WarningFilter::Error);
+        let error = emit_floor_divide_warnings(true, true).unwrap_err();
+        assert_eq!(error.class, SourceErrorClass::RuntimeWarning);
+        assert!(error.cause().is_some());
+        deprecations::reset_warning_filter();
+        deprecations::clear_warnings();
     }
 }
