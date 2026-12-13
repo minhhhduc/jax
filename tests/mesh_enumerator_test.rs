@@ -1,5 +1,6 @@
 use ndarray::Array2;
 use num_bigint::BigInt;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use jax::_src::core::SourceErrorClass;
 use jax::_src::deprecations::{self, WarningFilter};
@@ -7,6 +8,14 @@ use jax::_src::mesh_utils::_enumerate_feasible_logical_axis_assignments;
 
 fn assignment(rows: usize, values: &[i64]) -> Array2<i64> {
     Array2::from_shape_vec((rows, 1), values.to_vec()).unwrap()
+}
+
+fn warning_test_guard() -> MutexGuard<'static, ()> {
+    static WARNING_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+    WARNING_TEST_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .unwrap()
 }
 
 fn collect_assignments(
@@ -81,6 +90,45 @@ fn wide_physical_shapes_follow_numpy_float64_promotion() {
     assert_eq!(mixed, vec![vec![3, 1]]);
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn positive_infinity_follows_scalar_remainder_warning_path() {
+    // A zero row product makes the promoted wide-shape floor divide produce
+    // +inf.  The source helper accepts +inf and enters trial division; under
+    // the warning-as-error policy its first scalar remainder warning closes
+    // the generator before that source loop can continue indefinitely.
+    let _warning_guard = warning_test_guard();
+    deprecations::clear_warnings();
+    deprecations::set_warning_filter(WarningFilter::Always);
+    deprecations::install_warning_handler(Arc::new(|warning| {
+        if warning.message == "divide by zero encountered in floor_divide" {
+            // Let the vectorized floor-divide warning be delivered first;
+            // promote the subsequent scalar-remainder warning to terminate
+            // the source-shaped +inf trial loop deterministically.
+            deprecations::set_warning_filter(WarningFilter::Error);
+        }
+    }));
+    let wide = i64::MAX as usize + 1;
+    let physical_shape = [wide];
+    let zero_assignment = assignment(1, &[0]);
+    let mut iterator = _enumerate_feasible_logical_axis_assignments(
+        &physical_shape,
+        &zero_assignment,
+        BigInt::from(2_u8),
+    );
+    let error = iterator.next().unwrap().unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::RuntimeWarning);
+    assert_eq!(
+        error.message,
+        "invalid value encountered in scalar remainder"
+    );
+    assert!(error.cause().is_some());
+    assert!(iterator.next().is_none());
+    deprecations::clear_warning_handler();
+    deprecations::reset_warning_filter();
+    deprecations::clear_warnings();
+}
+
 #[test]
 fn factorization_and_errors_are_lazy_and_close_the_iterator() {
     let zero_assignment = assignment(1, &[0]);
@@ -102,6 +150,7 @@ fn factorization_and_errors_are_lazy_and_close_the_iterator() {
 
 #[test]
 fn floor_divide_warning_delivery_precedes_factorization() {
+    let _warning_guard = warning_test_guard();
     deprecations::clear_warnings();
     deprecations::set_warning_filter(WarningFilter::Always);
     let zero_assignment = assignment(1, &[0]);

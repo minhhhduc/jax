@@ -28,10 +28,12 @@ size of one yields one all-ones vector.
 
 The assignment matrix is explicitly `i64`, so row products use wrapping signed
 int64 multiplication. Physical dimensions follow NumPy's dtype discovery
-before division: all values that fit signed int64 use the signed path, while a
-wider nonnegative `usize` dimension selects the uint64 path. Uint64 physical
-values divided by the int64 row-product promote the operation to float64; the
-finite floor result is converted to the exact integer represented by that
+before division. Python-int array discovery is not equivalent to “Python int
+means signed”: all-unsigned wide values can discover `uint64`, while mixed
+signed/unsigned values can discover `float64`; with the int64 row-product used
+here, the mixed/wide operation is therefore also `float64`. The typed Rust
+boundary represents the wide nonnegative case with that float64 operation.
+Its finite floor result is converted to the exact integer represented by the
 float before prime factorization. Thus `2**63 + 1` rounds to `2**63` for this
 operation, rather than raising or retaining an impossible low bit. Division
 follows NumPy 2.0's signed integer floor-divide loop on the signed path: zero
@@ -48,11 +50,25 @@ remains a separate compatibility frontier.
 Zero or negative available dimensions are passed to the existing prime-factor
 helper, preserving its blank `AssertionError`; no silent candidate is dropped.
 For a wide physical value with a zero row product, NumPy's float divide yields
-non-finite input and the pinned Python factor helper does not terminate under
-its default warning policy. The current bounded Rust adapter returns a blank
-`AssertionError` after delivering the warning to avoid hanging the host
-process; this is an explicit source-divergence safety boundary, not a claimed
-conversion limit or source-equivalence result, and remains unresolved.
+non-finite input and the pinned Python factor helper follows its scalar
+trial-division path. `+inf` passes the helper assertion, and its first
+remainder produces NumPy's `invalid value encountered in scalar remainder`
+warning. The Rust adapter preserves that path and warning promotion; a
+warning-as-error test proves the generator closes before the otherwise
+unbounded default-warning loop continues. There is no artificial cap,
+replacement assertion, or fabricated conversion error. NaN and non-positive
+values retain the source assertion. NumPy's per-context `seterr` state and
+32-bit scalar parity remain separate compatibility frontiers.
+
+The finite float-to-`BigInt` shortcut is source-shaped rather than a dtype
+narrowing shortcut: every binary64 integer above `2**53` is divisible by a
+power of two, and the source trial loop removes those powers before an odd
+factor can exceed `2**53`; the remaining odd factor is exactly representable.
+The non-finite path cannot use that proof and retains the scalar operations.
+The warning name follows NumPy 2.0's scalar template, which reports floating
+status as `"scalar remainder"` (rather than the array ufunc's
+`"floor_divide"` operation):
+`https://raw.githubusercontent.com/numpy/numpy/v2.0.0/numpy/_core/src/umath/scalarmath.c.src`.
 Shape-length mismatch uses the one-dimensional NumPy broadcast class/message
 at this typed boundary. Dynamic Python coercion is outside this borrowed
 `&[usize]`/`Array2<i64>` adaptation.

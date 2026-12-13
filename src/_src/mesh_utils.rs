@@ -1526,18 +1526,69 @@ fn floor_float_to_bigint(value: f64) -> Result<BigInt, SourceError> {
     if value.is_nan() {
         return Err(assertion_error(""));
     }
-    if value.is_infinite() {
-        // The pinned Python helper does not terminate for +inf.  Keep this
-        // non-finite boundary explicit until the shared host warning/runtime
-        // contract defines a representable Rust behavior.
-        return Err(assertion_error(""));
-    }
+    debug_assert!(value.is_finite());
     let value = value.floor();
     if value >= 0.0 {
         Ok(BigInt::from(value as u128))
     } else {
         Ok(BigInt::from(value as i128))
     }
+}
+
+/// Factor a value that reached the source helper as a NumPy floating scalar.
+///
+/// The Python helper keeps `prime` as an arbitrary-precision integer, while
+/// the NumPy scalar supplies the comparison, remainder, and division
+/// operations.  Keeping that split matters for non-finite values: `+inf`
+/// passes the source assertion and enters the trial loop.  Its first scalar
+/// remainder is invalid and follows NumPy's warning policy; with an error
+/// policy this returns before the otherwise unbounded source loop continues.
+fn float_prime_factors(mut value: f64) -> Result<Vec<BigInt>, SourceError> {
+    if value.is_nan() || value <= 0.0 {
+        return Err(assertion_error(""));
+    }
+
+    let mut factors = Vec::new();
+    let mut prime = BigInt::from(2_u8);
+    loop {
+        // Python computes p*p as an integer, then NumPy performs the scalar
+        // comparison.  Every finite path that reaches this adapter has a
+        // representable p; the f64 conversion models that scalar comparison.
+        let prime_float = prime.to_string().parse::<f64>().unwrap_or(f64::INFINITY);
+        if prime_float * prime_float > value {
+            break;
+        }
+
+        loop {
+            let remainder = value % prime_float;
+            if remainder.is_nan() {
+                warn_with_source_cause(
+                    "invalid value encountered in scalar remainder",
+                    "RuntimeWarning",
+                )?;
+            }
+            if remainder != 0.0 {
+                break;
+            }
+            factors.push(prime.clone());
+            value /= prime_float;
+        }
+        prime += 1_u8;
+    }
+    if value > 1.0 {
+        factors.push(floor_float_to_bigint(value)?);
+    }
+    Ok(factors)
+}
+
+fn warn_with_source_cause(message: &str, category: &str) -> Result<(), SourceError> {
+    super::deprecations::warn_with_category(message, category, 1_u8).map_err(|error| {
+        SourceError::with_cause(
+            SourceErrorClass::RuntimeWarning,
+            error.message.clone(),
+            error,
+        )
+    })
 }
 
 fn emit_floor_divide_warnings(divide_by_zero: bool, overflow: bool) -> Result<(), SourceError> {
@@ -1786,10 +1837,14 @@ impl<'a> FeasibleLogicalAxisAssignments<'a> {
             })
             .collect::<Vec<_>>();
         let output_len = broadcast_length(self.physical_mesh_shape.len(), row_products.len())?;
+        enum AvailableDimension {
+            Integer(BigInt),
+            Float(f64),
+        }
+
         let mut available_values = Vec::with_capacity(output_len);
         let mut divide_by_zero = false;
         let mut overflow = false;
-        let mut nonfinite_float_result = false;
         for index in 0..output_len {
             let physical_index = if self.physical_mesh_shape.len() == 1 {
                 0
@@ -1803,26 +1858,35 @@ impl<'a> FeasibleLogicalAxisAssignments<'a> {
                 let product_value = product as f64;
                 let quotient = physical_value / product_value;
                 if quotient.is_finite() {
-                    available_values.push(floor_float_to_bigint(quotient)?);
+                    // A finite binary64 integer above 2**53 is even. The
+                    // source scalar helper removes those powers of two
+                    // before its trial prime exceeds 2**53; the remaining
+                    // odd value is exactly representable, so exact BigInt
+                    // factorization has the same factors as the scalar path.
+                    available_values.push(AvailableDimension::Integer(floor_float_to_bigint(
+                        quotient,
+                    )?));
                 } else {
-                    nonfinite_float_result = true;
-                    available_values.push(BigInt::from(1_u8));
+                    available_values.push(AvailableDimension::Float(quotient));
                 }
             } else {
                 let physical_value = i64::try_from(self.physical_mesh_shape[physical_index])
                     .expect("signed dtype discovery checked above");
                 overflow |= physical_value == i64::MIN && product == -1;
-                available_values.push(BigInt::from(floor_divide_int64(physical_value, product)));
+                available_values.push(AvailableDimension::Integer(BigInt::from(
+                    floor_divide_int64(physical_value, product),
+                )));
             }
         }
 
         emit_floor_divide_warnings(divide_by_zero, overflow)?;
-        if nonfinite_float_result {
-            return Err(assertion_error(""));
-        }
 
         for (index, available) in available_values.into_iter().enumerate() {
-            for factor in _get_prime_factors(available)? {
+            let factors_for_dimension = match available {
+                AvailableDimension::Integer(value) => _get_prime_factors(value)?,
+                AvailableDimension::Float(value) => float_prime_factors(value)?,
+            };
+            for factor in factors_for_dimension {
                 if let Some((_, _, axes)) = factor_groups
                     .iter_mut()
                     .find(|(known_factor, _, _)| *known_factor == factor)
