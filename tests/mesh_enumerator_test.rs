@@ -51,6 +51,37 @@ fn repeated_factor_axes_are_deduplicated_by_value() {
 }
 
 #[test]
+fn cpython_set_resize_and_collision_order_is_preserved() {
+    assert_eq!(
+        collect_assignments(&[2, 2, 2, 2, 2], &assignment(5, &[1, 1, 1, 1, 1]), 4,),
+        vec![
+            vec![2, 2, 1, 1, 1],
+            vec![1, 1, 2, 1, 2],
+            vec![1, 2, 2, 1, 1],
+            vec![2, 1, 1, 1, 2],
+            vec![1, 1, 1, 2, 2],
+            vec![2, 1, 1, 2, 1],
+            vec![1, 2, 1, 1, 2],
+            vec![1, 1, 2, 2, 1],
+            vec![2, 1, 2, 1, 1],
+            vec![1, 2, 1, 2, 1],
+        ]
+    );
+}
+
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn wide_physical_shapes_follow_numpy_float64_promotion() {
+    let wide = i64::MAX as usize + 1;
+    let one_axis = assignment(1, &[1]);
+    let rounded_away = collect_assignments(&[wide], &one_axis, 3);
+    assert!(rounded_away.is_empty());
+
+    let mixed = collect_assignments(&[3, wide], &assignment(2, &[1, 1]), 3);
+    assert_eq!(mixed, vec![vec![3, 1]]);
+}
+
+#[test]
 fn factorization_and_errors_are_lazy_and_close_the_iterator() {
     let zero_assignment = assignment(1, &[0]);
     let mut iterator =
