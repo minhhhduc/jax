@@ -1989,13 +1989,20 @@ const DEVICE_KIND_HANDLER_DICT: &[(&str, DeviceKindHandler)] = &[
     (_TPU_8I, DeviceKindHandler::V4iV8i),
 ];
 
-type ErasedDeviceKindHandler = Arc<
-    dyn Fn(&[BigInt], &dyn Any, bool) -> Result<Option<Box<dyn Any>>, SourceError> + Send + Sync,
+type ErasedDeviceKindHandler = Arc<dyn Any + Send + Sync>;
+type TypedDeviceKindHandler<D> = Arc<
+    dyn Fn(
+            &[BigInt],
+            &dyn CreateDeviceMeshInput<D>,
+            bool,
+        ) -> Result<Option<DeviceGrid<D>>, SourceError>
+        + Send
+        + Sync,
 >;
 
 struct DeviceKindHandlerEntry {
     builtin: Option<DeviceKindHandler>,
-    custom: IndexMap<(TypeId, TypeId), ErasedDeviceKindHandler>,
+    custom: IndexMap<TypeId, ErasedDeviceKindHandler>,
 }
 
 /// Shared mutable source registry for device-kind handlers.
@@ -2058,59 +2065,61 @@ impl DeviceKindHandlerRegistry {
 
     /// Insert or replace a built-in-compatible entry while preserving key order.
     pub fn insert_builtin(&self, name: impl Into<String>, handler: DeviceKindHandler) {
+        let name = name.into();
         let mut entries = self
             .entries
             .write()
             .expect("device handler registry poisoned");
-        entries
-            .entry(name.into())
-            .and_modify(|entry| entry.builtin = Some(handler))
-            .or_insert_with(|| DeviceKindHandlerEntry {
-                builtin: Some(handler),
-                custom: IndexMap::new(),
-            });
+        let replaced = {
+            let entry = entries
+                .entry(name)
+                .or_insert_with(|| DeviceKindHandlerEntry {
+                    builtin: Some(handler),
+                    custom: IndexMap::new(),
+                });
+            entry.builtin = Some(handler);
+            std::mem::take(&mut entry.custom)
+        };
+        drop(entries);
+        drop(replaced);
     }
 
-    /// Register a typed callback for one provider/device type pair.
+    /// Register a typed callback for one device type.
     ///
     /// The callback receives the canonical shape, original provider, and the
     /// source `contiguous_submeshes` option. Returning `None` deliberately
     /// falls through to the original platform dispatch.
-    pub fn register<I, D, F>(&self, name: impl Into<String>, handler: F) -> bool
+    pub fn register<D, F>(&self, name: impl Into<String>, handler: F) -> bool
     where
-        I: CreateDeviceMeshInput<D> + 'static,
         D: Clone + DeviceKindInput + 'static,
-        F: Fn(&[BigInt], &I, bool) -> Result<Option<DeviceGrid<D>>, SourceError>
+        F: Fn(
+                &[BigInt],
+                &dyn CreateDeviceMeshInput<D>,
+                bool,
+            ) -> Result<Option<DeviceGrid<D>>, SourceError>
             + Send
             + Sync
             + 'static,
     {
-        let typed = Arc::new(handler);
-        let erased: ErasedDeviceKindHandler = Arc::new(move |shape, provider, contiguous| {
-            let provider = provider.downcast_ref::<I>().ok_or_else(|| {
-                SourceError::new(
-                    SourceErrorClass::TypeError,
-                    "device handler provider type does not match registry entry",
-                )
-            })?;
-            typed(shape, provider, contiguous)
-                .map(|mesh| mesh.map(|mesh| Box::new(mesh) as Box<dyn Any>))
-        });
+        let name = name.into();
+        let typed: TypedDeviceKindHandler<D> = Arc::new(handler);
+        let erased: ErasedDeviceKindHandler = Arc::new(typed);
         let mut entries = self
             .entries
             .write()
             .expect("device handler registry poisoned");
         let entry = entries
-            .entry(name.into())
+            .entry(name)
             .or_insert_with(|| DeviceKindHandlerEntry {
                 builtin: None,
                 custom: IndexMap::new(),
             });
-        let replaced = entry
-            .custom
-            .insert((TypeId::of::<I>(), TypeId::of::<D>()), erased);
+        let replaced = entry.custom.shift_remove(&TypeId::of::<D>());
+        entry.custom.insert(TypeId::of::<D>(), erased);
         drop(entries);
-        replaced.is_some()
+        let existed = replaced.is_some();
+        drop(replaced);
+        existed
     }
 
     pub fn remove(&self, name: &str) -> bool {
@@ -2146,22 +2155,24 @@ impl DeviceKindHandlerRegistry {
         drop(old);
     }
 
-    fn lookup<I: 'static, D: 'static>(
+    fn lookup<D>(
         &self,
         name: &str,
-    ) -> (Option<DeviceKindHandler>, Option<ErasedDeviceKindHandler>) {
+    ) -> (Option<DeviceKindHandler>, Option<TypedDeviceKindHandler<D>>)
+    where
+        D: Clone + DeviceKindInput + 'static,
+    {
         let entries = self
             .entries
             .read()
             .expect("device handler registry poisoned");
         entries.get(name).map_or((None, None), |entry| {
-            (
-                entry.builtin,
-                entry
-                    .custom
-                    .get(&(TypeId::of::<I>(), TypeId::of::<D>()))
-                    .cloned(),
-            )
+            let custom = entry
+                .custom
+                .get(&TypeId::of::<D>())
+                .and_then(|handler| handler.clone().downcast::<TypedDeviceKindHandler<D>>().ok())
+                .map(|handler| (*handler).clone());
+            (entry.builtin, custom)
         })
     }
 }
@@ -2184,10 +2195,38 @@ struct HandlerDispatch<D> {
     builtin: Option<DeviceKindHandler>,
 }
 
-fn default_device_kind_handler(kind: &str) -> Option<DeviceKindHandler> {
-    DEVICE_KIND_HANDLER_DICT
-        .iter()
-        .find_map(|(registered, handler)| (*registered == kind).then_some(*handler))
+fn registry_dispatch<I, D>(
+    registry: &DeviceKindHandlerRegistry,
+    kind: Option<&str>,
+    shape: &[BigInt],
+    provider: &I,
+    contiguous: bool,
+) -> Result<HandlerDispatch<D>, SourceError>
+where
+    I: CreateDeviceMeshInput<D>,
+    D: Clone + DeviceKindInput + 'static,
+{
+    let Some(kind) = kind else {
+        return Ok(HandlerDispatch {
+            custom: None,
+            builtin: None,
+        });
+    };
+    let (builtin, custom) = registry.lookup::<D>(kind);
+    if let Some(custom) = custom {
+        return Ok(HandlerDispatch {
+            custom: Some(custom(
+                shape,
+                provider as &dyn CreateDeviceMeshInput<D>,
+                contiguous,
+            )?),
+            builtin,
+        });
+    }
+    Ok(HandlerDispatch {
+        custom: None,
+        builtin,
+    })
 }
 
 /// Creates a performant device mesh from an explicit device provider.
@@ -2203,7 +2242,7 @@ pub fn create_device_mesh<S, I, D>(
 ) -> Result<DeviceGrid<D>, SourceError>
 where
     S: MeshShapeInput + ?Sized,
-    I: CreateDeviceMeshInput<D> + 'static,
+    I: CreateDeviceMeshInput<D>,
     D: Clone + DeviceKindInput + 'static,
 {
     let new_mesh_shape = match mesh_shape.canonical_axis_sizes()? {
@@ -2222,30 +2261,7 @@ where
         contiguous_submeshes,
         allow_split_physical_axes,
         move |kind, shape, provider, contiguous| {
-            let (builtin, custom) = registry.lookup::<I, D>(kind);
-            if let Some(custom) = custom {
-                let boxed = custom(shape, provider as &dyn Any, contiguous)?;
-                let mesh = boxed
-                    .map(|mesh| {
-                        mesh.downcast::<DeviceGrid<D>>()
-                            .map(|mesh| *mesh)
-                            .map_err(|_| {
-                                SourceError::new(
-                                    SourceErrorClass::TypeError,
-                                    "device handler returned an incompatible mesh type",
-                                )
-                            })
-                    })
-                    .transpose()?;
-                return Ok(HandlerDispatch {
-                    custom: Some(mesh),
-                    builtin,
-                });
-            }
-            Ok(HandlerDispatch {
-                custom: None,
-                builtin,
-            })
+            registry_dispatch(&registry, kind, shape, provider, contiguous)
         },
     )
 }
@@ -2259,8 +2275,8 @@ fn create_device_mesh_with_shape<I, D, F>(
 ) -> Result<DeviceGrid<D>, SourceError>
 where
     I: CreateDeviceMeshInput<D> + ?Sized,
-    D: Clone + DeviceKindInput,
-    F: FnOnce(&str, &[BigInt], &I, bool) -> Result<HandlerDispatch<D>, SourceError>,
+    D: Clone + DeviceKindInput + 'static,
+    F: FnOnce(Option<&str>, &[BigInt], &I, bool) -> Result<HandlerDispatch<D>, SourceError>,
 {
     let device_len = DeviceInput::device_len(devices)?;
     if bigint_product(new_mesh_shape) != BigInt::from(device_len) {
@@ -2280,7 +2296,7 @@ where
     })?;
     let device_kind = last_device.device_kind()?;
 
-    let kind = device_kind.as_deref().unwrap_or_default();
+    let kind = device_kind.as_deref();
     let dispatch = dispatch(kind, new_mesh_shape, devices, contiguous_submeshes)?;
     let custom_registered = dispatch.custom.is_some();
     if let Some(Some(mesh)) = dispatch.custom {
@@ -2289,9 +2305,7 @@ where
     let builtin = if custom_registered {
         None
     } else {
-        dispatch
-            .builtin
-            .or_else(|| default_device_kind_handler(kind))
+        dispatch.builtin
     };
     if let Some(handler) = builtin {
         let result = match handler {
@@ -2349,7 +2363,7 @@ struct HybridGranuleInput<'a, I: ?Sized, D> {
 impl<'a, I: ?Sized, D> DeviceInput<D> for HybridGranuleInput<'a, I, D>
 where
     I: CreateDeviceMeshInput<D>,
-    D: Clone + DeviceKindInput,
+    D: Clone + DeviceKindInput + 'static,
 {
     fn device_len(&self) -> Result<usize, SourceError> {
         Ok(self.devices.len())
@@ -2400,7 +2414,7 @@ where
 impl<'a, I: ?Sized, D> PhysicalDeviceInput<D> for HybridGranuleInput<'a, I, D>
 where
     I: CreateDeviceMeshInput<D>,
-    D: Clone + DeviceKindInput,
+    D: Clone + DeviceKindInput + 'static,
 {
     fn first_device_kind(&self) -> Result<String, SourceError> {
         self.devices
@@ -2457,7 +2471,7 @@ where
 impl<'a, I: ?Sized, D> CreateDeviceMeshInput<D> for HybridGranuleInput<'a, I, D>
 where
     I: CreateDeviceMeshInput<D>,
-    D: Clone + DeviceKindInput,
+    D: Clone + DeviceKindInput + 'static,
 {
     fn last_device(&self) -> Result<D, SourceError> {
         self.devices
@@ -2552,7 +2566,7 @@ where
     MS: MeshShapeInput + ?Sized,
     DS: MeshShapeInput + ?Sized,
     I: HybridDeviceMeshInput<D> + ?Sized,
-    D: Clone + DeviceKindInput,
+    D: Clone + DeviceKindInput + 'static,
 {
     let first_device = devices.first_device()?;
     let attr = if process_is_granule {
@@ -2600,9 +2614,11 @@ where
             granules.len()
         )));
     }
+    let registry = device_kind_handler_dict();
     let per_granule_meshes = granules
         .iter()
         .map(|granule| {
+            let registry = registry.clone();
             let granule_input = HybridGranuleInput {
                 source: devices,
                 devices: granule,
@@ -2621,11 +2637,8 @@ where
                 &granule_input,
                 false,
                 allow_split_physical_axes,
-                |kind, _, _, _| {
-                    Ok(HandlerDispatch {
-                        custom: None,
-                        builtin: default_device_kind_handler(kind),
-                    })
+                move |kind, shape, provider, contiguous| {
+                    registry_dispatch(&registry, kind, shape, provider, contiguous)
                 },
             )
         })

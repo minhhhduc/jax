@@ -359,16 +359,15 @@ fn mutable_handler_registry_aliases_replaces_reenters_and_falls_through() {
     let seen_contiguous = Arc::new(AtomicUsize::new(0));
     let calls_for_handler = Arc::clone(&calls);
     let contiguous_for_handler = Arc::clone(&seen_contiguous);
-    assert!(!registry.register::<Devices, Arc<Device>, _>(
-        "custom",
-        move |shape, provider, contiguous| {
+    assert!(
+        !registry.register::<Arc<Device>, _>("custom", move |shape, provider, contiguous| {
             calls_for_handler.fetch_add(1, Ordering::SeqCst);
             if contiguous {
                 contiguous_for_handler.fetch_add(1, Ordering::SeqCst);
             }
             provider.as_device_grid()?.reshape(shape).map(Some)
-        },
-    ));
+        },)
+    );
     assert_eq!(registry.keys().last().map(String::as_str), Some("custom"));
     let devices = Devices::new("cpu", Some("custom"), &[0, 1]);
     let mesh = jax::experimental::mesh_utils::create_device_mesh(&[2_usize], &devices, true, false)
@@ -378,7 +377,7 @@ fn mutable_handler_registry_aliases_replaces_reenters_and_falls_through() {
     assert_eq!(seen_contiguous.load(Ordering::SeqCst), 1);
 
     let reentrant = registry.clone();
-    assert!(registry.register::<Devices, Arc<Device>, _>(
+    assert!(registry.register::<Arc<Device>, _>(
         "custom",
         move |_shape, _provider, _contiguous| {
             reentrant.remove("custom");
@@ -393,24 +392,49 @@ fn mutable_handler_registry_aliases_replaces_reenters_and_falls_through() {
     assert!(!registry.snapshot().iter().any(|(name, _)| name == "custom"));
     assert!(!registry.keys().iter().any(|name| name == "custom"));
 
-    assert!(!registry.register::<Devices, Arc<Device>, _>(
-        "broken",
-        |_shape, _provider, _contiguous| {
+    let empty_calls = Arc::new(AtomicUsize::new(0));
+    let empty_calls_for_handler = Arc::clone(&empty_calls);
+    assert!(
+        !registry.register::<Arc<Device>, _>("", move |shape, provider, _contiguous| {
+            empty_calls_for_handler.fetch_add(1, Ordering::SeqCst);
+            provider.as_device_grid()?.reshape(shape).map(Some)
+        },)
+    );
+    let none_kind = Devices::new("cpu", None, &[4, 5]);
+    let mesh =
+        jax::experimental::mesh_utils::create_device_mesh(&[2_usize], &none_kind, false, false)
+            .unwrap();
+    assert_eq!(ids(&mesh), [4, 5]);
+    assert_eq!(empty_calls.load(Ordering::SeqCst), 0);
+    let empty_kind = Devices::new("cpu", Some(""), &[6, 7]);
+    let mesh =
+        jax::experimental::mesh_utils::create_device_mesh(&[2_usize], &empty_kind, false, false)
+            .unwrap();
+    assert_eq!(ids(&mesh), [6, 7]);
+    assert_eq!(empty_calls.load(Ordering::SeqCst), 1);
+    assert!(registry.remove(""));
+
+    assert!(
+        !registry.register::<Arc<Device>, _>("broken", |_shape, _provider, _contiguous| {
             Err(SourceError::new(
                 SourceErrorClass::ProviderError,
                 "custom handler failed",
             ))
-        },
-    ));
+        },)
+    );
     let devices = Devices::new("cpu", Some("broken"), &[6, 7]);
     let error =
         jax::experimental::mesh_utils::create_device_mesh(&[2_usize], &devices, false, false)
             .unwrap_err();
     assert_eq!(error.class, SourceErrorClass::ProviderError);
     assert_eq!(error.message, "custom handler failed");
-    assert!(registry.remove("broken"));
     registry.clear();
     assert!(registry.is_empty());
+    let cleared = Devices::new("cpu", Some("broken"), &[6, 7]);
+    let mesh =
+        jax::experimental::mesh_utils::create_device_mesh(&[2_usize], &cleared, false, false)
+            .unwrap();
+    assert_eq!(ids(&mesh), [6, 7]);
     registry.restore_defaults();
     assert_eq!(registry.snapshot().len(), 11);
 }
