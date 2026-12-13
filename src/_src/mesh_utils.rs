@@ -7,7 +7,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use ndarray::{Array1, Array2, ArrayView, Axis, IxDyn, ShapeBuilder, Slice};
 use num_bigint::BigInt;
@@ -128,6 +128,18 @@ pub trait MeshShapeInput {
         let len = self.shape_len()?;
         (0..len).map(|index| self.shape_at(index)).collect()
     }
+
+    /// Convert source shape items through the shared `int(s)` adapter.
+    fn canonical_axis_sizes(&self) -> Result<Option<Vec<BigInt>>, SourceError> {
+        _canonicalize_axis_sizes(self.shape_values()?)
+    }
+
+    /// Render the original shape for source conversion diagnostics.
+    fn source_repr(&self) -> String {
+        self.shape_values()
+            .map(|values| physical_tuple(&values))
+            .unwrap_or_else(|_| "<invalid shape>".to_owned())
+    }
 }
 
 impl MeshShapeInput for [usize] {
@@ -217,6 +229,14 @@ impl<T: MeshShapeInput + ?Sized> MeshShapeInput for &T {
 
     fn shape_values(&self) -> Result<Vec<BigInt>, SourceError> {
         (**self).shape_values()
+    }
+
+    fn canonical_axis_sizes(&self) -> Result<Option<Vec<BigInt>>, SourceError> {
+        (**self).canonical_axis_sizes()
+    }
+
+    fn source_repr(&self) -> String {
+        (**self).source_repr()
     }
 }
 
@@ -1249,6 +1269,34 @@ enum PhysicalPopulation {
     Object(BigInt),
 }
 
+const PY_LONG_DEFAULT_MAX_STR_DIGITS: u32 = 4300;
+const PY_LONG_STR_DIGITS_ERROR: &str = "Exceeds the limit (4300 digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit";
+
+fn py_long_decimal_limit() -> &'static BigInt {
+    static LIMIT: OnceLock<BigInt> = OnceLock::new();
+    LIMIT.get_or_init(|| BigInt::from(10_u8).pow(PY_LONG_DEFAULT_MAX_STR_DIGITS))
+}
+
+fn source_decimal_string(value: &BigInt) -> Result<String, SourceError> {
+    if value.magnitude() >= py_long_decimal_limit().magnitude() {
+        return Err(value_error(PY_LONG_STR_DIGITS_ERROR));
+    }
+    Ok(value.to_string())
+}
+
+fn source_physical_tuple(values: &[BigInt]) -> Result<String, SourceError> {
+    let body = values
+        .iter()
+        .map(source_decimal_string)
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    if values.len() == 1 {
+        Ok(format!("({body},)"))
+    } else {
+        Ok(format!("({body})"))
+    }
+}
+
 fn physical_tuple(values: &[BigInt]) -> String {
     let body = values
         .iter()
@@ -1935,12 +1983,21 @@ where
     I: CreateDeviceMeshInput<D> + ?Sized,
     D: Clone + DeviceKindInput,
 {
+    let new_mesh_shape = match mesh_shape.canonical_axis_sizes()? {
+        Some(values) => values,
+        None => {
+            return Err(value_error(format!(
+                "`mesh_shape` passed to `create_device_mesh` should be a sequence of ints. Got {}",
+                mesh_shape.source_repr()
+            )));
+        }
+    };
     let device_len = DeviceInput::device_len(devices)?;
-    let new_mesh_shape = mesh_shape.shape_values()?;
     if bigint_product(&new_mesh_shape) != BigInt::from(device_len) {
+        let diagnostic_device_len = DeviceInput::device_len(devices)?;
+        let mesh_shape_repr = source_physical_tuple(&new_mesh_shape)?;
         return Err(value_error(format!(
-            "Number of devices {device_len} must equal the product of mesh_shape {}",
-            physical_tuple(&new_mesh_shape)
+            "Number of devices {diagnostic_device_len} must equal the product of mesh_shape {mesh_shape_repr}"
         )));
     }
 
@@ -1951,11 +2008,7 @@ where
             error
         }
     })?;
-    let device_kind = match last_device.device_kind() {
-        Ok(kind) => kind,
-        Err(error) if error.class == SourceErrorClass::AttributeError => None,
-        Err(error) => return Err(error),
-    };
+    let device_kind = last_device.device_kind()?;
 
     if let Some(handler) = device_kind.as_deref().and_then(device_kind_handler) {
         let result = match handler {

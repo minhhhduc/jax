@@ -1,9 +1,11 @@
+use std::cell::RefCell;
+use std::rc::Rc;
 use std::sync::Arc;
 
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::mesh_utils::{
     CreateDeviceMeshInput, DeviceCoordsIter, DeviceGrid, DeviceInput, DeviceKindInput,
-    DeviceMetadataInput, PhysicalCoordsIter, PhysicalCoreIter, PhysicalDeviceInput,
+    DeviceMetadataInput, MeshShapeInput, PhysicalCoordsIter, PhysicalCoreIter, PhysicalDeviceInput,
     PhysicalPlacementIter,
 };
 use num_bigint::BigInt;
@@ -12,17 +14,22 @@ use num_bigint::BigInt;
 struct Device {
     id: usize,
     kind: Option<String>,
+    kind_error: Option<SourceErrorClass>,
     platform: String,
 }
 
 impl DeviceKindInput for Device {
     fn device_kind(&self) -> Result<Option<String>, SourceError> {
+        if let Some(class) = self.kind_error {
+            return Err(SourceError::new(class, "device_kind getter failed"));
+        }
         Ok(self.kind.clone())
     }
 }
 
 struct Devices {
     values: Vec<Arc<Device>>,
+    log: Rc<RefCell<Vec<&'static str>>>,
 }
 
 impl Devices {
@@ -34,10 +41,12 @@ impl Devices {
                     Arc::new(Device {
                         id,
                         kind: kind.map(str::to_owned),
+                        kind_error: None,
                         platform: platform.to_owned(),
                     })
                 })
                 .collect(),
+            log: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -62,6 +71,7 @@ impl Devices {
 
 impl DeviceInput<Arc<Device>> for Devices {
     fn device_len(&self) -> Result<usize, SourceError> {
+        self.log.borrow_mut().push("len");
         Ok(self.values.len())
     }
 
@@ -176,6 +186,26 @@ impl CreateDeviceMeshInput<Arc<Device>> for Devices {
     }
 }
 
+struct InvalidShape;
+
+impl MeshShapeInput for InvalidShape {
+    fn shape_len(&self) -> Result<usize, SourceError> {
+        Ok(0)
+    }
+
+    fn shape_at(&self, _index: usize) -> Result<BigInt, SourceError> {
+        unreachable!("invalid shape conversion should short-circuit")
+    }
+
+    fn canonical_axis_sizes(&self) -> Result<Option<Vec<BigInt>>, SourceError> {
+        Ok(None)
+    }
+
+    fn source_repr(&self) -> String {
+        "((4,), 4)".to_owned()
+    }
+}
+
 fn ids(mesh: &DeviceGrid<Arc<Device>>) -> Vec<usize> {
     mesh.to_vec()
         .unwrap()
@@ -191,6 +221,7 @@ fn public_dispatch_preserves_generic_order_and_bigint_product_gate() {
         jax::experimental::mesh_utils::create_device_mesh(&[2_usize], &devices, false, false)
             .unwrap();
     assert_eq!(ids(&mesh), [9, 3]);
+    devices.log.borrow_mut().clear();
 
     let error =
         jax::experimental::mesh_utils::create_device_mesh(&[3_usize], &devices, false, false)
@@ -200,6 +231,33 @@ fn public_dispatch_preserves_generic_order_and_bigint_product_gate() {
         error.message,
         "Number of devices 2 must equal the product of mesh_shape (3,)"
     );
+    assert_eq!(&*devices.log.borrow(), &["len", "len"]);
+}
+
+#[test]
+fn public_shape_conversion_precedes_explicit_device_length() {
+    let devices = Devices::new("cpu", None, &[0]);
+    let error =
+        jax::experimental::mesh_utils::create_device_mesh(&InvalidShape, &devices, false, false)
+            .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        error.message,
+        "`mesh_shape` passed to `create_device_mesh` should be a sequence of ints. Got ((4,), 4)"
+    );
+    assert!(devices.log.borrow().is_empty());
+}
+
+#[test]
+fn public_last_device_attribute_errors_propagate() {
+    let mut devices = Devices::new("cpu", None, &[0]);
+    Arc::get_mut(&mut devices.values[0]).unwrap().kind_error =
+        Some(SourceErrorClass::AttributeError);
+    let error =
+        jax::experimental::mesh_utils::create_device_mesh(&[1_usize], &devices, false, false)
+            .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::AttributeError);
+    assert_eq!(error.message, "device_kind getter failed");
 }
 
 #[test]
