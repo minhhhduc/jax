@@ -202,6 +202,29 @@ fn v7_metadata_is_read_from_the_current_first_handle_after_gather_and_set() {
 
 #[test]
 fn v7_metadata_getter_errors_propagate_and_empty_flat_zero_is_index_error() {
+    let attribute_error_grid = DeviceGrid::from_vec(
+        (0..16)
+            .map(|id| {
+                Rc::new(Handle {
+                    id,
+                    kind: Rc::new(RefCell::new(if id == 0 {
+                        KindState::Error(
+                            SourceErrorClass::AttributeError,
+                            "device_kind is absent".to_owned(),
+                        )
+                    } else {
+                        KindState::Missing
+                    })),
+                })
+            })
+            .collect(),
+        &[2, 2, 2, 2],
+    )
+    .unwrap();
+    let (_, attribute_assignment) =
+        _create_device_mesh_for_nd_torus(&attribute_error_grid, &[2, 8]).unwrap();
+    assert_eq!(attribute_assignment[(3, 1)], 1);
+
     let error_state = Rc::new(RefCell::new(KindState::Error(
         SourceErrorClass::RuntimeError,
         "device_kind getter failed".to_owned(),
