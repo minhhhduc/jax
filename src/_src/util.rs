@@ -28,8 +28,8 @@ pub use jax_macros::property;
 /// filter operation.
 ///
 /// Python stores an arbitrary object in val; Rust keeps that value typed and
-/// clones it only when a from_* accessor returns it. For shared handles such
-/// as Arc<T>, that preserves the source object's identity.
+/// borrows it from the immutable container. This preserves the source
+/// object's identity without invoking a user Clone implementation.
 #[dataclass(frozen, init = preserve, eq = preserve, hash = preserve, repr = preserve)]
 #[derive(Clone, Eq, Hash, PartialEq)]
 pub struct Either<T> {
@@ -68,25 +68,19 @@ impl<T> Either<T> {
         &self.val
     }
 
-    /// Return the left value, or a blank source assertion failure.
-    pub fn from_left(&self) -> Result<T, SourceError>
-    where
-        T: Clone,
-    {
+    /// Borrow the left value, or return a blank source assertion failure.
+    pub fn from_left(&self) -> Result<&T, SourceError> {
         if self.is_left() {
-            Ok(self.val.clone())
+            Ok(&self.val)
         } else {
             Err(SourceError::new(SourceErrorClass::AssertionError, ""))
         }
     }
 
-    /// Return the right value, or a blank source assertion failure.
-    pub fn from_right(&self) -> Result<T, SourceError>
-    where
-        T: Clone,
-    {
+    /// Borrow the right value, or return a blank source assertion failure.
+    pub fn from_right(&self) -> Result<&T, SourceError> {
         if self.is_right {
-            Ok(self.val.clone())
+            Ok(&self.val)
         } else {
             Err(SourceError::new(SourceErrorClass::AssertionError, ""))
         }

@@ -9,7 +9,7 @@ fn constructors_and_properties_preserve_the_frozen_value_shape() {
     assert!(left.is_left());
     assert!(!left.is_right());
     assert_eq!(left.val(), &7);
-    assert_eq!(left.from_left().unwrap(), 7);
+    assert_eq!(*left.from_left().unwrap(), 7);
     assert_eq!(left.repr(), "Left(7)");
     assert_eq!(format!("{left:?}"), "Left(7)");
 
@@ -45,8 +45,23 @@ fn accessors_clone_handles_without_cloning_the_underlying_value() {
     let value = Arc::new(vec![1_i32, 2, 3]);
     let either = Either::left(Arc::clone(&value));
     let extracted = either.from_left().unwrap();
-    assert!(Arc::ptr_eq(&extracted, &value));
+    assert!(Arc::ptr_eq(extracted, &value));
     assert!(Arc::ptr_eq(either.val(), &value));
+}
+
+struct CloneTrap;
+
+impl Clone for CloneTrap {
+    fn clone(&self) -> Self {
+        panic!("Either accessor must not clone its payload");
+    }
+}
+
+#[test]
+fn accessors_borrow_payloads_without_a_clone_bound() {
+    let either = Either::left(CloneTrap);
+    let borrowed = either.from_left().unwrap();
+    assert!(std::ptr::eq(borrowed, either.val()));
 }
 
 #[test]
@@ -77,9 +92,9 @@ fn function_and_bang_forms_share_the_constructor_core_and_evaluate_once() {
         value_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         23_i32
     });
-    assert_eq!(macro_left.from_left().unwrap(), 23);
+    assert_eq!(*macro_left.from_left().unwrap(), 23);
     assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
 
     let source_macro_right = jax::macros::_src::util::either_right!(29_i32);
-    assert_eq!(source_macro_right.from_right().unwrap(), 29);
+    assert_eq!(*source_macro_right.from_right().unwrap(), 29);
 }
