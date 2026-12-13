@@ -124,6 +124,16 @@ impl HashableFunctionCodeProvider for FunctionValue {
             _non_send_marker: Rc::new(()),
         }))
     }
+
+    fn duplicate_keyword_error(&self, name: &str) -> Self::CallError {
+        SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "{}() got multiple values for keyword argument '{name}'",
+                self.name
+            ),
+        )
+    }
 }
 
 fn function(

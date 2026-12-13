@@ -1482,6 +1482,9 @@ pub trait HashableFunctionCodeProvider: CallableMetadataProvider {
         args: &[Arc<Self::Value>],
         kwargs: Arc<RwLock<IndexMap<String, Arc<Self::Value>>>>,
     ) -> Result<Arc<Self::Value>, Self::CallError>;
+
+    /// Construct the source call error for duplicate keyword expansion.
+    fn duplicate_keyword_error(&self, name: &str) -> Self::CallError;
 }
 
 impl SourceStrProtocol for String {
@@ -1512,6 +1515,10 @@ where
         kwargs: Arc<RwLock<IndexMap<String, Arc<Self::Value>>>>,
     ) -> Result<Arc<Self::Value>, Self::CallError> {
         (**self).source_call(args, kwargs)
+    }
+
+    fn duplicate_keyword_error(&self, name: &str) -> Self::CallError {
+        (**self).duplicate_keyword_error(name)
     }
 }
 
@@ -1664,6 +1671,257 @@ pub fn hashable_function<F: ?Sized, C: ?Sized>(
     closure: Arc<C>,
 ) -> HashableFunction<F, C> {
     HashableFunction::new(f, closure)
+}
+
+struct HashablePartialState<F: ?Sized>
+where
+    F: HashableFunctionCodeProvider,
+{
+    f: Arc<F>,
+    args: Arc<RwLock<Vec<Arc<F::Value>>>>,
+    kwargs: Arc<RwLock<IndexMap<String, Arc<F::Value>>>>,
+}
+
+/// A source partial whose hash/equality include code, positional values, and
+/// insertion-preserving keyword values.  Keyword hashing uses source-sorted
+/// keys, while calls retain the source insertion order.
+pub struct HashablePartial<F: ?Sized>
+where
+    F: HashableFunctionCodeProvider,
+{
+    state: Arc<RwLock<HashablePartialState<F>>>,
+}
+
+impl<F> Clone for HashablePartial<F>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+{
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<F> HashablePartial<F>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+{
+    /// Construct a partial from identity-bearing arguments and keyword values.
+    pub fn new(
+        f: Arc<F>,
+        args: Vec<Arc<F::Value>>,
+        kwargs: IndexMap<String, Arc<F::Value>>,
+    ) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(HashablePartialState {
+                f,
+                args: Arc::new(RwLock::new(args)),
+                kwargs: Arc::new(RwLock::new(kwargs)),
+            })),
+        }
+    }
+
+    fn f_handle(&self) -> Arc<F> {
+        self.state
+            .read()
+            .expect("hashable partial state lock poisoned")
+            .f
+            .clone()
+    }
+
+    fn args_handle(&self) -> Arc<RwLock<Vec<Arc<F::Value>>>> {
+        self.state
+            .read()
+            .expect("hashable partial state lock poisoned")
+            .args
+            .clone()
+    }
+
+    fn kwargs_handle(&self) -> Arc<RwLock<IndexMap<String, Arc<F::Value>>>> {
+        self.state
+            .read()
+            .expect("hashable partial state lock poisoned")
+            .kwargs
+            .clone()
+    }
+
+    fn snapshot_args(&self) -> Vec<Arc<F::Value>> {
+        self.args_handle()
+            .read()
+            .expect("hashable partial args lock poisoned")
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn snapshot_kwargs(&self) -> Vec<(String, Arc<F::Value>)> {
+        self.kwargs_handle()
+            .read()
+            .expect("hashable partial kwargs lock poisoned")
+            .iter()
+            .map(|(key, value)| (key.clone(), Arc::clone(value)))
+            .collect()
+    }
+
+    fn sorted_kwargs(&self) -> Vec<(String, Arc<F::Value>)> {
+        let mut entries = self.snapshot_kwargs();
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        entries
+    }
+
+    /// Replace the callable through all clone aliases.
+    pub fn set_f(&self, f: Arc<F>) {
+        let old = {
+            let mut state = self
+                .state
+                .write()
+                .expect("hashable partial state lock poisoned");
+            std::mem::replace(&mut state.f, f)
+        };
+        drop(old);
+    }
+
+    /// Return the live positional storage handle.
+    pub fn args(&self) -> Arc<RwLock<Vec<Arc<F::Value>>>> {
+        self.args_handle()
+    }
+
+    /// Return the live insertion-ordered keyword storage handle.
+    pub fn kwargs(&self) -> Arc<RwLock<IndexMap<String, Arc<F::Value>>>> {
+        self.kwargs_handle()
+    }
+
+    /// Replace positional storage through all clone aliases.
+    pub fn set_args(&self, args: Vec<Arc<F::Value>>) {
+        let old = {
+            let mut state = self
+                .state
+                .write()
+                .expect("hashable partial state lock poisoned");
+            std::mem::replace(&mut state.args, Arc::new(RwLock::new(args)))
+        };
+        drop(old);
+    }
+
+    /// Replace keyword storage through all clone aliases.
+    pub fn set_kwargs(&self, kwargs: IndexMap<String, Arc<F::Value>>) {
+        let old = {
+            let mut state = self
+                .state
+                .write()
+                .expect("hashable partial state lock poisoned");
+            std::mem::replace(&mut state.kwargs, Arc::new(RwLock::new(kwargs)))
+        };
+        drop(old);
+    }
+
+    /// Forward a call after checking duplicate expanded keyword names.
+    pub fn call(
+        &self,
+        args: &[Arc<F::Value>],
+        kwargs: &IndexMap<String, Arc<F::Value>>,
+    ) -> Result<Arc<F::Value>, F::CallError> {
+        let f = self.f_handle();
+        let stored_args = self.snapshot_args();
+        let mut combined_args = stored_args;
+        combined_args.extend(args.iter().cloned());
+
+        let stored_kwargs = self.snapshot_kwargs();
+        let mut combined_kwargs = IndexMap::new();
+        for (key, value) in stored_kwargs {
+            combined_kwargs.insert(key, value);
+        }
+        for (key, value) in kwargs {
+            if combined_kwargs.contains_key(key) {
+                return Err(f.duplicate_keyword_error(key));
+            }
+            combined_kwargs.insert(key.clone(), Arc::clone(value));
+        }
+        f.source_call(&combined_args, Arc::new(RwLock::new(combined_kwargs)))
+    }
+}
+
+impl<F> HashProtocol for HashablePartial<F>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+    F::Value: HashEqProtocol,
+{
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        // Source sorts and snapshots kwargs before reading f.__code__.
+        let sorted_kwargs = self.sorted_kwargs();
+        let f = self.f_handle();
+        let code = f.source_code()?;
+        let code_hash = code.source_hash()?;
+
+        let args = self.snapshot_args();
+        let mut arg_hashes = Vec::with_capacity(args.len());
+        for value in args {
+            arg_hashes.push(value.source_hash()?);
+        }
+        let args_hash = cpython_tuple_hash64(arg_hashes);
+
+        let mut pair_hashes = Vec::with_capacity(sorted_kwargs.len());
+        for (key, value) in sorted_kwargs {
+            let key_hash = key.source_hash()?;
+            let value_hash = value.source_hash()?;
+            pair_hashes.push(cpython_tuple_hash64([key_hash, value_hash]));
+        }
+        let kwargs_hash = cpython_tuple_hash64(pair_hashes);
+        Ok(cpython_tuple_hash64([code_hash, args_hash, kwargs_hash]))
+    }
+}
+
+impl<F> EqProtocol for HashablePartial<F>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+    F::Value: EqProtocol,
+{
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        let left_code = self.f_handle().source_code()?;
+        let right_code = other.f_handle().source_code()?;
+        if !left_code.source_eq(&right_code)? {
+            return Ok(false);
+        }
+
+        let left_args = self.snapshot_args();
+        let right_args = other.snapshot_args();
+        if left_args.len() != right_args.len() {
+            return Ok(false);
+        }
+        for (left, right) in left_args.iter().zip(right_args.iter()) {
+            if !left.source_eq(right)? {
+                return Ok(false);
+            }
+        }
+
+        let left_kwargs = self.snapshot_kwargs();
+        let right_kwargs = other.snapshot_kwargs();
+        if left_kwargs.len() != right_kwargs.len() {
+            return Ok(false);
+        }
+        for ((left_key, left_value), (right_key, right_value)) in
+            left_kwargs.iter().zip(right_kwargs.iter())
+        {
+            if left_key != right_key || !left_value.source_eq(right_value)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+/// Function form of [`HashablePartial::new`].
+pub fn hashable_partial<F: HashableFunctionCodeProvider + ?Sized>(
+    f: Arc<F>,
+    args: Vec<Arc<F::Value>>,
+    kwargs: IndexMap<String, Arc<F::Value>>,
+) -> HashablePartial<F> {
+    HashablePartial::new(f, args, kwargs)
 }
 
 struct UnhashableState<T> {

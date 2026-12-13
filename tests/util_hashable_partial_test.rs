@@ -1,0 +1,221 @@
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, RwLock};
+
+use indexmap::IndexMap;
+use jax::_src::core::{CoreIrValue, SourceError, SourceErrorClass};
+use jax::_src::util::{
+    CallableMetadataProvider, EqProtocol, HashProtocol, HashableFunctionCodeProvider,
+    HashablePartial,
+};
+
+struct Code {
+    id: u64,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl HashProtocol for Code {
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        self.events.lock().unwrap().push("code_hash".to_owned());
+        Ok(self.id)
+    }
+}
+
+impl EqProtocol for Code {
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        self.events.lock().unwrap().push("code_eq".to_owned());
+        Ok(self.id == other.id)
+    }
+}
+
+struct Value {
+    id: u64,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl HashProtocol for Value {
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("value_hash_{}", self.id));
+        Ok(self.id)
+    }
+}
+
+impl EqProtocol for Value {
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        self.events
+            .lock()
+            .unwrap()
+            .push(format!("value_eq_{}", self.id));
+        Ok(self.id == other.id)
+    }
+}
+
+struct PartialFunction {
+    code: Arc<Code>,
+    name: String,
+    events: Arc<Mutex<Vec<String>>>,
+    calls: AtomicUsize,
+}
+
+impl CallableMetadataProvider for PartialFunction {
+    fn callable_attribute(&self, _name: &str) -> Result<Option<CoreIrValue>, SourceError> {
+        Ok(None)
+    }
+}
+
+impl HashableFunctionCodeProvider for PartialFunction {
+    type Code = Code;
+    type Value = Value;
+    type CallError = SourceError;
+
+    fn source_code(&self) -> Result<Arc<Self::Code>, SourceError> {
+        self.events.lock().unwrap().push("code_get".to_owned());
+        Ok(Arc::clone(&self.code))
+    }
+
+    fn source_name(&self) -> Result<String, SourceError> {
+        Ok(self.name.clone())
+    }
+
+    fn source_call(
+        &self,
+        args: &[Arc<Self::Value>],
+        kwargs: Arc<RwLock<IndexMap<String, Arc<Self::Value>>>>,
+    ) -> Result<Arc<Self::Value>, SourceError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.events.lock().unwrap().push(format!(
+            "call:{}:{}",
+            args.len(),
+            kwargs.read().unwrap().len()
+        ));
+        Ok(Arc::new(Value {
+            id: 99,
+            events: Arc::clone(&self.events),
+        }))
+    }
+
+    fn duplicate_keyword_error(&self, name: &str) -> SourceError {
+        SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "{}() got multiple values for keyword argument '{name}'",
+                self.name
+            ),
+        )
+    }
+}
+
+fn function(code: u64, events: &Arc<Mutex<Vec<String>>>) -> Arc<PartialFunction> {
+    Arc::new(PartialFunction {
+        code: Arc::new(Code {
+            id: code,
+            events: Arc::clone(events),
+        }),
+        name: "partial_fn".to_owned(),
+        events: Arc::clone(events),
+        calls: AtomicUsize::new(0),
+    })
+}
+
+fn value(id: u64, events: &Arc<Mutex<Vec<String>>>) -> Arc<Value> {
+    Arc::new(Value {
+        id,
+        events: Arc::clone(events),
+    })
+}
+
+#[test]
+fn hash_sorts_live_kwargs_before_code_and_hash_callbacks() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut kwargs = IndexMap::new();
+    kwargs.insert("b".to_owned(), value(2, &events));
+    kwargs.insert("a".to_owned(), value(1, &events));
+    let partial = HashablePartial::new(function(7, &events), vec![value(3, &events)], kwargs);
+
+    let _ = partial.source_hash().unwrap();
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "code_get",
+            "code_hash",
+            "value_hash_3",
+            "value_hash_1",
+            "value_hash_2",
+        ]
+    );
+}
+
+#[test]
+fn equality_short_circuits_on_code_before_partial_values() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let mut left_kwargs = IndexMap::new();
+    left_kwargs.insert("x".to_owned(), value(1, &events));
+    let mut right_kwargs = IndexMap::new();
+    right_kwargs.insert("x".to_owned(), value(1, &events));
+    let left = HashablePartial::new(function(1, &events), vec![value(4, &events)], left_kwargs);
+    let right = HashablePartial::new(function(2, &events), vec![value(4, &events)], right_kwargs);
+
+    assert!(!left.source_eq(&right).unwrap());
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec!["code_get", "code_get", "code_eq"]
+    );
+}
+
+#[test]
+fn call_rejects_duplicate_keywords_before_callee_and_preserves_order() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let provider = function(3, &events);
+    let mut stored_kwargs = IndexMap::new();
+    stored_kwargs.insert("x".to_owned(), value(1, &events));
+    let partial = HashablePartial::new(
+        Arc::clone(&provider),
+        vec![value(2, &events)],
+        stored_kwargs,
+    );
+    let mut duplicate = IndexMap::new();
+    duplicate.insert("x".to_owned(), value(3, &events));
+    let error = match partial.call(&[], &duplicate) {
+        Ok(_) => panic!("expected duplicate keyword failure"),
+        Err(error) => error,
+    };
+    assert_eq!(error.class, SourceErrorClass::TypeError);
+    assert_eq!(
+        error.message,
+        "partial_fn() got multiple values for keyword argument 'x'"
+    );
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 0);
+
+    let mut fresh = IndexMap::new();
+    fresh.insert("y".to_owned(), value(4, &events));
+    let result = partial.call(&[value(5, &events)], &fresh).unwrap();
+    assert_eq!(result.id, 99);
+    assert_eq!(provider.calls.load(Ordering::SeqCst), 1);
+    assert_eq!(*events.lock().unwrap().last().unwrap(), "call:2:2");
+}
+
+#[test]
+fn kwargs_are_live_through_clone_aliases_and_macros_evaluate_once() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let partial = HashablePartial::new(function(5, &events), Vec::new(), IndexMap::new());
+    let alias = partial.clone();
+    alias
+        .kwargs()
+        .write()
+        .unwrap()
+        .insert("live".to_owned(), value(8, &events));
+    assert_eq!(partial.kwargs().read().unwrap().len(), 1);
+
+    let calls = AtomicUsize::new(0);
+    let _macro_partial = jax::macros::_src::util::hashable_partial!(
+        {
+            calls.fetch_add(1, Ordering::SeqCst);
+            function(6, &events)
+        },
+        Vec::new(),
+        IndexMap::new(),
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
