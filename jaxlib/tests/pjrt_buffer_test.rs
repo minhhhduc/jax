@@ -8,7 +8,7 @@ use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use jaxlib::pjrt_buffer::*;
-use jaxlib::pjrt_client::create_pjrt_client;
+use jaxlib::pjrt_client::{PjrtClientError, create_pjrt_client};
 use jaxlib::pjrt_loader::{PjrtApiLoader, PjrtLoaderError};
 
 type Hmodule = *mut c_void;
@@ -158,6 +158,8 @@ fn buffer_probe_constants_match_pinned_header() {
     assert_eq!(PJRT_BUFFER_DELETE_ARGS_SIZE, 24);
     assert_eq!(PJRT_BUFFER_IS_DELETED_ARGS_SIZE, 25);
     assert_eq!(PJRT_BUFFER_READY_EVENT_ARGS_SIZE, 32);
+    assert_eq!(PJRT_BUFFER_IS_ON_CPU_ARGS_SIZE, 25);
+    assert_eq!(PJRT_BUFFER_DEVICE_ARGS_SIZE, 32);
     unsafe {
         type Size = unsafe extern "C" fn() -> usize;
         for (name, value) in [
@@ -188,6 +190,14 @@ fn buffer_probe_constants_match_pinned_header() {
             (
                 b"pjrt_buffer_fixture_buffer_ready_event_slot_offset\0".as_slice(),
                 PJRT_BUFFER_READY_EVENT_SLOT_OFFSET,
+            ),
+            (
+                b"pjrt_buffer_fixture_buffer_is_on_cpu_slot_offset\0".as_slice(),
+                PJRT_BUFFER_IS_ON_CPU_SLOT_OFFSET,
+            ),
+            (
+                b"pjrt_buffer_fixture_buffer_device_slot_offset\0".as_slice(),
+                PJRT_BUFFER_DEVICE_SLOT_OFFSET,
             ),
         ] {
             let probe: Size = fixture.function(name);
@@ -229,6 +239,18 @@ fn buffer_metadata_delete_and_leases_copy_borrowed_outputs() {
         buffer.on_device_size_in_bytes(),
         Err(PjrtBufferError::Deleted {
             operation: "buffer_on_device_size_in_bytes"
+        })
+    ));
+    assert!(matches!(
+        buffer.is_on_cpu(),
+        Err(PjrtBufferError::Deleted {
+            operation: "buffer_is_on_cpu"
+        })
+    ));
+    assert!(matches!(
+        buffer.device(),
+        Err(PjrtBufferError::Deleted {
+            operation: "buffer_device"
         })
     ));
     buffer.delete().unwrap();
@@ -339,6 +361,57 @@ fn buffer_ready_event_returns_owned_event_before_and_after_delete() {
 }
 
 #[test]
+fn buffer_device_reuses_client_owned_device_and_checks_cpu_status() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (_loader, client) = client_and_loader(&fixture);
+    let raw_buffer = unsafe { fixture.buffer() };
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, raw_buffer) }.unwrap();
+    let first = buffer.device().unwrap();
+    let second = buffer.device().unwrap();
+    assert!(first.ptr_eq(&second));
+    assert!(buffer.is_on_cpu().unwrap());
+    drop(client);
+    assert_eq!(first.id().unwrap(), 0);
+}
+
+#[test]
+fn buffer_device_and_cpu_errors_validate_outputs_and_cleanup() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (_loader, client) = client_and_loader(&fixture);
+    let raw_buffer = unsafe { fixture.buffer() };
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, raw_buffer) }.unwrap();
+    unsafe { fixture.set_mode(7) };
+    assert!(matches!(
+        buffer.is_on_cpu(),
+        Err(PjrtBufferError::Client(_))
+    ));
+    unsafe { fixture.set_mode(8) };
+    assert!(matches!(
+        buffer.is_on_cpu(),
+        Err(PjrtBufferError::InvalidOutput {
+            operation: "buffer_is_on_cpu",
+            ..
+        })
+    ));
+    unsafe { fixture.set_mode(9) };
+    assert!(matches!(
+        buffer.device(),
+        Err(PjrtBufferError::Client(PjrtClientError::InvalidOutput {
+            operation: "buffer_device",
+            ..
+        }))
+    ));
+    unsafe { fixture.set_mode(11) };
+    assert!(matches!(buffer.device(), Err(PjrtBufferError::Client(_))));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_error_destroy_calls\0") },
+        2
+    );
+}
+
+#[test]
 fn buffer_ready_event_slot_is_checked_without_raising_client_minimum() {
     let fixture = Fixture::new();
     unsafe { fixture.reset() };
@@ -382,6 +455,32 @@ fn ready_event_prevalidates_event_slots_before_native_allocation() {
         unsafe { fixture.count(b"pjrt_buffer_fixture_ready_event_calls\0") },
         0
     );
+}
+
+#[test]
+fn device_and_cpu_slots_are_checked_before_foreign_calls() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    unsafe { fixture.set_null_event_slots(16 | 32) };
+    let (_loader, client) = client_and_loader(&fixture);
+    let raw_buffer = unsafe { fixture.buffer() };
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, raw_buffer) }.unwrap();
+    assert!(matches!(
+        buffer.is_on_cpu(),
+        Err(PjrtBufferError::Api(
+            PjrtBufferApiError::NullFunctionPointer {
+                slot: PjrtBufferSlot::IsOnCpu,
+            }
+        ))
+    ));
+    assert!(matches!(
+        buffer.device(),
+        Err(PjrtBufferError::Api(
+            PjrtBufferApiError::NullFunctionPointer {
+                slot: PjrtBufferSlot::Device,
+            }
+        ))
+    ));
 }
 
 #[test]
