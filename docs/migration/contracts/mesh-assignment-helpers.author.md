@@ -42,8 +42,9 @@ physical reshape step. Shape conversion, negative dimensions, product checks,
 rank checks, and transpose permutation errors are delegated to the existing
 `DeviceGrid`/`MeshShapeInput` boundary. Broadcast failures at this typed
 boundary use NumPy 2.0's `nditer` diagnostic form, including source and
-requested shape tuples. A physical shape lookup follows the source list
-adapter (`IndexError: list index out of range`); an assignment-row lookup uses
+requested shape tuples. The physical shape comes from `physical_mesh.shape`,
+so its tuple lookup uses the source tuple diagnostic (`IndexError: tuple index
+out of range`); an assignment-row lookup uses
 NumPy's one-dimensional index form (`index N is not out of bounds for axis 0
 with size M`). Dynamic Python sequence coercion remains outside this typed
 adapter and is not claimed here.
