@@ -113,6 +113,12 @@ impl Fixture {
         unsafe { set(enabled as i32) };
     }
 
+    unsafe fn set_null_event_slots(&self, mask: i32) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set = unsafe { self.function(b"pjrt_buffer_fixture_set_null_event_slots\0") };
+        unsafe { set(mask) };
+    }
+
     unsafe fn buffer(&self) -> *mut PJRT_Buffer {
         type Get = unsafe extern "C" fn() -> *mut PJRT_Buffer;
         let get: Get = unsafe { self.function(b"pjrt_buffer_fixture_buffer\0") };
@@ -352,6 +358,30 @@ fn buffer_ready_event_slot_is_checked_without_raising_client_minimum() {
         }
         other => panic!("unexpected ready-event binding result: {other:?}"),
     }
+}
+
+#[test]
+fn ready_event_prevalidates_event_slots_before_native_allocation() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    unsafe { fixture.set_null_event_slots(1) };
+    let (_loader, client) = client_and_loader(&fixture);
+    let raw_buffer = unsafe { fixture.buffer() };
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, raw_buffer) }.unwrap();
+    assert!(matches!(
+        buffer.ready_event(),
+        Err(PjrtBufferError::Event(
+            jaxlib::pjrt_event::PjrtEventError::Api(
+                jaxlib::pjrt_event::PjrtEventApiError::NullFunctionPointer {
+                    slot: jaxlib::pjrt_event::PjrtEventSlot::Destroy,
+                }
+            )
+        ))
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_ready_event_calls\0") },
+        0
+    );
 }
 
 #[test]

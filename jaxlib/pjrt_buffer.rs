@@ -575,6 +575,7 @@ impl PjrtBuffer {
     /// Unlike metadata access, the PJRT contract permits this operation after
     /// deletion; the returned event then reports the native terminal status.
     pub fn ready_event(&self) -> Result<PjrtEvent, PjrtBufferError> {
+        let event_operations = PjrtEvent::bind_operations(&self.client)?;
         let operation = self
             .operations
             .ready_event
@@ -596,9 +597,12 @@ impl PjrtBuffer {
             operation: "buffer_ready_event",
             detail: "null event output",
         })?;
-        // SAFETY: PJRT returned this event for the same client/API lease, and
-        // the constructor transfers it to the owned event handle on success.
-        unsafe { PjrtEvent::from_raw(&self.client, event.as_ptr()) }.map_err(Into::into)
+        // SAFETY: Event slots were validated before the native call, and the
+        // returned pointer is transferred into the event handle on success.
+        unsafe {
+            PjrtEvent::from_raw_with_operations(&self.client, event.as_ptr(), event_operations)
+        }
+        .map_err(Into::into)
     }
 
     fn ensure_live(&self, operation: &'static str) -> Result<(), PjrtBufferError> {

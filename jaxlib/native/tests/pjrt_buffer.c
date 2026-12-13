@@ -42,6 +42,7 @@ static int client_destroy_calls;
 static int error_destroy_calls;
 static int forbidden_after_delete_calls;
 static int ready_event_destroy_calls;
+static int ready_event_calls;
 
 static void error_destroy(PJRT_Error* raw) {
   (void)raw;
@@ -312,6 +313,7 @@ static PJRT_Error* event_await(PJRT_Event_Await_Args* args) {
 static PJRT_Error* buffer_ready_event(PJRT_Buffer_ReadyEvent_Args* args) {
   if (args == NULL || args->struct_size < PJRT_Buffer_ReadyEvent_Args_STRUCT_SIZE)
     return make_error("short buffer ready event args");
+  ++ready_event_calls;
   args->event = (PJRT_Event*)&event_state;
   return NULL;
 }
@@ -368,6 +370,7 @@ EXPORT void pjrt_buffer_fixture_reset(void) {
   error_destroy_calls = 0;
   forbidden_after_delete_calls = 0;
   ready_event_destroy_calls = 0;
+  ready_event_calls = 0;
   event_state.ready = 0;
   buffer_state.type = PJRT_Buffer_Type_F32;
   buffer_state.dims[0] = 2;
@@ -383,6 +386,12 @@ EXPORT void pjrt_buffer_fixture_set_table_size(size_t value) { table_size = valu
 EXPORT void pjrt_buffer_fixture_set_null_destroy(int enabled) {
   api.PJRT_Buffer_Destroy = enabled ? NULL : buffer_destroy;
 }
+EXPORT void pjrt_buffer_fixture_set_null_event_slots(int mask) {
+  api.PJRT_Event_Destroy = (mask & 1) ? NULL : event_destroy;
+  api.PJRT_Event_IsReady = (mask & 2) ? NULL : event_is_ready;
+  api.PJRT_Event_Error = (mask & 4) ? NULL : event_error;
+  api.PJRT_Event_Await = (mask & 8) ? NULL : event_await;
+}
 EXPORT PJRT_Buffer* pjrt_buffer_fixture_buffer(void) {
   return (PJRT_Buffer*)&buffer_state;
 }
@@ -396,6 +405,7 @@ EXPORT int pjrt_buffer_fixture_forbidden_after_delete_calls(void) {
 EXPORT int pjrt_buffer_fixture_ready_event_destroy_calls(void) {
   return ready_event_destroy_calls;
 }
+EXPORT int pjrt_buffer_fixture_ready_event_calls(void) { return ready_event_calls; }
 EXPORT size_t pjrt_buffer_fixture_api_sizeof(void) { return sizeof(PJRT_Api); }
 EXPORT size_t pjrt_buffer_fixture_buffer_destroy_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_Buffer_Destroy);
