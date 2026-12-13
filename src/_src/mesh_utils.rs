@@ -1613,6 +1613,7 @@ impl<'a> FeasibleLogicalAxisAssignments<'a> {
         let mut available_values = Vec::with_capacity(output_len);
         let mut divide_by_zero = false;
         let mut overflow = false;
+        let mut nonfinite_float_result = false;
         for index in 0..output_len {
             let physical_index = if self.physical_mesh_shape.len() == 1 {
                 0
@@ -1625,7 +1626,12 @@ impl<'a> FeasibleLogicalAxisAssignments<'a> {
                 let physical_value = self.physical_mesh_shape[physical_index] as f64;
                 let product_value = product as f64;
                 let quotient = physical_value / product_value;
-                available_values.push(floor_float_to_bigint(quotient)?);
+                if quotient.is_finite() {
+                    available_values.push(floor_float_to_bigint(quotient)?);
+                } else {
+                    nonfinite_float_result = true;
+                    available_values.push(BigInt::from(1_u8));
+                }
             } else {
                 let physical_value = i64::try_from(self.physical_mesh_shape[physical_index])
                     .expect("signed dtype discovery checked above");
@@ -1635,6 +1641,9 @@ impl<'a> FeasibleLogicalAxisAssignments<'a> {
         }
 
         emit_floor_divide_warnings(divide_by_zero, overflow)?;
+        if nonfinite_float_result {
+            return Err(assertion_error(""));
+        }
 
         for (index, available) in available_values.into_iter().enumerate() {
             for factor in _get_prime_factors(available)? {
