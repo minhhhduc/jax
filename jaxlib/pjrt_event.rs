@@ -316,15 +316,14 @@ impl PjrtEvent {
     }
 
     /// Block in the native implementation until this event is ready.
-    pub fn await_ready(&self) -> Result<Option<Box<NativePjrtError>>, PjrtEventError> {
+    pub fn await_ready(&self) -> Result<(), PjrtEventError> {
         let mut args = PJRT_Event_Await_Args {
             struct_size: PJRT_EVENT_AWAIT_ARGS_SIZE,
             extension_start: ptr::null_mut(),
             event: self.as_ptr(),
         };
-        let raw = unsafe { (self.operations.await_ready)(&mut args) };
         self.client
-            .convert_operation_status(raw)
+            .call_operation(self.operations.await_ready, &mut args, "event_await")
             .map_err(PjrtEventError::from)
     }
 

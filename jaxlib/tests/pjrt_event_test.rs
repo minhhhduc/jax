@@ -181,7 +181,7 @@ fn pending_error_is_not_called_and_await_blocks_to_ready() {
         unsafe { fixture.count(b"pjrt_event_fixture_error_calls\0") },
         0
     );
-    assert!(event.await_ready().unwrap().is_none());
+    event.await_ready().unwrap();
     assert!(event.is_ready().unwrap());
     assert!(event.error().unwrap().is_none());
     assert_eq!(
@@ -217,7 +217,14 @@ fn event_status_and_wait_errors_are_converted_and_cleaned() {
     let raw_event = unsafe { fixture.event() };
     let event = unsafe { PjrtEvent::from_raw(&client, raw_event) }.unwrap();
     unsafe { fixture.set_mode(4) };
-    assert!(matches!(event.await_ready(), Ok(Some(_))));
+    assert!(matches!(
+        event.await_ready(),
+        Err(PjrtEventError::Client(_))
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_event_fixture_error_calls\0") },
+        0
+    );
     unsafe { fixture.set_mode(3) };
     assert!(matches!(event.error(), Ok(Some(_))));
     assert_eq!(
