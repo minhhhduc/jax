@@ -107,6 +107,39 @@ macro_rules! create_device_mesh {
 }
 
 #[macro_export]
+macro_rules! create_hybrid_device_mesh {
+    ($mesh_shape:expr, $dcn_mesh_shape:expr, $devices:expr $(,)?) => {{
+        let mesh_shape = $mesh_shape;
+        let dcn_mesh_shape = $dcn_mesh_shape;
+        let devices = $devices;
+        $crate::_src::mesh_utils::create_hybrid_device_mesh(
+            &mesh_shape,
+            &dcn_mesh_shape,
+            &devices,
+            false,
+            true,
+            false,
+        )
+    }};
+    ($mesh_shape:expr, $dcn_mesh_shape:expr, $devices:expr, $process_is_granule:expr, $should_sort_granules_by_key:expr, $allow_split_physical_axes:expr $(,)?) => {{
+        let mesh_shape = $mesh_shape;
+        let dcn_mesh_shape = $dcn_mesh_shape;
+        let devices = $devices;
+        let process_is_granule = $process_is_granule;
+        let should_sort_granules_by_key = $should_sort_granules_by_key;
+        let allow_split_physical_axes = $allow_split_physical_axes;
+        $crate::_src::mesh_utils::create_hybrid_device_mesh(
+            &mesh_shape,
+            &dcn_mesh_shape,
+            &devices,
+            process_is_granule,
+            should_sort_granules_by_key,
+            allow_split_physical_axes,
+        )
+    }};
+}
+
+#[macro_export]
 macro_rules! _prefer_first_logical_axis_assignment {
     ($x:expr, $y:expr, $physical_mesh_shape:expr, $assignment:expr $(,)?) => {{
         let x = $x;
@@ -143,4 +176,5 @@ pub use crate::{
     _generate_logical_mesh, _get_physical_tpu_mesh, _prefer_first_logical_axis_assignment,
     _tpu_v2_v3_create_device_mesh, _transpose_trick, _v4i_v8i_create_device_mesh,
     _v5e_create_device_mesh, _v5p_create_device_mesh, create_device_mesh,
+    create_hybrid_device_mesh,
 };

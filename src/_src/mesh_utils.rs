@@ -10,6 +10,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::OnceLock;
 
+use indexmap::IndexMap;
 use ndarray::{Array1, Array2, ArrayView, Axis, IxDyn, ShapeBuilder, Slice};
 use num_bigint::BigInt;
 use unicode_general_category::{GeneralCategory, get_general_category};
@@ -197,6 +198,10 @@ impl MeshShapeInput for Vec<usize> {
     fn shape_repr(&self, values: &[BigInt]) -> String {
         shape_list(values)
     }
+
+    fn source_repr(&self) -> Result<String, SourceError> {
+        source_list(&self.shape_values()?)
+    }
 }
 
 impl MeshShapeInput for Vec<BigInt> {
@@ -210,6 +215,10 @@ impl MeshShapeInput for Vec<BigInt> {
 
     fn shape_repr(&self, values: &[BigInt]) -> String {
         shape_list(values)
+    }
+
+    fn source_repr(&self) -> Result<String, SourceError> {
+        source_list(&self.shape_values()?)
     }
 }
 
@@ -680,6 +689,19 @@ pub trait CreateDeviceMeshInput<D: Clone>: DeviceMetadataInput<D> + PhysicalDevi
     fn last_device(&self) -> Result<D, SourceError>;
     fn device_platform(&self, device: &D) -> Result<String, SourceError>;
     fn device_id(&self, device: &D) -> Result<BigInt, SourceError>;
+}
+
+/// Additional metadata needed by the explicit-provider hybrid mesh path.
+///
+/// `Ok(None)` models a missing granule attribute.  Other provider failures,
+/// including `AttributeError` when the source performs the actual `getattr`,
+/// remain visible to the caller.
+pub trait HybridDeviceMeshInput<D: Clone>: CreateDeviceMeshInput<D> {
+    fn hybrid_granule_key(
+        &self,
+        device: &D,
+        process_is_granule: bool,
+    ) -> Result<Option<BigInt>, SourceError>;
 }
 
 fn value_error(message: impl Into<String>) -> SourceError {
@@ -1294,6 +1316,15 @@ fn source_physical_tuple(values: &[BigInt]) -> Result<String, SourceError> {
     } else {
         Ok(format!("({body})"))
     }
+}
+
+fn source_list(values: &[BigInt]) -> Result<String, SourceError> {
+    let body = values
+        .iter()
+        .map(source_decimal_string)
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    Ok(format!("[{body}]"))
 }
 
 fn physical_tuple(values: &[BigInt]) -> String {
@@ -2061,6 +2092,296 @@ where
     }
 
     DeviceInput::as_device_grid(devices)?.reshape(&new_mesh_shape)
+}
+
+struct HybridGranuleInput<'a, I: ?Sized, D> {
+    source: &'a I,
+    devices: &'a [D],
+}
+
+impl<'a, I: ?Sized, D> DeviceInput<D> for HybridGranuleInput<'a, I, D>
+where
+    I: CreateDeviceMeshInput<D>,
+    D: Clone + DeviceKindInput,
+{
+    fn device_len(&self) -> Result<usize, SourceError> {
+        Ok(self.devices.len())
+    }
+
+    fn as_device_grid(&self) -> Result<DeviceGrid<D>, SourceError> {
+        DeviceGrid::from_vec(self.devices.to_vec(), &[self.devices.len()])
+    }
+}
+
+impl<'a, I: ?Sized, D> DeviceMetadataInput<D> for HybridGranuleInput<'a, I, D>
+where
+    I: CreateDeviceMeshInput<D>,
+    D: Clone + DeviceKindInput,
+{
+    fn coordinates(&self) -> Result<DeviceCoordsIter<'_>, SourceError> {
+        Ok(Box::new(self.devices.iter().map(|device| {
+            self.source
+                .physical_coordinates_for_device(device)
+                .map(Some)
+        })))
+    }
+
+    fn capture_devices(&self) -> Result<Vec<D>, SourceError> {
+        Ok(self.devices.to_vec())
+    }
+
+    fn coordinates_for_devices<'b>(
+        &'b self,
+        devices: &'b [D],
+    ) -> Result<DeviceCoordsIter<'b>, SourceError> {
+        Ok(Box::new(devices.iter().map(|device| {
+            self.source
+                .physical_coordinates_for_device(device)
+                .map(Some)
+        })))
+    }
+
+    fn device_len(&self) -> Result<usize, SourceError> {
+        Ok(self.devices.len())
+    }
+
+    fn as_device_grid_in_order(&self, devices: &[D]) -> Result<DeviceGrid<D>, SourceError> {
+        DeviceGrid::from_vec(devices.to_vec(), &[devices.len()])
+    }
+}
+
+impl<'a, I: ?Sized, D> PhysicalDeviceInput<D> for HybridGranuleInput<'a, I, D>
+where
+    I: CreateDeviceMeshInput<D>,
+    D: Clone + DeviceKindInput,
+{
+    fn first_device_kind(&self) -> Result<String, SourceError> {
+        self.devices
+            .first()
+            .ok_or_else(|| index_error("list index out of range"))?
+            .device_kind()
+            .map(|kind| kind.unwrap_or_default())
+    }
+
+    fn physical_coordinates(&self) -> Result<PhysicalCoordsIter<'_>, SourceError> {
+        Ok(Box::new(self.devices.iter().map(|device| {
+            self.source.physical_coordinates_for_device(device)
+        })))
+    }
+
+    fn physical_core_on_chip(&self) -> Result<PhysicalCoreIter<'_>, SourceError> {
+        Ok(Box::new(self.devices.iter().map(|device| {
+            self.source.physical_core_on_chip_for_device(device)
+        })))
+    }
+
+    fn physical_placements(&self) -> Result<PhysicalPlacementIter<'_, D>, SourceError> {
+        Ok(Box::new(self.devices.iter().cloned().map(Ok)))
+    }
+
+    fn physical_coordinates_for_device(&self, device: &D) -> Result<Vec<BigInt>, SourceError> {
+        self.source.physical_coordinates_for_device(device)
+    }
+
+    fn physical_core_on_chip_for_device(&self, device: &D) -> Result<BigInt, SourceError> {
+        self.source.physical_core_on_chip_for_device(device)
+    }
+
+    fn physical_core_for_device(&self, device: &D) -> Result<BigInt, SourceError> {
+        self.source.physical_core_for_device(device)
+    }
+
+    fn physical_device_repr(&self, device: &D) -> Result<String, SourceError> {
+        self.source.physical_device_repr(device)
+    }
+
+    fn physical_device_representations(&self) -> Result<Vec<String>, SourceError> {
+        self.devices
+            .iter()
+            .map(|device| self.source.physical_device_repr(device))
+            .collect()
+    }
+
+    fn physical_compare_none(&self, device: &D) -> Result<bool, SourceError> {
+        self.source.physical_compare_none(device)
+    }
+}
+
+impl<'a, I: ?Sized, D> CreateDeviceMeshInput<D> for HybridGranuleInput<'a, I, D>
+where
+    I: CreateDeviceMeshInput<D>,
+    D: Clone + DeviceKindInput,
+{
+    fn last_device(&self) -> Result<D, SourceError> {
+        self.devices
+            .last()
+            .cloned()
+            .ok_or_else(|| index_error("list index out of range"))
+    }
+
+    fn device_platform(&self, device: &D) -> Result<String, SourceError> {
+        self.source.device_platform(device)
+    }
+
+    fn device_id(&self, device: &D) -> Result<BigInt, SourceError> {
+        self.source.device_id(device)
+    }
+}
+
+fn population_matches_len(population: &PhysicalPopulation, length: usize) -> bool {
+    match population {
+        PhysicalPopulation::Signed(value) => i128::from(*value) == length as i128,
+        PhysicalPopulation::Unsigned(value) => u128::from(*value) == length as u128,
+        PhysicalPopulation::Float(value) => *value == length as f64,
+        PhysicalPopulation::Object(value) => value == &BigInt::from(length),
+    }
+}
+
+fn linear_coordinates(mut index: usize, shape: &[usize]) -> Vec<usize> {
+    let mut coordinates = vec![0; shape.len()];
+    for axis in (0..shape.len()).rev() {
+        let dimension = shape[axis];
+        if dimension != 0 {
+            coordinates[axis] = index % dimension;
+            index /= dimension;
+        }
+    }
+    coordinates
+}
+
+/// Construct a hybrid mesh from an explicit provider-backed device sequence.
+///
+/// The default backend acquisition path remains outside this bounded seam.
+/// Granules are grouped in source order, optionally sorted by their source
+/// key, and each group is passed through the same `create_device_mesh` core as
+/// the ordinary public path.
+pub fn create_hybrid_device_mesh<MS, DS, I, D>(
+    mesh_shape: &MS,
+    dcn_mesh_shape: &DS,
+    devices: &I,
+    process_is_granule: bool,
+    should_sort_granules_by_key: bool,
+    allow_split_physical_axes: bool,
+) -> Result<DeviceGrid<D>, SourceError>
+where
+    MS: MeshShapeInput + ?Sized,
+    DS: MeshShapeInput + ?Sized,
+    I: HybridDeviceMeshInput<D> + ?Sized,
+    D: Clone + DeviceKindInput,
+{
+    let captured_devices = devices.capture_devices()?;
+    let first_device = captured_devices
+        .first()
+        .ok_or_else(|| index_error("list index out of range"))?;
+    let attr = if process_is_granule {
+        "process_index"
+    } else {
+        "slice_index"
+    };
+    match devices.hybrid_granule_key(first_device, process_is_granule) {
+        Ok(Some(_)) => {}
+        Ok(None)
+        | Err(SourceError {
+            class: SourceErrorClass::AttributeError,
+            ..
+        }) => {
+            let device_repr = devices.physical_device_repr(first_device)?;
+            return Err(value_error(format!(
+                "Device {device_repr} does not have attribute {attr}. See `process_is_granule` option."
+            )));
+        }
+        Err(error) => return Err(error),
+    }
+
+    let mut granule_dict = IndexMap::<BigInt, Vec<D>>::new();
+    for device in &captured_devices {
+        let key = devices
+            .hybrid_granule_key(device, process_is_granule)?
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::AttributeError,
+                    format!("device has no attribute {attr}"),
+                )
+            })?;
+        granule_dict.entry(key).or_default().push(device.clone());
+    }
+    let granules = if should_sort_granules_by_key {
+        let mut keys = granule_dict.keys().cloned().collect::<Vec<_>>();
+        keys.sort();
+        keys.into_iter()
+            .map(|key| granule_dict.get(&key).cloned().unwrap_or_default())
+            .collect::<Vec<_>>()
+    } else {
+        granule_dict.into_values().collect::<Vec<_>>()
+    };
+
+    let dcn_shape = match dcn_mesh_shape.canonical_axis_sizes()? {
+        Some(values) => values,
+        None => {
+            let repr = dcn_mesh_shape.source_repr()?;
+            return Err(value_error(format!(
+                "dcn_mesh_shape must be a sequence of ints. Got {repr}"
+            )));
+        }
+    };
+    let dcn_population = numpy_population_product(&dcn_shape, &BigInt::from(1_u8))?;
+    if !population_matches_len(&dcn_population, granules.len()) {
+        let repr = dcn_mesh_shape.source_repr()?;
+        return Err(value_error(format!(
+            "Number of slices {} must equal the product of dcn_mesh_shape {repr}",
+            granules.len()
+        )));
+    }
+    let dcn_shape_usizes = shape_usizes(&dcn_shape, granules.len())?;
+
+    let per_granule_meshes = granules
+        .iter()
+        .map(|granule| {
+            let granule_input = HybridGranuleInput {
+                source: devices,
+                devices: granule,
+            };
+            create_device_mesh(mesh_shape, &granule_input, false, allow_split_physical_axes)
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let inner_shape = per_granule_meshes
+        .first()
+        .map(|mesh| mesh.shape().to_vec())
+        .ok_or_else(|| index_error("list index out of range"))?;
+    if inner_shape.len() != dcn_shape_usizes.len() {
+        return Err(value_error(
+            "mesh_shape and dcn_mesh_shape must have the same rank",
+        ));
+    }
+    let output_shape = inner_shape
+        .iter()
+        .zip(&dcn_shape_usizes)
+        .map(|(inner, outer)| {
+            inner
+                .checked_mul(*outer)
+                .ok_or_else(|| value_error("hybrid mesh shape size overflow"))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    let output_len = output_shape
+        .iter()
+        .try_fold(1usize, |size, dimension| size.checked_mul(*dimension))
+        .ok_or_else(|| value_error("hybrid mesh shape size overflow"))?;
+    let mut values = Vec::with_capacity(output_len);
+    for index in 0..output_len {
+        let output_coordinates = linear_coordinates(index, &output_shape);
+        let mut outer_coordinates = Vec::with_capacity(output_shape.len());
+        let mut inner_coordinates = Vec::with_capacity(output_shape.len());
+        for (axis, coordinate) in output_coordinates.iter().enumerate() {
+            outer_coordinates.push(*coordinate / inner_shape[axis]);
+            inner_coordinates.push(*coordinate % inner_shape[axis]);
+        }
+        let mut granule_index = 0usize;
+        for (axis, coordinate) in outer_coordinates.iter().enumerate() {
+            granule_index = granule_index * dcn_shape_usizes[axis] + coordinate;
+        }
+        values.push(per_granule_meshes[granule_index].get(&inner_coordinates)?);
+    }
+    DeviceGrid::from_vec(values, &output_shape)
 }
 
 pub fn _get_prime_factors(mut x: BigInt) -> Result<Vec<BigInt>, SourceError> {
