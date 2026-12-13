@@ -369,42 +369,23 @@ impl PartialEq for SourceMapValue {
             | (Self::Json(JsonValue::Bool(right)), Self::Integer(left)) => {
                 BigInt::from(*right as u8) == *left
             }
+            (Self::String(left), Self::Json(JsonValue::String(right)))
+            | (Self::Json(JsonValue::String(right)), Self::String(left)) => left == right,
+            (Self::Strings(left), Self::NullableStrings(right))
+            | (Self::NullableStrings(right), Self::Strings(left)) => {
+                string_nullable_sequence_equal(left, right)
+            }
             (Self::Strings(left), Self::Json(JsonValue::Array(right)))
             | (Self::Json(JsonValue::Array(right)), Self::Strings(left)) => {
-                if !left.is_list() || !right.is_list() {
-                    return false;
-                }
-                let Some(values) = right
-                    .snapshot()
-                    .into_iter()
-                    .map(|value| match value {
-                        JsonValue::String(value) => Some(value.to_string_lossy()),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    return false;
-                };
-                left.snapshot() == values
+                string_sequence_json_equal(left, right)
             }
             (Self::NullableStrings(left), Self::Json(JsonValue::Array(right)))
             | (Self::Json(JsonValue::Array(right)), Self::NullableStrings(left)) => {
-                if !left.is_list() || !right.is_list() {
-                    return false;
-                }
-                let Some(values) = right
-                    .snapshot()
-                    .into_iter()
-                    .map(|value| match value {
-                        JsonValue::Null => Some(None),
-                        JsonValue::String(value) => Some(Some(value.to_string_lossy())),
-                        _ => None,
-                    })
-                    .collect::<Option<Vec<_>>>()
-                else {
-                    return false;
-                };
-                left.snapshot() == values
+                nullable_string_sequence_json_equal(left, right)
+            }
+            (Self::Mappings(left), Self::Json(JsonValue::Array(right)))
+            | (Self::Json(JsonValue::Array(right)), Self::Mappings(left)) => {
+                mappings_json_equal(left, right)
             }
             _ => false,
         }
@@ -412,6 +393,99 @@ impl PartialEq for SourceMapValue {
 }
 
 impl Eq for SourceMapValue {}
+
+fn string_sequence_json_equal(
+    left: &SourceSequence<String>,
+    right: &SourceSequence<JsonValue>,
+) -> bool {
+    if left.is_list() != right.is_list() {
+        return false;
+    }
+    let left = left.snapshot();
+    let right = right.snapshot();
+    left.len() == right.len()
+        && left
+            .into_iter()
+            .zip(right)
+            .all(|(left, right)| match right {
+                JsonValue::String(right) => JsonString::from_str(&left) == right,
+                _ => false,
+            })
+}
+
+fn nullable_string_sequence_json_equal(
+    left: &SourceSequence<Option<String>>,
+    right: &SourceSequence<JsonValue>,
+) -> bool {
+    if left.is_list() != right.is_list() {
+        return false;
+    }
+    let left = left.snapshot();
+    let right = right.snapshot();
+    left.len() == right.len()
+        && left
+            .into_iter()
+            .zip(right)
+            .all(|(left, right)| match (left, right) {
+                (None, JsonValue::Null) => true,
+                (Some(left), JsonValue::String(right)) => JsonString::from_str(&left) == right,
+                _ => false,
+            })
+}
+
+fn string_nullable_sequence_equal(
+    left: &SourceSequence<String>,
+    right: &SourceSequence<Option<String>>,
+) -> bool {
+    if left.is_list() != right.is_list() {
+        return false;
+    }
+    let left = left.snapshot();
+    let right = right.snapshot();
+    left.len() == right.len()
+        && left
+            .into_iter()
+            .zip(right)
+            .all(|(left, right)| right.is_some_and(|right| left == right))
+}
+
+fn mappings_json_equal(left: &Mappings, right: &SourceSequence<JsonValue>) -> bool {
+    if left.is_list() != right.is_list() {
+        return false;
+    }
+    let left = left.snapshot();
+    let right = right.snapshot();
+    left.len() == right.len()
+        && left
+            .into_iter()
+            .zip(right)
+            .all(|(left, right)| mapping_line_json_equal(&left, &right))
+}
+
+fn mapping_line_json_equal(left: &SourceSequence<Segment>, right: &JsonValue) -> bool {
+    let JsonValue::Array(right) = right else {
+        return false;
+    };
+    if left.is_list() != right.is_list() {
+        return false;
+    }
+    let left = left.snapshot();
+    let right = right.snapshot();
+    left.len() == right.len()
+        && left
+            .into_iter()
+            .zip(right)
+            .all(|(left, right)| match right {
+                JsonValue::Array(right) => {
+                    left.len() == right.len()
+                        && left.iter().zip(right.snapshot()).all(|(left, right)| {
+                            json_numeric(&right)
+                                .is_some_and(|right| numeric_eq(NumericRef::Integer(left), right))
+                        })
+                }
+                _ => false,
+            })
+}
 
 /// Failure from mutating an immutable source tuple.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -688,7 +762,57 @@ fn format_segment(segment: &Segment) -> String {
 }
 
 fn unhashable_list() -> SourceError {
-    SourceError::new(SourceErrorClass::TypeError, "unhashable type: list")
+    SourceError::new(SourceErrorClass::TypeError, "unhashable type: 'list'")
+}
+
+fn hash_json_string(value: &JsonString, hasher: &mut DefaultHasher) {
+    value.hash(hasher);
+}
+
+fn float_exact_integer(value: f64) -> Option<BigInt> {
+    if !value.is_finite() {
+        return None;
+    }
+    let bits = value.to_bits();
+    let negative = bits >> 63 != 0;
+    let exponent = (bits >> 52) & 0x7ff;
+    let fraction = bits & ((1_u64 << 52) - 1);
+    let (significand, shift) = if exponent == 0 {
+        (fraction, -1074_i32)
+    } else {
+        (fraction | (1_u64 << 52), exponent as i32 - 1023 - 52)
+    };
+    if significand == 0 {
+        return Some(BigInt::from(0_u8));
+    }
+    let magnitude = if shift >= 0 {
+        BigInt::from(significand) << shift as usize
+    } else {
+        let divisor = BigInt::from(1_u8) << (-shift) as usize;
+        let significand = BigInt::from(significand);
+        if &significand % &divisor != BigInt::from(0_u8) {
+            return None;
+        }
+        significand / divisor
+    };
+    Some(if negative { -magnitude } else { magnitude })
+}
+
+fn hash_numeric(value: NumericRef<'_>, hasher: &mut DefaultHasher) {
+    match value {
+        NumericRef::Bool(value) => BigInt::from(value as u8).hash(hasher),
+        NumericRef::Integer(value) => value.hash(hasher),
+        NumericRef::Float(value) => {
+            if let Some(integer) = float_exact_integer(value) {
+                integer.hash(hasher);
+            } else if value.is_nan() {
+                b"nan".hash(hasher);
+            } else {
+                b"float".hash(hasher);
+                value.to_bits().hash(hasher);
+            }
+        }
+    }
 }
 
 fn hash_source_map_value(
@@ -697,10 +821,10 @@ fn hash_source_map_value(
 ) -> Result<(), SourceError> {
     match value {
         SourceMapValue::Null => 0_u8.hash(hasher),
-        SourceMapValue::Bool(value) => value.hash(hasher),
-        SourceMapValue::Integer(value) => value.hash(hasher),
-        SourceMapValue::Float(value) => value.to_bits().hash(hasher),
-        SourceMapValue::String(value) => value.hash(hasher),
+        SourceMapValue::Bool(value) => hash_numeric(NumericRef::Bool(*value), hasher),
+        SourceMapValue::Integer(value) => hash_numeric(NumericRef::Integer(value), hasher),
+        SourceMapValue::Float(value) => hash_numeric(NumericRef::Float(*value), hasher),
+        SourceMapValue::String(value) => hash_json_string(value, hasher),
         SourceMapValue::Strings(value) => hash_string_sequence(value, hasher)?,
         SourceMapValue::NullableStrings(value) => hash_optional_string_sequence(value, hasher)?,
         SourceMapValue::Mappings(value) => hash_mappings(value, hasher)?,
@@ -712,10 +836,10 @@ fn hash_source_map_value(
 fn hash_json_value(value: &JsonValue, hasher: &mut DefaultHasher) -> Result<(), SourceError> {
     match value {
         JsonValue::Null => 0_u8.hash(hasher),
-        JsonValue::Bool(value) => value.hash(hasher),
-        JsonValue::Integer(value) => value.hash(hasher),
-        JsonValue::Float(value) => value.to_bits().hash(hasher),
-        JsonValue::String(value) => value.hash(hasher),
+        JsonValue::Bool(value) => hash_numeric(NumericRef::Bool(*value), hasher),
+        JsonValue::Integer(value) => hash_numeric(NumericRef::Integer(value), hasher),
+        JsonValue::Float(value) => hash_numeric(NumericRef::Float(*value), hasher),
+        JsonValue::String(value) => hash_json_string(value, hasher),
         JsonValue::Array(values) => {
             if values.is_list() {
                 return Err(unhashable_list());
@@ -727,7 +851,7 @@ fn hash_json_value(value: &JsonValue, hasher: &mut DefaultHasher) -> Result<(), 
         JsonValue::Object(_) => {
             return Err(SourceError::new(
                 SourceErrorClass::TypeError,
-                "unhashable type: dict",
+                "unhashable type: 'dict'",
             ));
         }
     }
@@ -744,7 +868,7 @@ fn hash_string_sequence(
     sequence
         .snapshot()
         .iter()
-        .for_each(|value| value.hash(hasher));
+        .for_each(|value| hash_json_string(&JsonString::from_str(value), hasher));
     Ok(())
 }
 
@@ -755,10 +879,10 @@ fn hash_optional_string_sequence(
     if sequence.is_list() {
         return Err(unhashable_list());
     }
-    sequence
-        .snapshot()
-        .iter()
-        .for_each(|value| value.hash(hasher));
+    sequence.snapshot().iter().for_each(|value| match value {
+        None => 0_u8.hash(hasher),
+        Some(value) => hash_json_string(&JsonString::from_str(value), hasher),
+    });
     Ok(())
 }
 
@@ -770,7 +894,9 @@ fn hash_segment_sequence(
         return Err(unhashable_list());
     }
     for segment in sequence.snapshot() {
-        segment.hash(hasher);
+        for value in segment {
+            hash_numeric(NumericRef::Integer(&value), hasher);
+        }
     }
     Ok(())
 }
@@ -1733,4 +1859,95 @@ macro_rules! serialize_mappings {
 #[macro_export]
 macro_rules! deserialize_mappings {
     ($mappings:expr $(,)?) => {{ $crate::_src::sourcemap::deserialize_mappings($mappings) }};
+}
+
+#[cfg(test)]
+mod hash_contract_tests {
+    use super::*;
+
+    fn hash_value(value: &SourceMapValue) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        hash_source_map_value(value, &mut hasher).expect("hashable source value");
+        hasher.finish()
+    }
+
+    #[test]
+    fn equal_numeric_views_have_equal_hashes() {
+        let values = [
+            SourceMapValue::Bool(true),
+            SourceMapValue::Integer(BigInt::from(1_u8)),
+            SourceMapValue::Float(1.0),
+            SourceMapValue::Json(JsonValue::Bool(true)),
+            SourceMapValue::Json(JsonValue::Integer(BigInt::from(1_u8))),
+            SourceMapValue::Json(JsonValue::Float(1.0)),
+        ];
+        for value in &values[1..] {
+            assert_eq!(values[0], *value);
+            assert_eq!(hash_value(&values[0]), hash_value(value));
+        }
+        assert_eq!(
+            hash_value(&SourceMapValue::Float(0.0)),
+            hash_value(&SourceMapValue::Float(-0.0))
+        );
+        assert_eq!(
+            hash_value(&SourceMapValue::Float(f64::NAN)),
+            hash_value(&SourceMapValue::Json(JsonValue::Float(f64::NAN)))
+        );
+    }
+
+    #[test]
+    fn equal_string_and_sequence_views_have_equal_hashes() {
+        let string = SourceMapValue::String(JsonString::from_utf16_units(vec![0xd800]));
+        let json_string =
+            SourceMapValue::Json(JsonValue::String(JsonString::from_utf16_units(vec![
+                0xd800,
+            ])));
+        assert_eq!(string, json_string);
+        assert_eq!(hash_value(&string), hash_value(&json_string));
+        assert_ne!(
+            SourceMapValue::String(JsonString::from_str("�")),
+            json_string
+        );
+
+        let strings =
+            SourceMapValue::Strings(SourceSequence::tuple(vec!["a".to_owned(), "b".to_owned()]));
+        let nullable = SourceMapValue::NullableStrings(SourceSequence::tuple(vec![
+            Some("a".to_owned()),
+            Some("b".to_owned()),
+        ]));
+        let json = SourceMapValue::Json(JsonValue::Array(SourceSequence::tuple(vec![
+            JsonValue::String(JsonString::from_str("a")),
+            JsonValue::String(JsonString::from_str("b")),
+        ])));
+        for value in [&nullable, &json] {
+            assert_eq!(strings, *value);
+            assert_eq!(hash_value(&strings), hash_value(value));
+        }
+    }
+
+    #[test]
+    fn equal_mapping_views_have_equal_hashes() {
+        let segment = vec![BigInt::from(1_i8), BigInt::from(-2_i8)];
+        let mappings = SourceMapValue::Mappings(SourceSequence::tuple(vec![
+            SourceSequence::tuple(vec![segment]),
+        ]));
+        let json = SourceMapValue::Json(JsonValue::Array(SourceSequence::tuple(vec![
+            JsonValue::Array(SourceSequence::tuple(vec![JsonValue::Array(
+                SourceSequence::tuple(vec![
+                    JsonValue::Integer(BigInt::from(1_i8)),
+                    JsonValue::Integer(BigInt::from(-2_i8)),
+                ]),
+            )])),
+        ])));
+        assert_eq!(mappings, json);
+        assert_eq!(hash_value(&mappings), hash_value(&json));
+    }
+
+    #[test]
+    fn source_hash_uses_quoted_unhashable_type_names() {
+        let object = SourceMapValue::Json(JsonValue::Object(JsonObject::new(Vec::new())));
+        let mut hasher = DefaultHasher::new();
+        let error = hash_source_map_value(&object, &mut hasher).unwrap_err();
+        assert_eq!(error.message(), "unhashable type: 'dict'");
+    }
 }

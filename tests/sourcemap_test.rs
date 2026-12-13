@@ -435,7 +435,7 @@ fn source_hash_uses_source_error_for_list_values() {
     );
     let error = list_map.source_hash().unwrap_err();
     assert_eq!(error.class, jax::_src::core::SourceErrorClass::TypeError);
-    assert_eq!(error.message, "unhashable type: list");
+    assert_eq!(error.message, "unhashable type: 'list'");
 
     let tuple_map = SourceMap::new(
         BigInt::from(3_i8),
