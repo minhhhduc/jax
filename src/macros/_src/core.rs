@@ -140,6 +140,11 @@ macro_rules! tracing_context {
 }
 
 #[macro_export]
+macro_rules! take_current_trace {
+    ($context:expr $(,)?) => {{ $crate::_src::core::take_current_trace($context) }};
+}
+
+#[macro_export]
 macro_rules! trace_stage_value {
     ($trace:expr, $value:expr $(,)?) => {{ $crate::_src::core::trace_stage_value($trace, $value) }};
 }
@@ -206,7 +211,7 @@ pub use crate::{
     primitive_abstract_eval, primitive_call_impl, primitive_def_abstract_eval,
     primitive_def_effectful_abstract_eval, primitive_def_effectful_abstract_eval2,
     primitive_def_impl, primitive_get_abstract_eval, primitive_get_bind_params, primitive_get_impl,
-    primitive_is_high, primitive_ref, primitive_to_lojax, subjaxprs, trace_new,
+    primitive_is_high, primitive_ref, primitive_to_lojax, subjaxprs, take_current_trace, trace_new,
     trace_process_custom_jvp_call, trace_process_custom_vjp_call, trace_process_primitive,
     trace_stage_value, trace_tag, trace_weak, tracing_context,
 };

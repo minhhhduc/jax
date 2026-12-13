@@ -33,6 +33,7 @@ struct ProviderState {
     metadata: Vec<ConfigMetadata>,
     events: Vec<String>,
     fail_weak: bool,
+    fail_set: Option<usize>,
 }
 
 struct Provider {
@@ -56,6 +57,10 @@ impl Provider {
 
     fn fail_weak(&self, value: bool) {
         self.state.borrow_mut().fail_weak = value;
+    }
+
+    fn fail_set(&self, id: Option<usize>) {
+        self.state.borrow_mut().fail_set = id;
     }
 
     fn record(&self, event: impl Into<String>) {
@@ -115,8 +120,12 @@ impl NativeConfigProvider for Provider {
             NativeSlot::Unset => "unset",
             NativeSlot::Value(_) => "value",
         };
-        self.record(format!("set:{id}:{label}"));
-        self.state.borrow_mut().locals[id] = value;
+        let mut state = self.state.borrow_mut();
+        state.events.push(format!("set:{id}:{label}"));
+        if state.fail_set == Some(id) {
+            return Err(ProviderError("set_local failed"));
+        }
+        state.locals[id] = value;
         Ok(())
     }
 
@@ -301,4 +310,78 @@ fn context_preserves_partial_state_when_weakref_fails() {
     let error = context.set_trace(Some(object("replacement"))).unwrap_err();
     assert_eq!(error.to_string(), "native config provider: weakref failed");
     assert_eq!(provider.events(), ["set:1:value", "weak_ref"]);
+}
+
+#[test]
+fn take_current_trace_enters_returns_previous_and_restores_on_exit() {
+    let (provider, context, eval, _) = context();
+    let mut manager = jax::macros::_src::core::take_current_trace!(context.clone());
+    let previous = manager.enter().unwrap();
+    assert_eq!(previous, Some(eval.clone()));
+    assert!(context.is_empty().unwrap());
+    manager.exit(None, None, None).unwrap();
+    assert_eq!(context.trace().unwrap(), eval);
+    assert!(provider.events().iter().any(|event| event == "weak_ref"));
+}
+
+#[test]
+fn take_current_trace_repeated_enter_exit_and_clone_alias_previous_state() {
+    let (_, context, _, _) = context();
+    let replacement = object("replacement");
+    let mut manager = jax::_src::core::take_current_trace(context.clone());
+    assert!(manager.enter().unwrap().is_some());
+    context.set_trace(Some(replacement.clone())).unwrap();
+    assert_eq!(manager.enter().unwrap(), Some(replacement.clone()));
+    manager.exit(None, None, None).unwrap();
+    assert_eq!(context.trace().unwrap(), replacement);
+    manager
+        .exit(
+            Some(&Value::None(Rc::new(()))),
+            Some(&Value::None(Rc::new(()))),
+            None,
+        )
+        .unwrap();
+    assert_eq!(context.trace().unwrap(), replacement);
+
+    let mut alias = manager.clone();
+    context.set_trace(None).unwrap();
+    alias.exit(None, None, None).unwrap();
+    assert!(!context.is_empty().unwrap());
+}
+
+#[test]
+fn take_current_trace_reports_missing_previous_and_preserves_partial_failures() {
+    let (provider, context, eval, _) = context();
+    let mut manager = jax::_src::core::take_current_trace(context.clone());
+    let error = manager.exit(None, None, None).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "'TakeCurrentTraceContextManager' object has no attribute 'prev'"
+    );
+
+    provider.fail_set(Some(0));
+    assert!(manager.enter().is_err());
+    assert!(context.is_empty().unwrap());
+    provider.fail_set(None);
+    manager.exit(None, None, None).unwrap();
+    assert_eq!(context.trace().unwrap(), eval);
+
+    manager.enter().unwrap();
+    provider.fail_set(Some(0));
+    assert!(manager.exit(None, None, None).is_err());
+    assert_eq!(context.trace().unwrap(), eval);
+}
+
+#[test]
+fn take_current_trace_constructor_macro_evaluates_context_once() {
+    let (_, context, _, _) = context();
+    let calls = Rc::new(RefCell::new(0_usize));
+    let calls_for_expr = Rc::clone(&calls);
+    let mut manager = jax::macros::_src::core::take_current_trace!({
+        *calls_for_expr.borrow_mut() += 1;
+        context.clone()
+    });
+    assert_eq!(*calls.borrow(), 1);
+    manager.enter().unwrap();
+    manager.exit(None, None, None).unwrap();
 }
