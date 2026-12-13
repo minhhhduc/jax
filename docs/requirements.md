@@ -1,6 +1,6 @@
 ﻿# Requirements: JAX for Rust
 
-Status: the scope of translating all Python to Rust without using Python is confirmed. The initial implementation platform is still pending.
+Status: translating all Python to Rust without using Python is confirmed. The user selected native Windows CPU as the initial platform and diagnostic process termination for malformed PJRT callback-error factories.
 
 Architecture documentation: [docs/architectures](architectures/README.md).
 
@@ -95,12 +95,12 @@ The following criteria are proposals to finalize alongside the design:
 11. For each translated part, compare upstream graph symbols and relationships with Rust symbols, recording dependencies, callers, and tests that remain untranslated. Relationships may pass through wrappers, macros, or adapters; the graphs need not match node for node or edge for edge.
 12. Once Rust code exists, create/update a separate GitNexus index for this repository and verify that it contains no files under `/jax/`. Use the graph to support caller/callee inspection, change impact analysis, and Rust execution-flow tracing. Cross-check results against source and executable tests.
 
-## Open decisions
+## Confirmed platform and native error decisions
 
-| ID | Decision needed | Impact |
+| ID | User decision | Impact |
 | --- | --- | --- |
-| Q-04 | Which platforms and backends are required, and in what order? | Determines CPU/GPU/TPU support, operating systems, build configuration, and testing. |
-| Q-06 | If a native PJRT callback cannot materialize an error because its error factory is absent or invalid, should the adapter abort with a diagnostic or require factory validity as a native-binding precondition? | The header does not define this malformed-component policy. The user question remains pending; the native client/device branch is not accepted for integration. |
+| Q-04 | Windows CPU directly is the first real native backend target; the user chose direct Windows over Linux through WSL on 2026-12-13. | Investigate and build a Python-free Windows PJRT CPU artifact. This sets initial priority, not completion or exclusion of remaining JAX backend code. Compiler, DLL dependency closure and build feasibility still require evidence. |
+| Q-06 | If a native PJRT callback cannot materialize an error because its factory is absent or invalid, terminate the process with a diagnostic; confirmed on 2026-12-13. | Do not return null as false success or invent a foreign error allocator. The client/device branch can proceed to fresh integration verification under this policy; the decision alone is not technical or backend acceptance. |
 
 Resolved Q-05 scope: the user confirmed that external NumPy is not to be
 ported and Rust JAX must stand independently of it, while `jax.numpy` must

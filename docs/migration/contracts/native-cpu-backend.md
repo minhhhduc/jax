@@ -1,10 +1,11 @@
 # Python-free native CPU backend research contract
 
-Status: research only. This document does not select the pending Q04
-platform/backend policy, choose the Q06 malformed callback-factory policy,
-modify native code, add a build system, or claim that a real backend is
-available. It records the smallest evidence-based path to a real Rust-to-PJRT
-CPU smoke test.
+Status: research contract, updated after the user selected **Windows CPU
+directly** (Q-04) and **process termination with a diagnostic** for malformed
+PJRT callback-error factories (Q-06) on 2026-12-13. No real backend is claimed.
+The earlier comparison below is research evidence; its more direct Linux
+candidate does not supersede the chosen Windows target. A concrete Python-free
+Windows build and runtime dependency closure remain to be established.
 
 ## Authorities and scope
 
@@ -91,7 +92,7 @@ require a Visual Studio C++ toolchain and MSYS/Bazel setup on Windows. Those
 facts establish JAX wheel/build support, not a standalone `GetPjrtApi` CPU
 DLL suitable for this Rust project.
 
-## Platform comparison without selecting Q04
+## Historical platform comparison before Q-04 was selected
 
 | Candidate | Evidence-supported route | What is actually available now | Blocking questions |
 | --- | --- | --- | --- |
@@ -99,8 +100,8 @@ DLL suitable for this Rust project.
 | Windows x86-64 | A separately built CPU C ABI DLL could expose the same `GetPjrtApi`; `LoadLibrary`/`GetProcAddress` is the loader analogue. The existing MSYS2 MinGW C fixtures show only that a C compiler is available. | No official standalone Windows CPU PJRT DLL/import library was found. The pinned target is named `.so` and uses the non-macOS GNU linker version-script/no-undefined flags; Windows support for that target is not established. JAX's Windows `jaxlib` wheel is CPython-bound. | Choose MSVC vs MinGW ABI, adapt/verify the XLA target and export mechanism, resolve dependent DLLs and C++ runtime, and prove the resulting artifact against the pinned table. |
 
 The evidence makes Linux the more direct *candidate route* because the pinned
-source names a Linux-style shared plugin target, but this is not a Q04
-selection. Windows remains possible only after a real supported build target
+source names a Linux-style shared plugin target. The user subsequently chose
+Windows CPU directly. Windows requires a real supported build target
 and DLL dependency policy are established. The current host has MSYS2
 `x86_64-w64-mingw32-gcc` 15.2.0 and Rust 1.100.1; the WSL Ubuntu instances
 are stopped and no Linux Rust/C++ compiler was available. Existing Windows C
@@ -143,8 +144,9 @@ Each stage requires a real selected artifact, not a fixture or mock.
    buffer, event, or executable can remain live.
 2. **Initialization/error gate.** Call `PJRT_Plugin_Initialize` only when the
    table prefix covers it. Copy code/message and destroy every returned
-   `PJRT_Error`, including cleanup errors. Preserve Q06 as an explicit
-   unresolved policy; do not choose an abort/fallback behavior here.
+   `PJRT_Error`, including cleanup errors. Under the confirmed Q-06 policy,
+   an absent/invalid callback-error factory terminates with a diagnostic;
+   returning null must not disguise a provider failure as success.
 3. **Client/device gate.** Create one client with the selected API; enumerate
    addressable devices; validate count/pointer pairs; copy platform/version,
    device descriptions, IDs, and addressability while the client lease is

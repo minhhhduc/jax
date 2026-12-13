@@ -2,6 +2,13 @@
 
 # Native integration: confirmed direction
 
+The initial real backend target is **Windows CPU directly**, selected by the
+user on 2026-12-13 (Q-04). WSL/Linux is not a substitute for this target.
+For an absent/invalid native PJRT callback-error factory, the user selected
+**process termination with a diagnostic** (Q-06). This avoids reporting false
+success through a null error pointer. Neither decision establishes a working
+CPU DLL, a Python-free native build or the safety of a particular candidate.
+
 - Rust bindings/FFI call existing native components without embedding Python, calling Python APIs, or using Python bindings as a bridge.
 - Preserve native implementations and backend algorithms. Keep new Rust-facing integration separate from those implementations. Binding generators and dependencies have not been selected.
 - Prefer existing native interfaces where suitable. Do not assume the PJRT C API covers every capability JAX requires.

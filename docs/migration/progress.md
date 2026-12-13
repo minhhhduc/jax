@@ -64,7 +64,10 @@ SourceMap's corrected field/kind/live-alias batch is assigned in an isolated
 worktree; exact JSON and dynamic provider behavior remain active. R-21 still
 selects ndarray; external NumPy is not ported and `jax.numpy` remains required.
 Miri, real native backend execution and a Python-free clean-host build are
-not established by the current checks. Q-04/Q-06 remain pending.
+not established by the current checks. The user has now resolved Q-04 to
+Windows CPU directly and Q-06 to diagnostic process termination. The native
+client/device branch may proceed to fresh integration review; a real Windows
+CPU artifact still has to be built and exercised without Python.
 
 The following checkpoint descriptions are historical evidence, not the current
 source or index status.
