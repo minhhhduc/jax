@@ -201,3 +201,123 @@ fn function_and_bang_registration_and_invocation_share_the_core() {
         jax::macros::_src::core::primitive_call_impl!(&primitive, &[], &params([])).unwrap();
     assert_eq!(result.downcast_ref::<&str>(), Some(&"value"));
 }
+
+#[test]
+fn registered_getters_keep_identity_and_snapshot_replacements() {
+    let primitive = Primitive::new("getter");
+    let old_raw = raw("old");
+    let old = callback(Arc::clone(&old_raw));
+    primitive.def_impl(Arc::clone(&old));
+
+    let first = primitive.get_impl();
+    let second = primitive.get_impl();
+    assert!(first.same_identity(&second));
+    assert!(Arc::ptr_eq(&first.callback(), &old));
+    assert!(Arc::ptr_eq(
+        &first.call(&[], &params([])).unwrap(),
+        &old_raw
+    ));
+
+    let replacement_raw = raw("replacement");
+    primitive.def_impl(callback(Arc::clone(&replacement_raw)));
+    assert!(Arc::ptr_eq(
+        &first.call(&[], &params([])).unwrap(),
+        &old_raw
+    ));
+    let latest = jax::macros::_src::core::primitive_get_impl!(&primitive);
+    assert!(!first.same_identity(&latest));
+    assert!(Arc::ptr_eq(
+        &latest.call(&[], &params([])).unwrap(),
+        &replacement_raw
+    ));
+}
+
+#[test]
+fn extracted_abstract_getters_preserve_policy_and_owner_rules() {
+    let pure = Primitive::new("pure-getter");
+    let pure_raw = raw("pure");
+    let pure_callback = callback(Arc::clone(&pure_raw));
+    pure.def_abstract_eval(Arc::clone(&pure_callback));
+    let pure_getter = pure.get_abstract_eval();
+    assert!(pure_getter.same_identity(&pure.get_abstract_eval()));
+    assert!(
+        pure_getter.same_identity(&jax::macros::_src::core::primitive_get_abstract_eval!(
+            &pure
+        ))
+    );
+    assert!(pure_getter.primitive().is_none());
+    assert!(Arc::ptr_eq(&pure_getter.callback(), &pure_callback));
+    let pure_result = pure_getter.call(&[], &params([])).unwrap();
+    assert!(pure_result.downcast_ref::<JaxprTuple>().is_some());
+
+    let direct = Primitive::new("direct-getter");
+    let direct_callback = callback(raw("direct"));
+    direct.def_effectful_abstract_eval(Arc::clone(&direct_callback));
+    let direct_getter = direct.get_abstract_eval();
+    assert!(direct_getter.primitive().is_none());
+    assert!(Arc::ptr_eq(&direct_getter.callback(), &direct_callback));
+    assert!(Arc::ptr_eq(
+        &direct_getter.call(&[], &params([])).unwrap(),
+        &direct_getter.callback()(&[], &params([])).unwrap()
+    ));
+
+    let generic = Primitive::new("generic-getter");
+    let generic_callback = callback(raw("generic"));
+    generic.def_effectful_abstract_eval2(Arc::clone(&generic_callback));
+    let generic_getter = generic.get_abstract_eval();
+    assert!(generic_getter.primitive().is_some());
+    generic.set_name("renamed-generic");
+    drop(generic);
+    let generic_result = generic_getter.call(&[], &params([])).unwrap();
+    let effects = generic_result.downcast_ref::<JaxprTuple>().unwrap().items()[1]
+        .downcast_ref::<Effects>()
+        .unwrap()
+        .clone();
+    assert!(effects.iter().any(|effect| {
+        effect
+            .downcast_ref::<jax::_src::core::GenericEffect>()
+            .is_some_and(|effect| effect.to_string() == "GenericEffect(prim=renamed-generic)")
+    }));
+    assert!(Arc::ptr_eq(&generic_getter.callback(), &generic_callback));
+}
+
+#[test]
+fn default_getters_are_fresh_bound_methods_and_keep_live_name() {
+    let primitive = Primitive::new("default");
+    let first = primitive.get_impl();
+    let second = primitive.get_impl();
+    assert!(!first.same_identity(&second));
+    primitive.set_name("renamed-default");
+    drop(primitive);
+    let error = first.call(&[], &params([])).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Evaluation rule for 'renamed-default' not implemented"
+    );
+
+    let primitive = Primitive::new("default-abstract");
+    let getter = primitive.get_abstract_eval();
+    primitive.set_name("renamed-abstract");
+    drop(primitive);
+    let error = getter.call(&[], &params([])).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Abstract evaluation for 'renamed-abstract' not implemented"
+    );
+}
+
+#[test]
+fn extracted_callback_invocation_allows_getter_reentry() {
+    let primitive = Primitive::new("getter-reentry");
+    let reentered = Arc::new(AtomicBool::new(false));
+    let callback_primitive = primitive.clone();
+    let callback_reentered = Arc::clone(&reentered);
+    let rule: PrimitiveCallback = Arc::new(move |_, _| {
+        let nested = callback_primitive.get_impl();
+        callback_reentered.store(nested.primitive().is_none(), Ordering::SeqCst);
+        Ok(raw("done"))
+    });
+    primitive.def_impl(rule);
+    primitive.get_impl().call(&[], &params([])).unwrap();
+    assert!(reentered.load(Ordering::SeqCst));
+}
