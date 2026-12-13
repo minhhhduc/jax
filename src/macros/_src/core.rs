@@ -95,6 +95,16 @@ macro_rules! primitive_def_effectful_abstract_eval2 {
 }
 
 #[macro_export]
+macro_rules! primitive_get_impl {
+    ($primitive:expr $(,)?) => {{ $crate::_src::core::primitive_get_impl($primitive) }};
+}
+
+#[macro_export]
+macro_rules! primitive_get_abstract_eval {
+    ($primitive:expr $(,)?) => {{ $crate::_src::core::primitive_get_abstract_eval($primitive) }};
+}
+
+#[macro_export]
 macro_rules! primitive_call_impl {
     ($primitive:expr, $args:expr, $params:expr $(,)?) => {{ $crate::_src::core::primitive_call_impl($primitive, $args, $params) }};
 }
@@ -140,6 +150,6 @@ pub use crate::{
     jaxprs_in_params, last_used, mem_kind_to_space, mem_space_to_kind, primitive,
     primitive_abstract_eval, primitive_call_impl, primitive_def_abstract_eval,
     primitive_def_effectful_abstract_eval, primitive_def_effectful_abstract_eval2,
-    primitive_def_impl, primitive_get_bind_params, primitive_is_high, primitive_ref, subjaxprs,
-    trace_new, trace_weak,
+    primitive_def_impl, primitive_get_abstract_eval, primitive_get_bind_params, primitive_get_impl,
+    primitive_is_high, primitive_ref, subjaxprs, trace_new, trace_weak,
 };

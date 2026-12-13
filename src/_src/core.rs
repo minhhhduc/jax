@@ -1151,7 +1151,20 @@ enum PrimitiveAbstractEvalPolicy {
 #[derive(Default)]
 struct PrimitiveCallbacks {
     implementation: Option<PrimitiveCallback>,
+    implementation_handle: Option<Arc<PrimitiveCallbackEntry>>,
     abstract_eval: Option<(PrimitiveCallback, PrimitiveAbstractEvalPolicy)>,
+    abstract_eval_handle: Option<Arc<PrimitiveCallbackEntry>>,
+}
+
+/// One immutable snapshot of a registered primitive callback.
+///
+/// The entry deliberately does not retain the primitive.  Primitive-owned
+/// state may retain this entry for stable getter identity without creating a
+/// cycle; the public handle below owns the primitive for the duration of an
+/// extracted callable.
+struct PrimitiveCallbackEntry {
+    callback: PrimitiveCallback,
+    policy: Option<PrimitiveAbstractEvalPolicy>,
 }
 
 /// The identity-bearing state of a source `Primitive`.
@@ -1173,6 +1186,98 @@ struct PrimitiveInner {
 #[derive(Clone)]
 pub struct Primitive {
     inner: Arc<PrimitiveInner>,
+}
+
+/// An extracted primitive callback handle.
+///
+/// The callback and its abstract-evaluation policy are snapshotted when this
+/// handle is obtained.  Replacing a rule therefore cannot retarget an
+/// already extracted callable. Generic effectful handles retain the source
+/// owner; direct and effect-free stored callbacks retain only their callback
+/// allocations, matching the source wrapper/descriptor ownership.
+#[derive(Clone)]
+pub struct PrimitiveCallbackHandle {
+    owner: Option<Primitive>,
+    entry: Arc<PrimitiveCallbackEntry>,
+}
+
+/// Source-facing alias for an extracted primitive callable.
+pub type PrimitiveCallbackGetter = PrimitiveCallbackHandle;
+
+impl PrimitiveCallbackHandle {
+    /// Compare the stable callable identity retained by repeated getters.
+    pub fn same_identity(&self, other: &Self) -> bool {
+        match (self.entry.policy, other.entry.policy) {
+            (
+                None | Some(PrimitiveAbstractEvalPolicy::DirectEffectful),
+                None | Some(PrimitiveAbstractEvalPolicy::DirectEffectful),
+            ) => Arc::ptr_eq(&self.entry.callback, &other.entry.callback),
+            (
+                Some(PrimitiveAbstractEvalPolicy::EffectFree),
+                Some(PrimitiveAbstractEvalPolicy::EffectFree),
+            )
+            | (
+                Some(PrimitiveAbstractEvalPolicy::GenericEffectful),
+                Some(PrimitiveAbstractEvalPolicy::GenericEffectful),
+            ) => Arc::ptr_eq(&self.entry, &other.entry),
+            _ => false,
+        }
+    }
+
+    /// Return the original callback allocation for direct policies.
+    ///
+    /// Wrapper policies intentionally expose no raw callback escape: callers
+    /// must use [`Self::call`] so source effects and owner lifetime apply.
+    pub fn callback(&self) -> Option<PrimitiveCallback> {
+        match self.entry.policy {
+            None | Some(PrimitiveAbstractEvalPolicy::DirectEffectful) => {
+                Some(Arc::clone(&self.entry.callback))
+            }
+            Some(PrimitiveAbstractEvalPolicy::EffectFree)
+            | Some(PrimitiveAbstractEvalPolicy::GenericEffectful) => None,
+        }
+    }
+
+    /// Borrow the owner retained by this extracted callable.
+    pub fn primitive(&self) -> Option<&Primitive> {
+        self.owner.as_ref()
+    }
+
+    /// Invoke the snapshotted callback and apply its source policy.
+    pub fn call(
+        &self,
+        args: &[CoreIrValue],
+        params: &JaxprParams,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        let params = snapshot_jaxpr_params(params);
+        let raw = (self.entry.callback)(args, &params)?;
+        match self.entry.policy {
+            None | Some(PrimitiveAbstractEvalPolicy::DirectEffectful) => Ok(raw),
+            Some(PrimitiveAbstractEvalPolicy::EffectFree) => {
+                apply_abstract_eval_policy(None, raw, PrimitiveAbstractEvalPolicy::EffectFree)
+            }
+            Some(PrimitiveAbstractEvalPolicy::GenericEffectful) => {
+                let owner = self
+                    .owner
+                    .as_ref()
+                    .expect("generic callback handle must retain its primitive");
+                apply_abstract_eval_policy(
+                    Some(owner),
+                    raw,
+                    PrimitiveAbstractEvalPolicy::GenericEffectful,
+                )
+            }
+        }
+    }
+
+    /// Explicit invocation spelling for callers that do not use `call`.
+    pub fn invoke(
+        &self,
+        args: &[CoreIrValue],
+        params: &JaxprParams,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        self.call(args, params)
+    }
 }
 
 impl Primitive {
@@ -1298,7 +1403,15 @@ impl Primitive {
                 .callbacks
                 .write()
                 .expect("primitive callback lock poisoned");
-            callbacks.implementation.replace(Arc::clone(&callback))
+            let old_callback = callbacks.implementation.replace(Arc::clone(&callback));
+            let old_handle =
+                callbacks
+                    .implementation_handle
+                    .replace(Arc::new(PrimitiveCallbackEntry {
+                        callback: Arc::clone(&callback),
+                        policy: None,
+                    }));
+            (old_callback, old_handle)
         };
         drop(old);
         callback
@@ -1331,12 +1444,67 @@ impl Primitive {
                 .callbacks
                 .write()
                 .expect("primitive callback lock poisoned");
-            callbacks
+            let old_callback = callbacks
                 .abstract_eval
-                .replace((Arc::clone(&callback), policy))
+                .replace((Arc::clone(&callback), policy));
+            let old_handle =
+                callbacks
+                    .abstract_eval_handle
+                    .replace(Arc::new(PrimitiveCallbackEntry {
+                        callback: Arc::clone(&callback),
+                        policy: Some(policy),
+                    }));
+            (old_callback, old_handle)
         };
         drop(old);
         callback
+    }
+
+    /// Extract the registered implementation callback.
+    ///
+    /// The returned handle snapshots the current callback. A later
+    /// registration creates a new callable identity and does not retarget this
+    /// handle. An unset attribute is represented by a fresh bound default
+    /// callback, whose error observes the owner's current name.
+    pub fn get_impl(&self) -> PrimitiveCallbackHandle {
+        let entry = {
+            let callbacks = self
+                .inner
+                .callbacks
+                .read()
+                .expect("primitive callback lock poisoned");
+            callbacks.implementation_handle.clone()
+        };
+        let entry = entry.unwrap_or_else(|| {
+            Arc::new(PrimitiveCallbackEntry {
+                callback: default_impl_callback(self.clone()),
+                policy: None,
+            })
+        });
+        PrimitiveCallbackHandle { owner: None, entry }
+    }
+
+    /// Extract the registered abstract-evaluation callback and its policy.
+    pub fn get_abstract_eval(&self) -> PrimitiveCallbackHandle {
+        let entry = {
+            let callbacks = self
+                .inner
+                .callbacks
+                .read()
+                .expect("primitive callback lock poisoned");
+            callbacks.abstract_eval_handle.clone()
+        };
+        let entry = entry.unwrap_or_else(|| {
+            Arc::new(PrimitiveCallbackEntry {
+                callback: default_abstract_eval_callback(self.clone()),
+                policy: None,
+            })
+        });
+        PrimitiveCallbackHandle {
+            owner: (entry.policy == Some(PrimitiveAbstractEvalPolicy::GenericEffectful))
+                .then(|| self.clone()),
+            entry,
+        }
     }
 
     /// Invoke the registered implementation with a fresh keyword mapping.
@@ -1377,17 +1545,7 @@ impl Primitive {
         let (callback, policy) = callback.ok_or_else(|| self.missing_abstract_eval_error())?;
         let params = snapshot_jaxpr_params(params);
         let raw = callback(args, &params)?;
-        match policy {
-            PrimitiveAbstractEvalPolicy::DirectEffectful => Ok(raw),
-            PrimitiveAbstractEvalPolicy::EffectFree => {
-                Ok(pair_raw_with_effects(raw, canonical_no_effects_value()))
-            }
-            PrimitiveAbstractEvalPolicy::GenericEffectful => {
-                let mut effects = Effects::new();
-                effects.insert(GenericEffect::new(self.clone()));
-                Ok(pair_raw_with_effects(raw, Arc::new(effects)))
-            }
-        }
+        apply_abstract_eval_policy(Some(self), raw, policy)
     }
 
     fn missing_impl_error(&self) -> CoreIrError {
@@ -1468,6 +1626,14 @@ fn snapshot_jaxpr_params(params: &JaxprParams) -> JaxprParams {
     Arc::new(RwLock::new(values))
 }
 
+fn default_impl_callback(primitive: Primitive) -> PrimitiveCallback {
+    Arc::new(move |_, _| Err(primitive.missing_impl_error()))
+}
+
+fn default_abstract_eval_callback(primitive: Primitive) -> PrimitiveCallback {
+    Arc::new(move |_, _| Err(primitive.missing_abstract_eval_error()))
+}
+
 fn canonical_no_effects_value() -> CoreIrValue {
     static VALUE: OnceLock<CoreIrValue> = OnceLock::new();
     Arc::clone(VALUE.get_or_init(|| {
@@ -1479,6 +1645,28 @@ fn canonical_no_effects_value() -> CoreIrValue {
 
 fn pair_raw_with_effects(raw: CoreIrValue, effects: CoreIrValue) -> CoreIrValue {
     Arc::new(JaxprTuple::new(vec![raw, effects]))
+}
+
+fn apply_abstract_eval_policy(
+    primitive: Option<&Primitive>,
+    raw: CoreIrValue,
+    policy: PrimitiveAbstractEvalPolicy,
+) -> Result<CoreIrValue, CoreIrError> {
+    match policy {
+        PrimitiveAbstractEvalPolicy::DirectEffectful => Ok(raw),
+        PrimitiveAbstractEvalPolicy::EffectFree => {
+            Ok(pair_raw_with_effects(raw, canonical_no_effects_value()))
+        }
+        PrimitiveAbstractEvalPolicy::GenericEffectful => {
+            let mut effects = Effects::new();
+            effects.insert(GenericEffect::new(
+                primitive
+                    .expect("generic abstract evaluation requires a primitive")
+                    .clone(),
+            ));
+            Ok(pair_raw_with_effects(raw, Arc::new(effects)))
+        }
+    }
 }
 
 /// The source `GenericEffect` value attached by generic effectful abstract
@@ -1786,6 +1974,17 @@ pub fn primitive_def_effectful_abstract_eval2(
     callback: PrimitiveCallback,
 ) -> PrimitiveCallback {
     primitive.def_effectful_abstract_eval2(callback)
+}
+
+/// Extract a registered implementation callback with source callback identity.
+pub fn primitive_get_impl(primitive: &Primitive) -> PrimitiveCallbackHandle {
+    primitive.get_impl()
+}
+
+/// Extract a registered abstract-evaluation callback and apply its source
+/// effect policy on invocation.
+pub fn primitive_get_abstract_eval(primitive: &Primitive) -> PrimitiveCallbackHandle {
+    primitive.get_abstract_eval()
 }
 
 /// Invoke a primitive implementation callback.
