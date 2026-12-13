@@ -1,4 +1,5 @@
 use num_bigint::BigInt;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, RwLock};
 
 use jax::_src::sourcemap::{
@@ -15,6 +16,23 @@ fn segment(values: &[i64]) -> Segment {
 
 fn mappings(lines: Vec<Vec<Segment>>) -> Mappings {
     SourceSequence::list(lines.into_iter().map(SourceSequence::list).collect())
+}
+
+struct CountedBytes {
+    bytes: Vec<u8>,
+    position: usize,
+    consumed: Arc<AtomicUsize>,
+}
+
+impl Iterator for CountedBytes {
+    type Item = u8;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        let byte = self.bytes.get(self.position).copied()?;
+        self.position += 1;
+        self.consumed.fetch_add(1, Ordering::Relaxed);
+        Some(byte)
+    }
 }
 
 fn outer_mapping_handle(mappings: &Mappings) -> Arc<RwLock<Vec<Arc<SourceSequence<Segment>>>>> {
@@ -157,6 +175,44 @@ fn invalid_vlq_mappings_and_generator_usage_are_reported() {
 }
 
 #[test]
+fn optional_segment_fields_catch_only_source_eof() {
+    assert_eq!(sourcemap::decode_segment(*b"Ag"), Ok(segment(&[0])));
+    assert_eq!(
+        sourcemap::decode_segment(*b"AAAAg"),
+        Ok(segment(&[0, 0, 0, 0]))
+    );
+    assert_eq!(
+        sourcemap::decode_segment(*b"AA"),
+        Err(SourceMapError::TruncatedVlq)
+    );
+    assert_eq!(
+        sourcemap::decode_segment(*b"AAA"),
+        Err(SourceMapError::TruncatedVlq)
+    );
+    assert_eq!(
+        sourcemap::decode_segment(*b"AAAA!"),
+        Err(SourceMapError::InvalidVlqByte(b'!'))
+    );
+    assert_eq!(
+        sourcemap::decode_segment(*b"AAAAg!"),
+        Err(SourceMapError::InvalidVlqByte(b'!'))
+    );
+}
+
+#[test]
+fn segment_decoder_is_one_shot_and_leaves_trailing_bytes_unconsumed() {
+    let consumed = Arc::new(AtomicUsize::new(0));
+    let decoded = sourcemap::decode_segment(CountedBytes {
+        bytes: b"AAAAAA".to_vec(),
+        position: 0,
+        consumed: Arc::clone(&consumed),
+    })
+    .unwrap();
+    assert_eq!(decoded, segment(&[0, 0, 0, 0, 0]));
+    assert_eq!(consumed.load(Ordering::Relaxed), 5);
+}
+
+#[test]
 fn function_like_macros_share_vlq_and_mapping_implementations() {
     let value = BigInt::from(-123_i32);
     assert_eq!(jax::decode_vlq!(jax::encode_vlq!(&value)), Ok(value));
@@ -165,6 +221,12 @@ fn function_like_macros_share_vlq_and_mapping_implementations() {
     assert_eq!(
         jax::decode_segment!(jax::encode_segment!(&source_segment).into_iter()).unwrap(),
         source_segment
+    );
+    assert_eq!(jax::decode_segment!(*b"Ag"), Ok(segment(&[0])));
+    assert_eq!(jax::decode_segment!(*b"AAAAg"), Ok(segment(&[0, 0, 0, 0])));
+    assert_eq!(
+        jax::decode_segment!(*b"AAAA!"),
+        Err(SourceMapError::InvalidVlqByte(b'!'))
     );
     let raw_mappings = vec![vec![segment(&[0])]];
     assert_eq!(jax::serialize_mappings!(&raw_mappings), "A");
