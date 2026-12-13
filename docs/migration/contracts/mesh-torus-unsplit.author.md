@@ -7,11 +7,13 @@ subset to smallest, preserves the exact infeasible-axis `NotImplementedError`,
 and delegates to the reviewed split-axis helper only when explicitly enabled.
 
 The implementation uses the existing identity-preserving `DeviceGrid` and
-`ndarray::Array2<i64>` assignment matrix. Physical dimensions remain arbitrary
-precision while candidate products are compared with the source logical shape;
-the final matrix conversion retains the established int64 boundary. Physical
+`ndarray::Array2<i64>` assignment matrix. Candidate products reuse the shared
+NumPy population classifier, so signed/unsigned/object/float dtype selection
+and fixed-width wrapping occur before comparison with the Python integer
+logical size; they are not replaced by an arbitrary-precision fold. Physical
 transpose and logical reshape go through `DeviceGrid`, so handles and view
-identity are preserved.
+identity are preserved. Empty dimensions remain virtual even when later shape
+components would overflow a host product.
 
 Rank-four TPU7/TPU7x priority uses the narrow fallible `DeviceKindInput`
 protocol on the actual current flat-zero handle. Missing metadata is `None`,
