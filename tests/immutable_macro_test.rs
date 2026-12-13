@@ -1,7 +1,8 @@
+use std::rc::Rc;
 use std::sync::Arc;
 
-use jax::_src::core::{CoreIrValue, SourceErrorClass};
-use jax::_src::custom_api_util::ClassToken;
+use jax::_src::core::SourceErrorClass;
+use jax::_src::custom_api_util::{ClassToken, registered_custom_decorator_types};
 use jax::_src::util::{
     ImmutableClassDescriptor, immutable, immutable_class_descriptor, immutable_deepcopy,
     immutable_delattr, immutable_getstate, immutable_setattr,
@@ -38,8 +39,8 @@ fn immutable_state_is_ignored_and_mutation_errors_use_python_repr() {
         name: "x".to_owned(),
         value: 1,
     };
-    let state: CoreIrValue = Arc::new("ignored".to_owned());
-    ImmutableValue::__setstate__(&value, Some(state));
+    let state: Rc<String> = Rc::new("ignored".to_owned());
+    ImmutableValue::__setstate__(&value, state);
     assert_eq!(value.value, 1);
 
     let assignment = value.__setattr__("naïve", 9_u64).unwrap_err();
@@ -65,6 +66,11 @@ fn function_and_bang_forms_return_the_same_identity() {
         value: 3,
     });
     let token = ClassToken::source("ImmutableRuntimeClass", "immutable-test-runtime");
+    assert!(
+        !registered_custom_decorator_types()
+            .iter()
+            .any(|descriptor| descriptor.identity() == token.descriptor().identity())
+    );
     let descriptor = immutable_class_descriptor(token);
     let alias = descriptor.clone();
     assert_eq!(descriptor.class_token(), token);
@@ -76,7 +82,7 @@ fn function_and_bang_forms_return_the_same_identity() {
     let copied = direct.deepcopy(&value, &()).unwrap();
     assert!(Arc::ptr_eq(&value, &copied));
     assert!(direct.getstate(&*value).unwrap().is_none());
-    assert!(direct.setstate(&*value, None).is_ok());
+    assert!(direct.setstate(&*value, ()).is_ok());
     assert_eq!(
         direct.setattr(&*value, "field", 1_u64).unwrap_err().class,
         SourceErrorClass::AttributeError
@@ -87,6 +93,11 @@ fn function_and_bang_forms_return_the_same_identity() {
     );
     let bang = jax::macros::_src::util::immutable!(alias);
     assert!(bang.is_installed());
+    assert!(
+        !registered_custom_decorator_types()
+            .iter()
+            .any(|descriptor| descriptor.identity() == token.descriptor().identity())
+    );
     assert!(immutable_getstate(&*value).is_none());
     let _: ImmutableClassDescriptor = bang;
 }

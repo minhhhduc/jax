@@ -134,7 +134,6 @@ fn immutable_class_state() -> &'static Mutex<HashMap<ClassIdentity, Arc<RwLock<b
 
 /// Get the canonical immutable descriptor for one source class identity.
 pub fn immutable_class_descriptor(token: ClassToken) -> ImmutableClassDescriptor {
-    let token = super::custom_api_util::register_custom_decorator_type(token);
     let identity = token.descriptor().identity();
     let installed = {
         let mut classes = immutable_class_state()
@@ -179,7 +178,7 @@ impl ImmutableClassDescriptor {
     }
 
     /// Dispatch source deepcopy while preserving the actual instance handle.
-    pub fn deepcopy<T, M>(&self, value: &Arc<T>, _memo: &M) -> Result<Arc<T>, SourceError> {
+    pub fn deepcopy<T, M: ?Sized>(&self, value: &Arc<T>, _memo: &M) -> Result<Arc<T>, SourceError> {
         self.require_installed()?;
         Ok(immutable_deepcopy(value))
     }
@@ -191,7 +190,7 @@ impl ImmutableClassDescriptor {
     }
 
     /// Dispatch source state restoration without mutating the instance.
-    pub fn setstate<T>(&self, value: &T, state: Option<CoreIrValue>) -> Result<(), SourceError> {
+    pub fn setstate<T, S>(&self, value: &T, state: S) -> Result<(), SourceError> {
         self.require_installed()?;
         immutable_setstate(value, state);
         Ok(())
@@ -234,7 +233,7 @@ pub fn immutable_getstate<T>(_value: &T) -> Option<CoreIrValue> {
 }
 
 /// Ignore the supplied source pickle state.
-pub fn immutable_setstate<T>(_value: &T, state: Option<CoreIrValue>) {
+pub fn immutable_setstate<T, S>(_value: &T, state: S) {
     drop(state);
 }
 

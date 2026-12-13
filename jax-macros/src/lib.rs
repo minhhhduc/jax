@@ -585,7 +585,7 @@ pub fn immutable(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
 
             #[doc(hidden)]
-            pub fn __deepcopy__<M>(
+            pub fn __deepcopy__<M: ?Sized>(
                 value: &::std::sync::Arc<Self>,
                 _memo: &M,
             ) -> ::std::sync::Arc<Self> {
@@ -602,7 +602,7 @@ pub fn immutable(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
 
             #[doc(hidden)]
-            pub fn __setstate__(&self, state: Option<#root::_src::core::CoreIrValue>) {
+            pub fn __setstate__<S>(&self, state: S) {
                 Self::__immutable_class__()
                     .setstate(self, state)
                     .expect("immutable protocol is installed");
