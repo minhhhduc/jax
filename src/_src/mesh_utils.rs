@@ -231,23 +231,16 @@ pub trait DeviceMetadataInput<D: Clone> {
     fn as_device_grid_in_order(&self, devices: &[D]) -> Result<DeviceGrid<D>, SourceError>;
 }
 
-/// A physical topology placement record from one live source iteration.
-///
-/// Coordinates and core metadata are intentionally carried for only the
-/// current placement phase. The physical helper separately reacquires the
-/// source for the coordinate list, max-core pass, min-core pass, and placement
-/// pass, matching the source's independent comprehensions/loops.
-#[derive(Debug)]
-pub struct PhysicalPlacement<D> {
-    pub device: D,
-    pub coords: Vec<BigInt>,
-    pub core_on_chip: BigInt,
-}
-
 pub type PhysicalCoordsIter<'a> = Box<dyn Iterator<Item = Result<Vec<BigInt>, SourceError>> + 'a>;
 pub type PhysicalCoreIter<'a> = Box<dyn Iterator<Item = Result<BigInt, SourceError>> + 'a>;
-pub type PhysicalPlacementIter<'a, D> =
-    Box<dyn Iterator<Item = Result<PhysicalPlacement<D>, SourceError>> + 'a>;
+/// Fresh device handles for the placement loop.
+///
+/// Per-device coordinates and core metadata are read through the provider
+/// only after the source branch has selected the corresponding field. This is
+/// deliberately not a bundled placement snapshot: `_get_physical_tpu_mesh`
+/// reads `coords` before the v2/v3 z assertion and reads `core_on_chip` only
+/// after that assertion succeeds.
+pub type PhysicalPlacementIter<'a, D> = Box<dyn Iterator<Item = Result<D, SourceError>> + 'a>;
 
 /// Additional live metadata phases required by `_get_physical_tpu_mesh`.
 ///
@@ -261,6 +254,8 @@ pub trait PhysicalDeviceInput<D: Clone>: DeviceInput<D> {
     fn physical_coordinates(&self) -> Result<PhysicalCoordsIter<'_>, SourceError>;
     fn physical_core_on_chip(&self) -> Result<PhysicalCoreIter<'_>, SourceError>;
     fn physical_placements(&self) -> Result<PhysicalPlacementIter<'_, D>, SourceError>;
+    fn physical_coordinates_for_device(&self, device: &D) -> Result<Vec<BigInt>, SourceError>;
+    fn physical_core_on_chip_for_device(&self, device: &D) -> Result<BigInt, SourceError>;
     fn physical_core_for_device(&self, device: &D) -> Result<BigInt, SourceError>;
     fn physical_device_repr(&self, device: &D) -> Result<String, SourceError>;
     fn physical_device_representations(&self) -> Result<Vec<String>, SourceError>;
@@ -728,7 +723,9 @@ type NumpyDefaultInt = i64;
 type NumpyDefaultInt = i32;
 
 enum PhysicalPopulation {
-    Fixed(NumpyDefaultInt),
+    Signed(NumpyDefaultInt),
+    Unsigned(u64),
+    Float(f64),
     Object(BigInt),
 }
 
@@ -774,59 +771,97 @@ fn numpy_population_product(
     dims: &[BigInt],
     cores_per_chip: &BigInt,
 ) -> Result<PhysicalPopulation, SourceError> {
-    let mut fixed = NumpyDefaultInt::from(1_i8);
-    let mut object = None;
-    for dimension in dims {
-        if let Ok(value) = NumpyDefaultInt::try_from(dimension) {
-            if let Some(product) = object.as_mut() {
-                *product *= dimension;
-            } else {
-                fixed = fixed.wrapping_mul(value);
-            }
-        } else {
-            let product = object.get_or_insert_with(|| BigInt::from(fixed));
-            *product *= dimension;
-        }
+    // Infer the common Python-int representation before reducing. In
+    // particular, a later unsigned value must not retroactively reinterpret a
+    // prefix already multiplied in signed arithmetic.
+    let all_signed = dims
+        .iter()
+        .all(|value| NumpyDefaultInt::try_from(value).is_ok());
+    let all_unsigned = dims
+        .iter()
+        .all(|value| value.sign() != num_bigint::Sign::Minus && u64::try_from(value).is_ok());
+    let any_object = dims
+        .iter()
+        .any(|value| NumpyDefaultInt::try_from(value).is_err() && u64::try_from(value).is_err());
+
+    if any_object {
+        let mut product = dims
+            .iter()
+            .fold(BigInt::from(1_u8), |product, value| product * value);
+        product *= cores_per_chip;
+        return Ok(PhysicalPopulation::Object(product));
     }
 
-    match object {
-        Some(mut product) => {
-            product *= cores_per_chip;
-            Ok(PhysicalPopulation::Object(product))
+    if all_signed {
+        let mut product = 1_i128;
+        for dimension in dims {
+            product = product.wrapping_mul(
+                NumpyDefaultInt::try_from(dimension).expect("all_signed was checked above") as i128,
+            );
         }
-        None => {
-            let cores = NumpyDefaultInt::try_from(cores_per_chip).map_err(|_| {
-                overflow_error("Python integer too large to convert to NumPy default integer")
-            })?;
-            Ok(PhysicalPopulation::Fixed(fixed.wrapping_mul(cores)))
-        }
+        let cores = NumpyDefaultInt::try_from(cores_per_chip).map_err(|_| {
+            overflow_error("Python integer too large to convert to NumPy default integer")
+        })?;
+        return Ok(PhysicalPopulation::Signed(
+            (product as NumpyDefaultInt).wrapping_mul(cores),
+        ));
     }
+
+    if all_unsigned {
+        let mut product = 1_u64;
+        for dimension in dims {
+            product = product
+                .wrapping_mul(u64::try_from(dimension).expect("all_unsigned was checked above"));
+        }
+        let cores = u64::try_from(cores_per_chip).map_err(|_| {
+            overflow_error("Python integer too large to convert to NumPy unsigned integer")
+        })?;
+        return Ok(PhysicalPopulation::Unsigned(product.wrapping_mul(cores)));
+    }
+
+    // A signed/unsigned Python-int mix has no exact fixed-width integer dtype;
+    // NumPy resolves this host reduction through float64.
+    let mut product = 1.0_f64;
+    for dimension in dims {
+        product *= dimension.to_string().parse::<f64>().unwrap_or_else(|_| {
+            if dimension.sign() == num_bigint::Sign::Minus {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        });
+    }
+    product *= cores_per_chip
+        .to_string()
+        .parse::<f64>()
+        .unwrap_or_else(|_| {
+            if cores_per_chip.sign() == num_bigint::Sign::Minus {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        });
+    Ok(PhysicalPopulation::Float(product))
 }
 
 fn physical_population_matches(population: &PhysicalPopulation, length: usize) -> bool {
     match population {
-        PhysicalPopulation::Fixed(value) => BigInt::from(*value) == BigInt::from(length),
+        PhysicalPopulation::Signed(value) => BigInt::from(*value) == BigInt::from(length),
+        PhysicalPopulation::Unsigned(value) => *value == length as u64,
+        PhysicalPopulation::Float(value) => *value == length as f64,
         PhysicalPopulation::Object(value) => *value == BigInt::from(length),
     }
 }
 
 fn physical_host_dimension(value: &BigInt) -> Result<usize, SourceError> {
-    usize::try_from(value)
-        .map_err(|_| overflow_error(format!("Python integer {value} out of bounds for shape")))
-}
-
-fn physical_linear_index(shape: &[usize], indices: &[usize]) -> Result<usize, SourceError> {
-    let mut linear = 0_usize;
-    for (&dimension, &index) in shape.iter().zip(indices) {
-        if index >= dimension {
-            return Err(index_error("index out of bounds"));
-        }
-        linear = linear
-            .checked_mul(dimension)
-            .and_then(|value| value.checked_add(index))
-            .ok_or_else(|| overflow_error("array index exceeds host limits"))?;
+    if value.sign() == num_bigint::Sign::Minus {
+        return Err(value_error("negative dimensions are not allowed"));
     }
-    Ok(linear)
+    let max_intp = BigInt::from(NumpyDefaultInt::MAX);
+    if value > &max_intp {
+        return Err(value_error("Maximum allowed dimension exceeded"));
+    }
+    usize::try_from(value).map_err(|_| value_error("Maximum allowed dimension exceeded"))
 }
 
 fn physical_coordinate_index(
@@ -835,6 +870,14 @@ fn physical_coordinate_index(
     dimension: usize,
 ) -> Result<usize, SourceError> {
     let normalized = coordinate - minimum;
+    if normalized.sign() == num_bigint::Sign::Minus {
+        let distance =
+            usize::try_from(-normalized).map_err(|_| index_error("index out of bounds"))?;
+        return dimension
+            .checked_sub(distance)
+            .filter(|&index| index < dimension)
+            .ok_or_else(|| index_error("index out of bounds"));
+    }
     let index = usize::try_from(normalized).map_err(|_| index_error("index out of bounds"))?;
     if index >= dimension {
         return Err(index_error("index out of bounds"));
@@ -846,8 +889,8 @@ fn physical_place_index(
     shape: &[usize],
     coords: &[BigInt],
     minimums: &[BigInt],
-    core: Option<(&BigInt, &BigInt, usize)>,
-) -> Result<usize, SourceError> {
+    core: Option<(BigInt, BigInt, usize)>,
+) -> Result<Vec<usize>, SourceError> {
     let mut indices = Vec::with_capacity(shape.len());
     let coordinate_axes = shape.len() - usize::from(core.is_some());
     for axis in 0..coordinate_axes {
@@ -862,12 +905,12 @@ fn physical_place_index(
     }
     if let Some((core_value, minimum_core, dimension)) = core {
         indices.push(physical_coordinate_index(
-            core_value,
-            minimum_core,
+            &core_value,
+            &minimum_core,
             dimension,
         )?);
     }
-    physical_linear_index(shape, &indices)
+    Ok(indices)
 }
 
 /// Rearrange a live sequence of TPU devices into its source physical object
@@ -961,51 +1004,56 @@ where
         size.checked_mul(dimension)
             .ok_or_else(|| overflow_error("physical mesh shape exceeds host limits"))
     })?;
-    let mut slots = Vec::new();
-    slots
+    let mut raw_slots = Vec::new();
+    raw_slots
         .try_reserve_exact(slot_count)
         .map_err(|_| memory_error("unable to allocate physical mesh object grid"))?;
-    slots.resize_with(slot_count, || None::<D>);
+    raw_slots.resize_with(slot_count, || None::<D>);
+    let mut slots = ndarray::ArrayD::from_shape_vec(IxDyn(&output_shape), raw_slots)
+        .map_err(|_| value_error("physical mesh shape does not match object grid"))?;
 
     for placement in devices.physical_placements()? {
-        let placement = placement?;
+        let device = placement?;
+        let coords = devices.physical_coordinates_for_device(&device)?;
         let core_axis = if device_kind == _TPU_V2 || device_kind == _TPU_V3 {
-            let z = placement
-                .coords
+            let z = coords
                 .get(2)
                 .ok_or_else(|| index_error("tuple index out of range"))?;
             if *z != BigInt::from(0_u8) {
-                let repr = devices.physical_device_repr(&placement.device)?;
+                let repr = devices.physical_device_repr(&device)?;
                 return Err(assertion_error(repr));
             }
-            Some((&placement.core_on_chip, &min_core, output_shape[2]))
+            let core = devices.physical_core_on_chip_for_device(&device)?;
+            Some((core, min_core.clone(), output_shape[2]))
         } else if device_kind == _TPU_7X
             || device_kind == _TPU_7
             || device_kind == _TPU_8I
             || ((device_kind == _TPU_V5P || device_kind == _TPU_V5)
                 && cores_per_chip == BigInt::from(2_u8))
         {
+            let core = devices.physical_core_on_chip_for_device(&device)?;
             Some((
-                &placement.core_on_chip,
-                &min_core,
+                core,
+                min_core.clone(),
                 *output_shape.last().expect("core axis exists"),
             ))
         } else {
-            if placement.core_on_chip != BigInt::from(0_u8) {
-                let diagnostic_core = devices.physical_core_for_device(&placement.device)?;
-                let repr = devices.physical_device_repr(&placement.device)?;
+            let core = devices.physical_core_on_chip_for_device(&device)?;
+            if core != BigInt::from(0_u8) {
+                let diagnostic_core = devices.physical_core_for_device(&device)?;
+                let repr = devices.physical_device_repr(&device)?;
                 return Err(assertion_error(format!(
                     "Creating meshes for TPU >v3 requires one device per chip (\"megacore\" mode). Got device id {diagnostic_core} for a device of kind {device_kind}: {repr}."
                 )));
             }
             None
         };
-        let index = physical_place_index(&output_shape, &placement.coords, &min_coords, core_axis)?;
-        slots[index] = Some(placement.device);
+        let indices = physical_place_index(&output_shape, &coords, &min_coords, core_axis)?;
+        slots[IxDyn(&indices)] = Some(device);
     }
 
     let mut has_hole = false;
-    for slot in &slots {
+    for slot in slots.iter() {
         match slot {
             None => has_hole = true,
             Some(device) => {
