@@ -969,6 +969,36 @@ impl PjrtClient {
             .map_or(ptr::null_mut(), NonNull::as_ptr)
     }
 
+    pub(crate) fn api_view(&self) -> &PjrtApi<'static> {
+        &self.inner.api
+    }
+
+    pub(crate) fn clone_handle(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+        }
+    }
+
+    pub(crate) fn call_operation<A>(
+        &self,
+        operation: unsafe extern "C" fn(*mut A) -> *mut PJRT_Error,
+        args: &mut A,
+        name: &'static str,
+    ) -> Result<(), PjrtClientError> {
+        self.inner.call(operation, args, name)
+    }
+
+    pub(crate) fn convert_operation_result(
+        &self,
+        raw: *mut PJRT_Error,
+    ) -> Result<(), PjrtClientError> {
+        let errors = unsafe { error_api(&self.inner.api) }.map_err(PjrtClientError::from)?;
+        match unsafe { errors.convert_result(raw) }? {
+            None => Ok(()),
+            Some(error) => Err(PjrtClientError::Native(Box::new(error))),
+        }
+    }
+
     /// Relinquish this client handle. Native destruction is deferred when a
     /// device handle still retains the shared owner.
     pub fn destroy(self) {

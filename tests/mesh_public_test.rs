@@ -1,7 +1,7 @@
 use std::cell::{Cell, RefCell};
 use std::rc::Rc;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::mesh_utils::{
@@ -232,8 +232,36 @@ fn ids(mesh: &DeviceGrid<Arc<Device>>) -> Vec<usize> {
         .collect()
 }
 
+static PUBLIC_REGISTRY_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+struct PublicRegistryTestGuard {
+    _lock: MutexGuard<'static, ()>,
+    registry: jax::_src::mesh_utils::DeviceKindHandlerRegistry,
+}
+
+fn public_registry_test_guard() -> PublicRegistryTestGuard {
+    let lock = PUBLIC_REGISTRY_TEST_LOCK.get_or_init(|| Mutex::new(()));
+    let lock = match lock.lock() {
+        Ok(lock) => lock,
+        Err(poisoned) => poisoned.into_inner(),
+    };
+    let registry = jax::experimental::mesh_utils::device_kind_handler_dict();
+    registry.restore_defaults();
+    PublicRegistryTestGuard {
+        _lock: lock,
+        registry,
+    }
+}
+
+impl Drop for PublicRegistryTestGuard {
+    fn drop(&mut self) {
+        self.registry.restore_defaults();
+    }
+}
+
 #[test]
 fn public_dispatch_preserves_generic_order_and_bigint_product_gate() {
+    let _guard = public_registry_test_guard();
     let devices = Devices::new("cpu", None, &[9, 3]);
     let mesh =
         jax::experimental::mesh_utils::create_device_mesh(&[2_usize], &devices, false, false)
@@ -254,6 +282,7 @@ fn public_dispatch_preserves_generic_order_and_bigint_product_gate() {
 
 #[test]
 fn public_shape_conversion_precedes_explicit_device_length() {
+    let _guard = public_registry_test_guard();
     let devices = Devices::new("cpu", None, &[0]);
     let error =
         jax::experimental::mesh_utils::create_device_mesh(&InvalidShape, &devices, false, false)
@@ -268,6 +297,7 @@ fn public_shape_conversion_precedes_explicit_device_length() {
 
 #[test]
 fn public_last_device_attribute_errors_propagate() {
+    let _guard = public_registry_test_guard();
     let mut devices = Devices::new("cpu", None, &[0]);
     Arc::get_mut(&mut devices.values[0]).unwrap().kind_error =
         Some(SourceErrorClass::AttributeError);
@@ -280,6 +310,7 @@ fn public_last_device_attribute_errors_propagate() {
 
 #[test]
 fn public_platform_fallback_reads_platform_again_and_propagates_second_error() {
+    let _guard = public_registry_test_guard();
     let devices = Devices::new("cpu", None, &[0])
         .with_platform_error_on_second(SourceErrorClass::ProviderError);
     let error =
@@ -292,6 +323,7 @@ fn public_platform_fallback_reads_platform_again_and_propagates_second_error() {
 
 #[test]
 fn public_gpu_dispatch_stably_sorts_ids() {
+    let _guard = public_registry_test_guard();
     let devices = Devices::new("gpu", None, &[7, 1, 4]);
     let mesh =
         jax::experimental::mesh_utils::create_device_mesh(&[3_usize], &devices, false, false)
@@ -301,6 +333,7 @@ fn public_gpu_dispatch_stably_sorts_ids() {
 
 #[test]
 fn public_tpu_handler_precedes_platform_fallback() {
+    let _guard = public_registry_test_guard();
     let devices = Devices::new("tpu", Some("TPU v2"), &[0, 1, 2, 3, 4, 5, 6, 7]);
     let mesh =
         jax::experimental::mesh_utils::create_device_mesh(&[8_usize], &devices, false, false)
@@ -310,6 +343,7 @@ fn public_tpu_handler_precedes_platform_fallback() {
 
 #[test]
 fn public_tpu_fallback_passes_contiguous_and_split_flags() {
+    let _guard = public_registry_test_guard();
     let devices = Devices::new("tpu", Some("TPU v4"), &[0, 1, 2, 3]);
     let mesh =
         jax::experimental::mesh_utils::create_device_mesh(&[2_usize, 2], &devices, true, false)
@@ -337,6 +371,7 @@ fn public_tpu_fallback_passes_contiguous_and_split_flags() {
 
 #[test]
 fn experimental_registry_and_macro_share_public_dispatch() {
+    let _guard = public_registry_test_guard();
     assert_eq!(
         jax::experimental::mesh_utils::device_kind_handler_dict()
             .snapshot()
@@ -350,6 +385,7 @@ fn experimental_registry_and_macro_share_public_dispatch() {
 
 #[test]
 fn mutable_handler_registry_aliases_replaces_reenters_and_falls_through() {
+    let _guard = public_registry_test_guard();
     let registry = jax::experimental::mesh_utils::device_kind_handler_dict();
     let alias = jax::experimental::mesh_utils::device_kind_handler_dict();
     assert_eq!(registry.snapshot().len(), 11);
