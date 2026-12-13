@@ -992,10 +992,17 @@ impl PjrtClient {
         &self,
         raw: *mut PJRT_Error,
     ) -> Result<(), PjrtClientError> {
+        self.convert_operation_status(raw).map(|_| ())
+    }
+
+    pub(crate) fn convert_operation_status(
+        &self,
+        raw: *mut PJRT_Error,
+    ) -> Result<Option<Box<NativePjrtError>>, PjrtClientError> {
         let errors = unsafe { error_api(&self.inner.api) }.map_err(PjrtClientError::from)?;
         match unsafe { errors.convert_result(raw) }? {
-            None => Ok(()),
-            Some(error) => Err(PjrtClientError::Native(Box::new(error))),
+            None => Ok(None),
+            Some(error) => Ok(Some(Box::new(error))),
         }
     }
 
