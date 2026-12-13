@@ -1832,6 +1832,10 @@ impl<P: TraceWeakRefProvider> super::util::HashProtocol for OpaqueTraceState<P> 
             "unhashable type: 'OpaqueTraceState'",
         ))
     }
+
+    fn source_identity_token(&self) -> u64 {
+        Arc::as_ptr(&self.inner) as usize as u64
+    }
 }
 
 pub fn opaque_trace_state<P: TraceWeakRefProvider>(

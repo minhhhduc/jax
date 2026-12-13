@@ -1378,6 +1378,15 @@ where
 /// The error is therefore returned unchanged, including its class and cause.
 pub trait HashProtocol {
     fn source_hash(&self) -> Result<u64, SourceError>;
+
+    /// Stable source identity used when a hashable wrapper falls back after a
+    /// source hash failure. Identity-bearing adapters may override it.
+    fn source_identity_token(&self) -> u64
+    where
+        Self: Sized,
+    {
+        self as *const Self as usize as u64
+    }
 }
 
 /// The source-level equality protocol used by dynamic ordered collections.
@@ -1419,6 +1428,10 @@ where
 {
     fn source_hash(&self) -> Result<u64, SourceError> {
         T::source_hash(self)
+    }
+
+    fn source_identity_token(&self) -> u64 {
+        T::source_identity_token(self)
     }
 }
 
@@ -1617,10 +1630,6 @@ where
     }
 }
 
-fn identity_token<T>(value: &Arc<T>) -> u64 {
-    Arc::as_ptr(value) as usize as u64
-}
-
 struct HashableWrapperState<T> {
     x: Arc<T>,
     cached_hash: Option<u64>,
@@ -1724,7 +1733,7 @@ where
                 .expect("hashable wrapper state lock poisoned");
             (state.cached_hash, Arc::clone(&state.x))
         };
-        Ok(cached_hash.unwrap_or_else(|| identity_token(&x)))
+        Ok(cached_hash.unwrap_or_else(|| x.source_identity_token()))
     }
 }
 

@@ -9,7 +9,7 @@ use jax::_src::config::{Config, ConfigMetadata, NativeConfigProvider, NativeSlot
 use jax::_src::core::{
     AxisEnvProvider, TraceLeakProvider, TraceStateProvider, TraceWeakRefProvider, tracing_context,
 };
-use jax::_src::util::HashProtocol;
+use jax::_src::util::{HashProtocol, HashableWrapper};
 
 #[derive(Clone, Debug)]
 enum Value {
@@ -836,6 +836,9 @@ fn opaque_trace_state_constructor_alias_setter_and_hash_protocol() {
     let error = state.source_hash().unwrap_err();
     assert_eq!(error.class, jax::_src::core::SourceErrorClass::TypeError);
     assert_eq!(error.message, "unhashable type: 'OpaqueTraceState'");
+    let left = HashableWrapper::from_value(state.clone());
+    let right = HashableWrapper::from_value(state.clone());
+    assert_eq!(left.source_hash().unwrap(), right.source_hash().unwrap());
 
     // The explicit constructor is independent from the context query but
     // still uses the same provider-defined weak-reference equality.
