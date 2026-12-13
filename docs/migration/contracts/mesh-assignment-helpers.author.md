@@ -27,6 +27,16 @@ arithmetic, matching the internal NumPy `int64` product. Empty selections use
 the scalar identity one, which compares like NumPy's empty `float64` product.
 Ties use reverse lexicographic array order.
 
+Physical-shape equality retains exact integer semantics at the typed boundary:
+the implementation compares a nonnegative candidate with `usize` directly and
+does not narrow the physical shape through `i64`. This follows NumPy 2.0's
+integer-scalar rich-comparison path in
+[`scalarmath.c.src`](https://raw.githubusercontent.com/numpy/numpy/v2.0.0/numpy/_core/src/umath/scalarmath.c.src),
+which converts the scalar with `PyNumber_Index` and compares it to an exact
+`PyLong` using `PyObject_RichCompareBool` (lines 1818--1835). Consequently a
+physical shape wider than `int64` is an ordinary unequal value, not an
+`OverflowError`; negative candidates remain unequal to the nonnegative shape.
+
 ## `_generate_logical_mesh`
 
 The helper builds and validates the physical axis labels first, using ndarray

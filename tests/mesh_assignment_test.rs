@@ -123,6 +123,23 @@ fn preference_uses_source_index_diagnostics_at_typed_boundaries() {
     );
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn preference_compares_wide_physical_shape_without_i64_narrowing() {
+    let result = _prefer_first_logical_axis_assignment(
+        &Array1::from(vec![i64::MAX]),
+        &Array1::from(vec![-1_i64]),
+        &[usize::MAX],
+        &assignment(1, 1, &[1]),
+    )
+    .unwrap();
+
+    // NumPy's integer-scalar rich comparison compares exact Python integers;
+    // a shape wider than int64 is simply unequal to both candidates, after
+    // which the source's reverse-lexical tie breaker selects i64::MAX.
+    assert!(result);
+}
+
 #[test]
 fn generated_mesh_preserves_source_axis_sort_and_device_identity() {
     let physical = DeviceGrid::from_vec((0_i32..384).map(Arc::new).collect(), &[12, 4, 8]).unwrap();
