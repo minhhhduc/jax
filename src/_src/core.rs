@@ -16,6 +16,9 @@ use std::sync::{Arc, OnceLock, RwLock, Weak};
 use indexmap::IndexMap;
 use num_bigint::BigInt;
 
+use super::config::{
+    Config, ConfigError, ConfigMetadata, NativeConfigProvider, NativeSlot, State, StateOptions,
+};
 use super::deprecations::python_repr;
 pub use super::effects::Effects;
 use super::effects::{
@@ -905,6 +908,163 @@ impl fmt::Debug for Literal {
 /// the source attribute may contain any Python object, including falsey
 /// values.  Cloning the handle preserves the value's identity.
 pub type TraceTagValue = Arc<dyn Any>;
+
+/// Narrow provider operations needed to preserve opaque tracing-state
+/// identity without introducing a second TLS or global store.
+pub trait TraceStateProvider: NativeConfigProvider {
+    fn weak_ref(&self, value: &Self::Value) -> Result<Self::Value, Self::Error>;
+    fn same_identity(&self, left: &Self::Value, right: &Self::Value) -> Result<bool, Self::Error>;
+    fn none_value(&self) -> Self::Value;
+}
+
+/// The three config-backed values that form one source tracing context.
+pub struct TracingContext<P: TraceStateProvider> {
+    provider: Arc<P>,
+    trace_state: State<P>,
+    trace_state_strong_ref: State<P>,
+    axis_env_state: State<P>,
+    eval_trace: P::Value,
+    top_axis_env: P::Value,
+}
+
+impl<P: TraceStateProvider> Clone for TracingContext<P> {
+    fn clone(&self) -> Self {
+        Self {
+            provider: Arc::clone(&self.provider),
+            trace_state: self.trace_state.clone(),
+            trace_state_strong_ref: self.trace_state_strong_ref.clone(),
+            axis_env_state: self.axis_env_state.clone(),
+            eval_trace: self.eval_trace.clone(),
+            top_axis_env: self.top_axis_env.clone(),
+        }
+    }
+}
+
+impl<P: TraceStateProvider> TracingContext<P> {
+    pub fn new(
+        config: &Config<P>,
+        eval_trace: P::Value,
+        top_axis_env: P::Value,
+    ) -> Result<Self, ConfigError<P::Error>> {
+        let provider = Arc::clone(config.provider());
+        let weak_eval_trace = provider
+            .weak_ref(&eval_trace)
+            .map_err(ConfigError::Provider)?;
+        let trace_state = config.register_state(
+            "trace_state",
+            weak_eval_trace,
+            StateOptions {
+                metadata: ConfigMetadata {
+                    include_in_jit_key: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )?;
+        let trace_state_strong_ref = config.register_state(
+            "trace_state_strong_ref",
+            eval_trace.clone(),
+            StateOptions::default(),
+        )?;
+        let axis_env_state = config.register_state(
+            "axis_env_state",
+            top_axis_env.clone(),
+            StateOptions {
+                metadata: ConfigMetadata {
+                    include_in_jit_key: true,
+                    include_in_trace_context: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            },
+        )?;
+        Ok(Self {
+            provider,
+            trace_state,
+            trace_state_strong_ref,
+            axis_env_state,
+            eval_trace,
+            top_axis_env,
+        })
+    }
+
+    pub fn trace_state(&self) -> &State<P> {
+        &self.trace_state
+    }
+
+    pub fn trace_state_strong_ref(&self) -> &State<P> {
+        &self.trace_state_strong_ref
+    }
+
+    pub fn axis_env_state(&self) -> &State<P> {
+        &self.axis_env_state
+    }
+
+    pub fn trace(&self) -> Result<P::Value, ConfigError<P::Error>> {
+        self.trace_state_strong_ref.value()
+    }
+
+    pub fn axis_env(&self) -> Result<P::Value, ConfigError<P::Error>> {
+        self.axis_env_state.value()
+    }
+
+    pub fn is_top_level(&self) -> Result<bool, ConfigError<P::Error>> {
+        let trace = self.trace()?;
+        if !self
+            .provider
+            .same_identity(&trace, &self.eval_trace)
+            .map_err(ConfigError::Provider)?
+        {
+            return Ok(false);
+        }
+        let axis_env = self.axis_env()?;
+        self.provider
+            .same_identity(&axis_env, &self.top_axis_env)
+            .map_err(ConfigError::Provider)
+    }
+
+    pub fn is_empty(&self) -> Result<bool, ConfigError<P::Error>> {
+        let trace = self.trace()?;
+        Ok(self.provider.is_none(&trace))
+    }
+
+    pub fn set_trace(&self, trace: Option<P::Value>) -> Result<(), ConfigError<P::Error>> {
+        let strong_value = trace
+            .as_ref()
+            .cloned()
+            .unwrap_or_else(|| self.provider.none_value());
+        self.trace_state_strong_ref
+            .set_local(NativeSlot::Value(strong_value))?;
+        let weak_value = match trace.as_ref() {
+            Some(trace) => self
+                .provider
+                .weak_ref(trace)
+                .map_err(ConfigError::Provider)?,
+            None => self.provider.none_value(),
+        };
+        self.trace_state.set_local(NativeSlot::Value(weak_value))?;
+        Ok(())
+    }
+
+    pub fn set_axis_env(&self, axis_env: P::Value) -> Result<(), ConfigError<P::Error>> {
+        self.axis_env_state.set_local(NativeSlot::Value(axis_env))
+    }
+
+    pub fn reset(&self) -> Result<(), ConfigError<P::Error>> {
+        self.trace_state.set_local(NativeSlot::Unset)?;
+        self.trace_state_strong_ref.set_local(NativeSlot::Unset)?;
+        self.axis_env_state.set_local(NativeSlot::Unset)?;
+        Ok(())
+    }
+}
+
+pub fn tracing_context<P: TraceStateProvider>(
+    config: &Config<P>,
+    eval_trace: P::Value,
+    top_axis_env: P::Value,
+) -> Result<TracingContext<P>, ConfigError<P::Error>> {
+    TracingContext::new(config, eval_trace, top_axis_env)
+}
 
 #[derive(Debug)]
 struct TraceTagIdentity {
