@@ -109,6 +109,14 @@ The fixed catalog contains the exact source-required entries:
 * component `Microsoft.VisualStudio.Component.Windows11SDK.26100`, catalog
   version `17.14.36101.25`, depending on that SDK package.
 
+Following the dependency names from both selected components through the same
+fixed catalog (deduplicating package identity plus payload file names) gives
+420 package records, 1,355,157,065 downloaded payload bytes, and
+2,496,303,589 target-drive bytes where the manifest exposes an install-size
+field. This is a manifest-derived upper-bound estimate for the selected
+component closure, not a claim that setup has been run; packages with no
+manifest install-size field are excluded from the target-drive sum.
+
 The fixed catalog file is 18,463,968 bytes locally (SHA-256
 `6274b4b7b4e5d7dd1ed147fb21a898fb1181fa0ed13e785472b06ef6e004fe6d`) and
 contains an embedded Microsoft signature timestamped `2025-05-21T10:00:23`.
