@@ -917,6 +917,21 @@ pub trait TraceStateProvider: NativeConfigProvider {
     fn none_value(&self) -> Self::Value;
 }
 
+/// Required native/GC seam for source leak-checking trace scopes. There is no
+/// fallback: leak checking cannot claim success without these operations.
+pub trait TraceLeakProvider: TraceStateProvider {
+    fn check_tracer_leaks_enabled(&self) -> Result<bool, Self::Error>;
+    fn invalidate_trace(&self, trace: &Self::Value) -> Result<(), Self::Error>;
+    fn dereference_weak(&self, weak: &Self::Value) -> Result<Option<Self::Value>, Self::Error>;
+    fn find_leaked_tracers(&self, live_trace: &Self::Value) -> Result<Self::Value, Self::Error>;
+    fn value_truthy(&self, value: &Self::Value) -> Result<bool, Self::Error>;
+    fn leaked_tracer_error(
+        &self,
+        live_trace: &Self::Value,
+        leaked_tracers: &Self::Value,
+    ) -> Result<String, Self::Error>;
+}
+
 /// The three config-backed values that form one source tracing context.
 pub struct TracingContext<P: TraceStateProvider> {
     provider: Arc<P>,
@@ -1075,6 +1090,8 @@ pub fn tracing_context<P: TraceStateProvider>(
 pub enum TraceContextError<E> {
     Config(ConfigError<E>),
     MissingPrevious,
+    MissingTrace,
+    LeakDetected(String),
 }
 
 impl<E: fmt::Display> fmt::Display for TraceContextError<E> {
@@ -1083,6 +1100,9 @@ impl<E: fmt::Display> fmt::Display for TraceContextError<E> {
             Self::Config(error) => error.fmt(formatter),
             Self::MissingPrevious => formatter
                 .write_str("'TakeCurrentTraceContextManager' object has no attribute 'prev'"),
+            Self::MissingTrace => formatter
+                .write_str("'SetCurrentTraceContextManager' object has no attribute 'trace'"),
+            Self::LeakDetected(message) => formatter.write_str(message),
         }
     }
 }
@@ -1091,7 +1111,7 @@ impl<E: Error + 'static> Error for TraceContextError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Config(error) => Some(error),
-            Self::MissingPrevious => None,
+            Self::MissingPrevious | Self::MissingTrace | Self::LeakDetected(_) => None,
         }
     }
 }
@@ -1175,6 +1195,185 @@ pub fn take_current_trace<P: TraceStateProvider>(
     context: TracingContext<P>,
 ) -> TakeCurrentTraceContextManager<P> {
     TakeCurrentTraceContextManager::new(context)
+}
+
+/// Source `set_current_trace` context manager. Leak checking is delegated to
+/// required provider hooks and never treated as an empty-success fallback.
+pub struct SetCurrentTraceContextManager<P: TraceLeakProvider> {
+    context: TracingContext<P>,
+    trace: Option<P::Value>,
+    check_leaks: bool,
+    prev: SharedTracePrevious<P>,
+}
+
+impl<P: TraceLeakProvider> Clone for SetCurrentTraceContextManager<P> {
+    fn clone(&self) -> Self {
+        Self {
+            context: self.context.clone(),
+            trace: self.trace.clone(),
+            check_leaks: self.check_leaks,
+            prev: Arc::clone(&self.prev),
+        }
+    }
+}
+
+impl<P: TraceLeakProvider> SetCurrentTraceContextManager<P> {
+    pub fn new(context: TracingContext<P>, trace: P::Value, check_leaks: bool) -> Self {
+        Self {
+            context,
+            trace: Some(trace),
+            check_leaks,
+            prev: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn enter(&mut self) -> Result<(), TraceContextError<P::Error>> {
+        let current = self.context.trace().map_err(TraceContextError::Config)?;
+        let previous = if self.context.provider.is_none(&current) {
+            None
+        } else {
+            Some(current)
+        };
+        let previous_handle = Arc::new(previous);
+        let old_previous = {
+            let mut previous_slot = self.prev.write().expect("trace context lock poisoned");
+            (*previous_slot).replace(previous_handle)
+        };
+        drop(old_previous);
+
+        let trace = self.trace.as_ref().ok_or(TraceContextError::MissingTrace)?;
+        let next = if self.context.provider.is_none(trace) {
+            None
+        } else {
+            Some(trace.clone())
+        };
+        self.context
+            .set_trace(next)
+            .map_err(TraceContextError::Config)
+    }
+
+    pub fn exit(
+        &mut self,
+        _exc_type: Option<&P::Value>,
+        _exc_value: Option<&P::Value>,
+        _traceback: Option<&P::Value>,
+    ) -> Result<(), TraceContextError<P::Error>> {
+        let previous_handle = {
+            let previous_slot = self.prev.read().expect("trace context lock poisoned");
+            previous_slot
+                .as_ref()
+                .ok_or(TraceContextError::MissingPrevious)?
+                .clone()
+        };
+        let previous = (*previous_handle).clone();
+        self.context
+            .set_trace(previous)
+            .map_err(TraceContextError::Config)?;
+
+        if !self.check_leaks {
+            return Ok(());
+        }
+        let check_enabled = self
+            .context
+            .provider
+            .check_tracer_leaks_enabled()
+            .map_err(ConfigError::Provider)
+            .map_err(TraceContextError::Config)?;
+        if !check_enabled {
+            return Ok(());
+        }
+
+        let weak_trace = {
+            let trace = self.trace.as_ref().ok_or(TraceContextError::MissingTrace)?;
+            self.context
+                .provider
+                .invalidate_trace(trace)
+                .map_err(ConfigError::Provider)
+                .map_err(TraceContextError::Config)?;
+            self.context
+                .provider
+                .weak_ref(trace)
+                .map_err(ConfigError::Provider)
+                .map_err(TraceContextError::Config)?
+        };
+        // Match ``del self.trace`` only after both source operations above
+        // succeed, so provider failures preserve the attribute for retry.
+        let trace = self.trace.take().ok_or(TraceContextError::MissingTrace)?;
+        drop(trace);
+        let Some(live_trace) = self
+            .context
+            .provider
+            .dereference_weak(&weak_trace)
+            .map_err(ConfigError::Provider)
+            .map_err(TraceContextError::Config)?
+        else {
+            return Ok(());
+        };
+        let leaked_tracers = self
+            .context
+            .provider
+            .find_leaked_tracers(&live_trace)
+            .map_err(ConfigError::Provider)
+            .map_err(TraceContextError::Config)?;
+        if self
+            .context
+            .provider
+            .value_truthy(&leaked_tracers)
+            .map_err(ConfigError::Provider)
+            .map_err(TraceContextError::Config)?
+        {
+            let message = self
+                .context
+                .provider
+                .leaked_tracer_error(&live_trace, &leaked_tracers)
+                .map_err(ConfigError::Provider)
+                .map_err(TraceContextError::Config)?;
+            return Err(TraceContextError::LeakDetected(message));
+        }
+        Ok(())
+    }
+
+    pub fn context(&self) -> &TracingContext<P> {
+        &self.context
+    }
+}
+
+pub fn set_current_trace<P: TraceLeakProvider>(
+    context: TracingContext<P>,
+    trace: P::Value,
+    check_leaks: bool,
+) -> SetCurrentTraceContextManager<P> {
+    SetCurrentTraceContextManager::new(context, trace, check_leaks)
+}
+
+/// Return the current axis environment from the supplied tracing context.
+pub fn get_axis_env<P: TraceStateProvider>(
+    context: &TracingContext<P>,
+) -> Result<P::Value, ConfigError<P::Error>> {
+    context.axis_env()
+}
+
+/// Whether the tracing state is empty or already at the top-level context.
+/// The source short-circuits the top-level probe when the state is empty.
+pub fn trace_state_clean<P: TraceStateProvider>(
+    context: &TracingContext<P>,
+) -> Result<bool, ConfigError<P::Error>> {
+    if context.is_empty()? {
+        return Ok(true);
+    }
+    context.is_top_level()
+}
+
+/// Reset non-top-level tracing state and report whether it was already clean.
+pub fn reset_trace_state<P: TraceStateProvider>(
+    context: &TracingContext<P>,
+) -> Result<bool, ConfigError<P::Error>> {
+    if context.is_top_level()? {
+        Ok(true)
+    } else {
+        context.reset()?;
+        Ok(false)
+    }
 }
 
 #[derive(Debug)]

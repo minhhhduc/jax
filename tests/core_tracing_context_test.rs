@@ -5,13 +5,14 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use jax::_src::config::{Config, ConfigMetadata, NativeConfigProvider, NativeSlot};
-use jax::_src::core::{TraceStateProvider, tracing_context};
+use jax::_src::core::{TraceLeakProvider, TraceStateProvider, tracing_context};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Value {
     Object(Rc<String>),
     Weak(Rc<String>),
     None(Rc<()>),
+    Leaks(bool),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -33,7 +34,11 @@ struct ProviderState {
     metadata: Vec<ConfigMetadata>,
     events: Vec<String>,
     fail_weak: bool,
+    weak_ref_calls: usize,
+    fail_weak_call: Option<usize>,
     fail_set: Option<usize>,
+    check_leaks: bool,
+    leaks: bool,
 }
 
 struct Provider {
@@ -59,8 +64,20 @@ impl Provider {
         self.state.borrow_mut().fail_weak = value;
     }
 
+    fn fail_weak_call(&self, call: Option<usize>) {
+        self.state.borrow_mut().fail_weak_call = call;
+    }
+
     fn fail_set(&self, id: Option<usize>) {
         self.state.borrow_mut().fail_set = id;
+    }
+
+    fn set_check_leaks(&self, value: bool) {
+        self.state.borrow_mut().check_leaks = value;
+    }
+
+    fn set_leaks(&self, value: bool) {
+        self.state.borrow_mut().leaks = value;
     }
 
     fn record(&self, event: impl Into<String>) {
@@ -175,9 +192,12 @@ impl NativeConfigProvider for Provider {
 impl TraceStateProvider for Provider {
     fn weak_ref(&self, value: &Self::Value) -> Result<Self::Value, Self::Error> {
         self.record("weak_ref");
-        if self.state.borrow().fail_weak {
+        let mut state = self.state.borrow_mut();
+        state.weak_ref_calls += 1;
+        if state.fail_weak || state.fail_weak_call == Some(state.weak_ref_calls) {
             return Err(ProviderError("weakref failed"));
         }
+        drop(state);
         match value {
             Value::Object(value) => Ok(Value::Weak(Rc::clone(value))),
             _ => Err(ProviderError("not an object")),
@@ -196,6 +216,48 @@ impl TraceStateProvider for Provider {
 
     fn none_value(&self) -> Self::Value {
         Value::None(Rc::new(()))
+    }
+}
+
+impl TraceLeakProvider for Provider {
+    fn check_tracer_leaks_enabled(&self) -> Result<bool, Self::Error> {
+        self.record("check_leaks");
+        Ok(self.state.borrow().check_leaks)
+    }
+
+    fn invalidate_trace(&self, _trace: &Self::Value) -> Result<(), Self::Error> {
+        self.record("invalidate");
+        Ok(())
+    }
+
+    fn dereference_weak(&self, weak: &Self::Value) -> Result<Option<Self::Value>, Self::Error> {
+        self.record("deref");
+        match weak {
+            Value::Weak(value) => Ok(Some(Value::Object(Rc::clone(value)))),
+            _ => Ok(None),
+        }
+    }
+
+    fn find_leaked_tracers(&self, _live_trace: &Self::Value) -> Result<Self::Value, Self::Error> {
+        self.record("find_leaks");
+        Ok(Value::Leaks(self.state.borrow().leaks))
+    }
+
+    fn value_truthy(&self, value: &Self::Value) -> Result<bool, Self::Error> {
+        self.record("truthy");
+        match value {
+            Value::Leaks(value) => Ok(*value),
+            _ => Err(ProviderError("invalid leak value")),
+        }
+    }
+
+    fn leaked_tracer_error(
+        &self,
+        _live_trace: &Self::Value,
+        _leaked_tracers: &Self::Value,
+    ) -> Result<String, Self::Error> {
+        self.record("leak_error");
+        Ok("leaked tracers".to_owned())
     }
 }
 
@@ -361,6 +423,128 @@ fn take_current_trace_clones_share_mutable_previous_slot() {
     manager.exit(None, None, None).unwrap();
     assert_eq!(context.trace().unwrap(), replacement);
     assert_ne!(context.trace().unwrap(), eval);
+}
+
+#[test]
+fn set_current_trace_restores_before_optional_leak_checks_in_source_order() {
+    let (provider, context, eval, _) = context();
+    provider.set_check_leaks(true);
+    let trace = object("set-trace");
+    let mut manager =
+        jax::macros::_src::core::set_current_trace!(context.clone(), trace.clone(), true);
+    manager.enter().unwrap();
+    assert_eq!(context.trace().unwrap(), trace);
+    provider.clear_events();
+    manager.exit(None, None, None).unwrap();
+    let events = provider.events();
+    assert_eq!(context.trace().unwrap(), eval);
+    assert_eq!(
+        events,
+        [
+            "set:1:value",
+            "weak_ref",
+            "set:0:value",
+            "check_leaks",
+            "invalidate",
+            "weak_ref",
+            "deref",
+            "find_leaks",
+            "truthy",
+        ]
+    );
+}
+
+#[test]
+fn set_current_trace_does_not_probe_leaks_when_disabled_and_clone_prev_aliases() {
+    let (provider, context, eval, _) = context();
+    let trace = object("set-trace");
+    let mut manager = jax::_src::core::set_current_trace(context.clone(), trace.clone(), false);
+    manager.enter().unwrap();
+    let mut alias = manager.clone();
+    let replacement = object("replacement");
+    context.set_trace(Some(replacement.clone())).unwrap();
+    alias.enter().unwrap();
+    manager.exit(None, None, None).unwrap();
+    assert_eq!(context.trace().unwrap(), replacement);
+    manager.exit(None, None, None).unwrap();
+    assert_eq!(context.trace().unwrap(), replacement);
+    assert_ne!(context.trace().unwrap(), eval);
+    assert!(!provider.events().iter().any(|event| event == "check_leaks"));
+}
+
+#[test]
+fn set_current_trace_leak_error_consumes_trace_and_preserves_restore() {
+    let (provider, context, eval, _) = context();
+    provider.set_check_leaks(true);
+    provider.set_leaks(true);
+    let mut manager = jax::_src::core::set_current_trace(context.clone(), object("leaky"), true);
+    manager.enter().unwrap();
+    let error = manager.exit(None, None, None).unwrap_err();
+    assert_eq!(error.to_string(), "leaked tracers");
+    assert_eq!(context.trace().unwrap(), eval);
+    let missing = manager.exit(None, None, None).unwrap_err();
+    assert_eq!(
+        missing.to_string(),
+        "'SetCurrentTraceContextManager' object has no attribute 'trace'"
+    );
+}
+
+#[test]
+fn set_current_trace_preserves_trace_when_leak_weakref_fails() {
+    let (provider, context, eval, _) = context();
+    provider.set_check_leaks(true);
+    let mut manager = jax::_src::core::set_current_trace(context.clone(), object("leaky"), true);
+    manager.enter().unwrap();
+    provider.fail_weak_call(Some(4));
+
+    assert!(manager.exit(None, None, None).is_err());
+    assert_eq!(context.trace().unwrap(), eval);
+
+    // The failed provider operation occurred before source `del self.trace`;
+    // a retry therefore still reaches the leak-checking path.
+    provider.fail_weak_call(None);
+    manager.exit(None, None, None).unwrap();
+}
+
+#[test]
+fn axis_env_clean_and_reset_helpers_preserve_source_order() {
+    let (provider, context, eval, axis) = context();
+
+    provider.clear_events();
+    assert_eq!(jax::_src::core::get_axis_env(&context).unwrap(), axis);
+    assert_eq!(provider.events(), ["get:2"]);
+
+    context.set_trace(None).unwrap();
+    provider.clear_events();
+    assert!(jax::macros::_src::core::trace_state_clean!(&context).unwrap());
+    assert_eq!(provider.events(), ["get:1"]);
+
+    let replacement = object("replacement");
+    context.set_trace(Some(replacement)).unwrap();
+    provider.clear_events();
+    assert!(!jax::_src::core::trace_state_clean(&context).unwrap());
+    assert_eq!(provider.events(), ["get:1", "get:1", "same_identity"]);
+
+    provider.clear_events();
+    assert!(!jax::macros::_src::core::reset_trace_state!(&context).unwrap());
+    assert_eq!(
+        provider.events(),
+        [
+            "get:1",
+            "same_identity",
+            "set:0:unset",
+            "set:1:unset",
+            "set:2:unset"
+        ]
+    );
+    assert_eq!(context.trace().unwrap(), eval);
+
+    provider.clear_events();
+    assert!(jax::_src::core::reset_trace_state(&context).unwrap());
+    assert_eq!(
+        provider.events(),
+        ["get:1", "same_identity", "get:2", "same_identity"]
+    );
 }
 
 #[test]

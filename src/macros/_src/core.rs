@@ -145,6 +145,26 @@ macro_rules! take_current_trace {
 }
 
 #[macro_export]
+macro_rules! set_current_trace {
+    ($context:expr, $trace:expr, $check_leaks:expr $(,)?) => {{ $crate::_src::core::set_current_trace($context, $trace, $check_leaks) }};
+}
+
+#[macro_export]
+macro_rules! get_axis_env {
+    ($context:expr $(,)?) => {{ $crate::_src::core::get_axis_env($context) }};
+}
+
+#[macro_export]
+macro_rules! trace_state_clean {
+    ($context:expr $(,)?) => {{ $crate::_src::core::trace_state_clean($context) }};
+}
+
+#[macro_export]
+macro_rules! reset_trace_state {
+    ($context:expr $(,)?) => {{ $crate::_src::core::reset_trace_state($context) }};
+}
+
+#[macro_export]
 macro_rules! trace_stage_value {
     ($trace:expr, $value:expr $(,)?) => {{ $crate::_src::core::trace_stage_value($trace, $value) }};
 }
@@ -206,12 +226,13 @@ macro_rules! _generic_effectful_abstract_eval {
 
 pub use crate::{
     _effect_free_abstract_eval, _generic_effectful_abstract_eval, canonicalize_dim,
-    canonicalize_shape, clean_up_dead_vars, gensym, is_constant_dim, is_dim, is_symbolic_dim,
-    jaxprs_in_params, last_used, mem_kind_to_space, mem_space_to_kind, primitive,
+    canonicalize_shape, clean_up_dead_vars, gensym, get_axis_env, is_constant_dim, is_dim,
+    is_symbolic_dim, jaxprs_in_params, last_used, mem_kind_to_space, mem_space_to_kind, primitive,
     primitive_abstract_eval, primitive_call_impl, primitive_def_abstract_eval,
     primitive_def_effectful_abstract_eval, primitive_def_effectful_abstract_eval2,
     primitive_def_impl, primitive_get_abstract_eval, primitive_get_bind_params, primitive_get_impl,
-    primitive_is_high, primitive_ref, primitive_to_lojax, subjaxprs, take_current_trace, trace_new,
-    trace_process_custom_jvp_call, trace_process_custom_vjp_call, trace_process_primitive,
-    trace_stage_value, trace_tag, trace_weak, tracing_context,
+    primitive_is_high, primitive_ref, primitive_to_lojax, reset_trace_state, set_current_trace,
+    subjaxprs, take_current_trace, trace_new, trace_process_custom_jvp_call,
+    trace_process_custom_vjp_call, trace_process_primitive, trace_stage_value, trace_state_clean,
+    trace_tag, trace_weak, tracing_context,
 };
