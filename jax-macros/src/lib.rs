@@ -560,27 +560,52 @@ pub fn immutable(attr: TokenStream, item: TokenStream) -> TokenStream {
     // external crate through that documented path.
     let root = quote!(::jax);
     let ident = item.ident.clone();
+    let source_span = ident.span().unwrap();
+    let declaration = format!(
+        "{}:{}:{}",
+        source_span.file(),
+        source_span.line(),
+        source_span.column()
+    );
     let (impl_generics, type_generics, where_clause) = item.generics.split_for_impl();
     quote! {
         #item
 
         impl #impl_generics #ident #type_generics #where_clause {
             #[doc(hidden)]
+            pub fn __immutable_class__() -> #root::_src::util::ImmutableClassDescriptor {
+                #root::_src::util::immutable(
+                    #root::_src::util::immutable_class_descriptor(
+                        #root::_src::custom_api_util::ClassToken::source(
+                            stringify!(#ident),
+                            #declaration,
+                        ),
+                    ),
+                )
+            }
+
+            #[doc(hidden)]
             pub fn __deepcopy__<M>(
                 value: &::std::sync::Arc<Self>,
                 _memo: &M,
             ) -> ::std::sync::Arc<Self> {
-                #root::_src::util::immutable_deepcopy(value)
+                Self::__immutable_class__()
+                    .deepcopy(value, _memo)
+                    .expect("immutable protocol is installed")
             }
 
             #[doc(hidden)]
             pub fn __getstate__(&self) -> Option<#root::_src::core::CoreIrValue> {
-                #root::_src::util::immutable_getstate(self)
+                Self::__immutable_class__()
+                    .getstate(self)
+                    .expect("immutable protocol is installed")
             }
 
             #[doc(hidden)]
             pub fn __setstate__(&self, state: Option<#root::_src::core::CoreIrValue>) {
-                #root::_src::util::immutable_setstate(self, state)
+                Self::__immutable_class__()
+                    .setstate(self, state)
+                    .expect("immutable protocol is installed");
             }
 
             #[doc(hidden)]
@@ -589,7 +614,7 @@ pub fn immutable(attr: TokenStream, item: TokenStream) -> TokenStream {
                 name: &str,
                 _value: V,
             ) -> Result<(), #root::_src::core::SourceError> {
-                #root::_src::util::immutable_setattr(name)
+                Self::__immutable_class__().setattr(self, name, _value)
             }
 
             #[doc(hidden)]
@@ -597,7 +622,7 @@ pub fn immutable(attr: TokenStream, item: TokenStream) -> TokenStream {
                 &self,
                 name: &str,
             ) -> Result<(), #root::_src::core::SourceError> {
-                #root::_src::util::immutable_delattr(name)
+                Self::__immutable_class__().delattr(self, name)
             }
         }
     }

@@ -1,8 +1,10 @@
 use std::sync::Arc;
 
 use jax::_src::core::{CoreIrValue, SourceErrorClass};
+use jax::_src::custom_api_util::ClassToken;
 use jax::_src::util::{
-    immutable, immutable_deepcopy, immutable_delattr, immutable_getstate, immutable_setattr,
+    ImmutableClassDescriptor, immutable, immutable_class_descriptor, immutable_deepcopy,
+    immutable_delattr, immutable_getstate, immutable_setattr,
 };
 
 #[jax::_src::util::immutable]
@@ -62,9 +64,29 @@ fn function_and_bang_forms_return_the_same_identity() {
         name: "same".to_owned(),
         value: 3,
     });
-    let direct = immutable(Arc::clone(&value));
-    let bang = jax::macros::_src::util::immutable!(Arc::clone(&value));
-    assert!(Arc::ptr_eq(&value, &direct));
-    assert!(Arc::ptr_eq(&value, &bang));
+    let token = ClassToken::source("ImmutableRuntimeClass", "immutable-test-runtime");
+    let descriptor = immutable_class_descriptor(token);
+    let alias = descriptor.clone();
+    assert_eq!(descriptor.class_token(), token);
+    assert!(!descriptor.is_installed());
+    let direct = immutable(descriptor.clone());
+    assert!(direct.is_installed());
+    assert!(alias.is_installed());
+    assert_eq!(direct.identity(), alias.identity());
+    let copied = direct.deepcopy(&value, &()).unwrap();
+    assert!(Arc::ptr_eq(&value, &copied));
+    assert!(direct.getstate(&*value).unwrap().is_none());
+    assert!(direct.setstate(&*value, None).is_ok());
+    assert_eq!(
+        direct.setattr(&*value, "field", 1_u64).unwrap_err().class,
+        SourceErrorClass::AttributeError
+    );
+    assert_eq!(
+        direct.delattr(&*value, "field").unwrap_err().class,
+        SourceErrorClass::AttributeError
+    );
+    let bang = jax::macros::_src::util::immutable!(alias);
+    assert!(bang.is_installed());
     assert!(immutable_getstate(&*value).is_none());
+    let _: ImmutableClassDescriptor = bang;
 }
