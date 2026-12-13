@@ -1,6 +1,6 @@
 ﻿# Requirements: JAX for Rust
 
-Status: translating all Python to Rust without using Python is confirmed. The user selected native Windows CPU as the initial platform and diagnostic process termination for malformed PJRT callback-error factories.
+Status: translating all Python to Rust without using Python is confirmed. The user selected Windows CPU directly with GCC/G++ (MSYS2 MinGW), unchanged native sources, and diagnostic process termination for malformed PJRT callback-error factories. Visual Studio/MSVC installation is not selected.
 
 Architecture documentation: [docs/architectures](architectures/README.md).
 
@@ -33,7 +33,7 @@ The final target covers the entire agreed API scope, beyond a subset such as `ji
 | ID | Requirement |
 | --- | --- |
 | R-01 | Translate all baseline JAX Python into Rust: public/internal APIs, experimental APIs, wrappers, plugins, tests, executable fixtures, build logic, CI scripts, tools, benchmarks, and examples. |
-| R-02 | Preserve non-Python components and native implementations. Do not rewrite backend algorithms in Rust. |
+| R-02 | Preserve non-Python components and native implementations. Keep original JAX/XLA native C/C++, headers and build files unchanged; do not patch them to force compiler compatibility or rewrite backend algorithms in Rust. If the selected toolchain cannot build the unchanged native code, report the concrete incompatibility before choosing a workaround. |
 | R-03 | Python wrappers that handle arguments, types, tracing, or orchestration require Rust equivalents. Calling native code does not place an entire wrapper outside the translation scope. |
 | R-04 | Keep upstream reference source separate from the project's implementation. |
 | R-05 | Store analysis data in `/.gitnexus/` and `/.degraph/` at the workspace root, outside `/jax/`. |
@@ -53,6 +53,7 @@ The final target covers the entire agreed API scope, beyond a subset such as `ji
 | R-19 | When the handling of a source construct or dependency is unresolved, ask the user before choosing a solution. This explicitly includes imports such as NumPy: do not silently remove them, select a replacement library, or change their behavior. Keep dependent work pending while continuing independent work. Existing source-defined, established technical decisions remain usable. |
 | R-20 | The Rust JAX implementation must be independent of external NumPy; porting the NumPy library is outside this project. JAX's own `jax.numpy` remains fully in scope and must preserve JAX tracing, transformation, and native execution behavior. Investigate individual external-NumPy usages in JAX to preserve their required behavior without adding a NumPy runtime; ask the user when the handling is unresolved. |
 | R-21 | For the external NumPy host-array operations used by `mesh_utils.py`, use Rust `ndarray` for the array operations and a thin `DeviceGrid` wrapper for JAX-specific identity, provider, and compatibility behavior. Reuse ndarray reshape, transpose, views, strides, and indexing instead of writing a new array engine. Preserve source view/copy behavior, device identity, errors, conversion order, and integer arithmetic semantics through the wrapper. This user-approved boundary does not port or require NumPy, replace `jax.numpy`, or implement a traced JAX array or native backend. |
+| R-22 | Use the existing GCC/G++ Windows GNU toolchain for the initial Windows CPU investigation/build. Do not install or silently substitute Visual Studio/MSVC/Windows SDK or another platform/compiler. Native source edits and unapproved compatibility shims are not a fallback; investigate and ask when unchanged-source compatibility is unresolved. |
 
 ## Functional areas to inventory
 
@@ -99,7 +100,7 @@ The following criteria are proposals to finalize alongside the design:
 
 | ID | User decision | Impact |
 | --- | --- | --- |
-| Q-04 | Windows CPU directly is the first real native backend target; the user chose direct Windows over Linux through WSL on 2026-12-13. | Investigate and build a Python-free Windows PJRT CPU artifact. This sets initial priority, not completion or exclusion of remaining JAX backend code. Compiler, DLL dependency closure and build feasibility still require evidence. |
+| Q-04 | Windows CPU directly is the first real native backend target; the user subsequently specified GCC/G++ and reiterated unchanged native code on 2026-12-13. | Investigate the unchanged-source Python-free Windows GNU route. This sets initial priority, not completion or exclusion of remaining JAX backend code. Do not substitute the earlier MSVC proposal; DLL dependency closure and build feasibility still require evidence. |
 | Q-06 | If a native PJRT callback cannot materialize an error because its factory is absent or invalid, terminate the process with a diagnostic; confirmed on 2026-12-13. | Do not return null as false success or invent a foreign error allocator. The client/device branch can proceed to fresh integration verification under this policy; the decision alone is not technical or backend acceptance. |
 
 Resolved Q-05 scope: the user confirmed that external NumPy is not to be

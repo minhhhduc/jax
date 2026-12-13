@@ -7,24 +7,26 @@ there is no whole-project completion claim.
 
 ## Current state
 
-Current integrated source checkpoint: `6acf2d68b5674384ad2c4d0df20dd4616f3ec0ce`.
-The workspace passes **582 tests across 65 result summaries**, formatting and
-strict workspace Clippy. All **148 hashed source paths** match before and
-after verification. The reviewed SourceMap field-kind/live-alias batch and
-its current-group identity fix are integrated. Direct PJRT client/device
+Current integrated source checkpoint: `eb13c6efc52861e00460042cda87959568dbfd1f`.
+The workspace passes **596 tests across 66 result summaries**, formatting and
+strict workspace Clippy. All **149 hashed source paths** match before and
+after verification. Reviewed SourceMap generator state/error order, optional
+VLQ EOF and the shared dataclass mapping are integrated, along with the two
+mesh preference/generation helpers and their provider-order/diagnostic fixes.
+Direct PJRT client/device
 bindings, callbacks and loader leases are also integrated under the confirmed
-diagnostic-termination policy. Their native source is byte-identical to the
+diagnostic-termination policy. Their Rust bindings and C fixtures are byte-identical to the
 previously reviewed `work/pjrt-native` candidate; C fixtures establish bounded
 ABI/ownership behavior, not a real CPU backend.
 Receipt:
-`.gitnexus/rust-jax/leader-workspace-source-native-integrated-summary-20261213.json`.
+`.gitnexus/rust-jax/leader-workspace-source-fidelity-integrated-summary-20261213.json`.
 
-The guarded Rust index contains all **132 Rust files**, 445 indexed files and
-8,790 nodes. Local MCP gates report zero cycles/excluded paths and thirty-one
+The guarded Rust index contains all **133 Rust files**, 456 indexed files and
+8,893 nodes. Local MCP gates report zero cycles/excluded paths and thirty-three
 exact helper/proc-macro contexts. GenericEffect incoming calls remain a lower
 bound across nine Effect implementations. Upstream index/reference checksums
 are preserved. Receipt:
-`.gitnexus/rust-jax/leader-source-native-integrated-gates-verified-20261213.json`.
+`.gitnexus/rust-jax/leader-source-fidelity-integrated-gates-verified-20261213.json`.
 These structural checks do not establish absence of semantic findings.
 
 Further review of the earlier `d667560` snapshot found DeviceGrid axis-zero
@@ -50,31 +52,45 @@ MCP operations passed; every persisted node/edge and the immutable reference
 were verified. Receipt: `.degraph/mesh-topology-completion-20261213-verified.json`;
 scope: [mesh gate](reviews/mesh-topology-completion-20261213.review.md).
 
-Latest verified canonical state: **327 deactive / 285,207 active nodes** and
-**309 deactive / 354,838 active edges**, revision
-`0c91ecca50689463d10574ad88379960b92a00656ab5595fc25b8546df663122`.
+Root subsequently closed only the two reviewed assignment helper subtrees,
+adding 24 nodes with six crossing edges. Both MCP mutations and the complete
+persisted node/edge verification passed, preserving the immutable reference.
+Receipt: `.degraph/mesh-assignment-completion-20261213-verified.json`;
+scope: [assignment gate](reviews/mesh-assignment-completion-20261213.review.md).
+
+Latest verified canonical state: **351 deactive / 285,183 active nodes** and
+**331 deactive / 354,816 active edges**, revision
+`db1e542eb0af95494dd1eeb2879b29bac7135c3f9e93463c77d43461e728356c`.
 Working SHA-256:
-`dde75b42933d176beff78f71ceabed03fe926843dbea0b3299957f1a278beb1e`.
+`824beac79d991d8db8db0c8503ca37acf82fb0099743c45d00f1b77708fae62d`.
 Public mesh dispatch, general assignment, hybrid/process/slice assembly,
 native providers and the broad source remainder stay active.
 
-Current work is further SourceMap generator/decoder fidelity, correction of
-mesh helper provider/error ordering and concrete Windows CPU build
-prerequisites. An earlier worker LRU test failure did not reproduce
-in seven focused reruns or root's independent 559/582-test runs; its cause remains
+Current work is review of SourceMap JSON and the lazy feasible-assignment
+enumerator, plus read-only GCC/G++ native-build compatibility and cleanup
+inventory. An earlier worker LRU test failure did not reproduce
+in seven focused reruns or root's independent 559/582/596-test runs; its cause remains
 unresolved and its subtree remains active. See the
 [incident review](reviews/integrated-lru-cache-transient-20261213.review.md).
-SourceMap's field/kind/live-alias batch is integrated, while exact JSON,
-dynamic providers, numeric hash parity and remaining codec behavior stay
-active. The two new assignment helpers are not integrated or deactivated:
-root found eager logical-rank evaluation before physical broadcast, and exact
-diagnostics require correction. R-21 still
+SourceMap's field/kind/live-alias batch is integrated, while JSON candidate
+`96ecfad` and line-local iterator exhaustion candidate `d430a25` are separate
+from this source checkpoint. Provider/numeric-hash/source-mapper frontiers
+remain active. The shared warning-handler temporary-guard issue is recorded in
+[root findings](reviews/warning-handler-lock-root-findings.review.md); its fix
+is in the isolated enumerator candidate, not this checkpoint. No deprecation
+node was deactive, and the closed mesh helpers do not use that warning path.
+R-21 still
 selects ndarray; external NumPy is not ported and `jax.numpy` remains required.
 Miri, real native backend execution and a Python-free clean-host build are
 not established by the current checks. The user has now resolved Q-04 to
-Windows CPU directly and Q-06 to diagnostic process termination. The native
-client/device branch may proceed to fresh integration review; a real Windows
-CPU artifact still has to be built and exercised without Python.
+Windows CPU directly and Q-06 to diagnostic process termination. The user
+subsequently specified GCC/G++ (MSYS2 MinGW), no Visual Studio installation,
+and unchanged native C/C++/headers/build files. JAX remains clean at the pinned
+commit; selected cached PJRT C/C++/header/build/export files match the verified
+XLA archive byte-for-byte, and no native overlay was applied. Receipt:
+`.gitnexus/native-source-immutability-20261213.json`. A real Windows CPU artifact
+still has to be built and exercised without Python; unsupported GNU/native
+compatibility requires a concrete report before a workaround is chosen.
 
 The following checkpoint descriptions are historical evidence, not the current
 source or index status.

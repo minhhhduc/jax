@@ -1,5 +1,8 @@
 # Python-free native CPU backend research contract
 
+Current user decision (2026-12-13): Windows CPU with the existing GCC/G++ GNU toolchain. Preserve original JAX/XLA C/C++, headers and build files unchanged. Visual Studio/MSVC installation, native export patches and compatibility shims are not authorized. Earlier compiler/setup proposals below are historical research, not executable instructions. Report concrete unchanged-source GNU incompatibilities before choosing a workaround.
+
+
 Status: research contract, updated after the user selected **Windows CPU
 directly** (Q-04) and **process termination with a diagnostic** for malformed
 PJRT callback-error factories (Q-06) on 2026-12-13. No real backend is claimed.

@@ -1,5 +1,8 @@
 # Windows CPU PJRT build contract
 
+Current user decision (2026-12-13): Windows CPU with the existing GCC/G++ GNU toolchain. Preserve original JAX/XLA C/C++, headers and build files unchanged. Visual Studio/MSVC installation, native export patches and compatibility shims are not authorized. Earlier compiler/setup proposals below are historical research, not executable instructions. Report concrete unchanged-source GNU incompatibilities before choosing a workaround.
+
+
 Status: research contract after the user selected Windows CPU directly (Q-04)
 and diagnostic process termination for malformed callback-error factories
 (Q-06). This document defines the smallest evidence-backed path to a
