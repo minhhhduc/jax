@@ -1,4 +1,5 @@
 use num_bigint::BigInt;
+use std::sync::{Arc, RwLock};
 
 use jax::_src::sourcemap::{
     self, Mappings, MappingsGenerator, Segment, SourceMap, SourceMapError, SourceSequence,
@@ -14,6 +15,13 @@ fn segment(values: &[i64]) -> Segment {
 
 fn mappings(lines: Vec<Vec<Segment>>) -> Mappings {
     SourceSequence::list(lines.into_iter().map(SourceSequence::list).collect())
+}
+
+fn outer_mapping_handle(mappings: &Mappings) -> Arc<RwLock<Vec<Arc<SourceSequence<Segment>>>>> {
+    match mappings {
+        SourceSequence::List(handle) => Arc::clone(handle),
+        SourceSequence::Tuple(_) => panic!("generator mappings must be list-backed"),
+    }
 }
 
 #[test]
@@ -215,6 +223,62 @@ fn mappings_generator_returns_live_alias_and_raw_segments_remain_serializable() 
         sourcemap::serialize_mappings(&vec![vec![six_field]]),
         "AAAAAA"
     );
+}
+
+#[test]
+fn mappings_generator_current_group_survives_outer_clear_and_remove() {
+    for remove in [false, true] {
+        let mut generator = MappingsGenerator::new();
+        generator.new_group();
+        let live = generator.mappings();
+        let outer = outer_mapping_handle(&live);
+        let original = if remove {
+            outer.write().unwrap().remove(0)
+        } else {
+            let original = outer.read().unwrap()[0].clone();
+            outer.write().unwrap().clear();
+            original
+        };
+
+        generator.new_segment(&segment(&[0])).unwrap();
+
+        assert_eq!(original.snapshot(), vec![segment(&[0])]);
+        assert!(live.is_empty());
+    }
+}
+
+#[test]
+fn mappings_generator_current_group_survives_outer_reorder() {
+    let mut generator = MappingsGenerator::new();
+    generator.new_group();
+    generator.new_group();
+    let live = generator.mappings();
+    let outer = outer_mapping_handle(&live);
+    let (first, current) = {
+        let groups = outer.read().unwrap();
+        (groups[0].clone(), groups[1].clone())
+    };
+
+    outer.write().unwrap().swap(0, 1);
+    generator.new_segment(&segment(&[5])).unwrap();
+
+    assert!(first.snapshot().is_empty());
+    assert_eq!(current.snapshot(), vec![segment(&[5])]);
+}
+
+#[test]
+fn mappings_generator_current_group_survives_outer_tuple_replacement() {
+    let mut generator = MappingsGenerator::new();
+    generator.new_group();
+    let live = generator.mappings();
+    let outer = outer_mapping_handle(&live);
+    let original = outer.read().unwrap()[0].clone();
+
+    outer.write().unwrap()[0] = Arc::new(SourceSequence::tuple(Vec::new()));
+    generator.new_segment(&segment(&[0])).unwrap();
+
+    assert_eq!(original.snapshot(), vec![segment(&[0])]);
+    assert!(outer.read().unwrap()[0].is_tuple());
 }
 
 #[test]

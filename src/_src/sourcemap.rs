@@ -134,17 +134,6 @@ impl<T> SourceSequence<T> {
             Self::Tuple(values) => values.iter().cloned().collect(),
         }
     }
-
-    fn handle_at(&self, index: usize) -> Option<Arc<T>> {
-        match self {
-            Self::List(values) => values
-                .read()
-                .expect("source list lock poisoned")
-                .get(index)
-                .cloned(),
-            Self::Tuple(_) => None,
-        }
-    }
 }
 
 impl<T> PartialEq for SourceSequence<T>
@@ -689,7 +678,7 @@ pub struct MappingsGenerator {
     last_source_col: BigInt,
     last_name: BigInt,
     mappings: Mappings,
-    current_group: Option<usize>,
+    current_group: Option<SourceSequence<Segment>>,
 }
 
 impl Default for MappingsGenerator {
@@ -715,11 +704,11 @@ impl MappingsGenerator {
     /// Starts a new generated-source line.
     pub fn new_group(&mut self) {
         self.last_col = Some(BigInt::from(0_u8));
-        let group_index = self.mappings.len();
+        let group = SourceSequence::list(Vec::new());
         self.mappings
-            .push(SourceSequence::list(Vec::new()))
+            .push(group.clone())
             .expect("generator mappings must remain list-backed");
-        self.current_group = Some(group_index);
+        self.current_group = Some(group);
     }
 
     /// Adds an absolute one-, four-, or five-field segment.
@@ -727,10 +716,9 @@ impl MappingsGenerator {
         if !matches!(segment.len(), 1 | 4 | 5) {
             return Err(SourceMapError::InvalidSegmentLength(segment.len()));
         }
-        let group_index = self.current_group.ok_or(SourceMapError::MissingGroup)?;
         let group = self
-            .mappings
-            .handle_at(group_index)
+            .current_group
+            .clone()
             .ok_or(SourceMapError::MissingGroup)?;
         let last_col = self.last_col.clone().ok_or(SourceMapError::MissingGroup)?;
         let mut relative = Vec::with_capacity(segment.len());
