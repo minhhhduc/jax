@@ -89,6 +89,16 @@ fn split_assignment_rejects_device_count_mismatch_before_enumeration() {
     );
 }
 
+#[test]
+fn split_assignment_preserves_object_product_for_wide_shape_values() {
+    let (physical, _) = grid(&[0]);
+    let wide = BigInt::from(1_u8) << 100;
+    let error =
+        _create_device_mesh_for_nd_torus_splitting_axes(&physical, &vec![wide, BigInt::from(0_u8)])
+            .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::AssertionError);
+}
+
 #[derive(Clone)]
 struct ShapeProvider {
     values: Vec<BigInt>,

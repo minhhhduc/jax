@@ -918,6 +918,39 @@ fn physical_population_matches(population: &PhysicalPopulation, length: usize) -
     }
 }
 
+fn physical_population_integer(population: &PhysicalPopulation) -> Option<BigInt> {
+    match population {
+        PhysicalPopulation::Signed(value) => Some(BigInt::from(*value)),
+        PhysicalPopulation::Unsigned(value) => Some(BigInt::from(*value)),
+        PhysicalPopulation::Object(value) => Some(value.clone()),
+        PhysicalPopulation::Float(_) => None,
+    }
+}
+
+fn physical_population_float(population: &PhysicalPopulation) -> f64 {
+    match population {
+        PhysicalPopulation::Signed(value) => *value as f64,
+        PhysicalPopulation::Unsigned(value) => *value as f64,
+        PhysicalPopulation::Float(value) => *value,
+        PhysicalPopulation::Object(value) => value.to_string().parse().unwrap_or_else(|_| {
+            if value.sign() == num_bigint::Sign::Minus {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        }),
+    }
+}
+
+fn physical_populations_equal(left: &PhysicalPopulation, right: &PhysicalPopulation) -> bool {
+    if matches!(left, PhysicalPopulation::Float(_)) || matches!(right, PhysicalPopulation::Float(_))
+    {
+        physical_population_float(left) == physical_population_float(right)
+    } else {
+        physical_population_integer(left) == physical_population_integer(right)
+    }
+}
+
 fn physical_host_dimension(value: &BigInt) -> Result<usize, SourceError> {
     if value.sign() == num_bigint::Sign::Minus {
         return Err(value_error("negative dimensions are not allowed"));
@@ -1338,27 +1371,19 @@ where
     D: Clone,
 {
     let physical_shape = physical_mesh.shape();
+    let physical_shape_values = physical_shape
+        .iter()
+        .copied()
+        .map(BigInt::from)
+        .collect::<Vec<_>>();
+    let unit = BigInt::from(1_u8);
+    let physical_device_count = numpy_population_product(&physical_shape_values, &unit)?;
     let logical_shape = mesh_shape.shape_values()?;
-    let wrapping_i64_product = |values: Vec<BigInt>| -> Result<i64, SourceError> {
-        values.into_iter().try_fold(1_i64, |product, value| {
-            let value = i64::try_from(value).map_err(|_| {
-                overflow_error("Python integer too large to convert to NumPy default integer")
-            })?;
-            Ok(product.wrapping_mul(value))
-        })
-    };
-    let physical_device_count =
-        wrapping_i64_product(physical_shape.iter().copied().map(BigInt::from).collect())?;
-    let logical_device_count = wrapping_i64_product(logical_shape.clone())?;
-    if physical_device_count != logical_device_count {
-        let physical_shape = physical_shape
-            .iter()
-            .copied()
-            .map(BigInt::from)
-            .collect::<Vec<_>>();
+    let logical_device_count = numpy_population_product(&logical_shape, &unit)?;
+    if !physical_populations_equal(&physical_device_count, &logical_device_count) {
         return Err(value_error(format!(
             "The number of devices in physical mesh {} does not match the number of devices in logical mesh {}.",
-            shape_tuple(&physical_shape),
+            shape_tuple(&physical_shape_values),
             shape_tuple(&logical_shape)
         )));
     }
@@ -1387,9 +1412,10 @@ where
             }
         }
         let best_assignment = best_assignment.ok_or_else(|| {
-            assertion_error(format!(
-                "no feasible assignment for logical axis {logical_axis}"
-            ))
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "int() argument must be a string, a bytes-like object or a real number, not 'NoneType'",
+            )
         })?;
         for (physical_axis, &value) in best_assignment.iter().enumerate() {
             assignment[(physical_axis, logical_axis)] = value;
