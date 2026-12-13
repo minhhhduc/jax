@@ -1293,6 +1293,215 @@ where
     }
 }
 
+/// A source value that intentionally does not expose a hash operation.
+///
+/// The handle is shared so assigning or reading `val` never clones an
+/// arbitrary source value.  Equality remains available because the Python
+/// class defines `__eq__` but not `__hash__`.
+#[derive(Clone)]
+pub struct Unhashable<T> {
+    val: Arc<T>,
+}
+
+impl<T> Unhashable<T> {
+    /// Construct an unhashable wrapper around an identity-bearing value.
+    pub fn new(val: Arc<T>) -> Self {
+        Self { val }
+    }
+
+    /// Construct an unhashable wrapper from an owned value.
+    pub fn from_value(val: T) -> Self {
+        Self::new(Arc::new(val))
+    }
+
+    /// Borrow the current source value handle.
+    pub fn val(&self) -> &Arc<T> {
+        &self.val
+    }
+
+    /// Replace the source value handle, matching mutable Python field access.
+    pub fn set_val(&mut self, val: Arc<T>) {
+        self.val = val;
+    }
+}
+
+impl<T> EqProtocol for Unhashable<T>
+where
+    T: EqProtocol,
+{
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        self.val.source_eq(&other.val)
+    }
+
+    fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.val, &other.val)
+    }
+}
+
+impl<T> Unhashable<T>
+where
+    T: EqProtocol,
+{
+    /// Compare with a hashable wrapper through the underlying source values.
+    pub fn source_eq_hashable(&self, other: &Hashable<T>) -> Result<bool, SourceError> {
+        self.val.source_eq(&other.val)
+    }
+}
+
+/// A source value whose hash and equality are delegated to `val`.
+#[derive(Clone)]
+pub struct Hashable<T> {
+    val: Arc<T>,
+}
+
+impl<T> Hashable<T> {
+    /// Construct a hashable wrapper around an identity-bearing value.
+    pub fn new(val: Arc<T>) -> Self {
+        Self { val }
+    }
+
+    /// Construct a hashable wrapper from an owned value.
+    pub fn from_value(val: T) -> Self {
+        Self::new(Arc::new(val))
+    }
+
+    /// Borrow the current source value handle.
+    pub fn val(&self) -> &Arc<T> {
+        &self.val
+    }
+
+    /// Replace the source value handle, matching mutable Python field access.
+    pub fn set_val(&mut self, val: Arc<T>) {
+        self.val = val;
+    }
+}
+
+impl<T> HashProtocol for Hashable<T>
+where
+    T: HashProtocol,
+{
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        self.val.source_hash()
+    }
+}
+
+impl<T> EqProtocol for Hashable<T>
+where
+    T: EqProtocol,
+{
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        self.val.source_eq(&other.val)
+    }
+
+    fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.val, &other.val)
+    }
+}
+
+impl<T> Hashable<T>
+where
+    T: EqProtocol,
+{
+    /// Compare with an unhashable wrapper through the underlying source values.
+    pub fn source_eq_unhashable(&self, other: &Unhashable<T>) -> Result<bool, SourceError> {
+        self.val.source_eq(&other.val)
+    }
+}
+
+fn identity_hash<T>(value: &Arc<T>) -> u64 {
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    (Arc::as_ptr(value) as usize).hash(&mut hasher);
+    hasher.finish()
+}
+
+/// A source wrapper that caches `hash(x)` once while retaining `x` by handle.
+///
+/// Construction intentionally catches source hash failures, as the Python
+/// implementation does.  Equality is therefore asymmetric in the same way:
+/// a left wrapper with a cached hash delegates to `x == other.x`, while a left
+/// wrapper without one compares the underlying object identity.
+#[derive(Clone)]
+pub struct HashableWrapper<T> {
+    x: Arc<T>,
+    cached_hash: Option<u64>,
+}
+
+impl<T> HashableWrapper<T>
+where
+    T: HashProtocol,
+{
+    /// Construct and cache the source hash, swallowing only the source
+    /// constructor's catch-all failure behavior.
+    pub fn new(x: Arc<T>) -> Self {
+        let cached_hash = x.source_hash().ok();
+        Self { x, cached_hash }
+    }
+
+    /// Construct a wrapper from an owned value.
+    pub fn from_value(x: T) -> Self {
+        Self::new(Arc::new(x))
+    }
+
+    /// Borrow the wrapped source value handle.
+    pub fn x(&self) -> &Arc<T> {
+        &self.x
+    }
+
+    /// Return the cached source hash, if construction succeeded.
+    pub const fn cached_hash(&self) -> Option<u64> {
+        self.cached_hash
+    }
+
+    /// Replace `x` without recomputing the source-cached hash.
+    pub fn set_x(&mut self, x: Arc<T>) {
+        self.x = x;
+    }
+}
+
+impl<T> HashProtocol for HashableWrapper<T>
+where
+    T: HashProtocol,
+{
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        Ok(self.cached_hash.unwrap_or_else(|| identity_hash(&self.x)))
+    }
+}
+
+impl<T> EqProtocol for HashableWrapper<T>
+where
+    T: HashProtocol + EqProtocol,
+{
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        if self.cached_hash.is_some() {
+            self.x.source_eq(&other.x)
+        } else {
+            Ok(Arc::ptr_eq(&self.x, &other.x))
+        }
+    }
+
+    fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.x, &other.x)
+    }
+}
+
+/// Function form of [`Unhashable::from_value`].
+pub fn unhashable<T>(value: T) -> Unhashable<T> {
+    Unhashable::from_value(value)
+}
+
+/// Function form of [`Hashable::from_value`].
+pub fn hashable<T>(value: T) -> Hashable<T> {
+    Hashable::from_value(value)
+}
+
+/// Function form of [`HashableWrapper::from_value`].
+pub fn hashable_wrapper<T>(value: T) -> HashableWrapper<T>
+where
+    T: HashProtocol,
+{
+    HashableWrapper::from_value(value)
+}
+
 /// The shared tuple storage used by [`PyArgs`].  Each element is an identity
 /// handle, so reading a value never clones an arbitrary user value.
 pub type PyArgsTuple<V> = Arc<[Arc<V>]>;
