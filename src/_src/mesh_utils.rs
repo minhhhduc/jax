@@ -95,6 +95,10 @@ pub trait MeshShapeInput {
     fn shape_len(&self) -> Result<usize, SourceError>;
     fn shape_at(&self, index: usize) -> Result<BigInt, SourceError>;
 
+    fn shape_repr(&self, values: &[BigInt]) -> String {
+        physical_tuple(values)
+    }
+
     fn shape_values(&self) -> Result<Vec<BigInt>, SourceError> {
         let len = self.shape_len()?;
         (0..len).map(|index| self.shape_at(index)).collect()
@@ -153,6 +157,10 @@ impl MeshShapeInput for Vec<usize> {
     fn shape_at(&self, index: usize) -> Result<BigInt, SourceError> {
         self.as_slice().shape_at(index)
     }
+
+    fn shape_repr(&self, values: &[BigInt]) -> String {
+        shape_list(values)
+    }
 }
 
 impl MeshShapeInput for Vec<BigInt> {
@@ -163,6 +171,10 @@ impl MeshShapeInput for Vec<BigInt> {
     fn shape_at(&self, index: usize) -> Result<BigInt, SourceError> {
         self.as_slice().shape_at(index)
     }
+
+    fn shape_repr(&self, values: &[BigInt]) -> String {
+        shape_list(values)
+    }
 }
 
 impl<T: MeshShapeInput + ?Sized> MeshShapeInput for &T {
@@ -172,6 +184,10 @@ impl<T: MeshShapeInput + ?Sized> MeshShapeInput for &T {
 
     fn shape_at(&self, index: usize) -> Result<BigInt, SourceError> {
         (**self).shape_at(index)
+    }
+
+    fn shape_repr(&self, values: &[BigInt]) -> String {
+        (**self).shape_repr(values)
     }
 
     fn shape_values(&self) -> Result<Vec<BigInt>, SourceError> {
@@ -424,6 +440,18 @@ fn shape_tuple(values: &[BigInt]) -> String {
     } else {
         format!("({rendered})")
     }
+}
+
+fn shape_list(values: &[BigInt]) -> String {
+    let mut rendered = String::from("[");
+    for (index, value) in values.iter().enumerate() {
+        if index != 0 {
+            rendered.push_str(", ");
+        }
+        rendered.push_str(&value.to_string());
+    }
+    rendered.push(']');
+    rendered
 }
 
 fn reshape_size_mismatch(values: &[BigInt], len: usize) -> SourceError {
@@ -1004,6 +1032,39 @@ fn physical_population_matches(population: &PhysicalPopulation, length: usize) -
     }
 }
 
+fn physical_population_integer(population: &PhysicalPopulation) -> Option<BigInt> {
+    match population {
+        PhysicalPopulation::Signed(value) => Some(BigInt::from(*value)),
+        PhysicalPopulation::Unsigned(value) => Some(BigInt::from(*value)),
+        PhysicalPopulation::Object(value) => Some(value.clone()),
+        PhysicalPopulation::Float(_) => None,
+    }
+}
+
+fn physical_population_float(population: &PhysicalPopulation) -> f64 {
+    match population {
+        PhysicalPopulation::Signed(value) => *value as f64,
+        PhysicalPopulation::Unsigned(value) => *value as f64,
+        PhysicalPopulation::Float(value) => *value,
+        PhysicalPopulation::Object(value) => value.to_string().parse().unwrap_or_else(|_| {
+            if value.sign() == num_bigint::Sign::Minus {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            }
+        }),
+    }
+}
+
+fn physical_populations_equal(left: &PhysicalPopulation, right: &PhysicalPopulation) -> bool {
+    if matches!(left, PhysicalPopulation::Float(_)) || matches!(right, PhysicalPopulation::Float(_))
+    {
+        physical_population_float(left) == physical_population_float(right)
+    } else {
+        physical_population_integer(left) == physical_population_integer(right)
+    }
+}
+
 fn physical_host_dimension(value: &BigInt) -> Result<usize, SourceError> {
     if value.sign() == num_bigint::Sign::Minus {
         return Err(value_error("negative dimensions are not allowed"));
@@ -1412,6 +1473,73 @@ pub fn _get_prime_factors(mut x: BigInt) -> Result<Vec<BigInt>, SourceError> {
         factors.push(x);
     }
     Ok(factors)
+}
+
+/// Assign logical axes to a physical torus while allowing physical-axis splits.
+pub fn _create_device_mesh_for_nd_torus_splitting_axes<S, D>(
+    physical_mesh: &DeviceGrid<D>,
+    mesh_shape: &S,
+) -> Result<(DeviceGrid<D>, Array2<i64>), SourceError>
+where
+    S: MeshShapeInput + ?Sized,
+    D: Clone,
+{
+    let physical_shape = physical_mesh.shape();
+    let physical_shape_values = physical_shape
+        .iter()
+        .copied()
+        .map(BigInt::from)
+        .collect::<Vec<_>>();
+    let unit = BigInt::from(1_u8);
+    let physical_device_count = numpy_population_product(&physical_shape_values, &unit)?;
+    let logical_product_values = mesh_shape.shape_values()?;
+    let logical_device_count = numpy_population_product(&logical_product_values, &unit)?;
+    if !physical_populations_equal(&physical_device_count, &logical_device_count) {
+        return Err(value_error(format!(
+            "The number of devices in physical mesh {} does not match the number of devices in logical mesh {}.",
+            physical_tuple(&physical_shape_values),
+            mesh_shape.shape_repr(&logical_product_values)
+        )));
+    }
+
+    let logical_shape = mesh_shape.shape_values()?;
+
+    let mut assignment = Array2::from_elem((physical_shape.len(), logical_shape.len()), 1_i64);
+    for logical_axis in (0..logical_shape.len()).rev() {
+        let logical_axis_size = logical_shape[logical_axis].clone();
+        let mut best_assignment = None;
+        for candidate in _enumerate_feasible_logical_axis_assignments(
+            physical_shape,
+            &assignment,
+            logical_axis_size,
+        ) {
+            let candidate = candidate?;
+            let is_better = match best_assignment.as_ref() {
+                None => true,
+                Some(best) => _prefer_first_logical_axis_assignment(
+                    &candidate,
+                    best,
+                    physical_shape,
+                    &assignment,
+                )?,
+            };
+            if is_better {
+                best_assignment = Some(candidate);
+            }
+        }
+        let best_assignment = best_assignment.ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "int() argument must be a string, a bytes-like object or a real number, not 'NoneType'",
+            )
+        })?;
+        for (physical_axis, &value) in best_assignment.iter().enumerate() {
+            assignment[(physical_axis, logical_axis)] = value;
+        }
+    }
+
+    let logical_mesh = _generate_logical_mesh(physical_mesh, &logical_shape, &assignment)?;
+    Ok((logical_mesh, assignment))
 }
 
 /// Return whether the first logical-axis assignment is preferred by JAX's
