@@ -362,7 +362,11 @@ fn direct_and_macro_forms_evaluate_inputs_once() {
     let source_physical_devices = PhysicalDevices::new("TPU7x", coordinates, cores);
     let source_physical =
         jax::macros::_src::mesh_utils::_get_physical_tpu_mesh!(source_physical_devices).unwrap();
+    let (coordinates, cores) = grid_coordinates([2, 2, 2], 1);
+    let root_physical_devices = PhysicalDevices::new("TPU7x", coordinates, cores);
+    let root_physical = jax::_get_physical_tpu_mesh!(root_physical_devices).unwrap();
     assert_eq!(ids(&direct_physical), ids(&source_physical));
+    assert_eq!(ids(&source_physical), ids(&root_physical));
 }
 
 #[test]
