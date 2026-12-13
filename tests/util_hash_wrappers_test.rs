@@ -2,7 +2,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use jax::_src::core::{SourceError, SourceErrorClass};
-use jax::_src::util::{EqProtocol, HashProtocol, Hashable, HashableWrapper, Unhashable};
+use jax::_src::util::{
+    EqProtocol, HashProtocol, Hashable, HashableWrapper, Unhashable, stable_unique_protocol,
+};
 
 struct Probe {
     id: u64,
@@ -156,15 +158,49 @@ fn distinct_wrappers_with_same_payload_are_not_wrapper_identity() {
 fn wrapping_unhashable_reports_source_type_error_and_uses_raw_identity_hash() {
     let value = Arc::new(Unhashable::from_value(Probe::new(13, 47)));
     let wrapper = HashableWrapper::new(Arc::clone(&value));
+    let alias_wrapper = HashableWrapper::from_value((*value).clone());
 
     assert_eq!(wrapper.cached_hash(), None);
     assert_eq!(
         wrapper.source_hash().unwrap(),
-        Arc::as_ptr(&value) as usize as u64
+        alias_wrapper.source_hash().unwrap()
     );
+    assert!(wrapper.source_eq(&alias_wrapper).unwrap());
     let error = value.source_hash().unwrap_err();
     assert_eq!(error.class, SourceErrorClass::TypeError);
     assert_eq!(error.message, "unhashable type: 'Unhashable'");
+}
+
+#[test]
+fn nested_unhashable_aliases_deduplicate_in_fallible_container() {
+    let value = Arc::new(Unhashable::from_value(Probe::new(14, 48)));
+    let first = HashableWrapper::from_value((*value).clone());
+    let second = HashableWrapper::from_value((*value).clone());
+
+    let unique = stable_unique_protocol(vec![first, second]).unwrap();
+    assert_eq!(unique.len(), 1);
+}
+
+#[test]
+fn nested_hashable_aliases_keep_shared_fallback_identity() {
+    let inner = Hashable::from_value(Unhashable::from_value(Probe::new(16, 49)));
+    let first = HashableWrapper::from_value(inner.clone());
+    let second = HashableWrapper::from_value(inner.clone());
+
+    assert_eq!(first.cached_hash(), None);
+    assert_eq!(first.source_hash().unwrap(), second.source_hash().unwrap());
+    assert!(first.source_eq(&second).unwrap());
+}
+
+#[test]
+fn distinct_failed_hash_payloads_keep_distinct_fallback_identity() {
+    let first_value = Arc::new(Probe::failing_hash(15));
+    let second_value = Arc::new(Probe::failing_hash(15));
+    let first = HashableWrapper::new(first_value);
+    let second = HashableWrapper::new(second_value);
+
+    assert_ne!(first.source_hash().unwrap(), second.source_hash().unwrap());
+    assert!(!first.source_eq(&second).unwrap());
 }
 
 #[test]

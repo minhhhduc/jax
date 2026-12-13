@@ -3,7 +3,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::logging_config;
-use jax::_src::util::{SourceStrProtocol, distributed_debug_log};
+use jax::_src::util::{DistributedDebugConfig, SourceStrProtocol, distributed_debug_log};
 
 fn test_lock() -> std::sync::MutexGuard<'static, ()> {
     static LOCK: OnceLock<Mutex<()>> = OnceLock::new();
@@ -24,6 +24,19 @@ impl SourceStrProtocol for Probe {
             Some(message) => Err(SourceError::new(SourceErrorClass::RuntimeError, message)),
             None => Ok(self.text.to_owned()),
         }
+    }
+}
+
+#[derive(Debug, Eq, PartialEq)]
+struct ConfigFailure(&'static str);
+
+struct FailingConfig;
+
+impl DistributedDebugConfig for FailingConfig {
+    type Error = ConfigFailure;
+
+    fn distributed_debug_enabled(&self) -> Result<bool, Self::Error> {
+        Err(ConfigFailure("config provider failed"))
     }
 }
 
@@ -49,6 +62,27 @@ fn disabled_does_not_iterate_or_format_pairs() {
     });
 
     assert!(distributed_debug_log(&false, pairs).is_ok());
+    assert_eq!(next_calls.load(Ordering::SeqCst), 0);
+    assert!(output.lock().unwrap().is_empty());
+    logging_config::set_output_sink(None);
+}
+
+#[test]
+fn config_failure_keeps_error_and_does_not_touch_pairs_or_logger() {
+    let _guard = test_lock();
+    let output = capture_output();
+    output.lock().unwrap().clear();
+    let next_calls = Arc::new(AtomicUsize::new(0));
+    let next_calls_for_iter = Arc::clone(&next_calls);
+    let pairs = std::iter::from_fn(move || {
+        next_calls_for_iter.fetch_add(1, Ordering::SeqCst);
+        Some(Ok::<_, SourceError>(("heading", "value")))
+    });
+
+    assert_eq!(
+        distributed_debug_log(&FailingConfig, pairs),
+        Err(ConfigFailure("config provider failed"))
+    );
     assert_eq!(next_calls.load(Ordering::SeqCst), 0);
     assert!(output.lock().unwrap().is_empty());
     logging_config::set_output_sink(None);

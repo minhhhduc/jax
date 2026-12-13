@@ -8,6 +8,7 @@
 //! retaining Rust's static element types.
 
 use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -1177,17 +1178,23 @@ where
 /// current state value before touching the variadic pairs, so the adapter is
 /// deliberately fallible and is queried exactly once per call.
 pub trait DistributedDebugConfig {
-    fn distributed_debug_enabled(&self) -> Result<bool, SourceError>;
+    type Error;
+
+    fn distributed_debug_enabled(&self) -> Result<bool, Self::Error>;
 }
 
 impl DistributedDebugConfig for bool {
-    fn distributed_debug_enabled(&self) -> Result<bool, SourceError> {
+    type Error = Infallible;
+
+    fn distributed_debug_enabled(&self) -> Result<bool, Self::Error> {
         Ok(*self)
     }
 }
 
 impl<C: DistributedDebugConfig + ?Sized> DistributedDebugConfig for &C {
-    fn distributed_debug_enabled(&self) -> Result<bool, SourceError> {
+    type Error = C::Error;
+
+    fn distributed_debug_enabled(&self) -> Result<bool, Self::Error> {
         (**self).distributed_debug_enabled()
     }
 }
@@ -1198,13 +1205,10 @@ where
     P::Value: From<bool> + TryInto<bool>,
     <P::Value as TryInto<bool>>::Error: std::error::Error + Send + Sync + fmt::Display + 'static,
 {
-    fn distributed_debug_enabled(&self) -> Result<bool, SourceError> {
-        self.typed_value::<bool>().map_err(|error| {
-            SourceError::new(
-                SourceErrorClass::ProviderError,
-                format!("distributed debug config read failed: {error}"),
-            )
-        })
+    type Error = super::config::ConfigError<P::Error>;
+
+    fn distributed_debug_enabled(&self) -> Result<bool, Self::Error> {
+        self.typed_value::<bool>()
     }
 }
 
@@ -1246,7 +1250,7 @@ fn distributed_debug_pair_index_error() -> SourceError {
 /// and exception boundary.  Configuration and logger access are outside the
 /// formatting catch; only pair indexing, unpacking, and string conversion are
 /// converted into the source fallback lines.
-pub fn distributed_debug_log<C, I>(config: &C, pairs: I) -> Result<(), SourceError>
+pub fn distributed_debug_log<C, I>(config: &C, pairs: I) -> Result<(), C::Error>
 where
     C: DistributedDebugConfig + ?Sized,
     I: IntoIterator,
@@ -1492,6 +1496,16 @@ where
 /// The error is therefore returned unchanged, including its class and cause.
 pub trait HashProtocol {
     fn source_hash(&self) -> Result<u64, SourceError>;
+
+    /// Return the stable source identity token used when a wrapper falls back
+    /// from a failed hash to object identity.  Ordinary values use their
+    /// receiver address; identity-bearing adapters may override it.
+    fn source_identity_token(&self) -> u64
+    where
+        Self: Sized,
+    {
+        self as *const Self as usize as u64
+    }
 }
 
 /// The source-level equality protocol used by dynamic ordered collections.
@@ -1534,6 +1548,10 @@ where
     fn source_hash(&self) -> Result<u64, SourceError> {
         T::source_hash(self)
     }
+
+    fn source_identity_token(&self) -> u64 {
+        T::source_identity_token(self)
+    }
 }
 
 impl<T> EqProtocol for Arc<T>
@@ -1545,7 +1563,7 @@ where
     }
 
     fn source_identity(&self, other: &Self) -> bool {
-        Arc::ptr_eq(self, other)
+        T::source_identity(self, other)
     }
 }
 
@@ -1778,6 +1796,10 @@ where
         let closure_hash = closure.source_hash()?;
         Ok(cpython_tuple_hash64([code_hash, closure_hash]))
     }
+
+    fn source_identity_token(&self) -> u64 {
+        Arc::as_ptr(&self.state) as usize as u64
+    }
 }
 
 impl<F, C> EqProtocol for HashableFunction<F, C>
@@ -2009,6 +2031,10 @@ where
         let kwargs_hash = cpython_tuple_hash64(pair_hashes);
         Ok(cpython_tuple_hash64([code_hash, args_hash, kwargs_hash]))
     }
+
+    fn source_identity_token(&self) -> u64 {
+        Arc::as_ptr(&self.state) as usize as u64
+    }
 }
 
 impl<F> EqProtocol for HashablePartial<F>
@@ -2131,6 +2157,10 @@ impl<T> HashProtocol for Unhashable<T> {
             "unhashable type: 'Unhashable'",
         ))
     }
+
+    fn source_identity_token(&self) -> u64 {
+        Arc::as_ptr(&self.state) as usize as u64
+    }
 }
 
 impl<T> EqProtocol for Unhashable<T>
@@ -2220,6 +2250,10 @@ where
     fn source_hash(&self) -> Result<u64, SourceError> {
         self.value_handle().source_hash()
     }
+
+    fn source_identity_token(&self) -> u64 {
+        Arc::as_ptr(&self.state) as usize as u64
+    }
 }
 
 impl<T> EqProtocol for Hashable<T>
@@ -2247,10 +2281,6 @@ where
         let right = other.value_handle();
         left.source_eq(&right)
     }
-}
-
-fn identity_token<T>(value: &Arc<T>) -> u64 {
-    Arc::as_ptr(value) as usize as u64
 }
 
 struct HashableWrapperState<T> {
@@ -2356,7 +2386,7 @@ where
                 .expect("hashable wrapper state lock poisoned");
             (state.cached_hash, Arc::clone(&state.x))
         };
-        Ok(cached_hash.unwrap_or_else(|| identity_token(&x)))
+        Ok(cached_hash.unwrap_or_else(|| x.source_identity_token()))
     }
 }
 
@@ -2377,7 +2407,7 @@ where
             left.source_eq(&right)
         } else {
             let right = other.x_handle();
-            Ok(Arc::ptr_eq(&left, &right))
+            Ok(left.source_identity(&right))
         }
     }
 
