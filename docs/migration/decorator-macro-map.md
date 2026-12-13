@@ -44,6 +44,7 @@ form is recorded separately after this table.
 | Upstream Python API/source | Existing Rust macro | Rust evidence | Forms/status |
 | --- | --- | --- | --- |
 | `jax._src.util._original_func` (`jax/jax/_src/util.py:728-735`) | `jax::_original_func!`; `jax::macros::_src::util::_original_func!` | `src/_src/util.rs`; `src/macros/_src/util.rs`; property runtime/compile fixtures | Shared function/bang returns the actual direct/property/cached callable; only missing ordinary property fget asserts. Cached storage/native collection remain active |
+| `jax._src.util.Either` (`jax/jax/_src/util.py:666-692`) | `jax::either_left!`, `jax::either_right!`; `jax::macros::_src::util::either_left!`, `jax::macros::_src::util::either_right!` | `src/_src/util.rs`; `src/macros/_src/util.rs`; `tests/util_either_test.rs` | Bounded typed frozen dataclass with shared left/right constructors, borrowed blank-assertion accessors, and source-shaped custom repr; the source `@property`/`@staticmethod` decorator machinery is not claimed, and dynamic Python object protocols and downstream FlatTree remain active |
 | `jax._src.util.pprint_bytes` (`jax/jax/_src/util.py:808-814`) | `jax::pprint_bytes!`; `jax::macros::_src::util::pprint_bytes!` | `src/_src/util.rs`; `tests/util_pprint_bytes_test.rs`; numeric fix review | Shared bool/BigInt/f64 function/bang, exact rational rounding and scaling-before-prefix error order; MLIR callers remain active |
 | `jax._src.path.make_jax_dump_dir` (`jax/jax/_src/path.py:50`) | `jax::make_jax_dump_dir!` | `src/_src/path.rs:80` | Function + function-like macro; local filesystem slice only; cloud path behavior remains active |
 | `jax._src.compilation_cache_interface.CacheInterface.get` / helper (`jax/jax/_src/compilation_cache_interface.py:23`) | `jax::cache_get!`; `jax::macros::_src::compilation_cache_interface::get!` | `src/_src/compilation_cache_interface.rs:69`; `src/macros/_src/compilation_cache_interface.rs:4` | Trait helper + root and source-shaped function-like macro aliases; verified scoped interface |
@@ -202,6 +203,20 @@ functions. They contain no independent protocol logic or eager fallback.
 | `jax._src.core.canonicalize_dim` (`jax/jax/_src/core.py:2093-2102`) | `jax::_src::core::canonicalize_dim` | `jax::macros::_src::core::canonicalize_dim!` | `src/_src/core.rs`; `src/macros/_src/core.rs` | verified direct forward |
 | `jax._src.core.mem_kind_to_space` (`jax/jax/_src/core.py:1879-1882`) | `jax::_src::core::mem_kind_to_space` | `jax::macros::_src::core::mem_kind_to_space!` | `src/_src/core.rs`; `src/macros/_src/core.rs` | verified direct forward |
 | `jax._src.core.mem_space_to_kind` (`jax/jax/_src/core.py:1885-1898`) | `jax::_src::core::mem_space_to_kind` | `jax::macros::_src::core::mem_space_to_kind!` | `src/_src/core.rs`; `src/macros/_src/core.rs` | verified direct forward |
+
+## Primitive callback registration forms
+
+The pinned setters are used both as ordinary methods and as decorators (for
+example `ad_util.py:43`, `ad_checkpoint.py:558`, and
+`buffer_callback.py:192`). The Rust registration and direct invocation
+helpers below share one implementation and preserve callback-handle identity.
+They do not claim an attribute macro, automatic module registration, extracted
+callable getter, binding, or tracing support.
+
+| Upstream Python API/source | Rust function | Rust function-like macro | Rust evidence | Forms/status |
+| --- | --- | --- | --- | --- |
+| `Primitive.def_impl` / `Primitive.def_abstract_eval` / `Primitive.def_effectful_abstract_eval` / `Primitive.def_effectful_abstract_eval2` (`jax/jax/_src/core.py:686-700`) | `primitive_def_impl`, `primitive_def_abstract_eval`, `primitive_def_effectful_abstract_eval`, `primitive_def_effectful_abstract_eval2` | Matching `primitive_def_* !` forwards under `jax::macros::_src::core` | `src/_src/core.rs`; `src/macros/_src/core.rs`; `tests/core_primitive_callbacks_test.rs` | verified raw callback registration and exact `Arc` return identity; Python-style attribute/module registration remains active |
+| Primitive implementation/abstract invocation boundary (`core.py:706-712`, `729-744`) | `primitive_call_impl`, `primitive_abstract_eval` | `primitive_call_impl!`, `primitive_abstract_eval!` | Same files and focused tests | verified callback snapshot, fresh ordered kwargs, raw/effect policy phases; bind/trace/lowering remain active |
 
 ## Reviewed utility and native-version function forms
 

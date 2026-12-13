@@ -19,10 +19,103 @@ use num_bigint::Sign;
 use num_bigint::{BigInt, BigUint};
 
 use super::core::{
-    CoreIrValue, ShapeDimensionInput, ShapeIndexError, SourceError, SourceErrorClass,
+    CoreIrValue, ShapeDimensionInput, ShapeIndexError, SourceError, SourceErrorClass, dataclass,
 };
 
 pub use jax_macros::property;
+
+/// The source Either dataclass used to retain a value on either side of a
+/// filter operation.
+///
+/// Python stores an arbitrary object in val; Rust keeps that value typed and
+/// borrows it from the immutable container. This preserves the source
+/// object's identity without invoking a user Clone implementation.
+#[dataclass(frozen, init = preserve, eq = preserve, hash = preserve, repr = preserve)]
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub struct Either<T> {
+    is_right: bool,
+    val: T,
+}
+
+impl<T> Either<T> {
+    /// Construct an Either with the source field order (is_right, val).
+    pub fn new(is_right: bool, val: T) -> Self {
+        Self { is_right, val }
+    }
+
+    /// Construct a left value.
+    pub fn left(value: T) -> Self {
+        Self::new(false, value)
+    }
+
+    /// Construct a right value.
+    pub fn right(value: T) -> Self {
+        Self::new(true, value)
+    }
+
+    /// Return the source is_right field.
+    pub const fn is_right(&self) -> bool {
+        self.is_right
+    }
+
+    /// Return the source is_left property.
+    pub const fn is_left(&self) -> bool {
+        !self.is_right
+    }
+
+    /// Borrow the immutable source value.
+    pub const fn val(&self) -> &T {
+        &self.val
+    }
+
+    /// Borrow the left value, or return a blank source assertion failure.
+    pub fn from_left(&self) -> Result<&T, SourceError> {
+        if self.is_left() {
+            Ok(&self.val)
+        } else {
+            Err(SourceError::new(SourceErrorClass::AssertionError, ""))
+        }
+    }
+
+    /// Borrow the right value, or return a blank source assertion failure.
+    pub fn from_right(&self) -> Result<&T, SourceError> {
+        if self.is_right {
+            Ok(&self.val)
+        } else {
+            Err(SourceError::new(SourceErrorClass::AssertionError, ""))
+        }
+    }
+}
+
+impl<T: fmt::Display> Either<T> {
+    /// Render the source custom Left(...)/Right(...) representation.
+    pub fn repr(&self) -> String {
+        let side = if self.is_right { "Right" } else { "Left" };
+        format!("{side}({})", self.val)
+    }
+}
+
+impl<T: fmt::Display> fmt::Debug for Either<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.repr())
+    }
+}
+
+impl<T: fmt::Display> fmt::Display for Either<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.repr())
+    }
+}
+
+/// Function form of Either::left.
+pub fn either_left<T>(value: T) -> Either<T> {
+    Either::left(value)
+}
+
+/// Function form of Either::right.
+pub fn either_right<T>(value: T) -> Either<T> {
+    Either::right(value)
+}
 
 /// The source-level failure category raised by a sequence helper.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

@@ -7,7 +7,8 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
-use std::sync::{Arc, OnceLock};
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 use ndarray::{Array1, Array2, ArrayView, Axis, IxDyn, ShapeBuilder, Slice};
 use num_bigint::BigInt;
@@ -1338,9 +1339,10 @@ where
             .copied()
             .map(BigInt::from)
             .collect::<Vec<_>>();
+        let topology = source_physical_tuple(&topology)?;
         return Err(value_error(format!(
             "create_device_mesh cannot create contiguous submeshes for physical mesh topology {}",
-            physical_tuple(&topology)
+            topology
         )));
     };
 
@@ -1361,10 +1363,12 @@ where
             .copied()
             .map(BigInt::from)
             .collect::<Vec<_>>();
+        let mesh_shape = source_physical_tuple(&mesh_shape)?;
+        let topology = source_physical_tuple(&topology)?;
         return Err(value_error(format!(
             "create_device_mesh cannot create contiguous submeshes for mesh_shape {} and physical mesh topology {}. Available mesh_shapes: {}",
-            physical_tuple(&mesh_shape),
-            physical_tuple(&topology),
+            mesh_shape,
+            topology,
             transpose_trick_available_shapes(available_shapes)
         )));
     };
@@ -1647,10 +1651,12 @@ where
     let population = numpy_population_product(&dims, &cores_per_chip)?;
     if !physical_population_matches(&population, device_len) {
         let representations = devices.physical_device_representations()?;
+        let dims = source_physical_tuple(&dims)?;
+        let cores_per_chip = source_decimal_string(&cores_per_chip)?;
         return Err(assertion_error(format!(
             "jax_devices={} dims={} cores_per_chip={}",
             physical_device_list(&representations),
-            physical_tuple(&dims),
+            dims,
             cores_per_chip,
         )));
     }
@@ -1722,6 +1728,7 @@ where
             let core = devices.physical_core_on_chip_for_device(&device)?;
             if core != BigInt::from(0_u8) {
                 let diagnostic_core = devices.physical_core_for_device(&device)?;
+                let diagnostic_core = source_decimal_string(&diagnostic_core)?;
                 let repr = devices.physical_device_repr(&device)?;
                 return Err(assertion_error(format!(
                     "Creating meshes for TPU >v3 requires one device per chip (\"megacore\" mode). Got device id {diagnostic_core} for a device of kind {device_kind}: {repr}."
