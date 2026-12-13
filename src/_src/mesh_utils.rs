@@ -52,8 +52,12 @@ pub const _TRANSPOSE_TRICKS: &[TransposeTrickTopology] = &[
 
 const _TPU_V2: &str = "TPU v2";
 const _TPU_V3: &str = "TPU v3";
+const _TPU_V4_LITE: &str = "TPU v4 lite";
+const _TPU_V5_LITE: &str = "TPU v5 lite";
 const _TPU_V5P: &str = "TPU v5p";
 const _TPU_V5: &str = "TPU v5";
+const _TPU_V5E: &str = "TPU v5e";
+const _TPU_V6_LITE: &str = "TPU v6 lite";
 const _TPU_7X: &str = "TPU7x";
 const _TPU_7: &str = "TPU7";
 const _TPU_8I: &str = "TPU8i";
@@ -645,6 +649,18 @@ pub trait PhysicalDeviceInput<D: Clone>: DeviceInput<D> {
     fn physical_compare_none(&self, _device: &D) -> Result<bool, SourceError> {
         Ok(false)
     }
+}
+
+/// Explicit-device provider for the public `create_device_mesh` dispatcher.
+///
+/// The native/default backend device acquisition path is intentionally not
+/// represented here yet. Callers must supply an existing provider, which keeps
+/// this API from fabricating an empty device list while backend wiring is
+/// still active.
+pub trait CreateDeviceMeshInput<D: Clone>: DeviceMetadataInput<D> + PhysicalDeviceInput<D> {
+    fn last_device(&self) -> Result<D, SourceError>;
+    fn device_platform(&self, device: &D) -> Result<String, SourceError>;
+    fn device_id(&self, device: &D) -> Result<BigInt, SourceError>;
 }
 
 fn value_error(message: impl Into<String>) -> SourceError {
@@ -1860,6 +1876,132 @@ where
         return Ok(Some(device_mesh.reshape(mesh_shape)?));
     }
     Ok(None)
+}
+
+/// Source device-kind handler selected before the platform fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceKindHandler {
+    TpuV2V3,
+    V4iV8i,
+    V5e,
+    V5p,
+    Tpu7x,
+}
+
+const DEVICE_KIND_HANDLER_DICT: &[(&str, DeviceKindHandler)] = &[
+    (_TPU_V2, DeviceKindHandler::TpuV2V3),
+    (_TPU_V3, DeviceKindHandler::TpuV2V3),
+    (_TPU_V4_LITE, DeviceKindHandler::V4iV8i),
+    (_TPU_V5_LITE, DeviceKindHandler::V5e),
+    (_TPU_V5E, DeviceKindHandler::V5e),
+    (_TPU_V5P, DeviceKindHandler::V5p),
+    (_TPU_V5, DeviceKindHandler::V5p),
+    (_TPU_V6_LITE, DeviceKindHandler::V5e),
+    (_TPU_7X, DeviceKindHandler::Tpu7x),
+    (_TPU_7, DeviceKindHandler::Tpu7x),
+    (_TPU_8I, DeviceKindHandler::V4iV8i),
+];
+
+/// Returns the source handler registry in stable insertion order.
+pub fn device_kind_handler_dict() -> &'static [(&'static str, DeviceKindHandler)] {
+    DEVICE_KIND_HANDLER_DICT
+}
+
+fn device_kind_handler(kind: &str) -> Option<DeviceKindHandler> {
+    DEVICE_KIND_HANDLER_DICT
+        .iter()
+        .find_map(|(registered, handler)| (*registered == kind).then_some(*handler))
+}
+
+fn bigint_product(values: &[BigInt]) -> BigInt {
+    values
+        .iter()
+        .fold(BigInt::from(1_u8), |product, value| product * value)
+}
+
+/// Creates a performant device mesh from an explicit device provider.
+///
+/// Device acquisition is provider-owned and occurs before shape conversion,
+/// matching the source's `devices = xb.devices()` phase. The default backend
+/// acquisition and native/global handler binding remain active frontiers.
+pub fn create_device_mesh<S, I, D>(
+    mesh_shape: &S,
+    devices: &I,
+    contiguous_submeshes: bool,
+    allow_split_physical_axes: bool,
+) -> Result<DeviceGrid<D>, SourceError>
+where
+    S: MeshShapeInput + ?Sized,
+    I: CreateDeviceMeshInput<D> + ?Sized,
+    D: Clone + DeviceKindInput,
+{
+    let device_len = DeviceInput::device_len(devices)?;
+    let new_mesh_shape = mesh_shape.shape_values()?;
+    if bigint_product(&new_mesh_shape) != BigInt::from(device_len) {
+        return Err(value_error(format!(
+            "Number of devices {device_len} must equal the product of mesh_shape {}",
+            physical_tuple(&new_mesh_shape)
+        )));
+    }
+
+    let last_device = devices.last_device().map_err(|error| {
+        if device_len == 0 && error.class == SourceErrorClass::IndexError {
+            index_error("list index out of range")
+        } else {
+            error
+        }
+    })?;
+    let device_kind = match last_device.device_kind() {
+        Ok(kind) => kind,
+        Err(error) if error.class == SourceErrorClass::AttributeError => None,
+        Err(error) => return Err(error),
+    };
+
+    if let Some(handler) = device_kind.as_deref().and_then(device_kind_handler) {
+        let result = match handler {
+            DeviceKindHandler::TpuV2V3 => {
+                Some(_tpu_v2_v3_create_device_mesh(&new_mesh_shape, devices)?)
+            }
+            DeviceKindHandler::V4iV8i => _v4i_v8i_create_device_mesh(&new_mesh_shape, devices)?,
+            DeviceKindHandler::V5e => _v5e_create_device_mesh(&new_mesh_shape, devices)?,
+            DeviceKindHandler::V5p => _v5p_create_device_mesh(&new_mesh_shape, devices)?,
+            DeviceKindHandler::Tpu7x => _7x_create_device_mesh(&new_mesh_shape, devices)?,
+        };
+        if let Some(result) = result {
+            return Ok(result);
+        }
+    }
+
+    let platform = devices.device_platform(&last_device)?;
+    if platform == "tpu" {
+        let mut physical_mesh = _get_physical_tpu_mesh(devices)?;
+        if contiguous_submeshes {
+            physical_mesh = _transpose_trick(&physical_mesh, &new_mesh_shape)?;
+        }
+        return Ok(_create_device_mesh_for_nd_torus_with_options(
+            &physical_mesh,
+            &new_mesh_shape,
+            allow_split_physical_axes,
+        )?
+        .0);
+    }
+    if platform == "gpu" {
+        let captured_devices = devices.capture_devices()?;
+        let mut keyed_devices = captured_devices
+            .into_iter()
+            .map(|device| devices.device_id(&device).map(|id| (id, device)))
+            .collect::<Result<Vec<_>, _>>()?;
+        keyed_devices.sort_by(|left, right| left.0.cmp(&right.0));
+        let sorted_devices = keyed_devices
+            .into_iter()
+            .map(|(_, device)| device)
+            .collect::<Vec<_>>();
+        return devices
+            .as_device_grid_in_order(&sorted_devices)?
+            .reshape(&new_mesh_shape);
+    }
+
+    DeviceInput::as_device_grid(devices)?.reshape(&new_mesh_shape)
 }
 
 pub fn _get_prime_factors(mut x: BigInt) -> Result<Vec<BigInt>, SourceError> {

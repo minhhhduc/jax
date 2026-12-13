@@ -86,6 +86,27 @@ macro_rules! _7x_create_device_mesh {
 }
 
 #[macro_export]
+macro_rules! create_device_mesh {
+    ($mesh_shape:expr, $devices:expr $(,)?) => {{
+        let mesh_shape = $mesh_shape;
+        let devices = $devices;
+        $crate::_src::mesh_utils::create_device_mesh(&mesh_shape, &devices, false, false)
+    }};
+    ($mesh_shape:expr, $devices:expr, $contiguous_submeshes:expr, $allow_split_physical_axes:expr $(,)?) => {{
+        let mesh_shape = $mesh_shape;
+        let devices = $devices;
+        let contiguous_submeshes = $contiguous_submeshes;
+        let allow_split_physical_axes = $allow_split_physical_axes;
+        $crate::_src::mesh_utils::create_device_mesh(
+            &mesh_shape,
+            &devices,
+            contiguous_submeshes,
+            allow_split_physical_axes,
+        )
+    }};
+}
+
+#[macro_export]
 macro_rules! _prefer_first_logical_axis_assignment {
     ($x:expr, $y:expr, $physical_mesh_shape:expr, $assignment:expr $(,)?) => {{
         let x = $x;
@@ -121,5 +142,5 @@ pub use crate::{
     _create_device_mesh_for_nd_torus_splitting_axes, _enumerate_feasible_logical_axis_assignments,
     _generate_logical_mesh, _get_physical_tpu_mesh, _prefer_first_logical_axis_assignment,
     _tpu_v2_v3_create_device_mesh, _transpose_trick, _v4i_v8i_create_device_mesh,
-    _v5e_create_device_mesh, _v5p_create_device_mesh,
+    _v5e_create_device_mesh, _v5p_create_device_mesh, create_device_mesh,
 };
