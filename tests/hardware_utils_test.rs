@@ -4,8 +4,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use jax::_src::hardware_utils::{
     BigInt, LogLevel, TpuVersion, emit_log_for_test, get_shm_size_in_mb, has_visible_nvidia_gpu,
-    num_available_amd_gpus, num_available_tpu_chips_and_device_id, scan_tpu_vendor_paths_for_test,
-    set_log_handler, transparent_hugepages_enabled,
+    num_available_amd_gpus, num_available_tpu_chips_and_device_id,
+    scan_amd_gpu_properties_for_test, scan_tpu_vendor_paths_for_test, set_log_handler,
+    transparent_hugepages_enabled,
 };
 use jax::_src::logging_config::{self, CppMinLogLevelProvider, LogLevel as ConfigLogLevel};
 
@@ -59,6 +60,12 @@ fn tpu_probe_preserves_traversal_order_for_last_detected_version() {
 
     let (count, last_version) =
         scan_tpu_vendor_paths_for_test([first.join("vendor"), second.join("vendor")]);
+    assert_eq!(count, BigInt::from(2_u8));
+    assert_eq!(last_version, Some(TpuVersion::tpu8t));
+
+    let missing = root.join("0000-00-03.0").join("vendor");
+    let (count, last_version) =
+        scan_tpu_vendor_paths_for_test([missing, first.join("vendor"), second.join("vendor")]);
     assert_eq!(count, BigInt::from(2_u8));
     assert_eq!(last_version, Some(TpuVersion::tpu8t));
 
@@ -128,6 +135,66 @@ fn hardware_logging_preserves_debug_and_warning_levels() {
             (LogLevel::Warning, "warning probe failure".to_owned()),
         ]
     );
+}
+
+#[test]
+fn amd_property_probe_preserves_ascii_errors_and_bigint_stop_thresholds() {
+    let unique = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .expect("system clock before Unix epoch")
+        .as_nanos();
+    let root = std::env::temp_dir().join(format!(
+        "rust_jax_hardware_amd_{}_{}",
+        std::process::id(),
+        unique
+    ));
+    std::fs::create_dir_all(&root).expect("create AMD fixture");
+    let first = root.join("first");
+    let second = root.join("second");
+    let non_ascii = root.join("non_ascii");
+    std::fs::write(&first, "simd_count 1\n").expect("write first properties");
+    std::fs::write(&second, "simd_count 2\n").expect("write second properties");
+    std::fs::write(&non_ascii, "simd_count 1\u{00a0}\n").expect("write non-ASCII properties");
+
+    assert_eq!(
+        scan_amd_gpu_properties_for_test([first.clone(), second.clone()], Some(BigInt::from(0))),
+        BigInt::from(1_u8)
+    );
+    assert_eq!(
+        scan_amd_gpu_properties_for_test([first.clone(), second.clone()], Some(BigInt::from(-1))),
+        BigInt::from(1_u8)
+    );
+    let huge_stop = BigInt::from(1_u8) << 130;
+    assert_eq!(
+        scan_amd_gpu_properties_for_test([first, second], Some(huge_stop)),
+        BigInt::from(2_u8)
+    );
+
+    let _guard = LOG_TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    let records = Arc::new(Mutex::new(Vec::<(LogLevel, String)>::new()));
+    let captured = Arc::clone(&records);
+    set_log_handler(Some(Arc::new(move |level, message| {
+        captured.lock().unwrap().push((level, message.to_owned()));
+    })));
+    assert_eq!(
+        scan_amd_gpu_properties_for_test([non_ascii], None),
+        BigInt::from(0_u8)
+    );
+    set_log_handler(None);
+    let records = records.lock().unwrap();
+    assert_eq!(records.len(), 1);
+    assert_eq!(records[0].0, LogLevel::Debug);
+    assert!(records[0].1.contains("Failed to read KFD node file"));
+    drop(records);
+    std::fs::remove_dir_all(root).expect("remove AMD fixture");
+}
+
+#[test]
+fn hardware_log_callback_runs_outside_the_handler_lock() {
+    let _guard = LOG_TEST_LOCK.get_or_init(|| Mutex::new(())).lock().unwrap();
+    set_log_handler(Some(Arc::new(|_, _| set_log_handler(None))));
+    emit_log_for_test(LogLevel::Debug, "reentrant callback");
+    set_log_handler(None);
 }
 
 #[test]

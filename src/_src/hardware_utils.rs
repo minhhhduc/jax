@@ -88,6 +88,13 @@ fn scan_tpu_vendor_paths(
     let mut num_chips = BigInt::from(0_u8);
     let mut detected_version = None;
     for vendor_path in vendor_paths {
+        // `glob.glob('/sys/bus/pci/devices/*/vendor')` only yields paths that
+        // exist.  Keep the test seam and the filesystem adapter aligned with
+        // that filtering instead of turning a missing vendor file into a
+        // read-time failure.
+        if !vendor_path.exists() {
+            continue;
+        }
         let Some(pci_addr) = vendor_path
             .parent()
             .and_then(Path::file_name)
@@ -145,10 +152,6 @@ pub fn transparent_hugepages_enabled() -> bool {
     path.exists() && read_trimmed(path) == "[always] madvise never"
 }
 
-fn is_word_byte(byte: u8) -> bool {
-    byte.is_ascii_alphanumeric() || byte == b'_'
-}
-
 fn simd_count(contents: &str) -> Option<BigInt> {
     const NEEDLE: &[u8] = b"simd_count";
     let bytes = contents.as_bytes();
@@ -156,23 +159,32 @@ fn simd_count(contents: &str) -> Option<BigInt> {
     while let Some(relative) = contents[offset..].find("simd_count") {
         let start = offset + relative;
         let end = start + NEEDLE.len();
-        let before_is_word = start > 0 && is_word_byte(bytes[start - 1]);
-        let after_is_word = end < bytes.len() && is_word_byte(bytes[end]);
+        let before_is_word = contents[..start]
+            .chars()
+            .next_back()
+            .is_some_and(is_word_char);
+        let after_is_word = contents[end..].chars().next().is_some_and(is_word_char);
         if before_is_word || after_is_word {
             offset = end;
             continue;
         }
 
         let mut digits_start = end;
-        while digits_start < bytes.len() && bytes[digits_start].is_ascii_whitespace() {
-            digits_start += 1;
+        while let Some(character) = contents[digits_start..].chars().next() {
+            if !character.is_ascii_whitespace() {
+                break;
+            }
+            digits_start += character.len_utf8();
         }
         let mut digits_end = digits_start;
         while digits_end < bytes.len() && bytes[digits_end].is_ascii_digit() {
             digits_end += 1;
         }
         if digits_end == digits_start
-            || (digits_end < bytes.len() && is_word_byte(bytes[digits_end]))
+            || contents[digits_end..]
+                .chars()
+                .next()
+                .is_some_and(is_word_char)
         {
             offset = end;
             continue;
@@ -180,6 +192,10 @@ fn simd_count(contents: &str) -> Option<BigInt> {
         return BigInt::parse_bytes(&bytes[digits_start..digits_end], 10);
     }
     None
+}
+
+fn is_word_char(character: char) -> bool {
+    character.is_alphanumeric() || character == '_'
 }
 
 /// Log severity used by the hardware probes.
@@ -234,6 +250,61 @@ pub fn emit_log_for_test(level: LogLevel, message: &str) {
     emit_log(level, message);
 }
 
+fn count_amd_gpu_properties<I>(properties_paths: I, stop_at: Option<&BigInt>) -> BigInt
+where
+    I: IntoIterator<Item = PathBuf>,
+{
+    let mut gpu_count = BigInt::from(0_u8);
+    for properties in properties_paths {
+        if !properties.exists() {
+            continue;
+        }
+
+        let result = (|| -> io::Result<Option<BigInt>> {
+            let file_size = fs::metadata(&properties)?.len();
+            if file_size == 0 || file_size > 16 * 1024 {
+                return Ok(None);
+            }
+            let contents = fs::read_to_string(&properties)?;
+            if !contents.is_ascii() {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "KFD properties file is not ASCII",
+                ));
+            }
+            Ok(simd_count(&contents))
+        })();
+        match result {
+            Ok(Some(value)) if value > BigInt::from(0_u8) => {
+                gpu_count += 1_u8;
+                if stop_at.is_some_and(|limit| gpu_count >= *limit) {
+                    return gpu_count;
+                }
+            }
+            Ok(_) => {}
+            Err(error) => emit_log(
+                LogLevel::Debug,
+                format_args!(
+                    "Failed to read KFD node file '{}': {error}",
+                    properties.display()
+                ),
+            ),
+        }
+    }
+
+    gpu_count
+}
+
+/// Counts property files supplied in source traversal order for Rust-only
+/// tests and filesystem adapters.
+#[doc(hidden)]
+pub fn scan_amd_gpu_properties_for_test(
+    properties_paths: impl IntoIterator<Item = PathBuf>,
+    stop_at: Option<BigInt>,
+) -> BigInt {
+    count_amd_gpu_properties(properties_paths, stop_at.as_ref())
+}
+
 /// Counts AMD GPUs represented by KFD topology nodes.
 ///
 /// The returned `BigInt` preserves Python's unbounded integer result and its
@@ -264,44 +335,12 @@ pub fn num_available_amd_gpus(stop_at: Option<BigInt>) -> BigInt {
             return BigInt::from(-1_i8);
         }
     };
-
-    let mut gpu_count = BigInt::from(0_u8);
-    for node in entries {
-        let properties = node.path().join("properties");
-        if !properties.exists() {
-            continue;
-        }
-
-        let result = (|| -> io::Result<Option<BigInt>> {
-            let file_size = fs::metadata(&properties)?.len();
-            if file_size == 0 || file_size > 16 * 1024 {
-                return Ok(None);
-            }
-            let contents = fs::read_to_string(&properties)?;
-            if !contents.is_ascii() {
-                return Ok(None);
-            }
-            Ok(simd_count(&contents))
-        })();
-        match result {
-            Ok(Some(value)) if value > BigInt::from(0_u8) => {
-                gpu_count += 1_u8;
-                if stop_at.as_ref().is_some_and(|limit| gpu_count >= *limit) {
-                    return gpu_count;
-                }
-            }
-            Ok(_) => {}
-            Err(error) => emit_log(
-                LogLevel::Debug,
-                format_args!(
-                    "Failed to read KFD node file '{}': {error}",
-                    properties.display()
-                ),
-            ),
-        }
-    }
-
-    gpu_count
+    count_amd_gpu_properties(
+        entries
+            .into_iter()
+            .map(|node| node.path().join("properties")),
+        stop_at.as_ref(),
+    )
 }
 
 #[cfg(unix)]
