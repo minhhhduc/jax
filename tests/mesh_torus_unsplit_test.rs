@@ -1,0 +1,204 @@
+use std::sync::Arc;
+
+use jax::_src::core::SourceErrorClass;
+use jax::_src::mesh_utils::{
+    _create_device_mesh_for_nd_torus, _create_device_mesh_for_nd_torus_with_options, DeviceGrid,
+    MeshShapeInput,
+};
+use num_bigint::BigInt;
+
+fn grid(shape: &[usize]) -> DeviceGrid<Arc<usize>> {
+    let len = shape.iter().product();
+    DeviceGrid::from_vec((0..len).map(Arc::new).collect(), shape).unwrap()
+}
+
+fn expected_assignment(shape: &[usize], axes: &[&[usize]]) -> ndarray::Array2<i64> {
+    let mut result = ndarray::Array2::from_elem((shape.len(), axes.len()), 1_i64);
+    for (logical_axis, physical_axes) in axes.iter().enumerate() {
+        for &physical_axis in *physical_axes {
+            result[(physical_axis, logical_axis)] = shape[physical_axis] as i64;
+        }
+    }
+    result
+}
+
+#[test]
+fn unsplit_assignment_matches_direct_upstream_cases() {
+    let cases = [
+        (
+            &[2, 2, 1][..],
+            &[1, 1, 4][..],
+            &[&[][..], &[][..], &[0, 1, 2][..]][..],
+        ),
+        (
+            &[2, 2, 4][..],
+            &[1, 4, 4][..],
+            &[&[][..], &[2][..], &[0, 1][..]][..],
+        ),
+        (
+            &[4, 4, 4][..],
+            &[1, 16, 4][..],
+            &[&[][..], &[1, 2][..], &[0][..]][..],
+        ),
+        (
+            &[4, 4, 8][..],
+            &[1, 16, 8][..],
+            &[&[][..], &[0, 1][..], &[2][..]][..],
+        ),
+        (
+            &[4, 4, 8][..],
+            &[1, 8, 16][..],
+            &[&[][..], &[2][..], &[0, 1][..]][..],
+        ),
+        (
+            &[4, 4, 8][..],
+            &[16, 8, 1][..],
+            &[&[0, 1][..], &[2][..], &[][..]][..],
+        ),
+        (
+            &[4, 8, 8][..],
+            &[1, 32, 8][..],
+            &[&[][..], &[0, 2][..], &[1][..]][..],
+        ),
+        (
+            &[8, 8, 8][..],
+            &[1, 64, 8][..],
+            &[&[][..], &[1, 2][..], &[0][..]][..],
+        ),
+        (
+            &[8, 8, 16][..],
+            &[1, 64, 16][..],
+            &[&[][..], &[0, 1][..], &[2][..]][..],
+        ),
+        (&[8, 8, 1][..], &[8, 8][..], &[&[1][..], &[0, 2][..]][..]),
+    ];
+    for (physical_shape, logical_shape, axes) in cases {
+        let physical = grid(physical_shape);
+        let (logical, assignment) =
+            _create_device_mesh_for_nd_torus(&physical, logical_shape).unwrap();
+        assert_eq!(logical.shape(), logical_shape);
+        assert_eq!(assignment, expected_assignment(physical_shape, axes));
+    }
+}
+
+#[test]
+fn unsplit_preserves_device_identity_through_view_reshape() {
+    let physical = grid(&[2, 2]);
+    let source = physical.to_vec().unwrap();
+    let (logical, _) = _create_device_mesh_for_nd_torus(&physical, &[4]).unwrap();
+    let output = logical.to_vec().unwrap();
+    assert!(
+        output
+            .iter()
+            .zip(source.iter())
+            .all(|(actual, expected)| Arc::ptr_eq(actual, expected))
+    );
+}
+
+#[test]
+fn unsplit_rejects_infeasible_axis_with_exact_not_implemented_error() {
+    let physical = grid(&[4, 4]);
+    let error = _create_device_mesh_for_nd_torus(&physical, &[2, 8]).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::NotImplementedError);
+    assert_eq!(
+        error.message,
+        "Failed to find assignment for logical_axis_index 1 of size 8 with remaining assignable mesh [4, 4]. The size of each axis in your logical mesh must be equal to the product of some subset of the physical mesh axis sizes. E.g. logical mesh (4, 16) is compatible with physical mesh 4x4x4 since 4=4 and 16=4x4. If you want to split physical axes, set  allow_split_physical_axes to True."
+    );
+}
+
+#[test]
+fn unsplit_can_delegate_infeasible_axis_to_split_helper() {
+    let physical = grid(&[4, 4]);
+    let (logical, assignment) =
+        _create_device_mesh_for_nd_torus_with_options(&physical, &[2, 2, 4], true).unwrap();
+    assert_eq!(logical.shape(), &[2, 2, 4]);
+    assert_eq!(assignment.shape(), &[2, 3]);
+}
+
+#[test]
+fn v7_priority_uses_core_axis_only_when_metadata_is_present() {
+    let plain = grid(&[2, 2, 2, 2]);
+    let (_, plain_assignment) = _create_device_mesh_for_nd_torus(&plain, &[2, 8]).unwrap();
+    assert_eq!(plain_assignment[(3, 1)], 1);
+
+    let v7 = DeviceGrid::from_vec_with_device_kind(
+        (0..16).map(Arc::new).collect(),
+        &[2, 2, 2, 2],
+        Some("TPU7x".to_owned()),
+    )
+    .unwrap();
+    let (_, v7_assignment) = _create_device_mesh_for_nd_torus(&v7, &[2, 8]).unwrap();
+    assert_eq!(v7_assignment[(3, 1)], 2);
+}
+
+#[test]
+fn singleton_and_bigint_shapes_follow_normal_assignment_path() {
+    let physical = grid(&[1, 1]);
+    let logical_shape = [BigInt::from(1_u8), BigInt::from(1_u8)];
+    let (logical, assignment) =
+        _create_device_mesh_for_nd_torus(&physical, &logical_shape).unwrap();
+    assert_eq!(logical.shape(), &[1, 1]);
+    assert_eq!(assignment, expected_assignment(&[1, 1], &[&[0, 1], &[]]));
+}
+
+struct CountingShape {
+    values: Vec<BigInt>,
+    lengths: std::cell::Cell<usize>,
+    accesses: std::cell::Cell<usize>,
+}
+
+impl MeshShapeInput for CountingShape {
+    fn shape_len(&self) -> Result<usize, jax::_src::core::SourceError> {
+        self.lengths.set(self.lengths.get() + 1);
+        Ok(self.values.len())
+    }
+
+    fn shape_at(&self, index: usize) -> Result<BigInt, jax::_src::core::SourceError> {
+        self.accesses.set(self.accesses.get() + 1);
+        Ok(self.values[index].clone())
+    }
+}
+
+#[test]
+fn unsplit_reads_live_shape_once_for_assignment_and_again_for_reshape() {
+    let physical = grid(&[2, 2]);
+    let shape = CountingShape {
+        values: vec![BigInt::from(2_u8), BigInt::from(2_u8)],
+        lengths: std::cell::Cell::new(0),
+        accesses: std::cell::Cell::new(0),
+    };
+    let _ = _create_device_mesh_for_nd_torus(&physical, &shape).unwrap();
+    assert_eq!(shape.lengths.get(), 2);
+    assert_eq!(shape.accesses.get(), 4);
+}
+
+#[test]
+fn unsplit_macros_bind_inputs_and_options_once() {
+    let physical = grid(&[2, 2]);
+    let shape = vec![2_usize, 2];
+    let physical_calls = std::cell::Cell::new(0);
+    let shape_calls = std::cell::Cell::new(0);
+    let option_calls = std::cell::Cell::new(0);
+    let (_, root_assignment) = jax::_create_device_mesh_for_nd_torus!(
+        {
+            physical_calls.set(physical_calls.get() + 1);
+            &physical
+        },
+        {
+            shape_calls.set(shape_calls.get() + 1);
+            &shape
+        },
+        {
+            option_calls.set(option_calls.get() + 1);
+            false
+        },
+    )
+    .unwrap();
+    let (_, facade_assignment) =
+        jax::macros::_src::mesh_utils::_create_device_mesh_for_nd_torus!(&physical, &shape)
+            .unwrap();
+    assert_eq!(root_assignment, facade_assignment);
+    assert_eq!(physical_calls.get(), 1);
+    assert_eq!(shape_calls.get(), 1);
+    assert_eq!(option_calls.get(), 1);
+}
