@@ -586,6 +586,8 @@ pub enum PjrtClientSlot {
     DeviceIsAddressable,
     DeviceLocalHardwareId,
     BufferFromHostBuffer,
+    Compile,
+    LoadedExecutableDestroy,
 }
 
 impl fmt::Display for PjrtClientSlot {
@@ -609,6 +611,8 @@ impl fmt::Display for PjrtClientSlot {
             Self::DeviceIsAddressable => "PJRT_Device_IsAddressable",
             Self::DeviceLocalHardwareId => "PJRT_Device_LocalHardwareId",
             Self::BufferFromHostBuffer => "PJRT_Client_BufferFromHostBuffer",
+            Self::Compile => "PJRT_Client_Compile",
+            Self::LoadedExecutableDestroy => "PJRT_LoadedExecutable_Destroy",
         })
     }
 }
