@@ -267,6 +267,29 @@ static PJRT_Error* buffer_size(PJRT_Buffer_OnDeviceSizeInBytes_Args* args) {
   args->on_device_size_in_bytes = buffer_state.size;
   return NULL;
 }
+static PJRT_Error* buffer_is_on_cpu(PJRT_Buffer_IsOnCpu_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Buffer_IsOnCpu_Args_STRUCT_SIZE)
+    return make_error("short is-on-cpu args");
+  if (buffer_state.deleted) {
+    ++forbidden_after_delete_calls;
+    return make_error("is-on-cpu after delete");
+  }
+  if (mode == 7) return make_error("is-on-cpu failed");
+  args->is_on_cpu = true;
+  if (mode == 8) *((unsigned char*)&args->is_on_cpu) = 2;
+  return NULL;
+}
+static PJRT_Error* buffer_device(PJRT_Buffer_Device_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Buffer_Device_Args_STRUCT_SIZE)
+    return make_error("short buffer device args");
+  if (buffer_state.deleted) {
+    ++forbidden_after_delete_calls;
+    return make_error("device after delete");
+  }
+  if (mode == 11) return make_error("buffer device failed");
+  args->device = mode == 9 ? NULL : (PJRT_Device*)&device;
+  return NULL;
+}
 static PJRT_Error* buffer_delete(PJRT_Buffer_Delete_Args* args) {
   if (args == NULL || args->struct_size < PJRT_Buffer_Delete_Args_STRUCT_SIZE)
     return make_error("short buffer delete args");
@@ -353,6 +376,8 @@ static PJRT_Api api = {
     .PJRT_Buffer_ElementType = buffer_element_type,
     .PJRT_Buffer_Dimensions = buffer_dimensions,
     .PJRT_Buffer_OnDeviceSizeInBytes = buffer_size,
+    .PJRT_Buffer_IsOnCpu = buffer_is_on_cpu,
+    .PJRT_Buffer_Device = buffer_device,
     .PJRT_Buffer_Delete = buffer_delete,
     .PJRT_Buffer_IsDeleted = buffer_is_deleted,
     .PJRT_Buffer_ReadyEvent = buffer_ready_event,
@@ -391,6 +416,8 @@ EXPORT void pjrt_buffer_fixture_set_null_event_slots(int mask) {
   api.PJRT_Event_IsReady = (mask & 2) ? NULL : event_is_ready;
   api.PJRT_Event_Error = (mask & 4) ? NULL : event_error;
   api.PJRT_Event_Await = (mask & 8) ? NULL : event_await;
+  api.PJRT_Buffer_IsOnCpu = (mask & 16) ? NULL : buffer_is_on_cpu;
+  api.PJRT_Buffer_Device = (mask & 32) ? NULL : buffer_device;
 }
 EXPORT PJRT_Buffer* pjrt_buffer_fixture_buffer(void) {
   return (PJRT_Buffer*)&buffer_state;
@@ -427,6 +454,12 @@ EXPORT size_t pjrt_buffer_fixture_buffer_is_deleted_slot_offset(void) {
 }
 EXPORT size_t pjrt_buffer_fixture_buffer_ready_event_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_Buffer_ReadyEvent);
+}
+EXPORT size_t pjrt_buffer_fixture_buffer_is_on_cpu_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Buffer_IsOnCpu);
+}
+EXPORT size_t pjrt_buffer_fixture_buffer_device_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Buffer_Device);
 }
 EXPORT size_t pjrt_buffer_fixture_destroy_args_size(void) {
   return PJRT_Buffer_Destroy_Args_STRUCT_SIZE;

@@ -13,7 +13,7 @@ use core::ptr::{self, NonNull};
 use std::cell::Cell;
 
 use crate::pjrt_c_api::PJRT_Api;
-use crate::pjrt_client::{PjrtClient, PjrtClientError};
+use crate::pjrt_client::{PjrtClient, PjrtClientError, PjrtDevice};
 use crate::pjrt_error::PJRT_Extension_Base;
 use crate::pjrt_event::{PJRT_Event, PjrtEvent, PjrtEventError};
 use crate::pjrt_loader::PjrtApi;
@@ -170,6 +170,24 @@ pub struct PJRT_Buffer_ReadyEvent_Args {
     pub event: *mut PJRT_Event,
 }
 
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Buffer_IsOnCpu_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub buffer: *mut PJRT_Buffer,
+    pub is_on_cpu: u8,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Buffer_Device_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub buffer: *mut PJRT_Buffer,
+    pub device: *mut crate::pjrt_client::PJRT_Device,
+}
+
 #[allow(non_camel_case_types)]
 type PJRT_Buffer_Destroy =
     unsafe extern "C" fn(*mut PJRT_Buffer_Destroy_Args) -> *mut crate::pjrt_error::PJRT_Error;
@@ -192,6 +210,12 @@ type PJRT_Buffer_IsDeleted =
 #[allow(non_camel_case_types)]
 type PJRT_Buffer_ReadyEvent =
     unsafe extern "C" fn(*mut PJRT_Buffer_ReadyEvent_Args) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Buffer_IsOnCpu =
+    unsafe extern "C" fn(*mut PJRT_Buffer_IsOnCpu_Args) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Buffer_Device =
+    unsafe extern "C" fn(*mut PJRT_Buffer_Device_Args) -> *mut crate::pjrt_error::PJRT_Error;
 
 pub const PJRT_BUFFER_DESTROY_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_Destroy_Args, buffer) + size_of::<*mut PJRT_Buffer>();
@@ -209,6 +233,10 @@ pub const PJRT_BUFFER_IS_DELETED_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_IsDeleted_Args, is_deleted) + size_of::<u8>();
 pub const PJRT_BUFFER_READY_EVENT_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_ReadyEvent_Args, event) + size_of::<*mut PJRT_Event>();
+pub const PJRT_BUFFER_IS_ON_CPU_ARGS_SIZE: usize =
+    offset_of!(PJRT_Buffer_IsOnCpu_Args, is_on_cpu) + size_of::<u8>();
+pub const PJRT_BUFFER_DEVICE_ARGS_SIZE: usize =
+    offset_of!(PJRT_Buffer_Device_Args, device) + size_of::<*mut crate::pjrt_client::PJRT_Device>();
 
 const PJRT_BUFFER_FIRST_SLOT_OFFSET: usize =
     crate::pjrt_c_api::PJRT_API_PREFIX_SIZE + 58 * size_of::<usize>();
@@ -225,6 +253,10 @@ pub const PJRT_BUFFER_IS_DELETED_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 10 * size_of::<usize>();
 pub const PJRT_BUFFER_READY_EVENT_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 14 * size_of::<usize>();
+pub const PJRT_BUFFER_IS_ON_CPU_SLOT_OFFSET: usize =
+    PJRT_BUFFER_FIRST_SLOT_OFFSET + 13 * size_of::<usize>();
+pub const PJRT_BUFFER_DEVICE_SLOT_OFFSET: usize =
+    PJRT_BUFFER_FIRST_SLOT_OFFSET + 7 * size_of::<usize>();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PjrtBufferSlot {
@@ -235,6 +267,8 @@ pub enum PjrtBufferSlot {
     Delete,
     IsDeleted,
     ReadyEvent,
+    IsOnCpu,
+    Device,
 }
 
 impl fmt::Display for PjrtBufferSlot {
@@ -247,6 +281,8 @@ impl fmt::Display for PjrtBufferSlot {
             Self::Delete => "PJRT_Buffer_Delete",
             Self::IsDeleted => "PJRT_Buffer_IsDeleted",
             Self::ReadyEvent => "PJRT_Buffer_ReadyEvent",
+            Self::IsOnCpu => "PJRT_Buffer_IsOnCpu",
+            Self::Device => "PJRT_Buffer_Device",
         })
     }
 }
@@ -359,6 +395,8 @@ struct PjrtBufferOperations {
     delete: PJRT_Buffer_Delete,
     is_deleted: PJRT_Buffer_IsDeleted,
     ready_event: Result<Option<PJRT_Buffer_ReadyEvent>, PjrtBufferApiError>,
+    is_on_cpu: Result<Option<PJRT_Buffer_IsOnCpu>, PjrtBufferApiError>,
+    device: Result<Option<PJRT_Buffer_Device>, PjrtBufferApiError>,
 }
 
 fn read_optional_slot<T>(
@@ -427,6 +465,18 @@ fn bind_buffer_operations(api: &PjrtApi<'static>) -> Result<PjrtBufferOperations
         PJRT_BUFFER_READY_EVENT_SLOT_OFFSET,
         PjrtBufferSlot::ReadyEvent,
     );
+    let is_on_cpu = read_optional_slot(
+        pointer,
+        reported,
+        PJRT_BUFFER_IS_ON_CPU_SLOT_OFFSET,
+        PjrtBufferSlot::IsOnCpu,
+    );
+    let device = read_optional_slot(
+        pointer,
+        reported,
+        PJRT_BUFFER_DEVICE_SLOT_OFFSET,
+        PjrtBufferSlot::Device,
+    );
     Ok(PjrtBufferOperations {
         destroy: read_slot!(
             PJRT_BUFFER_DESTROY_SLOT_OFFSET,
@@ -459,6 +509,8 @@ fn bind_buffer_operations(api: &PjrtApi<'static>) -> Result<PjrtBufferOperations
             PJRT_Buffer_IsDeleted
         )?,
         ready_event,
+        is_on_cpu,
+        device,
     })
 }
 
@@ -603,6 +655,59 @@ impl PjrtBuffer {
             PjrtEvent::from_raw_with_operations(&self.client, event.as_ptr(), event_operations)
         }
         .map_err(Into::into)
+    }
+
+    pub fn is_on_cpu(&self) -> Result<bool, PjrtBufferError> {
+        self.ensure_live("buffer_is_on_cpu")?;
+        let operation = self
+            .operations
+            .is_on_cpu
+            .map_err(PjrtBufferError::Api)?
+            .ok_or(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
+                slot: PjrtBufferSlot::IsOnCpu,
+                reported: 0,
+                required: PJRT_BUFFER_IS_ON_CPU_SLOT_OFFSET + size_of::<usize>(),
+            }))?;
+        let mut args = PJRT_Buffer_IsOnCpu_Args {
+            struct_size: PJRT_BUFFER_IS_ON_CPU_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: self.as_ptr(),
+            is_on_cpu: 0,
+        };
+        self.client
+            .call_operation(operation, &mut args, "buffer_is_on_cpu")?;
+        match args.is_on_cpu {
+            0 => Ok(false),
+            1 => Ok(true),
+            _ => Err(PjrtBufferError::InvalidOutput {
+                operation: "buffer_is_on_cpu",
+                detail: "boolean output is neither 0 nor 1",
+            }),
+        }
+    }
+
+    pub fn device(&self) -> Result<PjrtDevice, PjrtBufferError> {
+        self.ensure_live("buffer_device")?;
+        let operation = self
+            .operations
+            .device
+            .map_err(PjrtBufferError::Api)?
+            .ok_or(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
+                slot: PjrtBufferSlot::Device,
+                reported: 0,
+                required: PJRT_BUFFER_DEVICE_SLOT_OFFSET + size_of::<usize>(),
+            }))?;
+        let mut args = PJRT_Buffer_Device_Args {
+            struct_size: PJRT_BUFFER_DEVICE_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: self.as_ptr(),
+            device: ptr::null_mut(),
+        };
+        self.client
+            .call_operation(operation, &mut args, "buffer_device")?;
+        self.client
+            .device_from_raw_handle(args.device, "buffer_device")
+            .map_err(PjrtBufferError::from)
     }
 
     fn ensure_live(&self, operation: &'static str) -> Result<(), PjrtBufferError> {

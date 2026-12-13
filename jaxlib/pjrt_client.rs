@@ -1006,6 +1006,14 @@ impl PjrtClient {
         }
     }
 
+    pub(crate) fn device_from_raw_handle(
+        &self,
+        raw: *mut PJRT_Device,
+        operation: &'static str,
+    ) -> Result<PjrtDevice, PjrtClientError> {
+        self.inner.device_from_raw(raw, operation)
+    }
+
     /// Relinquish this client handle. Native destruction is deferred when a
     /// device handle still retains the shared owner.
     pub fn destroy(self) {
