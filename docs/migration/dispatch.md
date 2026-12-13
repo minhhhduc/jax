@@ -6,42 +6,38 @@ or whole-project completion.
 
 ## Current assignments
 
-Active dispatch after the 503-test integrated checkpoint:
+Dispatch after the 534-test integrated checkpoint:
 
-- `trace_state_review` fixes the reviewed property/getter descriptors in
-  `.worktrees/property-descriptors`: method-level `where` predicates must be
-  preserved and compile fixtures added. Its separate `pprint_bytes` worktree
-  resumes after this priority fix.
-- `helper_graph_gate_prepare` independently reviews property corrections.
-  Its completed mesh gate prepared the exact subtree/crossing evidence;
-  only root performed the verified graph mutation.
-- `primitive_state_exact_review` implements v5e/v5p mesh handlers in
-  `.worktrees/mesh-v5-handlers`, following the completed
-  [handler contract](contracts/mesh-next-handlers.md) and ndarray boundary.
+- `dataclass_final_review` reviews candidate `37cc94d` in
+  `.worktrees/dataclass-macro`, including generated generic bounds, derive
+  diagnostics, actual DeprecationState behavior and preserved source classes.
+- `physical_topology_fix` owns reviewed corrections in
+  `.worktrees/mesh-physical-topology`: dtype discovery, signed shape limits,
+  ndarray placement and deferred source field reads.
+- `trace_state_review` has a queued DeviceGrid overlap/set cleanup assignment
+  in `.worktrees/mesh-grid-compat-fix`; its initialization is pending at this
+  observation. Existing compatibility candidate is `77cd388`.
 - Root refreshes and verifies the isolated Rust index, reviews candidates,
   integrates accepted work, and records exact Git checkpoints.
 
-Integrated through `3c899ce`: reviewed Trace state, PyArgs fixes and function/
-macro coverage, prime factors, DeviceGrid/ring handlers, and safety corrections.
-Full workspace checks pass: 503 tests, 56 result summaries, strict Clippy and
-formatting, with 110 unchanged source hashes across the checks. Property and
-whole-class frontiers remain active. Credits were replenished by the user;
-the previous credit failure is not a current blocker.
+Integrated source `d667560` includes reviewed property descriptors,
+`pprint_bytes` and v5 handlers. Workspace gates pass: 534 tests, 60 summaries,
+strict Clippy/formatting and 128 unchanged source hashes. The guarded index
+retains all 113 Rust files, 395 indexed files and 7,892 nodes; MCP found zero
+cycles/excluded paths and seventeen exact contexts, retaining the documented
+Effect dispatch boundary. Receipt:
+`.gitnexus/rust-jax/leader-foundation-integrated-gates-verified-20261213.json`.
 
-The guarded Rust index refresh and MCP gates pass at `3c899ce`: all 95 Rust
-files, 362 indexed files, 7,546 nodes, zero cycles or excluded paths, twelve
-exact free-helper contexts, and unchanged reference/upstream checksums.
-GenericEffect dynamic incoming calls remain a documented lower bound.
-Receipt: `.gitnexus/rust-jax/leader-device-grid-integrated-gates-verified-20261213.json`.
-The old mesh-ndarray index failed source freshness verification and must not
-be cited as current. Canonical graph progress is now **225 deactive nodes
-and 196 deactive edges**, verified by
-`.degraph/mesh-ring-deactivation-20261213.json`. The five new roots own 25
-nodes; nine crossing edges and the broader mesh/native frontiers stay active.
-The property candidate is published for history but remains unaccepted until
-its actual signature defect and compile evidence are corrected. Cached-value
-runtime and native `use_cpp_method` stacking remain separate active frontiers;
-their absence is not disguised as completed metadata support.
+Semantic review found DeviceGrid cases absent from those tests. Root reopened
+the two initial ring functions to active, then verified an independent
+35-node closure excluding every ring function. Current canonical state is
+**243 deactive nodes / 223 deactive edges**. Receipts:
+`.degraph/mesh-compat-reopen-20261213-verified.json` and
+`.degraph/foundation-safe-20261213-verified.json`.
+Store/EqualStore, `_original_func`, `pprint_bytes` and four constant tables
+are closed; ring functions and the complete remaining port stay active.
+The old ten-root foundation request is cancelled and must not run.
+Credits were replenished; the earlier credit failure is not a current blocker.
 
 ## Earlier dispatch snapshots
 
