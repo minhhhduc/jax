@@ -60,3 +60,7 @@ active; this review does not close the whole mesh function.
 ## Root disposition after the spacing fix
 
 Root inspected a15e10e61fbd79fc34e562440a971b7ed0424a30: only the shared list separator and its exact-message regression changed. Both callers are the new vector shape-repr adapters. The separator now matches Python list repr; the author reran all eight split tests, formatting and diff checks successfully. This resolves the remaining finding for integration. The combined workspace/index gate is still required; broader provider/native/caller scope remains active.
+
+Root follow-up: the same inspection exposed an additional existing tuple-format defect: the mismatch test still expected physical (4,4), whereas the source f-string uses Python tuple repr (4, 4). Tuple logical inputs also require Python spacing. Integration is withheld until the mismatch path and provider tuple repr use the existing Python formatter; compact NumPy reshape/broadcast formatting must remain separate.
+
+Root inspected d27657a08d1702f07c8c739e07fdccb3c01cd8a6: physical and logical tuple diagnostics now use Python separators, vector diagnostics keep list brackets, and singleton tuples retain the trailing comma. Nine focused tests, strict Clippy, formatting and diff checks passed. Integration also removes the duplicate tuple formatter in favor of existing physical_tuple. Both review findings are resolved for the accepted typed slice, subject to the combined gate; remaining whole-function/provider/caller/native scope stays active.
