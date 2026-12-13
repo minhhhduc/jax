@@ -2016,7 +2016,7 @@ where
         logical_axis_size: logical_axis_size.into(),
         state: None,
         failed: false,
-}
+    }
 }
 
 #[cfg(test)]
