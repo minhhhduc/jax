@@ -12,7 +12,7 @@ use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use indexmap::IndexMap;
 use num_bigint::Sign;
@@ -115,6 +115,60 @@ pub fn either_left<T>(value: T) -> Either<T> {
 /// Function form of Either::right.
 pub fn either_right<T>(value: T) -> Either<T> {
     Either::right(value)
+}
+
+/// Callback used by the source test-event hook.
+///
+/// The callback receives typed shared values instead of arbitrary Python
+/// objects. Its successful return value is deliberately discarded by
+/// test_event_with_args, matching the source helper.
+pub type TestEventListener =
+    Arc<dyn Fn(&str, &[CoreIrValue]) -> Result<CoreIrValue, SourceError> + Send + Sync + 'static>;
+
+static TEST_EVENT_LISTENER: OnceLock<Mutex<Option<TestEventListener>>> = OnceLock::new();
+
+fn test_event_listener_slot() -> &'static Mutex<Option<TestEventListener>> {
+    TEST_EVENT_LISTENER.get_or_init(|| Mutex::new(None))
+}
+
+/// Replace the optional source test-event listener.
+///
+/// The previous callback is dropped after the lock is released so a callback
+/// destructor can safely replace the listener.
+pub fn set_test_event_listener(listener: Option<TestEventListener>) {
+    let old = {
+        let mut current = test_event_listener_slot()
+            .lock()
+            .expect("test event listener lock poisoned");
+        std::mem::replace(&mut *current, listener)
+    };
+    drop(old);
+}
+
+/// Return the current listener handle, if one is registered.
+pub fn get_test_event_listener() -> Option<TestEventListener> {
+    test_event_listener_slot()
+        .lock()
+        .expect("test event listener lock poisoned")
+        .clone()
+}
+
+/// Emit a source test event without positional arguments.
+pub fn test_event(name: impl Into<String>) -> Result<(), SourceError> {
+    test_event_with_args(name, std::iter::empty())
+}
+
+/// Emit a source test event with ordered typed positional arguments.
+pub fn test_event_with_args(
+    name: impl Into<String>,
+    args: impl IntoIterator<Item = CoreIrValue>,
+) -> Result<(), SourceError> {
+    let Some(listener) = get_test_event_listener() else {
+        return Ok(());
+    };
+    let name = name.into();
+    let args: Vec<_> = args.into_iter().collect();
+    listener(&name, &args).map(|_| ())
 }
 
 /// The source-level failure category raised by a sequence helper.
