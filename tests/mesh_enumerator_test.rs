@@ -267,3 +267,17 @@ fn root_and_facade_macros_evaluate_each_input_once() {
     assert_eq!(calls, 6);
     assert_eq!(facade_values.len(), 3);
 }
+
+#[test]
+fn root_macro_retains_borrowed_inputs_for_later_iterator_use() {
+    let physical_shape = vec![12_usize, 4, 4];
+    let assignment = assignment(3, &[2, 2, 1]);
+    let mut iterator = jax::_enumerate_feasible_logical_axis_assignments!(
+        &physical_shape,
+        &assignment,
+        BigInt::from(6_u8),
+    );
+
+    assert_eq!(iterator.next().unwrap().unwrap().to_vec(), vec![6, 1, 1]);
+    assert_eq!(iterator.next().unwrap().unwrap().to_vec(), vec![3, 2, 1]);
+}

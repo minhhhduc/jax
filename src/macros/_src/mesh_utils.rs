@@ -8,13 +8,10 @@ macro_rules! _get_prime_factors {
 #[macro_export]
 macro_rules! _enumerate_feasible_logical_axis_assignments {
     ($physical_mesh_shape:expr, $assignment:expr, $logical_axis_size:expr $(,)?) => {{
-        let physical_mesh_shape = $physical_mesh_shape;
-        let assignment = $assignment;
-        let logical_axis_size = $logical_axis_size;
         $crate::_src::mesh_utils::_enumerate_feasible_logical_axis_assignments(
-            &physical_mesh_shape,
-            &assignment,
-            logical_axis_size,
+            $physical_mesh_shape,
+            $assignment,
+            $logical_axis_size,
         )
     }};
 }
