@@ -868,13 +868,18 @@ impl PjrtClient {
     /// Ownership of returned `buffer` and `done_with_host_buffer` transfers to
     /// the result only on `Ok`.  The native implementation must return both
     /// objects from this client and must not unwind through C.
-    /// On `Err`, any output objects produced by a non-null native result are
-    /// destroyed through the same validated API before the error is returned.
+    /// On `Err`, output fields are ignored because PJRT does not transfer
+    /// ownership of partial outputs on a failed operation.  Native success
+    /// with a malformed partial output is handled and cleaned up locally.
     ///
     /// # Safety
     ///
     /// All raw pointers and their pointed-to storage must satisfy the PJRT C
     /// ABI for the whole period promised by the selected host semantics.
+    /// `device` and `memory`, when supplied, must be live objects belonging to
+    /// this client.  The caller must not mutate `data` while the runtime may
+    /// access it, including `MutableZeroCopy` (where mutation is performed by
+    /// the runtime, not by the caller).
     /// `dims` and `byte_strides` must each point to `i64` arrays of their
     /// declared lengths (or be null when that length is zero).  A non-empty
     /// stride array must have exactly `num_dims` entries.  Negative strides
@@ -938,25 +943,9 @@ impl PjrtClient {
         let call_result =
             self.call_operation(operation, &mut args, "client_buffer_from_host_buffer");
         if let Err(error) = call_result {
-            // A conforming PJRT implementation does not return owned outputs
-            // with an error, but cleaning any supplied outputs keeps the Rust
-            // wrapper leak-free for defensive fixtures and adapters.
-            if !args.done_with_host_buffer.is_null() {
-                // SAFETY: Event operations were validated before the call.
-                unsafe {
-                    PjrtEvent::destroy_raw_with_operations(
-                        self,
-                        args.done_with_host_buffer,
-                        event_operations,
-                    )
-                };
-            }
-            if !args.buffer.is_null() {
-                // SAFETY: Buffer operations were validated before the call.
-                unsafe {
-                    PjrtBuffer::destroy_raw_with_operations(self, args.buffer, buffer_operations)
-                };
-            }
+            // PJRT output ownership transfers only after a successful native
+            // operation.  Do not inspect or destroy partial fields on Err:
+            // they may be stale, borrowed, or otherwise non-owned.
             return Err(PjrtBufferError::Client(error));
         }
         let buffer = NonNull::new(args.buffer).ok_or_else(|| {

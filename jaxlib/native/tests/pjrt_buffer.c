@@ -366,9 +366,15 @@ static PJRT_Error* client_buffer_from_host_buffer(
   last_host_device = args->device;
   last_host_memory = args->memory;
   last_host_layout = args->device_layout;
+  if (mode == 12) {
+    // Failed PJRT calls do not transfer ownership of partial output fields.
+    // These sentinels prove the Rust wrapper never attempts to destroy them.
+    args->buffer = (PJRT_Buffer*)(uintptr_t)1;
+    args->done_with_host_buffer = (PJRT_Event*)(uintptr_t)2;
+    return make_error("buffer from host failed");
+  }
   args->buffer = mode == 13 ? NULL : (PJRT_Buffer*)&buffer_state;
   args->done_with_host_buffer = mode == 14 ? NULL : (PJRT_Event*)&event_state;
-  if (mode == 12) return make_error("buffer from host failed");
   return NULL;
 }
 

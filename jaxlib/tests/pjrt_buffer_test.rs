@@ -336,7 +336,7 @@ fn buffer_from_host_buffer_rejects_bad_raw_shapes_before_native_call() {
 }
 
 #[test]
-fn buffer_from_host_buffer_prevalidates_outputs_and_cleans_native_errors() {
+fn buffer_from_host_buffer_prevalidates_outputs_and_ignores_failed_outputs() {
     let fixture = Fixture::new();
     unsafe { fixture.reset() };
     unsafe { fixture.set_mode(12) };
@@ -360,11 +360,11 @@ fn buffer_from_host_buffer_prevalidates_outputs_and_cleans_native_errors() {
     assert!(matches!(error, Err(PjrtBufferError::Client(_))));
     assert_eq!(
         unsafe { fixture.count(b"pjrt_buffer_fixture_ready_event_destroy_calls\0") },
-        1
+        0
     );
     assert_eq!(
         unsafe { fixture.count(b"pjrt_buffer_fixture_destroy_calls\0") },
-        1
+        0
     );
 
     unsafe { fixture.reset() };
