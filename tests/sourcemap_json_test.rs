@@ -159,3 +159,93 @@ fn integer_digit_limit_is_explicit_and_not_a_fixed_width_parse_limit() {
         other => panic!("unexpected result: {other:?}"),
     }
 }
+
+#[test]
+fn utf16_object_keys_remain_distinct_and_ordered() {
+    let source_map = SourceMap::from_json(
+        r#"{"version":{"\ud800":1,"\ufffd":2,"\ud800":3},"sources":[],"sourcesContent":[],"names":[],"mappings":""}"#,
+    )
+    .unwrap();
+    assert_eq!(
+        source_map.to_json().unwrap(),
+        r#"{"version": {"\ud800": 3, "\ufffd": 2}, "sources": [], "sourcesContent": [], "names": [], "mappings": ""}"#
+    );
+    let SourceMapValue::Json(JsonValue::Object(object)) = source_map.version() else {
+        panic!("expected object version")
+    };
+    assert_eq!(
+        object.get_value_string(&jax::_src::sourcemap::JsonString::from_utf16_units(vec![
+            0xd800
+        ])),
+        Some(JsonValue::Integer(BigInt::from(3_u8)))
+    );
+}
+
+#[test]
+fn numeric_views_use_exact_python_int_float_equality() {
+    let large = BigInt::from(9_007_199_254_740_993_u64);
+    assert_ne!(
+        JsonValue::Integer(large.clone()),
+        JsonValue::Float(9_007_199_254_740_992.0)
+    );
+    assert_eq!(
+        JsonValue::Integer(BigInt::from(9_007_199_254_740_992_u64)),
+        JsonValue::Float(9_007_199_254_740_992.0)
+    );
+    assert_eq!(
+        SourceMapValue::Bool(true),
+        SourceMapValue::Json(JsonValue::Integer(BigInt::from(1_u8)))
+    );
+    assert_eq!(
+        SourceMapValue::Integer(BigInt::from(1_u8)),
+        SourceMapValue::Float(1.0)
+    );
+    assert_ne!(
+        SourceMapValue::Integer(large),
+        SourceMapValue::Json(JsonValue::Float(9_007_199_254_740_992.0))
+    );
+}
+
+#[test]
+fn mappings_non_string_values_raise_bytes_encoding_type_error() {
+    for value in ["null", "true", "1", "[]"] {
+        let json = format!(
+            r#"{{"version":1,"sources":[],"sourcesContent":[],"names":[],"mappings":{value}}}"#
+        );
+        match SourceMap::from_json(&json) {
+            Err(SourceMapError::Source(error)) => {
+                assert_eq!(error.class, jax::_src::core::SourceErrorClass::TypeError);
+                assert_eq!(error.message(), "encoding without a string argument");
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+}
+
+#[test]
+fn malformed_number_scanning_matches_decoder_phase_and_codepoint_positions() {
+    for token in ["1.", "1e", "1e+", "1e-", "01"] {
+        let json = format!(
+            r#"{{"version":{token},"sources":[],"sourcesContent":[],"names":[],"mappings":""}}"#
+        );
+        match SourceMap::from_json(&json) {
+            Err(SourceMapError::Source(error)) => {
+                assert_eq!(error.class, jax::_src::core::SourceErrorClass::ValueError);
+                assert_eq!(
+                    error.message(),
+                    "Expecting ',' delimiter: line 1 column 13 (char 12)"
+                );
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    let json = r#"{"version":1,"sources":["é",1.],"sourcesContent":[],"names":[],"mappings":""}"#;
+    match SourceMap::from_json(json) {
+        Err(SourceMapError::Source(error)) => assert_eq!(
+            error.message(),
+            "Expecting ',' delimiter: line 1 column 30 (char 29)"
+        ),
+        other => panic!("unexpected result: {other:?}"),
+    }
+}

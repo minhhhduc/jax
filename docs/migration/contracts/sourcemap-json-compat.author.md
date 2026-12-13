@@ -9,21 +9,28 @@ JsonValue is private to the source-map boundary in spirit (its module exports
 are public only so the field-view enum can be inspected by Rust callers). It
 retains JSON booleans, arbitrary integers, binary64 floats, non-finite Python
 constants, UTF-16 strings including lone surrogates, list-kind arrays, and
-insertion-ordered objects. Duplicate object keys replace the existing value
-without moving its first position. Guards around dynamic objects and arrays
-are short; values are cloned or formatted after unlocking.
+insertion-ordered objects. Object keys retain UTF-16 identity, so lone
+surrogates remain distinct from replacement characters through duplicate-key
+replacement, lookup, repr, and JSON encoding. Duplicate object keys replace
+the existing value without moving its first position. Guards around dynamic
+objects and arrays are short; values are cloned or formatted after unlocking.
 
 The parser intentionally does not use a schema pass. It parses the complete
 document before the ordered version, sources, sourcesContent, names, and
-mappings accesses. Only the mapping operation requires an ASCII string; the
-other annotation-shaped fields retain their actual JSON values. Top-level and
-missing-key failures use the existing SourceError class/message boundary.
-Malformed numbers, Unicode escapes, trailing input, and recursion overflow are
+mappings accesses. Only the mapping operation requires an ASCII string;
+non-string mappings use the source `bytes(..., encoding="ascii")` TypeError
+boundary, while the other annotation-shaped fields retain their actual JSON
+values. Top-level and missing-key failures use the existing SourceError
+class/message boundary. Malformed numbers stop at the same valid prefix as
+CPython's scanner, and syntax positions count Unicode code points rather than
+UTF-8 bytes. Unicode escapes, trailing input, and recursion overflow are
 reported as source ValueError/RuntimeError adaptations with source positions.
 The Python 3.12 default integer-string limit of 4300 digits is explicitly
 enforced; ordinary integers remain arbitrary precision rather than being
 narrowed to a machine integer.
 
+Numeric equality uses exact binary64 decomposition for arbitrary integers (no
+integer-to-float narrowing), including all bool/int/float field-view arms.
 The formatter emits the source's five keys in declaration order with default
 Python separators and ASCII escaping. It emits NaN, Infinity, and -Infinity,
 preserves signed zero, and pads scientific exponents to Python's two-digit

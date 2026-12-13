@@ -61,6 +61,11 @@ impl JsonString {
         Self(Arc::from(value))
     }
 
+    /// Creates a string from UTF-16 units, retaining lone surrogates.
+    pub fn from_utf16_units(value: Vec<u16>) -> Self {
+        Self::from_units(value)
+    }
+
     fn units(&self) -> &[u16] {
         &self.0
     }
@@ -89,14 +94,14 @@ pub enum JsonValue {
     Object(JsonObject),
 }
 
-type JsonObjectEntries = Vec<(String, Arc<JsonValue>)>;
+type JsonObjectEntries = Vec<(JsonString, Arc<JsonValue>)>;
 
 /// An insertion-ordered JSON object retaining duplicate-key replacement order.
 #[derive(Clone)]
 pub struct JsonObject(Arc<RwLock<JsonObjectEntries>>);
 
 impl JsonObject {
-    fn new(values: Vec<(String, JsonValue)>) -> Self {
+    fn new(values: Vec<(JsonString, JsonValue)>) -> Self {
         Self(Arc::new(RwLock::new(
             values
                 .into_iter()
@@ -107,6 +112,11 @@ impl JsonObject {
 
     /// Returns a cloned value for a key after releasing the object lock.
     pub fn get_value(&self, key: &str) -> Option<JsonValue> {
+        self.get_value_string(&JsonString::from_str(key))
+    }
+
+    /// Returns a cloned value for a UTF-16 key after releasing the object lock.
+    pub fn get_value_string(&self, key: &JsonString) -> Option<JsonValue> {
         let handle = {
             let values = self.0.read().expect("source JSON object lock poisoned");
             values
@@ -119,6 +129,13 @@ impl JsonObject {
 
     /// Returns the current insertion-ordered object entries.
     pub fn snapshot(&self) -> Vec<(String, JsonValue)> {
+        self.snapshot_strings()
+            .into_iter()
+            .map(|(key, value)| (key.to_string_lossy(), value))
+            .collect()
+    }
+
+    fn snapshot_strings(&self) -> Vec<(JsonString, JsonValue)> {
         let handles = {
             let values = self.0.read().expect("source JSON object lock poisoned");
             values
@@ -152,9 +169,11 @@ impl JsonValue {
             Self::Array(values) => format_sequence(values, Self::source_repr),
             Self::Object(values) => {
                 let rendered = values
-                    .snapshot()
+                    .snapshot_strings()
                     .into_iter()
-                    .map(|(key, value)| format!("{}: {}", python_repr(&key), value.source_repr()))
+                    .map(|(key, value)| {
+                        format!("{}: {}", python_repr_json_string(&key), value.source_repr())
+                    })
                     .collect::<Vec<_>>()
                     .join(", ");
                 format!("{{{rendered}}}")
@@ -180,14 +199,10 @@ impl JsonValue {
             }
             Self::Object(values) => {
                 let rendered = values
-                    .snapshot()
+                    .snapshot_strings()
                     .into_iter()
                     .map(|(key, value)| {
-                        format!(
-                            "{}: {}",
-                            encode_json_string(&JsonString::from_str(&key)),
-                            value.json_text()
-                        )
+                        format!("{}: {}", encode_json_string(&key), value.json_text())
                     })
                     .collect::<Vec<_>>()
                     .join(", ");
@@ -199,6 +214,9 @@ impl JsonValue {
 
 impl PartialEq for JsonValue {
     fn eq(&self, other: &Self) -> bool {
+        if let (Some(left), Some(right)) = (json_numeric(self), json_numeric(other)) {
+            return numeric_eq(left, right);
+        }
         match (self, other) {
             (Self::Null, Self::Null) => true,
             (Self::Bool(left), Self::Bool(right)) => left == right,
@@ -212,24 +230,94 @@ impl PartialEq for JsonValue {
                 if Arc::ptr_eq(&left.0, &right.0) {
                     return true;
                 }
-                left.snapshot() == right.snapshot()
+                left.snapshot_strings() == right.snapshot_strings()
             }
-            (Self::Bool(left), Self::Integer(right)) | (Self::Integer(right), Self::Bool(left)) => {
-                BigInt::from(*left as u8) == *right
-            }
-            (Self::Integer(integer), Self::Float(float))
-            | (Self::Float(float), Self::Integer(integer)) => integer
-                .to_string()
-                .parse::<f64>()
-                .is_ok_and(|value| value == *float),
-            (Self::Bool(boolean), Self::Float(float))
-            | (Self::Float(float), Self::Bool(boolean)) => (*boolean as u8) as f64 == *float,
             _ => false,
         }
     }
 }
 
 impl Eq for JsonValue {}
+
+#[derive(Clone, Copy)]
+enum NumericRef<'a> {
+    Bool(bool),
+    Integer(&'a BigInt),
+    Float(f64),
+}
+
+fn json_numeric(value: &JsonValue) -> Option<NumericRef<'_>> {
+    match value {
+        JsonValue::Bool(value) => Some(NumericRef::Bool(*value)),
+        JsonValue::Integer(value) => Some(NumericRef::Integer(value)),
+        JsonValue::Float(value) => Some(NumericRef::Float(*value)),
+        _ => None,
+    }
+}
+
+fn source_numeric(value: &SourceMapValue) -> Option<NumericRef<'_>> {
+    match value {
+        SourceMapValue::Bool(value) => Some(NumericRef::Bool(*value)),
+        SourceMapValue::Integer(value) => Some(NumericRef::Integer(value)),
+        SourceMapValue::Float(value) => Some(NumericRef::Float(*value)),
+        SourceMapValue::Json(value) => json_numeric(value),
+        _ => None,
+    }
+}
+
+fn numeric_eq(left: NumericRef<'_>, right: NumericRef<'_>) -> bool {
+    match (left, right) {
+        (NumericRef::Bool(left), NumericRef::Bool(right)) => left == right,
+        (NumericRef::Integer(left), NumericRef::Integer(right)) => left == right,
+        (NumericRef::Float(left), NumericRef::Float(right)) => {
+            left == right || (left.is_nan() && right.is_nan())
+        }
+        (NumericRef::Bool(left), NumericRef::Integer(right))
+        | (NumericRef::Integer(right), NumericRef::Bool(left)) => {
+            right == &BigInt::from(left as u8)
+        }
+        (NumericRef::Integer(left), NumericRef::Float(right))
+        | (NumericRef::Float(right), NumericRef::Integer(left)) => bigint_eq_float(left, right),
+        (NumericRef::Bool(left), NumericRef::Float(right))
+        | (NumericRef::Float(right), NumericRef::Bool(left)) => {
+            bigint_eq_float(&BigInt::from(left as u8), right)
+        }
+    }
+}
+
+/// Compare a Python arbitrary-precision integer with an exact binary64 value.
+fn bigint_eq_float(integer: &BigInt, value: f64) -> bool {
+    if !value.is_finite() {
+        return false;
+    }
+    let bits = value.to_bits();
+    let negative = bits >> 63 != 0;
+    let exponent = (bits >> 52) & 0x7ff;
+    let fraction = bits & ((1_u64 << 52) - 1);
+    let (significand, shift) = if exponent == 0 {
+        (fraction, -1074_i32)
+    } else {
+        (fraction | (1_u64 << 52), exponent as i32 - 1023 - 52)
+    };
+    if significand == 0 {
+        return integer == &BigInt::from(0_u8);
+    }
+    if (integer.sign() == Sign::Minus) != negative || integer == &BigInt::from(0_u8) {
+        return false;
+    }
+    let magnitude = if integer.sign() == Sign::Minus {
+        -integer
+    } else {
+        integer.clone()
+    };
+    let significand = BigInt::from(significand);
+    if shift >= 0 {
+        magnitude == (significand << shift as usize)
+    } else {
+        let divisor = BigInt::from(1_u8) << (-shift) as usize;
+        magnitude * divisor == significand
+    }
+}
 
 impl fmt::Debug for JsonValue {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
@@ -254,6 +342,9 @@ pub enum SourceMapValue {
 
 impl PartialEq for SourceMapValue {
     fn eq(&self, other: &Self) -> bool {
+        if let (Some(left), Some(right)) = (source_numeric(self), source_numeric(other)) {
+            return numeric_eq(left, right);
+        }
         match (self, other) {
             (Self::Null, Self::Null)
             | (Self::Bool(_), Self::Bool(_))
@@ -280,15 +371,6 @@ impl PartialEq for SourceMapValue {
             (Self::Integer(left), Self::Json(JsonValue::Bool(right)))
             | (Self::Json(JsonValue::Bool(right)), Self::Integer(left)) => {
                 BigInt::from(*right as u8) == *left
-            }
-            (Self::Integer(left), Self::Json(JsonValue::Float(right)))
-            | (Self::Json(JsonValue::Float(right)), Self::Integer(left)) => left
-                .to_string()
-                .parse::<f64>()
-                .is_ok_and(|value| value == *right),
-            (Self::Bool(left), Self::Json(JsonValue::Float(right)))
-            | (Self::Json(JsonValue::Float(right)), Self::Bool(left)) => {
-                (*left as u8) as f64 == *right
             }
             (Self::Strings(left), Self::Json(JsonValue::Array(right)))
             | (Self::Json(JsonValue::Array(right)), Self::Strings(left)) => {
@@ -841,10 +923,7 @@ impl SourceMap {
         let mappings_text = match mappings {
             JsonValue::String(value) => ascii_mapping_string(&value)?,
             _ => {
-                return Err(SourceMapError::Source(SourceError::new(
-                    SourceErrorClass::AttributeError,
-                    "object has no attribute 'split'",
-                )));
+                return Err(source_map_type_error("encoding without a string argument"));
             }
         };
 
@@ -970,6 +1049,38 @@ fn encode_json_string(value: &JsonString) -> String {
     output
 }
 
+fn python_repr_json_string(value: &JsonString) -> String {
+    let has_lone_surrogate = value.units().iter().enumerate().any(|(index, unit)| {
+        if (0xdc00..=0xdfff).contains(unit) {
+            return true;
+        }
+        (0xd800..=0xdbff).contains(unit)
+            && !value
+                .units()
+                .get(index + 1)
+                .is_some_and(|next| (0xdc00..=0xdfff).contains(next))
+    });
+    if has_lone_surrogate {
+        let mut output = String::from("'");
+        for unit in value.units() {
+            match *unit {
+                0x27 => output.push_str("\\'"),
+                0x5c => output.push_str("\\\\"),
+                0x0a => output.push_str("\\n"),
+                0x0d => output.push_str("\\r"),
+                0x09 => output.push_str("\\t"),
+                0..=0x1f => output.push_str(&format!("\\x{unit:02x}")),
+                0xd800..=0xdfff => output.push_str(&format!("\\u{unit:04x}")),
+                _ => output.push(char::from_u32(u32::from(*unit)).unwrap_or('\u{fffd}')),
+            }
+        }
+        output.push('\'');
+        output
+    } else {
+        python_repr(&String::from_utf16(value.units()).expect("valid UTF-16"))
+    }
+}
+
 fn format_python_float(value: f64) -> String {
     if value.is_nan() {
         return "NaN".to_owned();
@@ -1077,7 +1188,7 @@ impl<'a> JsonParser<'a> {
         self.enter()?;
         self.position += 1;
         self.skip_whitespace();
-        let mut values: Vec<(String, JsonValue)> = Vec::new();
+        let mut values: Vec<(JsonString, JsonValue)> = Vec::new();
         if self.take_byte(b'}') {
             self.leave();
             return Ok(JsonValue::Object(JsonObject::new(values)));
@@ -1086,7 +1197,7 @@ impl<'a> JsonParser<'a> {
             if self.peek_byte() != Some(b'"') {
                 return Err(self.syntax("Expecting property name enclosed in double quotes"));
             }
-            let key = self.string()?.to_string_lossy();
+            let key = self.string()?;
             self.skip_whitespace();
             if !self.take_byte(b':') {
                 return Err(self.syntax("Expecting ':' delimiter"));
@@ -1186,9 +1297,6 @@ impl<'a> JsonParser<'a> {
         match self.peek_byte() {
             Some(b'0') => {
                 self.position += 1;
-                if matches!(self.peek_byte(), Some(b'0'..=b'9')) {
-                    return Err(self.syntax("Expecting ',' delimiter"));
-                }
             }
             Some(b'1'..=b'9') => {
                 while matches!(self.peek_byte(), Some(b'0'..=b'9')) {
@@ -1199,24 +1307,27 @@ impl<'a> JsonParser<'a> {
         }
         let mut floating = false;
         if self.take_byte(b'.') {
-            floating = true;
-            if !matches!(self.peek_byte(), Some(b'0'..=b'9')) {
-                return Err(self.syntax("Expecting value"));
-            }
-            while matches!(self.peek_byte(), Some(b'0'..=b'9')) {
-                self.position += 1;
+            if matches!(self.peek_byte(), Some(b'0'..=b'9')) {
+                floating = true;
+                while matches!(self.peek_byte(), Some(b'0'..=b'9')) {
+                    self.position += 1;
+                }
+            } else {
+                self.position -= 1;
             }
         }
         if matches!(self.peek_byte(), Some(b'e' | b'E')) {
-            floating = true;
+            let exponent_start = self.position;
             self.position += 1;
             self.take_byte(b'+');
             self.take_byte(b'-');
-            if !matches!(self.peek_byte(), Some(b'0'..=b'9')) {
-                return Err(self.syntax("Expecting value"));
-            }
-            while matches!(self.peek_byte(), Some(b'0'..=b'9')) {
-                self.position += 1;
+            if matches!(self.peek_byte(), Some(b'0'..=b'9')) {
+                floating = true;
+                while matches!(self.peek_byte(), Some(b'0'..=b'9')) {
+                    self.position += 1;
+                }
+            } else {
+                self.position = exponent_start;
             }
         }
         let token = &self.input[start..self.position];
@@ -1263,21 +1374,20 @@ impl<'a> JsonParser<'a> {
     }
 
     fn syntax(&self, message: &str) -> SourceMapError {
-        let line = self.input[..self.position]
-            .bytes()
-            .filter(|byte| *byte == b'\n')
+        let prefix = &self.input[..self.position];
+        let line = prefix
+            .chars()
+            .filter(|character| *character == '\n')
             .count()
             + 1;
         let line_start = self.input[..self.position]
             .rfind('\n')
             .map_or(0, |index| index + 1);
-        let column = self.position - line_start + 1;
+        let column = self.input[line_start..self.position].chars().count() + 1;
+        let character = prefix.chars().count();
         SourceMapError::Source(SourceError::new(
             SourceErrorClass::ValueError,
-            format!(
-                "{message}: line {line} column {column} (char {})",
-                self.position
-            ),
+            format!("{message}: line {line} column {column} (char {character})",),
         ))
     }
 
