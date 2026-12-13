@@ -22,9 +22,12 @@ installed toolchain. MinGW 15.2 is present but is not an ABI-compatible
 replacement for the selected clang-cl/MSVC/Windows-SDK target.
 
 LLVM has an official Windows archive asset as well as the installer. The
-archive is the only plausible workspace-local layout, but its complete
-payload and signature were not acquired here; no unsupported extraction or
-portable layout is claimed. Microsoft does not provide a supported portable
+archive is the only plausible workspace-local layout: the official release
+asset is `clang+llvm-19.1.7-x86_64-pc-windows-msvc.tar.xz` (845,236,708
+bytes), with a matching 543-byte detached signature. Its GitHub API entry
+does not publish a digest, so the archive was not downloaded or extracted in
+this audit. No unsupported extraction or portable layout is claimed.
+Microsoft does not provide a supported portable
 MSVC/Windows-SDK package in the inspected release/component documentation.
 Visual Studio `--layout` creates a workspace-local download cache, not a
 workspace-local compiler installation; the subsequent component installation
@@ -39,15 +42,36 @@ without executing an installer. SHA-256 values were computed locally.
 | Purpose | Official source and pinned identity | Observed bytes / SHA-256 |
 | --- | --- | --- |
 | LLVM 19.1.7 Windows installer | [LLVM GitHub release API](https://api.github.com/repos/llvm/llvm-project/releases/tags/llvmorg-19.1.7), asset `LLVM-19.1.7-win64.exe`; URL `https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-win64.exe` | 352,071,563 bytes; `f19ae5bc4823ac69ec01dc2ded503ec80a04ad2208dda1595d1f0413c148ef90`. The byte count matches the official API asset metadata; detached signature verification is still pending. |
+| LLVM 19.1.7 portable Windows archive | same official release API; URL `https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/clang%2Bllvm-19.1.7-x86_64-pc-windows-msvc.tar.xz` | Official API declares 845,236,708 bytes and a matching `.sig` of 543 bytes. Not downloaded; no hash or extraction claim. |
 | LLVM detached signature | asset URL `https://github.com/llvm/llvm-project/releases/download/llvmorg-19.1.7/LLVM-19.1.7-win64.exe.sig` | 543 bytes; `c6a4a4630dcdb3c0ff1675925a63892fa722af5e47cf8c624fac9d812e103d6b`. Signature-key acquisition and verification remain pending. |
 | Visual Studio 17.14 Build Tools bootstrapper | [Visual Studio 2022 release history](https://learn.microsoft.com/en-us/visualstudio/releases/2022/release-history), fixed `17.14.0` Build Tools URL `https://download.visualstudio.microsoft.com/download/pr/f50ab15d-99d5-43aa-b0b4-496b6cb1e574/8e8630e8383f68b7d2110c409dc7b2df6ae3ac92254612952eeb6a1e40207105/vs_BuildTools.exe` | 4,458,704 bytes; `8e8630e8383f68b7d2110c409dc7b2df6ae3ac92254612952eeb6a1e40207105`; PE product `17.14.0`, file `17.14.36109.1`. |
 | Windows SDK 26100 initial servicing installer | [Microsoft SDK archive](https://learn.microsoft.com/en-us/windows/apps/windows-sdk/downloads-archive), `10.0.26100.1742` link `https://go.microsoft.com/fwlink/?linkid=2286561`, resolved Microsoft URL `https://download.microsoft.com/download/e/b/3/eb320eb1-b21e-4e6e-899e-d6aec552ecb0/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/winsdksetup.exe` | 1,446,968 bytes; `a8e6b6cc2dcec9fdd4c35553a4cbf288c9ce5e4761d7a2762f06a3a95f1e530d`; PE product/file `10.1.26100.1742`. This is a setup bootstrapper, not the installed payload size. |
 
-The LLVM GitHub API does not publish a digest for this asset. The completed
-download was hashed locally and its byte count matches the API metadata. A
-third-party package page reports the same SHA-256, but it is not treated as
-primary evidence; detached signature verification remains required before
-use.
+The LLVM GitHub API does not publish a digest for either Windows binary. The
+installer's completed download was hashed locally and its byte count matches
+the API metadata. A third-party package page reports the same installer
+SHA-256, but it is not treated as primary evidence. The detached signature's
+issuer key ID is `0FC3042E345AD05D`; the official LLVM key bundle is retained
+as `llvm-release-keys.asc`. This host has no `gpg`, `gpgv`, or other OpenPGP
+verifier, so the signature was not accepted as verified and no global keyring
+was touched. A later verification must use an explicit worktree-local
+`--homedir` and the official key bundle; importing a key from a third party is
+not sufficient.
+
+Both Microsoft bootstrapper executables passed the built-in
+`Get-AuthenticodeSignature` check:
+
+* `vs_BuildTools-17.14.0.exe`: `Valid`, Microsoft Corporation signer
+  thumbprint `8F985BE8FD256085C90A95D3C74580511A1DB975`, Microsoft Time-Stamp
+  Service certificate thumbprint
+  `D100C549940E9B2AAF77567BB75242609B91E561`;
+* `winsdksetup-10.0.26100.1742.exe`: `Valid`, Microsoft Corporation signer
+  thumbprint `573EF451A68C33FB904346D44551BEF3BB5BBF68`, Microsoft Time-Stamp
+  Service certificate thumbprint
+  `89DB1EDC41F8E946C909F1418872D3829261248F`.
+
+These are signature-status and timestamp-certificate results, not permission
+to execute either file.
 
 The VS and SDK bootstrapper byte counts are real downloads, not estimates of
 the installed footprint. No Visual Studio layout or SDK installation was run,
@@ -55,7 +79,23 @@ so claiming a payload/install size from an invented estimate would be unsafe.
 The first permitted acquisition step should use the VS layout manifest to
 record package byte totals before any installation approval.
 
-## Exact component mapping
+## Immutable Visual Studio pin and exact component mapping
+
+The Microsoft release-history table distinguishes the fixed `17.14.0`
+bootstrapper from the evergreen `https://aka.ms/vs/17/release/channel` URL.
+The downloaded file is the fixed Build Tools link for Current `17.14.0`,
+build `17.14.36109.1`, and its Authenticode product version matches that
+entry. The evergreen channel currently advertises a later 17.14 servicing
+release and must not be used for this pin. The fixed bootstrapper itself is
+the immutable catalog selector available without running setup; its embedded
+package catalog was not extracted or executed here.
+
+The source-required directory names (`14.44.35207` and `10.0.26100.0`) are
+not proved merely by the component IDs. The fixed catalog/package manifest
+must be read or the installed paths must be checked after installation. In
+particular, the current public component page lists later servicing package
+versions for the same IDs; silently accepting those as the pinned revisions
+would be incorrect.
 
 The Microsoft [Build Tools workload/component
 catalog](https://learn.microsoft.com/en-us/visualstudio/install/workload-component-id-vs-build-tools)
@@ -132,11 +172,14 @@ Python action is part of this setup evidence.
 
 ## Remaining blockers
 
-* Verify the completed LLVM installer with its detached signature and an
-  independently obtained primary key/check before installation (the local
-  SHA-256 and official byte count already match).
-* Acquire the VS layout and record its actual package-manifest download and
-  install sizes; this was deliberately not run.
+* Verify the completed LLVM installer (or the portable archive) with its
+  detached signature using a worktree-local OpenPGP verifier and the official
+  key bundle (the local installer SHA-256 and official byte count already
+  match).
+* Read the fixed `17.14.0` catalog/package manifest and record its exact
+  MSVC `14.44.35207` and SDK `10.0.26100.0` payload versions and sizes; do
+  not substitute the later package versions shown by the evergreen catalog.
+  No layout/install was run.
 * Obtain user approval for the explicitly global Visual Studio installation,
   elevation, and any reboot required by return code 3010.
 * After installation, verify the exact MSVC/SDK directory revisions rather
