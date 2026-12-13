@@ -120,6 +120,75 @@ fn callback_can_replace_listener_reentrantly_and_macro_evaluates_once() {
     clear_listener();
 }
 
+#[test]
+fn multi_argument_macro_evaluates_name_before_arguments_with_or_without_listener() {
+    let _lock = test_lock();
+    clear_listener();
+
+    let order = Arc::new(Mutex::new(Vec::new()));
+    let name_order = Arc::clone(&order);
+    let arg_one_order = Arc::clone(&order);
+    let arg_two_order = Arc::clone(&order);
+    assert!(
+        jax::test_event!(
+            {
+                name_order.lock().unwrap().push("name-absent");
+                "absent"
+            },
+            {
+                arg_one_order.lock().unwrap().push("arg-one-absent");
+                value(1_i32)
+            },
+            {
+                arg_two_order.lock().unwrap().push("arg-two-absent");
+                value(2_i32)
+            }
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec!["name-absent", "arg-one-absent", "arg-two-absent"]
+    );
+
+    let callback_order = Arc::clone(&order);
+    set_test_event_listener(Some(Arc::new(move |_, _| {
+        callback_order.lock().unwrap().push("callback");
+        Ok(value("ignored"))
+    })));
+    order.lock().unwrap().clear();
+    let name_order = Arc::clone(&order);
+    let arg_one_order = Arc::clone(&order);
+    let arg_two_order = Arc::clone(&order);
+    assert!(
+        jax::test_event!(
+            {
+                name_order.lock().unwrap().push("name-present");
+                "present"
+            },
+            {
+                arg_one_order.lock().unwrap().push("arg-one-present");
+                value(3_i32)
+            },
+            {
+                arg_two_order.lock().unwrap().push("arg-two-present");
+                value(4_i32)
+            }
+        )
+        .is_ok()
+    );
+    assert_eq!(
+        *order.lock().unwrap(),
+        vec![
+            "name-present",
+            "arg-one-present",
+            "arg-two-present",
+            "callback"
+        ]
+    );
+    clear_listener();
+}
+
 struct DropProbe {
     dropped: Arc<AtomicBool>,
     replacement: Mutex<Option<TestEventListener>>,

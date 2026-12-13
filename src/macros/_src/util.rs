@@ -18,8 +18,9 @@ macro_rules! either_right {
 macro_rules! test_event {
     ($name:expr $(,)?) => {{ $crate::_src::util::test_event($name) }};
     ($name:expr, $($arg:expr),+ $(,)?) => {{
+        let name = $name;
         let args: Vec<$crate::_src::core::CoreIrValue> = vec![$($arg),+];
-        $crate::_src::util::test_event_with_args($name, args)
+        $crate::_src::util::test_event_with_args(name, args)
     }};
 }
 
