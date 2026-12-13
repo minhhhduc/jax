@@ -1861,6 +1861,36 @@ macro_rules! deserialize_mappings {
     ($mappings:expr $(,)?) => {{ $crate::_src::sourcemap::deserialize_mappings($mappings) }};
 }
 
+#[macro_export]
+macro_rules! SourceMap {
+    ($version:expr, $sources:expr, $sources_content:expr, $names:expr, $mappings:expr $(,)?) => {{
+        let version = $version;
+        let sources = $sources;
+        let sources_content = $sources_content;
+        let names = $names;
+        let mappings = $mappings;
+        $crate::_src::sourcemap::SourceMap::new(version, sources, sources_content, names, mappings)
+    }};
+}
+
+#[macro_export]
+macro_rules! source_map_from_json {
+    ($json_data:expr $(,)?) => {{
+        let json_data = $json_data;
+        $crate::_src::sourcemap::SourceMap::from_json(json_data)
+    }};
+}
+
+#[macro_export]
+macro_rules! source_map_to_json {
+    ($source_map:expr $(,)?) => {{
+        let source_map = $source_map;
+        $crate::_src::sourcemap::SourceMap::to_json(source_map)
+    }};
+}
+
+pub use crate::SourceMap;
+
 #[cfg(test)]
 mod hash_contract_tests {
     use super::*;

@@ -10,4 +10,5 @@ pub mod lib;
 pub mod linear_util;
 pub mod mesh_utils;
 pub mod source_info_util;
+pub mod sourcemap;
 pub mod util;
