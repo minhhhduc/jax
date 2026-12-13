@@ -7,7 +7,7 @@
 //! is the closest safe equivalent to constructing a new Python list while
 //! retaining Rust's static element types.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -21,8 +21,9 @@ use num_bigint::{BigInt, BigUint};
 use super::core::{
     CoreIrValue, ShapeDimensionInput, ShapeIndexError, SourceError, SourceErrorClass, dataclass,
 };
+use super::custom_api_util::{ClassIdentity, ClassToken};
 
-pub use jax_macros::property;
+pub use jax_macros::{immutable, property};
 
 /// The source Either dataclass used to retain a value on either side of a
 /// filter operation.
@@ -115,6 +116,147 @@ pub fn either_left<T>(value: T) -> Either<T> {
 /// Function form of Either::right.
 pub fn either_right<T>(value: T) -> Either<T> {
     Either::right(value)
+}
+
+/// Shared immutable protocol state for one source class identity.
+#[derive(Clone)]
+pub struct ImmutableClassDescriptor {
+    token: ClassToken,
+    installed: Arc<RwLock<bool>>,
+}
+
+static IMMUTABLE_CLASSES: OnceLock<Mutex<HashMap<ClassIdentity, Arc<RwLock<bool>>>>> =
+    OnceLock::new();
+
+fn immutable_class_state() -> &'static Mutex<HashMap<ClassIdentity, Arc<RwLock<bool>>>> {
+    IMMUTABLE_CLASSES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Get the canonical immutable descriptor for one source class identity.
+pub fn immutable_class_descriptor(token: ClassToken) -> ImmutableClassDescriptor {
+    let identity = token.descriptor().identity();
+    let installed = {
+        let mut classes = immutable_class_state()
+            .lock()
+            .expect("immutable class registry lock poisoned");
+        classes
+            .entry(identity)
+            .or_insert_with(|| Arc::new(RwLock::new(false)))
+            .clone()
+    };
+    ImmutableClassDescriptor { token, installed }
+}
+
+impl ImmutableClassDescriptor {
+    /// Return the unchanged source class token represented by this descriptor.
+    pub const fn class_token(&self) -> ClassToken {
+        self.token
+    }
+
+    /// Return the stable class identity used by all descriptor aliases.
+    pub const fn identity(&self) -> ClassIdentity {
+        self.token.descriptor().identity()
+    }
+
+    /// Return whether the immutable protocol has been installed.
+    pub fn is_installed(&self) -> bool {
+        *self
+            .installed
+            .read()
+            .expect("immutable class state lock poisoned")
+    }
+
+    fn require_installed(&self) -> Result<(), SourceError> {
+        if self.is_installed() {
+            Ok(())
+        } else {
+            Err(SourceError::new(
+                SourceErrorClass::RuntimeError,
+                "immutable protocol is not installed",
+            ))
+        }
+    }
+
+    /// Dispatch source deepcopy while preserving the actual instance handle.
+    pub fn deepcopy<T, M: ?Sized>(&self, value: &Arc<T>, _memo: &M) -> Result<Arc<T>, SourceError> {
+        self.require_installed()?;
+        Ok(immutable_deepcopy(value))
+    }
+
+    /// Dispatch source state extraction.
+    pub fn getstate<T>(&self, value: &T) -> Result<Option<CoreIrValue>, SourceError> {
+        self.require_installed()?;
+        Ok(immutable_getstate(value))
+    }
+
+    /// Dispatch source state restoration without mutating the instance.
+    pub fn setstate<T, S>(&self, value: &T, state: S) -> Result<(), SourceError> {
+        self.require_installed()?;
+        immutable_setstate(value, state);
+        Ok(())
+    }
+
+    /// Dispatch source attribute assignment rejection.
+    pub fn setattr<T, V>(&self, _value: &T, name: &str, _new_value: V) -> Result<(), SourceError> {
+        self.require_installed()?;
+        immutable_setattr(name)
+    }
+
+    /// Dispatch source attribute deletion rejection.
+    pub fn delattr<T>(&self, _value: &T, name: &str) -> Result<(), SourceError> {
+        self.require_installed()?;
+        immutable_delattr(name)
+    }
+}
+
+/// Function form of the source immutable decorator.
+pub fn immutable(descriptor: ImmutableClassDescriptor) -> ImmutableClassDescriptor {
+    let old = {
+        let mut installed = descriptor
+            .installed
+            .write()
+            .expect("immutable class state lock poisoned");
+        std::mem::replace(&mut *installed, true)
+    };
+    let _ = old;
+    descriptor
+}
+
+/// Return the same identity-bearing object for an immutable deep copy.
+pub fn immutable_deepcopy<T>(value: &Arc<T>) -> Arc<T> {
+    Arc::clone(value)
+}
+
+/// Return the source immutable pickle state.
+pub fn immutable_getstate<T>(_value: &T) -> Option<CoreIrValue> {
+    None
+}
+
+/// Ignore the supplied source pickle state.
+pub fn immutable_setstate<T, S>(_value: &T, state: S) {
+    drop(state);
+}
+
+/// Reject source attribute assignment with Python-compatible field spelling.
+pub fn immutable_setattr(name: &str) -> Result<(), SourceError> {
+    Err(SourceError::new(
+        SourceErrorClass::AttributeError,
+        format!(
+            "cannot assign to field {}",
+            super::deprecations::python_repr(name)
+        ),
+    ))
+}
+
+/// Reject source attribute deletion with Python-compatible field spelling.
+pub fn immutable_delattr(name: &str) -> Result<(), SourceError> {
+    Err(SourceError::new(
+        SourceErrorClass::AttributeError,
+        format!(
+            "cannot delete field {}",
+            super::deprecations::python_repr(name)
+        ),
+    ))
 }
 
 /// Callback used by the source test-event hook.

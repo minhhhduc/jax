@@ -515,6 +515,120 @@ pub fn dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
     .into()
 }
 
+/// Preserve the source `jax._src.util.immutable` decorator contract for a
+/// Rust class-like struct.
+///
+/// The declaration remains the same type and its existing constructors,
+/// equality, hashing, and representation are untouched.  The generated
+/// methods route through the shared runtime helpers so function and
+/// attribute forms do not duplicate identity or mutation behavior.
+#[proc_macro_attribute]
+pub fn immutable(attr: TokenStream, item: TokenStream) -> TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "immutable does not accept arguments",
+        )
+        .into_compile_error()
+        .into();
+    }
+
+    let item = parse_macro_input!(item as ItemStruct);
+    let Fields::Named(fields) = &item.fields else {
+        return syn::Error::new_spanned(
+            &item,
+            "immutable requires a named-field struct in this bounded slice",
+        )
+        .into_compile_error()
+        .into();
+    };
+    if fields
+        .named
+        .iter()
+        .any(|field| !matches!(field.vis, syn::Visibility::Inherited))
+    {
+        return syn::Error::new_spanned(
+            &item,
+            "immutable fields must be private; public mutable fields are not source-faithful",
+        )
+        .into_compile_error()
+        .into();
+    }
+
+    // The source-facing crate is exported as `jax` even though the Cargo
+    // package is named `rust-jax`; immutable is intentionally usable from an
+    // external crate through that documented path.
+    let root = quote!(::jax);
+    let ident = item.ident.clone();
+    let source_span = ident.span().unwrap();
+    let declaration = format!(
+        "{}:{}:{}",
+        source_span.file(),
+        source_span.line(),
+        source_span.column()
+    );
+    let (impl_generics, type_generics, where_clause) = item.generics.split_for_impl();
+    quote! {
+        #item
+
+        impl #impl_generics #ident #type_generics #where_clause {
+            #[doc(hidden)]
+            pub fn __immutable_class__() -> #root::_src::util::ImmutableClassDescriptor {
+                #root::_src::util::immutable(
+                    #root::_src::util::immutable_class_descriptor(
+                        #root::_src::custom_api_util::ClassToken::source(
+                            stringify!(#ident),
+                            #declaration,
+                        ),
+                    ),
+                )
+            }
+
+            #[doc(hidden)]
+            pub fn __deepcopy__<M: ?Sized>(
+                value: &::std::sync::Arc<Self>,
+                _memo: &M,
+            ) -> ::std::sync::Arc<Self> {
+                Self::__immutable_class__()
+                    .deepcopy(value, _memo)
+                    .expect("immutable protocol is installed")
+            }
+
+            #[doc(hidden)]
+            pub fn __getstate__(&self) -> Option<#root::_src::core::CoreIrValue> {
+                Self::__immutable_class__()
+                    .getstate(self)
+                    .expect("immutable protocol is installed")
+            }
+
+            #[doc(hidden)]
+            pub fn __setstate__<S>(&self, state: S) {
+                Self::__immutable_class__()
+                    .setstate(self, state)
+                    .expect("immutable protocol is installed");
+            }
+
+            #[doc(hidden)]
+            pub fn __setattr__<V>(
+                &self,
+                name: &str,
+                _value: V,
+            ) -> Result<(), #root::_src::core::SourceError> {
+                Self::__immutable_class__().setattr(self, name, _value)
+            }
+
+            #[doc(hidden)]
+            pub fn __delattr__(
+                &self,
+                name: &str,
+            ) -> Result<(), #root::_src::core::SourceError> {
+                Self::__immutable_class__().delattr(self, name)
+            }
+        }
+    }
+    .into()
+}
+
 /// Registers a Rust type as one source-level custom decorator family.
 ///
 /// The registration key is derived from the declaration's source span rather
