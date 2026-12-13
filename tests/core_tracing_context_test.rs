@@ -6,7 +6,10 @@ use std::rc::Weak;
 use std::sync::Arc;
 
 use jax::_src::config::{Config, ConfigMetadata, NativeConfigProvider, NativeSlot};
-use jax::_src::core::{AxisEnvProvider, TraceLeakProvider, TraceStateProvider, tracing_context};
+use jax::_src::core::{
+    AxisEnvProvider, TraceLeakProvider, TraceStateProvider, TraceWeakRefProvider, tracing_context,
+};
+use jax::_src::util::{HashProtocol, HashableWrapper};
 
 #[derive(Clone, Debug)]
 enum Value {
@@ -55,6 +58,7 @@ struct ProviderState {
     events: Vec<String>,
     fail_weak: bool,
     fail_trace_weak: bool,
+    fail_weak_equal: bool,
     fail_axis: Option<&'static str>,
     fail_set: Option<usize>,
     check_leaks: bool,
@@ -86,6 +90,10 @@ impl Provider {
 
     fn fail_trace_weak(&self, value: bool) {
         self.state.borrow_mut().fail_trace_weak = value;
+    }
+
+    fn fail_weak_equal(&self, value: bool) {
+        self.state.borrow_mut().fail_weak_equal = value;
     }
 
     fn fail_axis(&self, operation: Option<&'static str>) {
@@ -296,17 +304,7 @@ impl AxisEnvProvider for Provider {
     }
 }
 
-impl TraceLeakProvider for Provider {
-    fn check_tracer_leaks_enabled(&self) -> Result<bool, Self::Error> {
-        self.record("check_leaks");
-        Ok(self.state.borrow().check_leaks)
-    }
-
-    fn invalidate_trace(&self, _trace: &Self::Value) -> Result<(), Self::Error> {
-        self.record("invalidate");
-        Ok(())
-    }
-
+impl TraceWeakRefProvider for Provider {
     fn trace_weak_ref(&self, trace: &Self::Value) -> Result<Self::Value, Self::Error> {
         self.record("trace_weak_ref");
         if self.state.borrow().fail_trace_weak {
@@ -316,6 +314,29 @@ impl TraceLeakProvider for Provider {
             Value::Object(value) => Ok(Value::WeakRef(Rc::downgrade(value))),
             _ => Err(ProviderError("not an object")),
         }
+    }
+
+    fn weak_ref_equal(&self, left: &Self::Value, right: &Self::Value) -> Result<bool, Self::Error> {
+        self.record("weak_equal");
+        if self.state.borrow().fail_weak_equal {
+            return Err(ProviderError("weak equality failed"));
+        }
+        Ok(match (left, right) {
+            (Value::WeakRef(left), Value::WeakRef(right)) => left.ptr_eq(right),
+            _ => false,
+        })
+    }
+}
+
+impl TraceLeakProvider for Provider {
+    fn check_tracer_leaks_enabled(&self) -> Result<bool, Self::Error> {
+        self.record("check_leaks");
+        Ok(self.state.borrow().check_leaks)
+    }
+
+    fn invalidate_trace(&self, _trace: &Self::Value) -> Result<(), Self::Error> {
+        self.record("invalidate");
+        Ok(())
     }
 
     fn dereference_weak(&self, weak: &Self::Value) -> Result<Option<Self::Value>, Self::Error> {
@@ -752,6 +773,77 @@ fn axis_context_manager_clone_aliases_share_previous_and_missing_errors_are_name
         error.to_string(),
         "'RemoveExplicitMeshAxisNamesContextManager' object has no attribute 'prev'"
     );
+}
+
+#[test]
+fn opaque_trace_state_reads_twice_and_delegates_weak_equality() {
+    let (provider, context, eval, _) = context();
+    provider.clear_events();
+    let opaque = jax::macros::_src::core::get_opaque_trace_state!(&context).unwrap();
+    assert_eq!(provider.events(), ["get:1", "get:1", "trace_weak_ref"]);
+    let clone = opaque.clone();
+    assert!(opaque.same(&clone).unwrap());
+    assert_eq!(provider.events().last().unwrap(), "weak_equal");
+
+    let replacement = object("replacement");
+    context.set_trace(Some(replacement)).unwrap();
+    let other = jax::_src::core::get_opaque_trace_state(&context, Some(&eval)).unwrap();
+    assert!(!opaque.same(&other).unwrap());
+
+    provider.fail_weak_equal(true);
+    assert!(opaque.same(&other).is_err());
+    provider.fail_weak_equal(false);
+
+    context.reset().unwrap();
+    assert!(opaque.same(&opaque).unwrap());
+}
+
+#[test]
+fn opaque_trace_state_rejects_empty_trace_and_direct_helpers_ignore_arguments() {
+    let (provider, context, _, _) = context();
+    context.set_trace(None).unwrap();
+    provider.clear_events();
+    let error = jax::macros::_src::core::get_opaque_trace_state!(&context, None)
+        .err()
+        .expect("empty trace must reject opaque state");
+    assert!(error.to_string().is_empty());
+    assert_eq!(provider.events(), ["get:1"]);
+
+    context.set_trace(None).unwrap();
+    assert!(jax::macros::_src::core::trace_state_clean!(&context).unwrap());
+    let current = jax::macros::_src::core::unsafe_get_current_trace!(&context).unwrap();
+    assert!(matches!(current, Value::None(_)));
+    let top = jax::macros::_src::core::find_top_trace!(&context, "ignored").unwrap();
+    assert_eq!(top, current);
+}
+
+#[test]
+fn opaque_trace_state_constructor_alias_setter_and_hash_protocol() {
+    let (provider, context, eval, _) = context();
+    let first_ref = provider.trace_weak_ref(&eval).unwrap();
+    let second_value = object("second");
+    let second_ref = provider.trace_weak_ref(&second_value).unwrap();
+    let state =
+        jax::macros::_src::core::opaque_trace_state!(Arc::clone(&provider), first_ref.clone());
+    let alias = state.clone();
+    let other = jax::_src::core::OpaqueTraceState::new(Arc::clone(&provider), first_ref);
+    assert!(state.source_identity(&alias));
+    assert!(!state.source_identity(&other));
+    assert!(state.same(&other).unwrap());
+
+    alias.set_trace_ref(second_ref);
+    assert!(!state.same(&other).unwrap());
+    let error = state.source_hash().unwrap_err();
+    assert_eq!(error.class, jax::_src::core::SourceErrorClass::TypeError);
+    assert_eq!(error.message, "unhashable type: 'OpaqueTraceState'");
+    let left = HashableWrapper::from_value(state.clone());
+    let right = HashableWrapper::from_value(state.clone());
+    assert_eq!(left.source_hash().unwrap(), right.source_hash().unwrap());
+
+    // The explicit constructor is independent from the context query but
+    // still uses the same provider-defined weak-reference equality.
+    let queried = jax::_src::core::get_opaque_trace_state(&context, None).unwrap();
+    assert!(!state.same(&queried).unwrap());
 }
 
 #[test]

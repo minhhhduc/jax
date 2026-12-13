@@ -917,6 +917,14 @@ pub trait TraceStateProvider: NativeConfigProvider {
     fn none_value(&self) -> Self::Value;
 }
 
+/// Provider operations for source trace weak-reference attributes and
+/// comparisons. Equality remains fallible because the opaque value may be a
+/// native object with provider-defined live/dead behavior.
+pub trait TraceWeakRefProvider: TraceStateProvider {
+    fn trace_weak_ref(&self, trace: &Self::Value) -> Result<Self::Value, Self::Error>;
+    fn weak_ref_equal(&self, left: &Self::Value, right: &Self::Value) -> Result<bool, Self::Error>;
+}
+
 /// Required provider operations for the source axis-environment scopes.
 ///
 /// Axis names and name/size pairs stay opaque to the core layer so a native
@@ -951,12 +959,9 @@ pub trait AxisEnvProvider: TraceStateProvider {
 
 /// Required native/GC seam for source leak-checking trace scopes. There is no
 /// fallback: leak checking cannot claim success without these operations.
-pub trait TraceLeakProvider: TraceStateProvider {
+pub trait TraceLeakProvider: TraceWeakRefProvider {
     fn check_tracer_leaks_enabled(&self) -> Result<bool, Self::Error>;
     fn invalidate_trace(&self, trace: &Self::Value) -> Result<(), Self::Error>;
-    /// Return the weak reference stored by the trace object itself. This is
-    /// distinct from constructing a fresh provider weak reference.
-    fn trace_weak_ref(&self, trace: &Self::Value) -> Result<Self::Value, Self::Error>;
     fn dereference_weak(&self, weak: &Self::Value) -> Result<Option<Self::Value>, Self::Error>;
     fn find_leaked_tracers(&self, live_trace: &Self::Value) -> Result<Self::Value, Self::Error>;
     fn value_truthy(&self, value: &Self::Value) -> Result<bool, Self::Error>;
@@ -1128,6 +1133,7 @@ pub enum TraceContextError<E> {
     MissingSetPrevious,
     MissingAxisPrevious(&'static str),
     MissingTrace,
+    OpaqueTraceMissing,
     LeakDetected(String),
 }
 
@@ -1144,6 +1150,7 @@ impl<E: fmt::Display> fmt::Display for TraceContextError<E> {
             }
             Self::MissingTrace => formatter
                 .write_str("'SetCurrentTraceContextManager' object has no attribute 'trace'"),
+            Self::OpaqueTraceMissing => Ok(()),
             Self::LeakDetected(message) => formatter.write_str(message),
         }
     }
@@ -1157,6 +1164,7 @@ impl<E: Error + 'static> Error for TraceContextError<E> {
             | Self::MissingSetPrevious
             | Self::MissingAxisPrevious(_)
             | Self::MissingTrace
+            | Self::OpaqueTraceMissing
             | Self::LeakDetected(_) => None,
         }
     }
@@ -1742,6 +1750,135 @@ pub fn reset_trace_state<P: TraceStateProvider>(
         context.reset()?;
         Ok(false)
     }
+}
+
+struct OpaqueTraceStateInner<P: TraceWeakRefProvider> {
+    provider: Arc<P>,
+    trace_ref: RwLock<Arc<P::Value>>,
+}
+
+/// Opaque source comparison token for the current tracing state.
+///
+/// This intentionally has no infallible `Eq`/`Hash` implementation: the
+/// source object is unhashable and provider weak-reference equality can fail.
+/// Clones share the mutable trace-reference slot, matching source attribute
+/// aliasing without holding a provider value under the lock during callbacks.
+pub struct OpaqueTraceState<P: TraceWeakRefProvider> {
+    inner: Arc<OpaqueTraceStateInner<P>>,
+}
+
+impl<P: TraceWeakRefProvider> Clone for OpaqueTraceState<P> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<P: TraceWeakRefProvider> OpaqueTraceState<P> {
+    pub fn new(provider: Arc<P>, trace_ref: P::Value) -> Self {
+        Self {
+            inner: Arc::new(OpaqueTraceStateInner {
+                provider,
+                trace_ref: RwLock::new(Arc::new(trace_ref)),
+            }),
+        }
+    }
+
+    pub fn set_trace_ref(&self, trace_ref: P::Value) {
+        let replacement = Arc::new(trace_ref);
+        let old = {
+            let mut current = self
+                .inner
+                .trace_ref
+                .write()
+                .expect("opaque trace state lock poisoned");
+            std::mem::replace(&mut *current, replacement)
+        };
+        drop(old);
+    }
+
+    fn trace_ref_handle(&self) -> Arc<P::Value> {
+        self.inner
+            .trace_ref
+            .read()
+            .expect("opaque trace state lock poisoned")
+            .clone()
+    }
+
+    pub fn same(&self, other: &Self) -> Result<bool, ConfigError<P::Error>> {
+        let left = self.trace_ref_handle();
+        let right = other.trace_ref_handle();
+        self.inner
+            .provider
+            .weak_ref_equal(&left, &right)
+            .map_err(ConfigError::Provider)
+    }
+
+    /// Shared source identity token used by identity-aware containers.
+    pub fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub fn trace_ref(&self) -> Arc<P::Value> {
+        self.trace_ref_handle()
+    }
+}
+
+impl<P: TraceWeakRefProvider> super::util::HashProtocol for OpaqueTraceState<P> {
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "unhashable type: 'OpaqueTraceState'",
+        ))
+    }
+
+    fn source_identity_token(&self) -> u64 {
+        Arc::as_ptr(&self.inner) as usize as u64
+    }
+}
+
+pub fn opaque_trace_state<P: TraceWeakRefProvider>(
+    provider: Arc<P>,
+    trace_ref: P::Value,
+) -> OpaqueTraceState<P> {
+    OpaqueTraceState::new(provider, trace_ref)
+}
+
+pub fn get_opaque_trace_state<P: TraceWeakRefProvider>(
+    context: &TracingContext<P>,
+    _convention: Option<&P::Value>,
+) -> Result<OpaqueTraceState<P>, TraceContextError<P::Error>> {
+    // The source deliberately reads trace twice: the assertion checks the
+    // first value, while `_weakref` is fetched from the second value.
+    let first = context.trace().map_err(TraceContextError::Config)?;
+    if context.provider.is_none(&first) {
+        return Err(TraceContextError::OpaqueTraceMissing);
+    }
+    drop(first);
+    let second = context.trace().map_err(TraceContextError::Config)?;
+    let trace_ref = context
+        .provider
+        .trace_weak_ref(&second)
+        .map_err(ConfigError::Provider)
+        .map_err(TraceContextError::Config)?;
+    Ok(OpaqueTraceState::new(
+        Arc::clone(&context.provider),
+        trace_ref,
+    ))
+}
+
+pub fn unsafe_get_current_trace<P: TraceStateProvider>(
+    context: &TracingContext<P>,
+) -> Result<P::Value, ConfigError<P::Error>> {
+    context.trace()
+}
+
+pub fn find_top_trace<P: TraceStateProvider, T>(
+    context: &TracingContext<P>,
+    _ignored: T,
+) -> Result<P::Value, ConfigError<P::Error>> {
+    unsafe_get_current_trace(context)
 }
 
 #[derive(Debug)]
