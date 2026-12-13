@@ -7,7 +7,27 @@ there is no whole-project completion claim.
 
 ## Current state
 
-Current integrated source checkpoint: `85436b3c9ee8a5e2479454a02ceadcc37b2ba7e5`.
+Current integrated source checkpoint: `bbec9417af2be452569486d9f992b62cbbcef527`.
+The workspace passes **653 tests across 72 result summaries**, strict workspace
+Clippy and formatting. All **156 hashed source paths** remained unchanged
+through verification. The isolated Rust index covers **140 Rust files**,
+495 indexed files and 9,343 nodes; bounded structural queries found zero
+cycles and excluded paths, with upstream evidence preserved. Receipt:
+`.gitnexus/rust-jax/leader-axis-macros-warning-integrated-gates-verified-20261213.json`.
+
+The canonical working graph currently has **332 deactive / 285,534 total
+nodes (0.116%)** and 311 deactive edges. The transpose helper and physical
+mesh subtrees were reopened after discovering integer-formatting error
+differences; their candidate fixes are not counted as verified completion.
+Receipt: `.degraph/mesh-physical-int-format-reopen-20261213-verified.json`.
+This ratio measures verified graph nodes, not effort or functional coverage.
+Hardware integration and independent checks of new Primitive callback and
+mesh-formatting commits are running in separate worktrees. A real CPU backend
+and the full translation remain incomplete.
+
+## Earlier checkpoint evidence
+
+Earlier integrated source checkpoint: `85436b3c9ee8a5e2479454a02ceadcc37b2ba7e5`.
 The workspace passes **643 tests across 70 result summaries**, formatting and
 strict workspace Clippy. All **153 hashed source paths** match before and
 after verification. Reviewed SourceMap generator state/error order, optional

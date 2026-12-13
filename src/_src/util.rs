@@ -12,17 +12,164 @@ use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::marker::PhantomData;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use indexmap::IndexMap;
 use num_bigint::Sign;
 use num_bigint::{BigInt, BigUint};
 
 use super::core::{
-    CoreIrValue, ShapeDimensionInput, ShapeIndexError, SourceError, SourceErrorClass,
+    CoreIrValue, ShapeDimensionInput, ShapeIndexError, SourceError, SourceErrorClass, dataclass,
 };
 
 pub use jax_macros::property;
+
+/// The source Either dataclass used to retain a value on either side of a
+/// filter operation.
+///
+/// Python stores an arbitrary object in val; Rust keeps that value typed and
+/// borrows it from the immutable container. This preserves the source
+/// object's identity without invoking a user Clone implementation.
+#[dataclass(frozen, init = preserve, eq = preserve, hash = preserve, repr = preserve)]
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub struct Either<T> {
+    is_right: bool,
+    val: T,
+}
+
+impl<T> Either<T> {
+    /// Construct an Either with the source field order (is_right, val).
+    pub fn new(is_right: bool, val: T) -> Self {
+        Self { is_right, val }
+    }
+
+    /// Construct a left value.
+    pub fn left(value: T) -> Self {
+        Self::new(false, value)
+    }
+
+    /// Construct a right value.
+    pub fn right(value: T) -> Self {
+        Self::new(true, value)
+    }
+
+    /// Return the source is_right field.
+    pub const fn is_right(&self) -> bool {
+        self.is_right
+    }
+
+    /// Return the source is_left property.
+    pub const fn is_left(&self) -> bool {
+        !self.is_right
+    }
+
+    /// Borrow the immutable source value.
+    pub const fn val(&self) -> &T {
+        &self.val
+    }
+
+    /// Borrow the left value, or return a blank source assertion failure.
+    pub fn from_left(&self) -> Result<&T, SourceError> {
+        if self.is_left() {
+            Ok(&self.val)
+        } else {
+            Err(SourceError::new(SourceErrorClass::AssertionError, ""))
+        }
+    }
+
+    /// Borrow the right value, or return a blank source assertion failure.
+    pub fn from_right(&self) -> Result<&T, SourceError> {
+        if self.is_right {
+            Ok(&self.val)
+        } else {
+            Err(SourceError::new(SourceErrorClass::AssertionError, ""))
+        }
+    }
+}
+
+impl<T: fmt::Display> Either<T> {
+    /// Render the source custom Left(...)/Right(...) representation.
+    pub fn repr(&self) -> String {
+        let side = if self.is_right { "Right" } else { "Left" };
+        format!("{side}({})", self.val)
+    }
+}
+
+impl<T: fmt::Display> fmt::Debug for Either<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.repr())
+    }
+}
+
+impl<T: fmt::Display> fmt::Display for Either<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.repr())
+    }
+}
+
+/// Function form of Either::left.
+pub fn either_left<T>(value: T) -> Either<T> {
+    Either::left(value)
+}
+
+/// Function form of Either::right.
+pub fn either_right<T>(value: T) -> Either<T> {
+    Either::right(value)
+}
+
+/// Callback used by the source test-event hook.
+///
+/// The callback receives typed shared values instead of arbitrary Python
+/// objects. Its successful return value is deliberately discarded by
+/// test_event_with_args, matching the source helper.
+pub type TestEventListener =
+    Arc<dyn Fn(&str, &[CoreIrValue]) -> Result<CoreIrValue, SourceError> + Send + Sync + 'static>;
+
+static TEST_EVENT_LISTENER: OnceLock<Mutex<Option<TestEventListener>>> = OnceLock::new();
+
+fn test_event_listener_slot() -> &'static Mutex<Option<TestEventListener>> {
+    TEST_EVENT_LISTENER.get_or_init(|| Mutex::new(None))
+}
+
+/// Replace the optional source test-event listener.
+///
+/// The previous callback is dropped after the lock is released so a callback
+/// destructor can safely replace the listener.
+pub fn set_test_event_listener(listener: Option<TestEventListener>) {
+    let old = {
+        let mut current = test_event_listener_slot()
+            .lock()
+            .expect("test event listener lock poisoned");
+        std::mem::replace(&mut *current, listener)
+    };
+    drop(old);
+}
+
+/// Return the current listener handle, if one is registered.
+pub fn get_test_event_listener() -> Option<TestEventListener> {
+    test_event_listener_slot()
+        .lock()
+        .expect("test event listener lock poisoned")
+        .clone()
+}
+
+/// Emit a source test event without positional arguments.
+pub fn test_event(name: impl Into<String>) -> Result<(), SourceError> {
+    test_event_with_args(name, std::iter::empty())
+}
+
+/// Emit a source test event with ordered typed positional arguments.
+pub fn test_event_with_args(
+    name: impl Into<String>,
+    args: impl IntoIterator<Item = CoreIrValue>,
+) -> Result<(), SourceError> {
+    let Some(listener) = get_test_event_listener() else {
+        return Ok(());
+    };
+    let name = name.into();
+    let args: Vec<_> = args.into_iter().collect();
+    listener(&name, &args).map(|_| ())
+}
 
 /// The source-level failure category raised by a sequence helper.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]

@@ -7,6 +7,8 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::OnceLock;
 
 use ndarray::{Array1, Array2, ArrayView, Axis, IxDyn, ShapeBuilder, Slice};
 use num_bigint::BigInt;
@@ -51,8 +53,12 @@ pub const _TRANSPOSE_TRICKS: &[TransposeTrickTopology] = &[
 
 const _TPU_V2: &str = "TPU v2";
 const _TPU_V3: &str = "TPU v3";
+const _TPU_V4_LITE: &str = "TPU v4 lite";
+const _TPU_V5_LITE: &str = "TPU v5 lite";
 const _TPU_V5P: &str = "TPU v5p";
 const _TPU_V5: &str = "TPU v5";
+const _TPU_V5E: &str = "TPU v5e";
+const _TPU_V6_LITE: &str = "TPU v6 lite";
 const _TPU_7X: &str = "TPU7x";
 const _TPU_7: &str = "TPU7";
 const _TPU_8I: &str = "TPU8i";
@@ -67,6 +73,25 @@ pub struct DeviceGrid<D> {
     offset: usize,
     shape: Vec<usize>,
     strides: Vec<isize>,
+}
+
+/// Fallible per-handle metadata seam for source `getattr(device, ...)` reads.
+/// `None` models a missing attribute; implementations must propagate other
+/// source-level failures instead of converting them to an unknown kind.
+pub trait DeviceKindInput {
+    fn device_kind(&self) -> Result<Option<String>, SourceError>;
+}
+
+impl<T: DeviceKindInput + ?Sized> DeviceKindInput for Rc<T> {
+    fn device_kind(&self) -> Result<Option<String>, SourceError> {
+        (**self).device_kind()
+    }
+}
+
+impl<T: DeviceKindInput + ?Sized> DeviceKindInput for Arc<T> {
+    fn device_kind(&self) -> Result<Option<String>, SourceError> {
+        (**self).device_kind()
+    }
 }
 
 impl<D> Clone for DeviceGrid<D> {
@@ -103,6 +128,16 @@ pub trait MeshShapeInput {
     fn shape_values(&self) -> Result<Vec<BigInt>, SourceError> {
         let len = self.shape_len()?;
         (0..len).map(|index| self.shape_at(index)).collect()
+    }
+
+    /// Convert source shape items through the shared `int(s)` adapter.
+    fn canonical_axis_sizes(&self) -> Result<Option<Vec<BigInt>>, SourceError> {
+        _canonicalize_axis_sizes(self.shape_values()?)
+    }
+
+    /// Render the original shape for source conversion diagnostics.
+    fn source_repr(&self) -> Result<String, SourceError> {
+        source_physical_tuple(&self.shape_values()?)
     }
 }
 
@@ -193,6 +228,14 @@ impl<T: MeshShapeInput + ?Sized> MeshShapeInput for &T {
 
     fn shape_values(&self) -> Result<Vec<BigInt>, SourceError> {
         (**self).shape_values()
+    }
+
+    fn canonical_axis_sizes(&self) -> Result<Option<Vec<BigInt>>, SourceError> {
+        (**self).canonical_axis_sizes()
+    }
+
+    fn source_repr(&self) -> Result<String, SourceError> {
+        (**self).source_repr()
     }
 }
 
@@ -627,6 +670,18 @@ pub trait PhysicalDeviceInput<D: Clone>: DeviceInput<D> {
     }
 }
 
+/// Explicit-device provider for the public `create_device_mesh` dispatcher.
+///
+/// The native/default backend device acquisition path is intentionally not
+/// represented here yet. Callers must supply an existing provider, which keeps
+/// this API from fabricating an empty device list while backend wiring is
+/// still active.
+pub trait CreateDeviceMeshInput<D: Clone>: DeviceMetadataInput<D> + PhysicalDeviceInput<D> {
+    fn last_device(&self) -> Result<D, SourceError>;
+    fn device_platform(&self, device: &D) -> Result<String, SourceError>;
+    fn device_id(&self, device: &D) -> Result<BigInt, SourceError>;
+}
+
 fn value_error(message: impl Into<String>) -> SourceError {
     SourceError::new(SourceErrorClass::ValueError, message)
 }
@@ -900,12 +955,45 @@ impl<D> DeviceGrid<D> {
         &self.shape
     }
 
+    /// Clone the current flat-zero handle while the storage borrow is held
+    /// only for this lookup. Callers perform fallible metadata access after
+    /// this method returns, outside the `RefCell` guard.
+    pub fn first_handle(&self) -> Result<Rc<D>, SourceError> {
+        self.validate_layout()?;
+        if self.is_empty() {
+            return Err(index_error(format!(
+                "index 0 is out of bounds for axis 0 with size {}",
+                self.len()
+            )));
+        }
+        let storage = self.storage.borrow();
+        self.view(&storage.values)?
+            .iter()
+            .next()
+            .cloned()
+            .ok_or_else(|| {
+                index_error(format!(
+                    "index 0 is out of bounds for axis 0 with size {}",
+                    self.len()
+                ))
+            })
+    }
+
     pub fn strides(&self) -> &[isize] {
         &self.strides
     }
 
     pub fn len(&self) -> usize {
-        self.shape.iter().product()
+        if self.shape.contains(&0) {
+            return 0;
+        }
+        let mut length = 1_usize;
+        for &dimension in &self.shape {
+            length = length
+                .checked_mul(dimension)
+                .expect("validated grid shape product");
+        }
+        length
     }
 
     pub fn is_empty(&self) -> bool {
@@ -918,12 +1006,13 @@ impl<D> DeviceGrid<D> {
 
     fn validate_layout(&self) -> Result<(), SourceError> {
         let storage_len = self.storage.borrow().values.len();
-        let mut element_count = 1_usize;
+        let has_empty_dimension = self.shape.contains(&0);
+        let mut element_count = usize::from(!has_empty_dimension);
         for &dim in &self.shape {
             if dim > isize::MAX as usize {
                 return Err(value_error("grid dimension exceeds ndarray limits"));
             }
-            if dim != 0 {
+            if !has_empty_dimension {
                 element_count = element_count
                     .checked_mul(dim)
                     .ok_or_else(|| value_error("grid shape size overflow"))?;
@@ -931,6 +1020,12 @@ impl<D> DeviceGrid<D> {
         }
         if element_count > isize::MAX as usize || storage_len > isize::MAX as usize {
             return Err(value_error("grid layout exceeds ndarray limits"));
+        }
+        if self.is_empty() {
+            if self.offset > storage_len {
+                return Err(value_error("grid view exceeds its backing storage"));
+            }
+            return Ok(());
         }
         let mut min_offset = self.offset as i128;
         let mut max_offset = self.offset as i128;
@@ -1094,6 +1189,16 @@ impl<D> DeviceGrid<D> {
                 return Err(value_error("transpose axes are not a permutation"));
             }
         }
+        if self.is_empty() {
+            let result = Self {
+                storage: Rc::clone(&self.storage),
+                offset: self.offset,
+                shape: axes.iter().map(|&axis| self.shape[axis]).collect(),
+                strides: axes.iter().map(|&axis| self.strides[axis]).collect(),
+            };
+            result.validate_layout()?;
+            return Ok(result);
+        }
         let storage = self.storage.borrow();
         let transposed = self.view(&storage.values)?.permuted_axes(axes.to_vec());
         let shape = transposed.shape().to_vec();
@@ -1163,6 +1268,34 @@ enum PhysicalPopulation {
     Object(BigInt),
 }
 
+const PY_LONG_DEFAULT_MAX_STR_DIGITS: u32 = 4300;
+const PY_LONG_STR_DIGITS_ERROR: &str = "Exceeds the limit (4300 digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit";
+
+fn py_long_decimal_limit() -> &'static BigInt {
+    static LIMIT: OnceLock<BigInt> = OnceLock::new();
+    LIMIT.get_or_init(|| BigInt::from(10_u8).pow(PY_LONG_DEFAULT_MAX_STR_DIGITS))
+}
+
+fn source_decimal_string(value: &BigInt) -> Result<String, SourceError> {
+    if value.magnitude() >= py_long_decimal_limit().magnitude() {
+        return Err(value_error(PY_LONG_STR_DIGITS_ERROR));
+    }
+    Ok(value.to_string())
+}
+
+fn source_physical_tuple(values: &[BigInt]) -> Result<String, SourceError> {
+    let body = values
+        .iter()
+        .map(source_decimal_string)
+        .collect::<Result<Vec<_>, _>>()?
+        .join(", ");
+    if values.len() == 1 {
+        Ok(format!("({body},)"))
+    } else {
+        Ok(format!("({body})"))
+    }
+}
+
 fn physical_tuple(values: &[BigInt]) -> String {
     let body = values
         .iter()
@@ -1206,9 +1339,10 @@ where
             .copied()
             .map(BigInt::from)
             .collect::<Vec<_>>();
+        let topology = source_physical_tuple(&topology)?;
         return Err(value_error(format!(
             "create_device_mesh cannot create contiguous submeshes for physical mesh topology {}",
-            physical_tuple(&topology)
+            topology
         )));
     };
 
@@ -1229,10 +1363,12 @@ where
             .copied()
             .map(BigInt::from)
             .collect::<Vec<_>>();
+        let mesh_shape = source_physical_tuple(&mesh_shape)?;
+        let topology = source_physical_tuple(&topology)?;
         return Err(value_error(format!(
             "create_device_mesh cannot create contiguous submeshes for mesh_shape {} and physical mesh topology {}. Available mesh_shapes: {}",
-            physical_tuple(&mesh_shape),
-            physical_tuple(&topology),
+            mesh_shape,
+            topology,
             transpose_trick_available_shapes(available_shapes)
         )));
     };
@@ -1384,6 +1520,24 @@ fn physical_populations_equal(left: &PhysicalPopulation, right: &PhysicalPopulat
     }
 }
 
+fn physical_population_equals_bigint(population: &PhysicalPopulation, value: &BigInt) -> bool {
+    match population {
+        PhysicalPopulation::Signed(number) => BigInt::from(*number) == *value,
+        PhysicalPopulation::Unsigned(number) => BigInt::from(*number) == *value,
+        PhysicalPopulation::Object(number) => number == value,
+        PhysicalPopulation::Float(number) => {
+            let value = value.to_string().parse::<f64>().unwrap_or_else(|_| {
+                if value.sign() == num_bigint::Sign::Minus {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                }
+            });
+            *number == value
+        }
+    }
+}
+
 fn physical_host_dimension(value: &BigInt) -> Result<usize, SourceError> {
     if value.sign() == num_bigint::Sign::Minus {
         return Err(value_error("negative dimensions are not allowed"));
@@ -1497,10 +1651,12 @@ where
     let population = numpy_population_product(&dims, &cores_per_chip)?;
     if !physical_population_matches(&population, device_len) {
         let representations = devices.physical_device_representations()?;
+        let dims = source_physical_tuple(&dims)?;
+        let cores_per_chip = source_decimal_string(&cores_per_chip)?;
         return Err(assertion_error(format!(
             "jax_devices={} dims={} cores_per_chip={}",
             physical_device_list(&representations),
-            physical_tuple(&dims),
+            dims,
             cores_per_chip,
         )));
     }
@@ -1572,6 +1728,7 @@ where
             let core = devices.physical_core_on_chip_for_device(&device)?;
             if core != BigInt::from(0_u8) {
                 let diagnostic_core = devices.physical_core_for_device(&device)?;
+                let diagnostic_core = source_decimal_string(&diagnostic_core)?;
                 let repr = devices.physical_device_repr(&device)?;
                 return Err(assertion_error(format!(
                     "Creating meshes for TPU >v3 requires one device per chip (\"megacore\" mode). Got device id {diagnostic_core} for a device of kind {device_kind}: {repr}."
@@ -1774,6 +1931,138 @@ where
     Ok(None)
 }
 
+/// Source device-kind handler selected before the platform fallback.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DeviceKindHandler {
+    TpuV2V3,
+    V4iV8i,
+    V5e,
+    V5p,
+    Tpu7x,
+}
+
+const DEVICE_KIND_HANDLER_DICT: &[(&str, DeviceKindHandler)] = &[
+    (_TPU_V2, DeviceKindHandler::TpuV2V3),
+    (_TPU_V3, DeviceKindHandler::TpuV2V3),
+    (_TPU_V4_LITE, DeviceKindHandler::V4iV8i),
+    (_TPU_V5_LITE, DeviceKindHandler::V5e),
+    (_TPU_V5E, DeviceKindHandler::V5e),
+    (_TPU_V5P, DeviceKindHandler::V5p),
+    (_TPU_V5, DeviceKindHandler::V5p),
+    (_TPU_V6_LITE, DeviceKindHandler::V5e),
+    (_TPU_7X, DeviceKindHandler::Tpu7x),
+    (_TPU_7, DeviceKindHandler::Tpu7x),
+    (_TPU_8I, DeviceKindHandler::V4iV8i),
+];
+
+/// Returns the source handler registry in stable insertion order.
+pub fn device_kind_handler_dict() -> &'static [(&'static str, DeviceKindHandler)] {
+    DEVICE_KIND_HANDLER_DICT
+}
+
+fn device_kind_handler(kind: &str) -> Option<DeviceKindHandler> {
+    DEVICE_KIND_HANDLER_DICT
+        .iter()
+        .find_map(|(registered, handler)| (*registered == kind).then_some(*handler))
+}
+
+fn bigint_product(values: &[BigInt]) -> BigInt {
+    values
+        .iter()
+        .fold(BigInt::from(1_u8), |product, value| product * value)
+}
+
+/// Creates a performant device mesh from an explicit device provider.
+///
+/// Device acquisition is provider-owned and occurs before shape conversion,
+/// matching the source's `devices = xb.devices()` phase. The default backend
+/// acquisition and native/global handler binding remain active frontiers.
+pub fn create_device_mesh<S, I, D>(
+    mesh_shape: &S,
+    devices: &I,
+    contiguous_submeshes: bool,
+    allow_split_physical_axes: bool,
+) -> Result<DeviceGrid<D>, SourceError>
+where
+    S: MeshShapeInput + ?Sized,
+    I: CreateDeviceMeshInput<D> + ?Sized,
+    D: Clone + DeviceKindInput,
+{
+    let new_mesh_shape = match mesh_shape.canonical_axis_sizes()? {
+        Some(values) => values,
+        None => {
+            let source_repr = mesh_shape.source_repr()?;
+            return Err(value_error(format!(
+                "`mesh_shape` passed to `create_device_mesh` should be a sequence of ints. Got {source_repr}"
+            )));
+        }
+    };
+    let device_len = DeviceInput::device_len(devices)?;
+    if bigint_product(&new_mesh_shape) != BigInt::from(device_len) {
+        let diagnostic_device_len = DeviceInput::device_len(devices)?;
+        let mesh_shape_repr = source_physical_tuple(&new_mesh_shape)?;
+        return Err(value_error(format!(
+            "Number of devices {diagnostic_device_len} must equal the product of mesh_shape {mesh_shape_repr}"
+        )));
+    }
+
+    let last_device = devices.last_device().map_err(|error| {
+        if device_len == 0 && error.class == SourceErrorClass::IndexError {
+            index_error("list index out of range")
+        } else {
+            error
+        }
+    })?;
+    let device_kind = last_device.device_kind()?;
+
+    if let Some(handler) = device_kind.as_deref().and_then(device_kind_handler) {
+        let result = match handler {
+            DeviceKindHandler::TpuV2V3 => {
+                Some(_tpu_v2_v3_create_device_mesh(&new_mesh_shape, devices)?)
+            }
+            DeviceKindHandler::V4iV8i => _v4i_v8i_create_device_mesh(&new_mesh_shape, devices)?,
+            DeviceKindHandler::V5e => _v5e_create_device_mesh(&new_mesh_shape, devices)?,
+            DeviceKindHandler::V5p => _v5p_create_device_mesh(&new_mesh_shape, devices)?,
+            DeviceKindHandler::Tpu7x => _7x_create_device_mesh(&new_mesh_shape, devices)?,
+        };
+        if let Some(result) = result {
+            return Ok(result);
+        }
+    }
+
+    let platform = devices.device_platform(&last_device)?;
+    if platform == "tpu" {
+        let mut physical_mesh = _get_physical_tpu_mesh(devices)?;
+        if contiguous_submeshes {
+            physical_mesh = _transpose_trick(&physical_mesh, &new_mesh_shape)?;
+        }
+        return Ok(_create_device_mesh_for_nd_torus_with_options(
+            &physical_mesh,
+            &new_mesh_shape,
+            allow_split_physical_axes,
+        )?
+        .0);
+    }
+    let platform = devices.device_platform(&last_device)?;
+    if platform == "gpu" {
+        let captured_devices = devices.capture_devices()?;
+        let mut keyed_devices = captured_devices
+            .into_iter()
+            .map(|device| devices.device_id(&device).map(|id| (id, device)))
+            .collect::<Result<Vec<_>, _>>()?;
+        keyed_devices.sort_by(|left, right| left.0.cmp(&right.0));
+        let sorted_devices = keyed_devices
+            .into_iter()
+            .map(|(_, device)| device)
+            .collect::<Vec<_>>();
+        return devices
+            .as_device_grid_in_order(&sorted_devices)?
+            .reshape(&new_mesh_shape);
+    }
+
+    DeviceInput::as_device_grid(devices)?.reshape(&new_mesh_shape)
+}
+
 pub fn _get_prime_factors(mut x: BigInt) -> Result<Vec<BigInt>, SourceError> {
     if x <= BigInt::from(0_u8) {
         return Err(SourceError::new(SourceErrorClass::AssertionError, ""));
@@ -1792,6 +2081,175 @@ pub fn _get_prime_factors(mut x: BigInt) -> Result<Vec<BigInt>, SourceError> {
         factors.push(x);
     }
     Ok(factors)
+}
+
+fn index_combinations(values: &[usize], choose: usize) -> Vec<Vec<usize>> {
+    fn visit(
+        values: &[usize],
+        choose: usize,
+        start: usize,
+        current: &mut Vec<usize>,
+        output: &mut Vec<Vec<usize>>,
+    ) {
+        if current.len() == choose {
+            output.push(current.clone());
+            return;
+        }
+        let needed = choose - current.len();
+        if values.len().saturating_sub(start) < needed {
+            return;
+        }
+        for index in start..=values.len() - needed {
+            current.push(values[index]);
+            visit(values, choose, index + 1, current, output);
+            current.pop();
+        }
+    }
+
+    let mut output = Vec::new();
+    if choose == 0 {
+        output.push(Vec::new());
+    } else if choose <= values.len() {
+        visit(values, choose, 0, &mut Vec::new(), &mut output);
+    }
+    output
+}
+
+/// Assign logical axes to an N-D torus without splitting physical axes.
+///
+/// The two-argument entry point models the source's default
+/// `allow_split_physical_axes=False`.  The option-bearing form makes the
+/// optional delegation explicit without evaluating either input more than
+/// once in its macro.
+pub fn _create_device_mesh_for_nd_torus<S, D>(
+    physical_mesh: &DeviceGrid<D>,
+    mesh_shape: &S,
+) -> Result<(DeviceGrid<D>, ndarray::Array2<i64>), SourceError>
+where
+    S: MeshShapeInput + ?Sized,
+    D: Clone + DeviceKindInput,
+{
+    _create_device_mesh_for_nd_torus_with_options(physical_mesh, mesh_shape, false)
+}
+
+/// Option-bearing implementation of `_create_device_mesh_for_nd_torus`.
+pub fn _create_device_mesh_for_nd_torus_with_options<S, D>(
+    physical_mesh: &DeviceGrid<D>,
+    mesh_shape: &S,
+    allow_split_physical_axes: bool,
+) -> Result<(DeviceGrid<D>, ndarray::Array2<i64>), SourceError>
+where
+    S: MeshShapeInput + ?Sized,
+    D: Clone + DeviceKindInput,
+{
+    let physical_shape = physical_mesh.shape().to_vec();
+    // The source first builds an assignment list by traversing the live
+    // sequence, then separately enumerates it after the metadata branch.
+    // Keep these phases independent; stateful providers can change or fail
+    // between them.
+    let initial_shape = mesh_shape.shape_values()?;
+    let initial_rank = initial_shape.len();
+
+    // Match the source short-circuit: no device metadata is read for a
+    // non-four-dimensional mesh.  Unknown metadata means the priority map is
+    // absent, exactly like getattr(device, "device_kind", None).
+    let priority_map = if physical_shape.len() == 4 {
+        let first_handle = physical_mesh.first_handle()?;
+        match first_handle.device_kind() {
+            Ok(Some(kind)) if kind == _TPU_7X || kind == _TPU_7 => Some([1_usize, 2, 3, 0]),
+            Ok(_)
+            | Err(SourceError {
+                class: SourceErrorClass::AttributeError,
+                ..
+            }) => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+
+    let logical_shape = mesh_shape.shape_values()?;
+    let mut assignable_physical_mesh = physical_shape.clone();
+    let unit = BigInt::from(1_u8);
+    let mut axis_assignment = vec![Vec::<usize>::new(); initial_rank];
+    for logical_axis_index in (0..logical_shape.len()).rev() {
+        let logical_axis_size = &logical_shape[logical_axis_index];
+        let mut assigned = false;
+        for num_axes in (1..=physical_shape.len()).rev() {
+            let mut candidates = index_combinations(
+                &(0..assignable_physical_mesh.len()).collect::<Vec<_>>(),
+                num_axes,
+            );
+            if let Some(priority) = priority_map {
+                candidates.sort_by_key(|candidate| {
+                    let best = candidate
+                        .iter()
+                        .map(|&index| priority[index])
+                        .min()
+                        .expect("non-empty candidate");
+                    let total = candidate
+                        .iter()
+                        .map(|&index| priority[index])
+                        .sum::<usize>();
+                    (best, total)
+                });
+            }
+            for candidate in candidates {
+                let candidate_values = candidate
+                    .iter()
+                    .map(|&index| BigInt::from(assignable_physical_mesh[index]))
+                    .collect::<Vec<_>>();
+                let candidate_product = numpy_population_product(&candidate_values, &unit)?;
+                if physical_population_equals_bigint(&candidate_product, logical_axis_size) {
+                    *axis_assignment
+                        .get_mut(logical_axis_index)
+                        .ok_or_else(|| index_error("list assignment index out of range"))? =
+                        candidate.clone();
+                    for &index in &candidate {
+                        assignable_physical_mesh[index] = 0;
+                    }
+                    assigned = true;
+                    break;
+                }
+            }
+            if assigned {
+                break;
+            }
+        }
+
+        if !assigned && logical_axis_size > &BigInt::from(1_u8) {
+            if allow_split_physical_axes {
+                return _create_device_mesh_for_nd_torus_splitting_axes(physical_mesh, mesh_shape);
+            }
+            return Err(SourceError::new(
+                SourceErrorClass::NotImplementedError,
+                format!(
+                    "Failed to find assignment for logical_axis_index {logical_axis_index} of size {logical_axis_size} with remaining assignable mesh {assignable_physical_mesh:?}. The size of each axis in your logical mesh must be equal to the product of some subset of the physical mesh axis sizes. E.g. logical mesh (4, 16) is compatible with physical mesh 4x4x4 since 4=4 and 16=4x4. If you want to split physical axes, set  allow_split_physical_axes to True."
+                ),
+            ));
+        }
+    }
+
+    let mut transpose = Vec::new();
+    let output_rank = mesh_shape.shape_len()?;
+    let mut assignment = ndarray::Array2::from_elem((physical_shape.len(), output_rank), 1_i64);
+    for (logical_axis, physical_axes) in axis_assignment.iter().enumerate() {
+        for &physical_axis in physical_axes {
+            if logical_axis >= output_rank {
+                return Err(index_error(format!(
+                    "index {logical_axis} is out of bounds for axis 1 with size {output_rank}"
+                )));
+            }
+            assignment[(physical_axis, logical_axis)] =
+                i64::try_from(physical_shape[physical_axis]).map_err(|_| {
+                    overflow_error("Python integer too large to convert to NumPy int64")
+                })?;
+            transpose.push(physical_axis);
+        }
+    }
+
+    let logical_mesh = physical_mesh.transpose(&transpose)?.reshape(mesh_shape)?;
+    Ok((logical_mesh, assignment))
 }
 
 /// Assign logical axes to a physical torus while allowing physical-axis splits.

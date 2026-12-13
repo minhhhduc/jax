@@ -26,6 +26,25 @@ macro_rules! _canonicalize_axis_sizes {
 }
 
 #[macro_export]
+macro_rules! _create_device_mesh_for_nd_torus {
+    ($physical_mesh:expr, $mesh_shape:expr $(,)?) => {{
+        let physical_mesh = $physical_mesh;
+        let mesh_shape = $mesh_shape;
+        $crate::_src::mesh_utils::_create_device_mesh_for_nd_torus(&physical_mesh, &mesh_shape)
+    }};
+    ($physical_mesh:expr, $mesh_shape:expr, $allow_split_physical_axes:expr $(,)?) => {{
+        let physical_mesh = $physical_mesh;
+        let mesh_shape = $mesh_shape;
+        let allow_split_physical_axes = $allow_split_physical_axes;
+        $crate::_src::mesh_utils::_create_device_mesh_for_nd_torus_with_options(
+            &physical_mesh,
+            &mesh_shape,
+            allow_split_physical_axes,
+        )
+    }};
+}
+
+#[macro_export]
 macro_rules! _enumerate_feasible_logical_axis_assignments {
     ($physical_mesh_shape:expr, $assignment:expr, $logical_axis_size:expr $(,)?) => {{
         $crate::_src::mesh_utils::_enumerate_feasible_logical_axis_assignments(
@@ -67,6 +86,27 @@ macro_rules! _7x_create_device_mesh {
 }
 
 #[macro_export]
+macro_rules! create_device_mesh {
+    ($mesh_shape:expr, $devices:expr $(,)?) => {{
+        let mesh_shape = $mesh_shape;
+        let devices = $devices;
+        $crate::_src::mesh_utils::create_device_mesh(&mesh_shape, &devices, false, false)
+    }};
+    ($mesh_shape:expr, $devices:expr, $contiguous_submeshes:expr, $allow_split_physical_axes:expr $(,)?) => {{
+        let mesh_shape = $mesh_shape;
+        let devices = $devices;
+        let contiguous_submeshes = $contiguous_submeshes;
+        let allow_split_physical_axes = $allow_split_physical_axes;
+        $crate::_src::mesh_utils::create_device_mesh(
+            &mesh_shape,
+            &devices,
+            contiguous_submeshes,
+            allow_split_physical_axes,
+        )
+    }};
+}
+
+#[macro_export]
 macro_rules! _prefer_first_logical_axis_assignment {
     ($x:expr, $y:expr, $physical_mesh_shape:expr, $assignment:expr $(,)?) => {{
         let x = $x;
@@ -98,9 +138,9 @@ macro_rules! _generate_logical_mesh {
 
 pub use crate::_get_prime_factors;
 pub use crate::{
-    _7x_create_device_mesh, _canonicalize_axis_sizes,
+    _7x_create_device_mesh, _canonicalize_axis_sizes, _create_device_mesh_for_nd_torus,
     _create_device_mesh_for_nd_torus_splitting_axes, _enumerate_feasible_logical_axis_assignments,
     _generate_logical_mesh, _get_physical_tpu_mesh, _prefer_first_logical_axis_assignment,
     _tpu_v2_v3_create_device_mesh, _transpose_trick, _v4i_v8i_create_device_mesh,
-    _v5e_create_device_mesh, _v5p_create_device_mesh,
+    _v5e_create_device_mesh, _v5p_create_device_mesh, create_device_mesh,
 };
