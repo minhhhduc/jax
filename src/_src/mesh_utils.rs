@@ -1339,15 +1339,17 @@ where
 {
     let physical_shape = physical_mesh.shape();
     let logical_shape = mesh_shape.shape_values()?;
-    let physical_device_count = physical_shape
-        .iter()
-        .fold(BigInt::from(1_u8), |product, &dimension| {
-            product * BigInt::from(dimension)
-        });
-    let logical_device_count = logical_shape
-        .iter()
-        .cloned()
-        .fold(BigInt::from(1_u8), |product, dimension| product * dimension);
+    let wrapping_i64_product = |values: Vec<BigInt>| -> Result<i64, SourceError> {
+        values.into_iter().try_fold(1_i64, |product, value| {
+            let value = i64::try_from(value).map_err(|_| {
+                overflow_error("Python integer too large to convert to NumPy default integer")
+            })?;
+            Ok(product.wrapping_mul(value))
+        })
+    };
+    let physical_device_count =
+        wrapping_i64_product(physical_shape.iter().copied().map(BigInt::from).collect())?;
+    let logical_device_count = wrapping_i64_product(logical_shape.clone())?;
     if physical_device_count != logical_device_count {
         let physical_shape = physical_shape
             .iter()
