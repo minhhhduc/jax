@@ -10,12 +10,36 @@ fn assignment(rows: usize, values: &[i64]) -> Array2<i64> {
     Array2::from_shape_vec((rows, 1), values.to_vec()).unwrap()
 }
 
-fn warning_test_guard() -> MutexGuard<'static, ()> {
+struct WarningTestGuard {
+    _lock: MutexGuard<'static, ()>,
+}
+
+impl WarningTestGuard {
+    fn new() -> Self {
+        let guard = warning_test_lock();
+        // Start each warning-sensitive test from the process default. This
+        // also makes a rerun after a test panic deterministic.
+        deprecations::clear_warning_handler();
+        deprecations::reset_warning_filter();
+        deprecations::clear_warnings();
+        Self { _lock: guard }
+    }
+}
+
+impl Drop for WarningTestGuard {
+    fn drop(&mut self) {
+        deprecations::clear_warning_handler();
+        deprecations::reset_warning_filter();
+        deprecations::clear_warnings();
+    }
+}
+
+fn warning_test_lock() -> MutexGuard<'static, ()> {
     static WARNING_TEST_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
     WARNING_TEST_LOCK
         .get_or_init(|| Mutex::new(()))
         .lock()
-        .unwrap()
+        .unwrap_or_else(|poisoned| poisoned.into_inner())
 }
 
 fn collect_assignments(
@@ -97,7 +121,7 @@ fn positive_infinity_follows_scalar_remainder_warning_path() {
     // +inf.  The source helper accepts +inf and enters trial division; under
     // the warning-as-error policy its first scalar remainder warning closes
     // the generator before that source loop can continue indefinitely.
-    let _warning_guard = warning_test_guard();
+    let _warning_guard = WarningTestGuard::new();
     deprecations::clear_warnings();
     deprecations::set_warning_filter(WarningFilter::Always);
     deprecations::install_warning_handler(Arc::new(|warning| {
@@ -132,7 +156,7 @@ fn positive_infinity_follows_scalar_remainder_warning_path() {
 #[cfg(target_pointer_width = "64")]
 #[test]
 fn wide_zero_zero_reports_invalid_floor_divide_status() {
-    let _warning_guard = warning_test_guard();
+    let _warning_guard = WarningTestGuard::new();
     deprecations::clear_warnings();
     deprecations::set_warning_filter(WarningFilter::Always);
     let wide = i64::MAX as usize + 1;
@@ -164,6 +188,7 @@ fn wide_zero_zero_reports_invalid_floor_divide_status() {
 
 #[test]
 fn factorization_and_errors_are_lazy_and_close_the_iterator() {
+    let _warning_guard = WarningTestGuard::new();
     let zero_assignment = assignment(1, &[0]);
     let mut iterator =
         _enumerate_feasible_logical_axis_assignments(&[2], &zero_assignment, BigInt::from(2_u8));
@@ -183,7 +208,7 @@ fn factorization_and_errors_are_lazy_and_close_the_iterator() {
 
 #[test]
 fn floor_divide_warning_delivery_precedes_factorization() {
-    let _warning_guard = warning_test_guard();
+    let _warning_guard = WarningTestGuard::new();
     deprecations::clear_warnings();
     deprecations::set_warning_filter(WarningFilter::Always);
     let zero_assignment = assignment(1, &[0]);
