@@ -8,7 +8,7 @@ use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
 
-use ndarray::{ArrayView, Axis, IxDyn, ShapeBuilder, Slice};
+use ndarray::{Array1, Array2, ArrayView, Axis, IxDyn, ShapeBuilder, Slice};
 use num_bigint::BigInt;
 
 use super::core::{SourceError, SourceErrorClass};
@@ -1326,4 +1326,408 @@ pub fn _get_prime_factors(mut x: BigInt) -> Result<Vec<BigInt>, SourceError> {
         factors.push(x);
     }
     Ok(factors)
+}
+
+fn floor_divide_int64(numerator: i64, denominator: i64) -> i64 {
+    if denominator == 0 {
+        // NumPy's integer floor-divide loop returns zero and records a
+        // divide-by-zero floating status; the caller emits the shared
+        // RuntimeWarning after the vectorized operation completes.
+        return 0;
+    }
+    if numerator == i64::MIN && denominator == -1 {
+        return i64::MIN;
+    }
+    let quotient = numerator / denominator;
+    if ((numerator > 0) != (denominator > 0)) && quotient.wrapping_mul(denominator) != numerator {
+        quotient - 1
+    } else {
+        quotient
+    }
+}
+
+fn emit_floor_divide_warnings(divide_by_zero: bool, overflow: bool) -> Result<(), SourceError> {
+    if divide_by_zero {
+        super::deprecations::warn_with_category(
+            "divide by zero encountered in floor_divide",
+            "RuntimeWarning",
+            1_u8,
+        )
+        .map_err(|error| {
+            SourceError::with_cause(
+                SourceErrorClass::RuntimeWarning,
+                error.message.clone(),
+                error,
+            )
+        })?;
+    }
+    if overflow {
+        super::deprecations::warn_with_category(
+            "overflow encountered in floor_divide",
+            "RuntimeWarning",
+            1_u8,
+        )
+        .map_err(|error| {
+            SourceError::with_cause(
+                SourceErrorClass::RuntimeWarning,
+                error.message.clone(),
+                error,
+            )
+        })?;
+    }
+    Ok(())
+}
+
+fn one_dimensional_broadcast_error(left: usize, right: usize) -> SourceError {
+    value_error(format!(
+        "operands could not be broadcast together with shapes ({left},) ({right},)"
+    ))
+}
+
+fn broadcast_length(left: usize, right: usize) -> Result<usize, SourceError> {
+    if left == right {
+        Ok(left)
+    } else if left == 1 {
+        Ok(right)
+    } else if right == 1 {
+        Ok(left)
+    } else {
+        Err(one_dimensional_broadcast_error(left, right))
+    }
+}
+
+const CPYTHON_TUPLE_HASH_PRIME_1: u64 = 11_400_714_785_074_694_791;
+const CPYTHON_TUPLE_HASH_PRIME_2: u64 = 14_029_467_366_897_019_727;
+const CPYTHON_TUPLE_HASH_PRIME_5: u64 = 2_870_177_450_012_600_261;
+
+fn cpython_axis_tuple_hash(value: &[usize]) -> u64 {
+    let mut accumulator = CPYTHON_TUPLE_HASH_PRIME_5;
+    for &axis in value {
+        accumulator =
+            accumulator.wrapping_add((axis as u64).wrapping_mul(CPYTHON_TUPLE_HASH_PRIME_2));
+        accumulator = accumulator.rotate_left(31);
+        accumulator = accumulator.wrapping_mul(CPYTHON_TUPLE_HASH_PRIME_1);
+    }
+    accumulator =
+        accumulator.wrapping_add((value.len() as u64) ^ (CPYTHON_TUPLE_HASH_PRIME_5 ^ 3_527_539));
+    if accumulator == u64::MAX {
+        1_546_275_796
+    } else {
+        accumulator
+    }
+}
+
+enum CpythonTupleSlot {
+    Empty,
+    Occupied { hash: u64, value: Vec<usize> },
+}
+
+struct CpythonTupleSet {
+    slots: Vec<CpythonTupleSlot>,
+    used: usize,
+    fill: usize,
+}
+
+impl CpythonTupleSet {
+    fn new() -> Self {
+        Self {
+            slots: (0..8).map(|_| CpythonTupleSlot::Empty).collect(),
+            used: 0,
+            fill: 0,
+        }
+    }
+
+    fn insert(&mut self, value: Vec<usize>) {
+        let hash = cpython_axis_tuple_hash(&value);
+        let mask = self.slots.len() - 1;
+        let mut index = (hash as usize) & mask;
+        let mut perturb = hash;
+        loop {
+            for _ in 0..9 {
+                match &self.slots[index] {
+                    CpythonTupleSlot::Empty => {
+                        self.slots[index] = CpythonTupleSlot::Occupied { hash, value };
+                        self.used += 1;
+                        self.fill += 1;
+                        if self.fill.saturating_mul(5) >= mask.saturating_mul(3) {
+                            self.resize();
+                        }
+                        return;
+                    }
+                    CpythonTupleSlot::Occupied {
+                        hash: existing_hash,
+                        value: existing_value,
+                    } if *existing_hash == hash && *existing_value == value => return,
+                    CpythonTupleSlot::Occupied { .. } => {
+                        index = (index + 1) & mask;
+                    }
+                }
+            }
+            perturb >>= 5;
+            index = (index
+                .wrapping_mul(5)
+                .wrapping_add(1)
+                .wrapping_add(perturb as usize))
+                & mask;
+        }
+    }
+
+    fn resize(&mut self) {
+        let requested = self.used.saturating_mul(4);
+        let mut size = 8_usize;
+        while size <= requested {
+            size = size.saturating_mul(2);
+        }
+        let old_slots = std::mem::replace(
+            &mut self.slots,
+            (0..size).map(|_| CpythonTupleSlot::Empty).collect(),
+        );
+        self.fill = 0;
+        self.used = 0;
+        for slot in old_slots {
+            if let CpythonTupleSlot::Occupied { hash, value } = slot {
+                self.insert_rehashed(hash, value);
+            }
+        }
+    }
+
+    fn insert_rehashed(&mut self, hash: u64, value: Vec<usize>) {
+        let mask = self.slots.len() - 1;
+        let mut index = (hash as usize) & mask;
+        let mut perturb = hash;
+        loop {
+            for _ in 0..9 {
+                if matches!(self.slots[index], CpythonTupleSlot::Empty) {
+                    self.slots[index] = CpythonTupleSlot::Occupied { hash, value };
+                    self.used += 1;
+                    self.fill += 1;
+                    return;
+                }
+                index = (index + 1) & mask;
+            }
+            perturb >>= 5;
+            index = (index
+                .wrapping_mul(5)
+                .wrapping_add(1)
+                .wrapping_add(perturb as usize))
+                & mask;
+        }
+    }
+
+    fn into_values(self) -> Vec<Vec<usize>> {
+        self.slots
+            .into_iter()
+            .filter_map(|slot| match slot {
+                CpythonTupleSlot::Empty => None,
+                CpythonTupleSlot::Occupied { value, .. } => Some(value),
+            })
+            .collect()
+    }
+}
+
+fn insert_axis_combinations(
+    set: &mut CpythonTupleSet,
+    source: &[usize],
+    remaining: usize,
+    start: usize,
+    current: &mut Vec<usize>,
+) {
+    if remaining == 0 {
+        set.insert(current.clone());
+        return;
+    }
+    if source.len().saturating_sub(start) < remaining {
+        return;
+    }
+    let last = source.len() - remaining;
+    for position in start..=last {
+        current.push(source[position]);
+        insert_axis_combinations(set, source, remaining - 1, position + 1, current);
+        current.pop();
+    }
+}
+
+struct FeasibleEnumeratorState {
+    factors: Vec<BigInt>,
+    assignments_by_factor: Vec<Vec<Vec<usize>>>,
+    next_indices: Vec<usize>,
+    physical_rank: usize,
+    exhausted: bool,
+}
+
+pub struct FeasibleLogicalAxisAssignments<'a> {
+    physical_mesh_shape: &'a [usize],
+    assignment: &'a Array2<i64>,
+    logical_axis_size: BigInt,
+    state: Option<FeasibleEnumeratorState>,
+    failed: bool,
+}
+
+impl<'a> FeasibleLogicalAxisAssignments<'a> {
+    fn initialize(&mut self) -> Result<FeasibleEnumeratorState, SourceError> {
+        let logical_factors = _get_prime_factors(self.logical_axis_size.clone())?;
+        let mut factor_groups = Vec::<(BigInt, usize, Vec<usize>)>::new();
+        for factor in logical_factors {
+            if let Some((_, multiplicity, _)) = factor_groups
+                .iter_mut()
+                .find(|(known_factor, _, _)| *known_factor == factor)
+            {
+                *multiplicity += 1;
+            } else {
+                factor_groups.push((factor, 1, Vec::new()));
+            }
+        }
+
+        let row_products = self
+            .assignment
+            .axis_iter(Axis(0))
+            .map(|row| {
+                row.iter()
+                    .copied()
+                    .fold(1_i64, |product, value| product.wrapping_mul(value))
+            })
+            .collect::<Vec<_>>();
+        let output_len = broadcast_length(self.physical_mesh_shape.len(), row_products.len())?;
+        let mut physical_values = Vec::with_capacity(output_len);
+        let mut products = Vec::with_capacity(output_len);
+        let mut divide_by_zero = false;
+        let mut overflow = false;
+        for index in 0..output_len {
+            physical_values.push(
+                i64::try_from(
+                    self.physical_mesh_shape[if self.physical_mesh_shape.len() == 1 {
+                        0
+                    } else {
+                        index
+                    }],
+                )
+                .map_err(|_| {
+                    overflow_error("Python integer too large to convert to NumPy default integer")
+                })?,
+            );
+            let product = row_products[if row_products.len() == 1 { 0 } else { index }];
+            divide_by_zero |= product == 0;
+            overflow |= physical_values[index] == i64::MIN && product == -1;
+            products.push(product);
+        }
+
+        emit_floor_divide_warnings(divide_by_zero, overflow)?;
+
+        for (index, (physical_value, product)) in
+            physical_values.into_iter().zip(products).enumerate()
+        {
+            let available = BigInt::from(floor_divide_int64(physical_value, product));
+            for factor in _get_prime_factors(available)? {
+                if let Some((_, _, axes)) = factor_groups
+                    .iter_mut()
+                    .find(|(known_factor, _, _)| *known_factor == factor)
+                {
+                    axes.push(index);
+                }
+            }
+        }
+
+        let mut factors = Vec::with_capacity(factor_groups.len());
+        let mut assignments_by_factor = Vec::with_capacity(factor_groups.len());
+        for (factor, multiplicity, axes) in factor_groups {
+            let mut set = CpythonTupleSet::new();
+            insert_axis_combinations(&mut set, &axes, multiplicity, 0, &mut Vec::new());
+            factors.push(factor);
+            assignments_by_factor.push(set.into_values());
+        }
+        let exhausted = assignments_by_factor.iter().any(Vec::is_empty);
+        let next_indices = vec![0; assignments_by_factor.len()];
+        Ok(FeasibleEnumeratorState {
+            factors,
+            assignments_by_factor,
+            next_indices,
+            physical_rank: self.physical_mesh_shape.len(),
+            exhausted,
+        })
+    }
+}
+
+impl Iterator for FeasibleLogicalAxisAssignments<'_> {
+    type Item = Result<Array1<i64>, SourceError>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        if self.failed {
+            return None;
+        }
+        if self.state.is_none() {
+            match self.initialize() {
+                Ok(state) => self.state = Some(state),
+                Err(error) => {
+                    self.failed = true;
+                    return Some(Err(error));
+                }
+            }
+        }
+
+        let mut factor_error = None;
+        let mut output = None;
+        {
+            let state = self.state.as_mut().expect("initialized above");
+            if state.exhausted {
+                return None;
+            }
+            let mut result = Array1::from_elem(state.physical_rank, 1_i64);
+            for (factor_index, choices) in state.assignments_by_factor.iter().enumerate() {
+                let factor = match i64::try_from(&state.factors[factor_index]) {
+                    Ok(factor) => factor,
+                    Err(_) => {
+                        factor_error = Some(overflow_error(
+                            "Python integer too large to convert to NumPy int64",
+                        ));
+                        break;
+                    }
+                };
+                for &physical_axis in &choices[state.next_indices[factor_index]] {
+                    result[physical_axis] = result[physical_axis].wrapping_mul(factor);
+                }
+            }
+            if factor_error.is_none() {
+                output = Some(result);
+                if state.next_indices.is_empty() {
+                    state.exhausted = true;
+                } else {
+                    let mut advanced = false;
+                    for index in (0..state.next_indices.len()).rev() {
+                        state.next_indices[index] += 1;
+                        if state.next_indices[index] < state.assignments_by_factor[index].len() {
+                            advanced = true;
+                            break;
+                        }
+                        state.next_indices[index] = 0;
+                    }
+                    if !advanced {
+                        state.exhausted = true;
+                    }
+                }
+            }
+        }
+        if let Some(error) = factor_error {
+            self.failed = true;
+            Some(Err(error))
+        } else {
+            output.map(Ok)
+        }
+    }
+}
+
+pub fn _enumerate_feasible_logical_axis_assignments<'a, L>(
+    physical_mesh_shape: &'a [usize],
+    assignment: &'a Array2<i64>,
+    logical_axis_size: L,
+) -> FeasibleLogicalAxisAssignments<'a>
+where
+    L: Into<BigInt>,
+{
+    FeasibleLogicalAxisAssignments {
+        physical_mesh_shape,
+        assignment,
+        logical_axis_size: logical_axis_size.into(),
+        state: None,
+        failed: false,
+    }
 }
