@@ -1072,6 +1072,112 @@ pub fn tracing_context<P: TraceStateProvider>(
 }
 
 #[derive(Debug)]
+pub enum TraceContextError<E> {
+    Config(ConfigError<E>),
+    MissingPrevious,
+}
+
+impl<E: fmt::Display> fmt::Display for TraceContextError<E> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Config(error) => error.fmt(formatter),
+            Self::MissingPrevious => formatter
+                .write_str("'TakeCurrentTraceContextManager' object has no attribute 'prev'"),
+        }
+    }
+}
+
+impl<E: Error + 'static> Error for TraceContextError<E> {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Config(error) => Some(error),
+            Self::MissingPrevious => None,
+        }
+    }
+}
+
+impl<E> From<ConfigError<E>> for TraceContextError<E> {
+    fn from(error: ConfigError<E>) -> Self {
+        Self::Config(error)
+    }
+}
+
+/// Source `take_current_trace` context manager over the injected tracing
+/// states. Manual entry has no implicit Drop restoration.
+type SharedTracePrevious<P> = Arc<RwLock<Option<Arc<Option<<P as NativeConfigProvider>::Value>>>>>;
+
+pub struct TakeCurrentTraceContextManager<P: TraceStateProvider> {
+    context: TracingContext<P>,
+    prev: SharedTracePrevious<P>,
+}
+
+impl<P: TraceStateProvider> Clone for TakeCurrentTraceContextManager<P> {
+    fn clone(&self) -> Self {
+        Self {
+            context: self.context.clone(),
+            prev: Arc::clone(&self.prev),
+        }
+    }
+}
+
+impl<P: TraceStateProvider> TakeCurrentTraceContextManager<P> {
+    pub fn new(context: TracingContext<P>) -> Self {
+        Self {
+            context,
+            prev: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    pub fn enter(&mut self) -> Result<Option<P::Value>, TraceContextError<P::Error>> {
+        let current = self.context.trace().map_err(TraceContextError::Config)?;
+        let previous = if self.context.provider.is_none(&current) {
+            None
+        } else {
+            Some(current)
+        };
+        let previous_handle = Arc::new(previous.clone());
+        let old_previous = {
+            let mut previous_slot = self.prev.write().expect("trace context lock poisoned");
+            (*previous_slot).replace(previous_handle)
+        };
+        drop(old_previous);
+        self.context
+            .set_trace(None)
+            .map_err(TraceContextError::Config)?;
+        Ok(previous)
+    }
+
+    pub fn exit(
+        &mut self,
+        _exc_type: Option<&P::Value>,
+        _exc_value: Option<&P::Value>,
+        _traceback: Option<&P::Value>,
+    ) -> Result<(), TraceContextError<P::Error>> {
+        let previous_handle = {
+            let previous_slot = self.prev.read().expect("trace context lock poisoned");
+            previous_slot
+                .as_ref()
+                .ok_or(TraceContextError::MissingPrevious)?
+                .clone()
+        };
+        let previous = (*previous_handle).clone();
+        self.context
+            .set_trace(previous)
+            .map_err(TraceContextError::Config)
+    }
+
+    pub fn context(&self) -> &TracingContext<P> {
+        &self.context
+    }
+}
+
+pub fn take_current_trace<P: TraceStateProvider>(
+    context: TracingContext<P>,
+) -> TakeCurrentTraceContextManager<P> {
+    TakeCurrentTraceContextManager::new(context)
+}
+
+#[derive(Debug)]
 struct TraceTagIdentity {
     _marker: u8,
 }
