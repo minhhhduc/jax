@@ -1052,7 +1052,10 @@ fn encode_json_string(value: &JsonString) -> String {
 fn python_repr_json_string(value: &JsonString) -> String {
     let has_lone_surrogate = value.units().iter().enumerate().any(|(index, unit)| {
         if (0xdc00..=0xdfff).contains(unit) {
-            return true;
+            return !index
+                .checked_sub(1)
+                .and_then(|previous| value.units().get(previous))
+                .is_some_and(|previous| (0xd800..=0xdbff).contains(previous));
         }
         (0xd800..=0xdbff).contains(unit)
             && !value
