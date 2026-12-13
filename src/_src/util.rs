@@ -1293,6 +1293,343 @@ where
     }
 }
 
+struct UnhashableState<T> {
+    val: Arc<T>,
+}
+
+/// A source value that intentionally does not expose a useful hash operation.
+///
+/// Clones alias the mutable source field through shared state.  A read copies
+/// only the `Arc` handle under a short lock; no user value is cloned or called
+/// while that lock is held.
+pub struct Unhashable<T> {
+    state: Arc<RwLock<UnhashableState<T>>>,
+}
+
+impl<T> Clone for Unhashable<T> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<T> Unhashable<T> {
+    /// Construct an unhashable wrapper around an identity-bearing value.
+    pub fn new(val: Arc<T>) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(UnhashableState { val })),
+        }
+    }
+
+    /// Construct an unhashable wrapper from an owned value.
+    pub fn from_value(val: T) -> Self {
+        Self::new(Arc::new(val))
+    }
+
+    fn value_handle(&self) -> Arc<T> {
+        self.state
+            .read()
+            .expect("unhashable state lock poisoned")
+            .val
+            .clone()
+    }
+
+    /// Borrow the current source value handle.
+    pub fn val(&self) -> Arc<T> {
+        self.value_handle()
+    }
+
+    /// Replace the source value handle, matching mutable Python field access.
+    pub fn set_val(&self, val: Arc<T>) {
+        let old = {
+            let mut state = self.state.write().expect("unhashable state lock poisoned");
+            std::mem::replace(&mut state.val, val)
+        };
+        drop(old);
+    }
+}
+
+impl<T> HashProtocol for Unhashable<T> {
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "unhashable type: 'Unhashable'",
+        ))
+    }
+}
+
+impl<T> EqProtocol for Unhashable<T>
+where
+    T: EqProtocol,
+{
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        let left = self.value_handle();
+        let right = other.value_handle();
+        left.source_eq(&right)
+    }
+
+    fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+impl<T> Unhashable<T>
+where
+    T: EqProtocol,
+{
+    /// Compare with a hashable wrapper through the underlying source values.
+    pub fn source_eq_hashable(&self, other: &Hashable<T>) -> Result<bool, SourceError> {
+        let left = self.value_handle();
+        let right = other.value_handle();
+        left.source_eq(&right)
+    }
+}
+
+struct HashableState<T> {
+    val: Arc<T>,
+}
+
+/// A source value whose hash and equality are delegated to `val`.
+pub struct Hashable<T> {
+    state: Arc<RwLock<HashableState<T>>>,
+}
+
+impl<T> Clone for Hashable<T> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<T> Hashable<T> {
+    /// Construct a hashable wrapper around an identity-bearing value.
+    pub fn new(val: Arc<T>) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(HashableState { val })),
+        }
+    }
+
+    /// Construct a hashable wrapper from an owned value.
+    pub fn from_value(val: T) -> Self {
+        Self::new(Arc::new(val))
+    }
+
+    fn value_handle(&self) -> Arc<T> {
+        self.state
+            .read()
+            .expect("hashable state lock poisoned")
+            .val
+            .clone()
+    }
+
+    /// Borrow the current source value handle.
+    pub fn val(&self) -> Arc<T> {
+        self.value_handle()
+    }
+
+    /// Replace the source value handle, matching mutable Python field access.
+    pub fn set_val(&self, val: Arc<T>) {
+        let old = {
+            let mut state = self.state.write().expect("hashable state lock poisoned");
+            std::mem::replace(&mut state.val, val)
+        };
+        drop(old);
+    }
+}
+
+impl<T> HashProtocol for Hashable<T>
+where
+    T: HashProtocol,
+{
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        self.value_handle().source_hash()
+    }
+}
+
+impl<T> EqProtocol for Hashable<T>
+where
+    T: EqProtocol,
+{
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        let left = self.value_handle();
+        let right = other.value_handle();
+        left.source_eq(&right)
+    }
+
+    fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+impl<T> Hashable<T>
+where
+    T: EqProtocol,
+{
+    /// Compare with an unhashable wrapper through the underlying source values.
+    pub fn source_eq_unhashable(&self, other: &Unhashable<T>) -> Result<bool, SourceError> {
+        let left = self.value_handle();
+        let right = other.value_handle();
+        left.source_eq(&right)
+    }
+}
+
+fn identity_token<T>(value: &Arc<T>) -> u64 {
+    Arc::as_ptr(value) as usize as u64
+}
+
+struct HashableWrapperState<T> {
+    x: Arc<T>,
+    cached_hash: Option<u64>,
+}
+
+/// A source wrapper that caches `hash(x)` once while retaining `x` by handle.
+///
+/// Construction intentionally catches source hash failures, as the Python
+/// implementation does.  Equality is therefore asymmetric in the same way:
+/// a left wrapper with a cached hash delegates to `x == other.x`, while a left
+/// wrapper without one compares the underlying object identity.
+pub struct HashableWrapper<T> {
+    state: Arc<RwLock<HashableWrapperState<T>>>,
+}
+
+impl<T> Clone for HashableWrapper<T> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<T> HashableWrapper<T>
+where
+    T: HashProtocol,
+{
+    /// Construct and cache the source hash, swallowing only the source
+    /// constructor's catch-all failure behavior.
+    pub fn new(x: Arc<T>) -> Self {
+        let cached_hash = x.source_hash().ok();
+        Self {
+            state: Arc::new(RwLock::new(HashableWrapperState { x, cached_hash })),
+        }
+    }
+
+    /// Construct a wrapper from an owned value.
+    pub fn from_value(x: T) -> Self {
+        Self::new(Arc::new(x))
+    }
+
+    fn x_handle(&self) -> Arc<T> {
+        self.state
+            .read()
+            .expect("hashable wrapper state lock poisoned")
+            .x
+            .clone()
+    }
+
+    fn cached_hash_value(&self) -> Option<u64> {
+        self.state
+            .read()
+            .expect("hashable wrapper state lock poisoned")
+            .cached_hash
+    }
+
+    /// Borrow the wrapped source value handle.
+    pub fn x(&self) -> Arc<T> {
+        self.x_handle()
+    }
+
+    /// Return the cached source hash, if construction succeeded.
+    pub fn cached_hash(&self) -> Option<u64> {
+        self.cached_hash_value()
+    }
+
+    /// Replace `x` without recomputing the source-cached hash.
+    pub fn set_x(&self, x: Arc<T>) {
+        let old = {
+            let mut state = self
+                .state
+                .write()
+                .expect("hashable wrapper state lock poisoned");
+            std::mem::replace(&mut state.x, x)
+        };
+        drop(old);
+    }
+
+    /// Mutate the cached source hash without invoking the wrapped value.
+    pub fn set_cached_hash(&self, cached_hash: Option<u64>) {
+        let old = {
+            let mut state = self
+                .state
+                .write()
+                .expect("hashable wrapper state lock poisoned");
+            std::mem::replace(&mut state.cached_hash, cached_hash)
+        };
+        let _ = old;
+    }
+}
+
+impl<T> HashProtocol for HashableWrapper<T>
+where
+    T: HashProtocol,
+{
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        let (cached_hash, x) = {
+            let state = self
+                .state
+                .read()
+                .expect("hashable wrapper state lock poisoned");
+            (state.cached_hash, Arc::clone(&state.x))
+        };
+        Ok(cached_hash.unwrap_or_else(|| identity_token(&x)))
+    }
+}
+
+impl<T> EqProtocol for HashableWrapper<T>
+where
+    T: HashProtocol + EqProtocol,
+{
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        let (cached_hash, left) = {
+            let state = self
+                .state
+                .read()
+                .expect("hashable wrapper state lock poisoned");
+            (state.cached_hash, Arc::clone(&state.x))
+        };
+        if cached_hash.is_some() {
+            let right = other.x_handle();
+            left.source_eq(&right)
+        } else {
+            let right = other.x_handle();
+            Ok(Arc::ptr_eq(&left, &right))
+        }
+    }
+
+    fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+/// Function form of [`Unhashable::from_value`].
+pub fn unhashable<T>(value: T) -> Unhashable<T> {
+    Unhashable::from_value(value)
+}
+
+/// Function form of [`Hashable::from_value`].
+pub fn hashable<T>(value: T) -> Hashable<T> {
+    Hashable::from_value(value)
+}
+
+/// Function form of [`HashableWrapper::from_value`].
+pub fn hashable_wrapper<T>(value: T) -> HashableWrapper<T>
+where
+    T: HashProtocol,
+{
+    HashableWrapper::from_value(value)
+}
+
 /// The shared tuple storage used by [`PyArgs`].  Each element is an identity
 /// handle, so reading a value never clones an arbitrary user value.
 pub type PyArgsTuple<V> = Arc<[Arc<V>]>;
