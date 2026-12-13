@@ -652,9 +652,15 @@ pub fn deserialize_mappings(mappings: &str) -> Result<Mappings, SourceMapError> 
             if line.is_empty() {
                 return Ok(Vec::new());
             }
-            line.split(',')
-                .map(|segment| decode_segment(segment.bytes()))
-                .collect()
+            let mut decoded = Vec::new();
+            for segment in line.split(',') {
+                match decode_segment(segment.bytes()) {
+                    Ok(segment) => decoded.push(segment),
+                    Err(SourceMapError::TruncatedVlq) => break,
+                    Err(error) => return Err(error),
+                }
+            }
+            Ok(decoded)
         })
         .collect::<Result<Vec<Vec<Segment>>, SourceMapError>>()?;
     Ok(SourceSequence::list(

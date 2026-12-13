@@ -392,11 +392,11 @@ fn emit_warning_with_category(
         .lock()
         .expect("deprecation warning store poisoned")
         .push(warning.clone());
-    if let Some(handler) = warning_handler()
+    let handler = warning_handler()
         .lock()
         .expect("deprecation warning handler poisoned")
-        .clone()
-    {
+        .clone();
+    if let Some(handler) = handler {
         handler(&warning);
     } else {
         eprintln!(
@@ -764,4 +764,29 @@ macro_rules! warn_deprecation {
 #[macro_export]
 macro_rules! warn_deprecation_with_factory {
     ($id:expr, $message:expr, $stacklevel:expr, $factory:expr $(,)?) => {{ $crate::_src::deprecations::warn_with_error_factory($id, $message, $stacklevel, $factory) }};
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    #[test]
+    fn warning_handler_callback_runs_after_handler_lock_release() {
+        let callback_observed_unlocked = Arc::new(AtomicBool::new(false));
+        let callback_observed_unlocked_for_handler = Arc::clone(&callback_observed_unlocked);
+        clear_warnings();
+        set_warning_filter(WarningFilter::Always);
+        install_warning_handler(Arc::new(move |_| {
+            callback_observed_unlocked_for_handler
+                .store(warning_handler().try_lock().is_ok(), Ordering::SeqCst);
+        }));
+
+        warn_with_category("handler-lock-regression", "RuntimeWarning", 1_u8).unwrap();
+
+        clear_warning_handler();
+        reset_warning_filter();
+        clear_warnings();
+        assert!(callback_observed_unlocked.load(Ordering::SeqCst));
+    }
 }
