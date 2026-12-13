@@ -1435,6 +1435,211 @@ where
     }
 }
 
+/// A fallible source string representation used by dynamic utility wrappers.
+pub trait SourceReprProtocol {
+    fn source_repr(&self) -> Result<String, SourceError>;
+}
+
+/// Explicit metadata and call seam for a source function's `__code__`, name,
+/// and invocation.  The code value has its own fallible source equality/hash;
+/// Rust function pointers or `TypeId` are deliberately not substituted.
+pub trait HashableFunctionCodeProvider: CallableMetadataProvider {
+    type Code: HashEqProtocol;
+
+    fn source_code(&self) -> Result<Arc<Self::Code>, SourceError>;
+
+    fn source_name(&self) -> Result<String, SourceError>;
+
+    fn source_call(
+        &self,
+        args: &[CoreIrValue],
+        kwargs: &IndexMap<String, CoreIrValue>,
+    ) -> Result<CoreIrValue, SourceError>;
+}
+
+impl SourceReprProtocol for String {
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok(self.clone())
+    }
+}
+
+impl<T> HashableFunctionCodeProvider for Arc<T>
+where
+    T: HashableFunctionCodeProvider + ?Sized,
+{
+    type Code = T::Code;
+
+    fn source_code(&self) -> Result<Arc<Self::Code>, SourceError> {
+        (**self).source_code()
+    }
+
+    fn source_name(&self) -> Result<String, SourceError> {
+        (**self).source_name()
+    }
+
+    fn source_call(
+        &self,
+        args: &[CoreIrValue],
+        kwargs: &IndexMap<String, CoreIrValue>,
+    ) -> Result<CoreIrValue, SourceError> {
+        (**self).source_call(args, kwargs)
+    }
+}
+
+struct HashableFunctionState<F: ?Sized, C: ?Sized> {
+    f: Arc<F>,
+    closure: Arc<C>,
+}
+
+/// A source function wrapper whose equality/hash use function code and
+/// closure semantics instead of Rust callable identity.
+pub struct HashableFunction<F: ?Sized, C: ?Sized> {
+    state: Arc<RwLock<HashableFunctionState<F, C>>>,
+}
+
+impl<F: ?Sized, C: ?Sized> Clone for HashableFunction<F, C> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<F: ?Sized, C: ?Sized> HashableFunction<F, C> {
+    /// Construct a wrapper from identity-bearing function and closure handles.
+    pub fn new(f: Arc<F>, closure: Arc<C>) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(HashableFunctionState { f, closure })),
+        }
+    }
+
+    fn handles(&self) -> (Arc<F>, Arc<C>) {
+        let state = self
+            .state
+            .read()
+            .expect("hashable function state lock poisoned");
+        (Arc::clone(&state.f), Arc::clone(&state.closure))
+    }
+
+    fn f_handle(&self) -> Arc<F> {
+        self.state
+            .read()
+            .expect("hashable function state lock poisoned")
+            .f
+            .clone()
+    }
+
+    fn closure_handle(&self) -> Arc<C> {
+        self.state
+            .read()
+            .expect("hashable function state lock poisoned")
+            .closure
+            .clone()
+    }
+
+    /// Replace `f` and expose the change through all clone aliases.
+    pub fn set_f(&self, f: Arc<F>) {
+        let old = {
+            let mut state = self
+                .state
+                .write()
+                .expect("hashable function state lock poisoned");
+            std::mem::replace(&mut state.f, f)
+        };
+        drop(old);
+    }
+
+    /// Replace `closure` and expose the change through all clone aliases.
+    pub fn set_closure(&self, closure: Arc<C>) {
+        let old = {
+            let mut state = self
+                .state
+                .write()
+                .expect("hashable function state lock poisoned");
+            std::mem::replace(&mut state.closure, closure)
+        };
+        drop(old);
+    }
+}
+
+impl<F, C> HashableFunction<F, C>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+    C: HashEqProtocol + SourceReprProtocol + ?Sized,
+{
+    /// Forward a call with an independently-owned ordered kwargs map.
+    pub fn call(
+        &self,
+        args: &[CoreIrValue],
+        kwargs: &IndexMap<String, CoreIrValue>,
+    ) -> Result<CoreIrValue, SourceError> {
+        let f = self.f_handle();
+        let fresh_kwargs = kwargs
+            .iter()
+            .map(|(key, value)| (key.clone(), Arc::clone(value)))
+            .collect::<IndexMap<_, _>>();
+        f.source_call(args, &fresh_kwargs)
+    }
+
+    /// Render `<hashable name with closure=...>` in source evaluation order.
+    pub fn source_repr(&self) -> Result<String, SourceError> {
+        let (f, closure) = self.handles();
+        let name = f.source_name()?;
+        let closure_repr = closure.source_repr()?;
+        Ok(format!("<hashable {name} with closure={closure_repr}>"))
+    }
+}
+
+impl<F, C> HashProtocol for HashableFunction<F, C>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+    C: HashProtocol + ?Sized,
+{
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        let (f, closure) = self.handles();
+        // Evaluate the tuple members before either hash callback, matching
+        // hash((f.__code__, closure)) and avoiding a state lock callback.
+        let code = f.source_code()?;
+        let code_hash = code.source_hash()?;
+        let closure_hash = closure.source_hash()?;
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        code_hash.hash(&mut hasher);
+        closure_hash.hash(&mut hasher);
+        Ok(hasher.finish())
+    }
+}
+
+impl<F, C> EqProtocol for HashableFunction<F, C>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+    C: EqProtocol + ?Sized,
+{
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        let left_f = self.f_handle();
+        let right_f = other.f_handle();
+        let left_code = left_f.source_code()?;
+        let right_code = right_f.source_code()?;
+        if !left_code.source_eq(&right_code)? {
+            return Ok(false);
+        }
+        let left_closure = self.closure_handle();
+        let right_closure = other.closure_handle();
+        left_closure.source_eq(&right_closure)
+    }
+
+    fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+/// Function form of [`HashableFunction::new`].
+pub fn hashable_function<F: ?Sized, C: ?Sized>(
+    f: Arc<F>,
+    closure: Arc<C>,
+) -> HashableFunction<F, C> {
+    HashableFunction::new(f, closure)
+}
+
 struct UnhashableState<T> {
     val: Arc<T>,
 }

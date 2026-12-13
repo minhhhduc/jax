@@ -35,6 +35,11 @@ macro_rules! hashable_wrapper {
 }
 
 #[macro_export]
+macro_rules! hashable_function {
+    ($f:expr, $closure:expr $(,)?) => {{ $crate::_src::util::hashable_function($f, $closure) }};
+}
+
+#[macro_export]
 macro_rules! test_event {
     ($name:expr $(,)?) => {{ $crate::_src::util::test_event($name) }};
     ($name:expr, $($arg:expr),+ $(,)?) => {{
@@ -219,9 +224,9 @@ macro_rules! py_args_filter_with_mask {
 pub use crate::{
     _original_func, canonicalize_axis, canonicalize_axis_tuple, ceil_of_ratio, concatenate,
     either_left, either_right, fallible_ordered_set, flatten, fun_name, fun_qual_name, hashable,
-    hashable_wrapper, immutable, maybe_named_axis, merge_lists, ordered_set, ordered_set_protocol,
-    partition_list, pprint_bytes, py_args_filter_with_mask, py_args_map, py_args_map2,
-    set_test_event_listener, split_list, split_list_checked, stable_unique, stable_unique_fallible,
-    stable_unique_protocol, subs_list, subs_list2, subvals, test_event, tuple_delete, tuple_insert,
-    tuple_update, unflatten, unhashable, unzip2, unzip3, wrap_name,
+    hashable_function, hashable_wrapper, immutable, maybe_named_axis, merge_lists, ordered_set,
+    ordered_set_protocol, partition_list, pprint_bytes, py_args_filter_with_mask, py_args_map,
+    py_args_map2, set_test_event_listener, split_list, split_list_checked, stable_unique,
+    stable_unique_fallible, stable_unique_protocol, subs_list, subs_list2, subvals, test_event,
+    tuple_delete, tuple_insert, tuple_update, unflatten, unhashable, unzip2, unzip3, wrap_name,
 };
