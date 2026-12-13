@@ -156,9 +156,13 @@ fn invalid_vlq_mappings_and_generator_usage_are_reported() {
         sourcemap::deserialize_mappings("A,é"),
         Err(SourceMapError::NonAsciiMappings)
     ));
+    assert_eq!(
+        sourcemap::serialize_mappings(&sourcemap::deserialize_mappings("A,").unwrap()),
+        "A"
+    );
     assert!(matches!(
-        sourcemap::deserialize_mappings("A,",),
-        Err(SourceMapError::TruncatedVlq)
+        sourcemap::deserialize_mappings("A,!"),
+        Err(SourceMapError::InvalidVlqByte(b'!'))
     ));
 
     let mut generator = MappingsGenerator::new();
@@ -174,6 +178,30 @@ fn invalid_vlq_mappings_and_generator_usage_are_reported() {
             "No current group. Forgot to call new_group()?",
         );
     }
+}
+
+#[test]
+fn mapping_line_stops_at_required_eof_and_resumes_after_semicolons() {
+    assert_eq!(
+        sourcemap::serialize_mappings(&sourcemap::deserialize_mappings("A,,AAAA").unwrap()),
+        "A"
+    );
+    assert_eq!(
+        sourcemap::serialize_mappings(&sourcemap::deserialize_mappings("AA,A").unwrap()),
+        ""
+    );
+    assert_eq!(
+        sourcemap::serialize_mappings(&sourcemap::deserialize_mappings("A,AA,!").unwrap()),
+        "A"
+    );
+    assert_eq!(
+        sourcemap::serialize_mappings(&sourcemap::deserialize_mappings("A,AA;AAAA").unwrap()),
+        "A;AAAA"
+    );
+    assert_eq!(
+        sourcemap::serialize_mappings(&sourcemap::deserialize_mappings("Ag").unwrap()),
+        "A"
+    );
 }
 
 #[test]
