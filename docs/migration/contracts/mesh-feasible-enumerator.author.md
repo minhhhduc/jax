@@ -49,8 +49,10 @@ Zero or negative available dimensions are passed to the existing prime-factor
 helper, preserving its blank `AssertionError`; no silent candidate is dropped.
 For a wide physical value with a zero row product, NumPy's float divide yields
 non-finite input and the pinned Python factor helper does not terminate under
-its default warning policy. The Rust adapter does not invent a conversion
-limit; this non-finite typed-boundary behavior remains explicitly unresolved.
+its default warning policy. The current bounded Rust adapter returns a blank
+`AssertionError` after delivering the warning to avoid hanging the host
+process; this is an explicit source-divergence safety boundary, not a claimed
+conversion limit or source-equivalence result, and remains unresolved.
 Shape-length mismatch uses the one-dimensional NumPy broadcast class/message
 at this typed boundary. Dynamic Python coercion is outside this borrowed
 `&[usize]`/`Array2<i64>` adaptation.
