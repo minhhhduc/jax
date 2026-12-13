@@ -44,6 +44,12 @@ pub struct DeviceGrid<D> {
     offset: usize,
     shape: Vec<usize>,
     strides: Vec<isize>,
+    /// Optional source-level metadata for `physical_mesh.flat[0]`.
+    ///
+    /// The Python helper uses `getattr(..., 'device_kind', None)`.  Keeping
+    /// this as an explicit optional field means an unannotated host handle is
+    /// represented as absent metadata rather than guessed from `D`.
+    device_kind: Option<String>,
 }
 
 impl<D> Clone for DeviceGrid<D> {
@@ -53,6 +59,7 @@ impl<D> Clone for DeviceGrid<D> {
             offset: self.offset,
             shape: self.shape.clone(),
             strides: self.strides.clone(),
+            device_kind: self.device_kind.clone(),
         }
     }
 }
@@ -527,6 +534,7 @@ impl<D> DeviceGrid<D> {
             offset: 0,
             shape: shape.to_vec(),
             strides: c_strides(shape),
+            device_kind: None,
         };
         grid.validate_layout()?;
         Ok(grid)
@@ -550,9 +558,28 @@ impl<D> DeviceGrid<D> {
             offset,
             shape: shape.to_vec(),
             strides: strides.to_vec(),
+            device_kind: None,
         };
         grid.validate_layout()?;
         Ok(grid)
+    }
+
+    /// Build a grid while retaining the optional kind of its first source
+    /// device.  This is the narrow metadata seam used by the v7 torus
+    /// priority rule; it does not inspect or infer anything from `D`.
+    pub fn from_vec_with_device_kind(
+        values: Vec<D>,
+        shape: &[usize],
+        device_kind: Option<String>,
+    ) -> Result<Self, SourceError> {
+        let mut grid = Self::from_vec(values, shape)?;
+        grid.device_kind = device_kind;
+        Ok(grid)
+    }
+
+    /// Return the source-level kind of the first physical device, if known.
+    pub fn first_device_kind(&self) -> Result<Option<String>, SourceError> {
+        Ok(self.device_kind.clone())
     }
 
     pub fn shape(&self) -> &[usize] {
@@ -733,6 +760,7 @@ impl<D> DeviceGrid<D> {
                 offset: self.offset,
                 shape: requested,
                 strides,
+                device_kind: self.device_kind.clone(),
             });
         }
         drop(storage);
@@ -763,6 +791,7 @@ impl<D> DeviceGrid<D> {
             offset: self.offset,
             shape,
             strides,
+            device_kind: self.device_kind.clone(),
         };
         result.validate_layout()?;
         Ok(result)
@@ -1201,7 +1230,7 @@ where
         .into_iter()
         .map(|slot| slot.expect("hole check completed"))
         .collect::<Vec<_>>();
-    DeviceGrid::from_vec(values, &output_shape)
+    DeviceGrid::from_vec_with_device_kind(values, &output_shape, Some(device_kind))
 }
 
 /// Create a device mesh for the source TPU7x/TPU7 small topologies.
@@ -1387,6 +1416,156 @@ pub fn _get_prime_factors(mut x: BigInt) -> Result<Vec<BigInt>, SourceError> {
         factors.push(x);
     }
     Ok(factors)
+}
+
+fn index_combinations(values: &[usize], choose: usize) -> Vec<Vec<usize>> {
+    fn visit(
+        values: &[usize],
+        choose: usize,
+        start: usize,
+        current: &mut Vec<usize>,
+        output: &mut Vec<Vec<usize>>,
+    ) {
+        if current.len() == choose {
+            output.push(current.clone());
+            return;
+        }
+        let needed = choose - current.len();
+        if values.len().saturating_sub(start) < needed {
+            return;
+        }
+        for index in start..=values.len() - needed {
+            current.push(values[index]);
+            visit(values, choose, index + 1, current, output);
+            current.pop();
+        }
+    }
+
+    let mut output = Vec::new();
+    if choose == 0 {
+        output.push(Vec::new());
+    } else if choose <= values.len() {
+        visit(values, choose, 0, &mut Vec::new(), &mut output);
+    }
+    output
+}
+
+/// Assign logical axes to an N-D torus without splitting physical axes.
+///
+/// The two-argument entry point models the source's default
+/// `allow_split_physical_axes=False`.  The option-bearing form makes the
+/// optional delegation explicit without evaluating either input more than
+/// once in its macro.
+pub fn _create_device_mesh_for_nd_torus<S, D>(
+    physical_mesh: &DeviceGrid<D>,
+    mesh_shape: &S,
+) -> Result<(DeviceGrid<D>, ndarray::Array2<i64>), SourceError>
+where
+    S: MeshShapeInput + ?Sized,
+    D: Clone,
+{
+    _create_device_mesh_for_nd_torus_with_options(physical_mesh, mesh_shape, false)
+}
+
+/// Option-bearing implementation of `_create_device_mesh_for_nd_torus`.
+pub fn _create_device_mesh_for_nd_torus_with_options<S, D>(
+    physical_mesh: &DeviceGrid<D>,
+    mesh_shape: &S,
+    allow_split_physical_axes: bool,
+) -> Result<(DeviceGrid<D>, ndarray::Array2<i64>), SourceError>
+where
+    S: MeshShapeInput + ?Sized,
+    D: Clone,
+{
+    let physical_shape = physical_mesh.shape().to_vec();
+    let logical_rank = mesh_shape.shape_len()?;
+    let logical_shape = (0..logical_rank)
+        .map(|index| mesh_shape.shape_at(index))
+        .collect::<Result<Vec<_>, _>>()?;
+
+    // Match the source short-circuit: no device metadata is read for a
+    // non-four-dimensional mesh.  Unknown metadata means the priority map is
+    // absent, exactly like getattr(device, "device_kind", None).
+    let priority_map = if physical_shape.len() == 4 {
+        match physical_mesh.first_device_kind()? {
+            Some(kind) if kind == _TPU_7X || kind == _TPU_7 => Some([1_usize, 2, 3, 0]),
+            _ => None,
+        }
+    } else {
+        None
+    };
+
+    let mut assignable_physical_mesh = physical_shape.clone();
+    let mut axis_assignment = vec![Vec::<usize>::new(); logical_rank];
+    for logical_axis_index in (0..logical_rank).rev() {
+        let logical_axis_size = &logical_shape[logical_axis_index];
+        let mut assigned = false;
+        for num_axes in (1..=physical_shape.len()).rev() {
+            let mut candidates = index_combinations(
+                &(0..assignable_physical_mesh.len()).collect::<Vec<_>>(),
+                num_axes,
+            );
+            if let Some(priority) = priority_map {
+                candidates.sort_by_key(|candidate| {
+                    let best = candidate
+                        .iter()
+                        .map(|&index| priority[index])
+                        .min()
+                        .expect("non-empty candidate");
+                    let total = candidate
+                        .iter()
+                        .map(|&index| priority[index])
+                        .sum::<usize>();
+                    (best, total)
+                });
+            }
+            for candidate in candidates {
+                let candidate_product = candidate
+                    .iter()
+                    .fold(BigInt::from(1_u8), |product, &index| {
+                        product * BigInt::from(assignable_physical_mesh[index])
+                    });
+                if candidate_product == *logical_axis_size {
+                    axis_assignment[logical_axis_index] = candidate.clone();
+                    for &index in &candidate {
+                        assignable_physical_mesh[index] = 0;
+                    }
+                    assigned = true;
+                    break;
+                }
+            }
+            if assigned {
+                break;
+            }
+        }
+
+        if !assigned && logical_axis_size > &BigInt::from(1_u8) {
+            if allow_split_physical_axes {
+                return _create_device_mesh_for_nd_torus_splitting_axes(physical_mesh, mesh_shape);
+            }
+            return Err(SourceError::new(
+                SourceErrorClass::NotImplementedError,
+                format!(
+                    "Failed to find assignment for logical_axis_index {logical_axis_index} of size {logical_axis_size} with remaining assignable mesh {assignable_physical_mesh:?}. The size of each axis in your logical mesh must be equal to the product of some subset of the physical mesh axis sizes. E.g. logical mesh (4, 16) is compatible with physical mesh 4x4x4 since 4=4 and 16=4x4. If you want to split physical axes, set  allow_split_physical_axes to True."
+                ),
+            ));
+        }
+    }
+
+    let mut transpose = Vec::new();
+    let mut assignment = ndarray::Array2::from_elem((physical_shape.len(), logical_rank), 1_i64);
+    for (logical_axis, physical_axes) in axis_assignment.iter().enumerate() {
+        for &physical_axis in physical_axes {
+            assignment[(physical_axis, logical_axis)] =
+                i64::try_from(physical_shape[physical_axis]).map_err(|_| {
+                    overflow_error("Python integer too large to convert to NumPy int64")
+                })?;
+            transpose.push(physical_axis);
+        }
+    }
+
+    let logical_mesh = physical_mesh.transpose(&transpose)?.reshape(mesh_shape)?;
+    Ok((logical_mesh, assignment))
 }
 
 /// Assign logical axes to a physical torus while allowing physical-axis splits.

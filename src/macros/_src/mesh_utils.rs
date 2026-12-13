@@ -16,6 +16,25 @@ macro_rules! _create_device_mesh_for_nd_torus_splitting_axes {
 }
 
 #[macro_export]
+macro_rules! _create_device_mesh_for_nd_torus {
+    ($physical_mesh:expr, $mesh_shape:expr $(,)?) => {{
+        let physical_mesh = $physical_mesh;
+        let mesh_shape = $mesh_shape;
+        $crate::_src::mesh_utils::_create_device_mesh_for_nd_torus(&physical_mesh, &mesh_shape)
+    }};
+    ($physical_mesh:expr, $mesh_shape:expr, $allow_split_physical_axes:expr $(,)?) => {{
+        let physical_mesh = $physical_mesh;
+        let mesh_shape = $mesh_shape;
+        let allow_split_physical_axes = $allow_split_physical_axes;
+        $crate::_src::mesh_utils::_create_device_mesh_for_nd_torus_with_options(
+            &physical_mesh,
+            &mesh_shape,
+            allow_split_physical_axes,
+        )
+    }};
+}
+
+#[macro_export]
 macro_rules! _enumerate_feasible_logical_axis_assignments {
     ($physical_mesh_shape:expr, $assignment:expr, $logical_axis_size:expr $(,)?) => {{
         $crate::_src::mesh_utils::_enumerate_feasible_logical_axis_assignments(
@@ -88,8 +107,9 @@ macro_rules! _generate_logical_mesh {
 
 pub use crate::_get_prime_factors;
 pub use crate::{
-    _7x_create_device_mesh, _create_device_mesh_for_nd_torus_splitting_axes,
-    _enumerate_feasible_logical_axis_assignments, _generate_logical_mesh, _get_physical_tpu_mesh,
-    _prefer_first_logical_axis_assignment, _tpu_v2_v3_create_device_mesh,
-    _v4i_v8i_create_device_mesh, _v5e_create_device_mesh, _v5p_create_device_mesh,
+    _7x_create_device_mesh, _create_device_mesh_for_nd_torus,
+    _create_device_mesh_for_nd_torus_splitting_axes, _enumerate_feasible_logical_axis_assignments,
+    _generate_logical_mesh, _get_physical_tpu_mesh, _prefer_first_logical_axis_assignment,
+    _tpu_v2_v3_create_device_mesh, _v4i_v8i_create_device_mesh, _v5e_create_device_mesh,
+    _v5p_create_device_mesh,
 };
