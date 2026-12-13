@@ -32,7 +32,9 @@ This slice follows JAX 0.12.1 source commit
 - `SourceMap::source_hash()` is an explicit fallible operation. Any
   list-backed field returns shared `core::SourceError` with
   `TypeError`/`unhashable type: list`; no Rust `Hash` implementation was
-  added for SourceMap or list-backed values.
+  added for SourceMap or list-backed values. The returned numeric value uses
+  Rust `DefaultHasher` and is not exact CPython hash parity; only the bounded
+  list/tuple hashability and error behavior are verified here.
 
 ## Explicit residuals
 
