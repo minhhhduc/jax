@@ -69,11 +69,12 @@ pub enum TpuVersion {
     tpu8t = 9,
 }
 
-fn read_trimmed(path: &Path) -> String {
-    fs::read_to_string(path)
-        .unwrap_or_else(|error| panic!("failed to read {}: {error}", path.display()))
-        .trim()
-        .to_owned()
+fn is_python_whitespace(character: char) -> bool {
+    character.is_whitespace() || matches!(character, '\u{001c}'..='\u{001f}')
+}
+
+fn read_trimmed(path: &Path) -> io::Result<String> {
+    fs::read_to_string(path).map(|contents| contents.trim_matches(is_python_whitespace).to_owned())
 }
 
 fn lookup_tpu_version(device_id: &str) -> Option<TpuVersion> {
@@ -84,17 +85,10 @@ fn lookup_tpu_version(device_id: &str) -> Option<TpuVersion> {
 
 fn scan_tpu_vendor_paths(
     vendor_paths: impl IntoIterator<Item = PathBuf>,
-) -> (BigInt, Option<TpuVersion>) {
+) -> io::Result<(BigInt, Option<TpuVersion>)> {
     let mut num_chips = BigInt::from(0_u8);
     let mut detected_version = None;
     for vendor_path in vendor_paths {
-        // `glob.glob('/sys/bus/pci/devices/*/vendor')` only yields paths that
-        // exist.  Keep the test seam and the filesystem adapter aligned with
-        // that filtering instead of turning a missing vendor file into a
-        // read-time failure.
-        if !vendor_path.exists() {
-            continue;
-        }
         let Some(pci_addr) = vendor_path
             .parent()
             .and_then(Path::file_name)
@@ -105,34 +99,38 @@ fn scan_tpu_vendor_paths(
         if !pci_addr.ends_with(".0") {
             continue;
         }
-        if read_trimmed(&vendor_path) != GOOGLE_PCI_VENDOR_ID {
+        if read_trimmed(&vendor_path)? != GOOGLE_PCI_VENDOR_ID {
             continue;
         }
 
-        let device_id = read_trimmed(&vendor_path.with_file_name("device"));
+        let device_id = read_trimmed(&vendor_path.with_file_name("device"))?;
         if let Some(version) = lookup_tpu_version(&device_id) {
             detected_version = Some(version);
             num_chips += 1_u8;
         }
     }
 
-    (num_chips, detected_version)
+    Ok((num_chips, detected_version))
 }
 
 /// Test seam preserving the caller-provided OS traversal order.
 #[doc(hidden)]
 pub fn scan_tpu_vendor_paths_for_test(
     vendor_paths: impl IntoIterator<Item = PathBuf>,
-) -> (BigInt, Option<TpuVersion>) {
+) -> io::Result<(BigInt, Option<TpuVersion>)> {
     scan_tpu_vendor_paths(vendor_paths)
 }
 
 /// Returns the number of TPU chips and the last recognized PCI device ID.
-pub fn num_available_tpu_chips_and_device_id() -> (BigInt, Option<TpuVersion>) {
+pub fn num_available_tpu_chips_and_device_id() -> io::Result<(BigInt, Option<TpuVersion>)> {
     let vendor_paths = match fs::read_dir("/sys/bus/pci/devices") {
         Ok(entries) => entries
             .filter_map(Result::ok)
             .map(|entry| entry.path().join("vendor"))
+            // This is the glob materialization boundary.  Once a path has
+            // been yielded, a later read failure must propagate from the
+            // scanner instead of being mistaken for a glob miss.
+            .filter(|path| path.exists())
             .collect::<Vec<_>>(),
         Err(_) => Vec::new(),
     };
@@ -147,12 +145,15 @@ pub fn has_visible_nvidia_gpu() -> bool {
 }
 
 /// Returns whether transparent huge pages are configured for `always`.
-pub fn transparent_hugepages_enabled() -> bool {
+pub fn transparent_hugepages_enabled() -> io::Result<bool> {
     let path = Path::new("/sys/kernel/mm/transparent_hugepage/enabled");
-    path.exists() && read_trimmed(path) == "[always] madvise never"
+    if !path.exists() {
+        return Ok(false);
+    }
+    Ok(read_trimmed(path)? == "[always] madvise never")
 }
 
-fn simd_count(contents: &str) -> Option<BigInt> {
+fn simd_count(contents: &str) -> io::Result<Option<BigInt>> {
     const NEEDLE: &[u8] = b"simd_count";
     let bytes = contents.as_bytes();
     let mut offset = 0;
@@ -171,7 +172,7 @@ fn simd_count(contents: &str) -> Option<BigInt> {
 
         let mut digits_start = end;
         while let Some(character) = contents[digits_start..].chars().next() {
-            if !character.is_ascii_whitespace() {
+            if !is_python_whitespace(character) {
                 break;
             }
             digits_start += character.len_utf8();
@@ -189,9 +190,17 @@ fn simd_count(contents: &str) -> Option<BigInt> {
             offset = end;
             continue;
         }
-        return BigInt::parse_bytes(&bytes[digits_start..digits_end], 10);
+        if digits_end - digits_start > 4300 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "integer string conversion exceeds 4300 digits",
+            ));
+        }
+        return BigInt::parse_bytes(&bytes[digits_start..digits_end], 10)
+            .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidData, "invalid decimal integer"))
+            .map(Some);
     }
-    None
+    Ok(None)
 }
 
 fn is_word_char(character: char) -> bool {
@@ -272,7 +281,7 @@ where
                     "KFD properties file is not ASCII",
                 ));
             }
-            Ok(simd_count(&contents))
+            simd_count(&contents)
         })();
         match result {
             Ok(Some(value)) if value > BigInt::from(0_u8) => {
