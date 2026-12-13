@@ -179,6 +179,17 @@ fn utf16_object_keys_remain_distinct_and_ordered() {
         ])),
         Some(JsonValue::Integer(BigInt::from(3_u8)))
     );
+    let entries = object.snapshot();
+    assert_eq!(entries.len(), 2);
+    assert_eq!(
+        entries[0].0,
+        jax::_src::sourcemap::JsonString::from_utf16_units(vec![0xd800])
+    );
+    assert_eq!(
+        entries[1].0,
+        jax::_src::sourcemap::JsonString::from_utf16_units(vec![0xfffd])
+    );
+    assert_ne!(entries[0].0, entries[1].0);
 }
 
 #[test]
@@ -248,4 +259,54 @@ fn malformed_number_scanning_matches_decoder_phase_and_codepoint_positions() {
         ),
         other => panic!("unexpected result: {other:?}"),
     }
+}
+
+#[test]
+fn sign_only_numbers_fail_at_the_original_scanner_position() {
+    for token in ["-", "-.1", "-e1"] {
+        for (json, expected) in [
+            (
+                token.to_owned(),
+                "Expecting value: line 1 column 1 (char 0)".to_owned(),
+            ),
+            (
+                format!(
+                    r#"{{"version":{token},"sources":[],"sourcesContent":[],"names":[],"mappings":""}}"#
+                ),
+                "Expecting value: line 1 column 12 (char 11)".to_owned(),
+            ),
+            (
+                format!(
+                    r#"{{"version":[{token}],"sources":[],"sourcesContent":[],"names":[],"mappings":""}}"#
+                ),
+                "Expecting value: line 1 column 13 (char 12)".to_owned(),
+            ),
+        ] {
+            match SourceMap::from_json(&json) {
+                Err(SourceMapError::Source(error)) => assert_eq!(error.message(), expected),
+                other => panic!("unexpected result: {other:?}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn mixed_surrogates_use_python_pair_and_quote_repr_rules() {
+    let pair = SourceMap::from_json(
+        r#"{"version":{"\ud800\ud83d\ude00":1},"sources":[],"sourcesContent":[],"names":[],"mappings":""}"#,
+    )
+    .unwrap();
+    assert!(pair.source_repr().contains("'\\ud800😀': 1"));
+
+    let quote = SourceMap::from_json(
+        r#"{"version":{"\ud800'":1},"sources":[],"sourcesContent":[],"names":[],"mappings":""}"#,
+    )
+    .unwrap();
+    assert!(quote.source_repr().contains("\"\\ud800'\": 1"));
+
+    let nested = SourceMap::from_json(
+        r#"{"version":{"outer":{"\ud800\ud83d\ude00":1}},"sources":[],"sourcesContent":[],"names":[],"mappings":""}"#,
+    )
+    .unwrap();
+    assert!(nested.source_repr().contains("'\\ud800😀': 1"));
 }

@@ -14,6 +14,8 @@ surrogates remain distinct from replacement characters through duplicate-key
 replacement, lookup, repr, and JSON encoding. Duplicate object keys replace
 the existing value without moving its first position. Guards around dynamic
 objects and arrays are short; values are cloned or formatted after unlocking.
+The public `JsonObject::snapshot` also returns the exact `JsonString` keys;
+lossy conversion is limited to the explicitly named display helper.
 
 The parser intentionally does not use a schema pass. It parses the complete
 document before the ordered version, sources, sourcesContent, names, and
@@ -31,6 +33,8 @@ narrowed to a machine integer.
 
 Numeric equality uses exact binary64 decomposition for arbitrary integers (no
 integer-to-float narrowing), including all bool/int/float field-view arms.
+Python repr decodes valid surrogate pairs while retaining lone surrogates and
+selects its quote style from the complete decoded string.
 The formatter emits the source's five keys in declaration order with default
 Python separators and ASCII escaping. It emits NaN, Infinity, and -Infinity,
 preserves signed zero, and pads scientific exponents to Python's two-digit

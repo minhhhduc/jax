@@ -127,12 +127,9 @@ impl JsonObject {
         Some(handle.as_ref().clone())
     }
 
-    /// Returns the current insertion-ordered object entries.
-    pub fn snapshot(&self) -> Vec<(String, JsonValue)> {
+    /// Returns the current insertion-ordered object entries with exact UTF-16 keys.
+    pub fn snapshot(&self) -> Vec<(JsonString, JsonValue)> {
         self.snapshot_strings()
-            .into_iter()
-            .map(|(key, value)| (key.to_string_lossy(), value))
-            .collect()
     }
 
     fn snapshot_strings(&self) -> Vec<(JsonString, JsonValue)> {
@@ -1050,38 +1047,56 @@ fn encode_json_string(value: &JsonString) -> String {
 }
 
 fn python_repr_json_string(value: &JsonString) -> String {
-    let has_lone_surrogate = value.units().iter().enumerate().any(|(index, unit)| {
-        if (0xdc00..=0xdfff).contains(unit) {
-            return !index
-                .checked_sub(1)
-                .and_then(|previous| value.units().get(previous))
-                .is_some_and(|previous| (0xd800..=0xdbff).contains(previous));
-        }
-        (0xd800..=0xdbff).contains(unit)
-            && !value
+    let mut characters = Vec::new();
+    let mut index = 0;
+    while index < value.units().len() {
+        let unit = value.units()[index];
+        if (0xd800..=0xdbff).contains(&unit)
+            && value
                 .units()
                 .get(index + 1)
                 .is_some_and(|next| (0xdc00..=0xdfff).contains(next))
-    });
-    if has_lone_surrogate {
-        let mut output = String::from("'");
-        for unit in value.units() {
-            match *unit {
-                0x27 => output.push_str("\\'"),
-                0x5c => output.push_str("\\\\"),
-                0x0a => output.push_str("\\n"),
-                0x0d => output.push_str("\\r"),
-                0x09 => output.push_str("\\t"),
-                0..=0x1f => output.push_str(&format!("\\x{unit:02x}")),
-                0xd800..=0xdfff => output.push_str(&format!("\\u{unit:04x}")),
-                _ => output.push(char::from_u32(u32::from(*unit)).unwrap_or('\u{fffd}')),
+        {
+            let low = value.units()[index + 1];
+            let codepoint =
+                0x1_0000 + ((u32::from(unit) - 0xd800) << 10) + (u32::from(low) - 0xdc00);
+            characters.push(Ok(char::from_u32(codepoint).expect("valid surrogate pair")));
+            index += 2;
+        } else if (0xd800..=0xdfff).contains(&unit) {
+            characters.push(Err(unit));
+            index += 1;
+        } else {
+            characters.push(Ok(
+                char::from_u32(u32::from(unit)).expect("valid UTF-16 unit")
+            ));
+            index += 1;
+        }
+    }
+
+    let has_single = characters
+        .iter()
+        .any(|character| matches!(character, Ok('\'')));
+    let has_double = characters
+        .iter()
+        .any(|character| matches!(character, Ok('"')));
+    let quote = if has_single && !has_double { '"' } else { '\'' };
+    let mut output = String::new();
+    output.push(quote);
+    for character in characters {
+        match character {
+            Err(unit) => output.push_str(&format!("\\u{unit:04x}")),
+            Ok(character) => {
+                let rendered = python_repr(&character.to_string());
+                let inner = &rendered[1..rendered.len() - 1];
+                if character == quote && !inner.starts_with('\\') {
+                    output.push('\\');
+                }
+                output.push_str(inner);
             }
         }
-        output.push('\'');
-        output
-    } else {
-        python_repr(&String::from_utf16(value.units()).expect("valid UTF-16"))
     }
+    output.push(quote);
+    output
 }
 
 fn format_python_float(value: f64) -> String {
@@ -1306,7 +1321,10 @@ impl<'a> JsonParser<'a> {
                     self.position += 1;
                 }
             }
-            _ => return Err(self.syntax("Expecting value")),
+            _ => {
+                self.position = start;
+                return Err(self.syntax("Expecting value"));
+            }
         }
         let mut floating = false;
         if self.take_byte(b'.') {
