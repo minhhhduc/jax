@@ -5,7 +5,7 @@ use indexmap::IndexMap;
 use jax::_src::core::{CoreIrValue, SourceError, SourceErrorClass};
 use jax::_src::util::{
     CallableMetadataProvider, EqProtocol, HashProtocol, HashableFunctionCodeProvider,
-    HashablePartial,
+    HashablePartial, Unhashable,
 };
 
 struct Code {
@@ -120,6 +120,75 @@ impl HashableFunctionCodeProvider for PartialFunction {
     }
 }
 
+struct NestedCode {
+    id: u64,
+}
+
+impl HashProtocol for NestedCode {
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        Ok(self.id)
+    }
+}
+
+impl EqProtocol for NestedCode {
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        Ok(self.id == other.id)
+    }
+}
+
+type NestedValue = Unhashable<Value>;
+
+struct NestedPartialFunction {
+    code: Arc<NestedCode>,
+    events: Arc<Mutex<Vec<String>>>,
+}
+
+impl CallableMetadataProvider for NestedPartialFunction {
+    fn callable_attribute(&self, _name: &str) -> Result<Option<CoreIrValue>, SourceError> {
+        Ok(None)
+    }
+}
+
+impl HashableFunctionCodeProvider for NestedPartialFunction {
+    type Code = NestedCode;
+    type Value = NestedValue;
+    type CallError = SourceError;
+
+    fn source_code(&self) -> Result<Arc<Self::Code>, SourceError> {
+        Ok(Arc::clone(&self.code))
+    }
+
+    fn source_name(&self) -> Result<String, SourceError> {
+        Ok("nested_partial".to_owned())
+    }
+
+    fn source_call(
+        &self,
+        _args: &[Arc<Self::Value>],
+        _kwargs: Arc<RwLock<IndexMap<String, Arc<Self::Value>>>>,
+    ) -> Result<Arc<Self::Value>, Self::CallError> {
+        Ok(Arc::new(Unhashable::from_value(Value {
+            id: 0,
+            events: Arc::clone(&self.events),
+            nonreflexive: false,
+        })))
+    }
+
+    fn duplicate_keyword_error(&self, name: &str) -> Self::CallError {
+        SourceError::new(
+            SourceErrorClass::TypeError,
+            format!("nested_partial() got duplicate keyword '{name}'"),
+        )
+    }
+}
+
+fn nested_function(events: &Arc<Mutex<Vec<String>>>) -> Arc<NestedPartialFunction> {
+    Arc::new(NestedPartialFunction {
+        code: Arc::new(NestedCode { id: 17 }),
+        events: Arc::clone(events),
+    })
+}
+
 fn function(code: u64, events: &Arc<Mutex<Vec<String>>>) -> Arc<PartialFunction> {
     Arc::new(PartialFunction {
         code: Arc::new(Code {
@@ -205,6 +274,36 @@ fn equality_uses_identity_for_values_and_ignores_keyword_insertion_order() {
     );
 
     assert!(left.source_eq(&right).unwrap());
+}
+
+#[test]
+fn equality_uses_nested_source_identity_for_args_and_kwargs() {
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let shared = Arc::new(Unhashable::from_value(Value {
+        id: 18,
+        events: Arc::clone(&events),
+        nonreflexive: true,
+    }));
+    let left_value = Arc::new((*shared).clone());
+    let right_value = Arc::new((*shared).clone());
+
+    let mut left_kwargs = IndexMap::new();
+    left_kwargs.insert("x".to_owned(), Arc::clone(&left_value));
+    let mut right_kwargs = IndexMap::new();
+    right_kwargs.insert("x".to_owned(), Arc::clone(&right_value));
+    let left = HashablePartial::new(
+        nested_function(&events),
+        vec![Arc::clone(&left_value)],
+        left_kwargs,
+    );
+    let right = HashablePartial::new(
+        nested_function(&events),
+        vec![Arc::clone(&right_value)],
+        right_kwargs,
+    );
+
+    assert!(left.source_eq(&right).unwrap());
+    assert!(events.lock().unwrap().is_empty());
 }
 
 #[test]
