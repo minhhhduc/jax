@@ -1029,18 +1029,23 @@ impl<P: TraceStateProvider> TracingContext<P> {
     }
 
     pub fn set_trace(&self, trace: Option<P::Value>) -> Result<(), ConfigError<P::Error>> {
-        let strong_value = trace
-            .as_ref()
-            .cloned()
-            .unwrap_or_else(|| self.provider.none_value());
+        let (strong_value, none_value) = match trace {
+            Some(value) if self.provider.is_none(&value) => (value.clone(), Some(value)),
+            Some(value) => (value, None),
+            None => {
+                let value = self.provider.none_value();
+                (value.clone(), Some(value))
+            }
+        };
+        let weak_source = strong_value.clone();
         self.trace_state_strong_ref
             .set_local(NativeSlot::Value(strong_value))?;
-        let weak_value = match trace.as_ref() {
-            Some(trace) => self
+        let weak_value = match none_value {
+            Some(value) => value,
+            None => self
                 .provider
-                .weak_ref(trace)
+                .weak_ref(&weak_source)
                 .map_err(ConfigError::Provider)?,
-            None => self.provider.none_value(),
         };
         self.trace_state.set_local(NativeSlot::Value(weak_value))?;
         Ok(())

@@ -11,7 +11,7 @@ use jax::_src::core::{TraceStateProvider, tracing_context};
 enum Value {
     Object(Rc<String>),
     Weak(Rc<String>),
-    None,
+    None(Rc<()>),
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -85,7 +85,7 @@ impl NativeConfigProvider for Provider {
     }
 
     fn is_none(&self, value: &Self::Value) -> bool {
-        matches!(value, Value::None)
+        matches!(value, Value::None(_))
     }
 
     fn get(&self, id: Self::Id) -> Result<Self::Value, Self::Error> {
@@ -180,13 +180,13 @@ impl TraceStateProvider for Provider {
         Ok(match (left, right) {
             (Value::Object(left), Value::Object(right))
             | (Value::Weak(left), Value::Weak(right)) => Rc::ptr_eq(left, right),
-            (Value::None, Value::None) => true,
+            (Value::None(left), Value::None(right)) => Rc::ptr_eq(left, right),
             _ => false,
         })
     }
 
     fn none_value(&self) -> Self::Value {
-        Value::None
+        Value::None(Rc::new(()))
     }
 }
 
@@ -259,6 +259,36 @@ fn context_set_trace_and_reset_preserve_order_and_unset_distinction() {
     assert_eq!(
         provider.events(),
         ["set:0:unset", "set:1:unset", "set:2:unset"]
+    );
+    assert!(!context.is_empty().unwrap());
+}
+
+#[test]
+fn context_treats_native_none_as_source_none_and_restores_saved_trace() {
+    let (provider, context, _, _) = context();
+    let saved = context.trace().unwrap();
+    let native_none = Value::None(Rc::new(()));
+    provider.clear_events();
+    context.set_trace(Some(native_none.clone())).unwrap();
+    assert_eq!(provider.events(), ["set:1:value", "set:0:value"]);
+    let state = provider.state.borrow();
+    let strong = match &state.locals[1] {
+        NativeSlot::Value(Value::None(value)) => Rc::clone(value),
+        other => panic!("unexpected strong trace slot: {other:?}"),
+    };
+    let weak = match &state.locals[0] {
+        NativeSlot::Value(Value::None(value)) => Rc::clone(value),
+        other => panic!("unexpected weak trace slot: {other:?}"),
+    };
+    assert!(Rc::ptr_eq(&strong, &weak));
+    drop(state);
+
+    context.set_trace(None).unwrap();
+    provider.clear_events();
+    context.set_trace(Some(saved)).unwrap();
+    assert_eq!(
+        provider.events(),
+        ["set:1:value", "weak_ref", "set:0:value"]
     );
     assert!(!context.is_empty().unwrap());
 }
