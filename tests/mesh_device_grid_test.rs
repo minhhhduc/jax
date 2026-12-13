@@ -222,6 +222,19 @@ impl Clone for ReentrantClone {
     }
 }
 
+struct ReentrantDrop {
+    callback: ReentryCallback,
+}
+
+impl Drop for ReentrantDrop {
+    fn drop(&mut self) {
+        let callback = self.callback.borrow_mut().take();
+        if let Some(callback) = callback {
+            callback();
+        }
+    }
+}
+
 #[test]
 fn cloning_a_device_can_reenter_grid_after_storage_borrow_is_released() {
     let callback = Rc::new(RefCell::new(None));
@@ -248,6 +261,38 @@ fn cloning_a_device_can_reenter_grid_after_storage_borrow_is_released() {
 }
 
 #[test]
+fn dropping_a_device_can_reenter_grid_after_storage_borrow_is_released() {
+    let callback = Rc::new(RefCell::new(None));
+    let grid = DeviceGrid::from_vec(
+        vec![ReentrantDrop {
+            callback: Rc::clone(&callback),
+        }],
+        &[1],
+    )
+    .unwrap();
+    let reentrant_grid = grid.clone();
+    let callback_for_reentry = Rc::clone(&callback);
+    *callback.borrow_mut() = Some(Rc::new(move || {
+        assert_eq!(reentrant_grid.shape(), &[1]);
+        reentrant_grid
+            .set(
+                &[0],
+                ReentrantDrop {
+                    callback: Rc::clone(&callback_for_reentry),
+                },
+            )
+            .unwrap();
+    }));
+    grid.set(
+        &[0],
+        ReentrantDrop {
+            callback: Rc::clone(&callback),
+        },
+    )
+    .unwrap();
+}
+
+#[test]
 fn signed_strided_views_delegate_indexing_and_preserve_aliases() {
     let grid = DeviceGrid::from_strided((0..6).collect::<Vec<_>>(), &[2, 3], 5, &[-3, -1]).unwrap();
     assert_eq!(grid.to_vec().unwrap().len(), 6);
@@ -262,12 +307,22 @@ fn signed_strided_views_delegate_indexing_and_preserve_aliases() {
 }
 
 #[test]
-fn invalid_mutable_overlap_and_raw_layout_limits_are_rejected_before_writes() {
+fn overlapping_and_zero_stride_views_share_writable_slots() {
     let overlapping = DeviceGrid::from_strided(vec![0, 1, 2, 3], &[2, 2], 0, &[1, 1]).unwrap();
-    let error = overlapping.set(&[1, 1], 9).unwrap_err();
-    assert_eq!(error.class, SourceErrorClass::ValueError);
-    assert!(error.message.contains("overlapping"));
+    assert_eq!(overlapping.get(&[0, 1]).unwrap(), 1);
+    assert_eq!(overlapping.get(&[1, 0]).unwrap(), 1);
+    overlapping.set(&[0, 1], 9).unwrap();
+    assert_eq!(overlapping.get(&[1, 0]).unwrap(), 9);
 
+    let zero_stride = DeviceGrid::from_strided(vec![0, 1], &[2, 2], 0, &[0, 1]).unwrap();
+    zero_stride.set(&[0, 1], 8).unwrap();
+    assert_eq!(zero_stride.get(&[1, 1]).unwrap(), 8);
+    zero_stride.set(&[1, 0], 7).unwrap();
+    assert_eq!(zero_stride.get(&[0, 0]).unwrap(), 7);
+}
+
+#[test]
+fn raw_layout_limits_are_rejected_before_writes() {
     let extreme_stride = DeviceGrid::from_strided(vec![0, 1], &[2], 0, &[isize::MAX]);
     assert_eq!(
         extreme_stride.unwrap_err().class,
