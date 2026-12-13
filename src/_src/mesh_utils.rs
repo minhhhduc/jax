@@ -135,10 +135,8 @@ pub trait MeshShapeInput {
     }
 
     /// Render the original shape for source conversion diagnostics.
-    fn source_repr(&self) -> String {
-        self.shape_values()
-            .map(|values| physical_tuple(&values))
-            .unwrap_or_else(|_| "<invalid shape>".to_owned())
+    fn source_repr(&self) -> Result<String, SourceError> {
+        source_physical_tuple(&self.shape_values()?)
     }
 }
 
@@ -235,7 +233,7 @@ impl<T: MeshShapeInput + ?Sized> MeshShapeInput for &T {
         (**self).canonical_axis_sizes()
     }
 
-    fn source_repr(&self) -> String {
+    fn source_repr(&self) -> Result<String, SourceError> {
         (**self).source_repr()
     }
 }
@@ -1986,9 +1984,9 @@ where
     let new_mesh_shape = match mesh_shape.canonical_axis_sizes()? {
         Some(values) => values,
         None => {
+            let source_repr = mesh_shape.source_repr()?;
             return Err(value_error(format!(
-                "`mesh_shape` passed to `create_device_mesh` should be a sequence of ints. Got {}",
-                mesh_shape.source_repr()
+                "`mesh_shape` passed to `create_device_mesh` should be a sequence of ints. Got {source_repr}"
             )));
         }
     };
@@ -2038,6 +2036,7 @@ where
         )?
         .0);
     }
+    let platform = devices.device_platform(&last_device)?;
     if platform == "gpu" {
         let captured_devices = devices.capture_devices()?;
         let mut keyed_devices = captured_devices

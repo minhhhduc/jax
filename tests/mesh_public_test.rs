@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -30,6 +30,8 @@ impl DeviceKindInput for Device {
 struct Devices {
     values: Vec<Arc<Device>>,
     log: Rc<RefCell<Vec<&'static str>>>,
+    platform_reads: Cell<usize>,
+    platform_error_on_second: Option<SourceErrorClass>,
 }
 
 impl Devices {
@@ -47,7 +49,14 @@ impl Devices {
                 })
                 .collect(),
             log: Rc::new(RefCell::new(Vec::new())),
+            platform_reads: Cell::new(0),
+            platform_error_on_second: None,
         }
+    }
+
+    fn with_platform_error_on_second(mut self, class: SourceErrorClass) -> Self {
+        self.platform_error_on_second = Some(class);
+        self
     }
 
     fn physical_coordinates_for(&self, id: usize) -> Vec<BigInt> {
@@ -178,6 +187,14 @@ impl CreateDeviceMeshInput<Arc<Device>> for Devices {
     }
 
     fn device_platform(&self, device: &Arc<Device>) -> Result<String, SourceError> {
+        let read = self.platform_reads.get();
+        self.platform_reads.set(read + 1);
+        self.log.borrow_mut().push("platform");
+        if read == 1
+            && let Some(class) = self.platform_error_on_second
+        {
+            return Err(SourceError::new(class, "platform getter failed"));
+        }
         Ok(device.platform.clone())
     }
 
@@ -201,8 +218,8 @@ impl MeshShapeInput for InvalidShape {
         Ok(None)
     }
 
-    fn source_repr(&self) -> String {
-        "((4,), 4)".to_owned()
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok("((4,), 4)".to_owned())
     }
 }
 
@@ -258,6 +275,18 @@ fn public_last_device_attribute_errors_propagate() {
             .unwrap_err();
     assert_eq!(error.class, SourceErrorClass::AttributeError);
     assert_eq!(error.message, "device_kind getter failed");
+}
+
+#[test]
+fn public_platform_fallback_reads_platform_again_and_propagates_second_error() {
+    let devices = Devices::new("cpu", None, &[0])
+        .with_platform_error_on_second(SourceErrorClass::ProviderError);
+    let error =
+        jax::experimental::mesh_utils::create_device_mesh(&[1_usize], &devices, false, false)
+            .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ProviderError);
+    assert_eq!(error.message, "platform getter failed");
+    assert_eq!(devices.platform_reads.get(), 2);
 }
 
 #[test]
