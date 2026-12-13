@@ -786,6 +786,7 @@ mod tests {
 
         clear_warning_handler();
         reset_warning_filter();
+        clear_warnings();
         assert!(callback_observed_unlocked.load(Ordering::SeqCst));
     }
 }
