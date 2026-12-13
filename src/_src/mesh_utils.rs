@@ -584,6 +584,12 @@ impl<D> DeviceGrid<D> {
     /// this method returns, outside the `RefCell` guard.
     pub fn first_handle(&self) -> Result<Rc<D>, SourceError> {
         self.validate_layout()?;
+        if self.is_empty() {
+            return Err(index_error(format!(
+                "index 0 is out of bounds for axis 0 with size {}",
+                self.len()
+            )));
+        }
         let storage = self.storage.borrow();
         self.view(&storage.values)?
             .iter()
@@ -602,11 +608,11 @@ impl<D> DeviceGrid<D> {
     }
 
     pub fn len(&self) -> usize {
+        if self.shape.contains(&0) {
+            return 0;
+        }
         let mut length = 1_usize;
         for &dimension in &self.shape {
-            if dimension == 0 {
-                return 0;
-            }
             length = length
                 .checked_mul(dimension)
                 .expect("validated grid shape product");
@@ -624,19 +630,16 @@ impl<D> DeviceGrid<D> {
 
     fn validate_layout(&self) -> Result<(), SourceError> {
         let storage_len = self.storage.borrow().values.len();
-        let mut element_count = 1_usize;
+        let has_empty_dimension = self.shape.contains(&0);
+        let mut element_count = usize::from(!has_empty_dimension);
         for &dim in &self.shape {
             if dim > isize::MAX as usize {
                 return Err(value_error("grid dimension exceeds ndarray limits"));
             }
-            if element_count != 0 && dim != 0 {
+            if !has_empty_dimension {
                 element_count = element_count
                     .checked_mul(dim)
                     .ok_or_else(|| value_error("grid shape size overflow"))?;
-            } else if dim == 0 {
-                // An empty dimension makes the virtual array size zero;
-                // later dimensions must not overflow while computing it.
-                element_count = 0;
             }
         }
         if element_count > isize::MAX as usize || storage_len > isize::MAX as usize {
@@ -809,6 +812,16 @@ impl<D> DeviceGrid<D> {
             if axis >= axes.len() || std::mem::replace(&mut seen[axis], true) {
                 return Err(value_error("transpose axes are not a permutation"));
             }
+        }
+        if self.is_empty() {
+            let result = Self {
+                storage: Rc::clone(&self.storage),
+                offset: self.offset,
+                shape: axes.iter().map(|&axis| self.shape[axis]).collect(),
+                strides: axes.iter().map(|&axis| self.strides[axis]).collect(),
+            };
+            result.validate_layout()?;
+            return Ok(result);
         }
         let storage = self.storage.borrow();
         let transposed = self.view(&storage.values)?.permuted_axes(axes.to_vec());
