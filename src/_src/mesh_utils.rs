@@ -26,6 +26,28 @@ pub const _V5P_2x2x2_ORDER: &[usize; 8] = &[0, 1, 3, 2, 6, 7, 5, 4];
 #[allow(non_upper_case_globals)]
 pub const _7X_TRAY_2x2x2_RING_ORDER: &[usize; 8] = &[0, 1, 2, 3, 6, 7, 4, 5];
 
+/// Physical topology -> nontrivial logical shape -> transpose permutation.
+///
+/// Static slices retain the insertion order used by the source dictionaries,
+/// which is observable in the unsupported-shape diagnostic.
+pub type TransposeTrickShape = (&'static [usize], &'static [usize]);
+pub type TransposeTrickTopology = (&'static [usize], &'static [TransposeTrickShape]);
+
+pub const _TRANSPOSE_TRICKS: &[TransposeTrickTopology] = &[
+    (&[2, 2, 1], &[(&[2, 2], &[0, 1, 2])]),
+    (&[2, 2, 4], &[(&[4, 4], &[0, 1, 2])]),
+    (&[4, 4, 4], &[(&[16, 4], &[0, 2, 1])]),
+    (
+        &[4, 8, 8],
+        &[(&[64, 4], &[0, 2, 1]), (&[4, 64], &[0, 2, 1])],
+    ),
+    (&[8, 8, 8], &[(&[64, 8], &[0, 2, 1])]),
+    (
+        &[8, 16, 16],
+        &[(&[256, 8], &[0, 2, 1]), (&[8, 256], &[0, 2, 1])],
+    ),
+];
+
 const _TPU_V2: &str = "TPU v2";
 const _TPU_V3: &str = "TPU v3";
 const _TPU_V5P: &str = "TPU v5p";
@@ -805,6 +827,70 @@ fn physical_tuple(values: &[BigInt]) -> String {
     } else {
         format!("({body})")
     }
+}
+
+fn transpose_trick_available_shapes(shapes: &[(&[usize], &[usize])]) -> String {
+    let rendered = shapes
+        .iter()
+        .map(|(shape, _)| {
+            let values = shape.iter().copied().map(BigInt::from).collect::<Vec<_>>();
+            physical_tuple(&values)
+        })
+        .collect::<Vec<_>>();
+    format!("[{}]", rendered.join(", "))
+}
+
+/// Apply the source's contiguous-submesh transpose trick.
+pub fn _transpose_trick<S, D>(
+    physical_mesh: &DeviceGrid<D>,
+    mesh_shape: &S,
+) -> Result<DeviceGrid<D>, SourceError>
+where
+    S: MeshShapeInput + ?Sized,
+{
+    let mesh_shape = mesh_shape.shape_values()?;
+    let topology = physical_mesh.shape();
+    let Some((_, available_shapes)) = _TRANSPOSE_TRICKS
+        .iter()
+        .find(|(known_topology, _)| *known_topology == topology)
+    else {
+        let topology = topology
+            .iter()
+            .copied()
+            .map(BigInt::from)
+            .collect::<Vec<_>>();
+        return Err(value_error(format!(
+            "create_device_mesh cannot create contiguous submeshes for physical mesh topology {}",
+            physical_tuple(&topology)
+        )));
+    };
+
+    let nontrivial_shape = mesh_shape
+        .iter()
+        .filter(|dimension| **dimension != BigInt::from(1_u8))
+        .cloned()
+        .collect::<Vec<_>>();
+    let Some((_, transpose)) = available_shapes.iter().find(|(known_shape, _)| {
+        known_shape.len() == nontrivial_shape.len()
+            && known_shape
+                .iter()
+                .zip(&nontrivial_shape)
+                .all(|(known, requested)| BigInt::from(*known) == *requested)
+    }) else {
+        let topology = topology
+            .iter()
+            .copied()
+            .map(BigInt::from)
+            .collect::<Vec<_>>();
+        return Err(value_error(format!(
+            "create_device_mesh cannot create contiguous submeshes for mesh_shape {} and physical mesh topology {}. Available mesh_shapes: {}",
+            physical_tuple(&mesh_shape),
+            physical_tuple(&topology),
+            transpose_trick_available_shapes(available_shapes)
+        )));
+    };
+
+    physical_mesh.transpose(transpose)
 }
 
 fn physical_device_list(representations: &[String]) -> String {
