@@ -1,0 +1,161 @@
+use num_bigint::BigInt;
+
+use jax::_src::sourcemap::{JsonValue, SourceMap, SourceMapError, SourceMapValue};
+
+fn map_json(version: &str, sources: &str, content: &str, names: &str) -> String {
+    format!(
+        r#"{{"version":{version},"sources":{sources},"sourcesContent":{content},"names":{names},"mappings":""}}"#
+    )
+}
+
+#[test]
+fn to_json_uses_python_key_order_spaces_and_arrays() {
+    let source_map = SourceMap::new(
+        BigInt::from(3_i8),
+        jax::_src::sourcemap::SourceSequence::list(vec!["é".to_owned()]),
+        jax::_src::sourcemap::SourceSequence::list(vec![None]),
+        jax::_src::sourcemap::SourceSequence::tuple(vec!["name".to_owned()]),
+        jax::_src::sourcemap::SourceSequence::list(Vec::new()),
+    );
+
+    assert_eq!(
+        source_map.to_json().unwrap(),
+        r#"{"version": 3, "sources": ["\u00e9"], "sourcesContent": [null], "names": ["name"], "mappings": ""}"#
+    );
+}
+
+#[test]
+fn from_json_preserves_permissive_values_until_operation() {
+    let source_map =
+        SourceMap::from_json(&map_json("true", "[1,null,{},false]", "[null,1.0]", "[2]")).unwrap();
+
+    assert_eq!(
+        source_map.version(),
+        SourceMapValue::Json(JsonValue::Bool(true))
+    );
+    assert!(matches!(
+        source_map.sources(),
+        SourceMapValue::Json(JsonValue::Array(values)) if values.is_list()
+    ));
+    assert!(matches!(
+        source_map.sources_content(),
+        SourceMapValue::Json(JsonValue::Array(values))
+            if values.snapshot().len() == 2
+    ));
+    assert!(matches!(
+        source_map.names(),
+        SourceMapValue::Json(JsonValue::Array(values))
+            if values.snapshot().len() == 1
+    ));
+}
+
+#[test]
+fn dynamic_field_view_exposes_null_and_object_values() {
+    let source_map = SourceMap::from_json(
+        r#"{"version":{"nested":true},"sources":null,"sourcesContent":[],"names":{},"mappings":""}"#,
+    )
+    .unwrap();
+
+    assert!(matches!(
+        source_map.version(),
+        SourceMapValue::Json(JsonValue::Object(_))
+    ));
+    assert_eq!(source_map.sources(), SourceMapValue::Json(JsonValue::Null));
+    assert!(matches!(
+        source_map.names(),
+        SourceMapValue::Json(JsonValue::Object(_))
+    ));
+}
+
+#[test]
+fn duplicate_keys_use_last_value_without_moving_key_order() {
+    let source_map = SourceMap::from_json(
+        r#"{"version":1,"sources":[],"version":2,"sourcesContent":[],"names":[],"mappings":""}"#,
+    )
+    .unwrap();
+
+    assert_eq!(
+        source_map.version(),
+        SourceMapValue::Json(JsonValue::Integer(BigInt::from(2_i8)))
+    );
+    assert_eq!(
+        source_map.to_json().unwrap(),
+        r#"{"version": 2, "sources": [], "sourcesContent": [], "names": [], "mappings": ""}"#
+    );
+}
+
+#[test]
+fn python_nonfinite_and_lone_surrogate_values_round_trip() {
+    for (token, expected) in [
+        ("NaN", "NaN"),
+        ("Infinity", "Infinity"),
+        ("-Infinity", "-Infinity"),
+    ] {
+        let source_map = SourceMap::from_json(&map_json(token, "[]", "[]", "[]")).unwrap();
+        assert_eq!(
+            source_map.to_json().unwrap(),
+            format!(
+                r#"{{"version": {expected}, "sources": [], "sourcesContent": [], "names": [], "mappings": ""}}"#
+            )
+        );
+    }
+
+    let source_map = SourceMap::from_json(&map_json("1", r#"["\ud800"]"#, "[]", "[]")).unwrap();
+    assert_eq!(
+        source_map.to_json().unwrap(),
+        r#"{"version": 1, "sources": ["\ud800"], "sourcesContent": [], "names": [], "mappings": ""}"#
+    );
+}
+
+#[test]
+fn floats_parse_to_binary64_and_use_python_exponent_padding() {
+    let source_map =
+        SourceMap::from_json(&map_json("-0.0", "[1e-6,1e140,1e400]", "[]", "[]")).unwrap();
+
+    assert_eq!(
+        source_map.to_json().unwrap(),
+        r#"{"version": -0.0, "sources": [1e-06, 1e+140, Infinity], "sourcesContent": [], "names": [], "mappings": ""}"#
+    );
+}
+
+#[test]
+fn required_field_order_and_malformed_number_errors_are_source_errors() {
+    for (json, key) in [
+        ("{}", "version"),
+        (r#"{"version":3}"#, "sources"),
+        (r#"{"version":3,"sources":[]}"#, "sourcesContent"),
+        (r#"{"version":3,"sources":[],"sourcesContent":[]}"#, "names"),
+    ] {
+        match SourceMap::from_json(json) {
+            Err(SourceMapError::Source(error)) => {
+                assert_eq!(error.message(), format!("'{key}'"));
+            }
+            other => panic!("unexpected result: {other:?}"),
+        }
+    }
+
+    for json in [
+        r#"{"version":1.,"sources":[],"sourcesContent":[],"names":[],"mappings":""}"#,
+        r#"{"version":1e,"sources":[],"sourcesContent":[],"names":[],"mappings":""}"#,
+        r#"{"version":01,"sources":[],"sourcesContent":[],"names":[],"mappings":""}"#,
+    ] {
+        assert!(matches!(
+            SourceMap::from_json(json),
+            Err(SourceMapError::Source(error))
+                if error.class == jax::_src::core::SourceErrorClass::ValueError
+        ));
+    }
+}
+
+#[test]
+fn integer_digit_limit_is_explicit_and_not_a_fixed_width_parse_limit() {
+    let huge_integer = "1".repeat(4301);
+    let json = map_json(&huge_integer, "[]", "[]", "[]");
+    match SourceMap::from_json(&json) {
+        Err(SourceMapError::Source(error)) => {
+            assert_eq!(error.class, jax::_src::core::SourceErrorClass::ValueError);
+            assert!(error.message().contains("4300 digits"));
+        }
+        other => panic!("unexpected result: {other:?}"),
+    }
+}

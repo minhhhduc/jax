@@ -47,6 +47,293 @@ impl<T> Clone for SourceSequence<T> {
 /// Mappings are nested source sequences of raw segments.
 pub type Mappings = SourceSequence<SourceSequence<Segment>>;
 
+/// A JSON string represented as UTF-16 units so lone surrogate escapes remain
+/// observable without placing invalid Unicode in a Rust String.
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub struct JsonString(Arc<[u16]>);
+
+impl JsonString {
+    fn from_str(value: &str) -> Self {
+        Self(Arc::from(value.encode_utf16().collect::<Vec<_>>()))
+    }
+
+    fn from_units(value: Vec<u16>) -> Self {
+        Self(Arc::from(value))
+    }
+
+    fn units(&self) -> &[u16] {
+        &self.0
+    }
+
+    /// Returns a lossy Rust string view for ordinary source-facing access.
+    pub fn to_string_lossy(&self) -> String {
+        String::from_utf16_lossy(self.units())
+    }
+}
+
+impl fmt::Debug for JsonString {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.to_string_lossy())
+    }
+}
+
+/// A narrow dynamic JSON value used only by SourceMap::from_json.
+#[derive(Clone)]
+pub enum JsonValue {
+    Null,
+    Bool(bool),
+    Integer(BigInt),
+    Float(f64),
+    String(JsonString),
+    Array(SourceSequence<JsonValue>),
+    Object(JsonObject),
+}
+
+type JsonObjectEntries = Vec<(String, Arc<JsonValue>)>;
+
+/// An insertion-ordered JSON object retaining duplicate-key replacement order.
+#[derive(Clone)]
+pub struct JsonObject(Arc<RwLock<JsonObjectEntries>>);
+
+impl JsonObject {
+    fn new(values: Vec<(String, JsonValue)>) -> Self {
+        Self(Arc::new(RwLock::new(
+            values
+                .into_iter()
+                .map(|(key, value)| (key, Arc::new(value)))
+                .collect(),
+        )))
+    }
+
+    /// Returns a cloned value for a key after releasing the object lock.
+    pub fn get_value(&self, key: &str) -> Option<JsonValue> {
+        let handle = {
+            let values = self.0.read().expect("source JSON object lock poisoned");
+            values
+                .iter()
+                .find(|(candidate, _)| candidate == key)
+                .map(|(_, value)| Arc::clone(value))
+        }?;
+        Some(handle.as_ref().clone())
+    }
+
+    /// Returns the current insertion-ordered object entries.
+    pub fn snapshot(&self) -> Vec<(String, JsonValue)> {
+        let handles = {
+            let values = self.0.read().expect("source JSON object lock poisoned");
+            values
+                .iter()
+                .map(|(key, value)| (key.clone(), Arc::clone(value)))
+                .collect::<Vec<_>>()
+        };
+        handles
+            .into_iter()
+            .map(|(key, value)| (key, value.as_ref().clone()))
+            .collect()
+    }
+
+    fn get(&self, key: &str) -> Option<JsonValue> {
+        self.get_value(key)
+    }
+}
+
+impl JsonValue {
+    fn array(values: Vec<JsonValue>) -> Self {
+        Self::Array(SourceSequence::list(values))
+    }
+
+    fn source_repr(&self) -> String {
+        match self {
+            Self::Null => "None".to_owned(),
+            Self::Bool(value) => value.to_string(),
+            Self::Integer(value) => value.to_string(),
+            Self::Float(value) => format_python_float(*value),
+            Self::String(value) => python_repr(&value.to_string_lossy()),
+            Self::Array(values) => format_sequence(values, Self::source_repr),
+            Self::Object(values) => {
+                let rendered = values
+                    .snapshot()
+                    .into_iter()
+                    .map(|(key, value)| format!("{}: {}", python_repr(&key), value.source_repr()))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{{{rendered}}}")
+            }
+        }
+    }
+
+    fn json_text(&self) -> String {
+        match self {
+            Self::Null => "null".to_owned(),
+            Self::Bool(value) => value.to_string(),
+            Self::Integer(value) => value.to_string(),
+            Self::Float(value) => format_python_float(*value),
+            Self::String(value) => encode_json_string(value),
+            Self::Array(values) => {
+                let rendered = values
+                    .snapshot()
+                    .iter()
+                    .map(Self::json_text)
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("[{rendered}]")
+            }
+            Self::Object(values) => {
+                let rendered = values
+                    .snapshot()
+                    .into_iter()
+                    .map(|(key, value)| {
+                        format!(
+                            "{}: {}",
+                            encode_json_string(&JsonString::from_str(&key)),
+                            value.json_text()
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                format!("{{{rendered}}}")
+            }
+        }
+    }
+}
+
+impl PartialEq for JsonValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null) => true,
+            (Self::Bool(left), Self::Bool(right)) => left == right,
+            (Self::Integer(left), Self::Integer(right)) => left == right,
+            (Self::Float(left), Self::Float(right)) => {
+                left == right || (left.is_nan() && right.is_nan())
+            }
+            (Self::String(left), Self::String(right)) => left == right,
+            (Self::Array(left), Self::Array(right)) => left == right,
+            (Self::Object(left), Self::Object(right)) => {
+                if Arc::ptr_eq(&left.0, &right.0) {
+                    return true;
+                }
+                left.snapshot() == right.snapshot()
+            }
+            (Self::Bool(left), Self::Integer(right)) | (Self::Integer(right), Self::Bool(left)) => {
+                BigInt::from(*left as u8) == *right
+            }
+            (Self::Integer(integer), Self::Float(float))
+            | (Self::Float(float), Self::Integer(integer)) => integer
+                .to_string()
+                .parse::<f64>()
+                .is_ok_and(|value| value == *float),
+            (Self::Bool(boolean), Self::Float(float))
+            | (Self::Float(float), Self::Bool(boolean)) => (*boolean as u8) as f64 == *float,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for JsonValue {}
+
+impl fmt::Debug for JsonValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.source_repr())
+    }
+}
+
+/// Uniform source-shaped field view. Typed constructor fields retain their
+/// specialized live handles; JSON-created fields retain dynamic values.
+#[derive(Clone, Debug)]
+pub enum SourceMapValue {
+    Null,
+    Bool(bool),
+    Integer(BigInt),
+    Float(f64),
+    String(JsonString),
+    Strings(SourceSequence<String>),
+    NullableStrings(SourceSequence<Option<String>>),
+    Mappings(Mappings),
+    Json(JsonValue),
+}
+
+impl PartialEq for SourceMapValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Null, Self::Null)
+            | (Self::Bool(_), Self::Bool(_))
+            | (Self::Integer(_), Self::Integer(_))
+            | (Self::Float(_), Self::Float(_))
+            | (Self::String(_), Self::String(_))
+            | (Self::Strings(_), Self::Strings(_))
+            | (Self::NullableStrings(_), Self::NullableStrings(_))
+            | (Self::Mappings(_), Self::Mappings(_))
+            | (Self::Json(_), Self::Json(_)) => match (self, other) {
+                (Self::Null, Self::Null) => true,
+                (Self::Bool(left), Self::Bool(right)) => left == right,
+                (Self::Integer(left), Self::Integer(right)) => left == right,
+                (Self::Float(left), Self::Float(right)) => left == right,
+                (Self::String(left), Self::String(right)) => left == right,
+                (Self::Strings(left), Self::Strings(right)) => left == right,
+                (Self::NullableStrings(left), Self::NullableStrings(right)) => left == right,
+                (Self::Mappings(left), Self::Mappings(right)) => left == right,
+                (Self::Json(left), Self::Json(right)) => left == right,
+                _ => unreachable!(),
+            },
+            (Self::Integer(left), Self::Json(JsonValue::Integer(right)))
+            | (Self::Json(JsonValue::Integer(right)), Self::Integer(left)) => left == right,
+            (Self::Integer(left), Self::Json(JsonValue::Bool(right)))
+            | (Self::Json(JsonValue::Bool(right)), Self::Integer(left)) => {
+                BigInt::from(*right as u8) == *left
+            }
+            (Self::Integer(left), Self::Json(JsonValue::Float(right)))
+            | (Self::Json(JsonValue::Float(right)), Self::Integer(left)) => left
+                .to_string()
+                .parse::<f64>()
+                .is_ok_and(|value| value == *right),
+            (Self::Bool(left), Self::Json(JsonValue::Float(right)))
+            | (Self::Json(JsonValue::Float(right)), Self::Bool(left)) => {
+                (*left as u8) as f64 == *right
+            }
+            (Self::Strings(left), Self::Json(JsonValue::Array(right)))
+            | (Self::Json(JsonValue::Array(right)), Self::Strings(left)) => {
+                if !left.is_list() || !right.is_list() {
+                    return false;
+                }
+                let Some(values) = right
+                    .snapshot()
+                    .into_iter()
+                    .map(|value| match value {
+                        JsonValue::String(value) => Some(value.to_string_lossy()),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                left.snapshot() == values
+            }
+            (Self::NullableStrings(left), Self::Json(JsonValue::Array(right)))
+            | (Self::Json(JsonValue::Array(right)), Self::NullableStrings(left)) => {
+                if !left.is_list() || !right.is_list() {
+                    return false;
+                }
+                let Some(values) = right
+                    .snapshot()
+                    .into_iter()
+                    .map(|value| match value {
+                        JsonValue::Null => Some(None),
+                        JsonValue::String(value) => Some(Some(value.to_string_lossy())),
+                        _ => None,
+                    })
+                    .collect::<Option<Vec<_>>>()
+                else {
+                    return false;
+                };
+                left.snapshot() == values
+            }
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SourceMapValue {}
+
 /// Failure from mutating an immutable source tuple.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum SourceSequenceError {
@@ -172,11 +459,11 @@ where
 #[derive(Clone)]
 #[dataclass(frozen, slots, init = preserve, eq = preserve, hash = preserve, repr = preserve)]
 pub struct SourceMap {
-    version: BigInt,
-    sources: SourceSequence<String>,
-    sources_content: SourceSequence<Option<String>>,
-    names: SourceSequence<String>,
-    mappings: Mappings,
+    version: SourceMapValue,
+    sources: SourceMapValue,
+    sources_content: SourceMapValue,
+    names: SourceMapValue,
+    mappings: SourceMapValue,
 }
 
 impl SourceMap {
@@ -189,36 +476,36 @@ impl SourceMap {
         mappings: Mappings,
     ) -> Self {
         Self {
-            version,
-            sources,
-            sources_content,
-            names,
-            mappings,
+            version: SourceMapValue::Integer(version),
+            sources: SourceMapValue::Strings(sources),
+            sources_content: SourceMapValue::NullableStrings(sources_content),
+            names: SourceMapValue::Strings(names),
+            mappings: SourceMapValue::Mappings(mappings),
         }
     }
 
-    /// Returns the exact arbitrary-precision version value.
-    pub fn version(&self) -> BigInt {
+    /// Returns the source-shaped version field.
+    pub fn version(&self) -> SourceMapValue {
         self.version.clone()
     }
 
-    /// Returns a cloned handle to the sources sequence.
-    pub fn sources(&self) -> SourceSequence<String> {
+    /// Returns the source-shaped sources field.
+    pub fn sources(&self) -> SourceMapValue {
         self.sources.clone()
     }
 
-    /// Returns a cloned handle to the nullable source-content sequence.
-    pub fn sources_content(&self) -> SourceSequence<Option<String>> {
+    /// Returns the source-shaped nullable source-content field.
+    pub fn sources_content(&self) -> SourceMapValue {
         self.sources_content.clone()
     }
 
-    /// Returns a cloned handle to the names sequence.
-    pub fn names(&self) -> SourceSequence<String> {
+    /// Returns the source-shaped names field.
+    pub fn names(&self) -> SourceMapValue {
         self.names.clone()
     }
 
-    /// Returns a cloned handle to the nested mappings sequence.
-    pub fn mappings(&self) -> Mappings {
+    /// Returns the source-shaped nested mappings field.
+    pub fn mappings(&self) -> SourceMapValue {
         self.mappings.clone()
     }
 
@@ -226,22 +513,22 @@ impl SourceMap {
     pub fn source_repr(&self) -> String {
         format!(
             "SourceMap(version={}, sources={}, sources_content={}, names={}, mappings={})",
-            self.version,
-            format_sequence(&self.sources, |value| python_repr(value)),
-            format_sequence(&self.sources_content, format_optional_string),
-            format_sequence(&self.names, |value| python_repr(value)),
-            format_sequence(&self.mappings, |line| format_sequence(line, format_segment)),
+            source_map_value_repr(&self.version),
+            source_map_value_repr(&self.sources),
+            source_map_value_repr(&self.sources_content),
+            source_map_value_repr(&self.names),
+            source_map_value_repr(&self.mappings),
         )
     }
 
     /// Computes a source-specific hash, rejecting every list-backed value.
     pub fn source_hash(&self) -> Result<u64, SourceError> {
         let mut hasher = DefaultHasher::new();
-        self.version.hash(&mut hasher);
-        hash_string_sequence(&self.sources, &mut hasher)?;
-        hash_optional_string_sequence(&self.sources_content, &mut hasher)?;
-        hash_string_sequence(&self.names, &mut hasher)?;
-        hash_mappings(&self.mappings, &mut hasher)?;
+        hash_source_map_value(&self.version, &mut hasher)?;
+        hash_source_map_value(&self.sources, &mut hasher)?;
+        hash_source_map_value(&self.sources_content, &mut hasher)?;
+        hash_source_map_value(&self.names, &mut hasher)?;
+        hash_source_map_value(&self.mappings, &mut hasher)?;
         Ok(hasher.finish())
     }
 }
@@ -261,6 +548,22 @@ impl Eq for SourceMap {}
 impl fmt::Debug for SourceMap {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter.write_str(&self.source_repr())
+    }
+}
+
+fn source_map_value_repr(value: &SourceMapValue) -> String {
+    match value {
+        SourceMapValue::Null => "None".to_owned(),
+        SourceMapValue::Bool(value) => value.to_string(),
+        SourceMapValue::Integer(value) => value.to_string(),
+        SourceMapValue::Float(value) => format_python_float(*value),
+        SourceMapValue::String(value) => python_repr(&value.to_string_lossy()),
+        SourceMapValue::Strings(value) => format_sequence(value, |item| python_repr(item)),
+        SourceMapValue::NullableStrings(value) => format_sequence(value, format_optional_string),
+        SourceMapValue::Mappings(value) => {
+            format_sequence(value, |line| format_sequence(line, format_segment))
+        }
+        SourceMapValue::Json(value) => value.source_repr(),
     }
 }
 
@@ -307,6 +610,49 @@ fn format_segment(segment: &Segment) -> String {
 
 fn unhashable_list() -> SourceError {
     SourceError::new(SourceErrorClass::TypeError, "unhashable type: list")
+}
+
+fn hash_source_map_value(
+    value: &SourceMapValue,
+    hasher: &mut DefaultHasher,
+) -> Result<(), SourceError> {
+    match value {
+        SourceMapValue::Null => 0_u8.hash(hasher),
+        SourceMapValue::Bool(value) => value.hash(hasher),
+        SourceMapValue::Integer(value) => value.hash(hasher),
+        SourceMapValue::Float(value) => value.to_bits().hash(hasher),
+        SourceMapValue::String(value) => value.hash(hasher),
+        SourceMapValue::Strings(value) => hash_string_sequence(value, hasher)?,
+        SourceMapValue::NullableStrings(value) => hash_optional_string_sequence(value, hasher)?,
+        SourceMapValue::Mappings(value) => hash_mappings(value, hasher)?,
+        SourceMapValue::Json(value) => hash_json_value(value, hasher)?,
+    }
+    Ok(())
+}
+
+fn hash_json_value(value: &JsonValue, hasher: &mut DefaultHasher) -> Result<(), SourceError> {
+    match value {
+        JsonValue::Null => 0_u8.hash(hasher),
+        JsonValue::Bool(value) => value.hash(hasher),
+        JsonValue::Integer(value) => value.hash(hasher),
+        JsonValue::Float(value) => value.to_bits().hash(hasher),
+        JsonValue::String(value) => value.hash(hasher),
+        JsonValue::Array(values) => {
+            if values.is_list() {
+                return Err(unhashable_list());
+            }
+            for item in values.snapshot() {
+                hash_json_value(&item, hasher)?;
+            }
+        }
+        JsonValue::Object(_) => {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "unhashable type: dict",
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn hash_string_sequence(
@@ -458,101 +804,501 @@ impl From<serde_json::Error> for SourceMapError {
 impl SourceMap {
     /// Deserialize a source map from JSON.
     pub fn from_json(json_data: &str) -> Result<Self, SourceMapError> {
-        let data: serde_json::Value = serde_json::from_str(json_data)?;
-        let object = data
-            .as_object()
-            .ok_or(SourceMapError::InvalidJsonField("object"))?;
-        let version_value = object
-            .get("version")
-            .ok_or(SourceMapError::InvalidJsonField("version"))?;
-        let version_text = version_value
-            .as_number()
-            .map(ToString::to_string)
-            .ok_or(SourceMapError::InvalidVersion)?;
-        let version = BigInt::parse_bytes(version_text.as_bytes(), 10)
-            .ok_or(SourceMapError::InvalidVersion)?;
-        let sources = string_array(object, "sources")?;
-        let sources_content = nullable_string_array(object, "sourcesContent")?;
-        let names = string_array(object, "names")?;
-        let mappings_text = object
-            .get("mappings")
-            .and_then(serde_json::Value::as_str)
-            .ok_or(SourceMapError::InvalidJsonField("mappings"))?;
+        let data = JsonParser::new(json_data).parse()?;
+        let object = match data {
+            JsonValue::Object(object) => object,
+            JsonValue::Array(_) => {
+                return Err(source_map_type_error(
+                    "list indices must be integers or slices, not str",
+                ));
+            }
+            JsonValue::Null => {
+                return Err(source_map_type_error(
+                    "'NoneType' object is not subscriptable",
+                ));
+            }
+            JsonValue::Bool(_) => {
+                return Err(source_map_type_error("'bool' object is not subscriptable"));
+            }
+            JsonValue::Integer(_) => {
+                return Err(source_map_type_error("'int' object is not subscriptable"));
+            }
+            JsonValue::Float(_) => {
+                return Err(source_map_type_error("'float' object is not subscriptable"));
+            }
+            JsonValue::String(_) => {
+                return Err(source_map_type_error(
+                    "string indices must be integers, not 'str'",
+                ));
+            }
+        };
 
-        Ok(Self::new(
-            version,
-            sources,
-            sources_content,
-            names,
-            deserialize_mappings(mappings_text)?,
-        ))
+        let version = required_json_field(&object, "version")?;
+        let sources = required_json_field(&object, "sources")?;
+        let sources_content = required_json_field(&object, "sourcesContent")?;
+        let names = required_json_field(&object, "names")?;
+        let mappings = required_json_field(&object, "mappings")?;
+        let mappings_text = match mappings {
+            JsonValue::String(value) => ascii_mapping_string(&value)?,
+            _ => {
+                return Err(SourceMapError::Source(SourceError::new(
+                    SourceErrorClass::AttributeError,
+                    "object has no attribute 'split'",
+                )));
+            }
+        };
+
+        Ok(Self {
+            version: SourceMapValue::Json(version),
+            sources: SourceMapValue::Json(sources),
+            sources_content: SourceMapValue::Json(sources_content),
+            names: SourceMapValue::Json(names),
+            mappings: SourceMapValue::Mappings(deserialize_mappings(&mappings_text)?),
+        })
     }
 
     /// Serialize a source map to JSON.
     pub fn to_json(&self) -> Result<String, SourceMapError> {
-        let version: serde_json::Value = serde_json::from_str(&self.version.to_string())?;
-        let mut data = serde_json::Map::new();
-        data.insert("version".to_owned(), version);
-        data.insert(
-            "sources".to_owned(),
-            serde_json::to_value(self.sources.snapshot())?,
-        );
-        data.insert(
-            "sourcesContent".to_owned(),
-            serde_json::to_value(self.sources_content.snapshot())?,
-        );
-        data.insert(
-            "names".to_owned(),
-            serde_json::to_value(self.names.snapshot())?,
-        );
-        data.insert(
-            "mappings".to_owned(),
-            serde_json::Value::String(serialize_mappings(&self.mappings)),
-        );
-        Ok(serde_json::to_string(&serde_json::Value::Object(data))?)
+        let fields = [
+            ("version", source_map_value_json(&self.version)?),
+            ("sources", source_map_value_json(&self.sources)?),
+            (
+                "sourcesContent",
+                source_map_value_json(&self.sources_content)?,
+            ),
+            ("names", source_map_value_json(&self.names)?),
+            ("mappings", source_map_value_json(&self.mappings)?),
+        ];
+        Ok(format!(
+            "{{{}}}",
+            fields
+                .into_iter()
+                .map(|(key, value)| {
+                    format!(
+                        "{}: {}",
+                        encode_json_string(&JsonString::from_str(key)),
+                        value
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ")
+        ))
     }
 }
 
-fn string_array(
-    object: &serde_json::Map<String, serde_json::Value>,
-    name: &'static str,
-) -> Result<SourceSequence<String>, SourceMapError> {
-    object
-        .get(name)
-        .and_then(serde_json::Value::as_array)
-        .ok_or(SourceMapError::InvalidJsonField(name))?
-        .iter()
-        .map(|value| {
-            value
-                .as_str()
-                .map(str::to_owned)
-                .ok_or(SourceMapError::InvalidJsonField(name))
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(SourceSequence::list)
+fn required_json_field(
+    object: &JsonObject,
+    field: &'static str,
+) -> Result<JsonValue, SourceMapError> {
+    object.get(field).ok_or_else(|| {
+        SourceMapError::Source(SourceError::new(
+            SourceErrorClass::KeyError,
+            format!("'{field}'"),
+        ))
+    })
 }
 
-fn nullable_string_array(
-    object: &serde_json::Map<String, serde_json::Value>,
-    name: &'static str,
-) -> Result<SourceSequence<Option<String>>, SourceMapError> {
-    object
-        .get(name)
-        .and_then(serde_json::Value::as_array)
-        .ok_or(SourceMapError::InvalidJsonField(name))?
+fn source_map_type_error(message: &'static str) -> SourceMapError {
+    SourceMapError::Source(SourceError::new(SourceErrorClass::TypeError, message))
+}
+
+fn ascii_mapping_string(value: &JsonString) -> Result<String, SourceMapError> {
+    if value.units().iter().any(|unit| *unit > 0x7f) {
+        return Err(SourceMapError::NonAsciiMappings);
+    }
+    Ok(value
+        .units()
         .iter()
-        .map(|value| {
-            if value.is_null() {
-                Ok(None)
-            } else {
-                value
-                    .as_str()
-                    .map(|text| Some(text.to_owned()))
-                    .ok_or(SourceMapError::InvalidJsonField(name))
+        .map(|unit| char::from_u32(u32::from(*unit)).expect("ASCII unit"))
+        .collect())
+}
+
+fn source_map_value_json(value: &SourceMapValue) -> Result<String, SourceMapError> {
+    Ok(match value {
+        SourceMapValue::Null => "null".to_owned(),
+        SourceMapValue::Bool(value) => value.to_string(),
+        SourceMapValue::Integer(value) => value.to_string(),
+        SourceMapValue::Float(value) => format_python_float(*value),
+        SourceMapValue::String(value) => encode_json_string(value),
+        SourceMapValue::Strings(value) => {
+            let values = value
+                .snapshot()
+                .iter()
+                .map(|item| encode_json_string(&JsonString::from_str(item)))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("[{values}]")
+        }
+        SourceMapValue::NullableStrings(value) => {
+            let values = value
+                .snapshot()
+                .iter()
+                .map(|item| {
+                    item.as_ref().map_or_else(
+                        || "null".to_owned(),
+                        |item| encode_json_string(&JsonString::from_str(item)),
+                    )
+                })
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("[{values}]")
+        }
+        SourceMapValue::Mappings(value) => {
+            encode_json_string(&JsonString::from_str(&serialize_mappings(value)))
+        }
+        SourceMapValue::Json(value) => value.json_text(),
+    })
+}
+
+fn encode_json_string(value: &JsonString) -> String {
+    let mut output = String::from("\"");
+    for unit in value.units() {
+        match *unit {
+            0x22 => output.push_str("\\\""),
+            0x5c => output.push_str("\\\\"),
+            0x08 => output.push_str("\\b"),
+            0x0c => output.push_str("\\f"),
+            0x0a => output.push_str("\\n"),
+            0x0d => output.push_str("\\r"),
+            0x09 => output.push_str("\\t"),
+            0..=0x1f => output.push_str(&format!("\\u{unit:04x}")),
+            0x20..=0x7e => output.push(char::from_u32(u32::from(*unit)).unwrap()),
+            _ => output.push_str(&format!("\\u{unit:04x}")),
+        }
+    }
+    output.push('"');
+    output
+}
+
+fn format_python_float(value: f64) -> String {
+    if value.is_nan() {
+        return "NaN".to_owned();
+    }
+    if value == f64::INFINITY {
+        return "Infinity".to_owned();
+    }
+    if value == f64::NEG_INFINITY {
+        return "-Infinity".to_owned();
+    }
+    let rendered = format!("{value:?}");
+    let Some((mantissa, exponent)) = rendered.split_once('e') else {
+        return rendered;
+    };
+    let exponent = exponent.parse::<i32>().expect("Rust float exponent");
+    let sign = if exponent < 0 { '-' } else { '+' };
+    format!("{mantissa}e{sign}{:02}", exponent.unsigned_abs())
+}
+
+struct JsonParser<'a> {
+    input: &'a str,
+    position: usize,
+    depth: usize,
+}
+
+impl<'a> JsonParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self {
+            input,
+            position: 0,
+            depth: 0,
+        }
+    }
+
+    fn parse(mut self) -> Result<JsonValue, SourceMapError> {
+        self.skip_whitespace();
+        let value = self.value()?;
+        self.skip_whitespace();
+        if self.position != self.input.len() {
+            return Err(self.syntax("Extra data"));
+        }
+        Ok(value)
+    }
+
+    fn value(&mut self) -> Result<JsonValue, SourceMapError> {
+        self.skip_whitespace();
+        match self.peek_byte() {
+            Some(b'n') => self.literal(b"null", JsonValue::Null),
+            Some(b't') => self.literal(b"true", JsonValue::Bool(true)),
+            Some(b'f') => self.literal(b"false", JsonValue::Bool(false)),
+            Some(b'"') => self.string().map(JsonValue::String),
+            Some(b'[') => self.array(),
+            Some(b'{') => self.object(),
+            Some(b'-')
+                if self.input.as_bytes().get(self.position..self.position + 9)
+                    == Some(b"-Infinity") =>
+            {
+                self.literal(b"-Infinity", JsonValue::Float(f64::NEG_INFINITY))
             }
-        })
-        .collect::<Result<Vec<_>, _>>()
-        .map(SourceSequence::list)
+            Some(b'-') | Some(b'0'..=b'9') => self.number(),
+            Some(b'N') => self.literal(b"NaN", JsonValue::Float(f64::NAN)),
+            Some(b'I') => self.literal(b"Infinity", JsonValue::Float(f64::INFINITY)),
+            _ => Err(self.syntax("Expecting value")),
+        }
+    }
+
+    fn literal(&mut self, expected: &[u8], value: JsonValue) -> Result<JsonValue, SourceMapError> {
+        if self
+            .input
+            .as_bytes()
+            .get(self.position..self.position + expected.len())
+            == Some(expected)
+        {
+            self.position += expected.len();
+            Ok(value)
+        } else {
+            Err(self.syntax("Expecting value"))
+        }
+    }
+
+    fn array(&mut self) -> Result<JsonValue, SourceMapError> {
+        self.enter()?;
+        self.position += 1;
+        self.skip_whitespace();
+        let mut values = Vec::new();
+        if self.take_byte(b']') {
+            self.leave();
+            return Ok(JsonValue::array(values));
+        }
+        loop {
+            values.push(self.value()?);
+            self.skip_whitespace();
+            if self.take_byte(b']') {
+                self.leave();
+                return Ok(JsonValue::array(values));
+            }
+            if !self.take_byte(b',') {
+                return Err(self.syntax("Expecting ',' delimiter"));
+            }
+            self.skip_whitespace();
+        }
+    }
+
+    fn object(&mut self) -> Result<JsonValue, SourceMapError> {
+        self.enter()?;
+        self.position += 1;
+        self.skip_whitespace();
+        let mut values: Vec<(String, JsonValue)> = Vec::new();
+        if self.take_byte(b'}') {
+            self.leave();
+            return Ok(JsonValue::Object(JsonObject::new(values)));
+        }
+        loop {
+            if self.peek_byte() != Some(b'"') {
+                return Err(self.syntax("Expecting property name enclosed in double quotes"));
+            }
+            let key = self.string()?.to_string_lossy();
+            self.skip_whitespace();
+            if !self.take_byte(b':') {
+                return Err(self.syntax("Expecting ':' delimiter"));
+            }
+            let value = self.value()?;
+            if let Some((_, old)) = values.iter_mut().find(|(candidate, _)| candidate == &key) {
+                *old = value;
+            } else {
+                values.push((key, value));
+            }
+            self.skip_whitespace();
+            if self.take_byte(b'}') {
+                self.leave();
+                return Ok(JsonValue::Object(JsonObject::new(values)));
+            }
+            if !self.take_byte(b',') {
+                return Err(self.syntax("Expecting ',' delimiter"));
+            }
+            self.skip_whitespace();
+        }
+    }
+
+    fn string(&mut self) -> Result<JsonString, SourceMapError> {
+        if !self.take_byte(b'"') {
+            return Err(self.syntax("Expecting property name enclosed in double quotes"));
+        }
+        let mut units = Vec::new();
+        loop {
+            let Some(byte) = self.peek_byte() else {
+                return Err(self.syntax("Unterminated string starting at"));
+            };
+            match byte {
+                b'"' => {
+                    self.position += 1;
+                    return Ok(JsonString::from_units(units));
+                }
+                b'\\' => {
+                    self.position += 1;
+                    let escaped = self
+                        .peek_byte()
+                        .ok_or_else(|| self.syntax("Unterminated string starting at"))?;
+                    self.position += 1;
+                    match escaped {
+                        b'"' | b'\\' | b'/' => units.push(u16::from(escaped)),
+                        b'b' => units.push(0x08),
+                        b'f' => units.push(0x0c),
+                        b'n' => units.push(0x0a),
+                        b'r' => units.push(0x0d),
+                        b't' => units.push(0x09),
+                        b'u' => {
+                            let high = self.hex_escape()?;
+                            if (0xd800..=0xdbff).contains(&high)
+                                && self.input.as_bytes().get(self.position..self.position + 2)
+                                    == Some(b"\\u")
+                            {
+                                self.position += 2;
+                                let low = self.hex_escape()?;
+                                units.push(high);
+                                units.push(low);
+                            } else {
+                                units.push(high);
+                            }
+                        }
+                        _ => return Err(self.syntax("Invalid \\escape")),
+                    }
+                }
+                0..=0x1f => return Err(self.syntax("Invalid control character at")),
+                _ => {
+                    let character = self.input[self.position..]
+                        .chars()
+                        .next()
+                        .ok_or_else(|| self.syntax("Unterminated string starting at"))?;
+                    units.extend(character.encode_utf16(&mut [0; 2]).iter().copied());
+                    self.position += character.len_utf8();
+                }
+            }
+        }
+    }
+
+    fn hex_escape(&mut self) -> Result<u16, SourceMapError> {
+        let end = self.position.saturating_add(4);
+        let bytes = self
+            .input
+            .as_bytes()
+            .get(self.position..end)
+            .ok_or_else(|| self.syntax("Invalid \\uXXXX escape"))?;
+        let text = std::str::from_utf8(bytes).map_err(|_| self.syntax("Invalid \\uXXXX escape"))?;
+        let value =
+            u16::from_str_radix(text, 16).map_err(|_| self.syntax("Invalid \\uXXXX escape"))?;
+        self.position = end;
+        Ok(value)
+    }
+
+    fn number(&mut self) -> Result<JsonValue, SourceMapError> {
+        let start = self.position;
+        self.take_byte(b'-');
+        match self.peek_byte() {
+            Some(b'0') => {
+                self.position += 1;
+                if matches!(self.peek_byte(), Some(b'0'..=b'9')) {
+                    return Err(self.syntax("Expecting ',' delimiter"));
+                }
+            }
+            Some(b'1'..=b'9') => {
+                while matches!(self.peek_byte(), Some(b'0'..=b'9')) {
+                    self.position += 1;
+                }
+            }
+            _ => return Err(self.syntax("Expecting value")),
+        }
+        let mut floating = false;
+        if self.take_byte(b'.') {
+            floating = true;
+            if !matches!(self.peek_byte(), Some(b'0'..=b'9')) {
+                return Err(self.syntax("Expecting value"));
+            }
+            while matches!(self.peek_byte(), Some(b'0'..=b'9')) {
+                self.position += 1;
+            }
+        }
+        if matches!(self.peek_byte(), Some(b'e' | b'E')) {
+            floating = true;
+            self.position += 1;
+            self.take_byte(b'+');
+            self.take_byte(b'-');
+            if !matches!(self.peek_byte(), Some(b'0'..=b'9')) {
+                return Err(self.syntax("Expecting value"));
+            }
+            while matches!(self.peek_byte(), Some(b'0'..=b'9')) {
+                self.position += 1;
+            }
+        }
+        let token = &self.input[start..self.position];
+        if floating {
+            let value = token.parse::<f64>().unwrap_or_else(|_| {
+                if token.starts_with('-') {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                }
+            });
+            Ok(JsonValue::Float(value))
+        } else {
+            let digits = token.strip_prefix('-').unwrap_or(token).chars().count();
+            if digits > 4300 {
+                return Err(SourceMapError::Source(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    format!(
+                        "Exceeds the limit (4300 digits) for integer string conversion: \
+                         value has {digits} digits; use sys.set_int_max_str_digits() to \
+                         increase the limit",
+                    ),
+                )));
+            }
+            BigInt::parse_bytes(token.as_bytes(), 10)
+                .map(JsonValue::Integer)
+                .ok_or_else(|| self.syntax("Invalid number"))
+        }
+    }
+
+    fn enter(&mut self) -> Result<(), SourceMapError> {
+        self.depth += 1;
+        if self.depth > 1000 {
+            return Err(SourceMapError::Source(SourceError::new(
+                SourceErrorClass::RuntimeError,
+                "maximum recursion depth exceeded",
+            )));
+        }
+        Ok(())
+    }
+
+    fn leave(&mut self) {
+        self.depth -= 1;
+    }
+
+    fn syntax(&self, message: &str) -> SourceMapError {
+        let line = self.input[..self.position]
+            .bytes()
+            .filter(|byte| *byte == b'\n')
+            .count()
+            + 1;
+        let line_start = self.input[..self.position]
+            .rfind('\n')
+            .map_or(0, |index| index + 1);
+        let column = self.position - line_start + 1;
+        SourceMapError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "{message}: line {line} column {column} (char {})",
+                self.position
+            ),
+        ))
+    }
+
+    fn skip_whitespace(&mut self) {
+        while matches!(self.peek_byte(), Some(b' ' | b'\t' | b'\r' | b'\n')) {
+            self.position += 1;
+        }
+    }
+
+    fn peek_byte(&self) -> Option<u8> {
+        self.input.as_bytes().get(self.position).copied()
+    }
+
+    fn take_byte(&mut self, expected: u8) -> bool {
+        if self.peek_byte() == Some(expected) {
+            self.position += 1;
+            true
+        } else {
+            false
+        }
+    }
 }
 
 const VLQ_MORE_MASK: u8 = 0x20;

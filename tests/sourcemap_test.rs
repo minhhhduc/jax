@@ -4,7 +4,8 @@ use std::sync::{Arc, RwLock};
 
 use jax::_src::core::SourceErrorClass;
 use jax::_src::sourcemap::{
-    self, Mappings, MappingsGenerator, Segment, SourceMap, SourceMapError, SourceSequence,
+    self, Mappings, MappingsGenerator, Segment, SourceMap, SourceMapError, SourceMapValue,
+    SourceSequence,
 };
 
 fn integer(value: &str) -> BigInt {
@@ -136,9 +137,17 @@ fn source_map_json_preserves_arbitrary_precision_version_and_nulls() {
     );
 
     let source_map = SourceMap::from_json(&json).unwrap();
-    assert_eq!(source_map.version(), integer(version));
-    assert_eq!(source_map.sources_content().snapshot(), vec![None]);
-    assert!(source_map.sources_content().is_list());
+    assert_eq!(
+        source_map.version(),
+        SourceMapValue::Json(sourcemap::JsonValue::Integer(integer(version)))
+    );
+    match source_map.sources_content() {
+        SourceMapValue::Json(sourcemap::JsonValue::Array(values)) => {
+            assert_eq!(values.snapshot(), vec![sourcemap::JsonValue::Null]);
+            assert!(values.is_list());
+        }
+        other => panic!("unexpected sourcesContent value: {other:?}"),
+    }
     assert!(source_map.to_json().unwrap().contains(version));
 }
 
@@ -330,7 +339,13 @@ fn source_map_getters_keep_live_content_and_python_repr() {
     );
 
     sources.push("bar.js".to_owned()).unwrap();
-    assert_eq!(source_map.sources().snapshot(), vec!["foo.js", "bar.js"]);
+    assert_eq!(
+        source_map.sources(),
+        SourceMapValue::Strings(SourceSequence::list(vec![
+            "foo.js".to_owned(),
+            "bar.js".to_owned(),
+        ]))
+    );
     assert_eq!(
         format!("{source_map:?}"),
         "SourceMap(version=3, sources=['foo.js', 'bar.js'], sources_content=[None], names=[], mappings=[[(0,)]])"
