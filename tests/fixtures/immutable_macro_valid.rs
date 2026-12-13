@@ -9,6 +9,6 @@ struct ExternalImmutable {
 
 fn main() {
     let value = Arc::new(ExternalImmutable { value: 4 });
-    let copied = ExternalImmutable::__deepcopy__(&value);
+    let copied = ExternalImmutable::__deepcopy__(&value, &());
     assert!(Arc::ptr_eq(&value, &copied));
 }

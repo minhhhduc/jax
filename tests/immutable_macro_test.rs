@@ -18,7 +18,8 @@ fn immutable_attribute_preserves_type_identity_and_derived_contracts() {
         name: "café".to_owned(),
         value: 7,
     });
-    let copied = ImmutableValue::__deepcopy__(&first);
+    let memo = ();
+    let copied = ImmutableValue::__deepcopy__(&first, &memo);
     assert!(Arc::ptr_eq(&first, &copied));
     assert!(ImmutableValue::__getstate__(&first).is_none());
     assert_eq!(immutable_deepcopy(&first).value, 7);
@@ -31,12 +32,12 @@ fn immutable_attribute_preserves_type_identity_and_derived_contracts() {
 
 #[test]
 fn immutable_state_is_ignored_and_mutation_errors_use_python_repr() {
-    let mut value = ImmutableValue {
+    let value = ImmutableValue {
         name: "x".to_owned(),
         value: 1,
     };
     let state: CoreIrValue = Arc::new("ignored".to_owned());
-    ImmutableValue::__setstate__(&mut value, Some(state));
+    ImmutableValue::__setstate__(&value, Some(state));
     assert_eq!(value.value, 1);
 
     let assignment = value.__setattr__("naïve", 9_u64).unwrap_err();

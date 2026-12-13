@@ -135,7 +135,7 @@ pub fn immutable_getstate<T>(_value: &T) -> Option<CoreIrValue> {
 }
 
 /// Ignore the supplied source pickle state.
-pub fn immutable_setstate<T>(_value: &mut T, state: Option<CoreIrValue>) {
+pub fn immutable_setstate<T>(_value: &T, state: Option<CoreIrValue>) {
     drop(state);
 }
 

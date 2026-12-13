@@ -566,8 +566,9 @@ pub fn immutable(attr: TokenStream, item: TokenStream) -> TokenStream {
 
         impl #impl_generics #ident #type_generics #where_clause {
             #[doc(hidden)]
-            pub fn __deepcopy__(
+            pub fn __deepcopy__<M>(
                 value: &::std::sync::Arc<Self>,
+                _memo: &M,
             ) -> ::std::sync::Arc<Self> {
                 #root::_src::util::immutable_deepcopy(value)
             }
@@ -578,13 +579,13 @@ pub fn immutable(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
 
             #[doc(hidden)]
-            pub fn __setstate__(&mut self, state: Option<#root::_src::core::CoreIrValue>) {
+            pub fn __setstate__(&self, state: Option<#root::_src::core::CoreIrValue>) {
                 #root::_src::util::immutable_setstate(self, state)
             }
 
             #[doc(hidden)]
             pub fn __setattr__<V>(
-                &mut self,
+                &self,
                 name: &str,
                 _value: V,
             ) -> Result<(), #root::_src::core::SourceError> {
@@ -593,7 +594,7 @@ pub fn immutable(attr: TokenStream, item: TokenStream) -> TokenStream {
 
             #[doc(hidden)]
             pub fn __delattr__(
-                &mut self,
+                &self,
                 name: &str,
             ) -> Result<(), #root::_src::core::SourceError> {
                 #root::_src::util::immutable_delattr(name)
