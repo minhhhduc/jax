@@ -68,7 +68,7 @@ fn hashable_delegates_hash_and_equality_without_caching() {
     assert_eq!(value.hash_calls.load(Ordering::SeqCst), 2);
     assert!(hashable.source_eq(&other_hashable).unwrap());
     assert_eq!(value.equality_calls.load(Ordering::SeqCst), 1);
-    assert!(hashable.source_identity(&Hashable::new(Arc::clone(&value))));
+    assert!(hashable.source_identity(&hashable.clone()));
 }
 
 #[test]
@@ -91,19 +91,26 @@ fn unhashable_preserves_equality_and_cross_wrapper_value_relation() {
 fn wrappers_keep_mutable_identity_handles() {
     let first = Arc::new(Probe::new(1, 10));
     let second = Arc::new(Probe::new(2, 20));
-    let mut hashable = Hashable::new(Arc::clone(&first));
+    let hashable = Hashable::new(Arc::clone(&first));
     hashable.set_val(Arc::clone(&second));
-    assert!(Arc::ptr_eq(hashable.val(), &second));
+    let hashable_alias = hashable.clone();
+    hashable_alias.set_val(Arc::clone(&second));
+    assert!(Arc::ptr_eq(&hashable.val(), &second));
 
-    let mut unhashable = Unhashable::new(Arc::clone(&first));
+    let unhashable = Unhashable::new(Arc::clone(&first));
     unhashable.set_val(Arc::clone(&second));
-    assert!(Arc::ptr_eq(unhashable.val(), &second));
+    let unhashable_alias = unhashable.clone();
+    unhashable_alias.set_val(Arc::clone(&second));
+    assert!(Arc::ptr_eq(&unhashable.val(), &second));
 
-    let mut wrapper = HashableWrapper::new(Arc::clone(&first));
+    let wrapper = HashableWrapper::new(Arc::clone(&first));
     assert_eq!(wrapper.cached_hash(), Some(10));
-    wrapper.set_x(Arc::clone(&second));
-    assert!(Arc::ptr_eq(wrapper.x(), &second));
+    let wrapper_alias = wrapper.clone();
+    wrapper_alias.set_x(Arc::clone(&second));
+    assert!(Arc::ptr_eq(&wrapper.x(), &second));
     assert_eq!(wrapper.cached_hash(), Some(10));
+    wrapper_alias.set_cached_hash(Some(44));
+    assert_eq!(wrapper.cached_hash(), Some(44));
 }
 
 #[test]
@@ -132,6 +139,32 @@ fn hashable_wrapper_left_cached_state_controls_asymmetric_equality() {
     assert_eq!(cached_value.equality_calls.load(Ordering::SeqCst), 1);
     assert!(!uncached.source_eq(&cached).unwrap());
     assert_eq!(uncached_value.equality_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn distinct_wrappers_with_same_payload_are_not_wrapper_identity() {
+    let value = Arc::new(Probe::new(12, 41));
+    let left = HashableWrapper::new(Arc::clone(&value));
+    let right = HashableWrapper::new(Arc::clone(&value));
+
+    assert!(!left.source_identity(&right));
+    assert!(left.source_eq(&right).unwrap());
+    assert_eq!(value.equality_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn wrapping_unhashable_reports_source_type_error_and_uses_raw_identity_hash() {
+    let value = Arc::new(Unhashable::from_value(Probe::new(13, 47)));
+    let wrapper = HashableWrapper::new(Arc::clone(&value));
+
+    assert_eq!(wrapper.cached_hash(), None);
+    assert_eq!(
+        wrapper.source_hash().unwrap(),
+        Arc::as_ptr(&value) as usize as u64
+    );
+    let error = value.source_hash().unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::TypeError);
+    assert_eq!(error.message, "unhashable type: 'Unhashable'");
 }
 
 #[test]
