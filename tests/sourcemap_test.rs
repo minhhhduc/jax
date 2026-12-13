@@ -1,6 +1,7 @@
 use num_bigint::BigInt;
 use std::sync::{Arc, RwLock};
 
+use jax::_src::core::SourceErrorClass;
 use jax::_src::sourcemap::{
     self, Mappings, MappingsGenerator, Segment, SourceMap, SourceMapError, SourceSequence,
 };
@@ -21,6 +22,16 @@ fn outer_mapping_handle(mappings: &Mappings) -> Arc<RwLock<Vec<Arc<SourceSequenc
     match mappings {
         SourceSequence::List(handle) => Arc::clone(handle),
         SourceSequence::Tuple(_) => panic!("generator mappings must be list-backed"),
+    }
+}
+
+fn assert_source_error(result: Result<(), SourceMapError>, class: SourceErrorClass, message: &str) {
+    match result {
+        Err(SourceMapError::Source(error)) => {
+            assert_eq!(error.class, class);
+            assert_eq!(error.message(), message);
+        }
+        other => panic!("expected source error, got {other:?}"),
     }
 }
 
@@ -133,27 +144,54 @@ fn invalid_vlq_mappings_and_generator_usage_are_reported() {
     ));
 
     let mut generator = MappingsGenerator::new();
-    assert!(matches!(
-        generator.new_segment(&segment(&[0])),
-        Err(SourceMapError::MissingGroup)
-    ));
-    generator.new_group();
-    assert!(matches!(
+    assert_source_error(
         generator.new_segment(&[]),
-        Err(SourceMapError::InvalidSegmentLength(0))
-    ));
-    assert!(matches!(
-        generator.new_segment(&segment(&[0, 0])),
-        Err(SourceMapError::InvalidSegmentLength(2))
-    ));
-    assert!(matches!(
-        generator.new_segment(&segment(&[0, 0, 0])),
-        Err(SourceMapError::InvalidSegmentLength(3))
-    ));
-    assert!(matches!(
-        generator.new_segment(&segment(&[0, 0, 0, 0, 0, 0])),
-        Err(SourceMapError::InvalidSegmentLength(6))
-    ));
+        SourceErrorClass::AssertionError,
+        "",
+    );
+    for length in 1..=6 {
+        assert_source_error(
+            generator.new_segment(&vec![BigInt::from(0_i8); length]),
+            SourceErrorClass::RuntimeError,
+            "No current group. Forgot to call new_group()?",
+        );
+    }
+}
+
+#[test]
+fn mappings_generator_new_segment_preserves_source_order_and_partial_state() {
+    let mut len_two = MappingsGenerator::new();
+    len_two.new_group();
+    assert_source_error(
+        len_two.new_segment(&segment(&[10, 20])),
+        SourceErrorClass::IndexError,
+        "tuple index out of range",
+    );
+    len_two.new_segment(&segment(&[11, 21, 31, 41])).unwrap();
+    assert_eq!(sourcemap::serialize_mappings(&len_two.mappings()), "CC+ByC");
+
+    let mut len_three = MappingsGenerator::new();
+    len_three.new_group();
+    assert_source_error(
+        len_three.new_segment(&segment(&[10, 20, 30])),
+        SourceErrorClass::IndexError,
+        "tuple index out of range",
+    );
+    len_three.new_segment(&segment(&[11, 21, 31, 41])).unwrap();
+    assert_eq!(
+        sourcemap::serialize_mappings(&len_three.mappings()),
+        "CCCyC"
+    );
+
+    let mut len_six = MappingsGenerator::new();
+    len_six.new_group();
+    assert_source_error(
+        len_six.new_segment(&segment(&[5, 6, 7, 8, 9, 10])),
+        SourceErrorClass::AssertionError,
+        "invalid segment",
+    );
+    len_six.new_segment(&segment(&[6, 7, 8, 9])).unwrap();
+    assert_eq!(sourcemap::serialize_mappings(&len_six.mappings()), "CCCC");
 }
 
 #[test]
