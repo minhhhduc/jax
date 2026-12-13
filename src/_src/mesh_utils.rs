@@ -1415,7 +1415,11 @@ fn warn_with_source_cause(message: &str, category: &str) -> Result<(), SourceErr
     })
 }
 
-fn emit_floor_divide_warnings(divide_by_zero: bool, overflow: bool) -> Result<(), SourceError> {
+fn emit_floor_divide_warnings(
+    divide_by_zero: bool,
+    overflow: bool,
+    invalid: bool,
+) -> Result<(), SourceError> {
     if divide_by_zero {
         super::deprecations::warn_with_category(
             "divide by zero encountered in floor_divide",
@@ -1443,6 +1447,12 @@ fn emit_floor_divide_warnings(divide_by_zero: bool, overflow: bool) -> Result<()
                 error,
             )
         })?;
+    }
+    if invalid {
+        warn_with_source_cause(
+            "invalid value encountered in floor_divide",
+            "RuntimeWarning",
+        )?;
     }
     Ok(())
 }
@@ -1669,6 +1679,7 @@ impl<'a> FeasibleLogicalAxisAssignments<'a> {
         let mut available_values = Vec::with_capacity(output_len);
         let mut divide_by_zero = false;
         let mut overflow = false;
+        let mut invalid = false;
         for index in 0..output_len {
             let physical_index = if self.physical_mesh_shape.len() == 1 {
                 0
@@ -1676,10 +1687,16 @@ impl<'a> FeasibleLogicalAxisAssignments<'a> {
                 index
             };
             let product = row_products[if row_products.len() == 1 { 0 } else { index }];
-            divide_by_zero |= product == 0;
             if physical_shape_is_uint64 {
                 let physical_value = self.physical_mesh_shape[physical_index] as f64;
                 let product_value = product as f64;
+                if product == 0 {
+                    if physical_value == 0.0 {
+                        invalid = true;
+                    } else {
+                        divide_by_zero = true;
+                    }
+                }
                 let quotient = physical_value / product_value;
                 if quotient.is_finite() {
                     // A finite binary64 integer above 2**53 is even. The
@@ -1696,6 +1713,7 @@ impl<'a> FeasibleLogicalAxisAssignments<'a> {
             } else {
                 let physical_value = i64::try_from(self.physical_mesh_shape[physical_index])
                     .expect("signed dtype discovery checked above");
+                divide_by_zero |= product == 0;
                 overflow |= physical_value == i64::MIN && product == -1;
                 available_values.push(AvailableDimension::Integer(BigInt::from(
                     floor_divide_int64(physical_value, product),
@@ -1703,7 +1721,7 @@ impl<'a> FeasibleLogicalAxisAssignments<'a> {
             }
         }
 
-        emit_floor_divide_warnings(divide_by_zero, overflow)?;
+        emit_floor_divide_warnings(divide_by_zero, overflow, invalid)?;
 
         for (index, available) in available_values.into_iter().enumerate() {
             let factors_for_dimension = match available {
@@ -1842,7 +1860,7 @@ mod feasible_enumerator_tests {
     fn combined_floor_divide_warnings_preserve_order_and_cause() {
         deprecations::clear_warnings();
         deprecations::set_warning_filter(deprecations::WarningFilter::Always);
-        emit_floor_divide_warnings(true, true).unwrap();
+        emit_floor_divide_warnings(true, true, false).unwrap();
         let warnings = deprecations::take_warnings();
         assert_eq!(warnings.len(), 2);
         assert_eq!(
@@ -1852,7 +1870,7 @@ mod feasible_enumerator_tests {
         assert_eq!(warnings[1].message, "overflow encountered in floor_divide");
 
         deprecations::set_warning_filter(deprecations::WarningFilter::Error);
-        let error = emit_floor_divide_warnings(true, true).unwrap_err();
+        let error = emit_floor_divide_warnings(true, true, false).unwrap_err();
         assert_eq!(error.class, SourceErrorClass::RuntimeWarning);
         assert!(error.cause().is_some());
         deprecations::reset_warning_filter();

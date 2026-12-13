@@ -41,7 +41,8 @@ divisor produces numeric zero, `i64::MIN / -1` produces `i64::MIN`, and
 mixed-sign non-exact quotients round toward negative infinity. NumPy records
 divide-by-zero/overflow floating status for those cases; this slice emits the
 shared `RuntimeWarning` category once per vectorized floor-divide, in
-divide-by-zero-then-overflow order. The existing warning filter, capture
+divide-by-zero-then-overflow order (with a separate invalid status for float
+`0/0`). The existing warning filter, capture
 callback, default delivery, and promotion path are preserved; promotion is
 returned as `SourceErrorClass::RuntimeWarning` with the original warning error
 as its cause. NumPy's per-context `seterr` state is not invented here and

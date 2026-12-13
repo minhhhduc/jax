@@ -129,6 +129,39 @@ fn positive_infinity_follows_scalar_remainder_warning_path() {
     deprecations::clear_warnings();
 }
 
+#[cfg(target_pointer_width = "64")]
+#[test]
+fn wide_zero_zero_reports_invalid_floor_divide_status() {
+    let _warning_guard = warning_test_guard();
+    deprecations::clear_warnings();
+    deprecations::set_warning_filter(WarningFilter::Always);
+    let wide = i64::MAX as usize + 1;
+    let physical_shape = [0_usize, wide];
+    let zero_assignment = assignment(2, &[0, 0]);
+    let mut iterator = _enumerate_feasible_logical_axis_assignments(
+        &physical_shape,
+        &zero_assignment,
+        BigInt::from(2_u8),
+    );
+    assert_eq!(
+        iterator.next().unwrap().unwrap_err().class,
+        SourceErrorClass::AssertionError
+    );
+    let warnings = deprecations::take_warnings();
+    deprecations::reset_warning_filter();
+    deprecations::clear_warnings();
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| { warning.message == "divide by zero encountered in floor_divide" })
+    );
+    assert!(
+        warnings
+            .iter()
+            .any(|warning| { warning.message == "invalid value encountered in floor_divide" })
+    );
+}
+
 #[test]
 fn factorization_and_errors_are_lazy_and_close_the_iterator() {
     let zero_assignment = assignment(1, &[0]);
