@@ -2055,7 +2055,7 @@ where
             return Ok(false);
         }
         for (left, right) in left_args.iter().zip(right_args.iter()) {
-            if !Arc::ptr_eq(left, right) && !left.source_eq(right)? {
+            if !left.source_identity(right) && !left.source_eq(right)? {
                 return Ok(false);
             }
         }
@@ -2072,7 +2072,7 @@ where
             else {
                 return Ok(false);
             };
-            if !Arc::ptr_eq(left_value, right_value) && !left_value.source_eq(right_value)? {
+            if !left_value.source_identity(right_value) && !left_value.source_eq(right_value)? {
                 return Ok(false);
             }
         }
