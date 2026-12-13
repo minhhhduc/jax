@@ -43,6 +43,16 @@ static int error_destroy_calls;
 static int forbidden_after_delete_calls;
 static int ready_event_destroy_calls;
 static int ready_event_calls;
+static int buffer_from_host_buffer_calls;
+static const void* last_host_data;
+static const int64_t* last_host_dims;
+static size_t last_host_num_dims;
+static const int64_t* last_host_strides;
+static size_t last_host_num_strides;
+static PJRT_HostBufferSemantics last_host_semantics;
+static PJRT_Device* last_host_device;
+static PJRT_Memory* last_host_memory;
+static PJRT_Buffer_MemoryLayout* last_host_layout;
 
 static void error_destroy(PJRT_Error* raw) {
   (void)raw;
@@ -341,6 +351,33 @@ static PJRT_Error* buffer_ready_event(PJRT_Buffer_ReadyEvent_Args* args) {
   return NULL;
 }
 
+static PJRT_Error* client_buffer_from_host_buffer(
+    PJRT_Client_BufferFromHostBuffer_Args* args) {
+  if (args == NULL ||
+      args->struct_size < PJRT_Client_BufferFromHostBuffer_Args_STRUCT_SIZE)
+    return make_error("short buffer from host args");
+  ++buffer_from_host_buffer_calls;
+  last_host_data = args->data;
+  last_host_dims = args->dims;
+  last_host_num_dims = args->num_dims;
+  last_host_strides = args->byte_strides;
+  last_host_num_strides = args->num_byte_strides;
+  last_host_semantics = args->host_buffer_semantics;
+  last_host_device = args->device;
+  last_host_memory = args->memory;
+  last_host_layout = args->device_layout;
+  if (mode == 12) {
+    // Failed PJRT calls do not transfer ownership of partial output fields.
+    // These sentinels prove the Rust wrapper never attempts to destroy them.
+    args->buffer = (PJRT_Buffer*)(uintptr_t)1;
+    args->done_with_host_buffer = (PJRT_Event*)(uintptr_t)2;
+    return make_error("buffer from host failed");
+  }
+  args->buffer = mode == 13 ? NULL : (PJRT_Buffer*)&buffer_state;
+  args->done_with_host_buffer = mode == 14 ? NULL : (PJRT_Event*)&event_state;
+  return NULL;
+}
+
 static PJRT_Api api = {
     .struct_size = PJRT_Api_STRUCT_SIZE,
     .pjrt_api_version = {
@@ -364,6 +401,7 @@ static PJRT_Api api = {
     .PJRT_Client_AddressableDevices = client_addressable_devices,
     .PJRT_Client_LookupDevice = client_lookup_device,
     .PJRT_Client_LookupAddressableDevice = client_lookup_addressable_device,
+    .PJRT_Client_BufferFromHostBuffer = client_buffer_from_host_buffer,
     .PJRT_DeviceDescription_Id = description_id,
     .PJRT_DeviceDescription_ProcessIndex = description_process_index,
     .PJRT_DeviceDescription_Kind = description_kind,
@@ -396,6 +434,16 @@ EXPORT void pjrt_buffer_fixture_reset(void) {
   forbidden_after_delete_calls = 0;
   ready_event_destroy_calls = 0;
   ready_event_calls = 0;
+  buffer_from_host_buffer_calls = 0;
+  last_host_data = NULL;
+  last_host_dims = NULL;
+  last_host_num_dims = 0;
+  last_host_strides = NULL;
+  last_host_num_strides = 0;
+  last_host_semantics = PJRT_HostBufferSemantics_kImmutableOnlyDuringCall;
+  last_host_device = NULL;
+  last_host_memory = NULL;
+  last_host_layout = NULL;
   event_state.ready = 0;
   buffer_state.type = PJRT_Buffer_Type_F32;
   buffer_state.dims[0] = 2;
@@ -410,6 +458,10 @@ EXPORT void pjrt_buffer_fixture_set_mode(int value) { mode = value; }
 EXPORT void pjrt_buffer_fixture_set_table_size(size_t value) { table_size = value; }
 EXPORT void pjrt_buffer_fixture_set_null_destroy(int enabled) {
   api.PJRT_Buffer_Destroy = enabled ? NULL : buffer_destroy;
+}
+EXPORT void pjrt_buffer_fixture_set_null_buffer_from_host(int enabled) {
+  api.PJRT_Client_BufferFromHostBuffer =
+      enabled ? NULL : client_buffer_from_host_buffer;
 }
 EXPORT void pjrt_buffer_fixture_set_null_event_slots(int mask) {
   api.PJRT_Event_Destroy = (mask & 1) ? NULL : event_destroy;
@@ -433,6 +485,42 @@ EXPORT int pjrt_buffer_fixture_ready_event_destroy_calls(void) {
   return ready_event_destroy_calls;
 }
 EXPORT int pjrt_buffer_fixture_ready_event_calls(void) { return ready_event_calls; }
+EXPORT int pjrt_buffer_fixture_buffer_from_host_buffer_calls(void) {
+  return buffer_from_host_buffer_calls;
+}
+EXPORT const void* pjrt_buffer_fixture_last_host_data(void) {
+  return last_host_data;
+}
+EXPORT const int64_t* pjrt_buffer_fixture_last_host_dims(void) {
+  return last_host_dims;
+}
+EXPORT size_t pjrt_buffer_fixture_last_host_num_dims(void) {
+  return last_host_num_dims;
+}
+EXPORT const int64_t* pjrt_buffer_fixture_last_host_strides(void) {
+  return last_host_strides;
+}
+EXPORT size_t pjrt_buffer_fixture_last_host_num_strides(void) {
+  return last_host_num_strides;
+}
+EXPORT int pjrt_buffer_fixture_last_host_semantics(void) {
+  return (int)last_host_semantics;
+}
+EXPORT PJRT_Device* pjrt_buffer_fixture_last_host_device(void) {
+  return last_host_device;
+}
+EXPORT PJRT_Memory* pjrt_buffer_fixture_last_host_memory(void) {
+  return last_host_memory;
+}
+EXPORT PJRT_Buffer_MemoryLayout* pjrt_buffer_fixture_last_host_layout(void) {
+  return last_host_layout;
+}
+EXPORT size_t pjrt_buffer_fixture_buffer_from_host_buffer_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Client_BufferFromHostBuffer);
+}
+EXPORT size_t pjrt_buffer_fixture_buffer_from_host_buffer_args_size(void) {
+  return PJRT_Client_BufferFromHostBuffer_Args_STRUCT_SIZE;
+}
 EXPORT size_t pjrt_buffer_fixture_api_sizeof(void) { return sizeof(PJRT_Api); }
 EXPORT size_t pjrt_buffer_fixture_buffer_destroy_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_Buffer_Destroy);

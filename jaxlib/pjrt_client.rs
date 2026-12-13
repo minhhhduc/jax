@@ -585,6 +585,7 @@ pub enum PjrtClientSlot {
     DeviceGetDescription,
     DeviceIsAddressable,
     DeviceLocalHardwareId,
+    BufferFromHostBuffer,
 }
 
 impl fmt::Display for PjrtClientSlot {
@@ -607,6 +608,7 @@ impl fmt::Display for PjrtClientSlot {
             Self::DeviceGetDescription => "PJRT_Device_GetDescription",
             Self::DeviceIsAddressable => "PJRT_Device_IsAddressable",
             Self::DeviceLocalHardwareId => "PJRT_Device_LocalHardwareId",
+            Self::BufferFromHostBuffer => "PJRT_Client_BufferFromHostBuffer",
         })
     }
 }
@@ -1012,6 +1014,45 @@ impl PjrtClient {
         operation: &'static str,
     ) -> Result<PjrtDevice, PjrtClientError> {
         self.inner.device_from_raw(raw, operation)
+    }
+
+    /// Read an independently size-checked operation from the append-only API
+    /// table without changing the client constructor's minimum prefix.
+    pub(crate) unsafe fn read_extra_slot<T: Copy>(
+        &self,
+        offset: usize,
+        slot: PjrtClientSlot,
+    ) -> Result<T, PjrtClientError> {
+        let reported = self.inner.api.metadata().reported_size;
+        let required = offset
+            .checked_add(size_of::<usize>())
+            .ok_or(PjrtClientError::Api(PjrtClientApiError::SlotNotCovered {
+                slot,
+                reported,
+                required: usize::MAX,
+            }))?;
+        if reported < required {
+            return Err(PjrtClientError::Api(PjrtClientApiError::SlotNotCovered {
+                slot,
+                reported,
+                required,
+            }));
+        }
+        // SAFETY: The caller has selected a pinned, individually covered API
+        // slot and supplies the exact function-pointer type for that slot.
+        let value = unsafe {
+            ptr::read(
+                self.inner
+                    .api
+                    .as_ptr()
+                    .cast::<u8>()
+                    .add(offset)
+                    .cast::<Option<T>>(),
+            )
+        };
+        value.ok_or(PjrtClientError::Api(
+            PjrtClientApiError::NullFunctionPointer { slot },
+        ))
     }
 
     /// Relinquish this client handle. Native destruction is deferred when a

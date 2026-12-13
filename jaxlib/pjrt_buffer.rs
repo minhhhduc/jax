@@ -6,6 +6,7 @@
 //! intentionally exposes no `Send` or `Sync` implementation: the pinned header
 //! does not establish thread-safe access to a buffer handle.
 
+use core::ffi::c_void;
 use core::fmt;
 use core::marker::PhantomData;
 use core::mem::{offset_of, size_of};
@@ -13,7 +14,7 @@ use core::ptr::{self, NonNull};
 use std::cell::Cell;
 
 use crate::pjrt_c_api::PJRT_Api;
-use crate::pjrt_client::{PjrtClient, PjrtClientError, PjrtDevice};
+use crate::pjrt_client::{PJRT_Device, PjrtClient, PjrtClientError, PjrtClientSlot, PjrtDevice};
 use crate::pjrt_error::PJRT_Extension_Base;
 use crate::pjrt_event::{PJRT_Event, PjrtEvent, PjrtEventError};
 use crate::pjrt_loader::PjrtApi;
@@ -22,6 +23,29 @@ use crate::pjrt_loader::PjrtApi;
 #[repr(C)]
 pub struct PJRT_Buffer {
     _private: [u8; 0],
+}
+
+/// Opaque PJRT memory space passed to host-buffer creation.
+#[repr(C)]
+pub struct PJRT_Memory {
+    _private: [u8; 0],
+}
+
+/// Opaque device-memory layout.  The native producer owns the pointed-to
+/// layout; this raw adapter does not inspect or retain it.
+#[repr(C)]
+pub struct PJRT_Buffer_MemoryLayout {
+    _private: [u8; 0],
+}
+
+/// Host-buffer lifetime policy from the pinned PJRT C ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i32)]
+pub enum PjrtHostBufferSemantics {
+    ImmutableOnlyDuringCall = 0,
+    ImmutableUntilTransferCompletes = 1,
+    ImmutableZeroCopy = 2,
+    MutableZeroCopy = 3,
 }
 
 /// Raw PJRT element-type discriminants.  The C enum is represented as `i32`
@@ -188,6 +212,26 @@ pub struct PJRT_Buffer_Device_Args {
     pub device: *mut crate::pjrt_client::PJRT_Device,
 }
 
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Client_BufferFromHostBuffer_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub client: *mut crate::pjrt_client::PJRT_Client,
+    pub data: *const c_void,
+    pub type_: i32,
+    pub dims: *const i64,
+    pub num_dims: usize,
+    pub byte_strides: *const i64,
+    pub num_byte_strides: usize,
+    pub host_buffer_semantics: PjrtHostBufferSemantics,
+    pub device: *mut PJRT_Device,
+    pub memory: *mut PJRT_Memory,
+    pub device_layout: *mut PJRT_Buffer_MemoryLayout,
+    pub done_with_host_buffer: *mut PJRT_Event,
+    pub buffer: *mut PJRT_Buffer,
+}
+
 #[allow(non_camel_case_types)]
 type PJRT_Buffer_Destroy =
     unsafe extern "C" fn(*mut PJRT_Buffer_Destroy_Args) -> *mut crate::pjrt_error::PJRT_Error;
@@ -216,6 +260,10 @@ type PJRT_Buffer_IsOnCpu =
 #[allow(non_camel_case_types)]
 type PJRT_Buffer_Device =
     unsafe extern "C" fn(*mut PJRT_Buffer_Device_Args) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Client_BufferFromHostBuffer = unsafe extern "C" fn(
+    *mut PJRT_Client_BufferFromHostBuffer_Args,
+) -> *mut crate::pjrt_error::PJRT_Error;
 
 pub const PJRT_BUFFER_DESTROY_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_Destroy_Args, buffer) + size_of::<*mut PJRT_Buffer>();
@@ -237,6 +285,8 @@ pub const PJRT_BUFFER_IS_ON_CPU_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_IsOnCpu_Args, is_on_cpu) + size_of::<u8>();
 pub const PJRT_BUFFER_DEVICE_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_Device_Args, device) + size_of::<*mut crate::pjrt_client::PJRT_Device>();
+pub const PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_ARGS_SIZE: usize =
+    offset_of!(PJRT_Client_BufferFromHostBuffer_Args, buffer) + size_of::<*mut PJRT_Buffer>();
 
 const PJRT_BUFFER_FIRST_SLOT_OFFSET: usize =
     crate::pjrt_c_api::PJRT_API_PREFIX_SIZE + 58 * size_of::<usize>();
@@ -257,6 +307,10 @@ pub const PJRT_BUFFER_IS_ON_CPU_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 13 * size_of::<usize>();
 pub const PJRT_BUFFER_DEVICE_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 7 * size_of::<usize>();
+/// This slot is newer than the client constructor prefix and is validated on
+/// each host-buffer call independently.
+pub const PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_SLOT_OFFSET: usize =
+    crate::pjrt_c_api::PJRT_API_PREFIX_SIZE + 22 * size_of::<usize>();
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PjrtBufferSlot {
@@ -341,6 +395,10 @@ pub enum PjrtBufferError {
         operation: &'static str,
         detail: &'static str,
     },
+    InvalidInput {
+        operation: &'static str,
+        detail: &'static str,
+    },
 }
 
 impl fmt::Display for PjrtBufferError {
@@ -358,6 +416,9 @@ impl fmt::Display for PjrtBufferError {
             }
             Self::InvalidOutput { operation, detail } => {
                 write!(f, "PJRT {operation} returned malformed output: {detail}")
+            }
+            Self::InvalidInput { operation, detail } => {
+                write!(f, "PJRT {operation} received invalid input: {detail}")
             }
         }
     }
@@ -387,7 +448,7 @@ impl From<PjrtEventError> for PjrtBufferError {
 }
 
 #[derive(Clone, Copy)]
-struct PjrtBufferOperations {
+pub(crate) struct PjrtBufferOperations {
     destroy: PJRT_Buffer_Destroy,
     element_type: PJRT_Buffer_ElementType,
     dimensions: PJRT_Buffer_Dimensions,
@@ -531,6 +592,12 @@ impl fmt::Debug for PjrtBuffer {
 }
 
 impl PjrtBuffer {
+    pub(crate) fn bind_operations(
+        client: &PjrtClient,
+    ) -> Result<PjrtBufferOperations, PjrtBufferError> {
+        bind_buffer_operations(client.api_view())
+    }
+
     /// Adopt a buffer returned by the same native client.
     ///
     /// # Safety
@@ -545,13 +612,44 @@ impl PjrtBuffer {
         buffer: *mut PJRT_Buffer,
     ) -> Result<Self, PjrtBufferError> {
         let buffer = NonNull::new(buffer).ok_or(PjrtBufferError::NullBuffer)?;
-        let operations = bind_buffer_operations(client.api_view())?;
+        let operations = Self::bind_operations(client)?;
+        // SAFETY: The operation set was validated against the client's live
+        // API table and the raw ownership contract is forwarded.
+        unsafe { Self::from_raw_with_operations(client, buffer.as_ptr(), operations) }
+    }
+
+    pub(crate) unsafe fn from_raw_with_operations(
+        client: &PjrtClient,
+        buffer: *mut PJRT_Buffer,
+        operations: PjrtBufferOperations,
+    ) -> Result<Self, PjrtBufferError> {
+        let buffer = NonNull::new(buffer).ok_or(PjrtBufferError::NullBuffer)?;
         Ok(Self {
             client: client.clone_handle(),
             operations,
             buffer: Cell::new(Some(buffer)),
             _not_send_sync: PhantomData,
         })
+    }
+
+    /// Destroy a native buffer that could not be adopted into a Rust handle.
+    /// The operation set must already have been validated for `client`.
+    pub(crate) unsafe fn destroy_raw_with_operations(
+        client: &PjrtClient,
+        buffer: *mut PJRT_Buffer,
+        operations: PjrtBufferOperations,
+    ) {
+        let mut args = PJRT_Buffer_Destroy_Args {
+            struct_size: PJRT_BUFFER_DESTROY_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer,
+        };
+        // SAFETY: The caller supplies a live buffer returned by this client's
+        // API and the operation set was validated before the allocation.
+        let raw = unsafe { (operations.destroy)(&mut args) };
+        if let Err(error) = client.convert_operation_result(raw) {
+            fatal_buffer_destroy(PjrtBufferError::Client(error));
+        }
     }
 
     pub fn as_ptr(&self) -> *mut PJRT_Buffer {
@@ -735,6 +833,209 @@ impl PjrtBuffer {
             }),
         }
     }
+}
+
+/// Owned results of [`PjrtClient::buffer_from_host_buffer_raw`].
+pub struct PjrtBufferFromHostBufferResult {
+    pub buffer: PjrtBuffer,
+    /// The runtime's completion signal.  The PJRT `out` field is required for
+    /// this operation; the handle owns it and the caller must eventually drop
+    /// it (or call [`PjrtEvent::destroy`]).
+    pub done_with_host_buffer: PjrtEvent,
+}
+
+impl fmt::Debug for PjrtBufferFromHostBufferResult {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PjrtBufferFromHostBufferResult")
+            .field("buffer", &self.buffer)
+            .field("done_with_host_buffer", &self.done_with_host_buffer)
+            .finish()
+    }
+}
+
+impl PjrtClient {
+    /// Asynchronously create a device buffer from caller-owned host storage.
+    ///
+    /// This is intentionally a raw-pointer API.  The caller must guarantee
+    /// that `data`, `dims`, `byte_strides`, and `device_layout` are valid for
+    /// the native call.  In addition, the host-storage promise from
+    /// `host_buffer_semantics` applies after return: for transfer-completion
+    /// and zero-copy modes, `data` must remain alive and immutable or mutable
+    /// exactly as specified by the PJRT header until the returned completion
+    /// event fires (and for zero-copy buffers, until the buffer is released).
+    /// This adapter does not create a Rust slice or extend that lifetime.
+    ///
+    /// Ownership of returned `buffer` and `done_with_host_buffer` transfers to
+    /// the result only on `Ok`.  The native implementation must return both
+    /// objects from this client and must not unwind through C.
+    /// On `Err`, output fields are ignored because PJRT does not transfer
+    /// ownership of partial outputs on a failed operation.  Native success
+    /// with a malformed partial output is handled and cleaned up locally.
+    ///
+    /// # Safety
+    ///
+    /// All raw pointers and their pointed-to storage must satisfy the PJRT C
+    /// ABI for the whole period promised by the selected host semantics.
+    /// `device` and `memory`, when supplied, must be live objects belonging to
+    /// this client.  The caller must not mutate `data` while the runtime may
+    /// access it, including `MutableZeroCopy` (where mutation is performed by
+    /// the runtime, not by the caller).
+    /// `dims` and `byte_strides` must each point to `i64` arrays of their
+    /// declared lengths (or be null when that length is zero).  A non-empty
+    /// stride array must have exactly `num_dims` entries.  Negative strides
+    /// and a data pointer into the interior of the host allocation are valid.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn buffer_from_host_buffer_raw(
+        &self,
+        data: *const c_void,
+        element_type: PjrtBufferType,
+        dims: *const i64,
+        num_dims: usize,
+        byte_strides: *const i64,
+        num_byte_strides: usize,
+        host_buffer_semantics: PjrtHostBufferSemantics,
+        device: *mut PJRT_Device,
+        memory: *mut PJRT_Memory,
+        device_layout: *mut PJRT_Buffer_MemoryLayout,
+    ) -> Result<PjrtBufferFromHostBufferResult, PjrtBufferError> {
+        validate_i64_input(dims, num_dims, "dims")?;
+        validate_i64_input(byte_strides, num_byte_strides, "byte_strides")?;
+        if num_byte_strides != 0 && num_byte_strides != num_dims {
+            return Err(PjrtBufferError::InvalidInput {
+                operation: "client_buffer_from_host_buffer",
+                detail: "byte_strides length must be zero or equal to num_dims",
+            });
+        }
+
+        // Validate every operation which will own an output before entering
+        // the foreign callback.  Thus a missing Destroy/Event slot cannot
+        // leave a native allocation unowned after this call succeeds.
+        let buffer_operations = PjrtBuffer::bind_operations(self)?;
+        let event_operations = PjrtEvent::bind_operations(self)?;
+        // SAFETY: The client retains the trusted API table for this call, and
+        // this exact C function-pointer type matches the pinned header.
+        let operation: PJRT_Client_BufferFromHostBuffer = unsafe {
+            self.read_extra_slot(
+                PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_SLOT_OFFSET,
+                PjrtClientSlot::BufferFromHostBuffer,
+            )
+        }
+        .map_err(PjrtBufferError::from)?;
+        let mut args = PJRT_Client_BufferFromHostBuffer_Args {
+            struct_size: PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            client: self.as_ptr(),
+            data,
+            type_: element_type as i32,
+            dims,
+            num_dims,
+            byte_strides,
+            num_byte_strides,
+            host_buffer_semantics,
+            device,
+            memory,
+            device_layout,
+            done_with_host_buffer: ptr::null_mut(),
+            buffer: ptr::null_mut(),
+        };
+        // SAFETY: The caller's raw-pointer contract is forwarded unchanged;
+        // all operation and output ownership guards were established above.
+        let call_result =
+            self.call_operation(operation, &mut args, "client_buffer_from_host_buffer");
+        if let Err(error) = call_result {
+            // PJRT output ownership transfers only after a successful native
+            // operation.  Do not inspect or destroy partial fields on Err:
+            // they may be stale, borrowed, or otherwise non-owned.
+            return Err(PjrtBufferError::Client(error));
+        }
+        let buffer = NonNull::new(args.buffer).ok_or_else(|| {
+            if !args.done_with_host_buffer.is_null() {
+                // SAFETY: The event was returned by this client's operation
+                // and its destroy slot was prevalidated.
+                unsafe {
+                    PjrtEvent::destroy_raw_with_operations(
+                        self,
+                        args.done_with_host_buffer,
+                        event_operations,
+                    )
+                };
+            }
+            PjrtBufferError::InvalidOutput {
+                operation: "client_buffer_from_host_buffer",
+                detail: "null buffer output",
+            }
+        })?;
+        let event = NonNull::new(args.done_with_host_buffer).ok_or_else(|| {
+            // The buffer was returned alongside a malformed event output.
+            // Destroy it before reporting the output contract violation.
+            // SAFETY: Buffer operations were validated before allocation.
+            unsafe {
+                PjrtBuffer::destroy_raw_with_operations(self, buffer.as_ptr(), buffer_operations)
+            };
+            PjrtBufferError::InvalidOutput {
+                operation: "client_buffer_from_host_buffer",
+                detail: "null done_with_host_buffer output",
+            }
+        })?;
+        // SAFETY: Event operations were validated before allocation and the
+        // non-null pointer is transferred to this owner.
+        let done_with_host_buffer =
+            unsafe { PjrtEvent::from_raw_with_operations(self, event.as_ptr(), event_operations) }?;
+        // SAFETY: Buffer operations were validated before allocation and the
+        // non-null pointer is transferred to this owner.
+        let buffer = unsafe {
+            PjrtBuffer::from_raw_with_operations(self, buffer.as_ptr(), buffer_operations)
+        }?;
+        Ok(PjrtBufferFromHostBufferResult {
+            buffer,
+            done_with_host_buffer,
+        })
+    }
+}
+
+fn validate_i64_input(
+    pointer: *const i64,
+    length: usize,
+    name: &'static str,
+) -> Result<(), PjrtBufferError> {
+    if length == 0 {
+        return Ok(());
+    }
+    if pointer.is_null() {
+        return Err(PjrtBufferError::InvalidInput {
+            operation: "client_buffer_from_host_buffer",
+            detail: if name == "dims" {
+                "nonzero num_dims with null dims"
+            } else {
+                "nonzero num_byte_strides with null byte_strides"
+            },
+        });
+    }
+    if !(pointer as usize).is_multiple_of(core::mem::align_of::<i64>()) {
+        return Err(PjrtBufferError::InvalidInput {
+            operation: "client_buffer_from_host_buffer",
+            detail: "dimension pointer is misaligned",
+        });
+    }
+    let bytes = length
+        .checked_mul(size_of::<i64>())
+        .ok_or(PjrtBufferError::InvalidInput {
+            operation: "client_buffer_from_host_buffer",
+            detail: "dimension length overflows byte range",
+        })?;
+    if bytes > isize::MAX as usize || length > isize::MAX as usize {
+        return Err(PjrtBufferError::InvalidInput {
+            operation: "client_buffer_from_host_buffer",
+            detail: "dimension length exceeds addressable range",
+        });
+    }
+    (pointer as usize)
+        .checked_add(bytes)
+        .ok_or(PjrtBufferError::InvalidInput {
+            operation: "client_buffer_from_host_buffer",
+            detail: "dimension pointer range overflows address space",
+        })?;
+    Ok(())
 }
 
 fn copy_i64_output(
