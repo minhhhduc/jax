@@ -73,6 +73,10 @@ pub trait MeshShapeInput {
     fn shape_len(&self) -> Result<usize, SourceError>;
     fn shape_at(&self, index: usize) -> Result<BigInt, SourceError>;
 
+    fn shape_repr(&self, values: &[BigInt]) -> String {
+        shape_tuple(values)
+    }
+
     fn shape_values(&self) -> Result<Vec<BigInt>, SourceError> {
         let len = self.shape_len()?;
         (0..len).map(|index| self.shape_at(index)).collect()
@@ -131,6 +135,10 @@ impl MeshShapeInput for Vec<usize> {
     fn shape_at(&self, index: usize) -> Result<BigInt, SourceError> {
         self.as_slice().shape_at(index)
     }
+
+    fn shape_repr(&self, values: &[BigInt]) -> String {
+        shape_list(values)
+    }
 }
 
 impl MeshShapeInput for Vec<BigInt> {
@@ -141,6 +149,10 @@ impl MeshShapeInput for Vec<BigInt> {
     fn shape_at(&self, index: usize) -> Result<BigInt, SourceError> {
         self.as_slice().shape_at(index)
     }
+
+    fn shape_repr(&self, values: &[BigInt]) -> String {
+        shape_list(values)
+    }
 }
 
 impl<T: MeshShapeInput + ?Sized> MeshShapeInput for &T {
@@ -150,6 +162,10 @@ impl<T: MeshShapeInput + ?Sized> MeshShapeInput for &T {
 
     fn shape_at(&self, index: usize) -> Result<BigInt, SourceError> {
         (**self).shape_at(index)
+    }
+
+    fn shape_repr(&self, values: &[BigInt]) -> String {
+        (**self).shape_repr(values)
     }
 
     fn shape_values(&self) -> Result<Vec<BigInt>, SourceError> {
@@ -402,6 +418,18 @@ fn shape_tuple(values: &[BigInt]) -> String {
     } else {
         format!("({rendered})")
     }
+}
+
+fn shape_list(values: &[BigInt]) -> String {
+    let mut rendered = String::from("[");
+    for (index, value) in values.iter().enumerate() {
+        if index != 0 {
+            rendered.push(',');
+        }
+        rendered.push_str(&value.to_string());
+    }
+    rendered.push(']');
+    rendered
 }
 
 fn reshape_size_mismatch(values: &[BigInt], len: usize) -> SourceError {
@@ -1378,15 +1406,17 @@ where
         .collect::<Vec<_>>();
     let unit = BigInt::from(1_u8);
     let physical_device_count = numpy_population_product(&physical_shape_values, &unit)?;
-    let logical_shape = mesh_shape.shape_values()?;
-    let logical_device_count = numpy_population_product(&logical_shape, &unit)?;
+    let logical_product_values = mesh_shape.shape_values()?;
+    let logical_device_count = numpy_population_product(&logical_product_values, &unit)?;
     if !physical_populations_equal(&physical_device_count, &logical_device_count) {
         return Err(value_error(format!(
             "The number of devices in physical mesh {} does not match the number of devices in logical mesh {}.",
             shape_tuple(&physical_shape_values),
-            shape_tuple(&logical_shape)
+            mesh_shape.shape_repr(&logical_product_values)
         )));
     }
+
+    let logical_shape = mesh_shape.shape_values()?;
 
     let mut assignment = Array2::from_elem((physical_shape.len(), logical_shape.len()), 1_i64);
     for logical_axis in (0..logical_shape.len()).rev() {

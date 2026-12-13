@@ -99,57 +99,116 @@ fn split_assignment_preserves_object_product_for_wide_shape_values() {
     assert_eq!(error.class, SourceErrorClass::AssertionError);
 }
 
-#[derive(Clone)]
-struct ShapeProvider {
-    values: Vec<BigInt>,
+struct TwoPhaseShape {
+    first_values: Vec<BigInt>,
+    second_values: Option<Vec<BigInt>>,
     events: Arc<Mutex<Vec<String>>>,
-    fail_at: Option<usize>,
+    calls: Mutex<usize>,
+    fail_second: bool,
 }
 
-impl MeshShapeInput for ShapeProvider {
+impl TwoPhaseShape {
+    fn new(
+        events: Arc<Mutex<Vec<String>>>,
+        first_values: &[i64],
+        second_values: Option<&[i64]>,
+        fail_second: bool,
+    ) -> Self {
+        Self {
+            first_values: first_values.iter().copied().map(BigInt::from).collect(),
+            second_values: second_values
+                .map(|values| values.iter().copied().map(BigInt::from).collect()),
+            events,
+            calls: Mutex::new(0),
+            fail_second,
+        }
+    }
+}
+
+impl MeshShapeInput for TwoPhaseShape {
     fn shape_len(&self) -> Result<usize, SourceError> {
-        self.events.lock().unwrap().push("len".to_owned());
-        Ok(self.values.len())
+        Ok(self.first_values.len())
     }
 
     fn shape_at(&self, index: usize) -> Result<BigInt, SourceError> {
-        self.events.lock().unwrap().push(format!("at{index}"));
-        if self.fail_at == Some(index) {
-            return Err(SourceError::new(
-                SourceErrorClass::ProviderError,
-                "logical mesh shape provider failed",
-            ));
-        }
-        self.values.get(index).cloned().ok_or_else(|| {
+        self.first_values.get(index).cloned().ok_or_else(|| {
             SourceError::new(SourceErrorClass::IndexError, "shape index out of range")
         })
+    }
+
+    fn shape_values(&self) -> Result<Vec<BigInt>, SourceError> {
+        let mut calls = self.calls.lock().unwrap();
+        *calls += 1;
+        let call = *calls;
+        drop(calls);
+        self.events.lock().unwrap().push(format!("values{call}"));
+
+        match call {
+            1 => Ok(self.first_values.clone()),
+            2 if self.fail_second => Err(SourceError::new(
+                SourceErrorClass::ProviderError,
+                "logical mesh tuple provider failed",
+            )),
+            2 => self.second_values.clone().ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::ProviderError,
+                    "missing logical mesh tuple values",
+                )
+            }),
+            _ => Err(SourceError::new(
+                SourceErrorClass::ProviderError,
+                "logical mesh shape provider called too many times",
+            )),
+        }
     }
 }
 
 #[test]
-fn split_assignment_caches_provider_shape_and_preserves_failure_order() {
+fn split_assignment_reads_provider_again_for_logical_tuple() {
     let (physical, _) = grid(&[4, 4]);
     let events = Arc::new(Mutex::new(Vec::new()));
-    let provider = ShapeProvider {
-        values: vec![BigInt::from(2_u8), BigInt::from(2_u8), BigInt::from(4_u8)],
-        events: Arc::clone(&events),
-        fail_at: None,
-    };
+    let provider = TwoPhaseShape::new(Arc::clone(&events), &[2, 2, 4], Some(&[1, 4, 4]), false);
     let (logical, _) =
         _create_device_mesh_for_nd_torus_splitting_axes(&physical, &provider).unwrap();
-    assert_eq!(logical.shape(), &[2, 2, 4]);
-    assert_eq!(&*events.lock().unwrap(), &["len", "at0", "at1", "at2"]);
+    assert_eq!(logical.shape(), &[1, 4, 4]);
+    assert_eq!(&*events.lock().unwrap(), &["values1", "values2"]);
+}
 
+#[test]
+fn split_assignment_preserves_second_provider_failure_order() {
+    let (physical, _) = grid(&[4, 4]);
     let events = Arc::new(Mutex::new(Vec::new()));
-    let provider = ShapeProvider {
-        values: vec![BigInt::from(2_u8), BigInt::from(2_u8)],
-        events: Arc::clone(&events),
-        fail_at: Some(1),
-    };
+    let provider = TwoPhaseShape::new(Arc::clone(&events), &[2, 2, 4], None, true);
     let error = _create_device_mesh_for_nd_torus_splitting_axes(&physical, &provider).unwrap_err();
     assert_eq!(error.class, SourceErrorClass::ProviderError);
-    assert_eq!(error.message, "logical mesh shape provider failed");
-    assert_eq!(&*events.lock().unwrap(), &["len", "at0", "at1"]);
+    assert_eq!(error.message, "logical mesh tuple provider failed");
+    assert_eq!(&*events.lock().unwrap(), &["values1", "values2"]);
+}
+
+#[test]
+fn split_assignment_mismatch_does_not_read_logical_tuple_again() {
+    let (physical, _) = grid(&[4, 4]);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let provider = TwoPhaseShape::new(Arc::clone(&events), &[2, 2, 2], None, true);
+    let error = _create_device_mesh_for_nd_torus_splitting_axes(&physical, &provider).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        error.message,
+        "The number of devices in physical mesh (4,4) does not match the number of devices in logical mesh (2,2,2)."
+    );
+    assert_eq!(&*events.lock().unwrap(), &["values1"]);
+}
+
+#[test]
+fn split_assignment_uses_list_repr_for_vector_logical_shape() {
+    let (physical, _) = grid(&[4, 4]);
+    let error = _create_device_mesh_for_nd_torus_splitting_axes(&physical, &vec![2_usize, 2, 2])
+        .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        error.message,
+        "The number of devices in physical mesh (4,4) does not match the number of devices in logical mesh [2,2,2]."
+    );
 }
 
 #[test]
