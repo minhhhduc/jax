@@ -171,6 +171,24 @@ fn unsplit_candidate_products_keep_numpy_fixed_width_overflow() {
 }
 
 #[test]
+fn empty_trailing_dimension_short_circuits_length_and_first_handle() {
+    let physical = grid_with_shape(&[0, 1 << 32, 1 << 32]);
+    let transposed = physical.transpose(&[1, 2, 0]).unwrap();
+    assert_eq!(transposed.shape(), &[1 << 32, 1 << 32, 0]);
+    assert!(transposed.is_empty());
+    assert_eq!(transposed.len(), 0);
+    let error = match transposed.first_handle() {
+        Ok(_) => panic!("empty grid unexpectedly had a first handle"),
+        Err(error) => error,
+    };
+    assert_eq!(error.class, SourceErrorClass::IndexError);
+    assert_eq!(
+        error.message,
+        "index 0 is out of bounds for axis 0 with size 0"
+    );
+}
+
+#[test]
 fn v7_priority_uses_core_axis_only_when_metadata_is_present() {
     let plain = grid(&[2, 2, 2, 2]);
     let (_, plain_assignment) = _create_device_mesh_for_nd_torus(&plain, &[2, 8]).unwrap();
