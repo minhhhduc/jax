@@ -6,6 +6,11 @@ macro_rules! _get_prime_factors {
 }
 
 #[macro_export]
+macro_rules! _transpose_trick {
+    ($physical_mesh:expr, $mesh_shape:expr $(,)?) => {{ $crate::_src::mesh_utils::_transpose_trick($physical_mesh, $mesh_shape) }};
+}
+
+#[macro_export]
 macro_rules! _create_device_mesh_for_nd_torus_splitting_axes {
     ($physical_mesh:expr, $mesh_shape:expr $(,)?) => {{
         $crate::_src::mesh_utils::_create_device_mesh_for_nd_torus_splitting_axes(
@@ -90,6 +95,6 @@ pub use crate::_get_prime_factors;
 pub use crate::{
     _7x_create_device_mesh, _create_device_mesh_for_nd_torus_splitting_axes,
     _enumerate_feasible_logical_axis_assignments, _generate_logical_mesh, _get_physical_tpu_mesh,
-    _prefer_first_logical_axis_assignment, _tpu_v2_v3_create_device_mesh,
+    _prefer_first_logical_axis_assignment, _tpu_v2_v3_create_device_mesh, _transpose_trick,
     _v4i_v8i_create_device_mesh, _v5e_create_device_mesh, _v5p_create_device_mesh,
 };
