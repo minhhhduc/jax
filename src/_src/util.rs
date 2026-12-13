@@ -1058,26 +1058,136 @@ impl<'a> AxisInput<'a> {
     }
 }
 
+/// Fallible source equality for the initial `src == dst` shortcut.  It is
+/// separate from `operator.index`: equality may succeed, fail, or short
+/// circuit without consuming an axis sequence.
+pub trait MoveAxisEquality {
+    fn scalar_equal(
+        &self,
+        left: &dyn IndexProtocol,
+        right: &dyn IndexProtocol,
+    ) -> Result<bool, SourceError>;
+
+    fn sequence_equal(
+        &self,
+        left: &dyn AxisSequence,
+        right: &dyn AxisSequence,
+    ) -> Result<bool, SourceError>;
+}
+
+struct DefaultMoveAxisEquality;
+
+static DEFAULT_MOVE_AXIS_EQUALITY: DefaultMoveAxisEquality = DefaultMoveAxisEquality;
+
+impl MoveAxisEquality for DefaultMoveAxisEquality {
+    fn scalar_equal(
+        &self,
+        left: &dyn IndexProtocol,
+        right: &dyn IndexProtocol,
+    ) -> Result<bool, SourceError> {
+        Ok(left.source_index()? == right.source_index()?)
+    }
+
+    fn sequence_equal(
+        &self,
+        left: &dyn AxisSequence,
+        right: &dyn AxisSequence,
+    ) -> Result<bool, SourceError> {
+        Ok(MoveAxisInput::Sequence {
+            values: left,
+            kind: MoveAxisSequenceKind::List,
+            equality: None,
+        }
+        .source_values()?
+            == MoveAxisInput::Sequence {
+                values: right,
+                kind: MoveAxisSequenceKind::List,
+                equality: None,
+            }
+            .source_values()?)
+    }
+}
+
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum MoveAxisSequenceKind {
+    List,
+    Tuple,
+}
+
 /// The scalar/sequence axis forms accepted by [`moveaxis`].
 #[derive(Clone, Copy)]
 pub enum MoveAxisInput<'a> {
-    Scalar(&'a dyn IndexProtocol),
-    Sequence(&'a dyn AxisSequence),
+    Scalar {
+        value: &'a dyn IndexProtocol,
+        equality: Option<&'a dyn MoveAxisEquality>,
+    },
+    Sequence {
+        values: &'a dyn AxisSequence,
+        kind: MoveAxisSequenceKind,
+        equality: Option<&'a dyn MoveAxisEquality>,
+    },
 }
 
 impl<'a> MoveAxisInput<'a> {
     pub fn scalar(value: &'a dyn IndexProtocol) -> Self {
-        Self::Scalar(value)
+        Self::Scalar {
+            value,
+            equality: None,
+        }
+    }
+
+    pub fn scalar_with_equality(
+        value: &'a dyn IndexProtocol,
+        equality: &'a dyn MoveAxisEquality,
+    ) -> Self {
+        Self::Scalar {
+            value,
+            equality: Some(equality),
+        }
     }
 
     pub fn sequence(value: &'a dyn AxisSequence) -> Self {
-        Self::Sequence(value)
+        Self::Sequence {
+            values: value,
+            kind: MoveAxisSequenceKind::List,
+            equality: None,
+        }
+    }
+
+    pub fn tuple(value: &'a dyn AxisSequence) -> Self {
+        Self::Sequence {
+            values: value,
+            kind: MoveAxisSequenceKind::Tuple,
+            equality: None,
+        }
+    }
+
+    pub fn sequence_with_equality(
+        value: &'a dyn AxisSequence,
+        equality: &'a dyn MoveAxisEquality,
+    ) -> Self {
+        Self::Sequence {
+            values: value,
+            kind: MoveAxisSequenceKind::List,
+            equality: Some(equality),
+        }
+    }
+
+    pub fn tuple_with_equality(
+        value: &'a dyn AxisSequence,
+        equality: &'a dyn MoveAxisEquality,
+    ) -> Self {
+        Self::Sequence {
+            values: value,
+            kind: MoveAxisSequenceKind::Tuple,
+            equality: Some(equality),
+        }
     }
 
     fn source_values(self) -> Result<Vec<BigInt>, SourceError> {
         match self {
-            Self::Scalar(value) => Ok(vec![value.source_index()?]),
-            Self::Sequence(values) => {
+            Self::Scalar { value, .. } => Ok(vec![value.source_index()?]),
+            Self::Sequence { values, .. } => {
                 let mut result = Vec::new();
                 values
                     .visit_indices(&mut |value| {
@@ -1092,15 +1202,41 @@ impl<'a> MoveAxisInput<'a> {
 
     fn source_equal(self, other: Self) -> Result<bool, SourceError> {
         match (self, other) {
-            (Self::Scalar(left), Self::Scalar(right)) => {
-                Ok(left.source_index()? == right.source_index()?)
+            (
+                Self::Scalar {
+                    value: left,
+                    equality: left_equality,
+                },
+                Self::Scalar {
+                    value: right,
+                    equality: right_equality,
+                },
+            ) => left_equality
+                .or(right_equality)
+                .unwrap_or(&DEFAULT_MOVE_AXIS_EQUALITY)
+                .scalar_equal(left, right),
+            (
+                Self::Sequence {
+                    values: left,
+                    kind: left_kind,
+                    equality: left_equality,
+                },
+                Self::Sequence {
+                    values: right,
+                    kind: right_kind,
+                    equality: right_equality,
+                },
+            ) => {
+                if left_kind != right_kind {
+                    return Ok(false);
+                }
+                left_equality
+                    .or(right_equality)
+                    .unwrap_or(&DEFAULT_MOVE_AXIS_EQUALITY)
+                    .sequence_equal(left, right)
             }
-            (Self::Sequence(left), Self::Sequence(right)) => Ok(MoveAxisInput::Sequence(left)
-                .source_values()?
-                == MoveAxisInput::Sequence(right).source_values()?),
-            (Self::Scalar(_), Self::Sequence(_)) | (Self::Sequence(_), Self::Scalar(_)) => {
-                Ok(false)
-            }
+            (Self::Scalar { .. }, Self::Sequence { .. })
+            | (Self::Sequence { .. }, Self::Scalar { .. }) => Ok(false),
         }
     }
 }
@@ -1113,7 +1249,7 @@ impl<'a> MoveAxisInput<'a> {
 pub trait MoveAxisArray: Sized {
     fn source_ndim(&self) -> Result<BigInt, SourceError>;
     fn source_numpy_ndim(&self) -> Result<BigInt, SourceError>;
-    fn source_transpose(self, permutation: &[usize]) -> Result<Self, SourceError>;
+    fn source_transpose(self, permutation: &[BigInt]) -> Result<Self, SourceError>;
 }
 
 fn axis_error_to_source(error: AxisError) -> SourceError {
@@ -1139,13 +1275,13 @@ where
     A: MoveAxisArray,
 {
     match input {
-        MoveAxisInput::Scalar(value) => {
+        MoveAxisInput::Scalar { value, .. } => {
             let ndim = x.source_ndim()?;
             canonicalize_axis(value, &ndim)
                 .map(|axis| vec![axis])
                 .map_err(axis_error_to_source)
         }
-        MoveAxisInput::Sequence(values) => {
+        MoveAxisInput::Sequence { values, .. } => {
             let mut axes = Vec::new();
             values
                 .visit_indices(&mut |value| {
@@ -1173,42 +1309,33 @@ where
     let src = canonicalize_moveaxis_values(&x, src)?;
     let dst = canonicalize_moveaxis_values(&x, dst)?;
     let ndim = x.source_numpy_ndim()?;
-    let rank = usize::try_from(&ndim).map_err(|_| {
-        SourceError::new(
-            SourceErrorClass::OverflowError,
-            format!("ndim {ndim} is out of range for host indexing"),
-        )
-    })?;
-    let src_usize = src
-        .iter()
-        .map(|axis| {
-            usize::try_from(axis).map_err(|_| {
-                SourceError::new(
-                    SourceErrorClass::OverflowError,
-                    format!("axis {axis} is out of range for host indexing"),
-                )
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-    let dst_usize = dst
-        .iter()
-        .map(|axis| {
-            usize::try_from(axis).map_err(|_| {
-                SourceError::new(
-                    SourceErrorClass::OverflowError,
-                    format!("axis {axis} is out of range for host indexing"),
-                )
-            })
-        })
-        .collect::<Result<Vec<_>, _>>()?;
-
-    let mut permutation = (0..rank)
-        .filter(|axis| !src_usize.contains(axis))
-        .collect::<Vec<_>>();
-    let mut moved = dst_usize.into_iter().zip(src_usize).collect::<Vec<_>>();
-    moved.sort_by_key(|(destination, _)| *destination);
+    let mut permutation = Vec::new();
+    // Python's `range(ndim)` is empty for a negative ndim.  Keep the rank
+    // arbitrary-precision until the provider boundary instead of inventing
+    // a host-index overflow diagnostic.
+    if ndim.sign() != Sign::Minus {
+        let mut axis = BigInt::from(0);
+        while axis < ndim {
+            if !src.contains(&axis) {
+                permutation.push(axis.clone());
+            }
+            axis += 1;
+        }
+    }
+    // `sorted(zip(dst, src))` compares the complete pairs, so equal
+    // destinations are ordered by their source axes too.
+    let mut moved = dst.into_iter().zip(src).collect::<Vec<_>>();
+    moved.sort();
     for (destination, source) in moved {
-        permutation.insert(destination.min(permutation.len()), source);
+        let insertion = if destination.sign() == Sign::Minus {
+            permutation.len()
+        } else {
+            match usize::try_from(&destination) {
+                Ok(index) => index.min(permutation.len()),
+                Err(_) => permutation.len(),
+            }
+        };
+        permutation.insert(insertion, source);
     }
     x.source_transpose(&permutation)
 }

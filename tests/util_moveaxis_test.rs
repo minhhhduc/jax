@@ -1,8 +1,11 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 
 use jax::_src::core::{SourceError, SourceErrorClass};
-use jax::_src::util::{MoveAxisArray, MoveAxisInput, moveaxis};
+use jax::_src::util::{
+    AxisError, AxisSequence, IndexProtocol, MoveAxisArray, MoveAxisEquality, MoveAxisInput,
+    moveaxis,
+};
 use num_bigint::BigInt;
 
 #[derive(Debug)]
@@ -10,7 +13,7 @@ struct Array {
     ndim: BigInt,
     numpy_ndim: Result<BigInt, (SourceErrorClass, String)>,
     events: Rc<RefCell<Vec<String>>>,
-    permutation: Option<Vec<usize>>,
+    permutation: Option<Vec<BigInt>>,
     transpose_error: Option<SourceError>,
 }
 
@@ -28,7 +31,7 @@ impl MoveAxisArray for Array {
         }
     }
 
-    fn source_transpose(mut self, permutation: &[usize]) -> Result<Self, SourceError> {
+    fn source_transpose(mut self, permutation: &[BigInt]) -> Result<Self, SourceError> {
         self.events
             .borrow_mut()
             .push(format!("transpose:{permutation:?}"));
@@ -60,7 +63,7 @@ fn scalar_moveaxis_preserves_source_order_and_transpose_permutation() {
     )
     .unwrap();
 
-    assert_eq!(result.permutation, Some(vec![1, 2, 0]));
+    assert_eq!(result.permutation, Some(vec![1.into(), 2.into(), 0.into()]));
     assert_eq!(
         &*events.borrow(),
         &["ndim", "ndim", "numpy_ndim", "transpose:[1, 2, 0]"]
@@ -79,7 +82,7 @@ fn sequence_axes_read_ndim_per_axis_and_sort_zip_pairs() {
     )
     .unwrap();
 
-    assert_eq!(result.permutation, Some(vec![2, 1, 0]));
+    assert_eq!(result.permutation, Some(vec![2.into(), 1.into(), 0.into()]));
     assert_eq!(
         events
             .borrow()
@@ -103,7 +106,7 @@ fn zip_truncation_and_insert_clamping_are_source_defined() {
     )
     .unwrap();
 
-    assert_eq!(result.permutation, Some(vec![1, 0, 2]));
+    assert_eq!(result.permutation, Some(vec![1.into(), 0.into(), 2.into()]));
 }
 
 #[test]
@@ -181,6 +184,162 @@ fn macro_forwards_once_to_shared_moveaxis_core() {
     )
     .unwrap();
 
-    assert_eq!(result.permutation, Some(vec![1, 0, 2]));
+    assert_eq!(result.permutation, Some(vec![1.into(), 0.into(), 2.into()]));
     assert_eq!((x_calls, src_calls, dst_calls), (1, 1, 1));
+}
+
+#[derive(Debug)]
+struct FailingIndex;
+
+impl IndexProtocol for FailingIndex {
+    fn source_index(&self) -> Result<BigInt, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::RuntimeError,
+            "index must not be called",
+        ))
+    }
+}
+
+struct EqualityProvider {
+    calls: Rc<RefCell<Vec<&'static str>>>,
+}
+
+impl MoveAxisEquality for EqualityProvider {
+    fn scalar_equal(
+        &self,
+        _left: &dyn IndexProtocol,
+        _right: &dyn IndexProtocol,
+    ) -> Result<bool, SourceError> {
+        self.calls.borrow_mut().push("scalar_equal");
+        Ok(true)
+    }
+
+    fn sequence_equal(
+        &self,
+        _left: &dyn AxisSequence,
+        _right: &dyn AxisSequence,
+    ) -> Result<bool, SourceError> {
+        self.calls.borrow_mut().push("sequence_equal");
+        Ok(true)
+    }
+}
+
+struct VisitProbe {
+    visits: Rc<Cell<usize>>,
+}
+
+impl AxisSequence for VisitProbe {
+    fn visit_indices(
+        &self,
+        _visit: &mut dyn FnMut(&dyn IndexProtocol) -> Result<(), AxisError>,
+    ) -> Result<(), AxisError> {
+        self.visits.set(self.visits.get() + 1);
+        Ok(())
+    }
+}
+
+#[test]
+fn explicit_scalar_equality_short_circuits_before_index_or_array_access() {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let equality = EqualityProvider {
+        calls: Rc::clone(&calls),
+    };
+    let result = moveaxis(
+        array(&events),
+        MoveAxisInput::scalar_with_equality(&FailingIndex, &equality),
+        MoveAxisInput::scalar_with_equality(&FailingIndex, &equality),
+    );
+
+    assert!(result.is_ok());
+    assert_eq!(&*calls.borrow(), &["scalar_equal"]);
+    assert!(events.borrow().is_empty());
+}
+
+#[test]
+fn explicit_sequence_equality_does_not_consume_sequences() {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let visits = Rc::new(Cell::new(0));
+    let calls = Rc::new(RefCell::new(Vec::new()));
+    let equality = EqualityProvider {
+        calls: Rc::clone(&calls),
+    };
+    let left = VisitProbe {
+        visits: Rc::clone(&visits),
+    };
+    let right = VisitProbe {
+        visits: Rc::clone(&visits),
+    };
+    let result = moveaxis(
+        array(&events),
+        MoveAxisInput::sequence_with_equality(&left, &equality),
+        MoveAxisInput::sequence_with_equality(&right, &equality),
+    )
+    .unwrap();
+
+    assert!(result.permutation.is_none());
+    assert_eq!(visits.get(), 0);
+    assert_eq!(&*calls.borrow(), &["sequence_equal"]);
+}
+
+#[test]
+fn tuple_and_list_axes_are_not_equal_even_with_equal_items() {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let values = [0_i32];
+    let result = moveaxis(
+        array(&events),
+        MoveAxisInput::tuple(&values),
+        MoveAxisInput::sequence(&values),
+    )
+    .unwrap();
+
+    assert_eq!(result.permutation, Some(vec![0.into(), 1.into(), 2.into()]));
+}
+
+#[test]
+fn tied_destinations_use_lexicographic_pair_order() {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let src = vec![2_i32, 0];
+    let dst = vec![1_i32, 1];
+    let result = moveaxis(
+        array(&events),
+        MoveAxisInput::sequence(&src),
+        MoveAxisInput::sequence(&dst),
+    )
+    .unwrap();
+
+    assert_eq!(result.permutation, Some(vec![1.into(), 2.into(), 0.into()]));
+}
+
+#[test]
+fn negative_numpy_ndim_uses_empty_range_without_host_overflow() {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let mut value = array(&events);
+    value.numpy_ndim = Ok(BigInt::from(-1));
+    let result = moveaxis(
+        value,
+        MoveAxisInput::scalar(&0_i32),
+        MoveAxisInput::scalar(&1_i32),
+    )
+    .unwrap();
+
+    assert_eq!(result.permutation, Some(vec![0.into()]));
+}
+
+#[test]
+fn huge_canonical_axis_reaches_transpose_without_narrowing() {
+    let events = Rc::new(RefCell::new(Vec::new()));
+    let huge = (BigInt::from(1_u8) << 100) - 1_u8;
+    let ndim = &huge + 1_u8;
+    let mut value = array(&events);
+    value.ndim = ndim;
+    value.numpy_ndim = Ok(BigInt::from(-1));
+    let result = moveaxis(
+        value,
+        MoveAxisInput::scalar(&huge),
+        MoveAxisInput::scalar(&0_i32),
+    )
+    .unwrap();
+
+    assert_eq!(result.permutation, Some(vec![huge]));
 }
