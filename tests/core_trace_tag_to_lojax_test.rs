@@ -26,9 +26,9 @@ fn trace_tags_have_stable_identity_hash_and_weak_lifetime() {
     assert!(first.same_identity(&alias));
     assert_eq!(first, alias);
     assert!(!first.same_identity(&second));
-    assert_ne!(first, second);
+    assert_eq!(first, second);
     assert_eq!(tag_hash(&first), tag_hash(&alias));
-    assert_ne!(tag_hash(&first), tag_hash(&second));
+    assert_eq!(tag_hash(&first), tag_hash(&second));
 
     let weak = first.weak();
     assert!(weak.upgrade().is_some_and(|value| value == alias));

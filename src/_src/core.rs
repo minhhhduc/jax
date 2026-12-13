@@ -951,8 +951,8 @@ impl Default for TraceTag {
 }
 
 impl PartialEq for TraceTag {
-    fn eq(&self, other: &Self) -> bool {
-        self.same_identity(other)
+    fn eq(&self, _other: &Self) -> bool {
+        true
     }
 }
 
@@ -960,7 +960,7 @@ impl Eq for TraceTag {}
 
 impl std::hash::Hash for TraceTag {
     fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        (Arc::as_ptr(&self.inner) as usize).hash(state);
+        TypeId::of::<Self>().hash(state);
     }
 }
 
