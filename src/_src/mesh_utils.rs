@@ -2378,7 +2378,7 @@ where
         .iter()
         .map(hybrid_block_array)
         .collect::<Result<Vec<_>, _>>()?;
-    let inner_rank = leaves.first().map(ArrayD::ndim).unwrap_or(0);
+    let inner_rank = leaves.iter().map(ArrayD::ndim).max().unwrap_or(0);
     let result_rank = inner_rank.max(dcn_shape_usizes.len());
     let mut leaf_index = 0;
     let assembled = hybrid_block_tree(

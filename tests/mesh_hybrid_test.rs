@@ -57,10 +57,44 @@ impl Devices {
         }
         devices
     }
+
+    fn small_two_slices() -> Self {
+        let mut devices = Self::two_slices();
+        devices.values.truncate(4);
+        for (id, device) in devices.values.iter_mut().enumerate() {
+            let device = Arc::make_mut(device);
+            device.slice = usize::from(id >= 2);
+            device.process = usize::from(id >= 2);
+        }
+        devices
+    }
 }
 
 struct ChangingShape {
     probes: Cell<usize>,
+}
+
+struct StatefulMeshShape {
+    probes: Cell<usize>,
+}
+
+impl MeshShapeInput for StatefulMeshShape {
+    fn shape_len(&self) -> Result<usize, SourceError> {
+        let probe = self.probes.get();
+        self.probes.set(probe + 1);
+        Ok(if probe == 0 { 1 } else { 3 })
+    }
+
+    fn shape_at(&self, index: usize) -> Result<BigInt, SourceError> {
+        let values = if self.probes.get() == 1 {
+            vec![BigInt::from(2_u8)]
+        } else {
+            vec![BigInt::from(1_u8), BigInt::from(1_u8), BigInt::from(2_u8)]
+        };
+        values.get(index).cloned().ok_or_else(|| {
+            SourceError::new(SourceErrorClass::IndexError, "shape index out of range")
+        })
+    }
 }
 
 impl MeshShapeInput for ChangingShape {
@@ -305,6 +339,24 @@ fn hybrid_concatenates_inner_rank_two_along_trailing_axis() {
     .unwrap();
     assert_eq!(mesh.shape(), &[2, 4]);
     assert_eq!(ids(&mesh), [4, 5, 0, 1, 6, 7, 2, 3]);
+}
+
+#[test]
+fn hybrid_uses_maximum_rank_across_all_granule_meshes() {
+    let devices = Devices::small_two_slices();
+    let shape = StatefulMeshShape {
+        probes: Cell::new(0),
+    };
+    let mesh = jax::experimental::mesh_utils::create_hybrid_device_mesh(
+        &shape,
+        &[2_usize],
+        &devices,
+        false,
+        true,
+        false,
+    )
+    .unwrap();
+    assert_eq!(mesh.shape(), &[1, 1, 4]);
 }
 
 #[test]
