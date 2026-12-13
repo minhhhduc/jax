@@ -1106,14 +1106,14 @@ impl<E> From<ConfigError<E>> for TraceContextError<E> {
 /// states. Manual entry has no implicit Drop restoration.
 pub struct TakeCurrentTraceContextManager<P: TraceStateProvider> {
     context: TracingContext<P>,
-    prev: Option<Option<P::Value>>,
+    prev: Arc<RwLock<Option<Option<P::Value>>>>,
 }
 
 impl<P: TraceStateProvider> Clone for TakeCurrentTraceContextManager<P> {
     fn clone(&self) -> Self {
         Self {
             context: self.context.clone(),
-            prev: self.prev.clone(),
+            prev: Arc::clone(&self.prev),
         }
     }
 }
@@ -1122,7 +1122,7 @@ impl<P: TraceStateProvider> TakeCurrentTraceContextManager<P> {
     pub fn new(context: TracingContext<P>) -> Self {
         Self {
             context,
-            prev: None,
+            prev: Arc::new(RwLock::new(None)),
         }
     }
 
@@ -1133,7 +1133,11 @@ impl<P: TraceStateProvider> TakeCurrentTraceContextManager<P> {
         } else {
             Some(current)
         };
-        self.prev = Some(previous.clone());
+        let old_previous = {
+            let mut previous_slot = self.prev.write().expect("trace context lock poisoned");
+            (*previous_slot).replace(previous.clone())
+        };
+        drop(old_previous);
         self.context
             .set_trace(None)
             .map_err(TraceContextError::Config)?;
@@ -1146,11 +1150,13 @@ impl<P: TraceStateProvider> TakeCurrentTraceContextManager<P> {
         _exc_value: Option<&P::Value>,
         _traceback: Option<&P::Value>,
     ) -> Result<(), TraceContextError<P::Error>> {
-        let previous = self
-            .prev
-            .as_ref()
-            .ok_or(TraceContextError::MissingPrevious)?
-            .clone();
+        let previous = {
+            let previous_slot = self.prev.read().expect("trace context lock poisoned");
+            previous_slot
+                .as_ref()
+                .ok_or(TraceContextError::MissingPrevious)?
+                .clone()
+        };
         self.context
             .set_trace(previous)
             .map_err(TraceContextError::Config)

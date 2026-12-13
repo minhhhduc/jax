@@ -350,6 +350,20 @@ fn take_current_trace_repeated_enter_exit_and_clone_alias_previous_state() {
 }
 
 #[test]
+fn take_current_trace_clones_share_mutable_previous_slot() {
+    let (_, context, eval, _) = context();
+    let replacement = object("replacement");
+    let mut manager = jax::_src::core::take_current_trace(context.clone());
+    manager.enter().unwrap();
+    context.set_trace(Some(replacement.clone())).unwrap();
+    let mut alias = manager.clone();
+    alias.enter().unwrap();
+    manager.exit(None, None, None).unwrap();
+    assert_eq!(context.trace().unwrap(), replacement);
+    assert_ne!(context.trace().unwrap(), eval);
+}
+
+#[test]
 fn take_current_trace_reports_missing_previous_and_preserves_partial_failures() {
     let (provider, context, eval, _) = context();
     let mut manager = jax::_src::core::take_current_trace(context.clone());
