@@ -1350,11 +1350,9 @@ pub fn _prefer_first_logical_axis_assignment(
     let whole_axis_product = |values: &Array1<i64>| -> Result<i64, SourceError> {
         let mut selected = Vec::new();
         for (index, &value) in values.iter().enumerate() {
-            let shape = physical_mesh_shape.get(index).ok_or_else(|| {
-                index_error(format!(
-                    "physical mesh shape index {index} is out of bounds"
-                ))
-            })?;
+            let shape = physical_mesh_shape
+                .get(index)
+                .ok_or_else(|| index_error("list index out of range"))?;
             if value
                 == i64::try_from(*shape)
                     .map_err(|_| overflow_error("physical mesh shape does not fit in int64"))?
@@ -1374,11 +1372,9 @@ pub fn _prefer_first_logical_axis_assignment(
     let whole_axis_count = |values: &Array1<i64>| -> Result<usize, SourceError> {
         let mut count = 0;
         for (index, &value) in values.iter().enumerate() {
-            let shape = physical_mesh_shape.get(index).ok_or_else(|| {
-                index_error(format!(
-                    "physical mesh shape index {index} is out of bounds"
-                ))
-            })?;
+            let shape = physical_mesh_shape
+                .get(index)
+                .ok_or_else(|| index_error("list index out of range"))?;
             if value
                 == i64::try_from(*shape)
                     .map_err(|_| overflow_error("physical mesh shape does not fit in int64"))?
@@ -1407,7 +1403,10 @@ pub fn _prefer_first_logical_axis_assignment(
         let mut selected = Vec::new();
         for (index, &value) in values.iter().enumerate() {
             if *assigned_physical_mesh_shape.get(index).ok_or_else(|| {
-                index_error(format!("assignment row index {index} is out of bounds"))
+                index_error(format!(
+                    "index {index} is out of bounds for axis 0 with size {}",
+                    assigned_physical_mesh_shape.len()
+                ))
             })? > 1
             {
                 selected.push(value);
@@ -1439,25 +1438,43 @@ where
     D: Clone,
 {
     let physical_rank = physical_mesh.shape().len();
-    let logical_rank = logical_mesh_shape.shape_len()?;
     let assignment_shape = assignment.raw_dim();
 
     let physical_rank_i64 = i64::try_from(physical_rank)
         .map_err(|_| overflow_error("physical mesh rank does not fit in int64"))?;
-    let logical_rank_i64 = i64::try_from(logical_rank)
-        .map_err(|_| overflow_error("logical mesh rank does not fit in int64"))?;
+
+    let broadcast_error = |source_shape: [usize; 2]| {
+        let source_shape = source_shape
+            .into_iter()
+            .map(BigInt::from)
+            .collect::<Vec<_>>();
+        let requested_shape = [assignment_shape[0], assignment_shape[1]]
+            .into_iter()
+            .map(BigInt::from)
+            .collect::<Vec<_>>();
+        value_error(format!(
+            "operands could not be broadcast together with remapped shapes [original->remapped]: {} and requested shape {}",
+            shape_tuple(&source_shape),
+            shape_tuple(&requested_shape)
+        ))
+    };
 
     let physical_indices = Array1::from_iter(0_i64..physical_rank_i64)
         .insert_axis(Axis(1))
         .broadcast(assignment_shape)
-        .ok_or_else(|| value_error("assignment shape is not broadcastable to physical axes"))?
+        .ok_or_else(|| broadcast_error([physical_rank, 1]))?
         .iter()
         .copied()
         .collect::<Vec<_>>();
+    // Match the source's observable order: the physical broadcast is complete
+    // before a fallible logical-shape provider is probed.
+    let logical_rank = logical_mesh_shape.shape_len()?;
+    let logical_rank_i64 = i64::try_from(logical_rank)
+        .map_err(|_| overflow_error("logical mesh rank does not fit in int64"))?;
     let logical_indices = Array1::from_iter(0_i64..logical_rank_i64)
         .insert_axis(Axis(0))
         .broadcast(assignment_shape)
-        .ok_or_else(|| value_error("assignment shape is not broadcastable to logical axes"))?
+        .ok_or_else(|| broadcast_error([1, logical_rank]))?
         .iter()
         .copied()
         .collect::<Vec<_>>();

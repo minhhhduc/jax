@@ -29,15 +29,24 @@ Ties use reverse lexicographic array order.
 
 ## `_generate_logical_mesh`
 
-The helper first obtains the logical rank, then builds physical and logical axis
-labels with ndarray `insert_axis`/`broadcast` and flattens them in C order. It
-then reshapes the identity-bearing `DeviceGrid` using the C-order assignment
-values, stably sorts `(logical_axis, physical_axis, original_position)` triples,
-transposes through `DeviceGrid`, and performs the final requested reshape.
+The helper builds and validates the physical axis labels first, using ndarray
+`insert_axis`/`broadcast` and flattening them in C order. Only after that
+physical broadcast succeeds does it obtain the logical rank from the
+`MeshShapeInput` provider and build the logical labels. This ordering is
+observable for fallible shape providers. It then reshapes the identity-bearing
+`DeviceGrid` using the C-order assignment values, stably sorts
+`(logical_axis, physical_axis, original_position)` triples, transposes through
+`DeviceGrid`, and performs the final requested reshape.
 The empty triple sequence returns the source-shaped unpack failure after the
 physical reshape step. Shape conversion, negative dimensions, product checks,
 rank checks, and transpose permutation errors are delegated to the existing
-`DeviceGrid`/`MeshShapeInput` boundary.
+`DeviceGrid`/`MeshShapeInput` boundary. Broadcast failures at this typed
+boundary use NumPy 2.0's `nditer` diagnostic form, including source and
+requested shape tuples. A physical shape lookup follows the source list
+adapter (`IndexError: list index out of range`); an assignment-row lookup uses
+NumPy's one-dimensional index form (`index N is not out of bounds for axis 0
+with size M`). Dynamic Python sequence coercion remains outside this typed
+adapter and is not claimed here.
 
 Device values are never converted to strings or reconstructed. `DeviceGrid`
 views/copies and identity-bearing handles carry the source values through the
@@ -54,8 +63,9 @@ these are ordinary internal functions, not Python decorators.
 ## Verification and active remainder
 
 `tests/mesh_assignment_test.rs` covers all three preference criteria, the
-literal third predicate, signed overflow, lexical ties, ndarray label order,
-identity-bearing handles, shape and empty-zip failures, BigInt shape inputs,
-and root/source macro evaluation count. The helper subtree remains active
+literal third predicate, signed overflow, lexical ties, source-shaped index
+diagnostics, ndarray label order, identity-bearing handles, shape and
+empty-zip failures, physical-before-logical provider order, BigInt shape
+inputs, and root/source macro evaluation count. The helper subtree remains active
 until the enumerator's CPython `set(combinations(...))` ordering, callers, and
 the full torus path are separately implemented and reviewed.
