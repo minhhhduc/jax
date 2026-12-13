@@ -35,8 +35,39 @@ macro_rules! _7x_create_device_mesh {
     ($shape:expr, $devices:expr $(,)?) => {{ $crate::_src::mesh_utils::_7x_create_device_mesh(&$shape, &$devices) }};
 }
 
+#[macro_export]
+macro_rules! _prefer_first_logical_axis_assignment {
+    ($x:expr, $y:expr, $physical_mesh_shape:expr, $assignment:expr $(,)?) => {{
+        let x = $x;
+        let y = $y;
+        let physical_mesh_shape = $physical_mesh_shape;
+        let assignment = $assignment;
+        $crate::_src::mesh_utils::_prefer_first_logical_axis_assignment(
+            &x,
+            &y,
+            &physical_mesh_shape,
+            &assignment,
+        )
+    }};
+}
+
+#[macro_export]
+macro_rules! _generate_logical_mesh {
+    ($physical_mesh:expr, $logical_mesh_shape:expr, $assignment:expr $(,)?) => {{
+        let physical_mesh = $physical_mesh;
+        let logical_mesh_shape = $logical_mesh_shape;
+        let assignment = $assignment;
+        $crate::_src::mesh_utils::_generate_logical_mesh(
+            &physical_mesh,
+            &logical_mesh_shape,
+            &assignment,
+        )
+    }};
+}
+
 pub use crate::_get_prime_factors;
 pub use crate::{
-    _7x_create_device_mesh, _get_physical_tpu_mesh, _tpu_v2_v3_create_device_mesh,
+    _7x_create_device_mesh, _generate_logical_mesh, _get_physical_tpu_mesh,
+    _prefer_first_logical_axis_assignment, _tpu_v2_v3_create_device_mesh,
     _v4i_v8i_create_device_mesh, _v5e_create_device_mesh, _v5p_create_device_mesh,
 };
