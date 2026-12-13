@@ -10,6 +10,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use jaxlib::pjrt_c_api::PJRT_Api;
 use jaxlib::pjrt_client::*;
+use jaxlib::pjrt_executable::*;
 use jaxlib::pjrt_loader::{PjrtApiLoader, PjrtLoaderError};
 use jaxlib::pjrt_plugin::{PjrtNamedValueInput, PjrtNamedValueValue};
 
@@ -107,6 +108,18 @@ impl Fixture {
         unsafe { set(mode) };
     }
 
+    unsafe fn set_null_compile(&self, enabled: bool) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set = unsafe { self.function(b"pjrt_client_fixture_set_null_compile\0") };
+        unsafe { set(enabled as i32) };
+    }
+
+    unsafe fn set_null_loaded_destroy(&self, enabled: bool) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set = unsafe { self.function(b"pjrt_client_fixture_set_null_loaded_destroy\0") };
+        unsafe { set(enabled as i32) };
+    }
+
     unsafe fn count(&self, symbol: &[u8]) -> i32 {
         type Count = unsafe extern "C" fn() -> i32;
         let count: Count = unsafe { self.function(symbol) };
@@ -117,6 +130,12 @@ impl Fixture {
         type Size = unsafe extern "C" fn() -> usize;
         let size: Size = unsafe { self.function(symbol) };
         unsafe { size() }
+    }
+
+    unsafe fn pointer<T>(&self, symbol: &[u8]) -> *const T {
+        type Pointer<T> = unsafe extern "C" fn() -> *const T;
+        let pointer: Pointer<T> = unsafe { self.function(symbol) };
+        unsafe { pointer() }
     }
 }
 
@@ -1438,5 +1457,177 @@ fn device_outputs_and_native_errors_are_validated_without_adoption() {
     native_error!(device.local_hardware_id(), "local id failed");
     client.destroy();
     drop(device);
+    loader.close().unwrap();
+}
+
+fn compile_program() -> (Vec<u8>, Vec<u8>, PJRT_Program) {
+    let mut code = b"fixture-program".to_vec();
+    let format = b"mlir".to_vec();
+    let program = PJRT_Program {
+        struct_size: PJRT_PROGRAM_STRUCT_SIZE,
+        extension_start: std::ptr::null_mut(),
+        code: code.as_mut_ptr().cast(),
+        code_size: code.len(),
+        format: format.as_ptr().cast(),
+        format_size: format.len(),
+    };
+    (code, format, program)
+}
+
+#[test]
+fn compile_probe_and_owned_loaded_executable_match_pinned_abi() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    assert_eq!(PJRT_PROGRAM_STRUCT_SIZE, 48);
+    assert_eq!(PJRT_CLIENT_COMPILE_ARGS_SIZE, 56);
+    assert_eq!(PJRT_LOADED_EXECUTABLE_DESTROY_ARGS_SIZE, 24);
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_compile_slot_offset\0") },
+        PJRT_CLIENT_COMPILE_SLOT_OFFSET
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_loaded_destroy_slot_offset\0") },
+        PJRT_LOADED_EXECUTABLE_DESTROY_SLOT_OFFSET
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_program_size\0") },
+        PJRT_PROGRAM_STRUCT_SIZE
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_compile_args_size\0") },
+        PJRT_CLIENT_COMPILE_ARGS_SIZE
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_loaded_destroy_args_size\0") },
+        PJRT_LOADED_EXECUTABLE_DESTROY_ARGS_SIZE
+    );
+}
+
+#[test]
+fn compile_forwards_program_and_options_and_retains_client_lease() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (code, _format, program) = compile_program();
+    let options = b"serialized-options";
+    let loaded =
+        unsafe { client.compile_raw(&program, options.as_ptr().cast(), options.len()) }.unwrap();
+    assert!(!loaded.as_ptr().is_null());
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_compile_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.pointer::<PJRT_Program>(b"pjrt_client_fixture_last_compile_program\0") },
+        &program as *const PJRT_Program
+    );
+    assert_eq!(
+        unsafe {
+            fixture.pointer::<std::ffi::c_char>(b"pjrt_client_fixture_last_compile_options\0")
+        },
+        options.as_ptr().cast()
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_last_compile_options_size\0") },
+        options.len()
+    );
+    drop(code);
+    drop(loaded);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_loaded_destroy_calls\0") },
+        1
+    );
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn compile_errors_and_null_outputs_do_not_adopt_or_destroy_failed_outputs() {
+    let fixture = Fixture::new();
+    for mode in [40, 41] {
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let (_code, _format, program) = compile_program();
+        let result = unsafe { client.compile_raw(&program, std::ptr::null(), 0) };
+        if mode == 40 {
+            assert!(matches!(result, Err(PjrtExecutableError::Client(_))));
+        } else {
+            assert!(matches!(
+                result,
+                Err(PjrtExecutableError::InvalidOutput {
+                    operation: "client_compile",
+                    ..
+                })
+            ));
+        }
+        assert_eq!(
+            unsafe { fixture.count(b"pjrt_client_fixture_loaded_destroy_calls\0") },
+            0
+        );
+        client.destroy();
+        loader.close().unwrap();
+    }
+}
+
+#[test]
+fn compile_prevalidates_compile_and_loaded_destroy_slots() {
+    let fixture = Fixture::new();
+    for missing_compile in [false, true] {
+        unsafe {
+            fixture.reset();
+            if missing_compile {
+                fixture.set_null_compile(true);
+            } else {
+                fixture.set_null_loaded_destroy(true);
+            }
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let (_code, _format, program) = compile_program();
+        let error = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap_err();
+        let expected = if missing_compile {
+            PjrtClientSlot::Compile
+        } else {
+            PjrtClientSlot::LoadedExecutableDestroy
+        };
+        assert!(matches!(
+            error,
+            PjrtExecutableError::Client(PjrtClientError::Api(
+                PjrtClientApiError::NullFunctionPointer { slot }
+            )) if slot == expected
+        ));
+        assert_eq!(
+            unsafe { fixture.count(b"pjrt_client_fixture_compile_calls\0") },
+            0
+        );
+        client.destroy();
+        loader.close().unwrap();
+    }
+}
+
+#[test]
+fn compile_rejects_malformed_raw_inputs_before_foreign_call() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, mut program) = compile_program();
+    program.struct_size = PJRT_PROGRAM_STRUCT_SIZE - 1;
+    let error = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap_err();
+    assert!(matches!(error, PjrtExecutableError::InvalidInput { .. }));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_compile_calls\0") },
+        0
+    );
+    client.destroy();
     loader.close().unwrap();
 }

@@ -28,6 +28,9 @@ typedef struct FixtureClient {
   PJRT_KeyValuePutCallback put;
   void* put_arg;
 } FixtureClient;
+typedef struct FixtureLoadedExecutable {
+  int live;
+} FixtureLoadedExecutable;
 
 typedef struct FixtureDescription {
   int id;
@@ -73,6 +76,12 @@ static int callback_error_calls;
 static int options_seen;
 static int zero_options_pointer_ok;
 static int lease_probe_calls;
+static int compile_calls;
+static int loaded_destroy_calls;
+static FixtureLoadedExecutable loaded_state;
+static const PJRT_Program* last_compile_program;
+static const char* last_compile_options;
+static size_t last_compile_options_size;
 static size_t table_size = PJRT_Api_STRUCT_SIZE;
 
 static void error_destroy(FixtureError* error) {
@@ -421,6 +430,39 @@ static PJRT_Error* fixture_client_destroy(PJRT_Client_Destroy_Args* args) {
   return NULL;
 }
 
+static PJRT_Error* fixture_loaded_executable_destroy(
+    PJRT_LoadedExecutable_Destroy_Args* args) {
+  ++loaded_destroy_calls;
+  if (args == NULL ||
+      args->struct_size < PJRT_LoadedExecutable_Destroy_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT,
+                      "short loaded executable destroy args");
+  loaded_state.live = 0;
+  if (mode == 42)
+    return make_error(PJRT_Error_Code_INTERNAL, "loaded executable destroy failed");
+  return NULL;
+}
+
+static PJRT_Error* fixture_client_compile(PJRT_Client_Compile_Args* args) {
+  ++compile_calls;
+  if (args == NULL || args->struct_size < PJRT_Client_Compile_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short compile args");
+  last_compile_program = args->program;
+  last_compile_options = args->compile_options;
+  last_compile_options_size = args->compile_options_size;
+  if (mode == 40) {
+    args->executable = (PJRT_LoadedExecutable*)(uintptr_t)1;
+    return make_error(PJRT_Error_Code_INTERNAL, "compile failed");
+  }
+  if (mode == 41) {
+    args->executable = NULL;
+    return NULL;
+  }
+  loaded_state.live = 1;
+  args->executable = (PJRT_LoadedExecutable*)&loaded_state;
+  return NULL;
+}
+
 static PJRT_Api api = {
     .struct_size = PJRT_Api_STRUCT_SIZE,
     .pjrt_api_version = {
@@ -440,6 +482,7 @@ static PJRT_Api api = {
     .PJRT_Client_AddressableDevices = fixture_client_addressable_devices,
     .PJRT_Client_LookupDevice = fixture_client_lookup_device,
     .PJRT_Client_LookupAddressableDevice = fixture_client_lookup_addressable_device,
+    .PJRT_Client_Compile = fixture_client_compile,
     .PJRT_DeviceDescription_Id = fixture_description_id,
     .PJRT_DeviceDescription_ProcessIndex = fixture_description_process_index,
     .PJRT_DeviceDescription_Kind = fixture_description_kind,
@@ -448,6 +491,7 @@ static PJRT_Api api = {
     .PJRT_Device_GetDescription = fixture_device_description,
     .PJRT_Device_IsAddressable = fixture_device_is_addressable,
     .PJRT_Device_LocalHardwareId = fixture_device_local_hardware_id,
+    .PJRT_LoadedExecutable_Destroy = fixture_loaded_executable_destroy,
 };
 
 EXPORT const PJRT_Api* GetPjrtApi(void) {
@@ -470,6 +514,12 @@ EXPORT void pjrt_client_fixture_reset(void) {
   options_seen = 0;
   zero_options_pointer_ok = 0;
   lease_probe_calls = 0;
+  compile_calls = 0;
+  loaded_destroy_calls = 0;
+  loaded_state.live = 0;
+  last_compile_program = NULL;
+  last_compile_options = NULL;
+  last_compile_options_size = 0;
   table_size = PJRT_Api_STRUCT_SIZE;
   callback_error_fn = callback_error;
   api.PJRT_Client_Create = fixture_client_create;
@@ -481,6 +531,7 @@ EXPORT void pjrt_client_fixture_reset(void) {
   api.PJRT_Client_AddressableDevices = fixture_client_addressable_devices;
   api.PJRT_Client_LookupDevice = fixture_client_lookup_device;
   api.PJRT_Client_LookupAddressableDevice = fixture_client_lookup_addressable_device;
+  api.PJRT_Client_Compile = fixture_client_compile;
   api.PJRT_DeviceDescription_Id = fixture_description_id;
   api.PJRT_DeviceDescription_ProcessIndex = fixture_description_process_index;
   api.PJRT_DeviceDescription_Kind = fixture_description_kind;
@@ -489,6 +540,7 @@ EXPORT void pjrt_client_fixture_reset(void) {
   api.PJRT_Device_GetDescription = fixture_device_description;
   api.PJRT_Device_IsAddressable = fixture_device_is_addressable;
   api.PJRT_Device_LocalHardwareId = fixture_device_local_hardware_id;
+  api.PJRT_LoadedExecutable_Destroy = fixture_loaded_executable_destroy;
   all_devices[0] = (PJRT_Device*)&devices[0];
   all_devices[1] = (PJRT_Device*)&devices[1];
   all_devices[2] = (PJRT_Device*)&devices[2];
@@ -504,9 +556,29 @@ EXPORT void pjrt_client_fixture_set_null_create(int enabled) {
 EXPORT void pjrt_client_fixture_set_null_destroy(int enabled) {
   api.PJRT_Client_Destroy = enabled ? NULL : fixture_client_destroy;
 }
+EXPORT void pjrt_client_fixture_set_null_compile(int enabled) {
+  api.PJRT_Client_Compile = enabled ? NULL : fixture_client_compile;
+}
+EXPORT void pjrt_client_fixture_set_null_loaded_destroy(int enabled) {
+  api.PJRT_LoadedExecutable_Destroy =
+      enabled ? NULL : fixture_loaded_executable_destroy;
+}
 EXPORT int pjrt_client_fixture_create_calls(void) { return create_calls; }
 EXPORT int pjrt_client_fixture_error_destroy_calls(void) { return error_destroy_calls; }
 EXPORT int pjrt_client_fixture_client_destroy_calls(void) { return client_destroy_calls; }
+EXPORT int pjrt_client_fixture_compile_calls(void) { return compile_calls; }
+EXPORT int pjrt_client_fixture_loaded_destroy_calls(void) {
+  return loaded_destroy_calls;
+}
+EXPORT const PJRT_Program* pjrt_client_fixture_last_compile_program(void) {
+  return last_compile_program;
+}
+EXPORT const char* pjrt_client_fixture_last_compile_options(void) {
+  return last_compile_options;
+}
+EXPORT size_t pjrt_client_fixture_last_compile_options_size(void) {
+  return last_compile_options_size;
+}
 EXPORT int pjrt_client_fixture_callback_calls(void) { return callback_calls; }
 EXPORT int pjrt_client_fixture_value_deleter_calls(void) { return value_deleter_calls; }
 EXPORT int pjrt_client_fixture_get_error_calls(void) { return get_error_calls; }
@@ -540,6 +612,9 @@ EXPORT size_t pjrt_client_fixture_lookup_device_slot_offset(void) { return offse
 EXPORT size_t pjrt_client_fixture_lookup_addressable_device_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_LookupAddressableDevice); }
 EXPORT size_t pjrt_client_fixture_addressable_memories_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_AddressableMemories); }
 EXPORT size_t pjrt_client_fixture_compile_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_Compile); }
+EXPORT size_t pjrt_client_fixture_loaded_destroy_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_LoadedExecutable_Destroy);
+}
 EXPORT size_t pjrt_client_fixture_default_device_assignment_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_DefaultDeviceAssignment); }
 EXPORT size_t pjrt_client_fixture_buffer_from_host_buffer_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_BufferFromHostBuffer); }
 EXPORT size_t pjrt_client_fixture_description_id_slot_offset(void) { return offsetof(PJRT_Api, PJRT_DeviceDescription_Id); }
@@ -574,6 +649,15 @@ EXPORT size_t pjrt_client_fixture_description_to_string_args_size(void) { return
 EXPORT size_t pjrt_client_fixture_device_get_description_args_size(void) { return PJRT_Device_GetDescription_Args_STRUCT_SIZE; }
 EXPORT size_t pjrt_client_fixture_device_is_addressable_args_size(void) { return PJRT_Device_IsAddressable_Args_STRUCT_SIZE; }
 EXPORT size_t pjrt_client_fixture_device_local_hardware_id_args_size(void) { return PJRT_Device_LocalHardwareId_Args_STRUCT_SIZE; }
+EXPORT size_t pjrt_client_fixture_program_size(void) {
+  return PJRT_Program_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_compile_args_size(void) {
+  return PJRT_Client_Compile_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_loaded_destroy_args_size(void) {
+  return PJRT_LoadedExecutable_Destroy_Args_STRUCT_SIZE;
+}
 EXPORT size_t pjrt_client_fixture_api_sizeof(void) { return sizeof(PJRT_Api); }
 EXPORT size_t pjrt_client_fixture_api_alignof(void) { return _Alignof(PJRT_Api); }
 #define EXPORT_LAYOUT(name, type) \
