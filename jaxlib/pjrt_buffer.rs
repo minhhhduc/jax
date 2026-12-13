@@ -214,6 +214,18 @@ pub struct PJRT_Buffer_Device_Args {
 
 #[repr(C)]
 #[derive(Debug)]
+pub struct PJRT_Buffer_ToHostBuffer_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub src: *mut PJRT_Buffer,
+    pub host_layout: *mut PJRT_Buffer_MemoryLayout,
+    pub dst: *mut c_void,
+    pub dst_size: usize,
+    pub event: *mut PJRT_Event,
+}
+
+#[repr(C)]
+#[derive(Debug)]
 pub struct PJRT_Client_BufferFromHostBuffer_Args {
     pub struct_size: usize,
     pub extension_start: *mut PJRT_Extension_Base,
@@ -261,6 +273,9 @@ type PJRT_Buffer_IsOnCpu =
 type PJRT_Buffer_Device =
     unsafe extern "C" fn(*mut PJRT_Buffer_Device_Args) -> *mut crate::pjrt_error::PJRT_Error;
 #[allow(non_camel_case_types)]
+type PJRT_Buffer_ToHostBuffer =
+    unsafe extern "C" fn(*mut PJRT_Buffer_ToHostBuffer_Args) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
 type PJRT_Client_BufferFromHostBuffer = unsafe extern "C" fn(
     *mut PJRT_Client_BufferFromHostBuffer_Args,
 ) -> *mut crate::pjrt_error::PJRT_Error;
@@ -285,6 +300,8 @@ pub const PJRT_BUFFER_IS_ON_CPU_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_IsOnCpu_Args, is_on_cpu) + size_of::<u8>();
 pub const PJRT_BUFFER_DEVICE_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_Device_Args, device) + size_of::<*mut crate::pjrt_client::PJRT_Device>();
+pub const PJRT_BUFFER_TO_HOST_BUFFER_ARGS_SIZE: usize =
+    offset_of!(PJRT_Buffer_ToHostBuffer_Args, event) + size_of::<*mut PJRT_Event>();
 pub const PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_ARGS_SIZE: usize =
     offset_of!(PJRT_Client_BufferFromHostBuffer_Args, buffer) + size_of::<*mut PJRT_Buffer>();
 
@@ -307,6 +324,8 @@ pub const PJRT_BUFFER_IS_ON_CPU_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 13 * size_of::<usize>();
 pub const PJRT_BUFFER_DEVICE_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 7 * size_of::<usize>();
+pub const PJRT_BUFFER_TO_HOST_BUFFER_SLOT_OFFSET: usize =
+    PJRT_BUFFER_FIRST_SLOT_OFFSET + 12 * size_of::<usize>();
 /// This slot is newer than the client constructor prefix and is validated on
 /// each host-buffer call independently.
 pub const PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_SLOT_OFFSET: usize =
@@ -323,6 +342,7 @@ pub enum PjrtBufferSlot {
     ReadyEvent,
     IsOnCpu,
     Device,
+    ToHostBuffer,
 }
 
 impl fmt::Display for PjrtBufferSlot {
@@ -337,6 +357,7 @@ impl fmt::Display for PjrtBufferSlot {
             Self::ReadyEvent => "PJRT_Buffer_ReadyEvent",
             Self::IsOnCpu => "PJRT_Buffer_IsOnCpu",
             Self::Device => "PJRT_Buffer_Device",
+            Self::ToHostBuffer => "PJRT_Buffer_ToHostBuffer",
         })
     }
 }
@@ -458,6 +479,7 @@ pub(crate) struct PjrtBufferOperations {
     ready_event: Result<Option<PJRT_Buffer_ReadyEvent>, PjrtBufferApiError>,
     is_on_cpu: Result<Option<PJRT_Buffer_IsOnCpu>, PjrtBufferApiError>,
     device: Result<Option<PJRT_Buffer_Device>, PjrtBufferApiError>,
+    to_host_buffer: Result<Option<PJRT_Buffer_ToHostBuffer>, PjrtBufferApiError>,
 }
 
 fn read_optional_slot<T>(
@@ -538,6 +560,12 @@ fn bind_buffer_operations(api: &PjrtApi<'static>) -> Result<PjrtBufferOperations
         PJRT_BUFFER_DEVICE_SLOT_OFFSET,
         PjrtBufferSlot::Device,
     );
+    let to_host_buffer = read_optional_slot(
+        pointer,
+        reported,
+        PJRT_BUFFER_TO_HOST_BUFFER_SLOT_OFFSET,
+        PjrtBufferSlot::ToHostBuffer,
+    );
     Ok(PjrtBufferOperations {
         destroy: read_slot!(
             PJRT_BUFFER_DESTROY_SLOT_OFFSET,
@@ -572,6 +600,7 @@ fn bind_buffer_operations(api: &PjrtApi<'static>) -> Result<PjrtBufferOperations
         ready_event,
         is_on_cpu,
         device,
+        to_host_buffer,
     })
 }
 
@@ -833,6 +862,99 @@ impl PjrtBuffer {
             }),
         }
     }
+
+    /// Copy this buffer to caller-provided host storage, or query the required
+    /// byte count when `dst` is null.  A non-null destination remains borrowed
+    /// by the native runtime until the returned event is ready; this raw API
+    /// does not manufacture a Rust lifetime extension.
+    ///
+    /// # Safety
+    ///
+    /// `host_layout` must be a valid PJRT layout for the duration of the
+    /// native call.  If `dst` is non-null, it must point to writable storage
+    /// of at least `dst_size` bytes and remain valid until the returned event
+    /// completes.  A null `dst` performs the documented size query and
+    /// ignores the input `dst_size`; that form returns no event.
+    pub unsafe fn to_host_buffer_raw(
+        &self,
+        host_layout: *mut PJRT_Buffer_MemoryLayout,
+        dst: *mut c_void,
+        dst_size: usize,
+    ) -> Result<PjrtBufferToHostBufferResult, PjrtBufferError> {
+        self.ensure_live("buffer_to_host_buffer")?;
+        let operation = self
+            .operations
+            .to_host_buffer
+            .map_err(PjrtBufferError::Api)?
+            .ok_or(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
+                slot: PjrtBufferSlot::ToHostBuffer,
+                reported: 0,
+                required: PJRT_BUFFER_TO_HOST_BUFFER_SLOT_OFFSET + size_of::<usize>(),
+            }))?;
+        let event_operations = if dst.is_null() {
+            None
+        } else {
+            Some(PjrtEvent::bind_operations(&self.client)?)
+        };
+        let mut args = PJRT_Buffer_ToHostBuffer_Args {
+            struct_size: PJRT_BUFFER_TO_HOST_BUFFER_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            src: self.as_ptr(),
+            host_layout,
+            dst,
+            dst_size,
+            event: ptr::null_mut(),
+        };
+        let result = self
+            .client
+            .call_operation(operation, &mut args, "buffer_to_host_buffer");
+        if let Err(error) = result {
+            // PJRT transfers output ownership only on success.  Ignore any
+            // partial event field on Err; it may be borrowed or stale.
+            return Err(PjrtBufferError::Client(error));
+        }
+        let required_size = args.dst_size;
+        if dst.is_null() {
+            if !args.event.is_null() {
+                return Err(PjrtBufferError::InvalidOutput {
+                    operation: "buffer_to_host_buffer",
+                    detail: "size query returned an event",
+                });
+            }
+            return Ok(PjrtBufferToHostBufferResult {
+                required_size,
+                event: None,
+            });
+        }
+        let event = NonNull::new(args.event).ok_or(PjrtBufferError::InvalidOutput {
+            operation: "buffer_to_host_buffer",
+            detail: "copy returned a null event",
+        })?;
+        // SAFETY: Event slots were validated before the native copy and the
+        // successful output is transferred into this owner.
+        let event = unsafe {
+            PjrtEvent::from_raw_with_operations(
+                &self.client,
+                event.as_ptr(),
+                event_operations.ok_or(PjrtBufferError::InvalidOutput {
+                    operation: "buffer_to_host_buffer",
+                    detail: "event operations were not prepared",
+                })?,
+            )
+        }?;
+        Ok(PjrtBufferToHostBufferResult {
+            required_size,
+            event: Some(event),
+        })
+    }
+}
+
+/// Result of [`PjrtBuffer::to_host_buffer_raw`].
+#[derive(Debug)]
+pub struct PjrtBufferToHostBufferResult {
+    pub required_size: usize,
+    /// `None` is the documented size-query form (`dst == null`).
+    pub event: Option<PjrtEvent>,
 }
 
 /// Owned results of [`PjrtClient::buffer_from_host_buffer_raw`].
