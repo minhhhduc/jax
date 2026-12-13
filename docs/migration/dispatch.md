@@ -6,29 +6,39 @@ or whole-project completion.
 
 ## Current assignments
 
-Dispatch after the 559-test integrated checkpoint:
+Dispatch after the 582-test integrated checkpoint:
 
-- `dataclass_final_review` implements the corrected frozen-field, list/tuple
-  and live-alias SourceMap batch in `.worktrees/sourcemap-live-sequences`.
-  Ownership is limited to sourcemap implementation/tests/fixtures and its
-  author contract. JSON permissiveness and general providers remain active.
-- `physical_topology_fix` researches remaining mesh torus/assignment helpers
-  in `docs/migration/contracts/mesh-torus-assignment.md`; this is docs-only,
-  with no production or graph mutation authorized.
+- `dataclass_final_review` prepares pinned source/tool prerequisites for the
+  selected Windows CPU backend in `.worktrees/windows-cpu-build`, with no
+  Python, global installation or native algorithm rewrite. Its SourceMap
+  generator-error candidate `85a2ba5` is frozen for review.
+- `physical_topology_fix` corrects root's provider-order finding and audits
+  exact NumPy diagnostics in `.worktrees/mesh-assignment-helpers`. The two
+  helper candidates remain active and unintegrated. The separate CPython
+  tuple-set enumeration audit is documented, not yet implemented.
+- `sourcemap_independent_review` reviews the separate generator-state candidate
+  `85a2ba5` in `.worktrees/sourcemap-generator-errors`. Its decoder EOF fix
+  `6c58e6d` has passed root's independent 16-test review and is frozen for the
+  next integration batch; JSON and general exception taxonomy remain active.
 - The old queued `trace_state_review` overlap task was withdrawn. The actual
   cleanup was completed by the confirmed worker and independently reviewed;
   that pending handle is not a separate implementation assignment.
 - Root refreshes and verifies the isolated Rust index, reviews candidates,
   integrates accepted work, and records exact Git checkpoints.
 
-Integrated source `8d7c8b0` includes reviewed property descriptors,
-`pprint_bytes`, dataclass generation, DeviceGrid compatibility and six mesh
-topology functions. Workspace gates pass: 559 tests, 63 summaries,
-strict Clippy/formatting and 145 unchanged source hashes. The guarded index
-retains all 130 Rust files, 425 indexed files and 8,160 nodes; MCP found zero
-cycles/excluded paths and twenty-three exact contexts, retaining the documented
+Integrated source `6acf2d6` adds reviewed SourceMap live fields/group identity
+and direct PJRT client/device bindings to the previous checkpoint. Workspace
+gates pass: 582 tests, 65 summaries,
+strict Clippy/formatting and 148 unchanged source hashes. The guarded index
+retains all 132 Rust files, 445 indexed files and 8,790 nodes; MCP found zero
+cycles/excluded paths and thirty-one exact contexts, retaining the documented
 Effect dispatch boundary. Receipt:
-`.gitnexus/rust-jax/leader-mesh-dataclass-integrated-gates-verified-20261213.json`.
+`.gitnexus/rust-jax/leader-source-native-integrated-gates-verified-20261213.json`.
+
+The user resolved Q-04 to Windows CPU directly and Q-06 to diagnostic process
+termination on 2026-12-13. No current native integration task is waiting for
+those answers. Low-level C fixture acceptance is distinct from Python-wrapper
+translation or a real CPU artifact; those remain unfinished.
 
 Semantic review found DeviceGrid cases absent from those tests. Root reopened
 the two initial ring functions to active, then verified an independent

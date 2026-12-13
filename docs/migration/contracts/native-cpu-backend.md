@@ -7,6 +7,30 @@ The earlier comparison below is research evidence; its more direct Linux
 candidate does not supersede the chosen Windows target. A concrete Python-free
 Windows build and runtime dependency closure remain to be established.
 
+## Windows build follow-up after the user decision
+
+Read-only host inspection on 2026-12-13 found the existing MinGW C++ compiler
+at `C:/tools/msys64/mingw64/bin/g++.exe`. `Get-Command` did not resolve
+`clang-cl`, `clang++`, `cl`, `bazel`, `bazelisk`, `cmake`, or `ninja`; the
+standard Visual Studio Installer `vswhere.exe` path was absent. This is a
+bounded tool-discovery observation, not proof that no other installation
+exists elsewhere. No global toolchain installation or backend build ran.
+
+The pinned XLA [`.bazelversion`](https://github.com/openxla/xla/blob/97b8433b3ed82b78b742f751d2c7f510e5d78d25/.bazelversion)
+requires Bazel 8.8.2. Its [configuration](https://github.com/openxla/xla/blob/97b8433b3ed82b78b742f751d2c7f510e5d78d25/.bazelrc)
+imports `tensorflow.bazelrc`; that [file](https://github.com/openxla/xla/blob/97b8433b3ed82b78b742f751d2c7f510e5d78d25/tensorflow.bazelrc)
+contains Python-rule/repository settings. Their presence alone does not prove
+which actions a CPU-only build executes. Before running a build, audit its
+repository/configuration and transitive code-generation actions for R-07.
+Do not execute Python configuration glue to discover a workaround afterward.
+
+The pinned CPU plugin [target](https://github.com/openxla/xla/blob/97b8433b3ed82b78b742f751d2c7f510e5d78d25/xla/pjrt/c/BUILD#L596-L623)
+selects macOS flags versus a GNU version script/no-undefined branch, with no
+explicit Windows branch at that target. Establish a minimal Windows export
+and linker adaptation around the unchanged CPU implementation, its compiler
+ABI and DLL closure, before claiming a build recipe works. Native algorithm
+rewrites, Python wheels and WSL execution do not satisfy the selected target.
+
 ## Authorities and scope
 
 The JAX source authority is 0.12.1 at
@@ -176,23 +200,24 @@ owner graph, and error handling for the client/device slice. This plan does
 not authorize adding a native array to `CoreIrValue`; the current `Rc` client
 and device wrappers remain outside that `Send + Sync` boundary.
 
-## Decision points for Q04 and genuine unknowns
+## Resolved decisions and remaining evidence
 
-Root/user approval is needed for:
+The user selected Windows CPU directly and diagnostic termination for Q-06.
+The initial technical route is the current Windows x86-64 host, the pinned
+upstream Windows compiler configuration and a CPU C API DLL consumed by the
+existing Rust loader. Use official tool distributions with pinned provenance;
+local verification does not require redistributing compiler toolchains.
+The detailed source/build audit is in [Windows CPU build](windows-cpu-build.md).
 
-- target tuple: Windows x86-64 MSVC/MinGW, Linux x86-64 glibc, or another
-  explicitly named target;
-- artifact authority: an immutable prebuilt plugin, a pinned external Bazel
-  build, or a new separately reviewed C/C++ adapter build;
-- dynamic versus static linkage and the complete C++/Abseil/XLA runtime
-  dependency policy;
-- whether compile/execute is required in the first gate or client/device plus
-  buffer transfer is sufficient; and
-- whether a narrow C++ owner facade is allowed when direct C API CPU creation
-  cannot satisfy the selected platform's thread/lifetime contract.
+Client/device and buffer smoke checks are stages; the final scope still
+requires real compile/execute behavior. No extra user decision is needed to
+retain that requirement. Artifact provenance, exports, runtime dependencies
+and Python-free repository/build actions require evidence. A new C++ owner
+facade or unresolved thread/lifetime representation must be investigated and
+escalated if the existing direct C boundary cannot preserve the source.
 
-Q06 (malformed/null callback-error factory policy) remains open and is not
-chosen here. PJRT's API surface alone does not answer it. Likewise, no source
+The header did not define the malformed factory policy; the user's explicit
+decision supplies it. No source
 evidence establishes that CPU client/device operations are generally
 thread-safe; only buffer-level promises may be available for a selected
 implementation. The dependency graph from the pinned XLA target and the
@@ -205,7 +230,7 @@ There is a real, documented OpenXLA CPU PJRT source target and a stable C
 entry-point shape, but no approved standalone artifact in this workspace or
 official OpenXLA binary release. CPU `jaxlib` wheels and CUDA PJRT wheels are
 not substitutes: the former are CPython extensions and the latter are Linux
-CUDA packages. The honest next step is therefore to resolve Q04 and obtain a
-hash-pinned native artifact/build authority, then execute the staged smoke
+CUDA packages. The next step is therefore to establish the selected Windows
+Python-free build and a hash-pinned artifact, then execute the staged smoke
 plan. No Rust fallback numerics, fake plugin, Python bridge, graph/index
 mutation, or native source change is justified by the current evidence.

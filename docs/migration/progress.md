@@ -7,21 +7,24 @@ there is no whole-project completion claim.
 
 ## Current state
 
-Current integrated source checkpoint: `8d7c8b0ec9e630e6a11e466aea2816e3c9058e30`.
-The workspace passes **559 tests across 63 result summaries**, formatting and
-strict workspace Clippy. All **145 hashed source paths** match before and
-after verification. Reviewed dataclass code generation, DeviceGrid conversion
-and shared-view fixes, physical TPU host topology and the 7x helper are now
-integrated alongside the earlier property, util and v5 implementations.
+Current integrated source checkpoint: `6acf2d68b5674384ad2c4d0df20dd4616f3ec0ce`.
+The workspace passes **582 tests across 65 result summaries**, formatting and
+strict workspace Clippy. All **148 hashed source paths** match before and
+after verification. The reviewed SourceMap field-kind/live-alias batch and
+its current-group identity fix are integrated. Direct PJRT client/device
+bindings, callbacks and loader leases are also integrated under the confirmed
+diagnostic-termination policy. Their native source is byte-identical to the
+previously reviewed `work/pjrt-native` candidate; C fixtures establish bounded
+ABI/ownership behavior, not a real CPU backend.
 Receipt:
-`.gitnexus/rust-jax/leader-workspace-mesh-dataclass-integrated-summary-20261213.json`.
+`.gitnexus/rust-jax/leader-workspace-source-native-integrated-summary-20261213.json`.
 
-The guarded Rust index contains all **130 Rust files**, 425 indexed files and
-8,160 nodes. Local MCP gates report zero cycles/excluded paths and twenty-three
+The guarded Rust index contains all **132 Rust files**, 445 indexed files and
+8,790 nodes. Local MCP gates report zero cycles/excluded paths and thirty-one
 exact helper/proc-macro contexts. GenericEffect incoming calls remain a lower
 bound across nine Effect implementations. Upstream index/reference checksums
 are preserved. Receipt:
-`.gitnexus/rust-jax/leader-mesh-dataclass-integrated-gates-verified-20261213.json`.
+`.gitnexus/rust-jax/leader-source-native-integrated-gates-verified-20261213.json`.
 These structural checks do not establish absence of semantic findings.
 
 Further review of the earlier `d667560` snapshot found DeviceGrid axis-zero
@@ -55,13 +58,17 @@ Working SHA-256:
 Public mesh dispatch, general assignment, hybrid/process/slice assembly,
 native providers and the broad source remainder stay active.
 
-Current work is SourceMap implementation and research of the remaining mesh
-torus/assignment helpers. An earlier worker LRU test failure did not reproduce
-in seven focused reruns or root's independent 559-test run; its cause remains
+Current work is further SourceMap generator/decoder fidelity, correction of
+mesh helper provider/error ordering and concrete Windows CPU build
+prerequisites. An earlier worker LRU test failure did not reproduce
+in seven focused reruns or root's independent 559/582-test runs; its cause remains
 unresolved and its subtree remains active. See the
 [incident review](reviews/integrated-lru-cache-transient-20261213.review.md).
-SourceMap's corrected field/kind/live-alias batch is assigned in an isolated
-worktree; exact JSON and dynamic provider behavior remain active. R-21 still
+SourceMap's field/kind/live-alias batch is integrated, while exact JSON,
+dynamic providers, numeric hash parity and remaining codec behavior stay
+active. The two new assignment helpers are not integrated or deactivated:
+root found eager logical-rank evaluation before physical broadcast, and exact
+diagnostics require correction. R-21 still
 selects ndarray; external NumPy is not ported and `jax.numpy` remains required.
 Miri, real native backend execution and a Python-free clean-host build are
 not established by the current checks. The user has now resolved Q-04 to

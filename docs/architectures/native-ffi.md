@@ -20,8 +20,8 @@ CPU DLL, a Python-free native build or the safety of a particular candidate.
 
 The `jaxlib` workspace member uses the unchanged PJRT header from pinned XLA
 revision `97b8433b3ed82b78b742f751d2c7f510e5d78d25`. The ABI-prefix and OS
-loader have bounded independent acceptance; native error transport is under
-independent review. Refer to the implementation reports and reviews in
+loader and native error transport have bounded independent acceptance.
+Refer to the implementation reports and reviews in
 `docs/migration/` for the exact checks and current findings.
 
 Loading is explicitly unsafe for a trusted native library. Prefix validation
@@ -40,5 +40,23 @@ Those native behaviors must be preserved through an eventual thin binding;
 they are not authority to reimplement backend algorithms in Rust.
 
 Current Windows C fixtures prove bounded ABI, call, and cleanup paths. They
-do not prove real PJRT backend execution, Unix runtime behavior, clients,
+do not prove real PJRT backend execution, Unix runtime behavior, real CPU clients,
 buffers, compilation, or Python-free construction of a complete native backend.
+
+## Integrated client and device slice
+
+Source checkpoint `6acf2d6` integrates the reviewed direct client/device API
+prefix through byte 296 on the audited 64-bit layout. Client creation,
+destruction, key-value callbacks, platform/process/version metadata, device
+enumeration/lookup and device-description/addressability operations have
+header-based C fixtures and fresh workspace gates. Callback errors follow the
+confirmed diagnostic-termination policy when the native error factory is
+malformed; Rust must not return false success or use a foreign allocator.
+
+Client and device handles share an `Rc` owner. Devices retain the client,
+callback state and DLL lease until final destruction; metadata cache guards
+are released before foreign calls/destruction. This is not permission to add
+`Send`/`Sync` to native owners or weaken the core value bounds. Native buffers,
+events, executables, Python-wrapper orchestration and real backend execution
+remain active. Fixture results are not a substitute for the selected Windows
+CPU DLL and its dependency/build/runtime evidence.
