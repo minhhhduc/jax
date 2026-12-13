@@ -1328,6 +1328,76 @@ pub fn _get_prime_factors(mut x: BigInt) -> Result<Vec<BigInt>, SourceError> {
     Ok(factors)
 }
 
+/// Assign logical axes to a physical torus while allowing physical-axis splits.
+pub fn _create_device_mesh_for_nd_torus_splitting_axes<S, D>(
+    physical_mesh: &DeviceGrid<D>,
+    mesh_shape: &S,
+) -> Result<(DeviceGrid<D>, Array2<i64>), SourceError>
+where
+    S: MeshShapeInput + ?Sized,
+    D: Clone,
+{
+    let physical_shape = physical_mesh.shape();
+    let logical_shape = mesh_shape.shape_values()?;
+    let physical_device_count = physical_shape
+        .iter()
+        .fold(BigInt::from(1_u8), |product, &dimension| {
+            product * BigInt::from(dimension)
+        });
+    let logical_device_count = logical_shape
+        .iter()
+        .cloned()
+        .fold(BigInt::from(1_u8), |product, dimension| product * dimension);
+    if physical_device_count != logical_device_count {
+        let physical_shape = physical_shape
+            .iter()
+            .copied()
+            .map(BigInt::from)
+            .collect::<Vec<_>>();
+        return Err(value_error(format!(
+            "The number of devices in physical mesh {} does not match the number of devices in logical mesh {}.",
+            shape_tuple(&physical_shape),
+            shape_tuple(&logical_shape)
+        )));
+    }
+
+    let mut assignment = Array2::from_elem((physical_shape.len(), logical_shape.len()), 1_i64);
+    for logical_axis in (0..logical_shape.len()).rev() {
+        let logical_axis_size = logical_shape[logical_axis].clone();
+        let mut best_assignment = None;
+        for candidate in _enumerate_feasible_logical_axis_assignments(
+            physical_shape,
+            &assignment,
+            logical_axis_size,
+        ) {
+            let candidate = candidate?;
+            let is_better = match best_assignment.as_ref() {
+                None => true,
+                Some(best) => _prefer_first_logical_axis_assignment(
+                    &candidate,
+                    best,
+                    physical_shape,
+                    &assignment,
+                )?,
+            };
+            if is_better {
+                best_assignment = Some(candidate);
+            }
+        }
+        let best_assignment = best_assignment.ok_or_else(|| {
+            assertion_error(format!(
+                "no feasible assignment for logical axis {logical_axis}"
+            ))
+        })?;
+        for (physical_axis, &value) in best_assignment.iter().enumerate() {
+            assignment[(physical_axis, logical_axis)] = value;
+        }
+    }
+
+    let logical_mesh = _generate_logical_mesh(physical_mesh, &logical_shape, &assignment)?;
+    Ok((logical_mesh, assignment))
+}
+
 /// Return whether the first logical-axis assignment is preferred by JAX's
 /// split-axis heuristics.
 ///
