@@ -6,6 +6,34 @@ or whole-project completion.
 
 ## Current assignments
 
+- `json_fix` fixes the four independently reviewed SourceMap JSON defects in
+  `.worktrees/sourcemap-json-compat`: UTF-16 object keys, exact numeric equality,
+  mappings errors, and malformed-number/codepoint diagnostics.
+- `integrate_enumerator` combines the accepted enumerator/warning-lock fix and
+  SourceMap mapping-line stop slice in a new isolated integration worktree,
+  preserving the already integrated mesh assignment helpers.
+- `cleanup_builds` removes only verified obsolete, rebuildable secondary target
+  outputs. Sources, Git refs, active targets and native provenance caches remain.
+- Root manages acceptance, Git/GitHub checkpoints and canonical graph states.
+
+All three workers use GPT-5.6 Luna with high reasoning. Source checkpoint
+`eb13c6e` passes 596 workspace tests, strict Clippy and formatting, with 149
+unchanged source hashes. The isolated index retains 133 Rust files, 456 indexed
+files and 8,893 nodes. The current canonical working graph has 351 deactive
+nodes and 331 deactive edges; all remaining scope stays active.
+
+Tracking draft: https://github.com/minhhhduc/jax/pull/3. The source checkpoint
+and documentation are pushed on `work/jax-0.12.1-port`; main remains unchanged.
+Windows CPU uses GCC/G++ and unchanged original native source/build files.
+Earlier MSVC/setup or native export patch proposals are superseded and must
+not be executed. A real native backend remains unverified.
+
+## Historical source-native dispatch
+
+The following snapshot predates the 596-test checkpoint and current workers.
+
+### Earlier assignments
+
 Dispatch after the 582-test integrated checkpoint:
 
 - `dataclass_final_review` prepares pinned source/tool prerequisites for the
