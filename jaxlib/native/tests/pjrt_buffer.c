@@ -38,6 +38,7 @@ static int destroy_calls;
 static int delete_calls;
 static int client_destroy_calls;
 static int error_destroy_calls;
+static int forbidden_after_delete_calls;
 
 static void error_destroy(PJRT_Error* raw) {
   (void)raw;
@@ -228,6 +229,10 @@ static PJRT_Error* buffer_element_type(PJRT_Buffer_ElementType_Args* args) {
   if (args == NULL || args->struct_size < PJRT_Buffer_ElementType_Args_STRUCT_SIZE)
     return make_error("short element type args");
   if (mode == 1) return make_error("element type failed");
+  if (buffer_state.deleted) {
+    ++forbidden_after_delete_calls;
+    return make_error("element type after delete");
+  }
   args->type = mode == 2 ? (PJRT_Buffer_Type)999 : buffer_state.type;
   return NULL;
 }
@@ -238,6 +243,10 @@ static PJRT_Error* buffer_dimensions(PJRT_Buffer_Dimensions_Args* args) {
     args->dims = NULL;
     args->num_dims = 2;
   } else {
+    if (buffer_state.deleted) {
+      ++forbidden_after_delete_calls;
+      return make_error("dimensions after delete");
+    }
     args->dims = buffer_state.dims;
     args->num_dims = buffer_state.num_dims;
   }
@@ -247,6 +256,10 @@ static PJRT_Error* buffer_size(PJRT_Buffer_OnDeviceSizeInBytes_Args* args) {
   if (args == NULL || args->struct_size < PJRT_Buffer_OnDeviceSizeInBytes_Args_STRUCT_SIZE)
     return make_error("short buffer size args");
   if (mode == 4) return make_error("buffer size failed");
+  if (buffer_state.deleted) {
+    ++forbidden_after_delete_calls;
+    return make_error("buffer size after delete");
+  }
   args->on_device_size_in_bytes = buffer_state.size;
   return NULL;
 }
@@ -255,6 +268,10 @@ static PJRT_Error* buffer_delete(PJRT_Buffer_Delete_Args* args) {
     return make_error("short buffer delete args");
   ++delete_calls;
   if (mode == 5) return make_error("buffer delete failed");
+  if (buffer_state.deleted) {
+    ++forbidden_after_delete_calls;
+    return make_error("delete after delete");
+  }
   buffer_state.deleted = 1;
   return NULL;
 }
@@ -311,6 +328,7 @@ EXPORT void pjrt_buffer_fixture_reset(void) {
   delete_calls = 0;
   client_destroy_calls = 0;
   error_destroy_calls = 0;
+  forbidden_after_delete_calls = 0;
   buffer_state.type = PJRT_Buffer_Type_F32;
   buffer_state.dims[0] = 2;
   buffer_state.dims[1] = 3;
@@ -332,6 +350,9 @@ EXPORT int pjrt_buffer_fixture_destroy_calls(void) { return destroy_calls; }
 EXPORT int pjrt_buffer_fixture_delete_calls(void) { return delete_calls; }
 EXPORT int pjrt_buffer_fixture_client_destroy_calls(void) { return client_destroy_calls; }
 EXPORT int pjrt_buffer_fixture_error_destroy_calls(void) { return error_destroy_calls; }
+EXPORT int pjrt_buffer_fixture_forbidden_after_delete_calls(void) {
+  return forbidden_after_delete_calls;
+}
 EXPORT size_t pjrt_buffer_fixture_api_sizeof(void) { return sizeof(PJRT_Api); }
 EXPORT size_t pjrt_buffer_fixture_buffer_destroy_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_Buffer_Destroy);

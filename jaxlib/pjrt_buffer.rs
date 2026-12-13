@@ -275,6 +275,9 @@ pub enum PjrtBufferError {
     Api(PjrtBufferApiError),
     Client(PjrtClientError),
     NullBuffer,
+    Deleted {
+        operation: &'static str,
+    },
     InvalidElementType {
         raw: i32,
     },
@@ -290,6 +293,9 @@ impl fmt::Display for PjrtBufferError {
             Self::Api(error) => error.fmt(f),
             Self::Client(error) => error.fmt(f),
             Self::NullBuffer => f.write_str("PJRT buffer pointer is null"),
+            Self::Deleted { operation } => {
+                write!(f, "PJRT buffer is deleted; {operation} is unavailable")
+            }
             Self::InvalidElementType { raw } => {
                 write!(f, "PJRT buffer returned unknown element type {raw}")
             }
@@ -418,7 +424,9 @@ impl PjrtBuffer {
     ///
     /// `buffer` must be a live PJRT buffer owned by `client`, must not already
     /// be owned by another Rust handle, and must remain valid until this handle
-    /// destroys it. The native implementation must not unwind through PJRT.
+    /// destroys it. Ownership transfers to the returned handle only on `Ok`;
+    /// on `Err`, the caller retains ownership of the raw pointer. The native
+    /// implementation must not unwind through PJRT.
     pub unsafe fn from_raw(
         client: &PjrtClient,
         buffer: *mut PJRT_Buffer,
@@ -442,6 +450,7 @@ impl PjrtBuffer {
     }
 
     pub fn element_type(&self) -> Result<PjrtBufferType, PjrtBufferError> {
+        self.ensure_live("buffer_element_type")?;
         let mut args = PJRT_Buffer_ElementType_Args {
             struct_size: PJRT_BUFFER_ELEMENT_TYPE_ARGS_SIZE,
             extension_start: ptr::null_mut(),
@@ -457,6 +466,7 @@ impl PjrtBuffer {
     }
 
     pub fn dimensions(&self) -> Result<Vec<i64>, PjrtBufferError> {
+        self.ensure_live("buffer_dimensions")?;
         let mut args = PJRT_Buffer_Dimensions_Args {
             struct_size: PJRT_BUFFER_DIMENSIONS_ARGS_SIZE,
             extension_start: ptr::null_mut(),
@@ -470,6 +480,7 @@ impl PjrtBuffer {
     }
 
     pub fn on_device_size_in_bytes(&self) -> Result<usize, PjrtBufferError> {
+        self.ensure_live("buffer_on_device_size_in_bytes")?;
         let mut args = PJRT_Buffer_OnDeviceSizeInBytes_Args {
             struct_size: PJRT_BUFFER_ON_DEVICE_SIZE_ARGS_SIZE,
             extension_start: ptr::null_mut(),
@@ -485,6 +496,9 @@ impl PjrtBuffer {
     }
 
     pub fn delete(&self) -> Result<(), PjrtBufferError> {
+        if self.is_deleted()? {
+            return Ok(());
+        }
         let mut args = PJRT_Buffer_Delete_Args {
             struct_size: PJRT_BUFFER_DELETE_ARGS_SIZE,
             extension_start: ptr::null_mut(),
@@ -492,6 +506,13 @@ impl PjrtBuffer {
         };
         self.client
             .call_operation(self.operations.delete, &mut args, "buffer_delete")?;
+        Ok(())
+    }
+
+    fn ensure_live(&self, operation: &'static str) -> Result<(), PjrtBufferError> {
+        if self.is_deleted()? {
+            return Err(PjrtBufferError::Deleted { operation });
+        }
         Ok(())
     }
 

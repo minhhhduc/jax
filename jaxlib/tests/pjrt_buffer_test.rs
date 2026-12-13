@@ -203,6 +203,33 @@ fn buffer_metadata_delete_and_leases_copy_borrowed_outputs() {
         1
     );
     assert!(matches!(
+        buffer.element_type(),
+        Err(PjrtBufferError::Deleted {
+            operation: "buffer_element_type"
+        })
+    ));
+    assert!(matches!(
+        buffer.dimensions(),
+        Err(PjrtBufferError::Deleted {
+            operation: "buffer_dimensions"
+        })
+    ));
+    assert!(matches!(
+        buffer.on_device_size_in_bytes(),
+        Err(PjrtBufferError::Deleted {
+            operation: "buffer_on_device_size_in_bytes"
+        })
+    ));
+    buffer.delete().unwrap();
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_delete_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_forbidden_after_delete_calls\0") },
+        0
+    );
+    assert!(matches!(
         loader.close(),
         Err(PjrtLoaderError::ActiveLeases { .. })
     ));
@@ -270,6 +297,9 @@ fn buffer_native_errors_are_converted_through_the_same_api() {
     ));
     unsafe { fixture.set_mode(5) };
     assert!(matches!(buffer.delete(), Err(PjrtBufferError::Client(_))));
+    unsafe { fixture.set_mode(0) };
+    assert!(!buffer.is_deleted().unwrap());
+    assert_eq!(buffer.element_type().unwrap(), PjrtBufferType::F32);
     assert_eq!(
         unsafe { fixture.count(b"pjrt_buffer_fixture_error_destroy_calls\0") },
         3
