@@ -1,15 +1,57 @@
-use std::sync::Arc;
+use std::cell::RefCell;
+use std::rc::Rc;
 
-use jax::_src::core::SourceErrorClass;
+use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::mesh_utils::{
     _create_device_mesh_for_nd_torus, _create_device_mesh_for_nd_torus_with_options, DeviceGrid,
-    MeshShapeInput,
+    DeviceKindInput, MeshShapeInput,
 };
 use num_bigint::BigInt;
 
-fn grid(shape: &[usize]) -> DeviceGrid<Arc<usize>> {
+enum KindState {
+    Missing,
+    Kind(String),
+    Error(SourceErrorClass, String),
+}
+
+struct Handle {
+    id: usize,
+    kind: Rc<RefCell<KindState>>,
+}
+
+impl Handle {
+    fn plain(id: usize) -> Self {
+        Self {
+            id,
+            kind: Rc::new(RefCell::new(KindState::Missing)),
+        }
+    }
+
+    fn with_kind(id: usize, kind: &str) -> Self {
+        Self {
+            id,
+            kind: Rc::new(RefCell::new(KindState::Kind(kind.to_owned()))),
+        }
+    }
+}
+
+impl DeviceKindInput for Handle {
+    fn device_kind(&self) -> Result<Option<String>, SourceError> {
+        match &*self.kind.borrow() {
+            KindState::Missing => Ok(None),
+            KindState::Kind(kind) => Ok(Some(kind.clone())),
+            KindState::Error(class, message) => Err(SourceError::new(*class, message.clone())),
+        }
+    }
+}
+
+fn grid(shape: &[usize]) -> DeviceGrid<Rc<Handle>> {
     let len = shape.iter().product();
-    DeviceGrid::from_vec((0..len).map(Arc::new).collect(), shape).unwrap()
+    DeviceGrid::from_vec(
+        (0..len).map(|id| Rc::new(Handle::plain(id))).collect(),
+        shape,
+    )
+    .unwrap()
 }
 
 fn expected_assignment(shape: &[usize], axes: &[&[usize]]) -> ndarray::Array2<i64> {
@@ -91,7 +133,7 @@ fn unsplit_preserves_device_identity_through_view_reshape() {
         output
             .iter()
             .zip(source.iter())
-            .all(|(actual, expected)| Arc::ptr_eq(actual, expected))
+            .all(|(actual, expected)| Rc::ptr_eq(actual, expected) && actual.id == expected.id)
     );
 }
 
@@ -121,14 +163,119 @@ fn v7_priority_uses_core_axis_only_when_metadata_is_present() {
     let (_, plain_assignment) = _create_device_mesh_for_nd_torus(&plain, &[2, 8]).unwrap();
     assert_eq!(plain_assignment[(3, 1)], 1);
 
-    let v7 = DeviceGrid::from_vec_with_device_kind(
-        (0..16).map(Arc::new).collect(),
+    let v7 = DeviceGrid::from_vec(
+        (0..16)
+            .map(|id| Rc::new(Handle::with_kind(id, "TPU7x")))
+            .collect(),
         &[2, 2, 2, 2],
-        Some("TPU7x".to_owned()),
     )
     .unwrap();
     let (_, v7_assignment) = _create_device_mesh_for_nd_torus(&v7, &[2, 8]).unwrap();
     assert_eq!(v7_assignment[(3, 1)], 2);
+}
+
+#[test]
+fn v7_metadata_is_read_from_the_current_first_handle_after_gather_and_set() {
+    let handles = (0..16)
+        .map(|id| {
+            Rc::new(if id == 0 {
+                Handle::plain(id)
+            } else {
+                Handle::with_kind(id, "TPU7")
+            })
+        })
+        .collect::<Vec<_>>();
+    let physical = DeviceGrid::from_vec(handles, &[2, 2, 2, 2]).unwrap();
+    let (_, before) = _create_device_mesh_for_nd_torus(&physical, &[2, 8]).unwrap();
+    assert_eq!(before[(3, 1)], 1);
+
+    let gathered = physical.gather_axis(0, &[1, 0]).unwrap();
+    let (_, gathered_assignment) = _create_device_mesh_for_nd_torus(&gathered, &[2, 8]).unwrap();
+    assert_eq!(gathered_assignment[(3, 1)], 2);
+
+    physical
+        .set(&[0, 0, 0, 0], Rc::new(Handle::with_kind(100, "TPU7x")))
+        .unwrap();
+    let (_, set_assignment) = _create_device_mesh_for_nd_torus(&physical, &[2, 8]).unwrap();
+    assert_eq!(set_assignment[(3, 1)], 2);
+}
+
+#[test]
+fn v7_metadata_getter_errors_propagate_and_empty_flat_zero_is_index_error() {
+    let error_state = Rc::new(RefCell::new(KindState::Error(
+        SourceErrorClass::RuntimeError,
+        "device_kind getter failed".to_owned(),
+    )));
+    let error_grid = DeviceGrid::from_vec(
+        (0..16)
+            .map(|id| {
+                Rc::new(if id == 0 {
+                    Handle {
+                        id,
+                        kind: Rc::clone(&error_state),
+                    }
+                } else {
+                    Handle::plain(id)
+                })
+            })
+            .collect(),
+        &[2, 2, 2, 2],
+    )
+    .unwrap();
+    let error = _create_device_mesh_for_nd_torus(&error_grid, &[2, 8]).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::RuntimeError);
+    assert_eq!(error.message, "device_kind getter failed");
+
+    let empty = DeviceGrid::<Rc<Handle>>::from_vec(Vec::new(), &[0, 2, 2, 2]).unwrap();
+    let error = _create_device_mesh_for_nd_torus(&empty, &[1]).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::IndexError);
+    assert_eq!(
+        error.message,
+        "index 0 is out of bounds for axis 0 with size 0"
+    );
+}
+
+struct ShapeMutatesKind {
+    values: Vec<BigInt>,
+    state: Rc<RefCell<KindState>>,
+}
+
+impl MeshShapeInput for ShapeMutatesKind {
+    fn shape_len(&self) -> Result<usize, SourceError> {
+        Ok(self.values.len())
+    }
+
+    fn shape_at(&self, index: usize) -> Result<BigInt, SourceError> {
+        let value = self.values[index].clone();
+        *self.state.borrow_mut() = KindState::Error(
+            SourceErrorClass::RuntimeError,
+            "device_kind getter failed after shape traversal".to_owned(),
+        );
+        Ok(value)
+    }
+}
+
+#[test]
+fn v7_metadata_getter_runs_after_initial_shape_traversal() {
+    let state = Rc::new(RefCell::new(KindState::Kind("TPU7x".to_owned())));
+    let first = Rc::new(Handle {
+        id: 0,
+        kind: Rc::clone(&state),
+    });
+    let handles = std::iter::once(first)
+        .chain((1..16).map(|id| Rc::new(Handle::plain(id))))
+        .collect::<Vec<_>>();
+    let physical = DeviceGrid::from_vec(handles, &[2, 2, 2, 2]).unwrap();
+    let shape = ShapeMutatesKind {
+        values: vec![BigInt::from(2_u8), BigInt::from(8_u8)],
+        state,
+    };
+    let error = _create_device_mesh_for_nd_torus(&physical, &shape).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::RuntimeError);
+    assert_eq!(
+        error.message,
+        "device_kind getter failed after shape traversal"
+    );
 }
 
 #[test]
@@ -168,8 +315,8 @@ fn unsplit_reads_live_shape_once_for_assignment_and_again_for_reshape() {
         accesses: std::cell::Cell::new(0),
     };
     let _ = _create_device_mesh_for_nd_torus(&physical, &shape).unwrap();
-    assert_eq!(shape.lengths.get(), 2);
-    assert_eq!(shape.accesses.get(), 4);
+    assert_eq!(shape.lengths.get(), 4);
+    assert_eq!(shape.accesses.get(), 6);
 }
 
 #[test]

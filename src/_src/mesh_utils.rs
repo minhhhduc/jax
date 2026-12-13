@@ -7,6 +7,7 @@
 use std::cell::RefCell;
 use std::fmt;
 use std::rc::Rc;
+use std::sync::Arc;
 
 use ndarray::{Array1, Array2, ArrayView, Axis, IxDyn, ShapeBuilder, Slice};
 use num_bigint::BigInt;
@@ -44,12 +45,25 @@ pub struct DeviceGrid<D> {
     offset: usize,
     shape: Vec<usize>,
     strides: Vec<isize>,
-    /// Optional source-level metadata for `physical_mesh.flat[0]`.
-    ///
-    /// The Python helper uses `getattr(..., 'device_kind', None)`.  Keeping
-    /// this as an explicit optional field means an unannotated host handle is
-    /// represented as absent metadata rather than guessed from `D`.
-    device_kind: Option<String>,
+}
+
+/// Fallible per-handle metadata seam for source `getattr(device, ...)` reads.
+/// `None` models a missing attribute; implementations must propagate other
+/// source-level failures instead of converting them to an unknown kind.
+pub trait DeviceKindInput {
+    fn device_kind(&self) -> Result<Option<String>, SourceError>;
+}
+
+impl<T: DeviceKindInput + ?Sized> DeviceKindInput for Rc<T> {
+    fn device_kind(&self) -> Result<Option<String>, SourceError> {
+        (**self).device_kind()
+    }
+}
+
+impl<T: DeviceKindInput + ?Sized> DeviceKindInput for Arc<T> {
+    fn device_kind(&self) -> Result<Option<String>, SourceError> {
+        (**self).device_kind()
+    }
 }
 
 impl<D> Clone for DeviceGrid<D> {
@@ -59,7 +73,6 @@ impl<D> Clone for DeviceGrid<D> {
             offset: self.offset,
             shape: self.shape.clone(),
             strides: self.strides.clone(),
-            device_kind: self.device_kind.clone(),
         }
     }
 }
@@ -534,7 +547,6 @@ impl<D> DeviceGrid<D> {
             offset: 0,
             shape: shape.to_vec(),
             strides: c_strides(shape),
-            device_kind: None,
         };
         grid.validate_layout()?;
         Ok(grid)
@@ -558,32 +570,31 @@ impl<D> DeviceGrid<D> {
             offset,
             shape: shape.to_vec(),
             strides: strides.to_vec(),
-            device_kind: None,
         };
         grid.validate_layout()?;
         Ok(grid)
     }
 
-    /// Build a grid while retaining the optional kind of its first source
-    /// device.  This is the narrow metadata seam used by the v7 torus
-    /// priority rule; it does not inspect or infer anything from `D`.
-    pub fn from_vec_with_device_kind(
-        values: Vec<D>,
-        shape: &[usize],
-        device_kind: Option<String>,
-    ) -> Result<Self, SourceError> {
-        let mut grid = Self::from_vec(values, shape)?;
-        grid.device_kind = device_kind;
-        Ok(grid)
-    }
-
-    /// Return the source-level kind of the first physical device, if known.
-    pub fn first_device_kind(&self) -> Result<Option<String>, SourceError> {
-        Ok(self.device_kind.clone())
-    }
-
     pub fn shape(&self) -> &[usize] {
         &self.shape
+    }
+
+    /// Clone the current flat-zero handle while the storage borrow is held
+    /// only for this lookup. Callers perform fallible metadata access after
+    /// this method returns, outside the `RefCell` guard.
+    pub fn first_handle(&self) -> Result<Rc<D>, SourceError> {
+        self.validate_layout()?;
+        let storage = self.storage.borrow();
+        self.view(&storage.values)?
+            .iter()
+            .next()
+            .cloned()
+            .ok_or_else(|| {
+                index_error(format!(
+                    "index 0 is out of bounds for axis 0 with size {}",
+                    self.len()
+                ))
+            })
     }
 
     pub fn strides(&self) -> &[isize] {
@@ -760,7 +771,6 @@ impl<D> DeviceGrid<D> {
                 offset: self.offset,
                 shape: requested,
                 strides,
-                device_kind: self.device_kind.clone(),
             });
         }
         drop(storage);
@@ -791,7 +801,6 @@ impl<D> DeviceGrid<D> {
             offset: self.offset,
             shape,
             strides,
-            device_kind: self.device_kind.clone(),
         };
         result.validate_layout()?;
         Ok(result)
@@ -1230,7 +1239,7 @@ where
         .into_iter()
         .map(|slot| slot.expect("hole check completed"))
         .collect::<Vec<_>>();
-    DeviceGrid::from_vec_with_device_kind(values, &output_shape, Some(device_kind))
+    DeviceGrid::from_vec(values, &output_shape)
 }
 
 /// Create a device mesh for the source TPU7x/TPU7 small topologies.
@@ -1462,7 +1471,7 @@ pub fn _create_device_mesh_for_nd_torus<S, D>(
 ) -> Result<(DeviceGrid<D>, ndarray::Array2<i64>), SourceError>
 where
     S: MeshShapeInput + ?Sized,
-    D: Clone,
+    D: Clone + DeviceKindInput,
 {
     _create_device_mesh_for_nd_torus_with_options(physical_mesh, mesh_shape, false)
 }
@@ -1475,19 +1484,22 @@ pub fn _create_device_mesh_for_nd_torus_with_options<S, D>(
 ) -> Result<(DeviceGrid<D>, ndarray::Array2<i64>), SourceError>
 where
     S: MeshShapeInput + ?Sized,
-    D: Clone,
+    D: Clone + DeviceKindInput,
 {
     let physical_shape = physical_mesh.shape().to_vec();
-    let logical_rank = mesh_shape.shape_len()?;
-    let logical_shape = (0..logical_rank)
-        .map(|index| mesh_shape.shape_at(index))
-        .collect::<Result<Vec<_>, _>>()?;
+    // The source first builds an assignment list by traversing the live
+    // sequence, then separately enumerates it after the metadata branch.
+    // Keep these phases independent; stateful providers can change or fail
+    // between them.
+    let initial_shape = mesh_shape.shape_values()?;
+    let initial_rank = initial_shape.len();
 
     // Match the source short-circuit: no device metadata is read for a
     // non-four-dimensional mesh.  Unknown metadata means the priority map is
     // absent, exactly like getattr(device, "device_kind", None).
     let priority_map = if physical_shape.len() == 4 {
-        match physical_mesh.first_device_kind()? {
+        let first_handle = physical_mesh.first_handle()?;
+        match first_handle.device_kind()? {
             Some(kind) if kind == _TPU_7X || kind == _TPU_7 => Some([1_usize, 2, 3, 0]),
             _ => None,
         }
@@ -1495,9 +1507,10 @@ where
         None
     };
 
+    let logical_shape = mesh_shape.shape_values()?;
     let mut assignable_physical_mesh = physical_shape.clone();
-    let mut axis_assignment = vec![Vec::<usize>::new(); logical_rank];
-    for logical_axis_index in (0..logical_rank).rev() {
+    let mut axis_assignment = vec![Vec::<usize>::new(); initial_rank];
+    for logical_axis_index in (0..logical_shape.len()).rev() {
         let logical_axis_size = &logical_shape[logical_axis_index];
         let mut assigned = false;
         for num_axes in (1..=physical_shape.len()).rev() {
@@ -1526,7 +1539,10 @@ where
                         product * BigInt::from(assignable_physical_mesh[index])
                     });
                 if candidate_product == *logical_axis_size {
-                    axis_assignment[logical_axis_index] = candidate.clone();
+                    *axis_assignment
+                        .get_mut(logical_axis_index)
+                        .ok_or_else(|| index_error("list assignment index out of range"))? =
+                        candidate.clone();
                     for &index in &candidate {
                         assignable_physical_mesh[index] = 0;
                     }
@@ -1553,9 +1569,13 @@ where
     }
 
     let mut transpose = Vec::new();
-    let mut assignment = ndarray::Array2::from_elem((physical_shape.len(), logical_rank), 1_i64);
+    let output_rank = mesh_shape.shape_len()?;
+    let mut assignment = ndarray::Array2::from_elem((physical_shape.len(), output_rank), 1_i64);
     for (logical_axis, physical_axes) in axis_assignment.iter().enumerate() {
         for &physical_axis in physical_axes {
+            if logical_axis >= output_rank {
+                return Err(index_error("index out of bounds"));
+            }
             assignment[(physical_axis, logical_axis)] =
                 i64::try_from(physical_shape[physical_axis]).map_err(|_| {
                     overflow_error("Python integer too large to convert to NumPy int64")
