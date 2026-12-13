@@ -21,6 +21,7 @@ use std::sync::{Arc, RwLock};
 
 use crate::_src::core::{SharedList, SourceError, SourceErrorClass};
 use crate::_src::deprecations::python_repr;
+pub use jax_macros::dataclass;
 use num_bigint::{BigInt, Sign};
 
 /// A raw source-map segment. Source annotations do not validate its length.
@@ -169,6 +170,7 @@ where
 
 /// A source map's JSON fields and decoded mappings.
 #[derive(Clone)]
+#[dataclass(frozen, slots, init = preserve, eq = preserve, hash = preserve, repr = preserve)]
 pub struct SourceMap {
     version: BigInt,
     sources: SourceSequence<String>,
@@ -377,6 +379,8 @@ pub enum SourceMapError {
     InvalidJsonField(&'static str),
     /// A JSON version was not an exact arbitrary-precision integer.
     InvalidVersion,
+    /// A source-facing protocol error from a builder operation.
+    Source(SourceError),
 }
 
 impl PartialEq for SourceMapError {
@@ -390,6 +394,9 @@ impl PartialEq for SourceMapError {
             (Self::InvalidSegmentLength(left), Self::InvalidSegmentLength(right)) => left == right,
             (Self::InvalidJsonField(left), Self::InvalidJsonField(right)) => left == right,
             (Self::Json(left), Self::Json(right)) => left.to_string() == right.to_string(),
+            (Self::Source(left), Self::Source(right)) => {
+                left.class == right.class && left.message == right.message
+            }
             _ => false,
         }
     }
@@ -412,11 +419,35 @@ impl fmt::Display for SourceMapError {
             Self::Json(error) => error.fmt(formatter),
             Self::InvalidJsonField(field) => write!(formatter, "invalid JSON field {field}"),
             Self::InvalidVersion => formatter.write_str("source-map version is not an integer"),
+            Self::Source(error) => error.fmt(formatter),
         }
     }
 }
 
-impl std::error::Error for SourceMapError {}
+impl std::error::Error for SourceMapError {
+    fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::Source(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl From<SourceError> for SourceMapError {
+    fn from(error: SourceError) -> Self {
+        Self::Source(error)
+    }
+}
+
+impl SourceMapError {
+    /// Returns the source-facing error when this adapter carries one.
+    pub fn source_error(&self) -> Option<&SourceError> {
+        match self {
+            Self::Source(error) => Some(error),
+            _ => None,
+        }
+    }
+}
 
 impl From<serde_json::Error> for SourceMapError {
     fn from(error: serde_json::Error) -> Self {
@@ -687,6 +718,10 @@ impl Default for MappingsGenerator {
     }
 }
 
+fn builder_source_error(class: SourceErrorClass, message: impl Into<String>) -> SourceMapError {
+    SourceError::new(class, message).into()
+}
+
 impl MappingsGenerator {
     /// Creates an empty mapping builder.
     pub fn new() -> Self {
@@ -711,16 +746,23 @@ impl MappingsGenerator {
         self.current_group = Some(group);
     }
 
-    /// Adds an absolute one-, four-, or five-field segment.
+    /// Adds an absolute raw segment, preserving source indexing and failure order.
     pub fn new_segment(&mut self, segment: &[BigInt]) -> Result<(), SourceMapError> {
-        if !matches!(segment.len(), 1 | 4 | 5) {
-            return Err(SourceMapError::InvalidSegmentLength(segment.len()));
+        if segment.is_empty() {
+            return Err(builder_source_error(SourceErrorClass::AssertionError, ""));
         }
-        let group = self
-            .current_group
-            .clone()
-            .ok_or(SourceMapError::MissingGroup)?;
-        let last_col = self.last_col.clone().ok_or(SourceMapError::MissingGroup)?;
+        let group = self.current_group.clone().ok_or_else(|| {
+            builder_source_error(
+                SourceErrorClass::RuntimeError,
+                "No current group. Forgot to call new_group()?",
+            )
+        })?;
+        let last_col = self.last_col.clone().ok_or_else(|| {
+            builder_source_error(
+                SourceErrorClass::RuntimeError,
+                "No current group. Forgot to call new_group()?",
+            )
+        })?;
         let mut relative = Vec::with_capacity(segment.len());
         relative.push(segment[0].clone() - last_col);
         self.last_col = Some(segment[0].clone());
@@ -731,17 +773,39 @@ impl MappingsGenerator {
             return Ok(());
         }
 
-        let source = segment[1].clone() - &self.last_source;
-        self.last_source = segment[1].clone();
-        let source_line = segment[2].clone() - &self.last_source_line;
-        self.last_source_line = segment[2].clone();
-        let source_col = segment[3].clone() - &self.last_source_col;
-        self.last_source_col = segment[3].clone();
+        let source_value = segment.get(1).ok_or_else(|| {
+            builder_source_error(SourceErrorClass::IndexError, "tuple index out of range")
+        })?;
+        let source = source_value.clone() - &self.last_source;
+        self.last_source = source_value.clone();
+        let source_line_value = segment.get(2).ok_or_else(|| {
+            builder_source_error(SourceErrorClass::IndexError, "tuple index out of range")
+        })?;
+        let source_line = source_line_value.clone() - &self.last_source_line;
+        self.last_source_line = source_line_value.clone();
+        let source_col_value = segment.get(3).ok_or_else(|| {
+            builder_source_error(SourceErrorClass::IndexError, "tuple index out of range")
+        })?;
+        let source_col = source_col_value.clone() - &self.last_source_col;
+        self.last_source_col = source_col_value.clone();
         relative.extend([source, source_line, source_col]);
-        if segment.len() == 5 {
-            let name = segment[4].clone() - &self.last_name;
-            self.last_name = segment[4].clone();
-            relative.push(name);
+        if segment.len() == 4 {
+            group
+                .push(relative)
+                .expect("generator groups must remain list-backed");
+            return Ok(());
+        }
+        let name_value = segment.get(4).ok_or_else(|| {
+            builder_source_error(SourceErrorClass::IndexError, "tuple index out of range")
+        })?;
+        let name = name_value.clone() - &self.last_name;
+        self.last_name = name_value.clone();
+        relative.push(name);
+        if segment.len() > 5 {
+            return Err(builder_source_error(
+                SourceErrorClass::AssertionError,
+                "invalid segment",
+            ));
         }
         group
             .push(relative)
