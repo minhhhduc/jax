@@ -5,6 +5,16 @@
 //! forms have one validation and evaluation path.
 
 #[macro_export]
+macro_rules! either_left {
+    ($value:expr $(,)?) => {{ $crate::_src::util::either_left($value) }};
+}
+
+#[macro_export]
+macro_rules! either_right {
+    ($value:expr $(,)?) => {{ $crate::_src::util::either_right($value) }};
+}
+
+#[macro_export]
 macro_rules! _original_func {
     ($callable:expr $(,)?) => {{ $crate::_src::util::_original_func($callable) }};
 }
@@ -173,9 +183,9 @@ macro_rules! py_args_filter_with_mask {
 
 pub use crate::{
     _original_func, canonicalize_axis, canonicalize_axis_tuple, ceil_of_ratio, concatenate,
-    fallible_ordered_set, flatten, fun_name, fun_qual_name, maybe_named_axis, merge_lists,
-    ordered_set, ordered_set_protocol, partition_list, pprint_bytes, py_args_filter_with_mask,
-    py_args_map, py_args_map2, split_list, split_list_checked, stable_unique,
-    stable_unique_fallible, stable_unique_protocol, subs_list, subs_list2, subvals, tuple_delete,
-    tuple_insert, tuple_update, unflatten, unzip2, unzip3, wrap_name,
+    either_left, either_right, fallible_ordered_set, flatten, fun_name, fun_qual_name,
+    maybe_named_axis, merge_lists, ordered_set, ordered_set_protocol, partition_list, pprint_bytes,
+    py_args_filter_with_mask, py_args_map, py_args_map2, split_list, split_list_checked,
+    stable_unique, stable_unique_fallible, stable_unique_protocol, subs_list, subs_list2, subvals,
+    tuple_delete, tuple_insert, tuple_update, unflatten, unzip2, unzip3, wrap_name,
 };
