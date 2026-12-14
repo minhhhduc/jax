@@ -7,8 +7,9 @@ use jax::_src::core::{
     AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, DropVar, FlatTreeProvider,
     Inline, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext, JaxprEqnContextManager,
     JaxprEqnContextProvider, JaxprEqnContextStateProvider, Literal, SourceError, SourceErrorClass,
-    Var, VarNameContext, eqn_effects, gensym, new_jaxpr_eqn, positional_effects, primitive,
-    primitive_ref, resolve_input_effects, subst_input_effects, update_xla_metadata_with,
+    Var, VarNameContext, eqn_effects, gensym, join_effects, new_jaxpr_eqn, positional_effects,
+    primitive, primitive_ref, resolve_input_effects, shift_arg_names, subst_input_effects,
+    update_xla_metadata_with,
 };
 use jax::_src::effects::{Effect, EffectValue, Effects, JaxprInputEffectClass};
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
@@ -373,6 +374,17 @@ struct IndexedInputEffect {
 impl Effect for IndexedInputEffect {
     fn jaxpr_input_atom_effect(&self) -> Option<&dyn JaxprInputEffectClass<Input = usize>> {
         Some(self)
+    }
+
+    // Source subclasses inherit value equality on the input.
+    fn value_eq(&self, other: &dyn Effect) -> bool {
+        (other as &dyn Any)
+            .downcast_ref::<Self>()
+            .is_some_and(|other| other.index == self.index)
+    }
+
+    fn value_hash(&self) -> Option<u64> {
+        Some(self.index as u64)
     }
 }
 
@@ -920,4 +932,48 @@ fn inline_enum_matches_source_values_and_messages() {
 
     let error = "never".parse::<Inline>().expect_err("unknown value");
     assert_eq!(error.to_string(), "'never' is not a valid Inline");
+}
+
+#[test]
+fn shift_arg_names_matches_source_boundary_movement() {
+    let info = DebugInfo::new(
+        "jit",
+        "f at t.py:1",
+        Some(vec!["a".to_owned(), "b".to_owned()]),
+        ResultPaths::Unknown,
+    );
+
+    let widened = shift_arg_names(&info, 2);
+    assert_eq!(
+        widened.arg_names().expect("names").as_ref(),
+        &[String::new(), String::new(), "a".to_owned(), "b".to_owned()]
+    );
+
+    let narrowed = shift_arg_names(&info, -1);
+    assert_eq!(
+        narrowed.arg_names().expect("names").as_ref(),
+        &["b".to_owned()]
+    );
+
+    let unchanged = shift_arg_names(&info, 0);
+    assert_eq!(unchanged.arg_names(), info.arg_names());
+
+    let without_names = DebugInfo::new("jit", "f at t.py:1", None, ResultPaths::Unknown);
+    assert!(shift_arg_names(&without_names, 3).arg_names().is_none());
+}
+
+#[test]
+fn join_effects_unions_by_source_equality() {
+    let mut first = Effects::new();
+    first.insert(IndexedInputEffect { index: 0 });
+    let mut second = Effects::new();
+    second.insert(IndexedInputEffect { index: 0 });
+    second.insert(PlainEffect);
+
+    // Value-equal input effects collapse; marker effects keep identity, so two
+    // distinct `PlainEffect` objects would stay separate as in the source set.
+    let joined = join_effects(&[&first, &second]);
+    assert_eq!(joined.len(), 2);
+
+    assert!(join_effects(&[]).is_empty());
 }

@@ -3911,6 +3911,51 @@ pub struct JaxprEqnReplacement {
     pub ctx: Option<OpaqueCoreRef>,
 }
 
+/// Source `_shift_arg_names`: keeps debug argument names aligned with `invars`
+/// as the const/invar boundary moves.
+///
+/// `delta > 0` exposes that many constvars as invars, padded with unnamed
+/// entries; `delta < 0` turns that many leading invars into constvars.
+pub fn shift_arg_names(
+    debug_info: &super::linear_util::DebugInfo,
+    delta: isize,
+) -> super::linear_util::DebugInfo {
+    use super::linear_util::DebugInfoReplacement;
+    if delta == 0 {
+        return debug_info.clone();
+    }
+    let Some(names) = debug_info.arg_names() else {
+        return debug_info.clone();
+    };
+    let shifted: Vec<String> = if delta > 0 {
+        let padding = usize::try_from(delta).expect("positive shift fits usize");
+        std::iter::repeat_n(String::new(), padding)
+            .chain(names.iter().cloned())
+            .collect()
+    } else {
+        let taken = usize::try_from(-delta).expect("negative shift magnitude fits usize");
+        names[names.len().saturating_sub(taken)..].to_vec()
+    };
+    debug_info.replace(DebugInfoReplacement {
+        arg_names: Some(Some(shifted)),
+        ..DebugInfoReplacement::default()
+    })
+}
+
+/// Source `join_effects`: the union of the given effect sets.
+///
+/// Source equality decides membership, matching the `set` union of
+/// heterogeneous `Effect` values.
+pub fn join_effects(effects: &[&Effects]) -> Effects {
+    let mut joined = Effects::new();
+    for set in effects {
+        for value in set.iter() {
+            joined.insert(value.clone());
+        }
+    }
+    joined
+}
+
 /// Source `Inline`: the inlining policy attached to a nested jitted function.
 ///
 /// The source is an `enum.Enum` whose values are the lower-case strings below;
