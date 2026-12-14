@@ -1782,11 +1782,13 @@ pub fn get_axis_env<P: TraceStateProvider>(
 pub fn nonempty_axis_env<P: AxisEnvIntrospectionProvider>(
     context: &TracingContext<P>,
 ) -> Result<bool, TraceContextError<P::Error>> {
-    let axis_env = context.axis_env().map_err(TraceContextError::Config)?;
-    let axis_sizes = context
-        .provider
-        .axis_sizes(&axis_env)
-        .map_err(TraceContextError::Source)?;
+    let axis_sizes = {
+        let axis_env = context.axis_env().map_err(TraceContextError::Config)?;
+        context
+            .provider
+            .axis_sizes(&axis_env)
+            .map_err(TraceContextError::Source)?
+    };
     context
         .provider
         .axis_sizes_truthy(&axis_sizes)
@@ -1797,11 +1799,13 @@ pub fn nonempty_axis_env<P: AxisEnvIntrospectionProvider>(
 pub fn unsafe_get_axis_names<P: AxisEnvIntrospectionProvider>(
     context: &TracingContext<P>,
 ) -> Result<Vec<P::Value>, TraceContextError<P::Error>> {
-    let axis_env = context.axis_env().map_err(TraceContextError::Config)?;
-    let axis_sizes = context
-        .provider
-        .axis_sizes(&axis_env)
-        .map_err(TraceContextError::Source)?;
+    let axis_sizes = {
+        let axis_env = context.axis_env().map_err(TraceContextError::Config)?;
+        context
+            .provider
+            .axis_sizes(&axis_env)
+            .map_err(TraceContextError::Source)?
+    };
     context
         .provider
         .axis_sizes_keys(&axis_sizes)

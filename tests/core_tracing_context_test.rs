@@ -72,6 +72,8 @@ struct AxisNames(Vec<String>);
 struct AxisSizes {
     values: RefCell<Option<Vec<Value>>>,
     truthy: bool,
+    old_env: Weak<String>,
+    observations: Rc<RefCell<Vec<bool>>>,
 }
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -103,6 +105,7 @@ struct ProviderState {
     axis_query_error: Option<(&'static str, SourceErrorClass)>,
     axis_frame_value: Option<Rc<Value>>,
     last_axis_name: Option<Rc<Value>>,
+    axis_replace_env: Option<Value>,
     fail_weak: bool,
     fail_trace_weak: bool,
     fail_weak_equal: bool,
@@ -118,6 +121,7 @@ struct Provider {
     recursion_budget: Rc<RefCell<Option<usize>>>,
     recursion_events: Rc<RefCell<Vec<String>>>,
     next_recursion_id: Cell<usize>,
+    axis_lifetime_observations: Rc<RefCell<Vec<bool>>>,
 }
 
 impl Provider {
@@ -128,6 +132,7 @@ impl Provider {
             recursion_budget: Rc::new(RefCell::new(None)),
             recursion_events: Rc::new(RefCell::new(Vec::new())),
             next_recursion_id: Cell::new(0),
+            axis_lifetime_observations: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -198,6 +203,18 @@ impl Provider {
 
     fn set_axis_frame_value(&self, value: Value) {
         self.state.borrow_mut().axis_frame_value = Some(Rc::new(value));
+    }
+
+    fn set_axis_replacement(&self, value: Value) {
+        self.state.borrow_mut().axis_replace_env = Some(value);
+    }
+
+    fn axis_lifetime_observations(&self) -> Vec<bool> {
+        self.axis_lifetime_observations.borrow().clone()
+    }
+
+    fn clear_axis_lifetime_observations(&self) {
+        self.axis_lifetime_observations.borrow_mut().clear();
     }
 
     fn last_axis_name(&self) -> Option<Value> {
@@ -449,6 +466,18 @@ impl jax::_src::core::AxisEnvIntrospectionProvider for Provider {
     fn axis_sizes(&self, _axis_env: &Self::Value) -> Result<Self::AxisSizes, SourceError> {
         self.record("axis_sizes");
         self.axis_error("attribute")?;
+        let axis_env = value_identity(_axis_env);
+        let replacement = self.state.borrow_mut().axis_replace_env.take();
+        if let Some(replacement) = replacement {
+            let (old_global, old_local) = {
+                let mut state = self.state.borrow_mut();
+                let old_global = std::mem::replace(&mut state.globals[2], replacement);
+                let old_local = std::mem::replace(&mut state.locals[2], NativeSlot::Unset);
+                (old_global, old_local)
+            };
+            drop(old_global);
+            drop(old_local);
+        }
         let (axis_names, truthy) = {
             let state = self.state.borrow();
             (Rc::clone(&state.axis_names), state.axis_sizes_truthy)
@@ -456,12 +485,18 @@ impl jax::_src::core::AxisEnvIntrospectionProvider for Provider {
         Ok(AxisSizes {
             values: RefCell::new(Some((*axis_names).clone())),
             truthy,
+            old_env: Rc::downgrade(&axis_env),
+            observations: Rc::clone(&self.axis_lifetime_observations),
         })
     }
 
     fn axis_sizes_truthy(&self, axis_sizes: &Self::AxisSizes) -> Result<bool, SourceError> {
         self.record("axis_sizes_truthy");
         self.axis_error("truthy")?;
+        axis_sizes
+            .observations
+            .borrow_mut()
+            .push(axis_sizes.old_env.upgrade().is_some());
         Ok(axis_sizes.truthy)
     }
 
@@ -471,6 +506,10 @@ impl jax::_src::core::AxisEnvIntrospectionProvider for Provider {
     ) -> Result<Vec<Self::Value>, SourceError> {
         self.record("axis_sizes_keys");
         self.axis_error("keys")?;
+        axis_sizes
+            .observations
+            .borrow_mut()
+            .push(axis_sizes.old_env.upgrade().is_some());
         axis_sizes
             .values
             .borrow_mut()
@@ -1416,4 +1455,21 @@ fn axis_queries_preserve_truthiness_short_circuit_and_source_errors() {
         })
     ));
     assert_eq!(provider.events(), ["get:2", "axis_size"]);
+}
+
+#[test]
+fn axis_env_attribute_scope_releases_old_environment_before_callbacks() {
+    let (provider, context, _, _) = context();
+    context.set_axis_env(object("current")).unwrap();
+    provider.set_axis_query(vec![object("axis")], true);
+    provider.set_axis_replacement(object("replacement"));
+    provider.clear_axis_lifetime_observations();
+    assert!(jax::_src::core::nonempty_axis_env(&context).unwrap());
+    assert_eq!(provider.axis_lifetime_observations(), [false]);
+
+    provider.set_axis_replacement(object("replacement-2"));
+    provider.clear_axis_lifetime_observations();
+    let names = jax::macros::_src::core::unsafe_get_axis_names!(&context).unwrap();
+    assert_eq!(names.len(), 1);
+    assert_eq!(provider.axis_lifetime_observations(), [false]);
 }
