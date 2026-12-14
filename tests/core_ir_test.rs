@@ -5,9 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use jax::_src::core::{
     AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, DropVar, FlatTreeProvider,
-    Literal, SourceError, SourceErrorClass, Var, VarNameContext, gensym, resolve_input_effects,
+    JaxprEqnContext, JaxprEqnContextProvider, Literal, SourceError, SourceErrorClass, Var,
+    VarNameContext, gensym, new_jaxpr_eqn, primitive, primitive_ref, resolve_input_effects,
 };
 use jax::_src::effects::{Effect, EffectValue, Effects, JaxprInputEffectClass};
+use jax::_src::source_info_util::{SourceInfo, new_name_stack_with_name};
 
 #[derive(Clone)]
 struct TestAval {
@@ -497,4 +499,124 @@ fn resolve_input_effects_mixes_resolved_and_plain_effects() {
         .find_map(|value| value.downcast_ref::<ResolvedInputEffect>())
         .expect("indexed effect was resolved");
     assert_eq!(resolved_effect.var, var);
+}
+
+fn as_any(value: &CoreIrValue) -> &dyn Any {
+    &**value as &dyn Any
+}
+
+struct ContextProvider {
+    metadata: Option<Vec<(String, CoreIrValue)>>,
+    configs: Vec<CoreIrValue>,
+}
+
+impl JaxprEqnContextProvider for ContextProvider {
+    fn current_xla_metadata(&self) -> Result<Option<Vec<(String, CoreIrValue)>>, SourceError> {
+        Ok(self.metadata.clone())
+    }
+
+    fn jaxpr_eqn_ctx_values(&self) -> Result<Vec<CoreIrValue>, SourceError> {
+        Ok(self.configs.clone())
+    }
+}
+
+fn context_provider() -> ContextProvider {
+    ContextProvider {
+        metadata: Some(vec![
+            ("zeta".to_owned(), Arc::new(2_i32)),
+            ("alpha".to_owned(), Arc::new(1_i32)),
+        ]),
+        configs: vec![Arc::new(true)],
+    }
+}
+
+#[test]
+fn jaxpr_eqn_context_sorts_metadata_and_keeps_config_order() {
+    let context = JaxprEqnContext::new(&context_provider()).expect("context snapshot");
+
+    let metadata = context.xla_metadata().expect("metadata present");
+    assert_eq!(metadata.len(), 2);
+    assert_eq!(metadata[0].0, "alpha");
+    assert_eq!(metadata[1].0, "zeta");
+    assert_eq!(context.configs().len(), 1);
+    assert_eq!(
+        as_any(&context.configs()[0]).downcast_ref::<bool>(),
+        Some(&true)
+    );
+
+    let empty = JaxprEqnContext::new(&ContextProvider {
+        metadata: None,
+        configs: Vec::new(),
+    })
+    .expect("empty context");
+    assert!(empty.xla_metadata().is_none());
+    assert!(empty.configs().is_empty());
+}
+
+#[test]
+fn new_jaxpr_eqn_defaults_source_info_and_resolves_input_effects() {
+    let context = JaxprEqnContext::new(&context_provider()).expect("context snapshot");
+    let var = Var::new(TestAval { label: "f32[]" });
+    let mut effects = Effects::new();
+    effects.insert(IndexedInputEffect { index: 0 });
+
+    let eqn = new_jaxpr_eqn(
+        vec![Atom::Var(var.clone())],
+        vec![var.clone()],
+        primitive_ref(&primitive("test_prim")),
+        indexmap::IndexMap::new(),
+        effects,
+        None,
+        context,
+    );
+
+    let source_info_ref = eqn.source_info();
+    let source_info = as_any(&source_info_ref)
+        .downcast_ref::<SourceInfo>()
+        .expect("default source info");
+    assert!(source_info.traceback().is_none());
+    assert!(source_info.name_stack().stack().is_empty());
+
+    let context_ref = eqn.ctx();
+    let stored_context = as_any(&context_ref)
+        .downcast_ref::<JaxprEqnContext>()
+        .expect("context stored");
+    assert_eq!(stored_context.configs().len(), 1);
+
+    let resolved = eqn.effects();
+    assert_eq!(resolved.len(), 1);
+    let effect = resolved
+        .iter()
+        .next()
+        .unwrap()
+        .downcast_ref::<ResolvedInputEffect>()
+        .expect("factory resolved the indexed input effect");
+    assert_eq!(effect.var, var);
+    assert_eq!(eqn.invars().read().expect("invars").len(), 1);
+}
+
+#[test]
+fn new_jaxpr_eqn_uses_explicit_source_info() {
+    let context = JaxprEqnContext::new(&ContextProvider {
+        metadata: None,
+        configs: Vec::new(),
+    })
+    .expect("empty context");
+    let var = Var::new(TestAval { label: "i8[]" });
+
+    let eqn = new_jaxpr_eqn(
+        vec![Atom::Var(var.clone())],
+        vec![var],
+        primitive_ref(&primitive("explicit")),
+        indexmap::IndexMap::new(),
+        Effects::new(),
+        Some(SourceInfo::new(None, new_name_stack_with_name("jit"))),
+        context,
+    );
+
+    let source_info_ref = eqn.source_info();
+    let source_info = as_any(&source_info_ref)
+        .downcast_ref::<SourceInfo>()
+        .expect("explicit source info");
+    assert_eq!(source_info.name_stack().stack().len(), 1);
 }

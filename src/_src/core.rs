@@ -3653,6 +3653,56 @@ impl IntoJaxprParams for JaxprParams {
     }
 }
 
+/// Source `JaxprEqnContext`: the configuration and XLA metadata snapshot an
+/// equation was created under.
+///
+/// The source interns these objects by value so equal snapshots are the same
+/// object. The interning ABI is undecided, so this type keeps the snapshot and
+/// leaves identity to the caller/provider (`Arc` sharing).
+#[derive(Clone, Debug)]
+pub struct JaxprEqnContext {
+    xla_metadata: Option<Vec<(String, CoreIrValue)>>,
+    configs: Vec<CoreIrValue>,
+}
+
+/// Provider seam for the state a [`JaxprEqnContext`] snapshots.
+///
+/// The source reads it from `current_xla_metadata()` and
+/// `config.jaxpr_eqn_ctx_vals()`; those are provider- or config-owned and are
+/// not reimplemented here.
+pub trait JaxprEqnContextProvider {
+    /// XLA metadata in the current scope, unsorted.
+    fn current_xla_metadata(&self) -> Result<Option<Vec<(String, CoreIrValue)>>, SourceError>;
+
+    /// The JAXPR-eqn-context configuration values, in registration order.
+    fn jaxpr_eqn_ctx_values(&self) -> Result<Vec<CoreIrValue>, SourceError>;
+}
+
+impl JaxprEqnContext {
+    /// Source `JaxprEqnContext.__new__`: sorts metadata by key and copies both
+    /// fields out of the provider.
+    pub fn new(provider: &dyn JaxprEqnContextProvider) -> Result<Self, SourceError> {
+        let mut xla_metadata = provider.current_xla_metadata()?;
+        if let Some(metadata) = &mut xla_metadata {
+            metadata.sort_by(|left, right| left.0.cmp(&right.0));
+        }
+        Ok(Self {
+            xla_metadata,
+            configs: provider.jaxpr_eqn_ctx_values()?,
+        })
+    }
+
+    /// Snapshot of the XLA metadata, sorted by key.
+    pub fn xla_metadata(&self) -> Option<&[(String, CoreIrValue)]> {
+        self.xla_metadata.as_deref()
+    }
+
+    /// Snapshot of the equation-context configuration values.
+    pub fn configs(&self) -> &[CoreIrValue] {
+        &self.configs
+    }
+}
+
 /// Source `resolve_input_effects`: resolves integer-indexed
 /// `JaxprInputEffect`s to the equation inputs and drops them when the input is a
 /// literal.
@@ -3720,6 +3770,35 @@ pub struct JaxprEqnReplacement {
     pub effects: Option<Effects>,
     pub source_info: Option<OpaqueCoreRef>,
     pub ctx: Option<OpaqueCoreRef>,
+}
+
+/// Source `new_jaxpr_eqn`: the single entry point every equation goes through.
+///
+/// Defaults mirror the source: `source_info` falls back to `new_source_info()`
+/// and `ctx` to the caller-supplied context snapshot, effects are resolved
+/// against the inputs first. The source's `enable_checks` assertions are
+/// guaranteed by construction here: `Atom` is exactly `Var | Literal`, and
+/// `outvars` is `Vec<Var>`.
+pub fn new_jaxpr_eqn(
+    invars: Vec<Atom>,
+    outvars: Vec<Var>,
+    primitive: PrimitiveRef,
+    params: impl IntoJaxprParams,
+    effects: Effects,
+    source_info: Option<crate::_src::source_info_util::SourceInfo>,
+    ctx: JaxprEqnContext,
+) -> JaxprEqn {
+    let source_info = source_info.unwrap_or_else(crate::_src::source_info_util::new_source_info);
+    let effects = resolve_input_effects(&effects, &invars);
+    JaxprEqn::new(
+        invars,
+        outvars,
+        primitive,
+        params,
+        effects,
+        Arc::new(source_info),
+        Arc::new(ctx),
+    )
 }
 
 impl JaxprEqn {
