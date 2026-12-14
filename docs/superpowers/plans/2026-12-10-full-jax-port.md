@@ -91,13 +91,17 @@ Do not introduce an all-purpose dynamic value container or type system without s
 - [ ] Inventory nanobind/CPython dependencies and distinguish existing C APIs from Python-only bindings. Do not assume PJRT C covers every required JAX operation.
 - [ ] Resolve Q-04 (first supported platform/backend) before claiming a working native build or native end-to-end gate. This decision does not gate independent Python-to-Rust translation; native C/C++ remains unchanged and native-only gaps stay explicit.
 - [ ] Specify exact library versions, target artifacts, exported symbols, struct/version checks, destruction order and error ownership before writing unsafe calls.
-- [ ] Use an existing independent native API where sufficient; otherwise plan a minimal C/C++ interface adapter preserving backend algorithms. Track every missing native capability.
+- [x] Use an existing independent native API where sufficient; otherwise plan a minimal C/C++ interface adapter preserving backend algorithms. Track every missing native capability. Configuration boundary (R-25/Q-08, PR #17): the algorithm lives in `jaxlib/native/config` behind a C ABI with Rust bindings in `jaxlib/config.rs`; upstream `jax/jaxlib/config.{h,cc}` is untouched because `/jax/` is an unversioned checkout. The Rust option registry provider remains open (issue #18).
 - [ ] Replace Python build orchestration with Rust/native build steps and verify dependency builds do not execute Python.
 - [ ] Test real native initialization, error propagation and resource release on the selected target. Mocks cannot satisfy this gate.
 
 ## Task 4: Implement core programs and transformations
 
 **Files:** `src/_src/core.rs`, upstream-corresponding tracing/linear utilities, `src/_src/interpreters/`, `src/_src/api.rs`, custom differentiation modules and tests; add files only as their queue contracts are ready.
+
+**Contract progress** (see `docs/migration/contracts/core-ir.md`): Slices A–C are implemented in `src/_src/core.rs` with focused tests — `Var`/`DropVar`/`Literal`/`Atom`, `PrimitiveRef`, `AbstractValue`, `DebugInfo`, `Jaxpr`, `JaxprEqn`, `JaxprEqnContext` + provider and manager, `SourceInfo`/`new_source_info`, `resolve_input_effects`, `new_jaxpr_eqn`, `positional_effects`,
+`subst_input_effects`, `eqn_effects`, `Inline`, and the `JaxprEqnContext`
+manager. Slice D (partial evaluation, `interpreters/partial_eval.rs`) and the remaining tracing/array providers are next.
 
 **Consumes:** verified foundation types and native contracts. **Produces:** Jaxpr/tracing/effects, AD, batching, partial evaluation, lowering and API behavior matching baseline semantics.
 

@@ -5,7 +5,7 @@ use std::sync::{Arc, Mutex};
 
 use jax::_src::core::{
     AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, DropVar, FlatTreeProvider,
-    Jaxpr, JaxprConstructionRuntime, JaxprEqnContext, JaxprEqnContextManager,
+    Inline, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext, JaxprEqnContextManager,
     JaxprEqnContextProvider, JaxprEqnContextStateProvider, Literal, SourceError, SourceErrorClass,
     Var, VarNameContext, eqn_effects, gensym, new_jaxpr_eqn, positional_effects, primitive,
     primitive_ref, resolve_input_effects, subst_input_effects, update_xla_metadata_with,
@@ -901,4 +901,23 @@ fn eqn_effects_composes_positional_and_resolution() {
         .downcast_ref::<ResolvedInputEffect>()
         .expect("effect resolved to the invar");
     assert_eq!(effect.var, second);
+}
+
+#[test]
+fn inline_enum_matches_source_values_and_messages() {
+    let values = [
+        (Inline::JaxEarly, "jax_early", "Inline.JAX_EARLY"),
+        (Inline::JaxLate, "jax_late", "Inline.JAX_LATE"),
+        (Inline::XlaEarly, "xla_early", "Inline.XLA_EARLY"),
+        (Inline::XlaLate, "xla_late", "Inline.XLA_LATE"),
+        (Inline::Auto, "auto", "Inline.AUTO"),
+    ];
+    for (variant, source_value, source_repr) in values {
+        assert_eq!(variant.as_str(), source_value);
+        assert_eq!(variant.to_string(), source_repr);
+        assert_eq!(source_value.parse::<Inline>(), Ok(variant));
+    }
+
+    let error = "never".parse::<Inline>().expect_err("unknown value");
+    assert_eq!(error.to_string(), "'never' is not a valid Inline");
 }

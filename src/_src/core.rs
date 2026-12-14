@@ -3911,6 +3911,79 @@ pub struct JaxprEqnReplacement {
     pub ctx: Option<OpaqueCoreRef>,
 }
 
+/// Source `Inline`: the inlining policy attached to a nested jitted function.
+///
+/// The source is an `enum.Enum` whose values are the lower-case strings below;
+/// `FromStr` accepts exactly those values, and `as_str` returns them, so the
+/// Rust form can be parsed from and printed as the source value.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Inline {
+    /// Inlined during JAX tracing into enclosing Jaxprs.
+    JaxEarly,
+    /// Inlined during JAX-to-MLIR lowering.
+    JaxLate,
+    /// Preserved in MLIR and marked for early inlining by XLA.
+    XlaEarly,
+    /// Preserved in MLIR and marked for late inlining by XLA.
+    XlaLate,
+    /// Automatic policy chosen by JAX and XLA.
+    Auto,
+}
+
+impl Inline {
+    /// Source enum value string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::JaxEarly => "jax_early",
+            Self::JaxLate => "jax_late",
+            Self::XlaEarly => "xla_early",
+            Self::XlaLate => "xla_late",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Source enum lookup failure: `ValueError: 'x' is not a valid Inline`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InvalidInline(pub String);
+
+impl fmt::Display for InvalidInline {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "'{}' is not a valid Inline", self.0)
+    }
+}
+
+impl std::error::Error for InvalidInline {}
+
+impl std::str::FromStr for Inline {
+    type Err = InvalidInline;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "jax_early" => Ok(Self::JaxEarly),
+            "jax_late" => Ok(Self::JaxLate),
+            "xla_early" => Ok(Self::XlaEarly),
+            "xla_late" => Ok(Self::XlaLate),
+            "auto" => Ok(Self::Auto),
+            other => Err(InvalidInline(other.to_owned())),
+        }
+    }
+}
+
+impl fmt::Display for Inline {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Python `str(Inline.JAX_EARLY)` prints `Inline.JAX_EARLY`.
+        let name = match self {
+            Self::JaxEarly => "JAX_EARLY",
+            Self::JaxLate => "JAX_LATE",
+            Self::XlaEarly => "XLA_EARLY",
+            Self::XlaLate => "XLA_LATE",
+            Self::Auto => "AUTO",
+        };
+        write!(formatter, "Inline.{name}")
+    }
+}
+
 /// Source `positional_effects`: rewrites variable inputs to their invar
 /// position.
 ///
