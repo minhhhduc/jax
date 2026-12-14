@@ -158,7 +158,7 @@ Do not introduce an all-purpose dynamic value container or type system without s
 - [ ] Current Rust GitNexus coverage includes intended library, macros, FFI, tests, benchmarks, examples and tooling; excludes `/jax/` and artifacts; no unresolved structural or review findings remain.
 - [ ] Run formatting, Clippy, all applicable test targets, compile-fail/macro tests, documentation/examples, numerical and real native end-to-end suites on selected platforms/backends.
 - [ ] Build and run in a Python-free environment, including native dependency builds and CI entrypoints; verify no Python loader/runtime requirement.
-- [ ] Review requirements R-01 through R-20 and record evidence per requirement and accepted language differences. Verify that external NumPy is not ported or required at runtime, while `jax.numpy` is fully translated. Only after all gates pass declare the whole translation complete.
+- [ ] Review all confirmed requirements and record evidence per requirement and accepted language differences. Verify that external NumPy is not ported or required at runtime, while `jax.numpy` is fully translated. After these translation gates pass, execute Task 10 before declaring final delivery complete.
 
 ## Review focus
 
@@ -185,3 +185,17 @@ the central IR/tracing dependency investigation has a concrete
 as their actual dependencies and worker slots become available. Neither a
 low-level ABI fixture nor a data-type declaration substitutes for the required
 native execution or transformation behavior.
+
+## Task 10: Rename PyTree to RustTree after the full translation
+
+**User decision:** confirmed on 2026-12-14 (R-23/R-24, Q-07). Implement the
+equivalent PyTree layer in Rust during the translation; keep original native
+PyTree files and XLA/PJRT algorithms unchanged. Keep PyTree naming until all
+baseline translation work is finished. This naming migration is the final
+planned task, not an early implementation rename.
+
+- [ ] Verify that the entire baseline Python, stub, test, notebook, embedded and generated inventory has been translated and the full-scope translation gates in Task 9 pass.
+- [ ] Rename PyTree to RustTree consistently in Rust-owned implementation/API names, exports, macros, callers, tests and documentation, preserving the required module hierarchy and upstream/native reference attribution.
+- [ ] Leave original upstream/native files and their PyTree names unchanged; this task does not authorize native edits or backend algorithm rewrites.
+- [ ] Refresh Rust-only GitNexus and affected source mappings/receipts; verify full coverage and no unresolved findings while preserving the upstream graphs.
+- [ ] Repeat final behavior, macro, build, Python-free native and whole-project acceptance checks after the rename. Declare final delivery complete only after these checks pass.

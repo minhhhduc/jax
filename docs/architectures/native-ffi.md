@@ -20,6 +20,22 @@ CPU DLL, a Python-free native build or the safety of a particular candidate.
 - Inventory Python dependencies within native code as well. `jaxlib` contains nanobind-based Python bindings, and some native execution paths may be coupled to CPython. Preserving those binaries does not automatically yield execution without Python.
 - Interfaces that only work with CPython are blockers requiring an independent integration design that preserves native implementations. Do not fall back to Python or declare the corresponding functionality outside scope.
 
+## Approved Rust PyTree equivalent
+
+On 2026-12-14 the user authorized an equivalent Rust implementation of the
+Python-coupled PyTree layer (requirements R-23/Q-07). The pinned native
+PyTree surface uses `PyObject` and nanobind values; the Rust equivalent must
+preserve its tree definitions, registrations, flatten/unflatten behavior,
+identity, ordering and errors without a Python runtime. Original native
+PyTree files and XLA/PJRT algorithms remain unchanged. This approval is
+specific to PyTree and does not resolve other Python-coupled native boundaries.
+
+Keep the PyTree name while translating. After the entire baseline translation
+is finished, perform the final planned PyTree-to-RustTree naming migration
+across Rust-owned APIs, macros, callers, tests and documentation, then repeat
+final acceptance checks. Upstream reference and original native names remain
+unchanged (R-24).
+
 ## Current bounded PJRT boundary
 
 The `jaxlib` workspace member uses the unchanged PJRT header from pinned XLA
