@@ -318,11 +318,15 @@ impl PjrtLoadedExecutable {
     /// # Safety
     ///
     /// Every pointer and pointed-to array must satisfy the pinned PJRT ABI for
-    /// the duration of the call. Input buffers, options, callback state, and
-    /// any non-donatable index storage must remain valid for the call. Native
-    /// execution must not unwind through C. `num_outputs` must be the exact
-    /// output arity supplied by executable metadata, and every output row must
-    /// have that length.
+    /// the duration of the call. Input buffers, options, output storage, and
+    /// non-donatable index storage must remain valid for the call. Send/recv
+    /// callback functions and their callback state, plus HLO output callback
+    /// functions, infos, and state, must outlive the execution as required by
+    /// PJRT; send/recv info lists themselves need only remain valid for the
+    /// call. Native execution must not unwind through C, and the caller must
+    /// satisfy any callback threading requirements. `num_outputs` is caller-
+    /// supplied executable metadata (this binding does not query native arity)
+    /// and every output row must have that length.
     #[allow(clippy::too_many_arguments)]
     pub unsafe fn execute_raw(
         &self,
