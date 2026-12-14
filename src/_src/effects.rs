@@ -61,6 +61,14 @@ pub trait Effect: Any + fmt::Debug + Send + Sync {
         None
     }
 
+    /// Dynamic access for effects whose input is a Jaxpr variable.
+    ///
+    /// `positional_effects` and `subst_input_effects` rewrite variable inputs,
+    /// so they need the same object-safe access for `Input = Var`.
+    fn jaxpr_input_effect_var(&self) -> Option<&dyn JaxprInputEffectClass<Input = Var>> {
+        None
+    }
+
     /// Return whether this value is an instance of a registered effect type.
     /// Implementors representing a Python-derived class should report their
     /// base type IDs here, preserving `isinstance` rather than only exact
@@ -1163,6 +1171,14 @@ pub trait JaxprInputEffectClass: Effect {
     /// replaced. `None` means this class has no variable-input form, and
     /// `resolve_input_effects` rejects the resolution instead of guessing.
     fn with_input_var(&self, _var: &Var) -> Option<EffectValue> {
+        None
+    }
+
+    /// Resolves a variable input to its invar position, keeping this effect's
+    /// concrete source class, as `eff.replace(index)` does in `positional_effects`.
+    ///
+    /// `None` means this class cannot represent an integer input.
+    fn with_input_index(&self, _index: usize) -> Option<EffectValue> {
         None
     }
 }

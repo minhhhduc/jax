@@ -5,11 +5,13 @@ use std::sync::{Arc, Mutex};
 
 use jax::_src::core::{
     AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, DropVar, FlatTreeProvider,
-    JaxprEqnContext, JaxprEqnContextManager, JaxprEqnContextProvider, JaxprEqnContextStateProvider,
-    Literal, SourceError, SourceErrorClass, Var, VarNameContext, gensym, new_jaxpr_eqn, primitive,
-    primitive_ref, resolve_input_effects, update_xla_metadata_with,
+    Jaxpr, JaxprConstructionRuntime, JaxprEqnContext, JaxprEqnContextManager,
+    JaxprEqnContextProvider, JaxprEqnContextStateProvider, Literal, SourceError, SourceErrorClass,
+    Var, VarNameContext, eqn_effects, gensym, new_jaxpr_eqn, positional_effects, primitive,
+    primitive_ref, resolve_input_effects, subst_input_effects, update_xla_metadata_with,
 };
 use jax::_src::effects::{Effect, EffectValue, Effects, JaxprInputEffectClass};
+use jax::_src::linear_util::{DebugInfo, ResultPaths};
 use jax::_src::source_info_util::{SourceInfo, new_name_stack_with_name};
 
 #[derive(Clone)]
@@ -741,4 +743,162 @@ fn context_manager_leaves_metadata_alone_without_incoming_metadata() {
     assert_eq!(current.len(), 1);
     assert_eq!(current[0].0, "outer");
     manager.exit().expect("exit");
+}
+
+#[derive(Debug)]
+struct VarInputEffect {
+    var: Var,
+}
+
+impl Effect for VarInputEffect {
+    fn jaxpr_input_effect_var(&self) -> Option<&dyn JaxprInputEffectClass<Input = Var>> {
+        Some(self)
+    }
+}
+
+impl JaxprInputEffectClass for VarInputEffect {
+    type Input = Var;
+
+    fn source_class_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+
+    fn input(&self) -> &Self::Input {
+        &self.var
+    }
+
+    fn replace_input(&self, input: Self::Input) -> Self {
+        Self { var: input }
+    }
+
+    fn with_input_var(&self, var: &Var) -> Option<EffectValue> {
+        Some(EffectValue::new(VarInputEffect { var: var.clone() }))
+    }
+
+    fn with_input_index(&self, index: usize) -> Option<EffectValue> {
+        Some(EffectValue::new(IndexedInputEffect { index }))
+    }
+}
+
+struct NoChecks;
+
+impl JaxprConstructionRuntime for NoChecks {
+    fn enable_checks(&self) -> bool {
+        false
+    }
+}
+
+fn jaxpr_with_effects(invars: Vec<Var>, effects: Effects) -> Jaxpr {
+    let runtime = NoChecks;
+    Jaxpr::new_normal(
+        &runtime,
+        Vec::new(),
+        invars.clone(),
+        invars.into_iter().map(Atom::Var).collect(),
+        Vec::new(),
+        effects,
+        Some(DebugInfo::new("jit", "f", None, ResultPaths::Unknown)),
+        false,
+        None,
+    )
+    .expect("jaxpr fixture")
+}
+
+#[test]
+fn positional_effects_rewrites_variable_inputs_and_drops_foreign_ones() {
+    let first = Var::new(TestAval { label: "a" });
+    let second = Var::new(TestAval { label: "b" });
+    let foreign = Var::new(TestAval { label: "c" });
+    let mut effects = Effects::new();
+    effects.insert(VarInputEffect {
+        var: second.clone(),
+    });
+    effects.insert(VarInputEffect { var: foreign });
+    effects.insert(PlainEffect);
+    let jaxpr = jaxpr_with_effects(vec![first, second], effects);
+
+    let positional = positional_effects(&jaxpr);
+
+    assert_eq!(positional.len(), 2);
+    let indexed = positional
+        .iter()
+        .find_map(|value| value.downcast_ref::<IndexedInputEffect>())
+        .expect("variable input became positional");
+    assert_eq!(indexed.index, 1);
+    assert!(
+        positional
+            .iter()
+            .any(|value| value.downcast_ref::<PlainEffect>().is_some())
+    );
+}
+
+#[test]
+fn positional_effects_returns_the_set_unchanged_without_variable_inputs() {
+    let invar = Var::new(TestAval { label: "a" });
+    let mut effects = Effects::new();
+    effects.insert(PlainEffect);
+    let jaxpr = jaxpr_with_effects(vec![invar], effects);
+
+    let positional = positional_effects(&jaxpr);
+
+    assert_eq!(positional.len(), 1);
+    assert!(
+        positional
+            .iter()
+            .any(|value| value.downcast_ref::<PlainEffect>().is_some())
+    );
+}
+
+#[test]
+fn subst_input_effects_maps_known_variables_and_keeps_others() {
+    let original = Var::new(TestAval { label: "a" });
+    let replacement = Var::new(TestAval { label: "b" });
+    let unmapped = Var::new(TestAval { label: "c" });
+    let mut effects = Effects::new();
+    effects.insert(VarInputEffect {
+        var: original.clone(),
+    });
+    effects.insert(VarInputEffect {
+        var: unmapped.clone(),
+    });
+    effects.insert(PlainEffect);
+
+    let substituted = subst_input_effects(&effects, &|var| {
+        (var == &original).then(|| replacement.clone())
+    });
+
+    assert_eq!(substituted.len(), 3);
+    let variables: Vec<Var> = substituted
+        .iter()
+        .filter_map(|value| value.downcast_ref::<VarInputEffect>())
+        .map(|effect| effect.var.clone())
+        .collect();
+    assert!(variables.contains(&replacement));
+    assert!(variables.contains(&unmapped));
+    assert!(!variables.contains(&original));
+}
+
+#[test]
+fn eqn_effects_composes_positional_and_resolution() {
+    let first = Var::new(TestAval { label: "a" });
+    let second = Var::new(TestAval { label: "b" });
+    let mut effects = Effects::new();
+    effects.insert(VarInputEffect {
+        var: second.clone(),
+    });
+    let jaxpr = jaxpr_with_effects(vec![first.clone(), second.clone()], effects);
+
+    let resolved = eqn_effects(
+        &jaxpr,
+        &[Atom::Var(first.clone()), Atom::Var(second.clone())],
+    );
+
+    assert_eq!(resolved.len(), 1);
+    let effect = resolved
+        .iter()
+        .next()
+        .unwrap()
+        .downcast_ref::<ResolvedInputEffect>()
+        .expect("effect resolved to the invar");
+    assert_eq!(effect.var, second);
 }

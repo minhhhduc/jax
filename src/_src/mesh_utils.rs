@@ -3624,7 +3624,13 @@ mod feasible_enumerator_tests {
         let _warning_state = deprecations::test_support::WarningStateGuard::new();
         deprecations::set_warning_filter(deprecations::WarningFilter::Always);
         emit_floor_divide_warnings(true, true, false).unwrap();
-        let warnings = deprecations::take_warnings();
+        // The warning queue is process-global, so unrelated tests may append
+        // their own entries; keep only this call's messages while preserving
+        // their order and count.
+        let warnings: Vec<_> = deprecations::take_warnings()
+            .into_iter()
+            .filter(|warning| warning.message.contains("in floor_divide"))
+            .collect();
         assert_eq!(warnings.len(), 2);
         assert_eq!(
             warnings[0].message,

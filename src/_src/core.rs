@@ -3911,6 +3911,72 @@ pub struct JaxprEqnReplacement {
     pub ctx: Option<OpaqueCoreRef>,
 }
 
+/// Source `positional_effects`: rewrites variable inputs to their invar
+/// position.
+///
+/// The source's fast path returns the effect set unchanged when no effect is a
+/// `JaxprInputEffect`; effects whose input is not an invar are dropped.
+pub fn positional_effects(jaxpr: &Jaxpr) -> Effects {
+    let effects = jaxpr.effects();
+    let needs_rewrite = effects
+        .iter()
+        .any(|value| value.as_effect().jaxpr_input_effect_var().is_some());
+    if !needs_rewrite {
+        return (*effects).clone();
+    }
+    let invars = jaxpr.invars().read().expect("jaxpr invars lock").clone();
+    let mut rewritten = Effects::new();
+    for value in effects.iter() {
+        match value.as_effect().jaxpr_input_effect_var() {
+            Some(typed) => {
+                let Some(position) = invars.iter().position(|invar| invar == typed.input()) else {
+                    // Source drops effects whose input is not an invar.
+                    continue;
+                };
+                let replaced = typed.with_input_index(position).unwrap_or_else(|| {
+                    panic!(
+                        "input effect class {:?} cannot represent an index input",
+                        typed.source_class_id()
+                    )
+                });
+                rewritten.insert(replaced);
+            }
+            None => {
+                rewritten.insert(value.clone());
+            }
+        }
+    }
+    rewritten
+}
+
+/// Source `subst_input_effects`: substitutes variable inputs through `env`.
+pub fn subst_input_effects(effects: &Effects, env: &dyn Fn(&Var) -> Option<Var>) -> Effects {
+    let mut substituted = Effects::new();
+    for value in effects.iter() {
+        match value.as_effect().jaxpr_input_effect_var() {
+            Some(typed) => {
+                let replacement = env(typed.input()).unwrap_or_else(|| typed.input().clone());
+                let rebuilt = typed.with_input_var(&replacement).unwrap_or_else(|| {
+                    panic!(
+                        "input effect class {:?} cannot represent a variable input",
+                        typed.source_class_id()
+                    )
+                });
+                substituted.insert(rebuilt);
+            }
+            None => {
+                substituted.insert(value.clone());
+            }
+        }
+    }
+    substituted
+}
+
+/// Source `eqn_effects`: positional effect set resolved against equation inputs.
+pub fn eqn_effects(jaxpr: &Jaxpr, invars: &[Atom]) -> Effects {
+    resolve_input_effects(&positional_effects(jaxpr), invars)
+}
+
 /// Source `new_jaxpr_eqn`: the single entry point every equation goes through.
 ///
 /// Defaults mirror the source: `source_info` falls back to `new_source_info()`
