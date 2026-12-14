@@ -100,12 +100,13 @@ static int buffer_destroy_calls;
 static int event_destroy_calls;
 static size_t last_execute_num_devices;
 static size_t last_execute_num_args;
+static size_t execute_output_count;
 static PJRT_ExecuteOptions* last_execute_options;
 static PJRT_Buffer* const* const* last_execute_argument_lists;
 static PJRT_Device* last_execute_device;
 static FixtureLoadedExecutable loaded_state;
 static FixtureExecutable executable_state;
-static struct PJRT_Buffer execute_buffers[4];
+static struct PJRT_Buffer execute_buffers[8];
 static struct PJRT_Event execute_events[2];
 static const PJRT_Program* last_compile_program;
 static const char* last_compile_options;
@@ -594,7 +595,8 @@ static PJRT_Error* fixture_executable_num_outputs(
       args->struct_size < PJRT_Executable_NumOutputs_Args_STRUCT_SIZE)
     return make_error(PJRT_Error_Code_INVALID_ARGUMENT,
                       "short executable outputs args");
-  args->num_outputs = 4;
+  args->num_outputs = mode == 54 ? 0 : mode == 55 ? 2 : 4;
+  execute_output_count = args->num_outputs;
   if (mode == 53)
     return make_error(PJRT_Error_Code_INTERNAL, "executable outputs failed");
   return NULL;
@@ -635,19 +637,19 @@ static PJRT_Error* fixture_loaded_executable_execute(
     return make_error(PJRT_Error_Code_INTERNAL, "execute failed");
   }
   for (size_t device = 0; device < args->num_devices; ++device) {
-    args->output_lists[device][0] = (PJRT_Buffer*)&execute_buffers[device * 2];
-    args->output_lists[device][1] = (PJRT_Buffer*)&execute_buffers[device * 2 + 1];
-    execute_buffers[device * 2].live = 1;
-    execute_buffers[device * 2 + 1].live = 1;
-    execute_buffers[device * 2].id = (int)(device * 2);
-    execute_buffers[device * 2 + 1].id = (int)(device * 2 + 1);
+    for (size_t output = 0; output < execute_output_count; ++output) {
+      size_t index = device * execute_output_count + output;
+      args->output_lists[device][output] = (PJRT_Buffer*)&execute_buffers[index];
+      execute_buffers[index].live = 1;
+      execute_buffers[index].id = (int)index;
+    }
     if (args->device_complete_events != NULL) {
       args->device_complete_events[device] = (PJRT_Event*)&execute_events[device];
       execute_events[device].live = 1;
       execute_events[device].ready = 1;
     }
   }
-  if (mode == 44) args->output_lists[0][1] = NULL;
+  if (mode == 44 && execute_output_count > 1) args->output_lists[0][1] = NULL;
   if (mode == 45 && args->device_complete_events != NULL)
     args->device_complete_events[0] = NULL;
   return NULL;
@@ -730,6 +732,7 @@ EXPORT void pjrt_client_fixture_reset(void) {
   event_destroy_calls = 0;
   last_execute_num_devices = 0;
   last_execute_num_args = 0;
+  execute_output_count = 2;
   last_execute_options = NULL;
   last_execute_argument_lists = NULL;
   last_execute_device = NULL;

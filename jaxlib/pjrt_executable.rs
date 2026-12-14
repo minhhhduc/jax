@@ -781,6 +781,76 @@ impl PjrtLoadedExecutable {
             device_complete_events,
         })
     }
+
+    /// Query executable output arity, allocate null-filled output storage, and
+    /// execute through [`Self::execute_raw`]. The native options and argument
+    /// pointers retain the same lifetime and asynchronous-safety obligations
+    /// as the lower-level method.
+    ///
+    /// # Safety
+    ///
+    /// The `options`, `argument_lists`, `execute_device`, and native callback
+    /// state must satisfy the [`Self::execute_raw`] contract for the duration
+    /// of the call. `num_devices` and `num_args` must describe those caller-
+    /// owned pointer matrices.
+    pub unsafe fn execute_with_outputs_raw(
+        &self,
+        options: *mut PJRT_ExecuteOptions,
+        argument_lists: *const *const *mut PJRT_Buffer,
+        num_devices: usize,
+        num_args: usize,
+        request_device_complete_events: bool,
+        execute_device: *mut PJRT_Device,
+    ) -> Result<PjrtExecuteResult, PjrtExecutableError> {
+        let num_outputs = {
+            let executable = self.get_executable()?;
+            executable.num_outputs()?
+        };
+        let mut output_lists = Vec::new();
+        output_lists.try_reserve_exact(num_devices).map_err(|_| {
+            PjrtExecutableError::InvalidInput {
+                operation: "loaded_executable_execute",
+                detail: "output row allocation exceeds available capacity",
+            }
+        })?;
+        for _ in 0..num_devices {
+            let mut row = Vec::new();
+            row.try_reserve_exact(num_outputs)
+                .map_err(|_| PjrtExecutableError::InvalidInput {
+                    operation: "loaded_executable_execute",
+                    detail: "output allocation exceeds available capacity",
+                })?;
+            row.resize(num_outputs, ptr::null_mut());
+            output_lists.push(row);
+        }
+        let mut device_complete_events = if request_device_complete_events {
+            let mut events = Vec::new();
+            events.try_reserve_exact(num_devices).map_err(|_| {
+                PjrtExecutableError::InvalidInput {
+                    operation: "loaded_executable_execute",
+                    detail: "completion event allocation exceeds available capacity",
+                }
+            })?;
+            events.resize(num_devices, ptr::null_mut());
+            Some(events)
+        } else {
+            None
+        };
+        // SAFETY: The caller supplies the same raw PJRT inputs required by
+        // `execute_raw`; this helper only owns the newly allocated outputs.
+        unsafe {
+            self.execute_raw(
+                options,
+                argument_lists,
+                num_devices,
+                num_args,
+                num_outputs,
+                &mut output_lists,
+                device_complete_events.as_deref_mut(),
+                execute_device,
+            )
+        }
+    }
 }
 
 fn destroy_raw_outputs(
