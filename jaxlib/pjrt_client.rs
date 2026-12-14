@@ -587,7 +587,12 @@ pub enum PjrtClientSlot {
     DeviceLocalHardwareId,
     BufferFromHostBuffer,
     Compile,
+    ExecutableDestroy,
+    ExecutableNumReplicas,
+    ExecutableNumPartitions,
+    ExecutableNumOutputs,
     LoadedExecutableDestroy,
+    LoadedExecutableGetExecutable,
     LoadedExecutableExecute,
 }
 
@@ -613,7 +618,12 @@ impl fmt::Display for PjrtClientSlot {
             Self::DeviceLocalHardwareId => "PJRT_Device_LocalHardwareId",
             Self::BufferFromHostBuffer => "PJRT_Client_BufferFromHostBuffer",
             Self::Compile => "PJRT_Client_Compile",
+            Self::ExecutableDestroy => "PJRT_Executable_Destroy",
+            Self::ExecutableNumReplicas => "PJRT_Executable_NumReplicas",
+            Self::ExecutableNumPartitions => "PJRT_Executable_NumPartitions",
+            Self::ExecutableNumOutputs => "PJRT_Executable_NumOutputs",
             Self::LoadedExecutableDestroy => "PJRT_LoadedExecutable_Destroy",
+            Self::LoadedExecutableGetExecutable => "PJRT_LoadedExecutable_GetExecutable",
             Self::LoadedExecutableExecute => "PJRT_LoadedExecutable_Execute",
         })
     }
