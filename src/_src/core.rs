@@ -3653,6 +3653,50 @@ impl IntoJaxprParams for JaxprParams {
     }
 }
 
+/// Source `resolve_input_effects`: resolves integer-indexed
+/// `JaxprInputEffect`s to the equation inputs and drops them when the input is a
+/// literal.
+///
+/// The common case returns the input set unchanged, mirroring the source's
+/// early `return effs` when no effect is an integer-indexed input effect.
+pub fn resolve_input_effects(effects: &Effects, invars: &[Atom]) -> Effects {
+    let needs_resolution = effects
+        .iter()
+        .any(|value| value.as_effect().jaxpr_input_atom_effect().is_some());
+    if !needs_resolution {
+        return effects.clone();
+    }
+    let mut resolved = Effects::new();
+    for value in effects.iter() {
+        match value.as_effect().jaxpr_input_atom_effect() {
+            Some(indexed) => {
+                let index = *indexed.input();
+                let invar = invars.get(index).unwrap_or_else(|| {
+                    panic!(
+                        "input effect index {index} is outside {} invars",
+                        invars.len()
+                    )
+                });
+                let Atom::Var(variable) = invar else {
+                    // Source drops effects bound to literal inputs.
+                    continue;
+                };
+                let replaced = indexed.with_input_var(variable).unwrap_or_else(|| {
+                    panic!(
+                        "input effect class {:?} cannot represent a variable input",
+                        indexed.source_class_id()
+                    )
+                });
+                resolved.insert(replaced);
+            }
+            None => {
+                resolved.insert(value.clone());
+            }
+        }
+    }
+    resolved
+}
+
 /// Storage-only Jaxpr equation. SourceInfo and context are injected opaque
 /// handles owned by their future source-shaped modules.
 #[derive(Clone)]

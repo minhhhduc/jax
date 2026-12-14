@@ -4,9 +4,10 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use jax::_src::core::{
-    AbstractValue, AbstractValueRef, CoreIrError, CoreIrValue, DropVar, FlatTreeProvider,
-    SourceError, SourceErrorClass, Var, VarNameContext, gensym,
+    AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, DropVar, FlatTreeProvider,
+    Literal, SourceError, SourceErrorClass, Var, VarNameContext, gensym, resolve_input_effects,
 };
+use jax::_src::effects::{Effect, EffectValue, Effects, JaxprInputEffectClass};
 
 #[derive(Clone)]
 struct TestAval {
@@ -357,4 +358,143 @@ fn mutable_aval_does_not_require_a_python_or_native_runtime() {
     let value: Arc<dyn Any + Send + Sync> = Arc::new(1_u64);
     let aval = TestAval { label: "host" };
     assert_eq!(aval.lower_val(value).unwrap().len(), 1);
+}
+
+#[derive(Debug)]
+struct IndexedInputEffect {
+    index: usize,
+}
+
+impl Effect for IndexedInputEffect {
+    fn jaxpr_input_atom_effect(&self) -> Option<&dyn JaxprInputEffectClass<Input = usize>> {
+        Some(self)
+    }
+}
+
+impl JaxprInputEffectClass for IndexedInputEffect {
+    type Input = usize;
+
+    fn source_class_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+
+    fn input(&self) -> &Self::Input {
+        &self.index
+    }
+
+    fn replace_input(&self, input: Self::Input) -> Self {
+        Self { index: input }
+    }
+
+    fn with_input_var(&self, var: &Var) -> Option<EffectValue> {
+        Some(EffectValue::new(ResolvedInputEffect { var: var.clone() }))
+    }
+}
+
+#[derive(Debug)]
+struct ResolvedInputEffect {
+    var: Var,
+}
+
+impl Effect for ResolvedInputEffect {}
+
+impl JaxprInputEffectClass for ResolvedInputEffect {
+    type Input = Var;
+
+    fn source_class_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+
+    fn input(&self) -> &Self::Input {
+        &self.var
+    }
+
+    fn replace_input(&self, input: Self::Input) -> Self {
+        Self { var: input }
+    }
+}
+
+#[derive(Debug)]
+struct PlainEffect;
+
+impl Effect for PlainEffect {}
+
+#[test]
+fn resolve_input_effects_keeps_sets_without_indexed_effects() {
+    let mut effects = Effects::new();
+    effects.insert(PlainEffect);
+    let invars = [Atom::Var(Var::new(TestAval { label: "i32[]" }))];
+
+    let resolved = resolve_input_effects(&effects, &invars);
+
+    assert_eq!(resolved.len(), 1);
+    assert!(
+        resolved
+            .iter()
+            .next()
+            .unwrap()
+            .downcast_ref::<PlainEffect>()
+            .is_some()
+    );
+}
+
+#[test]
+fn resolve_input_effects_drops_literal_inputs() {
+    let literal = Literal::new(
+        Arc::new(1_i64),
+        AbstractValueRef::new(TestAval { label: "i64[]" }),
+    );
+    let mut effects = Effects::new();
+    effects.insert(IndexedInputEffect { index: 0 });
+
+    let resolved = resolve_input_effects(&effects, &[Atom::Literal(literal)]);
+
+    assert!(resolved.is_empty());
+}
+
+#[test]
+fn resolve_input_effects_replaces_variable_inputs_with_the_atom() {
+    let var = Var::new(TestAval { label: "f32[]" });
+    let mut effects = Effects::new();
+    effects.insert(IndexedInputEffect { index: 1 });
+    let invars = [
+        Atom::Literal(Literal::new(
+            Arc::new(2_i64),
+            AbstractValueRef::new(TestAval { label: "i64[]" }),
+        )),
+        Atom::Var(var.clone()),
+    ];
+
+    let resolved = resolve_input_effects(&effects, &invars);
+
+    assert_eq!(resolved.len(), 1);
+    let effect = resolved
+        .iter()
+        .next()
+        .unwrap()
+        .downcast_ref::<ResolvedInputEffect>()
+        .expect("the resolved effect keeps the source class's atom form");
+    assert_eq!(effect.var, var);
+}
+
+#[test]
+fn resolve_input_effects_mixes_resolved_and_plain_effects() {
+    let var = Var::new(TestAval { label: "u8[]" });
+    let mut effects = Effects::new();
+    effects.insert(IndexedInputEffect { index: 0 });
+    effects.insert(PlainEffect);
+
+    let resolved = resolve_input_effects(&effects, &[Atom::Var(var.clone())]);
+
+    assert_eq!(resolved.len(), 2);
+    assert!(
+        resolved
+            .iter()
+            .any(|value| value.downcast_ref::<PlainEffect>().is_some())
+    );
+    let resolved_effect = resolved
+        .iter()
+        .find_map(|value| value.downcast_ref::<ResolvedInputEffect>())
+        .expect("indexed effect was resolved");
+    assert_eq!(resolved_effect.var, var);
 }

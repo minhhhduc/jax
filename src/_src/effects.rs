@@ -16,7 +16,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use num_bigint::BigInt;
 
-use super::core::{GenericEffect, SourceError, SourceErrorClass};
+use super::core::{GenericEffect, SourceError, SourceErrorClass, Var};
 use super::custom_api_util::ClassIdentity;
 
 /// A marker for a side effect.
@@ -47,6 +47,17 @@ pub trait Effect: Any + fmt::Debug + Send + Sync {
     /// Optional source hash projection. `None` uses the concrete type ID and
     /// value hash; marker effects fall back to object identity.
     fn source_hash(&self) -> Option<u64> {
+        None
+    }
+
+    /// Dynamic access for effects whose input is an integer invar position.
+    ///
+    /// The source models these as `JaxprInputEffect` subclasses whose `input`
+    /// is a position; this exposes such an effect as its existing
+    /// [`JaxprInputEffectClass`] so
+    /// [`crate::_src::core::resolve_input_effects`] can resolve it without
+    /// knowing the concrete type.
+    fn jaxpr_input_atom_effect(&self) -> Option<&dyn JaxprInputEffectClass<Input = usize>> {
         None
     }
 
@@ -1143,6 +1154,17 @@ pub trait JaxprInputEffectClass: Effect {
     fn replace_input(&self, input: Self::Input) -> Self
     where
         Self: Sized;
+
+    /// Resolves an integer-positioned input to the equation variable, keeping
+    /// this effect's concrete source class, as `eff.replace(invar)` does.
+    ///
+    /// Inputs that are literals never reach this hook: the source drops those
+    /// effects because `Literal` is unhashable, so only `Var` inputs are
+    /// replaced. `None` means this class has no variable-input form, and
+    /// `resolve_input_effects` rejects the resolution instead of guessing.
+    fn with_input_var(&self, _var: &Var) -> Option<EffectValue> {
+        None
+    }
 }
 
 impl<I> JaxprInputEffectClass for JaxprInputEffect<I>
