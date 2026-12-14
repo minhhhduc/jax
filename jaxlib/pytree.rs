@@ -535,14 +535,6 @@ impl PyTreeDef {
     }
 }
 
-impl PartialEq for PyTreeDef {
-    fn eq(&self, other: &Self) -> bool {
-        self.try_eq(other).unwrap_or(false)
-    }
-}
-
-impl Eq for PyTreeDef {}
-
 enum Frame {
     Visit {
         value: PyTreeValue,
@@ -590,12 +582,10 @@ fn flatten_inner(
                         guard.enter(&value)?;
                         entered.push(value.clone());
                     }
-                    if predicate
-                        .map(|predicate| predicate(&value))
-                        .transpose()?
-                        .flatten()
-                        .unwrap_or(false)
-                    {
+                    if matches!(
+                        predicate.map(|predicate| predicate(&value)).transpose()?,
+                        Some(Some(true))
+                    ) {
                         leaves.push(value.clone());
                         traversal.push(Node {
                             kind: PyTreeKind::Leaf,
@@ -655,9 +645,10 @@ fn flatten_inner(
                             }
                         }
                         PyTreeValue::Tuple(values) if registry.enable_tuple => {
+                            let original = PyTreeValue::Tuple(Rc::clone(&values));
                             let values: Vec<_> = values.iter().cloned().collect();
                             frames.push(Frame::Build {
-                                value: PyTreeValue::Tuple(values.clone().into()),
+                                value: original,
                                 guarded,
                                 kind: PyTreeKind::Tuple,
                                 arity: values.len(),
@@ -879,44 +870,52 @@ fn lookup_dict_value(
     handle: &PyTreeDictHandle,
     key: &PyTreeKey,
 ) -> Result<PyTreeValue, PyTreeError> {
-    let candidates: Vec<_> = handle
-        .try_borrow()
-        .map_err(|_| {
-            PyTreeError::new(
-                PyTreeErrorClass::RuntimeError,
-                "pytree dict is already borrowed",
-            )
-        })?
-        .iter()
-        .map(|(candidate, _)| candidate.clone())
-        .collect();
-    let mut matched = None;
-    for (index, candidate) in candidates.iter().enumerate() {
-        if candidate.ptr_eq(key) || candidate.equals(key)? {
-            matched = Some(index);
-            break;
+    loop {
+        let candidates: Vec<_> = handle
+            .try_borrow()
+            .map_err(|_| {
+                PyTreeError::new(
+                    PyTreeErrorClass::RuntimeError,
+                    "pytree dict is already borrowed",
+                )
+            })?
+            .iter()
+            .map(|(candidate, _)| candidate.clone())
+            .collect();
+        let mut matched = None;
+        for (index, candidate) in candidates.iter().enumerate() {
+            if candidate.ptr_eq(key) || candidate.equals(key)? {
+                matched = Some(index);
+                break;
+            }
         }
-    }
-    let index = matched.ok_or_else(|| {
-        PyTreeError::new(
-            PyTreeErrorClass::KeyError,
-            "pytree dictionary key disappeared during traversal",
-        )
-    })?;
-    handle
-        .try_borrow()
-        .map_err(|_| {
-            PyTreeError::new(
-                PyTreeErrorClass::RuntimeError,
-                "pytree dict is already borrowed",
-            )
-        })?
-        .get(index)
-        .map(|(_, value)| value.clone())
-        .ok_or_else(|| {
+        let index = matched.ok_or_else(|| {
             PyTreeError::new(
                 PyTreeErrorClass::KeyError,
                 "pytree dictionary key disappeared during traversal",
             )
-        })
+        })?;
+        let entries = handle.try_borrow().map_err(|_| {
+            PyTreeError::new(
+                PyTreeErrorClass::RuntimeError,
+                "pytree dict is already borrowed",
+            )
+        })?;
+        let unchanged = entries.len() == candidates.len()
+            && entries
+                .iter()
+                .zip(&candidates)
+                .all(|((candidate, _), snapshot)| candidate.ptr_eq(snapshot));
+        if unchanged {
+            return entries
+                .get(index)
+                .map(|(_, value)| value.clone())
+                .ok_or_else(|| {
+                    PyTreeError::new(
+                        PyTreeErrorClass::KeyError,
+                        "pytree dictionary key disappeared during traversal",
+                    )
+                });
+        }
+    }
 }

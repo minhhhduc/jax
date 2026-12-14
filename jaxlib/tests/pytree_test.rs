@@ -211,6 +211,13 @@ fn predicate_error_precedes_container_dispatch() {
         .unwrap_err();
     assert_eq!(error.class(), PyTreeErrorClass::TypeError);
     assert_eq!(error.message(), "predicate failed");
+
+    let predicate = |_value: &PyTreeValue| Ok(None);
+    let mut guard = AllowTraversal;
+    let (_, tree) = PyTreeRegistry::new()
+        .flatten_with_predicate(&list, &mut guard, Some(&predicate))
+        .unwrap();
+    assert!(!tree.is_leaf());
 }
 
 #[test]
@@ -231,6 +238,47 @@ fn empty_containers_and_none_have_source_counts() {
 
 struct CycleGuard {
     active: Vec<Option<usize>>,
+}
+
+struct TupleIdentityGuard {
+    active: Vec<Option<usize>>,
+    mismatch: bool,
+}
+
+impl PyTreeTraversalGuard for TupleIdentityGuard {
+    fn enter(&mut self, value: &PyTreeValue) -> Result<(), PyTreeError> {
+        self.active.push(
+            value
+                .tuple_handle()
+                .map(|handle| Rc::as_ptr(&handle) as *const () as usize),
+        );
+        Ok(())
+    }
+
+    fn leave(&mut self, value: &PyTreeValue) {
+        let expected = self.active.pop().flatten();
+        let actual = value
+            .tuple_handle()
+            .map(|handle| Rc::as_ptr(&handle) as *const () as usize);
+        if expected != actual {
+            self.mismatch = true;
+        }
+    }
+}
+
+#[test]
+fn tuple_guard_leave_keeps_entered_container_identity() {
+    let tree = PyTreeValue::tuple(vec![PyTreeValue::tuple(vec![PyTreeValue::leaf(1_u8)])]);
+    let mut guard = TupleIdentityGuard {
+        active: Vec::new(),
+        mismatch: false,
+    };
+    flatten_inner_for_test(&tree, &mut guard);
+    assert!(!guard.mismatch);
+}
+
+fn flatten_inner_for_test(tree: &PyTreeValue, guard: &mut dyn PyTreeTraversalGuard) {
+    PyTreeRegistry::new().flatten(tree, guard).unwrap();
 }
 
 impl PyTreeTraversalGuard for CycleGuard {
@@ -382,6 +430,92 @@ fn treedef_equality_does_not_suppress_key_errors() {
     let error = left.try_eq(&right).unwrap_err();
     assert_eq!(error.class(), PyTreeErrorClass::TypeError);
     assert_eq!(error.message(), "equality failed");
+}
+
+struct ReorderState {
+    handle: Option<jaxlib::pytree::PyTreeDictHandle>,
+    fired: bool,
+}
+
+struct ReorderKey {
+    id: u8,
+    state: Rc<std::cell::RefCell<ReorderState>>,
+}
+
+impl PyTreeKeyProtocol for ReorderKey {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn compare(&self, other: &dyn PyTreeKeyProtocol) -> Result<Ordering, PyTreeError> {
+        Ok(self.id.cmp(
+            &other
+                .as_any()
+                .downcast_ref::<Self>()
+                .map_or(self, |other| other)
+                .id,
+        ))
+    }
+    fn equals(&self, other: &dyn PyTreeKeyProtocol) -> Result<bool, PyTreeError> {
+        let Some(other) = other.as_any().downcast_ref::<Self>() else {
+            return Ok(false);
+        };
+        let handle = {
+            let mut state = self.state.borrow_mut();
+            if state.fired {
+                None
+            } else {
+                state.fired = true;
+                state.handle.clone()
+            }
+        };
+        if let Some(handle) = handle {
+            handle.borrow_mut().reverse();
+        }
+        Ok(self.id == other.id)
+    }
+    fn repr(&self) -> String {
+        self.id.to_string()
+    }
+}
+
+#[test]
+fn live_dict_lookup_restarts_after_equality_reorders_entries() {
+    let state = Rc::new(std::cell::RefCell::new(ReorderState {
+        handle: None,
+        fired: false,
+    }));
+    let key_a = PyTreeKey::new(ReorderKey {
+        id: 1,
+        state: Rc::clone(&state),
+    });
+    let key_b = PyTreeKey::new(ReorderKey {
+        id: 2,
+        state: Rc::clone(&state),
+    });
+    let first: Arc<dyn Any> = Arc::new(1_u8);
+    let second: Arc<dyn Any> = Arc::new(2_u8);
+    let tree = PyTreeValue::dict(vec![
+        (key_a, PyTreeValue::leaf_arc(first)),
+        (key_b, PyTreeValue::leaf_arc(Arc::clone(&second))),
+    ]);
+    state.borrow_mut().handle = tree.dict_handle();
+    let handle = tree.dict_handle().unwrap();
+    let replaced = Rc::new(Cell::new(false));
+    let replaced_for_predicate = Rc::clone(&replaced);
+    let predicate = move |value: &PyTreeValue| {
+        if matches!(value, PyTreeValue::Leaf(_)) && !replaced_for_predicate.replace(true) {
+            handle.borrow_mut()[1].0 = PyTreeKey::new(ReorderKey {
+                id: 2,
+                state: Rc::clone(&state),
+            });
+        }
+        Ok(Some(false))
+    };
+    let mut guard = AllowTraversal;
+    let (leaves, _) = PyTreeRegistry::new()
+        .flatten_with_predicate(&tree, &mut guard, Some(&predicate))
+        .unwrap();
+    assert_eq!(leaves[1].as_leaf().unwrap().downcast_ref::<u8>(), Some(&2));
 }
 
 #[test]
