@@ -1324,6 +1324,9 @@ pub trait CallableWrapsProvider: CallableMetadataProvider {
         default: WrapsAttributeDefault,
     ) -> Result<CoreIrValue, SourceError>;
 
+    /// Read a required callable attribute without applying a default.
+    fn wraps_get_required_attribute(&self, name: &str) -> Result<CoreIrValue, SourceError>;
+
     /// Update `self.__dict__` from `wrapped.__dict__` in source order.
     fn wraps_update_dict(&self, wrapped: &dyn CallableMetadataProvider) -> Result<(), SourceError>;
 
@@ -1357,6 +1360,10 @@ impl<T: CallableWrapsProvider + ?Sized> CallableWrapsProvider for &T {
         default: WrapsAttributeDefault,
     ) -> Result<CoreIrValue, SourceError> {
         (**self).wraps_get_attribute(name, default)
+    }
+
+    fn wraps_get_required_attribute(&self, name: &str) -> Result<CoreIrValue, SourceError> {
+        (**self).wraps_get_required_attribute(name)
     }
 
     fn wraps_update_dict(&self, wrapped: &dyn CallableMetadataProvider) -> Result<(), SourceError> {
@@ -1397,6 +1404,10 @@ impl<T: CallableWrapsProvider + ?Sized> CallableWrapsProvider for Arc<T> {
         default: WrapsAttributeDefault,
     ) -> Result<CoreIrValue, SourceError> {
         (**self).wraps_get_attribute(name, default)
+    }
+
+    fn wraps_get_required_attribute(&self, name: &str) -> Result<CoreIrValue, SourceError> {
+        (**self).wraps_get_required_attribute(name)
     }
 
     fn wraps_update_dict(&self, wrapped: &dyn CallableMetadataProvider) -> Result<(), SourceError> {
@@ -1461,7 +1472,7 @@ impl<W: CallableWrapsProvider + ?Sized> WrapsFactory<W> {
     }
 
     fn apply_inner(&self, fun: &Arc<W>) -> Result<(), SourceError> {
-        let name = fun_name(self.wrapped.as_ref(), "<unnamed function>")?;
+        let original_name = fun_name(self.wrapped.as_ref(), "<unnamed function>")?;
         let doc = self
             .wrapped
             .wraps_get_attribute("__doc__", WrapsAttributeDefault::Doc)?;
@@ -1471,11 +1482,11 @@ impl<W: CallableWrapsProvider + ?Sized> WrapsFactory<W> {
             .wraps_get_attribute("__annotations__", WrapsAttributeDefault::EmptyDict)?;
         fun.wraps_set_attribute("__annotations__", annotations)?;
 
-        let name = match self.namestr.as_deref() {
-            Some(template) => fun.wraps_format_name(template, &name)?,
-            None => name,
+        let assigned_name = match self.namestr.as_deref() {
+            Some(template) => fun.wraps_format_name(template, &original_name)?,
+            None => original_name.clone(),
         };
-        fun.wraps_set_attribute("__name__", name.clone())?;
+        fun.wraps_set_attribute("__name__", assigned_name)?;
 
         let module = self
             .wrapped
@@ -1483,14 +1494,13 @@ impl<W: CallableWrapsProvider + ?Sized> WrapsFactory<W> {
         fun.wraps_set_attribute("__module__", module)?;
 
         let doc = match self.docstr.as_deref() {
-            Some(template) => fun.wraps_format_doc(template, &name, &doc, &self.kwargs)?,
+            Some(template) => fun.wraps_format_doc(template, &original_name, &doc, &self.kwargs)?,
             None => doc,
         };
         fun.wraps_set_attribute("__doc__", doc)?;
 
         // Python evaluates the fallback `fun.__name__` before the qualname getattr.
-        let fallback =
-            fun.wraps_get_attribute("__name__", WrapsAttributeDefault::Fallback(name.clone()))?;
+        let fallback = fun.wraps_get_required_attribute("__name__")?;
         let qualname = self
             .wrapped
             .wraps_get_attribute("__qualname__", WrapsAttributeDefault::Fallback(fallback))?;

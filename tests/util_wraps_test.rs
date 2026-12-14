@@ -14,6 +14,7 @@ struct State {
     values: HashMap<String, CoreIrValue>,
     fail: Option<(String, SourceErrorClass)>,
     falsey_doc: bool,
+    delete_name_after_set: bool,
 }
 
 struct Callable {
@@ -99,6 +100,17 @@ impl CallableWrapsProvider for Callable {
         }
     }
 
+    fn wraps_get_required_attribute(&self, name: &str) -> Result<CoreIrValue, SourceError> {
+        self.event(format!("required:{name}"))?;
+        self.state
+            .lock()
+            .expect("state lock")
+            .values
+            .get(&format!("target:{name}"))
+            .cloned()
+            .ok_or_else(|| SourceError::new(SourceErrorClass::AttributeError, "missing"))
+    }
+
     fn wraps_update_dict(
         &self,
         _wrapped: &dyn CallableMetadataProvider,
@@ -109,6 +121,13 @@ impl CallableWrapsProvider for Callable {
     fn wraps_set_attribute(&self, name: &str, value: CoreIrValue) -> Result<(), SourceError> {
         self.event(format!("set:{name}"))?;
         self.set_value(name, value);
+        if name == "__name__" && self.state.lock().expect("state lock").delete_name_after_set {
+            self.state
+                .lock()
+                .expect("state lock")
+                .values
+                .remove("target:__name__");
+        }
         Ok(())
     }
 
@@ -124,12 +143,12 @@ impl CallableWrapsProvider for Callable {
     fn wraps_format_doc(
         &self,
         _template: &str,
-        _name: &CoreIrValue,
+        name: &CoreIrValue,
         _doc: &CoreIrValue,
         _kwargs: &IndexMap<String, CoreIrValue>,
     ) -> Result<CoreIrValue, SourceError> {
         self.event("format:doc")?;
-        Ok(Arc::new("formatted doc".to_owned()))
+        Ok(Arc::new(format!("doc:{}", string_value(name))))
     }
 
     fn wraps_set_wrapped(
@@ -185,7 +204,7 @@ fn wraps_preserves_source_order_and_target_identity() {
             "set:__module__",
             "format:doc",
             "set:__doc__",
-            "get:__name__",
+            "required:__name__",
             "get:__qualname__",
             "set:__qualname__",
             "set:__wrapped__",
@@ -195,6 +214,10 @@ fn wraps_preserves_source_order_and_target_identity() {
     assert_eq!(
         string_value(state.values.get("target:__name__").expect("name")),
         "formatted name"
+    );
+    assert_eq!(
+        string_value(state.values.get("target:__doc__").expect("doc")),
+        "doc:original"
     );
 }
 
@@ -278,6 +301,20 @@ fn wraps_borrowed_provider_forwarding_preserves_identity() {
         .apply(Arc::clone(&target_ref))
         .expect("borrowed provider");
     assert!(Arc::ptr_eq(&result, &target_ref));
+}
+
+#[test]
+fn wraps_required_name_read_stops_later_qualname_mutation() {
+    let (wrapped, target, state) = values();
+    state.lock().expect("state lock").delete_name_after_set = true;
+    let result = wraps(Arc::clone(&wrapped), None, None, IndexMap::new())
+        .apply(Arc::clone(&target))
+        .expect("AttributeError is swallowed");
+    assert!(Arc::ptr_eq(&result, &target));
+    let events = &state.lock().expect("state lock").events;
+    assert!(events.contains(&"required:__name__".to_owned()));
+    assert!(!events.contains(&"get:__qualname__".to_owned()));
+    assert!(!events.contains(&"set:__wrapped__".to_owned()));
 }
 
 #[test]
