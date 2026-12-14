@@ -7,10 +7,11 @@ use jax::_src::core::{
     AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, DropVar, FlatTreeProvider,
     Inline, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext, JaxprEqnContextManager,
     JaxprEqnContextProvider, JaxprEqnContextStateProvider, Literal, SourceError, SourceErrorClass,
-    Var, VarNameContext, eqn_effects, gensym, join_effects, new_jaxpr_eqn, positional_effects,
-    primitive, primitive_ref, resolve_input_effects, shift_arg_names, subst_input_effects,
-    update_xla_metadata_with,
+    Var, VarNameContext, eqn_effects, eqn_params_const_args, gensym, jaxpr_const_args,
+    join_effects, new_jaxpr_eqn, positional_effects, primitive, primitive_ref,
+    resolve_input_effects, shift_arg_names, subst_input_effects, update_xla_metadata_with,
 };
+use jax::_src::core::{JaxprConstArgsProvider, JaxprParams};
 use jax::_src::effects::{Effect, EffectValue, Effects, JaxprInputEffectClass};
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
 use jax::_src::source_info_util::{SourceInfo, new_name_stack_with_name};
@@ -976,4 +977,77 @@ fn join_effects_unions_by_source_equality() {
     assert_eq!(joined.len(), 2);
 
     assert!(join_effects(&[]).is_empty());
+}
+
+struct ConstArgsProvider {
+    simplified: bool,
+}
+
+impl JaxprConstArgsProvider for ConstArgsProvider {
+    fn use_simplified_jaxpr_constants(&self) -> bool {
+        self.simplified
+    }
+
+    fn is_hoistable(&self, value: &CoreIrValue) -> Result<bool, SourceError> {
+        // The host-value frontier decides this in production; the test marks
+        // 64-bit integers as hoistable arrays and everything else as scalar.
+        Ok(as_any(value).downcast_ref::<i64>().is_some())
+    }
+}
+
+fn jaxpr_with_consts(consts: Vec<CoreIrValue>) -> (Jaxpr, Vec<Var>) {
+    let runtime = NoChecks;
+    let constvars = consts
+        .iter()
+        .map(|_| Var::new(TestAval { label: "c" }))
+        .collect::<Vec<_>>();
+    let jaxpr = Jaxpr::new_normal(
+        &runtime,
+        constvars.clone(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Effects::new(),
+        Some(DebugInfo::new("jit", "f", None, ResultPaths::Unknown)),
+        false,
+        Some(consts),
+    )
+    .expect("jaxpr with consts");
+    (jaxpr, constvars)
+}
+
+#[test]
+fn jaxpr_const_args_returns_nothing_when_simplification_is_off() {
+    let (jaxpr, _) = jaxpr_with_consts(vec![Arc::new(5_i64)]);
+    let provider = ConstArgsProvider { simplified: false };
+
+    assert!(
+        jaxpr_const_args(&jaxpr, &provider)
+            .expect("scan")
+            .is_empty()
+    );
+}
+
+#[test]
+fn jaxpr_const_args_keeps_only_hoistable_constants() {
+    let hoistable: CoreIrValue = Arc::new(9_i64);
+    let (jaxpr, constvars) = jaxpr_with_consts(vec![hoistable.clone(), Arc::new(2_u8)]);
+    let provider = ConstArgsProvider { simplified: true };
+
+    let args = jaxpr_const_args(&jaxpr, &provider).expect("scan");
+
+    assert_eq!(args.len(), 1);
+    assert!(Arc::ptr_eq(&args[0].value, &hoistable));
+    assert!(args[0].aval.ptr_eq(&constvars[0].aval()));
+    assert_eq!(constvars.len(), 2);
+}
+
+#[test]
+fn eqn_params_const_args_is_empty_without_parameter_jaxprs() {
+    let params = JaxprParams::default();
+
+    let args =
+        eqn_params_const_args(&params, &ConstArgsProvider { simplified: true }).expect("scan");
+
+    assert!(args.is_empty());
 }

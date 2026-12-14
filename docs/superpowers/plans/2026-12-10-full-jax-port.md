@@ -100,8 +100,9 @@ Do not introduce an all-purpose dynamic value container or type system without s
 **Files:** `src/_src/core.rs`, upstream-corresponding tracing/linear utilities, `src/_src/interpreters/`, `src/_src/api.rs`, custom differentiation modules and tests; add files only as their queue contracts are ready.
 
 **Contract progress** (see `docs/migration/contracts/core-ir.md`): Slices A–C are implemented in `src/_src/core.rs` with focused tests — `Var`/`DropVar`/`Literal`/`Atom`, `PrimitiveRef`, `AbstractValue`, `DebugInfo`, `Jaxpr`, `JaxprEqn`, `JaxprEqnContext` + provider and manager, `SourceInfo`/`new_source_info`, `resolve_input_effects`, `new_jaxpr_eqn`, `positional_effects`,
-`subst_input_effects`, `eqn_effects`, `Inline`, and the `JaxprEqnContext`
-manager. Slice D (partial evaluation, `interpreters/partial_eval.rs`) and the remaining tracing/array providers are next.
+`subst_input_effects`, `eqn_effects`, `Inline`, `shift_arg_names`,
+`join_effects`, `jaxpr_const_args`/`eqn_params_const_args` (host-value
+predicate behind a provider), and the `JaxprEqnContext` manager. Slice D (partial evaluation, `interpreters/partial_eval.rs`) and the remaining tracing/array providers are next.
 
 **Consumes:** verified foundation types and native contracts. **Produces:** Jaxpr/tracing/effects, AD, batching, partial evaluation, lowering and API behavior matching baseline semantics.
 

@@ -3942,6 +3942,91 @@ pub fn shift_arg_names(
     })
 }
 
+/// One source `(const, aval)` pair produced by `jaxpr_const_args`.
+#[derive(Clone, Debug)]
+pub struct JaxprConstArg {
+    pub value: CoreIrValue,
+    pub aval: AbstractValueRef,
+}
+
+/// Provider seam for the const-argument scan.
+///
+/// The source reads two config values (`use_simplified_jaxpr_constants`,
+/// `embedded_constants_max_bytes`) and asks `is_hoistable`, whose array-shape
+/// and `nbytes` behaviour is an open host-value frontier. Those stay with the
+/// provider; the scan itself is translated.
+pub trait JaxprConstArgsProvider {
+    /// Source `config.use_simplified_jaxpr_constants.value`.
+    fn use_simplified_jaxpr_constants(&self) -> bool;
+
+    /// Source `is_hoistable`, including its tracer exclusion.
+    fn is_hoistable(&self, value: &CoreIrValue) -> Result<bool, SourceError>;
+}
+
+fn const_arg_key(value: &CoreIrValue) -> usize {
+    // Source keys the dedup map by `id(value)`.
+    Arc::as_ptr(value) as *const () as usize
+}
+
+fn upsert_const_arg(entries: &mut Vec<(usize, JaxprConstArg)>, key: usize, arg: JaxprConstArg) {
+    match entries.iter_mut().find(|(existing, _)| *existing == key) {
+        Some((_, existing)) => *existing = arg,
+        None => entries.push((key, arg)),
+    }
+}
+
+/// Source `jaxpr_const_args`: hoistable constants of this jaxpr and its
+/// parameter subjaxprs, deduplicated by object identity.
+pub fn jaxpr_const_args(
+    jaxpr: &Jaxpr,
+    provider: &dyn JaxprConstArgsProvider,
+) -> Result<Vec<JaxprConstArg>, SourceError> {
+    if !provider.use_simplified_jaxpr_constants() {
+        return Ok(Vec::new());
+    }
+    let consts: Vec<CoreIrValue> = jaxpr.consts().read().expect("jaxpr consts lock").clone();
+    let constvars: Vec<Var> = jaxpr
+        .constvars()
+        .read()
+        .expect("jaxpr constvars lock")
+        .clone();
+    let mut by_id: Vec<(usize, JaxprConstArg)> = Vec::new();
+    for (value, var) in consts.iter().zip(constvars.iter()) {
+        if provider.is_hoistable(value)? {
+            upsert_const_arg(
+                &mut by_id,
+                const_arg_key(value),
+                JaxprConstArg {
+                    value: value.clone(),
+                    aval: var.aval(),
+                },
+            );
+        }
+    }
+    let eqns: Vec<JaxprEqn> = jaxpr.eqns().read().expect("jaxpr eqns lock").clone();
+    for eqn in &eqns {
+        for arg in eqn_params_const_args(&eqn.params(), provider)? {
+            upsert_const_arg(&mut by_id, const_arg_key(&arg.value), arg);
+        }
+    }
+    Ok(by_id.into_iter().map(|(_, arg)| arg).collect())
+}
+
+/// Source `eqn_params_const_args`: const arguments of the parameter subjaxprs.
+pub fn eqn_params_const_args(
+    params: &JaxprParams,
+    provider: &dyn JaxprConstArgsProvider,
+) -> Result<Vec<JaxprConstArg>, SourceError> {
+    let mut by_id: Vec<(usize, JaxprConstArg)> = Vec::new();
+    for jaxpr in jaxprs_in_params(params) {
+        let jaxpr = jaxpr?;
+        for arg in jaxpr_const_args(&jaxpr, provider)? {
+            upsert_const_arg(&mut by_id, const_arg_key(&arg.value), arg);
+        }
+    }
+    Ok(by_id.into_iter().map(|(_, arg)| arg).collect())
+}
+
 /// Source `join_effects`: the union of the given effect sets.
 ///
 /// Source equality decides membership, matching the `set` union of
