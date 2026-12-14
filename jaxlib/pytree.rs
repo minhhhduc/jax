@@ -18,6 +18,7 @@ use std::sync::Arc;
 pub enum PyTreeErrorClass {
     TypeError,
     ValueError,
+    KeyError,
     RuntimeError,
 }
 
@@ -298,7 +299,12 @@ pub struct PyTreeRegistry {
     enable_dict: bool,
 }
 
-pub type PyTreeLeafPredicate<'a> = dyn Fn(&PyTreeValue) -> Result<bool, PyTreeError> + 'a;
+pub type PyTreeLeafPredicate<'a> = dyn Fn(&PyTreeValue) -> Result<Option<bool>, PyTreeError> + 'a;
+
+pub trait PyTreeTraversalGuard {
+    fn enter(&mut self, value: &PyTreeValue) -> Result<(), PyTreeError>;
+    fn leave(&mut self, value: &PyTreeValue);
+}
 
 impl Default for PyTreeRegistry {
     fn default() -> Self {
@@ -333,30 +339,34 @@ impl PyTreeRegistry {
     pub fn flatten(
         &self,
         tree: &PyTreeValue,
+        guard: &mut dyn PyTreeTraversalGuard,
     ) -> Result<(Vec<PyTreeValue>, PyTreeDef), PyTreeError> {
-        self.flatten_with_predicate(tree, None)
+        self.flatten_with_predicate(tree, guard, None)
     }
 
     pub fn flatten_with_predicate(
         &self,
         tree: &PyTreeValue,
+        guard: &mut dyn PyTreeTraversalGuard,
         predicate: Option<&PyTreeLeafPredicate<'_>>,
     ) -> Result<(Vec<PyTreeValue>, PyTreeDef), PyTreeError> {
         let mut leaves = Vec::new();
         let mut traversal = Vec::new();
-        flatten_inner(self, tree, predicate, &mut leaves, &mut traversal)?;
+        flatten_inner(self, tree, guard, predicate, &mut leaves, &mut traversal)?;
         Ok((leaves, PyTreeDef { traversal }))
     }
 
     pub fn flatten_if<F>(
         &self,
         tree: &PyTreeValue,
+        guard: &mut dyn PyTreeTraversalGuard,
         predicate: F,
     ) -> Result<(Vec<PyTreeValue>, PyTreeDef), PyTreeError>
     where
         F: Fn(&PyTreeValue) -> Result<bool, PyTreeError>,
     {
-        self.flatten_with_predicate(tree, Some(&predicate))
+        let predicate = |value: &PyTreeValue| predicate(value).map(Some);
+        self.flatten_with_predicate(tree, guard, Some(&predicate))
     }
 }
 
@@ -397,8 +407,11 @@ impl fmt::Debug for PyTreeDef {
 }
 
 impl PyTreeDef {
-    pub fn flatten(tree: &PyTreeValue) -> Result<(Vec<PyTreeValue>, Self), PyTreeError> {
-        PyTreeRegistry::new().flatten(tree)
+    pub fn flatten(
+        tree: &PyTreeValue,
+        guard: &mut dyn PyTreeTraversalGuard,
+    ) -> Result<(Vec<PyTreeValue>, Self), PyTreeError> {
+        PyTreeRegistry::new().flatten(tree, guard)
     }
 
     pub fn num_leaves(&self) -> usize {
@@ -530,111 +543,324 @@ impl PartialEq for PyTreeDef {
 
 impl Eq for PyTreeDef {}
 
+enum Frame {
+    Visit {
+        value: PyTreeValue,
+        guarded: bool,
+    },
+    ListChildren {
+        handle: PyTreeListHandle,
+        next: usize,
+        arity: usize,
+    },
+    DictChildren {
+        handle: PyTreeDictHandle,
+        keys: Vec<PyTreeKey>,
+        next: usize,
+    },
+    Build {
+        value: PyTreeValue,
+        guarded: bool,
+        kind: PyTreeKind,
+        arity: usize,
+        dict_keys: Vec<PyTreeKey>,
+        start_leaves: usize,
+        start_nodes: usize,
+    },
+}
+
 fn flatten_inner(
     registry: &PyTreeRegistry,
-    value: &PyTreeValue,
+    root: &PyTreeValue,
+    guard: &mut dyn PyTreeTraversalGuard,
     predicate: Option<&PyTreeLeafPredicate<'_>>,
     leaves: &mut Vec<PyTreeValue>,
     traversal: &mut Vec<Node>,
 ) -> Result<(), PyTreeError> {
-    let start_leaves = leaves.len();
-    let start_nodes = traversal.len();
-    let mut node = Node {
-        kind: PyTreeKind::Leaf,
-        arity: 0,
-        num_leaves: 0,
-        num_nodes: 0,
-        dict_keys: Vec::new(),
-    };
-    if predicate
-        .map(|predicate| predicate(value))
-        .transpose()?
-        .unwrap_or(false)
-    {
-        leaves.push(value.clone());
-        node.num_leaves = 1;
-        node.num_nodes = 1;
-        traversal.push(node);
-        return Ok(());
+    let mut frames = vec![Frame::Visit {
+        value: root.clone(),
+        guarded: false,
+    }];
+    let mut entered = Vec::<PyTreeValue>::new();
+    let result = (|| {
+        while let Some(frame) = frames.pop() {
+            match frame {
+                Frame::Visit { value, guarded } => {
+                    if guarded {
+                        guard.enter(&value)?;
+                        entered.push(value.clone());
+                    }
+                    if predicate
+                        .map(|predicate| predicate(&value))
+                        .transpose()?
+                        .flatten()
+                        .unwrap_or(false)
+                    {
+                        leaves.push(value.clone());
+                        traversal.push(Node {
+                            kind: PyTreeKind::Leaf,
+                            arity: 0,
+                            num_leaves: 1,
+                            num_nodes: 1,
+                            dict_keys: Vec::new(),
+                        });
+                        if guarded {
+                            guard.leave(&value);
+                            entered.pop();
+                        }
+                        continue;
+                    }
+                    let start_leaves = leaves.len();
+                    let start_nodes = traversal.len();
+                    match value {
+                        PyTreeValue::Leaf(_) => {
+                            leaves.push(value.clone());
+                            traversal.push(Node {
+                                kind: PyTreeKind::Leaf,
+                                arity: 0,
+                                num_leaves: 1,
+                                num_nodes: 1,
+                                dict_keys: Vec::new(),
+                            });
+                            if guarded {
+                                guard.leave(&value);
+                                entered.pop();
+                            }
+                        }
+                        PyTreeValue::None if registry.enable_none => {
+                            traversal.push(Node {
+                                kind: PyTreeKind::None,
+                                arity: 0,
+                                num_leaves: 0,
+                                num_nodes: 1,
+                                dict_keys: Vec::new(),
+                            });
+                            if guarded {
+                                guard.leave(&value);
+                                entered.pop();
+                            }
+                        }
+                        PyTreeValue::None => {
+                            leaves.push(value.clone());
+                            traversal.push(Node {
+                                kind: PyTreeKind::Leaf,
+                                arity: 0,
+                                num_leaves: 1,
+                                num_nodes: 1,
+                                dict_keys: Vec::new(),
+                            });
+                            if guarded {
+                                guard.leave(&value);
+                                entered.pop();
+                            }
+                        }
+                        PyTreeValue::Tuple(values) if registry.enable_tuple => {
+                            let values: Vec<_> = values.iter().cloned().collect();
+                            frames.push(Frame::Build {
+                                value: PyTreeValue::Tuple(values.clone().into()),
+                                guarded,
+                                kind: PyTreeKind::Tuple,
+                                arity: values.len(),
+                                dict_keys: Vec::new(),
+                                start_leaves,
+                                start_nodes,
+                            });
+                            for child in values.into_iter().rev() {
+                                frames.push(Frame::Visit {
+                                    value: child,
+                                    guarded: true,
+                                });
+                            }
+                        }
+                        PyTreeValue::Tuple(_) => {
+                            leaves.push(value.clone());
+                            traversal.push(Node {
+                                kind: PyTreeKind::Leaf,
+                                arity: 0,
+                                num_leaves: 1,
+                                num_nodes: 1,
+                                dict_keys: Vec::new(),
+                            });
+                            if guarded {
+                                guard.leave(&value);
+                                entered.pop();
+                            }
+                        }
+                        PyTreeValue::List(handle) if registry.enable_list => {
+                            let arity = handle
+                                .try_borrow()
+                                .map_err(|_| {
+                                    PyTreeError::new(
+                                        PyTreeErrorClass::RuntimeError,
+                                        "pytree list is already borrowed",
+                                    )
+                                })?
+                                .len();
+                            frames.push(Frame::Build {
+                                value: PyTreeValue::List(Rc::clone(&handle)),
+                                guarded,
+                                kind: PyTreeKind::List,
+                                arity,
+                                dict_keys: Vec::new(),
+                                start_leaves,
+                                start_nodes,
+                            });
+                            frames.push(Frame::ListChildren {
+                                handle,
+                                next: 0,
+                                arity,
+                            });
+                        }
+                        PyTreeValue::List(_) => {
+                            leaves.push(value.clone());
+                            traversal.push(Node {
+                                kind: PyTreeKind::Leaf,
+                                arity: 0,
+                                num_leaves: 1,
+                                num_nodes: 1,
+                                dict_keys: Vec::new(),
+                            });
+                            if guarded {
+                                guard.leave(&value);
+                                entered.pop();
+                            }
+                        }
+                        PyTreeValue::Dict(handle) if registry.enable_dict => {
+                            let keys: Vec<_> = handle
+                                .try_borrow()
+                                .map_err(|_| {
+                                    PyTreeError::new(
+                                        PyTreeErrorClass::RuntimeError,
+                                        "pytree dict is already borrowed",
+                                    )
+                                })?
+                                .iter()
+                                .map(|(key, _)| key.clone())
+                                .collect();
+                            let keys = sort_dict_keys(&keys)?;
+                            let arity = keys.len();
+                            frames.push(Frame::Build {
+                                value: PyTreeValue::Dict(Rc::clone(&handle)),
+                                guarded,
+                                kind: PyTreeKind::Dict,
+                                arity,
+                                dict_keys: keys.clone(),
+                                start_leaves,
+                                start_nodes,
+                            });
+                            frames.push(Frame::DictChildren {
+                                handle,
+                                keys,
+                                next: 0,
+                            });
+                        }
+                        PyTreeValue::Dict(_) => {
+                            leaves.push(value.clone());
+                            traversal.push(Node {
+                                kind: PyTreeKind::Leaf,
+                                arity: 0,
+                                num_leaves: 1,
+                                num_nodes: 1,
+                                dict_keys: Vec::new(),
+                            });
+                            if guarded {
+                                guard.leave(&value);
+                                entered.pop();
+                            }
+                        }
+                    }
+                }
+                Frame::ListChildren {
+                    handle,
+                    next,
+                    arity,
+                } => {
+                    if next < arity {
+                        let child = handle
+                            .try_borrow()
+                            .map_err(|_| {
+                                PyTreeError::new(
+                                    PyTreeErrorClass::RuntimeError,
+                                    "pytree list is already borrowed",
+                                )
+                            })?
+                            .get(next)
+                            .cloned()
+                            .ok_or_else(|| {
+                                PyTreeError::new(
+                                    PyTreeErrorClass::RuntimeError,
+                                    "pytree list changed during traversal",
+                                )
+                            })?;
+                        frames.push(Frame::ListChildren {
+                            handle,
+                            next: next + 1,
+                            arity,
+                        });
+                        frames.push(Frame::Visit {
+                            value: child,
+                            guarded: true,
+                        });
+                    }
+                }
+                Frame::DictChildren { handle, keys, next } => {
+                    if let Some(key) = keys.get(next).cloned() {
+                        let child = lookup_dict_value(&handle, &key)?;
+                        frames.push(Frame::DictChildren {
+                            handle,
+                            keys,
+                            next: next + 1,
+                        });
+                        frames.push(Frame::Visit {
+                            value: child,
+                            guarded: true,
+                        });
+                    }
+                }
+                Frame::Build {
+                    value,
+                    guarded,
+                    kind,
+                    arity,
+                    dict_keys,
+                    start_leaves,
+                    start_nodes,
+                } => {
+                    traversal.push(Node {
+                        kind,
+                        arity,
+                        num_leaves: leaves.len() - start_leaves,
+                        num_nodes: traversal.len() - start_nodes + 1,
+                        dict_keys,
+                    });
+                    if guarded {
+                        guard.leave(&value);
+                        entered.pop();
+                    }
+                }
+            }
+        }
+        Ok(())
+    })();
+    if result.is_err() {
+        for value in entered.iter().rev() {
+            guard.leave(value);
+        }
     }
-    match value {
-        PyTreeValue::Leaf(value) => leaves.push(PyTreeValue::Leaf(Arc::clone(value))),
-        PyTreeValue::None if registry.enable_none => node.kind = PyTreeKind::None,
-        PyTreeValue::None => leaves.push(value.clone()),
-        PyTreeValue::Tuple(values) if registry.enable_tuple => {
-            node.kind = PyTreeKind::Tuple;
-            node.arity = values.len();
-            for value in values.iter() {
-                flatten_inner(registry, value, predicate, leaves, traversal)?;
-            }
-        }
-        PyTreeValue::Tuple(_) => leaves.push(value.clone()),
-        PyTreeValue::List(values) if registry.enable_list => {
-            node.kind = PyTreeKind::List;
-            let values = values
-                .try_borrow()
-                .map_err(|_| {
-                    PyTreeError::new(
-                        PyTreeErrorClass::RuntimeError,
-                        "pytree list is already borrowed",
-                    )
-                })?
-                .clone();
-            node.arity = values.len();
-            for value in &values {
-                flatten_inner(registry, value, predicate, leaves, traversal)?;
-            }
-        }
-        PyTreeValue::List(_) => leaves.push(value.clone()),
-        PyTreeValue::Dict(entries) if registry.enable_dict => {
-            node.kind = PyTreeKind::Dict;
-            let entries = entries
-                .try_borrow()
-                .map_err(|_| {
-                    PyTreeError::new(
-                        PyTreeErrorClass::RuntimeError,
-                        "pytree dict is already borrowed",
-                    )
-                })?
-                .clone();
-            let sorted = sort_dict_entries(&entries)?;
-            node.arity = sorted.len();
-            node.dict_keys = sorted.iter().map(|(key, _)| key.clone()).collect();
-            for (_, value) in sorted {
-                flatten_inner(registry, &value, predicate, leaves, traversal)?;
-            }
-        }
-        PyTreeValue::Dict(_) => leaves.push(value.clone()),
-    }
-    node.num_leaves = leaves.len() - start_leaves;
-    node.num_nodes = traversal.len() - start_nodes + 1;
-    traversal.push(node);
-    Ok(())
+    result
 }
 
-fn sort_dict_entries(
-    entries: &[(PyTreeKey, PyTreeValue)],
-) -> Result<Vec<(PyTreeKey, PyTreeValue)>, PyTreeError> {
-    let mut sorted = Vec::with_capacity(entries.len());
-    for (key, value) in entries {
+fn sort_dict_keys(keys: &[PyTreeKey]) -> Result<Vec<PyTreeKey>, PyTreeError> {
+    let mut sorted = Vec::with_capacity(keys.len());
+    for key in keys {
         let mut position = sorted.len();
-        for (index, (other, _)) in sorted.iter().enumerate() {
+        for (index, other) in sorted.iter().enumerate() {
             match key.compare(other) {
                 Ok(Ordering::Less) => {
                     position = index;
                     break;
                 }
-                Ok(Ordering::Equal) => {
-                    return Err(PyTreeError::with_cause(
-                        PyTreeErrorClass::ValueError,
-                        "Comparator raised exception while sorting pytree dictionary keys.",
-                        PyTreeError::value(format!(
-                            "duplicate pytree dictionary key {}",
-                            key.repr()
-                        )),
-                    ));
-                }
-                Ok(Ordering::Greater) => {}
+                Ok(Ordering::Equal | Ordering::Greater) => {}
                 Err(error) => {
                     return Err(PyTreeError::with_cause(
                         PyTreeErrorClass::ValueError,
@@ -644,7 +870,53 @@ fn sort_dict_entries(
                 }
             }
         }
-        sorted.insert(position, (key.clone(), value.clone()));
+        sorted.insert(position, key.clone());
     }
     Ok(sorted)
+}
+
+fn lookup_dict_value(
+    handle: &PyTreeDictHandle,
+    key: &PyTreeKey,
+) -> Result<PyTreeValue, PyTreeError> {
+    let candidates: Vec<_> = handle
+        .try_borrow()
+        .map_err(|_| {
+            PyTreeError::new(
+                PyTreeErrorClass::RuntimeError,
+                "pytree dict is already borrowed",
+            )
+        })?
+        .iter()
+        .map(|(candidate, _)| candidate.clone())
+        .collect();
+    let mut matched = None;
+    for (index, candidate) in candidates.iter().enumerate() {
+        if candidate.ptr_eq(key) || candidate.equals(key)? {
+            matched = Some(index);
+            break;
+        }
+    }
+    let index = matched.ok_or_else(|| {
+        PyTreeError::new(
+            PyTreeErrorClass::KeyError,
+            "pytree dictionary key disappeared during traversal",
+        )
+    })?;
+    handle
+        .try_borrow()
+        .map_err(|_| {
+            PyTreeError::new(
+                PyTreeErrorClass::RuntimeError,
+                "pytree dict is already borrowed",
+            )
+        })?
+        .get(index)
+        .map(|(_, value)| value.clone())
+        .ok_or_else(|| {
+            PyTreeError::new(
+                PyTreeErrorClass::KeyError,
+                "pytree dictionary key disappeared during traversal",
+            )
+        })
 }
