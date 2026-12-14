@@ -3621,7 +3621,7 @@ mod feasible_enumerator_tests {
 
     #[test]
     fn combined_floor_divide_warnings_preserve_order_and_cause() {
-        deprecations::clear_warnings();
+        let _warning_state = deprecations::test_support::WarningStateGuard::new();
         deprecations::set_warning_filter(deprecations::WarningFilter::Always);
         emit_floor_divide_warnings(true, true, false).unwrap();
         let warnings = deprecations::take_warnings();
@@ -3636,7 +3636,5 @@ mod feasible_enumerator_tests {
         let error = emit_floor_divide_warnings(true, true, false).unwrap_err();
         assert_eq!(error.class, SourceErrorClass::RuntimeWarning);
         assert!(error.cause().is_some());
-        deprecations::reset_warning_filter();
-        deprecations::clear_warnings();
     }
 }
