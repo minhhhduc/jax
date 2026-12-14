@@ -31,6 +31,14 @@ typedef struct FixtureClient {
 typedef struct FixtureLoadedExecutable {
   int live;
 } FixtureLoadedExecutable;
+struct PJRT_Buffer {
+  int live;
+  int id;
+};
+struct PJRT_Event {
+  int live;
+  int ready;
+};
 
 typedef struct FixtureDescription {
   int id;
@@ -78,7 +86,17 @@ static int zero_options_pointer_ok;
 static int lease_probe_calls;
 static int compile_calls;
 static int loaded_destroy_calls;
+static int execute_calls;
+static int buffer_destroy_calls;
+static int event_destroy_calls;
+static size_t last_execute_num_devices;
+static size_t last_execute_num_args;
+static PJRT_ExecuteOptions* last_execute_options;
+static PJRT_Buffer* const* const* last_execute_argument_lists;
+static PJRT_Device* last_execute_device;
 static FixtureLoadedExecutable loaded_state;
+static struct PJRT_Buffer execute_buffers[4];
+static struct PJRT_Event execute_events[2];
 static const PJRT_Program* last_compile_program;
 static const char* last_compile_options;
 static size_t last_compile_options_size;
@@ -430,6 +448,69 @@ static PJRT_Error* fixture_client_destroy(PJRT_Client_Destroy_Args* args) {
   return NULL;
 }
 
+static PJRT_Error* fixture_buffer_destroy(PJRT_Buffer_Destroy_Args* args) {
+  ++buffer_destroy_calls;
+  if (args == NULL || args->struct_size < PJRT_Buffer_Destroy_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short buffer destroy args");
+  if (args->buffer != NULL) ((struct PJRT_Buffer*)args->buffer)->live = 0;
+  return NULL;
+}
+static PJRT_Error* fixture_buffer_element_type(PJRT_Buffer_ElementType_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Buffer_ElementType_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short buffer type args");
+  args->type = PJRT_Buffer_Type_S32;
+  return NULL;
+}
+static PJRT_Error* fixture_buffer_dimensions(PJRT_Buffer_Dimensions_Args* args) {
+  static const int64_t dims[] = {1};
+  if (args == NULL || args->struct_size < PJRT_Buffer_Dimensions_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short buffer dimensions args");
+  args->dims = dims;
+  args->num_dims = 1;
+  return NULL;
+}
+static PJRT_Error* fixture_buffer_size(PJRT_Buffer_OnDeviceSizeInBytes_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Buffer_OnDeviceSizeInBytes_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short buffer size args");
+  args->on_device_size_in_bytes = sizeof(int32_t);
+  return NULL;
+}
+static PJRT_Error* fixture_buffer_delete(PJRT_Buffer_Delete_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Buffer_Delete_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short buffer delete args");
+  if (args->buffer != NULL) ((struct PJRT_Buffer*)args->buffer)->live = 0;
+  return NULL;
+}
+static PJRT_Error* fixture_buffer_is_deleted(PJRT_Buffer_IsDeleted_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Buffer_IsDeleted_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short buffer is-deleted args");
+  args->is_deleted = args->buffer == NULL || !((struct PJRT_Buffer*)args->buffer)->live;
+  return NULL;
+}
+static PJRT_Error* fixture_event_destroy(PJRT_Event_Destroy_Args* args) {
+  ++event_destroy_calls;
+  if (args == NULL || args->struct_size < PJRT_Event_Destroy_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short event destroy args");
+  if (args->event != NULL) ((struct PJRT_Event*)args->event)->live = 0;
+  return NULL;
+}
+static PJRT_Error* fixture_event_is_ready(PJRT_Event_IsReady_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Event_IsReady_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short event ready args");
+  args->is_ready = args->event != NULL && ((struct PJRT_Event*)args->event)->ready;
+  return NULL;
+}
+static PJRT_Error* fixture_event_error(PJRT_Event_Error_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Event_Error_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short event error args");
+  return NULL;
+}
+static PJRT_Error* fixture_event_await(PJRT_Event_Await_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Event_Await_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short event await args");
+  return NULL;
+}
+
 static PJRT_Error* fixture_loaded_executable_destroy(
     PJRT_LoadedExecutable_Destroy_Args* args) {
   ++loaded_destroy_calls;
@@ -463,6 +544,39 @@ static PJRT_Error* fixture_client_compile(PJRT_Client_Compile_Args* args) {
   return NULL;
 }
 
+static PJRT_Error* fixture_loaded_executable_execute(
+    PJRT_LoadedExecutable_Execute_Args* args) {
+  ++execute_calls;
+  if (args == NULL || args->struct_size < PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short execute args");
+  last_execute_num_devices = args->num_devices;
+  last_execute_num_args = args->num_args;
+  last_execute_options = args->options;
+  last_execute_argument_lists = args->argument_lists;
+  last_execute_device = args->execute_device;
+  if (mode == 43) {
+    args->output_lists[0][0] = (PJRT_Buffer*)&execute_buffers[0];
+    return make_error(PJRT_Error_Code_INTERNAL, "execute failed");
+  }
+  for (size_t device = 0; device < args->num_devices; ++device) {
+    args->output_lists[device][0] = (PJRT_Buffer*)&execute_buffers[device * 2];
+    args->output_lists[device][1] = (PJRT_Buffer*)&execute_buffers[device * 2 + 1];
+    execute_buffers[device * 2].live = 1;
+    execute_buffers[device * 2 + 1].live = 1;
+    execute_buffers[device * 2].id = (int)(device * 2);
+    execute_buffers[device * 2 + 1].id = (int)(device * 2 + 1);
+    if (args->device_complete_events != NULL) {
+      args->device_complete_events[device] = (PJRT_Event*)&execute_events[device];
+      execute_events[device].live = 1;
+      execute_events[device].ready = 1;
+    }
+  }
+  if (mode == 44) args->output_lists[0][1] = NULL;
+  if (mode == 45 && args->device_complete_events != NULL)
+    args->device_complete_events[0] = NULL;
+  return NULL;
+}
+
 static PJRT_Api api = {
     .struct_size = PJRT_Api_STRUCT_SIZE,
     .pjrt_api_version = {
@@ -473,6 +587,10 @@ static PJRT_Api api = {
     .PJRT_Error_Destroy = fixture_error_destroy,
     .PJRT_Error_Message = fixture_error_message,
     .PJRT_Error_GetCode = fixture_error_code,
+    .PJRT_Event_Destroy = fixture_event_destroy,
+    .PJRT_Event_IsReady = fixture_event_is_ready,
+    .PJRT_Event_Error = fixture_event_error,
+    .PJRT_Event_Await = fixture_event_await,
     .PJRT_Client_Create = fixture_client_create,
     .PJRT_Client_Destroy = fixture_client_destroy,
     .PJRT_Client_PlatformName = fixture_client_platform_name,
@@ -492,6 +610,13 @@ static PJRT_Api api = {
     .PJRT_Device_IsAddressable = fixture_device_is_addressable,
     .PJRT_Device_LocalHardwareId = fixture_device_local_hardware_id,
     .PJRT_LoadedExecutable_Destroy = fixture_loaded_executable_destroy,
+    .PJRT_LoadedExecutable_Execute = fixture_loaded_executable_execute,
+    .PJRT_Buffer_Destroy = fixture_buffer_destroy,
+    .PJRT_Buffer_ElementType = fixture_buffer_element_type,
+    .PJRT_Buffer_Dimensions = fixture_buffer_dimensions,
+    .PJRT_Buffer_OnDeviceSizeInBytes = fixture_buffer_size,
+    .PJRT_Buffer_Delete = fixture_buffer_delete,
+    .PJRT_Buffer_IsDeleted = fixture_buffer_is_deleted,
 };
 
 EXPORT const PJRT_Api* GetPjrtApi(void) {
@@ -516,7 +641,17 @@ EXPORT void pjrt_client_fixture_reset(void) {
   lease_probe_calls = 0;
   compile_calls = 0;
   loaded_destroy_calls = 0;
+  execute_calls = 0;
+  buffer_destroy_calls = 0;
+  event_destroy_calls = 0;
+  last_execute_num_devices = 0;
+  last_execute_num_args = 0;
+  last_execute_options = NULL;
+  last_execute_argument_lists = NULL;
+  last_execute_device = NULL;
   loaded_state.live = 0;
+  memset(execute_buffers, 0, sizeof(execute_buffers));
+  memset(execute_events, 0, sizeof(execute_events));
   last_compile_program = NULL;
   last_compile_options = NULL;
   last_compile_options_size = 0;
@@ -532,6 +667,10 @@ EXPORT void pjrt_client_fixture_reset(void) {
   api.PJRT_Client_LookupDevice = fixture_client_lookup_device;
   api.PJRT_Client_LookupAddressableDevice = fixture_client_lookup_addressable_device;
   api.PJRT_Client_Compile = fixture_client_compile;
+  api.PJRT_Event_Destroy = fixture_event_destroy;
+  api.PJRT_Event_IsReady = fixture_event_is_ready;
+  api.PJRT_Event_Error = fixture_event_error;
+  api.PJRT_Event_Await = fixture_event_await;
   api.PJRT_DeviceDescription_Id = fixture_description_id;
   api.PJRT_DeviceDescription_ProcessIndex = fixture_description_process_index;
   api.PJRT_DeviceDescription_Kind = fixture_description_kind;
@@ -541,6 +680,13 @@ EXPORT void pjrt_client_fixture_reset(void) {
   api.PJRT_Device_IsAddressable = fixture_device_is_addressable;
   api.PJRT_Device_LocalHardwareId = fixture_device_local_hardware_id;
   api.PJRT_LoadedExecutable_Destroy = fixture_loaded_executable_destroy;
+  api.PJRT_LoadedExecutable_Execute = fixture_loaded_executable_execute;
+  api.PJRT_Buffer_Destroy = fixture_buffer_destroy;
+  api.PJRT_Buffer_ElementType = fixture_buffer_element_type;
+  api.PJRT_Buffer_Dimensions = fixture_buffer_dimensions;
+  api.PJRT_Buffer_OnDeviceSizeInBytes = fixture_buffer_size;
+  api.PJRT_Buffer_Delete = fixture_buffer_delete;
+  api.PJRT_Buffer_IsDeleted = fixture_buffer_is_deleted;
   all_devices[0] = (PJRT_Device*)&devices[0];
   all_devices[1] = (PJRT_Device*)&devices[1];
   all_devices[2] = (PJRT_Device*)&devices[2];
@@ -563,12 +709,44 @@ EXPORT void pjrt_client_fixture_set_null_loaded_destroy(int enabled) {
   api.PJRT_LoadedExecutable_Destroy =
       enabled ? NULL : fixture_loaded_executable_destroy;
 }
+EXPORT void pjrt_client_fixture_set_null_execute(int enabled) {
+  api.PJRT_LoadedExecutable_Execute =
+      enabled ? NULL : fixture_loaded_executable_execute;
+}
+EXPORT void pjrt_client_fixture_set_null_buffer_destroy(int enabled) {
+  api.PJRT_Buffer_Destroy = enabled ? NULL : fixture_buffer_destroy;
+}
+EXPORT void pjrt_client_fixture_set_null_event_destroy(int enabled) {
+  api.PJRT_Event_Destroy = enabled ? NULL : fixture_event_destroy;
+}
 EXPORT int pjrt_client_fixture_create_calls(void) { return create_calls; }
 EXPORT int pjrt_client_fixture_error_destroy_calls(void) { return error_destroy_calls; }
 EXPORT int pjrt_client_fixture_client_destroy_calls(void) { return client_destroy_calls; }
 EXPORT int pjrt_client_fixture_compile_calls(void) { return compile_calls; }
 EXPORT int pjrt_client_fixture_loaded_destroy_calls(void) {
   return loaded_destroy_calls;
+}
+EXPORT int pjrt_client_fixture_execute_calls(void) { return execute_calls; }
+EXPORT int pjrt_client_fixture_buffer_destroy_calls(void) {
+  return buffer_destroy_calls;
+}
+EXPORT int pjrt_client_fixture_event_destroy_calls(void) {
+  return event_destroy_calls;
+}
+EXPORT size_t pjrt_client_fixture_last_execute_num_devices(void) {
+  return last_execute_num_devices;
+}
+EXPORT size_t pjrt_client_fixture_last_execute_num_args(void) {
+  return last_execute_num_args;
+}
+EXPORT const PJRT_ExecuteOptions* pjrt_client_fixture_last_execute_options(void) {
+  return last_execute_options;
+}
+EXPORT PJRT_Buffer* const* const* pjrt_client_fixture_last_execute_argument_lists(void) {
+  return last_execute_argument_lists;
+}
+EXPORT PJRT_Device* pjrt_client_fixture_last_execute_device(void) {
+  return last_execute_device;
 }
 EXPORT const PJRT_Program* pjrt_client_fixture_last_compile_program(void) {
   return last_compile_program;
@@ -615,6 +793,9 @@ EXPORT size_t pjrt_client_fixture_compile_slot_offset(void) { return offsetof(PJ
 EXPORT size_t pjrt_client_fixture_loaded_destroy_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_LoadedExecutable_Destroy);
 }
+EXPORT size_t pjrt_client_fixture_execute_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_LoadedExecutable_Execute);
+}
 EXPORT size_t pjrt_client_fixture_default_device_assignment_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_DefaultDeviceAssignment); }
 EXPORT size_t pjrt_client_fixture_buffer_from_host_buffer_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Client_BufferFromHostBuffer); }
 EXPORT size_t pjrt_client_fixture_description_id_slot_offset(void) { return offsetof(PJRT_Api, PJRT_DeviceDescription_Id); }
@@ -657,6 +838,12 @@ EXPORT size_t pjrt_client_fixture_compile_args_size(void) {
 }
 EXPORT size_t pjrt_client_fixture_loaded_destroy_args_size(void) {
   return PJRT_LoadedExecutable_Destroy_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_execute_options_size(void) {
+  return PJRT_ExecuteOptions_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_execute_args_size(void) {
+  return PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE;
 }
 EXPORT size_t pjrt_client_fixture_api_sizeof(void) { return sizeof(PJRT_Api); }
 EXPORT size_t pjrt_client_fixture_api_alignof(void) { return _Alignof(PJRT_Api); }

@@ -588,6 +588,7 @@ pub enum PjrtClientSlot {
     BufferFromHostBuffer,
     Compile,
     LoadedExecutableDestroy,
+    LoadedExecutableExecute,
 }
 
 impl fmt::Display for PjrtClientSlot {
@@ -613,6 +614,7 @@ impl fmt::Display for PjrtClientSlot {
             Self::BufferFromHostBuffer => "PJRT_Client_BufferFromHostBuffer",
             Self::Compile => "PJRT_Client_Compile",
             Self::LoadedExecutableDestroy => "PJRT_LoadedExecutable_Destroy",
+            Self::LoadedExecutableExecute => "PJRT_LoadedExecutable_Execute",
         })
     }
 }
