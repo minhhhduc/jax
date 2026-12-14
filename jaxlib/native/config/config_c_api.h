@@ -25,11 +25,33 @@ limitations under the License.
 // exported symbol, so a Rust consumer can use the same header whether the
 // implementation is linked statically or loaded from a shared library.
 //
-// Values stay owned by the caller's runtime: the core stores opaque,
-// reference-counted handles and only ever calls the supplied `retain` and
-// `release` operations. Every handle this ABI returns is a new reference that
-// the caller must release. A handle with `value == NULL` is the "unset"
-// sentinel and must not carry ops.
+// Contract
+// --------
+// * Calling convention: every entry point is `extern "C"` and exported from the
+//   same artifact; no C++ exceptions cross the boundary. Each call catches its
+//   own failures and reports a status, with the message available from
+//   `last_error` on the same thread until the next call on that thread.
+// * Layout: `JaxConfigApi`, `JaxConfigHandle` and `JaxConfigValueOps` are plain
+//   C aggregates with natural alignment. `struct_size` is
+//   `sizeof(JaxConfigApi)`; a consumer must reject a smaller table, a different
+//   `major`, or a higher `minor` than it understands. Fields are append-only.
+// * Values: the core never dereferences a value. It stores `{value, ops}` and
+//   only calls `ops->retain`/`ops->release`, so the value's type, allocator and
+//   identity stay with the caller's runtime. `retain` returns its argument,
+//   `release` may destroy the value, and both must be thread-safe.
+// * Nullability: `value == NULL` is the "unset" sentinel and carries no ops; it
+//   is distinct from any real value, including one that represents Python
+//   `None`. `ops` must be non-NULL exactly when `value` is non-NULL.
+// * Ownership: every handle this ABI returns is a new reference owned by the
+//   caller, released through the ops it carries. Handles passed in stay owned
+//   by the caller and are retained by the core when stored.
+// * Lengths: counts and capacities are element counts, never byte counts.
+//   Snapshot calls report the required length and return
+//   `JAX_CONFIG_NEED_CAPACITY` without writing when the buffer is too small.
+// * Threading: calls on one thread observe that thread's overrides; other
+//   threads' overrides are invisible except through `visit_values`. The core
+//   serializes its own state; callers must not retain a value pointer beyond
+//   the reference they own.
 
 #ifdef __cplusplus
 extern "C" {

@@ -126,15 +126,32 @@ int32_t Register(const char* name, JaxConfigHandle value,
 }
 
 size_t Count(void) {
-  return config_core::Core::Instance().Count();
+  try {
+    return config_core::Core::Instance().Count();
+  } catch (const std::exception& error) {
+    // No status channel exists for this query; report an empty registry and
+    // keep the diagnostic available through `last_error`.
+    Fail(JAX_CONFIG_ERROR_INVALID_KEY, error.what());
+    return 0;
+  }
 }
 
 const char* Name(int32_t key) {
-  if (key < 0 || static_cast<size_t>(key) >= Count()) {
+  if (key < 0) {
     last_error = "invalid configuration key";
     return nullptr;
   }
-  return config_core::Core::Instance().Name(key).c_str();
+  try {
+    auto& core = config_core::Core::Instance();
+    if (static_cast<size_t>(key) >= core.Count()) {
+      last_error = "invalid configuration key";
+      return nullptr;
+    }
+    return core.Name(key).c_str();
+  } catch (const std::exception& error) {
+    Fail(JAX_CONFIG_ERROR_INVALID_KEY, error.what());
+    return nullptr;
+  }
 }
 
 const char* LastError(void) {

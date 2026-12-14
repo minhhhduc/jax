@@ -147,6 +147,12 @@ static VALUE_OPS: JaxConfigValueOps = JaxConfigValueOps {
 ///
 /// Cloning adds a native reference; dropping releases it. Native identity is the
 /// payload address, so clones stay the same value.
+///
+/// `Send + Sync`: the payload is `Box<dyn Any + Send + Sync>` inside an `Arc`
+/// with atomic reference counting, and the only native operations invoked on it
+/// are the atomic retain/release pair. Values therefore carry no thread-local
+/// state; a value installed in one thread's override may be read, cloned, or
+/// dropped from another thread.
 pub struct ConfigValue {
     ptr: NonNull<JaxConfigValue>,
     ops: NonNull<JaxConfigValueOps>,
@@ -286,6 +292,11 @@ impl fmt::Display for ConfigApiError {
 impl Error for ConfigApiError {}
 
 /// Validated view of the native function table.
+///
+/// `Send + Sync`: the table is immutable for its lifetime, and the native core
+/// serializes its own registration, global storage, and thread-state registry.
+/// Thread-local overrides still belong to the calling thread, which is exactly
+/// the native semantic.
 pub struct ConfigApi {
     raw: &'static JaxConfigApi,
 }
@@ -600,6 +611,11 @@ fn to_handles(values: &[Option<&ConfigValue>]) -> Vec<JaxConfigHandle> {
 }
 
 /// A loaded shared library that exports `jax_config_api`.
+///
+/// Deliberately neither `Send` nor `Sync`: unloading the library while another
+/// thread still holds a [`ConfigValue`] or uses [`ConfigApi`] would leave
+/// dangling function pointers, so the owner must keep the library alive for
+/// every handle derived from it.
 pub struct ConfigLibrary {
     handle: NativeLibrary,
     api: ConfigApi,
