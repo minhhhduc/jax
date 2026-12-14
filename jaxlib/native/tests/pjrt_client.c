@@ -31,6 +31,12 @@ typedef struct FixtureClient {
 typedef struct FixtureLoadedExecutable {
   int live;
 } FixtureLoadedExecutable;
+typedef struct FixtureExecutable {
+  int live;
+  size_t num_replicas;
+  size_t num_partitions;
+  size_t num_outputs;
+} FixtureExecutable;
 struct PJRT_Buffer {
   int live;
   int id;
@@ -86,6 +92,9 @@ static int zero_options_pointer_ok;
 static int lease_probe_calls;
 static int compile_calls;
 static int loaded_destroy_calls;
+static int loaded_get_executable_calls;
+static int executable_destroy_calls;
+static int executable_metadata_calls;
 static int execute_calls;
 static int buffer_destroy_calls;
 static int event_destroy_calls;
@@ -95,6 +104,7 @@ static PJRT_ExecuteOptions* last_execute_options;
 static PJRT_Buffer* const* const* last_execute_argument_lists;
 static PJRT_Device* last_execute_device;
 static FixtureLoadedExecutable loaded_state;
+static FixtureExecutable executable_state;
 static struct PJRT_Buffer execute_buffers[4];
 static struct PJRT_Event execute_events[2];
 static const PJRT_Program* last_compile_program;
@@ -524,6 +534,72 @@ static PJRT_Error* fixture_loaded_executable_destroy(
   return NULL;
 }
 
+static PJRT_Error* fixture_loaded_executable_get_executable(
+    PJRT_LoadedExecutable_GetExecutable_Args* args) {
+  ++loaded_get_executable_calls;
+  if (args == NULL ||
+      args->struct_size < PJRT_LoadedExecutable_GetExecutable_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT,
+                      "short get executable args");
+  args->executable = (PJRT_Executable*)&executable_state;
+  if (mode == 46)
+    return make_error(PJRT_Error_Code_INTERNAL, "get executable failed");
+  if (mode == 47) args->executable = NULL;
+  executable_state.live = 1;
+  return NULL;
+}
+
+static PJRT_Error* fixture_executable_destroy(
+    PJRT_Executable_Destroy_Args* args) {
+  ++executable_destroy_calls;
+  if (args == NULL || args->struct_size < PJRT_Executable_Destroy_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT,
+                      "short executable destroy args");
+  executable_state.live = 0;
+  if (mode == 50)
+    return make_error(PJRT_Error_Code_INTERNAL, "executable destroy failed");
+  return NULL;
+}
+
+static PJRT_Error* fixture_executable_num_replicas(
+    PJRT_Executable_NumReplicas_Args* args) {
+  ++executable_metadata_calls;
+  if (args == NULL ||
+      args->struct_size < PJRT_Executable_NumReplicas_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT,
+                      "short executable replicas args");
+  args->num_replicas = 2;
+  if (mode == 51)
+    return make_error(PJRT_Error_Code_INTERNAL, "executable replicas failed");
+  return NULL;
+}
+
+static PJRT_Error* fixture_executable_num_partitions(
+    PJRT_Executable_NumPartitions_Args* args) {
+  ++executable_metadata_calls;
+  if (args == NULL ||
+      args->struct_size < PJRT_Executable_NumPartitions_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT,
+                      "short executable partitions args");
+  args->num_partitions = 3;
+  if (mode == 52)
+    return make_error(PJRT_Error_Code_INTERNAL, "executable partitions failed");
+  return NULL;
+}
+
+static PJRT_Error* fixture_executable_num_outputs(
+    PJRT_Executable_NumOutputs_Args* args) {
+  ++executable_metadata_calls;
+  if (args == NULL ||
+      args->struct_size < PJRT_Executable_NumOutputs_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT,
+                      "short executable outputs args");
+  args->num_outputs = 4;
+  if (mode == 53)
+    return make_error(PJRT_Error_Code_INTERNAL, "executable outputs failed");
+  return NULL;
+}
+
 static PJRT_Error* fixture_client_compile(PJRT_Client_Compile_Args* args) {
   ++compile_calls;
   if (args == NULL || args->struct_size < PJRT_Client_Compile_Args_STRUCT_SIZE)
@@ -609,7 +685,12 @@ static PJRT_Api api = {
     .PJRT_Device_GetDescription = fixture_device_description,
     .PJRT_Device_IsAddressable = fixture_device_is_addressable,
     .PJRT_Device_LocalHardwareId = fixture_device_local_hardware_id,
+    .PJRT_Executable_Destroy = fixture_executable_destroy,
+    .PJRT_Executable_NumReplicas = fixture_executable_num_replicas,
+    .PJRT_Executable_NumPartitions = fixture_executable_num_partitions,
+    .PJRT_Executable_NumOutputs = fixture_executable_num_outputs,
     .PJRT_LoadedExecutable_Destroy = fixture_loaded_executable_destroy,
+    .PJRT_LoadedExecutable_GetExecutable = fixture_loaded_executable_get_executable,
     .PJRT_LoadedExecutable_Execute = fixture_loaded_executable_execute,
     .PJRT_Buffer_Destroy = fixture_buffer_destroy,
     .PJRT_Buffer_ElementType = fixture_buffer_element_type,
@@ -641,6 +722,9 @@ EXPORT void pjrt_client_fixture_reset(void) {
   lease_probe_calls = 0;
   compile_calls = 0;
   loaded_destroy_calls = 0;
+  loaded_get_executable_calls = 0;
+  executable_destroy_calls = 0;
+  executable_metadata_calls = 0;
   execute_calls = 0;
   buffer_destroy_calls = 0;
   event_destroy_calls = 0;
@@ -650,6 +734,10 @@ EXPORT void pjrt_client_fixture_reset(void) {
   last_execute_argument_lists = NULL;
   last_execute_device = NULL;
   loaded_state.live = 0;
+  executable_state.live = 0;
+  executable_state.num_replicas = 2;
+  executable_state.num_partitions = 3;
+  executable_state.num_outputs = 4;
   memset(execute_buffers, 0, sizeof(execute_buffers));
   memset(execute_events, 0, sizeof(execute_events));
   last_compile_program = NULL;
@@ -667,6 +755,10 @@ EXPORT void pjrt_client_fixture_reset(void) {
   api.PJRT_Client_LookupDevice = fixture_client_lookup_device;
   api.PJRT_Client_LookupAddressableDevice = fixture_client_lookup_addressable_device;
   api.PJRT_Client_Compile = fixture_client_compile;
+  api.PJRT_Executable_Destroy = fixture_executable_destroy;
+  api.PJRT_Executable_NumReplicas = fixture_executable_num_replicas;
+  api.PJRT_Executable_NumPartitions = fixture_executable_num_partitions;
+  api.PJRT_Executable_NumOutputs = fixture_executable_num_outputs;
   api.PJRT_Event_Destroy = fixture_event_destroy;
   api.PJRT_Event_IsReady = fixture_event_is_ready;
   api.PJRT_Event_Error = fixture_event_error;
@@ -680,6 +772,7 @@ EXPORT void pjrt_client_fixture_reset(void) {
   api.PJRT_Device_IsAddressable = fixture_device_is_addressable;
   api.PJRT_Device_LocalHardwareId = fixture_device_local_hardware_id;
   api.PJRT_LoadedExecutable_Destroy = fixture_loaded_executable_destroy;
+  api.PJRT_LoadedExecutable_GetExecutable = fixture_loaded_executable_get_executable;
   api.PJRT_LoadedExecutable_Execute = fixture_loaded_executable_execute;
   api.PJRT_Buffer_Destroy = fixture_buffer_destroy;
   api.PJRT_Buffer_ElementType = fixture_buffer_element_type;
@@ -709,6 +802,20 @@ EXPORT void pjrt_client_fixture_set_null_loaded_destroy(int enabled) {
   api.PJRT_LoadedExecutable_Destroy =
       enabled ? NULL : fixture_loaded_executable_destroy;
 }
+EXPORT void pjrt_client_fixture_set_null_loaded_get_executable(int enabled) {
+  api.PJRT_LoadedExecutable_GetExecutable =
+      enabled ? NULL : fixture_loaded_executable_get_executable;
+}
+EXPORT void pjrt_client_fixture_set_null_executable_destroy(int enabled) {
+  api.PJRT_Executable_Destroy = enabled ? NULL : fixture_executable_destroy;
+}
+EXPORT void pjrt_client_fixture_set_null_executable_metadata(int enabled) {
+  api.PJRT_Executable_NumReplicas =
+      enabled ? NULL : fixture_executable_num_replicas;
+  api.PJRT_Executable_NumPartitions =
+      enabled ? NULL : fixture_executable_num_partitions;
+  api.PJRT_Executable_NumOutputs = enabled ? NULL : fixture_executable_num_outputs;
+}
 EXPORT void pjrt_client_fixture_set_null_execute(int enabled) {
   api.PJRT_LoadedExecutable_Execute =
       enabled ? NULL : fixture_loaded_executable_execute;
@@ -725,6 +832,15 @@ EXPORT int pjrt_client_fixture_client_destroy_calls(void) { return client_destro
 EXPORT int pjrt_client_fixture_compile_calls(void) { return compile_calls; }
 EXPORT int pjrt_client_fixture_loaded_destroy_calls(void) {
   return loaded_destroy_calls;
+}
+EXPORT int pjrt_client_fixture_loaded_get_executable_calls(void) {
+  return loaded_get_executable_calls;
+}
+EXPORT int pjrt_client_fixture_executable_destroy_calls(void) {
+  return executable_destroy_calls;
+}
+EXPORT int pjrt_client_fixture_executable_metadata_calls(void) {
+  return executable_metadata_calls;
 }
 EXPORT int pjrt_client_fixture_execute_calls(void) { return execute_calls; }
 EXPORT int pjrt_client_fixture_buffer_destroy_calls(void) {
@@ -793,6 +909,21 @@ EXPORT size_t pjrt_client_fixture_compile_slot_offset(void) { return offsetof(PJ
 EXPORT size_t pjrt_client_fixture_loaded_destroy_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_LoadedExecutable_Destroy);
 }
+EXPORT size_t pjrt_client_fixture_loaded_get_executable_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_LoadedExecutable_GetExecutable);
+}
+EXPORT size_t pjrt_client_fixture_executable_destroy_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Executable_Destroy);
+}
+EXPORT size_t pjrt_client_fixture_executable_num_replicas_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Executable_NumReplicas);
+}
+EXPORT size_t pjrt_client_fixture_executable_num_partitions_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Executable_NumPartitions);
+}
+EXPORT size_t pjrt_client_fixture_executable_num_outputs_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Executable_NumOutputs);
+}
 EXPORT size_t pjrt_client_fixture_execute_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_LoadedExecutable_Execute);
 }
@@ -838,6 +969,21 @@ EXPORT size_t pjrt_client_fixture_compile_args_size(void) {
 }
 EXPORT size_t pjrt_client_fixture_loaded_destroy_args_size(void) {
   return PJRT_LoadedExecutable_Destroy_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_loaded_get_executable_args_size(void) {
+  return PJRT_LoadedExecutable_GetExecutable_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_executable_destroy_args_size(void) {
+  return PJRT_Executable_Destroy_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_executable_num_replicas_args_size(void) {
+  return PJRT_Executable_NumReplicas_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_executable_num_partitions_args_size(void) {
+  return PJRT_Executable_NumPartitions_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_executable_num_outputs_args_size(void) {
+  return PJRT_Executable_NumOutputs_Args_STRUCT_SIZE;
 }
 EXPORT size_t pjrt_client_fixture_execute_options_size(void) {
   return PJRT_ExecuteOptions_STRUCT_SIZE;

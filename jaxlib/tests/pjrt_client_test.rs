@@ -121,6 +121,27 @@ impl Fixture {
         unsafe { set(enabled as i32) };
     }
 
+    unsafe fn set_null_loaded_get_executable(&self, enabled: bool) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set =
+            unsafe { self.function(b"pjrt_client_fixture_set_null_loaded_get_executable\0") };
+        unsafe { set(enabled as i32) };
+    }
+
+    unsafe fn set_null_executable_destroy(&self, enabled: bool) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set =
+            unsafe { self.function(b"pjrt_client_fixture_set_null_executable_destroy\0") };
+        unsafe { set(enabled as i32) };
+    }
+
+    unsafe fn set_null_executable_metadata(&self, enabled: bool) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set =
+            unsafe { self.function(b"pjrt_client_fixture_set_null_executable_metadata\0") };
+        unsafe { set(enabled as i32) };
+    }
+
     unsafe fn set_null_execute(&self, enabled: bool) {
         type Set = unsafe extern "C" fn(i32);
         let set: Set = unsafe { self.function(b"pjrt_client_fixture_set_null_execute\0") };
@@ -1672,6 +1693,230 @@ fn compile_rejects_malformed_raw_inputs_before_foreign_call() {
         unsafe { fixture.count(b"pjrt_client_fixture_compile_calls\0") },
         0
     );
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn loaded_executable_metadata_uses_pinned_abi_and_retains_client_lease() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    assert_eq!(PJRT_LOADED_EXECUTABLE_GET_EXECUTABLE_ARGS_SIZE, 32);
+    assert_eq!(PJRT_EXECUTABLE_DESTROY_ARGS_SIZE, 24);
+    assert_eq!(PJRT_EXECUTABLE_NUM_REPLICAS_ARGS_SIZE, 32);
+    assert_eq!(PJRT_EXECUTABLE_NUM_PARTITIONS_ARGS_SIZE, 32);
+    assert_eq!(PJRT_EXECUTABLE_NUM_OUTPUTS_ARGS_SIZE, 32);
+    for (symbol, expected) in [
+        (
+            "pjrt_client_fixture_loaded_get_executable_slot_offset",
+            PJRT_LOADED_EXECUTABLE_GET_EXECUTABLE_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_executable_destroy_slot_offset",
+            PJRT_EXECUTABLE_DESTROY_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_executable_num_replicas_slot_offset",
+            PJRT_EXECUTABLE_NUM_REPLICAS_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_executable_num_partitions_slot_offset",
+            PJRT_EXECUTABLE_NUM_PARTITIONS_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_executable_num_outputs_slot_offset",
+            PJRT_EXECUTABLE_NUM_OUTPUTS_SLOT_OFFSET,
+        ),
+    ] {
+        assert_eq!(fixture_size(&fixture, symbol), expected, "{symbol}");
+    }
+    for (symbol, expected) in [
+        (
+            "pjrt_client_fixture_loaded_get_executable_args_size",
+            PJRT_LOADED_EXECUTABLE_GET_EXECUTABLE_ARGS_SIZE,
+        ),
+        (
+            "pjrt_client_fixture_executable_destroy_args_size",
+            PJRT_EXECUTABLE_DESTROY_ARGS_SIZE,
+        ),
+        (
+            "pjrt_client_fixture_executable_num_replicas_args_size",
+            PJRT_EXECUTABLE_NUM_REPLICAS_ARGS_SIZE,
+        ),
+        (
+            "pjrt_client_fixture_executable_num_partitions_args_size",
+            PJRT_EXECUTABLE_NUM_PARTITIONS_ARGS_SIZE,
+        ),
+        (
+            "pjrt_client_fixture_executable_num_outputs_args_size",
+            PJRT_EXECUTABLE_NUM_OUTPUTS_ARGS_SIZE,
+        ),
+    ] {
+        assert_eq!(fixture_size(&fixture, symbol), expected, "{symbol}");
+    }
+
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    let executable = loaded.get_executable().unwrap();
+    assert_eq!(executable.num_replicas().unwrap(), 2);
+    assert_eq!(executable.num_partitions().unwrap(), 3);
+    assert_eq!(executable.num_outputs().unwrap(), 4);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_loaded_get_executable_calls\0") },
+        1
+    );
+    drop(loaded);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_executable_destroy_calls\0") },
+        0
+    );
+    client.destroy();
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_client_destroy_calls\0") },
+        0
+    );
+    drop(executable);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_executable_destroy_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_client_destroy_calls\0") },
+        1
+    );
+    loader.close().unwrap();
+}
+
+#[test]
+fn loaded_executable_metadata_prevalidates_slots_and_ignores_native_error_outputs() {
+    for missing_get in [true, false] {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_null_loaded_get_executable(missing_get);
+            if !missing_get {
+                fixture.set_null_executable_destroy(true);
+            }
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let (_code, _format, program) = compile_program();
+        let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+        let error = loaded.get_executable().unwrap_err();
+        let expected = if missing_get {
+            PjrtClientSlot::LoadedExecutableGetExecutable
+        } else {
+            PjrtClientSlot::ExecutableDestroy
+        };
+        assert!(matches!(
+            error,
+            PjrtExecutableError::Client(PjrtClientError::Api(
+                PjrtClientApiError::NullFunctionPointer { slot }
+            )) if slot == expected
+        ));
+        assert_eq!(
+            unsafe { fixture.count(b"pjrt_client_fixture_loaded_get_executable_calls\0") },
+            0
+        );
+        drop(loaded);
+        client.destroy();
+        loader.close().unwrap();
+    }
+
+    for mode in [46, 47] {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let (_code, _format, program) = compile_program();
+        let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+        let error = loaded.get_executable().unwrap_err();
+        if mode == 46 {
+            assert!(matches!(error, PjrtExecutableError::Client(_)));
+        } else {
+            assert!(matches!(
+                error,
+                PjrtExecutableError::InvalidOutput {
+                    operation: "loaded_executable_get_executable",
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            unsafe { fixture.count(b"pjrt_client_fixture_executable_destroy_calls\0") },
+            0
+        );
+        drop(loaded);
+        client.destroy();
+        loader.close().unwrap();
+    }
+
+    for (mode, operation) in [
+        (51, "executable_num_replicas"),
+        (52, "executable_num_partitions"),
+        (53, "executable_num_outputs"),
+    ] {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let (_code, _format, program) = compile_program();
+        let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+        let executable = loaded.get_executable().unwrap();
+        let error = match operation {
+            "executable_num_replicas" => executable.num_replicas().unwrap_err(),
+            "executable_num_partitions" => executable.num_partitions().unwrap_err(),
+            _ => executable.num_outputs().unwrap_err(),
+        };
+        assert!(matches!(error, PjrtExecutableError::Client(_)));
+        assert_eq!(
+            unsafe { fixture.count(b"pjrt_client_fixture_executable_metadata_calls\0") },
+            1
+        );
+        drop(executable);
+        drop(loaded);
+        client.destroy();
+        loader.close().unwrap();
+    }
+
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_null_executable_metadata(true);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    let executable = loaded.get_executable().unwrap();
+    let error = executable.num_outputs().unwrap_err();
+    assert!(matches!(
+        error,
+        PjrtExecutableError::Client(PjrtClientError::Api(
+            PjrtClientApiError::NullFunctionPointer {
+                slot: PjrtClientSlot::ExecutableNumOutputs
+            }
+        ))
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_executable_metadata_calls\0") },
+        0
+    );
+    drop(executable);
+    drop(loaded);
     client.destroy();
     loader.close().unwrap();
 }

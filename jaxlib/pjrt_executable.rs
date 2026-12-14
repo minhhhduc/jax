@@ -44,6 +44,12 @@ pub struct PJRT_LoadedExecutable {
     _private: [u8; 0],
 }
 
+/// Opaque executable metadata object returned by a loaded executable.
+#[repr(C)]
+pub struct PJRT_Executable {
+    _private: [u8; 0],
+}
+
 /// Serialized program supplied by the caller to `PJRT_Client_Compile`.
 #[repr(C)]
 #[derive(Debug)]
@@ -75,6 +81,40 @@ pub struct PJRT_LoadedExecutable_Destroy_Args {
     pub extension_start: *mut PJRT_Extension_Base,
     pub executable: *mut PJRT_LoadedExecutable,
 }
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_LoadedExecutable_GetExecutable_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub loaded_executable: *mut PJRT_LoadedExecutable,
+    pub executable: *mut PJRT_Executable,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Executable_Destroy_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub executable: *mut PJRT_Executable,
+}
+
+macro_rules! executable_metadata_args {
+    ($name:ident, $field:ident) => {
+        #[repr(C)]
+        #[derive(Debug)]
+        pub struct $name {
+            pub struct_size: usize,
+            pub extension_start: *mut PJRT_Extension_Base,
+            pub executable: *mut PJRT_Executable,
+            pub $field: usize,
+        }
+    };
+}
+
+executable_metadata_args!(PJRT_Executable_NumReplicas_Args, num_replicas);
+executable_metadata_args!(PJRT_Executable_NumPartitions_Args, num_partitions);
+executable_metadata_args!(PJRT_Executable_NumOutputs_Args, num_outputs);
 
 #[repr(C)]
 #[derive(Debug)]
@@ -128,6 +168,21 @@ type PJRT_Client_Compile = unsafe extern "C" fn(*mut PJRT_Client_Compile_Args) -
 type PJRT_LoadedExecutable_Destroy =
     unsafe extern "C" fn(*mut PJRT_LoadedExecutable_Destroy_Args) -> *mut PJRT_Error;
 #[allow(non_camel_case_types)]
+type PJRT_LoadedExecutable_GetExecutable =
+    unsafe extern "C" fn(*mut PJRT_LoadedExecutable_GetExecutable_Args) -> *mut PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Executable_Destroy =
+    unsafe extern "C" fn(*mut PJRT_Executable_Destroy_Args) -> *mut PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Executable_NumReplicas =
+    unsafe extern "C" fn(*mut PJRT_Executable_NumReplicas_Args) -> *mut PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Executable_NumPartitions =
+    unsafe extern "C" fn(*mut PJRT_Executable_NumPartitions_Args) -> *mut PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Executable_NumOutputs =
+    unsafe extern "C" fn(*mut PJRT_Executable_NumOutputs_Args) -> *mut PJRT_Error;
+#[allow(non_camel_case_types)]
 type PJRT_LoadedExecutable_Execute =
     unsafe extern "C" fn(*mut PJRT_LoadedExecutable_Execute_Args) -> *mut PJRT_Error;
 
@@ -138,6 +193,17 @@ pub const PJRT_CLIENT_COMPILE_ARGS_SIZE: usize =
 pub const PJRT_LOADED_EXECUTABLE_DESTROY_ARGS_SIZE: usize =
     offset_of!(PJRT_LoadedExecutable_Destroy_Args, executable)
         + size_of::<*mut PJRT_LoadedExecutable>();
+pub const PJRT_LOADED_EXECUTABLE_GET_EXECUTABLE_ARGS_SIZE: usize =
+    offset_of!(PJRT_LoadedExecutable_GetExecutable_Args, executable)
+        + size_of::<*mut PJRT_Executable>();
+pub const PJRT_EXECUTABLE_DESTROY_ARGS_SIZE: usize =
+    offset_of!(PJRT_Executable_Destroy_Args, executable) + size_of::<*mut PJRT_Executable>();
+pub const PJRT_EXECUTABLE_NUM_REPLICAS_ARGS_SIZE: usize =
+    offset_of!(PJRT_Executable_NumReplicas_Args, num_replicas) + size_of::<usize>();
+pub const PJRT_EXECUTABLE_NUM_PARTITIONS_ARGS_SIZE: usize =
+    offset_of!(PJRT_Executable_NumPartitions_Args, num_partitions) + size_of::<usize>();
+pub const PJRT_EXECUTABLE_NUM_OUTPUTS_ARGS_SIZE: usize =
+    offset_of!(PJRT_Executable_NumOutputs_Args, num_outputs) + size_of::<usize>();
 pub const PJRT_EXECUTE_OPTIONS_SIZE: usize =
     offset_of!(PJRT_ExecuteOptions, num_custom_options) + size_of::<usize>();
 pub const PJRT_LOADED_EXECUTABLE_EXECUTE_ARGS_SIZE: usize =
@@ -146,6 +212,16 @@ pub const PJRT_LOADED_EXECUTABLE_EXECUTE_ARGS_SIZE: usize =
 pub const PJRT_CLIENT_COMPILE_SLOT_OFFSET: usize = PJRT_API_PREFIX_SIZE + 20 * size_of::<usize>();
 pub const PJRT_LOADED_EXECUTABLE_DESTROY_SLOT_OFFSET: usize =
     PJRT_API_PREFIX_SIZE + 50 * size_of::<usize>();
+pub const PJRT_EXECUTABLE_DESTROY_SLOT_OFFSET: usize =
+    PJRT_API_PREFIX_SIZE + 40 * size_of::<usize>();
+pub const PJRT_EXECUTABLE_NUM_REPLICAS_SLOT_OFFSET: usize =
+    PJRT_API_PREFIX_SIZE + 42 * size_of::<usize>();
+pub const PJRT_EXECUTABLE_NUM_PARTITIONS_SLOT_OFFSET: usize =
+    PJRT_API_PREFIX_SIZE + 43 * size_of::<usize>();
+pub const PJRT_EXECUTABLE_NUM_OUTPUTS_SLOT_OFFSET: usize =
+    PJRT_API_PREFIX_SIZE + 44 * size_of::<usize>();
+pub const PJRT_LOADED_EXECUTABLE_GET_EXECUTABLE_SLOT_OFFSET: usize =
+    PJRT_API_PREFIX_SIZE + 51 * size_of::<usize>();
 pub const PJRT_LOADED_EXECUTABLE_EXECUTE_SLOT_OFFSET: usize =
     PJRT_API_PREFIX_SIZE + 55 * size_of::<usize>();
 
@@ -217,6 +293,14 @@ pub struct PjrtLoadedExecutable {
     _not_send_sync: PhantomData<*mut ()>,
 }
 
+/// A non-`Send`, non-`Sync` executable metadata handle retaining its client/API lease.
+pub struct PjrtExecutable {
+    client: PjrtClient,
+    destroy: PJRT_Executable_Destroy,
+    executable: Cell<Option<NonNull<PJRT_Executable>>>,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
 /// Owned outputs returned by one successful PJRT execution.
 #[derive(Debug)]
 pub struct PjrtExecuteResult {
@@ -229,6 +313,168 @@ impl fmt::Debug for PjrtLoadedExecutable {
         f.debug_struct("PjrtLoadedExecutable")
             .field("executable", &self.as_ptr())
             .finish_non_exhaustive()
+    }
+}
+
+impl fmt::Debug for PjrtExecutable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PjrtExecutable")
+            .field("executable", &self.as_ptr())
+            .finish_non_exhaustive()
+    }
+}
+
+impl PjrtExecutable {
+    fn bind_destroy(client: &PjrtClient) -> Result<PJRT_Executable_Destroy, PjrtExecutableError> {
+        unsafe {
+            client
+                .read_extra_slot(
+                    PJRT_EXECUTABLE_DESTROY_SLOT_OFFSET,
+                    PjrtClientSlot::ExecutableDestroy,
+                )
+                .map_err(Into::into)
+        }
+    }
+
+    unsafe fn from_raw_with_destroy(
+        client: &PjrtClient,
+        executable: *mut PJRT_Executable,
+        destroy: PJRT_Executable_Destroy,
+    ) -> Result<Self, PjrtExecutableError> {
+        let executable = NonNull::new(executable).ok_or(PjrtExecutableError::InvalidOutput {
+            operation: "loaded_executable_get_executable",
+            detail: "null executable output",
+        })?;
+        Ok(Self {
+            client: client.clone_handle(),
+            destroy,
+            executable: Cell::new(Some(executable)),
+            _not_send_sync: PhantomData,
+        })
+    }
+
+    pub fn as_ptr(&self) -> *mut PJRT_Executable {
+        self.executable
+            .get()
+            .map_or(ptr::null_mut(), NonNull::as_ptr)
+    }
+
+    pub fn destroy(self) {
+        drop(self);
+    }
+
+    fn ensure_live(&self, operation: &'static str) -> Result<(), PjrtExecutableError> {
+        if self.as_ptr().is_null() {
+            return Err(PjrtExecutableError::InvalidInput {
+                operation,
+                detail: "executable has already been destroyed",
+            });
+        }
+        Ok(())
+    }
+
+    fn metadata<T>(
+        &self,
+        operation_fn: unsafe extern "C" fn(*mut T) -> *mut PJRT_Error,
+        operation: &'static str,
+        build: impl FnOnce(*mut PJRT_Executable) -> T,
+        read: impl FnOnce(&T) -> usize,
+    ) -> Result<usize, PjrtExecutableError> {
+        let executable = self.as_ptr();
+        if executable.is_null() {
+            return Err(PjrtExecutableError::InvalidInput {
+                operation,
+                detail: "executable has already been destroyed",
+            });
+        }
+        let mut args = build(executable);
+        self.client
+            .call_operation(operation_fn, &mut args, operation)
+            .map_err(PjrtExecutableError::Client)?;
+        Ok(read(&args))
+    }
+
+    pub fn num_replicas(&self) -> Result<usize, PjrtExecutableError> {
+        self.ensure_live("executable_num_replicas")?;
+        let operation: PJRT_Executable_NumReplicas = unsafe {
+            self.client.read_extra_slot(
+                PJRT_EXECUTABLE_NUM_REPLICAS_SLOT_OFFSET,
+                PjrtClientSlot::ExecutableNumReplicas,
+            )
+        }?;
+        self.metadata(
+            operation,
+            "executable_num_replicas",
+            |executable| PJRT_Executable_NumReplicas_Args {
+                struct_size: PJRT_EXECUTABLE_NUM_REPLICAS_ARGS_SIZE,
+                extension_start: ptr::null_mut(),
+                executable,
+                num_replicas: 0,
+            },
+            |args| args.num_replicas,
+        )
+    }
+
+    pub fn num_partitions(&self) -> Result<usize, PjrtExecutableError> {
+        self.ensure_live("executable_num_partitions")?;
+        let operation: PJRT_Executable_NumPartitions = unsafe {
+            self.client.read_extra_slot(
+                PJRT_EXECUTABLE_NUM_PARTITIONS_SLOT_OFFSET,
+                PjrtClientSlot::ExecutableNumPartitions,
+            )
+        }?;
+        self.metadata(
+            operation,
+            "executable_num_partitions",
+            |executable| PJRT_Executable_NumPartitions_Args {
+                struct_size: PJRT_EXECUTABLE_NUM_PARTITIONS_ARGS_SIZE,
+                extension_start: ptr::null_mut(),
+                executable,
+                num_partitions: 0,
+            },
+            |args| args.num_partitions,
+        )
+    }
+
+    pub fn num_outputs(&self) -> Result<usize, PjrtExecutableError> {
+        self.ensure_live("executable_num_outputs")?;
+        let operation: PJRT_Executable_NumOutputs = unsafe {
+            self.client.read_extra_slot(
+                PJRT_EXECUTABLE_NUM_OUTPUTS_SLOT_OFFSET,
+                PjrtClientSlot::ExecutableNumOutputs,
+            )
+        }?;
+        self.metadata(
+            operation,
+            "executable_num_outputs",
+            |executable| PJRT_Executable_NumOutputs_Args {
+                struct_size: PJRT_EXECUTABLE_NUM_OUTPUTS_ARGS_SIZE,
+                extension_start: ptr::null_mut(),
+                executable,
+                num_outputs: 0,
+            },
+            |args| args.num_outputs,
+        )
+    }
+}
+
+impl Drop for PjrtExecutable {
+    fn drop(&mut self) {
+        let Some(executable) = self.executable.take() else {
+            return;
+        };
+        let mut args = PJRT_Executable_Destroy_Args {
+            struct_size: PJRT_EXECUTABLE_DESTROY_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            executable: executable.as_ptr(),
+        };
+        // SAFETY: The handle was adopted from this client's API and retains
+        // the client/API lease through this final foreign call.
+        let raw = unsafe { (self.destroy)(&mut args) };
+        if let Err(error) = self.client.convert_operation_result(raw) {
+            eprintln!("fatal PJRT_Executable_Destroy error: {error}");
+            std::process::abort();
+        }
     }
 }
 
@@ -256,6 +502,19 @@ impl PjrtLoadedExecutable {
                 .read_extra_slot(
                     PJRT_LOADED_EXECUTABLE_EXECUTE_SLOT_OFFSET,
                     PjrtClientSlot::LoadedExecutableExecute,
+                )
+                .map_err(Into::into)
+        }
+    }
+
+    fn bind_get_executable(
+        client: &PjrtClient,
+    ) -> Result<PJRT_LoadedExecutable_GetExecutable, PjrtExecutableError> {
+        unsafe {
+            client
+                .read_extra_slot(
+                    PJRT_LOADED_EXECUTABLE_GET_EXECUTABLE_SLOT_OFFSET,
+                    PjrtClientSlot::LoadedExecutableGetExecutable,
                 )
                 .map_err(Into::into)
         }
@@ -304,6 +563,42 @@ impl PjrtLoadedExecutable {
 
     pub fn destroy(self) {
         drop(self);
+    }
+
+    /// Construct an owned executable metadata handle from this loaded
+    /// executable. Both callbacks are validated before the native call so a
+    /// malformed API table cannot leave an unowned executable behind.
+    pub fn get_executable(&self) -> Result<PjrtExecutable, PjrtExecutableError> {
+        let loaded_executable = self.as_ptr();
+        if loaded_executable.is_null() {
+            return Err(PjrtExecutableError::InvalidInput {
+                operation: "loaded_executable_get_executable",
+                detail: "loaded executable has already been destroyed",
+            });
+        }
+        let get_executable = Self::bind_get_executable(&self.client)?;
+        let destroy = PjrtExecutable::bind_destroy(&self.client)?;
+        let mut args = PJRT_LoadedExecutable_GetExecutable_Args {
+            struct_size: PJRT_LOADED_EXECUTABLE_GET_EXECUTABLE_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            loaded_executable,
+            executable: ptr::null_mut(),
+        };
+        self.client
+            .call_operation(
+                get_executable,
+                &mut args,
+                "loaded_executable_get_executable",
+            )
+            .map_err(PjrtExecutableError::Client)?;
+        let executable =
+            NonNull::new(args.executable).ok_or(PjrtExecutableError::InvalidOutput {
+                operation: "loaded_executable_get_executable",
+                detail: "null executable output",
+            })?;
+        // SAFETY: The destroy callback was prevalidated and native success
+        // transfers ownership of the non-null output to this handle.
+        unsafe { PjrtExecutable::from_raw_with_destroy(&self.client, executable.as_ptr(), destroy) }
     }
 
     /// Execute with caller-owned pointer matrices and adopt successful outputs.
