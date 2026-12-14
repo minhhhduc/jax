@@ -7,23 +7,39 @@ use std::sync::Arc;
 
 use jax::_src::config::{Config, ConfigMetadata, NativeConfigProvider, NativeSlot};
 use jax::_src::core::{
-    AxisEnvProvider, TraceLeakProvider, TraceStateProvider, TraceWeakRefProvider, tracing_context,
+    AxisEnvProvider, SourceError, SourceErrorClass, TraceContextError, TraceIntrospectionProvider,
+    TraceLeakProvider, TraceStateProvider, TraceWeakRefProvider, tracing_context,
 };
 use jax::_src::util::{HashProtocol, HashableWrapper};
 
 #[derive(Clone, Debug)]
 enum Value {
     Object(Rc<String>),
+    ParentProbe(Rc<String>, Rc<ProbeDrop>),
     Weak(Rc<String>),
     WeakRef(Weak<String>),
     None(Rc<()>),
     Leaks(bool),
 }
 
+#[derive(Debug)]
+struct ProbeDrop {
+    events: Rc<RefCell<Vec<&'static str>>>,
+}
+
+impl Drop for ProbeDrop {
+    fn drop(&mut self) {
+        self.events.borrow_mut().push("drop");
+    }
+}
+
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Object(left), Self::Object(right)) => left == right,
+            (Self::ParentProbe(left, _), Self::ParentProbe(right, _)) => left == right,
+            (Self::Object(left), Self::ParentProbe(right, _))
+            | (Self::ParentProbe(left, _), Self::Object(right)) => left == right,
             (Self::Weak(left), Self::Weak(right)) => left == right,
             (Self::WeakRef(left), Self::WeakRef(right)) => left.ptr_eq(right),
             (Self::None(left), Self::None(right)) => Rc::ptr_eq(left, right),
@@ -56,6 +72,9 @@ struct ProviderState {
     names: Vec<String>,
     metadata: Vec<ConfigMetadata>,
     events: Vec<String>,
+    parent_edges: Vec<(Rc<String>, Rc<String>)>,
+    stack_text: Option<String>,
+    introspection_error: Option<SourceErrorClass>,
     fail_weak: bool,
     fail_trace_weak: bool,
     fail_weak_equal: bool,
@@ -67,12 +86,14 @@ struct ProviderState {
 
 struct Provider {
     state: RefCell<ProviderState>,
+    probe_order: Rc<RefCell<Vec<&'static str>>>,
 }
 
 impl Provider {
     fn new() -> Self {
         Self {
             state: RefCell::new(ProviderState::default()),
+            probe_order: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -114,6 +135,24 @@ impl Provider {
 
     fn record(&self, event: impl Into<String>) {
         self.state.borrow_mut().events.push(event.into());
+    }
+
+    fn set_parent(&self, child: &Value, parent: &Value) {
+        let child = value_identity(child);
+        let parent = value_identity(parent);
+        self.state.borrow_mut().parent_edges.push((child, parent));
+    }
+
+    fn set_stack_text(&self, text: impl Into<String>) {
+        self.state.borrow_mut().stack_text = Some(text.into());
+    }
+
+    fn set_introspection_error(&self, class: Option<SourceErrorClass>) {
+        self.state.borrow_mut().introspection_error = class;
+    }
+
+    fn probe_order(&self) -> Vec<&'static str> {
+        self.probe_order.borrow().clone()
     }
 }
 
@@ -239,6 +278,9 @@ impl TraceStateProvider for Provider {
         self.record("same_identity");
         Ok(match (left, right) {
             (Value::Object(left), Value::Object(right))
+            | (Value::Object(left), Value::ParentProbe(right, _))
+            | (Value::ParentProbe(left, _), Value::Object(right))
+            | (Value::ParentProbe(left, _), Value::ParentProbe(right, _))
             | (Value::Weak(left), Value::Weak(right)) => Rc::ptr_eq(left, right),
             (Value::WeakRef(left), Value::WeakRef(right)) => left.ptr_eq(right),
             (Value::None(left), Value::None(right)) => Rc::ptr_eq(left, right),
@@ -328,6 +370,46 @@ impl TraceWeakRefProvider for Provider {
     }
 }
 
+impl TraceIntrospectionProvider for Provider {
+    fn trace_parent_lookup(&self, trace: &Self::Value) -> Result<Self::Value, SourceError> {
+        self.probe_order.borrow_mut().push("lookup");
+        self.record("parent_lookup");
+        if let Some(class) = self.state.borrow().introspection_error {
+            return Err(SourceError::new(class, "trace introspection failed"));
+        }
+        let identity = value_identity(trace);
+        let parent = self
+            .state
+            .borrow()
+            .parent_edges
+            .iter()
+            .find(|(child, _)| Rc::ptr_eq(child, &identity))
+            .map(|(_, parent)| Rc::clone(parent));
+        let Some(parent) = parent else {
+            return Err(SourceError::new(
+                SourceErrorClass::AttributeError,
+                "parent_trace unavailable",
+            ));
+        };
+        Ok(Value::ParentProbe(
+            parent,
+            Rc::new(ProbeDrop {
+                events: Rc::clone(&self.probe_order),
+            }),
+        ))
+    }
+
+    fn trace_stack_str(&self, stack: &[Self::Value]) -> Result<String, SourceError> {
+        if let Some(text) = self.state.borrow().stack_text.clone() {
+            return Ok(text);
+        }
+        Ok(format!(
+            "[{}]",
+            stack.iter().map(value_name).collect::<Vec<_>>().join(", ")
+        ))
+    }
+}
+
 impl TraceLeakProvider for Provider {
     fn check_tracer_leaks_enabled(&self) -> Result<bool, Self::Error> {
         self.record("check_leaks");
@@ -373,6 +455,21 @@ impl TraceLeakProvider for Provider {
 
 fn object(name: &str) -> Value {
     Value::Object(Rc::new(name.to_owned()))
+}
+
+fn value_identity(value: &Value) -> Rc<String> {
+    match value {
+        Value::Object(value) => Rc::clone(value),
+        Value::ParentProbe(value, guard) => {
+            let _ = guard;
+            Rc::clone(value)
+        }
+        _ => panic!("expected trace object"),
+    }
+}
+
+fn value_name(value: &Value) -> String {
+    value_identity(value).as_str().to_owned()
 }
 
 #[allow(clippy::arc_with_non_send_sync)]
@@ -881,4 +978,87 @@ fn take_current_trace_constructor_macro_evaluates_context_once() {
     assert_eq!(*calls.borrow(), 1);
     manager.enter().unwrap();
     manager.exit(None, None, None).unwrap();
+}
+
+#[test]
+fn unsafe_trace_stack_preserves_recursive_order_getter_lifetimes_and_attr_errors() {
+    let (provider, context, _, _) = context();
+    let root = object("root");
+    let parent = object("parent");
+    let child = object("child");
+    provider.set_parent(&child, &parent);
+    provider.set_parent(&parent, &root);
+    provider.clear_events();
+
+    let stack = jax::_src::core::unsafe_get_trace_stack(&context, &child).unwrap();
+    assert_eq!(
+        stack.iter().map(value_name).collect::<Vec<_>>(),
+        ["root", "parent", "child"]
+    );
+    assert_eq!(
+        provider
+            .events()
+            .into_iter()
+            .filter(|event| event == "parent_lookup")
+            .count(),
+        5
+    );
+    // The first hasattr result is gone before the second getter.  The two
+    // second-getter values remain alive in the returned stack until it drops.
+    assert_eq!(
+        provider.probe_order(),
+        [
+            "lookup", "drop", "lookup", "lookup", "drop", "lookup", "lookup"
+        ]
+    );
+    drop(stack);
+    assert_eq!(
+        provider.probe_order(),
+        [
+            "lookup", "drop", "lookup", "lookup", "drop", "lookup", "lookup", "drop", "drop"
+        ]
+    );
+
+    let missing = jax::macros::_src::core::unsafe_get_trace_stack!(&context, &root).unwrap();
+    assert_eq!(missing.iter().map(value_name).collect::<Vec<_>>(), ["root"]);
+}
+
+#[test]
+fn unsafe_trace_stack_suppresses_only_attribute_error_and_rejects_cycles() {
+    let (provider, context, _, _) = context();
+    let trace = object("trace");
+    provider.set_introspection_error(Some(SourceErrorClass::RuntimeError));
+    let error = jax::_src::core::unsafe_get_trace_stack(&context, &trace).unwrap_err();
+    assert!(matches!(
+        error,
+        TraceContextError::Source(SourceError {
+            class: SourceErrorClass::RuntimeError,
+            ..
+        })
+    ));
+
+    provider.set_introspection_error(None);
+    provider.set_parent(&trace, &trace);
+    let error = jax::macros::_src::core::unsafe_get_trace_stack!(&context, &trace).unwrap_err();
+    assert!(matches!(
+        error,
+        TraceContextError::Source(SourceError {
+            class: SourceErrorClass::RecursionError,
+            ..
+        })
+    ));
+}
+
+#[test]
+fn unsafe_trace_marker_queries_use_provider_str_and_function_macro_parity() {
+    let (provider, context, _, _) = context();
+    let trace = object("custom-trace");
+    context.set_trace(Some(trace)).unwrap();
+
+    provider.set_stack_text("['custom DynamicJaxprTrace text']");
+    assert!(jax::_src::core::unsafe_am_i_under_a_jit(&context).unwrap());
+    provider.set_stack_text("['BatchTrace']");
+    assert!(jax::macros::_src::core::unsafe_am_i_under_a_vmap!(&context).unwrap());
+    provider.set_stack_text("['custom trace']");
+    assert!(!jax::macros::_src::core::unsafe_am_i_under_a_jit!(&context).unwrap());
 }

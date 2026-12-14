@@ -694,6 +694,7 @@ pub enum SourceErrorClass {
     AssertionError,
     StopIteration,
     RuntimeError,
+    RecursionError,
     RuntimeWarning,
 }
 
@@ -925,6 +926,19 @@ pub trait TraceWeakRefProvider: TraceStateProvider {
     fn weak_ref_equal(&self, left: &Self::Value, right: &Self::Value) -> Result<bool, Self::Error>;
 }
 
+/// Provider operations for the source's unsafe trace-stack introspection.
+///
+/// `trace_parent_lookup` is deliberately one attribute lookup.  The stack
+/// helper calls it once for `hasattr` and, when present, once again for the
+/// actual `getattr`, preserving both source side effects and arbitrary value
+/// identity.  Missing `parent_trace` must be reported as `AttributeError`;
+/// only that class is suppressed by the helper.
+pub trait TraceIntrospectionProvider: TraceStateProvider {
+    fn trace_parent_lookup(&self, trace: &Self::Value) -> Result<Self::Value, SourceError>;
+
+    fn trace_stack_str(&self, stack: &[Self::Value]) -> Result<String, SourceError>;
+}
+
 /// Required provider operations for the source axis-environment scopes.
 ///
 /// Axis names and name/size pairs stay opaque to the core layer so a native
@@ -1129,6 +1143,7 @@ pub fn tracing_context<P: TraceStateProvider>(
 #[derive(Debug)]
 pub enum TraceContextError<E> {
     Config(ConfigError<E>),
+    Source(SourceError),
     MissingPrevious,
     MissingSetPrevious,
     MissingAxisPrevious(&'static str),
@@ -1141,6 +1156,7 @@ impl<E: fmt::Display> fmt::Display for TraceContextError<E> {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Config(error) => error.fmt(formatter),
+            Self::Source(error) => error.fmt(formatter),
             Self::MissingPrevious => formatter
                 .write_str("'TakeCurrentTraceContextManager' object has no attribute 'prev'"),
             Self::MissingSetPrevious => formatter
@@ -1160,6 +1176,7 @@ impl<E: Error + 'static> Error for TraceContextError<E> {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Config(error) => Some(error),
+            Self::Source(error) => Some(error),
             Self::MissingPrevious
             | Self::MissingSetPrevious
             | Self::MissingAxisPrevious(_)
@@ -1173,6 +1190,12 @@ impl<E: Error + 'static> Error for TraceContextError<E> {
 impl<E> From<ConfigError<E>> for TraceContextError<E> {
     fn from(error: ConfigError<E>) -> Self {
         Self::Config(error)
+    }
+}
+
+impl<E> From<SourceError> for TraceContextError<E> {
+    fn from(error: SourceError) -> Self {
+        Self::Source(error)
     }
 }
 
@@ -1872,6 +1895,92 @@ pub fn unsafe_get_current_trace<P: TraceStateProvider>(
     context: &TracingContext<P>,
 ) -> Result<P::Value, ConfigError<P::Error>> {
     context.trace()
+}
+
+/// Return the source trace stack in parent-before-child order.
+///
+/// Python's implementation performs `hasattr(trace, "parent_trace")` and
+/// then reads `trace.parent_trace` again.  The first lookup value is dropped
+/// before the second lookup so provider-owned temporary values have the same
+/// lifetime boundary.  A repeated identity is an explicit recursion error;
+/// it prevents a malformed provider cycle from becoming a native stack
+/// overflow without silently truncating the source stack.
+pub fn unsafe_get_trace_stack<P: TraceIntrospectionProvider>(
+    context: &TracingContext<P>,
+    trace: &P::Value,
+) -> Result<Vec<P::Value>, TraceContextError<P::Error>> {
+    let mut current = trace.clone();
+    let mut child_to_parent = Vec::new();
+
+    loop {
+        let parent_probe = match context.provider.trace_parent_lookup(&current) {
+            Ok(parent) => Some(parent),
+            Err(error) if error.class == SourceErrorClass::AttributeError => None,
+            Err(error) => return Err(TraceContextError::Source(error)),
+        };
+        let Some(parent_probe) = parent_probe else {
+            child_to_parent.push(current);
+            break;
+        };
+        drop(parent_probe);
+
+        let parent = context
+            .provider
+            .trace_parent_lookup(&current)
+            .map_err(TraceContextError::Source)?;
+        child_to_parent.push(current);
+
+        // Detect malformed cycles after the source's two parent lookups.  This
+        // keeps getter side effects and temporary lifetimes observable while
+        // avoiding an unbounded native loop.
+        let mut repeated = false;
+        for seen in &child_to_parent {
+            if context
+                .provider
+                .same_identity(seen, &parent)
+                .map_err(|error| TraceContextError::Config(ConfigError::Provider(error)))?
+            {
+                repeated = true;
+                break;
+            }
+        }
+        if repeated {
+            return Err(TraceContextError::Source(SourceError::new(
+                SourceErrorClass::RecursionError,
+                "maximum recursion depth exceeded",
+            )));
+        }
+        current = parent;
+    }
+
+    child_to_parent.reverse();
+    Ok(child_to_parent)
+}
+
+/// Whether the current trace stack string contains the source JIT marker.
+pub fn unsafe_am_i_under_a_jit<P: TraceIntrospectionProvider>(
+    context: &TracingContext<P>,
+) -> Result<bool, TraceContextError<P::Error>> {
+    let trace = context.trace().map_err(TraceContextError::Config)?;
+    let stack = unsafe_get_trace_stack(context, &trace)?;
+    let rendered = context
+        .provider
+        .trace_stack_str(&stack)
+        .map_err(TraceContextError::Source)?;
+    Ok(rendered.contains("DynamicJaxprTrace"))
+}
+
+/// Whether the current trace stack string contains the source vmap marker.
+pub fn unsafe_am_i_under_a_vmap<P: TraceIntrospectionProvider>(
+    context: &TracingContext<P>,
+) -> Result<bool, TraceContextError<P::Error>> {
+    let trace = context.trace().map_err(TraceContextError::Config)?;
+    let stack = unsafe_get_trace_stack(context, &trace)?;
+    let rendered = context
+        .provider
+        .trace_stack_str(&stack)
+        .map_err(TraceContextError::Source)?;
+    Ok(rendered.contains("BatchTrace"))
 }
 
 pub fn find_top_trace<P: TraceStateProvider, T>(
