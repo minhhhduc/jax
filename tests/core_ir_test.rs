@@ -5,8 +5,9 @@ use std::sync::{Arc, Mutex};
 
 use jax::_src::core::{
     AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, DropVar, FlatTreeProvider,
-    JaxprEqnContext, JaxprEqnContextProvider, Literal, SourceError, SourceErrorClass, Var,
-    VarNameContext, gensym, new_jaxpr_eqn, primitive, primitive_ref, resolve_input_effects,
+    JaxprEqnContext, JaxprEqnContextManager, JaxprEqnContextProvider, JaxprEqnContextStateProvider,
+    Literal, SourceError, SourceErrorClass, Var, VarNameContext, gensym, new_jaxpr_eqn, primitive,
+    primitive_ref, resolve_input_effects, update_xla_metadata_with,
 };
 use jax::_src::effects::{Effect, EffectValue, Effects, JaxprInputEffectClass};
 use jax::_src::source_info_util::{SourceInfo, new_name_stack_with_name};
@@ -619,4 +620,125 @@ fn new_jaxpr_eqn_uses_explicit_source_info() {
         .downcast_ref::<SourceInfo>()
         .expect("explicit source info");
     assert_eq!(source_info.name_stack().stack().len(), 1);
+}
+
+#[derive(Debug)]
+struct PyNone;
+
+#[derive(Default)]
+struct StateProvider {
+    metadata: std::cell::RefCell<Option<Vec<(String, CoreIrValue)>>>,
+    configs: std::cell::RefCell<Vec<CoreIrValue>>,
+}
+
+impl JaxprEqnContextStateProvider for StateProvider {
+    fn xla_metadata_local(&self) -> Result<Option<Vec<(String, CoreIrValue)>>, SourceError> {
+        Ok(self.metadata.borrow().clone())
+    }
+
+    fn set_xla_metadata_local(
+        &self,
+        value: Option<Vec<(String, CoreIrValue)>>,
+    ) -> Result<(), SourceError> {
+        *self.metadata.borrow_mut() = value;
+        Ok(())
+    }
+
+    fn swap_local_jaxpr_eqn_ctx(
+        &self,
+        values: Vec<CoreIrValue>,
+    ) -> Result<Vec<CoreIrValue>, SourceError> {
+        Ok(std::mem::replace(&mut *self.configs.borrow_mut(), values))
+    }
+
+    fn set_local_jaxpr_eqn_ctx(&self, values: Vec<CoreIrValue>) -> Result<(), SourceError> {
+        *self.configs.borrow_mut() = values;
+        Ok(())
+    }
+
+    fn is_none(&self, value: &CoreIrValue) -> bool {
+        as_any(value).downcast_ref::<PyNone>().is_some()
+    }
+}
+
+fn keyed(entries: &[(&str, CoreIrValue)]) -> Vec<(String, CoreIrValue)> {
+    entries
+        .iter()
+        .map(|(key, value)| ((*key).to_owned(), Arc::clone(value)))
+        .collect()
+}
+
+#[test]
+fn update_xla_metadata_overrides_keys_and_drops_none_values() {
+    let previous = keyed(&[("a", Arc::new(1_i32)), ("gone", Arc::new(PyNone))]);
+    let incoming = keyed(&[("a", Arc::new(2_i32)), ("b", Arc::new(3_i32))]);
+
+    let merged = update_xla_metadata_with(Some(&previous), &incoming, &|value| {
+        as_any(value).downcast_ref::<PyNone>().is_some()
+    });
+
+    assert_eq!(merged.len(), 2);
+    assert_eq!(merged[0].0, "a");
+    assert_eq!(merged[0].1.downcast_ref::<i32>(), Some(&2));
+    assert_eq!(merged[1].0, "b");
+}
+
+#[test]
+fn context_manager_scopes_metadata_and_configs_then_restores_them() {
+    let provider = StateProvider::default();
+    *provider.metadata.borrow_mut() = Some(keyed(&[("outer", Arc::new(1_i32))]));
+    *provider.configs.borrow_mut() = vec![Arc::new("outer-config")];
+
+    let context = JaxprEqnContext::new(&ContextProvider {
+        metadata: Some(keyed(&[("inner", Arc::new(2_i32))])),
+        configs: vec![Arc::new("inner-config")],
+    })
+    .expect("context snapshot");
+
+    let mut manager = JaxprEqnContextManager::new(context, &provider);
+    manager.enter().expect("enter");
+    let merged = provider
+        .metadata
+        .borrow()
+        .clone()
+        .expect("metadata installed");
+    let names: Vec<&str> = merged.iter().map(|(key, _)| key.as_str()).collect();
+    assert_eq!(names, vec!["outer", "inner"]);
+    assert_eq!(provider.configs.borrow().len(), 1);
+    assert_eq!(
+        as_any(&provider.configs.borrow()[0]).downcast_ref::<&str>(),
+        Some(&"inner-config")
+    );
+
+    manager.exit().expect("exit");
+    let restored = provider
+        .metadata
+        .borrow()
+        .clone()
+        .expect("metadata restored");
+    assert_eq!(restored.len(), 1);
+    assert_eq!(restored[0].0, "outer");
+    assert_eq!(
+        as_any(&provider.configs.borrow()[0]).downcast_ref::<&str>(),
+        Some(&"outer-config")
+    );
+}
+
+#[test]
+fn context_manager_leaves_metadata_alone_without_incoming_metadata() {
+    let provider = StateProvider::default();
+    *provider.metadata.borrow_mut() = Some(keyed(&[("outer", Arc::new(1_i32))]));
+
+    let context = JaxprEqnContext::new(&ContextProvider {
+        metadata: None,
+        configs: vec![Arc::new("cfg")],
+    })
+    .expect("context snapshot");
+
+    let mut manager = JaxprEqnContextManager::new(context, &provider);
+    manager.enter().expect("enter");
+    let current = provider.metadata.borrow().clone().expect("metadata kept");
+    assert_eq!(current.len(), 1);
+    assert_eq!(current[0].0, "outer");
+    manager.exit().expect("exit");
 }

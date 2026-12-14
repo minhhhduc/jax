@@ -3703,6 +3703,145 @@ impl JaxprEqnContext {
     }
 }
 
+/// Source `update_metadata`: merges `incoming` over `previous`, dropping
+/// entries whose value the provider treats as Python `None`.
+///
+/// Reimplemented here because the manager needs it; the owning module
+/// (`xla_metadata_lib.py`) is a later translation target.
+pub fn update_xla_metadata_with(
+    previous: Option<&[(String, CoreIrValue)]>,
+    incoming: &[(String, CoreIrValue)],
+    is_none: &dyn Fn(&CoreIrValue) -> bool,
+) -> Vec<(String, CoreIrValue)> {
+    let mut merged: Vec<(String, CoreIrValue)> =
+        previous.map(|entries| entries.to_vec()).unwrap_or_default();
+    for (key, value) in incoming {
+        if let Some(existing) = merged.iter_mut().find(|(name, _)| name == key) {
+            existing.1 = Arc::clone(value);
+        } else {
+            merged.push((key.clone(), Arc::clone(value)));
+        }
+    }
+    merged.retain(|(_, value)| !is_none(value));
+    merged
+}
+
+/// Value comparison for the manager's "metadata already current" check.
+///
+/// Source compares the metadata dictionaries by value; values are opaque here,
+/// so equality is key equality plus value identity. A value-equality provider
+/// belongs with the XLA-metadata state contract.
+fn same_xla_metadata(
+    current: &[(String, CoreIrValue)],
+    incoming: &[(String, CoreIrValue)],
+) -> bool {
+    current.len() == incoming.len()
+        && current
+            .iter()
+            .zip(incoming.iter())
+            .all(|((left_key, left), (right_key, right))| {
+                left_key == right_key && Arc::ptr_eq(left, right)
+            })
+}
+
+/// Provider state the [`JaxprEqnContextManager`] saves and restores.
+///
+/// The source reads `config.xla_metadata_context_manager` and the
+/// JAXPR-eqn-context config state directly; both are provider-owned here.
+pub trait JaxprEqnContextStateProvider {
+    /// Current thread-local XLA metadata, `None` when unset.
+    fn xla_metadata_local(&self) -> Result<Option<Vec<(String, CoreIrValue)>>, SourceError>;
+
+    /// Installs thread-local XLA metadata; `None` clears it.
+    fn set_xla_metadata_local(
+        &self,
+        value: Option<Vec<(String, CoreIrValue)>>,
+    ) -> Result<(), SourceError>;
+
+    /// Swaps the thread-local equation-context configuration values and returns
+    /// the previous ones.
+    fn swap_local_jaxpr_eqn_ctx(
+        &self,
+        values: Vec<CoreIrValue>,
+    ) -> Result<Vec<CoreIrValue>, SourceError>;
+
+    /// Installs the thread-local equation-context configuration values.
+    fn set_local_jaxpr_eqn_ctx(&self, values: Vec<CoreIrValue>) -> Result<(), SourceError>;
+
+    /// Whether a value is Python `None`; used by `update_metadata` filtering.
+    fn is_none(&self, value: &CoreIrValue) -> bool;
+}
+
+/// Source `JaxprEqnContextManager`: scopes a context snapshot over the current
+/// thread and restores the previous metadata and configuration values.
+pub struct JaxprEqnContextManager<'a> {
+    context: JaxprEqnContext,
+    provider: &'a dyn JaxprEqnContextStateProvider,
+    previous_xla_metadata: Option<Option<Vec<(String, CoreIrValue)>>>,
+    previous_configs: Option<Vec<CoreIrValue>>,
+    active: bool,
+}
+
+impl<'a> JaxprEqnContextManager<'a> {
+    pub fn new(context: JaxprEqnContext, provider: &'a dyn JaxprEqnContextStateProvider) -> Self {
+        Self {
+            context,
+            provider,
+            previous_xla_metadata: None,
+            previous_configs: None,
+            active: false,
+        }
+    }
+
+    /// Source `__enter__`: installs the context's metadata when it adds
+    /// information, then swaps the configuration values.
+    pub fn enter(&mut self) -> Result<(), SourceError> {
+        let previous = self.provider.xla_metadata_local()?;
+        if let Some(incoming) = self.context.xla_metadata() {
+            let unchanged = previous
+                .as_deref()
+                .is_some_and(|current| same_xla_metadata(current, incoming));
+            if !unchanged {
+                let merged = update_xla_metadata_with(previous.as_deref(), incoming, &|value| {
+                    self.provider.is_none(value)
+                });
+                self.provider.set_xla_metadata_local(Some(merged))?;
+            }
+        }
+        self.previous_xla_metadata = Some(previous);
+        self.previous_configs = Some(
+            self.provider
+                .swap_local_jaxpr_eqn_ctx(self.context.configs().to_vec())?,
+        );
+        self.active = true;
+        Ok(())
+    }
+
+    /// Source `__exit__`: restores both saved states.
+    pub fn exit(&mut self) -> Result<(), SourceError> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        if let Some(previous) = self.previous_xla_metadata.take() {
+            self.provider.set_xla_metadata_local(previous)?;
+        }
+        if let Some(previous) = self.previous_configs.take() {
+            self.provider.set_local_jaxpr_eqn_ctx(previous)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for JaxprEqnContextManager<'_> {
+    fn drop(&mut self) {
+        // Source restores in `__exit__`; dropping is the Rust equivalent for
+        // unwinding paths. Restoration failures are reported by `exit`, which
+        // callers use when the result matters.
+        let _ = self.exit();
+    }
+}
+
 /// Source `resolve_input_effects`: resolves integer-indexed
 /// `JaxprInputEffect`s to the equation inputs and drops them when the input is a
 /// literal.
