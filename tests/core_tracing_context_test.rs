@@ -33,6 +33,20 @@ impl Drop for ProbeDrop {
     }
 }
 
+struct RecursionGuard {
+    budget: Rc<RefCell<Option<usize>>>,
+    events: Rc<RefCell<Vec<&'static str>>>,
+}
+
+impl Drop for RecursionGuard {
+    fn drop(&mut self) {
+        self.events.borrow_mut().push("drop");
+        if let Some(budget) = self.budget.borrow_mut().as_mut() {
+            *budget += 1;
+        }
+    }
+}
+
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -73,6 +87,7 @@ struct ProviderState {
     metadata: Vec<ConfigMetadata>,
     events: Vec<String>,
     parent_edges: Vec<(Rc<String>, Rc<String>)>,
+    parent_sequence: Vec<Option<Rc<String>>>,
     stack_text: Option<String>,
     introspection_error: Option<SourceErrorClass>,
     fail_weak: bool,
@@ -87,6 +102,8 @@ struct ProviderState {
 struct Provider {
     state: RefCell<ProviderState>,
     probe_order: Rc<RefCell<Vec<&'static str>>>,
+    recursion_budget: Rc<RefCell<Option<usize>>>,
+    recursion_events: Rc<RefCell<Vec<&'static str>>>,
 }
 
 impl Provider {
@@ -94,6 +111,8 @@ impl Provider {
         Self {
             state: RefCell::new(ProviderState::default()),
             probe_order: Rc::new(RefCell::new(Vec::new())),
+            recursion_budget: Rc::new(RefCell::new(None)),
+            recursion_events: Rc::new(RefCell::new(Vec::new())),
         }
     }
 
@@ -149,6 +168,27 @@ impl Provider {
 
     fn set_introspection_error(&self, class: Option<SourceErrorClass>) {
         self.state.borrow_mut().introspection_error = class;
+    }
+
+    fn set_parent_sequence(&self, sequence: Vec<Option<Value>>) {
+        self.state.borrow_mut().parent_sequence = sequence
+            .into_iter()
+            .rev()
+            .map(|value| value.map(|value| value_identity(&value)))
+            .collect();
+    }
+
+    fn set_recursion_budget(&self, budget: Option<usize>) {
+        *self.recursion_budget.borrow_mut() = budget;
+        self.recursion_events.borrow_mut().clear();
+    }
+
+    fn recursion_events(&self) -> Vec<&'static str> {
+        self.recursion_events.borrow().clone()
+    }
+
+    fn recursion_budget(&self) -> Option<usize> {
+        *self.recursion_budget.borrow()
     }
 
     fn probe_order(&self) -> Vec<&'static str> {
@@ -371,6 +411,27 @@ impl TraceWeakRefProvider for Provider {
 }
 
 impl TraceIntrospectionProvider for Provider {
+    type TraceRecursionGuard = RecursionGuard;
+
+    fn trace_recursion_enter(&self) -> Result<Self::TraceRecursionGuard, SourceError> {
+        self.recursion_events.borrow_mut().push("enter");
+        let mut budget = self.recursion_budget.borrow_mut();
+        if let Some(remaining) = budget.as_mut() {
+            if *remaining == 0 {
+                return Err(SourceError::new(
+                    SourceErrorClass::RecursionError,
+                    "maximum recursion depth exceeded",
+                ));
+            }
+            *remaining -= 1;
+        }
+        drop(budget);
+        Ok(RecursionGuard {
+            budget: Rc::clone(&self.recursion_budget),
+            events: Rc::clone(&self.recursion_events),
+        })
+    }
+
     fn trace_parent_lookup(&self, trace: &Self::Value) -> Result<Self::Value, SourceError> {
         self.probe_order.borrow_mut().push("lookup");
         self.record("parent_lookup");
@@ -378,14 +439,17 @@ impl TraceIntrospectionProvider for Provider {
             return Err(SourceError::new(class, "trace introspection failed"));
         }
         let identity = value_identity(trace);
-        let parent = self
-            .state
-            .borrow()
-            .parent_edges
-            .iter()
-            .find(|(child, _)| Rc::ptr_eq(child, &identity))
-            .map(|(_, parent)| Rc::clone(parent));
-        let Some(parent) = parent else {
+        let parent = {
+            let mut state = self.state.borrow_mut();
+            state.parent_sequence.pop().or_else(|| {
+                state
+                    .parent_edges
+                    .iter()
+                    .find(|(child, _)| Rc::ptr_eq(child, &identity))
+                    .map(|(_, parent)| Some(Rc::clone(parent)))
+            })
+        };
+        let Some(parent) = parent.flatten() else {
             return Err(SourceError::new(
                 SourceErrorClass::AttributeError,
                 "parent_trace unavailable",
@@ -1024,7 +1088,7 @@ fn unsafe_trace_stack_preserves_recursive_order_getter_lifetimes_and_attr_errors
 }
 
 #[test]
-fn unsafe_trace_stack_suppresses_only_attribute_error_and_rejects_cycles() {
+fn unsafe_trace_stack_uses_provider_recursion_policy_and_attr_errors() {
     let (provider, context, _, _) = context();
     let trace = object("trace");
     provider.set_introspection_error(Some(SourceErrorClass::RuntimeError));
@@ -1038,7 +1102,33 @@ fn unsafe_trace_stack_suppresses_only_attribute_error_and_rejects_cycles() {
     ));
 
     provider.set_introspection_error(None);
-    provider.set_parent(&trace, &trace);
+    provider.set_parent_sequence(vec![Some(trace.clone()), Some(trace.clone()), None]);
+    provider.set_recursion_budget(Some(3));
+    provider.clear_events();
+    let stack = jax::macros::_src::core::unsafe_get_trace_stack!(&context, &trace).unwrap();
+    assert_eq!(
+        stack.iter().map(value_name).collect::<Vec<_>>(),
+        ["trace", "trace"]
+    );
+    assert_eq!(provider.recursion_budget(), Some(3));
+    assert!(
+        !provider
+            .events()
+            .iter()
+            .any(|event| event == "same_identity")
+    );
+    assert_eq!(
+        provider.recursion_events(),
+        ["enter", "enter", "drop", "drop"]
+    );
+
+    provider.set_parent_sequence(vec![
+        Some(trace.clone()),
+        Some(trace.clone()),
+        Some(trace.clone()),
+        Some(trace.clone()),
+    ]);
+    provider.set_recursion_budget(Some(2));
     let error = jax::macros::_src::core::unsafe_get_trace_stack!(&context, &trace).unwrap_err();
     assert!(matches!(
         error,
@@ -1047,6 +1137,11 @@ fn unsafe_trace_stack_suppresses_only_attribute_error_and_rejects_cycles() {
             ..
         })
     ));
+    assert_eq!(provider.recursion_budget(), Some(2));
+    assert_eq!(
+        provider.recursion_events(),
+        ["enter", "enter", "enter", "drop", "drop"]
+    );
 }
 
 #[test]

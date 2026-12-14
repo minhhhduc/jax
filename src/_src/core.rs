@@ -932,8 +932,13 @@ pub trait TraceWeakRefProvider: TraceStateProvider {
 /// helper calls it once for `hasattr` and, when present, once again for the
 /// actual `getattr`, preserving both source side effects and arbitrary value
 /// identity.  Missing `parent_trace` must be reported as `AttributeError`;
-/// only that class is suppressed by the helper.
+/// only that class is suppressed by the helper.  The provider owns recursion
+/// policy through the required entry guard; no fixed Rust recursion limit is
+/// imposed here.
 pub trait TraceIntrospectionProvider: TraceStateProvider {
+    type TraceRecursionGuard;
+
+    fn trace_recursion_enter(&self) -> Result<Self::TraceRecursionGuard, SourceError>;
     fn trace_parent_lookup(&self, trace: &Self::Value) -> Result<Self::Value, SourceError>;
 
     fn trace_stack_str(&self, stack: &[Self::Value]) -> Result<String, SourceError>;
@@ -1902,17 +1907,23 @@ pub fn unsafe_get_current_trace<P: TraceStateProvider>(
 /// Python's implementation performs `hasattr(trace, "parent_trace")` and
 /// then reads `trace.parent_trace` again.  The first lookup value is dropped
 /// before the second lookup so provider-owned temporary values have the same
-/// lifetime boundary.  A repeated identity is an explicit recursion error;
-/// it prevents a malformed provider cycle from becoming a native stack
-/// overflow without silently truncating the source stack.
+/// lifetime boundary.  Each logical recursive frame retains its provider
+/// guard until return, so guard drops follow source frame unwinding.
 pub fn unsafe_get_trace_stack<P: TraceIntrospectionProvider>(
     context: &TracingContext<P>,
     trace: &P::Value,
 ) -> Result<Vec<P::Value>, TraceContextError<P::Error>> {
     let mut current = trace.clone();
     let mut child_to_parent = Vec::new();
+    let mut recursion_guards = Vec::new();
 
     loop {
+        recursion_guards.push(
+            context
+                .provider
+                .trace_recursion_enter()
+                .map_err(TraceContextError::Source)?,
+        );
         let parent_probe = match context.provider.trace_parent_lookup(&current) {
             Ok(parent) => Some(parent),
             Err(error) if error.class == SourceErrorClass::AttributeError => None,
@@ -1929,27 +1940,6 @@ pub fn unsafe_get_trace_stack<P: TraceIntrospectionProvider>(
             .trace_parent_lookup(&current)
             .map_err(TraceContextError::Source)?;
         child_to_parent.push(current);
-
-        // Detect malformed cycles after the source's two parent lookups.  This
-        // keeps getter side effects and temporary lifetimes observable while
-        // avoiding an unbounded native loop.
-        let mut repeated = false;
-        for seen in &child_to_parent {
-            if context
-                .provider
-                .same_identity(seen, &parent)
-                .map_err(|error| TraceContextError::Config(ConfigError::Provider(error)))?
-            {
-                repeated = true;
-                break;
-            }
-        }
-        if repeated {
-            return Err(TraceContextError::Source(SourceError::new(
-                SourceErrorClass::RecursionError,
-                "maximum recursion depth exceeded",
-            )));
-        }
         current = parent;
     }
 
@@ -1961,8 +1951,10 @@ pub fn unsafe_get_trace_stack<P: TraceIntrospectionProvider>(
 pub fn unsafe_am_i_under_a_jit<P: TraceIntrospectionProvider>(
     context: &TracingContext<P>,
 ) -> Result<bool, TraceContextError<P::Error>> {
-    let trace = context.trace().map_err(TraceContextError::Config)?;
-    let stack = unsafe_get_trace_stack(context, &trace)?;
+    let stack = {
+        let trace = context.trace().map_err(TraceContextError::Config)?;
+        unsafe_get_trace_stack(context, &trace)?
+    };
     let rendered = context
         .provider
         .trace_stack_str(&stack)
@@ -1974,8 +1966,10 @@ pub fn unsafe_am_i_under_a_jit<P: TraceIntrospectionProvider>(
 pub fn unsafe_am_i_under_a_vmap<P: TraceIntrospectionProvider>(
     context: &TracingContext<P>,
 ) -> Result<bool, TraceContextError<P::Error>> {
-    let trace = context.trace().map_err(TraceContextError::Config)?;
-    let stack = unsafe_get_trace_stack(context, &trace)?;
+    let stack = {
+        let trace = context.trace().map_err(TraceContextError::Config)?;
+        unsafe_get_trace_stack(context, &trace)?
+    };
     let rendered = context
         .provider
         .trace_stack_str(&stack)
