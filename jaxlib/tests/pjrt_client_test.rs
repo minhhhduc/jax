@@ -1922,6 +1922,181 @@ fn loaded_executable_metadata_prevalidates_slots_and_ignores_native_error_output
 }
 
 #[test]
+fn execute_with_outputs_queries_arity_and_allocates_owned_results() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    let argument_rows: Vec<*const *mut PJRT_Buffer> = vec![std::ptr::null(); 2];
+    let mut options = execute_options();
+    let result = unsafe {
+        loaded.execute_with_outputs_raw(
+            &mut options,
+            argument_rows.as_ptr(),
+            2,
+            1,
+            true,
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap();
+    assert_eq!(result.outputs.len(), 2);
+    assert!(result.outputs.iter().all(|row| row.len() == 4));
+    assert_eq!(result.device_complete_events.as_ref().unwrap().len(), 2);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_executable_metadata_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_execute_calls\0") },
+        1
+    );
+    drop(result);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_buffer_destroy_calls\0") },
+        8
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_event_destroy_calls\0") },
+        2
+    );
+    drop(loaded);
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn execute_with_outputs_supports_zero_outputs_and_eventless_execution() {
+    for (mode, request_events, expected_outputs, expected_events) in
+        [(54, true, 0, Some(1)), (55, false, 2, None)]
+    {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let (_code, _format, program) = compile_program();
+        let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+        let argument_rows: Vec<*const *mut PJRT_Buffer> = vec![std::ptr::null()];
+        let mut options = execute_options();
+        let result = unsafe {
+            loaded.execute_with_outputs_raw(
+                &mut options,
+                argument_rows.as_ptr(),
+                1,
+                0,
+                request_events,
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap();
+        assert_eq!(result.outputs[0].len(), expected_outputs);
+        assert_eq!(
+            result.device_complete_events.as_ref().map(Vec::len),
+            expected_events
+        );
+        drop(result);
+        assert_eq!(
+            unsafe { fixture.count(b"pjrt_client_fixture_execute_calls\0") },
+            1
+        );
+        drop(loaded);
+        client.destroy();
+        loader.close().unwrap();
+    }
+}
+
+#[test]
+fn execute_with_outputs_cleans_metadata_on_errors_before_execute() {
+    for mode in [53, 44] {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+            if mode == 44 {
+                fixture.set_null_buffer_destroy(true);
+            }
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let (_code, _format, program) = compile_program();
+        let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+        let argument_rows: Vec<*const *mut PJRT_Buffer> = vec![std::ptr::null()];
+        let mut options = execute_options();
+        let error = unsafe {
+            loaded.execute_with_outputs_raw(
+                &mut options,
+                argument_rows.as_ptr(),
+                1,
+                0,
+                true,
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap_err();
+        if mode == 53 {
+            assert!(matches!(error, PjrtExecutableError::Client(_)));
+            assert_eq!(
+                unsafe { fixture.count(b"pjrt_client_fixture_execute_calls\0") },
+                0
+            );
+        } else {
+            assert!(matches!(error, PjrtExecutableError::Buffer(_)));
+            assert_eq!(
+                unsafe { fixture.count(b"pjrt_client_fixture_execute_calls\0") },
+                0
+            );
+        }
+        assert_eq!(
+            unsafe { fixture.count(b"pjrt_client_fixture_executable_destroy_calls\0") },
+            1
+        );
+        drop(loaded);
+        client.destroy();
+        loader.close().unwrap();
+    }
+
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    let mut options = execute_options();
+    let error = unsafe {
+        loaded.execute_with_outputs_raw(
+            &mut options,
+            std::ptr::null(),
+            usize::MAX,
+            0,
+            false,
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(error, PjrtExecutableError::InvalidInput { .. }));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_execute_calls\0") },
+        0
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_executable_destroy_calls\0") },
+        1
+    );
+    drop(loaded);
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
 fn execute_abi_and_owned_outputs_cover_multidevice_lifetime() {
     let fixture = Fixture::new();
     unsafe { fixture.reset() };
