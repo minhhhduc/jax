@@ -8,6 +8,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use jaxlib::pjrt_buffer::PJRT_Buffer;
 use jaxlib::pjrt_c_api::PJRT_Api;
 use jaxlib::pjrt_client::*;
 use jaxlib::pjrt_executable::*;
@@ -117,6 +118,24 @@ impl Fixture {
     unsafe fn set_null_loaded_destroy(&self, enabled: bool) {
         type Set = unsafe extern "C" fn(i32);
         let set: Set = unsafe { self.function(b"pjrt_client_fixture_set_null_loaded_destroy\0") };
+        unsafe { set(enabled as i32) };
+    }
+
+    unsafe fn set_null_execute(&self, enabled: bool) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set = unsafe { self.function(b"pjrt_client_fixture_set_null_execute\0") };
+        unsafe { set(enabled as i32) };
+    }
+
+    unsafe fn set_null_buffer_destroy(&self, enabled: bool) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set = unsafe { self.function(b"pjrt_client_fixture_set_null_buffer_destroy\0") };
+        unsafe { set(enabled as i32) };
+    }
+
+    unsafe fn set_null_event_destroy(&self, enabled: bool) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set = unsafe { self.function(b"pjrt_client_fixture_set_null_event_destroy\0") };
         unsafe { set(enabled as i32) };
     }
 
@@ -1474,6 +1493,31 @@ fn compile_program() -> (Vec<u8>, Vec<u8>, PJRT_Program) {
     (code, format, program)
 }
 
+fn execute_options() -> PJRT_ExecuteOptions {
+    PJRT_ExecuteOptions {
+        struct_size: PJRT_EXECUTE_OPTIONS_SIZE,
+        extension_start: std::ptr::null_mut(),
+        send_callbacks: std::ptr::null_mut(),
+        recv_callbacks: std::ptr::null_mut(),
+        num_send_ops: 0,
+        num_recv_ops: 0,
+        launch_id: 0,
+        non_donatable_input_indices: std::ptr::null(),
+        num_non_donatable_input_indices: 0,
+        context: std::ptr::null_mut(),
+        call_location: std::ptr::null(),
+        num_tasks: 0,
+        task_ids: std::ptr::null_mut(),
+        incarnation_ids: std::ptr::null_mut(),
+        multi_slice_config: std::ptr::null_mut(),
+        use_major_to_minor_data_layout_for_callbacks: 0,
+        hlo_output_callbacks: std::ptr::null_mut(),
+        num_hlo_output_callbacks: 0,
+        custom_options: std::ptr::null(),
+        num_custom_options: 0,
+    }
+}
+
 #[test]
 fn compile_probe_and_owned_loaded_executable_match_pinned_abi() {
     let fixture = Fixture::new();
@@ -1628,6 +1672,358 @@ fn compile_rejects_malformed_raw_inputs_before_foreign_call() {
         unsafe { fixture.count(b"pjrt_client_fixture_compile_calls\0") },
         0
     );
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn execute_abi_and_owned_outputs_cover_multidevice_lifetime() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_execute_slot_offset\0") },
+        PJRT_LOADED_EXECUTABLE_EXECUTE_SLOT_OFFSET
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_execute_options_size\0") },
+        PJRT_EXECUTE_OPTIONS_SIZE
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_execute_args_size\0") },
+        PJRT_LOADED_EXECUTABLE_EXECUTE_ARGS_SIZE
+    );
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    let argument_rows: Vec<*const *mut PJRT_Buffer> = vec![std::ptr::null(); 2];
+    let mut output_rows = vec![vec![std::ptr::null_mut(); 2], vec![std::ptr::null_mut(); 2]];
+    let mut events = vec![std::ptr::null_mut(); 2];
+    let mut options = execute_options();
+    let execute_device = client.devices().unwrap()[0].as_ptr();
+    let result = unsafe {
+        loaded.execute_raw(
+            &mut options,
+            argument_rows.as_ptr(),
+            2,
+            1,
+            2,
+            &mut output_rows,
+            Some(&mut events),
+            execute_device,
+        )
+    }
+    .unwrap();
+    assert_eq!(result.outputs.len(), 2);
+    assert!(result.outputs.iter().all(|row| row.len() == 2));
+    assert_eq!(result.device_complete_events.as_ref().unwrap().len(), 2);
+    assert!(
+        result
+            .device_complete_events
+            .as_ref()
+            .unwrap()
+            .iter()
+            .all(|event| event.is_ready().unwrap())
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_execute_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_last_execute_num_devices\0") },
+        2
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_last_execute_num_args\0") },
+        1
+    );
+    assert_eq!(
+        unsafe {
+            fixture.pointer::<PJRT_ExecuteOptions>(b"pjrt_client_fixture_last_execute_options\0")
+        },
+        &options as *const PJRT_ExecuteOptions
+    );
+    assert_eq!(
+        unsafe {
+            fixture.pointer::<*const *mut PJRT_Buffer>(
+                b"pjrt_client_fixture_last_execute_argument_lists\0",
+            )
+        },
+        argument_rows.as_ptr()
+    );
+    assert_eq!(
+        unsafe { fixture.pointer::<PJRT_Device>(b"pjrt_client_fixture_last_execute_device\0") },
+        execute_device
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_buffer_destroy_calls\0") },
+        0
+    );
+    drop(result);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_buffer_destroy_calls\0") },
+        4
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_event_destroy_calls\0") },
+        2
+    );
+    drop(loaded);
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn execute_native_error_ignores_partial_output_fields() {
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(43);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    let argument_rows: Vec<*const *mut PJRT_Buffer> = vec![std::ptr::null()];
+    let mut output_rows = vec![vec![std::ptr::null_mut(); 2]];
+    let mut events = vec![std::ptr::null_mut()];
+    let mut options = execute_options();
+    let error = unsafe {
+        loaded.execute_raw(
+            &mut options,
+            argument_rows.as_ptr(),
+            1,
+            0,
+            2,
+            &mut output_rows,
+            Some(&mut events),
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(error, PjrtExecutableError::Client(_)));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_buffer_destroy_calls\0") },
+        0
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_event_destroy_calls\0") },
+        0
+    );
+    drop(loaded);
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn execute_success_partial_outputs_are_cleaned_up() {
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_mode(44);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    let argument_rows: Vec<*const *mut PJRT_Buffer> = vec![std::ptr::null()];
+    let mut output_rows = vec![vec![std::ptr::null_mut(); 2]];
+    let mut events = vec![std::ptr::null_mut()];
+    let mut options = execute_options();
+    let error = unsafe {
+        loaded.execute_raw(
+            &mut options,
+            argument_rows.as_ptr(),
+            1,
+            0,
+            2,
+            &mut output_rows,
+            Some(&mut events),
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(error, PjrtExecutableError::InvalidOutput { .. }));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_buffer_destroy_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_event_destroy_calls\0") },
+        1
+    );
+    drop(loaded);
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn execute_prevalidates_execute_slot_before_foreign_call() {
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_null_execute(true);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    let mut output_rows = vec![vec![std::ptr::null_mut(); 2]];
+    let mut options = execute_options();
+    let argument_rows: Vec<*const *mut PJRT_Buffer> = vec![std::ptr::null()];
+    let error = unsafe {
+        loaded.execute_raw(
+            &mut options,
+            argument_rows.as_ptr(),
+            1,
+            0,
+            2,
+            &mut output_rows,
+            None,
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(
+        error,
+        PjrtExecutableError::Client(PjrtClientError::Api(
+            PjrtClientApiError::NullFunctionPointer {
+                slot: PjrtClientSlot::LoadedExecutableExecute
+            }
+        ))
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_execute_calls\0") },
+        0
+    );
+    drop(loaded);
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn execute_requires_explicit_output_arity_metadata() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    let argument_rows: Vec<*const *mut PJRT_Buffer> = vec![std::ptr::null()];
+    let mut output_rows = vec![vec![std::ptr::null_mut(); 1]];
+    let mut options = execute_options();
+    let error = unsafe {
+        loaded.execute_raw(
+            &mut options,
+            argument_rows.as_ptr(),
+            1,
+            0,
+            2,
+            &mut output_rows,
+            None,
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap_err();
+    assert!(matches!(error, PjrtExecutableError::InvalidInput { .. }));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_execute_calls\0") },
+        0
+    );
+    drop(loaded);
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn execute_prevalidates_output_destructors_before_foreign_call() {
+    for null_buffer_destroy in [true, false] {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_null_buffer_destroy(null_buffer_destroy);
+            fixture.set_null_event_destroy(!null_buffer_destroy);
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let (_code, _format, program) = compile_program();
+        let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+        let argument_rows: Vec<*const *mut PJRT_Buffer> = vec![std::ptr::null()];
+        let mut output_rows = vec![vec![std::ptr::null_mut(); 2]];
+        let mut events = vec![std::ptr::null_mut()];
+        let mut options = execute_options();
+        let error = unsafe {
+            loaded.execute_raw(
+                &mut options,
+                argument_rows.as_ptr(),
+                1,
+                0,
+                2,
+                &mut output_rows,
+                Some(&mut events),
+                std::ptr::null_mut(),
+            )
+        }
+        .unwrap_err();
+        assert!(matches!(
+            error,
+            PjrtExecutableError::Buffer(_) | PjrtExecutableError::Event(_)
+        ));
+        assert_eq!(
+            unsafe { fixture.count(b"pjrt_client_fixture_execute_calls\0") },
+            0
+        );
+        drop(loaded);
+        client.destroy();
+        loader.close().unwrap();
+    }
+}
+
+#[test]
+fn execute_without_completion_events_does_not_require_event_destructor() {
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_null_event_destroy(true);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    let argument_rows: Vec<*const *mut PJRT_Buffer> = vec![std::ptr::null()];
+    let mut output_rows = vec![vec![std::ptr::null_mut(); 2]];
+    let mut options = execute_options();
+    let result = unsafe {
+        loaded.execute_raw(
+            &mut options,
+            argument_rows.as_ptr(),
+            1,
+            0,
+            2,
+            &mut output_rows,
+            None,
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap();
+    assert!(result.device_complete_events.is_none());
+    drop(result);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_event_destroy_calls\0") },
+        0
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_buffer_destroy_calls\0") },
+        2
+    );
+    drop(loaded);
     client.destroy();
     loader.close().unwrap();
 }

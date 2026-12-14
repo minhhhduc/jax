@@ -9,10 +9,34 @@ use core::marker::PhantomData;
 use core::mem::{offset_of, size_of};
 use core::ptr::{self, NonNull};
 use std::cell::Cell;
+use std::collections::HashSet;
 
+use crate::pjrt_buffer::{PJRT_Buffer, PjrtBuffer, PjrtBufferError, PjrtBufferOperations};
 use crate::pjrt_c_api::PJRT_API_PREFIX_SIZE;
 use crate::pjrt_client::{PJRT_Client, PjrtClient, PjrtClientError, PjrtClientSlot};
 use crate::pjrt_error::{PJRT_Error, PJRT_Extension_Base};
+use crate::pjrt_event::{PJRT_Event, PjrtEvent, PjrtEventError, PjrtEventOperations};
+use crate::pjrt_plugin::PJRT_NamedValue;
+
+use crate::pjrt_client::PJRT_Device;
+
+/// Opaque PJRT callback records whose layouts are owned by the native API.
+#[repr(C)]
+pub struct PJRT_SendCallbackInfo {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct PJRT_RecvCallbackInfo {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct PJRT_HloOutputCallbackInfo {
+    _private: [u8; 0],
+}
+#[repr(C)]
+pub struct PJRT_MultiSlice_Config {
+    _private: [u8; 0],
+}
 
 /// Opaque loaded executable owned by a PJRT client.
 #[repr(C)]
@@ -52,11 +76,60 @@ pub struct PJRT_LoadedExecutable_Destroy_Args {
     pub executable: *mut PJRT_LoadedExecutable,
 }
 
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_ExecuteOptions {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub send_callbacks: *mut *mut PJRT_SendCallbackInfo,
+    pub recv_callbacks: *mut *mut PJRT_RecvCallbackInfo,
+    pub num_send_ops: usize,
+    pub num_recv_ops: usize,
+    pub launch_id: i32,
+    pub non_donatable_input_indices: *const i64,
+    pub num_non_donatable_input_indices: usize,
+    pub context: *mut PJRT_ExecuteContext,
+    pub call_location: *const c_char,
+    pub num_tasks: usize,
+    pub task_ids: *mut i32,
+    pub incarnation_ids: *mut i64,
+    pub multi_slice_config: *mut PJRT_MultiSlice_Config,
+    pub use_major_to_minor_data_layout_for_callbacks: u8,
+    pub hlo_output_callbacks: *mut PJRT_HloOutputCallbackInfo,
+    pub num_hlo_output_callbacks: usize,
+    pub custom_options: *const PJRT_NamedValue,
+    pub num_custom_options: usize,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_LoadedExecutable_Execute_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub executable: *mut PJRT_LoadedExecutable,
+    pub options: *mut PJRT_ExecuteOptions,
+    pub argument_lists: *const *const *mut PJRT_Buffer,
+    pub num_devices: usize,
+    pub num_args: usize,
+    pub output_lists: *mut *mut *mut PJRT_Buffer,
+    pub device_complete_events: *mut *mut PJRT_Event,
+    pub execute_device: *mut PJRT_Device,
+}
+
+/// Opaque execution context supplied by a PJRT extension.
+#[repr(C)]
+pub struct PJRT_ExecuteContext {
+    _private: [u8; 0],
+}
+
 #[allow(non_camel_case_types)]
 type PJRT_Client_Compile = unsafe extern "C" fn(*mut PJRT_Client_Compile_Args) -> *mut PJRT_Error;
 #[allow(non_camel_case_types)]
 type PJRT_LoadedExecutable_Destroy =
     unsafe extern "C" fn(*mut PJRT_LoadedExecutable_Destroy_Args) -> *mut PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_LoadedExecutable_Execute =
+    unsafe extern "C" fn(*mut PJRT_LoadedExecutable_Execute_Args) -> *mut PJRT_Error;
 
 pub const PJRT_PROGRAM_STRUCT_SIZE: usize =
     offset_of!(PJRT_Program, format_size) + size_of::<usize>();
@@ -65,14 +138,22 @@ pub const PJRT_CLIENT_COMPILE_ARGS_SIZE: usize =
 pub const PJRT_LOADED_EXECUTABLE_DESTROY_ARGS_SIZE: usize =
     offset_of!(PJRT_LoadedExecutable_Destroy_Args, executable)
         + size_of::<*mut PJRT_LoadedExecutable>();
+pub const PJRT_EXECUTE_OPTIONS_SIZE: usize =
+    offset_of!(PJRT_ExecuteOptions, num_custom_options) + size_of::<usize>();
+pub const PJRT_LOADED_EXECUTABLE_EXECUTE_ARGS_SIZE: usize =
+    offset_of!(PJRT_LoadedExecutable_Execute_Args, execute_device) + size_of::<*mut PJRT_Device>();
 
 pub const PJRT_CLIENT_COMPILE_SLOT_OFFSET: usize = PJRT_API_PREFIX_SIZE + 20 * size_of::<usize>();
 pub const PJRT_LOADED_EXECUTABLE_DESTROY_SLOT_OFFSET: usize =
     PJRT_API_PREFIX_SIZE + 50 * size_of::<usize>();
+pub const PJRT_LOADED_EXECUTABLE_EXECUTE_SLOT_OFFSET: usize =
+    PJRT_API_PREFIX_SIZE + 55 * size_of::<usize>();
 
 #[derive(Debug)]
 pub enum PjrtExecutableError {
     Client(PjrtClientError),
+    Buffer(PjrtBufferError),
+    Event(PjrtEventError),
     NullLoadedExecutable,
     InvalidInput {
         operation: &'static str,
@@ -88,6 +169,8 @@ impl fmt::Display for PjrtExecutableError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Client(error) => error.fmt(f),
+            Self::Buffer(error) => error.fmt(f),
+            Self::Event(error) => error.fmt(f),
             Self::NullLoadedExecutable => f.write_str("PJRT loaded executable pointer is null"),
             Self::InvalidInput { operation, detail } => {
                 write!(f, "PJRT {operation} received invalid input: {detail}")
@@ -103,6 +186,8 @@ impl std::error::Error for PjrtExecutableError {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Self::Client(error) => Some(error),
+            Self::Buffer(error) => Some(error),
+            Self::Event(error) => Some(error),
             _ => None,
         }
     }
@@ -113,6 +198,16 @@ impl From<PjrtClientError> for PjrtExecutableError {
         Self::Client(error)
     }
 }
+impl From<PjrtBufferError> for PjrtExecutableError {
+    fn from(error: PjrtBufferError) -> Self {
+        Self::Buffer(error)
+    }
+}
+impl From<PjrtEventError> for PjrtExecutableError {
+    fn from(error: PjrtEventError) -> Self {
+        Self::Event(error)
+    }
+}
 
 /// A non-`Send`, non-`Sync` loaded executable retaining its client/API lease.
 pub struct PjrtLoadedExecutable {
@@ -120,6 +215,13 @@ pub struct PjrtLoadedExecutable {
     destroy: PJRT_LoadedExecutable_Destroy,
     executable: Cell<Option<NonNull<PJRT_LoadedExecutable>>>,
     _not_send_sync: PhantomData<*mut ()>,
+}
+
+/// Owned outputs returned by one successful PJRT execution.
+#[derive(Debug)]
+pub struct PjrtExecuteResult {
+    pub outputs: Vec<Vec<PjrtBuffer>>,
+    pub device_complete_events: Option<Vec<PjrtEvent>>,
 }
 
 impl fmt::Debug for PjrtLoadedExecutable {
@@ -140,6 +242,20 @@ impl PjrtLoadedExecutable {
                 .read_extra_slot(
                     PJRT_LOADED_EXECUTABLE_DESTROY_SLOT_OFFSET,
                     PjrtClientSlot::LoadedExecutableDestroy,
+                )
+                .map_err(Into::into)
+        }
+    }
+
+    fn bind_execute(
+        client: &PjrtClient,
+    ) -> Result<PJRT_LoadedExecutable_Execute, PjrtExecutableError> {
+        // SAFETY: The caller uses the pinned API slot and exact C signature.
+        unsafe {
+            client
+                .read_extra_slot(
+                    PJRT_LOADED_EXECUTABLE_EXECUTE_SLOT_OFFSET,
+                    PjrtClientSlot::LoadedExecutableExecute,
                 )
                 .map_err(Into::into)
         }
@@ -188,6 +304,214 @@ impl PjrtLoadedExecutable {
 
     pub fn destroy(self) {
         drop(self);
+    }
+
+    /// Execute with caller-owned pointer matrices and adopt successful outputs.
+    ///
+    /// `output_lists` contains one caller-owned row per device. Each row must
+    /// contain exactly `num_outputs` entries and must be null-filled
+    /// before the call. On success every returned buffer, and every completion
+    /// event when requested, is adopted into the result. On native error all
+    /// output fields are ignored, as required by PJRT; the caller retains the
+    /// input/output storage and must not inspect native error fields.
+    ///
+    /// # Safety
+    ///
+    /// Every pointer and pointed-to array must satisfy the pinned PJRT ABI for
+    /// the duration of the call. Input buffers, options, output storage, and
+    /// non-donatable index storage must remain valid for the call. Send/recv
+    /// callback functions and their callback state, plus HLO output callback
+    /// functions, infos, and state, must outlive the execution as required by
+    /// PJRT; send/recv info lists themselves need only remain valid for the
+    /// call. Native execution must not unwind through C, and the caller must
+    /// satisfy any callback threading requirements. `num_outputs` is caller-
+    /// supplied executable metadata (this binding does not query native arity)
+    /// and every output row must have that length.
+    #[allow(clippy::too_many_arguments)]
+    pub unsafe fn execute_raw(
+        &self,
+        options: *mut PJRT_ExecuteOptions,
+        argument_lists: *const *const *mut PJRT_Buffer,
+        num_devices: usize,
+        num_args: usize,
+        num_outputs: usize,
+        output_lists: &mut [Vec<*mut PJRT_Buffer>],
+        mut device_complete_events: Option<&mut [*mut PJRT_Event]>,
+        execute_device: *mut PJRT_Device,
+    ) -> Result<PjrtExecuteResult, PjrtExecutableError> {
+        if self.as_ptr().is_null() {
+            return Err(PjrtExecutableError::InvalidInput {
+                operation: "loaded_executable_execute",
+                detail: "loaded executable has already been destroyed",
+            });
+        }
+        if output_lists.len() != num_devices {
+            return Err(PjrtExecutableError::InvalidInput {
+                operation: "loaded_executable_execute",
+                detail: "output list count does not match num_devices",
+            });
+        }
+        if num_devices != 0 && argument_lists.is_null() {
+            return Err(PjrtExecutableError::InvalidInput {
+                operation: "loaded_executable_execute",
+                detail: "nonzero num_devices with null argument_lists",
+            });
+        }
+        for row in output_lists.iter() {
+            if row.len() != num_outputs {
+                return Err(PjrtExecutableError::InvalidInput {
+                    operation: "loaded_executable_execute",
+                    detail: "output row length does not match executable output arity",
+                });
+            }
+            if row.iter().any(|buffer| !buffer.is_null()) {
+                return Err(PjrtExecutableError::InvalidInput {
+                    operation: "loaded_executable_execute",
+                    detail: "output lists must be null-filled before execution",
+                });
+            }
+        }
+        if let Some(events) = device_complete_events.as_deref() {
+            if events.len() != num_devices {
+                return Err(PjrtExecutableError::InvalidInput {
+                    operation: "loaded_executable_execute",
+                    detail: "completion event count does not match num_devices",
+                });
+            }
+            if events.iter().any(|event| !event.is_null()) {
+                return Err(PjrtExecutableError::InvalidInput {
+                    operation: "loaded_executable_execute",
+                    detail: "completion events must be null-filled before execution",
+                });
+            }
+        }
+
+        // Validate every output destructor before allowing the plugin to
+        // allocate execution results.
+        let buffer_operations = PjrtBuffer::bind_operations(&self.client)?;
+        let event_operations = if device_complete_events.is_some() {
+            Some(PjrtEvent::bind_operations(&self.client)?)
+        } else {
+            None
+        };
+        let execute = Self::bind_execute(&self.client)?;
+        let mut output_ptrs: Vec<*mut *mut PJRT_Buffer> =
+            output_lists.iter_mut().map(Vec::as_mut_ptr).collect();
+        let events_ptr = device_complete_events
+            .as_deref_mut()
+            .map_or(ptr::null_mut(), <[*mut PJRT_Event]>::as_mut_ptr);
+        let mut args = PJRT_LoadedExecutable_Execute_Args {
+            struct_size: PJRT_LOADED_EXECUTABLE_EXECUTE_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            executable: self.as_ptr(),
+            options,
+            argument_lists,
+            num_devices,
+            num_args,
+            output_lists: output_ptrs.as_mut_ptr(),
+            device_complete_events: events_ptr,
+            execute_device,
+        };
+        let result = self
+            .client
+            .call_operation(execute, &mut args, "loaded_executable_execute");
+        if let Err(error) = result {
+            // PJRT does not transfer ownership of output fields on failure.
+            return Err(PjrtExecutableError::Client(error));
+        }
+
+        let raw_events = device_complete_events.as_deref();
+        let mut seen_buffers = HashSet::new();
+        let mut seen_events = HashSet::new();
+        let malformed = output_lists
+            .iter()
+            .flat_map(|row| row.iter())
+            .any(|buffer| !buffer.is_null() && !seen_buffers.insert(*buffer as usize));
+        let malformed = malformed
+            || raw_events.is_some_and(|events| {
+                events
+                    .iter()
+                    .any(|event| !event.is_null() && !seen_events.insert(*event as usize))
+            });
+        let malformed = malformed
+            || output_lists
+                .iter()
+                .flat_map(|row| row.iter())
+                .any(|buffer| buffer.is_null())
+            || raw_events.is_some_and(|events| events.iter().any(|event| event.is_null()));
+        if malformed {
+            destroy_raw_outputs(
+                &self.client,
+                buffer_operations,
+                event_operations,
+                output_lists,
+                raw_events,
+            );
+            return Err(PjrtExecutableError::InvalidOutput {
+                operation: "loaded_executable_execute",
+                detail: "successful execution returned null or duplicate output handles",
+            });
+        }
+
+        let outputs = output_lists
+            .iter()
+            .map(|row| {
+                row.iter()
+                    .map(|buffer| unsafe {
+                        PjrtBuffer::from_raw_with_operations(
+                            &self.client,
+                            *buffer,
+                            buffer_operations,
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .collect::<Result<Vec<_>, _>>()?;
+        let device_complete_events = raw_events
+            .map(|events| {
+                events
+                    .iter()
+                    .map(|event| unsafe {
+                        PjrtEvent::from_raw_with_operations(
+                            &self.client,
+                            *event,
+                            event_operations.expect("event operations for event outputs"),
+                        )
+                    })
+                    .collect::<Result<Vec<_>, _>>()
+            })
+            .transpose()?;
+        Ok(PjrtExecuteResult {
+            outputs,
+            device_complete_events,
+        })
+    }
+}
+
+fn destroy_raw_outputs(
+    client: &PjrtClient,
+    buffer_operations: PjrtBufferOperations,
+    event_operations: Option<PjrtEventOperations>,
+    output_lists: &[Vec<*mut PJRT_Buffer>],
+    events: Option<&[*mut PJRT_Event]>,
+) {
+    let mut seen = HashSet::new();
+    for buffer in output_lists.iter().flat_map(|row| row.iter()).copied() {
+        if !buffer.is_null() && seen.insert(buffer as usize) {
+            // SAFETY: The successful call transferred each non-null output;
+            // duplicate suppression prevents double-destroy on malformed data.
+            unsafe { PjrtBuffer::destroy_raw_with_operations(client, buffer, buffer_operations) };
+        }
+    }
+    let Some(event_operations) = event_operations else {
+        return;
+    };
+    let mut seen = HashSet::new();
+    for event in events.into_iter().flatten().copied() {
+        if !event.is_null() && seen.insert(event as usize) {
+            // SAFETY: The successful call transferred each non-null event.
+            unsafe { PjrtEvent::destroy_raw_with_operations(client, event, event_operations) };
+        }
     }
 }
 
