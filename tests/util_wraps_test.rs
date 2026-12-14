@@ -13,6 +13,7 @@ struct State {
     events: Vec<String>,
     values: HashMap<String, CoreIrValue>,
     fail: Option<(String, SourceErrorClass)>,
+    falsey_doc: bool,
 }
 
 struct Callable {
@@ -60,6 +61,9 @@ impl CallableWrapsProvider for Callable {
     ) -> Result<CoreIrValue, SourceError> {
         self.event(format!("get:{name}"))?;
         if self.role == "wrapped" {
+            if name == "__doc__" && self.state.lock().expect("state lock").falsey_doc {
+                return Ok(Arc::new(String::new()));
+            }
             return Ok(match name {
                 "__doc__" => Arc::new("original doc".to_owned()),
                 "__annotations__" => Arc::new(IndexMap::<String, CoreIrValue>::new()),
@@ -210,7 +214,7 @@ fn wraps_swallows_source_exception_after_partial_mutation() {
 }
 
 #[test]
-fn wraps_does_not_swallow_non_exception_warning() {
+fn wraps_swallows_runtime_warning_as_source_exception() {
     let (wrapped, target, state) = values();
     state.lock().expect("state lock").fail =
         Some(("format:name".to_owned(), SourceErrorClass::RuntimeWarning));
@@ -221,11 +225,8 @@ fn wraps_does_not_swallow_non_exception_warning() {
         IndexMap::new(),
     )
     .apply(Arc::clone(&target));
-    let error = match result {
-        Ok(_) => panic!("RuntimeWarning must escape the source Exception boundary"),
-        Err(error) => error,
-    };
-    assert_eq!(error.class, SourceErrorClass::RuntimeWarning);
+    let result = result.expect("RuntimeWarning is swallowed by source Exception");
+    assert!(Arc::ptr_eq(&result, &target));
     assert!(
         !state
             .lock()
@@ -233,6 +234,50 @@ fn wraps_does_not_swallow_non_exception_warning() {
             .values
             .contains_key("target:__name__")
     );
+}
+
+#[test]
+fn wraps_provider_owns_falsey_doc_and_non_attribute_failures_are_swallowed() {
+    let (wrapped, target, state) = values();
+    state.lock().expect("state lock").falsey_doc = true;
+    let result = wraps(Arc::clone(&wrapped), None, None, IndexMap::new())
+        .apply(Arc::clone(&target))
+        .expect("falsey doc");
+    assert!(Arc::ptr_eq(&result, &target));
+    assert_eq!(
+        string_value(
+            state
+                .lock()
+                .expect("state lock")
+                .values
+                .get("target:__doc__")
+                .expect("doc")
+        ),
+        ""
+    );
+
+    let (wrapped, target, state) = values();
+    state.lock().expect("state lock").fail =
+        Some(("get:__doc__".to_owned(), SourceErrorClass::ProviderError));
+    let result = wraps(Arc::clone(&wrapped), None, None, IndexMap::new())
+        .apply(Arc::clone(&target))
+        .expect("provider Exception is swallowed");
+    assert!(Arc::ptr_eq(&result, &target));
+    assert_eq!(
+        &state.lock().expect("state lock").events,
+        &["attr:__name__", "get:__doc__"]
+    );
+}
+
+#[test]
+fn wraps_borrowed_provider_forwarding_preserves_identity() {
+    let (wrapped, target, _) = values();
+    let wrapped_ref = Arc::new(&*wrapped);
+    let target_ref = Arc::new(&*target);
+    let result = wraps(wrapped_ref, None, None, IndexMap::new())
+        .apply(Arc::clone(&target_ref))
+        .expect("borrowed provider");
+    assert!(Arc::ptr_eq(&result, &target_ref));
 }
 
 #[test]
