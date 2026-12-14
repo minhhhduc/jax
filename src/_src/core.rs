@@ -944,6 +944,27 @@ pub trait TraceIntrospectionProvider: TraceStateProvider {
     fn trace_stack_str(&self, stack: &[Self::Value]) -> Result<String, SourceError>;
 }
 
+/// Required provider operations for the source axis-environment queries.
+///
+/// The provider owns the opaque `axis_sizes` mapping and its protocol
+/// behavior.  The helpers deliberately read the context axis environment and
+/// its `axis_sizes` attribute exactly once per operation.
+pub trait AxisEnvIntrospectionProvider: TraceStateProvider {
+    type AxisSizes;
+
+    fn axis_sizes(&self, axis_env: &Self::Value) -> Result<Self::AxisSizes, SourceError>;
+    fn axis_sizes_truthy(&self, axis_sizes: &Self::AxisSizes) -> Result<bool, SourceError>;
+    fn axis_sizes_keys(
+        &self,
+        axis_sizes: &Self::AxisSizes,
+    ) -> Result<Vec<Self::Value>, SourceError>;
+    fn axis_size(
+        &self,
+        axis_env: &Self::Value,
+        axis_name: &Self::Value,
+    ) -> Result<Self::Value, SourceError>;
+}
+
 /// Required provider operations for the source axis-environment scopes.
 ///
 /// Axis names and name/size pairs stay opaque to the core layer so a native
@@ -1755,6 +1776,48 @@ pub fn get_axis_env<P: TraceStateProvider>(
     context: &TracingContext<P>,
 ) -> Result<P::Value, ConfigError<P::Error>> {
     context.axis_env()
+}
+
+/// Whether the current axis environment has any named axes.
+pub fn nonempty_axis_env<P: AxisEnvIntrospectionProvider>(
+    context: &TracingContext<P>,
+) -> Result<bool, TraceContextError<P::Error>> {
+    let axis_env = context.axis_env().map_err(TraceContextError::Config)?;
+    let axis_sizes = context
+        .provider
+        .axis_sizes(&axis_env)
+        .map_err(TraceContextError::Source)?;
+    context
+        .provider
+        .axis_sizes_truthy(&axis_sizes)
+        .map_err(TraceContextError::Source)
+}
+
+/// Return axis names in the source mapping's insertion order.
+pub fn unsafe_get_axis_names<P: AxisEnvIntrospectionProvider>(
+    context: &TracingContext<P>,
+) -> Result<Vec<P::Value>, TraceContextError<P::Error>> {
+    let axis_env = context.axis_env().map_err(TraceContextError::Config)?;
+    let axis_sizes = context
+        .provider
+        .axis_sizes(&axis_env)
+        .map_err(TraceContextError::Source)?;
+    context
+        .provider
+        .axis_sizes_keys(&axis_sizes)
+        .map_err(TraceContextError::Source)
+}
+
+/// Return one axis size through the provider's source `axis_size` operation.
+pub fn axis_frame<P: AxisEnvIntrospectionProvider>(
+    context: &TracingContext<P>,
+    axis_name: &P::Value,
+) -> Result<P::Value, TraceContextError<P::Error>> {
+    let axis_env = context.axis_env().map_err(TraceContextError::Config)?;
+    context
+        .provider
+        .axis_size(&axis_env, axis_name)
+        .map_err(TraceContextError::Source)
 }
 
 /// Whether the tracing state is empty or already at the top-level context.
