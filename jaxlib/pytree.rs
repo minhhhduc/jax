@@ -99,6 +99,8 @@ pub trait PyTreeKeyProtocol: Any {
     fn as_any(&self) -> &dyn Any;
     fn compare(&self, other: &dyn PyTreeKeyProtocol) -> Result<Ordering, PyTreeError>;
     fn equals(&self, other: &dyn PyTreeKeyProtocol) -> Result<bool, PyTreeError>;
+    /// Python's `!=` is independent of `==`; the source PyTreeDef uses it.
+    fn not_equals(&self, other: &dyn PyTreeKeyProtocol) -> Result<bool, PyTreeError>;
     fn repr(&self) -> String;
 }
 
@@ -124,6 +126,10 @@ impl PyTreeKey {
 
     pub fn equals(&self, other: &Self) -> Result<bool, PyTreeError> {
         self.0.equals(other.0.as_ref())
+    }
+
+    pub fn not_equals(&self, other: &Self) -> Result<bool, PyTreeError> {
+        self.0.not_equals(other.0.as_ref())
     }
 
     pub fn repr(&self) -> String {
@@ -161,6 +167,13 @@ impl PyTreeKeyProtocol for StringKey {
             .is_some_and(|other| self.0 == other.0))
     }
 
+    fn not_equals(&self, other: &dyn PyTreeKeyProtocol) -> Result<bool, PyTreeError> {
+        Ok(other
+            .as_any()
+            .downcast_ref::<Self>()
+            .is_none_or(|other| self.0 != other.0))
+    }
+
     fn repr(&self) -> String {
         format!("{:?}", self.0)
     }
@@ -190,6 +203,13 @@ impl PyTreeKeyProtocol for I64Key {
             .as_any()
             .downcast_ref::<Self>()
             .is_some_and(|other| self.0 == other.0))
+    }
+
+    fn not_equals(&self, other: &dyn PyTreeKeyProtocol) -> Result<bool, PyTreeError> {
+        Ok(other
+            .as_any()
+            .downcast_ref::<Self>()
+            .is_none_or(|other| self.0 != other.0))
     }
 
     fn repr(&self) -> String {
@@ -526,7 +546,7 @@ impl PyTreeDef {
                 return Ok(false);
             }
             for (a, b) in left.dict_keys.iter().zip(&right.dict_keys) {
-                if !a.equals(b)? {
+                if a.not_equals(b)? {
                     return Ok(false);
                 }
             }

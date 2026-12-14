@@ -126,6 +126,9 @@ impl PyTreeKeyProtocol for FailingKey {
     fn equals(&self, _other: &dyn PyTreeKeyProtocol) -> Result<bool, PyTreeError> {
         Ok(false)
     }
+    fn not_equals(&self, _other: &dyn PyTreeKeyProtocol) -> Result<bool, PyTreeError> {
+        Ok(true)
+    }
     fn repr(&self) -> String {
         "<failing-key>".to_owned()
     }
@@ -376,6 +379,12 @@ impl PyTreeKeyProtocol for TieKey {
             .downcast_ref::<Self>()
             .is_some_and(|other| self.0 == other.0))
     }
+    fn not_equals(&self, other: &dyn PyTreeKeyProtocol) -> Result<bool, PyTreeError> {
+        Ok(other
+            .as_any()
+            .downcast_ref::<Self>()
+            .is_none_or(|other| self.0 != other.0))
+    }
     fn repr(&self) -> String {
         self.0.to_string()
     }
@@ -414,6 +423,12 @@ impl PyTreeKeyProtocol for EqualityFailure {
             "equality failed",
         ))
     }
+    fn not_equals(&self, _other: &dyn PyTreeKeyProtocol) -> Result<bool, PyTreeError> {
+        Err(PyTreeError::new(
+            PyTreeErrorClass::TypeError,
+            "not-equality failed",
+        ))
+    }
     fn repr(&self) -> String {
         "<equality-failure>".to_owned()
     }
@@ -429,7 +444,47 @@ fn treedef_equality_does_not_suppress_key_errors() {
     let (_, right) = flatten(&PyTreeRegistry::new(), &tree).unwrap();
     let error = left.try_eq(&right).unwrap_err();
     assert_eq!(error.class(), PyTreeErrorClass::TypeError);
-    assert_eq!(error.message(), "equality failed");
+    assert_eq!(error.message(), "not-equality failed");
+}
+
+struct DifferentNotEqual(u8);
+impl PyTreeKeyProtocol for DifferentNotEqual {
+    fn as_any(&self) -> &dyn Any {
+        self
+    }
+    fn compare(&self, other: &dyn PyTreeKeyProtocol) -> Result<Ordering, PyTreeError> {
+        Ok(self.0.cmp(
+            &other
+                .as_any()
+                .downcast_ref::<Self>()
+                .map_or(self, |other| other)
+                .0,
+        ))
+    }
+    fn equals(&self, _other: &dyn PyTreeKeyProtocol) -> Result<bool, PyTreeError> {
+        Ok(true)
+    }
+    fn not_equals(&self, _other: &dyn PyTreeKeyProtocol) -> Result<bool, PyTreeError> {
+        Ok(true)
+    }
+    fn repr(&self) -> String {
+        self.0.to_string()
+    }
+}
+
+#[test]
+fn treedef_equality_uses_distinct_not_equal_protocol() {
+    let left = PyTreeValue::dict(vec![(
+        PyTreeKey::new(DifferentNotEqual(1)),
+        PyTreeValue::leaf(1_u8),
+    )]);
+    let right = PyTreeValue::dict(vec![(
+        PyTreeKey::new(DifferentNotEqual(1)),
+        PyTreeValue::leaf(1_u8),
+    )]);
+    let (_, left) = flatten(&PyTreeRegistry::new(), &left).unwrap();
+    let (_, right) = flatten(&PyTreeRegistry::new(), &right).unwrap();
+    assert!(!left.try_eq(&right).unwrap());
 }
 
 struct ReorderState {
@@ -472,6 +527,12 @@ impl PyTreeKeyProtocol for ReorderKey {
             handle.borrow_mut().reverse();
         }
         Ok(self.id == other.id)
+    }
+    fn not_equals(&self, other: &dyn PyTreeKeyProtocol) -> Result<bool, PyTreeError> {
+        Ok(other
+            .as_any()
+            .downcast_ref::<Self>()
+            .is_none_or(|other| self.id != other.id))
     }
     fn repr(&self) -> String {
         self.id.to_string()
