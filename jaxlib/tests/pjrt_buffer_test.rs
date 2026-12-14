@@ -120,6 +120,12 @@ impl Fixture {
         unsafe { set(enabled as i32) };
     }
 
+    unsafe fn set_null_copy_to_device(&self, enabled: bool) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set = unsafe { self.function(b"pjrt_buffer_fixture_set_null_copy_to_device\0") };
+        unsafe { set(enabled as i32) };
+    }
+
     unsafe fn set_null_event_slots(&self, mask: i32) {
         type Set = unsafe extern "C" fn(i32);
         let set: Set = unsafe { self.function(b"pjrt_buffer_fixture_set_null_event_slots\0") };
@@ -129,6 +135,12 @@ impl Fixture {
     unsafe fn buffer(&self) -> *mut PJRT_Buffer {
         type Get = unsafe extern "C" fn() -> *mut PJRT_Buffer;
         let get: Get = unsafe { self.function(b"pjrt_buffer_fixture_buffer\0") };
+        unsafe { get() }
+    }
+
+    unsafe fn device(&self) -> *mut jaxlib::pjrt_client::PJRT_Device {
+        type Get = unsafe extern "C" fn() -> *mut jaxlib::pjrt_client::PJRT_Device;
+        let get: Get = unsafe { self.function(b"pjrt_buffer_fixture_device\0") };
         unsafe { get() }
     }
 
@@ -179,6 +191,7 @@ fn buffer_probe_constants_match_pinned_header() {
     assert_eq!(PJRT_BUFFER_READY_EVENT_ARGS_SIZE, 32);
     assert_eq!(PJRT_BUFFER_IS_ON_CPU_ARGS_SIZE, 25);
     assert_eq!(PJRT_BUFFER_DEVICE_ARGS_SIZE, 32);
+    assert_eq!(PJRT_BUFFER_COPY_TO_DEVICE_ARGS_SIZE, 40);
     assert_eq!(PJRT_BUFFER_TO_HOST_BUFFER_ARGS_SIZE, 56);
     assert_eq!(PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_ARGS_SIZE, 120);
     unsafe {
@@ -220,6 +233,10 @@ fn buffer_probe_constants_match_pinned_header() {
                 b"pjrt_buffer_fixture_buffer_device_slot_offset\0".as_slice(),
                 PJRT_BUFFER_DEVICE_SLOT_OFFSET,
             ),
+            (
+                b"pjrt_buffer_fixture_buffer_copy_to_device_slot_offset\0".as_slice(),
+                PJRT_BUFFER_COPY_TO_DEVICE_SLOT_OFFSET,
+            ),
         ] {
             let probe: Size = fixture.function(name);
             assert_eq!(probe(), value);
@@ -240,7 +257,132 @@ fn buffer_probe_constants_match_pinned_header() {
             fixture.size_symbol(b"pjrt_buffer_fixture_buffer_to_host_buffer_args_size\0"),
             PJRT_BUFFER_TO_HOST_BUFFER_ARGS_SIZE
         );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_buffer_copy_to_device_slot_offset\0"),
+            PJRT_BUFFER_COPY_TO_DEVICE_SLOT_OFFSET
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_buffer_copy_to_device_args_size\0"),
+            PJRT_BUFFER_COPY_TO_DEVICE_ARGS_SIZE
+        );
     }
+}
+
+#[test]
+fn buffer_copy_to_device_adopts_destination_and_retains_client_lease() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (mut loader, client) = client_and_loader(&fixture);
+    let source = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+    let destination_device = unsafe { fixture.device() };
+    let destination = unsafe { source.copy_to_device_raw(destination_device) }.unwrap();
+    assert_eq!(destination.dimensions().unwrap(), vec![2, 3, 4]);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_buffer_copy_to_device_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.pointer_symbol::<PJRT_Buffer>(b"pjrt_buffer_fixture_last_copy_source\0") },
+        source.as_ptr()
+    );
+    assert_eq!(
+        unsafe {
+            fixture.pointer_symbol::<jaxlib::pjrt_client::PJRT_Device>(
+                b"pjrt_buffer_fixture_last_copy_device\0",
+            )
+        },
+        destination_device
+    );
+    drop(source);
+    client.destroy();
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_client_destroy_calls\0") },
+        0
+    );
+    drop(destination);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_client_destroy_calls\0") },
+        1
+    );
+    loader.close().unwrap();
+}
+
+#[test]
+fn buffer_copy_to_device_ignores_errors_and_rejects_malformed_or_missing_slots() {
+    for mode in [17, 18] {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+        }
+        let (mut loader, client) = client_and_loader(&fixture);
+        let source = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+        let error = unsafe { source.copy_to_device_raw(fixture.device()) }.unwrap_err();
+        if mode == 17 {
+            assert!(matches!(error, PjrtBufferError::Client(_)));
+        } else {
+            assert!(matches!(
+                error,
+                PjrtBufferError::InvalidOutput {
+                    operation: "buffer_copy_to_device",
+                    ..
+                }
+            ));
+        }
+        assert_eq!(
+            unsafe { fixture.count(b"pjrt_buffer_fixture_destroy_calls\0") },
+            0
+        );
+        drop(source);
+        client.destroy();
+        loader.close().unwrap();
+    }
+
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_null_copy_to_device(true);
+    }
+    let (mut loader, client) = client_and_loader(&fixture);
+    let source = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+    let error = unsafe { source.copy_to_device_raw(fixture.device()) }.unwrap_err();
+    assert!(matches!(
+        error,
+        PjrtBufferError::Api(PjrtBufferApiError::NullFunctionPointer {
+            slot: PjrtBufferSlot::CopyToDevice
+        })
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_buffer_copy_to_device_calls\0") },
+        0
+    );
+    drop(source);
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn buffer_copy_to_device_validates_input_and_deleted_source_before_foreign_call() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (mut loader, client) = client_and_loader(&fixture);
+    let source = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+    let error = unsafe { source.copy_to_device_raw(std::ptr::null_mut()) }.unwrap_err();
+    assert!(matches!(error, PjrtBufferError::InvalidInput { .. }));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_buffer_copy_to_device_calls\0") },
+        0
+    );
+    source.delete().unwrap();
+    let error = unsafe { source.copy_to_device_raw(fixture.device()) }.unwrap_err();
+    assert!(matches!(error, PjrtBufferError::Deleted { .. }));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_buffer_copy_to_device_calls\0") },
+        0
+    );
+    drop(source);
+    client.destroy();
+    loader.close().unwrap();
 }
 
 #[test]

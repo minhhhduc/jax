@@ -789,10 +789,12 @@ impl PjrtLoadedExecutable {
     ///
     /// # Safety
     ///
-    /// The `options`, `argument_lists`, `execute_device`, and native callback
-    /// state must satisfy the [`Self::execute_raw`] contract for the duration
-    /// of the call. `num_devices` and `num_args` must describe those caller-
-    /// owned pointer matrices.
+    /// The `options` pointer, argument/output pointer matrices, and callback
+    /// info arrays must remain valid for the native call. Callback functions,
+    /// callback infos, and their captured state must remain valid until the
+    /// asynchronous execution completes, as required by [`Self::execute_raw`].
+    /// `num_devices` and `num_args` must describe the caller-owned matrices;
+    /// `execute_device` must remain valid for the native call.
     pub unsafe fn execute_with_outputs_raw(
         &self,
         options: *mut PJRT_ExecuteOptions,
