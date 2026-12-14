@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::fmt;
 use std::rc::Rc;
@@ -7,23 +7,54 @@ use std::sync::Arc;
 
 use jax::_src::config::{Config, ConfigMetadata, NativeConfigProvider, NativeSlot};
 use jax::_src::core::{
-    AxisEnvProvider, TraceLeakProvider, TraceStateProvider, TraceWeakRefProvider, tracing_context,
+    AxisEnvProvider, SourceError, SourceErrorClass, TraceContextError, TraceIntrospectionProvider,
+    TraceLeakProvider, TraceStateProvider, TraceWeakRefProvider, tracing_context,
 };
 use jax::_src::util::{HashProtocol, HashableWrapper};
 
 #[derive(Clone, Debug)]
 enum Value {
     Object(Rc<String>),
+    ParentProbe(Rc<String>, Rc<ProbeDrop>),
     Weak(Rc<String>),
     WeakRef(Weak<String>),
     None(Rc<()>),
     Leaks(bool),
 }
 
+#[derive(Debug)]
+struct ProbeDrop {
+    events: Rc<RefCell<Vec<&'static str>>>,
+}
+
+impl Drop for ProbeDrop {
+    fn drop(&mut self) {
+        self.events.borrow_mut().push("drop");
+    }
+}
+
+struct RecursionGuard {
+    budget: Rc<RefCell<Option<usize>>>,
+    events: Rc<RefCell<Vec<String>>>,
+    id: usize,
+}
+
+impl Drop for RecursionGuard {
+    fn drop(&mut self) {
+        self.events.borrow_mut().push(format!("drop:{}", self.id));
+        if let Some(budget) = self.budget.borrow_mut().as_mut() {
+            *budget += 1;
+        }
+    }
+}
+
 impl PartialEq for Value {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
             (Self::Object(left), Self::Object(right)) => left == right,
+            (Self::ParentProbe(left, _), Self::ParentProbe(right, _)) => left == right,
+            (Self::Object(left), Self::ParentProbe(right, _))
+            | (Self::ParentProbe(left, _), Self::Object(right)) => left == right,
             (Self::Weak(left), Self::Weak(right)) => left == right,
             (Self::WeakRef(left), Self::WeakRef(right)) => left.ptr_eq(right),
             (Self::None(left), Self::None(right)) => Rc::ptr_eq(left, right),
@@ -56,6 +87,12 @@ struct ProviderState {
     names: Vec<String>,
     metadata: Vec<ConfigMetadata>,
     events: Vec<String>,
+    parent_edges: Vec<(Rc<String>, Rc<String>)>,
+    parent_sequence: Vec<Option<Rc<String>>>,
+    parent_lookup_count: usize,
+    parent_fail_after: Option<usize>,
+    stack_text: Option<String>,
+    introspection_error: Option<SourceErrorClass>,
     fail_weak: bool,
     fail_trace_weak: bool,
     fail_weak_equal: bool,
@@ -67,12 +104,20 @@ struct ProviderState {
 
 struct Provider {
     state: RefCell<ProviderState>,
+    probe_order: Rc<RefCell<Vec<&'static str>>>,
+    recursion_budget: Rc<RefCell<Option<usize>>>,
+    recursion_events: Rc<RefCell<Vec<String>>>,
+    next_recursion_id: Cell<usize>,
 }
 
 impl Provider {
     fn new() -> Self {
         Self {
             state: RefCell::new(ProviderState::default()),
+            probe_order: Rc::new(RefCell::new(Vec::new())),
+            recursion_budget: Rc::new(RefCell::new(None)),
+            recursion_events: Rc::new(RefCell::new(Vec::new())),
+            next_recursion_id: Cell::new(0),
         }
     }
 
@@ -114,6 +159,54 @@ impl Provider {
 
     fn record(&self, event: impl Into<String>) {
         self.state.borrow_mut().events.push(event.into());
+    }
+
+    fn set_parent(&self, child: &Value, parent: &Value) {
+        let child = value_identity(child);
+        let parent = value_identity(parent);
+        self.state.borrow_mut().parent_edges.push((child, parent));
+    }
+
+    fn set_stack_text(&self, text: impl Into<String>) {
+        self.state.borrow_mut().stack_text = Some(text.into());
+    }
+
+    fn set_introspection_error(&self, class: Option<SourceErrorClass>) {
+        self.state.borrow_mut().introspection_error = class;
+    }
+
+    fn set_parent_sequence(&self, sequence: Vec<Option<Value>>) {
+        let mut state = self.state.borrow_mut();
+        state.parent_sequence = sequence
+            .into_iter()
+            .rev()
+            .map(|value| value.map(|value| value_identity(&value)))
+            .collect();
+        state.parent_lookup_count = 0;
+    }
+
+    fn set_parent_fail_after(&self, count: Option<usize>) {
+        let mut state = self.state.borrow_mut();
+        state.parent_fail_after = count;
+        state.parent_lookup_count = 0;
+    }
+
+    fn set_recursion_budget(&self, budget: Option<usize>) {
+        *self.recursion_budget.borrow_mut() = budget;
+        self.recursion_events.borrow_mut().clear();
+        self.next_recursion_id.set(0);
+    }
+
+    fn recursion_events(&self) -> Vec<String> {
+        self.recursion_events.borrow().clone()
+    }
+
+    fn recursion_budget(&self) -> Option<usize> {
+        *self.recursion_budget.borrow()
+    }
+
+    fn probe_order(&self) -> Vec<&'static str> {
+        self.probe_order.borrow().clone()
     }
 }
 
@@ -239,6 +332,9 @@ impl TraceStateProvider for Provider {
         self.record("same_identity");
         Ok(match (left, right) {
             (Value::Object(left), Value::Object(right))
+            | (Value::Object(left), Value::ParentProbe(right, _))
+            | (Value::ParentProbe(left, _), Value::Object(right))
+            | (Value::ParentProbe(left, _), Value::ParentProbe(right, _))
             | (Value::Weak(left), Value::Weak(right)) => Rc::ptr_eq(left, right),
             (Value::WeakRef(left), Value::WeakRef(right)) => left.ptr_eq(right),
             (Value::None(left), Value::None(right)) => Rc::ptr_eq(left, right),
@@ -328,6 +424,83 @@ impl TraceWeakRefProvider for Provider {
     }
 }
 
+impl TraceIntrospectionProvider for Provider {
+    type TraceRecursionGuard = RecursionGuard;
+
+    fn trace_recursion_enter(&self) -> Result<Self::TraceRecursionGuard, SourceError> {
+        let id = self.next_recursion_id.get();
+        self.next_recursion_id.set(id + 1);
+        self.recursion_events
+            .borrow_mut()
+            .push(format!("enter:{id}"));
+        let mut budget = self.recursion_budget.borrow_mut();
+        if let Some(remaining) = budget.as_mut() {
+            if *remaining == 0 {
+                return Err(SourceError::new(
+                    SourceErrorClass::RecursionError,
+                    "maximum recursion depth exceeded",
+                ));
+            }
+            *remaining -= 1;
+        }
+        drop(budget);
+        Ok(RecursionGuard {
+            budget: Rc::clone(&self.recursion_budget),
+            events: Rc::clone(&self.recursion_events),
+            id,
+        })
+    }
+
+    fn trace_parent_lookup(&self, trace: &Self::Value) -> Result<Self::Value, SourceError> {
+        self.probe_order.borrow_mut().push("lookup");
+        self.record("parent_lookup");
+        if let Some(class) = self.state.borrow().introspection_error {
+            return Err(SourceError::new(class, "trace introspection failed"));
+        }
+        let identity = value_identity(trace);
+        let parent = {
+            let mut state = self.state.borrow_mut();
+            let lookup_count = state.parent_lookup_count;
+            state.parent_lookup_count += 1;
+            if state.parent_fail_after == Some(lookup_count) {
+                return Err(SourceError::new(
+                    SourceErrorClass::RuntimeError,
+                    "trace parent lookup failed",
+                ));
+            }
+            state.parent_sequence.pop().or_else(|| {
+                state
+                    .parent_edges
+                    .iter()
+                    .find(|(child, _)| Rc::ptr_eq(child, &identity))
+                    .map(|(_, parent)| Some(Rc::clone(parent)))
+            })
+        };
+        let Some(parent) = parent.flatten() else {
+            return Err(SourceError::new(
+                SourceErrorClass::AttributeError,
+                "parent_trace unavailable",
+            ));
+        };
+        Ok(Value::ParentProbe(
+            parent,
+            Rc::new(ProbeDrop {
+                events: Rc::clone(&self.probe_order),
+            }),
+        ))
+    }
+
+    fn trace_stack_str(&self, stack: &[Self::Value]) -> Result<String, SourceError> {
+        if let Some(text) = self.state.borrow().stack_text.clone() {
+            return Ok(text);
+        }
+        Ok(format!(
+            "[{}]",
+            stack.iter().map(value_name).collect::<Vec<_>>().join(", ")
+        ))
+    }
+}
+
 impl TraceLeakProvider for Provider {
     fn check_tracer_leaks_enabled(&self) -> Result<bool, Self::Error> {
         self.record("check_leaks");
@@ -373,6 +546,21 @@ impl TraceLeakProvider for Provider {
 
 fn object(name: &str) -> Value {
     Value::Object(Rc::new(name.to_owned()))
+}
+
+fn value_identity(value: &Value) -> Rc<String> {
+    match value {
+        Value::Object(value) => Rc::clone(value),
+        Value::ParentProbe(value, guard) => {
+            let _ = guard;
+            Rc::clone(value)
+        }
+        _ => panic!("expected trace object"),
+    }
+}
+
+fn value_name(value: &Value) -> String {
+    value_identity(value).as_str().to_owned()
 }
 
 #[allow(clippy::arc_with_non_send_sync)]
@@ -881,4 +1069,143 @@ fn take_current_trace_constructor_macro_evaluates_context_once() {
     assert_eq!(*calls.borrow(), 1);
     manager.enter().unwrap();
     manager.exit(None, None, None).unwrap();
+}
+
+#[test]
+fn unsafe_trace_stack_preserves_recursive_order_getter_lifetimes_and_attr_errors() {
+    let (provider, context, _, _) = context();
+    let root = object("root");
+    let parent = object("parent");
+    let child = object("child");
+    provider.set_parent(&child, &parent);
+    provider.set_parent(&parent, &root);
+    provider.clear_events();
+
+    let stack = jax::_src::core::unsafe_get_trace_stack(&context, &child).unwrap();
+    assert_eq!(
+        stack.iter().map(value_name).collect::<Vec<_>>(),
+        ["root", "parent", "child"]
+    );
+    assert_eq!(
+        provider
+            .events()
+            .into_iter()
+            .filter(|event| event == "parent_lookup")
+            .count(),
+        5
+    );
+    // The first hasattr result is gone before the second getter.  The two
+    // second-getter values remain alive in the returned stack until it drops.
+    assert_eq!(
+        provider.probe_order(),
+        [
+            "lookup", "drop", "lookup", "lookup", "drop", "lookup", "lookup"
+        ]
+    );
+    drop(stack);
+    assert_eq!(
+        provider.probe_order(),
+        [
+            "lookup", "drop", "lookup", "lookup", "drop", "lookup", "lookup", "drop", "drop"
+        ]
+    );
+
+    let missing = jax::macros::_src::core::unsafe_get_trace_stack!(&context, &root).unwrap();
+    assert_eq!(missing.iter().map(value_name).collect::<Vec<_>>(), ["root"]);
+}
+
+#[test]
+fn unsafe_trace_stack_uses_provider_recursion_policy_and_attr_errors() {
+    let (provider, context, _, _) = context();
+    let trace = object("trace");
+    provider.set_introspection_error(Some(SourceErrorClass::RuntimeError));
+    let error = jax::_src::core::unsafe_get_trace_stack(&context, &trace).unwrap_err();
+    assert!(matches!(
+        error,
+        TraceContextError::Source(SourceError {
+            class: SourceErrorClass::RuntimeError,
+            ..
+        })
+    ));
+
+    provider.set_introspection_error(None);
+    provider.set_parent_sequence(vec![
+        Some(trace.clone()),
+        Some(trace.clone()),
+        Some(trace.clone()),
+        Some(trace.clone()),
+        None,
+    ]);
+    provider.set_recursion_budget(Some(4));
+    provider.clear_events();
+    let stack = jax::macros::_src::core::unsafe_get_trace_stack!(&context, &trace).unwrap();
+    assert_eq!(
+        stack.iter().map(value_name).collect::<Vec<_>>(),
+        ["trace", "trace", "trace"]
+    );
+    assert_eq!(provider.recursion_budget(), Some(4));
+    assert!(
+        !provider
+            .events()
+            .iter()
+            .any(|event| event == "same_identity")
+    );
+    assert_eq!(
+        provider.recursion_events(),
+        [
+            "enter:0", "enter:1", "enter:2", "drop:2", "drop:1", "drop:0"
+        ]
+    );
+
+    provider.set_parent_sequence(vec![Some(trace.clone()), Some(trace.clone())]);
+    provider.set_parent_fail_after(Some(2));
+    provider.set_recursion_budget(None);
+    let error = jax::_src::core::unsafe_get_trace_stack(&context, &trace).unwrap_err();
+    assert!(matches!(
+        error,
+        TraceContextError::Source(SourceError {
+            class: SourceErrorClass::RuntimeError,
+            ..
+        })
+    ));
+    assert_eq!(
+        provider.recursion_events(),
+        ["enter:0", "enter:1", "drop:1", "drop:0"]
+    );
+
+    provider.set_parent_sequence(vec![
+        Some(trace.clone()),
+        Some(trace.clone()),
+        Some(trace.clone()),
+        Some(trace.clone()),
+    ]);
+    provider.set_parent_fail_after(None);
+    provider.set_recursion_budget(Some(2));
+    let error = jax::macros::_src::core::unsafe_get_trace_stack!(&context, &trace).unwrap_err();
+    assert!(matches!(
+        error,
+        TraceContextError::Source(SourceError {
+            class: SourceErrorClass::RecursionError,
+            ..
+        })
+    ));
+    assert_eq!(provider.recursion_budget(), Some(2));
+    assert_eq!(
+        provider.recursion_events(),
+        ["enter:0", "enter:1", "enter:2", "drop:1", "drop:0"]
+    );
+}
+
+#[test]
+fn unsafe_trace_marker_queries_use_provider_str_and_function_macro_parity() {
+    let (provider, context, _, _) = context();
+    let trace = object("custom-trace");
+    context.set_trace(Some(trace)).unwrap();
+
+    provider.set_stack_text("['custom DynamicJaxprTrace text']");
+    assert!(jax::_src::core::unsafe_am_i_under_a_jit(&context).unwrap());
+    provider.set_stack_text("['BatchTrace']");
+    assert!(jax::macros::_src::core::unsafe_am_i_under_a_vmap!(&context).unwrap());
+    provider.set_stack_text("['custom trace']");
+    assert!(!jax::macros::_src::core::unsafe_am_i_under_a_jit!(&context).unwrap());
 }

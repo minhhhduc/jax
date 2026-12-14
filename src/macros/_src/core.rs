@@ -202,6 +202,21 @@ macro_rules! unsafe_get_current_trace {
 }
 
 #[macro_export]
+macro_rules! unsafe_get_trace_stack {
+    ($context:expr, $trace:expr $(,)?) => {{ $crate::_src::core::unsafe_get_trace_stack($context, $trace) }};
+}
+
+#[macro_export]
+macro_rules! unsafe_am_i_under_a_jit {
+    ($context:expr $(,)?) => {{ $crate::_src::core::unsafe_am_i_under_a_jit($context) }};
+}
+
+#[macro_export]
+macro_rules! unsafe_am_i_under_a_vmap {
+    ($context:expr $(,)?) => {{ $crate::_src::core::unsafe_am_i_under_a_vmap($context) }};
+}
+
+#[macro_export]
 macro_rules! find_top_trace {
     ($context:expr, $ignored:expr $(,)?) => {{ $crate::_src::core::find_top_trace($context, $ignored) }};
 }
@@ -278,5 +293,6 @@ pub use crate::{
     primitive_to_lojax, remove_explicit_mesh_axis_names, reset_trace_state, set_current_trace,
     subjaxprs, take_current_trace, trace_new, trace_process_custom_jvp_call,
     trace_process_custom_vjp_call, trace_process_primitive, trace_stage_value, trace_state_clean,
-    trace_tag, trace_weak, tracing_context, unsafe_get_current_trace,
+    trace_tag, trace_weak, tracing_context, unsafe_am_i_under_a_jit, unsafe_am_i_under_a_vmap,
+    unsafe_get_current_trace, unsafe_get_trace_stack,
 };
