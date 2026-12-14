@@ -10,7 +10,7 @@ use std::ops::Add;
 
 use num_bigint::{BigInt, Sign};
 
-use super::core::{SourceError, SourceErrorClass};
+use super::core::{CoreIrValue, SourceError, SourceErrorClass};
 use super::deprecations::python_repr;
 use super::util::{IndexProtocol, PyIndex};
 pub use jax_macros::dataclass;
@@ -624,4 +624,50 @@ fn new_name_stack_impl(name: Option<&str>) -> NameStack {
     } else {
         NameStack::new().extend(name.to_owned())
     }
+}
+
+/// Source `SourceInfo`: the traceback handle plus the name stack attached to a
+/// Jaxpr equation.
+///
+/// The traceback itself is provider-owned: it comes from the traceback/stack
+/// boundary, which this module does not implement yet, so it is held as an
+/// opaque [`CoreIrValue`]. `replace` mirrors the source's keyword-only
+/// behavior: an unspecified component keeps the current value.
+#[derive(Clone)]
+pub struct SourceInfo {
+    traceback: Option<CoreIrValue>,
+    name_stack: NameStack,
+}
+
+impl SourceInfo {
+    /// Construct a source info from its two source fields.
+    pub fn new(traceback: Option<CoreIrValue>, name_stack: NameStack) -> Self {
+        Self {
+            traceback,
+            name_stack,
+        }
+    }
+
+    /// The provider-owned traceback handle, if one was captured.
+    pub fn traceback(&self) -> Option<&CoreIrValue> {
+        self.traceback.as_ref()
+    }
+
+    /// The name stack relative to the enclosing Jaxpr.
+    pub fn name_stack(&self) -> &NameStack {
+        &self.name_stack
+    }
+
+    /// Source `replace`: unspecified fields keep their current value.
+    pub fn replace(&self, traceback: Option<CoreIrValue>, name_stack: Option<NameStack>) -> Self {
+        Self {
+            traceback: traceback.or_else(|| self.traceback.clone()),
+            name_stack: name_stack.unwrap_or_else(|| self.name_stack.clone()),
+        }
+    }
+}
+
+/// Source `new_source_info()`: no traceback, empty name stack.
+pub fn new_source_info() -> SourceInfo {
+    SourceInfo::new(None, NameStack::new())
 }
