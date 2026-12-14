@@ -94,6 +94,11 @@ macro_rules! fun_qual_name {
 }
 
 #[macro_export]
+macro_rules! wraps {
+    ($wrapped:expr, $namestr:expr, $docstr:expr, $kwargs:expr $(,)?) => {{ $crate::_src::util::wraps($wrapped, $namestr, $docstr, $kwargs) }};
+}
+
+#[macro_export]
 macro_rules! maybe_named_axis {
     ($axis:expr, $if_pos:expr, $if_named:expr $(,)?) => {{ $crate::_src::util::maybe_named_axis($axis, $if_pos, $if_named) }};
 }
@@ -252,5 +257,5 @@ pub use crate::{
     pprint_bytes, py_args_filter_with_mask, py_args_map, py_args_map2, set_test_event_listener,
     split_list, split_list_checked, stable_unique, stable_unique_fallible, stable_unique_protocol,
     subs_list, subs_list2, subvals, test_event, tuple_delete, tuple_insert, tuple_update,
-    unflatten, unhashable, unzip2, unzip3, wrap_name,
+    unflatten, unhashable, unzip2, unzip3, wrap_name, wraps,
 };

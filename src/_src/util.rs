@@ -1298,6 +1298,235 @@ pub trait CallableMetadataProvider {
     }
 }
 
+/// Defaults used by the dynamic metadata reads performed by [`wraps`].
+///
+/// The provider owns the Python-object semantics for these defaults.  A
+/// concrete provider must implement the source `getattr(...) or ""`
+/// truthiness boundary for `Doc`; this adapter does not guess falsey values.
+#[derive(Clone)]
+pub enum WrapsAttributeDefault {
+    Doc,
+    EmptyDict,
+    UnknownModule,
+    Fallback(CoreIrValue),
+}
+
+/// Fallible seam for the dynamic operations used by `jax._src.util.wraps`.
+///
+/// Metadata mutation is deliberately expressed as operations rather than as a
+/// generic Rust map.  Implementors can therefore retain source object
+/// identity and partial mutations without cloning values under a lock.
+pub trait CallableWrapsProvider: CallableMetadataProvider {
+    /// Read an attribute with the source-specific default and truthiness rule.
+    fn wraps_get_attribute(
+        &self,
+        name: &str,
+        default: WrapsAttributeDefault,
+    ) -> Result<CoreIrValue, SourceError> {
+        match self.callable_attribute(name) {
+            Ok(Some(value)) => Ok(value),
+            Ok(None)
+            | Err(SourceError {
+                class: SourceErrorClass::AttributeError,
+                ..
+            }) => match default {
+                WrapsAttributeDefault::Doc => Ok(Arc::new(String::new())),
+                WrapsAttributeDefault::EmptyDict => {
+                    Ok(Arc::new(IndexMap::<String, CoreIrValue>::new()))
+                }
+                WrapsAttributeDefault::UnknownModule => Ok(Arc::new("<unknown module>".to_owned())),
+                WrapsAttributeDefault::Fallback(value) => Ok(value),
+            },
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Update `self.__dict__` from `wrapped.__dict__` in source order.
+    fn wraps_update_dict(&self, wrapped: &dyn CallableMetadataProvider) -> Result<(), SourceError> {
+        let _ = wrapped;
+        Err(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "wraps __dict__ update requires a callable metadata provider",
+        ))
+    }
+
+    /// Write one callable metadata attribute, retaining provider-defined identity.
+    fn wraps_set_attribute(&self, name: &str, value: CoreIrValue) -> Result<(), SourceError> {
+        let _ = (name, value);
+        Err(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "wraps attribute writes require a callable metadata provider",
+        ))
+    }
+
+    /// Format `namestr.format(fun=name)` using the source formatter.
+    fn wraps_format_name(
+        &self,
+        template: &str,
+        name: &CoreIrValue,
+    ) -> Result<CoreIrValue, SourceError> {
+        let _ = (template, name);
+        Err(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "wraps name formatting requires a callable metadata provider",
+        ))
+    }
+
+    /// Format `docstr.format(fun=name, doc=doc, **kwargs)` using the source formatter.
+    fn wraps_format_doc(
+        &self,
+        template: &str,
+        name: &CoreIrValue,
+        doc: &CoreIrValue,
+        kwargs: &IndexMap<String, CoreIrValue>,
+    ) -> Result<CoreIrValue, SourceError> {
+        let _ = (template, name, doc, kwargs);
+        Err(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "wraps doc formatting requires a callable metadata provider",
+        ))
+    }
+
+    /// Assign the original callable object to `self.__wrapped__`.
+    fn wraps_set_wrapped(&self, wrapped: &dyn CallableMetadataProvider) -> Result<(), SourceError> {
+        let _ = wrapped;
+        Err(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "wraps __wrapped__ assignment requires a callable metadata provider",
+        ))
+    }
+}
+
+impl<T: CallableMetadataProvider + ?Sized> CallableWrapsProvider for &T {}
+
+impl<T: CallableWrapsProvider + ?Sized> CallableWrapsProvider for Arc<T> {
+    fn wraps_get_attribute(
+        &self,
+        name: &str,
+        default: WrapsAttributeDefault,
+    ) -> Result<CoreIrValue, SourceError> {
+        (**self).wraps_get_attribute(name, default)
+    }
+
+    fn wraps_update_dict(&self, wrapped: &dyn CallableMetadataProvider) -> Result<(), SourceError> {
+        (**self).wraps_update_dict(wrapped)
+    }
+
+    fn wraps_set_attribute(&self, name: &str, value: CoreIrValue) -> Result<(), SourceError> {
+        (**self).wraps_set_attribute(name, value)
+    }
+
+    fn wraps_format_name(
+        &self,
+        template: &str,
+        name: &CoreIrValue,
+    ) -> Result<CoreIrValue, SourceError> {
+        (**self).wraps_format_name(template, name)
+    }
+
+    fn wraps_format_doc(
+        &self,
+        template: &str,
+        name: &CoreIrValue,
+        doc: &CoreIrValue,
+        kwargs: &IndexMap<String, CoreIrValue>,
+    ) -> Result<CoreIrValue, SourceError> {
+        (**self).wraps_format_doc(template, name, doc, kwargs)
+    }
+
+    fn wraps_set_wrapped(&self, wrapped: &dyn CallableMetadataProvider) -> Result<(), SourceError> {
+        (**self).wraps_set_wrapped(wrapped)
+    }
+}
+
+/// The source `wraps(wrapped, namestr, docstr, **kwargs)` decorator factory.
+pub struct WrapsFactory<W: ?Sized> {
+    wrapped: Arc<W>,
+    namestr: Option<String>,
+    docstr: Option<String>,
+    kwargs: IndexMap<String, CoreIrValue>,
+}
+
+impl<W: ?Sized> Clone for WrapsFactory<W> {
+    fn clone(&self) -> Self {
+        Self {
+            wrapped: Arc::clone(&self.wrapped),
+            namestr: self.namestr.clone(),
+            docstr: self.docstr.clone(),
+            kwargs: self.kwargs.clone(),
+        }
+    }
+}
+
+impl<W: CallableWrapsProvider + ?Sized> WrapsFactory<W> {
+    /// Apply the inner wrapper and return the exact same callable handle.
+    ///
+    /// Source `Exception` failures are swallowed after retaining earlier
+    /// mutations.  `RuntimeWarning` is not an `Exception`, so it is returned
+    /// to the caller instead of being silently suppressed.
+    pub fn apply(&self, fun: Arc<W>) -> Result<Arc<W>, SourceError> {
+        let result = self.apply_inner(&fun);
+        match result {
+            Ok(()) => Ok(fun),
+            Err(error) if error.class != SourceErrorClass::RuntimeWarning => Ok(fun),
+            Err(error) => Err(error),
+        }
+    }
+
+    fn apply_inner(&self, fun: &Arc<W>) -> Result<(), SourceError> {
+        let name = fun_name(self.wrapped.as_ref(), "<unnamed function>")?;
+        let doc = self
+            .wrapped
+            .wraps_get_attribute("__doc__", WrapsAttributeDefault::Doc)?;
+        fun.wraps_update_dict(&self.wrapped)?;
+        let annotations = self
+            .wrapped
+            .wraps_get_attribute("__annotations__", WrapsAttributeDefault::EmptyDict)?;
+        fun.wraps_set_attribute("__annotations__", annotations)?;
+
+        let name = match self.namestr.as_deref() {
+            Some(template) => fun.wraps_format_name(template, &name)?,
+            None => name,
+        };
+        fun.wraps_set_attribute("__name__", name.clone())?;
+
+        let module = self
+            .wrapped
+            .wraps_get_attribute("__module__", WrapsAttributeDefault::UnknownModule)?;
+        fun.wraps_set_attribute("__module__", module)?;
+
+        let doc = match self.docstr.as_deref() {
+            Some(template) => fun.wraps_format_doc(template, &name, &doc, &self.kwargs)?,
+            None => doc,
+        };
+        fun.wraps_set_attribute("__doc__", doc)?;
+
+        // Python evaluates the fallback `fun.__name__` before the qualname getattr.
+        let fallback =
+            fun.wraps_get_attribute("__name__", WrapsAttributeDefault::Fallback(name.clone()))?;
+        let qualname = self
+            .wrapped
+            .wraps_get_attribute("__qualname__", WrapsAttributeDefault::Fallback(fallback))?;
+        fun.wraps_set_attribute("__qualname__", qualname)?;
+        fun.wraps_set_wrapped(&self.wrapped)
+    }
+}
+
+/// Construct the source `wraps` decorator factory.
+pub fn wraps<W: CallableWrapsProvider + ?Sized>(
+    wrapped: Arc<W>,
+    namestr: Option<String>,
+    docstr: Option<String>,
+    kwargs: IndexMap<String, CoreIrValue>,
+) -> WrapsFactory<W> {
+    WrapsFactory {
+        wrapped,
+        namestr,
+        docstr,
+        kwargs,
+    }
+}
+
 impl<T: CallableMetadataProvider + ?Sized> CallableMetadataProvider for &T {
     fn callable_attribute(&self, name: &str) -> Result<Option<CoreIrValue>, SourceError> {
         (**self).callable_attribute(name)
