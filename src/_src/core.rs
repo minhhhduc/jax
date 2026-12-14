@@ -1902,6 +1902,28 @@ pub fn unsafe_get_current_trace<P: TraceStateProvider>(
     context.trace()
 }
 
+struct TraceRecursionGuards<G> {
+    guards: Vec<G>,
+}
+
+impl<G> TraceRecursionGuards<G> {
+    fn new() -> Self {
+        Self { guards: Vec::new() }
+    }
+
+    fn push(&mut self, guard: G) {
+        self.guards.push(guard);
+    }
+}
+
+impl<G> Drop for TraceRecursionGuards<G> {
+    fn drop(&mut self) {
+        while let Some(guard) = self.guards.pop() {
+            drop(guard);
+        }
+    }
+}
+
 /// Return the source trace stack in parent-before-child order.
 ///
 /// Python's implementation performs `hasattr(trace, "parent_trace")` and
@@ -1915,7 +1937,7 @@ pub fn unsafe_get_trace_stack<P: TraceIntrospectionProvider>(
 ) -> Result<Vec<P::Value>, TraceContextError<P::Error>> {
     let mut current = trace.clone();
     let mut child_to_parent = Vec::new();
-    let mut recursion_guards = Vec::new();
+    let mut recursion_guards = TraceRecursionGuards::new();
 
     loop {
         recursion_guards.push(

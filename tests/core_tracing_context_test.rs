@@ -1,4 +1,4 @@
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::error::Error;
 use std::fmt;
 use std::rc::Rc;
@@ -35,12 +35,13 @@ impl Drop for ProbeDrop {
 
 struct RecursionGuard {
     budget: Rc<RefCell<Option<usize>>>,
-    events: Rc<RefCell<Vec<&'static str>>>,
+    events: Rc<RefCell<Vec<String>>>,
+    id: usize,
 }
 
 impl Drop for RecursionGuard {
     fn drop(&mut self) {
-        self.events.borrow_mut().push("drop");
+        self.events.borrow_mut().push(format!("drop:{}", self.id));
         if let Some(budget) = self.budget.borrow_mut().as_mut() {
             *budget += 1;
         }
@@ -88,6 +89,8 @@ struct ProviderState {
     events: Vec<String>,
     parent_edges: Vec<(Rc<String>, Rc<String>)>,
     parent_sequence: Vec<Option<Rc<String>>>,
+    parent_lookup_count: usize,
+    parent_fail_after: Option<usize>,
     stack_text: Option<String>,
     introspection_error: Option<SourceErrorClass>,
     fail_weak: bool,
@@ -103,7 +106,8 @@ struct Provider {
     state: RefCell<ProviderState>,
     probe_order: Rc<RefCell<Vec<&'static str>>>,
     recursion_budget: Rc<RefCell<Option<usize>>>,
-    recursion_events: Rc<RefCell<Vec<&'static str>>>,
+    recursion_events: Rc<RefCell<Vec<String>>>,
+    next_recursion_id: Cell<usize>,
 }
 
 impl Provider {
@@ -113,6 +117,7 @@ impl Provider {
             probe_order: Rc::new(RefCell::new(Vec::new())),
             recursion_budget: Rc::new(RefCell::new(None)),
             recursion_events: Rc::new(RefCell::new(Vec::new())),
+            next_recursion_id: Cell::new(0),
         }
     }
 
@@ -171,19 +176,28 @@ impl Provider {
     }
 
     fn set_parent_sequence(&self, sequence: Vec<Option<Value>>) {
-        self.state.borrow_mut().parent_sequence = sequence
+        let mut state = self.state.borrow_mut();
+        state.parent_sequence = sequence
             .into_iter()
             .rev()
             .map(|value| value.map(|value| value_identity(&value)))
             .collect();
+        state.parent_lookup_count = 0;
+    }
+
+    fn set_parent_fail_after(&self, count: Option<usize>) {
+        let mut state = self.state.borrow_mut();
+        state.parent_fail_after = count;
+        state.parent_lookup_count = 0;
     }
 
     fn set_recursion_budget(&self, budget: Option<usize>) {
         *self.recursion_budget.borrow_mut() = budget;
         self.recursion_events.borrow_mut().clear();
+        self.next_recursion_id.set(0);
     }
 
-    fn recursion_events(&self) -> Vec<&'static str> {
+    fn recursion_events(&self) -> Vec<String> {
         self.recursion_events.borrow().clone()
     }
 
@@ -414,7 +428,11 @@ impl TraceIntrospectionProvider for Provider {
     type TraceRecursionGuard = RecursionGuard;
 
     fn trace_recursion_enter(&self) -> Result<Self::TraceRecursionGuard, SourceError> {
-        self.recursion_events.borrow_mut().push("enter");
+        let id = self.next_recursion_id.get();
+        self.next_recursion_id.set(id + 1);
+        self.recursion_events
+            .borrow_mut()
+            .push(format!("enter:{id}"));
         let mut budget = self.recursion_budget.borrow_mut();
         if let Some(remaining) = budget.as_mut() {
             if *remaining == 0 {
@@ -429,6 +447,7 @@ impl TraceIntrospectionProvider for Provider {
         Ok(RecursionGuard {
             budget: Rc::clone(&self.recursion_budget),
             events: Rc::clone(&self.recursion_events),
+            id,
         })
     }
 
@@ -441,6 +460,14 @@ impl TraceIntrospectionProvider for Provider {
         let identity = value_identity(trace);
         let parent = {
             let mut state = self.state.borrow_mut();
+            let lookup_count = state.parent_lookup_count;
+            state.parent_lookup_count += 1;
+            if state.parent_fail_after == Some(lookup_count) {
+                return Err(SourceError::new(
+                    SourceErrorClass::RuntimeError,
+                    "trace parent lookup failed",
+                ));
+            }
             state.parent_sequence.pop().or_else(|| {
                 state
                     .parent_edges
@@ -1102,15 +1129,21 @@ fn unsafe_trace_stack_uses_provider_recursion_policy_and_attr_errors() {
     ));
 
     provider.set_introspection_error(None);
-    provider.set_parent_sequence(vec![Some(trace.clone()), Some(trace.clone()), None]);
-    provider.set_recursion_budget(Some(3));
+    provider.set_parent_sequence(vec![
+        Some(trace.clone()),
+        Some(trace.clone()),
+        Some(trace.clone()),
+        Some(trace.clone()),
+        None,
+    ]);
+    provider.set_recursion_budget(Some(4));
     provider.clear_events();
     let stack = jax::macros::_src::core::unsafe_get_trace_stack!(&context, &trace).unwrap();
     assert_eq!(
         stack.iter().map(value_name).collect::<Vec<_>>(),
-        ["trace", "trace"]
+        ["trace", "trace", "trace"]
     );
-    assert_eq!(provider.recursion_budget(), Some(3));
+    assert_eq!(provider.recursion_budget(), Some(4));
     assert!(
         !provider
             .events()
@@ -1119,7 +1152,25 @@ fn unsafe_trace_stack_uses_provider_recursion_policy_and_attr_errors() {
     );
     assert_eq!(
         provider.recursion_events(),
-        ["enter", "enter", "drop", "drop"]
+        [
+            "enter:0", "enter:1", "enter:2", "drop:2", "drop:1", "drop:0"
+        ]
+    );
+
+    provider.set_parent_sequence(vec![Some(trace.clone()), Some(trace.clone())]);
+    provider.set_parent_fail_after(Some(2));
+    provider.set_recursion_budget(None);
+    let error = jax::_src::core::unsafe_get_trace_stack(&context, &trace).unwrap_err();
+    assert!(matches!(
+        error,
+        TraceContextError::Source(SourceError {
+            class: SourceErrorClass::RuntimeError,
+            ..
+        })
+    ));
+    assert_eq!(
+        provider.recursion_events(),
+        ["enter:0", "enter:1", "drop:1", "drop:0"]
     );
 
     provider.set_parent_sequence(vec![
@@ -1128,6 +1179,7 @@ fn unsafe_trace_stack_uses_provider_recursion_policy_and_attr_errors() {
         Some(trace.clone()),
         Some(trace.clone()),
     ]);
+    provider.set_parent_fail_after(None);
     provider.set_recursion_budget(Some(2));
     let error = jax::macros::_src::core::unsafe_get_trace_stack!(&context, &trace).unwrap_err();
     assert!(matches!(
@@ -1140,7 +1192,7 @@ fn unsafe_trace_stack_uses_provider_recursion_policy_and_attr_errors() {
     assert_eq!(provider.recursion_budget(), Some(2));
     assert_eq!(
         provider.recursion_events(),
-        ["enter", "enter", "enter", "drop", "drop"]
+        ["enter:0", "enter:1", "enter:2", "drop:1", "drop:0"]
     );
 }
 
