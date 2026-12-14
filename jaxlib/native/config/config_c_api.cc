@@ -267,10 +267,14 @@ int32_t SnapshotLen(uint32_t kind, size_t* out_len) {
   if (!ValidKind(kind)) {
     return InvalidArgument("unknown snapshot kind");
   }
-  std::vector<config_core::Handle> handles = Snapshot(kind);
-  *out_len = handles.size();
-  ReleaseAll(&handles);
-  return JAX_CONFIG_OK;
+  try {
+    std::vector<config_core::Handle> handles = Snapshot(kind);
+    *out_len = handles.size();
+    ReleaseAll(&handles);
+    return JAX_CONFIG_OK;
+  } catch (const std::exception& error) {
+    return Fail(JAX_CONFIG_ERROR_INTERNAL, error.what());
+  }
 }
 
 int32_t SnapshotCopy(uint32_t kind, JaxConfigHandle* out, size_t capacity,
@@ -281,18 +285,22 @@ int32_t SnapshotCopy(uint32_t kind, JaxConfigHandle* out, size_t capacity,
   if (!ValidKind(kind)) {
     return InvalidArgument("unknown snapshot kind");
   }
-  std::vector<config_core::Handle> handles = Snapshot(kind);
-  *out_len = handles.size();
-  if (handles.size() > capacity || (handles.size() > 0 && out == nullptr)) {
-    ReleaseAll(&handles);
-    return JAX_CONFIG_NEED_CAPACITY;
+  try {
+    std::vector<config_core::Handle> handles = Snapshot(kind);
+    *out_len = handles.size();
+    if (handles.size() > capacity || (handles.size() > 0 && out == nullptr)) {
+      ReleaseAll(&handles);
+      return JAX_CONFIG_NEED_CAPACITY;
+    }
+    for (size_t index = 0; index < handles.size(); ++index) {
+      out[index] = FromCore(handles[index]);
+    }
+    // Ownership moved into the caller's buffer.
+    handles.clear();
+    return JAX_CONFIG_OK;
+  } catch (const std::exception& error) {
+    return Fail(JAX_CONFIG_ERROR_INTERNAL, error.what());
   }
-  for (size_t index = 0; index < handles.size(); ++index) {
-    out[index] = FromCore(handles[index]);
-  }
-  // Ownership moved into the caller's buffer.
-  handles.clear();
-  return JAX_CONFIG_OK;
 }
 
 int32_t SnapshotNames(uint32_t kind, const char** out,
@@ -303,29 +311,33 @@ int32_t SnapshotNames(uint32_t kind, const char** out,
   if (!ValidKind(kind)) {
     return InvalidArgument("unknown snapshot kind");
   }
-  auto& core = config_core::Core::Instance();
-  std::vector<int> keys;
-  switch (kind) {
-    case JAX_CONFIG_SNAPSHOT_JIT:
-      keys = core.JitConfigKeys();
-      break;
-    case JAX_CONFIG_SNAPSHOT_TRACE:
-      keys = core.TraceContextKeys();
-      break;
-    default:
-      keys = core.JaxprEqnCtxKeys();
-      break;
+  try {
+    auto& core = config_core::Core::Instance();
+    std::vector<int> keys;
+    switch (kind) {
+      case JAX_CONFIG_SNAPSHOT_JIT:
+        keys = core.JitConfigKeys();
+        break;
+      case JAX_CONFIG_SNAPSHOT_TRACE:
+        keys = core.TraceContextKeys();
+        break;
+      default:
+        keys = core.JaxprEqnCtxKeys();
+        break;
+    }
+    *out_len = keys.size();
+    if (keys.size() > capacity || (keys.size() > 0 && out == nullptr)) {
+      return JAX_CONFIG_NEED_CAPACITY;
+    }
+    // Registered names are append-only and stored in a deque, so these
+    // borrowed pointers stay valid for the process lifetime.
+    for (size_t index = 0; index < keys.size(); ++index) {
+      out[index] = core.Name(keys[index]).c_str();
+    }
+    return JAX_CONFIG_OK;
+  } catch (const std::exception& error) {
+    return Fail(JAX_CONFIG_ERROR_INTERNAL, error.what());
   }
-  *out_len = keys.size();
-  if (keys.size() > capacity || (keys.size() > 0 && out == nullptr)) {
-    return JAX_CONFIG_NEED_CAPACITY;
-  }
-  // Registered names are append-only and stored in a deque, so these borrowed
-  // pointers stay valid for the process lifetime.
-  for (size_t index = 0; index < keys.size(); ++index) {
-    out[index] = core.Name(keys[index]).c_str();
-  }
-  return JAX_CONFIG_OK;
 }
 
 int32_t SwapLocalJaxprEqnCtx(const JaxConfigHandle* values,

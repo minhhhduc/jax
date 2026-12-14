@@ -90,6 +90,8 @@ typedef enum JaxConfigSnapshotKind {
 #define JAX_CONFIG_ERROR_INVALID_KEY (-1)
 #define JAX_CONFIG_ERROR_ARITY (-2)
 #define JAX_CONFIG_ERROR_INVALID_ARGUMENT (-3)
+/* An internal failure (allocation or lock) was caught at the boundary. */
+#define JAX_CONFIG_ERROR_INTERNAL (-4)
 
 typedef struct JaxConfigApi {
   size_t struct_size;

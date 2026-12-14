@@ -174,6 +174,16 @@ fn config_abi_preserves_native_state_semantics() {
         "a-global"
     );
 
+    // Repeated read/clone/drop cycles must balance the native reference count:
+    // a missing or doubled release would abort on the first mismatch.
+    for _ in 0..1_000 {
+        let current = api.get(key_a).expect("read config_a");
+        let cloned = current.clone();
+        assert_eq!(cloned.identity(), current.identity());
+        drop(cloned);
+        drop(current);
+    }
+
     let local_b = ConfigValue::new(Text("b-local"));
     api.set_local(key_b, Some(&local_b)).expect("set local b");
 

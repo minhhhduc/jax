@@ -32,6 +32,7 @@ pub const STATUS_NEED_CAPACITY: i32 = 1;
 pub const STATUS_INVALID_KEY: i32 = -1;
 pub const STATUS_ARITY: i32 = -2;
 pub const STATUS_INVALID_ARGUMENT: i32 = -3;
+pub const STATUS_INTERNAL: i32 = -4;
 
 /// Opaque value owned by the embedding runtime (this crate).
 #[repr(C)]
@@ -247,6 +248,10 @@ pub enum ConfigApiError {
     Call { code: i32, message: String },
     /// A required exported symbol is missing.
     SymbolMissing { symbol: String },
+    /// A call succeeded but returned the unset sentinel where a value was
+    /// required; snapshot entries stay aligned with their names only if every
+    /// entry carries a value.
+    UnsetValue { context: String },
     /// The shared library could not be opened.
     LibraryOpen { path: PathBuf, message: String },
     /// The library handle was already closed.
@@ -267,6 +272,12 @@ impl fmt::Display for ConfigApiError {
                 write!(formatter, "config call failed ({code}): {message}")
             }
             Self::SymbolMissing { symbol } => write!(formatter, "missing config symbol: {symbol}"),
+            Self::UnsetValue { context } => {
+                write!(
+                    formatter,
+                    "unset config value where one was required: {context}"
+                )
+            }
             Self::LibraryOpen { path, message } => {
                 write!(
                     formatter,
@@ -404,9 +415,8 @@ impl ConfigApi {
     fn take(&self, status: i32, handle: JaxConfigHandle) -> Result<ConfigValue, ConfigApiError> {
         self.check(status)?;
         // SAFETY: a successful call returns a new reference.
-        unsafe { take_handle(handle) }.ok_or_else(|| ConfigApiError::Call {
-            code: status,
-            message: "successful call returned an unset value".to_owned(),
+        unsafe { take_handle(handle) }.ok_or_else(|| ConfigApiError::UnsetValue {
+            context: "value query".to_owned(),
         })
     }
 
@@ -520,11 +530,13 @@ impl ConfigApi {
         self.check(status)?;
         handles.truncate(written);
         let mut values = Vec::with_capacity(written);
-        for handle in handles {
+        for (index, handle) in handles.into_iter().enumerate() {
             // SAFETY: each written entry is a new reference.
-            if let Some(value) = unsafe { take_handle(handle) } {
-                values.push(value);
-            }
+            let value =
+                unsafe { take_handle(handle) }.ok_or_else(|| ConfigApiError::UnsetValue {
+                    context: format!("{kind:?} snapshot entry {index}"),
+                })?;
+            values.push(value);
         }
         Ok(values)
     }
