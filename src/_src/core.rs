@@ -7659,3 +7659,58 @@ pub fn unmapped_aval(
     shape.insert(axis, BigInt::from(size));
     Ok(aval.update(Some(shape), None, None, None))
 }
+
+// ---------------------------------------------------------------------------
+// Python scalar avals
+// ---------------------------------------------------------------------------
+
+/// Source `_bool_aval`: Python `bool` has a single width and is not weak.
+pub fn python_bool_aval() -> ShapedArray {
+    ShapedArray::new(Vec::new(), DType::Bool, false)
+}
+
+/// Source `_int_aval`: weak int32/int64 with the source overflow messages.
+pub fn python_int_aval(value: &BigInt, enable_x64: bool) -> Result<ShapedArray, SourceError> {
+    let (min, max, dtype, name) = if enable_x64 {
+        (
+            BigInt::from(i64::MIN),
+            BigInt::from(i64::MAX),
+            DType::Int64,
+            "int64",
+        )
+    } else {
+        (
+            BigInt::from(i32::MIN),
+            BigInt::from(i32::MAX),
+            DType::Int32,
+            "int32",
+        )
+    };
+    if value < &min || value > &max {
+        return Err(SourceError::new(
+            SourceErrorClass::OverflowError,
+            format!("Python int {value} too large to convert to {name}"),
+        ));
+    }
+    Ok(ShapedArray::new(Vec::new(), dtype, true))
+}
+
+/// Source `_float_aval`: weak float32/float64 by the x64 flag.
+pub fn python_float_aval(enable_x64: bool) -> ShapedArray {
+    let dtype = if enable_x64 {
+        DType::Float64
+    } else {
+        DType::Float32
+    };
+    ShapedArray::new(Vec::new(), dtype, true)
+}
+
+/// Source `_complex_aval`: weak complex64/complex128 by the x64 flag.
+pub fn python_complex_aval(enable_x64: bool) -> ShapedArray {
+    let dtype = if enable_x64 {
+        DType::Complex128
+    } else {
+        DType::Complex64
+    };
+    ShapedArray::new(Vec::new(), dtype, true)
+}
