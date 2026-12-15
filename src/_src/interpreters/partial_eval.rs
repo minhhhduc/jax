@@ -5,7 +5,7 @@
 //! (`current_jaxpr_eqn_context`, `current_source_info`, `check_jaxpr`) remain
 //! behind explicit provider traits rather than guessing eager fallbacks.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, RwLock, Weak};
@@ -19,8 +19,8 @@ use super::super::core::{
     SourceErrorClass, TraceBase, TraceOwner, TraceRef, TraceTag, Var, escaped_tracer_error,
     new_jaxpr_eqn,
 };
-use super::super::effects::{self, Effects};
-use super::super::linear_util::DebugInfo;
+use super::super::effects::{self, EffectTypeSet, EffectValue, Effects};
+use super::super::linear_util::{DebugInfo, ResultPaths};
 use super::super::source_info_util::{NameStack, SourceInfo};
 use super::super::util::{self, MergeValue, ToposortNode};
 
@@ -1370,4 +1370,407 @@ where
         pruned_consts,
         env,
     })
+}
+
+/// Effect types that do not prevent dead-code elimination of an equation.
+#[allow(non_upper_case_globals)]
+pub static dceable_effects: EffectTypeSet = EffectTypeSet::new();
+
+/// Custom dead-code elimination rule signature.
+pub type DceRule = Arc<
+    dyn Fn(&[bool], &[bool], &JaxprEqn) -> Result<(Vec<bool>, Option<JaxprEqn>), JaxprError>
+        + Send
+        + Sync,
+>;
+
+/// Provider seam for reference/effect/rule lookups used by Jaxpr DCE.
+pub trait DceProvider: Send + Sync {
+    fn is_abstract_ref(&self, _aval: &AbstractValueRef) -> bool {
+        false
+    }
+
+    fn is_ref_effect_for(&self, _effect: &EffectValue, _var: &Var) -> bool {
+        false
+    }
+
+    fn has_internal_mutable_array_effect(&self, _effects: &Effects) -> bool {
+        false
+    }
+
+    fn is_dceable_effect(&self, effect: &EffectValue) -> bool {
+        dceable_effects.contains(effect)
+    }
+
+    fn custom_dce_rule(&self, _primitive: &PrimitiveRef) -> Option<DceRule> {
+        None
+    }
+}
+
+/// Default DCE provider with no mutable-reference extensions or custom rules.
+pub struct DefaultDceProvider;
+
+impl DceProvider for DefaultDceProvider {}
+
+/// Boolean flag or per-element mask (`bool | Sequence[bool]`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum BoolOrMask {
+    All(bool),
+    Mask(Vec<bool>),
+}
+
+impl From<bool> for BoolOrMask {
+    fn from(value: bool) -> Self {
+        Self::All(value)
+    }
+}
+
+impl From<Vec<bool>> for BoolOrMask {
+    fn from(values: Vec<bool>) -> Self {
+        Self::Mask(values)
+    }
+}
+
+fn expand_bool_or_mask(spec: BoolOrMask, len: usize, label: &str) -> Result<Vec<bool>, JaxprError> {
+    match spec {
+        BoolOrMask::All(flag) => Ok(vec![flag; len]),
+        BoolOrMask::Mask(mask) => {
+            if mask.len() != len {
+                return Err(JaxprError::Assertion {
+                    message: format!(
+                        "{label} length {} does not match expected {len}",
+                        mask.len()
+                    ),
+                });
+            }
+            Ok(mask)
+        }
+    }
+}
+
+/// Source `has_effects`: whether `eqn` has effects that prevent it from being DCE'd.
+pub fn has_effects(eqn: &JaxprEqn, live_ins: Option<&[bool]>, provider: &dyn DceProvider) -> bool {
+    let effs = eqn.effects();
+    let Some(live_ins) = live_ins else {
+        return effs.iter().any(|eff| !provider.is_dceable_effect(eff));
+    };
+    if live_ins.iter().all(|&live| live) {
+        return effs.iter().any(|eff| !provider.is_dceable_effect(eff));
+    }
+    let invars = eqn.invars();
+    let invars_guard = invars.read().expect("JaxprEqn invars lock poisoned");
+    let dead: Vec<Var> = invars_guard
+        .iter()
+        .zip(live_ins.iter().copied())
+        .filter_map(|(atom, live)| match atom {
+            Atom::Var(var) if !live => Some(var.clone()),
+            _ => None,
+        })
+        .collect();
+    effs.iter().any(|eff| {
+        !provider.is_dceable_effect(eff)
+            && !dead.iter().any(|var| provider.is_ref_effect_for(eff, var))
+    })
+}
+
+/// Source `_default_dce_rule`.
+pub fn default_dce_rule(
+    used_outs: &[bool],
+    live_ins: &[bool],
+    eqn: &JaxprEqn,
+    provider: &dyn DceProvider,
+) -> (Vec<bool>, Option<JaxprEqn>) {
+    let in_len = eqn
+        .invars()
+        .read()
+        .expect("JaxprEqn invars lock poisoned")
+        .len();
+    if !used_outs.iter().any(|&used| used) && !has_effects(eqn, Some(live_ins), provider) {
+        (vec![false; in_len], None)
+    } else {
+        (vec![true; in_len], Some(eqn.clone()))
+    }
+}
+
+/// Source `dce_jaxpr`: run dead-code elimination on `jaxpr` and return
+/// `(new_jaxpr, used_inputs)`.
+pub fn dce_jaxpr(
+    jaxpr: &Jaxpr,
+    used_outputs: BoolOrMask,
+    instantiate: BoolOrMask,
+    live_inputs: BoolOrMask,
+    provider: &dyn DceProvider,
+    runtime: &dyn PartialEvalRuntime,
+) -> Result<(Jaxpr, Vec<bool>), JaxprError> {
+    let orig_invars = jaxpr
+        .invars()
+        .read()
+        .expect("Jaxpr invars lock poisoned")
+        .clone();
+    let orig_outvars = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .clone();
+    let orig_eqns = jaxpr
+        .eqns()
+        .read()
+        .expect("Jaxpr eqns lock poisoned")
+        .clone();
+    let constvars = jaxpr
+        .constvars()
+        .read()
+        .expect("Jaxpr constvars lock poisoned")
+        .clone();
+
+    let used_outputs = expand_bool_or_mask(used_outputs, orig_outvars.len(), "used_outputs")?;
+    let instantiate = expand_bool_or_mask(instantiate, orig_invars.len(), "instantiate")?;
+    let live_inputs = expand_bool_or_mask(live_inputs, orig_invars.len(), "live_inputs")?;
+
+    let mut env: HashMap<usize, bool> = HashMap::new();
+    let read = |env: &HashMap<usize, bool>, v: &Var| -> bool {
+        env.get(&v.allocation_id()).copied().unwrap_or(false)
+    };
+    let write = |env: &mut HashMap<usize, bool>, atom: &Atom, b: bool| {
+        if let Atom::Var(var) = atom {
+            let entry = env.entry(var.allocation_id()).or_insert(false);
+            *entry = *entry || b;
+        }
+    };
+
+    let may_have_dead_refs = provider.has_internal_mutable_array_effect(&jaxpr.effects())
+        || !live_inputs.iter().all(|&live| live);
+    let live_at_exit: HashSet<usize> = if may_have_dead_refs {
+        constvars
+            .iter()
+            .map(Var::allocation_id)
+            .chain(
+                orig_invars
+                    .iter()
+                    .zip(live_inputs.iter().copied())
+                    .filter_map(|(var, live)| live.then_some(var.allocation_id())),
+            )
+            .collect()
+    } else {
+        HashSet::new()
+    };
+
+    for (outvar, used) in orig_outvars.iter().zip(used_outputs.iter().copied()) {
+        write(&mut env, outvar, used);
+    }
+
+    let mut new_eqns_rev: Vec<JaxprEqn> = Vec::new();
+    for eqn in orig_eqns.iter().rev() {
+        let eqn_outvars = eqn.outvars();
+        let out_guard = eqn_outvars.read().expect("JaxprEqn outvars lock poisoned");
+        let used_outs: Vec<bool> = out_guard.iter().map(|v| read(&env, v)).collect();
+        drop(out_guard);
+
+        let eqn_invars = eqn.invars();
+        let in_guard = eqn_invars.read().expect("JaxprEqn invars lock poisoned");
+        let live_ins: Vec<bool> = if may_have_dead_refs {
+            in_guard
+                .iter()
+                .map(|atom| match atom {
+                    Atom::Literal(_) => true,
+                    Atom::Var(var) => {
+                        read(&env, var)
+                            || live_at_exit.contains(&var.allocation_id())
+                            || !provider.is_abstract_ref(&var.aval())
+                    }
+                })
+                .collect()
+        } else {
+            vec![true; in_guard.len()]
+        };
+        drop(in_guard);
+
+        let (used_ins, new_eqn) = match provider.custom_dce_rule(&eqn.primitive()) {
+            Some(rule) => rule(&used_outs, &live_ins, eqn)?,
+            None => default_dce_rule(&used_outs, &live_ins, eqn, provider),
+        };
+        if let Some(new_eqn) = new_eqn {
+            new_eqns_rev.push(new_eqn);
+        }
+        let eqn_invars = eqn.invars();
+        let in_guard = eqn_invars.read().expect("JaxprEqn invars lock poisoned");
+        for (invar, used_in) in in_guard.iter().zip(used_ins.iter().copied()) {
+            write(&mut env, invar, used_in);
+        }
+    }
+
+    let used_inputs: Vec<bool> = orig_invars
+        .iter()
+        .zip(instantiate.iter().copied())
+        .map(|(var, inst)| inst || read(&env, var))
+        .collect();
+
+    let invars: Vec<Var> = orig_invars
+        .into_iter()
+        .zip(used_inputs.iter().copied())
+        .filter_map(|(v, used)| used.then_some(v))
+        .collect();
+    let outvars: Vec<Atom> = orig_outvars
+        .into_iter()
+        .zip(used_outputs.iter().copied())
+        .filter_map(|(v, used)| used.then_some(v))
+        .collect();
+    new_eqns_rev.reverse();
+    let eqns = new_eqns_rev;
+
+    let jaxpr_effects = make_jaxpr_effects(&constvars, &invars, &outvars, &eqns)?;
+    if used_inputs.iter().all(|&b| b)
+        && used_outputs.iter().all(|&b| b)
+        && eqns.len() == orig_eqns.len()
+        && eqns
+            .iter()
+            .zip(orig_eqns.iter())
+            .all(|(new_eqn, orig_eqn)| new_eqn.is_same(orig_eqn))
+        && jaxpr_effects == *jaxpr.effects()
+    {
+        return Ok((jaxpr.clone(), used_inputs));
+    }
+
+    let orig_dbg = jaxpr.debug_info();
+    let arg_names = orig_dbg.filter_arg_names(&used_inputs);
+    let result_paths = match orig_dbg.filter_result_paths(&used_outputs) {
+        Some(paths) => ResultPaths::known(paths),
+        None => ResultPaths::Unknown,
+    };
+    let dbg = DebugInfo::new(
+        orig_dbg.traced_for().as_ref(),
+        orig_dbg.func_src_info().as_ref(),
+        arg_names,
+        result_paths,
+    );
+    let new_jaxpr = jaxpr.replace(
+        runtime,
+        JaxprReplacement {
+            invars: Some(Some(invars)),
+            outvars: Some(Some(outvars)),
+            eqns: Some(Some(eqns)),
+            effects: Some(jaxpr_effects),
+            debug_info: Some(dbg),
+            ..JaxprReplacement::default()
+        },
+    )?;
+    if runtime.enable_checks() {
+        runtime
+            .check_jaxpr(&new_jaxpr)
+            .map_err(JaxprError::Source)?;
+    }
+    Ok((new_jaxpr, used_inputs))
+}
+
+/// Source `dce_jaxpr_consts`: run DCE including attached `consts`, returning
+/// `(new_jaxpr, used_consts, used_inputs)`.
+pub fn dce_jaxpr_consts(
+    jaxpr: &Jaxpr,
+    used_outputs: &[bool],
+    instantiate: BoolOrMask,
+    provider: &dyn DceProvider,
+    runtime: &dyn PartialEvalRuntime,
+) -> Result<(Jaxpr, Vec<bool>, Vec<bool>), JaxprError> {
+    let num_constvars = jaxpr
+        .constvars()
+        .read()
+        .expect("Jaxpr constvars lock poisoned")
+        .len();
+    let (new_jaxpr, used_inputs_) = dce_jaxpr(
+        &convert_constvars_jaxpr(jaxpr)?,
+        BoolOrMask::Mask(used_outputs.to_vec()),
+        instantiate,
+        BoolOrMask::All(true),
+        provider,
+        runtime,
+    )?;
+    let parts = util::split_list(&used_inputs_, &[num_constvars]);
+    let used_consts = parts[0].clone();
+    let used_inputs = parts[1].clone();
+    let orig_consts = jaxpr
+        .consts()
+        .read()
+        .expect("Jaxpr consts lock poisoned")
+        .clone();
+    let retained_consts: Vec<CoreIrValue> = orig_consts
+        .into_iter()
+        .zip(used_consts.iter().copied())
+        .filter_map(|(c, used)| used.then_some(c))
+        .collect();
+    let new_jaxpr = new_jaxpr.with_consts(retained_consts)?;
+    Ok((new_jaxpr, used_consts, used_inputs))
+}
+
+/// Source `dce_jaxpr_closed_call_rule`: recursively DCE a closed `call_jaxpr`
+/// parameter on a call equation.
+pub fn dce_jaxpr_closed_call_rule(
+    used_outputs: &[bool],
+    live_ins: &[bool],
+    eqn: &JaxprEqn,
+    provider: &dyn DceProvider,
+    runtime: &dyn PartialEvalRuntime,
+) -> Result<(Vec<bool>, Option<JaxprEqn>), JaxprError> {
+    let orig_invars = eqn
+        .invars()
+        .read()
+        .expect("JaxprEqn invars lock poisoned")
+        .clone();
+    if !used_outputs.iter().any(|&used| used) && !has_effects(eqn, Some(live_ins), provider) {
+        return Ok((vec![false; orig_invars.len()], None));
+    }
+    let jaxpr_ = {
+        let params_handle = eqn.params();
+        let params = params_handle.read().expect("JaxprEqn params lock poisoned");
+        params
+            .get("call_jaxpr")
+            .and_then(|value| value.downcast_ref::<Jaxpr>())
+            .cloned()
+            .ok_or_else(|| JaxprError::Assertion {
+                message: "closed_call DCE rule requires a Jaxpr in params[\"call_jaxpr\"]"
+                    .to_owned(),
+            })?
+    };
+    let (closed_jaxpr, used_inputs) = dce_jaxpr(
+        &jaxpr_,
+        BoolOrMask::Mask(used_outputs.to_vec()),
+        BoolOrMask::All(false),
+        BoolOrMask::Mask(live_ins.to_vec()),
+        provider,
+        runtime,
+    )?;
+    if closed_jaxpr == jaxpr_ && used_inputs.iter().all(|&b| b) && used_outputs.iter().all(|&b| b) {
+        return Ok((used_inputs, Some(eqn.clone())));
+    }
+    let new_invars: Vec<Atom> = orig_invars
+        .into_iter()
+        .zip(used_inputs.iter().copied())
+        .filter_map(|(v, used)| used.then_some(v))
+        .collect();
+    let orig_outvars = eqn
+        .outvars()
+        .read()
+        .expect("JaxprEqn outvars lock poisoned")
+        .clone();
+    let new_outvars: Vec<Var> = orig_outvars
+        .into_iter()
+        .zip(used_outputs.iter().copied())
+        .filter_map(|(v, used)| used.then_some(v))
+        .collect();
+    let effects = core::eqn_effects(&closed_jaxpr, &new_invars);
+    let mut new_params = eqn
+        .params()
+        .read()
+        .expect("JaxprEqn params lock poisoned")
+        .clone();
+    new_params.insert("call_jaxpr".to_owned(), Arc::new(closed_jaxpr));
+    let resolved_effects = core::resolve_input_effects(&effects, &new_invars);
+    let new_eqn = JaxprEqn::new(
+        new_invars,
+        new_outvars,
+        eqn.primitive(),
+        new_params,
+        resolved_effects,
+        eqn.source_info(),
+        eqn.ctx(),
+    );
+    Ok((used_inputs, Some(new_eqn)))
 }

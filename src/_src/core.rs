@@ -4889,13 +4889,17 @@ impl Jaxpr {
                 message: "outvars cannot be None".to_owned(),
             });
         };
-        let mut debug_info = replacement
-            .debug_info
-            .clone()
-            .unwrap_or_else(|| (*self.inner.debug_info).clone());
-        if invars != old_invars || outvars != old_outvars {
-            debug_info = debug_info.with_unknown_names();
-        }
+        let debug_info = match replacement.debug_info.clone() {
+            Some(explicit) => explicit,
+            None => {
+                let base = (*self.inner.debug_info).clone();
+                if invars != old_invars || outvars != old_outvars {
+                    base.with_unknown_names()
+                } else {
+                    base
+                }
+            }
+        };
         let constvars = replacement.constvars.clone().unwrap_or_else(|| {
             Some(
                 self.constvars()

@@ -3,18 +3,21 @@ use std::sync::{Arc, RwLock};
 
 use indexmap::IndexMap;
 use jax::_src::core::{
-    AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, JaxprConstructionRuntime,
-    JaxprEqnContext, JaxprEqnContextProvider, JaxprError, JaxprParams, JaxprTuple,
-    PrimitiveCallback, SourceError, SourceErrorClass, TraceTag, Var, new_jaxpr_eqn, primitive,
-    primitive_ref,
+    AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, Jaxpr,
+    JaxprConstructionRuntime, JaxprEqnContext, JaxprEqnContextProvider, JaxprError, JaxprParams,
+    JaxprTuple, PrimitiveCallback, SourceError, SourceErrorClass, TraceTag, Var, new_jaxpr_eqn,
+    primitive, primitive_ref,
 };
-use jax::_src::effects::{Effect, Effects, JaxprInputEffectClass, partial_eval_kept_effects};
+use jax::_src::effects::{
+    Effect, EffectValue, Effects, JaxprInputEffectClass, partial_eval_kept_effects,
+};
 use jax::_src::interpreters::partial_eval::{
-    Instantiate, JaxprTrace, JaxprTracer, JaxprTracerRecipe, JaxprValue, PartialEvalRuntime,
-    PartialEvalValueProvider, PartialVal, PrimitiveEvalOutput, convert_constvars_jaxpr,
-    default_process_primitive, instantiate_const, make_jaxpr_effects, move_envvars, new_eqn_recipe,
-    partition_pvals, separate_consts, to_jaxpr_tracer, trace_to_jaxpr_nounits,
-    trace_to_subjaxpr_nounits_fwd, tracers_to_jaxpr,
+    BoolOrMask, DceProvider, DefaultDceProvider, Instantiate, JaxprTrace, JaxprTracer,
+    JaxprTracerRecipe, JaxprValue, PartialEvalRuntime, PartialEvalValueProvider, PartialVal,
+    PrimitiveEvalOutput, convert_constvars_jaxpr, dce_jaxpr, dce_jaxpr_closed_call_rule,
+    dce_jaxpr_consts, default_process_primitive, has_effects, instantiate_const,
+    make_jaxpr_effects, move_envvars, new_eqn_recipe, partition_pvals, separate_consts,
+    to_jaxpr_tracer, trace_to_jaxpr_nounits, trace_to_subjaxpr_nounits_fwd, tracers_to_jaxpr,
 };
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
 use jax::_src::source_info_util::{NameStack, SourceInfo, new_name_stack_with_name};
@@ -811,4 +814,428 @@ fn envvar_const_transforms_and_nounits_tracing_work() {
     assert!(mn_jaxpr.eqns().read().unwrap().is_empty());
     assert_eq!(mn_pvals.len(), 1);
     assert!(mn_consts.is_empty());
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct DceableTestEffect;
+
+impl Effect for DceableTestEffect {
+    fn value_eq(&self, other: &dyn Effect) -> bool {
+        (other as &dyn std::any::Any)
+            .downcast_ref::<Self>()
+            .is_some()
+    }
+
+    fn value_hash(&self) -> Option<u64> {
+        Some(202)
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct NonDceableTestEffect;
+
+impl Effect for NonDceableTestEffect {
+    fn value_eq(&self, other: &dyn Effect) -> bool {
+        (other as &dyn std::any::Any)
+            .downcast_ref::<Self>()
+            .is_some()
+    }
+
+    fn value_hash(&self) -> Option<u64> {
+        Some(303)
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct TestRefEffect {
+    var: Var,
+}
+
+impl Effect for TestRefEffect {
+    fn value_eq(&self, other: &dyn Effect) -> bool {
+        (other as &dyn std::any::Any)
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self.var == other.var)
+    }
+
+    fn value_hash(&self) -> Option<u64> {
+        Some(self.var.allocation_id() as u64)
+    }
+
+    fn jaxpr_input_effect_var(&self) -> Option<&dyn JaxprInputEffectClass<Input = Var>> {
+        Some(self)
+    }
+}
+
+impl JaxprInputEffectClass for TestRefEffect {
+    type Input = Var;
+
+    fn source_class_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+
+    fn input(&self) -> &Self::Input {
+        &self.var
+    }
+
+    fn replace_input(&self, input: Self::Input) -> Self {
+        Self { var: input }
+    }
+}
+
+#[derive(Clone)]
+struct AbstractRefAval;
+
+impl AbstractValue for AbstractRefAval {
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok("Ref{f32[]}".to_owned())
+    }
+}
+
+struct TestDceProvider;
+
+impl DceProvider for TestDceProvider {
+    fn is_abstract_ref(&self, aval: &AbstractValueRef) -> bool {
+        aval.str_short(false, false)
+            .is_ok_and(|repr| repr.starts_with("Ref{"))
+    }
+
+    fn is_ref_effect_for(&self, effect: &EffectValue, var: &Var) -> bool {
+        effect
+            .downcast_ref::<TestRefEffect>()
+            .is_some_and(|ref_eff| &ref_eff.var == var)
+    }
+
+    fn is_dceable_effect(&self, effect: &EffectValue) -> bool {
+        effect.downcast_ref::<DceableTestEffect>().is_some()
+            || jax::_src::interpreters::partial_eval::dceable_effects.contains(effect)
+    }
+}
+
+#[test]
+fn dce_jaxpr_prunes_dead_eqns_preserves_effects_identity_and_debug_info() {
+    let runtime = TestRuntime::new(true);
+    let ctx = runtime.current_jaxpr_eqn_context().unwrap();
+
+    let x0 = Var::new(ScalarAval::new("f32[]"));
+    let x1 = Var::new(ScalarAval::new("f32[]"));
+    let mid = Var::new(ScalarAval::new("f32[]"));
+    let y0 = Var::new(ScalarAval::new("f32[]"));
+    let y1 = Var::new(ScalarAval::new("f32[]"));
+
+    let e0 = new_jaxpr_eqn(
+        vec![Atom::Var(x0.clone())],
+        vec![mid.clone()],
+        primitive_ref(&primitive("step0")),
+        empty_params(),
+        Effects::new(),
+        None,
+        ctx.clone(),
+    );
+    let e1 = new_jaxpr_eqn(
+        vec![Atom::Var(mid)],
+        vec![y0.clone()],
+        primitive_ref(&primitive("step1")),
+        empty_params(),
+        Effects::new(),
+        None,
+        ctx.clone(),
+    );
+    let e2 = new_jaxpr_eqn(
+        vec![Atom::Var(x1.clone())],
+        vec![y1.clone()],
+        primitive_ref(&primitive("dead_branch")),
+        empty_params(),
+        Effects::new(),
+        None,
+        ctx.clone(),
+    );
+
+    let dbg = test_debug_info(
+        Some(vec!["x0".to_owned(), "x1".to_owned()]),
+        ResultPaths::known(vec!["result[0]".to_owned(), "result[1]".to_owned()]),
+    );
+    let jaxpr = Jaxpr::new_normal(
+        &runtime,
+        vec![],
+        vec![x0.clone(), x1.clone()],
+        vec![Atom::Var(y0.clone()), Atom::Var(y1)],
+        vec![e0, e1, e2],
+        Effects::new(),
+        Some(dbg),
+        false,
+        None,
+    )
+    .unwrap();
+
+    // No-op DCE preserves exact Jaxpr identity.
+    let (same, all_used) = dce_jaxpr(
+        &jaxpr,
+        BoolOrMask::All(true),
+        BoolOrMask::All(false),
+        BoolOrMask::All(true),
+        &DefaultDceProvider,
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(same, jaxpr);
+    assert_eq!(all_used, vec![true, true]);
+
+    // Pruning second output drops e2, keeps transitive e0 -> e1, and filters DebugInfo.
+    let (pruned, used_ins) = dce_jaxpr(
+        &jaxpr,
+        BoolOrMask::Mask(vec![true, false]),
+        BoolOrMask::All(false),
+        BoolOrMask::All(true),
+        &DefaultDceProvider,
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(used_ins, vec![true, false]);
+    assert_eq!(
+        pruned.invars().read().unwrap().as_slice(),
+        std::slice::from_ref(&x0)
+    );
+    assert_eq!(
+        pruned.outvars().read().unwrap().as_slice(),
+        &[Atom::Var(y0)]
+    );
+    assert_eq!(pruned.eqns().read().unwrap().len(), 2);
+    assert_eq!(
+        pruned.debug_info().arg_names().unwrap().as_ref(),
+        &["x0".to_owned()]
+    );
+    assert_eq!(
+        pruned.debug_info().safe_result_paths(1),
+        vec!["result[0]".to_owned()]
+    );
+
+    // instantiate forces unused input to remain.
+    let (inst_jaxpr, inst_used_ins) = dce_jaxpr(
+        &jaxpr,
+        BoolOrMask::Mask(vec![true, false]),
+        BoolOrMask::Mask(vec![false, true]),
+        BoolOrMask::All(true),
+        &DefaultDceProvider,
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(inst_used_ins, vec![true, true]);
+    assert_eq!(inst_jaxpr.invars().read().unwrap().as_slice(), &[x0, x1]);
+
+    // Effects: non-dceable retained; dceable dropped; dead-Ref dropped when live_inputs=false.
+    let r = Var::new(AbstractRefAval);
+    let r_out = Var::new(ScalarAval::new("f32[]"));
+    let mut non_dce_effs = Effects::new();
+    non_dce_effs.insert(NonDceableTestEffect);
+    let non_dce_eqn = new_jaxpr_eqn(
+        vec![],
+        vec![r_out.clone()],
+        primitive_ref(&primitive("impure")),
+        empty_params(),
+        non_dce_effs.clone(),
+        None,
+        ctx.clone(),
+    );
+    let mut dce_effs = Effects::new();
+    dce_effs.insert(DceableTestEffect);
+    let dce_eqn = new_jaxpr_eqn(
+        vec![],
+        vec![Var::new(ScalarAval::new("f32[]"))],
+        primitive_ref(&primitive("dceable_eff")),
+        empty_params(),
+        dce_effs,
+        None,
+        ctx.clone(),
+    );
+    let mut ref_effs = Effects::new();
+    ref_effs.insert(TestRefEffect { var: r.clone() });
+    let ref_write_eqn = new_jaxpr_eqn(
+        vec![Atom::Var(r.clone())],
+        vec![],
+        primitive_ref(&primitive("write_ref")),
+        empty_params(),
+        ref_effs,
+        None,
+        ctx,
+    );
+    let dce_provider = TestDceProvider;
+    assert!(has_effects(&non_dce_eqn, None, &dce_provider));
+    assert!(!has_effects(&dce_eqn, None, &dce_provider));
+    assert!(has_effects(&ref_write_eqn, Some(&[true]), &dce_provider));
+    assert!(!has_effects(&ref_write_eqn, Some(&[false]), &dce_provider));
+    assert!(
+        !jax::macros::_src::interpreters::partial_eval::has_effects!(
+            &ref_write_eqn,
+            Some(&[false]),
+            &dce_provider
+        )
+    );
+
+    let eff_jaxpr = Jaxpr::new_normal(
+        &runtime,
+        vec![],
+        vec![r],
+        vec![Atom::Var(r_out)],
+        vec![non_dce_eqn, dce_eqn, ref_write_eqn],
+        non_dce_effs,
+        Some(test_debug_info(None, ResultPaths::Unknown)),
+        false,
+        None,
+    )
+    .unwrap();
+    let (eff_pruned, eff_used_ins) = jax::macros::_src::interpreters::partial_eval::dce_jaxpr!(
+        &eff_jaxpr,
+        BoolOrMask::Mask(vec![false]),
+        BoolOrMask::All(false),
+        BoolOrMask::Mask(vec![false]),
+        &dce_provider,
+        &runtime,
+    )
+    .unwrap();
+    // Only non_dce_eqn survives; dce_eqn and ref_write_eqn (with dead ref input) are eliminated.
+    assert_eq!(eff_used_ins, vec![false]);
+    assert_eq!(eff_pruned.eqns().read().unwrap().len(), 1);
+}
+
+#[test]
+fn dce_jaxpr_consts_and_closed_call_rule_work() {
+    let runtime = TestRuntime::new(true);
+    let ctx = runtime.current_jaxpr_eqn_context().unwrap();
+
+    let c0 = Var::new(ScalarAval::new("i64[]"));
+    let c1 = Var::new(ScalarAval::new("i64[]"));
+    let x = Var::new(ScalarAval::new("f32[]"));
+    let y0 = Var::new(ScalarAval::new("f32[]"));
+    let y1 = Var::new(ScalarAval::new("f32[]"));
+
+    let e0 = new_jaxpr_eqn(
+        vec![Atom::Var(c0.clone()), Atom::Var(x.clone())],
+        vec![y0.clone()],
+        primitive_ref(&primitive("use_c0")),
+        empty_params(),
+        Effects::new(),
+        None,
+        ctx.clone(),
+    );
+    let e1 = new_jaxpr_eqn(
+        vec![Atom::Var(c1.clone())],
+        vec![y1.clone()],
+        primitive_ref(&primitive("use_c1")),
+        empty_params(),
+        Effects::new(),
+        None,
+        ctx.clone(),
+    );
+
+    let val0: CoreIrValue = Arc::new(HostScalar {
+        value: 10,
+        literalable: false,
+    });
+    let val1: CoreIrValue = Arc::new(HostScalar {
+        value: 20,
+        literalable: false,
+    });
+    let inner = Jaxpr::new_normal(
+        &runtime,
+        vec![c0, c1],
+        vec![x.clone()],
+        vec![Atom::Var(y0.clone()), Atom::Var(y1)],
+        vec![e0, e1],
+        Effects::new(),
+        Some(test_debug_info(None, ResultPaths::Unknown)),
+        false,
+        Some(vec![Arc::clone(&val0), val1]),
+    )
+    .unwrap();
+
+    let (pruned_consts_jaxpr, used_consts, used_inputs) =
+        jax::macros::_src::interpreters::partial_eval::dce_jaxpr_consts!(
+            &inner,
+            &[true, false],
+            BoolOrMask::All(false),
+            &DefaultDceProvider,
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(used_consts, vec![true, false]);
+    assert_eq!(used_inputs, vec![true]);
+    assert_eq!(pruned_consts_jaxpr.num_consts(), 1);
+    assert!(Arc::ptr_eq(
+        &pruned_consts_jaxpr.consts().read().unwrap()[0],
+        &val0
+    ));
+    assert_eq!(pruned_consts_jaxpr.eqns().read().unwrap().len(), 1);
+
+    let (direct_pruned, direct_uc, direct_ui) = dce_jaxpr_consts(
+        &inner,
+        &[true, false],
+        BoolOrMask::All(false),
+        &DefaultDceProvider,
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(direct_uc, used_consts);
+    assert_eq!(direct_ui, used_inputs);
+    assert_eq!(direct_pruned.num_consts(), 1);
+
+    // closed_call rule: unchanged returns exact eqn identity; partial outputs shrink call_jaxpr.
+    let detached = convert_constvars_jaxpr(&inner).unwrap();
+    let call_a = Var::new(ScalarAval::new("i64[]"));
+    let call_b = Var::new(ScalarAval::new("i64[]"));
+    let call_x = Var::new(ScalarAval::new("f32[]"));
+    let out_a = Var::new(ScalarAval::new("f32[]"));
+    let out_b = Var::new(ScalarAval::new("f32[]"));
+    let mut call_params = IndexMap::new();
+    call_params.insert("call_jaxpr".to_owned(), Arc::new(detached) as CoreIrValue);
+    let call_eqn = new_jaxpr_eqn(
+        vec![
+            Atom::Var(call_a.clone()),
+            Atom::Var(call_b),
+            Atom::Var(call_x.clone()),
+        ],
+        vec![out_a.clone(), out_b],
+        primitive_ref(&primitive("closed_call")),
+        call_params,
+        Effects::new(),
+        None,
+        ctx,
+    );
+
+    let (unchanged_ins, unchanged_eqn) = dce_jaxpr_closed_call_rule(
+        &[true, true],
+        &[true, true, true],
+        &call_eqn,
+        &DefaultDceProvider,
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(unchanged_ins, vec![true, true, true]);
+    assert!(unchanged_eqn.unwrap().is_same(&call_eqn));
+
+    let (shrunk_ins, shrunk_eqn) = dce_jaxpr_closed_call_rule(
+        &[true, false],
+        &[true, true, true],
+        &call_eqn,
+        &DefaultDceProvider,
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(shrunk_ins, vec![true, false, true]);
+    let shrunk_eqn = shrunk_eqn.expect("shrunk call eqn");
+    assert_eq!(
+        shrunk_eqn.invars().read().unwrap().as_slice(),
+        &[Atom::Var(call_a), Atom::Var(call_x)]
+    );
+    assert_eq!(shrunk_eqn.outvars().read().unwrap().as_slice(), &[out_a]);
+    let inner_shrunk = shrunk_eqn
+        .params()
+        .read()
+        .unwrap()
+        .get("call_jaxpr")
+        .unwrap()
+        .downcast_ref::<Jaxpr>()
+        .unwrap()
+        .clone();
+    assert_eq!(inner_shrunk.eqns().read().unwrap().len(), 1);
 }

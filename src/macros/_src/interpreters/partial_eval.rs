@@ -73,9 +73,42 @@ macro_rules! partial_eval_trace_to_jaxpr_nounits {
     }};
 }
 
+#[macro_export]
+macro_rules! partial_eval_has_effects {
+    ($eqn:expr, $live_ins:expr, $provider:expr $(,)?) => {{ $crate::_src::interpreters::partial_eval::has_effects($eqn, $live_ins, $provider) }};
+}
+
+#[macro_export]
+macro_rules! partial_eval_dce_jaxpr {
+    ($jaxpr:expr, $used_outputs:expr, $instantiate:expr, $live_inputs:expr, $provider:expr, $runtime:expr $(,)?) => {{
+        $crate::_src::interpreters::partial_eval::dce_jaxpr(
+            $jaxpr,
+            $used_outputs,
+            $instantiate,
+            $live_inputs,
+            $provider,
+            $runtime,
+        )
+    }};
+}
+
+#[macro_export]
+macro_rules! partial_eval_dce_jaxpr_consts {
+    ($jaxpr:expr, $used_outputs:expr, $instantiate:expr, $provider:expr, $runtime:expr $(,)?) => {{
+        $crate::_src::interpreters::partial_eval::dce_jaxpr_consts(
+            $jaxpr,
+            $used_outputs,
+            $instantiate,
+            $provider,
+            $runtime,
+        )
+    }};
+}
+
 pub use crate::{
     partial_eval_convert_constvars_jaxpr as convert_constvars_jaxpr,
-    partial_eval_make_jaxpr_effects as make_jaxpr_effects,
+    partial_eval_dce_jaxpr as dce_jaxpr, partial_eval_dce_jaxpr_consts as dce_jaxpr_consts,
+    partial_eval_has_effects as has_effects, partial_eval_make_jaxpr_effects as make_jaxpr_effects,
     partial_eval_move_envvars as move_envvars, partial_eval_new_eqn_recipe as new_eqn_recipe,
     partial_eval_partition_pvals as partition_pvals,
     partial_eval_separate_consts as separate_consts,
