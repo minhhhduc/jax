@@ -5,8 +5,9 @@
 //! and abstract values are provider frontiers, not eager Rust fallbacks.
 
 use std::any::{Any, TypeId};
+use std::cell::{Cell, RefCell};
 use std::collections::BTreeMap;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -25,6 +26,8 @@ use super::effects::{
     DimensionOwnerError, DimensionOwnerErrorClass, Effect, OwnedDimensionValue, ShapeDim,
 };
 use super::linear_util::{DebugInfo, DebugInfoReplacement};
+use super::pretty_printer::{self as pp, Doc};
+use super::tree_util::PyTreeAuxValue;
 pub use jax_macros::dataclass;
 
 /// An owned value passed through an abstract-value provider boundary.
@@ -927,6 +930,34 @@ struct LiteralInner {
     aval: AbstractValueRef,
 }
 
+/// Source `Literal.pretty_print`'s scalar branch: scalars print their value,
+/// non-scalar host values print `[...]`.
+fn scalar_literal_repr(value: &CoreIrValue) -> String {
+    let any = &**value as &dyn Any;
+    if let Some(flag) = any.downcast_ref::<bool>() {
+        return if *flag { "True" } else { "False" }.to_owned();
+    }
+    if let Some(number) = any.downcast_ref::<i64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<i32>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<u64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<usize>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<f64>() {
+        return format_python_float(*number);
+    }
+    if let Some(text) = any.downcast_ref::<String>() {
+        return text.clone();
+    }
+    "[...]".to_owned()
+}
+
 impl Literal {
     pub fn new(val: CoreIrValue, aval: AbstractValueRef) -> Self {
         Self {
@@ -940,6 +971,23 @@ impl Literal {
 
     pub fn aval(&self) -> AbstractValueRef {
         self.inner.aval.clone()
+    }
+
+    /// Source `Literal.pretty_print`.
+    pub fn pretty_print<C>(&self, _context: &C, print_dtype: bool) -> Result<String, SourceError>
+    where
+        C: VarNameContext + ?Sized,
+    {
+        let val_str = scalar_literal_repr(&self.val());
+        if print_dtype {
+            Ok(format!("{val_str}:{}", self.aval().str_short(true, false)?))
+        } else {
+            Ok(val_str)
+        }
+    }
+
+    pub fn try_repr(&self) -> Result<String, SourceError> {
+        Ok(scalar_literal_repr(&self.val()))
     }
 
     pub fn same_identity(&self, other: &Self) -> bool {
@@ -5006,6 +5054,11 @@ impl Jaxpr {
         })
     }
 
+    /// Source object identity (`id(jaxpr)`), used by shared-jaxpr printing.
+    pub fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
     pub fn all_invars(&self) -> SharedList<Var> {
         self.inner.all_invars.clone()
     }
@@ -6402,4 +6455,879 @@ fn invalid_memory_space<S: MemorySpaceValue>(memory_space: &S) -> CoreError {
         message: message.clone(),
         cause: SourceError::new(SourceErrorClass::AssertionError, message),
     }
+}
+
+// ---------------------------------------------------------------------------
+// Jaxpr pretty printing (`pp_*`)
+// ---------------------------------------------------------------------------
+
+/// Source `_encode_digits_alphabetic`: `0 -> a`, `25 -> z`, `26 -> ba`, `-1 -> *`.
+pub fn encode_digits_alphabetic(n: i64) -> String {
+    if n == -1 {
+        return "*".to_owned();
+    }
+    let mut n = n;
+    let mut out = String::new();
+    while out.is_empty() || n != 0 {
+        let digit = n.rem_euclid(26);
+        n = n.div_euclid(26);
+        out.insert(0, char::from(b'a' + digit as u8));
+    }
+    out
+}
+
+/// Source `JaxprPpSettings`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JaxprPpSettings {
+    pub print_shapes: bool,
+    pub source_info: bool,
+    pub name_stack: bool,
+    pub custom_pp_eqn_rules: bool,
+    pub print_effects: bool,
+}
+
+impl Default for JaxprPpSettings {
+    fn default() -> Self {
+        Self {
+            print_shapes: true,
+            source_info: false,
+            name_stack: false,
+            custom_pp_eqn_rules: true,
+            print_effects: false,
+        }
+    }
+}
+
+impl JaxprPpSettings {
+    pub fn with_source_info(mut self, value: bool) -> Self {
+        self.source_info = value;
+        self
+    }
+
+    pub fn with_print_shapes(mut self, value: bool) -> Self {
+        self.print_shapes = value;
+        self
+    }
+
+    pub fn with_name_stack(mut self, value: bool) -> Self {
+        self.name_stack = value;
+        self
+    }
+
+    pub fn with_custom_pp_eqn_rules(mut self, value: bool) -> Self {
+        self.custom_pp_eqn_rules = value;
+        self
+    }
+
+    pub fn with_print_effects(mut self, value: bool) -> Self {
+        self.print_effects = value;
+        self
+    }
+}
+
+/// Source `JaxprPpContext`: globally unique variable names within nested Jaxprs.
+#[derive(Default)]
+pub struct JaxprPpContext {
+    var_names: RefCell<HashMap<usize, String>>,
+    next_fresh: Cell<i64>,
+    shared_jaxpr_names: RefCell<HashSet<String>>,
+    shared_jaxprs: RefCell<HashMap<usize, String>>,
+}
+
+impl JaxprPpContext {
+    /// Source `__init__`; `var_names` pre-populates renamed variables
+    /// (for example the `_` names from [`dropvars`]).
+    pub fn new(var_names: Option<HashMap<usize, String>>) -> Self {
+        Self {
+            var_names: RefCell::new(var_names.unwrap_or_default()),
+            next_fresh: Cell::new(0),
+            shared_jaxpr_names: RefCell::new(HashSet::new()),
+            shared_jaxprs: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn fresh_name(&self) -> String {
+        loop {
+            let index = self.next_fresh.get();
+            self.next_fresh.set(index + 1);
+            let name = encode_digits_alphabetic(index);
+            if !self.shared_jaxpr_names.borrow().contains(&name) {
+                return name;
+            }
+        }
+    }
+
+    /// Source `suggest_same_var_names`: alias fresh variables to printed names.
+    pub fn suggest_same_var_names(
+        &self,
+        for_vars: &[Atom],
+        like_vars: &[Atom],
+    ) -> Result<(), SourceError> {
+        if for_vars.len() != like_vars.len() {
+            // The mismatch can happen when printing an invalid Jaxpr.
+            return Ok(());
+        }
+        let mut used_like_vars: HashSet<usize> = HashSet::new();
+        for (for_var, like_var) in for_vars.iter().zip(like_vars.iter()) {
+            let (Atom::Var(for_var), Atom::Var(like_var)) = (for_var, like_var) else {
+                continue;
+            };
+            if used_like_vars.contains(&like_var.allocation_id())
+                || self
+                    .var_names
+                    .borrow()
+                    .contains_key(&for_var.allocation_id())
+            {
+                continue;
+            }
+            used_like_vars.insert(like_var.allocation_id());
+            let name = like_var.pretty_print(self, true)?;
+            self.var_names
+                .borrow_mut()
+                .insert(for_var.allocation_id(), name);
+        }
+        Ok(())
+    }
+
+    /// Record a shared (hoisted) jaxpr name.
+    pub fn add_shared_jaxpr(&self, jaxpr: &Jaxpr, name: &str) {
+        self.shared_jaxpr_names.borrow_mut().insert(name.to_owned());
+        self.shared_jaxprs
+            .borrow_mut()
+            .insert(jaxpr.allocation_id(), name.to_owned());
+    }
+
+    /// Source `shared_jaxprs.get(jaxpr)`.
+    pub fn shared_jaxpr_name(&self, jaxpr: &Jaxpr) -> Option<String> {
+        self.shared_jaxprs
+            .borrow()
+            .get(&jaxpr.allocation_id())
+            .cloned()
+    }
+
+    pub fn has_shared_jaxpr_names(&self) -> bool {
+        !self.shared_jaxpr_names.borrow().is_empty()
+    }
+}
+
+impl VarNameContext for JaxprPpContext {
+    fn var_name(&self, var: &Var) -> Result<String, SourceError> {
+        let id = var.allocation_id();
+        if let Some(name) = self.var_names.borrow().get(&id) {
+            return Ok(name.clone());
+        }
+        let name = self.fresh_name();
+        self.var_names.borrow_mut().insert(id, name.clone());
+        Ok(name)
+    }
+}
+
+/// Source `_dropvars`: map never-used variables to `_`.
+pub fn dropvars(jaxpr: &Jaxpr) -> HashMap<usize, String> {
+    let mut varnames: HashMap<usize, String> = HashMap::new();
+    let mut used: HashSet<usize> = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .iter()
+        .filter_map(|atom| match atom {
+            Atom::Var(v) => Some(v.allocation_id()),
+            Atom::Literal(_) => None,
+        })
+        .collect();
+    let eqns = jaxpr
+        .eqns()
+        .read()
+        .expect("Jaxpr eqns lock poisoned")
+        .clone();
+    for eqn in eqns.iter().rev() {
+        for v in eqn
+            .outvars()
+            .read()
+            .expect("eqn outvars lock poisoned")
+            .iter()
+        {
+            if !used.contains(&v.allocation_id()) {
+                varnames.insert(v.allocation_id(), "_".to_owned());
+            }
+        }
+        for atom in eqn
+            .invars()
+            .read()
+            .expect("eqn invars lock poisoned")
+            .iter()
+        {
+            if let Atom::Var(v) = atom {
+                used.insert(v.allocation_id());
+            }
+        }
+    }
+    varnames
+}
+
+/// Source `pp_aval`.
+pub fn pp_aval(a: &AbstractValueRef) -> Result<String, SourceError> {
+    a.str_short(true, false)
+}
+
+/// Source `pp_var`.
+pub fn pp_var(
+    v: &Atom,
+    context: &JaxprPpContext,
+    print_literal_dtype: bool,
+    is_binder: bool,
+) -> Result<Doc, SourceError> {
+    let name = match v {
+        Atom::Var(var) => var.pretty_print(context, print_literal_dtype)?,
+        Atom::Literal(literal) => literal.pretty_print(context, print_literal_dtype)?,
+    };
+    match v {
+        Atom::Var(var) if !var.is_drop_var() => Ok(if is_binder {
+            pp::text(name.clone(), None, Some(format!("v_{name}")), None)
+        } else {
+            pp::text(name.clone(), None, None, Some(format!("#v_{name}")))
+        }),
+        _ => Ok(pp::text(name, None, None, None)),
+    }
+}
+
+/// Source `pp_vars`.
+pub fn pp_vars(
+    vs: &[Atom],
+    context: &JaxprPpContext,
+    separator: &str,
+    print_shapes: bool,
+    is_binder: bool,
+) -> Result<Doc, SourceError> {
+    let separator_doc = pp::text(
+        if separator.is_empty() {
+            String::new()
+        } else {
+            separator.to_owned()
+        },
+        None,
+        None,
+        None,
+    );
+    let sep = separator_doc.add(&pp::group(pp::brk(" ")));
+    let mut docs = Vec::with_capacity(vs.len());
+    for v in vs {
+        let var_doc = pp_var(v, context, true, is_binder)?;
+        if print_shapes {
+            let aval = pp_aval(&v.aval())?;
+            docs.push(var_doc.add(&pp::type_annotation(pp::text(
+                format!(":{aval}"),
+                None,
+                None,
+                None,
+            ))));
+        } else {
+            docs.push(var_doc);
+        }
+    }
+    Ok(pp::nest(2, pp::group(pp::join(sep, docs))))
+}
+
+/// Source `str(v)` for a parameter value.
+///
+/// Parameter values are opaque handles, so this renders the common scalar and
+/// text cases and reports an opaque placeholder otherwise.
+fn param_value_str(value: &CoreIrValue) -> String {
+    let any = &**value as &dyn Any;
+    if let Some(text) = any.downcast_ref::<String>() {
+        return text.clone();
+    }
+    if let Some(text) = any.downcast_ref::<&'static str>() {
+        return (*text).to_owned();
+    }
+    if let Some(flag) = any.downcast_ref::<bool>() {
+        return if *flag { "True" } else { "False" }.to_owned();
+    }
+    if let Some(number) = any.downcast_ref::<i64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<i32>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<u64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<usize>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<f64>() {
+        return format_python_float(*number);
+    }
+    if let Some(value) = any.downcast_ref::<PyTreeAuxValue>() {
+        return value.repr_str();
+    }
+    "<value>".to_owned()
+}
+
+/// Python `str(float)` for the common finite cases.
+fn format_python_float(value: f64) -> String {
+    if value.is_nan() {
+        return "nan".to_owned();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            "-inf".to_owned()
+        } else {
+            "inf".to_owned()
+        };
+    }
+    if value.fract() == 0.0 && value.abs() < 1e16 {
+        return format!("{value:.1}");
+    }
+    format!("{value}")
+}
+
+/// Source `re.sub(r" at 0x([0-9a-fA-F]+)", mask)` for parameter rendering.
+fn mask_addresses(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if text[index..].starts_with(" at 0x") {
+            out.push_str(" at 0x");
+            index += " at 0x".len();
+            while index < bytes.len() && bytes[index].is_ascii_hexdigit() {
+                out.push('X');
+                index += 1;
+            }
+        } else {
+            let ch = text[index..].chars().next().expect("non-empty");
+            out.push(ch);
+            index += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Source `pp_kv_pair`.
+pub fn pp_kv_pair(
+    k: &str,
+    v: &CoreIrValue,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let any = &**v as &dyn Any;
+    let value_doc = if let Some(tuple) = any.downcast_ref::<JaxprTuple>()
+        && tuple
+            .items()
+            .iter()
+            .all(|item| (&**item as &dyn Any).is::<Jaxpr>())
+    {
+        let jaxprs = tuple
+            .items()
+            .iter()
+            .map(|item| {
+                (&**item as &dyn Any)
+                    .downcast_ref::<Jaxpr>()
+                    .cloned()
+                    .expect("checked above")
+            })
+            .collect::<Vec<_>>();
+        pp_jaxprs(&jaxprs, context, settings)?
+    } else if let Some(jaxpr) = any.downcast_ref::<Jaxpr>() {
+        pp_jaxpr(jaxpr, context, settings)?
+    } else if let Some(doc) = any.downcast_ref::<Doc>() {
+        doc.clone()
+    } else {
+        pp::text(mask_addresses(&param_value_str(v)), None, None, None)
+    };
+    Ok(pp::text(format!("{k}="), None, None, None).add(&value_doc))
+}
+
+/// Source `pp_kv_pairs`.
+pub fn pp_kv_pairs(
+    kv_pairs: &[(String, CoreIrValue)],
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    if kv_pairs.is_empty() {
+        return Ok(pp::nil());
+    }
+    let mut docs = Vec::with_capacity(kv_pairs.len());
+    for (k, v) in kv_pairs {
+        docs.push(pp_kv_pair(k, v, context, settings)?);
+    }
+    Ok(pp::group(pp::concat(vec![
+        pp::nest(
+            2,
+            pp::concat(vec![
+                pp::text("[", None, None, None),
+                pp::brk(""),
+                pp::join(pp::brk(" "), docs),
+            ]),
+        ),
+        pp::brk(""),
+        pp::text("]", None, None, None),
+    ])))
+}
+
+/// Source `CustomPpEqnRule`.
+pub type CustomPpEqnRule = Arc<
+    dyn Fn(&JaxprEqn, &JaxprPpContext, &JaxprPpSettings) -> Result<Doc, SourceError> + Send + Sync,
+>;
+
+/// Source `PpSubjaxprsRule`.
+pub type PpSubjaxprsRule =
+    Arc<dyn Fn(&JaxprEqn) -> Result<Vec<(Option<String>, Jaxpr)>, SourceError> + Send + Sync>;
+
+static PP_EQN_RULES: OnceLock<RwLock<HashMap<usize, CustomPpEqnRule>>> = OnceLock::new();
+static PP_SUBJAXPRS_RULES: OnceLock<RwLock<HashMap<usize, PpSubjaxprsRule>>> = OnceLock::new();
+
+fn pp_eqn_rules() -> &'static RwLock<HashMap<usize, CustomPpEqnRule>> {
+    PP_EQN_RULES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn pp_subjaxprs_rules() -> &'static RwLock<HashMap<usize, PpSubjaxprsRule>> {
+    PP_SUBJAXPRS_RULES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Source `pp_eqn_rules[primitive] = rule`.
+pub fn register_pp_eqn_rule(primitive: &Primitive, rule: CustomPpEqnRule) {
+    pp_eqn_rules()
+        .write()
+        .expect("pp_eqn_rules lock poisoned")
+        .insert(primitive.allocation_id(), rule);
+}
+
+pub fn get_pp_eqn_rule(primitive: &PrimitiveRef) -> Option<CustomPpEqnRule> {
+    pp_eqn_rules()
+        .read()
+        .expect("pp_eqn_rules lock poisoned")
+        .get(&primitive.allocation_id())
+        .cloned()
+}
+
+/// Source `pp_subjaxprs_rules[primitive] = rule`.
+pub fn register_pp_subjaxprs_rule(primitive: &Primitive, rule: PpSubjaxprsRule) {
+    pp_subjaxprs_rules()
+        .write()
+        .expect("pp_subjaxprs_rules lock poisoned")
+        .insert(primitive.allocation_id(), rule);
+}
+
+pub fn get_pp_subjaxprs_rule(primitive: &PrimitiveRef) -> Option<PpSubjaxprsRule> {
+    pp_subjaxprs_rules()
+        .read()
+        .expect("pp_subjaxprs_rules lock poisoned")
+        .get(&primitive.allocation_id())
+        .cloned()
+}
+
+/// Source `eqn.source_info`, when the equation carries a source-info value.
+fn eqn_source_info(eqn: &JaxprEqn) -> Option<crate::_src::source_info_util::SourceInfo> {
+    let info = eqn.source_info();
+    (&*info as &dyn Any)
+        .downcast_ref::<crate::_src::source_info_util::SourceInfo>()
+        .cloned()
+}
+
+/// Source `_pp_subjaxprs`.
+pub fn pp_subjaxprs(
+    eqn: &JaxprEqn,
+    settings: &JaxprPpSettings,
+) -> Result<Vec<(Option<String>, Jaxpr)>, SourceError> {
+    if settings.custom_pp_eqn_rules
+        && let Some(rule) = get_pp_subjaxprs_rule(&eqn.primitive())
+    {
+        return rule(eqn);
+    }
+    let name = eqn
+        .params()
+        .read()
+        .expect("eqn params lock poisoned")
+        .get("name")
+        .and_then(|value| (&**value as &dyn Any).downcast_ref::<String>())
+        .cloned();
+    // TODO: keep an elaborate heuristic for name=, as in the source.
+    jaxprs_in_params(&eqn.params())
+        .map(|jaxpr| jaxpr.map(|jaxpr| (name.clone(), jaxpr)))
+        .collect::<Result<Vec<_>, _>>()
+}
+
+/// Source `_pp_eqn`.
+pub fn pp_eqn_with(
+    eqn: &JaxprEqn,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+    params: Option<Vec<String>>,
+    name: Option<&str>,
+) -> Result<Doc, SourceError> {
+    let source_info = eqn_source_info(eqn);
+    // Source `source_info_util.summarize` needs the traceback provider, which
+    // this port does not have; the name stack is the available source text.
+    let annotation = if settings.source_info {
+        source_info
+            .as_ref()
+            .map(|info| info.name_stack().to_string())
+    } else {
+        None
+    };
+    let param_names = params.unwrap_or_else(|| {
+        let map = eqn.params();
+        let guard = map.read().expect("eqn params lock poisoned");
+        let mut names: Vec<String> = guard.keys().cloned().collect();
+        names.sort();
+        names
+    });
+    let name_stack_annotation = if settings.name_stack {
+        source_info
+            .as_ref()
+            .map(|info| format!("[{}]", info.name_stack()))
+    } else {
+        None
+    };
+    let outvars = eqn
+        .outvars()
+        .read()
+        .expect("eqn outvars lock poisoned")
+        .clone();
+    let invars = eqn
+        .invars()
+        .read()
+        .expect("eqn invars lock poisoned")
+        .clone();
+    let lhs = pp_vars(
+        &outvars.iter().cloned().map(Atom::Var).collect::<Vec<_>>(),
+        context,
+        "",
+        settings.print_shapes,
+        true,
+    )?;
+    let primitive_name = name
+        .map(ToOwned::to_owned)
+        .or_else(|| {
+            eqn.primitive()
+                .as_primitive()
+                .and_then(|primitive| primitive.try_repr().ok())
+        })
+        .unwrap_or_else(|| "<primitive>".to_owned());
+    let mut rhs: Vec<Doc> = Vec::new();
+    rhs.push(pp::text(primitive_name, name_stack_annotation, None, None));
+    let params_map = eqn.params();
+    let param_guard = params_map.read().expect("eqn params lock poisoned");
+    let kv_pairs: Vec<(String, CoreIrValue)> = param_names
+        .iter()
+        .filter_map(|key| {
+            param_guard
+                .get(key)
+                .map(|value| (key.clone(), Arc::clone(value)))
+        })
+        .collect();
+    drop(param_guard);
+    rhs.push(pp_kv_pairs(&kv_pairs, context, settings)?);
+    rhs.push(pp::text(" ", None, None, None).add(&pp_vars(&invars, context, "", false, false)?));
+    if outvars.is_empty() {
+        Ok(pp::concat(rhs))
+    } else {
+        let mut docs = vec![lhs, pp::text(" = ", annotation, None, None)];
+        docs.extend(rhs);
+        Ok(pp::concat(docs))
+    }
+}
+
+/// Source `_pp_eqn`.
+pub fn pp_eqn_default(
+    eqn: &JaxprEqn,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    pp_eqn_with(eqn, context, settings, None, None)
+}
+
+/// Source `pp_eqn`.
+pub fn pp_eqn(
+    eqn: &JaxprEqn,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let rule = if settings.custom_pp_eqn_rules {
+        get_pp_eqn_rule(&eqn.primitive())
+    } else {
+        None
+    };
+    let doc = match rule {
+        Some(rule) => rule(eqn, context, settings)?,
+        None => pp_eqn_default(eqn, context, settings)?,
+    };
+    Ok(
+        match eqn_source_info(eqn).and_then(|info| info.traceback().cloned()) {
+            Some(traceback) => pp::source_map(doc, traceback),
+            None => doc,
+        },
+    )
+}
+
+/// Source `pp_eqns`.
+pub fn pp_eqns(
+    eqns: &[JaxprEqn],
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let mut docs = Vec::with_capacity(eqns.len());
+    for eqn in eqns {
+        docs.push(pp_eqn(eqn, context, settings)?);
+    }
+    Ok(pp::join(pp::brk("; "), docs))
+}
+
+/// Source `pp_effect`.
+pub fn pp_effect(effect: &crate::_src::effects::EffectValue) -> Doc {
+    pp::text(effect.to_string(), None, None, None)
+}
+
+/// Source `pp_jaxpr_skeleton`.
+pub fn pp_jaxpr_skeleton(
+    jaxpr: &Jaxpr,
+    eqns_fn: &dyn Fn() -> Result<Doc, SourceError>,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let constvars: Vec<Atom> = jaxpr
+        .constvars()
+        .read()
+        .expect("Jaxpr constvars lock poisoned")
+        .iter()
+        .cloned()
+        .map(Atom::Var)
+        .collect();
+    let invars: Vec<Atom> = jaxpr
+        .invars()
+        .read()
+        .expect("Jaxpr invars lock poisoned")
+        .iter()
+        .cloned()
+        .map(Atom::Var)
+        .collect();
+    let constvars_doc = pp_vars(&constvars, context, "", settings.print_shapes, true)?;
+    let invars_doc = pp_vars(&invars, context, "", settings.print_shapes, true)?;
+    let eqns_doc = eqns_fn()?;
+    let outvars = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .clone();
+    let outvars_doc = pp::concat(vec![
+        pp::text("(", None, None, None),
+        pp_vars(&outvars, context, ",", false, false)?,
+        pp::text(
+            if outvars.len() == 1 { ",)" } else { ")" },
+            None,
+            None,
+            None,
+        ),
+    ]);
+    let mut effect_docs: Vec<Doc> = Vec::new();
+    if settings.print_effects {
+        effect_docs.push(pp::text(" : { ", None, None, None));
+        for (index, effect) in jaxpr.effects().iter().enumerate() {
+            if index > 0 {
+                effect_docs.push(pp::text(", ", None, None, None));
+            }
+            effect_docs.push(pp_effect(effect));
+        }
+        effect_docs.push(pp::text(" }", None, None, None));
+    }
+    let body = pp::group(pp::nest(
+        2,
+        pp::concat(vec![
+            pp::text("{ ", None, None, None),
+            pp::keyword(pp::text("lambda ", None, None, None)),
+            constvars_doc,
+            pp::text("; ", None, None, None),
+            invars_doc,
+            pp::text(". ", None, None, None),
+            pp::keyword(pp::text("let", None, None, None)),
+            pp::nest(2, pp::brk(" ").add(&eqns_doc)),
+            pp::brk(" "),
+            pp::keyword(pp::text("in ", None, None, None)),
+            outvars_doc,
+            pp::concat(effect_docs),
+        ]),
+    ));
+    Ok(body.add(&pp::text(" }", None, None, None)))
+}
+
+/// Source `pp_shared_jaxpr`.
+pub fn pp_shared_jaxpr(
+    name: &str,
+    jaxpr: &Jaxpr,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let eqns_fn = || {
+        let eqns = jaxpr
+            .eqns()
+            .read()
+            .expect("Jaxpr eqns lock poisoned")
+            .clone();
+        pp_eqns(&eqns, context, settings)
+    };
+    let skeleton = pp_jaxpr_skeleton(jaxpr, &eqns_fn, context, settings)?;
+    Ok(pp::concat(vec![
+        pp::text("let ", None, None, None),
+        pp::text(name, None, Some(format!("g_{name}")), None),
+        pp::text(" = ", None, None, None),
+        skeleton,
+        pp::text(" in", None, None, None),
+        pp::brk(" "),
+    ]))
+}
+
+/// Source `pp_jaxpr`.
+pub fn pp_jaxpr(
+    jaxpr: &Jaxpr,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    if let Some(name) = context.shared_jaxpr_name(jaxpr) {
+        return Ok(pp::text(
+            name.clone(),
+            None,
+            None,
+            Some(format!("#g_{name}")),
+        ));
+    }
+    let eqns_fn = || {
+        let eqns = jaxpr
+            .eqns()
+            .read()
+            .expect("Jaxpr eqns lock poisoned")
+            .clone();
+        pp_eqns(&eqns, context, settings)
+    };
+    pp_jaxpr_skeleton(jaxpr, &eqns_fn, context, settings)
+}
+
+/// Source `pp_jaxprs`.
+pub fn pp_jaxprs(
+    jaxprs: &[Jaxpr],
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let mut docs = Vec::with_capacity(jaxprs.len());
+    for jaxpr in jaxprs {
+        docs.push(pp_jaxpr(jaxpr, context, settings)?);
+    }
+    Ok(pp::group(pp::concat(vec![
+        pp::nest(
+            2,
+            pp::concat(vec![
+                pp::text("(", None, None, None),
+                pp::brk(""),
+                pp::join(pp::brk(" "), docs),
+            ]),
+        ),
+        pp::brk(""),
+        pp::text(")", None, None, None),
+    ])))
+}
+
+/// Source `pp_jaxpr_eqn_range`.
+pub fn pp_jaxpr_eqn_range(
+    jaxpr: &Jaxpr,
+    lo: usize,
+    hi: usize,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let eqns = jaxpr
+        .eqns()
+        .read()
+        .expect("Jaxpr eqns lock poisoned")
+        .clone();
+    let eqn_count = eqns.len();
+    let lo = lo.min(eqn_count);
+    let hi = hi.min(eqn_count).max(lo);
+    let slice: Vec<JaxprEqn> = eqns[lo..hi].to_vec();
+    let eqns_fn = || {
+        let mut docs: Vec<Doc> = Vec::new();
+        if slice.is_empty() && eqn_count != 0 {
+            docs.push(pp::text("...", None, None, None));
+        } else {
+            if lo != 0 {
+                docs.push(pp::text("...", None, None, None));
+            }
+            for eqn in &slice {
+                docs.push(pp_eqn(eqn, context, settings)?);
+            }
+            if hi != eqn_count {
+                docs.push(pp::text("...", None, None, None));
+            }
+        }
+        Ok(pp::join(pp::brk("; "), docs))
+    };
+    pp_jaxpr_skeleton(jaxpr, &eqns_fn, context, settings)
+}
+
+/// Source `pp_toplevel_jaxpr`: hoist jaxprs printed more than once.
+pub fn pp_toplevel_jaxpr(
+    jaxpr_to_print: &Jaxpr,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let context = JaxprPpContext::new(Some(dropvars(jaxpr_to_print)));
+
+    let mut names: HashMap<usize, String> = HashMap::new();
+    let mut jaxpr_counts: HashMap<usize, usize> = HashMap::new();
+    let mut jaxprs: HashMap<usize, Jaxpr> = HashMap::new();
+    let root_id = jaxpr_to_print.allocation_id();
+    jaxprs.insert(root_id, jaxpr_to_print.clone());
+    let mut queue: VecDeque<Jaxpr> = VecDeque::new();
+    queue.push_back(jaxpr_to_print.clone());
+    while let Some(jaxpr) = queue.pop_front() {
+        let id = jaxpr.allocation_id();
+        *jaxpr_counts.entry(id).or_insert(0) += 1;
+        let eqns = jaxpr
+            .eqns()
+            .read()
+            .expect("Jaxpr eqns lock poisoned")
+            .clone();
+        if id != root_id && eqns.len() > 10 {
+            *jaxpr_counts.entry(id).or_insert(0) += 1;
+        }
+        for eqn in &eqns {
+            for (name, subjaxpr) in pp_subjaxprs(eqn, settings)? {
+                let sub_id = subjaxpr.allocation_id();
+                jaxprs.entry(sub_id).or_insert_with(|| subjaxpr.clone());
+                queue.push_back(subjaxpr.clone());
+                if let Some(name) = name {
+                    names
+                        .entry(sub_id)
+                        .or_insert_with(|| name.trim_matches(|c| c == '<' || c == '>').to_owned());
+                }
+            }
+        }
+    }
+
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    let mut shared: Vec<(String, Jaxpr)> = Vec::new();
+    for (id, count) in &jaxpr_counts {
+        if *count == 1 {
+            continue;
+        }
+        let mut name = names.get(id).cloned().unwrap_or_else(|| "jaxpr".to_owned());
+        match name_counts.get(&name).copied() {
+            Some(count) if count > 0 => {
+                name_counts.insert(name.clone(), count + 1);
+                name = format!("{name}{count}");
+                *name_counts.entry(name.clone()).or_insert(0) += 1;
+            }
+            _ => {
+                *name_counts.entry(name.clone()).or_insert(0) += 1;
+            }
+        }
+        context.add_shared_jaxpr(jaxprs.get(id).expect("collected jaxpr"), &name);
+        shared.push((name, jaxprs.get(id).expect("collected jaxpr").clone()));
+    }
+
+    let mut docs: Vec<Doc> = Vec::with_capacity(shared.len() + 1);
+    for (name, jaxpr) in &shared {
+        docs.push(pp_shared_jaxpr(name, jaxpr, &context, settings)?);
+    }
+    docs.push(pp_jaxpr(jaxpr_to_print, &context, settings)?);
+    Ok(pp::concat(docs))
 }
