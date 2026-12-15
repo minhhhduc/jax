@@ -13,6 +13,7 @@ pub mod errors;
 pub mod flattree;
 pub mod frozen_dict;
 pub mod hardware_utils;
+pub mod indexing;
 pub mod interpreters;
 pub mod lib;
 pub mod linear_util;
