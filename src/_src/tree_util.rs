@@ -1,0 +1,1532 @@
+//! Rust PyTree layer from `jax._src.tree_util` (R-23).
+//!
+//! Preserves baseline registry semantics, post-order `PyTreeDef` identity,
+//! key-path traversal, flatten/unflatten, and error behavior without a Python
+//! runtime while keeping upstream C++ PyTree sources untouched.
+
+use std::any::{Any, TypeId};
+use std::collections::{BTreeMap, HashMap};
+use std::fmt;
+use std::hash::{DefaultHasher, Hash, Hasher};
+use std::sync::{Arc, LazyLock, RwLock};
+
+use indexmap::IndexMap;
+
+use super::core::{CoreIrValue, JaxprTuple, SourceError, SourceErrorClass};
+use super::deprecations::python_repr;
+use super::linear_util::KeyPathProvider;
+
+pub type Leaf = CoreIrValue;
+pub type PyTree = CoreIrValue;
+pub type PyTreeValue = CoreIrValue;
+
+/// Built-in None node wrapper (`Arc::new(())` is also recognized as None).
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct PyTreeNone;
+
+/// Built-in tuple node wrapper (`JaxprTuple` is also recognized as a tuple).
+#[derive(Clone, Debug, Default)]
+pub struct PyTreeTuple(pub Vec<PyTreeValue>);
+
+/// Built-in list node wrapper (`Vec<PyTreeValue>` is also recognized as a list).
+#[derive(Clone, Debug, Default)]
+pub struct PyTreeList(pub Vec<PyTreeValue>);
+
+/// Built-in dict node wrapper (`IndexMap<String, PyTreeValue>` is also recognized
+/// and flattened in sorted key order).
+#[derive(Clone, Debug, Default)]
+pub struct PyTreeDict(pub BTreeMap<String, PyTreeValue>);
+
+/// Helper returning a canonical `PyTreeNone` value.
+pub fn pytree_none() -> PyTreeValue {
+    Arc::new(PyTreeNone)
+}
+
+/// Hashable/Eq auxiliary metadata interface stored on `PyTreeDef` nodes.
+pub trait PyTreeAux: Any + Send + Sync + fmt::Debug {
+    fn aux_eq(&self, other: &dyn PyTreeAux) -> bool;
+    fn aux_hash(&self) -> u64;
+    fn aux_repr(&self) -> String;
+}
+
+#[derive(Debug)]
+struct TypedAux<T>(T);
+
+impl<T> PyTreeAux for TypedAux<T>
+where
+    T: Eq + Hash + fmt::Debug + Send + Sync + 'static,
+{
+    fn aux_eq(&self, other: &dyn PyTreeAux) -> bool {
+        (other as &dyn Any)
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self.0 == other.0)
+    }
+
+    fn aux_hash(&self) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        TypeId::of::<T>().hash(&mut hasher);
+        self.0.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    fn aux_repr(&self) -> String {
+        format!("{:?}", self.0)
+    }
+}
+
+/// Shared, hashable, equality-comparable auxiliary metadata handle.
+#[derive(Clone)]
+pub struct PyTreeAuxValue(Arc<dyn PyTreeAux>);
+
+impl PyTreeAuxValue {
+    pub fn none() -> Self {
+        Self::new(())
+    }
+
+    pub fn new<T>(value: T) -> Self
+    where
+        T: Eq + Hash + fmt::Debug + Send + Sync + 'static,
+    {
+        Self(Arc::new(TypedAux(value)))
+    }
+
+    pub fn from_arc(inner: Arc<dyn PyTreeAux>) -> Self {
+        Self(inner)
+    }
+
+    pub fn downcast_ref<T: 'static>(&self) -> Option<&T> {
+        (&*self.0 as &dyn Any)
+            .downcast_ref::<TypedAux<T>>()
+            .map(|wrapped| &wrapped.0)
+    }
+
+    pub fn repr_str(&self) -> String {
+        self.0.aux_repr()
+    }
+}
+
+impl PartialEq for PyTreeAuxValue {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0) || self.0.aux_eq(&*other.0)
+    }
+}
+
+impl Eq for PyTreeAuxValue {}
+
+impl Hash for PyTreeAuxValue {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.0.aux_hash().hash(state);
+    }
+}
+
+impl fmt::Debug for PyTreeAuxValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0.aux_repr())
+    }
+}
+
+impl fmt::Display for PyTreeAuxValue {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.0.aux_repr())
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct SequenceKey {
+    pub idx: usize,
+}
+
+impl fmt::Display for SequenceKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "[{}]", self.idx)
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct DictKey {
+    pub key: String,
+}
+
+impl fmt::Display for DictKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "[{}]", python_repr(&self.key))
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct GetAttrKey {
+    pub name: String,
+}
+
+impl fmt::Display for GetAttrKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, ".{}", self.name)
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct FlattenedIndexKey {
+    pub key: usize,
+}
+
+impl fmt::Display for FlattenedIndexKey {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "[<flat index {}>]", self.key)
+    }
+}
+
+/// Key entry identifying a child edge in a PyTree key path.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum KeyEntry {
+    Sequence(SequenceKey),
+    Dict(DictKey),
+    GetAttr(GetAttrKey),
+    FlattenedIndex(FlattenedIndexKey),
+    Custom(String),
+}
+
+impl KeyEntry {
+    pub fn simple_str(&self) -> String {
+        match self {
+            Self::Sequence(k) => k.idx.to_string(),
+            Self::Dict(k) => k.key.clone(),
+            Self::GetAttr(k) => k.name.clone(),
+            Self::FlattenedIndex(k) => k.key.to_string(),
+            Self::Custom(s) => s.clone(),
+        }
+    }
+}
+
+impl fmt::Display for KeyEntry {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Sequence(k) => k.fmt(formatter),
+            Self::Dict(k) => k.fmt(formatter),
+            Self::GetAttr(k) => k.fmt(formatter),
+            Self::FlattenedIndex(k) => k.fmt(formatter),
+            Self::Custom(s) => formatter.write_str(s),
+        }
+    }
+}
+
+pub type KeyPath = Vec<KeyEntry>;
+pub type KeyLeafPair = (KeyEntry, PyTreeValue);
+pub type IsLeafWithPathFn<'a> = &'a dyn Fn(&[KeyEntry], &PyTreeValue) -> bool;
+
+/// Source `keystr`: pretty-print a key path.
+pub fn keystr(keys: &[KeyEntry], simple: bool, separator: &str) -> String {
+    keys.iter()
+        .map(|key| {
+            if simple {
+                key.simple_str()
+            } else {
+                key.to_string()
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(separator)
+}
+
+pub type FlattenFn = Arc<
+    dyn Fn(&PyTreeValue) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> + Send + Sync,
+>;
+pub type FlattenWithKeysFn = Arc<
+    dyn Fn(&PyTreeValue) -> Result<(Vec<KeyLeafPair>, PyTreeAuxValue), SourceError> + Send + Sync,
+>;
+pub type UnflattenFn = Arc<
+    dyn Fn(&PyTreeAuxValue, Vec<PyTreeValue>) -> Result<PyTreeValue, SourceError> + Send + Sync,
+>;
+
+#[derive(Clone)]
+struct CustomNodeRegistration {
+    type_name: String,
+    flatten: FlattenFn,
+    flatten_with_keys: Option<FlattenWithKeysFn>,
+    unflatten: UnflattenFn,
+}
+
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct RegistryConfig {
+    pub enable_none: bool,
+    pub enable_tuple: bool,
+    pub enable_namedtuple: bool,
+    pub enable_list: bool,
+    pub enable_dict: bool,
+}
+
+impl Default for RegistryConfig {
+    fn default() -> Self {
+        Self {
+            enable_none: true,
+            enable_tuple: true,
+            enable_namedtuple: true,
+            enable_list: true,
+            enable_dict: true,
+        }
+    }
+}
+
+struct PyTreeRegistryInner {
+    config: RegistryConfig,
+    custom: RwLock<HashMap<TypeId, CustomNodeRegistration>>,
+}
+
+/// Registry of built-in and custom PyTree node types.
+#[derive(Clone)]
+pub struct PyTreeRegistry(Arc<PyTreeRegistryInner>);
+
+impl PartialEq for PyTreeRegistry {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl Eq for PyTreeRegistry {}
+
+static DEFAULT_REGISTRY: LazyLock<PyTreeRegistry> =
+    LazyLock::new(|| PyTreeRegistry::new(RegistryConfig::default()));
+
+static NONE_LEAF_REGISTRY: LazyLock<PyTreeRegistry> = LazyLock::new(|| {
+    PyTreeRegistry::new(RegistryConfig {
+        enable_none: false,
+        ..RegistryConfig::default()
+    })
+});
+
+static DISPATCH_REGISTRY: LazyLock<PyTreeRegistry> =
+    LazyLock::new(|| PyTreeRegistry::new(RegistryConfig::default()));
+
+static TRACING_REGISTRY: LazyLock<PyTreeRegistry> =
+    LazyLock::new(|| PyTreeRegistry::new(RegistryConfig::default()));
+
+pub fn default_registry() -> &'static PyTreeRegistry {
+    &DEFAULT_REGISTRY
+}
+
+pub fn none_leaf_registry() -> &'static PyTreeRegistry {
+    &NONE_LEAF_REGISTRY
+}
+
+pub fn dispatch_registry() -> &'static PyTreeRegistry {
+    &DISPATCH_REGISTRY
+}
+
+pub fn tracing_registry() -> &'static PyTreeRegistry {
+    &TRACING_REGISTRY
+}
+
+fn all_registries() -> [&'static PyTreeRegistry; 4] {
+    [
+        default_registry(),
+        none_leaf_registry(),
+        dispatch_registry(),
+        tracing_registry(),
+    ]
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum PyTreeNodeKind {
+    Leaf,
+    None,
+    Tuple,
+    List,
+    Dict,
+    Custom(TypeId),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct PyTreeNodeSpec {
+    pub kind: PyTreeNodeKind,
+    pub arity: usize,
+    pub num_leaves: usize,
+    pub num_nodes: usize,
+    pub aux_data: PyTreeAuxValue,
+    pub custom_name: Option<String>,
+}
+
+type FlattenedLevel = (
+    PyTreeNodeKind,
+    Option<String>,
+    Vec<KeyLeafPair>,
+    PyTreeAuxValue,
+);
+
+fn is_leaf_default(_: &[KeyEntry], _: &PyTreeValue) -> bool {
+    false
+}
+
+impl PyTreeRegistry {
+    pub fn new(config: RegistryConfig) -> Self {
+        Self(Arc::new(PyTreeRegistryInner {
+            config,
+            custom: RwLock::new(HashMap::new()),
+        }))
+    }
+
+    pub fn same_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn config(&self) -> RegistryConfig {
+        self.0.config
+    }
+
+    pub fn is_node(&self, type_id: TypeId) -> bool {
+        if self.0.config.enable_none
+            && (type_id == TypeId::of::<PyTreeNone>() || type_id == TypeId::of::<()>())
+        {
+            return true;
+        }
+        if self.0.config.enable_tuple
+            && (type_id == TypeId::of::<PyTreeTuple>() || type_id == TypeId::of::<JaxprTuple>())
+        {
+            return true;
+        }
+        if self.0.config.enable_list
+            && (type_id == TypeId::of::<PyTreeList>()
+                || type_id == TypeId::of::<Vec<PyTreeValue>>())
+        {
+            return true;
+        }
+        if self.0.config.enable_dict
+            && (type_id == TypeId::of::<PyTreeDict>()
+                || type_id == TypeId::of::<IndexMap<String, PyTreeValue>>())
+        {
+            return true;
+        }
+        self.0
+            .custom
+            .read()
+            .expect("PyTreeRegistry custom lock poisoned")
+            .contains_key(&type_id)
+    }
+
+    pub fn register_node(
+        &self,
+        type_id: TypeId,
+        type_name: impl Into<String>,
+        flatten: FlattenFn,
+        unflatten: UnflattenFn,
+        flatten_with_keys: Option<FlattenWithKeysFn>,
+    ) {
+        let reg = CustomNodeRegistration {
+            type_name: type_name.into(),
+            flatten,
+            flatten_with_keys,
+            unflatten,
+        };
+        let old = {
+            let mut map = self
+                .0
+                .custom
+                .write()
+                .expect("PyTreeRegistry custom lock poisoned");
+            map.insert(type_id, reg)
+        };
+        drop(old);
+    }
+
+    fn custom_registration(&self, type_id: TypeId) -> Option<CustomNodeRegistration> {
+        self.0
+            .custom
+            .read()
+            .expect("PyTreeRegistry custom lock poisoned")
+            .get(&type_id)
+            .cloned()
+    }
+
+    fn try_flatten_node(&self, value: &PyTreeValue) -> Result<Option<FlattenedLevel>, SourceError> {
+        let any_ref: &dyn Any = &**value;
+        let type_id = any_ref.type_id();
+
+        if self.0.config.enable_none && (any_ref.is::<PyTreeNone>() || any_ref.is::<()>()) {
+            return Ok(Some((
+                PyTreeNodeKind::None,
+                None,
+                Vec::new(),
+                PyTreeAuxValue::none(),
+            )));
+        }
+
+        if self.0.config.enable_tuple {
+            if let Some(tuple) = any_ref.downcast_ref::<PyTreeTuple>() {
+                let pairs = tuple
+                    .0
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, child)| {
+                        (KeyEntry::Sequence(SequenceKey { idx }), Arc::clone(child))
+                    })
+                    .collect();
+                return Ok(Some((
+                    PyTreeNodeKind::Tuple,
+                    None,
+                    pairs,
+                    PyTreeAuxValue::none(),
+                )));
+            }
+            if let Some(tuple) = any_ref.downcast_ref::<JaxprTuple>() {
+                let pairs = tuple
+                    .items()
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, child)| {
+                        (KeyEntry::Sequence(SequenceKey { idx }), Arc::clone(child))
+                    })
+                    .collect();
+                return Ok(Some((
+                    PyTreeNodeKind::Tuple,
+                    None,
+                    pairs,
+                    PyTreeAuxValue::none(),
+                )));
+            }
+        }
+
+        if self.0.config.enable_list {
+            let items = any_ref
+                .downcast_ref::<PyTreeList>()
+                .map(|l| l.0.as_slice())
+                .or_else(|| {
+                    any_ref
+                        .downcast_ref::<Vec<PyTreeValue>>()
+                        .map(Vec::as_slice)
+                });
+            if let Some(items) = items {
+                let pairs = items
+                    .iter()
+                    .enumerate()
+                    .map(|(idx, child)| {
+                        (KeyEntry::Sequence(SequenceKey { idx }), Arc::clone(child))
+                    })
+                    .collect();
+                return Ok(Some((
+                    PyTreeNodeKind::List,
+                    None,
+                    pairs,
+                    PyTreeAuxValue::none(),
+                )));
+            }
+        }
+
+        if self.0.config.enable_dict {
+            if let Some(dict) = any_ref.downcast_ref::<PyTreeDict>() {
+                let keys: Vec<String> = dict.0.keys().cloned().collect();
+                let pairs = dict
+                    .0
+                    .iter()
+                    .map(|(k, v)| (KeyEntry::Dict(DictKey { key: k.clone() }), Arc::clone(v)))
+                    .collect();
+                return Ok(Some((
+                    PyTreeNodeKind::Dict,
+                    None,
+                    pairs,
+                    PyTreeAuxValue::new(keys),
+                )));
+            }
+            if let Some(dict) = any_ref.downcast_ref::<IndexMap<String, PyTreeValue>>() {
+                let mut sorted_keys: Vec<String> = dict.keys().cloned().collect();
+                sorted_keys.sort();
+                let pairs = sorted_keys
+                    .iter()
+                    .map(|k| {
+                        (
+                            KeyEntry::Dict(DictKey { key: k.clone() }),
+                            Arc::clone(&dict[k]),
+                        )
+                    })
+                    .collect();
+                return Ok(Some((
+                    PyTreeNodeKind::Dict,
+                    None,
+                    pairs,
+                    PyTreeAuxValue::new(sorted_keys),
+                )));
+            }
+        }
+
+        if let Some(reg) = self.custom_registration(type_id) {
+            let (pairs, aux) = match &reg.flatten_with_keys {
+                Some(fwk) => fwk(value)?,
+                None => {
+                    let (children, aux) = (reg.flatten)(value)?;
+                    let pairs = children
+                        .into_iter()
+                        .enumerate()
+                        .map(|(idx, child)| {
+                            (
+                                KeyEntry::FlattenedIndex(FlattenedIndexKey { key: idx }),
+                                child,
+                            )
+                        })
+                        .collect();
+                    (pairs, aux)
+                }
+            };
+            return Ok(Some((
+                PyTreeNodeKind::Custom(type_id),
+                Some(reg.type_name),
+                pairs,
+                aux,
+            )));
+        }
+
+        Ok(None)
+    }
+
+    pub fn flatten_one_level(
+        &self,
+        tree: &PyTreeValue,
+    ) -> Result<Option<(Vec<PyTreeValue>, PyTreeAuxValue)>, SourceError> {
+        Ok(self
+            .try_flatten_node(tree)?
+            .map(|(_, _, pairs, aux)| (pairs.into_iter().map(|(_, v)| v).collect(), aux)))
+    }
+
+    pub fn flatten_one_level_with_keys(
+        &self,
+        tree: &PyTreeValue,
+    ) -> Result<Option<(Vec<KeyLeafPair>, PyTreeAuxValue)>, SourceError> {
+        Ok(self
+            .try_flatten_node(tree)?
+            .map(|(_, _, pairs, aux)| (pairs, aux)))
+    }
+
+    pub fn flatten(
+        &self,
+        tree: &PyTreeValue,
+        is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
+    ) -> Result<(Vec<Leaf>, PyTreeDef), SourceError> {
+        let mut nodes = Vec::new();
+        let mut leaves = Vec::new();
+        match is_leaf {
+            Some(pred) => {
+                let mut kp = Vec::new();
+                self.flatten_rec(
+                    tree,
+                    &mut kp,
+                    &|_, x| pred(x),
+                    None,
+                    &mut nodes,
+                    &mut leaves,
+                )?;
+            }
+            None => {
+                let mut kp = Vec::new();
+                self.flatten_rec(
+                    tree,
+                    &mut kp,
+                    &is_leaf_default,
+                    None,
+                    &mut nodes,
+                    &mut leaves,
+                )?;
+            }
+        }
+        Ok((
+            leaves,
+            PyTreeDef {
+                nodes: Arc::from(nodes),
+                registry: self.clone(),
+            },
+        ))
+    }
+
+    pub fn flatten_with_path(
+        &self,
+        tree: &PyTreeValue,
+        is_leaf: Option<IsLeafWithPathFn<'_>>,
+    ) -> Result<(Vec<(KeyPath, Leaf)>, PyTreeDef), SourceError> {
+        let mut nodes = Vec::new();
+        let mut leaves = Vec::new();
+        let mut key_leaves = Vec::new();
+        let mut kp = Vec::new();
+        let pred = is_leaf.unwrap_or(&is_leaf_default);
+        self.flatten_rec(
+            tree,
+            &mut kp,
+            pred,
+            Some(&mut key_leaves),
+            &mut nodes,
+            &mut leaves,
+        )?;
+        Ok((
+            key_leaves,
+            PyTreeDef {
+                nodes: Arc::from(nodes),
+                registry: self.clone(),
+            },
+        ))
+    }
+
+    fn flatten_rec(
+        &self,
+        tree: &PyTreeValue,
+        key_path: &mut KeyPath,
+        is_leaf: &dyn Fn(&[KeyEntry], &PyTreeValue) -> bool,
+        mut key_leaves: Option<&mut Vec<(KeyPath, Leaf)>>,
+        nodes: &mut Vec<PyTreeNodeSpec>,
+        leaves: &mut Vec<Leaf>,
+    ) -> Result<(usize, usize), SourceError> {
+        if is_leaf(key_path, tree) {
+            if let Some(kl) = key_leaves.as_deref_mut() {
+                kl.push((key_path.clone(), Arc::clone(tree)));
+            }
+            leaves.push(Arc::clone(tree));
+            nodes.push(PyTreeNodeSpec {
+                kind: PyTreeNodeKind::Leaf,
+                arity: 0,
+                num_leaves: 1,
+                num_nodes: 1,
+                aux_data: PyTreeAuxValue::none(),
+                custom_name: None,
+            });
+            return Ok((1, 1));
+        }
+
+        match self.try_flatten_node(tree)? {
+            None => {
+                if let Some(kl) = key_leaves.as_deref_mut() {
+                    kl.push((key_path.clone(), Arc::clone(tree)));
+                }
+                leaves.push(Arc::clone(tree));
+                nodes.push(PyTreeNodeSpec {
+                    kind: PyTreeNodeKind::Leaf,
+                    arity: 0,
+                    num_leaves: 1,
+                    num_nodes: 1,
+                    aux_data: PyTreeAuxValue::none(),
+                    custom_name: None,
+                });
+                Ok((1, 1))
+            }
+            Some((kind, custom_name, pairs, aux_data)) => {
+                let arity = pairs.len();
+                let mut num_leaves = 0;
+                let mut num_nodes = 1;
+                for (entry, child) in pairs {
+                    key_path.push(entry);
+                    let (cl, cn) = self.flatten_rec(
+                        &child,
+                        key_path,
+                        is_leaf,
+                        key_leaves.as_deref_mut(),
+                        nodes,
+                        leaves,
+                    )?;
+                    key_path.pop();
+                    num_leaves += cl;
+                    num_nodes += cn;
+                }
+                nodes.push(PyTreeNodeSpec {
+                    kind,
+                    arity,
+                    num_leaves,
+                    num_nodes,
+                    aux_data,
+                    custom_name,
+                });
+                Ok((num_leaves, num_nodes))
+            }
+        }
+    }
+}
+
+/// Structural blueprint of a PyTree stored in post-order traversal order.
+#[derive(Clone)]
+pub struct PyTreeDef {
+    nodes: Arc<[PyTreeNodeSpec]>,
+    registry: PyTreeRegistry,
+}
+
+impl PartialEq for PyTreeDef {
+    fn eq(&self, other: &Self) -> bool {
+        self.nodes == other.nodes
+    }
+}
+
+impl Eq for PyTreeDef {}
+
+impl Hash for PyTreeDef {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.nodes.hash(state);
+    }
+}
+
+impl PyTreeDef {
+    pub fn num_leaves(&self) -> usize {
+        self.nodes.last().map_or(0, |n| n.num_leaves)
+    }
+
+    pub fn num_nodes(&self) -> usize {
+        self.nodes.len()
+    }
+
+    pub fn is_leaf(&self) -> bool {
+        self.num_nodes() == 1
+    }
+
+    pub fn is_strict_leaf(&self) -> bool {
+        self.num_nodes() == 1 && self.num_leaves() == 1
+    }
+
+    pub fn node_data(&self) -> Option<(&PyTreeNodeKind, &PyTreeAuxValue)> {
+        self.nodes.last().map(|n| (&n.kind, &n.aux_data))
+    }
+
+    pub fn registry(&self) -> &PyTreeRegistry {
+        &self.registry
+    }
+
+    pub fn children(&self) -> Vec<PyTreeDef> {
+        let Some(root) = self.nodes.last() else {
+            return Vec::new();
+        };
+        let mut children = Vec::with_capacity(root.arity);
+        let mut end = self.nodes.len() - 1;
+        for _ in 0..root.arity {
+            let child_len = self.nodes[end - 1].num_nodes;
+            let start = end - child_len;
+            children.push(PyTreeDef {
+                nodes: Arc::from(&self.nodes[start..end]),
+                registry: self.registry.clone(),
+            });
+            end = start;
+        }
+        children.reverse();
+        children
+    }
+
+    pub fn tuple(registry: &PyTreeRegistry, treedefs: &[PyTreeDef]) -> Self {
+        let total_nodes: usize = treedefs.iter().map(PyTreeDef::num_nodes).sum();
+        let total_leaves: usize = treedefs.iter().map(PyTreeDef::num_leaves).sum();
+        let mut nodes = Vec::with_capacity(total_nodes + 1);
+        for td in treedefs {
+            nodes.extend(td.nodes.iter().cloned());
+        }
+        nodes.push(PyTreeNodeSpec {
+            kind: PyTreeNodeKind::Tuple,
+            arity: treedefs.len(),
+            num_leaves: total_leaves,
+            num_nodes: total_nodes + 1,
+            aux_data: PyTreeAuxValue::none(),
+            custom_name: None,
+        });
+        Self {
+            nodes: Arc::from(nodes),
+            registry: registry.clone(),
+        }
+    }
+
+    pub fn compose(&self, inner: &PyTreeDef) -> Self {
+        let mut out_nodes: Vec<PyTreeNodeSpec> = Vec::new();
+        let mut counts_stack: Vec<(usize, usize)> = Vec::new();
+        for node in self.nodes.iter() {
+            if node.kind == PyTreeNodeKind::Leaf {
+                out_nodes.extend(inner.nodes.iter().cloned());
+                counts_stack.push((inner.num_leaves(), inner.num_nodes()));
+            } else {
+                let start = counts_stack.len() - node.arity;
+                let mut sum_leaves = 0;
+                let mut sum_nodes = 1;
+                for &(cl, cn) in &counts_stack[start..] {
+                    sum_leaves += cl;
+                    sum_nodes += cn;
+                }
+                counts_stack.truncate(start);
+                counts_stack.push((sum_leaves, sum_nodes));
+                out_nodes.push(PyTreeNodeSpec {
+                    kind: node.kind.clone(),
+                    arity: node.arity,
+                    num_leaves: sum_leaves,
+                    num_nodes: sum_nodes,
+                    aux_data: node.aux_data.clone(),
+                    custom_name: node.custom_name.clone(),
+                });
+            }
+        }
+        Self {
+            nodes: Arc::from(out_nodes),
+            registry: self.registry.clone(),
+        }
+    }
+
+    pub fn unflatten(&self, leaves: Vec<PyTreeValue>) -> Result<PyTreeValue, SourceError> {
+        let expected = self.num_leaves();
+        if leaves.len() != expected {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "Expected {} leaves when unflattening, got {}",
+                    expected,
+                    leaves.len()
+                ),
+            ));
+        }
+        let mut leaf_iter = leaves.into_iter();
+        let mut stack: Vec<PyTreeValue> = Vec::new();
+        for node in self.nodes.iter() {
+            match node.kind {
+                PyTreeNodeKind::Leaf => {
+                    stack.push(leaf_iter.next().expect("leaf count validated"));
+                }
+                PyTreeNodeKind::None => {
+                    stack.push(pytree_none());
+                }
+                PyTreeNodeKind::Tuple => {
+                    let start = stack.len() - node.arity;
+                    let children = stack.split_off(start);
+                    stack.push(Arc::new(PyTreeTuple(children)));
+                }
+                PyTreeNodeKind::List => {
+                    let start = stack.len() - node.arity;
+                    let children = stack.split_off(start);
+                    stack.push(Arc::new(PyTreeList(children)));
+                }
+                PyTreeNodeKind::Dict => {
+                    let start = stack.len() - node.arity;
+                    let children = stack.split_off(start);
+                    let keys = node.aux_data.downcast_ref::<Vec<String>>().ok_or_else(|| {
+                        SourceError::new(
+                            SourceErrorClass::ValueError,
+                            "missing dict key metadata in PyTreeDef",
+                        )
+                    })?;
+                    let mut map = BTreeMap::new();
+                    for (k, v) in keys.iter().zip(children) {
+                        map.insert(k.clone(), v);
+                    }
+                    stack.push(Arc::new(PyTreeDict(map)));
+                }
+                PyTreeNodeKind::Custom(type_id) => {
+                    let start = stack.len() - node.arity;
+                    let children = stack.split_off(start);
+                    let reg = self.registry.custom_registration(type_id).ok_or_else(|| {
+                        SourceError::new(
+                            SourceErrorClass::ValueError,
+                            format!(
+                                "custom PyTree node {:?} is not registered in this registry",
+                                node.custom_name
+                            ),
+                        )
+                    })?;
+                    stack.push((reg.unflatten)(&node.aux_data, children)?);
+                }
+            }
+        }
+        Ok(stack.pop().unwrap_or_else(pytree_none))
+    }
+
+    pub fn flatten_up_to(&self, full_tree: &PyTreeValue) -> Result<Vec<PyTreeValue>, SourceError> {
+        let mut out = Vec::with_capacity(self.num_leaves());
+        self.flatten_up_to_slice(&self.nodes, full_tree, &mut out)?;
+        Ok(out)
+    }
+
+    fn flatten_up_to_slice(
+        &self,
+        slice: &[PyTreeNodeSpec],
+        tree: &PyTreeValue,
+        out: &mut Vec<PyTreeValue>,
+    ) -> Result<(), SourceError> {
+        let root = slice.last().expect("non-empty PyTreeDef slice");
+        if root.kind == PyTreeNodeKind::Leaf {
+            out.push(Arc::clone(tree));
+            return Ok(());
+        }
+        let Some((kind, _, pairs, aux)) = self.registry.try_flatten_node(tree)? else {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!("Expected PyTree node {:?}, got leaf", root.kind),
+            ));
+        };
+        if kind != root.kind || pairs.len() != root.arity || aux != root.aux_data {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "PyTree structure mismatch: expected {:?} (arity {}, aux {}), got {:?} (arity {}, aux {})",
+                    root.kind,
+                    root.arity,
+                    root.aux_data,
+                    kind,
+                    pairs.len(),
+                    aux
+                ),
+            ));
+        }
+        let mut child_slices = Vec::with_capacity(root.arity);
+        let mut end = slice.len() - 1;
+        for _ in 0..root.arity {
+            let child_len = slice[end - 1].num_nodes;
+            let start = end - child_len;
+            child_slices.push(&slice[start..end]);
+            end = start;
+        }
+        child_slices.reverse();
+        for (child_slice, (_, child_val)) in child_slices.into_iter().zip(pairs) {
+            self.flatten_up_to_slice(child_slice, &child_val, out)?;
+        }
+        Ok(())
+    }
+
+    pub fn walk<R, FNode, FLeaf>(
+        &self,
+        mut f_node: FNode,
+        mut f_leaf: FLeaf,
+        leaves: Vec<PyTreeValue>,
+    ) -> Result<R, SourceError>
+    where
+        FNode: FnMut(&PyTreeNodeSpec, Vec<R>) -> Result<R, SourceError>,
+        FLeaf: FnMut(PyTreeValue) -> Result<R, SourceError>,
+    {
+        if leaves.len() != self.num_leaves() {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "Expected {} leaves for walk, got {}",
+                    self.num_leaves(),
+                    leaves.len()
+                ),
+            ));
+        }
+        let mut leaf_iter = leaves.into_iter();
+        let mut stack: Vec<R> = Vec::new();
+        for node in self.nodes.iter() {
+            if node.kind == PyTreeNodeKind::Leaf {
+                stack.push(f_leaf(leaf_iter.next().expect("leaf count validated"))?);
+            } else {
+                let start = stack.len() - node.arity;
+                let children = stack.split_off(start);
+                stack.push(f_node(node, children)?);
+            }
+        }
+        stack.pop().ok_or_else(|| {
+            SourceError::new(SourceErrorClass::ValueError, "empty PyTreeDef in walk")
+        })
+    }
+
+    fn format_slice(&self, slice: &[PyTreeNodeSpec]) -> String {
+        let root = slice.last().expect("non-empty PyTreeDef slice");
+        if root.kind == PyTreeNodeKind::Leaf {
+            return "*".to_owned();
+        }
+        if root.kind == PyTreeNodeKind::None {
+            return "None".to_owned();
+        }
+        let mut child_strs = Vec::with_capacity(root.arity);
+        let mut end = slice.len() - 1;
+        for _ in 0..root.arity {
+            let child_len = slice[end - 1].num_nodes;
+            let start = end - child_len;
+            child_strs.push(self.format_slice(&slice[start..end]));
+            end = start;
+        }
+        child_strs.reverse();
+        match &root.kind {
+            PyTreeNodeKind::Leaf => "*".to_owned(),
+            PyTreeNodeKind::None => "None".to_owned(),
+            PyTreeNodeKind::Tuple => match child_strs.as_slice() {
+                [] => "()".to_owned(),
+                [single] => format!("({single},)"),
+                many => format!("({})", many.join(", ")),
+            },
+            PyTreeNodeKind::List => format!("[{}]", child_strs.join(", ")),
+            PyTreeNodeKind::Dict => {
+                let keys = root
+                    .aux_data
+                    .downcast_ref::<Vec<String>>()
+                    .map(Vec::as_slice)
+                    .unwrap_or(&[]);
+                let entries: Vec<String> = keys
+                    .iter()
+                    .zip(child_strs)
+                    .map(|(k, v)| format!("{}: {v}", python_repr(k)))
+                    .collect();
+                format!("{{{}}}", entries.join(", "))
+            }
+            PyTreeNodeKind::Custom(_) => {
+                let name = root.custom_name.as_deref().unwrap_or("Custom");
+                format!(
+                    "CustomNode({name}[{}], [{}])",
+                    root.aux_data.repr_str(),
+                    child_strs.join(", ")
+                )
+            }
+        }
+    }
+}
+
+impl fmt::Debug for PyTreeDef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "PyTreeDef({})", self.format_slice(&self.nodes))
+    }
+}
+
+impl fmt::Display for PyTreeDef {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "PyTreeDef({})", self.format_slice(&self.nodes))
+    }
+}
+
+pub fn tree_flatten(
+    tree: &PyTreeValue,
+    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
+) -> Result<(Vec<Leaf>, PyTreeDef), SourceError> {
+    default_registry().flatten(tree, is_leaf)
+}
+
+pub fn tree_unflatten(treedef: &PyTreeDef, leaves: Vec<Leaf>) -> Result<PyTreeValue, SourceError> {
+    treedef.unflatten(leaves)
+}
+
+pub fn tree_leaves(
+    tree: &PyTreeValue,
+    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
+) -> Result<Vec<Leaf>, SourceError> {
+    Ok(tree_flatten(tree, is_leaf)?.0)
+}
+
+pub fn tree_leaves_checked(
+    treedef_expected: &PyTreeDef,
+    tree: &PyTreeValue,
+) -> Result<Vec<Leaf>, SourceError> {
+    let (flat_vals, treedef_actual) = tracing_registry().flatten(tree, None)?;
+    if &treedef_actual != treedef_expected {
+        return Err(SourceError::new(
+            SourceErrorClass::AssertionError,
+            format!("treedef mismatch: {treedef_actual} != {treedef_expected}"),
+        ));
+    }
+    Ok(flat_vals)
+}
+
+pub fn tree_structure(
+    tree: &PyTreeValue,
+    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
+) -> Result<PyTreeDef, SourceError> {
+    Ok(tree_flatten(tree, is_leaf)?.1)
+}
+
+pub fn treedef_tuple(treedefs: &[PyTreeDef]) -> PyTreeDef {
+    PyTreeDef::tuple(default_registry(), treedefs)
+}
+
+pub fn treedef_tuple_tracing_registry(treedefs: &[PyTreeDef]) -> PyTreeDef {
+    PyTreeDef::tuple(tracing_registry(), treedefs)
+}
+
+pub fn treedef_children(treedef: &PyTreeDef) -> Vec<PyTreeDef> {
+    treedef.children()
+}
+
+pub fn treedef_is_leaf(treedef: &PyTreeDef) -> bool {
+    treedef.is_leaf()
+}
+
+pub fn treedef_is_strict_leaf(treedef: &PyTreeDef) -> bool {
+    treedef.is_strict_leaf()
+}
+
+pub fn all_leaves(
+    items: &[PyTreeValue],
+    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
+) -> Result<bool, SourceError> {
+    for item in items {
+        let leaves = tree_leaves(item, is_leaf)?;
+        if leaves.len() != 1 || !Arc::ptr_eq(&leaves[0], item) {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub fn is_tree_node(type_id: TypeId) -> bool {
+    default_registry().is_node(type_id)
+}
+
+pub fn register_pytree_node(
+    type_id: TypeId,
+    type_name: impl Into<String>,
+    flatten: FlattenFn,
+    unflatten: UnflattenFn,
+    flatten_with_keys: Option<FlattenWithKeysFn>,
+) {
+    let type_name = type_name.into();
+    for reg in all_registries() {
+        reg.register_node(
+            type_id,
+            type_name.clone(),
+            Arc::clone(&flatten),
+            Arc::clone(&unflatten),
+            flatten_with_keys.clone(),
+        );
+    }
+}
+
+pub fn register_pytree_with_keys(
+    type_id: TypeId,
+    type_name: impl Into<String>,
+    flatten_with_keys: FlattenWithKeysFn,
+    unflatten: UnflattenFn,
+    flatten: Option<FlattenFn>,
+) {
+    let flatten_fn = match flatten {
+        Some(f) => f,
+        None => {
+            let fwk = Arc::clone(&flatten_with_keys);
+            Arc::new(move |value: &PyTreeValue| {
+                let (pairs, aux) = fwk(value)?;
+                Ok((pairs.into_iter().map(|(_, v)| v).collect(), aux))
+            })
+        }
+    };
+    register_pytree_node(
+        type_id,
+        type_name,
+        flatten_fn,
+        unflatten,
+        Some(flatten_with_keys),
+    );
+}
+
+pub fn register_static<T>()
+where
+    T: Eq + Hash + Clone + fmt::Debug + Send + Sync + 'static,
+{
+    let type_id = TypeId::of::<T>();
+    let type_name = std::any::type_name::<T>();
+    let flatten_with_keys: FlattenWithKeysFn = Arc::new(|val: &PyTreeValue| {
+        let typed = (&**val as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
+            SourceError::new(SourceErrorClass::TypeError, "static PyTree type mismatch")
+        })?;
+        Ok((Vec::new(), PyTreeAuxValue::new(typed.clone())))
+    });
+    let unflatten: UnflattenFn = Arc::new(|aux: &PyTreeAuxValue, children: Vec<PyTreeValue>| {
+        if !children.is_empty() {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                "static PyTree node expects zero children",
+            ));
+        }
+        let typed = aux.downcast_ref::<T>().ok_or_else(|| {
+            SourceError::new(SourceErrorClass::TypeError, "static PyTree aux mismatch")
+        })?;
+        Ok(Arc::new(typed.clone()))
+    });
+    register_pytree_with_keys(type_id, type_name, flatten_with_keys, unflatten, None);
+}
+
+pub fn flatten_one_level(
+    tree: &PyTreeValue,
+) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+    default_registry().flatten_one_level(tree)?.ok_or_else(|| {
+        SourceError::new(SourceErrorClass::ValueError, "can't tree-flatten leaf type")
+    })
+}
+
+pub fn flatten_one_level_with_keys(
+    tree: &PyTreeValue,
+) -> Result<(Vec<KeyLeafPair>, PyTreeAuxValue), SourceError> {
+    default_registry()
+        .flatten_one_level_with_keys(tree)?
+        .ok_or_else(|| {
+            SourceError::new(SourceErrorClass::ValueError, "can't tree-flatten leaf type")
+        })
+}
+
+pub fn tree_map<F>(
+    mut f: F,
+    tree: &PyTreeValue,
+    rest: &[&PyTreeValue],
+    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
+) -> Result<PyTreeValue, SourceError>
+where
+    F: FnMut(&[PyTreeValue]) -> Result<PyTreeValue, SourceError>,
+{
+    let (leaves, treedef) = tree_flatten(tree, is_leaf)?;
+    let mut all_leaves: Vec<Vec<PyTreeValue>> = Vec::with_capacity(1 + rest.len());
+    all_leaves.push(leaves);
+    for other in rest {
+        all_leaves.push(treedef.flatten_up_to(other)?);
+    }
+    let num_leaves = all_leaves[0].len();
+    let mut mapped = Vec::with_capacity(num_leaves);
+    for idx in 0..num_leaves {
+        let args: Vec<PyTreeValue> = all_leaves.iter().map(|v| Arc::clone(&v[idx])).collect();
+        mapped.push(f(&args)?);
+    }
+    treedef.unflatten(mapped)
+}
+
+pub fn tree_flatten_with_path(
+    tree: &PyTreeValue,
+    is_leaf: Option<IsLeafWithPathFn<'_>>,
+) -> Result<(Vec<(KeyPath, Leaf)>, PyTreeDef), SourceError> {
+    default_registry().flatten_with_path(tree, is_leaf)
+}
+
+pub fn tree_leaves_with_path(
+    tree: &PyTreeValue,
+    is_leaf: Option<IsLeafWithPathFn<'_>>,
+) -> Result<Vec<(KeyPath, Leaf)>, SourceError> {
+    Ok(tree_flatten_with_path(tree, is_leaf)?.0)
+}
+
+pub fn generate_key_paths(
+    tree: &PyTreeValue,
+    is_leaf: Option<IsLeafWithPathFn<'_>>,
+) -> Result<Vec<(KeyPath, Leaf)>, SourceError> {
+    tree_leaves_with_path(tree, is_leaf)
+}
+
+pub fn tree_map_with_path<F>(
+    mut f: F,
+    tree: &PyTreeValue,
+    rest: &[&PyTreeValue],
+    is_leaf: Option<IsLeafWithPathFn<'_>>,
+) -> Result<PyTreeValue, SourceError>
+where
+    F: FnMut(&[KeyEntry], &[PyTreeValue]) -> Result<PyTreeValue, SourceError>,
+{
+    let (keypath_leaves, treedef) = tree_flatten_with_path(tree, is_leaf)?;
+    let mut all_leaves: Vec<Vec<PyTreeValue>> = Vec::with_capacity(1 + rest.len());
+    let (paths, first_leaves): (Vec<KeyPath>, Vec<PyTreeValue>) =
+        keypath_leaves.into_iter().unzip();
+    all_leaves.push(first_leaves);
+    for other in rest {
+        all_leaves.push(treedef.flatten_up_to(other)?);
+    }
+    let mut mapped = Vec::with_capacity(paths.len());
+    for (idx, path) in paths.iter().enumerate() {
+        let args: Vec<PyTreeValue> = all_leaves.iter().map(|v| Arc::clone(&v[idx])).collect();
+        mapped.push(f(path, &args)?);
+    }
+    treedef.unflatten(mapped)
+}
+
+pub fn tree_transpose(
+    outer_treedef: &PyTreeDef,
+    inner_treedef: Option<&PyTreeDef>,
+    pytree_to_transpose: &PyTreeValue,
+) -> Result<PyTreeValue, SourceError> {
+    let (flat, treedef) = tree_flatten(pytree_to_transpose, None)?;
+    let inferred;
+    let inner_treedef = match inner_treedef {
+        Some(td) => td,
+        None => {
+            let subtrees = outer_treedef.flatten_up_to(pytree_to_transpose)?;
+            let first = subtrees.first().ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::ValueError,
+                    "cannot infer inner_treedef for empty outer_treedef",
+                )
+            })?;
+            inferred = tree_structure(first, None)?;
+            &inferred
+        }
+    };
+    let inner_size = inner_treedef.num_leaves();
+    let outer_size = outer_treedef.num_leaves();
+    if treedef.num_leaves() != inner_size * outer_size {
+        let expected_treedef = outer_treedef.compose(inner_treedef);
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!("Mismatch\n{treedef}\n != \n{expected_treedef}"),
+        ));
+    }
+    let mut subtrees = Vec::with_capacity(inner_size);
+    for inner_idx in 0..inner_size {
+        let mut outer_leaves = Vec::with_capacity(outer_size);
+        for outer_idx in 0..outer_size {
+            outer_leaves.push(Arc::clone(&flat[outer_idx * inner_size + inner_idx]));
+        }
+        subtrees.push(outer_treedef.unflatten(outer_leaves)?);
+    }
+    inner_treedef.unflatten(subtrees)
+}
+
+pub fn tree_reduce<T, F>(
+    mut function: F,
+    tree: &PyTreeValue,
+    initializer: Option<T>,
+    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
+) -> Result<T, SourceError>
+where
+    F: FnMut(T, PyTreeValue) -> Result<T, SourceError>,
+    T: Clone,
+{
+    let leaves = tree_leaves(tree, is_leaf)?;
+    let mut iter = leaves.into_iter();
+    let Some(first) = (match initializer {
+        Some(init) => Some(init),
+        None => {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "tree_reduce requires an initializer when leaves are dynamically typed",
+            ));
+        }
+    }) else {
+        unreachable!()
+    };
+    let mut acc = first;
+    for leaf in &mut iter {
+        acc = function(acc, leaf)?;
+    }
+    Ok(acc)
+}
+
+/// Source `tree_reduce_associative`: binary logarithmic-depth reduction.
+pub fn tree_reduce_associative<T, F, L>(
+    mut operation: F,
+    mut leaf_map: L,
+    tree: &PyTreeValue,
+    identity: Option<T>,
+    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
+) -> Result<T, SourceError>
+where
+    F: FnMut(T, T) -> Result<T, SourceError>,
+    L: FnMut(PyTreeValue) -> Result<T, SourceError>,
+{
+    let leaves = tree_leaves(tree, is_leaf)?;
+    if leaves.is_empty() {
+        return identity.ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "Must specify identity for parallel reduction of empty sequence.",
+            )
+        });
+    }
+    let mapped: Vec<T> = leaves
+        .into_iter()
+        .map(&mut leaf_map)
+        .collect::<Result<Vec<_>, _>>()?;
+    fn parallel_reduce<T, F>(seq: Vec<T>, op: &mut F) -> Result<T, SourceError>
+    where
+        F: FnMut(T, T) -> Result<T, SourceError>,
+    {
+        let len = seq.len();
+        if len == 1 {
+            return Ok(seq.into_iter().next().expect("len == 1"));
+        }
+        let mid = len / 2;
+        let mut iter = seq.into_iter();
+        let left: Vec<T> = iter.by_ref().take(mid).collect();
+        let right: Vec<T> = iter.collect();
+        let a = parallel_reduce(left, op)?;
+        let b = parallel_reduce(right, op)?;
+        op(a, b)
+    }
+    parallel_reduce(mapped, &mut operation)
+}
+
+pub fn tree_all<P>(
+    tree: &PyTreeValue,
+    mut truthy: P,
+    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
+) -> Result<bool, SourceError>
+where
+    P: FnMut(&PyTreeValue) -> Result<bool, SourceError>,
+{
+    for leaf in tree_leaves(tree, is_leaf)? {
+        if !truthy(&leaf)? {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
+
+pub fn broadcast_flattened_prefix_with_treedef(
+    prefix_leaves: &[PyTreeValue],
+    prefix_treedef: &PyTreeDef,
+    full_treedef: &PyTreeDef,
+) -> Result<Vec<PyTreeValue>, SourceError> {
+    let mut ret = Vec::with_capacity(full_treedef.num_leaves());
+    fn broadcast_rec(
+        prefix_leaves: &[PyTreeValue],
+        leaf_start: usize,
+        leaf_end: usize,
+        prefix_td: &PyTreeDef,
+        full_td: &PyTreeDef,
+        ret: &mut Vec<PyTreeValue>,
+    ) -> Result<(), SourceError> {
+        if prefix_td.is_strict_leaf() {
+            if leaf_end - leaf_start != 1 {
+                return Err(SourceError::new(
+                    SourceErrorClass::AssertionError,
+                    "prefix leaf slice must have length 1",
+                ));
+            }
+            for _ in 0..full_td.num_leaves() {
+                ret.push(Arc::clone(&prefix_leaves[leaf_start]));
+            }
+            return Ok(());
+        }
+        if full_td.is_strict_leaf() {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                "`prefix_treedef` is not a prefix of `full_treedef`",
+            ));
+        }
+        let p_data = prefix_td.node_data();
+        let f_data = full_td.node_data();
+        if p_data != f_data {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!("expected {f_data:?}, got {p_data:?}"),
+            ));
+        }
+        let p_children = prefix_td.children();
+        let f_children = full_td.children();
+        if p_children.len() != f_children.len() {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                "prefix child count mismatch",
+            ));
+        }
+        let mut prefix_i = leaf_start;
+        for (p_child, f_child) in p_children.iter().zip(f_children.iter()) {
+            let n = p_child.num_leaves();
+            broadcast_rec(prefix_leaves, prefix_i, prefix_i + n, p_child, f_child, ret)?;
+            prefix_i += n;
+        }
+        Ok(())
+    }
+    broadcast_rec(
+        prefix_leaves,
+        0,
+        prefix_leaves.len(),
+        prefix_treedef,
+        full_treedef,
+        &mut ret,
+    )?;
+    Ok(ret)
+}
+
+pub fn tree_broadcast(
+    prefix_tree: &PyTreeValue,
+    full_tree: &PyTreeValue,
+    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
+) -> Result<PyTreeValue, SourceError> {
+    let (leaves, prefix_td) = tree_flatten(prefix_tree, is_leaf)?;
+    let full_td = tree_structure(full_tree, None)?;
+    let mut result = Vec::with_capacity(full_td.num_leaves());
+    for (x, subtree) in leaves.into_iter().zip(prefix_td.flatten_up_to(full_tree)?) {
+        let count = tree_structure(&subtree, None)?.num_leaves();
+        for _ in 0..count {
+            result.push(Arc::clone(&x));
+        }
+    }
+    full_td.unflatten(result)
+}
+
+/// Thin adapter connecting a Rust PyTree value to [`DebugInfo::set_result_paths`].
+pub struct PyTreeKeyPaths<'a>(pub &'a PyTreeValue);
+
+impl KeyPathProvider for PyTreeKeyPaths<'_> {
+    fn generate_key_paths(&self) -> Result<Vec<String>, SourceError> {
+        Ok(generate_key_paths(self.0, None)?
+            .into_iter()
+            .map(|(kp, _)| keystr(&kp, false, ""))
+            .collect())
+    }
+}

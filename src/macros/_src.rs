@@ -13,4 +13,6 @@ pub mod mesh_utils;
 pub mod source_info_util;
 pub mod sourcemap;
 pub mod traceback_util;
+pub mod tree;
+pub mod tree_util;
 pub mod util;
