@@ -7181,3 +7181,92 @@ pub fn check_jaxpr(
 
     Ok(())
 }
+
+/// Source `ShapeDtypeStruct`: structural descriptor carrying shape, dtype, weak_type,
+/// and optional sharding without allocating buffers.
+#[derive(Clone, Debug)]
+pub struct ShapeDtypeStruct {
+    shape: Arc<[usize]>,
+    dtype: DType,
+    weak_type: bool,
+    sharding: Option<CoreIrValue>,
+}
+
+impl ShapeDtypeStruct {
+    pub fn new(shape: impl IntoIterator<Item = usize>, dtype: DType, weak_type: bool) -> Self {
+        Self {
+            shape: shape.into_iter().collect::<Vec<_>>().into(),
+            dtype,
+            weak_type,
+            sharding: None,
+        }
+    }
+
+    pub fn with_sharding(mut self, sharding: Option<CoreIrValue>) -> Self {
+        self.sharding = sharding;
+        self
+    }
+
+    pub fn like(aval: &ShapedArray) -> Self {
+        Self {
+            shape: Arc::from(aval.shape()),
+            dtype: aval.dtype(),
+            weak_type: aval.weak_type(),
+            sharding: None,
+        }
+    }
+
+    pub fn to_shaped_array(&self) -> ShapedArray {
+        ShapedArray::new(self.shape.iter().copied(), self.dtype, self.weak_type)
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    pub fn weak_type(&self) -> bool {
+        self.weak_type
+    }
+
+    pub fn ndim(&self) -> usize {
+        self.shape.len()
+    }
+
+    pub fn size(&self) -> usize {
+        if self.shape.contains(&0) {
+            0
+        } else {
+            self.shape.iter().copied().product()
+        }
+    }
+
+    pub fn sharding(&self) -> Option<&CoreIrValue> {
+        self.sharding.as_ref()
+    }
+}
+
+impl PartialEq for ShapeDtypeStruct {
+    fn eq(&self, other: &Self) -> bool {
+        self.shape == other.shape && self.dtype == other.dtype && self.weak_type == other.weak_type
+    }
+}
+
+impl Eq for ShapeDtypeStruct {}
+
+impl Hash for ShapeDtypeStruct {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.shape.hash(state);
+        self.dtype.hash(state);
+        self.weak_type.hash(state);
+    }
+}
+
+impl fmt::Display for ShapeDtypeStruct {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "ShapeDtypeStruct({})", self.to_shaped_array())
+    }
+}

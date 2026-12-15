@@ -24,6 +24,7 @@ pub mod monitoring;
 pub mod path;
 pub mod source_info_util;
 pub mod sourcemap;
+pub mod stages;
 pub mod state;
 pub mod traceback_util;
 pub mod tree;

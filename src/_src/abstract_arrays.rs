@@ -1,6 +1,8 @@
 //! Abstract array mappings from `jax._src.abstract_arrays`.
 
-pub use super::core::{AbstractToken, ShapedArray, abstract_token, canonicalize_shape};
+pub use super::core::{
+    AbstractToken, ShapeDtypeStruct, ShapedArray, abstract_token, canonicalize_shape,
+};
 use super::core::{SourceError, SourceErrorClass};
 use super::dtypes::{DType, DtypeConfig, canonicalize_dtype};
 
@@ -78,6 +80,12 @@ pub trait AbstractifyHostValue {
 impl AbstractifyHostValue for ShapedArray {
     fn abstractify(&self, _config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
         Ok(self.clone())
+    }
+}
+
+impl AbstractifyHostValue for ShapeDtypeStruct {
+    fn abstractify(&self, _config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
+        Ok(self.to_shaped_array())
     }
 }
 
