@@ -10,6 +10,7 @@ pub mod deprecations;
 pub mod dtypes;
 pub mod effects;
 pub mod errors;
+pub mod flattree;
 pub mod frozen_dict;
 pub mod hardware_utils;
 pub mod interpreters;
