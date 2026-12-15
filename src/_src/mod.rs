@@ -1,6 +1,7 @@
 //! Internal modules following the upstream JAX layout.
 pub mod abstract_arrays;
 pub mod ad_util;
+pub mod api;
 pub mod api_util;
 pub mod avals;
 pub mod clusters;

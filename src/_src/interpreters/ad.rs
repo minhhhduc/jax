@@ -392,6 +392,28 @@ pub fn typeof_core(
     PartialEvalValueProvider::typeof_val(provider, val)
 }
 
+fn detect_ad_parent_trace(values: &[CoreIrValue]) -> Option<CoreIrValue> {
+    for val in values {
+        let any_ref: &dyn Any = &**val;
+        if let Some(t) = any_ref.downcast_ref::<JVPTracer>() {
+            return Some(Arc::new(t.trace().clone()));
+        }
+        if let Some(t) = any_ref.downcast_ref::<LinearizeTracer>() {
+            return Some(Arc::new(t.trace().clone()));
+        }
+        if let Some(t) = any_ref.downcast_ref::<partial_eval::DynamicJaxprTracer>() {
+            return Some(Arc::new(t.trace().clone()));
+        }
+        if let Some(t) = any_ref.downcast_ref::<partial_eval::JaxprTracer>() {
+            return Some(Arc::new(t.trace().clone()));
+        }
+        if let Some(t) = any_ref.downcast_ref::<super::batching::BatchTracer>() {
+            return Some(Arc::new(t.trace().clone()));
+        }
+    }
+    None
+}
+
 pub fn bind_add_jaxvals(
     parent_trace: Option<&CoreIrValue>,
     x: CoreIrValue,
@@ -1934,7 +1956,8 @@ impl GradAccum {
                     let guard = inner.lock().expect("ValAccum lock poisoned");
                     Arc::clone(&guard.val)
                 };
-                let summed = add_tangents(None, old_val, ct, provider)?;
+                let parent = detect_ad_parent_trace(&[Arc::clone(&old_val), Arc::clone(&ct)]);
+                let summed = add_tangents(parent.as_ref(), old_val, ct, provider)?;
                 let mut guard = inner.lock().expect("ValAccum lock poisoned");
                 let prev = std::mem::replace(&mut guard.val, summed);
                 drop(guard);
