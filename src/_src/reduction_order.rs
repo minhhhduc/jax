@@ -4,6 +4,11 @@
 //! The port keeps the source validation and error text. `Cast::new` takes an
 //! already-canonical [`DType`]; resolving dtype-like inputs (`np.dtype(...)`)
 //! belongs to the dtypes slice.
+//!
+//! The enum `__repr__` (member names) is [`NamedEnum::name`]/`Display`. The
+//! dataclass combinators (`Tile`, `Pad`, `Cast`, `Ring`, `Intrinsic`,
+//! `Unordered`) expose their fields and derive Rust `Debug`, which is the
+//! port's structural rendering rather than the source dataclass `repr`.
 
 use std::collections::HashMap;
 use std::fmt;

@@ -481,3 +481,16 @@ fn flat_trees_compare_structurally_and_hash_consistently() {
         tuple.filter_with_mask(&[false, true]).unwrap()
     );
 }
+
+#[test]
+fn get_returns_kept_leaves_by_index() {
+    let tree = FlatTree::Tuple(vec![
+        FlatTree::Singleton(leaf(7)),
+        FlatTree::Singleton(leaf(8)),
+    ]);
+    assert_eq!(*downcast::<i64>(&tree.get(0).unwrap()), 7);
+    assert_eq!(*downcast::<i64>(&tree.get(1).unwrap()), 8);
+    let error = tree.get(2).unwrap_err();
+    assert_eq!(error.class(), SourceErrorClass::IndexError);
+    assert_eq!(error.message(), "tuple index out of range");
+}

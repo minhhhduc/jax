@@ -11,6 +11,12 @@
 //! contract (`AxisData::explicit_mesh_axis`, `mesh_utils`). Python also accepts
 //! other hashable names; that narrowing is recorded here and not guessed at
 //! runtime.
+//!
+//! Python's `UnconstrainedSingleton`, pickle hooks (`__reduce__`,
+//! `__getnewargs_ex__`) and `__init_subclass__` prohibition have no Rust
+//! counterparts: the sentinel is [`Partition::Unconstrained`], pickling does not
+//! exist, and the type cannot be subclassed. `new_args_ex` exposes the
+//! constructor arguments the pickle hook carries.
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::{Arc, Mutex, Weak};

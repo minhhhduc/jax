@@ -382,6 +382,14 @@ impl FlatTree {
         }
     }
 
+    /// Source `__getitem__`: the kept leaf at `index`.
+    pub fn get(&self, index: usize) -> Result<CoreIrValue, SourceError> {
+        let values = self.vals()?;
+        values.get(index).cloned().ok_or_else(|| {
+            SourceError::new(SourceErrorClass::IndexError, "tuple index out of range")
+        })
+    }
+
     /// Source `vals`: the kept leaves in order.
     pub fn vals(&self) -> Result<Vec<CoreIrValue>, SourceError> {
         let mut out = Vec::new();
