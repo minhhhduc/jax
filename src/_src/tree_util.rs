@@ -1502,6 +1502,67 @@ pub fn broadcast_flattened_prefix_with_treedef(
     Ok(ret)
 }
 
+pub fn broadcast_prefix(
+    prefix_tree: &PyTreeValue,
+    full_tree: &PyTreeValue,
+    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
+) -> Result<Vec<PyTreeValue>, SourceError> {
+    let (prefix_leaves, prefix_td) = tree_flatten(prefix_tree, is_leaf)?;
+    let full_td = tree_structure(full_tree, None)?;
+    broadcast_flattened_prefix_with_treedef(&prefix_leaves, &prefix_td, &full_td)
+}
+
+pub fn prefix_errors(
+    prefix_tree: &PyTreeValue,
+    full_tree: &PyTreeValue,
+    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
+) -> Result<Vec<String>, SourceError> {
+    let (_, prefix_td) = tree_flatten(prefix_tree, is_leaf)?;
+    let (_, full_td) = tree_flatten(full_tree, None)?;
+    let mut errors = Vec::new();
+    fn collect_errors(
+        prefix_td: &PyTreeDef,
+        full_td: &PyTreeDef,
+        path: &str,
+        errors: &mut Vec<String>,
+    ) {
+        if prefix_td.is_strict_leaf() {
+            return;
+        }
+        if full_td.is_strict_leaf() {
+            errors.push(format!(
+                "pytree at {path} is a leaf in the full tree, but the prefix has node {:?}",
+                prefix_td.node_data().map(|(k, _)| k)
+            ));
+            return;
+        }
+        let p_data = prefix_td.node_data();
+        let f_data = full_td.node_data();
+        if p_data != f_data {
+            errors.push(format!(
+                "pytree node mismatch at {path}: expected {f_data:?}, got {p_data:?}"
+            ));
+            return;
+        }
+        let p_children = prefix_td.children();
+        let f_children = full_td.children();
+        if p_children.len() != f_children.len() {
+            errors.push(format!(
+                "pytree arity mismatch at {path}: expected {} children, got {}",
+                f_children.len(),
+                p_children.len()
+            ));
+            return;
+        }
+        for (i, (pc, fc)) in p_children.iter().zip(f_children.iter()).enumerate() {
+            let child_path = format!("{path}[{i}]");
+            collect_errors(pc, fc, &child_path, errors);
+        }
+    }
+    collect_errors(&prefix_td, &full_td, "root", &mut errors);
+    Ok(errors)
+}
+
 pub fn tree_broadcast(
     prefix_tree: &PyTreeValue,
     full_tree: &PyTreeValue,

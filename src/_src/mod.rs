@@ -1,5 +1,6 @@
 //! Internal modules following the upstream JAX layout.
 pub mod ad_util;
+pub mod api_util;
 pub mod clusters;
 pub mod compilation_cache_interface;
 pub mod config;

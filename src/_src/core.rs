@@ -944,6 +944,10 @@ impl Literal {
     pub fn same_identity(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
+
+    pub fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
 }
 
 impl fmt::Debug for Literal {
@@ -2161,6 +2165,10 @@ impl TraceTag {
     pub fn same_identity(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
+
+    pub fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
 }
 
 impl Default for TraceTag {
@@ -2362,6 +2370,10 @@ impl<O: TraceOwner> TraceRef<O> {
 
     pub fn same_identity(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
     }
 
     pub fn invalidate(&self) {
@@ -2567,6 +2579,10 @@ pub trait PrimitiveProvider: Send + Sync {
     fn name(&self) -> Result<String, SourceError>;
 
     fn ref_allocating(&self) -> bool {
+        false
+    }
+
+    fn ref_primitive(&self) -> bool {
         false
     }
 
@@ -3085,6 +3101,10 @@ impl Primitive {
     pub fn same_identity(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
+
+    pub fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
 }
 
 fn snapshot_jaxpr_params(params: &JaxprParams) -> JaxprParams {
@@ -3347,6 +3367,26 @@ impl PrimitiveRef {
                     .ref_allocating
             }
             PrimitiveRefInner::Provider(provider) => provider.ref_allocating(),
+        }
+    }
+
+    pub fn ref_primitive(&self) -> bool {
+        match &self.0 {
+            PrimitiveRefInner::Primitive(inner) => {
+                inner
+                    .state
+                    .read()
+                    .expect("primitive state lock poisoned")
+                    .ref_primitive
+            }
+            PrimitiveRefInner::Provider(provider) => provider.ref_primitive(),
+        }
+    }
+
+    pub fn allocation_id(&self) -> usize {
+        match &self.0 {
+            PrimitiveRefInner::Primitive(inner) => Arc::as_ptr(inner) as usize,
+            PrimitiveRefInner::Provider(provider) => Arc::as_ptr(provider) as *const () as usize,
         }
     }
 

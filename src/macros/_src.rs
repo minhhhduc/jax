@@ -1,6 +1,7 @@
 //! Rust-only macro facades for internal translated modules.
 
 pub mod ad_util;
+pub mod api_util;
 pub mod compilation_cache_interface;
 pub mod config;
 pub mod core;
