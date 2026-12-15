@@ -20,6 +20,7 @@ pub mod logging_config;
 pub mod lru_cache;
 pub mod mesh_utils;
 pub mod monitoring;
+pub mod partition_spec;
 pub mod path;
 pub mod source_info_util;
 pub mod sourcemap;
