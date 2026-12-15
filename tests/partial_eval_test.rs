@@ -12,12 +12,14 @@ use jax::_src::effects::{
     Effect, EffectValue, Effects, JaxprInputEffectClass, partial_eval_kept_effects,
 };
 use jax::_src::interpreters::partial_eval::{
-    BoolOrMask, DceProvider, DefaultDceProvider, Instantiate, JaxprTrace, JaxprTracer,
-    JaxprTracerRecipe, JaxprValue, PartialEvalRuntime, PartialEvalValueProvider, PartialVal,
-    PrimitiveEvalOutput, convert_constvars_jaxpr, dce_jaxpr, dce_jaxpr_closed_call_rule,
-    dce_jaxpr_consts, default_process_primitive, has_effects, instantiate_const,
-    make_jaxpr_effects, move_envvars, new_eqn_recipe, partition_pvals, separate_consts,
-    to_jaxpr_tracer, trace_to_jaxpr_nounits, trace_to_subjaxpr_nounits_fwd, tracers_to_jaxpr,
+    BoolOrMask, DceProvider, DefaultDceProvider, DynamicJaxprTrace, DynamicJaxprValue,
+    DynamicPrimitiveEvalOutput, Instantiate, JaxprTrace, JaxprTracer, JaxprTracerRecipe,
+    JaxprValue, PartialEvalRuntime, PartialEvalValueProvider, PartialVal, PrimitiveEvalOutput,
+    convert_constvars_jaxpr, dce_jaxpr, dce_jaxpr_closed_call_rule, dce_jaxpr_consts,
+    default_process_primitive, dynamic_default_process_primitive, dynamic_new_arg,
+    dynamic_to_jaxpr_tracer, has_effects, instantiate_const, make_jaxpr_effects, move_envvars,
+    new_eqn_recipe, partition_pvals, separate_consts, to_jaxpr_tracer, trace_to_jaxpr_nounits,
+    trace_to_subjaxpr_nounits_fwd, tracers_to_jaxpr,
 };
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
 use jax::_src::source_info_util::{NameStack, SourceInfo, new_name_stack_with_name};
@@ -1238,4 +1240,176 @@ fn dce_jaxpr_consts_and_closed_call_rule_work() {
         .unwrap()
         .clone();
     assert_eq!(inner_shrunk.eqns().read().unwrap().len(), 1);
+}
+
+#[test]
+fn dynamic_jaxpr_trace_auto_dce_const_finalization_and_progenitors() {
+    let runtime = TestRuntime::new(true);
+    let provider = TestValueProvider;
+
+    let pure_prim = primitive("dyn_pure");
+    let pure_cb: PrimitiveCallback = Arc::new(|args, _| Ok(Arc::clone(&args[0])));
+    pure_prim.def_abstract_eval(pure_cb);
+
+    let eff_prim = primitive("dyn_eff");
+    let eff_cb: PrimitiveCallback = Arc::new(|args, _| Ok(Arc::clone(&args[0])));
+    eff_prim.def_effectful_abstract_eval2(eff_cb);
+
+    // 1. auto_dce = true drops unreachable pure eqns & finalizes dead constvars,
+    // while retaining effectful eqns.
+    let trace = DynamicJaxprTrace::new(
+        Some(test_debug_info(
+            Some(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]),
+            ResultPaths::Unknown,
+        )),
+        None,
+        false,
+        true,
+    );
+    assert!(!trace.requires_low());
+    let a = dynamic_new_arg(
+        &trace,
+        ScalarAval::new("f32[]"),
+        runtime.current_source_info(),
+    );
+    let b = dynamic_new_arg(
+        &trace,
+        ScalarAval::new("f32[]"),
+        runtime.current_source_info(),
+    );
+    let c = dynamic_new_arg(
+        &trace,
+        ScalarAval::new("f32[]"),
+        runtime.current_source_info(),
+    );
+
+    let dead_const: CoreIrValue = Arc::new(HostScalar {
+        value: 99,
+        literalable: false,
+    });
+    let live_const: CoreIrValue = Arc::new(HostScalar {
+        value: 77,
+        literalable: false,
+    });
+    let dead_const_tracer = dynamic_to_jaxpr_tracer(
+        &trace,
+        DynamicJaxprValue::Known(Arc::clone(&dead_const)),
+        runtime.current_source_info(),
+        &provider,
+    )
+    .unwrap();
+    assert_eq!(trace.owner().const_count(), 1);
+
+    let dead_out = dynamic_default_process_primitive(
+        &trace,
+        &pure_prim,
+        vec![DynamicJaxprValue::Tracer(dead_const_tracer)],
+        empty_params(),
+        None,
+        &provider,
+        &runtime,
+    )
+    .unwrap();
+    // Dropping dead_out drops the only strong ref to dead TracingEqn and its dead_const_tracer,
+    // triggering DynamicJaxprTracerInner::drop -> finalize_const.
+    drop(dead_out);
+    assert_eq!(trace.owner().const_count(), 0);
+    assert_eq!(trace.owner().eqn_count(), 0);
+
+    // Effectful equation stays alive even if output is dropped.
+    let eff_out = dynamic_default_process_primitive(
+        &trace,
+        &eff_prim,
+        vec![DynamicJaxprValue::Tracer(a.clone())],
+        empty_params(),
+        None,
+        &provider,
+        &runtime,
+    )
+    .unwrap();
+    drop(eff_out);
+    assert_eq!(trace.owner().eqn_count(), 1);
+
+    // Live equation chain depending on a, b, c and live_const -> tests progenitors & origin_msg.
+    let DynamicPrimitiveEvalOutput::Single(step1) = dynamic_default_process_primitive(
+        &trace,
+        &pure_prim,
+        vec![
+            DynamicJaxprValue::Tracer(a.clone()),
+            DynamicJaxprValue::Tracer(b),
+        ],
+        empty_params(),
+        None,
+        &provider,
+        &runtime,
+    )
+    .unwrap() else {
+        panic!("expected single output");
+    };
+    let DynamicPrimitiveEvalOutput::Single(step2) = dynamic_default_process_primitive(
+        &trace,
+        &pure_prim,
+        vec![
+            DynamicJaxprValue::Tracer(step1),
+            DynamicJaxprValue::Tracer(c),
+            DynamicJaxprValue::Known(Arc::clone(&live_const)),
+        ],
+        empty_params(),
+        None,
+        &provider,
+        &runtime,
+    )
+    .unwrap() else {
+        panic!("expected single output");
+    };
+
+    assert!(step2.short_repr().unwrap().starts_with("JitTracer("));
+    assert!(matches!(
+        step2.full_lower(&provider),
+        DynamicJaxprValue::Tracer(_)
+    ));
+    assert!(step2.get_const().is_none());
+    let msg_3 = step2.origin_msg();
+    assert!(msg_3.contains("the arguments a, b, and c"));
+    assert!(a.origin_msg().contains("the argument a"));
+
+    let (jaxpr, constvals) = trace
+        .owner()
+        .to_jaxpr(
+            std::slice::from_ref(&step2),
+            test_debug_info(None, ResultPaths::Unknown),
+            &runtime,
+        )
+        .unwrap();
+    assert_eq!(constvals.len(), 1);
+    assert!(Arc::ptr_eq(&constvals[0], &live_const));
+    assert_eq!(jaxpr.eqns().read().unwrap().len(), 3);
+
+    // invalidate clears cyclic state cleanly.
+    drop(step2);
+    drop(a);
+    trace.invalidate();
+    assert_eq!(trace.owner().const_count(), 0);
+    assert_eq!(trace.owner().eqn_count(), 0);
+
+    // 2. auto_dce = false retains dead pure equations.
+    let no_dce = DynamicJaxprTrace::new(None, None, true, false);
+    assert!(no_dce.requires_low());
+    let in0 = dynamic_new_arg(
+        &no_dce,
+        ScalarAval::new("f32[]"),
+        runtime.current_source_info(),
+    );
+    let dropped_pure = dynamic_default_process_primitive(
+        &no_dce,
+        &pure_prim,
+        vec![DynamicJaxprValue::Tracer(in0)],
+        empty_params(),
+        None,
+        &provider,
+        &runtime,
+    )
+    .unwrap();
+    drop(dropped_pure);
+    assert_eq!(no_dce.owner().eqn_count(), 1);
 }
