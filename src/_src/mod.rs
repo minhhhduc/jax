@@ -22,6 +22,7 @@ pub mod mesh_utils;
 pub mod monitoring;
 pub mod partition_spec;
 pub mod path;
+pub mod pretty_printer;
 pub mod reduction_order;
 pub mod source_info_util;
 pub mod sourcemap;
