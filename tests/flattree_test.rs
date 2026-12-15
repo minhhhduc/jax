@@ -395,3 +395,89 @@ fn flatten_args_wraps_arguments_and_empty_kwargs() {
     assert_eq!(parts.len(), 2);
     assert!(matches!(&parts[1], FlatTree::Dict { keys, .. } if keys.is_empty()));
 }
+
+#[test]
+fn flat_trees_render_python_reprs() {
+    let pair = FlatTree::Tuple(vec![
+        FlatTree::Singleton(leaf(1)),
+        FlatTree::Singleton(leaf(2)),
+    ]);
+    assert_eq!(pair.to_string(), "(1, 2)");
+    let single = FlatTree::Tuple(vec![FlatTree::Singleton(leaf(1))]);
+    assert_eq!(single.to_string(), "(1,)");
+
+    let dict = FlatTree::Dict {
+        keys: vec!["a".to_owned()],
+        vals: vec![FlatTree::Singleton(leaf(3))],
+    };
+    assert_eq!(dict.to_string(), "{'a': 3}");
+
+    let pytree = flatten(
+        &tuple_value(vec![leaf(1), leaf(2)]),
+        None,
+        tracing_registry(),
+    )
+    .unwrap();
+    let rendered = pytree.to_string();
+    assert!(
+        rendered.starts_with("Pytree(vals=[1, 2], tree=PyTreeDef("),
+        "{rendered}"
+    );
+
+    let static_value = FlatTree::Static(WrapHashably::from_core_value(leaf(5)));
+    assert_eq!(static_value.to_string(), "Static(5)");
+
+    let filtered = FlatTree::Singleton(leaf(1))
+        .filter_with_mask(&[true])
+        .unwrap();
+    assert_eq!(filtered.to_string(), "RightsOnly(Right(1))");
+}
+
+#[test]
+fn flat_trees_compare_structurally_and_hash_consistently() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    fn digest(value: &FlatTree) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        value.hash(&mut hasher);
+        hasher.finish()
+    }
+
+    let left = FlatTree::Tuple(vec![
+        FlatTree::Singleton(leaf(1)),
+        FlatTree::Static(WrapHashably::from_core_value(leaf(2))),
+    ]);
+    let right = FlatTree::Tuple(vec![
+        FlatTree::Singleton(leaf(1)),
+        FlatTree::Static(WrapHashably::from_core_value(leaf(2))),
+    ]);
+    assert_eq!(left, right);
+    assert_eq!(digest(&left), digest(&right));
+
+    let different = FlatTree::Tuple(vec![
+        FlatTree::Singleton(leaf(1)),
+        FlatTree::Static(WrapHashably::from_core_value(leaf(3))),
+    ]);
+    assert_ne!(left, different);
+
+    // Opaque host values compare by handle identity.
+    let opaque: CoreIrValue = Arc::new(vec![1_u8]);
+    let same_handle = FlatTree::Singleton(Arc::clone(&opaque));
+    assert_eq!(FlatTree::Singleton(Arc::clone(&opaque)), same_handle);
+    assert_ne!(FlatTree::Singleton(Arc::new(vec![1_u8])), same_handle);
+
+    // Filtered trees compare the kept/filtered split as well as the values.
+    let tuple = FlatTree::Tuple(vec![
+        FlatTree::Singleton(leaf(1)),
+        FlatTree::Singleton(leaf(2)),
+    ]);
+    assert_eq!(
+        tuple.filter_with_mask(&[true, false]).unwrap(),
+        tuple.filter_with_mask(&[true, false]).unwrap()
+    );
+    assert_ne!(
+        tuple.filter_with_mask(&[true, false]).unwrap(),
+        tuple.filter_with_mask(&[false, true]).unwrap()
+    );
+}
