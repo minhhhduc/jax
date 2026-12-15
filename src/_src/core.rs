@@ -703,6 +703,7 @@ pub enum SourceErrorClass {
     UnexpectedTracerError,
     ConcretizationTypeError,
     TracerIntegerConversionError,
+    SpecMatchError,
     AttributeError,
     ProviderError,
     AssertionError,
