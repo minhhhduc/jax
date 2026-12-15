@@ -7890,3 +7890,376 @@ pub fn dim_constant(ct: &BigInt, config: &crate::_src::dtypes::DtypeConfig) -> C
         _ => Arc::new(i64::try_from(ct.clone()).expect("dimension fits in int64")) as CoreIrValue,
     }
 }
+
+// ---------------------------------------------------------------------------
+// Jaxpr well-formedness checking
+// ---------------------------------------------------------------------------
+
+/// Source `typematch`; `no_dtype_check` mirrors the keyword argument.
+pub fn typematch(t1: &AbstractValueRef, t2: &AbstractValueRef, no_dtype_check: bool) -> bool {
+    if t1.ptr_eq(t2) {
+        return true;
+    }
+    // `typematch` ignores weak_type, so compare normalized, weak-stripped avals.
+    let first = t1.normalize().strip_weak_type();
+    let second = t2.normalize().strip_weak_type();
+    if first.ptr_eq(&second) {
+        return true;
+    }
+    let (Ok(left), Ok(right)) = (first.str_short(true, false), second.str_short(true, false))
+    else {
+        return false;
+    };
+    if no_dtype_check {
+        let shape = |text: &str| text.find('[').map(|index| text[index..].to_owned());
+        return shape(&left) == shape(&right);
+    }
+    left == right
+}
+
+/// Source `typecompat`.
+pub fn typecompat(aval_ref: &AbstractValueRef, aval: &AbstractValueRef) -> bool {
+    typematch(aval_ref, aval, false)
+}
+
+/// Source `typecheck` for values the port can abstractify (host scalars).
+///
+/// Non-scalar literal values are provider-owned; without a `typeof` provider
+/// they are accepted rather than guessed at.
+pub fn typecheck_scalar(aval: &AbstractValueRef, value: &CoreIrValue) -> bool {
+    let any = &**value as &dyn Any;
+    let concrete = if any.downcast_ref::<bool>().is_some() {
+        ShapedArray::new(Vec::new(), DType::Bool, false)
+    } else if any.downcast_ref::<i64>().is_some()
+        || any.downcast_ref::<i32>().is_some()
+        || any.downcast_ref::<u64>().is_some()
+        || any.downcast_ref::<usize>().is_some()
+    {
+        ShapedArray::new(Vec::new(), DType::Int64, true)
+    } else if any.downcast_ref::<f64>().is_some() {
+        ShapedArray::new(Vec::new(), DType::Float64, true)
+    } else {
+        return true;
+    };
+    typecompat(aval, &AbstractValueRef::new(concrete))
+}
+
+/// Source `f"{effects}"` for the diagnostic text, sorted for determinism.
+fn effects_repr(effects: &Effects) -> String {
+    let mut items: Vec<String> = effects.iter().map(ToString::to_string).collect();
+    items.sort();
+    format!("{{{}}}", items.join(", "))
+}
+
+fn check_error(message: impl Into<String>) -> CheckError {
+    CheckError {
+        message: message.into(),
+        eqn_index: None,
+    }
+}
+
+struct CheckError {
+    message: String,
+    eqn_index: Option<usize>,
+}
+
+fn unpack_check_effects(value: &CoreIrValue) -> Result<Effects, SourceError> {
+    if let Some(effects) = (&**value as &dyn Any).downcast_ref::<Effects>() {
+        return Ok(effects.clone());
+    }
+    Ok(Effects::new())
+}
+
+fn unpack_check_avals(
+    value: &CoreIrValue,
+    multiple_results: bool,
+) -> Result<Vec<AbstractValueRef>, SourceError> {
+    if !multiple_results {
+        let aval = (&**value as &dyn Any)
+            .downcast_ref::<AbstractValueRef>()
+            .cloned()
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::JaxprTypeError,
+                    "primitive abstract_eval must return an abstract value",
+                )
+            })?;
+        return Ok(vec![aval]);
+    }
+    if let Some(tuple) = (&**value as &dyn Any).downcast_ref::<JaxprTuple>() {
+        return tuple
+            .items()
+            .iter()
+            .map(|item| {
+                (&**item as &dyn Any)
+                    .downcast_ref::<AbstractValueRef>()
+                    .cloned()
+                    .ok_or_else(|| {
+                        SourceError::new(
+                            SourceErrorClass::JaxprTypeError,
+                            "primitive abstract_eval must return abstract values",
+                        )
+                    })
+            })
+            .collect();
+    }
+    Err(SourceError::new(
+        SourceErrorClass::JaxprTypeError,
+        "primitive abstract_eval must return a tuple iff multiple_results",
+    ))
+}
+
+/// Source `check_eqn`.
+pub fn check_eqn(
+    prim: &PrimitiveRef,
+    in_avals: &[AbstractValueRef],
+    params: &JaxprParams,
+) -> Result<(Vec<AbstractValueRef>, Effects), SourceError> {
+    for jaxpr in jaxprs_in_params(params) {
+        check_jaxpr(&jaxpr?)?;
+    }
+    let primitive = prim.as_primitive().ok_or_else(|| {
+        SourceError::new(
+            SourceErrorClass::JaxprTypeError,
+            "cannot typecheck an equation whose primitive is provider-owned",
+        )
+    })?;
+    let args: Vec<CoreIrValue> = in_avals
+        .iter()
+        .map(|aval| Arc::new(aval.clone()) as CoreIrValue)
+        .collect();
+    let result = primitive
+        .abstract_eval(&args, params)
+        .map_err(check_core_error)?;
+    let pair = (&*result as &dyn Any)
+        .downcast_ref::<JaxprTuple>()
+        .ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::JaxprTypeError,
+                "primitive abstract_eval must return an (out_aval, effects) pair",
+            )
+        })?;
+    let items = pair.items();
+    if items.len() != 2 {
+        return Err(SourceError::new(
+            SourceErrorClass::JaxprTypeError,
+            "primitive abstract_eval pair must contain exactly 2 elements",
+        ));
+    }
+    let out_avals = unpack_check_avals(&items[0], primitive.multiple_results())?;
+    let effects = unpack_check_effects(&items[1])?;
+    Ok((out_avals, effects))
+}
+
+fn check_core_error(error: CoreIrError) -> SourceError {
+    match error {
+        CoreIrError::Source(source) => source,
+        other => SourceError::new(
+            other
+                .source_class()
+                .unwrap_or(SourceErrorClass::RuntimeError),
+            other.to_string(),
+        ),
+    }
+}
+
+fn check_literal_repr(literal: &Literal) -> String {
+    scalar_literal_repr(&literal.val())
+}
+
+/// Source `_check_jaxpr`'s `read`.
+fn check_read(
+    atom: &Atom,
+    env: &HashMap<usize, Atom>,
+    context: &JaxprPpContext,
+) -> Result<Atom, CheckError> {
+    match atom {
+        Atom::Var(var) => {
+            let Some(bound) = env.get(&var.allocation_id()) else {
+                let name = var
+                    .pretty_print(context, true)
+                    .unwrap_or_else(|_| "?".to_owned());
+                return Err(check_error(format!("Variable '{name}' not defined")));
+            };
+            Ok(bound.clone())
+        }
+        Atom::Literal(literal) => {
+            if !typecheck_scalar(&literal.aval(), &literal.val()) {
+                let aval = pp_aval(&literal.aval()).unwrap_or_else(|_| "?".to_owned());
+                return Err(check_error(format!(
+                    "Literal value {} does not match its type annotation {aval}",
+                    check_literal_repr(literal)
+                )));
+            }
+            Ok(atom.clone())
+        }
+    }
+}
+
+/// Source `_check_jaxpr`'s `write`.
+fn check_write(
+    var: &Var,
+    aval: &AbstractValueRef,
+    env: &mut HashMap<usize, Atom>,
+    context: &JaxprPpContext,
+) -> Result<(), CheckError> {
+    let name = var
+        .pretty_print(context, true)
+        .unwrap_or_else(|_| "?".to_owned());
+    if env.contains_key(&var.allocation_id()) {
+        return Err(check_error(format!("Variable '{name}' already bound")));
+    }
+    if !typematch(&var.aval(), aval, false) {
+        let computed = pp_aval(aval).unwrap_or_else(|_| "?".to_owned());
+        let binder = pp_aval(&var.aval()).unwrap_or_else(|_| "?".to_owned());
+        return Err(check_error(format!(
+            "Value for variable '{name}' inconsistently typed as {computed} for let-binder of type {binder}"
+        )));
+    }
+    if !var.is_drop_var() {
+        env.insert(var.allocation_id(), Atom::Var(var.clone()));
+    }
+    Ok(())
+}
+
+/// Source `check_jaxpr`.
+pub fn check_jaxpr(jaxpr: &Jaxpr) -> Result<(), SourceError> {
+    let context = JaxprPpContext::new(Some(dropvars(jaxpr)));
+    let settings = JaxprPpSettings::default();
+    // Build variable names exactly as the printed jaxpr would.
+    let _ = pp_jaxpr(jaxpr, &context, &settings);
+    match check_jaxpr_inner(jaxpr, &context, &settings) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let (lo, hi) = match error.eqn_index {
+                Some(index) => (index.saturating_sub(10), index + 10),
+                None => (0, 20),
+            };
+            let jaxpr_str = pp_jaxpr_eqn_range(jaxpr, lo, hi, &context, &settings)
+                .map(|doc| doc.to_string())
+                .unwrap_or_default();
+            Err(SourceError::new(
+                SourceErrorClass::JaxprTypeError,
+                format!("{}\n\nwhile checking jaxpr:\n\n{jaxpr_str}", error.message),
+            ))
+        }
+    }
+}
+
+fn check_jaxpr_inner(
+    jaxpr: &Jaxpr,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<(), CheckError> {
+    let mut env: HashMap<usize, Atom> = HashMap::new();
+
+    let constvars = jaxpr
+        .constvars()
+        .read()
+        .expect("Jaxpr constvars lock poisoned")
+        .clone();
+    let invars = jaxpr
+        .invars()
+        .read()
+        .expect("Jaxpr invars lock poisoned")
+        .clone();
+    for var in constvars.iter().chain(invars.iter()) {
+        check_write(var, &var.aval(), &mut env, context)?;
+    }
+
+    let eqns = jaxpr
+        .eqns()
+        .read()
+        .expect("Jaxpr eqns lock poisoned")
+        .clone();
+    for (eqn_index, eqn) in eqns.iter().enumerate() {
+        let result = (|| -> Result<(), CheckError> {
+            let eqn_invars = eqn
+                .invars()
+                .read()
+                .expect("eqn invars lock poisoned")
+                .clone();
+            let mut in_avals = Vec::with_capacity(eqn_invars.len());
+            for atom in &eqn_invars {
+                in_avals.push(check_read(atom, &env, context)?.aval());
+            }
+            let (out_avals, inferred) = check_eqn(&eqn.primitive(), &in_avals, &eqn.params())
+                .map_err(|error| check_error(error.to_string()))?;
+            let eqn_effects = eqn.effects();
+            let inferred = resolve_input_effects(&inferred, &eqn_invars);
+            if *eqn_effects != inferred {
+                return Err(check_error(format!(
+                    "Inferred effects do not match equation effects. Equation effects: {}. Inferred effects: {}",
+                    effects_repr(&eqn_effects),
+                    effects_repr(&inferred)
+                )));
+            }
+            let jaxpr_effects = jaxpr.effects();
+            for effect in eqn_effects.iter() {
+                if !jaxpr_effects.contains(effect.clone()) {
+                    if effect.as_effect().jaxpr_input_atom_effect().is_some() {
+                        return Err(check_error(format!(
+                            "Invalid `JaxprInputEffect`: must be present in jaxpr. {effect} is not in {}.",
+                            effects_repr(&jaxpr_effects)
+                        )));
+                    }
+                    return Err(check_error(format!(
+                        "Equation effect not present in jaxpr effects. Equation effect: {effect}. Jaxpr effects: {}",
+                        effects_repr(&jaxpr_effects)
+                    )));
+                }
+            }
+            let outvars = eqn
+                .outvars()
+                .read()
+                .expect("eqn outvars lock poisoned")
+                .clone();
+            if outvars.len() != out_avals.len() {
+                return Err(check_error(format!(
+                    "Equation has {} outvars but {} inferred output types",
+                    outvars.len(),
+                    out_avals.len()
+                )));
+            }
+            for (var, aval) in outvars.iter().zip(out_avals.iter()) {
+                check_write(var, aval, &mut env, context)?;
+            }
+            Ok(())
+        })();
+        if let Err(error) = result {
+            let doc = pp_eqn(eqn, context, settings)
+                .map(|doc| {
+                    pp::format_doc(
+                        &pp::nest(2, doc),
+                        80,
+                        false,
+                        pp::OutputFormat::Text,
+                        false,
+                        " # ",
+                        None,
+                    )
+                })
+                .unwrap_or_default();
+            let source = eqn_source_info(eqn)
+                .map(|info| info.name_stack().to_string())
+                .unwrap_or_else(|| "unknown".to_owned());
+            return Err(CheckError {
+                message: format!(
+                    "{}\n\nin equation:\n\n{doc}\n\nfrom source: {source}",
+                    error.message
+                ),
+                eqn_index: Some(eqn_index),
+            });
+        }
+    }
+
+    let outvars = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .clone();
+    for atom in &outvars {
+        check_read(atom, &env, context)?;
+    }
+    Ok(())
+}
