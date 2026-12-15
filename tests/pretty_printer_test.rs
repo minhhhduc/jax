@@ -2,8 +2,8 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::pretty_printer::{
-    Color, Doc, Intensity, OutputFormat, brk, can_use_color, color, concat, format_doc, group,
-    join, keyword, nest, nil, source_map, text, type_annotation,
+    Color, Doc, Intensity, OutputFormat, brk, can_use_color, can_use_color_for, color, concat,
+    format_doc, group, join, keyword, nest, nil, source_map, text, type_annotation,
 };
 
 fn plain(doc: &Doc, width: i64) -> String {
@@ -84,7 +84,10 @@ fn color_updates_emit_ansi_codes_when_enabled() {
         "\u{1b}[31;1mx\u{1b}[39;22m"
     );
     assert_eq!(plain(&doc, 80), "x");
-    assert!(!can_use_color());
+    // Terminal detection is environment-dependent; the mapping is not.
+    assert!(!can_use_color_for(false));
+    assert!(can_use_color_for(true));
+    let _ = can_use_color();
 
     // The source helpers wrap their arguments in fixed colors.
     assert_eq!(

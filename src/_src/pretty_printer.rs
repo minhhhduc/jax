@@ -6,8 +6,8 @@
 //! over the group remainder, `sparse` rejects annotation runs split by breaks,
 //! and annotation lines are appended under each rendered line.
 //!
-//! Terminal color detection (`_can_use_color`) has no ported equivalent, so
-//! [`can_use_color`] reports `false`; callers choose color explicitly.
+//! Terminal color detection keeps the source `sys.stdout.isatty()` branch;
+//! the IPython/Colab probes have no Rust equivalent.
 
 use std::sync::Arc;
 
@@ -302,9 +302,18 @@ pub fn keyword(doc: Doc) -> Doc {
     color(doc, Some(Color::Blue), None, Some(Intensity::Bright))
 }
 
-/// Source `CAN_USE_COLOR`: the source probes IPython/terminal state.
+/// Source `CAN_USE_COLOR`: the source probes IPython or `sys.stdout.isatty()`.
+///
+/// A Rust binary has no IPython shell, so the port keeps only the terminal
+/// branch of the source check.
 pub fn can_use_color() -> bool {
-    false
+    use std::io::IsTerminal;
+    std::io::stdout().is_terminal()
+}
+
+/// The source's terminal branch, exposed for deterministic tests.
+pub const fn can_use_color_for(is_terminal: bool) -> bool {
+    is_terminal
 }
 
 /// Source `Doc.__str__`/`Doc.format` with the source defaults.

@@ -6,6 +6,10 @@
 //! value when possible, otherwise compare identity" rule. Filtered trees keep
 //! the filtered-out values inside `Either` leaves (source `FTFiltered`); `map`
 //! only rewrites kept (right) values.
+//!
+//! `FlatTree` equality, hashing and `__repr__` follow the source case
+//! semantics with one boundary: opaque host values compare by handle identity
+//! and render as `<value>`, because the port has no universal value `repr`.
 
 use std::any::Any;
 use std::collections::BTreeMap;
