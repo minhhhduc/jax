@@ -1,12 +1,20 @@
-//! Immutable source-name metadata from `jax._src.source_info_util`.
+//! Source-name metadata and the thread-local source-info context from
+//! `jax._src.source_info_util`.
 //!
-//! This module contains the small, traceback-independent part of the upstream
-//! source-info utility.  Tracebacks, filtering, and the thread-local source
-//! context are intentionally separate translation work.
+//! Traceback capture stays provider-owned: the source asks the native traceback
+//! boundary for a traceback in `current()` and walks `xla_client.Traceback`
+//! frames in `user_frames`.  Those adapters are not ported, so `current()`
+//! returns the recorded context unchanged and `summarize` takes the frames the
+//! provider decoded.  Filename filtering is prefix-based here; the source uses
+//! a regular expression built from the same registered paths (the same
+//! representation difference `traceback_util` already documents).
 
+use std::cell::RefCell;
+use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Add;
+use std::sync::{LazyLock, Mutex};
 
 use num_bigint::{BigInt, Sign};
 
@@ -670,4 +678,307 @@ impl SourceInfo {
 /// Source `new_source_info()`: no traceback, empty name stack.
 pub fn new_source_info() -> SourceInfo {
     SourceInfo::new(None, NameStack::new())
+}
+
+// ---------------------------------------------------------------------------
+// User-context exception
+// ---------------------------------------------------------------------------
+
+/// Source `JaxStackTraceBeforeTransformation`.
+#[derive(Debug)]
+pub struct JaxStackTraceBeforeTransformation {
+    message: String,
+}
+
+impl JaxStackTraceBeforeTransformation {
+    /// Source `_message`, prepended by the traceback boundary.
+    pub const DEFAULT_MESSAGE: &'static str = "The preceding stack trace is the \
+source of the JAX operation that, once transformed by JAX, triggered the \
+following exception.\n\n--------------------";
+
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for JaxStackTraceBeforeTransformation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl Error for JaxStackTraceBeforeTransformation {}
+
+/// Source `has_user_context`: whether the cause chain carries a
+/// `JaxStackTraceBeforeTransformation`.
+pub fn has_user_context(error: &(dyn Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if error
+            .downcast_ref::<JaxStackTraceBeforeTransformation>()
+            .is_some()
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Thread-local source-info context
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static SOURCE_INFO_CONTEXT: RefCell<SourceInfo> = RefCell::new(new_source_info());
+}
+
+/// Source `current()`.
+///
+/// The source fills a missing traceback from the native traceback boundary;
+/// that adapter is unported, so the recorded context is returned unchanged.
+pub fn current() -> SourceInfo {
+    SOURCE_INFO_CONTEXT.with(|context| context.borrow().clone())
+}
+
+/// Replace the recorded context. Used by the context managers and by tests.
+pub fn set_current(source_info: SourceInfo) {
+    SOURCE_INFO_CONTEXT.with(|context| *context.borrow_mut() = source_info);
+}
+
+/// Source `current_name_stack`.
+pub fn current_name_stack() -> NameStack {
+    current().name_stack().clone()
+}
+
+struct ContextGuard {
+    prev: Option<SourceInfo>,
+}
+
+impl ContextGuard {
+    fn new() -> Self {
+        Self {
+            prev: Some(current()),
+        }
+    }
+}
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            set_current(prev);
+        }
+    }
+}
+
+/// Source `ExtendNameStackContextManager`.
+pub struct ExtendNameStack {
+    name: String,
+    prev: Option<SourceInfo>,
+}
+
+impl ExtendNameStack {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            prev: None,
+        }
+    }
+
+    /// Source `__enter__`: push a transform scope and return the new stack.
+    pub fn enter(&mut self) -> NameStack {
+        let prev = current();
+        let name_stack = prev.name_stack().extend(self.name.clone());
+        self.prev = Some(prev.clone());
+        set_current(prev.replace(None, Some(name_stack.clone())));
+        name_stack
+    }
+
+    /// Source `__exit__`.
+    pub fn exit(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            set_current(prev);
+        }
+    }
+
+    /// Source `__call__`: run `f` under a fresh manager.
+    pub fn call<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        let _guard = ContextGuard::new();
+        let mut manager = Self::new(self.name.clone());
+        manager.enter();
+        let result = f();
+        manager.exit();
+        result
+    }
+}
+
+/// Source `SetNameStackContextManager`.
+pub struct SetNameStack {
+    name_stack: NameStack,
+    prev: Option<SourceInfo>,
+}
+
+impl SetNameStack {
+    pub fn new(name_stack: NameStack) -> Self {
+        Self {
+            name_stack,
+            prev: None,
+        }
+    }
+
+    /// Source `__enter__`.
+    pub fn enter(&mut self) {
+        let prev = current();
+        self.prev = Some(prev.clone());
+        set_current(prev.replace(None, Some(self.name_stack.clone())));
+    }
+
+    /// Source `__exit__`.
+    pub fn exit(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            set_current(prev);
+        }
+    }
+
+    /// Source `__call__`.
+    pub fn call<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        let _guard = ContextGuard::new();
+        let mut manager = Self::new(self.name_stack.clone());
+        manager.enter();
+        let result = f();
+        manager.exit();
+        result
+    }
+}
+
+/// Source `reset_name_stack`: replace the stack with an empty one.
+pub fn reset_name_stack() -> SetNameStack {
+    SetNameStack::new(NameStack::new())
+}
+
+/// Source `TransformNameStackContextManager`.
+pub struct TransformNameStack {
+    name: String,
+    prev: Option<SourceInfo>,
+}
+
+impl TransformNameStack {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            prev: None,
+        }
+    }
+
+    /// Source `__enter__`: add a transform to the stack and return it.
+    pub fn enter(&mut self) -> NameStack {
+        let prev = current();
+        let name_stack = prev.name_stack().transform(self.name.clone());
+        self.prev = Some(prev.clone());
+        set_current(prev.replace(None, Some(name_stack.clone())));
+        name_stack
+    }
+
+    /// Source `__exit__`.
+    pub fn exit(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            set_current(prev);
+        }
+    }
+
+    /// Source `__call__`.
+    pub fn call<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        let _guard = ContextGuard::new();
+        let mut manager = Self::new(self.name.clone());
+        manager.enter();
+        let result = f();
+        manager.exit();
+        result
+    }
+}
+
+// ---------------------------------------------------------------------------
+// User-filename heuristics
+// ---------------------------------------------------------------------------
+
+static EXCLUDED_PATHS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static INCLUDED_PATHS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Source `register_exclusion`.
+pub fn register_exclusion(path: impl Into<String>) {
+    EXCLUDED_PATHS
+        .lock()
+        .expect("source-info exclusion lock poisoned")
+        .push(path.into());
+}
+
+/// Source `register_inclusion`.
+pub fn register_inclusion(path: impl Into<String>) {
+    INCLUDED_PATHS
+        .lock()
+        .expect("source-info inclusion lock poisoned")
+        .push(path.into());
+}
+
+/// Snapshot the registered exclusion prefixes.
+pub fn excluded_paths() -> Vec<String> {
+    EXCLUDED_PATHS
+        .lock()
+        .expect("source-info exclusion lock poisoned")
+        .clone()
+}
+
+/// Snapshot the registered inclusion prefixes.
+pub fn included_paths() -> Vec<String> {
+    INCLUDED_PATHS
+        .lock()
+        .expect("source-info inclusion lock poisoned")
+        .clone()
+}
+
+/// Source `is_user_filename`.
+pub fn is_user_filename(filename: &str) -> bool {
+    let included = INCLUDED_PATHS
+        .lock()
+        .expect("source-info inclusion lock poisoned")
+        .iter()
+        .any(|prefix| filename.starts_with(prefix));
+    if included {
+        return true;
+    }
+    !EXCLUDED_PATHS
+        .lock()
+        .expect("source-info exclusion lock poisoned")
+        .iter()
+        .any(|prefix| filename.starts_with(prefix))
+}
+
+// ---------------------------------------------------------------------------
+// Frame summaries
+// ---------------------------------------------------------------------------
+
+/// Source `summarize` over provider-decoded frames.
+pub fn summarize(frames: &[Frame], num_frames: usize) -> String {
+    let mut summaries: Vec<String> = frames
+        .iter()
+        .take(num_frames)
+        .map(_summarize_frame)
+        .collect();
+    summaries.reverse();
+    summaries.join("\n")
 }
