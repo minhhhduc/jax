@@ -309,3 +309,106 @@ fn pp_toplevel_jaxpr_hoists_shared_subjaxprs() {
     assert!(rendered.starts_with("let jaxpr = { lambda"), "{rendered}");
     assert!(rendered.contains("call_jaxpr=jaxpr"), "{rendered}");
 }
+
+struct ProviderAdd;
+
+impl jax::_src::core::PrimitiveProvider for ProviderAdd {
+    fn name(&self) -> Result<String, SourceError> {
+        Ok("prov_add".to_owned())
+    }
+}
+
+#[test]
+fn provider_backed_primitive_names_are_printed() {
+    let reference = PrimitiveRef::new(ProviderAdd);
+    let x = Var::new(scalar_aval());
+    let y = Var::new(scalar_aval());
+    let jaxpr = Jaxpr::new_normal(
+        &EmptyCtxProvider,
+        Vec::new(),
+        vec![x.clone()],
+        vec![Atom::Var(y.clone())],
+        vec![new_jaxpr_eqn(
+            vec![Atom::Var(x)],
+            vec![y],
+            reference,
+            IndexMap::new(),
+            Effects::new(),
+            Some(new_source_info()),
+            ctx(),
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let rendered = pp_jaxpr(
+        &jaxpr,
+        &JaxprPpContext::new(None),
+        &JaxprPpSettings::default(),
+    )
+    .unwrap()
+    .to_string();
+    assert!(rendered.contains("prov_add"), "{rendered}");
+    assert!(!rendered.contains("<primitive>"), "{rendered}");
+}
+
+#[test]
+fn hoisted_shared_jaxprs_keep_discovery_order() {
+    let call = Primitive::new("call");
+    let sub_a = simple_jaxpr();
+    let sub_b = simple_jaxpr();
+    let x = Var::new(scalar_aval());
+    let y = Var::new(scalar_aval());
+    let mut params_a = IndexMap::new();
+    params_a.insert("call_jaxpr".to_owned(), Arc::new(sub_a) as CoreIrValue);
+    let params_a = Arc::new(std::sync::RwLock::new(params_a));
+    let mut params_b = IndexMap::new();
+    params_b.insert("call_jaxpr".to_owned(), Arc::new(sub_b) as CoreIrValue);
+    let params_b = Arc::new(std::sync::RwLock::new(params_b));
+    let mut vars = vec![x.clone()];
+    let mut eqns = Vec::new();
+    for (index, params) in [params_a.clone(), params_a, params_b.clone(), params_b]
+        .into_iter()
+        .enumerate()
+    {
+        let out = Var::new(scalar_aval());
+        eqns.push(new_jaxpr_eqn(
+            vec![Atom::Var(vars.last().expect("input").clone())],
+            vec![out.clone()],
+            PrimitiveRef::from(&call),
+            params,
+            Effects::new(),
+            Some(new_source_info()),
+            ctx(),
+        ));
+        vars.push(out);
+        let _ = index;
+    }
+    let jaxpr = Jaxpr::new_normal(
+        &EmptyCtxProvider,
+        Vec::new(),
+        vec![x],
+        vec![Atom::Var(y)],
+        eqns,
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let settings = JaxprPpSettings::default();
+    let first = pp_toplevel_jaxpr(&jaxpr, &settings).unwrap().to_string();
+    for _ in 0..3 {
+        assert_eq!(
+            pp_toplevel_jaxpr(&jaxpr, &settings).unwrap().to_string(),
+            first
+        );
+    }
+    // First-discovered jaxpr keeps the bare name; the second gets the suffix.
+    let first_def = first.find("let jaxpr =").expect("first definition");
+    let second_def = first.find("let jaxpr1 =").expect("second definition");
+    assert!(first_def < second_def, "{first}");
+    assert!(first.contains("call_jaxpr=jaxpr1"), "{first}");
+}

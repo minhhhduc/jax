@@ -249,7 +249,7 @@ pub fn normalize_order(input: OrderInput) -> Result<Order, SourceError> {
             "unreduced" => Ok(Order::Reduction(ReductionOrder::Unreduced)),
             other => Err(err(
                 SourceErrorClass::ValueError,
-                format!("Invalid reduction order: {}.", str_repr(other)),
+                format!("Invalid reduction order: {}", str_repr(other)),
             )),
         },
     }
@@ -288,12 +288,17 @@ impl Tile {
         split: SplitInput,
         pad: PadModeInput,
     ) -> Result<Self, SourceError> {
+        // Source `Tile.__post_init__` validates split, pad, inner, then outer.
+        let split = coerce_split(split)?;
+        let pad = coerce_pad(pad)?;
+        let inner = normalize_order(inner)?;
+        let outer = normalize_order(outer)?;
         Ok(Self {
             tile,
-            inner: normalize_order(inner)?,
-            outer: normalize_order(outer)?,
-            split: coerce_split(split)?,
-            pad: coerce_pad(pad)?,
+            inner,
+            outer,
+            split,
+            pad,
         })
     }
 }

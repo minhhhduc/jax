@@ -6999,14 +6999,13 @@ pub fn pp_eqn_with(
         settings.print_shapes,
         true,
     )?;
-    let primitive_name = name
-        .map(ToOwned::to_owned)
-        .or_else(|| {
-            eqn.primitive()
-                .as_primitive()
-                .and_then(|primitive| primitive.try_repr().ok())
-        })
-        .unwrap_or_else(|| "<primitive>".to_owned());
+    let primitive_name = match name {
+        Some(name) => name.to_owned(),
+        None => eqn
+            .primitive()
+            .name()
+            .unwrap_or_else(|_| "<primitive>".to_owned()),
+    };
     let mut rhs: Vec<Doc> = Vec::new();
     rhs.push(pp::text(primitive_name, name_stack_annotation, None, None));
     let params_map = eqn.params();
@@ -7275,12 +7274,18 @@ pub fn pp_toplevel_jaxpr(
     let mut names: HashMap<usize, String> = HashMap::new();
     let mut jaxpr_counts: HashMap<usize, usize> = HashMap::new();
     let mut jaxprs: HashMap<usize, Jaxpr> = HashMap::new();
+    // Source `Counter` insertion order: first-seen ids drive the hoisted
+    // definitions and the `jaxpr`/`jaxpr1` name allocation.
+    let mut discovery_order: Vec<usize> = Vec::new();
     let root_id = jaxpr_to_print.allocation_id();
     jaxprs.insert(root_id, jaxpr_to_print.clone());
     let mut queue: VecDeque<Jaxpr> = VecDeque::new();
     queue.push_back(jaxpr_to_print.clone());
     while let Some(jaxpr) = queue.pop_front() {
         let id = jaxpr.allocation_id();
+        if !jaxpr_counts.contains_key(&id) {
+            discovery_order.push(id);
+        }
         *jaxpr_counts.entry(id).or_insert(0) += 1;
         let eqns = jaxpr
             .eqns()
@@ -7306,8 +7311,9 @@ pub fn pp_toplevel_jaxpr(
 
     let mut name_counts: HashMap<String, usize> = HashMap::new();
     let mut shared: Vec<(String, Jaxpr)> = Vec::new();
-    for (id, count) in &jaxpr_counts {
-        if *count == 1 {
+    for id in &discovery_order {
+        let count = jaxpr_counts.get(id).copied().unwrap_or(0);
+        if count == 1 {
             continue;
         }
         let mut name = names.get(id).cloned().unwrap_or_else(|| "jaxpr".to_owned());
