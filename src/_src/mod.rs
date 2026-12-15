@@ -11,6 +11,7 @@ pub mod custom_api_util;
 pub mod deprecations;
 pub mod dtypes;
 pub mod effects;
+pub mod flattree;
 pub mod frozen_dict;
 pub mod hardware_utils;
 pub mod interpreters;
