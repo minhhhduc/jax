@@ -131,6 +131,10 @@ impl Error for CoreIrError {
 /// The object-safe provider hooks for an abstract value. Source self-defaults
 /// live on [`AbstractValueRef`] so identity is enforced by the shared handle.
 pub trait AbstractValue: Send + Sync {
+    fn concrete_type_id(&self) -> Option<TypeId> {
+        None
+    }
+
     fn is_high(&self) -> bool {
         false
     }
@@ -277,6 +281,14 @@ impl AbstractValueRef {
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.0) as *const () as usize
+    }
+
+    pub fn concrete_type_id(&self) -> Option<TypeId> {
+        self.0.concrete_type_id()
     }
 
     pub fn is_high(&self) -> bool {

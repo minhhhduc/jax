@@ -5,16 +5,19 @@
 //! value used by those consumers.
 
 use std::any::Any;
+use std::collections::HashMap;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
+use indexmap::IndexMap;
 use num_bigint::BigInt;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
-use super::core::SourceError;
+use super::core::{AbstractValueRef, CoreIrValue, SourceError, SourceErrorClass};
 use super::deprecations;
 use super::deprecations::python_repr;
+use super::tree_util::PyTreeAuxValue;
 
 pub use jax_macros::property;
 
@@ -532,6 +535,39 @@ impl Clone for ResultPaths {
     }
 }
 
+impl PartialEq for ResultPaths {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Initial(a), Self::Initial(b)) => a.is_same(b),
+            (Self::Known(a), Self::Known(b)) => a == b,
+            (Self::Callable(a), Self::Callable(b)) => Arc::ptr_eq(a, b),
+            (
+                Self::CallableWithRepr { callback: a, .. },
+                Self::CallableWithRepr { callback: b, .. },
+            ) => Arc::ptr_eq(a, b),
+            (Self::Unknown, Self::Unknown) => true,
+            _ => false,
+        }
+    }
+}
+
+impl Eq for ResultPaths {}
+
+impl Hash for ResultPaths {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        std::mem::discriminant(self).hash(state);
+        match self {
+            Self::Initial(v) => (Arc::as_ptr(&v.identity) as usize).hash(state),
+            Self::Known(v) => v.hash(state),
+            Self::Callable(cb) => (Arc::as_ptr(cb) as *const () as usize).hash(state),
+            Self::CallableWithRepr { callback, .. } => {
+                (Arc::as_ptr(callback) as *const () as usize).hash(state)
+            }
+            Self::Unknown => {}
+        }
+    }
+}
+
 impl fmt::Debug for ResultPaths {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
@@ -599,7 +635,7 @@ impl ResultPaths {
 /// let mut info = DebugInfo::new("jit", "f", None, ResultPaths::Unknown);
 /// info.traced_for = "grad".into();
 /// ```
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct DebugInfo {
     traced_for: Arc<str>,
     func_src_info: Arc<str>,
@@ -1005,4 +1041,423 @@ fn parse_unicode_integer(digits: &str) -> BigInt {
     digits.chars().fold(BigInt::from(0_u8), |value, character| {
         value * 10_u8 + decimal_value(character).expect("validated decimal digit")
     })
+}
+
+/// Callable signature wrapped by [`WrappedFun`].
+pub type WrappedCallable = Arc<
+    dyn Fn(&[CoreIrValue], &IndexMap<String, CoreIrValue>) -> Result<CoreIrValue, SourceError>
+        + Send
+        + Sync,
+>;
+
+/// Generator-style transform step signature applied by [`WrappedFun::wrap`].
+pub type TransformGenerator = Arc<
+    dyn Fn(
+            WrappedCallable,
+            Option<WrappedStore>,
+            &[PyTreeAuxValue],
+            &[CoreIrValue],
+            &IndexMap<String, CoreIrValue>,
+        ) -> Result<CoreIrValue, SourceError>
+        + Send
+        + Sync,
+>;
+
+/// Auxiliary store slot attached to one transformation layer of [`WrappedFun`].
+#[derive(Clone)]
+pub enum WrappedStore {
+    Store(Arc<Store<CoreIrValue>>),
+    EqualStore(Arc<EqualStore<CoreIrValue>>),
+}
+
+impl WrappedStore {
+    pub fn store_val(&self, val: CoreIrValue) -> Result<(), StoreException> {
+        match self {
+            Self::Store(s) => s.store(val),
+            Self::EqualStore(s) => s.store_with(val, |old, new| {
+                let eq = match (
+                    (&**old as &dyn Any).downcast_ref::<PyTreeAuxValue>(),
+                    (&**new as &dyn Any).downcast_ref::<PyTreeAuxValue>(),
+                ) {
+                    (Some(a), Some(b)) => a == b,
+                    _ => Arc::ptr_eq(old, new),
+                };
+                Ok::<bool, std::convert::Infallible>(eq)
+            }),
+        }
+    }
+
+    pub fn val(&self) -> Result<Arc<CoreIrValue>, StoreException> {
+        match self {
+            Self::Store(s) => s.val(),
+            Self::EqualStore(s) => s.val(),
+        }
+    }
+
+    pub fn reset(&self) {
+        match self {
+            Self::Store(s) => s.reset(),
+            Self::EqualStore(s) => s.reset(),
+        }
+    }
+}
+
+/// Auxiliary-output thunk returned by [`transformation_with_aux2`].
+pub type AuxOutThunk = Arc<dyn Fn() -> Result<Arc<CoreIrValue>, StoreException> + Send + Sync>;
+
+/// Represents a function `f` together with stacked transformations, stores,
+/// static parameters, optional input type, and [`DebugInfo`].
+#[derive(Clone)]
+pub struct WrappedFun {
+    f_id: usize,
+    f: WrappedCallable,
+    f_transformed: WrappedCallable,
+    transforms: Vec<(usize, String, Vec<PyTreeAuxValue>)>,
+    stores: Vec<Option<WrappedStore>>,
+    params: Vec<(String, PyTreeAuxValue)>,
+    raw_params: IndexMap<String, CoreIrValue>,
+    in_type: Option<Vec<AbstractValueRef>>,
+    debug_info: DebugInfo,
+    name: String,
+}
+
+impl WrappedFun {
+    pub fn name(&self) -> &str {
+        &self.name
+    }
+
+    pub fn f_id(&self) -> usize {
+        self.f_id
+    }
+
+    pub fn transforms(&self) -> &[(usize, String, Vec<PyTreeAuxValue>)] {
+        &self.transforms
+    }
+
+    pub fn stores(&self) -> &[Option<WrappedStore>] {
+        &self.stores
+    }
+
+    pub fn params(&self) -> &[(String, PyTreeAuxValue)] {
+        &self.params
+    }
+
+    pub fn in_type(&self) -> Option<&[AbstractValueRef]> {
+        self.in_type.as_deref()
+    }
+
+    pub fn debug_info(&self) -> &DebugInfo {
+        &self.debug_info
+    }
+
+    pub fn wrap(
+        &self,
+        gen_id: usize,
+        gen_name: impl Into<String>,
+        gen_fn: TransformGenerator,
+        gen_static_args: Vec<PyTreeAuxValue>,
+        out_store: Option<WrappedStore>,
+    ) -> Self {
+        let prev = Arc::clone(&self.f_transformed);
+        let static_args_clone = gen_static_args.clone();
+        let store_clone = out_store.clone();
+        let f_transformed: WrappedCallable = Arc::new(move |args, kwargs| {
+            gen_fn(
+                Arc::clone(&prev),
+                store_clone.clone(),
+                &static_args_clone,
+                args,
+                kwargs,
+            )
+        });
+        let mut transforms = Vec::with_capacity(self.transforms.len() + 1);
+        transforms.push((gen_id, gen_name.into(), gen_static_args));
+        transforms.extend(self.transforms.iter().cloned());
+
+        let mut stores = Vec::with_capacity(self.stores.len() + 1);
+        stores.push(out_store);
+        stores.extend(self.stores.iter().cloned());
+
+        Self {
+            f_id: self.f_id,
+            f: Arc::clone(&self.f),
+            f_transformed,
+            transforms,
+            stores,
+            params: self.params.clone(),
+            raw_params: self.raw_params.clone(),
+            in_type: None,
+            debug_info: self.debug_info.clone(),
+            name: self.name.clone(),
+        }
+    }
+
+    pub fn populate_stores(
+        &self,
+        other_stores: &[Option<WrappedStore>],
+    ) -> Result<(), StoreException> {
+        for (self_store, other_store) in self.stores.iter().zip(other_stores.iter()) {
+            if let (Some(self_s), Some(other_s)) = (self_store, other_store) {
+                let val = other_s.val()?;
+                self_s.store_val(Arc::clone(&*val))?;
+            }
+        }
+        Ok(())
+    }
+
+    pub fn call_wrapped(
+        &self,
+        args: &[CoreIrValue],
+        kwargs: &IndexMap<String, CoreIrValue>,
+    ) -> Result<CoreIrValue, SourceError> {
+        (self.f_transformed)(args, kwargs)
+    }
+
+    pub fn replace_debug_info(&self, dbg: DebugInfo) -> Self {
+        let mut cloned = self.clone();
+        cloned.debug_info = dbg;
+        cloned
+    }
+
+    pub fn with_unknown_names(&self) -> Self {
+        self.replace_debug_info(self.debug_info.with_unknown_names())
+    }
+}
+
+impl fmt::Debug for WrappedFun {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("Wrapped function:\n")?;
+        for (i, (_, gen_name, args)) in self.transforms.iter().enumerate() {
+            writeln!(formatter, "{i}   : {gen_name}   {args:?}")?;
+        }
+        writeln!(formatter, "Core: {}", self.name)
+    }
+}
+
+impl PartialEq for WrappedFun {
+    fn eq(&self, other: &Self) -> bool {
+        let in_type_eq = match (&self.in_type, &other.in_type) {
+            (None, None) => true,
+            (Some(a), Some(b)) => {
+                a.len() == b.len() && a.iter().zip(b.iter()).all(|(x, y)| x.ptr_eq(y))
+            }
+            _ => false,
+        };
+        self.f_id == other.f_id
+            && self.transforms == other.transforms
+            && self.params == other.params
+            && in_type_eq
+            && self.debug_info == other.debug_info
+    }
+}
+
+impl Eq for WrappedFun {}
+
+impl Hash for WrappedFun {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.f_id.hash(state);
+        self.transforms.hash(state);
+        self.params.hash(state);
+        if let Some(in_type) = &self.in_type {
+            true.hash(state);
+            in_type.len().hash(state);
+            for aval in in_type {
+                aval.allocation_id().hash(state);
+            }
+        } else {
+            false.hash(state);
+        }
+        self.debug_info.hash(state);
+    }
+}
+
+/// Source `lu.wrap_init`: wraps a callable into a [`WrappedFun`] with sorted
+/// static params and `ResultPaths::Unknown`.
+pub fn wrap_init(
+    name: impl Into<String>,
+    f: WrappedCallable,
+    params: Option<IndexMap<String, (CoreIrValue, PyTreeAuxValue)>>,
+    debug_info: DebugInfo,
+) -> WrappedFun {
+    let name = name.into();
+    let f_id = Arc::as_ptr(&f) as *const () as usize;
+    let mut sorted_params = Vec::new();
+    let mut raw_params = IndexMap::new();
+    if let Some(params) = params {
+        let mut entries: Vec<(String, (CoreIrValue, PyTreeAuxValue))> =
+            params.into_iter().collect();
+        entries.sort_by(|a, b| a.0.cmp(&b.0));
+        for (k, (raw, aux)) in entries {
+            sorted_params.push((k.clone(), aux));
+            raw_params.insert(k, raw);
+        }
+    }
+    let debug_info = debug_info.replace(DebugInfoReplacement {
+        result_paths: Some(ResultPaths::Unknown),
+        ..DebugInfoReplacement::default()
+    });
+    let f_inner = Arc::clone(&f);
+    let captured_params = raw_params.clone();
+    let f_transformed: WrappedCallable = Arc::new(move |args, kwargs| {
+        if captured_params.is_empty() {
+            f_inner(args, kwargs)
+        } else {
+            let mut merged = kwargs.clone();
+            for (k, v) in &captured_params {
+                merged.insert(k.clone(), Arc::clone(v));
+            }
+            f_inner(args, &merged)
+        }
+    });
+    WrappedFun {
+        f_id,
+        f,
+        f_transformed,
+        transforms: Vec::new(),
+        stores: Vec::new(),
+        params: sorted_params,
+        raw_params,
+        in_type: None,
+        debug_info,
+        name,
+    }
+}
+
+/// Source `lu.annotate`: attach an optional input type to a [`WrappedFun`].
+pub fn annotate(
+    fun: &WrappedFun,
+    in_type: Option<Vec<AbstractValueRef>>,
+) -> Result<WrappedFun, SourceError> {
+    if fun.in_type.is_some() {
+        return Err(SourceError::new(
+            SourceErrorClass::AssertionError,
+            "WrappedFun already has an input type",
+        ));
+    }
+    let Some(in_type) = in_type else {
+        return Ok(fun.clone());
+    };
+    let mut annotated = fun.clone();
+    annotated.in_type = Some(in_type);
+    Ok(annotated)
+}
+
+/// Source `lu.transformation2`: attach one transformation layer without a store.
+pub fn transformation2(
+    gen_id: usize,
+    gen_name: impl Into<String>,
+    gen_fn: TransformGenerator,
+    fun: &WrappedFun,
+    gen_static_args: Vec<PyTreeAuxValue>,
+) -> WrappedFun {
+    fun.wrap(gen_id, gen_name, gen_fn, gen_static_args, None)
+}
+
+/// Source `lu.transformation_with_aux2`: attach one transformation layer with
+/// an auxiliary output store and thunk.
+pub fn transformation_with_aux2(
+    gen_id: usize,
+    gen_name: impl Into<String>,
+    gen_fn: TransformGenerator,
+    fun: &WrappedFun,
+    gen_static_args: Vec<PyTreeAuxValue>,
+    use_eq_store: bool,
+    unk_names: bool,
+) -> (WrappedFun, AuxOutThunk) {
+    let out_store = if use_eq_store {
+        WrappedStore::EqualStore(Arc::new(EqualStore::new()))
+    } else {
+        WrappedStore::Store(Arc::new(Store::new()))
+    };
+    let thunk_store = out_store.clone();
+    let out_thunk: AuxOutThunk = Arc::new(move || thunk_store.val());
+    let mut wrapped = fun.wrap(gen_id, gen_name, gen_fn, gen_static_args, Some(out_store));
+    if unk_names {
+        wrapped = wrapped.with_unknown_names();
+    }
+    (wrapped, out_thunk)
+}
+
+#[derive(Clone, Eq, Hash, PartialEq)]
+struct WrappedCacheKey {
+    transforms: Vec<(usize, String, Vec<PyTreeAuxValue>)>,
+    params: Vec<(String, PyTreeAuxValue)>,
+    in_type_ids: Option<Vec<usize>>,
+    args: Vec<PyTreeAuxValue>,
+    trace_context: PyTreeAuxValue,
+}
+
+type WrappedCacheEntry = (CoreIrValue, Vec<Option<WrappedStore>>);
+
+/// Source `lu.cache` equivalent: per-function memoization keyed by
+/// transforms, params, input types, static args, and trace context.
+#[derive(Default)]
+pub struct WrappedFunCache {
+    caches: RwLock<HashMap<usize, HashMap<WrappedCacheKey, WrappedCacheEntry>>>,
+}
+
+impl WrappedFunCache {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn call_cached<F>(
+        &self,
+        fun: &WrappedFun,
+        args: Vec<PyTreeAuxValue>,
+        trace_context: PyTreeAuxValue,
+        compute: F,
+    ) -> Result<CoreIrValue, SourceError>
+    where
+        F: FnOnce(&WrappedFun) -> Result<CoreIrValue, SourceError>,
+    {
+        let key = WrappedCacheKey {
+            transforms: fun.transforms.clone(),
+            params: fun.params.clone(),
+            in_type_ids: fun
+                .in_type
+                .as_ref()
+                .map(|tys| tys.iter().map(AbstractValueRef::allocation_id).collect()),
+            args,
+            trace_context,
+        };
+        if let Some((cached_ans, cached_stores)) = {
+            let guard = self.caches.read().expect("WrappedFunCache lock poisoned");
+            guard
+                .get(&fun.f_id)
+                .and_then(|inner| inner.get(&key))
+                .map(|(ans, stores)| (Arc::clone(ans), stores.clone()))
+        } {
+            fun.populate_stores(&cached_stores)
+                .map_err(|e| SourceError::new(SourceErrorClass::RuntimeError, e.to_string()))?;
+            return Ok(cached_ans);
+        }
+
+        let ans = compute(fun)?;
+        let old = {
+            let mut guard = self.caches.write().expect("WrappedFunCache lock poisoned");
+            guard
+                .entry(fun.f_id)
+                .or_default()
+                .insert(key, (Arc::clone(&ans), fun.stores.clone()))
+        };
+        drop(old);
+        Ok(ans)
+    }
+
+    pub fn evict_function(&self, f_id: usize) {
+        let old = {
+            let mut guard = self.caches.write().expect("WrappedFunCache lock poisoned");
+            guard.remove(&f_id)
+        };
+        drop(old);
+    }
+
+    pub fn cache_clear(&self) {
+        let old = {
+            let mut guard = self.caches.write().expect("WrappedFunCache lock poisoned");
+            std::mem::take(&mut *guard)
+        };
+        drop(old);
+    }
 }
