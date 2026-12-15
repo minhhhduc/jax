@@ -9,6 +9,8 @@
 
 use std::any::Any;
 use std::collections::BTreeMap;
+use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -16,8 +18,8 @@ use indexmap::IndexMap;
 use super::api_util::WrapHashably;
 use super::core::{CoreIrValue, SourceError, SourceErrorClass};
 use super::tree_util::{
-    KeyEntry, PyTreeDef, PyTreeDict, PyTreeNodeKind, PyTreeRegistry, PyTreeTuple, pytree_none,
-    tracing_registry, treedef_children, treedef_tuple_tracing_registry,
+    KeyEntry, PyTreeAuxValue, PyTreeDef, PyTreeDict, PyTreeNodeKind, PyTreeRegistry, PyTreeTuple,
+    pytree_none, tracing_registry, treedef_children, treedef_tuple_tracing_registry,
 };
 use super::util::{self, Either};
 
@@ -689,4 +691,241 @@ pub fn treedef_to_ft(treedef: &PyTreeDef) -> FlatTree {
 pub fn treedef_args_to_ft(tree: &PyTreeDef, vals: &[CoreIrValue]) -> Result<FlatTree, SourceError> {
     let elts: Vec<FlatTree> = treedef_children(tree).iter().map(treedef_to_ft).collect();
     FlatTree::Tuple(elts).update(vals)
+}
+
+// ---------------------------------------------------------------------------
+// Equality, hashing and repr
+// ---------------------------------------------------------------------------
+
+/// Python value `repr` for the common scalar cases; opaque handles render as
+/// `<value>` because no universal value representation exists yet.
+fn value_repr(value: &CoreIrValue) -> String {
+    let any = &**value as &dyn Any;
+    if let Some(text) = any.downcast_ref::<String>() {
+        return format!("'{text}'");
+    }
+    if let Some(flag) = any.downcast_ref::<bool>() {
+        return if *flag { "True" } else { "False" }.to_owned();
+    }
+    if let Some(number) = any.downcast_ref::<i64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<i32>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<u64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<usize>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<f64>() {
+        return number.to_string();
+    }
+    if let Some(value) = any.downcast_ref::<PyTreeAuxValue>() {
+        return value.repr_str();
+    }
+    if let Some(either) = any.downcast_ref::<Either<CoreIrValue>>() {
+        let side = if either.is_right() { "Right" } else { "Left" };
+        return format!("{side}({})", value_repr(either.val()));
+    }
+    "<value>".to_owned()
+}
+
+fn tuple_repr(items: &[String]) -> String {
+    if items.len() == 1 {
+        format!("({},)", items[0])
+    } else {
+        format!("({})", items.join(", "))
+    }
+}
+
+/// Structural equality with source value semantics: host scalars compare by
+/// value, statics by their hashable key, everything else by handle identity.
+fn values_equal(left: &CoreIrValue, right: &CoreIrValue) -> bool {
+    if Arc::ptr_eq(left, right) {
+        return true;
+    }
+    let (a, b) = (&**left as &dyn Any, &**right as &dyn Any);
+    if let (Some(a), Some(b)) = (a.downcast_ref::<String>(), b.downcast_ref::<String>()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (a.downcast_ref::<bool>(), b.downcast_ref::<bool>()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (a.downcast_ref::<i64>(), b.downcast_ref::<i64>()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (a.downcast_ref::<i32>(), b.downcast_ref::<i32>()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (a.downcast_ref::<u64>(), b.downcast_ref::<u64>()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (a.downcast_ref::<usize>(), b.downcast_ref::<usize>()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (a.downcast_ref::<f64>(), b.downcast_ref::<f64>()) {
+        return a == b;
+    }
+    false
+}
+
+fn either_values_equal(left: &Either<CoreIrValue>, right: &Either<CoreIrValue>) -> bool {
+    left.is_right() == right.is_right() && values_equal(left.val(), right.val())
+}
+
+fn value_hash<H: Hasher>(value: &CoreIrValue, state: &mut H) {
+    let any = &**value as &dyn Any;
+    if let Some(text) = any.downcast_ref::<String>() {
+        1_u8.hash(state);
+        return text.hash(state);
+    }
+    if let Some(flag) = any.downcast_ref::<bool>() {
+        2_u8.hash(state);
+        return flag.hash(state);
+    }
+    if let Some(number) = any.downcast_ref::<i64>() {
+        3_u8.hash(state);
+        return number.hash(state);
+    }
+    if let Some(number) = any.downcast_ref::<i32>() {
+        4_u8.hash(state);
+        return number.hash(state);
+    }
+    if let Some(number) = any.downcast_ref::<u64>() {
+        5_u8.hash(state);
+        return number.hash(state);
+    }
+    if let Some(number) = any.downcast_ref::<usize>() {
+        6_u8.hash(state);
+        return number.hash(state);
+    }
+    if let Some(number) = any.downcast_ref::<f64>() {
+        // Python hashes equal floats equally; use the bit pattern of the value.
+        7_u8.hash(state);
+        return number.to_bits().hash(state);
+    }
+    8_u8.hash(state);
+    (Arc::as_ptr(value) as *const () as usize).hash(state);
+}
+
+impl PartialEq for FlatTree {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Tuple(left), Self::Tuple(right)) => left == right,
+            (Self::Dict { keys: lk, vals: lv }, Self::Dict { keys: rk, vals: rv }) => {
+                lk == rk && lv == rv
+            }
+            (
+                Self::PyTree {
+                    xs: lx,
+                    treedef: lt,
+                },
+                Self::PyTree {
+                    xs: rx,
+                    treedef: rt,
+                },
+            ) => {
+                lt == rt
+                    && lx.len() == rx.len()
+                    && lx.iter().zip(rx.iter()).all(|(a, b)| values_equal(a, b))
+            }
+            (Self::Singleton(left), Self::Singleton(right)) => values_equal(left, right),
+            (Self::Static(left), Self::Static(right)) => left == right,
+            (Self::Filtered(left), Self::Filtered(right)) => match (left.vals(), right.vals()) {
+                (Ok(lhs), Ok(rhs)) => {
+                    lhs.len() == rhs.len()
+                        && lhs.iter().zip(rhs.iter()).all(|(a, b)| {
+                            match (downcast_either(a).ok(), downcast_either(b).ok()) {
+                                (Some(a), Some(b)) => either_values_equal(a, b),
+                                _ => values_equal(a, b),
+                            }
+                        })
+                }
+                _ => false,
+            },
+            _ => false,
+        }
+    }
+}
+
+impl Eq for FlatTree {}
+
+impl Hash for FlatTree {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self {
+            Self::Tuple(elts) => {
+                0_u8.hash(state);
+                elts.hash(state);
+            }
+            Self::Dict { keys, vals } => {
+                1_u8.hash(state);
+                keys.hash(state);
+                vals.hash(state);
+            }
+            Self::PyTree { xs, treedef } => {
+                2_u8.hash(state);
+                treedef.hash(state);
+                for value in xs {
+                    value_hash(value, state);
+                }
+            }
+            Self::Singleton(value) => {
+                3_u8.hash(state);
+                value_hash(value, state);
+            }
+            Self::Static(value) => {
+                4_u8.hash(state);
+                value.hash(state);
+            }
+            Self::Filtered(inner) => {
+                5_u8.hash(state);
+                if let Ok(values) = inner.vals() {
+                    for value in values {
+                        match downcast_either(&value) {
+                            Ok(either) => either_values_equal_key(either, state),
+                            Err(_) => value_hash(&value, state),
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+fn either_values_equal_key<H: Hasher>(value: &Either<CoreIrValue>, state: &mut H) {
+    value.is_right().hash(state);
+    value_hash(value.val(), state);
+}
+
+impl fmt::Display for FlatTree {
+    /// Source `__repr__` of each `FlatTree` case.
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Tuple(elts) => {
+                let items: Vec<String> = elts.iter().map(ToString::to_string).collect();
+                formatter.write_str(&tuple_repr(&items))
+            }
+            Self::Dict { keys, vals } => {
+                let items: Vec<String> = keys
+                    .iter()
+                    .zip(vals)
+                    .map(|(key, value)| format!("'{key}': {value}"))
+                    .collect();
+                write!(formatter, "{{{}}}", items.join(", "))
+            }
+            Self::PyTree { xs, treedef } => {
+                let items: Vec<String> = xs.iter().map(value_repr).collect();
+                write!(
+                    formatter,
+                    "Pytree(vals=[{}], tree={treedef})",
+                    items.join(", ")
+                )
+            }
+            Self::Singleton(value) => formatter.write_str(&value_repr(value)),
+            Self::Static(value) => write!(formatter, "Static({})", value_repr(&value.val)),
+            Self::Filtered(inner) => write!(formatter, "RightsOnly({inner})"),
+        }
+    }
 }
