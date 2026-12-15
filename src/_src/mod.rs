@@ -9,6 +9,7 @@ pub mod dtypes;
 pub mod effects;
 pub mod frozen_dict;
 pub mod hardware_utils;
+pub mod interpreters;
 pub mod lib;
 pub mod linear_util;
 pub mod logging_config;

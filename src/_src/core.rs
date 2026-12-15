@@ -687,6 +687,8 @@ pub enum SourceErrorClass {
     KeyError,
     NotImplementedError,
     JaxTypeError,
+    JaxprTypeError,
+    UnexpectedTracerError,
     ConcretizationTypeError,
     TracerIntegerConversionError,
     AttributeError,
@@ -704,10 +706,39 @@ impl SourceErrorClass {
             self,
             Self::TypeError
                 | Self::JaxTypeError
+                | Self::JaxprTypeError
+                | Self::UnexpectedTracerError
                 | Self::ConcretizationTypeError
                 | Self::TracerIntegerConversionError
         )
     }
+}
+
+/// Source `escaped_tracer_error`: builds `UnexpectedTracerError` when a leaked
+/// tracer escapes its enclosing transformation scope.
+pub fn escaped_tracer_error(
+    aval_short: &str,
+    tracer_type_name: &str,
+    debug_info: Option<&DebugInfo>,
+    detail: Option<&str>,
+) -> SourceError {
+    let mut msg = format!(
+        "Encountered an unexpected tracer. A function transformed by JAX had a side effect, allowing for a reference to an intermediate value with type {aval_short} wrapped in a {tracer_type_name} to escape the scope of the transformation.\nJAX transformations require that functions explicitly return their outputs, and disallow saving intermediate values to global state."
+    );
+    if let Some(dbg) = debug_info {
+        msg.push_str(&format!(
+            "\nThe function being traced when the value leaked was {} traced for {}.",
+            dbg.func_src_info(),
+            dbg.traced_for()
+        ));
+    }
+    msg.push_str(
+        "\nTo catch the leak earlier, try setting the environment variable JAX_CHECK_TRACER_LEAKS or using the `jax.checking_leaks` context manager.",
+    );
+    if let Some(detail) = detail.filter(|text| !text.is_empty()) {
+        msg.push_str(&format!("\nDetail: {detail}"));
+    }
+    SourceError::new(SourceErrorClass::UnexpectedTracerError, msg)
 }
 
 /// An error from a source protocol, retaining its class and cause.
@@ -848,6 +879,15 @@ impl JaxprError {
 pub enum Atom {
     Var(Var),
     Literal(Literal),
+}
+
+impl Atom {
+    pub fn aval(&self) -> AbstractValueRef {
+        match self {
+            Self::Var(var) => var.aval(),
+            Self::Literal(literal) => literal.aval(),
+        }
+    }
 }
 
 impl PartialEq for Atom {
@@ -2291,6 +2331,10 @@ impl<O: TraceOwner> Clone for TraceWeak<O> {
 }
 
 impl<O: TraceOwner> TraceRef<O> {
+    pub fn owner(&self) -> &O {
+        &self.inner
+    }
+
     /// Build an owner and initialize its embedded weak handle from the same
     /// allocation.  The owner constructor must store the supplied weak value
     /// in its [`TraceBase`].
@@ -2509,6 +2553,18 @@ pub fn trace_process_custom_vjp_call<O: TraceDispatchOwner>(
 /// it; primitive semantics belong to the future primitive module/provider.
 pub trait PrimitiveProvider: Send + Sync {
     fn name(&self) -> Result<String, SourceError>;
+
+    fn ref_allocating(&self) -> bool {
+        false
+    }
+
+    fn multiple_results(&self) -> bool {
+        false
+    }
+
+    fn is_high(&self, _avals: &[AbstractValueRef], _params: &JaxprParams) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -3267,6 +3323,44 @@ impl PrimitiveRef {
 
     pub fn as_primitive(&self) -> Option<Primitive> {
         Primitive::from_primitive_ref(self)
+    }
+
+    pub fn ref_allocating(&self) -> bool {
+        match &self.0 {
+            PrimitiveRefInner::Primitive(inner) => {
+                inner
+                    .state
+                    .read()
+                    .expect("primitive state lock poisoned")
+                    .ref_allocating
+            }
+            PrimitiveRefInner::Provider(provider) => provider.ref_allocating(),
+        }
+    }
+
+    pub fn multiple_results(&self) -> bool {
+        match &self.0 {
+            PrimitiveRefInner::Primitive(inner) => {
+                inner
+                    .state
+                    .read()
+                    .expect("primitive state lock poisoned")
+                    .multiple_results
+            }
+            PrimitiveRefInner::Provider(provider) => provider.multiple_results(),
+        }
+    }
+
+    pub fn is_high(&self, avals: &[AbstractValueRef], params: &JaxprParams) -> bool {
+        match &self.0 {
+            PrimitiveRefInner::Primitive(inner) => {
+                let primitive = Primitive {
+                    inner: Arc::clone(inner),
+                };
+                primitive.is_high(avals, params)
+            }
+            PrimitiveRefInner::Provider(provider) => provider.is_high(avals, params),
+        }
     }
 }
 

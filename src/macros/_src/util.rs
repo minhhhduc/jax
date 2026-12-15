@@ -249,6 +249,11 @@ macro_rules! py_args_filter_with_mask {
     ($args:expr, $mask:expr $(,)?) => {{ $crate::_src::util::py_args_filter_with_mask($args, $mask) }};
 }
 
+#[macro_export]
+macro_rules! toposort {
+    ($end_nodes:expr $(,)?) => {{ $crate::_src::util::toposort($end_nodes) }};
+}
+
 pub use crate::{
     _original_func, canonicalize_axis, canonicalize_axis_tuple, ceil_of_ratio, concatenate,
     distributed_debug_log, either_left, either_right, fallible_ordered_set, flatten, fun_name,
@@ -256,6 +261,6 @@ pub use crate::{
     maybe_named_axis, merge_lists, moveaxis, ordered_set, ordered_set_protocol, partition_list,
     pprint_bytes, py_args_filter_with_mask, py_args_map, py_args_map2, set_test_event_listener,
     split_list, split_list_checked, stable_unique, stable_unique_fallible, stable_unique_protocol,
-    subs_list, subs_list2, subvals, test_event, tuple_delete, tuple_insert, tuple_update,
+    subs_list, subs_list2, subvals, test_event, toposort, tuple_delete, tuple_insert, tuple_update,
     unflatten, unhashable, unzip2, unzip3, wrap_name, wraps,
 };

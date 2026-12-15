@@ -6,6 +6,7 @@ pub mod core;
 pub mod custom_api_util;
 pub mod deprecations;
 pub mod dtypes;
+pub mod interpreters;
 pub mod lib;
 pub mod linear_util;
 pub mod mesh_utils;

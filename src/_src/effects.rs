@@ -1361,6 +1361,14 @@ impl IntoIterator for Effects {
     }
 }
 
+impl PartialEq for Effects {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().all(|effect| other.contains(effect.clone()))
+    }
+}
+
+impl Eq for Effects {}
+
 const ERROR_EFFECT_TYPE: TypeId = TypeId::of::<ErrorEffect>();
 static ERROR_EFFECT_TYPES: &[TypeId] = &[ERROR_EFFECT_TYPE];
 const GENERIC_EFFECT_TYPE: TypeId = TypeId::of::<GenericEffect>();

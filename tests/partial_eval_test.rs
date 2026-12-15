@@ -1,0 +1,814 @@
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, RwLock};
+
+use indexmap::IndexMap;
+use jax::_src::core::{
+    AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, JaxprConstructionRuntime,
+    JaxprEqnContext, JaxprEqnContextProvider, JaxprError, JaxprParams, JaxprTuple,
+    PrimitiveCallback, SourceError, SourceErrorClass, TraceTag, Var, new_jaxpr_eqn, primitive,
+    primitive_ref,
+};
+use jax::_src::effects::{Effect, Effects, JaxprInputEffectClass, partial_eval_kept_effects};
+use jax::_src::interpreters::partial_eval::{
+    Instantiate, JaxprTrace, JaxprTracer, JaxprTracerRecipe, JaxprValue, PartialEvalRuntime,
+    PartialEvalValueProvider, PartialVal, PrimitiveEvalOutput, convert_constvars_jaxpr,
+    default_process_primitive, instantiate_const, make_jaxpr_effects, move_envvars, new_eqn_recipe,
+    partition_pvals, separate_consts, to_jaxpr_tracer, trace_to_jaxpr_nounits,
+    trace_to_subjaxpr_nounits_fwd, tracers_to_jaxpr,
+};
+use jax::_src::linear_util::{DebugInfo, ResultPaths};
+use jax::_src::source_info_util::{NameStack, SourceInfo, new_name_stack_with_name};
+use jax::_src::util::{ToposortNode, toposort};
+
+#[derive(Clone)]
+struct ScalarAval {
+    label: &'static str,
+    high: bool,
+}
+
+impl ScalarAval {
+    fn new(label: &'static str) -> Self {
+        Self { label, high: false }
+    }
+
+    fn high(label: &'static str) -> Self {
+        Self { label, high: true }
+    }
+}
+
+impl AbstractValue for ScalarAval {
+    fn is_high(&self) -> bool {
+        self.high
+    }
+
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok(self.label.to_owned())
+    }
+}
+
+#[derive(Debug, Clone)]
+struct HostScalar {
+    value: i64,
+    literalable: bool,
+}
+
+#[derive(Debug, Clone)]
+struct InvalidHost;
+
+struct TestValueProvider;
+
+impl PartialEvalValueProvider for TestValueProvider {
+    fn typeof_val(&self, val: &CoreIrValue) -> Result<AbstractValueRef, CoreIrError> {
+        if val.downcast_ref::<HostScalar>().is_some() {
+            Ok(AbstractValueRef::new(ScalarAval::new("i64[]")))
+        } else {
+            Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "unsupported host value",
+            )))
+        }
+    }
+
+    fn valid_jaxtype(&self, val: &CoreIrValue) -> bool {
+        val.downcast_ref::<HostScalar>()
+            .is_some_and(|scalar| scalar.value != i64::MIN)
+            || val.downcast_ref::<InvalidHost>().is_none()
+    }
+
+    fn is_literalable(&self, val: &CoreIrValue) -> bool {
+        val.downcast_ref::<HostScalar>()
+            .is_some_and(|scalar| scalar.literalable)
+    }
+}
+
+struct EmptyCtxProvider;
+
+impl JaxprEqnContextProvider for EmptyCtxProvider {
+    fn current_xla_metadata(&self) -> Result<Option<Vec<(String, CoreIrValue)>>, SourceError> {
+        Ok(None)
+    }
+
+    fn jaxpr_eqn_ctx_values(&self) -> Result<Vec<CoreIrValue>, SourceError> {
+        Ok(Vec::new())
+    }
+}
+
+struct TestRuntime {
+    checks: bool,
+    name_stack: NameStack,
+    check_calls: Arc<AtomicUsize>,
+}
+
+impl TestRuntime {
+    fn new(checks: bool) -> Self {
+        Self {
+            checks,
+            name_stack: NameStack::new(),
+            check_calls: Arc::new(AtomicUsize::new(0)),
+        }
+    }
+}
+
+impl JaxprConstructionRuntime for TestRuntime {
+    fn enable_checks(&self) -> bool {
+        self.checks
+    }
+}
+
+impl PartialEvalRuntime for TestRuntime {
+    fn current_jaxpr_eqn_context(&self) -> Result<JaxprEqnContext, SourceError> {
+        JaxprEqnContext::new(&EmptyCtxProvider)
+    }
+
+    fn current_source_info(&self) -> SourceInfo {
+        SourceInfo::new(None, self.name_stack.clone())
+    }
+
+    fn check_jaxpr(&self, _jaxpr: &jax::_src::core::Jaxpr) -> Result<(), SourceError> {
+        self.check_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+fn empty_params() -> JaxprParams {
+    Arc::new(RwLock::new(IndexMap::new()))
+}
+
+fn test_debug_info(arg_names: Option<Vec<String>>, result_paths: ResultPaths) -> DebugInfo {
+    DebugInfo::new("test", "f test.py:1", arg_names, result_paths)
+}
+
+#[derive(Clone)]
+struct DagNode {
+    id: &'static str,
+    parents: Vec<DagNode>,
+}
+
+impl ToposortNode for DagNode {
+    type Id = &'static str;
+
+    fn toposort_id(&self) -> Self::Id {
+        self.id
+    }
+
+    fn toposort_parents(&self) -> Vec<Self> {
+        self.parents.clone()
+    }
+}
+
+#[test]
+fn toposort_matches_jaxlib_diamond_order_and_macro_forward() {
+    let empty: Vec<DagNode> = Vec::new();
+    assert!(toposort(empty).is_empty());
+
+    let root = DagNode {
+        id: "root",
+        parents: vec![],
+    };
+    let left = DagNode {
+        id: "left",
+        parents: vec![root.clone()],
+    };
+    let right = DagNode {
+        id: "right",
+        parents: vec![root],
+    };
+    let sink = DagNode {
+        id: "sink",
+        parents: vec![left, right],
+    };
+
+    let ordered: Vec<&str> = toposort([sink.clone(), sink.clone()])
+        .into_iter()
+        .map(|node| node.id)
+        .collect();
+    assert_eq!(ordered, vec!["root", "left", "right", "sink"]);
+
+    let macro_ordered: Vec<&str> = jax::macros::_src::util::toposort!([sink])
+        .into_iter()
+        .map(|node| node.id)
+        .collect();
+    assert_eq!(macro_ordered, ordered);
+}
+
+#[test]
+fn partial_val_enforces_invariants_and_partitions() {
+    let runtime_checked = TestRuntime::new(true);
+    let runtime_unchecked = TestRuntime::new(false);
+    let provider = TestValueProvider;
+    let scalar: CoreIrValue = Arc::new(HostScalar {
+        value: 7,
+        literalable: true,
+    });
+    let invalid: CoreIrValue = Arc::new(InvalidHost);
+
+    assert!(PartialVal::new(None, None, None, None).is_err());
+    assert!(
+        PartialVal::new(
+            Some(AbstractValueRef::new(ScalarAval::new("i64[]"))),
+            Some(Arc::clone(&scalar)),
+            None,
+            None,
+        )
+        .is_err()
+    );
+    assert!(
+        PartialVal::new(
+            None,
+            Some(Arc::clone(&invalid)),
+            Some(&runtime_checked),
+            Some(&provider),
+        )
+        .is_err()
+    );
+    assert!(
+        PartialVal::new(
+            None,
+            Some(invalid),
+            Some(&runtime_unchecked),
+            Some(&provider),
+        )
+        .is_ok()
+    );
+
+    let known = PartialVal::known(Arc::clone(&scalar));
+    let unknown = PartialVal::unknown(ScalarAval::new("f32[]"));
+    assert!(known.is_known());
+    assert!(!unknown.is_known());
+    assert_eq!(
+        known
+            .get_aval(&provider)
+            .unwrap()
+            .str_short(false, false)
+            .unwrap(),
+        "i64[]"
+    );
+    assert_eq!(
+        unknown
+            .get_aval(&provider)
+            .unwrap()
+            .str_short(false, false)
+            .unwrap(),
+        "f32[]"
+    );
+
+    let (knowns, avals, consts) = partition_pvals(&[known, unknown]);
+    assert_eq!(knowns, vec![true, false]);
+    assert_eq!(avals.len(), 1);
+    assert_eq!(consts.len(), 1);
+    assert!(Arc::ptr_eq(&consts[0], &scalar));
+
+    let (m_knowns, m_avals, m_consts) = jax::macros::_src::interpreters::partial_eval::partition_pvals!(
+        &[PartialVal::known(scalar)]
+    );
+    assert_eq!(m_knowns, vec![true]);
+    assert!(m_avals.is_empty());
+    assert_eq!(m_consts.len(), 1);
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct KeptTestEffect;
+
+impl Effect for KeptTestEffect {
+    fn value_eq(&self, other: &dyn Effect) -> bool {
+        (other as &dyn std::any::Any)
+            .downcast_ref::<Self>()
+            .is_some()
+    }
+
+    fn value_hash(&self) -> Option<u64> {
+        Some(101)
+    }
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+struct TestVarInputEffect {
+    var: Var,
+}
+
+impl Effect for TestVarInputEffect {
+    fn value_eq(&self, other: &dyn Effect) -> bool {
+        (other as &dyn std::any::Any)
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self.var == other.var)
+    }
+
+    fn value_hash(&self) -> Option<u64> {
+        Some(self.var.allocation_id() as u64)
+    }
+
+    fn jaxpr_input_effect_var(&self) -> Option<&dyn JaxprInputEffectClass<Input = Var>> {
+        Some(self)
+    }
+}
+
+impl JaxprInputEffectClass for TestVarInputEffect {
+    type Input = Var;
+
+    fn source_class_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+
+    fn input(&self) -> &Self::Input {
+        &self.var
+    }
+
+    fn replace_input(&self, input: Self::Input) -> Self {
+        Self { var: input }
+    }
+}
+
+#[test]
+fn jaxpr_trace_staging_truncation_and_primitive_dispatch() {
+    let outer_tag = TraceTag::new();
+    let parent_stack = new_name_stack_with_name("outer");
+    let full_stack = parent_stack.clone() + new_name_stack_with_name("inner");
+
+    let outer_trace = JaxprTrace::new(None, parent_stack.clone(), outer_tag.clone());
+    assert!(!outer_trace.requires_low());
+    let inner_trace = JaxprTrace::new(None, parent_stack.clone(), outer_tag);
+    let foreign_trace = JaxprTrace::new(None, NameStack::new(), TraceTag::new());
+
+    let provider = TestValueProvider;
+    let mut runtime = TestRuntime::new(false);
+    runtime.name_stack = full_stack;
+
+    let truncated = inner_trace
+        .owner()
+        .current_truncated_name_stack(&runtime.name_stack);
+    assert_eq!(truncated.to_string(), "inner");
+
+    let outer_tracer = JaxprTracer::new_unknown(
+        outer_trace.clone(),
+        ScalarAval::new("f32[]"),
+        Some(JaxprTracerRecipe::LambdaBinding),
+    );
+    let same_trace = to_jaxpr_tracer(
+        &outer_trace,
+        JaxprValue::Tracer(outer_tracer.clone()),
+        &provider,
+    )
+    .unwrap();
+    assert!(same_trace.same_identity(&outer_tracer));
+
+    let free_var_tracer = to_jaxpr_tracer(
+        &inner_trace,
+        JaxprValue::Tracer(outer_tracer.clone()),
+        &provider,
+    )
+    .unwrap();
+    assert!(matches!(
+        free_var_tracer.recipe(),
+        Some(JaxprTracerRecipe::FreeVar(ref fv)) if fv.val.same_identity(&outer_tracer)
+    ));
+
+    let foreign_const = to_jaxpr_tracer(
+        &foreign_trace,
+        JaxprValue::Tracer(outer_tracer.clone()),
+        &provider,
+    )
+    .unwrap();
+    assert!(foreign_const.is_known());
+
+    // instantiate_const: literalable vs constvar
+    let lit_const: CoreIrValue = Arc::new(HostScalar {
+        value: 3,
+        literalable: true,
+    });
+    let arr_const: CoreIrValue = Arc::new(HostScalar {
+        value: 4,
+        literalable: false,
+    });
+    let lit_tracer =
+        to_jaxpr_tracer(&inner_trace, JaxprValue::Known(lit_const), &provider).unwrap();
+    let arr_tracer =
+        to_jaxpr_tracer(&inner_trace, JaxprValue::Known(arr_const), &provider).unwrap();
+    let inst_lit = instantiate_const(&inner_trace, &lit_tracer, &provider).unwrap();
+    let inst_arr = instantiate_const(&inner_trace, &arr_tracer, &provider).unwrap();
+    assert!(matches!(
+        inst_lit.recipe(),
+        Some(JaxprTracerRecipe::Literal(_))
+    ));
+    assert!(matches!(
+        inst_arr.recipe(),
+        Some(JaxprTracerRecipe::ConstVar(_))
+    ));
+
+    // All-known primitive fast path skips abstract_eval and uses bind_known.
+    let add = primitive("add");
+    let bind_called = Arc::new(AtomicBool::new(false));
+    let bind_flag = Arc::clone(&bind_called);
+    let a: CoreIrValue = Arc::new(HostScalar {
+        value: 1,
+        literalable: true,
+    });
+    let b: CoreIrValue = Arc::new(HostScalar {
+        value: 2,
+        literalable: true,
+    });
+    let known_out = default_process_primitive(
+        &inner_trace,
+        &add,
+        vec![JaxprValue::Known(a), JaxprValue::Known(b)],
+        empty_params(),
+        &provider,
+        &runtime,
+        |_, consts, _, _| {
+            bind_flag.store(true, Ordering::SeqCst);
+            assert_eq!(consts.len(), 2);
+            Ok(PrimitiveEvalOutput::Single(JaxprValue::Known(Arc::new(
+                HostScalar {
+                    value: 3,
+                    literalable: true,
+                },
+            ))))
+        },
+    )
+    .unwrap();
+    assert!(bind_called.load(Ordering::SeqCst));
+    assert!(matches!(
+        known_out,
+        PrimitiveEvalOutput::Single(JaxprValue::Known(_))
+    ));
+
+    // Unknown single-result effect-free primitive stages a JaxprEqnRecipe.
+    let sin = primitive("sin");
+    let sin_cb: PrimitiveCallback = Arc::new(|args, _| Ok(Arc::clone(&args[0])));
+    sin.def_abstract_eval(sin_cb);
+    let x = JaxprTracer::new_unknown(
+        inner_trace.clone(),
+        ScalarAval::new("f32[]"),
+        Some(JaxprTracerRecipe::LambdaBinding),
+    );
+    let sin_out = default_process_primitive(
+        &inner_trace,
+        &sin,
+        vec![JaxprValue::Tracer(x.clone())],
+        empty_params(),
+        &provider,
+        &runtime,
+        |_, _, _, _| unreachable!("unknown input should stage"),
+    )
+    .unwrap();
+    let PrimitiveEvalOutput::Single(JaxprValue::Tracer(y)) = sin_out else {
+        panic!("expected staged tracer");
+    };
+    let Some(JaxprTracerRecipe::JaxprEqnRecipe(recipe)) = y.recipe() else {
+        panic!("expected JaxprEqnRecipe");
+    };
+    assert_eq!(recipe.source_info.name_stack().to_string(), "inner");
+
+    // Multi-result generic-effectful + kept effect records an EffectHandle.
+    partial_eval_kept_effects.add_type::<KeptTestEffect>();
+    let split = primitive("split_kept");
+    split.set_multiple_results(true);
+    let split_cb: PrimitiveCallback = Arc::new(|args, _| {
+        let mut effs = Effects::new();
+        effs.insert(KeptTestEffect);
+        let avals: Vec<AbstractValueRef> = vec![
+            args[0].downcast_ref::<AbstractValueRef>().unwrap().clone(),
+            args[0].downcast_ref::<AbstractValueRef>().unwrap().clone(),
+        ];
+        Ok(Arc::new(JaxprTuple::new(vec![
+            Arc::new(avals) as CoreIrValue,
+            Arc::new(effs) as CoreIrValue,
+        ])))
+    });
+    split.def_effectful_abstract_eval(split_cb);
+    let multi = default_process_primitive(
+        &inner_trace,
+        &split,
+        vec![JaxprValue::Tracer(x)],
+        empty_params(),
+        &provider,
+        &runtime,
+        |_, _, _, _| unreachable!(),
+    )
+    .unwrap();
+    let PrimitiveEvalOutput::Multiple(outs) = multi else {
+        panic!("expected multiple outputs");
+    };
+    assert_eq!(outs.len(), 2);
+    assert_eq!(inner_trace.owner().effect_handles().len(), 1);
+}
+
+#[test]
+fn tracers_to_jaxpr_handles_dropvar_const_dedup_freevar_effects_and_escapes() {
+    let trace = JaxprTrace::new(None, NameStack::new(), TraceTag::new());
+    let provider = TestValueProvider;
+    let runtime = TestRuntime::new(true);
+
+    let x = JaxprTracer::new_unknown(
+        trace.clone(),
+        ScalarAval::new("f32[]"),
+        Some(JaxprTracerRecipe::LambdaBinding),
+    );
+    let shared_const: CoreIrValue = Arc::new(HostScalar {
+        value: 9,
+        literalable: false,
+    });
+    let c1 = JaxprTracer::new_unknown(
+        trace.clone(),
+        ScalarAval::new("i64[]"),
+        Some(JaxprTracerRecipe::ConstVar(
+            jax::_src::interpreters::partial_eval::ConstVar {
+                val: Arc::clone(&shared_const),
+            },
+        )),
+    );
+    let c2 = JaxprTracer::new_unknown(
+        trace.clone(),
+        ScalarAval::new("i64[]"),
+        Some(JaxprTracerRecipe::ConstVar(
+            jax::_src::interpreters::partial_eval::ConstVar {
+                val: Arc::clone(&shared_const),
+            },
+        )),
+    );
+    let outer = JaxprTracer::new_unknown(
+        JaxprTrace::new(None, NameStack::new(), TraceTag::new()),
+        ScalarAval::new("f32[]"),
+        Some(JaxprTracerRecipe::LambdaBinding),
+    );
+    let fv = JaxprTracer::new_unknown(
+        trace.clone(),
+        ScalarAval::new("f32[]"),
+        Some(JaxprTracerRecipe::FreeVar(
+            jax::_src::interpreters::partial_eval::FreeVar { val: outer.clone() },
+        )),
+    );
+
+    // Multi-output equation where first output is dropped (weak ref expires).
+    let live_out = JaxprTracer::new_unknown(trace.clone(), ScalarAval::new("f32[]"), None);
+    let dead_out = JaxprTracer::new_unknown(trace.clone(), ScalarAval::new("f32[]"), None);
+    let high_prim = primitive("high_pair");
+    let recipe = new_eqn_recipe(
+        &trace,
+        vec![x.clone(), c1.clone(), c2.clone(), fv.clone()],
+        &[dead_out.clone(), live_out.clone()],
+        primitive_ref(&high_prim),
+        empty_params(),
+        Effects::new(),
+        runtime.current_source_info(),
+        None,
+        &runtime,
+    )
+    .unwrap();
+    live_out.set_recipe(Some(JaxprTracerRecipe::JaxprEqnRecipe(Arc::clone(&recipe))));
+    drop(dead_out);
+
+    let (jaxpr, const_vals, env_vals) = tracers_to_jaxpr(
+        std::slice::from_ref(&x),
+        &[live_out],
+        &[],
+        test_debug_info(None, ResultPaths::Unknown),
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(runtime.check_calls.load(Ordering::SeqCst), 1);
+    // Deduped consts: 1 constvar, 1 envvar + 1 input = 2 invars.
+    assert_eq!(const_vals.len(), 1);
+    assert!(Arc::ptr_eq(&const_vals[0], &shared_const));
+    assert_eq!(env_vals.len(), 1);
+    assert!(env_vals[0].same_identity(&outer));
+    assert_eq!(jaxpr.constvars().read().unwrap().len(), 0);
+    assert_eq!(jaxpr.all_invars().read().unwrap().len(), 3);
+    assert_eq!(jaxpr.invars().read().unwrap().len(), 3);
+    let eqns = jaxpr.eqns();
+    let eqns_guard = eqns.read().unwrap();
+    assert_eq!(eqns_guard.len(), 1);
+    let eqn_outvars = eqns_guard[0].outvars();
+    let eqn_outvars_guard = eqn_outvars.read().unwrap();
+    assert!(eqn_outvars_guard[0].is_drop_var());
+    assert!(!eqn_outvars_guard[1].is_drop_var());
+
+    // Escaped LambdaBinding raises UnexpectedTracerError.
+    let escaped = JaxprTracer::new_unknown(
+        trace.clone(),
+        ScalarAval::new("f32[]"),
+        Some(JaxprTracerRecipe::LambdaBinding),
+    );
+    let err = tracers_to_jaxpr(
+        &[],
+        &[escaped],
+        &[],
+        test_debug_info(None, ResultPaths::Unknown),
+        &runtime,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.source_class(),
+        Some(SourceErrorClass::UnexpectedTracerError)
+    );
+
+    // is_high propagation from aval.
+    let high_in = JaxprTracer::new_unknown(
+        trace,
+        ScalarAval::high("hi[]"),
+        Some(JaxprTracerRecipe::LambdaBinding),
+    );
+    let (hi_jaxpr, _, _) = tracers_to_jaxpr(
+        std::slice::from_ref(&high_in),
+        std::slice::from_ref(&high_in),
+        &[],
+        test_debug_info(None, ResultPaths::Unknown),
+        &runtime,
+    )
+    .unwrap();
+    assert!(hi_jaxpr.is_high());
+
+    // make_jaxpr_effects suppresses ref_allocating local mutable arrays and errors on unbound input effects.
+    let alloc_prim = primitive("new_ref");
+    alloc_prim.set_ref_allocating(true);
+    let ref_var = Var::new(ScalarAval::new("Ref{f32[]}"));
+    let ctx = runtime.current_jaxpr_eqn_context().unwrap();
+    let mut alloc_effs = Effects::new();
+    alloc_effs.insert(TestVarInputEffect {
+        var: ref_var.clone(),
+    });
+    let alloc_eqn = new_jaxpr_eqn(
+        vec![],
+        vec![ref_var.clone()],
+        primitive_ref(&alloc_prim),
+        empty_params(),
+        Effects::new(),
+        None,
+        ctx.clone(),
+    );
+    let read_eqn = new_jaxpr_eqn(
+        vec![Atom::Var(ref_var.clone())],
+        vec![],
+        primitive_ref(&primitive("read_ref")),
+        empty_params(),
+        alloc_effs.clone(),
+        None,
+        ctx.clone(),
+    );
+    let effs = make_jaxpr_effects(&[], &[], &[], &[alloc_eqn, read_eqn.clone()]).unwrap();
+    assert!(effs.is_empty());
+
+    let err = make_jaxpr_effects(&[], &[], &[], &[read_eqn]).unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+    assert!(err.to_string().contains("`JaxprInputEffect`"));
+    assert!(
+        err.to_string()
+            .contains("does not have a corresponding jaxpr input.")
+    );
+    let _ = provider;
+}
+
+#[test]
+fn envvar_const_transforms_and_nounits_tracing_work() {
+    let runtime = TestRuntime::new(false);
+    let provider = TestValueProvider;
+
+    let const_val: CoreIrValue = Arc::new(HostScalar {
+        value: 11,
+        literalable: false,
+    });
+    let const_in: CoreIrValue = Arc::new(HostScalar {
+        value: 22,
+        literalable: false,
+    });
+    let unknown_aval = AbstractValueRef::new(ScalarAval::new("f32[]"));
+
+    let (jaxpr, out_pvals, consts) = trace_to_jaxpr_nounits(
+        |trace, args| {
+            assert_eq!(args.len(), 2);
+            let out_tracer =
+                to_jaxpr_tracer(trace, JaxprValue::Known(Arc::clone(&const_val)), &provider)
+                    .map_err(JaxprError::Core)?;
+            Ok(vec![args[0].clone(), JaxprValue::Tracer(out_tracer)])
+        },
+        &[
+            PartialVal::unknown(unknown_aval.clone()),
+            PartialVal::known(Arc::clone(&const_in)),
+        ],
+        Instantiate::PerOutput(vec![false, true]),
+        test_debug_info(None, ResultPaths::Unknown),
+        &provider,
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(out_pvals.len(), 2);
+    assert!(!out_pvals[0].is_known());
+    assert!(!out_pvals[1].is_known());
+    assert_eq!(consts.len(), 1);
+    assert!(Arc::ptr_eq(&consts[0], &const_val));
+
+    // Attach constants, test separate_consts and convert_constvars_jaxpr.
+    assert!(convert_constvars_jaxpr(&jaxpr).unwrap() == jaxpr);
+    let attached = jaxpr.with_consts(consts.clone()).unwrap();
+    let (detached, sep_consts) = separate_consts(&attached).unwrap();
+    assert_eq!(detached.num_consts(), 0);
+    assert_eq!(sep_consts.len(), 1);
+    assert!(Arc::ptr_eq(&sep_consts[0], &const_val));
+
+    // move_envvars moves leading selected invars after unselected ones.
+    let v0 = Var::new(ScalarAval::new("v0"));
+    let v1 = Var::new(ScalarAval::new("v1"));
+    let v2 = Var::new(ScalarAval::new("v2"));
+    let base_jaxpr = jax::_src::core::Jaxpr::new_normal(
+        &runtime,
+        vec![],
+        vec![v0.clone(), v1.clone(), v2.clone()],
+        vec![Atom::Var(v0.clone())],
+        vec![],
+        Effects::new(),
+        Some(test_debug_info(None, ResultPaths::Unknown)),
+        false,
+        None,
+    )
+    .unwrap();
+    let moved = move_envvars(&runtime, &base_jaxpr, &[true, false]).unwrap();
+    let moved_invars = moved.invars().read().unwrap().clone();
+    assert_eq!(moved_invars, vec![v1, v0, v2]);
+
+    // trace_to_subjaxpr_nounits_fwd identifies forwarded input constants by object identity.
+    let fwd_res = trace_to_subjaxpr_nounits_fwd(
+        |_trace, args| {
+            Ok(vec![
+                args[0].clone(),
+                JaxprValue::Known(Arc::clone(&const_val)),
+            ])
+        },
+        TraceTag::new(),
+        test_debug_info(None, ResultPaths::Unknown),
+        Instantiate::All(true),
+        &[PartialVal::known(Arc::clone(&const_in))],
+        &provider,
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(fwd_res.fwds, vec![Some(0), None]);
+    assert_eq!(fwd_res.pruned_consts.len(), 1);
+    assert!(Arc::ptr_eq(&fwd_res.pruned_consts[0], &const_val));
+
+    // Verify remaining Slice D macro forwards share the same core behavior.
+    let (m_detached, m_sep_consts) =
+        jax::macros::_src::interpreters::partial_eval::separate_consts!(&attached).unwrap();
+    assert_eq!(m_detached.num_consts(), 0);
+    assert_eq!(m_sep_consts.len(), 1);
+    assert!(
+        jax::macros::_src::interpreters::partial_eval::convert_constvars_jaxpr!(&jaxpr).unwrap()
+            == jaxpr
+    );
+    let m_moved = jax::macros::_src::interpreters::partial_eval::move_envvars!(
+        &runtime,
+        &base_jaxpr,
+        &[true, false]
+    )
+    .unwrap();
+    assert_eq!(
+        m_moved.invars().read().unwrap().len(),
+        base_jaxpr.invars().read().unwrap().len()
+    );
+    let m_effs =
+        jax::macros::_src::interpreters::partial_eval::make_jaxpr_effects!(&[], &[], &[], &[])
+            .unwrap();
+    assert!(m_effs.is_empty());
+
+    let m_trace = JaxprTrace::new(None, NameStack::new(), TraceTag::new());
+    let m_in = JaxprTracer::new_unknown(
+        m_trace.clone(),
+        ScalarAval::new("f32[]"),
+        Some(JaxprTracerRecipe::LambdaBinding),
+    );
+    let m_out = JaxprTracer::new_unknown(m_trace.clone(), ScalarAval::new("f32[]"), None);
+    let m_recipe = jax::macros::_src::interpreters::partial_eval::new_eqn_recipe!(
+        &m_trace,
+        vec![m_in.clone()],
+        std::slice::from_ref(&m_out),
+        primitive_ref(&primitive("id")),
+        empty_params(),
+        Effects::new(),
+        runtime.current_source_info(),
+        None,
+        &runtime,
+    )
+    .unwrap();
+    m_out.set_recipe(Some(JaxprTracerRecipe::JaxprEqnRecipe(m_recipe)));
+    let (m_jaxpr, _, _) = jax::macros::_src::interpreters::partial_eval::tracers_to_jaxpr!(
+        &[m_in],
+        &[m_out],
+        &[],
+        test_debug_info(None, ResultPaths::Unknown),
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(m_jaxpr.eqns().read().unwrap().len(), 1);
+
+    let (mn_jaxpr, mn_pvals, mn_consts) =
+        jax::macros::_src::interpreters::partial_eval::trace_to_jaxpr_nounits!(
+            |_trace, args| Ok(args),
+            &[PartialVal::unknown(unknown_aval)],
+            Instantiate::All(false),
+            test_debug_info(None, ResultPaths::Unknown),
+            &provider,
+            &runtime,
+        )
+        .unwrap();
+    assert!(mn_jaxpr.eqns().read().unwrap().is_empty());
+    assert_eq!(mn_pvals.len(), 1);
+    assert!(mn_consts.is_empty());
+}
