@@ -8263,3 +8263,181 @@ fn check_jaxpr_inner(
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Token and future avals
+// ---------------------------------------------------------------------------
+
+/// Source `AbstractToken`.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct AbstractToken;
+
+impl AbstractValue for AbstractToken {
+    fn concrete_type_id(&self) -> Option<TypeId> {
+        Some(TypeId::of::<AbstractToken>())
+    }
+
+    fn str_short(
+        &self,
+        _short_dtypes: bool,
+        _mesh_axis_types: bool,
+    ) -> Result<String, SourceError> {
+        Ok("Tok".to_owned())
+    }
+
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok("Tok".to_owned())
+    }
+
+    fn to_tangent_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(self.token_ref())
+    }
+
+    fn to_ct_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(self.token_ref())
+    }
+}
+
+impl AbstractToken {
+    /// The shared `abstract_token` handle for this aval.
+    pub fn token_ref(&self) -> AbstractValueRef {
+        abstract_token()
+    }
+}
+
+static ABSTRACT_TOKEN: OnceLock<AbstractValueRef> = OnceLock::new();
+
+/// Source `abstract_token`: one process-wide `AbstractToken` instance.
+pub fn abstract_token() -> AbstractValueRef {
+    ABSTRACT_TOKEN
+        .get_or_init(|| AbstractValueRef::new(AbstractToken))
+        .clone()
+}
+
+/// Source `get_token_aval`: the singleton shaped aval used when a token needs a
+/// concrete shape/dtype.
+pub fn get_token_aval() -> ShapedArray {
+    ShapedArray::new(vec![BigInt::from(0)], DType::Bool, false)
+}
+
+/// Callback bound by `AbstractFuture.done`.
+pub type FutureDoneFn = Arc<dyn Fn(&CoreIrValue) -> Result<CoreIrValue, SourceError> + Send + Sync>;
+
+/// Source `AbstractFuture`.
+#[derive(Clone)]
+pub struct AbstractFuture {
+    inner_aval: AbstractValueRef,
+    done_fun: FutureDoneFn,
+}
+
+impl AbstractFuture {
+    pub fn new(inner_aval: AbstractValueRef, done_fun: FutureDoneFn) -> Self {
+        Self {
+            inner_aval,
+            done_fun,
+        }
+    }
+
+    pub fn inner_aval(&self) -> &AbstractValueRef {
+        &self.inner_aval
+    }
+
+    pub fn done_fun(&self) -> &FutureDoneFn {
+        &self.done_fun
+    }
+
+    /// Source `update`: unspecified components keep their current value.
+    pub fn update(
+        &self,
+        inner_aval: Option<AbstractValueRef>,
+        done_fun: Option<FutureDoneFn>,
+    ) -> Self {
+        Self {
+            inner_aval: inner_aval.unwrap_or_else(|| self.inner_aval.clone()),
+            done_fun: done_fun.unwrap_or_else(|| Arc::clone(&self.done_fun)),
+        }
+    }
+
+    /// Source `done(tracer)`: invoke the stored callback.
+    pub fn done(&self, tracer: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+        (self.done_fun)(tracer)
+    }
+
+    fn inner_str(&self) -> Result<String, SourceError> {
+        self.inner_aval.str_short(true, false)
+    }
+}
+
+impl fmt::Debug for AbstractFuture {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AbstractFuture")
+            .field("inner_aval", &self.inner_str())
+            .finish()
+    }
+}
+
+impl PartialEq for AbstractFuture {
+    /// Source `__eq__`: compare the inner avals (textual structural form here).
+    fn eq(&self, other: &Self) -> bool {
+        self.inner_aval.ptr_eq(&other.inner_aval)
+            || matches!(
+                (self.inner_str(), other.inner_str()),
+                (Ok(left), Ok(right)) if left == right
+            )
+    }
+}
+
+impl Eq for AbstractFuture {}
+
+impl Hash for AbstractFuture {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.inner_str() {
+            Ok(text) => text.hash(state),
+            Err(_) => (self.inner_aval.allocation_id()).hash(state),
+        }
+    }
+}
+
+impl AbstractValue for AbstractFuture {
+    fn concrete_type_id(&self) -> Option<TypeId> {
+        Some(TypeId::of::<AbstractFuture>())
+    }
+
+    fn str_short(
+        &self,
+        _short_dtypes: bool,
+        _mesh_axis_types: bool,
+    ) -> Result<String, SourceError> {
+        Ok(format!("AbstractFuture{{{}}}", self.inner_str()?))
+    }
+
+    fn source_repr(&self) -> Result<String, SourceError> {
+        self.str_short(true, false)
+    }
+
+    fn update(&self, kwargs: &[(String, CoreIrValue)]) -> Result<AbstractValueRef, CoreIrError> {
+        let mut inner = None;
+        let mut done = None;
+        for (key, value) in kwargs {
+            match key.as_str() {
+                "inner_aval" => {
+                    inner = (&**value as &dyn Any)
+                        .downcast_ref::<AbstractValueRef>()
+                        .cloned();
+                }
+                "done_fun" => {
+                    done = (&**value as &dyn Any)
+                        .downcast_ref::<FutureDoneFn>()
+                        .cloned();
+                }
+                other => {
+                    return Err(CoreIrError::ValueError {
+                        message: format!("unexpected AbstractFuture update keyword {other}"),
+                    });
+                }
+            }
+        }
+        Ok(AbstractValueRef::new(self.update(inner, done)))
+    }
+}
