@@ -19,5 +19,6 @@ pub mod monitoring;
 pub mod path;
 pub mod source_info_util;
 pub mod sourcemap;
+pub mod traceback_util;
 pub mod typing;
 pub mod util;
