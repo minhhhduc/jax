@@ -1,0 +1,1048 @@
+use std::any::{Any, TypeId};
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, RwLock};
+
+use indexmap::IndexMap;
+use jax::_src::ad_util::{self, SymbolicZero, Zero};
+use jax::_src::core::{
+    AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, EvalOutput, Jaxpr,
+    JaxprConstructionRuntime, JaxprEqn, JaxprEqnContext, JaxprEqnContextProvider,
+    JaxprEvalProvider, JaxprParams, JaxprTuple, Primitive, PrimitiveCallback, PrimitiveRef,
+    SourceError, SourceErrorClass, TraceTag, Var, eval_jaxpr, new_jaxpr_eqn,
+};
+use jax::_src::effects::Effects;
+use jax::_src::interpreters::batching::{
+    AxisData, BatchDim, BatchProvider, OutAxisDest, SpecMatchError, batch_jaxpr2,
+    batch_process_primitive, batch_subtrace, bdim_at_front, bind_batch_primitive_with_parent,
+    defbroadcasting, defreducer, defvectorized, from_elt, is_vmappable, matchaxis,
+    matchaxis_symzeros, merge_bdims, register_vmappable, to_elt,
+};
+use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
+use jax::_src::source_info_util::{NameStack, SourceInfo, new_source_info};
+use jax::_src::tree_util::{PyTreeDict, PyTreeTuple, tree_flatten};
+
+#[derive(Clone, Debug, PartialEq)]
+struct TensorAval {
+    shape: Vec<usize>,
+}
+
+impl AbstractValue for TensorAval {
+    fn concrete_type_id(&self) -> Option<TypeId> {
+        Some(TypeId::of::<TensorAval>())
+    }
+
+    fn source_repr(&self) -> Result<String, SourceError> {
+        let dims: Vec<String> = self.shape.iter().map(ToString::to_string).collect();
+        Ok(format!("f64[{}]", dims.join(",")))
+    }
+}
+
+fn aval_shape(aval: &AbstractValueRef) -> Vec<usize> {
+    let repr = aval.str_short(false, false).unwrap();
+    let inner = repr
+        .strip_prefix("f64[")
+        .and_then(|s| s.strip_suffix(']'))
+        .expect("TensorAval repr");
+    if inner.is_empty() {
+        Vec::new()
+    } else {
+        inner.split(',').map(|s| s.parse().unwrap()).collect()
+    }
+}
+
+#[derive(Clone, Debug, PartialEq)]
+struct TensorVal {
+    shape: Vec<usize>,
+    data: Vec<f64>,
+}
+
+impl TensorVal {
+    fn new(shape: Vec<usize>, data: Vec<f64>) -> Self {
+        let prod: usize = shape.iter().product::<usize>().max(1);
+        assert_eq!(data.len(), prod);
+        Self { shape, data }
+    }
+
+    fn arc(shape: Vec<usize>, data: Vec<f64>) -> CoreIrValue {
+        Arc::new(Self::new(shape, data))
+    }
+}
+
+fn tensor_ref(v: &CoreIrValue) -> &TensorVal {
+    (&**v as &dyn Any)
+        .downcast_ref::<TensorVal>()
+        .expect("expected TensorVal")
+}
+
+fn strides(shape: &[usize]) -> Vec<usize> {
+    let mut s = vec![1; shape.len()];
+    for i in (0..shape.len().saturating_sub(1)).rev() {
+        s[i] = s[i + 1] * shape[i + 1];
+    }
+    s
+}
+
+fn broadcast_shape(a: &[usize], b: &[usize]) -> Vec<usize> {
+    let nd = a.len().max(b.len());
+    let mut out = Vec::with_capacity(nd);
+    for k in 0..nd {
+        let da = if k + a.len() >= nd {
+            a[k + a.len() - nd]
+        } else {
+            1
+        };
+        let db = if k + b.len() >= nd {
+            b[k + b.len() - nd]
+        } else {
+            1
+        };
+        assert!(
+            da == db || da == 1 || db == 1,
+            "incompatible shapes {a:?} vs {b:?}"
+        );
+        out.push(da.max(db));
+    }
+    out
+}
+
+fn binop_broadcast(a: &TensorVal, b: &TensorVal, f: fn(f64, f64) -> f64) -> TensorVal {
+    let out_shape = broadcast_shape(&a.shape, &b.shape);
+    let out_len: usize = out_shape.iter().product::<usize>().max(1);
+    let nd = out_shape.len();
+    let sa = strides(&a.shape);
+    let sb = strides(&b.shape);
+    let so = strides(&out_shape);
+    let mut out = Vec::with_capacity(out_len);
+    for flat in 0..out_len {
+        let mut ia = 0;
+        let mut ib = 0;
+        let mut rem = flat;
+        for (d, &stride_d) in so.iter().enumerate().take(nd) {
+            let coord = rem.checked_div(stride_d).unwrap_or(0);
+            rem = rem.checked_rem(stride_d).unwrap_or(0);
+            if d + a.shape.len() >= nd {
+                let ad = d + a.shape.len() - nd;
+                let ca = if a.shape[ad] == 1 { 0 } else { coord };
+                ia += ca * sa[ad];
+            }
+            if d + b.shape.len() >= nd {
+                let bd = d + b.shape.len() - nd;
+                let cb = if b.shape[bd] == 1 { 0 } else { coord };
+                ib += cb * sb[bd];
+            }
+        }
+        out.push(f(a.data[ia], b.data[ib]));
+    }
+    TensorVal::new(out_shape, out)
+}
+
+fn moveaxis_tensor(t: &TensorVal, src: usize, dst: usize) -> TensorVal {
+    let nd = t.shape.len();
+    let mut order: Vec<usize> = (0..nd).filter(|&a| a != src).collect();
+    order.insert(dst, src);
+    let new_shape: Vec<usize> = order.iter().map(|&i| t.shape[i]).collect();
+    let so = strides(&t.shape);
+    let sn = strides(&new_shape);
+    let total = t.data.len();
+    let mut out = vec![0.0; total];
+    for (new_flat, slot) in out.iter_mut().enumerate() {
+        let mut rem = new_flat;
+        let mut old_flat = 0;
+        for (new_ax, &old_ax) in order.iter().enumerate() {
+            let c = rem / sn[new_ax];
+            rem %= sn[new_ax];
+            old_flat += c * so[old_ax];
+        }
+        *slot = t.data[old_flat];
+    }
+    TensorVal::new(new_shape, out)
+}
+
+fn broadcast_tensor(t: &TensorVal, size: usize, axis: usize) -> TensorVal {
+    let mut new_shape = t.shape.clone();
+    new_shape.insert(axis, size);
+    let out_len: usize = new_shape.iter().product::<usize>().max(1);
+    let si = strides(&t.shape);
+    let so = strides(&new_shape);
+    let mut out = Vec::with_capacity(out_len);
+    for flat in 0..out_len {
+        let mut rem = flat;
+        let mut in_flat = 0;
+        let mut in_ax = 0;
+        for (out_ax, &stride_o) in so.iter().enumerate() {
+            let c = rem.checked_div(stride_o).unwrap_or(0);
+            rem = rem.checked_rem(stride_o).unwrap_or(0);
+            if out_ax != axis {
+                in_flat += c * si[in_ax];
+                in_ax += 1;
+            }
+        }
+        out.push(t.data[in_flat]);
+    }
+    TensorVal::new(new_shape, out)
+}
+
+fn sum_axis_tensor(t: &TensorVal, axis: usize) -> TensorVal {
+    let mut new_shape = t.shape.clone();
+    let reduced_len = new_shape.remove(axis);
+    let so = strides(&t.shape);
+    let out_len: usize = new_shape.iter().product::<usize>().max(1);
+    let sn = strides(&new_shape);
+    let mut out = vec![0.0; out_len];
+    for (flat_out, slot) in out.iter_mut().enumerate() {
+        let mut rem = flat_out;
+        let mut base = 0;
+        let mut out_ax = 0;
+        for (in_ax, &stride_in) in so.iter().enumerate() {
+            if in_ax == axis {
+                continue;
+            }
+            let c = rem / sn[out_ax];
+            rem %= sn[out_ax];
+            base += c * stride_in;
+            out_ax += 1;
+        }
+        let mut acc = 0.0;
+        for k in 0..reduced_len {
+            acc += t.data[base + k * so[axis]];
+        }
+        *slot = acc;
+    }
+    TensorVal::new(new_shape, out)
+}
+
+fn expand_dims_tensor(t: &TensorVal, dims: &[usize]) -> TensorVal {
+    let new_ndim = t.shape.len() + dims.len();
+    let mut new_shape = Vec::with_capacity(new_ndim);
+    let mut src_i = 0;
+    for d in 0..new_ndim {
+        if dims.contains(&d) {
+            new_shape.push(1);
+        } else {
+            new_shape.push(t.shape[src_i]);
+            src_i += 1;
+        }
+    }
+    TensorVal::new(new_shape, t.data.clone())
+}
+
+fn param_usize(params: &JaxprParams, key: &str) -> usize {
+    let guard = params.read().expect("params lock poisoned");
+    *guard
+        .get(key)
+        .and_then(|v| (&**v as &dyn Any).downcast_ref::<usize>())
+        .unwrap_or_else(|| panic!("missing usize param {key}"))
+}
+
+fn param_dims(params: &JaxprParams, key: &str) -> Vec<usize> {
+    let guard = params.read().expect("params lock poisoned");
+    guard
+        .get(key)
+        .and_then(|v| (&**v as &dyn Any).downcast_ref::<Vec<usize>>())
+        .cloned()
+        .unwrap_or_else(|| panic!("missing Vec<usize> param {key}"))
+}
+
+fn aval_arg(args: &[CoreIrValue], idx: usize) -> AbstractValueRef {
+    args[idx]
+        .downcast_ref::<AbstractValueRef>()
+        .unwrap()
+        .clone()
+}
+
+// Host-array seaming primitives used by `TestBatchProvider` when a parent trace is
+// supplied: the real provider binds lax-style primitives into that trace.
+static TRACE_BROADCAST_P: LazyLock<Primitive> = LazyLock::new(|| {
+    let prim = Primitive::new("t_broadcast");
+    prim.def_impl(Arc::new(|args, params| {
+        Ok(Arc::new(broadcast_tensor(
+            tensor_ref(&args[0]),
+            param_usize(params, "size"),
+            param_usize(params, "axis"),
+        )) as CoreIrValue)
+    }));
+    prim.def_abstract_eval(Arc::new(|args, params| {
+        let mut shape = aval_shape(&aval_arg(args, 0));
+        shape.insert(param_usize(params, "axis"), param_usize(params, "size"));
+        Ok(Arc::new(AbstractValueRef::new(TensorAval { shape })) as CoreIrValue)
+    }));
+    defvectorized(&prim);
+    prim
+});
+
+static TRACE_MOVEAXIS_P: LazyLock<Primitive> = LazyLock::new(|| {
+    let prim = Primitive::new("t_moveaxis");
+    prim.def_impl(Arc::new(|args, params| {
+        Ok(Arc::new(moveaxis_tensor(
+            tensor_ref(&args[0]),
+            param_usize(params, "src"),
+            param_usize(params, "dst"),
+        )) as CoreIrValue)
+    }));
+    prim.def_abstract_eval(Arc::new(|args, params| {
+        let shape = aval_shape(&aval_arg(args, 0));
+        let src = param_usize(params, "src");
+        let dst = param_usize(params, "dst");
+        let mut order: Vec<usize> = (0..shape.len()).filter(|&a| a != src).collect();
+        order.insert(dst, src);
+        let moved: Vec<usize> = order.iter().map(|&i| shape[i]).collect();
+        Ok(Arc::new(AbstractValueRef::new(TensorAval { shape: moved })) as CoreIrValue)
+    }));
+    defvectorized(&prim);
+    prim
+});
+
+static TRACE_SUM_AXIS_P: LazyLock<Primitive> = LazyLock::new(|| {
+    let prim = Primitive::new("t_sum_axis");
+    prim.def_impl(Arc::new(|args, params| {
+        Ok(Arc::new(sum_axis_tensor(
+            tensor_ref(&args[0]),
+            param_usize(params, "axis"),
+        )) as CoreIrValue)
+    }));
+    prim.def_abstract_eval(Arc::new(|args, params| {
+        let mut shape = aval_shape(&aval_arg(args, 0));
+        shape.remove(param_usize(params, "axis"));
+        Ok(Arc::new(AbstractValueRef::new(TensorAval { shape })) as CoreIrValue)
+    }));
+    defvectorized(&prim);
+    prim
+});
+
+static TRACE_EXPAND_DIMS_P: LazyLock<Primitive> = LazyLock::new(|| {
+    let prim = Primitive::new("t_expand_dims");
+    prim.def_impl(Arc::new(|args, params| {
+        Ok(Arc::new(expand_dims_tensor(
+            tensor_ref(&args[0]),
+            &param_dims(params, "dims"),
+        )) as CoreIrValue)
+    }));
+    prim.def_abstract_eval(Arc::new(|args, params| {
+        let shape = aval_shape(&aval_arg(args, 0));
+        let dims = param_dims(params, "dims");
+        let new_ndim = shape.len() + dims.len();
+        let mut out = Vec::with_capacity(new_ndim);
+        let mut src_i = 0;
+        for d in 0..new_ndim {
+            if dims.contains(&d) {
+                out.push(1);
+            } else {
+                out.push(shape[src_i]);
+                src_i += 1;
+            }
+        }
+        Ok(Arc::new(AbstractValueRef::new(TensorAval { shape: out })) as CoreIrValue)
+    }));
+    defvectorized(&prim);
+    prim
+});
+
+struct EmptyCtxProvider;
+
+impl JaxprEqnContextProvider for EmptyCtxProvider {
+    fn current_xla_metadata(&self) -> Result<Option<Vec<(String, CoreIrValue)>>, SourceError> {
+        Ok(None)
+    }
+
+    fn jaxpr_eqn_ctx_values(&self) -> Result<Vec<CoreIrValue>, SourceError> {
+        Ok(Vec::new())
+    }
+}
+
+struct TestBatchProvider {
+    prims: HashMap<usize, Primitive>,
+}
+
+impl TestBatchProvider {
+    fn bind_traced(
+        &self,
+        parent: Option<&CoreIrValue>,
+        prim: &Primitive,
+        args: &[CoreIrValue],
+        params: IndexMap<String, CoreIrValue>,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        bind_batch_primitive_with_parent(
+            parent,
+            &PrimitiveRef::from(prim),
+            args,
+            &Arc::new(RwLock::new(params)),
+            self,
+        )
+    }
+
+    fn new(prims: Vec<Primitive>) -> Self {
+        let mut map = HashMap::new();
+        for p in prims {
+            map.insert(p.allocation_id(), p);
+        }
+        Self { prims: map }
+    }
+}
+
+impl BatchProvider for TestBatchProvider {
+    fn typeof_val(&self, val: &CoreIrValue) -> Result<AbstractValueRef, CoreIrError> {
+        let t = (&**val as &dyn Any)
+            .downcast_ref::<TensorVal>()
+            .ok_or_else(|| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "expected TensorVal in TestBatchProvider",
+                ))
+            })?;
+        Ok(AbstractValueRef::new(TensorAval {
+            shape: t.shape.clone(),
+        }))
+    }
+
+    fn aval_shape(&self, aval: &AbstractValueRef) -> Result<Vec<usize>, CoreIrError> {
+        Ok(aval_shape(aval))
+    }
+
+    fn valid_jaxtype(&self, val: &CoreIrValue) -> bool {
+        (&**val as &dyn Any).downcast_ref::<TensorVal>().is_some()
+    }
+
+    fn is_literalable(&self, _val: &CoreIrValue) -> bool {
+        false
+    }
+
+    fn mapped_aval(
+        &self,
+        size: usize,
+        bdim: usize,
+        aval: &AbstractValueRef,
+    ) -> Result<AbstractValueRef, CoreIrError> {
+        let mut sh = aval_shape(aval);
+        assert_eq!(sh[bdim], size);
+        sh.remove(bdim);
+        Ok(AbstractValueRef::new(TensorAval { shape: sh }))
+    }
+
+    fn unmapped_aval(
+        &self,
+        size: usize,
+        bdim: usize,
+        aval: &AbstractValueRef,
+        _explicit_mesh_axis: Option<&[String]>,
+    ) -> Result<AbstractValueRef, CoreIrError> {
+        let mut sh = aval_shape(aval);
+        sh.insert(bdim, size);
+        Ok(AbstractValueRef::new(TensorAval { shape: sh }))
+    }
+
+    fn moveaxis(
+        &self,
+        parent: Option<&CoreIrValue>,
+        x: CoreIrValue,
+        src: usize,
+        dst: usize,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        if src == dst {
+            return Ok(x);
+        }
+        if parent.is_some() {
+            let mut params = IndexMap::new();
+            params.insert("src".to_owned(), Arc::new(src) as CoreIrValue);
+            params.insert("dst".to_owned(), Arc::new(dst) as CoreIrValue);
+            return self.bind_traced(parent, &TRACE_MOVEAXIS_P, &[x], params);
+        }
+        Ok(Arc::new(moveaxis_tensor(tensor_ref(&x), src, dst)) as CoreIrValue)
+    }
+
+    fn broadcast(
+        &self,
+        parent: Option<&CoreIrValue>,
+        x: CoreIrValue,
+        size: usize,
+        axis: usize,
+        _mesh_axis: Option<&[String]>,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        if parent.is_some() {
+            let mut params = IndexMap::new();
+            params.insert("size".to_owned(), Arc::new(size) as CoreIrValue);
+            params.insert("axis".to_owned(), Arc::new(axis) as CoreIrValue);
+            return self.bind_traced(parent, &TRACE_BROADCAST_P, &[x], params);
+        }
+        Ok(Arc::new(broadcast_tensor(tensor_ref(&x), size, axis)) as CoreIrValue)
+    }
+
+    fn sum_axis(
+        &self,
+        parent: Option<&CoreIrValue>,
+        x: CoreIrValue,
+        axis: usize,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        if parent.is_some() {
+            let mut params = IndexMap::new();
+            params.insert("axis".to_owned(), Arc::new(axis) as CoreIrValue);
+            return self.bind_traced(parent, &TRACE_SUM_AXIS_P, &[x], params);
+        }
+        Ok(Arc::new(sum_axis_tensor(tensor_ref(&x), axis)) as CoreIrValue)
+    }
+
+    fn expand_dims(
+        &self,
+        parent: Option<&CoreIrValue>,
+        x: CoreIrValue,
+        dims: &[usize],
+    ) -> Result<CoreIrValue, CoreIrError> {
+        if parent.is_some() {
+            let mut params = IndexMap::new();
+            params.insert("dims".to_owned(), Arc::new(dims.to_vec()) as CoreIrValue);
+            return self.bind_traced(parent, &TRACE_EXPAND_DIMS_P, &[x], params);
+        }
+        Ok(Arc::new(expand_dims_tensor(tensor_ref(&x), dims)) as CoreIrValue)
+    }
+
+    fn eval_primitive(
+        &self,
+        prim: &PrimitiveRef,
+        args: &[CoreIrValue],
+        params: &JaxprParams,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        if let Some(p) = prim.as_primitive() {
+            return p.call_impl(args, params);
+        }
+        if let Some(p) = self.prims.get(&prim.allocation_id()) {
+            return p.call_impl(args, params);
+        }
+        Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "unknown primitive in TestBatchProvider",
+        )))
+    }
+
+    fn add_jaxvals(
+        &self,
+        parent: Option<&CoreIrValue>,
+        x: CoreIrValue,
+        y: CoreIrValue,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        if parent.is_some() {
+            return bind_batch_primitive_with_parent(
+                parent,
+                &PrimitiveRef::from(ad_util::add_jaxvals_p()),
+                &[x, y],
+                &JaxprParams::default(),
+                self,
+            );
+        }
+        let a = tensor_ref(&x);
+        let b = tensor_ref(&y);
+        assert_eq!(a.shape, b.shape);
+        let data: Vec<f64> = a.data.iter().zip(&b.data).map(|(u, v)| u + v).collect();
+        Ok(TensorVal::arc(a.shape.clone(), data))
+    }
+
+    fn current_jaxpr_eqn_context(&self) -> Result<JaxprEqnContext, SourceError> {
+        JaxprEqnContext::new(&EmptyCtxProvider)
+    }
+
+    fn current_source_info(&self) -> SourceInfo {
+        new_source_info()
+    }
+
+    fn current_name_stack(&self) -> NameStack {
+        NameStack::new()
+    }
+}
+
+impl JaxprConstructionRuntime for EmptyCtxProvider {
+    fn enable_checks(&self) -> bool {
+        true
+    }
+}
+
+struct EvalBridge<'a>(&'a TestBatchProvider);
+
+impl JaxprEvalProvider for EvalBridge<'_> {
+    fn bind_primitive(
+        &mut self,
+        eqn: &JaxprEqn,
+        args: &[CoreIrValue],
+        bind_params: JaxprParams,
+        _source_info: &SourceInfo,
+    ) -> Result<EvalOutput, CoreIrError> {
+        let out = self
+            .0
+            .eval_primitive(&eqn.primitive(), args, &bind_params)?;
+        Ok(EvalOutput::Single(out))
+    }
+}
+
+fn setup_batch_prims() -> (
+    Primitive,
+    Primitive,
+    Primitive,
+    Primitive,
+    TestBatchProvider,
+) {
+    let neg_p = Primitive::new("batch_neg");
+    let neg_impl: PrimitiveCallback = Arc::new(|args, _| {
+        let t = tensor_ref(&args[0]);
+        Ok(TensorVal::arc(
+            t.shape.clone(),
+            t.data.iter().map(|x| -x).collect(),
+        ))
+    });
+    let neg_abs: PrimitiveCallback = Arc::new(|args, _| Ok(Arc::clone(&args[0])));
+    neg_p.def_impl(neg_impl);
+    neg_p.def_abstract_eval(neg_abs);
+    defvectorized(&neg_p);
+
+    let add_p = Primitive::new("batch_add");
+    let add_impl: PrimitiveCallback = Arc::new(|args, _| {
+        Ok(Arc::new(binop_broadcast(
+            tensor_ref(&args[0]),
+            tensor_ref(&args[1]),
+            |a, b| a + b,
+        )))
+    });
+    let add_abs: PrimitiveCallback = Arc::new(|args, _| {
+        let a = aval_shape(args[0].downcast_ref::<AbstractValueRef>().unwrap());
+        let b = aval_shape(args[1].downcast_ref::<AbstractValueRef>().unwrap());
+        Ok(Arc::new(AbstractValueRef::new(TensorAval {
+            shape: broadcast_shape(&a, &b),
+        })) as CoreIrValue)
+    });
+    add_p.def_impl(add_impl);
+    add_p.def_abstract_eval(add_abs);
+    defbroadcasting(&add_p);
+
+    let mul_p = Primitive::new("batch_mul");
+    let mul_impl: PrimitiveCallback = Arc::new(|args, _| {
+        Ok(Arc::new(binop_broadcast(
+            tensor_ref(&args[0]),
+            tensor_ref(&args[1]),
+            |a, b| a * b,
+        )))
+    });
+    let mul_abs: PrimitiveCallback = Arc::new(|args, _| {
+        let a = aval_shape(args[0].downcast_ref::<AbstractValueRef>().unwrap());
+        let b = aval_shape(args[1].downcast_ref::<AbstractValueRef>().unwrap());
+        Ok(Arc::new(AbstractValueRef::new(TensorAval {
+            shape: broadcast_shape(&a, &b),
+        })) as CoreIrValue)
+    });
+    mul_p.def_impl(mul_impl);
+    mul_p.def_abstract_eval(mul_abs);
+    defbroadcasting(&mul_p);
+
+    let reduce_sum_p = Primitive::new("reduce_sum");
+    let red_impl: PrimitiveCallback = Arc::new(|args, params| {
+        let map = params.read().unwrap();
+        let axes = map
+            .get("axes")
+            .unwrap()
+            .downcast_ref::<Vec<usize>>()
+            .unwrap();
+        let mut cur = Arc::clone(&args[0]);
+        let mut sorted = axes.clone();
+        sorted.sort_unstable();
+        let prov = TestBatchProvider::new(Vec::new());
+        for (i, ax) in sorted.into_iter().enumerate() {
+            cur = prov.sum_axis(None, cur, ax - i)?;
+        }
+        Ok(cur)
+    });
+    let red_abs: PrimitiveCallback = Arc::new(|args, params| {
+        let map = params.read().unwrap();
+        let axes = map
+            .get("axes")
+            .unwrap()
+            .downcast_ref::<Vec<usize>>()
+            .unwrap();
+        let a = aval_shape(args[0].downcast_ref::<AbstractValueRef>().unwrap());
+        let new_shape: Vec<usize> = a
+            .iter()
+            .enumerate()
+            .filter_map(|(i, &d)| (!axes.contains(&i)).then_some(d))
+            .collect();
+        Ok(Arc::new(AbstractValueRef::new(TensorAval { shape: new_shape })) as CoreIrValue)
+    });
+    reduce_sum_p.def_impl(red_impl);
+    reduce_sum_p.def_abstract_eval(red_abs);
+    defreducer(&reduce_sum_p);
+
+    let prov = TestBatchProvider::new(vec![
+        neg_p.clone(),
+        add_p.clone(),
+        mul_p.clone(),
+        reduce_sum_p.clone(),
+    ]);
+    (neg_p, add_p, mul_p, reduce_sum_p, prov)
+}
+
+#[test]
+fn vectorized_broadcasting_and_reducer_batchers_work() {
+    let (neg_p, add_p, mul_p, reduce_sum_p, prov) = setup_batch_prims();
+    let axis_data = AxisData::new(Some("batch".to_owned()), 2, None, None);
+
+    // x: shape [2, 3], bdim = 0 (2 examples of len 3)
+    // y: shape [3, 2], bdim = 1 (2 examples of len 3, transposed!)
+    // c: shape [], bdim = NotMapped (scalar 10.0)
+    let x = TensorVal::arc(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let y = TensorVal::arc(vec![3, 2], vec![10.0, 100.0, 20.0, 200.0, 30.0, 300.0]);
+    let c = TensorVal::arc(vec![], vec![1.0]);
+
+    let (outs, out_dims) = batch_subtrace(
+        |trace, args| {
+            let neg_x = batch_process_primitive(
+                trace,
+                &PrimitiveRef::from(&neg_p),
+                std::slice::from_ref(&args[0]),
+                &JaxprParams::default(),
+                &prov,
+            )?
+            .pop()
+            .unwrap();
+            let mul_xy = batch_process_primitive(
+                trace,
+                &PrimitiveRef::from(&mul_p),
+                &[neg_x, Arc::clone(&args[1])],
+                &JaxprParams::default(),
+                &prov,
+            )?
+            .pop()
+            .unwrap();
+            let plus_c = batch_process_primitive(
+                trace,
+                &PrimitiveRef::from(&add_p),
+                &[mul_xy, Arc::clone(&args[2])],
+                &JaxprParams::default(),
+                &prov,
+            )?
+            .pop()
+            .unwrap();
+            let mut r_params = IndexMap::new();
+            r_params.insert("axes".to_owned(), Arc::new(vec![0_usize]) as CoreIrValue);
+            let sum = batch_process_primitive(
+                trace,
+                &PrimitiveRef::from(&reduce_sum_p),
+                &[plus_c],
+                &Arc::new(RwLock::new(r_params)),
+                &prov,
+            )?;
+            Ok(sum)
+        },
+        None,
+        TraceTag::new(),
+        axis_data,
+        &[BatchDim::Axis(0), BatchDim::Axis(1), BatchDim::NotMapped],
+        &[x, y, c],
+        &prov,
+    )
+    .unwrap();
+
+    assert_eq!(out_dims, vec![BatchDim::Axis(0)]);
+    let res = tensor_ref(&outs[0]);
+    // Ex 0: sum([-(1*10)+1, -(2*20)+1, -(3*30)+1]) = -9 - 39 - 89 = -137
+    // Ex 1: sum([-(4*100)+1, -(5*200)+1, -(6*300)+1]) = -399 - 999 - 1799 = -3197
+    assert_eq!(res.shape, vec![2]);
+    assert_eq!(res.data, vec![-137.0, -3197.0]);
+}
+
+#[test]
+fn add_batched_and_axis_utilities_work() {
+    let (_neg_p, _add_p, _mul_p, _reduce_sum_p, prov) = setup_batch_prims();
+    let axis_data = AxisData::new(Some("i".to_owned()), 2, None, None);
+
+    // Test add_jaxvals_p across (Axis(1), NotMapped) -> broadcasts y at axis 1 and adds.
+    let x = TensorVal::arc(vec![3, 2], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let y = TensorVal::arc(vec![3], vec![10.0, 20.0, 30.0]);
+    let (outs, dims) = batch_subtrace(
+        |trace, args| {
+            batch_process_primitive(
+                trace,
+                &PrimitiveRef::from(ad_util::add_jaxvals_p()),
+                args,
+                &JaxprParams::default(),
+                &prov,
+            )
+        },
+        None,
+        TraceTag::new(),
+        axis_data.clone(),
+        &[BatchDim::Axis(1), BatchDim::NotMapped],
+        &[x.clone(), y],
+        &prov,
+    )
+    .unwrap();
+    assert_eq!(dims, vec![BatchDim::Axis(1)]);
+    assert_eq!(
+        tensor_ref(&outs[0]).data,
+        vec![11.0, 12.0, 23.0, 24.0, 35.0, 36.0]
+    );
+
+    // matchaxis: NotMapped -> Axis(1) broadcasts, Axis(1) -> Axis(0) moves, Axis(0) -> NotMapped with sum_match sums
+    let v = TensorVal::arc(vec![3], vec![1.0, 2.0, 3.0]);
+    let b = matchaxis(
+        None,
+        &axis_data,
+        &BatchDim::NotMapped,
+        &OutAxisDest::Axis(1),
+        v,
+        false,
+        &prov,
+    )
+    .unwrap();
+    assert_eq!(tensor_ref(&b).shape, vec![3, 2]);
+    assert_eq!(tensor_ref(&b).data, vec![1.0, 1.0, 2.0, 2.0, 3.0, 3.0]);
+
+    let moved = matchaxis(
+        None,
+        &axis_data,
+        &BatchDim::Axis(1),
+        &OutAxisDest::Axis(0),
+        b,
+        false,
+        &prov,
+    )
+    .unwrap();
+    assert_eq!(tensor_ref(&moved).shape, vec![2, 3]);
+    assert_eq!(tensor_ref(&moved).data, vec![1.0, 2.0, 3.0, 1.0, 2.0, 3.0]);
+
+    let summed = matchaxis(
+        None,
+        &axis_data,
+        &BatchDim::Axis(0),
+        &OutAxisDest::NotMapped,
+        Arc::clone(&moved),
+        true,
+        &prov,
+    )
+    .unwrap();
+    assert_eq!(tensor_ref(&summed).shape, vec![3]);
+    assert_eq!(tensor_ref(&summed).data, vec![2.0, 4.0, 6.0]);
+
+    // Named axis error when sum_match=false and mapped output requested as unmapped
+    let err = matchaxis(
+        None,
+        &axis_data,
+        &BatchDim::Axis(0),
+        &OutAxisDest::NotMapped,
+        moved.clone(),
+        false,
+        &prov,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("axis_name=i"));
+
+    // Unnamed axis triggers SpecMatchError text
+    let anon_axis = AxisData::new(None, 2, None, None);
+    let err2 = matchaxis(
+        None,
+        &anon_axis,
+        &BatchDim::Axis(0),
+        &OutAxisDest::NotMapped,
+        x.clone(),
+        false,
+        &prov,
+    )
+    .unwrap_err();
+    assert!(err2.to_string().contains("SpecMatchError"));
+
+    // bdim_at_front + merge_bdims + matchaxis_symzeros
+    let front = bdim_at_front(None, x, &BatchDim::Axis(1), 2, None, &prov).unwrap();
+    assert_eq!(tensor_ref(&front).shape, vec![2, 3]);
+    assert_eq!(
+        merge_bdims(&BatchDim::NotMapped, &BatchDim::Axis(2)),
+        BatchDim::Axis(2)
+    );
+    let z = Arc::new(Zero::new(AbstractValueRef::new(TensorAval {
+        shape: vec![2, 3],
+    }))) as CoreIrValue;
+    let z_moved = matchaxis_symzeros(
+        None,
+        &axis_data,
+        &BatchDim::Axis(0),
+        &OutAxisDest::Axis(1),
+        z,
+        false,
+        &prov,
+    )
+    .unwrap();
+    let z_unwrapped = (&*z_moved as &dyn Any).downcast_ref::<Zero>().unwrap();
+    assert_eq!(aval_shape(&z_unwrapped.aval), vec![3, 2]);
+    let sz = Arc::new(SymbolicZero::new(AbstractValueRef::new(TensorAval {
+        shape: vec![3],
+    }))) as CoreIrValue;
+    let sz_b = matchaxis_symzeros(
+        None,
+        &axis_data,
+        &BatchDim::NotMapped,
+        &OutAxisDest::Axis(1),
+        sz,
+        false,
+        &prov,
+    )
+    .unwrap();
+    assert_eq!(
+        aval_shape(
+            &(&*sz_b as &dyn Any)
+                .downcast_ref::<SymbolicZero>()
+                .unwrap()
+                .aval
+        ),
+        vec![3, 2]
+    );
+
+    let sm = SpecMatchError::new(Some(0), BatchDim::Axis(0), OutAxisDest::NotMapped);
+    assert!(sm.to_string().contains("leaf_idx=Some(0)"));
+}
+
+#[test]
+fn vmappable_registry_and_batch_jaxpr_work() {
+    let (_neg_p, _add_p, mul_p, reduce_sum_p, prov) = setup_batch_prims();
+
+    #[derive(Clone, Debug)]
+    struct CustomVmappable(CoreIrValue);
+
+    register_vmappable(
+        TypeId::of::<CustomVmappable>(),
+        Arc::new(|prov, trace, val, dest| {
+            let inner = &(&**val as &dyn Any)
+                .downcast_ref::<CustomVmappable>()
+                .unwrap()
+                .0;
+            let spec = match dest {
+                OutAxisDest::NotMapped => None,
+                OutAxisDest::Axis(a) => Some(*a as isize),
+                _ => Some(0),
+            };
+            to_elt(trace, inner, spec, prov)
+        }),
+        Arc::new(|prov, trace, ax_sz, sum_match, idx, val, dest| {
+            let (elt, _) = from_elt(trace, ax_sz, sum_match, idx, val, dest, prov)?;
+            Ok(Arc::new(CustomVmappable(elt)))
+        }),
+        None,
+        None,
+    );
+
+    let cv = Arc::new(CustomVmappable(TensorVal::arc(vec![2], vec![3.0, 4.0]))) as CoreIrValue;
+    assert!(is_vmappable(&cv));
+
+    // flatten_fun_for_vmap treats CustomVmappable as a leaf
+    let wf_cb: WrappedCallable = Arc::new(|args, _| Ok(Arc::clone(&args[0])));
+    let wf = wrap_init(
+        "id",
+        wf_cb,
+        None,
+        DebugInfo::new("vmap", "id", None, ResultPaths::Unknown),
+    );
+    let in_val = Arc::new(PyTreeTuple(vec![
+        Arc::new(PyTreeTuple(vec![cv.clone()])),
+        Arc::new(PyTreeDict::default()),
+    ])) as CoreIrValue;
+    let (flat_in, in_tree) = tree_flatten(&in_val, Some(&is_vmappable)).unwrap();
+    let (wf_vmap, out_tree_thunk) =
+        jax::macros::_src::interpreters::batching::flatten_fun_for_vmap!(&wf, in_tree);
+    let flat_out = wf_vmap.call_wrapped(&flat_in, &IndexMap::new()).unwrap();
+    let leaves = flat_out.downcast_ref::<JaxprTuple>().unwrap().items();
+    assert_eq!(leaves.len(), 1);
+    assert!(is_vmappable(&leaves[0]));
+    assert!(out_tree_thunk().is_ok());
+
+    // Build closed Jaxpr: f(x: [3], y: [3]) = reduce_sum(mul(x, y), axes=[0])
+    let v_aval = AbstractValueRef::new(TensorAval { shape: vec![3] });
+    let x = Var::new(v_aval.clone());
+    let y = Var::new(v_aval);
+    let prod = Var::new(AbstractValueRef::new(TensorAval { shape: vec![3] }));
+    let sum_v = Var::new(AbstractValueRef::new(TensorAval { shape: vec![] }));
+    let mut red_params = IndexMap::new();
+    red_params.insert("axes".to_owned(), Arc::new(vec![0_usize]) as CoreIrValue);
+    let ctx = JaxprEqnContext::new(&EmptyCtxProvider).unwrap();
+    let closed_jx = Jaxpr::new_normal(
+        &EmptyCtxProvider,
+        Vec::new(),
+        vec![x.clone(), y.clone()],
+        vec![Atom::Var(sum_v.clone())],
+        vec![
+            new_jaxpr_eqn(
+                vec![Atom::Var(x), Atom::Var(y)],
+                vec![prod.clone()],
+                PrimitiveRef::from(&mul_p),
+                JaxprParams::default(),
+                Effects::new(),
+                Some(new_source_info()),
+                ctx.clone(),
+            ),
+            new_jaxpr_eqn(
+                vec![Atom::Var(prod)],
+                vec![sum_v],
+                PrimitiveRef::from(&reduce_sum_p),
+                Arc::new(RwLock::new(red_params)),
+                Effects::new(),
+                Some(new_source_info()),
+                ctx,
+            ),
+        ],
+        Effects::new(),
+        Some(DebugInfo::new(
+            "vmap",
+            "dot",
+            Some(vec!["x".to_owned(), "y".to_owned()]),
+            ResultPaths::known(["out"]),
+        )),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let axis_data = AxisData::new(Some("b".to_owned()), 2, None, None);
+    // x batched at axis 0 ([2, 3]), y unbatched ([3]) -> output batched ([2])
+    let (batched_jx, out_batched) = jax::macros::_src::interpreters::batching::batch_jaxpr!(
+        &closed_jx,
+        &axis_data,
+        &[true, false],
+        &[true],
+        &prov
+    )
+    .unwrap();
+    assert_eq!(out_batched, vec![true]);
+
+    let bx = TensorVal::arc(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let by = TensorVal::arc(vec![3], vec![10.0, 20.0, 30.0]);
+    let eval_res = eval_jaxpr(
+        &batched_jx,
+        &batched_jx.consts().read().unwrap().clone(),
+        &[bx.clone(), by.clone()],
+        true,
+        &mut EvalBridge(&prov),
+    )
+    .unwrap();
+    assert_eq!(tensor_ref(&eval_res[0]).shape, vec![2]);
+    // row 0: 1*10 + 2*20 + 3*30 = 140; row 1: 4*10 + 5*20 + 6*30 = 320
+    assert_eq!(tensor_ref(&eval_res[0]).data, vec![140.0, 320.0]);
+
+    // batch_jaxpr2 preserves inferred axis (say out axis 1 if we put axis 1 input)
+    let (batched2_jx, out_dims2) = batch_jaxpr2(
+        &closed_jx,
+        &axis_data,
+        &[BatchDim::Axis(1), BatchDim::NotMapped],
+        &prov,
+    )
+    .unwrap();
+    assert_eq!(out_dims2, vec![BatchDim::Axis(0)]);
+    let bx_t = TensorVal::arc(vec![3, 2], vec![1.0, 4.0, 2.0, 5.0, 3.0, 6.0]);
+    let eval_res2 = eval_jaxpr(
+        &batched2_jx,
+        &batched2_jx.consts().read().unwrap().clone(),
+        &[bx_t, by],
+        true,
+        &mut EvalBridge(&prov),
+    )
+    .unwrap();
+    assert_eq!(tensor_ref(&eval_res2[0]).data, vec![140.0, 320.0]);
+
+    // Ensure macro batch_jaxpr_axes also compiles & runs
+    let _ = jax::macros::_src::interpreters::batching::batch_jaxpr_axes!(
+        &closed_jx,
+        &axis_data,
+        &[BatchDim::Axis(0), BatchDim::NotMapped],
+        &[OutAxisDest::Axis(0)],
+        &prov
+    )
+    .unwrap();
+}
