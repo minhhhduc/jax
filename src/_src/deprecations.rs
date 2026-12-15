@@ -330,6 +330,55 @@ fn emit_warning(
     emit_warning_with_category(message, stacklevel, module, caller, "DeprecationWarning")
 }
 
+/// What a scoped warning interceptor wants done with a warning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WarningAction {
+    /// The interceptor consumed the warning; nothing else is delivered.
+    Handled,
+    /// The interceptor turns the warning into an error.
+    Raise,
+}
+
+/// A thread-local warning interceptor.
+///
+/// Returning `None` declines the warning and lets lower interceptors (and the
+/// process-wide handler) see it. Interceptors run before the filter/dedup
+/// pipeline so a scoped capture observes every occurrence, which is what makes
+/// the source test-capture utilities thread-safe.
+pub type WarningInterceptor = Arc<dyn Fn(&Warning) -> Option<WarningAction> + Send + Sync>;
+
+thread_local! {
+    static INTERCEPTORS: RefCell<Vec<WarningInterceptor>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Pops its interceptor when dropped.
+pub struct WarningScope(());
+
+impl Drop for WarningScope {
+    fn drop(&mut self) {
+        INTERCEPTORS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// Pushes a thread-local warning interceptor for the scope's lifetime.
+pub fn push_warning_interceptor(interceptor: WarningInterceptor) -> WarningScope {
+    INTERCEPTORS.with(|stack| stack.borrow_mut().push(interceptor));
+    WarningScope(())
+}
+
+/// Runs the thread-local interceptors from newest to oldest.
+fn run_warning_interceptors(warning: &Warning) -> Option<WarningAction> {
+    let stack: Vec<WarningInterceptor> = INTERCEPTORS.with(|stack| stack.borrow().clone());
+    for interceptor in stack.iter().rev() {
+        if let Some(action) = interceptor(warning) {
+            return Some(action);
+        }
+    }
+    None
+}
+
 fn emit_warning_with_category(
     message: &str,
     stacklevel: BigInt,
@@ -337,6 +386,24 @@ fn emit_warning_with_category(
     caller: &'static Location<'static>,
     category: &str,
 ) -> Result<(), DeprecationError> {
+    let intercepted = Warning {
+        message: message.to_owned(),
+        stacklevel: stacklevel.clone(),
+        category: category.to_owned(),
+        module: module.map(str::to_owned),
+        file: caller.file().to_owned(),
+        line: caller.line(),
+    };
+    match run_warning_interceptors(&intercepted) {
+        Some(WarningAction::Handled) => return Ok(()),
+        Some(WarningAction::Raise) => {
+            return Err(DeprecationError {
+                class: ErrorClass::Custom(category.to_owned()),
+                message: message.to_owned(),
+            });
+        }
+        None => {}
+    }
     let filter = *warning_filter()
         .lock()
         .expect("deprecation warning filter poisoned");
