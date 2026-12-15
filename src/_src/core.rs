@@ -131,6 +131,10 @@ impl Error for CoreIrError {
 /// The object-safe provider hooks for an abstract value. Source self-defaults
 /// live on [`AbstractValueRef`] so identity is enforced by the shared handle.
 pub trait AbstractValue: Send + Sync {
+    fn concrete_type_id(&self) -> Option<TypeId> {
+        None
+    }
+
     fn is_high(&self) -> bool {
         false
     }
@@ -277,6 +281,14 @@ impl AbstractValueRef {
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
+    }
+
+    pub fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.0) as *const () as usize
+    }
+
+    pub fn concrete_type_id(&self) -> Option<TypeId> {
+        self.0.concrete_type_id()
     }
 
     pub fn is_high(&self) -> bool {
@@ -687,6 +699,8 @@ pub enum SourceErrorClass {
     KeyError,
     NotImplementedError,
     JaxTypeError,
+    JaxprTypeError,
+    UnexpectedTracerError,
     ConcretizationTypeError,
     TracerIntegerConversionError,
     AttributeError,
@@ -704,10 +718,39 @@ impl SourceErrorClass {
             self,
             Self::TypeError
                 | Self::JaxTypeError
+                | Self::JaxprTypeError
+                | Self::UnexpectedTracerError
                 | Self::ConcretizationTypeError
                 | Self::TracerIntegerConversionError
         )
     }
+}
+
+/// Source `escaped_tracer_error`: builds `UnexpectedTracerError` when a leaked
+/// tracer escapes its enclosing transformation scope.
+pub fn escaped_tracer_error(
+    aval_short: &str,
+    tracer_type_name: &str,
+    debug_info: Option<&DebugInfo>,
+    detail: Option<&str>,
+) -> SourceError {
+    let mut msg = format!(
+        "Encountered an unexpected tracer. A function transformed by JAX had a side effect, allowing for a reference to an intermediate value with type {aval_short} wrapped in a {tracer_type_name} to escape the scope of the transformation.\nJAX transformations require that functions explicitly return their outputs, and disallow saving intermediate values to global state."
+    );
+    if let Some(dbg) = debug_info {
+        msg.push_str(&format!(
+            "\nThe function being traced when the value leaked was {} traced for {}.",
+            dbg.func_src_info(),
+            dbg.traced_for()
+        ));
+    }
+    msg.push_str(
+        "\nTo catch the leak earlier, try setting the environment variable JAX_CHECK_TRACER_LEAKS or using the `jax.checking_leaks` context manager.",
+    );
+    if let Some(detail) = detail.filter(|text| !text.is_empty()) {
+        msg.push_str(&format!("\nDetail: {detail}"));
+    }
+    SourceError::new(SourceErrorClass::UnexpectedTracerError, msg)
 }
 
 /// An error from a source protocol, retaining its class and cause.
@@ -850,6 +893,15 @@ pub enum Atom {
     Literal(Literal),
 }
 
+impl Atom {
+    pub fn aval(&self) -> AbstractValueRef {
+        match self {
+            Self::Var(var) => var.aval(),
+            Self::Literal(literal) => literal.aval(),
+        }
+    }
+}
+
 impl PartialEq for Atom {
     fn eq(&self, other: &Self) -> bool {
         match (self, other) {
@@ -891,6 +943,10 @@ impl Literal {
 
     pub fn same_identity(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
     }
 }
 
@@ -2109,6 +2165,10 @@ impl TraceTag {
     pub fn same_identity(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
+
+    pub fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
 }
 
 impl Default for TraceTag {
@@ -2291,6 +2351,10 @@ impl<O: TraceOwner> Clone for TraceWeak<O> {
 }
 
 impl<O: TraceOwner> TraceRef<O> {
+    pub fn owner(&self) -> &O {
+        &self.inner
+    }
+
     /// Build an owner and initialize its embedded weak handle from the same
     /// allocation.  The owner constructor must store the supplied weak value
     /// in its [`TraceBase`].
@@ -2306,6 +2370,10 @@ impl<O: TraceOwner> TraceRef<O> {
 
     pub fn same_identity(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
+    }
+
+    pub fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
     }
 
     pub fn invalidate(&self) {
@@ -2509,6 +2577,22 @@ pub fn trace_process_custom_vjp_call<O: TraceDispatchOwner>(
 /// it; primitive semantics belong to the future primitive module/provider.
 pub trait PrimitiveProvider: Send + Sync {
     fn name(&self) -> Result<String, SourceError>;
+
+    fn ref_allocating(&self) -> bool {
+        false
+    }
+
+    fn ref_primitive(&self) -> bool {
+        false
+    }
+
+    fn multiple_results(&self) -> bool {
+        false
+    }
+
+    fn is_high(&self, _avals: &[AbstractValueRef], _params: &JaxprParams) -> bool {
+        false
+    }
 }
 
 #[derive(Clone)]
@@ -3017,6 +3101,10 @@ impl Primitive {
     pub fn same_identity(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.inner, &other.inner)
     }
+
+    pub fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
 }
 
 fn snapshot_jaxpr_params(params: &JaxprParams) -> JaxprParams {
@@ -3267,6 +3355,64 @@ impl PrimitiveRef {
 
     pub fn as_primitive(&self) -> Option<Primitive> {
         Primitive::from_primitive_ref(self)
+    }
+
+    pub fn ref_allocating(&self) -> bool {
+        match &self.0 {
+            PrimitiveRefInner::Primitive(inner) => {
+                inner
+                    .state
+                    .read()
+                    .expect("primitive state lock poisoned")
+                    .ref_allocating
+            }
+            PrimitiveRefInner::Provider(provider) => provider.ref_allocating(),
+        }
+    }
+
+    pub fn ref_primitive(&self) -> bool {
+        match &self.0 {
+            PrimitiveRefInner::Primitive(inner) => {
+                inner
+                    .state
+                    .read()
+                    .expect("primitive state lock poisoned")
+                    .ref_primitive
+            }
+            PrimitiveRefInner::Provider(provider) => provider.ref_primitive(),
+        }
+    }
+
+    pub fn allocation_id(&self) -> usize {
+        match &self.0 {
+            PrimitiveRefInner::Primitive(inner) => Arc::as_ptr(inner) as usize,
+            PrimitiveRefInner::Provider(provider) => Arc::as_ptr(provider) as *const () as usize,
+        }
+    }
+
+    pub fn multiple_results(&self) -> bool {
+        match &self.0 {
+            PrimitiveRefInner::Primitive(inner) => {
+                inner
+                    .state
+                    .read()
+                    .expect("primitive state lock poisoned")
+                    .multiple_results
+            }
+            PrimitiveRefInner::Provider(provider) => provider.multiple_results(),
+        }
+    }
+
+    pub fn is_high(&self, avals: &[AbstractValueRef], params: &JaxprParams) -> bool {
+        match &self.0 {
+            PrimitiveRefInner::Primitive(inner) => {
+                let primitive = Primitive {
+                    inner: Arc::clone(inner),
+                };
+                primitive.is_high(avals, params)
+            }
+            PrimitiveRefInner::Provider(provider) => provider.is_high(avals, params),
+        }
     }
 }
 
@@ -3653,6 +3799,239 @@ impl IntoJaxprParams for JaxprParams {
     }
 }
 
+/// Source `JaxprEqnContext`: the configuration and XLA metadata snapshot an
+/// equation was created under.
+///
+/// The source interns these objects by value so equal snapshots are the same
+/// object. The interning ABI is undecided, so this type keeps the snapshot and
+/// leaves identity to the caller/provider (`Arc` sharing).
+#[derive(Clone, Debug)]
+pub struct JaxprEqnContext {
+    xla_metadata: Option<Vec<(String, CoreIrValue)>>,
+    configs: Vec<CoreIrValue>,
+}
+
+/// Provider seam for the state a [`JaxprEqnContext`] snapshots.
+///
+/// The source reads it from `current_xla_metadata()` and
+/// `config.jaxpr_eqn_ctx_vals()`; those are provider- or config-owned and are
+/// not reimplemented here.
+pub trait JaxprEqnContextProvider {
+    /// XLA metadata in the current scope, unsorted.
+    fn current_xla_metadata(&self) -> Result<Option<Vec<(String, CoreIrValue)>>, SourceError>;
+
+    /// The JAXPR-eqn-context configuration values, in registration order.
+    fn jaxpr_eqn_ctx_values(&self) -> Result<Vec<CoreIrValue>, SourceError>;
+}
+
+impl JaxprEqnContext {
+    /// Source `JaxprEqnContext.__new__`: sorts metadata by key and copies both
+    /// fields out of the provider.
+    pub fn new(provider: &dyn JaxprEqnContextProvider) -> Result<Self, SourceError> {
+        let mut xla_metadata = provider.current_xla_metadata()?;
+        if let Some(metadata) = &mut xla_metadata {
+            metadata.sort_by(|left, right| left.0.cmp(&right.0));
+        }
+        Ok(Self {
+            xla_metadata,
+            configs: provider.jaxpr_eqn_ctx_values()?,
+        })
+    }
+
+    /// Snapshot of the XLA metadata, sorted by key.
+    pub fn xla_metadata(&self) -> Option<&[(String, CoreIrValue)]> {
+        self.xla_metadata.as_deref()
+    }
+
+    /// Snapshot of the equation-context configuration values.
+    pub fn configs(&self) -> &[CoreIrValue] {
+        &self.configs
+    }
+}
+
+/// Source `update_metadata`: merges `incoming` over `previous`, dropping
+/// entries whose value the provider treats as Python `None`.
+///
+/// Reimplemented here because the manager needs it; the owning module
+/// (`xla_metadata_lib.py`) is a later translation target.
+pub fn update_xla_metadata_with(
+    previous: Option<&[(String, CoreIrValue)]>,
+    incoming: &[(String, CoreIrValue)],
+    is_none: &dyn Fn(&CoreIrValue) -> bool,
+) -> Vec<(String, CoreIrValue)> {
+    let mut merged: Vec<(String, CoreIrValue)> =
+        previous.map(|entries| entries.to_vec()).unwrap_or_default();
+    for (key, value) in incoming {
+        if let Some(existing) = merged.iter_mut().find(|(name, _)| name == key) {
+            existing.1 = Arc::clone(value);
+        } else {
+            merged.push((key.clone(), Arc::clone(value)));
+        }
+    }
+    merged.retain(|(_, value)| !is_none(value));
+    merged
+}
+
+/// Value comparison for the manager's "metadata already current" check.
+///
+/// Source compares the metadata dictionaries by value; values are opaque here,
+/// so equality is key equality plus value identity. A value-equality provider
+/// belongs with the XLA-metadata state contract.
+fn same_xla_metadata(
+    current: &[(String, CoreIrValue)],
+    incoming: &[(String, CoreIrValue)],
+) -> bool {
+    current.len() == incoming.len()
+        && current
+            .iter()
+            .zip(incoming.iter())
+            .all(|((left_key, left), (right_key, right))| {
+                left_key == right_key && Arc::ptr_eq(left, right)
+            })
+}
+
+/// Provider state the [`JaxprEqnContextManager`] saves and restores.
+///
+/// The source reads `config.xla_metadata_context_manager` and the
+/// JAXPR-eqn-context config state directly; both are provider-owned here.
+pub trait JaxprEqnContextStateProvider {
+    /// Current thread-local XLA metadata, `None` when unset.
+    fn xla_metadata_local(&self) -> Result<Option<Vec<(String, CoreIrValue)>>, SourceError>;
+
+    /// Installs thread-local XLA metadata; `None` clears it.
+    fn set_xla_metadata_local(
+        &self,
+        value: Option<Vec<(String, CoreIrValue)>>,
+    ) -> Result<(), SourceError>;
+
+    /// Swaps the thread-local equation-context configuration values and returns
+    /// the previous ones.
+    fn swap_local_jaxpr_eqn_ctx(
+        &self,
+        values: Vec<CoreIrValue>,
+    ) -> Result<Vec<CoreIrValue>, SourceError>;
+
+    /// Installs the thread-local equation-context configuration values.
+    fn set_local_jaxpr_eqn_ctx(&self, values: Vec<CoreIrValue>) -> Result<(), SourceError>;
+
+    /// Whether a value is Python `None`; used by `update_metadata` filtering.
+    fn is_none(&self, value: &CoreIrValue) -> bool;
+}
+
+/// Source `JaxprEqnContextManager`: scopes a context snapshot over the current
+/// thread and restores the previous metadata and configuration values.
+pub struct JaxprEqnContextManager<'a> {
+    context: JaxprEqnContext,
+    provider: &'a dyn JaxprEqnContextStateProvider,
+    previous_xla_metadata: Option<Option<Vec<(String, CoreIrValue)>>>,
+    previous_configs: Option<Vec<CoreIrValue>>,
+    active: bool,
+}
+
+impl<'a> JaxprEqnContextManager<'a> {
+    pub fn new(context: JaxprEqnContext, provider: &'a dyn JaxprEqnContextStateProvider) -> Self {
+        Self {
+            context,
+            provider,
+            previous_xla_metadata: None,
+            previous_configs: None,
+            active: false,
+        }
+    }
+
+    /// Source `__enter__`: installs the context's metadata when it adds
+    /// information, then swaps the configuration values.
+    pub fn enter(&mut self) -> Result<(), SourceError> {
+        let previous = self.provider.xla_metadata_local()?;
+        if let Some(incoming) = self.context.xla_metadata() {
+            let unchanged = previous
+                .as_deref()
+                .is_some_and(|current| same_xla_metadata(current, incoming));
+            if !unchanged {
+                let merged = update_xla_metadata_with(previous.as_deref(), incoming, &|value| {
+                    self.provider.is_none(value)
+                });
+                self.provider.set_xla_metadata_local(Some(merged))?;
+            }
+        }
+        self.previous_xla_metadata = Some(previous);
+        self.previous_configs = Some(
+            self.provider
+                .swap_local_jaxpr_eqn_ctx(self.context.configs().to_vec())?,
+        );
+        self.active = true;
+        Ok(())
+    }
+
+    /// Source `__exit__`: restores both saved states.
+    pub fn exit(&mut self) -> Result<(), SourceError> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        if let Some(previous) = self.previous_xla_metadata.take() {
+            self.provider.set_xla_metadata_local(previous)?;
+        }
+        if let Some(previous) = self.previous_configs.take() {
+            self.provider.set_local_jaxpr_eqn_ctx(previous)?;
+        }
+        Ok(())
+    }
+}
+
+impl Drop for JaxprEqnContextManager<'_> {
+    fn drop(&mut self) {
+        // Source restores in `__exit__`; dropping is the Rust equivalent for
+        // unwinding paths. Restoration failures are reported by `exit`, which
+        // callers use when the result matters.
+        let _ = self.exit();
+    }
+}
+
+/// Source `resolve_input_effects`: resolves integer-indexed
+/// `JaxprInputEffect`s to the equation inputs and drops them when the input is a
+/// literal.
+///
+/// The common case returns the input set unchanged, mirroring the source's
+/// early `return effs` when no effect is an integer-indexed input effect.
+pub fn resolve_input_effects(effects: &Effects, invars: &[Atom]) -> Effects {
+    let needs_resolution = effects
+        .iter()
+        .any(|value| value.as_effect().jaxpr_input_atom_effect().is_some());
+    if !needs_resolution {
+        return effects.clone();
+    }
+    let mut resolved = Effects::new();
+    for value in effects.iter() {
+        match value.as_effect().jaxpr_input_atom_effect() {
+            Some(indexed) => {
+                let index = *indexed.input();
+                let invar = invars.get(index).unwrap_or_else(|| {
+                    panic!(
+                        "input effect index {index} is outside {} invars",
+                        invars.len()
+                    )
+                });
+                let Atom::Var(variable) = invar else {
+                    // Source drops effects bound to literal inputs.
+                    continue;
+                };
+                let replaced = indexed.with_input_var(variable).unwrap_or_else(|| {
+                    panic!(
+                        "input effect class {:?} cannot represent a variable input",
+                        indexed.source_class_id()
+                    )
+                });
+                resolved.insert(replaced);
+            }
+            None => {
+                resolved.insert(value.clone());
+            }
+        }
+    }
+    resolved
+}
+
 /// Storage-only Jaxpr equation. SourceInfo and context are injected opaque
 /// handles owned by their future source-shaped modules.
 #[derive(Clone)]
@@ -3676,6 +4055,304 @@ pub struct JaxprEqnReplacement {
     pub effects: Option<Effects>,
     pub source_info: Option<OpaqueCoreRef>,
     pub ctx: Option<OpaqueCoreRef>,
+}
+
+/// Source `_shift_arg_names`: keeps debug argument names aligned with `invars`
+/// as the const/invar boundary moves.
+///
+/// `delta > 0` exposes that many constvars as invars, padded with unnamed
+/// entries; `delta < 0` turns that many leading invars into constvars.
+pub fn shift_arg_names(
+    debug_info: &super::linear_util::DebugInfo,
+    delta: isize,
+) -> super::linear_util::DebugInfo {
+    use super::linear_util::DebugInfoReplacement;
+    if delta == 0 {
+        return debug_info.clone();
+    }
+    let Some(names) = debug_info.arg_names() else {
+        return debug_info.clone();
+    };
+    let shifted: Vec<String> = if delta > 0 {
+        let padding = usize::try_from(delta).expect("positive shift fits usize");
+        std::iter::repeat_n(String::new(), padding)
+            .chain(names.iter().cloned())
+            .collect()
+    } else {
+        let taken = usize::try_from(-delta).expect("negative shift magnitude fits usize");
+        names[names.len().saturating_sub(taken)..].to_vec()
+    };
+    debug_info.replace(DebugInfoReplacement {
+        arg_names: Some(Some(shifted)),
+        ..DebugInfoReplacement::default()
+    })
+}
+
+/// One source `(const, aval)` pair produced by `jaxpr_const_args`.
+#[derive(Clone, Debug)]
+pub struct JaxprConstArg {
+    pub value: CoreIrValue,
+    pub aval: AbstractValueRef,
+}
+
+/// Provider seam for the const-argument scan.
+///
+/// The source reads two config values (`use_simplified_jaxpr_constants`,
+/// `embedded_constants_max_bytes`) and asks `is_hoistable`, whose array-shape
+/// and `nbytes` behaviour is an open host-value frontier. Those stay with the
+/// provider; the scan itself is translated.
+pub trait JaxprConstArgsProvider {
+    /// Source `config.use_simplified_jaxpr_constants.value`.
+    fn use_simplified_jaxpr_constants(&self) -> bool;
+
+    /// Source `is_hoistable`, including its tracer exclusion.
+    fn is_hoistable(&self, value: &CoreIrValue) -> Result<bool, SourceError>;
+}
+
+fn const_arg_key(value: &CoreIrValue) -> usize {
+    // Source keys the dedup map by `id(value)`.
+    Arc::as_ptr(value) as *const () as usize
+}
+
+fn upsert_const_arg(entries: &mut Vec<(usize, JaxprConstArg)>, key: usize, arg: JaxprConstArg) {
+    match entries.iter_mut().find(|(existing, _)| *existing == key) {
+        Some((_, existing)) => *existing = arg,
+        None => entries.push((key, arg)),
+    }
+}
+
+/// Source `jaxpr_const_args`: hoistable constants of this jaxpr and its
+/// parameter subjaxprs, deduplicated by object identity.
+pub fn jaxpr_const_args(
+    jaxpr: &Jaxpr,
+    provider: &dyn JaxprConstArgsProvider,
+) -> Result<Vec<JaxprConstArg>, SourceError> {
+    if !provider.use_simplified_jaxpr_constants() {
+        return Ok(Vec::new());
+    }
+    let consts: Vec<CoreIrValue> = jaxpr.consts().read().expect("jaxpr consts lock").clone();
+    let constvars: Vec<Var> = jaxpr
+        .constvars()
+        .read()
+        .expect("jaxpr constvars lock")
+        .clone();
+    let mut by_id: Vec<(usize, JaxprConstArg)> = Vec::new();
+    for (value, var) in consts.iter().zip(constvars.iter()) {
+        if provider.is_hoistable(value)? {
+            upsert_const_arg(
+                &mut by_id,
+                const_arg_key(value),
+                JaxprConstArg {
+                    value: value.clone(),
+                    aval: var.aval(),
+                },
+            );
+        }
+    }
+    let eqns: Vec<JaxprEqn> = jaxpr.eqns().read().expect("jaxpr eqns lock").clone();
+    for eqn in &eqns {
+        for arg in eqn_params_const_args(&eqn.params(), provider)? {
+            upsert_const_arg(&mut by_id, const_arg_key(&arg.value), arg);
+        }
+    }
+    Ok(by_id.into_iter().map(|(_, arg)| arg).collect())
+}
+
+/// Source `eqn_params_const_args`: const arguments of the parameter subjaxprs.
+pub fn eqn_params_const_args(
+    params: &JaxprParams,
+    provider: &dyn JaxprConstArgsProvider,
+) -> Result<Vec<JaxprConstArg>, SourceError> {
+    let mut by_id: Vec<(usize, JaxprConstArg)> = Vec::new();
+    for jaxpr in jaxprs_in_params(params) {
+        let jaxpr = jaxpr?;
+        for arg in jaxpr_const_args(&jaxpr, provider)? {
+            upsert_const_arg(&mut by_id, const_arg_key(&arg.value), arg);
+        }
+    }
+    Ok(by_id.into_iter().map(|(_, arg)| arg).collect())
+}
+
+/// Source `join_effects`: the union of the given effect sets.
+///
+/// Source equality decides membership, matching the `set` union of
+/// heterogeneous `Effect` values.
+pub fn join_effects(effects: &[&Effects]) -> Effects {
+    let mut joined = Effects::new();
+    for set in effects {
+        for value in set.iter() {
+            joined.insert(value.clone());
+        }
+    }
+    joined
+}
+
+/// Source `Inline`: the inlining policy attached to a nested jitted function.
+///
+/// The source is an `enum.Enum` whose values are the lower-case strings below;
+/// `FromStr` accepts exactly those values, and `as_str` returns them, so the
+/// Rust form can be parsed from and printed as the source value.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum Inline {
+    /// Inlined during JAX tracing into enclosing Jaxprs.
+    JaxEarly,
+    /// Inlined during JAX-to-MLIR lowering.
+    JaxLate,
+    /// Preserved in MLIR and marked for early inlining by XLA.
+    XlaEarly,
+    /// Preserved in MLIR and marked for late inlining by XLA.
+    XlaLate,
+    /// Automatic policy chosen by JAX and XLA.
+    Auto,
+}
+
+impl Inline {
+    /// Source enum value string.
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::JaxEarly => "jax_early",
+            Self::JaxLate => "jax_late",
+            Self::XlaEarly => "xla_early",
+            Self::XlaLate => "xla_late",
+            Self::Auto => "auto",
+        }
+    }
+}
+
+/// Source enum lookup failure: `ValueError: 'x' is not a valid Inline`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct InvalidInline(pub String);
+
+impl fmt::Display for InvalidInline {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(formatter, "'{}' is not a valid Inline", self.0)
+    }
+}
+
+impl std::error::Error for InvalidInline {}
+
+impl std::str::FromStr for Inline {
+    type Err = InvalidInline;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        match value {
+            "jax_early" => Ok(Self::JaxEarly),
+            "jax_late" => Ok(Self::JaxLate),
+            "xla_early" => Ok(Self::XlaEarly),
+            "xla_late" => Ok(Self::XlaLate),
+            "auto" => Ok(Self::Auto),
+            other => Err(InvalidInline(other.to_owned())),
+        }
+    }
+}
+
+impl fmt::Display for Inline {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        // Python `str(Inline.JAX_EARLY)` prints `Inline.JAX_EARLY`.
+        let name = match self {
+            Self::JaxEarly => "JAX_EARLY",
+            Self::JaxLate => "JAX_LATE",
+            Self::XlaEarly => "XLA_EARLY",
+            Self::XlaLate => "XLA_LATE",
+            Self::Auto => "AUTO",
+        };
+        write!(formatter, "Inline.{name}")
+    }
+}
+
+/// Source `positional_effects`: rewrites variable inputs to their invar
+/// position.
+///
+/// The source's fast path returns the effect set unchanged when no effect is a
+/// `JaxprInputEffect`; effects whose input is not an invar are dropped.
+pub fn positional_effects(jaxpr: &Jaxpr) -> Effects {
+    let effects = jaxpr.effects();
+    let needs_rewrite = effects
+        .iter()
+        .any(|value| value.as_effect().jaxpr_input_effect_var().is_some());
+    if !needs_rewrite {
+        return (*effects).clone();
+    }
+    let invars = jaxpr.invars().read().expect("jaxpr invars lock").clone();
+    let mut rewritten = Effects::new();
+    for value in effects.iter() {
+        match value.as_effect().jaxpr_input_effect_var() {
+            Some(typed) => {
+                let Some(position) = invars.iter().position(|invar| invar == typed.input()) else {
+                    // Source drops effects whose input is not an invar.
+                    continue;
+                };
+                let replaced = typed.with_input_index(position).unwrap_or_else(|| {
+                    panic!(
+                        "input effect class {:?} cannot represent an index input",
+                        typed.source_class_id()
+                    )
+                });
+                rewritten.insert(replaced);
+            }
+            None => {
+                rewritten.insert(value.clone());
+            }
+        }
+    }
+    rewritten
+}
+
+/// Source `subst_input_effects`: substitutes variable inputs through `env`.
+pub fn subst_input_effects(effects: &Effects, env: &dyn Fn(&Var) -> Option<Var>) -> Effects {
+    let mut substituted = Effects::new();
+    for value in effects.iter() {
+        match value.as_effect().jaxpr_input_effect_var() {
+            Some(typed) => {
+                let replacement = env(typed.input()).unwrap_or_else(|| typed.input().clone());
+                let rebuilt = typed.with_input_var(&replacement).unwrap_or_else(|| {
+                    panic!(
+                        "input effect class {:?} cannot represent a variable input",
+                        typed.source_class_id()
+                    )
+                });
+                substituted.insert(rebuilt);
+            }
+            None => {
+                substituted.insert(value.clone());
+            }
+        }
+    }
+    substituted
+}
+
+/// Source `eqn_effects`: positional effect set resolved against equation inputs.
+pub fn eqn_effects(jaxpr: &Jaxpr, invars: &[Atom]) -> Effects {
+    resolve_input_effects(&positional_effects(jaxpr), invars)
+}
+
+/// Source `new_jaxpr_eqn`: the single entry point every equation goes through.
+///
+/// Defaults mirror the source: `source_info` falls back to `new_source_info()`
+/// and `ctx` to the caller-supplied context snapshot, effects are resolved
+/// against the inputs first. The source's `enable_checks` assertions are
+/// guaranteed by construction here: `Atom` is exactly `Var | Literal`, and
+/// `outvars` is `Vec<Var>`.
+pub fn new_jaxpr_eqn(
+    invars: Vec<Atom>,
+    outvars: Vec<Var>,
+    primitive: PrimitiveRef,
+    params: impl IntoJaxprParams,
+    effects: Effects,
+    source_info: Option<crate::_src::source_info_util::SourceInfo>,
+    ctx: JaxprEqnContext,
+) -> JaxprEqn {
+    let source_info = source_info.unwrap_or_else(crate::_src::source_info_util::new_source_info);
+    let effects = resolve_input_effects(&effects, &invars);
+    JaxprEqn::new(
+        invars,
+        outvars,
+        primitive,
+        params,
+        effects,
+        Arc::new(source_info),
+        Arc::new(ctx),
+    )
 }
 
 impl JaxprEqn {
@@ -3836,6 +4513,236 @@ pub fn clean_up_dead_vars<V>(
         }
     }
     Ok(())
+}
+
+/// Output produced by binding one primitive during [`eval_jaxpr`].
+#[derive(Clone)]
+pub enum EvalOutput {
+    Single(CoreIrValue),
+    Multiple(Vec<CoreIrValue>),
+}
+
+/// Provider seam for primitive dispatch, type checking, and context scoping
+/// during [`eval_jaxpr`] and [`jaxpr_as_fun`].
+pub trait JaxprEvalProvider {
+    fn enable_checks(&self) -> bool {
+        false
+    }
+
+    fn typecheck(&self, _aval: &AbstractValueRef, _val: &CoreIrValue) -> Result<bool, CoreIrError> {
+        Ok(true)
+    }
+
+    fn current_name_stack(&self) -> crate::_src::source_info_util::NameStack {
+        crate::_src::source_info_util::NameStack::new()
+    }
+
+    fn enter_eqn_context(
+        &mut self,
+        _eqn: &JaxprEqn,
+        _source_info: &crate::_src::source_info_util::SourceInfo,
+    ) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    fn exit_eqn_context(&mut self, _eqn: &JaxprEqn) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    fn bind_primitive(
+        &mut self,
+        eqn: &JaxprEqn,
+        args: &[CoreIrValue],
+        bind_params: JaxprParams,
+        source_info: &crate::_src::source_info_util::SourceInfo,
+    ) -> Result<EvalOutput, CoreIrError>;
+}
+
+/// Source `eval_jaxpr`: evaluate `jaxpr` sequentially over equations with
+/// dead-variable cleanup and provider-scoped source/context handling.
+#[allow(clippy::mutable_key_type)]
+pub fn eval_jaxpr(
+    jaxpr: &Jaxpr,
+    consts: &[CoreIrValue],
+    args: &[CoreIrValue],
+    propagate_source_info: bool,
+    provider: &mut dyn JaxprEvalProvider,
+) -> Result<Vec<CoreIrValue>, JaxprError> {
+    let mut env: IndexMap<Var, CoreIrValue> = IndexMap::new();
+
+    let read = |atom: &Atom, env: &IndexMap<Var, CoreIrValue>| -> Result<CoreIrValue, JaxprError> {
+        match atom {
+            Atom::Literal(literal) => Ok(literal.val()),
+            Atom::Var(var) => env
+                .get(var)
+                .cloned()
+                .ok_or_else(|| JaxprError::Core(CoreIrError::KeyError { key: var.clone() })),
+        }
+    };
+
+    let write = |var: &Var,
+                 val: CoreIrValue,
+                 env: &mut IndexMap<Var, CoreIrValue>,
+                 provider: &dyn JaxprEvalProvider|
+     -> Result<(), JaxprError> {
+        if provider.enable_checks() {
+            let ok = provider
+                .typecheck(&var.aval(), &val)
+                .map_err(JaxprError::Core)?;
+            if !ok {
+                return Err(JaxprError::Assertion {
+                    message: "eval_jaxpr typecheck failed".to_owned(),
+                });
+            }
+        }
+        if !var.is_drop_var() {
+            env.insert(var.clone(), val);
+        }
+        Ok(())
+    };
+
+    let all_invars = jaxpr
+        .all_invars()
+        .read()
+        .expect("Jaxpr all_invars lock poisoned")
+        .clone();
+    let expected_inputs = consts.len() + args.len();
+    if all_invars.len() != expected_inputs {
+        return Err(JaxprError::Assertion {
+            message: format!(
+                "eval_jaxpr expected {} inputs (consts + args), got {}",
+                all_invars.len(),
+                expected_inputs
+            ),
+        });
+    }
+    for (var, val) in all_invars
+        .iter()
+        .zip(consts.iter().chain(args.iter()).cloned())
+    {
+        write(var, val, &mut env, provider)?;
+    }
+
+    let lu = last_used(jaxpr);
+    let eqns = jaxpr
+        .eqns()
+        .read()
+        .expect("Jaxpr eqns lock poisoned")
+        .clone();
+    for eqn in eqns {
+        let bind_params = eqn
+            .primitive()
+            .as_primitive()
+            .map(|prim| prim.get_bind_params(eqn.params()))
+            .unwrap_or_else(|| eqn.params());
+        let eqn_source_ref = eqn.source_info();
+        let eqn_si = (&*eqn_source_ref as &dyn Any)
+            .downcast_ref::<crate::_src::source_info_util::SourceInfo>()
+            .cloned()
+            .unwrap_or_else(crate::_src::source_info_util::new_source_info);
+        let name_stack = provider.current_name_stack() + eqn_si.name_stack().clone();
+        let traceback = if propagate_source_info {
+            eqn_si.traceback().cloned()
+        } else {
+            None
+        };
+        let scoped_source_info =
+            crate::_src::source_info_util::SourceInfo::new(traceback, name_stack);
+
+        let invars = eqn
+            .invars()
+            .read()
+            .expect("JaxprEqn invars lock poisoned")
+            .clone();
+        let mut in_vals = Vec::with_capacity(invars.len());
+        for invar in &invars {
+            in_vals.push(read(invar, &env)?);
+        }
+
+        provider
+            .enter_eqn_context(&eqn, &scoped_source_info)
+            .map_err(JaxprError::Source)?;
+        let bind_result = provider.bind_primitive(&eqn, &in_vals, bind_params, &scoped_source_info);
+        let exit_result = provider.exit_eqn_context(&eqn);
+        let ans = match bind_result {
+            Ok(ans) => {
+                exit_result.map_err(JaxprError::Source)?;
+                ans
+            }
+            Err(error) => {
+                let _ = exit_result;
+                return Err(JaxprError::Core(error));
+            }
+        };
+
+        let outvars = eqn
+            .outvars()
+            .read()
+            .expect("JaxprEqn outvars lock poisoned")
+            .clone();
+        if eqn.primitive().multiple_results() {
+            let EvalOutput::Multiple(vals) = ans else {
+                return Err(JaxprError::Assertion {
+                    message: "multiple_results primitive must return EvalOutput::Multiple"
+                        .to_owned(),
+                });
+            };
+            if vals.len() != outvars.len() {
+                return Err(JaxprError::Assertion {
+                    message: format!(
+                        "multiple_results primitive returned {} values for {} outvars",
+                        vals.len(),
+                        outvars.len()
+                    ),
+                });
+            }
+            for (outvar, val) in outvars.iter().zip(vals) {
+                write(outvar, val, &mut env, provider)?;
+            }
+        } else {
+            let EvalOutput::Single(val) = ans else {
+                return Err(JaxprError::Assertion {
+                    message: "single-result primitive must return EvalOutput::Single".to_owned(),
+                });
+            };
+            if outvars.len() != 1 {
+                return Err(JaxprError::Assertion {
+                    message: format!(
+                        "single-result primitive expected 1 outvar, got {}",
+                        outvars.len()
+                    ),
+                });
+            }
+            write(&outvars[0], val, &mut env, provider)?;
+        }
+
+        clean_up_dead_vars(&eqn, &mut env, &lu).map_err(JaxprError::Core)?;
+    }
+
+    let outvars = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .clone();
+    let mut outputs = Vec::with_capacity(outvars.len());
+    for outvar in &outvars {
+        outputs.push(read(outvar, &env)?);
+    }
+    Ok(outputs)
+}
+
+/// Source `jaxpr_as_fun`: evaluate a closed `Jaxpr` with its attached constants.
+pub fn jaxpr_as_fun(
+    closed_jaxpr: &Jaxpr,
+    args: &[CoreIrValue],
+    provider: &mut dyn JaxprEvalProvider,
+) -> Result<Vec<CoreIrValue>, JaxprError> {
+    let consts = closed_jaxpr
+        .consts()
+        .read()
+        .expect("Jaxpr consts lock poisoned")
+        .clone();
+    eval_jaxpr(closed_jaxpr, &consts, args, true, provider)
 }
 
 #[derive(Clone)]
@@ -4264,13 +5171,17 @@ impl Jaxpr {
                 message: "outvars cannot be None".to_owned(),
             });
         };
-        let mut debug_info = replacement
-            .debug_info
-            .clone()
-            .unwrap_or_else(|| (*self.inner.debug_info).clone());
-        if invars != old_invars || outvars != old_outvars {
-            debug_info = debug_info.with_unknown_names();
-        }
+        let debug_info = match replacement.debug_info.clone() {
+            Some(explicit) => explicit,
+            None => {
+                let base = (*self.inner.debug_info).clone();
+                if invars != old_invars || outvars != old_outvars {
+                    base.with_unknown_names()
+                } else {
+                    base
+                }
+            }
+        };
         let constvars = replacement.constvars.clone().unwrap_or_else(|| {
             Some(
                 self.constvars()

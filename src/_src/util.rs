@@ -4116,3 +4116,73 @@ where
     }
     Ok(quotient)
 }
+
+/// Node adapter for [`toposort`], mirroring `jaxlib_utils.topological_sort(..., "parents")`.
+pub trait ToposortNode: Clone {
+    type Id: Eq + Hash;
+
+    fn toposort_id(&self) -> Self::Id;
+    fn toposort_parents(&self) -> Vec<Self>;
+}
+
+/// Topologically sort reachable nodes from `end_nodes` in exact `jaxlib` order.
+pub fn toposort<N: ToposortNode>(end_nodes_iterable: impl IntoIterator<Item = N>) -> Vec<N> {
+    let mut end_nodes = Vec::new();
+    let mut seen = HashSet::new();
+    for node in end_nodes_iterable {
+        if seen.insert(node.toposort_id()) {
+            end_nodes.push(node);
+        }
+    }
+
+    let mut sorted_nodes = Vec::new();
+    if end_nodes.is_empty() {
+        return sorted_nodes;
+    }
+
+    let mut stack = end_nodes.clone();
+    let mut child_counts: HashMap<N::Id, usize> = HashMap::new();
+    while let Some(node) = stack.pop() {
+        let id = node.toposort_id();
+        let count = child_counts.entry(id).or_insert(0);
+        if *count == 0 {
+            for parent in node.toposort_parents() {
+                stack.push(parent);
+            }
+        }
+        *child_counts
+            .get_mut(&node.toposort_id())
+            .expect("node inserted into child_counts") += 1;
+    }
+
+    for node in &end_nodes {
+        if let Some(count) = child_counts.get_mut(&node.toposort_id()) {
+            *count -= 1;
+        }
+    }
+
+    let mut childless_nodes = Vec::with_capacity(end_nodes.len());
+    for node in &end_nodes {
+        if child_counts[&node.toposort_id()] == 0 {
+            childless_nodes.push(node.clone());
+        }
+    }
+
+    while let Some(node) = childless_nodes.pop() {
+        let parents = node.toposort_parents();
+        sorted_nodes.push(node);
+        for parent in parents {
+            let count = child_counts
+                .get_mut(&parent.toposort_id())
+                .expect("parent visited during counting");
+            if *count == 1 {
+                childless_nodes.push(parent);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    sorted_nodes.reverse();
+    sorted_nodes
+}

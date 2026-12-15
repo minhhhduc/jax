@@ -766,6 +766,44 @@ macro_rules! warn_deprecation_with_factory {
     ($id:expr, $message:expr, $stacklevel:expr, $factory:expr $(,)?) => {{ $crate::_src::deprecations::warn_with_error_factory($id, $message, $stacklevel, $factory) }};
 }
 
+/// Serialization for library tests that mutate the warning provider.
+///
+/// The provider state is process-global, mirroring CPython's process-wide
+/// `warnings` state, so parallel tests in one binary observe each other's
+/// filter, queue, and handler mutations. Serializing those tests and restoring
+/// the default state on drop keeps each test's observation deterministic
+/// without weakening the assertions, including after a panic.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::{Mutex, MutexGuard};
+
+    static WARNING_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) struct WarningStateGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl WarningStateGuard {
+        pub(crate) fn new() -> Self {
+            let lock = WARNING_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            super::reset_warning_filter();
+            super::clear_warning_handler();
+            super::clear_warnings();
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for WarningStateGuard {
+        fn drop(&mut self) {
+            super::reset_warning_filter();
+            super::clear_warning_handler();
+            super::clear_warnings();
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -773,9 +811,9 @@ mod tests {
 
     #[test]
     fn warning_handler_callback_runs_after_handler_lock_release() {
+        let _warning_state = test_support::WarningStateGuard::new();
         let callback_observed_unlocked = Arc::new(AtomicBool::new(false));
         let callback_observed_unlocked_for_handler = Arc::clone(&callback_observed_unlocked);
-        clear_warnings();
         set_warning_filter(WarningFilter::Always);
         install_warning_handler(Arc::new(move |_| {
             callback_observed_unlocked_for_handler
@@ -784,9 +822,6 @@ mod tests {
 
         warn_with_category("handler-lock-regression", "RuntimeWarning", 1_u8).unwrap();
 
-        clear_warning_handler();
-        reset_warning_filter();
-        clear_warnings();
         assert!(callback_observed_unlocked.load(Ordering::SeqCst));
     }
 }

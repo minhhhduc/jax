@@ -1,0 +1,332 @@
+use std::any::Any;
+use std::collections::BTreeMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::Arc;
+
+use indexmap::IndexMap;
+use jax::_src::api_util::{
+    FunctionSignature, HashableWithStrictTypeEquality, InternalFloatingPointError, ParameterKind,
+    ParameterSpec, WrapHashably, api_hook, argnums_partial, argnums_partial2, debug_info,
+    donation_vector, ensure_inbounds, ensure_index_tuple, ensure_str_tuple, flat_out_axes,
+    flatten_axes, flatten_fun, flatten_fun_nokwargs, infer_argnums_and_argnames,
+    prepend_static_args, rebase_donate_argnums, resolve_argnums,
+};
+use jax::_src::core::{CoreIrValue, JaxprTuple, SourceErrorClass};
+use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
+use jax::_src::tree_util::{PyTreeDef, PyTreeDict, PyTreeNone, PyTreeTuple, tree_flatten};
+
+fn hash_of<T: Hash>(v: &T) -> u64 {
+    let mut h = DefaultHasher::new();
+    v.hash(&mut h);
+    h.finish()
+}
+
+fn leaf_i64(v: &CoreIrValue) -> i64 {
+    *(&**v as &dyn Any).downcast_ref::<i64>().unwrap()
+}
+
+#[test]
+fn ensure_helpers_and_inbounds_work() {
+    assert_eq!(ensure_index_tuple(-1_isize), vec![-1]);
+    assert_eq!(ensure_index_tuple(&[0_isize, 2][..]), vec![0, 2]);
+    assert_eq!(ensure_str_tuple("alpha"), vec!["alpha".to_owned()]);
+    assert_eq!(
+        ensure_str_tuple(&["a", "b"][..]),
+        vec!["a".to_owned(), "b".to_owned()]
+    );
+
+    assert_eq!(
+        ensure_inbounds(false, 4, &[-1, 0, -4]).unwrap(),
+        vec![3, 0, 0]
+    );
+    assert_eq!(ensure_inbounds(true, 3, &[-5, 1, 9]).unwrap(), vec![1]);
+    let err = ensure_inbounds(false, 2, &[2]).unwrap_err();
+    assert_eq!(err.class, SourceErrorClass::ValueError);
+    assert!(err.message.contains("len(args) == 2"));
+}
+
+#[test]
+fn hashable_wrappers_enforce_type_and_identity() {
+    let h_i32 = HashableWithStrictTypeEquality::from_value(1_i32);
+    let h_i64 = HashableWithStrictTypeEquality::from_value(1_i64);
+    assert_ne!(h_i32, h_i64);
+    assert_eq!(h_i32, HashableWithStrictTypeEquality::from_value(1_i32));
+
+    struct UnhashableObj;
+    let u1 = Arc::new(UnhashableObj) as CoreIrValue;
+    let u2 = Arc::new(UnhashableObj) as CoreIrValue;
+    let w1 = WrapHashably::from_core_value(Arc::clone(&u1));
+    let w1_same = WrapHashably::from_core_value(Arc::clone(&u1));
+    let w2 = WrapHashably::from_core_value(u2);
+    assert!(!w1.is_hashable());
+    assert_eq!(w1, w1_same);
+    assert_ne!(w1, w2);
+
+    let w_int_a = WrapHashably::from_core_value(Arc::new(7_i64));
+    let w_int_b = WrapHashably::from_core_value(Arc::new(7_i64));
+    assert!(w_int_a.is_hashable());
+    assert_eq!(w_int_a, w_int_b);
+    assert_eq!(hash_of(&w_int_a), hash_of(&w_int_b));
+}
+
+#[test]
+fn flatten_fun_and_nokwargs_round_trip() {
+    let f_cb: WrappedCallable = Arc::new(|args, kwargs| {
+        let a_pair = (&*args[0] as &dyn Any)
+            .downcast_ref::<PyTreeTuple>()
+            .unwrap();
+        let x = leaf_i64(&a_pair.0[0]);
+        let y = leaf_i64(&a_pair.0[1]);
+        let scale = leaf_i64(&kwargs["scale"]);
+        let mut out_map = BTreeMap::new();
+        out_map.insert("sum".to_owned(), Arc::new((x + y) * scale) as CoreIrValue);
+        out_map.insert("diff".to_owned(), Arc::new(x - y) as CoreIrValue);
+        Ok(Arc::new(PyTreeDict(out_map)) as CoreIrValue)
+    });
+    let dbg = DebugInfo::new("jit", "f", None, ResultPaths::Unknown);
+    let wf = wrap_init("f", f_cb, None, dbg);
+
+    let mut kw_map = BTreeMap::new();
+    kw_map.insert("scale".to_owned(), Arc::new(3_i64) as CoreIrValue);
+    let example_args = Arc::new(PyTreeTuple(vec![Arc::new(PyTreeTuple(vec![
+        Arc::new(10_i64),
+        Arc::new(4_i64),
+    ]))])) as CoreIrValue;
+    let example_in = Arc::new(PyTreeTuple(vec![
+        example_args,
+        Arc::new(PyTreeDict(kw_map)),
+    ])) as CoreIrValue;
+    let (flat_in, in_tree) = tree_flatten(&example_in, None).unwrap();
+
+    let (wf_flat, out_tree_thunk) = flatten_fun(&wf, in_tree);
+    let out_val = wf_flat.call_wrapped(&flat_in, &IndexMap::new()).unwrap();
+    let out_leaves = (&*out_val as &dyn Any)
+        .downcast_ref::<JaxprTuple>()
+        .unwrap()
+        .items();
+    // dict keys sorted alphabetically: "diff" = 6, "sum" = 42
+    assert_eq!(leaf_i64(&out_leaves[0]), 6);
+    assert_eq!(leaf_i64(&out_leaves[1]), 42);
+    let out_tree_val = out_tree_thunk().unwrap();
+    let out_tree = out_tree_val.downcast_ref::<PyTreeDef>().unwrap();
+    assert_eq!(out_tree.num_leaves(), 2);
+
+    // No-kwargs variant
+    let f_nokw_cb: WrappedCallable = Arc::new(|args, _kwargs| {
+        let x = leaf_i64(&args[0]);
+        let y = leaf_i64(&args[1]);
+        Ok(Arc::new(PyTreeTuple(vec![Arc::new(x + y), Arc::new(x * y)])) as CoreIrValue)
+    });
+    let wf_nokw = wrap_init(
+        "g",
+        f_nokw_cb,
+        None,
+        DebugInfo::new("jit", "g", None, ResultPaths::Unknown),
+    );
+    let example_nokw = Arc::new(PyTreeTuple(vec![Arc::new(5_i64), Arc::new(6_i64)])) as CoreIrValue;
+    let (flat_nokw, in_tree_nokw) = tree_flatten(&example_nokw, None).unwrap();
+    let (wf_nokw_direct, _) = flatten_fun_nokwargs(&wf_nokw, in_tree_nokw.clone());
+    assert!(
+        wf_nokw_direct
+            .call_wrapped(&flat_nokw, &IndexMap::new())
+            .is_ok()
+    );
+    let (wf_nokw_flat, out_nokw_thunk) =
+        jax::macros::_src::api_util::flatten_fun_nokwargs!(&wf_nokw, in_tree_nokw);
+    let out_nokw = wf_nokw_flat
+        .call_wrapped(&flat_nokw, &IndexMap::new())
+        .unwrap();
+    let leaves_nokw = (&*out_nokw as &dyn Any)
+        .downcast_ref::<JaxprTuple>()
+        .unwrap()
+        .items();
+    assert_eq!(leaf_i64(&leaves_nokw[0]), 11);
+    assert_eq!(leaf_i64(&leaves_nokw[1]), 30);
+    assert!(out_nokw_thunk().is_ok());
+}
+
+#[test]
+fn argnums_partial_and_prepend_static_args_work() {
+    let cb: WrappedCallable = Arc::new(|args, kwargs| {
+        let a = leaf_i64(&args[0]);
+        let b = leaf_i64(&args[1]);
+        let c = leaf_i64(&args[2]);
+        let extra = kwargs.get("extra").map(leaf_i64).unwrap_or(0);
+        Ok(Arc::new(a * 100 + b * 10 + c + extra) as CoreIrValue)
+    });
+    let wf = wrap_init(
+        "f",
+        Arc::clone(&cb),
+        None,
+        DebugInfo::new("jit", "f", None, ResultPaths::Unknown),
+    );
+    let args: Vec<CoreIrValue> = vec![Arc::new(2_i64), Arc::new(5_i64), Arc::new(7_i64)];
+
+    let (wf_part, dyn_args) = argnums_partial(&wf, &[0, 2], &args, None, true).unwrap();
+    assert_eq!(dyn_args.len(), 2);
+    assert_eq!(leaf_i64(&dyn_args[0]), 2);
+    assert_eq!(leaf_i64(&dyn_args[1]), 7);
+    let res = wf_part.call_wrapped(&dyn_args, &IndexMap::new()).unwrap();
+    assert_eq!(leaf_i64(&res), 257);
+
+    // Reusing non-hashable static value without allow flag raises ValueError.
+    struct Opaque;
+    let bad_args: Vec<CoreIrValue> = vec![Arc::new(2_i64), Arc::new(Opaque)];
+    let err = argnums_partial(&wf, &[0], &bad_args, None, true).unwrap_err();
+    assert_eq!(err.class, SourceErrorClass::ValueError);
+    assert!(err.message.contains("Non-hashable static arguments"));
+
+    // Allowing non-hashable static arg succeeds.
+    assert!(argnums_partial(&wf, &[0], &bad_args, None, false).is_ok());
+
+    // argnums_partial2 on raw callable with kwargs
+    let mut kw = IndexMap::new();
+    kw.insert("extra".to_owned(), Arc::new(1000_i64) as CoreIrValue);
+    let (cb_part, dyn2) = argnums_partial2(cb, &[1], &args, kw).unwrap();
+    let res2 = cb_part(&dyn2, &IndexMap::new()).unwrap();
+    assert_eq!(leaf_i64(&res2), 1257);
+
+    // prepend_static_args
+    let wf_pre = prepend_static_args(&wf, vec![Arc::new(9_i64)]);
+    let res_pre = wf_pre
+        .call_wrapped(&[Arc::new(3_i64), Arc::new(4_i64)], &IndexMap::new())
+        .unwrap();
+    assert_eq!(leaf_i64(&res_pre), 934);
+}
+
+#[test]
+fn donation_and_axes_and_signature_helpers_work() {
+    assert_eq!(rebase_donate_argnums(&[3, 4], &[0, 1]).unwrap(), vec![1, 2]);
+    assert_eq!(
+        rebase_donate_argnums(&[], &[]).unwrap(),
+        Vec::<usize>::new()
+    );
+    let err = rebase_donate_argnums(&[1, 3], &[1]).unwrap_err();
+    assert_eq!(err.class, SourceErrorClass::ValueError);
+
+    // donation_vector with (args, kwargs)
+    let mut kw = BTreeMap::new();
+    kw.insert(
+        "y".to_owned(),
+        Arc::new(PyTreeTuple(vec![Arc::new(1_i64), Arc::new(2_i64)])) as CoreIrValue,
+    );
+    kw.insert("z".to_owned(), Arc::new(3_i64) as CoreIrValue);
+    let args_tuple = Arc::new(PyTreeTuple(vec![
+        Arc::new(10_i64),
+        Arc::new(PyTreeTuple(vec![Arc::new(20_i64), Arc::new(30_i64)])),
+    ])) as CoreIrValue;
+    let full = Arc::new(PyTreeTuple(vec![args_tuple, Arc::new(PyTreeDict(kw))])) as CoreIrValue;
+    let (_, in_tree) = tree_flatten(&full, None).unwrap();
+    let dv = donation_vector(&[1], &["y".to_owned()], &in_tree, true).unwrap();
+    // args[0]=1 leaf (false), args[1]=2 leaves (true, true), kw['y']=2 leaves (true, true), kw['z']=1 leaf (false)
+    assert_eq!(dv, vec![false, true, true, true, true, false]);
+
+    // flatten_axes with none_leaf_registry and prefix mismatch diagnostics
+    let val_tree = Arc::new(PyTreeTuple(vec![
+        Arc::new(PyTreeTuple(vec![Arc::new(1_i64), Arc::new(2_i64)])),
+        Arc::new(3_i64),
+    ])) as CoreIrValue;
+    let (_, val_td) = tree_flatten(&val_tree, None).unwrap();
+    let axis_tree =
+        Arc::new(PyTreeTuple(vec![Arc::new(0_i64), Arc::new(PyTreeNone)])) as CoreIrValue;
+    let flat_axes = flatten_axes("vmap in_axes", &val_td, &axis_tree, false, false).unwrap();
+    assert_eq!(flat_axes.len(), 3);
+    assert_eq!(leaf_i64(&flat_axes[0]), 0);
+    assert_eq!(leaf_i64(&flat_axes[1]), 0);
+    assert!(flat_axes[2].downcast_ref::<PyTreeNone>().is_some());
+
+    // Single-arg tuple hint when unwrapped non-leaf prefix passed
+    let single_arg_tree = Arc::new(PyTreeTuple(vec![Arc::new(PyTreeTuple(vec![
+        Arc::new(1_i64),
+        Arc::new(2_i64),
+    ]))])) as CoreIrValue;
+    let (_, single_td) = tree_flatten(&single_arg_tree, None).unwrap();
+    let bad_axis = Arc::new(PyTreeTuple(vec![Arc::new(0_i64), Arc::new(0_i64)])) as CoreIrValue;
+    let axis_err = flatten_axes("in_axes", &single_td, &bad_axis, false, true).unwrap_err();
+    assert_eq!(axis_err.class, SourceErrorClass::ValueError);
+    assert!(axis_err.message.contains("singleton tuple"));
+
+    // flat_out_axes
+    let wf_out = wrap_init(
+        "out_fn",
+        Arc::new(|args, _| {
+            Ok(Arc::new(PyTreeTuple(vec![
+                Arc::new(PyTreeTuple(vec![
+                    Arc::clone(&args[0]),
+                    Arc::clone(&args[0]),
+                ])),
+                Arc::clone(&args[0]),
+            ])) as CoreIrValue)
+        }),
+        None,
+        DebugInfo::new("pmap", "out_fn", None, ResultPaths::Unknown),
+    );
+    let out_spec =
+        Arc::new(PyTreeTuple(vec![Arc::new(0_i64), Arc::new(PyTreeNone)])) as CoreIrValue;
+    let (wf_flat_out, out_spec_thunk) = flat_out_axes(&wf_out, &out_spec).unwrap();
+    wf_flat_out
+        .call_wrapped(&[Arc::new(9_i64)], &IndexMap::new())
+        .unwrap();
+    let stored = out_spec_thunk().unwrap();
+    let stored_tuple = stored.downcast_ref::<PyTreeTuple>().unwrap();
+    assert_eq!(stored_tuple.0.len(), 3);
+    assert_eq!(leaf_i64(&stored_tuple.0[0]), 0);
+    assert_eq!(leaf_i64(&stored_tuple.0[1]), 0);
+    assert!(stored_tuple.0[2].downcast_ref::<PyTreeNone>().is_some());
+
+    // infer_argnums_and_argnames & resolve_argnums
+    let sig = FunctionSignature::new(vec![
+        ParameterSpec::new("pos_only", ParameterKind::PositionalOnly),
+        ParameterSpec::new("x", ParameterKind::PositionalOrKeyword),
+        ParameterSpec::new("y", ParameterKind::PositionalOrKeyword),
+        ParameterSpec::new("kw_only", ParameterKind::KeywordOnly),
+    ]);
+    let (nums, names) = infer_argnums_and_argnames(&sig, Some(&[-2]), None);
+    assert_eq!(nums, vec![-2]);
+    assert_eq!(names, vec!["y".to_owned()]);
+    let (nums2, names2) = infer_argnums_and_argnames(&sig, None, Some(&["x".to_owned()]));
+    assert_eq!(nums2, vec![1]);
+    assert_eq!(names2, vec!["x".to_owned()]);
+
+    let (d_nums, d_names, s_nums, s_names) =
+        resolve_argnums("my_fn", Some(&sig), Some(&[1]), None, Some(&[0]), None).unwrap();
+    assert_eq!(d_nums, vec![1]);
+    assert_eq!(d_names, vec!["x".to_owned()]);
+    assert_eq!(s_nums, vec![0]);
+    assert_eq!(s_names, Vec::<String>::new());
+
+    // Keyword validation error for positional-only param
+    let bad_kw = resolve_argnums(
+        "my_fn",
+        Some(&sig),
+        None,
+        None,
+        None,
+        Some(&["pos_only".to_owned()]),
+    )
+    .unwrap_err();
+    assert_eq!(bad_kw.class, SourceErrorClass::ValueError);
+    assert!(bad_kw.message.contains("positional-only"));
+
+    // debug_info with static_argnums masked out
+    let mut kw_dbg = IndexMap::new();
+    kw_dbg.insert("kw_only".to_owned(), Arc::new(99_i64) as CoreIrValue);
+    let dbg = debug_info(
+        "jit",
+        "my_fn at file.rs:1",
+        Some(&sig),
+        &[Arc::new(1_i64), Arc::new(2_i64), Arc::new(3_i64)],
+        &kw_dbg,
+        &[0],
+        &[],
+        ResultPaths::Unknown,
+    )
+    .unwrap();
+    let arg_names = dbg.arg_names().unwrap();
+    assert_eq!(arg_names.as_ref(), &["x", "y", "kw_only"]);
+
+    assert_eq!(api_hook(42, "jit"), 42);
+    let fp_err = InternalFloatingPointError::new("nan", "f32");
+    assert!(fp_err.to_string().contains("nan"));
+}

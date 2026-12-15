@@ -91,13 +91,18 @@ Do not introduce an all-purpose dynamic value container or type system without s
 - [ ] Inventory nanobind/CPython dependencies and distinguish existing C APIs from Python-only bindings. Do not assume PJRT C covers every required JAX operation.
 - [ ] Resolve Q-04 (first supported platform/backend) before claiming a working native build or native end-to-end gate. This decision does not gate independent Python-to-Rust translation; native C/C++ remains unchanged and native-only gaps stay explicit.
 - [ ] Specify exact library versions, target artifacts, exported symbols, struct/version checks, destruction order and error ownership before writing unsafe calls.
-- [ ] Use an existing independent native API where sufficient; otherwise plan a minimal C/C++ interface adapter preserving backend algorithms. Track every missing native capability.
+- [x] Use an existing independent native API where sufficient; otherwise plan a minimal C/C++ interface adapter preserving backend algorithms. Track every missing native capability. Configuration boundary (R-25/Q-08, PR #17): the algorithm lives in `jaxlib/native/config` behind a C ABI with Rust bindings in `jaxlib/config.rs`; upstream `jax/jaxlib/config.{h,cc}` is untouched because `/jax/` is an unversioned checkout. The Rust option registry provider remains open (issue #18).
 - [ ] Replace Python build orchestration with Rust/native build steps and verify dependency builds do not execute Python.
 - [ ] Test real native initialization, error propagation and resource release on the selected target. Mocks cannot satisfy this gate.
 
 ## Task 4: Implement core programs and transformations
 
 **Files:** `src/_src/core.rs`, upstream-corresponding tracing/linear utilities, `src/_src/interpreters/`, `src/_src/api.rs`, custom differentiation modules and tests; add files only as their queue contracts are ready.
+
+**Contract progress** (see `docs/migration/contracts/core-ir.md`):
+- Foundations / R-23 PyTree: `src/_src/traceback_util.rs` (`register_exclusion`, `filter_traceback`, `TracebackFilteringMode`, `api_boundary`), Rust PyTree layer in `src/_src/tree_util.rs` + `src/_src/tree.rs` + public `jax::{tree, tree_util}` (`PyTreeRegistry`, `PyTreeDef`, key-path traversal, `tree_map`, `tree_transpose`, `tree_broadcast`, `register_pytree_node`/`register_pytree_with_keys`/`register_static`, `PyTreeKeyPaths`), `src/_src/linear_util.rs` (`WrappedFun`, `wrap_init`, `annotate`, `transformation2`, `transformation_with_aux2`, `WrappedFunCache`), and `src/_src/ad_util.rs` (`Zero`, `SymbolicZero`, `add_jaxvals_p`, `stop_gradient_p`, `zeros_like_p`, `add_jaxvals`, `zeros_like_aval`, `zero_from_primal`) with macro facades and focused tests.
+- Core IR Slices A–C (`src/_src/core.rs`): `Var`/`DropVar`/`Literal`/`Atom`, `PrimitiveRef`, `AbstractValue`, `DebugInfo`, `Jaxpr`, `JaxprEqn`, `JaxprEqnContext` + provider and manager, `SourceInfo`/`new_source_info`, `resolve_input_effects`, `new_jaxpr_eqn`, `positional_effects`, `subst_input_effects`, `eqn_effects`, `Inline`, `shift_arg_names`, `join_effects`, `jaxpr_const_args`/`eqn_params_const_args`, and `eval_jaxpr`/`jaxpr_as_fun`.
+- Core IR Slice D (`src/_src/interpreters/partial_eval.rs` + `util::toposort`): `PartialVal`, `partition_pvals`, `JaxprTrace`, `JaxprTracer`, `new_eqn_recipe`, `tracers_to_jaxpr`, `make_jaxpr_effects`, `move_envvars`/`separate_consts`/`convert_constvars_jaxpr`, `trace_to_jaxpr_nounits`/`trace_to_subjaxpr_nounits_fwd`, `dce_jaxpr`/`dce_jaxpr_consts`/`dce_jaxpr_closed_call_rule`, and `DynamicJaxprTrace`/`DynamicJaxprTracer`/`JaxprStackFrame`/`TracingEqn`. Next: `interpreters/{ad,batching}.rs`, remaining `partial_eval` custom/remat rules, and `api_util.rs`.
 
 **Consumes:** verified foundation types and native contracts. **Produces:** Jaxpr/tracing/effects, AD, batching, partial evaluation, lowering and API behavior matching baseline semantics.
 
