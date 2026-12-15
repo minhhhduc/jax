@@ -88,6 +88,8 @@ fn inclusion_and_exclusion_prefixes_decide_user_frames() {
 
     assert!(!is_user_filename("ctx-test-excluded/internal.py"));
     assert!(is_user_filename("ctx-test-excluded/included/user.py"));
+    // The source inclusion regex always accepts `_test.py` files.
+    assert!(is_user_filename("ctx-test-excluded/internal_test.py"));
     assert!(is_user_filename("elsewhere/user.py"));
 
     assert!(excluded_paths().contains(&"ctx-test-excluded/".to_owned()));

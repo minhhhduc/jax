@@ -72,7 +72,7 @@ fn normalize_order_accepts_names_and_rejects_unknown_values() {
 
     let err = normalize_order(name("bogus")).unwrap_err();
     assert_eq!(err.class(), SourceErrorClass::ValueError);
-    assert_eq!(err.message(), "Invalid reduction order: 'bogus'.");
+    assert_eq!(err.message(), "Invalid reduction order: 'bogus'");
 }
 
 #[test]
@@ -144,6 +144,41 @@ fn pad_cast_and_ring_validate_their_fields() {
     assert_eq!(ring.split_axis, Some(1));
     let err = Ring::new(RingDirectionInput::Name("spiral".to_owned()), None).unwrap_err();
     assert_eq!(err.message(), "Invalid direction='spiral'.");
+}
+
+#[test]
+fn tile_validates_split_before_nested_orders() {
+    // Source `Tile.__post_init__` validates split first, then pad, then the
+    // nested inner/outer orders.
+    let err = Tile::new(
+        2,
+        name("bogus_inner"),
+        linear(),
+        SplitInput::Name("bogus_split".to_owned()),
+        PadModeInput::None,
+    )
+    .unwrap_err();
+    assert_eq!(err.message(), "Invalid split='bogus_split'.");
+
+    let err = Tile::new(
+        2,
+        name("bogus_inner"),
+        linear(),
+        SplitInput::Value(Split::Block),
+        PadModeInput::Name("bogus_pad".to_owned()),
+    )
+    .unwrap_err();
+    assert_eq!(err.message(), "Invalid pad='bogus_pad'.");
+
+    let err = Tile::new(
+        2,
+        name("bogus_inner"),
+        linear(),
+        SplitInput::Value(Split::Block),
+        PadModeInput::None,
+    )
+    .unwrap_err();
+    assert_eq!(err.message(), "Invalid reduction order: 'bogus_inner'");
 }
 
 #[test]

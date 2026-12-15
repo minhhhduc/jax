@@ -325,6 +325,24 @@ fn zipstar_transposes_pairs_of_trees() {
 
     assert_eq!(nones(2).len().unwrap(), 2);
     assert_eq!(flatten_list(vec![leaf(1), leaf(2)]).len().unwrap(), 2);
+
+    // Source `safe_zip` refuses mismatched component lengths.
+    let mismatched = FlatTree::Tuple(vec![
+        pair(1, 2),
+        FlatTree::Tuple(vec![FlatTree::Singleton(leaf(3))]),
+    ]);
+    let err = zipstar(&mismatched).unwrap_err();
+    assert_eq!(err.class(), SourceErrorClass::ValueError);
+    assert_eq!(
+        err.message(),
+        "safe_zip() argument 1 has length 1 but argument 0 has length 2. All lengths: (2, 1)"
+    );
+
+    // ... and refuses zero components instead of returning an empty tree.
+    let empty = FlatTree::Tuple(Vec::new());
+    let err = zipstar(&empty).unwrap_err();
+    assert_eq!(err.class(), SourceErrorClass::TypeError);
+    assert_eq!(err.message(), "safe_zip requires at least 1 argument");
 }
 
 #[test]

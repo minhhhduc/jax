@@ -142,7 +142,7 @@ fn unreduced_metadata_is_validated() {
     );
 
     let err = PartitionSpec::new(
-        vec![axis("u")],
+        vec![axis("u"), axis("x")],
         names(&["u"]),
         BTreeSet::new(),
         Some(UnreducedKind::Sum),
@@ -152,6 +152,12 @@ fn unreduced_metadata_is_validated() {
     assert!(
         err.message()
             .contains("partitions cannot overlap with unreduced axes")
+    );
+    // The message names the whole canonical partitions sequence.
+    assert!(
+        err.message().contains("Got partitions: ('u', 'x')"),
+        "{}",
+        err.message()
     );
 
     let err =

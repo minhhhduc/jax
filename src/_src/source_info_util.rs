@@ -953,11 +953,13 @@ pub fn included_paths() -> Vec<String> {
 
 /// Source `is_user_filename`.
 pub fn is_user_filename(filename: &str) -> bool {
-    let included = INCLUDED_PATHS
-        .lock()
-        .expect("source-info inclusion lock poisoned")
-        .iter()
-        .any(|prefix| filename.starts_with(prefix));
+    // The source inclusion regex always ends with a `_test.py$` alternative.
+    let included = filename.ends_with("_test.py")
+        || INCLUDED_PATHS
+            .lock()
+            .expect("source-info inclusion lock poisoned")
+            .iter()
+            .any(|prefix| filename.starts_with(prefix));
     if included {
         return true;
     }

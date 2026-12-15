@@ -642,7 +642,27 @@ pub fn nones(n: usize) -> FlatTree {
 /// Source `zipstar`.
 pub fn zipstar(ft: &FlatTree) -> Result<FlatTree, SourceError> {
     let parts = ft.unpack2()?;
-    let arity = parts.iter().map(Vec::len).min().unwrap_or(0);
+    if parts.is_empty() {
+        // Source `safe_zip()` with no arguments.
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "safe_zip requires at least 1 argument",
+        ));
+    }
+    let arity = parts[0].len();
+    if let Some(index) = parts.iter().position(|part| part.len() != arity) {
+        let lengths: Vec<String> = parts.iter().map(|part| part.len().to_string()).collect();
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "safe_zip() argument {index} has length {} but argument 0 has length {}. \
+                 All lengths: ({})",
+                parts[index].len(),
+                arity,
+                lengths.join(", ")
+            ),
+        ));
+    }
     let rows = (0..arity)
         .map(|index| FlatTree::Tuple(parts.iter().map(|part| part[index].clone()).collect()))
         .collect();

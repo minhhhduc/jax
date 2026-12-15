@@ -126,6 +126,16 @@ fn tuple_repr(names: &[String]) -> String {
     format!("({})", items.join(", "))
 }
 
+/// Source tuple repr for the canonical partitions sequence.
+fn partitions_tuple_repr(partitions: &[Partition]) -> String {
+    let items: Vec<String> = partitions.iter().map(partition_repr).collect();
+    if items.len() == 1 {
+        format!("({},)", items[0])
+    } else {
+        format!("({})", items.join(", "))
+    }
+}
+
 /// Python `set` repr for a deterministic, sorted rendering.
 fn set_repr(values: &BTreeSet<String>) -> String {
     if values.is_empty() {
@@ -498,14 +508,14 @@ fn check(
             ),
         ));
     }
+    let partitions_repr = partitions_tuple_repr(partitions);
     for partition in partitions {
         for axis in axis_names(partition) {
             if unreduced.contains(&axis) {
                 return Err(err(
                     SourceErrorClass::ValueError,
                     format!(
-                        "partitions cannot overlap with unreduced axes passed to PartitionSpec. Got partitions: {} and unreduced axes: {}",
-                        partition_repr(partition),
+                        "partitions cannot overlap with unreduced axes passed to PartitionSpec. Got partitions: {partitions_repr} and unreduced axes: {}",
                         set_repr(unreduced)
                     ),
                 ));
@@ -514,8 +524,7 @@ fn check(
                 return Err(err(
                     SourceErrorClass::ValueError,
                     format!(
-                        "partitions cannot overlap with reduced axes passed to PartitionSpec. Got partitions: {} and reduced axes: {}",
-                        partition_repr(partition),
+                        "partitions cannot overlap with reduced axes passed to PartitionSpec. Got partitions: {partitions_repr} and reduced axes: {}",
                         set_repr(reduced)
                     ),
                 ));
