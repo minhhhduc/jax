@@ -306,13 +306,39 @@ macro_rules! jaxpr_as_fun {
     ($closed_jaxpr:expr, $args:expr, $provider:expr $(,)?) => {{ $crate::_src::core::jaxpr_as_fun($closed_jaxpr, $args, $provider) }};
 }
 
+#[macro_export]
+macro_rules! abstract_token {
+    () => {{ $crate::_src::core::abstract_token() }};
+}
+
+#[macro_export]
+macro_rules! get_token_aval {
+    () => {{ $crate::_src::core::get_token_aval() }};
+}
+
+#[macro_export]
+macro_rules! primal_dtype_to_tangent_dtype {
+    ($dtype:expr $(,)?) => {{ $crate::_src::core::primal_dtype_to_tangent_dtype($dtype) }};
+}
+
+#[macro_export]
+macro_rules! check_eqn {
+    ($eqn:expr, $in_avals:expr, $provider:expr $(,)?) => {{ $crate::_src::core::check_eqn($eqn, $in_avals, $provider) }};
+}
+
+#[macro_export]
+macro_rules! check_jaxpr {
+    ($jaxpr:expr, $provider:expr $(,)?) => {{ $crate::_src::core::check_jaxpr($jaxpr, $provider) }};
+}
+
 pub use crate::{
-    _effect_free_abstract_eval, _generic_effectful_abstract_eval, add_explicit_mesh_axis_names,
-    add_spmd_axis_names, axis_frame, canonicalize_dim, canonicalize_shape, clean_up_dead_vars,
-    eval_jaxpr, extend_axis_env_nd, find_top_trace, gensym, get_axis_env, get_opaque_trace_state,
-    is_constant_dim, is_dim, is_symbolic_dim, jaxpr_as_fun, jaxprs_in_params, last_used,
-    mem_kind_to_space, mem_space_to_kind, nonempty_axis_env, opaque_trace_state, primitive,
-    primitive_abstract_eval, primitive_call_impl, primitive_def_abstract_eval,
+    _effect_free_abstract_eval, _generic_effectful_abstract_eval, abstract_token,
+    add_explicit_mesh_axis_names, add_spmd_axis_names, axis_frame, canonicalize_dim,
+    canonicalize_shape, check_eqn, check_jaxpr, clean_up_dead_vars, eval_jaxpr, extend_axis_env_nd,
+    find_top_trace, gensym, get_axis_env, get_opaque_trace_state, get_token_aval, is_constant_dim,
+    is_dim, is_symbolic_dim, jaxpr_as_fun, jaxprs_in_params, last_used, mem_kind_to_space,
+    mem_space_to_kind, nonempty_axis_env, opaque_trace_state, primal_dtype_to_tangent_dtype,
+    primitive, primitive_abstract_eval, primitive_call_impl, primitive_def_abstract_eval,
     primitive_def_effectful_abstract_eval, primitive_def_effectful_abstract_eval2,
     primitive_def_impl, primitive_get_abstract_eval, primitive_get_bind_params, primitive_get_impl,
     primitive_is_high, primitive_ref, primitive_to_lojax, remove_explicit_mesh_axis_names,
