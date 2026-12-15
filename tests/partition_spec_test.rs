@@ -175,6 +175,26 @@ fn unreduced_metadata_is_validated() {
 }
 
 #[test]
+fn unconstrained_sentinel_and_constructor_arguments() {
+    let unconstrained = PartitionSpec::new(
+        vec![PartitionSpec::unconstrained()],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(unconstrained.partitions(), &[Partition::Unconstrained]);
+    assert_eq!(unconstrained.repr(), "P(UNCONSTRAINED,)");
+
+    let spec = spec(vec![axis("x")], &["u"], &[], None);
+    let (partitions, unreduced, reduced, kind) = spec.new_args_ex();
+    assert_eq!(partitions, vec![Partition::Axis("x".to_owned())]);
+    assert_eq!(unreduced, names(&["u"]));
+    assert!(reduced.is_empty());
+    assert_eq!(kind, Some(UnreducedKind::Sum));
+}
+
+#[test]
 fn adding_specs_and_axis_names_follows_the_source_branches() {
     let left = spec(vec![axis("x")], &[], &[], None);
     let right = spec(vec![axis("y")], &[], &[], None);

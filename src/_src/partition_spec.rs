@@ -236,6 +236,29 @@ impl PartitionSpec {
         Ok(spec)
     }
 
+    /// Source `P.UNCONSTRAINED`: the sentinel partition entry.
+    pub const fn unconstrained() -> PartitionInput {
+        PartitionInput::Unconstrained
+    }
+
+    /// Source `__getnewargs_ex__`: the constructor arguments, without the
+    /// Python pickle machinery.
+    pub fn new_args_ex(
+        &self,
+    ) -> (
+        Vec<Partition>,
+        BTreeSet<String>,
+        BTreeSet<String>,
+        Option<UnreducedKind>,
+    ) {
+        (
+            self.partitions.clone(),
+            self.unreduced.clone(),
+            self.reduced.clone(),
+            self.unreduced_kind,
+        )
+    }
+
     pub fn partitions(&self) -> &[Partition] {
         &self.partitions
     }
