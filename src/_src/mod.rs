@@ -17,6 +17,7 @@ pub mod indexing;
 pub mod interpreters;
 pub mod lib;
 pub mod linear_util;
+pub mod literals;
 pub mod logging_config;
 pub mod lru_cache;
 pub mod mesh_utils;
