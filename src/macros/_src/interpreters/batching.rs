@@ -40,8 +40,22 @@ macro_rules! batching_batch_jaxpr_axes {
     }};
 }
 
+#[macro_export]
+macro_rules! batching_make_iota {
+    ($axis_size:expr, $prov:expr $(,)?) => {{ $crate::_src::interpreters::batching::make_iota($axis_size, $prov) }};
+}
+
+#[macro_export]
+macro_rules! batching_batch_subtrace_2 {
+    ($fun:expr, $parent:expr, $tag:expr, $axis_data:expr, $in_dims:expr, $in_vals:expr, $prov:expr $(,)?) => {{
+        $crate::_src::interpreters::batching::batch_subtrace_2(
+            $fun, $parent, $tag, $axis_data, $in_dims, $in_vals, $prov,
+        )
+    }};
+}
+
 pub use crate::{
     batching_batch_jaxpr as batch_jaxpr, batching_batch_jaxpr_axes as batch_jaxpr_axes,
-    batching_batch_subtrace as batch_subtrace,
-    batching_flatten_fun_for_vmap as flatten_fun_for_vmap,
+    batching_batch_subtrace as batch_subtrace, batching_batch_subtrace_2 as batch_subtrace_2,
+    batching_flatten_fun_for_vmap as flatten_fun_for_vmap, batching_make_iota as make_iota,
 };

@@ -13,10 +13,10 @@ use jax::_src::core::{
 use jax::_src::effects::Effects;
 use jax::_src::interpreters::batching::{
     AxisData, BatchDim, BatchProvider, BatchTrace, BatchTracer, OutAxisDest, SpecMatchError,
-    batch_jaxpr, batch_jaxpr2, batch_process_primitive, batch_subtrace, bdim_at_front,
-    bind_batch_primitive_with_parent, defbroadcasting, defreducer, defvectorized, from_elt,
-    is_vmappable, matchaxis, matchaxis_symzeros, merge_bdims, ref_accum_error, register_vmappable,
-    shared_cotangent_error, to_elt,
+    batch_jaxpr, batch_jaxpr2, batch_process_primitive, batch_subtrace, batch_subtrace_2,
+    bdim_at_front, bind_batch_primitive_with_parent, defbroadcasting, defreducer, defvectorized,
+    from_elt, is_vmappable, make_iota, matchaxis, matchaxis_symzeros, merge_bdims, ref_accum_error,
+    register_vmappable, shared_cotangent_error, to_elt, unregister_vmappable,
 };
 use jax::_src::interpreters::partial_eval::{DynamicJaxprTrace, DynamicJaxprTracer};
 use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
@@ -1255,4 +1255,76 @@ fn batch_jaxpr_stages_add_jaxvals_through_the_parent_trace() {
         tensor_ref(&eval_res[0]).data,
         vec![11.0, 22.0, 33.0, 14.0, 25.0, 36.0]
     );
+}
+
+/// Axis-size host type used to exercise the `make_iota` handler registry.
+#[derive(Clone, Debug)]
+struct CustomAxisSize(usize);
+
+static REGISTER_CUSTOM_AXIS_SIZE: Once = Once::new();
+
+fn ensure_custom_axis_size(prov: &TestBatchProvider) {
+    let _ = prov;
+    REGISTER_CUSTOM_AXIS_SIZE.call_once(|| {
+        register_vmappable(
+            TypeId::of::<CustomAxisSize>(),
+            Arc::new(|prov, trace, val, spec| to_elt(trace, val, spec, prov)),
+            Arc::new(|prov, trace, ax_sz, sum_match, idx, val, dest| {
+                let (elt, _) = from_elt(trace, ax_sz, sum_match, idx, val, dest, prov)?;
+                Ok(elt)
+            }),
+            Some(TypeId::of::<CustomAxisSize>()),
+            Some(Arc::new(|_prov, axis_size| {
+                let size = (&**axis_size as &dyn Any)
+                    .downcast_ref::<CustomAxisSize>()
+                    .expect("axis size type");
+                Ok(Arc::new(size.0 * 2) as CoreIrValue)
+            })),
+        );
+    });
+}
+
+#[test]
+fn make_iota_uses_registered_handlers_and_reports_the_missing_provider() {
+    let prov = TestBatchProvider::new(Vec::new());
+    ensure_custom_axis_size(&prov);
+    let axis_size: CoreIrValue = Arc::new(CustomAxisSize(4));
+    let iota = make_iota(&axis_size, &prov).unwrap();
+    assert_eq!(*iota.downcast_ref::<usize>().unwrap(), 8);
+
+    // `lax.iota` is unported: unmatched axis-size types report the provider.
+    let unmatched: CoreIrValue = Arc::new("four".to_owned());
+    match make_iota(&unmatched, &prov).unwrap_err() {
+        CoreIrError::UnsupportedProvider { operation } => assert_eq!(operation, "lax.iota"),
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
+#[test]
+fn unregister_vmappable_keeps_the_registration() {
+    ensure_custom_vmappable();
+    let custom = Arc::new(CustomVmappable(TensorVal::arc(vec![2], vec![1.0, 2.0]))) as CoreIrValue;
+    assert!(is_vmappable(&custom));
+    unregister_vmappable(TypeId::of::<CustomVmappable>());
+    assert!(is_vmappable(&custom));
+}
+
+#[test]
+fn batch_subtrace_2_returns_output_batch_dims() {
+    let prov = TestBatchProvider::new(Vec::new());
+    let axis_data = AxisData::new(Some("i".to_owned()), 2, None, None);
+    let x = TensorVal::arc(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let (outs, dims) = batch_subtrace_2(
+        |_trace, args| Ok(vec![Arc::clone(&args[0])]),
+        None,
+        TraceTag::new(),
+        axis_data,
+        &[BatchDim::Axis(0)],
+        &[x],
+        &prov,
+    )
+    .unwrap();
+    assert_eq!(dims, vec![BatchDim::Axis(0)]);
+    // The returned values are the unwrapped batch values, not the mapped avals.
+    assert_eq!(tensor_ref(&outs[0]).shape, vec![2, 3]);
 }
