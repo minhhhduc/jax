@@ -4463,6 +4463,236 @@ pub fn clean_up_dead_vars<V>(
     Ok(())
 }
 
+/// Output produced by binding one primitive during [`eval_jaxpr`].
+#[derive(Clone)]
+pub enum EvalOutput {
+    Single(CoreIrValue),
+    Multiple(Vec<CoreIrValue>),
+}
+
+/// Provider seam for primitive dispatch, type checking, and context scoping
+/// during [`eval_jaxpr`] and [`jaxpr_as_fun`].
+pub trait JaxprEvalProvider {
+    fn enable_checks(&self) -> bool {
+        false
+    }
+
+    fn typecheck(&self, _aval: &AbstractValueRef, _val: &CoreIrValue) -> Result<bool, CoreIrError> {
+        Ok(true)
+    }
+
+    fn current_name_stack(&self) -> crate::_src::source_info_util::NameStack {
+        crate::_src::source_info_util::NameStack::new()
+    }
+
+    fn enter_eqn_context(
+        &mut self,
+        _eqn: &JaxprEqn,
+        _source_info: &crate::_src::source_info_util::SourceInfo,
+    ) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    fn exit_eqn_context(&mut self, _eqn: &JaxprEqn) -> Result<(), SourceError> {
+        Ok(())
+    }
+
+    fn bind_primitive(
+        &mut self,
+        eqn: &JaxprEqn,
+        args: &[CoreIrValue],
+        bind_params: JaxprParams,
+        source_info: &crate::_src::source_info_util::SourceInfo,
+    ) -> Result<EvalOutput, CoreIrError>;
+}
+
+/// Source `eval_jaxpr`: evaluate `jaxpr` sequentially over equations with
+/// dead-variable cleanup and provider-scoped source/context handling.
+#[allow(clippy::mutable_key_type)]
+pub fn eval_jaxpr(
+    jaxpr: &Jaxpr,
+    consts: &[CoreIrValue],
+    args: &[CoreIrValue],
+    propagate_source_info: bool,
+    provider: &mut dyn JaxprEvalProvider,
+) -> Result<Vec<CoreIrValue>, JaxprError> {
+    let mut env: IndexMap<Var, CoreIrValue> = IndexMap::new();
+
+    let read = |atom: &Atom, env: &IndexMap<Var, CoreIrValue>| -> Result<CoreIrValue, JaxprError> {
+        match atom {
+            Atom::Literal(literal) => Ok(literal.val()),
+            Atom::Var(var) => env
+                .get(var)
+                .cloned()
+                .ok_or_else(|| JaxprError::Core(CoreIrError::KeyError { key: var.clone() })),
+        }
+    };
+
+    let write = |var: &Var,
+                 val: CoreIrValue,
+                 env: &mut IndexMap<Var, CoreIrValue>,
+                 provider: &dyn JaxprEvalProvider|
+     -> Result<(), JaxprError> {
+        if provider.enable_checks() {
+            let ok = provider
+                .typecheck(&var.aval(), &val)
+                .map_err(JaxprError::Core)?;
+            if !ok {
+                return Err(JaxprError::Assertion {
+                    message: "eval_jaxpr typecheck failed".to_owned(),
+                });
+            }
+        }
+        if !var.is_drop_var() {
+            env.insert(var.clone(), val);
+        }
+        Ok(())
+    };
+
+    let all_invars = jaxpr
+        .all_invars()
+        .read()
+        .expect("Jaxpr all_invars lock poisoned")
+        .clone();
+    let expected_inputs = consts.len() + args.len();
+    if all_invars.len() != expected_inputs {
+        return Err(JaxprError::Assertion {
+            message: format!(
+                "eval_jaxpr expected {} inputs (consts + args), got {}",
+                all_invars.len(),
+                expected_inputs
+            ),
+        });
+    }
+    for (var, val) in all_invars
+        .iter()
+        .zip(consts.iter().chain(args.iter()).cloned())
+    {
+        write(var, val, &mut env, provider)?;
+    }
+
+    let lu = last_used(jaxpr);
+    let eqns = jaxpr
+        .eqns()
+        .read()
+        .expect("Jaxpr eqns lock poisoned")
+        .clone();
+    for eqn in eqns {
+        let bind_params = eqn
+            .primitive()
+            .as_primitive()
+            .map(|prim| prim.get_bind_params(eqn.params()))
+            .unwrap_or_else(|| eqn.params());
+        let eqn_source_ref = eqn.source_info();
+        let eqn_si = (&*eqn_source_ref as &dyn Any)
+            .downcast_ref::<crate::_src::source_info_util::SourceInfo>()
+            .cloned()
+            .unwrap_or_else(crate::_src::source_info_util::new_source_info);
+        let name_stack = provider.current_name_stack() + eqn_si.name_stack().clone();
+        let traceback = if propagate_source_info {
+            eqn_si.traceback().cloned()
+        } else {
+            None
+        };
+        let scoped_source_info =
+            crate::_src::source_info_util::SourceInfo::new(traceback, name_stack);
+
+        let invars = eqn
+            .invars()
+            .read()
+            .expect("JaxprEqn invars lock poisoned")
+            .clone();
+        let mut in_vals = Vec::with_capacity(invars.len());
+        for invar in &invars {
+            in_vals.push(read(invar, &env)?);
+        }
+
+        provider
+            .enter_eqn_context(&eqn, &scoped_source_info)
+            .map_err(JaxprError::Source)?;
+        let bind_result = provider.bind_primitive(&eqn, &in_vals, bind_params, &scoped_source_info);
+        let exit_result = provider.exit_eqn_context(&eqn);
+        let ans = match bind_result {
+            Ok(ans) => {
+                exit_result.map_err(JaxprError::Source)?;
+                ans
+            }
+            Err(error) => {
+                let _ = exit_result;
+                return Err(JaxprError::Core(error));
+            }
+        };
+
+        let outvars = eqn
+            .outvars()
+            .read()
+            .expect("JaxprEqn outvars lock poisoned")
+            .clone();
+        if eqn.primitive().multiple_results() {
+            let EvalOutput::Multiple(vals) = ans else {
+                return Err(JaxprError::Assertion {
+                    message: "multiple_results primitive must return EvalOutput::Multiple"
+                        .to_owned(),
+                });
+            };
+            if vals.len() != outvars.len() {
+                return Err(JaxprError::Assertion {
+                    message: format!(
+                        "multiple_results primitive returned {} values for {} outvars",
+                        vals.len(),
+                        outvars.len()
+                    ),
+                });
+            }
+            for (outvar, val) in outvars.iter().zip(vals) {
+                write(outvar, val, &mut env, provider)?;
+            }
+        } else {
+            let EvalOutput::Single(val) = ans else {
+                return Err(JaxprError::Assertion {
+                    message: "single-result primitive must return EvalOutput::Single".to_owned(),
+                });
+            };
+            if outvars.len() != 1 {
+                return Err(JaxprError::Assertion {
+                    message: format!(
+                        "single-result primitive expected 1 outvar, got {}",
+                        outvars.len()
+                    ),
+                });
+            }
+            write(&outvars[0], val, &mut env, provider)?;
+        }
+
+        clean_up_dead_vars(&eqn, &mut env, &lu).map_err(JaxprError::Core)?;
+    }
+
+    let outvars = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .clone();
+    let mut outputs = Vec::with_capacity(outvars.len());
+    for outvar in &outvars {
+        outputs.push(read(outvar, &env)?);
+    }
+    Ok(outputs)
+}
+
+/// Source `jaxpr_as_fun`: evaluate a closed `Jaxpr` with its attached constants.
+pub fn jaxpr_as_fun(
+    closed_jaxpr: &Jaxpr,
+    args: &[CoreIrValue],
+    provider: &mut dyn JaxprEvalProvider,
+) -> Result<Vec<CoreIrValue>, JaxprError> {
+    let consts = closed_jaxpr
+        .consts()
+        .read()
+        .expect("Jaxpr consts lock poisoned")
+        .clone();
+    eval_jaxpr(closed_jaxpr, &consts, args, true, provider)
+}
+
 #[derive(Clone)]
 struct JaxprInner {
     all_invars: SharedList<Var>,

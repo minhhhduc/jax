@@ -4,12 +4,13 @@ use std::fmt;
 use std::sync::{Arc, Mutex};
 
 use jax::_src::core::{
-    AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, DropVar, FlatTreeProvider,
-    Inline, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext, JaxprEqnContextManager,
-    JaxprEqnContextProvider, JaxprEqnContextStateProvider, Literal, SourceError, SourceErrorClass,
-    Var, VarNameContext, eqn_effects, eqn_params_const_args, gensym, jaxpr_const_args,
-    join_effects, new_jaxpr_eqn, positional_effects, primitive, primitive_ref,
-    resolve_input_effects, shift_arg_names, subst_input_effects, update_xla_metadata_with,
+    AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, DropVar, EvalOutput,
+    FlatTreeProvider, Inline, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext,
+    JaxprEqnContextManager, JaxprEqnContextProvider, JaxprEqnContextStateProvider,
+    JaxprEvalProvider, Literal, SourceError, SourceErrorClass, Var, VarNameContext, eqn_effects,
+    eqn_params_const_args, eval_jaxpr, gensym, jaxpr_as_fun, jaxpr_const_args, join_effects,
+    new_jaxpr_eqn, positional_effects, primitive, primitive_ref, resolve_input_effects,
+    shift_arg_names, subst_input_effects, update_xla_metadata_with,
 };
 use jax::_src::core::{JaxprConstArgsProvider, JaxprParams};
 use jax::_src::effects::{Effect, EffectValue, Effects, JaxprInputEffectClass};
@@ -1050,4 +1051,214 @@ fn eqn_params_const_args_is_empty_without_parameter_jaxprs() {
         eqn_params_const_args(&params, &ConstArgsProvider { simplified: true }).expect("scan");
 
     assert!(args.is_empty());
+}
+
+struct RecordingEvalProvider {
+    checks: bool,
+    reject_type: bool,
+    ambient_stack: jax::_src::source_info_util::NameStack,
+    events: Vec<String>,
+    fail_on_prim: Option<&'static str>,
+}
+
+impl RecordingEvalProvider {
+    fn new(checks: bool) -> Self {
+        Self {
+            checks,
+            reject_type: false,
+            ambient_stack: new_name_stack_with_name("ambient"),
+            events: Vec::new(),
+            fail_on_prim: None,
+        }
+    }
+}
+
+impl JaxprEvalProvider for RecordingEvalProvider {
+    fn enable_checks(&self) -> bool {
+        self.checks
+    }
+
+    fn typecheck(&self, _aval: &AbstractValueRef, _val: &CoreIrValue) -> Result<bool, CoreIrError> {
+        Ok(!self.reject_type)
+    }
+
+    fn current_name_stack(&self) -> jax::_src::source_info_util::NameStack {
+        self.ambient_stack.clone()
+    }
+
+    fn enter_eqn_context(
+        &mut self,
+        eqn: &jax::_src::core::JaxprEqn,
+        source_info: &SourceInfo,
+    ) -> Result<(), SourceError> {
+        let name = eqn.primitive().name()?;
+        let has_tb = source_info.traceback().is_some();
+        self.events.push(format!(
+            "enter:{name}:{}:tb={has_tb}",
+            source_info.name_stack()
+        ));
+        Ok(())
+    }
+
+    fn exit_eqn_context(&mut self, eqn: &jax::_src::core::JaxprEqn) -> Result<(), SourceError> {
+        let name = eqn.primitive().name()?;
+        self.events.push(format!("exit:{name}"));
+        Ok(())
+    }
+
+    fn bind_primitive(
+        &mut self,
+        eqn: &jax::_src::core::JaxprEqn,
+        args: &[CoreIrValue],
+        _bind_params: JaxprParams,
+        _source_info: &SourceInfo,
+    ) -> Result<EvalOutput, CoreIrError> {
+        let name = eqn.primitive().name().expect("prim name");
+        if self.fail_on_prim == Some(name.as_str()) {
+            return Err(CoreIrError::ValueError {
+                message: "boom".to_owned(),
+            });
+        }
+        match name.as_str() {
+            "add_const" => {
+                let a = *as_any(&args[0]).downcast_ref::<i64>().unwrap();
+                let b = *as_any(&args[1]).downcast_ref::<i64>().unwrap();
+                Ok(EvalOutput::Single(Arc::new(a + b)))
+            }
+            "split_pair" => {
+                let v = *as_any(&args[0]).downcast_ref::<i64>().unwrap();
+                Ok(EvalOutput::Multiple(vec![
+                    Arc::new(v * 2),
+                    Arc::new(v + 10),
+                ]))
+            }
+            other => Err(CoreIrError::ValueError {
+                message: format!("unexpected prim {other}"),
+            }),
+        }
+    }
+}
+
+#[test]
+fn eval_jaxpr_and_jaxpr_as_fun_preserve_scoping_cleanup_dropvar_and_macros() {
+    let runtime = NoChecks;
+    let ctx = JaxprEqnContext::new(&context_provider()).expect("ctx");
+    let c0 = Var::new(TestAval { label: "i64[]" });
+    let x = Var::new(TestAval { label: "i64[]" });
+    let mid = Var::new(TestAval { label: "i64[]" });
+    let dead = DropVar::new(TestAval { label: "i64[]" }).as_var();
+    let out = Var::new(TestAval { label: "i64[]" });
+
+    let lit = Literal::new(
+        Arc::new(3_i64),
+        AbstractValueRef::new(TestAval { label: "i64[]" }),
+    );
+    let si = SourceInfo::new(
+        Some(Arc::new("tb-token")),
+        new_name_stack_with_name("local"),
+    );
+
+    let add_prim = primitive("add_const");
+    let split_prim = primitive("split_pair");
+    split_prim.set_multiple_results(true);
+
+    let e0 = new_jaxpr_eqn(
+        vec![Atom::Var(c0.clone()), Atom::Var(x.clone())],
+        vec![mid.clone()],
+        primitive_ref(&add_prim),
+        indexmap::IndexMap::new(),
+        Effects::new(),
+        Some(si),
+        ctx.clone(),
+    );
+    let e1 = new_jaxpr_eqn(
+        vec![Atom::Var(mid)],
+        vec![dead, out.clone()],
+        primitive_ref(&split_prim),
+        indexmap::IndexMap::new(),
+        Effects::new(),
+        None,
+        ctx,
+    );
+    let jaxpr = Jaxpr::new_normal(
+        &runtime,
+        vec![c0],
+        vec![x],
+        vec![Atom::Var(out), Atom::Literal(lit)],
+        vec![e0, e1],
+        Effects::new(),
+        Some(DebugInfo::new("jit", "f", None, ResultPaths::Unknown)),
+        false,
+        Some(vec![Arc::new(5_i64)]),
+    )
+    .expect("jaxpr");
+
+    // jaxpr_as_fun forwards attached consts and propagates source info.
+    let mut provider = RecordingEvalProvider::new(true);
+    let outs = jaxpr_as_fun(&jaxpr, &[Arc::new(7_i64)], &mut provider).expect("eval");
+    assert_eq!(outs.len(), 2);
+    assert_eq!(
+        *as_any(&outs[0]).downcast_ref::<i64>().unwrap(),
+        (5 + 7) + 10
+    );
+    assert_eq!(*as_any(&outs[1]).downcast_ref::<i64>().unwrap(), 3);
+    assert_eq!(
+        provider.events,
+        vec![
+            "enter:add_const:ambient/local:tb=true",
+            "exit:add_const",
+            "enter:split_pair:ambient:tb=false",
+            "exit:split_pair",
+        ]
+    );
+
+    // propagate_source_info = false suppresses traceback while keeping name stack.
+    let mut no_tb = RecordingEvalProvider::new(false);
+    let macro_outs = jax::macros::_src::core::eval_jaxpr!(
+        &jaxpr,
+        &[Arc::new(5_i64)],
+        &[Arc::new(7_i64)],
+        false,
+        &mut no_tb,
+    )
+    .expect("macro eval");
+    assert_eq!(*as_any(&macro_outs[0]).downcast_ref::<i64>().unwrap(), 22);
+    assert_eq!(no_tb.events[0], "enter:add_const:ambient/local:tb=false");
+
+    let fun_macro_outs = jax::macros::_src::core::jaxpr_as_fun!(
+        &jaxpr,
+        &[Arc::new(7_i64)],
+        &mut RecordingEvalProvider::new(false),
+    )
+    .expect("jaxpr_as_fun macro");
+    assert_eq!(
+        *as_any(&fun_macro_outs[0]).downcast_ref::<i64>().unwrap(),
+        22
+    );
+
+    // Context exit still runs when bind_primitive fails.
+    let mut failing = RecordingEvalProvider::new(false);
+    failing.fail_on_prim = Some("add_const");
+    let err = eval_jaxpr(
+        &jaxpr,
+        &[Arc::new(5_i64)],
+        &[Arc::new(7_i64)],
+        true,
+        &mut failing,
+    )
+    .unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+    assert_eq!(
+        failing.events,
+        vec!["enter:add_const:ambient/local:tb=true", "exit:add_const",]
+    );
+
+    // enable_checks triggers typecheck failure.
+    let mut bad_type = RecordingEvalProvider::new(true);
+    bad_type.reject_type = true;
+    let type_err = jaxpr_as_fun(&jaxpr, &[Arc::new(7_i64)], &mut bad_type).unwrap_err();
+    assert_eq!(
+        type_err.source_class(),
+        Some(SourceErrorClass::AssertionError)
+    );
 }
