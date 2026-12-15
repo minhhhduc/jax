@@ -27,7 +27,7 @@ use super::effects::{
 };
 use super::linear_util::{DebugInfo, DebugInfoReplacement};
 use super::pretty_printer::{self as pp, Doc};
-use super::tree_util::PyTreeAuxValue;
+use super::tree_util::{PyTreeAuxValue, PyTreeTuple};
 pub use jax_macros::dataclass;
 
 /// An owned value passed through an abstract-value provider boundary.
@@ -7425,4 +7425,237 @@ pub fn min_dim(d1: &BigInt, d2: &BigInt) -> BigInt {
 /// Source `max_dim` for constant dimensions.
 pub fn max_dim(d1: &BigInt, d2: &BigInt) -> BigInt {
     if d1 >= d2 { d1.clone() } else { d2.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// ShapedArray
+// ---------------------------------------------------------------------------
+
+use super::dtypes::{DType, short_dtype_name};
+
+/// Source `ShapedArray`: the standard concrete abstract value.
+///
+/// Sharding is a provider-owned handle in this port; `None` is the source
+/// "unsharded / inferred" state. `str_short` therefore renders the dtype and
+/// shape only, without mesh/spec/axis-type suffixes.
+#[derive(Clone, Debug)]
+pub struct ShapedArray {
+    shape: Vec<BigInt>,
+    dtype: DType,
+    weak_type: bool,
+    sharding: Option<CoreIrValue>,
+    manual_axis_type: Option<CoreIrValue>,
+}
+
+impl ShapedArray {
+    pub fn new(shape: Vec<BigInt>, dtype: DType, weak_type: bool) -> Self {
+        Self {
+            shape,
+            dtype,
+            weak_type,
+            sharding: None,
+            manual_axis_type: None,
+        }
+    }
+
+    pub fn shape(&self) -> &[BigInt] {
+        &self.shape
+    }
+
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+
+    pub fn weak_type(&self) -> bool {
+        self.weak_type
+    }
+
+    pub fn sharding(&self) -> Option<&CoreIrValue> {
+        self.sharding.as_ref()
+    }
+
+    pub fn manual_axis_type(&self) -> Option<&CoreIrValue> {
+        self.manual_axis_type.as_ref()
+    }
+
+    /// Source `update`: unspecified components keep their current value.
+    pub fn update(
+        &self,
+        shape: Option<Vec<BigInt>>,
+        dtype: Option<DType>,
+        weak_type: Option<bool>,
+        sharding: Option<Option<CoreIrValue>>,
+    ) -> Self {
+        Self {
+            shape: shape.unwrap_or_else(|| self.shape.clone()),
+            dtype: dtype.unwrap_or(self.dtype),
+            weak_type: weak_type.unwrap_or(self.weak_type),
+            sharding: sharding.unwrap_or_else(|| self.sharding.clone()),
+            manual_axis_type: self.manual_axis_type.clone(),
+        }
+    }
+
+    /// Source `str_short` for the unsharded representation.
+    fn short_str(&self, short_dtypes: bool) -> String {
+        let dims: Vec<String> = self.shape.iter().map(ToString::to_string).collect();
+        let dtype = if short_dtypes {
+            short_dtype_name(self.dtype)
+        } else {
+            self.dtype.to_string().replace("void", "float0")
+        };
+        format!("{dtype}[{}]", dims.join(","))
+    }
+}
+
+impl AbstractValue for ShapedArray {
+    fn concrete_type_id(&self) -> Option<TypeId> {
+        Some(TypeId::of::<ShapedArray>())
+    }
+
+    fn str_short(&self, short_dtypes: bool, _mesh_axis_types: bool) -> Result<String, SourceError> {
+        Ok(self.short_str(short_dtypes))
+    }
+
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok(format!("ShapedArray({})", self.short_str(false)))
+    }
+
+    fn update(&self, kwargs: &[(String, CoreIrValue)]) -> Result<AbstractValueRef, CoreIrError> {
+        let mut shape = None;
+        let mut dtype = None;
+        let mut weak_type = None;
+        let mut sharding = None;
+        for (key, value) in kwargs {
+            match key.as_str() {
+                "shape" => {
+                    let tuple = (&**value as &dyn Any).downcast_ref::<PyTreeTuple>();
+                    let items = tuple
+                        .map(|tuple| tuple.0.clone())
+                        .unwrap_or_else(|| vec![Arc::clone(value)]);
+                    let mut dims = Vec::with_capacity(items.len());
+                    for item in items {
+                        dims.push(bigint_from_value(&item)?);
+                    }
+                    shape = Some(dims);
+                }
+                "dtype" => {
+                    dtype = Some(dtype_from_value(value)?);
+                }
+                "weak_type" => {
+                    weak_type = (&**value as &dyn Any).downcast_ref::<bool>().copied();
+                }
+                "sharding" => {
+                    sharding = Some(Some(Arc::clone(value)));
+                }
+                other => {
+                    return Err(CoreIrError::ValueError {
+                        message: format!("unexpected ShapedArray update keyword {other}"),
+                    });
+                }
+            }
+        }
+        Ok(AbstractValueRef::new(
+            self.update(shape, dtype, weak_type, sharding),
+        ))
+    }
+
+    fn update_weak_type(&self, weak_type: bool) -> Option<AbstractValueRef> {
+        Some(AbstractValueRef::new(self.update(
+            None,
+            None,
+            Some(weak_type),
+            None,
+        )))
+    }
+}
+
+fn bigint_from_value(value: &CoreIrValue) -> Result<BigInt, CoreIrError> {
+    let any = &**value as &dyn Any;
+    if let Some(value) = any.downcast_ref::<BigInt>() {
+        return Ok(value.clone());
+    }
+    if let Some(value) = any.downcast_ref::<i64>() {
+        return Ok(BigInt::from(*value));
+    }
+    if let Some(value) = any.downcast_ref::<usize>() {
+        return Ok(BigInt::from(*value));
+    }
+    Err(CoreIrError::ValueError {
+        message: "shape dimension is not an integer".to_owned(),
+    })
+}
+
+fn dtype_from_value(value: &CoreIrValue) -> Result<DType, CoreIrError> {
+    let any = &**value as &dyn Any;
+    if let Some(dtype) = any.downcast_ref::<DType>() {
+        return Ok(*dtype);
+    }
+    Err(CoreIrError::ValueError {
+        message: "dtype value is not a DType".to_owned(),
+    })
+}
+
+impl PartialEq for ShapedArray {
+    fn eq(&self, other: &Self) -> bool {
+        self.shape == other.shape
+            && self.dtype == other.dtype
+            && self.weak_type == other.weak_type
+            && match (&self.sharding, &other.sharding) {
+                (None, None) => true,
+                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+                _ => false,
+            }
+    }
+}
+
+impl Eq for ShapedArray {}
+
+impl Hash for ShapedArray {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.shape.hash(state);
+        self.dtype.hash(state);
+        self.weak_type.hash(state);
+        if let Some(sharding) = &self.sharding {
+            (Arc::as_ptr(sharding) as *const () as usize).hash(state);
+        }
+    }
+}
+
+/// Source `mapped_aval` for a single integer axis: removes that axis and checks
+/// the mapped size.
+pub fn mapped_aval(
+    size: usize,
+    axis: usize,
+    aval: &ShapedArray,
+) -> Result<ShapedArray, CoreIrError> {
+    let mut shape = aval.shape().to_vec();
+    if axis >= shape.len() {
+        return Err(CoreIrError::ValueError {
+            message: format!("axis {axis} out of bounds for rank {}", shape.len()),
+        });
+    }
+    let expected = shape[axis].clone();
+    if expected != BigInt::from(size) {
+        return Err(CoreIrError::ValueError {
+            message: format!("mapped axis size {expected} does not match the batch size {size}"),
+        });
+    }
+    shape.remove(axis);
+    Ok(aval.update(Some(shape), None, None, None))
+}
+
+/// Source `unmapped_aval` for a single integer axis: inserts the mapped axis.
+pub fn unmapped_aval(
+    size: usize,
+    axis: usize,
+    aval: &ShapedArray,
+) -> Result<ShapedArray, CoreIrError> {
+    let mut shape = aval.shape().to_vec();
+    if axis > shape.len() {
+        return Err(CoreIrError::ValueError {
+            message: format!("axis {axis} out of bounds for rank {}", shape.len()),
+        });
+    }
+    shape.insert(axis, BigInt::from(size));
+    Ok(aval.update(Some(shape), None, None, None))
 }
