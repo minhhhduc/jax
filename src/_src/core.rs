@@ -750,7 +750,7 @@ pub fn escaped_tracer_error(
     if let Some(detail) = detail.filter(|text| !text.is_empty()) {
         msg.push_str(&format!("\nDetail: {detail}"));
     }
-    SourceError::new(SourceErrorClass::UnexpectedTracerError, msg)
+    crate::_src::errors::unexpected_tracer_error(msg)
 }
 
 /// An error from a source protocol, retaining its class and cause.
