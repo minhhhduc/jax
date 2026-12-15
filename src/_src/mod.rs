@@ -28,6 +28,7 @@ pub mod pretty_printer;
 pub mod reduction_order;
 pub mod source_info_util;
 pub mod sourcemap;
+pub mod test_warning_util;
 pub mod traceback_util;
 pub mod tree;
 pub mod tree_util;
