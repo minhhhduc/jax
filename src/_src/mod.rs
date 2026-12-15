@@ -8,6 +8,7 @@ pub mod compilation_cache_interface;
 pub mod config;
 pub mod core;
 pub mod custom_api_util;
+pub mod custom_derivatives;
 pub mod deprecations;
 pub mod dtypes;
 pub mod effects;
