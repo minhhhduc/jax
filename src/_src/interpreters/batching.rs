@@ -464,8 +464,10 @@ pub type FromEltHandler = Arc<
         + Sync,
 >;
 
+/// Source `MakeIotaHandler`: receives the axis-size value, not a converted
+/// integer, so custom axis-size types keep their identity.
 pub type MakeIotaHandler =
-    Arc<dyn Fn(&dyn BatchProvider, usize) -> Result<CoreIrValue, CoreIrError> + Send + Sync>;
+    Arc<dyn Fn(&dyn BatchProvider, &CoreIrValue) -> Result<CoreIrValue, CoreIrError> + Send + Sync>;
 
 struct VmappableEntry {
     to_elt: ToEltHandler,
@@ -505,6 +507,33 @@ pub fn register_vmappable(
         };
         drop(old_iota);
     }
+}
+
+/// Source `unregister_vmappable`: the source body is `pass`; registration is
+/// intentionally permanent, so this is a documented no-op.
+pub fn unregister_vmappable(_data_type: TypeId) {}
+
+/// Source `make_iota`: use a registered axis-size handler, otherwise build the
+/// source `lax.iota('int32', int(axis_size))`.
+///
+/// `lax` primitives are not ported, so an unmatched axis-size type reports the
+/// missing provider instead of inventing an index array.
+pub fn make_iota(
+    axis_size: &CoreIrValue,
+    provider: &dyn BatchProvider,
+) -> Result<CoreIrValue, CoreIrError> {
+    let type_id = (&**axis_size as &dyn Any).type_id();
+    let handler = MAKE_IOTA_HANDLERS
+        .read()
+        .expect("make_iota_handlers lock poisoned")
+        .get(&type_id)
+        .map(Arc::clone);
+    if let Some(handler) = handler {
+        return handler(provider, axis_size);
+    }
+    Err(CoreIrError::UnsupportedProvider {
+        operation: "lax.iota",
+    })
 }
 
 pub fn is_vmappable(x: &CoreIrValue) -> bool {
@@ -1666,6 +1695,50 @@ where
     let mut out_dims = Vec::with_capacity(outs.len());
     for v in &outs {
         let (val, dim) = owner.to_batch_info(v);
+        out_vals.push(val);
+        out_dims.push(dim);
+    }
+    Ok((out_vals, out_dims))
+}
+
+/// Source `batch_subtrace_2`: like [`batch_subtrace`] but returns the output
+/// batch dims instead of storing them in an auxiliary slot.
+///
+/// The port has no current-trace stack, so the parent trace is explicit.
+pub fn batch_subtrace_2<F>(
+    fun: F,
+    parent_trace: Option<&CoreIrValue>,
+    tag: TraceTag,
+    axis_data: AxisData,
+    in_dims: &[BatchDim],
+    in_vals: &[CoreIrValue],
+    provider: &dyn BatchProvider,
+) -> Result<(Vec<CoreIrValue>, Vec<BatchDim>), CoreIrError>
+where
+    F: FnOnce(&TraceRef<BatchTrace>, &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>,
+{
+    let trace = BatchTrace::new(parent_trace.cloned(), tag, axis_data);
+    let src = provider.current_source_info();
+    let mut in_tracers = Vec::with_capacity(in_vals.len());
+    for (x, dim) in in_vals.iter().zip(in_dims.iter()) {
+        if dim.is_not_mapped() {
+            in_tracers.push(Arc::clone(x));
+        } else {
+            in_tracers.push(Arc::new(BatchTracer::new(
+                &trace,
+                Arc::clone(x),
+                dim.clone(),
+                Some(src.clone()),
+                provider,
+            )?));
+        }
+    }
+    let outs = fun(&trace, &in_tracers)?;
+    let owner = trace.owner();
+    let mut out_vals = Vec::with_capacity(outs.len());
+    let mut out_dims = Vec::with_capacity(outs.len());
+    for value in &outs {
+        let (val, dim) = owner.to_batch_info(value);
         out_vals.push(val);
         out_dims.push(dim);
     }
