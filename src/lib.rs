@@ -5,6 +5,7 @@ pub mod _src;
 pub mod array;
 pub mod avals;
 pub mod experimental;
+pub mod lax;
 pub mod macros;
 pub mod monitoring;
 pub mod stages;

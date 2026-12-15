@@ -15,6 +15,7 @@ pub mod deprecations;
 pub mod dtypes;
 pub mod flattree;
 pub mod interpreters;
+pub mod lax;
 pub mod lib;
 pub mod linear_util;
 pub mod mesh_utils;
