@@ -4,6 +4,7 @@ pub mod abstract_arrays;
 pub mod ad_util;
 pub mod api;
 pub mod api_util;
+pub mod array;
 pub mod avals;
 pub mod compilation_cache_interface;
 pub mod config;

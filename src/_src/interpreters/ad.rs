@@ -392,26 +392,76 @@ pub fn typeof_core(
     PartialEvalValueProvider::typeof_val(provider, val)
 }
 
-fn detect_ad_parent_trace(values: &[CoreIrValue]) -> Option<CoreIrValue> {
-    for val in values {
-        let any_ref: &dyn Any = &**val;
-        if let Some(t) = any_ref.downcast_ref::<JVPTracer>() {
-            return Some(Arc::new(t.trace().clone()));
-        }
-        if let Some(t) = any_ref.downcast_ref::<LinearizeTracer>() {
-            return Some(Arc::new(t.trace().clone()));
-        }
-        if let Some(t) = any_ref.downcast_ref::<partial_eval::DynamicJaxprTracer>() {
-            return Some(Arc::new(t.trace().clone()));
-        }
-        if let Some(t) = any_ref.downcast_ref::<partial_eval::JaxprTracer>() {
-            return Some(Arc::new(t.trace().clone()));
-        }
-        if let Some(t) = any_ref.downcast_ref::<super::batching::BatchTracer>() {
-            return Some(Arc::new(t.trace().clone()));
-        }
+fn trace_parent(trace: &CoreIrValue) -> Option<&CoreIrValue> {
+    let any_ref: &dyn Any = &**trace;
+    if let Some(t) = any_ref.downcast_ref::<TraceRef<JVPTrace>>() {
+        return t.owner().parent_trace();
+    }
+    if let Some(t) = any_ref.downcast_ref::<TraceRef<LinearizeTrace>>() {
+        return t.owner().parent_trace();
+    }
+    if let Some(t) = any_ref.downcast_ref::<TraceRef<DynamicJaxprTrace>>() {
+        return t.owner().parent_trace();
+    }
+    if let Some(t) = any_ref.downcast_ref::<TraceRef<JaxprTrace>>() {
+        return t.owner().parent_trace();
+    }
+    if let Some(t) = any_ref.downcast_ref::<TraceRef<super::batching::BatchTrace>>() {
+        return t.owner().parent_trace();
     }
     None
+}
+
+fn trace_depth(mut trace: &CoreIrValue) -> usize {
+    let mut depth = 1usize;
+    for _ in 0..64 {
+        let Some(parent) = trace_parent(trace) else {
+            break;
+        };
+        depth += 1;
+        trace = parent;
+    }
+    depth
+}
+
+fn tracer_trace_val(val: &CoreIrValue) -> Option<CoreIrValue> {
+    let any_ref: &dyn Any = &**val;
+    if let Some(t) = any_ref.downcast_ref::<JVPTracer>() {
+        return Some(Arc::new(t.trace().clone()));
+    }
+    if let Some(t) = any_ref.downcast_ref::<LinearizeTracer>() {
+        return Some(Arc::new(t.trace().clone()));
+    }
+    if let Some(t) = any_ref.downcast_ref::<partial_eval::DynamicJaxprTracer>() {
+        return Some(Arc::new(t.trace().clone()));
+    }
+    if let Some(t) = any_ref.downcast_ref::<partial_eval::JaxprTracer>() {
+        return Some(Arc::new(t.trace().clone()));
+    }
+    if let Some(t) = any_ref.downcast_ref::<super::batching::BatchTracer>() {
+        return Some(Arc::new(t.trace().clone()));
+    }
+    None
+}
+
+/// Return the deepest active parent trace across `values` so nested transforms
+/// always dispatch through the innermost trace first.
+pub fn detect_innermost_trace(values: &[CoreIrValue]) -> Option<CoreIrValue> {
+    let mut best: Option<(usize, CoreIrValue)> = None;
+    for val in values {
+        let Some(trace) = tracer_trace_val(val) else {
+            continue;
+        };
+        let depth = trace_depth(&trace);
+        if best.as_ref().is_none_or(|(best_d, _)| depth > *best_d) {
+            best = Some((depth, trace));
+        }
+    }
+    best.map(|(_, trace)| trace)
+}
+
+fn detect_ad_parent_trace(values: &[CoreIrValue]) -> Option<CoreIrValue> {
+    detect_innermost_trace(values)
 }
 
 pub fn bind_add_jaxvals(

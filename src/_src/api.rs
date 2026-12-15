@@ -3,7 +3,6 @@
 //! `make_jaxpr`, `eval_shape`, `disable_jit`, `named_scope`, `clear_caches`)
 //! from `jax._src.api`.
 
-use std::any::Any;
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::sync::{Arc, LazyLock, Mutex, RwLock, Weak};
@@ -18,13 +17,12 @@ use super::core::{
     SourceErrorClass, TraceTag, eval_jaxpr,
 };
 use super::dtypes::DTypeKind;
-use super::interpreters::ad::{self, AdProvider, JVPTracer, LinearizeTracer, UndefinedPrimal};
+use super::interpreters::ad::{self, AdProvider, UndefinedPrimal, detect_innermost_trace};
 use super::interpreters::batching::{
-    AxisData, BatchDim, BatchProvider, BatchTracer, OutAxisDest, batch_subtrace, matchaxis,
+    AxisData, BatchDim, BatchProvider, OutAxisDest, batch_subtrace, matchaxis,
 };
 use super::interpreters::partial_eval::{
-    DynamicJaxprTracer, JaxprTracer, PartialEvalRuntime, PartialEvalValueProvider,
-    trace_to_jaxpr_dynamic,
+    PartialEvalRuntime, PartialEvalValueProvider, trace_to_jaxpr_dynamic,
 };
 use super::linear_util::{AuxOutThunk, WrappedFun, wrap_init};
 use super::source_info_util::NameStack;
@@ -457,28 +455,10 @@ pub fn eval_shape(
     })
 }
 
-/// Inspect flat values for an ambient outer trace (`DynamicJaxprTrace`, `JVPTrace`, `LinearizeTrace`,
-/// `JaxprTracer`, `BatchTracer`) so nested transforms compose through parent traces.
+/// Inspect flat values for the deepest ambient outer trace (`DynamicJaxprTrace`, `JVPTrace`,
+/// `LinearizeTrace`, `JaxprTrace`, `BatchTrace`) so nested transforms compose innermost-first.
 pub fn detect_parent_trace(values: &[CoreIrValue]) -> Option<CoreIrValue> {
-    for val in values {
-        let any_ref: &dyn Any = &**val;
-        if let Some(t) = any_ref.downcast_ref::<DynamicJaxprTracer>() {
-            return Some(Arc::new(t.trace().clone()));
-        }
-        if let Some(t) = any_ref.downcast_ref::<JVPTracer>() {
-            return Some(Arc::new(t.trace().clone()));
-        }
-        if let Some(t) = any_ref.downcast_ref::<LinearizeTracer>() {
-            return Some(Arc::new(t.trace().clone()));
-        }
-        if let Some(t) = any_ref.downcast_ref::<JaxprTracer>() {
-            return Some(Arc::new(t.trace().clone()));
-        }
-        if let Some(t) = any_ref.downcast_ref::<BatchTracer>() {
-            return Some(Arc::new(t.trace().clone()));
-        }
-    }
-    None
+    detect_innermost_trace(values)
 }
 
 struct AdEvalBridge<'a> {
