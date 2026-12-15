@@ -707,6 +707,7 @@ pub enum SourceErrorClass {
     ConcretizationTypeError,
     TracerIntegerConversionError,
     SpecMatchError,
+    InconclusiveDimensionOperation,
     AttributeError,
     ProviderError,
     AssertionError,
@@ -7713,4 +7714,173 @@ pub fn python_complex_aval(enable_x64: bool) -> ShapedArray {
         DType::Complex64
     };
     ShapedArray::new(Vec::new(), dtype, true)
+}
+
+// ---------------------------------------------------------------------------
+// Dimension equality and divisibility helpers
+// ---------------------------------------------------------------------------
+
+/// Source `definitely_equal` for opaque dimension values.
+///
+/// Tracers compare by referent identity in the source; opaque handles here
+/// compare by allocation identity, and the common scalar cases compare by value.
+pub fn definitely_equal(x: &CoreIrValue, y: &CoreIrValue) -> bool {
+    if Arc::ptr_eq(x, y) {
+        return true;
+    }
+    let (left, right) = (&**x as &dyn Any, &**y as &dyn Any);
+    if let (Some(a), Some(b)) = (
+        left.downcast_ref::<BigInt>(),
+        right.downcast_ref::<BigInt>(),
+    ) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (left.downcast_ref::<i64>(), right.downcast_ref::<i64>()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (left.downcast_ref::<i32>(), right.downcast_ref::<i32>()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (left.downcast_ref::<u64>(), right.downcast_ref::<u64>()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (left.downcast_ref::<usize>(), right.downcast_ref::<usize>()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (left.downcast_ref::<bool>(), right.downcast_ref::<bool>()) {
+        return a == b;
+    }
+    false
+}
+
+/// Source `definitely_equal_shape`.
+pub fn definitely_equal_shape(s1: &[CoreIrValue], s2: &[CoreIrValue]) -> bool {
+    s1.len() == s2.len()
+        && s1
+            .iter()
+            .zip(s2.iter())
+            .all(|(a, b)| definitely_equal(a, b))
+}
+
+/// Source `definitely_equal_one_of_dim`.
+pub fn definitely_equal_one_of_dim(d1: &CoreIrValue, dlist: &[CoreIrValue]) -> bool {
+    dlist.iter().any(|d| definitely_equal(d1, d))
+}
+
+/// Source `is_constant_dim` for opaque values: an integer scalar is constant.
+fn is_constant_dim_value(value: &CoreIrValue) -> bool {
+    let any = &**value as &dyn Any;
+    any.is::<BigInt>() || any.is::<i64>() || any.is::<i32>() || any.is::<u64>() || any.is::<usize>()
+}
+
+/// Source `is_constant_shape`.
+pub fn is_constant_shape(s: &[CoreIrValue]) -> bool {
+    s.iter().all(is_constant_dim_value)
+}
+
+/// Source `is_empty_shape`.
+pub fn is_empty_shape(s: &[CoreIrValue]) -> bool {
+    s.iter().any(|d| {
+        let any = &**d as &dyn Any;
+        if let Some(value) = any.downcast_ref::<BigInt>() {
+            return *value == BigInt::from(0);
+        }
+        if let Some(value) = any.downcast_ref::<i64>() {
+            return *value == 0;
+        }
+        if let Some(value) = any.downcast_ref::<i32>() {
+            return *value == 0;
+        }
+        if let Some(value) = any.downcast_ref::<u64>() {
+            return *value == 0;
+        }
+        if let Some(value) = any.downcast_ref::<usize>() {
+            return *value == 0;
+        }
+        false
+    })
+}
+
+/// Python tuple repr for a shape.
+fn shape_tuple_repr(shape: &[BigInt]) -> String {
+    let items: Vec<String> = shape.iter().map(ToString::to_string).collect();
+    format!("({})", items.join(", "))
+}
+
+/// Source `divide_shape_sizes` for constant shapes.
+pub fn divide_shape_sizes(s1: &[BigInt], s2: &[BigInt]) -> Result<BigInt, SourceError> {
+    let sz1 = s1.iter().product::<BigInt>();
+    let sz2 = s2.iter().product::<BigInt>();
+    if sz1 == sz2 {
+        // Takes care of both sizes being zero.
+        return Ok(BigInt::from(1));
+    }
+    if sz2 == BigInt::from(0) {
+        // Python `divmod` by zero for a non-zero numerator.
+        return Err(SourceError::new(
+            SourceErrorClass::ZeroDivisionError,
+            "integer division or modulo by zero",
+        ));
+    }
+    let (q, r) = (sz1.clone() / sz2.clone(), sz1 % sz2);
+    if r != BigInt::from(0) {
+        return Err(SourceError::new(
+            SourceErrorClass::InconclusiveDimensionOperation,
+            format!(
+                "Cannot divide evenly the sizes of shapes {} and {}. The remainder {r} should be 0.",
+                shape_tuple_repr(s1),
+                shape_tuple_repr(s2)
+            ),
+        ));
+    }
+    Ok(q)
+}
+
+/// Source `dilate_dim`: `max(0, 1 + dilation * (d - 1))`.
+pub fn dilate_dim(d: &BigInt, dilation: &BigInt) -> BigInt {
+    if dilation == &BigInt::from(1) {
+        return d.clone();
+    }
+    max_dim(
+        &(BigInt::from(1) + dilation * (d - BigInt::from(1))),
+        &BigInt::from(0),
+    )
+}
+
+/// Source `stride_dim`: `max(0, (d - window_size) // window_stride + 1)`.
+pub fn stride_dim(d: &BigInt, window_size: &BigInt, window_stride: &BigInt) -> BigInt {
+    let numerator = d - window_size;
+    let quotient = floor_div(&numerator, window_stride);
+    max_dim(&(quotient + BigInt::from(1)), &BigInt::from(0))
+}
+
+/// Python floor division (`//`) for integers.
+fn floor_div(a: &BigInt, b: &BigInt) -> BigInt {
+    let q = a / b;
+    let r = a % b;
+    if r != BigInt::from(0) && ((r < BigInt::from(0)) != (b < &BigInt::from(0))) {
+        q - BigInt::from(1)
+    } else {
+        q
+    }
+}
+
+/// Source `dim_value_dtype`.
+pub fn dim_value_dtype(config: &crate::_src::dtypes::DtypeConfig) -> crate::_src::dtypes::DType {
+    crate::_src::dtypes::default_int_dtype(config)
+}
+
+/// Source `dim_value_aval`.
+pub fn dim_value_aval(config: &crate::_src::dtypes::DtypeConfig) -> ShapedArray {
+    ShapedArray::new(Vec::new(), dim_value_dtype(config), true)
+}
+
+/// Source `dim_constant`.
+pub fn dim_constant(ct: &BigInt, config: &crate::_src::dtypes::DtypeConfig) -> CoreIrValue {
+    match dim_value_dtype(config) {
+        crate::_src::dtypes::DType::Int32 => {
+            Arc::new(i32::try_from(ct.clone()).expect("dimension fits in int32")) as CoreIrValue
+        }
+        _ => Arc::new(i64::try_from(ct.clone()).expect("dimension fits in int64")) as CoreIrValue,
+    }
 }
