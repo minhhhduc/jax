@@ -7331,3 +7331,98 @@ pub fn pp_toplevel_jaxpr(
     docs.push(pp_jaxpr(jaxpr_to_print, &context, settings)?);
     Ok(pp::concat(docs))
 }
+
+// ---------------------------------------------------------------------------
+// Slice canonicalization
+// ---------------------------------------------------------------------------
+
+/// The source builtin `slice` object.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PySliceSpec {
+    pub start: Option<BigInt>,
+    pub stop: Option<BigInt>,
+    pub step: Option<BigInt>,
+}
+
+impl PySliceSpec {
+    pub fn new(start: Option<BigInt>, stop: Option<BigInt>, step: Option<BigInt>) -> Self {
+        Self { start, stop, step }
+    }
+}
+
+/// Source `canonicalize_slice` for constant dimensions.
+///
+/// Symbolic dimensions require the shape-polymorphism operators, which are not
+/// ported; a symbolic axis size or bound reports the missing provider instead
+/// of guessing.
+pub fn canonicalize_slice(
+    slice: &PySliceSpec,
+    axis_size: &BigInt,
+) -> Result<(BigInt, BigInt, BigInt), CoreError> {
+    let zero = BigInt::from(0);
+    let one = BigInt::from(1);
+    let step = slice.step.clone().unwrap_or_else(|| one.clone());
+    if step == zero {
+        return Err(CoreError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "slice step cannot be zero",
+        )));
+    }
+    let step_gt_0 = step > zero;
+
+    let clamp_index = |i: &BigInt, which: &str| -> Result<BigInt, CoreError> {
+        debug_assert!(!which.is_empty());
+        let i_ge_0 = i >= &zero;
+        Ok(if i_ge_0 {
+            if step_gt_0 {
+                min_dim(axis_size, i)
+            } else {
+                min_dim(&(axis_size - &one), i)
+            }
+        } else if step_gt_0 {
+            max_dim(&zero, &(axis_size + i))
+        } else {
+            max_dim(&(-&one), &(axis_size + i))
+        })
+    };
+
+    let start = match &slice.start {
+        None => {
+            if step_gt_0 {
+                zero.clone()
+            } else {
+                axis_size - &one
+            }
+        }
+        Some(start) => clamp_index(start, "start")?,
+    };
+    let stop = match &slice.stop {
+        None => {
+            if step_gt_0 {
+                axis_size.clone()
+            } else {
+                -&one
+            }
+        }
+        Some(stop) => clamp_index(stop, "stop")?,
+    };
+    let gap = if step_gt_0 { step.clone() } else { -&step };
+    let distance = if step_gt_0 {
+        &stop - &start
+    } else {
+        &start - &stop
+    };
+    let numerator = max_dim(&zero, &(&distance + &gap - &one));
+    let slice_size = numerator / gap;
+    Ok((start, step, slice_size))
+}
+
+/// Source `min_dim` for constant dimensions.
+pub fn min_dim(d1: &BigInt, d2: &BigInt) -> BigInt {
+    if d1 <= d2 { d1.clone() } else { d2.clone() }
+}
+
+/// Source `max_dim` for constant dimensions.
+pub fn max_dim(d1: &BigInt, d2: &BigInt) -> BigInt {
+    if d1 >= d2 { d1.clone() } else { d2.clone() }
+}
