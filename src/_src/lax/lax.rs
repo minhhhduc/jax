@@ -417,12 +417,28 @@ pub fn select_abstract_eval(avals: &[&AbstractValueRef]) -> Result<AbstractValue
             ),
         ));
     }
-    if pred.dtype != DType::Bool {
+    let pred_kind = pred.dtype.kind();
+    let pred_is_bool = pred_kind == DTypeKind::Bool;
+    let pred_is_int = matches!(
+        pred_kind,
+        DTypeKind::SignedInteger | DTypeKind::UnsignedInteger
+    );
+    if !pred_is_bool && !pred_is_int {
         return Err(SourceError::new(
             super::super::core::SourceErrorClass::TypeError,
-            format!("select does not accept dtype {} at position 0.", pred.dtype),
+            format!(
+                "select `which` must be boolean or integer type, got {}.",
+                pred.dtype
+            ),
         ));
     }
+    if pred_is_bool && comparisons.len() > 3 {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "select with boolean `which` cannot have > 2 cases.",
+        ));
+    }
+    utils::check_same_dtypes("select", &avals[1..])?;
     let weak = comparisons[1..].iter().all(|case| case.weak_type);
     let memory_space = utils::default_memory_space_rule("select", avals)?;
     let sharding = pred
@@ -459,10 +475,10 @@ fn python_shape_tuple(shape: &[BigInt]) -> String {
 
 pub fn select_p() -> &'static PrimitiveRef {
     static SELECT_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
-        let primitive = Primitive::new("select");
+        let primitive = Primitive::new("select_n");
         utils::register_standard_abstract_eval(
             &primitive,
-            "select",
+            "select_n",
             |avals| {
                 let first = avals[1].comparison().ok_or_else(|| {
                     SourceError::new(
@@ -1813,4 +1829,241 @@ pub fn reduce_p() -> &'static PrimitiveRef {
         PrimitiveRef::new(primitive)
     });
     &REDUCE_P
+}
+
+// ---------------------------------------------------------------------------
+// Clamp, split and iota
+// ---------------------------------------------------------------------------
+
+/// Source `_clamp_shape_rule`/`_clamp_dtype_rule`.
+pub fn clamp_abstract_eval(avals: &[&AbstractValueRef]) -> Result<AbstractValueRef, SourceError> {
+    if avals.len() != 3 {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "clamp requires min, operand and max",
+        ));
+    }
+    let minimum = operand_comparison(avals[0])?;
+    let operand = operand_comparison(avals[1])?;
+    let maximum = operand_comparison(avals[2])?;
+    if !minimum.shape.is_empty() && minimum.shape != operand.shape {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "clamp requires min.shape == operand.shape or min.shape == (), got \
+                 min.shape={}, operand.shape={}.",
+                python_tuple(&minimum.shape),
+                python_tuple(&operand.shape)
+            ),
+        ));
+    }
+    if !maximum.shape.is_empty() && maximum.shape != operand.shape {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "clamp requires max.shape == operand.shape or max.shape == (), got \
+                 max.shape={}, operand.shape={}.",
+                python_tuple(&maximum.shape),
+                python_tuple(&operand.shape)
+            ),
+        ));
+    }
+    let weak = minimum.weak_type && operand.weak_type && maximum.weak_type;
+    Ok(shaped_with(
+        &operand,
+        operand.shape.clone(),
+        operand.dtype,
+        weak,
+    ))
+}
+
+/// Source `clamp_p`.
+pub fn clamp_p() -> &'static PrimitiveRef {
+    static CLAMP_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("clamp");
+        utils::register_standard_abstract_eval(
+            &primitive,
+            "clamp",
+            |avals| {
+                clamp_abstract_eval(avals).and_then(|_| {
+                    let operand = avals[1].comparison().ok_or_else(|| {
+                        SourceError::new(
+                            super::super::core::SourceErrorClass::TypeError,
+                            "clamp requires shaped avals",
+                        )
+                    })?;
+                    Ok(operand.shape)
+                })
+            },
+            |avals| {
+                let operand = avals[1].comparison().ok_or_else(|| {
+                    SourceError::new(
+                        super::super::core::SourceErrorClass::TypeError,
+                        "clamp requires shaped avals",
+                    )
+                })?;
+                Ok(operand.dtype)
+            },
+        );
+        PrimitiveRef::new(primitive)
+    });
+    &CLAMP_P
+}
+
+/// Source `_split_shape_rule`.
+pub fn split_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<Vec<AbstractValueRef>, SourceError> {
+    let operand = operand_comparison(avals[0])?;
+    let sizes = param_ints(params, "sizes")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "split requires a sizes parameter",
+        )
+    })?;
+    let axis = param_int(params, "axis")?.unwrap_or_else(|| BigInt::from(0));
+    if sizes.iter().any(|size| *size < BigInt::from(0)) {
+        let rendered = format!(
+            "[{}]",
+            sizes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!("Sizes passed to split must be nonnegative, got {rendered}"),
+        ));
+    }
+    let axis = usize::try_from(axis.clone()).unwrap_or(usize::MAX);
+    if axis >= operand.shape.len() {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "split axis {axis} is out of bounds for operand shape {}",
+                python_tuple(&operand.shape)
+            ),
+        ));
+    }
+    let total: BigInt = sizes.iter().sum();
+    if operand.shape[axis] != total {
+        let rendered_shape = format!(
+            "[{}]",
+            operand
+                .shape
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "Sum of sizes {total} must be equal to dimension {axis} of the operand shape \
+                 {rendered_shape}"
+            ),
+        ));
+    }
+    let mut out = Vec::with_capacity(sizes.len());
+    for size in &sizes {
+        let mut shape = operand.shape.clone();
+        shape[axis] = size.clone();
+        out.push(shaped_with(
+            &operand,
+            shape,
+            operand.dtype,
+            operand.weak_type,
+        ));
+    }
+    Ok(out)
+}
+
+/// Source `split_p` (multiple results).
+pub fn split_p() -> &'static PrimitiveRef {
+    static SPLIT_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("split");
+        primitive.set_multiple_results(true);
+        primitive.def_abstract_eval(std::sync::Arc::new(
+            |args: &[CoreIrValue], params: &super::super::core::JaxprParams| {
+                let mut avals = Vec::with_capacity(args.len());
+                for arg in args {
+                    avals.push(value_as_aval(arg)?);
+                }
+                let refs: Vec<&AbstractValueRef> = avals.iter().collect();
+                let outs = split_abstract_eval(&refs, params).map_err(CoreIrError::Source)?;
+                let items: Vec<super::super::tree_util::PyTreeValue> = outs
+                    .into_iter()
+                    .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::PyTreeValue)
+                    .collect();
+                Ok(std::sync::Arc::new(PyTreeTuple(items)) as CoreIrValue)
+            },
+        ));
+        PrimitiveRef::new(primitive)
+    });
+    &SPLIT_P
+}
+
+/// Source `_iota_abstract_eval`.
+pub fn iota_abstract_eval(
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let shape = param_ints(params, "shape")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "iota requires a shape parameter",
+        )
+    })?;
+    let dtype = param_dtype(params, "dtype")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "iota requires a dtype parameter",
+        )
+    })?;
+    if !matches!(
+        dtype.kind(),
+        DTypeKind::SignedInteger
+            | DTypeKind::UnsignedInteger
+            | DTypeKind::RealFloating
+            | DTypeKind::ComplexFloating
+    ) {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "iota does not accept dtype {dtype}. Accepted dtypes are subtypes of \
+                 signedinteger, unsignedinteger, floating, complexfloating."
+            ),
+        ));
+    }
+    let dimension = param_int(params, "dimension")?.unwrap_or_else(|| BigInt::from(0));
+    let dimension_index = usize::try_from(dimension.clone()).unwrap_or(usize::MAX);
+    if dimension_index >= shape.len() {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "iota dimension must be between 0 and len(shape), got dimension={dimension} for \
+                 shape={}",
+                python_tuple(&shape)
+            ),
+        ));
+    }
+    Ok(AbstractValueRef::new(super::super::core::ShapedArray::new(
+        shape, dtype, false,
+    )))
+}
+
+/// Source `iota_p`.
+pub fn iota_p() -> &'static PrimitiveRef {
+    static IOTA_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("iota");
+        primitive.def_abstract_eval(std::sync::Arc::new(
+            |_args: &[CoreIrValue], params: &super::super::core::JaxprParams| {
+                let out = iota_abstract_eval(params).map_err(CoreIrError::Source)?;
+                Ok(std::sync::Arc::new(out) as CoreIrValue)
+            },
+        ));
+        PrimitiveRef::new(primitive)
+    });
+    &IOTA_P
 }
