@@ -52,7 +52,7 @@ fn count_factory_baseline_is_captured_on_enter_and_is_thread_local() {
         counter.count()
     });
     barrier.wait();
-    assert_eq!(other.join().unwrap().to_string(), "1");
+    assert_eq!(other.join().unwrap().to_string(), "0");
 }
 
 #[test]
@@ -101,6 +101,8 @@ fn per_function_errors_and_context_assertions_match_source() {
     );
     let error = test_event_with_args("lower_jaxpr_to_fun", [value(1_u8), value(2_u8)]).unwrap_err();
     assert_eq!(error.to_string(), "too many values to unpack (expected 1)");
+    let error = test_event_with_args("lower_jaxpr_to_fun", [value(1_u8)]).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::NotImplementedError);
     drop(_lower);
 
     let lower = count_subjaxpr_to_hlo_conversion("missing").unwrap();

@@ -71,8 +71,8 @@ pub fn event_listener(name: &str, args: &[CoreIrValue]) -> Result<CoreIrValue, S
                 }
                 let Some(function_name) = args[0].downcast_ref::<String>() else {
                     return Err(SourceError::new(
-                        SourceErrorClass::TypeError,
-                        "function name must be a string",
+                        SourceErrorClass::NotImplementedError,
+                        "non-string lower_jaxpr_to_fun keys are not implemented",
                     ));
                 };
                 let mut lower_counts = lower_counts.lock().expect("lowering count lock poisoned");
@@ -101,7 +101,6 @@ pub struct EventCountFactory {
 
 /// Entered counter; `count` reads the current thread's TLS on every call.
 pub struct EventCountGuard {
-    counts: Arc<Mutex<HashMap<String, BigInt>>>,
     event: String,
     before: BigInt,
 }
@@ -116,7 +115,6 @@ impl EventCountFactory {
             .cloned()
             .unwrap_or_default();
         EventCountGuard {
-            counts,
             event: self.event.clone(),
             before,
         }
@@ -125,13 +123,17 @@ impl EventCountFactory {
 
 impl EventCountGuard {
     pub fn count(&self) -> BigInt {
-        self.counts
-            .lock()
-            .expect("test event count lock poisoned")
-            .get(&self.event)
-            .cloned()
-            .unwrap_or_default()
-            - &self.before
+        EVENT_STATE.with(|state| {
+            let state = state.borrow();
+            state
+                .counts
+                .lock()
+                .expect("test event count lock poisoned")
+                .get(&self.event)
+                .cloned()
+                .unwrap_or_default()
+                - &self.before
+        })
     }
 }
 
