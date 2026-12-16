@@ -769,6 +769,7 @@ pub enum SourceErrorClass {
     KeyError,
     NotImplementedError,
     JaxTypeError,
+    JaxIndexError,
     JaxprTypeError,
     UnexpectedTracerError,
     ConcretizationTypeError,
