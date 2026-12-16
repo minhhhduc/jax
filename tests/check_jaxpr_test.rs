@@ -305,7 +305,6 @@ fn provider_owned_primitives_report_the_boundary() {
 
 #[test]
 fn literal_values_must_match_their_annotation() {
-    jax::_src::abstract_arrays::ensure_registered();
     let primitive = identity_primitive();
     let x = Var::new(scalar_aval(DType::Float32, false));
     // A host int literal does not match an f32 annotation.

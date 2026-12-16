@@ -210,3 +210,55 @@ fn tangent_aval_maps_dtypes_like_the_source() {
     let same = reference.update_weak_type(false);
     assert!(same.ptr_eq(&reference));
 }
+
+#[test]
+fn typematch_compares_layout_axis_type_and_memory_space() {
+    let base = AbstractValueRef::new(ShapedArray::new(dims(&[2]), DType::Float32, false));
+    let other_dtype = AbstractValueRef::new(ShapedArray::new(dims(&[2]), DType::Float64, false));
+    assert!(jax::_src::core::typematch(&base, &other_dtype, true));
+
+    let layout = Arc::new(1_u8) as CoreIrValue;
+    let with_layout = AbstractValueRef::new(match base.comparison() {
+        Some(comparison) => ShapedArray::new_with(
+            comparison.shape,
+            comparison.dtype,
+            false,
+            comparison.sharding,
+            comparison.manual_axis_type,
+            comparison.memory_space,
+            Some(layout.clone()),
+        ),
+        None => unreachable!("ShapedArray exposes its comparison fields"),
+    });
+    assert!(!jax::_src::core::typematch(&base, &with_layout, true));
+    assert!(!jax::_src::core::typematch(&base, &with_layout, false));
+
+    let with_axis_type = AbstractValueRef::new(match base.comparison() {
+        Some(comparison) => ShapedArray::new_with(
+            comparison.shape,
+            comparison.dtype,
+            false,
+            comparison.sharding,
+            Some(Arc::new(2_u8) as CoreIrValue),
+            comparison.memory_space,
+            comparison.layout,
+        ),
+        None => unreachable!("ShapedArray exposes its comparison fields"),
+    });
+    assert!(!jax::_src::core::typematch(&base, &with_axis_type, true));
+
+    let host = AbstractValueRef::new(match base.comparison() {
+        Some(comparison) => ShapedArray::new_with(
+            comparison.shape,
+            comparison.dtype,
+            false,
+            comparison.sharding,
+            comparison.manual_axis_type,
+            jax::_src::core::MemorySpace::Host,
+            comparison.layout,
+        ),
+        None => unreachable!("ShapedArray exposes its comparison fields"),
+    });
+    assert!(!jax::_src::core::typematch(&base, &host, true));
+    assert!(!jax::_src::core::typematch(&base, &host, false));
+}
