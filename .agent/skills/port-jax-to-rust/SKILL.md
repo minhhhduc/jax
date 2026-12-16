@@ -7,6 +7,12 @@ description: Use when translating upstream JAX Python modules, APIs, decorators,
 
 Translate a bounded component while preserving its behavior and recording the untranslated remainder.
 
+Use Git commits and PR descriptions for translation handoffs, remaining work
+and check results. Do not create a separate author contract, task report or
+progress-document update for each slice. Update docs only when a lasting
+requirement, architecture, API or semantic decision changes. Necessary graph
+receipts stay in the existing analysis stores.
+
 Read [requirements](../../../docs/requirements.md), then the relevant [source layout](../../../docs/architectures/source-layout.md), [API and macro](../../../docs/architectures/api-macros.md), and [graph workflow](../../../docs/architectures/migration-validation.md) sections.
 Before translating any Python decorator or decorator factory, read the canonical [decorator-to-macro map](../../../docs/migration/decorator-macro-map.md). Look up the exact source-verified decorator entry before editing. Reuse an existing Rust macro when present; when no macro exists yet, implement the equivalent function-like/attribute form authorized by R-10/R-11 from the source/spec and update the map after review. Preserve the shared core, options, defaults, and order. Route questions to root/coordinator first; root resolves source/spec-defined technical details and escalates only a genuinely undecidable product or semantic choice to the user. Do not block on ordinary Rust syntax or a missing map entry when source behavior is clear.
 
@@ -53,9 +59,9 @@ Before translating any Python decorator or decorator factory, read the canonical
 
 ## Verify and hand off
 
-Before reporting completion, record each owned source method's defaults,
+Before reporting completion, verify each owned source method's defaults,
 identity/aliasing, validation and error order, exact error class/message, and
-delegated calls beside its Rust implementation and behavior tests. A source
+delegated calls against its Rust implementation and behavior tests. A source
 delegation is not implemented by returning an intermediate value or aliasing
 another method. Use observable overriding providers and failure paths to test
 that the required delegation actually occurs. Do not encode an implementation's

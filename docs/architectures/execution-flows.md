@@ -19,3 +19,23 @@ These branches illustrate responsibility boundaries, not a complete runtime trac
 - Preserve shape, dtype, effect, and transformation composition rules across layers.
 - Document and confirm limitations imposed by Rust's language model in the compatibility mapping.
 - The Rust build, tests, CI, and benchmarks must not require Python. Expected test data must not depend on executing a Python oracle.
+
+## Batching and diagnostic boundaries (implemented)
+
+`src/_src/interpreters/batching.rs` translates `jax/_src/interpreters/batching.py`, and
+`src/_src/errors.rs` translates `jax/_src/errors.py`. Their provider contracts are:
+
+- `BatchProvider` owns host-side array behavior. `broadcast`, `moveaxis`, `sum_axis`, and
+  `expand_dims` must bind the equivalent `lax`-style primitive into the supplied parent
+  trace whenever a parent is given, and may compute on host tensors only when it is `None`;
+  this is what keeps `batch_jaxpr`/`batch_jaxpr2` staging faithful.
+- The batching rule for `add_jaxvals_p` binds the primitive itself. Providers do not
+  implement cotangent accumulation, and eager accumulation still requires a registered
+  `register_raw_jaxval_adder` entry for the concrete value type.
+- `BatchProvider::invalid_output_repr` supplies `repr(x)`/`type(x)` for the
+  "not a valid JAX type" diagnostic, because no universal value representation exists yet.
+- `BatchTrace::stage_value` takes a `BatchProvider`: staging into `DynamicJaxprTrace`
+  needs an abstract value, which only the provider can produce.
+- Error constructors live in `src/_src/errors.rs` and append the source error-page link.
+  New JAX-specific failure classes are added to `SourceErrorClass` (`SpecMatchError` is
+  one) so callers match on a class instead of sniffing message text.

@@ -5,14 +5,22 @@ use std::sync::{Arc, Mutex};
 
 use jax::_src::config::{
     Config, ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
-    NumpyDtypePromotion, SourceEnumInput, SourceEnumValue, SourceTruthiness, bool_env,
-    bool_env_from, bool_state_parser, enum_state_parser, enum_state_parser_with_validator,
-    parse_bool_value, parse_enum_class, register_initial_states, register_initial_states_from,
+    NumpyDtypePromotion, SourceEnumInput, SourceEnumOptions, SourceEnumValue,
+    SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue, SourceStringInput,
+    SourceStringValue, SourceTruthiness, SourceValueDiagnostic, bool_env, bool_env_from,
+    bool_state_parser, enum_state_parser, enum_state_parser_with_validator,
+    enum_string_state_parser, enum_string_state_parser_with_validator, float_state_parser,
+    int_state_parser, int_state_parser_with_validator, optional_enum_string_state_parser,
+    optional_string_state_parser, parse_bool_value, parse_enum_class, register_initial_states,
+    register_initial_states_from, string_state_parser,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Value {
     Bool(bool),
+    Int(i64),
+    Float(String),
+    None,
     String(String),
     Explicit(ExplicitX64Mode),
     Promotion(NumpyDtypePromotion),
@@ -20,6 +28,45 @@ enum Value {
         debug_repr: String,
         source_str: String,
     },
+}
+
+struct StringEnumOptions {
+    allowed: Vec<String>,
+    display: String,
+    contains_calls: Arc<AtomicUsize>,
+    display_calls: Arc<AtomicUsize>,
+    fail_contains: bool,
+    fail_display: bool,
+    drop_counter: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for StringEnumOptions {
+    fn drop(&mut self) {
+        if let Some(counter) = &self.drop_counter {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+}
+
+impl SourceEnumOptions<Value> for StringEnumOptions {
+    fn contains(&self, value: &Value) -> Result<bool, ConfigParseError> {
+        self.contains_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_contains {
+            return Err(ConfigParseError::new("options contains failed"));
+        }
+        let Value::String(value) = value else {
+            return Ok(false);
+        };
+        Ok(self.allowed.iter().any(|candidate| candidate == value))
+    }
+
+    fn source_display(&self) -> Result<String, ConfigParseError> {
+        self.display_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_display {
+            return Err(ConfigParseError::new("options display failed"));
+        }
+        Ok(self.display.clone())
+    }
 }
 
 impl From<bool> for Value {
@@ -72,15 +119,122 @@ impl SourceTruthiness for Value {
         match self {
             Value::Bool(value) => Ok(*value),
             Value::String(value) => Ok(!value.is_empty()),
-            Value::Explicit(_) | Value::Promotion(_) | Value::Custom { .. } => {
-                Err(ConfigParseError::new("invalid truthiness"))
-            }
+            Value::None => Ok(false),
+            Value::Explicit(_)
+            | Value::Promotion(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Custom { .. } => Err(ConfigParseError::new("invalid truthiness")),
         }
     }
 }
-impl SourceEnumValue<NumpyDtypePromotion> for Value {
-    fn source_enum_input(&self) -> SourceEnumInput<NumpyDtypePromotion> {
+
+impl SourceNumericValue for Value {
+    fn source_numeric_input(&self) -> SourceNumericInput {
         match self {
+            Value::None => SourceNumericInput::None,
+            Value::Bool(_) | Value::Int(_) => SourceNumericInput::Integer,
+            Value::Float(_) => SourceNumericInput::Float,
+            Value::String(_) | Value::Explicit(_) | Value::Promotion(_) | Value::Custom { .. } => {
+                SourceNumericInput::Other
+            }
+        }
+    }
+
+    fn source_numeric_diagnostic(&self) -> Result<SourceNumericDiagnostic, ConfigParseError> {
+        Ok(match self {
+            Value::Bool(value) => SourceNumericDiagnostic {
+                repr: if *value { "True" } else { "False" }.into(),
+                type_name: "<class 'bool'>".into(),
+            },
+            Value::Int(value) => SourceNumericDiagnostic {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".into(),
+            },
+            Value::Float(value) | Value::String(value) => SourceNumericDiagnostic {
+                repr: value.clone(),
+                type_name: if matches!(self, Value::Float(_)) {
+                    "<class 'float'>"
+                } else {
+                    "<class 'str'>"
+                }
+                .into(),
+            },
+            Value::None => SourceNumericDiagnostic {
+                repr: "None".into(),
+                type_name: "<class 'NoneType'>".into(),
+            },
+            Value::Explicit(_) | Value::Promotion(_) => SourceNumericDiagnostic {
+                repr: "<enum>".into(),
+                type_name: "<enum 'ConfigEnum'>".into(),
+            },
+            Value::Custom { source_str, .. } => SourceNumericDiagnostic {
+                repr: source_str.clone(),
+                type_name: "<class 'CustomValue'>".into(),
+            },
+        })
+    }
+}
+
+impl SourceStringValue for Value {
+    fn source_string_input(&self) -> SourceStringInput<'_> {
+        match self {
+            Value::None => SourceStringInput::None,
+            Value::String(value) => SourceStringInput::ExactString(value),
+            Value::Promotion(value) => SourceStringInput::StringSubclass(match value {
+                NumpyDtypePromotion::Standard => "standard",
+                NumpyDtypePromotion::Strict => "strict",
+            }),
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Explicit(_)
+            | Value::Custom { .. } => SourceStringInput::Other,
+        }
+    }
+
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError> {
+        Ok(match self {
+            Value::None => SourceValueDiagnostic {
+                repr: "None".into(),
+                type_name: "<class 'NoneType'>".into(),
+            },
+            Value::Bool(value) => SourceValueDiagnostic {
+                repr: if *value { "True" } else { "False" }.into(),
+                type_name: "<class 'bool'>".into(),
+            },
+            Value::Int(value) => SourceValueDiagnostic {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".into(),
+            },
+            Value::Float(value) | Value::String(value) => SourceValueDiagnostic {
+                repr: value.clone(),
+                type_name: if matches!(self, Value::Float(_)) {
+                    "<class 'float'>"
+                } else {
+                    "<class 'str'>"
+                }
+                .into(),
+            },
+            Value::Explicit(_) | Value::Promotion(_) => SourceValueDiagnostic {
+                repr: "<enum>".into(),
+                type_name: "<enum 'ConfigEnum'>".into(),
+            },
+            Value::Custom { source_str, .. } => SourceValueDiagnostic {
+                repr: source_str.clone(),
+                type_name: "<class 'CustomValue'>".into(),
+            },
+        })
+    }
+}
+impl SourceEnumValue<NumpyDtypePromotion> for Value {
+    fn source_enum_input(&self) -> Result<SourceEnumInput<NumpyDtypePromotion>, ConfigParseError> {
+        if let Value::Custom { source_str, .. } = self
+            && source_str == "enum-input-error"
+        {
+            return Err(ConfigParseError::new("original enum input failure"));
+        }
+        Ok(match self {
             Value::String(value) => SourceEnumInput::String(value.clone()),
             Value::Promotion(value) => SourceEnumInput::Enum(*value),
             Value::Bool(value) => SourceEnumInput::Other {
@@ -91,16 +245,28 @@ impl SourceEnumValue<NumpyDtypePromotion> for Value {
                 repr: "<explicit>".into(),
                 type_name: "<enum 'ExplicitX64Mode'>".into(),
             },
+            Value::Int(value) => SourceEnumInput::Other {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".into(),
+            },
+            Value::Float(value) => SourceEnumInput::Other {
+                repr: value.clone(),
+                type_name: "<class 'float'>".into(),
+            },
+            Value::None => SourceEnumInput::Other {
+                repr: "None".into(),
+                type_name: "<class 'NoneType'>".into(),
+            },
             Value::Custom { source_str, .. } => SourceEnumInput::Other {
                 repr: source_str.clone(),
                 type_name: "<class 'CustomValue'>".into(),
             },
-        }
+        })
     }
 }
 impl SourceEnumValue<ExplicitX64Mode> for Value {
-    fn source_enum_input(&self) -> SourceEnumInput<ExplicitX64Mode> {
-        match self {
+    fn source_enum_input(&self) -> Result<SourceEnumInput<ExplicitX64Mode>, ConfigParseError> {
+        Ok(match self {
             Value::String(value) => SourceEnumInput::String(value.clone()),
             Value::Explicit(value) => SourceEnumInput::Enum(*value),
             Value::Bool(value) => SourceEnumInput::Other {
@@ -111,11 +277,23 @@ impl SourceEnumValue<ExplicitX64Mode> for Value {
                 repr: "<promotion>".into(),
                 type_name: "<enum 'NumpyDtypePromotion'>".into(),
             },
+            Value::Int(value) => SourceEnumInput::Other {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".into(),
+            },
+            Value::Float(value) => SourceEnumInput::Other {
+                repr: value.clone(),
+                type_name: "<class 'float'>".into(),
+            },
+            Value::None => SourceEnumInput::Other {
+                repr: "None".into(),
+                type_name: "<class 'NoneType'>".into(),
+            },
             Value::Custom { source_str, .. } => SourceEnumInput::Other {
                 repr: source_str.clone(),
                 type_name: "<class 'CustomValue'>".into(),
             },
-        }
+        })
     }
 }
 
@@ -253,6 +431,231 @@ fn parser_macros_match_direct_calls_and_errors() {
     .unwrap_err()
     .to_string();
     assert_eq!(direct, bang);
+
+    let direct_validator_calls = Arc::new(AtomicUsize::new(0));
+    let direct_contains_calls = Arc::new(AtomicUsize::new(0));
+    let direct_display_calls = Arc::new(AtomicUsize::new(0));
+    let direct_drop_counter = Arc::new(AtomicUsize::new(0));
+    let direct_options = StringEnumOptions {
+        allowed: vec!["yes".into()],
+        display: "['yes']".into(),
+        contains_calls: Arc::clone(&direct_contains_calls),
+        display_calls: Arc::clone(&direct_display_calls),
+        fail_contains: false,
+        fail_display: false,
+        drop_counter: Some(Arc::clone(&direct_drop_counter)),
+    };
+    let direct_result = enum_string_state_parser_with_validator::<Provider, _, _>(
+        Value::String("yes".into()),
+        &direct_options,
+        {
+            let calls = Arc::clone(&direct_validator_calls);
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        },
+    )
+    .unwrap();
+    let macro_validator_calls = Arc::new(AtomicUsize::new(0));
+    let macro_contains_calls = Arc::new(AtomicUsize::new(0));
+    let macro_display_calls = Arc::new(AtomicUsize::new(0));
+    let macro_options = StringEnumOptions {
+        allowed: vec!["yes".into()],
+        display: "['yes']".into(),
+        contains_calls: Arc::clone(&macro_contains_calls),
+        display_calls: Arc::clone(&macro_display_calls),
+        fail_contains: false,
+        fail_display: false,
+        drop_counter: None,
+    };
+    let macro_result = jax::macros::_src::config::enum_string_state_parser_with_validator!(
+        Provider;
+        Value::String("yes".into()),
+        &macro_options,
+        {
+            let calls = Arc::clone(&macro_validator_calls);
+            move |_| {
+                calls.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            }
+        }
+    )
+    .unwrap();
+    assert_eq!(direct_result, macro_result);
+    assert_eq!(direct_validator_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(macro_validator_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(direct_contains_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(direct_display_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(direct_drop_counter.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        enum_string_state_parser::<Provider, _>(Value::String("yes".into()), &direct_options)
+            .unwrap(),
+        Value::String("yes".into())
+    );
+    assert_eq!(direct_drop_counter.load(Ordering::SeqCst), 0);
+    drop(direct_options);
+    assert_eq!(direct_drop_counter.load(Ordering::SeqCst), 1);
+
+    let membership_contains_calls = Arc::new(AtomicUsize::new(0));
+    let membership_display_calls = Arc::new(AtomicUsize::new(0));
+    let membership_options = StringEnumOptions {
+        allowed: vec!["yes".into()],
+        display: "['yes']".into(),
+        contains_calls: Arc::clone(&membership_contains_calls),
+        display_calls: Arc::clone(&membership_display_calls),
+        fail_contains: false,
+        fail_display: false,
+        drop_counter: None,
+    };
+    let membership_error =
+        enum_string_state_parser::<Provider, _>(Value::String("no".into()), &membership_options)
+            .unwrap_err();
+    assert_eq!(
+        membership_error.to_string(),
+        "new enum value must be in ['yes'], got no of type <class 'str'>."
+    );
+    assert_eq!(membership_contains_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(membership_display_calls.load(Ordering::SeqCst), 1);
+
+    let type_contains_calls = Arc::new(AtomicUsize::new(0));
+    let type_display_calls = Arc::new(AtomicUsize::new(0));
+    let type_options = StringEnumOptions {
+        allowed: vec!["strict".into()],
+        display: "['strict']".into(),
+        contains_calls: Arc::clone(&type_contains_calls),
+        display_calls: Arc::clone(&type_display_calls),
+        fail_contains: false,
+        fail_display: false,
+        drop_counter: None,
+    };
+    let type_error = enum_string_state_parser::<Provider, _>(
+        Value::Promotion(NumpyDtypePromotion::Strict),
+        &type_options,
+    )
+    .unwrap_err();
+    assert_eq!(
+        type_error.to_string(),
+        "new enum value must be in ['strict'], got <enum> of type <enum 'ConfigEnum'>."
+    );
+    assert_eq!(type_contains_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(type_display_calls.load(Ordering::SeqCst), 1);
+
+    let none_contains_calls = Arc::new(AtomicUsize::new(0));
+    let none_display_calls = Arc::new(AtomicUsize::new(0));
+    let none_options = StringEnumOptions {
+        allowed: vec![],
+        display: "display-failure-is-skipped".into(),
+        contains_calls: Arc::clone(&none_contains_calls),
+        display_calls: Arc::clone(&none_display_calls),
+        fail_contains: true,
+        fail_display: true,
+        drop_counter: None,
+    };
+    assert_eq!(
+        optional_enum_string_state_parser::<Provider, _>(Value::None, &none_options,).unwrap(),
+        Value::None
+    );
+    assert_eq!(none_contains_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(none_display_calls.load(Ordering::SeqCst), 0);
+
+    let failed_options = StringEnumOptions {
+        allowed: vec!["yes".into()],
+        display: "display-skipped".into(),
+        contains_calls: Arc::new(AtomicUsize::new(0)),
+        display_calls: Arc::new(AtomicUsize::new(0)),
+        fail_contains: true,
+        fail_display: true,
+        drop_counter: None,
+    };
+    let failed_contains =
+        enum_string_state_parser::<Provider, _>(Value::String("yes".into()), &failed_options)
+            .unwrap_err();
+    assert_eq!(failed_contains.to_string(), "options contains failed");
+
+    let validator_calls = Arc::new(AtomicUsize::new(0));
+    let direct_validator_calls = Arc::clone(&validator_calls);
+    let direct = enum_state_parser_with_validator::<Provider, NumpyDtypePromotion, _>(
+        Value::Custom {
+            debug_repr: "debug".into(),
+            source_str: "enum-input-error".into(),
+        },
+        move |_| {
+            direct_validator_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .expect_err("fallible enum classification should propagate");
+    assert_eq!(direct.to_string(), "original enum input failure");
+    assert_eq!(validator_calls.load(Ordering::SeqCst), 0);
+
+    let macro_validator_calls = Arc::new(AtomicUsize::new(0));
+    let macro_validator_calls_in_validator = Arc::clone(&macro_validator_calls);
+    let bang = jax::macros::_src::config::enum_state_parser_with_validator!(
+        Provider,
+        NumpyDtypePromotion;
+        Value::Custom {
+            debug_repr: "debug".into(),
+            source_str: "enum-input-error".into(),
+        },
+        move |_| {
+            macro_validator_calls_in_validator.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    )
+    .expect_err("macro should propagate fallible enum classification");
+    assert_eq!(bang.to_string(), "original enum input failure");
+    assert_eq!(macro_validator_calls.load(Ordering::SeqCst), 0);
+
+    assert_eq!(
+        int_state_parser::<Provider>(Value::Bool(true)).unwrap(),
+        jax::macros::_src::config::int_state_parser!(Provider; Value::Bool(true)).unwrap()
+    );
+    assert_eq!(
+        float_state_parser::<Provider>(Value::Int(3)).unwrap(),
+        jax::macros::_src::config::float_state_parser!(Provider; Value::Int(3)).unwrap()
+    );
+    assert_eq!(
+        float_state_parser::<Provider>(Value::Float("1.5".into())).unwrap(),
+        jax::macros::_src::config::float_state_parser!(Provider; Value::Float("1.5".into()))
+            .unwrap()
+    );
+    assert_eq!(
+        int_state_parser::<Provider>(Value::None).unwrap(),
+        jax::macros::_src::config::int_state_parser!(Provider; Value::None).unwrap()
+    );
+    assert_eq!(
+        string_state_parser::<Provider>(Value::String("same".into())).unwrap(),
+        jax::macros::_src::config::string_state_parser!(Provider; Value::String("same".into()))
+            .unwrap()
+    );
+    assert_eq!(
+        optional_string_state_parser::<Provider>(Value::None).unwrap(),
+        jax::macros::_src::config::optional_string_state_parser!(Provider; Value::None).unwrap()
+    );
+
+    let direct_calls = Arc::new(AtomicUsize::new(0));
+    let direct_value_calls = Arc::clone(&direct_calls);
+    let direct = int_state_parser_with_validator::<Provider, _>(
+        {
+            direct_value_calls.fetch_add(1, Ordering::SeqCst);
+            Value::Int(4)
+        },
+        |_| Ok(()),
+    );
+    let macro_calls = Arc::new(AtomicUsize::new(0));
+    let macro_value_calls = Arc::clone(&macro_calls);
+    let bang = jax::macros::_src::config::int_state_parser_with_validator!(
+        Provider;
+        {
+            macro_value_calls.fetch_add(1, Ordering::SeqCst);
+            Value::Int(4)
+        },
+        |_| Ok(())
+    );
+    assert_eq!(direct.unwrap(), bang.unwrap());
+    assert_eq!(direct_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(macro_calls.load(Ordering::SeqCst), 1);
 
     let direct = parse_enum_class::<NumpyDtypePromotion>(Err(ConfigParseError::new("bad")))
         .unwrap_err()

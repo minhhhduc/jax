@@ -1,18 +1,28 @@
-//! Immutable source-name metadata from `jax._src.source_info_util`.
+//! Source-name metadata and the thread-local source-info context from
+//! `jax._src.source_info_util`.
 //!
-//! This module contains the small, traceback-independent part of the upstream
-//! source-info utility.  Tracebacks, filtering, and the thread-local source
-//! context are intentionally separate translation work.
+//! Traceback capture stays provider-owned: the source asks the native traceback
+//! boundary for a traceback in `current()` and walks `xla_client.Traceback`
+//! frames in `user_frames`.  Those adapters are not ported, so `current()`
+//! returns the recorded context unchanged and `summarize` takes the frames the
+//! provider decoded.  Filename filtering is prefix-based here; the source uses
+//! a regular expression built from the same registered paths (the same
+//! representation difference `traceback_util` already documents).
 
+use std::any::Any;
+use std::cell::RefCell;
+use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Add;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use num_bigint::{BigInt, Sign};
 
-use super::core::{SourceError, SourceErrorClass};
+use super::core::{CoreIrValue, SourceError, SourceErrorClass};
 use super::deprecations::python_repr;
 use super::util::{IndexProtocol, PyIndex};
+pub use jax_macros::dataclass;
 
 /// A source name-stack scope.
 ///
@@ -307,6 +317,7 @@ impl fmt::Debug for NameStackEntry {
 /// The private `Vec` is the Rust representation of the source immutable tuple;
 /// all access is read-only and every operation returns a fresh stack.
 #[derive(Clone)]
+#[dataclass(frozen, slots, init = preserve, eq = preserve, hash = preserve, repr = preserve)]
 pub struct NameStack {
     stack: Vec<NameStackEntry>,
 }
@@ -622,4 +633,457 @@ fn new_name_stack_impl(name: Option<&str>) -> NameStack {
     } else {
         NameStack::new().extend(name.to_owned())
     }
+}
+
+/// Source `SourceInfo`: the traceback handle plus the name stack attached to a
+/// Jaxpr equation.
+///
+/// The traceback itself is provider-owned: it comes from the traceback/stack
+/// boundary, which this module does not implement yet, so it is held as an
+/// opaque [`CoreIrValue`]. `replace` mirrors the source's keyword-only
+/// behavior: an unspecified component keeps the current value.
+#[derive(Clone)]
+pub struct SourceInfo {
+    traceback: Option<CoreIrValue>,
+    name_stack: NameStack,
+}
+
+impl SourceInfo {
+    /// Construct a source info from its two source fields.
+    pub fn new(traceback: Option<CoreIrValue>, name_stack: NameStack) -> Self {
+        Self {
+            traceback,
+            name_stack,
+        }
+    }
+
+    /// The provider-owned traceback handle, if one was captured.
+    pub fn traceback(&self) -> Option<&CoreIrValue> {
+        self.traceback.as_ref()
+    }
+
+    /// The name stack relative to the enclosing Jaxpr.
+    pub fn name_stack(&self) -> &NameStack {
+        &self.name_stack
+    }
+
+    /// Source `replace`: unspecified fields keep their current value.
+    pub fn replace(&self, traceback: Option<CoreIrValue>, name_stack: Option<NameStack>) -> Self {
+        Self {
+            traceback: traceback.or_else(|| self.traceback.clone()),
+            name_stack: name_stack.unwrap_or_else(|| self.name_stack.clone()),
+        }
+    }
+}
+
+/// Source `new_source_info()`: no traceback, empty name stack.
+pub fn new_source_info() -> SourceInfo {
+    SourceInfo::new(None, NameStack::new())
+}
+
+// ---------------------------------------------------------------------------
+// User-context exception
+// ---------------------------------------------------------------------------
+
+/// Source `JaxStackTraceBeforeTransformation`.
+#[derive(Debug)]
+pub struct JaxStackTraceBeforeTransformation {
+    message: String,
+}
+
+impl JaxStackTraceBeforeTransformation {
+    /// Source `_message`, prepended by the traceback boundary.
+    pub const DEFAULT_MESSAGE: &'static str = "The preceding stack trace is the \
+source of the JAX operation that, once transformed by JAX, triggered the \
+following exception.\n\n--------------------";
+
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for JaxStackTraceBeforeTransformation {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.message)
+    }
+}
+
+impl Error for JaxStackTraceBeforeTransformation {}
+
+/// Source `has_user_context`: whether the cause chain carries a
+/// `JaxStackTraceBeforeTransformation`.
+pub fn has_user_context(error: &(dyn Error + 'static)) -> bool {
+    let mut current = Some(error);
+    while let Some(error) = current {
+        if error
+            .downcast_ref::<JaxStackTraceBeforeTransformation>()
+            .is_some()
+        {
+            return true;
+        }
+        current = error.source();
+    }
+    false
+}
+
+// ---------------------------------------------------------------------------
+// Thread-local source-info context
+// ---------------------------------------------------------------------------
+
+thread_local! {
+    static SOURCE_INFO_CONTEXT: RefCell<SourceInfo> = RefCell::new(new_source_info());
+}
+
+/// Source `current()`.
+///
+/// The source fills a missing traceback from the native traceback boundary;
+/// that adapter is unported, so the recorded context is returned unchanged.
+pub fn current() -> SourceInfo {
+    SOURCE_INFO_CONTEXT.with(|context| context.borrow().clone())
+}
+
+/// Replace the recorded context. Used by the context managers and by tests.
+pub fn set_current(source_info: SourceInfo) {
+    SOURCE_INFO_CONTEXT.with(|context| *context.borrow_mut() = source_info);
+}
+
+/// Source `current_name_stack`.
+pub fn current_name_stack() -> NameStack {
+    current().name_stack().clone()
+}
+
+struct ContextGuard {
+    prev: Option<SourceInfo>,
+}
+
+impl ContextGuard {
+    fn new() -> Self {
+        Self {
+            prev: Some(current()),
+        }
+    }
+}
+
+impl Drop for ContextGuard {
+    fn drop(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            set_current(prev);
+        }
+    }
+}
+
+/// Source `ExtendNameStackContextManager`.
+pub struct ExtendNameStack {
+    name: String,
+    prev: Option<SourceInfo>,
+}
+
+impl ExtendNameStack {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            prev: None,
+        }
+    }
+
+    /// Source `__enter__`: push a transform scope and return the new stack.
+    pub fn enter(&mut self) -> NameStack {
+        let prev = current();
+        let name_stack = prev.name_stack().extend(self.name.clone());
+        self.prev = Some(prev.clone());
+        set_current(prev.replace(None, Some(name_stack.clone())));
+        name_stack
+    }
+
+    /// Source `__exit__`.
+    pub fn exit(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            set_current(prev);
+        }
+    }
+
+    /// Source `__call__`: run `f` under a fresh manager.
+    pub fn call<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        let _guard = ContextGuard::new();
+        let mut manager = Self::new(self.name.clone());
+        manager.enter();
+        let result = f();
+        manager.exit();
+        result
+    }
+}
+
+/// Source `SetNameStackContextManager`.
+pub struct SetNameStack {
+    name_stack: NameStack,
+    prev: Option<SourceInfo>,
+}
+
+impl SetNameStack {
+    pub fn new(name_stack: NameStack) -> Self {
+        Self {
+            name_stack,
+            prev: None,
+        }
+    }
+
+    /// Source `__enter__`.
+    pub fn enter(&mut self) {
+        let prev = current();
+        self.prev = Some(prev.clone());
+        set_current(prev.replace(None, Some(self.name_stack.clone())));
+    }
+
+    /// Source `__exit__`.
+    pub fn exit(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            set_current(prev);
+        }
+    }
+
+    /// Source `__call__`.
+    pub fn call<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        let _guard = ContextGuard::new();
+        let mut manager = Self::new(self.name_stack.clone());
+        manager.enter();
+        let result = f();
+        manager.exit();
+        result
+    }
+}
+
+/// Source `reset_name_stack`: replace the stack with an empty one.
+pub fn reset_name_stack() -> SetNameStack {
+    SetNameStack::new(NameStack::new())
+}
+
+/// Source `TransformNameStackContextManager`.
+pub struct TransformNameStack {
+    name: String,
+    prev: Option<SourceInfo>,
+}
+
+impl TransformNameStack {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            prev: None,
+        }
+    }
+
+    /// Source `__enter__`: add a transform to the stack and return it.
+    pub fn enter(&mut self) -> NameStack {
+        let prev = current();
+        let name_stack = prev.name_stack().transform(self.name.clone());
+        self.prev = Some(prev.clone());
+        set_current(prev.replace(None, Some(name_stack.clone())));
+        name_stack
+    }
+
+    /// Source `__exit__`.
+    pub fn exit(&mut self) {
+        if let Some(prev) = self.prev.take() {
+            set_current(prev);
+        }
+    }
+
+    /// Source `__call__`.
+    pub fn call<F, R>(&self, f: F) -> R
+    where
+        F: FnOnce() -> R,
+    {
+        let _guard = ContextGuard::new();
+        let mut manager = Self::new(self.name.clone());
+        manager.enter();
+        let result = f();
+        manager.exit();
+        result
+    }
+}
+
+// ---------------------------------------------------------------------------
+// User-filename heuristics
+// ---------------------------------------------------------------------------
+
+static EXCLUDED_PATHS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+static INCLUDED_PATHS: LazyLock<Mutex<Vec<String>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+/// Source `register_exclusion`.
+pub fn register_exclusion(path: impl Into<String>) {
+    EXCLUDED_PATHS
+        .lock()
+        .expect("source-info exclusion lock poisoned")
+        .push(path.into());
+}
+
+/// Source `register_inclusion`.
+pub fn register_inclusion(path: impl Into<String>) {
+    INCLUDED_PATHS
+        .lock()
+        .expect("source-info inclusion lock poisoned")
+        .push(path.into());
+}
+
+/// Snapshot the registered exclusion prefixes.
+pub fn excluded_paths() -> Vec<String> {
+    EXCLUDED_PATHS
+        .lock()
+        .expect("source-info exclusion lock poisoned")
+        .clone()
+}
+
+/// Snapshot the registered inclusion prefixes.
+pub fn included_paths() -> Vec<String> {
+    INCLUDED_PATHS
+        .lock()
+        .expect("source-info inclusion lock poisoned")
+        .clone()
+}
+
+/// Source `is_user_filename`.
+pub fn is_user_filename(filename: &str) -> bool {
+    // The source inclusion regex always ends with a `_test.py$` alternative.
+    let included = filename.ends_with("_test.py")
+        || INCLUDED_PATHS
+            .lock()
+            .expect("source-info inclusion lock poisoned")
+            .iter()
+            .any(|prefix| filename.starts_with(prefix));
+    if included {
+        return true;
+    }
+    !EXCLUDED_PATHS
+        .lock()
+        .expect("source-info exclusion lock poisoned")
+        .iter()
+        .any(|prefix| filename.starts_with(prefix))
+}
+
+// ---------------------------------------------------------------------------
+// Frame summaries
+// ---------------------------------------------------------------------------
+
+/// Source `summarize` over provider-decoded frames.
+pub fn summarize(frames: &[Frame], num_frames: usize) -> String {
+    let mut summaries: Vec<String> = frames
+        .iter()
+        .take(num_frames)
+        .map(_summarize_frame)
+        .collect();
+    summaries.reverse();
+    summaries.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Traceback decoding
+// ---------------------------------------------------------------------------
+
+/// One decoded traceback frame.
+///
+/// The source reads `xla_client.Traceback` raw frames and decodes
+/// `code_addr2location`; that native decoder is part of the unported runtime,
+/// so the port's provider supplies the decoded location fields directly.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct TracebackFrame {
+    pub file_name: String,
+    pub function_name: String,
+    pub start_line: BigInt,
+    pub start_column: BigInt,
+    pub end_line: BigInt,
+    pub end_column: BigInt,
+}
+
+impl TracebackFrame {
+    pub fn new(
+        file_name: impl Into<String>,
+        function_name: impl Into<String>,
+        start_line: impl Into<BigInt>,
+        start_column: impl Into<BigInt>,
+        end_line: impl Into<BigInt>,
+        end_column: impl Into<BigInt>,
+    ) -> Self {
+        Self {
+            file_name: file_name.into(),
+            function_name: function_name.into(),
+            start_line: start_line.into(),
+            start_column: start_column.into(),
+            end_line: end_line.into(),
+            end_column: end_column.into(),
+        }
+    }
+}
+
+/// A provider-owned traceback: decoded frames in innermost-first order.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct Traceback {
+    frames: Vec<TracebackFrame>,
+}
+
+impl Traceback {
+    pub fn new(frames: Vec<TracebackFrame>) -> Self {
+        Self { frames }
+    }
+
+    pub fn raw_frames(&self) -> &[TracebackFrame] {
+        &self.frames
+    }
+}
+
+/// Source `raw_frame_to_frame` with the location already decoded.
+pub fn raw_frame_to_frame(frame: &TracebackFrame) -> Frame {
+    Frame::new(
+        frame.file_name.clone(),
+        frame.function_name.clone(),
+        frame.start_line.clone(),
+        frame.start_column.clone(),
+        frame.end_line.clone(),
+        frame.end_column.clone(),
+    )
+}
+
+fn traceback_from_handle(traceback: Option<&CoreIrValue>) -> Option<Traceback> {
+    let traceback = traceback?;
+    (&**traceback as &dyn Any)
+        .downcast_ref::<Traceback>()
+        .cloned()
+}
+
+/// Source `user_frames`: innermost-first frames outside the excluded paths.
+pub fn user_frames(traceback: Option<&CoreIrValue>) -> Vec<Frame> {
+    let Some(traceback) = traceback_from_handle(traceback) else {
+        return Vec::new();
+    };
+    traceback
+        .raw_frames()
+        .iter()
+        .filter(|frame| is_user_filename(&frame.file_name))
+        .map(raw_frame_to_frame)
+        .collect()
+}
+
+/// Source `user_frame`: the innermost user frame.
+pub fn user_frame(traceback: Option<&CoreIrValue>) -> Option<Frame> {
+    user_frames(traceback).into_iter().next()
+}
+
+/// Source `summarize` over a [`SourceInfo`] traceback.
+pub fn summarize_source_info(source_info: &SourceInfo, num_frames: usize) -> String {
+    summarize(&user_frames(source_info.traceback()), num_frames)
+}
+
+/// Attach a decoded traceback to a source info handle.
+pub fn traceback_handle(traceback: Traceback) -> CoreIrValue {
+    Arc::new(traceback) as CoreIrValue
 }

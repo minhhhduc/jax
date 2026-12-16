@@ -1,0 +1,2069 @@
+//! Port of the primitive-definition core of `jax/_src/lax/lax.py`.
+//!
+//! Scope: the dtype-class tables, the standard unary/n-ary primitive
+//! constructors with their abstract-evaluation rules, and the elementwise
+//! arithmetic/comparison/logical primitives used across lax and jax.numpy.
+//!
+//! Provider boundaries: lowering to MLIR (and therefore `def_impl` execution),
+//! sharding/manual-axis rules and batching registration need the unported
+//! native/interpreters layers; the abstract-evaluation rules here are the
+//! source-defined shape/dtype contract.
+
+use std::sync::LazyLock;
+
+use num_bigint::BigInt;
+
+use super::super::core::{
+    AbstractValueRef, CoreIrError, CoreIrValue, Primitive, PrimitiveRef, SourceError,
+};
+use super::super::dtypes::{DType, DTypeKind};
+use super::utils;
+
+/// Source `_int` (`np.integer`).
+pub const INT: &[DTypeKind] = &[DTypeKind::SignedInteger, DTypeKind::UnsignedInteger];
+/// Source `_float` (`np.floating`).
+pub const FLOAT: &[DTypeKind] = &[DTypeKind::RealFloating];
+/// Source `_complex` (`np.complexfloating`).
+pub const COMPLEX: &[DTypeKind] = &[DTypeKind::ComplexFloating];
+/// Source `_bool` (`np.bool_`).
+pub const BOOL: &[DTypeKind] = &[DTypeKind::Bool];
+/// Source `_num = _int | _float | _complex`.
+pub const NUM: &[DTypeKind] = &[
+    DTypeKind::SignedInteger,
+    DTypeKind::UnsignedInteger,
+    DTypeKind::RealFloating,
+    DTypeKind::ComplexFloating,
+];
+/// Source `_any = _int | _float | _complex | _bool`.
+pub const ANY: &[DTypeKind] = &[
+    DTypeKind::SignedInteger,
+    DTypeKind::UnsignedInteger,
+    DTypeKind::RealFloating,
+    DTypeKind::ComplexFloating,
+    DTypeKind::Bool,
+];
+/// Source `_bool_or_int = _int | _bool`.
+pub const BOOL_OR_INT: &[DTypeKind] = &[
+    DTypeKind::SignedInteger,
+    DTypeKind::UnsignedInteger,
+    DTypeKind::Bool,
+];
+/// Source `_ordered = _int | _float | _bool`.
+pub const ORDERED: &[DTypeKind] = &[
+    DTypeKind::SignedInteger,
+    DTypeKind::UnsignedInteger,
+    DTypeKind::RealFloating,
+    DTypeKind::Bool,
+];
+
+pub const BINARY_NUM: &[&[DTypeKind]] = &[NUM, NUM];
+pub const BINARY_ANY: &[&[DTypeKind]] = &[ANY, ANY];
+pub const BINARY_ORDERED: &[&[DTypeKind]] = &[ORDERED, ORDERED];
+pub const BINARY_BOOL_OR_INT: &[&[DTypeKind]] = &[BOOL_OR_INT, BOOL_OR_INT];
+pub const BINARY_ATAN2: &[&[DTypeKind]] = &[NUM, NUM];
+
+/// How a primitive computes its result dtype from its operand avals.
+#[derive(Clone, Copy, Debug)]
+pub enum ResultKind {
+    /// `input_dtype`: the first operand's dtype.
+    Input,
+    /// `_fixed_dtype(np.bool_)`.
+    Bool,
+    /// `_complex_basetype`: the real dtype of a complex operand.
+    ComplexBase,
+    /// `_complex_dtype`: complex64 for real inputs, otherwise the operand dtype.
+    ComplexDtype,
+    /// A fixed dtype.
+    Fixed(DType),
+}
+
+/// Source `input_dtype`.
+fn input_dtype(avals: &[&AbstractValueRef]) -> Result<DType, SourceError> {
+    let first = avals.first().ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "a primitive requires at least one operand",
+        )
+    })?;
+    first
+        .comparison()
+        .map(|comparison| comparison.dtype)
+        .ok_or_else(|| {
+            SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                "expected a shaped aval",
+            )
+        })
+}
+
+fn resolve_result_kind(kind: ResultKind, avals: &[&AbstractValueRef]) -> DType {
+    let dtype = input_dtype(avals).unwrap_or(DType::Float32);
+    match kind {
+        ResultKind::Input => dtype,
+        ResultKind::Bool => DType::Bool,
+        ResultKind::ComplexBase => match dtype {
+            DType::Complex64 => DType::Float32,
+            DType::Complex128 => DType::Float64,
+            other => other,
+        },
+        ResultKind::ComplexDtype => match dtype {
+            DType::Complex64 | DType::Complex128 => dtype,
+            _ => DType::Complex64,
+        },
+        ResultKind::Fixed(dtype) => dtype,
+    }
+}
+
+fn make_op(
+    name: &'static str,
+    accepted: &'static [&'static [DTypeKind]],
+    kind: ResultKind,
+    require_same: bool,
+) -> PrimitiveRef {
+    let primitive = Primitive::new(name);
+    utils::register_standard_abstract_eval(
+        &primitive,
+        name,
+        |avals| utils::broadcasting_shape_rule(name, avals),
+        move |avals| {
+            let result_dtype =
+                |avals: &[&AbstractValueRef]| -> DType { resolve_result_kind(kind, avals) };
+            utils::naryop_dtype_rule(result_dtype, accepted, name, avals, require_same, None)
+        },
+    );
+    PrimitiveRef::new(primitive)
+}
+
+macro_rules! make_getter {
+    ($getter:ident, $static:ident, $name:literal, $accepted:expr, $kind:expr, $same:literal) => {
+        static $static: LazyLock<PrimitiveRef> =
+            LazyLock::new(|| make_op($name, $accepted, $kind, $same));
+
+        /// Source primitive binding.
+        pub fn $getter() -> &'static PrimitiveRef {
+            &$static
+        }
+    };
+}
+
+make_getter!(add_p, ADD_P, "add", BINARY_NUM, ResultKind::Input, true);
+make_getter!(
+    sub_p,
+    SUB_P,
+    "subtract",
+    BINARY_NUM,
+    ResultKind::Input,
+    true
+);
+make_getter!(mul_p, MUL_P, "mul", BINARY_NUM, ResultKind::Input, true);
+make_getter!(div_p, DIV_P, "div", BINARY_NUM, ResultKind::Input, true);
+make_getter!(max_p, MAX_P, "max", BINARY_NUM, ResultKind::Input, true);
+make_getter!(min_p, MIN_P, "min", BINARY_NUM, ResultKind::Input, true);
+make_getter!(eq_p, EQ_P, "eq", BINARY_ANY, ResultKind::Bool, true);
+make_getter!(ne_p, NE_P, "ne", BINARY_ANY, ResultKind::Bool, true);
+make_getter!(ge_p, GE_P, "ge", BINARY_ORDERED, ResultKind::Bool, true);
+make_getter!(gt_p, GT_P, "gt", BINARY_ORDERED, ResultKind::Bool, true);
+make_getter!(le_p, LE_P, "le", BINARY_ORDERED, ResultKind::Bool, true);
+make_getter!(lt_p, LT_P, "lt", BINARY_ORDERED, ResultKind::Bool, true);
+make_getter!(
+    and_p,
+    AND_P,
+    "and",
+    BINARY_BOOL_OR_INT,
+    ResultKind::Input,
+    true
+);
+make_getter!(
+    or_p,
+    OR_P,
+    "or",
+    BINARY_BOOL_OR_INT,
+    ResultKind::Input,
+    true
+);
+make_getter!(
+    xor_p,
+    XOR_P,
+    "xor",
+    BINARY_BOOL_OR_INT,
+    ResultKind::Input,
+    true
+);
+make_getter!(
+    shift_left_p,
+    SHIFT_LEFT_P,
+    "shift_left",
+    &[INT, INT],
+    ResultKind::Input,
+    true
+);
+make_getter!(
+    shift_right_arithmetic_p,
+    SHIFT_RIGHT_ARITHMETIC_P,
+    "shift_right_arithmetic",
+    &[INT, INT],
+    ResultKind::Input,
+    true
+);
+make_getter!(
+    atan2_p,
+    ATAN2_P,
+    "atan2",
+    BINARY_ATAN2,
+    ResultKind::Input,
+    true
+);
+make_getter!(abs_p, ABS_P, "abs", &[ANY], ResultKind::ComplexBase, true);
+make_getter!(neg_p, NEG_P, "neg", &[NUM], ResultKind::Input, true);
+make_getter!(sign_p, SIGN_P, "sign", &[NUM], ResultKind::Input, true);
+make_getter!(
+    square_p,
+    SQUARE_P,
+    "square",
+    &[NUM],
+    ResultKind::Input,
+    true
+);
+make_getter!(
+    reciprocal_p,
+    RECIPROCAL_P,
+    "reciprocal",
+    &[NUM],
+    ResultKind::Input,
+    true
+);
+make_getter!(exp_p, EXP_P, "exp", &[NUM], ResultKind::Input, true);
+make_getter!(exp2_p, EXP2_P, "exp2", &[NUM], ResultKind::Input, true);
+make_getter!(expm1_p, EXPM1_P, "expm1", &[NUM], ResultKind::Input, true);
+make_getter!(log_p, LOG_P, "log", &[NUM], ResultKind::Input, true);
+make_getter!(log1p_p, LOG1P_P, "log1p", &[NUM], ResultKind::Input, true);
+make_getter!(log2_p, LOG2_P, "log2", &[NUM], ResultKind::Input, true);
+make_getter!(sqrt_p, SQRT_P, "sqrt", &[NUM], ResultKind::Input, true);
+make_getter!(cbrt_p, CBRT_P, "cbrt", &[NUM], ResultKind::Input, true);
+make_getter!(floor_p, FLOOR_P, "floor", &[NUM], ResultKind::Input, true);
+make_getter!(ceil_p, CEIL_P, "ceil", &[NUM], ResultKind::Input, true);
+make_getter!(
+    is_finite_p,
+    IS_FINITE_P,
+    "is_finite",
+    &[NUM],
+    ResultKind::Bool,
+    true
+);
+make_getter!(tanh_p, TANH_P, "tanh", &[NUM], ResultKind::Input, true);
+make_getter!(sin_p, SIN_P, "sin", &[NUM], ResultKind::Input, true);
+make_getter!(cos_p, COS_P, "cos", &[NUM], ResultKind::Input, true);
+make_getter!(tan_p, TAN_P, "tan", &[NUM], ResultKind::Input, true);
+make_getter!(asin_p, ASIN_P, "asin", &[NUM], ResultKind::Input, true);
+make_getter!(acos_p, ACOS_P, "acos", &[NUM], ResultKind::Input, true);
+make_getter!(atan_p, ATAN_P, "atan", &[NUM], ResultKind::Input, true);
+make_getter!(sinh_p, SINH_P, "sinh", &[NUM], ResultKind::Input, true);
+make_getter!(cosh_p, COSH_P, "cosh", &[NUM], ResultKind::Input, true);
+make_getter!(asinh_p, ASINH_P, "asinh", &[NUM], ResultKind::Input, true);
+make_getter!(acosh_p, ACOSH_P, "acosh", &[NUM], ResultKind::Input, true);
+make_getter!(atanh_p, ATANH_P, "atanh", &[NUM], ResultKind::Input, true);
+make_getter!(
+    conj_p,
+    CONJ_P,
+    "conj",
+    &[NUM],
+    ResultKind::ComplexDtype,
+    true
+);
+make_getter!(
+    real_p,
+    REAL_P,
+    "real",
+    &[COMPLEX],
+    ResultKind::ComplexBase,
+    true
+);
+make_getter!(
+    imag_p,
+    IMAG_P,
+    "imag",
+    &[COMPLEX],
+    ResultKind::ComplexBase,
+    true
+);
+make_getter!(
+    bitwise_not_p,
+    BITWISE_NOT_P,
+    "bitwise_not",
+    &[BOOL_OR_INT],
+    ResultKind::Input,
+    true
+);
+make_getter!(
+    population_count_p,
+    POPULATION_COUNT_P,
+    "population_count",
+    &[INT],
+    ResultKind::Input,
+    true
+);
+make_getter!(clz_p, CLZ_P, "clz", &[INT], ResultKind::Input, true);
+make_getter!(not_p, NOT_P, "not", &[BOOL_OR_INT], ResultKind::Input, true);
+
+/// Source `_pow_dtype_rule`.
+pub fn pow_dtype_rule(avals: &[&AbstractValueRef]) -> Result<DType, SourceError> {
+    let x = input_dtype(&avals[..1])?;
+    let y = avals
+        .get(1)
+        .and_then(|aval| aval.comparison())
+        .map(|comparison| comparison.dtype)
+        .ok_or_else(|| {
+            SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                "the first argument to pow must have an inexact dtype",
+            )
+        })?;
+    if is_inexact_dtype(x) && is_integer_like(y) {
+        return Ok(x);
+    }
+    if x == y {
+        return Ok(x);
+    }
+    Err(SourceError::new(
+        super::super::core::SourceErrorClass::TypeError,
+        format!(
+            "the first argument to pow must have an inexact dtype (float or complex), and the \
+             second argument must have an inexact or integer dtype, and two inexact dtypes must \
+             match, but got {x} and {y} respectively."
+        ),
+    ))
+}
+
+fn is_inexact_dtype(dtype: DType) -> bool {
+    matches!(
+        dtype.kind(),
+        DTypeKind::RealFloating | DTypeKind::ComplexFloating
+    )
+}
+
+fn is_integer_like(dtype: DType) -> bool {
+    matches!(
+        dtype.kind(),
+        DTypeKind::SignedInteger | DTypeKind::UnsignedInteger
+    )
+}
+
+/// Source `pow_p`.
+pub fn pow_p() -> &'static PrimitiveRef {
+    static POW_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("pow");
+        utils::register_standard_abstract_eval(
+            &primitive,
+            "pow",
+            |avals| utils::broadcasting_shape_rule("pow", avals),
+            |avals| {
+                utils::naryop_dtype_rule(
+                    |avals: &[&AbstractValueRef]| pow_dtype_rule(avals).unwrap_or(DType::Float32),
+                    &[NUM, NUM],
+                    "pow",
+                    avals,
+                    false,
+                    None,
+                )
+            },
+        );
+        PrimitiveRef::new(primitive)
+    });
+    &POW_P
+}
+
+/// Source `select_p`: predicate plus cases (no broadcasting).
+pub fn select_abstract_eval(avals: &[&AbstractValueRef]) -> Result<AbstractValueRef, SourceError> {
+    if avals.len() < 2 {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "select must have at least one case",
+        ));
+    }
+    let comparisons: Vec<super::super::core::AvalComparison> = avals
+        .iter()
+        .map(|aval| {
+            aval.comparison().ok_or_else(|| {
+                SourceError::new(
+                    super::super::core::SourceErrorClass::TypeError,
+                    "select requires shaped avals",
+                )
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    let pred = &comparisons[0];
+    let first_case = &comparisons[1];
+    for case in &comparisons[2..] {
+        if case.shape != first_case.shape {
+            let rendered = comparisons[1..]
+                .iter()
+                .map(|case| python_shape_tuple(&case.shape))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!("select cases must have the same shapes, got [{rendered}]."),
+            ));
+        }
+    }
+    if !pred.shape.is_empty() && pred.shape != first_case.shape {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "select `which` must be scalar or have the same shape as cases, got `which` \
+                 shape {} but case shape {}.",
+                python_shape_tuple(&pred.shape),
+                python_shape_tuple(&first_case.shape)
+            ),
+        ));
+    }
+    let pred_kind = pred.dtype.kind();
+    let pred_is_bool = pred_kind == DTypeKind::Bool;
+    let pred_is_int = matches!(
+        pred_kind,
+        DTypeKind::SignedInteger | DTypeKind::UnsignedInteger
+    );
+    if !pred_is_bool && !pred_is_int {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "select `which` must be boolean or integer type, got {}.",
+                pred.dtype
+            ),
+        ));
+    }
+    if pred_is_bool && comparisons.len() > 3 {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "select with boolean `which` cannot have > 2 cases.",
+        ));
+    }
+    utils::check_same_dtypes("select", &avals[1..])?;
+    let weak = comparisons[1..].iter().all(|case| case.weak_type);
+    let memory_space = utils::default_memory_space_rule("select", avals)?;
+    let sharding = pred
+        .sharding
+        .clone()
+        .or_else(|| first_case.sharding.clone());
+    Ok(AbstractValueRef::new(
+        super::super::core::ShapedArray::new_with(
+            first_case.shape.clone(),
+            first_case.dtype,
+            weak,
+            sharding,
+            first_case.manual_axis_type.clone(),
+            memory_space,
+            first_case.layout.clone(),
+        ),
+    ))
+}
+
+fn python_shape_tuple(shape: &[BigInt]) -> String {
+    match shape {
+        [] => "()".to_owned(),
+        [single] => format!("({single},)"),
+        values => format!(
+            "({})",
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+pub fn select_p() -> &'static PrimitiveRef {
+    static SELECT_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("select_n");
+        utils::register_standard_abstract_eval(
+            &primitive,
+            "select_n",
+            |avals| {
+                let first = avals[1].comparison().ok_or_else(|| {
+                    SourceError::new(
+                        super::super::core::SourceErrorClass::TypeError,
+                        "select requires shaped avals",
+                    )
+                })?;
+                Ok(first.shape)
+            },
+            |avals| {
+                let first = avals[1].comparison().ok_or_else(|| {
+                    SourceError::new(
+                        super::super::core::SourceErrorClass::TypeError,
+                        "select requires shaped avals",
+                    )
+                })?;
+                Ok(first.dtype)
+            },
+        );
+        PrimitiveRef::new(primitive)
+    });
+    &SELECT_P
+}
+
+/// Abstract evaluate a primitive's operands directly (test/provider hook).
+pub fn naryop_abstract_eval(
+    name: &'static str,
+    accepted: &'static [&'static [DTypeKind]],
+    kind: ResultKind,
+    avals: &[&AbstractValueRef],
+) -> Result<AbstractValueRef, SourceError> {
+    let result_dtype = |avals: &[&AbstractValueRef]| -> DType { resolve_result_kind(kind, avals) };
+    utils::standard_abstract_eval(
+        name,
+        |avals| utils::broadcasting_shape_rule(name, avals),
+        |avals| utils::naryop_dtype_rule(result_dtype, accepted, name, avals, true, None),
+        avals,
+    )
+}
+
+/// Abstract evaluate binary operands with a custom result-kind rule.
+pub fn binary_abstract_eval(
+    name: &'static str,
+    accepted: &'static [&'static [DTypeKind]],
+    bool_result: bool,
+    avals: &[&AbstractValueRef],
+) -> Result<AbstractValueRef, SourceError> {
+    let kind = if bool_result {
+        ResultKind::Bool
+    } else {
+        ResultKind::Input
+    };
+    naryop_abstract_eval(name, accepted, kind, avals)
+}
+
+/// Source `abs_p` abstract evaluation (complex operands yield their real dtype).
+pub fn abs_abstract_eval(avals: &[&AbstractValueRef]) -> Result<AbstractValueRef, SourceError> {
+    naryop_abstract_eval("abs", &[ANY], ResultKind::ComplexBase, avals)
+}
+
+/// Broadcast `avals` through the source rule (used by callers/tests).
+pub fn broadcasted_shape(
+    name: &str,
+    avals: &[&AbstractValueRef],
+) -> Result<Vec<BigInt>, SourceError> {
+    utils::broadcasting_shape_rule(name, avals)
+}
+
+/// Convert an erased value handle into an aval reference.
+pub fn value_as_aval(value: &CoreIrValue) -> Result<AbstractValueRef, CoreIrError> {
+    (&**value as &dyn std::any::Any)
+        .downcast_ref::<AbstractValueRef>()
+        .cloned()
+        .ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                "expected an aval handle",
+            ))
+        })
+}
+
+// ---------------------------------------------------------------------------
+// Parameter-driven primitives (convert/bitcast/reshape/broadcast/transpose/rev)
+// ---------------------------------------------------------------------------
+
+use super::super::tree_util::{PyTreeList, PyTreeNone, PyTreeTuple};
+
+/// Read one primitive parameter handle.
+fn read_param(params: &super::super::core::JaxprParams, key: &str) -> Option<CoreIrValue> {
+    params
+        .read()
+        .ok()
+        .and_then(|values| values.get(key).cloned())
+}
+
+/// Read a dtype-valued parameter.
+pub fn param_dtype(
+    params: &super::super::core::JaxprParams,
+    key: &str,
+) -> Result<Option<DType>, SourceError> {
+    let Some(value) = read_param(params, key) else {
+        return Ok(None);
+    };
+    let any = &*value as &dyn std::any::Any;
+    if let Some(dtype) = any.downcast_ref::<DType>() {
+        return Ok(Some(*dtype));
+    }
+    Err(SourceError::new(
+        super::super::core::SourceErrorClass::TypeError,
+        format!("parameter {key} must be a dtype"),
+    ))
+}
+
+/// Read a bool-valued parameter.
+pub fn param_bool(
+    params: &super::super::core::JaxprParams,
+    key: &str,
+) -> Result<Option<bool>, SourceError> {
+    let Some(value) = read_param(params, key) else {
+        return Ok(None);
+    };
+    let any = &*value as &dyn std::any::Any;
+    if let Some(flag) = any.downcast_ref::<bool>() {
+        return Ok(Some(*flag));
+    }
+    Err(SourceError::new(
+        super::super::core::SourceErrorClass::TypeError,
+        format!("parameter {key} must be a bool"),
+    ))
+}
+
+/// Read a tuple-of-integers parameter; `None` models `None`/absent values.
+pub fn param_ints(
+    params: &super::super::core::JaxprParams,
+    key: &str,
+) -> Result<Option<Vec<BigInt>>, SourceError> {
+    let Some(value) = read_param(params, key) else {
+        return Ok(None);
+    };
+    let any = &*value as &dyn std::any::Any;
+    if any.is::<PyTreeNone>() {
+        return Ok(None);
+    }
+    let items: Option<Vec<CoreIrValue>> = any
+        .downcast_ref::<PyTreeTuple>()
+        .map(|tuple| tuple.0.clone())
+        .or_else(|| any.downcast_ref::<PyTreeList>().map(|list| list.0.clone()));
+    let Some(items) = items else {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!("parameter {key} must be a tuple of integers"),
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let item_any = &*item as &dyn std::any::Any;
+        let value = item_any.downcast_ref::<BigInt>().cloned().or_else(|| {
+            item_any
+                .downcast_ref::<i64>()
+                .map(|value| BigInt::from(*value))
+        });
+        let Some(value) = value else {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!("parameter {key} must contain integers"),
+            ));
+        };
+        out.push(value);
+    }
+    Ok(Some(out))
+}
+
+fn operand_comparison(
+    aval: &AbstractValueRef,
+) -> Result<super::super::core::AvalComparison, SourceError> {
+    aval.comparison().ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "Attempting to pass an unexpected type {} to a primitive",
+                aval.source_repr().unwrap_or_default()
+            ),
+        )
+    })
+}
+
+fn python_tuple(values: &[BigInt]) -> String {
+    match values {
+        [] => "()".to_owned(),
+        [single] => format!("({single},)"),
+        values => format!(
+            "({})",
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn shaped_with(
+    comparison: &super::super::core::AvalComparison,
+    shape: Vec<BigInt>,
+    dtype: DType,
+    weak_type: bool,
+) -> AbstractValueRef {
+    AbstractValueRef::new(super::super::core::ShapedArray::new_with(
+        shape,
+        dtype,
+        weak_type,
+        comparison.sharding.clone(),
+        comparison.manual_axis_type.clone(),
+        comparison.memory_space,
+        comparison.layout.clone(),
+    ))
+}
+
+/// Source `_reshape_shape_rule`.
+pub fn reshape_shape_rule(
+    comparison: &super::super::core::AvalComparison,
+    new_sizes: &[BigInt],
+    dimensions: Option<&[BigInt]>,
+) -> Result<Vec<BigInt>, SourceError> {
+    if new_sizes.iter().any(|dim| *dim < BigInt::from(0)) {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "reshape new_sizes must all be positive, got {}.",
+                python_tuple(new_sizes)
+            ),
+        ));
+    }
+    if let Some(dimensions) = dimensions {
+        let mut sorted: Vec<BigInt> = dimensions.to_vec();
+        sorted.sort();
+        let expected: Vec<BigInt> = (0..comparison.shape.len()).map(BigInt::from).collect();
+        if sorted != expected {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "reshape dimensions must be a permutation of operand dimensions, got \
+                     dimensions {} for shape {}.",
+                    python_tuple(dimensions),
+                    python_tuple(&comparison.shape)
+                ),
+            ));
+        }
+    }
+    Ok(new_sizes.to_vec())
+}
+
+/// Source `_broadcast_in_dim_shape_rule`.
+pub fn broadcast_in_dim_shape_rule(
+    comparison: &super::super::core::AvalComparison,
+    shape: &[BigInt],
+    broadcast_dimensions: &[BigInt],
+) -> Result<Vec<BigInt>, SourceError> {
+    let operand_ndim = comparison.shape.len();
+    if operand_ndim != broadcast_dimensions.len() {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "broadcast_in_dim broadcast_dimensions must have length equal to operand ndim; \
+                 got broadcast_dimensions {} for operand ndim {operand_ndim}.",
+                python_tuple(broadcast_dimensions)
+            ),
+        ));
+    }
+    if shape.len() < operand_ndim {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "broadcast_in_dim target broadcast shape must have equal or higher rank to the \
+                 operand shape; got operand ndim {operand_ndim} and target broadcast ndim {}.",
+                shape.len()
+            ),
+        ));
+    }
+    let mut seen = Vec::new();
+    for dim in broadcast_dimensions {
+        let index = usize::try_from(dim.clone()).map_err(|_| {
+            SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "broadcast_in_dim broadcast_dimensions must be a subset of output \
+                     dimensions, got {} for operand ndim {operand_ndim} and shape {}.",
+                    python_tuple(broadcast_dimensions),
+                    python_tuple(shape)
+                ),
+            )
+        })?;
+        if index >= shape.len() {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "broadcast_in_dim broadcast_dimensions must be a subset of output \
+                     dimensions, got {} for operand ndim {operand_ndim} and shape {}.",
+                    python_tuple(broadcast_dimensions),
+                    python_tuple(shape)
+                ),
+            ));
+        }
+        if seen.contains(dim) {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "broadcast_in_dim broadcast_dimensions must not contain duplicates, got \
+                     broadcast_dimensions {}",
+                    python_tuple(broadcast_dimensions)
+                ),
+            ));
+        }
+        seen.push(dim.clone());
+        let operand_size = &comparison.shape[seen.len() - 1];
+        let target = &shape[index];
+        if *operand_size != BigInt::from(1) && operand_size != target {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "broadcast_in_dim operand dimension sizes must either be 1, or be equal to \
+                     their corresponding dimensions in the target broadcast shape; got operand \
+                     of shape {}, target broadcast shape {}, broadcast_dimensions {} ",
+                    python_tuple(&comparison.shape),
+                    python_tuple(shape),
+                    python_tuple(broadcast_dimensions)
+                ),
+            ));
+        }
+    }
+    Ok(shape.to_vec())
+}
+
+/// Source `_transpose_shape_rule`.
+pub fn transpose_shape_rule(
+    comparison: &super::super::core::AvalComparison,
+    permutation: &[BigInt],
+) -> Result<Vec<BigInt>, SourceError> {
+    let mut sorted: Vec<BigInt> = permutation.to_vec();
+    sorted.sort();
+    let expected: Vec<BigInt> = (0..comparison.shape.len()).map(BigInt::from).collect();
+    if sorted != expected {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "transpose permutation isn't a permutation of operand dimensions, got \
+                 permutation {} for operand shape {}.",
+                python_tuple(permutation),
+                python_tuple(&comparison.shape)
+            ),
+        ));
+    }
+    Ok(permutation
+        .iter()
+        .map(|dim| comparison.shape[usize::try_from(dim.clone()).unwrap_or(0)].clone())
+        .collect())
+}
+
+/// Source `_rev_shape_rule`.
+pub fn rev_shape_rule(
+    comparison: &super::super::core::AvalComparison,
+    dimensions: &[BigInt],
+) -> Result<Vec<BigInt>, SourceError> {
+    let mut unique = Vec::new();
+    for dim in dimensions {
+        if unique.contains(dim) {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "rev dimensions must be unique, got {}.",
+                    python_tuple(dimensions)
+                ),
+            ));
+        }
+        unique.push(dim.clone());
+    }
+    if let Some(largest) = dimensions.iter().max()
+        && usize::try_from(largest.clone()).unwrap_or(usize::MAX) >= comparison.shape.len()
+    {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "rev dimensions must all be less than operand ndim, got dimensions {} for \
+                 operand ndim {}.",
+                python_tuple(dimensions),
+                comparison.shape.len()
+            ),
+        ));
+    }
+    Ok(comparison.shape.clone())
+}
+
+/// Source `_convert_element_type_shape_rule`/`dtype`/`weak_type` rules.
+pub fn convert_element_type_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let new_dtype = param_dtype(params, "new_dtype")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "convert_element_type requires a new_dtype parameter",
+        )
+    })?;
+    let weak_type = param_bool(params, "weak_type")?.unwrap_or(false);
+    Ok(shaped_with(
+        &comparison,
+        comparison.shape.clone(),
+        new_dtype,
+        weak_type,
+    ))
+}
+
+/// Source `_bitcast_convert_type_shape_rule`/`_bitcast_convert_type_dtype_rule`.
+pub fn bitcast_convert_type_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let new_dtype = param_dtype(params, "new_dtype")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "bitcast_convert_type requires a new_dtype parameter",
+        )
+    })?;
+    let old_dtype = comparison.dtype;
+    let old_bits = super::super::dtypes::itemsize_bits(old_dtype).map_err(|error| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            error.to_string(),
+        )
+    })? as usize;
+    let new_bits = super::super::dtypes::itemsize_bits(new_dtype).map_err(|error| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            error.to_string(),
+        )
+    })? as usize;
+    let bool_or_complex = |dtype: DType| {
+        matches!(
+            dtype,
+            DType::Bool
+                | DType::Complex64
+                | DType::Complex128
+                | DType::Bcomplex32
+                | DType::Complex32
+        )
+    };
+    if (bool_or_complex(old_dtype) || bool_or_complex(new_dtype)) && old_dtype != new_dtype {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "lax.bitcast_convert_type does not support bool or complex values unless the \
+                 operand and destination types match. Got operand dtype={old_dtype}, \
+                 new_dtype={new_dtype}. Consider using the arr.view() method instead."
+            ),
+        ));
+    }
+    let shape = if old_bits == new_bits {
+        comparison.shape.clone()
+    } else if old_bits > new_bits && new_bits != 0 {
+        let mut shape = comparison.shape.clone();
+        shape.push(BigInt::from(old_bits / new_bits));
+        shape
+    } else {
+        let dim_size = comparison
+            .shape
+            .last()
+            .cloned()
+            .unwrap_or_else(|| BigInt::from(1));
+        if dim_size.clone() * BigInt::from(old_bits) != BigInt::from(new_bits) {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::ValueError,
+                format!(
+                    "Attempting to convert array of shape {} from {old_dtype} of size {old_bits} \
+                     bits to {new_dtype} of size {new_bits}, bits but {dim_size} * {old_bits} != \
+                     {new_bits}",
+                    python_tuple(&comparison.shape)
+                ),
+            ));
+        }
+        comparison.shape[..comparison.shape.len().saturating_sub(1)].to_vec()
+    };
+    Ok(shaped_with(&comparison, shape, new_dtype, false))
+}
+
+/// Source `_reshape_shape_rule` applied through a primitive.
+pub fn reshape_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let new_sizes = param_ints(params, "new_sizes")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "reshape requires a new_sizes parameter",
+        )
+    })?;
+    let dimensions = param_ints(params, "dimensions")?;
+    let shape = reshape_shape_rule(&comparison, &new_sizes, dimensions.as_deref())?;
+    Ok(shaped_with(
+        &comparison,
+        shape,
+        comparison.dtype,
+        comparison.weak_type,
+    ))
+}
+
+/// Source `_broadcast_in_dim_shape_rule` applied through a primitive.
+pub fn broadcast_in_dim_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let shape = param_ints(params, "shape")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "broadcast_in_dim requires a shape parameter",
+        )
+    })?;
+    let broadcast_dimensions = param_ints(params, "broadcast_dimensions")?.unwrap_or_default();
+    let shape = broadcast_in_dim_shape_rule(&comparison, &shape, &broadcast_dimensions)?;
+    Ok(shaped_with(
+        &comparison,
+        shape,
+        comparison.dtype,
+        comparison.weak_type,
+    ))
+}
+
+/// Source `_transpose_shape_rule` applied through a primitive.
+pub fn transpose_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let permutation = param_ints(params, "permutation")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "transpose requires a permutation parameter",
+        )
+    })?;
+    let shape = transpose_shape_rule(&comparison, &permutation)?;
+    Ok(shaped_with(
+        &comparison,
+        shape,
+        comparison.dtype,
+        comparison.weak_type,
+    ))
+}
+
+/// Source `_rev_shape_rule` applied through a primitive.
+pub fn rev_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let dimensions = param_ints(params, "dimensions")?.unwrap_or_default();
+    let shape = rev_shape_rule(&comparison, &dimensions)?;
+    Ok(shaped_with(
+        &comparison,
+        shape,
+        comparison.dtype,
+        comparison.weak_type,
+    ))
+}
+
+fn register_param_abstract_eval(
+    primitive: &Primitive,
+    rule: impl Fn(
+        &[&AbstractValueRef],
+        &super::super::core::JaxprParams,
+    ) -> Result<AbstractValueRef, SourceError>
+    + Send
+    + Sync
+    + 'static,
+) {
+    let rule = std::sync::Arc::new(rule);
+    primitive.def_abstract_eval(std::sync::Arc::new(
+        move |args: &[super::super::core::CoreIrValue],
+              params: &super::super::core::JaxprParams| {
+            let mut avals = Vec::with_capacity(args.len());
+            for arg in args {
+                let aval = value_as_aval(arg)?;
+                avals.push(aval);
+            }
+            let refs: Vec<&AbstractValueRef> = avals.iter().collect();
+            let out = rule(&refs, params).map_err(CoreIrError::Source)?;
+            Ok(std::sync::Arc::new(out) as super::super::core::CoreIrValue)
+        },
+    ));
+}
+
+macro_rules! param_primitive {
+    ($getter:ident, $static:ident, $name:literal, $rule:path) => {
+        static $static: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+            let primitive = Primitive::new($name);
+            register_param_abstract_eval(&primitive, $rule);
+            PrimitiveRef::new(primitive)
+        });
+
+        /// Source primitive binding.
+        pub fn $getter() -> &'static PrimitiveRef {
+            &$static
+        }
+    };
+}
+
+param_primitive!(
+    convert_element_type_p,
+    CONVERT_ELEMENT_TYPE_P,
+    "convert_element_type",
+    convert_element_type_abstract_eval
+);
+param_primitive!(
+    bitcast_convert_type_p,
+    BITCAST_CONVERT_TYPE_P,
+    "bitcast_convert_type",
+    bitcast_convert_type_abstract_eval
+);
+param_primitive!(reshape_p, RESHAPE_P, "reshape", reshape_abstract_eval);
+param_primitive!(
+    broadcast_in_dim_p,
+    BROADCAST_IN_DIM_P,
+    "broadcast_in_dim",
+    broadcast_in_dim_abstract_eval
+);
+param_primitive!(
+    transpose_p,
+    TRANSPOSE_P,
+    "transpose",
+    transpose_abstract_eval
+);
+param_primitive!(rev_p, REV_P, "rev", rev_abstract_eval);
+
+// ---------------------------------------------------------------------------
+// Slicing, padding, concatenation, squeeze and reduction rules
+// ---------------------------------------------------------------------------
+
+/// Read an integer-valued parameter.
+pub fn param_int(
+    params: &super::super::core::JaxprParams,
+    key: &str,
+) -> Result<Option<BigInt>, SourceError> {
+    let Some(value) = read_param(params, key) else {
+        return Ok(None);
+    };
+    let any = &*value as &dyn std::any::Any;
+    if let Some(bigint) = any.downcast_ref::<BigInt>() {
+        return Ok(Some(bigint.clone()));
+    }
+    if let Some(small) = any.downcast_ref::<i64>() {
+        return Ok(Some(BigInt::from(*small)));
+    }
+    if let Some(small) = any.downcast_ref::<usize>() {
+        return Ok(Some(BigInt::from(*small)));
+    }
+    Err(SourceError::new(
+        super::super::core::SourceErrorClass::TypeError,
+        format!("parameter {key} must be an integer"),
+    ))
+}
+
+fn check_same_rank(name: &str, shapes: &[Vec<BigInt>]) -> Result<(), SourceError> {
+    let ranks = shapes.iter().map(|shape| shape.len()).collect::<Vec<_>>();
+    if ranks.windows(2).any(|pair| pair[0] != pair[1]) {
+        let rendered = shapes
+            .iter()
+            .map(|shape| python_tuple(shape))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "Cannot concatenate arrays with different numbers of dimensions: got {rendered}."
+            ),
+        ));
+    }
+    let _ = name;
+    Ok(())
+}
+
+/// Source `_concatenate_shape_rule`.
+pub fn concatenate_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    if avals.is_empty() {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "concatenate expects at least one operand, got 0.",
+        ));
+    }
+    let comparisons = avals
+        .iter()
+        .map(|aval| operand_comparison(aval))
+        .collect::<Result<Vec<_>, _>>()?;
+    let shapes: Vec<Vec<BigInt>> = comparisons
+        .iter()
+        .map(|comparison| comparison.shape.clone())
+        .collect();
+    check_same_rank("concatenate", &shapes)?;
+    let dimension = param_int(params, "dimension")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "concatenate requires a dimension parameter",
+        )
+    })?;
+    let ndim = shapes[0].len();
+    let dimension_index = usize::try_from(dimension.clone()).unwrap_or(usize::MAX);
+    if dimension_index >= ndim {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "concatenate dimension out of bounds: dimension {dimension} for shapes {}.",
+                shapes
+                    .iter()
+                    .map(|shape| python_tuple(shape))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        ));
+    }
+    let mut out_shape = shapes[0].clone();
+    out_shape[dimension_index] = BigInt::from(0);
+    for shape in &shapes {
+        for dim in 0..ndim {
+            if dim != dimension_index && shape[dim] != shapes[0][dim] {
+                return Err(SourceError::new(
+                    super::super::core::SourceErrorClass::TypeError,
+                    format!(
+                        "Cannot concatenate arrays with shapes that differ in dimensions other \
+                         than the one being concatenated: concatenating along dimension \
+                         {dimension} for shapes {}.",
+                        shapes
+                            .iter()
+                            .map(|shape| python_tuple(shape))
+                            .collect::<Vec<_>>()
+                            .join(", ")
+                    ),
+                ));
+            }
+        }
+        out_shape[dimension_index] += shape[dimension_index].clone();
+    }
+    let weak = comparisons.iter().all(|comparison| comparison.weak_type);
+    Ok(shaped_with(
+        &comparisons[0],
+        out_shape,
+        comparisons[0].dtype,
+        weak,
+    ))
+}
+
+/// Source `_pad_shape_rule`/`_pad_dtype_rule`.
+pub fn pad_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    if avals.len() != 2 {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "pad requires an operand and a padding value",
+        ));
+    }
+    let operand = operand_comparison(avals[0])?;
+    let padding_value = operand_comparison(avals[1])?;
+    if !padding_value.shape.is_empty() {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "padding_value must be a scalar; got np.shape(padding_value)={}",
+                python_tuple(&padding_value.shape)
+            ),
+        ));
+    }
+    if operand.dtype != padding_value.dtype {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "pad operand and padding_value must be same dtype: got {} and {}.",
+                operand.dtype, padding_value.dtype
+            ),
+        ));
+    }
+    let config = param_padding_config(params, "padding_config")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "pad requires a padding_config parameter",
+        )
+    })?;
+    if config.len() != operand.shape.len() {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "length of padding_config must equal the number of axes of operand, got \
+                 padding_config {} for operand shape {}",
+                render_padding_config(&config),
+                python_tuple(&operand.shape)
+            ),
+        ));
+    }
+    if config
+        .iter()
+        .any(|(_, _, interior)| *interior < BigInt::from(0))
+    {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "interior padding in padding_config must be nonnegative, got padding_config {}",
+                render_padding_config(&config)
+            ),
+        ));
+    }
+    let mut out_shape = Vec::with_capacity(operand.shape.len());
+    for ((low, high, interior), dim) in config.iter().zip(operand.shape.iter()) {
+        // core.dilate_dim(d, i + 1) = (d - 1) * (i + 1) + 1 for d >= 1.
+        let dilated = if *dim == BigInt::from(0) {
+            BigInt::from(0)
+        } else {
+            (dim - BigInt::from(1)) * (interior + BigInt::from(1)) + BigInt::from(1)
+        };
+        out_shape.push(low + high + dilated);
+    }
+    if out_shape.iter().any(|dim| *dim < BigInt::from(0)) {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "Dimension size after padding is not at least 0, got result shape {}, for \
+                 padding_config {} and operand shape {}",
+                python_tuple(&out_shape),
+                render_padding_config(&config),
+                python_tuple(&operand.shape)
+            ),
+        ));
+    }
+    Ok(shaped_with(
+        &operand,
+        out_shape,
+        operand.dtype,
+        operand.weak_type,
+    ))
+}
+
+/// A padding config entry: `(low, high, interior)`.
+pub type PaddingConfig = Vec<(BigInt, BigInt, BigInt)>;
+
+pub fn param_padding_config(
+    params: &super::super::core::JaxprParams,
+    key: &str,
+) -> Result<Option<PaddingConfig>, SourceError> {
+    let Some(value) = read_param(params, key) else {
+        return Ok(None);
+    };
+    let any = &*value as &dyn std::any::Any;
+    if any.is::<PyTreeNone>() {
+        return Ok(None);
+    }
+    let items = any
+        .downcast_ref::<PyTreeTuple>()
+        .map(|tuple| tuple.0.clone())
+        .or_else(|| any.downcast_ref::<PyTreeList>().map(|list| list.0.clone()));
+    let Some(items) = items else {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!("parameter {key} must be a sequence of triples"),
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let item_any = &*item as &dyn std::any::Any;
+        let triple = item_any
+            .downcast_ref::<PyTreeTuple>()
+            .map(|tuple| tuple.0.clone())
+            .or_else(|| {
+                item_any
+                    .downcast_ref::<PyTreeList>()
+                    .map(|list| list.0.clone())
+            })
+            .ok_or_else(|| {
+                SourceError::new(
+                    super::super::core::SourceErrorClass::TypeError,
+                    format!("parameter {key} must contain (low, high, interior) triples"),
+                )
+            })?;
+        if triple.len() != 3 {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!("parameter {key} must contain (low, high, interior) triples"),
+            ));
+        }
+        let mut values = Vec::with_capacity(3);
+        for entry in triple {
+            let entry_any = &*entry as &dyn std::any::Any;
+            let value = entry_any.downcast_ref::<BigInt>().cloned().or_else(|| {
+                entry_any
+                    .downcast_ref::<i64>()
+                    .map(|value| BigInt::from(*value))
+            });
+            values.push(value.ok_or_else(|| {
+                SourceError::new(
+                    super::super::core::SourceErrorClass::TypeError,
+                    format!("parameter {key} must contain integers"),
+                )
+            })?);
+        }
+        out.push((values[0].clone(), values[1].clone(), values[2].clone()));
+    }
+    Ok(Some(out))
+}
+
+fn render_padding_config(config: &[(BigInt, BigInt, BigInt)]) -> String {
+    format!(
+        "[{}]",
+        config
+            .iter()
+            .map(|(low, high, interior)| format!("({low}, {high}, {interior})"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+/// Source `_compute_squeeze_shape`.
+pub fn squeeze_shape_rule(
+    shape: &[BigInt],
+    dimensions: &[BigInt],
+) -> Result<Vec<BigInt>, SourceError> {
+    let mut unique: Vec<BigInt> = Vec::new();
+    for dim in dimensions {
+        if unique.contains(dim) {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::ValueError,
+                format!("dimensions are not unique: {}", python_tuple(dimensions)),
+            ));
+        }
+        unique.push(dim.clone());
+    }
+    let mut indices = Vec::new();
+    for dim in dimensions {
+        let index = usize::try_from(dim.clone()).unwrap_or(usize::MAX);
+        if index >= shape.len() {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::ValueError,
+                format!(
+                    "dimensions outside range [0, ndim): {}",
+                    python_tuple(dimensions)
+                ),
+            ));
+        }
+        if shape[index] != BigInt::from(1) {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::ValueError,
+                format!(
+                    "cannot select an axis to squeeze out which has size not equal to one, got \
+                     shape={} and dimensions={}",
+                    python_tuple(shape),
+                    python_tuple(dimensions)
+                ),
+            ));
+        }
+        indices.push(index);
+    }
+    Ok(shape
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !indices.contains(index))
+        .map(|(_, dim)| dim.clone())
+        .collect())
+}
+
+/// Source `_squeeze_shape_rule`.
+pub fn squeeze_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let dimensions = param_ints(params, "dimensions")?.unwrap_or_default();
+    let shape = squeeze_shape_rule(&comparison.shape, &dimensions)?;
+    Ok(shaped_with(
+        &comparison,
+        shape,
+        comparison.dtype,
+        comparison.weak_type,
+    ))
+}
+
+/// Source `_slice_shape_rule` (strides default to 1).
+pub fn slice_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let start_indices = param_ints(params, "start_indices")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "slice requires a start_indices parameter",
+        )
+    })?;
+    let limit_indices = param_ints(params, "limit_indices")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "slice requires a limit_indices parameter",
+        )
+    })?;
+    let strides = param_ints(params, "strides")?;
+    if comparison.shape.len() != start_indices.len() {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "slice start_indices must have length equal to the number of dimensions of the \
+                 operand, got indices {} for operand shape {}.",
+                python_tuple(&start_indices),
+                python_tuple(&comparison.shape)
+            ),
+        ));
+    }
+    if start_indices.len() != limit_indices.len() {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "slice limit_indices must have the same length as start_indices, got \
+                 start_indices {} and limit_indices {}.",
+                python_tuple(&start_indices),
+                python_tuple(&limit_indices)
+            ),
+        ));
+    }
+    for (dim, limit) in comparison.shape.iter().zip(limit_indices.iter()) {
+        if limit > dim {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "slice limit_indices must be less than or equal to operand shape, got \
+                     limit_indices {} for operand shape {}.",
+                    python_tuple(&limit_indices),
+                    python_tuple(&comparison.shape)
+                ),
+            ));
+        }
+    }
+    if start_indices.iter().any(|start| *start < BigInt::from(0)) {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "slice start_indices must be greater than or equal to zero, got start_indices \
+                 of {}.",
+                python_tuple(&start_indices)
+            ),
+        ));
+    }
+    for (start, limit) in start_indices.iter().zip(limit_indices.iter()) {
+        if limit < start {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "slice limit_indices must be greater than or equal to start_indices, got \
+                     start_indices {} and limit_indices {}.",
+                    python_tuple(&start_indices),
+                    python_tuple(&limit_indices)
+                ),
+            ));
+        }
+    }
+    let diff: Vec<BigInt> = limit_indices
+        .iter()
+        .zip(start_indices.iter())
+        .map(|(limit, start)| limit - start)
+        .collect();
+    let shape = match strides {
+        None => diff,
+        Some(strides) => {
+            if strides.len() != comparison.shape.len() {
+                return Err(SourceError::new(
+                    super::super::core::SourceErrorClass::TypeError,
+                    format!(
+                        "slice strides must have length equal to the number of dimensions of \
+                         the operand, got strides {} for operand shape {}.",
+                        python_tuple(&strides),
+                        python_tuple(&comparison.shape)
+                    ),
+                ));
+            }
+            if strides.iter().any(|stride| *stride < BigInt::from(0)) {
+                return Err(SourceError::new(
+                    super::super::core::SourceErrorClass::TypeError,
+                    format!(
+                        "slice strides must be positive, got {}",
+                        python_tuple(&strides)
+                    ),
+                ));
+            }
+            diff.iter()
+                .zip(strides.iter())
+                .map(|(dim, stride)| {
+                    if *stride == BigInt::from(1) {
+                        dim.clone()
+                    } else {
+                        (dim + stride - BigInt::from(1)) / stride
+                    }
+                })
+                .collect()
+        }
+    };
+    Ok(shaped_with(
+        &comparison,
+        shape,
+        comparison.dtype,
+        comparison.weak_type,
+    ))
+}
+
+/// Source `_dynamic_slice_shape_rule`/`_dynamic_slice_dtype_rule`.
+pub fn dynamic_slice_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let slice_sizes = param_ints(params, "slice_sizes")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "dynamic_slice requires a slice_sizes parameter",
+        )
+    })?;
+    for (dim, size) in comparison.shape.iter().zip(slice_sizes.iter()) {
+        if size > dim {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "slice slice_sizes must be less than or equal to operand shape, got \
+                     slice_sizes {} for operand shape {}.",
+                    python_tuple(&slice_sizes),
+                    python_tuple(&comparison.shape)
+                ),
+            ));
+        }
+    }
+    if slice_sizes.iter().any(|size| *size < BigInt::from(0)) {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "slice slice_sizes must be greater than or equal to zero, got slice_sizes of {}.",
+                python_tuple(&slice_sizes)
+            ),
+        ));
+    }
+    for index_aval in &avals[1..] {
+        let index = operand_comparison(index_aval)?;
+        if !index.shape.is_empty() {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                "start_indices arguments to dynamic_slice must be scalars, got indices \
+                 [non-scalar]",
+            ));
+        }
+    }
+    Ok(shaped_with(
+        &comparison,
+        slice_sizes,
+        comparison.dtype,
+        comparison.weak_type,
+    ))
+}
+
+/// Source `_dynamic_update_slice_shape_rule`.
+pub fn dynamic_update_slice_abstract_eval(
+    avals: &[&AbstractValueRef],
+    _params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let operand = operand_comparison(avals[0])?;
+    let update = operand_comparison(avals[1])?;
+    if operand.shape.len() != update.shape.len() {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "dynamic_update_slice update must have the same rank as operand, got update \
+                 shape {} for operand shape {}.",
+                python_tuple(&update.shape),
+                python_tuple(&operand.shape)
+            ),
+        ));
+    }
+    if operand.shape.len() != avals.len() - 2 {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "dynamic_update_slice start_indices must have length equal to the rank of \
+                 operand, got indices {} for operand shape {}.",
+                avals.len() - 2,
+                python_tuple(&operand.shape)
+            ),
+        ));
+    }
+    for (dim, update_dim) in operand.shape.iter().zip(update.shape.iter()) {
+        if update_dim > dim {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "dynamic_update_slice update shape must be smaller than operand shape, got \
+                     update shape {} for operand shape {}.",
+                    python_tuple(&update.shape),
+                    python_tuple(&operand.shape)
+                ),
+            ));
+        }
+    }
+    Ok(shaped_with(
+        &operand,
+        operand.shape.clone(),
+        operand.dtype,
+        operand.weak_type,
+    ))
+}
+
+/// Source `_reduce_shape_rule`/`_reduce_dtype_rule`/`_reduce_weak_type_rule`.
+pub fn reduce_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<Vec<AbstractValueRef>, SourceError> {
+    if avals.is_empty() || !avals.len().is_multiple_of(2) {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "reduce expects operands followed by initial values",
+        ));
+    }
+    let half = avals.len() / 2;
+    let mut operand_comparisons = Vec::with_capacity(half);
+    let mut init_comparisons = Vec::with_capacity(half);
+    for aval in &avals[..half] {
+        operand_comparisons.push(operand_comparison(aval)?);
+    }
+    for aval in &avals[half..] {
+        init_comparisons.push(operand_comparison(aval)?);
+    }
+    if init_comparisons.iter().any(|init| !init.shape.is_empty()) {
+        let rendered = init_comparisons
+            .iter()
+            .map(|init| python_tuple(&init.shape))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!("reduce found non-scalar initial value: [{rendered}]"),
+        ));
+    }
+    for (operand, init) in operand_comparisons.iter().zip(init_comparisons.iter()) {
+        if operand.dtype != init.dtype {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                "reduce operand dtypes should match corresponding initial value dtypes, got \
+                 operands and initial values with different dtypes",
+            ));
+        }
+    }
+    let dimensions = param_ints(params, "dimensions")?.unwrap_or_default();
+    let mut out = Vec::with_capacity(half);
+    for (operand, init) in operand_comparisons.iter().zip(init_comparisons.iter()) {
+        let shape: Vec<BigInt> = operand
+            .shape
+            .iter()
+            .enumerate()
+            .filter(|(dim, _)| {
+                !dimensions
+                    .iter()
+                    .any(|reduced| usize::try_from(reduced.clone()).ok() == Some(*dim))
+            })
+            .map(|(_, size)| size.clone())
+            .collect();
+        out.push(shaped_with(
+            operand,
+            shape,
+            operand.dtype,
+            operand.weak_type && init.weak_type,
+        ));
+    }
+    Ok(out)
+}
+
+fn register_single_param_primitive(
+    primitive: &Primitive,
+    rule: impl Fn(
+        &[&AbstractValueRef],
+        &super::super::core::JaxprParams,
+    ) -> Result<AbstractValueRef, SourceError>
+    + Send
+    + Sync
+    + 'static,
+) {
+    register_param_abstract_eval(primitive, rule);
+}
+
+macro_rules! single_param_primitive {
+    ($getter:ident, $static:ident, $name:literal, $rule:path) => {
+        static $static: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+            let primitive = Primitive::new($name);
+            register_single_param_primitive(&primitive, $rule);
+            PrimitiveRef::new(primitive)
+        });
+
+        /// Source primitive binding.
+        pub fn $getter() -> &'static PrimitiveRef {
+            &$static
+        }
+    };
+}
+
+single_param_primitive!(
+    concatenate_p,
+    CONCATENATE_P,
+    "concatenate",
+    concatenate_abstract_eval
+);
+single_param_primitive!(pad_p, PAD_P, "pad", pad_abstract_eval);
+single_param_primitive!(squeeze_p, SQUEEZE_P, "squeeze", squeeze_abstract_eval);
+single_param_primitive!(slice_p, SLICE_P, "slice", slice_abstract_eval);
+single_param_primitive!(
+    dynamic_slice_p,
+    DYNAMIC_SLICE_P,
+    "dynamic_slice",
+    dynamic_slice_abstract_eval
+);
+single_param_primitive!(
+    dynamic_update_slice_p,
+    DYNAMIC_UPDATE_SLICE_P,
+    "dynamic_update_slice",
+    dynamic_update_slice_abstract_eval
+);
+
+/// Source `reduce_p`.
+pub fn reduce_p() -> &'static PrimitiveRef {
+    static REDUCE_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("reduce");
+        primitive.set_multiple_results(true);
+        primitive.def_abstract_eval(std::sync::Arc::new(
+            |args: &[CoreIrValue], params: &super::super::core::JaxprParams| {
+                let mut avals = Vec::with_capacity(args.len());
+                for arg in args {
+                    avals.push(value_as_aval(arg)?);
+                }
+                let refs: Vec<&AbstractValueRef> = avals.iter().collect();
+                let outs = reduce_abstract_eval(&refs, params).map_err(CoreIrError::Source)?;
+                let items: Vec<super::super::tree_util::PyTreeValue> = outs
+                    .into_iter()
+                    .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::PyTreeValue)
+                    .collect();
+                Ok(std::sync::Arc::new(PyTreeTuple(items)) as CoreIrValue)
+            },
+        ));
+        PrimitiveRef::new(primitive)
+    });
+    &REDUCE_P
+}
+
+// ---------------------------------------------------------------------------
+// Clamp, split and iota
+// ---------------------------------------------------------------------------
+
+/// Source `_clamp_shape_rule`/`_clamp_dtype_rule`.
+pub fn clamp_abstract_eval(avals: &[&AbstractValueRef]) -> Result<AbstractValueRef, SourceError> {
+    if avals.len() != 3 {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "clamp requires min, operand and max",
+        ));
+    }
+    let minimum = operand_comparison(avals[0])?;
+    let operand = operand_comparison(avals[1])?;
+    let maximum = operand_comparison(avals[2])?;
+    if !minimum.shape.is_empty() && minimum.shape != operand.shape {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "clamp requires min.shape == operand.shape or min.shape == (), got \
+                 min.shape={}, operand.shape={}.",
+                python_tuple(&minimum.shape),
+                python_tuple(&operand.shape)
+            ),
+        ));
+    }
+    if !maximum.shape.is_empty() && maximum.shape != operand.shape {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "clamp requires max.shape == operand.shape or max.shape == (), got \
+                 max.shape={}, operand.shape={}.",
+                python_tuple(&maximum.shape),
+                python_tuple(&operand.shape)
+            ),
+        ));
+    }
+    let weak = minimum.weak_type && operand.weak_type && maximum.weak_type;
+    Ok(shaped_with(
+        &operand,
+        operand.shape.clone(),
+        operand.dtype,
+        weak,
+    ))
+}
+
+/// Source `clamp_p`.
+pub fn clamp_p() -> &'static PrimitiveRef {
+    static CLAMP_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("clamp");
+        utils::register_standard_abstract_eval(
+            &primitive,
+            "clamp",
+            |avals| {
+                clamp_abstract_eval(avals).and_then(|_| {
+                    let operand = avals[1].comparison().ok_or_else(|| {
+                        SourceError::new(
+                            super::super::core::SourceErrorClass::TypeError,
+                            "clamp requires shaped avals",
+                        )
+                    })?;
+                    Ok(operand.shape)
+                })
+            },
+            |avals| {
+                let operand = avals[1].comparison().ok_or_else(|| {
+                    SourceError::new(
+                        super::super::core::SourceErrorClass::TypeError,
+                        "clamp requires shaped avals",
+                    )
+                })?;
+                Ok(operand.dtype)
+            },
+        );
+        PrimitiveRef::new(primitive)
+    });
+    &CLAMP_P
+}
+
+/// Source `_split_shape_rule`.
+pub fn split_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<Vec<AbstractValueRef>, SourceError> {
+    let operand = operand_comparison(avals[0])?;
+    let sizes = param_ints(params, "sizes")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "split requires a sizes parameter",
+        )
+    })?;
+    let axis = param_int(params, "axis")?.unwrap_or_else(|| BigInt::from(0));
+    if sizes.iter().any(|size| *size < BigInt::from(0)) {
+        let rendered = format!(
+            "[{}]",
+            sizes
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!("Sizes passed to split must be nonnegative, got {rendered}"),
+        ));
+    }
+    let axis = usize::try_from(axis.clone()).unwrap_or(usize::MAX);
+    if axis >= operand.shape.len() {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "split axis {axis} is out of bounds for operand shape {}",
+                python_tuple(&operand.shape)
+            ),
+        ));
+    }
+    let total: BigInt = sizes.iter().sum();
+    if operand.shape[axis] != total {
+        let rendered_shape = format!(
+            "[{}]",
+            operand
+                .shape
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        );
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "Sum of sizes {total} must be equal to dimension {axis} of the operand shape \
+                 {rendered_shape}"
+            ),
+        ));
+    }
+    let mut out = Vec::with_capacity(sizes.len());
+    for size in &sizes {
+        let mut shape = operand.shape.clone();
+        shape[axis] = size.clone();
+        out.push(shaped_with(
+            &operand,
+            shape,
+            operand.dtype,
+            operand.weak_type,
+        ));
+    }
+    Ok(out)
+}
+
+/// Source `split_p` (multiple results).
+pub fn split_p() -> &'static PrimitiveRef {
+    static SPLIT_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("split");
+        primitive.set_multiple_results(true);
+        primitive.def_abstract_eval(std::sync::Arc::new(
+            |args: &[CoreIrValue], params: &super::super::core::JaxprParams| {
+                let mut avals = Vec::with_capacity(args.len());
+                for arg in args {
+                    avals.push(value_as_aval(arg)?);
+                }
+                let refs: Vec<&AbstractValueRef> = avals.iter().collect();
+                let outs = split_abstract_eval(&refs, params).map_err(CoreIrError::Source)?;
+                let items: Vec<super::super::tree_util::PyTreeValue> = outs
+                    .into_iter()
+                    .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::PyTreeValue)
+                    .collect();
+                Ok(std::sync::Arc::new(PyTreeTuple(items)) as CoreIrValue)
+            },
+        ));
+        PrimitiveRef::new(primitive)
+    });
+    &SPLIT_P
+}
+
+/// Source `_iota_abstract_eval`.
+pub fn iota_abstract_eval(
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let shape = param_ints(params, "shape")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "iota requires a shape parameter",
+        )
+    })?;
+    let dtype = param_dtype(params, "dtype")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "iota requires a dtype parameter",
+        )
+    })?;
+    if !matches!(
+        dtype.kind(),
+        DTypeKind::SignedInteger
+            | DTypeKind::UnsignedInteger
+            | DTypeKind::RealFloating
+            | DTypeKind::ComplexFloating
+    ) {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "iota does not accept dtype {dtype}. Accepted dtypes are subtypes of \
+                 signedinteger, unsignedinteger, floating, complexfloating."
+            ),
+        ));
+    }
+    let dimension = param_int(params, "dimension")?.unwrap_or_else(|| BigInt::from(0));
+    let dimension_index = usize::try_from(dimension.clone()).unwrap_or(usize::MAX);
+    if dimension_index >= shape.len() {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "iota dimension must be between 0 and len(shape), got dimension={dimension} for \
+                 shape={}",
+                python_tuple(&shape)
+            ),
+        ));
+    }
+    Ok(AbstractValueRef::new(super::super::core::ShapedArray::new(
+        shape, dtype, false,
+    )))
+}
+
+/// Source `iota_p`.
+pub fn iota_p() -> &'static PrimitiveRef {
+    static IOTA_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("iota");
+        primitive.def_abstract_eval(std::sync::Arc::new(
+            |_args: &[CoreIrValue], params: &super::super::core::JaxprParams| {
+                let out = iota_abstract_eval(params).map_err(CoreIrError::Source)?;
+                Ok(std::sync::Arc::new(out) as CoreIrValue)
+            },
+        ));
+        PrimitiveRef::new(primitive)
+    });
+    &IOTA_P
+}

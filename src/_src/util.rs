@@ -7,19 +7,313 @@
 //! is the closest safe equivalent to constructing a new Python list while
 //! retaining Rust's static element types.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+use std::convert::Infallible;
 use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, RwLock};
+use std::marker::PhantomData;
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use indexmap::IndexMap;
 use num_bigint::Sign;
 use num_bigint::{BigInt, BigUint};
 
+use super::config::{NativeConfigProvider, State};
 use super::core::{
-    CoreIrValue, ShapeDimensionInput, ShapeIndexError, SourceError, SourceErrorClass,
+    CoreIrValue, ShapeDimensionInput, ShapeIndexError, SourceError, SourceErrorClass, dataclass,
 };
+use super::custom_api_util::{ClassIdentity, ClassToken};
+
+pub use jax_macros::{immutable, property};
+
+/// The source Either dataclass used to retain a value on either side of a
+/// filter operation.
+///
+/// Python stores an arbitrary object in val; Rust keeps that value typed and
+/// borrows it from the immutable container. This preserves the source
+/// object's identity without invoking a user Clone implementation.
+#[dataclass(frozen, init = preserve, eq = preserve, hash = preserve, repr = preserve)]
+#[derive(Clone, Eq, Hash, PartialEq)]
+pub struct Either<T> {
+    is_right: bool,
+    val: T,
+}
+
+impl<T> Either<T> {
+    /// Construct an Either with the source field order (is_right, val).
+    pub fn new(is_right: bool, val: T) -> Self {
+        Self { is_right, val }
+    }
+
+    /// Construct a left value.
+    pub fn left(value: T) -> Self {
+        Self::new(false, value)
+    }
+
+    /// Construct a right value.
+    pub fn right(value: T) -> Self {
+        Self::new(true, value)
+    }
+
+    /// Return the source is_right field.
+    pub const fn is_right(&self) -> bool {
+        self.is_right
+    }
+
+    /// Return the source is_left property.
+    pub const fn is_left(&self) -> bool {
+        !self.is_right
+    }
+
+    /// Borrow the immutable source value.
+    pub const fn val(&self) -> &T {
+        &self.val
+    }
+
+    /// Borrow the left value, or return a blank source assertion failure.
+    pub fn from_left(&self) -> Result<&T, SourceError> {
+        if self.is_left() {
+            Ok(&self.val)
+        } else {
+            Err(SourceError::new(SourceErrorClass::AssertionError, ""))
+        }
+    }
+
+    /// Borrow the right value, or return a blank source assertion failure.
+    pub fn from_right(&self) -> Result<&T, SourceError> {
+        if self.is_right {
+            Ok(&self.val)
+        } else {
+            Err(SourceError::new(SourceErrorClass::AssertionError, ""))
+        }
+    }
+}
+
+impl<T: fmt::Display> Either<T> {
+    /// Render the source custom Left(...)/Right(...) representation.
+    pub fn repr(&self) -> String {
+        let side = if self.is_right { "Right" } else { "Left" };
+        format!("{side}({})", self.val)
+    }
+}
+
+impl<T: fmt::Display> fmt::Debug for Either<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.repr())
+    }
+}
+
+impl<T: fmt::Display> fmt::Display for Either<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.repr())
+    }
+}
+
+/// Function form of Either::left.
+pub fn either_left<T>(value: T) -> Either<T> {
+    Either::left(value)
+}
+
+/// Function form of Either::right.
+pub fn either_right<T>(value: T) -> Either<T> {
+    Either::right(value)
+}
+
+/// Shared immutable protocol state for one source class identity.
+#[derive(Clone)]
+pub struct ImmutableClassDescriptor {
+    token: ClassToken,
+    installed: Arc<RwLock<bool>>,
+}
+
+static IMMUTABLE_CLASSES: OnceLock<Mutex<HashMap<ClassIdentity, Arc<RwLock<bool>>>>> =
+    OnceLock::new();
+
+fn immutable_class_state() -> &'static Mutex<HashMap<ClassIdentity, Arc<RwLock<bool>>>> {
+    IMMUTABLE_CLASSES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+/// Get the canonical immutable descriptor for one source class identity.
+pub fn immutable_class_descriptor(token: ClassToken) -> ImmutableClassDescriptor {
+    let identity = token.descriptor().identity();
+    let installed = {
+        let mut classes = immutable_class_state()
+            .lock()
+            .expect("immutable class registry lock poisoned");
+        classes
+            .entry(identity)
+            .or_insert_with(|| Arc::new(RwLock::new(false)))
+            .clone()
+    };
+    ImmutableClassDescriptor { token, installed }
+}
+
+impl ImmutableClassDescriptor {
+    /// Return the unchanged source class token represented by this descriptor.
+    pub const fn class_token(&self) -> ClassToken {
+        self.token
+    }
+
+    /// Return the stable class identity used by all descriptor aliases.
+    pub const fn identity(&self) -> ClassIdentity {
+        self.token.descriptor().identity()
+    }
+
+    /// Return whether the immutable protocol has been installed.
+    pub fn is_installed(&self) -> bool {
+        *self
+            .installed
+            .read()
+            .expect("immutable class state lock poisoned")
+    }
+
+    fn require_installed(&self) -> Result<(), SourceError> {
+        if self.is_installed() {
+            Ok(())
+        } else {
+            Err(SourceError::new(
+                SourceErrorClass::RuntimeError,
+                "immutable protocol is not installed",
+            ))
+        }
+    }
+
+    /// Dispatch source deepcopy while preserving the actual instance handle.
+    pub fn deepcopy<T, M: ?Sized>(&self, value: &Arc<T>, _memo: &M) -> Result<Arc<T>, SourceError> {
+        self.require_installed()?;
+        Ok(immutable_deepcopy(value))
+    }
+
+    /// Dispatch source state extraction.
+    pub fn getstate<T>(&self, value: &T) -> Result<Option<CoreIrValue>, SourceError> {
+        self.require_installed()?;
+        Ok(immutable_getstate(value))
+    }
+
+    /// Dispatch source state restoration without mutating the instance.
+    pub fn setstate<T, S>(&self, value: &T, state: S) -> Result<(), SourceError> {
+        self.require_installed()?;
+        immutable_setstate(value, state);
+        Ok(())
+    }
+
+    /// Dispatch source attribute assignment rejection.
+    pub fn setattr<T, V>(&self, _value: &T, name: &str, _new_value: V) -> Result<(), SourceError> {
+        self.require_installed()?;
+        immutable_setattr(name)
+    }
+
+    /// Dispatch source attribute deletion rejection.
+    pub fn delattr<T>(&self, _value: &T, name: &str) -> Result<(), SourceError> {
+        self.require_installed()?;
+        immutable_delattr(name)
+    }
+}
+
+/// Function form of the source immutable decorator.
+pub fn immutable(descriptor: ImmutableClassDescriptor) -> ImmutableClassDescriptor {
+    let old = {
+        let mut installed = descriptor
+            .installed
+            .write()
+            .expect("immutable class state lock poisoned");
+        std::mem::replace(&mut *installed, true)
+    };
+    let _ = old;
+    descriptor
+}
+
+/// Return the same identity-bearing object for an immutable deep copy.
+pub fn immutable_deepcopy<T>(value: &Arc<T>) -> Arc<T> {
+    Arc::clone(value)
+}
+
+/// Return the source immutable pickle state.
+pub fn immutable_getstate<T>(_value: &T) -> Option<CoreIrValue> {
+    None
+}
+
+/// Ignore the supplied source pickle state.
+pub fn immutable_setstate<T, S>(_value: &T, state: S) {
+    drop(state);
+}
+
+/// Reject source attribute assignment with Python-compatible field spelling.
+pub fn immutable_setattr(name: &str) -> Result<(), SourceError> {
+    Err(SourceError::new(
+        SourceErrorClass::AttributeError,
+        format!(
+            "cannot assign to field {}",
+            super::deprecations::python_repr(name)
+        ),
+    ))
+}
+
+/// Reject source attribute deletion with Python-compatible field spelling.
+pub fn immutable_delattr(name: &str) -> Result<(), SourceError> {
+    Err(SourceError::new(
+        SourceErrorClass::AttributeError,
+        format!(
+            "cannot delete field {}",
+            super::deprecations::python_repr(name)
+        ),
+    ))
+}
+
+/// Callback used by the source test-event hook.
+///
+/// The callback receives typed shared values instead of arbitrary Python
+/// objects. Its successful return value is deliberately discarded by
+/// test_event_with_args, matching the source helper.
+pub type TestEventListener =
+    Arc<dyn Fn(&str, &[CoreIrValue]) -> Result<CoreIrValue, SourceError> + Send + Sync + 'static>;
+
+static TEST_EVENT_LISTENER: OnceLock<Mutex<Option<TestEventListener>>> = OnceLock::new();
+
+fn test_event_listener_slot() -> &'static Mutex<Option<TestEventListener>> {
+    TEST_EVENT_LISTENER.get_or_init(|| Mutex::new(None))
+}
+
+/// Replace the optional source test-event listener.
+///
+/// The previous callback is dropped after the lock is released so a callback
+/// destructor can safely replace the listener.
+pub fn set_test_event_listener(listener: Option<TestEventListener>) {
+    let old = {
+        let mut current = test_event_listener_slot()
+            .lock()
+            .expect("test event listener lock poisoned");
+        std::mem::replace(&mut *current, listener)
+    };
+    drop(old);
+}
+
+/// Return the current listener handle, if one is registered.
+pub fn get_test_event_listener() -> Option<TestEventListener> {
+    test_event_listener_slot()
+        .lock()
+        .expect("test event listener lock poisoned")
+        .clone()
+}
+
+/// Emit a source test event without positional arguments.
+pub fn test_event(name: impl Into<String>) -> Result<(), SourceError> {
+    test_event_with_args(name, std::iter::empty())
+}
+
+/// Emit a source test event with ordered typed positional arguments.
+pub fn test_event_with_args(
+    name: impl Into<String>,
+    args: impl IntoIterator<Item = CoreIrValue>,
+) -> Result<(), SourceError> {
+    let Some(listener) = get_test_event_listener() else {
+        return Ok(());
+    };
+    let name = name.into();
+    let args: Vec<_> = args.into_iter().collect();
+    listener(&name, &args).map(|_| ())
+}
 
 /// The source-level failure category raised by a sequence helper.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -291,6 +585,167 @@ fn biguint_to_u64(value: &BigUint) -> u64 {
 pub struct UtilError {
     class: UtilErrorClass,
     message: String,
+}
+
+/// The source descriptor kind retained by a typed property declaration.
+///
+/// `Cached` records only the source decorator classification.  It does not
+/// provide storage or invalidation; those source semantics remain an active
+/// implementation boundary.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub enum PropertyKind {
+    ReadOnly,
+    Cached,
+}
+
+/// Stable declaration metadata for a property getter.
+///
+/// The declaration string is a source-span family key.  It is deliberately
+/// independent of a Rust type name so generic monomorphizations of one
+/// declaration retain one semantic identity.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PropertyGetterIdentity {
+    declaration: &'static str,
+    name: &'static str,
+}
+
+impl PropertyGetterIdentity {
+    pub const fn new(declaration: &'static str, name: &'static str) -> Self {
+        Self { declaration, name }
+    }
+
+    pub const fn declaration(&self) -> &'static str {
+        self.declaration
+    }
+
+    pub const fn name(&self) -> &'static str {
+        self.name
+    }
+}
+
+/// A typed, read-only source descriptor retaining the original getter value.
+///
+/// `Getter` is intentionally a concrete function item/pointer type selected
+/// by the attribute expansion.  No erased callback, allocation, or registry
+/// is involved.  The descriptor constructor never invokes `getter`.
+#[derive(Clone, Copy)]
+pub struct PropertyDescriptor<Owner, Getter> {
+    identity: PropertyGetterIdentity,
+    kind: PropertyKind,
+    getter: Option<Getter>,
+    _owner: PhantomData<fn(&Owner)>,
+}
+
+impl<Owner, Getter> fmt::Debug for PropertyDescriptor<Owner, Getter> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("PropertyDescriptor")
+            .field("identity", &self.identity)
+            .field("kind", &self.kind)
+            .finish()
+    }
+}
+
+impl<Owner, Getter> PartialEq for PropertyDescriptor<Owner, Getter> {
+    fn eq(&self, other: &Self) -> bool {
+        self.identity == other.identity
+    }
+}
+
+impl<Owner, Getter> Eq for PropertyDescriptor<Owner, Getter> {}
+
+impl<Owner, Getter> Hash for PropertyDescriptor<Owner, Getter> {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.identity.hash(state);
+    }
+}
+
+impl<Owner, Getter> PropertyDescriptor<Owner, Getter> {
+    pub const fn read_only(declaration: &'static str, name: &'static str, getter: Getter) -> Self {
+        Self::from_optional_getter(declaration, name, Some(getter))
+    }
+
+    pub const fn cached(declaration: &'static str, name: &'static str, getter: Getter) -> Self {
+        Self {
+            identity: PropertyGetterIdentity::new(declaration, name),
+            kind: PropertyKind::Cached,
+            getter: Some(getter),
+            _owner: PhantomData,
+        }
+    }
+
+    /// Construct descriptor metadata with an optional typed getter.
+    ///
+    /// A missing getter is intentionally retained until [`_original_func`]
+    /// performs the source-shaped unwrap.
+    pub const fn from_optional_getter(
+        declaration: &'static str,
+        name: &'static str,
+        getter: Option<Getter>,
+    ) -> Self {
+        Self {
+            identity: PropertyGetterIdentity::new(declaration, name),
+            kind: PropertyKind::ReadOnly,
+            getter,
+            _owner: PhantomData,
+        }
+    }
+
+    pub const fn identity(&self) -> PropertyGetterIdentity {
+        self.identity
+    }
+
+    pub const fn kind(&self) -> PropertyKind {
+        self.kind
+    }
+
+    /// Borrow the actual typed getter value stored by this descriptor.
+    pub const fn getter(&self) -> Option<&Getter> {
+        self.getter.as_ref()
+    }
+
+    /// Adapt this descriptor to the source `_original_func` carrier.
+    pub const fn as_callable(&self) -> PropertyCallable<'_, Getter> {
+        match self.kind {
+            PropertyKind::ReadOnly => PropertyCallable::Property {
+                fget: self.getter.as_ref(),
+            },
+            PropertyKind::Cached => PropertyCallable::CachedProperty {
+                func: self
+                    .getter
+                    .as_ref()
+                    .expect("cached descriptors always retain a getter"),
+            },
+        }
+    }
+}
+
+/// Typed source-shaped callable input accepted by [`_original_func`].
+///
+/// The variants hold references to the actual callable values.  A missing
+/// property getter is represented explicitly so construction can succeed and
+/// the source assertion is raised only when unwrapping is requested.
+pub enum PropertyCallable<'a, F: ?Sized> {
+    Function(&'a F),
+    Property { fget: Option<&'a F> },
+    CachedProperty { func: &'a F },
+}
+
+/// Return the original callable represented by a source function/property.
+pub fn _original_func<'a, F: ?Sized>(
+    callable: PropertyCallable<'a, F>,
+) -> Result<&'a F, SourceError> {
+    match callable {
+        PropertyCallable::Function(function)
+        | PropertyCallable::CachedProperty { func: function }
+        | PropertyCallable::Property {
+            fget: Some(function),
+        } => Ok(function),
+        PropertyCallable::Property { fget: None } => Err(SourceError::new(
+            super::core::SourceErrorClass::AssertionError,
+            "",
+        )),
+    }
 }
 
 impl UtilError {
@@ -603,6 +1058,208 @@ impl<'a> AxisInput<'a> {
     }
 }
 
+#[derive(Clone, Copy, Eq, PartialEq)]
+pub enum MoveAxisSequenceKind {
+    List,
+    Tuple,
+}
+
+/// Inputs presented to the required source equality provider.  Equality is
+/// intentionally independent from `operator.index` and sequence iteration;
+/// providers may short-circuit, fail, or distinguish list and tuple kinds.
+#[derive(Clone, Copy)]
+pub enum MoveAxisEqualityInput<'a> {
+    Scalar(&'a dyn IndexProtocol),
+    Sequence {
+        values: &'a dyn AxisSequence,
+        kind: MoveAxisSequenceKind,
+    },
+}
+
+pub trait MoveAxisEquality {
+    fn equal(
+        &self,
+        left: MoveAxisEqualityInput<'_>,
+        right: MoveAxisEqualityInput<'_>,
+    ) -> Result<bool, SourceError>;
+}
+
+/// The scalar/sequence axis forms accepted by [`moveaxis`].
+#[derive(Clone, Copy)]
+pub enum MoveAxisInput<'a> {
+    Scalar {
+        value: &'a dyn IndexProtocol,
+        equality: &'a dyn MoveAxisEquality,
+    },
+    Sequence {
+        values: &'a dyn AxisSequence,
+        kind: MoveAxisSequenceKind,
+        equality: &'a dyn MoveAxisEquality,
+    },
+}
+
+impl<'a> MoveAxisInput<'a> {
+    pub fn scalar(value: &'a dyn IndexProtocol, equality: &'a dyn MoveAxisEquality) -> Self {
+        Self::Scalar { value, equality }
+    }
+
+    pub fn scalar_with_equality(
+        value: &'a dyn IndexProtocol,
+        equality: &'a dyn MoveAxisEquality,
+    ) -> Self {
+        Self::scalar(value, equality)
+    }
+
+    pub fn sequence(value: &'a dyn AxisSequence, equality: &'a dyn MoveAxisEquality) -> Self {
+        Self::Sequence {
+            values: value,
+            kind: MoveAxisSequenceKind::List,
+            equality,
+        }
+    }
+
+    pub fn tuple(value: &'a dyn AxisSequence, equality: &'a dyn MoveAxisEquality) -> Self {
+        Self::Sequence {
+            values: value,
+            kind: MoveAxisSequenceKind::Tuple,
+            equality,
+        }
+    }
+
+    pub fn sequence_with_equality(
+        value: &'a dyn AxisSequence,
+        equality: &'a dyn MoveAxisEquality,
+    ) -> Self {
+        Self::sequence(value, equality)
+    }
+
+    pub fn tuple_with_equality(
+        value: &'a dyn AxisSequence,
+        equality: &'a dyn MoveAxisEquality,
+    ) -> Self {
+        Self::tuple(value, equality)
+    }
+
+    fn source_equal(self, other: Self) -> Result<bool, SourceError> {
+        let (left_equality, left_input) = match self {
+            Self::Scalar { value, equality } => (equality, MoveAxisEqualityInput::Scalar(value)),
+            Self::Sequence {
+                values,
+                kind,
+                equality,
+            } => (equality, MoveAxisEqualityInput::Sequence { values, kind }),
+        };
+        let (_right_equality, right_input) = match other {
+            Self::Scalar { value, equality } => (equality, MoveAxisEqualityInput::Scalar(value)),
+            Self::Sequence {
+                values,
+                kind,
+                equality,
+            } => (equality, MoveAxisEqualityInput::Sequence { values, kind }),
+        };
+        left_equality.equal(left_input, right_input)
+    }
+}
+
+/// Array/provider seam required by the source `x.ndim`, `np.ndim(x)`, and
+/// `x.transpose(perm)` operations.  `source_numpy_ndim` is intentionally
+/// separate: NumPy first reads `a.ndim` and falls back to array conversion on
+/// `AttributeError`, while the source helper's `x.ndim` reads are performed
+/// once per axis during canonicalization.
+pub trait MoveAxisArray: Sized {
+    fn source_ndim(&self) -> Result<BigInt, SourceError>;
+    fn source_numpy_ndim(&self) -> Result<BigInt, SourceError>;
+    fn source_transpose(self, permutation: &[BigInt]) -> Result<Self, SourceError>;
+}
+
+fn axis_error_to_source(error: AxisError) -> SourceError {
+    match error {
+        AxisError::Source(error) => error,
+        AxisError::ValueError { message } => {
+            SourceError::new(SourceErrorClass::ValueError, message)
+        }
+        AxisError::OverflowError { message } => {
+            SourceError::new(SourceErrorClass::OverflowError, message)
+        }
+        AxisError::MemoryError { message } => {
+            SourceError::new(SourceErrorClass::MemoryError, message)
+        }
+    }
+}
+
+fn canonicalize_moveaxis_values<A>(
+    x: &A,
+    input: MoveAxisInput<'_>,
+) -> Result<Vec<BigInt>, SourceError>
+where
+    A: MoveAxisArray,
+{
+    match input {
+        MoveAxisInput::Scalar { value, .. } => {
+            let ndim = x.source_ndim()?;
+            canonicalize_axis(value, &ndim)
+                .map(|axis| vec![axis])
+                .map_err(axis_error_to_source)
+        }
+        MoveAxisInput::Sequence { values, .. } => {
+            let mut axes = Vec::new();
+            values
+                .visit_indices(&mut |value| {
+                    let ndim = x.source_ndim().map_err(AxisError::Source)?;
+                    axes.push(canonicalize_axis(value, &ndim)?);
+                    Ok(())
+                })
+                .map_err(axis_error_to_source)?;
+            Ok(axes)
+        }
+    }
+}
+
+/// Move source axes without imposing validation absent from the Python
+/// helper.  In particular, `zip(dst, src)` truncates to the shorter input and
+/// duplicate axes are left for the transpose provider to diagnose.
+pub fn moveaxis<A>(x: A, src: MoveAxisInput<'_>, dst: MoveAxisInput<'_>) -> Result<A, SourceError>
+where
+    A: MoveAxisArray,
+{
+    if src.source_equal(dst)? {
+        return Ok(x);
+    }
+
+    let src = canonicalize_moveaxis_values(&x, src)?;
+    let dst = canonicalize_moveaxis_values(&x, dst)?;
+    let ndim = x.source_numpy_ndim()?;
+    let mut permutation = Vec::new();
+    // Python's `range(ndim)` is empty for a negative ndim.  Keep the rank
+    // arbitrary-precision until the provider boundary instead of inventing
+    // a host-index overflow diagnostic.
+    if ndim.sign() != Sign::Minus {
+        let mut axis = BigInt::from(0);
+        while axis < ndim {
+            if !src.contains(&axis) {
+                permutation.push(axis.clone());
+            }
+            axis += 1;
+        }
+    }
+    // `sorted(zip(dst, src))` compares the complete pairs, so equal
+    // destinations are ordered by their source axes too.
+    let mut moved = dst.into_iter().zip(src).collect::<Vec<_>>();
+    moved.sort();
+    for (destination, source) in moved {
+        let insertion = if destination.sign() == Sign::Minus {
+            permutation.len()
+        } else {
+            match usize::try_from(&destination) {
+                Ok(index) => index.min(permutation.len()),
+                Err(_) => permutation.len(),
+            }
+        };
+        permutation.insert(insertion, source);
+    }
+    x.source_transpose(&permutation)
+}
+
 /// Format a canonical axis tuple using Python's tuple spelling.
 fn axis_tuple_repr(axes: &[BigInt]) -> String {
     match axes {
@@ -638,6 +1295,232 @@ pub trait CallableMetadataProvider {
     /// Return the wrapped callable when this value represents a partial.
     fn partial_func(&self) -> Result<Option<&dyn CallableMetadataProvider>, SourceError> {
         Ok(None)
+    }
+}
+
+/// Defaults used by the dynamic metadata reads performed by [`wraps`].
+///
+/// The provider owns the Python-object semantics for these defaults.  A
+/// concrete provider must implement the source `getattr(...) or ""`
+/// truthiness boundary for `Doc`; this adapter does not guess falsey values.
+#[derive(Clone)]
+pub enum WrapsAttributeDefault {
+    Doc,
+    EmptyDict,
+    UnknownModule,
+    Fallback(CoreIrValue),
+}
+
+/// Fallible seam for the dynamic operations used by `jax._src.util.wraps`.
+///
+/// Metadata mutation is deliberately expressed as operations rather than as a
+/// generic Rust map.  Implementors can therefore retain source object
+/// identity and partial mutations without cloning values under a lock.
+pub trait CallableWrapsProvider: CallableMetadataProvider {
+    /// Read an attribute with the source-specific default and truthiness rule.
+    fn wraps_get_attribute(
+        &self,
+        name: &str,
+        default: WrapsAttributeDefault,
+    ) -> Result<CoreIrValue, SourceError>;
+
+    /// Read a required callable attribute without applying a default.
+    fn wraps_get_required_attribute(&self, name: &str) -> Result<CoreIrValue, SourceError>;
+
+    /// Update `self.__dict__` from `wrapped.__dict__` in source order.
+    fn wraps_update_dict(&self, wrapped: &dyn CallableMetadataProvider) -> Result<(), SourceError>;
+
+    /// Write one callable metadata attribute, retaining provider-defined identity.
+    fn wraps_set_attribute(&self, name: &str, value: CoreIrValue) -> Result<(), SourceError>;
+
+    /// Format `namestr.format(fun=name)` using the source formatter.
+    fn wraps_format_name(
+        &self,
+        template: &str,
+        name: &CoreIrValue,
+    ) -> Result<CoreIrValue, SourceError>;
+
+    /// Format `docstr.format(fun=name, doc=doc, **kwargs)` using the source formatter.
+    fn wraps_format_doc(
+        &self,
+        template: &str,
+        name: &CoreIrValue,
+        doc: &CoreIrValue,
+        kwargs: &IndexMap<String, CoreIrValue>,
+    ) -> Result<CoreIrValue, SourceError>;
+
+    /// Assign the original callable object to `self.__wrapped__`.
+    fn wraps_set_wrapped(&self, wrapped: &dyn CallableMetadataProvider) -> Result<(), SourceError>;
+}
+
+impl<T: CallableWrapsProvider + ?Sized> CallableWrapsProvider for &T {
+    fn wraps_get_attribute(
+        &self,
+        name: &str,
+        default: WrapsAttributeDefault,
+    ) -> Result<CoreIrValue, SourceError> {
+        (**self).wraps_get_attribute(name, default)
+    }
+
+    fn wraps_get_required_attribute(&self, name: &str) -> Result<CoreIrValue, SourceError> {
+        (**self).wraps_get_required_attribute(name)
+    }
+
+    fn wraps_update_dict(&self, wrapped: &dyn CallableMetadataProvider) -> Result<(), SourceError> {
+        (**self).wraps_update_dict(wrapped)
+    }
+
+    fn wraps_set_attribute(&self, name: &str, value: CoreIrValue) -> Result<(), SourceError> {
+        (**self).wraps_set_attribute(name, value)
+    }
+
+    fn wraps_format_name(
+        &self,
+        template: &str,
+        name: &CoreIrValue,
+    ) -> Result<CoreIrValue, SourceError> {
+        (**self).wraps_format_name(template, name)
+    }
+
+    fn wraps_format_doc(
+        &self,
+        template: &str,
+        name: &CoreIrValue,
+        doc: &CoreIrValue,
+        kwargs: &IndexMap<String, CoreIrValue>,
+    ) -> Result<CoreIrValue, SourceError> {
+        (**self).wraps_format_doc(template, name, doc, kwargs)
+    }
+
+    fn wraps_set_wrapped(&self, wrapped: &dyn CallableMetadataProvider) -> Result<(), SourceError> {
+        (**self).wraps_set_wrapped(wrapped)
+    }
+}
+
+impl<T: CallableWrapsProvider + ?Sized> CallableWrapsProvider for Arc<T> {
+    fn wraps_get_attribute(
+        &self,
+        name: &str,
+        default: WrapsAttributeDefault,
+    ) -> Result<CoreIrValue, SourceError> {
+        (**self).wraps_get_attribute(name, default)
+    }
+
+    fn wraps_get_required_attribute(&self, name: &str) -> Result<CoreIrValue, SourceError> {
+        (**self).wraps_get_required_attribute(name)
+    }
+
+    fn wraps_update_dict(&self, wrapped: &dyn CallableMetadataProvider) -> Result<(), SourceError> {
+        (**self).wraps_update_dict(wrapped)
+    }
+
+    fn wraps_set_attribute(&self, name: &str, value: CoreIrValue) -> Result<(), SourceError> {
+        (**self).wraps_set_attribute(name, value)
+    }
+
+    fn wraps_format_name(
+        &self,
+        template: &str,
+        name: &CoreIrValue,
+    ) -> Result<CoreIrValue, SourceError> {
+        (**self).wraps_format_name(template, name)
+    }
+
+    fn wraps_format_doc(
+        &self,
+        template: &str,
+        name: &CoreIrValue,
+        doc: &CoreIrValue,
+        kwargs: &IndexMap<String, CoreIrValue>,
+    ) -> Result<CoreIrValue, SourceError> {
+        (**self).wraps_format_doc(template, name, doc, kwargs)
+    }
+
+    fn wraps_set_wrapped(&self, wrapped: &dyn CallableMetadataProvider) -> Result<(), SourceError> {
+        (**self).wraps_set_wrapped(wrapped)
+    }
+}
+
+/// The source `wraps(wrapped, namestr, docstr, **kwargs)` decorator factory.
+pub struct WrapsFactory<W: ?Sized> {
+    wrapped: Arc<W>,
+    namestr: Option<String>,
+    docstr: Option<String>,
+    kwargs: IndexMap<String, CoreIrValue>,
+}
+
+impl<W: ?Sized> Clone for WrapsFactory<W> {
+    fn clone(&self) -> Self {
+        Self {
+            wrapped: Arc::clone(&self.wrapped),
+            namestr: self.namestr.clone(),
+            docstr: self.docstr.clone(),
+            kwargs: self.kwargs.clone(),
+        }
+    }
+}
+
+impl<W: CallableWrapsProvider + ?Sized> WrapsFactory<W> {
+    /// Apply the inner wrapper and return the exact same callable handle.
+    ///
+    /// Source `Exception` failures are swallowed after retaining earlier
+    /// mutations, including warning classes because Python warnings inherit
+    /// from `Exception` at this boundary.
+    pub fn apply(&self, fun: Arc<W>) -> Result<Arc<W>, SourceError> {
+        let _ = self.apply_inner(&fun);
+        Ok(fun)
+    }
+
+    fn apply_inner(&self, fun: &Arc<W>) -> Result<(), SourceError> {
+        let original_name = fun_name(self.wrapped.as_ref(), "<unnamed function>")?;
+        let doc = self
+            .wrapped
+            .wraps_get_attribute("__doc__", WrapsAttributeDefault::Doc)?;
+        fun.wraps_update_dict(&self.wrapped)?;
+        let annotations = self
+            .wrapped
+            .wraps_get_attribute("__annotations__", WrapsAttributeDefault::EmptyDict)?;
+        fun.wraps_set_attribute("__annotations__", annotations)?;
+
+        let assigned_name = match self.namestr.as_deref() {
+            Some(template) => fun.wraps_format_name(template, &original_name)?,
+            None => original_name.clone(),
+        };
+        fun.wraps_set_attribute("__name__", assigned_name)?;
+
+        let module = self
+            .wrapped
+            .wraps_get_attribute("__module__", WrapsAttributeDefault::UnknownModule)?;
+        fun.wraps_set_attribute("__module__", module)?;
+
+        let doc = match self.docstr.as_deref() {
+            Some(template) => fun.wraps_format_doc(template, &original_name, &doc, &self.kwargs)?,
+            None => doc,
+        };
+        fun.wraps_set_attribute("__doc__", doc)?;
+
+        // Python evaluates the fallback `fun.__name__` before the qualname getattr.
+        let fallback = fun.wraps_get_required_attribute("__name__")?;
+        let qualname = self
+            .wrapped
+            .wraps_get_attribute("__qualname__", WrapsAttributeDefault::Fallback(fallback))?;
+        fun.wraps_set_attribute("__qualname__", qualname)?;
+        fun.wraps_set_wrapped(&self.wrapped)
+    }
+}
+
+/// Construct the source `wraps` decorator factory.
+pub fn wraps<W: CallableWrapsProvider + ?Sized>(
+    wrapped: Arc<W>,
+    namestr: Option<String>,
+    docstr: Option<String>,
+    kwargs: IndexMap<String, CoreIrValue>,
+) -> WrapsFactory<W> {
+    WrapsFactory {
+        wrapped,
+        namestr,
+        docstr,
+        kwargs,
     }
 }
 
@@ -717,6 +1600,122 @@ where
         Err(error) if error.class == super::core::SourceErrorClass::TypeError => if_named(axis),
         Err(error) => Err(error),
     }
+}
+
+/// Configuration seam for [`distributed_debug_log`].  The source reads the
+/// current state value before touching the variadic pairs, so the adapter is
+/// deliberately fallible and is queried exactly once per call.
+pub trait DistributedDebugConfig {
+    type Error;
+
+    fn distributed_debug_enabled(&self) -> Result<bool, Self::Error>;
+}
+
+impl DistributedDebugConfig for bool {
+    type Error = Infallible;
+
+    fn distributed_debug_enabled(&self) -> Result<bool, Self::Error> {
+        Ok(*self)
+    }
+}
+
+impl<C: DistributedDebugConfig + ?Sized> DistributedDebugConfig for &C {
+    type Error = C::Error;
+
+    fn distributed_debug_enabled(&self) -> Result<bool, Self::Error> {
+        (**self).distributed_debug_enabled()
+    }
+}
+
+impl<P> DistributedDebugConfig for State<P>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool> + TryInto<bool>,
+    <P::Value as TryInto<bool>>::Error: std::error::Error + Send + Sync + fmt::Display + 'static,
+{
+    type Error = super::config::ConfigError<P::Error>;
+
+    fn distributed_debug_enabled(&self) -> Result<bool, Self::Error> {
+        self.typed_value::<bool>()
+    }
+}
+
+/// A typed pair accepted by [`distributed_debug_log`].  The `Result` form is
+/// the narrow adapter for source sequence indexing/unpacking: its failure is
+/// handled by the source formatting `except` boundary, after earlier lines
+/// have been retained.
+pub trait DistributedDebugPair {
+    fn source_pair_strings(self) -> Result<(String, String), SourceError>;
+}
+
+impl<L, V> DistributedDebugPair for (L, V)
+where
+    L: SourceStrProtocol,
+    V: SourceStrProtocol,
+{
+    fn source_pair_strings(self) -> Result<(String, String), SourceError> {
+        let label = self.0.source_str()?;
+        let value = self.1.source_str()?;
+        Ok((label, value))
+    }
+}
+
+impl<L, V> DistributedDebugPair for Result<(L, V), SourceError>
+where
+    L: SourceStrProtocol,
+    V: SourceStrProtocol,
+{
+    fn source_pair_strings(self) -> Result<(String, String), SourceError> {
+        self?.source_pair_strings()
+    }
+}
+
+fn distributed_debug_pair_index_error() -> SourceError {
+    SourceError::new(SourceErrorClass::IndexError, "tuple index out of range")
+}
+
+/// Format and warning-log distributed diagnostics using the source ordering
+/// and exception boundary.  Configuration and logger access are outside the
+/// formatting catch; only pair indexing, unpacking, and string conversion are
+/// converted into the source fallback lines.
+pub fn distributed_debug_log<C, I>(config: &C, pairs: I) -> Result<(), C::Error>
+where
+    C: DistributedDebugConfig + ?Sized,
+    I: IntoIterator,
+    I::Item: DistributedDebugPair,
+{
+    if !config.distributed_debug_enabled()? {
+        return Ok(());
+    }
+
+    let mut lines = vec!["\nDISTRIBUTED_DEBUG_BEGIN".to_owned()];
+    let formatting = (|| -> Result<(), SourceError> {
+        let mut pairs = pairs.into_iter();
+        let first = pairs
+            .next()
+            .ok_or_else(distributed_debug_pair_index_error)?;
+        let (label, value) = first.source_pair_strings()?;
+        lines.push(format!("{label}: {value}"));
+        for pair in pairs {
+            let (label, value) = pair.source_pair_strings()?;
+            lines.push(format!("  {label}: {value}"));
+        }
+        Ok(())
+    })();
+    if let Err(error) = formatting {
+        lines.push("DISTRIBUTED_DEBUG logging failed!".to_owned());
+        lines.push(error.to_string());
+    }
+    lines.push("DISTRIBUTED_DEBUG_END".to_owned());
+
+    let message = lines.join("\n");
+    super::logging_config::emit_log(
+        "jax._src.util",
+        super::logging_config::LogLevel::Warning,
+        line!(),
+        &message,
+    );
+    Ok(())
 }
 
 /// Canonicalize one source axis without narrowing either the axis or rank.
@@ -925,6 +1924,16 @@ where
 /// The error is therefore returned unchanged, including its class and cause.
 pub trait HashProtocol {
     fn source_hash(&self) -> Result<u64, SourceError>;
+
+    /// Return the stable source identity token used when a wrapper falls back
+    /// from a failed hash to object identity.  Ordinary values use their
+    /// receiver address; identity-bearing adapters may override it.
+    fn source_identity_token(&self) -> u64
+    where
+        Self: Sized,
+    {
+        self as *const Self as usize as u64
+    }
 }
 
 /// The source-level equality protocol used by dynamic ordered collections.
@@ -967,6 +1976,10 @@ where
     fn source_hash(&self) -> Result<u64, SourceError> {
         T::source_hash(self)
     }
+
+    fn source_identity_token(&self) -> u64 {
+        T::source_identity_token(self)
+    }
 }
 
 impl<T> EqProtocol for Arc<T>
@@ -978,8 +1991,875 @@ where
     }
 
     fn source_identity(&self, other: &Self) -> bool {
-        Arc::ptr_eq(self, other)
+        T::source_identity(self, other)
     }
+}
+
+const CPYTHON_TUPLE_HASH_PRIME_1: u64 = 11_400_714_785_074_694_791;
+const CPYTHON_TUPLE_HASH_PRIME_2: u64 = 14_029_467_366_897_019_727;
+const CPYTHON_TUPLE_HASH_PRIME_5: u64 = 2_870_177_450_012_600_261;
+
+/// CPython 3.12's 64-bit tuple hash mix, shared with host mesh ordering.
+pub(crate) fn cpython_tuple_hash64<I>(values: I) -> u64
+where
+    I: IntoIterator<Item = u64>,
+{
+    let mut accumulator = CPYTHON_TUPLE_HASH_PRIME_5;
+    let mut length = 0_u64;
+    for value in values {
+        accumulator = accumulator.wrapping_add(value.wrapping_mul(CPYTHON_TUPLE_HASH_PRIME_2));
+        accumulator = accumulator.rotate_left(31);
+        accumulator = accumulator.wrapping_mul(CPYTHON_TUPLE_HASH_PRIME_1);
+        length = length.wrapping_add(1);
+    }
+    accumulator = accumulator.wrapping_add(length ^ (CPYTHON_TUPLE_HASH_PRIME_5 ^ 3_527_539));
+    if accumulator == u64::MAX {
+        1_546_275_796
+    } else {
+        accumulator
+    }
+}
+
+/// A fallible source `str(closure)` conversion used by dynamic wrappers.
+pub trait SourceStrProtocol {
+    fn source_str(&self) -> Result<String, SourceError>;
+}
+
+/// Explicit metadata and call seam for a source function's `__code__`, name,
+/// and invocation.  The code value has its own fallible source equality/hash;
+/// Rust function pointers or `TypeId` are deliberately not substituted.
+pub trait HashableFunctionCodeProvider: CallableMetadataProvider {
+    type Code: HashEqProtocol;
+    type Value: ?Sized;
+    type CallError;
+
+    fn source_code(&self) -> Result<Arc<Self::Code>, SourceError>;
+
+    fn source_name(&self) -> Result<String, SourceError>;
+
+    fn source_call(
+        &self,
+        args: &[Arc<Self::Value>],
+        kwargs: Arc<RwLock<IndexMap<String, Arc<Self::Value>>>>,
+    ) -> Result<Arc<Self::Value>, Self::CallError>;
+
+    /// Construct the source call error for duplicate keyword expansion.
+    fn duplicate_keyword_error(&self, name: &str) -> Self::CallError;
+}
+
+impl SourceStrProtocol for String {
+    fn source_str(&self) -> Result<String, SourceError> {
+        Ok(self.clone())
+    }
+}
+
+impl SourceStrProtocol for str {
+    fn source_str(&self) -> Result<String, SourceError> {
+        Ok(self.to_owned())
+    }
+}
+
+impl<T> SourceStrProtocol for &T
+where
+    T: SourceStrProtocol + ?Sized,
+{
+    fn source_str(&self) -> Result<String, SourceError> {
+        (**self).source_str()
+    }
+}
+
+impl<T> SourceStrProtocol for Arc<T>
+where
+    T: SourceStrProtocol + ?Sized,
+{
+    fn source_str(&self) -> Result<String, SourceError> {
+        (**self).source_str()
+    }
+}
+
+impl<T> HashableFunctionCodeProvider for Arc<T>
+where
+    T: HashableFunctionCodeProvider + ?Sized,
+{
+    type Code = T::Code;
+    type Value = T::Value;
+    type CallError = T::CallError;
+
+    fn source_code(&self) -> Result<Arc<Self::Code>, SourceError> {
+        (**self).source_code()
+    }
+
+    fn source_name(&self) -> Result<String, SourceError> {
+        (**self).source_name()
+    }
+
+    fn source_call(
+        &self,
+        args: &[Arc<Self::Value>],
+        kwargs: Arc<RwLock<IndexMap<String, Arc<Self::Value>>>>,
+    ) -> Result<Arc<Self::Value>, Self::CallError> {
+        (**self).source_call(args, kwargs)
+    }
+
+    fn duplicate_keyword_error(&self, name: &str) -> Self::CallError {
+        (**self).duplicate_keyword_error(name)
+    }
+}
+
+struct HashableFunctionState<F: ?Sized, C: ?Sized> {
+    f: Arc<F>,
+    closure: Arc<C>,
+}
+
+/// A source function wrapper whose equality/hash use function code and
+/// closure semantics instead of Rust callable identity.
+pub struct HashableFunction<F: ?Sized, C: ?Sized> {
+    state: Arc<RwLock<HashableFunctionState<F, C>>>,
+}
+
+impl<F: ?Sized, C: ?Sized> Clone for HashableFunction<F, C> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<F: ?Sized, C: ?Sized> HashableFunction<F, C> {
+    /// Construct a wrapper from identity-bearing function and closure handles.
+    pub fn new(f: Arc<F>, closure: Arc<C>) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(HashableFunctionState { f, closure })),
+        }
+    }
+
+    fn f_handle(&self) -> Arc<F> {
+        self.state
+            .read()
+            .expect("hashable function state lock poisoned")
+            .f
+            .clone()
+    }
+
+    fn closure_handle(&self) -> Arc<C> {
+        self.state
+            .read()
+            .expect("hashable function state lock poisoned")
+            .closure
+            .clone()
+    }
+
+    /// Replace `f` and expose the change through all clone aliases.
+    pub fn set_f(&self, f: Arc<F>) {
+        let old = {
+            let mut state = self
+                .state
+                .write()
+                .expect("hashable function state lock poisoned");
+            std::mem::replace(&mut state.f, f)
+        };
+        drop(old);
+    }
+
+    /// Replace `closure` and expose the change through all clone aliases.
+    pub fn set_closure(&self, closure: Arc<C>) {
+        let old = {
+            let mut state = self
+                .state
+                .write()
+                .expect("hashable function state lock poisoned");
+            std::mem::replace(&mut state.closure, closure)
+        };
+        drop(old);
+    }
+}
+
+impl<F, C> HashableFunction<F, C>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+    C: ?Sized,
+{
+    /// Forward a call with an independently-owned ordered kwargs map.
+    pub fn call(
+        &self,
+        args: &[Arc<F::Value>],
+        kwargs: &IndexMap<String, Arc<F::Value>>,
+    ) -> Result<Arc<F::Value>, F::CallError> {
+        let f = self.f_handle();
+        let fresh_kwargs = kwargs
+            .iter()
+            .map(|(key, value)| (key.clone(), Arc::clone(value)))
+            .collect::<IndexMap<_, _>>();
+        f.source_call(args, Arc::new(RwLock::new(fresh_kwargs)))
+    }
+}
+
+impl<F, C> HashableFunction<F, C>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+    C: SourceStrProtocol + ?Sized,
+{
+    /// Render `<hashable name with closure=...>` in source evaluation order.
+    pub fn source_repr(&self) -> Result<String, SourceError> {
+        let f = self.f_handle();
+        let name = f.source_name()?;
+        let closure = self.closure_handle();
+        let closure_repr = closure.source_str()?;
+        Ok(format!("<hashable {name} with closure={closure_repr}>"))
+    }
+}
+
+impl<F, C> HashProtocol for HashableFunction<F, C>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+    C: HashProtocol + ?Sized,
+{
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        let f = self.f_handle();
+        let code = f.source_code()?;
+        let closure = self.closure_handle();
+        // Evaluate the tuple members before either hash callback, matching
+        // hash((f.__code__, closure)) and avoiding a state lock callback.
+        let code_hash = code.source_hash()?;
+        let closure_hash = closure.source_hash()?;
+        Ok(cpython_tuple_hash64([code_hash, closure_hash]))
+    }
+
+    fn source_identity_token(&self) -> u64 {
+        Arc::as_ptr(&self.state) as usize as u64
+    }
+}
+
+impl<F, C> EqProtocol for HashableFunction<F, C>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+    C: EqProtocol + ?Sized,
+{
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        let left_f = self.f_handle();
+        let left_code = left_f.source_code()?;
+        let right_f = other.f_handle();
+        let right_code = right_f.source_code()?;
+        if !left_code.source_eq(&right_code)? {
+            return Ok(false);
+        }
+        let left_closure = self.closure_handle();
+        let right_closure = other.closure_handle();
+        left_closure.source_eq(&right_closure)
+    }
+
+    fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+/// Function form of [`HashableFunction::new`].
+pub fn hashable_function<F: ?Sized, C: ?Sized>(
+    f: Arc<F>,
+    closure: Arc<C>,
+) -> HashableFunction<F, C> {
+    HashableFunction::new(f, closure)
+}
+
+struct HashablePartialState<F: ?Sized>
+where
+    F: HashableFunctionCodeProvider,
+{
+    f: Arc<F>,
+    args: Arc<RwLock<Vec<Arc<F::Value>>>>,
+    kwargs: Arc<RwLock<IndexMap<String, Arc<F::Value>>>>,
+}
+
+/// A source partial whose hash/equality include code, positional values, and
+/// insertion-preserving keyword values.  Keyword hashing uses source-sorted
+/// keys, while calls retain the source insertion order.
+pub struct HashablePartial<F: ?Sized>
+where
+    F: HashableFunctionCodeProvider,
+{
+    state: Arc<RwLock<HashablePartialState<F>>>,
+}
+
+impl<F> Clone for HashablePartial<F>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+{
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<F> HashablePartial<F>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+{
+    /// Construct a partial from identity-bearing arguments and keyword values.
+    pub fn new(
+        f: Arc<F>,
+        args: Vec<Arc<F::Value>>,
+        kwargs: IndexMap<String, Arc<F::Value>>,
+    ) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(HashablePartialState {
+                f,
+                args: Arc::new(RwLock::new(args)),
+                kwargs: Arc::new(RwLock::new(kwargs)),
+            })),
+        }
+    }
+
+    fn f_handle(&self) -> Arc<F> {
+        self.state
+            .read()
+            .expect("hashable partial state lock poisoned")
+            .f
+            .clone()
+    }
+
+    fn args_handle(&self) -> Arc<RwLock<Vec<Arc<F::Value>>>> {
+        self.state
+            .read()
+            .expect("hashable partial state lock poisoned")
+            .args
+            .clone()
+    }
+
+    fn kwargs_handle(&self) -> Arc<RwLock<IndexMap<String, Arc<F::Value>>>> {
+        self.state
+            .read()
+            .expect("hashable partial state lock poisoned")
+            .kwargs
+            .clone()
+    }
+
+    fn snapshot_args(&self) -> Vec<Arc<F::Value>> {
+        self.args_handle()
+            .read()
+            .expect("hashable partial args lock poisoned")
+            .iter()
+            .cloned()
+            .collect()
+    }
+
+    fn snapshot_kwargs(&self) -> Vec<(String, Arc<F::Value>)> {
+        self.kwargs_handle()
+            .read()
+            .expect("hashable partial kwargs lock poisoned")
+            .iter()
+            .map(|(key, value)| (key.clone(), Arc::clone(value)))
+            .collect()
+    }
+
+    fn sorted_kwargs(&self) -> Vec<(String, Arc<F::Value>)> {
+        let mut entries = self.snapshot_kwargs();
+        entries.sort_by(|left, right| left.0.cmp(&right.0));
+        entries
+    }
+
+    /// Replace the callable through all clone aliases.
+    pub fn set_f(&self, f: Arc<F>) {
+        let old = {
+            let mut state = self
+                .state
+                .write()
+                .expect("hashable partial state lock poisoned");
+            std::mem::replace(&mut state.f, f)
+        };
+        drop(old);
+    }
+
+    /// Return the live positional storage handle.
+    pub fn args(&self) -> Arc<RwLock<Vec<Arc<F::Value>>>> {
+        self.args_handle()
+    }
+
+    /// Return the live insertion-ordered keyword storage handle.
+    pub fn kwargs(&self) -> Arc<RwLock<IndexMap<String, Arc<F::Value>>>> {
+        self.kwargs_handle()
+    }
+
+    /// Replace positional storage through all clone aliases.
+    pub fn set_args(&self, args: Vec<Arc<F::Value>>) {
+        let old = {
+            let mut state = self
+                .state
+                .write()
+                .expect("hashable partial state lock poisoned");
+            std::mem::replace(&mut state.args, Arc::new(RwLock::new(args)))
+        };
+        drop(old);
+    }
+
+    /// Replace keyword storage through all clone aliases.
+    pub fn set_kwargs(&self, kwargs: IndexMap<String, Arc<F::Value>>) {
+        let old = {
+            let mut state = self
+                .state
+                .write()
+                .expect("hashable partial state lock poisoned");
+            std::mem::replace(&mut state.kwargs, Arc::new(RwLock::new(kwargs)))
+        };
+        drop(old);
+    }
+
+    /// Forward a call after checking duplicate expanded keyword names.
+    pub fn call(
+        &self,
+        args: &[Arc<F::Value>],
+        kwargs: &IndexMap<String, Arc<F::Value>>,
+    ) -> Result<Arc<F::Value>, F::CallError> {
+        let f = self.f_handle();
+        let stored_args = self.snapshot_args();
+        let mut combined_args = stored_args;
+        combined_args.extend(args.iter().cloned());
+
+        let stored_kwargs = self.snapshot_kwargs();
+        let mut combined_kwargs = IndexMap::new();
+        for (key, value) in stored_kwargs {
+            combined_kwargs.insert(key, value);
+        }
+        for (key, value) in kwargs {
+            if combined_kwargs.contains_key(key) {
+                return Err(f.duplicate_keyword_error(key));
+            }
+            combined_kwargs.insert(key.clone(), Arc::clone(value));
+        }
+        f.source_call(&combined_args, Arc::new(RwLock::new(combined_kwargs)))
+    }
+}
+
+impl<F> HashProtocol for HashablePartial<F>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+    F::Value: HashEqProtocol,
+{
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        // Source sorts and snapshots kwargs before reading f.__code__.
+        let sorted_kwargs = self.sorted_kwargs();
+        let f = self.f_handle();
+        let code = f.source_code()?;
+        // Tuple members are captured before the first element hash callback.
+        let args = self.snapshot_args();
+        let code_hash = code.source_hash()?;
+
+        let mut arg_hashes = Vec::with_capacity(args.len());
+        for value in args {
+            arg_hashes.push(value.source_hash()?);
+        }
+        let args_hash = cpython_tuple_hash64(arg_hashes);
+
+        let mut pair_hashes = Vec::with_capacity(sorted_kwargs.len());
+        for (key, value) in sorted_kwargs {
+            let key_hash = key.source_hash()?;
+            let value_hash = value.source_hash()?;
+            pair_hashes.push(cpython_tuple_hash64([key_hash, value_hash]));
+        }
+        let kwargs_hash = cpython_tuple_hash64(pair_hashes);
+        Ok(cpython_tuple_hash64([code_hash, args_hash, kwargs_hash]))
+    }
+
+    fn source_identity_token(&self) -> u64 {
+        Arc::as_ptr(&self.state) as usize as u64
+    }
+}
+
+impl<F> EqProtocol for HashablePartial<F>
+where
+    F: HashableFunctionCodeProvider + ?Sized,
+    F::Value: EqProtocol,
+{
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        let left_code = self.f_handle().source_code()?;
+        let right_code = other.f_handle().source_code()?;
+        if !left_code.source_eq(&right_code)? {
+            return Ok(false);
+        }
+
+        let left_args = self.snapshot_args();
+        let right_args = other.snapshot_args();
+        if left_args.len() != right_args.len() {
+            return Ok(false);
+        }
+        for (left, right) in left_args.iter().zip(right_args.iter()) {
+            if !left.source_identity(right) && !left.source_eq(right)? {
+                return Ok(false);
+            }
+        }
+
+        let left_kwargs = self.snapshot_kwargs();
+        let right_kwargs = other.snapshot_kwargs();
+        if left_kwargs.len() != right_kwargs.len() {
+            return Ok(false);
+        }
+        for (left_key, left_value) in &left_kwargs {
+            let Some((_, right_value)) = right_kwargs
+                .iter()
+                .find(|(right_key, _)| right_key == left_key)
+            else {
+                return Ok(false);
+            };
+            if !left_value.source_identity(right_value) && !left_value.source_eq(right_value)? {
+                return Ok(false);
+            }
+        }
+        Ok(true)
+    }
+
+    fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+/// Function form of [`HashablePartial::new`].
+pub fn hashable_partial<F: HashableFunctionCodeProvider + ?Sized>(
+    f: Arc<F>,
+    args: Vec<Arc<F::Value>>,
+    kwargs: IndexMap<String, Arc<F::Value>>,
+) -> HashablePartial<F> {
+    HashablePartial::new(f, args, kwargs)
+}
+
+struct UnhashableState<T> {
+    val: Arc<T>,
+}
+
+/// A source value that intentionally does not expose a useful hash operation.
+///
+/// Clones alias the mutable source field through shared state.  A read copies
+/// only the `Arc` handle under a short lock; no user value is cloned or called
+/// while that lock is held.
+pub struct Unhashable<T> {
+    state: Arc<RwLock<UnhashableState<T>>>,
+}
+
+impl<T> Clone for Unhashable<T> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<T> Unhashable<T> {
+    /// Construct an unhashable wrapper around an identity-bearing value.
+    pub fn new(val: Arc<T>) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(UnhashableState { val })),
+        }
+    }
+
+    /// Construct an unhashable wrapper from an owned value.
+    pub fn from_value(val: T) -> Self {
+        Self::new(Arc::new(val))
+    }
+
+    fn value_handle(&self) -> Arc<T> {
+        self.state
+            .read()
+            .expect("unhashable state lock poisoned")
+            .val
+            .clone()
+    }
+
+    /// Borrow the current source value handle.
+    pub fn val(&self) -> Arc<T> {
+        self.value_handle()
+    }
+
+    /// Replace the source value handle, matching mutable Python field access.
+    pub fn set_val(&self, val: Arc<T>) {
+        let old = {
+            let mut state = self.state.write().expect("unhashable state lock poisoned");
+            std::mem::replace(&mut state.val, val)
+        };
+        drop(old);
+    }
+}
+
+impl<T> HashProtocol for Unhashable<T> {
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "unhashable type: 'Unhashable'",
+        ))
+    }
+
+    fn source_identity_token(&self) -> u64 {
+        Arc::as_ptr(&self.state) as usize as u64
+    }
+}
+
+impl<T> EqProtocol for Unhashable<T>
+where
+    T: EqProtocol,
+{
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        let left = self.value_handle();
+        let right = other.value_handle();
+        left.source_eq(&right)
+    }
+
+    fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+impl<T> Unhashable<T>
+where
+    T: EqProtocol,
+{
+    /// Compare with a hashable wrapper through the underlying source values.
+    pub fn source_eq_hashable(&self, other: &Hashable<T>) -> Result<bool, SourceError> {
+        let left = self.value_handle();
+        let right = other.value_handle();
+        left.source_eq(&right)
+    }
+}
+
+struct HashableState<T> {
+    val: Arc<T>,
+}
+
+/// A source value whose hash and equality are delegated to `val`.
+pub struct Hashable<T> {
+    state: Arc<RwLock<HashableState<T>>>,
+}
+
+impl<T> Clone for Hashable<T> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<T> Hashable<T> {
+    /// Construct a hashable wrapper around an identity-bearing value.
+    pub fn new(val: Arc<T>) -> Self {
+        Self {
+            state: Arc::new(RwLock::new(HashableState { val })),
+        }
+    }
+
+    /// Construct a hashable wrapper from an owned value.
+    pub fn from_value(val: T) -> Self {
+        Self::new(Arc::new(val))
+    }
+
+    fn value_handle(&self) -> Arc<T> {
+        self.state
+            .read()
+            .expect("hashable state lock poisoned")
+            .val
+            .clone()
+    }
+
+    /// Borrow the current source value handle.
+    pub fn val(&self) -> Arc<T> {
+        self.value_handle()
+    }
+
+    /// Replace the source value handle, matching mutable Python field access.
+    pub fn set_val(&self, val: Arc<T>) {
+        let old = {
+            let mut state = self.state.write().expect("hashable state lock poisoned");
+            std::mem::replace(&mut state.val, val)
+        };
+        drop(old);
+    }
+}
+
+impl<T> HashProtocol for Hashable<T>
+where
+    T: HashProtocol,
+{
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        self.value_handle().source_hash()
+    }
+
+    fn source_identity_token(&self) -> u64 {
+        Arc::as_ptr(&self.state) as usize as u64
+    }
+}
+
+impl<T> EqProtocol for Hashable<T>
+where
+    T: EqProtocol,
+{
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        let left = self.value_handle();
+        let right = other.value_handle();
+        left.source_eq(&right)
+    }
+
+    fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+impl<T> Hashable<T>
+where
+    T: EqProtocol,
+{
+    /// Compare with an unhashable wrapper through the underlying source values.
+    pub fn source_eq_unhashable(&self, other: &Unhashable<T>) -> Result<bool, SourceError> {
+        let left = self.value_handle();
+        let right = other.value_handle();
+        left.source_eq(&right)
+    }
+}
+
+struct HashableWrapperState<T> {
+    x: Arc<T>,
+    cached_hash: Option<u64>,
+}
+
+/// A source wrapper that caches `hash(x)` once while retaining `x` by handle.
+///
+/// Construction intentionally catches source hash failures, as the Python
+/// implementation does.  Equality is therefore asymmetric in the same way:
+/// a left wrapper with a cached hash delegates to `x == other.x`, while a left
+/// wrapper without one compares the underlying object identity.
+pub struct HashableWrapper<T> {
+    state: Arc<RwLock<HashableWrapperState<T>>>,
+}
+
+impl<T> Clone for HashableWrapper<T> {
+    fn clone(&self) -> Self {
+        Self {
+            state: Arc::clone(&self.state),
+        }
+    }
+}
+
+impl<T> HashableWrapper<T>
+where
+    T: HashProtocol,
+{
+    /// Construct and cache the source hash, swallowing only the source
+    /// constructor's catch-all failure behavior.
+    pub fn new(x: Arc<T>) -> Self {
+        let cached_hash = x.source_hash().ok();
+        Self {
+            state: Arc::new(RwLock::new(HashableWrapperState { x, cached_hash })),
+        }
+    }
+
+    /// Construct a wrapper from an owned value.
+    pub fn from_value(x: T) -> Self {
+        Self::new(Arc::new(x))
+    }
+
+    fn x_handle(&self) -> Arc<T> {
+        self.state
+            .read()
+            .expect("hashable wrapper state lock poisoned")
+            .x
+            .clone()
+    }
+
+    fn cached_hash_value(&self) -> Option<u64> {
+        self.state
+            .read()
+            .expect("hashable wrapper state lock poisoned")
+            .cached_hash
+    }
+
+    /// Borrow the wrapped source value handle.
+    pub fn x(&self) -> Arc<T> {
+        self.x_handle()
+    }
+
+    /// Return the cached source hash, if construction succeeded.
+    pub fn cached_hash(&self) -> Option<u64> {
+        self.cached_hash_value()
+    }
+
+    /// Replace `x` without recomputing the source-cached hash.
+    pub fn set_x(&self, x: Arc<T>) {
+        let old = {
+            let mut state = self
+                .state
+                .write()
+                .expect("hashable wrapper state lock poisoned");
+            std::mem::replace(&mut state.x, x)
+        };
+        drop(old);
+    }
+
+    /// Mutate the cached source hash without invoking the wrapped value.
+    pub fn set_cached_hash(&self, cached_hash: Option<u64>) {
+        let old = {
+            let mut state = self
+                .state
+                .write()
+                .expect("hashable wrapper state lock poisoned");
+            std::mem::replace(&mut state.cached_hash, cached_hash)
+        };
+        let _ = old;
+    }
+}
+
+impl<T> HashProtocol for HashableWrapper<T>
+where
+    T: HashProtocol,
+{
+    fn source_hash(&self) -> Result<u64, SourceError> {
+        let (cached_hash, x) = {
+            let state = self
+                .state
+                .read()
+                .expect("hashable wrapper state lock poisoned");
+            (state.cached_hash, Arc::clone(&state.x))
+        };
+        Ok(cached_hash.unwrap_or_else(|| x.source_identity_token()))
+    }
+}
+
+impl<T> EqProtocol for HashableWrapper<T>
+where
+    T: HashProtocol + EqProtocol,
+{
+    fn source_eq(&self, other: &Self) -> Result<bool, SourceError> {
+        let (cached_hash, left) = {
+            let state = self
+                .state
+                .read()
+                .expect("hashable wrapper state lock poisoned");
+            (state.cached_hash, Arc::clone(&state.x))
+        };
+        if cached_hash.is_some() {
+            let right = other.x_handle();
+            left.source_eq(&right)
+        } else {
+            let right = other.x_handle();
+            Ok(left.source_identity(&right))
+        }
+    }
+
+    fn source_identity(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.state, &other.state)
+    }
+}
+
+/// Function form of [`Unhashable::from_value`].
+pub fn unhashable<T>(value: T) -> Unhashable<T> {
+    Unhashable::from_value(value)
+}
+
+/// Function form of [`Hashable::from_value`].
+pub fn hashable<T>(value: T) -> Hashable<T> {
+    Hashable::from_value(value)
+}
+
+/// Function form of [`HashableWrapper::from_value`].
+pub fn hashable_wrapper<T>(value: T) -> HashableWrapper<T>
+where
+    T: HashProtocol,
+{
+    HashableWrapper::from_value(value)
 }
 
 /// The shared tuple storage used by [`PyArgs`].  Each element is an identity
@@ -2235,4 +4115,74 @@ where
         quotient += 1_u8;
     }
     Ok(quotient)
+}
+
+/// Node adapter for [`toposort`], mirroring `jaxlib_utils.topological_sort(..., "parents")`.
+pub trait ToposortNode: Clone {
+    type Id: Eq + Hash;
+
+    fn toposort_id(&self) -> Self::Id;
+    fn toposort_parents(&self) -> Vec<Self>;
+}
+
+/// Topologically sort reachable nodes from `end_nodes` in exact `jaxlib` order.
+pub fn toposort<N: ToposortNode>(end_nodes_iterable: impl IntoIterator<Item = N>) -> Vec<N> {
+    let mut end_nodes = Vec::new();
+    let mut seen = HashSet::new();
+    for node in end_nodes_iterable {
+        if seen.insert(node.toposort_id()) {
+            end_nodes.push(node);
+        }
+    }
+
+    let mut sorted_nodes = Vec::new();
+    if end_nodes.is_empty() {
+        return sorted_nodes;
+    }
+
+    let mut stack = end_nodes.clone();
+    let mut child_counts: HashMap<N::Id, usize> = HashMap::new();
+    while let Some(node) = stack.pop() {
+        let id = node.toposort_id();
+        let count = child_counts.entry(id).or_insert(0);
+        if *count == 0 {
+            for parent in node.toposort_parents() {
+                stack.push(parent);
+            }
+        }
+        *child_counts
+            .get_mut(&node.toposort_id())
+            .expect("node inserted into child_counts") += 1;
+    }
+
+    for node in &end_nodes {
+        if let Some(count) = child_counts.get_mut(&node.toposort_id()) {
+            *count -= 1;
+        }
+    }
+
+    let mut childless_nodes = Vec::with_capacity(end_nodes.len());
+    for node in &end_nodes {
+        if child_counts[&node.toposort_id()] == 0 {
+            childless_nodes.push(node.clone());
+        }
+    }
+
+    while let Some(node) = childless_nodes.pop() {
+        let parents = node.toposort_parents();
+        sorted_nodes.push(node);
+        for parent in parents {
+            let count = child_counts
+                .get_mut(&parent.toposort_id())
+                .expect("parent visited during counting");
+            if *count == 1 {
+                childless_nodes.push(parent);
+            } else {
+                *count -= 1;
+            }
+        }
+    }
+
+    sorted_nodes.reverse();
+    sorted_nodes
 }

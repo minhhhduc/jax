@@ -446,6 +446,23 @@ pub enum PjrtNamedValueValue {
     Bool(bool),
 }
 
+/// Owned input value accepted by PJRT client creation. Names and byte strings
+/// retain their explicit bytes; they are not converted through UTF-8.
+#[derive(Clone, Debug, PartialEq)]
+pub struct PjrtNamedValueInput {
+    pub name: Vec<u8>,
+    pub value: PjrtNamedValueValue,
+}
+
+impl PjrtNamedValueInput {
+    pub fn new(name: impl Into<Vec<u8>>, value: PjrtNamedValueValue) -> Self {
+        Self {
+            name: name.into(),
+            value,
+        }
+    }
+}
+
 /// Failure while binding the plugin-attributes slot.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PjrtPluginAttributesApiError {

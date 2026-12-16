@@ -1,6 +1,6 @@
 ﻿# Architecture: JAX for Rust
 
-Status: Rust calls native code directly without using Python. Binding details, API representation, and the initial platform still require design and verification; see [requirements](../requirements.md).
+Status: Rust calls native code directly without using Python. Windows CPU directly is the selected initial platform; binding coverage, API representation and a real Python-free backend still require implementation and verification. See [requirements](../requirements.md).
 
 ## Contents
 

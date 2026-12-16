@@ -6,33 +6,86 @@ or whole-project completion.
 
 ## Current assignments
 
-Active dispatch after the 503-test integrated checkpoint:
+- `torus_split_review` reviews the live metadata and traversal corrections in
+  `.worktrees/mesh-torus-unsplit`; cached device-kind metadata was rejected.
+- `json_fix` re-reviews `_canonicalize_axis_sizes` digit-limit, Option and
+  conversion/iterator error behavior in `.worktrees/mesh-axis-sizes`.
+- `cleanup_builds` implements source-map function/bang macro facades in
+  `.worktrees/sourcemap-macro-facade`; general classmethod binding stays active.
+- Root manages acceptance, Git/GitHub checkpoints and canonical graph states.
 
-- `trace_state_review` implements real property/getter descriptors in
-  `.worktrees/property-descriptors`, retaining typed original callables and
-  preserving absent-getter construction versus unwrapping errors.
-- `helper_graph_gate_prepare` audits bounded prime-factor/ring completion and
-  prepares exact subtree/crossing-edge evidence. It cannot mutate graph states.
-- `primitive_state_exact_review` researches the next mesh handler batch using
-  the approved ndarray-backed DeviceGrid boundary.
+All workers use GPT-5.6 Luna with high reasoning. Source checkpoint `85436b3`
+passes 643 tests across 70 summaries, strict Clippy and formatting; all 153
+source hashes are unchanged. The isolated index covers 137 Rust files,
+482 indexed files and 9,233 nodes, with zero cycles/excluded-path leaks and
+39 exact contexts. GenericEffect retains the documented dispatch boundary.
+
+Root verified the nine-node transpose closure. Canonical status is 360 deactive
+nodes and 339 deactive edges; all remaining scope stays active. The immutable
+reference is preserved. Receipt: `.degraph/mesh-transpose-completion-20261213-verified.json`.
+
+Full-port tracking: https://github.com/minhhhduc/jax/pull/3 (draft). Main remains
+unchanged. Windows CPU uses GCC/G++ and unchanged original native sources/build
+files. Visual Studio installation and native patches are not selected. No real
+CPU backend is established. Cleanup removed 27 obsolete target directories
+(27,563,627,598 bytes), preserving source, refs and required evidence.
+
+## Historical source-native dispatch
+
+The following snapshot predates the 596-test checkpoint and current workers.
+
+### Earlier assignments
+
+Dispatch after the 582-test integrated checkpoint:
+
+- `dataclass_final_review` prepares pinned source/tool prerequisites for the
+  selected Windows CPU backend in `.worktrees/windows-cpu-build`, with no
+  Python, global installation or native algorithm rewrite. Its SourceMap
+  generator-error candidate `85a2ba5` is frozen for review.
+- `physical_topology_fix` corrects root's provider-order finding and audits
+  exact NumPy diagnostics in `.worktrees/mesh-assignment-helpers`. The two
+  helper candidates remain active and unintegrated. The separate CPython
+  tuple-set enumeration audit is documented, not yet implemented.
+- `sourcemap_independent_review` reviews the separate generator-state candidate
+  `85a2ba5` in `.worktrees/sourcemap-generator-errors`. Its decoder EOF fix
+  `6c58e6d` has passed root's independent 16-test review and is frozen for the
+  next integration batch; JSON and general exception taxonomy remain active.
+- The old queued `trace_state_review` overlap task was withdrawn. The actual
+  cleanup was completed by the confirmed worker and independently reviewed;
+  that pending handle is not a separate implementation assignment.
 - Root refreshes and verifies the isolated Rust index, reviews candidates,
   integrates accepted work, and records exact Git checkpoints.
 
-Integrated through `3c899ce`: reviewed Trace state, PyArgs fixes and function/
-macro coverage, prime factors, DeviceGrid/ring handlers, and safety corrections.
-Full workspace checks pass: 503 tests, 56 result summaries, strict Clippy and
-formatting, with 110 unchanged source hashes across the checks. Property and
-whole-class frontiers remain active. Credits were replenished by the user;
-the previous credit failure is not a current blocker.
+Integrated source `6acf2d6` adds reviewed SourceMap live fields/group identity
+and direct PJRT client/device bindings to the previous checkpoint. Workspace
+gates pass: 582 tests, 65 summaries,
+strict Clippy/formatting and 148 unchanged source hashes. The guarded index
+retains all 132 Rust files, 445 indexed files and 8,790 nodes; MCP found zero
+cycles/excluded paths and thirty-one exact contexts, retaining the documented
+Effect dispatch boundary. Receipt:
+`.gitnexus/rust-jax/leader-source-native-integrated-gates-verified-20261213.json`.
 
-The guarded Rust index refresh and MCP gates pass at `3c899ce`: all 95 Rust
-files, 362 indexed files, 7,546 nodes, zero cycles or excluded paths, twelve
-exact free-helper contexts, and unchanged reference/upstream checksums.
-GenericEffect dynamic incoming calls remain a documented lower bound.
-Receipt: `.gitnexus/rust-jax/leader-device-grid-integrated-gates-verified-20261213.json`.
-The old mesh-ndarray index failed source freshness verification and must not
-be cited as current. Canonical graph
-progress remains 200 deactive nodes and 174 deactive edges.
+The user resolved Q-04 to Windows CPU directly and Q-06 to diagnostic process
+termination on 2026-12-13. No current native integration task is waiting for
+those answers. Low-level C fixture acceptance is distinct from Python-wrapper
+translation or a real CPU artifact; those remain unfinished.
+
+Semantic review found DeviceGrid cases absent from those tests. Root reopened
+the two initial ring functions to active, then verified an independent
+35-node closure excluding every ring function. After repair, independent
+reviews and fresh combined gates, root verified a separate six-function
+84-node closure. Current canonical state is
+**327 deactive nodes / 309 deactive edges**. Latest receipt:
+`.degraph/mesh-topology-completion-20261213-verified.json`; prior receipts:
+`.degraph/mesh-compat-reopen-20261213-verified.json` and
+`.degraph/foundation-safe-20261213-verified.json`.
+Store/EqualStore, `_original_func`, `pprint_bytes` and four constant tables
+are closed, together with the six exact mesh-function subtrees. Public mesh
+dispatch/assignment/native frontiers and the remaining port stay active.
+The unlocalized earlier LRU test failure is recorded separately; passing
+reruns do not erase it, and no LRU node is included in this closure.
+The old ten-root foundation request is cancelled and must not run.
+Credits were replenished; the earlier credit failure is not a current blocker.
 
 ## Earlier dispatch snapshots
 

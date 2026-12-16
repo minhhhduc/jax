@@ -1,0 +1,177 @@
+//! Source `jax._src.abstract_arrays`: host-type abstractification registrations.
+//!
+//! Python installs `pytype_aval_mappings` entries for NumPy arrays/scalars,
+//! Python scalars and the typed literal classes. The port registers the value
+//! types it can represent (host scalars, text and typed scalars) in the core
+//! `TypeId`-keyed registry. NumPy arrays, masked arrays and complex literals
+//! have no ported host value type yet, so their registrations stay active.
+//!
+//! The source reads `config.enable_x64` live; the port keeps an installed
+//! [`DtypeConfig`] snapshot because configuration is provider-owned here.
+
+use std::any::Any;
+use std::sync::{Arc, LazyLock, RwLock};
+
+use num_bigint::BigInt;
+
+pub use super::core::{
+    AbstractToken, PyTypeAvalFn, ShapedArray, abstract_token, canonicalize_shape,
+    register_literalable_scalar_type, register_literalable_type, register_pytype_aval_mapping,
+};
+use super::core::{
+    AbstractValueRef, CoreIrValue, SourceError, SourceErrorClass, python_bool_aval,
+    python_float_aval, python_int_aval,
+};
+use super::dtypes::{DType, DtypeConfig};
+use super::literals::{TypedComplex, TypedFloat, TypedInt};
+
+static INSTALLED_CONFIG: LazyLock<RwLock<DtypeConfig>> =
+    LazyLock::new(|| RwLock::new(DtypeConfig::default()));
+/// Blocking once-init: the source installs these mappings at module import, so
+/// every caller must observe a fully populated registry.
+static REGISTERED: LazyLock<()> = LazyLock::new(|| {
+    register_pytype_aval_mapping::<bool>("bool", aval_fn_bool());
+    register_pytype_aval_mapping::<i64>("int", aval_fn_int());
+    register_pytype_aval_mapping::<i32>("int", aval_fn_int());
+    register_pytype_aval_mapping::<u64>("int", aval_fn_int());
+    register_pytype_aval_mapping::<usize>("int", aval_fn_int());
+    register_pytype_aval_mapping::<BigInt>("int", aval_fn_int());
+    register_pytype_aval_mapping::<f64>("float", aval_fn_float());
+    register_pytype_aval_mapping::<String>("str", aval_fn_str());
+    register_pytype_aval_mapping::<TypedInt>("TypedInt", aval_fn_typed_int());
+    register_pytype_aval_mapping::<TypedFloat>("TypedFloat", aval_fn_typed_float());
+    register_pytype_aval_mapping::<TypedComplex>("TypedComplex", aval_fn_typed_complex());
+
+    register_literalable_scalar_type::<bool>();
+    register_literalable_scalar_type::<i64>();
+    register_literalable_scalar_type::<i32>();
+    register_literalable_scalar_type::<u64>();
+    register_literalable_scalar_type::<usize>();
+    register_literalable_scalar_type::<BigInt>();
+    register_literalable_scalar_type::<f64>();
+    register_literalable_scalar_type::<String>();
+    register_literalable_scalar_type::<TypedInt>();
+    register_literalable_scalar_type::<TypedFloat>();
+    register_literalable_scalar_type::<TypedComplex>();
+});
+
+/// Install the dtype configuration used by the registered abstractifiers.
+pub fn set_dtype_config(config: DtypeConfig) {
+    *INSTALLED_CONFIG
+        .write()
+        .expect("abstract_arrays config lock poisoned") = config;
+}
+
+/// The installed dtype configuration.
+pub fn dtype_config() -> DtypeConfig {
+    *INSTALLED_CONFIG
+        .read()
+        .expect("abstract_arrays config lock poisoned")
+}
+
+fn runtime_config() -> DtypeConfig {
+    dtype_config()
+}
+
+fn aval_fn_bool() -> PyTypeAvalFn {
+    Arc::new(|_value: &CoreIrValue| Ok(AbstractValueRef::new(python_bool_aval())))
+}
+
+fn aval_fn_int() -> PyTypeAvalFn {
+    Arc::new(|value: &CoreIrValue| {
+        let any = &**value as &dyn Any;
+        let big = if let Some(number) = any.downcast_ref::<i64>() {
+            BigInt::from(*number)
+        } else if let Some(number) = any.downcast_ref::<i32>() {
+            BigInt::from(*number)
+        } else if let Some(number) = any.downcast_ref::<u64>() {
+            BigInt::from(*number)
+        } else if let Some(number) = any.downcast_ref::<usize>() {
+            BigInt::from(*number)
+        } else if let Some(number) = any.downcast_ref::<BigInt>() {
+            number.clone()
+        } else {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "integer abstractification received a different value type",
+            ));
+        };
+        let aval = python_int_aval(&big, runtime_config().enable_x64)?;
+        Ok(AbstractValueRef::new(aval))
+    })
+}
+
+fn aval_fn_float() -> PyTypeAvalFn {
+    Arc::new(|_value: &CoreIrValue| {
+        Ok(AbstractValueRef::new(python_float_aval(
+            runtime_config().enable_x64,
+        )))
+    })
+}
+
+fn aval_fn_str() -> PyTypeAvalFn {
+    Arc::new(|value: &CoreIrValue| {
+        let text = (&**value as &dyn Any)
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!("Argument '{text}' of type str is not a valid JAX type"),
+        ))
+    })
+}
+
+fn aval_fn_typed_int() -> PyTypeAvalFn {
+    Arc::new(|value: &CoreIrValue| {
+        let literal = (&**value as &dyn Any)
+            .downcast_ref::<TypedInt>()
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "typed int abstractification received a different value type",
+                )
+            })?;
+        Ok(AbstractValueRef::new(literal.aval()))
+    })
+}
+
+fn aval_fn_typed_float() -> PyTypeAvalFn {
+    Arc::new(|value: &CoreIrValue| {
+        let literal = (&**value as &dyn Any)
+            .downcast_ref::<TypedFloat>()
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "typed float abstractification received a different value type",
+                )
+            })?;
+        Ok(AbstractValueRef::new(literal.aval()))
+    })
+}
+
+fn aval_fn_typed_complex() -> PyTypeAvalFn {
+    Arc::new(|value: &CoreIrValue| {
+        let literal = (&**value as &dyn Any)
+            .downcast_ref::<TypedComplex>()
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "typed complex abstractification received a different value type",
+                )
+            })?;
+        Ok(AbstractValueRef::new(literal.aval()))
+    })
+}
+
+/// Source module import side effects: install every registration once.
+///
+/// Blocking: concurrent first callers wait for the full registry.
+pub fn ensure_registered() {
+    LazyLock::force(&REGISTERED);
+}
+
+/// The source module's aliases, exposed for parity.
+pub fn shaped_array(shape: Vec<BigInt>, dtype: DType) -> ShapedArray {
+    ShapedArray::new(shape, dtype, false)
+}

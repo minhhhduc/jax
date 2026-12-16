@@ -12,8 +12,12 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
+pub use super::core::SourceErrorClass;
 use super::deprecations::python_repr;
 pub use super::dtypes::{ExplicitX64Mode, NumpyDtypePromotion};
+use super::linear_util::property;
+
+pub mod native;
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ConfigMetadata {
@@ -74,6 +78,7 @@ pub trait NativeConfigProvider: 'static {
 pub struct ConfigParseError {
     pub message: String,
     source: Option<Arc<dyn Error + Send + Sync>>,
+    source_class: Option<SourceErrorClass>,
 }
 
 impl ConfigParseError {
@@ -81,6 +86,7 @@ impl ConfigParseError {
         Self {
             message: message.into(),
             source: None,
+            source_class: None,
         }
     }
     pub fn with_source<E>(message: impl Into<String>, source: E) -> Self
@@ -90,7 +96,20 @@ impl ConfigParseError {
         Self {
             message: message.into(),
             source: Some(Arc::new(source)),
+            source_class: None,
         }
+    }
+
+    pub fn with_class(class: SourceErrorClass, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            source: None,
+            source_class: Some(class),
+        }
+    }
+
+    pub const fn source_class(&self) -> Option<SourceErrorClass> {
+        self.source_class
     }
 }
 
@@ -190,6 +209,7 @@ pub enum ConfigError<E> {
     MissingContextValue(String),
     AlreadyEntered,
     NotEntered,
+    UserContextNotEntered,
     ThreadViolation,
 }
 
@@ -216,6 +236,7 @@ impl<E: fmt::Debug> fmt::Debug for ConfigError<E> {
                 .finish(),
             Self::AlreadyEntered => formatter.write_str("AlreadyEntered"),
             Self::NotEntered => formatter.write_str("NotEntered"),
+            Self::UserContextNotEntered => formatter.write_str("UserContextNotEntered"),
             Self::ThreadViolation => formatter.write_str("ThreadViolation"),
         }
     }
@@ -243,6 +264,9 @@ impl<E: fmt::Display> fmt::Display for ConfigError<E> {
                 formatter.write_str("config context manager is already entered")
             }
             Self::NotEntered => formatter.write_str("config context manager is not entered"),
+            Self::UserContextNotEntered => {
+                formatter.write_str("'UserContext' object has no attribute '_prev_value'")
+            }
             Self::ThreadViolation => {
                 formatter.write_str("config context manager used from a different thread")
             }
@@ -258,6 +282,139 @@ impl<E: Error + 'static> Error for ConfigError<E> {
             _ => None,
         }
     }
+}
+
+impl<E> ConfigError<E> {
+    pub const fn source_class(&self) -> Option<SourceErrorClass> {
+        match self {
+            Self::Parse(error) => error.source_class(),
+            Self::UserContextNotEntered => Some(SourceErrorClass::AttributeError),
+            _ => None,
+        }
+    }
+}
+
+/// Callback protocol for a source `Flag`. The callback receives an Arc handle
+/// to the exact value submitted to `_set`, not a later value read from state.
+pub trait FlagHook<T: ?Sized> {
+    fn call(&self, value: Arc<T>) -> Result<(), ConfigHookError>;
+}
+
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub struct NoFlagHook;
+
+impl<T: ?Sized> FlagHook<T> for NoFlagHook {
+    fn call(&self, _value: Arc<T>) -> Result<(), ConfigHookError> {
+        Ok(())
+    }
+}
+
+impl<T: ?Sized, F> FlagHook<T> for F
+where
+    F: Fn(Arc<T>) -> Result<(), ConfigHookError>,
+{
+    fn call(&self, value: Arc<T>) -> Result<(), ConfigHookError> {
+        self(value)
+    }
+}
+
+struct FlagInner<T: ?Sized, H> {
+    name: String,
+    value: Mutex<Arc<T>>,
+    hook: H,
+}
+
+/// A Python-free source `Flag` value holder. Cloning aliases the mutable value
+/// and hook; it never clones the stored generic value.
+pub struct Flag<T: ?Sized, H = NoFlagHook> {
+    inner: Arc<FlagInner<T, H>>,
+}
+
+impl<T: ?Sized, H> Clone for Flag<T, H> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<T: ?Sized> Flag<T, NoFlagHook> {
+    pub fn new(name: impl Into<String>, default: Arc<T>) -> Self {
+        Self {
+            inner: Arc::new(FlagInner {
+                name: name.into(),
+                value: Mutex::new(default),
+                hook: NoFlagHook,
+            }),
+        }
+    }
+}
+
+impl<T: ?Sized, H> Flag<T, H>
+where
+    H: FlagHook<T>,
+{
+    pub fn with_hook(
+        name: impl Into<String>,
+        default: Arc<T>,
+        hook: H,
+    ) -> Result<Self, ConfigHookError> {
+        let flag = Self {
+            inner: Arc::new(FlagInner {
+                name: name.into(),
+                value: Mutex::new(Arc::clone(&default)),
+                hook,
+            }),
+        };
+        flag.inner.hook.call(default)?;
+        Ok(flag)
+    }
+
+    pub fn name(&self) -> &str {
+        &self.inner.name
+    }
+
+    pub fn value(&self) -> Arc<T> {
+        self.inner
+            .value
+            .lock()
+            .expect("flag value poisoned")
+            .clone()
+    }
+
+    /// Source `Flag._set`: publish first, then invoke the private hook.
+    pub fn _set(&self, incoming: Arc<T>) -> Result<(), ConfigHookError> {
+        let old = {
+            let mut value = self.inner.value.lock().expect("flag value poisoned");
+            std::mem::replace(&mut *value, Arc::clone(&incoming))
+        };
+        drop(old);
+        self.inner.hook.call(incoming)
+    }
+}
+
+impl<T: ?Sized, H> SourceTruthiness for Flag<T, H> {
+    fn source_truthy(&self) -> Result<bool, ConfigParseError> {
+        Err(ConfigParseError::with_class(
+            SourceErrorClass::TypeError,
+            "bool() not supported for instances of type 'Flag' (did you mean to use 'Flag.value' instead?)",
+        ))
+    }
+}
+
+pub fn flag<T: ?Sized>(name: impl Into<String>, default: Arc<T>) -> Flag<T> {
+    Flag::new(name, default)
+}
+
+pub fn flag_with_hook<T: ?Sized, H>(
+    name: impl Into<String>,
+    default: Arc<T>,
+    hook: H,
+) -> Result<Flag<T, H>, ConfigHookError>
+where
+    H: FlagHook<T>,
+{
+    Flag::with_hook(name, default, hook)
 }
 
 pub struct Config<P: NativeConfigProvider> {
@@ -455,6 +612,132 @@ impl<P: NativeConfigProvider> Config<P> {
             .get(name)
             .cloned()
             .ok_or_else(|| ConfigError::UnknownOption(name.to_owned()))
+    }
+}
+
+/// A source `make_user_context` handle backed directly by the native provider.
+/// Unlike ordinary registered states this deliberately does not enter the
+/// `Config` registry: repeated `user_context` registrations are source-valid.
+pub struct UserConfig<P: NativeConfigProvider> {
+    provider: Arc<P>,
+    id: P::Id,
+}
+
+impl<P: NativeConfigProvider> Clone for UserConfig<P> {
+    fn clone(&self) -> Self {
+        Self {
+            provider: Arc::clone(&self.provider),
+            id: self.id,
+        }
+    }
+}
+
+impl<P: NativeConfigProvider> UserConfig<P> {
+    pub fn new(provider: Arc<P>, default: P::Value) -> Result<Self, ConfigError<P::Error>> {
+        let id = provider
+            .register(
+                "user_context",
+                default,
+                ConfigMetadata {
+                    include_in_jit_key: true,
+                    include_in_trace_context: true,
+                    include_in_jaxpr_eqn_ctx: false,
+                },
+            )
+            .map_err(ConfigError::Provider)?;
+        Ok(Self { provider, id })
+    }
+
+    #[property]
+    pub fn value(&self) -> Result<P::Value, ConfigError<P::Error>> {
+        self.provider.get(self.id).map_err(ConfigError::Provider)
+    }
+
+    pub fn get_global(&self) -> Result<P::Value, ConfigError<P::Error>> {
+        self.provider
+            .get_global(self.id)
+            .map_err(ConfigError::Provider)
+    }
+
+    pub fn set_global(&self, value: P::Value) -> Result<(), ConfigError<P::Error>> {
+        self.provider
+            .set_global(self.id, value)
+            .map_err(ConfigError::Provider)
+    }
+
+    pub fn call(&self, new_value: P::Value) -> UserContext<P> {
+        UserContext {
+            inner: Arc::new(UserContextInner {
+                provider: Arc::clone(&self.provider),
+                id: self.id,
+                new_value,
+                previous: Mutex::new(None),
+            }),
+        }
+    }
+}
+
+pub fn make_user_context<P: NativeConfigProvider>(
+    provider: Arc<P>,
+    default: P::Value,
+) -> Result<UserConfig<P>, ConfigError<P::Error>> {
+    UserConfig::new(provider, default)
+}
+
+struct UserContextInner<P: NativeConfigProvider> {
+    provider: Arc<P>,
+    id: P::Id,
+    new_value: P::Value,
+    previous: Mutex<Option<Arc<NativeSlot<P::Value>>>>,
+}
+
+pub struct UserContext<P: NativeConfigProvider> {
+    inner: Arc<UserContextInner<P>>,
+}
+
+impl<P: NativeConfigProvider> Clone for UserContext<P> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
+}
+
+impl<P: NativeConfigProvider> UserContext<P> {
+    pub fn enter(&self) -> Result<(), ConfigError<P::Error>> {
+        let new_value = self.inner.new_value.clone();
+        let previous = self
+            .inner
+            .provider
+            .swap_local(self.inner.id, NativeSlot::Value(new_value))
+            .map_err(ConfigError::Provider)?;
+        let old_previous = self
+            .inner
+            .previous
+            .lock()
+            .expect("user context previous value poisoned")
+            .replace(Arc::new(previous));
+        drop(old_previous);
+        Ok(())
+    }
+
+    pub fn exit(&self) -> Result<(), ConfigError<P::Error>> {
+        let previous = self
+            .inner
+            .previous
+            .lock()
+            .expect("user context previous value poisoned")
+            .as_ref()
+            .cloned()
+            .ok_or(ConfigError::UserContextNotEntered)?;
+        let previous = match previous.as_ref() {
+            NativeSlot::Unset => NativeSlot::Unset,
+            NativeSlot::Value(value) => NativeSlot::Value(value.clone()),
+        };
+        self.inner
+            .provider
+            .set_local(self.inner.id, previous)
+            .map_err(ConfigError::Provider)
     }
 }
 
@@ -794,6 +1077,230 @@ where
     Ok(P::Value::from(value.source_truthy()?))
 }
 
+/// Source-level classification used by the numeric config-state parsers.
+///
+/// The numeric helpers validate values without converting or cloning them, so
+/// callers retain the original source value (and any identity it carries).
+/// Python's `bool` and `IntEnum` cases are represented by `Integer` by their
+/// provider, matching `isinstance(value, int)`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SourceNumericInput {
+    None,
+    Integer,
+    Float,
+    Other,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceNumericDiagnostic {
+    pub repr: String,
+    pub type_name: String,
+}
+
+/// Shared source `str(value)`/`type(value)` diagnostic payload for parsers.
+pub type SourceValueDiagnostic = SourceNumericDiagnostic;
+
+pub trait SourceNumericValue {
+    fn source_numeric_input(&self) -> SourceNumericInput;
+    fn source_numeric_diagnostic(&self) -> Result<SourceNumericDiagnostic, ConfigParseError>;
+}
+
+pub fn int_state_parser<P>(value: P::Value) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceNumericValue,
+{
+    int_state_parser_with_validator::<P, _>(value, |_| Ok(()))
+}
+
+pub fn int_state_parser_with_validator<P, F>(
+    value: P::Value,
+    validator: F,
+) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceNumericValue,
+    F: FnOnce(&P::Value) -> Result<(), ConfigParseError>,
+{
+    match value.source_numeric_input() {
+        SourceNumericInput::None => Ok(value),
+        SourceNumericInput::Integer => {
+            validator(&value)?;
+            Ok(value)
+        }
+        SourceNumericInput::Float | SourceNumericInput::Other => {
+            let SourceNumericDiagnostic { repr, type_name } = value.source_numeric_diagnostic()?;
+            Err(ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!(
+                    "new int config value must be None or of type int, got {repr} of type {type_name}"
+                ),
+            ))
+        }
+    }
+}
+
+pub fn float_state_parser<P>(value: P::Value) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceNumericValue,
+{
+    match value.source_numeric_input() {
+        SourceNumericInput::None | SourceNumericInput::Integer | SourceNumericInput::Float => {
+            Ok(value)
+        }
+        SourceNumericInput::Other => {
+            let SourceNumericDiagnostic { repr, type_name } = value.source_numeric_diagnostic()?;
+            Err(ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!(
+                    "new float config value must be None or of type float, got {repr} of type {type_name}"
+                ),
+            ))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceStringInput<'a> {
+    None,
+    ExactString(&'a str),
+    StringSubclass(&'a str),
+    Other,
+}
+
+pub trait SourceStringValue {
+    fn source_string_input(&self) -> SourceStringInput<'_>;
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError>;
+}
+
+/// Fallible source options for string-valued enum states.
+pub trait SourceEnumOptions<V> {
+    fn contains(&self, value: &V) -> Result<bool, ConfigParseError>;
+    fn source_display(&self) -> Result<String, ConfigParseError>;
+}
+
+pub fn string_state_parser<P>(value: P::Value) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceStringValue,
+{
+    match value.source_string_input() {
+        SourceStringInput::ExactString(_) | SourceStringInput::StringSubclass(_) => Ok(value),
+        SourceStringInput::None | SourceStringInput::Other => {
+            let SourceValueDiagnostic { repr, type_name } = value.source_string_diagnostic()?;
+            Err(ConfigParseError::with_class(
+                SourceErrorClass::TypeError,
+                format!(
+                    "new string config value must be of type str, got {repr} of type {type_name}."
+                ),
+            ))
+        }
+    }
+}
+
+pub fn optional_string_state_parser<P>(value: P::Value) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceStringValue,
+{
+    match value.source_string_input() {
+        SourceStringInput::None
+        | SourceStringInput::ExactString(_)
+        | SourceStringInput::StringSubclass(_) => Ok(value),
+        SourceStringInput::Other => {
+            let SourceValueDiagnostic { repr, type_name } = value.source_string_diagnostic()?;
+            Err(ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!(
+                    "new string config value must be None or of type str, got {repr} of type {type_name}."
+                ),
+            ))
+        }
+    }
+}
+
+pub fn enum_string_state_parser<P, O>(
+    value: P::Value,
+    options: &O,
+) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceStringValue,
+    O: SourceEnumOptions<P::Value> + ?Sized,
+{
+    enum_string_state_parser_with_validator::<P, O, _>(value, options, |_| Ok(()))
+}
+
+pub fn enum_string_state_parser_with_validator<P, O, F>(
+    value: P::Value,
+    options: &O,
+    validator: F,
+) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceStringValue,
+    O: SourceEnumOptions<P::Value> + ?Sized,
+    F: FnOnce(&P::Value) -> Result<(), ConfigParseError>,
+{
+    let input = value.source_string_input();
+    let SourceStringInput::ExactString(_) = input else {
+        let display = options.source_display()?;
+        return Err(enum_string_input_error(&value, display, false));
+    };
+    if !options.contains(&value)? {
+        let display = options.source_display()?;
+        return Err(enum_string_input_error(&value, display, false));
+    }
+    validator(&value)?;
+    Ok(value)
+}
+
+pub fn optional_enum_string_state_parser<P, O>(
+    value: P::Value,
+    options: &O,
+) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceStringValue,
+    O: SourceEnumOptions<P::Value> + ?Sized,
+{
+    let input = value.source_string_input();
+    if matches!(input, SourceStringInput::None) {
+        return Ok(value);
+    }
+    let SourceStringInput::ExactString(_) = input else {
+        let display = options.source_display()?;
+        return Err(enum_string_input_error(&value, display, true));
+    };
+    if !options.contains(&value)? {
+        let display = options.source_display()?;
+        return Err(enum_string_input_error(&value, display, true));
+    }
+    Ok(value)
+}
+
+fn enum_string_input_error<V: SourceStringValue>(
+    value: &V,
+    display: String,
+    optional: bool,
+) -> ConfigParseError {
+    match value.source_string_diagnostic() {
+        Ok(SourceValueDiagnostic { repr, type_name }) => {
+            let prefix = if optional {
+                "new enum value must be None or in"
+            } else {
+                "new enum value must be in"
+            };
+            ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!("{prefix} {display}, got {repr} of type {type_name}."),
+            )
+        }
+        Err(error) => error,
+    }
+}
+
 /// Source-level classification for an enum parser input.
 ///
 /// For `Other`, `repr` is the provider's source `str(value)` text (the text
@@ -808,7 +1315,7 @@ pub enum SourceEnumInput<E> {
 }
 
 pub trait SourceEnumValue<E> {
-    fn source_enum_input(&self) -> SourceEnumInput<E>;
+    fn source_enum_input(&self) -> Result<SourceEnumInput<E>, ConfigParseError>;
 }
 
 pub fn enum_state_parser<P, E>(value: P::Value) -> Result<P::Value, ConfigParseError>
@@ -833,16 +1340,19 @@ where
     P::Value: SourceEnumValue<E> + From<E>,
     F: FnOnce(&E) -> Result<(), ConfigParseError>,
 {
-    let parsed = match value.source_enum_input() {
+    let parsed = match value.source_enum_input()? {
         SourceEnumInput::String(value) => return Ok(P::Value::from(E::from_source_str(&value)?)),
         SourceEnumInput::Enum(value) => value,
         SourceEnumInput::Other { repr, type_name } => {
-            return Err(ConfigParseError::new(format!(
-                "new enum value must be an instance of {}, got {} of type {}.",
-                E::source_name(),
-                repr,
-                type_name
-            )));
+            return Err(ConfigParseError::with_class(
+                SourceErrorClass::TypeError,
+                format!(
+                    "new enum value must be an instance of {}, got {} of type {}.",
+                    E::source_name(),
+                    repr,
+                    type_name
+                ),
+            ));
         }
     };
     extra_validator(&parsed)?;

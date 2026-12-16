@@ -7,8 +7,8 @@ use num_bigint::BigInt;
 
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::source_info_util::{
-    _summarize_frame, Frame, NameStack, NameStackEntry, Scope, Transform, new_name_stack,
-    new_name_stack_with_name,
+    _summarize_frame, Frame, NameStack, NameStackEntry, Scope, SourceInfo, Transform,
+    new_name_stack, new_name_stack_with_name, new_source_info,
 };
 use jax::_src::util::IndexProtocol;
 
@@ -367,4 +367,48 @@ fn summarize_frame_macro_shares_core_and_evaluates_frame_once() {
     });
     assert_eq!(summary, "file:1:2 (function)");
     assert_eq!(*calls.lock().unwrap(), 1);
+}
+
+#[test]
+fn new_source_info_has_no_traceback_and_an_empty_name_stack() {
+    let info = new_source_info();
+
+    assert!(info.traceback().is_none());
+    assert!(info.name_stack().stack().is_empty());
+}
+
+#[test]
+fn source_info_replace_keeps_unspecified_components() {
+    let traceback: jax::_src::core::CoreIrValue = std::sync::Arc::new("traceback");
+    let stack = new_name_stack_with_name("jit");
+    let info = SourceInfo::new(Some(traceback.clone()), stack.clone());
+
+    let replaced_stack = info.replace(None, Some(new_name_stack_with_name("vmap")));
+    assert_eq!(replaced_stack.name_stack().stack().len(), 1);
+    assert_eq!(
+        replaced_stack.name_stack().stack(),
+        new_name_stack_with_name("vmap").stack()
+    );
+    assert!(std::sync::Arc::ptr_eq(
+        replaced_stack.traceback().expect("traceback retained"),
+        &traceback
+    ));
+
+    let kept = info.replace(None, None);
+    assert!(std::sync::Arc::ptr_eq(
+        kept.traceback().expect("traceback retained"),
+        &traceback
+    ));
+    assert_eq!(kept.name_stack().stack(), stack.stack());
+}
+
+#[test]
+fn source_info_replace_accepts_both_components() {
+    let stack = new_name_stack_with_name("while");
+    let info = SourceInfo::new(None, NameStack::new());
+
+    let replaced = info.replace(Some(std::sync::Arc::new(7_i32)), Some(stack.clone()));
+
+    assert!(replaced.traceback().is_some());
+    assert_eq!(replaced.name_stack().stack(), stack.stack());
 }

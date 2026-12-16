@@ -5,7 +5,12 @@
 //! audited native error transport. They deliberately do not select a plugin
 //! or expose a fake/default backend.
 
+pub mod config;
+pub mod pjrt_buffer;
 pub mod pjrt_c_api;
+pub mod pjrt_client;
 pub mod pjrt_error;
+pub mod pjrt_event;
+pub mod pjrt_executable;
 pub mod pjrt_loader;
 pub mod pjrt_plugin;
