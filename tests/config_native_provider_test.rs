@@ -158,6 +158,32 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         bundled_value.identity()
     );
     let bundled_config = Config::new(Arc::clone(&bundled_provider));
+    bundled_config
+        .add_option(
+            "bundled_legacy_flag_metadata",
+            "bool",
+            "legacy flag help",
+            "legacy extra",
+        )
+        .expect("standalone flag metadata should register");
+    assert_eq!(
+        bundled_config
+            .option_type("bundled_legacy_flag_metadata")
+            .unwrap(),
+        "bool"
+    );
+    assert_eq!(
+        bundled_config
+            .option_help("bundled_legacy_flag_metadata")
+            .unwrap(),
+        "legacy flag help"
+    );
+    assert_eq!(
+        bundled_config
+            .option_extra_description("bundled_legacy_flag_metadata")
+            .unwrap(),
+        "legacy extra"
+    );
     let bundled_string = string_state(
         &bundled_config,
         "Bundled_String_Factory",

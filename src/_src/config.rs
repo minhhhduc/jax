@@ -423,6 +423,84 @@ where
     Flag::with_hook(name, default, hook)
 }
 
+/// Typed source flag factories. These preserve the raw `Flag` holder and do
+/// not register a second configuration store; callers that own a `Config`
+/// can attach source metadata with [`Config::add_option`].
+pub fn bool_flag(name: impl Into<String>, default: bool) -> Flag<bool> {
+    flag(name, Arc::new(default))
+}
+
+pub fn int_flag(name: impl Into<String>, default: BigInt) -> Flag<BigInt> {
+    flag(name, Arc::new(default))
+}
+
+pub fn float_flag(name: impl Into<String>, default: f64) -> Flag<f64> {
+    flag(name, Arc::new(default))
+}
+
+pub fn string_flag(name: impl Into<String>, default: String) -> Flag<String> {
+    flag(name, Arc::new(default))
+}
+
+pub fn enum_flag(name: impl Into<String>, default: String) -> Flag<String> {
+    flag(name, Arc::new(default))
+}
+
+pub fn bool_flag_with_hook<H>(
+    name: impl Into<String>,
+    default: bool,
+    hook: H,
+) -> Result<Flag<bool, H>, ConfigHookError>
+where
+    H: FlagHook<bool>,
+{
+    flag_with_hook(name, Arc::new(default), hook)
+}
+
+pub fn int_flag_with_hook<H>(
+    name: impl Into<String>,
+    default: BigInt,
+    hook: H,
+) -> Result<Flag<BigInt, H>, ConfigHookError>
+where
+    H: FlagHook<BigInt>,
+{
+    flag_with_hook(name, Arc::new(default), hook)
+}
+
+pub fn float_flag_with_hook<H>(
+    name: impl Into<String>,
+    default: f64,
+    hook: H,
+) -> Result<Flag<f64, H>, ConfigHookError>
+where
+    H: FlagHook<f64>,
+{
+    flag_with_hook(name, Arc::new(default), hook)
+}
+
+pub fn string_flag_with_hook<H>(
+    name: impl Into<String>,
+    default: String,
+    hook: H,
+) -> Result<Flag<String, H>, ConfigHookError>
+where
+    H: FlagHook<String>,
+{
+    flag_with_hook(name, Arc::new(default), hook)
+}
+
+pub fn enum_flag_with_hook<H>(
+    name: impl Into<String>,
+    default: String,
+    hook: H,
+) -> Result<Flag<String, H>, ConfigHookError>
+where
+    H: FlagHook<String>,
+{
+    flag_with_hook(name, Arc::new(default), hook)
+}
+
 pub struct Config<P: NativeConfigProvider> {
     provider: Arc<P>,
     registry: Mutex<Registry<P>>,
@@ -492,7 +570,9 @@ impl<P: NativeConfigProvider> Config<P> {
     ) -> Result<State<P>, ConfigError<P::Error>> {
         let name = name.into();
         let mut registry = self.registry.lock().expect("config registry poisoned");
-        if check_duplicate_before && registry.entries.contains_key(&name) {
+        if check_duplicate_before
+            && (registry.entries.contains_key(&name) || registry.option_type.contains_key(&name))
+        {
             return Err(ConfigError::DuplicateOption(name));
         }
         if options.contextmanager_flag {
@@ -530,7 +610,7 @@ impl<P: NativeConfigProvider> Config<P> {
             hook(parsed_default).map_err(ConfigError::Hook)?;
         }
         let mut registry = self.registry.lock().expect("config registry poisoned");
-        if registry.entries.contains_key(&name) {
+        if registry.entries.contains_key(&name) || registry.option_type.contains_key(&name) {
             return Err(ConfigError::DuplicateOption(name));
         }
         registry.order.push(name.clone());
@@ -638,6 +718,33 @@ impl<P: NativeConfigProvider> Config<P> {
         registry
             .option_extra_description
             .insert(name.to_owned(), extra_description);
+    }
+
+    /// Record source `Config.add_option` metadata for a standalone `Flag`.
+    ///
+    /// Flags intentionally remain independent holders in this Rust port; this
+    /// method integrates their type/help metadata without inventing a second
+    /// provider-backed value store.
+    pub fn add_option(
+        &self,
+        name: impl Into<String>,
+        option_type: impl Into<String>,
+        help: impl Into<String>,
+        extra_description: impl Into<String>,
+    ) -> Result<(), ConfigError<P::Error>> {
+        let name = name.into();
+        let mut registry = self.registry.lock().expect("config registry poisoned");
+        if registry.entries.contains_key(&name) || registry.option_type.contains_key(&name) {
+            return Err(ConfigError::DuplicateOption(name));
+        }
+        registry
+            .option_type
+            .insert(name.clone(), option_type.into());
+        registry.option_help.insert(name.clone(), help.into());
+        registry
+            .option_extra_description
+            .insert(name, extra_description.into());
+        Ok(())
     }
 
     pub fn jit_configs(&self) -> Result<Vec<P::Value>, ConfigError<P::Error>> {
