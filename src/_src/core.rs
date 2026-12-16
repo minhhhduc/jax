@@ -7438,7 +7438,7 @@ pub fn max_dim(d1: &BigInt, d2: &BigInt) -> BigInt {
 // ShapedArray
 // ---------------------------------------------------------------------------
 
-use super::dtypes::{DType, short_dtype_name};
+use super::dtypes::{DType, DynDType, is_inexact, short_dtype_name};
 
 /// Source `ShapedArray`: the standard concrete abstract value.
 ///
@@ -8439,5 +8439,20 @@ impl AbstractValue for AbstractFuture {
             }
         }
         Ok(AbstractValueRef::new(self.update(inner, done)))
+    }
+}
+
+/// Source `primal_dtype_to_tangent_dtype`: extended dtypes keep their tangent
+/// rule; non-inexact dtypes map to `float0`; floating dtypes stay unchanged.
+pub fn primal_dtype_to_tangent_dtype(dtype: &DynDType) -> DynDType {
+    match dtype {
+        DynDType::Extended(extended) => DynDType::Builtin(extended.rules.tangent_dtype),
+        DynDType::Builtin(dtype) => {
+            if is_inexact(*dtype) {
+                DynDType::Builtin(*dtype)
+            } else {
+                DynDType::Builtin(DType::Float0)
+            }
+        }
     }
 }

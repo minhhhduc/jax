@@ -11,6 +11,7 @@ use std::sync::{Mutex, OnceLock};
 
 use num_bigint::BigInt;
 
+use super::core::{SourceError, SourceErrorClass};
 use super::deprecations::{DeprecationError, python_repr};
 pub use super::effects::{DtypeValue, ShapeDim, ShapeDtype};
 
@@ -2022,5 +2023,80 @@ mod tests {
             assert_eq!(handle.join().unwrap(), DTypeInput::Strong(DType::Float32));
         }
         assert_eq!(cache.lock().unwrap().entries.len(), 1);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Primal/tangent dtype helpers
+// ---------------------------------------------------------------------------
+
+/// A dtype that may be an extended dtype.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum DynDType {
+    Builtin(DType),
+    Extended(ExtendedDType),
+}
+
+/// Source `is_inexact`: floating-point (real or complex) dtypes.
+pub const fn is_inexact(dtype: DType) -> bool {
+    matches!(
+        dtype.kind(),
+        DTypeKind::RealFloating | DTypeKind::ComplexFloating
+    )
+}
+
+/// Source `primal_tangent_dtype`: build the extended dtype carrying both dtypes.
+pub fn primal_tangent_dtype(
+    primal_dtype: DType,
+    tangent_dtype: DType,
+    name: Option<&str>,
+) -> PrimalTangentDType {
+    let name = name.map(str::to_owned).unwrap_or_else(|| {
+        format!(
+            "PrimalTangentDType{{{}/{}}}",
+            short_dtype_name(primal_dtype),
+            short_dtype_name(tangent_dtype)
+        )
+    });
+    PrimalTangentDType::new(primal_dtype, tangent_dtype, name)
+}
+
+fn dtype_error_to_source(error: DtypeError) -> SourceError {
+    let class = match &error {
+        DtypeError::ExplicitX64Unavailable { .. } => SourceErrorClass::ValueError,
+        DtypeError::Warning(_) => SourceErrorClass::RuntimeWarning,
+        DtypeError::Finfo(_)
+        | DtypeError::InvalidDtype(_)
+        | DtypeError::InvalidScalarType
+        | DtypeError::IntegerOverflow { .. }
+        | DtypeError::UnsupportedPromotion(_) => SourceErrorClass::TypeError,
+    };
+    SourceError::new(class, error.to_string())
+}
+
+/// Source `check_and_canonicalize_user_dtype`.
+///
+/// The source also rejects array dtype arguments and resolves NumPy dtype
+/// specifiers; the port's typed [`DynDType`] input cannot express those, so the
+/// reachable source branches are "must be specified", extended passthrough, and
+/// explicit-x64 canonicalization.
+pub fn check_and_canonicalize_user_dtype(
+    config: &DtypeConfig,
+    dtype: Option<&DynDType>,
+    fun_name: Option<&str>,
+) -> Result<DynDType, SourceError> {
+    let Some(dtype) = dtype else {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            "dtype must be specified.",
+        ));
+    };
+    match dtype {
+        DynDType::Extended(extended) => Ok(DynDType::Extended(extended.clone())),
+        DynDType::Builtin(dtype) => {
+            let canonical = canonicalize_explicit_dtype_with_name(config, *dtype, fun_name)
+                .map_err(dtype_error_to_source)?;
+            Ok(DynDType::Builtin(canonical))
+        }
     }
 }
