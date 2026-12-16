@@ -1358,28 +1358,34 @@ where
 
 /// Source `string_state` factory. Environment/default strings are converted
 /// through the provider's identity-preserving source string protocol.
-pub fn string_state<P, L>(
+pub fn string_state<P, D, L>(
     config: &Config<P>,
     name: impl Into<String>,
-    default: String,
+    default: D,
     help: impl Into<String>,
     lookup: L,
     options: StringStateOptions<P>,
 ) -> Result<State<P>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
+    D: Into<P::Value>,
     P::Value: SourceStringStateValue,
     L: Fn(&str) -> Option<String>,
 {
+    let default_value = default.into();
+    string_state_parser::<P>(default_value.clone()).map_err(ConfigError::Parse)?;
     let original_name = name.into();
-    let environment_name = original_name.to_uppercase();
-    let default = lookup(&environment_name).unwrap_or(default);
     let name = original_name.to_lowercase();
+    let environment_name = name.to_uppercase();
+    let default = match lookup(&environment_name) {
+        Some(value) => P::Value::from_source_string(value),
+        None => default_value,
+    };
     let help = help.into();
     let extra_description = options.extra_description;
     let state = config.register_state_raw_default(
         name.clone(),
-        P::Value::from_source_string(default),
+        default,
         StateOptions {
             parser: Some(Arc::new(string_state_parser::<P>)),
             global_hook: options.update_global_hook,
@@ -1412,16 +1418,23 @@ where
     P::Value: SourceOptionalStringStateValue,
     L: Fn(&str) -> Option<String>,
 {
+    let default_value = default
+        .as_ref()
+        .map(|value| P::Value::from_source_string(value.clone()))
+        .unwrap_or_else(P::Value::source_none);
+    optional_string_state_parser::<P>(default_value.clone()).map_err(ConfigError::Parse)?;
     let original_name = name.into();
-    let environment_name = original_name.to_uppercase();
-    let default = lookup(&environment_name).or(default);
     let name = original_name.to_lowercase();
+    let environment_name = name.to_uppercase();
+    let default = match lookup(&environment_name) {
+        Some(value) => P::Value::from_source_string(value),
+        None => default_value,
+    };
     let help = help.into();
     let extra_description = options.extra_description;
-    let native_default = default.map_or_else(P::Value::source_none, P::Value::from_source_string);
     let state = config.register_state_raw_default(
         name.clone(),
-        native_default,
+        default,
         StateOptions {
             parser: Some(Arc::new(optional_string_state_parser::<P>)),
             global_hook: options.update_global_hook,
@@ -1631,32 +1644,37 @@ fn invalid_environment_value(name: &str, value: &str) -> ConfigParseError {
 }
 
 /// Source `int_state` factory over the injected configuration provider.
-pub fn int_state<P, L>(
+pub fn int_state<P, D, L>(
     config: &Config<P>,
     name: impl Into<String>,
-    default: BigInt,
+    default: D,
     help: impl Into<String>,
     lookup: L,
     options: IntStateOptions<P>,
 ) -> Result<State<P>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
+    D: Into<P::Value>,
     P::Value: From<BigInt> + SourceNumericValue,
     L: Fn(&str) -> Option<String>,
 {
+    let default_value = default.into();
+    int_state_parser::<P>(default_value.clone()).map_err(ConfigError::Parse)?;
     let original_name = name.into();
     let name = original_name.to_lowercase();
     let environment_name = name.to_uppercase();
     let default = match lookup(&environment_name) {
-        Some(value) => parse_integer_environment(&value)
-            .ok_or_else(|| invalid_environment_value(&name, &value))
-            .map_err(ConfigError::Parse)?,
-        None => default,
+        Some(value) => P::Value::from(
+            parse_integer_environment(&value)
+                .ok_or_else(|| invalid_environment_value(&name, &value))
+                .map_err(ConfigError::Parse)?,
+        ),
+        None => default_value,
     };
     let validator = options.validator.clone();
     let state = config.register_state_raw_default(
         name.clone(),
-        P::Value::from(default),
+        default,
         StateOptions {
             parser: Some(Arc::new(move |value| {
                 int_state_parser_with_validator::<P, _>(value, |value| {
@@ -1681,31 +1699,36 @@ where
 }
 
 /// Source `float_state` factory over the injected configuration provider.
-pub fn float_state<P, L>(
+pub fn float_state<P, D, L>(
     config: &Config<P>,
     name: impl Into<String>,
-    default: f64,
+    default: D,
     help: impl Into<String>,
     lookup: L,
     options: FloatStateOptions<P>,
 ) -> Result<State<P>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
+    D: Into<P::Value>,
     P::Value: From<f64> + SourceNumericValue,
     L: Fn(&str) -> Option<String>,
 {
+    let default_value = default.into();
+    float_state_parser::<P>(default_value.clone()).map_err(ConfigError::Parse)?;
     let original_name = name.into();
     let name = original_name.to_lowercase();
     let environment_name = name.to_uppercase();
     let default = match lookup(&environment_name) {
-        Some(value) => parse_float_environment(&value)
-            .ok_or_else(|| invalid_environment_value(&name, &value))
-            .map_err(ConfigError::Parse)?,
-        None => default,
+        Some(value) => P::Value::from(
+            parse_float_environment(&value)
+                .ok_or_else(|| invalid_environment_value(&name, &value))
+                .map_err(ConfigError::Parse)?,
+        ),
+        None => default_value,
     };
     let state = config.register_state_raw_default(
         name.clone(),
-        P::Value::from(default),
+        default,
         StateOptions {
             parser: Some(Arc::new(float_state_parser::<P>)),
             global_hook: options.update_global_hook,
@@ -2012,7 +2035,8 @@ impl<V: SourceStringValue> SourceEnumOptions<V> for OwnedEnumOptions {
     fn contains(&self, value: &V) -> Result<bool, ConfigParseError> {
         Ok(matches!(
             value.source_string_input(),
-            SourceStringInput::ExactString(value) if self.values.iter().any(|candidate| candidate == value)
+            SourceStringInput::ExactString(value) | SourceStringInput::StringSubclass(value)
+                if self.values.iter().any(|candidate| candidate == value)
         ))
     }
 
@@ -2037,11 +2061,11 @@ fn owned_enum_options(values: Vec<String>) -> OwnedEnumOptions {
 }
 
 /// Source `enum_state` factory over a live, fallible options provider.
-pub fn enum_state<P, O, L>(
+pub fn enum_state<P, O, D, L>(
     config: &Config<P>,
     name: impl Into<String>,
     enum_options: Arc<O>,
-    default: String,
+    default: D,
     help: impl Into<String>,
     lookup: L,
     factory_options: EnumStateOptions<P>,
@@ -2049,28 +2073,57 @@ pub fn enum_state<P, O, L>(
 where
     P: NativeConfigProvider,
     O: SourceEnumOptions<P::Value> + Send + Sync + 'static,
+    D: Into<P::Value>,
     P::Value: SourceStringStateValue,
     L: Fn(&str) -> Option<String>,
 {
-    let original_name = name.into();
-    let name = original_name.to_lowercase();
-    let environment_name = name.to_uppercase();
-    let default = lookup(&environment_name).unwrap_or(default);
-    let default_value = P::Value::from_source_string(default.clone());
+    let default_value = default.into();
+    if !matches!(
+        default_value.source_string_input(),
+        SourceStringInput::ExactString(_) | SourceStringInput::StringSubclass(_)
+    ) {
+        let display = enum_options.source_display().map_err(ConfigError::Parse)?;
+        return Err(ConfigError::Parse(enum_string_input_error(
+            &default_value,
+            display,
+            false,
+        )));
+    }
     if !enum_options
         .contains(&default_value)
         .map_err(ConfigError::Parse)?
     {
-        return Err(ConfigError::Parse(ConfigParseError::with_class(
-            SourceErrorClass::ValueError,
-            format!("Invalid value \"{default}\" for JAX flag {name}"),
+        let display = enum_options.source_display().map_err(ConfigError::Parse)?;
+        return Err(ConfigError::Parse(enum_string_input_error(
+            &default_value,
+            display,
+            false,
         )));
     }
+    let original_name = name.into();
+    let name = original_name.to_lowercase();
+    let environment_name = name.to_uppercase();
+    let default = match lookup(&environment_name) {
+        Some(value) => {
+            let candidate = P::Value::from_source_string(value.clone());
+            if !enum_options
+                .contains(&candidate)
+                .map_err(ConfigError::Parse)?
+            {
+                return Err(ConfigError::Parse(ConfigParseError::with_class(
+                    SourceErrorClass::ValueError,
+                    format!("Invalid value \"{value}\" for JAX flag {name}"),
+                )));
+            }
+            candidate
+        }
+        None => default_value,
+    };
     let parser_options = Arc::clone(&enum_options);
     let validator = factory_options.extra_validator.clone();
     let state = config.register_state_raw_default(
         name.clone(),
-        P::Value::from_source_string(default),
+        default,
         StateOptions {
             parser: Some(Arc::new(move |value| {
                 enum_string_state_parser_with_validator::<P, _, _>(
@@ -2110,6 +2163,7 @@ pub fn enum_state_values<P, L>(
 ) -> Result<State<P>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
+    P::Value: From<String>,
     P::Value: SourceStringStateValue,
     L: Fn(&str) -> Option<String>,
 {
@@ -2143,23 +2197,42 @@ where
     let original_name = name.into();
     let name = original_name.to_lowercase();
     let environment_name = name.to_uppercase();
-    let default = lookup(&environment_name).or(default);
-    if let Some(default) = &default {
-        let default_value = P::Value::from_source_string(default.clone());
-        if !enum_options
-            .contains(&default_value)
+    let default_value = default
+        .as_ref()
+        .map(|value| P::Value::from_source_string(value.clone()));
+    if let Some(default_value) = &default_value
+        && !enum_options
+            .contains(default_value)
             .map_err(ConfigError::Parse)?
-        {
-            return Err(ConfigError::Parse(ConfigParseError::with_class(
-                SourceErrorClass::ValueError,
-                format!("Invalid value \"{default}\" for JAX flag {name}"),
-            )));
-        }
+    {
+        return Err(ConfigError::Parse(ConfigParseError::with_class(
+            SourceErrorClass::ValueError,
+            format!(
+                "Invalid value \"{}\" for JAX flag {name}",
+                default.as_deref().unwrap_or_default()
+            ),
+        )));
     }
+    let default = match lookup(&environment_name) {
+        Some(value) => {
+            let candidate = P::Value::from_source_string(value.clone());
+            if !enum_options
+                .contains(&candidate)
+                .map_err(ConfigError::Parse)?
+            {
+                return Err(ConfigError::Parse(ConfigParseError::with_class(
+                    SourceErrorClass::ValueError,
+                    format!("Invalid value \"{value}\" for JAX flag {name}"),
+                )));
+            }
+            Some(candidate)
+        }
+        None => default_value,
+    };
     let parser_options = Arc::clone(&enum_options);
     let state = config.register_state_raw_default(
         name.clone(),
-        default.map_or_else(P::Value::source_none, P::Value::from_source_string),
+        default.unwrap_or_else(P::Value::source_none),
         StateOptions {
             parser: Some(Arc::new(move |value| {
                 optional_enum_string_state_parser::<P, _>(value, parser_options.as_ref())

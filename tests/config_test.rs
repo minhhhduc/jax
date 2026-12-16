@@ -46,6 +46,11 @@ impl From<bool> for Value {
         Self::Bool(value)
     }
 }
+impl From<String> for Value {
+    fn from(value: String) -> Self {
+        Self::String(value)
+    }
+}
 impl From<ExplicitX64Mode> for Value {
     fn from(value: ExplicitX64Mode) -> Self {
         Self::Explicit(value)
@@ -642,7 +647,7 @@ fn string_state_factories_preserve_source_identity_environment_and_hooks() {
     let state = string_state(
         &config,
         "JAX_STRING_FLAG",
-        "default".into(),
+        "default".to_owned(),
         "string help",
         |name| {
             assert_eq!(name, "JAX_STRING_FLAG");
