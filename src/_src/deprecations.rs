@@ -1017,11 +1017,18 @@ mod tests {
         let callback_reentered_for_handler = Arc::clone(&callback_reentered);
         let replacement_calls = Arc::new(AtomicUsize::new(0));
         let replacement_calls_for_handler = Arc::clone(&replacement_calls);
-        let replacement: WarningHandler = Arc::new(move |_| {
-            replacement_calls_for_handler.fetch_add(1, Ordering::SeqCst);
+        let replacement: WarningHandler = Arc::new(move |warning| {
+            // Count only this test's targeted follow-up warning. Unrelated
+            // warning traffic may use the replacement handler concurrently.
+            if warning.message == "handler-lock-regression-2" {
+                replacement_calls_for_handler.fetch_add(1, Ordering::SeqCst);
+            }
         });
         set_warning_filter(WarningFilter::Always);
-        install_warning_handler(Arc::new(move |_| {
+        install_warning_handler(Arc::new(move |warning| {
+            if warning.message != "handler-lock-regression" {
+                return;
+            }
             // Re-enter the process-global handler registry from the callback.
             // This is deterministic for this thread and proves the handler
             // mutex is not held across user callback execution; a try_lock()
