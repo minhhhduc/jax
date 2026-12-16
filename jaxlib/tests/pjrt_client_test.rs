@@ -128,6 +128,13 @@ impl Fixture {
         unsafe { set(enabled as i32) };
     }
 
+    unsafe fn set_null_loaded_addressable_devices(&self, enabled: bool) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set =
+            unsafe { self.function(b"pjrt_client_fixture_set_null_loaded_addressable_devices\0") };
+        unsafe { set(enabled as i32) };
+    }
+
     unsafe fn set_null_executable_destroy(&self, enabled: bool) {
         type Set = unsafe extern "C" fn(i32);
         let set: Set =
@@ -2247,6 +2254,99 @@ fn executable_deserialize_prebinds_destroy_and_preserves_inputs_and_errors() {
         client.destroy();
         loader.close().unwrap();
     }
+}
+
+#[test]
+fn loaded_executable_addressable_devices_copies_pjrt_owned_handles() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_loaded_addressable_devices_slot_offset\0") },
+        PJRT_LOADED_EXECUTABLE_ADDRESSABLE_DEVICES_SLOT_OFFSET
+    );
+    assert_eq!(
+        unsafe { fixture.size(b"pjrt_client_fixture_loaded_addressable_devices_args_size\0") },
+        PJRT_LOADED_EXECUTABLE_ADDRESSABLE_DEVICES_ARGS_SIZE
+    );
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    let devices = loaded.addressable_devices().unwrap();
+    let expected = client.addressable_devices().unwrap();
+    assert_eq!(devices.len(), expected.len());
+    assert!(
+        devices
+            .iter()
+            .zip(expected.iter())
+            .all(|(actual, expected)| actual.ptr_eq(expected))
+    );
+    unsafe { fixture.set_mode(79) };
+    assert!(loaded.addressable_devices().unwrap().is_empty());
+    drop(devices);
+    drop(expected);
+    drop(loaded);
+    client.destroy();
+    loader.close().unwrap();
+
+    for mode in [26, 76, 77, 78] {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let (_code, _format, program) = compile_program();
+        let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+        let error = loaded.addressable_devices().unwrap_err();
+        match mode {
+            26 => assert!(matches!(error, PjrtExecutableError::Client(_))),
+            76 => assert!(matches!(
+                error,
+                PjrtExecutableError::InvalidOutput {
+                    operation: "loaded_executable_addressable_devices",
+                    ..
+                }
+            )),
+            77 | 78 => assert!(matches!(
+                error,
+                PjrtExecutableError::InvalidOutput {
+                    operation: "loaded_executable_addressable_devices",
+                    ..
+                }
+            )),
+            _ => unreachable!(),
+        }
+        drop(loaded);
+        client.destroy();
+        loader.close().unwrap();
+    }
+
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_null_loaded_addressable_devices(true);
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    let error = loaded.addressable_devices().unwrap_err();
+    assert!(matches!(
+        error,
+        PjrtExecutableError::Client(PjrtClientError::Api(
+            PjrtClientApiError::NullFunctionPointer {
+                slot: PjrtClientSlot::LoadedExecutableAddressableDevices
+            }
+        ))
+    ));
+    drop(loaded);
+    client.destroy();
+    loader.close().unwrap();
 }
 
 #[test]

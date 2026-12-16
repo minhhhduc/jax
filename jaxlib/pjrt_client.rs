@@ -597,6 +597,7 @@ pub enum PjrtClientSlot {
     ExecutableDeserializeAndLoad,
     LoadedExecutableDestroy,
     LoadedExecutableGetExecutable,
+    LoadedExecutableAddressableDevices,
     LoadedExecutableExecute,
 }
 
@@ -632,6 +633,7 @@ impl fmt::Display for PjrtClientSlot {
             Self::ExecutableDeserializeAndLoad => "PJRT_Executable_DeserializeAndLoad",
             Self::LoadedExecutableDestroy => "PJRT_LoadedExecutable_Destroy",
             Self::LoadedExecutableGetExecutable => "PJRT_LoadedExecutable_GetExecutable",
+            Self::LoadedExecutableAddressableDevices => "PJRT_LoadedExecutable_AddressableDevices",
             Self::LoadedExecutableExecute => "PJRT_LoadedExecutable_Execute",
         })
     }
