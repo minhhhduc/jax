@@ -375,5 +375,8 @@ Verification scope and limits:
   project has no nanobind/absl toolchain, and the Rust port replaces that layer
   rather than calling it. `jax/jaxlib/config_test.py` remains the upstream
   behavioral reference for the algorithm;
-* connecting the Rust option registry (`NativeConfigProvider`) to this ABI is
-  still open; this contract covers the boundary, not the 1,278 option states.
+* `src/_src/config/native.rs` connects `NativeConfigProvider` to this ABI for
+  None, booleans, strings and the initial dtype-policy enums. Other value
+  codecs and option registrations remain unfinished;
+* the config module stays loaded for the process lifetime because native
+  global state and TLS have no shutdown protocol. There is no safe unload API.
