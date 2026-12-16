@@ -17,10 +17,11 @@ use std::sync::Arc;
 use num_bigint::BigInt;
 
 use super::super::core::{
-    AbstractValue, AbstractValueRef, CoreIrError, CoreIrValue, MemorySpace, ShapedArray,
-    SourceError, SourceErrorClass,
+    AbstractValue, AbstractValueRef, CoreIrError, CoreIrValue, JaxprPpContext, MemorySpace,
+    ShapedArray, SourceError, SourceErrorClass, value_source_repr,
 };
 use super::super::dtypes::DType;
+use super::super::pretty_printer::{self as pp, Doc};
 
 /// Source `AbstractRef`: a mutable-reference aval wrapping an inner aval.
 #[derive(Clone, Debug)]
@@ -614,4 +615,425 @@ pub fn shaped_array_ref(
         None,
         None,
     )
+}
+
+/// Source `MultiRefTransform`.
+pub trait MultiRefTransform: Transform {
+    /// Source `transform_types`.
+    fn transform_types(&self, xs: &[AbstractValueRef]) -> Result<AbstractValueRef, CoreIrError>;
+
+    /// Source `getattr`.
+    fn getattr(&self, name: &str, xs: &[AbstractValueRef]) -> Result<CoreIrValue, CoreIrError>;
+}
+
+fn python_shape_tuple(shape: &[BigInt]) -> String {
+    match shape {
+        [] => "()".to_owned(),
+        [single] => format!("({single},)"),
+        values => format!(
+            "({})",
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn python_shape_list(shape: &[BigInt]) -> String {
+    format!(
+        "[{}]",
+        shape
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join(", ")
+    )
+}
+
+fn source_product(dims: &[BigInt]) -> BigInt {
+    dims.iter().product()
+}
+
+/// Source `_canonicalize_reshape`.
+pub fn canonicalize_reshape(
+    input_shape: &[BigInt],
+    shape: &[BigInt],
+) -> Result<Vec<BigInt>, SourceError> {
+    let negative_ones = shape.iter().filter(|dim| **dim == BigInt::from(-1)).count();
+    if negative_ones == 0 {
+        if source_product(shape) != source_product(input_shape) {
+            return Err(value_error(format!(
+                "cannot reshape shape {} into shape {}",
+                python_shape_tuple(input_shape),
+                python_shape_tuple(shape)
+            )));
+        }
+        return Ok(shape.to_vec());
+    }
+    let num_elements = source_product(input_shape);
+    let defined: Vec<BigInt> = shape
+        .iter()
+        .filter(|dim| **dim != BigInt::from(-1))
+        .cloned()
+        .collect();
+    if defined.len() + 1 != shape.len() {
+        return Err(value_error(format!(
+            "At most one dimension can be -1, but got {}",
+            python_shape_tuple(shape)
+        )));
+    }
+    let defined_product = source_product(&defined);
+    if defined_product == BigInt::from(0) || &num_elements % &defined_product != BigInt::from(0) {
+        return Err(value_error(format!(
+            "Specified dims {} do not evenly divide the size of the ref ({num_elements}).",
+            python_shape_tuple(shape)
+        )));
+    }
+    let remaining = num_elements / defined_product;
+    Ok(shape
+        .iter()
+        .map(|dim| {
+            if *dim == BigInt::from(-1) {
+                remaining.clone()
+            } else {
+                dim.clone()
+            }
+        })
+        .collect())
+}
+
+/// Source `_perm_inverse`.
+pub fn perm_inverse(permutation: &[usize]) -> Vec<usize> {
+    let mut inverse = vec![usize::MAX; permutation.len()];
+    for (index, position) in permutation.iter().enumerate() {
+        inverse[*position] = index;
+    }
+    inverse
+}
+
+fn explicit_sharding(comparison: &crate::_src::core::AvalComparison) -> Result<(), CoreIrError> {
+    if comparison.sharding.is_some() {
+        return Err(CoreIrError::UnsupportedProvider {
+            operation: "explicit sharding transform",
+        });
+    }
+    Ok(())
+}
+
+fn transform_inner(
+    transform: &dyn Transform,
+    x: &AbstractValueRef,
+) -> Result<AbstractValueRef, CoreIrError> {
+    transform.transform_type(x)
+}
+
+/// Source `BitcastTransform`.
+#[derive(Clone, Debug)]
+pub struct BitcastTransform {
+    pub dtype: DType,
+}
+
+impl Transform for BitcastTransform {
+    /// Source `transform_type`; the source shape rewrite goes through
+    /// `eval_bitcast_shape`/`lax.bitcast`, so the port reports the boundary.
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        if let Some((inner, _)) = x.ref_parts() {
+            let transformed = self.transform_type(&inner)?;
+            return Ok(AbstractValueRef::new(inner_ref_with(x, transformed)?));
+        }
+        if let Some(comparison) = x.comparison() {
+            explicit_sharding(&comparison)?;
+            return Err(CoreIrError::UnsupportedProvider {
+                operation: "eval_bitcast_shape",
+            });
+        }
+        Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "Cannot bitcast {} to {}",
+                x.source_repr().unwrap_or_default(),
+                self.dtype
+            ),
+        )))
+    }
+
+    fn pretty_print(&self, _context: &JaxprPpContext) -> Doc {
+        pp::text(format!("{{bitcast({})}}", self.dtype), None, None, None)
+    }
+}
+
+fn inner_ref_with(
+    x: &AbstractValueRef,
+    inner: AbstractValueRef,
+) -> Result<AbstractRef, CoreIrError> {
+    let (_, memory_space) = x.ref_parts().ok_or_else(|| CoreIrError::NotImplemented {
+        method: "inner_ref",
+    })?;
+    AbstractRef::new(inner, memory_space, x.ref_kind()).map_err(CoreIrError::Source)
+}
+
+/// Source `ReshapeTransform`.
+#[derive(Clone, Debug)]
+pub struct ReshapeTransform {
+    pub shape: Vec<BigInt>,
+}
+
+impl ReshapeTransform {
+    fn validate_shape(&self, input_shape: &[BigInt]) -> Result<(), SourceError> {
+        if source_product(&self.shape) != source_product(input_shape) {
+            return Err(value_error(format!(
+                "cannot reshape ref of shape {} into shape {}",
+                python_shape_tuple(input_shape),
+                python_shape_tuple(&self.shape)
+            )));
+        }
+        Ok(())
+    }
+}
+
+impl Transform for ReshapeTransform {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        if let Some((inner, _)) = x.ref_parts() {
+            let transformed = self.transform_type(&inner)?;
+            return Ok(AbstractValueRef::new(inner_ref_with(x, transformed)?));
+        }
+        if let Some(comparison) = x.comparison() {
+            self.validate_shape(&comparison.shape)
+                .map_err(CoreIrError::Source)?;
+            explicit_sharding(&comparison)?;
+            let updated = ShapedArray::new_with(
+                self.shape.clone(),
+                comparison.dtype,
+                comparison.weak_type,
+                comparison.sharding,
+                comparison.manual_axis_type,
+                comparison.memory_space,
+                comparison.layout,
+            );
+            return Ok(AbstractValueRef::new(updated));
+        }
+        Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "Cannot reshape {} to {}",
+                x.source_repr().unwrap_or_default(),
+                python_shape_tuple(&self.shape)
+            ),
+        )))
+    }
+
+    fn pretty_print(&self, _context: &JaxprPpContext) -> Doc {
+        pp::text(
+            format!("{{reshape({})}}", python_shape_list(&self.shape)),
+            None,
+            None,
+            None,
+        )
+    }
+}
+
+/// Source `TransposeTransform`.
+#[derive(Clone, Debug)]
+pub struct TransposeTransform {
+    pub permutation: Vec<usize>,
+}
+
+impl Transform for TransposeTransform {
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Ok(Box::new(TransposeTransform {
+            permutation: perm_inverse(&self.permutation),
+        }))
+    }
+
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        if let Some((inner, _)) = x.ref_parts() {
+            let transformed = self.transform_type(&inner)?;
+            return Ok(AbstractValueRef::new(inner_ref_with(x, transformed)?));
+        }
+        if let Some(comparison) = x.comparison() {
+            if self.permutation.len() != comparison.shape.len() {
+                return Err(CoreIrError::Source(value_error(format!(
+                    "Permutation {} does not match the rank of the type ({})",
+                    python_shape_list(
+                        &self
+                            .permutation
+                            .iter()
+                            .map(|p| BigInt::from(*p))
+                            .collect::<Vec<_>>()
+                    ),
+                    comparison.shape.len()
+                ))));
+            }
+            explicit_sharding(&comparison)?;
+            let new_shape: Vec<BigInt> = self
+                .permutation
+                .iter()
+                .map(|position| comparison.shape[*position].clone())
+                .collect();
+            let updated = ShapedArray::new_with(
+                new_shape,
+                comparison.dtype,
+                comparison.weak_type,
+                comparison.sharding,
+                comparison.manual_axis_type,
+                comparison.memory_space,
+                comparison.layout,
+            );
+            return Ok(AbstractValueRef::new(updated));
+        }
+        Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "Cannot transpose {} to {}",
+                x.source_repr().unwrap_or_default(),
+                python_shape_list(
+                    &self
+                        .permutation
+                        .iter()
+                        .map(|p| BigInt::from(*p))
+                        .collect::<Vec<_>>()
+                )
+            ),
+        )))
+    }
+
+    fn pretty_print(&self, _context: &JaxprPpContext) -> Doc {
+        pp::text(
+            format!(
+                "{{transpose({})}}",
+                python_shape_list(
+                    &self
+                        .permutation
+                        .iter()
+                        .map(|p| BigInt::from(*p))
+                        .collect::<Vec<_>>()
+                )
+            ),
+            None,
+            None,
+            None,
+        )
+    }
+}
+
+/// Source `MemorySpaceCastTransform`.
+#[derive(Clone, Debug)]
+pub struct MemorySpaceCastTransform {
+    pub memory_space: MemorySpace,
+}
+
+impl Transform for MemorySpaceCastTransform {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        if let Some((inner, _)) = x.ref_parts() {
+            let ref_aval = AbstractRef::new(inner, Some(self.memory_space), x.ref_kind())
+                .map_err(CoreIrError::Source)?;
+            return Ok(AbstractValueRef::new(ref_aval));
+        }
+        if x.comparison().is_some() {
+            return Ok(x.clone());
+        }
+        Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "Cannot cast memory space of {} to {}",
+                x.source_repr().unwrap_or_default(),
+                self.memory_space
+            ),
+        )))
+    }
+
+    fn pretty_print(&self, _context: &JaxprPpContext) -> Doc {
+        pp::text(
+            format!("{{memory_space_cast({})}}", self.memory_space),
+            None,
+            None,
+            None,
+        )
+    }
+}
+
+/// Source `SelectTransform`.
+#[derive(Clone, Debug)]
+pub struct SelectTransform {
+    pub idx: CoreIrValue,
+}
+
+impl Transform for SelectTransform {
+    fn transform_type(&self, _x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        Err(CoreIrError::NotImplemented {
+            method: "MultiRefTransform.transform_type",
+        })
+    }
+
+    fn pretty_print(&self, _context: &JaxprPpContext) -> Doc {
+        pp::text(
+            format!("{{select({})}}", value_source_repr(&self.idx)),
+            None,
+            None,
+            None,
+        )
+    }
+}
+
+impl MultiRefTransform for SelectTransform {
+    fn transform_types(&self, xs: &[AbstractValueRef]) -> Result<AbstractValueRef, CoreIrError> {
+        let mut types = Vec::with_capacity(xs.len());
+        for x in xs {
+            let aval = if x.ref_parts().is_some() {
+                x.clone()
+            } else if x.comparison().is_some() {
+                return Err(CoreIrError::NotImplemented {
+                    method: "SelectTransform.select",
+                });
+            } else {
+                return Err(CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    format!("Cannot select {}", x.source_repr().unwrap_or_default()),
+                )));
+            };
+            types.push(aval);
+        }
+        let Some(first) = types.first() else {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "Cannot select from an empty sequence",
+            )));
+        };
+        if types
+            .iter()
+            .skip(1)
+            .any(|aval| !typematch_like(first, aval))
+        {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "Cannot select from Refs of different types",
+            )));
+        }
+        Ok(first.clone())
+    }
+
+    fn getattr(&self, name: &str, xs: &[AbstractValueRef]) -> Result<CoreIrValue, CoreIrError> {
+        let _ = (name, xs);
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "SelectTransform.getattr",
+        })
+    }
+}
+
+fn typematch_like(left: &AbstractValueRef, right: &AbstractValueRef) -> bool {
+    crate::_src::core::typematch(left, right, false)
+}
+
+/// Helpers kept for callers that resolve a transform chain.
+pub fn transform_type(
+    transforms: &[&dyn Transform],
+    ty: &AbstractValueRef,
+) -> Result<AbstractValueRef, CoreIrError> {
+    let mut current = ty.clone();
+    for transform in transforms {
+        current = transform_inner(*transform, &current)?;
+    }
+    Ok(current)
 }
