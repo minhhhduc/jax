@@ -21,6 +21,7 @@ pub mod linear_util;
 pub mod literals;
 pub mod logging_config;
 pub mod lru_cache;
+pub mod mesh;
 pub mod mesh_utils;
 pub mod monitoring;
 pub mod partition_spec;
