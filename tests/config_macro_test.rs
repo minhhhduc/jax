@@ -7,13 +7,14 @@ use jax::_src::config::{
     BoolStateOptions, Config, ConfigMetadata, ConfigParseError, ExplicitX64Mode,
     NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumInput, SourceEnumOptions,
     SourceEnumValue, SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue,
-    SourceOptionalBoolValue, SourceStringInput, SourceStringValue, SourceTruthiness,
-    SourceValueDiagnostic, bool_env, bool_env_from, bool_state, bool_state_parser,
-    enum_state_parser, enum_state_parser_with_validator, enum_string_state_parser,
+    SourceOptionalBoolValue, SourceOptionalStringStateValue, SourceStringInput,
+    SourceStringStateValue, SourceStringValue, SourceTruthiness, SourceValueDiagnostic,
+    StringStateOptions, bool_env, bool_env_from, bool_state, bool_state_parser, enum_state_parser,
+    enum_state_parser_with_validator, enum_string_state_parser,
     enum_string_state_parser_with_validator, float_state_parser, int_state_parser,
     int_state_parser_with_validator, optional_bool_state, optional_enum_string_state_parser,
-    optional_string_state_parser, parse_bool_value, parse_enum_class, register_initial_states,
-    register_initial_states_from, string_state_parser,
+    optional_string_state, optional_string_state_parser, parse_bool_value, parse_enum_class,
+    register_initial_states, register_initial_states_from, string_state, string_state_parser,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -239,6 +240,18 @@ impl SourceStringValue for Value {
                 type_name: "<class 'CustomValue'>".into(),
             },
         })
+    }
+}
+
+impl SourceStringStateValue for Value {
+    fn from_source_string(value: String) -> Self {
+        Value::String(value)
+    }
+}
+
+impl SourceOptionalStringStateValue for Value {
+    fn source_none() -> Self {
+        Value::None
     }
 }
 impl SourceEnumValue<NumpyDtypePromotion> for Value {
@@ -746,6 +759,60 @@ fn optional_bool_state_macro_matches_direct_factory() {
     assert_eq!(direct.name(), bang.name());
     assert_eq!(direct.value().unwrap(), Value::None);
     assert_eq!(bang.value().unwrap(), Value::None);
+}
+
+#[test]
+fn string_state_macros_match_direct_factories() {
+    let direct_provider = Arc::new(Provider::default());
+    let direct_config = Config::new(Arc::clone(&direct_provider));
+    let direct = string_state(
+        &direct_config,
+        "JAX_STRING_MACRO",
+        "default".into(),
+        "help",
+        |_name| Some("env".into()),
+        StringStateOptions::default(),
+    )
+    .unwrap();
+    let macro_provider = Arc::new(Provider::default());
+    let macro_config = Config::new(Arc::clone(&macro_provider));
+    let bang = jax::macros::_src::config::string_state!(
+        &macro_config,
+        "JAX_STRING_MACRO",
+        "default".into(),
+        "help",
+        |_name| Some("env".into()),
+        StringStateOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(direct.name(), bang.name());
+    assert_eq!(direct.value().unwrap(), bang.value().unwrap());
+
+    let direct_optional_provider = Arc::new(Provider::default());
+    let direct_optional_config = Config::new(Arc::clone(&direct_optional_provider));
+    let direct_optional = optional_string_state(
+        &direct_optional_config,
+        "JAX_OPTIONAL_STRING_MACRO",
+        None,
+        "help",
+        |_name| None,
+        StringStateOptions::default(),
+    )
+    .unwrap();
+    let macro_optional_provider = Arc::new(Provider::default());
+    let macro_optional_config = Config::new(Arc::clone(&macro_optional_provider));
+    let macro_optional = jax::macros::_src::config::optional_string_state!(
+        &macro_optional_config,
+        "JAX_OPTIONAL_STRING_MACRO",
+        None,
+        "help",
+        |_name| None,
+        StringStateOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(direct_optional.name(), macro_optional.name());
+    assert_eq!(direct_optional.value().unwrap(), Value::None);
+    assert_eq!(macro_optional.value().unwrap(), Value::None);
 }
 
 #[test]
