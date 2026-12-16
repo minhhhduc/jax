@@ -1298,6 +1298,11 @@ impl<P: TraceStateProvider> TracingContext<P> {
         Ok(self.provider.is_none(&trace))
     }
 
+    /// Test whether a provider value represents the source empty trace.
+    pub fn is_none_value(&self, value: &P::Value) -> bool {
+        self.provider.is_none(value)
+    }
+
     pub fn set_trace(&self, trace: Option<P::Value>) -> Result<(), ConfigError<P::Error>> {
         let (strong_value, none_value) = match trace {
             Some(value) if self.provider.is_none(&value) => (value.clone(), Some(value)),
@@ -2717,6 +2722,16 @@ pub trait PrimitiveProvider: Send + Sync {
     }
 }
 
+/// Required source operations used by the outer `Primitive.bind` path.
+///
+/// Canonicalization and escaped-tracer validation are provider-owned because
+/// their Python behavior depends on the runtime value protocol.  There is no
+/// identity/full-raise fallback: callers must supply this seam explicitly.
+pub trait PrimitiveBindValueProvider: Send + Sync {
+    fn canonicalize_value(&self, value: &CoreIrValue) -> Result<CoreIrValue, SourceError>;
+    fn validate_canonical_value(&self, value: &CoreIrValue) -> Result<(), SourceError>;
+}
+
 #[derive(Clone)]
 struct PrimitiveState {
     name: String,
@@ -3227,16 +3242,17 @@ impl Primitive {
         params
     }
 
-    /// Source `Primitive.bind`: read the current trace from the supplied
-    /// tracing context, preserve argument identity through the concrete
-    /// trace's `full_raise`, and dispatch through the canonical binding path.
+    /// Source `Primitive.bind`: canonicalize and type every argument, discover
+    /// the current trace from the supplied tracing context, clear that trace
+    /// while dispatching, and restore it on every completed path.
     ///
     /// The native provider owns the current-trace slot.  This bounded Rust
     /// adapter requires that slot to contain the requested concrete
     /// `TraceRef<O>`; it does not invent a host execution fallback.
-    pub fn bind<P, O>(
+    pub fn bind<P, O, V>(
         &self,
         context: &TracingContext<P>,
+        value_provider: &V,
         args: &[CoreIrValue],
         params: JaxprParams,
     ) -> Result<CoreIrValue, TraceContextError<P::Error>>
@@ -3244,8 +3260,28 @@ impl Primitive {
         P: TraceLeakProvider<Value = CoreIrValue>,
         P::Error: Error + 'static,
         O: TraceDispatchOwner<Value = CoreIrValue> + Send + Sync,
+        V: PrimitiveBindValueProvider,
     {
+        let mut canonical_args = Vec::with_capacity(args.len());
+        let mut avals = Vec::with_capacity(args.len());
+        for arg in args {
+            let canonical = value_provider
+                .canonicalize_value(arg)
+                .map_err(TraceContextError::Source)?;
+            let aval = typeof_value(&canonical).map_err(TraceContextError::Source)?;
+            value_provider
+                .validate_canonical_value(&canonical)
+                .map_err(TraceContextError::Source)?;
+            canonical_args.push(canonical);
+            avals.push(aval);
+        }
+
         let current = find_top_trace(context, ()).map_err(TraceContextError::Config)?;
+        if context.is_none_value(&current) {
+            return self
+                .call_impl(&canonical_args, &params)
+                .map_err(TraceContextError::Core);
+        }
         let trace = current
             .downcast_ref::<TraceRef<O>>()
             .cloned()
@@ -3255,21 +3291,13 @@ impl Primitive {
                     "current trace has an incompatible concrete type",
                 ))
             })?;
-        let canonical_args = if self.skip_canonicalization() {
-            args.to_vec()
-        } else {
-            args.iter()
-                .cloned()
-                .map(|arg| trace.full_raise(arg))
-                .collect()
-        };
-        self.bind_with_trace(
-            &trace,
-            context,
-            &canonical_args,
-            &[],
-            self.get_bind_params(params),
-        )
+        let previous = current;
+        context.set_trace(None).map_err(TraceContextError::Config)?;
+        let result = self.bind_with_trace(&trace, context, &canonical_args, &avals, params);
+        context
+            .set_trace(Some(previous))
+            .map_err(TraceContextError::Config)?;
+        result
     }
 
     /// Source `is_high`: input avals are intentionally ignored; only direct
@@ -3625,9 +3653,10 @@ impl PrimitiveRef {
     /// Source-shaped binding for a primitive reference. Provider-backed
     /// references are not concrete source `Primitive` instances and therefore
     /// report the same typed failure as the other concrete-only operations.
-    pub fn bind<P, O>(
+    pub fn bind<P, O, V>(
         &self,
         context: &TracingContext<P>,
+        value_provider: &V,
         args: &[CoreIrValue],
         params: JaxprParams,
     ) -> Result<CoreIrValue, TraceContextError<P::Error>>
@@ -3635,6 +3664,7 @@ impl PrimitiveRef {
         P: TraceLeakProvider<Value = CoreIrValue>,
         P::Error: Error + 'static,
         O: TraceDispatchOwner<Value = CoreIrValue> + Send + Sync,
+        V: PrimitiveBindValueProvider,
     {
         self.as_primitive()
             .ok_or_else(|| {
@@ -3643,7 +3673,7 @@ impl PrimitiveRef {
                     "PrimitiveRef provider cannot bind without a concrete Primitive",
                 )))
             })?
-            .bind::<P, O>(context, args, params)
+            .bind::<P, O, V>(context, value_provider, args, params)
     }
 
     pub fn bind_with_trace<P, O>(
@@ -3738,9 +3768,10 @@ pub fn primitive_get_bind_params(primitive: &Primitive, params: JaxprParams) -> 
 }
 
 /// Invoke source-shaped `Primitive.bind` through the shared implementation.
-pub fn primitive_bind<P, O>(
+pub fn primitive_bind<P, O, V>(
     primitive: &Primitive,
     context: &TracingContext<P>,
+    value_provider: &V,
     args: &[CoreIrValue],
     params: JaxprParams,
 ) -> Result<CoreIrValue, TraceContextError<P::Error>>
@@ -3748,8 +3779,9 @@ where
     P: TraceLeakProvider<Value = CoreIrValue>,
     P::Error: Error + 'static,
     O: TraceDispatchOwner<Value = CoreIrValue> + Send + Sync,
+    V: PrimitiveBindValueProvider,
 {
-    primitive.bind::<P, O>(context, args, params)
+    primitive.bind::<P, O, V>(context, value_provider, args, params)
 }
 
 /// Source-shaped helper for the direct Jaxpr parameter scan.

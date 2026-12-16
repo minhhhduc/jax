@@ -8,8 +8,9 @@ use indexmap::IndexMap;
 use jax::_src::config::{Config, ConfigMetadata, NativeConfigProvider, NativeSlot};
 use jax::_src::core::{
     AbstractValueRef, CoreIrError, CoreIrValue, Effects, Jaxpr, JaxprConstructionRuntime,
-    JaxprParams, Primitive, PrimitiveRef, SourceErrorClass, TraceBase, TraceContextError,
-    TraceDispatchOwner, TraceLeakProvider, TraceOwner, TraceRef, TracingContext, trace_stage_value,
+    JaxprParams, Primitive, PrimitiveBindValueProvider, PrimitiveRef, SourceError,
+    SourceErrorClass, TraceBase, TraceContextError, TraceDispatchOwner, TraceLeakProvider,
+    TraceOwner, TraceRef, TracingContext, trace_stage_value,
 };
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
 
@@ -432,6 +433,18 @@ impl NativeConfigProvider for ContextProvider {
     }
 }
 
+impl PrimitiveBindValueProvider for ContextProvider {
+    fn canonicalize_value(&self, value: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+        self.event("canonicalize");
+        Ok(Arc::clone(value))
+    }
+
+    fn validate_canonical_value(&self, _value: &CoreIrValue) -> Result<(), SourceError> {
+        self.event("validate");
+        Ok(())
+    }
+}
+
 impl jax::_src::core::TraceStateProvider for ContextProvider {
     fn weak_ref(&self, value: &Self::Value) -> Result<Self::Value, Self::Error> {
         Ok(Arc::clone(value))
@@ -557,18 +570,30 @@ fn primitive_bind_discovers_and_canonicalizes_through_current_context() {
     let value: CoreIrValue = Arc::new(11_i64);
     let args = [Arc::clone(&value)];
     let direct = primitive
-        .bind::<ContextProvider, CoreDispatchOwner>(&context, &args, params())
+        .bind::<ContextProvider, CoreDispatchOwner, ContextProvider>(
+            &context,
+            provider.as_ref(),
+            &args,
+            params(),
+        )
         .unwrap();
     let through_ref = reference
-        .bind::<ContextProvider, CoreDispatchOwner>(&context, &args, params())
+        .bind::<ContextProvider, CoreDispatchOwner, ContextProvider>(
+            &context,
+            provider.as_ref(),
+            &args,
+            params(),
+        )
         .unwrap();
     let through_macro: Result<CoreIrValue, TraceContextError<ContextError>> = jax::macros::_src::core::primitive_bind!(
         &primitive,
         &context,
+        provider.as_ref(),
         &args,
         params();
         ContextProvider,
-        CoreDispatchOwner
+        CoreDispatchOwner,
+        ContextProvider
     );
 
     assert!(Arc::ptr_eq(&direct, &value));
@@ -582,14 +607,110 @@ fn primitive_bind_discovers_and_canonicalizes_through_current_context() {
         ["bind:1", "bind:1", "bind:1"]
     );
 
-    context.set_trace(None).unwrap();
+    context
+        .set_trace(Some(Arc::new(7_i64) as CoreIrValue))
+        .unwrap();
     let error = primitive
-        .bind::<ContextProvider, CoreDispatchOwner>(&context, &args, params())
+        .bind::<ContextProvider, CoreDispatchOwner, ContextProvider>(
+            &context,
+            provider.as_ref(),
+            &args,
+            params(),
+        )
         .unwrap_err();
     assert!(matches!(
         error,
         TraceContextError::Source(source) if source.class == SourceErrorClass::TypeError
     ));
+}
+
+#[test]
+fn primitive_bind_preserves_source_phase_order_and_restores_trace() {
+    let provider = Arc::new(ContextProvider::default());
+    let config = Config::new(Arc::clone(&provider));
+    let none: CoreIrValue = Arc::new(None::<()>);
+    let context = TracingContext::new(&config, Arc::clone(&none), Arc::clone(&none)).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let trace: TraceRef<CoreDispatchOwner> = TraceRef::new_cyclic(|weak| CoreDispatchOwner {
+        base: TraceBase::new(weak),
+        calls,
+    });
+    let trace_value: CoreIrValue = Arc::new(trace.clone());
+    context.set_trace(Some(Arc::clone(&trace_value))).unwrap();
+    provider
+        .events
+        .lock()
+        .expect("context events lock poisoned")
+        .clear();
+
+    let value: CoreIrValue = Arc::new(13_i64);
+    let primitive = Primitive::new("phase");
+    primitive
+        .bind::<ContextProvider, CoreDispatchOwner, ContextProvider>(
+            &context,
+            provider.as_ref(),
+            &[value],
+            params(),
+        )
+        .unwrap();
+    assert_eq!(
+        provider
+            .events
+            .lock()
+            .expect("context events lock poisoned")
+            .as_slice(),
+        [
+            "canonicalize",
+            "validate",
+            "set:1:none",
+            "set:0:none",
+            "set:1:value",
+            "set:0:value",
+        ]
+    );
+    let restored = context.trace().unwrap();
+    assert!(Arc::ptr_eq(&restored, &trace_value));
+}
+
+#[test]
+fn primitive_bind_restores_trace_when_lowering_fails() {
+    let provider = Arc::new(ContextProvider::default());
+    let config = Config::new(Arc::clone(&provider));
+    let none: CoreIrValue = Arc::new(None::<()>);
+    let context = TracingContext::new(&config, Arc::clone(&none), Arc::clone(&none)).unwrap();
+    let trace: TraceRef<CoreDispatchOwner> = TraceRef::new_cyclic(|weak| CoreDispatchOwner {
+        base: TraceBase::new(weak),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let trace_value: CoreIrValue = Arc::new(trace.clone());
+    context.set_trace(Some(Arc::clone(&trace_value))).unwrap();
+    let high = Jaxpr::new_normal(
+        &NoChecks,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Effects::new(),
+        Some(DebugInfo::new("test", "test", None, ResultPaths::Unknown)),
+        true,
+        None,
+    )
+    .unwrap();
+    let mut high_params = IndexMap::new();
+    high_params.insert("jaxpr".to_owned(), Arc::new(high) as CoreIrValue);
+    let high_params = Arc::new(RwLock::new(high_params));
+    let primitive = Primitive::new("high_bind");
+    let error = primitive
+        .bind::<ContextProvider, CoreDispatchOwner, ContextProvider>(
+            &context,
+            provider.as_ref(),
+            &[Arc::new(17_i64) as CoreIrValue],
+            high_params,
+        )
+        .unwrap_err();
+    assert!(matches!(error, TraceContextError::Core(_)));
+    let restored = context.trace().unwrap();
+    assert!(Arc::ptr_eq(&restored, &trace_value));
 }
 
 #[test]

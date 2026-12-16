@@ -71,12 +71,16 @@ macro_rules! primitive_get_bind_params {
 
 #[macro_export]
 macro_rules! primitive_bind {
-    ($primitive:expr, $context:expr, $args:expr, $params:expr; $provider:ty, $owner:ty $(,)?) => {{
-        $crate::_src::core::primitive_bind::<$provider, $owner>(
-            $primitive, $context, $args, $params,
+    ($primitive:expr, $context:expr, $value_provider:expr, $args:expr, $params:expr; $provider:ty, $owner:ty, $value_type:ty $(,)?) => {{
+        $crate::_src::core::primitive_bind::<$provider, $owner, $value_type>(
+            $primitive,
+            $context,
+            $value_provider,
+            $args,
+            $params,
         )
     }};
-    ($primitive:expr, $context:expr, $args:expr, $params:expr $(,)?) => {{ $crate::_src::core::primitive_bind($primitive, $context, $args, $params) }};
+    ($primitive:expr, $context:expr, $value_provider:expr, $args:expr, $params:expr $(,)?) => {{ $crate::_src::core::primitive_bind($primitive, $context, $value_provider, $args, $params) }};
 }
 
 #[macro_export]
