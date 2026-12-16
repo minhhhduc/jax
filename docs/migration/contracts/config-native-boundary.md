@@ -376,7 +376,8 @@ Verification scope and limits:
   rather than calling it. `jax/jaxlib/config_test.py` remains the upstream
   behavioral reference for the algorithm;
 * `src/_src/config/native.rs` connects `NativeConfigProvider` to this ABI for
-  None, booleans, strings and the initial dtype-policy enums. Other value
+  None, booleans, arbitrary-precision integers, binary64 floats, strings and
+  the initial dtype-policy enums. Other value
   codecs and option registrations remain unfinished;
 * the config module stays loaded for the process lifetime because native
   global state and TLS have no shutdown protocol. There is no safe unload API.

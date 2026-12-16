@@ -56,7 +56,8 @@ upstream reference.
 
 `jax::_src::config::native::ConfigNativeProvider::open(path)` connects the
 existing Rust option registry to this ABI. Its value codec currently supports
-None, booleans, strings and the two initial dtype-policy enums; remaining
+None, booleans, arbitrary-precision integers, binary64 floats, strings and the
+two initial dtype-policy enums; remaining
 option types and registrations stay in scope. Unset remains distinct from None.
 The loaded config module is pinned for the process lifetime: native global
 state and TLS have no shutdown protocol, so the Rust API offers no unload
