@@ -345,6 +345,17 @@ impl TryFrom<NativeConfigValue> for f64 {
     }
 }
 
+impl TryFrom<NativeConfigValue> for String {
+    type Error = NativeValueCodecError;
+
+    fn try_from(value: NativeConfigValue) -> Result<Self, NativeValueCodecError> {
+        match value.kind {
+            ValueKind::String(value) => Ok(value),
+            _ => Err(NativeValueCodecError("native config value is not string")),
+        }
+    }
+}
+
 impl TryFrom<NativeConfigValue> for PyTreeTuple {
     type Error = NativeValueCodecError;
 

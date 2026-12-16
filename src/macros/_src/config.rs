@@ -172,52 +172,52 @@ macro_rules! flag_with_hook {
 
 #[macro_export]
 macro_rules! bool_flag {
-    ($name:expr, $default:expr $(,)?) => {{ $crate::_src::config::bool_flag($name, $default) }};
+    ($config:expr, $name:expr, $default:expr, $args:expr, $kwargs:expr $(,)?) => {{ $crate::_src::config::bool_flag($config, $name, $default, $args, $kwargs) }};
 }
 
 #[macro_export]
 macro_rules! int_flag {
-    ($name:expr, $default:expr $(,)?) => {{ $crate::_src::config::int_flag($name, $default) }};
+    ($config:expr, $name:expr, $default:expr, $args:expr, $kwargs:expr $(,)?) => {{ $crate::_src::config::int_flag($config, $name, $default, $args, $kwargs) }};
 }
 
 #[macro_export]
 macro_rules! float_flag {
-    ($name:expr, $default:expr $(,)?) => {{ $crate::_src::config::float_flag($name, $default) }};
+    ($config:expr, $name:expr, $default:expr, $args:expr, $kwargs:expr $(,)?) => {{ $crate::_src::config::float_flag($config, $name, $default, $args, $kwargs) }};
 }
 
 #[macro_export]
 macro_rules! string_flag {
-    ($name:expr, $default:expr $(,)?) => {{ $crate::_src::config::string_flag($name, $default) }};
+    ($config:expr, $name:expr, $default:expr, $args:expr, $kwargs:expr $(,)?) => {{ $crate::_src::config::string_flag($config, $name, $default, $args, $kwargs) }};
 }
 
 #[macro_export]
 macro_rules! enum_flag {
-    ($name:expr, $default:expr $(,)?) => {{ $crate::_src::config::enum_flag($name, $default) }};
+    ($config:expr, $name:expr, $default:expr, $args:expr, $kwargs:expr $(,)?) => {{ $crate::_src::config::enum_flag($config, $name, $default, $args, $kwargs) }};
 }
 
 #[macro_export]
 macro_rules! bool_flag_with_hook {
-    ($name:expr, $default:expr, $hook:expr $(,)?) => {{ $crate::_src::config::bool_flag_with_hook($name, $default, $hook) }};
+    ($config:expr, $name:expr, $default:expr, $hook:expr, $args:expr, $kwargs:expr $(,)?) => {{ $crate::_src::config::bool_flag_with_hook($config, $name, $default, $hook, $args, $kwargs) }};
 }
 
 #[macro_export]
 macro_rules! int_flag_with_hook {
-    ($name:expr, $default:expr, $hook:expr $(,)?) => {{ $crate::_src::config::int_flag_with_hook($name, $default, $hook) }};
+    ($config:expr, $name:expr, $default:expr, $hook:expr, $args:expr, $kwargs:expr $(,)?) => {{ $crate::_src::config::int_flag_with_hook($config, $name, $default, $hook, $args, $kwargs) }};
 }
 
 #[macro_export]
 macro_rules! float_flag_with_hook {
-    ($name:expr, $default:expr, $hook:expr $(,)?) => {{ $crate::_src::config::float_flag_with_hook($name, $default, $hook) }};
+    ($config:expr, $name:expr, $default:expr, $hook:expr, $args:expr, $kwargs:expr $(,)?) => {{ $crate::_src::config::float_flag_with_hook($config, $name, $default, $hook, $args, $kwargs) }};
 }
 
 #[macro_export]
 macro_rules! string_flag_with_hook {
-    ($name:expr, $default:expr, $hook:expr $(,)?) => {{ $crate::_src::config::string_flag_with_hook($name, $default, $hook) }};
+    ($config:expr, $name:expr, $default:expr, $hook:expr, $args:expr, $kwargs:expr $(,)?) => {{ $crate::_src::config::string_flag_with_hook($config, $name, $default, $hook, $args, $kwargs) }};
 }
 
 #[macro_export]
 macro_rules! enum_flag_with_hook {
-    ($name:expr, $default:expr, $hook:expr $(,)?) => {{ $crate::_src::config::enum_flag_with_hook($name, $default, $hook) }};
+    ($config:expr, $name:expr, $default:expr, $hook:expr, $args:expr, $kwargs:expr $(,)?) => {{ $crate::_src::config::enum_flag_with_hook($config, $name, $default, $hook, $args, $kwargs) }};
 }
 
 #[macro_export]

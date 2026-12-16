@@ -4,6 +4,7 @@
 //! option registry, source parsers, hooks, and scoped guards; it does not
 //! implement a second process-global store or a second TLS layer.
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
@@ -423,83 +424,211 @@ where
     Flag::with_hook(name, default, hook)
 }
 
-/// Typed source flag factories. These preserve the raw `Flag` holder and do
-/// not register a second configuration store; callers that own a `Config`
-/// can attach source metadata with [`Config::add_option`].
-pub fn bool_flag(name: impl Into<String>, default: bool) -> Flag<bool> {
-    flag(name, Arc::new(default))
+struct FlagEntry<P: NativeConfigProvider, T, H> {
+    flag: Flag<T, H>,
+    _provider: PhantomData<fn() -> P>,
 }
 
-pub fn int_flag(name: impl Into<String>, default: BigInt) -> Flag<BigInt> {
-    flag(name, Arc::new(default))
-}
-
-pub fn float_flag(name: impl Into<String>, default: f64) -> Flag<f64> {
-    flag(name, Arc::new(default))
-}
-
-pub fn string_flag(name: impl Into<String>, default: String) -> Flag<String> {
-    flag(name, Arc::new(default))
-}
-
-pub fn enum_flag(name: impl Into<String>, default: String) -> Flag<String> {
-    flag(name, Arc::new(default))
-}
-
-pub fn bool_flag_with_hook<H>(
-    name: impl Into<String>,
-    default: bool,
-    hook: H,
-) -> Result<Flag<bool, H>, ConfigHookError>
+impl<P, T, H> EntryOps<P> for FlagEntry<P, T, H>
 where
-    H: FlagHook<bool>,
+    P: NativeConfigProvider,
+    T: Clone + Send + Sync + 'static,
+    H: FlagHook<T> + Send + Sync + 'static,
+    P::Value: From<T> + TryInto<T>,
+    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
 {
-    flag_with_hook(name, Arc::new(default), hook)
+    fn update_native(&self, value: P::Value) -> Result<(), ConfigError<P::Error>> {
+        let value = value.try_into().map_err(|error| {
+            ConfigError::Parse(ConfigParseError::with_class(
+                SourceErrorClass::TypeError,
+                error.to_string(),
+            ))
+        })?;
+        self.flag._set(Arc::new(value)).map_err(ConfigError::Hook)
+    }
+
+    fn read_native(&self) -> Result<P::Value, ConfigError<P::Error>> {
+        Ok(P::Value::from((*self.flag.value()).clone()))
+    }
 }
 
-pub fn int_flag_with_hook<H>(
+fn register_flag<P, T, A, K>(
+    config: &Config<P>,
     name: impl Into<String>,
-    default: BigInt,
-    hook: H,
-) -> Result<Flag<BigInt, H>, ConfigHookError>
+    default: T,
+    option_type: &'static str,
+    meta_args: A,
+    meta_kwargs: K,
+) -> Result<Flag<T>, ConfigError<P::Error>>
 where
-    H: FlagHook<BigInt>,
+    P: NativeConfigProvider,
+    T: Clone + Send + Sync + 'static,
+    P::Value: From<T> + TryInto<T>,
+    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    A: Any + Send + Sync + 'static,
+    K: Any + Send + Sync + 'static,
 {
-    flag_with_hook(name, Arc::new(default), hook)
+    let name = name.into();
+    config.add_option(
+        name.clone(),
+        flag(name, Arc::new(default)),
+        option_type,
+        meta_args,
+        meta_kwargs,
+    )
 }
 
-pub fn float_flag_with_hook<H>(
+fn register_flag_with_hook<P, T, H, A, K>(
+    config: &Config<P>,
     name: impl Into<String>,
-    default: f64,
+    default: T,
     hook: H,
-) -> Result<Flag<f64, H>, ConfigHookError>
+    option_type: &'static str,
+    meta_args: A,
+    meta_kwargs: K,
+) -> Result<Flag<T, H>, ConfigError<P::Error>>
 where
-    H: FlagHook<f64>,
+    P: NativeConfigProvider,
+    T: Clone + Send + Sync + 'static,
+    H: FlagHook<T> + Send + Sync + 'static,
+    P::Value: From<T> + TryInto<T>,
+    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    A: Any + Send + Sync + 'static,
+    K: Any + Send + Sync + 'static,
 {
-    flag_with_hook(name, Arc::new(default), hook)
+    let name = name.into();
+    let holder =
+        flag_with_hook(name.clone(), Arc::new(default), hook).map_err(ConfigError::Hook)?;
+    config.add_option(name, holder, option_type, meta_args, meta_kwargs)
 }
 
-pub fn string_flag_with_hook<H>(
+pub fn bool_flag<P, T, A, K>(
+    config: &Config<P>,
     name: impl Into<String>,
-    default: String,
-    hook: H,
-) -> Result<Flag<String, H>, ConfigHookError>
+    default: T,
+    meta_args: A,
+    meta_kwargs: K,
+) -> Result<Flag<T>, ConfigError<P::Error>>
 where
-    H: FlagHook<String>,
+    P: NativeConfigProvider,
+    T: Clone + Send + Sync + 'static,
+    P::Value: From<T> + TryInto<T>,
+    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    A: Any + Send + Sync + 'static,
+    K: Any + Send + Sync + 'static,
 {
-    flag_with_hook(name, Arc::new(default), hook)
+    register_flag(config, name, default, "bool", meta_args, meta_kwargs)
 }
 
-pub fn enum_flag_with_hook<H>(
+pub fn int_flag<P, T, A, K>(
+    config: &Config<P>,
     name: impl Into<String>,
-    default: String,
-    hook: H,
-) -> Result<Flag<String, H>, ConfigHookError>
+    default: T,
+    meta_args: A,
+    meta_kwargs: K,
+) -> Result<Flag<T>, ConfigError<P::Error>>
 where
-    H: FlagHook<String>,
+    P: NativeConfigProvider,
+    T: Clone + Send + Sync + 'static,
+    P::Value: From<T> + TryInto<T>,
+    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    A: Any + Send + Sync + 'static,
+    K: Any + Send + Sync + 'static,
 {
-    flag_with_hook(name, Arc::new(default), hook)
+    register_flag(config, name, default, "int", meta_args, meta_kwargs)
 }
+
+pub fn float_flag<P, T, A, K>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: T,
+    meta_args: A,
+    meta_kwargs: K,
+) -> Result<Flag<T>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    T: Clone + Send + Sync + 'static,
+    P::Value: From<T> + TryInto<T>,
+    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    A: Any + Send + Sync + 'static,
+    K: Any + Send + Sync + 'static,
+{
+    register_flag(config, name, default, "float", meta_args, meta_kwargs)
+}
+
+pub fn string_flag<P, T, A, K>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: T,
+    meta_args: A,
+    meta_kwargs: K,
+) -> Result<Flag<T>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    T: Clone + Send + Sync + 'static,
+    P::Value: From<T> + TryInto<T>,
+    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    A: Any + Send + Sync + 'static,
+    K: Any + Send + Sync + 'static,
+{
+    register_flag(config, name, default, "str", meta_args, meta_kwargs)
+}
+
+pub fn enum_flag<P, T, A, K>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: T,
+    meta_args: A,
+    meta_kwargs: K,
+) -> Result<Flag<T>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    T: Clone + Send + Sync + 'static,
+    P::Value: From<T> + TryInto<T>,
+    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    A: Any + Send + Sync + 'static,
+    K: Any + Send + Sync + 'static,
+{
+    register_flag(config, name, default, "enum", meta_args, meta_kwargs)
+}
+
+macro_rules! define_flag_with_hook {
+    ($name:ident, $type_name:literal) => {
+        pub fn $name<P, T, H, A, K>(
+            config: &Config<P>,
+            name: impl Into<String>,
+            default: T,
+            hook: H,
+            meta_args: A,
+            meta_kwargs: K,
+        ) -> Result<Flag<T, H>, ConfigError<P::Error>>
+        where
+            P: NativeConfigProvider,
+            T: Clone + Send + Sync + 'static,
+            H: FlagHook<T> + Send + Sync + 'static,
+            P::Value: From<T> + TryInto<T>,
+            <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+            A: Any + Send + Sync + 'static,
+            K: Any + Send + Sync + 'static,
+        {
+            register_flag_with_hook(
+                config,
+                name,
+                default,
+                hook,
+                $type_name,
+                meta_args,
+                meta_kwargs,
+            )
+        }
+    };
+}
+
+define_flag_with_hook!(bool_flag_with_hook, "bool");
+define_flag_with_hook!(int_flag_with_hook, "int");
+define_flag_with_hook!(float_flag_with_hook, "float");
+define_flag_with_hook!(string_flag_with_hook, "str");
+define_flag_with_hook!(enum_flag_with_hook, "enum");
 
 pub struct Config<P: NativeConfigProvider> {
     provider: Arc<P>,
@@ -513,6 +642,8 @@ struct Registry<P: NativeConfigProvider> {
     option_type: HashMap<String, String>,
     option_help: HashMap<String, String>,
     option_extra_description: HashMap<String, String>,
+    option_meta_args: HashMap<String, Arc<dyn Any + Send + Sync>>,
+    option_meta_kwargs: HashMap<String, Arc<dyn Any + Send + Sync>>,
     contextmanager_flags: HashSet<String>,
 }
 
@@ -525,6 +656,8 @@ impl<P: NativeConfigProvider> Registry<P> {
             option_type: HashMap::new(),
             option_help: HashMap::new(),
             option_extra_description: HashMap::new(),
+            option_meta_args: HashMap::new(),
+            option_meta_kwargs: HashMap::new(),
             contextmanager_flags: HashSet::new(),
         }
     }
@@ -718,33 +851,88 @@ impl<P: NativeConfigProvider> Config<P> {
         registry
             .option_extra_description
             .insert(name.to_owned(), extra_description);
+        registry.option_meta_args.insert(
+            name.to_owned(),
+            Arc::new(Vec::<String>::new()) as Arc<dyn Any + Send + Sync>,
+        );
+        registry.option_meta_kwargs.insert(
+            name.to_owned(),
+            Arc::new(HashMap::<String, String>::new()) as Arc<dyn Any + Send + Sync>,
+        );
     }
 
-    /// Record source `Config.add_option` metadata for a standalone `Flag`.
-    ///
-    /// Flags intentionally remain independent holders in this Rust port; this
-    /// method integrates their type/help metadata without inventing a second
-    /// provider-backed value store.
-    pub fn add_option(
+    /// Source `Config.add_option`: register an aliasable flag holder and keep
+    /// its complete metadata. Conversion to the provider value is explicit in
+    /// the bounds, so arbitrary source values cannot be silently coerced.
+    pub fn add_option<T, H, A, K>(
         &self,
         name: impl Into<String>,
+        holder: Flag<T, H>,
         option_type: impl Into<String>,
-        help: impl Into<String>,
-        extra_description: impl Into<String>,
-    ) -> Result<(), ConfigError<P::Error>> {
+        meta_args: A,
+        meta_kwargs: K,
+    ) -> Result<Flag<T, H>, ConfigError<P::Error>>
+    where
+        T: Clone + Send + Sync + 'static,
+        H: FlagHook<T> + Send + Sync + 'static,
+        P::Value: From<T> + TryInto<T>,
+        <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+        A: Any + Send + Sync + 'static,
+        K: Any + Send + Sync + 'static,
+    {
         let name = name.into();
+        let option_type = option_type.into();
+        let meta_args: Arc<dyn Any + Send + Sync> = Arc::new(meta_args);
+        let meta_kwargs: Arc<dyn Any + Send + Sync> = Arc::new(meta_kwargs);
+        let entry: Arc<dyn EntryOps<P>> = Arc::new(FlagEntry {
+            flag: holder.clone(),
+            _provider: PhantomData,
+        });
         let mut registry = self.registry.lock().expect("config registry poisoned");
         if registry.entries.contains_key(&name) || registry.option_type.contains_key(&name) {
             return Err(ConfigError::DuplicateOption(name));
         }
-        registry
-            .option_type
-            .insert(name.clone(), option_type.into());
-        registry.option_help.insert(name.clone(), help.into());
+        registry.option_type.insert(name.clone(), option_type);
+        registry.option_help.insert(name.clone(), String::new());
         registry
             .option_extra_description
-            .insert(name, extra_description.into());
-        Ok(())
+            .insert(name.clone(), String::new());
+        registry.option_meta_args.insert(name.clone(), meta_args);
+        registry
+            .option_meta_kwargs
+            .insert(name.clone(), meta_kwargs);
+        registry
+            .metadata
+            .insert(name.clone(), ConfigMetadata::default());
+        registry.order.push(name.clone());
+        registry.entries.insert(name, entry);
+        Ok(holder)
+    }
+
+    pub fn option_meta_args(
+        &self,
+        name: &str,
+    ) -> Result<Arc<dyn Any + Send + Sync>, ConfigError<P::Error>> {
+        self.registry
+            .lock()
+            .expect("config registry poisoned")
+            .option_meta_args
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ConfigError::UnknownOption(name.to_owned()))
+    }
+
+    pub fn option_meta_kwargs(
+        &self,
+        name: &str,
+    ) -> Result<Arc<dyn Any + Send + Sync>, ConfigError<P::Error>> {
+        self.registry
+            .lock()
+            .expect("config registry poisoned")
+            .option_meta_kwargs
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ConfigError::UnknownOption(name.to_owned()))
     }
 
     pub fn jit_configs(&self) -> Result<Vec<P::Value>, ConfigError<P::Error>> {

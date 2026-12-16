@@ -2,10 +2,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jax::_src::config::{
-    ConfigHookError, Flag, FlagHook, SourceErrorClass, bool_flag, enum_flag, flag, float_flag,
-    int_flag, parse_bool_value, string_flag,
+    ConfigHookError, Flag, FlagHook, SourceErrorClass, flag, parse_bool_value,
 };
-use num_bigint::BigInt;
 
 type ReentryCallback = Box<dyn Fn(Arc<String>) -> Result<(), ConfigHookError> + Send + Sync>;
 type ReentryCallbackSlot = Arc<Mutex<Option<ReentryCallback>>>;
@@ -186,16 +184,4 @@ fn flag_hook_function_and_macro_call_initial_hook() {
     assert_eq!(direct_calls.load(Ordering::SeqCst), 1);
     assert_eq!(macro_calls.load(Ordering::SeqCst), 1);
     assert_eq!(&*direct.value(), &*macro_flag.value());
-}
-
-#[test]
-fn typed_flag_factories_preserve_source_values() {
-    assert!(bool_flag("bool", true).value().as_ref());
-    assert_eq!(
-        int_flag("int", BigInt::from(17_u8)).value().as_ref(),
-        &BigInt::from(17_u8)
-    );
-    assert_eq!(*float_flag("float", 1.25).value(), 1.25);
-    assert_eq!(&*string_flag("string", "value".to_owned()).value(), "value");
-    assert_eq!(&*enum_flag("enum", "strict".to_owned()).value(), "strict");
 }

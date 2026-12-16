@@ -1,9 +1,11 @@
 //! Python-free end-to-end coverage for the Rust configuration provider.
 
+use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use num_bigint::BigInt;
@@ -14,13 +16,14 @@ use jax::_src::config::{
     EnumStateOptions, ExplicitX64Mode, FloatStateOptions, IntStateOptions, NativeConfigProvider,
     NativeSlot, NumpyDtypePromotion, OptionalEnumStateOptions, SourceEnumOptions, SourceErrorClass,
     SourceNumericInput, SourceNumericValue, SourceStringInput, SourceStringValue, StateOptions,
-    StringStateOptions, bool_state, enum_class_state, enum_state, enum_state_parser,
-    enum_state_parser_with_validator, enum_state_values, enum_string_state_parser,
-    enum_string_state_parser_with_validator, float_state, float_state_parser, int_state,
-    int_state_parser, int_state_parser_with_validator, make_user_context, optional_bool_state,
-    optional_enum_state_value, optional_enum_state_values, optional_enum_string_state_parser,
-    optional_string_state, optional_string_state_parser, optional_string_state_value,
-    parse_bool_value, register_initial_states_from, string_state, string_state_parser,
+    StringStateOptions, bool_flag, bool_flag_with_hook, bool_state, enum_class_state, enum_flag,
+    enum_state, enum_state_parser, enum_state_parser_with_validator, enum_state_values,
+    enum_string_state_parser, enum_string_state_parser_with_validator, float_flag, float_state,
+    float_state_parser, int_flag, int_state, int_state_parser, int_state_parser_with_validator,
+    make_user_context, optional_bool_state, optional_enum_state_value, optional_enum_state_values,
+    optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
+    optional_string_state_value, parse_bool_value, register_initial_states_from, string_flag,
+    string_state, string_state_parser,
 };
 use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
@@ -158,14 +161,61 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         bundled_value.identity()
     );
     let bundled_config = Config::new(Arc::clone(&bundled_provider));
+    let bundled_legacy_flag = bool_flag(
+        &bundled_config,
+        "bundled_legacy_flag_metadata",
+        true,
+        vec!["legacy flag help".to_owned()],
+        HashMap::from([(String::from("extra"), String::from("legacy extra"))]),
+    )
+    .expect("legacy flag should register");
+    assert!(*bundled_legacy_flag.value());
     bundled_config
-        .add_option(
+        .update(
             "bundled_legacy_flag_metadata",
-            "bool",
-            "legacy flag help",
-            "legacy extra",
+            NativeConfigValue::from(false),
         )
-        .expect("standalone flag metadata should register");
+        .expect("flag update should alias the holder");
+    assert!(!*bundled_legacy_flag.value());
+    assert!(!bool::try_from(bundled_config.read("bundled_legacy_flag_metadata").unwrap()).unwrap());
+    assert!(
+        bundled_config
+            .values()
+            .unwrap()
+            .iter()
+            .any(|(name, value)| name == "bundled_legacy_flag_metadata"
+                && !bool::try_from(value.clone()).unwrap())
+    );
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls_in_hook = Arc::clone(&hook_calls);
+    bool_flag_with_hook(
+        &bundled_config,
+        "bundled_duplicate_flag",
+        true,
+        move |_value: Arc<bool>| {
+            hook_calls_in_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+        Vec::<String>::new(),
+        HashMap::<String, String>::new(),
+    )
+    .unwrap();
+    let hook_calls_in_second = Arc::clone(&hook_calls);
+    let duplicate = bool_flag_with_hook(
+        &bundled_config,
+        "bundled_duplicate_flag",
+        false,
+        move |_value: Arc<bool>| {
+            hook_calls_in_second.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+        Vec::<String>::new(),
+        HashMap::<String, String>::new(),
+    )
+    .err()
+    .expect("duplicate flag should fail after its initial hook");
+    assert!(matches!(duplicate, ConfigError::DuplicateOption(_)));
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
     assert_eq!(
         bundled_config
             .option_type("bundled_legacy_flag_metadata")
@@ -176,14 +226,68 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         bundled_config
             .option_help("bundled_legacy_flag_metadata")
             .unwrap(),
-        "legacy flag help"
+        ""
     );
     assert_eq!(
         bundled_config
             .option_extra_description("bundled_legacy_flag_metadata")
             .unwrap(),
+        ""
+    );
+    let meta_args = bundled_config
+        .option_meta_args("bundled_legacy_flag_metadata")
+        .unwrap();
+    assert_eq!(
+        meta_args.downcast_ref::<Vec<String>>().unwrap(),
+        &["legacy flag help".to_owned()]
+    );
+    let meta_kwargs = bundled_config
+        .option_meta_kwargs("bundled_legacy_flag_metadata")
+        .unwrap();
+    assert_eq!(
+        meta_kwargs
+            .downcast_ref::<HashMap<String, String>>()
+            .unwrap()
+            .get("extra")
+            .unwrap(),
         "legacy extra"
     );
+    let legacy_int = int_flag(
+        &bundled_config,
+        "bundled_legacy_int_flag",
+        BigInt::from(17_u8),
+        Vec::<String>::new(),
+        HashMap::<String, String>::new(),
+    )
+    .unwrap();
+    let legacy_float = float_flag(
+        &bundled_config,
+        "bundled_legacy_float_flag",
+        1.25_f64,
+        Vec::<String>::new(),
+        HashMap::<String, String>::new(),
+    )
+    .unwrap();
+    let legacy_string = string_flag(
+        &bundled_config,
+        "bundled_legacy_string_flag",
+        String::from("stable"),
+        Vec::<String>::new(),
+        HashMap::<String, String>::new(),
+    )
+    .unwrap();
+    let legacy_enum = enum_flag(
+        &bundled_config,
+        "bundled_legacy_enum_flag",
+        String::from("strict"),
+        Vec::<String>::new(),
+        HashMap::<String, String>::new(),
+    )
+    .unwrap();
+    assert_eq!(legacy_int.value().as_ref(), &BigInt::from(17_u8));
+    assert_eq!(*legacy_float.value(), 1.25);
+    assert_eq!(legacy_string.value().as_ref(), "stable");
+    assert_eq!(legacy_enum.value().as_ref(), "strict");
     let bundled_string = string_state(
         &bundled_config,
         "Bundled_String_Factory",
