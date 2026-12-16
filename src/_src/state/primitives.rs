@@ -352,3 +352,130 @@ pub fn ensure_ref_aval(ref_aval: &AbstractValueRef) -> Result<(), SourceError> {
 
 #[allow(dead_code)]
 fn unused_shaped_marker(_value: &ShapedArray, _raw: CoreIrValue) {}
+
+// ---------------------------------------------------------------------------
+// Jaxpr pretty printing for ref equations
+// ---------------------------------------------------------------------------
+
+/// Source `pp_ref_var`: the green ref color.
+pub fn pp_ref_var(doc: super::super::pretty_printer::Doc) -> super::super::pretty_printer::Doc {
+    use super::super::pretty_printer as pp;
+    pp::color(
+        doc,
+        Some(pp::Color::Green),
+        None,
+        Some(pp::Intensity::Normal),
+    )
+}
+
+/// Source `_pp_transforms`.
+pub fn pp_transforms(
+    context: &super::super::core::JaxprPpContext,
+    transforms: &[Arc<dyn Transform>],
+) -> super::super::pretty_printer::Doc {
+    use super::super::pretty_printer as pp;
+    if transforms.is_empty() {
+        return pp::text("[...]", None, None, None);
+    }
+    pp::concat(
+        transforms
+            .iter()
+            .map(|transform| transform.pretty_print(context))
+            .collect(),
+    )
+}
+
+/// Source `pp_ref_transforms` for a single ref variable.
+pub fn pp_ref_transforms(
+    context: &super::super::core::JaxprPpContext,
+    ref_doc: super::super::pretty_printer::Doc,
+    transforms: &[Arc<dyn Transform>],
+) -> super::super::pretty_printer::Doc {
+    use super::super::pretty_printer as pp;
+    pp_ref_var(pp::concat(vec![
+        ref_doc,
+        pp_transforms(context, transforms),
+    ]))
+}
+
+/// Source `_get_pp_rule` (`a = get x i` prints as `x[i] <- a`).
+pub fn pp_get_eqn(
+    context: &super::super::core::JaxprPpContext,
+    out: &super::super::core::Atom,
+    reference: &super::super::core::Atom,
+    transforms: &[Arc<dyn Transform>],
+    print_shapes: bool,
+    annotation: Option<String>,
+) -> Result<super::super::pretty_printer::Doc, SourceError> {
+    use super::super::pretty_printer as pp;
+    let lhs =
+        super::super::core::pp_vars(std::slice::from_ref(out), context, "", print_shapes, false)?;
+    let ref_doc = super::super::core::pp_var(reference, context, false, false)?;
+    Ok(pp::concat(vec![
+        lhs,
+        pp::text(" <- ", annotation, None, None),
+        pp_ref_transforms(context, ref_doc, transforms),
+    ]))
+}
+
+/// Display options shared by the ref equation rules.
+#[derive(Clone, Debug, Default)]
+pub struct PpEqnStyle {
+    pub print_shapes: bool,
+    pub annotation: Option<String>,
+    pub out_is_ignored: bool,
+}
+
+/// Source `_swap_pp_rule`.
+pub fn pp_swap_eqn(
+    context: &super::super::core::JaxprPpContext,
+    out: &super::super::core::Atom,
+    reference: &super::super::core::Atom,
+    value: &super::super::core::Atom,
+    transforms: &[Arc<dyn Transform>],
+    style: &PpEqnStyle,
+) -> Result<super::super::pretty_printer::Doc, SourceError> {
+    use super::super::pretty_printer as pp;
+    let annotation = style.annotation.clone();
+    let print_shapes = style.print_shapes;
+    let ref_doc = super::super::core::pp_var(reference, context, false, false)?;
+    if style.out_is_ignored {
+        let value_doc = super::super::core::pp_var(value, context, false, false)?;
+        return Ok(pp::concat(vec![
+            pp_ref_transforms(context, ref_doc, transforms),
+            pp::text(" <- ", annotation, None, None),
+            value_doc,
+        ]));
+    }
+    let ref_with_transforms = pp_ref_transforms(context, ref_doc, transforms);
+    let lhs =
+        super::super::core::pp_vars(std::slice::from_ref(out), context, "", print_shapes, false)?;
+    let value_doc = super::super::core::pp_var(value, context, false, false)?;
+    Ok(pp::concat(vec![
+        lhs,
+        pp::text(", ", None, None, None),
+        ref_with_transforms.clone(),
+        pp::text(" <- ", annotation, None, None),
+        ref_with_transforms,
+        pp::text(", ", None, None, None),
+        value_doc,
+    ]))
+}
+
+/// Source `_addupdate_pp_rule` (`x[i] += v`).
+pub fn pp_addupdate_eqn(
+    context: &super::super::core::JaxprPpContext,
+    reference: &super::super::core::Atom,
+    value: &super::super::core::Atom,
+    transforms: &[Arc<dyn Transform>],
+    annotation: Option<String>,
+) -> Result<super::super::pretty_printer::Doc, SourceError> {
+    use super::super::pretty_printer as pp;
+    let ref_doc = super::super::core::pp_var(reference, context, false, false)?;
+    let value_doc = super::super::core::pp_var(value, context, false, false)?;
+    Ok(pp::concat(vec![
+        pp_ref_transforms(context, ref_doc, transforms),
+        pp::text(" += ", annotation, None, None),
+        value_doc,
+    ]))
+}
