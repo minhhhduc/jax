@@ -236,6 +236,16 @@ pub struct PJRT_Buffer_CopyToDevice_Args {
 
 #[repr(C)]
 #[derive(Debug)]
+pub struct PJRT_Buffer_CopyToMemory_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub buffer: *mut PJRT_Buffer,
+    pub dst_memory: *mut PJRT_Memory,
+    pub dst_buffer: *mut PJRT_Buffer,
+}
+
+#[repr(C)]
+#[derive(Debug)]
 pub struct PJRT_Client_BufferFromHostBuffer_Args {
     pub struct_size: usize,
     pub extension_start: *mut PJRT_Extension_Base,
@@ -289,6 +299,9 @@ type PJRT_Buffer_ToHostBuffer =
 type PJRT_Buffer_CopyToDevice =
     unsafe extern "C" fn(*mut PJRT_Buffer_CopyToDevice_Args) -> *mut crate::pjrt_error::PJRT_Error;
 #[allow(non_camel_case_types)]
+type PJRT_Buffer_CopyToMemory =
+    unsafe extern "C" fn(*mut PJRT_Buffer_CopyToMemory_Args) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
 type PJRT_Client_BufferFromHostBuffer = unsafe extern "C" fn(
     *mut PJRT_Client_BufferFromHostBuffer_Args,
 ) -> *mut crate::pjrt_error::PJRT_Error;
@@ -317,6 +330,8 @@ pub const PJRT_BUFFER_TO_HOST_BUFFER_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_ToHostBuffer_Args, event) + size_of::<*mut PJRT_Event>();
 pub const PJRT_BUFFER_COPY_TO_DEVICE_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_CopyToDevice_Args, dst_buffer) + size_of::<*mut PJRT_Buffer>();
+pub const PJRT_BUFFER_COPY_TO_MEMORY_ARGS_SIZE: usize =
+    offset_of!(PJRT_Buffer_CopyToMemory_Args, dst_buffer) + size_of::<*mut PJRT_Buffer>();
 pub const PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_ARGS_SIZE: usize =
     offset_of!(PJRT_Client_BufferFromHostBuffer_Args, buffer) + size_of::<*mut PJRT_Buffer>();
 
@@ -341,6 +356,8 @@ pub const PJRT_BUFFER_DEVICE_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 7 * size_of::<usize>();
 pub const PJRT_BUFFER_COPY_TO_DEVICE_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 11 * size_of::<usize>();
+pub const PJRT_BUFFER_COPY_TO_MEMORY_SLOT_OFFSET: usize =
+    crate::pjrt_c_api::PJRT_API_PREFIX_SIZE + 92 * size_of::<usize>();
 pub const PJRT_BUFFER_TO_HOST_BUFFER_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 12 * size_of::<usize>();
 /// This slot is newer than the client constructor prefix and is validated on
@@ -360,6 +377,7 @@ pub enum PjrtBufferSlot {
     IsOnCpu,
     Device,
     CopyToDevice,
+    CopyToMemory,
     ToHostBuffer,
 }
 
@@ -376,6 +394,7 @@ impl fmt::Display for PjrtBufferSlot {
             Self::IsOnCpu => "PJRT_Buffer_IsOnCpu",
             Self::Device => "PJRT_Buffer_Device",
             Self::CopyToDevice => "PJRT_Buffer_CopyToDevice",
+            Self::CopyToMemory => "PJRT_Buffer_CopyToMemory",
             Self::ToHostBuffer => "PJRT_Buffer_ToHostBuffer",
         })
     }
@@ -499,6 +518,7 @@ pub(crate) struct PjrtBufferOperations {
     is_on_cpu: Result<Option<PJRT_Buffer_IsOnCpu>, PjrtBufferApiError>,
     device: Result<Option<PJRT_Buffer_Device>, PjrtBufferApiError>,
     copy_to_device: Result<Option<PJRT_Buffer_CopyToDevice>, PjrtBufferApiError>,
+    copy_to_memory: Result<Option<PJRT_Buffer_CopyToMemory>, PjrtBufferApiError>,
     to_host_buffer: Result<Option<PJRT_Buffer_ToHostBuffer>, PjrtBufferApiError>,
 }
 
@@ -586,6 +606,12 @@ fn bind_buffer_operations(api: &PjrtApi<'static>) -> Result<PjrtBufferOperations
         PJRT_BUFFER_COPY_TO_DEVICE_SLOT_OFFSET,
         PjrtBufferSlot::CopyToDevice,
     );
+    let copy_to_memory = read_optional_slot(
+        pointer,
+        reported,
+        PJRT_BUFFER_COPY_TO_MEMORY_SLOT_OFFSET,
+        PjrtBufferSlot::CopyToMemory,
+    );
     let to_host_buffer = read_optional_slot(
         pointer,
         reported,
@@ -627,6 +653,7 @@ fn bind_buffer_operations(api: &PjrtApi<'static>) -> Result<PjrtBufferOperations
         is_on_cpu,
         device,
         copy_to_device,
+        copy_to_memory,
         to_host_buffer,
     })
 }
@@ -916,6 +943,58 @@ impl PjrtBuffer {
         })?;
         // SAFETY: The same-client contract and destroy slot were established
         // when this source buffer was adopted; success transfers the output.
+        unsafe { Self::from_raw_with_operations(&self.client, buffer.as_ptr(), self.operations) }
+    }
+
+    /// Copy this buffer to a memory space owned by the same PJRT client and
+    /// adopt the returned destination buffer.
+    ///
+    /// # Safety
+    ///
+    /// `dst_memory` must be a live `PJRT_Memory` from this buffer's client,
+    /// and the native objects/API callbacks must remain valid for the
+    /// operation. On native error, output fields are ignored. On success, the
+    /// returned destination buffer is owned by the result and retains this
+    /// buffer's client/API lease.
+    pub unsafe fn copy_to_memory_raw(
+        &self,
+        dst_memory: *mut PJRT_Memory,
+    ) -> Result<PjrtBuffer, PjrtBufferError> {
+        self.ensure_live("buffer_copy_to_memory")?;
+        if dst_memory.is_null() {
+            return Err(PjrtBufferError::InvalidInput {
+                operation: "buffer_copy_to_memory",
+                detail: "null destination memory pointer",
+            });
+        }
+        let operation = self
+            .operations
+            .copy_to_memory
+            .map_err(PjrtBufferError::Api)?
+            .ok_or(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
+                slot: PjrtBufferSlot::CopyToMemory,
+                reported: 0,
+                required: PJRT_BUFFER_COPY_TO_MEMORY_SLOT_OFFSET + size_of::<usize>(),
+            }))?;
+        let mut args = PJRT_Buffer_CopyToMemory_Args {
+            struct_size: PJRT_BUFFER_COPY_TO_MEMORY_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: self.as_ptr(),
+            dst_memory,
+            dst_buffer: ptr::null_mut(),
+        };
+        let result = self
+            .client
+            .call_operation(operation, &mut args, "buffer_copy_to_memory");
+        if let Err(error) = result {
+            return Err(PjrtBufferError::Client(error));
+        }
+        let buffer = NonNull::new(args.dst_buffer).ok_or(PjrtBufferError::InvalidOutput {
+            operation: "buffer_copy_to_memory",
+            detail: "successful copy returned a null destination buffer",
+        })?;
+        // SAFETY: The caller supplied the same-client memory and native
+        // success transfers ownership of the returned buffer.
         unsafe { Self::from_raw_with_operations(&self.client, buffer.as_ptr(), self.operations) }
     }
 

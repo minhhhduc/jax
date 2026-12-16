@@ -192,6 +192,7 @@ fn buffer_probe_constants_match_pinned_header() {
     assert_eq!(PJRT_BUFFER_IS_ON_CPU_ARGS_SIZE, 25);
     assert_eq!(PJRT_BUFFER_DEVICE_ARGS_SIZE, 32);
     assert_eq!(PJRT_BUFFER_COPY_TO_DEVICE_ARGS_SIZE, 40);
+    assert_eq!(PJRT_BUFFER_COPY_TO_MEMORY_ARGS_SIZE, 40);
     assert_eq!(PJRT_BUFFER_TO_HOST_BUFFER_ARGS_SIZE, 56);
     assert_eq!(PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_ARGS_SIZE, 120);
     unsafe {
@@ -265,7 +266,107 @@ fn buffer_probe_constants_match_pinned_header() {
             fixture.size_symbol(b"pjrt_buffer_fixture_buffer_copy_to_device_args_size\0"),
             PJRT_BUFFER_COPY_TO_DEVICE_ARGS_SIZE
         );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_buffer_copy_to_memory_slot_offset\0"),
+            PJRT_BUFFER_COPY_TO_MEMORY_SLOT_OFFSET
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_buffer_copy_to_memory_args_size\0"),
+            PJRT_BUFFER_COPY_TO_MEMORY_ARGS_SIZE
+        );
     }
+}
+
+#[test]
+fn buffer_copy_to_memory_adopts_destination_and_validates_ownership() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (mut loader, client) = client_and_loader(&fixture);
+    let source = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+    let memory = unsafe { fixture.pointer_symbol::<PJRT_Memory>(b"pjrt_buffer_fixture_memory\0") };
+    let destination = unsafe { source.copy_to_memory_raw(memory) }.unwrap();
+    assert_eq!(destination.dimensions().unwrap(), vec![2, 3, 4]);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_buffer_copy_to_memory_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.pointer_symbol::<PJRT_Buffer>(b"pjrt_buffer_fixture_last_copy_source\0") },
+        source.as_ptr()
+    );
+    assert_eq!(
+        unsafe { fixture.pointer_symbol::<PJRT_Memory>(b"pjrt_buffer_fixture_last_copy_memory\0") },
+        memory
+    );
+    drop(source);
+    client.destroy();
+    drop(destination);
+    loader.close().unwrap();
+
+    for mode in [19, 20] {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+        }
+        let (mut loader, client) = client_and_loader(&fixture);
+        let source = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+        let memory =
+            unsafe { fixture.pointer_symbol::<PJRT_Memory>(b"pjrt_buffer_fixture_memory\0") };
+        let error = unsafe { source.copy_to_memory_raw(memory) }.unwrap_err();
+        if mode == 19 {
+            assert!(matches!(error, PjrtBufferError::Client(_)));
+        } else {
+            assert!(matches!(
+                error,
+                PjrtBufferError::InvalidOutput {
+                    operation: "buffer_copy_to_memory",
+                    ..
+                }
+            ));
+        }
+        drop(source);
+        client.destroy();
+        loader.close().unwrap();
+    }
+
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (mut loader, client) = client_and_loader(&fixture);
+    let source = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+    let error = unsafe { source.copy_to_memory_raw(std::ptr::null_mut()) }.unwrap_err();
+    assert!(matches!(error, PjrtBufferError::InvalidInput { .. }));
+    source.delete().unwrap();
+    let memory = unsafe { fixture.pointer_symbol::<PJRT_Memory>(b"pjrt_buffer_fixture_memory\0") };
+    let error = unsafe { source.copy_to_memory_raw(memory) }.unwrap_err();
+    assert!(matches!(error, PjrtBufferError::Deleted { .. }));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_buffer_copy_to_memory_calls\0") },
+        0
+    );
+    drop(source);
+    client.destroy();
+    loader.close().unwrap();
+
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_table_size(PJRT_BUFFER_COPY_TO_MEMORY_SLOT_OFFSET);
+    }
+    let (mut loader, client) = client_and_loader(&fixture);
+    let source = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+    let memory = unsafe { fixture.pointer_symbol::<PJRT_Memory>(b"pjrt_buffer_fixture_memory\0") };
+    let error = unsafe { source.copy_to_memory_raw(memory) }.unwrap_err();
+    assert!(matches!(
+        error,
+        PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
+            slot: PjrtBufferSlot::CopyToMemory,
+            ..
+        })
+    ));
+    drop(source);
+    client.destroy();
+    loader.close().unwrap();
 }
 
 #[test]
