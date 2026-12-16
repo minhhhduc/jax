@@ -1419,16 +1419,34 @@ where
     L: Fn(&str) -> Option<String>,
 {
     let default_value = default
-        .as_ref()
-        .map(|value| P::Value::from_source_string(value.clone()))
+        .map(P::Value::from_source_string)
         .unwrap_or_else(P::Value::source_none);
-    optional_string_state_parser::<P>(default_value.clone()).map_err(ConfigError::Parse)?;
+    optional_string_state_value(config, name, default_value, help, lookup, options)
+}
+
+/// Canonical optional string-state factory over an already classified source
+/// value. This preserves `None` and string-subclass identity when no
+/// environment override is supplied.
+pub fn optional_string_state_value<P, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: P::Value,
+    help: impl Into<String>,
+    lookup: L,
+    options: StringStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceOptionalStringStateValue,
+    L: Fn(&str) -> Option<String>,
+{
+    optional_string_state_parser::<P>(default.clone()).map_err(ConfigError::Parse)?;
     let original_name = name.into();
     let name = original_name.to_lowercase();
     let environment_name = name.to_uppercase();
     let default = match lookup(&environment_name) {
         Some(value) => P::Value::from_source_string(value),
-        None => default_value,
+        None => default,
     };
     let help = help.into();
     let extra_description = options.extra_description;
@@ -1476,7 +1494,23 @@ impl<P: NativeConfigProvider> Default for NumericStateOptions<P> {
 }
 
 pub type IntStateOptions<P> = NumericStateOptions<P>;
-pub type FloatStateOptions<P> = NumericStateOptions<P>;
+
+/// Source options for floating-point state factories. Float states only
+/// expose the two update hooks; the source factory does not accept numeric
+/// validators or metadata flags.
+pub struct FloatStateOptions<P: NativeConfigProvider> {
+    pub update_global_hook: Option<GlobalHook<P>>,
+    pub update_thread_local_hook: Option<ThreadHook<P>>,
+}
+
+impl<P: NativeConfigProvider> Default for FloatStateOptions<P> {
+    fn default() -> Self {
+        Self {
+            update_global_hook: None,
+            update_thread_local_hook: None,
+        }
+    }
+}
 
 fn parse_integer_environment(value: &str) -> Option<BigInt> {
     let value = value.trim_matches(is_python_whitespace);
@@ -1541,7 +1575,7 @@ fn parse_float_environment(value: &str) -> Option<f64> {
         });
     }
     if body.eq_ignore_ascii_case("nan") {
-        return Some(f64::NAN);
+        return Some(if sign == "-" { -f64::NAN } else { f64::NAN });
     }
     if !valid_float_literal(body) {
         return None;
@@ -1735,11 +1769,7 @@ where
             thread_local_hook: options.update_thread_local_hook,
             default_context_manager_value: None,
             contextmanager_flag: true,
-            metadata: ConfigMetadata {
-                include_in_jit_key: options.include_in_jit_key,
-                include_in_trace_context: options.include_in_trace_context,
-                include_in_jaxpr_eqn_ctx: options.include_in_jaxpr_eqn_ctx,
-            },
+            metadata: ConfigMetadata::default(),
         },
     )?;
     config.record_option_metadata(&name, "float".into(), help.into(), String::new());
@@ -2003,6 +2033,28 @@ impl<P: NativeConfigProvider> Default for EnumStateOptions<P> {
     }
 }
 
+/// Source options for optional string-valued enum states. Optional enum
+/// factories do not accept an extra validator in the source API.
+pub struct OptionalEnumStateOptions<P: NativeConfigProvider> {
+    pub update_global_hook: Option<GlobalHook<P>>,
+    pub update_thread_local_hook: Option<ThreadHook<P>>,
+    pub include_in_jit_key: bool,
+    pub include_in_trace_context: bool,
+    pub include_in_jaxpr_eqn_ctx: bool,
+}
+
+impl<P: NativeConfigProvider> Default for OptionalEnumStateOptions<P> {
+    fn default() -> Self {
+        Self {
+            update_global_hook: None,
+            update_thread_local_hook: None,
+            include_in_jit_key: false,
+            include_in_trace_context: false,
+            include_in_jaxpr_eqn_ctx: false,
+        }
+    }
+}
+
 pub struct EnumClassStateOptions<P: NativeConfigProvider, E: SourceEnum> {
     pub update_global_hook: Option<GlobalHook<P>>,
     pub update_thread_local_hook: Option<ThreadHook<P>>,
@@ -2186,7 +2238,7 @@ pub fn optional_enum_state<P, O, L>(
     default: Option<String>,
     help: impl Into<String>,
     lookup: L,
-    factory_options: EnumStateOptions<P>,
+    factory_options: OptionalEnumStateOptions<P>,
 ) -> Result<State<P>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
@@ -2194,25 +2246,88 @@ where
     P::Value: SourceOptionalStringStateValue,
     L: Fn(&str) -> Option<String>,
 {
+    let default_value = default
+        .map(P::Value::from_source_string)
+        .unwrap_or_else(P::Value::source_none);
+    optional_enum_state_value(
+        config,
+        name,
+        enum_options,
+        default_value,
+        help,
+        lookup,
+        factory_options,
+    )
+}
+
+/// Canonical optional enum-state factory over a raw source value. The value
+/// remains untouched when no environment override is supplied.
+pub fn optional_enum_state_value<P, O, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    enum_options: Arc<O>,
+    default: P::Value,
+    help: impl Into<String>,
+    lookup: L,
+    factory_options: OptionalEnumStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    O: SourceEnumOptions<P::Value> + Send + Sync + 'static,
+    P::Value: SourceOptionalStringStateValue,
+    L: Fn(&str) -> Option<String>,
+{
+    optional_enum_string_default::<P, O, L>(
+        config,
+        name,
+        default,
+        enum_options,
+        help,
+        lookup,
+        factory_options,
+    )
+}
+
+fn optional_enum_string_default<P, O, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: P::Value,
+    enum_options: Arc<O>,
+    help: impl Into<String>,
+    lookup: L,
+    factory_options: OptionalEnumStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    O: SourceEnumOptions<P::Value> + Send + Sync + 'static,
+    P::Value: SourceOptionalStringStateValue,
+    L: Fn(&str) -> Option<String>,
+{
+    let default_input = default.source_string_input();
+    if !matches!(
+        default_input,
+        SourceStringInput::None
+            | SourceStringInput::ExactString(_)
+            | SourceStringInput::StringSubclass(_)
+    ) {
+        let display = enum_options.source_display().map_err(ConfigError::Parse)?;
+        return Err(ConfigError::Parse(enum_string_input_error(
+            &default, display, true,
+        )));
+    }
+    if !matches!(default_input, SourceStringInput::None)
+        && !enum_options
+            .contains(&default)
+            .map_err(ConfigError::Parse)?
+    {
+        let display = enum_options.source_display().map_err(ConfigError::Parse)?;
+        return Err(ConfigError::Parse(enum_string_input_error(
+            &default, display, true,
+        )));
+    }
     let original_name = name.into();
     let name = original_name.to_lowercase();
     let environment_name = name.to_uppercase();
-    let default_value = default
-        .as_ref()
-        .map(|value| P::Value::from_source_string(value.clone()));
-    if let Some(default_value) = &default_value
-        && !enum_options
-            .contains(default_value)
-            .map_err(ConfigError::Parse)?
-    {
-        return Err(ConfigError::Parse(ConfigParseError::with_class(
-            SourceErrorClass::ValueError,
-            format!(
-                "Invalid value \"{}\" for JAX flag {name}",
-                default.as_deref().unwrap_or_default()
-            ),
-        )));
-    }
     let default = match lookup(&environment_name) {
         Some(value) => {
             let candidate = P::Value::from_source_string(value.clone());
@@ -2225,14 +2340,14 @@ where
                     format!("Invalid value \"{value}\" for JAX flag {name}"),
                 )));
             }
-            Some(candidate)
+            candidate
         }
-        None => default_value,
+        None => default,
     };
     let parser_options = Arc::clone(&enum_options);
     let state = config.register_state_raw_default(
         name.clone(),
-        default.unwrap_or_else(P::Value::source_none),
+        default,
         StateOptions {
             parser: Some(Arc::new(move |value| {
                 optional_enum_string_state_parser::<P, _>(value, parser_options.as_ref())
@@ -2260,7 +2375,7 @@ pub fn optional_enum_state_values<P, L>(
     default: Option<String>,
     help: impl Into<String>,
     lookup: L,
-    options: EnumStateOptions<P>,
+    options: OptionalEnumStateOptions<P>,
 ) -> Result<State<P>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
@@ -2616,5 +2731,9 @@ mod factory_parser_tests {
         }
         assert!(parse_float_environment("-Infinity").unwrap().is_infinite());
         assert!(parse_float_environment("nan").unwrap().is_nan());
+        assert_eq!(
+            parse_float_environment("-nan").unwrap().to_bits(),
+            (-f64::NAN).to_bits()
+        );
     }
 }

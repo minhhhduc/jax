@@ -12,13 +12,14 @@ use jax::_src::config::native::{ConfigNativeProvider, NativeConfigError, NativeC
 use jax::_src::config::{
     BoolStateOptions, Config, ConfigError, ConfigMetadata, ConfigParseError, EnumClassStateOptions,
     EnumStateOptions, ExplicitX64Mode, FloatStateOptions, IntStateOptions, NativeConfigProvider,
-    NativeSlot, NumpyDtypePromotion, SourceEnumOptions, SourceErrorClass, SourceNumericInput,
-    SourceNumericValue, SourceStringInput, SourceStringValue, StateOptions, StringStateOptions,
-    bool_state, enum_class_state, enum_state, enum_state_parser, enum_state_parser_with_validator,
-    enum_state_values, enum_string_state_parser, enum_string_state_parser_with_validator,
-    float_state, float_state_parser, int_state, int_state_parser, int_state_parser_with_validator,
-    make_user_context, optional_bool_state, optional_enum_state_values,
-    optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
+    NativeSlot, NumpyDtypePromotion, OptionalEnumStateOptions, SourceEnumOptions, SourceErrorClass,
+    SourceNumericInput, SourceNumericValue, SourceStringInput, SourceStringValue, StateOptions,
+    StringStateOptions, bool_state, enum_class_state, enum_state, enum_state_parser,
+    enum_state_parser_with_validator, enum_state_values, enum_string_state_parser,
+    enum_string_state_parser_with_validator, float_state, float_state_parser, int_state,
+    int_state_parser, int_state_parser_with_validator, make_user_context, optional_bool_state,
+    optional_enum_state_value, optional_enum_state_values, optional_enum_string_state_parser,
+    optional_string_state, optional_string_state_parser, optional_string_state_value,
     parse_bool_value, register_initial_states_from, string_state, string_state_parser,
 };
 use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
@@ -258,6 +259,69 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         bundled_none.identity(),
         NativeConfigValue::none().identity()
     );
+    let optional_promotion_default = NativeConfigValue::from(NumpyDtypePromotion::Strict);
+    let optional_string_subclass = optional_string_state_value(
+        &bundled_config,
+        "bundled_optional_string_subclass_default",
+        optional_promotion_default.clone(),
+        "bundled optional string subclass default",
+        |_| None,
+        StringStateOptions::default(),
+    )
+    .expect("optional StrEnum is a valid source string default");
+    assert_eq!(
+        optional_string_subclass.value().unwrap().identity(),
+        optional_promotion_default.identity()
+    );
+    let optional_enum_subclass = optional_enum_state_value(
+        &bundled_config,
+        "bundled_optional_enum_subclass_default",
+        Arc::new(NativeEnumOptions {
+            values: vec!["standard".to_owned(), "strict".to_owned()],
+            display: "['standard', 'strict']".to_owned(),
+        }),
+        optional_promotion_default.clone(),
+        "bundled optional enum subclass default",
+        |_| None,
+        OptionalEnumStateOptions::default(),
+    )
+    .expect("optional StrEnum is a valid source enum default");
+    assert_eq!(
+        optional_enum_subclass.value().unwrap().identity(),
+        optional_promotion_default.identity()
+    );
+    let invalid_optional_string = optional_string_state_value(
+        &bundled_config,
+        "bundled_invalid_optional_string_default",
+        NativeConfigValue::from(BigInt::from(7_u8)),
+        "bundled invalid optional string default",
+        |_| panic!("invalid default must fail before environment lookup"),
+        StringStateOptions::default(),
+    )
+    .err()
+    .expect("invalid optional string default should be rejected");
+    assert_eq!(
+        invalid_optional_string.source_class(),
+        Some(SourceErrorClass::ValueError)
+    );
+    let invalid_optional_enum = optional_enum_state_value(
+        &bundled_config,
+        "bundled_invalid_optional_enum_default",
+        Arc::new(NativeEnumOptions {
+            values: vec!["standard".to_owned(), "strict".to_owned()],
+            display: "['standard', 'strict']".to_owned(),
+        }),
+        NativeConfigValue::from(BigInt::from(7_u8)),
+        "bundled invalid optional enum default",
+        |_| panic!("invalid default must fail before environment lookup"),
+        OptionalEnumStateOptions::default(),
+    )
+    .err()
+    .expect("invalid optional enum default should be rejected");
+    assert_eq!(
+        invalid_optional_enum.source_class(),
+        Some(SourceErrorClass::ValueError)
+    );
     let bundled_optional_update = NativeConfigValue::string("optional-updated");
     bundled_optional
         .set(bundled_optional_update.clone())
@@ -310,7 +374,7 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         None,
         "bundled optional enum",
         |_| None,
-        EnumStateOptions::default(),
+        OptionalEnumStateOptions::default(),
     )
     .expect("bundled optional enum factory should use the ABI");
     assert!(bundled_provider.is_none(&bundled_optional_enum.value().unwrap()));

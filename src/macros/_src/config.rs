@@ -43,6 +43,15 @@ macro_rules! optional_string_state {
 }
 
 #[macro_export]
+macro_rules! optional_string_state_value {
+    ($config:expr, $name:expr, $default:expr, $help:expr, $lookup:expr, $options:expr $(,)?) => {{
+        $crate::_src::config::optional_string_state_value(
+            $config, $name, $default, $help, $lookup, $options,
+        )
+    }};
+}
+
+#[macro_export]
 macro_rules! int_state {
     ($config:expr, $name:expr, $default:expr, $help:expr, $lookup:expr, $options:expr $(,)?) => {{ $crate::_src::config::int_state($config, $name, $default, $help, $lookup, $options) }};
 }
@@ -74,6 +83,15 @@ macro_rules! enum_state_values {
 macro_rules! optional_enum_state {
     ($config:expr, $name:expr, $values:expr, $default:expr, $help:expr, $lookup:expr, $options:expr $(,)?) => {{
         $crate::_src::config::optional_enum_state(
+            $config, $name, $values, $default, $help, $lookup, $options,
+        )
+    }};
+}
+
+#[macro_export]
+macro_rules! optional_enum_state_value {
+    ($config:expr, $name:expr, $values:expr, $default:expr, $help:expr, $lookup:expr, $options:expr $(,)?) => {{
+        $crate::_src::config::optional_enum_state_value(
             $config, $name, $values, $default, $help, $lookup, $options,
         )
     }};
@@ -196,8 +214,8 @@ pub use crate::{
     enum_state_parser, enum_state_parser_with_validator, enum_state_values,
     enum_string_state_parser, enum_string_state_parser_with_validator, flag, flag_with_hook,
     float_state, float_state_parser, int_state, int_state_parser, int_state_parser_with_validator,
-    make_user_context, optional_bool_state, optional_enum_state, optional_enum_state_values,
-    optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
-    parse_bool_value, parse_enum_class, register_initial_states, register_initial_states_from,
-    string_state, string_state_parser,
+    make_user_context, optional_bool_state, optional_enum_state, optional_enum_state_value,
+    optional_enum_state_values, optional_enum_string_state_parser, optional_string_state,
+    optional_string_state_parser, optional_string_state_value, parse_bool_value, parse_enum_class,
+    register_initial_states, register_initial_states_from, string_state, string_state_parser,
 };
