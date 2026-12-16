@@ -805,13 +805,20 @@ where
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum SourceNumericInput {
     None,
-    Integer { repr: String, type_name: String },
-    Float { repr: String, type_name: String },
-    Other { repr: String, type_name: String },
+    Integer,
+    Float,
+    Other,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceNumericDiagnostic {
+    pub repr: String,
+    pub type_name: String,
 }
 
 pub trait SourceNumericValue {
     fn source_numeric_input(&self) -> SourceNumericInput;
+    fn source_numeric_diagnostic(&self) -> Result<SourceNumericDiagnostic, ConfigParseError>;
 }
 
 pub fn int_state_parser<P>(value: P::Value) -> Result<P::Value, ConfigParseError>
@@ -833,14 +840,16 @@ where
 {
     match value.source_numeric_input() {
         SourceNumericInput::None => Ok(value),
-        SourceNumericInput::Integer { .. } => {
+        SourceNumericInput::Integer => {
             validator(&value)?;
             Ok(value)
         }
-        SourceNumericInput::Float { repr, type_name }
-        | SourceNumericInput::Other { repr, type_name } => Err(ConfigParseError::new(format!(
-            "new int config value must be None or of type int, got {repr} of type {type_name}"
-        ))),
+        SourceNumericInput::Float | SourceNumericInput::Other => {
+            let SourceNumericDiagnostic { repr, type_name } = value.source_numeric_diagnostic()?;
+            Err(ConfigParseError::new(format!(
+                "new int config value must be None or of type int, got {repr} of type {type_name}"
+            )))
+        }
     }
 }
 
@@ -850,12 +859,15 @@ where
     P::Value: SourceNumericValue,
 {
     match value.source_numeric_input() {
-        SourceNumericInput::None
-        | SourceNumericInput::Integer { .. }
-        | SourceNumericInput::Float { .. } => Ok(value),
-        SourceNumericInput::Other { repr, type_name } => Err(ConfigParseError::new(format!(
-            "new float config value must be None or of type float, got {repr} of type {type_name}"
-        ))),
+        SourceNumericInput::None | SourceNumericInput::Integer | SourceNumericInput::Float => {
+            Ok(value)
+        }
+        SourceNumericInput::Other => {
+            let SourceNumericDiagnostic { repr, type_name } = value.source_numeric_diagnostic()?;
+            Err(ConfigParseError::new(format!(
+                "new float config value must be None or of type float, got {repr} of type {type_name}"
+            )))
+        }
     }
 }
 

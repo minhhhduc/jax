@@ -5,11 +5,11 @@ use std::sync::{Arc, Mutex};
 
 use jax::_src::config::{
     Config, ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
-    NumpyDtypePromotion, SourceEnumInput, SourceEnumValue, SourceNumericInput, SourceNumericValue,
-    SourceTruthiness, bool_env, bool_env_from, bool_state_parser, enum_state_parser,
-    enum_state_parser_with_validator, float_state_parser, int_state_parser,
-    int_state_parser_with_validator, parse_bool_value, parse_enum_class, register_initial_states,
-    register_initial_states_from,
+    NumpyDtypePromotion, SourceEnumInput, SourceEnumValue, SourceNumericDiagnostic,
+    SourceNumericInput, SourceNumericValue, SourceTruthiness, bool_env, bool_env_from,
+    bool_state_parser, enum_state_parser, enum_state_parser_with_validator, float_state_parser,
+    int_state_parser, int_state_parser_with_validator, parse_bool_value, parse_enum_class,
+    register_initial_states, register_initial_states_from,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -91,31 +91,46 @@ impl SourceNumericValue for Value {
     fn source_numeric_input(&self) -> SourceNumericInput {
         match self {
             Value::None => SourceNumericInput::None,
-            Value::Bool(value) => SourceNumericInput::Integer {
+            Value::Bool(_) | Value::Int(_) => SourceNumericInput::Integer,
+            Value::Float(_) => SourceNumericInput::Float,
+            Value::String(_) | Value::Explicit(_) | Value::Promotion(_) | Value::Custom { .. } => {
+                SourceNumericInput::Other
+            }
+        }
+    }
+
+    fn source_numeric_diagnostic(&self) -> Result<SourceNumericDiagnostic, ConfigParseError> {
+        Ok(match self {
+            Value::Bool(value) => SourceNumericDiagnostic {
                 repr: if *value { "True" } else { "False" }.into(),
                 type_name: "<class 'bool'>".into(),
             },
-            Value::Int(value) => SourceNumericInput::Integer {
+            Value::Int(value) => SourceNumericDiagnostic {
                 repr: value.to_string(),
                 type_name: "<class 'int'>".into(),
             },
-            Value::Float(value) => SourceNumericInput::Float {
+            Value::Float(value) | Value::String(value) => SourceNumericDiagnostic {
                 repr: value.clone(),
-                type_name: "<class 'float'>".into(),
+                type_name: if matches!(self, Value::Float(_)) {
+                    "<class 'float'>"
+                } else {
+                    "<class 'str'>"
+                }
+                .into(),
             },
-            Value::String(value) => SourceNumericInput::Other {
-                repr: value.clone(),
-                type_name: "<class 'str'>".into(),
+            Value::None => SourceNumericDiagnostic {
+                repr: "None".into(),
+                type_name: "<class 'NoneType'>".into(),
             },
-            Value::Explicit(_) | Value::Promotion(_) => SourceNumericInput::Other {
+            Value::Explicit(_) | Value::Promotion(_) => SourceNumericDiagnostic {
                 repr: "<enum>".into(),
                 type_name: "<enum 'ConfigEnum'>".into(),
             },
-            Value::Custom { source_str, .. } => SourceNumericInput::Other {
+            Value::Custom { source_str, .. } => SourceNumericDiagnostic {
                 repr: source_str.clone(),
                 type_name: "<class 'CustomValue'>".into(),
             },
-        }
+        })
     }
 }
 impl SourceEnumValue<NumpyDtypePromotion> for Value {
