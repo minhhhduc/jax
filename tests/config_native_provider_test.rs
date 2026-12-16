@@ -10,13 +10,16 @@ use num_bigint::BigInt;
 
 use jax::_src::config::native::{ConfigNativeProvider, NativeConfigError, NativeConfigValue};
 use jax::_src::config::{
-    BoolStateOptions, Config, ConfigError, ConfigMetadata, ConfigParseError, ExplicitX64Mode,
-    NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumOptions, SourceErrorClass,
+    BoolStateOptions, Config, ConfigError, ConfigMetadata, ConfigParseError, EnumClassStateOptions,
+    EnumStateOptions, ExplicitX64Mode, FloatStateOptions, IntStateOptions, NativeConfigProvider,
+    NativeSlot, NumpyDtypePromotion, OptionalEnumStateOptions, SourceEnumOptions, SourceErrorClass,
     SourceNumericInput, SourceNumericValue, SourceStringInput, SourceStringValue, StateOptions,
-    StringStateOptions, bool_state, enum_state_parser, enum_state_parser_with_validator,
-    enum_string_state_parser, enum_string_state_parser_with_validator, float_state_parser,
+    StringStateOptions, bool_state, enum_class_state, enum_state, enum_state_parser,
+    enum_state_parser_with_validator, enum_state_values, enum_string_state_parser,
+    enum_string_state_parser_with_validator, float_state, float_state_parser, int_state,
     int_state_parser, int_state_parser_with_validator, make_user_context, optional_bool_state,
-    optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
+    optional_enum_state_value, optional_enum_state_values, optional_enum_string_state_parser,
+    optional_string_state, optional_string_state_parser, optional_string_state_value,
     parse_bool_value, register_initial_states_from, string_state, string_state_parser,
 };
 use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
@@ -46,10 +49,11 @@ struct OpaqueTupleElement;
 
 impl SourceEnumOptions<NativeConfigValue> for NativeEnumOptions {
     fn contains(&self, value: &NativeConfigValue) -> Result<bool, ConfigParseError> {
-        let SourceStringInput::ExactString(value) = value.source_string_input() else {
-            return Ok(false);
-        };
-        Ok(self.values.iter().any(|candidate| candidate == value))
+        Ok(matches!(
+            value.source_string_input(),
+            SourceStringInput::ExactString(value) | SourceStringInput::StringSubclass(value)
+                if self.values.iter().any(|candidate| candidate == value)
+        ))
     }
 
     fn source_display(&self) -> Result<String, ConfigParseError> {
@@ -156,16 +160,78 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     let bundled_config = Config::new(Arc::clone(&bundled_provider));
     let bundled_string = string_state(
         &bundled_config,
-        "bundled_string_factory",
+        "Bundled_String_Factory",
         "fallback".to_owned(),
         "bundled string",
-        |_| Some("from-env".to_owned()),
+        |name| {
+            assert_eq!(name, "BUNDLED_STRING_FACTORY");
+            Some("from-env".to_owned())
+        },
         StringStateOptions::default(),
     )
     .expect("bundled string factory should use the ABI");
     assert_eq!(
         bundled_string.value().unwrap().source_string_input(),
         SourceStringInput::ExactString("from-env")
+    );
+    let native_bool_default = NativeConfigValue::from(true);
+    let native_bool_state = int_state(
+        &bundled_config,
+        "bundled_bool_int_default",
+        native_bool_default.clone(),
+        "bundled bool int default",
+        |_| None,
+        IntStateOptions::default(),
+    )
+    .expect("bool is a valid source int default");
+    assert_eq!(
+        native_bool_state.value().unwrap().identity(),
+        native_bool_default.identity()
+    );
+    let native_int_enum_default = NativeConfigValue::from(ExplicitX64Mode::Allow);
+    let native_int_enum_state = int_state(
+        &bundled_config,
+        "bundled_int_enum_default",
+        native_int_enum_default.clone(),
+        "bundled int enum default",
+        |_| None,
+        IntStateOptions::default(),
+    )
+    .expect("IntEnum is a valid source int default");
+    assert_eq!(
+        native_int_enum_state.value().unwrap().identity(),
+        native_int_enum_default.identity()
+    );
+    let native_promotion_default = NativeConfigValue::from(NumpyDtypePromotion::Strict);
+    let native_string_subclass_state = string_state(
+        &bundled_config,
+        "bundled_string_subclass_default",
+        native_promotion_default.clone(),
+        "bundled string subclass default",
+        |_| None,
+        StringStateOptions::default(),
+    )
+    .expect("StrEnum is a valid source string default");
+    assert_eq!(
+        native_string_subclass_state.value().unwrap().identity(),
+        native_promotion_default.identity()
+    );
+    let native_enum_subclass_state = enum_state(
+        &bundled_config,
+        "bundled_enum_subclass_default",
+        Arc::new(NativeEnumOptions {
+            values: vec!["standard".to_owned(), "strict".to_owned()],
+            display: "['standard', 'strict']".to_owned(),
+        }),
+        native_promotion_default.clone(),
+        "bundled enum subclass default",
+        |_| None,
+        EnumStateOptions::default(),
+    )
+    .expect("StrEnum is a valid source enum default");
+    assert_eq!(
+        native_enum_subclass_state.value().unwrap().identity(),
+        native_promotion_default.identity()
     );
     let bundled_update = NativeConfigValue::string("updated");
     bundled_string
@@ -177,10 +243,13 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     );
     let bundled_optional = optional_string_state(
         &bundled_config,
-        "bundled_optional_string_factory",
+        "Bundled_Optional_String_Factory",
         None,
         "bundled optional string",
-        |_| None,
+        |name| {
+            assert_eq!(name, "BUNDLED_OPTIONAL_STRING_FACTORY");
+            None
+        },
         StringStateOptions::default(),
     )
     .expect("bundled optional string factory should use the ABI");
@@ -190,6 +259,69 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         bundled_none.identity(),
         NativeConfigValue::none().identity()
     );
+    let optional_promotion_default = NativeConfigValue::from(NumpyDtypePromotion::Strict);
+    let optional_string_subclass = optional_string_state_value(
+        &bundled_config,
+        "bundled_optional_string_subclass_default",
+        optional_promotion_default.clone(),
+        "bundled optional string subclass default",
+        |_| None,
+        StringStateOptions::default(),
+    )
+    .expect("optional StrEnum is a valid source string default");
+    assert_eq!(
+        optional_string_subclass.value().unwrap().identity(),
+        optional_promotion_default.identity()
+    );
+    let optional_enum_subclass = optional_enum_state_value(
+        &bundled_config,
+        "bundled_optional_enum_subclass_default",
+        Arc::new(NativeEnumOptions {
+            values: vec!["standard".to_owned(), "strict".to_owned()],
+            display: "['standard', 'strict']".to_owned(),
+        }),
+        optional_promotion_default.clone(),
+        "bundled optional enum subclass default",
+        |_| None,
+        OptionalEnumStateOptions::default(),
+    )
+    .expect("optional StrEnum is a valid source enum default");
+    assert_eq!(
+        optional_enum_subclass.value().unwrap().identity(),
+        optional_promotion_default.identity()
+    );
+    let invalid_optional_string = optional_string_state_value(
+        &bundled_config,
+        "bundled_invalid_optional_string_default",
+        NativeConfigValue::from(BigInt::from(7_u8)),
+        "bundled invalid optional string default",
+        |_| panic!("invalid default must fail before environment lookup"),
+        StringStateOptions::default(),
+    )
+    .err()
+    .expect("invalid optional string default should be rejected");
+    assert_eq!(
+        invalid_optional_string.source_class(),
+        Some(SourceErrorClass::ValueError)
+    );
+    let invalid_optional_enum = optional_enum_state_value(
+        &bundled_config,
+        "bundled_invalid_optional_enum_default",
+        Arc::new(NativeEnumOptions {
+            values: vec!["standard".to_owned(), "strict".to_owned()],
+            display: "['standard', 'strict']".to_owned(),
+        }),
+        NativeConfigValue::from(BigInt::from(7_u8)),
+        "bundled invalid optional enum default",
+        |_| panic!("invalid default must fail before environment lookup"),
+        OptionalEnumStateOptions::default(),
+    )
+    .err()
+    .expect("invalid optional enum default should be rejected");
+    assert_eq!(
+        invalid_optional_enum.source_class(),
+        Some(SourceErrorClass::ValueError)
+    );
     let bundled_optional_update = NativeConfigValue::string("optional-updated");
     bundled_optional
         .set(bundled_optional_update.clone())
@@ -197,6 +329,67 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     assert_eq!(
         bundled_optional.value().unwrap().identity(),
         bundled_optional_update.identity()
+    );
+    let bundled_int = int_state(
+        &bundled_config,
+        "bundled_int_factory",
+        BigInt::from(7_u8),
+        "bundled int",
+        |_| Some("1_000".to_owned()),
+        IntStateOptions::default(),
+    )
+    .expect("bundled int factory should use the ABI");
+    assert_eq!(
+        BigInt::try_from(bundled_int.value().unwrap()).unwrap(),
+        BigInt::from(1_000_u16)
+    );
+    let bundled_float = float_state(
+        &bundled_config,
+        "bundled_float_factory",
+        2.5,
+        "bundled float",
+        |_| Some("1.25".to_owned()),
+        FloatStateOptions::default(),
+    )
+    .expect("bundled float factory should use the ABI");
+    assert_eq!(f64::try_from(bundled_float.value().unwrap()).unwrap(), 1.25);
+    let bundled_enum = enum_state_values(
+        &bundled_config,
+        "bundled_enum_factory",
+        vec!["standard".to_owned(), "strict".to_owned()],
+        "standard".to_owned(),
+        "bundled enum",
+        |_| Some("strict".to_owned()),
+        EnumStateOptions::default(),
+    )
+    .expect("bundled enum factory should use the ABI");
+    assert_eq!(
+        bundled_enum.value().unwrap().source_string_input(),
+        SourceStringInput::ExactString("strict")
+    );
+    let bundled_optional_enum = optional_enum_state_values(
+        &bundled_config,
+        "bundled_optional_enum_factory",
+        vec!["standard".to_owned(), "strict".to_owned()],
+        None,
+        "bundled optional enum",
+        |_| None,
+        OptionalEnumStateOptions::default(),
+    )
+    .expect("bundled optional enum factory should use the ABI");
+    assert!(bundled_provider.is_none(&bundled_optional_enum.value().unwrap()));
+    let bundled_enum_class = enum_class_state(
+        &bundled_config,
+        "bundled_enum_class_factory",
+        ExplicitX64Mode::Warn,
+        "bundled enum class",
+        |_| Some("allow".to_owned()),
+        EnumClassStateOptions::default(),
+    )
+    .expect("bundled enum class factory should use the ABI");
+    assert_eq!(
+        ExplicitX64Mode::try_from(bundled_enum_class.value().unwrap()).unwrap(),
+        ExplicitX64Mode::Allow
     );
     let config = Config::new(Arc::clone(&provider));
 

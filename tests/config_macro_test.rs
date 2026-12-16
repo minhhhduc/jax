@@ -76,6 +76,11 @@ impl From<bool> for Value {
         Self::Bool(value)
     }
 }
+impl From<String> for Value {
+    fn from(value: String) -> Self {
+        Self::String(value)
+    }
+}
 impl From<ExplicitX64Mode> for Value {
     fn from(value: ExplicitX64Mode) -> Self {
         Self::Explicit(value)
@@ -768,7 +773,7 @@ fn string_state_macros_match_direct_factories() {
     let direct = string_state(
         &direct_config,
         "JAX_STRING_MACRO",
-        "default".into(),
+        "default".to_owned(),
         "help",
         |_name| Some("env".into()),
         StringStateOptions::default(),
@@ -779,7 +784,7 @@ fn string_state_macros_match_direct_factories() {
     let bang = jax::macros::_src::config::string_state!(
         &macro_config,
         "JAX_STRING_MACRO",
-        "default".into(),
+        "default".to_owned(),
         "help",
         |_name| Some("env".into()),
         StringStateOptions::default(),

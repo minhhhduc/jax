@@ -216,6 +216,12 @@ impl NativeConfigValue {
     }
 }
 
+impl From<String> for NativeConfigValue {
+    fn from(value: String) -> Self {
+        Self::string(value)
+    }
+}
+
 impl From<bool> for NativeConfigValue {
     fn from(value: bool) -> Self {
         static TRUE: OnceLock<NativeConfigValue> = OnceLock::new();
