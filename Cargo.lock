@@ -191,6 +191,7 @@ dependencies = [
  "libc",
  "ndarray",
  "num-bigint",
+ "num-complex",
  "serde_json",
  "unicode-general-category",
 ]
