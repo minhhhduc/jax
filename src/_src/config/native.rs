@@ -13,13 +13,13 @@ use jaxlib::config::{ConfigApiError, ConfigLibrary, ConfigValue, SnapshotKind};
 
 use super::{
     ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
-    NumpyDtypePromotion, SourceEnumInput, SourceEnumValue, SourceTruthiness,
+    NumpyDtypePromotion, SourceEnum, SourceEnumInput, SourceEnumValue, SourceTruthiness,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct NativeNone;
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum ValueKind {
     None,
     Bool(bool),
@@ -29,7 +29,7 @@ enum ValueKind {
 }
 
 /// A native value with an explicit source protocol and stable ABI identity.
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 pub struct NativeConfigValue {
     value: ConfigValue,
     kind: ValueKind,
@@ -172,12 +172,8 @@ impl TryFrom<NativeConfigValue> for ExplicitX64Mode {
     fn try_from(value: NativeConfigValue) -> Result<Self, NativeValueCodecError> {
         match value.kind {
             ValueKind::Explicit(value) => Ok(value),
-            ValueKind::String(value) => match value.as_str() {
-                "warn" => Ok(Self::Warn),
-                "error" => Ok(Self::Error),
-                "allow" => Ok(Self::Allow),
-                _ => Err(NativeValueCodecError("invalid explicit x64 mode")),
-            },
+            ValueKind::String(value) => ExplicitX64Mode::from_source_str(&value)
+                .map_err(|_| NativeValueCodecError("invalid explicit x64 mode")),
             _ => Err(NativeValueCodecError(
                 "native config value is not explicit x64 mode",
             )),
@@ -191,11 +187,8 @@ impl TryFrom<NativeConfigValue> for NumpyDtypePromotion {
     fn try_from(value: NativeConfigValue) -> Result<Self, Self::Error> {
         match value.kind {
             ValueKind::Promotion(value) => Ok(value),
-            ValueKind::String(value) => match value.as_str() {
-                "standard" => Ok(Self::Standard),
-                "strict" => Ok(Self::Strict),
-                _ => Err(NativeValueCodecError("invalid NumPy dtype promotion")),
-            },
+            ValueKind::String(value) => NumpyDtypePromotion::from_source_str(&value)
+                .map_err(|_| NativeValueCodecError("invalid NumPy dtype promotion")),
             _ => Err(NativeValueCodecError(
                 "native config value is not NumPy dtype promotion",
             )),
@@ -230,13 +223,10 @@ impl SourceEnumValue<ExplicitX64Mode> for NativeConfigValue {
                     .replace("false", "False"),
                 type_name: "<class 'bool'>".to_owned(),
             },
-            ValueKind::Promotion(value) => SourceEnumInput::Other {
-                repr: match value {
-                    NumpyDtypePromotion::Standard => "standard".to_owned(),
-                    NumpyDtypePromotion::Strict => "strict".to_owned(),
-                },
-                type_name: "<enum 'NumpyDtypePromotion'>".to_owned(),
-            },
+            ValueKind::Promotion(value) => SourceEnumInput::String(match value {
+                NumpyDtypePromotion::Standard => "standard".to_owned(),
+                NumpyDtypePromotion::Strict => "strict".to_owned(),
+            }),
         }
     }
 }
@@ -245,7 +235,10 @@ impl SourceEnumValue<NumpyDtypePromotion> for NativeConfigValue {
     fn source_enum_input(&self) -> SourceEnumInput<NumpyDtypePromotion> {
         match &self.kind {
             ValueKind::String(value) => SourceEnumInput::String(value.clone()),
-            ValueKind::Promotion(value) => SourceEnumInput::Enum(*value),
+            ValueKind::Promotion(value) => SourceEnumInput::String(match value {
+                NumpyDtypePromotion::Standard => "standard".to_owned(),
+                NumpyDtypePromotion::Strict => "strict".to_owned(),
+            }),
             ValueKind::None => SourceEnumInput::Other {
                 repr: "None".to_owned(),
                 type_name: "<class 'NoneType'>".to_owned(),
