@@ -8,9 +8,10 @@ use num_bigint::BigInt;
 use jax::_src::core::{AbstractValueRef, CoreIrValue, JaxprParams, ShapedArray, SourceErrorClass};
 use jax::_src::dtypes::DType;
 use jax::_src::lax::lax::{
-    concatenate_abstract_eval, concatenate_p, dynamic_slice_abstract_eval, dynamic_slice_p,
-    dynamic_update_slice_abstract_eval, pad_abstract_eval, pad_p, reduce_abstract_eval, reduce_p,
-    slice_abstract_eval, slice_p, squeeze_abstract_eval, squeeze_p,
+    clamp_abstract_eval, clamp_p, concatenate_abstract_eval, concatenate_p,
+    dynamic_slice_abstract_eval, dynamic_slice_p, dynamic_update_slice_abstract_eval,
+    iota_abstract_eval, iota_p, pad_abstract_eval, pad_p, reduce_abstract_eval, reduce_p,
+    slice_abstract_eval, slice_p, split_abstract_eval, split_p, squeeze_abstract_eval, squeeze_p,
 };
 use jax::_src::tree_util::PyTreeTuple;
 
@@ -346,4 +347,112 @@ fn reduce_rules_validate_initial_values_and_dtypes() {
             .starts_with("reduce operand dtypes should match corresponding initial value dtypes")
     );
     assert_eq!(reduce_p().name().unwrap(), "reduce");
+}
+
+#[test]
+fn clamp_rules_match_the_source() {
+    let operand = aval(&[2], DType::Float32, false);
+    let scalar = aval(&[], DType::Float32, false);
+    let out = clamp_abstract_eval(&[&scalar, &operand, &scalar]).unwrap();
+    assert_eq!(out.comparison().unwrap().shape, dims(&[2]));
+
+    let shape_error =
+        clamp_abstract_eval(&[&aval(&[3], DType::Float32, false), &operand, &scalar]).unwrap_err();
+    assert_eq!(
+        shape_error.message(),
+        "clamp requires min.shape == operand.shape or min.shape == (), got min.shape=(3,), \
+         operand.shape=(2,)."
+    );
+
+    let max_shape_error =
+        clamp_abstract_eval(&[&scalar, &operand, &aval(&[3], DType::Float32, false)]).unwrap_err();
+    assert_eq!(
+        max_shape_error.message(),
+        "clamp requires max.shape == operand.shape or max.shape == (), got max.shape=(3,), \
+         operand.shape=(2,)."
+    );
+    assert_eq!(clamp_p().name().unwrap(), "clamp");
+}
+
+#[test]
+fn split_rules_produce_source_shapes() {
+    let operand = aval(&[2, 3], DType::Float32, true);
+    let outs = split_abstract_eval(
+        &[&operand],
+        &params(vec![("sizes", ints_param(&[1, 1])), ("axis", int_param(0))]),
+    )
+    .unwrap();
+    assert_eq!(outs.len(), 2);
+    assert_eq!(outs[0].comparison().unwrap().shape, dims(&[1, 3]));
+    assert_eq!(outs[1].comparison().unwrap().shape, dims(&[1, 3]));
+    assert!(outs[1].comparison().unwrap().weak_type);
+
+    let negative = split_abstract_eval(
+        &[&operand],
+        &params(vec![
+            ("sizes", ints_param(&[-1, 3])),
+            ("axis", int_param(0)),
+        ]),
+    )
+    .unwrap_err();
+    assert_eq!(
+        negative.message(),
+        "Sizes passed to split must be nonnegative, got [-1, 3]"
+    );
+
+    let sum_mismatch = split_abstract_eval(
+        &[&operand],
+        &params(vec![("sizes", ints_param(&[2, 2])), ("axis", int_param(1))]),
+    )
+    .unwrap_err();
+    assert_eq!(
+        sum_mismatch.message(),
+        "Sum of sizes 4 must be equal to dimension 1 of the operand shape [2, 3]"
+    );
+    assert_eq!(split_p().name().unwrap(), "split");
+}
+
+#[test]
+fn iota_rules_match_the_source() {
+    let out = iota_abstract_eval(&params(vec![
+        ("shape", ints_param(&[3])),
+        ("dtype", Arc::new(DType::Int32) as CoreIrValue),
+        ("dimension", int_param(0)),
+    ]))
+    .unwrap();
+    let comparison = out.comparison().unwrap();
+    assert_eq!(comparison.shape, dims(&[3]));
+    assert_eq!(comparison.dtype, DType::Int32);
+
+    let complex = iota_abstract_eval(&params(vec![
+        ("shape", ints_param(&[2])),
+        ("dtype", Arc::new(DType::Complex64) as CoreIrValue),
+        ("dimension", int_param(0)),
+    ]))
+    .unwrap();
+    assert_eq!(complex.comparison().unwrap().dtype, DType::Complex64);
+
+    let bad_dtype = iota_abstract_eval(&params(vec![
+        ("shape", ints_param(&[3])),
+        ("dtype", Arc::new(DType::Bool) as CoreIrValue),
+        ("dimension", int_param(0)),
+    ]))
+    .unwrap_err();
+    assert_eq!(
+        bad_dtype.message(),
+        "iota does not accept dtype bool. Accepted dtypes are subtypes of signedinteger, \
+         unsignedinteger, floating, complexfloating."
+    );
+
+    let bad_dimension = iota_abstract_eval(&params(vec![
+        ("shape", ints_param(&[3])),
+        ("dtype", Arc::new(DType::Int32) as CoreIrValue),
+        ("dimension", int_param(1)),
+    ]))
+    .unwrap_err();
+    assert_eq!(
+        bad_dimension.message(),
+        "iota dimension must be between 0 and len(shape), got dimension=1 for shape=(3,)"
+    );
+    assert_eq!(iota_p().name().unwrap(), "iota");
 }

@@ -222,25 +222,49 @@ fn select_rules_match_the_source() {
          but case shape (2,)."
     );
 
-    let non_bool = select_abstract_eval(&[
+    // Integer predicates are accepted; float predicates are not.
+    let integer_pred = select_abstract_eval(&[
         &aval(&[2], DType::Int32, false),
+        &aval(&[2], DType::Float32, false),
+        &aval(&[2], DType::Float32, false),
+    ])
+    .unwrap();
+    assert_eq!(integer_pred.comparison().unwrap().dtype, DType::Float32);
+
+    let non_bool = select_abstract_eval(&[
+        &aval(&[2], DType::Float32, false),
         &aval(&[2], DType::Float32, false),
         &aval(&[2], DType::Float32, false),
     ])
     .unwrap_err();
     assert_eq!(
         non_bool.message(),
-        "select does not accept dtype int32 at position 0."
+        "select `which` must be boolean or integer type, got float32."
     );
 
-    // The source takes the first case dtype; case dtypes are not required to match.
+    let bool_too_many = select_abstract_eval(&[
+        &scalar_pred,
+        &aval(&[2], DType::Float32, false),
+        &aval(&[2], DType::Float32, false),
+        &aval(&[2], DType::Float32, false),
+    ])
+    .unwrap_err();
+    assert_eq!(
+        bool_too_many.message(),
+        "select with boolean `which` cannot have > 2 cases."
+    );
+
     let mixed_cases = select_abstract_eval(&[
         &scalar_pred,
         &aval(&[2], DType::Float32, false),
         &aval(&[2], DType::Int32, false),
     ])
-    .unwrap();
-    assert_eq!(mixed_cases.comparison().unwrap().dtype, DType::Float32);
+    .unwrap_err();
+    assert!(
+        mixed_cases
+            .message()
+            .starts_with("lax.select requires arguments to have the same dtypes")
+    );
 }
 
 #[test]
@@ -378,5 +402,5 @@ fn primitive_bindings_carry_source_names() {
     assert_eq!(and_p().name().unwrap(), "and");
     assert_eq!(not_p().name().unwrap(), "not");
     assert_eq!(abs_p().name().unwrap(), "abs");
-    assert_eq!(select_p().name().unwrap(), "select");
+    assert_eq!(select_p().name().unwrap(), "select_n");
 }
