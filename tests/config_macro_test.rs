@@ -37,6 +37,15 @@ struct StringEnumOptions {
     display_calls: Arc<AtomicUsize>,
     fail_contains: bool,
     fail_display: bool,
+    drop_counter: Option<Arc<AtomicUsize>>,
+}
+
+impl Drop for StringEnumOptions {
+    fn drop(&mut self) {
+        if let Some(counter) = &self.drop_counter {
+            counter.fetch_add(1, Ordering::SeqCst);
+        }
+    }
 }
 
 impl SourceEnumOptions<Value> for StringEnumOptions {
@@ -168,13 +177,13 @@ impl SourceNumericValue for Value {
 }
 
 impl SourceStringValue for Value {
-    fn source_string_input(&self) -> SourceStringInput {
+    fn source_string_input(&self) -> SourceStringInput<'_> {
         match self {
             Value::None => SourceStringInput::None,
-            Value::String(value) => SourceStringInput::ExactString(value.clone()),
+            Value::String(value) => SourceStringInput::ExactString(value),
             Value::Promotion(value) => SourceStringInput::StringSubclass(match value {
-                NumpyDtypePromotion::Standard => "standard".into(),
-                NumpyDtypePromotion::Strict => "strict".into(),
+                NumpyDtypePromotion::Standard => "standard",
+                NumpyDtypePromotion::Strict => "strict",
             }),
             Value::Bool(_)
             | Value::Int(_)
@@ -426,16 +435,19 @@ fn parser_macros_match_direct_calls_and_errors() {
     let direct_validator_calls = Arc::new(AtomicUsize::new(0));
     let direct_contains_calls = Arc::new(AtomicUsize::new(0));
     let direct_display_calls = Arc::new(AtomicUsize::new(0));
+    let direct_drop_counter = Arc::new(AtomicUsize::new(0));
+    let direct_options = StringEnumOptions {
+        allowed: vec!["yes".into()],
+        display: "['yes']".into(),
+        contains_calls: Arc::clone(&direct_contains_calls),
+        display_calls: Arc::clone(&direct_display_calls),
+        fail_contains: false,
+        fail_display: false,
+        drop_counter: Some(Arc::clone(&direct_drop_counter)),
+    };
     let direct_result = enum_string_state_parser_with_validator::<Provider, _, _>(
         Value::String("yes".into()),
-        StringEnumOptions {
-            allowed: vec!["yes".into()],
-            display: "['yes']".into(),
-            contains_calls: Arc::clone(&direct_contains_calls),
-            display_calls: Arc::clone(&direct_display_calls),
-            fail_contains: false,
-            fail_display: false,
-        },
+        &direct_options,
         {
             let calls = Arc::clone(&direct_validator_calls);
             move |_| {
@@ -448,17 +460,19 @@ fn parser_macros_match_direct_calls_and_errors() {
     let macro_validator_calls = Arc::new(AtomicUsize::new(0));
     let macro_contains_calls = Arc::new(AtomicUsize::new(0));
     let macro_display_calls = Arc::new(AtomicUsize::new(0));
+    let macro_options = StringEnumOptions {
+        allowed: vec!["yes".into()],
+        display: "['yes']".into(),
+        contains_calls: Arc::clone(&macro_contains_calls),
+        display_calls: Arc::clone(&macro_display_calls),
+        fail_contains: false,
+        fail_display: false,
+        drop_counter: None,
+    };
     let macro_result = jax::macros::_src::config::enum_string_state_parser_with_validator!(
         Provider;
         Value::String("yes".into()),
-        StringEnumOptions {
-            allowed: vec!["yes".into()],
-            display: "['yes']".into(),
-            contains_calls: Arc::clone(&macro_contains_calls),
-            display_calls: Arc::clone(&macro_display_calls),
-            fail_contains: false,
-            fail_display: false,
-        },
+        &macro_options,
         {
             let calls = Arc::clone(&macro_validator_calls);
             move |_| {
@@ -473,21 +487,30 @@ fn parser_macros_match_direct_calls_and_errors() {
     assert_eq!(macro_validator_calls.load(Ordering::SeqCst), 1);
     assert_eq!(direct_contains_calls.load(Ordering::SeqCst), 1);
     assert_eq!(direct_display_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(direct_drop_counter.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        enum_string_state_parser::<Provider, _>(Value::String("yes".into()), &direct_options)
+            .unwrap(),
+        Value::String("yes".into())
+    );
+    assert_eq!(direct_drop_counter.load(Ordering::SeqCst), 0);
+    drop(direct_options);
+    assert_eq!(direct_drop_counter.load(Ordering::SeqCst), 1);
 
     let membership_contains_calls = Arc::new(AtomicUsize::new(0));
     let membership_display_calls = Arc::new(AtomicUsize::new(0));
-    let membership_error = enum_string_state_parser::<Provider, _>(
-        Value::String("no".into()),
-        StringEnumOptions {
-            allowed: vec!["yes".into()],
-            display: "['yes']".into(),
-            contains_calls: Arc::clone(&membership_contains_calls),
-            display_calls: Arc::clone(&membership_display_calls),
-            fail_contains: false,
-            fail_display: false,
-        },
-    )
-    .unwrap_err();
+    let membership_options = StringEnumOptions {
+        allowed: vec!["yes".into()],
+        display: "['yes']".into(),
+        contains_calls: Arc::clone(&membership_contains_calls),
+        display_calls: Arc::clone(&membership_display_calls),
+        fail_contains: false,
+        fail_display: false,
+        drop_counter: None,
+    };
+    let membership_error =
+        enum_string_state_parser::<Provider, _>(Value::String("no".into()), &membership_options)
+            .unwrap_err();
     assert_eq!(
         membership_error.to_string(),
         "new enum value must be in ['yes'], got no of type <class 'str'>."
@@ -497,16 +520,18 @@ fn parser_macros_match_direct_calls_and_errors() {
 
     let type_contains_calls = Arc::new(AtomicUsize::new(0));
     let type_display_calls = Arc::new(AtomicUsize::new(0));
+    let type_options = StringEnumOptions {
+        allowed: vec!["strict".into()],
+        display: "['strict']".into(),
+        contains_calls: Arc::clone(&type_contains_calls),
+        display_calls: Arc::clone(&type_display_calls),
+        fail_contains: false,
+        fail_display: false,
+        drop_counter: None,
+    };
     let type_error = enum_string_state_parser::<Provider, _>(
         Value::Promotion(NumpyDtypePromotion::Strict),
-        StringEnumOptions {
-            allowed: vec!["strict".into()],
-            display: "['strict']".into(),
-            contains_calls: Arc::clone(&type_contains_calls),
-            display_calls: Arc::clone(&type_display_calls),
-            fail_contains: false,
-            fail_display: false,
-        },
+        &type_options,
     )
     .unwrap_err();
     assert_eq!(
@@ -518,36 +543,34 @@ fn parser_macros_match_direct_calls_and_errors() {
 
     let none_contains_calls = Arc::new(AtomicUsize::new(0));
     let none_display_calls = Arc::new(AtomicUsize::new(0));
+    let none_options = StringEnumOptions {
+        allowed: vec![],
+        display: "display-failure-is-skipped".into(),
+        contains_calls: Arc::clone(&none_contains_calls),
+        display_calls: Arc::clone(&none_display_calls),
+        fail_contains: true,
+        fail_display: true,
+        drop_counter: None,
+    };
     assert_eq!(
-        optional_enum_string_state_parser::<Provider, _>(
-            Value::None,
-            StringEnumOptions {
-                allowed: vec![],
-                display: "display-failure-is-skipped".into(),
-                contains_calls: Arc::clone(&none_contains_calls),
-                display_calls: Arc::clone(&none_display_calls),
-                fail_contains: true,
-                fail_display: true,
-            },
-        )
-        .unwrap(),
+        optional_enum_string_state_parser::<Provider, _>(Value::None, &none_options,).unwrap(),
         Value::None
     );
     assert_eq!(none_contains_calls.load(Ordering::SeqCst), 0);
     assert_eq!(none_display_calls.load(Ordering::SeqCst), 0);
 
-    let failed_contains = enum_string_state_parser::<Provider, _>(
-        Value::String("yes".into()),
-        StringEnumOptions {
-            allowed: vec!["yes".into()],
-            display: "display-skipped".into(),
-            contains_calls: Arc::new(AtomicUsize::new(0)),
-            display_calls: Arc::new(AtomicUsize::new(0)),
-            fail_contains: true,
-            fail_display: true,
-        },
-    )
-    .unwrap_err();
+    let failed_options = StringEnumOptions {
+        allowed: vec!["yes".into()],
+        display: "display-skipped".into(),
+        contains_calls: Arc::new(AtomicUsize::new(0)),
+        display_calls: Arc::new(AtomicUsize::new(0)),
+        fail_contains: true,
+        fail_display: true,
+        drop_counter: None,
+    };
+    let failed_contains =
+        enum_string_state_parser::<Provider, _>(Value::String("yes".into()), &failed_options)
+            .unwrap_err();
     assert_eq!(failed_contains.to_string(), "options contains failed");
 
     let validator_calls = Arc::new(AtomicUsize::new(0));

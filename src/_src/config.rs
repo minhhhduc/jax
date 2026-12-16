@@ -1038,16 +1038,16 @@ where
     }
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub enum SourceStringInput {
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceStringInput<'a> {
     None,
-    ExactString(String),
-    StringSubclass(String),
+    ExactString(&'a str),
+    StringSubclass(&'a str),
     Other,
 }
 
 pub trait SourceStringValue {
-    fn source_string_input(&self) -> SourceStringInput;
+    fn source_string_input(&self) -> SourceStringInput<'_>;
     fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError>;
 }
 
@@ -1099,25 +1099,25 @@ where
 
 pub fn enum_string_state_parser<P, O>(
     value: P::Value,
-    options: O,
+    options: &O,
 ) -> Result<P::Value, ConfigParseError>
 where
     P: NativeConfigProvider,
     P::Value: SourceStringValue,
-    O: SourceEnumOptions<P::Value>,
+    O: SourceEnumOptions<P::Value> + ?Sized,
 {
     enum_string_state_parser_with_validator::<P, O, _>(value, options, |_| Ok(()))
 }
 
 pub fn enum_string_state_parser_with_validator<P, O, F>(
     value: P::Value,
-    options: O,
+    options: &O,
     validator: F,
 ) -> Result<P::Value, ConfigParseError>
 where
     P: NativeConfigProvider,
     P::Value: SourceStringValue,
-    O: SourceEnumOptions<P::Value>,
+    O: SourceEnumOptions<P::Value> + ?Sized,
     F: FnOnce(&P::Value) -> Result<(), ConfigParseError>,
 {
     let input = value.source_string_input();
@@ -1135,12 +1135,12 @@ where
 
 pub fn optional_enum_string_state_parser<P, O>(
     value: P::Value,
-    options: O,
+    options: &O,
 ) -> Result<P::Value, ConfigParseError>
 where
     P: NativeConfigProvider,
     P::Value: SourceStringValue,
-    O: SourceEnumOptions<P::Value>,
+    O: SourceEnumOptions<P::Value> + ?Sized,
 {
     let input = value.source_string_input();
     if matches!(input, SourceStringInput::None) {

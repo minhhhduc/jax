@@ -46,7 +46,7 @@ impl SourceEnumOptions<NativeConfigValue> for NativeEnumOptions {
         let SourceStringInput::ExactString(value) = value.source_string_input() else {
             return Ok(false);
         };
-        Ok(self.values.iter().any(|candidate| candidate == &value))
+        Ok(self.values.iter().any(|candidate| candidate == value))
     }
 
     fn source_display(&self) -> Result<String, ConfigParseError> {
@@ -493,7 +493,7 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     let text = NativeConfigValue::string("native");
     assert_eq!(
         text.source_string_input(),
-        SourceStringInput::ExactString("native".to_owned())
+        SourceStringInput::ExactString("native")
     );
     assert_eq!(
         string_state_parser::<ConfigNativeProvider>(text.clone())
@@ -527,7 +527,7 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     let promotion_string = NativeConfigValue::from(NumpyDtypePromotion::Standard);
     assert_eq!(
         promotion_string.source_string_input(),
-        SourceStringInput::StringSubclass("standard".to_owned())
+        SourceStringInput::StringSubclass("standard")
     );
     assert_eq!(
         string_state_parser::<ConfigNativeProvider>(promotion_string.clone())
@@ -540,17 +540,18 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         display: "['native']".to_owned(),
     };
     assert_eq!(
-        enum_string_state_parser::<ConfigNativeProvider, _>(text.clone(), native_options)
+        enum_string_state_parser::<ConfigNativeProvider, _>(text.clone(), &native_options)
             .unwrap()
             .identity(),
         text.identity()
     );
+    let promotion_options = NativeEnumOptions {
+        values: vec!["standard".to_owned()],
+        display: "['standard']".to_owned(),
+    };
     let promotion_error = enum_string_state_parser::<ConfigNativeProvider, _>(
         promotion_string.clone(),
-        NativeEnumOptions {
-            values: vec!["standard".to_owned()],
-            display: "['standard']".to_owned(),
-        },
+        &promotion_options,
     )
     .expect_err("StrEnum subclasses are rejected by enum_state");
     assert_eq!(
@@ -558,26 +559,28 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         "new enum value must be in ['standard'], got standard of type <enum 'NumpyDtypePromotion'>."
     );
     let optional_none = NativeConfigValue::none();
+    let optional_options = NativeEnumOptions {
+        values: vec![],
+        display: "options-display".to_owned(),
+    };
     assert_eq!(
         optional_enum_string_state_parser::<ConfigNativeProvider, _>(
             optional_none.clone(),
-            NativeEnumOptions {
-                values: vec![],
-                display: "options-display".to_owned(),
-            },
+            &optional_options,
         )
         .unwrap()
         .identity(),
         optional_none.identity()
     );
     let mut string_validator_called = false;
+    let validator_options = NativeEnumOptions {
+        values: vec!["native".to_owned()],
+        display: "['native']".to_owned(),
+    };
     assert_eq!(
         enum_string_state_parser_with_validator::<ConfigNativeProvider, _, _>(
             text.clone(),
-            NativeEnumOptions {
-                values: vec!["native".to_owned()],
-                display: "['native']".to_owned(),
-            },
+            &validator_options,
             |_| {
                 string_validator_called = true;
                 Ok(())
