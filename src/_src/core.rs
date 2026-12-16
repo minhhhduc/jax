@@ -12,7 +12,7 @@ use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, OnceLock, RwLock, Weak};
+use std::sync::{Arc, LazyLock, OnceLock, RwLock, Weak};
 
 use indexmap::IndexMap;
 use num_bigint::BigInt;
@@ -9125,5 +9125,422 @@ impl Hash for ShapeDtypeStruct {
         }
         self.weak_type.hash(state);
         self.is_ref.hash(state);
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Ref values (source `Ref`, `ArrayRefImpl`, ref primitives)
+// ---------------------------------------------------------------------------
+
+/// Source `RefMeta.__instancecheck__` support: a value is a ref when it is a
+/// `Ref` or its aval is an `AbstractRef`.
+pub fn is_ref_like(value: &CoreIrValue, aval: &AbstractValueRef) -> bool {
+    (&**value as &dyn Any).is::<Ref>() || aval.ref_parts().is_some()
+}
+
+/// Source `ArrayRefImpl`: a low-level ref buffer.
+#[derive(Clone, Debug)]
+pub struct ArrayRefImpl {
+    aval: AbstractValueRef,
+    buffer: CoreIrValue,
+}
+
+impl ArrayRefImpl {
+    /// Source `ArrayRefImpl.__init__` (validates a shaped inner aval).
+    pub fn new(aval: AbstractValueRef, buffer: CoreIrValue) -> Result<Self, SourceError> {
+        let shaped = aval
+            .ref_parts()
+            .and_then(|(inner, _)| inner.comparison().map(|_| inner))
+            .is_some();
+        if !shaped {
+            return Err(SourceError::new(
+                SourceErrorClass::AssertionError,
+                "ArrayRefImpl requires a Ref aval with a shaped inner aval",
+            ));
+        }
+        Ok(Self { aval, buffer })
+    }
+
+    pub fn aval(&self) -> &AbstractValueRef {
+        &self.aval
+    }
+
+    pub fn buffer(&self) -> &CoreIrValue {
+        &self.buffer
+    }
+}
+
+/// Source `Ref._refs`: provider-owned high refs or a low-level buffer.
+#[derive(Clone, Debug)]
+pub enum RefRefs {
+    High(CoreIrValue),
+    Low(ArrayRefImpl),
+}
+
+/// Source `Ref`: a mutable array reference value.
+#[derive(Clone, Debug)]
+pub struct Ref {
+    aval: AbstractValueRef,
+    refs: RefRefs,
+}
+
+impl Ref {
+    /// Source `Ref.__init__` (asserts an `AbstractRef` aval).
+    pub fn new(aval: AbstractValueRef, refs: RefRefs) -> Result<Self, SourceError> {
+        if aval.ref_parts().is_none() {
+            return Err(SourceError::new(
+                SourceErrorClass::AssertionError,
+                "Ref requires an AbstractRef aval",
+            ));
+        }
+        Ok(Self { aval, refs })
+    }
+
+    pub fn aval(&self) -> &AbstractValueRef {
+        &self.aval
+    }
+
+    pub fn refs(&self) -> &RefRefs {
+        &self.refs
+    }
+
+    /// Source `shape`.
+    pub fn shape(&self) -> Result<Vec<BigInt>, SourceError> {
+        self.aval
+            .ref_parts()
+            .and_then(|(inner, _)| inner.comparison())
+            .map(|comparison| comparison.shape)
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::AttributeError,
+                    format!("{} has no `shape`.", self.repr()),
+                )
+            })
+    }
+
+    /// Source `dtype`.
+    pub fn dtype(&self) -> Result<DType, SourceError> {
+        self.aval
+            .ref_parts()
+            .and_then(|(inner, _)| inner.comparison())
+            .map(|comparison| comparison.dtype)
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::AttributeError,
+                    format!("{} has no `dtype`.", self.repr()),
+                )
+            })
+    }
+
+    /// Source `ndim`.
+    pub fn ndim(&self) -> Result<usize, SourceError> {
+        Ok(self.shape()?.len())
+    }
+
+    /// Source `size`.
+    pub fn size(&self) -> Result<BigInt, SourceError> {
+        Ok(self.shape()?.iter().product())
+    }
+
+    /// Source `__repr__`.
+    pub fn repr(&self) -> String {
+        if self.aval.is_high() {
+            let refs = match &self.refs {
+                RefRefs::High(value) => value_source_repr(value),
+                RefRefs::Low(value) => value_source_repr(value.buffer()),
+            };
+            return format!("Ref({refs})");
+        }
+        let buffer = match &self.refs {
+            RefRefs::Low(value) => value_source_repr(value.buffer()),
+            RefRefs::High(value) => value_source_repr(value),
+        };
+        format!("Ref{}", buffer.get(5..).unwrap_or(&buffer))
+    }
+
+    /// Source `__getitem__`; needs the ref primitives and traces.
+    pub fn getitem(&self, _idx: Option<&[CoreIrValue]>) -> Result<CoreIrValue, CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "ref_get",
+        })
+    }
+
+    /// Source `__setitem__`.
+    pub fn setitem(
+        &self,
+        _idx: Option<&[CoreIrValue]>,
+        _value: CoreIrValue,
+    ) -> Result<(), CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "ref_set",
+        })
+    }
+
+    /// Source `addupdate`.
+    pub fn addupdate(
+        &self,
+        _value: CoreIrValue,
+        _idx: Option<&[CoreIrValue]>,
+    ) -> Result<(), CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "ref_addupdate",
+        })
+    }
+
+    /// Source `__len__`.
+    pub fn len(&self) -> Result<BigInt, CoreIrError> {
+        self.shape()
+            .map_err(CoreIrError::Source)?
+            .first()
+            .cloned()
+            .ok_or_else(|| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "len() of unsized object",
+                ))
+            })
+    }
+
+    /// Source `sharding` (low-jax refs only).
+    pub fn sharding(&self) -> Result<CoreIrValue, CoreIrError> {
+        match &self.refs {
+            RefRefs::Low(_) => Err(CoreIrError::UnsupportedProvider {
+                operation: "buffer.sharding",
+            }),
+            RefRefs::High(_) => Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::AttributeError,
+                "high refs have no `sharding`",
+            ))),
+        }
+    }
+
+    /// Source `format`.
+    pub fn format_error(&self) -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "buffer.format",
+        }
+    }
+
+    /// Source `committed`/`_committed`: refs are always committed.
+    pub fn committed(&self) -> bool {
+        true
+    }
+
+    /// Source `unsafe_buffer_pointer`.
+    pub fn unsafe_buffer_pointer(&self) -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "unsafe_buffer_pointer",
+        }
+    }
+
+    /// Source `at` (returns the ref-aval indexer).
+    pub fn at(&self) -> crate::_src::state::types::RefIndexer {
+        let value = Arc::new(self.clone()) as CoreIrValue;
+        let view = crate::_src::state::types::TransformedRef::new(
+            crate::_src::state::types::RefTarget::Single(value),
+            Vec::new(),
+        )
+        .expect("Ref values satisfy the single-ref contract");
+        crate::_src::state::types::RefIndexer { ref_or_view: view }
+    }
+}
+
+impl fmt::Display for Ref {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.repr())
+    }
+}
+
+/// Source `pytype_aval_mappings[Ref]`.
+pub fn register_ref_aval_mapping() {
+    use std::sync::Once;
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        register_pytype_aval_mapping::<Ref>(
+            "Ref",
+            Arc::new(|value: &CoreIrValue| {
+                let reference = (&**value as &dyn Any)
+                    .downcast_ref::<Ref>()
+                    .ok_or_else(|| {
+                        SourceError::new(
+                            SourceErrorClass::TypeError,
+                            "Ref abstractification received a different value type",
+                        )
+                    })?;
+                Ok(reference.aval().clone())
+            }),
+        );
+    });
+}
+
+/// Source `InternalMutableArrayEffect`.
+#[derive(Debug)]
+pub struct InternalMutableArrayEffect;
+
+impl crate::_src::effects::Effect for InternalMutableArrayEffect {}
+
+/// Source `internal_mutable_array_effect`.
+pub fn internal_mutable_array_effect() -> crate::_src::effects::EffectValue {
+    use crate::_src::effects::IntoEffectValue;
+    InternalMutableArrayEffect.into_effect_value()
+}
+
+/// Source effect registrations for the internal mutable-array effect.
+pub fn register_internal_mutable_array_effect() {
+    use std::any::TypeId;
+    use std::sync::Once;
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        crate::_src::effects::control_flow_allowed_effects
+            .add_type_id(TypeId::of::<InternalMutableArrayEffect>());
+        crate::_src::effects::remat_allowed_effects
+            .add_type_id(TypeId::of::<InternalMutableArrayEffect>());
+        crate::_src::effects::custom_derivatives_allowed_effects
+            .add_type_id(TypeId::of::<InternalMutableArrayEffect>());
+    });
+}
+
+static REF_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+    let primitive = Primitive::new("new_ref");
+    primitive.set_ref_primitive(true);
+    primitive.set_ref_allocating(true);
+    PrimitiveRef::new(primitive)
+});
+static EMPTY_REF_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+    let primitive = Primitive::new("empty_ref");
+    primitive.set_ref_primitive(true);
+    primitive.set_ref_allocating(true);
+    PrimitiveRef::new(primitive)
+});
+static FREE_REF_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+    let primitive = Primitive::new("free_ref");
+    primitive.set_multiple_results(true);
+    primitive.set_ref_primitive(true);
+    PrimitiveRef::new(primitive)
+});
+static FREEZE_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+    let primitive = Primitive::new("freeze");
+    primitive.set_ref_primitive(true);
+    PrimitiveRef::new(primitive)
+});
+static ACCUM_GRAD_IN_REF_P: LazyLock<PrimitiveRef> =
+    LazyLock::new(|| PrimitiveRef::new(Primitive::new("accum_grad_in_ref")));
+
+/// Source `ref_p`.
+pub fn ref_p() -> &'static PrimitiveRef {
+    &REF_P
+}
+
+/// Source `empty_ref_p`.
+pub fn empty_ref_p() -> &'static PrimitiveRef {
+    &EMPTY_REF_P
+}
+
+/// Source `free_ref_p`.
+pub fn free_ref_p() -> &'static PrimitiveRef {
+    &FREE_REF_P
+}
+
+/// Source `freeze_p`.
+pub fn freeze_p() -> &'static PrimitiveRef {
+    &FREEZE_P
+}
+
+/// Source `accum_grad_in_ref_p`.
+pub fn accum_grad_in_ref_p() -> &'static PrimitiveRef {
+    &ACCUM_GRAD_IN_REF_P
+}
+
+/// Source `_ref_abstract_eval`.
+pub fn ref_abstract_eval(
+    init_aval: &AbstractValueRef,
+    memory_space: Option<MemorySpace>,
+    kind: Option<CoreIrValue>,
+    pin: bool,
+) -> Result<(AbstractValueRef, Vec<crate::_src::effects::EffectValue>), SourceError> {
+    let _ = pin;
+    register_internal_mutable_array_effect();
+    let mut aval = init_aval.clone();
+    let mut memory_space = memory_space;
+    if let Some(comparison) = aval.comparison() {
+        if memory_space.is_none() && comparison.memory_space != MemorySpace::Device {
+            memory_space = Some(comparison.memory_space);
+        }
+        let updated = ShapedArray::new_with(
+            comparison.shape,
+            comparison.dtype,
+            false,
+            comparison.sharding,
+            comparison.manual_axis_type,
+            MemorySpace::Device,
+            comparison.layout,
+        );
+        aval = AbstractValueRef::new(updated);
+    }
+    let ref_aval = crate::_src::state::types::AbstractRef::new(aval, memory_space, kind)?;
+    Ok((
+        AbstractValueRef::new(ref_aval),
+        vec![internal_mutable_array_effect()],
+    ))
+}
+
+/// Source `_empty_ref_abstract_eval`.
+pub fn empty_ref_abstract_eval(
+    ty: &AbstractValueRef,
+    memory_space: Option<MemorySpace>,
+) -> Result<(AbstractValueRef, Vec<crate::_src::effects::EffectValue>), SourceError> {
+    register_internal_mutable_array_effect();
+    let mut ty = ty.clone();
+    if let Some(comparison) = ty.comparison()
+        && comparison.weak_type
+    {
+        ty = AbstractValueRef::new(ShapedArray::new_with(
+            comparison.shape,
+            comparison.dtype,
+            false,
+            comparison.sharding,
+            comparison.manual_axis_type,
+            comparison.memory_space,
+            comparison.layout,
+        ));
+    }
+    let ref_aval = crate::_src::state::types::AbstractRef::new(ty, memory_space, None)?;
+    Ok((
+        AbstractValueRef::new(ref_aval),
+        vec![internal_mutable_array_effect()],
+    ))
+}
+
+/// Source `freeze_abstract_eval`.
+pub fn freeze_abstract_eval(
+    ref_aval: &AbstractValueRef,
+) -> Result<(AbstractValueRef, Vec<crate::_src::effects::EffectValue>), SourceError> {
+    register_internal_mutable_array_effect();
+    let (inner, _) = ref_aval.ref_parts().ok_or_else(|| {
+        SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "freeze requires a Ref aval, got {}",
+                ref_aval.source_repr().unwrap_or_default()
+            ),
+        )
+    })?;
+    Ok((inner, vec![internal_mutable_array_effect()]))
+}
+
+/// Source `accum_grad_in_ref`: identity implementation and abstract eval.
+pub fn accum_grad_in_ref(value: CoreIrValue) -> CoreIrValue {
+    value
+}
+
+/// Source `_free_ref_abstract_eval`.
+pub fn free_ref_abstract_eval() -> Vec<crate::_src::effects::EffectValue> {
+    Vec::new()
+}
+
+/// Source `_ref_impl`: creating host refs needs `device_put`/`lax`.
+pub fn new_ref_impl_error() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "ref_p implementation",
     }
 }
