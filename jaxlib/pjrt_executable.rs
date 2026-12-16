@@ -11,7 +11,9 @@ use core::ptr::{self, NonNull};
 use std::cell::Cell;
 use std::collections::HashSet;
 
-use crate::pjrt_buffer::{PJRT_Buffer, PjrtBuffer, PjrtBufferError, PjrtBufferOperations};
+use crate::pjrt_buffer::{
+    PJRT_Buffer, PjrtBuffer, PjrtBufferError, PjrtBufferOperations, PjrtBufferType,
+};
 use crate::pjrt_c_api::PJRT_API_PREFIX_SIZE;
 use crate::pjrt_client::{PJRT_Client, PjrtClient, PjrtClientError, PjrtClientSlot};
 use crate::pjrt_error::{PJRT_Error, PJRT_Extension_Base};
@@ -118,6 +120,27 @@ executable_metadata_args!(PJRT_Executable_NumOutputs_Args, num_outputs);
 
 #[repr(C)]
 #[derive(Debug)]
+pub struct PJRT_Executable_OutputElementTypes_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub executable: *mut PJRT_Executable,
+    pub output_types: *mut i32,
+    pub num_output_types: usize,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Executable_OutputDimensions_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub executable: *mut PJRT_Executable,
+    pub num_outputs: usize,
+    pub dims: *const i64,
+    pub dim_sizes: *const usize,
+}
+
+#[repr(C)]
+#[derive(Debug)]
 pub struct PJRT_ExecuteOptions {
     pub struct_size: usize,
     pub extension_start: *mut PJRT_Extension_Base,
@@ -183,6 +206,12 @@ type PJRT_Executable_NumPartitions =
 type PJRT_Executable_NumOutputs =
     unsafe extern "C" fn(*mut PJRT_Executable_NumOutputs_Args) -> *mut PJRT_Error;
 #[allow(non_camel_case_types)]
+type PJRT_Executable_OutputElementTypes =
+    unsafe extern "C" fn(*mut PJRT_Executable_OutputElementTypes_Args) -> *mut PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Executable_OutputDimensions =
+    unsafe extern "C" fn(*mut PJRT_Executable_OutputDimensions_Args) -> *mut PJRT_Error;
+#[allow(non_camel_case_types)]
 type PJRT_LoadedExecutable_Execute =
     unsafe extern "C" fn(*mut PJRT_LoadedExecutable_Execute_Args) -> *mut PJRT_Error;
 
@@ -204,6 +233,10 @@ pub const PJRT_EXECUTABLE_NUM_PARTITIONS_ARGS_SIZE: usize =
     offset_of!(PJRT_Executable_NumPartitions_Args, num_partitions) + size_of::<usize>();
 pub const PJRT_EXECUTABLE_NUM_OUTPUTS_ARGS_SIZE: usize =
     offset_of!(PJRT_Executable_NumOutputs_Args, num_outputs) + size_of::<usize>();
+pub const PJRT_EXECUTABLE_OUTPUT_ELEMENT_TYPES_ARGS_SIZE: usize =
+    offset_of!(PJRT_Executable_OutputElementTypes_Args, num_output_types) + size_of::<usize>();
+pub const PJRT_EXECUTABLE_OUTPUT_DIMENSIONS_ARGS_SIZE: usize =
+    offset_of!(PJRT_Executable_OutputDimensions_Args, dim_sizes) + size_of::<*const usize>();
 pub const PJRT_EXECUTE_OPTIONS_SIZE: usize =
     offset_of!(PJRT_ExecuteOptions, num_custom_options) + size_of::<usize>();
 pub const PJRT_LOADED_EXECUTABLE_EXECUTE_ARGS_SIZE: usize =
@@ -220,6 +253,10 @@ pub const PJRT_EXECUTABLE_NUM_PARTITIONS_SLOT_OFFSET: usize =
     PJRT_API_PREFIX_SIZE + 43 * size_of::<usize>();
 pub const PJRT_EXECUTABLE_NUM_OUTPUTS_SLOT_OFFSET: usize =
     PJRT_API_PREFIX_SIZE + 44 * size_of::<usize>();
+pub const PJRT_EXECUTABLE_OUTPUT_ELEMENT_TYPES_SLOT_OFFSET: usize =
+    PJRT_API_PREFIX_SIZE + 90 * size_of::<usize>();
+pub const PJRT_EXECUTABLE_OUTPUT_DIMENSIONS_SLOT_OFFSET: usize =
+    PJRT_API_PREFIX_SIZE + 91 * size_of::<usize>();
 pub const PJRT_LOADED_EXECUTABLE_GET_EXECUTABLE_SLOT_OFFSET: usize =
     PJRT_API_PREFIX_SIZE + 51 * size_of::<usize>();
 pub const PJRT_LOADED_EXECUTABLE_EXECUTE_SLOT_OFFSET: usize =
@@ -455,6 +492,141 @@ impl PjrtExecutable {
             },
             |args| args.num_outputs,
         )
+    }
+
+    /// Copy the output element-type metadata while the foreign executable is
+    /// live.  The PJRT producer owns the returned array, so no foreign pointer
+    /// is retained by the Rust result.
+    pub fn output_element_types(&self) -> Result<Vec<PjrtBufferType>, PjrtExecutableError> {
+        self.ensure_live("executable_output_element_types")?;
+        let operation: PJRT_Executable_OutputElementTypes = unsafe {
+            self.client.read_extra_slot(
+                PJRT_EXECUTABLE_OUTPUT_ELEMENT_TYPES_SLOT_OFFSET,
+                PjrtClientSlot::ExecutableOutputElementTypes,
+            )
+        }?;
+        let executable = self.as_ptr();
+        let mut args = PJRT_Executable_OutputElementTypes_Args {
+            struct_size: PJRT_EXECUTABLE_OUTPUT_ELEMENT_TYPES_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            executable,
+            output_types: ptr::null_mut(),
+            num_output_types: 0,
+        };
+        self.client
+            .call_operation(operation, &mut args, "executable_output_element_types")
+            .map_err(PjrtExecutableError::Client)?;
+        if args.num_output_types > 0 && args.output_types.is_null() {
+            return Err(PjrtExecutableError::InvalidOutput {
+                operation: "executable_output_element_types",
+                detail: "null output type array",
+            });
+        }
+        let mut output_types = Vec::new();
+        output_types
+            .try_reserve_exact(args.num_output_types)
+            .map_err(|_| PjrtExecutableError::InvalidOutput {
+                operation: "executable_output_element_types",
+                detail: "output type count cannot be allocated",
+            })?;
+        // SAFETY: PJRT success guarantees `output_types` points to at least
+        // `num_output_types` enum values for the duration of this call. The
+        // values are copied immediately and each discriminant is checked.
+        let raw_types =
+            unsafe { std::slice::from_raw_parts(args.output_types, args.num_output_types) };
+        for &raw in raw_types {
+            if !(0..=33).contains(&raw) {
+                return Err(PjrtExecutableError::InvalidOutput {
+                    operation: "executable_output_element_types",
+                    detail: "invalid output element type",
+                });
+            }
+            // SAFETY: PjrtBufferType is repr(i32) with every discriminant in
+            // the checked inclusive range represented by the pinned header.
+            output_types.push(unsafe { std::mem::transmute::<i32, PjrtBufferType>(raw) });
+        }
+        Ok(output_types)
+    }
+
+    /// Copy output shapes, retaining dynamic dimensions as signed PJRT values.
+    pub fn output_dimensions(&self) -> Result<Vec<Vec<i64>>, PjrtExecutableError> {
+        self.ensure_live("executable_output_dimensions")?;
+        let operation: PJRT_Executable_OutputDimensions = unsafe {
+            self.client.read_extra_slot(
+                PJRT_EXECUTABLE_OUTPUT_DIMENSIONS_SLOT_OFFSET,
+                PjrtClientSlot::ExecutableOutputDimensions,
+            )
+        }?;
+        let executable = self.as_ptr();
+        let mut args = PJRT_Executable_OutputDimensions_Args {
+            struct_size: PJRT_EXECUTABLE_OUTPUT_DIMENSIONS_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            executable,
+            num_outputs: 0,
+            dims: ptr::null(),
+            dim_sizes: ptr::null(),
+        };
+        self.client
+            .call_operation(operation, &mut args, "executable_output_dimensions")
+            .map_err(PjrtExecutableError::Client)?;
+        if args.num_outputs > 0 && args.dim_sizes.is_null() {
+            return Err(PjrtExecutableError::InvalidOutput {
+                operation: "executable_output_dimensions",
+                detail: "null output dimension-size array",
+            });
+        }
+        let sizes = if args.num_outputs == 0 {
+            &[][..]
+        } else {
+            // SAFETY: PJRT success guarantees one size entry per output.
+            unsafe { std::slice::from_raw_parts(args.dim_sizes, args.num_outputs) }
+        };
+        let total_dims = sizes
+            .iter()
+            .try_fold(0usize, |total, &size| total.checked_add(size).ok_or(()))
+            .map_err(|_| PjrtExecutableError::InvalidOutput {
+                operation: "executable_output_dimensions",
+                detail: "dimension count overflows usize",
+            })?;
+        if total_dims > 0 && args.dims.is_null() {
+            return Err(PjrtExecutableError::InvalidOutput {
+                operation: "executable_output_dimensions",
+                detail: "null dimensions array",
+            });
+        }
+        let dims = if total_dims == 0 {
+            &[][..]
+        } else {
+            // SAFETY: PJRT success guarantees the concatenated dimension list
+            // has the checked sum of all per-output dimension sizes.
+            unsafe { std::slice::from_raw_parts(args.dims, total_dims) }
+        };
+        let mut outputs = Vec::new();
+        outputs.try_reserve_exact(args.num_outputs).map_err(|_| {
+            PjrtExecutableError::InvalidOutput {
+                operation: "executable_output_dimensions",
+                detail: "output count cannot be allocated",
+            }
+        })?;
+        let mut offset = 0usize;
+        for &size in sizes {
+            let end = offset
+                .checked_add(size)
+                .ok_or(PjrtExecutableError::InvalidOutput {
+                    operation: "executable_output_dimensions",
+                    detail: "dimension count overflows usize",
+                })?;
+            let shape = &dims[offset..end];
+            if shape.iter().any(|&dimension| dimension < 0) {
+                return Err(PjrtExecutableError::InvalidOutput {
+                    operation: "executable_output_dimensions",
+                    detail: "negative output dimension",
+                });
+            }
+            outputs.push(shape.to_vec());
+            offset = end;
+        }
+        Ok(outputs)
     }
 }
 
