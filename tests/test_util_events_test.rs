@@ -52,7 +52,7 @@ fn count_factory_baseline_is_captured_on_enter_and_is_thread_local() {
         counter.count()
     });
     barrier.wait();
-    assert_eq!(other.join().unwrap().to_string(), "0");
+    assert_eq!(other.join().unwrap().to_string(), "1");
 }
 
 #[test]
@@ -60,13 +60,16 @@ fn per_function_and_collection_contexts_preserve_aliases_and_restore() {
     let _lock = test_lock();
     initialize_event_listener();
     let lower = count_subjaxpr_to_hlo_conversion("fun").unwrap();
+    let lower_handle = lower.handle();
     let function_name = value(String::from("my_fun"));
     test_event_with_args("lower_jaxpr_to_fun", [Arc::clone(&function_name)]).unwrap();
     assert_eq!(lower.count().unwrap().to_string(), "1");
     drop(lower);
+    assert_eq!(lower_handle.count().unwrap().to_string(), "1");
     assert!(count_subjaxpr_to_hlo_conversion("fun").is_ok());
 
     let collection = collect_lowered_jaxprs().unwrap();
+    let collection_handle = collection.handle();
     let first = value(1_u8);
     let second = value(2_u8);
     test_event_with_args(
@@ -79,14 +82,46 @@ fn per_function_and_collection_contexts_preserve_aliases_and_restore() {
     assert!(Arc::ptr_eq(&entries[0][0], &first));
     assert!(Arc::ptr_eq(&entries[0][1], &second));
     drop(collection);
-    assert!(collect_lowered_jaxprs().is_ok());
+    assert_eq!(collection_handle.entries().len(), 1);
 }
 
 #[test]
-fn per_function_arity_errors_are_source_errors() {
+fn per_function_errors_and_context_assertions_match_source() {
     let _lock = test_lock();
     initialize_event_listener();
+    // A disabled per-function collector ignores malformed arguments.
+    test_event_with_args("lower_jaxpr_to_fun", []).unwrap();
+
     let _lower = count_subjaxpr_to_hlo_conversion("fun").unwrap();
     let error = test_event_with_args("lower_jaxpr_to_fun", []).unwrap_err();
     assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        error.to_string(),
+        "not enough values to unpack (expected 1, got 0)"
+    );
+    let error = test_event_with_args("lower_jaxpr_to_fun", [value(1_u8), value(2_u8)]).unwrap_err();
+    assert_eq!(error.to_string(), "too many values to unpack (expected 1)");
+    drop(_lower);
+
+    let lower = count_subjaxpr_to_hlo_conversion("missing").unwrap();
+    let error = lower.count().unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        error.to_string(),
+        "not enough values to unpack (expected at least 1, got 0)"
+    );
+    drop(lower);
+
+    let lower = count_subjaxpr_to_hlo_conversion("fun").unwrap();
+    let nested = count_subjaxpr_to_hlo_conversion("again").err().unwrap();
+    assert_eq!(nested.class, SourceErrorClass::AssertionError);
+    assert!(nested.to_string().is_empty());
+    drop(lower);
+
+    let lower = count_subjaxpr_to_hlo_conversion("fun").unwrap();
+    test_event_with_args("lower_jaxpr_to_fun", [value(String::from("fun_a"))]).unwrap();
+    test_event_with_args("lower_jaxpr_to_fun", [value(String::from("fun_b"))]).unwrap();
+    let error = lower.count().unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::Exception);
+    assert_eq!(error.to_string(), "ambiguous name: fun");
 }

@@ -760,6 +760,7 @@ pub fn gensym() -> GensymConstructor {
 /// Source error classes used by core's dynamic protocols.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SourceErrorClass {
+    Exception,
     TypeError,
     IndexError,
     ValueError,

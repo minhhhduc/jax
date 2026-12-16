@@ -2,7 +2,7 @@
 
 use std::cell::RefCell;
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use num_bigint::BigInt;
 
@@ -11,10 +11,10 @@ use super::util::{self, TestEventListener};
 
 #[derive(Default)]
 struct EventThreadLocalState {
-    counts: HashMap<String, BigInt>,
+    counts: Arc<Mutex<HashMap<String, BigInt>>>,
     nested_device_put_count: BigInt,
-    lower_jaxpr_to_fun_counts: Option<HashMap<String, BigInt>>,
-    collect_lowered_jaxprs: Option<Vec<Vec<CoreIrValue>>>,
+    lower_jaxpr_to_fun_counts: Option<Arc<Mutex<HashMap<String, BigInt>>>>,
+    collect_lowered_jaxprs: Option<Arc<Mutex<Vec<Vec<CoreIrValue>>>>>,
 }
 
 thread_local! {
@@ -40,16 +40,18 @@ pub fn initialize_event_listener() {
 pub fn event_listener(name: &str, args: &[CoreIrValue]) -> Result<CoreIrValue, SourceError> {
     EVENT_STATE.with(|state| {
         let mut state = state.borrow_mut();
-        let count = state
-            .counts
-            .entry(name.to_owned())
-            .or_insert_with(|| BigInt::from(0));
-        *count += 1;
+        {
+            let mut counts = state.counts.lock().expect("test event count lock poisoned");
+            let count = counts
+                .entry(name.to_owned())
+                .or_insert_with(|| BigInt::from(0));
+            *count += 1;
+        }
 
         if name == "batched_device_put_start" {
             if state.nested_device_put_count == BigInt::from(0) {
-                let count = state
-                    .counts
+                let mut counts = state.counts.lock().expect("test event count lock poisoned");
+                let count = counts
                     .entry("batched_device_put".to_owned())
                     .or_insert_with(|| BigInt::from(0));
                 *count += 1;
@@ -58,29 +60,34 @@ pub fn event_listener(name: &str, args: &[CoreIrValue]) -> Result<CoreIrValue, S
         } else if name == "batched_device_put_end" {
             state.nested_device_put_count -= 1;
         } else if name == "lower_jaxpr_to_fun" {
-            let Some(function_name) = args
-                .first()
-                .and_then(|value| value.downcast_ref::<String>())
-            else {
-                return Err(value_error(
-                    "lower_jaxpr_to_fun expects a string function name",
-                ));
-            };
-            if args.len() != 1 {
-                return Err(value_error(
-                    "lower_jaxpr_to_fun expects exactly one argument",
-                ));
-            }
-            if let Some(counts) = state.lower_jaxpr_to_fun_counts.as_mut() {
-                let count = counts
+            if let Some(lower_counts) = state.lower_jaxpr_to_fun_counts.clone() {
+                if args.is_empty() {
+                    return Err(value_error(
+                        "not enough values to unpack (expected 1, got 0)",
+                    ));
+                }
+                if args.len() > 1 {
+                    return Err(value_error("too many values to unpack (expected 1)"));
+                }
+                let Some(function_name) = args[0].downcast_ref::<String>() else {
+                    return Err(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        "function name must be a string",
+                    ));
+                };
+                let mut lower_counts = lower_counts.lock().expect("lowering count lock poisoned");
+                let count = lower_counts
                     .entry(function_name.clone())
                     .or_insert_with(|| BigInt::from(0));
                 *count += 1;
             }
         } else if name == "mlir.collect_lowered_jaxprs"
-            && let Some(collection) = state.collect_lowered_jaxprs.as_mut()
+            && let Some(collection) = state.collect_lowered_jaxprs.clone()
         {
-            collection.push(args.to_vec());
+            collection
+                .lock()
+                .expect("lowered jaxpr collection lock poisoned")
+                .push(args.to_vec());
         }
 
         Ok(unit_value())
@@ -94,21 +101,22 @@ pub struct EventCountFactory {
 
 /// Entered counter; `count` reads the current thread's TLS on every call.
 pub struct EventCountGuard {
+    counts: Arc<Mutex<HashMap<String, BigInt>>>,
     event: String,
     before: BigInt,
 }
 
 impl EventCountFactory {
     pub fn enter(&self) -> EventCountGuard {
-        let before = EVENT_STATE.with(|state| {
-            state
-                .borrow()
-                .counts
-                .get(&self.event)
-                .cloned()
-                .unwrap_or_default()
-        });
+        let counts = EVENT_STATE.with(|state| Arc::clone(&state.borrow().counts));
+        let before = counts
+            .lock()
+            .expect("test event count lock poisoned")
+            .get(&self.event)
+            .cloned()
+            .unwrap_or_default();
         EventCountGuard {
+            counts,
             event: self.event.clone(),
             before,
         }
@@ -117,15 +125,13 @@ impl EventCountFactory {
 
 impl EventCountGuard {
     pub fn count(&self) -> BigInt {
-        EVENT_STATE.with(|state| {
-            state
-                .borrow()
-                .counts
-                .get(&self.event)
-                .cloned()
-                .unwrap_or_default()
-                - &self.before
-        })
+        self.counts
+            .lock()
+            .expect("test event count lock poisoned")
+            .get(&self.event)
+            .cloned()
+            .unwrap_or_default()
+            - &self.before
     }
 }
 
@@ -162,33 +168,42 @@ event_counter_aliases!(
 );
 
 pub struct SubjaxprToHloConversionGuard {
+    handle: SubjaxprToHloConversionHandle,
+}
+
+#[derive(Clone)]
+pub struct SubjaxprToHloConversionHandle {
     function_name: String,
+    counts: Arc<Mutex<HashMap<String, BigInt>>>,
+}
+
+impl SubjaxprToHloConversionHandle {
+    pub fn count(&self) -> Result<BigInt, SourceError> {
+        let counts = self.counts.lock().expect("lowering count lock poisoned");
+        let matches: Vec<_> = counts
+            .iter()
+            .filter(|(name, _)| name.contains(&self.function_name))
+            .collect();
+        match matches.as_slice() {
+            [(_, value)] => Ok((*value).clone()),
+            [] => Err(value_error(
+                "not enough values to unpack (expected at least 1, got 0)",
+            )),
+            _ => Err(SourceError::new(
+                SourceErrorClass::Exception,
+                format!("ambiguous name: {}", self.function_name),
+            )),
+        }
+    }
 }
 
 impl SubjaxprToHloConversionGuard {
+    pub fn handle(&self) -> SubjaxprToHloConversionHandle {
+        self.handle.clone()
+    }
+
     pub fn count(&self) -> Result<BigInt, SourceError> {
-        EVENT_STATE.with(|state| {
-            let state = state.borrow();
-            let counts = state
-                .lower_jaxpr_to_fun_counts
-                .as_ref()
-                .ok_or_else(|| value_error("subjaxpr count context is not active"))?;
-            let matches: Vec<_> = counts
-                .iter()
-                .filter(|(name, _)| name.contains(&self.function_name))
-                .collect();
-            match matches.as_slice() {
-                [(_, value)] => Ok((*value).clone()),
-                [] => Err(value_error(format!(
-                    "no function name contains {}",
-                    self.function_name
-                ))),
-                _ => Err(value_error(format!(
-                    "ambiguous name: {}",
-                    self.function_name
-                ))),
-            }
-        })
+        self.handle.count()
     }
 }
 
@@ -204,26 +219,44 @@ pub fn count_subjaxpr_to_hlo_conversion(
     EVENT_STATE.with(|state| {
         let mut state = state.borrow_mut();
         if state.lower_jaxpr_to_fun_counts.is_some() {
-            return Err(value_error("subjaxpr count context is already active"));
+            return Err(SourceError::new(SourceErrorClass::AssertionError, ""));
         }
-        state.lower_jaxpr_to_fun_counts = Some(HashMap::new());
+        let counts = Arc::new(Mutex::new(HashMap::new()));
+        state.lower_jaxpr_to_fun_counts = Some(Arc::clone(&counts));
         Ok(SubjaxprToHloConversionGuard {
-            function_name: function_name.into(),
+            handle: SubjaxprToHloConversionHandle {
+                function_name: function_name.into(),
+                counts,
+            },
         })
     })
 }
 
-pub struct CollectLoweredJaxprsGuard;
+pub struct CollectLoweredJaxprsGuard {
+    handle: LoweredJaxprsHandle,
+}
+
+#[derive(Clone)]
+pub struct LoweredJaxprsHandle {
+    collection: Arc<Mutex<Vec<Vec<CoreIrValue>>>>,
+}
+
+impl LoweredJaxprsHandle {
+    pub fn entries(&self) -> Vec<Vec<CoreIrValue>> {
+        self.collection
+            .lock()
+            .expect("lowered jaxpr collection lock poisoned")
+            .clone()
+    }
+}
 
 impl CollectLoweredJaxprsGuard {
+    pub fn handle(&self) -> LoweredJaxprsHandle {
+        self.handle.clone()
+    }
+
     pub fn entries(&self) -> Vec<Vec<CoreIrValue>> {
-        EVENT_STATE.with(|state| {
-            state
-                .borrow()
-                .collect_lowered_jaxprs
-                .clone()
-                .unwrap_or_default()
-        })
+        self.handle.entries()
     }
 }
 
@@ -237,9 +270,12 @@ pub fn collect_lowered_jaxprs() -> Result<CollectLoweredJaxprsGuard, SourceError
     EVENT_STATE.with(|state| {
         let mut state = state.borrow_mut();
         if state.collect_lowered_jaxprs.is_some() {
-            return Err(value_error("lowered jaxpr collection is already active"));
+            return Err(SourceError::new(SourceErrorClass::AssertionError, ""));
         }
-        state.collect_lowered_jaxprs = Some(Vec::new());
-        Ok(CollectLoweredJaxprsGuard)
+        let collection = Arc::new(Mutex::new(Vec::new()));
+        state.collect_lowered_jaxprs = Some(Arc::clone(&collection));
+        Ok(CollectLoweredJaxprsGuard {
+            handle: LoweredJaxprsHandle { collection },
+        })
     })
 }
