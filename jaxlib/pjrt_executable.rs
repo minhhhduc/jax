@@ -3,7 +3,7 @@
 //! This module forwards caller-provided program and serialized compile-option
 //! bytes without constructing protobufs or selecting a compiler backend.
 
-use core::ffi::c_char;
+use core::ffi::{c_char, c_void};
 use core::fmt;
 use core::marker::PhantomData;
 use core::mem::{offset_of, size_of};
@@ -49,6 +49,12 @@ pub struct PJRT_LoadedExecutable {
 /// Opaque executable metadata object returned by a loaded executable.
 #[repr(C)]
 pub struct PJRT_Executable {
+    _private: [u8; 0],
+}
+
+/// Opaque serialized executable storage owned by the PJRT producer.
+#[repr(C)]
+pub struct PJRT_SerializedExecutable {
     _private: [u8; 0],
 }
 
@@ -99,6 +105,32 @@ pub struct PJRT_Executable_Destroy_Args {
     pub struct_size: usize,
     pub extension_start: *mut PJRT_Extension_Base,
     pub executable: *mut PJRT_Executable,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Executable_Serialize_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub executable: *const PJRT_Executable,
+    pub serialized_bytes: *const c_char,
+    pub serialized_bytes_size: usize,
+    pub serialized_executable: *mut PJRT_SerializedExecutable,
+    pub serialized_executable_deleter: Option<unsafe extern "C" fn(*mut PJRT_SerializedExecutable)>,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Executable_DeserializeAndLoad_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub client: *mut PJRT_Client,
+    pub serialized_executable: *const c_char,
+    pub serialized_executable_size: usize,
+    pub loaded_executable: *mut PJRT_LoadedExecutable,
+    pub overridden_serialized_compile_options: *const c_char,
+    pub overridden_serialized_compile_options_size: usize,
+    pub load_options: *mut c_void,
 }
 
 macro_rules! executable_metadata_args {
@@ -197,6 +229,12 @@ type PJRT_LoadedExecutable_GetExecutable =
 type PJRT_Executable_Destroy =
     unsafe extern "C" fn(*mut PJRT_Executable_Destroy_Args) -> *mut PJRT_Error;
 #[allow(non_camel_case_types)]
+type PJRT_Executable_Serialize =
+    unsafe extern "C" fn(*mut PJRT_Executable_Serialize_Args) -> *mut PJRT_Error;
+#[allow(non_camel_case_types)]
+type PJRT_Executable_DeserializeAndLoad =
+    unsafe extern "C" fn(*mut PJRT_Executable_DeserializeAndLoad_Args) -> *mut PJRT_Error;
+#[allow(non_camel_case_types)]
 type PJRT_Executable_NumReplicas =
     unsafe extern "C" fn(*mut PJRT_Executable_NumReplicas_Args) -> *mut PJRT_Error;
 #[allow(non_camel_case_types)]
@@ -227,6 +265,13 @@ pub const PJRT_LOADED_EXECUTABLE_GET_EXECUTABLE_ARGS_SIZE: usize =
         + size_of::<*mut PJRT_Executable>();
 pub const PJRT_EXECUTABLE_DESTROY_ARGS_SIZE: usize =
     offset_of!(PJRT_Executable_Destroy_Args, executable) + size_of::<*mut PJRT_Executable>();
+pub const PJRT_EXECUTABLE_SERIALIZE_ARGS_SIZE: usize =
+    offset_of!(
+        PJRT_Executable_Serialize_Args,
+        serialized_executable_deleter
+    ) + size_of::<Option<unsafe extern "C" fn(*mut PJRT_SerializedExecutable)>>();
+pub const PJRT_EXECUTABLE_DESERIALIZE_AND_LOAD_ARGS_SIZE: usize =
+    offset_of!(PJRT_Executable_DeserializeAndLoad_Args, load_options) + size_of::<*mut c_void>();
 pub const PJRT_EXECUTABLE_NUM_REPLICAS_ARGS_SIZE: usize =
     offset_of!(PJRT_Executable_NumReplicas_Args, num_replicas) + size_of::<usize>();
 pub const PJRT_EXECUTABLE_NUM_PARTITIONS_ARGS_SIZE: usize =
@@ -257,6 +302,10 @@ pub const PJRT_EXECUTABLE_OUTPUT_ELEMENT_TYPES_SLOT_OFFSET: usize =
     PJRT_API_PREFIX_SIZE + 90 * size_of::<usize>();
 pub const PJRT_EXECUTABLE_OUTPUT_DIMENSIONS_SLOT_OFFSET: usize =
     PJRT_API_PREFIX_SIZE + 91 * size_of::<usize>();
+pub const PJRT_EXECUTABLE_SERIALIZE_SLOT_OFFSET: usize =
+    PJRT_API_PREFIX_SIZE + 49 * size_of::<usize>();
+pub const PJRT_EXECUTABLE_DESERIALIZE_AND_LOAD_SLOT_OFFSET: usize =
+    PJRT_API_PREFIX_SIZE + 56 * size_of::<usize>();
 pub const PJRT_LOADED_EXECUTABLE_GET_EXECUTABLE_SLOT_OFFSET: usize =
     PJRT_API_PREFIX_SIZE + 51 * size_of::<usize>();
 pub const PJRT_LOADED_EXECUTABLE_EXECUTE_SLOT_OFFSET: usize =
@@ -336,6 +385,42 @@ pub struct PjrtExecutable {
     destroy: PJRT_Executable_Destroy,
     executable: Cell<Option<NonNull<PJRT_Executable>>>,
     _not_send_sync: PhantomData<*mut ()>,
+}
+
+/// Copied serialized executable bytes retaining the producer allocation until
+/// this value is dropped.
+pub struct PjrtSerializedExecutable {
+    client: PjrtClient,
+    serialized: Option<NonNull<PJRT_SerializedExecutable>>,
+    deleter: unsafe extern "C" fn(*mut PJRT_SerializedExecutable),
+    bytes: Vec<u8>,
+    _not_send_sync: PhantomData<*mut ()>,
+}
+
+impl PjrtSerializedExecutable {
+    pub fn bytes(&self) -> &[u8] {
+        &self.bytes
+    }
+}
+
+impl fmt::Debug for PjrtSerializedExecutable {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PjrtSerializedExecutable")
+            .field("bytes", &self.bytes.len())
+            .finish_non_exhaustive()
+    }
+}
+
+impl Drop for PjrtSerializedExecutable {
+    fn drop(&mut self) {
+        let _client_lease = &self.client;
+        let Some(serialized) = self.serialized.take() else {
+            return;
+        };
+        // SAFETY: The producer supplied this deleter with the opaque storage,
+        // and the client/API lease is retained until this drop completes.
+        unsafe { (self.deleter)(serialized.as_ptr()) };
+    }
 }
 
 /// Owned outputs returned by one successful PJRT execution.
@@ -649,6 +734,115 @@ impl PjrtExecutable {
             offset = end;
         }
         Ok(outputs)
+    }
+
+    /// Serialize this executable and copy the producer-owned bytes while
+    /// retaining the opaque allocation's deleter and client lease.
+    pub fn serialize(&self) -> Result<PjrtSerializedExecutable, PjrtExecutableError> {
+        self.ensure_live("executable_serialize")?;
+        let operation: PJRT_Executable_Serialize = unsafe {
+            self.client.read_extra_slot(
+                PJRT_EXECUTABLE_SERIALIZE_SLOT_OFFSET,
+                PjrtClientSlot::ExecutableSerialize,
+            )
+        }?;
+        let mut args = PJRT_Executable_Serialize_Args {
+            struct_size: PJRT_EXECUTABLE_SERIALIZE_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            executable: self.as_ptr(),
+            serialized_bytes: ptr::null(),
+            serialized_bytes_size: 0,
+            serialized_executable: ptr::null_mut(),
+            serialized_executable_deleter: None,
+        };
+        self.client
+            .call_operation(operation, &mut args, "executable_serialize")
+            .map_err(PjrtExecutableError::Client)?;
+        let serialized =
+            NonNull::new(args.serialized_executable).ok_or(PjrtExecutableError::InvalidOutput {
+                operation: "executable_serialize",
+                detail: "null serialized executable output",
+            })?;
+        let deleter =
+            args.serialized_executable_deleter
+                .ok_or(PjrtExecutableError::InvalidOutput {
+                    operation: "executable_serialize",
+                    detail: "null serialized executable deleter",
+                })?;
+        if let Err(error) = Self::validate_foreign_array(
+            args.serialized_bytes.cast::<u8>(),
+            args.serialized_bytes_size,
+            "executable_serialize",
+            "null serialized byte array",
+        ) {
+            // SAFETY: The successful call supplied the paired deleter and
+            // opaque storage; malformed byte metadata does not transfer the
+            // producer allocation to the returned value.
+            unsafe { deleter(serialized.as_ptr()) };
+            return Err(error);
+        }
+        // SAFETY: The validated producer array is copied before its opaque
+        // owner is exposed to the returned RAII handle.
+        let bytes = unsafe {
+            std::slice::from_raw_parts(
+                args.serialized_bytes.cast::<u8>(),
+                args.serialized_bytes_size,
+            )
+            .to_vec()
+        };
+        Ok(PjrtSerializedExecutable {
+            client: self.client.clone_handle(),
+            serialized: Some(serialized),
+            deleter,
+            bytes,
+            _not_send_sync: PhantomData,
+        })
+    }
+}
+
+impl PjrtClient {
+    /// Deserialize an executable produced by the same PJRT platform and load
+    /// it through this client. Input byte slices remain caller-owned.
+    pub fn deserialize_and_load(
+        &self,
+        serialized: &[u8],
+        overridden_compile_options: Option<&[u8]>,
+    ) -> Result<PjrtLoadedExecutable, PjrtExecutableError> {
+        let operation: PJRT_Executable_DeserializeAndLoad = unsafe {
+            self.read_extra_slot(
+                PJRT_EXECUTABLE_DESERIALIZE_AND_LOAD_SLOT_OFFSET,
+                PjrtClientSlot::ExecutableDeserializeAndLoad,
+            )
+        }?;
+        let destroy = PjrtLoadedExecutable::bind_destroy(self)?;
+        let (options_ptr, options_size) = overridden_compile_options
+            .map(|bytes| (bytes.as_ptr().cast::<c_char>(), bytes.len()))
+            .unwrap_or((ptr::null(), 0));
+        let mut args = PJRT_Executable_DeserializeAndLoad_Args {
+            struct_size: PJRT_EXECUTABLE_DESERIALIZE_AND_LOAD_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            client: self.as_ptr(),
+            serialized_executable: if serialized.is_empty() {
+                ptr::null()
+            } else {
+                serialized.as_ptr().cast::<c_char>()
+            },
+            serialized_executable_size: serialized.len(),
+            loaded_executable: ptr::null_mut(),
+            overridden_serialized_compile_options: options_ptr,
+            overridden_serialized_compile_options_size: options_size,
+            load_options: ptr::null_mut(),
+        };
+        self.call_operation(operation, &mut args, "executable_deserialize_and_load")
+            .map_err(PjrtExecutableError::Client)?;
+        let loaded =
+            NonNull::new(args.loaded_executable).ok_or(PjrtExecutableError::InvalidOutput {
+                operation: "executable_deserialize_and_load",
+                detail: "null loaded executable output",
+            })?;
+        // SAFETY: The destroy operation was prevalidated before the native
+        // allocation, and success transfers this non-null output to Rust.
+        unsafe { PjrtLoadedExecutable::from_raw_with_destroy(self, loaded.as_ptr(), destroy) }
     }
 }
 

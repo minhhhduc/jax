@@ -45,6 +45,9 @@ struct PJRT_Event {
   int live;
   int ready;
 };
+struct PJRT_SerializedExecutable {
+  int live;
+};
 
 typedef struct FixtureDescription {
   int id;
@@ -95,6 +98,10 @@ static int loaded_destroy_calls;
 static int loaded_get_executable_calls;
 static int executable_destroy_calls;
 static int executable_metadata_calls;
+static int serialized_deleter_calls;
+static int deserialize_calls;
+static int deserialize_input_seen;
+static int deserialize_options_seen;
 static int execute_calls;
 static int buffer_destroy_calls;
 static int event_destroy_calls;
@@ -106,6 +113,8 @@ static PJRT_Buffer* const* const* last_execute_argument_lists;
 static PJRT_Device* last_execute_device;
 static FixtureLoadedExecutable loaded_state;
 static FixtureExecutable executable_state;
+static struct PJRT_SerializedExecutable serialized_state;
+static const char serialized_bytes[] = {'s', '\0', 'e', 'r'};
 static PJRT_Buffer_Type executable_output_types[] = {
     PJRT_Buffer_Type_S32, PJRT_Buffer_Type_F32};
 static const int64_t executable_output_dims[] = {2, 3, 4};
@@ -608,6 +617,53 @@ static PJRT_Error* fixture_executable_num_outputs(
   return NULL;
 }
 
+static void fixture_serialized_executable_deleter(
+    PJRT_SerializedExecutable* executable) {
+  ++serialized_deleter_calls;
+  if (executable != NULL) executable->live = 0;
+}
+
+static PJRT_Error* fixture_executable_serialize(
+    PJRT_Executable_Serialize_Args* args) {
+  ++executable_metadata_calls;
+  if (args == NULL ||
+      args->struct_size < PJRT_Executable_Serialize_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT,
+                      "short executable serialize args");
+  serialized_state.live = 1;
+  args->serialized_bytes = serialized_bytes;
+  args->serialized_bytes_size = sizeof(serialized_bytes);
+  args->serialized_executable = &serialized_state;
+  args->serialized_executable_deleter = fixture_serialized_executable_deleter;
+  if (mode == 70)
+    return make_error(PJRT_Error_Code_INTERNAL, "executable serialize failed");
+  if (mode == 71) args->serialized_bytes = NULL;
+  if (mode == 72) args->serialized_executable = NULL;
+  if (mode == 73) args->serialized_executable_deleter = NULL;
+  return NULL;
+}
+
+static PJRT_Error* fixture_executable_deserialize_and_load(
+    PJRT_Executable_DeserializeAndLoad_Args* args) {
+  ++deserialize_calls;
+  if (args == NULL ||
+      args->struct_size < PJRT_Executable_DeserializeAndLoad_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT,
+                      "short executable deserialize args");
+  deserialize_input_seen = args->serialized_executable_size == sizeof(serialized_bytes) &&
+                           args->serialized_executable != NULL &&
+                           memcmp(args->serialized_executable, serialized_bytes,
+                                  sizeof(serialized_bytes)) == 0;
+  deserialize_options_seen = args->overridden_serialized_compile_options_size == 3 &&
+                             args->overridden_serialized_compile_options != NULL &&
+                             memcmp(args->overridden_serialized_compile_options, "opt", 3) == 0;
+  args->loaded_executable = (PJRT_LoadedExecutable*)&loaded_state;
+  if (mode == 74)
+    return make_error(PJRT_Error_Code_INTERNAL, "executable deserialize failed");
+  if (mode == 75) args->loaded_executable = NULL;
+  return NULL;
+}
+
 static PJRT_Error* fixture_executable_output_element_types(
     PJRT_Executable_OutputElementTypes_Args* args) {
   ++executable_metadata_calls;
@@ -753,6 +809,8 @@ static PJRT_Api api = {
     .PJRT_Executable_NumReplicas = fixture_executable_num_replicas,
     .PJRT_Executable_NumPartitions = fixture_executable_num_partitions,
     .PJRT_Executable_NumOutputs = fixture_executable_num_outputs,
+    .PJRT_Executable_Serialize = fixture_executable_serialize,
+    .PJRT_Executable_DeserializeAndLoad = fixture_executable_deserialize_and_load,
     .PJRT_Executable_OutputElementTypes = fixture_executable_output_element_types,
     .PJRT_Executable_OutputDimensions = fixture_executable_output_dimensions,
     .PJRT_LoadedExecutable_Destroy = fixture_loaded_executable_destroy,
@@ -791,6 +849,10 @@ EXPORT void pjrt_client_fixture_reset(void) {
   loaded_get_executable_calls = 0;
   executable_destroy_calls = 0;
   executable_metadata_calls = 0;
+  serialized_deleter_calls = 0;
+  deserialize_calls = 0;
+  deserialize_input_seen = 0;
+  deserialize_options_seen = 0;
   executable_output_types[0] = PJRT_Buffer_Type_S32;
   execute_calls = 0;
   buffer_destroy_calls = 0;
@@ -910,6 +972,16 @@ EXPORT int pjrt_client_fixture_executable_destroy_calls(void) {
 EXPORT int pjrt_client_fixture_executable_metadata_calls(void) {
   return executable_metadata_calls;
 }
+EXPORT int pjrt_client_fixture_serialized_deleter_calls(void) {
+  return serialized_deleter_calls;
+}
+EXPORT int pjrt_client_fixture_deserialize_calls(void) { return deserialize_calls; }
+EXPORT int pjrt_client_fixture_deserialize_input_seen(void) {
+  return deserialize_input_seen;
+}
+EXPORT int pjrt_client_fixture_deserialize_options_seen(void) {
+  return deserialize_options_seen;
+}
 EXPORT int pjrt_client_fixture_execute_calls(void) { return execute_calls; }
 EXPORT int pjrt_client_fixture_buffer_destroy_calls(void) {
   return buffer_destroy_calls;
@@ -998,6 +1070,12 @@ EXPORT size_t pjrt_client_fixture_executable_output_element_types_slot_offset(vo
 EXPORT size_t pjrt_client_fixture_executable_output_dimensions_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_Executable_OutputDimensions);
 }
+EXPORT size_t pjrt_client_fixture_executable_serialize_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Executable_Serialize);
+}
+EXPORT size_t pjrt_client_fixture_executable_deserialize_and_load_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Executable_DeserializeAndLoad);
+}
 EXPORT size_t pjrt_client_fixture_execute_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_LoadedExecutable_Execute);
 }
@@ -1064,6 +1142,12 @@ EXPORT size_t pjrt_client_fixture_executable_output_element_types_args_size(void
 }
 EXPORT size_t pjrt_client_fixture_executable_output_dimensions_args_size(void) {
   return PJRT_Executable_OutputDimensions_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_executable_serialize_args_size(void) {
+  return PJRT_Executable_Serialize_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_executable_deserialize_and_load_args_size(void) {
+  return PJRT_Executable_DeserializeAndLoad_Args_STRUCT_SIZE;
 }
 EXPORT size_t pjrt_client_fixture_execute_options_size(void) {
   return PJRT_ExecuteOptions_STRUCT_SIZE;
