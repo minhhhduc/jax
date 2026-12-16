@@ -110,6 +110,7 @@ static PJRT_Buffer_Type executable_output_types[] = {
     PJRT_Buffer_Type_S32, PJRT_Buffer_Type_F32};
 static const int64_t executable_output_dims[] = {2, 3, 4};
 static const size_t executable_output_dim_sizes[] = {2, 1};
+static const size_t executable_negative_output_dim_sizes[] = {1};
 static const int64_t executable_negative_output_dims[] = {-1};
 static struct PJRT_Buffer execute_buffers[8];
 static struct PJRT_Event execute_events[2];
@@ -620,6 +621,13 @@ static PJRT_Error* fixture_executable_output_element_types(
     return make_error(PJRT_Error_Code_INTERNAL, "executable output types failed");
   if (mode == 57) args->output_types = NULL;
   if (mode == 58) executable_output_types[0] = (PJRT_Buffer_Type)99;
+  if (mode == 63) {
+    args->output_types = NULL;
+    args->num_output_types = 0;
+  }
+  if (mode == 64)
+    args->output_types = (PJRT_Buffer_Type*)((const char*)executable_output_types + 1);
+  if (mode == 65) args->num_output_types = SIZE_MAX;
   return NULL;
 }
 
@@ -641,8 +649,18 @@ static PJRT_Error* fixture_executable_output_dimensions(
   if (mode == 62) {
     args->num_outputs = 1;
     args->dims = executable_negative_output_dims;
-    args->dim_sizes = executable_output_dim_sizes;
+    args->dim_sizes = executable_negative_output_dim_sizes;
   }
+  if (mode == 66) {
+    args->num_outputs = 0;
+    args->dims = NULL;
+    args->dim_sizes = NULL;
+  }
+  if (mode == 67)
+    args->dim_sizes = (const size_t*)((const char*)executable_output_dim_sizes + 1);
+  if (mode == 68) args->num_outputs = SIZE_MAX;
+  if (mode == 69)
+    args->dims = (const int64_t*)((const char*)executable_output_dims + 1);
   return NULL;
 }
 

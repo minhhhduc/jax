@@ -12,7 +12,7 @@ use std::cell::Cell;
 use std::collections::HashSet;
 
 use crate::pjrt_buffer::{
-    PJRT_Buffer, PjrtBuffer, PjrtBufferError, PjrtBufferOperations, PjrtBufferType,
+    PJRT_Buffer, PjrtBuffer, PjrtBufferError, PjrtBufferOperations, PjrtBufferType, copy_i64_output,
 };
 use crate::pjrt_c_api::PJRT_API_PREFIX_SIZE;
 use crate::pjrt_client::{PJRT_Client, PjrtClient, PjrtClientError, PjrtClientSlot};
@@ -362,6 +362,50 @@ impl fmt::Debug for PjrtExecutable {
 }
 
 impl PjrtExecutable {
+    fn validate_foreign_array<T>(
+        pointer: *const T,
+        length: usize,
+        operation: &'static str,
+        null_detail: &'static str,
+    ) -> Result<(), PjrtExecutableError> {
+        if length == 0 {
+            return Ok(());
+        }
+        if pointer.is_null() {
+            return Err(PjrtExecutableError::InvalidOutput {
+                operation,
+                detail: null_detail,
+            });
+        }
+        let address = pointer as usize;
+        if !address.is_multiple_of(core::mem::align_of::<T>()) {
+            return Err(PjrtExecutableError::InvalidOutput {
+                operation,
+                detail: "foreign output pointer is misaligned",
+            });
+        }
+        let bytes =
+            length
+                .checked_mul(size_of::<T>())
+                .ok_or(PjrtExecutableError::InvalidOutput {
+                    operation,
+                    detail: "foreign output length overflows byte range",
+                })?;
+        if bytes > isize::MAX as usize || length > isize::MAX as usize {
+            return Err(PjrtExecutableError::InvalidOutput {
+                operation,
+                detail: "foreign output length exceeds addressable range",
+            });
+        }
+        address
+            .checked_add(bytes)
+            .ok_or(PjrtExecutableError::InvalidOutput {
+                operation,
+                detail: "foreign output pointer range overflows address space",
+            })?;
+        Ok(())
+    }
+
     fn bind_destroy(client: &PjrtClient) -> Result<PJRT_Executable_Destroy, PjrtExecutableError> {
         unsafe {
             client
@@ -516,12 +560,15 @@ impl PjrtExecutable {
         self.client
             .call_operation(operation, &mut args, "executable_output_element_types")
             .map_err(PjrtExecutableError::Client)?;
-        if args.num_output_types > 0 && args.output_types.is_null() {
-            return Err(PjrtExecutableError::InvalidOutput {
-                operation: "executable_output_element_types",
-                detail: "null output type array",
-            });
+        if args.num_output_types == 0 {
+            return Ok(Vec::new());
         }
+        Self::validate_foreign_array(
+            args.output_types,
+            args.num_output_types,
+            "executable_output_element_types",
+            "null output type array",
+        )?;
         let mut output_types = Vec::new();
         output_types
             .try_reserve_exact(args.num_output_types)
@@ -535,15 +582,7 @@ impl PjrtExecutable {
         let raw_types =
             unsafe { std::slice::from_raw_parts(args.output_types, args.num_output_types) };
         for &raw in raw_types {
-            if !(0..=33).contains(&raw) {
-                return Err(PjrtExecutableError::InvalidOutput {
-                    operation: "executable_output_element_types",
-                    detail: "invalid output element type",
-                });
-            }
-            // SAFETY: PjrtBufferType is repr(i32) with every discriminant in
-            // the checked inclusive range represented by the pinned header.
-            output_types.push(unsafe { std::mem::transmute::<i32, PjrtBufferType>(raw) });
+            output_types.push(PjrtBufferType::from_raw(raw)?);
         }
         Ok(output_types)
     }
@@ -569,16 +608,17 @@ impl PjrtExecutable {
         self.client
             .call_operation(operation, &mut args, "executable_output_dimensions")
             .map_err(PjrtExecutableError::Client)?;
-        if args.num_outputs > 0 && args.dim_sizes.is_null() {
-            return Err(PjrtExecutableError::InvalidOutput {
-                operation: "executable_output_dimensions",
-                detail: "null output dimension-size array",
-            });
-        }
+        Self::validate_foreign_array(
+            args.dim_sizes,
+            args.num_outputs,
+            "executable_output_dimensions",
+            "null output dimension-size array",
+        )?;
         let sizes = if args.num_outputs == 0 {
             &[][..]
         } else {
-            // SAFETY: PJRT success guarantees one size entry per output.
+            // SAFETY: validation above checked null, alignment, and the full
+            // addressable byte range before this slice is constructed.
             unsafe { std::slice::from_raw_parts(args.dim_sizes, args.num_outputs) }
         };
         let total_dims = sizes
@@ -588,19 +628,7 @@ impl PjrtExecutable {
                 operation: "executable_output_dimensions",
                 detail: "dimension count overflows usize",
             })?;
-        if total_dims > 0 && args.dims.is_null() {
-            return Err(PjrtExecutableError::InvalidOutput {
-                operation: "executable_output_dimensions",
-                detail: "null dimensions array",
-            });
-        }
-        let dims = if total_dims == 0 {
-            &[][..]
-        } else {
-            // SAFETY: PJRT success guarantees the concatenated dimension list
-            // has the checked sum of all per-output dimension sizes.
-            unsafe { std::slice::from_raw_parts(args.dims, total_dims) }
-        };
+        let dims = copy_i64_output(args.dims, total_dims, "executable_output_dimensions")?;
         let mut outputs = Vec::new();
         outputs.try_reserve_exact(args.num_outputs).map_err(|_| {
             PjrtExecutableError::InvalidOutput {
@@ -617,12 +645,6 @@ impl PjrtExecutable {
                     detail: "dimension count overflows usize",
                 })?;
             let shape = &dims[offset..end];
-            if shape.iter().any(|&dimension| dimension < 0) {
-                return Err(PjrtExecutableError::InvalidOutput {
-                    operation: "executable_output_dimensions",
-                    detail: "negative output dimension",
-                });
-            }
             outputs.push(shape.to_vec());
             offset = end;
         }
