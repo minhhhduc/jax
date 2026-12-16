@@ -14,6 +14,7 @@ pub mod errors;
 pub mod flattree;
 pub mod frozen_dict;
 pub mod hardware_utils;
+pub mod hashable_array;
 pub mod host_array;
 pub mod indexing;
 pub mod interpreters;
