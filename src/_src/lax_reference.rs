@@ -1398,7 +1398,8 @@ fn gather_along_axis(
 ) -> Result<HostArray, HostArrayError> {
     let rank = operand.ndim() as isize;
     let axis = if axis < 0 { rank + axis } else { axis } as usize;
-    let axis_size = operand.shape()[axis];
+    let axis_size = indices.shape()[axis];
+    let source_axis_size = operand.shape()[axis];
     let inner: usize = operand.shape()[axis + 1..].iter().product();
     let outer: usize = operand.shape()[..axis].iter().product();
     let values = storage_nums(operand.storage());
@@ -1417,17 +1418,18 @@ fn gather_along_axis(
             for inner_index in 0..inner {
                 let base = outer_index * axis_size * inner + position * inner + inner_index;
                 let taken = index_values[base];
-                if taken < 0 || taken as usize >= axis_size {
+                if taken < 0 || taken as usize >= source_axis_size {
                     return Err(HostArrayError::Message(format!(
-                        "gather index {taken} is out of bounds for axis of size {axis_size}"
+                        "gather index {taken} is out of bounds for axis of size {source_axis_size}"
                     )));
                 }
-                let source = outer_index * axis_size * inner + taken as usize * inner + inner_index;
+                let source =
+                    outer_index * source_axis_size * inner + taken as usize * inner + inner_index;
                 out.push(values[source]);
             }
         }
     }
-    let shape = operand.shape().to_vec();
+    let shape = indices.shape().to_vec();
     HostArray::from_storage(shape, numeric_storage(&out, operand.dtype()))
 }
 
@@ -1552,29 +1554,418 @@ fn arrayd_to_host(value: &ArrayD<f64>, dtype: DType) -> Result<HostArray, HostAr
 fn num_f(value: f64) -> super::host_array::Num {
     super::host_array::Num::F(value)
 }
-
 // ---------------------------------------------------------------------------
-// Deferred kernels (documented provider boundaries)
+// Convolution, window reductions and top-k
 // ---------------------------------------------------------------------------
 
-/// Source `reduce_window`; sliding-window kernels are not translated yet.
-pub fn reduce_window_unsupported() -> HostArrayError {
-    unsupported("reduce_window")
+/// Source `_conv_general_permutations` for `NCHW`-style specs.
+/// The `(lhs_perm, rhs_perm, out_perm)` axis permutations.
+pub type ConvPermutations = (Vec<usize>, Vec<usize>, Vec<usize>);
+
+pub fn conv_general_permutations(
+    lhs_spec: &str,
+    rhs_spec: &str,
+    out_spec: &str,
+) -> Result<ConvPermutations, HostArrayError> {
+    let index_of = |spec: &str, needle: char| -> Result<usize, HostArrayError> {
+        spec.chars()
+            .position(|value| value == needle)
+            .ok_or_else(|| {
+                HostArrayError::Message(format!(
+                    "conv dimension numbers: {spec} is missing {needle}"
+                ))
+            })
+    };
+    let rhs_o = index_of(rhs_spec, 'O')?;
+    let rhs_i = index_of(rhs_spec, 'I')?;
+    let mut rhs_perm = vec![rhs_o, rhs_i];
+    rhs_perm.extend(
+        rhs_spec
+            .chars()
+            .enumerate()
+            .filter(|(_, value)| *value != 'O' && *value != 'I')
+            .map(|(index, _)| index),
+    );
+    let spatial_order = |name: &str| -> Result<Vec<usize>, HostArrayError> {
+        let mut spatial: Vec<usize> = name
+            .chars()
+            .enumerate()
+            .filter(|(_, value)| *value != 'N' && *value != 'C')
+            .map(|(index, _)| index)
+            .collect();
+        let mut keyed: Vec<(usize, usize)> = Vec::with_capacity(spatial.len());
+        for index in spatial.drain(..) {
+            let label = name
+                .chars()
+                .nth(index)
+                .ok_or_else(|| HostArrayError::Message("invalid conv spec".to_owned()))?;
+            keyed.push((rhs_spec.find(label).unwrap_or(usize::MAX), index));
+        }
+        keyed.sort_by_key(|(key, _)| *key);
+        Ok(keyed.into_iter().map(|(_, index)| index).collect())
+    };
+    let mut lhs_perm = vec![index_of(lhs_spec, 'N')?, index_of(lhs_spec, 'C')?];
+    lhs_perm.extend(spatial_order(lhs_spec)?);
+    let mut out_perm = vec![index_of(out_spec, 'N')?, index_of(out_spec, 'C')?];
+    out_perm.extend(spatial_order(out_spec)?);
+    Ok((lhs_perm, rhs_perm, out_perm))
 }
 
-/// Source `conv_general_dilated`; convolution kernels are not translated yet.
-pub fn conv_general_dilated_unsupported() -> HostArrayError {
-    unsupported("conv_general_dilated")
+/// Source `padtype_to_pads`.
+pub fn padtype_to_pads(
+    in_shape: &[usize],
+    filter_shape: &[usize],
+    window_strides: &[usize],
+    padding: &str,
+) -> Result<Vec<(usize, usize)>, HostArrayError> {
+    let upper = padding.to_ascii_uppercase();
+    if upper == "SAME" || upper == "SAME_LOWER" {
+        let mut out = Vec::with_capacity(in_shape.len());
+        for dim in 0..in_shape.len() {
+            let stride = window_strides[dim];
+            let in_size = in_shape[dim];
+            let filter = filter_shape[dim];
+            let out_size = in_size.div_ceil(stride);
+            let pad_size = (out_size.saturating_sub(1) * stride + filter).saturating_sub(in_size);
+            out.push((pad_size / 2, pad_size - pad_size / 2));
+        }
+        if upper == "SAME" {
+            return Ok(out);
+        }
+        return Ok(out.into_iter().map(|(low, high)| (high, low)).collect());
+    }
+    Ok(vec![(0, 0); in_shape.len()])
 }
 
-/// Source `ragged_dot`; segment contractions are not translated yet.
-pub fn ragged_dot_unsupported() -> HostArrayError {
-    unsupported("ragged_dot")
+/// Source `_dilate` (two leading non-spatial dimensions).
+pub fn dilate(
+    operand: &HostArray,
+    factors: &[usize],
+    fill_value: f64,
+) -> Result<HostArray, HostArrayError> {
+    if operand.ndim() < 2 || factors.len() != operand.ndim() - 2 {
+        return Err(HostArrayError::Message(
+            "dilate: factors must match the spatial rank".to_owned(),
+        ));
+    }
+    let mut config = vec![(0i64, 0i64, 0i64); operand.ndim()];
+    for (dim, factor) in factors.iter().enumerate() {
+        config[dim + 2] = (0, 0, *factor as i64 - 1);
+    }
+    pad(operand, fill_value, &config)
 }
 
-/// Source `select_and_gather_add` (deferred with the window kernels).
-pub fn select_and_gather_add_unsupported() -> HostArrayError {
-    unsupported("select_and_gather_add")
+/// Materialized convolution view.
+pub struct ConvView {
+    pub view: HostArray,
+    pub out_shape: Vec<usize>,
+    pub filter_shape: Vec<usize>,
+}
+
+/// Source `_conv_view` (materialized instead of `as_strided`).
+pub fn conv_view(
+    lhs: &HostArray,
+    rhs_shape: &[usize],
+    window_strides: &[usize],
+    pads: &[(usize, usize)],
+    pad_value: f64,
+) -> Result<ConvView, HostArrayError> {
+    if lhs.ndim() < 2 || lhs.ndim() != rhs_shape.len() || lhs.shape()[1] != rhs_shape[1] {
+        return Err(HostArrayError::Message("Dimension mismatch".to_owned()));
+    }
+    if window_strides.len() != rhs_shape.len() - 2 {
+        return Err(HostArrayError::Message(
+            "Wrong number of strides for spatial dimensions".to_owned(),
+        ));
+    }
+    if pads.len() != rhs_shape.len() - 2 {
+        return Err(HostArrayError::Message(
+            "Wrong number of pads for spatial dimensions".to_owned(),
+        ));
+    }
+    let mut config = vec![(0i64, 0i64, 0i64); lhs.ndim()];
+    for (dim, (low, high)) in pads.iter().enumerate() {
+        config[dim + 2] = (*low as i64, *high as i64, 0);
+    }
+    let padded = pad(lhs, pad_value, &config)?;
+    let spatial_rank = rhs_shape.len() - 2;
+    let mut out_shape = Vec::with_capacity(spatial_rank);
+    for dim in 0..spatial_rank {
+        let in_size = padded.shape()[dim + 2];
+        let filter = rhs_shape[dim + 2];
+        out_shape.push((in_size - filter) / window_strides[dim] + 1);
+    }
+    let batch = lhs.shape()[0];
+    let channels = lhs.shape()[1];
+    let mut view_shape = vec![batch];
+    view_shape.extend(out_shape.iter().copied());
+    view_shape.push(channels);
+    view_shape.extend(rhs_shape[2..].iter().copied());
+    let view_size: usize = view_shape.iter().product();
+    let padded_values = storage_nums(padded.storage());
+    let padded_strides = super::host_array::row_major_strides(padded.shape());
+    let mut values = Vec::with_capacity(view_size);
+    // Iterate [batch, out_spatial..., channel, filter_spatial...].
+    let out_count: usize = out_shape.iter().product();
+    let filter_count: usize = rhs_shape[2..].iter().product();
+    let mut out_index = vec![0usize; spatial_rank];
+    let mut filter_index = vec![0usize; spatial_rank];
+    for n in 0..batch {
+        for out_flat in 0..out_count {
+            let mut remainder = out_flat;
+            for dim in (0..spatial_rank).rev() {
+                out_index[dim] = remainder % out_shape[dim];
+                remainder /= out_shape[dim];
+            }
+            for c in 0..channels {
+                for filter_flat in 0..filter_count {
+                    let mut remainder = filter_flat;
+                    for dim in (0..spatial_rank).rev() {
+                        filter_index[dim] = remainder % rhs_shape[dim + 2];
+                        remainder /= rhs_shape[dim + 2];
+                    }
+                    let mut offset = n * padded_strides[0] + c * padded_strides[1];
+                    for dim in 0..spatial_rank {
+                        offset += (out_index[dim] * window_strides[dim] + filter_index[dim])
+                            * padded_strides[dim + 2];
+                    }
+                    values.push(padded_values[offset]);
+                }
+            }
+        }
+    }
+    let view = HostArray::from_storage(
+        view_shape,
+        super::host_array::nums_to_storage(&values, padded.dtype()),
+    )?;
+    Ok(ConvView {
+        view,
+        out_shape,
+        filter_shape: rhs_shape[2..].to_vec(),
+    })
+}
+
+/// Source `_conv` as an explicit contraction over the materialized view.
+pub fn conv_from_view(
+    view: &ConvView,
+    rhs: &HostArray,
+    dtype: DType,
+) -> Result<HostArray, HostArrayError> {
+    let batch = view.view.shape()[0];
+    let out_count: usize = view.out_shape.iter().product();
+    let channels = rhs.shape()[1];
+    let out_channels = rhs.shape()[0];
+    let filter_count: usize = view.filter_shape.iter().product();
+    let view_values = storage_nums(view.view.storage());
+    let rhs_values = storage_nums(rhs.storage());
+    let rhs_f64: Vec<f64> = rhs_values
+        .iter()
+        .map(|value| super::host_array::num_to_f64(*value))
+        .collect();
+    let out_size = batch * out_channels * out_count;
+    let mut out = vec![0.0f64; out_size];
+    for n in 0..batch {
+        for spatial in 0..out_count {
+            for o in 0..out_channels {
+                let mut accumulator = 0.0f64;
+                for c in 0..channels {
+                    for k in 0..filter_count {
+                        let view_offset =
+                            ((n * out_count + spatial) * channels + c) * filter_count + k;
+                        let rhs_offset = (o * channels + c) * filter_count + k;
+                        accumulator += super::host_array::num_to_f64(view_values[view_offset])
+                            * rhs_f64[rhs_offset];
+                    }
+                }
+                out[(n * out_channels + o) * out_count + spatial] = accumulator;
+            }
+        }
+    }
+    let mut shape = vec![batch, out_channels];
+    shape.extend(view.out_shape.iter().copied());
+    let values: Vec<Num> = out.into_iter().map(Num::F).collect();
+    HostArray::from_storage(shape, super::host_array::nums_to_storage(&values, dtype))
+}
+
+/// Source `_conv`.
+pub fn conv(
+    lhs: &HostArray,
+    rhs: &HostArray,
+    window_strides: &[usize],
+    pads: &[(usize, usize)],
+) -> Result<HostArray, HostArrayError> {
+    let view = conv_view(lhs, rhs.shape(), window_strides, pads, 0.0)?;
+    let dtype = super::host_array::numpy_promote(lhs.dtype(), rhs.dtype())?;
+    conv_from_view(&view, rhs, dtype)
+}
+
+/// Source `conv_with_general_padding`.
+pub fn conv_with_general_padding(
+    lhs: &HostArray,
+    rhs: &HostArray,
+    window_strides: &[usize],
+    pads: &[(usize, usize)],
+    lhs_dilation: &[usize],
+    rhs_dilation: &[usize],
+) -> Result<HostArray, HostArrayError> {
+    let lhs = if lhs_dilation.iter().any(|factor| *factor > 1) {
+        dilate(lhs, lhs_dilation, 0.0)?
+    } else {
+        lhs.clone()
+    };
+    let rhs = if rhs_dilation.iter().any(|factor| *factor > 1) {
+        dilate(rhs, rhs_dilation, 0.0)?
+    } else {
+        rhs.clone()
+    };
+    conv(&lhs, &rhs, window_strides, pads)
+}
+
+/// Source `conv_general_dilated`.
+pub fn conv_general_dilated(
+    lhs: &HostArray,
+    rhs: &HostArray,
+    window_strides: &[usize],
+    padding: &str,
+    lhs_dilation: &[usize],
+    rhs_dilation: &[usize],
+    dimension_numbers: &(String, String, String),
+) -> Result<HostArray, HostArrayError> {
+    let (lhs_spec, rhs_spec, out_spec) = dimension_numbers;
+    let (lhs_perm, rhs_perm, out_perm) = conv_general_permutations(lhs_spec, rhs_spec, out_spec)?;
+    let trans_lhs = transpose(lhs, Some(&lhs_perm))?;
+    let trans_rhs = transpose(rhs, Some(&rhs_perm))?;
+    let pads = padtype_to_pads(
+        &trans_lhs.shape()[2..],
+        &trans_rhs.shape()[2..],
+        window_strides,
+        padding,
+    )?;
+    let out = conv_with_general_padding(
+        &trans_lhs,
+        &trans_rhs,
+        window_strides,
+        &pads,
+        lhs_dilation,
+        rhs_dilation,
+    )?;
+    // `np.argsort(out_perm)` restores the source output layout.
+    let mut inverse = vec![0usize; out_perm.len()];
+    for (position, dim) in out_perm.iter().enumerate() {
+        inverse[*dim] = position;
+    }
+    transpose(&out, Some(&inverse))
+}
+
+/// Source `reduce_window`.
+pub fn reduce_window(
+    operand: &HostArray,
+    init_value: HostScalar,
+    computation: ReduceComputation,
+    window_dimensions: &[usize],
+    window_strides: &[usize],
+    padding: &str,
+    base_dilation: &[usize],
+) -> Result<HostArray, HostArrayError> {
+    let pads = padtype_to_pads(operand.shape(), window_dimensions, window_strides, padding)?;
+    let mut wrapped_shape: Vec<isize> = vec![1, 1];
+    wrapped_shape.extend(operand.shape().iter().map(|size| *size as isize));
+    let mut wrapped = operand.reshape(&wrapped_shape)?;
+    let init_f64 = host_scalar_to_f64(init_value);
+    if base_dilation.iter().any(|factor| *factor > 1) {
+        wrapped = dilate(&wrapped, base_dilation, init_f64)?;
+    }
+    let mut rhs_shape = wrapped.shape()[..2].to_vec();
+    rhs_shape.extend(window_dimensions.iter().copied());
+    let view = conv_view(&wrapped, &rhs_shape, window_strides, &pads, init_f64)?;
+    let window_rank = window_dimensions.len();
+    // The last axes of the view are the channel axis plus the window axes.
+    let axes: Vec<isize> = ((view.view.ndim() - window_rank - 1)..view.view.ndim())
+        .map(|axis| axis as isize)
+        .collect();
+    let reduced = reduce(&view.view, init_value, computation, &axes)?;
+    // Drop the leading batch placeholder dimension.
+    let mut out_shape: Vec<isize> = reduced.shape()[1..]
+        .iter()
+        .map(|size| *size as isize)
+        .collect();
+    if out_shape.is_empty() {
+        out_shape.push(1);
+    }
+    let reshaped = reduced.reshape(&out_shape)?;
+    Ok(reshaped)
+}
+
+fn host_scalar_to_f64(value: HostScalar) -> f64 {
+    match value {
+        HostScalar::Bool(flag) => {
+            if flag {
+                1.0
+            } else {
+                0.0
+            }
+        }
+        HostScalar::I64(value) => value as f64,
+        HostScalar::U64(value) => value as f64,
+        HostScalar::F32(value) => f64::from(value),
+        HostScalar::F64(value) => value,
+        HostScalar::C64(value) => f64::from(value.re),
+        HostScalar::C128(value) => value.re,
+    }
+}
+
+/// Source `top_k`.
+pub fn top_k(
+    operand: &HostArray,
+    k: usize,
+    axis: isize,
+    is_stable: bool,
+) -> Result<(HostArray, HostArray), HostArrayError> {
+    let rank = operand.ndim() as isize;
+    let axis = if axis < 0 { rank + axis } else { axis };
+    if axis < 0 || axis >= rank {
+        return Err(HostArrayError::AxisOutOfBounds {
+            axis: axis as usize,
+            ndim: operand.ndim(),
+        });
+    }
+    let axis = axis as usize;
+    let flipped = rev(operand, &[axis])?;
+    let mut indices = argsort(&flipped, axis as isize)?;
+    indices = do_flip_indices(&indices, operand.shape()[axis], axis)?;
+    let mut ranges: Vec<(usize, usize)> =
+        operand.shape().iter().map(|size| (0usize, *size)).collect();
+    ranges[axis] = (0, k.min(operand.shape()[axis]));
+    let sliced = indices.slice_ranges(&ranges)?;
+    let values = gather_along_axis(operand, &sliced, axis as isize)?;
+    let _ = is_stable;
+    Ok((values, sliced))
+}
+
+fn do_flip_indices(
+    indices: &HostArray,
+    axis_size: usize,
+    axis: usize,
+) -> Result<HostArray, HostArrayError> {
+    let flipped = rev(indices, &[axis])?;
+    let size = axis_size as i64 - 1;
+    let flipped_values = match flipped.storage() {
+        HostStorage::I64(values) => values.clone(),
+        other => {
+            return Err(HostArrayError::UnsupportedOperation {
+                operation: "top_k",
+                dtype: other.dtype(),
+            });
+        }
+    };
+    let values: Vec<Num> = flipped_values
+        .into_iter()
+        .map(|value| Num::I(i128::from(size - value)))
+        .collect();
+    HostArray::from_storage(
+        indices.shape().to_vec(),
+        super::host_array::nums_to_storage(&values, DType::Int64),
+    )
 }
 
 // ---------------------------------------------------------------------------
@@ -1588,6 +1979,28 @@ fn special_unary(
     let dtype = x.dtype();
     let result = as_f64(x)?.map_float(operation)?;
     cast_like(&result, dtype)
+}
+
+fn special_binary(
+    dtype: DType,
+    left: &HostArray,
+    right: &HostArray,
+    operation: impl Fn(f64, f64) -> f64,
+) -> Result<HostArray, HostArrayError> {
+    let shape = broadcast_shapes(left.shape(), right.shape())?;
+    let left = left.broadcast_to(&shape)?.cast(DType::Float64)?;
+    let right = right.broadcast_to(&shape)?.cast(DType::Float64)?;
+    let left_values = f64_values(&left)?;
+    let right_values = f64_values(&right)?;
+    let values: Vec<f64> = left_values
+        .iter()
+        .zip(right_values.iter())
+        .map(|(left, right)| operation(*left, *right))
+        .collect();
+    cast_like(
+        &HostArray::from_storage(shape, HostStorage::F64(values))?,
+        dtype,
+    )
 }
 
 /// Source `betainc`.
@@ -1632,28 +2045,6 @@ pub fn igammac(a: &HostArray, x: &HostArray) -> Result<HostArray, HostArrayError
     special_binary(x.dtype(), a, x, so_special::gammaincc)
 }
 
-fn special_binary(
-    dtype: DType,
-    left: &HostArray,
-    right: &HostArray,
-    operation: impl Fn(f64, f64) -> f64,
-) -> Result<HostArray, HostArrayError> {
-    let shape = broadcast_shapes(left.shape(), right.shape())?;
-    let left = left.broadcast_to(&shape)?.cast(DType::Float64)?;
-    let right = right.broadcast_to(&shape)?.cast(DType::Float64)?;
-    let left_values = f64_values(&left)?;
-    let right_values = f64_values(&right)?;
-    let values: Vec<f64> = left_values
-        .iter()
-        .zip(right_values.iter())
-        .map(|(left, right)| operation(*left, *right))
-        .collect();
-    cast_like(
-        &HostArray::from_storage(shape, HostStorage::F64(values))?,
-        dtype,
-    )
-}
-
 /// Source `erf`.
 pub fn erf(x: &HostArray) -> Result<HostArray, HostArrayError> {
     special_unary(x, so_special::erf)
@@ -1677,4 +2068,18 @@ pub fn bessel_i0e(x: &HostArray) -> Result<HostArray, HostArrayError> {
 /// Source `bessel_i1e`.
 pub fn bessel_i1e(x: &HostArray) -> Result<HostArray, HostArrayError> {
     special_unary(x, so_special::bessel_i1e)
+}
+
+// ---------------------------------------------------------------------------
+// Deferred kernels (documented provider boundaries)
+// ---------------------------------------------------------------------------
+
+/// Source `ragged_dot`; segment contractions are not translated yet.
+pub fn ragged_dot_unsupported() -> HostArrayError {
+    unsupported("ragged_dot")
+}
+
+/// Source `select_and_gather_add` (deferred with the window kernels).
+pub fn select_and_gather_add_unsupported() -> HostArrayError {
+    unsupported("select_and_gather_add")
 }
