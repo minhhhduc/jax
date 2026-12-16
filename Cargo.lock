@@ -284,6 +284,7 @@ dependencies = [
  "indexmap",
  "inventory",
  "jax-macros",
+ "jaxlib",
  "libc",
  "ndarray",
  "ndarray-einsum",
