@@ -180,7 +180,7 @@ fn integer_math_follows_source_semantics() {
     assert!(refs::mulhi(&f32s(&[1.0]), &f32s(&[1.0])).is_err());
 
     let div = refs::div(&i32s(&[-7]), &i32s(&[2])).unwrap();
-    assert_eq!(i64_values(&div), vec![-4]);
+    assert_eq!(i64_values(&div), vec![-3]);
     let rem = refs::rem(&i32s(&[-7, 7]), &i32s(&[2, -2])).unwrap();
     assert_eq!(i64_values(&rem), vec![-1, 1]);
 
@@ -234,17 +234,17 @@ fn shape_and_slicing_references_match_numpy() {
         other => panic!("unexpected storage {:?}", other.dtype()),
     }
 
-    let padded = refs::pad(&matrix, 0.0, &[(1, 1, 0), (0, 2, 0)]).unwrap();
+    let padded = refs::pad(&matrix, HostScalar::F64(0.0), &[(1, 1, 0), (0, 2, 0)]).unwrap();
     assert_eq!(padded.shape(), &[4, 5]);
     let row = HostArray::from_vec_i32(vec![1, 2]);
-    let dilated = refs::pad(&row, 0.0, &[(0, 0, 1)]).unwrap();
+    let dilated = refs::pad(&row, HostScalar::F64(0.0), &[(0, 0, 1)]).unwrap();
     match dilated.storage() {
         HostStorage::I32(values) => assert_eq!(values, &vec![1, 0, 2]),
         other => panic!("unexpected storage {:?}", other.dtype()),
     }
     let trimmed = refs::pad(
         &HostArray::from_vec_i32(vec![1, 2, 3, 4]),
-        0.0,
+        HostScalar::F64(0.0),
         &[(-1, -1, 0)],
     )
     .unwrap();

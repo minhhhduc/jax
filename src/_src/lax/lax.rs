@@ -1326,7 +1326,7 @@ pub fn pad_abstract_eval(
 /// A padding config entry: `(low, high, interior)`.
 pub type PaddingConfig = Vec<(BigInt, BigInt, BigInt)>;
 
-fn param_padding_config(
+pub fn param_padding_config(
     params: &super::super::core::JaxprParams,
     key: &str,
 ) -> Result<Option<PaddingConfig>, SourceError> {

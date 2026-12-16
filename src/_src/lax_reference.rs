@@ -511,6 +511,40 @@ pub fn conj(x: &HostArray) -> Result<HostArray, HostArrayError> {
     conjugated.binary(&zero, BinOp::Add)
 }
 
+/// Source `np.real` for complex host arrays.
+pub fn real(x: &HostArray) -> Result<HostArray, HostArrayError> {
+    let storage = match x.storage() {
+        HostStorage::C64(values) => HostStorage::F32(values.iter().map(|value| value.re).collect()),
+        HostStorage::C128(values) => {
+            HostStorage::F64(values.iter().map(|value| value.re).collect())
+        }
+        other => {
+            return Err(HostArrayError::UnsupportedOperation {
+                operation: "real",
+                dtype: other.dtype(),
+            });
+        }
+    };
+    HostArray::from_storage(x.shape().to_vec(), storage)
+}
+
+/// Source `np.imag` for complex host arrays.
+pub fn imag(x: &HostArray) -> Result<HostArray, HostArrayError> {
+    let storage = match x.storage() {
+        HostStorage::C64(values) => HostStorage::F32(values.iter().map(|value| value.im).collect()),
+        HostStorage::C128(values) => {
+            HostStorage::F64(values.iter().map(|value| value.im).collect())
+        }
+        other => {
+            return Err(HostArrayError::UnsupportedOperation {
+                operation: "imag",
+                dtype: other.dtype(),
+            });
+        }
+    };
+    HostArray::from_storage(x.shape().to_vec(), storage)
+}
+
 /// Source `complex(x, y)`: `x + 1j * y`.
 pub fn complex(x: &HostArray, y: &HostArray) -> Result<HostArray, HostArrayError> {
     let imaginary = y.binary(
@@ -788,12 +822,21 @@ fn f64_values(array: &HostArray) -> Result<Vec<f64>, HostArrayError> {
     }
 }
 
-/// Source `div`: integer division truncating toward negative infinity.
+/// Source `div`: integer division truncating toward zero.
 pub fn div(lhs: &HostArray, rhs: &HostArray) -> Result<HostArray, HostArrayError> {
     if is_integer_dtype(lhs.dtype()) {
-        return lhs.binary(rhs, BinOp::FloorDivide);
+        let quotient = lhs.binary(rhs, BinOp::FloorDivide)?;
+        let signs_differ = sign(lhs)?.binary(&sign(rhs)?, BinOp::NotEqual)?;
+        let remainder = lhs.binary(rhs, BinOp::Remainder)?;
+        let zero = HostArray::zeros(Vec::new(), remainder.dtype())?;
+        let has_remainder = remainder.binary(&zero, BinOp::NotEqual)?;
+        let adjust = signs_differ.binary(&has_remainder, BinOp::LogicalAnd)?;
+        let one = HostArray::ones(Vec::new(), quotient.dtype())?.cast(quotient.dtype())?;
+        let toward_zero = quotient.binary(&one, BinOp::Add)?;
+        return HostArray::where_select(&adjust, &toward_zero, &quotient);
     }
-    lhs.binary(rhs, BinOp::TrueDivide)
+    let dtype = super::host_array::numpy_promote(lhs.dtype(), rhs.dtype())?;
+    lhs.binary(rhs, BinOp::TrueDivide)?.cast(dtype)
 }
 
 /// Source `rem`: `sign(lhs) * remainder(abs(lhs), abs(rhs))`.
@@ -1086,7 +1129,7 @@ pub fn reshape(
 /// Source `pad` (edge padding plus interior dilation).
 pub fn pad(
     operand: &HostArray,
-    padding_value: f64,
+    padding_value: HostScalar,
     padding_config: &[(i64, i64, i64)],
 ) -> Result<HostArray, HostArrayError> {
     if padding_config.len() != operand.ndim() {
@@ -1103,8 +1146,7 @@ pub fn pad(
         out_shape.push(lo_pos + hi_pos + size + interior * size.saturating_sub(1));
     }
     let dtype = operand.dtype();
-    let mut buffer =
-        HostArray::full(out_shape.clone(), HostScalar::F64(padding_value))?.cast(dtype)?;
+    let mut buffer = HostArray::full(out_shape.clone(), padding_value)?.cast(dtype)?;
     let out_strides = row_major_strides(&out_shape);
     let in_strides = row_major_strides(operand.shape());
     // Place the operand at `lo_pos + coordinate * (1 + interior)`.
@@ -1645,7 +1687,7 @@ pub fn dilate(
     for (dim, factor) in factors.iter().enumerate() {
         config[dim + 2] = (0, 0, *factor as i64 - 1);
     }
-    pad(operand, fill_value, &config)
+    pad(operand, HostScalar::F64(fill_value), &config)
 }
 
 /// Materialized convolution view.
@@ -1680,7 +1722,7 @@ pub fn conv_view(
     for (dim, (low, high)) in pads.iter().enumerate() {
         config[dim + 2] = (*low as i64, *high as i64, 0);
     }
-    let padded = pad(lhs, pad_value, &config)?;
+    let padded = pad(lhs, HostScalar::F64(pad_value), &config)?;
     let spatial_rank = rhs_shape.len() - 2;
     let mut out_shape = Vec::with_capacity(spatial_rank);
     for dim in 0..spatial_rank {
