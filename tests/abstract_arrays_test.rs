@@ -1,0 +1,130 @@
+use std::sync::{Arc, Mutex, OnceLock};
+
+use num_bigint::BigInt;
+
+use jax::_src::abstract_arrays::{ensure_registered, set_dtype_config};
+use jax::_src::core::{
+    AbstractValueRef, CoreIrValue, ShapedArray, is_literalable, register_pytype_aval_mapping,
+    typeof_value, valid_jaxtype,
+};
+use jax::_src::dtypes::{DType, DtypeConfig};
+use jax::_src::literals::TypedInt;
+
+/// Serializes tests that change the installed dtype configuration.
+static CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+fn config_lock() -> std::sync::MutexGuard<'static, ()> {
+    CONFIG_LOCK
+        .get_or_init(|| Mutex::new(()))
+        .lock()
+        .expect("config test lock poisoned")
+}
+
+fn value_of<T: 'static + Send + Sync>(value: T) -> CoreIrValue {
+    Arc::new(value)
+}
+
+#[test]
+fn registered_host_scalars_abstractify_like_python() {
+    let _lock = config_lock();
+    ensure_registered();
+    set_dtype_config(DtypeConfig::default());
+
+    let bool_aval = typeof_value(&value_of(true)).unwrap();
+    assert_eq!(bool_aval.str_short(true, false).unwrap(), "bool[]");
+    let int_aval = typeof_value(&value_of(3_i64)).unwrap();
+    assert_eq!(int_aval.str_short(true, false).unwrap(), "i32[]");
+    let float_aval = typeof_value(&value_of(1.5_f64)).unwrap();
+    assert_eq!(float_aval.str_short(true, false).unwrap(), "f32[]");
+
+    set_dtype_config(DtypeConfig {
+        enable_x64: true,
+        ..DtypeConfig::default()
+    });
+    let int_aval = typeof_value(&value_of(3_i64)).unwrap();
+    assert_eq!(int_aval.str_short(true, false).unwrap(), "i64[]");
+    let float_aval = typeof_value(&value_of(1.5_f64)).unwrap();
+    assert_eq!(float_aval.str_short(true, false).unwrap(), "f64[]");
+
+    // Python int overflow keeps the source message.
+    let too_big = value_of(BigInt::from(i32::MAX) + BigInt::from(1));
+    set_dtype_config(DtypeConfig::default());
+    let error = typeof_value(&too_big).unwrap_err();
+    assert_eq!(
+        error.class(),
+        jax::_src::core::SourceErrorClass::OverflowError
+    );
+    assert!(
+        error.message().contains("too large to convert to int32"),
+        "{}",
+        error.message()
+    );
+}
+
+#[test]
+fn typed_scalars_use_their_own_aval() {
+    let _lock = config_lock();
+    ensure_registered();
+    let typed = value_of(TypedInt::new(BigInt::from(7), DType::Int8));
+    let aval = typeof_value(&typed).unwrap();
+    assert_eq!(aval.str_short(true, false).unwrap(), "i8[]");
+    assert!(is_literalable(&typed));
+}
+
+#[test]
+fn text_is_not_a_valid_jax_type() {
+    ensure_registered();
+    let error = typeof_value(&value_of("hello".to_owned())).unwrap_err();
+    assert_eq!(error.class(), jax::_src::core::SourceErrorClass::TypeError);
+    assert_eq!(
+        error.message(),
+        "Argument 'hello' of type str is not a valid JAX type"
+    );
+    assert!(!valid_jaxtype(&value_of("hello".to_owned())));
+}
+
+#[test]
+fn unknown_types_report_the_source_error_and_are_not_literalable() {
+    #[derive(Clone)]
+    struct Host;
+
+    let error = typeof_value(&value_of(Host)).unwrap_err();
+    assert!(
+        error.message().contains("is not a valid JAX type"),
+        "{}",
+        error.message()
+    );
+    assert!(!valid_jaxtype(&value_of(Host)));
+    assert!(!is_literalable(&value_of(Host)));
+
+    // Custom registrations can abstractify a host type and make it literalable.
+    register_pytype_aval_mapping::<Host>(
+        "Host",
+        Arc::new(|_value: &CoreIrValue| {
+            Ok(AbstractValueRef::new(ShapedArray::new(
+                Vec::new(),
+                DType::Float32,
+                false,
+            )))
+        }),
+    );
+    let aval = typeof_value(&value_of(Host)).unwrap();
+    assert_eq!(aval.str_short(true, false).unwrap(), "f32[]");
+    assert!(valid_jaxtype(&value_of(Host)));
+}
+
+#[test]
+fn abstract_value_handles_are_their_own_aval() {
+    ensure_registered();
+    let aval: AbstractValueRef =
+        AbstractValueRef::new(ShapedArray::new(Vec::new(), DType::Int32, false));
+    let value: CoreIrValue = Arc::new(aval.clone());
+    let resolved = typeof_value(&value).unwrap();
+    assert!(resolved.ptr_eq(&aval));
+
+    assert!(is_literalable(&value_of(1_usize)));
+    assert!(is_literalable(&value_of(2.5_f64)));
+    assert!(is_literalable(&value_of(1_i32)));
+    assert!(is_literalable(&value_of(1_u64)));
+    assert!(is_literalable(&value_of(false)));
+}
