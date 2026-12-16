@@ -19,6 +19,7 @@ use jax::_src::config::{
     optional_string_state_parser, parse_bool_value, register_initial_states_from,
     string_state_parser,
 };
+use jax::_src::tree_util::PyTreeTuple;
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
 
 fn native_sources() -> PathBuf {
@@ -539,6 +540,55 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         values: vec!["native".to_owned()],
         display: "['native']".to_owned(),
     };
+    let empty_tuple = NativeConfigValue::empty_tuple();
+    assert_eq!(
+        empty_tuple.identity(),
+        NativeConfigValue::empty_tuple().identity()
+    );
+    assert!(!parse_bool_value(&empty_tuple).unwrap());
+    assert!(
+        PyTreeTuple::try_from(empty_tuple.clone())
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    assert_eq!(empty_tuple.source_numeric_diagnostic().unwrap().repr, "()");
+    let empty_tuple_id = provider
+        .register(
+            "native_empty_tuple",
+            empty_tuple.clone(),
+            ConfigMetadata::default(),
+        )
+        .expect("register empty tuple value");
+    let empty_tuple_roundtrip = provider
+        .get(empty_tuple_id)
+        .expect("read empty tuple value");
+    assert_eq!(empty_tuple_roundtrip.identity(), empty_tuple.identity());
+    assert!(
+        PyTreeTuple::try_from(empty_tuple_roundtrip)
+            .unwrap()
+            .0
+            .is_empty()
+    );
+    let empty_tuple_int_error = int_state_parser::<ConfigNativeProvider>(empty_tuple.clone())
+        .expect_err("empty tuple is not an int config value");
+    assert_eq!(
+        empty_tuple_int_error.message,
+        "new int config value must be None or of type int, got () of type <class 'tuple'>"
+    );
+    let empty_tuple_string_error = string_state_parser::<ConfigNativeProvider>(empty_tuple.clone())
+        .expect_err("empty tuple is not a string config value");
+    assert_eq!(
+        empty_tuple_string_error.message,
+        "new string config value must be of type str, got () of type <class 'tuple'>."
+    );
+    let empty_tuple_enum_error =
+        enum_string_state_parser::<ConfigNativeProvider, _>(empty_tuple, &native_options)
+            .expect_err("empty tuple is not a string enum value");
+    assert_eq!(
+        empty_tuple_enum_error.message,
+        "new enum value must be in ['native'], got () of type <class 'tuple'>."
+    );
     assert_eq!(
         enum_string_state_parser::<ConfigNativeProvider, _>(text.clone(), &native_options)
             .unwrap()
