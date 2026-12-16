@@ -21,7 +21,8 @@ use super::{
     ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
     NumpyDtypePromotion, SourceEnum, SourceEnumInput, SourceEnumValue, SourceErrorClass,
     SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue, SourceOptionalBoolValue,
-    SourceStringInput, SourceStringValue, SourceTruthiness,
+    SourceOptionalStringStateValue, SourceStringInput, SourceStringStateValue, SourceStringValue,
+    SourceTruthiness,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -494,6 +495,18 @@ impl SourceStringValue for NativeConfigValue {
     }
 }
 
+impl SourceStringStateValue for NativeConfigValue {
+    fn from_source_string(value: String) -> Self {
+        Self::string(value)
+    }
+}
+
+impl SourceOptionalStringStateValue for NativeConfigValue {
+    fn source_none() -> Self {
+        Self::none()
+    }
+}
+
 impl SourceEnumValue<ExplicitX64Mode> for NativeConfigValue {
     fn source_enum_input(&self) -> Result<SourceEnumInput<ExplicitX64Mode>, ConfigParseError> {
         Ok(match &self.kind {
@@ -617,6 +630,11 @@ pub struct ConfigNativeProvider {
 }
 
 impl ConfigNativeProvider {
+    /// Opens the Python-free config library built with the `jaxlib` crate.
+    pub fn open_bundled() -> Result<Self, NativeConfigError> {
+        Self::open(ConfigLibrary::bundled_path())
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, NativeConfigError> {
         Ok(Self {
             library: Arc::new(ConfigLibrary::open(path.as_ref())?),
