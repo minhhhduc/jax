@@ -191,8 +191,12 @@ impl ConfigValue {
 
     /// Downcasts the payload when it has type `T`.
     pub fn payload<T: Any>(&self) -> Option<&T> {
+        if !std::ptr::eq(self.ops.as_ptr(), &raw const VALUE_OPS) {
+            return None;
+        }
         // SAFETY: `ptr` came from `Arc<ConfigValuePayload>`, which stays alive
-        // while this reference exists.
+        // while this reference exists, and the ops tag proves this is the
+        // allocation layout created by `ConfigValue::new`.
         let payload = unsafe { &*self.ptr.as_ptr().cast::<ConfigValuePayload>() };
         payload.0.downcast_ref::<T>()
     }
@@ -625,6 +629,61 @@ fn to_handles(values: &[Option<&ConfigValue>]) -> Vec<JaxConfigHandle> {
         .iter()
         .map(|value| value.map_or_else(unset_handle, ConfigValue::handle))
         .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::{
+        Arc,
+        atomic::{AtomicUsize, Ordering},
+    };
+
+    struct ForeignPayload {
+        drops: Arc<AtomicUsize>,
+    }
+
+    unsafe extern "C" fn retain_foreign(value: *mut JaxConfigValue) -> *mut JaxConfigValue {
+        // SAFETY: the test allocation is an Arc<ForeignPayload> and uses the
+        // foreign ops table for every retain/release operation.
+        unsafe { Arc::increment_strong_count(value.cast::<ForeignPayload>()) };
+        value
+    }
+
+    unsafe extern "C" fn release_foreign(value: *mut JaxConfigValue) {
+        // SAFETY: this balances the Arc reference represented by `value`.
+        let payload = unsafe { Arc::from_raw(value.cast::<ForeignPayload>()) };
+        if Arc::strong_count(&payload) == 1 {
+            payload.drops.fetch_add(1, Ordering::SeqCst);
+        }
+        drop(payload);
+    }
+
+    static FOREIGN_OPS: JaxConfigValueOps = JaxConfigValueOps {
+        retain: retain_foreign,
+        release: release_foreign,
+    };
+
+    #[test]
+    fn payload_rejects_foreign_ops_without_leaking_or_downcasting() {
+        let drops = Arc::new(AtomicUsize::new(0));
+        let foreign = Arc::new(ForeignPayload {
+            drops: Arc::clone(&drops),
+        });
+        let ptr = unsafe { NonNull::new_unchecked(Arc::into_raw(foreign) as *mut JaxConfigValue) };
+        let value = ConfigValue {
+            ptr,
+            ops: NonNull::from(&FOREIGN_OPS),
+        };
+
+        assert!(value.payload::<String>().is_none());
+        let clone = value.clone();
+        assert!(clone.payload::<ForeignPayload>().is_none());
+        drop(value);
+        assert_eq!(drops.load(Ordering::SeqCst), 0);
+        drop(clone);
+        assert_eq!(drops.load(Ordering::SeqCst), 1);
+    }
 }
 
 /// A loaded shared library that exports `jax_config_api`.

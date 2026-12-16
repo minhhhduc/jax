@@ -11,9 +11,11 @@ use num_bigint::BigInt;
 use jax::_src::config::native::{ConfigNativeProvider, NativeConfigError, NativeConfigValue};
 use jax::_src::config::{
     Config, ConfigError, ConfigMetadata, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
-    NumpyDtypePromotion, SourceNumericInput, SourceNumericValue, StateOptions, enum_state_parser,
+    NumpyDtypePromotion, SourceErrorClass, SourceNumericInput, SourceNumericValue,
+    SourceStringInput, SourceStringValue, StateOptions, enum_state_parser,
     enum_state_parser_with_validator, float_state_parser, int_state_parser,
-    int_state_parser_with_validator, register_initial_states_from,
+    int_state_parser_with_validator, optional_string_state_parser, register_initial_states_from,
+    string_state_parser,
 };
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
 
@@ -326,7 +328,10 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         .unwrap();
     assert!(validator_called);
     assert_eq!(validated_result.identity(), validated.identity());
-    assert!(validated.source_numeric_diagnostic().is_err());
+    assert_eq!(
+        validated.source_numeric_diagnostic().unwrap().repr,
+        huge.to_string()
+    );
     let bigint_id = provider
         .register(
             "native_bigint",
@@ -348,6 +353,49 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     assert_eq!(
         float_error.message,
         "new float config value must be None or of type float, got text of type <class 'str'>"
+    );
+
+    let text = NativeConfigValue::string("native");
+    assert_eq!(text.source_string_input(), SourceStringInput::String);
+    assert_eq!(
+        string_state_parser::<ConfigNativeProvider>(text.clone())
+            .unwrap()
+            .identity(),
+        text.identity()
+    );
+    assert_eq!(
+        optional_string_state_parser::<ConfigNativeProvider>(text.clone())
+            .unwrap()
+            .identity(),
+        text.identity()
+    );
+    let none_string_error = string_state_parser::<ConfigNativeProvider>(NativeConfigValue::none())
+        .expect_err("None is rejected by the required string parser");
+    assert_eq!(
+        none_string_error.source_class(),
+        Some(SourceErrorClass::TypeError)
+    );
+    assert_eq!(
+        none_string_error.message,
+        "new string config value must be of type str, got None of type <class 'NoneType'>."
+    );
+    let none_string = NativeConfigValue::none();
+    assert_eq!(
+        optional_string_state_parser::<ConfigNativeProvider>(none_string.clone())
+            .unwrap()
+            .identity(),
+        none_string.identity()
+    );
+    let promotion_string = NativeConfigValue::from(NumpyDtypePromotion::Standard);
+    assert_eq!(
+        promotion_string.source_string_input(),
+        SourceStringInput::String
+    );
+    assert_eq!(
+        string_state_parser::<ConfigNativeProvider>(promotion_string.clone())
+            .unwrap()
+            .identity(),
+        promotion_string.identity()
     );
 
     assert_eq!(

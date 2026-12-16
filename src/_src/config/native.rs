@@ -15,7 +15,7 @@ use num_bigint::BigInt;
 use super::{
     ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
     NumpyDtypePromotion, SourceEnum, SourceEnumInput, SourceEnumValue, SourceNumericDiagnostic,
-    SourceNumericInput, SourceNumericValue, SourceTruthiness,
+    SourceNumericInput, SourceNumericValue, SourceStringInput, SourceStringValue, SourceTruthiness,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -252,9 +252,29 @@ impl SourceNumericValue for NativeConfigValue {
 
     fn source_numeric_diagnostic(&self) -> Result<SourceNumericDiagnostic, ConfigParseError> {
         match &self.kind {
+            ValueKind::None => Ok(SourceNumericDiagnostic {
+                repr: "None".to_owned(),
+                type_name: "<class 'NoneType'>".to_owned(),
+            }),
+            ValueKind::Bool(value) => Ok(SourceNumericDiagnostic {
+                repr: if *value { "True" } else { "False" }.to_owned(),
+                type_name: "<class 'bool'>".to_owned(),
+            }),
+            ValueKind::Integer(value) => Ok(SourceNumericDiagnostic {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".to_owned(),
+            }),
             ValueKind::String(value) => Ok(SourceNumericDiagnostic {
                 repr: value.clone(),
                 type_name: "<class 'str'>".to_owned(),
+            }),
+            ValueKind::Explicit(value) => Ok(SourceNumericDiagnostic {
+                repr: match value {
+                    ExplicitX64Mode::Warn => "1".to_owned(),
+                    ExplicitX64Mode::Error => "2".to_owned(),
+                    ExplicitX64Mode::Allow => "3".to_owned(),
+                },
+                type_name: "<enum 'ExplicitX64Mode'>".to_owned(),
             }),
             ValueKind::Promotion(value) => Ok(SourceNumericDiagnostic {
                 repr: match value {
@@ -263,10 +283,23 @@ impl SourceNumericValue for NativeConfigValue {
                 },
                 type_name: "<enum 'NumpyDtypePromotion'>".to_owned(),
             }),
-            _ => Err(ConfigParseError::new(
-                "native numeric diagnostic is unavailable for this value",
-            )),
         }
+    }
+}
+
+impl SourceStringValue for NativeConfigValue {
+    fn source_string_input(&self) -> SourceStringInput {
+        match &self.kind {
+            ValueKind::None => SourceStringInput::None,
+            ValueKind::String(_) | ValueKind::Promotion(_) => SourceStringInput::String,
+            ValueKind::Bool(_) | ValueKind::Integer(_) | ValueKind::Explicit(_) => {
+                SourceStringInput::Other
+            }
+        }
+    }
+
+    fn source_string_diagnostic(&self) -> Result<SourceNumericDiagnostic, ConfigParseError> {
+        self.source_numeric_diagnostic()
     }
 }
 
