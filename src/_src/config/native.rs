@@ -4,6 +4,7 @@
 //! protocol. Unknown `Any` payloads are rejected rather than given fabricated
 //! truthiness or display text.
 
+use std::any::Any;
 use std::error::Error;
 use std::fmt;
 use std::path::Path;
@@ -12,14 +13,15 @@ use std::sync::{Arc, OnceLock};
 use jaxlib::config::{ConfigApiError, ConfigLibrary, ConfigValue, SnapshotKind};
 use num_bigint::{BigInt, BigUint};
 
-use crate::_src::tree_util::PyTreeTuple;
+use crate::_src::core::CoreIrValue;
+use crate::_src::tree_util::{PyTreeNone, PyTreeTuple};
 
-use super::super::deprecations::python_float_repr;
+use super::super::deprecations::{python_float_repr, python_repr};
 use super::{
     ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
     NumpyDtypePromotion, SourceEnum, SourceEnumInput, SourceEnumValue, SourceErrorClass,
-    SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue, SourceStringInput,
-    SourceStringValue, SourceTruthiness,
+    SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue, SourceOptionalBoolValue,
+    SourceStringInput, SourceStringValue, SourceTruthiness,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -37,6 +39,65 @@ fn source_int_repr(value: &BigInt) -> Result<String, ConfigParseError> {
     Ok(value.to_string())
 }
 
+fn tuple_element_repr(value: &CoreIrValue) -> Result<String, ConfigParseError> {
+    let value = &**value as &dyn Any;
+    if value.is::<NativeNone>() || value.is::<PyTreeNone>() || value.is::<()>() {
+        return Ok("None".to_owned());
+    }
+    if let Some(value) = value.downcast_ref::<bool>() {
+        return Ok(if *value { "True" } else { "False" }.to_owned());
+    }
+    if let Some(value) = value.downcast_ref::<BigInt>() {
+        return source_int_repr(value);
+    }
+    if let Some(value) = value.downcast_ref::<f64>() {
+        return Ok(python_float_repr(*value));
+    }
+    if let Some(value) = value.downcast_ref::<String>() {
+        return Ok(python_repr(value));
+    }
+    if let Some(value) = value.downcast_ref::<ExplicitX64Mode>() {
+        let (name, number) = match value {
+            ExplicitX64Mode::Warn => ("WARN", "1"),
+            ExplicitX64Mode::Error => ("ERROR", "2"),
+            ExplicitX64Mode::Allow => ("ALLOW", "3"),
+        };
+        return Ok(format!("<ExplicitX64Mode.{name}: {number}>"));
+    }
+    if let Some(value) = value.downcast_ref::<NumpyDtypePromotion>() {
+        let (name, text) = match value {
+            NumpyDtypePromotion::Standard => ("STANDARD", "'standard'"),
+            NumpyDtypePromotion::Strict => ("STRICT", "'strict'"),
+        };
+        return Ok(format!("<NumpyDtypePromotion.{name}: {text}>"));
+    }
+    if let Some(value) = value.downcast_ref::<PyTreeTuple>() {
+        return tuple_repr(value);
+    }
+    Err(ConfigParseError::with_class(
+        SourceErrorClass::NotImplementedError,
+        "tuple element repr requires a supported Rust source protocol",
+    ))
+}
+
+fn tuple_repr(tuple: &PyTreeTuple) -> Result<String, ConfigParseError> {
+    if tuple.0.is_empty() {
+        return Ok("()".to_owned());
+    }
+    let mut rendered = String::from("(");
+    for (index, value) in tuple.0.iter().enumerate() {
+        if index != 0 {
+            rendered.push_str(", ");
+        }
+        rendered.push_str(&tuple_element_repr(value)?);
+    }
+    if tuple.0.len() == 1 {
+        rendered.push(',');
+    }
+    rendered.push(')');
+    Ok(rendered)
+}
+
 #[derive(Clone, Debug)]
 enum ValueKind {
     None,
@@ -44,6 +105,7 @@ enum ValueKind {
     Integer(BigInt),
     Float(f64),
     EmptyTuple,
+    Tuple(PyTreeTuple),
     String(String),
     Explicit(ExplicitX64Mode),
     Promotion(NumpyDtypePromotion),
@@ -114,14 +176,17 @@ impl NativeConfigValue {
                 kind: ValueKind::Float(payload),
             });
         }
-        if let Some(payload) = value.payload::<PyTreeTuple>() {
+        if let Some(payload) = value.payload::<PyTreeTuple>().cloned() {
             if payload.0.is_empty() {
                 return Ok(Self {
                     value,
                     kind: ValueKind::EmptyTuple,
                 });
             }
-            return Err(NativeConfigError::UnsupportedValue);
+            return Ok(Self {
+                value,
+                kind: ValueKind::Tuple(payload),
+            });
         }
         let string_payload = value.payload::<String>().cloned();
         if let Some(payload) = string_payload {
@@ -160,6 +225,18 @@ impl From<bool> for NativeConfigValue {
             kind: ValueKind::Bool(value),
         })
         .clone()
+    }
+}
+
+impl From<PyTreeTuple> for NativeConfigValue {
+    fn from(value: PyTreeTuple) -> Self {
+        if value.0.is_empty() {
+            return Self::empty_tuple();
+        }
+        Self {
+            value: ConfigValue::new(value.clone()),
+            kind: ValueKind::Tuple(value),
+        }
     }
 }
 
@@ -268,11 +345,8 @@ impl TryFrom<NativeConfigValue> for PyTreeTuple {
         value
             .value
             .payload::<PyTreeTuple>()
-            .filter(|tuple| tuple.0.is_empty())
             .cloned()
-            .ok_or(NativeValueCodecError(
-                "native config value is not empty tuple",
-            ))
+            .ok_or(NativeValueCodecError("native config value is not tuple"))
     }
 }
 
@@ -314,9 +388,24 @@ impl SourceTruthiness for NativeConfigValue {
             ValueKind::Integer(value) => Ok(value != &BigInt::from(0_u8)),
             ValueKind::Float(value) => Ok(*value != 0.0),
             ValueKind::EmptyTuple => Ok(false),
+            ValueKind::Tuple(value) => Ok(!value.0.is_empty()),
             ValueKind::String(value) => Ok(!value.is_empty()),
             ValueKind::Explicit(_) | ValueKind::Promotion(_) => Ok(true),
         }
+    }
+}
+
+impl SourceOptionalBoolValue for NativeConfigValue {
+    fn source_optional_truthy(&self) -> Result<Option<bool>, ConfigParseError> {
+        if matches!(self.kind, ValueKind::None) {
+            Ok(None)
+        } else {
+            Ok(Some(self.source_truthy()?))
+        }
+    }
+
+    fn source_none() -> Self {
+        Self::none()
     }
 }
 
@@ -328,7 +417,7 @@ impl SourceNumericValue for NativeConfigValue {
                 SourceNumericInput::Integer
             }
             ValueKind::Float(_) => SourceNumericInput::Float,
-            ValueKind::EmptyTuple => SourceNumericInput::Other,
+            ValueKind::EmptyTuple | ValueKind::Tuple(_) => SourceNumericInput::Other,
             ValueKind::String(_) | ValueKind::Promotion(_) => SourceNumericInput::Other,
         }
     }
@@ -353,6 +442,10 @@ impl SourceNumericValue for NativeConfigValue {
             }),
             ValueKind::EmptyTuple => Ok(SourceNumericDiagnostic {
                 repr: "()".to_owned(),
+                type_name: "<class 'tuple'>".to_owned(),
+            }),
+            ValueKind::Tuple(value) => Ok(SourceNumericDiagnostic {
+                repr: tuple_repr(value)?,
                 type_name: "<class 'tuple'>".to_owned(),
             }),
             ValueKind::String(value) => Ok(SourceNumericDiagnostic {
@@ -391,6 +484,7 @@ impl SourceStringValue for NativeConfigValue {
             | ValueKind::Integer(_)
             | ValueKind::Float(_)
             | ValueKind::EmptyTuple
+            | ValueKind::Tuple(_)
             | ValueKind::Explicit(_) => SourceStringInput::Other,
         }
     }
@@ -426,6 +520,10 @@ impl SourceEnumValue<ExplicitX64Mode> for NativeConfigValue {
             },
             ValueKind::EmptyTuple => SourceEnumInput::Other {
                 repr: "()".to_owned(),
+                type_name: "<class 'tuple'>".to_owned(),
+            },
+            ValueKind::Tuple(value) => SourceEnumInput::Other {
+                repr: tuple_repr(value)?,
                 type_name: "<class 'tuple'>".to_owned(),
             },
             ValueKind::Promotion(value) => SourceEnumInput::String(match value {
@@ -465,6 +563,10 @@ impl SourceEnumValue<NumpyDtypePromotion> for NativeConfigValue {
             },
             ValueKind::EmptyTuple => SourceEnumInput::Other {
                 repr: "()".to_owned(),
+                type_name: "<class 'tuple'>".to_owned(),
+            },
+            ValueKind::Tuple(value) => SourceEnumInput::Other {
+                repr: tuple_repr(value)?,
                 type_name: "<class 'tuple'>".to_owned(),
             },
             ValueKind::Explicit(value) => SourceEnumInput::Other {
