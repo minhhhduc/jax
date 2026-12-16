@@ -207,3 +207,73 @@ fn trait_update_parses_kwargs() {
         Ok(values) if values.len() == 1
     ));
 }
+
+#[test]
+fn ref_effects_match_source_equality_and_registration() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    use jax::_src::core::JaxprPpContext;
+    use jax::_src::effects::{
+        Effect, EffectValue, control_flow_allowed_effects, custom_derivatives_allowed_effects,
+        partial_eval_kept_effects, remat_allowed_effects,
+    };
+    use jax::_src::pretty_printer::{OutputFormat, format_doc};
+    use jax::_src::state::types::{AccumEffect, ReadEffect, RefEffect, StateEffect, WriteEffect};
+
+    let read = ReadEffect::new(0);
+    assert_eq!(read.to_string(), "Read<0>");
+    assert_eq!(read.name(), "Read");
+    assert_eq!(read.input(), 0);
+    assert_eq!(read, ReadEffect::new(0));
+    assert!(EffectValue::new(ReadEffect::new(0)) != EffectValue::new(WriteEffect::new(0)));
+
+    let mut left = DefaultHasher::new();
+    read.hash(&mut left);
+    let mut right = DefaultHasher::new();
+    ReadEffect::new(0).hash(&mut right);
+    assert_eq!(left.finish(), right.finish());
+
+    let read_value = EffectValue::new(ReadEffect::new(0));
+    let write_value = EffectValue::new(WriteEffect::new(0));
+    assert_ne!(read_value.source_hash(), write_value.source_hash());
+    assert!(read_value.is_instance_of::<RefEffect>());
+    assert!(read_value.is_instance_of::<ReadEffect>());
+    assert!(!read_value.is_instance_of::<WriteEffect>());
+    let accum_value = EffectValue::new(AccumEffect::new(1));
+    assert!(accum_value.is_instance_of::<RefEffect>());
+
+    assert!(control_flow_allowed_effects.contains(&read));
+    assert!(custom_derivatives_allowed_effects.contains(&WriteEffect::new(0)));
+    assert!(partial_eval_kept_effects.contains(&AccumEffect::new(0)));
+    assert!(remat_allowed_effects.contains(&ReadEffect::new(0)));
+
+    let atom_class = Effect::jaxpr_input_atom_effect(&read).unwrap();
+    assert_eq!(atom_class.input(), &0);
+    let replaced_value = atom_class.with_input_index(3).unwrap();
+    assert_eq!(
+        replaced_value
+            .downcast_ref::<ReadEffect>()
+            .expect("class preserved")
+            .input(),
+        3
+    );
+    // The trait object cannot offer the `Self: Sized` replacement method.
+    use jax::_src::effects::JaxprInputEffectClass;
+    assert_eq!(
+        JaxprInputEffectClass::replace_input(&ReadEffect::new(0), 2).input(),
+        2
+    );
+
+    let context = JaxprPpContext::new(None);
+    let doc = read.pretty_print(&context);
+    assert_eq!(
+        format_doc(&doc, 80, false, OutputFormat::Text, false, "", None).trim(),
+        "Read<0>"
+    );
+
+    let state_effect = StateEffect::Accum(AccumEffect::new(2));
+    assert_eq!(state_effect.input(), 2);
+    let erased = EffectValue::new(AccumEffect::new(state_effect.input()));
+    assert!(erased.is_instance_of::<AccumEffect>());
+}
