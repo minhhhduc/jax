@@ -1102,7 +1102,7 @@ pub enum SourceEnumInput<E> {
 }
 
 pub trait SourceEnumValue<E> {
-    fn source_enum_input(&self) -> SourceEnumInput<E>;
+    fn source_enum_input(&self) -> Result<SourceEnumInput<E>, ConfigParseError>;
 }
 
 pub fn enum_state_parser<P, E>(value: P::Value) -> Result<P::Value, ConfigParseError>
@@ -1127,7 +1127,7 @@ where
     P::Value: SourceEnumValue<E> + From<E>,
     F: FnOnce(&E) -> Result<(), ConfigParseError>,
 {
-    let parsed = match value.source_enum_input() {
+    let parsed = match value.source_enum_input()? {
         SourceEnumInput::String(value) => return Ok(P::Value::from(E::from_source_str(&value)?)),
         SourceEnumInput::Enum(value) => value,
         SourceEnumInput::Other { repr, type_name } => {

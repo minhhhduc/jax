@@ -224,8 +224,8 @@ impl SourceStringValue for Value {
 }
 
 impl SourceEnumValue<ExplicitX64Mode> for Value {
-    fn source_enum_input(&self) -> SourceEnumInput<ExplicitX64Mode> {
-        match self {
+    fn source_enum_input(&self) -> Result<SourceEnumInput<ExplicitX64Mode>, ConfigParseError> {
+        Ok(match self {
             Value::String(value) => SourceEnumInput::String(value.clone()),
             Value::Explicit(value) => SourceEnumInput::Enum(*value),
             Value::Bool(value) => SourceEnumInput::Other {
@@ -256,13 +256,13 @@ impl SourceEnumValue<ExplicitX64Mode> for Value {
                 repr: display.clone(),
                 type_name: "<class 'CustomValue'>".into(),
             },
-        }
+        })
     }
 }
 
 impl SourceEnumValue<NumpyDtypePromotion> for Value {
-    fn source_enum_input(&self) -> SourceEnumInput<NumpyDtypePromotion> {
-        match self {
+    fn source_enum_input(&self) -> Result<SourceEnumInput<NumpyDtypePromotion>, ConfigParseError> {
+        Ok(match self {
             Value::String(value) => SourceEnumInput::String(value.clone()),
             Value::Promotion(value) => SourceEnumInput::Enum(*value),
             Value::Bool(value) => SourceEnumInput::Other {
@@ -293,7 +293,7 @@ impl SourceEnumValue<NumpyDtypePromotion> for Value {
                 repr: display.clone(),
                 type_name: "<class 'CustomValue'>".into(),
             },
-        }
+        })
     }
 }
 

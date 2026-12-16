@@ -14,8 +14,8 @@ use jax::_src::config::{
     NumpyDtypePromotion, SourceErrorClass, SourceNumericInput, SourceNumericValue,
     SourceStringInput, SourceStringValue, StateOptions, enum_state_parser,
     enum_state_parser_with_validator, float_state_parser, int_state_parser,
-    int_state_parser_with_validator, optional_string_state_parser, parse_bool_value,
-    register_initial_states_from, string_state_parser,
+    int_state_parser_with_validator, make_user_context, optional_string_state_parser,
+    parse_bool_value, register_initial_states_from, string_state_parser,
 };
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
 
@@ -355,6 +355,44 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         "new float config value must be None or of type float, got text of type <class 'str'>"
     );
 
+    let digits_4300 = BigInt::from(10_u8).pow(4299_u32);
+    let digits_4301 = BigInt::from(10_u8).pow(4300_u32);
+    for integer in [digits_4300.clone(), -digits_4300.clone()] {
+        let value = NativeConfigValue::from(integer);
+        assert!(value.source_numeric_diagnostic().is_ok());
+    }
+    let digit_limit_message = "Exceeds the limit (4300 digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit";
+    for integer in [digits_4301.clone(), -digits_4301.clone()] {
+        let value = NativeConfigValue::from(integer);
+        let diagnostic = value
+            .source_numeric_diagnostic()
+            .expect_err("4301-digit integer diagnostic must be bounded");
+        assert_eq!(
+            diagnostic.source_class(),
+            Some(SourceErrorClass::ValueError)
+        );
+        assert_eq!(diagnostic.message, digit_limit_message);
+        let accepted_int = int_state_parser::<ConfigNativeProvider>(value.clone())
+            .expect("numeric int parser must not stringify accepted values");
+        assert_eq!(accepted_int.identity(), value.identity());
+        let string_error = string_state_parser::<ConfigNativeProvider>(value.clone())
+            .expect_err("oversized integer is not a string");
+        assert_eq!(
+            string_error.source_class(),
+            Some(SourceErrorClass::ValueError)
+        );
+        assert!(std::error::Error::source(&string_error).is_none());
+        assert_eq!(string_error.message, digit_limit_message);
+        let enum_error = enum_state_parser::<ConfigNativeProvider, ExplicitX64Mode>(value)
+            .expect_err("oversized integer is not an enum");
+        assert_eq!(
+            enum_error.source_class(),
+            Some(SourceErrorClass::ValueError)
+        );
+        assert!(std::error::Error::source(&enum_error).is_none());
+        assert_eq!(enum_error.message, digit_limit_message);
+    }
+
     let floats = [1.25_f64, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
     for float in floats {
         let value = NativeConfigValue::from(float);
@@ -513,6 +551,37 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     assert_eq!(
         explicit_from_promotion.message,
         "'standard' is not a valid ExplicitX64Mode"
+    );
+
+    let user_default = NativeConfigValue::string("user-default");
+    let user_config = make_user_context(Arc::clone(&provider), user_default.clone())
+        .expect("native UserConfig should register through the C ABI");
+    let user_alias = user_config.clone();
+    assert_eq!(
+        user_config.get_global().unwrap().identity(),
+        user_default.identity()
+    );
+    let user_local = NativeConfigValue::string("user-local");
+    let user_context = user_config.call(user_local.clone());
+    user_context.enter().unwrap();
+    assert_eq!(
+        user_config.value().unwrap().identity(),
+        user_local.identity()
+    );
+    let user_global = NativeConfigValue::string("user-global");
+    user_alias.set_global(user_global.clone()).unwrap();
+    assert_eq!(
+        user_alias.get_global().unwrap().identity(),
+        user_global.identity()
+    );
+    assert_eq!(
+        user_config.value().unwrap().identity(),
+        user_local.identity()
+    );
+    user_context.exit().unwrap();
+    assert_eq!(
+        user_config.value().unwrap().identity(),
+        user_global.identity()
     );
 
     let surviving_state = state.clone();

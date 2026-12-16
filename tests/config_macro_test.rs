@@ -184,8 +184,13 @@ impl SourceStringValue for Value {
     }
 }
 impl SourceEnumValue<NumpyDtypePromotion> for Value {
-    fn source_enum_input(&self) -> SourceEnumInput<NumpyDtypePromotion> {
-        match self {
+    fn source_enum_input(&self) -> Result<SourceEnumInput<NumpyDtypePromotion>, ConfigParseError> {
+        if let Value::Custom { source_str, .. } = self
+            && source_str == "enum-input-error"
+        {
+            return Err(ConfigParseError::new("original enum input failure"));
+        }
+        Ok(match self {
             Value::String(value) => SourceEnumInput::String(value.clone()),
             Value::Promotion(value) => SourceEnumInput::Enum(*value),
             Value::Bool(value) => SourceEnumInput::Other {
@@ -212,12 +217,12 @@ impl SourceEnumValue<NumpyDtypePromotion> for Value {
                 repr: source_str.clone(),
                 type_name: "<class 'CustomValue'>".into(),
             },
-        }
+        })
     }
 }
 impl SourceEnumValue<ExplicitX64Mode> for Value {
-    fn source_enum_input(&self) -> SourceEnumInput<ExplicitX64Mode> {
-        match self {
+    fn source_enum_input(&self) -> Result<SourceEnumInput<ExplicitX64Mode>, ConfigParseError> {
+        Ok(match self {
             Value::String(value) => SourceEnumInput::String(value.clone()),
             Value::Explicit(value) => SourceEnumInput::Enum(*value),
             Value::Bool(value) => SourceEnumInput::Other {
@@ -244,7 +249,7 @@ impl SourceEnumValue<ExplicitX64Mode> for Value {
                 repr: source_str.clone(),
                 type_name: "<class 'CustomValue'>".into(),
             },
-        }
+        })
     }
 }
 
@@ -382,6 +387,40 @@ fn parser_macros_match_direct_calls_and_errors() {
     .unwrap_err()
     .to_string();
     assert_eq!(direct, bang);
+
+    let validator_calls = Arc::new(AtomicUsize::new(0));
+    let direct_validator_calls = Arc::clone(&validator_calls);
+    let direct = enum_state_parser_with_validator::<Provider, NumpyDtypePromotion, _>(
+        Value::Custom {
+            debug_repr: "debug".into(),
+            source_str: "enum-input-error".into(),
+        },
+        move |_| {
+            direct_validator_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+    )
+    .expect_err("fallible enum classification should propagate");
+    assert_eq!(direct.to_string(), "original enum input failure");
+    assert_eq!(validator_calls.load(Ordering::SeqCst), 0);
+
+    let macro_validator_calls = Arc::new(AtomicUsize::new(0));
+    let macro_validator_calls_in_validator = Arc::clone(&macro_validator_calls);
+    let bang = jax::macros::_src::config::enum_state_parser_with_validator!(
+        Provider,
+        NumpyDtypePromotion;
+        Value::Custom {
+            debug_repr: "debug".into(),
+            source_str: "enum-input-error".into(),
+        },
+        move |_| {
+            macro_validator_calls_in_validator.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        }
+    )
+    .expect_err("macro should propagate fallible enum classification");
+    assert_eq!(bang.to_string(), "original enum input failure");
+    assert_eq!(macro_validator_calls.load(Ordering::SeqCst), 0);
 
     assert_eq!(
         int_state_parser::<Provider>(Value::Bool(true)).unwrap(),

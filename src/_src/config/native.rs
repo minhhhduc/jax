@@ -10,17 +10,30 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use jaxlib::config::{ConfigApiError, ConfigLibrary, ConfigValue, SnapshotKind};
-use num_bigint::BigInt;
+use num_bigint::{BigInt, BigUint};
 
 use super::super::deprecations::python_float_repr;
 use super::{
     ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
-    NumpyDtypePromotion, SourceEnum, SourceEnumInput, SourceEnumValue, SourceNumericDiagnostic,
-    SourceNumericInput, SourceNumericValue, SourceStringInput, SourceStringValue, SourceTruthiness,
+    NumpyDtypePromotion, SourceEnum, SourceEnumInput, SourceEnumValue, SourceErrorClass,
+    SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue, SourceStringInput,
+    SourceStringValue, SourceTruthiness,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 struct NativeNone;
+
+fn source_int_repr(value: &BigInt) -> Result<String, ConfigParseError> {
+    static INT_STRING_LIMIT: OnceLock<BigUint> = OnceLock::new();
+    let limit = INT_STRING_LIMIT.get_or_init(|| BigUint::from(10_u8).pow(4300));
+    if value.magnitude() >= limit {
+        return Err(ConfigParseError::with_class(
+            SourceErrorClass::ValueError,
+            "Exceeds the limit (4300 digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit",
+        ));
+    }
+    Ok(value.to_string())
+}
 
 #[derive(Clone, Debug)]
 enum ValueKind {
@@ -292,7 +305,7 @@ impl SourceNumericValue for NativeConfigValue {
                 type_name: "<class 'bool'>".to_owned(),
             }),
             ValueKind::Integer(value) => Ok(SourceNumericDiagnostic {
-                repr: value.to_string(),
+                repr: source_int_repr(value)?,
                 type_name: "<class 'int'>".to_owned(),
             }),
             ValueKind::Float(value) => Ok(SourceNumericDiagnostic {
@@ -340,8 +353,8 @@ impl SourceStringValue for NativeConfigValue {
 }
 
 impl SourceEnumValue<ExplicitX64Mode> for NativeConfigValue {
-    fn source_enum_input(&self) -> SourceEnumInput<ExplicitX64Mode> {
-        match &self.kind {
+    fn source_enum_input(&self) -> Result<SourceEnumInput<ExplicitX64Mode>, ConfigParseError> {
+        Ok(match &self.kind {
             ValueKind::String(value) => SourceEnumInput::String(value.clone()),
             ValueKind::Explicit(value) => SourceEnumInput::Enum(*value),
             ValueKind::None => SourceEnumInput::Other {
@@ -356,7 +369,7 @@ impl SourceEnumValue<ExplicitX64Mode> for NativeConfigValue {
                 type_name: "<class 'bool'>".to_owned(),
             },
             ValueKind::Integer(value) => SourceEnumInput::Other {
-                repr: value.to_string(),
+                repr: source_int_repr(value)?,
                 type_name: "<class 'int'>".to_owned(),
             },
             ValueKind::Float(value) => SourceEnumInput::Other {
@@ -367,13 +380,13 @@ impl SourceEnumValue<ExplicitX64Mode> for NativeConfigValue {
                 NumpyDtypePromotion::Standard => "standard".to_owned(),
                 NumpyDtypePromotion::Strict => "strict".to_owned(),
             }),
-        }
+        })
     }
 }
 
 impl SourceEnumValue<NumpyDtypePromotion> for NativeConfigValue {
-    fn source_enum_input(&self) -> SourceEnumInput<NumpyDtypePromotion> {
-        match &self.kind {
+    fn source_enum_input(&self) -> Result<SourceEnumInput<NumpyDtypePromotion>, ConfigParseError> {
+        Ok(match &self.kind {
             ValueKind::String(value) => SourceEnumInput::String(value.clone()),
             ValueKind::Promotion(value) => SourceEnumInput::String(match value {
                 NumpyDtypePromotion::Standard => "standard".to_owned(),
@@ -391,7 +404,7 @@ impl SourceEnumValue<NumpyDtypePromotion> for NativeConfigValue {
                 type_name: "<class 'bool'>".to_owned(),
             },
             ValueKind::Integer(value) => SourceEnumInput::Other {
-                repr: value.to_string(),
+                repr: source_int_repr(value)?,
                 type_name: "<class 'int'>".to_owned(),
             },
             ValueKind::Float(value) => SourceEnumInput::Other {
@@ -406,7 +419,7 @@ impl SourceEnumValue<NumpyDtypePromotion> for NativeConfigValue {
                 },
                 type_name: "<enum 'ExplicitX64Mode'>".to_owned(),
             },
-        }
+        })
     }
 }
 
