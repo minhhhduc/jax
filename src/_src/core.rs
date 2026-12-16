@@ -2729,6 +2729,14 @@ pub trait PrimitiveProvider: Send + Sync {
 /// identity/full-raise fallback: callers must supply this seam explicitly.
 pub trait PrimitiveBindValueProvider: Send + Sync {
     fn canonicalize_value(&self, value: &CoreIrValue) -> Result<CoreIrValue, SourceError>;
+    fn source_type_name(&self, value: &CoreIrValue) -> String;
+    fn apply_mesh_rules(
+        &self,
+        primitive: &Primitive,
+        value: CoreIrValue,
+        aval: AbstractValueRef,
+        skip_canonicalization: bool,
+    ) -> Result<(CoreIrValue, AbstractValueRef), SourceError>;
     fn validate_canonical_value(&self, value: &CoreIrValue) -> Result<(), SourceError>;
 }
 
@@ -3262,13 +3270,35 @@ impl Primitive {
         O: TraceDispatchOwner<Value = CoreIrValue> + Send + Sync,
         V: PrimitiveBindValueProvider,
     {
+        let argument_error = |index: usize, arg: &CoreIrValue, error: SourceError| {
+            let error = if error.class == SourceErrorClass::TypeError {
+                SourceError::with_cause(
+                    SourceErrorClass::TypeError,
+                    format!(
+                        "Error interpreting argument to {} as a JAX value. The problematic value is of type {} and was passed to {} at position {}.\n",
+                        self.repr(),
+                        value_provider.source_type_name(arg),
+                        self.repr(),
+                        index,
+                    ),
+                    error,
+                )
+            } else {
+                error
+            };
+            TraceContextError::Source(error)
+        };
         let mut canonical_args = Vec::with_capacity(args.len());
         let mut avals = Vec::with_capacity(args.len());
-        for arg in args {
+        for (index, arg) in args.iter().enumerate() {
             let canonical = value_provider
                 .canonicalize_value(arg)
+                .map_err(|error| argument_error(index, arg, error))?;
+            let aval =
+                typeof_value(&canonical).map_err(|error| argument_error(index, arg, error))?;
+            let (canonical, aval) = value_provider
+                .apply_mesh_rules(self, canonical, aval, self.skip_canonicalization())
                 .map_err(TraceContextError::Source)?;
-            let aval = typeof_value(&canonical).map_err(TraceContextError::Source)?;
             value_provider
                 .validate_canonical_value(&canonical)
                 .map_err(TraceContextError::Source)?;
@@ -3278,9 +3308,10 @@ impl Primitive {
 
         let current = find_top_trace(context, ()).map_err(TraceContextError::Config)?;
         if context.is_none_value(&current) {
-            return self
-                .call_impl(&canonical_args, &params)
-                .map_err(TraceContextError::Core);
+            return Err(TraceContextError::Source(SourceError::new(
+                SourceErrorClass::AttributeError,
+                "current trace has no concrete TraceRef",
+            )));
         }
         let trace = current
             .downcast_ref::<TraceRef<O>>()

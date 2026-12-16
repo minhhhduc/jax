@@ -80,7 +80,6 @@ macro_rules! primitive_bind {
             $params,
         )
     }};
-    ($primitive:expr, $context:expr, $value_provider:expr, $args:expr, $params:expr $(,)?) => {{ $crate::_src::core::primitive_bind($primitive, $context, $value_provider, $args, $params) }};
 }
 
 #[macro_export]

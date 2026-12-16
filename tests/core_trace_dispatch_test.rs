@@ -301,6 +301,7 @@ struct ContextProvider {
     values: Mutex<Vec<CoreIrValue>>,
     events: Arc<Mutex<Vec<String>>>,
     fail_set: Mutex<bool>,
+    fail_canonicalize: Mutex<bool>,
 }
 
 impl ContextProvider {
@@ -436,7 +437,32 @@ impl NativeConfigProvider for ContextProvider {
 impl PrimitiveBindValueProvider for ContextProvider {
     fn canonicalize_value(&self, value: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
         self.event("canonicalize");
+        if *self
+            .fail_canonicalize
+            .lock()
+            .expect("canonicalize failure lock poisoned")
+        {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "canonicalization provider failed",
+            ));
+        }
         Ok(Arc::clone(value))
+    }
+
+    fn source_type_name(&self, _value: &CoreIrValue) -> String {
+        "i64".to_owned()
+    }
+
+    fn apply_mesh_rules(
+        &self,
+        _primitive: &Primitive,
+        value: CoreIrValue,
+        aval: AbstractValueRef,
+        _skip_canonicalization: bool,
+    ) -> Result<(CoreIrValue, AbstractValueRef), SourceError> {
+        self.event("mesh");
+        Ok((value, aval))
     }
 
     fn validate_canonical_value(&self, _value: &CoreIrValue) -> Result<(), SourceError> {
@@ -607,6 +633,41 @@ fn primitive_bind_discovers_and_canonicalizes_through_current_context() {
         ["bind:1", "bind:1", "bind:1"]
     );
 
+    *provider
+        .fail_canonicalize
+        .lock()
+        .expect("canonicalize failure lock poisoned") = true;
+    let argument_error = primitive
+        .bind::<ContextProvider, CoreDispatchOwner, ContextProvider>(
+            &context,
+            provider.as_ref(),
+            &args,
+            params(),
+        )
+        .unwrap_err();
+    let argument_source = match argument_error {
+        TraceContextError::Source(source) => source,
+        other => panic!("unexpected argument error: {other}"),
+    };
+    assert!(
+        argument_source
+            .message
+            .contains("Error interpreting argument to bind as a JAX value.")
+    );
+    assert!(argument_source.message.contains("type i64"));
+    assert!(argument_source.message.contains("position 0"));
+    assert_eq!(
+        argument_source
+            .source()
+            .expect("contextual source cause missing")
+            .to_string(),
+        "canonicalization provider failed"
+    );
+    *provider
+        .fail_canonicalize
+        .lock()
+        .expect("canonicalize failure lock poisoned") = false;
+
     context
         .set_trace(Some(Arc::new(7_i64) as CoreIrValue))
         .unwrap();
@@ -621,6 +682,19 @@ fn primitive_bind_discovers_and_canonicalizes_through_current_context() {
     assert!(matches!(
         error,
         TraceContextError::Source(source) if source.class == SourceErrorClass::TypeError
+    ));
+    context.set_trace(None).unwrap();
+    let empty_error = primitive
+        .bind::<ContextProvider, CoreDispatchOwner, ContextProvider>(
+            &context,
+            provider.as_ref(),
+            &args,
+            params(),
+        )
+        .unwrap_err();
+    assert!(matches!(
+        empty_error,
+        TraceContextError::Source(source) if source.class == SourceErrorClass::AttributeError
     ));
 }
 
@@ -661,6 +735,7 @@ fn primitive_bind_preserves_source_phase_order_and_restores_trace() {
             .as_slice(),
         [
             "canonicalize",
+            "mesh",
             "validate",
             "set:1:none",
             "set:0:none",
