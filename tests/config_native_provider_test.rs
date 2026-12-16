@@ -10,14 +10,14 @@ use num_bigint::BigInt;
 
 use jax::_src::config::native::{ConfigNativeProvider, NativeConfigError, NativeConfigValue};
 use jax::_src::config::{
-    Config, ConfigError, ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider,
-    NativeSlot, NumpyDtypePromotion, SourceEnumOptions, SourceErrorClass, SourceNumericInput,
-    SourceNumericValue, SourceStringInput, SourceStringValue, StateOptions, enum_state_parser,
-    enum_state_parser_with_validator, enum_string_state_parser,
+    BoolStateOptions, Config, ConfigError, ConfigMetadata, ConfigParseError, ExplicitX64Mode,
+    NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumOptions, SourceErrorClass,
+    SourceNumericInput, SourceNumericValue, SourceStringInput, SourceStringValue, StateOptions,
+    bool_state, enum_state_parser, enum_state_parser_with_validator, enum_string_state_parser,
     enum_string_state_parser_with_validator, float_state_parser, int_state_parser,
-    int_state_parser_with_validator, make_user_context, optional_enum_string_state_parser,
-    optional_string_state_parser, parse_bool_value, register_initial_states_from,
-    string_state_parser,
+    int_state_parser_with_validator, make_user_context, optional_bool_state,
+    optional_enum_string_state_parser, optional_string_state_parser, parse_bool_value,
+    register_initial_states_from, string_state_parser,
 };
 use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
@@ -156,6 +156,39 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
             .unwrap(),
         NumpyDtypePromotion::Standard
     );
+
+    let bool_factory = bool_state(
+        &config,
+        "native_bool_factory",
+        false,
+        "native bool factory",
+        |_| None,
+        BoolStateOptions::default(),
+    )
+    .expect("native bool factory should register through the ABI");
+    assert!(!bool_factory.typed_value::<bool>().unwrap());
+    let optional_bool_factory = optional_bool_state(
+        &config,
+        "native_optional_bool_factory",
+        None,
+        "native optional bool factory",
+        |_| panic!("None optional default must not consult the environment"),
+        BoolStateOptions::default(),
+    )
+    .expect("native optional bool factory should register through the ABI");
+    let optional_none = optional_bool_factory.value().unwrap();
+    assert!(provider.is_none(&optional_none));
+    assert_eq!(
+        optional_none.identity(),
+        NativeConfigValue::none().identity()
+    );
+    optional_bool_factory
+        .set(NativeConfigValue::none())
+        .expect("optional None update should preserve the native None");
+    optional_bool_factory
+        .set(NativeConfigValue::string("truthy"))
+        .expect("optional string update should use source truthiness");
+    assert!(optional_bool_factory.typed_value::<bool>().unwrap());
 
     let default = NativeConfigValue::string("default");
     let default_id = default.identity();

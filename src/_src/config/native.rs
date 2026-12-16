@@ -20,8 +20,8 @@ use super::super::deprecations::{python_float_repr, python_repr};
 use super::{
     ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
     NumpyDtypePromotion, SourceEnum, SourceEnumInput, SourceEnumValue, SourceErrorClass,
-    SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue, SourceStringInput,
-    SourceStringValue, SourceTruthiness,
+    SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue, SourceOptionalBoolValue,
+    SourceStringInput, SourceStringValue, SourceTruthiness,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -392,6 +392,20 @@ impl SourceTruthiness for NativeConfigValue {
             ValueKind::String(value) => Ok(!value.is_empty()),
             ValueKind::Explicit(_) | ValueKind::Promotion(_) => Ok(true),
         }
+    }
+}
+
+impl SourceOptionalBoolValue for NativeConfigValue {
+    fn source_optional_truthy(&self) -> Result<Option<bool>, ConfigParseError> {
+        if matches!(self.kind, ValueKind::None) {
+            Ok(None)
+        } else {
+            Ok(Some(self.source_truthy()?))
+        }
+    }
+
+    fn source_none() -> Self {
+        Self::none()
     }
 }
 
