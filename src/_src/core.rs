@@ -7922,26 +7922,22 @@ pub fn typecompat(aval_ref: &AbstractValueRef, aval: &AbstractValueRef) -> bool 
     typematch(aval_ref, aval, false)
 }
 
-/// Source `typecheck` for values the port can abstractify (host scalars).
+/// Source `typecheck`: whether `value` matches the abstract value `aval`.
 ///
-/// Non-scalar literal values are provider-owned; without a `typeof` provider
-/// they are accepted rather than guessed at.
-pub fn typecheck_scalar(aval: &AbstractValueRef, value: &CoreIrValue) -> bool {
-    let any = &**value as &dyn Any;
-    let concrete = if any.downcast_ref::<bool>().is_some() {
-        ShapedArray::new(Vec::new(), DType::Bool, false)
-    } else if any.downcast_ref::<i64>().is_some()
-        || any.downcast_ref::<i32>().is_some()
-        || any.downcast_ref::<u64>().is_some()
-        || any.downcast_ref::<usize>().is_some()
-    {
-        ShapedArray::new(Vec::new(), DType::Int64, true)
-    } else if any.downcast_ref::<f64>().is_some() {
-        ShapedArray::new(Vec::new(), DType::Float64, true)
-    } else {
-        return true;
-    };
-    typecompat(aval, &AbstractValueRef::new(concrete))
+/// Registered host types abstractify and compare; text and other
+/// registered-to-error types do not match; provider-owned values that the port
+/// cannot abstractify are accepted rather than guessed at.
+pub fn typecheck(aval: &AbstractValueRef, value: &CoreIrValue) -> bool {
+    if has_pytype_aval_mapping(value) {
+        return match typeof_value(value) {
+            Ok(actual) => typecompat(aval, &actual),
+            Err(_) => false,
+        };
+    }
+    if let Some(actual) = (&**value as &dyn Any).downcast_ref::<AbstractValueRef>() {
+        return typecompat(aval, actual);
+    }
+    true
 }
 
 /// Source `f"{effects}"` for the diagnostic text, sorted for determinism.
@@ -8084,7 +8080,7 @@ fn check_read(
             Ok(bound.clone())
         }
         Atom::Literal(literal) => {
-            if !typecheck_scalar(&literal.aval(), &literal.val()) {
+            if !typecheck(&literal.aval(), &literal.val()) {
                 let aval = pp_aval(&literal.aval()).unwrap_or_else(|_| "?".to_owned());
                 return Err(check_error(format!(
                     "Literal value {} does not match its type annotation {aval}",
@@ -8510,6 +8506,15 @@ pub fn get_pytype_aval_mapping(type_id: TypeId) -> Option<PyTypeAvalFn> {
         .expect("pytype_aval_mappings lock poisoned")
         .get(&type_id)
         .map(|entry| Arc::clone(&entry.aval_fn))
+}
+
+/// Whether a value's concrete type has a registered abstractification mapping.
+pub fn has_pytype_aval_mapping(value: &CoreIrValue) -> bool {
+    let type_id = (&**value as &dyn Any).type_id();
+    pytype_aval_mappings()
+        .read()
+        .expect("pytype_aval_mappings lock poisoned")
+        .contains_key(&type_id)
 }
 
 /// Source `literalable_types.add(t)`.
