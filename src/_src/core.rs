@@ -8456,3 +8456,174 @@ pub fn primal_dtype_to_tangent_dtype(dtype: &DynDType) -> DynDType {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Host-type abstractification registry and `typeof`
+// ---------------------------------------------------------------------------
+
+/// Callable that abstractifies one host value.
+pub type PyTypeAvalFn =
+    Arc<dyn Fn(&CoreIrValue) -> Result<AbstractValueRef, SourceError> + Send + Sync>;
+
+struct PyTypeAvalEntry {
+    type_name: String,
+    aval_fn: PyTypeAvalFn,
+}
+
+static PYTYPE_AVAL_MAPPINGS: OnceLock<RwLock<HashMap<TypeId, PyTypeAvalEntry>>> = OnceLock::new();
+static LITERALABLE_TYPES: OnceLock<RwLock<HashSet<TypeId>>> = OnceLock::new();
+static LITERALABLE_SCALAR_TYPES: OnceLock<RwLock<HashSet<TypeId>>> = OnceLock::new();
+
+fn pytype_aval_mappings() -> &'static RwLock<HashMap<TypeId, PyTypeAvalEntry>> {
+    PYTYPE_AVAL_MAPPINGS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn literalable_types() -> &'static RwLock<HashSet<TypeId>> {
+    LITERALABLE_TYPES.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn literalable_scalar_types() -> &'static RwLock<HashSet<TypeId>> {
+    LITERALABLE_SCALAR_TYPES.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+/// Source `pytype_aval_mappings[typ] = fn`.
+pub fn register_pytype_aval_mapping<T: 'static>(
+    type_name: impl Into<String>,
+    aval_fn: PyTypeAvalFn,
+) {
+    pytype_aval_mappings()
+        .write()
+        .expect("pytype_aval_mappings lock poisoned")
+        .insert(
+            TypeId::of::<T>(),
+            PyTypeAvalEntry {
+                type_name: type_name.into(),
+                aval_fn,
+            },
+        );
+}
+
+/// Look up one registered mapping, if any.
+pub fn get_pytype_aval_mapping(type_id: TypeId) -> Option<PyTypeAvalFn> {
+    pytype_aval_mappings()
+        .read()
+        .expect("pytype_aval_mappings lock poisoned")
+        .get(&type_id)
+        .map(|entry| Arc::clone(&entry.aval_fn))
+}
+
+/// Source `literalable_types.add(t)`.
+pub fn register_literalable_type<T: 'static>() {
+    literalable_types()
+        .write()
+        .expect("literalable_types lock poisoned")
+        .insert(TypeId::of::<T>());
+}
+
+/// Source `literalable_scalar_types.add(t)`.
+pub fn register_literalable_scalar_type<T: 'static>() {
+    literalable_scalar_types()
+        .write()
+        .expect("literalable_scalar_types lock poisoned")
+        .insert(TypeId::of::<T>());
+}
+
+/// Source `typeof`: the abstract value of one host value.
+///
+/// The port keys the registry by Rust `TypeId` instead of Python `__mro__`
+/// ordering, and unknown types report `?` where Python prints the type object.
+pub fn typeof_value(value: &CoreIrValue) -> Result<AbstractValueRef, SourceError> {
+    let type_id = (&**value as &dyn Any).type_id();
+    if let Some(aval_fn) = get_pytype_aval_mapping(type_id) {
+        return aval_fn(value);
+    }
+    if let Some(aval) = (&**value as &dyn Any).downcast_ref::<AbstractValueRef>() {
+        return Ok(aval.clone());
+    }
+    let (repr, type_name) = pytype_aval_mappings()
+        .read()
+        .expect("pytype_aval_mappings lock poisoned")
+        .get(&type_id)
+        .map(|entry| (value_source_repr(value), entry.type_name.clone()))
+        .unwrap_or_else(|| (value_source_repr(value), "?".to_owned()));
+    Err(SourceError::new(
+        SourceErrorClass::TypeError,
+        format!("Argument '{repr}' of type '{type_name}' is not a valid JAX type"),
+    ))
+}
+
+/// Source `is_literalable`.
+///
+/// Python's `np.ndim` check has no port equivalent, so registered non-scalar
+/// types are treated as literalable only when the value is a host scalar.
+pub fn is_literalable(value: &CoreIrValue) -> bool {
+    let type_id = (&**value as &dyn Any).type_id();
+    if literalable_scalar_types()
+        .read()
+        .expect("literalable_scalar_types lock poisoned")
+        .contains(&type_id)
+    {
+        return true;
+    }
+    literalable_types()
+        .read()
+        .expect("literalable_types lock poisoned")
+        .contains(&type_id)
+        && is_host_scalar(value)
+}
+
+/// Source `valid_jaxtype`.
+pub fn valid_jaxtype(value: &CoreIrValue) -> bool {
+    match typeof_value(value) {
+        Ok(aval) => !matches!(
+            aval.str_short(true, false).ok().as_deref(),
+            Some(text) if text.starts_with("str")
+        ),
+        Err(_) => false,
+    }
+}
+
+fn is_host_scalar(value: &CoreIrValue) -> bool {
+    let any = &**value as &dyn Any;
+    any.is::<bool>()
+        || any.is::<i64>()
+        || any.is::<i32>()
+        || any.is::<u64>()
+        || any.is::<usize>()
+        || any.is::<f64>()
+        || any.is::<BigInt>()
+        || any.is::<String>()
+}
+
+/// Source Python `repr` for host values used in diagnostics.
+pub fn value_source_repr(value: &CoreIrValue) -> String {
+    let any = &**value as &dyn Any;
+    if let Some(text) = any.downcast_ref::<String>() {
+        return text.clone();
+    }
+    if let Some(flag) = any.downcast_ref::<bool>() {
+        return if *flag { "True" } else { "False" }.to_owned();
+    }
+    if let Some(number) = any.downcast_ref::<i64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<i32>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<u64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<usize>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<f64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<BigInt>() {
+        return number.to_string();
+    }
+    if let Some(value) = any.downcast_ref::<PyTreeAuxValue>() {
+        return value.repr_str();
+    }
+    "<value>".to_owned()
+}
