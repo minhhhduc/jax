@@ -368,10 +368,67 @@ fn reductions_sorting_and_contraction_match_numpy() {
 }
 
 #[test]
+fn convolution_and_window_reductions_match_the_reference() {
+    let ones = HostArray::full(vec![1, 1, 3, 3], HostScalar::F64(1.0)).unwrap();
+    let kernel = HostArray::from_vec_f64(vec![1.0, 2.0, 3.0, 4.0])
+        .reshape(&[1, 1, 2, 2])
+        .unwrap();
+    let valid = refs::conv(&ones, &kernel, &[1, 1], &[(0, 0), (0, 0)]).unwrap();
+    assert_eq!(valid.shape(), &[1, 1, 2, 2]);
+    assert_eq!(f64_values(&valid), vec![10.0, 10.0, 10.0, 10.0]);
+
+    let pads = refs::padtype_to_pads(&[3, 3], &[2, 2], &[1, 1], "SAME").unwrap();
+    assert_eq!(pads, vec![(0, 1), (0, 1)]);
+    let same = refs::conv(&ones, &kernel, &[1, 1], &pads).unwrap();
+    assert_eq!(same.shape(), &[1, 1, 3, 3]);
+
+    let general = refs::conv_general_dilated(
+        &ones,
+        &kernel,
+        &[1, 1],
+        "SAME",
+        &[1, 1],
+        &[1, 1],
+        &("NCHW".to_owned(), "OIHW".to_owned(), "NCHW".to_owned()),
+    )
+    .unwrap();
+    assert_eq!(general.shape(), &[1, 1, 3, 3]);
+
+    let vector = HostArray::from_vec_f64(vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let summed = refs::reduce_window(
+        &vector,
+        HostScalar::F64(0.0),
+        refs::ReduceComputation::Add,
+        &[2],
+        &[1],
+        "VALID",
+        &[1],
+    )
+    .unwrap();
+    assert_eq!(f64_values(&summed), vec![3.0, 5.0, 7.0, 9.0, 11.0]);
+    let maximum = refs::reduce_window(
+        &vector,
+        HostScalar::F64(f64::NEG_INFINITY),
+        refs::ReduceComputation::Max,
+        &[2],
+        &[1],
+        "VALID",
+        &[1],
+    )
+    .unwrap();
+    assert_eq!(f64_values(&maximum), vec![2.0, 3.0, 4.0, 5.0, 6.0]);
+}
+
+#[test]
+fn top_k_returns_descending_values_and_indices() {
+    let (values, indices) = refs::top_k(&f64s(&[1.0, 5.0, 3.0]), 2, -1, true).unwrap();
+    assert_eq!(f64_values(&values), vec![5.0, 3.0]);
+    assert_eq!(i64_values(&indices), vec![1, 2]);
+}
+
+#[test]
 fn deferred_kernels_report_provider_errors() {
     for error in [
-        refs::reduce_window_unsupported(),
-        refs::conv_general_dilated_unsupported(),
         refs::ragged_dot_unsupported(),
         refs::select_and_gather_add_unsupported(),
     ] {
