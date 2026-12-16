@@ -5,8 +5,8 @@ use num_bigint::BigInt;
 use jax::_src::core::{AbstractValueRef, ShapedArray, SourceErrorClass};
 use jax::_src::dtypes::DType;
 use jax::_src::lax::lax::{
-    BINARY_ANY, BINARY_NUM, abs_p, add_p, and_p, binary_abstract_eval, comparison_result_dtype,
-    eq_p, not_p, select_abstract_eval, select_p,
+    BINARY_ANY, BINARY_NUM, abs_p, add_p, and_p, binary_abstract_eval, eq_p, not_p,
+    select_abstract_eval, select_p,
 };
 use jax::_src::lax::utils;
 
@@ -142,7 +142,6 @@ fn dtype_acceptance_matches_the_source() {
     )
     .unwrap();
     assert_eq!(eq_out.comparison().unwrap().dtype, DType::Bool);
-    assert_eq!(comparison_result_dtype(), DType::Bool);
 }
 
 #[test]
@@ -182,14 +181,46 @@ fn weak_types_and_complex_abs_follow_the_source() {
 }
 
 #[test]
-fn select_broadcasts_and_takes_the_case_dtype() {
-    let pred = aval(&[2, 1], DType::Bool, false);
-    let on_true = aval(&[1, 3], DType::Float32, false);
-    let on_false = aval(&[1, 3], DType::Float32, false);
-    let out = select_abstract_eval(&[&pred, &on_true, &on_false]).unwrap();
+fn select_rules_match_the_source() {
+    let scalar_pred = aval(&[], DType::Bool, false);
+    let on_true = aval(&[2], DType::Float32, true);
+    let on_false = aval(&[2], DType::Float32, false);
+    let out = select_abstract_eval(&[&scalar_pred, &on_true, &on_false]).unwrap();
     let comparison = out.comparison().unwrap();
-    assert_eq!(comparison.shape, dims(&[2, 3]));
+    assert_eq!(comparison.shape, dims(&[2]));
     assert_eq!(comparison.dtype, DType::Float32);
+    // Weakness is decided by the cases only.
+    assert!(!comparison.weak_type);
+    let both_weak = select_abstract_eval(&[
+        &scalar_pred,
+        &aval(&[2], DType::Float32, true),
+        &aval(&[2], DType::Float32, true),
+    ])
+    .unwrap();
+    assert!(both_weak.comparison().unwrap().weak_type);
+
+    let shape_mismatch = select_abstract_eval(&[
+        &scalar_pred,
+        &aval(&[2], DType::Float32, false),
+        &aval(&[3], DType::Float32, false),
+    ])
+    .unwrap_err();
+    assert_eq!(
+        shape_mismatch.message(),
+        "select cases must have the same shapes, got [(2,), (3,)]."
+    );
+
+    let pred_mismatch = select_abstract_eval(&[
+        &aval(&[3], DType::Bool, false),
+        &aval(&[2], DType::Float32, false),
+        &aval(&[2], DType::Float32, false),
+    ])
+    .unwrap_err();
+    assert_eq!(
+        pred_mismatch.message(),
+        "select `which` must be scalar or have the same shape as cases, got `which` shape (3,) \
+         but case shape (2,)."
+    );
 
     let non_bool = select_abstract_eval(&[
         &aval(&[2], DType::Int32, false),
@@ -202,17 +233,142 @@ fn select_broadcasts_and_takes_the_case_dtype() {
         "select does not accept dtype int32 at position 0."
     );
 
-    let case_mismatch = select_abstract_eval(&[
-        &aval(&[2], DType::Bool, false),
+    // The source takes the first case dtype; case dtypes are not required to match.
+    let mixed_cases = select_abstract_eval(&[
+        &scalar_pred,
         &aval(&[2], DType::Float32, false),
         &aval(&[2], DType::Int32, false),
     ])
+    .unwrap();
+    assert_eq!(mixed_cases.comparison().unwrap().dtype, DType::Float32);
+}
+
+#[test]
+fn unary_dtype_classes_and_result_kinds_match_the_source() {
+    use jax::_src::lax::lax::{conj_p, floor_p, is_finite_p, population_count_p, real_p};
+
+    let ints = aval(&[2], DType::Int32, false);
+    let floats = aval(&[2], DType::Float32, false);
+    let complex = aval(&[2], DType::Complex64, false);
+
+    let floor_ints = jax::_src::lax::lax::naryop_abstract_eval(
+        "floor",
+        &[jax::_src::lax::lax::NUM],
+        jax::_src::lax::lax::ResultKind::Input,
+        &[&ints],
+    );
+    assert!(floor_ints.is_ok());
+    assert_eq!(floor_p().name().unwrap(), "floor");
+
+    let finite = jax::_src::lax::lax::naryop_abstract_eval(
+        "is_finite",
+        &[jax::_src::lax::lax::NUM],
+        jax::_src::lax::lax::ResultKind::Bool,
+        &[&floats],
+    )
+    .unwrap();
+    assert_eq!(finite.comparison().unwrap().dtype, DType::Bool);
+    assert_eq!(is_finite_p().name().unwrap(), "is_finite");
+
+    let conj_int = jax::_src::lax::lax::naryop_abstract_eval(
+        "conj",
+        &[jax::_src::lax::lax::NUM],
+        jax::_src::lax::lax::ResultKind::ComplexDtype,
+        &[&ints],
+    )
+    .unwrap();
+    assert_eq!(conj_int.comparison().unwrap().dtype, DType::Complex64);
+    let conj_complex = jax::_src::lax::lax::naryop_abstract_eval(
+        "conj",
+        &[jax::_src::lax::lax::NUM],
+        jax::_src::lax::lax::ResultKind::ComplexDtype,
+        &[&complex],
+    )
+    .unwrap();
+    assert_eq!(conj_complex.comparison().unwrap().dtype, DType::Complex64);
+    assert_eq!(conj_p().name().unwrap(), "conj");
+
+    let real_complex = jax::_src::lax::lax::naryop_abstract_eval(
+        "real",
+        &[jax::_src::lax::lax::COMPLEX],
+        jax::_src::lax::lax::ResultKind::ComplexBase,
+        &[&complex],
+    )
+    .unwrap();
+    assert_eq!(real_complex.comparison().unwrap().dtype, DType::Float32);
+    let real_float = jax::_src::lax::lax::naryop_abstract_eval(
+        "real",
+        &[jax::_src::lax::lax::COMPLEX],
+        jax::_src::lax::lax::ResultKind::ComplexBase,
+        &[&floats],
+    )
     .unwrap_err();
     assert!(
-        case_mismatch
+        real_float
             .message()
-            .starts_with("lax.select requires arguments to have the same dtypes")
+            .contains("real does not accept dtype float32")
     );
+    assert_eq!(real_p().name().unwrap(), "real");
+
+    let popcount = jax::_src::lax::lax::naryop_abstract_eval(
+        "population_count",
+        &[jax::_src::lax::lax::INT],
+        jax::_src::lax::lax::ResultKind::Input,
+        &[&ints],
+    )
+    .unwrap();
+    assert_eq!(popcount.comparison().unwrap().dtype, DType::Int32);
+    let popcount_float = jax::_src::lax::lax::naryop_abstract_eval(
+        "population_count",
+        &[jax::_src::lax::lax::INT],
+        jax::_src::lax::lax::ResultKind::Input,
+        &[&floats],
+    )
+    .unwrap_err();
+    assert!(
+        popcount_float
+            .message()
+            .contains("population_count does not accept dtype float32")
+    );
+    assert_eq!(population_count_p().name().unwrap(), "population_count");
+}
+
+#[test]
+fn pow_and_shifts_follow_source_rules() {
+    use jax::_src::lax::lax::{pow_dtype_rule, pow_p, shift_left_p};
+
+    let floats = aval(&[2], DType::Float32, false);
+    let doubles = aval(&[2], DType::Float64, false);
+    let ints = aval(&[2], DType::Int32, false);
+
+    assert_eq!(pow_dtype_rule(&[&floats, &ints]).unwrap(), DType::Float32);
+    assert_eq!(pow_dtype_rule(&[&floats, &floats]).unwrap(), DType::Float32);
+    let mixed = pow_dtype_rule(&[&floats, &doubles]).unwrap_err();
+    assert_eq!(
+        mixed.message(),
+        "the first argument to pow must have an inexact dtype (float or complex), and the second \
+         argument must have an inexact or integer dtype, and two inexact dtypes must match, but \
+         got float32 and float64 respectively."
+    );
+    // Equal dtypes are accepted even for integers (source `x.dtype == y.dtype`).
+    assert_eq!(pow_dtype_rule(&[&ints, &ints]).unwrap(), DType::Int32);
+    let integer_mixed = pow_dtype_rule(&[&ints, &doubles]).unwrap_err();
+    assert!(
+        integer_mixed
+            .message()
+            .starts_with("the first argument to pow must have an inexact dtype")
+    );
+    assert_eq!(pow_p().name().unwrap(), "pow");
+
+    let shifted = jax::_src::lax::lax::naryop_abstract_eval(
+        "shift_left",
+        &[jax::_src::lax::lax::INT, jax::_src::lax::lax::INT],
+        jax::_src::lax::lax::ResultKind::Input,
+        &[&ints, &ints],
+    )
+    .unwrap();
+    assert_eq!(shifted.comparison().unwrap().dtype, DType::Int32);
+    assert_eq!(shift_left_p().name().unwrap(), "shift_left");
 }
 
 #[test]
