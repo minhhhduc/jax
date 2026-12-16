@@ -1,0 +1,347 @@
+//! Python-free end-to-end coverage for the Rust configuration provider.
+
+use std::error::Error;
+use std::path::PathBuf;
+use std::process::Command;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use jax::_src::config::native::{ConfigNativeProvider, NativeConfigError, NativeConfigValue};
+use jax::_src::config::{
+    enum_state_parser, enum_state_parser_with_validator, register_initial_states_from, Config,
+    ConfigError, ConfigMetadata, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
+    NumpyDtypePromotion, StateOptions,
+};
+use jaxlib::config::{ConfigApiError, STATUS_ARITY};
+
+fn native_sources() -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("jaxlib")
+        .join("native")
+        .join("config")
+}
+
+fn library_file_name() -> &'static str {
+    if cfg!(windows) {
+        "config_native_provider.dll"
+    } else {
+        "libconfig_native_provider.so"
+    }
+}
+
+fn build_fixture_library() -> PathBuf {
+    let sources = native_sources();
+    let core = sources.join("config_core.cc");
+    let api = sources.join("config_c_api.cc");
+    assert!(
+        core.is_file() && api.is_file(),
+        "native config sources are missing"
+    );
+
+    let compiler = std::env::var_os("CXX")
+        .or_else(|| std::env::var_os("CC"))
+        .expect("CXX or CC must name the fixture compiler");
+    let output_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("target")
+        .join(format!(
+            "config-native-provider-{}-{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .expect("system clock")
+                .as_nanos()
+        ));
+    std::fs::create_dir_all(&output_root).expect("create fixture output directory");
+    let library = output_root.join(library_file_name());
+
+    let mut command = Command::new(&compiler);
+    command
+        .arg("-std=c++17")
+        .arg("-shared")
+        .arg("-static-libgcc")
+        .arg("-static-libstdc++");
+    if !cfg!(windows) {
+        command.arg("-fPIC");
+    }
+    let output = command
+        .arg("-I")
+        .arg(&sources)
+        .arg(&core)
+        .arg(&api)
+        .arg("-o")
+        .arg(&library)
+        .output()
+        .expect("spawn the fixture compiler");
+    assert!(
+        output.status.success(),
+        "config provider fixture failed to build:\n{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+    library
+}
+
+fn assert_arity_error(error: ConfigError<NativeConfigError>, expected: &str) {
+    let source = (&error as &dyn Error)
+        .source()
+        .expect("ConfigError should retain provider cause");
+    assert!(
+        source.downcast_ref::<NativeConfigError>().is_some(),
+        "first cause should be NativeConfigError: {source}"
+    );
+    let api_source = source
+        .source()
+        .expect("NativeConfigError should retain ABI cause");
+    assert!(
+        api_source.downcast_ref::<ConfigApiError>().is_some(),
+        "second cause should be ConfigApiError: {api_source}"
+    );
+    match error {
+        ConfigError::Provider(NativeConfigError::Api(ConfigApiError::Call { code, message })) => {
+            assert_eq!(code, STATUS_ARITY);
+            assert_eq!(message, expected);
+        }
+        other => panic!("expected native arity error, got {other:?}"),
+    }
+}
+
+#[test]
+fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
+    let library = build_fixture_library();
+    let provider = Arc::new(
+        ConfigNativeProvider::open(&library).expect("load native config provider fixture"),
+    );
+    let config = Config::new(Arc::clone(&provider));
+
+    let initial = register_initial_states_from(&config, |_| None).expect("register initial states");
+    assert!(!initial.enable_x64.typed_value::<bool>().unwrap());
+    assert_eq!(
+        initial
+            .explicit_x64_dtypes
+            .typed_value::<ExplicitX64Mode>()
+            .unwrap(),
+        ExplicitX64Mode::Warn
+    );
+    assert_eq!(
+        initial
+            .numpy_dtype_promotion
+            .typed_value::<NumpyDtypePromotion>()
+            .unwrap(),
+        NumpyDtypePromotion::Standard
+    );
+
+    let default = NativeConfigValue::string("default");
+    let default_id = default.identity();
+    let state = config
+        .register_state(
+            "native_config_state",
+            default.clone(),
+            StateOptions {
+                metadata: ConfigMetadata {
+                    include_in_jit_key: true,
+                    include_in_trace_context: true,
+                    include_in_jaxpr_eqn_ctx: true,
+                },
+                ..Default::default()
+            },
+        )
+        .expect("register native config state");
+
+    assert_eq!(state.name(), "native_config_state");
+    assert_eq!(
+        config.read("native_config_state").unwrap().identity(),
+        default_id
+    );
+    assert_eq!(state.get_global().unwrap().identity(), default_id);
+    assert_eq!(state.get_global().unwrap().clone().identity(), default_id);
+    assert!(matches!(state.get_local().unwrap(), NativeSlot::Unset));
+
+    let jit_names = config.jit_config_names().unwrap();
+    let trace_names = config.trace_context_names().unwrap();
+    let eqn_names = config.jaxpr_eqn_ctx_names().unwrap();
+    assert_eq!(
+        jit_names,
+        vec![
+            "jax_explicit_x64_dtypes",
+            "jax_numpy_dtype_promotion",
+            "jax_enable_x64",
+            "native_config_state",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    );
+    assert_eq!(trace_names, jit_names);
+    assert_eq!(eqn_names, vec!["native_config_state"]);
+    assert_eq!(
+        config.jit_configs().unwrap().last().unwrap().identity(),
+        default_id
+    );
+    assert_eq!(
+        config.trace_context().unwrap().last().unwrap().identity(),
+        default_id
+    );
+    assert_eq!(
+        config.jaxpr_eqn_ctx_vals().unwrap()[0].identity(),
+        default_id
+    );
+
+    let none = NativeConfigValue::none();
+    assert!(provider.is_none(&none));
+    state
+        .set_local(NativeSlot::Value(none.clone()))
+        .expect("set explicit None local value");
+    match state.get_local().unwrap() {
+        NativeSlot::Value(value) => assert_eq!(value.identity(), none.identity()),
+        NativeSlot::Unset => panic!("None value must not become Unset"),
+    }
+    state
+        .set_local(NativeSlot::Value(default.clone()))
+        .expect("set local default");
+    let replacement = NativeConfigValue::string("replacement");
+    let previous = state
+        .swap_local(NativeSlot::Value(replacement.clone()))
+        .expect("swap local value");
+    match previous {
+        NativeSlot::Value(value) => assert_eq!(value.identity(), default_id),
+        NativeSlot::Unset => panic!("swap should return the previous value"),
+    }
+    assert_eq!(
+        state.get_local().unwrap().value_identity(),
+        replacement.identity()
+    );
+    assert_eq!(
+        state
+            .swap_local(NativeSlot::Unset)
+            .unwrap()
+            .value_identity(),
+        replacement.identity()
+    );
+    assert!(matches!(state.get_local().unwrap(), NativeSlot::Unset));
+
+    let updated = NativeConfigValue::string("updated");
+    let updated_id = updated.identity();
+    config
+        .update("native_config_state", updated.clone())
+        .expect("update native config state");
+    assert_eq!(state.value().unwrap().identity(), updated_id);
+
+    assert_arity_error(
+        config
+            .set_local_jaxpr_eqn_ctx(&[])
+            .expect_err("wrong jaxpr context arity should fail"),
+        "Invalid tuple size for set_local_jaxpr_eqn_ctx",
+    );
+    assert_arity_error(
+        match config.swap_local_jaxpr_eqn_ctx(&[]) {
+            Err(error) => error,
+            Ok(_) => panic!("wrong jaxpr context swap arity should fail"),
+        },
+        "Invalid tuple size for swap_local_jaxpr_eqn_ctx",
+    );
+
+    let thread_id = provider
+        .register(
+            "native_thread_state",
+            NativeConfigValue::from(false),
+            ConfigMetadata::default(),
+        )
+        .expect("register thread state");
+    let global = NativeConfigValue::string("thread-global");
+    let global_id = global.identity() as usize;
+    provider
+        .set_global(thread_id, global.clone())
+        .expect("set thread-state global value");
+    let thread_provider = Arc::clone(&provider);
+    std::thread::spawn(move || {
+        assert!(matches!(
+            thread_provider.get_local(thread_id).unwrap(),
+            NativeSlot::Unset
+        ));
+        assert_eq!(
+            thread_provider.get(thread_id).unwrap().identity() as usize,
+            global_id
+        );
+        let local = NativeConfigValue::string("thread-local");
+        let local_id = local.identity() as usize;
+        thread_provider
+            .set_local(thread_id, NativeSlot::Value(local))
+            .expect("set thread-local value");
+        assert_eq!(
+            thread_provider.get(thread_id).unwrap().identity() as usize,
+            local_id
+        );
+    })
+    .join()
+    .expect("thread scenario must complete");
+    assert!(matches!(
+        provider.get_local(thread_id).unwrap(),
+        NativeSlot::Unset
+    ));
+    assert_eq!(
+        provider.get(thread_id).unwrap().identity() as usize,
+        global_id
+    );
+
+    let invalid_bool: Result<bool, _> = NativeConfigValue::none().try_into();
+    assert!(invalid_bool.is_err());
+    let invalid_enum: Result<ExplicitX64Mode, _> = NativeConfigValue::string("invalid").try_into();
+    assert!(invalid_enum.is_err());
+
+    assert_eq!(
+        NativeConfigValue::none().identity(),
+        NativeConfigValue::none().identity()
+    );
+    assert_eq!(
+        NativeConfigValue::from(false).identity(),
+        NativeConfigValue::from(false).identity()
+    );
+    assert_eq!(
+        NativeConfigValue::from(ExplicitX64Mode::Warn).identity(),
+        NativeConfigValue::from(ExplicitX64Mode::Warn).identity()
+    );
+    assert_eq!(
+        NativeConfigValue::from(NumpyDtypePromotion::Standard).identity(),
+        NativeConfigValue::from(NumpyDtypePromotion::Standard).identity()
+    );
+
+    let mut validator_called = false;
+    let parsed = enum_state_parser_with_validator::<ConfigNativeProvider, NumpyDtypePromotion, _>(
+        NativeConfigValue::from(NumpyDtypePromotion::Standard),
+        |_| {
+            validator_called = true;
+            Ok(())
+        },
+    )
+    .expect("StrEnum input should parse as its source string");
+    assert!(!validator_called);
+    assert_eq!(
+        parsed.identity(),
+        NativeConfigValue::from(NumpyDtypePromotion::Standard).identity()
+    );
+    let explicit_from_promotion = enum_state_parser::<ConfigNativeProvider, ExplicitX64Mode>(
+        NativeConfigValue::from(NumpyDtypePromotion::Standard),
+    )
+    .expect_err("a promotion StrEnum is invalid for ExplicitX64Mode");
+    assert_eq!(
+        explicit_from_promotion.message,
+        "'standard' is not a valid ExplicitX64Mode"
+    );
+
+    let surviving_state = state.clone();
+    drop(config);
+    drop(provider);
+    assert_eq!(surviving_state.value().unwrap().identity(), updated_id);
+}
+
+trait SlotIdentity {
+    fn value_identity(&self) -> *const jaxlib::config::JaxConfigValue;
+}
+
+impl SlotIdentity for NativeSlot<NativeConfigValue> {
+    fn value_identity(&self) -> *const jaxlib::config::JaxConfigValue {
+        match self {
+            Self::Value(value) => value.identity(),
+            Self::Unset => std::ptr::null(),
+        }
+    }
+}
