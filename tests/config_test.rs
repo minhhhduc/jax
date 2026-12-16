@@ -8,7 +8,8 @@ use std::thread::ThreadId;
 use jax::_src::config::{
     Config, ConfigHookError, ConfigMetadata, ConfigParseError, ExplicitX64Mode,
     NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumInput, SourceEnumValue,
-    SourceTruthiness, StateOptions, bool_env_from, enum_state_parser_with_validator,
+    SourceNumericInput, SourceNumericValue, SourceTruthiness, StateOptions, bool_env_from,
+    enum_state_parser_with_validator, float_state_parser, int_state_parser_with_validator,
     parse_bool_value, register_initial_states_from,
 };
 
@@ -19,6 +20,7 @@ enum Value {
     Explicit(ExplicitX64Mode),
     Promotion(NumpyDtypePromotion),
     String(String),
+    Float(String),
     Custom { repr: String, display: String },
     None,
 }
@@ -92,9 +94,43 @@ impl SourceTruthiness for Value {
             Value::Bool(value) => Ok(*value),
             Value::String(value) => Ok(!value.is_empty()),
             Value::None => Ok(false),
-            Value::Explicit(_) | Value::Promotion(_) | Value::Int(_) | Value::Custom { .. } => {
-                Err(ConfigParseError::new("invalid truthiness"))
-            }
+            Value::Explicit(_)
+            | Value::Promotion(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Custom { .. } => Err(ConfigParseError::new("invalid truthiness")),
+        }
+    }
+}
+
+impl SourceNumericValue for Value {
+    fn source_numeric_input(&self) -> SourceNumericInput {
+        match self {
+            Value::None => SourceNumericInput::None,
+            Value::Bool(value) => SourceNumericInput::Integer {
+                repr: if *value { "True" } else { "False" }.into(),
+                type_name: "<class 'bool'>".into(),
+            },
+            Value::Int(value) => SourceNumericInput::Integer {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".into(),
+            },
+            Value::Float(value) => SourceNumericInput::Float {
+                repr: value.clone(),
+                type_name: "<class 'float'>".into(),
+            },
+            Value::String(value) => SourceNumericInput::Other {
+                repr: value.clone(),
+                type_name: "<class 'str'>".into(),
+            },
+            Value::Explicit(_) | Value::Promotion(_) => SourceNumericInput::Other {
+                repr: "<enum>".into(),
+                type_name: "<enum 'ConfigEnum'>".into(),
+            },
+            Value::Custom { display, .. } => SourceNumericInput::Other {
+                repr: display.clone(),
+                type_name: "<class 'CustomValue'>".into(),
+            },
         }
     }
 }
@@ -123,6 +159,10 @@ impl SourceEnumValue<ExplicitX64Mode> for Value {
             Value::Promotion(_) => SourceEnumInput::Other {
                 repr: "<promotion>".into(),
                 type_name: "<enum 'NumpyDtypePromotion'>".into(),
+            },
+            Value::Float(value) => SourceEnumInput::Other {
+                repr: value.clone(),
+                type_name: "<class 'float'>".into(),
             },
             Value::Custom { repr: _, display } => SourceEnumInput::Other {
                 repr: display.clone(),
@@ -156,6 +196,10 @@ impl SourceEnumValue<NumpyDtypePromotion> for Value {
             Value::Explicit(_) => SourceEnumInput::Other {
                 repr: "<explicit>".into(),
                 type_name: "<enum 'ExplicitX64Mode'>".into(),
+            },
+            Value::Float(value) => SourceEnumInput::Other {
+                repr: value.clone(),
+                type_name: "<class 'float'>".into(),
             },
             Value::Custom { repr: _, display } => SourceEnumInput::Other {
                 repr: display.clone(),
@@ -690,6 +734,73 @@ fn enum_string_branch_skips_extra_validator_like_source() {
         |_| Err(ConfigParseError::new("validator rejected exact enum")),
     );
     assert!(exact.is_err());
+}
+
+#[test]
+fn numeric_state_parsers_preserve_classification_order_and_original_value() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_validator = Arc::clone(&calls);
+    let integer = Value::Int(7);
+    let expected_integer = integer.clone();
+    assert_eq!(
+        int_state_parser_with_validator::<Provider, _>(integer.clone(), move |value| {
+            assert_eq!(value, &expected_integer);
+            calls_in_validator.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap(),
+        integer
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    assert_eq!(
+        int_state_parser_with_validator::<Provider, _>(Value::Bool(true), |_| Ok(())).unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        float_state_parser::<Provider>(Value::Bool(false)).unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        float_state_parser::<Provider>(Value::Int(3)).unwrap(),
+        Value::Int(3)
+    );
+    assert_eq!(
+        float_state_parser::<Provider>(Value::Float("1.5".into())).unwrap(),
+        Value::Float("1.5".into())
+    );
+
+    let none_calls = Arc::new(AtomicUsize::new(0));
+    let none_calls_in_validator = Arc::clone(&none_calls);
+    assert_eq!(
+        int_state_parser_with_validator::<Provider, _>(Value::None, move |_| {
+            none_calls_in_validator.fetch_add(1, Ordering::SeqCst);
+            Err(ConfigParseError::new("None validator must not run"))
+        })
+        .unwrap(),
+        Value::None
+    );
+    assert_eq!(none_calls.load(Ordering::SeqCst), 0);
+
+    let invalid_calls = Arc::new(AtomicUsize::new(0));
+    let invalid_calls_in_validator = Arc::clone(&invalid_calls);
+    let invalid =
+        int_state_parser_with_validator::<Provider, _>(Value::Float("1.5".into()), move |_| {
+            invalid_calls_in_validator.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(invalid_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        invalid.to_string(),
+        "new int config value must be None or of type int, got 1.5 of type <class 'float'>"
+    );
+    assert_eq!(
+        float_state_parser::<Provider>(Value::String("x".into()))
+            .unwrap_err()
+            .to_string(),
+        "new float config value must be None or of type float, got x of type <class 'str'>"
+    );
 }
 
 #[test]
