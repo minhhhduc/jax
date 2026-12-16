@@ -543,3 +543,557 @@ pub fn value_as_aval(value: &CoreIrValue) -> Result<AbstractValueRef, CoreIrErro
             ))
         })
 }
+
+// ---------------------------------------------------------------------------
+// Parameter-driven primitives (convert/bitcast/reshape/broadcast/transpose/rev)
+// ---------------------------------------------------------------------------
+
+use super::super::tree_util::{PyTreeList, PyTreeNone, PyTreeTuple};
+
+/// Read one primitive parameter handle.
+fn read_param(params: &super::super::core::JaxprParams, key: &str) -> Option<CoreIrValue> {
+    params
+        .read()
+        .ok()
+        .and_then(|values| values.get(key).cloned())
+}
+
+/// Read a dtype-valued parameter.
+pub fn param_dtype(
+    params: &super::super::core::JaxprParams,
+    key: &str,
+) -> Result<Option<DType>, SourceError> {
+    let Some(value) = read_param(params, key) else {
+        return Ok(None);
+    };
+    let any = &*value as &dyn std::any::Any;
+    if let Some(dtype) = any.downcast_ref::<DType>() {
+        return Ok(Some(*dtype));
+    }
+    Err(SourceError::new(
+        super::super::core::SourceErrorClass::TypeError,
+        format!("parameter {key} must be a dtype"),
+    ))
+}
+
+/// Read a bool-valued parameter.
+pub fn param_bool(
+    params: &super::super::core::JaxprParams,
+    key: &str,
+) -> Result<Option<bool>, SourceError> {
+    let Some(value) = read_param(params, key) else {
+        return Ok(None);
+    };
+    let any = &*value as &dyn std::any::Any;
+    if let Some(flag) = any.downcast_ref::<bool>() {
+        return Ok(Some(*flag));
+    }
+    Err(SourceError::new(
+        super::super::core::SourceErrorClass::TypeError,
+        format!("parameter {key} must be a bool"),
+    ))
+}
+
+/// Read a tuple-of-integers parameter; `None` models `None`/absent values.
+pub fn param_ints(
+    params: &super::super::core::JaxprParams,
+    key: &str,
+) -> Result<Option<Vec<BigInt>>, SourceError> {
+    let Some(value) = read_param(params, key) else {
+        return Ok(None);
+    };
+    let any = &*value as &dyn std::any::Any;
+    if any.is::<PyTreeNone>() {
+        return Ok(None);
+    }
+    let items: Option<Vec<CoreIrValue>> = any
+        .downcast_ref::<PyTreeTuple>()
+        .map(|tuple| tuple.0.clone())
+        .or_else(|| any.downcast_ref::<PyTreeList>().map(|list| list.0.clone()));
+    let Some(items) = items else {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!("parameter {key} must be a tuple of integers"),
+        ));
+    };
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let item_any = &*item as &dyn std::any::Any;
+        let value = item_any.downcast_ref::<BigInt>().cloned().or_else(|| {
+            item_any
+                .downcast_ref::<i64>()
+                .map(|value| BigInt::from(*value))
+        });
+        let Some(value) = value else {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!("parameter {key} must contain integers"),
+            ));
+        };
+        out.push(value);
+    }
+    Ok(Some(out))
+}
+
+fn operand_comparison(
+    aval: &AbstractValueRef,
+) -> Result<super::super::core::AvalComparison, SourceError> {
+    aval.comparison().ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "Attempting to pass an unexpected type {} to a primitive",
+                aval.source_repr().unwrap_or_default()
+            ),
+        )
+    })
+}
+
+fn python_tuple(values: &[BigInt]) -> String {
+    match values {
+        [] => "()".to_owned(),
+        [single] => format!("({single},)"),
+        values => format!(
+            "({})",
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn shaped_with(
+    comparison: &super::super::core::AvalComparison,
+    shape: Vec<BigInt>,
+    dtype: DType,
+    weak_type: bool,
+) -> AbstractValueRef {
+    AbstractValueRef::new(super::super::core::ShapedArray::new_with(
+        shape,
+        dtype,
+        weak_type,
+        comparison.sharding.clone(),
+        comparison.manual_axis_type.clone(),
+        comparison.memory_space,
+        comparison.layout.clone(),
+    ))
+}
+
+/// Source `_reshape_shape_rule`.
+pub fn reshape_shape_rule(
+    comparison: &super::super::core::AvalComparison,
+    new_sizes: &[BigInt],
+    dimensions: Option<&[BigInt]>,
+) -> Result<Vec<BigInt>, SourceError> {
+    if new_sizes.iter().any(|dim| *dim < BigInt::from(0)) {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "reshape new_sizes must all be positive, got {}.",
+                python_tuple(new_sizes)
+            ),
+        ));
+    }
+    if let Some(dimensions) = dimensions {
+        let mut sorted: Vec<BigInt> = dimensions.to_vec();
+        sorted.sort();
+        let expected: Vec<BigInt> = (0..comparison.shape.len()).map(BigInt::from).collect();
+        if sorted != expected {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "reshape dimensions must be a permutation of operand dimensions, got \
+                     dimensions {} for shape {}.",
+                    python_tuple(dimensions),
+                    python_tuple(&comparison.shape)
+                ),
+            ));
+        }
+    }
+    Ok(new_sizes.to_vec())
+}
+
+/// Source `_broadcast_in_dim_shape_rule`.
+pub fn broadcast_in_dim_shape_rule(
+    comparison: &super::super::core::AvalComparison,
+    shape: &[BigInt],
+    broadcast_dimensions: &[BigInt],
+) -> Result<Vec<BigInt>, SourceError> {
+    let operand_ndim = comparison.shape.len();
+    if operand_ndim != broadcast_dimensions.len() {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "broadcast_in_dim broadcast_dimensions must have length equal to operand ndim; \
+                 got broadcast_dimensions {} for operand ndim {operand_ndim}.",
+                python_tuple(broadcast_dimensions)
+            ),
+        ));
+    }
+    if shape.len() < operand_ndim {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "broadcast_in_dim target broadcast shape must have equal or higher rank to the \
+                 operand shape; got operand ndim {operand_ndim} and target broadcast ndim {}.",
+                shape.len()
+            ),
+        ));
+    }
+    let mut seen = Vec::new();
+    for dim in broadcast_dimensions {
+        let index = usize::try_from(dim.clone()).map_err(|_| {
+            SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "broadcast_in_dim broadcast_dimensions must be a subset of output \
+                     dimensions, got {} for operand ndim {operand_ndim} and shape {}.",
+                    python_tuple(broadcast_dimensions),
+                    python_tuple(shape)
+                ),
+            )
+        })?;
+        if index >= shape.len() {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "broadcast_in_dim broadcast_dimensions must be a subset of output \
+                     dimensions, got {} for operand ndim {operand_ndim} and shape {}.",
+                    python_tuple(broadcast_dimensions),
+                    python_tuple(shape)
+                ),
+            ));
+        }
+        if seen.contains(dim) {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "broadcast_in_dim broadcast_dimensions must not contain duplicates, got \
+                     broadcast_dimensions {}",
+                    python_tuple(broadcast_dimensions)
+                ),
+            ));
+        }
+        seen.push(dim.clone());
+        let operand_size = &comparison.shape[seen.len() - 1];
+        let target = &shape[index];
+        if *operand_size != BigInt::from(1) && operand_size != target {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "broadcast_in_dim operand dimension sizes must either be 1, or be equal to \
+                     their corresponding dimensions in the target broadcast shape; got operand \
+                     of shape {}, target broadcast shape {}, broadcast_dimensions {} ",
+                    python_tuple(&comparison.shape),
+                    python_tuple(shape),
+                    python_tuple(broadcast_dimensions)
+                ),
+            ));
+        }
+    }
+    Ok(shape.to_vec())
+}
+
+/// Source `_transpose_shape_rule`.
+pub fn transpose_shape_rule(
+    comparison: &super::super::core::AvalComparison,
+    permutation: &[BigInt],
+) -> Result<Vec<BigInt>, SourceError> {
+    let mut sorted: Vec<BigInt> = permutation.to_vec();
+    sorted.sort();
+    let expected: Vec<BigInt> = (0..comparison.shape.len()).map(BigInt::from).collect();
+    if sorted != expected {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "transpose permutation isn't a permutation of operand dimensions, got \
+                 permutation {} for operand shape {}.",
+                python_tuple(permutation),
+                python_tuple(&comparison.shape)
+            ),
+        ));
+    }
+    Ok(permutation
+        .iter()
+        .map(|dim| comparison.shape[usize::try_from(dim.clone()).unwrap_or(0)].clone())
+        .collect())
+}
+
+/// Source `_rev_shape_rule`.
+pub fn rev_shape_rule(
+    comparison: &super::super::core::AvalComparison,
+    dimensions: &[BigInt],
+) -> Result<Vec<BigInt>, SourceError> {
+    let mut unique = Vec::new();
+    for dim in dimensions {
+        if unique.contains(dim) {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "rev dimensions must be unique, got {}.",
+                    python_tuple(dimensions)
+                ),
+            ));
+        }
+        unique.push(dim.clone());
+    }
+    if let Some(largest) = dimensions.iter().max()
+        && usize::try_from(largest.clone()).unwrap_or(usize::MAX) >= comparison.shape.len()
+    {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "rev dimensions must all be less than operand ndim, got dimensions {} for \
+                 operand ndim {}.",
+                python_tuple(dimensions),
+                comparison.shape.len()
+            ),
+        ));
+    }
+    Ok(comparison.shape.clone())
+}
+
+/// Source `_convert_element_type_shape_rule`/`dtype`/`weak_type` rules.
+pub fn convert_element_type_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let new_dtype = param_dtype(params, "new_dtype")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "convert_element_type requires a new_dtype parameter",
+        )
+    })?;
+    let weak_type = param_bool(params, "weak_type")?.unwrap_or(false);
+    Ok(shaped_with(
+        &comparison,
+        comparison.shape.clone(),
+        new_dtype,
+        weak_type,
+    ))
+}
+
+/// Source `_bitcast_convert_type_shape_rule`/`_bitcast_convert_type_dtype_rule`.
+pub fn bitcast_convert_type_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let new_dtype = param_dtype(params, "new_dtype")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "bitcast_convert_type requires a new_dtype parameter",
+        )
+    })?;
+    let old_dtype = comparison.dtype;
+    let old_bits = super::super::dtypes::itemsize_bits(old_dtype).map_err(|error| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            error.to_string(),
+        )
+    })? as usize;
+    let new_bits = super::super::dtypes::itemsize_bits(new_dtype).map_err(|error| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            error.to_string(),
+        )
+    })? as usize;
+    let bool_or_complex = |dtype: DType| {
+        matches!(
+            dtype,
+            DType::Bool
+                | DType::Complex64
+                | DType::Complex128
+                | DType::Bcomplex32
+                | DType::Complex32
+        )
+    };
+    if (bool_or_complex(old_dtype) || bool_or_complex(new_dtype)) && old_dtype != new_dtype {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "lax.bitcast_convert_type does not support bool or complex values unless the \
+                 operand and destination types match. Got operand dtype={old_dtype}, \
+                 new_dtype={new_dtype}. Consider using the arr.view() method instead."
+            ),
+        ));
+    }
+    let shape = if old_bits == new_bits {
+        comparison.shape.clone()
+    } else if old_bits > new_bits && new_bits != 0 {
+        let mut shape = comparison.shape.clone();
+        shape.push(BigInt::from(old_bits / new_bits));
+        shape
+    } else {
+        let dim_size = comparison
+            .shape
+            .last()
+            .cloned()
+            .unwrap_or_else(|| BigInt::from(1));
+        if dim_size.clone() * BigInt::from(old_bits) != BigInt::from(new_bits) {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::ValueError,
+                format!(
+                    "Attempting to convert array of shape {} from {old_dtype} of size {old_bits} \
+                     bits to {new_dtype} of size {new_bits}, bits but {dim_size} * {old_bits} != \
+                     {new_bits}",
+                    python_tuple(&comparison.shape)
+                ),
+            ));
+        }
+        comparison.shape[..comparison.shape.len().saturating_sub(1)].to_vec()
+    };
+    Ok(shaped_with(&comparison, shape, new_dtype, false))
+}
+
+/// Source `_reshape_shape_rule` applied through a primitive.
+pub fn reshape_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let new_sizes = param_ints(params, "new_sizes")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "reshape requires a new_sizes parameter",
+        )
+    })?;
+    let dimensions = param_ints(params, "dimensions")?;
+    let shape = reshape_shape_rule(&comparison, &new_sizes, dimensions.as_deref())?;
+    Ok(shaped_with(
+        &comparison,
+        shape,
+        comparison.dtype,
+        comparison.weak_type,
+    ))
+}
+
+/// Source `_broadcast_in_dim_shape_rule` applied through a primitive.
+pub fn broadcast_in_dim_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let shape = param_ints(params, "shape")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "broadcast_in_dim requires a shape parameter",
+        )
+    })?;
+    let broadcast_dimensions = param_ints(params, "broadcast_dimensions")?.unwrap_or_default();
+    let shape = broadcast_in_dim_shape_rule(&comparison, &shape, &broadcast_dimensions)?;
+    Ok(shaped_with(
+        &comparison,
+        shape,
+        comparison.dtype,
+        comparison.weak_type,
+    ))
+}
+
+/// Source `_transpose_shape_rule` applied through a primitive.
+pub fn transpose_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let permutation = param_ints(params, "permutation")?.ok_or_else(|| {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "transpose requires a permutation parameter",
+        )
+    })?;
+    let shape = transpose_shape_rule(&comparison, &permutation)?;
+    Ok(shaped_with(
+        &comparison,
+        shape,
+        comparison.dtype,
+        comparison.weak_type,
+    ))
+}
+
+/// Source `_rev_shape_rule` applied through a primitive.
+pub fn rev_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    let comparison = operand_comparison(avals[0])?;
+    let dimensions = param_ints(params, "dimensions")?.unwrap_or_default();
+    let shape = rev_shape_rule(&comparison, &dimensions)?;
+    Ok(shaped_with(
+        &comparison,
+        shape,
+        comparison.dtype,
+        comparison.weak_type,
+    ))
+}
+
+fn register_param_abstract_eval(
+    primitive: &Primitive,
+    rule: impl Fn(
+        &[&AbstractValueRef],
+        &super::super::core::JaxprParams,
+    ) -> Result<AbstractValueRef, SourceError>
+    + Send
+    + Sync
+    + 'static,
+) {
+    let rule = std::sync::Arc::new(rule);
+    primitive.def_abstract_eval(std::sync::Arc::new(
+        move |args: &[super::super::core::CoreIrValue],
+              params: &super::super::core::JaxprParams| {
+            let mut avals = Vec::with_capacity(args.len());
+            for arg in args {
+                let aval = value_as_aval(arg)?;
+                avals.push(aval);
+            }
+            let refs: Vec<&AbstractValueRef> = avals.iter().collect();
+            let out = rule(&refs, params).map_err(CoreIrError::Source)?;
+            Ok(std::sync::Arc::new(out) as super::super::core::CoreIrValue)
+        },
+    ));
+}
+
+macro_rules! param_primitive {
+    ($getter:ident, $static:ident, $name:literal, $rule:path) => {
+        static $static: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+            let primitive = Primitive::new($name);
+            register_param_abstract_eval(&primitive, $rule);
+            PrimitiveRef::new(primitive)
+        });
+
+        /// Source primitive binding.
+        pub fn $getter() -> &'static PrimitiveRef {
+            &$static
+        }
+    };
+}
+
+param_primitive!(
+    convert_element_type_p,
+    CONVERT_ELEMENT_TYPE_P,
+    "convert_element_type",
+    convert_element_type_abstract_eval
+);
+param_primitive!(
+    bitcast_convert_type_p,
+    BITCAST_CONVERT_TYPE_P,
+    "bitcast_convert_type",
+    bitcast_convert_type_abstract_eval
+);
+param_primitive!(reshape_p, RESHAPE_P, "reshape", reshape_abstract_eval);
+param_primitive!(
+    broadcast_in_dim_p,
+    BROADCAST_IN_DIM_P,
+    "broadcast_in_dim",
+    broadcast_in_dim_abstract_eval
+);
+param_primitive!(
+    transpose_p,
+    TRANSPOSE_P,
+    "transpose",
+    transpose_abstract_eval
+);
+param_primitive!(rev_p, REV_P, "rev", rev_abstract_eval);
