@@ -172,6 +172,17 @@ pub trait AbstractValue: Send + Sync {
         None
     }
 
+    /// Source `weak_type`: only shaped avals answer; others raise
+    /// `AttributeError` like the source `hasattr` guard.
+    fn weak_type(&self) -> Option<bool> {
+        None
+    }
+
+    /// Source ref `typematch` branch: the inner aval and its memory space.
+    fn ref_parts(&self) -> Option<(AbstractValueRef, Option<MemorySpace>)> {
+        None
+    }
+
     /// Return `Some` only when a concrete provider changes manual-axis
     /// metadata; `None` selects the source identity-preserving no-op.
     fn update_manual_axis_type(&self, _mat: &dyn Any) -> Option<AbstractValueRef> {
@@ -283,6 +294,7 @@ pub struct AbstractValueRef(Arc<dyn AbstractValue>);
 pub struct AvalComparison {
     pub shape: Vec<BigInt>,
     pub dtype: DType,
+    pub weak_type: bool,
     pub memory_space: MemorySpace,
     pub manual_axis_type: Option<CoreIrValue>,
     pub layout: Option<CoreIrValue>,
@@ -315,6 +327,14 @@ impl AbstractValueRef {
 
     pub fn comparison(&self) -> Option<AvalComparison> {
         self.0.comparison()
+    }
+
+    pub fn weak_type(&self) -> Option<bool> {
+        self.0.weak_type()
+    }
+
+    pub fn ref_parts(&self) -> Option<(AbstractValueRef, Option<MemorySpace>)> {
+        self.0.ref_parts()
     }
 
     pub fn is_high(&self) -> bool {
@@ -6394,6 +6414,17 @@ pub enum MemorySpace {
     Any,
 }
 
+impl std::fmt::Display for MemorySpace {
+    /// Source `MemorySpace.__repr__` (f-strings use it through `str`).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Device => "MemorySpace.Device",
+            Self::Host => "MemorySpace.Host",
+            Self::Any => "MemorySpace.Any",
+        })
+    }
+}
+
 /// Provider-owned memory-kind values may be non-string, as in the source's
 /// dynamically typed custom `memory_kind` attribute.
 pub trait MemoryKindValue: Clone {
@@ -7721,10 +7752,15 @@ impl AbstractValue for ShapedArray {
         )))
     }
 
+    fn weak_type(&self) -> Option<bool> {
+        Some(self.weak_type)
+    }
+
     fn comparison(&self) -> Option<AvalComparison> {
         Some(AvalComparison {
             shape: self.shape.clone(),
             dtype: self.dtype,
+            weak_type: self.weak_type,
             memory_space: self.memory_space,
             manual_axis_type: self.manual_axis_type.clone(),
             layout: self.layout.clone(),
@@ -8082,6 +8118,16 @@ pub fn typematch(t1: &AbstractValueRef, t2: &AbstractValueRef, no_dtype_check: b
     let second = t2.normalize().strip_weak_type();
     if first.ptr_eq(&second) {
         return true;
+    }
+    if let (Some((left_inner, left_space)), Some((right_inner, right_space))) =
+        (first.ref_parts(), second.ref_parts())
+    {
+        // Source: inner typematch plus memory-space compatibility.
+        return typematch(&left_inner, &right_inner, no_dtype_check)
+            && match (left_space, right_space) {
+                (None, _) | (_, None) => true,
+                (Some(left), Some(right)) => left == right,
+            };
     }
     if let (Some(left), Some(right)) = (first.comparison(), second.comparison()) {
         return shaped_match(&left, &right, no_dtype_check);
