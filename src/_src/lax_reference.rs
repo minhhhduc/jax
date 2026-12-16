@@ -511,6 +511,40 @@ pub fn conj(x: &HostArray) -> Result<HostArray, HostArrayError> {
     conjugated.binary(&zero, BinOp::Add)
 }
 
+/// Source `np.real` for complex host arrays.
+pub fn real(x: &HostArray) -> Result<HostArray, HostArrayError> {
+    let storage = match x.storage() {
+        HostStorage::C64(values) => HostStorage::F32(values.iter().map(|value| value.re).collect()),
+        HostStorage::C128(values) => {
+            HostStorage::F64(values.iter().map(|value| value.re).collect())
+        }
+        other => {
+            return Err(HostArrayError::UnsupportedOperation {
+                operation: "real",
+                dtype: other.dtype(),
+            });
+        }
+    };
+    HostArray::from_storage(x.shape().to_vec(), storage)
+}
+
+/// Source `np.imag` for complex host arrays.
+pub fn imag(x: &HostArray) -> Result<HostArray, HostArrayError> {
+    let storage = match x.storage() {
+        HostStorage::C64(values) => HostStorage::F32(values.iter().map(|value| value.im).collect()),
+        HostStorage::C128(values) => {
+            HostStorage::F64(values.iter().map(|value| value.im).collect())
+        }
+        other => {
+            return Err(HostArrayError::UnsupportedOperation {
+                operation: "imag",
+                dtype: other.dtype(),
+            });
+        }
+    };
+    HostArray::from_storage(x.shape().to_vec(), storage)
+}
+
 /// Source `complex(x, y)`: `x + 1j * y`.
 pub fn complex(x: &HostArray, y: &HostArray) -> Result<HostArray, HostArrayError> {
     let imaginary = y.binary(
@@ -793,7 +827,8 @@ pub fn div(lhs: &HostArray, rhs: &HostArray) -> Result<HostArray, HostArrayError
     if is_integer_dtype(lhs.dtype()) {
         return lhs.binary(rhs, BinOp::FloorDivide);
     }
-    lhs.binary(rhs, BinOp::TrueDivide)
+    let dtype = super::host_array::numpy_promote(lhs.dtype(), rhs.dtype())?;
+    lhs.binary(rhs, BinOp::TrueDivide)?.cast(dtype)
 }
 
 /// Source `rem`: `sign(lhs) * remainder(abs(lhs), abs(rhs))`.
