@@ -24,13 +24,6 @@ use super::host_array::{
     BinOp, HostArray, HostArrayError, HostScalar, HostStorage, Num, UnOp, broadcast_shapes,
 };
 
-fn unsupported(operation: &'static str) -> HostArrayError {
-    HostArrayError::UnsupportedOperation {
-        operation,
-        dtype: DType::Float64,
-    }
-}
-
 /// Source `np.asarray` for host inputs (identity for arrays).
 pub fn asarray(x: &HostArray) -> HostArray {
     x.clone()
@@ -2070,16 +2063,69 @@ pub fn bessel_i1e(x: &HostArray) -> Result<HostArray, HostArrayError> {
     special_unary(x, so_special::bessel_i1e)
 }
 
-// ---------------------------------------------------------------------------
-// Deferred kernels (documented provider boundaries)
-// ---------------------------------------------------------------------------
-
-/// Source `ragged_dot`; segment contractions are not translated yet.
-pub fn ragged_dot_unsupported() -> HostArrayError {
-    unsupported("ragged_dot")
-}
-
-/// Source `select_and_gather_add` (deferred with the window kernels).
-pub fn select_and_gather_add_unsupported() -> HostArrayError {
-    unsupported("select_and_gather_add")
+/// Source `ragged_dot`: grouped matrix products selected by row ranges.
+pub fn ragged_dot(
+    lhs: &HostArray,
+    rhs: &HostArray,
+    group_sizes: &HostArray,
+) -> Result<HostArray, HostArrayError> {
+    if lhs.ndim() != 2 || rhs.ndim() != 3 || group_sizes.ndim() != 1 {
+        return Err(HostArrayError::Message(
+            "ragged_dot expects lhs [m, k], rhs [groups, k, n] and group_sizes [groups]".to_owned(),
+        ));
+    }
+    let (m, lhs_k) = (lhs.shape()[0], lhs.shape()[1]);
+    let (groups, rhs_k, n) = (rhs.shape()[0], rhs.shape()[1], rhs.shape()[2]);
+    if lhs_k != rhs_k || groups != group_sizes.shape()[0] {
+        return Err(HostArrayError::Message(
+            "ragged_dot dimension mismatch".to_owned(),
+        ));
+    }
+    if lhs.dtype() != rhs.dtype() {
+        return Err(HostArrayError::Message(
+            "ragged_dot requires matching operand dtypes".to_owned(),
+        ));
+    }
+    let sizes = match group_sizes.storage() {
+        HostStorage::I32(values) => values.iter().map(|value| i64::from(*value)).collect(),
+        HostStorage::I64(values) => values.clone(),
+        other => {
+            return Err(HostArrayError::UnsupportedOperation {
+                operation: "ragged_dot:group_sizes",
+                dtype: other.dtype(),
+            });
+        }
+    };
+    let zero = HostArray::zeros(vec![m, n], lhs.dtype())?;
+    let mut out = zero.clone();
+    let mut start = 0_i64;
+    for (group, size) in sizes.iter().enumerate() {
+        let stop = start + *size;
+        if stop > m as i64 {
+            return Err(HostArrayError::Message(
+                "ragged_dot group sizes exceed the row count".to_owned(),
+            ));
+        }
+        let rows: Vec<i64> = (0..m as i64)
+            .filter(|row| *row >= start && *row < stop)
+            .collect();
+        if rows.is_empty() {
+            start = stop;
+            continue;
+        }
+        let slice = rhs.slice_ranges(&[(group, group + 1), (0, rhs_k), (0, n)])?;
+        let matrix = slice.reshape(&[rhs_k as isize, n as isize])?;
+        let product = dot_general(lhs, &matrix, &((vec![1], vec![0]), (vec![], vec![])))?;
+        let mut mask_values = Vec::with_capacity(m * n);
+        for row in 0..m {
+            let selected = (row as i64) >= start && (row as i64) < stop;
+            for _ in 0..n {
+                mask_values.push(selected);
+            }
+        }
+        let mask = HostArray::from_storage(vec![m, n], HostStorage::Bool(mask_values))?;
+        out = out.binary(&where_select(&mask, &product, &zero)?, BinOp::Add)?;
+        start = stop;
+    }
+    Ok(out)
 }
