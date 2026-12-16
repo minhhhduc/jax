@@ -10,12 +10,14 @@ use num_bigint::BigInt;
 
 use jax::_src::config::native::{ConfigNativeProvider, NativeConfigError, NativeConfigValue};
 use jax::_src::config::{
-    Config, ConfigError, ConfigMetadata, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
-    NumpyDtypePromotion, SourceErrorClass, SourceNumericInput, SourceNumericValue,
-    SourceStringInput, SourceStringValue, StateOptions, enum_state_parser,
-    enum_state_parser_with_validator, float_state_parser, int_state_parser,
-    int_state_parser_with_validator, make_user_context, optional_string_state_parser,
-    parse_bool_value, register_initial_states_from, string_state_parser,
+    Config, ConfigError, ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider,
+    NativeSlot, NumpyDtypePromotion, SourceEnumOptions, SourceErrorClass, SourceNumericInput,
+    SourceNumericValue, SourceStringInput, SourceStringValue, StateOptions, enum_state_parser,
+    enum_state_parser_with_validator, enum_string_state_parser,
+    enum_string_state_parser_with_validator, float_state_parser, int_state_parser,
+    int_state_parser_with_validator, make_user_context, optional_enum_string_state_parser,
+    optional_string_state_parser, parse_bool_value, register_initial_states_from,
+    string_state_parser,
 };
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
 
@@ -31,6 +33,24 @@ fn library_file_name() -> &'static str {
         "config_native_provider.dll"
     } else {
         "libconfig_native_provider.so"
+    }
+}
+
+struct NativeEnumOptions {
+    values: Vec<String>,
+    display: String,
+}
+
+impl SourceEnumOptions<NativeConfigValue> for NativeEnumOptions {
+    fn contains(&self, value: &NativeConfigValue) -> Result<bool, ConfigParseError> {
+        let SourceStringInput::ExactString(value) = value.source_string_input() else {
+            return Ok(false);
+        };
+        Ok(self.values.iter().any(|candidate| candidate == value))
+    }
+
+    fn source_display(&self) -> Result<String, ConfigParseError> {
+        Ok(self.display.clone())
     }
 }
 
@@ -471,7 +491,10 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     );
 
     let text = NativeConfigValue::string("native");
-    assert_eq!(text.source_string_input(), SourceStringInput::String);
+    assert_eq!(
+        text.source_string_input(),
+        SourceStringInput::ExactString("native")
+    );
     assert_eq!(
         string_state_parser::<ConfigNativeProvider>(text.clone())
             .unwrap()
@@ -504,7 +527,7 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     let promotion_string = NativeConfigValue::from(NumpyDtypePromotion::Standard);
     assert_eq!(
         promotion_string.source_string_input(),
-        SourceStringInput::String
+        SourceStringInput::StringSubclass("standard")
     );
     assert_eq!(
         string_state_parser::<ConfigNativeProvider>(promotion_string.clone())
@@ -512,6 +535,62 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
             .identity(),
         promotion_string.identity()
     );
+    let native_options = NativeEnumOptions {
+        values: vec!["native".to_owned()],
+        display: "['native']".to_owned(),
+    };
+    assert_eq!(
+        enum_string_state_parser::<ConfigNativeProvider, _>(text.clone(), &native_options)
+            .unwrap()
+            .identity(),
+        text.identity()
+    );
+    let promotion_options = NativeEnumOptions {
+        values: vec!["standard".to_owned()],
+        display: "['standard']".to_owned(),
+    };
+    let promotion_error = enum_string_state_parser::<ConfigNativeProvider, _>(
+        promotion_string.clone(),
+        &promotion_options,
+    )
+    .expect_err("StrEnum subclasses are rejected by enum_state");
+    assert_eq!(
+        promotion_error.message,
+        "new enum value must be in ['standard'], got standard of type <enum 'NumpyDtypePromotion'>."
+    );
+    let optional_none = NativeConfigValue::none();
+    let optional_options = NativeEnumOptions {
+        values: vec![],
+        display: "options-display".to_owned(),
+    };
+    assert_eq!(
+        optional_enum_string_state_parser::<ConfigNativeProvider, _>(
+            optional_none.clone(),
+            &optional_options,
+        )
+        .unwrap()
+        .identity(),
+        optional_none.identity()
+    );
+    let mut string_validator_called = false;
+    let validator_options = NativeEnumOptions {
+        values: vec!["native".to_owned()],
+        display: "['native']".to_owned(),
+    };
+    assert_eq!(
+        enum_string_state_parser_with_validator::<ConfigNativeProvider, _, _>(
+            text.clone(),
+            &validator_options,
+            |_| {
+                string_validator_called = true;
+                Ok(())
+            },
+        )
+        .unwrap()
+        .identity(),
+        text.identity()
+    );
+    assert!(string_validator_called);
 
     assert_eq!(
         NativeConfigValue::none().identity(),

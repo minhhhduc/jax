@@ -336,10 +336,14 @@ impl SourceNumericValue for NativeConfigValue {
 }
 
 impl SourceStringValue for NativeConfigValue {
-    fn source_string_input(&self) -> SourceStringInput {
+    fn source_string_input(&self) -> SourceStringInput<'_> {
         match &self.kind {
             ValueKind::None => SourceStringInput::None,
-            ValueKind::String(_) | ValueKind::Promotion(_) => SourceStringInput::String,
+            ValueKind::String(value) => SourceStringInput::ExactString(value),
+            ValueKind::Promotion(value) => SourceStringInput::StringSubclass(match value {
+                NumpyDtypePromotion::Standard => "standard",
+                NumpyDtypePromotion::Strict => "strict",
+            }),
             ValueKind::Bool(_)
             | ValueKind::Integer(_)
             | ValueKind::Float(_)

@@ -166,15 +166,18 @@ impl SourceNumericValue for Value {
 }
 
 impl SourceStringValue for Value {
-    fn source_string_input(&self) -> SourceStringInput {
+    fn source_string_input(&self) -> SourceStringInput<'_> {
         match self {
             Value::None => SourceStringInput::None,
-            Value::String(_) => SourceStringInput::String,
+            Value::String(value) => SourceStringInput::ExactString(value),
+            Value::Promotion(value) => SourceStringInput::StringSubclass(match value {
+                NumpyDtypePromotion::Standard => "standard",
+                NumpyDtypePromotion::Strict => "strict",
+            }),
             Value::Bool(_)
             | Value::Int(_)
             | Value::Float(_)
             | Value::Explicit(_)
-            | Value::Promotion(_)
             | Value::Custom { .. } => SourceStringInput::Other,
         }
     }

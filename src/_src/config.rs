@@ -1162,15 +1162,22 @@ where
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum SourceStringInput {
+pub enum SourceStringInput<'a> {
     None,
-    String,
+    ExactString(&'a str),
+    StringSubclass(&'a str),
     Other,
 }
 
 pub trait SourceStringValue {
-    fn source_string_input(&self) -> SourceStringInput;
+    fn source_string_input(&self) -> SourceStringInput<'_>;
     fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError>;
+}
+
+/// Fallible source options for string-valued enum states.
+pub trait SourceEnumOptions<V> {
+    fn contains(&self, value: &V) -> Result<bool, ConfigParseError>;
+    fn source_display(&self) -> Result<String, ConfigParseError>;
 }
 
 pub fn string_state_parser<P>(value: P::Value) -> Result<P::Value, ConfigParseError>
@@ -1179,7 +1186,7 @@ where
     P::Value: SourceStringValue,
 {
     match value.source_string_input() {
-        SourceStringInput::String => Ok(value),
+        SourceStringInput::ExactString(_) | SourceStringInput::StringSubclass(_) => Ok(value),
         SourceStringInput::None | SourceStringInput::Other => {
             let SourceValueDiagnostic { repr, type_name } = value.source_string_diagnostic()?;
             Err(ConfigParseError::with_class(
@@ -1198,7 +1205,9 @@ where
     P::Value: SourceStringValue,
 {
     match value.source_string_input() {
-        SourceStringInput::None | SourceStringInput::String => Ok(value),
+        SourceStringInput::None
+        | SourceStringInput::ExactString(_)
+        | SourceStringInput::StringSubclass(_) => Ok(value),
         SourceStringInput::Other => {
             let SourceValueDiagnostic { repr, type_name } = value.source_string_diagnostic()?;
             Err(ConfigParseError::with_class(
@@ -1208,6 +1217,87 @@ where
                 ),
             ))
         }
+    }
+}
+
+pub fn enum_string_state_parser<P, O>(
+    value: P::Value,
+    options: &O,
+) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceStringValue,
+    O: SourceEnumOptions<P::Value> + ?Sized,
+{
+    enum_string_state_parser_with_validator::<P, O, _>(value, options, |_| Ok(()))
+}
+
+pub fn enum_string_state_parser_with_validator<P, O, F>(
+    value: P::Value,
+    options: &O,
+    validator: F,
+) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceStringValue,
+    O: SourceEnumOptions<P::Value> + ?Sized,
+    F: FnOnce(&P::Value) -> Result<(), ConfigParseError>,
+{
+    let input = value.source_string_input();
+    let SourceStringInput::ExactString(_) = input else {
+        let display = options.source_display()?;
+        return Err(enum_string_input_error(&value, display, false));
+    };
+    if !options.contains(&value)? {
+        let display = options.source_display()?;
+        return Err(enum_string_input_error(&value, display, false));
+    }
+    validator(&value)?;
+    Ok(value)
+}
+
+pub fn optional_enum_string_state_parser<P, O>(
+    value: P::Value,
+    options: &O,
+) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceStringValue,
+    O: SourceEnumOptions<P::Value> + ?Sized,
+{
+    let input = value.source_string_input();
+    if matches!(input, SourceStringInput::None) {
+        return Ok(value);
+    }
+    let SourceStringInput::ExactString(_) = input else {
+        let display = options.source_display()?;
+        return Err(enum_string_input_error(&value, display, true));
+    };
+    if !options.contains(&value)? {
+        let display = options.source_display()?;
+        return Err(enum_string_input_error(&value, display, true));
+    }
+    Ok(value)
+}
+
+fn enum_string_input_error<V: SourceStringValue>(
+    value: &V,
+    display: String,
+    optional: bool,
+) -> ConfigParseError {
+    match value.source_string_diagnostic() {
+        Ok(SourceValueDiagnostic { repr, type_name }) => {
+            let prefix = if optional {
+                "new enum value must be None or in"
+            } else {
+                "new enum value must be in"
+            };
+            ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!("{prefix} {display}, got {repr} of type {type_name}."),
+            )
+        }
+        Err(error) => error,
     }
 }
 
