@@ -183,6 +183,11 @@ pub trait AbstractValue: Send + Sync {
         None
     }
 
+    /// Ref-kind metadata carried by an `AbstractRef`.
+    fn ref_kind(&self) -> Option<CoreIrValue> {
+        None
+    }
+
     /// Return `Some` only when a concrete provider changes manual-axis
     /// metadata; `None` selects the source identity-preserving no-op.
     fn update_manual_axis_type(&self, _mat: &dyn Any) -> Option<AbstractValueRef> {
@@ -335,6 +340,15 @@ impl AbstractValueRef {
 
     pub fn ref_parts(&self) -> Option<(AbstractValueRef, Option<MemorySpace>)> {
         self.0.ref_parts()
+    }
+
+    pub fn ref_kind(&self) -> Option<CoreIrValue> {
+        self.0.ref_kind()
+    }
+
+    /// Source `source_repr` for aval diagnostics.
+    pub fn source_repr(&self) -> Result<String, SourceError> {
+        self.0.source_repr()
     }
 
     pub fn is_high(&self) -> bool {

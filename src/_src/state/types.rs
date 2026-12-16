@@ -275,6 +275,10 @@ impl AbstractValue for AbstractRef {
         Some((self.inner_aval.clone(), self.memory_space))
     }
 
+    fn ref_kind(&self) -> Option<CoreIrValue> {
+        self.kind.clone()
+    }
+
     fn weak_type(&self) -> Option<bool> {
         self.inner_aval.weak_type()
     }
@@ -419,6 +423,30 @@ impl AbstractValue for AbstractRef {
             "can't unshard a ref",
         )))
     }
+}
+
+/// Source `Transform` protocol: type/value rewrites used by ref views.
+pub trait Transform: fmt::Debug + Send + Sync {
+    /// Source `transform_type`.
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError>;
+
+    /// Source `transform_array`; value rewriting needs the state primitives.
+    fn transform_array(&self, _x: CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "transform_array",
+        })
+    }
+
+    /// Source `undo`.
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Err(CoreIrError::NotImplemented { method: "undo" })
+    }
+
+    /// Source `pretty_print`.
+    fn pretty_print(
+        &self,
+        _context: &super::super::core::JaxprPpContext,
+    ) -> super::super::pretty_printer::Doc;
 }
 
 /// Marker for the source `RefEffect` base class in effect-type registries.
