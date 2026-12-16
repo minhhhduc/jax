@@ -15,6 +15,8 @@ use std::thread::{self, ThreadId};
 use super::deprecations::python_repr;
 pub use super::dtypes::{ExplicitX64Mode, NumpyDtypePromotion};
 
+pub mod native;
+
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct ConfigMetadata {
     pub include_in_jit_key: bool,

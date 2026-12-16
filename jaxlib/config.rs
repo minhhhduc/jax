@@ -14,15 +14,14 @@ use std::any::Any;
 use std::error::Error;
 use std::ffi::{CStr, CString, c_char, c_int, c_void};
 use std::fmt;
-use std::marker::PhantomData;
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
 use std::sync::Arc;
 
 #[cfg(windows)]
-use crate::pjrt_loader::{FreeLibrary, GetProcAddress, LoadLibraryW};
+use crate::pjrt_loader::{GetProcAddress, LoadLibraryW};
 #[cfg(unix)]
-use crate::pjrt_loader::{RTLD_LOCAL, RTLD_NOW, dlclose, dlopen, dlsym};
+use crate::pjrt_loader::{RTLD_LOCAL, RTLD_NOW, dlopen, dlsym};
 
 pub const API_MAJOR: u32 = 0;
 pub const API_MINOR: u32 = 1;
@@ -158,6 +157,12 @@ pub struct ConfigValue {
     ptr: NonNull<JaxConfigValue>,
     ops: NonNull<JaxConfigValueOps>,
 }
+
+// `ConfigValuePayload` is `Any + Send + Sync`, and the callbacks only retain or
+// release its atomic `Arc` allocation. The opaque handle is therefore safe to
+// move and share while the process-pinned ABI remains loaded.
+unsafe impl Send for ConfigValue {}
+unsafe impl Sync for ConfigValue {}
 
 impl ConfigValue {
     /// Wraps an arbitrary payload as a native value.
@@ -624,15 +629,19 @@ fn to_handles(values: &[Option<&ConfigValue>]) -> Vec<JaxConfigHandle> {
 
 /// A loaded shared library that exports `jax_config_api`.
 ///
-/// Deliberately neither `Send` nor `Sync`: unloading the library while another
-/// thread still holds a [`ConfigValue`] or uses [`ConfigApi`] would leave
-/// dangling function pointers, so the owner must keep the library alive for
-/// every handle derived from it.
+/// The config core is process-global and owns native TLS state, so this loader
+/// pins the module for the process lifetime. There is intentionally no safe
+/// unload operation: a registration or thread-local value may outlive any
+/// particular Rust owner. The operating system releases the module at exit.
 pub struct ConfigLibrary {
-    handle: NativeLibrary,
+    _pinned_library: NativeLibrary,
     api: ConfigApi,
-    _not_send: PhantomData<*const ()>,
 }
+
+// The table is immutable after loading and the native core serializes global
+// state while using compiler TLS for local state. The module is never unloaded.
+unsafe impl Send for ConfigLibrary {}
+unsafe impl Sync for ConfigLibrary {}
 
 impl ConfigLibrary {
     /// Loads `path` and validates the exported table.
@@ -648,20 +657,14 @@ impl ConfigLibrary {
         // SAFETY: the table is static for the lifetime of the loaded library.
         let api = unsafe { ConfigApi::from_raw(raw) }?;
         Ok(Self {
-            handle,
+            _pinned_library: handle,
             api,
-            _not_send: PhantomData,
         })
     }
 
     /// The validated function table.
     pub fn api(&self) -> &ConfigApi {
         &self.api
-    }
-
-    /// Unloads the library; the table must not be used afterwards.
-    pub fn close(self) -> Result<(), ConfigApiError> {
-        self.handle.close()
     }
 }
 
@@ -751,46 +754,5 @@ impl NativeLibrary {
 
         #[cfg(not(any(windows, unix)))]
         Err(ConfigApiError::UnsupportedPlatform)
-    }
-
-    #[allow(clippy::needless_return)]
-    fn close(mut self) -> Result<(), ConfigApiError> {
-        let Some(raw) = self.raw.take() else {
-            return Err(ConfigApiError::HandleClosed);
-        };
-
-        #[cfg(windows)]
-        {
-            // SAFETY: `raw` came from `LoadLibraryW` and is released once.
-            let status = unsafe { FreeLibrary(raw.as_ptr()) };
-            return if status == 0 {
-                Err(ConfigApiError::LibraryOpen {
-                    path: PathBuf::new(),
-                    message: std::io::Error::last_os_error().to_string(),
-                })
-            } else {
-                Ok(())
-            };
-        }
-
-        #[cfg(unix)]
-        {
-            // SAFETY: `raw` came from `dlopen` and is released once.
-            let status = unsafe { dlclose(raw.as_ptr()) };
-            return if status == 0 {
-                Ok(())
-            } else {
-                Err(ConfigApiError::LibraryOpen {
-                    path: PathBuf::new(),
-                    message: "dlclose failed".to_owned(),
-                })
-            };
-        }
-
-        #[cfg(not(any(windows, unix)))]
-        {
-            let _ = raw;
-            Err(ConfigApiError::UnsupportedPlatform)
-        }
     }
 }

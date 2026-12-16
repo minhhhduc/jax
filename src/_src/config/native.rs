@@ -1,0 +1,443 @@
+//! Native configuration provider backed by the Python-free `jaxlib` ABI.
+//!
+//! The provider deliberately exposes only values with an explicit Rust source
+//! protocol. Unknown `Any` payloads are rejected rather than given fabricated
+//! truthiness or display text.
+
+use std::error::Error;
+use std::fmt;
+use std::path::Path;
+use std::sync::{Arc, OnceLock};
+
+use jaxlib::config::{ConfigApiError, ConfigLibrary, ConfigValue, SnapshotKind};
+
+use super::{
+    ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
+    NumpyDtypePromotion, SourceEnumInput, SourceEnumValue, SourceTruthiness,
+};
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+struct NativeNone;
+
+#[derive(Clone)]
+enum ValueKind {
+    None,
+    Bool(bool),
+    String(String),
+    Explicit(ExplicitX64Mode),
+    Promotion(NumpyDtypePromotion),
+}
+
+/// A native value with an explicit source protocol and stable ABI identity.
+#[derive(Clone)]
+pub struct NativeConfigValue {
+    value: ConfigValue,
+    kind: ValueKind,
+}
+
+impl NativeConfigValue {
+    pub fn none() -> Self {
+        static NONE: OnceLock<NativeConfigValue> = OnceLock::new();
+        NONE.get_or_init(|| Self {
+            value: ConfigValue::new(NativeNone),
+            kind: ValueKind::None,
+        })
+        .clone()
+    }
+
+    pub fn string(value: impl Into<String>) -> Self {
+        let value = value.into();
+        Self {
+            value: ConfigValue::new(value.clone()),
+            kind: ValueKind::String(value),
+        }
+    }
+
+    pub fn identity(&self) -> *const jaxlib::config::JaxConfigValue {
+        self.value.identity()
+    }
+
+    fn infer(value: ConfigValue) -> Result<Self, NativeConfigError> {
+        if value.payload::<NativeNone>().is_some() {
+            return Ok(Self {
+                value,
+                kind: ValueKind::None,
+            });
+        }
+        if let Some(&payload) = value.payload::<bool>() {
+            return Ok(Self {
+                value,
+                kind: ValueKind::Bool(payload),
+            });
+        }
+        let string_payload = value.payload::<String>().cloned();
+        if let Some(payload) = string_payload {
+            return Ok(Self {
+                value,
+                kind: ValueKind::String(payload),
+            });
+        }
+        if let Some(&payload) = value.payload::<ExplicitX64Mode>() {
+            return Ok(Self {
+                value,
+                kind: ValueKind::Explicit(payload),
+            });
+        }
+        if let Some(&payload) = value.payload::<NumpyDtypePromotion>() {
+            return Ok(Self {
+                value,
+                kind: ValueKind::Promotion(payload),
+            });
+        }
+        Err(NativeConfigError::UnsupportedValue)
+    }
+
+    fn raw(&self) -> &ConfigValue {
+        &self.value
+    }
+}
+
+impl From<bool> for NativeConfigValue {
+    fn from(value: bool) -> Self {
+        static TRUE: OnceLock<NativeConfigValue> = OnceLock::new();
+        static FALSE: OnceLock<NativeConfigValue> = OnceLock::new();
+        let slot = if value { &TRUE } else { &FALSE };
+        slot.get_or_init(|| Self {
+            value: ConfigValue::new(value),
+            kind: ValueKind::Bool(value),
+        })
+        .clone()
+    }
+}
+
+impl From<ExplicitX64Mode> for NativeConfigValue {
+    fn from(value: ExplicitX64Mode) -> Self {
+        static WARN: OnceLock<NativeConfigValue> = OnceLock::new();
+        static ERROR: OnceLock<NativeConfigValue> = OnceLock::new();
+        static ALLOW: OnceLock<NativeConfigValue> = OnceLock::new();
+        let slot = match value {
+            ExplicitX64Mode::Warn => &WARN,
+            ExplicitX64Mode::Error => &ERROR,
+            ExplicitX64Mode::Allow => &ALLOW,
+        };
+        slot.get_or_init(|| Self {
+            value: ConfigValue::new(value),
+            kind: ValueKind::Explicit(value),
+        })
+        .clone()
+    }
+}
+
+impl From<NumpyDtypePromotion> for NativeConfigValue {
+    fn from(value: NumpyDtypePromotion) -> Self {
+        static STANDARD: OnceLock<NativeConfigValue> = OnceLock::new();
+        static STRICT: OnceLock<NativeConfigValue> = OnceLock::new();
+        let slot = match value {
+            NumpyDtypePromotion::Standard => &STANDARD,
+            NumpyDtypePromotion::Strict => &STRICT,
+        };
+        slot.get_or_init(|| Self {
+            value: ConfigValue::new(value),
+            kind: ValueKind::Promotion(value),
+        })
+        .clone()
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct NativeValueCodecError(&'static str);
+
+impl fmt::Display for NativeValueCodecError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.0)
+    }
+}
+impl Error for NativeValueCodecError {}
+
+impl TryFrom<NativeConfigValue> for bool {
+    type Error = NativeValueCodecError;
+
+    fn try_from(value: NativeConfigValue) -> Result<Self, NativeValueCodecError> {
+        value
+            .value
+            .payload::<bool>()
+            .copied()
+            .ok_or(NativeValueCodecError("native config value is not bool"))
+    }
+}
+
+impl TryFrom<NativeConfigValue> for ExplicitX64Mode {
+    type Error = NativeValueCodecError;
+
+    fn try_from(value: NativeConfigValue) -> Result<Self, NativeValueCodecError> {
+        match value.kind {
+            ValueKind::Explicit(value) => Ok(value),
+            ValueKind::String(value) => match value.as_str() {
+                "warn" => Ok(Self::Warn),
+                "error" => Ok(Self::Error),
+                "allow" => Ok(Self::Allow),
+                _ => Err(NativeValueCodecError("invalid explicit x64 mode")),
+            },
+            _ => Err(NativeValueCodecError(
+                "native config value is not explicit x64 mode",
+            )),
+        }
+    }
+}
+
+impl TryFrom<NativeConfigValue> for NumpyDtypePromotion {
+    type Error = NativeValueCodecError;
+
+    fn try_from(value: NativeConfigValue) -> Result<Self, Self::Error> {
+        match value.kind {
+            ValueKind::Promotion(value) => Ok(value),
+            ValueKind::String(value) => match value.as_str() {
+                "standard" => Ok(Self::Standard),
+                "strict" => Ok(Self::Strict),
+                _ => Err(NativeValueCodecError("invalid NumPy dtype promotion")),
+            },
+            _ => Err(NativeValueCodecError(
+                "native config value is not NumPy dtype promotion",
+            )),
+        }
+    }
+}
+
+impl SourceTruthiness for NativeConfigValue {
+    fn source_truthy(&self) -> Result<bool, ConfigParseError> {
+        match &self.kind {
+            ValueKind::None => Ok(false),
+            ValueKind::Bool(value) => Ok(*value),
+            ValueKind::String(value) => Ok(!value.is_empty()),
+            ValueKind::Explicit(_) | ValueKind::Promotion(_) => Ok(true),
+        }
+    }
+}
+
+impl SourceEnumValue<ExplicitX64Mode> for NativeConfigValue {
+    fn source_enum_input(&self) -> SourceEnumInput<ExplicitX64Mode> {
+        match &self.kind {
+            ValueKind::String(value) => SourceEnumInput::String(value.clone()),
+            ValueKind::Explicit(value) => SourceEnumInput::Enum(*value),
+            ValueKind::None => SourceEnumInput::Other {
+                repr: "None".to_owned(),
+                type_name: "<class 'NoneType'>".to_owned(),
+            },
+            ValueKind::Bool(value) => SourceEnumInput::Other {
+                repr: value
+                    .to_string()
+                    .replace("true", "True")
+                    .replace("false", "False"),
+                type_name: "<class 'bool'>".to_owned(),
+            },
+            ValueKind::Promotion(value) => SourceEnumInput::Other {
+                repr: match value {
+                    NumpyDtypePromotion::Standard => "standard".to_owned(),
+                    NumpyDtypePromotion::Strict => "strict".to_owned(),
+                },
+                type_name: "<enum 'NumpyDtypePromotion'>".to_owned(),
+            },
+        }
+    }
+}
+
+impl SourceEnumValue<NumpyDtypePromotion> for NativeConfigValue {
+    fn source_enum_input(&self) -> SourceEnumInput<NumpyDtypePromotion> {
+        match &self.kind {
+            ValueKind::String(value) => SourceEnumInput::String(value.clone()),
+            ValueKind::Promotion(value) => SourceEnumInput::Enum(*value),
+            ValueKind::None => SourceEnumInput::Other {
+                repr: "None".to_owned(),
+                type_name: "<class 'NoneType'>".to_owned(),
+            },
+            ValueKind::Bool(value) => SourceEnumInput::Other {
+                repr: value
+                    .to_string()
+                    .replace("true", "True")
+                    .replace("false", "False"),
+                type_name: "<class 'bool'>".to_owned(),
+            },
+            ValueKind::Explicit(value) => SourceEnumInput::Other {
+                repr: match value {
+                    ExplicitX64Mode::Warn => "1".to_owned(),
+                    ExplicitX64Mode::Error => "2".to_owned(),
+                    ExplicitX64Mode::Allow => "3".to_owned(),
+                },
+                type_name: "<enum 'ExplicitX64Mode'>".to_owned(),
+            },
+        }
+    }
+}
+
+#[derive(Debug)]
+pub enum NativeConfigError {
+    Api(ConfigApiError),
+    UnsupportedValue,
+}
+
+impl fmt::Display for NativeConfigError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Api(error) => error.fmt(formatter),
+            Self::UnsupportedValue => {
+                formatter.write_str("native config value has no supported Rust source protocol")
+            }
+        }
+    }
+}
+impl Error for NativeConfigError {
+    fn source(&self) -> Option<&(dyn Error + 'static)> {
+        match self {
+            Self::Api(error) => Some(error),
+            Self::UnsupportedValue => None,
+        }
+    }
+}
+impl From<ConfigApiError> for NativeConfigError {
+    fn from(error: ConfigApiError) -> Self {
+        Self::Api(error)
+    }
+}
+
+/// A `NativeConfigProvider` backed by the process-pinned config DLL.
+pub struct ConfigNativeProvider {
+    library: Arc<ConfigLibrary>,
+}
+
+impl ConfigNativeProvider {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self, NativeConfigError> {
+        Ok(Self {
+            library: Arc::new(ConfigLibrary::open(path.as_ref())?),
+        })
+    }
+
+    fn api(&self) -> &jaxlib::config::ConfigApi {
+        self.library.api()
+    }
+
+    fn snapshot(&self, kind: SnapshotKind) -> Result<Vec<NativeConfigValue>, NativeConfigError> {
+        self.api()
+            .snapshot(kind)?
+            .into_iter()
+            .map(NativeConfigValue::infer)
+            .collect()
+    }
+
+    fn slots(values: &[NativeSlot<NativeConfigValue>]) -> Vec<Option<&ConfigValue>> {
+        values
+            .iter()
+            .map(|value| match value {
+                NativeSlot::Unset => None,
+                NativeSlot::Value(value) => Some(value.raw()),
+            })
+            .collect()
+    }
+
+    fn slot(
+        value: Option<ConfigValue>,
+    ) -> Result<NativeSlot<NativeConfigValue>, NativeConfigError> {
+        value
+            .map(NativeConfigValue::infer)
+            .transpose()
+            .map(|value| value.map_or(NativeSlot::Unset, NativeSlot::Value))
+    }
+}
+
+impl NativeConfigProvider for ConfigNativeProvider {
+    type Value = NativeConfigValue;
+    type Id = i32;
+    type Error = NativeConfigError;
+
+    fn register(
+        &self,
+        name: &str,
+        default: Self::Value,
+        metadata: ConfigMetadata,
+    ) -> Result<Self::Id, Self::Error> {
+        Ok(self.api().register(
+            name,
+            default.raw(),
+            metadata.include_in_jit_key,
+            metadata.include_in_trace_context,
+            metadata.include_in_jaxpr_eqn_ctx,
+        )?)
+    }
+
+    fn is_none(&self, value: &Self::Value) -> bool {
+        matches!(value.kind, ValueKind::None)
+    }
+
+    fn get(&self, id: Self::Id) -> Result<Self::Value, Self::Error> {
+        NativeConfigValue::infer(self.api().get(id)?)
+    }
+
+    fn get_global(&self, id: Self::Id) -> Result<Self::Value, Self::Error> {
+        NativeConfigValue::infer(self.api().get_global(id)?)
+    }
+
+    fn get_local(&self, id: Self::Id) -> Result<NativeSlot<Self::Value>, Self::Error> {
+        Self::slot(self.api().get_local(id)?)
+    }
+
+    fn set_global(&self, id: Self::Id, value: Self::Value) -> Result<(), Self::Error> {
+        Ok(self.api().set_global(id, value.raw())?)
+    }
+
+    fn set_local(&self, id: Self::Id, value: NativeSlot<Self::Value>) -> Result<(), Self::Error> {
+        let values = [value];
+        let slots = Self::slots(&values);
+        Ok(self.api().set_local(id, slots[0])?)
+    }
+
+    fn swap_local(
+        &self,
+        id: Self::Id,
+        value: NativeSlot<Self::Value>,
+    ) -> Result<NativeSlot<Self::Value>, Self::Error> {
+        let values = [value];
+        let slots = Self::slots(&values);
+        Self::slot(self.api().swap_local(id, slots[0])?)
+    }
+
+    fn jit_configs(&self) -> Result<Vec<Self::Value>, Self::Error> {
+        self.snapshot(SnapshotKind::Jit)
+    }
+
+    fn jit_config_names(&self) -> Result<Vec<String>, Self::Error> {
+        Ok(self.api().snapshot_names(SnapshotKind::Jit)?)
+    }
+
+    fn trace_context(&self) -> Result<Vec<Self::Value>, Self::Error> {
+        self.snapshot(SnapshotKind::Trace)
+    }
+
+    fn trace_context_names(&self) -> Result<Vec<String>, Self::Error> {
+        Ok(self.api().snapshot_names(SnapshotKind::Trace)?)
+    }
+
+    fn jaxpr_eqn_ctx_vals(&self) -> Result<Vec<Self::Value>, Self::Error> {
+        self.snapshot(SnapshotKind::JaxprEqnCtx)
+    }
+
+    fn jaxpr_eqn_ctx_names(&self) -> Result<Vec<String>, Self::Error> {
+        Ok(self.api().snapshot_names(SnapshotKind::JaxprEqnCtx)?)
+    }
+
+    fn swap_local_jaxpr_eqn_ctx(
+        &self,
+        values: &[NativeSlot<Self::Value>],
+    ) -> Result<Vec<NativeSlot<Self::Value>>, Self::Error> {
+        self.api()
+            .swap_local_jaxpr_eqn_ctx(&Self::slots(values))?
+            .into_iter()
+            .map(Self::slot)
+            .collect()
+    }
+
+    fn set_local_jaxpr_eqn_ctx(
+        &self,
+        values: &[NativeSlot<Self::Value>],
+    ) -> Result<(), Self::Error> {
+        Ok(self.api().set_local_jaxpr_eqn_ctx(&Self::slots(values))?)
+    }
+}

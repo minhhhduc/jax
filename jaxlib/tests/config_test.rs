@@ -5,7 +5,7 @@
 //! through `ConfigLibrary`. The core keeps process-wide state, so this binary runs a
 //! single scenario that registers its own options and asserts on them.
 
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::Command;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -104,7 +104,7 @@ fn arity_failure(error: ConfigApiError) -> (i32, String) {
 
 #[test]
 fn config_abi_preserves_native_state_semantics() {
-    let (fixture_root, library_path) = build_fixture_library();
+    let (_fixture_root, library_path) = build_fixture_library();
     let library = ConfigLibrary::open(&library_path).expect("load config ABI library");
     let api = library.api();
 
@@ -255,11 +255,10 @@ fn config_abi_preserves_native_state_semantics() {
         other => panic!("expected an invalid-key failure, got {other:?}"),
     }
 
-    library.close().expect("close config ABI library");
     drop((a, b, c, local, swapped, previous));
 
-    // The library is unloaded, so its files can be removed.
-    std::fs::remove_dir_all(Path::new(&fixture_root)).expect("remove fixture directory");
+    // ConfigLibrary pins the module because native registrations and TLS state
+    // are process-global. The fixture directory is intentionally retained.
 }
 
 #[test]
