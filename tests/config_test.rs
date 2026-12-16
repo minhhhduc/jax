@@ -6,11 +6,11 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
 use jax::_src::config::{
-    BoolStateOptions, Config, ConfigHookError, ConfigMetadata, ConfigParseError, ExplicitX64Mode,
-    NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumInput, SourceEnumValue,
-    SourceErrorClass, SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue,
-    SourceOptionalBoolValue, SourceStringInput, SourceStringValue, SourceTruthiness,
-    SourceValueDiagnostic, StateOptions, bool_env_from, bool_state,
+    BoolStateOptions, Config, ConfigError, ConfigHookError, ConfigMetadata, ConfigParseError,
+    ExplicitX64Mode, NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumInput,
+    SourceEnumValue, SourceErrorClass, SourceNumericDiagnostic, SourceNumericInput,
+    SourceNumericValue, SourceOptionalBoolValue, SourceStringInput, SourceStringValue,
+    SourceTruthiness, SourceValueDiagnostic, StateOptions, bool_env_from, bool_state,
     enum_state_parser_with_validator, float_state_parser, int_state_parser_with_validator,
     optional_string_state_parser, parse_bool_value, register_initial_states_from,
     string_state_parser,
@@ -549,7 +549,7 @@ fn bool_state_factory_preserves_source_order_metadata_and_lazy_validation() {
     );
     assert_eq!(
         config.option_help("jax_demo_flag").unwrap(),
-        "demo help This will be enabled by default in future versions of JAX, at which point all uses of the flag will be considered deprecated (following the `API compatibility policy <https://jax.readthedocs.io/en/latest/api_compatibility.html>`_)."
+        "demo help This will be enabled by default in future versions of JAX, at which point all uses of the flag will be considered deprecated (following the `API compatibility policy <https://docs.jax.dev/en/latest/api_compatibility.html>`_)."
     );
     assert_eq!(
         config.option_extra_description("jax_demo_flag").unwrap(),
@@ -586,6 +586,39 @@ fn optional_bool_state_preserves_none_and_uses_shared_factory_metadata() {
     assert_eq!(state.value().unwrap(), Value::None);
     state.set(Value::String("yes".into())).unwrap();
     assert_eq!(state.value().unwrap(), Value::Bool(true));
+}
+
+#[test]
+fn bool_state_duplicate_checks_after_native_registration_and_initial_hook() {
+    let (provider, config) = config();
+    config
+        .register_state("jax_duplicate", Value::Bool(false), StateOptions::default())
+        .unwrap();
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls_for_option = Arc::clone(&hook_calls);
+    let error = match bool_state(
+        &config,
+        "jax_duplicate",
+        true,
+        "duplicate",
+        |_| None,
+        BoolStateOptions {
+            update_global_hook: Some(Arc::new(move |_value| {
+                hook_calls_for_option.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })),
+            ..Default::default()
+        },
+    ) {
+        Ok(_) => panic!("duplicate bool state must be rejected"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, ConfigError::DuplicateOption(name) if name == "jax_duplicate"));
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        provider.inner.lock().unwrap().names,
+        vec!["jax_duplicate", "jax_duplicate"]
+    );
 }
 
 #[test]

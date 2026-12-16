@@ -466,7 +466,7 @@ impl<P: NativeConfigProvider> Config<P> {
         default: P::Value,
         options: StateOptions<P>,
     ) -> Result<State<P>, ConfigError<P::Error>> {
-        self.register_state_impl(name, default, options, true)
+        self.register_state_impl(name, default, options, true, true)
     }
 
     fn register_state_raw_default(
@@ -475,7 +475,7 @@ impl<P: NativeConfigProvider> Config<P> {
         default: P::Value,
         options: StateOptions<P>,
     ) -> Result<State<P>, ConfigError<P::Error>> {
-        self.register_state_impl(name, default, options, false)
+        self.register_state_impl(name, default, options, false, false)
     }
 
     fn register_state_impl(
@@ -484,10 +484,11 @@ impl<P: NativeConfigProvider> Config<P> {
         default: P::Value,
         options: StateOptions<P>,
         parse_default: bool,
+        check_duplicate_before: bool,
     ) -> Result<State<P>, ConfigError<P::Error>> {
         let name = name.into();
         let mut registry = self.registry.lock().expect("config registry poisoned");
-        if registry.entries.contains_key(&name) {
+        if check_duplicate_before && registry.entries.contains_key(&name) {
             return Err(ConfigError::DuplicateOption(name));
         }
         if options.contextmanager_flag {
@@ -1191,9 +1192,9 @@ where
 }
 
 const UPGRADE_BOOL_HELP: &str = concat!(
-    "This will be enabled by default in future versions of JAX, at which point all uses ",
+    " This will be enabled by default in future versions of JAX, at which point all uses ",
     "of the flag will be considered deprecated (following the `API compatibility policy ",
-    "<https://jax.readthedocs.io/en/latest/api_compatibility.html>`_)."
+    "<https://docs.jax.dev/en/latest/api_compatibility.html>`_)."
 );
 const UPGRADE_BOOL_EXTRA_DESCRIPTION: &str = " (transient)";
 
@@ -1248,7 +1249,6 @@ where
     let mut help = help.into();
     let mut extra_description = options.extra_description;
     if options.upgrade {
-        help.push(' ');
         help.push_str(UPGRADE_BOOL_HELP);
         extra_description.push_str(UPGRADE_BOOL_EXTRA_DESCRIPTION);
     }
@@ -1301,7 +1301,6 @@ where
     let mut help = help.into();
     let mut extra_description = options.extra_description;
     if options.upgrade {
-        help.push(' ');
         help.push_str(UPGRADE_BOOL_HELP);
         extra_description.push_str(UPGRADE_BOOL_EXTRA_DESCRIPTION);
     }
