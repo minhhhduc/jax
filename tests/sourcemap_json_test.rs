@@ -119,6 +119,17 @@ fn floats_parse_to_binary64_and_use_python_exponent_padding() {
 }
 
 #[test]
+fn finite_json_float_uses_cpython_tie_breaking() {
+    let source_map =
+        SourceMap::from_json(&map_json("1125899906842624.25", "[]", "[]", "[]")).unwrap();
+
+    assert_eq!(
+        source_map.to_json().unwrap(),
+        r#"{"version": 1125899906842624.2, "sources": [], "sourcesContent": [], "names": [], "mappings": ""}"#
+    );
+}
+
+#[test]
 fn required_field_order_and_malformed_number_errors_are_source_errors() {
     for (json, key) in [
         ("{}", "version"),

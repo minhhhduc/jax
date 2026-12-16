@@ -22,6 +22,7 @@
 //! `@functools.cache`; failed attribute lookups are not cached.
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::panic::Location;
@@ -645,6 +646,150 @@ pub fn python_repr(value: &str) -> String {
     rendered
 }
 
+/// Formats a finite binary64 with CPython's shortest-round-trip decimal style.
+///
+/// Rust's shortest formatter leaves exact decimal ties unspecified.  Compare
+/// those ties against the exact binary value and select the even decimal
+/// candidate, matching CPython's mode-0 dtoa path.
+pub(crate) fn python_float_repr(value: f64) -> String {
+    if value.is_nan() {
+        return "nan".to_owned();
+    }
+    if value == f64::INFINITY {
+        return "inf".to_owned();
+    }
+    if value == f64::NEG_INFINITY {
+        return "-inf".to_owned();
+    }
+    let negative = value.is_sign_negative();
+    if value == 0.0 {
+        return if negative { "-0.0" } else { "0.0" }.to_owned();
+    }
+
+    let magnitude = value.abs();
+    let rendered = format!("{magnitude:e}");
+    let (mantissa, exponent) = rendered.split_once('e').expect("Rust float exponent");
+    let exponent = exponent.parse::<i32>().expect("Rust float exponent");
+    let digits = mantissa.replace('.', "");
+    let mut coefficient = BigInt::parse_bytes(digits.as_bytes(), 10)
+        .expect("Rust float mantissa is a decimal integer");
+    let mut decimal_exponent = exponent - (digits.len() as i32 - 1);
+
+    while (&coefficient % 10_u8) == BigInt::from(0_u8) {
+        coefficient /= 10_u8;
+        decimal_exponent += 1;
+    }
+
+    if (&coefficient % 2_u8) != BigInt::from(0_u8) {
+        let lower = &coefficient - 1_u8;
+        let upper = &coefficient + 1_u8;
+        let lower_midpoint = (&coefficient * 2_u8) - 1_u8;
+        let upper_midpoint = (&coefficient * 2_u8) + 1_u8;
+        if compare_binary_to_decimal_midpoint(magnitude, &lower_midpoint, decimal_exponent)
+            == Ordering::Equal
+            && decimal_candidate_roundtrips(&lower, decimal_exponent, magnitude)
+        {
+            coefficient = lower;
+        } else if compare_binary_to_decimal_midpoint(magnitude, &upper_midpoint, decimal_exponent)
+            == Ordering::Equal
+            && decimal_candidate_roundtrips(&upper, decimal_exponent, magnitude)
+        {
+            coefficient = upper;
+        }
+    }
+
+    while (&coefficient % 10_u8) == BigInt::from(0_u8) {
+        coefficient /= 10_u8;
+        decimal_exponent += 1;
+    }
+
+    let digits = coefficient.to_string();
+    let decimal_point = decimal_exponent + digits.len() as i32;
+    let mut output = if decimal_point <= -4 || decimal_point > 16 {
+        let exponent = decimal_point - 1;
+        let mut scientific = String::with_capacity(digits.len() + 8);
+        scientific.push(digits.as_bytes()[0] as char);
+        if digits.len() > 1 {
+            scientific.push('.');
+            scientific.push_str(&digits[1..]);
+        }
+        scientific.push('e');
+        scientific.push(if exponent < 0 { '-' } else { '+' });
+        scientific.push_str(&format!("{:02}", exponent.unsigned_abs()));
+        scientific
+    } else if decimal_point <= 0 {
+        format!("0.{}{}", "0".repeat((-decimal_point) as usize), digits)
+    } else if decimal_point as usize >= digits.len() {
+        format!(
+            "{}{}.0",
+            digits,
+            "0".repeat(decimal_point as usize - digits.len())
+        )
+    } else {
+        let split = decimal_point as usize;
+        format!("{}.{}", &digits[..split], &digits[split..])
+    };
+
+    if negative {
+        output.insert(0, '-');
+    }
+    output
+}
+
+fn compare_binary_to_decimal_midpoint(
+    value: f64,
+    midpoint: &BigInt,
+    decimal_exponent: i32,
+) -> Ordering {
+    let bits = value.to_bits();
+    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
+    let significand = if exponent_bits == 0 {
+        bits & ((1_u64 << 52) - 1)
+    } else {
+        (1_u64 << 52) | (bits & ((1_u64 << 52) - 1))
+    };
+    let binary_exponent = if exponent_bits == 0 {
+        -1074
+    } else {
+        exponent_bits - 1023 - 52
+    } + 1;
+
+    let mut left_numerator = BigInt::from(significand);
+    let mut left_denominator = BigInt::from(1_u8);
+    if binary_exponent >= 0 {
+        left_numerator <<= binary_exponent as usize;
+    } else {
+        left_denominator <<= (-binary_exponent) as usize;
+    }
+
+    let mut right_numerator = midpoint.clone();
+    let mut right_denominator = BigInt::from(1_u8);
+    if decimal_exponent >= 0 {
+        right_numerator *= BigInt::from(10_u8).pow(decimal_exponent as u32);
+    } else {
+        right_denominator *= BigInt::from(10_u8).pow((-decimal_exponent) as u32);
+    }
+
+    (left_numerator * right_denominator).cmp(&(right_numerator * left_denominator))
+}
+
+fn decimal_candidate_roundtrips(coefficient: &BigInt, decimal_exponent: i32, value: f64) -> bool {
+    let digits = coefficient.to_string();
+    let decimal_point = decimal_exponent + digits.len() as i32;
+    let exponent = decimal_point - 1;
+    let mut candidate = String::with_capacity(digits.len() + 8);
+    candidate.push(digits.as_bytes()[0] as char);
+    if digits.len() > 1 {
+        candidate.push('.');
+        candidate.push_str(&digits[1..]);
+    }
+    candidate.push('e');
+    candidate.push_str(&exponent.to_string());
+    candidate
+        .parse::<f64>()
+        .is_ok_and(|parsed| parsed.to_bits() == value.to_bits())
+}
+
 fn is_python_printable(character: char) -> bool {
     if character == ' ' {
         return true;
@@ -890,5 +1035,28 @@ mod tests {
         warn_with_category("handler-lock-regression", "RuntimeWarning", 1_u8).unwrap();
 
         assert!(callback_observed_unlocked.load(Ordering::SeqCst));
+    }
+
+    #[test]
+    fn python_float_repr_matches_cpython_shortest_style_and_ties() {
+        let tie_down = 2_f64.powi(50) + 0.25;
+        let tie_up = 2_f64.powi(50) + 0.75;
+        assert_eq!(python_float_repr(tie_down), "1125899906842624.2");
+        assert_eq!(python_float_repr(tie_up), "1125899906842624.8");
+        assert_eq!(python_float_repr(1e-4), "0.0001");
+        assert_eq!(python_float_repr(1e-5), "1e-05");
+        assert_eq!(python_float_repr(1e15), "1000000000000000.0");
+        assert_eq!(python_float_repr(1e16), "1e+16");
+    }
+
+    #[test]
+    fn python_float_repr_handles_special_binary64_values() {
+        assert_eq!(python_float_repr(0.0), "0.0");
+        assert_eq!(python_float_repr(-0.0), "-0.0");
+        assert_eq!(python_float_repr(f64::from_bits(1)), "5e-324");
+        assert_eq!(python_float_repr(f64::MAX), "1.7976931348623157e+308");
+        assert_eq!(python_float_repr(f64::NAN), "nan");
+        assert_eq!(python_float_repr(f64::INFINITY), "inf");
+        assert_eq!(python_float_repr(f64::NEG_INFINITY), "-inf");
     }
 }
