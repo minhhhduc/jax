@@ -296,20 +296,20 @@ impl<E> ConfigError<E> {
 
 /// Callback protocol for a source `Flag`. The callback receives an Arc handle
 /// to the exact value submitted to `_set`, not a later value read from state.
-pub trait FlagHook<T> {
+pub trait FlagHook<T: ?Sized> {
     fn call(&self, value: Arc<T>) -> Result<(), ConfigHookError>;
 }
 
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
 pub struct NoFlagHook;
 
-impl<T> FlagHook<T> for NoFlagHook {
+impl<T: ?Sized> FlagHook<T> for NoFlagHook {
     fn call(&self, _value: Arc<T>) -> Result<(), ConfigHookError> {
         Ok(())
     }
 }
 
-impl<T, F> FlagHook<T> for F
+impl<T: ?Sized, F> FlagHook<T> for F
 where
     F: Fn(Arc<T>) -> Result<(), ConfigHookError>,
 {
@@ -318,7 +318,7 @@ where
     }
 }
 
-struct FlagInner<T, H> {
+struct FlagInner<T: ?Sized, H> {
     name: String,
     value: Mutex<Arc<T>>,
     hook: H,
@@ -326,11 +326,11 @@ struct FlagInner<T, H> {
 
 /// A Python-free source `Flag` value holder. Cloning aliases the mutable value
 /// and hook; it never clones the stored generic value.
-pub struct Flag<T, H = NoFlagHook> {
+pub struct Flag<T: ?Sized, H = NoFlagHook> {
     inner: Arc<FlagInner<T, H>>,
 }
 
-impl<T, H> Clone for Flag<T, H> {
+impl<T: ?Sized, H> Clone for Flag<T, H> {
     fn clone(&self) -> Self {
         Self {
             inner: Arc::clone(&self.inner),
@@ -338,24 +338,36 @@ impl<T, H> Clone for Flag<T, H> {
     }
 }
 
-impl<T> Flag<T, NoFlagHook> {
-    pub fn new(name: impl Into<String>, default: T) -> Self {
-        Self::with_hook(name, default, NoFlagHook)
-    }
-}
-
-impl<T, H> Flag<T, H>
-where
-    H: FlagHook<T>,
-{
-    pub fn with_hook(name: impl Into<String>, default: T, hook: H) -> Self {
+impl<T: ?Sized> Flag<T, NoFlagHook> {
+    pub fn new(name: impl Into<String>, default: Arc<T>) -> Self {
         Self {
             inner: Arc::new(FlagInner {
                 name: name.into(),
-                value: Mutex::new(Arc::new(default)),
-                hook,
+                value: Mutex::new(default),
+                hook: NoFlagHook,
             }),
         }
+    }
+}
+
+impl<T: ?Sized, H> Flag<T, H>
+where
+    H: FlagHook<T>,
+{
+    pub fn with_hook(
+        name: impl Into<String>,
+        default: Arc<T>,
+        hook: H,
+    ) -> Result<Self, ConfigHookError> {
+        let flag = Self {
+            inner: Arc::new(FlagInner {
+                name: name.into(),
+                value: Mutex::new(Arc::clone(&default)),
+                hook,
+            }),
+        };
+        flag.inner.hook.call(default)?;
+        Ok(flag)
     }
 
     pub fn name(&self) -> &str {
@@ -371,8 +383,7 @@ where
     }
 
     /// Source `Flag._set`: publish first, then invoke the private hook.
-    pub fn _set(&self, value: T) -> Result<(), ConfigHookError> {
-        let incoming = Arc::new(value);
+    pub fn _set(&self, incoming: Arc<T>) -> Result<(), ConfigHookError> {
         let old = {
             let mut value = self.inner.value.lock().expect("flag value poisoned");
             std::mem::replace(&mut *value, Arc::clone(&incoming))
@@ -382,7 +393,7 @@ where
     }
 }
 
-impl<T, H> SourceTruthiness for Flag<T, H> {
+impl<T: ?Sized, H> SourceTruthiness for Flag<T, H> {
     fn source_truthy(&self) -> Result<bool, ConfigParseError> {
         Err(ConfigParseError::with_class(
             SourceErrorClass::TypeError,
@@ -391,8 +402,19 @@ impl<T, H> SourceTruthiness for Flag<T, H> {
     }
 }
 
-pub fn flag<T>(name: impl Into<String>, default: T) -> Flag<T> {
+pub fn flag<T: ?Sized>(name: impl Into<String>, default: Arc<T>) -> Flag<T> {
     Flag::new(name, default)
+}
+
+pub fn flag_with_hook<T: ?Sized, H>(
+    name: impl Into<String>,
+    default: Arc<T>,
+    hook: H,
+) -> Result<Flag<T, H>, ConfigHookError>
+where
+    H: FlagHook<T>,
+{
+    Flag::with_hook(name, default, hook)
 }
 
 pub struct Config<P: NativeConfigProvider> {
