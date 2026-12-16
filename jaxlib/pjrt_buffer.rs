@@ -90,7 +90,7 @@ pub enum PjrtBufferType {
 }
 
 impl PjrtBufferType {
-    fn from_raw(raw: i32) -> Result<Self, PjrtBufferError> {
+    pub(crate) fn from_raw(raw: i32) -> Result<Self, PjrtBufferError> {
         let value = match raw {
             0 => Self::Invalid,
             1 => Self::Pred,
@@ -1242,7 +1242,7 @@ fn validate_i64_input(
     Ok(())
 }
 
-fn copy_i64_output(
+pub(crate) fn copy_i64_output(
     pointer: *const i64,
     length: usize,
     operation: &'static str,
