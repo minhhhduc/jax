@@ -1008,22 +1008,40 @@ pub(crate) mod test_support {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
     #[test]
     fn warning_handler_callback_runs_after_handler_lock_release() {
         let _warning_state = test_support::WarningStateGuard::new();
-        let callback_observed_unlocked = Arc::new(AtomicBool::new(false));
-        let callback_observed_unlocked_for_handler = Arc::clone(&callback_observed_unlocked);
+        let callback_reentered = Arc::new(AtomicBool::new(false));
+        let callback_reentered_for_handler = Arc::clone(&callback_reentered);
+        let replacement_calls = Arc::new(AtomicUsize::new(0));
+        let replacement_calls_for_handler = Arc::clone(&replacement_calls);
+        let replacement: WarningHandler = Arc::new(move |warning| {
+            // Count only this test's targeted follow-up warning. Unrelated
+            // warning traffic may use the replacement handler concurrently.
+            if warning.message == "handler-lock-regression-2" {
+                replacement_calls_for_handler.fetch_add(1, Ordering::SeqCst);
+            }
+        });
         set_warning_filter(WarningFilter::Always);
-        install_warning_handler(Arc::new(move |_| {
-            callback_observed_unlocked_for_handler
-                .store(warning_handler().try_lock().is_ok(), Ordering::SeqCst);
+        install_warning_handler(Arc::new(move |warning| {
+            if warning.message != "handler-lock-regression" {
+                return;
+            }
+            // Re-enter the process-global handler registry from the callback.
+            // This is deterministic for this thread and proves the handler
+            // mutex is not held across user callback execution; a try_lock()
+            // probe could fail because an unrelated warning thread owns it.
+            install_warning_handler(Arc::clone(&replacement));
+            callback_reentered_for_handler.store(true, Ordering::SeqCst);
         }));
 
         warn_with_category("handler-lock-regression", "RuntimeWarning", 1_u8).unwrap();
+        warn_with_category("handler-lock-regression-2", "RuntimeWarning", 1_u8).unwrap();
 
-        assert!(callback_observed_unlocked.load(Ordering::SeqCst));
+        assert!(callback_reentered.load(Ordering::SeqCst));
+        assert_eq!(replacement_calls.load(Ordering::SeqCst), 1);
     }
 
     #[test]

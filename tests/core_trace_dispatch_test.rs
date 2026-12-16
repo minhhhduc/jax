@@ -1,12 +1,17 @@
 use std::cell::RefCell;
+use std::error::Error;
+use std::fmt;
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use indexmap::IndexMap;
+use jax::_src::config::{Config, ConfigMetadata, NativeConfigProvider, NativeSlot};
 use jax::_src::core::{
-    JaxprParams, Primitive, SourceErrorClass, TraceBase, TraceDispatchOwner, TraceOwner, TraceRef,
-    trace_stage_value,
+    AbstractValueRef, CoreIrError, CoreIrValue, Effects, Jaxpr, JaxprConstructionRuntime,
+    JaxprParams, Primitive, PrimitiveRef, SourceErrorClass, TraceBase, TraceContextError,
+    TraceDispatchOwner, TraceLeakProvider, TraceOwner, TraceRef, TracingContext, trace_stage_value,
 };
+use jax::_src::linear_util::{DebugInfo, ResultPaths};
 
 fn params() -> JaxprParams {
     Arc::new(RwLock::new(IndexMap::new()))
@@ -249,4 +254,367 @@ fn dispatch_function_and_bang_forms_share_single_evaluation() {
     assert_eq!(macro_result.as_str(), "macro");
     assert_eq!(*macro_calls.borrow(), 1);
     let _ = primitive;
+}
+
+struct CoreDispatchOwner {
+    base: TraceBase<Self>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl TraceOwner for CoreDispatchOwner {
+    fn trace_base(&self) -> &TraceBase<Self> {
+        &self.base
+    }
+}
+
+impl TraceDispatchOwner for CoreDispatchOwner {
+    type Value = CoreIrValue;
+
+    fn process_primitive(
+        &self,
+        primitive: &Primitive,
+        tracers: &[Self::Value],
+        _params: JaxprParams,
+    ) -> Result<Self::Value, jax::_src::core::SourceError> {
+        self.calls
+            .lock()
+            .expect("core dispatch lock poisoned")
+            .push(format!("{}:{}", primitive.repr(), tracers.len()));
+        Ok(Arc::clone(&tracers[0]))
+    }
+}
+
+#[derive(Debug)]
+struct ContextError;
+
+impl fmt::Display for ContextError {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("context provider error")
+    }
+}
+
+impl Error for ContextError {}
+
+#[derive(Default)]
+struct ContextProvider {
+    values: Mutex<Vec<CoreIrValue>>,
+    events: Arc<Mutex<Vec<String>>>,
+    fail_set: Mutex<bool>,
+}
+
+impl ContextProvider {
+    fn event(&self, event: impl Into<String>) {
+        self.events
+            .lock()
+            .expect("context events lock poisoned")
+            .push(event.into());
+    }
+
+    fn snapshot_is_none(&self) -> Vec<bool> {
+        self.values
+            .lock()
+            .expect("context values lock poisoned")
+            .iter()
+            .map(Self::value_is_none)
+            .collect()
+    }
+
+    fn value_is_none(value: &CoreIrValue) -> bool {
+        value.downcast_ref::<Option<()>>().is_some()
+    }
+}
+
+impl NativeConfigProvider for ContextProvider {
+    type Value = CoreIrValue;
+    type Id = usize;
+    type Error = ContextError;
+
+    fn register(
+        &self,
+        name: &str,
+        default: Self::Value,
+        _metadata: ConfigMetadata,
+    ) -> Result<Self::Id, Self::Error> {
+        let mut values = self.values.lock().expect("context values lock poisoned");
+        let id = values.len();
+        values.push(default);
+        self.event(format!("register:{name}:{id}"));
+        Ok(id)
+    }
+
+    fn is_none(&self, value: &Self::Value) -> bool {
+        Self::value_is_none(value)
+    }
+
+    fn get(&self, id: Self::Id) -> Result<Self::Value, Self::Error> {
+        Ok(self.values.lock().expect("context values lock poisoned")[id].clone())
+    }
+
+    fn get_global(&self, id: Self::Id) -> Result<Self::Value, Self::Error> {
+        self.get(id)
+    }
+
+    fn get_local(&self, id: Self::Id) -> Result<NativeSlot<Self::Value>, Self::Error> {
+        Ok(NativeSlot::Value(
+            self.values.lock().expect("context values lock poisoned")[id].clone(),
+        ))
+    }
+
+    fn set_global(&self, id: Self::Id, value: Self::Value) -> Result<(), Self::Error> {
+        let mut values = self.values.lock().expect("context values lock poisoned");
+        values[id] = value;
+        Ok(())
+    }
+
+    fn set_local(&self, id: Self::Id, value: NativeSlot<Self::Value>) -> Result<(), Self::Error> {
+        if *self.fail_set.lock().expect("context failure lock poisoned") {
+            return Err(ContextError);
+        }
+        let value = match value {
+            NativeSlot::Unset => Arc::new(None::<()>) as CoreIrValue,
+            NativeSlot::Value(value) => value,
+        };
+        let label = if Self::value_is_none(&value) {
+            "none"
+        } else {
+            "value"
+        };
+        self.event(format!("set:{id}:{label}"));
+        self.set_global(id, value)
+    }
+
+    fn swap_local(
+        &self,
+        id: Self::Id,
+        value: NativeSlot<Self::Value>,
+    ) -> Result<NativeSlot<Self::Value>, Self::Error> {
+        let old = self.get_local(id)?;
+        self.set_local(id, value)?;
+        Ok(old)
+    }
+
+    fn jit_configs(&self) -> Result<Vec<Self::Value>, Self::Error> {
+        Ok(Vec::new())
+    }
+
+    fn jit_config_names(&self) -> Result<Vec<String>, Self::Error> {
+        Ok(Vec::new())
+    }
+
+    fn trace_context(&self) -> Result<Vec<Self::Value>, Self::Error> {
+        Ok(Vec::new())
+    }
+
+    fn trace_context_names(&self) -> Result<Vec<String>, Self::Error> {
+        Ok(Vec::new())
+    }
+
+    fn jaxpr_eqn_ctx_vals(&self) -> Result<Vec<Self::Value>, Self::Error> {
+        Ok(Vec::new())
+    }
+
+    fn jaxpr_eqn_ctx_names(&self) -> Result<Vec<String>, Self::Error> {
+        Ok(Vec::new())
+    }
+
+    fn swap_local_jaxpr_eqn_ctx(
+        &self,
+        _values: &[NativeSlot<Self::Value>],
+    ) -> Result<Vec<NativeSlot<Self::Value>>, Self::Error> {
+        Ok(Vec::new())
+    }
+
+    fn set_local_jaxpr_eqn_ctx(
+        &self,
+        _values: &[NativeSlot<Self::Value>],
+    ) -> Result<(), Self::Error> {
+        Ok(())
+    }
+}
+
+impl jax::_src::core::TraceStateProvider for ContextProvider {
+    fn weak_ref(&self, value: &Self::Value) -> Result<Self::Value, Self::Error> {
+        Ok(Arc::clone(value))
+    }
+
+    fn same_identity(&self, left: &Self::Value, right: &Self::Value) -> Result<bool, Self::Error> {
+        Ok(Arc::ptr_eq(left, right))
+    }
+
+    fn none_value(&self) -> Self::Value {
+        Arc::new(None::<()>) as CoreIrValue
+    }
+}
+
+impl jax::_src::core::TraceWeakRefProvider for ContextProvider {
+    fn trace_weak_ref(&self, trace: &Self::Value) -> Result<Self::Value, Self::Error> {
+        Ok(Arc::clone(trace))
+    }
+
+    fn weak_ref_equal(&self, left: &Self::Value, right: &Self::Value) -> Result<bool, Self::Error> {
+        Ok(Arc::ptr_eq(left, right))
+    }
+}
+
+impl TraceLeakProvider for ContextProvider {
+    fn check_tracer_leaks_enabled(&self) -> Result<bool, Self::Error> {
+        Ok(false)
+    }
+
+    fn invalidate_trace(&self, _trace: &Self::Value) -> Result<(), Self::Error> {
+        Ok(())
+    }
+
+    fn dereference_weak(&self, weak: &Self::Value) -> Result<Option<Self::Value>, Self::Error> {
+        Ok(Some(Arc::clone(weak)))
+    }
+
+    fn find_leaked_tracers(&self, _live_trace: &Self::Value) -> Result<Self::Value, Self::Error> {
+        Ok(Arc::new(None::<()>) as CoreIrValue)
+    }
+
+    fn value_truthy(&self, value: &Self::Value) -> Result<bool, Self::Error> {
+        Ok(!Self::value_is_none(value))
+    }
+
+    fn leaked_tracer_error(
+        &self,
+        _live_trace: &Self::Value,
+        _leaked_tracers: &Self::Value,
+    ) -> Result<String, Self::Error> {
+        Ok("leaked tracers".to_owned())
+    }
+}
+
+struct NoChecks;
+
+impl JaxprConstructionRuntime for NoChecks {
+    fn enable_checks(&self) -> bool {
+        false
+    }
+}
+
+#[test]
+fn primitive_bind_with_trace_dispatches_canonical_core_values() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CoreIrError>();
+
+    let provider = Arc::new(ContextProvider::default());
+    let config = Config::new(Arc::clone(&provider));
+    let context_trace: CoreIrValue = Arc::new(None::<()>);
+    let context = TracingContext::new(&config, Arc::clone(&context_trace), context_trace).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let trace: TraceRef<CoreDispatchOwner> = TraceRef::new_cyclic(|weak| CoreDispatchOwner {
+        base: TraceBase::new(weak),
+        calls: Arc::clone(&calls),
+    });
+    let primitive = Primitive::new("trace_add");
+    let reference = PrimitiveRef::from(&primitive);
+    let lax_reference = jax::_src::lax::lax::add_p().clone();
+    let value: CoreIrValue = Arc::new(7_i64);
+    let args = [Arc::clone(&value)];
+    let avals: Vec<AbstractValueRef> = Vec::new();
+
+    let direct = primitive
+        .bind_with_trace(&trace, &context, &args, &avals, params())
+        .unwrap();
+    let through_ref = reference
+        .bind_with_trace(&trace, &context, &args, &avals, params())
+        .unwrap();
+    let through_lax = lax_reference
+        .bind_with_trace(&trace, &context, &args, &avals, params())
+        .unwrap();
+
+    assert!(Arc::ptr_eq(&direct, &value));
+    assert!(Arc::ptr_eq(&through_ref, &value));
+    assert!(Arc::ptr_eq(&through_lax, &value));
+    assert_eq!(
+        calls
+            .lock()
+            .expect("core dispatch lock poisoned")
+            .as_slice(),
+        ["trace_add:1", "trace_add:1", "add:1"]
+    );
+}
+
+#[test]
+fn high_bind_scopes_and_restores_current_trace_context() {
+    let provider = Arc::new(ContextProvider::default());
+    let config = Config::new(Arc::clone(&provider));
+    let initial_trace: CoreIrValue = Arc::new(None::<()>);
+    let context = TracingContext::new(
+        &config,
+        Arc::clone(&initial_trace),
+        Arc::clone(&initial_trace),
+    )
+    .unwrap();
+    let trace: TraceRef<CoreDispatchOwner> = TraceRef::new_cyclic(|weak| CoreDispatchOwner {
+        base: TraceBase::new(weak),
+        calls: Arc::new(Mutex::new(Vec::new())),
+    });
+    let primitive = Primitive::new("high");
+    let high = Jaxpr::new_normal(
+        &NoChecks,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Effects::new(),
+        Some(DebugInfo::new("test", "test", None, ResultPaths::Unknown)),
+        true,
+        None,
+    )
+    .unwrap();
+    let mut high_params = IndexMap::new();
+    high_params.insert("jaxpr".to_owned(), Arc::new(high) as CoreIrValue);
+    let high_params = Arc::new(RwLock::new(high_params));
+    let args = [Arc::new(7_i64) as CoreIrValue];
+    let error = primitive
+        .bind_with_trace(&trace, &context, &args, &[], Arc::clone(&high_params))
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        TraceContextError::Core(CoreIrError::Source(source))
+            if source.class == SourceErrorClass::NotImplementedError
+    ));
+    assert_eq!(provider.snapshot_is_none(), vec![true, true, true]);
+    let events = provider
+        .events
+        .lock()
+        .expect("context events lock poisoned")
+        .clone();
+    assert!(
+        events.ends_with(&[
+            "set:1:value".to_owned(),
+            "set:0:value".to_owned(),
+            "set:1:none".to_owned(),
+            "set:0:none".to_owned(),
+        ]),
+        "unexpected context events: {events:?}"
+    );
+
+    let before_low = events.len();
+    let low = Primitive::new("low");
+    low.bind_with_trace(&trace, &context, &args, &[], params())
+        .unwrap();
+    assert_eq!(
+        provider
+            .events
+            .lock()
+            .expect("context events lock poisoned")
+            .len(),
+        before_low
+    );
+
+    *provider
+        .fail_set
+        .lock()
+        .expect("context failure lock poisoned") = true;
+    let context_error = primitive
+        .bind_with_trace(&trace, &context, &args, &[], Arc::clone(&high_params))
+        .unwrap_err();
+    assert!(matches!(&context_error, TraceContextError::Config(_)));
+    assert!(context_error.source().is_some());
+    assert!(context_error.source().and_then(Error::source).is_some());
+    assert!(context_error.to_string().contains("context provider error"));
 }
