@@ -26,6 +26,18 @@ impl DimValue {
     }
 }
 
+impl PartialEq for DimValue {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (Self::Static(left), Self::Static(right)) => left == right,
+            (Self::Dynamic(left), Self::Dynamic(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for DimValue {}
+
 /// Source `Slice`.
 #[derive(Clone, Debug)]
 pub struct Slice {
