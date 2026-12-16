@@ -10,10 +10,12 @@ use std::path::Path;
 use std::sync::{Arc, OnceLock};
 
 use jaxlib::config::{ConfigApiError, ConfigLibrary, ConfigValue, SnapshotKind};
+use num_bigint::BigInt;
 
 use super::{
     ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
-    NumpyDtypePromotion, SourceEnum, SourceEnumInput, SourceEnumValue, SourceTruthiness,
+    NumpyDtypePromotion, SourceEnum, SourceEnumInput, SourceEnumValue, SourceNumericDiagnostic,
+    SourceNumericInput, SourceNumericValue, SourceTruthiness,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -23,6 +25,7 @@ struct NativeNone;
 enum ValueKind {
     None,
     Bool(bool),
+    Integer(BigInt),
     String(String),
     Explicit(ExplicitX64Mode),
     Promotion(NumpyDtypePromotion),
@@ -70,6 +73,13 @@ impl NativeConfigValue {
                 kind: ValueKind::Bool(payload),
             });
         }
+        let integer_payload = value.payload::<BigInt>().cloned();
+        if let Some(payload) = integer_payload {
+            return Ok(Self {
+                value,
+                kind: ValueKind::Integer(payload),
+            });
+        }
         let string_payload = value.payload::<String>().cloned();
         if let Some(payload) = string_payload {
             return Ok(Self {
@@ -107,6 +117,15 @@ impl From<bool> for NativeConfigValue {
             kind: ValueKind::Bool(value),
         })
         .clone()
+    }
+}
+
+impl From<BigInt> for NativeConfigValue {
+    fn from(value: BigInt) -> Self {
+        Self {
+            value: ConfigValue::new(value.clone()),
+            kind: ValueKind::Integer(value),
+        }
     }
 }
 
@@ -166,6 +185,18 @@ impl TryFrom<NativeConfigValue> for bool {
     }
 }
 
+impl TryFrom<NativeConfigValue> for BigInt {
+    type Error = NativeValueCodecError;
+
+    fn try_from(value: NativeConfigValue) -> Result<Self, NativeValueCodecError> {
+        value
+            .value
+            .payload::<BigInt>()
+            .cloned()
+            .ok_or(NativeValueCodecError("native config value is not int"))
+    }
+}
+
 impl TryFrom<NativeConfigValue> for ExplicitX64Mode {
     type Error = NativeValueCodecError;
 
@@ -201,8 +232,40 @@ impl SourceTruthiness for NativeConfigValue {
         match &self.kind {
             ValueKind::None => Ok(false),
             ValueKind::Bool(value) => Ok(*value),
+            ValueKind::Integer(value) => Ok(value != &BigInt::from(0_u8)),
             ValueKind::String(value) => Ok(!value.is_empty()),
             ValueKind::Explicit(_) | ValueKind::Promotion(_) => Ok(true),
+        }
+    }
+}
+
+impl SourceNumericValue for NativeConfigValue {
+    fn source_numeric_input(&self) -> SourceNumericInput {
+        match &self.kind {
+            ValueKind::None => SourceNumericInput::None,
+            ValueKind::Bool(_) | ValueKind::Integer(_) | ValueKind::Explicit(_) => {
+                SourceNumericInput::Integer
+            }
+            ValueKind::String(_) | ValueKind::Promotion(_) => SourceNumericInput::Other,
+        }
+    }
+
+    fn source_numeric_diagnostic(&self) -> Result<SourceNumericDiagnostic, ConfigParseError> {
+        match &self.kind {
+            ValueKind::String(value) => Ok(SourceNumericDiagnostic {
+                repr: value.clone(),
+                type_name: "<class 'str'>".to_owned(),
+            }),
+            ValueKind::Promotion(value) => Ok(SourceNumericDiagnostic {
+                repr: match value {
+                    NumpyDtypePromotion::Standard => "standard".to_owned(),
+                    NumpyDtypePromotion::Strict => "strict".to_owned(),
+                },
+                type_name: "<enum 'NumpyDtypePromotion'>".to_owned(),
+            }),
+            _ => Err(ConfigParseError::new(
+                "native numeric diagnostic is unavailable for this value",
+            )),
         }
     }
 }
@@ -222,6 +285,10 @@ impl SourceEnumValue<ExplicitX64Mode> for NativeConfigValue {
                     .replace("true", "True")
                     .replace("false", "False"),
                 type_name: "<class 'bool'>".to_owned(),
+            },
+            ValueKind::Integer(value) => SourceEnumInput::Other {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".to_owned(),
             },
             ValueKind::Promotion(value) => SourceEnumInput::String(match value {
                 NumpyDtypePromotion::Standard => "standard".to_owned(),
@@ -249,6 +316,10 @@ impl SourceEnumValue<NumpyDtypePromotion> for NativeConfigValue {
                     .replace("true", "True")
                     .replace("false", "False"),
                 type_name: "<class 'bool'>".to_owned(),
+            },
+            ValueKind::Integer(value) => SourceEnumInput::Other {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".to_owned(),
             },
             ValueKind::Explicit(value) => SourceEnumInput::Other {
                 repr: match value {

@@ -6,11 +6,14 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use num_bigint::BigInt;
+
 use jax::_src::config::native::{ConfigNativeProvider, NativeConfigError, NativeConfigValue};
 use jax::_src::config::{
     Config, ConfigError, ConfigMetadata, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
-    NumpyDtypePromotion, StateOptions, enum_state_parser, enum_state_parser_with_validator,
-    register_initial_states_from,
+    NumpyDtypePromotion, SourceNumericInput, SourceNumericValue, StateOptions, enum_state_parser,
+    enum_state_parser_with_validator, float_state_parser, int_state_parser,
+    int_state_parser_with_validator, register_initial_states_from,
 };
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
 
@@ -286,6 +289,66 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     assert!(invalid_bool.is_err());
     let invalid_enum: Result<ExplicitX64Mode, _> = NativeConfigValue::string("invalid").try_into();
     assert!(invalid_enum.is_err());
+
+    let huge = (BigInt::from(1_u8) << 400_usize) + 7_u8;
+    let negative = -huge.clone();
+    for integer in [BigInt::from(0_u8), huge.clone(), negative.clone()] {
+        let value = NativeConfigValue::from(integer.clone());
+        assert_eq!(value.source_numeric_input(), SourceNumericInput::Integer);
+        assert_eq!(BigInt::try_from(value.clone()).unwrap(), integer);
+        assert_eq!(
+            int_state_parser::<ConfigNativeProvider>(value.clone())
+                .unwrap()
+                .identity(),
+            value.identity()
+        );
+        assert_eq!(
+            float_state_parser::<ConfigNativeProvider>(value.clone())
+                .unwrap()
+                .identity(),
+            value.identity()
+        );
+        let macro_value = jax::macros::_src::config::int_state_parser!(
+            ConfigNativeProvider;
+            value.clone()
+        )
+        .unwrap();
+        assert_eq!(macro_value.identity(), value.identity());
+    }
+    let validated = NativeConfigValue::from(huge.clone());
+    let mut validator_called = false;
+    let validated_result =
+        int_state_parser_with_validator::<ConfigNativeProvider, _>(validated.clone(), |value| {
+            validator_called = true;
+            assert_eq!(value.identity(), validated.identity());
+            Ok(())
+        })
+        .unwrap();
+    assert!(validator_called);
+    assert_eq!(validated_result.identity(), validated.identity());
+    assert!(validated.source_numeric_diagnostic().is_err());
+    let bigint_id = provider
+        .register(
+            "native_bigint",
+            validated.clone(),
+            ConfigMetadata::default(),
+        )
+        .expect("register BigInt value");
+    let roundtrip = provider.get(bigint_id).expect("read BigInt value");
+    assert_eq!(roundtrip.identity(), validated.identity());
+    assert_eq!(BigInt::try_from(roundtrip).unwrap(), huge);
+    let int_error = int_state_parser::<ConfigNativeProvider>(NativeConfigValue::string("text"))
+        .expect_err("string is not an int config value");
+    assert_eq!(
+        int_error.message,
+        "new int config value must be None or of type int, got text of type <class 'str'>"
+    );
+    let float_error = float_state_parser::<ConfigNativeProvider>(NativeConfigValue::string("text"))
+        .expect_err("string is not a float config value");
+    assert_eq!(
+        float_error.message,
+        "new float config value must be None or of type float, got text of type <class 'str'>"
+    );
 
     assert_eq!(
         NativeConfigValue::none().identity(),
