@@ -29,6 +29,20 @@ macro_rules! optional_bool_state {
 }
 
 #[macro_export]
+macro_rules! string_state {
+    ($config:expr, $name:expr, $default:expr, $help:expr, $lookup:expr, $options:expr $(,)?) => {{ $crate::_src::config::string_state($config, $name, $default, $help, $lookup, $options) }};
+}
+
+#[macro_export]
+macro_rules! optional_string_state {
+    ($config:expr, $name:expr, $default:expr, $help:expr, $lookup:expr, $options:expr $(,)?) => {{
+        $crate::_src::config::optional_string_state(
+            $config, $name, $default, $help, $lookup, $options,
+        )
+    }};
+}
+
+#[macro_export]
 macro_rules! int_state_parser {
     ($provider:ty; $value:expr $(,)?) => {{ $crate::_src::config::int_state_parser::<$provider>($value) }};
 }
@@ -131,6 +145,7 @@ pub use crate::{
     enum_state_parser_with_validator, enum_string_state_parser,
     enum_string_state_parser_with_validator, flag, flag_with_hook, float_state_parser,
     int_state_parser, int_state_parser_with_validator, make_user_context, optional_bool_state,
-    optional_enum_string_state_parser, optional_string_state_parser, parse_bool_value,
-    parse_enum_class, register_initial_states, register_initial_states_from, string_state_parser,
+    optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
+    parse_bool_value, parse_enum_class, register_initial_states, register_initial_states_from,
+    string_state, string_state_parser,
 };
