@@ -504,26 +504,28 @@ fn release_platform_handle(_raw: NonNull<c_void>) -> Result<(), CloseFailure> {
 }
 
 #[cfg(windows)]
-type Hmodule = *mut c_void;
+pub(crate) type Hmodule = *mut c_void;
 
+// Shared with the configuration loader so the crate declares each platform
+// symbol exactly once.
 #[cfg(windows)]
 unsafe extern "system" {
-    fn LoadLibraryW(name: *const u16) -> Hmodule;
-    fn GetProcAddress(module: Hmodule, name: *const u8) -> *mut c_void;
-    fn FreeLibrary(module: Hmodule) -> i32;
+    pub(crate) fn LoadLibraryW(name: *const u16) -> Hmodule;
+    pub(crate) fn GetProcAddress(module: Hmodule, name: *const u8) -> *mut c_void;
+    pub(crate) fn FreeLibrary(module: Hmodule) -> i32;
 }
 
 #[cfg(unix)]
-const RTLD_NOW: c_int = 2;
+pub(crate) const RTLD_NOW: c_int = 2;
 #[cfg(unix)]
-const RTLD_LOCAL: c_int = 0;
+pub(crate) const RTLD_LOCAL: c_int = 0;
 
 #[cfg(unix)]
 unsafe extern "C" {
-    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn dlclose(handle: *mut c_void) -> c_int;
-    fn dlerror() -> *const c_char;
+    pub(crate) fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    pub(crate) fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    pub(crate) fn dlclose(handle: *mut c_void) -> c_int;
+    pub(crate) fn dlerror() -> *const c_char;
 }
 
 #[cfg(unix)]

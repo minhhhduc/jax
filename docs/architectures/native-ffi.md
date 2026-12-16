@@ -36,6 +36,25 @@ across Rust-owned APIs, macros, callers, tests and documentation, then repeat
 final acceptance checks. Upstream reference and original native names remain
 unchanged (R-24).
 
+## Configuration boundary
+
+The nanobind-coupled configuration implementation is no longer a blocker. Under
+Q-08/R-25 the user authorized splitting `jax/jaxlib/config.{h,cc}`: the global
+plus thread-local algorithm is implemented in the tracked
+`jaxlib/native/config/config_core.{h,cc}`, a function-table C ABI in
+`config_c_api.{h,cc}` exposes it, and `jaxlib::config` binds that table for Rust.
+Upstream native files stay unmodified: `/jax/` is an ignored embedded checkout,
+so edits inside it cannot be versioned. The core cites and reproduces the
+pinned algorithm instead of rewriting backend behavior.
+
+Limits: the core and ABI are compiled and exercised here with the selected G++
+toolchain, including registration order, unset identity, thread-local overrides,
+snapshots and exact context-arity diagnostics. The upstream nanobind translation
+unit is unmodified and unbuilt here (no nanobind/absl toolchain); the Rust port
+replaces that layer rather than calling it, and `config_test.py` remains its
+upstream reference. Rust cannot yet select an ABI-table-based provider for the
+option registry; connecting the 1,278 option states is separate work.
+
 ## Current bounded PJRT boundary
 
 The `jaxlib` workspace member uses the unchanged PJRT header from pinned XLA
