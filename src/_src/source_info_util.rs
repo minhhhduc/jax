@@ -9,12 +9,13 @@
 //! a regular expression built from the same registered paths (the same
 //! representation difference `traceback_util` already documents).
 
+use std::any::Any;
 use std::cell::RefCell;
 use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::ops::Add;
-use std::sync::{LazyLock, Mutex};
+use std::sync::{Arc, LazyLock, Mutex};
 
 use num_bigint::{BigInt, Sign};
 
@@ -983,4 +984,106 @@ pub fn summarize(frames: &[Frame], num_frames: usize) -> String {
         .collect();
     summaries.reverse();
     summaries.join("\n")
+}
+
+// ---------------------------------------------------------------------------
+// Traceback decoding
+// ---------------------------------------------------------------------------
+
+/// One decoded traceback frame.
+///
+/// The source reads `xla_client.Traceback` raw frames and decodes
+/// `code_addr2location`; that native decoder is part of the unported runtime,
+/// so the port's provider supplies the decoded location fields directly.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct TracebackFrame {
+    pub file_name: String,
+    pub function_name: String,
+    pub start_line: BigInt,
+    pub start_column: BigInt,
+    pub end_line: BigInt,
+    pub end_column: BigInt,
+}
+
+impl TracebackFrame {
+    pub fn new(
+        file_name: impl Into<String>,
+        function_name: impl Into<String>,
+        start_line: impl Into<BigInt>,
+        start_column: impl Into<BigInt>,
+        end_line: impl Into<BigInt>,
+        end_column: impl Into<BigInt>,
+    ) -> Self {
+        Self {
+            file_name: file_name.into(),
+            function_name: function_name.into(),
+            start_line: start_line.into(),
+            start_column: start_column.into(),
+            end_line: end_line.into(),
+            end_column: end_column.into(),
+        }
+    }
+}
+
+/// A provider-owned traceback: decoded frames in innermost-first order.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct Traceback {
+    frames: Vec<TracebackFrame>,
+}
+
+impl Traceback {
+    pub fn new(frames: Vec<TracebackFrame>) -> Self {
+        Self { frames }
+    }
+
+    pub fn raw_frames(&self) -> &[TracebackFrame] {
+        &self.frames
+    }
+}
+
+/// Source `raw_frame_to_frame` with the location already decoded.
+pub fn raw_frame_to_frame(frame: &TracebackFrame) -> Frame {
+    Frame::new(
+        frame.file_name.clone(),
+        frame.function_name.clone(),
+        frame.start_line.clone(),
+        frame.start_column.clone(),
+        frame.end_line.clone(),
+        frame.end_column.clone(),
+    )
+}
+
+fn traceback_from_handle(traceback: Option<&CoreIrValue>) -> Option<Traceback> {
+    let traceback = traceback?;
+    (&**traceback as &dyn Any)
+        .downcast_ref::<Traceback>()
+        .cloned()
+}
+
+/// Source `user_frames`: innermost-first frames outside the excluded paths.
+pub fn user_frames(traceback: Option<&CoreIrValue>) -> Vec<Frame> {
+    let Some(traceback) = traceback_from_handle(traceback) else {
+        return Vec::new();
+    };
+    traceback
+        .raw_frames()
+        .iter()
+        .filter(|frame| is_user_filename(&frame.file_name))
+        .map(raw_frame_to_frame)
+        .collect()
+}
+
+/// Source `user_frame`: the innermost user frame.
+pub fn user_frame(traceback: Option<&CoreIrValue>) -> Option<Frame> {
+    user_frames(traceback).into_iter().next()
+}
+
+/// Source `summarize` over a [`SourceInfo`] traceback.
+pub fn summarize_source_info(source_info: &SourceInfo, num_frames: usize) -> String {
+    summarize(&user_frames(source_info.traceback()), num_frames)
+}
+
+/// Attach a decoded traceback to a source info handle.
+pub fn traceback_handle(traceback: Traceback) -> CoreIrValue {
+    Arc::new(traceback) as CoreIrValue
 }
