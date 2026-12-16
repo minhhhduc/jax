@@ -70,6 +70,16 @@ macro_rules! primitive_get_bind_params {
 }
 
 #[macro_export]
+macro_rules! primitive_bind {
+    ($primitive:expr, $context:expr, $args:expr, $params:expr; $provider:ty, $owner:ty $(,)?) => {{
+        $crate::_src::core::primitive_bind::<$provider, $owner>(
+            $primitive, $context, $args, $params,
+        )
+    }};
+    ($primitive:expr, $context:expr, $args:expr, $params:expr $(,)?) => {{ $crate::_src::core::primitive_bind($primitive, $context, $args, $params) }};
+}
+
+#[macro_export]
 macro_rules! primitive_is_high {
     ($primitive:expr, $avals:expr, $params:expr $(,)?) => {{ $crate::_src::core::primitive_is_high($primitive, $avals, $params) }};
 }
@@ -374,13 +384,14 @@ pub use crate::{
     gensym, get_axis_env, get_opaque_trace_state, is_constant_dim, is_dim, is_symbolic_dim,
     jaxpr_as_fun, jaxprs_in_params, last_used, max_dim, mem_kind_to_space, mem_space_to_kind,
     min_dim, nonempty_axis_env, opaque_trace_state, pp_eqn, pp_jaxpr, pp_toplevel_jaxpr, pp_var,
-    pp_vars, primitive, primitive_abstract_eval, primitive_call_impl, primitive_def_abstract_eval,
-    primitive_def_effectful_abstract_eval, primitive_def_effectful_abstract_eval2,
-    primitive_def_impl, primitive_get_abstract_eval, primitive_get_bind_params, primitive_get_impl,
-    primitive_is_high, primitive_ref, primitive_to_lojax, remove_explicit_mesh_axis_names,
-    reset_trace_state, set_current_trace, subjaxprs, take_current_trace, trace_new,
-    trace_process_custom_jvp_call, trace_process_custom_vjp_call, trace_process_primitive,
-    trace_stage_value, trace_state_clean, trace_tag, trace_weak, tracing_context, typecompat,
-    typematch, unsafe_am_i_under_a_jit, unsafe_am_i_under_a_vmap, unsafe_get_axis_names,
-    unsafe_get_current_trace, unsafe_get_trace_stack,
+    pp_vars, primitive, primitive_abstract_eval, primitive_bind, primitive_call_impl,
+    primitive_def_abstract_eval, primitive_def_effectful_abstract_eval,
+    primitive_def_effectful_abstract_eval2, primitive_def_impl, primitive_get_abstract_eval,
+    primitive_get_bind_params, primitive_get_impl, primitive_is_high, primitive_ref,
+    primitive_to_lojax, remove_explicit_mesh_axis_names, reset_trace_state, set_current_trace,
+    subjaxprs, take_current_trace, trace_new, trace_process_custom_jvp_call,
+    trace_process_custom_vjp_call, trace_process_primitive, trace_stage_value, trace_state_clean,
+    trace_tag, trace_weak, tracing_context, typecompat, typematch, unsafe_am_i_under_a_jit,
+    unsafe_am_i_under_a_vmap, unsafe_get_axis_names, unsafe_get_current_trace,
+    unsafe_get_trace_stack,
 };

@@ -3227,6 +3227,51 @@ impl Primitive {
         params
     }
 
+    /// Source `Primitive.bind`: read the current trace from the supplied
+    /// tracing context, preserve argument identity through the concrete
+    /// trace's `full_raise`, and dispatch through the canonical binding path.
+    ///
+    /// The native provider owns the current-trace slot.  This bounded Rust
+    /// adapter requires that slot to contain the requested concrete
+    /// `TraceRef<O>`; it does not invent a host execution fallback.
+    pub fn bind<P, O>(
+        &self,
+        context: &TracingContext<P>,
+        args: &[CoreIrValue],
+        params: JaxprParams,
+    ) -> Result<CoreIrValue, TraceContextError<P::Error>>
+    where
+        P: TraceLeakProvider<Value = CoreIrValue>,
+        P::Error: Error + 'static,
+        O: TraceDispatchOwner<Value = CoreIrValue> + Send + Sync,
+    {
+        let current = find_top_trace(context, ()).map_err(TraceContextError::Config)?;
+        let trace = current
+            .downcast_ref::<TraceRef<O>>()
+            .cloned()
+            .ok_or_else(|| {
+                TraceContextError::Source(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "current trace has an incompatible concrete type",
+                ))
+            })?;
+        let canonical_args = if self.skip_canonicalization() {
+            args.to_vec()
+        } else {
+            args.iter()
+                .cloned()
+                .map(|arg| trace.full_raise(arg))
+                .collect()
+        };
+        self.bind_with_trace(
+            &trace,
+            context,
+            &canonical_args,
+            &[],
+            self.get_bind_params(params),
+        )
+    }
+
     /// Source `is_high`: input avals are intentionally ignored; only direct
     /// Jaxpr parameter values participate, without recursive tuple traversal.
     pub fn is_high(&self, _avals: &[AbstractValueRef], params: &JaxprParams) -> bool {
@@ -3580,6 +3625,27 @@ impl PrimitiveRef {
     /// Source-shaped binding for a primitive reference. Provider-backed
     /// references are not concrete source `Primitive` instances and therefore
     /// report the same typed failure as the other concrete-only operations.
+    pub fn bind<P, O>(
+        &self,
+        context: &TracingContext<P>,
+        args: &[CoreIrValue],
+        params: JaxprParams,
+    ) -> Result<CoreIrValue, TraceContextError<P::Error>>
+    where
+        P: TraceLeakProvider<Value = CoreIrValue>,
+        P::Error: Error + 'static,
+        O: TraceDispatchOwner<Value = CoreIrValue> + Send + Sync,
+    {
+        self.as_primitive()
+            .ok_or_else(|| {
+                TraceContextError::Core(CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "PrimitiveRef provider cannot bind without a concrete Primitive",
+                )))
+            })?
+            .bind::<P, O>(context, args, params)
+    }
+
     pub fn bind_with_trace<P, O>(
         &self,
         trace: &TraceRef<O>,
@@ -3669,6 +3735,21 @@ pub fn primitive_ref(primitive: &Primitive) -> PrimitiveRef {
 /// Source-shaped helper for the identity-preserving parameter pass-through.
 pub fn primitive_get_bind_params(primitive: &Primitive, params: JaxprParams) -> JaxprParams {
     primitive.get_bind_params(params)
+}
+
+/// Invoke source-shaped `Primitive.bind` through the shared implementation.
+pub fn primitive_bind<P, O>(
+    primitive: &Primitive,
+    context: &TracingContext<P>,
+    args: &[CoreIrValue],
+    params: JaxprParams,
+) -> Result<CoreIrValue, TraceContextError<P::Error>>
+where
+    P: TraceLeakProvider<Value = CoreIrValue>,
+    P::Error: Error + 'static,
+    O: TraceDispatchOwner<Value = CoreIrValue> + Send + Sync,
+{
+    primitive.bind::<P, O>(context, args, params)
 }
 
 /// Source-shaped helper for the direct Jaxpr parameter scan.

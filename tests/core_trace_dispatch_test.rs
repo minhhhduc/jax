@@ -538,6 +538,61 @@ fn primitive_bind_with_trace_dispatches_canonical_core_values() {
 }
 
 #[test]
+fn primitive_bind_discovers_and_canonicalizes_through_current_context() {
+    let provider = Arc::new(ContextProvider::default());
+    let config = Config::new(Arc::clone(&provider));
+    let none: CoreIrValue = Arc::new(None::<()>);
+    let context = TracingContext::new(&config, Arc::clone(&none), Arc::clone(&none)).unwrap();
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let trace: TraceRef<CoreDispatchOwner> = TraceRef::new_cyclic(|weak| CoreDispatchOwner {
+        base: TraceBase::new(weak),
+        calls: Arc::clone(&calls),
+    });
+    context
+        .set_trace(Some(Arc::new(trace.clone()) as CoreIrValue))
+        .unwrap();
+
+    let primitive = Primitive::new("bind");
+    let reference = PrimitiveRef::from(&primitive);
+    let value: CoreIrValue = Arc::new(11_i64);
+    let args = [Arc::clone(&value)];
+    let direct = primitive
+        .bind::<ContextProvider, CoreDispatchOwner>(&context, &args, params())
+        .unwrap();
+    let through_ref = reference
+        .bind::<ContextProvider, CoreDispatchOwner>(&context, &args, params())
+        .unwrap();
+    let through_macro: Result<CoreIrValue, TraceContextError<ContextError>> = jax::macros::_src::core::primitive_bind!(
+        &primitive,
+        &context,
+        &args,
+        params();
+        ContextProvider,
+        CoreDispatchOwner
+    );
+
+    assert!(Arc::ptr_eq(&direct, &value));
+    assert!(Arc::ptr_eq(&through_ref, &value));
+    assert!(Arc::ptr_eq(&through_macro.unwrap(), &value));
+    assert_eq!(
+        calls
+            .lock()
+            .expect("core dispatch lock poisoned")
+            .as_slice(),
+        ["bind:1", "bind:1", "bind:1"]
+    );
+
+    context.set_trace(None).unwrap();
+    let error = primitive
+        .bind::<ContextProvider, CoreDispatchOwner>(&context, &args, params())
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        TraceContextError::Source(source) if source.class == SourceErrorClass::TypeError
+    ));
+}
+
+#[test]
 fn high_bind_scopes_and_restores_current_trace_context() {
     let provider = Arc::new(ContextProvider::default());
     let config = Config::new(Arc::clone(&provider));
