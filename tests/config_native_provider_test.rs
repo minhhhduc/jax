@@ -14,12 +14,12 @@ use jax::_src::config::{
     EnumStateOptions, ExplicitX64Mode, FloatStateOptions, IntStateOptions, NativeConfigProvider,
     NativeSlot, NumpyDtypePromotion, SourceEnumOptions, SourceErrorClass, SourceNumericInput,
     SourceNumericValue, SourceStringInput, SourceStringValue, StateOptions, StringStateOptions,
-    bool_state, enum_class_state, enum_state, enum_state_parser, enum_state_parser_with_validator,
-    enum_string_state_parser, enum_string_state_parser_with_validator, float_state,
-    float_state_parser, int_state, int_state_parser, int_state_parser_with_validator,
-    make_user_context, optional_bool_state, optional_enum_state, optional_enum_string_state_parser,
-    optional_string_state, optional_string_state_parser, parse_bool_value,
-    register_initial_states_from, string_state, string_state_parser,
+    bool_state, enum_class_state, enum_state_parser, enum_state_parser_with_validator,
+    enum_state_values, enum_string_state_parser, enum_string_state_parser_with_validator,
+    float_state, float_state_parser, int_state, int_state_parser, int_state_parser_with_validator,
+    make_user_context, optional_bool_state, optional_enum_state_values,
+    optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
+    parse_bool_value, register_initial_states_from, string_state, string_state_parser,
 };
 use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
@@ -223,7 +223,7 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     )
     .expect("bundled float factory should use the ABI");
     assert_eq!(f64::try_from(bundled_float.value().unwrap()).unwrap(), 1.25);
-    let bundled_enum = enum_state(
+    let bundled_enum = enum_state_values(
         &bundled_config,
         "bundled_enum_factory",
         vec!["standard".to_owned(), "strict".to_owned()],
@@ -237,7 +237,7 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         bundled_enum.value().unwrap().source_string_input(),
         SourceStringInput::ExactString("strict")
     );
-    let bundled_optional_enum = optional_enum_state(
+    let bundled_optional_enum = optional_enum_state_values(
         &bundled_config,
         "bundled_optional_enum_factory",
         vec!["standard".to_owned(), "strict".to_owned()],

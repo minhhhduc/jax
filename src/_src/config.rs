@@ -13,6 +13,7 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
 use num_bigint::BigInt;
+use unicode_general_category::{GeneralCategory, get_general_category};
 
 pub use super::core::SourceErrorClass;
 use super::deprecations::python_repr;
@@ -1465,7 +1466,7 @@ pub type IntStateOptions<P> = NumericStateOptions<P>;
 pub type FloatStateOptions<P> = NumericStateOptions<P>;
 
 fn parse_integer_environment(value: &str) -> Option<BigInt> {
-    let value = value.trim();
+    let value = value.trim_matches(is_python_whitespace);
     let (sign, digits) = match value.as_bytes().first() {
         Some(b'+') => (1_i8, &value[1..]),
         Some(b'-') => (-1_i8, &value[1..]),
@@ -1491,6 +1492,9 @@ fn parse_integer_environment(value: &str) -> Option<BigInt> {
     if !previous_digit {
         return None;
     }
+    if normalized.chars().count() > 4300 {
+        return None;
+    }
     let mut result = BigInt::parse_bytes(normalized.as_bytes(), 10)?;
     if sign < 0 {
         result = -result;
@@ -1500,8 +1504,9 @@ fn parse_integer_environment(value: &str) -> Option<BigInt> {
 
 fn parse_float_environment(value: &str) -> Option<f64> {
     let mut normalized = String::with_capacity(value.len());
-    for character in value.trim().chars() {
+    for character in value.trim_matches(is_python_whitespace).chars() {
         if character == '_' {
+            normalized.push(character);
             continue;
         }
         if let Some(digit) = unicode_decimal_digit(character) {
@@ -1510,53 +1515,112 @@ fn parse_float_environment(value: &str) -> Option<f64> {
             normalized.push(character);
         }
     }
-    normalized.parse().ok()
+    let (sign, body) = if normalized.starts_with('+') || normalized.starts_with('-') {
+        (&normalized[..1], &normalized[1..])
+    } else {
+        ("", normalized.as_str())
+    };
+    if matches!(body.to_ascii_lowercase().as_str(), "inf" | "infinity") {
+        return Some(if sign == "-" {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+    if body.eq_ignore_ascii_case("nan") {
+        return Some(f64::NAN);
+    }
+    if !valid_float_literal(body) {
+        return None;
+    }
+    normalized.replace('_', "").parse().ok()
+}
+
+fn is_python_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'..='\u{000d}'
+            | '\u{0020}'
+            | '\u{0085}'
+            | '\u{00a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+    )
+}
+
+fn valid_float_literal(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    let mut before_dot = false;
+    let mut after_dot = false;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        before_dot = true;
+        index += 1;
+        if index < bytes.len() && bytes[index] == b'_' {
+            if index + 1 >= bytes.len() || !bytes[index + 1].is_ascii_digit() {
+                return false;
+            }
+            index += 1;
+        }
+    }
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            after_dot = true;
+            index += 1;
+            if index < bytes.len() && bytes[index] == b'_' {
+                if index + 1 >= bytes.len() || !bytes[index + 1].is_ascii_digit() {
+                    return false;
+                }
+                index += 1;
+            }
+        }
+    }
+    if !before_dot && !after_dot {
+        return false;
+    }
+    if index < bytes.len() && matches!(bytes[index], b'e' | b'E') {
+        index += 1;
+        if index < bytes.len() && matches!(bytes[index], b'+' | b'-') {
+            index += 1;
+        }
+        let mut exponent_digits = false;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            exponent_digits = true;
+            index += 1;
+            if index < bytes.len() && bytes[index] == b'_' {
+                if index + 1 >= bytes.len() || !bytes[index + 1].is_ascii_digit() {
+                    return false;
+                }
+                index += 1;
+            }
+        }
+        if !exponent_digits {
+            return false;
+        }
+    }
+    index == bytes.len()
 }
 
 fn unicode_decimal_digit(character: char) -> Option<u32> {
-    if let Some(digit) = character.to_digit(10) {
-        return Some(digit);
+    if get_general_category(character) != GeneralCategory::DecimalNumber {
+        return None;
     }
-    const DECIMAL_RANGES: &[(u32, u32)] = &[
-        (0x0660, 0x0669),
-        (0x06f0, 0x06f9),
-        (0x0966, 0x096f),
-        (0x09e6, 0x09ef),
-        (0x0a66, 0x0a6f),
-        (0x0ae6, 0x0aef),
-        (0x0b66, 0x0b6f),
-        (0x0be6, 0x0bef),
-        (0x0c66, 0x0c6f),
-        (0x0ce6, 0x0cef),
-        (0x0d66, 0x0d6f),
-        (0x0e50, 0x0e59),
-        (0x0ed0, 0x0ed9),
-        (0x0f20, 0x0f29),
-        (0x1040, 0x1049),
-        (0x17e0, 0x17e9),
-        (0x1810, 0x1819),
-        (0x1946, 0x194f),
-        (0x19d0, 0x19d9),
-        (0x1a80, 0x1a89),
-        (0x1a90, 0x1a99),
-        (0x1b50, 0x1b59),
-        (0x1bb0, 0x1bb9),
-        (0x1c40, 0x1c49),
-        (0x1c50, 0x1c59),
-        (0xa620, 0xa629),
-        (0xa8d0, 0xa8d9),
-        (0xa900, 0xa909),
-        (0xa9d0, 0xa9d9),
-        (0xa9f0, 0xa9f9),
-        (0xaa50, 0xaa59),
-        (0xaab0, 0xaab9),
-        (0xff10, 0xff19),
-        (0x104a0, 0x104a9),
-    ];
-    let code = character as u32;
-    DECIMAL_RANGES
-        .iter()
-        .find_map(|(start, end)| (code >= *start && code <= *end).then_some(code - start))
+    let value = character as u32;
+    let mut block_start = value;
+    while block_start > 0 {
+        let previous = char::from_u32(block_start - 1)?;
+        if get_general_category(previous) != GeneralCategory::DecimalNumber {
+            break;
+        }
+        block_start -= 1;
+    }
+    Some((value - block_start) % 10)
 }
 
 fn invalid_environment_value(name: &str, value: &str) -> ConfigParseError {
@@ -1581,14 +1645,14 @@ where
     L: Fn(&str) -> Option<String>,
 {
     let original_name = name.into();
-    let environment_name = original_name.to_uppercase();
+    let name = original_name.to_lowercase();
+    let environment_name = name.to_uppercase();
     let default = match lookup(&environment_name) {
         Some(value) => parse_integer_environment(&value)
-            .ok_or_else(|| invalid_environment_value(&environment_name, &value))
+            .ok_or_else(|| invalid_environment_value(&name, &value))
             .map_err(ConfigError::Parse)?,
         None => default,
     };
-    let name = original_name.to_lowercase();
     let validator = options.validator.clone();
     let state = config.register_state_raw_default(
         name.clone(),
@@ -1631,14 +1695,14 @@ where
     L: Fn(&str) -> Option<String>,
 {
     let original_name = name.into();
-    let environment_name = original_name.to_uppercase();
+    let name = original_name.to_lowercase();
+    let environment_name = name.to_uppercase();
     let default = match lookup(&environment_name) {
         Some(value) => parse_float_environment(&value)
-            .ok_or_else(|| invalid_environment_value(&environment_name, &value))
+            .ok_or_else(|| invalid_environment_value(&name, &value))
             .map_err(ConfigError::Parse)?,
         None => default,
     };
-    let name = original_name.to_lowercase();
     let state = config.register_state_raw_default(
         name.clone(),
         P::Value::from(default),
@@ -1972,8 +2036,70 @@ fn owned_enum_options(values: Vec<String>) -> OwnedEnumOptions {
     }
 }
 
-/// Source `enum_state` factory over the injected configuration provider.
-pub fn enum_state<P, L>(
+/// Source `enum_state` factory over a live, fallible options provider.
+pub fn enum_state<P, O, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    enum_options: Arc<O>,
+    default: String,
+    help: impl Into<String>,
+    lookup: L,
+    factory_options: EnumStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    O: SourceEnumOptions<P::Value> + Send + Sync + 'static,
+    P::Value: SourceStringStateValue,
+    L: Fn(&str) -> Option<String>,
+{
+    let original_name = name.into();
+    let name = original_name.to_lowercase();
+    let environment_name = name.to_uppercase();
+    let default = lookup(&environment_name).unwrap_or(default);
+    let default_value = P::Value::from_source_string(default.clone());
+    if !enum_options
+        .contains(&default_value)
+        .map_err(ConfigError::Parse)?
+    {
+        return Err(ConfigError::Parse(ConfigParseError::with_class(
+            SourceErrorClass::ValueError,
+            format!("Invalid value \"{default}\" for JAX flag {name}"),
+        )));
+    }
+    let parser_options = Arc::clone(&enum_options);
+    let validator = factory_options.extra_validator.clone();
+    let state = config.register_state_raw_default(
+        name.clone(),
+        P::Value::from_source_string(default),
+        StateOptions {
+            parser: Some(Arc::new(move |value| {
+                enum_string_state_parser_with_validator::<P, _, _>(
+                    value,
+                    parser_options.as_ref(),
+                    |value| {
+                        validator
+                            .as_ref()
+                            .map_or(Ok(()), |validator| validator(value))
+                    },
+                )
+            })),
+            global_hook: factory_options.update_global_hook,
+            thread_local_hook: factory_options.update_thread_local_hook,
+            default_context_manager_value: None,
+            contextmanager_flag: true,
+            metadata: ConfigMetadata {
+                include_in_jit_key: factory_options.include_in_jit_key,
+                include_in_trace_context: factory_options.include_in_trace_context,
+                include_in_jaxpr_eqn_ctx: factory_options.include_in_jaxpr_eqn_ctx,
+            },
+        },
+    )?;
+    config.record_option_metadata(&name, "enum".into(), help.into(), String::new());
+    Ok(state)
+}
+
+/// Convenience `enum_state` adapter for an owned string-value list.
+pub fn enum_state_values<P, L>(
     config: &Config<P>,
     name: impl Into<String>,
     enum_values: Vec<String>,
@@ -1987,42 +2113,65 @@ where
     P::Value: SourceStringStateValue,
     L: Fn(&str) -> Option<String>,
 {
+    enum_state(
+        config,
+        name,
+        Arc::new(owned_enum_options(enum_values)),
+        default,
+        help,
+        lookup,
+        options,
+    )
+}
+
+/// Optional source `enum_state` factory preserving the provider's `None`.
+pub fn optional_enum_state<P, O, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    enum_options: Arc<O>,
+    default: Option<String>,
+    help: impl Into<String>,
+    lookup: L,
+    factory_options: EnumStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    O: SourceEnumOptions<P::Value> + Send + Sync + 'static,
+    P::Value: SourceOptionalStringStateValue,
+    L: Fn(&str) -> Option<String>,
+{
     let original_name = name.into();
-    let environment_name = original_name.to_uppercase();
-    let default = lookup(&environment_name).unwrap_or(default);
-    let enum_options = owned_enum_options(enum_values);
-    if !enum_options.values.iter().any(|value| value == &default) {
-        return Err(ConfigError::Parse(ConfigParseError::with_class(
-            SourceErrorClass::ValueError,
-            format!("Invalid value \"{default}\" for JAX flag {original_name}"),
-        )));
-    }
     let name = original_name.to_lowercase();
-    let parser_options = enum_options.clone();
-    let validator = options.extra_validator.clone();
+    let environment_name = name.to_uppercase();
+    let default = lookup(&environment_name).or(default);
+    if let Some(default) = &default {
+        let default_value = P::Value::from_source_string(default.clone());
+        if !enum_options
+            .contains(&default_value)
+            .map_err(ConfigError::Parse)?
+        {
+            return Err(ConfigError::Parse(ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!("Invalid value \"{default}\" for JAX flag {name}"),
+            )));
+        }
+    }
+    let parser_options = Arc::clone(&enum_options);
     let state = config.register_state_raw_default(
         name.clone(),
-        P::Value::from_source_string(default),
+        default.map_or_else(P::Value::source_none, P::Value::from_source_string),
         StateOptions {
             parser: Some(Arc::new(move |value| {
-                enum_string_state_parser_with_validator::<P, _, _>(
-                    value,
-                    &parser_options,
-                    |value| {
-                        validator
-                            .as_ref()
-                            .map_or(Ok(()), |validator| validator(value))
-                    },
-                )
+                optional_enum_string_state_parser::<P, _>(value, parser_options.as_ref())
             })),
-            global_hook: options.update_global_hook,
-            thread_local_hook: options.update_thread_local_hook,
+            global_hook: factory_options.update_global_hook,
+            thread_local_hook: factory_options.update_thread_local_hook,
             default_context_manager_value: None,
             contextmanager_flag: true,
             metadata: ConfigMetadata {
-                include_in_jit_key: options.include_in_jit_key,
-                include_in_trace_context: options.include_in_trace_context,
-                include_in_jaxpr_eqn_ctx: options.include_in_jaxpr_eqn_ctx,
+                include_in_jit_key: factory_options.include_in_jit_key,
+                include_in_trace_context: factory_options.include_in_trace_context,
+                include_in_jaxpr_eqn_ctx: factory_options.include_in_jaxpr_eqn_ctx,
             },
         },
     )?;
@@ -2030,8 +2179,8 @@ where
     Ok(state)
 }
 
-/// Optional source `enum_state` factory preserving the provider's `None`.
-pub fn optional_enum_state<P, L>(
+/// Convenience optional `enum_state` adapter for an owned string-value list.
+pub fn optional_enum_state_values<P, L>(
     config: &Config<P>,
     name: impl Into<String>,
     enum_values: Vec<String>,
@@ -2045,40 +2194,15 @@ where
     P::Value: SourceOptionalStringStateValue,
     L: Fn(&str) -> Option<String>,
 {
-    let original_name = name.into();
-    let environment_name = original_name.to_uppercase();
-    let default = lookup(&environment_name).or(default);
-    let enum_options = owned_enum_options(enum_values);
-    if let Some(default) = &default
-        && !enum_options.values.iter().any(|value| value == default)
-    {
-        return Err(ConfigError::Parse(ConfigParseError::with_class(
-            SourceErrorClass::ValueError,
-            format!("Invalid value \"{default}\" for JAX flag {original_name}"),
-        )));
-    }
-    let name = original_name.to_lowercase();
-    let parser_options = enum_options;
-    let state = config.register_state_raw_default(
-        name.clone(),
-        default.map_or_else(P::Value::source_none, P::Value::from_source_string),
-        StateOptions {
-            parser: Some(Arc::new(move |value| {
-                optional_enum_string_state_parser::<P, _>(value, &parser_options)
-            })),
-            global_hook: options.update_global_hook,
-            thread_local_hook: options.update_thread_local_hook,
-            default_context_manager_value: None,
-            contextmanager_flag: true,
-            metadata: ConfigMetadata {
-                include_in_jit_key: options.include_in_jit_key,
-                include_in_trace_context: options.include_in_trace_context,
-                include_in_jaxpr_eqn_ctx: options.include_in_jaxpr_eqn_ctx,
-            },
-        },
-    )?;
-    config.record_option_metadata(&name, "enum".into(), help.into(), String::new());
-    Ok(state)
+    optional_enum_state(
+        config,
+        name,
+        Arc::new(owned_enum_options(enum_values)),
+        default,
+        help,
+        lookup,
+        options,
+    )
 }
 
 /// Source-level classification for an enum parser input.
@@ -2155,17 +2279,17 @@ where
     L: Fn(&str) -> Option<String>,
 {
     let original_name = name.into();
-    let environment_name = original_name.to_uppercase();
+    let name = original_name.to_lowercase();
+    let environment_name = name.to_uppercase();
     let default = match lookup(&environment_name) {
         Some(value) => E::from_source_str(&value).map_err(|error| {
             ConfigError::Parse(ConfigParseError::with_source(
-                format!("Invalid value \"{value}\" for JAX flag {original_name}"),
+                format!("Invalid value \"{value}\" for JAX flag {name}"),
                 error,
             ))
         })?,
         None => default,
     };
-    let name = original_name.to_lowercase();
     let validator = options.extra_validator.clone();
     let state = config.register_state_raw_default(
         name.clone(),
@@ -2376,4 +2500,48 @@ where
         explicit_x64_dtypes,
         numpy_dtype_promotion,
     })
+}
+
+#[cfg(test)]
+mod factory_parser_tests {
+    use super::{parse_float_environment, parse_integer_environment, valid_float_literal};
+    use num_bigint::BigInt;
+
+    #[test]
+    fn integer_environment_matches_unicode_and_digit_limit_boundaries() {
+        assert_eq!(
+            parse_integer_environment("  +١٢٣_٤٥٦  "),
+            Some(BigInt::from(123_456_u32))
+        );
+        assert_eq!(
+            parse_integer_environment(&"1".repeat(4300))
+                .unwrap()
+                .to_string()
+                .len(),
+            4300
+        );
+        assert!(parse_integer_environment(&"1".repeat(4301)).is_none());
+        assert!(parse_integer_environment("_1").is_none());
+        assert!(parse_integer_environment("1_").is_none());
+        assert!(parse_integer_environment("1__2").is_none());
+    }
+
+    #[test]
+    fn float_environment_rejects_malformed_underscores_and_accepts_forms() {
+        for invalid in ["_1", "1_", "1__2", "1_.0", "1._0", "1e_2", "1e+"] {
+            assert!(
+                !valid_float_literal(invalid),
+                "{invalid} should be rejected"
+            );
+            assert!(parse_float_environment(invalid).is_none());
+        }
+        for valid in ["1", ".5", "1.", "1_000.25", "1.0e+2", "١.٢"] {
+            assert!(
+                parse_float_environment(valid).is_some(),
+                "{valid} should parse"
+            );
+        }
+        assert!(parse_float_environment("-Infinity").unwrap().is_infinite());
+        assert!(parse_float_environment("nan").unwrap().is_nan());
+    }
 }
