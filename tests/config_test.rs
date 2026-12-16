@@ -8,9 +8,11 @@ use std::thread::ThreadId;
 use jax::_src::config::{
     Config, ConfigHookError, ConfigMetadata, ConfigParseError, ExplicitX64Mode,
     NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumInput, SourceEnumValue,
-    SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue, SourceTruthiness,
-    StateOptions, bool_env_from, enum_state_parser_with_validator, float_state_parser,
-    int_state_parser_with_validator, parse_bool_value, register_initial_states_from,
+    SourceErrorClass, SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue,
+    SourceStringInput, SourceStringValue, SourceTruthiness, SourceValueDiagnostic, StateOptions,
+    bool_env_from, enum_state_parser_with_validator, float_state_parser,
+    int_state_parser_with_validator, optional_string_state_parser, parse_bool_value,
+    register_initial_states_from, string_state_parser,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -26,6 +28,7 @@ enum Value {
 }
 
 static NUMERIC_DIAGNOSTIC_CALLS: AtomicUsize = AtomicUsize::new(0);
+static STRING_DIAGNOSTIC_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CodecError(&'static str);
@@ -155,6 +158,64 @@ impl SourceNumericValue for Value {
                 type_name: "<enum 'ConfigEnum'>".into(),
             },
             Value::Custom { display, .. } => SourceNumericDiagnostic {
+                repr: display.clone(),
+                type_name: "<class 'CustomValue'>".into(),
+            },
+        })
+    }
+}
+
+impl SourceStringValue for Value {
+    fn source_string_input(&self) -> SourceStringInput {
+        match self {
+            Value::None => SourceStringInput::None,
+            Value::String(_) => SourceStringInput::String,
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Explicit(_)
+            | Value::Promotion(_)
+            | Value::Custom { .. } => SourceStringInput::Other,
+        }
+    }
+
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError> {
+        STRING_DIAGNOSTIC_CALLS.fetch_add(1, Ordering::SeqCst);
+        if matches!(
+            self,
+            Value::Custom { display, .. } if display == "string-diagnostic-failure"
+        ) {
+            return Err(ConfigParseError::with_source(
+                "string diagnostic failed",
+                CodecError("string diagnostic callback failure"),
+            ));
+        }
+        Ok(match self {
+            Value::None => SourceValueDiagnostic {
+                repr: "None".into(),
+                type_name: "<class 'NoneType'>".into(),
+            },
+            Value::Bool(value) => SourceValueDiagnostic {
+                repr: if *value { "True" } else { "False" }.into(),
+                type_name: "<class 'bool'>".into(),
+            },
+            Value::Int(value) => SourceValueDiagnostic {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".into(),
+            },
+            Value::Float(value) => SourceValueDiagnostic {
+                repr: value.clone(),
+                type_name: "<class 'float'>".into(),
+            },
+            Value::String(value) => SourceValueDiagnostic {
+                repr: value.clone(),
+                type_name: "<class 'str'>".into(),
+            },
+            Value::Explicit(_) | Value::Promotion(_) => SourceValueDiagnostic {
+                repr: "<enum>".into(),
+                type_name: "<enum 'ConfigEnum'>".into(),
+            },
+            Value::Custom { display, .. } => SourceValueDiagnostic {
                 repr: display.clone(),
                 type_name: "<class 'CustomValue'>".into(),
             },
@@ -711,6 +772,7 @@ fn enum_parser_reports_source_family_and_received_value() {
             .to_string()
             .contains("got 7 of type <class 'int'>.")
     );
+    assert_eq!(wrong_int.source_class(), Some(SourceErrorClass::TypeError));
     let wrong_none =
         enum_state_parser_with_validator::<Provider, NumpyDtypePromotion, _>(Value::None, |_| {
             Ok(())
@@ -825,6 +887,7 @@ fn numeric_state_parsers_preserve_classification_order_and_original_value() {
         invalid.to_string(),
         "new int config value must be None or of type int, got 1.5 of type <class 'float'>"
     );
+    assert_eq!(invalid.source_class(), Some(SourceErrorClass::ValueError));
     assert_eq!(NUMERIC_DIAGNOSTIC_CALLS.load(Ordering::SeqCst), 1);
     let diagnostic_failure = int_state_parser_with_validator::<Provider, _>(
         Value::Custom {
@@ -841,12 +904,74 @@ fn numeric_state_parsers_preserve_classification_order_and_original_value() {
             .is_some()
     );
     assert_eq!(NUMERIC_DIAGNOSTIC_CALLS.load(Ordering::SeqCst), 2);
+    let float_error = float_state_parser::<Provider>(Value::String("x".into())).unwrap_err();
     assert_eq!(
-        float_state_parser::<Provider>(Value::String("x".into()))
-            .unwrap_err()
-            .to_string(),
+        float_error.to_string(),
         "new float config value must be None or of type float, got x of type <class 'str'>"
     );
+    assert_eq!(
+        float_error.source_class(),
+        Some(SourceErrorClass::ValueError)
+    );
+}
+
+#[test]
+fn string_state_parsers_preserve_identity_and_lazy_error_classes() {
+    STRING_DIAGNOSTIC_CALLS.store(0, Ordering::SeqCst);
+    let string = Value::String("same".into());
+    assert_eq!(
+        string_state_parser::<Provider>(string.clone()).unwrap(),
+        string
+    );
+    assert_eq!(
+        optional_string_state_parser::<Provider>(Value::None).unwrap(),
+        Value::None
+    );
+    assert_eq!(STRING_DIAGNOSTIC_CALLS.load(Ordering::SeqCst), 0);
+
+    let regular_none = string_state_parser::<Provider>(Value::None).unwrap_err();
+    assert_eq!(
+        regular_none.to_string(),
+        "new string config value must be of type str, got None of type <class 'NoneType'>."
+    );
+    assert_eq!(
+        regular_none.source_class(),
+        Some(SourceErrorClass::TypeError)
+    );
+    assert_eq!(STRING_DIAGNOSTIC_CALLS.load(Ordering::SeqCst), 1);
+
+    let regular_int = string_state_parser::<Provider>(Value::Int(7)).unwrap_err();
+    assert_eq!(
+        regular_int.to_string(),
+        "new string config value must be of type str, got 7 of type <class 'int'>."
+    );
+    assert_eq!(
+        regular_int.source_class(),
+        Some(SourceErrorClass::TypeError)
+    );
+    let optional_int = optional_string_state_parser::<Provider>(Value::Int(7)).unwrap_err();
+    assert_eq!(
+        optional_int.to_string(),
+        "new string config value must be None or of type str, got 7 of type <class 'int'>."
+    );
+    assert_eq!(
+        optional_int.source_class(),
+        Some(SourceErrorClass::ValueError)
+    );
+    assert_eq!(STRING_DIAGNOSTIC_CALLS.load(Ordering::SeqCst), 3);
+
+    let diagnostic_failure = optional_string_state_parser::<Provider>(Value::Custom {
+        repr: "debug".into(),
+        display: "string-diagnostic-failure".into(),
+    })
+    .unwrap_err();
+    assert_eq!(diagnostic_failure.to_string(), "string diagnostic failed");
+    assert!(
+        std::error::Error::source(&diagnostic_failure)
+            .and_then(|source| source.downcast_ref::<CodecError>())
+            .is_some()
+    );
+    assert_eq!(STRING_DIAGNOSTIC_CALLS.load(Ordering::SeqCst), 4);
 }
 
 #[test]

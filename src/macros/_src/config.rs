@@ -30,6 +30,16 @@ macro_rules! float_state_parser {
 }
 
 #[macro_export]
+macro_rules! string_state_parser {
+    ($provider:ty; $value:expr $(,)?) => {{ $crate::_src::config::string_state_parser::<$provider>($value) }};
+}
+
+#[macro_export]
+macro_rules! optional_string_state_parser {
+    ($provider:ty; $value:expr $(,)?) => {{ $crate::_src::config::optional_string_state_parser::<$provider>($value) }};
+}
+
+#[macro_export]
 macro_rules! enum_state_parser {
     ($provider:ty, $enum:ty; $value:expr $(,)?) => {{ $crate::_src::config::enum_state_parser::<$provider, $enum>($value) }};
 }
@@ -71,6 +81,6 @@ macro_rules! register_initial_states_from {
 pub use crate::{
     bool_env, bool_env_from, bool_state_parser, enum_state_parser,
     enum_state_parser_with_validator, float_state_parser, int_state_parser,
-    int_state_parser_with_validator, parse_bool_value, parse_enum_class, register_initial_states,
-    register_initial_states_from,
+    int_state_parser_with_validator, optional_string_state_parser, parse_bool_value,
+    parse_enum_class, register_initial_states, register_initial_states_from, string_state_parser,
 };

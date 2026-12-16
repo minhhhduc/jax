@@ -6,10 +6,11 @@ use std::sync::{Arc, Mutex};
 use jax::_src::config::{
     Config, ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
     NumpyDtypePromotion, SourceEnumInput, SourceEnumValue, SourceNumericDiagnostic,
-    SourceNumericInput, SourceNumericValue, SourceTruthiness, bool_env, bool_env_from,
-    bool_state_parser, enum_state_parser, enum_state_parser_with_validator, float_state_parser,
-    int_state_parser, int_state_parser_with_validator, parse_bool_value, parse_enum_class,
-    register_initial_states, register_initial_states_from,
+    SourceNumericInput, SourceNumericValue, SourceStringInput, SourceStringValue, SourceTruthiness,
+    SourceValueDiagnostic, bool_env, bool_env_from, bool_state_parser, enum_state_parser,
+    enum_state_parser_with_validator, float_state_parser, int_state_parser,
+    int_state_parser_with_validator, optional_string_state_parser, parse_bool_value,
+    parse_enum_class, register_initial_states, register_initial_states_from, string_state_parser,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -127,6 +128,55 @@ impl SourceNumericValue for Value {
                 type_name: "<enum 'ConfigEnum'>".into(),
             },
             Value::Custom { source_str, .. } => SourceNumericDiagnostic {
+                repr: source_str.clone(),
+                type_name: "<class 'CustomValue'>".into(),
+            },
+        })
+    }
+}
+
+impl SourceStringValue for Value {
+    fn source_string_input(&self) -> SourceStringInput {
+        match self {
+            Value::None => SourceStringInput::None,
+            Value::String(_) => SourceStringInput::String,
+            Value::Bool(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Explicit(_)
+            | Value::Promotion(_)
+            | Value::Custom { .. } => SourceStringInput::Other,
+        }
+    }
+
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError> {
+        Ok(match self {
+            Value::None => SourceValueDiagnostic {
+                repr: "None".into(),
+                type_name: "<class 'NoneType'>".into(),
+            },
+            Value::Bool(value) => SourceValueDiagnostic {
+                repr: if *value { "True" } else { "False" }.into(),
+                type_name: "<class 'bool'>".into(),
+            },
+            Value::Int(value) => SourceValueDiagnostic {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".into(),
+            },
+            Value::Float(value) | Value::String(value) => SourceValueDiagnostic {
+                repr: value.clone(),
+                type_name: if matches!(self, Value::Float(_)) {
+                    "<class 'float'>"
+                } else {
+                    "<class 'str'>"
+                }
+                .into(),
+            },
+            Value::Explicit(_) | Value::Promotion(_) => SourceValueDiagnostic {
+                repr: "<enum>".into(),
+                type_name: "<enum 'ConfigEnum'>".into(),
+            },
+            Value::Custom { source_str, .. } => SourceValueDiagnostic {
                 repr: source_str.clone(),
                 type_name: "<class 'CustomValue'>".into(),
             },
@@ -349,6 +399,15 @@ fn parser_macros_match_direct_calls_and_errors() {
     assert_eq!(
         int_state_parser::<Provider>(Value::None).unwrap(),
         jax::macros::_src::config::int_state_parser!(Provider; Value::None).unwrap()
+    );
+    assert_eq!(
+        string_state_parser::<Provider>(Value::String("same".into())).unwrap(),
+        jax::macros::_src::config::string_state_parser!(Provider; Value::String("same".into()))
+            .unwrap()
+    );
+    assert_eq!(
+        optional_string_state_parser::<Provider>(Value::None).unwrap(),
+        jax::macros::_src::config::optional_string_state_parser!(Provider; Value::None).unwrap()
     );
 
     let direct_calls = Arc::new(AtomicUsize::new(0));
