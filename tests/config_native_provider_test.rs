@@ -4,8 +4,8 @@ use std::collections::HashMap;
 use std::error::Error;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use num_bigint::BigInt;
@@ -161,30 +161,100 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         bundled_value.identity()
     );
     let bundled_config = Config::new(Arc::clone(&bundled_provider));
+    let bundled_default = NativeConfigValue::from(true);
     let bundled_legacy_flag = bool_flag(
         &bundled_config,
         "bundled_legacy_flag_metadata",
-        true,
+        bundled_default.clone(),
         vec!["legacy flag help".to_owned()],
         HashMap::from([(String::from("extra"), String::from("legacy extra"))]),
     )
     .expect("legacy flag should register");
-    assert!(*bundled_legacy_flag.value());
+    assert_eq!(
+        bundled_legacy_flag.value().identity(),
+        bundled_default.identity()
+    );
+    let raw_hook_ids = Arc::new(Mutex::new(Vec::<usize>::new()));
+    let raw_hook_ids_in_hook = Arc::clone(&raw_hook_ids);
+    let raw_flag = bool_flag_with_hook(
+        &bundled_config,
+        "bundled_raw_flag",
+        NativeConfigValue::from(true),
+        move |value: Arc<NativeConfigValue>| {
+            raw_hook_ids_in_hook
+                .lock()
+                .unwrap()
+                .push(value.identity() as usize);
+            Ok(())
+        },
+        Vec::<String>::new(),
+        HashMap::<String, String>::new(),
+    )
+    .unwrap();
+    let raw_string = NativeConfigValue::string("raw string");
+    let assert_legacy_identity = |expected: &NativeConfigValue| {
+        assert_eq!(bundled_legacy_flag.value().identity(), expected.identity());
+        assert_eq!(
+            bundled_config
+                .read("bundled_legacy_flag_metadata")
+                .unwrap()
+                .identity(),
+            expected.identity()
+        );
+        assert_eq!(
+            bundled_config
+                .values()
+                .unwrap()
+                .into_iter()
+                .find(|(name, _)| name == "bundled_legacy_flag_metadata")
+                .unwrap()
+                .1
+                .identity(),
+            expected.identity()
+        );
+    };
     bundled_config
-        .update(
-            "bundled_legacy_flag_metadata",
-            NativeConfigValue::from(false),
-        )
+        .update("bundled_legacy_flag_metadata", raw_string.clone())
         .expect("flag update should alias the holder");
-    assert!(!*bundled_legacy_flag.value());
-    assert!(!bool::try_from(bundled_config.read("bundled_legacy_flag_metadata").unwrap()).unwrap());
+    assert_legacy_identity(&raw_string);
+    bundled_config
+        .update("bundled_raw_flag", raw_string.clone())
+        .expect("bool annotation must not validate raw values");
+    assert_eq!(raw_flag.value().identity(), raw_string.identity());
+    let raw_integer = NativeConfigValue::from(BigInt::from(-17_i8));
+    bundled_config
+        .update("bundled_legacy_flag_metadata", raw_integer.clone())
+        .unwrap();
+    assert_legacy_identity(&raw_integer);
+    bundled_config
+        .update("bundled_raw_flag", raw_integer.clone())
+        .unwrap();
+    assert_eq!(raw_flag.value().identity(), raw_integer.identity());
+    let raw_none = NativeConfigValue::none();
+    bundled_config
+        .update("bundled_legacy_flag_metadata", raw_none.clone())
+        .unwrap();
+    assert_legacy_identity(&raw_none);
+    bundled_config
+        .update("bundled_raw_flag", raw_none.clone())
+        .unwrap();
+    assert_eq!(raw_flag.value().identity(), raw_none.identity());
+    assert_eq!(
+        raw_hook_ids.lock().unwrap().as_slice(),
+        &[
+            NativeConfigValue::from(true).identity() as usize,
+            raw_string.identity() as usize,
+            raw_integer.identity() as usize,
+            raw_none.identity() as usize,
+        ]
+    );
     assert!(
         bundled_config
             .values()
             .unwrap()
             .iter()
-            .any(|(name, value)| name == "bundled_legacy_flag_metadata"
-                && !bool::try_from(value.clone()).unwrap())
+            .any(|(name, value)| name == "bundled_raw_flag"
+                && value.identity() == raw_none.identity())
     );
     let hook_calls = Arc::new(AtomicUsize::new(0));
     let hook_calls_in_hook = Arc::clone(&hook_calls);
@@ -192,7 +262,7 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         &bundled_config,
         "bundled_duplicate_flag",
         true,
-        move |_value: Arc<bool>| {
+        move |_value: Arc<NativeConfigValue>| {
             hook_calls_in_hook.fetch_add(1, Ordering::SeqCst);
             Ok(())
         },
@@ -205,7 +275,7 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         &bundled_config,
         "bundled_duplicate_flag",
         false,
-        move |_value: Arc<bool>| {
+        move |_value: Arc<NativeConfigValue>| {
             hook_calls_in_second.fetch_add(1, Ordering::SeqCst);
             Ok(())
         },
@@ -284,10 +354,22 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         HashMap::<String, String>::new(),
     )
     .unwrap();
-    assert_eq!(legacy_int.value().as_ref(), &BigInt::from(17_u8));
-    assert_eq!(*legacy_float.value(), 1.25);
-    assert_eq!(legacy_string.value().as_ref(), "stable");
-    assert_eq!(legacy_enum.value().as_ref(), "strict");
+    assert_eq!(
+        BigInt::try_from((*legacy_int.value()).clone()).unwrap(),
+        BigInt::from(17_u8)
+    );
+    assert_eq!(
+        f64::try_from((*legacy_float.value()).clone()).unwrap(),
+        1.25
+    );
+    assert_eq!(
+        String::try_from((*legacy_string.value()).clone()).unwrap(),
+        "stable"
+    );
+    assert_eq!(
+        String::try_from((*legacy_enum.value()).clone()).unwrap(),
+        "strict"
+    );
     let bundled_string = string_state(
         &bundled_config,
         "Bundled_String_Factory",

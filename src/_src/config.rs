@@ -424,168 +424,153 @@ where
     Flag::with_hook(name, default, hook)
 }
 
-struct FlagEntry<P: NativeConfigProvider, T, H> {
-    flag: Flag<T, H>,
+struct FlagEntry<P: NativeConfigProvider, H> {
+    flag: Flag<P::Value, H>,
     _provider: PhantomData<fn() -> P>,
 }
 
-impl<P, T, H> EntryOps<P> for FlagEntry<P, T, H>
+impl<P, H> EntryOps<P> for FlagEntry<P, H>
 where
     P: NativeConfigProvider,
-    T: Clone + Send + Sync + 'static,
-    H: FlagHook<T> + Send + Sync + 'static,
-    P::Value: From<T> + TryInto<T>,
-    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    P::Value: Clone + 'static,
+    H: FlagHook<P::Value> + Send + Sync + 'static,
 {
     fn update_native(&self, value: P::Value) -> Result<(), ConfigError<P::Error>> {
-        let value = value.try_into().map_err(|error| {
-            ConfigError::Parse(ConfigParseError::with_class(
-                SourceErrorClass::TypeError,
-                error.to_string(),
-            ))
-        })?;
         self.flag._set(Arc::new(value)).map_err(ConfigError::Hook)
     }
 
     fn read_native(&self) -> Result<P::Value, ConfigError<P::Error>> {
-        Ok(P::Value::from((*self.flag.value()).clone()))
+        Ok((*self.flag.value()).clone())
     }
 }
 
-fn register_flag<P, T, A, K>(
+fn register_flag<P, D, A, K>(
     config: &Config<P>,
     name: impl Into<String>,
-    default: T,
+    default: D,
     option_type: &'static str,
     meta_args: A,
     meta_kwargs: K,
-) -> Result<Flag<T>, ConfigError<P::Error>>
+) -> Result<Flag<P::Value>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
-    T: Clone + Send + Sync + 'static,
-    P::Value: From<T> + TryInto<T>,
-    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    D: Into<P::Value>,
+    P::Value: Clone + 'static,
     A: Any + Send + Sync + 'static,
     K: Any + Send + Sync + 'static,
 {
     let name = name.into();
     config.add_option(
         name.clone(),
-        flag(name, Arc::new(default)),
+        flag(name, Arc::new(default.into())),
         option_type,
         meta_args,
         meta_kwargs,
     )
 }
 
-fn register_flag_with_hook<P, T, H, A, K>(
+fn register_flag_with_hook<P, D, H, A, K>(
     config: &Config<P>,
     name: impl Into<String>,
-    default: T,
+    default: D,
     hook: H,
     option_type: &'static str,
     meta_args: A,
     meta_kwargs: K,
-) -> Result<Flag<T, H>, ConfigError<P::Error>>
+) -> Result<Flag<P::Value, H>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
-    T: Clone + Send + Sync + 'static,
-    H: FlagHook<T> + Send + Sync + 'static,
-    P::Value: From<T> + TryInto<T>,
-    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    D: Into<P::Value>,
+    P::Value: Clone + 'static,
+    H: FlagHook<P::Value> + Send + Sync + 'static,
     A: Any + Send + Sync + 'static,
     K: Any + Send + Sync + 'static,
 {
     let name = name.into();
     let holder =
-        flag_with_hook(name.clone(), Arc::new(default), hook).map_err(ConfigError::Hook)?;
+        flag_with_hook(name.clone(), Arc::new(default.into()), hook).map_err(ConfigError::Hook)?;
     config.add_option(name, holder, option_type, meta_args, meta_kwargs)
 }
 
-pub fn bool_flag<P, T, A, K>(
+pub fn bool_flag<P, D, A, K>(
     config: &Config<P>,
     name: impl Into<String>,
-    default: T,
+    default: D,
     meta_args: A,
     meta_kwargs: K,
-) -> Result<Flag<T>, ConfigError<P::Error>>
+) -> Result<Flag<P::Value>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
-    T: Clone + Send + Sync + 'static,
-    P::Value: From<T> + TryInto<T>,
-    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    D: Into<P::Value>,
+    P::Value: Clone + 'static,
     A: Any + Send + Sync + 'static,
     K: Any + Send + Sync + 'static,
 {
     register_flag(config, name, default, "bool", meta_args, meta_kwargs)
 }
 
-pub fn int_flag<P, T, A, K>(
+pub fn int_flag<P, D, A, K>(
     config: &Config<P>,
     name: impl Into<String>,
-    default: T,
+    default: D,
     meta_args: A,
     meta_kwargs: K,
-) -> Result<Flag<T>, ConfigError<P::Error>>
+) -> Result<Flag<P::Value>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
-    T: Clone + Send + Sync + 'static,
-    P::Value: From<T> + TryInto<T>,
-    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    D: Into<P::Value>,
+    P::Value: Clone + 'static,
     A: Any + Send + Sync + 'static,
     K: Any + Send + Sync + 'static,
 {
     register_flag(config, name, default, "int", meta_args, meta_kwargs)
 }
 
-pub fn float_flag<P, T, A, K>(
+pub fn float_flag<P, D, A, K>(
     config: &Config<P>,
     name: impl Into<String>,
-    default: T,
+    default: D,
     meta_args: A,
     meta_kwargs: K,
-) -> Result<Flag<T>, ConfigError<P::Error>>
+) -> Result<Flag<P::Value>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
-    T: Clone + Send + Sync + 'static,
-    P::Value: From<T> + TryInto<T>,
-    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    D: Into<P::Value>,
+    P::Value: Clone + 'static,
     A: Any + Send + Sync + 'static,
     K: Any + Send + Sync + 'static,
 {
     register_flag(config, name, default, "float", meta_args, meta_kwargs)
 }
 
-pub fn string_flag<P, T, A, K>(
+pub fn string_flag<P, D, A, K>(
     config: &Config<P>,
     name: impl Into<String>,
-    default: T,
+    default: D,
     meta_args: A,
     meta_kwargs: K,
-) -> Result<Flag<T>, ConfigError<P::Error>>
+) -> Result<Flag<P::Value>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
-    T: Clone + Send + Sync + 'static,
-    P::Value: From<T> + TryInto<T>,
-    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    D: Into<P::Value>,
+    P::Value: Clone + 'static,
     A: Any + Send + Sync + 'static,
     K: Any + Send + Sync + 'static,
 {
     register_flag(config, name, default, "str", meta_args, meta_kwargs)
 }
 
-pub fn enum_flag<P, T, A, K>(
+pub fn enum_flag<P, D, A, K>(
     config: &Config<P>,
     name: impl Into<String>,
-    default: T,
+    default: D,
     meta_args: A,
     meta_kwargs: K,
-) -> Result<Flag<T>, ConfigError<P::Error>>
+) -> Result<Flag<P::Value>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
-    T: Clone + Send + Sync + 'static,
-    P::Value: From<T> + TryInto<T>,
-    <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+    D: Into<P::Value>,
+    P::Value: Clone + 'static,
     A: Any + Send + Sync + 'static,
     K: Any + Send + Sync + 'static,
 {
@@ -594,20 +579,19 @@ where
 
 macro_rules! define_flag_with_hook {
     ($name:ident, $type_name:literal) => {
-        pub fn $name<P, T, H, A, K>(
+        pub fn $name<P, D, H, A, K>(
             config: &Config<P>,
             name: impl Into<String>,
-            default: T,
+            default: D,
             hook: H,
             meta_args: A,
             meta_kwargs: K,
-        ) -> Result<Flag<T, H>, ConfigError<P::Error>>
+        ) -> Result<Flag<P::Value, H>, ConfigError<P::Error>>
         where
             P: NativeConfigProvider,
-            T: Clone + Send + Sync + 'static,
-            H: FlagHook<T> + Send + Sync + 'static,
-            P::Value: From<T> + TryInto<T>,
-            <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+            D: Into<P::Value>,
+            P::Value: Clone + 'static,
+            H: FlagHook<P::Value> + Send + Sync + 'static,
             A: Any + Send + Sync + 'static,
             K: Any + Send + Sync + 'static,
         {
@@ -851,32 +835,22 @@ impl<P: NativeConfigProvider> Config<P> {
         registry
             .option_extra_description
             .insert(name.to_owned(), extra_description);
-        registry.option_meta_args.insert(
-            name.to_owned(),
-            Arc::new(Vec::<String>::new()) as Arc<dyn Any + Send + Sync>,
-        );
-        registry.option_meta_kwargs.insert(
-            name.to_owned(),
-            Arc::new(HashMap::<String, String>::new()) as Arc<dyn Any + Send + Sync>,
-        );
     }
 
-    /// Source `Config.add_option`: register an aliasable flag holder and keep
-    /// its complete metadata. Conversion to the provider value is explicit in
-    /// the bounds, so arbitrary source values cannot be silently coerced.
-    pub fn add_option<T, H, A, K>(
+    /// Source `Config.add_option`: register an aliasable raw provider-value
+    /// holder and keep its complete metadata. Flags intentionally do not
+    /// validate or coerce values when they are updated.
+    pub fn add_option<H, A, K>(
         &self,
         name: impl Into<String>,
-        holder: Flag<T, H>,
+        holder: Flag<P::Value, H>,
         option_type: impl Into<String>,
         meta_args: A,
         meta_kwargs: K,
-    ) -> Result<Flag<T, H>, ConfigError<P::Error>>
+    ) -> Result<Flag<P::Value, H>, ConfigError<P::Error>>
     where
-        T: Clone + Send + Sync + 'static,
-        H: FlagHook<T> + Send + Sync + 'static,
-        P::Value: From<T> + TryInto<T>,
-        <P::Value as TryInto<T>>::Error: fmt::Display + Send + Sync + 'static,
+        P::Value: Clone + 'static,
+        H: FlagHook<P::Value> + Send + Sync + 'static,
         A: Any + Send + Sync + 'static,
         K: Any + Send + Sync + 'static,
     {
