@@ -528,7 +528,7 @@ impl ConfigNativeProvider {
     /// Registers the source-defined context-manager defaults over the native
     /// ABI. The pinned checkout reports xla_client version 525, so the
     /// post-509 jaxpr-context slot is included for `compute_on_context_manager`.
-    pub fn register_context_managers(&self) -> Result<(i32, i32), NativeConfigError> {
+    pub fn register_context_managers(&self) -> Result<(i32, i32, i32, i32), NativeConfigError> {
         let mesh = self.register(
             "mesh_context_manager",
             NativeConfigValue::empty_tuple(),
@@ -547,7 +547,25 @@ impl ConfigNativeProvider {
                 include_in_jaxpr_eqn_ctx: true,
             },
         )?;
-        Ok((mesh, compute))
+        let metadata = self.register(
+            "xla_metadata_context_manager",
+            NativeConfigValue::none(),
+            ConfigMetadata {
+                include_in_jit_key: true,
+                include_in_trace_context: true,
+                ..ConfigMetadata::default()
+            },
+        )?;
+        let pallas = self.register(
+            "pallas_tpu_interpret_mode_context_manager",
+            NativeConfigValue::none(),
+            ConfigMetadata {
+                include_in_jit_key: true,
+                include_in_trace_context: true,
+                ..ConfigMetadata::default()
+            },
+        )?;
+        Ok((mesh, compute, metadata, pallas))
     }
 
     fn snapshot(&self, kind: SnapshotKind) -> Result<Vec<NativeConfigValue>, NativeConfigError> {

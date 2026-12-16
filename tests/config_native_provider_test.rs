@@ -682,11 +682,13 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         "'standard' is not a valid ExplicitX64Mode"
     );
 
-    let (mesh_context_id, compute_context_id) = provider
+    let (mesh_context_id, compute_context_id, metadata_context_id, pallas_context_id) = provider
         .register_context_managers()
         .expect("register pinned native context-manager defaults");
     let mesh_context = provider.get(mesh_context_id).unwrap();
     let compute_context = provider.get(compute_context_id).unwrap();
+    let metadata_context = provider.get(metadata_context_id).unwrap();
+    let pallas_context = provider.get(pallas_context_id).unwrap();
     assert_eq!(
         mesh_context.identity(),
         NativeConfigValue::empty_tuple().identity()
@@ -695,26 +697,44 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         compute_context.identity(),
         NativeConfigValue::none().identity()
     );
-    assert!(
-        provider
-            .jit_config_names()
-            .unwrap()
-            .iter()
-            .any(|name| name == "mesh_context_manager")
+    assert_eq!(
+        metadata_context.identity(),
+        NativeConfigValue::none().identity()
     );
-    assert!(
-        provider
-            .trace_context_names()
-            .unwrap()
-            .iter()
-            .any(|name| name == "compute_on_context_manager")
+    assert_eq!(
+        pallas_context.identity(),
+        NativeConfigValue::none().identity()
     );
-    assert!(
-        provider
-            .jaxpr_eqn_ctx_names()
-            .unwrap()
+    let suffix = [
+        "mesh_context_manager",
+        "compute_on_context_manager",
+        "xla_metadata_context_manager",
+        "pallas_tpu_interpret_mode_context_manager",
+    ];
+    let mut jit_expected = vec![
+        "jax_explicit_x64_dtypes",
+        "jax_numpy_dtype_promotion",
+        "jax_enable_x64",
+        "native_config_state",
+    ];
+    jit_expected.extend(suffix.iter().copied());
+    let jit_names = provider.jit_config_names().unwrap();
+    assert_eq!(
+        jit_names,
+        jit_expected
             .iter()
-            .any(|name| name == "compute_on_context_manager")
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(provider.trace_context_names().unwrap(), jit_names);
+    let mut eqn_expected = vec!["native_config_state"];
+    eqn_expected.push("compute_on_context_manager");
+    assert_eq!(
+        provider.jaxpr_eqn_ctx_names().unwrap(),
+        eqn_expected
+            .iter()
+            .map(|name| (*name).to_owned())
+            .collect::<Vec<_>>()
     );
 
     let user_default = NativeConfigValue::string("user-default");
