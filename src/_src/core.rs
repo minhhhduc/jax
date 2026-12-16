@@ -5,7 +5,9 @@
 //! and abstract values are provider frontiers, not eager Rust fallbacks.
 
 use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, HashMap, HashSet};
+use std::cell::{Cell, RefCell};
+use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
 use std::hash::{Hash, Hasher};
@@ -19,13 +21,13 @@ use super::config::{
     Config, ConfigError, ConfigMetadata, NativeConfigProvider, NativeSlot, State, StateOptions,
 };
 use super::deprecations::python_repr;
-use super::dtypes::{DType, DTypeKind, short_dtype_name};
 pub use super::effects::Effects;
 use super::effects::{
-    DimensionOwnerError, DimensionOwnerErrorClass, Effect, EffectValue, OwnedDimensionValue,
-    ShapeDim,
+    DimensionOwnerError, DimensionOwnerErrorClass, Effect, OwnedDimensionValue, ShapeDim,
 };
 use super::linear_util::{DebugInfo, DebugInfoReplacement};
+use super::pretty_printer::{self as pp, Doc};
+use super::tree_util::{PyTreeAuxValue, PyTreeTuple};
 pub use jax_macros::dataclass;
 
 /// An owned value passed through an abstract-value provider boundary.
@@ -132,10 +134,6 @@ impl Error for CoreIrError {
 /// The object-safe provider hooks for an abstract value. Source self-defaults
 /// live on [`AbstractValueRef`] so identity is enforced by the shared handle.
 pub trait AbstractValue: Send + Sync {
-    fn as_any(&self) -> Option<&dyn Any> {
-        None
-    }
-
     fn concrete_type_id(&self) -> Option<TypeId> {
         None
     }
@@ -163,6 +161,36 @@ pub trait AbstractValue: Send + Sync {
     /// Return `Some` only when a concrete provider changes weak-type metadata;
     /// `None` selects the source identity-preserving no-op on the handle.
     fn update_weak_type(&self, _weak_type: bool) -> Option<AbstractValueRef> {
+        None
+    }
+
+    /// Fields compared by the source `cmp_shape_shd_mat_memsp`.
+    ///
+    /// Provider avals that carry no shaped-array view return `None` and fall
+    /// back to the rendered short form.
+    fn comparison(&self) -> Option<AvalComparison> {
+        None
+    }
+
+    /// Source `weak_type`: only shaped avals answer; others raise
+    /// `AttributeError` like the source `hasattr` guard.
+    fn weak_type(&self) -> Option<bool> {
+        None
+    }
+
+    /// Source ref `typematch` branch: the inner aval and its memory space.
+    fn ref_parts(&self) -> Option<(AbstractValueRef, Option<MemorySpace>)> {
+        None
+    }
+
+    /// Ref-kind metadata carried by an `AbstractRef`.
+    fn ref_kind(&self) -> Option<CoreIrValue> {
+        None
+    }
+
+    /// Dimensions of a dynamic-shape aval: static dimensions are `BigInt`
+    /// values, dynamic ones are provider handles.
+    fn dynamic_shape(&self) -> Option<Vec<CoreIrValue>> {
         None
     }
 
@@ -272,6 +300,18 @@ pub struct FlatTreeValues {
 #[derive(Clone)]
 pub struct AbstractValueRef(Arc<dyn AbstractValue>);
 
+/// The static fields compared by the source `cmp_shape_shd_mat_memsp`.
+#[derive(Clone, Debug)]
+pub struct AvalComparison {
+    pub shape: Vec<BigInt>,
+    pub dtype: DType,
+    pub weak_type: bool,
+    pub memory_space: MemorySpace,
+    pub manual_axis_type: Option<CoreIrValue>,
+    pub layout: Option<CoreIrValue>,
+    pub sharding: Option<CoreIrValue>,
+}
+
 impl AbstractValueRef {
     pub fn new<A>(value: A) -> Self
     where
@@ -284,10 +324,6 @@ impl AbstractValueRef {
         Self(value)
     }
 
-    pub fn downcast_ref<T: Any>(&self) -> Option<&T> {
-        self.0.as_any()?.downcast_ref::<T>()
-    }
-
     pub fn ptr_eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
@@ -298,6 +334,31 @@ impl AbstractValueRef {
 
     pub fn concrete_type_id(&self) -> Option<TypeId> {
         self.0.concrete_type_id()
+    }
+
+    pub fn comparison(&self) -> Option<AvalComparison> {
+        self.0.comparison()
+    }
+
+    pub fn weak_type(&self) -> Option<bool> {
+        self.0.weak_type()
+    }
+
+    pub fn ref_parts(&self) -> Option<(AbstractValueRef, Option<MemorySpace>)> {
+        self.0.ref_parts()
+    }
+
+    pub fn ref_kind(&self) -> Option<CoreIrValue> {
+        self.0.ref_kind()
+    }
+
+    pub fn dynamic_shape(&self) -> Option<Vec<CoreIrValue>> {
+        self.0.dynamic_shape()
+    }
+
+    /// Source `source_repr` for aval diagnostics.
+    pub fn source_repr(&self) -> Result<String, SourceError> {
+        self.0.source_repr()
     }
 
     pub fn is_high(&self) -> bool {
@@ -358,10 +419,6 @@ impl AbstractValueRef {
         mesh_axis_types: bool,
     ) -> Result<String, SourceError> {
         self.0.str_short(short_dtypes, mesh_axis_types)
-    }
-
-    pub fn source_repr(&self) -> Result<String, SourceError> {
-        self.0.source_repr()
     }
 
     pub fn dec_rank(&self, size: usize, spec: &dyn Any) -> Result<Self, CoreIrError> {
@@ -703,6 +760,7 @@ pub fn gensym() -> GensymConstructor {
 /// Source error classes used by core's dynamic protocols.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
 pub enum SourceErrorClass {
+    Exception,
     TypeError,
     IndexError,
     ValueError,
@@ -712,10 +770,13 @@ pub enum SourceErrorClass {
     KeyError,
     NotImplementedError,
     JaxTypeError,
+    JaxIndexError,
     JaxprTypeError,
     UnexpectedTracerError,
     ConcretizationTypeError,
     TracerIntegerConversionError,
+    SpecMatchError,
+    InconclusiveDimensionOperation,
     AttributeError,
     ProviderError,
     AssertionError,
@@ -763,7 +824,7 @@ pub fn escaped_tracer_error(
     if let Some(detail) = detail.filter(|text| !text.is_empty()) {
         msg.push_str(&format!("\nDetail: {detail}"));
     }
-    SourceError::new(SourceErrorClass::UnexpectedTracerError, msg)
+    crate::_src::errors::unexpected_tracer_error(msg)
 }
 
 /// An error from a source protocol, retaining its class and cause.
@@ -939,6 +1000,34 @@ struct LiteralInner {
     aval: AbstractValueRef,
 }
 
+/// Source `Literal.pretty_print`'s scalar branch: scalars print their value,
+/// non-scalar host values print `[...]`.
+fn scalar_literal_repr(value: &CoreIrValue) -> String {
+    let any = &**value as &dyn Any;
+    if let Some(flag) = any.downcast_ref::<bool>() {
+        return if *flag { "True" } else { "False" }.to_owned();
+    }
+    if let Some(number) = any.downcast_ref::<i64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<i32>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<u64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<usize>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<f64>() {
+        return format_python_float(*number);
+    }
+    if let Some(text) = any.downcast_ref::<String>() {
+        return text.clone();
+    }
+    "[...]".to_owned()
+}
+
 impl Literal {
     pub fn new(val: CoreIrValue, aval: AbstractValueRef) -> Self {
         Self {
@@ -952,6 +1041,23 @@ impl Literal {
 
     pub fn aval(&self) -> AbstractValueRef {
         self.inner.aval.clone()
+    }
+
+    /// Source `Literal.pretty_print`.
+    pub fn pretty_print<C>(&self, _context: &C, print_dtype: bool) -> Result<String, SourceError>
+    where
+        C: VarNameContext + ?Sized,
+    {
+        let val_str = scalar_literal_repr(&self.val());
+        if print_dtype {
+            Ok(format!("{val_str}:{}", self.aval().str_short(true, false)?))
+        } else {
+            Ok(val_str)
+        }
+    }
+
+    pub fn try_repr(&self) -> Result<String, SourceError> {
+        Ok(scalar_literal_repr(&self.val()))
     }
 
     pub fn same_identity(&self, other: &Self) -> bool {
@@ -5018,6 +5124,11 @@ impl Jaxpr {
         })
     }
 
+    /// Source object identity (`id(jaxpr)`), used by shared-jaxpr printing.
+    pub fn allocation_id(&self) -> usize {
+        Arc::as_ptr(&self.inner) as usize
+    }
+
     pub fn all_invars(&self) -> SharedList<Var> {
         self.inner.all_invars.clone()
     }
@@ -6329,6 +6440,17 @@ pub enum MemorySpace {
     Any,
 }
 
+impl std::fmt::Display for MemorySpace {
+    /// Source `MemorySpace.__repr__` (f-strings use it through `str`).
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Device => "MemorySpace.Device",
+            Self::Host => "MemorySpace.Host",
+            Self::Any => "MemorySpace.Any",
+        })
+    }
+}
+
 /// Provider-owned memory-kind values may be non-string, as in the source's
 /// dynamically typed custom `memory_kind` attribute.
 pub trait MemoryKindValue: Clone {
@@ -6416,72 +6538,1106 @@ fn invalid_memory_space<S: MemorySpaceValue>(memory_space: &S) -> CoreError {
     }
 }
 
-/// Source `ManualAxisType`: tracks varying/unreduced/reduced manual mesh axis names.
-#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
-pub struct ManualAxisType {
-    pub varying: Vec<String>,
-    pub unreduced: Vec<String>,
-    pub reduced: Vec<String>,
+// ---------------------------------------------------------------------------
+// Jaxpr pretty printing (`pp_*`)
+// ---------------------------------------------------------------------------
+
+/// Source `_encode_digits_alphabetic`: `0 -> a`, `25 -> z`, `26 -> ba`, `-1 -> *`.
+pub fn encode_digits_alphabetic(n: i64) -> String {
+    if n == -1 {
+        return "*".to_owned();
+    }
+    let mut n = n;
+    let mut out = String::new();
+    while out.is_empty() || n != 0 {
+        let digit = n.rem_euclid(26);
+        n = n.div_euclid(26);
+        out.insert(0, char::from(b'a' + digit as u8));
+    }
+    out
 }
 
-impl ManualAxisType {
-    pub fn empty() -> Self {
-        Self::default()
-    }
+/// Source `JaxprPpSettings`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct JaxprPpSettings {
+    pub print_shapes: bool,
+    pub source_info: bool,
+    pub name_stack: bool,
+    pub custom_pp_eqn_rules: bool,
+    pub print_effects: bool,
+}
 
-    pub fn is_empty(&self) -> bool {
-        self.varying.is_empty() && self.unreduced.is_empty() && self.reduced.is_empty()
-    }
-
-    pub fn to_ct_mat(&self) -> Self {
+impl Default for JaxprPpSettings {
+    fn default() -> Self {
         Self {
-            varying: self.varying.clone(),
-            unreduced: self.reduced.clone(),
-            reduced: self.unreduced.clone(),
+            print_shapes: true,
+            source_info: false,
+            name_stack: false,
+            custom_pp_eqn_rules: true,
+            print_effects: false,
         }
     }
 }
 
-/// Source `primal_dtype_to_tangent_dtype`: non-inexact primal dtypes map to `float0`.
-pub fn primal_dtype_to_tangent_dtype(dtype: DType) -> DType {
-    match dtype.kind() {
-        DTypeKind::RealFloating | DTypeKind::ComplexFloating | DTypeKind::Float0 => dtype,
-        _ => DType::Float0,
+impl JaxprPpSettings {
+    pub fn with_source_info(mut self, value: bool) -> Self {
+        self.source_info = value;
+        self
+    }
+
+    pub fn with_print_shapes(mut self, value: bool) -> Self {
+        self.print_shapes = value;
+        self
+    }
+
+    pub fn with_name_stack(mut self, value: bool) -> Self {
+        self.name_stack = value;
+        self
+    }
+
+    pub fn with_custom_pp_eqn_rules(mut self, value: bool) -> Self {
+        self.custom_pp_eqn_rules = value;
+        self
+    }
+
+    pub fn with_print_effects(mut self, value: bool) -> Self {
+        self.print_effects = value;
+        self
     }
 }
 
-/// Source `ShapedArray`: concrete-shape/dtype abstract array value.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+/// Source `JaxprPpContext`: globally unique variable names within nested Jaxprs.
+#[derive(Default)]
+pub struct JaxprPpContext {
+    var_names: RefCell<HashMap<usize, String>>,
+    next_fresh: Cell<i64>,
+    shared_jaxpr_names: RefCell<HashSet<String>>,
+    shared_jaxprs: RefCell<HashMap<usize, String>>,
+}
+
+impl JaxprPpContext {
+    /// Source `__init__`; `var_names` pre-populates renamed variables
+    /// (for example the `_` names from [`dropvars`]).
+    pub fn new(var_names: Option<HashMap<usize, String>>) -> Self {
+        Self {
+            var_names: RefCell::new(var_names.unwrap_or_default()),
+            next_fresh: Cell::new(0),
+            shared_jaxpr_names: RefCell::new(HashSet::new()),
+            shared_jaxprs: RefCell::new(HashMap::new()),
+        }
+    }
+
+    fn fresh_name(&self) -> String {
+        loop {
+            let index = self.next_fresh.get();
+            self.next_fresh.set(index + 1);
+            let name = encode_digits_alphabetic(index);
+            if !self.shared_jaxpr_names.borrow().contains(&name) {
+                return name;
+            }
+        }
+    }
+
+    /// Source `suggest_same_var_names`: alias fresh variables to printed names.
+    pub fn suggest_same_var_names(
+        &self,
+        for_vars: &[Atom],
+        like_vars: &[Atom],
+    ) -> Result<(), SourceError> {
+        if for_vars.len() != like_vars.len() {
+            // The mismatch can happen when printing an invalid Jaxpr.
+            return Ok(());
+        }
+        let mut used_like_vars: HashSet<usize> = HashSet::new();
+        for (for_var, like_var) in for_vars.iter().zip(like_vars.iter()) {
+            let (Atom::Var(for_var), Atom::Var(like_var)) = (for_var, like_var) else {
+                continue;
+            };
+            if used_like_vars.contains(&like_var.allocation_id())
+                || self
+                    .var_names
+                    .borrow()
+                    .contains_key(&for_var.allocation_id())
+            {
+                continue;
+            }
+            used_like_vars.insert(like_var.allocation_id());
+            let name = like_var.pretty_print(self, true)?;
+            self.var_names
+                .borrow_mut()
+                .insert(for_var.allocation_id(), name);
+        }
+        Ok(())
+    }
+
+    /// Record a shared (hoisted) jaxpr name.
+    pub fn add_shared_jaxpr(&self, jaxpr: &Jaxpr, name: &str) {
+        self.shared_jaxpr_names.borrow_mut().insert(name.to_owned());
+        self.shared_jaxprs
+            .borrow_mut()
+            .insert(jaxpr.allocation_id(), name.to_owned());
+    }
+
+    /// Source `shared_jaxprs.get(jaxpr)`.
+    pub fn shared_jaxpr_name(&self, jaxpr: &Jaxpr) -> Option<String> {
+        self.shared_jaxprs
+            .borrow()
+            .get(&jaxpr.allocation_id())
+            .cloned()
+    }
+
+    pub fn has_shared_jaxpr_names(&self) -> bool {
+        !self.shared_jaxpr_names.borrow().is_empty()
+    }
+}
+
+impl VarNameContext for JaxprPpContext {
+    fn var_name(&self, var: &Var) -> Result<String, SourceError> {
+        let id = var.allocation_id();
+        if let Some(name) = self.var_names.borrow().get(&id) {
+            return Ok(name.clone());
+        }
+        let name = self.fresh_name();
+        self.var_names.borrow_mut().insert(id, name.clone());
+        Ok(name)
+    }
+}
+
+/// Source `_dropvars`: map never-used variables to `_`.
+pub fn dropvars(jaxpr: &Jaxpr) -> HashMap<usize, String> {
+    let mut varnames: HashMap<usize, String> = HashMap::new();
+    let mut used: HashSet<usize> = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .iter()
+        .filter_map(|atom| match atom {
+            Atom::Var(v) => Some(v.allocation_id()),
+            Atom::Literal(_) => None,
+        })
+        .collect();
+    let eqns = jaxpr
+        .eqns()
+        .read()
+        .expect("Jaxpr eqns lock poisoned")
+        .clone();
+    for eqn in eqns.iter().rev() {
+        for v in eqn
+            .outvars()
+            .read()
+            .expect("eqn outvars lock poisoned")
+            .iter()
+        {
+            if !used.contains(&v.allocation_id()) {
+                varnames.insert(v.allocation_id(), "_".to_owned());
+            }
+        }
+        for atom in eqn
+            .invars()
+            .read()
+            .expect("eqn invars lock poisoned")
+            .iter()
+        {
+            if let Atom::Var(v) = atom {
+                used.insert(v.allocation_id());
+            }
+        }
+    }
+    varnames
+}
+
+/// Source `pp_aval`.
+pub fn pp_aval(a: &AbstractValueRef) -> Result<String, SourceError> {
+    a.str_short(true, false)
+}
+
+/// Source `pp_var`.
+pub fn pp_var(
+    v: &Atom,
+    context: &JaxprPpContext,
+    print_literal_dtype: bool,
+    is_binder: bool,
+) -> Result<Doc, SourceError> {
+    let name = match v {
+        Atom::Var(var) => var.pretty_print(context, print_literal_dtype)?,
+        Atom::Literal(literal) => literal.pretty_print(context, print_literal_dtype)?,
+    };
+    match v {
+        Atom::Var(var) if !var.is_drop_var() => Ok(if is_binder {
+            pp::text(name.clone(), None, Some(format!("v_{name}")), None)
+        } else {
+            pp::text(name.clone(), None, None, Some(format!("#v_{name}")))
+        }),
+        _ => Ok(pp::text(name, None, None, None)),
+    }
+}
+
+/// Source `pp_vars`.
+pub fn pp_vars(
+    vs: &[Atom],
+    context: &JaxprPpContext,
+    separator: &str,
+    print_shapes: bool,
+    is_binder: bool,
+) -> Result<Doc, SourceError> {
+    let separator_doc = pp::text(
+        if separator.is_empty() {
+            String::new()
+        } else {
+            separator.to_owned()
+        },
+        None,
+        None,
+        None,
+    );
+    let sep = separator_doc.add(&pp::group(pp::brk(" ")));
+    let mut docs = Vec::with_capacity(vs.len());
+    for v in vs {
+        let var_doc = pp_var(v, context, true, is_binder)?;
+        if print_shapes {
+            let aval = pp_aval(&v.aval())?;
+            docs.push(var_doc.add(&pp::type_annotation(pp::text(
+                format!(":{aval}"),
+                None,
+                None,
+                None,
+            ))));
+        } else {
+            docs.push(var_doc);
+        }
+    }
+    Ok(pp::nest(2, pp::group(pp::join(sep, docs))))
+}
+
+/// Source `str(v)` for a parameter value.
+///
+/// Parameter values are opaque handles, so this renders the common scalar and
+/// text cases and reports an opaque placeholder otherwise.
+fn param_value_str(value: &CoreIrValue) -> String {
+    let any = &**value as &dyn Any;
+    if let Some(text) = any.downcast_ref::<String>() {
+        return text.clone();
+    }
+    if let Some(text) = any.downcast_ref::<&'static str>() {
+        return (*text).to_owned();
+    }
+    if let Some(flag) = any.downcast_ref::<bool>() {
+        return if *flag { "True" } else { "False" }.to_owned();
+    }
+    if let Some(number) = any.downcast_ref::<i64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<i32>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<u64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<usize>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<f64>() {
+        return format_python_float(*number);
+    }
+    if let Some(value) = any.downcast_ref::<PyTreeAuxValue>() {
+        return value.repr_str();
+    }
+    "<value>".to_owned()
+}
+
+/// Python `str(float)` for the common finite cases.
+fn format_python_float(value: f64) -> String {
+    if value.is_nan() {
+        return "nan".to_owned();
+    }
+    if value.is_infinite() {
+        return if value.is_sign_negative() {
+            "-inf".to_owned()
+        } else {
+            "inf".to_owned()
+        };
+    }
+    if value.fract() == 0.0 && value.abs() < 1e16 {
+        return format!("{value:.1}");
+    }
+    format!("{value}")
+}
+
+/// Source `re.sub(r" at 0x([0-9a-fA-F]+)", mask)` for parameter rendering.
+fn mask_addresses(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let bytes = text.as_bytes();
+    let mut index = 0;
+    while index < bytes.len() {
+        if text[index..].starts_with(" at 0x") {
+            out.push_str(" at 0x");
+            index += " at 0x".len();
+            while index < bytes.len() && bytes[index].is_ascii_hexdigit() {
+                out.push('X');
+                index += 1;
+            }
+        } else {
+            let ch = text[index..].chars().next().expect("non-empty");
+            out.push(ch);
+            index += ch.len_utf8();
+        }
+    }
+    out
+}
+
+/// Source `pp_kv_pair`.
+pub fn pp_kv_pair(
+    k: &str,
+    v: &CoreIrValue,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let any = &**v as &dyn Any;
+    let value_doc = if let Some(tuple) = any.downcast_ref::<JaxprTuple>()
+        && tuple
+            .items()
+            .iter()
+            .all(|item| (&**item as &dyn Any).is::<Jaxpr>())
+    {
+        let jaxprs = tuple
+            .items()
+            .iter()
+            .map(|item| {
+                (&**item as &dyn Any)
+                    .downcast_ref::<Jaxpr>()
+                    .cloned()
+                    .expect("checked above")
+            })
+            .collect::<Vec<_>>();
+        pp_jaxprs(&jaxprs, context, settings)?
+    } else if let Some(jaxpr) = any.downcast_ref::<Jaxpr>() {
+        pp_jaxpr(jaxpr, context, settings)?
+    } else if let Some(doc) = any.downcast_ref::<Doc>() {
+        doc.clone()
+    } else {
+        pp::text(mask_addresses(&param_value_str(v)), None, None, None)
+    };
+    Ok(pp::text(format!("{k}="), None, None, None).add(&value_doc))
+}
+
+/// Source `pp_kv_pairs`.
+pub fn pp_kv_pairs(
+    kv_pairs: &[(String, CoreIrValue)],
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    if kv_pairs.is_empty() {
+        return Ok(pp::nil());
+    }
+    let mut docs = Vec::with_capacity(kv_pairs.len());
+    for (k, v) in kv_pairs {
+        docs.push(pp_kv_pair(k, v, context, settings)?);
+    }
+    Ok(pp::group(pp::concat(vec![
+        pp::nest(
+            2,
+            pp::concat(vec![
+                pp::text("[", None, None, None),
+                pp::brk(""),
+                pp::join(pp::brk(" "), docs),
+            ]),
+        ),
+        pp::brk(""),
+        pp::text("]", None, None, None),
+    ])))
+}
+
+/// Source `CustomPpEqnRule`.
+pub type CustomPpEqnRule = Arc<
+    dyn Fn(&JaxprEqn, &JaxprPpContext, &JaxprPpSettings) -> Result<Doc, SourceError> + Send + Sync,
+>;
+
+/// Source `PpSubjaxprsRule`.
+pub type PpSubjaxprsRule =
+    Arc<dyn Fn(&JaxprEqn) -> Result<Vec<(Option<String>, Jaxpr)>, SourceError> + Send + Sync>;
+
+static PP_EQN_RULES: OnceLock<RwLock<HashMap<usize, CustomPpEqnRule>>> = OnceLock::new();
+static PP_SUBJAXPRS_RULES: OnceLock<RwLock<HashMap<usize, PpSubjaxprsRule>>> = OnceLock::new();
+
+fn pp_eqn_rules() -> &'static RwLock<HashMap<usize, CustomPpEqnRule>> {
+    PP_EQN_RULES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn pp_subjaxprs_rules() -> &'static RwLock<HashMap<usize, PpSubjaxprsRule>> {
+    PP_SUBJAXPRS_RULES.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+/// Source `pp_eqn_rules[primitive] = rule`.
+pub fn register_pp_eqn_rule(primitive: &Primitive, rule: CustomPpEqnRule) {
+    pp_eqn_rules()
+        .write()
+        .expect("pp_eqn_rules lock poisoned")
+        .insert(primitive.allocation_id(), rule);
+}
+
+pub fn get_pp_eqn_rule(primitive: &PrimitiveRef) -> Option<CustomPpEqnRule> {
+    pp_eqn_rules()
+        .read()
+        .expect("pp_eqn_rules lock poisoned")
+        .get(&primitive.allocation_id())
+        .cloned()
+}
+
+/// Source `pp_subjaxprs_rules[primitive] = rule`.
+pub fn register_pp_subjaxprs_rule(primitive: &Primitive, rule: PpSubjaxprsRule) {
+    pp_subjaxprs_rules()
+        .write()
+        .expect("pp_subjaxprs_rules lock poisoned")
+        .insert(primitive.allocation_id(), rule);
+}
+
+pub fn get_pp_subjaxprs_rule(primitive: &PrimitiveRef) -> Option<PpSubjaxprsRule> {
+    pp_subjaxprs_rules()
+        .read()
+        .expect("pp_subjaxprs_rules lock poisoned")
+        .get(&primitive.allocation_id())
+        .cloned()
+}
+
+/// Source `eqn.source_info`, when the equation carries a source-info value.
+fn eqn_source_info(eqn: &JaxprEqn) -> Option<crate::_src::source_info_util::SourceInfo> {
+    let info = eqn.source_info();
+    (&*info as &dyn Any)
+        .downcast_ref::<crate::_src::source_info_util::SourceInfo>()
+        .cloned()
+}
+
+/// Source `_pp_subjaxprs`.
+pub fn pp_subjaxprs(
+    eqn: &JaxprEqn,
+    settings: &JaxprPpSettings,
+) -> Result<Vec<(Option<String>, Jaxpr)>, SourceError> {
+    if settings.custom_pp_eqn_rules
+        && let Some(rule) = get_pp_subjaxprs_rule(&eqn.primitive())
+    {
+        return rule(eqn);
+    }
+    let name = eqn
+        .params()
+        .read()
+        .expect("eqn params lock poisoned")
+        .get("name")
+        .and_then(|value| (&**value as &dyn Any).downcast_ref::<String>())
+        .cloned();
+    // TODO: keep an elaborate heuristic for name=, as in the source.
+    jaxprs_in_params(&eqn.params())
+        .map(|jaxpr| jaxpr.map(|jaxpr| (name.clone(), jaxpr)))
+        .collect::<Result<Vec<_>, _>>()
+}
+
+/// Source `_pp_eqn`.
+pub fn pp_eqn_with(
+    eqn: &JaxprEqn,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+    params: Option<Vec<String>>,
+    name: Option<&str>,
+) -> Result<Doc, SourceError> {
+    let source_info = eqn_source_info(eqn);
+    // Source `source_info_util.summarize` needs the traceback provider, which
+    // this port does not have; the name stack is the available source text.
+    let annotation = if settings.source_info {
+        source_info
+            .as_ref()
+            .map(|info| info.name_stack().to_string())
+    } else {
+        None
+    };
+    let param_names = params.unwrap_or_else(|| {
+        let map = eqn.params();
+        let guard = map.read().expect("eqn params lock poisoned");
+        let mut names: Vec<String> = guard.keys().cloned().collect();
+        names.sort();
+        names
+    });
+    let name_stack_annotation = if settings.name_stack {
+        source_info
+            .as_ref()
+            .map(|info| format!("[{}]", info.name_stack()))
+    } else {
+        None
+    };
+    let outvars = eqn
+        .outvars()
+        .read()
+        .expect("eqn outvars lock poisoned")
+        .clone();
+    let invars = eqn
+        .invars()
+        .read()
+        .expect("eqn invars lock poisoned")
+        .clone();
+    let lhs = pp_vars(
+        &outvars.iter().cloned().map(Atom::Var).collect::<Vec<_>>(),
+        context,
+        "",
+        settings.print_shapes,
+        true,
+    )?;
+    let primitive_name = match name {
+        Some(name) => name.to_owned(),
+        None => eqn
+            .primitive()
+            .name()
+            .unwrap_or_else(|_| "<primitive>".to_owned()),
+    };
+    let mut rhs: Vec<Doc> = Vec::new();
+    rhs.push(pp::text(primitive_name, name_stack_annotation, None, None));
+    let params_map = eqn.params();
+    let param_guard = params_map.read().expect("eqn params lock poisoned");
+    let kv_pairs: Vec<(String, CoreIrValue)> = param_names
+        .iter()
+        .filter_map(|key| {
+            param_guard
+                .get(key)
+                .map(|value| (key.clone(), Arc::clone(value)))
+        })
+        .collect();
+    drop(param_guard);
+    rhs.push(pp_kv_pairs(&kv_pairs, context, settings)?);
+    rhs.push(pp::text(" ", None, None, None).add(&pp_vars(&invars, context, "", false, false)?));
+    if outvars.is_empty() {
+        Ok(pp::concat(rhs))
+    } else {
+        let mut docs = vec![lhs, pp::text(" = ", annotation, None, None)];
+        docs.extend(rhs);
+        Ok(pp::concat(docs))
+    }
+}
+
+/// Source `_pp_eqn`.
+pub fn pp_eqn_default(
+    eqn: &JaxprEqn,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    pp_eqn_with(eqn, context, settings, None, None)
+}
+
+/// Source `pp_eqn`.
+pub fn pp_eqn(
+    eqn: &JaxprEqn,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let rule = if settings.custom_pp_eqn_rules {
+        get_pp_eqn_rule(&eqn.primitive())
+    } else {
+        None
+    };
+    let doc = match rule {
+        Some(rule) => rule(eqn, context, settings)?,
+        None => pp_eqn_default(eqn, context, settings)?,
+    };
+    Ok(
+        match eqn_source_info(eqn).and_then(|info| info.traceback().cloned()) {
+            Some(traceback) => pp::source_map(doc, traceback),
+            None => doc,
+        },
+    )
+}
+
+/// Source `pp_eqns`.
+pub fn pp_eqns(
+    eqns: &[JaxprEqn],
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let mut docs = Vec::with_capacity(eqns.len());
+    for eqn in eqns {
+        docs.push(pp_eqn(eqn, context, settings)?);
+    }
+    Ok(pp::join(pp::brk("; "), docs))
+}
+
+/// Source `pp_effect`.
+pub fn pp_effect(effect: &crate::_src::effects::EffectValue) -> Doc {
+    pp::text(effect.to_string(), None, None, None)
+}
+
+/// Source `pp_jaxpr_skeleton`.
+pub fn pp_jaxpr_skeleton(
+    jaxpr: &Jaxpr,
+    eqns_fn: &dyn Fn() -> Result<Doc, SourceError>,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let constvars: Vec<Atom> = jaxpr
+        .constvars()
+        .read()
+        .expect("Jaxpr constvars lock poisoned")
+        .iter()
+        .cloned()
+        .map(Atom::Var)
+        .collect();
+    let invars: Vec<Atom> = jaxpr
+        .invars()
+        .read()
+        .expect("Jaxpr invars lock poisoned")
+        .iter()
+        .cloned()
+        .map(Atom::Var)
+        .collect();
+    let constvars_doc = pp_vars(&constvars, context, "", settings.print_shapes, true)?;
+    let invars_doc = pp_vars(&invars, context, "", settings.print_shapes, true)?;
+    let eqns_doc = eqns_fn()?;
+    let outvars = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .clone();
+    let outvars_doc = pp::concat(vec![
+        pp::text("(", None, None, None),
+        pp_vars(&outvars, context, ",", false, false)?,
+        pp::text(
+            if outvars.len() == 1 { ",)" } else { ")" },
+            None,
+            None,
+            None,
+        ),
+    ]);
+    let mut effect_docs: Vec<Doc> = Vec::new();
+    if settings.print_effects {
+        effect_docs.push(pp::text(" : { ", None, None, None));
+        for (index, effect) in jaxpr.effects().iter().enumerate() {
+            if index > 0 {
+                effect_docs.push(pp::text(", ", None, None, None));
+            }
+            effect_docs.push(pp_effect(effect));
+        }
+        effect_docs.push(pp::text(" }", None, None, None));
+    }
+    let body = pp::group(pp::nest(
+        2,
+        pp::concat(vec![
+            pp::text("{ ", None, None, None),
+            pp::keyword(pp::text("lambda ", None, None, None)),
+            constvars_doc,
+            pp::text("; ", None, None, None),
+            invars_doc,
+            pp::text(". ", None, None, None),
+            pp::keyword(pp::text("let", None, None, None)),
+            pp::nest(2, pp::brk(" ").add(&eqns_doc)),
+            pp::brk(" "),
+            pp::keyword(pp::text("in ", None, None, None)),
+            outvars_doc,
+            pp::concat(effect_docs),
+        ]),
+    ));
+    Ok(body.add(&pp::text(" }", None, None, None)))
+}
+
+/// Source `pp_shared_jaxpr`.
+pub fn pp_shared_jaxpr(
+    name: &str,
+    jaxpr: &Jaxpr,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let eqns_fn = || {
+        let eqns = jaxpr
+            .eqns()
+            .read()
+            .expect("Jaxpr eqns lock poisoned")
+            .clone();
+        pp_eqns(&eqns, context, settings)
+    };
+    let skeleton = pp_jaxpr_skeleton(jaxpr, &eqns_fn, context, settings)?;
+    Ok(pp::concat(vec![
+        pp::text("let ", None, None, None),
+        pp::text(name, None, Some(format!("g_{name}")), None),
+        pp::text(" = ", None, None, None),
+        skeleton,
+        pp::text(" in", None, None, None),
+        pp::brk(" "),
+    ]))
+}
+
+/// Source `pp_jaxpr`.
+pub fn pp_jaxpr(
+    jaxpr: &Jaxpr,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    if let Some(name) = context.shared_jaxpr_name(jaxpr) {
+        return Ok(pp::text(
+            name.clone(),
+            None,
+            None,
+            Some(format!("#g_{name}")),
+        ));
+    }
+    let eqns_fn = || {
+        let eqns = jaxpr
+            .eqns()
+            .read()
+            .expect("Jaxpr eqns lock poisoned")
+            .clone();
+        pp_eqns(&eqns, context, settings)
+    };
+    pp_jaxpr_skeleton(jaxpr, &eqns_fn, context, settings)
+}
+
+/// Source `pp_jaxprs`.
+pub fn pp_jaxprs(
+    jaxprs: &[Jaxpr],
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let mut docs = Vec::with_capacity(jaxprs.len());
+    for jaxpr in jaxprs {
+        docs.push(pp_jaxpr(jaxpr, context, settings)?);
+    }
+    Ok(pp::group(pp::concat(vec![
+        pp::nest(
+            2,
+            pp::concat(vec![
+                pp::text("(", None, None, None),
+                pp::brk(""),
+                pp::join(pp::brk(" "), docs),
+            ]),
+        ),
+        pp::brk(""),
+        pp::text(")", None, None, None),
+    ])))
+}
+
+/// Source `pp_jaxpr_eqn_range`.
+pub fn pp_jaxpr_eqn_range(
+    jaxpr: &Jaxpr,
+    lo: usize,
+    hi: usize,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let eqns = jaxpr
+        .eqns()
+        .read()
+        .expect("Jaxpr eqns lock poisoned")
+        .clone();
+    let eqn_count = eqns.len();
+    let lo = lo.min(eqn_count);
+    let hi = hi.min(eqn_count).max(lo);
+    let slice: Vec<JaxprEqn> = eqns[lo..hi].to_vec();
+    let eqns_fn = || {
+        let mut docs: Vec<Doc> = Vec::new();
+        if slice.is_empty() && eqn_count != 0 {
+            docs.push(pp::text("...", None, None, None));
+        } else {
+            if lo != 0 {
+                docs.push(pp::text("...", None, None, None));
+            }
+            for eqn in &slice {
+                docs.push(pp_eqn(eqn, context, settings)?);
+            }
+            if hi != eqn_count {
+                docs.push(pp::text("...", None, None, None));
+            }
+        }
+        Ok(pp::join(pp::brk("; "), docs))
+    };
+    pp_jaxpr_skeleton(jaxpr, &eqns_fn, context, settings)
+}
+
+/// Source `pp_toplevel_jaxpr`: hoist jaxprs printed more than once.
+pub fn pp_toplevel_jaxpr(
+    jaxpr_to_print: &Jaxpr,
+    settings: &JaxprPpSettings,
+) -> Result<Doc, SourceError> {
+    let context = JaxprPpContext::new(Some(dropvars(jaxpr_to_print)));
+
+    let mut names: HashMap<usize, String> = HashMap::new();
+    let mut jaxpr_counts: HashMap<usize, usize> = HashMap::new();
+    let mut jaxprs: HashMap<usize, Jaxpr> = HashMap::new();
+    // Source `Counter` insertion order: first-seen ids drive the hoisted
+    // definitions and the `jaxpr`/`jaxpr1` name allocation.
+    let mut discovery_order: Vec<usize> = Vec::new();
+    let root_id = jaxpr_to_print.allocation_id();
+    jaxprs.insert(root_id, jaxpr_to_print.clone());
+    let mut queue: VecDeque<Jaxpr> = VecDeque::new();
+    queue.push_back(jaxpr_to_print.clone());
+    while let Some(jaxpr) = queue.pop_front() {
+        let id = jaxpr.allocation_id();
+        if !jaxpr_counts.contains_key(&id) {
+            discovery_order.push(id);
+        }
+        *jaxpr_counts.entry(id).or_insert(0) += 1;
+        let eqns = jaxpr
+            .eqns()
+            .read()
+            .expect("Jaxpr eqns lock poisoned")
+            .clone();
+        if id != root_id && eqns.len() > 10 {
+            *jaxpr_counts.entry(id).or_insert(0) += 1;
+        }
+        for eqn in &eqns {
+            for (name, subjaxpr) in pp_subjaxprs(eqn, settings)? {
+                let sub_id = subjaxpr.allocation_id();
+                jaxprs.entry(sub_id).or_insert_with(|| subjaxpr.clone());
+                queue.push_back(subjaxpr.clone());
+                if let Some(name) = name {
+                    names
+                        .entry(sub_id)
+                        .or_insert_with(|| name.trim_matches(|c| c == '<' || c == '>').to_owned());
+                }
+            }
+        }
+    }
+
+    let mut name_counts: HashMap<String, usize> = HashMap::new();
+    let mut shared: Vec<(String, Jaxpr)> = Vec::new();
+    for id in &discovery_order {
+        let count = jaxpr_counts.get(id).copied().unwrap_or(0);
+        if count == 1 {
+            continue;
+        }
+        let mut name = names.get(id).cloned().unwrap_or_else(|| "jaxpr".to_owned());
+        match name_counts.get(&name).copied() {
+            Some(count) if count > 0 => {
+                name_counts.insert(name.clone(), count + 1);
+                name = format!("{name}{count}");
+                *name_counts.entry(name.clone()).or_insert(0) += 1;
+            }
+            _ => {
+                *name_counts.entry(name.clone()).or_insert(0) += 1;
+            }
+        }
+        context.add_shared_jaxpr(jaxprs.get(id).expect("collected jaxpr"), &name);
+        shared.push((name, jaxprs.get(id).expect("collected jaxpr").clone()));
+    }
+
+    let mut docs: Vec<Doc> = Vec::with_capacity(shared.len() + 1);
+    for (name, jaxpr) in &shared {
+        docs.push(pp_shared_jaxpr(name, jaxpr, &context, settings)?);
+    }
+    docs.push(pp_jaxpr(jaxpr_to_print, &context, settings)?);
+    Ok(pp::concat(docs))
+}
+
+// ---------------------------------------------------------------------------
+// Slice canonicalization
+// ---------------------------------------------------------------------------
+
+/// The source builtin `slice` object.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct PySliceSpec {
+    pub start: Option<BigInt>,
+    pub stop: Option<BigInt>,
+    pub step: Option<BigInt>,
+}
+
+impl PySliceSpec {
+    pub fn new(start: Option<BigInt>, stop: Option<BigInt>, step: Option<BigInt>) -> Self {
+        Self { start, stop, step }
+    }
+}
+
+/// Source `canonicalize_slice` for constant dimensions.
+///
+/// Symbolic dimensions require the shape-polymorphism operators, which are not
+/// ported; a symbolic axis size or bound reports the missing provider instead
+/// of guessing.
+pub fn canonicalize_slice(
+    slice: &PySliceSpec,
+    axis_size: &BigInt,
+) -> Result<(BigInt, BigInt, BigInt), CoreError> {
+    let zero = BigInt::from(0);
+    let one = BigInt::from(1);
+    let step = slice.step.clone().unwrap_or_else(|| one.clone());
+    if step == zero {
+        return Err(CoreError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "slice step cannot be zero",
+        )));
+    }
+    let step_gt_0 = step > zero;
+
+    let clamp_index = |i: &BigInt, which: &str| -> Result<BigInt, CoreError> {
+        debug_assert!(!which.is_empty());
+        let i_ge_0 = i >= &zero;
+        Ok(if i_ge_0 {
+            if step_gt_0 {
+                min_dim(axis_size, i)
+            } else {
+                min_dim(&(axis_size - &one), i)
+            }
+        } else if step_gt_0 {
+            max_dim(&zero, &(axis_size + i))
+        } else {
+            max_dim(&(-&one), &(axis_size + i))
+        })
+    };
+
+    let start = match &slice.start {
+        None => {
+            if step_gt_0 {
+                zero.clone()
+            } else {
+                axis_size - &one
+            }
+        }
+        Some(start) => clamp_index(start, "start")?,
+    };
+    let stop = match &slice.stop {
+        None => {
+            if step_gt_0 {
+                axis_size.clone()
+            } else {
+                -&one
+            }
+        }
+        Some(stop) => clamp_index(stop, "stop")?,
+    };
+    let gap = if step_gt_0 { step.clone() } else { -&step };
+    let distance = if step_gt_0 {
+        &stop - &start
+    } else {
+        &start - &stop
+    };
+    let numerator = max_dim(&zero, &(&distance + &gap - &one));
+    let slice_size = numerator / gap;
+    Ok((start, step, slice_size))
+}
+
+/// Source `min_dim` for constant dimensions.
+pub fn min_dim(d1: &BigInt, d2: &BigInt) -> BigInt {
+    if d1 <= d2 { d1.clone() } else { d2.clone() }
+}
+
+/// Source `max_dim` for constant dimensions.
+pub fn max_dim(d1: &BigInt, d2: &BigInt) -> BigInt {
+    if d1 >= d2 { d1.clone() } else { d2.clone() }
+}
+
+// ---------------------------------------------------------------------------
+// ShapedArray
+// ---------------------------------------------------------------------------
+
+use super::dtypes::{DType, DynDType, is_inexact, short_dtype_name};
+
+/// Source `ShapedArray`: the standard concrete abstract value.
+///
+/// Sharding is a provider-owned handle in this port; `None` is the source
+/// "unsharded / inferred" state. `str_short` therefore renders the dtype and
+/// shape only, without mesh/spec/axis-type suffixes.
+#[derive(Clone, Debug)]
 pub struct ShapedArray {
-    shape: Arc<[usize]>,
+    shape: Vec<BigInt>,
     dtype: DType,
     weak_type: bool,
+    sharding: Option<CoreIrValue>,
+    manual_axis_type: Option<CoreIrValue>,
     memory_space: MemorySpace,
-    manual_axis_type: ManualAxisType,
+    layout: Option<CoreIrValue>,
 }
 
 impl ShapedArray {
-    pub fn new(shape: impl IntoIterator<Item = usize>, dtype: DType, weak_type: bool) -> Self {
+    pub fn new(shape: Vec<BigInt>, dtype: DType, weak_type: bool) -> Self {
         Self {
-            shape: shape.into_iter().collect::<Vec<_>>().into(),
+            shape,
             dtype,
             weak_type,
+            sharding: None,
+            manual_axis_type: None,
             memory_space: MemorySpace::Device,
-            manual_axis_type: ManualAxisType::empty(),
+            layout: None,
         }
     }
 
-    pub fn with_memory_space(mut self, memory_space: MemorySpace) -> Self {
-        self.memory_space = memory_space;
-        self
+    /// Source `ShapedArray._create`: every field supplied explicitly.
+    pub fn new_with(
+        shape: Vec<BigInt>,
+        dtype: DType,
+        weak_type: bool,
+        sharding: Option<CoreIrValue>,
+        manual_axis_type: Option<CoreIrValue>,
+        memory_space: MemorySpace,
+        layout: Option<CoreIrValue>,
+    ) -> Self {
+        Self {
+            shape,
+            dtype,
+            weak_type,
+            sharding,
+            manual_axis_type,
+            memory_space,
+            layout,
+        }
     }
 
-    pub fn with_manual_axis_type(mut self, manual_axis_type: ManualAxisType) -> Self {
-        self.manual_axis_type = manual_axis_type;
-        self
+    /// Source `array_abstraction_level`.
+    pub const ARRAY_ABSTRACTION_LEVEL: u8 = 2;
+
+    pub fn memory_space(&self) -> MemorySpace {
+        self.memory_space
     }
 
-    pub fn shape(&self) -> &[usize] {
+    pub fn layout(&self) -> Option<&CoreIrValue> {
+        self.layout.as_ref()
+    }
+
+    /// Source `ndim`.
+    pub fn ndim(&self) -> usize {
+        self.shape.len()
+    }
+
+    /// Source `size`: zero when any dimension is a constant zero.
+    pub fn size(&self) -> BigInt {
+        if self.shape.iter().any(|dim| *dim == BigInt::from(0)) {
+            return BigInt::from(0);
+        }
+        self.shape.iter().product()
+    }
+
+    /// Source `_len`.
+    pub fn len(&self) -> Result<BigInt, CoreError> {
+        self.shape.first().cloned().ok_or_else(|| {
+            CoreError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "len() of unsized object",
+            ))
+        })
+    }
+
+    /// Source `__repr__`.
+    pub fn repr(&self) -> String {
+        let weak = if self.weak_type {
+            ", weak_type=True"
+        } else {
+            ""
+        };
+        format!("ShapedArray({}{weak})", self.short_str(false))
+    }
+
+    /// Source `__str__`.
+    pub fn str_value(&self) -> String {
+        let weak = if self.weak_type { "~" } else { "" };
+        format!("{weak}{}", self.short_str(false))
+    }
+
+    /// Source `to_tangent_aval`, returned as the concrete aval.
+    pub fn tangent_aval(&self) -> Self {
+        let dtype = match primal_dtype_to_tangent_dtype(&DynDType::Builtin(self.dtype)) {
+            DynDType::Builtin(dtype) => dtype,
+            DynDType::Extended(extended) => extended.rules.tangent_dtype,
+        };
+        Self::new_with(
+            self.shape.clone(),
+            dtype,
+            self.weak_type,
+            self.sharding.clone(),
+            self.manual_axis_type.clone(),
+            self.memory_space,
+            self.layout.clone(),
+        )
+    }
+
+    pub fn shape(&self) -> &[BigInt] {
         &self.shape
     }
 
@@ -6493,566 +7649,782 @@ impl ShapedArray {
         self.weak_type
     }
 
-    pub fn memory_space(&self) -> MemorySpace {
-        self.memory_space
+    pub fn sharding(&self) -> Option<&CoreIrValue> {
+        self.sharding.as_ref()
     }
 
-    pub fn manual_axis_type(&self) -> &ManualAxisType {
-        &self.manual_axis_type
+    pub fn manual_axis_type(&self) -> Option<&CoreIrValue> {
+        self.manual_axis_type.as_ref()
     }
 
-    pub fn mat(&self) -> &ManualAxisType {
-        &self.manual_axis_type
-    }
-
-    pub fn ndim(&self) -> usize {
-        self.shape.len()
-    }
-
-    pub fn size(&self) -> usize {
-        if self.shape.contains(&0) {
-            0
-        } else {
-            self.shape.iter().copied().product()
-        }
-    }
-
+    /// Source `update`: unspecified components keep their current value.
     pub fn update(
         &self,
-        shape: Option<Vec<usize>>,
+        shape: Option<Vec<BigInt>>,
         dtype: Option<DType>,
         weak_type: Option<bool>,
-        memory_space: Option<MemorySpace>,
-        manual_axis_type: Option<ManualAxisType>,
+        sharding: Option<Option<CoreIrValue>>,
     ) -> Self {
-        Self {
-            shape: shape
-                .map(Vec::into)
-                .unwrap_or_else(|| Arc::clone(&self.shape)),
-            dtype: dtype.unwrap_or(self.dtype),
-            weak_type: weak_type.unwrap_or(self.weak_type),
-            memory_space: memory_space.unwrap_or(self.memory_space),
-            manual_axis_type: manual_axis_type.unwrap_or_else(|| self.manual_axis_type.clone()),
-        }
+        Self::new_with(
+            shape.unwrap_or_else(|| self.shape.clone()),
+            dtype.unwrap_or(self.dtype),
+            weak_type.unwrap_or(self.weak_type),
+            sharding.unwrap_or_else(|| self.sharding.clone()),
+            self.manual_axis_type.clone(),
+            self.memory_space,
+            self.layout.clone(),
+        )
     }
 
-    pub fn update_weak_type(&self, weak_type: bool) -> Self {
-        self.update(None, None, Some(weak_type), None, None)
+    /// Source `update` for the option-carrying fields.
+    pub fn update_options(
+        &self,
+        memory_space: Option<MemorySpace>,
+        layout: Option<Option<CoreIrValue>>,
+        manual_axis_type: Option<Option<CoreIrValue>>,
+    ) -> Self {
+        Self::new_with(
+            self.shape.clone(),
+            self.dtype,
+            self.weak_type,
+            self.sharding.clone(),
+            manual_axis_type.unwrap_or_else(|| self.manual_axis_type.clone()),
+            memory_space.unwrap_or(self.memory_space),
+            layout.unwrap_or_else(|| self.layout.clone()),
+        )
     }
 
-    pub fn strip_weak_type(&self) -> Self {
-        self.update_weak_type(false)
-    }
-
-    pub fn str_short(&self, short_dtypes: bool, _mesh_axis_types: bool) -> String {
-        let dt_str = if short_dtypes {
+    /// Source `str_short` for the unsharded representation.
+    ///
+    /// Sharding/mesh/axis-type and layout suffixes need the unported sharding
+    /// layer; the non-default memory space suffix is included.
+    fn short_str(&self, short_dtypes: bool) -> String {
+        let dims: Vec<String> = self.shape.iter().map(ToString::to_string).collect();
+        let dtype = if short_dtypes {
             short_dtype_name(self.dtype)
         } else {
-            self.dtype.name().to_owned()
+            self.dtype.to_string().replace("void", "float0")
         };
-        let dt_str = dt_str.replace("void", "float0");
-        let shape_str = self
-            .shape
-            .iter()
-            .map(usize::to_string)
-            .collect::<Vec<_>>()
-            .join(",");
-        let ms_str = match self.memory_space {
+        let memory_space = match self.memory_space {
             MemorySpace::Device => String::new(),
             MemorySpace::Host => "<host>".to_owned(),
             MemorySpace::Any => "<any>".to_owned(),
         };
-        format!("{dt_str}{ms_str}[{shape_str}]")
-    }
-}
-
-impl fmt::Display for ShapedArray {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        if self.weak_type {
-            formatter.write_str("~")?;
-        }
-        formatter.write_str(&self.str_short(false, false))
+        format!("{dtype}{memory_space}[{}]", dims.join(","))
     }
 }
 
 impl AbstractValue for ShapedArray {
-    fn as_any(&self) -> Option<&dyn Any> {
-        Some(self)
-    }
-
     fn concrete_type_id(&self) -> Option<TypeId> {
-        Some(TypeId::of::<Self>())
+        Some(TypeId::of::<ShapedArray>())
     }
 
-    fn is_high(&self) -> bool {
-        !self.manual_axis_type.unreduced.is_empty()
+    fn str_short(&self, short_dtypes: bool, _mesh_axis_types: bool) -> Result<String, SourceError> {
+        Ok(self.short_str(short_dtypes))
     }
 
-    fn to_tangent_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
-        Ok(AbstractValueRef::new(Self {
-            shape: Arc::clone(&self.shape),
-            dtype: primal_dtype_to_tangent_dtype(self.dtype),
-            weak_type: self.weak_type,
-            memory_space: self.memory_space,
-            manual_axis_type: self.manual_axis_type.clone(),
-        }))
-    }
-
-    fn to_ct_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
-        Ok(AbstractValueRef::new(Self {
-            shape: Arc::clone(&self.shape),
-            dtype: primal_dtype_to_tangent_dtype(self.dtype),
-            weak_type: self.weak_type,
-            memory_space: self.memory_space,
-            manual_axis_type: self.manual_axis_type.to_ct_mat(),
-        }))
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok(format!("ShapedArray({})", self.short_str(false)))
     }
 
     fn update(&self, kwargs: &[(String, CoreIrValue)]) -> Result<AbstractValueRef, CoreIrError> {
         let mut shape = None;
         let mut dtype = None;
         let mut weak_type = None;
-        let mut memory_space = None;
-        let mut manual_axis_type = None;
+        let mut sharding = None;
         for (key, value) in kwargs {
             match key.as_str() {
                 "shape" => {
-                    shape = Some(value.downcast_ref::<Vec<usize>>().cloned().ok_or_else(|| {
-                        CoreIrError::ValueError {
-                            message: "ShapedArray.update expected Vec<usize> for shape".to_owned(),
-                        }
-                    })?);
+                    let tuple = (&**value as &dyn Any).downcast_ref::<PyTreeTuple>();
+                    let items = tuple
+                        .map(|tuple| tuple.0.clone())
+                        .unwrap_or_else(|| vec![Arc::clone(value)]);
+                    let mut dims = Vec::with_capacity(items.len());
+                    for item in items {
+                        dims.push(bigint_from_value(&item)?);
+                    }
+                    shape = Some(dims);
                 }
                 "dtype" => {
-                    dtype = Some(value.downcast_ref::<DType>().copied().ok_or_else(|| {
-                        CoreIrError::ValueError {
-                            message: "ShapedArray.update expected DType for dtype".to_owned(),
-                        }
-                    })?);
+                    dtype = Some(dtype_from_value(value)?);
                 }
                 "weak_type" => {
-                    weak_type = Some(value.downcast_ref::<bool>().copied().ok_or_else(|| {
-                        CoreIrError::ValueError {
-                            message: "ShapedArray.update expected bool for weak_type".to_owned(),
-                        }
-                    })?);
+                    weak_type = (&**value as &dyn Any).downcast_ref::<bool>().copied();
                 }
-                "memory_space" => {
-                    memory_space = Some(value.downcast_ref::<MemorySpace>().copied().ok_or_else(
-                        || {
-                            CoreIrError::ValueError {
-                                message: "ShapedArray.update expected MemorySpace for memory_space"
-                                    .to_owned(),
-                            }
-                        },
-                    )?);
-                }
-                "manual_axis_type" => {
-                    manual_axis_type = Some(
-                        value
-                            .downcast_ref::<ManualAxisType>()
-                            .cloned()
-                            .ok_or_else(|| CoreIrError::ValueError {
-                                message:
-                                    "ShapedArray.update expected ManualAxisType for manual_axis_type"
-                                        .to_owned(),
-                            })?,
-                    );
+                "sharding" => {
+                    sharding = Some(Some(Arc::clone(value)));
                 }
                 other => {
                     return Err(CoreIrError::ValueError {
-                        message: format!("unknown ShapedArray.update keyword: {other}"),
+                        message: format!("unexpected ShapedArray update keyword {other}"),
                     });
                 }
             }
         }
-        Ok(AbstractValueRef::new(self.update(
-            shape,
-            dtype,
-            weak_type,
-            memory_space,
-            manual_axis_type,
-        )))
+        Ok(AbstractValueRef::new(
+            self.update(shape, dtype, weak_type, sharding),
+        ))
     }
 
     fn update_weak_type(&self, weak_type: bool) -> Option<AbstractValueRef> {
         if weak_type == self.weak_type {
-            None
-        } else {
-            Some(AbstractValueRef::new(self.update_weak_type(weak_type)))
+            return None;
         }
-    }
-
-    fn update_manual_axis_type(&self, mat: &dyn Any) -> Option<AbstractValueRef> {
-        let next = mat.downcast_ref::<ManualAxisType>()?;
-        if next == &self.manual_axis_type {
-            None
-        } else {
-            Some(AbstractValueRef::new(self.update(
-                None,
-                None,
-                None,
-                None,
-                Some(next.clone()),
-            )))
-        }
-    }
-
-    fn str_short(&self, short_dtypes: bool, mesh_axis_types: bool) -> Result<String, SourceError> {
-        Ok(self.str_short(short_dtypes, mesh_axis_types))
-    }
-
-    fn source_repr(&self) -> Result<String, SourceError> {
-        let wt = if self.weak_type {
-            ", weak_type=True"
-        } else {
-            ""
-        };
-        Ok(format!("ShapedArray({}{wt})", self.str_short(false, false)))
-    }
-
-    fn dec_rank(&self, size: usize, _spec: &dyn Any) -> Result<AbstractValueRef, CoreIrError> {
-        match self.shape.split_first() {
-            Some((&head, rest)) if head == size => Ok(AbstractValueRef::new(self.update(
-                Some(rest.to_vec()),
-                None,
-                None,
-                None,
-                None,
-            ))),
-            Some((&head, _)) => Err(CoreIrError::ValueError {
-                message: format!("mapped axis size {size} does not match leading dim {head}"),
-            }),
-            None => Err(CoreIrError::ValueError {
-                message: "cannot unmap scalar ShapedArray".to_owned(),
-            }),
-        }
-    }
-
-    fn inc_rank(&self, size: usize, _spec: &dyn Any) -> Result<AbstractValueRef, CoreIrError> {
-        let mut next = Vec::with_capacity(self.shape.len() + 1);
-        next.push(size);
-        next.extend_from_slice(&self.shape);
-        Ok(AbstractValueRef::new(self.update(
-            Some(next),
+        Some(AbstractValueRef::new(self.update(
             None,
             None,
-            None,
+            Some(weak_type),
             None,
         )))
     }
-}
 
-/// Source `AbstractToken`: abstract value representing side-effect ordering tokens.
-#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
-pub struct AbstractToken;
-
-impl AbstractValue for AbstractToken {
-    fn as_any(&self) -> Option<&dyn Any> {
-        Some(self)
+    fn weak_type(&self) -> Option<bool> {
+        Some(self.weak_type)
     }
 
-    fn concrete_type_id(&self) -> Option<TypeId> {
-        Some(TypeId::of::<Self>())
+    fn comparison(&self) -> Option<AvalComparison> {
+        Some(AvalComparison {
+            shape: self.shape.clone(),
+            dtype: self.dtype,
+            weak_type: self.weak_type,
+            memory_space: self.memory_space,
+            manual_axis_type: self.manual_axis_type.clone(),
+            layout: self.layout.clone(),
+            sharding: self.sharding.clone(),
+        })
     }
 
     fn to_tangent_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
-        Ok(abstract_token())
+        Ok(AbstractValueRef::new(self.tangent_aval()))
     }
 
     fn to_ct_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
-        Ok(abstract_token())
-    }
-
-    fn str_short(
-        &self,
-        _short_dtypes: bool,
-        _mesh_axis_types: bool,
-    ) -> Result<String, SourceError> {
-        Ok("Tok".to_owned())
-    }
-
-    fn source_repr(&self) -> Result<String, SourceError> {
-        Ok("AbstractToken()".to_owned())
+        // Source `primal_sharding_to_cotangent_sharding` and `mat.to_ct_mat()`
+        // need the sharding layer.
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "primal_sharding_to_cotangent_sharding",
+        })
     }
 }
 
-static ABSTRACT_TOKEN_INSTANCE: OnceLock<AbstractValueRef> = OnceLock::new();
-
-/// Singleton [`AbstractValueRef`] for [`AbstractToken`].
-pub fn abstract_token() -> AbstractValueRef {
-    ABSTRACT_TOKEN_INSTANCE
-        .get_or_init(|| AbstractValueRef::new(AbstractToken))
-        .clone()
-}
-
-/// Source `get_token_aval`: singleton shaped array representation used for lowered tokens.
-pub fn get_token_aval() -> ShapedArray {
-    ShapedArray::new([0], DType::Bool, false)
-}
-
-/// Source `Token`: concrete token value wrapper threaded through ordered computations.
-#[derive(Clone, Debug)]
-pub struct Token {
-    pub buf: CoreIrValue,
-}
-
-impl Token {
-    pub fn new(buf: CoreIrValue) -> Self {
-        Self { buf }
+fn bigint_from_value(value: &CoreIrValue) -> Result<BigInt, CoreIrError> {
+    let any = &**value as &dyn Any;
+    if let Some(value) = any.downcast_ref::<BigInt>() {
+        return Ok(value.clone());
     }
-
-    pub fn buf(&self) -> &CoreIrValue {
-        &self.buf
+    if let Some(value) = any.downcast_ref::<i64>() {
+        return Ok(BigInt::from(*value));
     }
+    if let Some(value) = any.downcast_ref::<usize>() {
+        return Ok(BigInt::from(*value));
+    }
+    Err(CoreIrError::ValueError {
+        message: "shape dimension is not an integer".to_owned(),
+    })
 }
 
-/// Source `AbstractFuture`: abstract value wrapping a future's inner abstract value.
-#[derive(Clone, Debug)]
-pub struct AbstractFuture {
-    inner_aval: AbstractValueRef,
+fn dtype_from_value(value: &CoreIrValue) -> Result<DType, CoreIrError> {
+    let any = &**value as &dyn Any;
+    if let Some(dtype) = any.downcast_ref::<DType>() {
+        return Ok(*dtype);
+    }
+    Err(CoreIrError::ValueError {
+        message: "dtype value is not a DType".to_owned(),
+    })
 }
 
-impl AbstractFuture {
-    pub fn new(inner_aval: AbstractValueRef) -> Self {
-        Self { inner_aval }
-    }
-
-    pub fn inner_aval(&self) -> &AbstractValueRef {
-        &self.inner_aval
-    }
-
-    pub fn str_short(&self) -> String {
-        let inner = self
-            .inner_aval
-            .str_short(true, false)
-            .unwrap_or_else(|_| "?".to_owned());
-        format!("AbstractFuture{{{inner}}}")
-    }
-}
-
-impl PartialEq for AbstractFuture {
+impl PartialEq for ShapedArray {
     fn eq(&self, other: &Self) -> bool {
-        self.inner_aval.ptr_eq(&other.inner_aval)
-    }
-}
-
-impl Eq for AbstractFuture {}
-
-impl Hash for AbstractFuture {
-    fn hash<H: Hasher>(&self, state: &mut H) {
-        self.inner_aval.allocation_id().hash(state);
-    }
-}
-
-impl AbstractValue for AbstractFuture {
-    fn as_any(&self) -> Option<&dyn Any> {
-        Some(self)
-    }
-
-    fn concrete_type_id(&self) -> Option<TypeId> {
-        Some(TypeId::of::<Self>())
-    }
-
-    fn to_tangent_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
-        Ok(AbstractValueRef::new(Self::new(
-            self.inner_aval.to_tangent_aval()?,
-        )))
-    }
-
-    fn to_ct_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
-        Ok(AbstractValueRef::new(Self::new(
-            self.inner_aval.to_ct_aval()?,
-        )))
-    }
-
-    fn str_short(
-        &self,
-        _short_dtypes: bool,
-        _mesh_axis_types: bool,
-    ) -> Result<String, SourceError> {
-        Ok(Self::str_short(self))
-    }
-
-    fn source_repr(&self) -> Result<String, SourceError> {
-        Ok(Self::str_short(self))
-    }
-}
-
-/// Source `JaxprTypeError`: raised when `check_jaxpr` rejects an ill-typed or ill-scoped Jaxpr.
-#[derive(Clone, Debug, Eq, PartialEq)]
-pub struct JaxprTypeError {
-    pub message: String,
-    pub eqn_idx: Option<usize>,
-}
-
-impl JaxprTypeError {
-    pub fn new(message: impl Into<String>) -> Self {
-        Self {
-            message: message.into(),
-            eqn_idx: None,
-        }
-    }
-
-    pub fn at_eqn(mut self, eqn_idx: usize) -> Self {
-        self.eqn_idx = Some(eqn_idx);
-        self
-    }
-}
-
-impl fmt::Display for JaxprTypeError {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self.eqn_idx {
-            Some(idx) => write!(formatter, "{} (at equation {idx})", self.message),
-            None => formatter.write_str(&self.message),
-        }
-    }
-}
-
-impl Error for JaxprTypeError {}
-
-/// Provider seam for [`check_jaxpr`] primitive typing, literal checking, and ref detection.
-pub trait JaxprTypecheckProvider: Send + Sync {
-    fn typecheck(&self, _aval: &AbstractValueRef, _val: &CoreIrValue) -> bool {
-        true
-    }
-
-    fn typematch(&self, expected: &AbstractValueRef, actual: &AbstractValueRef) -> bool {
-        if expected.ptr_eq(actual) {
-            return true;
-        }
-        if let (Some(left), Some(right)) = (
-            expected.downcast_ref::<ShapedArray>(),
-            actual.downcast_ref::<ShapedArray>(),
-        ) {
-            return left == right;
-        }
-        match (expected.source_repr(), actual.source_repr()) {
-            (Ok(left), Ok(right)) => left == right,
+        let same_handle = |a: &Option<CoreIrValue>, b: &Option<CoreIrValue>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
             _ => false,
+        };
+        self.shape == other.shape
+            && self.dtype == other.dtype
+            && self.weak_type == other.weak_type
+            && same_handle(&self.sharding, &other.sharding)
+            && same_handle(&self.manual_axis_type, &other.manual_axis_type)
+            && self.memory_space == other.memory_space
+            && same_handle(&self.layout, &other.layout)
+    }
+}
+
+impl Eq for ShapedArray {}
+
+impl Hash for ShapedArray {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.shape.hash(state);
+        self.dtype.hash(state);
+        self.weak_type.hash(state);
+        self.memory_space.hash(state);
+        for value in [&self.sharding, &self.manual_axis_type, &self.layout]
+            .into_iter()
+            .flatten()
+        {
+            (Arc::as_ptr(value) as *const () as usize).hash(state);
         }
     }
-
-    fn is_abstract_ref(&self, _aval: &AbstractValueRef) -> bool {
-        false
-    }
-
-    fn is_named_axis_effect(&self, _effect: &EffectValue) -> bool {
-        false
-    }
-
-    fn mutable_array_checks(&self) -> bool {
-        true
-    }
-
-    fn abstract_eval_eqn(
-        &self,
-        eqn: &JaxprEqn,
-        in_avals: &[AbstractValueRef],
-    ) -> Result<(Vec<AbstractValueRef>, Effects), JaxprTypeError>;
 }
 
-/// Custom equation typechecker rule keyed by primitive identity.
-pub type CustomTypecheckRule = Arc<
-    dyn Fn(
-            &JaxprEqn,
-            &[Atom],
-            &JaxprParams,
-        ) -> Result<(Vec<AbstractValueRef>, Effects), JaxprTypeError>
-        + Send
-        + Sync,
->;
+/// Source `mapped_aval` for a single integer axis: removes that axis and checks
+/// the mapped size.
+pub fn mapped_aval(
+    size: usize,
+    axis: usize,
+    aval: &ShapedArray,
+) -> Result<ShapedArray, CoreIrError> {
+    let mut shape = aval.shape().to_vec();
+    if axis >= shape.len() {
+        return Err(CoreIrError::ValueError {
+            message: format!("axis {axis} out of bounds for rank {}", shape.len()),
+        });
+    }
+    let expected = shape[axis].clone();
+    if expected != BigInt::from(size) {
+        return Err(CoreIrError::ValueError {
+            message: format!("mapped axis size {expected} does not match the batch size {size}"),
+        });
+    }
+    shape.remove(axis);
+    Ok(aval.update(Some(shape), None, None, None))
+}
 
-static CUSTOM_TYPECHECKS: LazyLock<RwLock<HashMap<usize, CustomTypecheckRule>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+/// Source `unmapped_aval` for a single integer axis: inserts the mapped axis.
+pub fn unmapped_aval(
+    size: usize,
+    axis: usize,
+    aval: &ShapedArray,
+) -> Result<ShapedArray, CoreIrError> {
+    let mut shape = aval.shape().to_vec();
+    if axis > shape.len() {
+        return Err(CoreIrError::ValueError {
+            message: format!("axis {axis} out of bounds for rank {}", shape.len()),
+        });
+    }
+    shape.insert(axis, BigInt::from(size));
+    Ok(aval.update(Some(shape), None, None, None))
+}
 
-/// Register a custom typechecking rule for `primitive` (source `custom_typechecks`).
-pub fn register_custom_typecheck(primitive: &PrimitiveRef, rule: CustomTypecheckRule) {
-    let previous = {
-        let mut guard = CUSTOM_TYPECHECKS
-            .write()
-            .expect("CUSTOM_TYPECHECKS lock poisoned");
-        guard.insert(primitive.allocation_id(), rule)
+// ---------------------------------------------------------------------------
+// Python scalar avals
+// ---------------------------------------------------------------------------
+
+/// Source `_bool_aval`: Python `bool` has a single width and is not weak.
+pub fn python_bool_aval() -> ShapedArray {
+    ShapedArray::new(Vec::new(), DType::Bool, false)
+}
+
+/// Source `_int_aval`: weak int32/int64 with the source overflow messages.
+pub fn python_int_aval(value: &BigInt, enable_x64: bool) -> Result<ShapedArray, SourceError> {
+    let (min, max, dtype, name) = if enable_x64 {
+        (
+            BigInt::from(i64::MIN),
+            BigInt::from(i64::MAX),
+            DType::Int64,
+            "int64",
+        )
+    } else {
+        (
+            BigInt::from(i32::MIN),
+            BigInt::from(i32::MAX),
+            DType::Int32,
+            "int32",
+        )
     };
-    drop(previous);
+    if value < &min || value > &max {
+        return Err(SourceError::new(
+            SourceErrorClass::OverflowError,
+            format!("Python int {value} too large to convert to {name}"),
+        ));
+    }
+    Ok(ShapedArray::new(Vec::new(), dtype, true))
 }
 
-/// Source `check_eqn`: compute output abstract values and effects for one equation.
+/// Source `_float_aval`: weak float32/float64 by the x64 flag.
+pub fn python_float_aval(enable_x64: bool) -> ShapedArray {
+    let dtype = if enable_x64 {
+        DType::Float64
+    } else {
+        DType::Float32
+    };
+    ShapedArray::new(Vec::new(), dtype, true)
+}
+
+/// Source `_complex_aval`: weak complex64/complex128 by the x64 flag.
+pub fn python_complex_aval(enable_x64: bool) -> ShapedArray {
+    let dtype = if enable_x64 {
+        DType::Complex128
+    } else {
+        DType::Complex64
+    };
+    ShapedArray::new(Vec::new(), dtype, true)
+}
+
+// ---------------------------------------------------------------------------
+// Dimension equality and divisibility helpers
+// ---------------------------------------------------------------------------
+
+/// Source `definitely_equal` for opaque dimension values.
+///
+/// Tracers compare by referent identity in the source; opaque handles here
+/// compare by allocation identity, and the common scalar cases compare by value.
+pub fn definitely_equal(x: &CoreIrValue, y: &CoreIrValue) -> bool {
+    if Arc::ptr_eq(x, y) {
+        return true;
+    }
+    let (left, right) = (&**x as &dyn Any, &**y as &dyn Any);
+    if let (Some(a), Some(b)) = (
+        left.downcast_ref::<BigInt>(),
+        right.downcast_ref::<BigInt>(),
+    ) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (left.downcast_ref::<i64>(), right.downcast_ref::<i64>()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (left.downcast_ref::<i32>(), right.downcast_ref::<i32>()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (left.downcast_ref::<u64>(), right.downcast_ref::<u64>()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (left.downcast_ref::<usize>(), right.downcast_ref::<usize>()) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (left.downcast_ref::<bool>(), right.downcast_ref::<bool>()) {
+        return a == b;
+    }
+    false
+}
+
+/// Source `definitely_equal_shape`.
+pub fn definitely_equal_shape(s1: &[CoreIrValue], s2: &[CoreIrValue]) -> bool {
+    s1.len() == s2.len()
+        && s1
+            .iter()
+            .zip(s2.iter())
+            .all(|(a, b)| definitely_equal(a, b))
+}
+
+/// Source `definitely_equal_one_of_dim`.
+pub fn definitely_equal_one_of_dim(d1: &CoreIrValue, dlist: &[CoreIrValue]) -> bool {
+    dlist.iter().any(|d| definitely_equal(d1, d))
+}
+
+/// Source `is_constant_dim` for opaque values: an integer scalar is constant.
+fn is_constant_dim_value(value: &CoreIrValue) -> bool {
+    let any = &**value as &dyn Any;
+    any.is::<BigInt>() || any.is::<i64>() || any.is::<i32>() || any.is::<u64>() || any.is::<usize>()
+}
+
+/// Source `is_constant_shape`.
+pub fn is_constant_shape(s: &[CoreIrValue]) -> bool {
+    s.iter().all(is_constant_dim_value)
+}
+
+/// Source `is_empty_shape`.
+pub fn is_empty_shape(s: &[CoreIrValue]) -> bool {
+    s.iter().any(|d| {
+        let any = &**d as &dyn Any;
+        if let Some(value) = any.downcast_ref::<BigInt>() {
+            return *value == BigInt::from(0);
+        }
+        if let Some(value) = any.downcast_ref::<i64>() {
+            return *value == 0;
+        }
+        if let Some(value) = any.downcast_ref::<i32>() {
+            return *value == 0;
+        }
+        if let Some(value) = any.downcast_ref::<u64>() {
+            return *value == 0;
+        }
+        if let Some(value) = any.downcast_ref::<usize>() {
+            return *value == 0;
+        }
+        false
+    })
+}
+
+/// Python tuple repr for a shape.
+fn shape_tuple_repr(shape: &[BigInt]) -> String {
+    let items: Vec<String> = shape.iter().map(ToString::to_string).collect();
+    format!("({})", items.join(", "))
+}
+
+/// Source `divide_shape_sizes` for constant shapes.
+pub fn divide_shape_sizes(s1: &[BigInt], s2: &[BigInt]) -> Result<BigInt, SourceError> {
+    let sz1 = s1.iter().product::<BigInt>();
+    let sz2 = s2.iter().product::<BigInt>();
+    if sz1 == sz2 {
+        // Takes care of both sizes being zero.
+        return Ok(BigInt::from(1));
+    }
+    if sz2 == BigInt::from(0) {
+        // Python `divmod` by zero for a non-zero numerator.
+        return Err(SourceError::new(
+            SourceErrorClass::ZeroDivisionError,
+            "integer division or modulo by zero",
+        ));
+    }
+    let (q, r) = (sz1.clone() / sz2.clone(), sz1 % sz2);
+    if r != BigInt::from(0) {
+        return Err(SourceError::new(
+            SourceErrorClass::InconclusiveDimensionOperation,
+            format!(
+                "Cannot divide evenly the sizes of shapes {} and {}. The remainder {r} should be 0.",
+                shape_tuple_repr(s1),
+                shape_tuple_repr(s2)
+            ),
+        ));
+    }
+    Ok(q)
+}
+
+/// Source `dilate_dim`: `max(0, 1 + dilation * (d - 1))`.
+pub fn dilate_dim(d: &BigInt, dilation: &BigInt) -> BigInt {
+    if dilation == &BigInt::from(1) {
+        return d.clone();
+    }
+    max_dim(
+        &(BigInt::from(1) + dilation * (d - BigInt::from(1))),
+        &BigInt::from(0),
+    )
+}
+
+/// Source `stride_dim`: `max(0, (d - window_size) // window_stride + 1)`.
+pub fn stride_dim(d: &BigInt, window_size: &BigInt, window_stride: &BigInt) -> BigInt {
+    let numerator = d - window_size;
+    let quotient = floor_div(&numerator, window_stride);
+    max_dim(&(quotient + BigInt::from(1)), &BigInt::from(0))
+}
+
+/// Python floor division (`//`) for integers.
+fn floor_div(a: &BigInt, b: &BigInt) -> BigInt {
+    let q = a / b;
+    let r = a % b;
+    if r != BigInt::from(0) && ((r < BigInt::from(0)) != (b < &BigInt::from(0))) {
+        q - BigInt::from(1)
+    } else {
+        q
+    }
+}
+
+/// Source `dim_value_dtype`.
+pub fn dim_value_dtype(config: &crate::_src::dtypes::DtypeConfig) -> crate::_src::dtypes::DType {
+    crate::_src::dtypes::default_int_dtype(config)
+}
+
+/// Source `dim_value_aval`.
+pub fn dim_value_aval(config: &crate::_src::dtypes::DtypeConfig) -> ShapedArray {
+    ShapedArray::new(Vec::new(), dim_value_dtype(config), true)
+}
+
+/// Source `dim_constant`.
+pub fn dim_constant(ct: &BigInt, config: &crate::_src::dtypes::DtypeConfig) -> CoreIrValue {
+    match dim_value_dtype(config) {
+        crate::_src::dtypes::DType::Int32 => {
+            Arc::new(i32::try_from(ct.clone()).expect("dimension fits in int32")) as CoreIrValue
+        }
+        _ => Arc::new(i64::try_from(ct.clone()).expect("dimension fits in int64")) as CoreIrValue,
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Jaxpr well-formedness checking
+// ---------------------------------------------------------------------------
+
+/// Source `typematch`; `no_dtype_check` mirrors the keyword argument.
+pub fn typematch(t1: &AbstractValueRef, t2: &AbstractValueRef, no_dtype_check: bool) -> bool {
+    if t1.ptr_eq(t2) {
+        return true;
+    }
+    // `typematch` ignores weak_type, so compare normalized, weak-stripped avals.
+    let first = t1.normalize().strip_weak_type();
+    let second = t2.normalize().strip_weak_type();
+    if first.ptr_eq(&second) {
+        return true;
+    }
+    if let (Some((left_inner, left_space)), Some((right_inner, right_space))) =
+        (first.ref_parts(), second.ref_parts())
+    {
+        // Source: inner typematch plus memory-space compatibility.
+        return typematch(&left_inner, &right_inner, no_dtype_check)
+            && match (left_space, right_space) {
+                (None, _) | (_, None) => true,
+                (Some(left), Some(right)) => left == right,
+            };
+    }
+    if let (Some(left), Some(right)) = (first.comparison(), second.comparison()) {
+        return shaped_match(&left, &right, no_dtype_check);
+    }
+    let (Ok(left), Ok(right)) = (first.str_short(true, false), second.str_short(true, false))
+    else {
+        return false;
+    };
+    if no_dtype_check {
+        let shape = |text: &str| text.find('[').map(|index| text[index..].to_owned());
+        return shape(&left) == shape(&right);
+    }
+    left == right
+}
+
+/// Source `cmp_shape_shd_mat_memsp` plus the optional dtype check.
+///
+/// Sharding equality needs mesh details that only the unported sharding layer
+/// provides: like the source rule for empty meshes, a sharding is ignored when
+/// either side has none, and otherwise compared by handle identity.
+fn shaped_match(left: &AvalComparison, right: &AvalComparison, no_dtype_check: bool) -> bool {
+    let same_handle = |a: &Option<CoreIrValue>, b: &Option<CoreIrValue>| match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    };
+    let sharding_matches = |a: &Option<CoreIrValue>, b: &Option<CoreIrValue>| match (a, b) {
+        (None, _) | (_, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+    };
+    (no_dtype_check || left.dtype == right.dtype)
+        && left.shape == right.shape
+        && left.memory_space == right.memory_space
+        && same_handle(&left.manual_axis_type, &right.manual_axis_type)
+        && same_handle(&left.layout, &right.layout)
+        && sharding_matches(&left.sharding, &right.sharding)
+}
+
+/// Source `typecompat`.
+pub fn typecompat(aval_ref: &AbstractValueRef, aval: &AbstractValueRef) -> bool {
+    typematch(aval_ref, aval, false)
+}
+
+/// Source `typecheck`: whether `value` matches the abstract value `aval`.
+///
+/// Registered host types abstractify and compare; text and other
+/// registered-to-error types do not match; provider-owned values that the port
+/// cannot abstractify are accepted rather than guessed at.
+pub fn typecheck(aval: &AbstractValueRef, value: &CoreIrValue) -> bool {
+    // The source installs the host-type mappings at import time.
+    crate::_src::abstract_arrays::ensure_registered();
+    if has_pytype_aval_mapping(value) {
+        return match typeof_value(value) {
+            Ok(actual) => typecompat(aval, &actual),
+            Err(_) => false,
+        };
+    }
+    if let Some(actual) = (&**value as &dyn Any).downcast_ref::<AbstractValueRef>() {
+        return typecompat(aval, actual);
+    }
+    true
+}
+
+/// Source `f"{effects}"` for the diagnostic text, sorted for determinism.
+fn effects_repr(effects: &Effects) -> String {
+    let mut items: Vec<String> = effects.iter().map(ToString::to_string).collect();
+    items.sort();
+    format!("{{{}}}", items.join(", "))
+}
+
+fn check_error(message: impl Into<String>) -> CheckError {
+    CheckError {
+        message: message.into(),
+        eqn_index: None,
+    }
+}
+
+struct CheckError {
+    message: String,
+    eqn_index: Option<usize>,
+}
+
+fn unpack_check_effects(value: &CoreIrValue) -> Result<Effects, SourceError> {
+    if let Some(effects) = (&**value as &dyn Any).downcast_ref::<Effects>() {
+        return Ok(effects.clone());
+    }
+    Ok(Effects::new())
+}
+
+fn unpack_check_avals(
+    value: &CoreIrValue,
+    multiple_results: bool,
+) -> Result<Vec<AbstractValueRef>, SourceError> {
+    if !multiple_results {
+        let aval = (&**value as &dyn Any)
+            .downcast_ref::<AbstractValueRef>()
+            .cloned()
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::JaxprTypeError,
+                    "primitive abstract_eval must return an abstract value",
+                )
+            })?;
+        return Ok(vec![aval]);
+    }
+    if let Some(tuple) = (&**value as &dyn Any).downcast_ref::<JaxprTuple>() {
+        return tuple
+            .items()
+            .iter()
+            .map(|item| {
+                (&**item as &dyn Any)
+                    .downcast_ref::<AbstractValueRef>()
+                    .cloned()
+                    .ok_or_else(|| {
+                        SourceError::new(
+                            SourceErrorClass::JaxprTypeError,
+                            "primitive abstract_eval must return abstract values",
+                        )
+                    })
+            })
+            .collect();
+    }
+    Err(SourceError::new(
+        SourceErrorClass::JaxprTypeError,
+        "primitive abstract_eval must return a tuple iff multiple_results",
+    ))
+}
+
+/// Source `check_eqn`.
 pub fn check_eqn(
-    eqn: &JaxprEqn,
+    prim: &PrimitiveRef,
     in_avals: &[AbstractValueRef],
-    provider: &dyn JaxprTypecheckProvider,
-) -> Result<(Vec<AbstractValueRef>, Effects), JaxprTypeError> {
-    provider.abstract_eval_eqn(eqn, in_avals)
+    params: &JaxprParams,
+) -> Result<(Vec<AbstractValueRef>, Effects), SourceError> {
+    for jaxpr in jaxprs_in_params(params) {
+        check_jaxpr(&jaxpr?)?;
+    }
+    let primitive = prim.as_primitive().ok_or_else(|| {
+        SourceError::new(
+            SourceErrorClass::JaxprTypeError,
+            "cannot typecheck an equation whose primitive is provider-owned",
+        )
+    })?;
+    let args: Vec<CoreIrValue> = in_avals
+        .iter()
+        .map(|aval| Arc::new(aval.clone()) as CoreIrValue)
+        .collect();
+    let result = primitive
+        .abstract_eval(&args, params)
+        .map_err(check_core_error)?;
+    let pair = (&*result as &dyn Any)
+        .downcast_ref::<JaxprTuple>()
+        .ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::JaxprTypeError,
+                "primitive abstract_eval must return an (out_aval, effects) pair",
+            )
+        })?;
+    let items = pair.items();
+    if items.len() != 2 {
+        return Err(SourceError::new(
+            SourceErrorClass::JaxprTypeError,
+            "primitive abstract_eval pair must contain exactly 2 elements",
+        ));
+    }
+    let out_avals = unpack_check_avals(&items[0], primitive.multiple_results())?;
+    let effects = unpack_check_effects(&items[1])?;
+    Ok((out_avals, effects))
 }
 
-/// Source `check_jaxpr`: verify scoping, consistent variable typing, effect annotations,
-/// and non-returned mutable refs.
-pub fn check_jaxpr(
-    jaxpr: &Jaxpr,
-    provider: &dyn JaxprTypecheckProvider,
-) -> Result<(), JaxprTypeError> {
-    let mut env: HashMap<usize, Var> = HashMap::new();
+fn check_core_error(error: CoreIrError) -> SourceError {
+    match error {
+        CoreIrError::Source(source) => source,
+        other => SourceError::new(
+            other
+                .source_class()
+                .unwrap_or(SourceErrorClass::RuntimeError),
+            other.to_string(),
+        ),
+    }
+}
 
-    let read_atom = |atom: &Atom, env: &HashMap<usize, Var>| -> Result<Atom, JaxprTypeError> {
-        match atom {
-            Atom::Var(var) => {
-                let bound = env
-                    .get(&var.allocation_id())
-                    .ok_or_else(|| JaxprTypeError::new("Variable is not defined"))?;
-                if !provider.typematch(&bound.aval(), &var.aval()) {
-                    return Err(JaxprTypeError::new(
-                        "Variable type annotation does not match bound definition",
-                    ));
-                }
-                Ok(Atom::Var(bound.clone()))
-            }
-            Atom::Literal(lit) => {
-                if !provider.typecheck(&lit.aval(), &lit.val()) {
-                    let aval_str = lit.aval().source_repr().unwrap_or_else(|_| "?".to_owned());
-                    return Err(JaxprTypeError::new(format!(
-                        "Literal value does not match its type annotation {aval_str}"
-                    )));
-                }
-                Ok(atom.clone())
-            }
-        }
-    };
+fn check_literal_repr(literal: &Literal) -> String {
+    scalar_literal_repr(&literal.val())
+}
 
-    let write_var = |var: &Var,
-                     expected_aval: &AbstractValueRef,
-                     env: &mut HashMap<usize, Var>|
-     -> Result<(), JaxprTypeError> {
-        if env.contains_key(&var.allocation_id()) {
-            return Err(JaxprTypeError::new("Variable already bound"));
+/// Source `_check_jaxpr`'s `read`.
+fn check_read(
+    atom: &Atom,
+    env: &HashMap<usize, Atom>,
+    context: &JaxprPpContext,
+) -> Result<Atom, CheckError> {
+    match atom {
+        Atom::Var(var) => {
+            let Some(bound) = env.get(&var.allocation_id()) else {
+                let name = var
+                    .pretty_print(context, true)
+                    .unwrap_or_else(|_| "?".to_owned());
+                return Err(check_error(format!("Variable '{name}' not defined")));
+            };
+            Ok(bound.clone())
         }
-        if !provider.typematch(&var.aval(), expected_aval) {
-            let expected_s = expected_aval
-                .source_repr()
-                .unwrap_or_else(|_| "?".to_owned());
-            let actual_s = var.aval().source_repr().unwrap_or_else(|_| "?".to_owned());
-            return Err(JaxprTypeError::new(format!(
-                "Value for variable inconsistently typed as {expected_s} for let-binder of type {actual_s}"
-            )));
-        }
-        if !var.is_drop_var() {
-            env.insert(var.allocation_id(), var.clone());
-        }
-        Ok(())
-    };
-
-    let outvars = jaxpr
-        .outvars()
-        .read()
-        .expect("Jaxpr outvars lock poisoned")
-        .clone();
-    if provider.mutable_array_checks() {
-        for atom in &outvars {
-            if provider.is_abstract_ref(&atom.aval()) {
-                return Err(JaxprTypeError::new("returned a ref!"));
+        Atom::Literal(literal) => {
+            if !typecheck(&literal.aval(), &literal.val()) {
+                let aval = pp_aval(&literal.aval()).unwrap_or_else(|_| "?".to_owned());
+                return Err(check_error(format!(
+                    "Literal value {} does not match its type annotation {aval}",
+                    check_literal_repr(literal)
+                )));
             }
+            Ok(atom.clone())
         }
     }
+}
+
+/// Source `_check_jaxpr`'s `write`.
+fn check_write(
+    var: &Var,
+    aval: &AbstractValueRef,
+    env: &mut HashMap<usize, Atom>,
+    context: &JaxprPpContext,
+) -> Result<(), CheckError> {
+    let name = var
+        .pretty_print(context, true)
+        .unwrap_or_else(|_| "?".to_owned());
+    if env.contains_key(&var.allocation_id()) {
+        return Err(check_error(format!("Variable '{name}' already bound")));
+    }
+    if !typematch(&var.aval(), aval, false) {
+        let computed = pp_aval(aval).unwrap_or_else(|_| "?".to_owned());
+        let binder = pp_aval(&var.aval()).unwrap_or_else(|_| "?".to_owned());
+        return Err(check_error(format!(
+            "Value for variable '{name}' inconsistently typed as {computed} for let-binder of type {binder}"
+        )));
+    }
+    if !var.is_drop_var() {
+        env.insert(var.allocation_id(), Atom::Var(var.clone()));
+    }
+    Ok(())
+}
+
+/// Source `check_jaxpr`.
+pub fn check_jaxpr(jaxpr: &Jaxpr) -> Result<(), SourceError> {
+    let context = JaxprPpContext::new(Some(dropvars(jaxpr)));
+    let settings = JaxprPpSettings::default();
+    // Build variable names exactly as the printed jaxpr would.
+    let _ = pp_jaxpr(jaxpr, &context, &settings);
+    match check_jaxpr_inner(jaxpr, &context, &settings) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            let (lo, hi) = match error.eqn_index {
+                Some(index) => (index.saturating_sub(10), index + 10),
+                None => (0, 20),
+            };
+            let jaxpr_str = pp_jaxpr_eqn_range(jaxpr, lo, hi, &context, &settings)
+                .map(|doc| doc.to_string())
+                .unwrap_or_default();
+            Err(SourceError::new(
+                SourceErrorClass::JaxprTypeError,
+                format!("{}\n\nwhile checking jaxpr:\n\n{jaxpr_str}", error.message),
+            ))
+        }
+    }
+}
+
+fn check_jaxpr_inner(
+    jaxpr: &Jaxpr,
+    context: &JaxprPpContext,
+    settings: &JaxprPpSettings,
+) -> Result<(), CheckError> {
+    let mut env: HashMap<usize, Atom> = HashMap::new();
 
     let constvars = jaxpr
         .constvars()
@@ -7064,16 +8436,8 @@ pub fn check_jaxpr(
         .read()
         .expect("Jaxpr invars lock poisoned")
         .clone();
-
-    let mut input_vars: HashSet<usize> = HashSet::new();
     for var in constvars.iter().chain(invars.iter()) {
-        if var.is_drop_var() {
-            return Err(JaxprTypeError::new(
-                "DropVar is not allowed as a jaxpr input binder",
-            ));
-        }
-        input_vars.insert(var.allocation_id());
-        write_var(var, &var.aval(), &mut env)?;
+        check_write(var, &var.aval(), &mut env, context)?;
     }
 
     let eqns = jaxpr
@@ -7081,177 +8445,670 @@ pub fn check_jaxpr(
         .read()
         .expect("Jaxpr eqns lock poisoned")
         .clone();
-    let jaxpr_effects = jaxpr.effects();
-    let mut mut_arrays: HashSet<usize> = HashSet::new();
-
-    for (eqn_idx, eqn) in eqns.iter().enumerate() {
-        let result: Result<(), JaxprTypeError> = (|| {
+    for (eqn_index, eqn) in eqns.iter().enumerate() {
+        let result = (|| -> Result<(), CheckError> {
             let eqn_invars = eqn
                 .invars()
                 .read()
-                .expect("JaxprEqn invars lock poisoned")
+                .expect("eqn invars lock poisoned")
                 .clone();
-            let mut in_atoms = Vec::with_capacity(eqn_invars.len());
+            let mut in_avals = Vec::with_capacity(eqn_invars.len());
             for atom in &eqn_invars {
-                in_atoms.push(read_atom(atom, &env)?);
+                in_avals.push(check_read(atom, &env, context)?.aval());
             }
-            let in_avals: Vec<AbstractValueRef> = in_atoms.iter().map(Atom::aval).collect();
-
-            let prim = eqn.primitive();
-            let custom_rule = {
-                let guard = CUSTOM_TYPECHECKS
-                    .read()
-                    .expect("CUSTOM_TYPECHECKS lock poisoned");
-                guard.get(&prim.allocation_id()).cloned()
-            };
-            let (out_avals, inferred_effects) = if let Some(rule) = custom_rule {
-                rule(eqn, &in_atoms, &eqn.params())?
-            } else {
-                check_eqn(eqn, &in_avals, provider)?
-            };
-
-            let eqn_outvars = eqn
-                .outvars()
-                .read()
-                .expect("JaxprEqn outvars lock poisoned")
-                .clone();
-            if prim.ref_primitive() && prim.ref_allocating() {
-                if eqn_outvars.len() != 1 {
-                    return Err(JaxprTypeError::new(
-                        "ref_allocating primitive must produce a single output variable",
-                    ));
-                }
-                mut_arrays.insert(eqn_outvars[0].allocation_id());
-            }
-
-            let resolved_effects = resolve_input_effects(&inferred_effects, &eqn_invars);
+            let (out_avals, inferred) = check_eqn(&eqn.primitive(), &in_avals, &eqn.params())
+                .map_err(|error| check_error(error.to_string()))?;
             let eqn_effects = eqn.effects();
-            if *eqn_effects != resolved_effects {
-                return Err(JaxprTypeError::new(format!(
-                    "Inferred effects do not match equation effects. Equation effects: {:?}. Inferred effects: {:?}",
-                    *eqn_effects, resolved_effects
+            let inferred = resolve_input_effects(&inferred, &eqn_invars);
+            if *eqn_effects != inferred {
+                return Err(check_error(format!(
+                    "Inferred effects do not match equation effects. Equation effects: {}. Inferred effects: {}",
+                    effects_repr(&eqn_effects),
+                    effects_repr(&inferred)
                 )));
             }
-            for eff in eqn_effects.iter() {
-                if let Some(typed) = eff.as_effect().jaxpr_input_effect_var() {
-                    let var_id = typed.input().allocation_id();
-                    if mut_arrays.contains(&var_id) {
-                        continue;
+            let jaxpr_effects = jaxpr.effects();
+            for effect in eqn_effects.iter() {
+                if !jaxpr_effects.contains(effect.clone()) {
+                    if effect.as_effect().jaxpr_input_atom_effect().is_some() {
+                        return Err(check_error(format!(
+                            "Invalid `JaxprInputEffect`: must be present in jaxpr. {effect} is not in {}.",
+                            effects_repr(&jaxpr_effects)
+                        )));
                     }
-                    if !input_vars.contains(&var_id) {
-                        return Err(JaxprTypeError::new(
-                            "Invalid `JaxprInputEffect`: must correspond to a jaxpr invar",
-                        ));
-                    }
-                    if !jaxpr_effects.contains(eff.clone()) {
-                        return Err(JaxprTypeError::new(
-                            "Invalid `JaxprInputEffect`: must be present in jaxpr.",
-                        ));
-                    }
-                } else if provider.is_named_axis_effect(eff) {
-                    continue;
-                } else if !jaxpr_effects.contains(eff.clone()) {
-                    return Err(JaxprTypeError::new(
-                        "Equation effect not present in jaxpr effects.",
-                    ));
+                    return Err(check_error(format!(
+                        "Equation effect not present in jaxpr effects. Equation effect: {effect}. Jaxpr effects: {}",
+                        effects_repr(&jaxpr_effects)
+                    )));
                 }
             }
-
-            if out_avals.len() != eqn_outvars.len() {
-                return Err(JaxprTypeError::new(format!(
-                    "Equation output arity {} does not match inferred arity {}",
-                    eqn_outvars.len(),
+            let outvars = eqn
+                .outvars()
+                .read()
+                .expect("eqn outvars lock poisoned")
+                .clone();
+            if outvars.len() != out_avals.len() {
+                return Err(check_error(format!(
+                    "Equation has {} outvars but {} inferred output types",
+                    outvars.len(),
                     out_avals.len()
                 )));
             }
-            for (out_var, out_aval) in eqn_outvars.iter().zip(out_avals.iter()) {
-                write_var(out_var, out_aval, &mut env)?;
+            for (var, aval) in outvars.iter().zip(out_avals.iter()) {
+                check_write(var, aval, &mut env, context)?;
             }
             Ok(())
         })();
-
-        if let Err(err) = result {
-            return Err(err.at_eqn(eqn_idx));
+        if let Err(error) = result {
+            let doc = pp_eqn(eqn, context, settings)
+                .map(|doc| {
+                    pp::format_doc(
+                        &pp::nest(2, doc),
+                        80,
+                        false,
+                        pp::OutputFormat::Text,
+                        false,
+                        " # ",
+                        None,
+                    )
+                })
+                .unwrap_or_default();
+            let source = eqn_source_info(eqn)
+                .map(|info| info.name_stack().to_string())
+                .unwrap_or_else(|| "unknown".to_owned());
+            return Err(CheckError {
+                message: format!(
+                    "{}\n\nin equation:\n\n{doc}\n\nfrom source: {source}",
+                    error.message
+                ),
+                eqn_index: Some(eqn_index),
+            });
         }
     }
 
+    let outvars = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .clone();
     for atom in &outvars {
-        read_atom(atom, &env)?;
+        check_read(atom, &env, context)?;
     }
-
     Ok(())
 }
 
-/// Source `ShapeDtypeStruct`: structural descriptor carrying shape, dtype, weak_type,
-/// and optional sharding without allocating buffers.
+// ---------------------------------------------------------------------------
+// Token and future avals
+// ---------------------------------------------------------------------------
+
+/// Source `AbstractToken`.
+#[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
+pub struct AbstractToken;
+
+impl AbstractValue for AbstractToken {
+    fn concrete_type_id(&self) -> Option<TypeId> {
+        Some(TypeId::of::<AbstractToken>())
+    }
+
+    fn str_short(
+        &self,
+        _short_dtypes: bool,
+        _mesh_axis_types: bool,
+    ) -> Result<String, SourceError> {
+        Ok("Tok".to_owned())
+    }
+
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok("Tok".to_owned())
+    }
+
+    fn to_tangent_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(self.token_ref())
+    }
+
+    fn to_ct_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(self.token_ref())
+    }
+}
+
+impl AbstractToken {
+    /// The shared `abstract_token` handle for this aval.
+    pub fn token_ref(&self) -> AbstractValueRef {
+        abstract_token()
+    }
+}
+
+static ABSTRACT_TOKEN: OnceLock<AbstractValueRef> = OnceLock::new();
+
+/// Source `abstract_token`: one process-wide `AbstractToken` instance.
+pub fn abstract_token() -> AbstractValueRef {
+    ABSTRACT_TOKEN
+        .get_or_init(|| AbstractValueRef::new(AbstractToken))
+        .clone()
+}
+
+/// Source `get_token_aval`: the singleton shaped aval used when a token needs a
+/// concrete shape/dtype.
+pub fn get_token_aval() -> ShapedArray {
+    ShapedArray::new(vec![BigInt::from(0)], DType::Bool, false)
+}
+
+/// Callback bound by `AbstractFuture.done`.
+pub type FutureDoneFn = Arc<dyn Fn(&CoreIrValue) -> Result<CoreIrValue, SourceError> + Send + Sync>;
+
+/// Source `AbstractFuture`.
+#[derive(Clone)]
+pub struct AbstractFuture {
+    inner_aval: AbstractValueRef,
+    done_fun: FutureDoneFn,
+}
+
+impl AbstractFuture {
+    pub fn new(inner_aval: AbstractValueRef, done_fun: FutureDoneFn) -> Self {
+        Self {
+            inner_aval,
+            done_fun,
+        }
+    }
+
+    pub fn inner_aval(&self) -> &AbstractValueRef {
+        &self.inner_aval
+    }
+
+    pub fn done_fun(&self) -> &FutureDoneFn {
+        &self.done_fun
+    }
+
+    /// Source `update`: unspecified components keep their current value.
+    pub fn update(
+        &self,
+        inner_aval: Option<AbstractValueRef>,
+        done_fun: Option<FutureDoneFn>,
+    ) -> Self {
+        Self {
+            inner_aval: inner_aval.unwrap_or_else(|| self.inner_aval.clone()),
+            done_fun: done_fun.unwrap_or_else(|| Arc::clone(&self.done_fun)),
+        }
+    }
+
+    /// Source `done(tracer)`: invoke the stored callback.
+    pub fn done(&self, tracer: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+        (self.done_fun)(tracer)
+    }
+
+    fn inner_str(&self) -> Result<String, SourceError> {
+        self.inner_aval.str_short(true, false)
+    }
+}
+
+impl fmt::Debug for AbstractFuture {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("AbstractFuture")
+            .field("inner_aval", &self.inner_str())
+            .finish()
+    }
+}
+
+impl PartialEq for AbstractFuture {
+    /// Source `__eq__`: compare the inner avals (textual structural form here).
+    fn eq(&self, other: &Self) -> bool {
+        self.inner_aval.ptr_eq(&other.inner_aval)
+            || matches!(
+                (self.inner_str(), other.inner_str()),
+                (Ok(left), Ok(right)) if left == right
+            )
+    }
+}
+
+impl Eq for AbstractFuture {}
+
+impl Hash for AbstractFuture {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        match self.inner_str() {
+            Ok(text) => text.hash(state),
+            Err(_) => (self.inner_aval.allocation_id()).hash(state),
+        }
+    }
+}
+
+impl AbstractValue for AbstractFuture {
+    fn concrete_type_id(&self) -> Option<TypeId> {
+        Some(TypeId::of::<AbstractFuture>())
+    }
+
+    fn str_short(
+        &self,
+        _short_dtypes: bool,
+        _mesh_axis_types: bool,
+    ) -> Result<String, SourceError> {
+        Ok(format!("AbstractFuture{{{}}}", self.inner_str()?))
+    }
+
+    fn source_repr(&self) -> Result<String, SourceError> {
+        self.str_short(true, false)
+    }
+
+    fn update(&self, kwargs: &[(String, CoreIrValue)]) -> Result<AbstractValueRef, CoreIrError> {
+        let mut inner = None;
+        let mut done = None;
+        for (key, value) in kwargs {
+            match key.as_str() {
+                "inner_aval" => {
+                    inner = (&**value as &dyn Any)
+                        .downcast_ref::<AbstractValueRef>()
+                        .cloned();
+                }
+                "done_fun" => {
+                    done = (&**value as &dyn Any)
+                        .downcast_ref::<FutureDoneFn>()
+                        .cloned();
+                }
+                other => {
+                    return Err(CoreIrError::ValueError {
+                        message: format!("unexpected AbstractFuture update keyword {other}"),
+                    });
+                }
+            }
+        }
+        Ok(AbstractValueRef::new(self.update(inner, done)))
+    }
+}
+
+/// Source `primal_dtype_to_tangent_dtype`: extended dtypes keep their tangent
+/// rule; non-inexact dtypes map to `float0`; floating dtypes stay unchanged.
+pub fn primal_dtype_to_tangent_dtype(dtype: &DynDType) -> DynDType {
+    match dtype {
+        DynDType::Extended(extended) => DynDType::Builtin(extended.rules.tangent_dtype),
+        DynDType::Builtin(dtype) => {
+            if is_inexact(*dtype) {
+                DynDType::Builtin(*dtype)
+            } else {
+                DynDType::Builtin(DType::Float0)
+            }
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Host-type abstractification registry and `typeof`
+// ---------------------------------------------------------------------------
+
+/// Callable that abstractifies one host value.
+pub type PyTypeAvalFn =
+    Arc<dyn Fn(&CoreIrValue) -> Result<AbstractValueRef, SourceError> + Send + Sync>;
+
+struct PyTypeAvalEntry {
+    type_name: String,
+    aval_fn: PyTypeAvalFn,
+}
+
+static PYTYPE_AVAL_MAPPINGS: OnceLock<RwLock<HashMap<TypeId, PyTypeAvalEntry>>> = OnceLock::new();
+static LITERALABLE_TYPES: OnceLock<RwLock<HashSet<TypeId>>> = OnceLock::new();
+static LITERALABLE_SCALAR_TYPES: OnceLock<RwLock<HashSet<TypeId>>> = OnceLock::new();
+
+fn pytype_aval_mappings() -> &'static RwLock<HashMap<TypeId, PyTypeAvalEntry>> {
+    PYTYPE_AVAL_MAPPINGS.get_or_init(|| RwLock::new(HashMap::new()))
+}
+
+fn literalable_types() -> &'static RwLock<HashSet<TypeId>> {
+    LITERALABLE_TYPES.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+fn literalable_scalar_types() -> &'static RwLock<HashSet<TypeId>> {
+    LITERALABLE_SCALAR_TYPES.get_or_init(|| RwLock::new(HashSet::new()))
+}
+
+/// Source `pytype_aval_mappings[typ] = fn`.
+pub fn register_pytype_aval_mapping<T: 'static>(
+    type_name: impl Into<String>,
+    aval_fn: PyTypeAvalFn,
+) {
+    pytype_aval_mappings()
+        .write()
+        .expect("pytype_aval_mappings lock poisoned")
+        .insert(
+            TypeId::of::<T>(),
+            PyTypeAvalEntry {
+                type_name: type_name.into(),
+                aval_fn,
+            },
+        );
+}
+
+/// Look up one registered mapping, if any.
+pub fn get_pytype_aval_mapping(type_id: TypeId) -> Option<PyTypeAvalFn> {
+    pytype_aval_mappings()
+        .read()
+        .expect("pytype_aval_mappings lock poisoned")
+        .get(&type_id)
+        .map(|entry| Arc::clone(&entry.aval_fn))
+}
+
+/// Whether a value's concrete type has a registered abstractification mapping.
+pub fn has_pytype_aval_mapping(value: &CoreIrValue) -> bool {
+    let type_id = (&**value as &dyn Any).type_id();
+    pytype_aval_mappings()
+        .read()
+        .expect("pytype_aval_mappings lock poisoned")
+        .contains_key(&type_id)
+}
+
+/// Source `literalable_types.add(t)`.
+pub fn register_literalable_type<T: 'static>() {
+    literalable_types()
+        .write()
+        .expect("literalable_types lock poisoned")
+        .insert(TypeId::of::<T>());
+}
+
+/// Source `literalable_scalar_types.add(t)`.
+pub fn register_literalable_scalar_type<T: 'static>() {
+    literalable_scalar_types()
+        .write()
+        .expect("literalable_scalar_types lock poisoned")
+        .insert(TypeId::of::<T>());
+}
+
+/// Source `typeof`: the abstract value of one host value.
+///
+/// The port keys the registry by Rust `TypeId` instead of Python `__mro__`
+/// ordering, and unknown types report `?` where Python prints the type object.
+pub fn typeof_value(value: &CoreIrValue) -> Result<AbstractValueRef, SourceError> {
+    // The source installs the host-type mappings at import time.
+    crate::_src::abstract_arrays::ensure_registered();
+    let type_id = (&**value as &dyn Any).type_id();
+    if let Some(aval_fn) = get_pytype_aval_mapping(type_id) {
+        return aval_fn(value);
+    }
+    if let Some(aval) = (&**value as &dyn Any).downcast_ref::<AbstractValueRef>() {
+        return Ok(aval.clone());
+    }
+    let (repr, type_name) = pytype_aval_mappings()
+        .read()
+        .expect("pytype_aval_mappings lock poisoned")
+        .get(&type_id)
+        .map(|entry| (value_source_repr(value), entry.type_name.clone()))
+        .unwrap_or_else(|| (value_source_repr(value), "?".to_owned()));
+    Err(SourceError::new(
+        SourceErrorClass::TypeError,
+        format!("Argument '{repr}' of type '{type_name}' is not a valid JAX type"),
+    ))
+}
+
+/// Source `is_literalable`.
+///
+/// Python's `np.ndim` check has no port equivalent, so registered non-scalar
+/// types are treated as literalable only when the value is a host scalar.
+pub fn is_literalable(value: &CoreIrValue) -> bool {
+    crate::_src::abstract_arrays::ensure_registered();
+    let type_id = (&**value as &dyn Any).type_id();
+    if literalable_scalar_types()
+        .read()
+        .expect("literalable_scalar_types lock poisoned")
+        .contains(&type_id)
+    {
+        return true;
+    }
+    literalable_types()
+        .read()
+        .expect("literalable_types lock poisoned")
+        .contains(&type_id)
+        && is_host_scalar(value)
+}
+
+/// Source `valid_jaxtype`.
+pub fn valid_jaxtype(value: &CoreIrValue) -> bool {
+    match typeof_value(value) {
+        Ok(aval) => !matches!(
+            aval.str_short(true, false).ok().as_deref(),
+            Some(text) if text.starts_with("str")
+        ),
+        Err(_) => false,
+    }
+}
+
+fn is_host_scalar(value: &CoreIrValue) -> bool {
+    let any = &**value as &dyn Any;
+    any.is::<bool>()
+        || any.is::<i64>()
+        || any.is::<i32>()
+        || any.is::<u64>()
+        || any.is::<usize>()
+        || any.is::<f64>()
+        || any.is::<BigInt>()
+        || any.is::<String>()
+}
+
+/// Source Python `repr` for host values used in diagnostics.
+pub fn value_source_repr(value: &CoreIrValue) -> String {
+    let any = &**value as &dyn Any;
+    if let Some(aval) = any.downcast_ref::<AbstractValueRef>() {
+        return aval
+            .source_repr()
+            .unwrap_or_else(|_| "<unavailable>".to_owned());
+    }
+    if let Some(text) = any.downcast_ref::<String>() {
+        return text.clone();
+    }
+    if let Some(flag) = any.downcast_ref::<bool>() {
+        return if *flag { "True" } else { "False" }.to_owned();
+    }
+    if let Some(number) = any.downcast_ref::<i64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<i32>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<u64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<usize>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<f64>() {
+        return number.to_string();
+    }
+    if let Some(number) = any.downcast_ref::<BigInt>() {
+        return number.to_string();
+    }
+    if let Some(value) = any.downcast_ref::<PyTreeAuxValue>() {
+        return value.repr_str();
+    }
+    "<value>".to_owned()
+}
+
+/// Source `ShapeDtypeStruct`: static array metadata used by shape inference.
+///
+/// The source validates `None` shape entries, `Sharding`/`Format` instances and
+/// `ManualAxisType` values against their Python classes; the port stores those
+/// as provider handles, so class validation is the caller's typed contract.
+/// Reassignment is rejected at compile time (private fields, no setters).
 #[derive(Clone, Debug)]
 pub struct ShapeDtypeStruct {
-    shape: Arc<[usize]>,
-    dtype: DType,
-    weak_type: bool,
+    shape: Vec<BigInt>,
+    dtype: DynDType,
     sharding: Option<CoreIrValue>,
+    layout: Option<CoreIrValue>,
+    weak_type: bool,
+    manual_axis_type: Option<CoreIrValue>,
+    is_ref: bool,
+    memory_space: Option<MemorySpace>,
 }
 
 impl ShapeDtypeStruct {
-    pub fn new(shape: impl IntoIterator<Item = usize>, dtype: DType, weak_type: bool) -> Self {
-        Self {
-            shape: shape.into_iter().collect::<Vec<_>>().into(),
+    /// Source `ShapeDtypeStruct(...)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        shape: Vec<BigInt>,
+        dtype: Option<DynDType>,
+        sharding: Option<CoreIrValue>,
+        weak_type: bool,
+        manual_axis_type: Option<CoreIrValue>,
+        is_ref: bool,
+        memory_space: Option<MemorySpace>,
+        layout: Option<CoreIrValue>,
+    ) -> Result<Self, SourceError> {
+        let Some(dtype) = dtype else {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                "ShapeDtypeStruct: dtype must be specified.",
+            ));
+        };
+        Ok(Self {
+            shape,
             dtype,
+            sharding,
+            layout,
             weak_type,
-            sharding: None,
-        }
+            manual_axis_type,
+            is_ref,
+            memory_space,
+        })
     }
 
-    pub fn with_sharding(mut self, sharding: Option<CoreIrValue>) -> Self {
-        self.sharding = sharding;
-        self
-    }
-
-    pub fn like(aval: &ShapedArray) -> Self {
-        Self {
-            shape: Arc::from(aval.shape()),
-            dtype: aval.dtype(),
-            weak_type: aval.weak_type(),
-            sharding: None,
-        }
-    }
-
-    pub fn to_shaped_array(&self) -> ShapedArray {
-        ShapedArray::new(self.shape.iter().copied(), self.dtype, self.weak_type)
-    }
-
-    pub fn shape(&self) -> &[usize] {
+    pub fn shape(&self) -> &[BigInt] {
         &self.shape
     }
 
-    pub fn dtype(&self) -> DType {
-        self.dtype
+    pub fn dtype(&self) -> &DynDType {
+        &self.dtype
+    }
+
+    pub fn sharding(&self) -> Option<&CoreIrValue> {
+        self.sharding.as_ref()
+    }
+
+    /// Source `_dll` (the device-local layout handle).
+    pub fn layout(&self) -> Option<&CoreIrValue> {
+        self.layout.as_ref()
     }
 
     pub fn weak_type(&self) -> bool {
         self.weak_type
     }
 
+    pub fn manual_axis_type(&self) -> Option<&CoreIrValue> {
+        self.manual_axis_type.as_ref()
+    }
+
+    pub fn is_ref(&self) -> bool {
+        self.is_ref
+    }
+
+    pub fn memory_space(&self) -> Option<MemorySpace> {
+        self.memory_space
+    }
+
+    /// Source `size`.
+    pub fn size(&self) -> BigInt {
+        self.shape.iter().product()
+    }
+
+    /// Source `ndim`.
     pub fn ndim(&self) -> usize {
         self.shape.len()
     }
 
-    pub fn size(&self) -> usize {
-        if self.shape.contains(&0) {
-            0
-        } else {
-            self.shape.iter().copied().product()
+    /// Source `__len__`.
+    pub fn len(&self) -> Result<BigInt, SourceError> {
+        self.shape
+            .first()
+            .cloned()
+            .ok_or_else(|| SourceError::new(SourceErrorClass::TypeError, "len() of unsized object"))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shape.is_empty()
+    }
+
+    /// Source `format`; `Format` is not ported.
+    pub fn format_error(&self) -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "jax.sharding.Format",
         }
     }
 
-    pub fn sharding(&self) -> Option<&CoreIrValue> {
-        self.sharding.as_ref()
+    /// Source `like`; shaped abstractification needs the tracing/host layers.
+    pub fn like_error(&self) -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "shaped_abstractify",
+        }
+    }
+
+    /// Source `__repr__`/`__str__`.
+    pub fn repr(&self) -> String {
+        let sharding = if self.sharding.is_some() {
+            ", sharding=<provider>".to_owned()
+        } else {
+            String::new()
+        };
+        let layout = if self.layout.is_some() {
+            ", format=<provider>".to_owned()
+        } else {
+            String::new()
+        };
+        let weak = if self.weak_type {
+            ", weak_type=True".to_owned()
+        } else {
+            String::new()
+        };
+        let mat = if self.manual_axis_type.is_some() {
+            ", manual_axis_type=<provider>".to_owned()
+        } else {
+            String::new()
+        };
+        let is_ref = if self.is_ref {
+            ", is_ref=True".to_owned()
+        } else {
+            String::new()
+        };
+        let dtype = match &self.dtype {
+            DynDType::Builtin(dtype) => dtype.name().to_owned(),
+            DynDType::Extended(extended) => extended.name.clone(),
+        };
+        format!(
+            "ShapeDtypeStruct(shape={}, dtype={dtype}{sharding}{layout}{weak}{mat}{is_ref})",
+            python_tuple_of_bigints(&self.shape)
+        )
+    }
+}
+
+fn python_tuple_of_bigints(values: &[BigInt]) -> String {
+    match values {
+        [] => "()".to_owned(),
+        [single] => format!("({single},)"),
+        values => format!(
+            "({})",
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+impl fmt::Display for ShapeDtypeStruct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.repr())
     }
 }
 
 impl PartialEq for ShapeDtypeStruct {
     fn eq(&self, other: &Self) -> bool {
-        self.shape == other.shape && self.dtype == other.dtype && self.weak_type == other.weak_type
+        let same = |a: &Option<CoreIrValue>, b: &Option<CoreIrValue>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        self.shape == other.shape
+            && self.dtype == other.dtype
+            && same(&self.sharding, &other.sharding)
+            && same(&self.layout, &other.layout)
+            && self.weak_type == other.weak_type
+            && same(&self.manual_axis_type, &other.manual_axis_type)
+            && self.is_ref == other.is_ref
     }
 }
 
@@ -7261,12 +9118,430 @@ impl Hash for ShapeDtypeStruct {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.shape.hash(state);
         self.dtype.hash(state);
+        for value in [&self.sharding, &self.layout, &self.manual_axis_type]
+            .into_iter()
+            .flatten()
+        {
+            (Arc::as_ptr(value) as *const () as usize).hash(state);
+        }
         self.weak_type.hash(state);
+        self.is_ref.hash(state);
     }
 }
 
-impl fmt::Display for ShapeDtypeStruct {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "ShapeDtypeStruct({})", self.to_shaped_array())
+// ---------------------------------------------------------------------------
+// Ref values (source `Ref`, `ArrayRefImpl`, ref primitives)
+// ---------------------------------------------------------------------------
+
+/// Source `RefMeta.__instancecheck__` support: a value is a ref when it is a
+/// `Ref` or its aval is an `AbstractRef`.
+pub fn is_ref_like(value: &CoreIrValue, aval: &AbstractValueRef) -> bool {
+    (&**value as &dyn Any).is::<Ref>() || aval.ref_parts().is_some()
+}
+
+/// Source `ArrayRefImpl`: a low-level ref buffer.
+#[derive(Clone, Debug)]
+pub struct ArrayRefImpl {
+    aval: AbstractValueRef,
+    buffer: CoreIrValue,
+}
+
+impl ArrayRefImpl {
+    /// Source `ArrayRefImpl.__init__` (validates a shaped inner aval).
+    pub fn new(aval: AbstractValueRef, buffer: CoreIrValue) -> Result<Self, SourceError> {
+        let shaped = aval
+            .ref_parts()
+            .and_then(|(inner, _)| inner.comparison().map(|_| inner))
+            .is_some();
+        if !shaped {
+            return Err(SourceError::new(
+                SourceErrorClass::AssertionError,
+                "ArrayRefImpl requires a Ref aval with a shaped inner aval",
+            ));
+        }
+        Ok(Self { aval, buffer })
+    }
+
+    pub fn aval(&self) -> &AbstractValueRef {
+        &self.aval
+    }
+
+    pub fn buffer(&self) -> &CoreIrValue {
+        &self.buffer
+    }
+}
+
+/// Source `Ref._refs`: provider-owned high refs or a low-level buffer.
+#[derive(Clone, Debug)]
+pub enum RefRefs {
+    High(CoreIrValue),
+    Low(ArrayRefImpl),
+}
+
+/// Source `Ref`: a mutable array reference value.
+#[derive(Clone, Debug)]
+pub struct Ref {
+    aval: AbstractValueRef,
+    refs: RefRefs,
+}
+
+impl Ref {
+    /// Source `Ref.__init__` (asserts an `AbstractRef` aval).
+    pub fn new(aval: AbstractValueRef, refs: RefRefs) -> Result<Self, SourceError> {
+        if aval.ref_parts().is_none() {
+            return Err(SourceError::new(
+                SourceErrorClass::AssertionError,
+                "Ref requires an AbstractRef aval",
+            ));
+        }
+        Ok(Self { aval, refs })
+    }
+
+    pub fn aval(&self) -> &AbstractValueRef {
+        &self.aval
+    }
+
+    pub fn refs(&self) -> &RefRefs {
+        &self.refs
+    }
+
+    /// Source `shape`.
+    pub fn shape(&self) -> Result<Vec<BigInt>, SourceError> {
+        self.aval
+            .ref_parts()
+            .and_then(|(inner, _)| inner.comparison())
+            .map(|comparison| comparison.shape)
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::AttributeError,
+                    format!("{} has no `shape`.", self.repr()),
+                )
+            })
+    }
+
+    /// Source `dtype`.
+    pub fn dtype(&self) -> Result<DType, SourceError> {
+        self.aval
+            .ref_parts()
+            .and_then(|(inner, _)| inner.comparison())
+            .map(|comparison| comparison.dtype)
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::AttributeError,
+                    format!("{} has no `dtype`.", self.repr()),
+                )
+            })
+    }
+
+    /// Source `ndim`.
+    pub fn ndim(&self) -> Result<usize, SourceError> {
+        Ok(self.shape()?.len())
+    }
+
+    /// Source `size`.
+    pub fn size(&self) -> Result<BigInt, SourceError> {
+        Ok(self.shape()?.iter().product())
+    }
+
+    /// Source `__repr__`.
+    pub fn repr(&self) -> String {
+        if self.aval.is_high() {
+            let refs = match &self.refs {
+                RefRefs::High(value) => value_source_repr(value),
+                RefRefs::Low(value) => value_source_repr(value.buffer()),
+            };
+            return format!("Ref({refs})");
+        }
+        let buffer = match &self.refs {
+            RefRefs::Low(value) => value_source_repr(value.buffer()),
+            RefRefs::High(value) => value_source_repr(value),
+        };
+        format!("Ref{}", buffer.get(5..).unwrap_or(&buffer))
+    }
+
+    /// Source `__getitem__`; needs the ref primitives and traces.
+    pub fn getitem(&self, _idx: Option<&[CoreIrValue]>) -> Result<CoreIrValue, CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "ref_get",
+        })
+    }
+
+    /// Source `__setitem__`.
+    pub fn setitem(
+        &self,
+        _idx: Option<&[CoreIrValue]>,
+        _value: CoreIrValue,
+    ) -> Result<(), CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "ref_set",
+        })
+    }
+
+    /// Source `addupdate`.
+    pub fn addupdate(
+        &self,
+        _value: CoreIrValue,
+        _idx: Option<&[CoreIrValue]>,
+    ) -> Result<(), CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "ref_addupdate",
+        })
+    }
+
+    /// Source `__len__`.
+    pub fn len(&self) -> Result<BigInt, CoreIrError> {
+        self.shape()
+            .map_err(CoreIrError::Source)?
+            .first()
+            .cloned()
+            .ok_or_else(|| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "len() of unsized object",
+                ))
+            })
+    }
+
+    /// Source `sharding` (low-jax refs only).
+    pub fn sharding(&self) -> Result<CoreIrValue, CoreIrError> {
+        match &self.refs {
+            RefRefs::Low(_) => Err(CoreIrError::UnsupportedProvider {
+                operation: "buffer.sharding",
+            }),
+            RefRefs::High(_) => Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::AttributeError,
+                "high refs have no `sharding`",
+            ))),
+        }
+    }
+
+    /// Source `format`.
+    pub fn format_error(&self) -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "buffer.format",
+        }
+    }
+
+    /// Source `committed`/`_committed`: refs are always committed.
+    pub fn committed(&self) -> bool {
+        true
+    }
+
+    /// Source `unsafe_buffer_pointer`.
+    pub fn unsafe_buffer_pointer(&self) -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "unsafe_buffer_pointer",
+        }
+    }
+
+    /// Source `at` (returns the ref-aval indexer).
+    pub fn at(&self) -> crate::_src::state::types::RefIndexer {
+        let value = Arc::new(self.clone()) as CoreIrValue;
+        let view = crate::_src::state::types::TransformedRef::new(
+            crate::_src::state::types::RefTarget::Single(value),
+            Vec::new(),
+        )
+        .expect("Ref values satisfy the single-ref contract");
+        crate::_src::state::types::RefIndexer { ref_or_view: view }
+    }
+}
+
+impl fmt::Display for Ref {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.repr())
+    }
+}
+
+/// Source `pytype_aval_mappings[Ref]`.
+pub fn register_ref_aval_mapping() {
+    use std::sync::Once;
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        register_pytype_aval_mapping::<Ref>(
+            "Ref",
+            Arc::new(|value: &CoreIrValue| {
+                let reference = (&**value as &dyn Any)
+                    .downcast_ref::<Ref>()
+                    .ok_or_else(|| {
+                        SourceError::new(
+                            SourceErrorClass::TypeError,
+                            "Ref abstractification received a different value type",
+                        )
+                    })?;
+                Ok(reference.aval().clone())
+            }),
+        );
+    });
+}
+
+/// Source `InternalMutableArrayEffect`.
+#[derive(Debug)]
+pub struct InternalMutableArrayEffect;
+
+impl crate::_src::effects::Effect for InternalMutableArrayEffect {}
+
+/// Source `internal_mutable_array_effect`.
+pub fn internal_mutable_array_effect() -> crate::_src::effects::EffectValue {
+    use crate::_src::effects::IntoEffectValue;
+    InternalMutableArrayEffect.into_effect_value()
+}
+
+/// Source effect registrations for the internal mutable-array effect.
+pub fn register_internal_mutable_array_effect() {
+    use std::any::TypeId;
+    use std::sync::Once;
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        crate::_src::effects::control_flow_allowed_effects
+            .add_type_id(TypeId::of::<InternalMutableArrayEffect>());
+        crate::_src::effects::remat_allowed_effects
+            .add_type_id(TypeId::of::<InternalMutableArrayEffect>());
+        crate::_src::effects::custom_derivatives_allowed_effects
+            .add_type_id(TypeId::of::<InternalMutableArrayEffect>());
+    });
+}
+
+static REF_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+    let primitive = Primitive::new("new_ref");
+    primitive.set_ref_primitive(true);
+    primitive.set_ref_allocating(true);
+    PrimitiveRef::new(primitive)
+});
+static EMPTY_REF_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+    let primitive = Primitive::new("empty_ref");
+    primitive.set_ref_primitive(true);
+    primitive.set_ref_allocating(true);
+    PrimitiveRef::new(primitive)
+});
+static FREE_REF_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+    let primitive = Primitive::new("free_ref");
+    primitive.set_multiple_results(true);
+    primitive.set_ref_primitive(true);
+    PrimitiveRef::new(primitive)
+});
+static FREEZE_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+    let primitive = Primitive::new("freeze");
+    primitive.set_ref_primitive(true);
+    PrimitiveRef::new(primitive)
+});
+static ACCUM_GRAD_IN_REF_P: LazyLock<PrimitiveRef> =
+    LazyLock::new(|| PrimitiveRef::new(Primitive::new("accum_grad_in_ref")));
+
+/// Source `ref_p`.
+pub fn ref_p() -> &'static PrimitiveRef {
+    &REF_P
+}
+
+/// Source `empty_ref_p`.
+pub fn empty_ref_p() -> &'static PrimitiveRef {
+    &EMPTY_REF_P
+}
+
+/// Source `free_ref_p`.
+pub fn free_ref_p() -> &'static PrimitiveRef {
+    &FREE_REF_P
+}
+
+/// Source `freeze_p`.
+pub fn freeze_p() -> &'static PrimitiveRef {
+    &FREEZE_P
+}
+
+/// Source `accum_grad_in_ref_p`.
+pub fn accum_grad_in_ref_p() -> &'static PrimitiveRef {
+    &ACCUM_GRAD_IN_REF_P
+}
+
+/// Source `_ref_abstract_eval`.
+pub fn ref_abstract_eval(
+    init_aval: &AbstractValueRef,
+    memory_space: Option<MemorySpace>,
+    kind: Option<CoreIrValue>,
+    pin: bool,
+) -> Result<(AbstractValueRef, Vec<crate::_src::effects::EffectValue>), SourceError> {
+    let _ = pin;
+    register_internal_mutable_array_effect();
+    let mut aval = init_aval.clone();
+    let mut memory_space = memory_space;
+    if let Some(comparison) = aval.comparison() {
+        if memory_space.is_none() && comparison.memory_space != MemorySpace::Device {
+            memory_space = Some(comparison.memory_space);
+        }
+        let updated = ShapedArray::new_with(
+            comparison.shape,
+            comparison.dtype,
+            false,
+            comparison.sharding,
+            comparison.manual_axis_type,
+            MemorySpace::Device,
+            comparison.layout,
+        );
+        aval = AbstractValueRef::new(updated);
+    }
+    let ref_aval = crate::_src::state::types::AbstractRef::new(aval, memory_space, kind)?;
+    Ok((
+        AbstractValueRef::new(ref_aval),
+        vec![internal_mutable_array_effect()],
+    ))
+}
+
+/// Source `_empty_ref_abstract_eval`.
+pub fn empty_ref_abstract_eval(
+    ty: &AbstractValueRef,
+    memory_space: Option<MemorySpace>,
+) -> Result<(AbstractValueRef, Vec<crate::_src::effects::EffectValue>), SourceError> {
+    register_internal_mutable_array_effect();
+    let mut ty = ty.clone();
+    if let Some(comparison) = ty.comparison()
+        && comparison.weak_type
+    {
+        ty = AbstractValueRef::new(ShapedArray::new_with(
+            comparison.shape,
+            comparison.dtype,
+            false,
+            comparison.sharding,
+            comparison.manual_axis_type,
+            comparison.memory_space,
+            comparison.layout,
+        ));
+    }
+    let ref_aval = crate::_src::state::types::AbstractRef::new(ty, memory_space, None)?;
+    Ok((
+        AbstractValueRef::new(ref_aval),
+        vec![internal_mutable_array_effect()],
+    ))
+}
+
+/// Source `freeze_abstract_eval`.
+pub fn freeze_abstract_eval(
+    ref_aval: &AbstractValueRef,
+) -> Result<(AbstractValueRef, Vec<crate::_src::effects::EffectValue>), SourceError> {
+    register_internal_mutable_array_effect();
+    let (inner, _) = ref_aval.ref_parts().ok_or_else(|| {
+        SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "freeze requires a Ref aval, got {}",
+                ref_aval.source_repr().unwrap_or_default()
+            ),
+        )
+    })?;
+    Ok((inner, vec![internal_mutable_array_effect()]))
+}
+
+/// Source `accum_grad_in_ref`: identity implementation and abstract eval.
+pub fn accum_grad_in_ref(value: CoreIrValue) -> CoreIrValue {
+    value
+}
+
+/// Source `_free_ref_abstract_eval`.
+pub fn free_ref_abstract_eval() -> Vec<crate::_src::effects::EffectValue> {
+    Vec::new()
+}
+
+/// Source `_ref_impl`: creating host refs needs `device_put`/`lax`.
+pub fn new_ref_impl_error() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "ref_p implementation",
     }
 }

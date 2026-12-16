@@ -1,170 +1,177 @@
-//! Abstract array mappings from `jax._src.abstract_arrays`.
+//! Source `jax._src.abstract_arrays`: host-type abstractification registrations.
+//!
+//! Python installs `pytype_aval_mappings` entries for NumPy arrays/scalars,
+//! Python scalars and the typed literal classes. The port registers the value
+//! types it can represent (host scalars, text and typed scalars) in the core
+//! `TypeId`-keyed registry. NumPy arrays, masked arrays and complex literals
+//! have no ported host value type yet, so their registrations stay active.
+//!
+//! The source reads `config.enable_x64` live; the port keeps an installed
+//! [`DtypeConfig`] snapshot because configuration is provider-owned here.
+
+use std::any::Any;
+use std::sync::{Arc, LazyLock, RwLock};
+
+use num_bigint::BigInt;
 
 pub use super::core::{
-    AbstractToken, ShapeDtypeStruct, ShapedArray, abstract_token, canonicalize_shape,
+    AbstractToken, PyTypeAvalFn, ShapedArray, abstract_token, canonicalize_shape,
+    register_literalable_scalar_type, register_literalable_type, register_pytype_aval_mapping,
 };
-use super::core::{SourceError, SourceErrorClass};
-use super::dtypes::{DType, DtypeConfig, canonicalize_dtype};
+use super::core::{
+    AbstractValueRef, CoreIrValue, SourceError, SourceErrorClass, python_bool_aval,
+    python_float_aval, python_int_aval,
+};
+use super::dtypes::{DType, DtypeConfig};
+use super::literals::{TypedComplex, TypedFloat, TypedInt};
 
-/// Source `masked_array_error`: rejects masked arrays passed directly to JAX operations.
-pub fn masked_array_error() -> SourceError {
-    SourceError::new(
-        SourceErrorClass::ValueError,
-        "numpy masked arrays are not supported as direct inputs to JAX functions. Use arr.filled() to convert the value to a standard numpy array.",
-    )
+static INSTALLED_CONFIG: LazyLock<RwLock<DtypeConfig>> =
+    LazyLock::new(|| RwLock::new(DtypeConfig::default()));
+/// Blocking once-init: the source installs these mappings at module import, so
+/// every caller must observe a fully populated registry.
+static REGISTERED: LazyLock<()> = LazyLock::new(|| {
+    register_pytype_aval_mapping::<bool>("bool", aval_fn_bool());
+    register_pytype_aval_mapping::<i64>("int", aval_fn_int());
+    register_pytype_aval_mapping::<i32>("int", aval_fn_int());
+    register_pytype_aval_mapping::<u64>("int", aval_fn_int());
+    register_pytype_aval_mapping::<usize>("int", aval_fn_int());
+    register_pytype_aval_mapping::<BigInt>("int", aval_fn_int());
+    register_pytype_aval_mapping::<f64>("float", aval_fn_float());
+    register_pytype_aval_mapping::<String>("str", aval_fn_str());
+    register_pytype_aval_mapping::<TypedInt>("TypedInt", aval_fn_typed_int());
+    register_pytype_aval_mapping::<TypedFloat>("TypedFloat", aval_fn_typed_float());
+    register_pytype_aval_mapping::<TypedComplex>("TypedComplex", aval_fn_typed_complex());
+
+    register_literalable_scalar_type::<bool>();
+    register_literalable_scalar_type::<i64>();
+    register_literalable_scalar_type::<i32>();
+    register_literalable_scalar_type::<u64>();
+    register_literalable_scalar_type::<usize>();
+    register_literalable_scalar_type::<BigInt>();
+    register_literalable_scalar_type::<f64>();
+    register_literalable_scalar_type::<String>();
+    register_literalable_scalar_type::<TypedInt>();
+    register_literalable_scalar_type::<TypedFloat>();
+    register_literalable_scalar_type::<TypedComplex>();
+});
+
+/// Install the dtype configuration used by the registered abstractifiers.
+pub fn set_dtype_config(config: DtypeConfig) {
+    *INSTALLED_CONFIG
+        .write()
+        .expect("abstract_arrays config lock poisoned") = config;
 }
 
-/// Abstractify a boolean scalar (`bool`, non-weak, `DType::Bool`).
-pub fn shaped_abstractify_bool() -> ShapedArray {
-    ShapedArray::new([], DType::Bool, false)
+/// The installed dtype configuration.
+pub fn dtype_config() -> DtypeConfig {
+    *INSTALLED_CONFIG
+        .read()
+        .expect("abstract_arrays config lock poisoned")
 }
 
-/// Abstractify an untyped integer scalar with upstream range checks and weak type.
-pub fn shaped_abstractify_int(
-    value: i128,
-    config: &DtypeConfig,
-) -> Result<ShapedArray, SourceError> {
-    if config.enable_x64 {
-        if value < i128::from(i64::MIN) || value > i128::from(i64::MAX) {
+fn runtime_config() -> DtypeConfig {
+    dtype_config()
+}
+
+fn aval_fn_bool() -> PyTypeAvalFn {
+    Arc::new(|_value: &CoreIrValue| Ok(AbstractValueRef::new(python_bool_aval())))
+}
+
+fn aval_fn_int() -> PyTypeAvalFn {
+    Arc::new(|value: &CoreIrValue| {
+        let any = &**value as &dyn Any;
+        let big = if let Some(number) = any.downcast_ref::<i64>() {
+            BigInt::from(*number)
+        } else if let Some(number) = any.downcast_ref::<i32>() {
+            BigInt::from(*number)
+        } else if let Some(number) = any.downcast_ref::<u64>() {
+            BigInt::from(*number)
+        } else if let Some(number) = any.downcast_ref::<usize>() {
+            BigInt::from(*number)
+        } else if let Some(number) = any.downcast_ref::<BigInt>() {
+            number.clone()
+        } else {
             return Err(SourceError::new(
-                SourceErrorClass::OverflowError,
-                format!("Python int {value} too large to convert to int64"),
+                SourceErrorClass::TypeError,
+                "integer abstractification received a different value type",
             ));
-        }
-        Ok(ShapedArray::new([], DType::Int64, true))
-    } else {
-        if value < i128::from(i32::MIN) || value > i128::from(i32::MAX) {
-            return Err(SourceError::new(
-                SourceErrorClass::OverflowError,
-                format!("Python int {value} too large to convert to int32"),
-            ));
-        }
-        Ok(ShapedArray::new([], DType::Int32, true))
-    }
+        };
+        let aval = python_int_aval(&big, runtime_config().enable_x64)?;
+        Ok(AbstractValueRef::new(aval))
+    })
 }
 
-/// Abstractify an untyped floating scalar (`float64` under x64 else `float32`, weak-typed).
-pub fn shaped_abstractify_float(config: &DtypeConfig) -> ShapedArray {
-    let dtype = if config.enable_x64 {
-        DType::Float64
-    } else {
-        DType::Float32
-    };
-    ShapedArray::new([], dtype, true)
+fn aval_fn_float() -> PyTypeAvalFn {
+    Arc::new(|_value: &CoreIrValue| {
+        Ok(AbstractValueRef::new(python_float_aval(
+            runtime_config().enable_x64,
+        )))
+    })
 }
 
-/// Abstractify an untyped complex scalar (`complex128` under x64 else `complex64`, weak-typed).
-pub fn shaped_abstractify_complex(config: &DtypeConfig) -> ShapedArray {
-    let dtype = if config.enable_x64 {
-        DType::Complex128
-    } else {
-        DType::Complex64
-    };
-    ShapedArray::new([], dtype, true)
+fn aval_fn_str() -> PyTypeAvalFn {
+    Arc::new(|value: &CoreIrValue| {
+        let text = (&**value as &dyn Any)
+            .downcast_ref::<String>()
+            .cloned()
+            .unwrap_or_default();
+        Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!("Argument '{text}' of type str is not a valid JAX type"),
+        ))
+    })
 }
 
-/// Abstractify a typed host array/scalar by canonicalizing `dtype` against `config` (`weak_type=false`).
-pub fn shaped_abstractify_typed_array(
-    shape: impl IntoIterator<Item = usize>,
-    dtype: DType,
-    config: &DtypeConfig,
-) -> ShapedArray {
-    ShapedArray::new(shape, canonicalize_dtype(config, dtype), false)
+fn aval_fn_typed_int() -> PyTypeAvalFn {
+    Arc::new(|value: &CoreIrValue| {
+        let literal = (&**value as &dyn Any)
+            .downcast_ref::<TypedInt>()
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "typed int abstractification received a different value type",
+                )
+            })?;
+        Ok(AbstractValueRef::new(literal.aval()))
+    })
 }
 
-/// Trait mapping typed host values and existing [`ShapedArray`] descriptors to [`ShapedArray`].
-pub trait AbstractifyHostValue {
-    fn abstractify(&self, config: &DtypeConfig) -> Result<ShapedArray, SourceError>;
+fn aval_fn_typed_float() -> PyTypeAvalFn {
+    Arc::new(|value: &CoreIrValue| {
+        let literal = (&**value as &dyn Any)
+            .downcast_ref::<TypedFloat>()
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "typed float abstractification received a different value type",
+                )
+            })?;
+        Ok(AbstractValueRef::new(literal.aval()))
+    })
 }
 
-impl AbstractifyHostValue for ShapedArray {
-    fn abstractify(&self, _config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
-        Ok(self.clone())
-    }
+fn aval_fn_typed_complex() -> PyTypeAvalFn {
+    Arc::new(|value: &CoreIrValue| {
+        let literal = (&**value as &dyn Any)
+            .downcast_ref::<TypedComplex>()
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "typed complex abstractification received a different value type",
+                )
+            })?;
+        Ok(AbstractValueRef::new(literal.aval()))
+    })
 }
 
-impl AbstractifyHostValue for ShapeDtypeStruct {
-    fn abstractify(&self, _config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
-        Ok(self.to_shaped_array())
-    }
+/// Source module import side effects: install every registration once.
+///
+/// Blocking: concurrent first callers wait for the full registry.
+pub fn ensure_registered() {
+    LazyLock::force(&REGISTERED);
 }
 
-impl AbstractifyHostValue for bool {
-    fn abstractify(&self, _config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
-        Ok(shaped_abstractify_bool())
-    }
-}
-
-impl AbstractifyHostValue for i8 {
-    fn abstractify(&self, config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
-        Ok(shaped_abstractify_typed_array([], DType::Int8, config))
-    }
-}
-
-impl AbstractifyHostValue for i16 {
-    fn abstractify(&self, config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
-        Ok(shaped_abstractify_typed_array([], DType::Int16, config))
-    }
-}
-
-impl AbstractifyHostValue for i32 {
-    fn abstractify(&self, config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
-        Ok(shaped_abstractify_typed_array([], DType::Int32, config))
-    }
-}
-
-impl AbstractifyHostValue for i64 {
-    fn abstractify(&self, config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
-        shaped_abstractify_int(i128::from(*self), config)
-    }
-}
-
-impl AbstractifyHostValue for i128 {
-    fn abstractify(&self, config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
-        shaped_abstractify_int(*self, config)
-    }
-}
-
-impl AbstractifyHostValue for u8 {
-    fn abstractify(&self, config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
-        Ok(shaped_abstractify_typed_array([], DType::Uint8, config))
-    }
-}
-
-impl AbstractifyHostValue for u16 {
-    fn abstractify(&self, config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
-        Ok(shaped_abstractify_typed_array([], DType::Uint16, config))
-    }
-}
-
-impl AbstractifyHostValue for u32 {
-    fn abstractify(&self, config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
-        Ok(shaped_abstractify_typed_array([], DType::Uint32, config))
-    }
-}
-
-impl AbstractifyHostValue for u64 {
-    fn abstractify(&self, config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
-        Ok(shaped_abstractify_typed_array([], DType::Uint64, config))
-    }
-}
-
-impl AbstractifyHostValue for f32 {
-    fn abstractify(&self, config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
-        Ok(shaped_abstractify_typed_array([], DType::Float32, config))
-    }
-}
-
-impl AbstractifyHostValue for f64 {
-    fn abstractify(&self, config: &DtypeConfig) -> Result<ShapedArray, SourceError> {
-        Ok(shaped_abstractify_float(config))
-    }
-}
-
-/// Source `shaped_abstractify`: convert a host scalar or array descriptor into [`ShapedArray`].
-pub fn shaped_abstractify<T: AbstractifyHostValue + ?Sized>(
-    value: &T,
-    config: &DtypeConfig,
-) -> Result<ShapedArray, SourceError> {
-    value.abstractify(config)
+/// The source module's aliases, exposed for parity.
+pub fn shaped_array(shape: Vec<BigInt>, dtype: DType) -> ShapedArray {
+    ShapedArray::new(shape, dtype, false)
 }

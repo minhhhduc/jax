@@ -1,6 +1,6 @@
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, Once, RwLock};
 
 use indexmap::IndexMap;
 use jax::_src::ad_util::{self, SymbolicZero, Zero};
@@ -12,11 +12,13 @@ use jax::_src::core::{
 };
 use jax::_src::effects::Effects;
 use jax::_src::interpreters::batching::{
-    AxisData, BatchDim, BatchProvider, OutAxisDest, SpecMatchError, batch_jaxpr2,
-    batch_process_primitive, batch_subtrace, bdim_at_front, bind_batch_primitive_with_parent,
-    defbroadcasting, defreducer, defvectorized, from_elt, is_vmappable, matchaxis,
-    matchaxis_symzeros, merge_bdims, register_vmappable, to_elt,
+    AxisData, BatchDim, BatchProvider, BatchTrace, BatchTracer, OutAxisDest, SpecMatchError,
+    batch_jaxpr, batch_jaxpr2, batch_process_primitive, batch_subtrace, batch_subtrace_2,
+    bdim_at_front, bind_batch_primitive_with_parent, defbroadcasting, defreducer, defvectorized,
+    from_elt, is_vmappable, make_iota, matchaxis, matchaxis_symzeros, merge_bdims, ref_accum_error,
+    register_vmappable, shared_cotangent_error, to_elt, unregister_vmappable,
 };
+use jax::_src::interpreters::partial_eval::{DynamicJaxprTrace, DynamicJaxprTracer};
 use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
 use jax::_src::source_info_util::{NameStack, SourceInfo, new_source_info};
 use jax::_src::tree_util::{PyTreeDict, PyTreeTuple, tree_flatten};
@@ -337,6 +339,33 @@ static TRACE_EXPAND_DIMS_P: LazyLock<Primitive> = LazyLock::new(|| {
     prim
 });
 
+/// Host value with no plain JAX aval, mirroring vmappables such as `sparse.BCOO`.
+#[derive(Clone, Debug)]
+struct CustomVmappable(CoreIrValue);
+
+static REGISTER_CUSTOM_VMAPPABLE: Once = Once::new();
+
+fn ensure_custom_vmappable() {
+    REGISTER_CUSTOM_VMAPPABLE.call_once(|| {
+        register_vmappable(
+            TypeId::of::<CustomVmappable>(),
+            Arc::new(|prov, trace, val, spec| {
+                let inner = &(&**val as &dyn Any)
+                    .downcast_ref::<CustomVmappable>()
+                    .unwrap()
+                    .0;
+                to_elt(trace, inner, spec, prov)
+            }),
+            Arc::new(|prov, trace, ax_sz, sum_match, idx, val, dest| {
+                let (elt, _) = from_elt(trace, ax_sz, sum_match, idx, val, dest, prov)?;
+                Ok(Arc::new(CustomVmappable(elt)))
+            }),
+            None,
+            None,
+        );
+    });
+}
+
 struct EmptyCtxProvider;
 
 impl JaxprEqnContextProvider for EmptyCtxProvider {
@@ -512,26 +541,15 @@ impl BatchProvider for TestBatchProvider {
         )))
     }
 
-    fn add_jaxvals(
-        &self,
-        parent: Option<&CoreIrValue>,
-        x: CoreIrValue,
-        y: CoreIrValue,
-    ) -> Result<CoreIrValue, CoreIrError> {
-        if parent.is_some() {
-            return bind_batch_primitive_with_parent(
-                parent,
-                &PrimitiveRef::from(ad_util::add_jaxvals_p()),
-                &[x, y],
-                &JaxprParams::default(),
-                self,
-            );
-        }
-        let a = tensor_ref(&x);
-        let b = tensor_ref(&y);
-        assert_eq!(a.shape, b.shape);
-        let data: Vec<f64> = a.data.iter().zip(&b.data).map(|(u, v)| u + v).collect();
-        Ok(TensorVal::arc(a.shape.clone(), data))
+    fn invalid_output_repr(&self, val: &CoreIrValue) -> Result<(String, String), SourceError> {
+        Ok((
+            if let Some(t) = (&**val as &dyn Any).downcast_ref::<TensorVal>() {
+                format!("TensorVal(shape={:?})", t.shape)
+            } else {
+                "<batched output>".to_owned()
+            },
+            "<class 'object'>".to_owned(),
+        ))
     }
 
     fn current_jaxpr_eqn_context(&self) -> Result<JaxprEqnContext, SourceError> {
@@ -570,6 +588,25 @@ impl JaxprEvalProvider for EvalBridge<'_> {
     }
 }
 
+static REGISTER_TENSOR_ADDER: Once = Once::new();
+
+/// `add_any` needs a host adder for the concrete value type, exactly like the
+/// source `register_jaxval_adders` provider.
+fn ensure_tensor_adder() {
+    REGISTER_TENSOR_ADDER.call_once(|| {
+        ad_util::register_raw_jaxval_adder(
+            TypeId::of::<TensorVal>(),
+            Arc::new(|x, y| {
+                let a = tensor_ref(x);
+                let b = tensor_ref(y);
+                assert_eq!(a.shape, b.shape);
+                let data: Vec<f64> = a.data.iter().zip(&b.data).map(|(u, v)| u + v).collect();
+                Ok(TensorVal::arc(a.shape.clone(), data))
+            }),
+        );
+    });
+}
+
 fn setup_batch_prims() -> (
     Primitive,
     Primitive,
@@ -577,6 +614,7 @@ fn setup_batch_prims() -> (
     Primitive,
     TestBatchProvider,
 ) {
+    ensure_tensor_adder();
     let neg_p = Primitive::new("batch_neg");
     let neg_impl: PrimitiveCallback = Arc::new(|args, _| {
         let t = tensor_ref(&args[0]);
@@ -895,30 +933,7 @@ fn add_batched_and_axis_utilities_work() {
 fn vmappable_registry_and_batch_jaxpr_work() {
     let (_neg_p, _add_p, mul_p, reduce_sum_p, prov) = setup_batch_prims();
 
-    #[derive(Clone, Debug)]
-    struct CustomVmappable(CoreIrValue);
-
-    register_vmappable(
-        TypeId::of::<CustomVmappable>(),
-        Arc::new(|prov, trace, val, dest| {
-            let inner = &(&**val as &dyn Any)
-                .downcast_ref::<CustomVmappable>()
-                .unwrap()
-                .0;
-            let spec = match dest {
-                OutAxisDest::NotMapped => None,
-                OutAxisDest::Axis(a) => Some(*a as isize),
-                _ => Some(0),
-            };
-            to_elt(trace, inner, spec, prov)
-        }),
-        Arc::new(|prov, trace, ax_sz, sum_match, idx, val, dest| {
-            let (elt, _) = from_elt(trace, ax_sz, sum_match, idx, val, dest, prov)?;
-            Ok(Arc::new(CustomVmappable(elt)))
-        }),
-        None,
-        None,
-    );
+    ensure_custom_vmappable();
 
     let cv = Arc::new(CustomVmappable(TensorVal::arc(vec![2], vec![3.0, 4.0]))) as CoreIrValue;
     assert!(is_vmappable(&cv));
@@ -1045,4 +1060,271 @@ fn vmappable_registry_and_batch_jaxpr_work() {
         &prov
     )
     .unwrap();
+}
+
+#[test]
+fn to_elt_dispatches_registered_handlers_with_the_raw_spec() {
+    ensure_custom_vmappable();
+    let prov = TestBatchProvider::new(Vec::new());
+    let trace = BatchTrace::new(
+        None,
+        TraceTag::new(),
+        AxisData::new(Some("i".to_owned()), 2, None, None),
+    );
+    let custom = Arc::new(CustomVmappable(TensorVal::arc(vec![2], vec![3.0, 4.0]))) as CoreIrValue;
+
+    let unmapped = to_elt(&trace, &custom, None, &prov).unwrap();
+    assert!((&*unmapped as &dyn Any).is::<TensorVal>());
+
+    // The handler receives the raw axis; probing the custom value's own aval
+    // (which has none) must not happen on this path.
+    let mapped = to_elt(&trace, &custom, Some(0), &prov).unwrap();
+    let bt = (&*mapped as &dyn Any)
+        .downcast_ref::<BatchTracer>()
+        .expect("handler result");
+    assert_eq!(bt.batch_dim(), &BatchDim::Axis(0));
+}
+
+#[test]
+fn matchaxis_uses_source_diagnostics() {
+    let prov = TestBatchProvider::new(Vec::new());
+    let axis_data = AxisData::new(Some("i".to_owned()), 2, None, None);
+    let x = TensorVal::arc(vec![2], vec![1.0, 2.0]);
+
+    let err = matchaxis(
+        None,
+        &axis_data,
+        &BatchDim::Axis(0),
+        &OutAxisDest::NotMapped,
+        x,
+        false,
+        &prov,
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.to_string(),
+        "vmap has mapped output (axis_name=i) but out_axes is None"
+    );
+
+    let anon = AxisData::new(None, 2, None, None);
+    let err = matchaxis(
+        None,
+        &anon,
+        &BatchDim::Axis(0),
+        &OutAxisDest::NotMapped,
+        TensorVal::arc(vec![2], vec![1.0, 2.0]),
+        false,
+        &prov,
+    )
+    .unwrap_err();
+    match err {
+        CoreIrError::Source(source) => {
+            assert_eq!(source.class(), SourceErrorClass::SpecMatchError);
+            assert!(source.message().contains("leaf_idx=None"));
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
+#[test]
+fn matchaxis_wraps_non_jax_outputs_with_the_source_type_error() {
+    let prov = TestBatchProvider::new(Vec::new());
+    let axis_data = AxisData::new(Some("i".to_owned()), 2, None, None);
+    let not_jax = Arc::new(7_u8) as CoreIrValue;
+    let err = matchaxis(
+        None,
+        &axis_data,
+        &BatchDim::NotMapped,
+        &OutAxisDest::Axis(0),
+        not_jax,
+        false,
+        &prov,
+    )
+    .unwrap_err();
+    match err {
+        CoreIrError::Source(source) => {
+            assert_eq!(source.class(), SourceErrorClass::TypeError);
+            assert_eq!(
+                source.message(),
+                "Output from batched function <batched output> with type <class 'object'> is not a \
+                 valid JAX type"
+            );
+            assert!(source.cause().is_some());
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
+#[test]
+fn batch_trace_stage_value_delegates_to_its_parent() {
+    let prov = TestBatchProvider::new(Vec::new());
+    let dyn_trace = DynamicJaxprTrace::new(None, None, false, false);
+    let dyn_val: CoreIrValue = Arc::new(dyn_trace);
+    let trace = BatchTrace::new(
+        Some(dyn_val),
+        TraceTag::new(),
+        AxisData::new(Some("i".to_owned()), 2, None, None),
+    );
+
+    let staged = trace
+        .owner()
+        .stage_value(TensorVal::arc(vec![3], vec![1.0, 2.0, 3.0]), &prov)
+        .unwrap();
+    assert!((&*staged as &dyn Any).is::<DynamicJaxprTracer>());
+
+    // Values of this very trace pass through unchanged.
+    let tracer = BatchTracer::new(
+        &trace,
+        TensorVal::arc(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]),
+        BatchDim::Axis(0),
+        None,
+        &prov,
+    )
+    .unwrap();
+    let tracer_val: CoreIrValue = Arc::new(tracer);
+    let passed = trace
+        .owner()
+        .stage_value(Arc::clone(&tracer_val), &prov)
+        .unwrap();
+    assert!(Arc::ptr_eq(&passed, &tracer_val));
+}
+
+#[test]
+fn remediation_errors_include_the_source_references() {
+    let shared = shared_cotangent_error("f").to_string();
+    assert!(shared.contains("Summing that left cotangent over the batch would count the"));
+    assert!(shared.contains("generic_batching=True"));
+    assert!(shared.contains(
+        "https://docs.jax.dev/en/latest/301/custom-derivatives.html#jax-301-vmap-shared-outputs"
+    ));
+
+    let refs = ref_accum_error("g").to_string();
+    assert!(refs.contains("with_refs method"));
+    assert!(refs.contains("jax.ad.GradValue()"));
+    assert!(refs.contains(
+        "https://docs.jax.dev/en/latest/301/custom-derivatives.html#jax-301-vmap-ref-accums"
+    ));
+}
+
+#[test]
+fn batch_jaxpr_stages_add_jaxvals_through_the_parent_trace() {
+    let (_neg_p, _add_p, _mul_p, _reduce_sum_p, prov) = setup_batch_prims();
+    let v_aval = AbstractValueRef::new(TensorAval { shape: vec![3] });
+    let x = Var::new(v_aval.clone());
+    let y = Var::new(v_aval.clone());
+    let out = Var::new(v_aval);
+    let ctx = JaxprEqnContext::new(&EmptyCtxProvider).unwrap();
+    let closed_jx = Jaxpr::new_normal(
+        &EmptyCtxProvider,
+        Vec::new(),
+        vec![x.clone(), y.clone()],
+        vec![Atom::Var(out.clone())],
+        vec![new_jaxpr_eqn(
+            vec![Atom::Var(x), Atom::Var(y)],
+            vec![out],
+            PrimitiveRef::from(ad_util::add_jaxvals_p()),
+            JaxprParams::default(),
+            Effects::new(),
+            Some(new_source_info()),
+            ctx,
+        )],
+        Effects::new(),
+        Some(DebugInfo::new("vmap", "add", None, ResultPaths::Unknown)),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let axis_data = AxisData::new(Some("b".to_owned()), 2, None, None);
+    let (batched_jx, out_batched) =
+        batch_jaxpr(&closed_jx, &axis_data, &[true, false], &[true], &prov).unwrap();
+    assert_eq!(out_batched, vec![true]);
+
+    let bx = TensorVal::arc(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let by = TensorVal::arc(vec![3], vec![10.0, 20.0, 30.0]);
+    let eval_res = eval_jaxpr(
+        &batched_jx,
+        &batched_jx.consts().read().unwrap().clone(),
+        &[bx, by],
+        true,
+        &mut EvalBridge(&prov),
+    )
+    .unwrap();
+    assert_eq!(tensor_ref(&eval_res[0]).shape, vec![2, 3]);
+    assert_eq!(
+        tensor_ref(&eval_res[0]).data,
+        vec![11.0, 22.0, 33.0, 14.0, 25.0, 36.0]
+    );
+}
+
+/// Axis-size host type used to exercise the `make_iota` handler registry.
+#[derive(Clone, Debug)]
+struct CustomAxisSize(usize);
+
+static REGISTER_CUSTOM_AXIS_SIZE: Once = Once::new();
+
+fn ensure_custom_axis_size(prov: &TestBatchProvider) {
+    let _ = prov;
+    REGISTER_CUSTOM_AXIS_SIZE.call_once(|| {
+        register_vmappable(
+            TypeId::of::<CustomAxisSize>(),
+            Arc::new(|prov, trace, val, spec| to_elt(trace, val, spec, prov)),
+            Arc::new(|prov, trace, ax_sz, sum_match, idx, val, dest| {
+                let (elt, _) = from_elt(trace, ax_sz, sum_match, idx, val, dest, prov)?;
+                Ok(elt)
+            }),
+            Some(TypeId::of::<CustomAxisSize>()),
+            Some(Arc::new(|_prov, axis_size| {
+                let size = (&**axis_size as &dyn Any)
+                    .downcast_ref::<CustomAxisSize>()
+                    .expect("axis size type");
+                Ok(Arc::new(size.0 * 2) as CoreIrValue)
+            })),
+        );
+    });
+}
+
+#[test]
+fn make_iota_uses_registered_handlers_and_reports_the_missing_provider() {
+    let prov = TestBatchProvider::new(Vec::new());
+    ensure_custom_axis_size(&prov);
+    let axis_size: CoreIrValue = Arc::new(CustomAxisSize(4));
+    let iota = make_iota(&axis_size, &prov).unwrap();
+    assert_eq!(*iota.downcast_ref::<usize>().unwrap(), 8);
+
+    // `lax.iota` is unported: unmatched axis-size types report the provider.
+    let unmatched: CoreIrValue = Arc::new("four".to_owned());
+    match make_iota(&unmatched, &prov).unwrap_err() {
+        CoreIrError::UnsupportedProvider { operation } => assert_eq!(operation, "lax.iota"),
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
+#[test]
+fn unregister_vmappable_keeps_the_registration() {
+    ensure_custom_vmappable();
+    let custom = Arc::new(CustomVmappable(TensorVal::arc(vec![2], vec![1.0, 2.0]))) as CoreIrValue;
+    assert!(is_vmappable(&custom));
+    unregister_vmappable(TypeId::of::<CustomVmappable>());
+    assert!(is_vmappable(&custom));
+}
+
+#[test]
+fn batch_subtrace_2_returns_output_batch_dims() {
+    let prov = TestBatchProvider::new(Vec::new());
+    let axis_data = AxisData::new(Some("i".to_owned()), 2, None, None);
+    let x = TensorVal::arc(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let (outs, dims) = batch_subtrace_2(
+        |_trace, args| Ok(vec![Arc::clone(&args[0])]),
+        None,
+        TraceTag::new(),
+        axis_data,
+        &[BatchDim::Axis(0)],
+        &[x],
+        &prov,
+    )
+    .unwrap();
+    assert_eq!(dims, vec![BatchDim::Axis(0)]);
+    // The returned values are the unwrapped batch values, not the mapped avals.
+    assert_eq!(tensor_ref(&outs[0]).shape, vec![2, 3]);
 }

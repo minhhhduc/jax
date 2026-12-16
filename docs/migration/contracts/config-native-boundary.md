@@ -1,8 +1,12 @@
 # Native configuration boundary contract
 
-Status: source-derived design contract; documentation only. This file does not
-select an ABI, add an adapter, or claim that native configuration is available
-to the Python-free Rust build.
+Status: selected ABI, implemented. The user chose the native split on
+2026-12-14 (Q-08 / R-25): the global plus thread-local algorithm is available
+through a nanobind-free native core, a function-table C ABI exposes it, and
+`jaxlib::config` binds that table. The core lives under `jaxlib/native/config`
+because `/jax/` is an unversioned embedded checkout; the upstream tree stays
+pristine. See "Selected ABI" below for the surface, ownership rules, the
+placement constraint and the verification limits.
 
 The source authority is JAX v0.12.1 at
 `f89b64d60e936e8612f15d8d5dd0c0003d5007fb`. The relevant source paths are
@@ -323,3 +327,57 @@ TLS or global value implementation is included.
 
 No source, Cargo, native build, graph, or index changes are part of this
 contract.
+
+## Selected ABI (implemented 2026-12-14)
+
+Native files (tracked in this repository):
+
+* `jaxlib/native/config/config_core.h`, `config_core.cc` - the pinned
+  algorithm: process registration order, per-thread overrides, unset sentinel,
+  JIT/trace/jaxpr snapshots, exact context arity errors. No Python or nanobind
+  dependency; the only synchronization is std mutexes.
+* `jaxlib/native/config/config_c_api.h`, `config_c_api.cc` - one exported
+  symbol, `jax_config_api()`, returning an immutable `JaxConfigApi` table (size
+  plus version `0.1`, 18 operations). Handles are `{value, ops}` pairs; a null
+  value is the unset sentinel. Every returned handle is a new reference.
+
+Placement: upstream `jax/jaxlib/config.{h,cc}` remains unchanged. The user
+allowed editing those files (Q-08), but `/jax/` is an ignored embedded checkout:
+staging files inside it is not possible without special machinery, so an edit
+there could not be versioned and would vanish with the next checkout. The
+Python-free core therefore lives in the tracked tree and cites the pinned
+source. Consequence: the upstream Python binding layer keeps its nanobind
+implementation, which this project does not build; the Rust path never touches
+it.
+
+Rust side: `jaxlib/config.rs` declares the table, wraps values as
+`Arc`-owned `Any + Send + Sync` payloads with `retain`/`release` overflow
+safety, and exposes `ConfigApi`/`ConfigLibrary`. `jaxlib/tests/config_test.rs`
+builds the core and C ABI with the selected G++ toolchain, loads the resulting
+shared library, and checks registration order, global/thread-local/unset
+transitions, identity preservation, snapshot order and names, invalid keys and
+the exact arity diagnostics.
+
+Ownership rules that the ABI enforces:
+
+* the core never dereferences a value; only the supplied `retain`/`release`
+  run, so Rust owns value semantics and identity is the allocation address;
+* `swap_local` returns the previous local state with its reference transferred
+  to the caller, which is what nested context managers and unwinding need;
+* `visit_values` snapshots and retains values before invoking the visitor, so
+  no core lock is held while an embedding layer calls into its own runtime.
+
+Verification scope and limits:
+
+* the core and C ABI compile warning-free with `g++ -std=c++17 -Wall -Wextra`
+  and are exercised end-to-end from Rust;
+* the upstream nanobind binding layer is unmodified and unbuilt here: the
+  project has no nanobind/absl toolchain, and the Rust port replaces that layer
+  rather than calling it. `jax/jaxlib/config_test.py` remains the upstream
+  behavioral reference for the algorithm;
+* `src/_src/config/native.rs` connects `NativeConfigProvider` to this ABI for
+  None, booleans, arbitrary-precision integers, binary64 floats, strings and
+  the initial dtype-policy enums. Other value
+  codecs and option registrations remain unfinished;
+* the config module stays loaded for the process lifetime because native
+  global state and TLS have no shutdown protocol. There is no safe unload API.

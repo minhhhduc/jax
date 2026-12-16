@@ -1,0 +1,87 @@
+[Index](README.md) | [Requirements](../requirements.md)
+
+# Host arrays for reference and test layers
+
+Status: approved extension of R-21, 2026-12-16 (user decision). Scope: the
+external-NumPy operations in `jax/_src/hashable_array.py`, `jax/_src/lax_reference.py`
+and `jax/_src/public_test_util.py` (R-19/R-20 boundary before translation).
+
+## Decision
+
+Use Rust `ndarray`-free, dtype-erased host arrays in
+`src/_src/host_array.rs` as the substrate for JAX modules that operate on
+external NumPy host values for *reference and test* purposes. The module
+provides the NumPy behavior those modules rely on: NumPy promotion, NumPy
+float/integer edge semantics (signed zero, integer floor division, overflow
+wrapping, NaN-propagating `maximum`/`minimum`), broadcasting, reductions,
+indexing-free `where`/`take`, `concatenate`/`stack` and `matmul`.
+
+Like R-21 this boundary does not port NumPy, does not replace `jax.numpy` and
+does not implement a traced JAX array or a native backend. It is an internal
+host-value engine, not an execution path for `jax.jit`: JAX device execution
+still requires the real PJRT backend (Task 3/6).
+
+## Coverage
+
+Supported dtypes: `bool`, `int8/16/32/64`, `uint8/16/32/64`, `float32`,
+`float64`, `complex64`, `complex128`. Every other JAX dtype (1/2/4-bit
+integers, 4/6/8-bit floats, `bfloat16`, `float16`, `complex32`, `float0`,
+strings) reports an explicit `UnsupportedDtype` error from the layer instead of
+silently widening or reinterpreting values; modules that need them stay active.
+
+Integration points:
+
+* `hashable_array.rs` wraps a copied, read-only host array and hashes
+  `(shape, dtype, tobytes())`, matching the source.
+* `lax_reference.py` additionally imports `opt_einsum` and `scipy.special`;
+  those two external dependencies are a separate unresolved decision and are
+  not covered by this boundary.
+* `public_test_util.py` is translated against this layer where its operations
+  are in the covered set; anything outside it stays an explicit provider error.
+
+## Semantics that must be preserved
+
+* Promotion follows NumPy `result_type` for the supported set (bool < integer <
+  floating < complex, integer width pairs, unsigned/signed widening and the
+  `int64`/`uint64` + float promotion to `float64`).
+* Mixed int/float promotion uses NumPy's mantissa rule (`int16 + float32 ->
+  float32`, `int32 + float32 -> float64`).
+* Integer arithmetic wraps, integer true division produces `float64`, integer
+  floor division follows Python floor semantics, remainder takes the divisor's
+  sign, and float `maximum`/`minimum` propagate NaN.
+* Bool arithmetic matches NumPy: `+` is logical or, `*` is logical and, `-`
+  raises the NumPy "boolean subtract" `TypeError`.
+* Broadcasts are materialized; the layer is a reference substrate, not a
+  performance-critical kernel library. Documented allocations are preferable to
+  aliasing bugs in test/reference code.
+* `tobytes()` uses little-endian C order, matching the source `HashableArray`
+  hash input on the supported targets.
+
+## Delivery and evidence
+
+Tests live in `tests/host_array_test.rs` and assert the behaviors above,
+including the explicit `UnsupportedDtype` errors. `hashable_array` tests live in
+`tests/hashable_array_test.rs`.
+
+## Reference-layer external dependencies
+
+User decision (2026-12-16): for `jax/_src/lax_reference.py`, use Rust crates
+instead of reimplementing existing functions.
+
+* `scipy.special` → **`so-special` 0.4.0** (audited pure-Rust special functions,
+  MIT/Apache-2.0, `rust-version = 1.97`; toolchain here is `rustc 1.100.1`). It
+  covers every function the reference needs: `betainc`, `lgamma`, `digamma`,
+  `gammainc`/`gammaincc`, `erf`, `erfc`, `erfinv`, `bessel_i0e`, `bessel_i1e`.
+  The crate computes in `f64`; the port casts `f32` inputs to `f64` and back,
+  so `f32` results are at least as accurate as the source's `float32` path
+  (verified against known values in `tests/lax_reference_test.rs`). NaN/Inf
+  propagation is inherited from the crate's `f64` math.
+* `opt_einsum` → **`ndarray-einsum` 0.9.0** (Apache-2.0, `rust-version = 1.65`),
+  which depends on **ndarray 0.17** — the same major version this workspace
+  already uses, so no duplicate ndarray engine is pulled in. `dot_general`
+  builds einsum subscripts from the dimension numbers. Integer operands are
+  contracted in `f64` and cast back (documented narrowing); complex operands
+  report `UnsupportedOperation` until a verified complex path exists.
+
+Deferred kernels that need host-array work rather than external crates:
+`reduce_window`, `conv*`, `ragged_dot`, `select_and_gather_add`.

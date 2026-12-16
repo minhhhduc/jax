@@ -29,7 +29,10 @@ fn transform_id(tag: &'static u8) -> usize {
     std::ptr::from_ref(tag) as usize
 }
 
-/// Ensure built-in batching rules (`add_jaxvals_p`, `ref_p`) are registered once.
+/// Ensure the built-in `add_jaxvals_p` batching rule is registered once.
+///
+/// Upstream also registers `ref_p` here, but this port has no `ref_p` primitive
+/// yet; mutable-array batching stays active until that provider exists.
 pub fn ensure_batching_builtin_rules() {
     REGISTER_BATCHING_BUILTINS_ONCE.call_once(|| {
         register_fancy_batcher(ad_util::add_jaxvals_p(), Arc::new(add_batched));
@@ -116,6 +119,23 @@ pub struct Sum;
 /// Output-axis sentinel inferring output batch axis from the traced output.
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct Infer;
+
+/// Source `out_axes` rendering used by the named-axis mismatch diagnostic.
+///
+/// Python formats the destination spec itself, so the reachable cases are
+/// `None` and an integer axis; the marker objects keep their source class path
+/// because object addresses are not stable.
+fn out_axes_repr(dst: &OutAxisDest) -> String {
+    match dst {
+        OutAxisDest::NotMapped => "None".to_owned(),
+        OutAxisDest::Axis(axis) => axis.to_string(),
+        OutAxisDest::ZeroIfMapped => {
+            "<jax._src.interpreters.batching.ZeroIfMapped object>".to_owned()
+        }
+        OutAxisDest::Sum => "<jax._src.interpreters.batching.Sum object>".to_owned(),
+        OutAxisDest::Infer => "<jax._src.interpreters.batching.Infer object>".to_owned(),
+    }
+}
 
 /// Destination batch-axis specification for `matchaxis` and `from_elt`.
 #[derive(Clone, Debug, PartialEq)]
@@ -254,13 +274,15 @@ pub trait BatchProvider: Send + Sync {
         params: &JaxprParams,
     ) -> Result<CoreIrValue, CoreIrError>;
 
-    fn add_jaxvals(
-        &self,
-        _parent: Option<&CoreIrValue>,
-        x: CoreIrValue,
-        y: CoreIrValue,
-    ) -> Result<CoreIrValue, CoreIrError> {
-        ad_util::add_jaxvals_p().call_impl(&[x, y], &JaxprParams::default())
+    /// Source `repr(x)` and `type(x)` for the invalid batched-output diagnostic.
+    ///
+    /// Only a host provider knows how to render a non-JAX value, so the default
+    /// reports the missing seam instead of guessing from Rust's `Debug` output.
+    fn invalid_output_repr(&self, _val: &CoreIrValue) -> Result<(String, String), SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::ProviderError,
+            "batched output representation requires a provider",
+        ))
     }
 
     fn custom_bind_with_parent(
@@ -422,7 +444,7 @@ pub type ToEltHandler = Arc<
             &dyn BatchProvider,
             &TraceRef<BatchTrace>,
             &CoreIrValue,
-            &OutAxisDest,
+            Option<isize>,
         ) -> Result<CoreIrValue, CoreIrError>
         + Send
         + Sync,
@@ -442,8 +464,10 @@ pub type FromEltHandler = Arc<
         + Sync,
 >;
 
+/// Source `MakeIotaHandler`: receives the axis-size value, not a converted
+/// integer, so custom axis-size types keep their identity.
 pub type MakeIotaHandler =
-    Arc<dyn Fn(&dyn BatchProvider, usize) -> Result<CoreIrValue, CoreIrError> + Send + Sync>;
+    Arc<dyn Fn(&dyn BatchProvider, &CoreIrValue) -> Result<CoreIrValue, CoreIrError> + Send + Sync>;
 
 struct VmappableEntry {
     to_elt: ToEltHandler,
@@ -485,6 +509,33 @@ pub fn register_vmappable(
     }
 }
 
+/// Source `unregister_vmappable`: the source body is `pass`; registration is
+/// intentionally permanent, so this is a documented no-op.
+pub fn unregister_vmappable(_data_type: TypeId) {}
+
+/// Source `make_iota`: use a registered axis-size handler, otherwise build the
+/// source `lax.iota('int32', int(axis_size))`.
+///
+/// `lax` primitives are not ported, so an unmatched axis-size type reports the
+/// missing provider instead of inventing an index array.
+pub fn make_iota(
+    axis_size: &CoreIrValue,
+    provider: &dyn BatchProvider,
+) -> Result<CoreIrValue, CoreIrError> {
+    let type_id = (&**axis_size as &dyn Any).type_id();
+    let handler = MAKE_IOTA_HANDLERS
+        .read()
+        .expect("make_iota_handlers lock poisoned")
+        .get(&type_id)
+        .map(Arc::clone);
+    if let Some(handler) = handler {
+        return handler(provider, axis_size);
+    }
+    Err(CoreIrError::UnsupportedProvider {
+        operation: "lax.iota",
+    })
+}
+
 pub fn is_vmappable(x: &CoreIrValue) -> bool {
     let type_id = (&**x as &dyn Any).type_id();
     VMAPPABLES
@@ -493,15 +544,20 @@ pub fn is_vmappable(x: &CoreIrValue) -> bool {
         .contains_key(&type_id)
 }
 
+/// Source `util.canonicalize_axis`, narrowed to a `usize` index.
 pub fn canonicalize_axis_usize(axis: isize, ndim: usize) -> Result<usize, CoreIrError> {
-    let n = ndim as isize;
-    if n <= 0 || axis < -n || axis >= n {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::ValueError,
-            format!("AxisError: axis {axis} is out of bounds for array of dimension {ndim}"),
-        )));
-    }
-    Ok(axis.rem_euclid(n) as usize)
+    let canon = crate::_src::util::canonicalize_axis(&axis, &ndim).map_err(|error| {
+        CoreIrError::Source(SourceError::new(
+            error.source_class().unwrap_or(SourceErrorClass::ValueError),
+            error.message().to_owned(),
+        ))
+    })?;
+    usize::try_from(&canon).map_err(|_| {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::OverflowError,
+            "canonical axis does not fit in usize",
+        ))
+    })
 }
 
 pub fn to_elt(
@@ -517,14 +573,9 @@ pub fn to_elt(
         .get(&type_id)
         .map(|e| Arc::clone(&e.to_elt));
     if let Some(h) = handler {
-        let dest = match spec {
-            None => OutAxisDest::NotMapped,
-            Some(ax) => {
-                let rank = shape_batch_core(provider, x)?.len();
-                OutAxisDest::Axis(canonicalize_axis_usize(ax, rank)?)
-            }
-        };
-        return h(provider, trace, x, &dest);
+        // Handlers receive the raw map spec; only the plain-value path below
+        // canonicalizes it against the value's rank.
+        return h(provider, trace, x, spec);
     }
     let Some(ax) = spec else {
         return Ok(Arc::clone(x));
@@ -580,15 +631,13 @@ pub fn from_elt(
         provider,
     ) {
         Ok(matched) => Ok((matched, bdim_inferred)),
-        Err(err) => {
-            if err.to_string().contains("SpecMatchError") {
-                return Err(CoreIrError::Source(SourceError::new(
-                    SourceErrorClass::ValueError,
-                    SpecMatchError::new(Some(leaf_idx), bdim, spec.clone()).to_string(),
-                )));
-            }
-            Err(err)
+        Err(CoreIrError::Source(source)) if source.class() == SourceErrorClass::SpecMatchError => {
+            Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::SpecMatchError,
+                SpecMatchError::new(Some(leaf_idx), bdim, spec.clone()).to_string(),
+            )))
         }
+        Err(err) => Err(err),
     }
 }
 
@@ -764,7 +813,13 @@ impl BatchTracer {
         let Some(ref si) = self.source_info else {
             return String::new();
         };
-        format!("\nThis VmapTracer was created on:\n  {}", si.name_stack())
+        // Source `source_info_util.summarize` needs the traceback provider this
+        // port does not have yet; the name stack stands in for it.
+        format!(
+            "\nThis VmapTracer with object id {} was created on line:\n  {}",
+            std::ptr::from_ref(self) as usize,
+            si.name_stack()
+        )
     }
 }
 
@@ -829,13 +884,37 @@ impl BatchTrace {
         (Arc::clone(val), BatchDim::NotMapped)
     }
 
-    pub fn stage_value(&self, val: &CoreIrValue) -> CoreIrValue {
-        if let Some(bt) = (&**val as &dyn Any).downcast_ref::<BatchTracer>()
+    /// Source `BatchTrace.stage_value`: values from this trace pass through,
+    /// everything else is staged by the parent trace.
+    pub fn stage_value(
+        &self,
+        val: CoreIrValue,
+        provider: &dyn BatchProvider,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        if let Some(bt) = (&*val as &dyn Any).downcast_ref::<BatchTracer>()
             && bt.trace.owner().tag.same_identity(&self.tag)
         {
-            return Arc::clone(val);
+            return Ok(val);
         }
-        Arc::clone(val)
+        let Some(parent) = self.parent_trace.as_ref() else {
+            return Ok(val);
+        };
+        if let Some(parent_batch) = (&**parent as &dyn Any).downcast_ref::<TraceRef<BatchTrace>>() {
+            return parent_batch.owner().stage_value(val, provider);
+        }
+        if let Some(dyn_trace) =
+            (&**parent as &dyn Any).downcast_ref::<TraceRef<DynamicJaxprTrace>>()
+        {
+            let bridge = BatchPartialEvalBridge(provider);
+            let tracer = partial_eval::dynamic_to_jaxpr_tracer(
+                dyn_trace,
+                DynamicJaxprValue::Known(val),
+                provider.current_source_info(),
+                &bridge,
+            )?;
+            return Ok(Arc::new(tracer));
+        }
+        Ok(val)
     }
 }
 
@@ -1295,6 +1374,23 @@ pub fn expand_dims_batcher(
     Ok((out, vec![BatchDim::Axis(0); n]))
 }
 
+/// Source `ad_util.add_jaxvals`: bind `add_jaxvals_p` so the owning trace
+/// (eager impl or parent `DynamicJaxprTrace`) decides how the add happens.
+fn add_jaxvals_with_parent(
+    parent: Option<&CoreIrValue>,
+    x: CoreIrValue,
+    y: CoreIrValue,
+    provider: &dyn BatchProvider,
+) -> Result<CoreIrValue, CoreIrError> {
+    bind_batch_primitive_with_parent(
+        parent,
+        &PrimitiveRef::from(ad_util::add_jaxvals_p()),
+        &[x, y],
+        &JaxprParams::default(),
+        provider,
+    )
+}
+
 pub fn add_batched(
     parent: Option<&CoreIrValue>,
     axis_data: &AxisData,
@@ -1309,20 +1405,23 @@ pub fn add_batched(
     let bdy = &batch_dims[1];
     if bdx.is_not_mapped() && bdy.is_not_mapped() {
         return Ok((
-            provider.add_jaxvals(parent, x, y)?,
+            add_jaxvals_with_parent(parent, x, y, provider)?,
             vec![BatchDim::NotMapped],
         ));
     }
     let mesh_axis = axis_data.explicit_mesh_axis.as_deref();
     if bdx == bdy {
-        return Ok((provider.add_jaxvals(parent, x, y)?, vec![bdx.clone()]));
+        return Ok((
+            add_jaxvals_with_parent(parent, x, y, provider)?,
+            vec![bdx.clone()],
+        ));
     }
     match (bdx.as_axis(), bdy.as_axis()) {
         (None, Some(ay)) => {
             let sz = shape_batch_core(provider, &y)?[ay];
             let xb = provider.broadcast(parent, x, sz, ay, mesh_axis)?;
             Ok((
-                provider.add_jaxvals(parent, xb, y)?,
+                add_jaxvals_with_parent(parent, xb, y, provider)?,
                 vec![BatchDim::Axis(ay)],
             ))
         }
@@ -1330,14 +1429,14 @@ pub fn add_batched(
             let sz = shape_batch_core(provider, &x)?[ax];
             let yb = provider.broadcast(parent, y, sz, ax, mesh_axis)?;
             Ok((
-                provider.add_jaxvals(parent, x, yb)?,
+                add_jaxvals_with_parent(parent, x, yb, provider)?,
                 vec![BatchDim::Axis(ax)],
             ))
         }
         (Some(ax), Some(ay)) => {
             let xm = provider.moveaxis(parent, x, ax, ay)?;
             Ok((
-                provider.add_jaxvals(parent, xm, y)?,
+                add_jaxvals_with_parent(parent, xm, y, provider)?,
                 vec![BatchDim::Axis(ay)],
             ))
         }
@@ -1371,7 +1470,26 @@ pub fn matchaxis(
     sum_match: bool,
     provider: &dyn BatchProvider,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let _ = typeof_batch_core(provider, &x)?;
+    if let Err(error) = typeof_batch_core(provider, &x) {
+        if !error
+            .source_class()
+            .is_some_and(SourceErrorClass::is_type_error)
+        {
+            return Err(error);
+        }
+        let (value_repr, type_repr) = provider
+            .invalid_output_repr(&x)
+            .map_err(CoreIrError::Source)?;
+        let message = format!(
+            "Output from batched function {value_repr} with type {type_repr} is not a valid JAX type"
+        );
+        return Err(CoreIrError::Source(match error {
+            CoreIrError::Source(source) => {
+                SourceError::with_cause(SourceErrorClass::TypeError, message, source)
+            }
+            _ => SourceError::new(SourceErrorClass::TypeError, message),
+        }));
+    }
     let same = match (src, dst) {
         (BatchDim::NotMapped, OutAxisDest::NotMapped) => true,
         (BatchDim::Axis(a), OutAxisDest::Axis(b)) => a == b,
@@ -1403,11 +1521,14 @@ pub fn matchaxis(
             if let Some(ref name) = axis_data.name {
                 Err(CoreIrError::Source(SourceError::new(
                     SourceErrorClass::ValueError,
-                    format!("vmap has mapped output (axis_name={name}) but out_axes is {dst:?}"),
+                    format!(
+                        "vmap has mapped output (axis_name={name}) but out_axes is {}",
+                        out_axes_repr(dst)
+                    ),
                 )))
             } else {
                 Err(CoreIrError::Source(SourceError::new(
-                    SourceErrorClass::ValueError,
+                    SourceErrorClass::SpecMatchError,
                     SpecMatchError::new(None, src.clone(), dst.clone()).to_string(),
                 )))
             }
@@ -1574,6 +1695,50 @@ where
     let mut out_dims = Vec::with_capacity(outs.len());
     for v in &outs {
         let (val, dim) = owner.to_batch_info(v);
+        out_vals.push(val);
+        out_dims.push(dim);
+    }
+    Ok((out_vals, out_dims))
+}
+
+/// Source `batch_subtrace_2`: like [`batch_subtrace`] but returns the output
+/// batch dims instead of storing them in an auxiliary slot.
+///
+/// The port has no current-trace stack, so the parent trace is explicit.
+pub fn batch_subtrace_2<F>(
+    fun: F,
+    parent_trace: Option<&CoreIrValue>,
+    tag: TraceTag,
+    axis_data: AxisData,
+    in_dims: &[BatchDim],
+    in_vals: &[CoreIrValue],
+    provider: &dyn BatchProvider,
+) -> Result<(Vec<CoreIrValue>, Vec<BatchDim>), CoreIrError>
+where
+    F: FnOnce(&TraceRef<BatchTrace>, &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>,
+{
+    let trace = BatchTrace::new(parent_trace.cloned(), tag, axis_data);
+    let src = provider.current_source_info();
+    let mut in_tracers = Vec::with_capacity(in_vals.len());
+    for (x, dim) in in_vals.iter().zip(in_dims.iter()) {
+        if dim.is_not_mapped() {
+            in_tracers.push(Arc::clone(x));
+        } else {
+            in_tracers.push(Arc::new(BatchTracer::new(
+                &trace,
+                Arc::clone(x),
+                dim.clone(),
+                Some(src.clone()),
+                provider,
+            )?));
+        }
+    }
+    let outs = fun(&trace, &in_tracers)?;
+    let owner = trace.owner();
+    let mut out_vals = Vec::with_capacity(outs.len());
+    let mut out_dims = Vec::with_capacity(outs.len());
+    for value in &outs {
+        let (val, dim) = owner.to_batch_info(value);
         out_vals.push(val);
         out_dims.push(dim);
     }
@@ -1849,6 +2014,14 @@ pub fn batch_jaxpr2(
     Ok((jaxpr_out.with_consts(out_consts)?, out_dims))
 }
 
+/// Source docs link appended to `shared_cotangent_error`.
+pub const SHARED_OUTPUTS_DOCS: &str =
+    "https://docs.jax.dev/en/latest/301/custom-derivatives.html#jax-301-vmap-shared-outputs";
+
+/// Source docs link appended to `ref_accum_error`.
+pub const REF_ACCUMS_DOCS: &str =
+    "https://docs.jax.dev/en/latest/301/custom-derivatives.html#jax-301-vmap-ref-accums";
+
 pub fn shared_cotangent_error(name: &str) -> SourceError {
     SourceError::new(
         SourceErrorClass::ValueError,
@@ -1856,7 +2029,13 @@ pub fn shared_cotangent_error(name: &str) -> SourceError {
             "under vmap, the custom_vjp function {name} has a primal output that is \
              shared across the batch (unbatched) with a nonzero right cotangent, and \
              its bwd rule produced a batched left cotangent for an unbatched primal \
-             input."
+             input. Summing that left cotangent over the batch would count the \
+             shared primal output's right cotangent once per example. To resolve \
+             this, pass generic_batching=True to defvjp, which gives that whole \
+             right cotangent to the first example before summing (right for a \
+             correct bwd rule, but bwd's work on it then happens once per example), \
+             or define the operation as a jax.experimental.hijax.HiPrim with an \
+             explicit `batch` rule. See {SHARED_OUTPUTS_DOCS}"
         ),
     )
 }
@@ -1867,7 +2046,14 @@ pub fn ref_accum_error(name: &str) -> SourceError {
         format!(
             "under vmap, the custom_vjp function {name} has a bwd rule that takes \
              gradient accumulators, and the caller passed a gradient ref for one of \
-             its inputs."
+             its inputs (with a VJP's with_refs method), but vmap can't hand the \
+             rule that ref, only accumulators for values, so the gradient can't be \
+             accumulated in place. To accumulate it in place under vmap, define the \
+             operation as a jax.experimental.hijax.HiPrim with an explicit `batch` \
+             rule: the batched primitive's `vjp_bwd` gets the caller's refs. \
+             Otherwise, apply vmap after differentiation, or, for a rule that also \
+             takes a ValAccum, pass jax.ad.GradValue() in place of the ref to get \
+             the gradient as a value. See {REF_ACCUMS_DOCS}"
         ),
     )
 }

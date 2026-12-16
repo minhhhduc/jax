@@ -1,262 +1,279 @@
+//! Tests for `src/_src/state/types.rs` (`AbstractRef` avals).
+
+use std::any::Any;
 use std::sync::Arc;
 
-use indexmap::IndexMap;
+use num_bigint::BigInt;
+
 use jax::_src::core::{
-    AbstractValue, AbstractValueRef, Atom, CoreIrValue, Jaxpr, JaxprConstructionRuntime, JaxprEqn,
-    JaxprEqnContext, JaxprEqnContextProvider, JaxprTypeError, JaxprTypecheckProvider,
-    ManualAxisType, MemorySpace, Primitive, ShapedArray, SourceError, SourceErrorClass, Var,
-    check_jaxpr, new_jaxpr_eqn, positional_effects, primitive_ref, subst_input_effects,
+    AbstractValue, AbstractValueRef, CoreIrError, CoreIrValue, MemorySpace, ShapedArray,
+    SourceErrorClass, abstract_token, typematch,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::effects::{
-    EffectValue, Effects, control_flow_allowed_effects, custom_derivatives_allowed_effects,
-    partial_eval_kept_effects, remat_allowed_effects,
-};
-use jax::_src::linear_util::{DebugInfo, ResultPaths};
-use jax::_src::state::types::{
-    AbstractLinVal, AbstractRef, AccumEffect, BitcastTransform, ReadEffect, ReshapeTransform,
-    Transform, WriteEffect, canonicalize_reshape, eval_bitcast_shape, register_state_effects,
-};
+use jax::_src::state::types::{AbstractRef, shaped_array_ref};
 
-struct EmptyCtxProvider;
-
-impl JaxprEqnContextProvider for EmptyCtxProvider {
-    fn current_xla_metadata(&self) -> Result<Option<Vec<(String, CoreIrValue)>>, SourceError> {
-        Ok(None)
-    }
-
-    fn jaxpr_eqn_ctx_values(&self) -> Result<Vec<CoreIrValue>, SourceError> {
-        Ok(Vec::new())
-    }
+fn shaped(shape: &[i64], dtype: DType, weak_type: bool) -> AbstractValueRef {
+    AbstractValueRef::new(ShapedArray::new(
+        shape.iter().map(|d| BigInt::from(*d)).collect(),
+        dtype,
+        weak_type,
+    ))
 }
 
-struct TestRuntime;
-
-impl JaxprConstructionRuntime for TestRuntime {
-    fn enable_checks(&self) -> bool {
-        false
-    }
+fn reference(inner: AbstractValueRef) -> AbstractRef {
+    AbstractRef::new(inner, None, None).unwrap()
 }
 
-struct RefCheckProvider;
+#[test]
+fn ref_renders_inner_aval_and_memory_space() {
+    let plain = shaped_array_ref(
+        vec![BigInt::from(2), BigInt::from(3)],
+        DType::Float32,
+        false,
+    )
+    .unwrap();
+    assert_eq!(plain.to_string(), "Ref{float32[2,3]}");
+    assert_eq!(
+        plain.shape().unwrap(),
+        vec![BigInt::from(2), BigInt::from(3)]
+    );
+    assert_eq!(plain.dtype().unwrap(), DType::Float32);
+    assert_eq!(plain.ndim().unwrap(), 2);
+    assert_eq!(plain.size().unwrap(), BigInt::from(6));
+    assert_eq!(plain.len().unwrap(), BigInt::from(2));
 
-impl JaxprTypecheckProvider for RefCheckProvider {
-    fn is_abstract_ref(&self, aval: &AbstractValueRef) -> bool {
-        aval.downcast_ref::<AbstractRef>().is_some()
-    }
+    let host = AbstractRef::new(
+        shaped(&[2], DType::Float32, false),
+        Some(MemorySpace::Host),
+        None,
+    )
+    .unwrap();
+    assert_eq!(host.to_string(), "Ref<MemorySpace.Host>{float32[2]}");
+    // The inner aval's memory space is hidden as Device.
+    assert_eq!(
+        host.inner_aval().comparison().unwrap().memory_space,
+        MemorySpace::Device
+    );
 
-    fn abstract_eval_eqn(
-        &self,
-        _eqn: &JaxprEqn,
-        in_avals: &[AbstractValueRef],
-    ) -> Result<(Vec<AbstractValueRef>, Effects), JaxprTypeError> {
-        Ok((in_avals.to_vec(), Effects::new()))
+    let unsized_ref = reference(shaped(&[], DType::Float32, false));
+    let error = unsized_ref.len().unwrap_err();
+    assert_eq!(error.class(), SourceErrorClass::TypeError);
+    assert_eq!(error.message(), "len() of unsized object");
+}
+
+#[test]
+fn memory_space_validation_matches_the_source() {
+    let host_inner = AbstractValueRef::new(ShapedArray::new_with(
+        vec![BigInt::from(2)],
+        DType::Float32,
+        false,
+        None,
+        None,
+        MemorySpace::Host,
+        None,
+    ));
+    let error = AbstractRef::new(host_inner.clone(), None, None).unwrap_err();
+    assert_eq!(error.class(), SourceErrorClass::ValueError);
+    assert_eq!(
+        error.message(),
+        "Aval memory space MemorySpace.Host does not match the requested memory \
+         space None."
+    );
+
+    let hidden = AbstractRef::new(host_inner, Some(MemorySpace::Host), None).unwrap();
+    assert_eq!(
+        hidden.inner_aval().comparison().unwrap().memory_space,
+        MemorySpace::Device
+    );
+    assert_eq!(hidden.memory_space(), Some(MemorySpace::Host));
+}
+
+#[test]
+fn refs_update_components_and_weak_types() {
+    let ref_aval = reference(shaped(&[2], DType::Float32, false));
+    let widened = ref_aval
+        .update(Some(shaped(&[3], DType::Int32, false)), None, None)
+        .unwrap();
+    assert_eq!(widened.to_string(), "Ref{int32[3]}");
+
+    let with_space = ref_aval.update(None, Some(MemorySpace::Any), None).unwrap();
+    assert_eq!(with_space.to_string(), "Ref<MemorySpace.Any>{float32[2]}");
+
+    let weak = reference(shaped(&[2], DType::Float32, true));
+    assert!(weak.weak_type().unwrap());
+    let strong = weak.update_weak_type(false).unwrap();
+    assert!(!strong.weak_type().unwrap());
+    assert_eq!(strong.to_string(), "Ref{float32[2]}");
+
+    assert!(!ref_aval.weak_type().unwrap());
+}
+
+#[test]
+fn tangent_and_ct_avals_wrap_the_inner_result() {
+    let ints = reference(shaped(&[3], DType::Int32, false));
+    let tangent = jax::_src::core::AbstractValue::to_tangent_aval(&ints).unwrap();
+    assert_eq!(tangent.str_short(false, false).unwrap(), "Ref{float0[3]}");
+    match jax::_src::core::AbstractValue::to_ct_aval(&ints) {
+        Err(CoreIrError::UnsupportedProvider { operation }) => {
+            assert_eq!(operation, "primal_sharding_to_cotangent_sharding")
+        }
+        other => panic!("unexpected result {other:?}"),
     }
 }
 
 #[test]
-fn state_ref_effects_resolve_substitute_and_register() {
-    register_state_effects();
-    jax::macros::_src::state::types::register_state_effects!();
+fn typematch_compares_inner_avals_and_memory_spaces() {
+    let left = AbstractValueRef::new(reference(shaped(&[2], DType::Float32, true)));
+    let same = AbstractValueRef::new(reference(shaped(&[2], DType::Float32, false)));
+    let other_dtype = AbstractValueRef::new(reference(shaped(&[2], DType::Float64, false)));
+    assert!(typematch(&left, &same, false));
+    assert!(!typematch(&left, &other_dtype, false));
 
-    let v0 = Var::new(AbstractValueRef::new(ShapedArray::new(
-        [2],
-        DType::Float32,
-        false,
-    )));
-    let v1 = Var::new(AbstractValueRef::new(ShapedArray::new(
-        [2],
-        DType::Float32,
-        false,
-    )));
+    let host = AbstractValueRef::new(
+        AbstractRef::new(
+            shaped(&[2], DType::Float32, false),
+            Some(MemorySpace::Host),
+            None,
+        )
+        .unwrap(),
+    );
+    let device = AbstractValueRef::new(
+        AbstractRef::new(
+            shaped(&[2], DType::Float32, false),
+            Some(MemorySpace::Device),
+            None,
+        )
+        .unwrap(),
+    );
+    let unspecified = AbstractValueRef::new(reference(shaped(&[2], DType::Float32, false)));
+    assert!(!typematch(&host, &device, false));
+    // A missing memory space is compatible with any space.
+    assert!(typematch(&unspecified, &host, false));
+}
 
-    let read_v0 = EffectValue::new(ReadEffect::new(v0.clone()));
-    let write_v0 = EffectValue::new(WriteEffect::new(v0.clone()));
-    let accum_v0 = EffectValue::new(AccumEffect::new(v0.clone()));
-    assert_ne!(read_v0, write_v0);
-    assert_ne!(write_v0, accum_v0);
-
-    for set in [
-        &control_flow_allowed_effects,
-        &custom_derivatives_allowed_effects,
-        &partial_eval_kept_effects,
-        &remat_allowed_effects,
-    ] {
-        assert!(set.contains(&read_v0));
-        assert!(set.contains(&write_v0));
-        assert!(set.contains(&accum_v0));
-    }
-
-    let mut effs = Effects::new();
-    effs.insert(read_v0);
-    let sub = subst_input_effects(&effs, &|var| {
-        if var == &v0 { Some(v1.clone()) } else { None }
-    });
-    assert!(sub.contains(EffectValue::new(ReadEffect::new(v1.clone()))));
-
-    let ctx = JaxprEqnContext::new(&EmptyCtxProvider).unwrap();
-    let p = Primitive::new("ref_op");
-    let out = Var::new(AbstractValueRef::new(ShapedArray::new(
-        [2],
-        DType::Float32,
-        false,
-    )));
-    let mut eqn_eff = Effects::new();
-    eqn_eff.insert(EffectValue::new(WriteEffect::new(0_usize)));
-    let eqn = new_jaxpr_eqn(
-        vec![Atom::Var(v0.clone())],
-        vec![out],
-        primitive_ref(&p),
-        Arc::new(std::sync::RwLock::new(IndexMap::new())),
-        eqn_eff,
-        None,
-        ctx,
+#[test]
+fn refs_over_provider_avals_raise_attribute_errors() {
+    let ref_aval = reference(abstract_token());
+    let error = ref_aval.shape().unwrap_err();
+    assert_eq!(error.class(), SourceErrorClass::AttributeError);
+    assert!(error.message().ends_with("has no `shape`."));
+    assert!(
+        ref_aval
+            .dtype()
+            .unwrap_err()
+            .message()
+            .ends_with("has no `dtype`.")
     );
     assert!(
-        eqn.effects()
-            .contains(EffectValue::new(WriteEffect::new(v0.clone())))
+        ref_aval
+            .sharding()
+            .unwrap_err()
+            .message()
+            .ends_with("has no `sharding`.")
     );
-
-    let runtime = TestRuntime;
-    let jaxpr = Jaxpr::new_normal(
-        &runtime,
-        vec![],
-        vec![v0.clone()],
-        vec![],
-        vec![eqn],
-        Effects::new(),
-        Some(DebugInfo::new(
-            "st",
-            "st test.py:1",
-            None,
-            ResultPaths::Unknown,
-        )),
-        false,
-        None,
-    )
-    .unwrap();
-    let mut jeffs = Effects::new();
-    jeffs.insert(EffectValue::new(WriteEffect::new(v0)));
-    let jaxpr = jaxpr
-        .replace(
-            &runtime,
-            jax::_src::core::JaxprReplacement {
-                effects: Some(jeffs),
-                ..Default::default()
-            },
-        )
-        .unwrap();
-    let pos = positional_effects(&jaxpr);
-    assert!(pos.contains(EffectValue::new(WriteEffect::new(0_usize))));
 }
 
 #[test]
-fn abstract_ref_lin_val_and_transforms() {
-    let mat = ManualAxisType {
-        varying: vec!["x".to_owned()],
-        unreduced: vec!["u".to_owned()],
-        reduced: vec![],
-    };
-    let host_arr =
-        ShapedArray::new([2, 4], DType::Float32, false).with_memory_space(MemorySpace::Host);
-    let mismatch = AbstractRef::new(
-        AbstractValueRef::new(host_arr.clone()),
-        Some(MemorySpace::Device),
-        None,
-    )
-    .unwrap_err();
-    assert_eq!(mismatch.class, SourceErrorClass::ValueError);
-
-    let ref_host = AbstractRef::new(
-        AbstractValueRef::new(host_arr),
-        Some(MemorySpace::Host),
-        Some("test".to_owned()),
-    )
-    .unwrap();
-    assert_eq!(ref_host.shape().unwrap(), &[2, 4]);
-    assert_eq!(ref_host.dtype().unwrap(), DType::Float32);
-    assert_eq!(ref_host.ndim().unwrap(), 2);
-    assert_eq!(ref_host.size().unwrap(), 8);
-    assert!(!ref_host.weak_type().unwrap());
-    assert_eq!(
-        ref_host.str_short(true, false).unwrap(),
-        "Ref{f32[2,4]}<Host>"
-    );
-
-    let ref_high = AbstractRef::new(
-        AbstractValueRef::new(
-            ShapedArray::new([2, 4], DType::Int32, false).with_manual_axis_type(mat),
-        ),
-        None,
-        None,
-    )
-    .unwrap();
-    let ref_high_handle = AbstractValueRef::new(ref_high.clone());
-    assert!(ref_high_handle.is_high());
-    let tangent = ref_high_handle.to_tangent_aval().unwrap();
-    assert_eq!(tangent.str_short(true, false).unwrap(), "Ref{f0[2,4]}");
-    assert_eq!(tangent.str_short(false, false).unwrap(), "Ref{float0[2,4]}");
-
-    // check_jaxpr rejects returned AbstractRef when mutable_array_checks is true
-    let runtime = TestRuntime;
-    let rv = Var::new(ref_high_handle);
-    let ret_ref = Jaxpr::new_normal(
-        &runtime,
-        vec![],
-        vec![rv.clone()],
-        vec![Atom::Var(rv)],
-        vec![],
-        Effects::new(),
-        Some(DebugInfo::new(
-            "ret_ref",
-            "f test.py:1",
-            None,
-            ResultPaths::Unknown,
-        )),
-        false,
-        None,
-    )
-    .unwrap();
-    assert!(check_jaxpr(&ret_ref, &RefCheckProvider).is_err());
-
-    let lin = AbstractLinVal::new(AbstractValueRef::new(ShapedArray::new(
-        [3],
+fn trait_update_parses_kwargs() {
+    let ref_aval = reference(shaped(&[2], DType::Float32, false));
+    let new_inner = AbstractValueRef::new(ShapedArray::new(
+        vec![BigInt::from(4)],
         DType::Float32,
         false,
-    )));
-    assert_eq!(lin.str_short(true, false).unwrap(), "LinVal{f32[3]}");
+    ));
+    let value = Arc::new(new_inner) as CoreIrValue;
+    let updated = AbstractValue::update(&ref_aval, &[("inner_aval".to_owned(), value)]).unwrap();
+    assert_eq!(updated.str_short(false, false).unwrap(), "Ref{float32[4]}");
 
-    // BitcastTransform
-    let bc = BitcastTransform::new(DType::Int8);
-    assert_eq!(bc.pretty_print(), "{bitcast(int8)}");
-    let casted = bc
-        .transform_type(&AbstractValueRef::new(ref_host.clone()))
-        .unwrap();
-    let casted_ref = casted.downcast_ref::<AbstractRef>().unwrap();
-    assert_eq!(casted_ref.shape().unwrap(), &[2, 4, 4]);
-    assert_eq!(casted_ref.dtype().unwrap(), DType::Int8);
-
+    let space = Arc::new(MemorySpace::Host) as CoreIrValue;
+    let updated = AbstractValue::update(&ref_aval, &[("memory_space".to_owned(), space)]).unwrap();
     assert_eq!(
-        jax::macros::_src::state::types::eval_bitcast_shape!(&[2, 4, 4], DType::Int8, DType::Int32)
-            .unwrap(),
-        eval_bitcast_shape(&[2, 4, 4], DType::Int8, DType::Int32).unwrap()
+        updated.str_short(false, false).unwrap(),
+        "Ref<MemorySpace.Host>{float32[2]}"
     );
 
-    // ReshapeTransform
-    let rs = ReshapeTransform::new([4, -1]);
-    assert_eq!(rs.pretty_print(), "{reshape([4, -1])}");
-    let reshaped = rs.transform_type(&AbstractValueRef::new(ref_host)).unwrap();
+    let bad = Arc::new(7_i64) as CoreIrValue;
+    assert!(AbstractValue::update(&ref_aval, &[("inner_aval".to_owned(), bad)]).is_err());
+
+    // Rank mapping and high-ref values propagate the provider boundary.
+    let spec: &dyn Any = &0usize;
+    assert!(matches!(
+        ref_aval.dec_rank(2, spec),
+        Err(CoreIrError::UnsupportedProvider { .. })
+    ));
+    let high = AbstractRef::new(shaped(&[2], DType::Float32, false), None, None).unwrap();
+    assert!(matches!(
+        AbstractValue::lower_val(&high, Arc::new(1_i64) as CoreIrValue),
+        Ok(values) if values.len() == 1
+    ));
+}
+
+#[test]
+fn ref_effects_match_source_equality_and_registration() {
+    use std::collections::hash_map::DefaultHasher;
+    use std::hash::{Hash, Hasher};
+
+    use jax::_src::core::JaxprPpContext;
+    use jax::_src::effects::{
+        Effect, EffectValue, control_flow_allowed_effects, custom_derivatives_allowed_effects,
+        partial_eval_kept_effects, remat_allowed_effects,
+    };
+    use jax::_src::pretty_printer::{OutputFormat, format_doc};
+    use jax::_src::state::types::{AccumEffect, ReadEffect, RefEffect, StateEffect, WriteEffect};
+
+    let read = ReadEffect::new(0);
+    assert_eq!(read.to_string(), "Read<0>");
+    assert_eq!(read.name(), "Read");
+    assert_eq!(read.input(), 0);
+    assert_eq!(read, ReadEffect::new(0));
+    assert!(EffectValue::new(ReadEffect::new(0)) != EffectValue::new(WriteEffect::new(0)));
+
+    let mut left = DefaultHasher::new();
+    read.hash(&mut left);
+    let mut right = DefaultHasher::new();
+    ReadEffect::new(0).hash(&mut right);
+    assert_eq!(left.finish(), right.finish());
+
+    let read_value = EffectValue::new(ReadEffect::new(0));
+    let write_value = EffectValue::new(WriteEffect::new(0));
+    assert_ne!(read_value.source_hash(), write_value.source_hash());
+    assert!(read_value.is_instance_of::<RefEffect>());
+    assert!(read_value.is_instance_of::<ReadEffect>());
+    assert!(!read_value.is_instance_of::<WriteEffect>());
+    let accum_value = EffectValue::new(AccumEffect::new(1));
+    assert!(accum_value.is_instance_of::<RefEffect>());
+
+    assert!(control_flow_allowed_effects.contains(&read));
+    assert!(custom_derivatives_allowed_effects.contains(&WriteEffect::new(0)));
+    assert!(partial_eval_kept_effects.contains(&AccumEffect::new(0)));
+    assert!(remat_allowed_effects.contains(&ReadEffect::new(0)));
+
+    let atom_class = Effect::jaxpr_input_atom_effect(&read).unwrap();
+    assert_eq!(atom_class.input(), &0);
+    let replaced_value = atom_class.with_input_index(3).unwrap();
     assert_eq!(
-        reshaped
-            .downcast_ref::<AbstractRef>()
-            .unwrap()
-            .shape()
-            .unwrap(),
-        &[4, 2]
+        replaced_value
+            .downcast_ref::<ReadEffect>()
+            .expect("class preserved")
+            .input(),
+        3
     );
+    // The trait object cannot offer the `Self: Sized` replacement method.
+    use jax::_src::effects::JaxprInputEffectClass;
     assert_eq!(
-        jax::macros::_src::state::types::canonicalize_reshape!(&[2, 4], &[4, -1]).unwrap(),
-        canonicalize_reshape(&[2, 4], &[4, -1]).unwrap()
+        JaxprInputEffectClass::replace_input(&ReadEffect::new(0), 2).input(),
+        2
     );
-    assert!(canonicalize_reshape(&[2, 4], &[3, -1]).is_err());
+
+    let context = JaxprPpContext::new(None);
+    let doc = read.pretty_print(&context);
+    assert_eq!(
+        format_doc(&doc, 80, false, OutputFormat::Text, false, "", None).trim(),
+        "Read<0>"
+    );
+
+    let state_effect = StateEffect::Accum(AccumEffect::new(2));
+    assert_eq!(state_effect.input(), 2);
+    let erased = EffectValue::new(AccumEffect::new(state_effect.input()));
+    assert!(erased.is_instance_of::<AccumEffect>());
 }
