@@ -1,428 +1,357 @@
-//! Shared shape, dtype, validation, AD, batching, and primitive-binding helpers
-//! for `jax._src.lax`.
+//! Port of the portable rule helpers in `jax/_src/lax/utils.py`.
+//!
+//! Scope: broadcasting shape rules, n-ary dtype acceptance rules, the
+//! all-weak weak-type rule and a standard abstract-evaluation rule for shaped
+//! avals.
+//!
+//! Provider boundaries: sharding/mesh/manual-axis/layout rules need the
+//! unported sharding layer; identical opaque sharding handles are propagated
+//! and mixed handles report the provider boundary.
 
-use std::sync::Arc;
+use num_bigint::BigInt;
 
-use indexmap::IndexMap;
-
-use super::super::api::detect_parent_trace;
-use super::super::array::{Array, array_val, default_array_provider, host_value_to_array};
 use super::super::core::{
-    AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, JaxprTuple, Primitive, PrimitiveRef,
-    ShapedArray, SourceError, SourceErrorClass,
+    AbstractValueRef, CoreIrError, JaxprParams, MemorySpace, ShapedArray, SourceError,
+    SourceErrorClass,
 };
 use super::super::dtypes::{DType, DTypeKind};
-use super::super::interpreters::ad::{AdProvider, bind_primitive_with_parent};
-use super::super::interpreters::batching::{
-    BatchDim, bind_batch_primitive_with_parent, register_fancy_batcher, shape_batch_core,
-};
 
-/// Build a [`JaxprParams`] map from key/value entries.
-pub(crate) fn make_params(entries: Vec<(&str, CoreIrValue)>) -> JaxprParams {
-    let mut map = IndexMap::new();
-    for (k, v) in entries {
-        map.insert(k.to_owned(), v);
-    }
-    Arc::new(std::sync::RwLock::new(map))
-}
-
-/// Empty [`JaxprParams`].
-pub(crate) fn empty_params() -> JaxprParams {
-    Arc::new(std::sync::RwLock::new(IndexMap::new()))
-}
-
-/// Bind a primitive through the deepest active trace (or eager [`ArrayRuntimeProvider`]).
-pub(crate) fn lax_bind(
-    prim: &Primitive,
-    args: &[CoreIrValue],
-    params: JaxprParams,
-) -> Result<CoreIrValue, SourceError> {
-    let prov = default_array_provider();
-    let parent = detect_parent_trace(args);
-    let pref = PrimitiveRef::from(prim);
-    bind_primitive_with_parent(parent.as_ref(), &pref, args, &params, prov.as_ref()).map_err(
-        |err| {
-            SourceError::new(
-                err.source_class().unwrap_or(SourceErrorClass::RuntimeError),
-                err.to_string(),
-            )
-        },
-    )
-}
-
-/// Bind a primitive against an explicit parent trace during AD rules.
-pub(crate) fn lax_bind_with_parent(
-    parent: Option<&CoreIrValue>,
-    prim: &Primitive,
-    args: &[CoreIrValue],
-    params: &JaxprParams,
-    provider: &dyn AdProvider,
-) -> Result<CoreIrValue, CoreIrError> {
-    let pref = PrimitiveRef::from(prim);
-    bind_primitive_with_parent(parent, &pref, args, params, provider)
-}
-
-/// Extract concrete [`ShapedArray`] references from `abstract_eval` arguments.
-pub(crate) fn extract_avals(args: &[CoreIrValue]) -> Result<Vec<ShapedArray>, CoreIrError> {
-    let mut out = Vec::with_capacity(args.len());
-    for arg in args {
-        let aval_ref = arg.downcast_ref::<AbstractValueRef>().ok_or_else(|| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::TypeError,
-                "expected AbstractValueRef in abstract_eval",
-            ))
-        })?;
-        let shaped = aval_ref.downcast_ref::<ShapedArray>().ok_or_else(|| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::TypeError,
-                "expected ShapedArray in lax abstract_eval",
-            ))
-        })?;
-        out.push(shaped.clone());
-    }
-    Ok(out)
-}
-
-/// Coerce any concrete host scalar or [`Array`] into an [`Array`].
-pub(crate) fn core_to_array(val: &CoreIrValue) -> Result<Array, CoreIrError> {
-    host_value_to_array(val).map_err(CoreIrError::Source)
-}
-
-/// Box a [`ShapedArray`] as an `AbstractValueRef` inside `CoreIrValue` for `def_abstract_eval`.
-pub(crate) fn shaped_out(shaped: ShapedArray) -> CoreIrValue {
-    Arc::new(AbstractValueRef::new(shaped))
-}
-
-/// Source `jax._src.lax.utils.input_dtype`: return `out_dtype` if specified else `aval.dtype()`.
-pub fn input_dtype(aval: &ShapedArray, out_dtype: Option<DType>) -> DType {
-    out_dtype.unwrap_or_else(|| aval.dtype())
-}
-
-/// Canonicalize negative or positive `axis` within `0..ndim`.
-pub fn canonicalize_axis(axis: isize, ndim: usize) -> Result<usize, SourceError> {
-    let rank = isize::try_from(ndim)
-        .map_err(|_| SourceError::new(SourceErrorClass::ValueError, "tensor rank overflow"))?;
-    let norm = if axis < 0 { axis + rank } else { axis };
-    if norm < 0 || norm >= rank {
-        return Err(SourceError::new(
-            SourceErrorClass::ValueError,
-            format!("axis {axis} is out of bounds for array of dimension {ndim}"),
-        ));
-    }
-    Ok(norm as usize)
-}
-
-/// Right-aligned NumPy shape broadcasting supporting scalars and zero-sized dimensions.
-pub fn broadcast_shapes(shapes: &[&[usize]]) -> Result<Vec<usize>, SourceError> {
+/// Source `_try_broadcast_shapes`.
+pub fn try_broadcast_shapes(
+    shapes: &[Vec<BigInt>],
+    name: &str,
+) -> Result<Vec<BigInt>, SourceError> {
     if shapes.is_empty() {
-        return Ok(Vec::new());
+        return Err(type_error(format!(
+            "{name}: At least one shape is required."
+        )));
     }
-    let max_ndim = shapes.iter().map(|s| s.len()).max().unwrap_or(0);
-    let mut out = vec![1usize; max_ndim];
-    for (ax_rev, slot) in out.iter_mut().rev().enumerate() {
-        let mut cur = 1usize;
-        let mut saw_non_one = false;
-        for &sh in shapes {
-            if ax_rev >= sh.len() {
-                continue;
-            }
-            let d = sh[sh.len() - 1 - ax_rev];
-            if d != 1 {
-                if saw_non_one && cur != d {
-                    return Err(SourceError::new(
-                        SourceErrorClass::ValueError,
-                        format!("Incompatible shapes for broadcasting: {shapes:?}"),
-                    ));
-                }
-                cur = d;
-                saw_non_one = true;
-            }
-        }
-        *slot = cur;
-    }
-    Ok(out)
-}
-
-/// Upstream `_try_broadcast_shapes`: strict same-rank broadcasting (`d` matches or is `1`).
-pub fn try_broadcast_shapes(shapes: &[&[usize]], name: &str) -> Result<Vec<usize>, SourceError> {
-    if shapes.is_empty() {
-        return Err(SourceError::new(
-            SourceErrorClass::TypeError,
-            format!("{name}: At least one shape is required."),
-        ));
+    let ranks: std::collections::BTreeSet<usize> = shapes.iter().map(|shape| shape.len()).collect();
+    if ranks.len() != 1 {
+        return Err(type_error(format!(
+            "{name}: arrays must have the same number of dimensions, got {ranks:?}"
+        )));
     }
     let rank = shapes[0].len();
-    if shapes.iter().any(|s| s.len() != rank) {
-        return Err(SourceError::new(
-            SourceErrorClass::TypeError,
-            format!("{name}: arrays must have the same number of dimensions, got {shapes:?}"),
-        ));
-    }
-    let mut out = Vec::with_capacity(rank);
-    for ax in 0..rank {
-        let mut non_one: Option<usize> = None;
-        for &sh in shapes {
-            let d = sh[ax];
-            if d != 1 {
-                if let Some(prev) = non_one
-                    && prev != d
-                {
-                    return Err(SourceError::new(
-                        SourceErrorClass::TypeError,
-                        format!("{name} got incompatible shapes for broadcasting: {shapes:?}"),
-                    ));
-                }
-                non_one = Some(d);
-            }
+    let mut result = Vec::with_capacity(rank);
+    for dim in 0..rank {
+        let sizes: Vec<&BigInt> = shapes.iter().map(|shape| &shape[dim]).collect();
+        let non_ones: Vec<&BigInt> = sizes
+            .iter()
+            .copied()
+            .filter(|size| **size != BigInt::from(1))
+            .collect();
+        if non_ones.is_empty() {
+            result.push(BigInt::from(1));
+        } else if non_ones.iter().all(|size| *size == non_ones[0]) {
+            result.push(non_ones[0].clone());
+        } else {
+            let rendered: Vec<String> = shapes.iter().map(|shape| python_shape(shape)).collect();
+            return Err(type_error(format!(
+                "{name} got incompatible shapes for broadcasting: {}.",
+                rendered.join(", ")
+            )));
         }
-        out.push(non_one.unwrap_or(1));
     }
-    Ok(out)
+    Ok(result)
 }
 
-/// Upstream `jax._src.lax.lax.broadcasting_shape_rule`: scalars broadcast with any rank;
-/// non-scalar arguments must share rank and broadcast via [`try_broadcast_shapes`].
+fn python_shape(shape: &[BigInt]) -> String {
+    match shape {
+        [] => "()".to_owned(),
+        [single] => format!("({single},)"),
+        values => format!(
+            "({})",
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn type_error(message: impl Into<String>) -> SourceError {
+    SourceError::new(SourceErrorClass::TypeError, message)
+}
+
+/// Source `broadcasting_shape_rule`.
 pub fn broadcasting_shape_rule(
     name: &str,
-    avals: &[&ShapedArray],
-) -> Result<Vec<usize>, SourceError> {
-    let non_scalars: Vec<&[usize]> = avals
-        .iter()
-        .map(|a| a.shape())
-        .filter(|s| !s.is_empty())
-        .collect();
-    if non_scalars.is_empty() {
+    avals: &[&AbstractValueRef],
+) -> Result<Vec<BigInt>, SourceError> {
+    let mut shapes: Vec<Vec<BigInt>> = Vec::new();
+    for aval in avals {
+        if let Some(comparison) = aval.comparison()
+            && !comparison.shape.is_empty()
+        {
+            shapes.push(comparison.shape);
+        }
+    }
+    if shapes.is_empty() {
         return Ok(Vec::new());
     }
-    try_broadcast_shapes(&non_scalars, name)
+    try_broadcast_shapes(&shapes, name)
 }
 
-pub fn check_same_dtypes(name: &str, avals: &[&ShapedArray]) -> Result<(), SourceError> {
-    let Some(first) = avals.first() else {
-        return Ok(());
-    };
-    let expected = first.dtype();
-    for a in &avals[1..] {
-        if a.dtype() != expected {
-            return Err(SourceError::new(
-                SourceErrorClass::TypeError,
-                format!(
-                    "{name} requires arguments to have the same dtypes, got {:?} and {:?}",
-                    expected,
-                    a.dtype()
-                ),
-            ));
+/// Source `dtypes.dtype_to_string` for diagnostics.
+pub fn dtype_to_string(dtype: DType) -> String {
+    dtype.name().to_owned()
+}
+
+fn kind_matches(dtype: DType, accepted: &[DTypeKind]) -> bool {
+    accepted.contains(&dtype.kind())
+}
+
+/// Source `naryop_dtype_rule`.
+pub fn naryop_dtype_rule(
+    result_dtype: impl FnOnce(&[&AbstractValueRef]) -> DType,
+    accepted_dtypes: &[&[DTypeKind]],
+    name: &str,
+    avals: &[&AbstractValueRef],
+    require_same: bool,
+    out_dtype: Option<DType>,
+) -> Result<DType, SourceError> {
+    if avals.len() != accepted_dtypes.len() {
+        return Err(type_error(format!(
+            "{name}: expected {} accepted dtype groups for {} avals",
+            accepted_dtypes.len(),
+            avals.len()
+        )));
+    }
+    for (index, (aval, accepted)) in avals.iter().zip(accepted_dtypes.iter()).enumerate() {
+        let comparison = aval.comparison().ok_or_else(|| {
+            type_error(format!(
+                "Attempting to pass an unexpected type to primitive {name}"
+            ))
+        })?;
+        if !kind_matches(comparison.dtype, accepted) {
+            if comparison.dtype == DType::Float0 {
+                return Err(type_error(format!(
+                    "Called {name} with a float0 at position {index}. float0s do not support any \
+                     operations by design, because they are not compatible with non-trivial \
+                     vector spaces. No implicit dtype conversion is done. You can use \
+                     np.zeros_like(arr, dtype=np.float) to cast a float0 array to a regular \
+                     zeros array. \nIf you didn't expect to get a float0 you might have \
+                     accidentally taken a gradient with respect to an integer argument."
+                )));
+            }
+            let typename = dtype_to_string(comparison.dtype);
+            let typenames = accepted
+                .iter()
+                .map(|kind| format!("{kind:?}"))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(type_error(format!(
+                "{name} does not accept dtype {typename} at position {index}. Accepted dtypes \
+                 at position {index} are subtypes of {typenames}."
+            )));
         }
+    }
+    if require_same && out_dtype.is_none() {
+        check_same_dtypes(name, avals)?;
+    }
+    Ok(result_dtype(avals))
+}
+
+/// Source `check_same_dtypes`.
+pub fn check_same_dtypes(name: &str, avals: &[&AbstractValueRef]) -> Result<(), SourceError> {
+    if avals.len() < 2 {
+        return Ok(());
+    }
+    let mut dtypes = Vec::with_capacity(avals.len());
+    for aval in avals {
+        let comparison = aval.comparison().ok_or_else(|| {
+            type_error(format!(
+                "Attempting to pass an unexpected type to primitive {name}"
+            ))
+        })?;
+        if matches!(comparison.dtype, DType::String) {
+            return Ok(());
+        }
+        dtypes.push(comparison.dtype);
+    }
+    let first = dtypes[0];
+    if dtypes.iter().any(|dtype| *dtype != first) {
+        let rendered = dtypes
+            .iter()
+            .map(|dtype| dtype.to_string())
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(type_error(format!(
+            "lax.{name} requires arguments to have the same dtypes, got {rendered}."
+        )));
     }
     Ok(())
 }
 
-pub fn check_floating_or_complex(name: &str, aval: &ShapedArray) -> Result<(), SourceError> {
-    match aval.dtype().kind() {
-        DTypeKind::RealFloating | DTypeKind::ComplexFloating => Ok(()),
-        _ => Err(SourceError::new(
-            SourceErrorClass::TypeError,
-            format!(
-                "{name} requires floating or complex dtype, got {:?}",
-                aval.dtype()
-            ),
-        )),
+/// Source `_standard_weak_type_rule`.
+pub fn standard_weak_type_rule(avals: &[&AbstractValueRef]) -> Result<bool, SourceError> {
+    let mut weak = true;
+    for aval in avals {
+        let comparison = aval
+            .comparison()
+            .ok_or_else(|| type_error("Attempting to pass an unexpected type to a primitive"))?;
+        weak = weak && comparison.weak_type;
     }
+    Ok(weak)
 }
 
-pub fn check_real_floating(name: &str, aval: &ShapedArray) -> Result<(), SourceError> {
-    if aval.dtype().kind() == DTypeKind::RealFloating {
-        Ok(())
-    } else {
-        Err(SourceError::new(
-            SourceErrorClass::TypeError,
-            format!(
-                "{name} requires real floating dtype, got {:?}",
-                aval.dtype()
-            ),
-        ))
-    }
-}
-
-pub fn check_int_or_bool(name: &str, aval: &ShapedArray) -> Result<(), SourceError> {
-    match aval.dtype().kind() {
-        DTypeKind::Bool | DTypeKind::SignedInteger | DTypeKind::UnsignedInteger => Ok(()),
-        _ => Err(SourceError::new(
-            SourceErrorClass::TypeError,
-            format!(
-                "{name} requires integer or bool dtype, got {:?}",
-                aval.dtype()
-            ),
-        )),
-    }
-}
-
-pub(crate) fn complex_real_part_dtype(dtype: DType) -> DType {
-    match dtype {
-        DType::Complex64 | DType::Complex32 | DType::Bcomplex32 => DType::Float32,
-        DType::Complex128 => DType::Float64,
-        other => other,
-    }
-}
-
-pub(crate) fn make_complex_dtype(dtype: DType) -> Result<DType, SourceError> {
-    match dtype {
-        DType::Float32 | DType::Float16 | DType::Bfloat16 => Ok(DType::Complex64),
-        DType::Float64 => Ok(DType::Complex128),
-        _ => Err(SourceError::new(
-            SourceErrorClass::TypeError,
-            format!("complex requires real floating arguments, got {dtype:?}"),
-        )),
-    }
-}
-
-pub(crate) fn typed_array_from_f64(shape: &[usize], dtype: DType, val: f64) -> CoreIrValue {
-    array_val(Array::full_f64(shape, val, dtype).expect("numeric dtype in typed_array_from_f64"))
-}
-
-pub(crate) fn unbox_bool_param(params: &JaxprParams, key: &str) -> Result<bool, CoreIrError> {
-    let guard = params.read().expect("params lock poisoned");
-    guard
-        .get(key)
-        .and_then(|v| v.downcast_ref::<bool>().copied())
-        .ok_or_else(|| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::KeyError,
-                format!("missing bool param '{key}'"),
-            ))
-        })
-}
-
-pub(crate) fn unbox_usize_param(params: &JaxprParams, key: &str) -> Result<usize, CoreIrError> {
-    let guard = params.read().expect("params lock poisoned");
-    guard
-        .get(key)
-        .and_then(|v| v.downcast_ref::<usize>().copied())
-        .ok_or_else(|| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::KeyError,
-                format!("missing usize param '{key}'"),
-            ))
-        })
-}
-
-pub(crate) fn unbox_usize_vec_param(
-    params: &JaxprParams,
-    key: &str,
-) -> Result<Vec<usize>, CoreIrError> {
-    let guard = params.read().expect("params lock poisoned");
-    guard
-        .get(key)
-        .and_then(|v| v.downcast_ref::<Vec<usize>>().cloned())
-        .ok_or_else(|| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::KeyError,
-                format!("missing Vec<usize> param '{key}'"),
-            ))
-        })
-}
-
-pub(crate) fn unbox_dtype_param(params: &JaxprParams, key: &str) -> Result<DType, CoreIrError> {
-    let guard = params.read().expect("params lock poisoned");
-    guard
-        .get(key)
-        .and_then(|v| v.downcast_ref::<DType>().copied())
-        .ok_or_else(|| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::KeyError,
-                format!("missing DType param '{key}'"),
-            ))
-        })
-}
-
-fn count_multi_outs(prim: &Primitive, val: &CoreIrValue) -> usize {
-    if prim.multiple_results() {
-        val.downcast_ref::<JaxprTuple>()
-            .map_or(1, |t| t.items().len())
-    } else {
-        1
-    }
-}
-
-/// Register a rank-preserving strict-`lax` broadcasting batcher for multi-arg elementwise ops.
-///
-/// Mapped args move their batch axis to `0`; unmapped non-scalar args expand leading `1` axes so
-/// [`broadcasting_shape_rule`] matches the mapped batch rank while scalars remain `[]`.
-pub(crate) fn def_lax_broadcasting(prim: &Primitive) {
-    let prim_clone = prim.clone();
-    register_fancy_batcher(
-        prim,
-        Arc::new(move |parent, _axis_data, args, dims, params, provider| {
-            let prim_ref = PrimitiveRef::from(&prim_clone);
-            if dims.iter().all(BatchDim::is_not_mapped) {
-                let o =
-                    bind_batch_primitive_with_parent(parent, &prim_ref, args, params, provider)?;
-                let n = count_multi_outs(&prim_clone, &o);
-                return Ok((o, vec![BatchDim::NotMapped; n]));
-            }
-            let mut front_args = Vec::with_capacity(args.len());
-            let mut max_ndim = 0usize;
-            for (x, d) in args.iter().zip(dims.iter()) {
-                let adjusted = if let Some(ax) = d.as_axis() {
-                    if ax == 0 {
-                        Arc::clone(x)
-                    } else {
-                        provider.moveaxis(parent, Arc::clone(x), ax, 0)?
-                    }
-                } else {
-                    Arc::clone(x)
-                };
-                max_ndim = max_ndim.max(shape_batch_core(provider, &adjusted)?.len());
-                front_args.push(adjusted);
-            }
-            let mut aligned = Vec::with_capacity(front_args.len());
-            for (x, d) in front_args.into_iter().zip(dims.iter()) {
-                let nd = shape_batch_core(provider, &x)?.len();
-                if d.is_not_mapped() && nd == 0 {
-                    aligned.push(x);
-                } else if nd < max_ndim {
-                    let expand: Vec<usize> = (0..(max_ndim - nd)).collect();
-                    aligned.push(provider.expand_dims(parent, x, &expand)?);
-                } else {
-                    aligned.push(x);
-                }
-            }
-            let out =
-                bind_batch_primitive_with_parent(parent, &prim_ref, &aligned, params, provider)?;
-            let n = count_multi_outs(&prim_clone, &out);
-            Ok((out, vec![BatchDim::Axis(0); n]))
-        }),
-    );
-}
-
-/// Align host operands (`Array` or scalars) to the shape computed by `broadcasting_shape_rule`
-/// and validate matching dtypes before returning dense operands in the target shape.
-pub(crate) fn align_lax_binary_arrays(
-    name: &str,
-    lhs: &CoreIrValue,
-    rhs: &CoreIrValue,
-) -> Result<(Array, Array, Vec<usize>, DType, bool), CoreIrError> {
-    let a = core_to_array(lhs)?;
-    let b = core_to_array(rhs)?;
-    let a_av = a.aval();
-    let b_av = b.aval();
-    check_same_dtypes(name, &[&a_av, &b_av]).map_err(CoreIrError::Source)?;
-    let out_shape = broadcasting_shape_rule(name, &[&a_av, &b_av]).map_err(CoreIrError::Source)?;
-    let weak = a.weak_type() && b.weak_type();
-    let bcast = |arr: Array| -> Result<Array, CoreIrError> {
-        if arr.shape() == out_shape.as_slice() {
-            Ok(arr)
-        } else if arr.ndim() == 0 {
-            arr.broadcast_in_dim_host(out_shape.clone(), &[])
-                .map_err(CoreIrError::Source)
-        } else {
-            let dims: Vec<usize> = (0..arr.ndim()).collect();
-            arr.broadcast_in_dim_host(out_shape.clone(), &dims)
-                .map_err(CoreIrError::Source)
+/// Source `_default_memory_space_rule`.
+pub fn default_memory_space_rule(
+    prim_name: &str,
+    avals: &[&AbstractValueRef],
+) -> Result<MemorySpace, SourceError> {
+    let mut comparisons = Vec::with_capacity(avals.len());
+    for aval in avals {
+        if let Some(comparison) = aval.comparison() {
+            comparisons.push(comparison);
         }
-    };
-    let ba = bcast(a)?;
-    let bb = bcast(b)?;
-    let dtype = ba.dtype();
-    Ok((ba, bb, out_shape, dtype, weak))
+    }
+    if comparisons
+        .iter()
+        .all(|comparison| comparison.memory_space == MemorySpace::Any)
+    {
+        return Ok(MemorySpace::Any);
+    }
+    let mut previous: Option<&super::super::core::AvalComparison> = None;
+    for comparison in &comparisons {
+        if comparison.shape.is_empty() {
+            continue;
+        }
+        if let Some(previous) = previous
+            && previous.memory_space != comparison.memory_space
+        {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "memory_space of all inputs passed to `{prim_name}` must be the same. Got \
+                     one operand with type: {} and another operand with type: {}",
+                    previous.memory_space, comparison.memory_space
+                ),
+            ));
+        }
+        previous = Some(comparison);
+    }
+    Ok(previous
+        .map(|comparison| comparison.memory_space)
+        .unwrap_or(MemorySpace::Device))
+}
+
+/// Source `standard_abstract_eval` for shaped avals.
+///
+/// `shape_rule`/`dtype_rule` are the translated rules; the sharding rule is
+/// restricted to propagating identical opaque sharding handles.
+pub fn standard_abstract_eval(
+    prim_name: &str,
+    shape_rule: impl FnOnce(&[&AbstractValueRef]) -> Result<Vec<BigInt>, SourceError>,
+    dtype_rule: impl FnOnce(&[&AbstractValueRef]) -> Result<DType, SourceError>,
+    avals: &[&AbstractValueRef],
+) -> Result<AbstractValueRef, SourceError> {
+    let mut comparisons = Vec::with_capacity(avals.len());
+    for aval in avals {
+        if aval.ref_parts().is_some() {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "Attempting to pass a Ref {} to a primitive: {prim_name} -- did you forget \
+                     to unpack ([...]) the ref?",
+                    aval.source_repr().unwrap_or_default()
+                ),
+            ));
+        }
+        let comparison = aval.comparison().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "Attempting to pass an unexpected type {} to a primitive: {prim_name}",
+                    aval.source_repr().unwrap_or_default()
+                ),
+            )
+        })?;
+        comparisons.push(comparison);
+    }
+    let weak_type = comparisons.iter().all(|comparison| comparison.weak_type);
+    let out_shape = shape_rule(avals)?;
+    let out_dtype = dtype_rule(avals)?;
+    let out_memory_space = default_memory_space_rule(prim_name, avals)?;
+    let sharding = comparisons
+        .iter()
+        .filter_map(|comparison| comparison.sharding.clone())
+        .next();
+    let mut handles = Vec::new();
+    for comparison in &comparisons {
+        if let Some(handle) = &comparison.sharding {
+            handles.push(handle.clone());
+        }
+    }
+    if let Some(first) = handles.first()
+        && handles
+            .iter()
+            .skip(1)
+            .any(|handle| !std::sync::Arc::ptr_eq(first, handle))
+    {
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "{prim_name}: sharding rules require the unported sharding layer for mixed \
+                 operand shardings"
+            ),
+        ));
+    }
+    Ok(AbstractValueRef::new(ShapedArray::new_with(
+        out_shape,
+        out_dtype,
+        weak_type,
+        sharding,
+        comparisons
+            .iter()
+            .find_map(|comparison| comparison.manual_axis_type.clone()),
+        out_memory_space,
+        comparisons
+            .iter()
+            .find_map(|comparison| comparison.layout.clone()),
+    )))
+}
+
+/// Register a standard abstract-evaluation callback on a primitive.
+///
+/// Callback arguments follow the primitive convention: each value is a handle
+/// wrapping an [`AbstractValueRef`].
+pub fn register_standard_abstract_eval(
+    primitive: &super::super::core::Primitive,
+    name: &'static str,
+    shape_rule: impl Fn(&[&AbstractValueRef]) -> Result<Vec<BigInt>, SourceError>
+    + Send
+    + Sync
+    + 'static,
+    dtype_rule: impl Fn(&[&AbstractValueRef]) -> Result<DType, SourceError> + Send + Sync + 'static,
+) {
+    let shape_rule = std::sync::Arc::new(shape_rule);
+    let dtype_rule = std::sync::Arc::new(dtype_rule);
+    primitive.def_abstract_eval(std::sync::Arc::new(
+        move |args: &[super::super::core::CoreIrValue], _params: &JaxprParams| {
+            let mut avals = Vec::with_capacity(args.len());
+            for arg in args {
+                let aval = (&**arg as &dyn std::any::Any)
+                    .downcast_ref::<AbstractValueRef>()
+                    .ok_or_else(|| {
+                        CoreIrError::Source(SourceError::new(
+                            SourceErrorClass::TypeError,
+                            format!("{name} abstract_eval received a non-aval argument"),
+                        ))
+                    })?;
+                avals.push(aval.clone());
+            }
+            let refs: Vec<&AbstractValueRef> = avals.iter().collect();
+            let out = standard_abstract_eval(
+                name,
+                |avals| shape_rule(avals),
+                |avals| dtype_rule(avals),
+                &refs,
+            )
+            .map_err(CoreIrError::Source)?;
+            Ok(std::sync::Arc::new(out) as super::super::core::CoreIrValue)
+        },
+    ));
 }
