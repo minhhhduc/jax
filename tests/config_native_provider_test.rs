@@ -14,8 +14,8 @@ use jax::_src::config::{
     NumpyDtypePromotion, SourceErrorClass, SourceNumericInput, SourceNumericValue,
     SourceStringInput, SourceStringValue, StateOptions, enum_state_parser,
     enum_state_parser_with_validator, float_state_parser, int_state_parser,
-    int_state_parser_with_validator, optional_string_state_parser, register_initial_states_from,
-    string_state_parser,
+    int_state_parser_with_validator, optional_string_state_parser, parse_bool_value,
+    register_initial_states_from, string_state_parser,
 };
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
 
@@ -353,6 +353,83 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     assert_eq!(
         float_error.message,
         "new float config value must be None or of type float, got text of type <class 'str'>"
+    );
+
+    let floats = [1.25_f64, -0.0, f64::NAN, f64::INFINITY, f64::NEG_INFINITY];
+    for float in floats {
+        let value = NativeConfigValue::from(float);
+        assert_eq!(value.source_numeric_input(), SourceNumericInput::Float);
+        assert_eq!(
+            f64::try_from(value.clone()).unwrap().to_bits(),
+            float.to_bits()
+        );
+        assert_eq!(
+            float_state_parser::<ConfigNativeProvider>(value.clone())
+                .unwrap()
+                .identity(),
+            value.identity()
+        );
+    }
+    let float_default = NativeConfigValue::from(-0.0_f64);
+    let float_id = provider
+        .register(
+            "native_float",
+            float_default.clone(),
+            ConfigMetadata::default(),
+        )
+        .expect("register float value");
+    let float_roundtrip = provider.get(float_id).expect("read float value");
+    assert_eq!(float_roundtrip.identity(), float_default.identity());
+    assert_eq!(
+        f64::try_from(float_roundtrip).unwrap().to_bits(),
+        (-0.0_f64).to_bits()
+    );
+    assert!(!parse_bool_value(&NativeConfigValue::from(0.0_f64)).unwrap());
+    assert!(!parse_bool_value(&NativeConfigValue::from(-0.0_f64)).unwrap());
+    assert!(parse_bool_value(&NativeConfigValue::from(f64::NAN)).unwrap());
+    assert!(parse_bool_value(&NativeConfigValue::from(f64::INFINITY)).unwrap());
+    let tie = NativeConfigValue::from(2_f64.powi(50) + 0.25);
+    assert_eq!(
+        tie.source_numeric_diagnostic().unwrap().repr,
+        "1125899906842624.2"
+    );
+    let float_int_error =
+        int_state_parser::<ConfigNativeProvider>(NativeConfigValue::from(1.25_f64))
+            .expect_err("float is not an int config value");
+    assert_eq!(
+        float_int_error.message,
+        "new int config value must be None or of type int, got 1.25 of type <class 'float'>"
+    );
+    let float_string_error =
+        string_state_parser::<ConfigNativeProvider>(NativeConfigValue::from(1.25_f64))
+            .expect_err("float is not a string config value");
+    assert_eq!(
+        float_string_error.source_class(),
+        Some(SourceErrorClass::TypeError)
+    );
+    assert_eq!(
+        float_string_error.message,
+        "new string config value must be of type str, got 1.25 of type <class 'float'>."
+    );
+    let inf_optional_string_error = optional_string_state_parser::<ConfigNativeProvider>(
+        NativeConfigValue::from(f64::INFINITY),
+    )
+    .expect_err("inf is not an optional string config value");
+    assert_eq!(
+        inf_optional_string_error.message,
+        "new string config value must be None or of type str, got inf of type <class 'float'>."
+    );
+    let float_enum_error = enum_state_parser::<ConfigNativeProvider, ExplicitX64Mode>(
+        NativeConfigValue::from(1.25_f64),
+    )
+    .expect_err("float is not an ExplicitX64Mode");
+    assert_eq!(
+        float_enum_error.source_class(),
+        Some(SourceErrorClass::TypeError)
+    );
+    assert_eq!(
+        float_enum_error.message,
+        "new enum value must be an instance of <enum 'ExplicitX64Mode'>, got 1.25 of type <class 'float'>."
     );
 
     let text = NativeConfigValue::string("native");

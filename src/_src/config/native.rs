@@ -12,6 +12,7 @@ use std::sync::{Arc, OnceLock};
 use jaxlib::config::{ConfigApiError, ConfigLibrary, ConfigValue, SnapshotKind};
 use num_bigint::BigInt;
 
+use super::super::deprecations::python_float_repr;
 use super::{
     ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
     NumpyDtypePromotion, SourceEnum, SourceEnumInput, SourceEnumValue, SourceNumericDiagnostic,
@@ -26,6 +27,7 @@ enum ValueKind {
     None,
     Bool(bool),
     Integer(BigInt),
+    Float(f64),
     String(String),
     Explicit(ExplicitX64Mode),
     Promotion(NumpyDtypePromotion),
@@ -80,6 +82,12 @@ impl NativeConfigValue {
                 kind: ValueKind::Integer(payload),
             });
         }
+        if let Some(&payload) = value.payload::<f64>() {
+            return Ok(Self {
+                value,
+                kind: ValueKind::Float(payload),
+            });
+        }
         let string_payload = value.payload::<String>().cloned();
         if let Some(payload) = string_payload {
             return Ok(Self {
@@ -125,6 +133,15 @@ impl From<BigInt> for NativeConfigValue {
         Self {
             value: ConfigValue::new(value.clone()),
             kind: ValueKind::Integer(value),
+        }
+    }
+}
+
+impl From<f64> for NativeConfigValue {
+    fn from(value: f64) -> Self {
+        Self {
+            value: ConfigValue::new(value),
+            kind: ValueKind::Float(value),
         }
     }
 }
@@ -197,6 +214,18 @@ impl TryFrom<NativeConfigValue> for BigInt {
     }
 }
 
+impl TryFrom<NativeConfigValue> for f64 {
+    type Error = NativeValueCodecError;
+
+    fn try_from(value: NativeConfigValue) -> Result<Self, NativeValueCodecError> {
+        value
+            .value
+            .payload::<f64>()
+            .copied()
+            .ok_or(NativeValueCodecError("native config value is not float"))
+    }
+}
+
 impl TryFrom<NativeConfigValue> for ExplicitX64Mode {
     type Error = NativeValueCodecError;
 
@@ -233,6 +262,7 @@ impl SourceTruthiness for NativeConfigValue {
             ValueKind::None => Ok(false),
             ValueKind::Bool(value) => Ok(*value),
             ValueKind::Integer(value) => Ok(value != &BigInt::from(0_u8)),
+            ValueKind::Float(value) => Ok(*value != 0.0),
             ValueKind::String(value) => Ok(!value.is_empty()),
             ValueKind::Explicit(_) | ValueKind::Promotion(_) => Ok(true),
         }
@@ -246,6 +276,7 @@ impl SourceNumericValue for NativeConfigValue {
             ValueKind::Bool(_) | ValueKind::Integer(_) | ValueKind::Explicit(_) => {
                 SourceNumericInput::Integer
             }
+            ValueKind::Float(_) => SourceNumericInput::Float,
             ValueKind::String(_) | ValueKind::Promotion(_) => SourceNumericInput::Other,
         }
     }
@@ -263,6 +294,10 @@ impl SourceNumericValue for NativeConfigValue {
             ValueKind::Integer(value) => Ok(SourceNumericDiagnostic {
                 repr: value.to_string(),
                 type_name: "<class 'int'>".to_owned(),
+            }),
+            ValueKind::Float(value) => Ok(SourceNumericDiagnostic {
+                repr: python_float_repr(*value),
+                type_name: "<class 'float'>".to_owned(),
             }),
             ValueKind::String(value) => Ok(SourceNumericDiagnostic {
                 repr: value.clone(),
@@ -292,9 +327,10 @@ impl SourceStringValue for NativeConfigValue {
         match &self.kind {
             ValueKind::None => SourceStringInput::None,
             ValueKind::String(_) | ValueKind::Promotion(_) => SourceStringInput::String,
-            ValueKind::Bool(_) | ValueKind::Integer(_) | ValueKind::Explicit(_) => {
-                SourceStringInput::Other
-            }
+            ValueKind::Bool(_)
+            | ValueKind::Integer(_)
+            | ValueKind::Float(_)
+            | ValueKind::Explicit(_) => SourceStringInput::Other,
         }
     }
 
@@ -322,6 +358,10 @@ impl SourceEnumValue<ExplicitX64Mode> for NativeConfigValue {
             ValueKind::Integer(value) => SourceEnumInput::Other {
                 repr: value.to_string(),
                 type_name: "<class 'int'>".to_owned(),
+            },
+            ValueKind::Float(value) => SourceEnumInput::Other {
+                repr: python_float_repr(*value),
+                type_name: "<class 'float'>".to_owned(),
             },
             ValueKind::Promotion(value) => SourceEnumInput::String(match value {
                 NumpyDtypePromotion::Standard => "standard".to_owned(),
@@ -353,6 +393,10 @@ impl SourceEnumValue<NumpyDtypePromotion> for NativeConfigValue {
             ValueKind::Integer(value) => SourceEnumInput::Other {
                 repr: value.to_string(),
                 type_name: "<class 'int'>".to_owned(),
+            },
+            ValueKind::Float(value) => SourceEnumInput::Other {
+                repr: python_float_repr(*value),
+                type_name: "<class 'float'>".to_owned(),
             },
             ValueKind::Explicit(value) => SourceEnumInput::Other {
                 repr: match value {
