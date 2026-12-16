@@ -7,14 +7,14 @@ use jax::_src::config::{
     BoolStateOptions, Config, ConfigMetadata, ConfigParseError, ExplicitX64Mode,
     NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumInput, SourceEnumOptions,
     SourceEnumValue, SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue,
-    SourceOptionalBoolValue, SourceStringInput, SourceStringStateValue, SourceStringValue,
-    SourceTruthiness, SourceValueDiagnostic, StringStateOptions, bool_env, bool_env_from,
-    bool_state, bool_state_parser, enum_state_parser, enum_state_parser_with_validator,
-    enum_string_state_parser, enum_string_state_parser_with_validator, float_state_parser,
-    int_state_parser, int_state_parser_with_validator, optional_bool_state,
-    optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
-    parse_bool_value, parse_enum_class, register_initial_states, register_initial_states_from,
-    string_state, string_state_parser,
+    SourceOptionalBoolValue, SourceOptionalStringStateValue, SourceStringInput,
+    SourceStringStateValue, SourceStringValue, SourceTruthiness, SourceValueDiagnostic,
+    StringStateOptions, bool_env, bool_env_from, bool_state, bool_state_parser, enum_state_parser,
+    enum_state_parser_with_validator, enum_string_state_parser,
+    enum_string_state_parser_with_validator, float_state_parser, int_state_parser,
+    int_state_parser_with_validator, optional_bool_state, optional_enum_string_state_parser,
+    optional_string_state, optional_string_state_parser, parse_bool_value, parse_enum_class,
+    register_initial_states, register_initial_states_from, string_state, string_state_parser,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -247,7 +247,9 @@ impl SourceStringStateValue for Value {
     fn from_source_string(value: String) -> Self {
         Value::String(value)
     }
+}
 
+impl SourceOptionalStringStateValue for Value {
     fn source_none() -> Self {
         Value::None
     }

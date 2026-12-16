@@ -9,11 +9,12 @@ use jax::_src::config::{
     BoolStateOptions, Config, ConfigError, ConfigHookError, ConfigMetadata, ConfigParseError,
     ExplicitX64Mode, NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumInput,
     SourceEnumValue, SourceErrorClass, SourceNumericDiagnostic, SourceNumericInput,
-    SourceNumericValue, SourceOptionalBoolValue, SourceStringInput, SourceStringStateValue,
-    SourceStringValue, SourceTruthiness, SourceValueDiagnostic, StateOptions, StringStateOptions,
-    bool_env_from, bool_state, enum_state_parser_with_validator, float_state_parser,
-    int_state_parser_with_validator, optional_string_state, optional_string_state_parser,
-    parse_bool_value, register_initial_states_from, string_state, string_state_parser,
+    SourceNumericValue, SourceOptionalBoolValue, SourceOptionalStringStateValue, SourceStringInput,
+    SourceStringStateValue, SourceStringValue, SourceTruthiness, SourceValueDiagnostic,
+    StateOptions, StringStateOptions, bool_env_from, bool_state, enum_state_parser_with_validator,
+    float_state_parser, int_state_parser_with_validator, optional_string_state,
+    optional_string_state_parser, parse_bool_value, register_initial_states_from, string_state,
+    string_state_parser,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -244,7 +245,9 @@ impl SourceStringStateValue for Value {
     fn from_source_string(value: String) -> Self {
         Value::String(value)
     }
+}
 
+impl SourceOptionalStringStateValue for Value {
     fn source_none() -> Self {
         Value::None
     }

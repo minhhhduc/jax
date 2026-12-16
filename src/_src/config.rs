@@ -1405,7 +1405,7 @@ pub fn optional_string_state<P, L>(
 ) -> Result<State<P>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
-    P::Value: SourceStringStateValue,
+    P::Value: SourceOptionalStringStateValue,
     L: Fn(&str) -> Option<String>,
 {
     let original_name = name.into();
@@ -1536,6 +1536,9 @@ pub trait SourceStringValue {
 /// environment values. Implementations retain the provider's value identity.
 pub trait SourceStringStateValue: SourceStringValue {
     fn from_source_string(value: String) -> Self;
+}
+
+pub trait SourceOptionalStringStateValue: SourceStringStateValue {
     fn source_none() -> Self;
 }
 
