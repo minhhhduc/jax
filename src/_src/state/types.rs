@@ -421,6 +421,160 @@ impl AbstractValue for AbstractRef {
     }
 }
 
+/// Marker for the source `RefEffect` base class in effect-type registries.
+#[derive(Debug)]
+pub struct RefEffect;
+
+impl super::super::effects::Effect for RefEffect {}
+
+fn source_hash_of<T: 'static, I: Hash>(input: &I) -> u64 {
+    use std::collections::hash_map::DefaultHasher;
+    let mut hasher = DefaultHasher::new();
+    (std::any::TypeId::of::<T>()).hash(&mut hasher);
+    input.hash(&mut hasher);
+    hasher.finish()
+}
+
+fn register_ref_effect_types() {
+    use std::any::TypeId;
+    use std::sync::Once;
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        super::super::effects::control_flow_allowed_effects.add_type_id(TypeId::of::<RefEffect>());
+        super::super::effects::custom_derivatives_allowed_effects
+            .add_type_id(TypeId::of::<RefEffect>());
+        super::super::effects::partial_eval_kept_effects.add_type_id(TypeId::of::<RefEffect>());
+        super::super::effects::remat_allowed_effects.add_type_id(TypeId::of::<RefEffect>());
+    });
+}
+
+macro_rules! ref_effect_class {
+    ($name:ident, $effect_name:literal) => {
+        /// Source `$name` (`RefEffect` subclass).
+        #[derive(Clone, Debug, PartialEq, Eq, Hash)]
+        pub struct $name(super::super::effects::JaxprInputEffect<usize>);
+
+        impl $name {
+            pub fn new(input: usize) -> Self {
+                register_ref_effect_types();
+                Self(super::super::effects::JaxprInputEffect::new(input))
+            }
+
+            pub fn input(&self) -> usize {
+                self.0.input
+            }
+
+            /// Source `name` class attribute.
+            pub fn name(&self) -> &'static str {
+                $effect_name
+            }
+
+            /// Source `_pretty_print`.
+            pub fn pretty_print(
+                &self,
+                _context: &super::super::core::JaxprPpContext,
+            ) -> super::super::pretty_printer::Doc {
+                use super::super::pretty_printer as pp;
+                pp::concat(vec![
+                    pp::color(
+                        pp::text(self.name(), None, None, None),
+                        Some(pp::Color::Green),
+                        None,
+                        None,
+                    ),
+                    pp::text("<", None, None, None),
+                    pp::text(self.input().to_string(), None, None, None),
+                    pp::text(">", None, None, None),
+                ])
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                write!(f, "{}<{}>", $effect_name, self.0.input)
+            }
+        }
+
+        impl super::super::effects::Effect for $name {
+            fn value_eq(&self, other: &dyn super::super::effects::Effect) -> bool {
+                (other as &dyn Any)
+                    .downcast_ref::<Self>()
+                    .is_some_and(|other| self.0.input == other.0.input)
+            }
+
+            fn value_hash(&self) -> Option<u64> {
+                Some(source_hash_of::<Self, _>(&self.0.input))
+            }
+
+            fn source_hash(&self) -> Option<u64> {
+                Some(source_hash_of::<Self, _>(&self.0.input))
+            }
+
+            fn jaxpr_input_atom_effect(
+                &self,
+            ) -> Option<&dyn super::super::effects::JaxprInputEffectClass<Input = usize>> {
+                Some(self)
+            }
+
+            fn is_instance_of(&self, effect_type: std::any::TypeId) -> bool {
+                effect_type == std::any::TypeId::of::<Self>()
+                    || effect_type == std::any::TypeId::of::<RefEffect>()
+            }
+        }
+
+        impl super::super::effects::JaxprInputEffectClass for $name {
+            type Input = usize;
+
+            fn source_class_id(&self) -> std::any::TypeId {
+                std::any::TypeId::of::<Self>()
+            }
+
+            fn input(&self) -> &usize {
+                &self.0.input
+            }
+
+            fn replace_input(&self, input: usize) -> Self {
+                Self::new(input)
+            }
+
+            fn with_input_index(&self, index: usize) -> Option<super::super::effects::EffectValue> {
+                Some(super::super::effects::EffectValue::new(
+                    self.replace_input(index),
+                ))
+            }
+        }
+    };
+}
+
+ref_effect_class!(ReadEffect, "Read");
+ref_effect_class!(WriteEffect, "Write");
+ref_effect_class!(AccumEffect, "Accum");
+
+/// Source `StateEffect` union.
+pub enum StateEffect {
+    Read(ReadEffect),
+    Write(WriteEffect),
+    Accum(AccumEffect),
+}
+
+impl StateEffect {
+    pub fn as_effect(&self) -> &dyn super::super::effects::Effect {
+        match self {
+            Self::Read(effect) => effect,
+            Self::Write(effect) => effect,
+            Self::Accum(effect) => effect,
+        }
+    }
+
+    pub fn input(&self) -> usize {
+        match self {
+            Self::Read(effect) => effect.input(),
+            Self::Write(effect) => effect.input(),
+            Self::Accum(effect) => effect.input(),
+        }
+    }
+}
+
 /// Source `shaped_array_ref`.
 pub fn shaped_array_ref(
     shape: Vec<BigInt>,
