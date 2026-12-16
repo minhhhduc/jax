@@ -853,6 +853,18 @@ impl AbstractValue for DShapedArray {
         )))
     }
 
+    fn dynamic_shape(&self) -> Option<Vec<CoreIrValue>> {
+        Some(
+            self.shape
+                .iter()
+                .map(|dim| match dim {
+                    DimValue::Static(value) => Arc::new(value.clone()) as CoreIrValue,
+                    DimValue::Dynamic(value) => Arc::clone(value),
+                })
+                .collect(),
+        )
+    }
+
     fn lo_ty(&self) -> Option<Vec<AbstractValueRef>> {
         Some(vec![AbstractValueRef::new(self.clone())])
     }

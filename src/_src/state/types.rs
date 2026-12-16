@@ -18,9 +18,10 @@ use num_bigint::BigInt;
 
 use super::super::core::{
     AbstractValue, AbstractValueRef, CoreIrError, CoreIrValue, JaxprPpContext, MemorySpace,
-    ShapedArray, SourceError, SourceErrorClass, value_source_repr,
+    ShapedArray, SourceError, SourceErrorClass, typeof_value, value_source_repr,
 };
 use super::super::dtypes::DType;
+use super::super::indexing::DimValue;
 use super::super::pretty_printer::{self as pp, Doc};
 
 /// Source `AbstractRef`: a mutable-reference aval wrapping an inner aval.
@@ -448,6 +449,16 @@ pub trait Transform: fmt::Debug + Send + Sync {
         &self,
         _context: &super::super::core::JaxprPpContext,
     ) -> super::super::pretty_printer::Doc;
+
+    /// Source `isinstance(transform, MultiRefTransform)`.
+    fn as_multi_ref(&self) -> Option<&dyn MultiRefTransform> {
+        None
+    }
+
+    /// Source `isinstance(transform, MemorySpaceCastTransform)`.
+    fn is_memory_space_cast(&self) -> bool {
+        false
+    }
 }
 
 /// Marker for the source `RefEffect` base class in effect-type registries.
@@ -925,6 +936,10 @@ pub struct MemorySpaceCastTransform {
 }
 
 impl Transform for MemorySpaceCastTransform {
+    fn is_memory_space_cast(&self) -> bool {
+        true
+    }
+
     fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
         if let Some((inner, _)) = x.ref_parts() {
             let ref_aval = AbstractRef::new(inner, Some(self.memory_space), x.ref_kind())
@@ -965,6 +980,10 @@ impl Transform for SelectTransform {
         Err(CoreIrError::NotImplemented {
             method: "MultiRefTransform.transform_type",
         })
+    }
+
+    fn as_multi_ref(&self) -> Option<&dyn MultiRefTransform> {
+        Some(self)
     }
 
     fn pretty_print(&self, _context: &JaxprPpContext) -> Doc {
@@ -1036,4 +1055,408 @@ pub fn transform_type(
         current = transform_inner(*transform, &current)?;
     }
     Ok(current)
+}
+
+/// Source `RefIndexer`: the temporary object produced by `ref.at`.
+pub struct RefIndexer {
+    pub ref_or_view: TransformedRef,
+}
+
+/// The target of a transformed ref: one ref value or a sequence of them.
+#[derive(Clone, Debug)]
+pub enum RefTarget {
+    Single(CoreIrValue),
+    Multi(Vec<CoreIrValue>),
+}
+
+impl RefTarget {
+    fn values(&self) -> Vec<CoreIrValue> {
+        match self {
+            Self::Single(value) => vec![Arc::clone(value)],
+            Self::Multi(values) => values.clone(),
+        }
+    }
+
+    fn repr(&self) -> String {
+        match self {
+            Self::Single(value) => value_source_repr(value),
+            Self::Multi(values) => format!(
+                "({})",
+                values
+                    .iter()
+                    .map(value_source_repr)
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            ),
+        }
+    }
+}
+
+/// Source `TransformedRef`.
+#[derive(Clone)]
+pub struct TransformedRef {
+    target: RefTarget,
+    transforms: Vec<Arc<dyn Transform>>,
+}
+
+impl fmt::Debug for TransformedRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.repr())
+    }
+}
+
+impl TransformedRef {
+    /// Source `__post_init__` validation.
+    pub fn new(
+        target: RefTarget,
+        transforms: Vec<Arc<dyn Transform>>,
+    ) -> Result<Self, SourceError> {
+        let value = Self { target, transforms };
+        if value.multiref() && value.transforms.len() != 1 {
+            return Err(value_error(format!(
+                "Multi-ref TransformedRef requires a single transform: {}",
+                value.repr()
+            )));
+        }
+        if value
+            .transforms
+            .iter()
+            .any(|transform| transform.as_multi_ref().is_some())
+            && (!value.multiref() || value.transforms.len() != 1)
+        {
+            return Err(value_error(format!(
+                "Multi-ref TransformedRef requires a single multiref transform: {}",
+                value.repr()
+            )));
+        }
+        let num_casts = value
+            .transforms
+            .iter()
+            .filter(|transform| transform.is_memory_space_cast())
+            .count();
+        if num_casts > 1 {
+            return Err(value_error("Multiple memory_space_casts are not allowed."));
+        }
+        Ok(value)
+    }
+
+    pub fn target(&self) -> &RefTarget {
+        &self.target
+    }
+
+    pub fn transforms(&self) -> &[Arc<dyn Transform>] {
+        &self.transforms
+    }
+
+    /// Source `multiref`.
+    pub fn multiref(&self) -> bool {
+        matches!(self.target, RefTarget::Multi(_))
+    }
+
+    /// Source `is_dynamic_size`.
+    pub fn is_dynamic_size(&self) -> bool {
+        matches!(
+            self.shape(),
+            Ok(shape) if shape.iter().any(|dim| !dim.is_dim())
+        )
+    }
+
+    /// Source `type`.
+    pub fn aval(&self) -> Result<AbstractValueRef, CoreIrError> {
+        match &self.target {
+            RefTarget::Single(value) => {
+                let mut aval = typeof_value(value).map_err(CoreIrError::Source)?;
+                for transform in &self.transforms {
+                    aval = transform.transform_type(&aval)?;
+                }
+                Ok(aval)
+            }
+            RefTarget::Multi(values) => {
+                let mut avals = Vec::with_capacity(values.len());
+                for value in values {
+                    avals.push(typeof_value(value).map_err(CoreIrError::Source)?);
+                }
+                let Some(transform) = self.transforms.first() else {
+                    return Err(CoreIrError::Source(value_error(
+                        "Multi-ref TransformedRef requires a multiref transform",
+                    )));
+                };
+                let Some(multi) = transform.as_multi_ref() else {
+                    return Err(CoreIrError::Source(value_error(
+                        "Multi-ref TransformedRef requires a multiref transform",
+                    )));
+                };
+                multi.transform_types(&avals)
+            }
+        }
+    }
+
+    fn attribute_error(&self, name: &str) -> SourceError {
+        SourceError::new(
+            SourceErrorClass::AttributeError,
+            format!("{} has no `{}`.", self.repr(), name),
+        )
+    }
+
+    /// Source `shape`, with dynamic dimensions preserved.
+    pub fn shape(&self) -> Result<Vec<DimValue>, SourceError> {
+        let aval = self.aval().map_err(error_to_source)?;
+        let shaped = match aval.ref_parts() {
+            Some((inner, _)) => inner,
+            None => aval,
+        };
+        if let Some(comparison) = shaped.comparison() {
+            return Ok(comparison.shape.into_iter().map(DimValue::Static).collect());
+        }
+        if let Some(dims) = shaped.dynamic_shape() {
+            return Ok(dims
+                .into_iter()
+                .map(|dim| {
+                    if let Some(value) = (&*dim as &dyn Any).downcast_ref::<BigInt>() {
+                        DimValue::Static(value.clone())
+                    } else {
+                        DimValue::Dynamic(dim)
+                    }
+                })
+                .collect());
+        }
+        Err(self.attribute_error("shape"))
+    }
+
+    /// Static shape for callers that require concrete dimensions.
+    pub fn shape_static(&self) -> Result<Vec<BigInt>, SourceError> {
+        self.shape()?
+            .into_iter()
+            .map(|dim| match dim {
+                DimValue::Static(value) => Ok(value),
+                DimValue::Dynamic(_) => Err(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    "Indexer shape is not static",
+                )),
+            })
+            .collect()
+    }
+
+    /// Source `dtype`.
+    pub fn dtype(&self) -> Result<DType, SourceError> {
+        let aval = self.aval().map_err(error_to_source)?;
+        let shaped = match aval.ref_parts() {
+            Some((inner, _)) => inner,
+            None => aval,
+        };
+        shaped
+            .comparison()
+            .map(|comparison| comparison.dtype)
+            .ok_or_else(|| self.attribute_error("dtype"))
+    }
+
+    /// Source `memory_space`.
+    pub fn memory_space(&self) -> Result<Option<MemorySpace>, SourceError> {
+        let aval = self.aval().map_err(error_to_source)?;
+        if let Some((_, space)) = aval.ref_parts() {
+            return Ok(space);
+        }
+        aval.comparison()
+            .map(|comparison| Some(comparison.memory_space))
+            .ok_or_else(|| self.attribute_error("memory_space"))
+    }
+
+    /// Source `ndim`.
+    pub fn ndim(&self) -> Result<usize, SourceError> {
+        Ok(self.shape()?.len())
+    }
+
+    /// Source `size`; dynamic dimensions make the size unavailable.
+    pub fn size(&self) -> Result<Option<BigInt>, SourceError> {
+        self.shape()?
+            .into_iter()
+            .map(|dim| match dim {
+                DimValue::Static(value) => Ok(Some(value)),
+                DimValue::Dynamic(_) => Ok(None),
+            })
+            .try_fold(Some(BigInt::from(1)), |product, dim| {
+                match (product, dim?) {
+                    (None, _) | (_, None) => Ok(None),
+                    (Some(product), Some(dim)) => Ok(Some(product * dim)),
+                }
+            })
+    }
+
+    /// Source `T`.
+    pub fn transpose_default(&self) -> Result<Self, SourceError> {
+        let ndim = self.ndim()?;
+        self.transpose((0..ndim).rev().collect())
+    }
+
+    /// Source `at`.
+    pub fn at(&self) -> RefIndexer {
+        RefIndexer {
+            ref_or_view: self.clone(),
+        }
+    }
+
+    /// Source `bitcast`; the shape rewrite needs `eval_bitcast_shape`.
+    pub fn bitcast(&self, _dtype: DType) -> Result<Self, SourceError> {
+        if self.is_dynamic_size() {
+            return Err(SourceError::new(
+                SourceErrorClass::NotImplementedError,
+                "Bitcast ref with dynamic size is not supported.",
+            ));
+        }
+        Err(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "ref bitcast needs eval_bitcast_shape",
+        ))
+    }
+
+    /// Source `reshape`.
+    pub fn reshape(&self, shape: &[BigInt]) -> Result<Self, SourceError> {
+        if self.is_dynamic_size() {
+            return Err(SourceError::new(
+                SourceErrorClass::NotImplementedError,
+                "Reshape ref with dynamic size is not supported.",
+            ));
+        }
+        let input_shape = self.shape_static()?;
+        let shape = canonicalize_reshape(&input_shape, shape)?;
+        apply_transform(self, Arc::new(ReshapeTransform { shape }))
+    }
+
+    /// Source `transpose`.
+    pub fn transpose(&self, permutation: Vec<usize>) -> Result<Self, SourceError> {
+        apply_transform(self, Arc::new(TransposeTransform { permutation }))
+    }
+
+    /// Source `memory_space_cast`.
+    pub fn memory_space_cast(&self, memory_space: MemorySpace) -> Result<Self, SourceError> {
+        apply_transform(self, Arc::new(MemorySpaceCastTransform { memory_space }))
+    }
+
+    /// Source `get`; value access needs the ref primitives and traces.
+    pub fn get(
+        &self,
+        _idx: Option<&[crate::_src::state::indexing::DimIndexerInput]>,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "ref_get",
+        })
+    }
+
+    /// Source `set`.
+    pub fn set(
+        &self,
+        _idx: Option<&[crate::_src::state::indexing::DimIndexerInput]>,
+        _value: CoreIrValue,
+    ) -> Result<(), CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "ref_set",
+        })
+    }
+
+    /// Source `swap`.
+    pub fn swap(
+        &self,
+        _idx: Option<&[crate::_src::state::indexing::DimIndexerInput]>,
+        _value: CoreIrValue,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "ref_swap",
+        })
+    }
+
+    /// Source `repr`/`str` (dataclass style).
+    pub fn repr(&self) -> String {
+        format!(
+            "TransformedRef(ref={}, transforms=({}))",
+            self.target.repr(),
+            self.transforms
+                .iter()
+                .map(|transform| format!("{transform:?}"))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+impl fmt::Display for TransformedRef {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.repr())
+    }
+}
+
+fn error_to_source(error: CoreIrError) -> SourceError {
+    match error {
+        CoreIrError::Source(source) => source,
+        other => SourceError::new(
+            other.source_class().unwrap_or(SourceErrorClass::TypeError),
+            other.to_string(),
+        ),
+    }
+}
+
+impl RefIndexer {
+    /// Source `__getitem__`: apply an `NDIndexer` for `indices`.
+    pub fn getitem(
+        &self,
+        indices: &[crate::_src::state::indexing::DimIndexerInput],
+    ) -> Result<TransformedRef, SourceError> {
+        let shape = self.ref_or_view.shape_static()?;
+        let indexer = crate::_src::state::indexing::NDIndexer::from_indices_shape(indices, &shape)?;
+        apply_transform(&self.ref_or_view, Arc::new(indexer))
+    }
+}
+
+/// Source `apply_transform`.
+pub fn apply_transform(
+    ref_or_view: &TransformedRef,
+    transform: Arc<dyn Transform>,
+) -> Result<TransformedRef, SourceError> {
+    if !ref_or_view.multiref() {
+        let mut transforms = ref_or_view.transforms.clone();
+        transforms.push(transform);
+        return TransformedRef::new(ref_or_view.target.clone(), transforms);
+    }
+    let [single] = ref_or_view.transforms.as_slice() else {
+        return Err(value_error(format!(
+            "Multi-ref TransformedRef requires a single transform: {}",
+            ref_or_view.repr()
+        )));
+    };
+    // Single-ref views distribute over select.
+    if single.as_multi_ref().is_none() {
+        return Err(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "apply_transform over multiref transforms",
+        ));
+    }
+    let values = ref_or_view.target.values();
+    let mut transformed = Vec::with_capacity(values.len());
+    for value in values {
+        let view = TransformedRef::new(RefTarget::Single(value), Vec::new())?;
+        transformed.push(Arc::new(apply_transform(&view, Arc::clone(&transform))?));
+    }
+    let multi_target = RefTarget::Multi(
+        transformed
+            .iter()
+            .map(|view| Arc::new((**view).clone()) as CoreIrValue)
+            .collect(),
+    );
+    TransformedRef::new(multi_target, vec![single.clone()])
+}
+
+/// Source `disallow_transformed_ref_avals` registration.
+pub fn register_transformed_ref_aval() {
+    use std::sync::Once;
+    static REGISTER: Once = Once::new();
+    REGISTER.call_once(|| {
+        crate::_src::core::register_pytype_aval_mapping::<TransformedRef>(
+            "TransformedRef",
+            Arc::new(|_value: &CoreIrValue| {
+                Err(SourceError::new(
+                    SourceErrorClass::RuntimeError,
+                    "TransformedRefs cannot be abstractified.",
+                ))
+            }),
+        );
+    });
 }

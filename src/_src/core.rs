@@ -188,6 +188,12 @@ pub trait AbstractValue: Send + Sync {
         None
     }
 
+    /// Dimensions of a dynamic-shape aval: static dimensions are `BigInt`
+    /// values, dynamic ones are provider handles.
+    fn dynamic_shape(&self) -> Option<Vec<CoreIrValue>> {
+        None
+    }
+
     /// Return `Some` only when a concrete provider changes manual-axis
     /// metadata; `None` selects the source identity-preserving no-op.
     fn update_manual_axis_type(&self, _mat: &dyn Any) -> Option<AbstractValueRef> {
@@ -344,6 +350,10 @@ impl AbstractValueRef {
 
     pub fn ref_kind(&self) -> Option<CoreIrValue> {
         self.0.ref_kind()
+    }
+
+    pub fn dynamic_shape(&self) -> Option<Vec<CoreIrValue>> {
+        self.0.dynamic_shape()
     }
 
     /// Source `source_repr` for aval diagnostics.
@@ -8871,6 +8881,11 @@ fn is_host_scalar(value: &CoreIrValue) -> bool {
 /// Source Python `repr` for host values used in diagnostics.
 pub fn value_source_repr(value: &CoreIrValue) -> String {
     let any = &**value as &dyn Any;
+    if let Some(aval) = any.downcast_ref::<AbstractValueRef>() {
+        return aval
+            .source_repr()
+            .unwrap_or_else(|_| "<unavailable>".to_owned());
+    }
     if let Some(text) = any.downcast_ref::<String>() {
         return text.clone();
     }
