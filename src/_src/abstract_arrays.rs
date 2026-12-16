@@ -10,7 +10,6 @@
 //! [`DtypeConfig`] snapshot because configuration is provider-owned here.
 
 use std::any::Any;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use num_bigint::BigInt;
@@ -28,7 +27,33 @@ use super::literals::{TypedComplex, TypedFloat, TypedInt};
 
 static INSTALLED_CONFIG: LazyLock<RwLock<DtypeConfig>> =
     LazyLock::new(|| RwLock::new(DtypeConfig::default()));
-static REGISTERED: AtomicBool = AtomicBool::new(false);
+/// Blocking once-init: the source installs these mappings at module import, so
+/// every caller must observe a fully populated registry.
+static REGISTERED: LazyLock<()> = LazyLock::new(|| {
+    register_pytype_aval_mapping::<bool>("bool", aval_fn_bool());
+    register_pytype_aval_mapping::<i64>("int", aval_fn_int());
+    register_pytype_aval_mapping::<i32>("int", aval_fn_int());
+    register_pytype_aval_mapping::<u64>("int", aval_fn_int());
+    register_pytype_aval_mapping::<usize>("int", aval_fn_int());
+    register_pytype_aval_mapping::<BigInt>("int", aval_fn_int());
+    register_pytype_aval_mapping::<f64>("float", aval_fn_float());
+    register_pytype_aval_mapping::<String>("str", aval_fn_str());
+    register_pytype_aval_mapping::<TypedInt>("TypedInt", aval_fn_typed_int());
+    register_pytype_aval_mapping::<TypedFloat>("TypedFloat", aval_fn_typed_float());
+    register_pytype_aval_mapping::<TypedComplex>("TypedComplex", aval_fn_typed_complex());
+
+    register_literalable_scalar_type::<bool>();
+    register_literalable_scalar_type::<i64>();
+    register_literalable_scalar_type::<i32>();
+    register_literalable_scalar_type::<u64>();
+    register_literalable_scalar_type::<usize>();
+    register_literalable_scalar_type::<BigInt>();
+    register_literalable_scalar_type::<f64>();
+    register_literalable_scalar_type::<String>();
+    register_literalable_scalar_type::<TypedInt>();
+    register_literalable_scalar_type::<TypedFloat>();
+    register_literalable_scalar_type::<TypedComplex>();
+});
 
 /// Install the dtype configuration used by the registered abstractifiers.
 pub fn set_dtype_config(config: DtypeConfig) {
@@ -140,33 +165,10 @@ fn aval_fn_typed_complex() -> PyTypeAvalFn {
 }
 
 /// Source module import side effects: install every registration once.
+///
+/// Blocking: concurrent first callers wait for the full registry.
 pub fn ensure_registered() {
-    if REGISTERED.swap(true, Ordering::SeqCst) {
-        return;
-    }
-    register_pytype_aval_mapping::<bool>("bool", aval_fn_bool());
-    register_pytype_aval_mapping::<i64>("int", aval_fn_int());
-    register_pytype_aval_mapping::<i32>("int", aval_fn_int());
-    register_pytype_aval_mapping::<u64>("int", aval_fn_int());
-    register_pytype_aval_mapping::<usize>("int", aval_fn_int());
-    register_pytype_aval_mapping::<BigInt>("int", aval_fn_int());
-    register_pytype_aval_mapping::<f64>("float", aval_fn_float());
-    register_pytype_aval_mapping::<String>("str", aval_fn_str());
-    register_pytype_aval_mapping::<TypedInt>("TypedInt", aval_fn_typed_int());
-    register_pytype_aval_mapping::<TypedFloat>("TypedFloat", aval_fn_typed_float());
-    register_pytype_aval_mapping::<TypedComplex>("TypedComplex", aval_fn_typed_complex());
-
-    register_literalable_scalar_type::<bool>();
-    register_literalable_scalar_type::<i64>();
-    register_literalable_scalar_type::<i32>();
-    register_literalable_scalar_type::<u64>();
-    register_literalable_scalar_type::<usize>();
-    register_literalable_scalar_type::<BigInt>();
-    register_literalable_scalar_type::<f64>();
-    register_literalable_scalar_type::<String>();
-    register_literalable_scalar_type::<TypedInt>();
-    register_literalable_scalar_type::<TypedFloat>();
-    register_literalable_scalar_type::<TypedComplex>();
+    LazyLock::force(&REGISTERED);
 }
 
 /// The source module's aliases, exposed for parity.

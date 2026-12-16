@@ -164,6 +164,14 @@ pub trait AbstractValue: Send + Sync {
         None
     }
 
+    /// Fields compared by the source `cmp_shape_shd_mat_memsp`.
+    ///
+    /// Provider avals that carry no shaped-array view return `None` and fall
+    /// back to the rendered short form.
+    fn comparison(&self) -> Option<AvalComparison> {
+        None
+    }
+
     /// Return `Some` only when a concrete provider changes manual-axis
     /// metadata; `None` selects the source identity-preserving no-op.
     fn update_manual_axis_type(&self, _mat: &dyn Any) -> Option<AbstractValueRef> {
@@ -270,6 +278,17 @@ pub struct FlatTreeValues {
 #[derive(Clone)]
 pub struct AbstractValueRef(Arc<dyn AbstractValue>);
 
+/// The static fields compared by the source `cmp_shape_shd_mat_memsp`.
+#[derive(Clone, Debug)]
+pub struct AvalComparison {
+    pub shape: Vec<BigInt>,
+    pub dtype: DType,
+    pub memory_space: MemorySpace,
+    pub manual_axis_type: Option<CoreIrValue>,
+    pub layout: Option<CoreIrValue>,
+    pub sharding: Option<CoreIrValue>,
+}
+
 impl AbstractValueRef {
     pub fn new<A>(value: A) -> Self
     where
@@ -292,6 +311,10 @@ impl AbstractValueRef {
 
     pub fn concrete_type_id(&self) -> Option<TypeId> {
         self.0.concrete_type_id()
+    }
+
+    pub fn comparison(&self) -> Option<AvalComparison> {
+        self.0.comparison()
     }
 
     pub fn is_high(&self) -> bool {
@@ -7698,6 +7721,17 @@ impl AbstractValue for ShapedArray {
         )))
     }
 
+    fn comparison(&self) -> Option<AvalComparison> {
+        Some(AvalComparison {
+            shape: self.shape.clone(),
+            dtype: self.dtype,
+            memory_space: self.memory_space,
+            manual_axis_type: self.manual_axis_type.clone(),
+            layout: self.layout.clone(),
+            sharding: self.sharding.clone(),
+        })
+    }
+
     fn to_tangent_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
         Ok(AbstractValueRef::new(self.tangent_aval()))
     }
@@ -8049,6 +8083,9 @@ pub fn typematch(t1: &AbstractValueRef, t2: &AbstractValueRef, no_dtype_check: b
     if first.ptr_eq(&second) {
         return true;
     }
+    if let (Some(left), Some(right)) = (first.comparison(), second.comparison()) {
+        return shaped_match(&left, &right, no_dtype_check);
+    }
     let (Ok(left), Ok(right)) = (first.str_short(true, false), second.str_short(true, false))
     else {
         return false;
@@ -8058,6 +8095,29 @@ pub fn typematch(t1: &AbstractValueRef, t2: &AbstractValueRef, no_dtype_check: b
         return shape(&left) == shape(&right);
     }
     left == right
+}
+
+/// Source `cmp_shape_shd_mat_memsp` plus the optional dtype check.
+///
+/// Sharding equality needs mesh details that only the unported sharding layer
+/// provides: like the source rule for empty meshes, a sharding is ignored when
+/// either side has none, and otherwise compared by handle identity.
+fn shaped_match(left: &AvalComparison, right: &AvalComparison, no_dtype_check: bool) -> bool {
+    let same_handle = |a: &Option<CoreIrValue>, b: &Option<CoreIrValue>| match (a, b) {
+        (None, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    };
+    let sharding_matches = |a: &Option<CoreIrValue>, b: &Option<CoreIrValue>| match (a, b) {
+        (None, _) | (_, None) => true,
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+    };
+    (no_dtype_check || left.dtype == right.dtype)
+        && left.shape == right.shape
+        && left.memory_space == right.memory_space
+        && same_handle(&left.manual_axis_type, &right.manual_axis_type)
+        && same_handle(&left.layout, &right.layout)
+        && sharding_matches(&left.sharding, &right.sharding)
 }
 
 /// Source `typecompat`.
@@ -8071,6 +8131,8 @@ pub fn typecompat(aval_ref: &AbstractValueRef, aval: &AbstractValueRef) -> bool 
 /// registered-to-error types do not match; provider-owned values that the port
 /// cannot abstractify are accepted rather than guessed at.
 pub fn typecheck(aval: &AbstractValueRef, value: &CoreIrValue) -> bool {
+    // The source installs the host-type mappings at import time.
+    crate::_src::abstract_arrays::ensure_registered();
     if has_pytype_aval_mapping(value) {
         return match typeof_value(value) {
             Ok(actual) => typecompat(aval, &actual),
@@ -8681,6 +8743,8 @@ pub fn register_literalable_scalar_type<T: 'static>() {
 /// The port keys the registry by Rust `TypeId` instead of Python `__mro__`
 /// ordering, and unknown types report `?` where Python prints the type object.
 pub fn typeof_value(value: &CoreIrValue) -> Result<AbstractValueRef, SourceError> {
+    // The source installs the host-type mappings at import time.
+    crate::_src::abstract_arrays::ensure_registered();
     let type_id = (&**value as &dyn Any).type_id();
     if let Some(aval_fn) = get_pytype_aval_mapping(type_id) {
         return aval_fn(value);
@@ -8705,6 +8769,7 @@ pub fn typeof_value(value: &CoreIrValue) -> Result<AbstractValueRef, SourceError
 /// Python's `np.ndim` check has no port equivalent, so registered non-scalar
 /// types are treated as literalable only when the value is a host scalar.
 pub fn is_literalable(value: &CoreIrValue) -> bool {
+    crate::_src::abstract_arrays::ensure_registered();
     let type_id = (&**value as &dyn Any).type_id();
     if literalable_scalar_types()
         .read()
