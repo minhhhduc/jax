@@ -78,7 +78,6 @@ pub enum CoreIrError {
     ValueError { message: String },
     KeyError { key: Var },
     Source(SourceError),
-    TraceContext(Box<dyn Error + 'static>),
 }
 
 impl CoreIrError {
@@ -88,7 +87,6 @@ impl CoreIrError {
             Self::ValueError { .. } => Some(SourceErrorClass::ValueError),
             Self::KeyError { .. } => Some(SourceErrorClass::KeyError),
             Self::Source(error) => Some(error.class),
-            Self::TraceContext(_) => None,
             Self::UnsupportedProvider { .. } => None,
         }
     }
@@ -109,7 +107,6 @@ impl fmt::Display for CoreIrError {
             // `try_source_message` when the source diagnostic is required.
             Self::KeyError { .. } => formatter.write_str("KeyError"),
             Self::Source(error) => error.fmt(formatter),
-            Self::TraceContext(error) => error.fmt(formatter),
         }
     }
 }
@@ -129,7 +126,6 @@ impl Error for CoreIrError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Source(error) => Some(error),
-            Self::TraceContext(error) => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -1349,6 +1345,7 @@ pub fn tracing_context<P: TraceStateProvider>(
 pub enum TraceContextError<E> {
     Config(ConfigError<E>),
     Source(SourceError),
+    Core(CoreIrError),
     MissingPrevious,
     MissingSetPrevious,
     MissingAxisPrevious(&'static str),
@@ -1362,6 +1359,7 @@ impl<E: fmt::Display> fmt::Display for TraceContextError<E> {
         match self {
             Self::Config(error) => error.fmt(formatter),
             Self::Source(error) => error.fmt(formatter),
+            Self::Core(error) => error.fmt(formatter),
             Self::MissingPrevious => formatter
                 .write_str("'TakeCurrentTraceContextManager' object has no attribute 'prev'"),
             Self::MissingSetPrevious => formatter
@@ -1382,6 +1380,7 @@ impl<E: Error + 'static> Error for TraceContextError<E> {
         match self {
             Self::Config(error) => Some(error),
             Self::Source(error) => Some(error),
+            Self::Core(error) => Some(error),
             Self::MissingPrevious
             | Self::MissingSetPrevious
             | Self::MissingAxisPrevious(_)
@@ -3152,7 +3151,7 @@ impl Primitive {
         args: &[CoreIrValue],
         avals: &[AbstractValueRef],
         params: JaxprParams,
-    ) -> Result<CoreIrValue, CoreIrError>
+    ) -> Result<CoreIrValue, TraceContextError<P::Error>>
     where
         P: TraceLeakProvider<Value = CoreIrValue>,
         P::Error: Error + 'static,
@@ -3161,15 +3160,17 @@ impl Primitive {
         if !self.is_high(avals, &params) || !trace.requires_low() {
             return trace
                 .process_primitive(self, args, params)
-                .map_err(CoreIrError::Source);
+                .map_err(TraceContextError::Source);
         }
         let current_trace: CoreIrValue = Arc::new(trace.clone());
         let mut manager = set_current_trace(context.clone(), current_trace, false);
-        manager.enter().map_err(trace_context_error_to_core)?;
-        let lowered = self.to_lojax(args, &params);
+        manager.enter()?;
+        let lowered = self
+            .to_lojax(args, &params)
+            .map_err(TraceContextError::Core);
         let exit = manager.exit(None, None, None);
         match exit {
-            Err(error) => Err(trace_context_error_to_core(error)),
+            Err(error) => Err(error),
             Ok(()) => lowered,
         }
     }
@@ -3278,10 +3279,6 @@ fn snapshot_jaxpr_params(params: &JaxprParams) -> JaxprParams {
 
 fn default_impl_callback(primitive: Primitive) -> PrimitiveCallback {
     Arc::new(move |_, _| Err(primitive.missing_impl_error()))
-}
-
-fn trace_context_error_to_core<E: Error + 'static>(error: TraceContextError<E>) -> CoreIrError {
-    CoreIrError::TraceContext(Box::new(error))
 }
 
 fn default_abstract_eval_callback(primitive: Primitive) -> PrimitiveCallback {
@@ -3590,7 +3587,7 @@ impl PrimitiveRef {
         args: &[CoreIrValue],
         avals: &[AbstractValueRef],
         params: JaxprParams,
-    ) -> Result<CoreIrValue, CoreIrError>
+    ) -> Result<CoreIrValue, TraceContextError<P::Error>>
     where
         P: TraceLeakProvider<Value = CoreIrValue>,
         P::Error: Error + 'static,
@@ -3598,10 +3595,10 @@ impl PrimitiveRef {
     {
         self.as_primitive()
             .ok_or_else(|| {
-                CoreIrError::Source(SourceError::new(
+                TraceContextError::Core(CoreIrError::Source(SourceError::new(
                     SourceErrorClass::TypeError,
                     "PrimitiveRef provider cannot bind_with_trace without a concrete Primitive",
-                ))
+                )))
             })?
             .bind_with_trace(trace, context, args, avals, params)
     }

@@ -8,8 +8,8 @@ use indexmap::IndexMap;
 use jax::_src::config::{Config, ConfigMetadata, NativeConfigProvider, NativeSlot};
 use jax::_src::core::{
     AbstractValueRef, CoreIrError, CoreIrValue, Effects, Jaxpr, JaxprConstructionRuntime,
-    JaxprParams, Primitive, PrimitiveRef, SourceErrorClass, TraceBase, TraceDispatchOwner,
-    TraceLeakProvider, TraceOwner, TraceRef, TracingContext, trace_stage_value,
+    JaxprParams, Primitive, PrimitiveRef, SourceErrorClass, TraceBase, TraceContextError,
+    TraceDispatchOwner, TraceLeakProvider, TraceOwner, TraceRef, TracingContext, trace_stage_value,
 };
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
 
@@ -496,6 +496,9 @@ impl JaxprConstructionRuntime for NoChecks {
 
 #[test]
 fn primitive_bind_with_trace_dispatches_canonical_core_values() {
+    fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<CoreIrError>();
+
     let provider = Arc::new(ContextProvider::default());
     let config = Config::new(Arc::clone(&provider));
     let context_trace: CoreIrValue = Arc::new(None::<()>);
@@ -569,10 +572,11 @@ fn high_bind_scopes_and_restores_current_trace_context() {
     let error = primitive
         .bind_with_trace(&trace, &context, &args, &[], Arc::clone(&high_params))
         .unwrap_err();
-    assert_eq!(
-        error.source_class(),
-        Some(SourceErrorClass::NotImplementedError)
-    );
+    assert!(matches!(
+        error,
+        TraceContextError::Core(CoreIrError::Source(source))
+            if source.class == SourceErrorClass::NotImplementedError
+    ));
     assert_eq!(provider.snapshot_is_none(), vec![true, true, true]);
     let events = provider
         .events
@@ -609,14 +613,8 @@ fn high_bind_scopes_and_restores_current_trace_context() {
     let context_error = primitive
         .bind_with_trace(&trace, &context, &args, &[], Arc::clone(&high_params))
         .unwrap_err();
-    assert!(matches!(context_error, CoreIrError::TraceContext(_)));
+    assert!(matches!(&context_error, TraceContextError::Config(_)));
     assert!(context_error.source().is_some());
-    assert!(
-        context_error
-            .source()
-            .and_then(Error::source)
-            .and_then(Error::source)
-            .is_some()
-    );
+    assert!(context_error.source().and_then(Error::source).is_some());
     assert!(context_error.to_string().contains("context provider error"));
 }
