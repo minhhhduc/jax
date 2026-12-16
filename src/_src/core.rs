@@ -2451,6 +2451,176 @@ pub trait TraceDispatchOwner: TraceOwner {
     }
 }
 
+/// Required operations used by the source `EvalTrace` implementation.
+///
+/// The Python implementation delegates array recognition, lowering, argument
+/// checks, key-reuse instrumentation, wrapped-call invocation, and current
+/// trace installation to surrounding runtime objects.  These operations are
+/// therefore explicit rather than silently becoming eager host execution.
+/// A concrete adapter should implement [`Self::with_current_trace`] with the
+/// existing `set_current_trace` context machinery.
+pub trait EvalTraceProvider: Send + Sync {
+    fn is_array(&self, value: &CoreIrValue) -> bool;
+
+    fn full_lower(&self, value: &CoreIrValue) -> Result<CoreIrValue, SourceError>;
+
+    fn check_eval_args(&self, args: &[CoreIrValue]) -> Result<(), SourceError>;
+
+    fn debug_key_reuse(&self) -> bool;
+
+    fn call_impl(
+        &self,
+        primitive: &Primitive,
+        args: &[CoreIrValue],
+        params: &JaxprParams,
+    ) -> Result<CoreIrValue, SourceError>;
+
+    fn call_impl_with_key_reuse(
+        &self,
+        primitive: &Primitive,
+        args: &[CoreIrValue],
+        params: &JaxprParams,
+    ) -> Result<CoreIrValue, SourceError>;
+
+    fn call_wrapped(
+        &self,
+        fun: &CoreIrValue,
+        tracers: &[CoreIrValue],
+    ) -> Result<CoreIrValue, SourceError>;
+
+    fn with_current_trace(
+        &self,
+        trace: CoreIrValue,
+        operation: &mut dyn FnMut() -> Result<CoreIrValue, SourceError>,
+    ) -> Result<CoreIrValue, SourceError>;
+}
+
+/// The source evaluation trace.  It performs only the orchestration owned by
+/// `core.py`; all Python-array and runtime-specific operations remain on the
+/// required provider boundary above.
+pub struct EvalTrace<P: EvalTraceProvider + 'static> {
+    base: TraceBase<Self>,
+    provider: Arc<P>,
+}
+
+impl<P: EvalTraceProvider + 'static> EvalTrace<P> {
+    pub fn new(provider: Arc<P>) -> TraceRef<Self> {
+        TraceRef::new_cyclic(|weak| Self {
+            base: TraceBase::new(weak),
+            provider: Arc::clone(&provider),
+        })
+    }
+
+    pub fn provider(&self) -> Arc<P> {
+        Arc::clone(&self.provider)
+    }
+
+    fn current_trace_value(&self) -> Result<CoreIrValue, SourceError> {
+        let trace = self.trace_base().weak().upgrade().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::RuntimeError,
+                "EvalTrace owner is no longer alive",
+            )
+        })?;
+        Ok(Arc::new(trace))
+    }
+}
+
+impl<P: EvalTraceProvider + 'static> TraceOwner for EvalTrace<P> {
+    fn trace_base(&self) -> &TraceBase<Self> {
+        &self.base
+    }
+
+    fn source_name(&self) -> &str {
+        "EvalTrace"
+    }
+
+    fn source_type_repr(&self) -> String {
+        "<class 'jax._src.core.EvalTrace'>".to_owned()
+    }
+}
+
+impl<P: EvalTraceProvider + 'static> TraceDispatchOwner for EvalTrace<P> {
+    type Value = CoreIrValue;
+
+    fn stage_value(&self, value: Self::Value) -> Result<Self::Value, SourceError> {
+        if self.provider.is_array(&value) {
+            return Ok(value);
+        }
+        let primitive = eval_stage_primitive();
+        self.process_primitive(&primitive, &[value], empty_jaxpr_params())
+    }
+
+    fn process_primitive(
+        &self,
+        primitive: &Primitive,
+        tracers: &[Self::Value],
+        params: JaxprParams,
+    ) -> Result<Self::Value, SourceError> {
+        let trace = self.current_trace_value()?;
+        let provider = Arc::clone(&self.provider);
+        let mut operation = || {
+            if provider.debug_key_reuse() {
+                provider.call_impl_with_key_reuse(primitive, tracers, &params)
+            } else {
+                let lowered = tracers
+                    .iter()
+                    .map(|value| provider.full_lower(value))
+                    .collect::<Result<Vec<_>, _>>()?;
+                provider.check_eval_args(&lowered)?;
+                provider.call_impl(primitive, &lowered, &params)
+            }
+        };
+        provider.with_current_trace(trace, &mut operation)
+    }
+
+    fn process_custom_jvp_call(
+        &self,
+        _primitive: &Primitive,
+        fun: Self::Value,
+        _jvp: Self::Value,
+        tracers: &[Self::Value],
+        _symbolic_zeros: bool,
+    ) -> Result<Self::Value, SourceError> {
+        let trace = self.current_trace_value()?;
+        let provider = Arc::clone(&self.provider);
+        let mut operation = || provider.call_wrapped(&fun, tracers);
+        provider.with_current_trace(trace, &mut operation)
+    }
+
+    fn process_custom_vjp_call(
+        &self,
+        _primitive: &Primitive,
+        fun: Self::Value,
+        _fwd: Self::Value,
+        _bwd: Self::Value,
+        tracers: &[Self::Value],
+        _out_trees: Self::Value,
+        _symbolic_zeros: bool,
+    ) -> Result<Self::Value, SourceError> {
+        let trace = self.current_trace_value()?;
+        let provider = Arc::clone(&self.provider);
+        let mut operation = || provider.call_wrapped(&fun, tracers);
+        provider.with_current_trace(trace, &mut operation)
+    }
+}
+
+fn empty_jaxpr_params() -> JaxprParams {
+    Arc::new(RwLock::new(IndexMap::new()))
+}
+
+static EVAL_STAGE_PRIMITIVE: OnceLock<Primitive> = OnceLock::new();
+
+pub fn eval_stage_primitive() -> Primitive {
+    EVAL_STAGE_PRIMITIVE
+        .get_or_init(|| Primitive::new("stage"))
+        .clone()
+}
+
+pub fn eval_trace<P: EvalTraceProvider + 'static>(provider: Arc<P>) -> TraceRef<EvalTrace<P>> {
+    EvalTrace::new(provider)
+}
+
 /// Strong identity-bearing handle for one concrete Trace owner.
 pub struct TraceRef<O: TraceOwner> {
     inner: Arc<O>,
