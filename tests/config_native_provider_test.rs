@@ -10,14 +10,16 @@ use num_bigint::BigInt;
 
 use jax::_src::config::native::{ConfigNativeProvider, NativeConfigError, NativeConfigValue};
 use jax::_src::config::{
-    BoolStateOptions, Config, ConfigError, ConfigMetadata, ConfigParseError, ExplicitX64Mode,
-    NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumOptions, SourceErrorClass,
-    SourceNumericInput, SourceNumericValue, SourceStringInput, SourceStringValue, StateOptions,
-    StringStateOptions, bool_state, enum_state_parser, enum_state_parser_with_validator,
-    enum_string_state_parser, enum_string_state_parser_with_validator, float_state_parser,
-    int_state_parser, int_state_parser_with_validator, make_user_context, optional_bool_state,
-    optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
-    parse_bool_value, register_initial_states_from, string_state, string_state_parser,
+    BoolStateOptions, Config, ConfigError, ConfigMetadata, ConfigParseError, EnumClassStateOptions,
+    EnumStateOptions, ExplicitX64Mode, FloatStateOptions, IntStateOptions, NativeConfigProvider,
+    NativeSlot, NumpyDtypePromotion, SourceEnumOptions, SourceErrorClass, SourceNumericInput,
+    SourceNumericValue, SourceStringInput, SourceStringValue, StateOptions, StringStateOptions,
+    bool_state, enum_class_state, enum_state, enum_state_parser, enum_state_parser_with_validator,
+    enum_string_state_parser, enum_string_state_parser_with_validator, float_state,
+    float_state_parser, int_state, int_state_parser, int_state_parser_with_validator,
+    make_user_context, optional_bool_state, optional_enum_state, optional_enum_string_state_parser,
+    optional_string_state, optional_string_state_parser, parse_bool_value,
+    register_initial_states_from, string_state, string_state_parser,
 };
 use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
@@ -197,6 +199,67 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     assert_eq!(
         bundled_optional.value().unwrap().identity(),
         bundled_optional_update.identity()
+    );
+    let bundled_int = int_state(
+        &bundled_config,
+        "bundled_int_factory",
+        BigInt::from(7_u8),
+        "bundled int",
+        |_| Some("1_000".to_owned()),
+        IntStateOptions::default(),
+    )
+    .expect("bundled int factory should use the ABI");
+    assert_eq!(
+        BigInt::try_from(bundled_int.value().unwrap()).unwrap(),
+        BigInt::from(1_000_u16)
+    );
+    let bundled_float = float_state(
+        &bundled_config,
+        "bundled_float_factory",
+        2.5,
+        "bundled float",
+        |_| Some("1.25".to_owned()),
+        FloatStateOptions::default(),
+    )
+    .expect("bundled float factory should use the ABI");
+    assert_eq!(f64::try_from(bundled_float.value().unwrap()).unwrap(), 1.25);
+    let bundled_enum = enum_state(
+        &bundled_config,
+        "bundled_enum_factory",
+        vec!["standard".to_owned(), "strict".to_owned()],
+        "standard".to_owned(),
+        "bundled enum",
+        |_| Some("strict".to_owned()),
+        EnumStateOptions::default(),
+    )
+    .expect("bundled enum factory should use the ABI");
+    assert_eq!(
+        bundled_enum.value().unwrap().source_string_input(),
+        SourceStringInput::ExactString("strict")
+    );
+    let bundled_optional_enum = optional_enum_state(
+        &bundled_config,
+        "bundled_optional_enum_factory",
+        vec!["standard".to_owned(), "strict".to_owned()],
+        None,
+        "bundled optional enum",
+        |_| None,
+        EnumStateOptions::default(),
+    )
+    .expect("bundled optional enum factory should use the ABI");
+    assert!(bundled_provider.is_none(&bundled_optional_enum.value().unwrap()));
+    let bundled_enum_class = enum_class_state(
+        &bundled_config,
+        "bundled_enum_class_factory",
+        ExplicitX64Mode::Warn,
+        "bundled enum class",
+        |_| Some("allow".to_owned()),
+        EnumClassStateOptions::default(),
+    )
+    .expect("bundled enum class factory should use the ABI");
+    assert_eq!(
+        ExplicitX64Mode::try_from(bundled_enum_class.value().unwrap()).unwrap(),
+        ExplicitX64Mode::Allow
     );
     let config = Config::new(Arc::clone(&provider));
 
