@@ -19,7 +19,7 @@ use jax::_src::config::{
     optional_string_state_parser, parse_bool_value, register_initial_states_from,
     string_state_parser,
 };
-use jax::_src::tree_util::PyTreeTuple;
+use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
 
 fn native_sources() -> PathBuf {
@@ -41,6 +41,8 @@ struct NativeEnumOptions {
     values: Vec<String>,
     display: String,
 }
+
+struct OpaqueTupleElement;
 
 impl SourceEnumOptions<NativeConfigValue> for NativeEnumOptions {
     fn contains(&self, value: &NativeConfigValue) -> Result<bool, ConfigParseError> {
@@ -569,6 +571,62 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
             .unwrap()
             .0
             .is_empty()
+    );
+    let nested_tuple = PyTreeTuple(vec![Arc::new(PyTreeNone)]);
+    let tuple = PyTreeTuple(vec![
+        Arc::new(BigInt::from(7_u8)),
+        Arc::new("leaf".to_owned()),
+        Arc::new(nested_tuple.clone()),
+    ]);
+    let tuple_value = NativeConfigValue::from(tuple.clone());
+    assert!(parse_bool_value(&tuple_value).unwrap());
+    assert_eq!(
+        tuple_value.source_numeric_diagnostic().unwrap().repr,
+        "(7, 'leaf', (None,))"
+    );
+    let tuple_roundtrip = PyTreeTuple::try_from(tuple_value.clone()).unwrap();
+    assert_eq!(tuple_roundtrip.0.len(), 3);
+    assert!(Arc::ptr_eq(&tuple.0[0], &tuple_roundtrip.0[0]));
+    assert!(Arc::ptr_eq(&tuple.0[1], &tuple_roundtrip.0[1]));
+    assert!(Arc::ptr_eq(&tuple.0[2], &tuple_roundtrip.0[2]));
+    let tuple_id = provider
+        .register(
+            "native_nonempty_tuple",
+            tuple_value.clone(),
+            ConfigMetadata::default(),
+        )
+        .expect("register nonempty tuple value");
+    let tuple_abi_roundtrip = provider.get(tuple_id).expect("read nonempty tuple value");
+    assert_eq!(tuple_abi_roundtrip.identity(), tuple_value.identity());
+    let tuple_abi_elements = PyTreeTuple::try_from(tuple_abi_roundtrip).unwrap();
+    assert!(Arc::ptr_eq(&tuple.0[0], &tuple_abi_elements.0[0]));
+    assert!(Arc::ptr_eq(&tuple.0[1], &tuple_abi_elements.0[1]));
+    assert!(Arc::ptr_eq(&tuple.0[2], &tuple_abi_elements.0[2]));
+    let tuple_string_error = string_state_parser::<ConfigNativeProvider>(tuple_value.clone())
+        .expect_err("tuple is not a string config value");
+    assert_eq!(
+        tuple_string_error.message,
+        "new string config value must be of type str, got (7, 'leaf', (None,)) of type <class 'tuple'>."
+    );
+    let opaque_tuple = NativeConfigValue::from(PyTreeTuple(vec![Arc::new(OpaqueTupleElement)]));
+    assert!(parse_bool_value(&opaque_tuple).unwrap());
+    let opaque_error = opaque_tuple
+        .source_numeric_diagnostic()
+        .expect_err("opaque tuple repr must remain an explicit protocol boundary");
+    assert_eq!(
+        opaque_error.source_class(),
+        Some(SourceErrorClass::NotImplementedError)
+    );
+    let opaque_id = provider
+        .register(
+            "native_opaque_tuple",
+            opaque_tuple.clone(),
+            ConfigMetadata::default(),
+        )
+        .expect("register opaque tuple without eager repr");
+    assert_eq!(
+        provider.get(opaque_id).unwrap().identity(),
+        opaque_tuple.identity()
     );
     let empty_tuple_int_error = int_state_parser::<ConfigNativeProvider>(empty_tuple.clone())
         .expect_err("empty tuple is not an int config value");
