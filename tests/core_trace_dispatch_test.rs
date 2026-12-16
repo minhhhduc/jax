@@ -302,6 +302,7 @@ struct ContextProvider {
     events: Arc<Mutex<Vec<String>>>,
     fail_set: Mutex<bool>,
     fail_canonicalize: Mutex<bool>,
+    fail_source_type: Mutex<bool>,
 }
 
 impl ContextProvider {
@@ -450,8 +451,18 @@ impl PrimitiveBindValueProvider for ContextProvider {
         Ok(Arc::clone(value))
     }
 
-    fn source_type_name(&self, _value: &CoreIrValue) -> String {
-        "i64".to_owned()
+    fn source_type_name(&self, _value: &CoreIrValue) -> Result<String, SourceError> {
+        if *self
+            .fail_source_type
+            .lock()
+            .expect("source type failure lock poisoned")
+        {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "type diagnostic failed",
+            ));
+        }
+        Ok("i64".to_owned())
     }
 
     fn apply_mesh_rules(
@@ -668,6 +679,30 @@ fn primitive_bind_discovers_and_canonicalizes_through_current_context() {
         .lock()
         .expect("canonicalize failure lock poisoned") = false;
 
+    *provider
+        .fail_source_type
+        .lock()
+        .expect("source type failure lock poisoned") = true;
+    let type_error = primitive
+        .bind::<ContextProvider, CoreDispatchOwner, ContextProvider>(
+            &context,
+            provider.as_ref(),
+            &[Arc::new(vec![1_i64]) as CoreIrValue],
+            params(),
+        )
+        .unwrap_err();
+    match type_error {
+        TraceContextError::Source(source) => {
+            assert_eq!(source.class, SourceErrorClass::TypeError);
+            assert_eq!(source.message, "type diagnostic failed");
+        }
+        other => panic!("unexpected type diagnostic error: {other}"),
+    }
+    *provider
+        .fail_source_type
+        .lock()
+        .expect("source type failure lock poisoned") = false;
+
     context
         .set_trace(Some(Arc::new(7_i64) as CoreIrValue))
         .unwrap();
@@ -683,6 +718,11 @@ fn primitive_bind_discovers_and_canonicalizes_through_current_context() {
         error,
         TraceContextError::Source(source) if source.class == SourceErrorClass::TypeError
     ));
+    provider
+        .events
+        .lock()
+        .expect("context events lock poisoned")
+        .clear();
     context.set_trace(None).unwrap();
     let empty_error = primitive
         .bind::<ContextProvider, CoreDispatchOwner, ContextProvider>(
@@ -692,10 +732,89 @@ fn primitive_bind_discovers_and_canonicalizes_through_current_context() {
             params(),
         )
         .unwrap_err();
-    assert!(matches!(
-        empty_error,
-        TraceContextError::Source(source) if source.class == SourceErrorClass::AttributeError
-    ));
+    match empty_error {
+        TraceContextError::Source(source) => {
+            assert_eq!(source.class, SourceErrorClass::AttributeError);
+            assert_eq!(
+                source.message,
+                "'NoneType' object has no attribute 'process_primitive'"
+            );
+        }
+        other => panic!("unexpected empty-trace error: {other}"),
+    }
+    assert_eq!(
+        provider
+            .events
+            .lock()
+            .expect("context events lock poisoned")
+            .as_slice(),
+        [
+            "set:1:none",
+            "set:0:none",
+            "canonicalize",
+            "mesh",
+            "validate",
+            "set:1:none",
+            "set:0:none",
+            "set:1:none",
+            "set:0:none",
+        ]
+    );
+
+    let high = Jaxpr::new_normal(
+        &NoChecks,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+        Effects::new(),
+        Some(DebugInfo::new("test", "test", None, ResultPaths::Unknown)),
+        true,
+        None,
+    )
+    .unwrap();
+    let mut high_params = IndexMap::new();
+    high_params.insert("jaxpr".to_owned(), Arc::new(high) as CoreIrValue);
+    let high_params = Arc::new(RwLock::new(high_params));
+    provider
+        .events
+        .lock()
+        .expect("context events lock poisoned")
+        .clear();
+    let high_error = primitive
+        .bind::<ContextProvider, CoreDispatchOwner, ContextProvider>(
+            &context,
+            provider.as_ref(),
+            &args,
+            high_params,
+        )
+        .unwrap_err();
+    match high_error {
+        TraceContextError::Source(source) => {
+            assert_eq!(source.class, SourceErrorClass::AttributeError);
+            assert_eq!(
+                source.message,
+                "'NoneType' object has no attribute 'requires_low'"
+            );
+        }
+        other => panic!("unexpected high empty-trace error: {other}"),
+    }
+    assert_eq!(
+        provider
+            .events
+            .lock()
+            .expect("context events lock poisoned")
+            .as_slice(),
+        [
+            "canonicalize",
+            "mesh",
+            "validate",
+            "set:1:none",
+            "set:0:none",
+            "set:1:none",
+            "set:0:none",
+        ]
+    );
 }
 
 #[test]

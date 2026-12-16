@@ -2729,7 +2729,7 @@ pub trait PrimitiveProvider: Send + Sync {
 /// identity/full-raise fallback: callers must supply this seam explicitly.
 pub trait PrimitiveBindValueProvider: Send + Sync {
     fn canonicalize_value(&self, value: &CoreIrValue) -> Result<CoreIrValue, SourceError>;
-    fn source_type_name(&self, value: &CoreIrValue) -> String;
+    fn source_type_name(&self, value: &CoreIrValue) -> Result<String, SourceError>;
     fn apply_mesh_rules(
         &self,
         primitive: &Primitive,
@@ -3272,17 +3272,20 @@ impl Primitive {
     {
         let argument_error = |index: usize, arg: &CoreIrValue, error: SourceError| {
             let error = if error.class == SourceErrorClass::TypeError {
-                SourceError::with_cause(
-                    SourceErrorClass::TypeError,
-                    format!(
-                        "Error interpreting argument to {} as a JAX value. The problematic value is of type {} and was passed to {} at position {}.\n",
-                        self.repr(),
-                        value_provider.source_type_name(arg),
-                        self.repr(),
-                        index,
+                match value_provider.source_type_name(arg) {
+                    Ok(type_name) => SourceError::with_cause(
+                        SourceErrorClass::TypeError,
+                        format!(
+                            "Error interpreting argument to {} as a JAX value. The problematic value is of type {} and was passed to {} at position {}.\n",
+                            self.repr(),
+                            type_name,
+                            self.repr(),
+                            index,
+                        ),
+                        error,
                     ),
-                    error,
-                )
+                    Err(error) => error,
+                }
             } else {
                 error
             };
@@ -3307,27 +3310,43 @@ impl Primitive {
         }
 
         let current = find_top_trace(context, ()).map_err(TraceContextError::Config)?;
-        if context.is_none_value(&current) {
-            return Err(TraceContextError::Source(SourceError::new(
-                SourceErrorClass::AttributeError,
-                "current trace has no concrete TraceRef",
-            )));
-        }
-        let trace = current
-            .downcast_ref::<TraceRef<O>>()
-            .cloned()
-            .ok_or_else(|| {
-                TraceContextError::Source(SourceError::new(
-                    SourceErrorClass::TypeError,
-                    "current trace has an incompatible concrete type",
-                ))
-            })?;
-        let previous = current;
+        let empty_trace = context.is_none_value(&current);
+        let trace = if empty_trace {
+            None
+        } else {
+            Some(
+                current
+                    .downcast_ref::<TraceRef<O>>()
+                    .cloned()
+                    .ok_or_else(|| {
+                        TraceContextError::Source(SourceError::new(
+                            SourceErrorClass::TypeError,
+                            "current trace has an incompatible concrete type",
+                        ))
+                    })?,
+            )
+        };
+        let previous = Arc::clone(&current);
         context.set_trace(None).map_err(TraceContextError::Config)?;
-        let result = self.bind_with_trace(&trace, context, &canonical_args, &avals, params);
-        context
-            .set_trace(Some(previous))
-            .map_err(TraceContextError::Config)?;
+        let result = if let Some(trace) = trace {
+            self.bind_with_trace(&trace, context, &canonical_args, &avals, params)
+        } else if self.is_high(&avals, &params) {
+            Err(TraceContextError::Source(SourceError::new(
+                SourceErrorClass::AttributeError,
+                "'NoneType' object has no attribute 'requires_low'",
+            )))
+        } else {
+            Err(TraceContextError::Source(SourceError::new(
+                SourceErrorClass::AttributeError,
+                "'NoneType' object has no attribute 'process_primitive'",
+            )))
+        };
+        let restored = if empty_trace {
+            context.set_trace(None)
+        } else {
+            context.set_trace(Some(previous))
+        };
+        restored.map_err(TraceContextError::Config)?;
         result
     }
 
