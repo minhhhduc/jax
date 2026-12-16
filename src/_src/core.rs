@@ -7452,6 +7452,8 @@ pub struct ShapedArray {
     weak_type: bool,
     sharding: Option<CoreIrValue>,
     manual_axis_type: Option<CoreIrValue>,
+    memory_space: MemorySpace,
+    layout: Option<CoreIrValue>,
 }
 
 impl ShapedArray {
@@ -7462,7 +7464,97 @@ impl ShapedArray {
             weak_type,
             sharding: None,
             manual_axis_type: None,
+            memory_space: MemorySpace::Device,
+            layout: None,
         }
+    }
+
+    /// Source `ShapedArray._create`: every field supplied explicitly.
+    pub fn new_with(
+        shape: Vec<BigInt>,
+        dtype: DType,
+        weak_type: bool,
+        sharding: Option<CoreIrValue>,
+        manual_axis_type: Option<CoreIrValue>,
+        memory_space: MemorySpace,
+        layout: Option<CoreIrValue>,
+    ) -> Self {
+        Self {
+            shape,
+            dtype,
+            weak_type,
+            sharding,
+            manual_axis_type,
+            memory_space,
+            layout,
+        }
+    }
+
+    /// Source `array_abstraction_level`.
+    pub const ARRAY_ABSTRACTION_LEVEL: u8 = 2;
+
+    pub fn memory_space(&self) -> MemorySpace {
+        self.memory_space
+    }
+
+    pub fn layout(&self) -> Option<&CoreIrValue> {
+        self.layout.as_ref()
+    }
+
+    /// Source `ndim`.
+    pub fn ndim(&self) -> usize {
+        self.shape.len()
+    }
+
+    /// Source `size`: zero when any dimension is a constant zero.
+    pub fn size(&self) -> BigInt {
+        if self.shape.iter().any(|dim| *dim == BigInt::from(0)) {
+            return BigInt::from(0);
+        }
+        self.shape.iter().product()
+    }
+
+    /// Source `_len`.
+    pub fn len(&self) -> Result<BigInt, CoreError> {
+        self.shape.first().cloned().ok_or_else(|| {
+            CoreError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "len() of unsized object",
+            ))
+        })
+    }
+
+    /// Source `__repr__`.
+    pub fn repr(&self) -> String {
+        let weak = if self.weak_type {
+            ", weak_type=True"
+        } else {
+            ""
+        };
+        format!("ShapedArray({}{weak})", self.short_str(false))
+    }
+
+    /// Source `__str__`.
+    pub fn str_value(&self) -> String {
+        let weak = if self.weak_type { "~" } else { "" };
+        format!("{weak}{}", self.short_str(false))
+    }
+
+    /// Source `to_tangent_aval`, returned as the concrete aval.
+    pub fn tangent_aval(&self) -> Self {
+        let dtype = match primal_dtype_to_tangent_dtype(&DynDType::Builtin(self.dtype)) {
+            DynDType::Builtin(dtype) => dtype,
+            DynDType::Extended(extended) => extended.rules.tangent_dtype,
+        };
+        Self::new_with(
+            self.shape.clone(),
+            dtype,
+            self.weak_type,
+            self.sharding.clone(),
+            self.manual_axis_type.clone(),
+            self.memory_space,
+            self.layout.clone(),
+        )
     }
 
     pub fn shape(&self) -> &[BigInt] {
@@ -7493,16 +7585,39 @@ impl ShapedArray {
         weak_type: Option<bool>,
         sharding: Option<Option<CoreIrValue>>,
     ) -> Self {
-        Self {
-            shape: shape.unwrap_or_else(|| self.shape.clone()),
-            dtype: dtype.unwrap_or(self.dtype),
-            weak_type: weak_type.unwrap_or(self.weak_type),
-            sharding: sharding.unwrap_or_else(|| self.sharding.clone()),
-            manual_axis_type: self.manual_axis_type.clone(),
-        }
+        Self::new_with(
+            shape.unwrap_or_else(|| self.shape.clone()),
+            dtype.unwrap_or(self.dtype),
+            weak_type.unwrap_or(self.weak_type),
+            sharding.unwrap_or_else(|| self.sharding.clone()),
+            self.manual_axis_type.clone(),
+            self.memory_space,
+            self.layout.clone(),
+        )
+    }
+
+    /// Source `update` for the option-carrying fields.
+    pub fn update_options(
+        &self,
+        memory_space: Option<MemorySpace>,
+        layout: Option<Option<CoreIrValue>>,
+        manual_axis_type: Option<Option<CoreIrValue>>,
+    ) -> Self {
+        Self::new_with(
+            self.shape.clone(),
+            self.dtype,
+            self.weak_type,
+            self.sharding.clone(),
+            manual_axis_type.unwrap_or_else(|| self.manual_axis_type.clone()),
+            memory_space.unwrap_or(self.memory_space),
+            layout.unwrap_or_else(|| self.layout.clone()),
+        )
     }
 
     /// Source `str_short` for the unsharded representation.
+    ///
+    /// Sharding/mesh/axis-type and layout suffixes need the unported sharding
+    /// layer; the non-default memory space suffix is included.
     fn short_str(&self, short_dtypes: bool) -> String {
         let dims: Vec<String> = self.shape.iter().map(ToString::to_string).collect();
         let dtype = if short_dtypes {
@@ -7510,7 +7625,12 @@ impl ShapedArray {
         } else {
             self.dtype.to_string().replace("void", "float0")
         };
-        format!("{dtype}[{}]", dims.join(","))
+        let memory_space = match self.memory_space {
+            MemorySpace::Device => String::new(),
+            MemorySpace::Host => "<host>".to_owned(),
+            MemorySpace::Any => "<any>".to_owned(),
+        };
+        format!("{dtype}{memory_space}[{}]", dims.join(","))
     }
 }
 
@@ -7567,12 +7687,27 @@ impl AbstractValue for ShapedArray {
     }
 
     fn update_weak_type(&self, weak_type: bool) -> Option<AbstractValueRef> {
+        if weak_type == self.weak_type {
+            return None;
+        }
         Some(AbstractValueRef::new(self.update(
             None,
             None,
             Some(weak_type),
             None,
         )))
+    }
+
+    fn to_tangent_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(AbstractValueRef::new(self.tangent_aval()))
+    }
+
+    fn to_ct_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
+        // Source `primal_sharding_to_cotangent_sharding` and `mat.to_ct_mat()`
+        // need the sharding layer.
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "primal_sharding_to_cotangent_sharding",
+        })
     }
 }
 
@@ -7604,14 +7739,18 @@ fn dtype_from_value(value: &CoreIrValue) -> Result<DType, CoreIrError> {
 
 impl PartialEq for ShapedArray {
     fn eq(&self, other: &Self) -> bool {
+        let same_handle = |a: &Option<CoreIrValue>, b: &Option<CoreIrValue>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
         self.shape == other.shape
             && self.dtype == other.dtype
             && self.weak_type == other.weak_type
-            && match (&self.sharding, &other.sharding) {
-                (None, None) => true,
-                (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-                _ => false,
-            }
+            && same_handle(&self.sharding, &other.sharding)
+            && same_handle(&self.manual_axis_type, &other.manual_axis_type)
+            && self.memory_space == other.memory_space
+            && same_handle(&self.layout, &other.layout)
     }
 }
 
@@ -7622,8 +7761,12 @@ impl Hash for ShapedArray {
         self.shape.hash(state);
         self.dtype.hash(state);
         self.weak_type.hash(state);
-        if let Some(sharding) = &self.sharding {
-            (Arc::as_ptr(sharding) as *const () as usize).hash(state);
+        self.memory_space.hash(state);
+        for value in [&self.sharding, &self.manual_axis_type, &self.layout]
+            .into_iter()
+            .flatten()
+        {
+            (Arc::as_ptr(value) as *const () as usize).hash(state);
         }
     }
 }
