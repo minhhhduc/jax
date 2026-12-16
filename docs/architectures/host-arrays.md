@@ -62,3 +62,26 @@ Integration points:
 Tests live in `tests/host_array_test.rs` and assert the behaviors above,
 including the explicit `UnsupportedDtype` errors. `hashable_array` tests live in
 `tests/hashable_array_test.rs`.
+
+## Reference-layer external dependencies
+
+User decision (2026-12-16): for `jax/_src/lax_reference.py`, use Rust crates
+instead of reimplementing existing functions.
+
+* `scipy.special` → **`so-special` 0.4.0** (audited pure-Rust special functions,
+  MIT/Apache-2.0, `rust-version = 1.97`; toolchain here is `rustc 1.100.1`). It
+  covers every function the reference needs: `betainc`, `lgamma`, `digamma`,
+  `gammainc`/`gammaincc`, `erf`, `erfc`, `erfinv`, `bessel_i0e`, `bessel_i1e`.
+  The crate computes in `f64`; the port casts `f32` inputs to `f64` and back,
+  so `f32` results are at least as accurate as the source's `float32` path
+  (verified against known values in `tests/lax_reference_test.rs`). NaN/Inf
+  propagation is inherited from the crate's `f64` math.
+* `opt_einsum` → **`ndarray-einsum` 0.9.0** (Apache-2.0, `rust-version = 1.65`),
+  which depends on **ndarray 0.17** — the same major version this workspace
+  already uses, so no duplicate ndarray engine is pulled in. `dot_general`
+  builds einsum subscripts from the dimension numbers. Integer operands are
+  contracted in `f64` and cast back (documented narrowing); complex operands
+  report `UnsupportedOperation` until a verified complex path exists.
+
+Deferred kernels that need host-array work rather than external crates:
+`reduce_window`, `conv*`, `ragged_dot`, `select_and_gather_add`.

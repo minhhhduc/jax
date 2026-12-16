@@ -20,6 +20,8 @@ jax-macros = { path = "jax-macros" }
 ndarray = "0.17.2"
 num-bigint = "0.5.1"
 num-complex = "0.4.6"
+so-special = "0.4.0"
+ndarray-einsum = "0.9.0"
 serde_json = { version = "1.0.154", features = ["arbitrary_precision"] }
 unicode-general-category = "=0.6.0"
 
