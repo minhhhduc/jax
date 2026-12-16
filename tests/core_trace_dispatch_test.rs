@@ -1,11 +1,11 @@
 use std::cell::RefCell;
 use std::rc::Rc;
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, Mutex, RwLock};
 
 use indexmap::IndexMap;
 use jax::_src::core::{
-    JaxprParams, Primitive, SourceErrorClass, TraceBase, TraceDispatchOwner, TraceOwner, TraceRef,
-    trace_stage_value,
+    AbstractValueRef, CoreIrValue, JaxprParams, Primitive, PrimitiveRef, SourceErrorClass,
+    TraceBase, TraceDispatchOwner, TraceOwner, TraceRef, trace_stage_value,
 };
 
 fn params() -> JaxprParams {
@@ -249,4 +249,68 @@ fn dispatch_function_and_bang_forms_share_single_evaluation() {
     assert_eq!(macro_result.as_str(), "macro");
     assert_eq!(*macro_calls.borrow(), 1);
     let _ = primitive;
+}
+
+struct CoreDispatchOwner {
+    base: TraceBase<Self>,
+    calls: Arc<Mutex<Vec<String>>>,
+}
+
+impl TraceOwner for CoreDispatchOwner {
+    fn trace_base(&self) -> &TraceBase<Self> {
+        &self.base
+    }
+}
+
+impl TraceDispatchOwner for CoreDispatchOwner {
+    type Value = CoreIrValue;
+
+    fn process_primitive(
+        &self,
+        primitive: &Primitive,
+        tracers: &[Self::Value],
+        _params: JaxprParams,
+    ) -> Result<Self::Value, jax::_src::core::SourceError> {
+        self.calls
+            .lock()
+            .expect("core dispatch lock poisoned")
+            .push(format!("{}:{}", primitive.repr(), tracers.len()));
+        Ok(Arc::clone(&tracers[0]))
+    }
+}
+
+#[test]
+fn primitive_bind_with_trace_dispatches_canonical_core_values() {
+    let calls = Arc::new(Mutex::new(Vec::new()));
+    let trace: TraceRef<CoreDispatchOwner> = TraceRef::new_cyclic(|weak| CoreDispatchOwner {
+        base: TraceBase::new(weak),
+        calls: Arc::clone(&calls),
+    });
+    let primitive = Primitive::new("trace_add");
+    let reference = PrimitiveRef::from(&primitive);
+    let lax_reference = jax::_src::lax::lax::add_p().clone();
+    let value: CoreIrValue = Arc::new(7_i64);
+    let args = [Arc::clone(&value)];
+    let avals: Vec<AbstractValueRef> = Vec::new();
+
+    let direct = primitive
+        .bind_with_trace(&trace, &args, &avals, params())
+        .unwrap();
+    let through_ref = reference
+        .bind_with_trace(&trace, &args, &avals, params())
+        .unwrap();
+    let through_lax = lax_reference
+        .bind_with_trace(&trace, &args, &avals, params())
+        .unwrap();
+
+    assert!(Arc::ptr_eq(&direct, &value));
+    assert!(Arc::ptr_eq(&through_ref, &value));
+    assert!(Arc::ptr_eq(&through_lax, &value));
+    assert_eq!(
+        calls
+            .lock()
+            .expect("core dispatch lock poisoned")
+            .as_slice(),
+        ["trace_add:1", "trace_add:1", "add:1"]
+    );
 }

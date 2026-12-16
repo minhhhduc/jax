@@ -3132,6 +3132,33 @@ impl Primitive {
         apply_abstract_eval_policy(Some(self), raw, policy)
     }
 
+    /// Source `Primitive.bind_with_trace` for the Rust tracer boundary.
+    ///
+    /// `bind` performs source-side value canonicalization and discovers the
+    /// current trace.  Rust callers already hold canonical `CoreIrValue`s and
+    /// an explicit trace, so this method deliberately starts at the
+    /// `bind_with_trace` boundary instead of inventing an eager fallback.
+    /// High-level primitives use the existing `to_lojax` hook only when the
+    /// trace requires low-level values; otherwise dispatch goes directly to
+    /// the trace owner.
+    pub fn bind_with_trace<O>(
+        &self,
+        trace: &TraceRef<O>,
+        args: &[CoreIrValue],
+        avals: &[AbstractValueRef],
+        params: JaxprParams,
+    ) -> Result<CoreIrValue, CoreIrError>
+    where
+        O: TraceDispatchOwner<Value = CoreIrValue>,
+    {
+        if self.is_high(avals, &params) && trace.requires_low() {
+            return self.to_lojax(args, &params);
+        }
+        trace
+            .process_primitive(self, args, params)
+            .map_err(CoreIrError::Source)
+    }
+
     fn missing_impl_error(&self) -> CoreIrError {
         CoreIrError::Source(SourceError::new(
             SourceErrorClass::NotImplementedError,
@@ -3532,6 +3559,29 @@ impl PrimitiveRef {
             }
             PrimitiveRefInner::Provider(provider) => provider.is_high(avals, params),
         }
+    }
+
+    /// Source-shaped binding for a primitive reference. Provider-backed
+    /// references are not concrete source `Primitive` instances and therefore
+    /// report the same typed failure as the other concrete-only operations.
+    pub fn bind_with_trace<O>(
+        &self,
+        trace: &TraceRef<O>,
+        args: &[CoreIrValue],
+        avals: &[AbstractValueRef],
+        params: JaxprParams,
+    ) -> Result<CoreIrValue, CoreIrError>
+    where
+        O: TraceDispatchOwner<Value = CoreIrValue>,
+    {
+        self.as_primitive()
+            .ok_or_else(|| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "PrimitiveRef provider cannot bind_with_trace without a concrete Primitive",
+                ))
+            })?
+            .bind_with_trace(trace, args, avals, params)
     }
 }
 
