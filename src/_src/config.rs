@@ -15,6 +15,7 @@ use std::thread::{self, ThreadId};
 pub use super::core::SourceErrorClass;
 use super::deprecations::python_repr;
 pub use super::dtypes::{ExplicitX64Mode, NumpyDtypePromotion};
+use super::linear_util::property;
 
 pub mod native;
 
@@ -208,6 +209,7 @@ pub enum ConfigError<E> {
     MissingContextValue(String),
     AlreadyEntered,
     NotEntered,
+    UserContextNotEntered,
     ThreadViolation,
 }
 
@@ -234,6 +236,7 @@ impl<E: fmt::Debug> fmt::Debug for ConfigError<E> {
                 .finish(),
             Self::AlreadyEntered => formatter.write_str("AlreadyEntered"),
             Self::NotEntered => formatter.write_str("NotEntered"),
+            Self::UserContextNotEntered => formatter.write_str("UserContextNotEntered"),
             Self::ThreadViolation => formatter.write_str("ThreadViolation"),
         }
     }
@@ -261,6 +264,9 @@ impl<E: fmt::Display> fmt::Display for ConfigError<E> {
                 formatter.write_str("config context manager is already entered")
             }
             Self::NotEntered => formatter.write_str("config context manager is not entered"),
+            Self::UserContextNotEntered => {
+                formatter.write_str("'UserContext' object has no attribute '_prev_value'")
+            }
             Self::ThreadViolation => {
                 formatter.write_str("config context manager used from a different thread")
             }
@@ -273,6 +279,16 @@ impl<E: Error + 'static> Error for ConfigError<E> {
             Self::Provider(error) => Some(error),
             Self::Parse(error) => Some(error),
             Self::Hook(error) => Some(error),
+            _ => None,
+        }
+    }
+}
+
+impl<E> ConfigError<E> {
+    pub const fn source_class(&self) -> Option<SourceErrorClass> {
+        match self {
+            Self::Parse(error) => error.source_class(),
+            Self::UserContextNotEntered => Some(SourceErrorClass::AttributeError),
             _ => None,
         }
     }
@@ -473,6 +489,101 @@ impl<P: NativeConfigProvider> Config<P> {
             .get(name)
             .cloned()
             .ok_or_else(|| ConfigError::UnknownOption(name.to_owned()))
+    }
+}
+
+/// A source `make_user_context` handle backed directly by the native provider.
+/// Unlike ordinary registered states this deliberately does not enter the
+/// `Config` registry: repeated `user_context` registrations are source-valid.
+pub struct UserConfig<P: NativeConfigProvider> {
+    provider: Arc<P>,
+    id: P::Id,
+}
+
+impl<P: NativeConfigProvider> Clone for UserConfig<P> {
+    fn clone(&self) -> Self {
+        Self {
+            provider: Arc::clone(&self.provider),
+            id: self.id,
+        }
+    }
+}
+
+impl<P: NativeConfigProvider> UserConfig<P> {
+    pub fn new(provider: Arc<P>, default: P::Value) -> Result<Self, ConfigError<P::Error>> {
+        let id = provider
+            .register(
+                "user_context",
+                default,
+                ConfigMetadata {
+                    include_in_jit_key: true,
+                    include_in_trace_context: true,
+                    include_in_jaxpr_eqn_ctx: false,
+                },
+            )
+            .map_err(ConfigError::Provider)?;
+        Ok(Self { provider, id })
+    }
+
+    #[property]
+    pub fn value(&self) -> Result<P::Value, ConfigError<P::Error>> {
+        self.provider.get(self.id).map_err(ConfigError::Provider)
+    }
+
+    pub fn get_global(&self) -> Result<P::Value, ConfigError<P::Error>> {
+        self.provider
+            .get_global(self.id)
+            .map_err(ConfigError::Provider)
+    }
+
+    pub fn set_global(&self, value: P::Value) -> Result<(), ConfigError<P::Error>> {
+        self.provider
+            .set_global(self.id, value)
+            .map_err(ConfigError::Provider)
+    }
+
+    pub fn call(&self, new_value: P::Value) -> UserContext<P> {
+        UserContext {
+            provider: Arc::clone(&self.provider),
+            id: self.id,
+            new_value,
+            previous: None,
+        }
+    }
+}
+
+pub fn make_user_context<P: NativeConfigProvider>(
+    provider: Arc<P>,
+    default: P::Value,
+) -> Result<UserConfig<P>, ConfigError<P::Error>> {
+    UserConfig::new(provider, default)
+}
+
+pub struct UserContext<P: NativeConfigProvider> {
+    provider: Arc<P>,
+    id: P::Id,
+    new_value: P::Value,
+    previous: Option<NativeSlot<P::Value>>,
+}
+
+impl<P: NativeConfigProvider> UserContext<P> {
+    pub fn enter(&mut self) -> Result<(), ConfigError<P::Error>> {
+        let previous = self
+            .provider
+            .swap_local(self.id, NativeSlot::Value(self.new_value.clone()))
+            .map_err(ConfigError::Provider)?;
+        self.previous = Some(previous);
+        Ok(())
+    }
+
+    pub fn exit(&mut self) -> Result<(), ConfigError<P::Error>> {
+        let previous = self
+            .previous
+            .clone()
+            .ok_or(ConfigError::UserContextNotEntered)?;
+        self.provider
+            .set_local(self.id, previous)
+            .map_err(ConfigError::Provider)
     }
 }
 
