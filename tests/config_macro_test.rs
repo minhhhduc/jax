@@ -4,13 +4,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use jax::_src::config::{
-    Config, ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
-    NumpyDtypePromotion, SourceEnumInput, SourceEnumOptions, SourceEnumValue,
-    SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue, SourceStringInput,
-    SourceStringValue, SourceTruthiness, SourceValueDiagnostic, bool_env, bool_env_from,
-    bool_state_parser, enum_state_parser, enum_state_parser_with_validator,
-    enum_string_state_parser, enum_string_state_parser_with_validator, float_state_parser,
-    int_state_parser, int_state_parser_with_validator, optional_enum_string_state_parser,
+    BoolStateOptions, Config, ConfigMetadata, ConfigParseError, ExplicitX64Mode,
+    NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumInput, SourceEnumOptions,
+    SourceEnumValue, SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue,
+    SourceOptionalBoolValue, SourceStringInput, SourceStringValue, SourceTruthiness,
+    SourceValueDiagnostic, bool_env, bool_env_from, bool_state, bool_state_parser,
+    enum_state_parser, enum_state_parser_with_validator, enum_string_state_parser,
+    enum_string_state_parser_with_validator, float_state_parser, int_state_parser,
+    int_state_parser_with_validator, optional_bool_state, optional_enum_string_state_parser,
     optional_string_state_parser, parse_bool_value, parse_enum_class, register_initial_states,
     register_initial_states_from, string_state_parser,
 };
@@ -126,6 +127,19 @@ impl SourceTruthiness for Value {
             | Value::Float(_)
             | Value::Custom { .. } => Err(ConfigParseError::new("invalid truthiness")),
         }
+    }
+}
+
+impl SourceOptionalBoolValue for Value {
+    fn source_optional_truthy(&self) -> Result<Option<bool>, ConfigParseError> {
+        match self {
+            Value::None => Ok(None),
+            value => value.source_truthy().map(Some),
+        }
+    }
+
+    fn source_none() -> Self {
+        Value::None
     }
 }
 
@@ -666,6 +680,72 @@ fn parser_macros_match_direct_calls_and_errors() {
     .unwrap_err()
     .to_string();
     assert_eq!(direct, bang);
+}
+
+#[test]
+fn bool_state_macro_matches_direct_factory() {
+    let direct_provider = Arc::new(Provider::default());
+    let direct_config = Config::new(Arc::clone(&direct_provider));
+    let direct = bool_state(
+        &direct_config,
+        "JAX_MACRO_BOOL",
+        false,
+        "help",
+        |name| {
+            assert_eq!(name, "JAX_MACRO_BOOL");
+            Some("true".into())
+        },
+        BoolStateOptions::default(),
+    )
+    .unwrap();
+
+    let macro_provider = Arc::new(Provider::default());
+    let macro_config = Config::new(Arc::clone(&macro_provider));
+    let bang = jax::macros::_src::config::bool_state!(
+        &macro_config,
+        "JAX_MACRO_BOOL",
+        false,
+        "help",
+        |name| {
+            assert_eq!(name, "JAX_MACRO_BOOL");
+            Some("true".into())
+        },
+        BoolStateOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(direct.name(), bang.name());
+    assert_eq!(direct.value().unwrap(), bang.value().unwrap());
+    assert_eq!(direct_config.option_help("jax_macro_bool").unwrap(), "help");
+    assert_eq!(macro_config.option_help("jax_macro_bool").unwrap(), "help");
+}
+
+#[test]
+fn optional_bool_state_macro_matches_direct_factory() {
+    let direct_provider = Arc::new(Provider::default());
+    let direct_config = Config::new(Arc::clone(&direct_provider));
+    let direct = optional_bool_state(
+        &direct_config,
+        "JAX_OPTIONAL_MACRO_BOOL",
+        None,
+        "help",
+        |_name| panic!("None default must not consult the environment"),
+        BoolStateOptions::default(),
+    )
+    .unwrap();
+    let macro_provider = Arc::new(Provider::default());
+    let macro_config = Config::new(Arc::clone(&macro_provider));
+    let bang = jax::macros::_src::config::optional_bool_state!(
+        &macro_config,
+        "JAX_OPTIONAL_MACRO_BOOL",
+        None,
+        "help",
+        |_name| panic!("None default must not consult the environment"),
+        BoolStateOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(direct.name(), bang.name());
+    assert_eq!(direct.value().unwrap(), Value::None);
+    assert_eq!(bang.value().unwrap(), Value::None);
 }
 
 #[test]

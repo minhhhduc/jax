@@ -6,13 +6,14 @@ use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
 use jax::_src::config::{
-    Config, ConfigHookError, ConfigMetadata, ConfigParseError, ExplicitX64Mode,
-    NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumInput, SourceEnumValue,
-    SourceErrorClass, SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue,
-    SourceStringInput, SourceStringValue, SourceTruthiness, SourceValueDiagnostic, StateOptions,
-    bool_env_from, enum_state_parser_with_validator, float_state_parser,
-    int_state_parser_with_validator, optional_string_state_parser, parse_bool_value,
-    register_initial_states_from, string_state_parser,
+    BoolStateOptions, Config, ConfigError, ConfigHookError, ConfigMetadata, ConfigParseError,
+    ExplicitX64Mode, NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumInput,
+    SourceEnumValue, SourceErrorClass, SourceNumericDiagnostic, SourceNumericInput,
+    SourceNumericValue, SourceOptionalBoolValue, SourceStringInput, SourceStringValue,
+    SourceTruthiness, SourceValueDiagnostic, StateOptions, bool_env_from, bool_state,
+    enum_state_parser_with_validator, float_state_parser, int_state_parser_with_validator,
+    optional_string_state_parser, parse_bool_value, register_initial_states_from,
+    string_state_parser,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -105,6 +106,19 @@ impl SourceTruthiness for Value {
             | Value::Float(_)
             | Value::Custom { .. } => Err(ConfigParseError::new("invalid truthiness")),
         }
+    }
+}
+
+impl SourceOptionalBoolValue for Value {
+    fn source_optional_truthy(&self) -> Result<Option<bool>, ConfigParseError> {
+        match self {
+            Value::None => Ok(None),
+            value => value.source_truthy().map(Some),
+        }
+    }
+
+    fn source_none() -> Self {
+        Value::None
     }
 }
 
@@ -486,6 +500,125 @@ fn bool_environment_and_custom_truthiness_preserve_source_errors() {
         "invalid truth value 'é' for environment 'FLAG'"
     );
     assert!(parse_bool_value(&Value::String("x".into())).unwrap());
+}
+
+#[test]
+fn bool_state_factory_preserves_source_order_metadata_and_lazy_validation() {
+    let (provider, config) = config();
+    let validator_calls = Arc::new(AtomicUsize::new(0));
+    let lookup_calls = Arc::new(AtomicUsize::new(0));
+    let validator_calls_for_option = Arc::clone(&validator_calls);
+    let lookup_calls_for_factory = Arc::clone(&lookup_calls);
+    let state = bool_state(
+        &config,
+        "JAX_DEMO_FLAG",
+        false,
+        "demo help",
+        move |name| {
+            lookup_calls_for_factory.fetch_add(1, Ordering::SeqCst);
+            assert_eq!(name, "JAX_DEMO_FLAG");
+            Some("yes".into())
+        },
+        BoolStateOptions {
+            upgrade: true,
+            extra_description: " extra".into(),
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            validator: Some(Arc::new(move |value| {
+                validator_calls_for_option.fetch_add(1, Ordering::SeqCst);
+                assert!(matches!(value, Value::Bool(_) | Value::String(_)));
+                Ok(())
+            })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert_eq!(lookup_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(validator_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(state.name(), "jax_demo_flag");
+    assert_eq!(state.value().unwrap(), Value::Bool(true));
+    assert_eq!(config.option_type("jax_demo_flag").unwrap(), "bool");
+    assert_eq!(
+        config.metadata("jax_demo_flag").unwrap(),
+        ConfigMetadata {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        config.option_help("jax_demo_flag").unwrap(),
+        "demo help This will be enabled by default in future versions of JAX, at which point all uses of the flag will be considered deprecated (following the `API compatibility policy <https://docs.jax.dev/en/latest/api_compatibility.html>`_)."
+    );
+    assert_eq!(
+        config.option_extra_description("jax_demo_flag").unwrap(),
+        " extra (transient)"
+    );
+
+    state.set(Value::String(String::new())).unwrap();
+    assert_eq!(validator_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(state.value().unwrap(), Value::Bool(false));
+    let mut context = state.with_default().unwrap();
+    context.enter().unwrap();
+    assert_eq!(validator_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(state.value().unwrap(), Value::Bool(true));
+    context.finish().unwrap();
+    assert_eq!(state.value().unwrap(), Value::Bool(false));
+    assert_eq!(provider.inner.lock().unwrap().names, vec!["jax_demo_flag"]);
+}
+
+#[test]
+fn optional_bool_state_preserves_none_and_uses_shared_factory_metadata() {
+    let (_provider, config) = config();
+    let state = jax::_src::config::optional_bool_state(
+        &config,
+        "JAX_OPTIONAL_BOOL",
+        None,
+        "optional help",
+        |_name| panic!("None default must not consult the environment"),
+        BoolStateOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(state.value().unwrap(), Value::None);
+    assert_eq!(config.option_type("jax_optional_bool").unwrap(), "bool");
+    state.set(Value::None).unwrap();
+    assert_eq!(state.value().unwrap(), Value::None);
+    state.set(Value::String("yes".into())).unwrap();
+    assert_eq!(state.value().unwrap(), Value::Bool(true));
+}
+
+#[test]
+fn bool_state_duplicate_checks_after_native_registration_and_initial_hook() {
+    let (provider, config) = config();
+    config
+        .register_state("jax_duplicate", Value::Bool(false), StateOptions::default())
+        .unwrap();
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls_for_option = Arc::clone(&hook_calls);
+    let error = match bool_state(
+        &config,
+        "jax_duplicate",
+        true,
+        "duplicate",
+        |_| None,
+        BoolStateOptions {
+            update_global_hook: Some(Arc::new(move |_value| {
+                hook_calls_for_option.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })),
+            ..Default::default()
+        },
+    ) {
+        Ok(_) => panic!("duplicate bool state must be rejected"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, ConfigError::DuplicateOption(name) if name == "jax_duplicate"));
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        provider.inner.lock().unwrap().names,
+        vec!["jax_duplicate", "jax_duplicate"]
+    );
 }
 
 #[test]
