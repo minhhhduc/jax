@@ -8,9 +8,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use jax::_src::config::native::{ConfigNativeProvider, NativeConfigError, NativeConfigValue};
 use jax::_src::config::{
-    enum_state_parser, enum_state_parser_with_validator, register_initial_states_from, Config,
-    ConfigError, ConfigMetadata, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
-    NumpyDtypePromotion, StateOptions,
+    Config, ConfigError, ConfigMetadata, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
+    NumpyDtypePromotion, StateOptions, enum_state_parser, enum_state_parser_with_validator,
+    register_initial_states_from,
 };
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
 
