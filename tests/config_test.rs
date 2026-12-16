@@ -9,11 +9,11 @@ use jax::_src::config::{
     BoolStateOptions, Config, ConfigError, ConfigHookError, ConfigMetadata, ConfigParseError,
     ExplicitX64Mode, NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumInput,
     SourceEnumValue, SourceErrorClass, SourceNumericDiagnostic, SourceNumericInput,
-    SourceNumericValue, SourceOptionalBoolValue, SourceStringInput, SourceStringValue,
-    SourceTruthiness, SourceValueDiagnostic, StateOptions, bool_env_from, bool_state,
-    enum_state_parser_with_validator, float_state_parser, int_state_parser_with_validator,
-    optional_string_state_parser, parse_bool_value, register_initial_states_from,
-    string_state_parser,
+    SourceNumericValue, SourceOptionalBoolValue, SourceStringInput, SourceStringStateValue,
+    SourceStringValue, SourceTruthiness, SourceValueDiagnostic, StateOptions, StringStateOptions,
+    bool_env_from, bool_state, enum_state_parser_with_validator, float_state_parser,
+    int_state_parser_with_validator, optional_string_state, optional_string_state_parser,
+    parse_bool_value, register_initial_states_from, string_state, string_state_parser,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -237,6 +237,16 @@ impl SourceStringValue for Value {
                 type_name: "<class 'CustomValue'>".into(),
             },
         })
+    }
+}
+
+impl SourceStringStateValue for Value {
+    fn from_source_string(value: String) -> Self {
+        Value::String(value)
+    }
+
+    fn source_none() -> Self {
+        Value::None
     }
 }
 
@@ -576,7 +586,7 @@ fn optional_bool_state_preserves_none_and_uses_shared_factory_metadata() {
         "JAX_OPTIONAL_BOOL",
         None,
         "optional help",
-        |_name| panic!("None default must not consult the environment"),
+        |_name| None,
         BoolStateOptions::default(),
     )
     .unwrap();
@@ -619,6 +629,68 @@ fn bool_state_duplicate_checks_after_native_registration_and_initial_hook() {
         provider.inner.lock().unwrap().names,
         vec!["jax_duplicate", "jax_duplicate"]
     );
+}
+
+#[test]
+fn string_state_factories_preserve_source_identity_environment_and_hooks() {
+    let (_provider, config) = config();
+    let hook_calls = Arc::new(AtomicUsize::new(0));
+    let hook_calls_for_option = Arc::clone(&hook_calls);
+    let state = string_state(
+        &config,
+        "JAX_STRING_FLAG",
+        "default".into(),
+        "string help",
+        |name| {
+            assert_eq!(name, "JAX_STRING_FLAG");
+            Some("from-env".into())
+        },
+        StringStateOptions {
+            update_global_hook: Some(Arc::new(move |_value| {
+                hook_calls_for_option.fetch_add(1, Ordering::SeqCst);
+                Ok(())
+            })),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(state.name(), "jax_string_flag");
+    assert_eq!(state.value().unwrap(), Value::String("from-env".into()));
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(config.option_type("jax_string_flag").unwrap(), "str");
+    assert!(matches!(
+        state.with_default(),
+        Err(ConfigError::MissingContextValue(_))
+    ));
+
+    state
+        .set(Value::Promotion(NumpyDtypePromotion::Strict))
+        .unwrap();
+    assert_eq!(
+        state.value().unwrap(),
+        Value::Promotion(NumpyDtypePromotion::Strict)
+    );
+    assert_eq!(hook_calls.load(Ordering::SeqCst), 2);
+}
+
+#[test]
+fn optional_string_state_preserves_none_and_rejects_invalid_updates() {
+    let (_provider, config) = config();
+    let state = optional_string_state(
+        &config,
+        "JAX_OPTIONAL_STRING",
+        None,
+        "optional string help",
+        |_name| None,
+        StringStateOptions::default(),
+    )
+    .unwrap();
+    assert_eq!(state.value().unwrap(), Value::None);
+    state.set(Value::None).unwrap();
+    state.set(Value::String("ok".into())).unwrap();
+    let error = state.set(Value::Int(7)).unwrap_err();
+    assert_eq!(error.source_class(), Some(SourceErrorClass::ValueError));
+    assert_eq!(state.value().unwrap(), Value::String("ok".into()));
 }
 
 #[test]

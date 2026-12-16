@@ -1224,6 +1224,28 @@ impl<P: NativeConfigProvider> Default for BoolStateOptions<P> {
     }
 }
 
+pub struct StringStateOptions<P: NativeConfigProvider> {
+    pub update_global_hook: Option<GlobalHook<P>>,
+    pub update_thread_local_hook: Option<ThreadHook<P>>,
+    pub extra_description: String,
+    pub include_in_jit_key: bool,
+    pub include_in_trace_context: bool,
+    pub include_in_jaxpr_eqn_ctx: bool,
+}
+
+impl<P: NativeConfigProvider> Default for StringStateOptions<P> {
+    fn default() -> Self {
+        Self {
+            update_global_hook: None,
+            update_thread_local_hook: None,
+            extra_description: String::new(),
+            include_in_jit_key: false,
+            include_in_trace_context: false,
+            include_in_jaxpr_eqn_ctx: false,
+        }
+    }
+}
+
 /// Source `bool_state` factory over the injected configuration provider.
 ///
 /// Environment lookup and name normalization follow the source order. The
@@ -1330,6 +1352,89 @@ where
     Ok(state)
 }
 
+/// Source `string_state` factory. Environment/default strings are converted
+/// through the provider's identity-preserving source string protocol.
+pub fn string_state<P, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: String,
+    help: impl Into<String>,
+    lookup: L,
+    options: StringStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceStringStateValue,
+    L: Fn(&str) -> Option<String>,
+{
+    let original_name = name.into();
+    let environment_name = original_name.to_uppercase();
+    let default = lookup(&environment_name).unwrap_or(default);
+    let name = original_name.to_lowercase();
+    let help = help.into();
+    let extra_description = options.extra_description;
+    let state = config.register_state_raw_default(
+        name.clone(),
+        P::Value::from_source_string(default),
+        StateOptions {
+            parser: Some(Arc::new(string_state_parser::<P>)),
+            global_hook: options.update_global_hook,
+            thread_local_hook: options.update_thread_local_hook,
+            default_context_manager_value: None,
+            contextmanager_flag: true,
+            metadata: ConfigMetadata {
+                include_in_jit_key: options.include_in_jit_key,
+                include_in_trace_context: options.include_in_trace_context,
+                include_in_jaxpr_eqn_ctx: options.include_in_jaxpr_eqn_ctx,
+            },
+        },
+    )?;
+    config.record_option_metadata(&name, "str".into(), help, extra_description);
+    Ok(state)
+}
+
+/// Optional source string-state factory preserving the provider's native
+/// `None` identity when no environment value is present.
+pub fn optional_string_state<P, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: Option<String>,
+    help: impl Into<String>,
+    lookup: L,
+    options: StringStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceStringStateValue,
+    L: Fn(&str) -> Option<String>,
+{
+    let original_name = name.into();
+    let environment_name = original_name.to_uppercase();
+    let default = lookup(&environment_name).or(default);
+    let name = original_name.to_lowercase();
+    let help = help.into();
+    let extra_description = options.extra_description;
+    let native_default = default.map_or_else(P::Value::source_none, P::Value::from_source_string);
+    let state = config.register_state_raw_default(
+        name.clone(),
+        native_default,
+        StateOptions {
+            parser: Some(Arc::new(optional_string_state_parser::<P>)),
+            global_hook: options.update_global_hook,
+            thread_local_hook: options.update_thread_local_hook,
+            default_context_manager_value: None,
+            contextmanager_flag: true,
+            metadata: ConfigMetadata {
+                include_in_jit_key: options.include_in_jit_key,
+                include_in_trace_context: options.include_in_trace_context,
+                include_in_jaxpr_eqn_ctx: options.include_in_jaxpr_eqn_ctx,
+            },
+        },
+    )?;
+    config.record_option_metadata(&name, "str".into(), help, extra_description);
+    Ok(state)
+}
+
 /// Source-level classification used by the numeric config-state parsers.
 ///
 /// The numeric helpers validate values without converting or cloning them, so
@@ -1425,6 +1530,13 @@ pub enum SourceStringInput<'a> {
 pub trait SourceStringValue {
     fn source_string_input(&self) -> SourceStringInput<'_>;
     fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError>;
+}
+
+/// Provider-facing construction protocol for string-state defaults and
+/// environment values. Implementations retain the provider's value identity.
+pub trait SourceStringStateValue: SourceStringValue {
+    fn from_source_string(value: String) -> Self;
+    fn source_none() -> Self;
 }
 
 /// Fallible source options for string-valued enum states.
