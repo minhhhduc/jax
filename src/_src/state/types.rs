@@ -12,7 +12,7 @@
 use std::any::Any;
 use std::fmt;
 use std::hash::{Hash, Hasher};
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock};
 
 use num_bigint::BigInt;
 
@@ -1459,4 +1459,191 @@ pub fn register_transformed_ref_aval() {
             }),
         );
     });
+}
+
+/// Source `Uninitialized`: sentinel for an uninitialized ref value.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct Uninitialized;
+
+/// Source `uninitialized`.
+pub fn uninitialized() -> CoreIrValue {
+    Arc::new(Uninitialized) as CoreIrValue
+}
+
+/// Source `TransformedRefAvalError`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TransformedRefAvalError {
+    message: String,
+}
+
+impl TransformedRefAvalError {
+    pub fn new(message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+        }
+    }
+
+    pub fn message(&self) -> &str {
+        &self.message
+    }
+}
+
+impl fmt::Display for TransformedRefAvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for TransformedRefAvalError {}
+
+/// Source `_ref_type_aval_mappings`.
+type RefAvalMapping =
+    Arc<dyn Fn(&CoreIrValue) -> Result<(AbstractRef, CoreIrValue), SourceError> + Send + Sync>;
+
+static REF_TYPE_AVAL_MAPPINGS: LazyLock<
+    std::sync::Mutex<std::collections::HashMap<std::any::TypeId, RefAvalMapping>>,
+> = LazyLock::new(|| std::sync::Mutex::new(std::collections::HashMap::new()));
+
+/// Source `register_ref_type_aval_mapping`-style registry entry.
+pub fn register_ref_type_aval_mapping<T: 'static>(mapping: RefAvalMapping) {
+    REF_TYPE_AVAL_MAPPINGS
+        .lock()
+        .expect("ref type aval mapping lock poisoned")
+        .insert(std::any::TypeId::of::<T>(), mapping);
+}
+
+/// Source `get_ref_aval_from_value`.
+pub fn get_ref_aval_from_value(
+    value: &CoreIrValue,
+) -> Result<(AbstractRef, CoreIrValue), SourceError> {
+    let type_id = (&**value as &dyn Any).type_id();
+    let mapping = REF_TYPE_AVAL_MAPPINGS
+        .lock()
+        .expect("ref type aval mapping lock poisoned")
+        .get(&type_id)
+        .cloned();
+    if let Some(mapping) = mapping {
+        return mapping(value);
+    }
+    let aval = typeof_value(value)?;
+    let ref_aval = AbstractRef::new(aval, None, None)?;
+    Ok((ref_aval, Arc::clone(value)))
+}
+
+/// Source `AbstractLinVal`: a thin aval wrapper for linear values.
+#[derive(Clone)]
+pub struct AbstractLinVal {
+    inner_aval: AbstractValueRef,
+    memory_space: Option<MemorySpace>,
+}
+
+impl AbstractLinVal {
+    pub fn new(inner_aval: AbstractValueRef, memory_space: Option<MemorySpace>) -> Self {
+        Self {
+            inner_aval,
+            memory_space,
+        }
+    }
+
+    pub fn inner_aval(&self) -> &AbstractValueRef {
+        &self.inner_aval
+    }
+
+    pub fn memory_space(&self) -> Option<MemorySpace> {
+        self.memory_space
+    }
+
+    /// Source `shape`: delegates to the inner aval.
+    pub fn shape(&self) -> Result<Vec<BigInt>, SourceError> {
+        self.inner_aval
+            .comparison()
+            .map(|comparison| comparison.shape)
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::AttributeError,
+                    format!("{} has no `shape`.", self.repr()),
+                )
+            })
+    }
+
+    /// Source `dtype`: delegates to the inner aval.
+    pub fn dtype(&self) -> Result<DType, SourceError> {
+        self.inner_aval
+            .comparison()
+            .map(|comparison| comparison.dtype)
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::AttributeError,
+                    format!("{} has no `dtype`.", self.repr()),
+                )
+            })
+    }
+
+    /// Source `ndim`.
+    pub fn ndim(&self) -> Result<usize, SourceError> {
+        Ok(self.shape()?.len())
+    }
+
+    /// Source dataclass `repr`.
+    pub fn repr(&self) -> String {
+        format!(
+            "AbstractLinVal(inner_aval={}, memory_space={})",
+            self.inner_aval
+                .source_repr()
+                .unwrap_or_else(|_| "<unavailable>".to_owned()),
+            match self.memory_space {
+                Some(space) => space.to_string(),
+                None => "None".to_owned(),
+            }
+        )
+    }
+}
+
+impl fmt::Debug for AbstractLinVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.repr())
+    }
+}
+
+impl fmt::Display for AbstractLinVal {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.repr())
+    }
+}
+
+impl PartialEq for AbstractLinVal {
+    fn eq(&self, other: &Self) -> bool {
+        self.memory_space == other.memory_space && self.inner_aval.ptr_eq(&other.inner_aval)
+    }
+}
+
+impl Eq for AbstractLinVal {}
+
+impl Hash for AbstractLinVal {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.inner_aval.allocation_id().hash(state);
+        self.memory_space.hash(state);
+    }
+}
+
+impl AbstractValue for AbstractLinVal {
+    fn concrete_type_id(&self) -> Option<std::any::TypeId> {
+        Some(std::any::TypeId::of::<AbstractLinVal>())
+    }
+
+    fn weak_type(&self) -> Option<bool> {
+        self.inner_aval.weak_type()
+    }
+
+    fn str_short(
+        &self,
+        _short_dtypes: bool,
+        _mesh_axis_types: bool,
+    ) -> Result<String, SourceError> {
+        Ok(self.repr())
+    }
+
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok(self.repr())
+    }
 }
