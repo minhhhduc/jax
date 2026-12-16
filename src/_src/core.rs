@@ -8915,3 +8915,214 @@ pub fn value_source_repr(value: &CoreIrValue) -> String {
     }
     "<value>".to_owned()
 }
+
+/// Source `ShapeDtypeStruct`: static array metadata used by shape inference.
+///
+/// The source validates `None` shape entries, `Sharding`/`Format` instances and
+/// `ManualAxisType` values against their Python classes; the port stores those
+/// as provider handles, so class validation is the caller's typed contract.
+/// Reassignment is rejected at compile time (private fields, no setters).
+#[derive(Clone, Debug)]
+pub struct ShapeDtypeStruct {
+    shape: Vec<BigInt>,
+    dtype: DynDType,
+    sharding: Option<CoreIrValue>,
+    layout: Option<CoreIrValue>,
+    weak_type: bool,
+    manual_axis_type: Option<CoreIrValue>,
+    is_ref: bool,
+    memory_space: Option<MemorySpace>,
+}
+
+impl ShapeDtypeStruct {
+    /// Source `ShapeDtypeStruct(...)`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        shape: Vec<BigInt>,
+        dtype: Option<DynDType>,
+        sharding: Option<CoreIrValue>,
+        weak_type: bool,
+        manual_axis_type: Option<CoreIrValue>,
+        is_ref: bool,
+        memory_space: Option<MemorySpace>,
+        layout: Option<CoreIrValue>,
+    ) -> Result<Self, SourceError> {
+        let Some(dtype) = dtype else {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                "ShapeDtypeStruct: dtype must be specified.",
+            ));
+        };
+        Ok(Self {
+            shape,
+            dtype,
+            sharding,
+            layout,
+            weak_type,
+            manual_axis_type,
+            is_ref,
+            memory_space,
+        })
+    }
+
+    pub fn shape(&self) -> &[BigInt] {
+        &self.shape
+    }
+
+    pub fn dtype(&self) -> &DynDType {
+        &self.dtype
+    }
+
+    pub fn sharding(&self) -> Option<&CoreIrValue> {
+        self.sharding.as_ref()
+    }
+
+    /// Source `_dll` (the device-local layout handle).
+    pub fn layout(&self) -> Option<&CoreIrValue> {
+        self.layout.as_ref()
+    }
+
+    pub fn weak_type(&self) -> bool {
+        self.weak_type
+    }
+
+    pub fn manual_axis_type(&self) -> Option<&CoreIrValue> {
+        self.manual_axis_type.as_ref()
+    }
+
+    pub fn is_ref(&self) -> bool {
+        self.is_ref
+    }
+
+    pub fn memory_space(&self) -> Option<MemorySpace> {
+        self.memory_space
+    }
+
+    /// Source `size`.
+    pub fn size(&self) -> BigInt {
+        self.shape.iter().product()
+    }
+
+    /// Source `ndim`.
+    pub fn ndim(&self) -> usize {
+        self.shape.len()
+    }
+
+    /// Source `__len__`.
+    pub fn len(&self) -> Result<BigInt, SourceError> {
+        self.shape
+            .first()
+            .cloned()
+            .ok_or_else(|| SourceError::new(SourceErrorClass::TypeError, "len() of unsized object"))
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.shape.is_empty()
+    }
+
+    /// Source `format`; `Format` is not ported.
+    pub fn format_error(&self) -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "jax.sharding.Format",
+        }
+    }
+
+    /// Source `like`; shaped abstractification needs the tracing/host layers.
+    pub fn like_error(&self) -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "shaped_abstractify",
+        }
+    }
+
+    /// Source `__repr__`/`__str__`.
+    pub fn repr(&self) -> String {
+        let sharding = if self.sharding.is_some() {
+            ", sharding=<provider>".to_owned()
+        } else {
+            String::new()
+        };
+        let layout = if self.layout.is_some() {
+            ", format=<provider>".to_owned()
+        } else {
+            String::new()
+        };
+        let weak = if self.weak_type {
+            ", weak_type=True".to_owned()
+        } else {
+            String::new()
+        };
+        let mat = if self.manual_axis_type.is_some() {
+            ", manual_axis_type=<provider>".to_owned()
+        } else {
+            String::new()
+        };
+        let is_ref = if self.is_ref {
+            ", is_ref=True".to_owned()
+        } else {
+            String::new()
+        };
+        let dtype = match &self.dtype {
+            DynDType::Builtin(dtype) => dtype.name().to_owned(),
+            DynDType::Extended(extended) => extended.name.clone(),
+        };
+        format!(
+            "ShapeDtypeStruct(shape={}, dtype={dtype}{sharding}{layout}{weak}{mat}{is_ref})",
+            python_tuple_of_bigints(&self.shape)
+        )
+    }
+}
+
+fn python_tuple_of_bigints(values: &[BigInt]) -> String {
+    match values {
+        [] => "()".to_owned(),
+        [single] => format!("({single},)"),
+        values => format!(
+            "({})",
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+impl fmt::Display for ShapeDtypeStruct {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(&self.repr())
+    }
+}
+
+impl PartialEq for ShapeDtypeStruct {
+    fn eq(&self, other: &Self) -> bool {
+        let same = |a: &Option<CoreIrValue>, b: &Option<CoreIrValue>| match (a, b) {
+            (None, None) => true,
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            _ => false,
+        };
+        self.shape == other.shape
+            && self.dtype == other.dtype
+            && same(&self.sharding, &other.sharding)
+            && same(&self.layout, &other.layout)
+            && self.weak_type == other.weak_type
+            && same(&self.manual_axis_type, &other.manual_axis_type)
+            && self.is_ref == other.is_ref
+    }
+}
+
+impl Eq for ShapeDtypeStruct {}
+
+impl Hash for ShapeDtypeStruct {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.shape.hash(state);
+        self.dtype.hash(state);
+        for value in [&self.sharding, &self.layout, &self.manual_axis_type]
+            .into_iter()
+            .flatten()
+        {
+            (Arc::as_ptr(value) as *const () as usize).hash(state);
+        }
+        self.weak_type.hash(state);
+        self.is_ref.hash(state);
+    }
+}
