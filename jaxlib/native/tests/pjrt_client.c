@@ -102,6 +102,7 @@ static int serialized_deleter_calls;
 static int deserialize_calls;
 static int deserialize_input_seen;
 static int deserialize_options_seen;
+static int deserialize_empty_options_nonnull;
 static int execute_calls;
 static int buffer_destroy_calls;
 static int event_destroy_calls;
@@ -638,6 +639,10 @@ static PJRT_Error* fixture_executable_serialize(
   if (mode == 70)
     return make_error(PJRT_Error_Code_INTERNAL, "executable serialize failed");
   if (mode == 71) args->serialized_bytes = NULL;
+  if (mode == 76) {
+    args->serialized_bytes = NULL;
+    args->serialized_bytes_size = 0;
+  }
   if (mode == 72) args->serialized_executable = NULL;
   if (mode == 73) args->serialized_executable_deleter = NULL;
   return NULL;
@@ -657,6 +662,9 @@ static PJRT_Error* fixture_executable_deserialize_and_load(
   deserialize_options_seen = args->overridden_serialized_compile_options_size == 3 &&
                              args->overridden_serialized_compile_options != NULL &&
                              memcmp(args->overridden_serialized_compile_options, "opt", 3) == 0;
+  deserialize_empty_options_nonnull =
+      args->overridden_serialized_compile_options_size == 0 &&
+      args->overridden_serialized_compile_options != NULL;
   args->loaded_executable = (PJRT_LoadedExecutable*)&loaded_state;
   if (mode == 74)
     return make_error(PJRT_Error_Code_INTERNAL, "executable deserialize failed");
@@ -853,6 +861,7 @@ EXPORT void pjrt_client_fixture_reset(void) {
   deserialize_calls = 0;
   deserialize_input_seen = 0;
   deserialize_options_seen = 0;
+  deserialize_empty_options_nonnull = 0;
   executable_output_types[0] = PJRT_Buffer_Type_S32;
   execute_calls = 0;
   buffer_destroy_calls = 0;
@@ -981,6 +990,9 @@ EXPORT int pjrt_client_fixture_deserialize_input_seen(void) {
 }
 EXPORT int pjrt_client_fixture_deserialize_options_seen(void) {
   return deserialize_options_seen;
+}
+EXPORT int pjrt_client_fixture_deserialize_empty_options_nonnull(void) {
+  return deserialize_empty_options_nonnull;
 }
 EXPORT int pjrt_client_fixture_execute_calls(void) { return execute_calls; }
 EXPORT int pjrt_client_fixture_buffer_destroy_calls(void) {

@@ -387,42 +387,6 @@ pub struct PjrtExecutable {
     _not_send_sync: PhantomData<*mut ()>,
 }
 
-/// Copied serialized executable bytes retaining the producer allocation until
-/// this value is dropped.
-pub struct PjrtSerializedExecutable {
-    client: PjrtClient,
-    serialized: Option<NonNull<PJRT_SerializedExecutable>>,
-    deleter: unsafe extern "C" fn(*mut PJRT_SerializedExecutable),
-    bytes: Vec<u8>,
-    _not_send_sync: PhantomData<*mut ()>,
-}
-
-impl PjrtSerializedExecutable {
-    pub fn bytes(&self) -> &[u8] {
-        &self.bytes
-    }
-}
-
-impl fmt::Debug for PjrtSerializedExecutable {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("PjrtSerializedExecutable")
-            .field("bytes", &self.bytes.len())
-            .finish_non_exhaustive()
-    }
-}
-
-impl Drop for PjrtSerializedExecutable {
-    fn drop(&mut self) {
-        let _client_lease = &self.client;
-        let Some(serialized) = self.serialized.take() else {
-            return;
-        };
-        // SAFETY: The producer supplied this deleter with the opaque storage,
-        // and the client/API lease is retained until this drop completes.
-        unsafe { (self.deleter)(serialized.as_ptr()) };
-    }
-}
-
 /// Owned outputs returned by one successful PJRT execution.
 #[derive(Debug)]
 pub struct PjrtExecuteResult {
@@ -736,9 +700,8 @@ impl PjrtExecutable {
         Ok(outputs)
     }
 
-    /// Serialize this executable and copy the producer-owned bytes while
-    /// retaining the opaque allocation's deleter and client lease.
-    pub fn serialize(&self) -> Result<PjrtSerializedExecutable, PjrtExecutableError> {
+    /// Serialize this executable into caller-owned bytes.
+    pub fn serialize(&self) -> Result<Vec<u8>, PjrtExecutableError> {
         self.ensure_live("executable_serialize")?;
         let operation: PJRT_Executable_Serialize = unsafe {
             self.client.read_extra_slot(
@@ -781,22 +744,26 @@ impl PjrtExecutable {
             unsafe { deleter(serialized.as_ptr()) };
             return Err(error);
         }
-        // SAFETY: The validated producer array is copied before its opaque
-        // owner is exposed to the returned RAII handle.
-        let bytes = unsafe {
-            std::slice::from_raw_parts(
-                args.serialized_bytes.cast::<u8>(),
-                args.serialized_bytes_size,
-            )
-            .to_vec()
+        // A null pointer is valid for an empty producer array after the
+        // validation above; avoid constructing an invalid zero-length slice.
+        let bytes = if args.serialized_bytes_size == 0 {
+            Vec::new()
+        } else {
+            // SAFETY: validation checked null, alignment, and the full
+            // addressable byte range before this slice is constructed.
+            unsafe {
+                std::slice::from_raw_parts(
+                    args.serialized_bytes.cast::<u8>(),
+                    args.serialized_bytes_size,
+                )
+                .to_vec()
+            }
         };
-        Ok(PjrtSerializedExecutable {
-            client: self.client.clone_handle(),
-            serialized: Some(serialized),
-            deleter,
-            bytes,
-            _not_send_sync: PhantomData,
-        })
+        // SAFETY: the successful call supplied the paired deleter and opaque
+        // storage. The bytes have been copied, so ownership can be released
+        // before returning the independent Rust allocation.
+        unsafe { deleter(serialized.as_ptr()) };
+        Ok(bytes)
     }
 }
 
@@ -822,11 +789,7 @@ impl PjrtClient {
             struct_size: PJRT_EXECUTABLE_DESERIALIZE_AND_LOAD_ARGS_SIZE,
             extension_start: ptr::null_mut(),
             client: self.as_ptr(),
-            serialized_executable: if serialized.is_empty() {
-                ptr::null()
-            } else {
-                serialized.as_ptr().cast::<c_char>()
-            },
+            serialized_executable: serialized.as_ptr().cast::<c_char>(),
             serialized_executable_size: serialized.len(),
             loaded_executable: ptr::null_mut(),
             overridden_serialized_compile_options: options_ptr,
