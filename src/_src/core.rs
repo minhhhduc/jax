@@ -78,6 +78,7 @@ pub enum CoreIrError {
     ValueError { message: String },
     KeyError { key: Var },
     Source(SourceError),
+    TraceContext(Box<dyn Error + 'static>),
 }
 
 impl CoreIrError {
@@ -87,6 +88,7 @@ impl CoreIrError {
             Self::ValueError { .. } => Some(SourceErrorClass::ValueError),
             Self::KeyError { .. } => Some(SourceErrorClass::KeyError),
             Self::Source(error) => Some(error.class),
+            Self::TraceContext(_) => None,
             Self::UnsupportedProvider { .. } => None,
         }
     }
@@ -107,6 +109,7 @@ impl fmt::Display for CoreIrError {
             // `try_source_message` when the source diagnostic is required.
             Self::KeyError { .. } => formatter.write_str("KeyError"),
             Self::Source(error) => error.fmt(formatter),
+            Self::TraceContext(error) => error.fmt(formatter),
         }
     }
 }
@@ -126,6 +129,7 @@ impl Error for CoreIrError {
     fn source(&self) -> Option<&(dyn Error + 'static)> {
         match self {
             Self::Source(error) => Some(error),
+            Self::TraceContext(error) => Some(error.as_ref()),
             _ => None,
         }
     }
@@ -3138,54 +3142,28 @@ impl Primitive {
     /// current trace.  Rust callers already hold canonical `CoreIrValue`s and
     /// an explicit trace, so this method deliberately starts at the
     /// `bind_with_trace` boundary instead of inventing an eager fallback.
-    /// High-level primitives require the context-aware variant below so the
-    /// existing `to_lojax` hook runs under the source current-trace scope;
-    /// ordinary traced dispatch goes directly to the trace owner.
-    pub fn bind_with_trace<O>(
-        &self,
-        trace: &TraceRef<O>,
-        args: &[CoreIrValue],
-        avals: &[AbstractValueRef],
-        params: JaxprParams,
-    ) -> Result<CoreIrValue, CoreIrError>
-    where
-        O: TraceDispatchOwner<Value = CoreIrValue>,
-    {
-        if self.is_high(avals, &params) && trace.requires_low() {
-            return Err(CoreIrError::UnsupportedProvider {
-                operation: "bind_with_trace requires an explicit TracingContext for to_lojax",
-            });
-        }
-        trace
-            .process_primitive(self, args, params)
-            .map_err(CoreIrError::Source)
-    }
-
-    /// Bind a high-level primitive with an explicit source tracing context.
-    ///
-    /// Rust has no implicit Python-style trace TLS at this boundary, so the
-    /// caller supplies the existing [`TracingContext`] and its current-trace
-    /// value.  The context manager is entered only for the high/low lowering
-    /// branch and is always exited after lowering, including when lowering
-    /// fails.  Ordinary traced dispatch remains context-free.
-    pub fn bind_with_trace_in_context<P, O>(
+    /// High-level primitives run `to_lojax` under the supplied source
+    /// current-trace context.  The trace value is derived from `trace` only
+    /// on that branch; ordinary traced dispatch does not touch the context.
+    pub fn bind_with_trace<P, O>(
         &self,
         trace: &TraceRef<O>,
         context: &TracingContext<P>,
-        current_trace: P::Value,
         args: &[CoreIrValue],
         avals: &[AbstractValueRef],
         params: JaxprParams,
     ) -> Result<CoreIrValue, CoreIrError>
     where
-        P: TraceLeakProvider,
-        P::Error: fmt::Display,
-        O: TraceDispatchOwner<Value = CoreIrValue>,
+        P: TraceLeakProvider<Value = CoreIrValue>,
+        P::Error: Error + 'static,
+        O: TraceDispatchOwner<Value = CoreIrValue> + Send + Sync,
     {
         if !self.is_high(avals, &params) || !trace.requires_low() {
-            return self.bind_with_trace(trace, args, avals, params);
+            return trace
+                .process_primitive(self, args, params)
+                .map_err(CoreIrError::Source);
         }
-
+        let current_trace: CoreIrValue = Arc::new(trace.clone());
         let mut manager = set_current_trace(context.clone(), current_trace, false);
         manager.enter().map_err(trace_context_error_to_core)?;
         let lowered = self.to_lojax(args, &params);
@@ -3302,14 +3280,8 @@ fn default_impl_callback(primitive: Primitive) -> PrimitiveCallback {
     Arc::new(move |_, _| Err(primitive.missing_impl_error()))
 }
 
-fn trace_context_error_to_core<E: fmt::Display>(error: TraceContextError<E>) -> CoreIrError {
-    match error {
-        TraceContextError::Source(source) => CoreIrError::Source(source),
-        other => CoreIrError::Source(SourceError::new(
-            SourceErrorClass::RuntimeError,
-            other.to_string(),
-        )),
-    }
+fn trace_context_error_to_core<E: Error + 'static>(error: TraceContextError<E>) -> CoreIrError {
+    CoreIrError::TraceContext(Box::new(error))
 }
 
 fn default_abstract_eval_callback(primitive: Primitive) -> PrimitiveCallback {
@@ -3611,42 +3583,18 @@ impl PrimitiveRef {
     /// Source-shaped binding for a primitive reference. Provider-backed
     /// references are not concrete source `Primitive` instances and therefore
     /// report the same typed failure as the other concrete-only operations.
-    pub fn bind_with_trace<O>(
-        &self,
-        trace: &TraceRef<O>,
-        args: &[CoreIrValue],
-        avals: &[AbstractValueRef],
-        params: JaxprParams,
-    ) -> Result<CoreIrValue, CoreIrError>
-    where
-        O: TraceDispatchOwner<Value = CoreIrValue>,
-    {
-        self.as_primitive()
-            .ok_or_else(|| {
-                CoreIrError::Source(SourceError::new(
-                    SourceErrorClass::TypeError,
-                    "PrimitiveRef provider cannot bind_with_trace without a concrete Primitive",
-                ))
-            })?
-            .bind_with_trace(trace, args, avals, params)
-    }
-
-    /// Context-scoped variant of [`Self::bind_with_trace`] for high-level
-    /// lowering.  Provider-backed references still require a concrete
-    /// primitive, matching the direct binding method.
-    pub fn bind_with_trace_in_context<P, O>(
+    pub fn bind_with_trace<P, O>(
         &self,
         trace: &TraceRef<O>,
         context: &TracingContext<P>,
-        current_trace: P::Value,
         args: &[CoreIrValue],
         avals: &[AbstractValueRef],
         params: JaxprParams,
     ) -> Result<CoreIrValue, CoreIrError>
     where
-        P: TraceLeakProvider,
-        P::Error: fmt::Display,
-        O: TraceDispatchOwner<Value = CoreIrValue>,
+        P: TraceLeakProvider<Value = CoreIrValue>,
+        P::Error: Error + 'static,
+        O: TraceDispatchOwner<Value = CoreIrValue> + Send + Sync,
     {
         self.as_primitive()
             .ok_or_else(|| {
@@ -3655,7 +3603,7 @@ impl PrimitiveRef {
                     "PrimitiveRef provider cannot bind_with_trace without a concrete Primitive",
                 ))
             })?
-            .bind_with_trace_in_context(trace, context, current_trace, args, avals, params)
+            .bind_with_trace(trace, context, args, avals, params)
     }
 }
 
