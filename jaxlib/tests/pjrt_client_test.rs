@@ -2290,7 +2290,7 @@ fn loaded_executable_addressable_devices_copies_pjrt_owned_handles() {
     client.destroy();
     loader.close().unwrap();
 
-    for mode in [26, 76, 77, 78] {
+    for mode in [26, 76, 77, 78, 80] {
         let fixture = Fixture::new();
         unsafe {
             fixture.reset();
@@ -2304,20 +2304,7 @@ fn loaded_executable_addressable_devices_copies_pjrt_owned_handles() {
         let error = loaded.addressable_devices().unwrap_err();
         match mode {
             26 => assert!(matches!(error, PjrtExecutableError::Client(_))),
-            76 => assert!(matches!(
-                error,
-                PjrtExecutableError::InvalidOutput {
-                    operation: "loaded_executable_addressable_devices",
-                    ..
-                }
-            )),
-            77 | 78 => assert!(matches!(
-                error,
-                PjrtExecutableError::InvalidOutput {
-                    operation: "loaded_executable_addressable_devices",
-                    ..
-                }
-            )),
+            76 | 77 | 78 | 80 => assert!(matches!(error, PjrtExecutableError::Client(_))),
             _ => unreachable!(),
         }
         drop(loaded);

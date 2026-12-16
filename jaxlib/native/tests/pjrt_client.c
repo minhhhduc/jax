@@ -77,6 +77,7 @@ static PJRT_Device* all_devices[3] = {(PJRT_Device*)&devices[0],
                                       (PJRT_Device*)&devices[2]};
 static PJRT_Device* addressable_devices[2] = {(PJRT_Device*)&devices[0],
                                               (PJRT_Device*)&devices[2]};
+static PJRT_Device* null_addressable_devices[2] = {(PJRT_Device*)&devices[0], NULL};
 
 static int mode;
 static int create_calls;
@@ -794,9 +795,10 @@ static PJRT_Error* fixture_loaded_executable_addressable_devices(
         (PJRT_Device* const*)(((const char*)addressable_devices) + 1);
   if (mode == 78) {
     args->addressable_devices =
-        (PJRT_Device* const*)(UINTPTR_MAX - 3);
+        (PJRT_Device* const*)(UINTPTR_MAX - (sizeof(void*) - 1));
     args->num_addressable_devices = 2;
   }
+  if (mode == 80) args->addressable_devices = null_addressable_devices;
   if (mode == 79) args->num_addressable_devices = 0;
   if (mode == 26)
     return make_error(PJRT_Error_Code_INTERNAL, "loaded addressable devices failed");

@@ -987,10 +987,10 @@ impl PjrtLoadedExecutable {
 
     /// Return the addressable devices on which this loaded executable runs.
     ///
-    /// PJRT owns the returned pointer array and its device handles; this
-    /// method copies the pointers into cached Rust device handles while the
-    /// client/API lease remains live. The device objects themselves are not
-    /// destroyed by this operation.
+    /// PJRT owns the returned pointer array for the loaded-executable
+    /// lifetime. This method borrows it during the call and copies the device
+    /// pointers into cached Rust handles; the device objects are not destroyed
+    /// by this operation.
     pub fn addressable_devices(&self) -> Result<Vec<PjrtDevice>, PjrtExecutableError> {
         if self.as_ptr().is_null() {
             return Err(PjrtExecutableError::InvalidInput {
@@ -1013,54 +1013,13 @@ impl PjrtLoadedExecutable {
                 "loaded_executable_addressable_devices",
             )
             .map_err(PjrtExecutableError::Client)?;
-        let count = args.num_addressable_devices;
-        if count == 0 {
-            return Ok(Vec::new());
-        }
-        let pointers = args.addressable_devices;
-        if pointers.is_null() {
-            return Err(PjrtExecutableError::InvalidOutput {
-                operation: "loaded_executable_addressable_devices",
-                detail: "nonzero count with null device array",
-            });
-        }
-        let bytes = count.checked_mul(size_of::<*mut PJRT_Device>()).ok_or(
-            PjrtExecutableError::InvalidOutput {
-                operation: "loaded_executable_addressable_devices",
-                detail: "device array size overflows",
-            },
-        )?;
-        if bytes > isize::MAX as usize {
-            return Err(PjrtExecutableError::InvalidOutput {
-                operation: "loaded_executable_addressable_devices",
-                detail: "device array exceeds addressable range",
-            });
-        }
-        let address = pointers as usize;
-        if !address.is_multiple_of(core::mem::align_of::<*mut PJRT_Device>()) {
-            return Err(PjrtExecutableError::InvalidOutput {
-                operation: "loaded_executable_addressable_devices",
-                detail: "device array pointer is misaligned",
-            });
-        }
-        if address.checked_add(bytes).is_none() {
-            return Err(PjrtExecutableError::InvalidOutput {
-                operation: "loaded_executable_addressable_devices",
-                detail: "device array address range overflows",
-            });
-        }
-        // SAFETY: The native operation succeeded, returned a non-null aligned
-        // range within the addressable limit, and PJRT owns it for the client
-        // lifetime. We copy only the pointer values into client-owned handles.
-        let pointers = unsafe { std::slice::from_raw_parts(pointers, count) };
-        pointers
-            .iter()
-            .map(|&device| {
-                self.client
-                    .device_from_raw_handle(device, "loaded_executable_addressable_devices")
-                    .map_err(PjrtExecutableError::Client)
-            })
-            .collect()
+        self.client
+            .device_handles_from_raw(
+                args.addressable_devices,
+                args.num_addressable_devices,
+                "loaded_executable_addressable_devices",
+            )
+            .map_err(PjrtExecutableError::Client)
     }
 
     /// Execute with caller-owned pointer matrices and adopt successful outputs.
