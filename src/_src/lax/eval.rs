@@ -13,11 +13,11 @@ use std::sync::Arc;
 use num_bigint::BigInt;
 
 use super::super::core::{
-    AbstractValueRef, CoreIrError, CoreIrValue, EvalOutput, JaxprEqn, JaxprEvalProvider,
-    JaxprParams, SourceError, SourceErrorClass,
+    CoreIrError, CoreIrValue, EvalOutput, JaxprEqn, JaxprEvalProvider, JaxprParams, SourceError,
+    SourceErrorClass,
 };
 use super::super::dtypes::DType;
-use super::super::host_array::{BinOp, HostArray, HostArrayError, HostScalar, HostStorage, UnOp};
+use super::super::host_array::{BinOp, HostArray, HostArrayError, HostScalar, UnOp};
 use super::super::lax_reference as reference;
 use super::super::source_info_util::{NameStack, SourceInfo};
 use super::lax::{param_dtype, param_int, param_ints, param_padding_config};
@@ -96,11 +96,11 @@ impl JaxprEvalProvider for HostArrayEvalProvider {
         &mut self,
         eqn: &JaxprEqn,
         args: &[CoreIrValue],
-        _bind_params: JaxprParams,
+        bind_params: JaxprParams,
         _source_info: &SourceInfo,
     ) -> Result<EvalOutput, CoreIrError> {
         let name = eqn.primitive().name().map_err(CoreIrError::Source)?;
-        let params = eqn.params();
+        let params = bind_params;
         let arrays: Vec<HostArray> = args.iter().map(as_array).collect::<Result<_, _>>()?;
         match name.as_str() {
             "add" => {
@@ -153,11 +153,11 @@ impl JaxprEvalProvider for HostArrayEvalProvider {
             }
             "and" => {
                 require_args(&arrays, 2, &name)?;
-                single(binary(&arrays, BinOp::LogicalAnd)?)
+                single(binary(&arrays, BinOp::BitwiseAnd)?)
             }
             "or" => {
                 require_args(&arrays, 2, &name)?;
-                single(binary(&arrays, BinOp::LogicalOr)?)
+                single(binary(&arrays, BinOp::BitwiseOr)?)
             }
             "xor" => {
                 require_args(&arrays, 2, &name)?;
@@ -308,7 +308,7 @@ impl JaxprEvalProvider for HostArrayEvalProvider {
             }
             "not" => {
                 require_args(&arrays, 1, &name)?;
-                single(float_unary(&arrays, UnOp::LogicalNot)?)
+                single(float_unary(&arrays, UnOp::BitwiseNot)?)
             }
             "pow" => {
                 require_args(&arrays, 2, &name)?;
@@ -480,7 +480,7 @@ impl JaxprEvalProvider for HostArrayEvalProvider {
                         ))
                     })
                     .collect::<Result<_, CoreIrError>>()?;
-                let padding_value = scalar_as_f64(&arrays[1])?;
+                let padding_value = arrays[1].scalar_value().map_err(host_error)?;
                 single(reference::pad(&arrays[0], padding_value, &config).map_err(host_error)?)
             }
             "concatenate" => {
@@ -580,18 +580,6 @@ impl JaxprEvalProvider for HostArrayEvalProvider {
     }
 }
 
-fn scalar_as_f64(array: &HostArray) -> Result<f64, CoreIrError> {
-    match array.scalar_value().map_err(host_error)? {
-        HostScalar::Bool(flag) => Ok(if flag { 1.0 } else { 0.0 }),
-        HostScalar::I64(value) => Ok(value as f64),
-        HostScalar::U64(value) => Ok(value as f64),
-        HostScalar::F32(value) => Ok(f64::from(value)),
-        HostScalar::F64(value) => Ok(value),
-        HostScalar::C64(value) => Ok(f64::from(value.re)),
-        HostScalar::C128(value) => Ok(value.re),
-    }
-}
-
 fn host_iota(shape: &[BigInt], dtype: DType, dimension: BigInt) -> Result<HostArray, CoreIrError> {
     let shape: Vec<usize> = shape
         .iter()
@@ -656,14 +644,3 @@ fn host_select(which: &HostArray, cases: &[HostArray]) -> Result<HostArray, Core
 pub fn value_as_host_array(value: &CoreIrValue) -> Result<HostArray, CoreIrError> {
     as_array(value)
 }
-
-/// Build a provider error for unsupported avals.
-pub fn unsupported_aval(aval: &AbstractValueRef) -> CoreIrError {
-    provider_error(format!(
-        "host evaluation does not support aval {}",
-        aval.source_repr().unwrap_or_default()
-    ))
-}
-
-#[allow(dead_code)]
-fn unused_storage_marker(_: HostStorage) {}

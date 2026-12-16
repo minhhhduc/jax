@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use num_bigint::BigInt;
+use num_complex::Complex32;
 
 use jax::_src::core::{
     AbstractValueRef, Atom, CoreIrValue, Effects, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext,
@@ -142,6 +143,63 @@ fn run_unary(name: &str, value: f32) -> f32 {
     }
 }
 
+fn run_binary_typed(name: &str, dtype: DType, args: [CoreIrValue; 2]) -> HostArray {
+    let x = Var::new(aval(&[1], dtype));
+    let y = Var::new(aval(&[1], dtype));
+    let out = Var::new(aval(&[1], dtype));
+    let jaxpr = Jaxpr::new_normal(
+        &EmptyCtxProvider,
+        Vec::new(),
+        vec![x.clone(), y.clone()],
+        vec![Atom::Var(out.clone())],
+        vec![new_jaxpr_eqn(
+            vec![Atom::Var(x), Atom::Var(y)],
+            vec![out],
+            primitive_ref(name),
+            IndexMap::new(),
+            Effects::new(),
+            Some(new_source_info()),
+            ctx(),
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut provider = HostArrayEvalProvider;
+    let results = eval_jaxpr(&jaxpr, &[], &args, false, &mut provider).unwrap();
+    value_as_host_array(&results[0]).unwrap()
+}
+
+fn run_unary_typed(name: &str, dtype: DType, arg: CoreIrValue) -> HostArray {
+    let x = Var::new(aval(&[1], dtype));
+    let out = Var::new(aval(&[1], dtype));
+    let jaxpr = Jaxpr::new_normal(
+        &EmptyCtxProvider,
+        Vec::new(),
+        vec![x.clone()],
+        vec![Atom::Var(out.clone())],
+        vec![new_jaxpr_eqn(
+            vec![Atom::Var(x)],
+            vec![out],
+            primitive_ref(name),
+            IndexMap::new(),
+            Effects::new(),
+            Some(new_source_info()),
+            ctx(),
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut provider = HostArrayEvalProvider;
+    let results = eval_jaxpr(&jaxpr, &[], &[arg], false, &mut provider).unwrap();
+    value_as_host_array(&results[0]).unwrap()
+}
+
 #[test]
 fn arithmetic_and_unary_primitives_execute() {
     assert_eq!(run_binary("add", 3.0, 4.0), 7.0);
@@ -150,6 +208,92 @@ fn arithmetic_and_unary_primitives_execute() {
     assert_eq!(run_binary("div", 7.0, 2.0), 3.5);
     assert_eq!(run_binary("max", 3.0, 4.0), 4.0);
     assert_eq!(run_binary("min", 3.0, 4.0), 3.0);
+}
+
+#[test]
+fn bitwise_integer_and_boolean_primitives_execute() {
+    let six = || Arc::new(HostArray::from_vec_i32(vec![6])) as CoreIrValue;
+    let three = || Arc::new(HostArray::from_vec_i32(vec![3])) as CoreIrValue;
+    match run_binary_typed("and", DType::Int32, [six(), three()]).storage() {
+        jax::_src::host_array::HostStorage::I32(values) => assert_eq!(values, &vec![2]),
+        other => panic!("unexpected storage {:?}", other.dtype()),
+    }
+    match run_binary_typed("or", DType::Int32, [six(), three()]).storage() {
+        jax::_src::host_array::HostStorage::I32(values) => assert_eq!(values, &vec![7]),
+        other => panic!("unexpected storage {:?}", other.dtype()),
+    }
+    match run_unary_typed("not", DType::Int32, six()).storage() {
+        jax::_src::host_array::HostStorage::I32(values) => assert_eq!(values, &vec![-7]),
+        other => panic!("unexpected storage {:?}", other.dtype()),
+    }
+
+    let yes = || Arc::new(HostArray::from_vec_bool(vec![true])) as CoreIrValue;
+    let no = || Arc::new(HostArray::from_vec_bool(vec![false])) as CoreIrValue;
+    match run_binary_typed("and", DType::Bool, [yes(), no()]).storage() {
+        jax::_src::host_array::HostStorage::Bool(values) => assert_eq!(values, &vec![false]),
+        other => panic!("unexpected storage {:?}", other.dtype()),
+    }
+    match run_binary_typed("or", DType::Bool, [yes(), no()]).storage() {
+        jax::_src::host_array::HostStorage::Bool(values) => assert_eq!(values, &vec![true]),
+        other => panic!("unexpected storage {:?}", other.dtype()),
+    }
+    match run_unary_typed("not", DType::Bool, yes()).storage() {
+        jax::_src::host_array::HostStorage::Bool(values) => assert_eq!(values, &vec![false]),
+        other => panic!("unexpected storage {:?}", other.dtype()),
+    }
+}
+
+#[test]
+fn integer_division_truncates_toward_zero() {
+    let run = |lhs, rhs| {
+        jax::_src::lax_reference::div(
+            &HostArray::from_vec_i32(vec![lhs]),
+            &HostArray::from_vec_i32(vec![rhs]),
+        )
+        .unwrap()
+    };
+    for (lhs, rhs, expected) in [(-7, 2, -3), (7, -2, -3)] {
+        match run(lhs, rhs).storage() {
+            jax::_src::host_array::HostStorage::I32(values) => assert_eq!(values, &vec![expected]),
+            other => panic!("unexpected storage {:?}", other.dtype()),
+        }
+    }
+}
+
+#[test]
+fn pad_preserves_integer_precision_and_complex_values() {
+    let integer = jax::_src::lax_reference::pad(
+        &HostArray::from_vec_i64(vec![1]),
+        jax::_src::host_array::HostScalar::I64(i64::MAX),
+        &[(1, 1, 0)],
+    )
+    .unwrap();
+    match integer.storage() {
+        jax::_src::host_array::HostStorage::I64(values) => {
+            assert_eq!(values, &vec![i64::MAX, 1, i64::MAX])
+        }
+        other => panic!("unexpected storage {:?}", other.dtype()),
+    }
+
+    let complex = jax::_src::lax_reference::pad(
+        &HostArray::from_vec_c64(vec![Complex32::new(3.0, 4.0)]),
+        jax::_src::host_array::HostScalar::C64(Complex32::new(1.0, 2.0)),
+        &[(1, 1, 0)],
+    )
+    .unwrap();
+    match complex.storage() {
+        jax::_src::host_array::HostStorage::C64(values) => {
+            assert_eq!(
+                values,
+                &vec![
+                    Complex32::new(1.0, 2.0),
+                    Complex32::new(3.0, 4.0),
+                    Complex32::new(1.0, 2.0)
+                ]
+            )
+        }
+        other => panic!("unexpected storage {:?}", other.dtype()),
+    }
 }
 
 #[test]
