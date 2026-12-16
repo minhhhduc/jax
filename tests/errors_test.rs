@@ -173,3 +173,15 @@ fn traced_array_error_repr_uses_the_short_aval_form() {
         "traced array with shape f64[2,3]"
     );
 }
+
+#[test]
+fn jax_index_error_appends_the_error_page() {
+    let error = jax::_src::errors::jax_index_error("index 3 is out of bounds");
+    assert_eq!(error.class(), SourceErrorClass::JaxIndexError);
+    assert!(!error.class().is_type_error());
+    assert_eq!(
+        error.message(),
+        "index 3 is out of bounds\nSee \
+         https://docs.jax.dev/en/latest/101/errors.html#jax.errors.JAXIndexError"
+    );
+}

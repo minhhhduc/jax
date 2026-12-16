@@ -44,6 +44,14 @@ fn with_error_page(class_name: &str, message: String) -> String {
     format!("{message}\nSee {ERROR_PAGE}#{MODULE_NAME}.{class_name}")
 }
 
+/// Source `JAXIndexError`.
+pub fn jax_index_error(message: impl Into<String>) -> SourceError {
+    SourceError::new(
+        SourceErrorClass::JaxIndexError,
+        with_error_page("JAXIndexError", message.into()),
+    )
+}
+
 fn jax_type_error(class_name: &str, message: String) -> SourceError {
     SourceError::new(
         SourceErrorClass::JaxTypeError,
