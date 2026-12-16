@@ -549,7 +549,7 @@ fn bool_state_factory_preserves_source_order_metadata_and_lazy_validation() {
     );
     assert_eq!(
         config.option_help("jax_demo_flag").unwrap(),
-        "demo help This will be enabled by default in future versions of JAX, at which point all uses of the flag will be considered deprecated (following the `API compatibility policy <https://docs.jax.dev/en/latest/api_compatibility.html>`_)."
+        "demo help  This will be enabled by default in future versions of JAX, at which point all uses of the flag will be considered deprecated (following the `API compatibility policy <https://docs.jax.dev/en/latest/api_compatibility.html>`_)."
     );
     assert_eq!(
         config.option_extra_description("jax_demo_flag").unwrap(),
