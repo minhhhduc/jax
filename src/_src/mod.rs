@@ -18,6 +18,7 @@ pub mod hashable_array;
 pub mod host_array;
 pub mod indexing;
 pub mod interpreters;
+pub mod lax;
 pub mod lax_reference;
 pub mod lib;
 pub mod linear_util;
