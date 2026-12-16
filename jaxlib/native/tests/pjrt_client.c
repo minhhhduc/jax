@@ -106,6 +106,12 @@ static PJRT_Buffer* const* const* last_execute_argument_lists;
 static PJRT_Device* last_execute_device;
 static FixtureLoadedExecutable loaded_state;
 static FixtureExecutable executable_state;
+static PJRT_Buffer_Type executable_output_types[] = {
+    PJRT_Buffer_Type_S32, PJRT_Buffer_Type_F32};
+static const int64_t executable_output_dims[] = {2, 3, 4};
+static const size_t executable_output_dim_sizes[] = {2, 1};
+static const size_t executable_negative_output_dim_sizes[] = {1};
+static const int64_t executable_negative_output_dims[] = {-1};
 static struct PJRT_Buffer execute_buffers[8];
 static struct PJRT_Event execute_events[2];
 static const PJRT_Program* last_compile_program;
@@ -602,6 +608,62 @@ static PJRT_Error* fixture_executable_num_outputs(
   return NULL;
 }
 
+static PJRT_Error* fixture_executable_output_element_types(
+    PJRT_Executable_OutputElementTypes_Args* args) {
+  ++executable_metadata_calls;
+  if (args == NULL ||
+      args->struct_size < PJRT_Executable_OutputElementTypes_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT,
+                      "short executable output types args");
+  args->output_types = executable_output_types;
+  args->num_output_types = 2;
+  if (mode == 56)
+    return make_error(PJRT_Error_Code_INTERNAL, "executable output types failed");
+  if (mode == 57) args->output_types = NULL;
+  if (mode == 58) executable_output_types[0] = (PJRT_Buffer_Type)99;
+  if (mode == 63) {
+    args->output_types = NULL;
+    args->num_output_types = 0;
+  }
+  if (mode == 64)
+    args->output_types = (PJRT_Buffer_Type*)((const char*)executable_output_types + 1);
+  if (mode == 65) args->num_output_types = SIZE_MAX;
+  return NULL;
+}
+
+static PJRT_Error* fixture_executable_output_dimensions(
+    PJRT_Executable_OutputDimensions_Args* args) {
+  ++executable_metadata_calls;
+  if (args == NULL ||
+      args->struct_size < PJRT_Executable_OutputDimensions_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT,
+                      "short executable output dimensions args");
+  args->num_outputs = 2;
+  args->dims = executable_output_dims;
+  args->dim_sizes = executable_output_dim_sizes;
+  if (mode == 59)
+    return make_error(PJRT_Error_Code_INTERNAL,
+                      "executable output dimensions failed");
+  if (mode == 60) args->dim_sizes = NULL;
+  if (mode == 61) args->dims = NULL;
+  if (mode == 62) {
+    args->num_outputs = 1;
+    args->dims = executable_negative_output_dims;
+    args->dim_sizes = executable_negative_output_dim_sizes;
+  }
+  if (mode == 66) {
+    args->num_outputs = 0;
+    args->dims = NULL;
+    args->dim_sizes = NULL;
+  }
+  if (mode == 67)
+    args->dim_sizes = (const size_t*)((const char*)executable_output_dim_sizes + 1);
+  if (mode == 68) args->num_outputs = SIZE_MAX;
+  if (mode == 69)
+    args->dims = (const int64_t*)((const char*)executable_output_dims + 1);
+  return NULL;
+}
+
 static PJRT_Error* fixture_client_compile(PJRT_Client_Compile_Args* args) {
   ++compile_calls;
   if (args == NULL || args->struct_size < PJRT_Client_Compile_Args_STRUCT_SIZE)
@@ -691,6 +753,8 @@ static PJRT_Api api = {
     .PJRT_Executable_NumReplicas = fixture_executable_num_replicas,
     .PJRT_Executable_NumPartitions = fixture_executable_num_partitions,
     .PJRT_Executable_NumOutputs = fixture_executable_num_outputs,
+    .PJRT_Executable_OutputElementTypes = fixture_executable_output_element_types,
+    .PJRT_Executable_OutputDimensions = fixture_executable_output_dimensions,
     .PJRT_LoadedExecutable_Destroy = fixture_loaded_executable_destroy,
     .PJRT_LoadedExecutable_GetExecutable = fixture_loaded_executable_get_executable,
     .PJRT_LoadedExecutable_Execute = fixture_loaded_executable_execute,
@@ -727,6 +791,7 @@ EXPORT void pjrt_client_fixture_reset(void) {
   loaded_get_executable_calls = 0;
   executable_destroy_calls = 0;
   executable_metadata_calls = 0;
+  executable_output_types[0] = PJRT_Buffer_Type_S32;
   execute_calls = 0;
   buffer_destroy_calls = 0;
   event_destroy_calls = 0;
@@ -927,6 +992,12 @@ EXPORT size_t pjrt_client_fixture_executable_num_partitions_slot_offset(void) {
 EXPORT size_t pjrt_client_fixture_executable_num_outputs_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_Executable_NumOutputs);
 }
+EXPORT size_t pjrt_client_fixture_executable_output_element_types_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Executable_OutputElementTypes);
+}
+EXPORT size_t pjrt_client_fixture_executable_output_dimensions_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Executable_OutputDimensions);
+}
 EXPORT size_t pjrt_client_fixture_execute_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_LoadedExecutable_Execute);
 }
@@ -987,6 +1058,12 @@ EXPORT size_t pjrt_client_fixture_executable_num_partitions_args_size(void) {
 }
 EXPORT size_t pjrt_client_fixture_executable_num_outputs_args_size(void) {
   return PJRT_Executable_NumOutputs_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_executable_output_element_types_args_size(void) {
+  return PJRT_Executable_OutputElementTypes_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_executable_output_dimensions_args_size(void) {
+  return PJRT_Executable_OutputDimensions_Args_STRUCT_SIZE;
 }
 EXPORT size_t pjrt_client_fixture_execute_options_size(void) {
   return PJRT_ExecuteOptions_STRUCT_SIZE;

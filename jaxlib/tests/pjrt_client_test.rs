@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use jaxlib::pjrt_buffer::PJRT_Buffer;
+use jaxlib::pjrt_buffer::{PJRT_Buffer, PjrtBufferError, PjrtBufferType};
 use jaxlib::pjrt_c_api::PJRT_Api;
 use jaxlib::pjrt_client::*;
 use jaxlib::pjrt_executable::*;
@@ -1919,6 +1919,185 @@ fn loaded_executable_metadata_prevalidates_slots_and_ignores_native_error_output
     drop(loaded);
     client.destroy();
     loader.close().unwrap();
+}
+
+#[test]
+fn executable_output_metadata_copies_types_shapes_and_validates_slots() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    assert_eq!(PJRT_EXECUTABLE_OUTPUT_ELEMENT_TYPES_ARGS_SIZE, 40);
+    assert_eq!(PJRT_EXECUTABLE_OUTPUT_DIMENSIONS_ARGS_SIZE, 48);
+    assert_eq!(
+        fixture_size(
+            &fixture,
+            "pjrt_client_fixture_executable_output_element_types_slot_offset"
+        ),
+        PJRT_EXECUTABLE_OUTPUT_ELEMENT_TYPES_SLOT_OFFSET
+    );
+    assert_eq!(
+        fixture_size(
+            &fixture,
+            "pjrt_client_fixture_executable_output_dimensions_slot_offset"
+        ),
+        PJRT_EXECUTABLE_OUTPUT_DIMENSIONS_SLOT_OFFSET
+    );
+    assert_eq!(
+        fixture_size(
+            &fixture,
+            "pjrt_client_fixture_executable_output_element_types_args_size"
+        ),
+        PJRT_EXECUTABLE_OUTPUT_ELEMENT_TYPES_ARGS_SIZE
+    );
+    assert_eq!(
+        fixture_size(
+            &fixture,
+            "pjrt_client_fixture_executable_output_dimensions_args_size"
+        ),
+        PJRT_EXECUTABLE_OUTPUT_DIMENSIONS_ARGS_SIZE
+    );
+
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    let executable = loaded.get_executable().unwrap();
+    assert_eq!(
+        executable.output_element_types().unwrap(),
+        vec![PjrtBufferType::S32, PjrtBufferType::F32]
+    );
+    assert_eq!(
+        executable.output_dimensions().unwrap(),
+        vec![vec![2, 3], vec![4]]
+    );
+    drop(executable);
+    drop(loaded);
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn executable_output_metadata_rejects_foreign_pointer_count_and_enum_errors() {
+    for mode in [56, 57, 58, 59, 60, 61] {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let (_code, _format, program) = compile_program();
+        let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+        let executable = loaded.get_executable().unwrap();
+        let error = if mode <= 58 {
+            executable.output_element_types().unwrap_err()
+        } else {
+            executable.output_dimensions().unwrap_err()
+        };
+        match mode {
+            56 | 59 => assert!(matches!(error, PjrtExecutableError::Client(_))),
+            57 => assert!(matches!(
+                error,
+                PjrtExecutableError::InvalidOutput {
+                    operation: "executable_output_element_types",
+                    ..
+                }
+            )),
+            58 => assert!(matches!(
+                error,
+                PjrtExecutableError::Buffer(PjrtBufferError::InvalidElementType { .. })
+            )),
+            60 => assert!(matches!(
+                error,
+                PjrtExecutableError::InvalidOutput {
+                    operation: "executable_output_dimensions",
+                    ..
+                }
+            )),
+            61 => assert!(matches!(error, PjrtExecutableError::Buffer(_))),
+            _ => unreachable!(),
+        }
+        drop(executable);
+        drop(loaded);
+        client.destroy();
+        loader.close().unwrap();
+    }
+}
+
+#[test]
+fn executable_output_metadata_accepts_zero_outputs_and_rejects_bad_ranges() {
+    for mode in [63, 64, 65] {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let (_code, _format, program) = compile_program();
+        let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+        let executable = loaded.get_executable().unwrap();
+        let result = executable.output_element_types();
+        if mode == 63 {
+            assert!(result.unwrap().is_empty());
+        } else if mode == 69 {
+            assert!(matches!(
+                result.unwrap_err(),
+                PjrtExecutableError::Buffer(_)
+            ));
+        } else {
+            assert!(matches!(
+                result.unwrap_err(),
+                PjrtExecutableError::InvalidOutput {
+                    operation: "executable_output_element_types",
+                    ..
+                }
+            ));
+        }
+        drop(executable);
+        drop(loaded);
+        client.destroy();
+        loader.close().unwrap();
+    }
+
+    for mode in [62, 66, 67, 68, 69] {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let (_code, _format, program) = compile_program();
+        let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+        let executable = loaded.get_executable().unwrap();
+        let result = executable.output_dimensions();
+        if mode == 62 {
+            assert_eq!(result.unwrap(), vec![vec![-1]]);
+        } else if mode == 66 {
+            assert!(result.unwrap().is_empty());
+        } else if mode == 69 {
+            assert!(matches!(
+                result.unwrap_err(),
+                PjrtExecutableError::Buffer(_)
+            ));
+        } else {
+            assert!(matches!(
+                result.unwrap_err(),
+                PjrtExecutableError::InvalidOutput {
+                    operation: "executable_output_dimensions",
+                    ..
+                }
+            ));
+        }
+        drop(executable);
+        drop(loaded);
+        client.destroy();
+        loader.close().unwrap();
+    }
 }
 
 #[test]
