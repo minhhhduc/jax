@@ -12,6 +12,8 @@ use std::sync::{Arc, OnceLock};
 use jaxlib::config::{ConfigApiError, ConfigLibrary, ConfigValue, SnapshotKind};
 use num_bigint::{BigInt, BigUint};
 
+use crate::_src::tree_util::PyTreeTuple;
+
 use super::super::deprecations::python_float_repr;
 use super::{
     ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
@@ -41,6 +43,7 @@ enum ValueKind {
     Bool(bool),
     Integer(BigInt),
     Float(f64),
+    EmptyTuple,
     String(String),
     Explicit(ExplicitX64Mode),
     Promotion(NumpyDtypePromotion),
@@ -69,6 +72,16 @@ impl NativeConfigValue {
             value: ConfigValue::new(value.clone()),
             kind: ValueKind::String(value),
         }
+    }
+
+    pub fn empty_tuple() -> Self {
+        static EMPTY: OnceLock<NativeConfigValue> = OnceLock::new();
+        EMPTY
+            .get_or_init(|| Self {
+                value: ConfigValue::new(PyTreeTuple::default()),
+                kind: ValueKind::EmptyTuple,
+            })
+            .clone()
     }
 
     pub fn identity(&self) -> *const jaxlib::config::JaxConfigValue {
@@ -100,6 +113,15 @@ impl NativeConfigValue {
                 value,
                 kind: ValueKind::Float(payload),
             });
+        }
+        if let Some(payload) = value.payload::<PyTreeTuple>() {
+            if payload.0.is_empty() {
+                return Ok(Self {
+                    value,
+                    kind: ValueKind::EmptyTuple,
+                });
+            }
+            return Err(NativeConfigError::UnsupportedValue);
         }
         let string_payload = value.payload::<String>().cloned();
         if let Some(payload) = string_payload {
@@ -239,6 +261,21 @@ impl TryFrom<NativeConfigValue> for f64 {
     }
 }
 
+impl TryFrom<NativeConfigValue> for PyTreeTuple {
+    type Error = NativeValueCodecError;
+
+    fn try_from(value: NativeConfigValue) -> Result<Self, NativeValueCodecError> {
+        value
+            .value
+            .payload::<PyTreeTuple>()
+            .filter(|tuple| tuple.0.is_empty())
+            .cloned()
+            .ok_or(NativeValueCodecError(
+                "native config value is not empty tuple",
+            ))
+    }
+}
+
 impl TryFrom<NativeConfigValue> for ExplicitX64Mode {
     type Error = NativeValueCodecError;
 
@@ -276,6 +313,7 @@ impl SourceTruthiness for NativeConfigValue {
             ValueKind::Bool(value) => Ok(*value),
             ValueKind::Integer(value) => Ok(value != &BigInt::from(0_u8)),
             ValueKind::Float(value) => Ok(*value != 0.0),
+            ValueKind::EmptyTuple => Ok(false),
             ValueKind::String(value) => Ok(!value.is_empty()),
             ValueKind::Explicit(_) | ValueKind::Promotion(_) => Ok(true),
         }
@@ -290,6 +328,7 @@ impl SourceNumericValue for NativeConfigValue {
                 SourceNumericInput::Integer
             }
             ValueKind::Float(_) => SourceNumericInput::Float,
+            ValueKind::EmptyTuple => SourceNumericInput::Other,
             ValueKind::String(_) | ValueKind::Promotion(_) => SourceNumericInput::Other,
         }
     }
@@ -311,6 +350,10 @@ impl SourceNumericValue for NativeConfigValue {
             ValueKind::Float(value) => Ok(SourceNumericDiagnostic {
                 repr: python_float_repr(*value),
                 type_name: "<class 'float'>".to_owned(),
+            }),
+            ValueKind::EmptyTuple => Ok(SourceNumericDiagnostic {
+                repr: "()".to_owned(),
+                type_name: "<class 'tuple'>".to_owned(),
             }),
             ValueKind::String(value) => Ok(SourceNumericDiagnostic {
                 repr: value.clone(),
@@ -347,6 +390,7 @@ impl SourceStringValue for NativeConfigValue {
             ValueKind::Bool(_)
             | ValueKind::Integer(_)
             | ValueKind::Float(_)
+            | ValueKind::EmptyTuple
             | ValueKind::Explicit(_) => SourceStringInput::Other,
         }
     }
@@ -379,6 +423,10 @@ impl SourceEnumValue<ExplicitX64Mode> for NativeConfigValue {
             ValueKind::Float(value) => SourceEnumInput::Other {
                 repr: python_float_repr(*value),
                 type_name: "<class 'float'>".to_owned(),
+            },
+            ValueKind::EmptyTuple => SourceEnumInput::Other {
+                repr: "()".to_owned(),
+                type_name: "<class 'tuple'>".to_owned(),
             },
             ValueKind::Promotion(value) => SourceEnumInput::String(match value {
                 NumpyDtypePromotion::Standard => "standard".to_owned(),
@@ -414,6 +462,10 @@ impl SourceEnumValue<NumpyDtypePromotion> for NativeConfigValue {
             ValueKind::Float(value) => SourceEnumInput::Other {
                 repr: python_float_repr(*value),
                 type_name: "<class 'float'>".to_owned(),
+            },
+            ValueKind::EmptyTuple => SourceEnumInput::Other {
+                repr: "()".to_owned(),
+                type_name: "<class 'tuple'>".to_owned(),
             },
             ValueKind::Explicit(value) => SourceEnumInput::Other {
                 repr: match value {
