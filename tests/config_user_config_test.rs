@@ -43,6 +43,13 @@ struct Provider {
     inner: Mutex<Inner>,
     fail_swap: AtomicBool,
     fail_set_local: AtomicBool,
+    swap_callback: Mutex<Option<Box<dyn Fn() + Send + Sync>>>,
+}
+
+impl Provider {
+    fn set_swap_callback(&self, callback: Option<Box<dyn Fn() + Send + Sync>>) {
+        *self.swap_callback.lock().unwrap() = callback;
+    }
 }
 
 impl NativeConfigProvider for Provider {
@@ -134,9 +141,16 @@ impl NativeConfigProvider for Provider {
         if self.fail_swap.load(Ordering::SeqCst) {
             return Err(ProviderError("swap_local failed"));
         }
-        let mut inner = self.inner.lock().unwrap();
-        let previous = inner.local.remove(&id).unwrap_or(NativeSlot::Unset);
-        inner.local.insert(id, value);
+        let previous = {
+            let mut inner = self.inner.lock().unwrap();
+            let previous = inner.local.remove(&id).unwrap_or(NativeSlot::Unset);
+            inner.local.insert(id, value);
+            previous
+        };
+        let callback = self.swap_callback.lock().unwrap().take();
+        if let Some(callback) = callback {
+            callback();
+        }
         Ok(previous)
     }
 
@@ -216,8 +230,8 @@ fn user_config_registers_directly_delegates_and_aliases() {
 fn user_context_reenters_overwrites_previous_and_does_not_drop_restore() {
     let provider = provider();
     let config = make_user_context!(Arc::clone(&provider), Value::new("default")).unwrap();
-    let mut first = config.call(Value::new("first"));
-    let mut second = config.call(Value::new("second"));
+    let first = config.call(Value::new("first"));
+    let second = config.call(Value::new("second"));
 
     let before_enter = first.exit().unwrap_err();
     assert!(matches!(before_enter, ConfigError::UserContextNotEntered));
@@ -236,17 +250,45 @@ fn user_context_reenters_overwrites_previous_and_does_not_drop_restore() {
     first.exit().unwrap();
     assert_eq!(config.value().unwrap(), Value::new("second"));
 
-    let mut dropped = config.call(Value::new("retained"));
+    let dropped = config.call(Value::new("retained"));
     dropped.enter().unwrap();
     drop(dropped);
     assert_eq!(config.value().unwrap(), Value::new("retained"));
 }
 
 #[test]
+fn context_aliases_share_previous_and_swap_callback_can_reenter() {
+    let provider = provider();
+    let config = make_user_context!(Arc::clone(&provider), Value::new("default")).unwrap();
+    let context = config.call(Value::new("outer"));
+    let alias = context.clone();
+
+    context.enter().unwrap();
+    alias.enter().unwrap();
+    alias.exit().unwrap();
+    assert_eq!(config.value().unwrap(), Value::new("outer"));
+    context.exit().unwrap();
+    assert_eq!(config.value().unwrap(), Value::new("outer"));
+
+    let reentrant = config.call(Value::new("reentrant"));
+    let callback_context = reentrant.clone();
+    let callback_calls = Arc::new(AtomicUsize::new(0));
+    let callback_calls_in_callback = Arc::clone(&callback_calls);
+    provider.set_swap_callback(Some(Box::new(move || {
+        callback_calls_in_callback.fetch_add(1, Ordering::SeqCst);
+        callback_context.enter().unwrap();
+    })));
+    reentrant.enter().unwrap();
+    assert_eq!(callback_calls.load(Ordering::SeqCst), 1);
+    reentrant.exit().unwrap();
+    assert_eq!(config.value().unwrap(), Value::new("outer"));
+}
+
+#[test]
 fn user_context_preserves_provider_errors_without_classifying_them() {
     let provider = provider();
     let config = make_user_context(Arc::clone(&provider), Value::new("default")).unwrap();
-    let mut context = config.call(Value::new("new"));
+    let context = config.call(Value::new("new"));
     provider.fail_swap.store(true, Ordering::SeqCst);
     let error = context.enter().unwrap_err();
     assert!(matches!(

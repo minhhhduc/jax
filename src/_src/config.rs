@@ -544,10 +544,12 @@ impl<P: NativeConfigProvider> UserConfig<P> {
 
     pub fn call(&self, new_value: P::Value) -> UserContext<P> {
         UserContext {
-            provider: Arc::clone(&self.provider),
-            id: self.id,
-            new_value,
-            previous: None,
+            inner: Arc::new(UserContextInner {
+                provider: Arc::clone(&self.provider),
+                id: self.id,
+                new_value,
+                previous: Mutex::new(None),
+            }),
         }
     }
 }
@@ -559,30 +561,59 @@ pub fn make_user_context<P: NativeConfigProvider>(
     UserConfig::new(provider, default)
 }
 
-pub struct UserContext<P: NativeConfigProvider> {
+struct UserContextInner<P: NativeConfigProvider> {
     provider: Arc<P>,
     id: P::Id,
     new_value: P::Value,
-    previous: Option<NativeSlot<P::Value>>,
+    previous: Mutex<Option<Arc<NativeSlot<P::Value>>>>,
+}
+
+pub struct UserContext<P: NativeConfigProvider> {
+    inner: Arc<UserContextInner<P>>,
+}
+
+impl<P: NativeConfigProvider> Clone for UserContext<P> {
+    fn clone(&self) -> Self {
+        Self {
+            inner: Arc::clone(&self.inner),
+        }
+    }
 }
 
 impl<P: NativeConfigProvider> UserContext<P> {
-    pub fn enter(&mut self) -> Result<(), ConfigError<P::Error>> {
+    pub fn enter(&self) -> Result<(), ConfigError<P::Error>> {
+        let new_value = self.inner.new_value.clone();
         let previous = self
+            .inner
             .provider
-            .swap_local(self.id, NativeSlot::Value(self.new_value.clone()))
+            .swap_local(self.inner.id, NativeSlot::Value(new_value))
             .map_err(ConfigError::Provider)?;
-        self.previous = Some(previous);
+        let old_previous = self
+            .inner
+            .previous
+            .lock()
+            .expect("user context previous value poisoned")
+            .replace(Arc::new(previous));
+        drop(old_previous);
         Ok(())
     }
 
-    pub fn exit(&mut self) -> Result<(), ConfigError<P::Error>> {
+    pub fn exit(&self) -> Result<(), ConfigError<P::Error>> {
         let previous = self
+            .inner
             .previous
-            .clone()
+            .lock()
+            .expect("user context previous value poisoned")
+            .as_ref()
+            .cloned()
             .ok_or(ConfigError::UserContextNotEntered)?;
-        self.provider
-            .set_local(self.id, previous)
+        let previous = match previous.as_ref() {
+            NativeSlot::Unset => NativeSlot::Unset,
+            NativeSlot::Value(value) => NativeSlot::Value(value.clone()),
+        };
+        self.inner
+            .provider
+            .set_local(self.inner.id, previous)
             .map_err(ConfigError::Provider)
     }
 }
