@@ -7,7 +7,7 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use num_bigint::BigInt;
 
@@ -2099,4 +2099,112 @@ pub fn check_and_canonicalize_user_dtype(
             Ok(DynDType::Builtin(canonical))
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// Weak scalar types and dtype/weak-type projection
+// ---------------------------------------------------------------------------
+
+/// Source `_registered_weak_types`.
+static REGISTERED_WEAK_TYPES: LazyLock<Mutex<HashSet<std::any::TypeId>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Source `_types_whose_dtype_should_not_be_canonicalized`.
+static NON_CANONICALIZED_TYPES: LazyLock<Mutex<HashSet<std::any::TypeId>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Source `register_weak_scalar_type`.
+pub fn register_weak_scalar_type<T: 'static>() {
+    REGISTERED_WEAK_TYPES
+        .lock()
+        .expect("weak scalar type registry lock poisoned")
+        .insert(std::any::TypeId::of::<T>());
+}
+
+/// Source `register_type_whose_dtype_should_not_be_canonicalized`.
+pub fn register_type_whose_dtype_should_not_be_canonicalized<T: 'static>() {
+    NON_CANONICALIZED_TYPES
+        .lock()
+        .expect("non-canonicalized type registry lock poisoned")
+        .insert(std::any::TypeId::of::<T>());
+}
+
+/// Whether a type was registered through
+/// `register_type_whose_dtype_should_not_be_canonicalized`.
+pub fn dtype_should_not_be_canonicalized(type_id: std::any::TypeId) -> bool {
+    NON_CANONICALIZED_TYPES
+        .lock()
+        .expect("non-canonicalized type registry lock poisoned")
+        .contains(&type_id)
+}
+
+fn default_weak_scalar_type(type_id: std::any::TypeId) -> bool {
+    // Source `_weak_types = [int, float, complex]` mapped to the port's host
+    // scalar representations.
+    type_id == std::any::TypeId::of::<i64>()
+        || type_id == std::any::TypeId::of::<i32>()
+        || type_id == std::any::TypeId::of::<u64>()
+        || type_id == std::any::TypeId::of::<usize>()
+        || type_id == std::any::TypeId::of::<num_bigint::BigInt>()
+        || type_id == std::any::TypeId::of::<f64>()
+}
+
+/// Source `is_weakly_typed`.
+pub fn is_weakly_typed(value: &crate::_src::core::CoreIrValue) -> bool {
+    let type_id = (&**value as &dyn std::any::Any).type_id();
+    if default_weak_scalar_type(type_id)
+        || REGISTERED_WEAK_TYPES
+            .lock()
+            .expect("weak scalar type registry lock poisoned")
+            .contains(&type_id)
+    {
+        return true;
+    }
+    if let Some(aval) =
+        (&**value as &dyn std::any::Any).downcast_ref::<crate::_src::core::AbstractValueRef>()
+    {
+        return aval.weak_type().unwrap_or(false);
+    }
+    if let Some(reference) =
+        (&**value as &dyn std::any::Any).downcast_ref::<crate::_src::core::Ref>()
+    {
+        return reference.aval().weak_type().unwrap_or(false);
+    }
+    false
+}
+
+fn python_scalar_value_type(type_id: std::any::TypeId) -> bool {
+    // Source `python_scalar_types = {bool, int, float, complex}`.
+    type_id == std::any::TypeId::of::<bool>() || default_weak_scalar_type(type_id)
+}
+
+/// Source `is_weakly_typed_scalar`.
+pub fn is_weakly_typed_scalar(value: &crate::_src::core::CoreIrValue) -> bool {
+    if let Some(aval) =
+        (&**value as &dyn std::any::Any).downcast_ref::<crate::_src::core::AbstractValueRef>()
+    {
+        if let Some(comparison) = aval.comparison() {
+            return comparison.weak_type && comparison.shape.is_empty();
+        }
+        return aval.weak_type().unwrap_or(false);
+    }
+    python_scalar_value_type((&**value as &dyn std::any::Any).type_id())
+}
+
+/// Source `_dtype_and_weaktype`.
+pub fn dtype_and_weaktype(
+    value: &crate::_src::core::CoreIrValue,
+) -> Result<(DType, bool), crate::_src::core::SourceError> {
+    let aval = crate::_src::core::typeof_value(value)?;
+    let shaped = match aval.ref_parts() {
+        Some((inner, _)) => inner,
+        None => aval,
+    };
+    let comparison = shaped.comparison().ok_or_else(|| {
+        crate::_src::core::SourceError::new(
+            crate::_src::core::SourceErrorClass::TypeError,
+            "dtype_and_weaktype requires a shaped aval",
+        )
+    })?;
+    Ok((comparison.dtype, is_weakly_typed(value)))
 }
