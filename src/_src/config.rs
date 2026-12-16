@@ -179,6 +179,8 @@ pub type GlobalHook<P> =
     Arc<dyn Fn(<P as NativeConfigProvider>::Value) -> Result<(), ConfigHookError>>;
 pub type ThreadHook<P> =
     Arc<dyn Fn(Option<<P as NativeConfigProvider>::Value>) -> Result<(), ConfigHookError>>;
+pub type BoolValidator<P> =
+    Arc<dyn Fn(&<P as NativeConfigProvider>::Value) -> Result<(), ConfigParseError>>;
 pub type ConfigValues<P> = Vec<(String, <P as NativeConfigProvider>::Value)>;
 
 impl<P, T> NativeConfigCodec<P, T> for T
@@ -426,6 +428,9 @@ struct Registry<P: NativeConfigProvider> {
     entries: HashMap<String, Arc<dyn EntryOps<P>>>,
     order: Vec<String>,
     metadata: HashMap<String, ConfigMetadata>,
+    option_type: HashMap<String, String>,
+    option_help: HashMap<String, String>,
+    option_extra_description: HashMap<String, String>,
     contextmanager_flags: HashSet<String>,
 }
 
@@ -435,6 +440,9 @@ impl<P: NativeConfigProvider> Registry<P> {
             entries: HashMap::new(),
             order: Vec::new(),
             metadata: HashMap::new(),
+            option_type: HashMap::new(),
+            option_help: HashMap::new(),
+            option_extra_description: HashMap::new(),
             contextmanager_flags: HashSet::new(),
         }
     }
@@ -458,18 +466,41 @@ impl<P: NativeConfigProvider> Config<P> {
         default: P::Value,
         options: StateOptions<P>,
     ) -> Result<State<P>, ConfigError<P::Error>> {
+        self.register_state_impl(name, default, options, true, true)
+    }
+
+    fn register_state_raw_default(
+        &self,
+        name: impl Into<String>,
+        default: P::Value,
+        options: StateOptions<P>,
+    ) -> Result<State<P>, ConfigError<P::Error>> {
+        self.register_state_impl(name, default, options, false, false)
+    }
+
+    fn register_state_impl(
+        &self,
+        name: impl Into<String>,
+        default: P::Value,
+        options: StateOptions<P>,
+        parse_default: bool,
+        check_duplicate_before: bool,
+    ) -> Result<State<P>, ConfigError<P::Error>> {
         let name = name.into();
-        if self
-            .registry
-            .lock()
-            .expect("config registry poisoned")
-            .entries
-            .contains_key(&name)
-        {
+        let mut registry = self.registry.lock().expect("config registry poisoned");
+        if check_duplicate_before && registry.entries.contains_key(&name) {
             return Err(ConfigError::DuplicateOption(name));
         }
+        if options.contextmanager_flag {
+            registry.contextmanager_flags.insert(name.clone());
+        }
+        drop(registry);
         let parser = options.parser.unwrap_or_else(|| Arc::new(Ok));
-        let parsed_default = parser(default).map_err(ConfigError::Parse)?;
+        let parsed_default = if parse_default {
+            parser(default).map_err(ConfigError::Parse)?
+        } else {
+            default
+        };
         let id = self
             .provider
             .register(&name, parsed_default.clone(), options.metadata)
@@ -500,9 +531,6 @@ impl<P: NativeConfigProvider> Config<P> {
         }
         registry.order.push(name.clone());
         registry.metadata.insert(name.clone(), options.metadata);
-        if options.contextmanager_flag {
-            registry.contextmanager_flags.insert(name.clone());
-        }
         registry.entries.insert(name, state.inner.clone());
         Ok(state)
     }
@@ -559,6 +587,53 @@ impl<P: NativeConfigProvider> Config<P> {
             .get(name)
             .copied()
             .ok_or_else(|| ConfigError::UnknownOption(name.to_owned()))
+    }
+
+    /// Source option help retained by the bounded registry adapter.
+    pub fn option_help(&self, name: &str) -> Result<String, ConfigError<P::Error>> {
+        self.registry
+            .lock()
+            .expect("config registry poisoned")
+            .option_help
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ConfigError::UnknownOption(name.to_owned()))
+    }
+
+    pub fn option_type(&self, name: &str) -> Result<String, ConfigError<P::Error>> {
+        self.registry
+            .lock()
+            .expect("config registry poisoned")
+            .option_type
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ConfigError::UnknownOption(name.to_owned()))
+    }
+
+    /// Source option extra description retained by the bounded registry adapter.
+    pub fn option_extra_description(&self, name: &str) -> Result<String, ConfigError<P::Error>> {
+        self.registry
+            .lock()
+            .expect("config registry poisoned")
+            .option_extra_description
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ConfigError::UnknownOption(name.to_owned()))
+    }
+
+    fn record_option_metadata(
+        &self,
+        name: &str,
+        option_type: String,
+        help: String,
+        extra_description: String,
+    ) {
+        let mut registry = self.registry.lock().expect("config registry poisoned");
+        registry.option_type.insert(name.to_owned(), option_type);
+        registry.option_help.insert(name.to_owned(), help);
+        registry
+            .option_extra_description
+            .insert(name.to_owned(), extra_description);
     }
 
     pub fn jit_configs(&self) -> Result<Vec<P::Value>, ConfigError<P::Error>> {
@@ -1059,6 +1134,14 @@ pub trait SourceTruthiness {
     fn source_truthy(&self) -> Result<bool, ConfigParseError>;
 }
 
+/// Provider-facing optional bool protocol used by `optional_bool_state`.
+/// Implementations preserve the original provider value for `None` rather
+/// than manufacturing a second native representation.
+pub trait SourceOptionalBoolValue {
+    fn source_optional_truthy(&self) -> Result<Option<bool>, ConfigParseError>;
+    fn source_none() -> Self;
+}
+
 impl SourceTruthiness for bool {
     fn source_truthy(&self) -> Result<bool, ConfigParseError> {
         Ok(*self)
@@ -1075,6 +1158,174 @@ where
     P::Value: SourceTruthiness + From<bool>,
 {
     Ok(P::Value::from(value.source_truthy()?))
+}
+
+pub fn bool_state_parser_with_validator<P>(
+    value: P::Value,
+    validator: Option<&BoolValidator<P>>,
+) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceTruthiness + From<bool>,
+{
+    if let Some(validator) = validator {
+        validator(&value)?;
+    }
+    bool_state_parser::<P>(value)
+}
+
+pub fn optional_bool_state_parser_with_validator<P>(
+    value: P::Value,
+    validator: Option<&BoolValidator<P>>,
+) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceOptionalBoolValue + From<bool>,
+{
+    if let Some(validator) = validator {
+        validator(&value)?;
+    }
+    match value.source_optional_truthy()? {
+        None => Ok(value),
+        Some(value) => Ok(P::Value::from(value)),
+    }
+}
+
+const UPGRADE_BOOL_HELP: &str = concat!(
+    " This will be enabled by default in future versions of JAX, at which point all uses ",
+    "of the flag will be considered deprecated (following the `API compatibility policy ",
+    "<https://docs.jax.dev/en/latest/api_compatibility.html>`_)."
+);
+const UPGRADE_BOOL_EXTRA_DESCRIPTION: &str = " (transient)";
+
+pub struct BoolStateOptions<P: NativeConfigProvider> {
+    pub update_global_hook: Option<GlobalHook<P>>,
+    pub update_thread_local_hook: Option<ThreadHook<P>>,
+    pub upgrade: bool,
+    pub extra_description: String,
+    pub include_in_jit_key: bool,
+    pub include_in_trace_context: bool,
+    pub include_in_jaxpr_eqn_ctx: bool,
+    pub validator: Option<BoolValidator<P>>,
+}
+
+impl<P: NativeConfigProvider> Default for BoolStateOptions<P> {
+    fn default() -> Self {
+        Self {
+            update_global_hook: None,
+            update_thread_local_hook: None,
+            upgrade: false,
+            extra_description: String::new(),
+            include_in_jit_key: false,
+            include_in_trace_context: false,
+            include_in_jaxpr_eqn_ctx: false,
+            validator: None,
+        }
+    }
+}
+
+/// Source `bool_state` factory over the injected configuration provider.
+///
+/// Environment lookup and name normalization follow the source order. The
+/// constructor default is registered without invoking the update parser;
+/// validators are applied only to later updates and context-manager values.
+pub fn bool_state<P, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: bool,
+    help: impl Into<String>,
+    lookup: L,
+    options: BoolStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool> + SourceTruthiness,
+    L: Fn(&str) -> Option<String>,
+{
+    let original_name = name.into();
+    let environment_name = original_name.to_uppercase();
+    let default = bool_env_from(&environment_name, default, &lookup).map_err(ConfigError::Parse)?;
+    let name = original_name.to_lowercase();
+    let mut help = help.into();
+    let mut extra_description = options.extra_description;
+    if options.upgrade {
+        help.push_str(UPGRADE_BOOL_HELP);
+        extra_description.push_str(UPGRADE_BOOL_EXTRA_DESCRIPTION);
+    }
+    let validator = options.validator.clone();
+    let state = config.register_state_raw_default(
+        name.clone(),
+        P::Value::from(default),
+        StateOptions {
+            parser: Some(Arc::new(move |value| {
+                bool_state_parser_with_validator::<P>(value, validator.as_ref())
+            })),
+            global_hook: options.update_global_hook,
+            thread_local_hook: options.update_thread_local_hook,
+            default_context_manager_value: Some(P::Value::from(true)),
+            contextmanager_flag: true,
+            metadata: ConfigMetadata {
+                include_in_jit_key: options.include_in_jit_key,
+                include_in_trace_context: options.include_in_trace_context,
+                include_in_jaxpr_eqn_ctx: options.include_in_jaxpr_eqn_ctx,
+            },
+        },
+    )?;
+    config.record_option_metadata(&name, "bool".into(), help, extra_description);
+    Ok(state)
+}
+
+/// Optional variant of [`bool_state`], preserving a provider's native `None`.
+pub fn optional_bool_state<P, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: Option<bool>,
+    help: impl Into<String>,
+    lookup: L,
+    options: BoolStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool> + SourceOptionalBoolValue,
+    L: Fn(&str) -> Option<String>,
+{
+    let original_name = name.into();
+    let environment_name = original_name.to_uppercase();
+    let default = match default {
+        Some(default) => {
+            Some(bool_env_from(&environment_name, default, &lookup).map_err(ConfigError::Parse)?)
+        }
+        None => None,
+    };
+    let name = original_name.to_lowercase();
+    let mut help = help.into();
+    let mut extra_description = options.extra_description;
+    if options.upgrade {
+        help.push_str(UPGRADE_BOOL_HELP);
+        extra_description.push_str(UPGRADE_BOOL_EXTRA_DESCRIPTION);
+    }
+    let validator = options.validator.clone();
+    let native_default = default.map_or_else(P::Value::source_none, P::Value::from);
+    let state = config.register_state_raw_default(
+        name.clone(),
+        native_default,
+        StateOptions {
+            parser: Some(Arc::new(move |value| {
+                optional_bool_state_parser_with_validator::<P>(value, validator.as_ref())
+            })),
+            global_hook: options.update_global_hook,
+            thread_local_hook: options.update_thread_local_hook,
+            default_context_manager_value: Some(P::Value::from(true)),
+            contextmanager_flag: true,
+            metadata: ConfigMetadata {
+                include_in_jit_key: options.include_in_jit_key,
+                include_in_trace_context: options.include_in_trace_context,
+                include_in_jaxpr_eqn_ctx: options.include_in_jaxpr_eqn_ctx,
+            },
+        },
+    )?;
+    config.record_option_metadata(&name, "bool".into(), help, extra_description);
+    Ok(state)
 }
 
 /// Source-level classification used by the numeric config-state parsers.
