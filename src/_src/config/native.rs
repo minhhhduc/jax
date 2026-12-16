@@ -339,7 +339,11 @@ impl SourceStringValue for NativeConfigValue {
     fn source_string_input(&self) -> SourceStringInput {
         match &self.kind {
             ValueKind::None => SourceStringInput::None,
-            ValueKind::String(_) | ValueKind::Promotion(_) => SourceStringInput::String,
+            ValueKind::String(value) => SourceStringInput::ExactString(value.clone()),
+            ValueKind::Promotion(value) => SourceStringInput::StringSubclass(match value {
+                NumpyDtypePromotion::Standard => "standard".to_owned(),
+                NumpyDtypePromotion::Strict => "strict".to_owned(),
+            }),
             ValueKind::Bool(_)
             | ValueKind::Integer(_)
             | ValueKind::Float(_)
