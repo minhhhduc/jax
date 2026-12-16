@@ -682,6 +682,41 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         "'standard' is not a valid ExplicitX64Mode"
     );
 
+    let (mesh_context_id, compute_context_id) = provider
+        .register_context_managers()
+        .expect("register pinned native context-manager defaults");
+    let mesh_context = provider.get(mesh_context_id).unwrap();
+    let compute_context = provider.get(compute_context_id).unwrap();
+    assert_eq!(
+        mesh_context.identity(),
+        NativeConfigValue::empty_tuple().identity()
+    );
+    assert_eq!(
+        compute_context.identity(),
+        NativeConfigValue::none().identity()
+    );
+    assert!(
+        provider
+            .jit_config_names()
+            .unwrap()
+            .iter()
+            .any(|name| name == "mesh_context_manager")
+    );
+    assert!(
+        provider
+            .trace_context_names()
+            .unwrap()
+            .iter()
+            .any(|name| name == "compute_on_context_manager")
+    );
+    assert!(
+        provider
+            .jaxpr_eqn_ctx_names()
+            .unwrap()
+            .iter()
+            .any(|name| name == "compute_on_context_manager")
+    );
+
     let user_default = NativeConfigValue::string("user-default");
     let user_config = make_user_context(Arc::clone(&provider), user_default.clone())
         .expect("native UserConfig should register through the C ABI");
