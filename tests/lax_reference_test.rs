@@ -427,11 +427,29 @@ fn top_k_returns_descending_values_and_indices() {
 }
 
 #[test]
-fn deferred_kernels_report_provider_errors() {
-    for error in [
-        refs::ragged_dot_unsupported(),
-        refs::select_and_gather_add_unsupported(),
-    ] {
-        assert!(matches!(error, HostArrayError::UnsupportedOperation { .. }));
-    }
+fn ragged_dot_groups_row_ranges() {
+    // lhs rows 0..2 use rhs[0]; rows 2..3 use rhs[1].
+    let lhs = HostArray::from_vec_f64(vec![1.0, 0.0, 0.0, 1.0, 1.0, 1.0])
+        .reshape(&[3, 2])
+        .unwrap();
+    let rhs = HostArray::from_vec_f64(vec![
+        10.0, 20.0, 30.0, 40.0, // group 0: [[10, 20], [30, 40]]
+        1.0, 1.0, 2.0, 2.0, // group 1: [[1, 1], [2, 2]]
+    ])
+    .reshape(&[2, 2, 2])
+    .unwrap();
+    let group_sizes = HostArray::from_vec_i64(vec![2, 1]);
+    let out = refs::ragged_dot(&lhs, &rhs, &group_sizes).unwrap();
+    assert_eq!(out.shape(), &[3, 2]);
+    let values = f64_values(&out);
+    // rows 0..2 get group 0 products, row 2 gets group 1.
+    assert_eq!(values[0], 10.0);
+    assert_eq!(values[1], 20.0);
+    assert_eq!(values[2], 30.0);
+    assert_eq!(values[3], 40.0);
+    assert_eq!(values[4], 3.0);
+    assert_eq!(values[5], 3.0);
+
+    let mismatch = refs::ragged_dot(&lhs, &rhs, &HostArray::from_vec_i64(vec![3, 1]));
+    assert!(mismatch.is_err());
 }
