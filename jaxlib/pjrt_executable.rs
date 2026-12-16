@@ -15,7 +15,7 @@ use crate::pjrt_buffer::{
     PJRT_Buffer, PjrtBuffer, PjrtBufferError, PjrtBufferOperations, PjrtBufferType, copy_i64_output,
 };
 use crate::pjrt_c_api::PJRT_API_PREFIX_SIZE;
-use crate::pjrt_client::{PJRT_Client, PjrtClient, PjrtClientError, PjrtClientSlot};
+use crate::pjrt_client::{PJRT_Client, PjrtClient, PjrtClientError, PjrtClientSlot, PjrtDevice};
 use crate::pjrt_error::{PJRT_Error, PJRT_Extension_Base};
 use crate::pjrt_event::{PJRT_Event, PjrtEvent, PjrtEventError, PjrtEventOperations};
 use crate::pjrt_plugin::PJRT_NamedValue;
@@ -97,6 +97,16 @@ pub struct PJRT_LoadedExecutable_GetExecutable_Args {
     pub extension_start: *mut PJRT_Extension_Base,
     pub loaded_executable: *mut PJRT_LoadedExecutable,
     pub executable: *mut PJRT_Executable,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_LoadedExecutable_AddressableDevices_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub executable: *mut PJRT_LoadedExecutable,
+    pub addressable_devices: *const *mut PJRT_Device,
+    pub num_addressable_devices: usize,
 }
 
 #[repr(C)]
@@ -226,6 +236,9 @@ type PJRT_LoadedExecutable_Destroy =
 type PJRT_LoadedExecutable_GetExecutable =
     unsafe extern "C" fn(*mut PJRT_LoadedExecutable_GetExecutable_Args) -> *mut PJRT_Error;
 #[allow(non_camel_case_types)]
+type PJRT_LoadedExecutable_AddressableDevices =
+    unsafe extern "C" fn(*mut PJRT_LoadedExecutable_AddressableDevices_Args) -> *mut PJRT_Error;
+#[allow(non_camel_case_types)]
 type PJRT_Executable_Destroy =
     unsafe extern "C" fn(*mut PJRT_Executable_Destroy_Args) -> *mut PJRT_Error;
 #[allow(non_camel_case_types)]
@@ -263,6 +276,10 @@ pub const PJRT_LOADED_EXECUTABLE_DESTROY_ARGS_SIZE: usize =
 pub const PJRT_LOADED_EXECUTABLE_GET_EXECUTABLE_ARGS_SIZE: usize =
     offset_of!(PJRT_LoadedExecutable_GetExecutable_Args, executable)
         + size_of::<*mut PJRT_Executable>();
+pub const PJRT_LOADED_EXECUTABLE_ADDRESSABLE_DEVICES_ARGS_SIZE: usize = offset_of!(
+    PJRT_LoadedExecutable_AddressableDevices_Args,
+    num_addressable_devices
+) + size_of::<usize>();
 pub const PJRT_EXECUTABLE_DESTROY_ARGS_SIZE: usize =
     offset_of!(PJRT_Executable_Destroy_Args, executable) + size_of::<*mut PJRT_Executable>();
 pub const PJRT_EXECUTABLE_SERIALIZE_ARGS_SIZE: usize =
@@ -308,6 +325,8 @@ pub const PJRT_EXECUTABLE_DESERIALIZE_AND_LOAD_SLOT_OFFSET: usize =
     PJRT_API_PREFIX_SIZE + 56 * size_of::<usize>();
 pub const PJRT_LOADED_EXECUTABLE_GET_EXECUTABLE_SLOT_OFFSET: usize =
     PJRT_API_PREFIX_SIZE + 51 * size_of::<usize>();
+pub const PJRT_LOADED_EXECUTABLE_ADDRESSABLE_DEVICES_SLOT_OFFSET: usize =
+    PJRT_API_PREFIX_SIZE + 52 * size_of::<usize>();
 pub const PJRT_LOADED_EXECUTABLE_EXECUTE_SLOT_OFFSET: usize =
     PJRT_API_PREFIX_SIZE + 55 * size_of::<usize>();
 
@@ -871,6 +890,20 @@ impl PjrtLoadedExecutable {
         }
     }
 
+    fn bind_addressable_devices(
+        client: &PjrtClient,
+    ) -> Result<PJRT_LoadedExecutable_AddressableDevices, PjrtExecutableError> {
+        // SAFETY: The caller uses the pinned API slot and exact C signature.
+        unsafe {
+            client
+                .read_extra_slot(
+                    PJRT_LOADED_EXECUTABLE_ADDRESSABLE_DEVICES_SLOT_OFFSET,
+                    PjrtClientSlot::LoadedExecutableAddressableDevices,
+                )
+                .map_err(Into::into)
+        }
+    }
+
     /// Adopt a loaded executable returned by this client's compile operation.
     /// Ownership transfers only on success; on error the caller retains raw
     /// ownership. The native implementation must not unwind through PJRT.
@@ -950,6 +983,43 @@ impl PjrtLoadedExecutable {
         // SAFETY: The destroy callback was prevalidated and native success
         // transfers ownership of the non-null output to this handle.
         unsafe { PjrtExecutable::from_raw_with_destroy(&self.client, executable.as_ptr(), destroy) }
+    }
+
+    /// Return the addressable devices on which this loaded executable runs.
+    ///
+    /// PJRT owns the returned pointer array for the loaded-executable
+    /// lifetime. This method borrows it during the call and copies the device
+    /// pointers into cached Rust handles; the device objects are not destroyed
+    /// by this operation.
+    pub fn addressable_devices(&self) -> Result<Vec<PjrtDevice>, PjrtExecutableError> {
+        if self.as_ptr().is_null() {
+            return Err(PjrtExecutableError::InvalidInput {
+                operation: "loaded_executable_addressable_devices",
+                detail: "loaded executable has already been destroyed",
+            });
+        }
+        let operation = Self::bind_addressable_devices(&self.client)?;
+        let mut args = PJRT_LoadedExecutable_AddressableDevices_Args {
+            struct_size: PJRT_LOADED_EXECUTABLE_ADDRESSABLE_DEVICES_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            executable: self.as_ptr(),
+            addressable_devices: ptr::null(),
+            num_addressable_devices: 0,
+        };
+        self.client
+            .call_operation(
+                operation,
+                &mut args,
+                "loaded_executable_addressable_devices",
+            )
+            .map_err(PjrtExecutableError::Client)?;
+        self.client
+            .device_handles_from_raw(
+                args.addressable_devices,
+                args.num_addressable_devices,
+                "loaded_executable_addressable_devices",
+            )
+            .map_err(PjrtExecutableError::Client)
     }
 
     /// Execute with caller-owned pointer matrices and adopt successful outputs.

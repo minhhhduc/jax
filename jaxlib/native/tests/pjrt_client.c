@@ -77,6 +77,7 @@ static PJRT_Device* all_devices[3] = {(PJRT_Device*)&devices[0],
                                       (PJRT_Device*)&devices[2]};
 static PJRT_Device* addressable_devices[2] = {(PJRT_Device*)&devices[0],
                                               (PJRT_Device*)&devices[2]};
+static PJRT_Device* null_addressable_devices[2] = {(PJRT_Device*)&devices[0], NULL};
 
 static int mode;
 static int create_calls;
@@ -781,6 +782,29 @@ static PJRT_Error* fixture_loaded_executable_execute(
   return NULL;
 }
 
+static PJRT_Error* fixture_loaded_executable_addressable_devices(
+    PJRT_LoadedExecutable_AddressableDevices_Args* args) {
+  if (args == NULL ||
+      args->struct_size < PJRT_LoadedExecutable_AddressableDevices_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short loaded addressable args");
+  args->addressable_devices = addressable_devices;
+  args->num_addressable_devices = 2;
+  if (mode == 76) args->addressable_devices = NULL;
+  if (mode == 77)
+    args->addressable_devices =
+        (PJRT_Device* const*)(((const char*)addressable_devices) + 1);
+  if (mode == 78) {
+    args->addressable_devices =
+        (PJRT_Device* const*)(UINTPTR_MAX - (sizeof(void*) - 1));
+    args->num_addressable_devices = 2;
+  }
+  if (mode == 80) args->addressable_devices = null_addressable_devices;
+  if (mode == 79) args->num_addressable_devices = 0;
+  if (mode == 26)
+    return make_error(PJRT_Error_Code_INTERNAL, "loaded addressable devices failed");
+  return NULL;
+}
+
 static PJRT_Api api = {
     .struct_size = PJRT_Api_STRUCT_SIZE,
     .pjrt_api_version = {
@@ -823,6 +847,8 @@ static PJRT_Api api = {
     .PJRT_Executable_OutputDimensions = fixture_executable_output_dimensions,
     .PJRT_LoadedExecutable_Destroy = fixture_loaded_executable_destroy,
     .PJRT_LoadedExecutable_GetExecutable = fixture_loaded_executable_get_executable,
+    .PJRT_LoadedExecutable_AddressableDevices =
+        fixture_loaded_executable_addressable_devices,
     .PJRT_LoadedExecutable_Execute = fixture_loaded_executable_execute,
     .PJRT_Buffer_Destroy = fixture_buffer_destroy,
     .PJRT_Buffer_ElementType = fixture_buffer_element_type,
@@ -912,6 +938,8 @@ EXPORT void pjrt_client_fixture_reset(void) {
   api.PJRT_Device_LocalHardwareId = fixture_device_local_hardware_id;
   api.PJRT_LoadedExecutable_Destroy = fixture_loaded_executable_destroy;
   api.PJRT_LoadedExecutable_GetExecutable = fixture_loaded_executable_get_executable;
+  api.PJRT_LoadedExecutable_AddressableDevices =
+      fixture_loaded_executable_addressable_devices;
   api.PJRT_LoadedExecutable_Execute = fixture_loaded_executable_execute;
   api.PJRT_Buffer_Destroy = fixture_buffer_destroy;
   api.PJRT_Buffer_ElementType = fixture_buffer_element_type;
@@ -944,6 +972,10 @@ EXPORT void pjrt_client_fixture_set_null_loaded_destroy(int enabled) {
 EXPORT void pjrt_client_fixture_set_null_loaded_get_executable(int enabled) {
   api.PJRT_LoadedExecutable_GetExecutable =
       enabled ? NULL : fixture_loaded_executable_get_executable;
+}
+EXPORT void pjrt_client_fixture_set_null_loaded_addressable_devices(int enabled) {
+  api.PJRT_LoadedExecutable_AddressableDevices =
+      enabled ? NULL : fixture_loaded_executable_addressable_devices;
 }
 EXPORT void pjrt_client_fixture_set_null_executable_destroy(int enabled) {
   api.PJRT_Executable_Destroy = enabled ? NULL : fixture_executable_destroy;
@@ -1064,6 +1096,9 @@ EXPORT size_t pjrt_client_fixture_loaded_destroy_slot_offset(void) {
 EXPORT size_t pjrt_client_fixture_loaded_get_executable_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_LoadedExecutable_GetExecutable);
 }
+EXPORT size_t pjrt_client_fixture_loaded_addressable_devices_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_LoadedExecutable_AddressableDevices);
+}
 EXPORT size_t pjrt_client_fixture_executable_destroy_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_Executable_Destroy);
 }
@@ -1166,6 +1201,9 @@ EXPORT size_t pjrt_client_fixture_execute_options_size(void) {
 }
 EXPORT size_t pjrt_client_fixture_execute_args_size(void) {
   return PJRT_LoadedExecutable_Execute_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_client_fixture_loaded_addressable_devices_args_size(void) {
+  return PJRT_LoadedExecutable_AddressableDevices_Args_STRUCT_SIZE;
 }
 EXPORT size_t pjrt_client_fixture_api_sizeof(void) { return sizeof(PJRT_Api); }
 EXPORT size_t pjrt_client_fixture_api_alignof(void) { return _Alignof(PJRT_Api); }

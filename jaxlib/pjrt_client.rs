@@ -597,6 +597,7 @@ pub enum PjrtClientSlot {
     ExecutableDeserializeAndLoad,
     LoadedExecutableDestroy,
     LoadedExecutableGetExecutable,
+    LoadedExecutableAddressableDevices,
     LoadedExecutableExecute,
 }
 
@@ -632,6 +633,7 @@ impl fmt::Display for PjrtClientSlot {
             Self::ExecutableDeserializeAndLoad => "PJRT_Executable_DeserializeAndLoad",
             Self::LoadedExecutableDestroy => "PJRT_LoadedExecutable_Destroy",
             Self::LoadedExecutableGetExecutable => "PJRT_LoadedExecutable_GetExecutable",
+            Self::LoadedExecutableAddressableDevices => "PJRT_LoadedExecutable_AddressableDevices",
             Self::LoadedExecutableExecute => "PJRT_LoadedExecutable_Execute",
         })
     }
@@ -1040,6 +1042,16 @@ impl PjrtClient {
         self.inner.device_from_raw(raw, operation)
     }
 
+    pub(crate) fn device_handles_from_raw(
+        &self,
+        pointers: *const *mut PJRT_Device,
+        count: usize,
+        operation: &'static str,
+    ) -> Result<Vec<PjrtDevice>, PjrtClientError> {
+        self.inner
+            .device_handles_from_raw(pointers, count, operation)
+    }
+
     /// Read an independently size-checked operation from the append-only API
     /// table without changing the client constructor's minimum prefix.
     pub(crate) unsafe fn read_extra_slot<T: Copy>(
@@ -1407,6 +1419,15 @@ impl PjrtClientInner {
                 )
             }
         };
+        self.device_handles_from_raw(pointers, count, operation)
+    }
+
+    fn device_handles_from_raw(
+        self: &Rc<Self>,
+        pointers: *const *mut PJRT_Device,
+        count: usize,
+        operation: &'static str,
+    ) -> Result<Vec<PjrtDevice>, PjrtClientError> {
         if count == 0 {
             return Ok(Vec::new());
         }
@@ -1416,16 +1437,13 @@ impl PjrtClientInner {
                 detail: "nonzero count with null array",
             });
         }
-        if count
+        let bytes = count
             .checked_mul(size_of::<*mut PJRT_Device>())
-            .is_none_or(|bytes| bytes > isize::MAX as usize)
-        {
-            return Err(PjrtClientError::InvalidOutput {
+            .filter(|bytes| *bytes <= isize::MAX as usize)
+            .ok_or(PjrtClientError::InvalidOutput {
                 operation,
                 detail: "device array size exceeds addressable range",
-            });
-        }
-        let bytes = count * size_of::<*mut PJRT_Device>();
+            })?;
         let address = pointers as usize;
         if !address.is_multiple_of(align_of::<*mut PJRT_Device>()) {
             return Err(PjrtClientError::InvalidOutput {
@@ -1439,6 +1457,9 @@ impl PjrtClientInner {
                 detail: "device array address range overflows",
             });
         }
+        // SAFETY: The native operation succeeded and returned a non-null,
+        // aligned range within the addressable limit. PJRT owns this array;
+        // only its pointer values are copied into cached Rust handles.
         let pointers = unsafe { std::slice::from_raw_parts(pointers, count) };
         pointers
             .iter()
