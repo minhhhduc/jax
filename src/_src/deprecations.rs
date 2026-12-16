@@ -646,7 +646,7 @@ pub fn python_repr(value: &str) -> String {
     rendered
 }
 
-/// Formats a finite binary64 with CPython's shortest-round-trip decimal style.
+/// Formats a binary64 with CPython's shortest-round-trip decimal style.
 ///
 /// Rust's shortest formatter leaves exact decimal ties unspecified.  Compare
 /// those ties against the exact binary value and select the even decimal
@@ -774,18 +774,7 @@ fn compare_binary_to_decimal_midpoint(
 }
 
 fn decimal_candidate_roundtrips(coefficient: &BigInt, decimal_exponent: i32, value: f64) -> bool {
-    let digits = coefficient.to_string();
-    let decimal_point = decimal_exponent + digits.len() as i32;
-    let exponent = decimal_point - 1;
-    let mut candidate = String::with_capacity(digits.len() + 8);
-    candidate.push(digits.as_bytes()[0] as char);
-    if digits.len() > 1 {
-        candidate.push('.');
-        candidate.push_str(&digits[1..]);
-    }
-    candidate.push('e');
-    candidate.push_str(&exponent.to_string());
-    candidate
+    format!("{coefficient}e{decimal_exponent}")
         .parse::<f64>()
         .is_ok_and(|parsed| parsed.to_bits() == value.to_bits())
 }
@@ -1043,6 +1032,14 @@ mod tests {
         let tie_up = 2_f64.powi(50) + 0.75;
         assert_eq!(python_float_repr(tie_down), "1125899906842624.2");
         assert_eq!(python_float_repr(tie_up), "1125899906842624.8");
+        assert_eq!(python_float_repr(-tie_down), "-1125899906842624.2");
+        assert_eq!(python_float_repr(-tie_up), "-1125899906842624.8");
+        assert_eq!(python_float_repr(2_f64.powi(-24)), "5.960464477539063e-08");
+        assert_eq!(
+            python_float_repr(-2_f64.powi(-24)),
+            "-5.960464477539063e-08"
+        );
+        assert_eq!(python_float_repr(2_f64.powi(-25)), "2.9802322387695312e-08");
         assert_eq!(python_float_repr(1e-4), "0.0001");
         assert_eq!(python_float_repr(1e-5), "1e-05");
         assert_eq!(python_float_repr(1e15), "1000000000000000.0");
