@@ -5,8 +5,8 @@ use std::sync::{Arc, LazyLock};
 use super::super::ad_util::{self, Zero};
 use super::super::array::{Array, ArrayData, array_val};
 use super::super::core::{
-    AbstractValueRef, CoreIrError, CoreIrValue, Primitive, PrimitiveCallback, PrimitiveRef,
-    ShapedArray, SourceError, SourceErrorClass,
+    AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, Primitive, PrimitiveCallback,
+    PrimitiveRef, ShapedArray, SourceError, SourceErrorClass,
 };
 use super::super::dtypes::{DType, DTypeKind};
 use super::super::interpreters::ad::{
@@ -848,6 +848,7 @@ struct LaxCorePrims {
     squeeze: Primitive,
     concatenate: Primitive,
     iota: Primitive,
+    slice: Primitive,
 }
 
 static LAX_CORE_PRIMS: LazyLock<LaxCorePrims> = LazyLock::new(|| {
@@ -3350,6 +3351,7 @@ static LAX_CORE_PRIMS: LazyLock<LaxCorePrims> = LazyLock::new(|| {
         squeeze,
         concatenate,
         iota,
+        slice: slice_internal,
     }
 });
 
@@ -3563,6 +3565,9 @@ pub fn concatenate_p() -> &'static Primitive {
 }
 pub fn iota_p() -> &'static Primitive {
     &LAX_CORE_PRIMS.iota
+}
+pub fn slice_p() -> &'static Primitive {
+    &LAX_CORE_PRIMS.slice
 }
 
 // ---------------------------------------------------------------------------
@@ -3900,4 +3905,1502 @@ pub fn broadcasted_iota(
             ("dimension", Arc::new(dimension)),
         ]),
     )
+}
+
+// ---------------------------------------------------------------------------
+// Slice F3 Part 2: Reductions, Cumulative/Sort, dot_general, and pad
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ReduceOp {
+    Prod,
+    Max,
+    Min,
+    And,
+    Or,
+}
+
+fn reduce_out_shape(shape: &[usize], axes: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+    let mut drop = vec![false; shape.len()];
+    for &ax in axes {
+        if ax >= shape.len() {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!("reduction axis {ax} out of bounds for rank {}", shape.len()),
+            )));
+        }
+        drop[ax] = true;
+    }
+    Ok(shape
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &d)| (!drop[i]).then_some(d))
+        .collect())
+}
+
+fn reduce_with_op(arr: &Array, axes: &[usize], op: ReduceOp) -> Result<Array, SourceError> {
+    use super::super::array::{flat_to_coords, row_major_strides};
+    let out_shape = reduce_out_shape(arr.shape(), axes).map_err(|e| {
+        SourceError::new(
+            e.source_class().unwrap_or(SourceErrorClass::ValueError),
+            e.to_string(),
+        )
+    })?;
+    let mut reduce_mask = vec![false; arr.ndim()];
+    for &ax in axes {
+        reduce_mask[ax] = true;
+    }
+    let out_size: usize = out_shape.iter().product();
+    let out_strides = row_major_strides(&out_shape);
+    let in_size = arr.size();
+    let map_out_idx = |flat: usize| -> usize {
+        let in_coords = flat_to_coords(flat, arr.shape());
+        let mut out_idx = 0usize;
+        let mut k = 0usize;
+        for (ax, &c) in in_coords.iter().enumerate() {
+            if !reduce_mask[ax] {
+                out_idx += c * out_strides[k];
+                k += 1;
+            }
+        }
+        out_idx
+    };
+
+    let data = match op {
+        ReduceOp::And | ReduceOp::Or => {
+            let init = matches!(op, ReduceOp::And);
+            if arr.dtype() == DType::Bool {
+                let vals = arr.data().to_bool_vec();
+                let mut acc = vec![init; out_size];
+                for (flat, &v) in vals.iter().enumerate() {
+                    let oi = map_out_idx(flat);
+                    acc[oi] = if matches!(op, ReduceOp::And) {
+                        acc[oi] && v
+                    } else {
+                        acc[oi] || v
+                    };
+                }
+                ArrayData::Bool(acc)
+            } else {
+                let vals = arr.data().to_i64_vec();
+                let mut acc = vec![
+                    if matches!(op, ReduceOp::And) {
+                        !0_i64
+                    } else {
+                        0_i64
+                    };
+                    out_size
+                ];
+                for (flat, &v) in vals.iter().enumerate() {
+                    let oi = map_out_idx(flat);
+                    acc[oi] = if matches!(op, ReduceOp::And) {
+                        acc[oi] & v
+                    } else {
+                        acc[oi] | v
+                    };
+                }
+                ArrayData::from_i64_vec(&acc, arr.dtype())?
+            }
+        }
+        ReduceOp::Prod => {
+            if arr.dtype().kind() == DTypeKind::ComplexFloating {
+                let vals = arr.data().to_c128_vec();
+                let mut acc = vec![[1.0_f64, 0.0_f64]; out_size];
+                for (flat, &v) in vals.iter().enumerate() {
+                    let oi = map_out_idx(flat);
+                    acc[oi] = c_mul(acc[oi], v);
+                }
+                ArrayData::from_c128_vec(&acc, arr.dtype())?
+            } else if matches!(
+                arr.dtype().kind(),
+                DTypeKind::SignedInteger | DTypeKind::UnsignedInteger
+            ) {
+                let vals = arr.data().to_i64_vec();
+                let mut acc = vec![1_i64; out_size];
+                for (flat, &v) in vals.iter().enumerate() {
+                    let oi = map_out_idx(flat);
+                    acc[oi] = acc[oi].wrapping_mul(v);
+                }
+                ArrayData::from_i64_vec(&acc, arr.dtype())?
+            } else {
+                let vals = arr.data().to_f64_vec();
+                let mut acc = vec![1.0_f64; out_size];
+                for (flat, &v) in vals.iter().enumerate() {
+                    let oi = map_out_idx(flat);
+                    acc[oi] *= v;
+                }
+                ArrayData::from_f64_vec(&acc, arr.dtype())?
+            }
+        }
+        ReduceOp::Max | ReduceOp::Min => {
+            let is_max = matches!(op, ReduceOp::Max);
+            if matches!(
+                arr.dtype().kind(),
+                DTypeKind::SignedInteger | DTypeKind::UnsignedInteger | DTypeKind::Bool
+            ) {
+                let init = if is_max { i64::MIN } else { i64::MAX };
+                let vals = arr.data().to_i64_vec();
+                let mut acc = vec![init; out_size];
+                for (flat, &v) in vals.iter().enumerate() {
+                    let oi = map_out_idx(flat);
+                    acc[oi] = if is_max {
+                        acc[oi].max(v)
+                    } else {
+                        acc[oi].min(v)
+                    };
+                }
+                let _ = in_size;
+                ArrayData::from_i64_vec(&acc, arr.dtype())?
+            } else {
+                let init = if is_max {
+                    f64::NEG_INFINITY
+                } else {
+                    f64::INFINITY
+                };
+                let vals = arr.data().to_f64_vec();
+                let mut acc = vec![init; out_size];
+                for (flat, &v) in vals.iter().enumerate() {
+                    let oi = map_out_idx(flat);
+                    acc[oi] = if acc[oi].is_nan() || v.is_nan() {
+                        f64::NAN
+                    } else if is_max {
+                        acc[oi].max(v)
+                    } else {
+                        acc[oi].min(v)
+                    };
+                }
+                ArrayData::from_f64_vec(&acc, arr.dtype())?
+            }
+        }
+    };
+    Array::from_data(out_shape, arr.dtype(), arr.weak_type(), data)
+}
+
+#[derive(Clone, Copy)]
+enum CumKind {
+    Sum,
+    Prod,
+    Max,
+    Min,
+}
+
+fn cum_with_op(
+    arr: &Array,
+    axis: usize,
+    reverse: bool,
+    kind: CumKind,
+) -> Result<Array, SourceError> {
+    use super::super::array::row_major_strides;
+    arr.check_live()?;
+    if axis >= arr.ndim() {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!("cum axis {axis} out of bounds for rank {}", arr.ndim()),
+        ));
+    }
+    let strides = row_major_strides(arr.shape());
+    let stride = strides[axis];
+    let ax_len = arr.shape()[axis];
+    let total = arr.size();
+    let step_idx = |base: usize, step: usize| -> usize {
+        let t = if reverse { ax_len - 1 - step } else { step };
+        base + t * stride
+    };
+
+    if matches!(
+        arr.dtype().kind(),
+        DTypeKind::SignedInteger | DTypeKind::UnsignedInteger
+    ) {
+        let src = arr.data().to_i64_vec();
+        let mut out = src.clone();
+        for flat in 0..total {
+            if (flat / stride) % ax_len != 0 {
+                continue;
+            }
+            let mut acc = match kind {
+                CumKind::Sum => 0_i64,
+                CumKind::Prod => 1_i64,
+                CumKind::Max => i64::MIN,
+                CumKind::Min => i64::MAX,
+            };
+            for s in 0..ax_len {
+                let idx = step_idx(flat, s);
+                acc = match kind {
+                    CumKind::Sum => acc.wrapping_add(src[idx]),
+                    CumKind::Prod => acc.wrapping_mul(src[idx]),
+                    CumKind::Max => acc.max(src[idx]),
+                    CumKind::Min => acc.min(src[idx]),
+                };
+                out[idx] = acc;
+            }
+        }
+        let data = ArrayData::from_i64_vec(&out, arr.dtype())?;
+        Array::from_data(arr.shape().to_vec(), arr.dtype(), arr.weak_type(), data)
+    } else if arr.dtype().kind() == DTypeKind::ComplexFloating {
+        let src = arr.data().to_c128_vec();
+        let mut out = src.clone();
+        for flat in 0..total {
+            if (flat / stride) % ax_len != 0 {
+                continue;
+            }
+            let mut acc = match kind {
+                CumKind::Sum => [0.0, 0.0],
+                CumKind::Prod => [1.0, 0.0],
+                _ => [0.0, 0.0],
+            };
+            for s in 0..ax_len {
+                let idx = step_idx(flat, s);
+                acc = match kind {
+                    CumKind::Sum => c_add(acc, src[idx]),
+                    CumKind::Prod => c_mul(acc, src[idx]),
+                    _ => src[idx],
+                };
+                out[idx] = acc;
+            }
+        }
+        let data = ArrayData::from_c128_vec(&out, arr.dtype())?;
+        Array::from_data(arr.shape().to_vec(), arr.dtype(), arr.weak_type(), data)
+    } else {
+        let src = arr.data().to_f64_vec();
+        let mut out = src.clone();
+        for flat in 0..total {
+            if (flat / stride) % ax_len != 0 {
+                continue;
+            }
+            let mut acc = match kind {
+                CumKind::Sum => 0.0_f64,
+                CumKind::Prod => 1.0_f64,
+                CumKind::Max => f64::NEG_INFINITY,
+                CumKind::Min => f64::INFINITY,
+            };
+            for s in 0..ax_len {
+                let idx = step_idx(flat, s);
+                acc = match kind {
+                    CumKind::Sum => acc + src[idx],
+                    CumKind::Prod => acc * src[idx],
+                    CumKind::Max => acc.max(src[idx]),
+                    CumKind::Min => acc.min(src[idx]),
+                };
+                out[idx] = acc;
+            }
+        }
+        let data = ArrayData::from_f64_vec(&out, arr.dtype())?;
+        Array::from_data(arr.shape().to_vec(), arr.dtype(), arr.weak_type(), data)
+    }
+}
+
+fn arg_extrema_host(
+    arr: &Array,
+    axis: usize,
+    is_max: bool,
+    index_dtype: DType,
+) -> Result<Array, SourceError> {
+    use super::super::array::row_major_strides;
+    arr.check_live()?;
+    if axis >= arr.ndim() || arr.shape()[axis] == 0 {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "argmax/argmin invalid axis {axis} for shape {:?}",
+                arr.shape()
+            ),
+        ));
+    }
+    let mut out_shape = arr.shape().to_vec();
+    let ax_len = out_shape.remove(axis);
+    let out_size: usize = out_shape.iter().product();
+    let strides = row_major_strides(arr.shape());
+    let stride = strides[axis];
+    let vals = arr.data().to_f64_vec();
+    let mut out_idx_vals = Vec::with_capacity(out_size);
+    for (flat, _) in vals.iter().enumerate() {
+        if (flat / stride) % ax_len != 0 {
+            continue;
+        }
+        let mut best_i = 0usize;
+        let mut best_v = vals[flat];
+        for k in 1..ax_len {
+            let v = vals[flat + k * stride];
+            let better = if is_max { v > best_v } else { v < best_v };
+            if better {
+                best_v = v;
+                best_i = k;
+            }
+        }
+        out_idx_vals.push(best_i as i64);
+    }
+    let data = ArrayData::from_i64_vec(&out_idx_vals, index_dtype)?;
+    Array::from_data(out_shape, index_dtype, false, data)
+}
+
+fn sort_axis_host(arr: &Array, dimension: usize) -> Result<Array, SourceError> {
+    use super::super::array::row_major_strides;
+    arr.check_live()?;
+    if dimension >= arr.ndim() {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "sort dimension {dimension} out of bounds for rank {}",
+                arr.ndim()
+            ),
+        ));
+    }
+    let ax_len = arr.shape()[dimension];
+    let strides = row_major_strides(arr.shape());
+    let stride = strides[dimension];
+    let vals = arr.data().to_f64_vec();
+    let mut out = vals.clone();
+    for flat in 0..arr.size() {
+        if (flat / stride) % ax_len != 0 {
+            continue;
+        }
+        let mut slice_vals: Vec<f64> = (0..ax_len).map(|k| vals[flat + k * stride]).collect();
+        slice_vals.sort_by(f64::total_cmp);
+        for (k, v) in slice_vals.into_iter().enumerate() {
+            out[flat + k * stride] = v;
+        }
+    }
+    let data = ArrayData::from_f64_vec(&out, arr.dtype())?;
+    Array::from_data(arr.shape().to_vec(), arr.dtype(), arr.weak_type(), data)
+}
+
+/// Dimension numbers descriptor for [`dot_general`]:
+/// `((lhs_contract, rhs_contract), (lhs_batch, rhs_batch))`.
+#[derive(Clone, Debug, Default, Eq, Hash, PartialEq)]
+pub struct DotDimensionNumbers {
+    pub lhs_contract: Vec<usize>,
+    pub rhs_contract: Vec<usize>,
+    pub lhs_batch: Vec<usize>,
+    pub rhs_batch: Vec<usize>,
+}
+
+impl DotDimensionNumbers {
+    pub fn new(
+        lhs_contract: Vec<usize>,
+        rhs_contract: Vec<usize>,
+        lhs_batch: Vec<usize>,
+        rhs_batch: Vec<usize>,
+    ) -> Self {
+        Self {
+            lhs_contract,
+            rhs_contract,
+            lhs_batch,
+            rhs_batch,
+        }
+    }
+}
+
+fn dot_general_shape(
+    lhs_shape: &[usize],
+    rhs_shape: &[usize],
+    dn: &DotDimensionNumbers,
+) -> Result<
+    (
+        Vec<usize>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<usize>,
+        Vec<usize>,
+    ),
+    SourceError,
+> {
+    if dn.lhs_contract.len() != dn.rhs_contract.len() || dn.lhs_batch.len() != dn.rhs_batch.len() {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            "dot_general dimension_numbers length mismatch",
+        ));
+    }
+    for (&lc, &rc) in dn.lhs_contract.iter().zip(dn.rhs_contract.iter()) {
+        if lc >= lhs_shape.len() || rc >= rhs_shape.len() || lhs_shape[lc] != rhs_shape[rc] {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!(
+                    "dot_general contracting dimension mismatch: {lhs_shape:?} vs {rhs_shape:?}"
+                ),
+            ));
+        }
+    }
+    for (&lb, &rb) in dn.lhs_batch.iter().zip(dn.rhs_batch.iter()) {
+        if lb >= lhs_shape.len() || rb >= rhs_shape.len() || lhs_shape[lb] != rhs_shape[rb] {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("dot_general batch dimension mismatch: {lhs_shape:?} vs {rhs_shape:?}"),
+            ));
+        }
+    }
+    let lhs_free: Vec<usize> = (0..lhs_shape.len())
+        .filter(|i| !dn.lhs_contract.contains(i) && !dn.lhs_batch.contains(i))
+        .collect();
+    let rhs_free: Vec<usize> = (0..rhs_shape.len())
+        .filter(|i| !dn.rhs_contract.contains(i) && !dn.rhs_batch.contains(i))
+        .collect();
+    let batch_dims: Vec<usize> = dn.lhs_batch.iter().map(|&i| lhs_shape[i]).collect();
+    let lhs_free_dims: Vec<usize> = lhs_free.iter().map(|&i| lhs_shape[i]).collect();
+    let rhs_free_dims: Vec<usize> = rhs_free.iter().map(|&i| rhs_shape[i]).collect();
+    let mut out_shape =
+        Vec::with_capacity(batch_dims.len() + lhs_free_dims.len() + rhs_free_dims.len());
+    out_shape.extend(&batch_dims);
+    out_shape.extend(&lhs_free_dims);
+    out_shape.extend(&rhs_free_dims);
+    Ok((
+        out_shape,
+        lhs_free,
+        rhs_free,
+        batch_dims,
+        lhs_free_dims,
+        rhs_free_dims,
+    ))
+}
+
+fn eval_dot_general_host(
+    lhs: &Array,
+    rhs: &Array,
+    dn: &DotDimensionNumbers,
+) -> Result<Array, SourceError> {
+    use super::super::array::row_major_strides;
+    lhs.check_live()?;
+    rhs.check_live()?;
+    if lhs.dtype() != rhs.dtype() {
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "dot_general requires matching dtypes, got {:?} and {:?}",
+                lhs.dtype(),
+                rhs.dtype()
+            ),
+        ));
+    }
+    let (out_shape, lhs_free, rhs_free, _bdims, lhs_fdims, rhs_fdims) =
+        dot_general_shape(lhs.shape(), rhs.shape(), dn)?;
+    let b_cnt: usize = dn.lhs_batch.iter().map(|&i| lhs.shape()[i]).product();
+    let k_cnt: usize = dn.lhs_contract.iter().map(|&i| lhs.shape()[i]).product();
+    let m_cnt: usize = lhs_fdims.iter().product();
+    let n_cnt: usize = rhs_fdims.iter().product();
+
+    let mut l_perm = Vec::with_capacity(lhs.ndim());
+    l_perm.extend(&dn.lhs_batch);
+    l_perm.extend(&lhs_free);
+    l_perm.extend(&dn.lhs_contract);
+    let l_ord = lhs.transpose_host(&l_perm)?;
+
+    let mut r_perm = Vec::with_capacity(rhs.ndim());
+    r_perm.extend(&dn.rhs_batch);
+    r_perm.extend(&dn.rhs_contract);
+    r_perm.extend(&rhs_free);
+    let r_ord = rhs.transpose_host(&r_perm)?;
+
+    let _ = row_major_strides(&out_shape);
+    let weak = lhs.weak_type() && rhs.weak_type();
+    let data = if lhs.dtype().kind() == DTypeKind::ComplexFloating {
+        let la = l_ord.data().to_c128_vec();
+        let rb = r_ord.data().to_c128_vec();
+        let mut out = vec![[0.0_f64, 0.0_f64]; b_cnt * m_cnt * n_cnt];
+        for b in 0..b_cnt {
+            for m in 0..m_cnt {
+                for n in 0..n_cnt {
+                    let mut sum = [0.0_f64, 0.0_f64];
+                    for k in 0..k_cnt {
+                        let a = la[(b * m_cnt + m) * k_cnt + k];
+                        let bv = rb[(b * k_cnt + k) * n_cnt + n];
+                        sum = c_add(sum, c_mul(a, bv));
+                    }
+                    out[(b * m_cnt + m) * n_cnt + n] = sum;
+                }
+            }
+        }
+        ArrayData::from_c128_vec(&out, lhs.dtype())?
+    } else if matches!(
+        lhs.dtype().kind(),
+        DTypeKind::SignedInteger | DTypeKind::UnsignedInteger
+    ) {
+        let la = l_ord.data().to_i64_vec();
+        let rb = r_ord.data().to_i64_vec();
+        let mut out = vec![0_i64; b_cnt * m_cnt * n_cnt];
+        for b in 0..b_cnt {
+            for m in 0..m_cnt {
+                for n in 0..n_cnt {
+                    let mut sum = 0_i64;
+                    for k in 0..k_cnt {
+                        sum = sum.wrapping_add(
+                            la[(b * m_cnt + m) * k_cnt + k]
+                                .wrapping_mul(rb[(b * k_cnt + k) * n_cnt + n]),
+                        );
+                    }
+                    out[(b * m_cnt + m) * n_cnt + n] = sum;
+                }
+            }
+        }
+        ArrayData::from_i64_vec(&out, lhs.dtype())?
+    } else {
+        let la = l_ord.data().to_f64_vec();
+        let rb = r_ord.data().to_f64_vec();
+        let mut out = vec![0.0_f64; b_cnt * m_cnt * n_cnt];
+        for b in 0..b_cnt {
+            for m in 0..m_cnt {
+                for n in 0..n_cnt {
+                    let mut sum = 0.0_f64;
+                    for k in 0..k_cnt {
+                        sum += la[(b * m_cnt + m) * k_cnt + k] * rb[(b * k_cnt + k) * n_cnt + n];
+                    }
+                    out[(b * m_cnt + m) * n_cnt + n] = sum;
+                }
+            }
+        }
+        ArrayData::from_f64_vec(&out, lhs.dtype())?
+    };
+    Array::from_data(out_shape, lhs.dtype(), weak, data)
+}
+
+fn unbox_pad_cfg(params: &JaxprParams) -> Result<Vec<(isize, isize, isize)>, CoreIrError> {
+    let g = params.read().expect("params lock poisoned");
+    g.get("padding_config")
+        .and_then(|v| v.downcast_ref::<Vec<(isize, isize, isize)>>().cloned())
+        .ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::KeyError,
+                "missing padding_config param",
+            ))
+        })
+}
+
+fn unbox_dot_dn(params: &JaxprParams) -> Result<DotDimensionNumbers, CoreIrError> {
+    let g = params.read().expect("params lock poisoned");
+    g.get("dimension_numbers")
+        .and_then(|v| v.downcast_ref::<DotDimensionNumbers>().cloned())
+        .ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::KeyError,
+                "missing dimension_numbers param",
+            ))
+        })
+}
+
+struct LaxOpsPrims {
+    reduce_prod: Primitive,
+    reduce_max: Primitive,
+    reduce_min: Primitive,
+    reduce_and: Primitive,
+    reduce_or: Primitive,
+    argmax: Primitive,
+    argmin: Primitive,
+    cumsum: Primitive,
+    cumprod: Primitive,
+    cummax: Primitive,
+    cummin: Primitive,
+    sort: Primitive,
+    dot_general: Primitive,
+    pad: Primitive,
+}
+
+fn build_reduce_prim(name: &'static str, op: ReduceOp) -> Primitive {
+    let p = Primitive::new(name);
+    p.def_impl(Arc::new(move |args, params| {
+        let x = core_to_array(&args[0])?;
+        let axes = unbox_usize_vec_param(params, "axes")?;
+        reduce_with_op(&x, &axes, op)
+            .map(array_val)
+            .map_err(CoreIrError::Source)
+    }));
+    p.def_abstract_eval(Arc::new(|args, params| {
+        let avals = extract_avals(args)?;
+        let axes = unbox_usize_vec_param(params, "axes")?;
+        let out_shape = reduce_out_shape(avals[0].shape(), &axes)?;
+        Ok(shaped_out(ShapedArray::new(
+            out_shape,
+            avals[0].dtype(),
+            avals[0].weak_type(),
+        )))
+    }));
+    let p_b = p.clone();
+    register_fancy_batcher(
+        &p,
+        Arc::new(move |parent, axis_data, args, dims, params, prov| {
+            let d0 = &dims[0];
+            let pref = PrimitiveRef::from(&p_b);
+            if d0.is_not_mapped() {
+                let o = bind_batch_primitive_with_parent(parent, &pref, args, params, prov)?;
+                return Ok((o, vec![BatchDim::NotMapped]));
+            }
+            let axes = unbox_usize_vec_param(params, "axes")?;
+            let x = bdim_at_front(parent, Arc::clone(&args[0]), d0, axis_data.size, None, prov)?;
+            let shifted: Vec<usize> = axes.into_iter().map(|a| a + 1).collect();
+            let bp = make_params(vec![("axes", Arc::new(shifted))]);
+            let o = bind_batch_primitive_with_parent(parent, &pref, &[x], &bp, prov)?;
+            Ok((o, vec![BatchDim::Axis(0)]))
+        }),
+    );
+    p
+}
+
+fn build_cum_prim(name: &'static str, kind: CumKind) -> Primitive {
+    let p = Primitive::new(name);
+    p.def_impl(Arc::new(move |args, params| {
+        let x = core_to_array(&args[0])?;
+        let axis = unbox_usize_param(params, "axis")?;
+        let reverse = unbox_bool_param(params, "reverse")?;
+        cum_with_op(&x, axis, reverse, kind)
+            .map(array_val)
+            .map_err(CoreIrError::Source)
+    }));
+    p.def_abstract_eval(unary_abs_eval(UnaryOutDtype::Same));
+    let p_b = p.clone();
+    register_fancy_batcher(
+        &p,
+        Arc::new(move |parent, axis_data, args, dims, params, prov| {
+            let d0 = &dims[0];
+            let pref = PrimitiveRef::from(&p_b);
+            if d0.is_not_mapped() {
+                let o = bind_batch_primitive_with_parent(parent, &pref, args, params, prov)?;
+                return Ok((o, vec![BatchDim::NotMapped]));
+            }
+            let ax = unbox_usize_param(params, "axis")?;
+            let rev_f = unbox_bool_param(params, "reverse")?;
+            let x = bdim_at_front(parent, Arc::clone(&args[0]), d0, axis_data.size, None, prov)?;
+            let bp = make_params(vec![
+                ("axis", Arc::new(ax + 1)),
+                ("reverse", Arc::new(rev_f)),
+            ]);
+            let o = bind_batch_primitive_with_parent(parent, &pref, &[x], &bp, prov)?;
+            Ok((o, vec![BatchDim::Axis(0)]))
+        }),
+    );
+    p
+}
+
+fn build_arg_extrema_prim(name: &'static str, is_max: bool) -> Primitive {
+    let p = Primitive::new(name);
+    p.def_impl(Arc::new(move |args, params| {
+        let x = core_to_array(&args[0])?;
+        let axes = unbox_usize_vec_param(params, "axes")?;
+        let idx_dtype = unbox_dtype_param(params, "index_dtype")?;
+        arg_extrema_host(&x, axes[0], is_max, idx_dtype)
+            .map(array_val)
+            .map_err(CoreIrError::Source)
+    }));
+    p.def_abstract_eval(Arc::new(|args, params| {
+        let avals = extract_avals(args)?;
+        let axes = unbox_usize_vec_param(params, "axes")?;
+        let idx_dtype = unbox_dtype_param(params, "index_dtype")?;
+        let out_shape = reduce_out_shape(avals[0].shape(), &axes)?;
+        Ok(shaped_out(ShapedArray::new(out_shape, idx_dtype, false)))
+    }));
+    let p_b = p.clone();
+    register_fancy_batcher(
+        &p,
+        Arc::new(move |parent, axis_data, args, dims, params, prov| {
+            let d0 = &dims[0];
+            let pref = PrimitiveRef::from(&p_b);
+            if d0.is_not_mapped() {
+                let o = bind_batch_primitive_with_parent(parent, &pref, args, params, prov)?;
+                return Ok((o, vec![BatchDim::NotMapped]));
+            }
+            let axes = unbox_usize_vec_param(params, "axes")?;
+            let idx_dtype = unbox_dtype_param(params, "index_dtype")?;
+            let x = bdim_at_front(parent, Arc::clone(&args[0]), d0, axis_data.size, None, prov)?;
+            let bp = make_params(vec![
+                ("axes", Arc::new(vec![axes[0] + 1])),
+                ("index_dtype", Arc::new(idx_dtype)),
+            ]);
+            let o = bind_batch_primitive_with_parent(parent, &pref, &[x], &bp, prov)?;
+            Ok((o, vec![BatchDim::Axis(0)]))
+        }),
+    );
+    reg_zero_jvp(&p, 1);
+    p
+}
+
+static LAX_OPS_PRIMS: LazyLock<LaxOpsPrims> = LazyLock::new(|| {
+    let reduce_prod = build_reduce_prim("reduce_prod", ReduceOp::Prod);
+    let reduce_max = build_reduce_prim("reduce_max", ReduceOp::Max);
+    let reduce_min = build_reduce_prim("reduce_min", ReduceOp::Min);
+    let reduce_and = build_reduce_prim("reduce_and", ReduceOp::And);
+    let reduce_or = build_reduce_prim("reduce_or", ReduceOp::Or);
+    let argmax = build_arg_extrema_prim("argmax", true);
+    let argmin = build_arg_extrema_prim("argmin", false);
+    let cumsum = build_cum_prim("cumsum", CumKind::Sum);
+    let cumprod = build_cum_prim("cumprod", CumKind::Prod);
+    let cummax = build_cum_prim("cummax", CumKind::Max);
+    let cummin = build_cum_prim("cummin", CumKind::Min);
+
+    for p_z in [&reduce_and, &reduce_or] {
+        reg_zero_jvp(p_z, 1);
+    }
+
+    // reduce_prod JVP: sum((val_out_bcast * dx) / x, axes)
+    {
+        let rprod_c = reduce_prod.clone();
+        register_jvp(
+            &reduce_prod,
+            Arc::new(move |parent, primals, tangents, params, prov| {
+                let val_out = lax_bind_with_parent(parent, &rprod_c, primals, params, prov)?;
+                if is_zero(&tangents[0]) {
+                    let z = p2tz_core(&val_out, prov)?;
+                    return Ok((val_out, z));
+                }
+                let x = &primals[0];
+                let x_av = ad_aval_shaped(x, prov)?;
+                let axes = unbox_usize_vec_param(params, "axes")?;
+                let keep: Vec<usize> = (0..x_av.ndim()).filter(|i| !axes.contains(i)).collect();
+                let bp = make_params(vec![
+                    ("shape", Arc::new(x_av.shape().to_vec())),
+                    ("broadcast_dimensions", Arc::new(keep)),
+                ]);
+                let b_val = lax_bind_with_parent(
+                    parent,
+                    broadcast_in_dim_p(),
+                    &[Arc::clone(&val_out)],
+                    &bp,
+                    prov,
+                )?;
+                let quot = lax_bind_with_parent(
+                    parent,
+                    div_p(),
+                    &[Arc::clone(&tangents[0]), Arc::clone(x)],
+                    &empty_params(),
+                    prov,
+                )?;
+                let prod =
+                    lax_bind_with_parent(parent, mul_p(), &[b_val, quot], &empty_params(), prov)?;
+                let t_out = lax_bind_with_parent(parent, reduce_sum_p(), &[prod], params, prov)?;
+                Ok((val_out, t_out))
+            }),
+        );
+    }
+
+    // reduce_max / reduce_min JVP using indicator mask
+    for rmax_prim in [&reduce_max, &reduce_min] {
+        let p_c = rmax_prim.clone();
+        register_jvp(
+            rmax_prim,
+            Arc::new(move |parent, primals, tangents, params, prov| {
+                let val_out = lax_bind_with_parent(parent, &p_c, primals, params, prov)?;
+                if is_zero(&tangents[0]) {
+                    let z = p2tz_core(&val_out, prov)?;
+                    return Ok((val_out, z));
+                }
+                let x = &primals[0];
+                let x_av = ad_aval_shaped(x, prov)?;
+                let axes = unbox_usize_vec_param(params, "axes")?;
+                let keep: Vec<usize> = (0..x_av.ndim()).filter(|i| !axes.contains(i)).collect();
+                let bp = make_params(vec![
+                    ("shape", Arc::new(x_av.shape().to_vec())),
+                    ("broadcast_dimensions", Arc::new(keep)),
+                ]);
+                let b_val = lax_bind_with_parent(
+                    parent,
+                    broadcast_in_dim_p(),
+                    &[Arc::clone(&val_out)],
+                    &bp,
+                    prov,
+                )?;
+                let mask = lax_bind_with_parent(
+                    parent,
+                    eq_p(),
+                    &[Arc::clone(x), b_val],
+                    &empty_params(),
+                    prov,
+                )?;
+                let z = zeros_like_val(&tangents[0], prov)?;
+                let masked = lax_bind_with_parent(
+                    parent,
+                    select_n_p(),
+                    &[mask, z, Arc::clone(&tangents[0])],
+                    &empty_params(),
+                    prov,
+                )?;
+                let t_out = lax_bind_with_parent(parent, reduce_sum_p(), &[masked], params, prov)?;
+                Ok((val_out, t_out))
+            }),
+        );
+    }
+
+    // cumsum AD (JVP + linear transpose with flipped reverse)
+    {
+        let csum_j = cumsum.clone();
+        defjvp(
+            &cumsum,
+            vec![Some(Arc::new(move |parent, dx, _primals, params, prov| {
+                lax_bind_with_parent(parent, &csum_j, &[dx], params, prov)
+            }))],
+        );
+        let csum_t = cumsum.clone();
+        deflinear2(
+            &cumsum,
+            Arc::new(move |ct, _args, params, prov| {
+                let p = ad::detect_innermost_trace(std::slice::from_ref(&ct));
+                let ax = unbox_usize_param(params, "axis")?;
+                let rev_f = unbox_bool_param(params, "reverse")?;
+                let tp = make_params(vec![("axis", Arc::new(ax)), ("reverse", Arc::new(!rev_f))]);
+                Ok(vec![Some(lax_bind_with_parent(
+                    p.as_ref(),
+                    &csum_t,
+                    &[ct],
+                    &tp,
+                    prov,
+                )?)])
+            }),
+        );
+    }
+
+    // sort
+    let sort = Primitive::new("sort");
+    sort.def_impl(Arc::new(|args, params| {
+        let x = core_to_array(&args[0])?;
+        let dim = unbox_usize_param(params, "dimension")?;
+        sort_axis_host(&x, dim)
+            .map(array_val)
+            .map_err(CoreIrError::Source)
+    }));
+    sort.def_abstract_eval(unary_abs_eval(UnaryOutDtype::Same));
+    {
+        let sort_b = sort.clone();
+        register_fancy_batcher(
+            &sort,
+            Arc::new(move |parent, axis_data, args, dims, params, prov| {
+                let d0 = &dims[0];
+                let pref = PrimitiveRef::from(&sort_b);
+                if d0.is_not_mapped() {
+                    let o = bind_batch_primitive_with_parent(parent, &pref, args, params, prov)?;
+                    return Ok((o, vec![BatchDim::NotMapped]));
+                }
+                let dim = unbox_usize_param(params, "dimension")?;
+                let x =
+                    bdim_at_front(parent, Arc::clone(&args[0]), d0, axis_data.size, None, prov)?;
+                let bp = make_params(vec![("dimension", Arc::new(dim + 1))]);
+                let o = bind_batch_primitive_with_parent(parent, &pref, &[x], &bp, prov)?;
+                Ok((o, vec![BatchDim::Axis(0)]))
+            }),
+        );
+        reg_zero_jvp(&sort, 1);
+    }
+
+    // dot_general
+    let dot_general = Primitive::new("dot_general");
+    dot_general.def_impl(Arc::new(|args, params| {
+        let lhs = core_to_array(&args[0])?;
+        let rhs = core_to_array(&args[1])?;
+        let dn = unbox_dot_dn(params)?;
+        eval_dot_general_host(&lhs, &rhs, &dn)
+            .map(array_val)
+            .map_err(CoreIrError::Source)
+    }));
+    dot_general.def_abstract_eval(Arc::new(|args, params| {
+        let avals = extract_avals(args)?;
+        check_same_dtypes("dot_general", &[&avals[0], &avals[1]]).map_err(CoreIrError::Source)?;
+        let dn = unbox_dot_dn(params)?;
+        let (out_shape, _, _, _, _, _) = dot_general_shape(avals[0].shape(), avals[1].shape(), &dn)
+            .map_err(CoreIrError::Source)?;
+        let weak = avals[0].weak_type() && avals[1].weak_type();
+        Ok(shaped_out(ShapedArray::new(
+            out_shape,
+            avals[0].dtype(),
+            weak,
+        )))
+    }));
+    {
+        let dg_l = dot_general.clone();
+        let dg_r = dot_general.clone();
+        defbilinear(
+            &dot_general,
+            Arc::new(move |ct, x, y, params, prov| {
+                // lhs cotangent from ct [B..., M..., N...] and rhs
+                let dn = unbox_dot_dn(params)?;
+                let x_av = ad_aval_shaped(x, prov)?;
+                let y_av = ad_aval_shaped(y, prov)?;
+                let (_, lhs_free, rhs_free, _, _, _) =
+                    dot_general_shape(x_av.shape(), y_av.shape(), &dn)
+                        .map_err(CoreIrError::Source)?;
+                let b_len = dn.lhs_batch.len();
+                let m_len = lhs_free.len();
+                let n_len = rhs_free.len();
+                let ct_batch: Vec<usize> = (0..b_len).collect();
+                let ct_contract: Vec<usize> = ((b_len + m_len)..(b_len + m_len + n_len)).collect();
+                let t_dn =
+                    DotDimensionNumbers::new(ct_contract, rhs_free, ct_batch, dn.rhs_batch.clone());
+                let p = ad::detect_innermost_trace(&[Arc::clone(&ct), Arc::clone(y)]);
+                let raw = lax_bind_with_parent(
+                    p.as_ref(),
+                    &dg_l,
+                    &[ct, Arc::clone(y)],
+                    &make_params(vec![("dimension_numbers", Arc::new(t_dn))]),
+                    prov,
+                )?;
+                // raw axes: [B..., M..., K...]; permute back to lhs axis order
+                let mut cur_axes = Vec::with_capacity(x_av.ndim());
+                cur_axes.extend(&dn.lhs_batch);
+                cur_axes.extend(&lhs_free);
+                cur_axes.extend(&dn.lhs_contract);
+                let mut inv = vec![0usize; x_av.ndim()];
+                for (cur_pos, &orig_ax) in cur_axes.iter().enumerate() {
+                    inv[orig_ax] = cur_pos;
+                }
+                if inv.iter().enumerate().all(|(i, &p)| i == p) {
+                    Ok(raw)
+                } else {
+                    lax_bind_with_parent(
+                        p.as_ref(),
+                        transpose_p(),
+                        &[raw],
+                        &make_params(vec![("permutation", Arc::new(inv))]),
+                        prov,
+                    )
+                }
+            }),
+            Arc::new(move |ct, x, y, params, prov| {
+                // rhs cotangent from lhs and ct [B..., M..., N...]
+                let dn = unbox_dot_dn(params)?;
+                let x_av = ad_aval_shaped(x, prov)?;
+                let y_av = ad_aval_shaped(y, prov)?;
+                let (_, lhs_free, rhs_free, _, _, _) =
+                    dot_general_shape(x_av.shape(), y_av.shape(), &dn)
+                        .map_err(CoreIrError::Source)?;
+                let b_len = dn.lhs_batch.len();
+                let m_len = lhs_free.len();
+                let ct_batch: Vec<usize> = (0..b_len).collect();
+                let ct_contract: Vec<usize> = (b_len..(b_len + m_len)).collect();
+                let t_dn =
+                    DotDimensionNumbers::new(lhs_free, ct_contract, dn.lhs_batch.clone(), ct_batch);
+                let p = ad::detect_innermost_trace(&[Arc::clone(x), Arc::clone(&ct)]);
+                let raw = lax_bind_with_parent(
+                    p.as_ref(),
+                    &dg_r,
+                    &[Arc::clone(x), ct],
+                    &make_params(vec![("dimension_numbers", Arc::new(t_dn))]),
+                    prov,
+                )?;
+                // raw axes: [B..., K..., N...]; permute back to rhs axis order
+                let mut cur_axes = Vec::with_capacity(y_av.ndim());
+                cur_axes.extend(&dn.rhs_batch);
+                cur_axes.extend(&dn.rhs_contract);
+                cur_axes.extend(&rhs_free);
+                let mut inv = vec![0usize; y_av.ndim()];
+                for (cur_pos, &orig_ax) in cur_axes.iter().enumerate() {
+                    inv[orig_ax] = cur_pos;
+                }
+                if inv.iter().enumerate().all(|(i, &p)| i == p) {
+                    Ok(raw)
+                } else {
+                    lax_bind_with_parent(
+                        p.as_ref(),
+                        transpose_p(),
+                        &[raw],
+                        &make_params(vec![("permutation", Arc::new(inv))]),
+                        prov,
+                    )
+                }
+            }),
+        );
+        let dg_b = dot_general.clone();
+        register_fancy_batcher(
+            &dot_general,
+            Arc::new(move |parent, axis_data, args, dims, params, prov| {
+                let pref = PrimitiveRef::from(&dg_b);
+                let dn = unbox_dot_dn(params)?;
+                let (d0, d1) = (&dims[0], &dims[1]);
+                if d0.is_not_mapped() && d1.is_not_mapped() {
+                    let o = bind_batch_primitive_with_parent(parent, &pref, args, params, prov)?;
+                    return Ok((o, vec![BatchDim::NotMapped]));
+                }
+                match (d0.as_axis(), d1.as_axis()) {
+                    (Some(_), Some(_)) => {
+                        let lhs = bdim_at_front(
+                            parent,
+                            Arc::clone(&args[0]),
+                            d0,
+                            axis_data.size,
+                            None,
+                            prov,
+                        )?;
+                        let rhs = bdim_at_front(
+                            parent,
+                            Arc::clone(&args[1]),
+                            d1,
+                            axis_data.size,
+                            None,
+                            prov,
+                        )?;
+                        let mut lhs_b = vec![0usize];
+                        lhs_b.extend(dn.lhs_batch.iter().map(|i| i + 1));
+                        let mut rhs_b = vec![0usize];
+                        rhs_b.extend(dn.rhs_batch.iter().map(|i| i + 1));
+                        let new_dn = DotDimensionNumbers::new(
+                            dn.lhs_contract.iter().map(|i| i + 1).collect(),
+                            dn.rhs_contract.iter().map(|i| i + 1).collect(),
+                            lhs_b,
+                            rhs_b,
+                        );
+                        let bp = make_params(vec![("dimension_numbers", Arc::new(new_dn))]);
+                        let o = bind_batch_primitive_with_parent(
+                            parent,
+                            &pref,
+                            &[lhs, rhs],
+                            &bp,
+                            prov,
+                        )?;
+                        Ok((o, vec![BatchDim::Axis(0)]))
+                    }
+                    (Some(_), None) => {
+                        // LHS mapped at axis 0 -> batch dim of output is position b_len_orig
+                        let lhs = bdim_at_front(
+                            parent,
+                            Arc::clone(&args[0]),
+                            d0,
+                            axis_data.size,
+                            None,
+                            prov,
+                        )?;
+                        let new_dn = DotDimensionNumbers::new(
+                            dn.lhs_contract.iter().map(|i| i + 1).collect(),
+                            dn.rhs_contract,
+                            dn.lhs_batch.iter().map(|i| i + 1).collect(),
+                            dn.rhs_batch,
+                        );
+                        let out_bdim = dn.lhs_batch.len();
+                        let bp = make_params(vec![("dimension_numbers", Arc::new(new_dn))]);
+                        let o = bind_batch_primitive_with_parent(
+                            parent,
+                            &pref,
+                            &[lhs, Arc::clone(&args[1])],
+                            &bp,
+                            prov,
+                        )?;
+                        Ok((o, vec![BatchDim::Axis(out_bdim)]))
+                    }
+                    (None, Some(_)) => {
+                        let rhs = bdim_at_front(
+                            parent,
+                            Arc::clone(&args[1]),
+                            d1,
+                            axis_data.size,
+                            None,
+                            prov,
+                        )?;
+                        let lhs_free_cnt = args[0].downcast_ref::<CoreIrValue>().map_or_else(
+                            || {
+                                super::super::interpreters::batching::shape_batch_core(
+                                    prov, &args[0],
+                                )
+                                .unwrap()
+                                .len()
+                                    - dn.lhs_batch.len()
+                                    - dn.lhs_contract.len()
+                            },
+                            |_| 0,
+                        );
+                        let out_bdim = dn.lhs_batch.len() + lhs_free_cnt;
+                        let new_dn = DotDimensionNumbers::new(
+                            dn.lhs_contract,
+                            dn.rhs_contract.iter().map(|i| i + 1).collect(),
+                            dn.lhs_batch,
+                            dn.rhs_batch.iter().map(|i| i + 1).collect(),
+                        );
+                        let bp = make_params(vec![("dimension_numbers", Arc::new(new_dn))]);
+                        let o = bind_batch_primitive_with_parent(
+                            parent,
+                            &pref,
+                            &[Arc::clone(&args[0]), rhs],
+                            &bp,
+                            prov,
+                        )?;
+                        Ok((o, vec![BatchDim::Axis(out_bdim)]))
+                    }
+                    (None, None) => unreachable!(),
+                }
+            }),
+        );
+    }
+
+    // pad
+    let pad = Primitive::new("pad");
+    pad.def_impl(Arc::new(|args, params| {
+        let op = core_to_array(&args[0])?;
+        let pv = core_to_array(&args[1])?;
+        let cfg = unbox_pad_cfg(params)?;
+        op.pad_host(&pv, &cfg)
+            .map(array_val)
+            .map_err(CoreIrError::Source)
+    }));
+    pad.def_abstract_eval(Arc::new(|args, params| {
+        let avals = extract_avals(args)?;
+        check_same_dtypes("pad", &[&avals[0], &avals[1]]).map_err(CoreIrError::Source)?;
+        let cfg = unbox_pad_cfg(params)?;
+        let mut out_shape = Vec::with_capacity(avals[0].ndim());
+        for (ax, &(low, high, interior)) in cfg.iter().enumerate() {
+            let dim = avals[0].shape()[ax] as isize;
+            let interior_tot = if dim <= 1 { 0 } else { (dim - 1) * interior };
+            out_shape.push((dim + low + high + interior_tot) as usize);
+        }
+        Ok(shaped_out(ShapedArray::new(
+            out_shape,
+            avals[0].dtype(),
+            avals[0].weak_type() && avals[1].weak_type(),
+        )))
+    }));
+    {
+        deflinear2(
+            &pad,
+            Arc::new(|ct, args, params, prov| {
+                let p = ad::detect_innermost_trace(std::slice::from_ref(&ct));
+                let cfg = unbox_pad_cfg(params)?;
+                let op_av = ad_aval_shaped(&args[0], prov)?;
+                let ct_av = ad_aval_shaped(&ct, prov)?;
+                let starts: Vec<usize> = cfg.iter().map(|&(l, _, _)| l.max(0) as usize).collect();
+                let strides: Vec<usize> = cfg.iter().map(|&(_, _, i)| (i + 1) as usize).collect();
+                let limits: Vec<usize> = starts
+                    .iter()
+                    .zip(op_av.shape().iter())
+                    .zip(strides.iter())
+                    .zip(ct_av.shape().iter())
+                    .map(|(((&st, &d), &sp), &cd)| {
+                        let end = st + d * sp;
+                        if d == 0 { st } else { (end - sp + 1).min(cd) }
+                    })
+                    .collect();
+                let sp = make_params(vec![
+                    ("start_indices", Arc::new(starts)),
+                    ("limit_indices", Arc::new(limits)),
+                    ("strides", Arc::new(strides)),
+                ]);
+                let op_ct =
+                    lax_bind_with_parent(p.as_ref(), slice_p(), &[Arc::clone(&ct)], &sp, prov)?;
+                let ca = if is_undefined_primal(&args[0]) {
+                    Some(Arc::clone(&op_ct))
+                } else {
+                    None
+                };
+                let cb = if is_undefined_primal(&args[1]) {
+                    let all_ct_axes: Vec<usize> = (0..ct_av.ndim()).collect();
+                    let total = if all_ct_axes.is_empty() {
+                        ct
+                    } else {
+                        lax_bind_with_parent(
+                            p.as_ref(),
+                            reduce_sum_p(),
+                            &[ct],
+                            &make_params(vec![("axes", Arc::new(all_ct_axes))]),
+                            prov,
+                        )?
+                    };
+                    let inner_axes: Vec<usize> = (0..op_av.ndim()).collect();
+                    let inner_sum = if inner_axes.is_empty() {
+                        op_ct
+                    } else {
+                        lax_bind_with_parent(
+                            p.as_ref(),
+                            reduce_sum_p(),
+                            &[op_ct],
+                            &make_params(vec![("axes", Arc::new(inner_axes))]),
+                            prov,
+                        )?
+                    };
+                    Some(lax_bind_with_parent(
+                        p.as_ref(),
+                        sub_p(),
+                        &[total, inner_sum],
+                        &empty_params(),
+                        prov,
+                    )?)
+                } else {
+                    None
+                };
+                Ok(vec![ca, cb])
+            }),
+        );
+        let pad_b = pad.clone();
+        register_fancy_batcher(
+            &pad,
+            Arc::new(move |parent, axis_data, args, dims, params, prov| {
+                let pref = PrimitiveRef::from(&pad_b);
+                if dims.iter().all(BatchDim::is_not_mapped) {
+                    let o = bind_batch_primitive_with_parent(parent, &pref, args, params, prov)?;
+                    return Ok((o, vec![BatchDim::NotMapped]));
+                }
+                let cfg = unbox_pad_cfg(params)?;
+                let op = bdim_at_front(
+                    parent,
+                    Arc::clone(&args[0]),
+                    &dims[0],
+                    axis_data.size,
+                    None,
+                    prov,
+                )?;
+                let mut new_cfg = vec![(0isize, 0isize, 0isize)];
+                new_cfg.extend(cfg);
+                let bp = make_params(vec![("padding_config", Arc::new(new_cfg))]);
+                let o = bind_batch_primitive_with_parent(
+                    parent,
+                    &pref,
+                    &[op, Arc::clone(&args[1])],
+                    &bp,
+                    prov,
+                )?;
+                Ok((o, vec![BatchDim::Axis(0)]))
+            }),
+        );
+    }
+
+    LaxOpsPrims {
+        reduce_prod,
+        reduce_max,
+        reduce_min,
+        reduce_and,
+        reduce_or,
+        argmax,
+        argmin,
+        cumsum,
+        cumprod,
+        cummax,
+        cummin,
+        sort,
+        dot_general,
+        pad,
+    }
+});
+
+pub fn reduce_prod_p() -> &'static Primitive {
+    &LAX_OPS_PRIMS.reduce_prod
+}
+pub fn reduce_max_p() -> &'static Primitive {
+    &LAX_OPS_PRIMS.reduce_max
+}
+pub fn reduce_min_p() -> &'static Primitive {
+    &LAX_OPS_PRIMS.reduce_min
+}
+pub fn reduce_and_p() -> &'static Primitive {
+    &LAX_OPS_PRIMS.reduce_and
+}
+pub fn reduce_or_p() -> &'static Primitive {
+    &LAX_OPS_PRIMS.reduce_or
+}
+pub fn argmax_p() -> &'static Primitive {
+    &LAX_OPS_PRIMS.argmax
+}
+pub fn argmin_p() -> &'static Primitive {
+    &LAX_OPS_PRIMS.argmin
+}
+pub fn cumsum_p() -> &'static Primitive {
+    &LAX_OPS_PRIMS.cumsum
+}
+pub fn cumprod_p() -> &'static Primitive {
+    &LAX_OPS_PRIMS.cumprod
+}
+pub fn cummax_p() -> &'static Primitive {
+    &LAX_OPS_PRIMS.cummax
+}
+pub fn cummin_p() -> &'static Primitive {
+    &LAX_OPS_PRIMS.cummin
+}
+pub fn sort_p() -> &'static Primitive {
+    &LAX_OPS_PRIMS.sort
+}
+pub fn dot_general_p() -> &'static Primitive {
+    &LAX_OPS_PRIMS.dot_general
+}
+pub fn pad_p() -> &'static Primitive {
+    &LAX_OPS_PRIMS.pad
+}
+
+fn normalize_axes_for_op(
+    operand: &CoreIrValue,
+    axes: &[isize],
+    name: &str,
+) -> Result<Vec<usize>, SourceError> {
+    let prov = super::super::array::default_array_provider();
+    let aval = ad::typeof_core(prov.as_ref(), operand)
+        .map_err(|e| SourceError::new(SourceErrorClass::RuntimeError, e.to_string()))?;
+    let shaped = aval.downcast_ref::<ShapedArray>().ok_or_else(|| {
+        SourceError::new(
+            SourceErrorClass::TypeError,
+            format!("expected ShapedArray in {name}"),
+        )
+    })?;
+    let mut norm = Vec::with_capacity(axes.len());
+    for &ax in axes {
+        let u = canonicalize_axis(ax, shaped.ndim())?;
+        if norm.contains(&u) {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!("duplicate axis {ax}"),
+            ));
+        }
+        norm.push(u);
+    }
+    norm.sort_unstable();
+    Ok(norm)
+}
+
+pub fn reduce_prod(operand: &CoreIrValue, axes: &[isize]) -> Result<CoreIrValue, SourceError> {
+    let norm = normalize_axes_for_op(operand, axes, "reduce_prod")?;
+    lax_bind(
+        reduce_prod_p(),
+        &[Arc::clone(operand)],
+        make_params(vec![("axes", Arc::new(norm))]),
+    )
+}
+pub fn reduce_max(operand: &CoreIrValue, axes: &[isize]) -> Result<CoreIrValue, SourceError> {
+    let norm = normalize_axes_for_op(operand, axes, "reduce_max")?;
+    lax_bind(
+        reduce_max_p(),
+        &[Arc::clone(operand)],
+        make_params(vec![("axes", Arc::new(norm))]),
+    )
+}
+pub fn reduce_min(operand: &CoreIrValue, axes: &[isize]) -> Result<CoreIrValue, SourceError> {
+    let norm = normalize_axes_for_op(operand, axes, "reduce_min")?;
+    lax_bind(
+        reduce_min_p(),
+        &[Arc::clone(operand)],
+        make_params(vec![("axes", Arc::new(norm))]),
+    )
+}
+pub fn reduce_and(operand: &CoreIrValue, axes: &[isize]) -> Result<CoreIrValue, SourceError> {
+    let norm = normalize_axes_for_op(operand, axes, "reduce_and")?;
+    lax_bind(
+        reduce_and_p(),
+        &[Arc::clone(operand)],
+        make_params(vec![("axes", Arc::new(norm))]),
+    )
+}
+pub fn reduce_or(operand: &CoreIrValue, axes: &[isize]) -> Result<CoreIrValue, SourceError> {
+    let norm = normalize_axes_for_op(operand, axes, "reduce_or")?;
+    lax_bind(
+        reduce_or_p(),
+        &[Arc::clone(operand)],
+        make_params(vec![("axes", Arc::new(norm))]),
+    )
+}
+
+pub fn argmax(
+    operand: &CoreIrValue,
+    axis: isize,
+    index_dtype: DType,
+) -> Result<CoreIrValue, SourceError> {
+    let norm = normalize_axes_for_op(operand, &[axis], "argmax")?;
+    lax_bind(
+        argmax_p(),
+        &[Arc::clone(operand)],
+        make_params(vec![
+            ("axes", Arc::new(norm)),
+            ("index_dtype", Arc::new(index_dtype)),
+        ]),
+    )
+}
+pub fn argmin(
+    operand: &CoreIrValue,
+    axis: isize,
+    index_dtype: DType,
+) -> Result<CoreIrValue, SourceError> {
+    let norm = normalize_axes_for_op(operand, &[axis], "argmin")?;
+    lax_bind(
+        argmin_p(),
+        &[Arc::clone(operand)],
+        make_params(vec![
+            ("axes", Arc::new(norm)),
+            ("index_dtype", Arc::new(index_dtype)),
+        ]),
+    )
+}
+
+pub fn cumsum(
+    operand: &CoreIrValue,
+    axis: isize,
+    reverse: bool,
+) -> Result<CoreIrValue, SourceError> {
+    let norm = normalize_axes_for_op(operand, &[axis], "cumsum")?;
+    lax_bind(
+        cumsum_p(),
+        &[Arc::clone(operand)],
+        make_params(vec![
+            ("axis", Arc::new(norm[0])),
+            ("reverse", Arc::new(reverse)),
+        ]),
+    )
+}
+pub fn cumprod(
+    operand: &CoreIrValue,
+    axis: isize,
+    reverse: bool,
+) -> Result<CoreIrValue, SourceError> {
+    let norm = normalize_axes_for_op(operand, &[axis], "cumprod")?;
+    lax_bind(
+        cumprod_p(),
+        &[Arc::clone(operand)],
+        make_params(vec![
+            ("axis", Arc::new(norm[0])),
+            ("reverse", Arc::new(reverse)),
+        ]),
+    )
+}
+pub fn cummax(
+    operand: &CoreIrValue,
+    axis: isize,
+    reverse: bool,
+) -> Result<CoreIrValue, SourceError> {
+    let norm = normalize_axes_for_op(operand, &[axis], "cummax")?;
+    lax_bind(
+        cummax_p(),
+        &[Arc::clone(operand)],
+        make_params(vec![
+            ("axis", Arc::new(norm[0])),
+            ("reverse", Arc::new(reverse)),
+        ]),
+    )
+}
+pub fn cummin(
+    operand: &CoreIrValue,
+    axis: isize,
+    reverse: bool,
+) -> Result<CoreIrValue, SourceError> {
+    let norm = normalize_axes_for_op(operand, &[axis], "cummin")?;
+    lax_bind(
+        cummin_p(),
+        &[Arc::clone(operand)],
+        make_params(vec![
+            ("axis", Arc::new(norm[0])),
+            ("reverse", Arc::new(reverse)),
+        ]),
+    )
+}
+
+pub fn sort(operand: &CoreIrValue, dimension: isize) -> Result<CoreIrValue, SourceError> {
+    let norm = normalize_axes_for_op(operand, &[dimension], "sort")?;
+    lax_bind(
+        sort_p(),
+        &[Arc::clone(operand)],
+        make_params(vec![("dimension", Arc::new(norm[0]))]),
+    )
+}
+
+pub fn dot_general(
+    lhs: &CoreIrValue,
+    rhs: &CoreIrValue,
+    dimension_numbers: DotDimensionNumbers,
+) -> Result<CoreIrValue, SourceError> {
+    lax_bind(
+        dot_general_p(),
+        &[Arc::clone(lhs), Arc::clone(rhs)],
+        make_params(vec![("dimension_numbers", Arc::new(dimension_numbers))]),
+    )
+}
+
+pub fn pad(
+    operand: &CoreIrValue,
+    padding_value: &CoreIrValue,
+    padding_config: &[(isize, isize, isize)],
+) -> Result<CoreIrValue, SourceError> {
+    lax_bind(
+        pad_p(),
+        &[Arc::clone(operand), Arc::clone(padding_value)],
+        make_params(vec![("padding_config", Arc::new(padding_config.to_vec()))]),
+    )
+}
+
+pub(crate) fn lax_reduce_axis0(
+    parent: Option<&CoreIrValue>,
+    val: CoreIrValue,
+    provider: &dyn AdProvider,
+) -> Result<CoreIrValue, CoreIrError> {
+    let params = make_params(vec![("axes", Arc::new(vec![0usize]))]);
+    lax_bind_with_parent(parent, reduce_sum_p(), &[val], &params, provider)
 }
