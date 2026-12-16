@@ -648,6 +648,19 @@ unsafe impl Send for ConfigLibrary {}
 unsafe impl Sync for ConfigLibrary {}
 
 impl ConfigLibrary {
+    /// The shared library built by this crate's Python-free native build step.
+    ///
+    /// This is a Cargo build artifact path, not a relocatable installation
+    /// contract. Packagers should provide an explicit deployed path to [`open`].
+    pub fn bundled_path() -> &'static Path {
+        Path::new(env!("JAXLIB_CONFIG_LIBRARY"))
+    }
+
+    /// Loads the shared library built for the current Cargo target.
+    pub fn open_bundled() -> Result<Self, ConfigApiError> {
+        Self::open(Self::bundled_path())
+    }
+
     /// Loads `path` and validates the exported table.
     pub fn open(path: &Path) -> Result<Self, ConfigApiError> {
         let handle = NativeLibrary::open(path)?;

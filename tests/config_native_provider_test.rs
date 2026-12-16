@@ -138,6 +138,20 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     let provider = Arc::new(
         ConfigNativeProvider::open(&library).expect("load native config provider fixture"),
     );
+    let bundled_provider =
+        ConfigNativeProvider::open_bundled().expect("load the Cargo-built native config provider");
+    let bundled_value = NativeConfigValue::string("bundled-default");
+    let bundled_id = bundled_provider
+        .register(
+            "bundled_native_provider_test",
+            bundled_value.clone(),
+            ConfigMetadata::default(),
+        )
+        .expect("register through Cargo-built native config provider");
+    assert_eq!(
+        bundled_provider.get(bundled_id).unwrap().identity(),
+        bundled_value.identity()
+    );
     let config = Config::new(Arc::clone(&provider));
 
     let initial = register_initial_states_from(&config, |_| None).expect("register initial states");

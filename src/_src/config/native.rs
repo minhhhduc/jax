@@ -617,6 +617,11 @@ pub struct ConfigNativeProvider {
 }
 
 impl ConfigNativeProvider {
+    /// Opens the Python-free config library built with the `jaxlib` crate.
+    pub fn open_bundled() -> Result<Self, NativeConfigError> {
+        Self::open(ConfigLibrary::bundled_path())
+    }
+
     pub fn open(path: impl AsRef<Path>) -> Result<Self, NativeConfigError> {
         Ok(Self {
             library: Arc::new(ConfigLibrary::open(path.as_ref())?),
