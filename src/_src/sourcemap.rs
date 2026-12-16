@@ -20,7 +20,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, RwLock};
 
 use crate::_src::core::{SharedList, SourceError, SourceErrorClass};
-use crate::_src::deprecations::python_repr;
+use crate::_src::deprecations::{python_float_repr, python_repr};
 pub use jax_macros::dataclass;
 use num_bigint::{BigInt, Sign};
 
@@ -1235,13 +1235,7 @@ fn format_python_float(value: f64) -> String {
     if value == f64::NEG_INFINITY {
         return "-Infinity".to_owned();
     }
-    let rendered = format!("{value:?}");
-    let Some((mantissa, exponent)) = rendered.split_once('e') else {
-        return rendered;
-    };
-    let exponent = exponent.parse::<i32>().expect("Rust float exponent");
-    let sign = if exponent < 0 { '-' } else { '+' };
-    format!("{mantissa}e{sign}{:02}", exponent.unsigned_abs())
+    python_float_repr(value)
 }
 
 struct JsonParser<'a> {
