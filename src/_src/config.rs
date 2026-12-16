@@ -1249,6 +1249,7 @@ where
     let mut help = help.into();
     let mut extra_description = options.extra_description;
     if options.upgrade {
+        help.push(' ');
         help.push_str(UPGRADE_BOOL_HELP);
         extra_description.push_str(UPGRADE_BOOL_EXTRA_DESCRIPTION);
     }
@@ -1301,6 +1302,7 @@ where
     let mut help = help.into();
     let mut extra_description = options.extra_description;
     if options.upgrade {
+        help.push(' ');
         help.push_str(UPGRADE_BOOL_HELP);
         extra_description.push_str(UPGRADE_BOOL_EXTRA_DESCRIPTION);
     }
