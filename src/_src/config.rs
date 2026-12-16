@@ -12,6 +12,7 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
+pub use super::core::SourceErrorClass;
 use super::deprecations::python_repr;
 pub use super::dtypes::{ExplicitX64Mode, NumpyDtypePromotion};
 
@@ -76,6 +77,7 @@ pub trait NativeConfigProvider: 'static {
 pub struct ConfigParseError {
     pub message: String,
     source: Option<Arc<dyn Error + Send + Sync>>,
+    source_class: Option<SourceErrorClass>,
 }
 
 impl ConfigParseError {
@@ -83,6 +85,7 @@ impl ConfigParseError {
         Self {
             message: message.into(),
             source: None,
+            source_class: None,
         }
     }
     pub fn with_source<E>(message: impl Into<String>, source: E) -> Self
@@ -92,7 +95,20 @@ impl ConfigParseError {
         Self {
             message: message.into(),
             source: Some(Arc::new(source)),
+            source_class: None,
         }
+    }
+
+    pub fn with_class(class: SourceErrorClass, message: impl Into<String>) -> Self {
+        Self {
+            message: message.into(),
+            source: None,
+            source_class: Some(class),
+        }
+    }
+
+    pub const fn source_class(&self) -> Option<SourceErrorClass> {
+        self.source_class
     }
 }
 
@@ -816,6 +832,9 @@ pub struct SourceNumericDiagnostic {
     pub type_name: String,
 }
 
+/// Shared source `str(value)`/`type(value)` diagnostic payload for parsers.
+pub type SourceValueDiagnostic = SourceNumericDiagnostic;
+
 pub trait SourceNumericValue {
     fn source_numeric_input(&self) -> SourceNumericInput;
     fn source_numeric_diagnostic(&self) -> Result<SourceNumericDiagnostic, ConfigParseError>;
@@ -846,9 +865,12 @@ where
         }
         SourceNumericInput::Float | SourceNumericInput::Other => {
             let SourceNumericDiagnostic { repr, type_name } = value.source_numeric_diagnostic()?;
-            Err(ConfigParseError::new(format!(
-                "new int config value must be None or of type int, got {repr} of type {type_name}"
-            )))
+            Err(ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!(
+                    "new int config value must be None or of type int, got {repr} of type {type_name}"
+                ),
+            ))
         }
     }
 }
@@ -864,9 +886,62 @@ where
         }
         SourceNumericInput::Other => {
             let SourceNumericDiagnostic { repr, type_name } = value.source_numeric_diagnostic()?;
-            Err(ConfigParseError::new(format!(
-                "new float config value must be None or of type float, got {repr} of type {type_name}"
-            )))
+            Err(ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!(
+                    "new float config value must be None or of type float, got {repr} of type {type_name}"
+                ),
+            ))
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum SourceStringInput {
+    None,
+    String,
+    Other,
+}
+
+pub trait SourceStringValue {
+    fn source_string_input(&self) -> SourceStringInput;
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError>;
+}
+
+pub fn string_state_parser<P>(value: P::Value) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceStringValue,
+{
+    match value.source_string_input() {
+        SourceStringInput::String => Ok(value),
+        SourceStringInput::None | SourceStringInput::Other => {
+            let SourceValueDiagnostic { repr, type_name } = value.source_string_diagnostic()?;
+            Err(ConfigParseError::with_class(
+                SourceErrorClass::TypeError,
+                format!(
+                    "new string config value must be of type str, got {repr} of type {type_name}."
+                ),
+            ))
+        }
+    }
+}
+
+pub fn optional_string_state_parser<P>(value: P::Value) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceStringValue,
+{
+    match value.source_string_input() {
+        SourceStringInput::None | SourceStringInput::String => Ok(value),
+        SourceStringInput::Other => {
+            let SourceValueDiagnostic { repr, type_name } = value.source_string_diagnostic()?;
+            Err(ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!(
+                    "new string config value must be None or of type str, got {repr} of type {type_name}."
+                ),
+            ))
         }
     }
 }
@@ -914,12 +989,15 @@ where
         SourceEnumInput::String(value) => return Ok(P::Value::from(E::from_source_str(&value)?)),
         SourceEnumInput::Enum(value) => value,
         SourceEnumInput::Other { repr, type_name } => {
-            return Err(ConfigParseError::new(format!(
-                "new enum value must be an instance of {}, got {} of type {}.",
-                E::source_name(),
-                repr,
-                type_name
-            )));
+            return Err(ConfigParseError::with_class(
+                SourceErrorClass::TypeError,
+                format!(
+                    "new enum value must be an instance of {}, got {} of type {}.",
+                    E::source_name(),
+                    repr,
+                    type_name
+                ),
+            ));
         }
     };
     extra_validator(&parsed)?;
