@@ -13,11 +13,11 @@ use jax::_src::config::{
     BoolStateOptions, Config, ConfigError, ConfigMetadata, ConfigParseError, ExplicitX64Mode,
     NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumOptions, SourceErrorClass,
     SourceNumericInput, SourceNumericValue, SourceStringInput, SourceStringValue, StateOptions,
-    bool_state, enum_state_parser, enum_state_parser_with_validator, enum_string_state_parser,
-    enum_string_state_parser_with_validator, float_state_parser, int_state_parser,
-    int_state_parser_with_validator, make_user_context, optional_bool_state,
-    optional_enum_string_state_parser, optional_string_state_parser, parse_bool_value,
-    register_initial_states_from, string_state_parser,
+    StringStateOptions, bool_state, enum_state_parser, enum_state_parser_with_validator,
+    enum_string_state_parser, enum_string_state_parser_with_validator, float_state_parser,
+    int_state_parser, int_state_parser_with_validator, make_user_context, optional_bool_state,
+    optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
+    parse_bool_value, register_initial_states_from, string_state, string_state_parser,
 };
 use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
@@ -138,8 +138,9 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     let provider = Arc::new(
         ConfigNativeProvider::open(&library).expect("load native config provider fixture"),
     );
-    let bundled_provider =
-        ConfigNativeProvider::open_bundled().expect("load the Cargo-built native config provider");
+    let bundled_provider = Arc::new(
+        ConfigNativeProvider::open_bundled().expect("load the Cargo-built native config provider"),
+    );
     let bundled_value = NativeConfigValue::string("bundled-default");
     let bundled_id = bundled_provider
         .register(
@@ -151,6 +152,51 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     assert_eq!(
         bundled_provider.get(bundled_id).unwrap().identity(),
         bundled_value.identity()
+    );
+    let bundled_config = Config::new(Arc::clone(&bundled_provider));
+    let bundled_string = string_state(
+        &bundled_config,
+        "bundled_string_factory",
+        "fallback".to_owned(),
+        "bundled string",
+        |_| Some("from-env".to_owned()),
+        StringStateOptions::default(),
+    )
+    .expect("bundled string factory should use the ABI");
+    assert_eq!(
+        bundled_string.value().unwrap().source_string_input(),
+        SourceStringInput::ExactString("from-env")
+    );
+    let bundled_update = NativeConfigValue::string("updated");
+    bundled_string
+        .set(bundled_update.clone())
+        .expect("bundled string update should preserve identity");
+    assert_eq!(
+        bundled_string.value().unwrap().identity(),
+        bundled_update.identity()
+    );
+    let bundled_optional = optional_string_state(
+        &bundled_config,
+        "bundled_optional_string_factory",
+        None,
+        "bundled optional string",
+        |_| None,
+        StringStateOptions::default(),
+    )
+    .expect("bundled optional string factory should use the ABI");
+    let bundled_none = bundled_optional.value().unwrap();
+    assert!(bundled_provider.is_none(&bundled_none));
+    assert_eq!(
+        bundled_none.identity(),
+        NativeConfigValue::none().identity()
+    );
+    let bundled_optional_update = NativeConfigValue::string("optional-updated");
+    bundled_optional
+        .set(bundled_optional_update.clone())
+        .expect("bundled optional string update should preserve identity");
+    assert_eq!(
+        bundled_optional.value().unwrap().identity(),
+        bundled_optional_update.identity()
     );
     let config = Config::new(Arc::clone(&provider));
 

@@ -21,7 +21,8 @@ use super::{
     ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
     NumpyDtypePromotion, SourceEnum, SourceEnumInput, SourceEnumValue, SourceErrorClass,
     SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue, SourceOptionalBoolValue,
-    SourceStringInput, SourceStringValue, SourceTruthiness,
+    SourceOptionalStringStateValue, SourceStringInput, SourceStringStateValue, SourceStringValue,
+    SourceTruthiness,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -491,6 +492,18 @@ impl SourceStringValue for NativeConfigValue {
 
     fn source_string_diagnostic(&self) -> Result<SourceNumericDiagnostic, ConfigParseError> {
         self.source_numeric_diagnostic()
+    }
+}
+
+impl SourceStringStateValue for NativeConfigValue {
+    fn from_source_string(value: String) -> Self {
+        Self::string(value)
+    }
+}
+
+impl SourceOptionalStringStateValue for NativeConfigValue {
+    fn source_none() -> Self {
+        Self::none()
     }
 }
 
