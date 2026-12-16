@@ -5,14 +5,19 @@ use std::sync::{Arc, Mutex};
 
 use jax::_src::config::{
     Config, ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
-    NumpyDtypePromotion, SourceEnumInput, SourceEnumValue, SourceTruthiness, bool_env,
-    bool_env_from, bool_state_parser, enum_state_parser, enum_state_parser_with_validator,
-    parse_bool_value, parse_enum_class, register_initial_states, register_initial_states_from,
+    NumpyDtypePromotion, SourceEnumInput, SourceEnumValue, SourceNumericDiagnostic,
+    SourceNumericInput, SourceNumericValue, SourceTruthiness, bool_env, bool_env_from,
+    bool_state_parser, enum_state_parser, enum_state_parser_with_validator, float_state_parser,
+    int_state_parser, int_state_parser_with_validator, parse_bool_value, parse_enum_class,
+    register_initial_states, register_initial_states_from,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 enum Value {
     Bool(bool),
+    Int(i64),
+    Float(String),
+    None,
     String(String),
     Explicit(ExplicitX64Mode),
     Promotion(NumpyDtypePromotion),
@@ -72,10 +77,60 @@ impl SourceTruthiness for Value {
         match self {
             Value::Bool(value) => Ok(*value),
             Value::String(value) => Ok(!value.is_empty()),
-            Value::Explicit(_) | Value::Promotion(_) | Value::Custom { .. } => {
-                Err(ConfigParseError::new("invalid truthiness"))
+            Value::None => Ok(false),
+            Value::Explicit(_)
+            | Value::Promotion(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Custom { .. } => Err(ConfigParseError::new("invalid truthiness")),
+        }
+    }
+}
+
+impl SourceNumericValue for Value {
+    fn source_numeric_input(&self) -> SourceNumericInput {
+        match self {
+            Value::None => SourceNumericInput::None,
+            Value::Bool(_) | Value::Int(_) => SourceNumericInput::Integer,
+            Value::Float(_) => SourceNumericInput::Float,
+            Value::String(_) | Value::Explicit(_) | Value::Promotion(_) | Value::Custom { .. } => {
+                SourceNumericInput::Other
             }
         }
+    }
+
+    fn source_numeric_diagnostic(&self) -> Result<SourceNumericDiagnostic, ConfigParseError> {
+        Ok(match self {
+            Value::Bool(value) => SourceNumericDiagnostic {
+                repr: if *value { "True" } else { "False" }.into(),
+                type_name: "<class 'bool'>".into(),
+            },
+            Value::Int(value) => SourceNumericDiagnostic {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".into(),
+            },
+            Value::Float(value) | Value::String(value) => SourceNumericDiagnostic {
+                repr: value.clone(),
+                type_name: if matches!(self, Value::Float(_)) {
+                    "<class 'float'>"
+                } else {
+                    "<class 'str'>"
+                }
+                .into(),
+            },
+            Value::None => SourceNumericDiagnostic {
+                repr: "None".into(),
+                type_name: "<class 'NoneType'>".into(),
+            },
+            Value::Explicit(_) | Value::Promotion(_) => SourceNumericDiagnostic {
+                repr: "<enum>".into(),
+                type_name: "<enum 'ConfigEnum'>".into(),
+            },
+            Value::Custom { source_str, .. } => SourceNumericDiagnostic {
+                repr: source_str.clone(),
+                type_name: "<class 'CustomValue'>".into(),
+            },
+        })
     }
 }
 impl SourceEnumValue<NumpyDtypePromotion> for Value {
@@ -90,6 +145,18 @@ impl SourceEnumValue<NumpyDtypePromotion> for Value {
             Value::Explicit(_) => SourceEnumInput::Other {
                 repr: "<explicit>".into(),
                 type_name: "<enum 'ExplicitX64Mode'>".into(),
+            },
+            Value::Int(value) => SourceEnumInput::Other {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".into(),
+            },
+            Value::Float(value) => SourceEnumInput::Other {
+                repr: value.clone(),
+                type_name: "<class 'float'>".into(),
+            },
+            Value::None => SourceEnumInput::Other {
+                repr: "None".into(),
+                type_name: "<class 'NoneType'>".into(),
             },
             Value::Custom { source_str, .. } => SourceEnumInput::Other {
                 repr: source_str.clone(),
@@ -110,6 +177,18 @@ impl SourceEnumValue<ExplicitX64Mode> for Value {
             Value::Promotion(_) => SourceEnumInput::Other {
                 repr: "<promotion>".into(),
                 type_name: "<enum 'NumpyDtypePromotion'>".into(),
+            },
+            Value::Int(value) => SourceEnumInput::Other {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".into(),
+            },
+            Value::Float(value) => SourceEnumInput::Other {
+                repr: value.clone(),
+                type_name: "<class 'float'>".into(),
+            },
+            Value::None => SourceEnumInput::Other {
+                repr: "None".into(),
+                type_name: "<class 'NoneType'>".into(),
             },
             Value::Custom { source_str, .. } => SourceEnumInput::Other {
                 repr: source_str.clone(),
@@ -253,6 +332,47 @@ fn parser_macros_match_direct_calls_and_errors() {
     .unwrap_err()
     .to_string();
     assert_eq!(direct, bang);
+
+    assert_eq!(
+        int_state_parser::<Provider>(Value::Bool(true)).unwrap(),
+        jax::macros::_src::config::int_state_parser!(Provider; Value::Bool(true)).unwrap()
+    );
+    assert_eq!(
+        float_state_parser::<Provider>(Value::Int(3)).unwrap(),
+        jax::macros::_src::config::float_state_parser!(Provider; Value::Int(3)).unwrap()
+    );
+    assert_eq!(
+        float_state_parser::<Provider>(Value::Float("1.5".into())).unwrap(),
+        jax::macros::_src::config::float_state_parser!(Provider; Value::Float("1.5".into()))
+            .unwrap()
+    );
+    assert_eq!(
+        int_state_parser::<Provider>(Value::None).unwrap(),
+        jax::macros::_src::config::int_state_parser!(Provider; Value::None).unwrap()
+    );
+
+    let direct_calls = Arc::new(AtomicUsize::new(0));
+    let direct_value_calls = Arc::clone(&direct_calls);
+    let direct = int_state_parser_with_validator::<Provider, _>(
+        {
+            direct_value_calls.fetch_add(1, Ordering::SeqCst);
+            Value::Int(4)
+        },
+        |_| Ok(()),
+    );
+    let macro_calls = Arc::new(AtomicUsize::new(0));
+    let macro_value_calls = Arc::clone(&macro_calls);
+    let bang = jax::macros::_src::config::int_state_parser_with_validator!(
+        Provider;
+        {
+            macro_value_calls.fetch_add(1, Ordering::SeqCst);
+            Value::Int(4)
+        },
+        |_| Ok(())
+    );
+    assert_eq!(direct.unwrap(), bang.unwrap());
+    assert_eq!(direct_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(macro_calls.load(Ordering::SeqCst), 1);
 
     let direct = parse_enum_class::<NumpyDtypePromotion>(Err(ConfigParseError::new("bad")))
         .unwrap_err()

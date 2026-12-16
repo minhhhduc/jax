@@ -796,6 +796,81 @@ where
     Ok(P::Value::from(value.source_truthy()?))
 }
 
+/// Source-level classification used by the numeric config-state parsers.
+///
+/// The numeric helpers validate values without converting or cloning them, so
+/// callers retain the original source value (and any identity it carries).
+/// Python's `bool` and `IntEnum` cases are represented by `Integer` by their
+/// provider, matching `isinstance(value, int)`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum SourceNumericInput {
+    None,
+    Integer,
+    Float,
+    Other,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct SourceNumericDiagnostic {
+    pub repr: String,
+    pub type_name: String,
+}
+
+pub trait SourceNumericValue {
+    fn source_numeric_input(&self) -> SourceNumericInput;
+    fn source_numeric_diagnostic(&self) -> Result<SourceNumericDiagnostic, ConfigParseError>;
+}
+
+pub fn int_state_parser<P>(value: P::Value) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceNumericValue,
+{
+    int_state_parser_with_validator::<P, _>(value, |_| Ok(()))
+}
+
+pub fn int_state_parser_with_validator<P, F>(
+    value: P::Value,
+    validator: F,
+) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceNumericValue,
+    F: FnOnce(&P::Value) -> Result<(), ConfigParseError>,
+{
+    match value.source_numeric_input() {
+        SourceNumericInput::None => Ok(value),
+        SourceNumericInput::Integer => {
+            validator(&value)?;
+            Ok(value)
+        }
+        SourceNumericInput::Float | SourceNumericInput::Other => {
+            let SourceNumericDiagnostic { repr, type_name } = value.source_numeric_diagnostic()?;
+            Err(ConfigParseError::new(format!(
+                "new int config value must be None or of type int, got {repr} of type {type_name}"
+            )))
+        }
+    }
+}
+
+pub fn float_state_parser<P>(value: P::Value) -> Result<P::Value, ConfigParseError>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceNumericValue,
+{
+    match value.source_numeric_input() {
+        SourceNumericInput::None | SourceNumericInput::Integer | SourceNumericInput::Float => {
+            Ok(value)
+        }
+        SourceNumericInput::Other => {
+            let SourceNumericDiagnostic { repr, type_name } = value.source_numeric_diagnostic()?;
+            Err(ConfigParseError::new(format!(
+                "new float config value must be None or of type float, got {repr} of type {type_name}"
+            )))
+        }
+    }
+}
+
 /// Source-level classification for an enum parser input.
 ///
 /// For `Other`, `repr` is the provider's source `str(value)` text (the text

@@ -8,8 +8,9 @@ use std::thread::ThreadId;
 use jax::_src::config::{
     Config, ConfigHookError, ConfigMetadata, ConfigParseError, ExplicitX64Mode,
     NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumInput, SourceEnumValue,
-    SourceTruthiness, StateOptions, bool_env_from, enum_state_parser_with_validator,
-    parse_bool_value, register_initial_states_from,
+    SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue, SourceTruthiness,
+    StateOptions, bool_env_from, enum_state_parser_with_validator, float_state_parser,
+    int_state_parser_with_validator, parse_bool_value, register_initial_states_from,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -19,9 +20,12 @@ enum Value {
     Explicit(ExplicitX64Mode),
     Promotion(NumpyDtypePromotion),
     String(String),
+    Float(String),
     Custom { repr: String, display: String },
     None,
 }
+
+static NUMERIC_DIAGNOSTIC_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 struct CodecError(&'static str);
@@ -92,10 +96,69 @@ impl SourceTruthiness for Value {
             Value::Bool(value) => Ok(*value),
             Value::String(value) => Ok(!value.is_empty()),
             Value::None => Ok(false),
-            Value::Explicit(_) | Value::Promotion(_) | Value::Int(_) | Value::Custom { .. } => {
-                Err(ConfigParseError::new("invalid truthiness"))
+            Value::Explicit(_)
+            | Value::Promotion(_)
+            | Value::Int(_)
+            | Value::Float(_)
+            | Value::Custom { .. } => Err(ConfigParseError::new("invalid truthiness")),
+        }
+    }
+}
+
+impl SourceNumericValue for Value {
+    fn source_numeric_input(&self) -> SourceNumericInput {
+        match self {
+            Value::None => SourceNumericInput::None,
+            Value::Bool(_) | Value::Int(_) => SourceNumericInput::Integer,
+            Value::Float(_) => SourceNumericInput::Float,
+            Value::String(_) | Value::Explicit(_) | Value::Promotion(_) | Value::Custom { .. } => {
+                SourceNumericInput::Other
             }
         }
+    }
+
+    fn source_numeric_diagnostic(&self) -> Result<SourceNumericDiagnostic, ConfigParseError> {
+        NUMERIC_DIAGNOSTIC_CALLS.fetch_add(1, Ordering::SeqCst);
+        if matches!(
+            self,
+            Value::Custom { display, .. } if display == "diagnostic-failure"
+        ) {
+            return Err(ConfigParseError::with_source(
+                "numeric diagnostic failed",
+                CodecError("diagnostic callback failure"),
+            ));
+        }
+        Ok(match self {
+            Value::Bool(value) => SourceNumericDiagnostic {
+                repr: if *value { "True" } else { "False" }.into(),
+                type_name: "<class 'bool'>".into(),
+            },
+            Value::Int(value) => SourceNumericDiagnostic {
+                repr: value.to_string(),
+                type_name: "<class 'int'>".into(),
+            },
+            Value::Float(value) | Value::String(value) => SourceNumericDiagnostic {
+                repr: value.clone(),
+                type_name: if matches!(self, Value::Float(_)) {
+                    "<class 'float'>"
+                } else {
+                    "<class 'str'>"
+                }
+                .into(),
+            },
+            Value::None => SourceNumericDiagnostic {
+                repr: "None".into(),
+                type_name: "<class 'NoneType'>".into(),
+            },
+            Value::Explicit(_) | Value::Promotion(_) => SourceNumericDiagnostic {
+                repr: "<enum>".into(),
+                type_name: "<enum 'ConfigEnum'>".into(),
+            },
+            Value::Custom { display, .. } => SourceNumericDiagnostic {
+                repr: display.clone(),
+                type_name: "<class 'CustomValue'>".into(),
+            },
+        })
     }
 }
 
@@ -123,6 +186,10 @@ impl SourceEnumValue<ExplicitX64Mode> for Value {
             Value::Promotion(_) => SourceEnumInput::Other {
                 repr: "<promotion>".into(),
                 type_name: "<enum 'NumpyDtypePromotion'>".into(),
+            },
+            Value::Float(value) => SourceEnumInput::Other {
+                repr: value.clone(),
+                type_name: "<class 'float'>".into(),
             },
             Value::Custom { repr: _, display } => SourceEnumInput::Other {
                 repr: display.clone(),
@@ -156,6 +223,10 @@ impl SourceEnumValue<NumpyDtypePromotion> for Value {
             Value::Explicit(_) => SourceEnumInput::Other {
                 repr: "<explicit>".into(),
                 type_name: "<enum 'ExplicitX64Mode'>".into(),
+            },
+            Value::Float(value) => SourceEnumInput::Other {
+                repr: value.clone(),
+                type_name: "<class 'float'>".into(),
             },
             Value::Custom { repr: _, display } => SourceEnumInput::Other {
                 repr: display.clone(),
@@ -690,6 +761,92 @@ fn enum_string_branch_skips_extra_validator_like_source() {
         |_| Err(ConfigParseError::new("validator rejected exact enum")),
     );
     assert!(exact.is_err());
+}
+
+#[test]
+fn numeric_state_parsers_preserve_classification_order_and_original_value() {
+    NUMERIC_DIAGNOSTIC_CALLS.store(0, Ordering::SeqCst);
+    let calls = Arc::new(AtomicUsize::new(0));
+    let calls_in_validator = Arc::clone(&calls);
+    let integer = Value::Int(7);
+    let expected_integer = integer.clone();
+    assert_eq!(
+        int_state_parser_with_validator::<Provider, _>(integer.clone(), move |value| {
+            assert_eq!(value, &expected_integer);
+            calls_in_validator.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap(),
+        integer
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    assert_eq!(
+        int_state_parser_with_validator::<Provider, _>(Value::Bool(true), |_| Ok(())).unwrap(),
+        Value::Bool(true)
+    );
+    assert_eq!(
+        float_state_parser::<Provider>(Value::Bool(false)).unwrap(),
+        Value::Bool(false)
+    );
+    assert_eq!(
+        float_state_parser::<Provider>(Value::Int(3)).unwrap(),
+        Value::Int(3)
+    );
+    assert_eq!(
+        float_state_parser::<Provider>(Value::Float("1.5".into())).unwrap(),
+        Value::Float("1.5".into())
+    );
+    assert_eq!(NUMERIC_DIAGNOSTIC_CALLS.load(Ordering::SeqCst), 0);
+
+    let none_calls = Arc::new(AtomicUsize::new(0));
+    let none_calls_in_validator = Arc::clone(&none_calls);
+    assert_eq!(
+        int_state_parser_with_validator::<Provider, _>(Value::None, move |_| {
+            none_calls_in_validator.fetch_add(1, Ordering::SeqCst);
+            Err(ConfigParseError::new("None validator must not run"))
+        })
+        .unwrap(),
+        Value::None
+    );
+    assert_eq!(none_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(NUMERIC_DIAGNOSTIC_CALLS.load(Ordering::SeqCst), 0);
+
+    let invalid_calls = Arc::new(AtomicUsize::new(0));
+    let invalid_calls_in_validator = Arc::clone(&invalid_calls);
+    let invalid =
+        int_state_parser_with_validator::<Provider, _>(Value::Float("1.5".into()), move |_| {
+            invalid_calls_in_validator.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        })
+        .unwrap_err();
+    assert_eq!(invalid_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        invalid.to_string(),
+        "new int config value must be None or of type int, got 1.5 of type <class 'float'>"
+    );
+    assert_eq!(NUMERIC_DIAGNOSTIC_CALLS.load(Ordering::SeqCst), 1);
+    let diagnostic_failure = int_state_parser_with_validator::<Provider, _>(
+        Value::Custom {
+            repr: "debug".into(),
+            display: "diagnostic-failure".into(),
+        },
+        |_| Ok(()),
+    )
+    .unwrap_err();
+    assert_eq!(diagnostic_failure.to_string(), "numeric diagnostic failed");
+    assert!(
+        std::error::Error::source(&diagnostic_failure)
+            .and_then(|source| source.downcast_ref::<CodecError>())
+            .is_some()
+    );
+    assert_eq!(NUMERIC_DIAGNOSTIC_CALLS.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        float_state_parser::<Provider>(Value::String("x".into()))
+            .unwrap_err()
+            .to_string(),
+        "new float config value must be None or of type float, got x of type <class 'str'>"
+    );
 }
 
 #[test]
