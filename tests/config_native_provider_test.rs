@@ -602,6 +602,19 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     assert!(Arc::ptr_eq(&tuple.0[0], &tuple_abi_elements.0[0]));
     assert!(Arc::ptr_eq(&tuple.0[1], &tuple_abi_elements.0[1]));
     assert!(Arc::ptr_eq(&tuple.0[2], &tuple_abi_elements.0[2]));
+    let enum_tuple = NativeConfigValue::from(PyTreeTuple(vec![
+        Arc::new(ExplicitX64Mode::Warn),
+        Arc::new(NumpyDtypePromotion::Standard),
+    ]));
+    assert_eq!(
+        enum_tuple.source_numeric_diagnostic().unwrap().repr,
+        "(<ExplicitX64Mode.WARN: 1>, <NumpyDtypePromotion.STANDARD: 'standard'>)"
+    );
+    let unit_tuple = NativeConfigValue::from(PyTreeTuple(vec![Arc::new(())]));
+    assert_eq!(
+        unit_tuple.source_numeric_diagnostic().unwrap().repr,
+        "(None,)"
+    );
     let tuple_string_error = string_state_parser::<ConfigNativeProvider>(tuple_value.clone())
         .expect_err("tuple is not a string config value");
     assert_eq!(

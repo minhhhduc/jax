@@ -41,7 +41,7 @@ fn source_int_repr(value: &BigInt) -> Result<String, ConfigParseError> {
 
 fn tuple_element_repr(value: &CoreIrValue) -> Result<String, ConfigParseError> {
     let value = &**value as &dyn Any;
-    if value.is::<NativeNone>() || value.is::<PyTreeNone>() {
+    if value.is::<NativeNone>() || value.is::<PyTreeNone>() || value.is::<()>() {
         return Ok("None".to_owned());
     }
     if let Some(value) = value.downcast_ref::<bool>() {
@@ -57,19 +57,19 @@ fn tuple_element_repr(value: &CoreIrValue) -> Result<String, ConfigParseError> {
         return Ok(python_repr(value));
     }
     if let Some(value) = value.downcast_ref::<ExplicitX64Mode>() {
-        return Ok(match value {
-            ExplicitX64Mode::Warn => "1",
-            ExplicitX64Mode::Error => "2",
-            ExplicitX64Mode::Allow => "3",
-        }
-        .to_owned());
+        let (name, number) = match value {
+            ExplicitX64Mode::Warn => ("WARN", "1"),
+            ExplicitX64Mode::Error => ("ERROR", "2"),
+            ExplicitX64Mode::Allow => ("ALLOW", "3"),
+        };
+        return Ok(format!("<ExplicitX64Mode.{name}: {number}>"));
     }
     if let Some(value) = value.downcast_ref::<NumpyDtypePromotion>() {
-        return Ok(match value {
-            NumpyDtypePromotion::Standard => "'standard'",
-            NumpyDtypePromotion::Strict => "'strict'",
-        }
-        .to_owned());
+        let (name, text) = match value {
+            NumpyDtypePromotion::Standard => ("STANDARD", "'standard'"),
+            NumpyDtypePromotion::Strict => ("STRICT", "'strict'"),
+        };
+        return Ok(format!("<NumpyDtypePromotion.{name}: {text}>"));
     }
     if let Some(value) = value.downcast_ref::<PyTreeTuple>() {
         return tuple_repr(value);
