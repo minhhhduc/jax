@@ -12,6 +12,9 @@ use std::marker::PhantomData;
 use std::sync::{Arc, Mutex};
 use std::thread::{self, ThreadId};
 
+use num_bigint::BigInt;
+use unicode_general_category::{GeneralCategory, get_general_category};
+
 pub use super::core::SourceErrorClass;
 use super::deprecations::python_repr;
 pub use super::dtypes::{ExplicitX64Mode, NumpyDtypePromotion};
@@ -181,6 +184,7 @@ pub type ThreadHook<P> =
     Arc<dyn Fn(Option<<P as NativeConfigProvider>::Value>) -> Result<(), ConfigHookError>>;
 pub type BoolValidator<P> =
     Arc<dyn Fn(&<P as NativeConfigProvider>::Value) -> Result<(), ConfigParseError>>;
+pub type EnumValidator<E> = Arc<dyn Fn(&E) -> Result<(), ConfigParseError>>;
 pub type ConfigValues<P> = Vec<(String, <P as NativeConfigProvider>::Value)>;
 
 impl<P, T> NativeConfigCodec<P, T> for T
@@ -1354,28 +1358,34 @@ where
 
 /// Source `string_state` factory. Environment/default strings are converted
 /// through the provider's identity-preserving source string protocol.
-pub fn string_state<P, L>(
+pub fn string_state<P, D, L>(
     config: &Config<P>,
     name: impl Into<String>,
-    default: String,
+    default: D,
     help: impl Into<String>,
     lookup: L,
     options: StringStateOptions<P>,
 ) -> Result<State<P>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
+    D: Into<P::Value>,
     P::Value: SourceStringStateValue,
     L: Fn(&str) -> Option<String>,
 {
+    let default_value = default.into();
+    string_state_parser::<P>(default_value.clone()).map_err(ConfigError::Parse)?;
     let original_name = name.into();
-    let environment_name = original_name.to_uppercase();
-    let default = lookup(&environment_name).unwrap_or(default);
     let name = original_name.to_lowercase();
+    let environment_name = name.to_uppercase();
+    let default = match lookup(&environment_name) {
+        Some(value) => P::Value::from_source_string(value),
+        None => default_value,
+    };
     let help = help.into();
     let extra_description = options.extra_description;
     let state = config.register_state_raw_default(
         name.clone(),
-        P::Value::from_source_string(default),
+        default,
         StateOptions {
             parser: Some(Arc::new(string_state_parser::<P>)),
             global_hook: options.update_global_hook,
@@ -1408,16 +1418,41 @@ where
     P::Value: SourceOptionalStringStateValue,
     L: Fn(&str) -> Option<String>,
 {
+    let default_value = default
+        .map(P::Value::from_source_string)
+        .unwrap_or_else(P::Value::source_none);
+    optional_string_state_value(config, name, default_value, help, lookup, options)
+}
+
+/// Canonical optional string-state factory over an already classified source
+/// value. This preserves `None` and string-subclass identity when no
+/// environment override is supplied.
+pub fn optional_string_state_value<P, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: P::Value,
+    help: impl Into<String>,
+    lookup: L,
+    options: StringStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceOptionalStringStateValue,
+    L: Fn(&str) -> Option<String>,
+{
+    optional_string_state_parser::<P>(default.clone()).map_err(ConfigError::Parse)?;
     let original_name = name.into();
-    let environment_name = original_name.to_uppercase();
-    let default = lookup(&environment_name).or(default);
     let name = original_name.to_lowercase();
+    let environment_name = name.to_uppercase();
+    let default = match lookup(&environment_name) {
+        Some(value) => P::Value::from_source_string(value),
+        None => default,
+    };
     let help = help.into();
     let extra_description = options.extra_description;
-    let native_default = default.map_or_else(P::Value::source_none, P::Value::from_source_string);
     let state = config.register_state_raw_default(
         name.clone(),
-        native_default,
+        default,
         StateOptions {
             parser: Some(Arc::new(optional_string_state_parser::<P>)),
             global_hook: options.update_global_hook,
@@ -1432,6 +1467,312 @@ where
         },
     )?;
     config.record_option_metadata(&name, "str".into(), help, extra_description);
+    Ok(state)
+}
+
+/// Shared options for integer and floating-point state factories.
+pub struct NumericStateOptions<P: NativeConfigProvider> {
+    pub update_global_hook: Option<GlobalHook<P>>,
+    pub update_thread_local_hook: Option<ThreadHook<P>>,
+    pub include_in_jit_key: bool,
+    pub include_in_trace_context: bool,
+    pub include_in_jaxpr_eqn_ctx: bool,
+    pub validator: Option<BoolValidator<P>>,
+}
+
+impl<P: NativeConfigProvider> Default for NumericStateOptions<P> {
+    fn default() -> Self {
+        Self {
+            update_global_hook: None,
+            update_thread_local_hook: None,
+            include_in_jit_key: false,
+            include_in_trace_context: false,
+            include_in_jaxpr_eqn_ctx: false,
+            validator: None,
+        }
+    }
+}
+
+pub type IntStateOptions<P> = NumericStateOptions<P>;
+
+/// Source options for floating-point state factories. Float states only
+/// expose the two update hooks; the source factory does not accept numeric
+/// validators or metadata flags.
+pub struct FloatStateOptions<P: NativeConfigProvider> {
+    pub update_global_hook: Option<GlobalHook<P>>,
+    pub update_thread_local_hook: Option<ThreadHook<P>>,
+}
+
+impl<P: NativeConfigProvider> Default for FloatStateOptions<P> {
+    fn default() -> Self {
+        Self {
+            update_global_hook: None,
+            update_thread_local_hook: None,
+        }
+    }
+}
+
+fn parse_integer_environment(value: &str) -> Option<BigInt> {
+    let value = value.trim_matches(is_python_whitespace);
+    let (sign, digits) = match value.as_bytes().first() {
+        Some(b'+') => (1_i8, &value[1..]),
+        Some(b'-') => (-1_i8, &value[1..]),
+        _ => (1_i8, value),
+    };
+    if digits.is_empty() {
+        return None;
+    }
+    let mut normalized = String::with_capacity(digits.len());
+    let mut previous_digit = false;
+    for character in digits.chars() {
+        if character == '_' {
+            if !previous_digit {
+                return None;
+            }
+            previous_digit = false;
+            continue;
+        }
+        let digit = unicode_decimal_digit(character)?;
+        normalized.push(char::from_digit(digit, 10)?);
+        previous_digit = true;
+    }
+    if !previous_digit {
+        return None;
+    }
+    if normalized.chars().count() > 4300 {
+        return None;
+    }
+    let mut result = BigInt::parse_bytes(normalized.as_bytes(), 10)?;
+    if sign < 0 {
+        result = -result;
+    }
+    Some(result)
+}
+
+fn parse_float_environment(value: &str) -> Option<f64> {
+    let mut normalized = String::with_capacity(value.len());
+    for character in value.trim_matches(is_python_whitespace).chars() {
+        if character == '_' {
+            normalized.push(character);
+            continue;
+        }
+        if let Some(digit) = unicode_decimal_digit(character) {
+            normalized.push(char::from_digit(digit, 10)?);
+        } else {
+            normalized.push(character);
+        }
+    }
+    let (sign, body) = if normalized.starts_with('+') || normalized.starts_with('-') {
+        (&normalized[..1], &normalized[1..])
+    } else {
+        ("", normalized.as_str())
+    };
+    if matches!(body.to_ascii_lowercase().as_str(), "inf" | "infinity") {
+        return Some(if sign == "-" {
+            f64::NEG_INFINITY
+        } else {
+            f64::INFINITY
+        });
+    }
+    if body.eq_ignore_ascii_case("nan") {
+        return Some(if sign == "-" { -f64::NAN } else { f64::NAN });
+    }
+    if !valid_float_literal(body) {
+        return None;
+    }
+    normalized.replace('_', "").parse().ok()
+}
+
+fn is_python_whitespace(character: char) -> bool {
+    matches!(
+        character,
+        '\u{0009}'..='\u{000d}'
+            | '\u{0020}'
+            | '\u{0085}'
+            | '\u{00a0}'
+            | '\u{1680}'
+            | '\u{2000}'..='\u{200a}'
+            | '\u{2028}'
+            | '\u{2029}'
+            | '\u{202f}'
+            | '\u{205f}'
+            | '\u{3000}'
+    )
+}
+
+fn valid_float_literal(value: &str) -> bool {
+    let bytes = value.as_bytes();
+    let mut index = 0;
+    let mut before_dot = false;
+    let mut after_dot = false;
+    while index < bytes.len() && bytes[index].is_ascii_digit() {
+        before_dot = true;
+        index += 1;
+        if index < bytes.len() && bytes[index] == b'_' {
+            if index + 1 >= bytes.len() || !bytes[index + 1].is_ascii_digit() {
+                return false;
+            }
+            index += 1;
+        }
+    }
+    if index < bytes.len() && bytes[index] == b'.' {
+        index += 1;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            after_dot = true;
+            index += 1;
+            if index < bytes.len() && bytes[index] == b'_' {
+                if index + 1 >= bytes.len() || !bytes[index + 1].is_ascii_digit() {
+                    return false;
+                }
+                index += 1;
+            }
+        }
+    }
+    if !before_dot && !after_dot {
+        return false;
+    }
+    if index < bytes.len() && matches!(bytes[index], b'e' | b'E') {
+        index += 1;
+        if index < bytes.len() && matches!(bytes[index], b'+' | b'-') {
+            index += 1;
+        }
+        let mut exponent_digits = false;
+        while index < bytes.len() && bytes[index].is_ascii_digit() {
+            exponent_digits = true;
+            index += 1;
+            if index < bytes.len() && bytes[index] == b'_' {
+                if index + 1 >= bytes.len() || !bytes[index + 1].is_ascii_digit() {
+                    return false;
+                }
+                index += 1;
+            }
+        }
+        if !exponent_digits {
+            return false;
+        }
+    }
+    index == bytes.len()
+}
+
+fn unicode_decimal_digit(character: char) -> Option<u32> {
+    if get_general_category(character) != GeneralCategory::DecimalNumber {
+        return None;
+    }
+    let value = character as u32;
+    let mut block_start = value;
+    while block_start > 0 {
+        let previous = char::from_u32(block_start - 1)?;
+        if get_general_category(previous) != GeneralCategory::DecimalNumber {
+            break;
+        }
+        block_start -= 1;
+    }
+    Some((value - block_start) % 10)
+}
+
+fn invalid_environment_value(name: &str, value: &str) -> ConfigParseError {
+    ConfigParseError::with_class(
+        SourceErrorClass::ValueError,
+        format!("Invalid value \"{value}\" for JAX flag {name}"),
+    )
+}
+
+/// Source `int_state` factory over the injected configuration provider.
+pub fn int_state<P, D, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: D,
+    help: impl Into<String>,
+    lookup: L,
+    options: IntStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    D: Into<P::Value>,
+    P::Value: From<BigInt> + SourceNumericValue,
+    L: Fn(&str) -> Option<String>,
+{
+    let default_value = default.into();
+    int_state_parser::<P>(default_value.clone()).map_err(ConfigError::Parse)?;
+    let original_name = name.into();
+    let name = original_name.to_lowercase();
+    let environment_name = name.to_uppercase();
+    let default = match lookup(&environment_name) {
+        Some(value) => P::Value::from(
+            parse_integer_environment(&value)
+                .ok_or_else(|| invalid_environment_value(&name, &value))
+                .map_err(ConfigError::Parse)?,
+        ),
+        None => default_value,
+    };
+    let validator = options.validator.clone();
+    let state = config.register_state_raw_default(
+        name.clone(),
+        default,
+        StateOptions {
+            parser: Some(Arc::new(move |value| {
+                int_state_parser_with_validator::<P, _>(value, |value| {
+                    validator
+                        .as_ref()
+                        .map_or(Ok(()), |validator| validator(value))
+                })
+            })),
+            global_hook: options.update_global_hook,
+            thread_local_hook: options.update_thread_local_hook,
+            default_context_manager_value: None,
+            contextmanager_flag: true,
+            metadata: ConfigMetadata {
+                include_in_jit_key: options.include_in_jit_key,
+                include_in_trace_context: options.include_in_trace_context,
+                include_in_jaxpr_eqn_ctx: options.include_in_jaxpr_eqn_ctx,
+            },
+        },
+    )?;
+    config.record_option_metadata(&name, "int".into(), help.into(), String::new());
+    Ok(state)
+}
+
+/// Source `float_state` factory over the injected configuration provider.
+pub fn float_state<P, D, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: D,
+    help: impl Into<String>,
+    lookup: L,
+    options: FloatStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    D: Into<P::Value>,
+    P::Value: From<f64> + SourceNumericValue,
+    L: Fn(&str) -> Option<String>,
+{
+    let default_value = default.into();
+    float_state_parser::<P>(default_value.clone()).map_err(ConfigError::Parse)?;
+    let original_name = name.into();
+    let name = original_name.to_lowercase();
+    let environment_name = name.to_uppercase();
+    let default = match lookup(&environment_name) {
+        Some(value) => P::Value::from(
+            parse_float_environment(&value)
+                .ok_or_else(|| invalid_environment_value(&name, &value))
+                .map_err(ConfigError::Parse)?,
+        ),
+        None => default_value,
+    };
+    let state = config.register_state_raw_default(
+        name.clone(),
+        default,
+        StateOptions {
+            parser: Some(Arc::new(float_state_parser::<P>)),
+            global_hook: options.update_global_hook,
+            thread_local_hook: options.update_thread_local_hook,
+            default_context_manager_value: None,
+            contextmanager_flag: true,
+            metadata: ConfigMetadata::default(),
+        },
+    )?;
+    config.record_option_metadata(&name, "float".into(), help.into(), String::new());
     Ok(state)
 }
 
@@ -1669,6 +2010,389 @@ fn enum_string_input_error<V: SourceStringValue>(
     }
 }
 
+/// Shared options for string-valued enum factories.
+pub struct EnumStateOptions<P: NativeConfigProvider> {
+    pub update_global_hook: Option<GlobalHook<P>>,
+    pub update_thread_local_hook: Option<ThreadHook<P>>,
+    pub include_in_jit_key: bool,
+    pub include_in_trace_context: bool,
+    pub include_in_jaxpr_eqn_ctx: bool,
+    pub extra_validator: Option<BoolValidator<P>>,
+}
+
+impl<P: NativeConfigProvider> Default for EnumStateOptions<P> {
+    fn default() -> Self {
+        Self {
+            update_global_hook: None,
+            update_thread_local_hook: None,
+            include_in_jit_key: false,
+            include_in_trace_context: false,
+            include_in_jaxpr_eqn_ctx: false,
+            extra_validator: None,
+        }
+    }
+}
+
+/// Source options for optional string-valued enum states. Optional enum
+/// factories do not accept an extra validator in the source API.
+pub struct OptionalEnumStateOptions<P: NativeConfigProvider> {
+    pub update_global_hook: Option<GlobalHook<P>>,
+    pub update_thread_local_hook: Option<ThreadHook<P>>,
+    pub include_in_jit_key: bool,
+    pub include_in_trace_context: bool,
+    pub include_in_jaxpr_eqn_ctx: bool,
+}
+
+impl<P: NativeConfigProvider> Default for OptionalEnumStateOptions<P> {
+    fn default() -> Self {
+        Self {
+            update_global_hook: None,
+            update_thread_local_hook: None,
+            include_in_jit_key: false,
+            include_in_trace_context: false,
+            include_in_jaxpr_eqn_ctx: false,
+        }
+    }
+}
+
+pub struct EnumClassStateOptions<P: NativeConfigProvider, E: SourceEnum> {
+    pub update_global_hook: Option<GlobalHook<P>>,
+    pub update_thread_local_hook: Option<ThreadHook<P>>,
+    pub include_in_jit_key: bool,
+    pub include_in_trace_context: bool,
+    pub include_in_jaxpr_eqn_ctx: bool,
+    pub extra_validator: Option<EnumValidator<E>>,
+}
+
+impl<P: NativeConfigProvider, E: SourceEnum> Default for EnumClassStateOptions<P, E> {
+    fn default() -> Self {
+        Self {
+            update_global_hook: None,
+            update_thread_local_hook: None,
+            include_in_jit_key: false,
+            include_in_trace_context: false,
+            include_in_jaxpr_eqn_ctx: false,
+            extra_validator: None,
+        }
+    }
+}
+
+#[derive(Clone)]
+struct OwnedEnumOptions {
+    values: Arc<[String]>,
+    display: String,
+}
+
+impl<V: SourceStringValue> SourceEnumOptions<V> for OwnedEnumOptions {
+    fn contains(&self, value: &V) -> Result<bool, ConfigParseError> {
+        Ok(matches!(
+            value.source_string_input(),
+            SourceStringInput::ExactString(value) | SourceStringInput::StringSubclass(value)
+                if self.values.iter().any(|candidate| candidate == value)
+        ))
+    }
+
+    fn source_display(&self) -> Result<String, ConfigParseError> {
+        Ok(self.display.clone())
+    }
+}
+
+fn owned_enum_options(values: Vec<String>) -> OwnedEnumOptions {
+    let display = format!(
+        "[{}]",
+        values
+            .iter()
+            .map(|value| python_repr(value))
+            .collect::<Vec<_>>()
+            .join(", ")
+    );
+    OwnedEnumOptions {
+        values: Arc::from(values),
+        display,
+    }
+}
+
+/// Source `enum_state` factory over a live, fallible options provider.
+pub fn enum_state<P, O, D, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    enum_options: Arc<O>,
+    default: D,
+    help: impl Into<String>,
+    lookup: L,
+    factory_options: EnumStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    O: SourceEnumOptions<P::Value> + Send + Sync + 'static,
+    D: Into<P::Value>,
+    P::Value: SourceStringStateValue,
+    L: Fn(&str) -> Option<String>,
+{
+    let default_value = default.into();
+    if !matches!(
+        default_value.source_string_input(),
+        SourceStringInput::ExactString(_) | SourceStringInput::StringSubclass(_)
+    ) {
+        let display = enum_options.source_display().map_err(ConfigError::Parse)?;
+        return Err(ConfigError::Parse(enum_string_input_error(
+            &default_value,
+            display,
+            false,
+        )));
+    }
+    if !enum_options
+        .contains(&default_value)
+        .map_err(ConfigError::Parse)?
+    {
+        let display = enum_options.source_display().map_err(ConfigError::Parse)?;
+        return Err(ConfigError::Parse(enum_string_input_error(
+            &default_value,
+            display,
+            false,
+        )));
+    }
+    let original_name = name.into();
+    let name = original_name.to_lowercase();
+    let environment_name = name.to_uppercase();
+    let default = match lookup(&environment_name) {
+        Some(value) => {
+            let candidate = P::Value::from_source_string(value.clone());
+            if !enum_options
+                .contains(&candidate)
+                .map_err(ConfigError::Parse)?
+            {
+                return Err(ConfigError::Parse(ConfigParseError::with_class(
+                    SourceErrorClass::ValueError,
+                    format!("Invalid value \"{value}\" for JAX flag {name}"),
+                )));
+            }
+            candidate
+        }
+        None => default_value,
+    };
+    let parser_options = Arc::clone(&enum_options);
+    let validator = factory_options.extra_validator.clone();
+    let state = config.register_state_raw_default(
+        name.clone(),
+        default,
+        StateOptions {
+            parser: Some(Arc::new(move |value| {
+                enum_string_state_parser_with_validator::<P, _, _>(
+                    value,
+                    parser_options.as_ref(),
+                    |value| {
+                        validator
+                            .as_ref()
+                            .map_or(Ok(()), |validator| validator(value))
+                    },
+                )
+            })),
+            global_hook: factory_options.update_global_hook,
+            thread_local_hook: factory_options.update_thread_local_hook,
+            default_context_manager_value: None,
+            contextmanager_flag: true,
+            metadata: ConfigMetadata {
+                include_in_jit_key: factory_options.include_in_jit_key,
+                include_in_trace_context: factory_options.include_in_trace_context,
+                include_in_jaxpr_eqn_ctx: factory_options.include_in_jaxpr_eqn_ctx,
+            },
+        },
+    )?;
+    config.record_option_metadata(&name, "enum".into(), help.into(), String::new());
+    Ok(state)
+}
+
+/// Convenience `enum_state` adapter for an owned string-value list.
+pub fn enum_state_values<P, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    enum_values: Vec<String>,
+    default: String,
+    help: impl Into<String>,
+    lookup: L,
+    options: EnumStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<String>,
+    P::Value: SourceStringStateValue,
+    L: Fn(&str) -> Option<String>,
+{
+    enum_state(
+        config,
+        name,
+        Arc::new(owned_enum_options(enum_values)),
+        default,
+        help,
+        lookup,
+        options,
+    )
+}
+
+/// Optional source `enum_state` factory preserving the provider's `None`.
+pub fn optional_enum_state<P, O, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    enum_options: Arc<O>,
+    default: Option<String>,
+    help: impl Into<String>,
+    lookup: L,
+    factory_options: OptionalEnumStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    O: SourceEnumOptions<P::Value> + Send + Sync + 'static,
+    P::Value: SourceOptionalStringStateValue,
+    L: Fn(&str) -> Option<String>,
+{
+    let default_value = default
+        .map(P::Value::from_source_string)
+        .unwrap_or_else(P::Value::source_none);
+    optional_enum_state_value(
+        config,
+        name,
+        enum_options,
+        default_value,
+        help,
+        lookup,
+        factory_options,
+    )
+}
+
+/// Canonical optional enum-state factory over a raw source value. The value
+/// remains untouched when no environment override is supplied.
+pub fn optional_enum_state_value<P, O, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    enum_options: Arc<O>,
+    default: P::Value,
+    help: impl Into<String>,
+    lookup: L,
+    factory_options: OptionalEnumStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    O: SourceEnumOptions<P::Value> + Send + Sync + 'static,
+    P::Value: SourceOptionalStringStateValue,
+    L: Fn(&str) -> Option<String>,
+{
+    optional_enum_string_default::<P, O, L>(
+        config,
+        name,
+        default,
+        enum_options,
+        help,
+        lookup,
+        factory_options,
+    )
+}
+
+fn optional_enum_string_default<P, O, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: P::Value,
+    enum_options: Arc<O>,
+    help: impl Into<String>,
+    lookup: L,
+    factory_options: OptionalEnumStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    O: SourceEnumOptions<P::Value> + Send + Sync + 'static,
+    P::Value: SourceOptionalStringStateValue,
+    L: Fn(&str) -> Option<String>,
+{
+    let default_input = default.source_string_input();
+    if !matches!(
+        default_input,
+        SourceStringInput::None
+            | SourceStringInput::ExactString(_)
+            | SourceStringInput::StringSubclass(_)
+    ) {
+        let display = enum_options.source_display().map_err(ConfigError::Parse)?;
+        return Err(ConfigError::Parse(enum_string_input_error(
+            &default, display, true,
+        )));
+    }
+    if !matches!(default_input, SourceStringInput::None)
+        && !enum_options
+            .contains(&default)
+            .map_err(ConfigError::Parse)?
+    {
+        let display = enum_options.source_display().map_err(ConfigError::Parse)?;
+        return Err(ConfigError::Parse(enum_string_input_error(
+            &default, display, true,
+        )));
+    }
+    let original_name = name.into();
+    let name = original_name.to_lowercase();
+    let environment_name = name.to_uppercase();
+    let default = match lookup(&environment_name) {
+        Some(value) => {
+            let candidate = P::Value::from_source_string(value.clone());
+            if !enum_options
+                .contains(&candidate)
+                .map_err(ConfigError::Parse)?
+            {
+                return Err(ConfigError::Parse(ConfigParseError::with_class(
+                    SourceErrorClass::ValueError,
+                    format!("Invalid value \"{value}\" for JAX flag {name}"),
+                )));
+            }
+            candidate
+        }
+        None => default,
+    };
+    let parser_options = Arc::clone(&enum_options);
+    let state = config.register_state_raw_default(
+        name.clone(),
+        default,
+        StateOptions {
+            parser: Some(Arc::new(move |value| {
+                optional_enum_string_state_parser::<P, _>(value, parser_options.as_ref())
+            })),
+            global_hook: factory_options.update_global_hook,
+            thread_local_hook: factory_options.update_thread_local_hook,
+            default_context_manager_value: None,
+            contextmanager_flag: true,
+            metadata: ConfigMetadata {
+                include_in_jit_key: factory_options.include_in_jit_key,
+                include_in_trace_context: factory_options.include_in_trace_context,
+                include_in_jaxpr_eqn_ctx: factory_options.include_in_jaxpr_eqn_ctx,
+            },
+        },
+    )?;
+    config.record_option_metadata(&name, "enum".into(), help.into(), String::new());
+    Ok(state)
+}
+
+/// Convenience optional `enum_state` adapter for an owned string-value list.
+pub fn optional_enum_state_values<P, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    enum_values: Vec<String>,
+    default: Option<String>,
+    help: impl Into<String>,
+    lookup: L,
+    options: OptionalEnumStateOptions<P>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: SourceOptionalStringStateValue,
+    L: Fn(&str) -> Option<String>,
+{
+    optional_enum_state(
+        config,
+        name,
+        Arc::new(owned_enum_options(enum_values)),
+        default,
+        help,
+        lookup,
+        options,
+    )
+}
+
 /// Source-level classification for an enum parser input.
 ///
 /// For `Other`, `repr` is the provider's source `str(value)` text (the text
@@ -1725,6 +2449,60 @@ where
     };
     extra_validator(&parsed)?;
     Ok(P::Value::from(parsed))
+}
+
+/// Source `enum_class_state` factory over the injected configuration provider.
+pub fn enum_class_state<P, E, L>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: E,
+    help: impl Into<String>,
+    lookup: L,
+    options: EnumClassStateOptions<P, E>,
+) -> Result<State<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    E: SourceEnum,
+    P::Value: SourceEnumValue<E> + From<E>,
+    L: Fn(&str) -> Option<String>,
+{
+    let original_name = name.into();
+    let name = original_name.to_lowercase();
+    let environment_name = name.to_uppercase();
+    let default = match lookup(&environment_name) {
+        Some(value) => E::from_source_str(&value).map_err(|error| {
+            ConfigError::Parse(ConfigParseError::with_source(
+                format!("Invalid value \"{value}\" for JAX flag {name}"),
+                error,
+            ))
+        })?,
+        None => default,
+    };
+    let validator = options.extra_validator.clone();
+    let state = config.register_state_raw_default(
+        name.clone(),
+        P::Value::from(default),
+        StateOptions {
+            parser: Some(Arc::new(move |value| {
+                enum_state_parser_with_validator::<P, E, _>(value, |value| {
+                    validator
+                        .as_ref()
+                        .map_or(Ok(()), |validator| validator(value))
+                })
+            })),
+            global_hook: options.update_global_hook,
+            thread_local_hook: options.update_thread_local_hook,
+            default_context_manager_value: None,
+            contextmanager_flag: true,
+            metadata: ConfigMetadata {
+                include_in_jit_key: options.include_in_jit_key,
+                include_in_trace_context: options.include_in_trace_context,
+                include_in_jaxpr_eqn_ctx: options.include_in_jaxpr_eqn_ctx,
+            },
+        },
+    )?;
+    config.record_option_metadata(&name, "enum_class".into(), help.into(), String::new());
+    Ok(state)
 }
 
 pub fn bool_env(varname: &str, default: bool) -> Result<bool, ConfigParseError> {
@@ -1910,4 +2688,52 @@ where
         explicit_x64_dtypes,
         numpy_dtype_promotion,
     })
+}
+
+#[cfg(test)]
+mod factory_parser_tests {
+    use super::{parse_float_environment, parse_integer_environment, valid_float_literal};
+    use num_bigint::BigInt;
+
+    #[test]
+    fn integer_environment_matches_unicode_and_digit_limit_boundaries() {
+        assert_eq!(
+            parse_integer_environment("  +١٢٣_٤٥٦  "),
+            Some(BigInt::from(123_456_u32))
+        );
+        assert_eq!(
+            parse_integer_environment(&"1".repeat(4300))
+                .unwrap()
+                .to_string()
+                .len(),
+            4300
+        );
+        assert!(parse_integer_environment(&"1".repeat(4301)).is_none());
+        assert!(parse_integer_environment("_1").is_none());
+        assert!(parse_integer_environment("1_").is_none());
+        assert!(parse_integer_environment("1__2").is_none());
+    }
+
+    #[test]
+    fn float_environment_rejects_malformed_underscores_and_accepts_forms() {
+        for invalid in ["_1", "1_", "1__2", "1_.0", "1._0", "1e_2", "1e+"] {
+            assert!(
+                !valid_float_literal(invalid),
+                "{invalid} should be rejected"
+            );
+            assert!(parse_float_environment(invalid).is_none());
+        }
+        for valid in ["1", ".5", "1.", "1_000.25", "1.0e+2", "١.٢"] {
+            assert!(
+                parse_float_environment(valid).is_some(),
+                "{valid} should parse"
+            );
+        }
+        assert!(parse_float_environment("-Infinity").unwrap().is_infinite());
+        assert!(parse_float_environment("nan").unwrap().is_nan());
+        assert_eq!(
+            parse_float_environment("-nan").unwrap().to_bits(),
+            (-f64::NAN).to_bits()
+        );
+    }
 }

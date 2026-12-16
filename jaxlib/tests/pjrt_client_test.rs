@@ -2101,6 +2101,155 @@ fn executable_output_metadata_accepts_zero_outputs_and_rejects_bad_ranges() {
 }
 
 #[test]
+fn executable_serialization_copies_embedded_nul_bytes_and_releases_deleter() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    assert_eq!(PJRT_EXECUTABLE_SERIALIZE_ARGS_SIZE, 56);
+    assert_eq!(
+        fixture_size(
+            &fixture,
+            "pjrt_client_fixture_executable_serialize_slot_offset"
+        ),
+        PJRT_EXECUTABLE_SERIALIZE_SLOT_OFFSET
+    );
+    assert_eq!(
+        fixture_size(
+            &fixture,
+            "pjrt_client_fixture_executable_serialize_args_size"
+        ),
+        PJRT_EXECUTABLE_SERIALIZE_ARGS_SIZE
+    );
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    let executable = loaded.get_executable().unwrap();
+    let serialized = executable.serialize().unwrap();
+    assert_eq!(serialized, b"s\0er");
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_serialized_deleter_calls\0") },
+        1
+    );
+    drop(executable);
+    drop(loaded);
+    client.destroy();
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_client_destroy_calls\0") },
+        1
+    );
+    loader.close().unwrap();
+
+    for mode in [70, 71, 72, 73, 76] {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let (_code, _format, program) = compile_program();
+        let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+        let executable = loaded.get_executable().unwrap();
+        let result = executable.serialize();
+        assert!(
+            (mode == 76 && result.as_ref().is_ok_and(|bytes| bytes.is_empty()))
+                || matches!(result, Err(PjrtExecutableError::Client(_)) if mode == 70)
+                || matches!(
+                    result,
+                    Err(PjrtExecutableError::InvalidOutput {
+                        operation: "executable_serialize",
+                        ..
+                    }) if (71..=73).contains(&mode)
+                )
+        );
+        let deleter_calls =
+            unsafe { fixture.count(b"pjrt_client_fixture_serialized_deleter_calls\0") };
+        assert_eq!(deleter_calls, if mode == 71 || mode == 76 { 1 } else { 0 });
+        drop(executable);
+        drop(loaded);
+        client.destroy();
+        loader.close().unwrap();
+    }
+}
+
+#[test]
+fn executable_deserialize_prebinds_destroy_and_preserves_inputs_and_errors() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    assert_eq!(PJRT_EXECUTABLE_DESERIALIZE_AND_LOAD_ARGS_SIZE, 72);
+    assert_eq!(
+        fixture_size(
+            &fixture,
+            "pjrt_client_fixture_executable_deserialize_and_load_slot_offset"
+        ),
+        PJRT_EXECUTABLE_DESERIALIZE_AND_LOAD_SLOT_OFFSET
+    );
+    assert_eq!(
+        fixture_size(
+            &fixture,
+            "pjrt_client_fixture_executable_deserialize_and_load_args_size"
+        ),
+        PJRT_EXECUTABLE_DESERIALIZE_AND_LOAD_ARGS_SIZE
+    );
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let loaded = client.deserialize_and_load(b"s\0er", Some(b"opt")).unwrap();
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_deserialize_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_deserialize_input_seen\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_deserialize_options_seen\0") },
+        1
+    );
+    let empty_options = client.deserialize_and_load(b"s\0er", Some(&[])).unwrap();
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_deserialize_empty_options_nonnull\0") },
+        1
+    );
+    drop(empty_options);
+    drop(loaded);
+    client.destroy();
+    loader.close().unwrap();
+
+    for mode in [74, 75] {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_mode(mode);
+        }
+        let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+        let api = loader.api().unwrap();
+        let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+        let result = client.deserialize_and_load(b"s\0er", None);
+        match (mode, result) {
+            (74, Err(PjrtExecutableError::Client(_))) => {}
+            (
+                75,
+                Err(PjrtExecutableError::InvalidOutput {
+                    operation: "executable_deserialize_and_load",
+                    ..
+                }),
+            ) => {}
+            _ => panic!("unexpected deserialize result"),
+        }
+        assert_eq!(
+            unsafe { fixture.count(b"pjrt_client_fixture_loaded_destroy_calls\0") },
+            0
+        );
+        client.destroy();
+        loader.close().unwrap();
+    }
+}
+
+#[test]
 fn execute_with_outputs_queries_arity_and_allocates_owned_results() {
     let fixture = Fixture::new();
     unsafe { fixture.reset() };
