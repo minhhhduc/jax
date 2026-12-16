@@ -114,6 +114,29 @@ fn unknown_types_report_the_source_error_and_are_not_literalable() {
 }
 
 #[test]
+fn typecheck_uses_registered_host_types() {
+    let _lock = config_lock();
+    ensure_registered();
+    set_dtype_config(DtypeConfig::default());
+
+    let int_aval = typeof_value(&value_of(3_i64)).unwrap();
+    assert!(jax::_src::core::typecheck(&int_aval, &value_of(4_i64)));
+    let float_aval = typeof_value(&value_of(1.5_f64)).unwrap();
+    assert!(!jax::_src::core::typecheck(&float_aval, &value_of(4_i64)));
+
+    // Text is registered to reject, so it never matches.
+    assert!(!jax::_src::core::typecheck(
+        &float_aval,
+        &value_of("text".to_owned())
+    ));
+
+    // Opaque provider-owned values cannot be abstractified and are accepted.
+    #[derive(Clone)]
+    struct Opaque;
+    assert!(jax::_src::core::typecheck(&float_aval, &value_of(Opaque)));
+}
+
+#[test]
 fn abstract_value_handles_are_their_own_aval() {
     ensure_registered();
     let aval: AbstractValueRef =
