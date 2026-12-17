@@ -30,6 +30,7 @@ typedef struct JaxCacheCallbacks {
                const uint8_t* right, size_t right_len, int* out_equal);
   void (*value_retain)(void* user, void* value);
   void (*value_release)(void* user, void* value);
+  int (*compute)(void* user, const uint8_t* data, size_t len, void** out_value);
 } JaxCacheCallbacks;
 
 typedef struct JaxCacheInfo {
@@ -49,6 +50,7 @@ typedef struct JaxCacheApi {
   int (*lookup)(void* cache, const uint8_t* data, size_t len,
                 void** out_value);
   int (*insert)(void* cache, const uint8_t* data, size_t len, void* value);
+  int (*call)(void* cache, const uint8_t* data, size_t len, void** out_value);
   int (*clear)(void* cache);
   int (*info)(void* cache, JaxCacheInfo* out_info);
   const char* (*last_error)(void);

@@ -27,6 +27,7 @@ struct Callbacks {
     >,
     value_retain: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
     value_release: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    compute: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut *mut c_void) -> c_int>,
 }
 
 #[repr(C)]
@@ -48,6 +49,7 @@ struct Api {
     destroy: unsafe extern "C" fn(*mut c_void),
     lookup: unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut *mut c_void) -> c_int,
     insert: unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut c_void) -> c_int,
+    call: unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut *mut c_void) -> c_int,
     clear: unsafe extern "C" fn(*mut c_void) -> c_int,
     info: unsafe extern "C" fn(*mut c_void, *mut CacheInfo) -> c_int,
     last_error: unsafe extern "C" fn() -> *const c_char,
@@ -74,6 +76,11 @@ impl std::error::Error for CacheError {}
 pub trait KeyProtocol: Send + Sync + 'static {
     fn hash(&self, key: &[u8]) -> Result<u64, CacheError>;
     fn equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError>;
+    fn compute(&self, _key: &[u8]) -> Result<Vec<u8>, CacheError> {
+        Err(CacheError::Native(
+            "cache compute callback is not configured".into(),
+        ))
+    }
 }
 
 #[derive(Clone, Copy, Default)]
@@ -152,6 +159,33 @@ unsafe extern "C" fn equal_cb<P: KeyProtocol>(
         }
     }
 }
+unsafe extern "C" fn compute_cb<P: KeyProtocol>(
+    user: *mut c_void,
+    data: *const u8,
+    len: usize,
+    out: *mut *mut c_void,
+) -> c_int {
+    let state = unsafe { &*(user.cast::<State<P>>()) };
+    match catch_unwind(AssertUnwindSafe(|| {
+        state.protocol.compute(bytes(data, len))
+    })) {
+        Ok(Ok(result)) => {
+            let cell = Arc::new(ValueCell { bytes: result });
+            unsafe { *out = Arc::into_raw(cell).cast_mut().cast() };
+            OK
+        }
+        Ok(Err(error)) => {
+            *state.error.lock().unwrap_or_else(|p| p.into_inner()) = Some(error);
+            CALLBACK_ERROR
+        }
+        Err(_) => {
+            *state.error.lock().unwrap_or_else(|p| p.into_inner()) =
+                Some(CacheError::CallbackPanicked);
+            CALLBACK_ERROR
+        }
+    }
+}
+
 struct ValueCell {
     bytes: Vec<u8>,
 }
@@ -294,6 +328,7 @@ impl<P: KeyProtocol> StrongLruCache<P> {
             equal: Some(equal_cb::<P>),
             value_retain: Some(retain_cb),
             value_release: Some(release_cb),
+            compute: Some(compute_cb::<P>),
         };
         let mut raw = std::ptr::null_mut();
         let status =
@@ -328,6 +363,17 @@ impl<P: KeyProtocol> StrongLruCache<P> {
             OK => Ok(Some(unsafe { CacheValue::from_raw(raw) })),
             NOT_FOUND => Ok(None),
             _ => Err(self.error()),
+        }
+    }
+    pub fn call(&self, key: &CacheKey) -> Result<CacheValue, CacheError> {
+        let mut raw = std::ptr::null_mut();
+        let status = unsafe {
+            (self.library.api.call)(self.raw.as_ptr(), key.0.as_ptr(), key.0.len(), &mut raw)
+        };
+        if status == OK {
+            Ok(unsafe { CacheValue::from_raw(raw) })
+        } else {
+            Err(self.error())
         }
     }
     pub fn clear(&self) -> Result<(), CacheError> {

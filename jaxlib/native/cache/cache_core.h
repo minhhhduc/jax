@@ -3,9 +3,11 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <condition_variable>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
+#include <thread>
 #include <vector>
 
 #include "reentrant_hash_map.h"
@@ -19,6 +21,7 @@ struct Callbacks {
                int*) = nullptr;
   void (*value_retain)(void*, void*) = nullptr;
   void (*value_release)(void*, void*) = nullptr;
+  int (*compute)(void*, const uint8_t*, size_t, void**) = nullptr;
 };
 
 struct ErrorState {
@@ -85,6 +88,9 @@ struct StrongCacheEntry {
   StrongCache* parent;
   StrongKey key;
   void* value = nullptr;
+  std::condition_variable_any completion;
+  bool completed = false;
+  std::thread::id thread_id = std::this_thread::get_id();
 
   struct LRUNode {
     StrongCacheEntry* next = nullptr;
@@ -108,6 +114,7 @@ class StrongCache {
   ~StrongCache();
 
   void Insert(const uint8_t* data, size_t len, void* value);
+  void* Call(const uint8_t* data, size_t len);
   void* Lookup(const uint8_t* data, size_t len);
   void Clear();
   CacheInfo Info() const;
@@ -135,8 +142,8 @@ class StrongCache {
   void Unlink(StrongCacheEntry* entry);
   void PushFront(Shard& shard, StrongCacheEntry* entry);
   void MoveToFront(Shard& shard, StrongCacheEntry* entry);
-  void EvictLeastRecentlyUsed(Shard& shard);
-  void ClearShard(Shard& shard);
+  EntryPtr EvictLeastRecentlyUsed(Shard& shard);
+  void ClearShard(Shard& shard, std::vector<EntryPtr>& retired);
 
   Callbacks callbacks_;
   int64_t maxsize_;

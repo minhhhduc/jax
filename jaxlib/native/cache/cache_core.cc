@@ -5,6 +5,22 @@
 #include <utility>
 
 namespace jax::cache {
+namespace {
+
+struct RetainedValue {
+  Callbacks callbacks;
+  void* value;
+  bool active = false;
+
+  RetainedValue(Callbacks callbacks, void* value)
+      : callbacks(callbacks), value(value) {}
+  ~RetainedValue() {
+    if (active) callbacks.value_release(callbacks.user, value);
+  }
+  void Commit() { active = false; }
+};
+
+}  // namespace
 
 bool StrongKey::SafeEqual::operator()(StrongKey a, StrongKey b) const {
   if (a.hash() != b.hash()) return false;
@@ -110,17 +126,17 @@ void StrongCache::MoveToFront(Shard& shard, StrongCacheEntry* entry) {
   shard.lru_head.next = entry;
 }
 
-void StrongCache::EvictLeastRecentlyUsed(Shard& shard) {
-  if (shard.lru_head.prev == &shard.lru_head) return;
+StrongCache::EntryPtr StrongCache::EvictLeastRecentlyUsed(Shard& shard) {
+  if (shard.lru_head.prev == &shard.lru_head) return {};
   StrongCacheEntry* last = shard.lru_head.prev->prev->next;
-  if (last == nullptr) return;
+  if (last == nullptr) return {};
   last->Unlink();
   StrongKey::PointerStrongKey pointer_key{last->key.bytes_, last->key.hash()};
   auto it = shard.entries.find(pointer_key);
-  if (it != shard.entries.end()) {
-    EntryPtr retired = it->second;
-    shard.entries.erase(it);
-  }
+  if (it == shard.entries.end()) return {};
+  EntryPtr retired = it->second;
+  shard.entries.erase(it);
+  return retired;
 }
 
 void StrongCache::Insert(const uint8_t* data, size_t len, void* value) {
@@ -128,53 +144,151 @@ void StrongCache::Insert(const uint8_t* data, size_t len, void* value) {
   StrongKey key = MakeKey(data, len);
   size_t shard_index = key.hash() % num_shards_;
   Shard& shard = *shards_[shard_index];
+  RetainedValue retained(callbacks_, value);
   callbacks_.value_retain(callbacks_.user, value);
-  std::lock_guard<std::recursive_mutex> lock(shard.lock);
-  auto [it, inserted] = shard.entries.try_emplace(key, nullptr);
+  retained.active = true;
+  EntryPtr retired;
+  void* old_value = nullptr;
+  {
+    std::lock_guard<std::recursive_mutex> lock(shard.lock);
+    EntryPtr fresh = std::make_shared<StrongCacheEntry>(this, key);
+    auto [it, inserted] = shard.entries.try_emplace(key, fresh);
+    EntryPtr entry;
+    if (inserted) {
+      entry = std::move(fresh);
+      entry->value = value;
+      if (maxsize_ > 0) PushFront(shard, entry.get());
+    } else {
+      entry = it->second;
+      if (entry == nullptr) throw std::runtime_error("cache entry placeholder");
+      old_value = entry->value;
+      entry->value = value;
+      if (maxsize_ > 0) MoveToFront(shard, entry.get());
+    }
+    entry->completed = true;
+    entry->completion.notify_all();
+    retained.Commit();
+    if (maxsize_ > 0) {
+      int64_t shard_maxsize = maxsize_ / static_cast<int64_t>(num_shards_);
+      if (maxsize_ % static_cast<int64_t>(num_shards_) != 0) ++shard_maxsize;
+      if (shard.lru_size > shard_maxsize) retired = EvictLeastRecentlyUsed(shard);
+    }
+  }
+  if (old_value != nullptr) callbacks_.value_release(callbacks_.user, old_value);
+  retired.reset();
+}
+
+void* StrongCache::Call(const uint8_t* data, size_t len) {
+  StrongKey key = MakeKey(data, len);
+  size_t shard_index = key.hash() % num_shards_;
+  Shard& shard = *shards_[shard_index];
   EntryPtr entry;
-  if (inserted) {
-    entry = std::make_shared<StrongCacheEntry>(this, key);
-    entry->value = value;
-    it->second = entry;
-    if (maxsize_ > 0) PushFront(shard, entry.get());
-  } else {
-    entry = it->second;
-    void* old = entry->value;
-    entry->value = value;
-    if (maxsize_ > 0) MoveToFront(shard, entry.get());
-    if (old != nullptr) callbacks_.value_release(callbacks_.user, old);
+  bool is_new = false;
+  {
+    std::unique_lock<std::recursive_mutex> lock(shard.lock);
+    ++shard.total_queries;
+    EntryPtr fresh = std::make_shared<StrongCacheEntry>(this, key);
+    auto [it, inserted] = shard.entries.try_emplace(key, fresh);
+    is_new = inserted;
+    if (inserted) {
+      entry = std::move(fresh);
+      ++shard.misses;
+      if (maxsize_ > 0) PushFront(shard, entry.get());
+    } else {
+      entry = it->second;
+      if (entry == nullptr) throw std::runtime_error("cache entry placeholder");
+      if (entry->completed) {
+        if (entry->value != nullptr) {
+          if (maxsize_ > 0) MoveToFront(shard, entry.get());
+          void* value = entry->value;
+          lock.unlock();
+          callbacks_.value_retain(callbacks_.user, value);
+          return value;
+        }
+      } else if (entry->thread_id == std::this_thread::get_id()) {
+        throw CallbackError("recursively calling cache entry");
+      }
+    }
   }
-  if (maxsize_ > 0) {
-    int64_t shard_maxsize = (maxsize_ + static_cast<int64_t>(num_shards_) - 1) /
-                            static_cast<int64_t>(num_shards_);
-    if (shard.lru_size > shard_maxsize) EvictLeastRecentlyUsed(shard);
+  if (!is_new) {
+    std::unique_lock<std::recursive_mutex> lock(shard.lock);
+    entry->completion.wait(lock, [&entry] { return entry->completed; });
+    if (entry->value != nullptr) {
+      void* value = entry->value;
+      lock.unlock();
+      callbacks_.value_retain(callbacks_.user, value);
+      return value;
+    }
+    lock.unlock();
+    return Call(data, len);
   }
+  void* produced = nullptr;
+  int status = 0;
+  try {
+    if (callbacks_.compute == nullptr) {
+      status = -1;
+    } else {
+      status = callbacks_.compute(callbacks_.user, data, len, &produced);
+    }
+  } catch (...) {
+    status = -1;
+  }
+  if (status != 0 || produced == nullptr) {
+    std::lock_guard<std::recursive_mutex> lock(shard.lock);
+    entry->completed = true;
+    if (entry->IsLinked()) entry->Unlink();
+    StrongKey::PointerStrongKey pointer_key{entry->key.bytes_, entry->key.hash()};
+    auto it = shard.entries.find(pointer_key);
+    if (it != shard.entries.end()) shard.entries.erase(it);
+    entry->completion.notify_all();
+    if (errors_ != nullptr) errors_->message = "cache compute callback failed";
+    throw CallbackError("cache compute callback failed");
+  }
+  EntryPtr retired;
+  {
+    std::lock_guard<std::recursive_mutex> lock(shard.lock);
+    entry->value = produced;
+    entry->completed = true;
+    entry->completion.notify_all();
+    if (maxsize_ > 0) {
+      int64_t shard_maxsize = maxsize_ / static_cast<int64_t>(num_shards_);
+      if (maxsize_ % static_cast<int64_t>(num_shards_) != 0) ++shard_maxsize;
+      if (shard.lru_size > shard_maxsize) retired = EvictLeastRecentlyUsed(shard);
+    }
+  }
+  retired.reset();
+  callbacks_.value_retain(callbacks_.user, produced);
+  return produced;
 }
 
 void* StrongCache::Lookup(const uint8_t* data, size_t len) {
   StrongKey key = MakeKey(data, len);
   size_t shard_index = key.hash() % num_shards_;
   Shard& shard = *shards_[shard_index];
-  std::lock_guard<std::recursive_mutex> lock(shard.lock);
-  ++shard.total_queries;
-  auto it = shard.entries.find(key);
-  if (it == shard.entries.end()) {
-    ++shard.misses;
-    return nullptr;
+  void* value = nullptr;
+  EntryPtr entry;
+  {
+    std::lock_guard<std::recursive_mutex> lock(shard.lock);
+    ++shard.total_queries;
+    auto it = shard.entries.find(key);
+    if (it == shard.entries.end()) {
+      ++shard.misses;
+      return nullptr;
+    }
+    entry = it->second;
+    if (entry == nullptr) throw std::runtime_error("cache entry placeholder");
+    if (maxsize_ > 0) MoveToFront(shard, entry.get());
+    value = entry->value;
   }
-  EntryPtr entry = it->second;
-  if (maxsize_ > 0) MoveToFront(shard, entry.get());
-  callbacks_.value_retain(callbacks_.user, entry->value);
-  return entry->value;
+  callbacks_.value_retain(callbacks_.user, value);
+  return value;
 }
 
-void StrongCache::ClearShard(Shard& shard) {
-  std::vector<EntryPtr> retired;
-  retired.reserve(shard.entries.size());
+void StrongCache::ClearShard(Shard& shard,
+                              std::vector<EntryPtr>& retired) {
+  retired.reserve(retired.size() + shard.entries.size());
   for (auto& kv : shard.entries) {
-    if (kv.second->IsLinked()) {
-      kv.second->Unlink();
-    }
+    if (kv.second->IsLinked()) kv.second->Unlink();
     retired.push_back(kv.second);
   }
   shard.entries.clear();
@@ -185,11 +299,13 @@ void StrongCache::ClearShard(Shard& shard) {
 }
 
 void StrongCache::Clear() {
+  std::vector<EntryPtr> retired;
   for (auto& shard_ptr : shards_) {
     Shard& shard = *shard_ptr;
     std::lock_guard<std::recursive_mutex> lock(shard.lock);
-    ClearShard(shard);
+    ClearShard(shard, retired);
   }
+  retired.clear();
 }
 
 CacheInfo StrongCache::Info() const {

@@ -18,15 +18,14 @@ struct Handle {
   Handle(JaxCacheCallbacks callbacks, int64_t maxsize, uint32_t num_shards)
       : cache(jax::cache::Callbacks{callbacks.user, callbacks.hash,
                                     callbacks.equal, callbacks.value_retain,
-                                    callbacks.value_release},
+                                    callbacks.value_release, callbacks.compute},
               maxsize, num_shards, &errors) {}
 };
 
 int CreateStrong(const JaxCacheCallbacks* callbacks, int64_t maxsize,
                  uint32_t num_shards, void** out_cache) noexcept {
   try {
-    if (callbacks == nullptr || out_cache == nullptr || maxsize < -1 ||
-        num_shards == 0) {
+    if (callbacks == nullptr || out_cache == nullptr || num_shards == 0) {
       SetError("invalid strong cache creation argument");
       return JAX_CACHE_INVALID_ARGUMENT;
     }
@@ -92,6 +91,27 @@ int Insert(void* raw, const uint8_t* data, size_t len, void* value) noexcept {
   }
 }
 
+int Call(void* raw, const uint8_t* data, size_t len,
+         void** out_value) noexcept {
+  try {
+    if (raw == nullptr || out_value == nullptr) {
+      SetError("invalid cache call argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    *out_value = static_cast<Handle*>(raw)->cache.Call(data, len);
+    return JAX_CACHE_OK;
+  } catch (const jax::cache::CallbackError& error) {
+    SetError(error);
+    return JAX_CACHE_CALLBACK_ERROR;
+  } catch (const std::exception& error) {
+    SetError(error);
+    return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown cache call failure");
+    return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
+
 int Clear(void* raw) noexcept {
   try {
     if (raw == nullptr) {
@@ -131,7 +151,7 @@ int Info(void* raw, JaxCacheInfo* out_info) noexcept {
 }
 
 const JaxCacheApi kApi = {sizeof(JaxCacheApi), 0, 2, &CreateStrong, &Destroy,
-                          &Lookup, &Insert, &Clear, &Info,
+                          &Lookup, &Insert, &Call, &Clear, &Info,
                           []() -> const char* { return g_last_error.c_str(); }};
 }  // namespace
 

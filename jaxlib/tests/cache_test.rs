@@ -1,4 +1,7 @@
 use jaxlib::cache::{CacheError, CacheKey, CacheValue, KeyProtocol, StrongLruCache};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Barrier};
+use std::thread;
 
 #[test]
 fn extracted_strong_engine_preserves_sharded_lru_and_ownership() {
@@ -42,4 +45,53 @@ fn extracted_strong_engine_preserves_sharded_lru_and_ownership() {
         )
         .unwrap_err();
     assert_eq!(error, CacheError::Callback("equality rejected".to_owned()));
+}
+
+#[test]
+fn extracted_callable_hook_deduplicates_inflight_computation() {
+    #[derive(Clone)]
+    struct Computing {
+        calls: Arc<AtomicUsize>,
+    }
+    impl KeyProtocol for Computing {
+        fn hash(&self, key: &[u8]) -> Result<u64, CacheError> {
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key, &mut hash);
+            Ok(std::hash::Hasher::finish(&hash))
+        }
+        fn equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            Ok(left == right)
+        }
+        fn compute(&self, _key: &[u8]) -> Result<Vec<u8>, CacheError> {
+            self.calls.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(std::time::Duration::from_millis(25));
+            Ok(b"computed".to_vec())
+        }
+    }
+    let calls = Arc::new(AtomicUsize::new(0));
+    let cache = Arc::new(
+        StrongLruCache::with_protocol(
+            Computing {
+                calls: Arc::clone(&calls),
+            },
+            8,
+            1,
+        )
+        .unwrap(),
+    );
+    let barrier = Arc::new(Barrier::new(2));
+    let mut workers = Vec::new();
+    for _ in 0..2 {
+        let cache = Arc::clone(&cache);
+        let barrier = Arc::clone(&barrier);
+        workers.push(thread::spawn(move || {
+            let key = CacheKey::new(b"same".to_vec());
+            barrier.wait();
+            cache.call(&key).unwrap().as_bytes().to_vec()
+        }));
+    }
+    assert_eq!(workers.pop().unwrap().join().unwrap(), b"computed");
+    assert_eq!(workers.pop().unwrap().join().unwrap(), b"computed");
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(cache.info().unwrap().misses, 1);
 }
