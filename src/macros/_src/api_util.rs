@@ -69,8 +69,22 @@ macro_rules! api_util_resolve_argnums {
     }};
 }
 
+#[macro_export]
+macro_rules! api_util__non_static_arg_names {
+    ($signature:expr, $args:expr, $kwargs:expr, $static_argnums:expr, $static_argnames:expr $(,)?) => {{
+        $crate::_src::api_util::_non_static_arg_names(
+            $signature,
+            $args,
+            $kwargs,
+            $static_argnums,
+            $static_argnames,
+        )
+    }};
+}
+
 pub use crate::{
     api_util__assert_no_intersection as _assert_no_intersection,
+    api_util__non_static_arg_names as _non_static_arg_names,
     api_util__validate_argnames as _validate_argnames,
     api_util__validate_argnums as _validate_argnums, api_util_argnums_partial as argnums_partial,
     api_util_ensure_inbounds as ensure_inbounds, api_util_flatten_axes as flatten_axes,

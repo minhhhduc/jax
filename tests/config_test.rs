@@ -16,7 +16,8 @@ use jax::_src::config::{
     StateOptions, StringStateOptions, bool_env_from, bool_state, enum_state_parser_with_validator,
     float_state_parser, int_env_from, int_state_parser_with_validator, optional_string_state,
     optional_string_state_parser, parse_bool_value, register_check_states_from,
-    register_export_states_from, register_initial_states_from, string_state, string_state_parser,
+    register_debug_states_from, register_export_states_from, register_initial_states_from,
+    string_state, string_state_parser,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -1524,6 +1525,112 @@ fn export_state_group_preserves_source_order_env_double_lookup_and_partial_failu
         vec![
             "jax2tf_associative_scan_reductions",
             "jax2tf_default_native_serialization",
+        ]
+    );
+}
+
+#[test]
+fn debug_state_group_preserves_order_upgrades_metadata_and_partial_registration() {
+    let provider = Arc::new(Provider::default());
+    let config = Config::new(Arc::clone(&provider));
+    let values = HashMap::from([
+        ("JAX_CAPTURED_CONSTANTS_WARN_BYTES", "123"),
+        ("JAX_SCAN3", "true"),
+        ("JAX_RANDOM_SEED_OFFSET", "-9"),
+    ]);
+    let states = register_debug_states_from(&config, |name| {
+        values.get(name).map(|value| (*value).to_owned())
+    })
+    .unwrap();
+    let names = config
+        .values()
+        .unwrap()
+        .into_iter()
+        .map(|(name, _)| name)
+        .collect::<Vec<_>>();
+    assert_eq!(
+        names,
+        vec![
+            "jax_captured_constants_warn_bytes",
+            "jax_captured_constants_report_frames",
+            "jax_raise_on_ppermute_sort_diff",
+            "jax_debug_leaked_clients_on_clear_backends",
+            "jax_debug_nans",
+            "jax_debug_infs",
+            "jax_log_compiles",
+            "jax_explain_cache_misses",
+            "jax_log_checkpoint_residuals",
+            "jax_scan3",
+            "jax_remat3",
+            "jax_custom_vjp3",
+            "jax_custom_jvp3",
+            "jax_remat_barrier_no_cotangents",
+            "jax_distributed_debug",
+            "jax_random_seed_offset",
+        ]
+    );
+    assert_eq!(
+        states.captured_constants_warn_bytes.value().unwrap(),
+        Value::Int(123)
+    );
+    assert_eq!(states.random_seed_offset.value().unwrap(), Value::Int(-9));
+    assert_eq!(
+        config.metadata("jax_scan3").unwrap(),
+        ConfigMetadata {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            include_in_jaxpr_eqn_ctx: false,
+        }
+    );
+    assert_eq!(
+        config.option_extra_description("jax_scan3").unwrap(),
+        " (transient)"
+    );
+    assert!(
+        config
+            .option_help("jax_scan3")
+            .unwrap()
+            .contains("This will be enabled by default")
+    );
+
+    let macro_config = Config::new(Arc::new(Provider::default()));
+    let macro_states =
+        jax::macros::_src::config::register_debug_states_from!(&macro_config, |_| None).unwrap();
+    assert_eq!(
+        macro_states.random_seed_offset.value().unwrap(),
+        Value::Int(0)
+    );
+
+    let partial_config = Config::new(Arc::new(Provider::default()));
+    let error = match register_debug_states_from(&partial_config, |name| {
+        (name == "JAX_DISTRIBUTED_DEBUG").then(|| "invalid".to_owned())
+    }) {
+        Ok(_) => panic!("invalid distributed debug value was accepted"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, ConfigError::Parse(_)));
+    assert_eq!(
+        partial_config
+            .values()
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        vec![
+            "jax_captured_constants_warn_bytes",
+            "jax_captured_constants_report_frames",
+            "jax_raise_on_ppermute_sort_diff",
+            "jax_debug_leaked_clients_on_clear_backends",
+            "jax_debug_nans",
+            "jax_debug_infs",
+            "jax_log_compiles",
+            "jax_explain_cache_misses",
+            "jax_log_checkpoint_residuals",
+            "jax_scan3",
+            "jax_remat3",
+            "jax_custom_vjp3",
+            "jax_custom_jvp3",
+            "jax_remat_barrier_no_cotangents",
         ]
     );
 }
