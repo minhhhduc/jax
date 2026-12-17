@@ -4,7 +4,7 @@ use std::any::{Any, TypeId};
 use std::collections::HashMap;
 use std::error::Error;
 use std::fmt;
-use std::sync::{Arc, LazyLock, Once, RwLock};
+use std::sync::{Arc, LazyLock, RwLock};
 
 use indexmap::IndexMap;
 
@@ -22,7 +22,6 @@ use super::partial_eval::{
     PartialEvalValueProvider,
 };
 
-static REGISTER_BATCHING_BUILTINS_ONCE: Once = Once::new();
 static FLATTEN_FUN_FOR_VMAP_ID: u8 = 0;
 
 fn transform_id(tag: &'static u8) -> usize {
@@ -31,12 +30,7 @@ fn transform_id(tag: &'static u8) -> usize {
 
 /// Ensure the built-in batching rules are registered once.
 pub fn ensure_batching_builtin_rules() {
-    REGISTER_BATCHING_BUILTINS_ONCE.call_once(|| {
-        register_fancy_batcher(ad_util::add_jaxvals_p(), Arc::new(add_batched));
-        if let Some(ref_primitive) = core::ref_p().as_primitive() {
-            defvectorized(&ref_primitive);
-        }
-    });
+    let _ = &*FANCY_PRIMITIVE_BATCHERS;
 }
 
 pub fn unpack_multi_values(val: &CoreIrValue) -> Result<Vec<CoreIrValue>, CoreIrError> {
@@ -965,7 +959,7 @@ pub type PrimitiveBatcherRule = Arc<
 >;
 
 static FANCY_PRIMITIVE_BATCHERS: LazyLock<RwLock<HashMap<usize, FancyBatcherRule>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+    LazyLock::new(|| RwLock::new(initial_fancy_batchers()));
 
 pub fn register_fancy_batcher(prim: &Primitive, rule: FancyBatcherRule) {
     let old = {
@@ -975,6 +969,22 @@ pub fn register_fancy_batcher(prim: &Primitive, rule: FancyBatcherRule) {
         map.insert(prim.allocation_id(), rule)
     };
     drop(old);
+}
+
+fn initial_fancy_batchers() -> HashMap<usize, FancyBatcherRule> {
+    let mut map = HashMap::new();
+    let add_primitive = ad_util::add_jaxvals_p();
+    map.insert(
+        add_primitive.allocation_id(),
+        Arc::new(add_batched) as FancyBatcherRule,
+    );
+    if let Some(ref_primitive) = core::ref_p().as_primitive() {
+        map.insert(
+            ref_primitive.allocation_id(),
+            vectorized_batcher_rule(&ref_primitive),
+        );
+    }
+    map
 }
 
 pub fn register_primitive_batcher(prim: &Primitive, rule: PrimitiveBatcherRule) {
@@ -1093,22 +1103,23 @@ pub fn batch_process_primitive(
 }
 
 pub fn defvectorized(prim: &Primitive) {
+    register_fancy_batcher(prim, vectorized_batcher_rule(prim));
+}
+
+fn vectorized_batcher_rule(prim: &Primitive) -> FancyBatcherRule {
     let prim_clone = prim.clone();
-    register_fancy_batcher(
-        prim,
-        Arc::new(
-            move |parent, _axis_data, batched_args, batch_dims, params, provider| {
-                vectorized_batcher(
-                    &prim_clone,
-                    parent,
-                    batched_args,
-                    batch_dims,
-                    params,
-                    provider,
-                )
-            },
-        ),
-    );
+    Arc::new(
+        move |parent, _axis_data, batched_args, batch_dims, params, provider| {
+            vectorized_batcher(
+                &prim_clone,
+                parent,
+                batched_args,
+                batch_dims,
+                params,
+                provider,
+            )
+        },
+    )
 }
 
 struct BatchDimsErrorArguments {

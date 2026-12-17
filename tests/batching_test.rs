@@ -1,5 +1,6 @@
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Once, RwLock};
 
@@ -13,12 +14,13 @@ use jax::_src::core::{
 };
 use jax::_src::effects::Effects;
 use jax::_src::interpreters::batching::{
-    AxisData, BatchDim, BatchProvider, BatchTrace, BatchTracer, OutAxisDest, SpecMatchError, batch,
-    batch_jaxpr, batch_jaxpr2, batch_process_primitive, batch_subtrace, batch_subtrace_2,
-    bdim_at_front, bind_batch_primitive_with_parent, defbroadcasting, defreducer, defvectorized,
-    ensure_batching_builtin_rules, from_elt, get_fancy_batcher, is_vmappable, make_iota, matchaxis,
-    matchaxis_symzeros, merge_bdims, ref_accum_error, register_vmappable, shared_cotangent_error,
-    to_elt, try_vectorized_batcher_error_message, unregister_vmappable, vectorized_batcher,
+    AxisData, BatchDim, BatchProvider, BatchTrace, BatchTracer, FancyBatcherRule, OutAxisDest,
+    SpecMatchError, batch, batch_jaxpr, batch_jaxpr2, batch_process_primitive, batch_subtrace,
+    batch_subtrace_2, bdim_at_front, bind_batch_primitive_with_parent, defbroadcasting, defreducer,
+    defvectorized, ensure_batching_builtin_rules, from_elt, get_fancy_batcher, is_vmappable,
+    make_iota, matchaxis, matchaxis_symzeros, merge_bdims, ref_accum_error, register_fancy_batcher,
+    register_vmappable, shared_cotangent_error, to_elt, try_vectorized_batcher_error_message,
+    unregister_vmappable, vectorized_batcher,
 };
 use jax::_src::interpreters::partial_eval::{DynamicJaxprTrace, DynamicJaxprTracer};
 use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
@@ -888,6 +890,49 @@ fn vectorized_forms_preserve_identity_error_order_and_macro_evaluation() {
     assert_eq!(dims, vec![BatchDim::Axis(0)]);
     assert_eq!(macro_calls, [1; 6]);
     assert_eq!(bind_count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn fresh_registry_has_defaults_before_ensure_and_preserves_override() {
+    if std::env::var_os("JAX_BATCHING_FRESH_REGISTRY").is_some() {
+        let default = get_fancy_batcher(jax::_src::core::ref_p())
+            .expect("ref_p default must be visible on first lookup");
+        let custom: FancyBatcherRule = Arc::new(|_, _, _, _, _, _| {
+            Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::RuntimeError,
+                "custom ref_p batcher",
+            )))
+        });
+        register_fancy_batcher(
+            jax::_src::core::ref_p().as_primitive().as_ref().unwrap(),
+            Arc::clone(&custom),
+        );
+        ensure_batching_builtin_rules();
+        let overridden = get_fancy_batcher(jax::_src::core::ref_p()).unwrap();
+        assert!(!Arc::ptr_eq(&default, &overridden));
+        assert!(Arc::ptr_eq(&custom, &overridden));
+        let error = overridden(
+            None,
+            &AxisData::new(None, 1, None, None),
+            &[],
+            &[],
+            &JaxprParams::default(),
+            &TestBatchProvider::new(Vec::new()),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "custom ref_p batcher");
+        return;
+    }
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "fresh_registry_has_defaults_before_ensure_and_preserves_override",
+            "--nocapture",
+        ])
+        .env("JAX_BATCHING_FRESH_REGISTRY", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
 }
 
 #[test]
