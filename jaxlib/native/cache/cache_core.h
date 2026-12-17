@@ -1,4 +1,18 @@
-/* Copyright 2026 The JAX Authors`n`nLicensed under the Apache License, Version 2.0 (the "License");`nyou may not use this file except in compliance with the License.`nYou may obtain a copy of the License at`n`n    http://www.apache.org/licenses/LICENSE-2.0`n`nUnless required by applicable law or agreed to in writing, software`ndistributed under the License is distributed on an "AS IS" BASIS,`WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.`nSee the License for the specific language governing permissions and`nlimitations under the License.`n==============================================================================*/`n`n#ifndef JAXLIB_NATIVE_CACHE_CORE_H_
+/* Copyright 2026 The JAX Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,`WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+#ifndef JAXLIB_NATIVE_CACHE_CORE_H_
 #define JAXLIB_NATIVE_CACHE_CORE_H_
 
 #include <cstddef>
@@ -12,7 +26,11 @@
 
 #include "reentrant_hash_map.h"
 
-namespace jax::cache {`n`n// Source attribution: adapted from the pinned jaxlib/strong_lru_cache.h`n// StrongKeyView/StrongKey definitions (lines 31-112), with nanobind and`n// PyTreeDef ownership represented by explicit C ABI callbacks.
+namespace jax::cache {
+
+// Source attribution: adapted from the pinned jaxlib/strong_lru_cache.h
+// StrongKeyView/StrongKey definitions (lines 31-112), with nanobind and
+// PyTreeDef ownership represented by explicit C ABI callbacks.
 
 struct Callbacks {
   void* user = nullptr;
