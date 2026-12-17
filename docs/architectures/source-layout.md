@@ -43,6 +43,20 @@ under `jaxlib/tests/` verify the adapters; they are not backend implementations.
 - Map embedded or generated Python to the corresponding source area rather than collecting it in one translation directory.
 - The root `/jax/` remains an ignored reference clone and contains no Rust implementation.
 
+## Scoped Rust implementation submodules
+
+The exact path rules above remain the default. Under requirement R-26, a
+Rust-specific implementation or helper may be split into cohesive submodules
+when a corresponding Rust file becomes too large to maintain safely. The
+upstream-shaped facade, public and internal namespaces, source-to-Rust mapping,
+and re-export paths must remain recognizable; the split must not regroup
+unrelated upstream modules or create a second public API. Keep visibility as
+narrow as possible, keep function and function-like macro forms on one shared
+implementation, and use the smallest established Rust-specific seam required
+by Cargo, procedural macros, or the implementation itself. This scoped
+exception does not authorize speculative abstraction, global restructuring, or
+changes to preserved native code.
+
 ## Current layout and proposed Rust tree
 
 ```text
