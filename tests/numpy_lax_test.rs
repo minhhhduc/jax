@@ -348,3 +348,47 @@ fn take_ravel_and_axis_moves_preserve_values() {
     let err = jnp::take(&vector, &[5], Some(0)).unwrap_err();
     assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
 }
+
+#[test]
+fn repeat_and_tile_interleave_values_like_numpy() {
+    let vector = arr(&[2], vec![1.0, 2.0]);
+    close(
+        &f32_data(&jnp::repeat(&vector, 2, Some(0)).unwrap()),
+        &[1.0, 1.0, 2.0, 2.0],
+    );
+
+    let matrix = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    let repeated = jnp::repeat(&matrix, 2, Some(1)).unwrap();
+    assert_eq!(host(&repeated).shape(), &[2, 4]);
+    close(
+        &f32_data(&repeated),
+        &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0],
+    );
+
+    let flattened = jnp::repeat(&matrix, 2, None).unwrap();
+    assert_eq!(host(&flattened).shape(), &[8]);
+    close(
+        &f32_data(&flattened),
+        &[1.0, 1.0, 2.0, 2.0, 3.0, 3.0, 4.0, 4.0],
+    );
+
+    let tiled = jnp::tile(&vector, &[2]).unwrap();
+    close(&f32_data(&tiled), &[1.0, 2.0, 1.0, 2.0]);
+
+    let tiled_rank2 = jnp::tile(&vector, &[2, 2]).unwrap();
+    assert_eq!(host(&tiled_rank2).shape(), &[2, 4]);
+    close(
+        &f32_data(&tiled_rank2),
+        &[1.0, 2.0, 1.0, 2.0, 1.0, 2.0, 1.0, 2.0],
+    );
+
+    let tiled_rows = jnp::tile(&matrix, &[2, 1]).unwrap();
+    assert_eq!(host(&tiled_rows).shape(), &[4, 2]);
+    close(
+        &f32_data(&tiled_rows),
+        &[1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0],
+    );
+
+    let err = jnp::repeat(&vector, 0, Some(0)).unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+}

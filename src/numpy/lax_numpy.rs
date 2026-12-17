@@ -620,3 +620,86 @@ pub fn take(
         .map_err(|error| shape_error(error.to_string()))?;
     Ok(std::sync::Arc::new(array) as CoreIrValue)
 }
+
+/// `jnp.repeat` for a scalar repeat count along `axis` (`axis=None` flattens).
+pub fn repeat(
+    x: &CoreIrValue,
+    repeats: usize,
+    axis: Option<isize>,
+) -> Result<CoreIrValue, CoreIrError> {
+    if repeats == 0 {
+        return Err(shape_error("repeats may not be zero"));
+    }
+    let source = match axis {
+        Some(_) => x.clone(),
+        None => ravel(x)?,
+    };
+    let shape = host_shape(&source)?;
+    let rank = shape.len();
+    let axis = match axis {
+        Some(axis) => canonicalize_axis(axis, rank)?,
+        None => 0,
+    };
+    let mut indices: Vec<i64> = Vec::with_capacity(shape[axis] * repeats);
+    for index in 0..shape[axis] {
+        for _ in 0..repeats {
+            indices.push(index as i64);
+        }
+    }
+    take(&source, &indices, Some(axis as isize))
+}
+
+/// `jnp.tile`.
+pub fn tile(x: &CoreIrValue, reps: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    if reps.is_empty() {
+        return Ok(x.clone());
+    }
+    let mut shape = host_shape(x)?;
+    let mut current = x.clone();
+    if shape.len() < reps.len() {
+        let mut padded = vec![1usize; reps.len() - shape.len()];
+        padded.extend_from_slice(&shape);
+        current = reshape(
+            &current,
+            &padded.iter().map(|dim| *dim as isize).collect::<Vec<_>>(),
+        )?;
+        shape = padded;
+    } else if shape.len() > reps.len() {
+        let mut full_reps = vec![1usize; shape.len() - reps.len()];
+        full_reps.extend_from_slice(reps);
+        return tile(&current, &full_reps);
+    }
+    for (axis, &rep) in reps.iter().enumerate() {
+        if rep == 0 {
+            let mut zero_shape = shape.clone();
+            zero_shape[axis] = 0;
+            current = zeros(&zero_shape, host_array(&current)?.dtype())?;
+            shape = zero_shape;
+            continue;
+        }
+        if rep == 1 {
+            continue;
+        }
+        // Insert a unit axis, broadcast the copy count into it, then merge both
+        // axes so the original elements repeat with the source stride.
+        let mut expanded = shape.clone();
+        expanded.insert(axis, 1);
+        current = reshape(
+            &current,
+            &expanded.iter().map(|dim| *dim as isize).collect::<Vec<_>>(),
+        )?;
+        let mut target = shape.clone();
+        target.insert(axis, rep);
+        let dims: Vec<usize> = (0..expanded.len()).collect();
+        current = crate::_src::lax::lax::broadcast_in_dim(&current, &target, &dims)?;
+        let mut merged = target.clone();
+        merged[axis] = rep * shape[axis];
+        merged.remove(axis + 1);
+        current = reshape(
+            &current,
+            &merged.iter().map(|dim| *dim as isize).collect::<Vec<_>>(),
+        )?;
+        shape = merged;
+    }
+    Ok(current)
+}
