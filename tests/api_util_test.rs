@@ -362,7 +362,24 @@ fn source_arg_validation_preserves_bigint_bounds_sets_and_macros() {
         "args",
         ParameterKind::VarPositional,
     )]);
-    _validate_argnums(&varargs, std::slice::from_ref(&huge), "donate_argnums").unwrap();
+    let too_many_digits = BigInt::from(10_u8).pow(4300_u32);
+    let digit_limit = _validate_argnums(
+        &fixed,
+        std::slice::from_ref(&too_many_digits),
+        "static_argnums",
+    )
+    .unwrap_err();
+    assert_eq!(digit_limit.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        digit_limit.message,
+        "Exceeds the limit (4300 digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit"
+    );
+    _validate_argnums(
+        &varargs,
+        std::slice::from_ref(&too_many_digits),
+        "donate_argnums",
+    )
+    .unwrap();
 
     let positional_error = _validate_argnames(
         &FunctionSignature::new(vec![

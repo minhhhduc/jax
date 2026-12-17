@@ -8,6 +8,7 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Once};
 
 use indexmap::IndexMap;
+use jaxlib::python_compat::integer_to_string;
 use num_bigint::BigInt;
 
 use super::core::{CoreIrValue, JaxprTuple, SourceError, SourceErrorClass};
@@ -917,19 +918,19 @@ impl FunctionSignature {
     }
 }
 
-fn argnums_tuple_repr(argnums: &[BigInt]) -> String {
-    match argnums {
+fn argnums_tuple_repr(argnums: &[BigInt]) -> Result<String, SourceError> {
+    let rendered = argnums
+        .iter()
+        .map(|argnum| {
+            integer_to_string(argnum)
+                .map_err(|error| SourceError::new(SourceErrorClass::ValueError, error.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(match rendered.as_slice() {
         [] => "()".to_owned(),
         [argnum] => format!("({},)", argnum),
-        _ => format!(
-            "({})",
-            argnums
-                .iter()
-                .map(ToString::to_string)
-                .collect::<Vec<_>>()
-                .join(", ")
-        ),
-    }
+        _ => format!("({})", rendered.join(", ")),
+    })
 }
 
 fn argnames_set_repr<'a>(argnames: impl Iterator<Item = &'a str>) -> String {
@@ -965,11 +966,11 @@ pub fn _validate_argnums(
     if let (Some(min_idx), Some(max_idx)) = (argnums.iter().min(), argnums.iter().max())
         && (-min_idx.clone() > n_pos_args || max_idx >= &n_pos_args)
     {
+        let argnums_repr = argnums_tuple_repr(argnums)?;
         return Err(SourceError::new(
             SourceErrorClass::ValueError,
             format!(
-                "Jitted function has {argnums_name}={}, but only accepts {n_pos_args} positional arguments.",
-                argnums_tuple_repr(argnums)
+                "Jitted function has {argnums_name}={argnums_repr}, but only accepts {n_pos_args} positional arguments."
             ),
         ));
     }
