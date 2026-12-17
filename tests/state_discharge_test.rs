@@ -1,0 +1,98 @@
+//! Structural state-discharge scaffolding (`jax/_src/state/discharge.py`).
+
+use std::sync::{Arc, RwLock};
+
+use num_bigint::BigInt;
+
+use jax::_src::core::{
+    AbstractValueRef, CoreIrValue, JaxprParams, MemorySpace, Primitive, ShapedArray, Var,
+};
+use jax::_src::dtypes::DType;
+use jax::_src::state::discharge::{
+    DischargeContext, Environment, discharged_aval, get_discharge_rule, is_neutral_memory_space,
+    register_discharge_rule, register_neutral_memory_space,
+};
+use jax::_src::state::types::AbstractRef;
+
+fn shaped() -> AbstractValueRef {
+    AbstractValueRef::new(ShapedArray::new(
+        vec![BigInt::from(4)],
+        DType::Float32,
+        false,
+    ))
+}
+
+#[test]
+fn environment_binds_values_by_variable_identity() {
+    let mut env = Environment::new();
+    let var = Var::new(shaped());
+    let value: CoreIrValue = Arc::new(3.5_f32);
+    env.write(&var, Arc::clone(&value));
+    assert!(Arc::ptr_eq(env.read(&var).unwrap(), &value));
+    let other = Var::new(shaped());
+    assert!(env.read(&other).is_none());
+}
+
+#[test]
+fn discharged_aval_replaces_refs_with_inner_values() {
+    let inner = shaped();
+    let plain = discharged_aval(&inner, true, false);
+    assert_eq!(
+        plain.comparison().unwrap().shape,
+        inner.comparison().unwrap().shape
+    );
+
+    let host_ref = AbstractValueRef::new(
+        AbstractRef::new(inner.clone(), Some(MemorySpace::Host), None).unwrap(),
+    );
+    let discharged = discharged_aval(&host_ref, true, false);
+    assert_eq!(
+        discharged.comparison().unwrap().shape,
+        inner.comparison().unwrap().shape
+    );
+    assert_eq!(
+        discharged.comparison().unwrap().memory_space,
+        MemorySpace::Host
+    );
+
+    let stripped = discharged_aval(&host_ref, true, true);
+    assert_eq!(
+        stripped.comparison().unwrap().memory_space,
+        MemorySpace::Device
+    );
+
+    // `discharge=false` keeps the Ref aval.
+    let kept = discharged_aval(&host_ref, false, true);
+    assert!(kept.ref_parts().is_some());
+}
+
+#[test]
+fn neutral_memory_spaces_and_rule_registry() {
+    assert!(is_neutral_memory_space(None));
+    assert!(is_neutral_memory_space(Some(MemorySpace::Device)));
+    assert!(is_neutral_memory_space(Some(MemorySpace::Any)));
+    assert!(!is_neutral_memory_space(Some(MemorySpace::Host)));
+    register_neutral_memory_space(MemorySpace::Host);
+    assert!(is_neutral_memory_space(Some(MemorySpace::Host)));
+
+    let prim = Primitive::new("discharge_probe");
+    register_discharge_rule(
+        &prim,
+        Arc::new(|_ctx: &DischargeContext, args, _params| {
+            Ok((vec![Some(Arc::clone(&args[0]))], vec![Arc::clone(&args[0])]))
+        }),
+    );
+    let rule = get_discharge_rule(&jax::_src::core::PrimitiveRef::from(&prim)).unwrap();
+    let x: CoreIrValue = Arc::new(1.0_f32);
+    let ctx = DischargeContext {
+        in_avals: vec![shaped()],
+        out_avals: vec![shaped()],
+        should_discharge: vec![true],
+        strip_memory_space: false,
+    };
+    let params: JaxprParams = Arc::new(RwLock::new(Default::default()));
+    let (invals, outvals) = rule(&ctx, std::slice::from_ref(&x), &params).unwrap();
+    assert_eq!(invals.len(), 1);
+    assert_eq!(outvals.len(), 1);
+    assert!(Arc::ptr_eq(invals[0].as_ref().unwrap(), &x));
+}

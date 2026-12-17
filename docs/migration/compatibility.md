@@ -62,3 +62,17 @@ case types from `partial_eval.py` in `src/_src/interpreters/partial_eval.rs`.
   untranslated instead of silently recomputing. `has_effects` treats every
   effect as effectful because the two internal effect kinds it excludes
   (`NamedAxisEffect`, `InternalMutableArrayEffect`) are not ported yet.
+
+## State discharge scaffolding
+
+Source: `jax/_src/state/discharge.py`; Rust: `src/_src/state/discharge.rs`.
+
+- `DischargeRule` returns `(Vec<Option<CoreIrValue>>, Vec<CoreIrValue>)` for the
+  update-per-input and per-result representation (the source uses Python's
+  `Sequence[Any | None]` and a value-or-sequence result).
+- `Environment` keys `Var`s by allocation identity, matching the other Rust
+  variable maps (the aval lives behind a lock).
+- `discharged_aval` rebuilds a shaped inner aval from its comparison fields; the
+  full `discharge_state` interpreter remains with the untranslated stateful
+  tracing layer, and `unconstrain`/`constrain` wait for
+  `with_memory_space_constraint`.
