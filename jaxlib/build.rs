@@ -12,6 +12,7 @@ fn main() {
         source_dir.join("config_core.cc"),
         source_dir.join("config_c_api.cc"),
         cache_dir.join("cache_core.cc"),
+        cache_dir.join("weak_cache_core.cc"),
         cache_dir.join("cache_c_api.cc"),
     ];
     for source in &sources {

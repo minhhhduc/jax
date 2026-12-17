@@ -42,6 +42,7 @@ typedef struct JaxCacheCallbacks {
   void (*value_release)(void* user, void* value);
   int (*compute)(void* user, const uint8_t* data, size_t len, void** out_value);
   int (*key_hash)(void* user, const JaxCacheKeyView* key, uint64_t* out_hash);
+  int (*weak_hash)(void* user, const void* const* keys, size_t len, uint64_t* out_hash);
   int (*object_equal)(void* user, void* left, void* right, int* out_equal);
   void (*object_retain)(void* user, void* object);
   void (*object_release)(void* user, void* object);
@@ -70,6 +71,19 @@ typedef struct JaxCacheApi {
                     void** out_value);
   int (*insert_key)(void* cache, const JaxCacheKeyView* key, void* value);
   int (*call_key)(void* cache, const JaxCacheKeyView* key, void** out_value);
+  int (*create_weak)(const JaxCacheCallbacks* callbacks, int64_t maxsize,
+                       uint32_t num_shards, void** out_cache);
+  void (*destroy_weak)(void* cache);
+  int (*lookup_weak)(void* cache, const JaxCacheKeyView* key,
+                     const void* const* weak_keys, size_t weak_keys_len,
+                     void** out_value);
+  int (*insert_weak)(void* cache, const JaxCacheKeyView* key,
+                     const void* const* weak_keys, size_t weak_keys_len,
+                     void* value);
+  int (*call_weak)(void* cache, const JaxCacheKeyView* key,
+                   const void* const* weak_keys, size_t weak_keys_len,
+                   void** out_value);
+  int (*expire_weak)(void* cache, void* weak_key);
   int (*clear)(void* cache);
   int (*info)(void* cache, JaxCacheInfo* out_info);
   const char* (*last_error)(void);

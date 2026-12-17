@@ -44,6 +44,7 @@ struct Callbacks {
   void (*value_release)(void*, void*) = nullptr;
   int (*compute)(void*, const uint8_t*, size_t, void**) = nullptr;
   int (*key_hash)(void*, const ObjectKeyView*, uint64_t*) = nullptr;
+  int (*weak_hash)(void*, const void* const*, size_t, uint64_t*) = nullptr;
   int (*object_equal)(void*, void*, void*, int*) = nullptr;
   void (*object_retain)(void*, void*) = nullptr;
   void (*object_release)(void*, void*) = nullptr;
@@ -117,6 +118,8 @@ class StrongKey {
   uint64_t hash_;
 };
 
+StrongKey MakeObjectKey(const ObjectKeyView& view, const Callbacks& callbacks);
+
 struct CacheInfo {
   int64_t hits = 0;
   int64_t misses = 0;
@@ -182,7 +185,6 @@ class StrongCache {
   };
 
   StrongKey MakeKey(const uint8_t* data, size_t len);
-  StrongKey MakeObjectKey(const ObjectKeyView& view);
   void InsertKey(const StrongKey& key, void* value);
   void* LookupKey(const StrongKey& key);
   void* CallKey(const StrongKey& key, const ObjectKeyView* view,

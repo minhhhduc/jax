@@ -19,6 +19,7 @@ limitations under the License.
 #include <string>
 
 #include "cache_core.h"
+#include "weak_cache_core.h"
 
 namespace {
 thread_local std::string g_last_error;
@@ -36,6 +37,19 @@ jax::cache::ObjectKeyView ConvertKey(const JaxCacheKeyView& key) {
           .has_treedef = key.has_treedef != 0};
 }
 
+struct WeakHandle {
+  jax::cache::WeakCache cache;
+  WeakHandle(JaxCacheCallbacks callbacks, int64_t maxsize, uint32_t num_shards)
+      : cache(jax::cache::Callbacks{callbacks.user, callbacks.hash,
+                                    callbacks.equal, callbacks.value_retain,
+                                    callbacks.value_release, callbacks.compute,
+                                    callbacks.key_hash, callbacks.weak_hash,
+                                    callbacks.object_equal,
+                                    callbacks.object_retain,
+                                    callbacks.object_release,
+                                    callbacks.compute_key},
+              maxsize, num_shards) {}
+};
 struct Handle {
   jax::cache::StrongCache cache;
 
@@ -43,7 +57,7 @@ struct Handle {
       : cache(jax::cache::Callbacks{callbacks.user, callbacks.hash,
                                     callbacks.equal, callbacks.value_retain,
                                     callbacks.value_release, callbacks.compute,
-                                    callbacks.key_hash, callbacks.object_equal,
+                                    callbacks.key_hash, nullptr, callbacks.object_equal,
                                     callbacks.object_retain, callbacks.object_release,
                                     callbacks.compute_key},
               maxsize, num_shards) {}
@@ -201,6 +215,108 @@ int CallKey(void* raw, const JaxCacheKeyView* key,
   }
 }
 
+int CreateWeak(const JaxCacheCallbacks* callbacks, int64_t maxsize,
+               uint32_t num_shards, void** out_cache) noexcept {
+  try {
+    if (callbacks == nullptr || out_cache == nullptr || num_shards == 0) {
+      SetError("invalid weak cache creation argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    *out_cache = new WeakHandle(*callbacks, maxsize, num_shards);
+    return JAX_CACHE_OK;
+  } catch (const std::exception& error) {
+    SetError(error);
+    return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown weak cache creation failure");
+    return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
+
+void DestroyWeak(void* raw) noexcept {
+  try {
+    delete static_cast<WeakHandle*>(raw);
+  } catch (const std::exception& error) {
+    SetError(error);
+  } catch (...) {
+    SetError("unknown weak cache destruction failure");
+  }
+}
+
+int LookupWeak(void* raw, const JaxCacheKeyView* key,
+               const void* const* weak_keys, size_t weak_keys_len,
+               void** out_value) noexcept {
+  try {
+    if (raw == nullptr || key == nullptr || out_value == nullptr) {
+      SetError("invalid weak cache lookup argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    *out_value = static_cast<WeakHandle*>(raw)->cache.Lookup(
+        ConvertKey(*key), weak_keys, weak_keys_len);
+    return *out_value == nullptr ? JAX_CACHE_NOT_FOUND : JAX_CACHE_OK;
+  } catch (const jax::cache::CallbackError& error) {
+    SetError(error); return JAX_CACHE_CALLBACK_ERROR;
+  } catch (const std::exception& error) {
+    SetError(error); return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown weak cache lookup failure"); return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
+
+int InsertWeak(void* raw, const JaxCacheKeyView* key,
+               const void* const* weak_keys, size_t weak_keys_len,
+               void* value) noexcept {
+  try {
+    if (raw == nullptr || key == nullptr || value == nullptr) {
+      SetError("invalid weak cache insertion argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    static_cast<WeakHandle*>(raw)->cache.Insert(
+        ConvertKey(*key), weak_keys, weak_keys_len, value);
+    return JAX_CACHE_OK;
+  } catch (const jax::cache::CallbackError& error) {
+    SetError(error); return JAX_CACHE_CALLBACK_ERROR;
+  } catch (const std::exception& error) {
+    SetError(error); return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown weak cache insertion failure"); return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
+
+int CallWeak(void* raw, const JaxCacheKeyView* key,
+             const void* const* weak_keys, size_t weak_keys_len,
+             void** out_value) noexcept {
+  try {
+    if (raw == nullptr || key == nullptr || out_value == nullptr) {
+      SetError("invalid weak cache call argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    *out_value = static_cast<WeakHandle*>(raw)->cache.Call(
+        ConvertKey(*key), weak_keys, weak_keys_len);
+    return JAX_CACHE_OK;
+  } catch (const jax::cache::CallbackError& error) {
+    SetError(error); return JAX_CACHE_CALLBACK_ERROR;
+  } catch (const std::exception& error) {
+    SetError(error); return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown weak cache call failure"); return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
+
+int ExpireWeak(void* raw, void* weak_key) noexcept {
+  try {
+    if (raw == nullptr || weak_key == nullptr) {
+      SetError("invalid weak cache expiration argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    static_cast<WeakHandle*>(raw)->cache.Expire(weak_key);
+    return JAX_CACHE_OK;
+  } catch (const std::exception& error) {
+    SetError(error); return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown weak cache expiration failure"); return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
 int Clear(void* raw) noexcept {
   try {
     if (raw == nullptr) {
@@ -239,9 +355,10 @@ int Info(void* raw, JaxCacheInfo* out_info) noexcept {
   }
 }
 
-const JaxCacheApi kApi = {sizeof(JaxCacheApi), 0, 3, &CreateStrong, &Destroy,
+const JaxCacheApi kApi = {sizeof(JaxCacheApi), 0, 4, &CreateStrong, &Destroy,
                           &Lookup, &Insert, &Call, &LookupKey, &InsertKey,
-                          &CallKey, &Clear, &Info,
+                          &CallKey, &CreateWeak, &DestroyWeak, &LookupWeak,
+                          &InsertWeak, &CallWeak, &ExpireWeak, &Clear, &Info,
                           []() -> const char* { return g_last_error.c_str(); }};
 }  // namespace
 

@@ -49,6 +49,8 @@ struct Callbacks {
     value_release: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
     compute: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut *mut c_void) -> c_int>,
     key_hash: Option<unsafe extern "C" fn(*mut c_void, *const NativeKeyView, *mut u64) -> c_int>,
+    weak_hash:
+        Option<unsafe extern "C" fn(*mut c_void, *const *const c_void, usize, *mut u64) -> c_int>,
     object_equal:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_int) -> c_int>,
     object_retain: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
@@ -79,6 +81,30 @@ struct Api {
     lookup_key: unsafe extern "C" fn(*mut c_void, *const NativeKeyView, *mut *mut c_void) -> c_int,
     insert_key: unsafe extern "C" fn(*mut c_void, *const NativeKeyView, *mut c_void) -> c_int,
     call_key: unsafe extern "C" fn(*mut c_void, *const NativeKeyView, *mut *mut c_void) -> c_int,
+    create_weak: unsafe extern "C" fn(*const Callbacks, i64, u32, *mut *mut c_void) -> c_int,
+    destroy_weak: unsafe extern "C" fn(*mut c_void),
+    lookup_weak: unsafe extern "C" fn(
+        *mut c_void,
+        *const NativeKeyView,
+        *const *const c_void,
+        usize,
+        *mut *mut c_void,
+    ) -> c_int,
+    insert_weak: unsafe extern "C" fn(
+        *mut c_void,
+        *const NativeKeyView,
+        *const *const c_void,
+        usize,
+        *mut c_void,
+    ) -> c_int,
+    call_weak: unsafe extern "C" fn(
+        *mut c_void,
+        *const NativeKeyView,
+        *const *const c_void,
+        usize,
+        *mut *mut c_void,
+    ) -> c_int,
+    expire_weak: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
 
     clear: unsafe extern "C" fn(*mut c_void) -> c_int,
     info: unsafe extern "C" fn(*mut c_void, *mut CacheInfo) -> c_int,
@@ -116,6 +142,11 @@ pub trait KeyProtocol: Send + Sync + 'static {
     fn compute(&self, _key: &[u8]) -> Result<Vec<u8>, CacheError> {
         Err(CacheError::Native(
             "cache compute callback is not configured".into(),
+        ))
+    }
+    fn weak_hash(&self, _keys: &[&[u8]]) -> Result<u64, CacheError> {
+        Err(CacheError::Native(
+            "weak cache key hash callback is not configured".into(),
         ))
     }
     fn structured_hash(&self, _key: &ObjectKeyInput<'_>) -> Result<u64, CacheError> {
@@ -263,6 +294,36 @@ unsafe extern "C" fn key_hash_cb<P: KeyProtocol>(
             treedef: (!key.treedef.is_null()).then(|| unsafe { object_bytes(key.treedef) }),
         };
         state.protocol.structured_hash(&input)
+    }));
+    match result {
+        Ok(Ok(hash)) => {
+            unsafe { *out = hash };
+            OK
+        }
+        Ok(Err(error)) => {
+            push_callback_error(error);
+            CALLBACK_ERROR
+        }
+        Err(_) => {
+            push_callback_error(CacheError::CallbackPanicked);
+            CALLBACK_ERROR
+        }
+    }
+}
+unsafe extern "C" fn weak_hash_cb<P: KeyProtocol>(
+    user: *mut c_void,
+    keys: *const *const c_void,
+    len: usize,
+    out: *mut u64,
+) -> c_int {
+    let state = unsafe { &*(user.cast::<State<P>>()) };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let keys = unsafe { std::slice::from_raw_parts(keys, len) };
+        let bytes = keys
+            .iter()
+            .map(|object| unsafe { object_bytes((*object).cast_mut()) })
+            .collect::<Vec<_>>();
+        state.protocol.weak_hash(&bytes)
     }));
     match result {
         Ok(Ok(hash)) => {
@@ -451,6 +512,30 @@ impl NativeKeyParts {
         }
     }
 }
+pub struct WeakStructuredCacheKey {
+    weak_keys: Vec<CacheObject>,
+    strong: StructuredCacheKey,
+}
+impl WeakStructuredCacheKey {
+    pub fn new(weak_keys: Vec<CacheObject>, strong: StructuredCacheKey) -> Self {
+        Self { weak_keys, strong }
+    }
+    fn native_parts(&self) -> NativeWeakParts {
+        NativeWeakParts {
+            strong: self.strong.native_parts(),
+            weak_keys: self.weak_keys.iter().map(CacheObject::raw).collect(),
+        }
+    }
+}
+struct NativeWeakParts {
+    strong: NativeKeyParts,
+    weak_keys: Vec<*mut c_void>,
+}
+impl NativeWeakParts {
+    fn weak_slice(&self) -> *const *const c_void {
+        self.weak_keys.as_ptr().cast()
+    }
+}
 pub struct CacheKey(Vec<u8>);
 impl CacheKey {
     pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
@@ -525,7 +610,7 @@ impl Loaded {
         let ptr = NonNull::new(unsafe { entry() }.cast_mut())
             .ok_or_else(|| CacheError::Native("null cache API".into()))?;
         let api = unsafe { *ptr.as_ref() };
-        if api.major != 0 || api.minor < 3 || api.struct_size < std::mem::size_of::<Api>() {
+        if api.major != 0 || api.minor < 4 || api.struct_size < std::mem::size_of::<Api>() {
             return Err(CacheError::Native("unsupported cache ABI".into()));
         }
         Ok(Arc::new(Self {
@@ -559,6 +644,7 @@ impl<P: KeyProtocol> StrongLruCache<P> {
             value_release: Some(release_cb),
             compute: Some(compute_cb::<P>),
             key_hash: Some(key_hash_cb::<P>),
+            weak_hash: Some(weak_hash_cb::<P>),
             object_equal: Some(object_equal_cb::<P>),
             object_retain: Some(retain_cb),
             object_release: Some(release_cb),
@@ -568,7 +654,7 @@ impl<P: KeyProtocol> StrongLruCache<P> {
         let status =
             unsafe { (library.api.create_strong)(&callbacks, maxsize, num_shards, &mut raw) };
         if status != OK {
-            return Err(Self::error_from(&library.api));
+            return Err(StrongLruCache::<P>::error_from(&library.api));
         }
         let raw = NonNull::new(raw)
             .ok_or_else(|| CacheError::Native("native cache returned null".into()))?;
@@ -684,6 +770,133 @@ impl<P: KeyProtocol> StrongLruCache<P> {
                     .into_owned(),
             )
         }
+    }
+}
+pub struct WeakLruCache<P = BytesKeyProtocol> {
+    library: Arc<Loaded>,
+    raw: NonNull<c_void>,
+    _state: Box<State<P>>,
+}
+unsafe impl<P: KeyProtocol> Send for WeakLruCache<P> {}
+unsafe impl<P: KeyProtocol> Sync for WeakLruCache<P> {}
+impl<P: KeyProtocol> WeakLruCache<P> {
+    pub fn with_protocol(protocol: P, maxsize: i64, num_shards: u32) -> Result<Self, CacheError> {
+        let library = Loaded::bundled()?;
+        let mut state = Box::new(State { protocol });
+        let callbacks = Callbacks {
+            user: (&mut *state as *mut State<P>).cast(),
+            hash: Some(hash_cb::<P>),
+            equal: Some(equal_cb::<P>),
+            value_retain: Some(retain_cb),
+            value_release: Some(release_cb),
+            compute: Some(compute_cb::<P>),
+            key_hash: Some(key_hash_cb::<P>),
+            weak_hash: Some(weak_hash_cb::<P>),
+            object_equal: Some(object_equal_cb::<P>),
+            object_retain: Some(retain_cb),
+            object_release: Some(release_cb),
+            compute_key: Some(compute_key_cb::<P>),
+        };
+        let mut raw = std::ptr::null_mut();
+        let status =
+            unsafe { (library.api.create_weak)(&callbacks, maxsize, num_shards, &mut raw) };
+        if status != OK {
+            return Err(StrongLruCache::<P>::error_from(&library.api));
+        }
+        let raw = NonNull::new(raw)
+            .ok_or_else(|| CacheError::Native("native weak cache returned null".into()))?;
+        Ok(Self {
+            library,
+            raw,
+            _state: state,
+        })
+    }
+    pub fn insert_structured(
+        &self,
+        key: &WeakStructuredCacheKey,
+        value: &CacheValue,
+    ) -> Result<(), CacheError> {
+        let parts = key.native_parts();
+        let view = parts.strong.view();
+        let status = unsafe {
+            (self.library.api.insert_weak)(
+                self.raw.as_ptr(),
+                &view,
+                parts.weak_slice(),
+                parts.weak_keys.len(),
+                value.raw(),
+            )
+        };
+        if status == OK {
+            Ok(())
+        } else {
+            Err(self.error())
+        }
+    }
+    pub fn lookup_structured(
+        &self,
+        key: &WeakStructuredCacheKey,
+    ) -> Result<Option<CacheValue>, CacheError> {
+        let parts = key.native_parts();
+        let view = parts.strong.view();
+        let mut raw = std::ptr::null_mut();
+        let status = unsafe {
+            (self.library.api.lookup_weak)(
+                self.raw.as_ptr(),
+                &view,
+                parts.weak_slice(),
+                parts.weak_keys.len(),
+                &mut raw,
+            )
+        };
+        match status {
+            OK => Ok(Some(unsafe { CacheValue::from_raw(raw) })),
+            NOT_FOUND => Ok(None),
+            _ => Err(self.error()),
+        }
+    }
+    pub fn call_structured(&self, key: &WeakStructuredCacheKey) -> Result<CacheValue, CacheError> {
+        let parts = key.native_parts();
+        let view = parts.strong.view();
+        let mut raw = std::ptr::null_mut();
+        let status = unsafe {
+            (self.library.api.call_weak)(
+                self.raw.as_ptr(),
+                &view,
+                parts.weak_slice(),
+                parts.weak_keys.len(),
+                &mut raw,
+            )
+        };
+        if status == OK {
+            Ok(unsafe { CacheValue::from_raw(raw) })
+        } else {
+            Err(self.error())
+        }
+    }
+    pub fn expire(&self, weak_key: &CacheObject) -> Result<(), CacheError> {
+        let status = unsafe { (self.library.api.expire_weak)(self.raw.as_ptr(), weak_key.raw()) };
+        if status == OK {
+            Ok(())
+        } else {
+            Err(self.error())
+        }
+    }
+    pub fn clear(&self) -> Result<(), CacheError> {
+        let status = unsafe { (self.library.api.clear)(self.raw.as_ptr()) };
+        if status == OK {
+            Ok(())
+        } else {
+            Err(self.error())
+        }
+    }
+    fn error(&self) -> CacheError {
+        StrongLruCache::<P>::error_from(&self.library.api)
+    }
+}
+impl<P> Drop for WeakLruCache<P> {
+    fn drop(&mut self) {
+        unsafe { (self.library.api.destroy_weak)(self.raw.as_ptr()) };
     }
 }
 impl<P> Drop for StrongLruCache<P> {

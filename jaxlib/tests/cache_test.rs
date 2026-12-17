@@ -1,5 +1,5 @@
 use jaxlib::cache::{
-    CacheError, CacheKey, CacheValue, KeyProtocol, ObjectKeyInput, StrongLruCache,
+    CacheError, CacheKey, CacheValue, KeyProtocol, ObjectKeyInput, StrongLruCache, WeakLruCache,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Barrier, Mutex};
@@ -328,4 +328,55 @@ fn structured_key_equality_checks_treedef_before_context() {
             "equal:tree-a:tree-b".to_owned(),
         ]
     );
+}
+
+#[test]
+fn weak_cache_uses_explicit_lifetime_expiration_hook() {
+    #[derive(Clone, Copy)]
+    struct WeakProtocol;
+    impl KeyProtocol for WeakProtocol {
+        fn hash(&self, key: &[u8]) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            Ok(left == right)
+        }
+        fn structured_hash(&self, key: &ObjectKeyInput<'_>) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key.context, &mut hasher);
+            for value in key.args {
+                std::hash::Hash::hash(value, &mut hasher);
+            }
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn weak_hash(&self, keys: &[&[u8]]) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for key in keys {
+                std::hash::Hash::hash(key, &mut hasher);
+            }
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+    }
+    let cache = WeakLruCache::with_protocol(WeakProtocol, 8, 1).unwrap();
+    let weak = jaxlib::cache::CacheObject::new(b"weak".to_vec());
+    let key = jaxlib::cache::WeakStructuredCacheKey::new(
+        vec![weak.clone()],
+        jaxlib::cache::StructuredCacheKey::new(
+            jaxlib::cache::CacheObject::new(b"context".to_vec()),
+            vec![],
+            vec![jaxlib::cache::CacheObject::new(b"arg".to_vec())],
+            None,
+        ),
+    );
+    cache
+        .insert_structured(&key, &CacheValue::new(b"value".to_vec()))
+        .unwrap();
+    assert_eq!(
+        cache.lookup_structured(&key).unwrap().unwrap().as_bytes(),
+        b"value"
+    );
+    cache.expire(&weak).unwrap();
+    assert!(cache.lookup_structured(&key).unwrap().is_none());
 }
