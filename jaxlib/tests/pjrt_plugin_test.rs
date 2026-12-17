@@ -5,7 +5,8 @@ use std::mem::transmute_copy;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+mod common;
 
 use jaxlib::pjrt_c_api::PJRT_API_PREFIX_SIZE;
 use jaxlib::pjrt_error::{NativePjrtErrorCode, PjrtErrorApiError, PjrtKnownErrorCode};
@@ -48,19 +49,7 @@ fn fixture() -> Fixture {
         String::from_utf8_lossy(&target.stdout).trim(),
         "x86_64-w64-mingw32"
     );
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("target")
-        .join(format!(
-            "pjrt-plugin-fixture-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::unique_fixture_root("pjrt-plugin-fixture");
     let output = root.join("pjrt_plugin_initialize.dll");
     let source =
         PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("native/tests/pjrt_plugin_initialize.c");

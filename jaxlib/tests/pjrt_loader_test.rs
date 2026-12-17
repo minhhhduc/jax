@@ -1,6 +1,7 @@
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+mod common;
 
 use jaxlib::pjrt_c_api::{PJRT_API_MAJOR, PJRT_API_MINOR, PjrtAbiError};
 use jaxlib::pjrt_loader::{PjrtApiLoader, PjrtLoaderError};
@@ -22,19 +23,7 @@ fn build_fixtures() -> (PathBuf, Vec<PathBuf>) {
         "x86_64-w64-mingw32",
         "PJRT loader fixtures require the current x86_64 Windows MinGW target"
     );
-    let output_root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .expect("workspace root")
-        .join("target")
-        .join(format!(
-            "pjrt-loader-fixtures-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .expect("system clock")
-                .as_nanos()
-        ));
-    std::fs::create_dir_all(&output_root).expect("create fixture output directory");
+    let output_root = common::unique_fixture_root("pjrt-loader-fixtures");
     let extension = if cfg!(windows) { "dll" } else { "so" };
     let names = [
         "pjrt_loader_valid",
@@ -159,14 +148,8 @@ fn version_and_struct_size_failures_happen_before_use() {
 #[cfg(windows)]
 #[test]
 fn invalid_and_nul_paths_are_owned_errors() {
-    let missing = PathBuf::from(format!(
-        "target/pjrt-no-such-{}-{}.dll",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock")
-            .as_nanos()
-    ));
+    let missing_root = common::unique_fixture_root("pjrt-no-such");
+    let missing = missing_root.join("missing.dll");
     assert!(matches!(
         // SAFETY: No library exists at this path, so no foreign code runs.
         unsafe { PjrtApiLoader::load(&missing) },
@@ -178,4 +161,5 @@ fn invalid_and_nul_paths_are_owned_errors() {
         unsafe { PjrtApiLoader::load(&nul_path) },
         Err(PjrtLoaderError::PathContainsNul { .. })
     ));
+    std::fs::remove_dir(missing_root).expect("remove missing-library fixture root");
 }

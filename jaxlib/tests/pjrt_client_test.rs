@@ -5,8 +5,9 @@ use std::mem::{align_of, offset_of, size_of, transmute_copy};
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::Arc;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::sync::{Arc, Barrier};
+
+mod common;
 
 use jaxlib::pjrt_buffer::{PJRT_Buffer, PjrtBufferError, PjrtBufferType};
 use jaxlib::pjrt_c_api::PJRT_Api;
@@ -44,19 +45,7 @@ impl Fixture {
             String::from_utf8_lossy(&probe.stdout).trim(),
             "x86_64-w64-mingw32"
         );
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("target")
-            .join(format!(
-                "pjrt-client-{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = common::unique_fixture_root("pjrt-client");
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("native/tests/pjrt_client.c");
         let output = root.join("pjrt_client.dll");
         let result = Command::new(&compiler)
@@ -238,6 +227,51 @@ impl PjrtKeyValueStore for Store {
         assert_eq!(value, b"v\0x");
         Ok(())
     }
+}
+
+#[test]
+fn concurrent_fixtures_keep_modes_and_counters_isolated() {
+    let barrier = Arc::new(Barrier::new(2));
+    let handles = [0, 7].into_iter().map(|mode| {
+        let barrier = Arc::clone(&barrier);
+        std::thread::spawn(move || {
+            let fixture = Fixture::new();
+            unsafe {
+                fixture.reset();
+                fixture.set_mode(mode);
+            }
+            let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+            let api = loader.api().unwrap();
+            let client = unsafe { PjrtClient::create(&api, &[], None) };
+            drop(api);
+            let created = unsafe { fixture.count(b"pjrt_client_fixture_create_calls\0") };
+            let creation_succeeded = client.is_ok();
+            barrier.wait();
+            if let Ok(client) = client {
+                client.destroy();
+            }
+            let destroyed = unsafe { fixture.count(b"pjrt_client_fixture_client_destroy_calls\0") };
+            loader.close().unwrap();
+            (
+                fixture.root.clone(),
+                fixture.module as usize,
+                created,
+                destroyed,
+                creation_succeeded,
+            )
+        })
+    });
+    let handles: Vec<_> = handles.collect();
+    let mut results: Vec<_> = handles
+        .into_iter()
+        .map(|handle| handle.join().unwrap())
+        .collect();
+    let first = results.remove(0);
+    let second = results.remove(0);
+    assert_ne!(first.0, second.0);
+    assert_ne!(first.1, second.1);
+    assert_eq!((first.2, first.3, first.4), (1, 1, true));
+    assert_eq!((second.2, second.3, second.4), (1, 0, false));
 }
 
 #[test]
