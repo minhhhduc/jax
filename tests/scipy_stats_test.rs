@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
-use jax::scipy::stats::{bernoulli, beta, binom, expon, norm};
+use jax::scipy::stats::{bernoulli, beta, binom, expon, norm, poisson};
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
     Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
@@ -216,4 +216,32 @@ fn beta_distribution_matches_reference_values() {
     let shifted =
         f32_data(&beta::cdf(&arr(vec![2.0]), &a, &b, &scalar(1.0), &scalar(2.0)).unwrap());
     close(shifted[0], 0.5, 1e-5);
+}
+
+#[test]
+fn poisson_pmf_and_cdf_match_reference_values() {
+    let mu = scalar(1.0);
+    let loc = scalar(0.0);
+    let k = arr(vec![0.0, 1.0, 2.0, 1.5, -1.0]);
+    let pmf = f32_data(&poisson::pmf(&k, &mu, &loc).unwrap());
+    close(pmf[0], (-1.0_f32).exp(), 1e-6);
+    close(pmf[1], (-1.0_f32).exp(), 1e-6);
+    close(pmf[2], (-1.0_f32).exp() / 2.0, 1e-6);
+    assert_eq!(pmf[3], 0.0);
+    assert_eq!(pmf[4], 0.0);
+
+    let logpmf = f32_data(&poisson::logpmf(&k, &mu, &loc).unwrap());
+    close(logpmf[2], ((-1.0_f32).exp() / 2.0).ln(), 1e-6);
+    assert_eq!(logpmf[3], f32::NEG_INFINITY);
+
+    let cdf = f32_data(&poisson::cdf(&arr(vec![0.0, 1.0, 2.0, -1.0]), &mu, &loc).unwrap());
+    close(cdf[0], (-1.0_f32).exp(), 1e-5);
+    close(cdf[1], 2.0 * (-1.0_f32).exp(), 1e-5);
+    close(cdf[2], 0.919_698_6, 1e-5);
+    assert_eq!(cdf[3], 0.0);
+
+    // loc shifts the support.
+    let shifted = f32_data(&poisson::pmf(&arr(vec![3.0, 0.0]), &mu, &scalar(1.0)).unwrap());
+    close(shifted[0], (-1.0_f32).exp() / 2.0, 1e-6);
+    assert_eq!(shifted[1], 0.0);
 }

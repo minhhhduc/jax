@@ -5,3 +5,4 @@ pub mod beta;
 pub mod binom;
 pub mod expon;
 pub mod norm;
+pub mod poisson;
