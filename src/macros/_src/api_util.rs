@@ -40,9 +40,41 @@ macro_rules! api_util_flatten_axes {
     ($name:expr, $treedef:expr, $axis_tree:expr, $kws:expr, $tupled:expr $(,)?) => {{ $crate::_src::api_util::flatten_axes($name, $treedef, $axis_tree, $kws, $tupled) }};
 }
 
+#[macro_export]
+macro_rules! api_util__validate_argnums {
+    ($signature:expr, $argnums:expr, $argnums_name:expr $(,)?) => {{ $crate::_src::api_util::_validate_argnums($signature, $argnums, $argnums_name) }};
+}
+
+#[macro_export]
+macro_rules! api_util__validate_argnames {
+    ($signature:expr, $argnames:expr, $argnames_name:expr $(,)?) => {{ $crate::_src::api_util::_validate_argnames($signature, $argnames, $argnames_name) }};
+}
+
+#[macro_export]
+macro_rules! api_util__assert_no_intersection {
+    ($static_argnames:expr, $donate_argnames:expr $(,)?) => {{ $crate::_src::api_util::_assert_no_intersection($static_argnames, $donate_argnames) }};
+}
+
+#[macro_export]
+macro_rules! api_util_resolve_argnums {
+    ($fun_name:expr, $signature:expr, $donate_argnums:expr, $donate_argnames:expr, $static_argnums:expr, $static_argnames:expr $(,)?) => {{
+        $crate::_src::api_util::resolve_argnums(
+            $fun_name,
+            $signature,
+            $donate_argnums,
+            $donate_argnames,
+            $static_argnums,
+            $static_argnames,
+        )
+    }};
+}
+
 pub use crate::{
-    api_util_argnums_partial as argnums_partial, api_util_ensure_inbounds as ensure_inbounds,
-    api_util_flatten_axes as flatten_axes, api_util_flatten_fun as flatten_fun,
-    api_util_flatten_fun_nokwargs as flatten_fun_nokwargs,
+    api_util__assert_no_intersection as _assert_no_intersection,
+    api_util__validate_argnames as _validate_argnames,
+    api_util__validate_argnums as _validate_argnums, api_util_argnums_partial as argnums_partial,
+    api_util_ensure_inbounds as ensure_inbounds, api_util_flatten_axes as flatten_axes,
+    api_util_flatten_fun as flatten_fun, api_util_flatten_fun_nokwargs as flatten_fun_nokwargs,
     api_util_rebase_donate_argnums as rebase_donate_argnums,
+    api_util_resolve_argnums as resolve_argnums,
 };

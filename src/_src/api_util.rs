@@ -8,8 +8,11 @@ use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, Once};
 
 use indexmap::IndexMap;
+use jaxlib::python_compat::integer_to_string;
+use num_bigint::BigInt;
 
 use super::core::{CoreIrValue, JaxprTuple, SourceError, SourceErrorClass};
+use super::deprecations::python_repr;
 use super::linear_util::{
     self, AuxOutThunk, DebugInfo, ResultPaths, WrappedCallable, WrappedFun, clean_keystr_arg_names,
 };
@@ -915,34 +918,77 @@ impl FunctionSignature {
     }
 }
 
-fn validate_argnums(
+fn argnums_tuple_repr(argnums: &[BigInt]) -> Result<String, SourceError> {
+    let rendered = argnums
+        .iter()
+        .map(|argnum| {
+            integer_to_string(argnum)
+                .map_err(|error| SourceError::new(SourceErrorClass::ValueError, error.to_string()))
+        })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(match rendered.as_slice() {
+        [] => "()".to_owned(),
+        [argnum] => format!("({},)", argnum),
+        _ => format!("({})", rendered.join(", ")),
+    })
+}
+
+fn argnames_set_repr<'a>(argnames: impl Iterator<Item = &'a str>) -> String {
+    let names: BTreeSet<&str> = argnames.collect();
+    if names.is_empty() {
+        "set()".to_owned()
+    } else {
+        format!(
+            "{{{}}}",
+            names
+                .iter()
+                .map(|name| python_repr(name))
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+/// Source `_validate_argnums` over unbounded Python-style integer indices.
+pub fn _validate_argnums(
     sig: &FunctionSignature,
-    argnums: &[isize],
+    argnums: &[BigInt],
     argnums_name: &str,
 ) -> Result<(), SourceError> {
-    let mut n_pos_args: isize = 0;
+    let mut n_pos_args = BigInt::from(0_u8);
     for param in &sig.params {
         if param.kind.is_positional() {
-            n_pos_args += 1;
+            n_pos_args += 1_u8;
         } else if param.kind == ParameterKind::VarPositional {
             return Ok(());
         }
     }
-    if let (Some(&min_idx), Some(&max_idx)) = (argnums.iter().min(), argnums.iter().max())
-        && (-min_idx > n_pos_args || max_idx >= n_pos_args)
+    if let (Some(min_idx), Some(max_idx)) = (argnums.iter().min(), argnums.iter().max())
+        && (-min_idx.clone() > n_pos_args || max_idx >= &n_pos_args)
     {
+        let argnums_repr = argnums_tuple_repr(argnums)?;
         return Err(SourceError::new(
             SourceErrorClass::ValueError,
             format!(
-                "Jitted function has {argnums_name}={argnums:?}, \
-                 but only accepts {n_pos_args} positional arguments."
+                "Jitted function has {argnums_name}={argnums_repr}, but only accepts {n_pos_args} positional arguments."
             ),
         ));
     }
     Ok(())
 }
 
-fn validate_argnames(
+fn validate_argnums(
+    sig: &FunctionSignature,
+    argnums: &[isize],
+    argnums_name: &str,
+) -> Result<(), SourceError> {
+    let argnums: Vec<BigInt> = argnums.iter().copied().map(BigInt::from).collect();
+    _validate_argnums(sig, &argnums, argnums_name)
+}
+
+/// Source `_validate_argnames`, including positional-only precedence and set
+/// deduplication in its diagnostics.
+pub fn _validate_argnames(
     sig: &FunctionSignature,
     argnames: &[String],
     argnames_name: &str,
@@ -959,34 +1005,67 @@ fn validate_argnames(
             invalid_kwargs.insert(param.name.as_str());
         }
     }
-    let bad_pos: Vec<&str> = argnames
+    let bad_pos = argnames
         .iter()
         .map(String::as_str)
         .filter(|name| invalid_kwargs.contains(name))
-        .collect();
+        .collect::<BTreeSet<_>>();
     if !bad_pos.is_empty() {
         return Err(SourceError::new(
             SourceErrorClass::ValueError,
             format!(
-                "Jitted function has invalid argnames {bad_pos:?} in {argnames_name}. \
-                 These are positional-only"
+                "Jitted function has invalid argnames {} in {argnames_name}. \
+                 These are positional-only",
+                argnames_set_repr(bad_pos.iter().copied())
             ),
         ));
     }
     if var_kwargs {
         return Ok(());
     }
-    let missing: Vec<&str> = argnames
+    let missing = argnames
         .iter()
         .map(String::as_str)
         .filter(|name| !valid_kwargs.contains(name))
-        .collect();
+        .collect::<BTreeSet<_>>();
     if !missing.is_empty() {
         return Err(SourceError::new(
             SourceErrorClass::ValueError,
             format!(
-                "Jitted function has invalid argnames {missing:?} in {argnames_name}. \
-                 Function does not take these args."
+                "Jitted function has invalid argnames {} in {argnames_name}. \
+                 Function does not take these args.",
+                argnames_set_repr(missing.iter().copied())
+            ),
+        ));
+    }
+    Ok(())
+}
+
+fn validate_argnames(
+    sig: &FunctionSignature,
+    argnames: &[String],
+    argnames_name: &str,
+) -> Result<(), SourceError> {
+    _validate_argnames(sig, argnames, argnames_name)
+}
+
+/// Source `_assert_no_intersection`.
+pub fn _assert_no_intersection(
+    static_argnames: &[String],
+    donate_argnames: &[String],
+) -> Result<(), SourceError> {
+    let static_names: BTreeSet<&str> = static_argnames.iter().map(String::as_str).collect();
+    let intersection: BTreeSet<&str> = donate_argnames
+        .iter()
+        .map(String::as_str)
+        .filter(|name| static_names.contains(name))
+        .collect();
+    if !intersection.is_empty() {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "static_argnames and donate_argnames cannot intersect. Argument names {} appear in both static_argnames and donate_argnames",
+                argnames_set_repr(intersection.iter().copied())
             ),
         ));
     }
@@ -1134,21 +1213,7 @@ pub fn resolve_argnums(
         }
     };
 
-    let s_set: BTreeSet<&str> = s_names.iter().map(String::as_str).collect();
-    let intersect: Vec<&str> = d_names
-        .iter()
-        .map(String::as_str)
-        .filter(|n| s_set.contains(n))
-        .collect();
-    if !intersect.is_empty() {
-        return Err(SourceError::new(
-            SourceErrorClass::ValueError,
-            format!(
-                "static_argnames and donate_argnames cannot intersect. Argument names \
-                 {intersect:?} appear in both static_argnames and donate_argnames"
-            ),
-        ));
-    }
+    _assert_no_intersection(&s_names, &d_names)?;
 
     Ok((d_nums, d_names, s_nums, s_names))
 }
