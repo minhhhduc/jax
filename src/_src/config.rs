@@ -3774,9 +3774,10 @@ where
 pub(crate) mod registrations;
 
 pub use registrations::{
-    AdditionalStates, CompilationCacheStates, register_additional_states,
-    register_additional_states_from, register_compilation_cache_states,
-    register_compilation_cache_states_from,
+    AdditionalStates, CompilationCacheStates, ErrorCheckingStates, RuntimeStates,
+    register_additional_states, register_additional_states_from, register_compilation_cache_states,
+    register_compilation_cache_states_from, register_error_checking_states,
+    register_error_checking_states_from, register_runtime_states, register_runtime_states_from,
 };
 
 #[cfg(test)]
