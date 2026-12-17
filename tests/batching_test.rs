@@ -381,12 +381,16 @@ static TRACE_EXPAND_DIMS_P: LazyLock<Primitive> = LazyLock::new(|| {
 #[derive(Clone, Debug)]
 struct CustomVmappable(CoreIrValue);
 
+struct MacroVmappable;
+
 static REGISTER_CUSTOM_VMAPPABLE: Once = Once::new();
 
 fn ensure_custom_vmappable() {
     REGISTER_CUSTOM_VMAPPABLE.call_once(|| {
         register_vmappable(
             TypeId::of::<CustomVmappable>(),
+            TypeId::of::<CustomVmappable>(),
+            TypeId::of::<usize>(),
             Arc::new(|prov, trace, val, spec| {
                 let inner = &(&**val as &dyn Any)
                     .downcast_ref::<CustomVmappable>()
@@ -398,7 +402,6 @@ fn ensure_custom_vmappable() {
                 let (elt, _) = from_elt(trace, ax_sz, sum_match, idx, val, dest, prov)?;
                 Ok(Arc::new(CustomVmappable(elt)))
             }),
-            None,
             None,
         );
     });
@@ -1662,12 +1665,13 @@ fn ensure_custom_axis_size(prov: &TestBatchProvider) {
     REGISTER_CUSTOM_AXIS_SIZE.call_once(|| {
         register_vmappable(
             TypeId::of::<CustomAxisSize>(),
+            TypeId::of::<CustomAxisSize>(),
+            TypeId::of::<CustomAxisSize>(),
             Arc::new(|prov, trace, val, spec| to_elt(trace, val, spec, prov)),
             Arc::new(|prov, trace, ax_sz, sum_match, idx, val, dest| {
                 let (elt, _) = from_elt(trace, ax_sz, sum_match, idx, val, dest, prov)?;
                 Ok(elt)
             }),
-            Some(TypeId::of::<CustomAxisSize>()),
             Some(Arc::new(|_prov, axis_size| {
                 let size = (&**axis_size as &dyn Any)
                     .downcast_ref::<CustomAxisSize>()
@@ -1701,6 +1705,44 @@ fn unregister_vmappable_keeps_the_registration() {
     assert!(is_vmappable(&custom));
     unregister_vmappable(TypeId::of::<CustomVmappable>());
     assert!(is_vmappable(&custom));
+}
+
+#[test]
+fn vmappable_registration_macros_share_once_evaluation_and_lookup() {
+    let mut calls = [0_usize; 6];
+    jax::macros::_src::interpreters::batching::register_vmappable!(
+        {
+            calls[0] += 1;
+            TypeId::of::<MacroVmappable>()
+        },
+        {
+            calls[1] += 1;
+            TypeId::of::<MacroVmappable>()
+        },
+        {
+            calls[2] += 1;
+            TypeId::of::<usize>()
+        },
+        {
+            calls[3] += 1;
+            Arc::new(|_prov, _trace, val, _spec| Ok(Arc::clone(val)))
+        },
+        {
+            calls[4] += 1;
+            Arc::new(|_prov, _trace, _axis_size, _sum_match, _idx, val, _dest| Ok(val))
+        },
+        {
+            calls[5] += 1;
+            None
+        },
+    );
+    assert_eq!(calls, [1; 6]);
+    let value = Arc::new(MacroVmappable) as CoreIrValue;
+    assert!(jax::macros::_src::interpreters::batching::is_vmappable!(
+        &value
+    ));
+    jax::macros::_src::interpreters::batching::unregister_vmappable!(TypeId::of::<MacroVmappable>());
+    assert!(is_vmappable(&value));
 }
 
 #[test]
