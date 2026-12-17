@@ -158,6 +158,9 @@ the diagnostics for invalid shapes and empty concatenation.
 `select` for the CDF ladder, NaN/invalid-parameter handling). The functions
 operate on host arrays and assume the caller has already promoted operands to
 an inexact dtype, matching the layer below `promote_args_inexact`.
+`src/scipy/stats/gamma.rs` translates `gamma.{logpdf,pdf,cdf,logcdf,sf,logsf}`;
+the density uses the source's safe `y` substitution below `loc`, and the
+CDF/SF use `gammainc`/`gammaincc` with the source's clamps.
 `src/scipy/stats/poisson.rs` translates `poisson.logpmf`/`pmf`/`cdf`; the
 integral-support predicate uses `floor(x)==x` (equivalent to the source's
 `round(x)!=x` test), and the CDF uses `gammaincc(floor(1+x), mu)`.

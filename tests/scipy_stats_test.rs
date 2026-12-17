@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
-use jax::scipy::stats::{bernoulli, beta, binom, expon, norm, poisson};
+use jax::scipy::stats::{bernoulli, beta, binom, expon, gamma, norm, poisson};
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
     Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
@@ -244,4 +244,36 @@ fn poisson_pmf_and_cdf_match_reference_values() {
     let shifted = f32_data(&poisson::pmf(&arr(vec![3.0, 0.0]), &mu, &scalar(1.0)).unwrap());
     close(shifted[0], (-1.0_f32).exp() / 2.0, 1e-6);
     assert_eq!(shifted[1], 0.0);
+}
+
+#[test]
+fn gamma_distribution_matches_exponential_reference() {
+    let a = scalar(1.0);
+    let loc = scalar(0.0);
+    let scale = scalar(1.0);
+    let x = arr(vec![1.0, -1.0]);
+
+    let logpdf = f32_data(&gamma::logpdf(&x, &a, &loc, &scale).unwrap());
+    close(logpdf[0], -1.0, 1e-5);
+    assert_eq!(logpdf[1], f32::NEG_INFINITY);
+    let pdf = f32_data(&gamma::pdf(&x, &a, &loc, &scale).unwrap());
+    close(pdf[0], (-1.0_f32).exp(), 1e-5);
+    assert_eq!(pdf[1], 0.0);
+
+    let cdf = f32_data(&gamma::cdf(&x, &a, &loc, &scale).unwrap());
+    close(cdf[0], 1.0 - (-1.0_f32).exp(), 1e-5);
+    assert_eq!(cdf[1], 0.0);
+    let logcdf = f32_data(&gamma::logcdf(&x, &a, &loc, &scale).unwrap());
+    close(logcdf[0], (1.0 - (-1.0_f32).exp()).ln(), 1e-5);
+
+    let sf = f32_data(&gamma::sf(&x, &a, &loc, &scale).unwrap());
+    close(sf[0], (-1.0_f32).exp(), 1e-5);
+    assert_eq!(sf[1], 1.0);
+    let logsf = f32_data(&gamma::logsf(&x, &a, &loc, &scale).unwrap());
+    close(logsf[0], -1.0, 1e-5);
+
+    // A general shape parameter: Gamma(2, 1) pdf at x = 1 is e^-1.
+    let two = scalar(2.0);
+    let shaped = f32_data(&gamma::pdf(&arr(vec![1.0]), &two, &loc, &scale).unwrap())[0];
+    close(shaped, (-1.0_f32).exp(), 1e-5);
 }
