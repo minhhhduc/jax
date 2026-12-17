@@ -6,6 +6,7 @@ pub mod experimental;
 pub mod macros;
 pub mod monitoring;
 pub mod numpy;
+pub mod scipy;
 pub mod tree;
 pub mod tree_util;
 pub mod version;
