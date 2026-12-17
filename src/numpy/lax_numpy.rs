@@ -7,10 +7,11 @@
 
 use num_bigint::BigInt;
 
+use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{
     CoreIrError, CoreIrValue, JaxprParams, PrimitiveRef, SourceError, SourceErrorClass,
 };
-use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput, DtypeConfig, DtypeResult};
+use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput};
 use crate::_src::host_array::{HostArray, HostArrayError, HostScalar};
 use crate::_src::lax::eval::eval_primitive_host;
 use crate::_src::lax::lax;
@@ -18,6 +19,10 @@ use crate::_src::tree_util::{PyTreeTuple, PyTreeValue};
 
 fn shape_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+fn type_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
 }
 
 fn parameter(name: &str, value: CoreIrValue) -> (String, CoreIrValue) {
@@ -149,12 +154,10 @@ pub fn logaddexp(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIr
         DTypeInput::Array(ArrayDType::strong(left.dtype())),
         DTypeInput::Array(ArrayDType::strong(right.dtype())),
     ];
-    let dtype = match dtypes::result_type(&DtypeConfig::default(), &inputs)
-        .map_err(|error| shape_error(error.to_string()))?
-    {
-        DtypeResult::Builtin(dtype) => dtypes::to_inexact_dtype(dtype),
-        DtypeResult::Extended(_) => return Err(shape_error("extended dtypes are unsupported")),
-    };
+    let config = dtype_config();
+    let (dtype, _) = dtypes::lattice_builtin_result_type(&config, &inputs)
+        .map_err(|error| type_error(error.to_string()))?;
+    let dtype = dtypes::canonicalize_dtype(&config, dtypes::to_inexact_dtype(dtype));
     let left = left
         .cast(dtype)
         .map_err(|error| shape_error(error.to_string()))?;

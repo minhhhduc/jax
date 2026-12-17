@@ -1,9 +1,11 @@
 //! Source-shaped implementation of `jax._src.scipy.stats.logistic`.
 
+use std::any::Any;
 use std::sync::Arc;
 
+use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput, DtypeConfig, DtypeResult};
+use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput, WeakScalar};
 use crate::_src::host_array::{HostArray, HostScalar};
 use crate::_src::lax::eval::value_as_host_array;
 use crate::numpy::lax_numpy as jnp;
@@ -13,6 +15,16 @@ fn source_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn type_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
+}
+
+/// The source's weak integer defaults, materialized for the typed host seam.
+#[doc(hidden)]
+pub fn default_integer(value: i64) -> CoreIrValue {
+    Arc::new(value)
+}
+
 fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
     Ok(Arc::new(
         HostArray::scalar(HostScalar::F32(value))
@@ -20,33 +32,47 @@ fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
     ) as CoreIrValue)
 }
 
-fn promoted_dtype(name: &str, values: &[&CoreIrValue]) -> Result<DType, CoreIrError> {
+fn promoted_dtype(values: &[&CoreIrValue]) -> Result<DType, CoreIrError> {
     let dtypes = values
         .iter()
         .map(|value| {
-            Ok(DTypeInput::Array(ArrayDType::strong(
-                value_as_host_array(value)?.dtype(),
-            )))
+            if (&***value as &dyn Any).downcast_ref::<i64>().is_some() {
+                Ok(DTypeInput::Weak(WeakScalar::Int))
+            } else {
+                Ok(DTypeInput::Array(ArrayDType::strong(
+                    value_as_host_array(value)?.dtype(),
+                )))
+            }
         })
         .collect::<Result<Vec<_>, CoreIrError>>()?;
-    let dtype = match dtypes::result_type(&DtypeConfig::default(), &dtypes)
-        .map_err(|error| source_error(format!("{name}: {error}")))?
-    {
-        DtypeResult::Builtin(dtype) => dtype,
-        DtypeResult::Extended(_) => return Err(source_error("extended dtypes are unsupported")),
-    };
-    Ok(dtypes::to_inexact_dtype(dtype))
+    let config = dtype_config();
+    let (dtype, _) = dtypes::lattice_builtin_result_type(&config, &dtypes)
+        .map_err(|error| type_error(error.to_string()))?;
+    Ok(dtypes::canonicalize_dtype(
+        &config,
+        dtypes::to_inexact_dtype(dtype),
+    ))
 }
 
 /// Source `promote_args_inexact`, restricted to the typed host-array seam.
 fn promote_args_inexact(
-    name: &str,
+    _name: &str,
     values: &[&CoreIrValue; 3],
 ) -> Result<[CoreIrValue; 3], CoreIrError> {
-    let dtype = promoted_dtype(name, values)?;
+    let dtype = promoted_dtype(values)?;
     values
         .iter()
-        .map(|value| jnp::astype(value, dtype))
+        .map(|value| {
+            if let Some(integer) = (&***value as &dyn Any).downcast_ref::<i64>() {
+                let array = HostArray::scalar(HostScalar::I64(*integer))
+                    .map_err(|error| source_error(error.to_string()))?
+                    .cast(dtype)
+                    .map_err(|error| source_error(error.to_string()))?;
+                Ok(Arc::new(array) as CoreIrValue)
+            } else {
+                jnp::astype(value, dtype)
+            }
+        })
         .collect::<Result<Vec<_>, _>>()?
         .try_into()
         .map_err(|_| source_error("logistic promotion returned the wrong arity"))
