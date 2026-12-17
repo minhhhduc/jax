@@ -10,16 +10,16 @@ use jax::_src::tree_util::{EqualityError, equality_errors, equality_errors_pytre
 use jax::tree;
 use jax::tree_util::{
     DictKey, FlattenedIndexKey, GetAttrKey, KeyEntry, KeyLeafPair, PlainFlattenMethod,
-    PyTreeAuxValue, PyTreeDict, PyTreeKeyPaths, PyTreeList, PyTreeNodeClass, PyTreeTuple,
-    PyTreeValue, PyTreeWithKeysClass, SequenceKey, all_leaves,
+    PyTreeAuxValue, PyTreeDataclass, PyTreeDict, PyTreeKeyPaths, PyTreeList, PyTreeNodeClass,
+    PyTreeTuple, PyTreeValue, PyTreeWithKeysClass, SequenceKey, all_leaves,
     broadcast_flattened_prefix_with_treedef, default_registry, flatten_one_level,
     flatten_one_level_with_keys, is_tree_node, keystr, none_leaf_registry, pytree_none,
-    register_pytree_node, register_pytree_node_class, register_pytree_with_keys,
-    register_pytree_with_keys_class, register_static, tracing_registry, tree_all, tree_broadcast,
-    tree_flatten, tree_flatten_with_path, tree_leaves, tree_leaves_checked, tree_leaves_with_path,
-    tree_map, tree_map_with_path, tree_reduce, tree_reduce_associative, tree_structure,
-    tree_transpose, tree_unflatten, treedef_children, treedef_is_leaf, treedef_is_strict_leaf,
-    treedef_tuple,
+    register_dataclass, register_pytree_node, register_pytree_node_class,
+    register_pytree_with_keys, register_pytree_with_keys_class, register_static, tracing_registry,
+    tree_all, tree_broadcast, tree_flatten, tree_flatten_with_path, tree_leaves,
+    tree_leaves_checked, tree_leaves_with_path, tree_map, tree_map_with_path, tree_reduce,
+    tree_reduce_associative, tree_structure, tree_transpose, tree_unflatten, treedef_children,
+    treedef_is_leaf, treedef_is_strict_leaf, treedef_tuple,
 };
 
 fn val<T: Send + Sync + 'static>(v: T) -> PyTreeValue {
@@ -711,6 +711,89 @@ impl PyTreeWithKeysClass for ErrorKeyedClass {
         unreachable!()
     }
 }
+struct RegisteredDataclass {
+    value: PyTreeValue,
+    meta: i32,
+    dropped: bool,
+}
+
+impl PyTreeNodeClass for RegisteredDataclass {
+    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+        Ok((
+            vec![Arc::clone(&self.value)],
+            PyTreeAuxValue::new((self.meta, self.dropped)),
+        ))
+    }
+
+    fn tree_unflatten(
+        aux_data: &PyTreeAuxValue,
+        children: Vec<PyTreeValue>,
+    ) -> Result<Self, SourceError> {
+        let (meta, dropped) = *aux_data.downcast_ref::<(i32, bool)>().ok_or_else(|| {
+            SourceError::new(SourceErrorClass::TypeError, "dataclass metadata mismatch")
+        })?;
+        Ok(Self {
+            value: Arc::clone(children.first().ok_or_else(|| {
+                SourceError::new(SourceErrorClass::ValueError, "dataclass child missing")
+            })?),
+            meta,
+            dropped,
+        })
+    }
+}
+
+impl PyTreeDataclass for RegisteredDataclass {
+    const DATA_FIELDS: &'static [&'static str] = &["value"];
+    const META_FIELDS: &'static [&'static str] = &["meta"];
+    const DROP_FIELDS: &'static [&'static str] = &["dropped"];
+}
+
+struct BangDataclass(RegisteredDataclass);
+
+impl PyTreeNodeClass for BangDataclass {
+    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+        self.0.tree_flatten()
+    }
+
+    fn tree_unflatten(
+        aux_data: &PyTreeAuxValue,
+        children: Vec<PyTreeValue>,
+    ) -> Result<Self, SourceError> {
+        Ok(Self(RegisteredDataclass::tree_unflatten(
+            aux_data, children,
+        )?))
+    }
+}
+
+impl PyTreeDataclass for BangDataclass {
+    const DATA_FIELDS: &'static [&'static str] = &["value"];
+    const META_FIELDS: &'static [&'static str] = &["meta"];
+    const DROP_FIELDS: &'static [&'static str] = &["dropped"];
+}
+
+#[jax::_src::tree_util::register_dataclass]
+struct AttributedDataclass(RegisteredDataclass);
+
+impl PyTreeNodeClass for AttributedDataclass {
+    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+        self.0.tree_flatten()
+    }
+
+    fn tree_unflatten(
+        aux_data: &PyTreeAuxValue,
+        children: Vec<PyTreeValue>,
+    ) -> Result<Self, SourceError> {
+        Ok(Self(RegisteredDataclass::tree_unflatten(
+            aux_data, children,
+        )?))
+    }
+}
+
+impl PyTreeDataclass for AttributedDataclass {
+    const DATA_FIELDS: &'static [&'static str] = &["value"];
+    const META_FIELDS: &'static [&'static str] = &["meta"];
+    const DROP_FIELDS: &'static [&'static str] = &["dropped"];
+}
 #[jax::_src::tree_util::register_pytree_with_keys_class]
 struct AttributedKeyedClass(i32);
 
@@ -759,6 +842,46 @@ impl PyTreeNodeClass for AttributedClassNode {
 
 #[test]
 fn class_registration_function_macro_attribute_and_duplicate_semantics() {
+    let dataclass_token = ClassToken::native::<RegisteredDataclass>();
+    assert_eq!(
+        register_dataclass::<RegisteredDataclass>(dataclass_token).unwrap(),
+        dataclass_token
+    );
+    let dataclass_value = val(RegisteredDataclass {
+        value: val(7_i32),
+        meta: 11,
+        dropped: true,
+    });
+    let (dataclass_children, dataclass_aux) = flatten_one_level(&dataclass_value).unwrap();
+    assert_eq!(as_i32(&dataclass_children[0]), 7);
+    assert_eq!(
+        dataclass_aux.downcast_ref::<(i32, bool)>(),
+        Some(&(11, true))
+    );
+    let dataclass_rebuilt = tree_unflatten(
+        &tree_structure(&dataclass_value, None).unwrap(),
+        dataclass_children,
+    )
+    .unwrap();
+    assert_eq!(
+        as_i32(&flatten_one_level(&dataclass_rebuilt).unwrap().0[0]),
+        7
+    );
+
+    jax::macros::_src::tree_util::register_dataclass!(
+        BangDataclass,
+        ClassToken::native::<BangDataclass>(),
+    )
+    .unwrap();
+    let attributed_dataclass = val(AttributedDataclass(RegisteredDataclass {
+        value: val(8_i32),
+        meta: 12,
+        dropped: false,
+    }));
+    assert_eq!(
+        as_i32(&flatten_one_level(&attributed_dataclass).unwrap().0[0]),
+        8
+    );
     let node_token = ClassToken::native::<RegisteredClassNode>();
     assert_eq!(
         register_pytree_node_class::<RegisteredClassNode>(node_token).unwrap(),

@@ -16,7 +16,9 @@ use super::core::{CoreIrValue, JaxprTuple, SourceError, SourceErrorClass};
 use super::custom_api_util::ClassToken;
 use super::deprecations::python_repr;
 use super::linear_util::KeyPathProvider;
-pub use jax_macros::{register_pytree_node_class, register_pytree_with_keys_class};
+pub use jax_macros::{
+    register_dataclass, register_pytree_node_class, register_pytree_with_keys_class,
+};
 
 pub type Leaf = CoreIrValue;
 pub type PyTree = CoreIrValue;
@@ -229,6 +231,17 @@ pub trait PyTreeNodeClass: Any + Send + Sync + 'static {
         Self: Sized;
 }
 
+/// Typed metadata contract for a source `register_dataclass` node.
+///
+/// The field-name slices are selected by the caller or attribute adapter; the
+/// flatten/unflatten hooks remain typed Rust methods, so no dynamic object
+/// attribute runtime is introduced. Drop fields are deliberately metadata-only
+/// and are omitted from the PyTree callbacks by the implementation.
+pub trait PyTreeDataclass: PyTreeNodeClass {
+    const DATA_FIELDS: &'static [&'static str];
+    const META_FIELDS: &'static [&'static str];
+    const DROP_FIELDS: &'static [&'static str] = &[];
+}
 /// Typed Rust equivalent of a source keyed pytree node class.
 ///
 /// `tree_flatten` returns `None` when the class has no plain flatten method;
@@ -1302,6 +1315,25 @@ pub fn register_pytree_with_keys(
         unflatten,
         Some(flatten_with_keys),
     )
+}
+pub fn register_dataclass<T>(class: ClassToken) -> Result<ClassToken, SourceError>
+where
+    T: PyTreeDataclass,
+{
+    let mut seen = std::collections::HashSet::new();
+    for field in T::DATA_FIELDS
+        .iter()
+        .chain(T::META_FIELDS.iter())
+        .chain(T::DROP_FIELDS.iter())
+    {
+        if field.is_empty() || !seen.insert(*field) {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!("invalid or duplicate dataclass field `{field}`"),
+            ));
+        }
+    }
+    register_pytree_node_class::<T>(class)
 }
 pub fn register_pytree_node_class<T>(class: ClassToken) -> Result<ClassToken, SourceError>
 where

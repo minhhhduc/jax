@@ -74,6 +74,10 @@ macro_rules! tree_util_equality_errors_pytreedef {
 }
 
 #[macro_export]
+macro_rules! tree_util_register_dataclass {
+    ($ty:ty, $class:expr $(,)?) => {{ $crate::_src::tree_util::register_dataclass::<$ty>($class) }};
+}
+#[macro_export]
 macro_rules! tree_util_register_pytree_node_class {
     ($ty:ty, $class:expr $(,)?) => {{ $crate::_src::tree_util::register_pytree_node_class::<$ty>($class) }};
 }
@@ -85,6 +89,7 @@ macro_rules! tree_util_register_pytree_with_keys_class {
 pub use crate::{
     tree_util_equality_errors as equality_errors,
     tree_util_equality_errors_pytreedef as equality_errors_pytreedef, tree_util_keystr as keystr,
+    tree_util_register_dataclass as register_dataclass,
     tree_util_register_pytree_node_class as register_pytree_node_class,
     tree_util_register_pytree_with_keys_class as register_pytree_with_keys_class,
     tree_util_tree_broadcast as tree_broadcast, tree_util_tree_flatten as tree_flatten,
