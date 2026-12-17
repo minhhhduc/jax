@@ -605,6 +605,61 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     );
     let config = Config::new(Arc::clone(&provider));
 
+    let macro_name_calls = Arc::new(AtomicUsize::new(0));
+    let macro_default_calls = Arc::new(AtomicUsize::new(0));
+    let macro_name_calls_in_arg = Arc::clone(&macro_name_calls);
+    let macro_default_calls_in_arg = Arc::clone(&macro_default_calls);
+    let macro_flag = jax::macros::_src::config::bool_flag!(
+        &config,
+        {
+            macro_name_calls_in_arg.fetch_add(1, Ordering::SeqCst);
+            "native_macro_bool_flag".to_owned()
+        },
+        {
+            macro_default_calls_in_arg.fetch_add(1, Ordering::SeqCst);
+            NativeConfigValue::from(true)
+        },
+        Vec::<String>::new(),
+        HashMap::<String, String>::new(),
+    )
+    .expect("bool flag macro should register through the native provider");
+    assert_eq!(macro_name_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(macro_default_calls.load(Ordering::SeqCst), 1);
+    let macro_value = NativeConfigValue::string("macro raw value");
+    config
+        .update("native_macro_bool_flag", macro_value.clone())
+        .unwrap();
+    assert_eq!(macro_flag.value().identity(), macro_value.identity());
+    assert_eq!(
+        config.read("native_macro_bool_flag").unwrap().identity(),
+        macro_value.identity()
+    );
+
+    let macro_hook_calls = Arc::new(AtomicUsize::new(0));
+    let macro_hook_calls_in_hook = Arc::clone(&macro_hook_calls);
+    let macro_hook_flag = jax::macros::_src::config::bool_flag_with_hook!(
+        &config,
+        "native_macro_bool_hook_flag",
+        NativeConfigValue::from(false),
+        move |value: Arc<NativeConfigValue>| {
+            assert!(!value.identity().is_null());
+            macro_hook_calls_in_hook.fetch_add(1, Ordering::SeqCst);
+            Ok(())
+        },
+        Vec::<String>::new(),
+        HashMap::<String, String>::new(),
+    )
+    .expect("bool flag hook macro should register through the native provider");
+    let macro_hook_value = NativeConfigValue::none();
+    config
+        .update("native_macro_bool_hook_flag", macro_hook_value.clone())
+        .unwrap();
+    assert_eq!(macro_hook_calls.load(Ordering::SeqCst), 2);
+    assert_eq!(
+        macro_hook_flag.value().identity(),
+        macro_hook_value.identity()
+    );
+
     let initial = register_initial_states_from(&config, |_| None).expect("register initial states");
     assert!(!initial.enable_x64.typed_value::<bool>().unwrap());
     assert_eq!(
