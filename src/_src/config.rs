@@ -17,9 +17,9 @@ use num_bigint::BigInt;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
 pub use super::core::SourceErrorClass;
-use super::deprecations::python_repr;
 pub use super::dtypes::{ExplicitX64Mode, NumpyDtypePromotion};
 use super::linear_util::property;
+use jaxlib::python_compat::{integer_to_string, parse_decimal_integer, python_repr};
 
 pub mod native;
 
@@ -1782,42 +1782,8 @@ impl<P: NativeConfigProvider> Default for FloatStateOptions<P> {
 }
 
 fn parse_integer_environment(value: &str) -> Option<BigInt> {
-    let value = value.trim_matches(is_python_whitespace);
-    let (sign, digits) = match value.as_bytes().first() {
-        Some(b'+') => (1_i8, &value[1..]),
-        Some(b'-') => (-1_i8, &value[1..]),
-        _ => (1_i8, value),
-    };
-    if digits.is_empty() {
-        return None;
-    }
-    let mut normalized = String::with_capacity(digits.len());
-    let mut previous_digit = false;
-    for character in digits.chars() {
-        if character == '_' {
-            if !previous_digit {
-                return None;
-            }
-            previous_digit = false;
-            continue;
-        }
-        let digit = unicode_decimal_digit(character)?;
-        normalized.push(char::from_digit(digit, 10)?);
-        previous_digit = true;
-    }
-    if !previous_digit {
-        return None;
-    }
-    if normalized.chars().count() > 4300 {
-        return None;
-    }
-    let mut result = BigInt::parse_bytes(normalized.as_bytes(), 10)?;
-    if sign < 0 {
-        result = -result;
-    }
-    Some(result)
+    parse_decimal_integer(value).ok()
 }
-
 fn parse_float_environment(value: &str) -> Option<f64> {
     let mut normalized = String::with_capacity(value.len());
     for character in value.trim_matches(is_python_whitespace).chars() {
@@ -2808,14 +2774,15 @@ pub fn int_env_from<D: Into<BigInt>>(
     default: D,
     lookup: impl Fn(&str) -> Option<String>,
 ) -> Result<BigInt, ConfigParseError> {
+    let default = default.into();
+    integer_to_string(&default).map_err(|error| {
+        ConfigParseError::with_class(SourceErrorClass::ValueError, error.to_string())
+    })?;
     match lookup(varname) {
-        Some(value) => parse_integer_environment(&value).ok_or_else(|| {
-            ConfigParseError::new(format!(
-                "invalid literal for int() with base 10: {}",
-                python_repr(&value)
-            ))
+        Some(value) => parse_decimal_integer(&value).map_err(|error| {
+            ConfigParseError::with_class(SourceErrorClass::ValueError, error.to_string())
         }),
-        None => Ok(default.into()),
+        None => Ok(default),
     }
 }
 pub trait SourceEnum: Clone + 'static {

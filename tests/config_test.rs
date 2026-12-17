@@ -14,7 +14,7 @@ use jax::_src::config::{
     SourceNumericValue, SourceOptionalBoolValue, SourceOptionalStringStateValue, SourceStringInput,
     SourceStringStateValue, SourceStringValue, SourceTruthiness, SourceValueDiagnostic,
     StateOptions, StringStateOptions, bool_env_from, bool_state, enum_state_parser_with_validator,
-    float_state_parser, int_state_parser_with_validator, optional_string_state,
+    float_state_parser, int_env_from, int_state_parser_with_validator, optional_string_state,
     optional_string_state_parser, parse_bool_value, register_check_states_from,
     register_export_states_from, register_initial_states_from, string_state, string_state_parser,
 };
@@ -1454,6 +1454,49 @@ fn export_state_group_preserves_source_order_env_double_lookup_and_partial_failu
         ]
     );
 
+    let default_lookup_calls = Arc::new(AtomicUsize::new(0));
+    let huge_default = BigInt::from(10_u8).pow(4300);
+    let default_error = int_env_from("JAX_SERIALIZATION_VERSION", huge_default, {
+        let default_lookup_calls = Arc::clone(&default_lookup_calls);
+        move |_| {
+            default_lookup_calls.fetch_add(1, Ordering::SeqCst);
+            Some("1".to_owned())
+        }
+    })
+    .unwrap_err();
+    assert_eq!(
+        default_error.to_string(),
+        "Exceeds the limit (4300 digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit"
+    );
+    assert_eq!(default_lookup_calls.load(Ordering::SeqCst), 0);
+
+    let digit_error = int_env_from("JAX_SERIALIZATION_VERSION", BigInt::from(0), |_| {
+        Some("0".repeat(4301))
+    })
+    .unwrap_err();
+    assert_eq!(
+        digit_error.to_string(),
+        "Exceeds the limit (4300 digits) for integer string conversion: value has 4301 digits; use sys.set_int_max_str_digits() to increase the limit"
+    );
+    assert_eq!(
+        digit_error.source_class(),
+        Some(SourceErrorClass::ValueError)
+    );
+    assert_eq!(
+        int_env_from("JAX_SERIALIZATION_VERSION", BigInt::from(0), |_| {
+            Some(" +١٢٣_٤٥٦ ".to_owned())
+        })
+        .unwrap(),
+        BigInt::from(123_456_u32)
+    );
+    let invalid_error = int_env_from("JAX_SERIALIZATION_VERSION", BigInt::from(0), |_| {
+        Some("1__2".to_owned())
+    })
+    .unwrap_err();
+    assert_eq!(
+        invalid_error.to_string(),
+        "invalid literal for int() with base 10: '1__2'"
+    );
     let macro_config = Config::new(Arc::new(Provider::default()));
     let macro_states =
         jax::macros::_src::config::register_export_states_from!(&macro_config, |_| None).unwrap();
