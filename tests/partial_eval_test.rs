@@ -16,11 +16,11 @@ use jax::_src::interpreters::partial_eval::{
     DynamicPrimitiveEvalOutput, Instantiate, JaxprTrace, JaxprTracer, JaxprTracerRecipe,
     JaxprValue, PartialEvalRuntime, PartialEvalValueProvider, PartialVal, PrimitiveEvalOutput,
     close_jaxpr, convert_constvars_jaxpr, dce_jaxpr, dce_jaxpr_closed_call_rule, dce_jaxpr_consts,
-    default_process_primitive, dynamic_default_process_primitive, dynamic_new_arg,
-    dynamic_to_jaxpr_tracer, has_effects, instantiate_const, make_jaxpr_effects,
+    dedup_jaxpr_outputs, default_process_primitive, dynamic_default_process_primitive,
+    dynamic_new_arg, dynamic_to_jaxpr_tracer, has_effects, instantiate_const, make_jaxpr_effects,
     move_binders_to_back, move_binders_to_front, move_envvars, new_eqn_recipe, partition_pvals,
-    separate_consts, to_jaxpr_tracer, trace_to_jaxpr_dynamic, trace_to_jaxpr_nounits,
-    trace_to_subjaxpr_nounits_fwd, tracers_to_jaxpr,
+    prune_jaxpr_outputs, separate_consts, to_jaxpr_tracer, trace_to_jaxpr_dynamic,
+    trace_to_jaxpr_nounits, trace_to_subjaxpr_nounits_fwd, tracers_to_jaxpr,
 };
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
 use jax::_src::source_info_util::{NameStack, SourceInfo, new_name_stack_with_name};
@@ -762,6 +762,60 @@ fn envvar_const_transforms_and_nounits_tracing_work() {
         named_back.debug_info().arg_names().unwrap().as_ref(),
         ["b".to_owned(), "c".to_owned(), "a".to_owned()]
     );
+    // prune_jaxpr_outputs and dedup_jaxpr_outputs keep the first occurrence map.
+    let dup_base = Jaxpr::new_normal(
+        &runtime,
+        vec![],
+        vec![v0.clone(), v1.clone(), v2.clone()],
+        vec![
+            Atom::Var(v0.clone()),
+            Atom::Var(v0.clone()),
+            Atom::Var(v1.clone()),
+        ],
+        vec![],
+        Effects::new(),
+        Some(test_debug_info(None, ResultPaths::Unknown)),
+        false,
+        None,
+    )
+    .unwrap();
+    let pruned = prune_jaxpr_outputs(&runtime, &dup_base, &[true, false, true]).unwrap();
+    assert_eq!(
+        pruned.outvars().read().unwrap().clone(),
+        vec![Atom::Var(v0.clone()), Atom::Var(v1.clone())]
+    );
+    let (deduped, out_fwd) = dedup_jaxpr_outputs(&runtime, &dup_base, 1, None).unwrap();
+    assert_eq!(out_fwd, vec![None, Some(0), None]);
+    assert_eq!(
+        deduped.outvars().read().unwrap().clone(),
+        vec![Atom::Var(v0.clone()), Atom::Var(v1.clone())]
+    );
+    let (_, out_fwd_unfwdable) =
+        dedup_jaxpr_outputs(&runtime, &dup_base, 1, Some(&[false])).unwrap();
+    assert_eq!(out_fwd_unfwdable, vec![None, None, None]);
+    let dup_rest = Jaxpr::new_normal(
+        &runtime,
+        vec![],
+        vec![v0.clone(), v1.clone(), v2.clone()],
+        vec![
+            Atom::Var(v0.clone()),
+            Atom::Var(v1.clone()),
+            Atom::Var(v1.clone()),
+        ],
+        vec![],
+        Effects::new(),
+        Some(test_debug_info(None, ResultPaths::Unknown)),
+        false,
+        None,
+    )
+    .unwrap();
+    let (dedup_rest, out_fwd_rest) = dedup_jaxpr_outputs(&runtime, &dup_rest, 1, None).unwrap();
+    assert_eq!(out_fwd_rest, vec![None, None, Some(1)]);
+    assert_eq!(
+        dedup_rest.outvars().read().unwrap().clone(),
+        vec![Atom::Var(v0.clone()), Atom::Var(v1.clone())]
+    );
+
     let back = move_binders_to_back(&runtime, &base_jaxpr, &[true, false]).unwrap();
     assert_eq!(
         back.invars().read().unwrap().clone(),

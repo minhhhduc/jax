@@ -1227,6 +1227,108 @@ where
     Ok((jaxpr, out_avals, consts))
 }
 
+/// Source `prune_jaxpr_outputs`: drop outputs whose `used_outputs` entry is
+/// false, filtering `debug_info.result_paths` alongside.
+pub fn prune_jaxpr_outputs(
+    runtime: &dyn PartialEvalRuntime,
+    jaxpr: &Jaxpr,
+    used_outputs: &[bool],
+) -> Result<Jaxpr, JaxprError> {
+    let outvars = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .clone();
+    if outvars.len() != used_outputs.len() {
+        return Err(JaxprError::Assertion {
+            message: format!(
+                "prune_jaxpr_outputs mask length {} does not match {} outvars",
+                used_outputs.len(),
+                outvars.len()
+            ),
+        });
+    }
+    let kept: Vec<Atom> = outvars
+        .into_iter()
+        .zip(used_outputs.iter())
+        .filter_map(|(atom, keep)| keep.then_some(atom))
+        .collect();
+    let dbg = jaxpr.debug_info();
+    let result_paths = match dbg.filter_result_paths(used_outputs) {
+        Some(paths) => ResultPaths::Known(paths.into()),
+        None => ResultPaths::Unknown,
+    };
+    let new_dbg = dbg.replace(super::super::linear_util::DebugInfoReplacement {
+        result_paths: Some(result_paths),
+        ..super::super::linear_util::DebugInfoReplacement::default()
+    });
+    let pruned = jaxpr.replace(
+        runtime,
+        JaxprReplacement {
+            outvars: Some(Some(kept)),
+            debug_info: Some(new_dbg),
+            ..JaxprReplacement::default()
+        },
+    )?;
+    if runtime.enable_checks() {
+        runtime.check_jaxpr(&pruned).map_err(JaxprError::Source)?;
+    }
+    Ok(pruned)
+}
+
+/// Source `dedup_jaxpr_outputs`: prune duplicate outputs, mapping each original
+/// output position to the kept position (or `None` when it is a fresh value).
+pub fn dedup_jaxpr_outputs(
+    runtime: &dyn PartialEvalRuntime,
+    jaxpr: &Jaxpr,
+    num_kept_prefix: usize,
+    fwdable_prefix: Option<&[bool]>,
+) -> Result<(Jaxpr, Vec<Option<usize>>), JaxprError> {
+    let outvars = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .clone();
+    if num_kept_prefix > outvars.len() {
+        return Err(JaxprError::Assertion {
+            message: "num_kept_prefix exceeds jaxpr outvars".to_owned(),
+        });
+    }
+    let fwdable: Vec<bool> = match fwdable_prefix {
+        Some(flags) => {
+            if flags.len() != num_kept_prefix {
+                return Err(JaxprError::Assertion {
+                    message: format!(
+                        "fwdable_prefix length {} does not match num_kept_prefix {}",
+                        flags.len(),
+                        num_kept_prefix
+                    ),
+                });
+            }
+            flags.to_vec()
+        }
+        None => vec![true; num_kept_prefix],
+    };
+    let mut kept: Vec<Atom> = outvars[..num_kept_prefix].to_vec();
+    let mut out_fwd: Vec<Option<usize>> = vec![None; num_kept_prefix];
+    for atom in &outvars[num_kept_prefix..] {
+        let found = kept.iter().enumerate().find_map(|(index, candidate)| {
+            let eligible = index >= num_kept_prefix || fwdable[index];
+            (eligible && candidate == atom).then_some(index)
+        });
+        match found {
+            Some(index) => out_fwd.push(Some(index)),
+            None => {
+                out_fwd.push(None);
+                kept.push(atom.clone());
+            }
+        }
+    }
+    let used: Vec<bool> = out_fwd.iter().map(Option::is_none).collect();
+    let pruned = prune_jaxpr_outputs(runtime, jaxpr, &used)?;
+    Ok((pruned, out_fwd))
+}
+
 /// Source `close_jaxpr`: since 0.12.1 merged `Jaxpr` and `ClosedJaxpr`, every
 /// jaxpr is already closed (constvars are the inputs with attached consts).
 pub fn close_jaxpr(jaxpr: Jaxpr) -> Jaxpr {
