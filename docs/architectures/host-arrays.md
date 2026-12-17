@@ -158,6 +158,10 @@ the diagnostics for invalid shapes and empty concatenation.
 `select` for the CDF ladder, NaN/invalid-parameter handling). The functions
 operate on host arrays and assume the caller has already promoted operands to
 an inexact dtype, matching the layer below `promote_args_inexact`.
+`src/scipy/stats/beta.rs` translates `beta.{logpdf,pdf,cdf,logcdf,sf,logsf}`;
+the CDF/SF use `betainc` with a clamped normalized argument, and invalid
+shape/scale parameters (or out-of-support inputs) map to NaN/-inf as in the
+source.
 `src/scipy/stats/binom.rs` translates `binom.logpmf`/`pmf` with the source's
 `gammaln` combination/linear terms, `y_n_cond` zero adjustment, and integral
 support mask (`rem(y,1)==0`, `loc <= k < loc+n+1`).

@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
-use jax::scipy::stats::{bernoulli, binom, expon, norm};
+use jax::scipy::stats::{bernoulli, beta, binom, expon, norm};
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
     Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
@@ -181,4 +181,39 @@ fn binom_pmf_matches_reference_values() {
     // n == 0, k == 0 has unit mass.
     let degenerate = f32_data(&binom::pmf(&arr(vec![0.0]), &scalar(0.0), &p, &loc).unwrap());
     close(degenerate[0], 1.0, 1e-6);
+}
+
+#[test]
+fn beta_distribution_matches_reference_values() {
+    let a = scalar(2.0);
+    let b = scalar(2.0);
+    let zero = scalar(0.0);
+    let one = scalar(1.0);
+    let x = arr(vec![0.5, -0.5, 1.5]);
+
+    let pdf = f32_data(&beta::pdf(&x, &a, &b, &zero, &one).unwrap());
+    close(pdf[0], 1.5, 1e-5);
+    assert_eq!(pdf[1], 0.0);
+    assert_eq!(pdf[2], 0.0);
+    let logpdf = f32_data(&beta::logpdf(&x, &a, &b, &zero, &one).unwrap());
+    close(logpdf[0], 1.5_f32.ln(), 1e-5);
+    assert_eq!(logpdf[1], f32::NEG_INFINITY);
+
+    let cdf = f32_data(&beta::cdf(&x, &a, &b, &zero, &one).unwrap());
+    close(cdf[0], 0.5, 1e-5);
+    let sf = f32_data(&beta::sf(&x, &a, &b, &zero, &one).unwrap());
+    close(sf[0], 0.5, 1e-5);
+    let logcdf = f32_data(&beta::logcdf(&x, &a, &b, &zero, &one).unwrap());
+    close(logcdf[0], 0.5_f32.ln(), 1e-5);
+    let logsf = f32_data(&beta::logsf(&x, &a, &b, &zero, &one).unwrap());
+    close(logsf[0], 0.5_f32.ln(), 1e-5);
+
+    // Non-positive shape parameters produce NaN.
+    let invalid = f32_data(&beta::logpdf(&arr(vec![0.5]), &zero, &b, &zero, &one).unwrap());
+    assert!(invalid[0].is_nan());
+
+    // loc/scale shift and stretch the support.
+    let shifted =
+        f32_data(&beta::cdf(&arr(vec![2.0]), &a, &b, &scalar(1.0), &scalar(2.0)).unwrap());
+    close(shifted[0], 0.5, 1e-5);
 }
