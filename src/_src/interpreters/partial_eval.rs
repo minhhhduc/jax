@@ -2616,15 +2616,42 @@ pub type ForwardingRuleResult = (Vec<Option<BigInt>>, Option<JaxprEqn>);
 pub type ForwardingRule =
     Arc<dyn Fn(&JaxprEqn) -> Result<ForwardingRuleResult, JaxprError> + Send + Sync>;
 
-static FORWARDING_RULES: LazyLock<RwLock<HashMap<usize, ForwardingRule>>> =
-    LazyLock::new(|| RwLock::new(HashMap::new()));
+static FORWARDING_RULES: LazyLock<RwLock<IndexMap<PrimitiveRef, ForwardingRule>>> =
+    LazyLock::new(|| RwLock::new(IndexMap::new()));
 
 /// Register or replace the source forwarding rule for a primitive.
 pub fn register_forwarding_rule(primitive: &Primitive, rule: ForwardingRule) {
-    FORWARDING_RULES
+    let old = FORWARDING_RULES
         .write()
         .expect("forwarding_rules lock poisoned")
-        .insert(primitive.allocation_id(), rule);
+        .insert(primitive.as_primitive_ref(), rule);
+    // A callback can run arbitrary code from Drop. Never run it while holding
+    // the registry lock; source dict replacement likewise releases its old
+    // value before user code can be re-entered.
+    drop(old);
+}
+
+/// Remove one source forwarding rule, dropping its callback outside the lock.
+pub fn remove_forwarding_rule(primitive: &PrimitiveRef) -> bool {
+    let removed = FORWARDING_RULES
+        .write()
+        .expect("forwarding_rules lock poisoned")
+        .shift_remove(primitive);
+    let present = removed.is_some();
+    drop(removed);
+    present
+}
+
+/// Clear the mutable source forwarding registry, releasing callbacks outside
+/// its lock so destructors may safely re-enter registration.
+pub fn clear_forwarding_rules() {
+    let old = {
+        let mut rules = FORWARDING_RULES
+            .write()
+            .expect("forwarding_rules lock poisoned");
+        std::mem::take(&mut *rules)
+    };
+    drop(old);
 }
 
 /// Snapshot a primitive's forwarding callback before invoking it.
@@ -2632,7 +2659,7 @@ pub fn get_forwarding_rule(primitive: &PrimitiveRef) -> Option<ForwardingRule> {
     FORWARDING_RULES
         .read()
         .expect("forwarding_rules lock poisoned")
-        .get(&primitive.allocation_id())
+        .get(primitive)
         .cloned()
 }
 
@@ -2649,7 +2676,7 @@ fn forwarding_index(index: &BigInt, len: usize) -> Result<usize, JaxprError> {
     let max = BigInt::from(isize::MAX);
     if index < &min || index > &max {
         return Err(JaxprError::Source(SourceError::new(
-            SourceErrorClass::OverflowError,
+            SourceErrorClass::IndexError,
             "cannot fit 'int' into an index-sized integer",
         )));
     }
@@ -2678,23 +2705,29 @@ fn forwarding_index(index: &BigInt, len: usize) -> Result<usize, JaxprError> {
 /// callback receives an equation with prior forwarding substitutions applied;
 /// its replacement return value is deliberately ignored by this analysis.
 pub fn _jaxpr_forwarding(jaxpr: &Jaxpr) -> Result<Vec<Option<usize>>, JaxprError> {
-    let invars = jaxpr
+    let initial_invars = jaxpr
         .invars()
         .read()
         .expect("Jaxpr invars lock poisoned")
         .clone();
-    let mut fwds: HashMap<usize, Atom> = invars
+    let mut fwds: HashMap<usize, Atom> = initial_invars
         .iter()
         .cloned()
         .map(|var| (var.allocation_id(), Atom::Var(var)))
         .collect();
-    let eqns = jaxpr
-        .eqns()
-        .read()
-        .expect("Jaxpr eqns lock poisoned")
-        .clone();
+    let eqns_handle = jaxpr.eqns();
+    let mut eqn_index = 0;
 
-    for eqn in eqns {
+    loop {
+        let eqn = {
+            let eqns = eqns_handle.read().expect("Jaxpr equations lock poisoned");
+            eqns.get(eqn_index).cloned()
+        };
+        let Some(eqn) = eqn else {
+            break;
+        };
+        eqn_index += 1;
+
         let Some(rule) = get_forwarding_rule(&eqn.primitive()) else {
             continue;
         };
@@ -2714,10 +2747,17 @@ pub fn _jaxpr_forwarding(jaxpr: &Jaxpr) -> Result<Vec<Option<usize>>, JaxprError
             })
             .collect();
         let substituted = eqn.replace(core::JaxprEqnReplacement {
-            invars: Some(substituted_inputs.clone()),
+            invars: Some(substituted_inputs),
             ..core::JaxprEqnReplacement::default()
         });
         let (indices, _replacement) = rule(&substituted)?;
+        // The rule receives a live shared invars list and may mutate it. Read
+        // it only after the callback returns, before applying its indices.
+        let substituted_inputs = substituted
+            .invars()
+            .read()
+            .expect("Jaxpr equation invars lock poisoned")
+            .clone();
         let outputs = eqn
             .outvars()
             .read()
@@ -2735,7 +2775,14 @@ pub fn _jaxpr_forwarding(jaxpr: &Jaxpr) -> Result<Vec<Option<usize>>, JaxprError
         }
     }
 
-    let idxs: HashMap<usize, usize> = invars
+    // The source rebuilds this map after the scan, so live invar reordering is
+    // visible and duplicate variables retain their last input index.
+    let final_invars = jaxpr
+        .invars()
+        .read()
+        .expect("Jaxpr invars lock poisoned")
+        .clone();
+    let idxs: HashMap<usize, usize> = final_invars
         .iter()
         .cloned()
         .enumerate()

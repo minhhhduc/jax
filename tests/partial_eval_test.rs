@@ -2057,7 +2057,7 @@ fn jaxpr_forwarding_substitutes_equations_and_preserves_rule_errors() {
         vec![],
         vec![first.clone(), second.clone()],
         vec![Atom::Var(output)],
-        vec![first_eqn, second_eqn],
+        vec![first_eqn, second_eqn.clone()],
         Effects::new(),
         Some(test_debug_info(None, ResultPaths::Unknown)),
         false,
@@ -2066,10 +2066,38 @@ fn jaxpr_forwarding_substitutes_equations_and_preserves_rule_errors() {
     .unwrap();
 
     let saw_substitution = Arc::new(AtomicBool::new(false));
+    let append_once = Arc::new(AtomicBool::new(false));
+    let replace_once = Arc::new(AtomicBool::new(false));
+    let reorder_once = Arc::new(AtomicBool::new(false));
+    let live_eqns = jaxpr.eqns();
+    let live_invars = jaxpr.invars();
+    let first_rule = {
+        let appended = second_eqn.clone();
+        let append_once = append_once.clone();
+        let first_key = first_primitive.clone();
+        let replace_once = replace_once.clone();
+        let live_eqns = live_eqns.clone();
+        Arc::new(move |_eqn: &jax::_src::core::JaxprEqn| {
+            if !append_once.swap(true, Ordering::SeqCst) {
+                live_eqns.write().unwrap().push(appended.clone());
+            }
+            if !replace_once.swap(true, Ordering::SeqCst) {
+                jax::_src::interpreters::partial_eval::register_forwarding_rule(
+                    &first_key,
+                    Arc::new(|_eqn: &jax::_src::core::JaxprEqn| {
+                        Ok((vec![Some(BigInt::from(0_i32))], None))
+                    }) as jax::_src::interpreters::partial_eval::ForwardingRule,
+                );
+            }
+            Ok((vec![Some(BigInt::from(0_i32))], None))
+        }) as jax::_src::interpreters::partial_eval::ForwardingRule
+    };
     let saw_substitution_rule = {
         let first = first.clone();
         let second = second.clone();
         let saw_substitution = saw_substitution.clone();
+        let live_invars = live_invars.clone();
+        let reorder_once = reorder_once.clone();
         Arc::new(move |eqn: &jax::_src::core::JaxprEqn| {
             let inputs = eqn.invars().read().unwrap().clone();
             if matches!(&inputs[0], Atom::Var(var) if var.same_identity(&first))
@@ -2077,25 +2105,37 @@ fn jaxpr_forwarding_substitutes_equations_and_preserves_rule_errors() {
             {
                 saw_substitution.store(true, Ordering::SeqCst);
             }
-            Ok((vec![Some(BigInt::from(-2_i32))], Some(eqn.clone())))
+            // Mutate the live substituted equation; the algorithm must read
+            // its invars after this callback returns.
+            eqn.invars().write().unwrap()[0] = Atom::Var(second.clone());
+            if !reorder_once.swap(true, Ordering::SeqCst) {
+                live_invars.write().unwrap().swap(0, 1);
+            }
+            Ok((vec![Some(BigInt::from(0_i32))], Some(eqn.clone())))
         }) as jax::_src::interpreters::partial_eval::ForwardingRule
     };
     jax::macros::_src::interpreters::partial_eval::register_forwarding_rule!(
         &first_primitive,
-        Arc::new(|_eqn: &jax::_src::core::JaxprEqn| { Ok((vec![Some(BigInt::from(0_i32))], None)) })
-            as jax::_src::interpreters::partial_eval::ForwardingRule,
+        first_rule,
     );
     jax::macros::_src::interpreters::partial_eval::register_forwarding_rule!(
         &second_primitive,
         saw_substitution_rule,
     );
-
     let direct = jax::_src::interpreters::partial_eval::_jaxpr_forwarding(&jaxpr).unwrap();
     let via_macro =
         jax::macros::_src::interpreters::partial_eval::jaxpr_forwarding!(&jaxpr).unwrap();
     assert_eq!(direct, vec![Some(0)]);
+    assert_eq!(live_eqns.read().unwrap().len(), 3);
     assert_eq!(via_macro, direct);
     assert!(saw_substitution.load(Ordering::SeqCst));
+    assert!(replace_once.load(Ordering::SeqCst));
+    assert!(
+        jax::_src::interpreters::partial_eval::get_forwarding_rule(
+            &first_primitive.as_primitive_ref()
+        )
+        .is_some()
+    );
 
     let error_primitive = primitive("forwarding_error");
     let error_output = Var::new(ScalarAval::new("error[]"));
@@ -2167,5 +2207,5 @@ fn jaxpr_forwarding_substitutes_equations_and_preserves_rule_errors() {
         )
         .unwrap();
     let huge = jax::_src::interpreters::partial_eval::_jaxpr_forwarding(&huge_jaxpr).unwrap_err();
-    assert_eq!(huge.source_class(), Some(SourceErrorClass::OverflowError));
+    assert_eq!(huge.source_class(), Some(SourceErrorClass::IndexError));
 }
