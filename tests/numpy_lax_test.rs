@@ -245,3 +245,36 @@ fn select_clip_and_isfinite_follow_lax_rules() {
         other => panic!("expected bool storage, got {other:?}"),
     }
 }
+
+#[test]
+fn dot_and_matmul_contract_one_and_two_dimension_operands() {
+    let matrix = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    let other = arr(&[2, 2], vec![5.0, 6.0, 7.0, 8.0]);
+    let vector = arr(&[2], vec![1.0, 2.0]);
+
+    let product = jnp::matmul(&matrix, &other).unwrap();
+    assert_eq!(host(&product).shape(), &[2, 2]);
+    close(&f32_data(&product), &[19.0, 22.0, 43.0, 50.0]);
+
+    let matrix_vector = jnp::dot(&matrix, &vector).unwrap();
+    assert_eq!(host(&matrix_vector).shape(), &[2]);
+    close(&f32_data(&matrix_vector), &[5.0, 11.0]);
+
+    let vector_matrix = jnp::dot(&vector, &matrix).unwrap();
+    assert_eq!(host(&vector_matrix).shape(), &[2]);
+    close(&f32_data(&vector_matrix), &[7.0, 10.0]);
+
+    let inner = jnp::dot(&vector, &vector).unwrap();
+    assert_eq!(host(&inner).shape(), &[] as &[usize]);
+    close(&f32_data(&inner), &[5.0]);
+
+    let err = jnp::matmul(
+        &arr(&[1, 2, 2], vec![0.0; 4]),
+        &arr(&[1, 2, 2], vec![0.0; 4]),
+    )
+    .unwrap_err();
+    assert_eq!(
+        err.source_class(),
+        Some(SourceErrorClass::NotImplementedError)
+    );
+}

@@ -494,3 +494,44 @@ pub fn clip(
 pub fn isfinite(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     unary(lax::is_finite_p(), x)
 }
+
+/// `jnp.dot` for 1-D and 2-D operands.
+///
+/// N-D `np.dot`/`matmul` batching semantics are not translated yet; those ranks
+/// report an explicit error instead of computing a different contraction.
+pub fn dot(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let x_shape = host_shape(x)?;
+    let y_shape = host_shape(y)?;
+    let dims = match (x_shape.len(), y_shape.len()) {
+        (1, 1) => ((vec![0], vec![0]), (vec![], vec![])),
+        (1, 2) => ((vec![0], vec![0]), (vec![], vec![])),
+        (2, 1) => ((vec![1], vec![0]), (vec![], vec![])),
+        (2, 2) => ((vec![1], vec![0]), (vec![], vec![])),
+        _ => {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::NotImplementedError,
+                format!(
+                    "jnp.dot with operand ranks {x_shape:?} and {y_shape:?} requires the \
+                     untranslated N-D contraction path"
+                ),
+            )));
+        }
+    };
+    crate::_src::lax::lax::dot_general(x, y, &dims)
+}
+
+/// `jnp.matmul` for rank-2 operands (batched matmul stays untranslated).
+pub fn matmul(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let x_shape = host_shape(x)?;
+    let y_shape = host_shape(y)?;
+    if x_shape.len() != 2 || y_shape.len() != 2 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!(
+                "jnp.matmul with operand ranks {x_shape:?} and {y_shape:?} requires the \
+                 untranslated batched matmul path"
+            ),
+        )));
+    }
+    crate::_src::lax::lax::dot_general(x, y, &((vec![1], vec![0]), (vec![], vec![])))
+}

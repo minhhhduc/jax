@@ -114,7 +114,12 @@ a boolean operand, matching the source's `lax.not` rule. Reductions
 (`sum/prod/max/min/mean/any/all`) apply the `HostArray` kernels for the same
 values; creation helpers (`zeros/ones/full/array/arange`) follow the source's
 shape/range rules (including one inferred `-1` in `reshape`). `where_` and
-`clip` lower to `select_n`/`clamp`, and `isfinite` to `is_finite`; the host
+`clip` lower to `select_n`/`clamp`, and `isfinite` to `is_finite`. `dot`/
+`matmul` cover rank-1/rank-2 operands through `lax.dot_general`, whose shape and
+dtype rules validate eagerly before the host kernel runs; N-D/batched
+contractions report `NotImplementedError` rather than computing a different
+contraction. The shared `lax.dot_general` binding also backs `lax.dot`'s
+default dimension numbers for simple matrix/vector products; the host
 `select_n` dispatch maps a boolean predicate to `case[0]` when true, matching
 `lax.select`.
 

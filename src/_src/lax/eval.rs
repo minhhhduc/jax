@@ -20,7 +20,9 @@ use super::super::dtypes::DType;
 use super::super::host_array::{BinOp, HostArray, HostArrayError, HostScalar, UnOp};
 use super::super::lax_reference as reference;
 use super::super::source_info_util::{NameStack, SourceInfo};
-use super::lax::{param_dtype, param_int, param_ints, param_padding_config};
+use super::lax::{
+    param_dimension_numbers, param_dtype, param_int, param_ints, param_padding_config,
+};
 
 fn provider_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
@@ -573,6 +575,14 @@ fn eval_lax_primitive(
             require_args(arrays, 3, name)?;
             single(reference::clamp(&arrays[0], &arrays[1], &arrays[2]).map_err(host_error)?)
         }
+        "dot_general" => {
+            require_args(arrays, 2, name)?;
+            let dimension_numbers = param_dimension_numbers(params).map_err(CoreIrError::Source)?;
+            single(
+                reference::dot_general(&arrays[0], &arrays[1], &dimension_numbers)
+                    .map_err(host_error)?,
+            )
+        }
         "reduce" | "reduce_window" | "conv_general_dilated" | "gather" | "scatter" => {
             Err(provider_error(format!(
                 "{name} has no host execution path; use the native backend"
@@ -660,6 +670,11 @@ fn host_select(which: &HostArray, cases: &[HostArray]) -> Result<HostArray, Core
         result = HostArray::where_select(&selected, case, &result).map_err(host_error)?;
     }
     Ok(result)
+}
+
+/// Shape of a host-array value (binding helper for the public `lax` API).
+pub fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
+    Ok(as_array(value)?.shape().to_vec())
 }
 
 /// Read back a host array from an evaluated value.

@@ -9,6 +9,7 @@
 //! native/interpreters layers; the abstract-evaluation rules here are the
 //! source-defined shape/dtype contract.
 
+use std::any::Any;
 use std::sync::{Arc, LazyLock, RwLock};
 
 use num_bigint::BigInt;
@@ -2339,4 +2340,354 @@ pub fn rev(
         std::slice::from_ref(operand),
         host_params(vec![("dimensions", usizes(dimensions))]),
     )
+}
+
+// ---------------------------------------------------------------------------
+// dot_general
+// ---------------------------------------------------------------------------
+
+/// Dimension numbers shared with `lax_reference::dot_general`.
+pub type DotDimensionNumbers = ((Vec<usize>, Vec<usize>), (Vec<usize>, Vec<usize>));
+
+fn tuple_items(
+    value: &super::super::core::CoreIrValue,
+) -> Option<Vec<super::super::core::CoreIrValue>> {
+    let any = &**value as &dyn Any;
+    any.downcast_ref::<super::super::tree_util::PyTreeTuple>()
+        .map(|tuple| tuple.0.clone())
+        .or_else(|| {
+            any.downcast_ref::<super::super::tree_util::PyTreeList>()
+                .map(|list| list.0.clone())
+        })
+}
+
+fn read_ints(value: &super::super::core::CoreIrValue) -> Option<Vec<usize>> {
+    let items = tuple_items(value)?;
+    let mut out = Vec::with_capacity(items.len());
+    for item in items {
+        let any = &*item as &dyn Any;
+        let value = any
+            .downcast_ref::<BigInt>()
+            .cloned()
+            .or_else(|| any.downcast_ref::<i64>().map(|value| BigInt::from(*value)))?;
+        out.push(usize::try_from(value).ok()?);
+    }
+    Some(out)
+}
+
+fn read_dim_pair(value: &super::super::core::CoreIrValue) -> Option<(Vec<usize>, Vec<usize>)> {
+    let items = tuple_items(value)?;
+    if items.len() != 2 {
+        return None;
+    }
+    Some((read_ints(&items[0])?, read_ints(&items[1])?))
+}
+
+/// Decode the `dimension_numbers` primitive parameter.
+pub fn param_dimension_numbers(
+    params: &super::super::core::JaxprParams,
+) -> Result<DotDimensionNumbers, super::super::core::SourceError> {
+    let bad = || {
+        super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "dot_general requires dimension_numbers as ((lhs_contracting, rhs_contracting), \
+             (lhs_batch, rhs_batch))",
+        )
+    };
+    let value = read_param(params, "dimension_numbers").ok_or_else(bad)?;
+    let outer = tuple_items(&value).ok_or_else(bad)?;
+    if outer.len() != 2 {
+        return Err(bad());
+    }
+    Ok((
+        read_dim_pair(&outer[0]).ok_or_else(bad)?,
+        read_dim_pair(&outer[1]).ok_or_else(bad)?,
+    ))
+}
+
+fn dot_general_result_dtype(
+    lhs: DType,
+    rhs: DType,
+) -> Result<DType, super::super::core::SourceError> {
+    // XLA ordering: complex, max exponent, mantissa bits, bit width, signedness.
+    fn properties(dtype: DType) -> (bool, i32, i32, u16, bool) {
+        let bits = super::super::dtypes::itemsize_bits(dtype).unwrap_or(0);
+        match dtype {
+            DType::Float16 => (false, 15, 10, bits, true),
+            DType::Bfloat16 => (false, 127, 7, bits, true),
+            DType::Float32 => (false, 127, 23, bits, true),
+            DType::Float64 => (false, 1023, 52, bits, true),
+            DType::Complex64 => (true, 127, 23, bits, true),
+            DType::Complex128 => (true, 1023, 52, bits, true),
+            other => (
+                false,
+                -1,
+                -1,
+                bits,
+                !matches!(
+                    other,
+                    DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 | DType::Bool
+                ),
+            ),
+        }
+    }
+    let lhs_props = properties(lhs);
+    let rhs_props = properties(rhs);
+    if lhs_props > rhs_props {
+        Ok(lhs)
+    } else if rhs_props > lhs_props {
+        Ok(rhs)
+    } else if lhs != rhs {
+        Err(super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!("dot_general argument type error: {lhs}, {rhs}"),
+        ))
+    } else {
+        Ok(lhs)
+    }
+}
+
+/// Source `_dot_general_shape_rule` and `_dot_general_dtype_rule`.
+pub fn dot_general_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, super::super::core::SourceError> {
+    if avals.len() != 2 {
+        return Err(super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "dot_general requires two operands",
+        ));
+    }
+    let ((lhs_contracting, rhs_contracting), (lhs_batch, rhs_batch)) =
+        param_dimension_numbers(params)?;
+    let lhs_cmp = operand_comparison(avals[0])?;
+    let rhs_cmp = operand_comparison(avals[1])?;
+    let lhs_shape: Vec<usize> = lhs_cmp
+        .shape
+        .iter()
+        .map(|dim| usize::try_from(dim.clone()).unwrap_or(usize::MAX))
+        .collect();
+    let rhs_shape: Vec<usize> = rhs_cmp
+        .shape
+        .iter()
+        .map(|dim| usize::try_from(dim.clone()).unwrap_or(usize::MAX))
+        .collect();
+    let ndim_error = |name: &str, batch: &[usize], contracting: &[usize], rank: usize| {
+        super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "dot_general requires {name} dimension numbers to be nonnegative and less \
+                 than the number of axes of the {name} value, got {name}_batch of {batch:?} \
+                 and {name}_contracting of {contracting:?} for {name} of rank {rank}"
+            ),
+        )
+    };
+    for &dim in lhs_contracting.iter().chain(lhs_batch.iter()) {
+        if dim >= lhs_shape.len() {
+            return Err(ndim_error(
+                "lhs",
+                &lhs_batch,
+                &lhs_contracting,
+                lhs_shape.len(),
+            ));
+        }
+    }
+    for &dim in rhs_contracting.iter().chain(rhs_batch.iter()) {
+        if dim >= rhs_shape.len() {
+            return Err(ndim_error(
+                "rhs",
+                &rhs_batch,
+                &rhs_contracting,
+                rhs_shape.len(),
+            ));
+        }
+    }
+    if lhs_batch.len() != rhs_batch.len() {
+        return Err(super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "dot_general requires equal numbers of lhs_batch and rhs_batch dimensions, \
+                 got lhs_batch {lhs_batch:?} and rhs_batch {rhs_batch:?}."
+            ),
+        ));
+    }
+    let distinct = |values: &[usize]| {
+        let mut set = std::collections::HashSet::new();
+        values.iter().all(|value| set.insert(*value))
+    };
+    for (name, values) in [
+        ("lhs batch", &lhs_batch),
+        ("rhs batch", &rhs_batch),
+        ("lhs contracting", &lhs_contracting),
+        ("rhs contracting", &rhs_contracting),
+    ] {
+        if !distinct(values) {
+            return Err(super::super::core::SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!("dot_general requires {name} dimensions to be distinct, got {values:?}."),
+            ));
+        }
+    }
+    if lhs_batch.iter().any(|dim| lhs_contracting.contains(dim)) {
+        return Err(super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "dot_general requires lhs batch dimensions to be disjoint from contracting \
+                 dimensions, got lhs_batch {lhs_batch:?} and lhs_contracting {lhs_contracting:?}."
+            ),
+        ));
+    }
+    if rhs_batch.iter().any(|dim| rhs_contracting.contains(dim)) {
+        return Err(super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "dot_general requires rhs batch dimensions to be disjoint from contracting \
+                 dimensions, got rhs_batch {rhs_batch:?} and rhs_contracting {rhs_contracting:?}."
+            ),
+        ));
+    }
+    let lhs_batch_shape: Vec<usize> = lhs_batch.iter().map(|dim| lhs_shape[*dim]).collect();
+    let rhs_batch_shape: Vec<usize> = rhs_batch.iter().map(|dim| rhs_shape[*dim]).collect();
+    if lhs_batch_shape != rhs_batch_shape {
+        return Err(super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "dot_general requires lhs batch dimensions and rhs batch dimensions to have \
+                 the same shape, got {lhs_batch_shape:?} and {rhs_batch_shape:?}."
+            ),
+        ));
+    }
+    let lhs_contract_shape: Vec<usize> =
+        lhs_contracting.iter().map(|dim| lhs_shape[*dim]).collect();
+    let rhs_contract_shape: Vec<usize> =
+        rhs_contracting.iter().map(|dim| rhs_shape[*dim]).collect();
+    if lhs_contract_shape != rhs_contract_shape {
+        return Err(super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "dot_general requires contracting dimensions to have the same shape, got \
+                 {lhs_contract_shape:?} and {rhs_contract_shape:?}."
+            ),
+        ));
+    }
+    let mut result_shape = lhs_batch_shape;
+    for (dim, size) in lhs_shape.iter().enumerate() {
+        if !lhs_contracting.contains(&dim) && !lhs_batch.contains(&dim) {
+            result_shape.push(*size);
+        }
+    }
+    for (dim, size) in rhs_shape.iter().enumerate() {
+        if !rhs_contracting.contains(&dim) && !rhs_batch.contains(&dim) {
+            result_shape.push(*size);
+        }
+    }
+    let dtype = dot_general_result_dtype(lhs_cmp.dtype, rhs_cmp.dtype)?;
+    Ok(shaped_with(
+        &lhs_cmp,
+        result_shape.iter().map(|dim| BigInt::from(*dim)).collect(),
+        dtype,
+        lhs_cmp.weak_type && rhs_cmp.weak_type,
+    ))
+}
+
+/// Source `dot_general_p`.
+pub fn dot_general_p() -> &'static PrimitiveRef {
+    static DOT_GENERAL_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("dot_general");
+        primitive.def_abstract_eval(Arc::new(|args, params| {
+            let avals: Vec<&AbstractValueRef> = args
+                .iter()
+                .map(|arg| {
+                    arg.downcast_ref::<AbstractValueRef>().ok_or_else(|| {
+                        CoreIrError::Source(super::super::core::SourceError::new(
+                            super::super::core::SourceErrorClass::TypeError,
+                            "dot_general abstract evaluation requires operand avals",
+                        ))
+                    })
+                })
+                .collect::<Result<_, _>>()?;
+            let out = dot_general_abstract_eval(&avals, params).map_err(CoreIrError::Source)?;
+            Ok(Arc::new(out) as CoreIrValue)
+        }));
+        PrimitiveRef::new(primitive)
+    });
+    &DOT_GENERAL_P
+}
+
+fn dimension_numbers_value(dims: &DotDimensionNumbers) -> super::super::core::CoreIrValue {
+    let pair = |lhs: &[usize], rhs: &[usize]| {
+        Arc::new(super::super::tree_util::PyTreeTuple(vec![
+            usizes(lhs),
+            usizes(rhs),
+        ])) as super::super::core::CoreIrValue
+    };
+    Arc::new(super::super::tree_util::PyTreeTuple(vec![
+        pair(&dims.0.0, &dims.0.1),
+        pair(&dims.1.0, &dims.1.1),
+    ])) as super::super::core::CoreIrValue
+}
+
+fn host_aval(
+    value: &super::super::core::CoreIrValue,
+) -> Result<AbstractValueRef, super::super::core::CoreIrError> {
+    let array = super::eval::value_as_host_array(value)?;
+    Ok(AbstractValueRef::new(super::super::core::ShapedArray::new(
+        array.shape().iter().map(|dim| BigInt::from(*dim)).collect(),
+        array.dtype(),
+        false,
+    )))
+}
+
+/// `lax.dot_general`.
+pub fn dot_general(
+    lhs: &super::super::core::CoreIrValue,
+    rhs: &super::super::core::CoreIrValue,
+    dimension_numbers: &DotDimensionNumbers,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    // Run the source shape/dtype rule first so eager callers see the same
+    // diagnostics as traced callers.
+    let params = host_params(vec![(
+        "dimension_numbers",
+        dimension_numbers_value(dimension_numbers),
+    )]);
+    let lhs_aval = host_aval(lhs)?;
+    let rhs_aval = host_aval(rhs)?;
+    dot_general_abstract_eval(&[&lhs_aval, &rhs_aval], &params)
+        .map_err(super::super::core::CoreIrError::Source)?;
+    bind_host(dot_general_p(), &[lhs.clone(), rhs.clone()], params)
+}
+
+/// `lax.dot` with the source's default dimension numbers for simple products.
+pub fn dot(
+    lhs: &super::super::core::CoreIrValue,
+    rhs: &super::super::core::CoreIrValue,
+    dimension_numbers: Option<&DotDimensionNumbers>,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let dims = match dimension_numbers {
+        Some(dims) => dims.clone(),
+        None => {
+            let lhs_rank = super::eval::host_shape(lhs)?;
+            let rhs_rank = super::eval::host_shape(rhs)?;
+            if !(1..=2).contains(&lhs_rank.len())
+                || !(1..=2).contains(&rhs_rank.len())
+                || lhs_rank[lhs_rank.len() - 1] != rhs_rank[0]
+            {
+                return Err(super::super::core::CoreIrError::Source(
+                    super::super::core::SourceError::new(
+                        super::super::core::SourceErrorClass::ValueError,
+                        format!(
+                            "jax.lax.dot: dimension_numbers must be specified when not \
+                             performing simple un-batched matrix-matrix, matrix-vector, or \
+                             vector-vector products; got lhs_shape={lhs_rank:?} rhs_shape={rhs_rank:?}"
+                        ),
+                    ),
+                ));
+            }
+            (
+                (vec![lhs_rank.len() - 1], vec![0]),
+                (Vec::new(), Vec::new()),
+            )
+        }
+    };
+    dot_general(lhs, rhs, &dims)
 }
