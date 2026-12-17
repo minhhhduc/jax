@@ -123,4 +123,13 @@ fn tracer_conversion_rejects_or_forces_once_with_original_error() {
     assert!(Arc::ptr_eq(&forced, &concrete));
     assert_eq!(force_calls.load(Ordering::SeqCst), 1);
     assert_eq!(accepted_provider.info_calls.load(Ordering::SeqCst), 0);
+    assert!(Arc::ptr_eq(
+        &jax::macros::_src::core::concrete_or_error!(
+            None::<fn(&CoreIrValue) -> Result<CoreIrValue, SourceError>>,
+            &tracer,
+            &accepted_provider,
+        )
+        .unwrap(),
+        &concrete,
+    ));
 }

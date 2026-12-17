@@ -249,11 +249,12 @@ pub fn ensure_str_tuple<'a>(x: impl Into<StrTupleInput<'a>>) -> Vec<String> {
     }
 }
 
-/// A source string value combines the source `str` classification with the
-/// fallible conversion protocol used only for rejected values.
-pub trait SourceStrValue: SourceStringValue + SourceStrProtocol {}
-
-impl<T> SourceStrValue for T where T: SourceStringValue + SourceStrProtocol {}
+/// A source string value combines source `str` classification with the
+/// fallible empty-format operation used for rejected values.
+pub trait SourceStrValue: SourceStringValue + SourceStrProtocol {
+    /// Source `f"{value}"`, which may differ from `str(value)`.
+    fn source_format_empty(&self) -> Result<String, SourceError>;
+}
 
 /// A narrow fallible iterable seam for `_ensure_str_tuple`.
 pub trait SourceStrIterable {
@@ -262,10 +263,32 @@ pub trait SourceStrIterable {
     fn source_iter(&self) -> Result<super::util::PyArgsMaskIter<'_, Self::Item>, SourceError>;
 }
 
-/// Typed scalar or iterable input for the source `_ensure_str_tuple` helper.
-pub enum EnsureStrTupleInput<'a, H> {
-    Scalar(H),
-    Iterable(&'a dyn SourceStrIterable<Item = H>),
+/// Provider-selected input for source `_ensure_str_tuple`.
+///
+/// The provider performs the source `isinstance(value, str)` decision before
+/// exposing either the original string handle or a lazy iterable. This keeps
+/// scalar strings, string subclasses, and non-string iterables distinct.
+pub trait EnsureStrTupleProvider<H> {
+    fn is_string(&self, value: &H) -> Result<bool, SourceError>;
+
+    fn ensure_string(&self, value: H) -> Result<H, SourceError>;
+
+    fn source_iter<'a>(
+        &'a self,
+        value: &'a H,
+    ) -> Result<super::util::PyArgsMaskIter<'a, H>, SourceError>;
+}
+
+/// Input to source `_ensure_str_tuple`; branch selection is provider-owned.
+pub struct EnsureStrTupleInput<'a, H> {
+    pub value: H,
+    pub provider: &'a dyn EnsureStrTupleProvider<H>,
+}
+
+impl<'a, H> EnsureStrTupleInput<'a, H> {
+    pub fn new(value: H, provider: &'a dyn EnsureStrTupleProvider<H>) -> Self {
+        Self { value, provider }
+    }
 }
 
 impl SourceStringValue for String {
@@ -278,6 +301,12 @@ impl SourceStringValue for String {
             repr: self.clone(),
             type_name: "<class 'str'>".to_owned(),
         })
+    }
+}
+
+impl SourceStrValue for String {
+    fn source_format_empty(&self) -> Result<String, SourceError> {
+        Ok(self.clone())
     }
 }
 
@@ -294,6 +323,12 @@ impl SourceStringValue for str {
     }
 }
 
+impl SourceStrValue for str {
+    fn source_format_empty(&self) -> Result<String, SourceError> {
+        Ok(self.to_owned())
+    }
+}
+
 /// Source `_ensure_str`: accepted strings and subclasses are returned without
 /// invoking the fallible conversion protocol.
 pub fn _ensure_str<H>(value: H) -> Result<H, SourceError>
@@ -304,7 +339,7 @@ where
     match value.deref().source_string_input() {
         SourceStringInput::ExactString(_) | SourceStringInput::StringSubclass(_) => Ok(value),
         SourceStringInput::None | SourceStringInput::Other => {
-            let rendered = value.deref().source_str()?;
+            let rendered = value.deref().source_format_empty()?;
             Err(SourceError::new(
                 SourceErrorClass::TypeError,
                 format!("argument is not a string: {rendered}"),
@@ -313,24 +348,18 @@ where
     }
 }
 
-/// Source `_ensure_str_tuple`, validating iterable values lazily in order.
-pub fn _ensure_str_tuple<'a, H>(input: EnsureStrTupleInput<'a, H>) -> Result<Vec<H>, SourceError>
-where
-    H: std::ops::Deref,
-    H::Target: SourceStrValue,
-{
-    match input {
-        EnsureStrTupleInput::Scalar(value) => Ok(vec![_ensure_str(value)?]),
-        EnsureStrTupleInput::Iterable(iterable) => {
-            let mut output = Vec::new();
-            for value in iterable.source_iter()? {
-                output.push(_ensure_str(value?)?);
-            }
-            Ok(output)
-        }
+/// Source `_ensure_str_tuple`, selecting the scalar/iterable branch first.
+pub fn _ensure_str_tuple<'a, H>(input: EnsureStrTupleInput<'a, H>) -> Result<Vec<H>, SourceError> {
+    let EnsureStrTupleInput { value, provider } = input;
+    if provider.is_string(&value)? {
+        return Ok(vec![provider.ensure_string(value)?]);
     }
+    let mut output = Vec::new();
+    for item in provider.source_iter(&value)? {
+        output.push(provider.ensure_string(item?)?);
+    }
+    Ok(output)
 }
-
 /// Ensure argnums are within `[-num_args, num_args)` and resolve negative indices.
 pub fn ensure_inbounds(
     allow_invalid: bool,

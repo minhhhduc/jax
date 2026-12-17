@@ -31,6 +31,7 @@ macro_rules! is_concrete {
 
 #[macro_export]
 macro_rules! concrete_or_error {
+    ($force:expr, $value:expr, $provider:expr $(,)?) => {{ $crate::_src::core::concrete_or_error($force, $value, "", $provider) }};
     ($force:expr, $value:expr, $context:expr, $provider:expr $(,)?) => {{ $crate::_src::core::concrete_or_error($force, $value, $context, $provider) }};
 }
 

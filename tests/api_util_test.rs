@@ -6,15 +6,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use indexmap::IndexMap;
+use jax::_src::api_util::SourceStrValue;
 use jax::_src::api_util::{
     _assert_no_intersection, _ensure_index, _ensure_str, _ensure_str_tuple, _non_static_arg_names,
     _validate_argnames, _validate_argnums, EnsureIndexInput, EnsureIndexOperations,
-    EnsureIndexResult, EnsureStrTupleInput, FunctionSignature, HashableWithStrictTypeEquality,
-    InternalFloatingPointError, ParameterKind, ParameterSpec, SourceStrIterable, WrapHashably,
-    api_hook, argnums_partial, argnums_partial2, debug_info, donation_vector, ensure_inbounds,
-    ensure_index_tuple, ensure_str_tuple, flat_out_axes, flatten_axes, flatten_fun,
-    flatten_fun_nokwargs, infer_argnums_and_argnames, prepend_static_args, rebase_donate_argnums,
-    resolve_argnums,
+    EnsureIndexResult, EnsureStrTupleInput, EnsureStrTupleProvider, FunctionSignature,
+    HashableWithStrictTypeEquality, InternalFloatingPointError, ParameterKind, ParameterSpec,
+    SourceStrIterable, WrapHashably, api_hook, argnums_partial, argnums_partial2, debug_info,
+    donation_vector, ensure_inbounds, ensure_index_tuple, ensure_str_tuple, flat_out_axes,
+    flatten_axes, flatten_fun, flatten_fun_nokwargs, infer_argnums_and_argnames,
+    prepend_static_args, rebase_donate_argnums, resolve_argnums,
 };
 use jax::_src::config::{
     ConfigParseError, SourceStringInput, SourceStringValue, SourceValueDiagnostic,
@@ -168,6 +169,18 @@ impl SourceStringValue for EnsureStrProbe {
     }
 }
 
+impl SourceStrValue for EnsureStrProbe {
+    fn source_format_empty(&self) -> Result<String, SourceError> {
+        if self.fail_str {
+            Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "probe str failed",
+            ))
+        } else {
+            Ok(self.text.clone())
+        }
+    }
+}
 impl SourceStrProtocol for EnsureStrProbe {
     fn source_str(&self) -> Result<String, jax::_src::core::SourceError> {
         self.str_calls.fetch_add(1, Ordering::SeqCst);
@@ -182,12 +195,13 @@ impl SourceStrProtocol for EnsureStrProbe {
     }
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 enum ProbeSequenceItem {
     Value(Arc<EnsureStrProbe>),
     IterationError,
 }
 
+#[derive(Debug)]
 struct EnsureStrSequence {
     items: Vec<ProbeSequenceItem>,
 }
@@ -208,6 +222,92 @@ impl SourceStrIterable for EnsureStrSequence {
     }
 }
 
+#[derive(Debug)]
+struct FormatProbe {
+    format: &'static str,
+    string: &'static str,
+    fail_format: bool,
+}
+
+impl SourceStringValue for FormatProbe {
+    fn source_string_input(&self) -> SourceStringInput<'_> {
+        SourceStringInput::Other
+    }
+
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError> {
+        Ok(SourceValueDiagnostic {
+            repr: "format-probe".to_owned(),
+            type_name: "<class 'FormatProbe'>".to_owned(),
+        })
+    }
+}
+
+impl SourceStrProtocol for FormatProbe {
+    fn source_str(&self) -> Result<String, SourceError> {
+        Ok(self.string.to_owned())
+    }
+}
+
+impl SourceStrValue for FormatProbe {
+    fn source_format_empty(&self) -> Result<String, SourceError> {
+        if self.fail_format {
+            Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "format failed",
+            ))
+        } else {
+            Ok(self.format.to_owned())
+        }
+    }
+}
+
+#[derive(Debug)]
+enum TupleValue {
+    Probe(Arc<EnsureStrProbe>),
+    Sequence(Arc<EnsureStrSequence>),
+}
+
+struct TupleProvider;
+
+impl EnsureStrTupleProvider<TupleValue> for TupleProvider {
+    fn is_string(&self, value: &TupleValue) -> Result<bool, SourceError> {
+        Ok(matches!(
+            value,
+            TupleValue::Probe(probe)
+                if matches!(
+                    probe.source_string_input(),
+                    SourceStringInput::ExactString(_) | SourceStringInput::StringSubclass(_)
+                )
+        ))
+    }
+
+    fn ensure_string(&self, value: TupleValue) -> Result<TupleValue, SourceError> {
+        match value {
+            TupleValue::Probe(probe) => _ensure_str(probe).map(TupleValue::Probe),
+            TupleValue::Sequence(_) => Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "sequence is not a string",
+            )),
+        }
+    }
+
+    fn source_iter<'a>(
+        &'a self,
+        value: &'a TupleValue,
+    ) -> Result<PyArgsMaskIter<'a, TupleValue>, SourceError> {
+        match value {
+            TupleValue::Sequence(sequence) => Ok(Box::new(
+                sequence
+                    .source_iter()?
+                    .map(|item| item.map(TupleValue::Probe)),
+            )),
+            TupleValue::Probe(_) => Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "probe is not iterable",
+            )),
+        }
+    }
+}
 fn leaf_i64(v: &CoreIrValue) -> i64 {
     *(&**v as &dyn Any).downcast_ref::<i64>().unwrap()
 }
@@ -345,6 +445,23 @@ fn source_ensure_index_concretizes_before_index_and_falls_back_lazily() {
 }
 #[test]
 fn source_ensure_str_classifies_lazily_and_short_circuits_iteration() {
+    let formatted = FormatProbe {
+        format: "formatted value",
+        string: "string value",
+        fail_format: false,
+    };
+    assert_eq!(
+        _ensure_str(&formatted).unwrap_err().message,
+        "argument is not a string: formatted value"
+    );
+    let format_failure = FormatProbe {
+        format: "ignored",
+        string: "wrong fallback",
+        fail_format: true,
+    };
+    let error = _ensure_str(&format_failure).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::TypeError);
+    assert_eq!(error.message, "format failed");
     let exact_calls = Arc::new(AtomicUsize::new(0));
     let exact = EnsureStrProbe {
         text: "exact".to_owned(),
@@ -384,7 +501,7 @@ fn source_ensure_str_classifies_lazily_and_short_circuits_iteration() {
         rejected_error.message,
         "argument is not a string: converted"
     );
-    assert_eq!(rejected_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(rejected_calls.load(Ordering::SeqCst), 0);
 
     let failing = EnsureStrProbe {
         text: "failure".to_owned(),
@@ -413,9 +530,12 @@ fn source_ensure_str_classifies_lazily_and_short_circuits_iteration() {
         ],
     };
     assert_eq!(
-        _ensure_str_tuple(EnsureStrTupleInput::Iterable(&sequence))
-            .unwrap_err()
-            .message,
+        _ensure_str_tuple(EnsureStrTupleInput::new(
+            TupleValue::Sequence(Arc::new(sequence)),
+            &TupleProvider
+        ))
+        .unwrap_err()
+        .message,
         "probe str failed"
     );
     assert_eq!(later_calls.load(Ordering::SeqCst), 0);
@@ -424,17 +544,32 @@ fn source_ensure_str_classifies_lazily_and_short_circuits_iteration() {
     let successful_sequence = EnsureStrSequence {
         items: vec![ProbeSequenceItem::Value(Arc::clone(&subclass_handle))],
     };
-    let returned = _ensure_str_tuple(EnsureStrTupleInput::Iterable(&successful_sequence)).unwrap();
-    assert!(Arc::ptr_eq(&returned[0], &subclass_handle));
+    let returned = _ensure_str_tuple(EnsureStrTupleInput::new(
+        TupleValue::Sequence(Arc::new(successful_sequence)),
+        &TupleProvider,
+    ))
+    .unwrap();
+    match &returned[0] {
+        TupleValue::Probe(handle) => assert!(Arc::ptr_eq(handle, &subclass_handle)),
+        TupleValue::Sequence(_) => panic!("string iterable item remained a sequence"),
+    }
 
-    let scalar_returned = _ensure_str_tuple(EnsureStrTupleInput::Scalar(&subclass)).unwrap();
-    assert_eq!(scalar_returned[0].text.as_ptr(), subclass.text.as_ptr());
+    let scalar_returned = _ensure_str_tuple(EnsureStrTupleInput::new(
+        TupleValue::Probe(Arc::clone(&subclass_handle)),
+        &TupleProvider,
+    ))
+    .unwrap();
+    match &scalar_returned[0] {
+        TupleValue::Probe(handle) => assert!(Arc::ptr_eq(handle, &subclass_handle)),
+        TupleValue::Sequence(_) => panic!("scalar string became a sequence"),
+    }
 
     let iteration_error = EnsureStrSequence {
         items: vec![ProbeSequenceItem::IterationError],
     };
-    let error = jax::macros::_src::api_util::_ensure_str_tuple!(EnsureStrTupleInput::Iterable(
-        &iteration_error
+    let error = jax::macros::_src::api_util::_ensure_str_tuple!(EnsureStrTupleInput::new(
+        TupleValue::Sequence(Arc::new(iteration_error)),
+        &TupleProvider,
     ))
     .unwrap_err();
     assert_eq!(error.class, SourceErrorClass::TypeError);
