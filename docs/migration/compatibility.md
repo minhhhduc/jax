@@ -49,6 +49,9 @@ case types from `partial_eval.py` in `src/_src/interpreters/partial_eval.rs`.
 - `save_from_both_policies` is provided as a policy, and the checked form
   `try_save_from_both_policies` reproduces the source ValueError when a composed
   policy returns a non-boolean decision.
+- `remat_p` exposes its jaxpr output avals and positional effects, and the host
+  seam evaluates the stored jaxpr (`prevent_cse`, `differentiated`, and the
+  policy are carried as params, with policies wrapped in `RematPolicyValue`).
 - `name_p` is an identity primitive whose `name` parameter is a Rust `String`;
   `checkpoint_name`/`checkpoint_name_fwd` bind it through the host seam, and
   `install_name_rules` registers the source `name_jvp`/`name_batcher` rules

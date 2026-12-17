@@ -328,3 +328,95 @@ pub fn install_name_rules() {
         );
     });
 }
+
+// ---------------------------------------------------------------------------
+// remat primitive
+// ---------------------------------------------------------------------------
+
+use super::core::{Jaxpr, JaxprTuple};
+
+/// Wrapper making a [`RematPolicy`] storable in primitive params.
+#[derive(Clone)]
+pub struct RematPolicyValue(pub RematPolicy);
+
+/// Source `remat_p`: re-executes a jaxpr at runtime.
+pub fn remat_p() -> &'static PrimitiveRef {
+    static REMAT_P: std::sync::LazyLock<PrimitiveRef> = std::sync::LazyLock::new(|| {
+        let primitive = Primitive::new("remat");
+        primitive.set_multiple_results(true);
+        primitive.def_effectful_abstract_eval(Arc::new(|_args, params| {
+            let jaxpr = params
+                .read()
+                .expect("JaxprParams lock poisoned")
+                .get("jaxpr")
+                .and_then(|value| value.downcast_ref::<Jaxpr>().cloned())
+                .ok_or_else(|| {
+                    CoreIrError::Source(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        "remat requires a jaxpr parameter",
+                    ))
+                })?;
+            let out_avals: Vec<super::core::AbstractValueRef> = jaxpr
+                .outvars()
+                .read()
+                .expect("Jaxpr outvars lock poisoned")
+                .iter()
+                .map(super::core::Atom::aval)
+                .collect();
+            let effects = super::core::positional_effects(&jaxpr);
+            Ok(Arc::new(JaxprTuple::new(vec![
+                Arc::new(out_avals) as CoreIrValue,
+                Arc::new(effects) as CoreIrValue,
+            ])) as CoreIrValue)
+        }));
+        PrimitiveRef::new(primitive)
+    });
+    &REMAT_P
+}
+
+/// Source `_remat_bind` for the Rust parameter representation.
+#[allow(clippy::too_many_arguments)]
+pub fn remat_bind(
+    args: &[CoreIrValue],
+    jaxpr: Jaxpr,
+    prevent_cse: bool,
+    differentiated: bool,
+    policy: Option<RematPolicy>,
+    parent: Option<&CoreIrValue>,
+    provider: &dyn super::interpreters::ad::AdProvider,
+) -> Result<CoreIrValue, CoreIrError> {
+    let mut map = indexmap::IndexMap::new();
+    map.insert("jaxpr".to_owned(), Arc::new(jaxpr) as CoreIrValue);
+    map.insert(
+        "prevent_cse".to_owned(),
+        Arc::new(prevent_cse) as CoreIrValue,
+    );
+    map.insert(
+        "differentiated".to_owned(),
+        Arc::new(differentiated) as CoreIrValue,
+    );
+    let policy = policy.unwrap_or_else(nothing_saveable);
+    map.insert(
+        "policy".to_owned(),
+        Arc::new(RematPolicyValue(policy)) as CoreIrValue,
+    );
+    super::interpreters::ad::bind_primitive_with_parent(
+        parent,
+        remat_p(),
+        args,
+        &Arc::new(std::sync::RwLock::new(map)),
+        provider,
+    )
+}
+
+/// Read the `policy` param, defaulting to `nothing_saveable` like the source
+/// `remat_partial_eval`.
+pub fn param_remat_policy(params: &JaxprParams) -> RematPolicy {
+    params
+        .read()
+        .expect("JaxprParams lock poisoned")
+        .get("policy")
+        .and_then(|value| value.downcast_ref::<RematPolicyValue>().cloned())
+        .map(|value| value.0)
+        .unwrap_or_else(nothing_saveable)
+}

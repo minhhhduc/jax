@@ -575,6 +575,32 @@ fn eval_lax_primitive(
             require_args(arrays, 3, name)?;
             single(reference::clamp(&arrays[0], &arrays[1], &arrays[2]).map_err(host_error)?)
         }
+        "remat" => {
+            let jaxpr = params
+                .read()
+                .expect("JaxprParams lock poisoned")
+                .get("jaxpr")
+                .and_then(|value| value.downcast_ref::<super::super::core::Jaxpr>().cloned())
+                .ok_or_else(|| provider_error("remat requires a jaxpr parameter"))?;
+            let consts = jaxpr
+                .consts()
+                .read()
+                .expect("Jaxpr consts lock poisoned")
+                .clone();
+            let values: Vec<CoreIrValue> = arrays
+                .iter()
+                .cloned()
+                .map(|array| Arc::new(array) as CoreIrValue)
+                .collect();
+            let mut provider = HostArrayEvalProvider;
+            let outs =
+                super::super::core::eval_jaxpr(&jaxpr, &consts, &values, false, &mut provider)
+                    .map_err(|error| match error {
+                        super::super::core::JaxprError::Core(error) => error,
+                        other => provider_error(other.to_string()),
+                    })?;
+            Ok(EvalOutput::Multiple(outs))
+        }
         "name" => {
             require_args(arrays, 1, name)?;
             single(arrays[0].clone())

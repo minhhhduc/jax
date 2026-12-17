@@ -265,3 +265,90 @@ fn checkpoint_name_is_identity_and_names_follow_policies() {
     install_name_rules();
     install_name_rules();
 }
+
+#[test]
+fn remat_primitive_exposes_jaxpr_avals_and_runs_the_jaxpr() {
+    use jax::_src::ad_checkpoint::remat_p;
+    use jax::_src::core::{
+        Atom, Effects, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext, JaxprEqnContextProvider,
+        JaxprTuple, ShapedArray, Var, new_jaxpr_eqn, primitive_ref,
+    };
+    use jax::_src::lax::eval::eval_primitive_host;
+    use jax::_src::source_info_util::new_source_info;
+
+    struct Ctx;
+    impl JaxprEqnContextProvider for Ctx {
+        fn current_xla_metadata(
+            &self,
+        ) -> Result<Option<Vec<(String, CoreIrValue)>>, jax::_src::core::SourceError> {
+            Ok(None)
+        }
+        fn jaxpr_eqn_ctx_values(&self) -> Result<Vec<CoreIrValue>, jax::_src::core::SourceError> {
+            Ok(Vec::new())
+        }
+    }
+    impl JaxprConstructionRuntime for Ctx {
+        fn enable_checks(&self) -> bool {
+            false
+        }
+    }
+
+    let aval = AbstractValueRef::new(ShapedArray::new(vec![], DType::Float32, false));
+    let x = Var::new(aval.clone());
+    let y = Var::new(aval.clone());
+    let jaxpr = Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![x.clone()],
+        vec![Atom::Var(y.clone())],
+        vec![new_jaxpr_eqn(
+            vec![Atom::Var(x.clone()), Atom::Var(x)],
+            vec![y],
+            primitive_ref(&primitive("mul")),
+            JaxprParams::default(),
+            Effects::new(),
+            Some(new_source_info()),
+            JaxprEqnContext::new(&Ctx).unwrap(),
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+
+    let mut map = IndexMap::new();
+    map.insert("jaxpr".to_owned(), Arc::new(jaxpr.clone()) as CoreIrValue);
+    let remat_params = Arc::new(RwLock::new(map));
+
+    // Abstract evaluation exposes the jaxpr output avals and positional effects.
+    let out = remat_p()
+        .as_primitive()
+        .unwrap()
+        .abstract_eval(&[Arc::new(aval) as CoreIrValue], &remat_params)
+        .unwrap();
+    let pair = out.downcast_ref::<JaxprTuple>().unwrap();
+    let items = pair.items().to_vec();
+    let avals = items[0].downcast_ref::<Vec<AbstractValueRef>>().unwrap();
+    assert_eq!(avals.len(), 1);
+    assert_eq!(avals[0].comparison().unwrap().shape, Vec::<BigInt>::new());
+    let effects = items[1].downcast_ref::<Effects>().unwrap();
+    assert!(effects.is_empty());
+
+    // Host execution evaluates the stored jaxpr.
+    let input: CoreIrValue = Arc::new(jax::_src::host_array::HostArray::from_vec_f32(vec![3.0]));
+    let outs = eval_primitive_host(
+        remat_p(),
+        std::slice::from_ref(&input),
+        remat_params.clone(),
+    )
+    .unwrap();
+    assert_eq!(outs.len(), 1);
+    let host = outs[0]
+        .downcast_ref::<jax::_src::host_array::HostArray>()
+        .unwrap();
+    match host.storage() {
+        jax::_src::host_array::HostStorage::F32(values) => assert_eq!(values, &vec![9.0]),
+        other => panic!("expected f32 storage, got {other:?}"),
+    }
+}
