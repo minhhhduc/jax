@@ -463,6 +463,55 @@ fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
     assert_eq!(type_error.3, "their Python types differ");
     assert!(calls.get() > 0);
 
+    #[derive(Clone, Debug)]
+    struct FailNode;
+    let flatten_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let calls_for_flatten = Arc::clone(&flatten_calls);
+    register_pytree_node(
+        TypeId::of::<FailNode>(),
+        "FailNode",
+        Arc::new(move |_| {
+            let call = calls_for_flatten.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            if call >= 2 {
+                Err(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    "late failing flatten",
+                ))
+            } else {
+                Ok((Vec::new(), PyTreeAuxValue::none()))
+            }
+        }),
+        Arc::new(|_, _| Ok(val(FailNode))),
+        None,
+    );
+    let seen_fail_node = std::cell::Cell::new(0);
+    let late_callback = |value: &PyTreeValue| {
+        if (&**value as &dyn std::any::Any).is::<FailNode>() {
+            let seen = seen_fail_node.get();
+            seen_fail_node.set(seen + 1);
+            return seen == 0;
+        }
+        false
+    };
+    let left_with_late_error = val(PyTreeTuple(vec![
+        val(PyTreeList(vec![val(1_i32)])),
+        val(FailNode),
+    ]));
+    let right_with_late_error = val(PyTreeTuple(vec![
+        val(PyTreeList(vec![val(1_i32), val(2_i32)])),
+        val(FailNode),
+    ]));
+    let mut late = equality_errors(
+        &left_with_late_error,
+        &right_with_late_error,
+        Some(&late_callback),
+    );
+    assert!(late.next().unwrap().is_ok());
+    assert_eq!(
+        late.next().unwrap().unwrap_err().message(),
+        "late failing flatten"
+    );
+    assert!(late.next().is_none());
     let left_td = tree_structure(&left, None).unwrap();
     let right_td = tree_structure(&right, None).unwrap();
     let from_treedef = equality_errors_pytreedef(&left_td, &right_td)
