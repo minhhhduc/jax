@@ -21,6 +21,10 @@ fn shape_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn type_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
+}
+
 fn parameter(name: &str, value: CoreIrValue) -> (String, CoreIrValue) {
     (name.to_owned(), value)
 }
@@ -152,7 +156,7 @@ pub fn logaddexp(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIr
     ];
     let config = dtype_config();
     let (dtype, _) = dtypes::lattice_builtin_result_type(&config, &inputs)
-        .map_err(|error| shape_error(error.to_string()))?;
+        .map_err(|error| type_error(error.to_string()))?;
     let dtype = dtypes::canonicalize_dtype(&config, dtypes::to_inexact_dtype(dtype));
     let left = left
         .cast(dtype)
