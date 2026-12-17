@@ -3,25 +3,105 @@ use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use indexmap::IndexMap;
 use jax::_src::api_util::{
-    _assert_no_intersection, _non_static_arg_names, _validate_argnames, _validate_argnums,
-    FunctionSignature, HashableWithStrictTypeEquality, InternalFloatingPointError, ParameterKind,
-    ParameterSpec, WrapHashably, api_hook, argnums_partial, argnums_partial2, debug_info,
+    _assert_no_intersection, _ensure_str, _ensure_str_tuple, _non_static_arg_names,
+    _validate_argnames, _validate_argnums, EnsureStrTupleInput, FunctionSignature,
+    HashableWithStrictTypeEquality, InternalFloatingPointError, ParameterKind, ParameterSpec,
+    SourceStrIterable, WrapHashably, api_hook, argnums_partial, argnums_partial2, debug_info,
     donation_vector, ensure_inbounds, ensure_index_tuple, ensure_str_tuple, flat_out_axes,
     flatten_axes, flatten_fun, flatten_fun_nokwargs, infer_argnums_and_argnames,
     prepend_static_args, rebase_donate_argnums, resolve_argnums,
 };
+use jax::_src::config::{
+    ConfigParseError, SourceStringInput, SourceStringValue, SourceValueDiagnostic,
+};
 use jax::_src::core::{CoreIrValue, JaxprTuple, SourceErrorClass};
 use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
 use jax::_src::tree_util::{PyTreeDef, PyTreeDict, PyTreeNone, PyTreeTuple, tree_flatten};
+use jax::_src::util::{PyArgsMaskIter, SourceStrProtocol};
 use num_bigint::BigInt;
 
 fn hash_of<T: Hash>(v: &T) -> u64 {
     let mut h = DefaultHasher::new();
     v.hash(&mut h);
     h.finish()
+}
+
+#[derive(Clone, Copy, Debug)]
+enum ProbeKind {
+    Exact,
+    Subclass,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+struct EnsureStrProbe {
+    text: String,
+    kind: ProbeKind,
+    str_calls: Arc<AtomicUsize>,
+    diagnostic_calls: Arc<AtomicUsize>,
+    fail_str: bool,
+}
+
+impl SourceStringValue for EnsureStrProbe {
+    fn source_string_input(&self) -> SourceStringInput<'_> {
+        match self.kind {
+            ProbeKind::Exact => SourceStringInput::ExactString(&self.text),
+            ProbeKind::Subclass => SourceStringInput::StringSubclass(&self.text),
+            ProbeKind::Other => SourceStringInput::Other,
+        }
+    }
+
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError> {
+        self.diagnostic_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(SourceValueDiagnostic {
+            repr: self.text.clone(),
+            type_name: "<class 'Probe'>".to_owned(),
+        })
+    }
+}
+
+impl SourceStrProtocol for EnsureStrProbe {
+    fn source_str(&self) -> Result<String, jax::_src::core::SourceError> {
+        self.str_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_str {
+            Err(jax::_src::core::SourceError::new(
+                SourceErrorClass::TypeError,
+                "probe str failed",
+            ))
+        } else {
+            Ok(self.text.clone())
+        }
+    }
+}
+
+#[derive(Clone)]
+enum ProbeSequenceItem {
+    Value(Arc<EnsureStrProbe>),
+    IterationError,
+}
+
+struct EnsureStrSequence {
+    items: Vec<ProbeSequenceItem>,
+}
+
+impl SourceStrIterable for EnsureStrSequence {
+    type Item = Arc<EnsureStrProbe>;
+
+    fn source_iter(&self) -> Result<PyArgsMaskIter<'_, Self::Item>, jax::_src::core::SourceError> {
+        Ok(Box::new(self.items.iter().cloned().map(
+            |item| match item {
+                ProbeSequenceItem::Value(value) => Ok(value),
+                ProbeSequenceItem::IterationError => Err(jax::_src::core::SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "probe is not iterable",
+                )),
+            },
+        )))
+    }
 }
 
 fn leaf_i64(v: &CoreIrValue) -> i64 {
@@ -46,6 +126,104 @@ fn ensure_helpers_and_inbounds_work() {
     let err = ensure_inbounds(false, 2, &[2]).unwrap_err();
     assert_eq!(err.class, SourceErrorClass::ValueError);
     assert!(err.message.contains("len(args) == 2"));
+}
+
+#[test]
+fn source_ensure_str_classifies_lazily_and_short_circuits_iteration() {
+    let exact_calls = Arc::new(AtomicUsize::new(0));
+    let exact = EnsureStrProbe {
+        text: "exact".to_owned(),
+        kind: ProbeKind::Exact,
+        str_calls: Arc::clone(&exact_calls),
+        diagnostic_calls: Arc::new(AtomicUsize::new(0)),
+        fail_str: true,
+    };
+    let exact_result = _ensure_str(&exact).unwrap();
+    assert!(std::ptr::eq(exact_result, &exact));
+    assert_eq!(exact_calls.load(Ordering::SeqCst), 0);
+    let macro_exact = jax::macros::_src::api_util::_ensure_str!(&exact).unwrap();
+    assert_eq!(macro_exact.text.as_ptr(), exact.text.as_ptr());
+
+    let subclass_calls = Arc::new(AtomicUsize::new(0));
+    let subclass = EnsureStrProbe {
+        text: "subclass".to_owned(),
+        kind: ProbeKind::Subclass,
+        str_calls: Arc::clone(&subclass_calls),
+        diagnostic_calls: Arc::new(AtomicUsize::new(0)),
+        fail_str: true,
+    };
+    let subclass_result = _ensure_str(&subclass).unwrap();
+    assert_eq!(subclass_result.text.as_ptr(), subclass.text.as_ptr());
+    assert_eq!(subclass_calls.load(Ordering::SeqCst), 0);
+
+    let rejected_calls = Arc::new(AtomicUsize::new(0));
+    let rejected = EnsureStrProbe {
+        text: "converted".to_owned(),
+        kind: ProbeKind::Other,
+        str_calls: Arc::clone(&rejected_calls),
+        diagnostic_calls: Arc::new(AtomicUsize::new(0)),
+        fail_str: false,
+    };
+    let rejected_error = _ensure_str(&rejected).unwrap_err();
+    assert_eq!(
+        rejected_error.message,
+        "argument is not a string: converted"
+    );
+    assert_eq!(rejected_calls.load(Ordering::SeqCst), 1);
+
+    let failing = EnsureStrProbe {
+        text: "failure".to_owned(),
+        kind: ProbeKind::Other,
+        str_calls: Arc::new(AtomicUsize::new(0)),
+        diagnostic_calls: Arc::new(AtomicUsize::new(0)),
+        fail_str: true,
+    };
+    assert_eq!(
+        _ensure_str(&failing).unwrap_err().message,
+        "probe str failed"
+    );
+
+    let later_calls = Arc::new(AtomicUsize::new(0));
+    let sequence = EnsureStrSequence {
+        items: vec![
+            ProbeSequenceItem::Value(Arc::new(exact.clone())),
+            ProbeSequenceItem::Value(Arc::new(failing)),
+            ProbeSequenceItem::Value(Arc::new(EnsureStrProbe {
+                text: "later".to_owned(),
+                kind: ProbeKind::Exact,
+                str_calls: Arc::clone(&later_calls),
+                diagnostic_calls: Arc::new(AtomicUsize::new(0)),
+                fail_str: true,
+            })),
+        ],
+    };
+    assert_eq!(
+        _ensure_str_tuple(EnsureStrTupleInput::Iterable(&sequence))
+            .unwrap_err()
+            .message,
+        "probe str failed"
+    );
+    assert_eq!(later_calls.load(Ordering::SeqCst), 0);
+
+    let subclass_handle = Arc::new(subclass.clone());
+    let successful_sequence = EnsureStrSequence {
+        items: vec![ProbeSequenceItem::Value(Arc::clone(&subclass_handle))],
+    };
+    let returned = _ensure_str_tuple(EnsureStrTupleInput::Iterable(&successful_sequence)).unwrap();
+    assert!(Arc::ptr_eq(&returned[0], &subclass_handle));
+
+    let scalar_returned = _ensure_str_tuple(EnsureStrTupleInput::Scalar(&subclass)).unwrap();
+    assert_eq!(scalar_returned[0].text.as_ptr(), subclass.text.as_ptr());
+
+    let iteration_error = EnsureStrSequence {
+        items: vec![ProbeSequenceItem::IterationError],
+    };
+    let error = jax::macros::_src::api_util::_ensure_str_tuple!(EnsureStrTupleInput::Iterable(
+        &iteration_error
+    ))
+    .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::TypeError);
+    assert_eq!(error.message, "probe is not iterable");
 }
 
 #[test]
