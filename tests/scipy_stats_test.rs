@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
-use jax::scipy::stats::{bernoulli, expon, norm};
+use jax::scipy::stats::{bernoulli, binom, expon, norm};
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
     Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
@@ -153,4 +153,32 @@ fn nn_log1mexp_uses_the_stable_branches() {
     // Large x: log1p(-exp(-x)) stays finite and close to -exp(-x).
     assert!(out[2].is_finite());
     close(out[2], -(-50.0_f32).exp(), 1e-7);
+}
+
+#[test]
+fn binom_pmf_matches_reference_values() {
+    let n = scalar(5.0);
+    let p = scalar(0.5);
+    let loc = scalar(0.0);
+    let k = arr(vec![0.0, 2.0, 5.0, 5.5, 6.0, -1.0]);
+    let pmf = f32_data(&binom::pmf(&k, &n, &p, &loc).unwrap());
+    close(pmf[0], 1.0 / 32.0, 1e-6);
+    close(pmf[1], 10.0 / 32.0, 1e-6);
+    close(pmf[2], 1.0 / 32.0, 1e-6);
+    assert_eq!(pmf[3], 0.0);
+    assert_eq!(pmf[4], 0.0);
+    assert_eq!(pmf[5], 0.0);
+
+    let logpmf = f32_data(&binom::logpmf(&k, &n, &p, &loc).unwrap());
+    close(logpmf[1], (10.0_f32 / 32.0).ln(), 1e-6);
+    assert_eq!(logpmf[3], f32::NEG_INFINITY);
+
+    // loc shifts the support.
+    let shifted = f32_data(&binom::pmf(&arr(vec![3.0, 0.0]), &n, &p, &scalar(1.0)).unwrap());
+    close(shifted[0], 10.0 / 32.0, 1e-6);
+    assert_eq!(shifted[1], 0.0);
+
+    // n == 0, k == 0 has unit mass.
+    let degenerate = f32_data(&binom::pmf(&arr(vec![0.0]), &scalar(0.0), &p, &loc).unwrap());
+    close(degenerate[0], 1.0, 1e-6);
 }
