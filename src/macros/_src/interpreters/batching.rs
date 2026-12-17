@@ -89,6 +89,15 @@ macro_rules! batching_vectorized_batcher {
 }
 
 #[macro_export]
+macro_rules! batching_expand_dims_batcher {
+    ($prim:expr, $parent:expr, $args:expr, $dims:expr, $params:expr, $prov:expr $(,)?) => {{
+        $crate::_src::interpreters::batching::expand_dims_batcher(
+            $prim, $parent, $args, $dims, $params, $prov,
+        )
+    }};
+}
+
+#[macro_export]
 macro_rules! batching_batch_subtrace_2 {
     ($fun:expr, $parent:expr, $tag:expr, $axis_data:expr, $in_dims:expr, $in_vals:expr, $prov:expr $(,)?) => {{
         $crate::_src::interpreters::batching::batch_subtrace_2(
@@ -106,9 +115,9 @@ pub use crate::{
     batching__merge_bdims as _merge_bdims, batching__merge_bdims as merge_bdims,
     batching_batch_jaxpr as batch_jaxpr, batching_batch_jaxpr_axes as batch_jaxpr_axes,
     batching_batch_subtrace as batch_subtrace, batching_batch_subtrace_2 as batch_subtrace_2,
-    batching_defvectorized as defvectorized, batching_flatten_fun_for_vmap as flatten_fun_for_vmap,
-    batching_is_vmappable as is_vmappable, batching_make_iota as make_iota,
-    batching_register_vmappable as register_vmappable,
+    batching_defvectorized as defvectorized, batching_expand_dims_batcher as expand_dims_batcher,
+    batching_flatten_fun_for_vmap as flatten_fun_for_vmap, batching_is_vmappable as is_vmappable,
+    batching_make_iota as make_iota, batching_register_vmappable as register_vmappable,
     batching_unregister_vmappable as unregister_vmappable,
     batching_vectorized_batcher as vectorized_batcher,
 };
