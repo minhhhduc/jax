@@ -8,6 +8,8 @@ use indexmap::IndexMap;
 use num_bigint::BigInt;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
+use crate::python_compat::{IntegerParseError, parse_decimal_integer, python_repr};
+
 /// The xla_client compatibility version from the pinned JAX source.
 pub const XLA_CLIENT_VERSION: u32 = 525;
 
@@ -79,12 +81,12 @@ impl std::fmt::Display for PjrtGpuPluginOptionsError {
             Self::InvalidFloat { value } => write!(
                 formatter,
                 "could not convert string to float: {}",
-                python_quote(value)
+                python_repr(value)
             ),
             Self::InvalidInteger { value } => write!(
                 formatter,
                 "invalid literal for int() with base 10: {}",
-                python_quote(value)
+                python_repr(value)
             ),
             Self::IntegerDigitLimit { digits } => write!(
                 formatter,
@@ -197,51 +199,13 @@ where
 }
 
 fn parse_python_int(value: &str) -> Result<BigInt, PjrtGpuPluginOptionsError> {
-    let original = value.to_owned();
-    let value = value.trim_matches(is_python_whitespace);
-    let (negative, digits) = match value.as_bytes().first() {
-        Some(b'+') => (false, &value[1..]),
-        Some(b'-') => (true, &value[1..]),
-        _ => (false, value),
-    };
-    if digits.is_empty() {
-        return Err(PjrtGpuPluginOptionsError::InvalidInteger { value: original });
-    }
-    let mut normalized = String::with_capacity(digits.len());
-    let mut previous_digit = false;
-    for character in digits.chars() {
-        if character == '_' {
-            if !previous_digit {
-                return Err(PjrtGpuPluginOptionsError::InvalidInteger { value: original });
-            }
-            previous_digit = false;
-            continue;
+    parse_decimal_integer(value).map_err(|error| match error {
+        IntegerParseError::Invalid { value } => PjrtGpuPluginOptionsError::InvalidInteger { value },
+        IntegerParseError::DigitLimit { digits } => {
+            PjrtGpuPluginOptionsError::IntegerDigitLimit { digits }
         }
-        let Some(digit) = unicode_decimal_digit(character) else {
-            return Err(PjrtGpuPluginOptionsError::InvalidInteger { value: original });
-        };
-        normalized.push(char::from_digit(digit, 10).expect("decimal digit is below ten"));
-        previous_digit = true;
-    }
-    if !previous_digit {
-        return Err(PjrtGpuPluginOptionsError::InvalidInteger { value: original });
-    }
-    if normalized.chars().count() > 4300 {
-        return Err(PjrtGpuPluginOptionsError::IntegerDigitLimit {
-            digits: normalized.chars().count(),
-        });
-    }
-    let mut result = BigInt::parse_bytes(normalized.as_bytes(), 10).ok_or_else(|| {
-        PjrtGpuPluginOptionsError::InvalidInteger {
-            value: original.clone(),
-        }
-    })?;
-    if negative {
-        result = -result;
-    }
-    Ok(result)
+    })
 }
-
 fn parse_python_float(value: &str) -> Result<f64, PjrtGpuPluginOptionsError> {
     let original = value.to_owned();
     let mut normalized = String::with_capacity(value.len());
@@ -362,82 +326,6 @@ fn is_python_whitespace(character: char) -> bool {
             | '\u{202f}'
             | '\u{205f}'
             | '\u{3000}'
-    )
-}
-
-fn python_quote(value: &str) -> String {
-    let quote = if value.contains('\'') && !value.contains('"') {
-        '"'
-    } else {
-        '\''
-    };
-    let mut rendered = String::with_capacity(value.len() + 2);
-    rendered.push(quote);
-    for character in value.chars() {
-        match character {
-            '\\' => rendered.push_str("\\\\"),
-            '\n' => rendered.push_str("\\n"),
-            '\r' => rendered.push_str("\\r"),
-            '\t' => rendered.push_str("\\t"),
-            '\0' => rendered.push_str("\\x00"),
-            '\x07' => rendered.push_str("\\x07"),
-            '\x08' => rendered.push_str("\\x08"),
-            '\x0b' => rendered.push_str("\\x0b"),
-            '\x0c' => rendered.push_str("\\x0c"),
-            character if character == quote => {
-                rendered.push('\\');
-                rendered.push(character);
-            }
-            character if character.is_ascii_control() => {
-                use std::fmt::Write;
-                let _ = write!(rendered, "\\x{:02x}", character as u32);
-            }
-            character if !is_python_printable(character) => {
-                use std::fmt::Write;
-                let value = character as u32;
-                if value <= 0xff {
-                    let _ = write!(rendered, "\\x{:02x}", value);
-                } else if value <= 0xffff {
-                    let _ = write!(rendered, "\\u{:04x}", value);
-                } else {
-                    let _ = write!(rendered, "\\U{:08x}", value);
-                }
-            }
-            character => rendered.push(character),
-        }
-    }
-    rendered.push(quote);
-    rendered
-}
-
-fn is_python_printable(character: char) -> bool {
-    if character == ' ' {
-        return true;
-    }
-    matches!(
-        get_general_category(character),
-        GeneralCategory::UppercaseLetter
-            | GeneralCategory::LowercaseLetter
-            | GeneralCategory::TitlecaseLetter
-            | GeneralCategory::ModifierLetter
-            | GeneralCategory::OtherLetter
-            | GeneralCategory::NonspacingMark
-            | GeneralCategory::SpacingMark
-            | GeneralCategory::EnclosingMark
-            | GeneralCategory::DecimalNumber
-            | GeneralCategory::LetterNumber
-            | GeneralCategory::OtherNumber
-            | GeneralCategory::ConnectorPunctuation
-            | GeneralCategory::DashPunctuation
-            | GeneralCategory::OpenPunctuation
-            | GeneralCategory::ClosePunctuation
-            | GeneralCategory::InitialPunctuation
-            | GeneralCategory::FinalPunctuation
-            | GeneralCategory::OtherPunctuation
-            | GeneralCategory::CurrencySymbol
-            | GeneralCategory::ModifierSymbol
-            | GeneralCategory::MathSymbol
-            | GeneralCategory::OtherSymbol
     )
 }
 

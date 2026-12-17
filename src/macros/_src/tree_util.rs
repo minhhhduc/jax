@@ -62,11 +62,22 @@ macro_rules! tree_util_keystr {
     ($keys:expr, $simple:expr, $sep:expr $(,)?) => {{ $crate::_src::tree_util::keystr($keys, $simple, $sep) }};
 }
 
+#[macro_export]
+macro_rules! tree_util_equality_errors {
+    ($tree1:expr, $tree2:expr $(,)?) => {{ $crate::_src::tree_util::equality_errors($tree1, $tree2, None) }};
+    ($tree1:expr, $tree2:expr, $is_leaf:expr $(,)?) => {{ $crate::_src::tree_util::equality_errors($tree1, $tree2, $is_leaf) }};
+}
+
+#[macro_export]
+macro_rules! tree_util_equality_errors_pytreedef {
+    ($tree1:expr, $tree2:expr $(,)?) => {{ $crate::_src::tree_util::equality_errors_pytreedef($tree1, $tree2) }};
+}
 pub use crate::{
-    tree_util_keystr as keystr, tree_util_tree_broadcast as tree_broadcast,
-    tree_util_tree_flatten as tree_flatten, tree_util_tree_leaves as tree_leaves,
-    tree_util_tree_map as tree_map, tree_util_tree_structure as tree_structure,
-    tree_util_tree_transpose as tree_transpose, tree_util_tree_unflatten as tree_unflatten,
-    tree_util_treedef_children as treedef_children, tree_util_treedef_is_leaf as treedef_is_leaf,
-    tree_util_treedef_tuple as treedef_tuple,
+    tree_util_equality_errors as equality_errors,
+    tree_util_equality_errors_pytreedef as equality_errors_pytreedef, tree_util_keystr as keystr,
+    tree_util_tree_broadcast as tree_broadcast, tree_util_tree_flatten as tree_flatten,
+    tree_util_tree_leaves as tree_leaves, tree_util_tree_map as tree_map,
+    tree_util_tree_structure as tree_structure, tree_util_tree_transpose as tree_transpose,
+    tree_util_tree_unflatten as tree_unflatten, tree_util_treedef_children as treedef_children,
+    tree_util_treedef_is_leaf as treedef_is_leaf, tree_util_treedef_tuple as treedef_tuple,
 };

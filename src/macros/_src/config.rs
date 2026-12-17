@@ -245,6 +245,15 @@ macro_rules! bool_env_from {
 }
 
 #[macro_export]
+macro_rules! int_env {
+    ($varname:expr, $default:expr $(,)?) => {{ $crate::_src::config::int_env($varname, $default) }};
+}
+
+#[macro_export]
+macro_rules! int_env_from {
+    ($varname:expr, $default:expr, $lookup:expr $(,)?) => {{ $crate::_src::config::int_env_from($varname, $default, $lookup) }};
+}
+#[macro_export]
 macro_rules! parse_enum_class {
     ($value:expr $(,)?) => {{ $crate::_src::config::parse_enum_class($value) }};
 }
@@ -260,6 +269,15 @@ macro_rules! register_initial_states_from {
 }
 
 #[macro_export]
+macro_rules! register_export_states {
+    ($config:expr $(,)?) => {{ $crate::_src::config::register_export_states($config) }};
+}
+
+#[macro_export]
+macro_rules! register_export_states_from {
+    ($config:expr, $lookup:expr $(,)?) => {{ $crate::_src::config::register_export_states_from($config, $lookup) }};
+}
+#[macro_export]
 macro_rules! register_check_states {
     ($config:expr $(,)?) => {{ $crate::_src::config::register_check_states($config) }};
 }
@@ -274,11 +292,12 @@ pub use crate::{
     enum_class_state, enum_flag, enum_flag_with_hook, enum_state, enum_state_parser,
     enum_state_parser_with_validator, enum_state_values, enum_string_state_parser,
     enum_string_state_parser_with_validator, flag, flag_with_hook, float_flag,
-    float_flag_with_hook, float_state, float_state_parser, int_flag, int_flag_with_hook, int_state,
-    int_state_parser, int_state_parser_with_validator, make_user_context, optional_bool_state,
-    optional_enum_state, optional_enum_state_value, optional_enum_state_values,
-    optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
-    optional_string_state_value, parse_bool_value, parse_enum_class, register_check_states,
-    register_check_states_from, register_initial_states, register_initial_states_from, string_flag,
-    string_flag_with_hook, string_state, string_state_parser,
+    float_flag_with_hook, float_state, float_state_parser, int_env, int_env_from, int_flag,
+    int_flag_with_hook, int_state, int_state_parser, int_state_parser_with_validator,
+    make_user_context, optional_bool_state, optional_enum_state, optional_enum_state_value,
+    optional_enum_state_values, optional_enum_string_state_parser, optional_string_state,
+    optional_string_state_parser, optional_string_state_value, parse_bool_value, parse_enum_class,
+    register_check_states, register_check_states_from, register_export_states,
+    register_export_states_from, register_initial_states, register_initial_states_from,
+    string_flag, string_flag_with_hook, string_state, string_state_parser,
 };
