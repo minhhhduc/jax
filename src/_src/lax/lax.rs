@@ -9,7 +9,7 @@
 //! native/interpreters layers; the abstract-evaluation rules here are the
 //! source-defined shape/dtype contract.
 
-use std::sync::LazyLock;
+use std::sync::{Arc, LazyLock, RwLock};
 
 use num_bigint::BigInt;
 
@@ -2066,4 +2066,277 @@ pub fn iota_p() -> &'static PrimitiveRef {
         PrimitiveRef::new(primitive)
     });
     &IOTA_P
+}
+
+// ---------------------------------------------------------------------------
+// Public primitive bindings (`lax.abs`, `lax.add`, `lax.reshape`, ...)
+//
+// The source functions dispatch to the current trace. Until trace-context
+// dispatch exists in this port, these bindings execute through the host-array
+// evaluation seam, which keeps one implementation of each primitive's
+// parameters and result packing.
+// ---------------------------------------------------------------------------
+
+fn host_params(
+    entries: Vec<(&str, super::super::core::CoreIrValue)>,
+) -> super::super::core::JaxprParams {
+    Arc::new(RwLock::new(
+        entries
+            .into_iter()
+            .map(|(key, value)| (key.to_owned(), value))
+            .collect(),
+    ))
+}
+
+fn usizes(values: &[usize]) -> super::super::core::CoreIrValue {
+    Arc::new(super::super::tree_util::PyTreeTuple(
+        values
+            .iter()
+            .map(|value| {
+                Arc::new(num_bigint::BigInt::from(*value)) as super::super::core::CoreIrValue
+            })
+            .collect(),
+    )) as super::super::core::CoreIrValue
+}
+
+fn signed(values: &[isize]) -> super::super::core::CoreIrValue {
+    Arc::new(super::super::tree_util::PyTreeTuple(
+        values
+            .iter()
+            .map(|value| {
+                Arc::new(num_bigint::BigInt::from(*value)) as super::super::core::CoreIrValue
+            })
+            .collect(),
+    )) as super::super::core::CoreIrValue
+}
+
+fn bind_host(
+    primitive: &'static PrimitiveRef,
+    args: &[super::super::core::CoreIrValue],
+    params: super::super::core::JaxprParams,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let mut out = super::eval::eval_primitive_host(primitive, args, params)?;
+    if out.len() != 1 {
+        return Err(super::super::core::CoreIrError::Source(
+            super::super::core::SourceError::new(
+                super::super::core::SourceErrorClass::ValueError,
+                "lax primitive returned multiple results",
+            ),
+        ));
+    }
+    Ok(out.pop().expect("one result"))
+}
+
+macro_rules! lax_unary {
+    ($($name:ident => $prim:ident),* $(,)?) => {
+        $(
+            pub fn $name(operand: &super::super::core::CoreIrValue) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+                bind_host($prim(), std::slice::from_ref(operand), super::super::core::JaxprParams::default())
+            }
+        )*
+    };
+}
+
+macro_rules! lax_binary {
+    ($($name:ident => $prim:ident),* $(,)?) => {
+        $(
+            pub fn $name(lhs: &super::super::core::CoreIrValue, rhs: &super::super::core::CoreIrValue) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+                bind_host($prim(), &[lhs.clone(), rhs.clone()], super::super::core::JaxprParams::default())
+            }
+        )*
+    };
+}
+
+lax_unary!(
+    abs => abs_p,
+    neg => neg_p,
+    sign => sign_p,
+    square => square_p,
+    reciprocal => reciprocal_p,
+    exp => exp_p,
+    exp2 => exp2_p,
+    expm1 => expm1_p,
+    log => log_p,
+    log1p => log1p_p,
+    log2 => log2_p,
+    sqrt => sqrt_p,
+    cbrt => cbrt_p,
+    floor => floor_p,
+    ceil => ceil_p,
+    sin => sin_p,
+    cos => cos_p,
+    tan => tan_p,
+    asin => asin_p,
+    acos => acos_p,
+    atan => atan_p,
+    sinh => sinh_p,
+    cosh => cosh_p,
+    tanh => tanh_p,
+    not => not_p,
+    bitwise_not => bitwise_not_p,
+    is_finite => is_finite_p,
+    conj => conj_p,
+    real => real_p,
+    imag => imag_p,
+);
+
+lax_binary!(
+    add => add_p,
+    sub => sub_p,
+    mul => mul_p,
+    div => div_p,
+    max => max_p,
+    min => min_p,
+    pow => pow_p,
+    eq => eq_p,
+    ne => ne_p,
+    ge => ge_p,
+    gt => gt_p,
+    le => le_p,
+    lt => lt_p,
+    bitwise_and => and_p,
+    bitwise_or => or_p,
+    bitwise_xor => xor_p,
+    atan2 => atan2_p,
+);
+
+/// `lax.convert_element_type`.
+pub fn convert_element_type(
+    operand: &super::super::core::CoreIrValue,
+    new_dtype: DType,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_host(
+        convert_element_type_p(),
+        std::slice::from_ref(operand),
+        host_params(vec![(
+            "new_dtype",
+            Arc::new(new_dtype) as super::super::core::CoreIrValue,
+        )]),
+    )
+}
+
+/// `lax.reshape`.
+pub fn reshape(
+    operand: &super::super::core::CoreIrValue,
+    new_sizes: &[isize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_host(
+        reshape_p(),
+        std::slice::from_ref(operand),
+        host_params(vec![("new_sizes", signed(new_sizes))]),
+    )
+}
+
+/// `lax.transpose`.
+pub fn transpose(
+    operand: &super::super::core::CoreIrValue,
+    permutation: &[usize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_host(
+        transpose_p(),
+        std::slice::from_ref(operand),
+        host_params(vec![("permutation", usizes(permutation))]),
+    )
+}
+
+/// `lax.broadcast_in_dim`.
+pub fn broadcast_in_dim(
+    operand: &super::super::core::CoreIrValue,
+    shape: &[usize],
+    broadcast_dimensions: &[usize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_host(
+        broadcast_in_dim_p(),
+        std::slice::from_ref(operand),
+        host_params(vec![
+            ("shape", usizes(shape)),
+            ("broadcast_dimensions", usizes(broadcast_dimensions)),
+        ]),
+    )
+}
+
+/// `lax.concatenate`.
+pub fn concatenate(
+    operands: &[super::super::core::CoreIrValue],
+    dimension: usize,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_host(
+        concatenate_p(),
+        operands,
+        host_params(vec![(
+            "dimension",
+            Arc::new(num_bigint::BigInt::from(dimension)) as super::super::core::CoreIrValue,
+        )]),
+    )
+}
+
+/// `lax.squeeze`.
+pub fn squeeze(
+    operand: &super::super::core::CoreIrValue,
+    dimensions: &[usize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_host(
+        squeeze_p(),
+        std::slice::from_ref(operand),
+        host_params(vec![("dimensions", usizes(dimensions))]),
+    )
+}
+
+/// `lax.clamp` (source argument order is `min, x, max`).
+pub fn clamp(
+    min: &super::super::core::CoreIrValue,
+    operand: &super::super::core::CoreIrValue,
+    max: &super::super::core::CoreIrValue,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_host(
+        clamp_p(),
+        &[min.clone(), operand.clone(), max.clone()],
+        super::super::core::JaxprParams::default(),
+    )
+}
+
+/// `lax.select` (two-case form).
+pub fn select(
+    pred: &super::super::core::CoreIrValue,
+    on_true: &super::super::core::CoreIrValue,
+    on_false: &super::super::core::CoreIrValue,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_host(
+        select_p(),
+        &[pred.clone(), on_true.clone(), on_false.clone()],
+        super::super::core::JaxprParams::default(),
+    )
+}
+
+/// `lax.slice`.
+pub fn slice(
+    operand: &super::super::core::CoreIrValue,
+    start_indices: &[usize],
+    limit_indices: &[usize],
+    strides: Option<&[usize]>,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let mut entries = vec![
+        ("start_indices", usizes(start_indices)),
+        ("limit_indices", usizes(limit_indices)),
+    ];
+    if let Some(strides) = strides {
+        entries.push(("strides", usizes(strides)));
+    }
+    bind_host(
+        slice_p(),
+        std::slice::from_ref(operand),
+        host_params(entries),
+    )
+}
+
+/// `lax.rev`.
+pub fn rev(
+    operand: &super::super::core::CoreIrValue,
+    dimensions: &[usize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_host(
+        rev_p(),
+        std::slice::from_ref(operand),
+        host_params(vec![("dimensions", usizes(dimensions))]),
+    )
 }

@@ -98,6 +98,13 @@ match `eval_jaxpr` results for the same primitive; it is not a substitute for
 native lowering, and primitives without host kernels keep reporting the
 provider error.
 
+The public `lax` bindings in `src/_src/lax/lax.rs` (`lax.abs/add/sub/mul/div/
+pow/max/min/.../reshape/transpose/broadcast_in_dim/concatenate/squeeze/slice/
+rev/clamp/select/convert_element_type`) use the same host seam, with source
+argument order (`clamp(min, x, max)`). Trace-context dispatch will replace the
+eager seam when the API layer lands; the primitive rules and diagnostics are
+shared either way.
+
 Source-facing signatures are preserved where the representation allows:
 `jnp.reshape/transpose/squeeze/expand_dims/broadcast_to/concatenate/stack/
 astype` keep their argument order and diagnostics (`ValueError` for
