@@ -157,6 +157,7 @@ make_getter!(
     true
 );
 make_getter!(mul_p, MUL_P, "mul", BINARY_NUM, ResultKind::Input, true);
+make_getter!(rem_p, REM_P, "rem", BINARY_NUM, ResultKind::Input, true);
 make_getter!(div_p, DIV_P, "div", BINARY_NUM, ResultKind::Input, true);
 make_getter!(max_p, MAX_P, "max", BINARY_NUM, ResultKind::Input, true);
 make_getter!(min_p, MIN_P, "min", BINARY_NUM, ResultKind::Input, true);
@@ -2186,6 +2187,7 @@ lax_binary!(
     sub => sub_p,
     mul => mul_p,
     div => div_p,
+    rem => rem_p,
     max => max_p,
     min => min_p,
     pow => pow_p,

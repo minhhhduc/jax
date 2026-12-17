@@ -130,6 +130,10 @@ fn eval_lax_primitive(
             require_args(arrays, 2, name)?;
             single(reference::div(&arrays[0], &arrays[1]).map_err(host_error)?)
         }
+        "rem" => {
+            require_args(arrays, 2, name)?;
+            single(binary(arrays, BinOp::Remainder)?)
+        }
         "max" => {
             require_args(arrays, 2, name)?;
             single(binary(arrays, BinOp::Maximum)?)

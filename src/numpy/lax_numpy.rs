@@ -126,6 +126,7 @@ binary_op!(
     subtract => sub_p,
     multiply => mul_p,
     divide => div_p,
+    remainder => rem_p,
     true_divide => div_p,
     power => pow_p,
     maximum => max_p,
@@ -426,6 +427,27 @@ pub fn zeros(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> 
     let array =
         HostArray::zeros(shape.to_vec(), dtype).map_err(|error| shape_error(error.to_string()))?;
     Ok(std::sync::Arc::new(array) as CoreIrValue)
+}
+
+/// `jnp.select`: chained two-case `where` over the condition list.
+pub fn select(
+    condlist: &[CoreIrValue],
+    choicelist: &[CoreIrValue],
+    default: &CoreIrValue,
+) -> Result<CoreIrValue, CoreIrError> {
+    if condlist.len() != choicelist.len() {
+        return Err(shape_error(
+            "select requires the same number of conditions and choices",
+        ));
+    }
+    if condlist.is_empty() {
+        return Ok(default.clone());
+    }
+    let mut result = default.clone();
+    for (condition, choice) in condlist.iter().zip(choicelist.iter()).rev() {
+        result = where_(condition, choice, &result)?;
+    }
+    Ok(result)
 }
 
 /// `jnp.ones`.

@@ -151,6 +151,14 @@ Tests live in `tests/numpy_lax_test.rs`: reference values for binary/unary
 ufuncs, bool comparison/logical arrays, layout-preserving shape operations, and
 the diagnostics for invalid shapes and empty concatenation.
 
+## `jax.scipy.stats`
+
+`src/scipy/stats/bernoulli.rs` translates `bernoulli.logpmf`, `pmf`, `cdf`, and
+`ppf` from the source formulas (`xlogy`/`xlog1py`, support mask via `rem`,
+`select` for the CDF ladder, NaN/invalid-parameter handling). The functions
+operate on host arrays and assume the caller has already promoted operands to
+an inexact dtype, matching the layer below `promote_args_inexact`.
+
 ## `jax.scipy.special`
 
 `src/scipy/special.rs` exposes `gammaln`, `gamma`, `digamma`, `betaln`, `beta`,
