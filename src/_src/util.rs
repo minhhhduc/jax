@@ -1524,6 +1524,34 @@ pub fn wraps<W: CallableWrapsProvider + ?Sized>(
     }
 }
 
+/// The source `set_module(module)` decorator factory.
+///
+/// The module is intentionally kept as an arbitrary [`CoreIrValue`].  The
+/// source checks only whether it is `None`; validation and metadata identity
+/// belong to the callable provider.
+#[derive(Clone)]
+pub struct SetModuleFactory {
+    module: Option<CoreIrValue>,
+}
+
+impl SetModuleFactory {
+    /// Set `__module__` when present and return the exact callable handle.
+    pub fn apply<W: CallableWrapsProvider + ?Sized>(
+        &self,
+        func: Arc<W>,
+    ) -> Result<Arc<W>, SourceError> {
+        if let Some(module) = &self.module {
+            func.wraps_set_attribute("__module__", Arc::clone(module))?;
+        }
+        Ok(func)
+    }
+}
+
+/// Construct the source `set_module(module)` decorator factory.
+pub fn set_module(module: Option<CoreIrValue>) -> SetModuleFactory {
+    SetModuleFactory { module }
+}
+
 impl<T: CallableMetadataProvider + ?Sized> CallableMetadataProvider for &T {
     fn callable_attribute(&self, name: &str) -> Result<Option<CoreIrValue>, SourceError> {
         (**self).callable_attribute(name)

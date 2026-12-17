@@ -99,6 +99,11 @@ macro_rules! wraps {
 }
 
 #[macro_export]
+macro_rules! set_module {
+    ($module:expr $(,)?) => {{ $crate::_src::util::set_module($module) }};
+}
+
+#[macro_export]
 macro_rules! maybe_named_axis {
     ($axis:expr, $if_pos:expr, $if_named:expr $(,)?) => {{ $crate::_src::util::maybe_named_axis($axis, $if_pos, $if_named) }};
 }
@@ -259,8 +264,8 @@ pub use crate::{
     distributed_debug_log, either_left, either_right, fallible_ordered_set, flatten, fun_name,
     fun_qual_name, hashable, hashable_function, hashable_partial, hashable_wrapper, immutable,
     maybe_named_axis, merge_lists, moveaxis, ordered_set, ordered_set_protocol, partition_list,
-    pprint_bytes, py_args_filter_with_mask, py_args_map, py_args_map2, set_test_event_listener,
-    split_list, split_list_checked, stable_unique, stable_unique_fallible, stable_unique_protocol,
-    subs_list, subs_list2, subvals, test_event, toposort, tuple_delete, tuple_insert, tuple_update,
-    unflatten, unhashable, unzip2, unzip3, wrap_name, wraps,
+    pprint_bytes, py_args_filter_with_mask, py_args_map, py_args_map2, set_module,
+    set_test_event_listener, split_list, split_list_checked, stable_unique, stable_unique_fallible,
+    stable_unique_protocol, subs_list, subs_list2, subvals, test_event, toposort, tuple_delete,
+    tuple_insert, tuple_update, unflatten, unhashable, unzip2, unzip3, wrap_name, wraps,
 };
