@@ -24,10 +24,6 @@ struct Callbacks {
   int (*compute)(void*, const uint8_t*, size_t, void**) = nullptr;
 };
 
-struct ErrorState {
-  const char* message = nullptr;
-};
-
 class CallbackError : public std::runtime_error {
  public:
   explicit CallbackError(const char* message) : std::runtime_error(message) {}
@@ -60,7 +56,6 @@ class StrongKey {
 
   struct SafeEqual {
     Callbacks callbacks;
-    ErrorState* errors = nullptr;
 
     bool operator()(StrongKey a, StrongKey b) const;
     bool operator()(StrongKey a, const PointerStrongKey& b) const {
@@ -107,8 +102,7 @@ struct StrongCacheEntry {
 
 class StrongCache {
  public:
-  StrongCache(Callbacks callbacks, int64_t maxsize, size_t num_shards,
-              ErrorState* errors);
+  StrongCache(Callbacks callbacks, int64_t maxsize, size_t num_shards);
   StrongCache(const StrongCache&) = delete;
   StrongCache& operator=(const StrongCache&) = delete;
   ~StrongCache();
@@ -148,7 +142,6 @@ class StrongCache {
   Callbacks callbacks_;
   int64_t maxsize_;
   size_t num_shards_;
-  ErrorState* errors_;
   std::vector<std::unique_ptr<Shard>> shards_;
 };
 

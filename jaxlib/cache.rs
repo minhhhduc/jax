@@ -1,12 +1,13 @@
 //! Rust bindings for the extracted Python-free strong LRU cache engine.
 
+use std::cell::RefCell;
 use std::ffi::{CStr, c_char, c_int, c_void};
 use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::{Arc, Mutex, OnceLock};
+use std::sync::{Arc, OnceLock};
 
 #[cfg(windows)]
 use crate::pjrt_loader::{GetProcAddress, LoadLibraryW};
@@ -16,6 +17,13 @@ use crate::pjrt_loader::{RTLD_LOCAL, RTLD_NOW, dlopen, dlsym};
 const OK: c_int = 0;
 const NOT_FOUND: c_int = 1;
 const CALLBACK_ERROR: c_int = -1;
+thread_local! { static CALLBACK_ERRORS: RefCell<Vec<CacheError>> = const { RefCell::new(Vec::new()) }; }
+fn push_callback_error(error: CacheError) {
+    CALLBACK_ERRORS.with(|errors| errors.borrow_mut().push(error));
+}
+fn take_callback_error() -> Option<CacheError> {
+    CALLBACK_ERRORS.with(|errors| errors.borrow_mut().pop())
+}
 
 #[repr(C)]
 #[derive(Clone, Copy)]
@@ -50,6 +58,7 @@ struct Api {
     lookup: unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut *mut c_void) -> c_int,
     insert: unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut c_void) -> c_int,
     call: unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut *mut c_void) -> c_int,
+
     clear: unsafe extern "C" fn(*mut c_void) -> c_int,
     info: unsafe extern "C" fn(*mut c_void, *mut CacheInfo) -> c_int,
     last_error: unsafe extern "C" fn() -> *const c_char,
@@ -98,7 +107,6 @@ impl KeyProtocol for BytesKeyProtocol {
 
 struct State<P> {
     protocol: P,
-    error: Mutex<Option<CacheError>>,
 }
 fn bytes<'a>(ptr: *const u8, len: usize) -> &'a [u8] {
     if len == 0 {
@@ -120,12 +128,11 @@ unsafe extern "C" fn hash_cb<P: KeyProtocol>(
             OK
         }
         Ok(Err(error)) => {
-            *state.error.lock().unwrap_or_else(|p| p.into_inner()) = Some(error);
+            push_callback_error(error);
             CALLBACK_ERROR
         }
         Err(_) => {
-            *state.error.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some(CacheError::CallbackPanicked);
+            push_callback_error(CacheError::CallbackPanicked);
             CALLBACK_ERROR
         }
     }
@@ -149,12 +156,11 @@ unsafe extern "C" fn equal_cb<P: KeyProtocol>(
             OK
         }
         Ok(Err(error)) => {
-            *state.error.lock().unwrap_or_else(|p| p.into_inner()) = Some(error);
+            push_callback_error(error);
             CALLBACK_ERROR
         }
         Err(_) => {
-            *state.error.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some(CacheError::CallbackPanicked);
+            push_callback_error(CacheError::CallbackPanicked);
             CALLBACK_ERROR
         }
     }
@@ -175,12 +181,11 @@ unsafe extern "C" fn compute_cb<P: KeyProtocol>(
             OK
         }
         Ok(Err(error)) => {
-            *state.error.lock().unwrap_or_else(|p| p.into_inner()) = Some(error);
+            push_callback_error(error);
             CALLBACK_ERROR
         }
         Err(_) => {
-            *state.error.lock().unwrap_or_else(|p| p.into_inner()) =
-                Some(CacheError::CallbackPanicked);
+            push_callback_error(CacheError::CallbackPanicked);
             CALLBACK_ERROR
         }
     }
@@ -306,7 +311,7 @@ impl Loaded {
 pub struct StrongLruCache<P = BytesKeyProtocol> {
     library: Arc<Loaded>,
     raw: NonNull<c_void>,
-    state: Box<State<P>>,
+    _state: Box<State<P>>,
 }
 unsafe impl<P: KeyProtocol> Send for StrongLruCache<P> {}
 unsafe impl<P: KeyProtocol> Sync for StrongLruCache<P> {}
@@ -318,10 +323,7 @@ impl StrongLruCache<BytesKeyProtocol> {
 impl<P: KeyProtocol> StrongLruCache<P> {
     pub fn with_protocol(protocol: P, maxsize: i64, num_shards: u32) -> Result<Self, CacheError> {
         let library = Loaded::bundled()?;
-        let mut state = Box::new(State {
-            protocol,
-            error: Mutex::new(None),
-        });
+        let mut state = Box::new(State { protocol });
         let callbacks = Callbacks {
             user: (&mut *state as *mut State<P>).cast(),
             hash: Some(hash_cb::<P>),
@@ -334,14 +336,14 @@ impl<P: KeyProtocol> StrongLruCache<P> {
         let status =
             unsafe { (library.api.create_strong)(&callbacks, maxsize, num_shards, &mut raw) };
         if status != OK {
-            return Err(Self::error_from(&library.api, &state));
+            return Err(Self::error_from(&library.api));
         }
         let raw = NonNull::new(raw)
             .ok_or_else(|| CacheError::Native("native cache returned null".into()))?;
         Ok(Self {
             library,
             raw,
-            state,
+            _state: state,
         })
     }
     pub fn insert(&self, key: &CacheKey, value: &CacheValue) -> Result<(), CacheError> {
@@ -394,10 +396,10 @@ impl<P: KeyProtocol> StrongLruCache<P> {
         }
     }
     fn error(&self) -> CacheError {
-        Self::error_from(&self.library.api, &self.state)
+        Self::error_from(&self.library.api)
     }
-    fn error_from(api: &Api, state: &State<P>) -> CacheError {
-        if let Some(error) = state.error.lock().unwrap_or_else(|p| p.into_inner()).take() {
+    fn error_from(api: &Api) -> CacheError {
+        if let Some(error) = take_callback_error() {
             return error;
         }
         let ptr = unsafe { (api.last_error)() };

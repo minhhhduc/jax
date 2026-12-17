@@ -12,14 +12,13 @@ void SetError(const char* message) { g_last_error = message == nullptr ? "" : me
 void SetError(const std::exception& error) { g_last_error = error.what(); }
 
 struct Handle {
-  jax::cache::ErrorState errors;
   jax::cache::StrongCache cache;
 
   Handle(JaxCacheCallbacks callbacks, int64_t maxsize, uint32_t num_shards)
       : cache(jax::cache::Callbacks{callbacks.user, callbacks.hash,
                                     callbacks.equal, callbacks.value_retain,
                                     callbacks.value_release, callbacks.compute},
-              maxsize, num_shards, &errors) {}
+              maxsize, num_shards) {}
 };
 
 int CreateStrong(const JaxCacheCallbacks* callbacks, int64_t maxsize,

@@ -95,3 +95,101 @@ fn extracted_callable_hook_deduplicates_inflight_computation() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(cache.info().unwrap().misses, 1);
 }
+
+#[test]
+fn lookup_during_inflight_compute_is_a_safe_miss() {
+    #[derive(Clone)]
+    struct Blocking {
+        entered: Arc<Barrier>,
+        release: Arc<Barrier>,
+    }
+    impl KeyProtocol for Blocking {
+        fn hash(&self, key: &[u8]) -> Result<u64, CacheError> {
+            let mut hash = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key, &mut hash);
+            Ok(std::hash::Hasher::finish(&hash))
+        }
+        fn equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            Ok(left == right)
+        }
+        fn compute(&self, _key: &[u8]) -> Result<Vec<u8>, CacheError> {
+            self.entered.wait();
+            self.release.wait();
+            Ok(b"done".to_vec())
+        }
+    }
+    let entered = Arc::new(Barrier::new(2));
+    let release = Arc::new(Barrier::new(2));
+    let cache = Arc::new(
+        StrongLruCache::with_protocol(
+            Blocking {
+                entered: Arc::clone(&entered),
+                release: Arc::clone(&release),
+            },
+            8,
+            1,
+        )
+        .unwrap(),
+    );
+    let worker_cache = Arc::clone(&cache);
+    let worker = thread::spawn(move || {
+        let key = CacheKey::new(b"blocked".to_vec());
+        worker_cache.call(&key).unwrap().as_bytes().to_vec()
+    });
+    entered.wait();
+    let key = CacheKey::new(b"blocked".to_vec());
+    assert!(cache.lookup(&key).unwrap().is_none());
+    release.wait();
+    assert_eq!(worker.join().unwrap(), b"done");
+}
+#[test]
+fn callback_errors_are_thread_local() {
+    #[derive(Clone)]
+    struct FailingHash {
+        barrier: Arc<Barrier>,
+    }
+    impl KeyProtocol for FailingHash {
+        fn hash(&self, key: &[u8]) -> Result<u64, CacheError> {
+            self.barrier.wait();
+            Err(CacheError::Callback(format!(
+                "hash failed for {}",
+                String::from_utf8_lossy(key)
+            )))
+        }
+        fn equal(&self, _left: &[u8], _right: &[u8]) -> Result<bool, CacheError> {
+            Ok(false)
+        }
+    }
+    let cache = Arc::new(
+        StrongLruCache::with_protocol(
+            FailingHash {
+                barrier: Arc::new(Barrier::new(2)),
+            },
+            8,
+            1,
+        )
+        .unwrap(),
+    );
+    let mut workers = Vec::new();
+    for key in [b"left".to_vec(), b"right".to_vec()] {
+        let cache = Arc::clone(&cache);
+        workers.push(thread::spawn(move || {
+            cache
+                .insert(&CacheKey::new(key), &CacheValue::new(b"x".to_vec()))
+                .unwrap_err()
+        }));
+    }
+    let mut messages = workers
+        .into_iter()
+        .map(|worker| worker.join().unwrap())
+        .collect::<Vec<_>>();
+    messages.sort_by_key(|error| error.to_string());
+    assert_eq!(
+        messages[0],
+        CacheError::Callback("hash failed for left".to_owned())
+    );
+    assert_eq!(
+        messages[1],
+        CacheError::Callback("hash failed for right".to_owned())
+    );
+}

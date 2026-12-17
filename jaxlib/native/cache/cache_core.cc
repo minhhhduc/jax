@@ -32,7 +32,6 @@ bool StrongKey::SafeEqual::operator()(StrongKey a, StrongKey b) const {
                                a.bytes().size(), b.bytes().data(),
                                b.bytes().size(), &equal);
   if (status != 0) {
-    if (errors != nullptr) errors->message = "cache equality callback failed";
     throw CallbackError("cache equality callback failed");
   }
   return equal != 0;
@@ -51,17 +50,16 @@ void StrongCacheEntry::Unlink() {
 }
 
 StrongCache::StrongCache(Callbacks callbacks, int64_t maxsize,
-                         size_t num_shards, ErrorState* errors)
+                         size_t num_shards)
     : callbacks_(callbacks),
       maxsize_(maxsize),
-      num_shards_(num_shards),
-      errors_(errors) {
+      num_shards_(num_shards) {
   if (num_shards_ == 0) throw std::invalid_argument("num_shards must be positive");
   if (callbacks_.hash == nullptr || callbacks_.equal == nullptr ||
       callbacks_.value_retain == nullptr || callbacks_.value_release == nullptr) {
     throw std::invalid_argument("cache callback is null");
   }
-  StrongKey::SafeEqual equal{callbacks_, errors_};
+  StrongKey::SafeEqual equal{callbacks_};
   shards_.reserve(num_shards_);
   for (size_t i = 0; i < num_shards_; ++i) {
     shards_.push_back(std::make_unique<Shard>(equal));
@@ -77,7 +75,6 @@ StrongKey StrongCache::MakeKey(const uint8_t* data, size_t len) {
   uint64_t hash = 0;
   int status = callbacks_.hash(callbacks_.user, data, len, &hash);
   if (status != 0) {
-    if (errors_ != nullptr) errors_->message = "cache hash callback failed";
     throw CallbackError("cache hash callback failed");
   }
   std::vector<uint8_t> bytes;
@@ -201,8 +198,9 @@ void* StrongCache::Call(const uint8_t* data, size_t len) {
         if (entry->value != nullptr) {
           if (maxsize_ > 0) MoveToFront(shard, entry.get());
           void* value = entry->value;
-          lock.unlock();
+          // Pin while the shard lock protects the entry; Insert may retire this value.
           callbacks_.value_retain(callbacks_.user, value);
+          lock.unlock();
           return value;
         }
       } else if (entry->thread_id == std::this_thread::get_id()) {
@@ -215,8 +213,9 @@ void* StrongCache::Call(const uint8_t* data, size_t len) {
     entry->completion.wait(lock, [&entry] { return entry->completed; });
     if (entry->value != nullptr) {
       void* value = entry->value;
-      lock.unlock();
+      // Pin before releasing the lock; replacement can retire this value.
       callbacks_.value_retain(callbacks_.user, value);
+      lock.unlock();
       return value;
     }
     lock.unlock();
@@ -241,7 +240,6 @@ void* StrongCache::Call(const uint8_t* data, size_t len) {
     auto it = shard.entries.find(pointer_key);
     if (it != shard.entries.end()) shard.entries.erase(it);
     entry->completion.notify_all();
-    if (errors_ != nullptr) errors_->message = "cache compute callback failed";
     throw CallbackError("cache compute callback failed");
   }
   EntryPtr retired;
@@ -249,6 +247,8 @@ void* StrongCache::Call(const uint8_t* data, size_t len) {
     std::lock_guard<std::recursive_mutex> lock(shard.lock);
     entry->value = produced;
     entry->completed = true;
+    // The returned handle is pinned before another thread can replace it.
+    callbacks_.value_retain(callbacks_.user, produced);
     entry->completion.notify_all();
     if (maxsize_ > 0) {
       int64_t shard_maxsize = maxsize_ / static_cast<int64_t>(num_shards_);
@@ -257,7 +257,6 @@ void* StrongCache::Call(const uint8_t* data, size_t len) {
     }
   }
   retired.reset();
-  callbacks_.value_retain(callbacks_.user, produced);
   return produced;
 }
 
@@ -277,10 +276,15 @@ void* StrongCache::Lookup(const uint8_t* data, size_t len) {
     }
     entry = it->second;
     if (entry == nullptr) throw std::runtime_error("cache entry placeholder");
+    if (!entry->completed || entry->value == nullptr) {
+      ++shard.misses;
+      return nullptr;
+    }
     if (maxsize_ > 0) MoveToFront(shard, entry.get());
     value = entry->value;
+    // Pin under the shard lock so a concurrent Insert cannot release it.
+    callbacks_.value_retain(callbacks_.user, value);
   }
-  callbacks_.value_retain(callbacks_.user, value);
   return value;
 }
 
