@@ -482,7 +482,7 @@ pub type FromEltContinuation = Arc<
             usize,
             CoreIrValue,
             &OutAxisDest,
-        ) -> Result<(CoreIrValue, OutAxisDest), CoreIrError>
+        ) -> Result<CoreIrValue, CoreIrError>
         + Send
         + Sync,
 >;
@@ -632,14 +632,14 @@ pub fn to_elt(
     provider: &dyn BatchProvider,
 ) -> Result<CoreIrValue, CoreIrError> {
     let type_id = (&**x as &dyn Any).type_id();
-    let continuation: ToEltContinuation =
-        Arc::new(|provider, trace, value, spec| to_elt(trace, value, spec, provider));
     let handler = TO_ELT_HANDLERS
         .read()
         .expect("to_elt_handlers lock poisoned")
         .get(&type_id)
         .map(Arc::clone);
     if let Some(h) = handler {
+        let continuation: ToEltContinuation =
+            Arc::new(|provider, trace, value, spec| to_elt(trace, value, spec, provider));
         // Handlers receive the raw map spec; only the plain-value path below
         // canonicalizes it against the value's rank.
         return h(&continuation, provider, trace, x, spec);
@@ -669,17 +669,18 @@ pub fn from_elt(
     provider: &dyn BatchProvider,
 ) -> Result<(CoreIrValue, OutAxisDest), CoreIrError> {
     let type_id = (&*x as &dyn Any).type_id();
-    let continuation: FromEltContinuation = Arc::new(
-        |provider, trace, axis_size, sum_match, leaf_idx, value, spec| {
-            from_elt(trace, axis_size, sum_match, leaf_idx, value, spec, provider)
-        },
-    );
     let handler = FROM_ELT_HANDLERS
         .read()
         .expect("from_elt_handlers lock poisoned")
         .get(&type_id)
         .map(Arc::clone);
     if let Some(h) = handler {
+        let continuation: FromEltContinuation = Arc::new(
+            |provider, trace, axis_size, sum_match, leaf_idx, value, spec| {
+                from_elt(trace, axis_size, sum_match, leaf_idx, value, spec, provider)
+                    .map(|(value, _)| value)
+            },
+        );
         let out = h(
             &continuation,
             provider,

@@ -399,7 +399,7 @@ fn ensure_custom_vmappable() {
                 cont(prov, trace, inner, spec)
             }),
             Arc::new(|cont, prov, trace, ax_sz, sum_match, idx, val, dest| {
-                let (elt, _) = cont(prov, trace, ax_sz, sum_match, idx, val, dest)?;
+                let elt = cont(prov, trace, ax_sz, sum_match, idx, val, dest)?;
                 Ok(Arc::new(CustomVmappable(elt)))
             }),
             None,
@@ -1669,7 +1669,7 @@ fn ensure_custom_axis_size(prov: &TestBatchProvider) {
             TypeId::of::<CustomAxisSize>(),
             Arc::new(|cont, prov, trace, val, spec| cont(prov, trace, val, spec)),
             Arc::new(|cont, prov, trace, ax_sz, sum_match, idx, val, dest| {
-                let (elt, _) = cont(prov, trace, ax_sz, sum_match, idx, val, dest)?;
+                let elt = cont(prov, trace, ax_sz, sum_match, idx, val, dest)?;
                 Ok(elt)
             }),
             Some(Arc::new(|_prov, axis_size| {
