@@ -732,6 +732,54 @@ pub fn has_user_context(error: &(dyn Error + 'static)) -> bool {
     false
 }
 
+/// Source `UserContextManager`.
+///
+/// The traceback handle is caller/provider-owned.  This manager only swaps
+/// the represented source-info context; exception traceback rewriting remains
+/// unavailable without the source traceback runtime.
+pub struct UserContextManager {
+    traceback: Option<CoreIrValue>,
+    name_stack: Option<NameStack>,
+    prev: Option<SourceInfo>,
+}
+
+impl UserContextManager {
+    pub fn new(traceback: Option<CoreIrValue>, name_stack: Option<NameStack>) -> Self {
+        Self {
+            traceback,
+            name_stack,
+            prev: None,
+        }
+    }
+
+    /// Source `__enter__`: install the supplied traceback and optional stack.
+    pub fn enter(&mut self) {
+        let prev = current();
+        self.prev = Some(prev.clone());
+        set_current(prev.replace(self.traceback.clone(), self.name_stack.clone()));
+    }
+
+    /// Source `__exit__`: restore the retained context.
+    pub fn exit(&mut self) -> Result<(), SourceError> {
+        let prev = self.prev.as_ref().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::AttributeError,
+                "'UserContextManager' object has no attribute 'prev'",
+            )
+        })?;
+        set_current(prev.clone());
+        Ok(())
+    }
+}
+
+/// Construct a source user-context manager.
+pub fn user_context(
+    traceback: Option<CoreIrValue>,
+    name_stack: Option<NameStack>,
+) -> UserContextManager {
+    UserContextManager::new(traceback, name_stack)
+}
+
 // ---------------------------------------------------------------------------
 // Thread-local source-info context
 // ---------------------------------------------------------------------------
@@ -1017,8 +1065,8 @@ pub fn is_user_filename(filename: &str) -> bool {
 // Frame summaries
 // ---------------------------------------------------------------------------
 
-/// Source `summarize` over provider-decoded frames.
-pub fn summarize(frames: &[Frame], num_frames: usize) -> String {
+/// Rust-only frame rendering helper over provider-decoded frames.
+pub fn summarize_frames(frames: &[Frame], num_frames: usize) -> String {
     let mut summaries: Vec<String> = frames
         .iter()
         .take(num_frames)
@@ -1026,6 +1074,11 @@ pub fn summarize(frames: &[Frame], num_frames: usize) -> String {
         .collect();
     summaries.reverse();
     summaries.join("\n")
+}
+
+/// Source `summarize(source_info, num_frames=1)`.
+pub fn summarize(source_info: &SourceInfo, num_frames: usize) -> String {
+    summarize_frames(&user_frames(source_info.traceback()), num_frames)
 }
 
 // ---------------------------------------------------------------------------
@@ -1122,7 +1175,7 @@ pub fn user_frame(traceback: Option<&CoreIrValue>) -> Option<Frame> {
 
 /// Source `summarize` over a [`SourceInfo`] traceback.
 pub fn summarize_source_info(source_info: &SourceInfo, num_frames: usize) -> String {
-    summarize(&user_frames(source_info.traceback()), num_frames)
+    summarize(source_info, num_frames)
 }
 
 /// Attach a decoded traceback to a source info handle.
