@@ -495,6 +495,26 @@ pub fn isfinite(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     unary(lax::is_finite_p(), x)
 }
 
+fn host_predicate(
+    x: &CoreIrValue,
+    op: crate::_src::host_array::UnOp,
+) -> Result<CoreIrValue, CoreIrError> {
+    let array = host_array(x)?
+        .unary(op)
+        .map_err(|error| shape_error(error.to_string()))?;
+    Ok(std::sync::Arc::new(array) as CoreIrValue)
+}
+
+/// `jnp.isnan`.
+pub fn isnan(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    host_predicate(x, crate::_src::host_array::UnOp::IsNan)
+}
+
+/// `jnp.isinf`.
+pub fn isinf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    host_predicate(x, crate::_src::host_array::UnOp::IsInf)
+}
+
 /// `jnp.dot` for 1-D and 2-D operands.
 ///
 /// N-D `np.dot`/`matmul` batching semantics are not translated yet; those ranks
@@ -991,15 +1011,29 @@ pub fn diag(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
             crate::_src::lax::lax::select(&mask, &values, &zeros_grid)
         }
         2 => {
-            if k != 0 {
-                return Err(shape_error(
-                    "diag extraction currently supports only the main diagonal (k=0)",
-                ));
+            let (rows, columns) = (shape[0], shape[1]);
+            let length = if k >= 0 {
+                columns.saturating_sub(k as usize).min(rows)
+            } else {
+                let offset = k.unsigned_abs();
+                rows.saturating_sub(offset).min(columns)
+            };
+            if length == 0 {
+                return zeros(&[0], host_array(x)?.dtype());
             }
-            let size = shape[0].min(shape[1]);
-            let trimmed = crate::_src::lax::lax::slice(x, &[0, 0], &[size, size], None)?;
-            let mask = eye(size, DType::Bool)?;
-            let zeros_grid = zeros(&[size, size], host_array(x)?.dtype())?;
+            let (row_start, column_start) = if k >= 0 {
+                (0, k as usize)
+            } else {
+                (k.unsigned_abs(), 0)
+            };
+            let trimmed = crate::_src::lax::lax::slice(
+                x,
+                &[row_start, column_start],
+                &[row_start + length, column_start + length],
+                None,
+            )?;
+            let mask = eye(length, DType::Bool)?;
+            let zeros_grid = zeros(&[length, length], host_array(x)?.dtype())?;
             let masked = crate::_src::lax::lax::select(&mask, &trimmed, &zeros_grid)?;
             sum(&masked, Some(&[1]), false)
         }

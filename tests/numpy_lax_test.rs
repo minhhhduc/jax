@@ -586,8 +586,27 @@ fn diagonal_and_triangle_helpers_match_numpy() {
     );
     close(&f32_data(&jnp::diag(&matrix, 0).unwrap()), &[1.0, 5.0, 9.0]);
     close(&f32_data(&jnp::trace(&matrix).unwrap()), &[15.0]);
+    close(&f32_data(&jnp::diag(&matrix, 1).unwrap()), &[2.0, 6.0]);
+    close(&f32_data(&jnp::diag(&matrix, -1).unwrap()), &[4.0, 8.0]);
+    close(&f32_data(&jnp::diag(&matrix, 2).unwrap()), &[3.0]);
+    close(&f32_data(&jnp::diag(&matrix, 3).unwrap()), &[]);
 
     let outer = jnp::outer(&arr(&[2], vec![1.0, 2.0]), &arr(&[3], vec![3.0, 4.0, 5.0])).unwrap();
     assert_eq!(host(&outer).shape(), &[2, 3]);
     close(&f32_data(&outer), &[3.0, 4.0, 5.0, 6.0, 8.0, 10.0]);
+}
+
+#[test]
+fn isnan_and_isinf_use_host_predicates() {
+    let values = arr(&[4], vec![1.0, f32::NAN, f32::INFINITY, f32::NEG_INFINITY]);
+    let nan_mask = match host(&jnp::isnan(&values).unwrap()).storage() {
+        jax::_src::host_array::HostStorage::Bool(values) => values.clone(),
+        other => panic!("expected bool storage, got {other:?}"),
+    };
+    assert_eq!(nan_mask, vec![false, true, false, false]);
+    let inf_mask = match host(&jnp::isinf(&values).unwrap()).storage() {
+        jax::_src::host_array::HostStorage::Bool(values) => values.clone(),
+        other => panic!("expected bool storage, got {other:?}"),
+    };
+    assert_eq!(inf_mask, vec![false, false, true, true]);
 }
