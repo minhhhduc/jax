@@ -352,7 +352,7 @@ where
 pub fn _ensure_str_tuple<'a, H>(input: EnsureStrTupleInput<'a, H>) -> Result<Vec<H>, SourceError> {
     let EnsureStrTupleInput { value, provider } = input;
     if provider.is_string(&value)? {
-        return Ok(vec![provider.ensure_string(value)?]);
+        return Ok(vec![value]);
     }
     let mut output = Vec::new();
     for item in provider.source_iter(&value)? {

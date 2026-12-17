@@ -267,6 +267,34 @@ enum TupleValue {
     Sequence(Arc<EnsureStrSequence>),
 }
 
+struct RejectingTupleProvider;
+
+impl EnsureStrTupleProvider<TupleValue> for RejectingTupleProvider {
+    fn is_string(&self, value: &TupleValue) -> Result<bool, SourceError> {
+        Ok(matches!(
+            value,
+            TupleValue::Probe(probe)
+                if matches!(
+                    probe.source_string_input(),
+                    SourceStringInput::ExactString(_) | SourceStringInput::StringSubclass(_)
+                )
+        ))
+    }
+
+    fn ensure_string(&self, _value: TupleValue) -> Result<TupleValue, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "scalar conversion must not run",
+        ))
+    }
+
+    fn source_iter<'a>(
+        &'a self,
+        value: &'a TupleValue,
+    ) -> Result<PyArgsMaskIter<'a, TupleValue>, SourceError> {
+        TupleProvider.source_iter(value)
+    }
+}
 struct TupleProvider;
 
 impl EnsureStrTupleProvider<TupleValue> for TupleProvider {
@@ -559,6 +587,15 @@ fn source_ensure_str_classifies_lazily_and_short_circuits_iteration() {
         &TupleProvider,
     ))
     .unwrap();
+    let scalar_direct = _ensure_str_tuple(EnsureStrTupleInput::new(
+        TupleValue::Probe(Arc::clone(&subclass_handle)),
+        &RejectingTupleProvider,
+    ))
+    .unwrap();
+    match &scalar_direct[0] {
+        TupleValue::Probe(handle) => assert!(Arc::ptr_eq(handle, &subclass_handle)),
+        TupleValue::Sequence(_) => panic!("direct string became a sequence"),
+    }
     match &scalar_returned[0] {
         TupleValue::Probe(handle) => assert!(Arc::ptr_eq(handle, &subclass_handle)),
         TupleValue::Sequence(_) => panic!("scalar string became a sequence"),
