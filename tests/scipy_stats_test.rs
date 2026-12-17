@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
-use jax::scipy::stats::{bernoulli, beta, binom, expon, gamma, norm, poisson};
+use jax::scipy::stats::{bernoulli, beta, binom, cauchy, expon, gamma, norm, poisson};
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
     Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
@@ -276,4 +276,30 @@ fn gamma_distribution_matches_exponential_reference() {
     let two = scalar(2.0);
     let shaped = f32_data(&gamma::pdf(&arr(vec![1.0]), &two, &loc, &scale).unwrap())[0];
     close(shaped, (-1.0_f32).exp(), 1e-5);
+}
+
+#[test]
+fn cauchy_distribution_matches_reference_values() {
+    let zero = scalar(0.0);
+    let one = scalar(1.0);
+    let pdf = f32_data(&cauchy::pdf(&zero, &zero, &one).unwrap())[0];
+    close(pdf, 1.0 / std::f32::consts::PI, 1e-6);
+    let logpdf = f32_data(&cauchy::logpdf(&zero, &zero, &one).unwrap())[0];
+    close(logpdf, -(std::f32::consts::PI).ln(), 1e-6);
+
+    let x = arr(vec![0.0, 1.0]);
+    let cdf = f32_data(&cauchy::cdf(&x, &zero, &one).unwrap());
+    close(cdf[0], 0.5, 1e-6);
+    close(cdf[1], 0.75, 1e-5);
+    let sf = f32_data(&cauchy::sf(&x, &zero, &one).unwrap());
+    close(sf[0], 0.5, 1e-6);
+    close(sf[1], 0.25, 1e-5);
+    let logcdf = f32_data(&cauchy::logcdf(&x, &zero, &one).unwrap());
+    close(logcdf[1], 0.75_f32.ln(), 1e-5);
+    let logsf = f32_data(&cauchy::logsf(&x, &zero, &one).unwrap());
+    close(logsf[1], 0.25_f32.ln(), 1e-5);
+
+    // loc/scale shift and stretch the distribution.
+    let shifted = f32_data(&cauchy::cdf(&arr(vec![3.0]), &scalar(1.0), &scalar(2.0)).unwrap())[0];
+    close(shifted, 0.75, 1e-5);
 }
