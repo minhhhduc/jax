@@ -16,6 +16,11 @@ macro_rules! ad_util_p2cz {
 }
 
 #[macro_export]
+macro_rules! ad_util_zero_from_primal {
+    ($val:expr, $symbolic_zeros:expr, $provider:expr $(,)?) => {{ $crate::_src::ad_util::zero_from_primal($val, $symbolic_zeros, $provider) }};
+}
+
+#[macro_export]
 macro_rules! ad_util_a2tz {
     ($aval:expr $(,)?) => {{ $crate::_src::ad_util::a2tz($aval) }};
 }
@@ -40,5 +45,5 @@ pub use crate::{
     ad_util_p2tz as p2tz,
     ad_util_replace_internal_symbolic_zeros as replace_internal_symbolic_zeros,
     ad_util_replace_rule_output_symbolic_zeros as replace_rule_output_symbolic_zeros,
-    ad_util_zeros_like_aval as zeros_like_aval,
+    ad_util_zero_from_primal as zero_from_primal, ad_util_zeros_like_aval as zeros_like_aval,
 };
