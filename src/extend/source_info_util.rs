@@ -7,5 +7,5 @@
 pub use crate::_src::source_info_util::{
     NameStack, SourceInfo, current, current_name_stack, extend_name_stack, new_name_stack,
     new_source_info, register_exclusion, reset_name_stack, set_name_stack, summarize,
-    transform_name_stack,
+    transform_name_stack, user_context,
 };

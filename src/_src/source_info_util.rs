@@ -732,6 +732,58 @@ pub fn has_user_context(error: &(dyn Error + 'static)) -> bool {
     false
 }
 
+/// Source `UserContextManager`.
+///
+/// The traceback handle is caller/provider-owned.  This manager only swaps
+/// the represented source-info context; exception traceback rewriting remains
+/// unavailable without the source traceback runtime.
+pub struct UserContextManager {
+    traceback: Option<CoreIrValue>,
+    name_stack: Option<NameStack>,
+    prev: Option<SourceInfo>,
+}
+
+impl UserContextManager {
+    pub fn new(traceback: Option<CoreIrValue>, name_stack: Option<NameStack>) -> Self {
+        Self {
+            traceback,
+            name_stack,
+            prev: None,
+        }
+    }
+
+    /// Source `__enter__`: install the supplied traceback and optional stack.
+    pub fn enter(&mut self) {
+        let prev = current();
+        let name_stack = self
+            .name_stack
+            .clone()
+            .unwrap_or_else(|| prev.name_stack().clone());
+        self.prev = Some(prev);
+        set_current(SourceInfo::new(self.traceback.clone(), name_stack));
+    }
+
+    /// Source `__exit__`: restore the retained context.
+    pub fn exit(&mut self) -> Result<(), SourceError> {
+        let prev = self.prev.as_ref().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::AttributeError,
+                "'UserContextManager' object has no attribute 'prev'",
+            )
+        })?;
+        set_current(prev.clone());
+        Ok(())
+    }
+}
+
+/// Construct a source user-context manager.
+pub fn user_context(
+    traceback: Option<CoreIrValue>,
+    name_stack: Option<NameStack>,
+) -> UserContextManager {
+    UserContextManager::new(traceback, name_stack)
+}
+
 // ---------------------------------------------------------------------------
 // Thread-local source-info context
 // ---------------------------------------------------------------------------
