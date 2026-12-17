@@ -529,6 +529,29 @@ impl BatchProvider for TestBatchProvider {
         args: &[CoreIrValue],
         params: &JaxprParams,
     ) -> Result<CoreIrValue, CoreIrError> {
+        if prim.name().as_deref().ok() == Some("remat") {
+            let jaxpr = params
+                .read()
+                .unwrap()
+                .get("jaxpr")
+                .unwrap()
+                .downcast_ref::<Jaxpr>()
+                .unwrap()
+                .clone();
+            let consts = jaxpr.consts().read().unwrap().clone();
+            let mut bridge = EvalBridge(self);
+            let outs =
+                eval_jaxpr(&jaxpr, &consts, args, false, &mut bridge).map_err(
+                    |error| match error {
+                        jax::_src::core::JaxprError::Core(error) => error,
+                        other => CoreIrError::Source(SourceError::new(
+                            SourceErrorClass::AssertionError,
+                            other.to_string(),
+                        )),
+                    },
+                )?;
+            return Ok(Arc::new(JaxprTuple::new(outs)) as CoreIrValue);
+        }
         if let Some(p) = prim.as_primitive() {
             return p.call_impl(args, params);
         }
@@ -1406,4 +1429,65 @@ fn batch_round_trips_values_with_map_specs() {
     )
     .unwrap_err();
     assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+}
+
+#[test]
+fn remat_vmap_rule_batches_the_inner_jaxpr() {
+    use jax::_src::ad_checkpoint::{install_remat_vmap_rule, remat_p};
+
+    install_remat_vmap_rule();
+    let (neg_p, _add_p, _mul_p, _reduce_sum_p, prov) = setup_batch_prims();
+    let x = Var::new(AbstractValueRef::new(TensorAval { shape: vec![3] }));
+    let y = Var::new(AbstractValueRef::new(TensorAval { shape: vec![3] }));
+    let jaxpr = Jaxpr::new_normal(
+        &EmptyCtxProvider,
+        vec![],
+        vec![x.clone()],
+        vec![Atom::Var(y.clone())],
+        vec![new_jaxpr_eqn(
+            vec![Atom::Var(x)],
+            vec![y],
+            PrimitiveRef::from(&neg_p),
+            JaxprParams::default(),
+            Effects::new(),
+            Some(new_source_info()),
+            JaxprEqnContext::new(&EmptyCtxProvider).unwrap(),
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut params = IndexMap::new();
+    params.insert("jaxpr".to_owned(), Arc::new(jaxpr) as CoreIrValue);
+    params.insert("prevent_cse".to_owned(), Arc::new(true) as CoreIrValue);
+    let params = Arc::new(RwLock::new(params));
+
+    let axis_data = AxisData::new(Some("batch".to_owned()), 2, None, None);
+    let input = TensorVal::arc(vec![2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let (outs, out_dims) = batch_subtrace(
+        |trace, args| {
+            let parent: CoreIrValue = Arc::new(trace.clone());
+            let out = jax::_src::interpreters::batching::bind_batch_primitive_with_parent(
+                Some(&parent),
+                remat_p(),
+                &[Arc::clone(&args[0])],
+                &params,
+                &prov,
+            )?;
+            jax::_src::interpreters::batching::unpack_multi_values(&out)
+        },
+        None,
+        TraceTag::new(),
+        axis_data,
+        &[BatchDim::Axis(0)],
+        &[input],
+        &prov,
+    )
+    .unwrap();
+    assert_eq!(out_dims, vec![BatchDim::Axis(0)]);
+    let host = tensor_ref(&outs[0]);
+    assert_eq!(host.shape, vec![2, 3]);
+    assert_eq!(host.data, vec![-1.0, -2.0, -3.0, -4.0, -5.0, -6.0]);
 }

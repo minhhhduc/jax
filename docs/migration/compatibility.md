@@ -60,6 +60,9 @@ case types from `partial_eval.py` in `src/_src/interpreters/partial_eval.rs`.
   masks with `partition_list` and marks staged params `differentiated`; a
   boolean mask passes through unchanged. `remat_dce` prunes equations/inputs
   with the shared `dce_jaxpr` and keeps the source's all-dead fast path.
+- `remat_vmap` batches the stored jaxpr with `batch_jaxpr_axes` (`ZeroIfMapped`
+  outputs), exposes consts as operands, prefixes tuple `prevent_cse` masks, and
+  registers as a fancy batcher.
 - `name_p` is an identity primitive whose `name` parameter is a Rust `String`;
   `checkpoint_name`/`checkpoint_name_fwd` bind it through the host seam, and
   `install_name_rules` registers the source `name_jvp`/`name_batcher` rules

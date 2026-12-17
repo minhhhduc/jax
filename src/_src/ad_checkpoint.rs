@@ -802,3 +802,118 @@ pub fn remat_dce(
         )),
     ))
 }
+
+// ---------------------------------------------------------------------------
+// remat batching rule
+// ---------------------------------------------------------------------------
+
+fn remat_vmap_rule(
+    parent: Option<&CoreIrValue>,
+    axis_data: &super::interpreters::batching::AxisData,
+    args: &[CoreIrValue],
+    dims: &[super::interpreters::batching::BatchDim],
+    params: &JaxprParams,
+    provider: &dyn super::interpreters::batching::BatchProvider,
+) -> Result<(CoreIrValue, Vec<super::interpreters::batching::BatchDim>), CoreIrError> {
+    use super::interpreters::batching::{BatchDim, OutAxisDest};
+    let jaxpr = params
+        .read()
+        .expect("JaxprParams lock poisoned")
+        .get("jaxpr")
+        .and_then(|value| value.downcast_ref::<Jaxpr>().cloned())
+        .ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "remat vmap requires a jaxpr parameter",
+            ))
+        })?;
+    if jaxpr.num_consts() != 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            "remat vmap requires a jaxpr without constvars",
+        )));
+    }
+    let out_count = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .len();
+    let out_dest = vec![OutAxisDest::ZeroIfMapped; out_count];
+    let (jaxpr_batched, out_batched) = super::interpreters::batching::batch_jaxpr_axes(
+        &jaxpr, axis_data, dims, &out_dest, provider,
+    )
+    .map_err(|error| match error {
+        super::core::JaxprError::Core(error) => error,
+        other => CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            other.to_string(),
+        )),
+    })?;
+    let (jaxpr_batched, consts) =
+        super::interpreters::partial_eval::separate_consts(&jaxpr_batched).map_err(|error| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::AssertionError,
+                error.to_string(),
+            ))
+        })?;
+    let prevent_cse_value = read_prevent_cse(params);
+    let prevent_cse = match prevent_cse_value.downcast_ref::<bool>() {
+        Some(_) => prevent_cse_value,
+        None => {
+            let original = prevent_cse_value
+                .downcast_ref::<super::tree_util::PyTreeTuple>()
+                .map(|tuple| tuple.0.clone())
+                .unwrap_or_default();
+            let mut flags: Vec<CoreIrValue> = consts
+                .iter()
+                .map(|_| Arc::new(false) as CoreIrValue)
+                .collect();
+            flags.extend(original);
+            Arc::new(super::tree_util::PyTreeTuple(flags)) as CoreIrValue
+        }
+    };
+    let policy = param_remat_policy(params);
+    let differentiated = params
+        .read()
+        .expect("JaxprParams lock poisoned")
+        .get("differentiated")
+        .and_then(|value| value.downcast_ref::<bool>().copied())
+        .unwrap_or(false);
+    let new_params = remat_params(jaxpr_batched, prevent_cse, differentiated, policy);
+    let mut all_args = consts;
+    all_args.extend(args.iter().cloned());
+    let out = super::interpreters::batching::bind_batch_primitive_with_parent(
+        parent,
+        remat_p(),
+        &all_args,
+        &new_params,
+        provider,
+    )?;
+    let out_dims = out_batched
+        .iter()
+        .map(|batched| {
+            if *batched {
+                BatchDim::Axis(0)
+            } else {
+                BatchDim::NotMapped
+            }
+        })
+        .collect();
+    Ok((out, out_dims))
+}
+
+/// Register the source `remat_vmap` rule once.
+pub fn install_remat_vmap_rule() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let prim = remat_p()
+            .as_primitive()
+            .expect("remat is a concrete primitive");
+        super::interpreters::batching::register_fancy_batcher(
+            &prim,
+            Arc::new(|parent, axis_data, args, dims, params, provider| {
+                remat_vmap_rule(parent, axis_data, args, dims, params, provider)
+            }),
+        );
+    });
+}
