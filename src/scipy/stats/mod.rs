@@ -8,6 +8,7 @@ pub mod chi2;
 pub mod expon;
 pub mod gamma;
 pub mod laplace;
+pub mod logistic;
 pub mod norm;
 pub mod poisson;
 pub mod t;

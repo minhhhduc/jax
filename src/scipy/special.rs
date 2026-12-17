@@ -48,6 +48,16 @@ pub fn digamma(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     unary(x, reference::digamma)
 }
 
+/// `jax.scipy.special.expit`.
+pub fn expit(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    unary(x, reference::expit)
+}
+
+/// `jax.scipy.special.logit`.
+pub fn logit(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    unary(x, reference::logit)
+}
+
 /// `jax.scipy.special.ndtr`.
 pub fn ndtr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     unary(x, reference::ndtr)

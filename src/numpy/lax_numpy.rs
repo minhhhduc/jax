@@ -141,6 +141,13 @@ binary_op!(
     logical_or => or_p,
 );
 
+/// `jnp.logaddexp` over the host reference seam.
+pub fn logaddexp(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let result = crate::_src::lax_reference::logaddexp(host_array(x)?, host_array(y)?)
+        .map_err(|error| shape_error(error.to_string()))?;
+    Ok(std::sync::Arc::new(result) as CoreIrValue)
+}
+
 /// `jnp.square`: `lax.square` is the multiply-based reference rule.
 pub fn square(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     unary(lax::square_p(), x)
