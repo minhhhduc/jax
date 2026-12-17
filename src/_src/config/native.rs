@@ -18,11 +18,11 @@ use crate::_src::tree_util::{PyTreeNone, PyTreeTuple};
 
 use super::super::deprecations::{python_float_repr, python_repr};
 use super::{
-    ConfigMetadata, ConfigParseError, ExplicitX64Mode, NativeConfigProvider, NativeSlot,
-    NumpyDtypePromotion, SourceEnum, SourceEnumInput, SourceEnumValue, SourceErrorClass,
-    SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue, SourceOptionalBoolValue,
-    SourceOptionalStringStateValue, SourceStringInput, SourceStringStateValue, SourceStringValue,
-    SourceTruthiness,
+    ConfigMetadata, ConfigParseError, ExplicitX64Mode, LegacyPrngKeyState, NativeConfigProvider,
+    NativeSlot, NumpyDtypePromotion, SourceEnum, SourceEnumInput, SourceEnumValue,
+    SourceErrorClass, SourceNumericDiagnostic, SourceNumericInput, SourceNumericValue,
+    SourceOptionalBoolValue, SourceOptionalStringStateValue, SourceStringInput,
+    SourceStringStateValue, SourceStringValue, SourceTruthiness,
 };
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -110,6 +110,7 @@ enum ValueKind {
     String(String),
     Explicit(ExplicitX64Mode),
     Promotion(NumpyDtypePromotion),
+    Legacy(LegacyPrngKeyState),
 }
 
 /// A native value with an explicit source protocol and stable ABI identity.
@@ -208,6 +209,12 @@ impl NativeConfigValue {
                 kind: ValueKind::Promotion(payload),
             });
         }
+        if let Some(&payload) = value.payload::<LegacyPrngKeyState>() {
+            return Ok(Self {
+                value,
+                kind: ValueKind::Legacy(payload),
+            });
+        }
         Err(NativeConfigError::UnsupportedValue)
     }
 
@@ -299,6 +306,23 @@ impl From<NumpyDtypePromotion> for NativeConfigValue {
     }
 }
 
+impl From<LegacyPrngKeyState> for NativeConfigValue {
+    fn from(value: LegacyPrngKeyState) -> Self {
+        static ALLOW: OnceLock<NativeConfigValue> = OnceLock::new();
+        static WARN: OnceLock<NativeConfigValue> = OnceLock::new();
+        static ERROR: OnceLock<NativeConfigValue> = OnceLock::new();
+        let slot = match value {
+            LegacyPrngKeyState::Allow => &ALLOW,
+            LegacyPrngKeyState::Warn => &WARN,
+            LegacyPrngKeyState::Error => &ERROR,
+        };
+        slot.get_or_init(|| Self {
+            value: ConfigValue::new(value),
+            kind: ValueKind::Legacy(value),
+        })
+        .clone()
+    }
+}
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub struct NativeValueCodecError(&'static str);
 
@@ -398,6 +422,20 @@ impl TryFrom<NativeConfigValue> for NumpyDtypePromotion {
     }
 }
 
+impl TryFrom<NativeConfigValue> for LegacyPrngKeyState {
+    type Error = NativeValueCodecError;
+
+    fn try_from(value: NativeConfigValue) -> Result<Self, NativeValueCodecError> {
+        match value.kind {
+            ValueKind::Legacy(value) => Ok(value),
+            ValueKind::String(value) => LegacyPrngKeyState::from_source_str(&value)
+                .map_err(|_| NativeValueCodecError("invalid legacy PRNG key state")),
+            _ => Err(NativeValueCodecError(
+                "native config value is not legacy PRNG key state",
+            )),
+        }
+    }
+}
 impl SourceTruthiness for NativeConfigValue {
     fn source_truthy(&self) -> Result<bool, ConfigParseError> {
         match &self.kind {
@@ -408,7 +446,7 @@ impl SourceTruthiness for NativeConfigValue {
             ValueKind::EmptyTuple => Ok(false),
             ValueKind::Tuple(value) => Ok(!value.0.is_empty()),
             ValueKind::String(value) => Ok(!value.is_empty()),
-            ValueKind::Explicit(_) | ValueKind::Promotion(_) => Ok(true),
+            ValueKind::Explicit(_) | ValueKind::Promotion(_) | ValueKind::Legacy(_) => Ok(true),
         }
     }
 }
@@ -436,7 +474,9 @@ impl SourceNumericValue for NativeConfigValue {
             }
             ValueKind::Float(_) => SourceNumericInput::Float,
             ValueKind::EmptyTuple | ValueKind::Tuple(_) => SourceNumericInput::Other,
-            ValueKind::String(_) | ValueKind::Promotion(_) => SourceNumericInput::Other,
+            ValueKind::String(_) | ValueKind::Promotion(_) | ValueKind::Legacy(_) => {
+                SourceNumericInput::Other
+            }
         }
     }
 
@@ -485,6 +525,14 @@ impl SourceNumericValue for NativeConfigValue {
                 },
                 type_name: "<enum 'NumpyDtypePromotion'>".to_owned(),
             }),
+            ValueKind::Legacy(value) => Ok(SourceNumericDiagnostic {
+                repr: match value {
+                    LegacyPrngKeyState::Allow => "allow".to_owned(),
+                    LegacyPrngKeyState::Warn => "warn".to_owned(),
+                    LegacyPrngKeyState::Error => "error".to_owned(),
+                },
+                type_name: "<enum 'LegacyPrngKeyState'>".to_owned(),
+            }),
         }
     }
 }
@@ -497,6 +545,11 @@ impl SourceStringValue for NativeConfigValue {
             ValueKind::Promotion(value) => SourceStringInput::StringSubclass(match value {
                 NumpyDtypePromotion::Standard => "standard",
                 NumpyDtypePromotion::Strict => "strict",
+            }),
+            ValueKind::Legacy(value) => SourceStringInput::StringSubclass(match value {
+                LegacyPrngKeyState::Allow => "allow",
+                LegacyPrngKeyState::Warn => "warn",
+                LegacyPrngKeyState::Error => "error",
             }),
             ValueKind::Bool(_)
             | ValueKind::Integer(_)
@@ -560,6 +613,14 @@ impl SourceEnumValue<ExplicitX64Mode> for NativeConfigValue {
                 NumpyDtypePromotion::Standard => "standard".to_owned(),
                 NumpyDtypePromotion::Strict => "strict".to_owned(),
             }),
+            ValueKind::Legacy(value) => SourceEnumInput::Other {
+                repr: match value {
+                    LegacyPrngKeyState::Allow => "allow".to_owned(),
+                    LegacyPrngKeyState::Warn => "warn".to_owned(),
+                    LegacyPrngKeyState::Error => "error".to_owned(),
+                },
+                type_name: "<enum 'LegacyPrngKeyState'>".to_owned(),
+            },
         })
     }
 }
@@ -572,6 +633,14 @@ impl SourceEnumValue<NumpyDtypePromotion> for NativeConfigValue {
                 NumpyDtypePromotion::Standard => "standard".to_owned(),
                 NumpyDtypePromotion::Strict => "strict".to_owned(),
             }),
+            ValueKind::Legacy(value) => SourceEnumInput::Other {
+                repr: match value {
+                    LegacyPrngKeyState::Allow => "allow".to_owned(),
+                    LegacyPrngKeyState::Warn => "warn".to_owned(),
+                    LegacyPrngKeyState::Error => "error".to_owned(),
+                },
+                type_name: "<enum 'LegacyPrngKeyState'>".to_owned(),
+            },
             ValueKind::None => SourceEnumInput::Other {
                 repr: "None".to_owned(),
                 type_name: "<class 'NoneType'>".to_owned(),
@@ -611,6 +680,56 @@ impl SourceEnumValue<NumpyDtypePromotion> for NativeConfigValue {
     }
 }
 
+impl SourceEnumValue<LegacyPrngKeyState> for NativeConfigValue {
+    fn source_enum_input(&self) -> Result<SourceEnumInput<LegacyPrngKeyState>, ConfigParseError> {
+        Ok(match &self.kind {
+            ValueKind::String(value) => SourceEnumInput::String(value.clone()),
+            ValueKind::Legacy(value) => SourceEnumInput::Enum(*value),
+            ValueKind::None => SourceEnumInput::Other {
+                repr: "None".to_owned(),
+                type_name: "<class 'NoneType'>".to_owned(),
+            },
+            ValueKind::Bool(value) => SourceEnumInput::Other {
+                repr: value
+                    .to_string()
+                    .replace("true", "True")
+                    .replace("false", "False"),
+                type_name: "<class 'bool'>".to_owned(),
+            },
+            ValueKind::Integer(value) => SourceEnumInput::Other {
+                repr: source_int_repr(value)?,
+                type_name: "<class 'int'>".to_owned(),
+            },
+            ValueKind::Float(value) => SourceEnumInput::Other {
+                repr: python_float_repr(*value),
+                type_name: "<class 'float'>".to_owned(),
+            },
+            ValueKind::EmptyTuple => SourceEnumInput::Other {
+                repr: "()".to_owned(),
+                type_name: "<class 'tuple'>".to_owned(),
+            },
+            ValueKind::Tuple(value) => SourceEnumInput::Other {
+                repr: tuple_repr(value)?,
+                type_name: "<class 'tuple'>".to_owned(),
+            },
+            ValueKind::Explicit(value) => SourceEnumInput::Other {
+                repr: match value {
+                    ExplicitX64Mode::Warn => "1".to_owned(),
+                    ExplicitX64Mode::Error => "2".to_owned(),
+                    ExplicitX64Mode::Allow => "3".to_owned(),
+                },
+                type_name: "<enum 'ExplicitX64Mode'>".to_owned(),
+            },
+            ValueKind::Promotion(value) => SourceEnumInput::Other {
+                repr: match value {
+                    NumpyDtypePromotion::Standard => "standard".to_owned(),
+                    NumpyDtypePromotion::Strict => "strict".to_owned(),
+                },
+                type_name: "<enum 'NumpyDtypePromotion'>".to_owned(),
+            },
+        })
+    }
+}
 #[derive(Debug)]
 pub enum NativeConfigError {
     Api(ConfigApiError),
