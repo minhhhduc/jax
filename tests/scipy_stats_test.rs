@@ -541,4 +541,11 @@ fn logistic_function_like_macros_share_the_public_functions() {
     let expit = jax::macros::scipy::special::expit!(x.clone()).unwrap();
     let expected = jax::scipy::special::expit(&x).unwrap();
     assert_eq!(f32_data(&expit), f32_data(&expected));
+    let integer = Arc::new(HostArray::scalar(jax::_src::host_array::HostScalar::I64(1)).unwrap())
+        as CoreIrValue;
+    let promoted = jax::numpy::logaddexp(&integer, &integer).unwrap();
+    let promoted = (&*promoted as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .unwrap();
+    assert!(matches!(promoted.storage(), HostStorage::F64(_)));
 }

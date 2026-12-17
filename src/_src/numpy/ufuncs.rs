@@ -2,6 +2,7 @@
 
 use super::lax_numpy::{binary, host_array, shape_error, unary};
 use crate::_src::core::{CoreIrError, CoreIrValue};
+use crate::_src::dtypes::{self, ArrayDType, DTypeInput, DtypeConfig, DtypeResult};
 use crate::_src::lax::lax;
 
 /// `jnp.logaddexp` over the host reference seam.
@@ -77,6 +78,31 @@ binary_op!(
     logical_and => and_p,
     logical_or => or_p,
 );
+
+/// `jnp.logaddexp` over the host reference seam.
+pub fn logaddexp(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let left = host_array(x)?;
+    let right = host_array(y)?;
+    let inputs = [
+        DTypeInput::Array(ArrayDType::strong(left.dtype())),
+        DTypeInput::Array(ArrayDType::strong(right.dtype())),
+    ];
+    let dtype = match dtypes::result_type(&DtypeConfig::default(), &inputs)
+        .map_err(|error| shape_error(error.to_string()))?
+    {
+        DtypeResult::Builtin(dtype) => dtypes::to_inexact_dtype(dtype),
+        DtypeResult::Extended(_) => return Err(shape_error("extended dtypes are unsupported")),
+    };
+    let left = left
+        .cast(dtype)
+        .map_err(|error| shape_error(error.to_string()))?;
+    let right = right
+        .cast(dtype)
+        .map_err(|error| shape_error(error.to_string()))?;
+    let result = crate::_src::lax_reference::logaddexp(&left, &right)
+        .map_err(|error| shape_error(error.to_string()))?;
+    Ok(std::sync::Arc::new(result) as CoreIrValue)
+}
 
 pub fn square(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     unary(lax::square_p(), x)
