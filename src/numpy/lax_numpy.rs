@@ -11,6 +11,7 @@ use crate::_src::core::{
     CoreIrError, CoreIrValue, JaxprParams, PrimitiveRef, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
+use crate::_src::host_array::{HostArray, HostArrayError, HostScalar};
 use crate::_src::lax::eval::eval_primitive_host;
 use crate::_src::lax::lax;
 use crate::_src::tree_util::{PyTreeTuple, PyTreeValue};
@@ -24,6 +25,15 @@ fn parameter(name: &str, value: CoreIrValue) -> (String, CoreIrValue) {
 }
 
 fn int_tuple(values: &[usize]) -> CoreIrValue {
+    std::sync::Arc::new(PyTreeTuple(
+        values
+            .iter()
+            .map(|value| std::sync::Arc::new(BigInt::from(*value)) as PyTreeValue)
+            .collect(),
+    ))
+}
+
+fn isize_tuple(values: &[isize]) -> CoreIrValue {
     std::sync::Arc::new(PyTreeTuple(
         values
             .iter()
@@ -152,11 +162,11 @@ fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {
 }
 
 /// `jnp.reshape`.
-pub fn reshape(x: &CoreIrValue, new_shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+pub fn reshape(x: &CoreIrValue, new_shape: &[isize]) -> Result<CoreIrValue, CoreIrError> {
     apply(
         lax::reshape_p(),
         std::slice::from_ref(x),
-        params(vec![parameter("new_sizes", int_tuple(new_shape))]),
+        params(vec![parameter("new_sizes", isize_tuple(new_shape))]),
     )
 }
 
@@ -305,7 +315,7 @@ pub fn astype(x: &CoreIrValue, dtype: DType) -> Result<CoreIrValue, CoreIrError>
 
 fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
     (&**value as &dyn std::any::Any)
-        .downcast_ref::<crate::_src::host_array::HostArray>()
+        .downcast_ref::<HostArray>()
         .map(|array| array.shape().to_vec())
         .ok_or_else(|| {
             CoreIrError::Source(SourceError::new(
@@ -313,4 +323,140 @@ fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
                 "numpy host operations require a host array operand",
             ))
         })
+}
+
+// ---------------------------------------------------------------------------
+// Array creation and reductions
+//
+// The source routes reductions through `lax.reduce` with a reducer jaxpr;
+// until a host lowering for that higher-order primitive exists, the eager seam
+// applies the equivalent `HostArray` kernels, which define the same
+// sum/prod/max/min/any/all/mean values for the supported dtypes.
+// ---------------------------------------------------------------------------
+
+fn host_array(value: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+    (&**value as &dyn std::any::Any)
+        .downcast_ref::<HostArray>()
+        .ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "numpy host operations require a host array operand",
+            ))
+        })
+}
+
+type HostReduceFn = fn(&HostArray, Option<&[isize]>, bool) -> Result<HostArray, HostArrayError>;
+
+fn reduce_with(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+    reduce: HostReduceFn,
+) -> Result<CoreIrValue, CoreIrError> {
+    let array =
+        reduce(host_array(x)?, axis, keepdims).map_err(|error| shape_error(error.to_string()))?;
+    Ok(std::sync::Arc::new(array) as CoreIrValue)
+}
+
+/// `jnp.sum`.
+pub fn sum(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    reduce_with(x, axis, keepdims, HostArray::sum)
+}
+
+/// `jnp.prod`.
+pub fn prod(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    reduce_with(x, axis, keepdims, HostArray::prod)
+}
+
+/// `jnp.max`.
+pub fn max(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    reduce_with(x, axis, keepdims, HostArray::max)
+}
+
+/// `jnp.min`.
+pub fn min(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    reduce_with(x, axis, keepdims, HostArray::min)
+}
+
+/// `jnp.mean`.
+pub fn mean(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    reduce_with(x, axis, keepdims, HostArray::mean)
+}
+
+/// `jnp.any`.
+pub fn any(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    reduce_with(x, axis, keepdims, HostArray::any)
+}
+
+/// `jnp.all`.
+pub fn all(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    reduce_with(x, axis, keepdims, HostArray::all)
+}
+
+/// `jnp.zeros`.
+pub fn zeros(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    let array =
+        HostArray::zeros(shape.to_vec(), dtype).map_err(|error| shape_error(error.to_string()))?;
+    Ok(std::sync::Arc::new(array) as CoreIrValue)
+}
+
+/// `jnp.ones`.
+pub fn ones(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    let array =
+        HostArray::ones(shape.to_vec(), dtype).map_err(|error| shape_error(error.to_string()))?;
+    Ok(std::sync::Arc::new(array) as CoreIrValue)
+}
+
+/// `jnp.full`.
+pub fn full(shape: &[usize], value: HostScalar) -> Result<CoreIrValue, CoreIrError> {
+    let array =
+        HostArray::full(shape.to_vec(), value).map_err(|error| shape_error(error.to_string()))?;
+    Ok(std::sync::Arc::new(array) as CoreIrValue)
+}
+
+/// `jnp.array` for a flat `f32` literal buffer.
+pub fn array(values: Vec<f32>) -> CoreIrValue {
+    std::sync::Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
+}
+
+/// `jnp.arange` over `f32` values with the source's half-open range semantics.
+pub fn arange(start: f32, stop: f32, step: f32) -> Result<CoreIrValue, CoreIrError> {
+    if step == 0.0 {
+        return Err(shape_error("arange step must not be zero"));
+    }
+    let mut values = Vec::new();
+    let mut current = start;
+    while (step > 0.0 && current < stop) || (step < 0.0 && current > stop) {
+        values.push(current);
+        current += step;
+    }
+    Ok(array(values))
 }

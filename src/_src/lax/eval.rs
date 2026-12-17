@@ -343,9 +343,9 @@ fn eval_lax_primitive(
                 .map_err(CoreIrError::Source)?
                 .ok_or_else(|| provider_error("reshape requires new_sizes"))?;
             let dimensions = param_ints(params, "dimensions").map_err(CoreIrError::Source)?;
-            let shape: Vec<usize> = new_sizes
+            let shape: Vec<isize> = new_sizes
                 .iter()
-                .map(|dim| to_usize(dim, "reshape dimension"))
+                .map(|dim| to_i64(dim, "reshape dimension").map(|value| value as isize))
                 .collect::<Result<_, _>>()?;
             let permuted = match dimensions {
                 None => arrays[0].clone(),
@@ -358,11 +358,7 @@ fn eval_lax_primitive(
                     ))
                     .map_err(host_error)?,
             };
-            single(
-                permuted
-                    .reshape(&shape.iter().map(|dim| *dim as isize).collect::<Vec<_>>())
-                    .map_err(host_error)?,
-            )
+            single(permuted.reshape(&shape).map_err(host_error)?)
         }
         "broadcast_in_dim" => {
             require_args(arrays, 1, name)?;

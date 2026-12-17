@@ -114,6 +114,11 @@ fn shape_operations_preserve_data_layout() {
     assert_eq!(host(&reshaped).shape(), &[4]);
     assert_eq!(f32_data(&reshaped), vec![1.0, 2.0, 3.0, 4.0]);
 
+    let inferred = jnp::reshape(&x, &[-1]).unwrap();
+    assert_eq!(host(&inferred).shape(), &[4]);
+    let err = jnp::reshape(&x, &[-1, -1]).unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+
     let transposed = jnp::transpose(&x, None).unwrap();
     assert_eq!(host(&transposed).shape(), &[2, 2]);
     assert_eq!(f32_data(&transposed), vec![1.0, 3.0, 2.0, 4.0]);
@@ -153,5 +158,62 @@ fn astype_and_shape_errors_match_source_diagnostics() {
     assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
 
     let err = jnp::concatenate(&[], 0).unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+}
+
+#[test]
+fn reductions_match_host_kernel_values() {
+    let x = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+
+    let total = jnp::sum(&x, None, false).unwrap();
+    close(&f32_data(&total), &[10.0]);
+
+    let column_sums = jnp::sum(&x, Some(&[0]), false).unwrap();
+    assert_eq!(host(&column_sums).shape(), &[2]);
+    close(&f32_data(&column_sums), &[4.0, 6.0]);
+
+    let row_sums = jnp::sum(&x, Some(&[1]), true).unwrap();
+    assert_eq!(host(&row_sums).shape(), &[2, 1]);
+    close(&f32_data(&row_sums), &[3.0, 7.0]);
+
+    close(&f32_data(&jnp::prod(&x, None, false).unwrap()), &[24.0]);
+    close(&f32_data(&jnp::mean(&x, None, false).unwrap()), &[2.5]);
+    close(&f32_data(&jnp::max(&x, None, false).unwrap()), &[4.0]);
+    close(&f32_data(&jnp::min(&x, None, false).unwrap()), &[1.0]);
+
+    let mask = jnp::greater(&x, &arr(&[2, 2], vec![2.0, 2.0, 2.0, 2.0])).unwrap();
+    match host(&jnp::any(&mask, None, false).unwrap()).storage() {
+        jax::_src::host_array::HostStorage::Bool(values) => assert_eq!(values, &vec![true]),
+        other => panic!("expected bool storage, got {other:?}"),
+    }
+    match host(&jnp::all(&mask, None, false).unwrap()).storage() {
+        jax::_src::host_array::HostStorage::Bool(values) => assert_eq!(values, &vec![false]),
+        other => panic!("expected bool storage, got {other:?}"),
+    }
+}
+
+#[test]
+fn creation_helpers_fill_expected_buffers() {
+    let zeros = jnp::zeros(&[2, 2], DType::Float32).unwrap();
+    assert_eq!(host(&zeros).shape(), &[2, 2]);
+    close(&f32_data(&zeros), &[0.0, 0.0, 0.0, 0.0]);
+
+    let ones = jnp::ones(&[3], DType::Float32).unwrap();
+    assert_eq!(host(&ones).shape(), &[3]);
+    close(&f32_data(&ones), &[1.0, 1.0, 1.0]);
+
+    let full = jnp::full(&[2], jax::_src::host_array::HostScalar::F32(2.5)).unwrap();
+    close(&f32_data(&full), &[2.5, 2.5]);
+
+    let literal = jnp::array(vec![1.0, 2.0, 3.0]);
+    assert_eq!(host(&literal).shape(), &[3]);
+    close(&f32_data(&literal), &[1.0, 2.0, 3.0]);
+
+    let range = jnp::arange(0.0, 3.0, 1.0).unwrap();
+    close(&f32_data(&range), &[0.0, 1.0, 2.0]);
+    let descending = jnp::arange(2.0, -1.0, -1.0).unwrap();
+    close(&f32_data(&descending), &[2.0, 1.0, 0.0]);
+
+    let err = jnp::arange(0.0, 1.0, 0.0).unwrap_err();
     assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
 }
