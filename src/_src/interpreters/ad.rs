@@ -158,7 +158,8 @@ fn register_undefined_primal_pytree() {
                 }))
             }),
             None,
-        );
+        )
+        .expect("pytree registration must be unique");
     });
 }
 

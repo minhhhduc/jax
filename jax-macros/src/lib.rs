@@ -11,6 +11,7 @@ use syn::{
 fn jax_crate_path() -> proc_macro2::TokenStream {
     match crate_name("rust-jax") {
         Ok(FoundCrate::Itself) => quote!(::jax),
+        Ok(FoundCrate::Name(name)) if name == "rust_jax" => quote!(::jax),
         Ok(FoundCrate::Name(name)) => {
             let name = syn::Ident::new(&name, proc_macro2::Span::call_site());
             quote!(::#name)
@@ -681,6 +682,74 @@ pub fn register_custom_decorator_type(attr: TokenStream, item: TokenStream) -> T
     .into()
 }
 
+fn register_pytree_class_attribute(
+    attr: TokenStream,
+    item: TokenStream,
+    keyed: bool,
+) -> TokenStream {
+    if !attr.is_empty() {
+        return syn::Error::new(
+            proc_macro2::Span::call_site(),
+            "pytree class registration attributes do not accept arguments",
+        )
+        .into_compile_error()
+        .into();
+    }
+    let item = parse_macro_input!(item as Item);
+    let root = jax_crate_path();
+    let (ident, generics) = match &item {
+        Item::Struct(item) => (&item.ident, &item.generics),
+        Item::Enum(item) => (&item.ident, &item.generics),
+        Item::Union(item) => (&item.ident, &item.generics),
+        _ => {
+            return syn::Error::new_spanned(
+                item,
+                "pytree class registration requires a struct, enum, or union",
+            )
+            .into_compile_error()
+            .into();
+        }
+    };
+    let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
+    let method = if keyed {
+        format_ident!("__register_pytree_with_keys_class")
+    } else {
+        format_ident!("__register_pytree_node_class")
+    };
+    let register = if keyed {
+        quote! { #root::_src::tree_util::register_pytree_with_keys_class::<Self>(class) }
+    } else {
+        quote! { #root::_src::tree_util::register_pytree_node_class::<Self>(class) }
+    };
+    quote! {
+        #item
+
+        impl #impl_generics #ident #type_generics #where_clause {
+            #[doc(hidden)]
+            pub fn #method(
+                class: #root::_src::custom_api_util::ClassToken,
+            ) -> ::std::result::Result<
+                #root::_src::custom_api_util::ClassToken,
+                #root::_src::core::SourceError,
+            > {
+                #register
+            }
+        }
+    }
+    .into()
+}
+
+/// Register a typed Rust PyTree class through the shared node registry.
+#[proc_macro_attribute]
+pub fn register_pytree_node_class(attr: TokenStream, item: TokenStream) -> TokenStream {
+    register_pytree_class_attribute(attr, item, false)
+}
+
+/// Register a typed Rust keyed PyTree class through the shared node registry.
+#[proc_macro_attribute]
+pub fn register_pytree_with_keys_class(attr: TokenStream, item: TokenStream) -> TokenStream {
+    register_pytree_class_attribute(attr, item, true)
+}
 /// Attach typed, read-only source property metadata to an inherent method.
 ///
 /// The method is emitted unchanged.  The generated associated constructor

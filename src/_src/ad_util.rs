@@ -387,7 +387,8 @@ pub fn register_zero_pytree() {
                 }))
             }),
             None,
-        );
+        )
+        .expect("pytree registration must be unique");
     });
 }
 

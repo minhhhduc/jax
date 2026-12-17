@@ -4,19 +4,20 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use jax::_src::core::{JaxprTuple, SourceError, SourceErrorClass};
+use jax::_src::custom_api_util::ClassToken;
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
 use jax::_src::tree_util::{EqualityError, equality_errors, equality_errors_pytreedef};
 use jax::tree;
 use jax::tree_util::{
-    DictKey, FlattenedIndexKey, GetAttrKey, KeyEntry, PyTreeAuxValue, PyTreeDict, PyTreeKeyPaths,
-    PyTreeList, PyTreeTuple, PyTreeValue, SequenceKey, all_leaves,
-    broadcast_flattened_prefix_with_treedef, default_registry, flatten_one_level,
-    flatten_one_level_with_keys, is_tree_node, keystr, none_leaf_registry, pytree_none,
-    register_pytree_node, register_pytree_with_keys, register_static, tracing_registry, tree_all,
-    tree_broadcast, tree_flatten, tree_flatten_with_path, tree_leaves, tree_leaves_checked,
-    tree_leaves_with_path, tree_map, tree_map_with_path, tree_reduce, tree_reduce_associative,
-    tree_structure, tree_transpose, tree_unflatten, treedef_children, treedef_is_leaf,
-    treedef_is_strict_leaf, treedef_tuple,
+    DictKey, FlattenedIndexKey, GetAttrKey, KeyEntry, KeyLeafPair, PyTreeAuxValue, PyTreeDict,
+    PyTreeKeyPaths, PyTreeList, PyTreeNodeClass, PyTreeTuple, PyTreeValue, PyTreeWithKeysClass,
+    SequenceKey, all_leaves, broadcast_flattened_prefix_with_treedef, default_registry,
+    flatten_one_level, flatten_one_level_with_keys, is_tree_node, keystr, none_leaf_registry,
+    pytree_none, register_pytree_node, register_pytree_node_class, register_pytree_with_keys,
+    register_static, tracing_registry, tree_all, tree_broadcast, tree_flatten,
+    tree_flatten_with_path, tree_leaves, tree_leaves_checked, tree_leaves_with_path, tree_map,
+    tree_map_with_path, tree_reduce, tree_reduce_associative, tree_structure, tree_transpose,
+    tree_unflatten, treedef_children, treedef_is_leaf, treedef_is_strict_leaf, treedef_tuple,
 };
 
 fn val<T: Send + Sync + 'static>(v: T) -> PyTreeValue {
@@ -300,8 +301,9 @@ fn custom_registration_static_key_paths_debug_info_tree_module_and_macros() {
             }))
         }),
         None,
-    );
-    register_static::<StaticLabel>();
+    )
+    .unwrap();
+    register_static::<StaticLabel>().unwrap();
 
     let mut dict = BTreeMap::new();
     dict.insert(
@@ -367,7 +369,8 @@ fn custom_registration_static_key_paths_debug_info_tree_module_and_macros() {
         }),
         Arc::new(|_, ch| Ok(val(IndexedBox(as_i32(&ch[0]))))),
         None,
-    );
+    )
+    .unwrap();
     let ib = val(IndexedBox(99));
     let (ib_pairs, _) = flatten_one_level_with_keys(&ib).unwrap();
     assert_eq!(
@@ -492,7 +495,8 @@ fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
         }),
         Arc::new(|_, _| Ok(val(FailNode))),
         None,
-    );
+    )
+    .unwrap();
     let seen_fail_node = std::cell::Cell::new(0);
     let late_callback = |value: &PyTreeValue| {
         if (&**value as &dyn std::any::Any).is::<FailNode>() {
@@ -554,7 +558,8 @@ fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
         }),
         Arc::new(|_, children| Ok(children.into_iter().next().unwrap())),
         None,
-    );
+    )
+    .unwrap();
     let keyed_left = val(KeyedNode {
         key: "left".to_owned(),
         value: 1,
@@ -568,4 +573,234 @@ fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
         .unwrap()
         .unwrap_err();
     assert_eq!(key_error.class, SourceErrorClass::AssertionError);
+}
+
+#[derive(Debug)]
+struct RegisteredClassNode {
+    left: i32,
+    right: i32,
+    tag: String,
+}
+
+impl PyTreeNodeClass for RegisteredClassNode {
+    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+        Ok((
+            vec![val(self.left), val(self.right)],
+            PyTreeAuxValue::new(self.tag.clone()),
+        ))
+    }
+
+    fn tree_unflatten(
+        aux_data: &PyTreeAuxValue,
+        children: Vec<PyTreeValue>,
+    ) -> Result<Self, SourceError> {
+        if children.len() != 2 {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                "RegisteredClassNode expects two children",
+            ));
+        }
+        Ok(Self {
+            left: as_i32(&children[0]),
+            right: as_i32(&children[1]),
+            tag: aux_data.downcast_ref::<String>().cloned().ok_or_else(|| {
+                SourceError::new(SourceErrorClass::TypeError, "RegisteredClassNode tag")
+            })?,
+        })
+    }
+}
+
+struct RegisteredKeyedClass {
+    left: i32,
+    right: i32,
+}
+
+impl PyTreeWithKeysClass for RegisteredKeyedClass {
+    fn tree_flatten_with_keys(&self) -> Result<(Vec<KeyLeafPair>, PyTreeAuxValue), SourceError> {
+        Ok((
+            vec![
+                (
+                    KeyEntry::GetAttr(GetAttrKey {
+                        name: "left".to_owned(),
+                    }),
+                    val(self.left),
+                ),
+                (
+                    KeyEntry::GetAttr(GetAttrKey {
+                        name: "right".to_owned(),
+                    }),
+                    val(self.right),
+                ),
+            ],
+            PyTreeAuxValue::none(),
+        ))
+    }
+
+    fn tree_flatten(&self) -> Option<Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError>> {
+        Some(Ok((
+            vec![val(self.right), val(self.left)],
+            PyTreeAuxValue::none(),
+        )))
+    }
+
+    fn tree_unflatten(
+        _aux_data: &PyTreeAuxValue,
+        children: Vec<PyTreeValue>,
+    ) -> Result<Self, SourceError> {
+        if children.len() != 2 {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                "RegisteredKeyedClass expects two children",
+            ));
+        }
+        Ok(Self {
+            left: as_i32(&children[1]),
+            right: as_i32(&children[0]),
+        })
+    }
+}
+
+struct FailingRegisteredNode;
+
+impl PyTreeNodeClass for FailingRegisteredNode {
+    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::RuntimeError,
+            "registered flatten callback failed",
+        ))
+    }
+
+    fn tree_unflatten(
+        _aux_data: &PyTreeAuxValue,
+        _children: Vec<PyTreeValue>,
+    ) -> Result<Self, SourceError> {
+        Ok(Self)
+    }
+}
+#[jax::_src::tree_util::register_pytree_with_keys_class]
+struct AttributedKeyedClass(i32);
+
+impl PyTreeWithKeysClass for AttributedKeyedClass {
+    fn tree_flatten_with_keys(&self) -> Result<(Vec<KeyLeafPair>, PyTreeAuxValue), SourceError> {
+        Ok((
+            vec![(
+                KeyEntry::GetAttr(GetAttrKey {
+                    name: "value".to_owned(),
+                }),
+                val(self.0),
+            )],
+            PyTreeAuxValue::none(),
+        ))
+    }
+
+    fn tree_unflatten(
+        _aux_data: &PyTreeAuxValue,
+        children: Vec<PyTreeValue>,
+    ) -> Result<Self, SourceError> {
+        Ok(Self(as_i32(children.first().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::ValueError,
+                "missing keyed attributed child",
+            )
+        })?)))
+    }
+}
+#[jax::_src::tree_util::register_pytree_node_class]
+struct AttributedClassNode(i32);
+
+impl PyTreeNodeClass for AttributedClassNode {
+    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+        Ok((vec![val(self.0)], PyTreeAuxValue::none()))
+    }
+
+    fn tree_unflatten(
+        _aux_data: &PyTreeAuxValue,
+        children: Vec<PyTreeValue>,
+    ) -> Result<Self, SourceError> {
+        Ok(Self(as_i32(children.first().ok_or_else(|| {
+            SourceError::new(SourceErrorClass::ValueError, "missing attributed child")
+        })?)))
+    }
+}
+
+#[test]
+fn class_registration_function_macro_attribute_and_duplicate_semantics() {
+    let node_token = ClassToken::native::<RegisteredClassNode>();
+    assert_eq!(
+        register_pytree_node_class::<RegisteredClassNode>(node_token).unwrap(),
+        node_token
+    );
+    let node = val(RegisteredClassNode {
+        left: 3,
+        right: 4,
+        tag: "class".to_owned(),
+    });
+    let (node_children, node_aux) = flatten_one_level(&node).unwrap();
+    assert_eq!(
+        node_children.iter().map(as_i32).collect::<Vec<_>>(),
+        vec![3, 4]
+    );
+    let rebuilt = tree_unflatten(&tree_structure(&node, None).unwrap(), node_children).unwrap();
+    let rebuilt = (&*rebuilt as &dyn std::any::Any)
+        .downcast_ref::<RegisteredClassNode>()
+        .unwrap();
+    assert_eq!(
+        (rebuilt.left, rebuilt.right, rebuilt.tag.as_str()),
+        (3, 4, "class")
+    );
+    assert_eq!(node_aux.downcast_ref::<String>().unwrap(), "class");
+
+    let duplicate = register_pytree_node_class::<RegisteredClassNode>(node_token).unwrap_err();
+    assert_eq!(duplicate.class, SourceErrorClass::ValueError);
+
+    let keyed_token = ClassToken::native::<RegisteredKeyedClass>();
+    jax::macros::_src::tree_util::register_pytree_with_keys_class!(
+        RegisteredKeyedClass,
+        keyed_token,
+    )
+    .unwrap();
+    let keyed = val(RegisteredKeyedClass { left: 5, right: 6 });
+    assert_eq!(
+        flatten_one_level(&keyed)
+            .unwrap()
+            .0
+            .iter()
+            .map(as_i32)
+            .collect::<Vec<_>>(),
+        vec![6, 5]
+    );
+    let (keyed_pairs, _) = flatten_one_level_with_keys(&keyed).unwrap();
+    assert_eq!(keyed_pairs[0].0.to_string(), ".left");
+    assert_eq!(keyed_pairs[1].0.to_string(), ".right");
+
+    let failing_token = ClassToken::native::<FailingRegisteredNode>();
+    register_pytree_node_class::<FailingRegisteredNode>(failing_token).unwrap();
+    let callback_error = flatten_one_level(&val(FailingRegisteredNode)).unwrap_err();
+    assert_eq!(callback_error.class, SourceErrorClass::RuntimeError);
+    assert_eq!(callback_error.message, "registered flatten callback failed");
+    let attributed_token = ClassToken::native::<AttributedClassNode>();
+    assert_eq!(
+        AttributedClassNode::__register_pytree_node_class(attributed_token).unwrap(),
+        attributed_token
+    );
+    let keyed_attribute_token = ClassToken::native::<AttributedKeyedClass>();
+    assert_eq!(
+        AttributedKeyedClass::__register_pytree_with_keys_class(keyed_attribute_token).unwrap(),
+        keyed_attribute_token
+    );
+    let keyed_attribute = val(AttributedKeyedClass(10));
+    assert_eq!(
+        flatten_one_level_with_keys(&keyed_attribute)
+            .unwrap()
+            .0
+            .first()
+            .unwrap()
+            .1
+            .as_ref()
+            .downcast_ref::<i32>()
+            .copied(),
+        Some(10)
+    );
+    let attributed = val(AttributedClassNode(9));
+    assert_eq!(as_i32(&flatten_one_level(&attributed).unwrap().0[0]), 9);
 }

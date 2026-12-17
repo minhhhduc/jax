@@ -83,7 +83,8 @@ fn ensure_registered() {
                 Ok(Arc::new(slice) as PyTreeValue)
             }),
             None,
-        );
+        )
+        .expect("pytree registration must be unique");
     });
 }
 
