@@ -1,0 +1,9 @@
+//! Internal modules following the upstream jax/_src/numpy layout.
+
+pub mod array_constructors;
+pub mod array_creation;
+pub mod indexing;
+pub mod lax_numpy;
+pub mod reductions;
+pub mod tensor_contractions;
+pub mod ufuncs;

@@ -5,7 +5,8 @@ use std::mem::transmute_copy;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+mod common;
 
 use jaxlib::pjrt_buffer::*;
 use jaxlib::pjrt_client::{PjrtClientError, create_pjrt_client};
@@ -39,19 +40,7 @@ impl Fixture {
             String::from_utf8_lossy(&probe.stdout).trim(),
             "x86_64-w64-mingw32"
         );
-        let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .unwrap()
-            .join("target")
-            .join(format!(
-                "pjrt-buffer-{}-{}",
-                std::process::id(),
-                SystemTime::now()
-                    .duration_since(UNIX_EPOCH)
-                    .unwrap()
-                    .as_nanos()
-            ));
-        std::fs::create_dir_all(&root).unwrap();
+        let root = common::unique_fixture_root("pjrt-buffer");
         let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("native/tests/pjrt_buffer.c");
         let output = root.join("pjrt_buffer.dll");
         let result = Command::new(&compiler)
