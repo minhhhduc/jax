@@ -15,6 +15,10 @@ fn source_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn type_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
+}
+
 /// The source's weak integer defaults, materialized for the typed host seam.
 #[doc(hidden)]
 pub fn default_integer(value: i64) -> CoreIrValue {
@@ -28,7 +32,7 @@ fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
     ) as CoreIrValue)
 }
 
-fn promoted_dtype(name: &str, values: &[&CoreIrValue]) -> Result<DType, CoreIrError> {
+fn promoted_dtype(values: &[&CoreIrValue]) -> Result<DType, CoreIrError> {
     let dtypes = values
         .iter()
         .map(|value| {
@@ -43,7 +47,7 @@ fn promoted_dtype(name: &str, values: &[&CoreIrValue]) -> Result<DType, CoreIrEr
         .collect::<Result<Vec<_>, CoreIrError>>()?;
     let config = dtype_config();
     let (dtype, _) = dtypes::lattice_builtin_result_type(&config, &dtypes)
-        .map_err(|error| source_error(format!("{name}: {error}")))?;
+        .map_err(|error| type_error(error.to_string()))?;
     Ok(dtypes::canonicalize_dtype(
         &config,
         dtypes::to_inexact_dtype(dtype),
@@ -52,10 +56,10 @@ fn promoted_dtype(name: &str, values: &[&CoreIrValue]) -> Result<DType, CoreIrEr
 
 /// Source `promote_args_inexact`, restricted to the typed host-array seam.
 fn promote_args_inexact(
-    name: &str,
+    _name: &str,
     values: &[&CoreIrValue; 3],
 ) -> Result<[CoreIrValue; 3], CoreIrError> {
-    let dtype = promoted_dtype(name, values)?;
+    let dtype = promoted_dtype(values)?;
     values
         .iter()
         .map(|value| {

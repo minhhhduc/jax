@@ -2,9 +2,13 @@
 
 use super::lax_numpy::{binary, host_array, shape_error, unary};
 use crate::_src::abstract_arrays::dtype_config;
-use crate::_src::core::{CoreIrError, CoreIrValue};
+use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{self, ArrayDType, DTypeInput};
 use crate::_src::lax::lax;
+
+fn type_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
+}
 
 /// `jnp.logaddexp` over the host reference seam.
 pub fn logaddexp(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
@@ -90,7 +94,7 @@ pub fn logaddexp(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIr
     ];
     let config = dtype_config();
     let (dtype, _) = dtypes::lattice_builtin_result_type(&config, &inputs)
-        .map_err(|error| shape_error(error.to_string()))?;
+        .map_err(|error| type_error(error.to_string()))?;
     let dtype = dtypes::canonicalize_dtype(&config, dtypes::to_inexact_dtype(dtype));
     let left = left
         .cast(dtype)

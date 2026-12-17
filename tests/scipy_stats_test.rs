@@ -627,7 +627,20 @@ fn logistic_reads_live_dtype_config_and_strict_promotion() {
     let float_loc = arr(vec![0.0]);
     assert!(jax::macros::scipy::stats::logistic::cdf!(float_x.clone()).is_ok());
     assert!(jax::macros::scipy::stats::logistic::cdf!(float_x.clone(), float_loc.clone()).is_ok());
-    assert!(logistic::cdf(&float, &integer, &float).is_err());
+    let expected = "Input dtypes ('float32', 'int32', 'float32') have no available implicit dtype promotion path when jax_numpy_dtype_promotion=strict. Try explicitly casting inputs to the desired output type, or set jax_numpy_dtype_promotion=standard.";
+    let error = logistic::cdf(&float, &integer, &float).unwrap_err();
+    assert_eq!(
+        error.source_class(),
+        Some(jax::_src::core::SourceErrorClass::TypeError)
+    );
+    assert_eq!(error.to_string(), expected);
+    let expected = "Input dtypes ('float32', 'int32') have no available implicit dtype promotion path when jax_numpy_dtype_promotion=strict. Try explicitly casting inputs to the desired output type, or set jax_numpy_dtype_promotion=standard.";
+    let error = jax::numpy::logaddexp(&float, &integer).unwrap_err();
+    assert_eq!(
+        error.source_class(),
+        Some(jax::_src::core::SourceErrorClass::TypeError)
+    );
+    assert_eq!(error.to_string(), expected);
     drop(_config_guard);
     assert_eq!(abstract_arrays::dtype_config(), base);
 }
