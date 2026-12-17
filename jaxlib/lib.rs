@@ -5,7 +5,6 @@
 //! audited native error transport. They deliberately do not select a plugin
 //! or expose a fake/default backend.
 
-pub mod cache;
 pub mod config;
 pub mod pjrt_buffer;
 pub mod pjrt_c_api;
