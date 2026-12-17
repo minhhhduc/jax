@@ -8,7 +8,10 @@
 use std::collections::HashSet;
 use std::sync::Arc;
 
-use super::core::{AbstractValueRef, JaxprParams, PrimitiveRef, SourceError, SourceErrorClass};
+use super::core::{
+    AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, PrimitiveRef, SourceError,
+    SourceErrorClass,
+};
 use super::interpreters::partial_eval::{RematCases, RematPolicyResult};
 use super::lax::lax::param_dimension_numbers;
 
@@ -238,4 +241,90 @@ pub fn try_save_from_both_policies(
 /// Source `remat_policy` primitive-name lookup used by the named policies.
 pub fn is_name_primitive(call: &PolicyCall<'_>) -> bool {
     primitive_name(call).is_ok_and(|name| name == "name")
+}
+
+// ---------------------------------------------------------------------------
+// checkpoint_name
+// ---------------------------------------------------------------------------
+
+use std::sync::Once;
+
+use super::core::Primitive;
+use super::lax::eval::eval_primitive_host;
+
+/// Source `name_p`: an identity primitive carrying a policy-visible name.
+pub fn name_p() -> &'static PrimitiveRef {
+    static NAME_P: std::sync::LazyLock<PrimitiveRef> = std::sync::LazyLock::new(|| {
+        let primitive = Primitive::new("name");
+        primitive.def_abstract_eval(Arc::new(|args, _params| {
+            let Some(aval) = args.iter().next() else {
+                return Err(CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "name_p requires one operand",
+                )));
+            };
+            let aval = aval.downcast_ref::<AbstractValueRef>().ok_or_else(|| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "name_p abstract evaluation requires operand avals",
+                ))
+            })?;
+            Ok(Arc::new(aval.clone()) as CoreIrValue)
+        }));
+        PrimitiveRef::new(primitive)
+    });
+    &NAME_P
+}
+
+fn name_params(name: &str) -> JaxprParams {
+    let mut map = indexmap::IndexMap::new();
+    map.insert("name".to_owned(), Arc::new(name.to_owned()) as CoreIrValue);
+    Arc::new(std::sync::RwLock::new(map))
+}
+
+/// Source `checkpoint_name`: identity at runtime, named for checkpoint policies.
+pub fn checkpoint_name(x: &CoreIrValue, name: &str) -> Result<CoreIrValue, CoreIrError> {
+    let mut out = eval_primitive_host(name_p(), std::slice::from_ref(x), name_params(name))?;
+    Ok(out.pop().expect("name returns one value"))
+}
+
+/// Source `checkpoint_name_fwd` (the same identity binding on the forward path).
+pub fn checkpoint_name_fwd(x: &CoreIrValue, name: &str) -> Result<CoreIrValue, CoreIrError> {
+    checkpoint_name(x, name)
+}
+
+/// Register the source `name_jvp` and `name_batcher` rules once.
+pub fn install_name_rules() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let prim = name_p()
+            .as_primitive()
+            .expect("name_p is a concrete primitive");
+        super::interpreters::ad::register_jvp(
+            &prim,
+            Arc::new(|parent, g, primals, params, provider| {
+                let named = super::interpreters::ad::bind_primitive_with_parent(
+                    parent,
+                    name_p(),
+                    &[primals[0].clone()],
+                    params,
+                    provider,
+                )?;
+                Ok((named, g[0].clone()))
+            }),
+        );
+        super::interpreters::batching::register_primitive_batcher(
+            &prim,
+            Arc::new(|parent, vals, dims, params, provider| {
+                let out = super::interpreters::batching::bind_batch_primitive_with_parent(
+                    parent,
+                    name_p(),
+                    vals,
+                    params,
+                    provider,
+                )?;
+                Ok((out, dims.to_vec()))
+            }),
+        );
+    });
 }

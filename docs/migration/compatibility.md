@@ -49,6 +49,10 @@ case types from `partial_eval.py` in `src/_src/interpreters/partial_eval.rs`.
 - `save_from_both_policies` is provided as a policy, and the checked form
   `try_save_from_both_policies` reproduces the source ValueError when a composed
   policy returns a non-boolean decision.
+- `name_p` is an identity primitive whose `name` parameter is a Rust `String`;
+  `checkpoint_name`/`checkpoint_name_fwd` bind it through the host seam, and
+  `install_name_rules` registers the source `name_jvp`/`name_batcher` rules
+  once per process.
 - `partial_eval_jaxpr_stateful`/`partial_eval_jaxpr_custom` accept explicit
   boolean masks instead of the source's `bool | Sequence[bool]` union.
   `Offloadable` decisions report a provider error while `device_put` lowering is

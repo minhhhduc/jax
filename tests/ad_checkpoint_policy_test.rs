@@ -6,12 +6,17 @@ use indexmap::IndexMap;
 use num_bigint::BigInt;
 
 use jax::_src::ad_checkpoint::{
-    PolicyCall, dots_saveable, dots_with_no_batch_dims_saveable, everything_saveable,
+    PolicyCall, checkpoint_name, checkpoint_name_fwd, dots_saveable,
+    dots_with_no_batch_dims_saveable, everything_saveable, install_name_rules, name_p,
     nothing_saveable, offload_dot_with_no_batch_dims, save_and_offload_only_these_names,
     save_any_names_but_these, save_from_both_policies, save_only_these_names,
     try_save_from_both_policies,
 };
-use jax::_src::core::{CoreIrValue, JaxprParams, PrimitiveRef, primitive};
+use jax::_src::core::{
+    AbstractValueRef, CoreIrValue, JaxprParams, PrimitiveRef, ShapedArray, primitive,
+};
+use jax::_src::dtypes::DType;
+use jax::_src::host_array::{HostArray, HostStorage};
 use jax::_src::interpreters::partial_eval::{RematCases, RematPolicyResult};
 use jax::_src::tree_util::PyTreeTuple;
 
@@ -198,4 +203,65 @@ fn save_and_offload_policy_and_combination_errors() {
             .contains("The return value of the policies should be a boolean"),
         "{err}"
     );
+}
+
+#[test]
+fn checkpoint_name_is_identity_and_names_follow_policies() {
+    let array: CoreIrValue = Arc::new(
+        HostArray::from_vec_f32(vec![1.0, 2.0, 3.0])
+            .reshape(&[3])
+            .unwrap(),
+    );
+    let named = checkpoint_name(&array, "my_intermediate").unwrap();
+    let host = named.downcast_ref::<HostArray>().unwrap();
+    assert_eq!(host.shape(), &[3]);
+    match host.storage() {
+        HostStorage::F32(values) => assert_eq!(values, &vec![1.0, 2.0, 3.0]),
+        other => panic!("expected f32 storage, got {other:?}"),
+    }
+    let forwarded = checkpoint_name_fwd(&array, "my_intermediate").unwrap();
+    assert_eq!(
+        (&*forwarded as &dyn std::any::Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .shape(),
+        &[3]
+    );
+
+    // The abstract rule preserves the operand aval.
+    let aval = AbstractValueRef::new(ShapedArray::new(
+        vec![BigInt::from(3)],
+        DType::Float32,
+        false,
+    ));
+    let out = name_p()
+        .as_primitive()
+        .unwrap()
+        .abstract_eval(
+            &[Arc::new(aval) as CoreIrValue],
+            &params(vec![("name", Arc::new("x".to_owned()) as CoreIrValue)]),
+        )
+        .unwrap();
+    let pair = out
+        .downcast_ref::<jax::_src::core::JaxprTuple>()
+        .expect("abstract eval returns an (aval, effects) pair");
+    let items = pair.items().to_vec();
+    let out_aval = items[0].downcast_ref::<AbstractValueRef>().unwrap();
+    assert_eq!(out_aval.comparison().unwrap().shape, vec![BigInt::from(3)]);
+
+    // Policies see the name parameter through the same call shape.
+    let policy = save_only_these_names(&["my_intermediate"]);
+    let decision = policy(&PolicyCall {
+        primitive: name_p(),
+        avals: &[],
+        params: &params(vec![(
+            "name",
+            Arc::new("my_intermediate".to_owned()) as CoreIrValue,
+        )]),
+    });
+    assert_eq!(decision, RematPolicyResult::Bool(true));
+
+    // Rule installation is idempotent.
+    install_name_rules();
+    install_name_rules();
 }

@@ -575,6 +575,10 @@ fn eval_lax_primitive(
             require_args(arrays, 3, name)?;
             single(reference::clamp(&arrays[0], &arrays[1], &arrays[2]).map_err(host_error)?)
         }
+        "name" => {
+            require_args(arrays, 1, name)?;
+            single(arrays[0].clone())
+        }
         "argmax" | "argmin" => {
             require_args(arrays, 1, name)?;
             let axes = param_ints(params, "axes")
