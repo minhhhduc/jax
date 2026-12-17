@@ -12,6 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, LazyLock, RwLock, Weak};
 
 use indexmap::IndexMap;
+use num_bigint::{BigInt, Sign};
 
 use super::super::core::{
     self, AbstractValueRef, Atom, CoreIrError, CoreIrValue, DropVar, EvalOutput, IntoAbstractValue,
@@ -2605,6 +2606,156 @@ pub fn move_binders_to_back(
     padded.resize(invar_count, false);
     let inverted: Vec<bool> = padded.iter().map(|mv| !mv).collect();
     _move_binders_to_front(runtime, jaxpr, &inverted)
+}
+/// Callback result for a source forwarding rule. `None` means that an output
+/// is not forwarded; the optional replacement is intentionally ignored by
+/// `_jaxpr_forwarding`, matching the source caller.
+pub type ForwardingRuleResult = (Vec<Option<BigInt>>, Option<JaxprEqn>);
+
+/// Rule registered for one primitive during Jaxpr forwarding analysis.
+pub type ForwardingRule =
+    Arc<dyn Fn(&JaxprEqn) -> Result<ForwardingRuleResult, JaxprError> + Send + Sync>;
+
+static FORWARDING_RULES: LazyLock<RwLock<HashMap<usize, ForwardingRule>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Register or replace the source forwarding rule for a primitive.
+pub fn register_forwarding_rule(primitive: &Primitive, rule: ForwardingRule) {
+    FORWARDING_RULES
+        .write()
+        .expect("forwarding_rules lock poisoned")
+        .insert(primitive.allocation_id(), rule);
+}
+
+/// Snapshot a primitive's forwarding callback before invoking it.
+pub fn get_forwarding_rule(primitive: &PrimitiveRef) -> Option<ForwardingRule> {
+    FORWARDING_RULES
+        .read()
+        .expect("forwarding_rules lock poisoned")
+        .get(&primitive.allocation_id())
+        .cloned()
+}
+
+fn forwarding_safe_zip_error(left: usize, right: usize) -> JaxprError {
+    let relation = if right < left { "shorter" } else { "longer" };
+    JaxprError::Source(SourceError::new(
+        SourceErrorClass::ValueError,
+        format!("safe_zip() argument 2 is {relation} than argument 1"),
+    ))
+}
+
+fn forwarding_index(index: &BigInt, len: usize) -> Result<usize, JaxprError> {
+    let min = BigInt::from(isize::MIN);
+    let max = BigInt::from(isize::MAX);
+    if index < &min || index > &max {
+        return Err(JaxprError::Source(SourceError::new(
+            SourceErrorClass::OverflowError,
+            "cannot fit 'int' into an index-sized integer",
+        )));
+    }
+    let mut normalized = index.clone();
+    if normalized.sign() == Sign::Minus {
+        normalized += BigInt::from(len);
+    }
+    let length = BigInt::from(len);
+    if normalized.sign() == Sign::Minus || normalized >= length {
+        return Err(JaxprError::Source(SourceError::new(
+            SourceErrorClass::IndexError,
+            "list index out of range",
+        )));
+    }
+    usize::try_from(normalized).map_err(|_| {
+        JaxprError::Source(SourceError::new(
+            SourceErrorClass::IndexError,
+            "list index out of range",
+        ))
+    })
+}
+
+/// Source `_jaxpr_forwarding`: identify outputs forwarded from Jaxpr inputs.
+///
+/// Equation and callback locks are never held while a user rule runs. The
+/// callback receives an equation with prior forwarding substitutions applied;
+/// its replacement return value is deliberately ignored by this analysis.
+pub fn _jaxpr_forwarding(jaxpr: &Jaxpr) -> Result<Vec<Option<usize>>, JaxprError> {
+    let invars = jaxpr
+        .invars()
+        .read()
+        .expect("Jaxpr invars lock poisoned")
+        .clone();
+    let mut fwds: HashMap<usize, Atom> = invars
+        .iter()
+        .cloned()
+        .map(|var| (var.allocation_id(), Atom::Var(var)))
+        .collect();
+    let eqns = jaxpr
+        .eqns()
+        .read()
+        .expect("Jaxpr eqns lock poisoned")
+        .clone();
+
+    for eqn in eqns {
+        let Some(rule) = get_forwarding_rule(&eqn.primitive()) else {
+            continue;
+        };
+        let original_inputs = eqn
+            .invars()
+            .read()
+            .expect("Jaxpr equation invars lock poisoned")
+            .clone();
+        let substituted_inputs: Vec<Atom> = original_inputs
+            .iter()
+            .map(|atom| match atom {
+                Atom::Literal(_) => atom.clone(),
+                Atom::Var(var) => fwds
+                    .get(&var.allocation_id())
+                    .cloned()
+                    .unwrap_or_else(|| atom.clone()),
+            })
+            .collect();
+        let substituted = eqn.replace(core::JaxprEqnReplacement {
+            invars: Some(substituted_inputs.clone()),
+            ..core::JaxprEqnReplacement::default()
+        });
+        let (indices, _replacement) = rule(&substituted)?;
+        let outputs = eqn
+            .outvars()
+            .read()
+            .expect("Jaxpr equation outvars lock poisoned")
+            .clone();
+        if outputs.len() != indices.len() {
+            return Err(forwarding_safe_zip_error(outputs.len(), indices.len()));
+        }
+        for (output, index) in outputs.iter().zip(indices.iter()) {
+            let Some(index) = index else {
+                continue;
+            };
+            let index = forwarding_index(index, substituted_inputs.len())?;
+            fwds.insert(output.allocation_id(), substituted_inputs[index].clone());
+        }
+    }
+
+    let idxs: HashMap<usize, usize> = invars
+        .iter()
+        .cloned()
+        .enumerate()
+        .map(|(index, var)| (var.allocation_id(), index))
+        .collect();
+    let outvars = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .clone();
+    Ok(outvars
+        .iter()
+        .map(|atom| match atom {
+            Atom::Literal(_) => None,
+            Atom::Var(var) => match fwds.get(&var.allocation_id()) {
+                Some(Atom::Var(forwarded)) => idxs.get(&forwarded.allocation_id()).copied(),
+                _ => None,
+            },
+        })
+        .collect())
 }
 /// Move the leading `invars` selected by `which` after the unselected leading `invars`.
 pub fn move_envvars(
