@@ -9,3 +9,4 @@ pub mod expon;
 pub mod gamma;
 pub mod norm;
 pub mod poisson;
+pub mod t;

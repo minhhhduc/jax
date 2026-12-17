@@ -158,6 +158,9 @@ the diagnostics for invalid shapes and empty concatenation.
 `select` for the CDF ladder, NaN/invalid-parameter handling). The functions
 operate on host arrays and assume the caller has already promoted operands to
 an inexact dtype, matching the layer below `promote_args_inexact`.
+`src/scipy/stats/t.rs` translates `t.logpdf`/`pdf` from the source's `betaln`
+normalization and `log1p` quadratic term (the source only defines these two
+functions in this module).
 `src/scipy/stats/chi2.rs` translates `chi2.{logpdf,pdf,cdf,logcdf,sf,logsf}`
 with the source's `df/2` shape and `2*scale` normalization; CDF/SF use
 `gammainc`/`gammaincc` over a clamped argument.

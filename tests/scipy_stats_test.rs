@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
-use jax::scipy::stats::{bernoulli, beta, binom, cauchy, chi2, expon, gamma, norm, poisson};
+use jax::scipy::stats::{bernoulli, beta, binom, cauchy, chi2, expon, gamma, norm, poisson, t};
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
     Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
@@ -336,4 +336,32 @@ fn chi2_distribution_matches_reference_values() {
     let shifted =
         f32_data(&chi2::cdf(&arr(vec![4.0]), &df, &scalar(2.0), &scalar(1.0)).unwrap())[0];
     close(shifted, 1.0 - (-1.0_f32).exp(), 1e-5);
+}
+
+#[test]
+fn t_distribution_matches_reference_values() {
+    let zero = scalar(0.0);
+    let one = scalar(1.0);
+
+    // df=1 is the standard Cauchy distribution.
+    let cauchy_pdf = f32_data(&t::pdf(&zero, &one, &zero, &one).unwrap())[0];
+    close(cauchy_pdf, 1.0 / std::f32::consts::PI, 1e-6);
+    let cauchy_logpdf = f32_data(&t::logpdf(&zero, &one, &zero, &one).unwrap())[0];
+    close(cauchy_logpdf, -(std::f32::consts::PI).ln(), 1e-6);
+
+    // df=2 at x=0: 1 / (2 * sqrt(2)).
+    let two = scalar(2.0);
+    let df2_pdf = f32_data(&t::pdf(&zero, &two, &zero, &one).unwrap())[0];
+    close(df2_pdf, 1.0 / (2.0 * 2.0_f32.sqrt()), 1e-6);
+
+    // Off-center evaluation and scaling.
+    let scaled = f32_data(&t::pdf(&arr(vec![2.0]), &two, &scalar(1.0), &scalar(2.0)).unwrap())[0];
+    // pdf_t((x-loc)/scale; df) / scale.
+    let expected =
+        (1.0 / (2.0 * 2.0_f32.sqrt())) * (1.0 + (0.5_f32).powi(2) / 2.0).powf(-1.5) / 2.0;
+    close(scaled, expected, 1e-6);
+
+    // Out-of-support is not clamped for the density: it decays but stays finite.
+    let far = f32_data(&t::pdf(&arr(vec![1.0e6]), &two, &zero, &one).unwrap())[0];
+    assert!(far > 0.0 && far.is_finite());
 }
