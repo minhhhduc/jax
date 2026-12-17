@@ -1,11 +1,12 @@
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use indexmap::IndexMap;
 
 use jax::_src::core::{CoreIrValue, SourceError, SourceErrorClass};
 use jax::_src::util::{
-    CallableMetadataProvider, CallableWrapsProvider, WrapsAttributeDefault, wraps,
+    CallableMetadataProvider, CallableWrapsProvider, WrapsAttributeDefault, set_module, wraps,
 };
 
 #[derive(Default)]
@@ -324,4 +325,66 @@ fn wraps_macro_forwards_once_to_the_same_factory() {
         jax::macros::_src::util::wraps!(Arc::clone(&wrapped), None, None, IndexMap::new(),);
     let result = factory.apply(Arc::clone(&target)).expect("wraps macro");
     assert!(Arc::ptr_eq(&result, &target));
+}
+
+#[test]
+fn set_module_sets_arbitrary_value_and_preserves_callable_identity() {
+    let (_, target, state) = values();
+    let module: CoreIrValue = Arc::new(17_u32);
+    let result = set_module(Some(Arc::clone(&module)))
+        .apply(Arc::clone(&target))
+        .expect("set_module succeeds");
+    assert!(Arc::ptr_eq(&result, &target));
+    let state = state.lock().expect("state lock");
+    assert_eq!(state.events, ["set:__module__"]);
+    let stored = state.values.get("target:__module__").expect("module");
+    assert!(Arc::ptr_eq(stored, &module));
+}
+
+#[test]
+fn set_module_none_skips_provider_and_preserves_identity() {
+    let (_, target, state) = values();
+    let result = set_module(None)
+        .apply(Arc::clone(&target))
+        .expect("set_module None succeeds");
+    assert!(Arc::ptr_eq(&result, &target));
+    assert!(state.lock().expect("state lock").events.is_empty());
+}
+
+#[test]
+fn set_module_propagates_provider_failure_and_macro_matches_function() {
+    let (_, target, state) = values();
+    state.lock().expect("state lock").fail =
+        Some(("set:__module__".to_owned(), SourceErrorClass::RuntimeError));
+    let error = match set_module(Some(Arc::new("jax.test".to_owned()))).apply(Arc::clone(&target)) {
+        Ok(_) => panic!("provider error was swallowed"),
+        Err(error) => error,
+    };
+    assert_eq!(error.class, SourceErrorClass::RuntimeError);
+
+    let (_, macro_target, macro_state) = values();
+    let factory = jax::macros::_src::util::set_module!(Some(Arc::new(23_u8) as CoreIrValue));
+    let result = factory
+        .apply(Arc::clone(&macro_target))
+        .expect("set_module macro");
+    assert!(Arc::ptr_eq(&result, &macro_target));
+    assert_eq!(
+        macro_state.lock().expect("state lock").events,
+        ["set:__module__"]
+    );
+}
+
+#[test]
+fn set_module_macro_evaluates_module_once() {
+    let (_, target, _) = values();
+    let target_handle = Arc::clone(&target);
+    let evaluations = AtomicUsize::new(0);
+    let factory = jax::macros::_src::util::set_module!({
+        evaluations.fetch_add(1, Ordering::SeqCst);
+        Some(Arc::new(31_u8) as CoreIrValue)
+    });
+    assert_eq!(evaluations.load(Ordering::SeqCst), 1);
+    let result = factory.apply(target).expect("set_module macro");
+    assert_eq!(evaluations.load(Ordering::SeqCst), 1);
+    assert!(Arc::ptr_eq(&result, &target_handle));
 }
