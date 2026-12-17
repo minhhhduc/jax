@@ -6,7 +6,7 @@ use std::sync::Arc;
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
 use jax::scipy::stats::{
-    bernoulli, beta, binom, cauchy, chi2, expon, gamma, norm, poisson, t, uniform,
+    bernoulli, beta, binom, cauchy, chi2, expon, gamma, laplace, norm, poisson, t, uniform,
 };
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
@@ -397,4 +397,28 @@ fn uniform_distribution_matches_reference_values() {
     // loc/scale shift and stretch the support.
     let shifted = f32_data(&uniform::cdf(&arr(vec![3.0]), &scalar(1.0), &scalar(2.0)).unwrap())[0];
     close(shifted, 1.0, 1e-7);
+}
+
+#[test]
+fn laplace_distribution_matches_reference_values() {
+    let zero = scalar(0.0);
+    let one = scalar(1.0);
+    let x = arr(vec![0.0, 1.0, -1.0]);
+
+    let logpdf = f32_data(&laplace::logpdf(&x, &zero, &one).unwrap());
+    close(logpdf[0], -(2.0_f32).ln(), 1e-6);
+    close(logpdf[1], -1.0 - (2.0_f32).ln(), 1e-6);
+    close(logpdf[2], -1.0 - (2.0_f32).ln(), 1e-6);
+    let pdf = f32_data(&laplace::pdf(&x, &zero, &one).unwrap());
+    close(pdf[0], 0.5, 1e-6);
+    close(pdf[1], 0.5 * (-1.0_f32).exp(), 1e-6);
+
+    let cdf = f32_data(&laplace::cdf(&x, &zero, &one).unwrap());
+    close(cdf[0], 0.5, 1e-6);
+    close(cdf[1], 1.0 - 0.5 * (-1.0_f32).exp(), 1e-6);
+    close(cdf[2], 0.5 * (-1.0_f32).exp(), 1e-6);
+
+    // loc/scale shift and stretch the distribution.
+    let shifted = f32_data(&laplace::cdf(&arr(vec![2.0]), &scalar(1.0), &scalar(2.0)).unwrap())[0];
+    close(shifted, 1.0 - 0.5 * (-0.5_f32).exp(), 1e-6);
 }

@@ -158,6 +158,8 @@ the diagnostics for invalid shapes and empty concatenation.
 `select` for the CDF ladder, NaN/invalid-parameter handling). The functions
 operate on host arrays and assume the caller has already promoted operands to
 an inexact dtype, matching the layer below `promote_args_inexact`.
+`src/scipy/stats/laplace.rs` translates `laplace.{logpdf,pdf,cdf}`; the CDF
+uses the source's `0.5*exp(-|diff|)` split around `loc`.
 `src/scipy/stats/uniform.rs` translates `uniform.{logpdf,pdf,cdf,ppf}`;
 the density's `select` ladder preserves the source's NaN default, and `cdf`
 relies on `clip` propagating NaN from any argument.

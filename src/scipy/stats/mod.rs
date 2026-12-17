@@ -7,6 +7,7 @@ pub mod cauchy;
 pub mod chi2;
 pub mod expon;
 pub mod gamma;
+pub mod laplace;
 pub mod norm;
 pub mod poisson;
 pub mod t;
