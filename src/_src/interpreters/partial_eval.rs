@@ -2133,15 +2133,17 @@ pub fn partial_eval_jaxpr_stateful(
             .map_err(JaxprError::Source)?;
     }
 
+    // Source `partition_list(inst_in, invars)[1]`: the staged side binds the
+    // inputs marked instantiated (`in_inst == true`).
     let ins_staged: Vec<Var> = invars
         .iter()
         .zip(in_inst.iter())
-        .filter_map(|(var, instantiated)| (!*instantiated).then_some(var.clone()))
+        .filter_map(|(var, instantiated)| (*instantiated).then_some(var.clone()))
         .collect();
     let outs_staged: Vec<Atom> = outvars
         .iter()
         .zip(out_inst.iter())
-        .filter_map(|(atom, instantiated)| (!*instantiated).then_some(atom.clone()))
+        .filter_map(|(atom, instantiated)| (*instantiated).then_some(atom.clone()))
         .collect();
     let mut staged_invars = env.residuals.clone();
     staged_invars.extend(non_input_refs.iter().cloned());
@@ -2202,6 +2204,202 @@ pub fn partial_eval_jaxpr_custom(
         )));
     }
     Ok(out)
+}
+
+/// Updates the known/staged primitive params after a nested split.
+pub type ParamsUpdater = Arc<
+    dyn Fn(
+            &[bool],
+            &[bool],
+            &[bool],
+            &[bool],
+            usize,
+            JaxprParams,
+            JaxprParams,
+        ) -> Result<(JaxprParams, JaxprParams), CoreIrError>
+        + Send
+        + Sync,
+>;
+
+/// Source `ResAvalUpdater`.
+pub type ResAvalUpdater = dyn Fn(&JaxprParams, AbstractValueRef) -> AbstractValueRef;
+
+/// Source `_default_res_aval_updater`.
+pub fn default_res_aval_updater(_params: &JaxprParams, aval: AbstractValueRef) -> AbstractValueRef {
+    aval
+}
+
+/// Identity params updater for callers that need no param rewriting.
+pub fn identity_params_updater() -> ParamsUpdater {
+    Arc::new(|_, _, _, _, _, known, staged| Ok((known, staged)))
+}
+
+fn read_jaxpr_param(eqn: &JaxprEqn, name: &str) -> Result<Jaxpr, CoreIrError> {
+    let value = eqn
+        .params()
+        .read()
+        .expect("JaxprParams lock poisoned")
+        .get(name)
+        .cloned();
+    value
+        .and_then(|value| value.downcast_ref::<Jaxpr>().cloned())
+        .ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("partial-eval rule requires a `{name}` jaxpr parameter"),
+            ))
+        })
+}
+
+fn with_jaxpr_param(params: &JaxprParams, name: &str, jaxpr: Jaxpr) -> JaxprParams {
+    let mut map = params.read().expect("JaxprParams lock poisoned").clone();
+    map.insert(name.to_owned(), Arc::new(jaxpr) as CoreIrValue);
+    Arc::new(RwLock::new(map))
+}
+
+/// Source `call_partial_eval_custom_rule`: split a jaxpr-parameter primitive
+/// into known/staged equations and thread residuals between them.
+#[allow(clippy::too_many_arguments)]
+pub fn call_partial_eval_custom_rule(
+    jaxpr_param_name: &str,
+    params_updater: &ParamsUpdater,
+    saveable: &super::super::ad_checkpoint::RematPolicy,
+    unks_in: &[bool],
+    inst_in: &[bool],
+    eqn: &JaxprEqn,
+    res_aval: Option<&ResAvalUpdater>,
+    runtime: &dyn PartialEvalRuntime,
+) -> Result<PartialEvalCustomResult, CoreIrError> {
+    let jaxpr = read_jaxpr_param(eqn, jaxpr_param_name)?;
+    let invars = eqn
+        .invars()
+        .read()
+        .expect("Jaxpr eqn invars lock poisoned")
+        .clone();
+    let outvars = eqn
+        .outvars()
+        .read()
+        .expect("Jaxpr eqn outvars lock poisoned")
+        .clone();
+    let split = partial_eval_jaxpr_custom(
+        &jaxpr,
+        unks_in,
+        inst_in,
+        &vec![false; outvars.len()],
+        &vec![false; outvars.len()],
+        Some(saveable),
+        runtime,
+    )
+    .map_err(|error| match error {
+        JaxprError::Core(error) => error,
+        other => CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            other.to_string(),
+        )),
+    })?;
+    let (ins_known, _) = util::partition_list(unks_in, &invars).map_err(|error| {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            error.to_string(),
+        ))
+    })?;
+    let (out_binders_known, _) =
+        util::partition_list(&split.out_unknowns, &outvars).map_err(|error| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::AssertionError,
+                error.to_string(),
+            ))
+        })?;
+    let (_, ins_staged) = util::partition_list(inst_in, &invars).map_err(|error| {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            error.to_string(),
+        ))
+    })?;
+    let (_, out_binders_staged) =
+        util::partition_list(&split.out_inst, &outvars).map_err(|error| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::AssertionError,
+                error.to_string(),
+            ))
+        })?;
+    let params_known = with_jaxpr_param(&eqn.params(), jaxpr_param_name, split.jaxpr_known.clone());
+    let params_staged =
+        with_jaxpr_param(&eqn.params(), jaxpr_param_name, split.jaxpr_staged.clone());
+    let not_unks_out: Vec<bool> = split.out_unknowns.iter().map(|unknown| !unknown).collect();
+    let (params_known, params_staged) = params_updater(
+        unks_in,
+        inst_in,
+        &not_unks_out,
+        &split.out_inst,
+        split.num_res,
+        params_known,
+        params_staged,
+    )?;
+    let residual_avals: Vec<AbstractValueRef> = split
+        .jaxpr_staged
+        .invars()
+        .read()
+        .expect("Jaxpr invars lock poisoned")
+        .iter()
+        .take(split.num_res)
+        .map(|var| match res_aval {
+            Some(updater) => updater(&params_known, var.aval()),
+            None => default_res_aval_updater(&params_known, var.aval()),
+        })
+        .collect();
+    let residuals: Vec<Var> = residual_avals
+        .into_iter()
+        .map(Var::from_abstract_value)
+        .collect();
+
+    let mut known_invars = ins_known.clone();
+    let mut known_outvars = out_binders_known.clone();
+    known_outvars.extend(residuals.iter().cloned());
+    let known_effects = core::eqn_effects(&split.jaxpr_known, &known_invars);
+    let eqn_known = new_jaxpr_eqn(
+        std::mem::take(&mut known_invars),
+        known_outvars,
+        eqn.primitive(),
+        params_known,
+        known_effects,
+        Some(runtime.current_source_info()),
+        runtime
+            .current_jaxpr_eqn_context()
+            .map_err(CoreIrError::Source)?,
+    );
+
+    let mut staged_invars: Vec<Atom> = residuals.iter().cloned().map(Atom::Var).collect();
+    staged_invars.extend(ins_staged.clone());
+    let staged_effects = core::eqn_effects(&split.jaxpr_staged, &staged_invars);
+    let eqn_staged = new_jaxpr_eqn(
+        staged_invars,
+        out_binders_staged,
+        eqn.primitive(),
+        params_staged,
+        staged_effects,
+        Some(runtime.current_source_info()),
+        runtime
+            .current_jaxpr_eqn_context()
+            .map_err(CoreIrError::Source)?,
+    );
+
+    let mut new_vars: Vec<Var> = invars
+        .iter()
+        .zip(inst_in.iter())
+        .filter_map(|(atom, instantiated)| match atom {
+            Atom::Var(var) if !instantiated => Some(var.clone()),
+            _ => None,
+        })
+        .collect();
+    new_vars.extend(residuals);
+    Ok(PartialEvalCustomResult {
+        known_eqn: Some(eqn_known),
+        staged_eqn: Some(eqn_staged),
+        unks_out: split.out_unknowns,
+        inst_out: split.out_inst,
+        residuals: new_vars,
+    })
 }
 
 /// Source `prune_jaxpr_outputs`: drop outputs whose `used_outputs` entry is
