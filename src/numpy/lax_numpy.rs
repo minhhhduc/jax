@@ -841,3 +841,54 @@ pub fn vstack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
     let promoted: Vec<CoreIrValue> = arrays.iter().map(atleast_2d).collect::<Result<_, _>>()?;
     concatenate(&promoted, 0)
 }
+
+/// `jnp.linspace` for scalar endpoints and an explicit result dtype.
+pub fn linspace(
+    start: f64,
+    stop: f64,
+    num: usize,
+    endpoint: bool,
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    let values: Vec<f32> = if num == 0 {
+        Vec::new()
+    } else if num == 1 {
+        vec![start as f32]
+    } else {
+        let divisor = if endpoint { num - 1 } else { num } as f64;
+        let step = (stop - start) / divisor;
+        let mut values: Vec<f32> = (0..num)
+            .map(|index| (start + step * index as f64) as f32)
+            .collect();
+        if endpoint {
+            values[num - 1] = stop as f32;
+        }
+        values
+    };
+    let result = array(values);
+    if dtype == DType::Float32 {
+        Ok(result)
+    } else {
+        astype(&result, dtype)
+    }
+}
+
+/// `jnp.logspace` for scalar exponents and an explicit result dtype.
+pub fn logspace(
+    start: f64,
+    stop: f64,
+    num: usize,
+    base: f64,
+    endpoint: bool,
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    let exponents = linspace(start, stop, num, endpoint, DType::Float64)?;
+    let exponent_array = astype(&exponents, DType::Float32)?;
+    let base_array = full(&[], HostScalar::F32(base as f32))?;
+    let values = power(&base_array, &exponent_array)?;
+    if dtype == DType::Float32 {
+        Ok(values)
+    } else {
+        astype(&values, dtype)
+    }
+}

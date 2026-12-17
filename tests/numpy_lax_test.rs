@@ -507,3 +507,42 @@ fn atleast_and_stack_helpers_promote_shapes() {
     let err = jnp::vstack(&[]).unwrap_err();
     assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
 }
+
+#[test]
+fn numpy_namespace_reexports_the_array_api() {
+    // `jax.numpy` mirrors `jax/numpy/__init__.py` re-exports.
+    let x = arr(&[2], vec![1.0, 2.0]);
+    let y = arr(&[2], vec![3.0, 4.0]);
+    close(&f32_data(&jax::numpy::add(&x, &y).unwrap()), &[4.0, 6.0]);
+    assert_eq!(
+        host(&jax::numpy::reshape(&x, &[1, 2]).unwrap()).shape(),
+        &[1, 2]
+    );
+    close(
+        &f32_data(&jax::numpy::sum(&y, None, false).unwrap()),
+        &[7.0],
+    );
+}
+
+#[test]
+fn linspace_and_logspace_follow_endpoint_rules() {
+    let values = jnp::linspace(0.0, 1.0, 5, true, DType::Float32).unwrap();
+    assert_eq!(host(&values).shape(), &[5]);
+    close(&f32_data(&values), &[0.0, 0.25, 0.5, 0.75, 1.0]);
+
+    let without_endpoint = jnp::linspace(0.0, 1.0, 4, false, DType::Float32).unwrap();
+    close(&f32_data(&without_endpoint), &[0.0, 0.25, 0.5, 0.75]);
+
+    let single = jnp::linspace(2.0, 3.0, 1, true, DType::Float32).unwrap();
+    close(&f32_data(&single), &[2.0]);
+
+    let empty = jnp::linspace(0.0, 1.0, 0, true, DType::Float32).unwrap();
+    assert_eq!(host(&empty).shape(), &[0]);
+    assert_eq!(host(&empty).dtype(), DType::Float32);
+
+    let as_f64 = jnp::linspace(0.0, 1.0, 2, true, DType::Float64).unwrap();
+    assert_eq!(host(&as_f64).dtype(), DType::Float64);
+
+    let logs = jnp::logspace(0.0, 2.0, 3, 10.0, true, DType::Float32).unwrap();
+    close(&f32_data(&logs), &[1.0, 10.0, 100.0]);
+}
