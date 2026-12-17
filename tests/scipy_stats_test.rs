@@ -5,7 +5,9 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
-use jax::scipy::stats::{bernoulli, beta, binom, cauchy, chi2, expon, gamma, norm, poisson, t};
+use jax::scipy::stats::{
+    bernoulli, beta, binom, cauchy, chi2, expon, gamma, norm, poisson, t, uniform,
+};
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
     Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
@@ -364,4 +366,35 @@ fn t_distribution_matches_reference_values() {
     // Out-of-support is not clamped for the density: it decays but stays finite.
     let far = f32_data(&t::pdf(&arr(vec![1.0e6]), &two, &zero, &one).unwrap())[0];
     assert!(far > 0.0 && far.is_finite());
+}
+
+#[test]
+fn uniform_distribution_matches_reference_values() {
+    let loc = scalar(0.0);
+    let scale = scalar(1.0);
+    let x = arr(vec![0.5, -2.0, 2.0, f32::NAN]);
+
+    let logpdf = f32_data(&uniform::logpdf(&x, &loc, &scale).unwrap());
+    close(logpdf[0], 0.0, 1e-7);
+    assert_eq!(logpdf[1], f32::NEG_INFINITY);
+    assert_eq!(logpdf[2], f32::NEG_INFINITY);
+    assert!(logpdf[3].is_nan());
+    let pdf = f32_data(&uniform::pdf(&x, &loc, &scale).unwrap());
+    close(pdf[0], 1.0, 1e-6);
+
+    let cdf = f32_data(&uniform::cdf(&x, &loc, &scale).unwrap());
+    close(cdf[0], 0.5, 1e-7);
+    assert_eq!(cdf[1], 0.0);
+    assert_eq!(cdf[2], 1.0);
+    assert!(cdf[3].is_nan(), "clip must propagate NaN");
+
+    let ppf = f32_data(&uniform::ppf(&arr(vec![0.25, -0.1, 1.5, f32::NAN]), &loc, &scale).unwrap());
+    close(ppf[0], 0.25, 1e-7);
+    assert!(ppf[1].is_nan());
+    assert!(ppf[2].is_nan());
+    assert!(ppf[3].is_nan());
+
+    // loc/scale shift and stretch the support.
+    let shifted = f32_data(&uniform::cdf(&arr(vec![3.0]), &scalar(1.0), &scalar(2.0)).unwrap())[0];
+    close(shifted, 1.0, 1e-7);
 }
