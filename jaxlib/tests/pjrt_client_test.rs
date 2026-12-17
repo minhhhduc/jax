@@ -235,18 +235,25 @@ fn concurrent_fixtures_keep_modes_and_counters_isolated() {
     let handles = [0, 7].into_iter().map(|mode| {
         let barrier = Arc::clone(&barrier);
         std::thread::spawn(move || {
-            let fixture = Fixture::new();
-            unsafe {
-                fixture.reset();
-                fixture.set_mode(mode);
-            }
-            let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
-            let api = loader.api().unwrap();
-            let client = unsafe { PjrtClient::create(&api, &[], None) };
-            drop(api);
-            let created = unsafe { fixture.count(b"pjrt_client_fixture_create_calls\0") };
-            let creation_succeeded = client.is_ok();
+            let setup = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+                let fixture = Fixture::new();
+                unsafe {
+                    fixture.reset();
+                    fixture.set_mode(mode);
+                }
+                let loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+                let api = loader.api().unwrap();
+                let client = unsafe { PjrtClient::create(&api, &[], None) };
+                drop(api);
+                let created = unsafe { fixture.count(b"pjrt_client_fixture_create_calls\0") };
+                let creation_succeeded = client.is_ok();
+                (fixture, loader, client, created, creation_succeeded)
+            }));
             barrier.wait();
+            let (fixture, mut loader, client, created, creation_succeeded) = match setup {
+                Ok(state) => state,
+                Err(panic) => std::panic::resume_unwind(panic),
+            };
             if let Ok(client) = client {
                 client.destroy();
             }
