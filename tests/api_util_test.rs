@@ -6,12 +6,12 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use jax::_src::api_util::{
-    _assert_no_intersection, _validate_argnames, _validate_argnums, FunctionSignature,
-    HashableWithStrictTypeEquality, InternalFloatingPointError, ParameterKind, ParameterSpec,
-    WrapHashably, api_hook, argnums_partial, argnums_partial2, debug_info, donation_vector,
-    ensure_inbounds, ensure_index_tuple, ensure_str_tuple, flat_out_axes, flatten_axes,
-    flatten_fun, flatten_fun_nokwargs, infer_argnums_and_argnames, prepend_static_args,
-    rebase_donate_argnums, resolve_argnums,
+    _assert_no_intersection, _non_static_arg_names, _validate_argnames, _validate_argnums,
+    FunctionSignature, HashableWithStrictTypeEquality, InternalFloatingPointError, ParameterKind,
+    ParameterSpec, WrapHashably, api_hook, argnums_partial, argnums_partial2, debug_info,
+    donation_vector, ensure_inbounds, ensure_index_tuple, ensure_str_tuple, flat_out_axes,
+    flatten_axes, flatten_fun, flatten_fun_nokwargs, infer_argnums_and_argnames,
+    prepend_static_args, rebase_donate_argnums, resolve_argnums,
 };
 use jax::_src::core::{CoreIrValue, JaxprTuple, SourceErrorClass};
 use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
@@ -427,4 +427,67 @@ fn source_arg_validation_preserves_bigint_bounds_sets_and_macros() {
     )
     .unwrap_err();
     assert!(min_error.message.contains("donate_argnums"));
+}
+
+#[test]
+fn non_static_arg_names_bind_or_fallback_in_source_order() {
+    let signature = FunctionSignature::new(vec![
+        ParameterSpec::new("pos_only", ParameterKind::PositionalOnly),
+        ParameterSpec::new("x", ParameterKind::PositionalOrKeyword),
+        ParameterSpec::new("y", ParameterKind::PositionalOrKeyword).with_default(true),
+        ParameterSpec::new("args", ParameterKind::VarPositional),
+        ParameterSpec::new("kw_only", ParameterKind::KeywordOnly).with_default(true),
+        ParameterSpec::new("kwargs", ParameterKind::VarKeyword),
+    ]);
+    let mut kwargs = IndexMap::new();
+    kwargs.insert("kw_only".to_owned(), Arc::new(4_i64) as CoreIrValue);
+    kwargs.insert("extra".to_owned(), Arc::new(5_i64) as CoreIrValue);
+    let args = vec![
+        Arc::new(1_i64) as CoreIrValue,
+        Arc::new(2_i64) as CoreIrValue,
+        Arc::new(3_i64) as CoreIrValue,
+    ];
+    let static_argnums = vec![BigInt::from(0_u8)];
+    let names = _non_static_arg_names(
+        Some(&signature),
+        &args,
+        &kwargs,
+        &static_argnums,
+        &["extra".to_owned()],
+    )
+    .unwrap();
+    assert_eq!(names, vec!["x", "y", "kw_only"]);
+    let macro_names = jax::macros::_src::api_util::_non_static_arg_names!(
+        Some(&signature),
+        &args,
+        &kwargs,
+        &static_argnums,
+        &["extra".to_owned()],
+    )
+    .unwrap();
+    assert_eq!(macro_names, names);
+
+    // Duplicate positional+keyword binding and missing required parameters
+    // both use the source fallback names.
+    let mut duplicate = IndexMap::new();
+    duplicate.insert("x".to_owned(), Arc::new(9_i64) as CoreIrValue);
+    let duplicate_names =
+        _non_static_arg_names(Some(&signature), &args[..2], &duplicate, &[], &[]).unwrap();
+    assert_eq!(duplicate_names, vec!["args[0]", "args[1]", "kwargs['x']"]);
+    let missing_names =
+        _non_static_arg_names(Some(&signature), &args[..1], &IndexMap::new(), &[], &[]).unwrap();
+    assert_eq!(missing_names, vec!["args[0]"]);
+
+    // A positional-only name captured by **kwargs follows the literal source
+    // post-binding ordering: the keyword entry is rendered as the parameter
+    // name, not as kwargs['pos_only'].
+    let positional_only = FunctionSignature::new(vec![
+        ParameterSpec::new("pos_only", ParameterKind::PositionalOnly),
+        ParameterSpec::new("kwargs", ParameterKind::VarKeyword),
+    ]);
+    let mut same_name = IndexMap::new();
+    same_name.insert("pos_only".to_owned(), Arc::new(2_i64) as CoreIrValue);
+    let same_name_names =
+        _non_static_arg_names(Some(&positional_only), &args[..1], &same_name, &[], &[]).unwrap();
+    assert_eq!(same_name_names, vec!["pos_only"]);
 }
