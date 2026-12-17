@@ -11,6 +11,9 @@ use indexmap::IndexMap;
 use jaxlib::python_compat::integer_to_string;
 use num_bigint::BigInt;
 
+use super::config::{
+    ConfigParseError, SourceStringInput, SourceStringValue, SourceValueDiagnostic,
+};
 use super::core::{CoreIrValue, JaxprTuple, SourceError, SourceErrorClass};
 use super::deprecations::python_repr;
 use super::linear_util::{
@@ -20,6 +23,7 @@ use super::traceback_util;
 use super::tree_util::{
     self, PyTreeAuxValue, PyTreeDef, PyTreeDict, PyTreeList, PyTreeNone, PyTreeTuple,
 };
+use super::util::SourceStrProtocol;
 
 static REGISTER_EXCLUSION_ONCE: Once = Once::new();
 
@@ -140,6 +144,88 @@ pub fn ensure_str_tuple<'a>(x: impl Into<StrTupleInput<'a>>) -> Vec<String> {
         StrTupleInput::Single(s) => vec![s.to_owned()],
         StrTupleInput::StrSlice(items) => items.iter().map(|s| (*s).to_owned()).collect(),
         StrTupleInput::StringSlice(items) => items.to_vec(),
+    }
+}
+
+/// A source string value combines the source `str` classification with the
+/// fallible conversion protocol used only for rejected values.
+pub trait SourceStrValue: SourceStringValue + SourceStrProtocol {}
+
+impl<T> SourceStrValue for T where T: SourceStringValue + SourceStrProtocol {}
+
+/// A narrow fallible iterable seam for `_ensure_str_tuple`.
+pub trait SourceStrIterable {
+    type Item: std::ops::Deref;
+
+    fn source_iter(&self) -> Result<super::util::PyArgsMaskIter<'_, Self::Item>, SourceError>;
+}
+
+/// Typed scalar or iterable input for the source `_ensure_str_tuple` helper.
+pub enum EnsureStrTupleInput<'a, H> {
+    Scalar(H),
+    Iterable(&'a dyn SourceStrIterable<Item = H>),
+}
+
+impl SourceStringValue for String {
+    fn source_string_input(&self) -> SourceStringInput<'_> {
+        SourceStringInput::ExactString(self)
+    }
+
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError> {
+        Ok(SourceValueDiagnostic {
+            repr: self.clone(),
+            type_name: "<class 'str'>".to_owned(),
+        })
+    }
+}
+
+impl SourceStringValue for str {
+    fn source_string_input(&self) -> SourceStringInput<'_> {
+        SourceStringInput::ExactString(self)
+    }
+
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError> {
+        Ok(SourceValueDiagnostic {
+            repr: self.to_owned(),
+            type_name: "<class 'str'>".to_owned(),
+        })
+    }
+}
+
+/// Source `_ensure_str`: accepted strings and subclasses are returned without
+/// invoking the fallible conversion protocol.
+pub fn _ensure_str<H>(value: H) -> Result<H, SourceError>
+where
+    H: std::ops::Deref,
+    H::Target: SourceStrValue,
+{
+    match value.deref().source_string_input() {
+        SourceStringInput::ExactString(_) | SourceStringInput::StringSubclass(_) => Ok(value),
+        SourceStringInput::None | SourceStringInput::Other => {
+            let rendered = value.deref().source_str()?;
+            Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("argument is not a string: {rendered}"),
+            ))
+        }
+    }
+}
+
+/// Source `_ensure_str_tuple`, validating iterable values lazily in order.
+pub fn _ensure_str_tuple<'a, H>(input: EnsureStrTupleInput<'a, H>) -> Result<Vec<H>, SourceError>
+where
+    H: std::ops::Deref,
+    H::Target: SourceStrValue,
+{
+    match input {
+        EnsureStrTupleInput::Scalar(value) => Ok(vec![_ensure_str(value)?]),
+        EnsureStrTupleInput::Iterable(iterable) => {
+            let mut output = Vec::new();
+            for value in iterable.source_iter()? {
+                output.push(_ensure_str(value?)?);
+            }
+            Ok(output)
+        }
     }
 }
 

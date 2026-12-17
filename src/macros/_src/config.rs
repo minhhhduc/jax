@@ -287,6 +287,15 @@ macro_rules! register_debug_states_from {
     ($config:expr, $lookup:expr $(,)?) => {{ $crate::_src::config::register_debug_states_from($config, $lookup) }};
 }
 #[macro_export]
+macro_rules! register_prng_states {
+    ($config:expr $(,)?) => {{ $crate::_src::config::register_prng_states($config) }};
+}
+
+#[macro_export]
+macro_rules! register_prng_states_from {
+    ($config:expr, $lookup:expr $(,)?) => {{ $crate::_src::config::register_prng_states_from($config, $lookup) }};
+}
+#[macro_export]
 macro_rules! register_check_states {
     ($config:expr $(,)?) => {{ $crate::_src::config::register_check_states($config) }};
 }
@@ -308,6 +317,7 @@ pub use crate::{
     optional_string_state_parser, optional_string_state_value, parse_bool_value, parse_enum_class,
     register_check_states, register_check_states_from, register_debug_states,
     register_debug_states_from, register_export_states, register_export_states_from,
-    register_initial_states, register_initial_states_from, string_flag, string_flag_with_hook,
-    string_state, string_state_parser,
+    register_initial_states, register_initial_states_from, register_prng_states,
+    register_prng_states_from, string_flag, string_flag_with_hook, string_state,
+    string_state_parser,
 };
