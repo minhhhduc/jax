@@ -450,7 +450,7 @@ pub fn bind_batch_primitive_with_parent(
 // Vmappable Typeclass Registry
 // ---------------------------------------------------------------------------
 
-pub type ToEltHandler = Arc<
+pub type ToEltContinuation = Arc<
     dyn Fn(
             &dyn BatchProvider,
             &TraceRef<BatchTrace>,
@@ -461,8 +461,35 @@ pub type ToEltHandler = Arc<
         + Sync,
 >;
 
+pub type ToEltHandler = Arc<
+    dyn Fn(
+            &ToEltContinuation,
+            &dyn BatchProvider,
+            &TraceRef<BatchTrace>,
+            &CoreIrValue,
+            Option<isize>,
+        ) -> Result<CoreIrValue, CoreIrError>
+        + Send
+        + Sync,
+>;
+
+pub type FromEltContinuation = Arc<
+    dyn Fn(
+            &dyn BatchProvider,
+            &TraceRef<BatchTrace>,
+            usize,
+            bool,
+            usize,
+            CoreIrValue,
+            &OutAxisDest,
+        ) -> Result<CoreIrValue, CoreIrError>
+        + Send
+        + Sync,
+>;
+
 pub type FromEltHandler = Arc<
     dyn Fn(
+            &FromEltContinuation,
             &dyn BatchProvider,
             &TraceRef<BatchTrace>,
             usize,
@@ -611,9 +638,11 @@ pub fn to_elt(
         .get(&type_id)
         .map(Arc::clone);
     if let Some(h) = handler {
+        let continuation: ToEltContinuation =
+            Arc::new(|provider, trace, value, spec| to_elt(trace, value, spec, provider));
         // Handlers receive the raw map spec; only the plain-value path below
         // canonicalizes it against the value's rank.
-        return h(provider, trace, x, spec);
+        return h(&continuation, provider, trace, x, spec);
     }
     let Some(ax) = spec else {
         return Ok(Arc::clone(x));
@@ -646,7 +675,22 @@ pub fn from_elt(
         .get(&type_id)
         .map(Arc::clone);
     if let Some(h) = handler {
-        let out = h(provider, trace, axis_size, sum_match, leaf_idx, x, spec)?;
+        let continuation: FromEltContinuation = Arc::new(
+            |provider, trace, axis_size, sum_match, leaf_idx, value, spec| {
+                from_elt(trace, axis_size, sum_match, leaf_idx, value, spec, provider)
+                    .map(|(value, _)| value)
+            },
+        );
+        let out = h(
+            &continuation,
+            provider,
+            trace,
+            axis_size,
+            sum_match,
+            leaf_idx,
+            x,
+            spec,
+        )?;
         return Ok((out, spec.clone()));
     }
     let owner = trace.owner();
@@ -2364,8 +2408,8 @@ mod vmappable_registration_tests {
             TypeId::of::<Data>(),
             TypeId::of::<OldSpec>(),
             TypeId::of::<OldAxis>(),
-            Arc::new(|_, _, value, _| Ok(Arc::clone(value))),
-            Arc::new(|_, _, _, _, _, value, _| Ok(value)),
+            Arc::new(|_, _, _, value, _| Ok(Arc::clone(value))),
+            Arc::new(|_, _, _, _, _, _, value, _| Ok(value)),
             None,
         );
 
@@ -2374,7 +2418,7 @@ mod vmappable_registration_tests {
                 state: Arc::clone(&state),
                 phase: "to",
             };
-            Arc::new(move |_, _, value, _| {
+            Arc::new(move |_, _, _, value, _| {
                 let _ = &probe;
                 Ok(Arc::clone(value))
             })
@@ -2384,7 +2428,7 @@ mod vmappable_registration_tests {
                 state: Arc::clone(&state),
                 phase: "from",
             };
-            Arc::new(move |_, _, _, _, _, value, _| {
+            Arc::new(move |_, _, _, _, _, _, value, _| {
                 let _ = &probe;
                 Ok(value)
             })
@@ -2398,8 +2442,8 @@ mod vmappable_registration_tests {
             None,
         );
 
-        let new_to: ToEltHandler = Arc::new(|_, _, value, _| Ok(Arc::clone(value)));
-        let new_from: FromEltHandler = Arc::new(|_, _, _, _, _, value, _| Ok(value));
+        let new_to: ToEltHandler = Arc::new(|_, _, _, value, _| Ok(Arc::clone(value)));
+        let new_from: FromEltHandler = Arc::new(|_, _, _, _, _, _, value, _| Ok(value));
         *state.new_to.lock().expect("new_to lock poisoned") = Some(Arc::clone(&new_to));
         *state.new_from.lock().expect("new_from lock poisoned") = Some(Arc::clone(&new_from));
         register_vmappable(
