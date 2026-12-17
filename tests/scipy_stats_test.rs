@@ -6,7 +6,8 @@ use std::sync::Arc;
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
 use jax::scipy::stats::{
-    bernoulli, beta, binom, cauchy, chi2, expon, gamma, laplace, norm, poisson, t, uniform,
+    bernoulli, beta, binom, cauchy, chi2, expon, gamma, laplace, logistic, norm, poisson, t,
+    uniform,
 };
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
@@ -421,4 +422,123 @@ fn laplace_distribution_matches_reference_values() {
     // loc/scale shift and stretch the distribution.
     let shifted = f32_data(&laplace::cdf(&arr(vec![2.0]), &scalar(1.0), &scalar(2.0)).unwrap())[0];
     close(shifted, 1.0 - 0.5 * (-0.5_f32).exp(), 1e-6);
+}
+
+#[test]
+fn logistic_distribution_matches_reference_values() {
+    let loc = scalar(0.0);
+    let scale = scalar(1.0);
+    let x = arr(vec![0.0, 1.0]);
+
+    let logpdf = f32_data(&logistic::logpdf(&x, &loc, &scale).unwrap());
+    close(logpdf[0], -(4.0_f32).ln(), 1e-6);
+    let pdf = f32_data(&logistic::pdf(&x, &loc, &scale).unwrap());
+    close(pdf[0], 0.25, 1e-6);
+    close(pdf[1], 0.196_611_7, 1e-6);
+
+    let cdf = f32_data(&logistic::cdf(&x, &loc, &scale).unwrap());
+    close(cdf[0], 0.5, 1e-6);
+    close(cdf[1], 0.731_058_6, 1e-6);
+    let sf = f32_data(&logistic::sf(&x, &loc, &scale).unwrap());
+    close(sf[0], 0.5, 1e-6);
+    close(sf[1], 0.268_941_4, 1e-6);
+
+    let ppf = f32_data(&logistic::ppf(&scalar(0.5), &loc, &scale).unwrap())[0];
+    close(ppf, 0.0, 1e-6);
+    let isf = f32_data(&logistic::isf(&scalar(0.5), &loc, &scale).unwrap())[0];
+    close(isf, 0.0, 1e-6);
+
+    // loc/scale shift and stretch the distribution.
+    let shifted = f32_data(&logistic::ppf(&scalar(0.5), &scalar(2.0), &scalar(3.0)).unwrap())[0];
+    close(shifted, 2.0, 1e-6);
+    let stretched =
+        f32_data(&logistic::cdf(&arr(vec![2.0]), &scalar(1.0), &scalar(2.0)).unwrap())[0];
+    // (2 - 1) / 2 = 0.5, so the CDF is sigmoid(0.5).
+    close(stretched, 0.622_459_35, 1e-6);
+}
+
+#[test]
+fn logistic_promotes_integer_inputs_and_preserves_f64_edges() {
+    let integer_x =
+        Arc::new(HostArray::from_storage(vec![2], HostStorage::I32(vec![-100, 100])).unwrap())
+            as CoreIrValue;
+    let integer_zero =
+        Arc::new(HostArray::scalar(jax::_src::host_array::HostScalar::I64(0)).unwrap())
+            as CoreIrValue;
+    let integer_one =
+        Arc::new(HostArray::scalar(jax::_src::host_array::HostScalar::I64(1)).unwrap())
+            as CoreIrValue;
+    let integer_cdf = logistic::cdf(&integer_x, &integer_zero, &integer_one).unwrap();
+    let integer_host = (&*integer_cdf as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .unwrap();
+    assert_eq!(integer_host.dtype(), jax::_src::dtypes::DType::Float64);
+    match integer_host.storage() {
+        HostStorage::F64(values) => {
+            assert!(values[0] < 1e-30);
+            assert!((1.0 - values[1]) < 1e-30);
+        }
+        other => panic!("expected promoted f64 output, got {other:?}"),
+    }
+
+    let edges = Arc::new(
+        HostArray::from_storage(
+            vec![5],
+            HostStorage::F64(vec![f64::NEG_INFINITY, -1.0, 0.0, f64::INFINITY, f64::NAN]),
+        )
+        .unwrap(),
+    ) as CoreIrValue;
+    let two = Arc::new(HostArray::scalar(jax::_src::host_array::HostScalar::F64(2.0)).unwrap())
+        as CoreIrValue;
+    let cdf = logistic::cdf(&edges, &integer_zero, &two).unwrap();
+    let sf = logistic::sf(&edges, &integer_zero, &two).unwrap();
+    let cdf = (&*cdf as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let sf = (&*sf as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    assert!(matches!(cdf.storage(), HostStorage::F64(_)));
+    match (cdf.storage(), sf.storage()) {
+        (HostStorage::F64(cdf), HostStorage::F64(sf)) => {
+            assert_eq!(cdf[0], 0.0);
+            assert_eq!(cdf[3], 1.0);
+            assert!(cdf[4].is_nan() && sf[4].is_nan());
+            assert!((cdf[1] - 0.3775406688).abs() < 1e-7, "cdf={}", cdf[1]);
+            assert!((sf[1] - 0.6224593312).abs() < 1e-7, "sf={}", sf[1]);
+        }
+        _ => unreachable!(),
+    }
+
+    let q = Arc::new(
+        HostArray::from_storage(
+            vec![5],
+            HostStorage::F64(vec![0.0, 0.5, 1.0, -0.1, f64::NAN]),
+        )
+        .unwrap(),
+    ) as CoreIrValue;
+    let ppf = logistic::ppf(&q, &integer_zero, &two).unwrap();
+    let ppf = (&*ppf as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    match ppf.storage() {
+        HostStorage::F64(values) => {
+            assert_eq!(values[0], f64::NEG_INFINITY);
+            assert_eq!(values[2], f64::INFINITY);
+            assert!(values[3].is_nan() && values[4].is_nan());
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn logistic_function_like_macros_share_the_public_functions() {
+    let x = scalar(1.0);
+    let loc = scalar(0.0);
+    let scale = scalar(1.0);
+    let direct = f32_data(&logistic::cdf(&x, &loc, &scale).unwrap());
+    let bang = f32_data(
+        &jax::macros::scipy::stats::logistic::cdf!(x.clone(), loc.clone(), scale.clone()).unwrap(),
+    );
+    assert_eq!(direct, bang);
+    let logaddexp = jax::macros::numpy::logaddexp!(x.clone(), loc.clone()).unwrap();
+    let expected = jax::numpy::logaddexp(&x, &loc).unwrap();
+    assert_eq!(f32_data(&logaddexp), f32_data(&expected));
+    let expit = jax::macros::scipy::special::expit!(x.clone()).unwrap();
+    let expected = jax::scipy::special::expit(&x).unwrap();
+    assert_eq!(f32_data(&expit), f32_data(&expected));
 }

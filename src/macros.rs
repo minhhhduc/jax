@@ -5,3 +5,5 @@
 //! distinct Rust-only path from attribute macros.
 
 pub mod _src;
+pub mod numpy;
+pub mod scipy;

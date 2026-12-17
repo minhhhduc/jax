@@ -4,6 +4,13 @@ use super::lax_numpy::{binary, host_array, shape_error, unary};
 use crate::_src::core::{CoreIrError, CoreIrValue};
 use crate::_src::lax::lax;
 
+/// `jnp.logaddexp` over the host reference seam.
+pub fn logaddexp(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let result = crate::_src::lax_reference::logaddexp(host_array(x)?, host_array(y)?)
+        .map_err(|error| shape_error(error.to_string()))?;
+    Ok(std::sync::Arc::new(result) as CoreIrValue)
+}
+
 macro_rules! unary_op {
     ($($name:ident => $prim:ident),* $(,)?) => {
         $(
