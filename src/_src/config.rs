@@ -4,6 +4,7 @@
 //! option registry, source parsers, hooks, and scoped guards; it does not
 //! implement a second process-global store or a second TLS layer.
 
+use std::any::Any;
 use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
@@ -423,6 +424,196 @@ where
     Flag::with_hook(name, default, hook)
 }
 
+struct FlagEntry<P: NativeConfigProvider, H> {
+    flag: Flag<P::Value, H>,
+    _provider: PhantomData<fn() -> P>,
+}
+
+impl<P, H> EntryOps<P> for FlagEntry<P, H>
+where
+    P: NativeConfigProvider,
+    P::Value: Clone + 'static,
+    H: FlagHook<P::Value> + Send + Sync + 'static,
+{
+    fn update_native(&self, value: P::Value) -> Result<(), ConfigError<P::Error>> {
+        self.flag._set(Arc::new(value)).map_err(ConfigError::Hook)
+    }
+
+    fn read_native(&self) -> Result<P::Value, ConfigError<P::Error>> {
+        Ok((*self.flag.value()).clone())
+    }
+}
+
+fn register_flag<P, D, A, K>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: D,
+    option_type: &'static str,
+    meta_args: A,
+    meta_kwargs: K,
+) -> Result<Flag<P::Value>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    D: Into<P::Value>,
+    P::Value: Clone + 'static,
+    A: Any + Send + Sync + 'static,
+    K: Any + Send + Sync + 'static,
+{
+    let name = name.into();
+    config.add_option(
+        name.clone(),
+        flag(name, Arc::new(default.into())),
+        option_type,
+        meta_args,
+        meta_kwargs,
+    )
+}
+
+fn register_flag_with_hook<P, D, H, A, K>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: D,
+    hook: H,
+    option_type: &'static str,
+    meta_args: A,
+    meta_kwargs: K,
+) -> Result<Flag<P::Value, H>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    D: Into<P::Value>,
+    P::Value: Clone + 'static,
+    H: FlagHook<P::Value> + Send + Sync + 'static,
+    A: Any + Send + Sync + 'static,
+    K: Any + Send + Sync + 'static,
+{
+    let name = name.into();
+    let holder =
+        flag_with_hook(name.clone(), Arc::new(default.into()), hook).map_err(ConfigError::Hook)?;
+    config.add_option(name, holder, option_type, meta_args, meta_kwargs)
+}
+
+pub fn bool_flag<P, D, A, K>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: D,
+    meta_args: A,
+    meta_kwargs: K,
+) -> Result<Flag<P::Value>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    D: Into<P::Value>,
+    P::Value: Clone + 'static,
+    A: Any + Send + Sync + 'static,
+    K: Any + Send + Sync + 'static,
+{
+    register_flag(config, name, default, "bool", meta_args, meta_kwargs)
+}
+
+pub fn int_flag<P, D, A, K>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: D,
+    meta_args: A,
+    meta_kwargs: K,
+) -> Result<Flag<P::Value>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    D: Into<P::Value>,
+    P::Value: Clone + 'static,
+    A: Any + Send + Sync + 'static,
+    K: Any + Send + Sync + 'static,
+{
+    register_flag(config, name, default, "int", meta_args, meta_kwargs)
+}
+
+pub fn float_flag<P, D, A, K>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: D,
+    meta_args: A,
+    meta_kwargs: K,
+) -> Result<Flag<P::Value>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    D: Into<P::Value>,
+    P::Value: Clone + 'static,
+    A: Any + Send + Sync + 'static,
+    K: Any + Send + Sync + 'static,
+{
+    register_flag(config, name, default, "float", meta_args, meta_kwargs)
+}
+
+pub fn string_flag<P, D, A, K>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: D,
+    meta_args: A,
+    meta_kwargs: K,
+) -> Result<Flag<P::Value>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    D: Into<P::Value>,
+    P::Value: Clone + 'static,
+    A: Any + Send + Sync + 'static,
+    K: Any + Send + Sync + 'static,
+{
+    register_flag(config, name, default, "str", meta_args, meta_kwargs)
+}
+
+pub fn enum_flag<P, D, A, K>(
+    config: &Config<P>,
+    name: impl Into<String>,
+    default: D,
+    meta_args: A,
+    meta_kwargs: K,
+) -> Result<Flag<P::Value>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    D: Into<P::Value>,
+    P::Value: Clone + 'static,
+    A: Any + Send + Sync + 'static,
+    K: Any + Send + Sync + 'static,
+{
+    register_flag(config, name, default, "enum", meta_args, meta_kwargs)
+}
+
+macro_rules! define_flag_with_hook {
+    ($name:ident, $type_name:literal) => {
+        pub fn $name<P, D, H, A, K>(
+            config: &Config<P>,
+            name: impl Into<String>,
+            default: D,
+            hook: H,
+            meta_args: A,
+            meta_kwargs: K,
+        ) -> Result<Flag<P::Value, H>, ConfigError<P::Error>>
+        where
+            P: NativeConfigProvider,
+            D: Into<P::Value>,
+            P::Value: Clone + 'static,
+            H: FlagHook<P::Value> + Send + Sync + 'static,
+            A: Any + Send + Sync + 'static,
+            K: Any + Send + Sync + 'static,
+        {
+            register_flag_with_hook(
+                config,
+                name,
+                default,
+                hook,
+                $type_name,
+                meta_args,
+                meta_kwargs,
+            )
+        }
+    };
+}
+
+define_flag_with_hook!(bool_flag_with_hook, "bool");
+define_flag_with_hook!(int_flag_with_hook, "int");
+define_flag_with_hook!(float_flag_with_hook, "float");
+define_flag_with_hook!(string_flag_with_hook, "str");
+define_flag_with_hook!(enum_flag_with_hook, "enum");
+
 pub struct Config<P: NativeConfigProvider> {
     provider: Arc<P>,
     registry: Mutex<Registry<P>>,
@@ -435,6 +626,8 @@ struct Registry<P: NativeConfigProvider> {
     option_type: HashMap<String, String>,
     option_help: HashMap<String, String>,
     option_extra_description: HashMap<String, String>,
+    option_meta_args: HashMap<String, Arc<dyn Any + Send + Sync>>,
+    option_meta_kwargs: HashMap<String, Arc<dyn Any + Send + Sync>>,
     contextmanager_flags: HashSet<String>,
 }
 
@@ -447,6 +640,8 @@ impl<P: NativeConfigProvider> Registry<P> {
             option_type: HashMap::new(),
             option_help: HashMap::new(),
             option_extra_description: HashMap::new(),
+            option_meta_args: HashMap::new(),
+            option_meta_kwargs: HashMap::new(),
             contextmanager_flags: HashSet::new(),
         }
     }
@@ -492,7 +687,9 @@ impl<P: NativeConfigProvider> Config<P> {
     ) -> Result<State<P>, ConfigError<P::Error>> {
         let name = name.into();
         let mut registry = self.registry.lock().expect("config registry poisoned");
-        if check_duplicate_before && registry.entries.contains_key(&name) {
+        if check_duplicate_before
+            && (registry.entries.contains_key(&name) || registry.option_type.contains_key(&name))
+        {
             return Err(ConfigError::DuplicateOption(name));
         }
         if options.contextmanager_flag {
@@ -530,7 +727,7 @@ impl<P: NativeConfigProvider> Config<P> {
             hook(parsed_default).map_err(ConfigError::Hook)?;
         }
         let mut registry = self.registry.lock().expect("config registry poisoned");
-        if registry.entries.contains_key(&name) {
+        if registry.entries.contains_key(&name) || registry.option_type.contains_key(&name) {
             return Err(ConfigError::DuplicateOption(name));
         }
         registry.order.push(name.clone());
@@ -638,6 +835,78 @@ impl<P: NativeConfigProvider> Config<P> {
         registry
             .option_extra_description
             .insert(name.to_owned(), extra_description);
+    }
+
+    /// Source `Config.add_option`: register an aliasable raw provider-value
+    /// holder and keep its complete metadata. Flags intentionally do not
+    /// validate or coerce values when they are updated.
+    pub fn add_option<H, A, K>(
+        &self,
+        name: impl Into<String>,
+        holder: Flag<P::Value, H>,
+        option_type: impl Into<String>,
+        meta_args: A,
+        meta_kwargs: K,
+    ) -> Result<Flag<P::Value, H>, ConfigError<P::Error>>
+    where
+        P::Value: Clone + 'static,
+        H: FlagHook<P::Value> + Send + Sync + 'static,
+        A: Any + Send + Sync + 'static,
+        K: Any + Send + Sync + 'static,
+    {
+        let name = name.into();
+        let option_type = option_type.into();
+        let meta_args: Arc<dyn Any + Send + Sync> = Arc::new(meta_args);
+        let meta_kwargs: Arc<dyn Any + Send + Sync> = Arc::new(meta_kwargs);
+        let entry: Arc<dyn EntryOps<P>> = Arc::new(FlagEntry {
+            flag: holder.clone(),
+            _provider: PhantomData,
+        });
+        let mut registry = self.registry.lock().expect("config registry poisoned");
+        if registry.entries.contains_key(&name) || registry.option_type.contains_key(&name) {
+            return Err(ConfigError::DuplicateOption(name));
+        }
+        registry.option_type.insert(name.clone(), option_type);
+        registry.option_help.insert(name.clone(), String::new());
+        registry
+            .option_extra_description
+            .insert(name.clone(), String::new());
+        registry.option_meta_args.insert(name.clone(), meta_args);
+        registry
+            .option_meta_kwargs
+            .insert(name.clone(), meta_kwargs);
+        registry
+            .metadata
+            .insert(name.clone(), ConfigMetadata::default());
+        registry.order.push(name.clone());
+        registry.entries.insert(name, entry);
+        Ok(holder)
+    }
+
+    pub fn option_meta_args(
+        &self,
+        name: &str,
+    ) -> Result<Arc<dyn Any + Send + Sync>, ConfigError<P::Error>> {
+        self.registry
+            .lock()
+            .expect("config registry poisoned")
+            .option_meta_args
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ConfigError::UnknownOption(name.to_owned()))
+    }
+
+    pub fn option_meta_kwargs(
+        &self,
+        name: &str,
+    ) -> Result<Arc<dyn Any + Send + Sync>, ConfigError<P::Error>> {
+        self.registry
+            .lock()
+            .expect("config registry poisoned")
+            .option_meta_kwargs
+            .get(name)
+            .cloned()
+            .ok_or_else(|| ConfigError::UnknownOption(name.to_owned()))
     }
 
     pub fn jit_configs(&self) -> Result<Vec<P::Value>, ConfigError<P::Error>> {
@@ -2578,6 +2847,127 @@ pub struct InitialStates<P: NativeConfigProvider> {
     pub enable_x64: State<P>,
     pub explicit_x64_dtypes: State<P>,
     pub numpy_dtype_promotion: State<P>,
+}
+
+/// The source debugging/checking states declared alongside the initial config
+/// states. `checking_leaks` is the source `functools.partial` alias for the
+/// tracer-leak state and is exposed as a context-manager constructor.
+pub struct CheckStates<P: NativeConfigProvider> {
+    pub enable_checks: State<P>,
+    pub debug_key_reuse: State<P>,
+    pub use_hlo_logistic_lowering: State<P>,
+    pub check_tracer_leaks: State<P>,
+    pub check_static_indices: State<P>,
+}
+
+impl<P: NativeConfigProvider> CheckStates<P> {
+    pub fn checking_leaks(&self) -> Result<StateContextManager<P>, ConfigError<P::Error>>
+    where
+        P::Value: From<bool> + SourceTruthiness,
+    {
+        self.check_tracer_leaks
+            .with(NativeSlot::Value(P::Value::from(true)))
+    }
+}
+
+pub fn register_check_states<P>(config: &Config<P>) -> Result<CheckStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool> + SourceTruthiness + SourceOptionalBoolValue,
+{
+    register_check_states_from(config, |name| std::env::var(name).ok())
+}
+
+pub fn register_check_states_from<P>(
+    config: &Config<P>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<CheckStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool> + SourceTruthiness + SourceOptionalBoolValue,
+{
+    let enable_checks = bool_state(
+        config,
+        "jax_enable_checks",
+        false,
+        "Turn on invariant checking for JAX internals. Makes things slower.",
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let debug_key_reuse = bool_state(
+        config,
+        "jax_debug_key_reuse",
+        false,
+        concat!(
+            "Turn on experimental key reuse checking. With this configuration enabled, ",
+            "typed PRNG keys (i.e. keys created with jax.random.key()) will have their ",
+            "usage tracked, and incorrect reuse of a previously-used key will lead to ",
+            "an error. Currently enabling this leads to a small Python overhead on ",
+            "every call to a JIT-compiled function with keys as inputs or outputs."
+        ),
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let use_hlo_logistic_lowering = optional_bool_state(
+        config,
+        "jax_use_hlo_logistic_lowering",
+        None,
+        concat!(
+            "Uses `hlo.logistic` during lowering of logistic_p on TPUs. There are 3 ",
+            "valid values:\n",
+            " `None` - JAX chooses (Uses `hlo.logistic` for TPU gen >= 8 else uses ",
+            "current lowering)\n",
+            " `True` - use `hlo.logistic`\n",
+            " `False` - use the current lowering of logistic_p."
+        ),
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let check_tracer_leaks = bool_state(
+        config,
+        "jax_check_tracer_leaks",
+        false,
+        concat!(
+            "Turn on checking for leaked tracers as soon as a trace completes. ",
+            "Enabling leak checking may have performance impacts (some caching is ",
+            "disabled, and other overheads may be added). Additionally, be aware ",
+            "that some Python debuggers can cause false positives, so it is ",
+            "recommended to disable any debuggers while leak checking is enabled."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let check_static_indices = bool_state(
+        config,
+        "jax_check_static_indices",
+        false,
+        concat!(
+            "Turn on bounds checks for static indices during array indexing operations.",
+            " These will only be checked when indexing mode is PROMISE_IN_BOUNDS, which",
+            " is the default for gather-type operations."
+        ),
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    Ok(CheckStates {
+        enable_checks,
+        debug_key_reuse,
+        use_hlo_logistic_lowering,
+        check_tracer_leaks,
+        check_static_indices,
+    })
 }
 
 pub fn register_initial_states<P>(

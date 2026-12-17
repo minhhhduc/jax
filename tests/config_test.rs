@@ -13,8 +13,8 @@ use jax::_src::config::{
     SourceStringStateValue, SourceStringValue, SourceTruthiness, SourceValueDiagnostic,
     StateOptions, StringStateOptions, bool_env_from, bool_state, enum_state_parser_with_validator,
     float_state_parser, int_state_parser_with_validator, optional_string_state,
-    optional_string_state_parser, parse_bool_value, register_initial_states_from, string_state,
-    string_state_parser,
+    optional_string_state_parser, parse_bool_value, register_check_states_from,
+    register_initial_states_from, string_state, string_state_parser,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -751,6 +751,101 @@ fn initial_states_use_source_order_and_context_read_rules() {
             "jax_numpy_dtype_promotion",
             "jax_enable_x64"
         ]
+    );
+}
+
+#[test]
+fn check_state_registrar_matches_source_order_environment_and_alias() {
+    let (provider, config) = config();
+    let lookups = Arc::new(Mutex::new(Vec::new()));
+    let lookups_in_factory = Arc::clone(&lookups);
+    let states = register_check_states_from(&config, move |name| {
+        lookups_in_factory.lock().unwrap().push(name.to_owned());
+        Some(match name {
+            "JAX_ENABLE_CHECKS" => "true".to_owned(),
+            "JAX_DEBUG_KEY_REUSE" => "true".to_owned(),
+            "JAX_CHECK_TRACER_LEAKS" => "true".to_owned(),
+            "JAX_CHECK_STATIC_INDICES" => "true".to_owned(),
+            _ => panic!("unexpected environment lookup: {name}"),
+        })
+    })
+    .unwrap();
+
+    assert_eq!(
+        *lookups.lock().unwrap(),
+        vec![
+            "JAX_ENABLE_CHECKS",
+            "JAX_DEBUG_KEY_REUSE",
+            "JAX_CHECK_TRACER_LEAKS",
+            "JAX_CHECK_STATIC_INDICES",
+        ]
+    );
+    assert!(states.enable_checks.typed_value::<bool>().unwrap());
+    assert!(states.debug_key_reuse.typed_value::<bool>().unwrap());
+    assert!(states.check_tracer_leaks.typed_value::<bool>().unwrap());
+    assert!(states.check_static_indices.typed_value::<bool>().unwrap());
+    assert_eq!(
+        states.use_hlo_logistic_lowering.value().unwrap(),
+        Value::None
+    );
+    assert_eq!(
+        provider.inner.lock().unwrap().names,
+        vec![
+            "jax_enable_checks",
+            "jax_debug_key_reuse",
+            "jax_use_hlo_logistic_lowering",
+            "jax_check_tracer_leaks",
+            "jax_check_static_indices",
+        ]
+    );
+    for name in [
+        "jax_enable_checks",
+        "jax_debug_key_reuse",
+        "jax_use_hlo_logistic_lowering",
+        "jax_check_tracer_leaks",
+        "jax_check_static_indices",
+    ] {
+        assert!(config.read(name).is_err());
+    }
+    assert_eq!(
+        config.metadata("jax_enable_checks").unwrap(),
+        ConfigMetadata::default()
+    );
+    assert_eq!(
+        config.metadata("jax_debug_key_reuse").unwrap(),
+        ConfigMetadata {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        config.metadata("jax_use_hlo_logistic_lowering").unwrap(),
+        ConfigMetadata {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        }
+    );
+    assert_eq!(
+        config.metadata("jax_check_static_indices").unwrap(),
+        ConfigMetadata {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        }
+    );
+
+    let mut checking_leaks = states.checking_leaks().unwrap();
+    checking_leaks.enter().unwrap();
+    assert_eq!(
+        states.check_tracer_leaks.typed_local::<bool>().unwrap(),
+        Some(true)
+    );
+    checking_leaks.finish().unwrap();
+    assert_eq!(
+        states.check_tracer_leaks.typed_local::<bool>().unwrap(),
+        None
     );
 }
 

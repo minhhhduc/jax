@@ -21,6 +21,10 @@ use crate::pjrt_error::{
     PjrtErrorConversionError, PjrtKnownErrorCode, error_api,
 };
 use crate::pjrt_loader::PjrtApi;
+use crate::pjrt_memory::{
+    PJRT_Device_AddressableMemories_Args, PJRT_Device_DefaultMemory_Args, PJRT_Memory, PjrtMemory,
+    PjrtMemoryInner,
+};
 use crate::pjrt_plugin::{
     PJRT_NAMED_VALUE_SIZE, PJRT_NamedValue, PJRT_NamedValue_Union, PjrtNamedValueInput,
     PjrtNamedValueValue,
@@ -273,6 +277,13 @@ pub struct PJRT_Device_LocalHardwareId_Args {
 }
 
 #[allow(non_camel_case_types)]
+pub type PJRT_Device_AddressableMemories =
+    unsafe extern "C" fn(*mut PJRT_Device_AddressableMemories_Args) -> *mut PJRT_Error;
+#[allow(non_camel_case_types)]
+pub type PJRT_Device_DefaultMemory =
+    unsafe extern "C" fn(*mut PJRT_Device_DefaultMemory_Args) -> *mut PJRT_Error;
+
+#[allow(non_camel_case_types)]
 pub type PJRT_Client_Create = unsafe extern "C" fn(*mut PJRT_Client_Create_Args) -> *mut PJRT_Error;
 #[allow(non_camel_case_types)]
 pub type PJRT_Client_Destroy =
@@ -368,6 +379,10 @@ pub const PJRT_DEVICE_IS_ADDRESSABLE_ARGS_SIZE: usize =
     offset_of!(PJRT_Device_IsAddressable_Args, is_addressable) + size_of::<bool>();
 pub const PJRT_DEVICE_LOCAL_HARDWARE_ID_ARGS_SIZE: usize =
     offset_of!(PJRT_Device_LocalHardwareId_Args, local_hardware_id) + size_of::<i32>();
+pub const PJRT_DEVICE_ADDRESSABLE_MEMORIES_ARGS_SIZE: usize =
+    offset_of!(PJRT_Device_AddressableMemories_Args, num_memories) + size_of::<usize>();
+pub const PJRT_DEVICE_DEFAULT_MEMORY_ARGS_SIZE: usize =
+    offset_of!(PJRT_Device_DefaultMemory_Args, memory) + size_of::<*mut PJRT_Memory>();
 
 pub const PJRT_CLIENT_CREATE_SLOT_OFFSET: usize = PJRT_API_PREFIX_SIZE + 10 * size_of::<usize>();
 pub const PJRT_CLIENT_DESTROY_SLOT_OFFSET: usize =
@@ -402,6 +417,21 @@ pub const PJRT_DEVICE_IS_ADDRESSABLE_SLOT_OFFSET: usize =
     PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 18 * size_of::<usize>();
 pub const PJRT_DEVICE_LOCAL_HARDWARE_ID_SLOT_OFFSET: usize =
     PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 19 * size_of::<usize>();
+pub const PJRT_DEVICE_ADDRESSABLE_MEMORIES_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 20 * size_of::<usize>();
+pub const PJRT_DEVICE_DEFAULT_MEMORY_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 21 * size_of::<usize>();
+
+pub const PJRT_MEMORY_ID_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 23 * size_of::<usize>();
+pub const PJRT_MEMORY_KIND_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 24 * size_of::<usize>();
+pub const PJRT_MEMORY_DEBUG_STRING_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 25 * size_of::<usize>();
+pub const PJRT_MEMORY_TO_STRING_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 26 * size_of::<usize>();
+pub const PJRT_MEMORY_ADDRESSABLE_DEVICES_SLOT_OFFSET: usize =
+    PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 27 * size_of::<usize>();
 pub const PJRT_CLIENT_DEVICES_API_END: usize =
     PJRT_CLIENT_PLATFORM_NAME_SLOT_OFFSET + 20 * size_of::<usize>();
 /// End of the physically readable prefix required by this implementation.
@@ -585,6 +615,13 @@ pub enum PjrtClientSlot {
     DeviceGetDescription,
     DeviceIsAddressable,
     DeviceLocalHardwareId,
+    DeviceAddressableMemories,
+    DeviceDefaultMemory,
+    MemoryId,
+    MemoryKind,
+    MemoryDebugString,
+    MemoryToString,
+    MemoryAddressableByDevices,
     BufferFromHostBuffer,
     Compile,
     ExecutableDestroy,
@@ -621,6 +658,13 @@ impl fmt::Display for PjrtClientSlot {
             Self::DeviceGetDescription => "PJRT_Device_GetDescription",
             Self::DeviceIsAddressable => "PJRT_Device_IsAddressable",
             Self::DeviceLocalHardwareId => "PJRT_Device_LocalHardwareId",
+            Self::DeviceAddressableMemories => "PJRT_Device_AddressableMemories",
+            Self::DeviceDefaultMemory => "PJRT_Device_DefaultMemory",
+            Self::MemoryId => "PJRT_Memory_Id",
+            Self::MemoryKind => "PJRT_Memory_Kind",
+            Self::MemoryDebugString => "PJRT_Memory_DebugString",
+            Self::MemoryToString => "PJRT_Memory_ToString",
+            Self::MemoryAddressableByDevices => "PJRT_Memory_AddressableByDevices",
             Self::BufferFromHostBuffer => "PJRT_Client_BufferFromHostBuffer",
             Self::Compile => "PJRT_Client_Compile",
             Self::ExecutableDestroy => "PJRT_Executable_Destroy",
@@ -940,6 +984,7 @@ struct PjrtOperations {
 struct PjrtDeviceInner {
     client: Rc<PjrtClientInner>,
     device: NonNull<PJRT_Device>,
+    memories: std::cell::RefCell<HashMap<NonNull<PJRT_Memory>, Weak<PjrtMemoryInner>>>,
 }
 
 /// A device pointer owned by its shared [`PjrtClient`] owner.
@@ -1488,6 +1533,7 @@ impl PjrtClientInner {
         let inner = Rc::new(PjrtDeviceInner {
             client: Rc::clone(self),
             device,
+            memories: std::cell::RefCell::new(HashMap::new()),
         });
         self.devices
             .borrow_mut()
@@ -1496,7 +1542,7 @@ impl PjrtClientInner {
     }
 }
 
-fn copy_bytes(
+pub(crate) fn copy_bytes(
     pointer: *const c_char,
     size: usize,
     operation: &'static str,
@@ -1677,6 +1723,126 @@ impl PjrtDevice {
             "local_hardware_id",
         )?;
         Ok((a.local_hardware_id != -1).then_some(a.local_hardware_id))
+    }
+
+    /// Return the memory spaces addressable by this device.  PJRT owns the
+    /// returned array and memory objects; Rust copies handles while retaining
+    /// this device's client lease.
+    pub fn addressable_memories(&self) -> Result<Vec<PjrtMemory>, PjrtClientError> {
+        let client = self.client();
+        let operation: PJRT_Device_AddressableMemories = unsafe {
+            client.read_extra_slot(
+                PJRT_DEVICE_ADDRESSABLE_MEMORIES_SLOT_OFFSET,
+                PjrtClientSlot::DeviceAddressableMemories,
+            )
+        }?;
+        let mut args = PJRT_Device_AddressableMemories_Args {
+            struct_size: PJRT_DEVICE_ADDRESSABLE_MEMORIES_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            device: self.as_ptr(),
+            memories: ptr::null(),
+            num_memories: 0,
+        };
+        client.call_operation(operation, &mut args, "device_addressable_memories")?;
+        self.memory_handles_from_raw(
+            args.memories,
+            args.num_memories,
+            "device_addressable_memories",
+        )
+    }
+
+    /// Return this device's default memory space.
+    pub fn default_memory(&self) -> Result<PjrtMemory, PjrtClientError> {
+        let client = self.client();
+        let operation: PJRT_Device_DefaultMemory = unsafe {
+            client.read_extra_slot(
+                PJRT_DEVICE_DEFAULT_MEMORY_SLOT_OFFSET,
+                PjrtClientSlot::DeviceDefaultMemory,
+            )
+        }?;
+        let mut args = PJRT_Device_DefaultMemory_Args {
+            struct_size: PJRT_DEVICE_DEFAULT_MEMORY_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            device: self.as_ptr(),
+            memory: ptr::null_mut(),
+        };
+        client.call_operation(operation, &mut args, "device_default_memory")?;
+        self.memory_from_raw(args.memory, "device_default_memory")
+    }
+
+    fn memory_handles_from_raw(
+        &self,
+        pointers: *const *mut PJRT_Memory,
+        count: usize,
+        operation: &'static str,
+    ) -> Result<Vec<PjrtMemory>, PjrtClientError> {
+        if count == 0 {
+            return Ok(Vec::new());
+        }
+        if pointers.is_null() {
+            return Err(PjrtClientError::InvalidOutput {
+                operation,
+                detail: "nonzero count with null memory array",
+            });
+        }
+        let bytes = count
+            .checked_mul(size_of::<*mut PJRT_Memory>())
+            .filter(|bytes| *bytes <= isize::MAX as usize)
+            .ok_or(PjrtClientError::InvalidOutput {
+                operation,
+                detail: "memory array size exceeds addressable range",
+            })?;
+        let address = pointers as usize;
+        if !address.is_multiple_of(align_of::<*mut PJRT_Memory>()) {
+            return Err(PjrtClientError::InvalidOutput {
+                operation,
+                detail: "memory array pointer is misaligned",
+            });
+        }
+        if address.checked_add(bytes).is_none() {
+            return Err(PjrtClientError::InvalidOutput {
+                operation,
+                detail: "memory array address range overflows",
+            });
+        }
+        // SAFETY: The native call returned a non-null, aligned range within
+        // the addressable limit; PJRT owns the array and its handle values.
+        let pointers = unsafe { std::slice::from_raw_parts(pointers, count) };
+        pointers
+            .iter()
+            .map(|&raw| self.memory_from_raw(raw, operation))
+            .collect()
+    }
+
+    fn memory_from_raw(
+        &self,
+        raw: *mut PJRT_Memory,
+        operation: &'static str,
+    ) -> Result<PjrtMemory, PjrtClientError> {
+        let Some(memory) = NonNull::new(raw) else {
+            return Err(PjrtClientError::InvalidOutput {
+                operation,
+                detail: "null memory output",
+            });
+        };
+        if let Some(existing) = self
+            .inner
+            .memories
+            .borrow()
+            .get(&memory)
+            .and_then(Weak::upgrade)
+        {
+            return Ok(PjrtMemory { inner: existing });
+        }
+        let inner = Rc::new(PjrtMemoryInner {
+            device: self.clone(),
+            memory,
+        });
+        self.inner
+            .memories
+            .borrow_mut()
+            .insert(memory, Rc::downgrade(&inner));
+        Ok(PjrtMemory { inner })
     }
 }
 

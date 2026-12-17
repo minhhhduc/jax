@@ -13,4 +13,5 @@ pub mod pjrt_error;
 pub mod pjrt_event;
 pub mod pjrt_executable;
 pub mod pjrt_loader;
+pub mod pjrt_memory;
 pub mod pjrt_plugin;

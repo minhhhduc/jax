@@ -109,6 +109,12 @@ impl Fixture {
         unsafe { set(mode) };
     }
 
+    unsafe fn set_table_size(&self, size: usize) {
+        type Set = unsafe extern "C" fn(usize);
+        let set: Set = unsafe { self.function(b"pjrt_client_fixture_set_table_size\0") };
+        unsafe { set(size) };
+    }
+
     unsafe fn set_null_compile(&self, enabled: bool) {
         type Set = unsafe extern "C" fn(i32);
         let set: Set = unsafe { self.function(b"pjrt_client_fixture_set_null_compile\0") };
@@ -369,6 +375,34 @@ fn probes_match_pinned_abi_and_success_destroy() {
         (
             "pjrt_client_fixture_device_local_hardware_id_slot_offset",
             PJRT_DEVICE_LOCAL_HARDWARE_ID_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_device_addressable_memories_slot_offset",
+            PJRT_DEVICE_ADDRESSABLE_MEMORIES_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_device_default_memory_slot_offset",
+            PJRT_DEVICE_DEFAULT_MEMORY_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_memory_id_slot_offset",
+            PJRT_MEMORY_ID_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_memory_kind_slot_offset",
+            PJRT_MEMORY_KIND_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_memory_debug_string_slot_offset",
+            PJRT_MEMORY_DEBUG_STRING_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_memory_to_string_slot_offset",
+            PJRT_MEMORY_TO_STRING_SLOT_OFFSET,
+        ),
+        (
+            "pjrt_client_fixture_memory_addressable_by_devices_slot_offset",
+            PJRT_MEMORY_ADDRESSABLE_DEVICES_SLOT_OFFSET,
         ),
     ];
     for (symbol, expected) in slots {
@@ -2860,5 +2894,132 @@ fn execute_without_completion_events_does_not_require_event_destructor() {
     );
     drop(loaded);
     client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
+fn memory_handles_preserve_identity_and_metadata() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let device = client.addressable_devices().unwrap().remove(0);
+    let memories = device.addressable_memories().unwrap();
+    assert_eq!(memories.len(), 2);
+    assert_eq!(memories[0].id().unwrap(), 0);
+    assert_eq!(memories[1].id().unwrap(), 1);
+    assert_eq!(memories[0].kind().unwrap(), b"device");
+    assert_eq!(memories[1].kind().unwrap(), b"host");
+    assert_eq!(memories[0].debug_string().unwrap(), b"memory-debug-0");
+    assert_eq!(memories[1].to_string().unwrap(), b"Memory(1)");
+    assert!(memories[0].device().ptr_eq(&device));
+
+    // Repeated calls reuse the cached weak handles.
+    let again = device.addressable_memories().unwrap();
+    assert!(again[0].ptr_eq(&memories[0]));
+    assert!(again[1].ptr_eq(&memories[1]));
+    assert!(device.default_memory().unwrap().ptr_eq(&memories[0]));
+
+    let addressable = memories[1].addressable_devices().unwrap();
+    assert_eq!(addressable.len(), 1);
+    assert!(addressable[0].ptr_eq(&device));
+
+    client.destroy();
+    drop(addressable);
+    drop(device);
+    drop(memories);
+    drop(again);
+    loader.close().unwrap();
+}
+
+#[test]
+fn memory_failures_map_to_typed_errors() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let device = client.addressable_devices().unwrap().remove(0);
+
+    unsafe { fixture.set_mode(38) };
+    assert!(matches!(
+        device.addressable_memories(),
+        Err(PjrtClientError::Native(_))
+    ));
+    unsafe { fixture.set_mode(39) };
+    let error = device.addressable_memories().unwrap_err();
+    assert!(
+        matches!(error, PjrtClientError::InvalidOutput { detail, .. } if detail.contains("null memory array"))
+    );
+    unsafe { fixture.set_mode(40) };
+    let error = device.addressable_memories().unwrap_err();
+    assert!(
+        matches!(error, PjrtClientError::InvalidOutput { detail, .. } if detail.contains("null memory output"))
+    );
+    unsafe { fixture.set_mode(41) };
+    assert!(matches!(
+        device.default_memory(),
+        Err(PjrtClientError::Native(_))
+    ));
+    unsafe { fixture.set_mode(42) };
+    let error = device.default_memory().unwrap_err();
+    assert!(
+        matches!(error, PjrtClientError::InvalidOutput { detail, .. } if detail.contains("null memory output"))
+    );
+
+    unsafe { fixture.set_mode(0) };
+    let memory = device.addressable_memories().unwrap().remove(0);
+    unsafe { fixture.set_mode(43) };
+    for result in [
+        memory.id().map(|_| ()),
+        memory.kind().map(|_| ()),
+        memory.debug_string().map(|_| ()),
+        memory.to_string().map(|_| ()),
+    ] {
+        assert!(matches!(result, Err(PjrtClientError::Native(_))));
+    }
+    unsafe { fixture.set_mode(44) };
+    assert!(memory.kind().unwrap().is_empty());
+    unsafe { fixture.set_mode(45) };
+    assert!(matches!(
+        memory.addressable_devices(),
+        Err(PjrtClientError::Native(_))
+    ));
+    unsafe { fixture.set_mode(46) };
+    let error = memory.addressable_devices().unwrap_err();
+    assert!(
+        matches!(error, PjrtClientError::InvalidOutput { detail, .. } if detail.contains("null array"))
+    );
+
+    client.destroy();
+    drop(memory);
+    drop(device);
+    loader.close().unwrap();
+}
+
+#[test]
+fn memory_slots_require_reported_api_coverage() {
+    let fixture = Fixture::new();
+    unsafe {
+        fixture.reset();
+        fixture.set_table_size(PJRT_CLIENT_API_END + size_of::<usize>());
+    }
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let device = client.addressable_devices().unwrap().remove(0);
+    // The device memory slot is covered, but the memory-id slot is not.
+    let memories = device.addressable_memories().unwrap();
+    assert!(matches!(
+        memories[0].id(),
+        Err(PjrtClientError::Api(PjrtClientApiError::SlotNotCovered {
+            slot: PjrtClientSlot::MemoryId,
+            ..
+        }))
+    ));
+    client.destroy();
+    drop(memories);
+    drop(device);
     loader.close().unwrap();
 }

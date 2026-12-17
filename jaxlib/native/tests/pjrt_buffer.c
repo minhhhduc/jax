@@ -36,6 +36,7 @@ static FixtureClient client_state;
 static FixtureBuffer buffer_state = {PJRT_Buffer_Type_F32, {2, 3, 4}, 3, 96, 0};
 static FixtureBuffer copied_buffer_state = {PJRT_Buffer_Type_F32, {2, 3, 4}, 3, 96, 0};
 static FixtureEvent event_state;
+static PJRT_Memory memory = {NULL, 0, 0};
 static size_t table_size = PJRT_Api_STRUCT_SIZE;
 static int mode;
 static int destroy_calls;
@@ -48,8 +49,10 @@ static int ready_event_calls;
 static int buffer_from_host_buffer_calls;
 static int buffer_to_host_buffer_calls;
 static int buffer_copy_to_device_calls;
+static int buffer_copy_to_memory_calls;
 static PJRT_Buffer* last_copy_source;
 static PJRT_Device* last_copy_device;
+static PJRT_Memory* last_copy_memory;
 static const void* last_host_data;
 static const int64_t* last_host_dims;
 static size_t last_host_num_dims;
@@ -425,6 +428,23 @@ static PJRT_Error* buffer_copy_to_device(PJRT_Buffer_CopyToDevice_Args* args) {
   return NULL;
 }
 
+static PJRT_Error* buffer_copy_to_memory(PJRT_Buffer_CopyToMemory_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Buffer_CopyToMemory_Args_STRUCT_SIZE)
+    return make_error("short buffer copy-to-memory args");
+  ++buffer_copy_to_memory_calls;
+  last_copy_source = args->buffer;
+  last_copy_memory = args->dst_memory;
+  if (mode == 19) {
+    args->dst_buffer = (PJRT_Buffer*)(uintptr_t)1;
+    return make_error("buffer copy-to-memory failed");
+  }
+  copied_buffer_state = buffer_state;
+  copied_buffer_state.deleted = 0;
+  copied_buffer_state.bytes[0] = 0x6b;
+  args->dst_buffer = mode == 20 ? NULL : (PJRT_Buffer*)&copied_buffer_state;
+  return NULL;
+}
+
 static PJRT_Api api = {
     .struct_size = PJRT_Api_STRUCT_SIZE,
     .pjrt_api_version = {
@@ -466,6 +486,7 @@ static PJRT_Api api = {
     .PJRT_Buffer_Delete = buffer_delete,
     .PJRT_Buffer_IsDeleted = buffer_is_deleted,
     .PJRT_Buffer_CopyToDevice = buffer_copy_to_device,
+    .PJRT_Buffer_CopyToMemory = buffer_copy_to_memory,
     .PJRT_Buffer_ReadyEvent = buffer_ready_event,
     .PJRT_Buffer_ToHostBuffer = buffer_to_host_buffer,
 };
@@ -486,8 +507,10 @@ EXPORT void pjrt_buffer_fixture_reset(void) {
   buffer_from_host_buffer_calls = 0;
   buffer_to_host_buffer_calls = 0;
   buffer_copy_to_device_calls = 0;
+  buffer_copy_to_memory_calls = 0;
   last_copy_source = NULL;
   last_copy_device = NULL;
+  last_copy_memory = NULL;
   last_host_data = NULL;
   last_host_dims = NULL;
   last_host_num_dims = 0;
@@ -556,11 +579,17 @@ EXPORT int pjrt_buffer_fixture_buffer_to_host_buffer_calls(void) {
 EXPORT int pjrt_buffer_fixture_buffer_copy_to_device_calls(void) {
   return buffer_copy_to_device_calls;
 }
+EXPORT int pjrt_buffer_fixture_buffer_copy_to_memory_calls(void) {
+  return buffer_copy_to_memory_calls;
+}
 EXPORT PJRT_Buffer* pjrt_buffer_fixture_last_copy_source(void) {
   return last_copy_source;
 }
 EXPORT PJRT_Device* pjrt_buffer_fixture_last_copy_device(void) {
   return last_copy_device;
+}
+EXPORT PJRT_Memory* pjrt_buffer_fixture_last_copy_memory(void) {
+  return last_copy_memory;
 }
 EXPORT const void* pjrt_buffer_fixture_last_host_data(void) {
   return last_host_data;
@@ -607,6 +636,13 @@ EXPORT size_t pjrt_buffer_fixture_buffer_copy_to_device_slot_offset(void) {
 EXPORT size_t pjrt_buffer_fixture_buffer_copy_to_device_args_size(void) {
   return PJRT_Buffer_CopyToDevice_Args_STRUCT_SIZE;
 }
+EXPORT size_t pjrt_buffer_fixture_buffer_copy_to_memory_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Buffer_CopyToMemory);
+}
+EXPORT size_t pjrt_buffer_fixture_buffer_copy_to_memory_args_size(void) {
+  return PJRT_Buffer_CopyToMemory_Args_STRUCT_SIZE;
+}
+EXPORT PJRT_Memory* pjrt_buffer_fixture_memory(void) { return &memory; }
 EXPORT size_t pjrt_buffer_fixture_api_sizeof(void) { return sizeof(PJRT_Api); }
 EXPORT size_t pjrt_buffer_fixture_buffer_destroy_slot_offset(void) {
   return offsetof(PJRT_Api, PJRT_Buffer_Destroy);
