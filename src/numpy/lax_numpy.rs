@@ -10,7 +10,7 @@ use num_bigint::BigInt;
 use crate::_src::core::{
     CoreIrError, CoreIrValue, JaxprParams, PrimitiveRef, SourceError, SourceErrorClass,
 };
-use crate::_src::dtypes::DType;
+use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput, DtypeConfig, DtypeResult};
 use crate::_src::host_array::{HostArray, HostArrayError, HostScalar};
 use crate::_src::lax::eval::eval_primitive_host;
 use crate::_src::lax::lax;
@@ -143,7 +143,25 @@ binary_op!(
 
 /// `jnp.logaddexp` over the host reference seam.
 pub fn logaddexp(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let result = crate::_src::lax_reference::logaddexp(host_array(x)?, host_array(y)?)
+    let left = host_array(x)?;
+    let right = host_array(y)?;
+    let inputs = [
+        DTypeInput::Array(ArrayDType::strong(left.dtype())),
+        DTypeInput::Array(ArrayDType::strong(right.dtype())),
+    ];
+    let dtype = match dtypes::result_type(&DtypeConfig::default(), &inputs)
+        .map_err(|error| shape_error(error.to_string()))?
+    {
+        DtypeResult::Builtin(dtype) => dtypes::to_inexact_dtype(dtype),
+        DtypeResult::Extended(_) => return Err(shape_error("extended dtypes are unsupported")),
+    };
+    let left = left
+        .cast(dtype)
+        .map_err(|error| shape_error(error.to_string()))?;
+    let right = right
+        .cast(dtype)
+        .map_err(|error| shape_error(error.to_string()))?;
+    let result = crate::_src::lax_reference::logaddexp(&left, &right)
         .map_err(|error| shape_error(error.to_string()))?;
     Ok(std::sync::Arc::new(result) as CoreIrValue)
 }
