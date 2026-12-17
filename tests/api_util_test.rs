@@ -7,13 +7,14 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 
 use indexmap::IndexMap;
 use jax::_src::api_util::{
-    _assert_no_intersection, _ensure_str, _ensure_str_tuple, _non_static_arg_names,
-    _validate_argnames, _validate_argnums, EnsureStrTupleInput, FunctionSignature,
-    HashableWithStrictTypeEquality, InternalFloatingPointError, ParameterKind, ParameterSpec,
-    SourceStrIterable, WrapHashably, api_hook, argnums_partial, argnums_partial2, debug_info,
-    donation_vector, ensure_inbounds, ensure_index_tuple, ensure_str_tuple, flat_out_axes,
-    flatten_axes, flatten_fun, flatten_fun_nokwargs, infer_argnums_and_argnames,
-    prepend_static_args, rebase_donate_argnums, resolve_argnums,
+    _assert_no_intersection, _ensure_index, _ensure_index_tuple, _ensure_str, _ensure_str_tuple,
+    _non_static_arg_names, _validate_argnames, _validate_argnums, EnsureIndexInput,
+    EnsureIndexResult, EnsureStrTupleInput, FunctionSignature, HashableWithStrictTypeEquality,
+    InternalFloatingPointError, ParameterKind, ParameterSpec, SourceStrIterable, WrapHashably,
+    api_hook, argnums_partial, argnums_partial2, debug_info, donation_vector, ensure_inbounds,
+    ensure_index_tuple, ensure_str_tuple, flat_out_axes, flatten_axes, flatten_fun,
+    flatten_fun_nokwargs, infer_argnums_and_argnames, prepend_static_args, rebase_donate_argnums,
+    resolve_argnums,
 };
 use jax::_src::config::{
     ConfigParseError, SourceStringInput, SourceStringValue, SourceValueDiagnostic,
@@ -21,13 +22,43 @@ use jax::_src::config::{
 use jax::_src::core::{CoreIrValue, JaxprTuple, SourceErrorClass};
 use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
 use jax::_src::tree_util::{PyTreeDef, PyTreeDict, PyTreeNone, PyTreeTuple, tree_flatten};
-use jax::_src::util::{PyArgsMaskIter, SourceStrProtocol};
+use jax::_src::util::{AxisError, AxisSequence, IndexProtocol, PyArgsMaskIter, SourceStrProtocol};
 use num_bigint::BigInt;
 
 fn hash_of<T: Hash>(v: &T) -> u64 {
     let mut h = DefaultHasher::new();
     v.hash(&mut h);
     h.finish()
+}
+
+struct IndexProbe {
+    result: Result<BigInt, (SourceErrorClass, &'static str)>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl IndexProtocol for IndexProbe {
+    fn source_index(&self) -> Result<BigInt, jax::_src::core::SourceError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.result
+            .clone()
+            .map_err(|(class, message)| jax::_src::core::SourceError::new(class, message))
+    }
+}
+
+struct IndexSequence {
+    items: Vec<IndexProbe>,
+}
+
+impl AxisSequence for IndexSequence {
+    fn visit_indices(
+        &self,
+        visit: &mut dyn FnMut(&dyn IndexProtocol) -> Result<(), AxisError>,
+    ) -> Result<(), AxisError> {
+        for item in &self.items {
+            visit(item)?;
+        }
+        Ok(())
+    }
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -126,6 +157,85 @@ fn ensure_helpers_and_inbounds_work() {
     let err = ensure_inbounds(false, 2, &[2]).unwrap_err();
     assert_eq!(err.class, SourceErrorClass::ValueError);
     assert!(err.message.contains("len(args) == 2"));
+}
+
+#[test]
+fn source_ensure_index_uses_only_type_error_for_sequence_fallback() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let scalar = IndexProbe {
+        result: Ok(BigInt::from(7_i32)),
+        calls: Arc::clone(&calls),
+    };
+    assert!(matches!(
+        _ensure_index(EnsureIndexInput::Scalar(&scalar)).unwrap(),
+        EnsureIndexResult::Scalar(value) if value == BigInt::from(7_i32)
+    ));
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+
+    let sequence_probe = IndexProbe {
+        result: Err((SourceErrorClass::TypeError, "not a scalar index")),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let first_calls = Arc::new(AtomicUsize::new(0));
+    let later_calls = Arc::new(AtomicUsize::new(0));
+    let sequence = IndexSequence {
+        items: vec![
+            IndexProbe {
+                result: Err((SourceErrorClass::TypeError, "bad first item")),
+                calls: Arc::clone(&first_calls),
+            },
+            IndexProbe {
+                result: Ok(BigInt::from(9_i32)),
+                calls: Arc::clone(&later_calls),
+            },
+        ],
+    };
+    let error = _ensure_index(EnsureIndexInput::Sequence {
+        index_probe: &sequence_probe,
+        sequence: &sequence,
+    })
+    .unwrap_err();
+    assert_eq!(error.message, "bad first item");
+    assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(later_calls.load(Ordering::SeqCst), 0);
+
+    let values = IndexSequence {
+        items: vec![
+            IndexProbe {
+                result: Ok(BigInt::from(-2_i32)),
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+            IndexProbe {
+                result: Ok(BigInt::from(3_i32)),
+                calls: Arc::new(AtomicUsize::new(0)),
+            },
+        ],
+    };
+    let sequence_probe = IndexProbe {
+        result: Err((SourceErrorClass::TypeError, "not a scalar index")),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    assert_eq!(
+        _ensure_index_tuple(EnsureIndexInput::Sequence {
+            index_probe: &sequence_probe,
+            sequence: &values,
+        })
+        .unwrap(),
+        vec![BigInt::from(-2_i32), BigInt::from(3_i32)]
+    );
+
+    let non_type_error = IndexProbe {
+        result: Err((SourceErrorClass::ValueError, "provider failure")),
+        calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let empty = IndexSequence { items: Vec::new() };
+    let error = jax::macros::_src::api_util::_ensure_index!(EnsureIndexInput::Sequence {
+        index_probe: &non_type_error,
+        sequence: &empty,
+    })
+    .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(error.message, "provider failure");
 }
 
 #[test]

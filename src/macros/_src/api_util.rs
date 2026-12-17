@@ -92,8 +92,19 @@ macro_rules! api_util__ensure_str_tuple {
     ($value:expr $(,)?) => {{ $crate::_src::api_util::_ensure_str_tuple($value) }};
 }
 
+#[macro_export]
+macro_rules! api_util__ensure_index {
+    ($value:expr $(,)?) => {{ $crate::_src::api_util::_ensure_index($value) }};
+}
+
+#[macro_export]
+macro_rules! api_util__ensure_index_tuple {
+    ($value:expr $(,)?) => {{ $crate::_src::api_util::_ensure_index_tuple($value) }};
+}
+
 pub use crate::{
     api_util__assert_no_intersection as _assert_no_intersection,
+    api_util__ensure_index as _ensure_index, api_util__ensure_index_tuple as _ensure_index_tuple,
     api_util__ensure_str as _ensure_str, api_util__ensure_str_tuple as _ensure_str_tuple,
     api_util__non_static_arg_names as _non_static_arg_names,
     api_util__validate_argnames as _validate_argnames,

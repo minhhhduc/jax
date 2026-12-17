@@ -23,7 +23,7 @@ use super::traceback_util;
 use super::tree_util::{
     self, PyTreeAuxValue, PyTreeDef, PyTreeDict, PyTreeList, PyTreeNone, PyTreeTuple,
 };
-use super::util::SourceStrProtocol;
+use super::util::{AxisError, AxisSequence, IndexProtocol, SourceStrProtocol};
 
 static REGISTER_EXCLUSION_ONCE: Once = Once::new();
 
@@ -92,6 +92,76 @@ pub fn ensure_index_tuple<'a>(x: impl Into<IndexTupleInput<'a>>) -> Vec<isize> {
     match x.into() {
         IndexTupleInput::Single(i) => vec![i],
         IndexTupleInput::Slice(items) => items.to_vec(),
+    }
+}
+
+/// A typed source index probe and its optional sequence fallback.
+pub enum EnsureIndexInput<'a> {
+    Scalar(&'a dyn IndexProtocol),
+    Sequence {
+        index_probe: &'a dyn IndexProtocol,
+        sequence: &'a dyn AxisSequence,
+    },
+}
+
+/// Result shape of source `_ensure_index`.
+#[derive(Debug)]
+pub enum EnsureIndexResult {
+    Scalar(BigInt),
+    Tuple(Vec<BigInt>),
+}
+
+fn axis_error_source(error: AxisError) -> SourceError {
+    match error {
+        AxisError::Source(error) => error,
+        AxisError::ValueError { message } => {
+            SourceError::new(SourceErrorClass::ValueError, message)
+        }
+        AxisError::OverflowError { message } => {
+            SourceError::new(SourceErrorClass::OverflowError, message)
+        }
+        AxisError::MemoryError { message } => {
+            SourceError::new(SourceErrorClass::MemoryError, message)
+        }
+    }
+}
+
+fn ensure_index_sequence(sequence: &dyn AxisSequence) -> Result<Vec<BigInt>, SourceError> {
+    let mut values = Vec::new();
+    sequence
+        .visit_indices(&mut |item| {
+            item.source_index()
+                .map(|value| values.push(value))
+                .map_err(AxisError::Source)
+        })
+        .map_err(axis_error_source)?;
+    Ok(values)
+}
+
+/// Source `_ensure_index`; only an exact `TypeError` selects iteration.
+pub fn _ensure_index(input: EnsureIndexInput<'_>) -> Result<EnsureIndexResult, SourceError> {
+    let (index_probe, sequence) = match input {
+        EnsureIndexInput::Scalar(index_probe) => (index_probe, None),
+        EnsureIndexInput::Sequence {
+            index_probe,
+            sequence,
+        } => (index_probe, Some(sequence)),
+    };
+    match index_probe.source_index() {
+        Ok(value) => Ok(EnsureIndexResult::Scalar(value)),
+        Err(error) if error.class == SourceErrorClass::TypeError => {
+            let sequence = sequence.ok_or(error)?;
+            Ok(EnsureIndexResult::Tuple(ensure_index_sequence(sequence)?))
+        }
+        Err(error) => Err(error),
+    }
+}
+
+/// Source `_ensure_index_tuple`; scalar results are wrapped once.
+pub fn _ensure_index_tuple(input: EnsureIndexInput<'_>) -> Result<Vec<BigInt>, SourceError> {
+    match _ensure_index(input)? {
+        EnsureIndexResult::Scalar(value) => Ok(vec![value]),
+        EnsureIndexResult::Tuple(values) => Ok(values),
     }
 }
 
