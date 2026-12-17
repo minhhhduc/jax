@@ -6,7 +6,7 @@
 
 use std::any::{Any, TypeId};
 use std::cell::Cell;
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
@@ -232,6 +232,24 @@ pub trait PyTreeNodeClass: Any + Send + Sync + 'static {
         Self: Sized;
 }
 
+/// Static dataclass field information used when explicit data/meta lists are omitted.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PyTreeDataclassField {
+    pub name: &'static str,
+    pub init: bool,
+    pub static_: bool,
+}
+
+impl PyTreeDataclassField {
+    pub const fn new(name: &'static str, init: bool, static_: bool) -> Self {
+        Self {
+            name,
+            init,
+            static_,
+        }
+    }
+}
+
 /// A typed value returned by a dataclass field getter.
 pub enum PyTreeDataclassFieldValue {
     Data(PyTreeValue),
@@ -245,8 +263,11 @@ pub struct PyTreeDataclassAux {
 
 /// Typed metadata and named-field access contract for `register_dataclass`.
 pub trait PyTreeDataclass: Any + Send + Sync + 'static {
+    /// Explicit lists supplied to `register_dataclass`, when present.
     const DATA_FIELDS: Option<&'static [&'static str]> = None;
     const META_FIELDS: Option<&'static [&'static str]> = None;
+    /// Static dataclass descriptors used to infer omitted lists.
+    const DATACLASS_FIELDS: Option<&'static [PyTreeDataclassField]> = None;
     const DROP_FIELDS: &'static [&'static str] = &[];
 
     fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError>;
@@ -1370,39 +1391,102 @@ pub fn register_dataclass<T>(class: ClassToken) -> Result<ClassToken, SourceErro
 where
     T: PyTreeDataclass,
 {
-    let data_fields = T::DATA_FIELDS.ok_or_else(|| {
-        SourceError::new(
-            SourceErrorClass::TypeError,
-            "data_fields must be specified for typed dataclass registration",
-        )
-    })?;
-    let meta_fields = T::META_FIELDS.ok_or_else(|| {
-        SourceError::new(
-            SourceErrorClass::TypeError,
-            "meta_fields must be specified for typed dataclass registration",
-        )
-    })?;
-    for field in data_fields {
-        if field.is_empty() {
+    register_dataclass_with_fields::<T>(class, T::DATA_FIELDS, T::META_FIELDS, T::DROP_FIELDS)
+}
+
+pub fn register_dataclass_with_fields<T>(
+    class: ClassToken,
+    data_fields: Option<&[&str]>,
+    meta_fields: Option<&[&str]>,
+    drop_fields: &[&str],
+) -> Result<ClassToken, SourceError>
+where
+    T: PyTreeDataclass,
+{
+    let (data_fields, meta_fields): (Vec<&str>, Vec<&str>) = match (data_fields, meta_fields) {
+        (Some(data), Some(meta)) => (data.to_vec(), meta.to_vec()),
+        (Some(_), None) | (None, Some(_)) => {
             return Err(SourceError::new(
-                SourceErrorClass::ValueError,
-                "dataclass field names must not be empty",
+                SourceErrorClass::TypeError,
+                format!(
+                    "register_dataclass: data_fields and meta_fields must both be specified when either is specified. Got data_fields={:?} meta_fields={:?}.",
+                    data_fields, meta_fields
+                ),
             ));
+        }
+        (None, None) => {
+            let descriptors = T::DATACLASS_FIELDS.ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    format!(
+                        "register_dataclass: data_fields and meta_fields are required when nodetype is not a dataclass. Got nodetype={}.",
+                        std::any::type_name::<T>()
+                    ),
+                )
+            })?;
+            let data = descriptors
+                .iter()
+                .filter(|field| !field.static_ && !drop_fields.contains(&field.name))
+                .map(|field| field.name)
+                .collect();
+            let meta = descriptors
+                .iter()
+                .filter(|field| field.static_ && !drop_fields.contains(&field.name))
+                .map(|field| field.name)
+                .collect();
+            (data, meta)
+        }
+    };
+
+    if let Some(descriptors) = T::DATACLASS_FIELDS {
+        let init_fields: BTreeSet<&str> = descriptors
+            .iter()
+            .filter(|field| field.init && !drop_fields.contains(&field.name))
+            .map(|field| field.name)
+            .collect();
+        let registered_fields: BTreeSet<&str> = data_fields
+            .iter()
+            .chain(meta_fields.iter())
+            .copied()
+            .collect();
+        if registered_fields != init_fields {
+            let missing: BTreeSet<&str> = init_fields
+                .difference(&registered_fields)
+                .copied()
+                .collect();
+            let unexpected: BTreeSet<&str> = registered_fields
+                .difference(&init_fields)
+                .copied()
+                .collect();
+            let mut message = "data_fields and meta_fields must include all dataclass fields with ``init=True`` and only them.".to_owned();
+            if !missing.is_empty() {
+                message.push_str(&format!(
+                    " Missing fields: {:?}. Add them to drop_fields to suppress this error.",
+                    missing
+                ));
+            }
+            if !unexpected.is_empty() {
+                message.push_str(&format!(" Unexpected fields: {:?}.", unexpected));
+            }
+            return Err(SourceError::new(SourceErrorClass::ValueError, message));
         }
     }
-    for field in meta_fields {
-        if field.is_empty() {
-            return Err(SourceError::new(
-                SourceErrorClass::ValueError,
-                "dataclass field names must not be empty",
-            ));
-        }
-        if data_fields.contains(field) {
-            return Err(SourceError::new(
-                SourceErrorClass::ValueError,
-                format!("data and meta fields overlap at `{field}`"),
-            ));
-        }
+
+    let overlap: BTreeSet<&str> = data_fields
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .intersection(&meta_fields.iter().copied().collect())
+        .copied()
+        .collect();
+    if !overlap.is_empty() {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "data_fields and meta_fields must not overlap. Overlapping fields: {:?}.",
+                overlap
+            ),
+        ));
     }
 
     let data_fields: Vec<String> = data_fields
