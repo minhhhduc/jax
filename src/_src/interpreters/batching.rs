@@ -1,7 +1,7 @@
 //! Vectorization (`vmap`) interpreter from `jax._src.interpreters.batching`.
 
 use std::any::{Any, TypeId};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::error::Error;
 use std::fmt;
 use std::sync::{Arc, LazyLock, RwLock};
@@ -481,21 +481,29 @@ pub type MakeIotaHandler =
     Arc<dyn Fn(&dyn BatchProvider, &CoreIrValue) -> Result<CoreIrValue, CoreIrError> + Send + Sync>;
 
 struct VmappableEntry {
+    // Keep the source tuple `(spec_type, axis_size_type)` alongside the
+    // handlers.  Rust's TypeId registry has no dynamic class lookup, but the
+    // identities still matter to callers that inspect or extend the entry.
+    _spec_type: TypeId,
+    _axis_size_type: TypeId,
     to_elt: ToEltHandler,
     from_elt: FromEltHandler,
 }
 
 static VMAPPABLES: LazyLock<RwLock<HashMap<TypeId, VmappableEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+static SPEC_TYPES: LazyLock<RwLock<HashSet<TypeId>>> =
+    LazyLock::new(|| RwLock::new(HashSet::new()));
 static MAKE_IOTA_HANDLERS: LazyLock<RwLock<HashMap<TypeId, MakeIotaHandler>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 
 /// Register a custom vmappable data type (`data_type`), matching `batching.register_vmappable`.
 pub fn register_vmappable(
     data_type: TypeId,
+    spec_type: TypeId,
+    axis_size_type: TypeId,
     to_elt_handler: ToEltHandler,
     from_elt_handler: FromEltHandler,
-    axis_size_type: Option<TypeId>,
     make_iota_handler: Option<MakeIotaHandler>,
 ) {
     let old_vmap = {
@@ -503,18 +511,24 @@ pub fn register_vmappable(
         map.insert(
             data_type,
             VmappableEntry {
+                _spec_type: spec_type,
+                _axis_size_type: axis_size_type,
                 to_elt: to_elt_handler,
                 from_elt: from_elt_handler,
             },
         )
     };
     drop(old_vmap);
-    if let (Some(ax_ty), Some(iota)) = (axis_size_type, make_iota_handler) {
+    {
+        let mut set = SPEC_TYPES.write().expect("spec_types lock poisoned");
+        set.insert(spec_type);
+    }
+    if let Some(iota) = make_iota_handler {
         let old_iota = {
             let mut map = MAKE_IOTA_HANDLERS
                 .write()
                 .expect("make_iota_handlers lock poisoned");
-            map.insert(ax_ty, iota)
+            map.insert(axis_size_type, iota)
         };
         drop(old_iota);
     }
