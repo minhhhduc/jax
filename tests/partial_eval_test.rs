@@ -5,8 +5,8 @@ use indexmap::IndexMap;
 use jax::_src::core::{
     AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, Jaxpr,
     JaxprConstructionRuntime, JaxprEqnContext, JaxprEqnContextProvider, JaxprError, JaxprParams,
-    JaxprTuple, PrimitiveCallback, SourceError, SourceErrorClass, TraceTag, Var, new_jaxpr_eqn,
-    primitive, primitive_ref,
+    JaxprTuple, Literal, PrimitiveCallback, SourceError, SourceErrorClass, TraceTag, Var,
+    new_jaxpr_eqn, primitive, primitive_ref,
 };
 use jax::_src::effects::{
     Effect, EffectValue, Effects, JaxprInputEffectClass, partial_eval_kept_effects,
@@ -27,6 +27,7 @@ use jax::_src::interpreters::partial_eval::{
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
 use jax::_src::source_info_util::{NameStack, SourceInfo, new_name_stack_with_name};
 use jax::_src::util::{ToposortNode, toposort};
+use num_bigint::BigInt;
 
 #[derive(Clone)]
 struct ScalarAval {
@@ -2017,4 +2018,194 @@ fn move_binders_preserves_attached_consts_and_strict_source_phases() {
         Some(SourceErrorClass::AssertionError)
     );
     assert_eq!(back_error.to_string(), "");
+}
+
+#[test]
+fn jaxpr_forwarding_substitutes_equations_and_preserves_rule_errors() {
+    let runtime = TestRuntime::new(false);
+    let first = Var::new(ScalarAval::new("first[]"));
+    let second = Var::new(ScalarAval::new("second[]"));
+    let middle = Var::new(ScalarAval::new("middle[]"));
+    let output = Var::new(ScalarAval::new("output[]"));
+    let literal = Literal::new(
+        Arc::new(7_i64) as CoreIrValue,
+        AbstractValueRef::new(ScalarAval::new("i64[]")),
+    );
+    let context = runtime.current_jaxpr_eqn_context().unwrap();
+    let first_primitive = primitive("forwarding_first");
+    let second_primitive = primitive("forwarding_second");
+    let first_eqn = new_jaxpr_eqn(
+        vec![Atom::Var(first.clone()), Atom::Literal(literal.clone())],
+        vec![middle.clone()],
+        primitive_ref(&first_primitive),
+        empty_params(),
+        Effects::new(),
+        None,
+        context.clone(),
+    );
+    let second_eqn = new_jaxpr_eqn(
+        vec![Atom::Var(middle.clone()), Atom::Var(second.clone())],
+        vec![output.clone()],
+        primitive_ref(&second_primitive),
+        empty_params(),
+        Effects::new(),
+        None,
+        context,
+    );
+    let jaxpr = Jaxpr::new_normal(
+        &runtime,
+        vec![],
+        vec![first.clone(), second.clone()],
+        vec![Atom::Var(output)],
+        vec![first_eqn, second_eqn.clone()],
+        Effects::new(),
+        Some(test_debug_info(None, ResultPaths::Unknown)),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let saw_substitution = Arc::new(AtomicBool::new(false));
+    let append_once = Arc::new(AtomicBool::new(false));
+    let replace_once = Arc::new(AtomicBool::new(false));
+    let reorder_once = Arc::new(AtomicBool::new(false));
+    let live_eqns = jaxpr.eqns();
+    let live_invars = jaxpr.invars();
+    let first_rule = {
+        let appended = second_eqn.clone();
+        let append_once = append_once.clone();
+        let first_key = first_primitive.clone();
+        let replace_once = replace_once.clone();
+        let live_eqns = live_eqns.clone();
+        Arc::new(move |_eqn: &jax::_src::core::JaxprEqn| {
+            if !append_once.swap(true, Ordering::SeqCst) {
+                live_eqns.write().unwrap().push(appended.clone());
+            }
+            if !replace_once.swap(true, Ordering::SeqCst) {
+                jax::_src::interpreters::partial_eval::register_forwarding_rule(
+                    &first_key,
+                    Arc::new(|_eqn: &jax::_src::core::JaxprEqn| {
+                        Ok((vec![Some(BigInt::from(0_i32))], None))
+                    }) as jax::_src::interpreters::partial_eval::ForwardingRule,
+                );
+            }
+            Ok((vec![Some(BigInt::from(0_i32))], None))
+        }) as jax::_src::interpreters::partial_eval::ForwardingRule
+    };
+    let saw_substitution_rule = {
+        let first = first.clone();
+        let second = second.clone();
+        let saw_substitution = saw_substitution.clone();
+        let live_invars = live_invars.clone();
+        let reorder_once = reorder_once.clone();
+        Arc::new(move |eqn: &jax::_src::core::JaxprEqn| {
+            let inputs = eqn.invars().read().unwrap().clone();
+            if matches!(&inputs[0], Atom::Var(var) if var.same_identity(&first))
+                && matches!(&inputs[1], Atom::Var(var) if var.same_identity(&second))
+            {
+                saw_substitution.store(true, Ordering::SeqCst);
+            }
+            // Mutate the live substituted equation; the algorithm must read
+            // its invars after this callback returns.
+            eqn.invars().write().unwrap()[0] = Atom::Var(second.clone());
+            if !reorder_once.swap(true, Ordering::SeqCst) {
+                live_invars.write().unwrap().swap(0, 1);
+            }
+            Ok((vec![Some(BigInt::from(0_i32))], Some(eqn.clone())))
+        }) as jax::_src::interpreters::partial_eval::ForwardingRule
+    };
+    jax::macros::_src::interpreters::partial_eval::register_forwarding_rule!(
+        &first_primitive,
+        first_rule,
+    );
+    jax::macros::_src::interpreters::partial_eval::register_forwarding_rule!(
+        &second_primitive,
+        saw_substitution_rule,
+    );
+    let direct = jax::_src::interpreters::partial_eval::_jaxpr_forwarding(&jaxpr).unwrap();
+    let via_macro =
+        jax::macros::_src::interpreters::partial_eval::jaxpr_forwarding!(&jaxpr).unwrap();
+    assert_eq!(direct, vec![Some(0)]);
+    assert_eq!(live_eqns.read().unwrap().len(), 3);
+    assert_eq!(via_macro, direct);
+    assert!(saw_substitution.load(Ordering::SeqCst));
+    assert!(replace_once.load(Ordering::SeqCst));
+    assert!(
+        jax::_src::interpreters::partial_eval::get_forwarding_rule(
+            &first_primitive.as_primitive_ref()
+        )
+        .is_some()
+    );
+
+    let error_primitive = primitive("forwarding_error");
+    let error_output = Var::new(ScalarAval::new("error[]"));
+    let error_eqn = new_jaxpr_eqn(
+        vec![Atom::Var(first.clone())],
+        vec![error_output.clone()],
+        primitive_ref(&error_primitive),
+        empty_params(),
+        Effects::new(),
+        None,
+        TestRuntime::new(false).current_jaxpr_eqn_context().unwrap(),
+    );
+    let error_jaxpr = Jaxpr::new_normal(
+        &runtime,
+        vec![],
+        vec![first.clone()],
+        vec![Atom::Var(error_output)],
+        vec![error_eqn.clone()],
+        Effects::new(),
+        Some(test_debug_info(None, ResultPaths::Unknown)),
+        false,
+        None,
+    )
+    .unwrap();
+    jax::macros::_src::interpreters::partial_eval::register_forwarding_rule!(
+        &error_primitive,
+        Arc::new(|_eqn: &jax::_src::core::JaxprEqn| {
+            Err(JaxprError::Source(SourceError::new(
+                SourceErrorClass::RuntimeError,
+                "forwarding callback failed",
+            )))
+        }) as jax::_src::interpreters::partial_eval::ForwardingRule,
+    );
+    let error = jax::_src::interpreters::partial_eval::_jaxpr_forwarding(&error_jaxpr).unwrap_err();
+    assert_eq!(error.source_class(), Some(SourceErrorClass::RuntimeError));
+    assert_eq!(error.to_string(), "forwarding callback failed");
+    // The source safe_zip arity check is independent from callback failure.
+    jax::macros::_src::interpreters::partial_eval::register_forwarding_rule!(
+        &error_primitive,
+        Arc::new(|_eqn: &jax::_src::core::JaxprEqn| { Ok((Vec::new(), None)) })
+            as jax::_src::interpreters::partial_eval::ForwardingRule,
+    );
+    let mismatch =
+        jax::_src::interpreters::partial_eval::_jaxpr_forwarding(&error_jaxpr).unwrap_err();
+    assert_eq!(mismatch.source_class(), Some(SourceErrorClass::ValueError));
+    assert_eq!(
+        mismatch.to_string(),
+        "safe_zip() argument 2 is shorter than argument 1"
+    );
+
+    let huge_primitive = primitive("forwarding_huge");
+    jax::macros::_src::interpreters::partial_eval::register_forwarding_rule!(
+        &huge_primitive,
+        Arc::new(|_eqn: &jax::_src::core::JaxprEqn| {
+            Ok((vec![Some(BigInt::from(1_u8) << 100_u32)], None))
+        }) as jax::_src::interpreters::partial_eval::ForwardingRule,
+    );
+    let huge_eqn = error_eqn.replace(jax::_src::core::JaxprEqnReplacement {
+        primitive: Some(primitive_ref(&huge_primitive)),
+        ..jax::_src::core::JaxprEqnReplacement::default()
+    });
+    let huge_jaxpr = error_jaxpr
+        .replace(
+            &runtime,
+            jax::_src::core::JaxprReplacement {
+                eqns: Some(Some(vec![huge_eqn])),
+                ..jax::_src::core::JaxprReplacement::default()
+            },
+        )
+        .unwrap();
+    let huge = jax::_src::interpreters::partial_eval::_jaxpr_forwarding(&huge_jaxpr).unwrap_err();
+    assert_eq!(huge.source_class(), Some(SourceErrorClass::IndexError));
 }
