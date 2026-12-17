@@ -5,6 +5,7 @@
 //! (`current_jaxpr_eqn_context`, `current_source_info`, `check_jaxpr`) remain
 //! behind explicit provider traits rather than guessing eager fallbacks.
 
+use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -13,11 +14,11 @@ use std::sync::{Arc, RwLock, Weak};
 use indexmap::IndexMap;
 
 use super::super::core::{
-    self, AbstractValueRef, Atom, CoreIrError, CoreIrValue, DropVar, IntoAbstractValue,
+    self, AbstractValueRef, Atom, CoreIrError, CoreIrValue, DropVar, EvalOutput, IntoAbstractValue,
     IntoJaxprParams, Jaxpr, JaxprConstructionRuntime, JaxprEqn, JaxprEqnContext, JaxprError,
-    JaxprParams, JaxprReplacement, JaxprTuple, Literal, Primitive, PrimitiveRef, SourceError,
-    SourceErrorClass, TraceBase, TraceOwner, TraceRef, TraceTag, Var, escaped_tracer_error,
-    new_jaxpr_eqn,
+    JaxprEvalProvider, JaxprParams, JaxprReplacement, JaxprTuple, Literal, Primitive, PrimitiveRef,
+    SourceError, SourceErrorClass, TraceBase, TraceOwner, TraceRef, TraceTag, Var,
+    escaped_tracer_error, new_jaxpr_eqn,
 };
 use super::super::effects::{self, EffectTypeSet, EffectValue, Effects};
 use super::super::linear_util::{DebugInfo, ResultPaths};
@@ -1171,7 +1172,7 @@ where
     let ans = fun(&trace, &in_tracers)?;
 
     for (index, value) in ans.iter().enumerate() {
-        if !provider.valid_jaxtype(value) {
+        if typeof_value(provider, value).is_err() {
             let extra = debug_info
                 .resolve_result_paths()
                 .ok()
@@ -1225,6 +1226,437 @@ where
     }
     let out_avals = jaxpr.out_avals();
     Ok((jaxpr, out_avals, consts))
+}
+
+/// Runtime capable of evaluating known primitive applications, required by
+/// `partial_eval_jaxpr_nounits*` to run the known part of a jaxpr.
+pub trait PartialEvalEvalRuntime: PartialEvalRuntime + PartialEvalValueProvider {
+    fn eval_primitive(
+        &self,
+        primitive: &PrimitiveRef,
+        args: &[CoreIrValue],
+        params: &JaxprParams,
+    ) -> Result<CoreIrValue, CoreIrError>;
+}
+
+/// Recorded `(out_unknowns, jaxpr_unknown, res_avals, fwds)` split produced
+/// while tracing the known part.
+type TracedUnknownSplit = (Vec<bool>, Jaxpr, Vec<AbstractValueRef>, Vec<Option<usize>>);
+
+/// Forwarding specification for [`partial_eval_jaxpr_nounits_fwd`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum FwdSpec {
+    All(bool),
+    PerInput(Vec<bool>),
+}
+
+impl From<bool> for FwdSpec {
+    fn from(value: bool) -> Self {
+        Self::All(value)
+    }
+}
+
+impl From<Vec<bool>> for FwdSpec {
+    fn from(values: Vec<bool>) -> Self {
+        Self::PerInput(values)
+    }
+}
+
+/// Output of [`partial_eval_jaxpr_nounits_fwd`].
+pub struct PartialEvalJaxprFwdResult {
+    pub jaxpr_known: Jaxpr,
+    pub jaxpr_unknown: Jaxpr,
+    pub out_unknowns: Vec<bool>,
+    pub res_avals: Vec<AbstractValueRef>,
+    pub fwds: Vec<Option<usize>>,
+}
+
+fn jaxpr_value_to_core(value: JaxprValue) -> CoreIrValue {
+    match value {
+        JaxprValue::Known(value) => value,
+        JaxprValue::Tracer(tracer) => Arc::new(tracer) as CoreIrValue,
+    }
+}
+
+struct KnownBindingProvider<'a> {
+    trace: &'a TraceRef<JaxprTrace>,
+    runtime: &'a dyn PartialEvalEvalRuntime,
+}
+
+impl JaxprEvalProvider for KnownBindingProvider<'_> {
+    fn enable_checks(&self) -> bool {
+        self.runtime.enable_checks()
+    }
+
+    fn current_name_stack(&self) -> NameStack {
+        self.runtime.current_name_stack()
+    }
+
+    fn bind_primitive(
+        &mut self,
+        eqn: &JaxprEqn,
+        args: &[CoreIrValue],
+        bind_params: JaxprParams,
+        _source_info: &SourceInfo,
+    ) -> Result<EvalOutput, CoreIrError> {
+        let primitive = eqn.primitive();
+        let Some(prim) = primitive.as_primitive() else {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ProviderError,
+                "partial_eval_jaxpr_nounits requires a registered primitive",
+            )));
+        };
+        let runtime = self.runtime;
+        let inputs: Vec<JaxprValue> = args
+            .iter()
+            .map(|arg| JaxprValue::Known(Arc::clone(arg)))
+            .collect();
+        let out = default_process_primitive(
+            self.trace,
+            &prim,
+            inputs,
+            bind_params,
+            runtime,
+            runtime,
+            move |p, consts, _avals, params| {
+                // A known value may still be a tracer from the enclosing dynamic
+                // trace; re-dispatch through that trace instead of binding
+                // concretely (source relies on tracer dynamic dispatch).
+                let parent_dyn_trace = consts.iter().find_map(|constant| {
+                    constant
+                        .downcast_ref::<DynamicJaxprTracer>()
+                        .map(|tracer| tracer.trace().clone())
+                });
+                if let Some(dynamic_trace) = parent_dyn_trace {
+                    let inputs: Vec<DynamicJaxprValue> = consts
+                        .iter()
+                        .map(
+                            |constant| match constant.downcast_ref::<DynamicJaxprTracer>() {
+                                Some(tracer) => DynamicJaxprValue::Tracer(tracer.clone()),
+                                None => DynamicJaxprValue::Known(Arc::clone(constant)),
+                            },
+                        )
+                        .collect();
+                    let out = dynamic_default_process_primitive(
+                        &dynamic_trace,
+                        p,
+                        inputs,
+                        params.clone(),
+                        None,
+                        runtime,
+                        runtime,
+                    )?;
+                    return Ok(match out {
+                        DynamicPrimitiveEvalOutput::Single(value) => {
+                            PrimitiveEvalOutput::Single(JaxprValue::Known(Arc::new(value)))
+                        }
+                        DynamicPrimitiveEvalOutput::Multiple(values) => {
+                            PrimitiveEvalOutput::Multiple(
+                                values
+                                    .into_iter()
+                                    .map(|value| JaxprValue::Known(Arc::new(value) as CoreIrValue))
+                                    .collect(),
+                            )
+                        }
+                    });
+                }
+                let value = runtime.eval_primitive(&PrimitiveRef::from(p), &consts, &params)?;
+                if p.multiple_results() {
+                    let tuple = value.downcast_ref::<JaxprTuple>().ok_or_else(|| {
+                        CoreIrError::Source(SourceError::new(
+                            SourceErrorClass::TypeError,
+                            "multiple-result primitive impl must return JaxprTuple",
+                        ))
+                    })?;
+                    Ok(PrimitiveEvalOutput::Multiple(
+                        tuple
+                            .items()
+                            .iter()
+                            .map(|item| JaxprValue::Known(Arc::clone(item)))
+                            .collect(),
+                    ))
+                } else {
+                    Ok(PrimitiveEvalOutput::Single(JaxprValue::Known(value)))
+                }
+            },
+        )?;
+        Ok(match out {
+            PrimitiveEvalOutput::Single(value) => EvalOutput::Single(jaxpr_value_to_core(value)),
+            PrimitiveEvalOutput::Multiple(values) => {
+                EvalOutput::Multiple(values.into_iter().map(jaxpr_value_to_core).collect())
+            }
+        })
+    }
+}
+
+/// Type of a value that may be a partially-evaluated tracer.
+pub fn typeof_value(
+    provider: &dyn PartialEvalValueProvider,
+    value: &CoreIrValue,
+) -> Result<AbstractValueRef, CoreIrError> {
+    if let Some(tracer) = value.downcast_ref::<JaxprTracer>() {
+        return Ok(tracer.aval());
+    }
+    if let Some(tracer) = value.downcast_ref::<DynamicJaxprTracer>() {
+        return Ok(tracer.aval());
+    }
+    provider.typeof_val(value)
+}
+
+fn core_value_identity(value: &CoreIrValue) -> usize {
+    Arc::as_ptr(value) as *const () as usize
+}
+
+struct ForwardedDummy;
+
+/// Source `_include_consts_in_fwds`: rewrite forwarded residual references to
+/// cover leading `consts`.
+fn include_consts_in_fwds(
+    consts: &[CoreIrValue],
+    fwds: &[Option<usize>],
+    residuals: &[CoreIrValue],
+) -> Result<(Vec<Option<usize>>, Vec<CoreIrValue>), JaxprError> {
+    if fwds.iter().all(Option::is_none) {
+        return Ok((fwds.to_vec(), residuals.to_vec()));
+    }
+    let max = fwds
+        .iter()
+        .flatten()
+        .max()
+        .copied()
+        .ok_or_else(|| JaxprError::Assertion {
+            message: "forwarded indices are empty".to_owned(),
+        })?;
+    let dummys: Vec<CoreIrValue> = (0..=max)
+        .map(|_| Arc::new(ForwardedDummy) as CoreIrValue)
+        .collect();
+    let mut idx_map: HashMap<usize, usize> = HashMap::new();
+    for (index, constant) in consts.iter().enumerate() {
+        idx_map.insert(core_value_identity(constant), index);
+    }
+    for (index, dummy) in dummys.iter().enumerate() {
+        idx_map.insert(core_value_identity(dummy), consts.len() + index);
+    }
+    let mut residuals_iter = residuals.iter();
+    let mut new_residuals: Vec<CoreIrValue> = Vec::new();
+    let mut new_fwds: Vec<Option<usize>> = Vec::with_capacity(fwds.len());
+    for fwd in fwds {
+        match fwd {
+            Some(index) => new_residuals.push(Arc::clone(&dummys[*index])),
+            None => new_residuals.push(
+                residuals_iter
+                    .next()
+                    .ok_or_else(|| JaxprError::Assertion {
+                        message: "forwarded residuals underflow".to_owned(),
+                    })?
+                    .clone(),
+            ),
+        }
+    }
+    if residuals_iter.next().is_some() {
+        return Err(JaxprError::Assertion {
+            message: "forwarded residuals overflow".to_owned(),
+        });
+    }
+    for residual in &new_residuals {
+        new_fwds.push(idx_map.get(&core_value_identity(residual)).copied());
+    }
+    let kept_residuals = new_residuals
+        .into_iter()
+        .filter(|residual| !idx_map.contains_key(&core_value_identity(residual)))
+        .collect();
+    Ok((new_fwds, kept_residuals))
+}
+
+/// Source `partial_eval_jaxpr_nounits_fwd`: unzip a jaxpr into known and
+/// unknown parts, optionally forwarding known-input residuals.
+pub fn partial_eval_jaxpr_nounits_fwd(
+    jaxpr: &Jaxpr,
+    unknowns: &[bool],
+    instantiate: Instantiate,
+    fwd: FwdSpec,
+    provider: &dyn PartialEvalEvalRuntime,
+) -> Result<PartialEvalJaxprFwdResult, JaxprError> {
+    let in_avals = jaxpr.in_avals();
+    if unknowns.len() != in_avals.len() {
+        return Err(JaxprError::Assertion {
+            message: format!(
+                "unknowns mask length {} does not match {} invars",
+                unknowns.len(),
+                in_avals.len()
+            ),
+        });
+    }
+    let consts = jaxpr
+        .consts()
+        .read()
+        .expect("Jaxpr consts lock poisoned")
+        .clone();
+    let dbg = jaxpr.debug_info().with_unknown_names();
+    let known_avals: Vec<AbstractValueRef> = in_avals
+        .iter()
+        .zip(unknowns.iter())
+        .filter_map(|(aval, unknown)| (!*unknown).then_some(aval.clone()))
+        .collect();
+    let fwd_spec = fwd;
+
+    let cell: RefCell<Option<TracedUnknownSplit>> = RefCell::new(None);
+
+    let (jaxpr_known_open, _known_out_avals, known_consts) = trace_to_jaxpr_dynamic(
+        |_dyn_trace, known_args| {
+            let mut pvals = Vec::with_capacity(in_avals.len());
+            let mut known_index = 0;
+            for (aval, unknown) in in_avals.iter().zip(unknowns.iter()) {
+                if *unknown {
+                    pvals.push(PartialVal::unknown(aval.clone()));
+                } else {
+                    pvals.push(PartialVal::known(Arc::clone(&known_args[known_index])));
+                    known_index += 1;
+                }
+            }
+            let sub = trace_to_subjaxpr_nounits_fwd(
+                |trace, args| {
+                    let values: Vec<CoreIrValue> =
+                        args.into_iter().map(jaxpr_value_to_core).collect();
+                    let mut eval_provider = KnownBindingProvider {
+                        trace,
+                        runtime: provider,
+                    };
+                    let outs = core::eval_jaxpr(jaxpr, &consts, &values, true, &mut eval_provider)?;
+                    Ok(outs.into_iter().map(JaxprValue::Known).collect())
+                },
+                TraceTag::new(),
+                dbg.clone(),
+                instantiate.clone(),
+                &pvals,
+                provider,
+                provider,
+            )?;
+            let out_unknowns: Vec<bool> =
+                sub.out_pvals.iter().map(|pval| !pval.is_known()).collect();
+            let jaxpr_unknown = convert_constvars_jaxpr(&sub.jaxpr)?;
+            let mut fwds = sub.fwds.clone();
+            let mut residuals = sub.pruned_consts.clone();
+            match &fwd_spec {
+                FwdSpec::All(false) => {
+                    let mut iter = residuals.into_iter();
+                    let mut replaced = Vec::with_capacity(fwds.len());
+                    for fwd in &fwds {
+                        match fwd {
+                            Some(index) => replaced.push(Arc::clone(&known_args[*index])),
+                            None => {
+                                replaced.push(iter.next().ok_or_else(|| JaxprError::Assertion {
+                                    message: "forwarded residuals underflow".to_owned(),
+                                })?)
+                            }
+                        }
+                    }
+                    residuals = replaced;
+                    fwds = vec![None; fwds.len()];
+                }
+                FwdSpec::All(true) => {}
+                FwdSpec::PerInput(mask) => {
+                    if mask.len() != known_args.len() {
+                        return Err(JaxprError::Assertion {
+                            message: format!(
+                                "fwd mask length {} does not match {} known inputs",
+                                mask.len(),
+                                known_args.len()
+                            ),
+                        });
+                    }
+                    let mut iter = residuals.into_iter();
+                    let mut new_residuals = Vec::new();
+                    let mut new_fwds = Vec::new();
+                    for fwd in &fwds {
+                        match fwd {
+                            None => {
+                                new_residuals.push(iter.next().ok_or_else(|| {
+                                    JaxprError::Assertion {
+                                        message: "forwarded residuals underflow".to_owned(),
+                                    }
+                                })?);
+                                new_fwds.push(None);
+                            }
+                            Some(index) => {
+                                if mask[*index] {
+                                    new_fwds.push(Some(*index));
+                                } else {
+                                    new_residuals.push(Arc::clone(&known_args[*index]));
+                                    new_fwds.push(None);
+                                }
+                            }
+                        }
+                    }
+                    if iter.next().is_some() {
+                        return Err(JaxprError::Assertion {
+                            message: "forwarded residuals overflow".to_owned(),
+                        });
+                    }
+                    residuals = new_residuals;
+                    fwds = new_fwds;
+                }
+            }
+            let (fwds, residuals) = include_consts_in_fwds(&consts, &fwds, &residuals)?;
+            let res_avals = residuals
+                .iter()
+                .map(|residual| typeof_value(provider, residual))
+                .collect::<Result<Vec<_>, _>>()
+                .map_err(JaxprError::Core)?;
+            cell.replace(Some((out_unknowns, jaxpr_unknown, res_avals, fwds)));
+            let mut outs = Vec::new();
+            for pval in &sub.out_pvals {
+                if let Some(known) = pval.get_known() {
+                    outs.push(known);
+                }
+            }
+            outs.extend(residuals);
+            Ok(outs)
+        },
+        &known_avals,
+        None,
+        false,
+        false,
+        dbg.clone(),
+        None,
+        provider,
+        provider,
+    )?;
+
+    let (out_unknowns, jaxpr_unknown, res_avals, fwds) =
+        cell.into_inner().ok_or_else(|| JaxprError::Assertion {
+            message: "partial_eval_jaxpr_nounits_fwd tracing did not run".to_owned(),
+        })?;
+    let jaxpr_known = if known_consts.is_empty() {
+        jaxpr_known_open
+    } else {
+        jaxpr_known_open.with_consts(known_consts)?
+    };
+    if provider.enable_checks() {
+        provider
+            .check_jaxpr(&jaxpr_known)
+            .map_err(JaxprError::Source)?;
+        provider
+            .check_jaxpr(&jaxpr_unknown)
+            .map_err(JaxprError::Source)?;
+    }
+    Ok(PartialEvalJaxprFwdResult {
+        jaxpr_known,
+        jaxpr_unknown,
+        out_unknowns,
+        res_avals,
+        fwds,
+    })
+}
+
+/// Source `partial_eval_jaxpr_nounits`: the non-forwarding wrapper.
+pub fn partial_eval_jaxpr_nounits(
+    jaxpr: &Jaxpr,
+    unknowns: &[bool],
+    instantiate: Instantiate,
+    provider: &dyn PartialEvalEvalRuntime,
+) -> Result<PartialEvalJaxprFwdResult, JaxprError> {
+    partial_eval_jaxpr_nounits_fwd(jaxpr, unknowns, instantiate, FwdSpec::All(true), provider)
 }
 
 /// Source `prune_jaxpr_outputs`: drop outputs whose `used_outputs` entry is

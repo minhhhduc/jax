@@ -18,7 +18,10 @@ use jax::_src::interpreters::ad::{
     identity, is_undefined_primal, jvp, jvp_process_primitive, linearize, linearize_jaxpr,
     linearize_process_primitive, raise_custom_vjp_error_on_jvp, register_fancy_transpose, vjp_node,
 };
-use jax::_src::interpreters::partial_eval::{PartialEvalRuntime, PartialEvalValueProvider};
+use jax::_src::interpreters::partial_eval::{
+    FwdSpec, Instantiate, PartialEvalEvalRuntime, PartialEvalRuntime, PartialEvalValueProvider,
+    partial_eval_jaxpr_nounits, partial_eval_jaxpr_nounits_fwd,
+};
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
 use jax::_src::source_info_util::{NameStack, SourceInfo, new_source_info};
 use jax::_src::tree_util::{tree_flatten, tree_unflatten};
@@ -120,6 +123,17 @@ impl JaxprConstructionRuntime for TestAdProvider {
     }
 }
 
+impl PartialEvalEvalRuntime for TestAdProvider {
+    fn eval_primitive(
+        &self,
+        primitive: &PrimitiveRef,
+        args: &[CoreIrValue],
+        params: &JaxprParams,
+    ) -> Result<CoreIrValue, CoreIrError> {
+        AdProvider::eval_primitive(self, primitive, args, params)
+    }
+}
+
 struct EmptyCtxProvider;
 
 impl JaxprEqnContextProvider for EmptyCtxProvider {
@@ -180,9 +194,7 @@ impl JaxprEvalProvider for AdEvalBridge<'_> {
         bind_params: JaxprParams,
         _source_info: &SourceInfo,
     ) -> Result<EvalOutput, CoreIrError> {
-        let out = self
-            .0
-            .eval_primitive(&eqn.primitive(), args, &bind_params)?;
+        let out = AdProvider::eval_primitive(self.0, &eqn.primitive(), args, &bind_params)?;
         if eqn.primitive().multiple_results() {
             let t = (&*out as &dyn Any).downcast_ref::<JaxprTuple>().unwrap();
             Ok(EvalOutput::Multiple(t.items().to_vec()))
@@ -1007,4 +1019,105 @@ fn linearize_returns_primals_zeros_jaxpr_and_consts() {
         err.to_string(),
         "can't apply forward-mode autodiff (jvp) to a custom_vjp function."
     );
+}
+
+#[test]
+fn partial_eval_jaxpr_nounits_splits_known_and_unknown_parts() {
+    let (p, prov) = setup_math_prims();
+    let dbg = DebugInfo::new(
+        "test",
+        "f",
+        Some(vec!["a".to_owned(), "b".to_owned()]),
+        ResultPaths::known(["c", "f"]),
+    );
+    let a = Var::new(f64_aval());
+    let b = Var::new(f64_aval());
+    let c = Var::new(f64_aval());
+    let d = Var::new(f64_aval());
+    let f = Var::new(f64_aval());
+    let eqns = vec![
+        new_jaxpr_eqn(
+            vec![Atom::Var(a.clone())],
+            vec![c.clone()],
+            PrimitiveRef::from(&p.sin),
+            JaxprParams::default(),
+            Effects::new(),
+            Some(new_source_info()),
+            empty_ctx(),
+        ),
+        new_jaxpr_eqn(
+            vec![Atom::Var(c.clone())],
+            vec![d.clone()],
+            PrimitiveRef::from(&p.neg),
+            JaxprParams::default(),
+            Effects::new(),
+            Some(new_source_info()),
+            empty_ctx(),
+        ),
+        new_jaxpr_eqn(
+            vec![Atom::Var(d.clone()), Atom::Var(b.clone())],
+            vec![f.clone()],
+            PrimitiveRef::from(&p.mul),
+            JaxprParams::default(),
+            Effects::new(),
+            Some(new_source_info()),
+            empty_ctx(),
+        ),
+    ];
+    let jaxpr = Jaxpr::new_normal(
+        &prov,
+        Vec::new(),
+        vec![a, b],
+        vec![Atom::Var(c), Atom::Var(f)],
+        eqns,
+        Effects::new(),
+        Some(dbg),
+        false,
+        None,
+    )
+    .unwrap();
+
+    let result =
+        partial_eval_jaxpr_nounits(&jaxpr, &[false, true], Instantiate::All(false), &prov).unwrap();
+    assert_eq!(result.out_unknowns, vec![false, true]);
+    assert_eq!(result.res_avals.len(), 1);
+    assert_eq!(result.fwds, vec![None]);
+    assert_eq!(result.jaxpr_known.outvars().read().unwrap().len(), 2);
+    assert_eq!(result.jaxpr_unknown.invars().read().unwrap().len(), 2);
+    assert_eq!(result.jaxpr_unknown.outvars().read().unwrap().len(), 1);
+
+    // Known part: c = sin(2), residual d = -sin(2).
+    let known_out = eval_jaxpr(
+        &result.jaxpr_known,
+        &result.jaxpr_known.consts().read().unwrap().clone(),
+        &[f64_arc(2.0)],
+        true,
+        &mut AdEvalBridge(&prov),
+    )
+    .unwrap();
+    assert!((f64_val(&known_out[0]) - 2.0_f64.sin()).abs() < 1e-12);
+    let residual = -2.0_f64.sin();
+    assert!((f64_val(&known_out[1]) - residual).abs() < 1e-12);
+
+    // Unknown part: f = d * b evaluated from the residual and the unknown input.
+    let unknown_out = eval_jaxpr(
+        &result.jaxpr_unknown,
+        &result.jaxpr_unknown.consts().read().unwrap().clone(),
+        &[f64_arc(3.0), f64_arc(residual)],
+        true,
+        &mut AdEvalBridge(&prov),
+    )
+    .unwrap();
+    assert!((f64_val(&unknown_out[0]) - residual * 3.0).abs() < 1e-12);
+
+    // fwd=false replaces forwarded residuals with the known input value.
+    let unfwd = partial_eval_jaxpr_nounits_fwd(
+        &jaxpr,
+        &[false, true],
+        Instantiate::All(false),
+        FwdSpec::All(false),
+        &prov,
+    )
+    .unwrap();
+    assert!(unfwd.fwds.iter().all(Option::is_none));
 }
