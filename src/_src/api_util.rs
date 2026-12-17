@@ -14,7 +14,10 @@ use num_bigint::BigInt;
 use super::config::{
     ConfigParseError, SourceStringInput, SourceStringValue, SourceValueDiagnostic,
 };
-use super::core::{CoreIrValue, JaxprTuple, SourceError, SourceErrorClass};
+use super::core::{
+    ConcreteValueProvider, CoreIrValue, JaxprTuple, SourceError, SourceErrorClass,
+    concrete_or_error,
+};
 use super::deprecations::python_repr;
 use super::linear_util::{
     self, AuxOutThunk, DebugInfo, ResultPaths, WrappedCallable, WrappedFun, clean_keystr_arg_names,
@@ -23,7 +26,7 @@ use super::traceback_util;
 use super::tree_util::{
     self, PyTreeAuxValue, PyTreeDef, PyTreeDict, PyTreeList, PyTreeNone, PyTreeTuple,
 };
-use super::util::SourceStrProtocol;
+use super::util::{AxisError, SourceStrProtocol};
 
 static REGISTER_EXCLUSION_ONCE: Once = Once::new();
 
@@ -95,6 +98,105 @@ pub fn ensure_index_tuple<'a>(x: impl Into<IndexTupleInput<'a>>) -> Vec<isize> {
     }
 }
 
+/// Operations needed after source `concrete_or_error` has selected a value.
+///
+/// Implementations own the representation boundary: the core layer never
+/// guesses how an opaque value supports `operator.index` or iteration.
+pub trait EnsureIndexOperations {
+    fn source_index(&self, value: &CoreIrValue) -> Result<BigInt, SourceError>;
+
+    fn visit_indices(
+        &self,
+        value: &CoreIrValue,
+        visit: &mut dyn FnMut(&CoreIrValue) -> Result<(), AxisError>,
+    ) -> Result<(), AxisError>;
+}
+
+/// Input to source `_ensure_index`, including the explicit tracer adapter.
+pub struct EnsureIndexInput<'a> {
+    pub value: &'a CoreIrValue,
+    pub concrete_provider: &'a dyn ConcreteValueProvider,
+    pub operations: &'a dyn EnsureIndexOperations,
+}
+
+impl<'a> EnsureIndexInput<'a> {
+    pub fn new(
+        value: &'a CoreIrValue,
+        concrete_provider: &'a dyn ConcreteValueProvider,
+        operations: &'a dyn EnsureIndexOperations,
+    ) -> Self {
+        Self {
+            value,
+            concrete_provider,
+            operations,
+        }
+    }
+}
+
+/// Result shape of source `_ensure_index`.
+#[derive(Debug)]
+pub enum EnsureIndexResult {
+    Scalar(BigInt),
+    Tuple(Vec<BigInt>),
+}
+
+fn axis_error_source(error: AxisError) -> SourceError {
+    match error {
+        AxisError::Source(error) => error,
+        AxisError::ValueError { message } => {
+            SourceError::new(SourceErrorClass::ValueError, message)
+        }
+        AxisError::OverflowError { message } => {
+            SourceError::new(SourceErrorClass::OverflowError, message)
+        }
+        AxisError::MemoryError { message } => {
+            SourceError::new(SourceErrorClass::MemoryError, message)
+        }
+    }
+}
+
+fn ensure_index_sequence(
+    operations: &dyn EnsureIndexOperations,
+    sequence: &CoreIrValue,
+) -> Result<Vec<BigInt>, SourceError> {
+    let mut values = Vec::new();
+    operations
+        .visit_indices(sequence, &mut |item| {
+            operations
+                .source_index(item)
+                .map(|value| values.push(value))
+                .map_err(AxisError::Source)
+        })
+        .map_err(axis_error_source)?;
+    Ok(values)
+}
+
+/// Source `_ensure_index`; concretize first, then use `operator.index`, with
+/// only its `TypeError` selecting iteration.
+pub fn _ensure_index(input: EnsureIndexInput<'_>) -> Result<EnsureIndexResult, SourceError> {
+    let concrete = concrete_or_error(
+        None::<fn(&CoreIrValue) -> Result<CoreIrValue, SourceError>>,
+        input.value,
+        "expected a static index or sequence of indices.",
+        input.concrete_provider,
+    )?;
+    match input.operations.source_index(&concrete) {
+        Ok(value) => Ok(EnsureIndexResult::Scalar(value)),
+        Err(error) if error.class == SourceErrorClass::TypeError => Ok(EnsureIndexResult::Tuple(
+            ensure_index_sequence(input.operations, &concrete)?,
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+/// Source `_ensure_index_tuple`; scalar results are wrapped once.
+pub fn _ensure_index_tuple(input: EnsureIndexInput<'_>) -> Result<Vec<BigInt>, SourceError> {
+    match _ensure_index(input)? {
+        EnsureIndexResult::Scalar(value) => Ok(vec![value]),
+        EnsureIndexResult::Tuple(values) => Ok(values),
+    }
+}
+
 /// Accepted input forms for [`ensure_str_tuple`].
 pub enum StrTupleInput<'a> {
     Single(&'a str),
@@ -147,11 +249,12 @@ pub fn ensure_str_tuple<'a>(x: impl Into<StrTupleInput<'a>>) -> Vec<String> {
     }
 }
 
-/// A source string value combines the source `str` classification with the
-/// fallible conversion protocol used only for rejected values.
-pub trait SourceStrValue: SourceStringValue + SourceStrProtocol {}
-
-impl<T> SourceStrValue for T where T: SourceStringValue + SourceStrProtocol {}
+/// A source string value combines source `str` classification with the
+/// fallible empty-format operation used for rejected values.
+pub trait SourceStrValue: SourceStringValue + SourceStrProtocol {
+    /// Source `f"{value}"`, which may differ from `str(value)`.
+    fn source_format_empty(&self) -> Result<String, SourceError>;
+}
 
 /// A narrow fallible iterable seam for `_ensure_str_tuple`.
 pub trait SourceStrIterable {
@@ -160,10 +263,32 @@ pub trait SourceStrIterable {
     fn source_iter(&self) -> Result<super::util::PyArgsMaskIter<'_, Self::Item>, SourceError>;
 }
 
-/// Typed scalar or iterable input for the source `_ensure_str_tuple` helper.
-pub enum EnsureStrTupleInput<'a, H> {
-    Scalar(H),
-    Iterable(&'a dyn SourceStrIterable<Item = H>),
+/// Provider-selected input for source `_ensure_str_tuple`.
+///
+/// The provider performs the source `isinstance(value, str)` decision before
+/// exposing either the original string handle or a lazy iterable. This keeps
+/// scalar strings, string subclasses, and non-string iterables distinct.
+pub trait EnsureStrTupleProvider<H> {
+    fn is_string(&self, value: &H) -> Result<bool, SourceError>;
+
+    fn ensure_string(&self, value: H) -> Result<H, SourceError>;
+
+    fn source_iter<'a>(
+        &'a self,
+        value: &'a H,
+    ) -> Result<super::util::PyArgsMaskIter<'a, H>, SourceError>;
+}
+
+/// Input to source `_ensure_str_tuple`; branch selection is provider-owned.
+pub struct EnsureStrTupleInput<'a, H> {
+    pub value: H,
+    pub provider: &'a dyn EnsureStrTupleProvider<H>,
+}
+
+impl<'a, H> EnsureStrTupleInput<'a, H> {
+    pub fn new(value: H, provider: &'a dyn EnsureStrTupleProvider<H>) -> Self {
+        Self { value, provider }
+    }
 }
 
 impl SourceStringValue for String {
@@ -176,6 +301,12 @@ impl SourceStringValue for String {
             repr: self.clone(),
             type_name: "<class 'str'>".to_owned(),
         })
+    }
+}
+
+impl SourceStrValue for String {
+    fn source_format_empty(&self) -> Result<String, SourceError> {
+        Ok(self.clone())
     }
 }
 
@@ -192,6 +323,12 @@ impl SourceStringValue for str {
     }
 }
 
+impl SourceStrValue for str {
+    fn source_format_empty(&self) -> Result<String, SourceError> {
+        Ok(self.to_owned())
+    }
+}
+
 /// Source `_ensure_str`: accepted strings and subclasses are returned without
 /// invoking the fallible conversion protocol.
 pub fn _ensure_str<H>(value: H) -> Result<H, SourceError>
@@ -202,7 +339,7 @@ where
     match value.deref().source_string_input() {
         SourceStringInput::ExactString(_) | SourceStringInput::StringSubclass(_) => Ok(value),
         SourceStringInput::None | SourceStringInput::Other => {
-            let rendered = value.deref().source_str()?;
+            let rendered = value.deref().source_format_empty()?;
             Err(SourceError::new(
                 SourceErrorClass::TypeError,
                 format!("argument is not a string: {rendered}"),
@@ -211,24 +348,18 @@ where
     }
 }
 
-/// Source `_ensure_str_tuple`, validating iterable values lazily in order.
-pub fn _ensure_str_tuple<'a, H>(input: EnsureStrTupleInput<'a, H>) -> Result<Vec<H>, SourceError>
-where
-    H: std::ops::Deref,
-    H::Target: SourceStrValue,
-{
-    match input {
-        EnsureStrTupleInput::Scalar(value) => Ok(vec![_ensure_str(value)?]),
-        EnsureStrTupleInput::Iterable(iterable) => {
-            let mut output = Vec::new();
-            for value in iterable.source_iter()? {
-                output.push(_ensure_str(value?)?);
-            }
-            Ok(output)
-        }
+/// Source `_ensure_str_tuple`, selecting the scalar/iterable branch first.
+pub fn _ensure_str_tuple<'a, H>(input: EnsureStrTupleInput<'a, H>) -> Result<Vec<H>, SourceError> {
+    let EnsureStrTupleInput { value, provider } = input;
+    if provider.is_string(&value)? {
+        return Ok(vec![value]);
     }
+    let mut output = Vec::new();
+    for item in provider.source_iter(&value)? {
+        output.push(provider.ensure_string(item?)?);
+    }
+    Ok(output)
 }
-
 /// Ensure argnums are within `[-num_args, num_args)` and resolve negative indices.
 pub fn ensure_inbounds(
     allow_invalid: bool,
