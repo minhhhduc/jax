@@ -11,6 +11,15 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 /// The xla_client compatibility version from the pinned JAX source.
 pub const XLA_CLIENT_VERSION: u32 = 525;
 
+#[allow(non_upper_case_globals)]
+pub const _version: u32 = XLA_CLIENT_VERSION;
+
+/// Function-like forwarding macro for the source-shaped bang form.
+#[macro_export]
+macro_rules! generate_pjrt_gpu_plugin_options {
+    () => {{ $crate::xla_client::generate_pjrt_gpu_plugin_options() }};
+}
+
 /// A deferred GPU plugin option. Integers remain arbitrary precision until a
 /// later native-boundary adapter explicitly chooses an ABI representation.
 #[derive(Clone, Debug, PartialEq)]
@@ -27,20 +36,29 @@ pub type PjrtGpuPluginOptions = IndexMap<String, PjrtGpuPluginOptionValue>;
 /// Failure while reading or parsing one GPU plugin environment option.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum PjrtGpuPluginOptionsError {
-    EnvironmentNotUnicode { name: String },
+    EnvironmentNotUnicode {
+        name: String,
+        value: std::ffi::OsString,
+    },
     ConflictingMemoryFraction,
-    InvalidAllocator { value: String },
-    InvalidFloat { value: String },
-    InvalidInteger { value: String },
+    InvalidAllocator {
+        value: String,
+    },
+    InvalidFloat {
+        value: String,
+    },
+    InvalidInteger {
+        value: String,
+    },
 }
 
 impl std::fmt::Display for PjrtGpuPluginOptionsError {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Self::EnvironmentNotUnicode { name } => {
+            Self::EnvironmentNotUnicode { name, value } => {
                 write!(
                     formatter,
-                    "environment variable {name} is not valid Unicode"
+                    "environment variable {name} is not valid Unicode: {value:?}"
                 )
             }
             Self::ConflictingMemoryFraction => formatter.write_str(
@@ -74,9 +92,10 @@ pub fn generate_pjrt_gpu_plugin_options() -> Result<PjrtGpuPluginOptions, PjrtGp
 {
     generate_pjrt_gpu_plugin_options_with(|name| match std::env::var_os(name) {
         None => Ok(None),
-        Some(value) => value.into_string().map(Some).map_err(|_| {
+        Some(value) => value.clone().into_string().map(Some).map_err(|_| {
             PjrtGpuPluginOptionsError::EnvironmentNotUnicode {
                 name: name.to_owned(),
+                value,
             }
         }),
     })
@@ -196,6 +215,9 @@ fn parse_python_int(value: &str) -> Result<BigInt, PjrtGpuPluginOptionsError> {
         previous_digit = true;
     }
     if !previous_digit {
+        return Err(PjrtGpuPluginOptionsError::InvalidInteger { value: original });
+    }
+    if normalized.chars().count() > 4300 {
         return Err(PjrtGpuPluginOptionsError::InvalidInteger { value: original });
     }
     let mut result = BigInt::parse_bytes(normalized.as_bytes(), 10).ok_or_else(|| {
@@ -333,19 +355,79 @@ fn is_python_whitespace(character: char) -> bool {
 }
 
 fn python_quote(value: &str) -> String {
-    let mut quoted = String::from("'");
+    let quote = if value.contains('\'') && !value.contains('"') {
+        '"'
+    } else {
+        '\''
+    };
+    let mut rendered = String::with_capacity(value.len() + 2);
+    rendered.push(quote);
     for character in value.chars() {
         match character {
-            '\\' => quoted.push_str("\\\\"),
-            '\'' => quoted.push_str("\\'"),
-            '\n' => quoted.push_str("\\n"),
-            '\r' => quoted.push_str("\\r"),
-            '\t' => quoted.push_str("\\t"),
-            character => quoted.push(character),
+            '\\' => rendered.push_str("\\\\"),
+            '\n' => rendered.push_str("\\n"),
+            '\r' => rendered.push_str("\\r"),
+            '\t' => rendered.push_str("\\t"),
+            '\0' => rendered.push_str("\\x00"),
+            '\x07' => rendered.push_str("\\x07"),
+            '\x08' => rendered.push_str("\\x08"),
+            '\x0b' => rendered.push_str("\\x0b"),
+            '\x0c' => rendered.push_str("\\x0c"),
+            character if character == quote => {
+                rendered.push('\\');
+                rendered.push(character);
+            }
+            character if character.is_ascii_control() => {
+                use std::fmt::Write;
+                let _ = write!(rendered, "\\x{:02x}", character as u32);
+            }
+            character if !is_python_printable(character) => {
+                use std::fmt::Write;
+                let value = character as u32;
+                if value <= 0xff {
+                    let _ = write!(rendered, "\\x{:02x}", value);
+                } else if value <= 0xffff {
+                    let _ = write!(rendered, "\\u{:04x}", value);
+                } else {
+                    let _ = write!(rendered, "\\U{:08x}", value);
+                }
+            }
+            character => rendered.push(character),
         }
     }
-    quoted.push('\'');
-    quoted
+    rendered.push(quote);
+    rendered
+}
+
+fn is_python_printable(character: char) -> bool {
+    if character == ' ' {
+        return true;
+    }
+    matches!(
+        get_general_category(character),
+        GeneralCategory::UppercaseLetter
+            | GeneralCategory::LowercaseLetter
+            | GeneralCategory::TitlecaseLetter
+            | GeneralCategory::ModifierLetter
+            | GeneralCategory::OtherLetter
+            | GeneralCategory::NonspacingMark
+            | GeneralCategory::SpacingMark
+            | GeneralCategory::EnclosingMark
+            | GeneralCategory::DecimalNumber
+            | GeneralCategory::LetterNumber
+            | GeneralCategory::OtherNumber
+            | GeneralCategory::ConnectorPunctuation
+            | GeneralCategory::DashPunctuation
+            | GeneralCategory::OpenPunctuation
+            | GeneralCategory::ClosePunctuation
+            | GeneralCategory::InitialPunctuation
+            | GeneralCategory::FinalPunctuation
+            | GeneralCategory::OtherPunctuation
+            | GeneralCategory::CurrencySymbol
+            | GeneralCategory::ModifierSymbol
+            | GeneralCategory::MathSymbol
+            | GeneralCategory::OtherSymbol
+    )
 }
 
 #[cfg(test)]
@@ -464,5 +546,59 @@ mod tests {
                 .to_string(),
             "invalid literal for int() with base 10: 'not-an-int'"
         );
+    }
+    #[test]
+    fn source_version_alias_and_bang_forwarding_compile() {
+        assert_eq!(_version, 525);
+        let _call: fn() -> Result<PjrtGpuPluginOptions, PjrtGpuPluginOptionsError> =
+            || crate::generate_pjrt_gpu_plugin_options!();
+    }
+
+    #[test]
+    fn source_numeric_repr_and_digit_limit_match_helpers() {
+        let quoted = [("XLA_CLIENT_MEM_FRACTION", "a'b")];
+        assert_eq!(
+            generate_pjrt_gpu_plugin_options_with(lookup(&quoted))
+                .unwrap_err()
+                .to_string(),
+            "could not convert string to float: \"a'b\""
+        );
+        let control = [("XLA_CLIENT_MEM_FRACTION", "\x01")];
+        assert_eq!(
+            generate_pjrt_gpu_plugin_options_with(lookup(&control))
+                .unwrap_err()
+                .to_string(),
+            "could not convert string to float: '\\x01'"
+        );
+
+        let accepted = "1".repeat(4300);
+        let result = generate_pjrt_gpu_plugin_options_with(|name| {
+            Ok(
+                if name == "XLA_PYTHON_CLIENT_ABORT_COLLECTIVES_ON_FAILURE" {
+                    Some(accepted.clone())
+                } else {
+                    None
+                },
+            )
+        });
+        assert!(result.is_ok());
+
+        let rejected = "1".repeat(4301);
+        let error = generate_pjrt_gpu_plugin_options_with(|name| {
+            Ok(
+                if name == "XLA_PYTHON_CLIENT_ABORT_COLLECTIVES_ON_FAILURE" {
+                    Some(rejected.clone())
+                } else {
+                    None
+                },
+            )
+        })
+        .unwrap_err();
+        match error {
+            PjrtGpuPluginOptionsError::InvalidInteger { value } => {
+                assert_eq!(value.chars().count(), 4301)
+            }
+            other => panic!("unexpected error: {other:?}"),
+        }
     }
 }
