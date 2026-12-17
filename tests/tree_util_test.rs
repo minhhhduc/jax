@@ -5,6 +5,7 @@ use std::sync::Arc;
 use indexmap::IndexMap;
 use jax::_src::core::{JaxprTuple, SourceError, SourceErrorClass};
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
+use jax::_src::tree_util::{EqualityError, equality_errors, equality_errors_pytreedef};
 use jax::tree;
 use jax::tree_util::{
     DictKey, FlattenedIndexKey, GetAttrKey, KeyEntry, PyTreeAuxValue, PyTreeDict, PyTreeKeyPaths,
@@ -406,4 +407,41 @@ fn custom_registration_static_key_paths_debug_info_tree_module_and_macros() {
     let _ = tree::structure(&simple, None).unwrap();
     let _ = jax::macros::_src::tree::structure!(&simple).unwrap();
     let _ = jax::macros::_src::tree::leaves!(&simple).unwrap();
+}
+
+#[test]
+fn equality_errors_report_first_structural_difference_and_macros_match() {
+    let left = val(PyTreeTuple(vec![
+        val(1_i32),
+        val(PyTreeList(vec![val(2_i32)])),
+    ]));
+    let right = val(PyTreeTuple(vec![
+        val(1_i32),
+        val(PyTreeList(vec![val(2_i32), val(3_i32)])),
+    ]));
+
+    let direct: Vec<EqualityError> = equality_errors(&left, &right, None).unwrap();
+    assert_eq!(direct.len(), 1);
+    assert_eq!(
+        direct[0].0,
+        vec![KeyEntry::Sequence(SequenceKey { idx: 1 })]
+    );
+    assert_eq!(direct[0].3, "the numbers of children do not match");
+    let via_macro = jax::macros::_src::tree_util::equality_errors!(&left, &right).unwrap();
+    assert_eq!(via_macro, direct);
+
+    let left_td = tree_structure(&left, None).unwrap();
+    let right_td = tree_structure(&right, None).unwrap();
+    let from_treedef = equality_errors_pytreedef(&left_td, &right_td).unwrap();
+    let from_treedef_macro =
+        jax::macros::_src::tree_util::equality_errors_pytreedef!(&left_td, &right_td).unwrap();
+    assert_eq!(from_treedef_macro, from_treedef);
+    assert_eq!(from_treedef.len(), 1);
+
+    let leaf = |value: &PyTreeValue| (&**value as &dyn std::any::Any).is::<PyTreeList>();
+    assert!(
+        equality_errors(&left, &left, Some(&leaf))
+            .unwrap()
+            .is_empty()
+    );
 }

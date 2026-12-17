@@ -1563,6 +1563,139 @@ pub fn prefix_errors(
     Ok(errors)
 }
 
+/// A structural difference reported by [`equality_errors`].
+pub type EqualityError = (KeyPath, String, String, String);
+
+#[derive(Debug)]
+struct EqualityLeaf;
+
+fn equality_node_label(treedef: &PyTreeDef) -> String {
+    let Some(node) = treedef.nodes.last() else {
+        return "pytree leaf".to_owned();
+    };
+    match &node.kind {
+        PyTreeNodeKind::Leaf => "pytree leaf".to_owned(),
+        PyTreeNodeKind::None => "NoneType".to_owned(),
+        PyTreeNodeKind::Tuple => "tuple".to_owned(),
+        PyTreeNodeKind::List => "list".to_owned(),
+        PyTreeNodeKind::Dict => "dict".to_owned(),
+        PyTreeNodeKind::Custom(_) => node
+            .custom_name
+            .clone()
+            .unwrap_or_else(|| "custom PyTree node".to_owned()),
+    }
+}
+
+fn equality_errors_rec(
+    path: &mut KeyPath,
+    tree1: &PyTreeValue,
+    tree2: &PyTreeValue,
+    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
+    errors: &mut Vec<EqualityError>,
+) -> Result<(), SourceError> {
+    let td1 = tree_structure(tree1, is_leaf)?;
+    let td2 = tree_structure(tree2, is_leaf)?;
+    if td1.is_strict_leaf() && td2.is_strict_leaf() {
+        return Ok(());
+    }
+
+    let label1 = equality_node_label(&td1);
+    let label2 = equality_node_label(&td2);
+    let kind1 = td1.node_data().map(|(kind, _)| kind);
+    let kind2 = td2.node_data().map(|(kind, _)| kind);
+    if kind1 != kind2 {
+        errors.push((
+            path.clone(),
+            label1,
+            label2,
+            "their Python types differ".to_owned(),
+        ));
+        return Ok(());
+    }
+
+    let (children1, metadata1) = default_registry()
+        .flatten_one_level_with_keys(tree1)?
+        .ok_or_else(|| {
+            SourceError::new(SourceErrorClass::ValueError, "can't tree-flatten leaf type")
+        })?;
+    let (children2, metadata2) = default_registry()
+        .flatten_one_level_with_keys(tree2)?
+        .ok_or_else(|| {
+            SourceError::new(SourceErrorClass::ValueError, "can't tree-flatten leaf type")
+        })?;
+
+    if children1.len() != children2.len() {
+        errors.push((
+            path.clone(),
+            format!(
+                "{label1} with {} child{}",
+                children1.len(),
+                if children1.len() == 1 { "" } else { "ren" }
+            ),
+            format!(
+                "{label2} with {} child{}",
+                children2.len(),
+                if children2.len() == 1 { "" } else { "ren" }
+            ),
+            "the numbers of children do not match".to_owned(),
+        ));
+        return Ok(());
+    }
+    if metadata1 != metadata2 {
+        errors.push((
+            path.clone(),
+            format!("{label1} with pytree metadata {metadata1:?}"),
+            format!("{label2} with pytree metadata {metadata2:?}"),
+            "the pytree node metadata does not match".to_owned(),
+        ));
+        return Ok(());
+    }
+
+    for ((key1, child1), (key2, child2)) in children1.iter().zip(children2.iter()) {
+        if key1 != key2 {
+            errors.push((
+                path.clone(),
+                format!("{label1} with child keys"),
+                format!("{label2} with child keys"),
+                "the child keys do not match".to_owned(),
+            ));
+            return Ok(());
+        }
+        path.push(key1.clone());
+        equality_errors_rec(path, child1, child2, is_leaf, errors)?;
+        path.pop();
+    }
+    Ok(())
+}
+
+/// Describe structural differences between two Rust PyTrees.
+pub fn equality_errors(
+    tree1: &PyTreeValue,
+    tree2: &PyTreeValue,
+    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
+) -> Result<Vec<EqualityError>, SourceError> {
+    let mut errors = Vec::new();
+    equality_errors_rec(&mut Vec::new(), tree1, tree2, is_leaf, &mut errors)?;
+    Ok(errors)
+}
+
+/// Describe structural differences between two treedefs using synthetic leaves.
+pub fn equality_errors_pytreedef(
+    tree1: &PyTreeDef,
+    tree2: &PyTreeDef,
+) -> Result<Vec<EqualityError>, SourceError> {
+    let tree1 = tree1.unflatten(
+        (0..tree1.num_leaves())
+            .map(|_| Arc::new(EqualityLeaf) as PyTreeValue)
+            .collect(),
+    )?;
+    let tree2 = tree2.unflatten(
+        (0..tree2.num_leaves())
+            .map(|_| Arc::new(EqualityLeaf) as PyTreeValue)
+            .collect(),
+    )?;
+    equality_errors(&tree1, &tree2, None)
+}
 pub fn tree_broadcast(
     prefix_tree: &PyTreeValue,
     full_tree: &PyTreeValue,
