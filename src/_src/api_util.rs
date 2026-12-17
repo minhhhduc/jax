@@ -14,7 +14,10 @@ use num_bigint::BigInt;
 use super::config::{
     ConfigParseError, SourceStringInput, SourceStringValue, SourceValueDiagnostic,
 };
-use super::core::{CoreIrValue, JaxprTuple, SourceError, SourceErrorClass};
+use super::core::{
+    ConcreteValueProvider, CoreIrValue, JaxprTuple, SourceError, SourceErrorClass,
+    concrete_or_error,
+};
 use super::deprecations::python_repr;
 use super::linear_util::{
     self, AuxOutThunk, DebugInfo, ResultPaths, WrappedCallable, WrappedFun, clean_keystr_arg_names,
@@ -23,7 +26,7 @@ use super::traceback_util;
 use super::tree_util::{
     self, PyTreeAuxValue, PyTreeDef, PyTreeDict, PyTreeList, PyTreeNone, PyTreeTuple,
 };
-use super::util::{AxisError, AxisSequence, IndexProtocol, SourceStrProtocol};
+use super::util::{AxisError, SourceStrProtocol};
 
 static REGISTER_EXCLUSION_ONCE: Once = Once::new();
 
@@ -95,13 +98,39 @@ pub fn ensure_index_tuple<'a>(x: impl Into<IndexTupleInput<'a>>) -> Vec<isize> {
     }
 }
 
-/// A typed source index probe and its optional sequence fallback.
-pub enum EnsureIndexInput<'a> {
-    Scalar(&'a dyn IndexProtocol),
-    Sequence {
-        index_probe: &'a dyn IndexProtocol,
-        sequence: &'a dyn AxisSequence,
-    },
+/// Operations needed after source `concrete_or_error` has selected a value.
+///
+/// Implementations own the representation boundary: the core layer never
+/// guesses how an opaque value supports `operator.index` or iteration.
+pub trait EnsureIndexOperations {
+    fn source_index(&self, value: &CoreIrValue) -> Result<BigInt, SourceError>;
+
+    fn visit_indices(
+        &self,
+        value: &CoreIrValue,
+        visit: &mut dyn FnMut(&CoreIrValue) -> Result<(), AxisError>,
+    ) -> Result<(), AxisError>;
+}
+
+/// Input to source `_ensure_index`, including the explicit tracer adapter.
+pub struct EnsureIndexInput<'a> {
+    pub value: &'a CoreIrValue,
+    pub concrete_provider: &'a dyn ConcreteValueProvider,
+    pub operations: &'a dyn EnsureIndexOperations,
+}
+
+impl<'a> EnsureIndexInput<'a> {
+    pub fn new(
+        value: &'a CoreIrValue,
+        concrete_provider: &'a dyn ConcreteValueProvider,
+        operations: &'a dyn EnsureIndexOperations,
+    ) -> Self {
+        Self {
+            value,
+            concrete_provider,
+            operations,
+        }
+    }
 }
 
 /// Result shape of source `_ensure_index`.
@@ -126,11 +155,15 @@ fn axis_error_source(error: AxisError) -> SourceError {
     }
 }
 
-fn ensure_index_sequence(sequence: &dyn AxisSequence) -> Result<Vec<BigInt>, SourceError> {
+fn ensure_index_sequence(
+    operations: &dyn EnsureIndexOperations,
+    sequence: &CoreIrValue,
+) -> Result<Vec<BigInt>, SourceError> {
     let mut values = Vec::new();
-    sequence
-        .visit_indices(&mut |item| {
-            item.source_index()
+    operations
+        .visit_indices(sequence, &mut |item| {
+            operations
+                .source_index(item)
                 .map(|value| values.push(value))
                 .map_err(AxisError::Source)
         })
@@ -138,21 +171,20 @@ fn ensure_index_sequence(sequence: &dyn AxisSequence) -> Result<Vec<BigInt>, Sou
     Ok(values)
 }
 
-/// Source `_ensure_index`; only an exact `TypeError` selects iteration.
+/// Source `_ensure_index`; concretize first, then use `operator.index`, with
+/// only its `TypeError` selecting iteration.
 pub fn _ensure_index(input: EnsureIndexInput<'_>) -> Result<EnsureIndexResult, SourceError> {
-    let (index_probe, sequence) = match input {
-        EnsureIndexInput::Scalar(index_probe) => (index_probe, None),
-        EnsureIndexInput::Sequence {
-            index_probe,
-            sequence,
-        } => (index_probe, Some(sequence)),
-    };
-    match index_probe.source_index() {
+    let concrete = concrete_or_error(
+        None::<fn(&CoreIrValue) -> Result<CoreIrValue, SourceError>>,
+        input.value,
+        "expected a static index or sequence of indices.",
+        input.concrete_provider,
+    )?;
+    match input.operations.source_index(&concrete) {
         Ok(value) => Ok(EnsureIndexResult::Scalar(value)),
-        Err(error) if error.class == SourceErrorClass::TypeError => {
-            let sequence = sequence.ok_or(error)?;
-            Ok(EnsureIndexResult::Tuple(ensure_index_sequence(sequence)?))
-        }
+        Err(error) if error.class == SourceErrorClass::TypeError => Ok(EnsureIndexResult::Tuple(
+            ensure_index_sequence(input.operations, &concrete)?,
+        )),
         Err(error) => Err(error),
     }
 }
