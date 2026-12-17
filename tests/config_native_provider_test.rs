@@ -1410,3 +1410,97 @@ impl SlotIdentity for NativeSlot<NativeConfigValue> {
         }
     }
 }
+
+#[test]
+fn all_flag_factory_macros_register_once_through_the_native_provider() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open_bundled().expect("load the Cargo-built native config provider"),
+    );
+    let config = Config::new(Arc::clone(&provider));
+
+    let name_calls = Arc::new(AtomicUsize::new(0));
+    let default_calls = Arc::new(AtomicUsize::new(0));
+    let name_calls_in_arg = Arc::clone(&name_calls);
+    let default_calls_in_arg = Arc::clone(&default_calls);
+    let int_macro = jax::macros::_src::config::int_flag!(
+        &config,
+        {
+            name_calls_in_arg.fetch_add(1, Ordering::SeqCst);
+            "native_macro_int_flag".to_owned()
+        },
+        {
+            default_calls_in_arg.fetch_add(1, Ordering::SeqCst);
+            BigInt::from(5_u8)
+        },
+        Vec::<String>::new(),
+        HashMap::<String, String>::new(),
+    )
+    .expect("int flag macro registers");
+    assert_eq!(name_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(default_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        BigInt::try_from((*int_macro.value()).clone()).unwrap(),
+        BigInt::from(5_u8)
+    );
+
+    let float_macro = jax::macros::_src::config::float_flag!(
+        &config,
+        "native_macro_float_flag",
+        2.5_f64,
+        Vec::<String>::new(),
+        HashMap::<String, String>::new(),
+    )
+    .expect("float flag macro registers");
+    assert_eq!(f64::try_from((*float_macro.value()).clone()).unwrap(), 2.5);
+    let string_macro = jax::macros::_src::config::string_flag!(
+        &config,
+        "native_macro_string_flag",
+        String::from("stable"),
+        Vec::<String>::new(),
+        HashMap::<String, String>::new(),
+    )
+    .expect("string flag macro registers");
+    assert_eq!(
+        String::try_from((*string_macro.value()).clone()).unwrap(),
+        "stable"
+    );
+    let enum_macro = jax::macros::_src::config::enum_flag!(
+        &config,
+        "native_macro_enum_flag",
+        String::from("strict"),
+        Vec::<String>::new(),
+        HashMap::<String, String>::new(),
+    )
+    .expect("enum flag macro registers");
+    assert_eq!(
+        String::try_from((*enum_macro.value()).clone()).unwrap(),
+        "strict"
+    );
+
+    // Raw updates preserve the provider-carried identity for every factory.
+    for (name, value) in [
+        (
+            "native_macro_int_flag",
+            NativeConfigValue::string("raw int"),
+        ),
+        (
+            "native_macro_float_flag",
+            NativeConfigValue::string("raw float"),
+        ),
+        (
+            "native_macro_string_flag",
+            NativeConfigValue::string("raw string"),
+        ),
+        (
+            "native_macro_enum_flag",
+            NativeConfigValue::string("raw enum"),
+        ),
+    ] {
+        config.update(name, value.clone()).unwrap();
+        assert_eq!(
+            config.read(name).unwrap().identity(),
+            value.identity(),
+            "{name}"
+        );
+    }
+}
