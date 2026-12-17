@@ -328,12 +328,21 @@ pub type UnflattenFn = Arc<
     dyn Fn(&PyTreeAuxValue, Vec<PyTreeValue>) -> Result<PyTreeValue, SourceError> + Send + Sync,
 >;
 
+pub type DataclassMetaFn =
+    Arc<dyn Fn(&PyTreeValue) -> Result<PyTreeAuxValue, SourceError> + Send + Sync>;
+
+pub type DataclassDataFn =
+    Arc<dyn Fn(&PyTreeValue, usize) -> Result<PyTreeValue, SourceError> + Send + Sync>;
+
 #[derive(Clone)]
 struct CustomNodeRegistration {
     type_name: String,
     flatten: FlattenFn,
     flatten_full: Option<FlattenFn>,
     flatten_with_keys: Option<FlattenWithKeysFn>,
+    dataclass_meta: Option<DataclassMetaFn>,
+    dataclass_data: Option<DataclassDataFn>,
+    dataclass_data_count: usize,
     unflatten: UnflattenFn,
     dataclass: bool,
 }
@@ -544,6 +553,9 @@ impl PyTreeRegistry {
         flatten_full: Option<FlattenFn>,
         unflatten: UnflattenFn,
         flatten_with_keys: Option<FlattenWithKeysFn>,
+        dataclass_meta: Option<DataclassMetaFn>,
+        dataclass_data: Option<DataclassDataFn>,
+        dataclass_data_count: usize,
         dataclass: bool,
     ) -> Result<(), SourceError> {
         let reg = CustomNodeRegistration {
@@ -551,6 +563,9 @@ impl PyTreeRegistry {
             flatten,
             flatten_full,
             flatten_with_keys,
+            dataclass_meta,
+            dataclass_data,
+            dataclass_data_count,
             unflatten,
             dataclass,
         };
@@ -859,6 +874,46 @@ impl PyTreeRegistry {
             return Ok((1, 1));
         }
 
+        ensure_pytree_class_registrations()?;
+        let type_id = (&**tree as &dyn Any).type_id();
+        if let Some(reg) = self.custom_registration(type_id)
+            && reg.dataclass
+        {
+            let meta = (reg
+                .dataclass_meta
+                .as_ref()
+                .expect("dataclass metadata callback"))(tree)?;
+            let data = reg
+                .dataclass_data
+                .as_ref()
+                .expect("dataclass data callback");
+            let mut num_leaves = 0;
+            let mut num_nodes = 1;
+            for index in 0..reg.dataclass_data_count {
+                let child = data(tree, index)?;
+                key_path.push(KeyEntry::FlattenedIndex(FlattenedIndexKey { key: index }));
+                let (child_leaves, child_nodes) = self.flatten_rec(
+                    &child,
+                    key_path,
+                    is_leaf,
+                    key_leaves.as_deref_mut(),
+                    nodes,
+                    leaves,
+                )?;
+                key_path.pop();
+                num_leaves += child_leaves;
+                num_nodes += child_nodes;
+            }
+            nodes.push(PyTreeNodeSpec {
+                kind: PyTreeNodeKind::Dataclass(type_id),
+                arity: reg.dataclass_data_count,
+                num_leaves,
+                num_nodes,
+                aux_data: meta,
+                custom_name: Some(reg.type_name),
+            });
+            return Ok((num_leaves, num_nodes));
+        }
         match self.try_flatten_node(tree, key_leaves.is_some(), true)? {
             None => {
                 if let Some(kl) = key_leaves.as_deref_mut() {
@@ -1319,6 +1374,7 @@ pub fn is_tree_node(type_id: TypeId) -> bool {
     default_registry().is_node(type_id)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn register_pytree_node_kind(
     type_id: TypeId,
     type_name: String,
@@ -1327,6 +1383,9 @@ fn register_pytree_node_kind(
     unflatten: UnflattenFn,
 
     flatten_with_keys: Option<FlattenWithKeysFn>,
+    dataclass_meta: Option<DataclassMetaFn>,
+    dataclass_data: Option<DataclassDataFn>,
+    dataclass_data_count: usize,
     dataclass: bool,
 ) -> Result<(), SourceError> {
     ensure_pytree_class_registrations()?;
@@ -1353,6 +1412,9 @@ fn register_pytree_node_kind(
             flatten_full.as_ref().map(Arc::clone),
             Arc::clone(&unflatten),
             flatten_with_keys.clone(),
+            dataclass_meta.as_ref().map(Arc::clone),
+            dataclass_data.as_ref().map(Arc::clone),
+            dataclass_data_count,
             dataclass,
         )?;
     }
@@ -1373,6 +1435,9 @@ pub fn register_pytree_node(
         None,
         unflatten,
         flatten_with_keys,
+        None,
+        None,
+        0,
         false,
     )
 }
@@ -1581,6 +1646,48 @@ where
         }
         Ok((children, PyTreeAuxValue::new(PyTreeDataclassAux { meta })))
     });
+    let callback_meta_fields = meta_fields.clone();
+    let dataclass_meta: DataclassMetaFn = Arc::new(move |value| {
+        let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "pytree dataclass type mismatch",
+            )
+        })?;
+        let mut meta = Vec::with_capacity(callback_meta_fields.len());
+        for field in &callback_meta_fields {
+            let PyTreeDataclassFieldValue::Meta(value) = typed.dataclass_get_field(field)? else {
+                return Err(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    format!("dataclass field `{field}` is not a metadata field"),
+                ));
+            };
+            meta.push((field.clone(), value));
+        }
+        Ok(PyTreeAuxValue::new(PyTreeDataclassAux { meta }))
+    });
+    let callback_data_fields = data_fields.clone();
+    let dataclass_data: DataclassDataFn = Arc::new(move |value, index| {
+        let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "pytree dataclass type mismatch",
+            )
+        })?;
+        let field = callback_data_fields.get(index).ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::IndexError,
+                "dataclass data field index out of range",
+            )
+        })?;
+        let PyTreeDataclassFieldValue::Data(child) = typed.dataclass_get_field(field)? else {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("dataclass field `{field}` is not a data field"),
+            ));
+        };
+        Ok(child)
+    });
     let unflatten_meta_fields = meta_fields.clone();
     let unflatten_data_fields = data_fields.clone();
     let unflatten: UnflattenFn = Arc::new(move |aux, children| {
@@ -1634,6 +1741,9 @@ where
         Some(flatten_full),
         unflatten,
         None,
+        Some(dataclass_meta),
+        Some(dataclass_data),
+        data_fields.len(),
         true,
     )?;
     Ok(class)
