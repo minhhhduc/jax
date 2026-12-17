@@ -2849,6 +2849,127 @@ pub struct InitialStates<P: NativeConfigProvider> {
     pub numpy_dtype_promotion: State<P>,
 }
 
+/// The source debugging/checking states declared alongside the initial config
+/// states. `checking_leaks` is the source `functools.partial` alias for the
+/// tracer-leak state and is exposed as a context-manager constructor.
+pub struct CheckStates<P: NativeConfigProvider> {
+    pub enable_checks: State<P>,
+    pub debug_key_reuse: State<P>,
+    pub use_hlo_logistic_lowering: State<P>,
+    pub check_tracer_leaks: State<P>,
+    pub check_static_indices: State<P>,
+}
+
+impl<P: NativeConfigProvider> CheckStates<P> {
+    pub fn checking_leaks(&self) -> Result<StateContextManager<P>, ConfigError<P::Error>>
+    where
+        P::Value: From<bool> + SourceTruthiness,
+    {
+        self.check_tracer_leaks
+            .with(NativeSlot::Value(P::Value::from(true)))
+    }
+}
+
+pub fn register_check_states<P>(config: &Config<P>) -> Result<CheckStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool> + SourceTruthiness + SourceOptionalBoolValue,
+{
+    register_check_states_from(config, |name| std::env::var(name).ok())
+}
+
+pub fn register_check_states_from<P>(
+    config: &Config<P>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<CheckStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool> + SourceTruthiness + SourceOptionalBoolValue,
+{
+    let enable_checks = bool_state(
+        config,
+        "jax_enable_checks",
+        false,
+        "Turn on invariant checking for JAX internals. Makes things slower.",
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let debug_key_reuse = bool_state(
+        config,
+        "jax_debug_key_reuse",
+        false,
+        concat!(
+            "Turn on experimental key reuse checking. With this configuration enabled, ",
+            "typed PRNG keys (i.e. keys created with jax.random.key()) will have their ",
+            "usage tracked, and incorrect reuse of a previously-used key will lead to ",
+            "an error. Currently enabling this leads to a small Python overhead on ",
+            "every call to a JIT-compiled function with keys as inputs or outputs."
+        ),
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let use_hlo_logistic_lowering = optional_bool_state(
+        config,
+        "jax_use_hlo_logistic_lowering",
+        None,
+        concat!(
+            "Uses `hlo.logistic` during lowering of logistic_p on TPUs. There are 3 ",
+            "valid values:\n",
+            " `None` - JAX chooses (Uses `hlo.logistic` for TPU gen >= 8 else uses ",
+            "current lowering)\n",
+            " `True` - use `hlo.logistic`\n",
+            " `False` - use the current lowering of logistic_p."
+        ),
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let check_tracer_leaks = bool_state(
+        config,
+        "jax_check_tracer_leaks",
+        false,
+        concat!(
+            "Turn on checking for leaked tracers as soon as a trace completes. ",
+            "Enabling leak checking may have performance impacts (some caching is ",
+            "disabled, and other overheads may be added). Additionally, be aware ",
+            "that some Python debuggers can cause false positives, so it is ",
+            "recommended to disable any debuggers while leak checking is enabled."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let check_static_indices = bool_state(
+        config,
+        "jax_check_static_indices",
+        false,
+        concat!(
+            "Turn on bounds checks for static indices during array indexing operations.",
+            " These will only be checked when indexing mode is PROMISE_IN_BOUNDS, which",
+            " is the default for gather-type operations."
+        ),
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    Ok(CheckStates {
+        enable_checks,
+        debug_key_reuse,
+        use_hlo_logistic_lowering,
+        check_tracer_leaks,
+        check_static_indices,
+    })
+}
+
 pub fn register_initial_states<P>(
     config: &Config<P>,
 ) -> Result<InitialStates<P>, ConfigError<P::Error>>
