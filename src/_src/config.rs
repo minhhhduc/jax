@@ -2637,8 +2637,17 @@ where
 /// historical codec shape; providers must supply these source-facing values.
 pub enum SourceEnumInput<E> {
     String(String),
+    /// A `str` subclass, including a source `StrEnum` member. `repr` preserves
+    /// the original member for constructor diagnostics when conversion fails.
+    StringSubclass {
+        value: String,
+        repr: String,
+    },
     Enum(E),
-    Other { repr: String, type_name: String },
+    Other {
+        repr: String,
+        type_name: String,
+    },
 }
 
 pub trait SourceEnumValue<E> {
@@ -2669,6 +2678,9 @@ where
 {
     let parsed = match value.source_enum_input()? {
         SourceEnumInput::String(value) => return Ok(P::Value::from(E::from_source_str(&value)?)),
+        SourceEnumInput::StringSubclass { value, repr } => {
+            return Ok(P::Value::from(E::from_source_str_with_repr(&value, &repr)?));
+        }
         SourceEnumInput::Enum(value) => value,
         SourceEnumInput::Other { repr, type_name } => {
             return Err(ConfigParseError::with_class(
@@ -2788,6 +2800,10 @@ pub fn int_env_from<D: Into<BigInt>>(
 pub trait SourceEnum: Clone + 'static {
     fn source_name() -> &'static str;
     fn from_source_str(value: &str) -> Result<Self, ConfigParseError>;
+
+    fn from_source_str_with_repr(value: &str, _repr: &str) -> Result<Self, ConfigParseError> {
+        Self::from_source_str(value)
+    }
 }
 
 pub fn parse_enum_class<E: SourceEnum>(
@@ -2821,6 +2837,36 @@ pub enum LegacyPrngKeyState {
     Error,
 }
 
+impl LegacyPrngKeyState {
+    pub const ALLOW: Self = Self::Allow;
+    pub const WARN: Self = Self::Warn;
+    pub const ERROR: Self = Self::Error;
+
+    pub const fn value(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Allow => "ALLOW",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+
+    pub const fn display(self) -> &'static str {
+        match self {
+            Self::Allow => "<LegacyPrngKeyState.ALLOW: 'allow'>",
+            Self::Warn => "<LegacyPrngKeyState.WARN: 'warn'>",
+            Self::Error => "<LegacyPrngKeyState.ERROR: 'error'>",
+        }
+    }
+}
+
 impl SourceEnum for LegacyPrngKeyState {
     fn source_name() -> &'static str {
         "<enum 'LegacyPrngKeyState'>"
@@ -2836,6 +2882,15 @@ impl SourceEnum for LegacyPrngKeyState {
                 python_repr(value)
             ))),
         }
+    }
+
+    fn from_source_str_with_repr(value: &str, repr: &str) -> Result<Self, ConfigParseError> {
+        Self::from_source_str(value).map_err(|_| {
+            ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!("{repr} is not a valid LegacyPrngKeyState"),
+            )
+        })
     }
 }
 impl SourceEnum for NumpyDtypePromotion {

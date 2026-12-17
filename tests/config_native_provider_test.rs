@@ -1621,3 +1621,57 @@ fn native_legacy_prng_key_state_roundtrips_as_singleton_enum_payload() {
         ]
     );
 }
+
+#[test]
+fn native_legacy_str_enum_uses_string_constructor_semantics() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open_bundled().expect("load the Cargo-built native config provider"),
+    );
+    let legacy = NativeConfigValue::from(LegacyPrngKeyState::WARN);
+    assert_eq!(LegacyPrngKeyState::ALLOW.value(), "allow");
+    assert_eq!(LegacyPrngKeyState::WARN.name(), "WARN");
+    assert_eq!(
+        LegacyPrngKeyState::ERROR.display(),
+        "<LegacyPrngKeyState.ERROR: 'error'>"
+    );
+
+    let mut own_validator_called = false;
+    let own = enum_state_parser_with_validator::<ConfigNativeProvider, LegacyPrngKeyState, _>(
+        legacy.clone(),
+        |_| {
+            own_validator_called = true;
+            Ok(())
+        },
+    )
+    .expect("a LegacyPrngKeyState member should use its string value");
+    assert!(!own_validator_called);
+    assert_eq!(own.identity(), legacy.identity());
+
+    let mut explicit_validator_called = false;
+    let explicit = enum_state_parser_with_validator::<ConfigNativeProvider, ExplicitX64Mode, _>(
+        legacy,
+        |_| {
+            explicit_validator_called = true;
+            Ok(())
+        },
+    )
+    .expect("a LegacyPrngKeyState string value should construct ExplicitX64Mode");
+    assert!(!explicit_validator_called);
+    assert_eq!(
+        ExplicitX64Mode::try_from(explicit).unwrap(),
+        ExplicitX64Mode::Warn
+    );
+
+    let wrong = enum_state_parser::<ConfigNativeProvider, LegacyPrngKeyState>(
+        NativeConfigValue::from(NumpyDtypePromotion::Standard),
+    )
+    .expect_err("a different StrEnum member must fail LegacyPrngKeyState construction");
+    assert_eq!(wrong.source_class(), Some(SourceErrorClass::ValueError));
+    assert_eq!(
+        wrong.message,
+        "<NumpyDtypePromotion.STANDARD: 'standard'> is not a valid LegacyPrngKeyState"
+    );
+    assert!(std::error::Error::source(&wrong).is_none());
+
+    let _ = provider;
+}

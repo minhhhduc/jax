@@ -40,6 +40,17 @@ fn source_int_repr(value: &BigInt) -> Result<String, ConfigParseError> {
     Ok(value.to_string())
 }
 
+fn promotion_member_repr(value: NumpyDtypePromotion) -> String {
+    let (name, text) = match value {
+        NumpyDtypePromotion::Standard => ("STANDARD", "'standard'"),
+        NumpyDtypePromotion::Strict => ("STRICT", "'strict'"),
+    };
+    format!("<NumpyDtypePromotion.{name}: {text}>")
+}
+
+fn legacy_member_repr(value: LegacyPrngKeyState) -> String {
+    value.display().to_owned()
+}
 fn tuple_element_repr(value: &CoreIrValue) -> Result<String, ConfigParseError> {
     let value = &**value as &dyn Any;
     if value.is::<NativeNone>() || value.is::<PyTreeNone>() || value.is::<()>() {
@@ -609,17 +620,16 @@ impl SourceEnumValue<ExplicitX64Mode> for NativeConfigValue {
                 repr: tuple_repr(value)?,
                 type_name: "<class 'tuple'>".to_owned(),
             },
-            ValueKind::Promotion(value) => SourceEnumInput::String(match value {
-                NumpyDtypePromotion::Standard => "standard".to_owned(),
-                NumpyDtypePromotion::Strict => "strict".to_owned(),
-            }),
-            ValueKind::Legacy(value) => SourceEnumInput::Other {
-                repr: match value {
-                    LegacyPrngKeyState::Allow => "allow".to_owned(),
-                    LegacyPrngKeyState::Warn => "warn".to_owned(),
-                    LegacyPrngKeyState::Error => "error".to_owned(),
+            ValueKind::Promotion(value) => SourceEnumInput::StringSubclass {
+                value: match value {
+                    NumpyDtypePromotion::Standard => "standard".to_owned(),
+                    NumpyDtypePromotion::Strict => "strict".to_owned(),
                 },
-                type_name: "<enum 'LegacyPrngKeyState'>".to_owned(),
+                repr: promotion_member_repr(*value),
+            },
+            ValueKind::Legacy(value) => SourceEnumInput::StringSubclass {
+                value: value.value().to_owned(),
+                repr: legacy_member_repr(*value),
             },
         })
     }
@@ -629,17 +639,16 @@ impl SourceEnumValue<NumpyDtypePromotion> for NativeConfigValue {
     fn source_enum_input(&self) -> Result<SourceEnumInput<NumpyDtypePromotion>, ConfigParseError> {
         Ok(match &self.kind {
             ValueKind::String(value) => SourceEnumInput::String(value.clone()),
-            ValueKind::Promotion(value) => SourceEnumInput::String(match value {
-                NumpyDtypePromotion::Standard => "standard".to_owned(),
-                NumpyDtypePromotion::Strict => "strict".to_owned(),
-            }),
-            ValueKind::Legacy(value) => SourceEnumInput::Other {
-                repr: match value {
-                    LegacyPrngKeyState::Allow => "allow".to_owned(),
-                    LegacyPrngKeyState::Warn => "warn".to_owned(),
-                    LegacyPrngKeyState::Error => "error".to_owned(),
+            ValueKind::Promotion(value) => SourceEnumInput::StringSubclass {
+                value: match value {
+                    NumpyDtypePromotion::Standard => "standard".to_owned(),
+                    NumpyDtypePromotion::Strict => "strict".to_owned(),
                 },
-                type_name: "<enum 'LegacyPrngKeyState'>".to_owned(),
+                repr: promotion_member_repr(*value),
+            },
+            ValueKind::Legacy(value) => SourceEnumInput::StringSubclass {
+                value: value.value().to_owned(),
+                repr: legacy_member_repr(*value),
             },
             ValueKind::None => SourceEnumInput::Other {
                 repr: "None".to_owned(),
@@ -684,7 +693,10 @@ impl SourceEnumValue<LegacyPrngKeyState> for NativeConfigValue {
     fn source_enum_input(&self) -> Result<SourceEnumInput<LegacyPrngKeyState>, ConfigParseError> {
         Ok(match &self.kind {
             ValueKind::String(value) => SourceEnumInput::String(value.clone()),
-            ValueKind::Legacy(value) => SourceEnumInput::Enum(*value),
+            ValueKind::Legacy(value) => SourceEnumInput::StringSubclass {
+                value: value.value().to_owned(),
+                repr: legacy_member_repr(*value),
+            },
             ValueKind::None => SourceEnumInput::Other {
                 repr: "None".to_owned(),
                 type_name: "<class 'NoneType'>".to_owned(),
@@ -720,12 +732,12 @@ impl SourceEnumValue<LegacyPrngKeyState> for NativeConfigValue {
                 },
                 type_name: "<enum 'ExplicitX64Mode'>".to_owned(),
             },
-            ValueKind::Promotion(value) => SourceEnumInput::Other {
-                repr: match value {
+            ValueKind::Promotion(value) => SourceEnumInput::StringSubclass {
+                value: match value {
                     NumpyDtypePromotion::Standard => "standard".to_owned(),
                     NumpyDtypePromotion::Strict => "strict".to_owned(),
                 },
-                type_name: "<enum 'NumpyDtypePromotion'>".to_owned(),
+                repr: promotion_member_repr(*value),
             },
         })
     }
