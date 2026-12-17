@@ -124,6 +124,8 @@ impl JaxprConstructionRuntime for TestAdProvider {
     }
 }
 
+impl jax::_src::interpreters::partial_eval::DceProvider for TestAdProvider {}
+
 impl PartialEvalEvalRuntime for TestAdProvider {
     fn eval_primitive(
         &self,
@@ -1329,4 +1331,97 @@ fn remat_jvp_rule_rematerializes_through_the_tangent_jaxpr() {
     .unwrap();
     assert!((f64_val(&primals_out[0]) - 1.2_f64.sin()).abs() < 1e-12);
     assert!((f64_val(&tangents_out[0]) - 2.0 * 1.2_f64.cos()).abs() < 1e-12);
+}
+
+#[test]
+fn remat_dce_prunes_dead_remat_equations_and_inputs() {
+    use jax::_src::ad_checkpoint::remat_dce;
+    use jax::_src::core::primitive;
+
+    let (p, prov) = setup_math_prims();
+    let x = Var::new(f64_aval());
+    let y = Var::new(f64_aval());
+    let out = Var::new(f64_aval());
+    let jaxpr = Jaxpr::new_normal(
+        &prov,
+        vec![],
+        vec![x.clone(), y.clone()],
+        vec![Atom::Var(out.clone())],
+        vec![new_jaxpr_eqn(
+            vec![Atom::Var(x.clone()), Atom::Var(y.clone())],
+            vec![out.clone()],
+            PrimitiveRef::from(&p.mul),
+            JaxprParams::default(),
+            Effects::new(),
+            Some(new_source_info()),
+            empty_ctx(),
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut params = indexmap::IndexMap::new();
+    params.insert("jaxpr".to_owned(), Arc::new(jaxpr.clone()) as CoreIrValue);
+    params.insert("prevent_cse".to_owned(), Arc::new(true) as CoreIrValue);
+    let eqn = new_jaxpr_eqn(
+        vec![Atom::Var(x.clone()), Atom::Var(y.clone())],
+        vec![out.clone()],
+        PrimitiveRef::from(&primitive("custom_call")),
+        Arc::new(std::sync::RwLock::new(params)),
+        Effects::new(),
+        Some(new_source_info()),
+        empty_ctx(),
+    );
+
+    let (used_inputs, new_eqn) = remat_dce(&[true], &[true, true], &eqn, &prov, &prov).unwrap();
+    assert_eq!(used_inputs, vec![true, true]);
+    let new_eqn = new_eqn.expect("live remat equation stays");
+    assert_eq!(new_eqn.invars().read().unwrap().len(), 2);
+    assert_eq!(new_eqn.outvars().read().unwrap().len(), 1);
+
+    // Unused outputs with no effects delete the whole equation.
+    let (used_inputs, new_eqn) = remat_dce(&[false], &[true, true], &eqn, &prov, &prov).unwrap();
+    assert_eq!(used_inputs, vec![false, false]);
+    assert!(new_eqn.is_none());
+
+    // An unused input is pruned when the output stays live.
+    let unused_jaxpr = Jaxpr::new_normal(
+        &prov,
+        vec![],
+        vec![x.clone(), y.clone()],
+        vec![Atom::Var(out.clone())],
+        vec![new_jaxpr_eqn(
+            vec![Atom::Var(x.clone()), Atom::Var(x.clone())],
+            vec![out.clone()],
+            PrimitiveRef::from(&p.mul),
+            JaxprParams::default(),
+            Effects::new(),
+            Some(new_source_info()),
+            empty_ctx(),
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut params = indexmap::IndexMap::new();
+    params.insert("jaxpr".to_owned(), Arc::new(unused_jaxpr) as CoreIrValue);
+    params.insert("prevent_cse".to_owned(), Arc::new(true) as CoreIrValue);
+    let unused_eqn = new_jaxpr_eqn(
+        vec![Atom::Var(x.clone()), Atom::Var(y.clone())],
+        vec![out.clone()],
+        PrimitiveRef::from(&primitive("custom_call")),
+        Arc::new(std::sync::RwLock::new(params)),
+        Effects::new(),
+        Some(new_source_info()),
+        empty_ctx(),
+    );
+    let (used_inputs, new_eqn) =
+        remat_dce(&[true], &[true, true], &unused_eqn, &prov, &prov).unwrap();
+    assert_eq!(used_inputs, vec![true, false]);
+    let new_eqn = new_eqn.unwrap();
+    assert_eq!(new_eqn.invars().read().unwrap().len(), 1);
 }

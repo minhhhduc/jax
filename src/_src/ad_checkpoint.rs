@@ -589,3 +589,216 @@ pub fn install_remat_rules() {
         );
     });
 }
+
+// ---------------------------------------------------------------------------
+// remat partial-eval params updater and DCE rule
+// ---------------------------------------------------------------------------
+
+use super::core::JaxprEqn;
+
+fn read_prevent_cse_raw(params: &JaxprParams) -> Option<CoreIrValue> {
+    params
+        .read()
+        .expect("JaxprParams lock poisoned")
+        .get("prevent_cse")
+        .cloned()
+}
+
+fn set_prevent_cse(params: &JaxprParams, value: CoreIrValue) -> JaxprParams {
+    let mut map = params.read().expect("JaxprParams lock poisoned").clone();
+    map.insert("prevent_cse".to_owned(), value);
+    Arc::new(std::sync::RwLock::new(map))
+}
+
+fn prevent_cse_equal(left: &CoreIrValue, right: &CoreIrValue) -> bool {
+    match (left.downcast_ref::<bool>(), right.downcast_ref::<bool>()) {
+        (Some(left), Some(right)) => left == right,
+        _ => match (
+            left.downcast_ref::<super::tree_util::PyTreeTuple>(),
+            right.downcast_ref::<super::tree_util::PyTreeTuple>(),
+        ) {
+            (Some(left), Some(right)) => {
+                left.0.len() == right.0.len()
+                    && left.0.iter().zip(right.0.iter()).all(|(left, right)| {
+                        left.downcast_ref::<bool>() == right.downcast_ref::<bool>()
+                    })
+            }
+            _ => false,
+        },
+    }
+}
+
+fn set_differentiated(params: &JaxprParams) -> JaxprParams {
+    let mut map = params.read().expect("JaxprParams lock poisoned").clone();
+    map.insert("differentiated".to_owned(), Arc::new(true) as CoreIrValue);
+    Arc::new(std::sync::RwLock::new(map))
+}
+
+/// Source `remat_partial_eval_custom_params_updater`.
+pub fn remat_partial_eval_custom_params_updater(
+    unks_in: &[bool],
+    inst_in: &[bool],
+    _not_unks_out: &[bool],
+    _inst_out: &[bool],
+    _num_res: usize,
+    params_known: JaxprParams,
+    params_staged: JaxprParams,
+) -> Result<(JaxprParams, JaxprParams), super::core::CoreIrError> {
+    let prevent_cse_known = read_prevent_cse_raw(&params_known).ok_or_else(|| {
+        super::core::CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            "remat params require prevent_cse",
+        ))
+    })?;
+    let prevent_cse_staged = read_prevent_cse_raw(&params_staged).ok_or_else(|| {
+        super::core::CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            "remat params require prevent_cse",
+        ))
+    })?;
+    if !prevent_cse_equal(&prevent_cse_known, &prevent_cse_staged) {
+        return Err(super::core::CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            "remat prevent_cse must match between known and staged params",
+        )));
+    }
+    let params_staged = set_differentiated(&params_staged);
+    let Some(flags) = prevent_cse_known
+        .downcast_ref::<super::tree_util::PyTreeTuple>()
+        .map(|tuple| tuple.0.clone())
+    else {
+        return Ok((params_known, params_staged));
+    };
+    let (known_flags, _) = super::util::partition_list(unks_in, &flags).map_err(|error| {
+        super::core::CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            error.to_string(),
+        ))
+    })?;
+    let (_, staged_flags) = super::util::partition_list(inst_in, &flags).map_err(|error| {
+        super::core::CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            error.to_string(),
+        ))
+    })?;
+    let params_known = set_prevent_cse(
+        &params_known,
+        Arc::new(super::tree_util::PyTreeTuple(known_flags)) as CoreIrValue,
+    );
+    let params_staged = set_prevent_cse(
+        &params_staged,
+        Arc::new(super::tree_util::PyTreeTuple(staged_flags)) as CoreIrValue,
+    );
+    Ok((params_known, params_staged))
+}
+
+/// Source `remat_dce`.
+pub fn remat_dce(
+    used_outputs: &[bool],
+    live_ins: &[bool],
+    eqn: &JaxprEqn,
+    provider: &dyn super::interpreters::partial_eval::DceProvider,
+    runtime: &dyn super::interpreters::partial_eval::PartialEvalRuntime,
+) -> Result<(Vec<bool>, Option<JaxprEqn>), super::core::JaxprError> {
+    use super::core::{Atom, JaxprError};
+    use super::interpreters::partial_eval::{BoolOrMask, dce_jaxpr, has_effects};
+    let invars = eqn
+        .invars()
+        .read()
+        .expect("Jaxpr eqn invars lock poisoned")
+        .clone();
+    if !used_outputs.iter().any(|used| *used) && !has_effects(eqn, Some(live_ins), provider) {
+        return Ok((vec![false; invars.len()], None));
+    }
+    let jaxpr = eqn
+        .params()
+        .read()
+        .expect("JaxprParams lock poisoned")
+        .get("jaxpr")
+        .and_then(|value| value.downcast_ref::<Jaxpr>().cloned())
+        .ok_or_else(|| JaxprError::Assertion {
+            message: "remat_dce requires a jaxpr parameter".to_owned(),
+        })?;
+    let (new_jaxpr, used_inputs) = dce_jaxpr(
+        &jaxpr,
+        BoolOrMask::Mask(used_outputs.to_vec()),
+        BoolOrMask::All(false),
+        BoolOrMask::Mask(live_ins.to_vec()),
+        provider,
+        runtime,
+    )?;
+    if !used_inputs.iter().any(|used| *used)
+        && !used_outputs.iter().any(|used| *used)
+        && new_jaxpr.effects().is_empty()
+    {
+        return Ok((used_inputs, None));
+    }
+    if new_jaxpr == jaxpr
+        && used_inputs.iter().all(|used| *used)
+        && used_outputs.iter().all(|used| *used)
+    {
+        return Ok((used_inputs, Some(eqn.clone())));
+    }
+    let prevent_cse = match read_prevent_cse_raw(&eqn.params()) {
+        Some(value)
+            if value
+                .downcast_ref::<super::tree_util::PyTreeTuple>()
+                .is_some() =>
+        {
+            let flags = value
+                .downcast_ref::<super::tree_util::PyTreeTuple>()
+                .unwrap()
+                .0
+                .clone();
+            let filtered: Vec<CoreIrValue> = flags
+                .into_iter()
+                .zip(used_inputs.iter())
+                .filter_map(|(flag, used)| used.then_some(flag))
+                .collect();
+            Arc::new(super::tree_util::PyTreeTuple(filtered)) as CoreIrValue
+        }
+        Some(value) => value,
+        None => Arc::new(true) as CoreIrValue,
+    };
+    let mut params = eqn
+        .params()
+        .read()
+        .expect("JaxprParams lock poisoned")
+        .clone();
+    params.insert(
+        "jaxpr".to_owned(),
+        Arc::new(new_jaxpr.clone()) as CoreIrValue,
+    );
+    params.insert("prevent_cse".to_owned(), prevent_cse);
+    let params = Arc::new(std::sync::RwLock::new(params));
+    let new_invars: Vec<Atom> = invars
+        .into_iter()
+        .zip(used_inputs.iter())
+        .filter_map(|(atom, used)| used.then_some(atom))
+        .collect();
+    let outvars = eqn
+        .outvars()
+        .read()
+        .expect("Jaxpr eqn outvars lock poisoned")
+        .clone();
+    let new_outvars: Vec<super::core::Var> = outvars
+        .into_iter()
+        .zip(used_outputs.iter())
+        .filter_map(|(var, used)| used.then_some(var))
+        .collect();
+    let effects = super::core::eqn_effects(&new_jaxpr, &new_invars);
+    Ok((
+        used_inputs,
+        Some(super::core::new_jaxpr_eqn(
+            new_invars,
+            new_outvars,
+            eqn.primitive(),
+            params,
+            effects,
+            Some(runtime.current_source_info()),
+            runtime
+                .current_jaxpr_eqn_context()
+                .map_err(JaxprError::Source)?,
+        )),
+    ))
+}

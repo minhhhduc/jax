@@ -8,9 +8,9 @@ use num_bigint::BigInt;
 use jax::_src::ad_checkpoint::{
     PolicyCall, checkpoint_name, checkpoint_name_fwd, dots_saveable,
     dots_with_no_batch_dims_saveable, everything_saveable, install_name_rules, name_p,
-    nothing_saveable, offload_dot_with_no_batch_dims, save_and_offload_only_these_names,
-    save_any_names_but_these, save_from_both_policies, save_only_these_names,
-    try_save_from_both_policies,
+    nothing_saveable, offload_dot_with_no_batch_dims, remat_partial_eval_custom_params_updater,
+    save_and_offload_only_these_names, save_any_names_but_these, save_from_both_policies,
+    save_only_these_names, try_save_from_both_policies,
 };
 use jax::_src::core::{
     AbstractValueRef, CoreIrValue, JaxprParams, PrimitiveRef, ShapedArray, primitive,
@@ -351,4 +351,73 @@ fn remat_primitive_exposes_jaxpr_avals_and_runs_the_jaxpr() {
         jax::_src::host_array::HostStorage::F32(values) => assert_eq!(values, &vec![9.0]),
         other => panic!("expected f32 storage, got {other:?}"),
     }
+}
+
+#[test]
+fn remat_params_updater_partitions_prevent_cse_and_marks_staged() {
+    let flags: CoreIrValue = Arc::new(PyTreeTuple(vec![
+        Arc::new(true) as CoreIrValue,
+        Arc::new(false) as CoreIrValue,
+        Arc::new(true) as CoreIrValue,
+    ]));
+    let known = params(vec![
+        ("jaxpr", Arc::new(0_u8) as CoreIrValue),
+        ("prevent_cse", flags.clone()),
+    ]);
+    let staged = params(vec![
+        ("jaxpr", Arc::new(1_u8) as CoreIrValue),
+        ("prevent_cse", flags),
+    ]);
+    let (known, staged) = remat_partial_eval_custom_params_updater(
+        &[false, true, false],
+        &[true, true, false],
+        &[false, false, false],
+        &[true, true, true],
+        0,
+        known,
+        staged,
+    )
+    .unwrap();
+    let known_flags = known.read().unwrap().get("prevent_cse").unwrap().clone();
+    let known_flags = known_flags.downcast_ref::<PyTreeTuple>().unwrap();
+    assert_eq!(known_flags.0.len(), 2);
+    assert_eq!(known_flags.0[0].downcast_ref::<bool>(), Some(&true));
+    assert_eq!(known_flags.0[1].downcast_ref::<bool>(), Some(&true));
+    let staged_flags = staged.read().unwrap().get("prevent_cse").unwrap().clone();
+    let staged_flags = staged_flags.downcast_ref::<PyTreeTuple>().unwrap();
+    assert_eq!(staged_flags.0.len(), 2);
+    assert_eq!(staged_flags.0[0].downcast_ref::<bool>(), Some(&true));
+    assert_eq!(staged_flags.0[1].downcast_ref::<bool>(), Some(&false));
+    let differentiated = staged
+        .read()
+        .unwrap()
+        .get("differentiated")
+        .cloned()
+        .unwrap();
+    assert_eq!(differentiated.downcast_ref::<bool>(), Some(&true));
+
+    // A boolean prevent_cse passes through unchanged and still marks staged.
+    let known = params(vec![("prevent_cse", Arc::new(true) as CoreIrValue)]);
+    let staged = params(vec![("prevent_cse", Arc::new(true) as CoreIrValue)]);
+    let (known, staged) =
+        remat_partial_eval_custom_params_updater(&[true], &[true], &[], &[], 0, known, staged)
+            .unwrap();
+    assert_eq!(
+        known
+            .read()
+            .unwrap()
+            .get("prevent_cse")
+            .unwrap()
+            .downcast_ref::<bool>(),
+        Some(&true)
+    );
+    assert_eq!(
+        staged
+            .read()
+            .unwrap()
+            .get("differentiated")
+            .unwrap()
+            .downcast_ref::<bool>(),
+        Some(&true)
+    );
 }
