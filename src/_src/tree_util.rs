@@ -332,6 +332,7 @@ pub type UnflattenFn = Arc<
 struct CustomNodeRegistration {
     type_name: String,
     flatten: FlattenFn,
+    flatten_full: Option<FlattenFn>,
     flatten_with_keys: Option<FlattenWithKeysFn>,
     unflatten: UnflattenFn,
     dataclass: bool,
@@ -534,11 +535,13 @@ impl PyTreeRegistry {
             .contains_key(&type_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn register_node(
         &self,
         type_id: TypeId,
         type_name: impl Into<String>,
         flatten: FlattenFn,
+        flatten_full: Option<FlattenFn>,
         unflatten: UnflattenFn,
         flatten_with_keys: Option<FlattenWithKeysFn>,
         dataclass: bool,
@@ -546,6 +549,7 @@ impl PyTreeRegistry {
         let reg = CustomNodeRegistration {
             type_name: type_name.into(),
             flatten,
+            flatten_full,
             flatten_with_keys,
             unflatten,
             dataclass,
@@ -580,6 +584,7 @@ impl PyTreeRegistry {
         &self,
         value: &PyTreeValue,
         with_keys: bool,
+        full: bool,
     ) -> Result<Option<FlattenedLevel>, SourceError> {
         ensure_pytree_class_registrations()?;
         let any_ref: &dyn Any = &**value;
@@ -711,7 +716,12 @@ impl PyTreeRegistry {
                     }
                 }
             } else {
-                let (children, aux) = (reg.flatten)(value)?;
+                let flatten = if full {
+                    reg.flatten_full.as_ref().unwrap_or(&reg.flatten)
+                } else {
+                    &reg.flatten
+                };
+                let (children, aux) = flatten(value)?;
                 let pairs = children
                     .into_iter()
                     .enumerate()
@@ -744,7 +754,7 @@ impl PyTreeRegistry {
         tree: &PyTreeValue,
     ) -> Result<Option<(Vec<PyTreeValue>, PyTreeAuxValue)>, SourceError> {
         Ok(self
-            .try_flatten_node(tree, false)?
+            .try_flatten_node(tree, false, false)?
             .map(|(_, _, pairs, aux)| (pairs.into_iter().map(|(_, v)| v).collect(), aux)))
     }
 
@@ -753,7 +763,7 @@ impl PyTreeRegistry {
         tree: &PyTreeValue,
     ) -> Result<Option<(Vec<KeyLeafPair>, PyTreeAuxValue)>, SourceError> {
         Ok(self
-            .try_flatten_node(tree, true)?
+            .try_flatten_node(tree, true, false)?
             .map(|(_, _, pairs, aux)| (pairs, aux)))
     }
 
@@ -849,7 +859,7 @@ impl PyTreeRegistry {
             return Ok((1, 1));
         }
 
-        match self.try_flatten_node(tree, key_leaves.is_some())? {
+        match self.try_flatten_node(tree, key_leaves.is_some(), true)? {
             None => {
                 if let Some(kl) = key_leaves.as_deref_mut() {
                     kl.push((key_path.clone(), Arc::clone(tree)));
@@ -1099,7 +1109,7 @@ impl PyTreeDef {
             out.push(Arc::clone(tree));
             return Ok(());
         }
-        let Some((kind, _, pairs, aux)) = self.registry.try_flatten_node(tree, false)? else {
+        let Some((kind, _, pairs, aux)) = self.registry.try_flatten_node(tree, false, true)? else {
             return Err(SourceError::new(
                 SourceErrorClass::ValueError,
                 format!("Expected PyTree node {:?}, got leaf", root.kind),
@@ -1313,7 +1323,9 @@ fn register_pytree_node_kind(
     type_id: TypeId,
     type_name: String,
     flatten: FlattenFn,
+    flatten_full: Option<FlattenFn>,
     unflatten: UnflattenFn,
+
     flatten_with_keys: Option<FlattenWithKeysFn>,
     dataclass: bool,
 ) -> Result<(), SourceError> {
@@ -1338,6 +1350,7 @@ fn register_pytree_node_kind(
             type_id,
             type_name.clone(),
             Arc::clone(&flatten),
+            flatten_full.as_ref().map(Arc::clone),
             Arc::clone(&unflatten),
             flatten_with_keys.clone(),
             dataclass,
@@ -1357,6 +1370,7 @@ pub fn register_pytree_node(
         type_id,
         type_name.into(),
         flatten,
+        None,
         unflatten,
         flatten_with_keys,
         false,
@@ -1532,6 +1546,41 @@ where
         }
         Ok((children, PyTreeAuxValue::new(PyTreeDataclassAux { meta })))
     });
+    let full_meta_fields = meta_fields.clone();
+    let full_data_fields = data_fields.clone();
+    let flatten_full: FlattenFn = Arc::new(move |value| {
+        let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "pytree dataclass type mismatch",
+            )
+        })?;
+        let mut meta = Vec::with_capacity(full_meta_fields.len());
+        for field in &full_meta_fields {
+            match typed.dataclass_get_field(field)? {
+                PyTreeDataclassFieldValue::Meta(value) => meta.push((field.clone(), value)),
+                PyTreeDataclassFieldValue::Data(_) => {
+                    return Err(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        format!("dataclass field `{field}` is not a metadata field"),
+                    ));
+                }
+            }
+        }
+        let mut children = Vec::with_capacity(full_data_fields.len());
+        for field in &full_data_fields {
+            match typed.dataclass_get_field(field)? {
+                PyTreeDataclassFieldValue::Data(child) => children.push(child),
+                PyTreeDataclassFieldValue::Meta(_) => {
+                    return Err(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        format!("dataclass field `{field}` is not a data field"),
+                    ));
+                }
+            }
+        }
+        Ok((children, PyTreeAuxValue::new(PyTreeDataclassAux { meta })))
+    });
     let unflatten_meta_fields = meta_fields.clone();
     let unflatten_data_fields = data_fields.clone();
     let unflatten: UnflattenFn = Arc::new(move |aux, children| {
@@ -1582,6 +1631,7 @@ where
         TypeId::of::<T>(),
         class.descriptor().display_name().to_owned(),
         flatten,
+        Some(flatten_full),
         unflatten,
         None,
         true,
