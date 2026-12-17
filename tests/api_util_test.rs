@@ -6,6 +6,7 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use jax::_src::api_util::{
+    _assert_no_intersection, _non_static_arg_names, _validate_argnames, _validate_argnums,
     FunctionSignature, HashableWithStrictTypeEquality, InternalFloatingPointError, ParameterKind,
     ParameterSpec, WrapHashably, api_hook, argnums_partial, argnums_partial2, debug_info,
     donation_vector, ensure_inbounds, ensure_index_tuple, ensure_str_tuple, flat_out_axes,
@@ -15,6 +16,7 @@ use jax::_src::api_util::{
 use jax::_src::core::{CoreIrValue, JaxprTuple, SourceErrorClass};
 use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
 use jax::_src::tree_util::{PyTreeDef, PyTreeDict, PyTreeNone, PyTreeTuple, tree_flatten};
+use num_bigint::BigInt;
 
 fn hash_of<T: Hash>(v: &T) -> u64 {
     let mut h = DefaultHasher::new();
@@ -329,4 +331,191 @@ fn donation_and_axes_and_signature_helpers_work() {
     assert_eq!(api_hook(42, "jit"), 42);
     let fp_err = InternalFloatingPointError::new("nan", "f32");
     assert!(fp_err.to_string().contains("nan"));
+}
+
+#[test]
+fn source_arg_validation_preserves_bigint_bounds_sets_and_macros() {
+    let fixed = FunctionSignature::new(vec![
+        ParameterSpec::new("pos_only", ParameterKind::PositionalOnly),
+        ParameterSpec::new("value", ParameterKind::PositionalOrKeyword),
+    ]);
+    let huge = BigInt::from(1_u8) << 200_usize;
+    let error =
+        _validate_argnums(&fixed, std::slice::from_ref(&huge), "static_argnums").unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        error.message,
+        format!(
+            "Jitted function has static_argnums=({},), but only accepts 2 positional arguments.",
+            huge
+        )
+    );
+    let macro_error = jax::macros::_src::api_util::_validate_argnums!(
+        &fixed,
+        std::slice::from_ref(&huge),
+        "static_argnums"
+    )
+    .unwrap_err();
+    assert_eq!(macro_error.message, error.message);
+
+    let varargs = FunctionSignature::new(vec![ParameterSpec::new(
+        "args",
+        ParameterKind::VarPositional,
+    )]);
+    let too_many_digits = BigInt::from(10_u8).pow(4300_u32);
+    let digit_limit = _validate_argnums(
+        &fixed,
+        std::slice::from_ref(&too_many_digits),
+        "static_argnums",
+    )
+    .unwrap_err();
+    assert_eq!(digit_limit.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        digit_limit.message,
+        "Exceeds the limit (4300 digits) for integer string conversion; use sys.set_int_max_str_digits() to increase the limit"
+    );
+    _validate_argnums(
+        &varargs,
+        std::slice::from_ref(&too_many_digits),
+        "donate_argnums",
+    )
+    .unwrap();
+
+    let positional_error = _validate_argnames(
+        &FunctionSignature::new(vec![
+            ParameterSpec::new("pos_only", ParameterKind::PositionalOnly),
+            ParameterSpec::new("kwargs", ParameterKind::VarKeyword),
+        ]),
+        &["pos_only".to_owned(), "pos_only".to_owned()],
+        "static_argnames",
+    )
+    .unwrap_err();
+    assert_eq!(
+        positional_error.message,
+        "Jitted function has invalid argnames {'pos_only'} in static_argnames. These are positional-only"
+    );
+    let positional_macro_error = jax::macros::_src::api_util::_validate_argnames!(
+        &FunctionSignature::new(vec![
+            ParameterSpec::new("pos_only", ParameterKind::PositionalOnly),
+            ParameterSpec::new("kwargs", ParameterKind::VarKeyword),
+        ]),
+        &["pos_only".to_owned(), "pos_only".to_owned()],
+        "static_argnames"
+    )
+    .unwrap_err();
+    assert_eq!(positional_macro_error.message, positional_error.message);
+
+    let static_names = vec!["x".to_owned(), "x".to_owned()];
+    let donate_names = vec!["x".to_owned(), "x".to_owned(), "y".to_owned()];
+    let intersection = _assert_no_intersection(&static_names, &donate_names).unwrap_err();
+    assert_eq!(
+        intersection.message,
+        "static_argnames and donate_argnames cannot intersect. Argument names {'x'} appear in both static_argnames and donate_argnames"
+    );
+    let intersection_macro =
+        jax::macros::_src::api_util::_assert_no_intersection!(&static_names, &donate_names)
+            .unwrap_err();
+    assert_eq!(intersection_macro.message, intersection.message);
+
+    let min_error = resolve_argnums(
+        "min_fn",
+        Some(&fixed),
+        Some(&[isize::MIN]),
+        None,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(min_error.message.contains("donate_argnums"));
+}
+
+#[test]
+fn non_static_arg_names_bind_or_fallback_in_source_order() {
+    let signature = FunctionSignature::new(vec![
+        ParameterSpec::new("pos_only", ParameterKind::PositionalOnly),
+        ParameterSpec::new("x", ParameterKind::PositionalOrKeyword),
+        ParameterSpec::new("y", ParameterKind::PositionalOrKeyword).with_default(true),
+        ParameterSpec::new("args", ParameterKind::VarPositional),
+        ParameterSpec::new("kw_only", ParameterKind::KeywordOnly).with_default(true),
+        ParameterSpec::new("kwargs", ParameterKind::VarKeyword),
+    ]);
+    let mut kwargs = IndexMap::new();
+    kwargs.insert("kw_only".to_owned(), Arc::new(4_i64) as CoreIrValue);
+    kwargs.insert("extra".to_owned(), Arc::new(5_i64) as CoreIrValue);
+    let args = vec![
+        Arc::new(1_i64) as CoreIrValue,
+        Arc::new(2_i64) as CoreIrValue,
+        Arc::new(3_i64) as CoreIrValue,
+    ];
+    let static_argnums = vec![BigInt::from(0_u8)];
+    let names = _non_static_arg_names(
+        Some(&signature),
+        &args,
+        &kwargs,
+        &static_argnums,
+        &["extra".to_owned()],
+    )
+    .unwrap();
+    assert_eq!(names, vec!["x", "y", "kw_only"]);
+    let macro_names = jax::macros::_src::api_util::_non_static_arg_names!(
+        Some(&signature),
+        &args,
+        &kwargs,
+        &static_argnums,
+        &["extra".to_owned()],
+    )
+    .unwrap();
+    assert_eq!(macro_names, names);
+
+    // Duplicate positional+keyword binding and missing required parameters
+    // both use the source fallback names.
+    let mut duplicate = IndexMap::new();
+    duplicate.insert("x".to_owned(), Arc::new(9_i64) as CoreIrValue);
+    let duplicate_names =
+        _non_static_arg_names(Some(&signature), &args[..2], &duplicate, &[], &[]).unwrap();
+    assert_eq!(duplicate_names, vec!["args[0]", "args[1]", "kwargs['x']"]);
+    let missing_names =
+        _non_static_arg_names(Some(&signature), &args[..1], &IndexMap::new(), &[], &[]).unwrap();
+    assert_eq!(missing_names, vec!["args[0]"]);
+
+    // A positional-only name captured by **kwargs follows the literal source
+    // post-binding ordering: the keyword entry is rendered as the parameter
+    // name, not as kwargs['pos_only'].
+    let positional_only = FunctionSignature::new(vec![
+        ParameterSpec::new("pos_only", ParameterKind::PositionalOnly),
+        ParameterSpec::new("kwargs", ParameterKind::VarKeyword),
+    ]);
+    let mut same_name = IndexMap::new();
+    same_name.insert("pos_only".to_owned(), Arc::new(2_i64) as CoreIrValue);
+    let same_name_names =
+        _non_static_arg_names(Some(&positional_only), &args[..1], &same_name, &[], &[]).unwrap();
+    assert_eq!(same_name_names, vec!["pos_only"]);
+
+    // The source comprehension also omits a bound *args tuple when its
+    // parameter name is present among the actual **kwargs keys.
+    let variadic = FunctionSignature::new(vec![
+        ParameterSpec::new("args", ParameterKind::VarPositional),
+        ParameterSpec::new("kwargs", ParameterKind::VarKeyword),
+    ]);
+    let mut variadic_kwargs = IndexMap::new();
+    variadic_kwargs.insert("args".to_owned(), Arc::new(2_i64) as CoreIrValue);
+    let variadic_names =
+        _non_static_arg_names(Some(&variadic), &args[..1], &variadic_kwargs, &[], &[]).unwrap();
+    assert_eq!(variadic_names, vec!["args"]);
+
+    let positional_default = FunctionSignature::new(vec![
+        ParameterSpec::new("x", ParameterKind::PositionalOnly).with_default(true),
+        ParameterSpec::new("rest", ParameterKind::VarKeyword),
+    ]);
+    let mut positional_as_keyword = IndexMap::new();
+    positional_as_keyword.insert("x".to_owned(), Arc::new(2_i64) as CoreIrValue);
+    let positional_default_names = _non_static_arg_names(
+        Some(&positional_default),
+        &[],
+        &positional_as_keyword,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(positional_default_names, vec!["kwargs['x']"]);
 }

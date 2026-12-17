@@ -3000,6 +3000,270 @@ where
         export_deserialize_expired_versions,
     })
 }
+/// The source configuration declarations from captured-constant diagnostics
+/// through random seed offsets. They are registered in source order.
+pub struct DebugStates<P: NativeConfigProvider> {
+    pub captured_constants_warn_bytes: State<P>,
+    pub captured_constants_report_frames: State<P>,
+    pub raise_on_ppermute_sort_diff: State<P>,
+    pub debug_leaked_clients_on_clear_backends: State<P>,
+    pub debug_nans: State<P>,
+    pub debug_infs: State<P>,
+    pub log_compiles: State<P>,
+    pub explain_cache_misses: State<P>,
+    pub log_checkpoint_residuals: State<P>,
+    pub scan3: State<P>,
+    pub remat3: State<P>,
+    pub custom_vjp3: State<P>,
+    pub custom_jvp3: State<P>,
+    pub remat_barrier_no_cotangents: State<P>,
+    pub distributed_debug: State<P>,
+    pub random_seed_offset: State<P>,
+}
+
+pub fn register_debug_states<P>(config: &Config<P>) -> Result<DebugStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool> + SourceTruthiness + From<BigInt> + SourceNumericValue,
+{
+    register_debug_states_from(config, |name| std::env::var(name).ok())
+}
+
+pub fn register_debug_states_from<P>(
+    config: &Config<P>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<DebugStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool> + SourceTruthiness + From<BigInt> + SourceNumericValue,
+{
+    let captured_constants_warn_bytes = int_state(
+        config,
+        "jax_captured_constants_warn_bytes",
+        BigInt::from(2_000_000_000_i64),
+        concat!(
+            "The number of bytes of parameters that may be captured as constants ",
+            "before a warning is issued. Defaults to approximately 2GB. ",
+            "Set to -1 to disable issuing a warning."
+        ),
+        &lookup,
+        IntStateOptions::default(),
+    )?;
+    let captured_constants_report_frames = int_state(
+        config,
+        "jax_captured_constants_report_frames",
+        BigInt::from(0),
+        concat!(
+            "The number of stack frames reported for each captured constant ",
+            "indicating the file and operation where the constant was captured. ",
+            "Set to -1 to print the complete set of frames, or 0 to disable. ",
+            "N.b. the report is only generated if the total amount of captured ",
+            "constants exceeds `jax_captured_constants_warn_bytes`, as it is expensive ",
+            "to generate the report."
+        ),
+        &lookup,
+        IntStateOptions::default(),
+    )?;
+    let raise_on_ppermute_sort_diff = bool_state(
+        config,
+        "jax_raise_on_ppermute_sort_diff",
+        true,
+        concat!(
+            "Raises an error if ppermute axis_name are not in the same order as the",
+            " mesh axis_names because it leads to wrong answers."
+        ),
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let debug_leaked_clients_on_clear_backends = bool_state(
+        config,
+        "jax_debug_leaked_clients_on_clear_backends",
+        false,
+        "Check that clear_backends actually clears the backends.",
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let debug_nans = bool_state(
+        config,
+        "jax_debug_nans",
+        false,
+        concat!(
+            "Add nan checks to every operation. When a nan is detected on the ",
+            "output of a jit-compiled computation, call into the un-compiled ",
+            "version in an attempt to more precisely identify the operation ",
+            "which produced the nan."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let debug_infs = bool_state(
+        config,
+        "jax_debug_infs",
+        false,
+        concat!(
+            "Add inf checks to every operation. When an inf is detected on the ",
+            "output of a jit-compiled computation, call into the un-compiled ",
+            "version in an attempt to more precisely identify the operation ",
+            "which produced the inf."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let log_compiles = bool_state(
+        config,
+        "jax_log_compiles",
+        false,
+        concat!(
+            "Log a message each time `jit` or `pmap` compiles an XLA computation.",
+            " Logging is performed with `logging`. When this option is set, the log",
+            " level is WARNING; otherwise the level is DEBUG.\n\nSee",
+            " https://docs.jax.dev/en/latest/201/slow-compilation.html",
+            " for more details."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let explain_cache_misses = bool_state(
+        config,
+        "jax_explain_cache_misses",
+        false,
+        concat!(
+            "Each time there is a miss on one of the main caches (e.g. the tracing",
+            " cache), log an explanation. Logging is performed with `logging`. When",
+            " this option is set, the log level is WARNING; otherwise the level is",
+            " DEBUG.\n\nSee https://docs.jax.dev/en/latest/201/slow-compilation.html",
+            " for more details."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let log_checkpoint_residuals = bool_state(
+        config,
+        "jax_log_checkpoint_residuals",
+        false,
+        concat!(
+            "Log a message every time jax.checkpoint (aka jax.remat) is ",
+            "partially evaluated (e.g. for autodiff), printing what residuals ",
+            "are saved."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let scan3 = bool_state(
+        config,
+        "jax_scan3",
+        false,
+        "If True, embrace the future of loops.",
+        &lookup,
+        BoolStateOptions {
+            upgrade: true,
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let remat3 = bool_state(
+        config,
+        "jax_remat3",
+        false,
+        "If True, embrace the future of remat.",
+        &lookup,
+        BoolStateOptions {
+            upgrade: true,
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let custom_vjp3 = bool_state(
+        config,
+        "jax_custom_vjp3",
+        false,
+        "If True, embrace the future of custom autodiff rules.",
+        &lookup,
+        BoolStateOptions {
+            upgrade: true,
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let custom_jvp3 = bool_state(
+        config,
+        "jax_custom_jvp3",
+        false,
+        "If True, embrace the future of custom autodiff rules.",
+        &lookup,
+        BoolStateOptions {
+            upgrade: true,
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let remat_barrier_no_cotangents = bool_state(
+        config,
+        "jax_remat_barrier_no_cotangents",
+        false,
+        concat!(
+            "If True, embrace the future of remat CSE-prevention barriers, ",
+            "which do not pin cotangents."
+        ),
+        &lookup,
+        BoolStateOptions {
+            upgrade: true,
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let distributed_debug = bool_state(
+        config,
+        "jax_distributed_debug",
+        false,
+        concat!(
+            "Enable logging useful for debugging multi-process distributed ",
+            "computations. Logging is performed with `logging` at WARNING ",
+            "level."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let random_seed_offset = int_state(
+        config,
+        "jax_random_seed_offset",
+        BigInt::from(0),
+        "Offset to all random seeds (e.g. argument to jax.random.key()).",
+        &lookup,
+        IntStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    Ok(DebugStates {
+        captured_constants_warn_bytes,
+        captured_constants_report_frames,
+        raise_on_ppermute_sort_diff,
+        debug_leaked_clients_on_clear_backends,
+        debug_nans,
+        debug_infs,
+        log_compiles,
+        explain_cache_misses,
+        log_checkpoint_residuals,
+        scan3,
+        remat3,
+        custom_vjp3,
+        custom_jvp3,
+        remat_barrier_no_cotangents,
+        distributed_debug,
+        random_seed_offset,
+    })
+}
 pub fn register_check_states<P>(config: &Config<P>) -> Result<CheckStates<P>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
