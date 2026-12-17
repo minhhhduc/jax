@@ -3,6 +3,7 @@ pub extern crate inventory;
 extern crate self as jax;
 pub mod _src;
 pub mod experimental;
+pub mod extend;
 pub mod macros;
 pub mod monitoring;
 pub mod numpy;
