@@ -25,8 +25,8 @@ use jax::_src::config::{
     optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
     optional_string_state_value, parse_bool_value, register_additional_states_from,
     register_compilation_cache_states_from, register_error_checking_states_from,
-    register_initial_states_from, register_prng_states_from, register_runtime_states_from,
-    string_flag, string_state, string_state_parser,
+    register_initial_states_from, register_numpy_states_from, register_prng_states_from,
+    register_runtime_states_from, string_flag, string_state, string_state_parser,
 };
 use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
@@ -2151,4 +2151,64 @@ fn native_error_and_runtime_state_groups_preserve_order_metadata_and_errors() {
             .typed_value::<bool>()
             .unwrap()
     );
+}
+
+#[test]
+fn native_numpy_states_preserve_optional_precision_and_metadata() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let config = Config::new(provider);
+    let states = register_numpy_states_from(&config, |name| {
+        (name == "JAX_DEFAULT_MATMUL_PRECISION").then(|| "high".to_owned())
+    })
+    .expect("NumPy states should register");
+    assert_eq!(
+        states.numpy_rank_promotion.typed_value::<String>().unwrap(),
+        "allow"
+    );
+    assert!(states.auto_pcast.typed_value::<bool>().unwrap());
+    assert_eq!(
+        states
+            .default_matmul_precision
+            .typed_value::<String>()
+            .unwrap(),
+        "high"
+    );
+    assert_eq!(
+        config.jit_config_names().unwrap(),
+        [
+            "jax_numpy_rank_promotion",
+            "jax_auto_pcast",
+            "jax_default_matmul_precision",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        config.trace_context_names().unwrap(),
+        config.jit_config_names().unwrap()
+    );
+    assert!(config.jaxpr_eqn_ctx_names().unwrap().is_empty());
+
+    let none_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let none_config = Config::new(Arc::clone(&none_provider));
+    let none_states = register_numpy_states_from(&none_config, |_| None)
+        .expect("optional precision default should register");
+    assert!(none_provider.is_none(&none_states.default_matmul_precision.value().unwrap()));
+
+    let macro_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let macro_config = Config::new(macro_provider);
+    let macro_states =
+        jax::macros::_src::config::register_numpy_states_from!(&macro_config, |_| None,)
+            .expect("NumPy macro should forward to shared registration");
+    assert!(macro_states.auto_pcast.typed_value::<bool>().unwrap());
 }

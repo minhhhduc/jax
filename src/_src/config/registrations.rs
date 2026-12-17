@@ -490,6 +490,127 @@ where
     })
 }
 
+/// NumPy promotion and matrix-multiplication precision declarations.
+pub struct NumpyStates<P: NativeConfigProvider> {
+    pub numpy_rank_promotion: State<P>,
+    pub auto_pcast: State<P>,
+    pub default_matmul_precision: State<P>,
+}
+
+pub fn register_numpy_states<P>(config: &Config<P>) -> Result<NumpyStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool>
+        + SourceTruthiness
+        + From<String>
+        + SourceStringStateValue
+        + SourceOptionalStringStateValue,
+{
+    register_numpy_states_from(config, |name| std::env::var(name).ok())
+}
+
+pub fn register_numpy_states_from<P>(
+    config: &Config<P>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<NumpyStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool>
+        + SourceTruthiness
+        + From<String>
+        + SourceStringStateValue
+        + SourceOptionalStringStateValue,
+{
+    let numpy_rank_promotion = enum_state_values(
+        config,
+        "jax_numpy_rank_promotion",
+        vec!["allow".to_owned(), "warn".to_owned(), "raise".to_owned()],
+        "allow".to_owned(),
+        concat!(
+            "Control NumPy-style automatic rank promotion broadcasting ",
+            "(\"allow\", \"warn\", or \"raise\")."
+        ),
+        &lookup,
+        EnumStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let auto_pcast = bool_state(
+        config,
+        "jax_auto_pcast",
+        true,
+        "If True, automatically insert `pvary` to match VMAs on simple ops.",
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let default_matmul_precision = optional_enum_state_values(
+        config,
+        "jax_default_matmul_precision",
+        vec![
+            "default".to_owned(),
+            "high".to_owned(),
+            "highest".to_owned(),
+            "bfloat16".to_owned(),
+            "tensorfloat32".to_owned(),
+            "float32".to_owned(),
+            "ANY_F8_ANY_F8_F32".to_owned(),
+            "ANY_F8_ANY_F8_F32_FAST_ACCUM".to_owned(),
+            "ANY_F8_ANY_F8_ANY".to_owned(),
+            "ANY_F8_ANY_F8_ANY_FAST_ACCUM".to_owned(),
+            "F16_F16_F16".to_owned(),
+            "F16_F16_F32".to_owned(),
+            "BF16_BF16_BF16".to_owned(),
+            "BF16_BF16_F32".to_owned(),
+            "BF16_BF16_F32_X3".to_owned(),
+            "BF16_BF16_F32_X6".to_owned(),
+            "BF16_BF16_F32_X9".to_owned(),
+            "F8E4M3FN_F8E4M3FN_F32_X3".to_owned(),
+            "F8E4M3FN_F8E4M3FN_F32_X4".to_owned(),
+            "TF32_TF32_F32".to_owned(),
+            "TF32_TF32_F32_X3".to_owned(),
+            "F32_F32_F32".to_owned(),
+            "F64_F64_F64".to_owned(),
+        ],
+        None,
+        concat!(
+            "Control the default matmul and conv precision for 32bit inputs.\n\n",
+            "Some platforms, like TPU, offer configurable precision levels for ",
+            "matrix multiplication and convolution computations, trading off ",
+            "accuracy for speed. The precision can be controlled for each ",
+            "operation; for example, see the :func:`jax.lax.conv_general_dilated` ",
+            "and :func:`jax.lax.dot` docstrings. But it can be useful to control ",
+            "the default behavior obtained when an operation is not given a ",
+            "specific precision.\n\n",
+            "This option can be used to control the default precision ",
+            "level for computations involved in matrix multiplication and ",
+            "convolution on 32bit inputs. The levels roughly describe the ",
+            "precision at which scalar products are computed. The 'bfloat16' ",
+            "option is the fastest and least precise; 'float32' is similar to ",
+            "full float32 precision; 'tensorfloat32' is intermediate.\n\n",
+            "This parameter can also be used to specify an accumulation ",
+            "\"algorithm\" for functions that perform matrix multiplications, like ",
+            ":func:`jax.lax.dot`. To specify an algorithm, set this option to ",
+            "the name of a :class:`~jax.lax.DotAlgorithmPreset`.\n\n"
+        ),
+        &lookup,
+        OptionalEnumStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    Ok(NumpyStates {
+        numpy_rank_promotion,
+        auto_pcast,
+        default_matmul_precision,
+    })
+}
 /// Runtime and lowering configuration declarations from `allow_f16_reductions`
 /// through `jax_xla_profile_version`, registered in source order.
 pub struct RuntimeStates<P: NativeConfigProvider> {
