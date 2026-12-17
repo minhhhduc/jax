@@ -2737,3 +2737,137 @@ pub fn iota(
         ]),
     )
 }
+
+// ---------------------------------------------------------------------------
+// argmin / argmax
+// ---------------------------------------------------------------------------
+
+fn argminmax_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+    name: &str,
+) -> Result<AbstractValueRef, super::super::core::SourceError> {
+    let axes = param_ints(params, "axes")?.ok_or_else(|| {
+        super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!("{name} requires axes"),
+        )
+    })?;
+    if axes.len() != 1 {
+        return Err(super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!("{name} requires exactly one axis"),
+        ));
+    }
+    let index_dtype = param_dtype(params, "index_dtype")?.ok_or_else(|| {
+        super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!("{name} requires index_dtype"),
+        )
+    })?;
+    if !matches!(
+        index_dtype.kind(),
+        DTypeKind::SignedInteger | DTypeKind::UnsignedInteger
+    ) {
+        return Err(super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!("index_dtype must be an integer type, but got {index_dtype}"),
+        ));
+    }
+    let cmp = operand_comparison(avals[0])?;
+    let axis = usize::try_from(axes[0].clone()).map_err(|_| {
+        super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!("Invalid axis {} for operand shape {:?}", axes[0], cmp.shape),
+        )
+    })?;
+    if axis >= cmp.shape.len() {
+        return Err(super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!("Invalid axis {axis} for operand shape {:?}", cmp.shape),
+        ));
+    }
+    if cmp.shape[axis] < BigInt::from(1) {
+        return Err(super::super::core::SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "argmin and argmax require non-empty reduced dimension. operand.shape={:?} axis={axis}",
+                cmp.shape
+            ),
+        ));
+    }
+    let mut out_shape = cmp.shape.clone();
+    out_shape.remove(axis);
+    Ok(AbstractValueRef::new(super::super::core::ShapedArray::new(
+        out_shape,
+        index_dtype,
+        false,
+    )))
+}
+
+macro_rules! argminmax_primitive {
+    ($getter:ident, $static:ident, $name:literal) => {
+        pub fn $getter() -> &'static PrimitiveRef {
+            static $static: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+                let primitive = Primitive::new($name);
+                primitive.def_abstract_eval(Arc::new(|args, params| {
+                    let avals: Vec<&AbstractValueRef> = args
+                        .iter()
+                        .map(|arg| {
+                            arg.downcast_ref::<AbstractValueRef>().ok_or_else(|| {
+                                CoreIrError::Source(super::super::core::SourceError::new(
+                                    super::super::core::SourceErrorClass::TypeError,
+                                    concat!($name, " requires operand avals"),
+                                ))
+                            })
+                        })
+                        .collect::<Result<_, _>>()?;
+                    let out = argminmax_abstract_eval(&avals, params, $name)
+                        .map_err(CoreIrError::Source)?;
+                    Ok(Arc::new(out) as CoreIrValue)
+                }));
+                PrimitiveRef::new(primitive)
+            });
+            &$static
+        }
+    };
+}
+
+argminmax_primitive!(argmin_p, ARGMIN_P, "argmin");
+argminmax_primitive!(argmax_p, ARGMAX_P, "argmax");
+
+fn index_dtype_value(dtype: DType) -> super::super::core::CoreIrValue {
+    Arc::new(dtype) as super::super::core::CoreIrValue
+}
+
+/// `lax.argmax`.
+pub fn argmax(
+    operand: &super::super::core::CoreIrValue,
+    axis: isize,
+    index_dtype: DType,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let params = host_params(vec![
+        ("axes", signed(&[axis])),
+        ("index_dtype", index_dtype_value(index_dtype)),
+    ]);
+    let operand_aval = host_aval(operand)?;
+    argminmax_abstract_eval(&[&operand_aval], &params, "argmax")
+        .map_err(super::super::core::CoreIrError::Source)?;
+    bind_host(argmax_p(), std::slice::from_ref(operand), params)
+}
+
+/// `lax.argmin`.
+pub fn argmin(
+    operand: &super::super::core::CoreIrValue,
+    axis: isize,
+    index_dtype: DType,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let params = host_params(vec![
+        ("axes", signed(&[axis])),
+        ("index_dtype", index_dtype_value(index_dtype)),
+    ]);
+    let operand_aval = host_aval(operand)?;
+    argminmax_abstract_eval(&[&operand_aval], &params, "argmin")
+        .map_err(super::super::core::CoreIrError::Source)?;
+    bind_host(argmin_p(), std::slice::from_ref(operand), params)
+}

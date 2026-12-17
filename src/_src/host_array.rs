@@ -1796,6 +1796,56 @@ fn numpy_float_sign(value: f64) -> f64 {
         0.0
     }
 }
+/// Arg-reduction kind for [`HostArray::argreduce`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum ArgReduceOp {
+    Max,
+    Min,
+}
+
+fn is_nan_num(value: Num) -> bool {
+    match value {
+        Num::F(inner) => inner.is_nan(),
+        Num::C(re, im) => re.is_nan() || im.is_nan(),
+        Num::I(_) | Num::U(_) => false,
+    }
+}
+
+fn compare_nums(left: Num, right: Num) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    fn float(value: Num) -> f64 {
+        match value {
+            Num::I(inner) => inner as f64,
+            Num::U(inner) => inner as f64,
+            Num::F(inner) => inner,
+            Num::C(re, _) => re,
+        }
+    }
+    let left_float = matches!(left, Num::F(_) | Num::C(..));
+    let right_float = matches!(right, Num::F(_) | Num::C(..));
+    let left_value = float(left);
+    let right_value = float(right);
+    if left_value.is_nan() || right_value.is_nan() {
+        // NaN sorts above every value, and equal NaNs keep the first index.
+        return match (left_value.is_nan(), right_value.is_nan()) {
+            (true, false) => Ordering::Greater,
+            (false, true) => Ordering::Less,
+            _ => Ordering::Equal,
+        };
+    }
+    if left_float || right_float {
+        left_value.total_cmp(&right_value)
+    } else {
+        match (left, right) {
+            (Num::I(lhs), Num::I(rhs)) => lhs.cmp(&rhs),
+            (Num::U(lhs), Num::U(rhs)) => lhs.cmp(&rhs),
+            (Num::I(lhs), Num::U(rhs)) => lhs.cmp(&i128::try_from(rhs).unwrap_or(i128::MAX)),
+            (Num::U(lhs), Num::I(rhs)) => i128::try_from(lhs).unwrap_or(i128::MAX).cmp(&rhs),
+            _ => Ordering::Equal,
+        }
+    }
+}
+
 /// Reduction operations implemented by the host-array layer.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ReduceOp {
@@ -2267,6 +2317,69 @@ impl HostArray {
             source_indices.push(source);
         }
         let storage = gather_storage(&self.storage, &source_indices);
+        Self::from_parts(out_shape, storage)
+    }
+
+    /// Source `np.argmax`/`np.argmin` reduced along one axis.
+    ///
+    /// NaNs compare as larger than every non-NaN value (so they win both
+    /// argmax and argmin), and ties keep the first occurrence, matching NumPy.
+    pub fn argreduce(&self, op: ArgReduceOp, axis: usize) -> Result<Self, HostArrayError> {
+        if axis >= self.ndim() {
+            return Err(HostArrayError::AxisOutOfBounds {
+                axis,
+                ndim: self.ndim(),
+            });
+        }
+        let axis_size = self.shape[axis];
+        if axis_size == 0 {
+            return Err(HostArrayError::Message(
+                "attempt to get argmax/argmin of an empty sequence".to_owned(),
+            ));
+        }
+        let mut out_shape = self.shape.clone();
+        out_shape.remove(axis);
+        let out_size: usize = out_shape.iter().product();
+        let in_strides = row_major_strides(&self.shape);
+        let values = storage_to_nums(&self.storage);
+        let mut out = Vec::with_capacity(out_size);
+        for flat in 0..out_size {
+            let mut remainder = flat;
+            let mut base = 0usize;
+            for dim in (0..out_shape.len()).rev() {
+                let size = out_shape[dim].max(1);
+                let coordinate = remainder % size;
+                remainder /= size;
+                let source_dim = if dim >= axis { dim + 1 } else { dim };
+                base += coordinate * in_strides[source_dim];
+            }
+            let mut best = 0usize;
+            let mut best_value = values[base];
+            for index in 1..axis_size {
+                let candidate = values[base + index * in_strides[axis]];
+                let ordering = compare_nums(candidate, best_value);
+                let candidate_nan = is_nan_num(candidate);
+                let best_nan = is_nan_num(best_value);
+                let better = match op {
+                    ArgReduceOp::Max => ordering.is_gt(),
+                    ArgReduceOp::Min => {
+                        if candidate_nan && !best_nan {
+                            true
+                        } else if best_nan {
+                            false
+                        } else {
+                            ordering.is_lt()
+                        }
+                    }
+                };
+                if better {
+                    best = index;
+                    best_value = candidate;
+                }
+            }
+            out.push(Num::I(best as i128));
+        }
+        let storage = nums_to_storage(&out, DType::Int64);
         Self::from_parts(out_shape, storage)
     }
 

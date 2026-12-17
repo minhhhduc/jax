@@ -19,11 +19,22 @@ fn host(value: &CoreIrValue) -> &HostArray {
         .expect("expected HostArray")
 }
 
+fn i32_data(value: &CoreIrValue) -> Vec<i32> {
+    match host(value).storage() {
+        jax::_src::host_array::HostStorage::I32(values) => values.clone(),
+        other => panic!("expected i32 storage, got {other:?}"),
+    }
+}
+
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     match host(value).storage() {
         jax::_src::host_array::HostStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
+}
+
+fn close_i32(actual: &[i32], expected: &[i32]) {
+    assert_eq!(actual, expected);
 }
 
 fn close(actual: &[f32], expected: &[f32]) {
@@ -391,4 +402,49 @@ fn repeat_and_tile_interleave_values_like_numpy() {
 
     let err = jnp::repeat(&vector, 0, Some(0)).unwrap_err();
     assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+}
+
+#[test]
+fn argmax_and_argmin_reduce_with_numpy_tie_and_nan_rules() {
+    let vector = arr(&[4], vec![1.0, 3.0, 3.0, 2.0]);
+    close_i32(
+        &i32_data(&jnp::argmax(&vector, None, DType::Int32).unwrap()),
+        &[1],
+    );
+    close_i32(
+        &i32_data(&jnp::argmin(&vector, None, DType::Int32).unwrap()),
+        &[0],
+    );
+
+    let matrix = arr(&[2, 3], vec![1.0, 5.0, 2.0, 7.0, 4.0, 6.0]);
+    close_i32(
+        &i32_data(&jnp::argmax(&matrix, Some(0), DType::Int32).unwrap()),
+        &[1, 0, 1],
+    );
+    close_i32(
+        &i32_data(&jnp::argmax(&matrix, Some(1), DType::Int32).unwrap()),
+        &[1, 0],
+    );
+    close_i32(
+        &i32_data(&jnp::argmin(&matrix, Some(1), DType::Int32).unwrap()),
+        &[0, 1],
+    );
+
+    // NaNs win both reductions, and ties keep the first index.
+    let with_nan = arr(&[3], vec![1.0, f32::NAN, 2.0]);
+    close_i32(
+        &i32_data(&jnp::argmax(&with_nan, Some(0), DType::Int32).unwrap()),
+        &[1],
+    );
+    close_i32(
+        &i32_data(&jnp::argmin(&with_nan, Some(0), DType::Int32).unwrap()),
+        &[1],
+    );
+
+    let empty: CoreIrValue = Arc::new(HostArray::from_vec_f32(Vec::new()));
+    let err = jnp::argmax(&empty, Some(0), DType::Int32).unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+
+    let bad_axis = jnp::argmax(&vector, Some(4), DType::Int32).unwrap_err();
+    assert_eq!(bad_axis.source_class(), Some(SourceErrorClass::ValueError));
 }

@@ -703,3 +703,31 @@ pub fn tile(x: &CoreIrValue, reps: &[usize]) -> Result<CoreIrValue, CoreIrError>
     }
     Ok(current)
 }
+
+/// `jnp.argmax` (`axis=None` flattens first).
+pub fn argmax(
+    x: &CoreIrValue,
+    axis: Option<isize>,
+    index_dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    let source = match axis {
+        Some(_) => x.clone(),
+        None => ravel(x)?,
+    };
+    let axis = axis.unwrap_or(0);
+    crate::_src::lax::lax::argmax(&source, axis, index_dtype)
+}
+
+/// `jnp.argmin` (`axis=None` flattens first).
+pub fn argmin(
+    x: &CoreIrValue,
+    axis: Option<isize>,
+    index_dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    let source = match axis {
+        Some(_) => x.clone(),
+        None => ravel(x)?,
+    };
+    let axis = axis.unwrap_or(0);
+    crate::_src::lax::lax::argmin(&source, axis, index_dtype)
+}

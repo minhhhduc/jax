@@ -575,6 +575,26 @@ fn eval_lax_primitive(
             require_args(arrays, 3, name)?;
             single(reference::clamp(&arrays[0], &arrays[1], &arrays[2]).map_err(host_error)?)
         }
+        "argmax" | "argmin" => {
+            require_args(arrays, 1, name)?;
+            let axes = param_ints(params, "axes")
+                .map_err(CoreIrError::Source)?
+                .ok_or_else(|| provider_error("argmin/argmax requires axes"))?;
+            if axes.len() != 1 {
+                return Err(provider_error("argmin/argmax requires exactly one axis"));
+            }
+            let axis = to_usize(&axes[0], "argmin/argmax axis")?;
+            let index_dtype = param_dtype(params, "index_dtype")
+                .map_err(CoreIrError::Source)?
+                .ok_or_else(|| provider_error("argmin/argmax requires index_dtype"))?;
+            let op = if name == "argmax" {
+                super::super::host_array::ArgReduceOp::Max
+            } else {
+                super::super::host_array::ArgReduceOp::Min
+            };
+            let reduced = arrays[0].argreduce(op, axis).map_err(host_error)?;
+            single(reduced.cast(index_dtype).map_err(host_error)?)
+        }
         "dot_general" => {
             require_args(arrays, 2, name)?;
             let dimension_numbers = param_dimension_numbers(params).map_err(CoreIrError::Source)?;

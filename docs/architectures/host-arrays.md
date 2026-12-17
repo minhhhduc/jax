@@ -126,7 +126,10 @@ modes remain untranslated. Indexing helpers `jnp.take` (constant index lists,
 with `axis=None` flattening), `ravel`, `swapaxes`, and `moveaxis` use the
 `HostArray::take` kernel plus the translated transpose/reshape rules;
 array-valued indices and the `mode` argument remain part of the gather
-lowering. `jnp.repeat` builds its index list through `take`; `jnp.tile` inserts
+lowering. `jnp.argmax`/`argmin` use the host arg-reduction kernel with NumPy tie
+(first occurrence) and NaN rules (a NaN wins both reductions); the lax
+`argmin`/`argmax` primitives validate axis/index-dtype eagerly.
+`jnp.repeat` builds its index list through `take`; `jnp.tile` inserts
 unit axes and merges them through `broadcast_in_dim` + `reshape`, so both reuse
 the translated rules; the host
 `select_n` dispatch maps a boolean predicate to `case[0]` when true, matching
