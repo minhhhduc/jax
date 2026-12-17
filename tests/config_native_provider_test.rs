@@ -13,17 +13,18 @@ use num_bigint::BigInt;
 use jax::_src::config::native::{ConfigNativeProvider, NativeConfigError, NativeConfigValue};
 use jax::_src::config::{
     BoolStateOptions, Config, ConfigError, ConfigMetadata, ConfigParseError, EnumClassStateOptions,
-    EnumStateOptions, ExplicitX64Mode, FloatStateOptions, IntStateOptions, NativeConfigProvider,
-    NativeSlot, NumpyDtypePromotion, OptionalEnumStateOptions, SourceEnumOptions, SourceErrorClass,
-    SourceNumericInput, SourceNumericValue, SourceStringInput, SourceStringValue, StateOptions,
-    StringStateOptions, bool_flag, bool_flag_with_hook, bool_state, enum_class_state, enum_flag,
-    enum_state, enum_state_parser, enum_state_parser_with_validator, enum_state_values,
-    enum_string_state_parser, enum_string_state_parser_with_validator, float_flag, float_state,
-    float_state_parser, int_flag, int_state, int_state_parser, int_state_parser_with_validator,
-    make_user_context, optional_bool_state, optional_enum_state_value, optional_enum_state_values,
+    EnumStateOptions, ExplicitX64Mode, FloatStateOptions, IntStateOptions, LegacyPrngKeyState,
+    NativeConfigProvider, NativeSlot, NumpyDtypePromotion, OptionalEnumStateOptions,
+    SourceEnumOptions, SourceErrorClass, SourceNumericInput, SourceNumericValue, SourceStringInput,
+    SourceStringValue, StateOptions, StringStateOptions, bool_flag, bool_flag_with_hook,
+    bool_state, enum_class_state, enum_flag, enum_state, enum_state_parser,
+    enum_state_parser_with_validator, enum_state_values, enum_string_state_parser,
+    enum_string_state_parser_with_validator, float_flag, float_state, float_state_parser, int_flag,
+    int_state, int_state_parser, int_state_parser_with_validator, make_user_context,
+    optional_bool_state, optional_enum_state_value, optional_enum_state_values,
     optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
-    optional_string_state_value, parse_bool_value, register_initial_states_from, string_flag,
-    string_state, string_state_parser,
+    optional_string_state_value, parse_bool_value, register_initial_states_from,
+    register_prng_states_from, string_flag, string_state, string_state_parser,
 };
 use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
@@ -1303,7 +1304,7 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     .expect_err("a promotion StrEnum is invalid for ExplicitX64Mode");
     assert_eq!(
         explicit_from_promotion.message,
-        "'standard' is not a valid ExplicitX64Mode"
+        "<NumpyDtypePromotion.STANDARD: 'standard'> is not a valid ExplicitX64Mode"
     );
 
     let (mesh_context_id, compute_context_id, metadata_context_id, pallas_context_id) = provider
@@ -1503,4 +1504,189 @@ fn all_flag_factory_macros_register_once_through_the_native_provider() {
             "{name}"
         );
     }
+}
+
+#[test]
+fn native_legacy_prng_key_state_roundtrips_as_singleton_enum_payload() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open_bundled().expect("load the Cargo-built native config provider"),
+    );
+    let config = Config::new(Arc::clone(&provider));
+    let states = register_prng_states_from(&config, |name| match name {
+        "JAX_LEGACY_PRNG_KEY" => Some("warn".to_owned()),
+        "JAX_ENABLE_CUSTOM_PRNG" => Some("true".to_owned()),
+        "JAX_DEFAULT_PRNG_IMPL" => Some("rbg".to_owned()),
+        "JAX_THREEFRY_PARTITIONABLE" => Some("false".to_owned()),
+        "JAX_THREEFRY_GPU_KERNEL_LOWERING" => Some("true".to_owned()),
+        "JAX_USE_DIRECT_LINEARIZE" => Some("false".to_owned()),
+        "JAX_USE_SIMPLIFIED_JAXPR_CONSTANTS" => Some("false".to_owned()),
+        "JAX_EMBEDDED_CONSTANTS_MAX_BYTES" => Some("2048".to_owned()),
+        "JAX_REMOVE_SIZE_ONE_MESH_AXIS_FROM_TYPE" => Some("true".to_owned()),
+        _ => None,
+    })
+    .expect("register PRNG config states");
+    assert_eq!(
+        states
+            .legacy_prng_key
+            .typed_value::<LegacyPrngKeyState>()
+            .unwrap(),
+        LegacyPrngKeyState::Warn
+    );
+    assert_eq!(
+        states.legacy_prng_key.value().unwrap().identity(),
+        NativeConfigValue::from(LegacyPrngKeyState::Warn).identity()
+    );
+    assert_eq!(
+        NativeConfigValue::from(LegacyPrngKeyState::Allow).identity(),
+        NativeConfigValue::from(LegacyPrngKeyState::Allow).identity()
+    );
+    assert!(states.enable_custom_prng.typed_value::<bool>().unwrap());
+    assert_eq!(
+        states.default_prng_impl.typed_value::<String>().unwrap(),
+        "rbg"
+    );
+    assert!(!states.threefry_partitionable.typed_value::<bool>().unwrap());
+    assert!(
+        states
+            .threefry_gpu_kernel_lowering
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(!states.use_direct_linearize.typed_value::<bool>().unwrap());
+    assert!(
+        !states
+            .use_simplified_jaxpr_constants
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert_eq!(
+        states
+            .embedded_constants_max_bytes
+            .typed_value::<BigInt>()
+            .unwrap(),
+        BigInt::from(2048_u16)
+    );
+    assert!(
+        states
+            .remove_size_one_mesh_axis_from_type
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert_eq!(
+        config
+            .values()
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        vec![
+            "jax_legacy_prng_key",
+            "jax_enable_custom_prng",
+            "jax_default_prng_impl",
+            "jax_threefry_partitionable",
+            "jax_threefry_gpu_kernel_lowering",
+            "jax_use_direct_linearize",
+            "jax_use_simplified_jaxpr_constants",
+            "jax_embedded_constants_max_bytes",
+            "jax_remove_size_one_mesh_axis_from_type",
+        ]
+    );
+    assert_eq!(
+        config.jit_config_names().unwrap(),
+        vec![
+            "jax_threefry_partitionable",
+            "jax_threefry_gpu_kernel_lowering",
+            "jax_use_direct_linearize",
+            "jax_use_simplified_jaxpr_constants",
+            "jax_embedded_constants_max_bytes",
+            "jax_remove_size_one_mesh_axis_from_type",
+        ]
+    );
+    assert_eq!(
+        config.trace_context_names().unwrap(),
+        vec![
+            "jax_threefry_partitionable",
+            "jax_threefry_gpu_kernel_lowering",
+            "jax_use_direct_linearize",
+            "jax_use_simplified_jaxpr_constants",
+            "jax_embedded_constants_max_bytes",
+            "jax_remove_size_one_mesh_axis_from_type",
+        ]
+    );
+    assert_eq!(
+        config.jaxpr_eqn_ctx_names().unwrap(),
+        vec![
+            "jax_threefry_partitionable",
+            "jax_remove_size_one_mesh_axis_from_type",
+        ]
+    );
+}
+
+#[test]
+fn native_legacy_str_enum_uses_string_constructor_semantics() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open_bundled().expect("load the Cargo-built native config provider"),
+    );
+    let legacy = NativeConfigValue::from(LegacyPrngKeyState::WARN);
+    assert_eq!(LegacyPrngKeyState::ALLOW.value(), "allow");
+    assert_eq!(LegacyPrngKeyState::WARN.name(), "WARN");
+    assert_eq!(LegacyPrngKeyState::ERROR.to_string(), "error");
+    assert_eq!(
+        LegacyPrngKeyState::ERROR.repr(),
+        "<LegacyPrngKeyState.ERROR: 'error'>"
+    );
+
+    let mut own_validator_called = false;
+    let own = enum_state_parser_with_validator::<ConfigNativeProvider, LegacyPrngKeyState, _>(
+        legacy.clone(),
+        |_| {
+            own_validator_called = true;
+            Ok(())
+        },
+    )
+    .expect("a LegacyPrngKeyState member should use its string value");
+    assert!(!own_validator_called);
+    assert_eq!(own.identity(), legacy.identity());
+
+    let mut explicit_validator_called = false;
+    let explicit = enum_state_parser_with_validator::<ConfigNativeProvider, ExplicitX64Mode, _>(
+        legacy,
+        |_| {
+            explicit_validator_called = true;
+            Ok(())
+        },
+    )
+    .expect("a LegacyPrngKeyState string value should construct ExplicitX64Mode");
+    assert!(!explicit_validator_called);
+    assert_eq!(
+        ExplicitX64Mode::try_from(explicit).unwrap(),
+        ExplicitX64Mode::Warn
+    );
+
+    let wrong = enum_state_parser::<ConfigNativeProvider, LegacyPrngKeyState>(
+        NativeConfigValue::from(NumpyDtypePromotion::Standard),
+    )
+    .expect_err("a different StrEnum member must fail LegacyPrngKeyState construction");
+    assert_eq!(wrong.source_class(), Some(SourceErrorClass::ValueError));
+    assert_eq!(
+        wrong.message,
+        "<NumpyDtypePromotion.STANDARD: 'standard'> is not a valid LegacyPrngKeyState"
+    );
+    assert!(std::error::Error::source(&wrong).is_none());
+
+    let wrong_numpy = enum_state_parser::<ConfigNativeProvider, NumpyDtypePromotion>(
+        NativeConfigValue::from(LegacyPrngKeyState::WARN),
+    )
+    .expect_err("a Legacy StrEnum member must preserve repr for Numpy errors");
+    assert_eq!(
+        wrong_numpy.source_class(),
+        Some(SourceErrorClass::ValueError)
+    );
+    assert_eq!(
+        wrong_numpy.message,
+        "<LegacyPrngKeyState.WARN: 'warn'> is not a valid NumpyDtypePromotion"
+    );
+    assert!(std::error::Error::source(&wrong_numpy).is_none());
+
+    let _ = provider;
 }

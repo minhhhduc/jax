@@ -2637,8 +2637,17 @@ where
 /// historical codec shape; providers must supply these source-facing values.
 pub enum SourceEnumInput<E> {
     String(String),
+    /// A `str` subclass, including a source `StrEnum` member. `repr` preserves
+    /// the original member for constructor diagnostics when conversion fails.
+    StringSubclass {
+        value: String,
+        repr: String,
+    },
     Enum(E),
-    Other { repr: String, type_name: String },
+    Other {
+        repr: String,
+        type_name: String,
+    },
 }
 
 pub trait SourceEnumValue<E> {
@@ -2669,6 +2678,9 @@ where
 {
     let parsed = match value.source_enum_input()? {
         SourceEnumInput::String(value) => return Ok(P::Value::from(E::from_source_str(&value)?)),
+        SourceEnumInput::StringSubclass { value, repr } => {
+            return Ok(P::Value::from(E::from_source_str_with_repr(&value, &repr)?));
+        }
         SourceEnumInput::Enum(value) => value,
         SourceEnumInput::Other { repr, type_name } => {
             return Err(ConfigParseError::with_class(
@@ -2788,6 +2800,10 @@ pub fn int_env_from<D: Into<BigInt>>(
 pub trait SourceEnum: Clone + 'static {
     fn source_name() -> &'static str;
     fn from_source_str(value: &str) -> Result<Self, ConfigParseError>;
+
+    fn from_source_str_with_repr(value: &str, _repr: &str) -> Result<Self, ConfigParseError> {
+        Self::from_source_str(value)
+    }
 }
 
 pub fn parse_enum_class<E: SourceEnum>(
@@ -2812,8 +2828,86 @@ impl SourceEnum for ExplicitX64Mode {
             ))),
         }
     }
+
+    fn from_source_str_with_repr(value: &str, repr: &str) -> Result<Self, ConfigParseError> {
+        Self::from_source_str(value).map_err(|_| {
+            ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!("{repr} is not a valid ExplicitX64Mode"),
+            )
+        })
+    }
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum LegacyPrngKeyState {
+    Allow,
+    Warn,
+    Error,
+}
+
+impl LegacyPrngKeyState {
+    pub const ALLOW: Self = Self::Allow;
+    pub const WARN: Self = Self::Warn;
+    pub const ERROR: Self = Self::Error;
+
+    pub const fn value(self) -> &'static str {
+        match self {
+            Self::Allow => "allow",
+            Self::Warn => "warn",
+            Self::Error => "error",
+        }
+    }
+
+    pub const fn name(self) -> &'static str {
+        match self {
+            Self::Allow => "ALLOW",
+            Self::Warn => "WARN",
+            Self::Error => "ERROR",
+        }
+    }
+
+    pub const fn repr(self) -> &'static str {
+        match self {
+            Self::Allow => "<LegacyPrngKeyState.ALLOW: 'allow'>",
+            Self::Warn => "<LegacyPrngKeyState.WARN: 'warn'>",
+            Self::Error => "<LegacyPrngKeyState.ERROR: 'error'>",
+        }
+    }
+}
+
+impl fmt::Display for LegacyPrngKeyState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.value())
+    }
+}
+
+impl SourceEnum for LegacyPrngKeyState {
+    fn source_name() -> &'static str {
+        "<enum 'LegacyPrngKeyState'>"
+    }
+
+    fn from_source_str(value: &str) -> Result<Self, ConfigParseError> {
+        match value {
+            "allow" => Ok(Self::Allow),
+            "warn" => Ok(Self::Warn),
+            "error" => Ok(Self::Error),
+            _ => Err(ConfigParseError::new(format!(
+                "{} is not a valid LegacyPrngKeyState",
+                python_repr(value)
+            ))),
+        }
+    }
+
+    fn from_source_str_with_repr(value: &str, repr: &str) -> Result<Self, ConfigParseError> {
+        Self::from_source_str(value).map_err(|_| {
+            ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!("{repr} is not a valid LegacyPrngKeyState"),
+            )
+        })
+    }
+}
 impl SourceEnum for NumpyDtypePromotion {
     fn source_name() -> &'static str {
         "<enum 'NumpyDtypePromotion'>"
@@ -2828,6 +2922,15 @@ impl SourceEnum for NumpyDtypePromotion {
                 python_repr(value)
             ))),
         }
+    }
+
+    fn from_source_str_with_repr(value: &str, repr: &str) -> Result<Self, ConfigParseError> {
+        Self::from_source_str(value).map_err(|_| {
+            ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!("{repr} is not a valid NumpyDtypePromotion"),
+            )
+        })
     }
 }
 
@@ -3262,6 +3365,200 @@ where
         remat_barrier_no_cotangents,
         distributed_debug,
         random_seed_offset,
+    })
+}
+/// The source PRNG and lowering declarations from LegacyPrngKeyState through
+/// remove_size_one_mesh_axis_from_type, registered in source order.
+pub struct PrngStates<P: NativeConfigProvider> {
+    pub legacy_prng_key: State<P>,
+    pub enable_custom_prng: State<P>,
+    pub default_prng_impl: State<P>,
+    pub threefry_partitionable: State<P>,
+    pub threefry_gpu_kernel_lowering: State<P>,
+    pub use_direct_linearize: State<P>,
+    pub use_simplified_jaxpr_constants: State<P>,
+    pub embedded_constants_max_bytes: State<P>,
+    pub remove_size_one_mesh_axis_from_type: State<P>,
+}
+
+pub fn register_prng_states<P>(config: &Config<P>) -> Result<PrngStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool>
+        + SourceTruthiness
+        + From<BigInt>
+        + SourceNumericValue
+        + From<String>
+        + SourceStringStateValue
+        + From<LegacyPrngKeyState>
+        + SourceEnumValue<LegacyPrngKeyState>,
+{
+    register_prng_states_from(config, |name| std::env::var(name).ok())
+}
+
+pub fn register_prng_states_from<P>(
+    config: &Config<P>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<PrngStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool>
+        + SourceTruthiness
+        + From<BigInt>
+        + SourceNumericValue
+        + From<String>
+        + SourceStringStateValue
+        + From<LegacyPrngKeyState>
+        + SourceEnumValue<LegacyPrngKeyState>,
+{
+    let legacy_prng_key = enum_class_state(
+        config,
+        "jax_legacy_prng_key",
+        LegacyPrngKeyState::Allow,
+        "Specify the behavior when raw PRNG keys are passed to jax.random APIs.",
+        &lookup,
+        EnumClassStateOptions::default(),
+    )?;
+    let enable_custom_prng = bool_state(
+        config,
+        "jax_enable_custom_prng",
+        false,
+        concat!(
+            "Enables an internal upgrade that allows one to define custom ",
+            "pseudo-random number generator implementations."
+        ),
+        &lookup,
+        BoolStateOptions {
+            upgrade: true,
+            ..Default::default()
+        },
+    )?;
+    let default_prng_impl = enum_state_values(
+        config,
+        "jax_default_prng_impl",
+        vec![
+            "threefry2x32".to_owned(),
+            "threefry4x32".to_owned(),
+            "rbg".to_owned(),
+            "unsafe_rbg".to_owned(),
+            "philox2x32".to_owned(),
+            "philox4x32".to_owned(),
+        ],
+        "threefry2x32".to_owned(),
+        concat!(
+            "Select the default PRNG implementation, used when one is not ",
+            "explicitly provided at seeding time."
+        ),
+        &lookup,
+        EnumStateOptions::default(),
+    )?;
+    let threefry_partitionable = bool_state(
+        config,
+        "jax_threefry_partitionable",
+        true,
+        concat!(
+            "Enables internal threefry implementation changes that ",
+            "render it automatically partitionable in some cases. Without this ",
+            "flag, using the standard jax.random pseudo-random number generation ",
+            "may result in extraneous communication and/or redundant distributed ",
+            "computation. With this flag, the communication overheads disappear ",
+            "in some cases."
+        ),
+        &lookup,
+        BoolStateOptions {
+            upgrade: true,
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            include_in_jaxpr_eqn_ctx: true,
+            ..Default::default()
+        },
+    )?;
+    let threefry_gpu_kernel_lowering = bool_state(
+        config,
+        "jax_threefry_gpu_kernel_lowering",
+        false,
+        concat!(
+            "On GPU, lower threefry PRNG operations to a kernel implementation. ",
+            "This makes compile times faster at a potential runtime memory ",
+            "cost."
+        ),
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let use_direct_linearize = bool_state(
+        config,
+        "jax_use_direct_linearize",
+        true,
+        "Use direct linearization instead JVP followed by partial eval",
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let use_simplified_jaxpr_constants = bool_state(
+        config,
+        "jax_use_simplified_jaxpr_constants",
+        true,
+        concat!(
+            "Enable a simplification of the handling of closed-over constants ",
+            "in Jaxpr. The value `True` enables the new behavior. ",
+            "This flag will exist only briefly, while we transition ",
+            "users. See https://docs.jax.dev/en/latest/internals/constants.html. ",
+            "DO NOT RELY ON THIS FLAG."
+        ),
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let embedded_constants_max_bytes = int_state(
+        config,
+        "jax_embedded_constants_max_bytes",
+        BigInt::from(1024),
+        concat!(
+            "Maximum size in bytes of a constant that is allowed to be ",
+            "embedded in the lowered HLO. Constants larger than this ",
+            "are hoisted as additional arguments to the executable. ",
+            "See https://docs.jax.dev/en/latest/internals/constants.html."
+        ),
+        &lookup,
+        IntStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let remove_size_one_mesh_axis_from_type = bool_state(
+        config,
+        "jax_remove_size_one_mesh_axis_from_type",
+        false,
+        "Removes mesh axes of size 1 from ShapedArray.sharding and vma",
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            include_in_jaxpr_eqn_ctx: true,
+            ..Default::default()
+        },
+    )?;
+    Ok(PrngStates {
+        legacy_prng_key,
+        enable_custom_prng,
+        default_prng_impl,
+        threefry_partitionable,
+        threefry_gpu_kernel_lowering,
+        use_direct_linearize,
+        use_simplified_jaxpr_constants,
+        embedded_constants_max_bytes,
+        remove_size_one_mesh_axis_from_type,
     })
 }
 pub fn register_check_states<P>(config: &Config<P>) -> Result<CheckStates<P>, ConfigError<P::Error>>
