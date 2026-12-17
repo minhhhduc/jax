@@ -23,8 +23,9 @@ use jax::_src::config::{
     int_state, int_state_parser, int_state_parser_with_validator, make_user_context,
     optional_bool_state, optional_enum_state_value, optional_enum_state_values,
     optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
-    optional_string_state_value, parse_bool_value, register_initial_states_from,
-    register_prng_states_from, string_flag, string_state, string_state_parser,
+    optional_string_state_value, parse_bool_value, register_additional_states_from,
+    register_initial_states_from, register_prng_states_from, string_flag, string_state,
+    string_state_parser,
 };
 use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
@@ -110,7 +111,8 @@ fn build_fixture_library() -> PathBuf {
         .expect("spawn the fixture compiler");
     assert!(
         output.status.success(),
-        "config provider fixture failed to build:\n{}",
+        "config provider fixture failed to build:
+{}",
         String::from_utf8_lossy(&output.stderr)
     );
     library
@@ -1622,6 +1624,124 @@ fn native_legacy_prng_key_state_roundtrips_as_singleton_enum_payload() {
     );
 }
 
+#[test]
+fn native_additional_states_preserve_source_order_environment_and_partial_registration() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let config = Config::new(Arc::clone(&provider));
+    let names = Arc::new(Mutex::new(Vec::<String>::new()));
+    let names_in_lookup = Arc::clone(&names);
+    let states = register_additional_states_from(&config, move |name| {
+        names_in_lookup.lock().unwrap().push(name.to_owned());
+        match name {
+            "CHECK_VMA" => Some("true".to_owned()),
+            "JAX_SOFTMAX_CUSTOM_JVP" => Some("false".to_owned()),
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS" => Some("2.5".to_owned()),
+            "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES" => Some("all".to_owned()),
+            "JAX_TRACEBACK_IN_LOCATIONS_LIMIT" => Some("42".to_owned()),
+            "JAX_SHARE_BINARY_BETWEEN_HOSTS_TIMEOUT_MS" => Some("900".to_owned()),
+            _ => None,
+        }
+    })
+    .expect("additional states should register");
+    assert!(states.check_vma.typed_value::<bool>().unwrap());
+    assert!(!states.softmax_custom_jvp.typed_value::<bool>().unwrap());
+    assert_eq!(
+        states
+            .persistent_cache_min_compile_time_secs
+            .typed_value::<f64>()
+            .unwrap(),
+        2.5
+    );
+    assert_eq!(
+        states
+            .persistent_cache_enable_xla_caches
+            .typed_value::<String>()
+            .unwrap(),
+        "all"
+    );
+    assert_eq!(
+        states
+            .traceback_in_locations_limit
+            .typed_value::<BigInt>()
+            .unwrap(),
+        BigInt::from(42)
+    );
+    assert_eq!(
+        states
+            .share_binary_between_hosts_timeout_ms
+            .typed_value::<BigInt>()
+            .unwrap(),
+        BigInt::from(900)
+    );
+    let observed = names.lock().unwrap().clone();
+    assert_eq!(observed.len(), 13);
+    assert_eq!(
+        observed,
+        [
+            "CHECK_VMA",
+            "JAX_SOFTMAX_CUSTOM_JVP",
+            "JAX_RAISE_PERSISTENT_CACHE_ERRORS",
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS",
+            "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES",
+            "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES",
+            "JAX_COMPILATION_CACHE_INCLUDE_METADATA_IN_KEY",
+            "JAX_HLO_SOURCE_FILE_CANONICALIZATION_REGEX",
+            "JAX_SOURCE_URL_SCHEMA",
+            "JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS",
+            "JAX_TRACEBACK_IN_LOCATIONS_LIMIT",
+            "JAX_SHARE_BINARY_BETWEEN_HOSTS",
+            "JAX_SHARE_BINARY_BETWEEN_HOSTS_TIMEOUT_MS",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    );
+    assert!(
+        config
+            .jit_config_names()
+            .unwrap()
+            .contains(&"check_vma".to_owned())
+    );
+    assert!(
+        config
+            .trace_context_names()
+            .unwrap()
+            .contains(&"jax_hlo_source_file_canonicalization_regex".to_owned())
+    );
+
+    let partial_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let partial = Config::new(Arc::clone(&partial_provider));
+    let error = match register_additional_states_from(&partial, |name| {
+        (name == "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS").then(|| "bad".to_owned())
+    }) {
+        Ok(_) => panic!("invalid environment value should fail"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("Invalid value"));
+    assert!(partial.read_current("check_vma").is_ok());
+    assert!(partial.read_current("jax_softmax_custom_jvp").is_ok());
+    assert!(
+        partial
+            .read("jax_persistent_cache_min_compile_time_secs")
+            .is_err()
+    );
+
+    let macro_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let macro_config = Config::new(macro_provider);
+    let macro_states =
+        jax::macros::_src::config::register_additional_states_from!(&macro_config, |_| None,)
+            .unwrap();
+    assert!(!macro_states.check_vma.typed_value::<bool>().unwrap());
+}
 #[test]
 fn native_legacy_str_enum_uses_string_constructor_semantics() {
     let provider = Arc::new(
