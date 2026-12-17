@@ -10,8 +10,8 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use super::super::core::{
-    AbstractValueRef, CoreIrValue, JaxprParams, MemorySpace, PrimitiveRef, ShapedArray,
-    SourceError, Var,
+    AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, MemorySpace, PrimitiveRef,
+    ShapedArray, SourceError, Var,
 };
 
 /// Source `Environment`: values bound to `Var`s during discharge interpretation.
@@ -131,4 +131,57 @@ pub fn discharged_aval(
         updated_memory_space,
         comparison.layout,
     ))
+}
+
+fn is_shaped(
+    x: &CoreIrValue,
+    provider: &dyn super::super::interpreters::partial_eval::PartialEvalValueProvider,
+) -> Result<bool, CoreIrError> {
+    Ok(
+        super::super::interpreters::partial_eval::typeof_value(provider, x)?
+            .comparison()
+            .is_some(),
+    )
+}
+
+fn neutral(memory_space: Option<MemorySpace>, additional: &[MemorySpace]) -> bool {
+    is_neutral_memory_space(memory_space)
+        || memory_space.is_some_and(|memory_space| additional.contains(&memory_space))
+}
+
+/// Source `unconstrain`: drop a non-neutral memory-space constraint.
+pub fn unconstrain(
+    x: &CoreIrValue,
+    memory_space: Option<MemorySpace>,
+    strip: bool,
+    neutral_memory_spaces: &[MemorySpace],
+    provider: &dyn super::super::interpreters::partial_eval::PartialEvalValueProvider,
+) -> Result<CoreIrValue, CoreIrError> {
+    if !is_shaped(x, provider)? {
+        return Ok(Arc::clone(x));
+    }
+    if strip || neutral(memory_space, neutral_memory_spaces) {
+        return Ok(Arc::clone(x));
+    }
+    super::primitives::with_memory_space_constraint(x, MemorySpace::Device)
+}
+
+/// Source `constrain`: apply the requested memory-space constraint.
+pub fn constrain(
+    x: &CoreIrValue,
+    memory_space: Option<MemorySpace>,
+    strip: bool,
+    neutral_memory_spaces: &[MemorySpace],
+    provider: &dyn super::super::interpreters::partial_eval::PartialEvalValueProvider,
+) -> Result<CoreIrValue, CoreIrError> {
+    if !is_shaped(x, provider)? {
+        return Ok(Arc::clone(x));
+    }
+    if strip || neutral(memory_space, neutral_memory_spaces) {
+        return Ok(Arc::clone(x));
+    }
+    super::primitives::with_memory_space_constraint(
+        x,
+        memory_space.expect("non-neutral memory space is present"),
+    )
 }

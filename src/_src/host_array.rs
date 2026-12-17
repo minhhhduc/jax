@@ -11,11 +11,13 @@
 //! Unsupported dtypes and operations report explicit errors instead of
 //! widening, truncating or silently reinterpreting values.
 
+use std::any::Any;
 use std::fmt;
 
 use num_bigint::BigInt;
 use num_complex::{Complex32, Complex64};
 
+use super::core::CoreIrValue;
 use super::dtypes::DType;
 
 /// Dtype-erased storage. Only the dtypes listed in
@@ -3076,4 +3078,40 @@ pub fn integer_info(dtype: DType) -> Result<IntegerInfo, HostArrayError> {
         },
         other => return Err(HostArrayError::UnsupportedDtype(other)),
     })
+}
+
+/// Provider for host-array values: shapes/dtypes for the translated
+/// partial-evaluation and discharge layers.
+pub struct HostValueProvider;
+
+impl crate::_src::interpreters::partial_eval::PartialEvalValueProvider for HostValueProvider {
+    fn typeof_val(
+        &self,
+        val: &CoreIrValue,
+    ) -> Result<crate::_src::core::AbstractValueRef, crate::_src::core::CoreIrError> {
+        let any = &**val as &dyn Any;
+        if let Some(array) = any.downcast_ref::<HostArray>() {
+            return Ok(crate::_src::core::AbstractValueRef::new(
+                crate::_src::core::ShapedArray::new(
+                    array.shape().iter().map(|dim| BigInt::from(*dim)).collect(),
+                    array.dtype(),
+                    false,
+                ),
+            ));
+        }
+        Err(crate::_src::core::CoreIrError::Source(
+            crate::_src::core::SourceError::new(
+                crate::_src::core::SourceErrorClass::TypeError,
+                "host value provider received a non-host-array value",
+            ),
+        ))
+    }
+
+    fn valid_jaxtype(&self, val: &CoreIrValue) -> bool {
+        (&**val as &dyn Any).is::<HostArray>()
+    }
+
+    fn is_literalable(&self, _val: &CoreIrValue) -> bool {
+        false
+    }
 }

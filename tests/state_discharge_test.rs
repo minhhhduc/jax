@@ -8,9 +8,10 @@ use jax::_src::core::{
     AbstractValueRef, CoreIrValue, JaxprParams, MemorySpace, Primitive, ShapedArray, Var,
 };
 use jax::_src::dtypes::DType;
+use jax::_src::host_array::HostValueProvider;
 use jax::_src::state::discharge::{
-    DischargeContext, Environment, discharged_aval, get_discharge_rule, is_neutral_memory_space,
-    register_discharge_rule, register_neutral_memory_space,
+    DischargeContext, Environment, constrain, discharged_aval, get_discharge_rule,
+    is_neutral_memory_space, register_discharge_rule, register_neutral_memory_space, unconstrain,
 };
 use jax::_src::state::primitives::{
     broadcast_to, create_linear_p, with_memory_space_constraint, with_memory_space_constraint_p,
@@ -168,4 +169,50 @@ fn create_linear_abstract_eval_requires_shaped_types() {
         .downcast_ref::<jax::_src::state::types::AbstractLinVal>()
         .unwrap();
     assert_eq!(lin.memory_space(), Some(MemorySpace::Device));
+}
+
+#[test]
+fn unconstrain_and_constrain_follow_neutrality_rules() {
+    let provider = HostValueProvider;
+    let x: CoreIrValue = Arc::new(jax::_src::host_array::HostArray::from_vec_f32(vec![
+        1.0, 2.0,
+    ]));
+
+    // Neutral memory spaces short-circuit without rebinding.
+    let neutral = unconstrain(&x, None, false, &[], &provider).unwrap();
+    assert!(Arc::ptr_eq(&neutral, &x));
+    let stripped = constrain(&x, Some(MemorySpace::Host), true, &[], &provider).unwrap();
+    assert!(Arc::ptr_eq(&stripped, &x));
+    let neutral_host = constrain(&x, Some(MemorySpace::Device), false, &[], &provider).unwrap();
+    assert!(Arc::ptr_eq(&neutral_host, &x));
+
+    // A non-neutral constraint goes through with_memory_space_constraint and
+    // preserves the value.
+    let constrained = constrain(&x, Some(MemorySpace::Host), false, &[], &provider).unwrap();
+    let host = constrained
+        .downcast_ref::<jax::_src::host_array::HostArray>()
+        .unwrap();
+    match host.storage() {
+        jax::_src::host_array::HostStorage::F32(values) => assert_eq!(values, &vec![1.0, 2.0]),
+        other => panic!("expected f32 storage, got {other:?}"),
+    }
+    let unconstrained = unconstrain(&x, Some(MemorySpace::Host), false, &[], &provider).unwrap();
+    assert_eq!(
+        unconstrained
+            .downcast_ref::<jax::_src::host_array::HostArray>()
+            .unwrap()
+            .shape(),
+        &[2]
+    );
+
+    // The additional neutral list also short-circuits.
+    let neutral_list = unconstrain(
+        &x,
+        Some(MemorySpace::Host),
+        false,
+        &[MemorySpace::Host],
+        &provider,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&neutral_list, &x));
 }
