@@ -4,6 +4,20 @@ Baseline: JAX 0.12.1, `f89b64d60e936e8612f15d8d5dd0c0003d5007fb`.
 
 This document records language representations used by completed translation slices. A recorded limitation is not, by itself, permission to mark unsupported behavior complete. Outstanding behavior remains active in the progress inventory/working graph.
 
+## Vectorized batch-dimension diagnostics
+
+Source: `jax/_src/interpreters/batching.py`; Rust: `src/_src/interpreters/batching.rs`.
+
+- A custom batch-dimension assertion retains its identity-bearing values without
+  invoking provider `repr` while constructing the error. Rust `Display` is
+  infallible and therefore shows `<deferred vectorized batch_dims>` until the
+  explicit `try_vectorized_batcher_error_message` API requests fallible,
+  provider-backed rendering. Builtin `None`/integer tuples render immediately.
+- If custom rendering fails, the explicit API returns the provider's original
+  `SourceError`; it is not converted into a string or fabricated as an error
+  cause. This is a Rust representation difference at the infallible
+  `Display` boundary, not a change to the source assertion/equality order.
+
 ## FrozenDict
 
 Source: `jax/_src/frozen_dict.py`; Rust: `src/_src/frozen_dict.rs`.

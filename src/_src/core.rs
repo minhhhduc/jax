@@ -832,6 +832,7 @@ pub struct SourceError {
     pub class: SourceErrorClass,
     pub message: String,
     cause: Option<Arc<dyn Error + Send + Sync>>,
+    arguments: Option<Arc<dyn Any + Send + Sync>>,
 }
 
 impl SourceError {
@@ -840,6 +841,7 @@ impl SourceError {
             class,
             message: message.into(),
             cause: None,
+            arguments: None,
         }
     }
 
@@ -851,7 +853,42 @@ impl SourceError {
             class,
             message: message.into(),
             cause: Some(Arc::new(cause)),
+            arguments: None,
         }
+    }
+
+    /// Retain identity-bearing source arguments without eagerly formatting
+    /// them.  [`Self::try_message_with`] is the explicit fallible render path.
+    pub fn with_arguments<T>(
+        class: SourceErrorClass,
+        message: impl Into<String>,
+        arguments: T,
+    ) -> Self
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        Self {
+            class,
+            message: message.into(),
+            cause: None,
+            arguments: Some(Arc::new(arguments)),
+        }
+    }
+
+    /// Render retained source arguments through a caller-supplied fallible
+    /// representation provider.  Ordinary errors return their stored message.
+    pub fn try_message_with<T, F>(&self, render: F) -> Result<String, SourceError>
+    where
+        T: Any + Send + Sync + 'static,
+        F: FnOnce(&T) -> Result<String, SourceError>,
+    {
+        let Some(arguments) = self.arguments.as_ref() else {
+            return Ok(self.message.clone());
+        };
+        let Some(arguments) = arguments.downcast_ref::<T>() else {
+            return Ok(self.message.clone());
+        };
+        render(arguments)
     }
 
     pub fn cause(&self) -> Option<&(dyn Error + 'static)> {
@@ -875,7 +912,7 @@ impl fmt::Debug for SourceError {
             .debug_struct("SourceError")
             .field("class", &self.class)
             .field("message", &self.message)
-            .field("cause", &self.cause.as_ref().map(ToString::to_string))
+            .field("cause", &self.cause().map(ToString::to_string))
             .finish()
     }
 }
