@@ -752,6 +752,13 @@ fn class_registration_function_macro_attribute_and_duplicate_semantics() {
 
     let duplicate = register_pytree_node_class::<RegisteredClassNode>(node_token).unwrap_err();
     assert_eq!(duplicate.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        duplicate.message,
+        format!(
+            "Duplicate custom PyTreeDef type registration for {}.",
+            std::any::type_name::<RegisteredClassNode>()
+        )
+    );
 
     let keyed_token = ClassToken::native::<RegisteredKeyedClass>();
     jax::macros::_src::tree_util::register_pytree_with_keys_class!(
@@ -779,14 +786,15 @@ fn class_registration_function_macro_attribute_and_duplicate_semantics() {
     assert_eq!(callback_error.class, SourceErrorClass::RuntimeError);
     assert_eq!(callback_error.message, "registered flatten callback failed");
     let attributed_token = ClassToken::native::<AttributedClassNode>();
-    assert_eq!(
-        AttributedClassNode::__register_pytree_node_class(attributed_token).unwrap(),
-        attributed_token
-    );
+    let attributed_duplicate =
+        AttributedClassNode::__register_pytree_node_class(attributed_token).unwrap_err();
+    assert_eq!(attributed_duplicate.class, SourceErrorClass::ValueError);
     let keyed_attribute_token = ClassToken::native::<AttributedKeyedClass>();
+    let keyed_attribute_duplicate =
+        AttributedKeyedClass::__register_pytree_with_keys_class(keyed_attribute_token).unwrap_err();
     assert_eq!(
-        AttributedKeyedClass::__register_pytree_with_keys_class(keyed_attribute_token).unwrap(),
-        keyed_attribute_token
+        keyed_attribute_duplicate.class,
+        SourceErrorClass::ValueError
     );
     let keyed_attribute = val(AttributedKeyedClass(10));
     assert_eq!(

@@ -8,7 +8,7 @@ use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, LazyLock, Mutex, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use indexmap::IndexMap;
 
@@ -358,6 +358,36 @@ fn all_registries() -> [&'static PyTreeRegistry; 4] {
 }
 
 static PYTREE_REGISTRATION_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+/// Inventory entry emitted by the PyTree class-registration attributes.
+pub struct PyTreeClassRegistration {
+    register: fn() -> Result<(), SourceError>,
+}
+
+impl PyTreeClassRegistration {
+    pub const fn new(register: fn() -> Result<(), SourceError>) -> Self {
+        Self { register }
+    }
+}
+
+inventory::collect!(PyTreeClassRegistration);
+
+static PYTREE_CLASS_REGISTRATIONS: OnceLock<Result<(), (SourceErrorClass, String)>> =
+    OnceLock::new();
+
+fn ensure_pytree_class_registrations() -> Result<(), SourceError> {
+    let result = PYTREE_CLASS_REGISTRATIONS.get_or_init(|| {
+        for registration in inventory::iter::<PyTreeClassRegistration> {
+            if let Err(error) = (registration.register)() {
+                return Err((error.class, error.message));
+            }
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err((class, message)) => Err(SourceError::new(*class, message.clone())),
+    }
+}
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum PyTreeNodeKind {
@@ -458,7 +488,10 @@ impl PyTreeRegistry {
         if map.contains_key(&type_id) {
             return Err(SourceError::new(
                 SourceErrorClass::ValueError,
-                "Duplicate custom PyTree node type registration",
+                format!(
+                    "Duplicate custom PyTreeDef type registration for {}.",
+                    reg.type_name
+                ),
             ));
         }
         map.insert(type_id, reg);
@@ -478,6 +511,7 @@ impl PyTreeRegistry {
         value: &PyTreeValue,
         with_keys: bool,
     ) -> Result<Option<FlattenedLevel>, SourceError> {
+        ensure_pytree_class_registrations()?;
         let any_ref: &dyn Any = &**value;
         let type_id = any_ref.type_id();
 
@@ -1208,6 +1242,7 @@ pub fn register_pytree_node(
     unflatten: UnflattenFn,
     flatten_with_keys: Option<FlattenWithKeysFn>,
 ) -> Result<(), SourceError> {
+    let type_name = Into::<String>::into(type_name);
     let _guard = PYTREE_REGISTRATION_LOCK
         .lock()
         .expect("PyTree registration lock poisoned");
@@ -1218,10 +1253,10 @@ pub fn register_pytree_node(
     {
         return Err(SourceError::new(
             SourceErrorClass::ValueError,
-            "Duplicate custom PyTree node type registration",
+            format!("Duplicate custom PyTreeDef type registration for {type_name}."),
         ));
     }
-    let type_name = type_name.into();
+    let type_name = Into::<String>::into(type_name);
     for registry in registries {
         registry.register_node(
             type_id,
@@ -1276,7 +1311,7 @@ where
         Arc::new(|aux, children| Ok(Arc::new(T::tree_unflatten(aux, children)?) as PyTreeValue));
     register_pytree_node(
         TypeId::of::<T>(),
-        std::any::type_name::<T>(),
+        class.descriptor().display_name().to_owned(),
         flatten,
         unflatten,
         None,
@@ -1316,7 +1351,7 @@ where
         Arc::new(|aux, children| Ok(Arc::new(T::tree_unflatten(aux, children)?) as PyTreeValue));
     register_pytree_node(
         TypeId::of::<T>(),
-        std::any::type_name::<T>(),
+        class.descriptor().display_name().to_owned(),
         flatten,
         unflatten,
         Some(flatten_with_keys),

@@ -710,11 +710,23 @@ fn register_pytree_class_attribute(
             .into();
         }
     };
-    let (impl_generics, type_generics, where_clause) = generics.split_for_impl();
+    if !generics.params.is_empty() {
+        return syn::Error::new_spanned(
+            generics,
+            "pytree class registration attributes require a concrete non-generic type; use the function form for each monomorphization",
+        )
+        .into_compile_error()
+        .into();
+    }
     let method = if keyed {
         format_ident!("__register_pytree_with_keys_class")
     } else {
         format_ident!("__register_pytree_node_class")
+    };
+    let auto_method = if keyed {
+        format_ident!("__register_pytree_with_keys_class_auto")
+    } else {
+        format_ident!("__register_pytree_node_class_auto")
     };
     let register = if keyed {
         quote! { #root::_src::tree_util::register_pytree_with_keys_class::<Self>(class) }
@@ -724,7 +736,7 @@ fn register_pytree_class_attribute(
     quote! {
         #item
 
-        impl #impl_generics #ident #type_generics #where_clause {
+        impl #ident {
             #[doc(hidden)]
             pub fn #method(
                 class: #root::_src::custom_api_util::ClassToken,
@@ -734,11 +746,22 @@ fn register_pytree_class_attribute(
             > {
                 #register
             }
+
+            #[doc(hidden)]
+            pub fn #auto_method() -> ::std::result::Result<(), #root::_src::core::SourceError> {
+                Self::#method(
+                    #root::_src::custom_api_util::ClassToken::native::<Self>(),
+                )
+                .map(|_| ())
+            }
+        }
+
+        #root::inventory::submit! {
+            #root::_src::tree_util::PyTreeClassRegistration::new(#ident::#auto_method)
         }
     }
     .into()
 }
-
 /// Register a typed Rust PyTree class through the shared node registry.
 #[proc_macro_attribute]
 pub fn register_pytree_node_class(attr: TokenStream, item: TokenStream) -> TokenStream {
