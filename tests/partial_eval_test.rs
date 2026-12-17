@@ -15,10 +15,11 @@ use jax::_src::interpreters::partial_eval::{
     BoolOrMask, DceProvider, DefaultDceProvider, DynamicJaxprTrace, DynamicJaxprValue,
     DynamicPrimitiveEvalOutput, Instantiate, JaxprTrace, JaxprTracer, JaxprTracerRecipe,
     JaxprValue, PartialEvalRuntime, PartialEvalValueProvider, PartialVal, PrimitiveEvalOutput,
-    convert_constvars_jaxpr, dce_jaxpr, dce_jaxpr_closed_call_rule, dce_jaxpr_consts,
+    close_jaxpr, convert_constvars_jaxpr, dce_jaxpr, dce_jaxpr_closed_call_rule, dce_jaxpr_consts,
     default_process_primitive, dynamic_default_process_primitive, dynamic_new_arg,
-    dynamic_to_jaxpr_tracer, has_effects, instantiate_const, make_jaxpr_effects, move_envvars,
-    new_eqn_recipe, partition_pvals, separate_consts, to_jaxpr_tracer, trace_to_jaxpr_nounits,
+    dynamic_to_jaxpr_tracer, has_effects, instantiate_const, make_jaxpr_effects,
+    move_binders_to_back, move_binders_to_front, move_envvars, new_eqn_recipe, partition_pvals,
+    separate_consts, to_jaxpr_tracer, trace_to_jaxpr_dynamic, trace_to_jaxpr_nounits,
     trace_to_subjaxpr_nounits_fwd, tracers_to_jaxpr,
 };
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
@@ -727,7 +728,45 @@ fn envvar_const_transforms_and_nounits_tracing_work() {
     .unwrap();
     let moved = move_envvars(&runtime, &base_jaxpr, &[true, false]).unwrap();
     let moved_invars = moved.invars().read().unwrap().clone();
-    assert_eq!(moved_invars, vec![v1, v0, v2]);
+    assert_eq!(moved_invars, vec![v1.clone(), v0.clone(), v2.clone()]);
+
+    // close_jaxpr is the 0.12.1 identity now that Jaxpr carries its consts.
+    assert!(close_jaxpr(base_jaxpr.clone()) == base_jaxpr);
+
+    // move_binders_to_front / back permute invars and keep arg-name metadata.
+    let front = move_binders_to_front(&runtime, &base_jaxpr, &[false, true, false]).unwrap();
+    assert_eq!(
+        front.invars().read().unwrap().clone(),
+        vec![v1.clone(), v0.clone(), v2.clone()]
+    );
+    assert!(front.debug_info().arg_names().is_none());
+    let named = base_jaxpr
+        .replace(
+            &runtime,
+            jax::_src::core::JaxprReplacement {
+                debug_info: Some(test_debug_info(
+                    Some(vec!["a".to_owned(), "b".to_owned(), "c".to_owned()]),
+                    ResultPaths::Unknown,
+                )),
+                ..jax::_src::core::JaxprReplacement::default()
+            },
+        )
+        .unwrap();
+    let named_front = move_binders_to_front(&runtime, &named, &[true, false, false]).unwrap();
+    assert_eq!(
+        named_front.debug_info().arg_names().unwrap().as_ref(),
+        ["a".to_owned(), "b".to_owned(), "c".to_owned()]
+    );
+    let named_back = move_binders_to_back(&runtime, &named, &[true, false, false]).unwrap();
+    assert_eq!(
+        named_back.debug_info().arg_names().unwrap().as_ref(),
+        ["b".to_owned(), "c".to_owned(), "a".to_owned()]
+    );
+    let back = move_binders_to_back(&runtime, &base_jaxpr, &[true, false]).unwrap();
+    assert_eq!(
+        back.invars().read().unwrap().clone(),
+        vec![v1.clone(), v2.clone(), v0.clone()]
+    );
 
     // trace_to_subjaxpr_nounits_fwd identifies forwarded input constants by object identity.
     let fwd_res = trace_to_subjaxpr_nounits_fwd(
@@ -1412,4 +1451,86 @@ fn dynamic_jaxpr_trace_auto_dce_const_finalization_and_progenitors() {
     .unwrap();
     drop(dropped_pure);
     assert_eq!(no_dce.owner().eqn_count(), 1);
+}
+
+#[test]
+fn trace_to_jaxpr_dynamic_keeps_selected_inputs_and_checks_outputs() {
+    let runtime = TestRuntime::new(true);
+    let provider = TestValueProvider;
+    let aval0 = AbstractValueRef::new(ScalarAval::new("f32[]"));
+    let aval1 = AbstractValueRef::new(ScalarAval::new("i64[]"));
+    let debug = test_debug_info(
+        Some(vec!["x".to_owned(), "y".to_owned()]),
+        ResultPaths::Unknown,
+    );
+
+    // Identity over the second input only: first input is not bound.
+    let (jaxpr, out_avals, consts) = trace_to_jaxpr_dynamic(
+        |_trace, args| {
+            assert_eq!(args.len(), 1);
+            Ok(vec![args[0].clone()])
+        },
+        &[aval0.clone(), aval1.clone()],
+        Some(&[false, true]),
+        false,
+        false,
+        debug.clone(),
+        None,
+        &provider,
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(jaxpr.invars().read().unwrap().len(), 1);
+    assert!(consts.is_empty());
+    assert_eq!(out_avals.len(), 1);
+    assert_eq!(
+        out_avals[0].source_repr().unwrap(),
+        aval1.source_repr().unwrap()
+    );
+
+    // Both inputs kept, identity result.
+    let (jaxpr, out_avals, _) = trace_to_jaxpr_dynamic(
+        |_trace, args| Ok(vec![args[0].clone()]),
+        &[aval0.clone(), aval1.clone()],
+        None,
+        false,
+        false,
+        debug.clone(),
+        None,
+        &provider,
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(jaxpr.invars().read().unwrap().len(), 2);
+    assert_eq!(out_avals.len(), 1);
+
+    // Invalid return jaxtype is a TypeError naming the traced function.
+    let err = trace_to_jaxpr_dynamic(
+        |_trace, _args| Ok(vec![Arc::new(InvalidHost) as CoreIrValue]),
+        std::slice::from_ref(&aval0),
+        None,
+        false,
+        false,
+        test_debug_info(Some(vec!["x".to_owned()]), ResultPaths::Unknown),
+        None,
+        &provider,
+        &runtime,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("not a valid JAX type"), "{err}");
+
+    // keep_inputs must match in_avals length.
+    let err = trace_to_jaxpr_dynamic(
+        |_trace, _args| Ok(Vec::new()),
+        &[],
+        Some(&[true]),
+        false,
+        false,
+        test_debug_info(None, ResultPaths::Unknown),
+        None,
+        &provider,
+        &runtime,
+    )
+    .unwrap_err();
+    assert!(err.to_string().contains("keep_inputs length"));
 }

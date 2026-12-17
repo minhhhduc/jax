@@ -1114,6 +1114,207 @@ pub fn tracers_to_jaxpr(
     Ok((jaxpr, const_vals, env_vals))
 }
 
+/// Source `trace_to_jaxpr_dynamic`: trace a flattened callable into a jaxpr with
+/// dynamic (non-staged) input avals.
+///
+/// Returns `(jaxpr, out_avals, consts)`. `keep_inputs` controls which inputs are
+/// bound as dynamic variables; dropped inputs are still validated by the caller.
+#[allow(clippy::too_many_arguments)]
+pub fn trace_to_jaxpr_dynamic<F>(
+    fun: F,
+    in_avals: &[AbstractValueRef],
+    keep_inputs: Option<&[bool]>,
+    lower: bool,
+    auto_dce: bool,
+    debug_info: DebugInfo,
+    parent_trace: Option<&CoreIrValue>,
+    provider: &dyn PartialEvalValueProvider,
+    runtime: &dyn PartialEvalRuntime,
+) -> Result<(Jaxpr, Vec<AbstractValueRef>, Vec<CoreIrValue>), JaxprError>
+where
+    F: FnOnce(&TraceRef<DynamicJaxprTrace>, &[CoreIrValue]) -> Result<Vec<CoreIrValue>, JaxprError>,
+{
+    if runtime.enable_checks() {
+        debug_info
+            .try_assert_arg_names(in_avals.len())
+            .map_err(JaxprError::Source)?;
+    }
+    let keep: Vec<bool> = match keep_inputs {
+        Some(mask) => {
+            if mask.len() != in_avals.len() {
+                return Err(JaxprError::Assertion {
+                    message: format!(
+                        "keep_inputs length {} does not match {} in_avals",
+                        mask.len(),
+                        in_avals.len()
+                    ),
+                });
+            }
+            mask.to_vec()
+        }
+        None => vec![true; in_avals.len()],
+    };
+    let trace = DynamicJaxprTrace::new(
+        Some(debug_info.clone()),
+        parent_trace.cloned(),
+        lower,
+        auto_dce,
+    );
+    let src = runtime.current_source_info();
+    let mut in_tracers = Vec::new();
+    for (aval, keep) in in_avals.iter().zip(keep.iter()) {
+        if *keep {
+            in_tracers
+                .push(Arc::new(dynamic_new_arg(&trace, aval.clone(), src.clone())) as CoreIrValue);
+        }
+    }
+    let ans = fun(&trace, &in_tracers)?;
+
+    for (index, value) in ans.iter().enumerate() {
+        if !provider.valid_jaxtype(value) {
+            let extra = debug_info
+                .resolve_result_paths()
+                .ok()
+                .and_then(|resolved| match resolved.result_paths() {
+                    ResultPaths::Known(paths) => paths
+                        .get(index)
+                        .map(|path| format!(" at output component {path}")),
+                    _ => None,
+                })
+                .unwrap_or_default();
+            return Err(JaxprError::Core(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!(
+                    "function {} traced for {} returned a value{} which is not a valid JAX type",
+                    debug_info.func_src_info(),
+                    debug_info.traced_for(),
+                    extra
+                ),
+            ))));
+        }
+    }
+
+    let mut out_tracers = Vec::with_capacity(ans.len());
+    for value in &ans {
+        out_tracers.push(
+            dynamic_to_jaxpr_tracer(
+                &trace,
+                DynamicJaxprValue::Known(Arc::clone(value)),
+                src.clone(),
+                provider,
+            )
+            .map_err(JaxprError::Core)?,
+        );
+    }
+    // Dropped inputs have no invars, so their arg names must be dropped too.
+    let bound_dbg = debug_info.replace(super::super::linear_util::DebugInfoReplacement {
+        arg_names: Some(debug_info.arg_names().map(|names| {
+            names
+                .iter()
+                .zip(keep.iter())
+                .filter(|(_, keep)| **keep)
+                .map(|(name, _)| name.clone())
+                .collect::<Vec<String>>()
+        })),
+        ..super::super::linear_util::DebugInfoReplacement::default()
+    });
+    let (jaxpr, consts) = trace.owner().to_jaxpr(&out_tracers, bound_dbg, runtime)?;
+    trace.owner().invalidate();
+    if runtime.enable_checks() {
+        runtime.check_jaxpr(&jaxpr).map_err(JaxprError::Source)?;
+    }
+    let out_avals = jaxpr.out_avals();
+    Ok((jaxpr, out_avals, consts))
+}
+
+/// Source `close_jaxpr`: since 0.12.1 merged `Jaxpr` and `ClosedJaxpr`, every
+/// jaxpr is already closed (constvars are the inputs with attached consts).
+pub fn close_jaxpr(jaxpr: Jaxpr) -> Jaxpr {
+    jaxpr
+}
+
+fn permute_binders<T: Clone>(items: &[T], to_move: &[bool], front: bool) -> Vec<T> {
+    let mut moved = Vec::new();
+    let mut kept = Vec::new();
+    for (item, &mv) in items.iter().zip(to_move.iter()) {
+        if mv == front {
+            moved.push(item.clone());
+        } else {
+            kept.push(item.clone());
+        }
+    }
+    moved.extend(kept);
+    moved
+}
+
+/// Source `move_binders_to_front`: move the invars selected by `to_move` to the
+/// front, permuting `debug_info.arg_names` alongside them.
+pub fn move_binders_to_front(
+    runtime: &dyn JaxprConstructionRuntime,
+    jaxpr: &Jaxpr,
+    to_move: &[bool],
+) -> Result<Jaxpr, JaxprError> {
+    let invars = jaxpr
+        .invars()
+        .read()
+        .expect("Jaxpr invars lock poisoned")
+        .clone();
+    if invars.len() != to_move.len() {
+        return Err(JaxprError::Assertion {
+            message: format!(
+                "move_binders_to_front mask length {} does not match {} invars",
+                to_move.len(),
+                invars.len()
+            ),
+        });
+    }
+    let new_invars = permute_binders(&invars, to_move, true);
+    let dbg = jaxpr.debug_info();
+    let new_arg_names = dbg.arg_names().map(|names| {
+        names
+            .iter()
+            .zip(to_move.iter())
+            .filter(|(_, mv)| **mv)
+            .chain(names.iter().zip(to_move.iter()).filter(|(_, mv)| !**mv))
+            .map(|(name, _)| name.clone())
+            .collect::<Vec<String>>()
+    });
+    let new_dbg = dbg.replace(super::super::linear_util::DebugInfoReplacement {
+        arg_names: Some(new_arg_names),
+        ..super::super::linear_util::DebugInfoReplacement::default()
+    });
+    jaxpr.replace(
+        runtime,
+        JaxprReplacement {
+            invars: Some(Some(new_invars)),
+            debug_info: Some(new_dbg),
+            ..JaxprReplacement::default()
+        },
+    )
+}
+
+/// Source `move_binders_to_back`: pad the mask and forward the complement.
+pub fn move_binders_to_back(
+    runtime: &dyn JaxprConstructionRuntime,
+    jaxpr: &Jaxpr,
+    to_move: &[bool],
+) -> Result<Jaxpr, JaxprError> {
+    let invar_count = jaxpr
+        .invars()
+        .read()
+        .expect("Jaxpr invars lock poisoned")
+        .len();
+    if to_move.len() > invar_count {
+        return Err(JaxprError::Assertion {
+            message: "to_move mask length exceeds jaxpr invars".to_owned(),
+        });
+    }
+    let mut padded = to_move.to_vec();
+    padded.resize(invar_count, false);
+    let inverted: Vec<bool> = padded.iter().map(|mv| !mv).collect();
+    move_binders_to_front(runtime, jaxpr, &inverted)
+}
+
 /// Move the leading `invars` selected by `which` after the unselected leading `invars`.
 pub fn move_envvars(
     runtime: &dyn JaxprConstructionRuntime,
