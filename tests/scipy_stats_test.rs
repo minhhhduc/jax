@@ -573,6 +573,7 @@ fn logistic_function_like_macros_share_the_public_functions() {
     let one_arg = jax::macros::scipy::stats::logistic::cdf!(x.clone()).unwrap();
     let default_loc = jax::_src::scipy::stats::logistic::default_integer(0);
     let default_scale = jax::_src::scipy::stats::logistic::default_integer(1);
+    assert!((&*default_loc as &dyn Any).downcast_ref::<i64>().is_some());
     let expected = logistic::cdf(&x, &default_loc, &default_scale).unwrap();
     assert_eq!(f32_data(&one_arg), f32_data(&expected));
     let two_arg = jax::macros::scipy::stats::logistic::cdf!(x.clone(), loc.clone()).unwrap();
@@ -597,8 +598,8 @@ fn logistic_function_like_macros_share_the_public_functions() {
 fn logistic_reads_live_dtype_config_and_strict_promotion() {
     let x = Arc::new(HostArray::from_storage(vec![1], HostStorage::I64(vec![0])).unwrap())
         as CoreIrValue;
-    let base = abstract_arrays::dtype_config();
-    let _config_guard = DtypeConfigGuard::install(base);
+    let _config_guard = DtypeConfigGuard::install(DtypeConfig::default());
+    let base = _config_guard.previous;
     abstract_arrays::set_dtype_config(DtypeConfig {
         enable_x64: false,
         ..base
@@ -622,6 +623,10 @@ fn logistic_reads_live_dtype_config_and_strict_promotion() {
         numpy_dtype_promotion: jax::_src::dtypes::NumpyDtypePromotion::Strict,
         ..DtypeConfig::default()
     });
+    let float_x = arr(vec![0.0]);
+    let float_loc = arr(vec![0.0]);
+    assert!(jax::macros::scipy::stats::logistic::cdf!(float_x.clone()).is_ok());
+    assert!(jax::macros::scipy::stats::logistic::cdf!(float_x.clone(), float_loc.clone()).is_ok());
     assert!(logistic::cdf(&float, &integer, &float).is_err());
     drop(_config_guard);
     assert_eq!(abstract_arrays::dtype_config(), base);
