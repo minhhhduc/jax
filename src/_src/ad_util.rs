@@ -147,19 +147,29 @@ static ADD_JAXVALS_P: LazyLock<Primitive> = LazyLock::new(|| {
                 "expected AbstractValueRef in add_any abstract_eval",
             ))
         })?;
-        if !core::typematch(a0, a1, false) {
-            return Err(CoreIrError::Source(SourceError::with_arguments(
-                SourceErrorClass::AssertionError,
-                "<deferred add_abstract assertion arguments>",
-                (a0.clone(), a1.clone()) as AddAbstractErrorArguments,
-            )));
-        }
+        add_abstract(a0, a1)?;
         Ok(Arc::clone(&args[0]))
     });
     prim.def_impl(impl_cb);
     prim.def_abstract_eval(abstract_cb);
     prim
 });
+
+/// Source `ad_util.add_abstract`: validate matching abstract values and return
+/// the original left abstract-value handle.
+pub fn add_abstract(
+    x: &AbstractValueRef,
+    y: &AbstractValueRef,
+) -> Result<AbstractValueRef, CoreIrError> {
+    if !core::typematch(x, y, false) {
+        return Err(CoreIrError::Source(SourceError::with_arguments(
+            SourceErrorClass::AssertionError,
+            "<deferred add_abstract assertion arguments>",
+            (x.clone(), y.clone()) as AddAbstractErrorArguments,
+        )));
+    }
+    Ok(x.clone())
+}
 
 pub fn add_jaxvals_p() -> &'static Primitive {
     &ADD_JAXVALS_P

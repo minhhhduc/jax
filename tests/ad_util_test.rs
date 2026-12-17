@@ -4,7 +4,7 @@ use std::fmt;
 use std::sync::Arc;
 
 use jax::_src::ad_util::{
-    AdUtilProvider, SymbolicZero, Zero, a2tz, add_any_p, add_jaxvals, add_jaxvals_p,
+    AdUtilProvider, SymbolicZero, Zero, a2tz, add_abstract, add_any_p, add_jaxvals, add_jaxvals_p,
     empty_like_aval, instantiate, p2cz, p2tz, register_aval_empty_liker, register_aval_zeros_liker,
     register_raw_jaxval_adder, replace_internal_symbolic_zeros, replace_rule_output_symbolic_zeros,
     stop_gradient_impl, stop_gradient_p, zero_from_primal, zeros_like_aval, zeros_like_jaxval,
@@ -201,16 +201,19 @@ fn add_abstract_uses_typematch_and_retains_assert_arguments() {
         weak_type: true,
         memory_space: MemorySpace::Device,
     });
+    let direct = add_abstract(&left, &weak_right).unwrap();
+    assert!(direct.ptr_eq(&left));
+    let via_macro = jax::macros::_src::ad_util::add_abstract!(&left, &weak_right).unwrap();
+    assert!(via_macro.ptr_eq(&left));
+    let left_arg: CoreIrValue = Arc::new(left.clone());
     let matched = add_jaxvals_p()
         .abstract_eval(
-            &[
-                Arc::new(left.clone()) as CoreIrValue,
-                Arc::new(weak_right) as CoreIrValue,
-            ],
+            &[Arc::clone(&left_arg), Arc::new(weak_right) as CoreIrValue],
             &JaxprParams::default(),
         )
         .unwrap();
     let matched = matched.downcast_ref::<JaxprTuple>().unwrap().items();
+    assert!(Arc::ptr_eq(&matched[0], &left_arg));
     assert!(
         matched[0]
             .downcast_ref::<AbstractValueRef>()
