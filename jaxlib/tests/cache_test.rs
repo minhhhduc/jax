@@ -193,3 +193,48 @@ fn callback_errors_are_thread_local() {
         CacheError::Callback("hash failed for right".to_owned())
     );
 }
+
+#[test]
+fn structured_key_retains_parts_and_preserves_source_comparison_order() {
+    let cache = StrongLruCache::new(8).unwrap();
+    let context = jaxlib::cache::CacheObject::new(b"context".to_vec());
+    let keyword = jaxlib::cache::CacheObject::new(b"name".to_vec());
+    let argument = jaxlib::cache::CacheObject::new(b"argument".to_vec());
+    let treedef = jaxlib::cache::CacheObject::new(b"tree".to_vec());
+    let key = jaxlib::cache::StructuredCacheKey::new(
+        Some(context.clone()),
+        vec![keyword.clone()],
+        vec![argument.clone()],
+        Some(treedef.clone()),
+    );
+    cache
+        .insert_structured(&key, &CacheValue::new(b"value".to_vec()))
+        .unwrap();
+    drop(key);
+    let equal_values = jaxlib::cache::StructuredCacheKey::new(
+        Some(jaxlib::cache::CacheObject::new(b"context".to_vec())),
+        vec![keyword],
+        vec![jaxlib::cache::CacheObject::new(b"argument".to_vec())],
+        Some(jaxlib::cache::CacheObject::new(b"tree".to_vec())),
+    );
+    assert_eq!(
+        cache
+            .lookup_structured(&equal_values)
+            .unwrap()
+            .unwrap()
+            .as_bytes(),
+        b"value"
+    );
+    let different_keyword = jaxlib::cache::StructuredCacheKey::new(
+        Some(context),
+        vec![jaxlib::cache::CacheObject::new(b"name".to_vec())],
+        vec![argument],
+        Some(treedef),
+    );
+    assert!(
+        cache
+            .lookup_structured(&different_keyword)
+            .unwrap()
+            .is_none()
+    );
+}

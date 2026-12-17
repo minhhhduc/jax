@@ -1,3 +1,18 @@
+/* Copyright 2026 The JAX Authors
+
+Licensed under the Apache License, Version 2.0 (the "License");
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
 #include "cache_c_api.h"
 
 #include <exception>
@@ -11,13 +26,26 @@ thread_local std::string g_last_error;
 void SetError(const char* message) { g_last_error = message == nullptr ? "" : message; }
 void SetError(const std::exception& error) { g_last_error = error.what(); }
 
+jax::cache::ObjectKeyView ConvertKey(const JaxCacheKeyView& key) {
+  return {.context = key.context,
+          .kwnames = key.kwnames,
+          .kwnames_len = key.kwnames_len,
+          .args = key.args,
+          .args_len = key.args_len,
+          .treedef = key.treedef,
+          .has_treedef = key.has_treedef != 0};
+}
+
 struct Handle {
   jax::cache::StrongCache cache;
 
   Handle(JaxCacheCallbacks callbacks, int64_t maxsize, uint32_t num_shards)
       : cache(jax::cache::Callbacks{callbacks.user, callbacks.hash,
                                     callbacks.equal, callbacks.value_retain,
-                                    callbacks.value_release, callbacks.compute},
+                                    callbacks.value_release, callbacks.compute,
+                                    callbacks.object_hash, callbacks.object_equal,
+                                    callbacks.object_retain, callbacks.object_release,
+                                    callbacks.compute_key},
               maxsize, num_shards) {}
 };
 
@@ -111,6 +139,68 @@ int Call(void* raw, const uint8_t* data, size_t len,
   }
 }
 
+int LookupKey(void* raw, const JaxCacheKeyView* key,
+              void** out_value) noexcept {
+  try {
+    if (raw == nullptr || key == nullptr || out_value == nullptr) {
+      SetError("invalid structured cache lookup argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    *out_value = static_cast<Handle*>(raw)->cache.LookupObject(ConvertKey(*key));
+    return *out_value == nullptr ? JAX_CACHE_NOT_FOUND : JAX_CACHE_OK;
+  } catch (const jax::cache::CallbackError& error) {
+    SetError(error);
+    return JAX_CACHE_CALLBACK_ERROR;
+  } catch (const std::exception& error) {
+    SetError(error);
+    return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown structured cache lookup failure");
+    return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
+
+int InsertKey(void* raw, const JaxCacheKeyView* key, void* value) noexcept {
+  try {
+    if (raw == nullptr || key == nullptr || value == nullptr) {
+      SetError("invalid structured cache insertion argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    static_cast<Handle*>(raw)->cache.InsertObject(ConvertKey(*key), value);
+    return JAX_CACHE_OK;
+  } catch (const jax::cache::CallbackError& error) {
+    SetError(error);
+    return JAX_CACHE_CALLBACK_ERROR;
+  } catch (const std::exception& error) {
+    SetError(error);
+    return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown structured cache insertion failure");
+    return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
+
+int CallKey(void* raw, const JaxCacheKeyView* key,
+            void** out_value) noexcept {
+  try {
+    if (raw == nullptr || key == nullptr || out_value == nullptr) {
+      SetError("invalid structured cache call argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    *out_value = static_cast<Handle*>(raw)->cache.CallObject(ConvertKey(*key));
+    return JAX_CACHE_OK;
+  } catch (const jax::cache::CallbackError& error) {
+    SetError(error);
+    return JAX_CACHE_CALLBACK_ERROR;
+  } catch (const std::exception& error) {
+    SetError(error);
+    return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown structured cache call failure");
+    return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
+
 int Clear(void* raw) noexcept {
   try {
     if (raw == nullptr) {
@@ -149,8 +239,9 @@ int Info(void* raw, JaxCacheInfo* out_info) noexcept {
   }
 }
 
-const JaxCacheApi kApi = {sizeof(JaxCacheApi), 0, 2, &CreateStrong, &Destroy,
-                          &Lookup, &Insert, &Call, &Clear, &Info,
+const JaxCacheApi kApi = {sizeof(JaxCacheApi), 0, 3, &CreateStrong, &Destroy,
+                          &Lookup, &Insert, &Call, &LookupKey, &InsertKey,
+                          &CallKey, &Clear, &Info,
                           []() -> const char* { return g_last_error.c_str(); }};
 }  // namespace
 

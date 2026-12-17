@@ -40,21 +40,115 @@ struct RetainedValue {
 
 }  // namespace
 
+ObjectKeyParts::~ObjectKeyParts() {
+  if (callbacks.object_release == nullptr) return;
+  if (context != nullptr) callbacks.object_release(callbacks.user, context);
+  for (void* object : kwnames) callbacks.object_release(callbacks.user, object);
+  for (void* object : args) callbacks.object_release(callbacks.user, object);
+  if (has_treedef && treedef != nullptr) {
+    callbacks.object_release(callbacks.user, treedef);
+  }
+}
+
+namespace {
+uint64_t MixObjectHash(uint64_t state, uint64_t value) {
+  state ^= value + UINT64_C(0x9e3779b97f4a7c15) + (state << 6) + (state >> 2);
+  return state;
+}
+
+uint64_t HashObjectView(const ObjectKeyView& view, const Callbacks& callbacks) {
+  if (callbacks.object_hash == nullptr) {
+    throw CallbackError("cache object hash callback is null");
+  }
+  uint64_t result = UINT64_C(0x243f6a8885a308d3);
+  auto hash_object = [&](void* object) {
+    uint64_t value = 0;
+    if (callbacks.object_hash(callbacks.user, object, &value) != 0) {
+      throw CallbackError("cache object hash callback failed");
+    }
+    result = MixObjectHash(result, value);
+  };
+  if (view.context != nullptr) hash_object(view.context);
+  for (size_t i = 0; i < view.kwnames_len; ++i) {
+    result = MixObjectHash(
+        result, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view.kwnames[i])));
+  }
+  for (size_t i = 0; i < view.args_len; ++i) hash_object(const_cast<void*>(view.args[i]));
+  if (view.has_treedef && view.treedef != nullptr) hash_object(view.treedef);
+  return result;
+}
+
+bool EqualObject(void* left, void* right, const Callbacks& callbacks) {
+  if (left == nullptr || right == nullptr) return left == right;
+  if (callbacks.object_equal == nullptr) {
+    throw CallbackError("cache object equality callback is null");
+  }
+  int equal = 0;
+  if (callbacks.object_equal(callbacks.user, left, right, &equal) != 0) {
+    throw CallbackError("cache object equality callback failed");
+  }
+  return equal != 0;
+}
+
+bool EqualObjectViews(const ObjectKeyView& left, const ObjectKeyView& right,
+                      const Callbacks& callbacks, bool pointer_identity) {
+  if (left.context == nullptr || right.context == nullptr) {
+    if (left.context != right.context) return false;
+  } else if (pointer_identity ? left.context != right.context
+                              : !EqualObject(left.context, right.context, callbacks)) {
+    return false;
+  }
+  if (left.kwnames_len != right.kwnames_len || left.args_len != right.args_len ||
+      left.has_treedef != right.has_treedef) return false;
+  for (size_t i = 0; i < left.kwnames_len; ++i) {
+    if (left.kwnames[i] != right.kwnames[i]) return false;
+  }
+  for (size_t i = 0; i < left.args_len; ++i) {
+    void* l = const_cast<void*>(left.args[i]);
+    void* r = const_cast<void*>(right.args[i]);
+    if (pointer_identity ? l != r : !EqualObject(l, r, callbacks)) return false;
+  }
+  if (left.has_treedef && !EqualObject(left.treedef, right.treedef, callbacks)) return false;
+  return true;
+}
+
+ObjectKeyView ViewOf(const ObjectKeyParts& parts) {
+  ObjectKeyView view;
+  view.context = parts.context;
+  view.kwnames = reinterpret_cast<const void* const*>(parts.kwnames.data());
+  view.kwnames_len = parts.kwnames.size();
+  view.args = reinterpret_cast<const void* const*>(parts.args.data());
+  view.args_len = parts.args.size();
+  view.treedef = parts.treedef;
+  view.has_treedef = parts.has_treedef;
+  return view;
+}
+}  // namespace
 bool StrongKey::SafeEqual::operator()(StrongKey a, StrongKey b) const {
   if (a.hash() != b.hash()) return false;
+  if (a.IsObject() || b.IsObject()) {
+    if (!a.IsObject() || !b.IsObject()) return false;
+    return EqualObjectViews(ViewOf(*a.object_parts()), ViewOf(*b.object_parts()),
+                            callbacks, false);
+  }
   if (callbacks.equal == nullptr) {
     throw CallbackError("cache equality callback is null");
   }
   int equal = 0;
-  int status = callbacks.equal(callbacks.user, a.bytes().data(),
-                               a.bytes().size(), b.bytes().data(),
-                               b.bytes().size(), &equal);
+  int status = callbacks.equal(callbacks.user, a.bytes().data(), a.bytes().size(),
+                               b.bytes().data(), b.bytes().size(), &equal);
   if (status != 0) {
     throw CallbackError("cache equality callback failed");
   }
   return equal != 0;
 }
 
+bool StrongKey::SafeEqual::operator()(StrongKey a,
+                                      const ObjectPointerKey& b) const {
+  if (!a.IsObject() || a.hash() != b.hash) return false;
+  return EqualObjectViews(ViewOf(*a.object_parts()), ViewOf(*b.parts), callbacks,
+                          true);
+}
 StrongCacheEntry::~StrongCacheEntry() {
   if (IsLinked()) Unlink();
   if (value != nullptr && parent != nullptr) {
@@ -100,6 +194,49 @@ StrongKey StrongCache::MakeKey(const uint8_t* data, size_t len) {
   return StrongKey(std::move(bytes), hash);
 }
 
+StrongKey StrongCache::MakeObjectKey(const ObjectKeyView& view) {
+  if ((view.kwnames_len != 0 && view.kwnames == nullptr) ||
+      (view.args_len != 0 && view.args == nullptr)) {
+    throw std::invalid_argument("cache object key array is null");
+  }
+  if (view.has_treedef && view.treedef == nullptr) {
+    throw std::invalid_argument("cache treedef handle is null");
+  }
+  if (callbacks_.object_retain == nullptr || callbacks_.object_release == nullptr) {
+    throw CallbackError("cache object retention callbacks are null");
+  }
+  uint64_t hash = HashObjectView(view, callbacks_);
+  auto parts = std::make_shared<ObjectKeyParts>();
+  parts->callbacks = callbacks_;
+  parts->context = view.context;
+  parts->has_treedef = view.has_treedef;
+  if (view.context != nullptr) {
+    callbacks_.object_retain(callbacks_.user, view.context);
+  }
+  try {
+    parts->kwnames.reserve(view.kwnames_len);
+    for (size_t i = 0; i < view.kwnames_len; ++i) {
+      void* object = const_cast<void*>(view.kwnames[i]);
+      callbacks_.object_retain(callbacks_.user, object);
+      parts->kwnames.push_back(object);
+    }
+    parts->args.reserve(view.args_len);
+    for (size_t i = 0; i < view.args_len; ++i) {
+      void* object = const_cast<void*>(view.args[i]);
+      callbacks_.object_retain(callbacks_.user, object);
+      parts->args.push_back(object);
+    }
+    parts->treedef = view.treedef;
+    if (view.has_treedef) callbacks_.object_retain(callbacks_.user, view.treedef);
+  } catch (...) {
+    if (view.context != nullptr) {
+      callbacks_.object_release(callbacks_.user, view.context);
+      parts->context = nullptr;
+    }
+    throw;
+  }
+  return StrongKey(std::move(parts), hash);
+}
 void StrongCache::Unlink(StrongCacheEntry* entry) {
   size_t shard_index = entry->key.hash() % num_shards_;
   Shard& shard = *shards_[shard_index];
@@ -146,17 +283,17 @@ StrongCache::EntryPtr StrongCache::EvictLeastRecentlyUsed(Shard& shard) {
   StrongCacheEntry* last = shard.lru_head.prev->prev->next;
   if (last == nullptr) return {};
   last->Unlink();
-  StrongKey::PointerStrongKey pointer_key{last->key.bytes_, last->key.hash()};
-  auto it = shard.entries.find(pointer_key);
+  auto it = last->key.IsObject()
+                 ? shard.entries.find(StrongKey::ObjectPointerKey{last->key.object_parts(), last->key.hash()})
+                 : shard.entries.find(StrongKey::PointerStrongKey{last->key.bytes_, last->key.hash()});
   if (it == shard.entries.end()) return {};
   EntryPtr retired = it->second;
   shard.entries.erase(it);
   return retired;
 }
 
-void StrongCache::Insert(const uint8_t* data, size_t len, void* value) {
+void StrongCache::InsertKey(const StrongKey& key, void* value) {
   if (value == nullptr) throw std::invalid_argument("cache value is null");
-  StrongKey key = MakeKey(data, len);
   size_t shard_index = key.hash() % num_shards_;
   Shard& shard = *shards_[shard_index];
   RetainedValue retained(callbacks_, value);
@@ -193,8 +330,8 @@ void StrongCache::Insert(const uint8_t* data, size_t len, void* value) {
   retired.reset();
 }
 
-void* StrongCache::Call(const uint8_t* data, size_t len) {
-  StrongKey key = MakeKey(data, len);
+void* StrongCache::CallKey(const StrongKey& key, const ObjectKeyView* object_view,
+                              const uint8_t* data, size_t len) {
   size_t shard_index = key.hash() % num_shards_;
   Shard& shard = *shards_[shard_index];
   EntryPtr entry;
@@ -237,15 +374,18 @@ void* StrongCache::Call(const uint8_t* data, size_t len) {
       return value;
     }
     lock.unlock();
-    return Call(data, len);
+    return CallKey(key, object_view, data, len);
   }
   void* produced = nullptr;
   int status = 0;
   try {
-    if (callbacks_.compute == nullptr) {
+    if ((object_view == nullptr && callbacks_.compute == nullptr) ||
+        (object_view != nullptr && callbacks_.compute_key == nullptr)) {
       status = -1;
     } else {
-      status = callbacks_.compute(callbacks_.user, data, len, &produced);
+      status = object_view != nullptr
+                    ? callbacks_.compute_key(callbacks_.user, object_view, &produced)
+                    : callbacks_.compute(callbacks_.user, data, len, &produced);
     }
   } catch (...) {
     status = -1;
@@ -254,8 +394,9 @@ void* StrongCache::Call(const uint8_t* data, size_t len) {
     std::lock_guard<std::recursive_mutex> lock(shard.lock);
     entry->completed = true;
     if (entry->IsLinked()) entry->Unlink();
-    StrongKey::PointerStrongKey pointer_key{entry->key.bytes_, entry->key.hash()};
-    auto it = shard.entries.find(pointer_key);
+    auto it = entry->key.IsObject()
+                   ? shard.entries.find(StrongKey::ObjectPointerKey{entry->key.object_parts(), entry->key.hash()})
+                   : shard.entries.find(StrongKey::PointerStrongKey{entry->key.bytes_, entry->key.hash()});
     if (it != shard.entries.end()) shard.entries.erase(it);
     entry->completion.notify_all();
     throw CallbackError("cache compute callback failed");
@@ -278,8 +419,7 @@ void* StrongCache::Call(const uint8_t* data, size_t len) {
   return produced;
 }
 
-void* StrongCache::Lookup(const uint8_t* data, size_t len) {
-  StrongKey key = MakeKey(data, len);
+void* StrongCache::LookupKey(const StrongKey& key) {
   size_t shard_index = key.hash() % num_shards_;
   Shard& shard = *shards_[shard_index];
   void* value = nullptr;
@@ -306,6 +446,31 @@ void* StrongCache::Lookup(const uint8_t* data, size_t len) {
   return value;
 }
 
+void StrongCache::Insert(const uint8_t* data, size_t len, void* value) {
+  InsertKey(MakeKey(data, len), value);
+}
+
+void StrongCache::InsertObject(const ObjectKeyView& view, void* value) {
+  InsertKey(MakeObjectKey(view), value);
+}
+
+void* StrongCache::Call(const uint8_t* data, size_t len) {
+  StrongKey key = MakeKey(data, len);
+  return CallKey(key, nullptr, data, len);
+}
+
+void* StrongCache::CallObject(const ObjectKeyView& view) {
+  StrongKey key = MakeObjectKey(view);
+  return CallKey(key, &view, nullptr, 0);
+}
+
+void* StrongCache::Lookup(const uint8_t* data, size_t len) {
+  return LookupKey(MakeKey(data, len));
+}
+
+void* StrongCache::LookupObject(const ObjectKeyView& view) {
+  return LookupKey(MakeObjectKey(view));
+}
 void StrongCache::ClearShard(Shard& shard,
                               std::vector<EntryPtr>& retired) {
   retired.reserve(retired.size() + shard.entries.size());
