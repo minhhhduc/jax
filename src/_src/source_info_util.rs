@@ -822,6 +822,13 @@ impl ExtendNameStack {
     }
 }
 
+/// Construct an [`ExtendNameStack`] context manager.
+///
+/// This is the Rust function form of source `extend_name_stack`.
+pub fn extend_name_stack(name: impl Into<String>) -> ExtendNameStack {
+    ExtendNameStack::new(name)
+}
+
 /// Source `SetNameStackContextManager`.
 pub struct SetNameStack {
     name_stack: NameStack,
@@ -862,6 +869,13 @@ impl SetNameStack {
         manager.exit();
         result
     }
+}
+
+/// Construct a [`SetNameStack`] context manager.
+///
+/// This is the Rust function form of source `set_name_stack`.
+pub fn set_name_stack(name_stack: NameStack) -> SetNameStack {
+    SetNameStack::new(name_stack)
 }
 
 /// Source `reset_name_stack`: replace the stack with an empty one.
@@ -911,6 +925,13 @@ impl TransformNameStack {
         manager.exit();
         result
     }
+}
+
+/// Construct a [`TransformNameStack`] context manager.
+///
+/// This is the Rust function form of source `transform_name_stack`.
+pub fn transform_name_stack(name: impl Into<String>) -> TransformNameStack {
+    TransformNameStack::new(name)
 }
 
 // ---------------------------------------------------------------------------

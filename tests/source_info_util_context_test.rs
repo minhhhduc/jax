@@ -5,6 +5,7 @@ use jax::_src::source_info_util::{
     is_user_filename, new_name_stack, new_name_stack_with_name, register_exclusion,
     register_inclusion, reset_name_stack, set_current, summarize,
 };
+use std::cell::Cell;
 
 #[test]
 fn default_context_is_empty() {
@@ -79,6 +80,50 @@ fn call_restores_the_context_after_a_panic() {
     assert!(result.is_err());
     assert_eq!(current_name_stack(), previous);
     set_current(current().replace(None, Some(new_name_stack())));
+}
+
+#[test]
+fn public_factories_and_bang_forms_forward_the_same_context_managers() {
+    let mut extend = jax::extend::source_info_util::extend_name_stack("function");
+    let extended = extend.enter();
+    assert_eq!(extended, new_name_stack_with_name("function"));
+    assert_eq!(
+        jax::extend::source_info_util::current_name_stack(),
+        extended
+    );
+    extend.exit();
+    assert!(jax::extend::source_info_util::current_name_stack().is_empty());
+
+    let mut set = jax::extend::source_info_util::set_name_stack(new_name_stack_with_name("set"));
+    set.enter();
+    assert_eq!(
+        jax::extend::source_info_util::current_name_stack(),
+        new_name_stack_with_name("set")
+    );
+    set.exit();
+
+    let mut transform = jax::macros::extend::source_info_util::transform_name_stack!("bang");
+    assert_eq!(transform.enter(), new_name_stack().transform("bang"));
+    transform.exit();
+
+    let calls = Cell::new(0);
+    let mut macro_manager = jax::macros::extend::source_info_util::extend_name_stack!({
+        calls.set(calls.get() + 1);
+        "once"
+    });
+    assert_eq!(calls.get(), 1);
+    macro_manager.enter();
+    assert_eq!(
+        jax::extend::source_info_util::current_name_stack(),
+        new_name_stack_with_name("once")
+    );
+    macro_manager.exit();
+
+    let mut internal_manager =
+        jax::macros::_src::source_info_util::set_name_stack!(new_name_stack_with_name("internal"));
+    internal_manager.enter();
+    assert_eq!(current_name_stack(), new_name_stack_with_name("internal"));
+    internal_manager.exit();
 }
 
 #[test]
