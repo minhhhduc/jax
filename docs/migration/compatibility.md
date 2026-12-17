@@ -52,6 +52,10 @@ case types from `partial_eval.py` in `src/_src/interpreters/partial_eval.rs`.
 - `remat_p` exposes its jaxpr output avals and positional effects, and the host
   seam evaluates the stored jaxpr (`prevent_cse`, `differentiated`, and the
   policy are carried as params, with policies wrapped in `RematPolicyValue`).
+- `remat_jvp` traces `ad.jvp_jaxpr`, detaches its consts as explicit operands
+  (source `convert_constvars_jaxpr` + `consts`), extends a tuple
+  `prevent_cse` mask, and re-binds `remat` with the tangent jaxpr; a boolean
+  `prevent_cse` passes through unchanged.
 - `name_p` is an identity primitive whose `name` parameter is a Rust `String`;
   `checkpoint_name`/`checkpoint_name_fwd` bind it through the host seam, and
   `install_name_rules` registers the source `name_jvp`/`name_batcher` rules

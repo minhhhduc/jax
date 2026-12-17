@@ -172,6 +172,29 @@ impl AdProvider for TestAdProvider {
         args: &[CoreIrValue],
         params: &JaxprParams,
     ) -> Result<CoreIrValue, CoreIrError> {
+        if primitive.name().as_deref().ok() == Some("remat") {
+            let jaxpr = params
+                .read()
+                .unwrap()
+                .get("jaxpr")
+                .unwrap()
+                .downcast_ref::<Jaxpr>()
+                .unwrap()
+                .clone();
+            let consts = jaxpr.consts().read().unwrap().clone();
+            let mut bridge = AdEvalBridge(self);
+            let outs =
+                eval_jaxpr(&jaxpr, &consts, args, false, &mut bridge).map_err(
+                    |error| match error {
+                        jax::_src::core::JaxprError::Core(error) => error,
+                        other => CoreIrError::Source(SourceError::new(
+                            SourceErrorClass::AssertionError,
+                            other.to_string(),
+                        )),
+                    },
+                )?;
+            return Ok(Arc::new(JaxprTuple::new(outs)) as CoreIrValue);
+        }
         if let Some(p) = primitive.as_primitive() {
             return p.call_impl(args, params);
         }
@@ -1252,4 +1275,58 @@ fn ad_subtrace_2_helpers_expose_tagged_jvp_and_linearization() {
     assert_eq!(inner.in_fwd, vec![None]);
     assert_eq!(inner.out_fwd, vec![None]);
     assert_eq!(inner.jaxpr.invars().read().unwrap().len(), 2);
+}
+
+#[test]
+fn remat_jvp_rule_rematerializes_through_the_tangent_jaxpr() {
+    use jax::_src::ad_checkpoint::{install_remat_rules, remat_bind};
+    install_remat_rules();
+
+    let (p, prov) = setup_math_prims();
+    let x = Var::new(f64_aval());
+    let y = Var::new(f64_aval());
+    let jaxpr = Jaxpr::new_normal(
+        &prov,
+        vec![],
+        vec![x.clone()],
+        vec![Atom::Var(y.clone())],
+        vec![new_jaxpr_eqn(
+            vec![Atom::Var(x)],
+            vec![y],
+            PrimitiveRef::from(&p.sin),
+            JaxprParams::default(),
+            Effects::new(),
+            Some(new_source_info()),
+            empty_ctx(),
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+
+    let (primals_out, tangents_out) = jvp(
+        |trace, args| {
+            let parent: CoreIrValue = Arc::new(trace.clone());
+            let out = remat_bind(
+                &[Arc::clone(&args[0])],
+                jaxpr.clone(),
+                true,
+                false,
+                None,
+                Some(&parent),
+                &prov,
+            )?;
+            jax::_src::interpreters::ad::unpack_multi_values(&out)
+        },
+        None,
+        &[f64_arc(1.2)],
+        &[f64_arc(2.0)],
+        &[true],
+        &prov,
+    )
+    .unwrap();
+    assert!((f64_val(&primals_out[0]) - 1.2_f64.sin()).abs() < 1e-12);
+    assert!((f64_val(&tangents_out[0]) - 2.0 * 1.2_f64.cos()).abs() < 1e-12);
 }

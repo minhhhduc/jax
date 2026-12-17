@@ -58,7 +58,7 @@ pub fn is_symbolic_zero(val: &CoreIrValue) -> bool {
         .is_some()
 }
 
-fn unpack_multi_values(val: &CoreIrValue) -> Result<Vec<CoreIrValue>, CoreIrError> {
+pub fn unpack_multi_values(val: &CoreIrValue) -> Result<Vec<CoreIrValue>, CoreIrError> {
     if let Some(tuple) = (&**val as &dyn Any).downcast_ref::<JaxprTuple>() {
         return Ok(tuple.items().to_vec());
     }

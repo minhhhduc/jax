@@ -420,3 +420,172 @@ pub fn param_remat_policy(params: &JaxprParams) -> RematPolicy {
         .map(|value| value.0)
         .unwrap_or_else(nothing_saveable)
 }
+
+// ---------------------------------------------------------------------------
+// remat JVP rule
+// ---------------------------------------------------------------------------
+
+fn remat_params(
+    jaxpr: Jaxpr,
+    prevent_cse: CoreIrValue,
+    differentiated: bool,
+    policy: RematPolicy,
+) -> JaxprParams {
+    let mut map = indexmap::IndexMap::new();
+    map.insert("jaxpr".to_owned(), Arc::new(jaxpr) as CoreIrValue);
+    map.insert("prevent_cse".to_owned(), prevent_cse);
+    map.insert(
+        "differentiated".to_owned(),
+        Arc::new(differentiated) as CoreIrValue,
+    );
+    map.insert(
+        "policy".to_owned(),
+        Arc::new(RematPolicyValue(policy)) as CoreIrValue,
+    );
+    Arc::new(std::sync::RwLock::new(map))
+}
+
+fn read_prevent_cse(params: &JaxprParams) -> CoreIrValue {
+    params
+        .read()
+        .expect("JaxprParams lock poisoned")
+        .get("prevent_cse")
+        .cloned()
+        .unwrap_or_else(|| Arc::new(true) as CoreIrValue)
+}
+
+fn pack_values(values: Vec<CoreIrValue>) -> CoreIrValue {
+    Arc::new(JaxprTuple::new(values)) as CoreIrValue
+}
+
+fn remat_jvp_rule(
+    parent: Option<&CoreIrValue>,
+    primals: &[CoreIrValue],
+    tangents: &[CoreIrValue],
+    params: &JaxprParams,
+    provider: &dyn super::interpreters::ad::AdProvider,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let jaxpr = params
+        .read()
+        .expect("JaxprParams lock poisoned")
+        .get("jaxpr")
+        .and_then(|value| value.downcast_ref::<Jaxpr>().cloned())
+        .ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "remat JVP requires a jaxpr parameter",
+            ))
+        })?;
+    if jaxpr.num_consts() != 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            "remat JVP requires a jaxpr without constvars",
+        )));
+    }
+    let in_nonzeros: Vec<bool> = tangents
+        .iter()
+        .map(|tangent| !super::interpreters::ad::is_zero(tangent))
+        .collect();
+    let out_count = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .len();
+    let instantiate = vec![false; out_count];
+    let (jvp_jaxpr_closed, out_nz) =
+        super::interpreters::ad::jvp_jaxpr(&jaxpr, &in_nonzeros, &instantiate, provider).map_err(
+            |error| match error {
+                super::core::JaxprError::Core(error) => error,
+                other => CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::AssertionError,
+                    other.to_string(),
+                )),
+            },
+        )?;
+    let (jaxpr_jvp, consts) = super::interpreters::partial_eval::separate_consts(&jvp_jaxpr_closed)
+        .map_err(|error| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::AssertionError,
+                error.to_string(),
+            ))
+        })?;
+    let nonzero_tangents: Vec<CoreIrValue> = tangents
+        .iter()
+        .zip(in_nonzeros.iter())
+        .filter_map(|(tangent, nonzero)| nonzero.then_some(Arc::clone(tangent)))
+        .collect();
+    let prevent_cse_value = read_prevent_cse(params);
+    let prevent_cse = match prevent_cse_value.downcast_ref::<bool>() {
+        // Boolean `prevent_cse` is passed through unchanged.
+        Some(_) => prevent_cse_value,
+        None => {
+            let original = prevent_cse_value
+                .downcast_ref::<super::tree_util::PyTreeTuple>()
+                .map(|tuple| tuple.0.clone())
+                .unwrap_or_default();
+            let mut flags: Vec<CoreIrValue> = consts
+                .iter()
+                .map(|_| Arc::new(false) as CoreIrValue)
+                .collect();
+            flags.extend(original);
+            flags.extend(
+                nonzero_tangents
+                    .iter()
+                    .map(|_| Arc::new(true) as CoreIrValue),
+            );
+            Arc::new(super::tree_util::PyTreeTuple(flags)) as CoreIrValue
+        }
+    };
+    let policy = param_remat_policy(params);
+    let differentiated = params
+        .read()
+        .expect("JaxprParams lock poisoned")
+        .get("differentiated")
+        .and_then(|value| value.downcast_ref::<bool>().copied())
+        .unwrap_or(false);
+    let new_params = remat_params(jaxpr_jvp, prevent_cse, differentiated, policy);
+    let mut args = consts;
+    args.extend(primals.iter().cloned());
+    args.extend(nonzero_tangents.iter().cloned());
+    let outs = super::interpreters::ad::bind_primitive_with_parent(
+        parent,
+        remat_p(),
+        &args,
+        &new_params,
+        provider,
+    )?;
+    let outs = super::interpreters::ad::unpack_multi_values(&outs)?;
+    let (primals_out, tangents_out) = outs.split_at(out_count);
+    let mut tangent_iter = tangents_out.iter();
+    let mut tangents = Vec::with_capacity(out_count);
+    for (primal, nonzero) in primals_out.iter().zip(out_nz.iter()) {
+        if *nonzero {
+            let tangent = tangent_iter.next().ok_or_else(|| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::AssertionError,
+                    "remat JVP produced too few tangents",
+                ))
+            })?;
+            tangents.push(Arc::clone(tangent));
+        } else {
+            tangents.push(super::interpreters::ad::p2tz_core(primal, provider)?);
+        }
+    }
+    Ok((pack_values(primals_out.to_vec()), pack_values(tangents)))
+}
+
+/// Register the source `remat_jvp` rule once.
+pub fn install_remat_rules() {
+    static INSTALL: Once = Once::new();
+    INSTALL.call_once(|| {
+        let prim = remat_p()
+            .as_primitive()
+            .expect("remat is a concrete primitive");
+        super::interpreters::ad::register_jvp(
+            &prim,
+            Arc::new(|parent, primals, tangents, params, provider| {
+                remat_jvp_rule(parent, primals, tangents, params, provider)
+            }),
+        );
+    });
+}
