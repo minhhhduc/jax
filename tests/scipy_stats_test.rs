@@ -1,12 +1,14 @@
 //! `jax.scipy.stats.bernoulli` over host arrays.
 
 use std::any::Any;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::{abstract_arrays, dtypes::DtypeConfig};
 use jax::scipy::stats::{
-    bernoulli, beta, binom, cauchy, chi2, expon, gamma, laplace, norm, poisson, t, uniform,
+    bernoulli, beta, binom, cauchy, chi2, expon, gamma, laplace, logistic, norm, poisson, t,
+    uniform,
 };
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
@@ -32,6 +34,34 @@ fn close(actual: f32, expected: f32, tolerance: f32) {
         (actual - expected).abs() <= tolerance,
         "{actual} != {expected} (tolerance {tolerance})"
     );
+}
+
+static DTYPE_CONFIG_LOCK: OnceLock<Mutex<()>> = OnceLock::new();
+
+struct DtypeConfigGuard {
+    previous: DtypeConfig,
+    _guard: MutexGuard<'static, ()>,
+}
+
+impl DtypeConfigGuard {
+    fn install(config: DtypeConfig) -> Self {
+        let guard = DTYPE_CONFIG_LOCK
+            .get_or_init(|| Mutex::new(()))
+            .lock()
+            .unwrap_or_else(|error| error.into_inner());
+        let previous = abstract_arrays::dtype_config();
+        abstract_arrays::set_dtype_config(config);
+        Self {
+            previous,
+            _guard: guard,
+        }
+    }
+}
+
+impl Drop for DtypeConfigGuard {
+    fn drop(&mut self) {
+        abstract_arrays::set_dtype_config(self.previous);
+    }
 }
 
 #[test]
@@ -421,4 +451,196 @@ fn laplace_distribution_matches_reference_values() {
     // loc/scale shift and stretch the distribution.
     let shifted = f32_data(&laplace::cdf(&arr(vec![2.0]), &scalar(1.0), &scalar(2.0)).unwrap())[0];
     close(shifted, 1.0 - 0.5 * (-0.5_f32).exp(), 1e-6);
+}
+
+#[test]
+fn logistic_distribution_matches_reference_values() {
+    let _config_guard = DtypeConfigGuard::install(DtypeConfig::default());
+    let loc = scalar(0.0);
+    let scale = scalar(1.0);
+    let x = arr(vec![0.0, 1.0]);
+
+    let logpdf = f32_data(&logistic::logpdf(&x, &loc, &scale).unwrap());
+    close(logpdf[0], -(4.0_f32).ln(), 1e-6);
+    let pdf = f32_data(&logistic::pdf(&x, &loc, &scale).unwrap());
+    close(pdf[0], 0.25, 1e-6);
+    close(pdf[1], 0.196_611_7, 1e-6);
+
+    let cdf = f32_data(&logistic::cdf(&x, &loc, &scale).unwrap());
+    close(cdf[0], 0.5, 1e-6);
+    close(cdf[1], 0.731_058_6, 1e-6);
+    let sf = f32_data(&logistic::sf(&x, &loc, &scale).unwrap());
+    close(sf[0], 0.5, 1e-6);
+    close(sf[1], 0.268_941_4, 1e-6);
+
+    let ppf = f32_data(&logistic::ppf(&scalar(0.5), &loc, &scale).unwrap())[0];
+    close(ppf, 0.0, 1e-6);
+    let isf = f32_data(&logistic::isf(&scalar(0.5), &loc, &scale).unwrap())[0];
+    close(isf, 0.0, 1e-6);
+
+    // loc/scale shift and stretch the distribution.
+    let shifted = f32_data(&logistic::ppf(&scalar(0.5), &scalar(2.0), &scalar(3.0)).unwrap())[0];
+    close(shifted, 2.0, 1e-6);
+    let stretched =
+        f32_data(&logistic::cdf(&arr(vec![2.0]), &scalar(1.0), &scalar(2.0)).unwrap())[0];
+    // (2 - 1) / 2 = 0.5, so the CDF is sigmoid(0.5).
+    close(stretched, 0.622_459_35, 1e-6);
+}
+
+#[test]
+fn logistic_promotes_integer_inputs_and_preserves_f64_edges() {
+    let _config_guard = DtypeConfigGuard::install(DtypeConfig {
+        enable_x64: true,
+        ..DtypeConfig::default()
+    });
+    let integer_x =
+        Arc::new(HostArray::from_storage(vec![2], HostStorage::I32(vec![-100, 100])).unwrap())
+            as CoreIrValue;
+    let integer_zero =
+        Arc::new(HostArray::scalar(jax::_src::host_array::HostScalar::I64(0)).unwrap())
+            as CoreIrValue;
+    let integer_one =
+        Arc::new(HostArray::scalar(jax::_src::host_array::HostScalar::I64(1)).unwrap())
+            as CoreIrValue;
+    let integer_cdf = logistic::cdf(&integer_x, &integer_zero, &integer_one).unwrap();
+    let integer_host = (&*integer_cdf as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .unwrap();
+    assert_eq!(integer_host.dtype(), jax::_src::dtypes::DType::Float64);
+    match integer_host.storage() {
+        HostStorage::F64(values) => {
+            assert!(values[0] < 1e-30);
+            assert!((1.0 - values[1]) < 1e-30);
+        }
+        other => panic!("expected promoted f64 output, got {other:?}"),
+    }
+
+    let edges = Arc::new(
+        HostArray::from_storage(
+            vec![5],
+            HostStorage::F64(vec![f64::NEG_INFINITY, -1.0, 0.0, f64::INFINITY, f64::NAN]),
+        )
+        .unwrap(),
+    ) as CoreIrValue;
+    let two = Arc::new(HostArray::scalar(jax::_src::host_array::HostScalar::F64(2.0)).unwrap())
+        as CoreIrValue;
+    let cdf = logistic::cdf(&edges, &integer_zero, &two).unwrap();
+    let sf = logistic::sf(&edges, &integer_zero, &two).unwrap();
+    let cdf = (&*cdf as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let sf = (&*sf as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    assert!(matches!(cdf.storage(), HostStorage::F64(_)));
+    match (cdf.storage(), sf.storage()) {
+        (HostStorage::F64(cdf), HostStorage::F64(sf)) => {
+            assert_eq!(cdf[0], 0.0);
+            assert_eq!(cdf[3], 1.0);
+            assert!(cdf[4].is_nan() && sf[4].is_nan());
+            assert!((cdf[1] - 0.3775406688).abs() < 1e-7, "cdf={}", cdf[1]);
+            assert!((sf[1] - 0.6224593312).abs() < 1e-7, "sf={}", sf[1]);
+        }
+        _ => unreachable!(),
+    }
+
+    let q = Arc::new(
+        HostArray::from_storage(
+            vec![5],
+            HostStorage::F64(vec![0.0, 0.5, 1.0, -0.1, f64::NAN]),
+        )
+        .unwrap(),
+    ) as CoreIrValue;
+    let ppf = logistic::ppf(&q, &integer_zero, &two).unwrap();
+    let ppf = (&*ppf as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    match ppf.storage() {
+        HostStorage::F64(values) => {
+            assert_eq!(values[0], f64::NEG_INFINITY);
+            assert_eq!(values[2], f64::INFINITY);
+            assert!(values[3].is_nan() && values[4].is_nan());
+        }
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn logistic_function_like_macros_share_the_public_functions() {
+    let _config_guard = DtypeConfigGuard::install(DtypeConfig::default());
+    let x = scalar(1.0);
+    let loc = scalar(0.0);
+    let scale = scalar(1.0);
+    let direct = f32_data(&logistic::cdf(&x, &loc, &scale).unwrap());
+    let bang = f32_data(
+        &jax::macros::scipy::stats::logistic::cdf!(x.clone(), loc.clone(), scale.clone()).unwrap(),
+    );
+    assert_eq!(direct, bang);
+    let one_arg = jax::macros::scipy::stats::logistic::cdf!(x.clone()).unwrap();
+    let default_loc = jax::_src::scipy::stats::logistic::default_integer(0);
+    let default_scale = jax::_src::scipy::stats::logistic::default_integer(1);
+    assert!((&*default_loc as &dyn Any).downcast_ref::<i64>().is_some());
+    let expected = logistic::cdf(&x, &default_loc, &default_scale).unwrap();
+    assert_eq!(f32_data(&one_arg), f32_data(&expected));
+    let two_arg = jax::macros::scipy::stats::logistic::cdf!(x.clone(), loc.clone()).unwrap();
+    let expected = logistic::cdf(&x, &loc, &default_scale).unwrap();
+    assert_eq!(f32_data(&two_arg), f32_data(&expected));
+    let logaddexp = jax::macros::numpy::logaddexp!(x.clone(), loc.clone()).unwrap();
+    let expected = jax::numpy::logaddexp(&x, &loc).unwrap();
+    assert_eq!(f32_data(&logaddexp), f32_data(&expected));
+    let expit = jax::macros::scipy::special::expit!(x.clone()).unwrap();
+    let expected = jax::scipy::special::expit(&x).unwrap();
+    assert_eq!(f32_data(&expit), f32_data(&expected));
+    let integer = Arc::new(HostArray::scalar(jax::_src::host_array::HostScalar::I64(1)).unwrap())
+        as CoreIrValue;
+    let promoted = jax::numpy::logaddexp(&integer, &integer).unwrap();
+    let promoted = (&*promoted as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .unwrap();
+    assert!(matches!(promoted.storage(), HostStorage::F32(_)));
+}
+
+#[test]
+fn logistic_reads_live_dtype_config_and_strict_promotion() {
+    let x = Arc::new(HostArray::from_storage(vec![1], HostStorage::I64(vec![0])).unwrap())
+        as CoreIrValue;
+    let _config_guard = DtypeConfigGuard::install(DtypeConfig::default());
+    let base = _config_guard.previous;
+    abstract_arrays::set_dtype_config(DtypeConfig {
+        enable_x64: false,
+        ..base
+    });
+    let value = jax::macros::scipy::stats::logistic::cdf!(x.clone()).unwrap();
+    let host = (&*value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    assert!(matches!(host.storage(), HostStorage::F32(_)));
+
+    abstract_arrays::set_dtype_config(DtypeConfig {
+        enable_x64: true,
+        ..base
+    });
+    let value = jax::macros::scipy::stats::logistic::cdf!(x.clone()).unwrap();
+    let host = (&*value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    assert!(matches!(host.storage(), HostStorage::F64(_)));
+
+    let float = arr(vec![0.0]);
+    let integer = Arc::new(HostArray::from_storage(vec![1], HostStorage::I32(vec![0])).unwrap())
+        as CoreIrValue;
+    abstract_arrays::set_dtype_config(DtypeConfig {
+        numpy_dtype_promotion: jax::_src::dtypes::NumpyDtypePromotion::Strict,
+        ..DtypeConfig::default()
+    });
+    let float_x = arr(vec![0.0]);
+    let float_loc = arr(vec![0.0]);
+    assert!(jax::macros::scipy::stats::logistic::cdf!(float_x.clone()).is_ok());
+    assert!(jax::macros::scipy::stats::logistic::cdf!(float_x.clone(), float_loc.clone()).is_ok());
+    let expected = "Input dtypes ('float32', 'int32', 'float32') have no available implicit dtype promotion path when jax_numpy_dtype_promotion=strict. Try explicitly casting inputs to the desired output type, or set jax_numpy_dtype_promotion=standard.";
+    let error = logistic::cdf(&float, &integer, &float).unwrap_err();
+    assert_eq!(
+        error.source_class(),
+        Some(jax::_src::core::SourceErrorClass::TypeError)
+    );
+    assert_eq!(error.to_string(), expected);
+    let expected = "Input dtypes ('float32', 'int32') have no available implicit dtype promotion path when jax_numpy_dtype_promotion=strict. Try explicitly casting inputs to the desired output type, or set jax_numpy_dtype_promotion=standard.";
+    let error = jax::numpy::logaddexp(&float, &integer).unwrap_err();
+    assert_eq!(
+        error.source_class(),
+        Some(jax::_src::core::SourceErrorClass::TypeError)
+    );
+    assert_eq!(error.to_string(), expected);
+    drop(_config_guard);
+    assert_eq!(abstract_arrays::dtype_config(), base);
 }

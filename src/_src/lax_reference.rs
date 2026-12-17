@@ -2186,3 +2186,30 @@ pub fn log_ndtr(x: &HostArray) -> Result<HostArray, HostArrayError> {
 pub fn ndtri(x: &HostArray) -> Result<HostArray, HostArrayError> {
     special_unary(x, so_special::norm_ppf)
 }
+
+/// Source `logaddexp`.
+pub fn logaddexp(x: &HostArray, y: &HostArray) -> Result<HostArray, HostArrayError> {
+    let shape = broadcast_shapes(x.shape(), y.shape())?;
+    let dtype = crate::_src::host_array::numpy_result_type(&[x.dtype(), y.dtype()])?;
+    let x_values = f64_values(&x.broadcast_to(&shape)?.cast(DType::Float64)?)?;
+    let y_values = f64_values(&y.broadcast_to(&shape)?.cast(DType::Float64)?)?;
+    let values: Vec<f64> = x_values
+        .iter()
+        .zip(y_values.iter())
+        .map(|(x, y)| so_special::logaddexp(*x, *y))
+        .collect();
+    cast_like(
+        &HostArray::from_storage(shape, HostStorage::F64(values))?,
+        dtype,
+    )
+}
+
+/// Source `expit`.
+pub fn expit(x: &HostArray) -> Result<HostArray, HostArrayError> {
+    special_unary(x, so_special::expit)
+}
+
+/// Source `logit`.
+pub fn logit(x: &HostArray) -> Result<HostArray, HostArrayError> {
+    special_unary(x, so_special::logit)
+}
