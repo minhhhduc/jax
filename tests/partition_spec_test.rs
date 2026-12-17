@@ -1,4 +1,6 @@
 use std::collections::BTreeSet;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::sync::Arc;
 
 use jax::_src::core::SourceErrorClass;
@@ -25,6 +27,34 @@ fn axis(name: &str) -> PartitionInput {
 
 fn axes(values: &[&str]) -> PartitionInput {
     PartitionInput::Axes(values.iter().map(|value| (*value).to_owned()).collect())
+}
+
+#[test]
+fn unreduced_kind_matches_source_enum_values_names_and_aliases() {
+    let kinds = [
+        (UnreducedKind::sum, 1, "sum"),
+        (UnreducedKind::max, 2, "max"),
+        (UnreducedKind::min, 3, "min"),
+    ];
+    for (kind, value, name) in kinds {
+        assert_eq!(kind.value(), value);
+        assert_eq!(kind.name(), name);
+    }
+    assert_eq!(UnreducedKind::sum, UnreducedKind::Sum);
+    assert_eq!(UnreducedKind::max, UnreducedKind::Max);
+    assert_eq!(UnreducedKind::min, UnreducedKind::Min);
+
+    let hash = |kind: UnreducedKind| {
+        let mut hasher = DefaultHasher::new();
+        kind.hash(&mut hasher);
+        hasher.finish()
+    };
+    assert_eq!(hash(UnreducedKind::sum), hash(UnreducedKind::Sum));
+    assert_eq!(hash(UnreducedKind::max), hash(UnreducedKind::Max));
+    assert_eq!(hash(UnreducedKind::min), hash(UnreducedKind::Min));
+    assert_ne!(UnreducedKind::sum, UnreducedKind::max);
+    assert_ne!(UnreducedKind::max, UnreducedKind::min);
+    assert_ne!(UnreducedKind::sum, UnreducedKind::min);
 }
 
 #[test]
