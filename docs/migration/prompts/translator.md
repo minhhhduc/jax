@@ -31,9 +31,9 @@ states. Request coordinator integration with exact changes when necessary.
 
 WORKTREE ISOLATION:
 Assigned worktree: {{absolute_worktree_path}}
-Pass this exact workdir to every shell command. Use absolute patch/file-write
-paths rooted inside it. A shell command's workdir does not change the patch
-tool's workspace root. Verify the resolved target stays inside the assigned
+Pass this exact workdir to every shell command. Use literal absolute
+file-write paths rooted inside it. Do not use apply_patch in linked worktrees;
+a shell command's workdir does not retarget that tool's workspace root. Verify the resolved target stays inside the assigned
 worktree before each write; never format or patch the primary checkout.
 If a write escapes the worktree, stop and report the exact paths to root.
 Do not conceal it with an unreviewed restore while root checks are running.
@@ -45,7 +45,10 @@ SOURCE AND COVERAGE:
 {{specific_remaining_source_behavior}}
 
 CONTRACT:
-Read {{contract_document}}.
+Use {{inline_interface_contract_or_existing_lasting_document}}.
+Do not create per-task author contracts, review reports or checkpoints.
+Record handoffs and checks in commits and PRs; put machine receipts only in
+the existing .degraph/.gitnexus stores.
 Consumes: {{exact_provider_paths_signatures_and_readiness}}
 Produces: {{exact_export_names_signatures_ownership_errors_and_types}}
 Function/macro/decorator forms: {{concrete_invocations_and_shared_core}}

@@ -7,17 +7,22 @@ use std::process::Command;
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let source_dir = manifest.join("native").join("config");
+    let cache_dir = manifest.join("native").join("cache");
     let sources = [
         source_dir.join("config_core.cc"),
         source_dir.join("config_c_api.cc"),
+        cache_dir.join("cache_core.cc"),
+        cache_dir.join("cache_c_api.cc"),
     ];
     for source in &sources {
         println!("cargo:rerun-if-changed={}", source.display());
     }
-    for entry in fs::read_dir(&source_dir).expect("read native config source directory") {
-        let path = entry.expect("read native config directory entry").path();
-        if path.extension().and_then(|extension| extension.to_str()) == Some("h") {
-            println!("cargo:rerun-if-changed={}", path.display());
+    for directory in [&source_dir, &cache_dir] {
+        for entry in fs::read_dir(directory).expect("read native source directory") {
+            let path = entry.expect("read native directory entry").path();
+            if path.extension().and_then(|extension| extension.to_str()) == Some("h") {
+                println!("cargo:rerun-if-changed={}", path.display());
+            }
         }
     }
     println!("cargo:rerun-if-env-changed=CXX");
@@ -45,7 +50,9 @@ fn main() {
         .arg("-std=c++17")
         .arg("-shared")
         .arg("-I")
-        .arg(&source_dir);
+        .arg(&source_dir)
+        .arg("-I")
+        .arg(&cache_dir);
     if target_os != "windows" {
         command.arg("-fPIC");
     } else {
@@ -57,7 +64,7 @@ fn main() {
         .unwrap_or_else(|error| panic!("failed to run C++ compiler {:?}: {error}", compiler));
     if !output.status.success() {
         panic!(
-            "native config C++ build failed with {:?} ({}):\n{}",
+            "native config/cache C++ build failed with {:?} ({}):\n{}",
             compiler,
             output.status,
             String::from_utf8_lossy(&output.stderr)
@@ -70,7 +77,7 @@ fn main() {
         library.display()
     );
     println!(
-        "cargo:warning=using Python-free native config ABI at {}",
+        "cargo:warning=using Python-free native config/cache ABI at {}",
         library.display()
     );
 }

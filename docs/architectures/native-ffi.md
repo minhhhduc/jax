@@ -1,4 +1,4 @@
-﻿[Index](README.md) | [Requirements](../requirements.md)
+[Index](README.md) | [Requirements](../requirements.md)
 
 # Native integration: confirmed direction
 
@@ -108,3 +108,15 @@ are released before foreign calls/destruction. This is not permission to add
 events, executables, Python-wrapper orchestration and real backend execution
 remain active. Fixture results are not a substitute for the selected Windows
 CPU DLL and its dependency/build/runtime evidence.
+
+## Native cache boundary
+
+The nanobind-coupled cache boundary follows R-27: the tracked cache core is
+Python-free C++ and is connected to Rust through a thin C ABI. The upstream
+cache files and native algorithms remain unchanged; Rust does not reimplement
+the cache algorithm and no Python dependency is introduced. The current bounded
+extraction is the strong LRU engine with callback retention/release,
+hashing/equality, error-status, LRU operations, and source-shaped in-flight
+computation deduplication. Context/args/treedef object-key ownership and the
+weak reverse-index/liveness layers remain pending; no weak-liveness hook is
+currently exposed by this ABI.

@@ -1,6 +1,10 @@
 # Independent reviewer dispatch prompt
 
-Use GPT-5.6 Luna with high reasoning and a fresh focused context.
+Use GPT-5.6 Luna with high reasoning and a fresh focused context only when
+independent review is needed. Consolidate findings in one pass; after fixes,
+check only affected behavior and regressions unless new evidence justifies
+broader checks. Return findings through the agent handoff or PR, not a new
+review document.
 
 ```text
 Workspace: D:/work/projects/rust-jax
@@ -16,7 +20,7 @@ map entry is not itself a blocker when source/spec behavior is clear; verify
 the newly implemented equivalent and update the canonical map.
 
 Review read-only: {{exact_source_target_test_paths}}
-Contract: {{contract_document}}
+Contract: {{inline_interface_contract_or_existing_lasting_document}}
 Provider contracts: {{required_interfaces_only}}
 Candidate owned graph subtree: {{working_graph_and_exact_node_ids}}
 Worker report and coordinator verification: {{evidence_paths}}

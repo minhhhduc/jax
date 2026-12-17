@@ -8,17 +8,21 @@ use std::any::{Any, TypeId};
 use std::collections::{BTreeMap, HashMap};
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
-use std::sync::{Arc, LazyLock, RwLock};
+use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
 
 use indexmap::IndexMap;
 
 use super::core::{CoreIrValue, JaxprTuple, SourceError, SourceErrorClass};
+use super::custom_api_util::ClassToken;
 use super::deprecations::python_repr;
 use super::linear_util::KeyPathProvider;
+pub use jax_macros::{register_pytree_node_class, register_pytree_with_keys_class};
 
 pub type Leaf = CoreIrValue;
 pub type PyTree = CoreIrValue;
 pub type PyTreeValue = CoreIrValue;
+
+pub type PlainFlattenMethod<T> = fn(&T) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError>;
 
 /// Built-in None node wrapper (`Arc::new(())` is also recognized as None).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
@@ -213,6 +217,44 @@ pub type KeyPath = Vec<KeyEntry>;
 pub type KeyLeafPair = (KeyEntry, PyTreeValue);
 pub type IsLeafWithPathFn<'a> = &'a dyn Fn(&[KeyEntry], &PyTreeValue) -> bool;
 
+/// Typed Rust equivalent of a source pytree node class.
+pub trait PyTreeNodeClass: Any + Send + Sync + 'static {
+    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError>;
+
+    fn tree_unflatten(
+        aux_data: &PyTreeAuxValue,
+        children: Vec<PyTreeValue>,
+    ) -> Result<Self, SourceError>
+    where
+        Self: Sized;
+}
+
+/// Typed Rust equivalent of a source keyed pytree node class.
+///
+/// `tree_flatten` returns `None` when the class has no plain flatten method;
+/// registration then derives the plain children from keyed pairs, matching the
+/// source optional-method selection.
+pub trait PyTreeWithKeysClass: Any + Send + Sync + 'static {
+    fn tree_flatten_with_keys(&self) -> Result<(Vec<KeyLeafPair>, PyTreeAuxValue), SourceError>;
+
+    /// Class-level plain flatten method selected once at registration.
+    const PLAIN_TREE_FLATTEN: Option<PlainFlattenMethod<Self>> = None;
+    /// Plain flatten implementation used when [`Self::tree_flatten_method`]
+    /// returns `Some`. Implementations with no plain method need not override it.
+    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "plain PyTree flatten method is not registered",
+        ))
+    }
+
+    fn tree_unflatten(
+        aux_data: &PyTreeAuxValue,
+        children: Vec<PyTreeValue>,
+    ) -> Result<Self, SourceError>
+    where
+        Self: Sized;
+}
 /// Source `keystr`: pretty-print a key path.
 pub fn keystr(keys: &[KeyEntry], simple: bool, separator: &str) -> String {
     keys.iter()
@@ -324,6 +366,38 @@ fn all_registries() -> [&'static PyTreeRegistry; 4] {
     ]
 }
 
+static PYTREE_REGISTRATION_LOCK: LazyLock<Mutex<()>> = LazyLock::new(|| Mutex::new(()));
+/// Inventory entry emitted by the PyTree class-registration attributes.
+pub struct PyTreeClassRegistration {
+    register: fn() -> Result<(), SourceError>,
+}
+
+impl PyTreeClassRegistration {
+    pub const fn new(register: fn() -> Result<(), SourceError>) -> Self {
+        Self { register }
+    }
+}
+
+inventory::collect!(PyTreeClassRegistration);
+
+static PYTREE_CLASS_REGISTRATIONS: OnceLock<Result<(), (SourceErrorClass, String)>> =
+    OnceLock::new();
+
+fn ensure_pytree_class_registrations() -> Result<(), SourceError> {
+    let result = PYTREE_CLASS_REGISTRATIONS.get_or_init(|| {
+        for registration in inventory::iter::<PyTreeClassRegistration> {
+            if let Err(error) = (registration.register)() {
+                return Err((error.class, error.message));
+            }
+        }
+        Ok(())
+    });
+    match result {
+        Ok(()) => Ok(()),
+        Err((class, message)) => Err(SourceError::new(*class, message.clone())),
+    }
+}
+
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum PyTreeNodeKind {
     Leaf,
@@ -408,24 +482,30 @@ impl PyTreeRegistry {
         flatten: FlattenFn,
         unflatten: UnflattenFn,
         flatten_with_keys: Option<FlattenWithKeysFn>,
-    ) {
+    ) -> Result<(), SourceError> {
         let reg = CustomNodeRegistration {
             type_name: type_name.into(),
             flatten,
             flatten_with_keys,
             unflatten,
         };
-        let old = {
-            let mut map = self
-                .0
-                .custom
-                .write()
-                .expect("PyTreeRegistry custom lock poisoned");
-            map.insert(type_id, reg)
-        };
-        drop(old);
+        let mut map = self
+            .0
+            .custom
+            .write()
+            .expect("PyTreeRegistry custom lock poisoned");
+        if map.contains_key(&type_id) {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "Duplicate custom PyTreeDef type registration for {}.",
+                    reg.type_name
+                ),
+            ));
+        }
+        map.insert(type_id, reg);
+        Ok(())
     }
-
     fn custom_registration(&self, type_id: TypeId) -> Option<CustomNodeRegistration> {
         self.0
             .custom
@@ -435,7 +515,12 @@ impl PyTreeRegistry {
             .cloned()
     }
 
-    fn try_flatten_node(&self, value: &PyTreeValue) -> Result<Option<FlattenedLevel>, SourceError> {
+    fn try_flatten_node(
+        &self,
+        value: &PyTreeValue,
+        with_keys: bool,
+    ) -> Result<Option<FlattenedLevel>, SourceError> {
+        ensure_pytree_class_registrations()?;
         let any_ref: &dyn Any = &**value;
         let type_id = any_ref.type_id();
 
@@ -546,22 +631,37 @@ impl PyTreeRegistry {
         }
 
         if let Some(reg) = self.custom_registration(type_id) {
-            let (pairs, aux) = match &reg.flatten_with_keys {
-                Some(fwk) => fwk(value)?,
-                None => {
-                    let (children, aux) = (reg.flatten)(value)?;
-                    let pairs = children
-                        .into_iter()
-                        .enumerate()
-                        .map(|(idx, child)| {
-                            (
-                                KeyEntry::FlattenedIndex(FlattenedIndexKey { key: idx }),
-                                child,
-                            )
-                        })
-                        .collect();
-                    (pairs, aux)
+            let (pairs, aux) = if with_keys {
+                match &reg.flatten_with_keys {
+                    Some(fwk) => fwk(value)?,
+                    None => {
+                        let (children, aux) = (reg.flatten)(value)?;
+                        let pairs = children
+                            .into_iter()
+                            .enumerate()
+                            .map(|(idx, child)| {
+                                (
+                                    KeyEntry::FlattenedIndex(FlattenedIndexKey { key: idx }),
+                                    child,
+                                )
+                            })
+                            .collect();
+                        (pairs, aux)
+                    }
                 }
+            } else {
+                let (children, aux) = (reg.flatten)(value)?;
+                let pairs = children
+                    .into_iter()
+                    .enumerate()
+                    .map(|(idx, child)| {
+                        (
+                            KeyEntry::FlattenedIndex(FlattenedIndexKey { key: idx }),
+                            child,
+                        )
+                    })
+                    .collect();
+                (pairs, aux)
             };
             return Ok(Some((
                 PyTreeNodeKind::Custom(type_id),
@@ -579,7 +679,7 @@ impl PyTreeRegistry {
         tree: &PyTreeValue,
     ) -> Result<Option<(Vec<PyTreeValue>, PyTreeAuxValue)>, SourceError> {
         Ok(self
-            .try_flatten_node(tree)?
+            .try_flatten_node(tree, false)?
             .map(|(_, _, pairs, aux)| (pairs.into_iter().map(|(_, v)| v).collect(), aux)))
     }
 
@@ -588,7 +688,7 @@ impl PyTreeRegistry {
         tree: &PyTreeValue,
     ) -> Result<Option<(Vec<KeyLeafPair>, PyTreeAuxValue)>, SourceError> {
         Ok(self
-            .try_flatten_node(tree)?
+            .try_flatten_node(tree, true)?
             .map(|(_, _, pairs, aux)| (pairs, aux)))
     }
 
@@ -684,7 +784,7 @@ impl PyTreeRegistry {
             return Ok((1, 1));
         }
 
-        match self.try_flatten_node(tree)? {
+        match self.try_flatten_node(tree, key_leaves.is_some())? {
             None => {
                 if let Some(kl) = key_leaves.as_deref_mut() {
                     kl.push((key_path.clone(), Arc::clone(tree)));
@@ -934,7 +1034,7 @@ impl PyTreeDef {
             out.push(Arc::clone(tree));
             return Ok(());
         }
-        let Some((kind, _, pairs, aux)) = self.registry.try_flatten_node(tree)? else {
+        let Some((kind, _, pairs, aux)) = self.registry.try_flatten_node(tree, false)? else {
             return Err(SourceError::new(
                 SourceErrorClass::ValueError,
                 format!("Expected PyTree node {:?}, got leaf", root.kind),
@@ -1150,17 +1250,32 @@ pub fn register_pytree_node(
     flatten: FlattenFn,
     unflatten: UnflattenFn,
     flatten_with_keys: Option<FlattenWithKeysFn>,
-) {
-    let type_name = type_name.into();
-    for reg in all_registries() {
-        reg.register_node(
+) -> Result<(), SourceError> {
+    let type_name = Into::<String>::into(type_name);
+    let _guard = PYTREE_REGISTRATION_LOCK
+        .lock()
+        .expect("PyTree registration lock poisoned");
+    let registries = all_registries();
+    if registries
+        .iter()
+        .any(|registry| registry.custom_registration(type_id).is_some())
+    {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!("Duplicate custom PyTreeDef type registration for {type_name}."),
+        ));
+    }
+    let type_name = Into::<String>::into(type_name);
+    for registry in registries {
+        registry.register_node(
             type_id,
             type_name.clone(),
             Arc::clone(&flatten),
             Arc::clone(&unflatten),
             flatten_with_keys.clone(),
-        );
+        )?;
     }
+    Ok(())
 }
 
 pub fn register_pytree_with_keys(
@@ -1169,7 +1284,7 @@ pub fn register_pytree_with_keys(
     flatten_with_keys: FlattenWithKeysFn,
     unflatten: UnflattenFn,
     flatten: Option<FlattenFn>,
-) {
+) -> Result<(), SourceError> {
     let flatten_fn = match flatten {
         Some(f) => f,
         None => {
@@ -1186,10 +1301,77 @@ pub fn register_pytree_with_keys(
         flatten_fn,
         unflatten,
         Some(flatten_with_keys),
-    );
+    )
+}
+pub fn register_pytree_node_class<T>(class: ClassToken) -> Result<ClassToken, SourceError>
+where
+    T: PyTreeNodeClass,
+{
+    let flatten: FlattenFn = Arc::new(|value| {
+        let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "pytree node class type mismatch",
+            )
+        })?;
+        typed.tree_flatten()
+    });
+    let unflatten: UnflattenFn =
+        Arc::new(|aux, children| Ok(Arc::new(T::tree_unflatten(aux, children)?) as PyTreeValue));
+    register_pytree_node(
+        TypeId::of::<T>(),
+        class.descriptor().display_name().to_owned(),
+        flatten,
+        unflatten,
+        None,
+    )?;
+    Ok(class)
 }
 
-pub fn register_static<T>()
+pub fn register_pytree_with_keys_class<T>(class: ClassToken) -> Result<ClassToken, SourceError>
+where
+    T: PyTreeWithKeysClass,
+{
+    let flatten_with_keys: FlattenWithKeysFn = Arc::new(|value| {
+        let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "keyed pytree node class type mismatch",
+            )
+        })?;
+        typed.tree_flatten_with_keys()
+    });
+    let plain_method = T::PLAIN_TREE_FLATTEN;
+    let flatten: FlattenFn = match plain_method {
+        Some(method) => Arc::new(move |value| {
+            let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "keyed pytree node class type mismatch",
+                )
+            })?;
+            method(typed)
+        }),
+        None => {
+            let keyed_method: FlattenWithKeysFn = Arc::clone(&flatten_with_keys);
+            Arc::new(move |value| {
+                let (pairs, aux) = keyed_method(value)?;
+                Ok((pairs.into_iter().map(|(_, child)| child).collect(), aux))
+            })
+        }
+    };
+    let unflatten: UnflattenFn =
+        Arc::new(|aux, children| Ok(Arc::new(T::tree_unflatten(aux, children)?) as PyTreeValue));
+    register_pytree_node(
+        TypeId::of::<T>(),
+        class.descriptor().display_name().to_owned(),
+        flatten,
+        unflatten,
+        Some(flatten_with_keys),
+    )?;
+    Ok(class)
+}
+pub fn register_static<T>() -> Result<(), SourceError>
 where
     T: Eq + Hash + Clone + fmt::Debug + Send + Sync + 'static,
 {
@@ -1213,7 +1395,7 @@ where
         })?;
         Ok(Arc::new(typed.clone()))
     });
-    register_pytree_with_keys(type_id, type_name, flatten_with_keys, unflatten, None);
+    register_pytree_with_keys(type_id, type_name, flatten_with_keys, unflatten, None)
 }
 
 pub fn flatten_one_level(
