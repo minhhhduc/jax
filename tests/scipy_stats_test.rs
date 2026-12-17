@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
-use jax::scipy::stats::{bernoulli, norm};
+use jax::scipy::stats::{bernoulli, expon, norm};
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
     Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
@@ -102,4 +102,55 @@ fn norm_distribution_functions_match_reference_values() {
     // log_ndtr keeps extreme tail values finite.
     let tail = f32_data(&norm::logcdf(&scalar(-10.0), &zero, &one).unwrap())[0];
     assert!(tail.is_finite() && tail < -40.0, "tail was {tail}");
+}
+
+#[test]
+fn expon_distribution_functions_match_reference_values() {
+    let zero = scalar(0.0);
+    let one = scalar(1.0);
+    let x = arr(vec![1.0, -1.0]);
+
+    let logpdf = f32_data(&expon::logpdf(&x, &zero, &one).unwrap());
+    close(logpdf[0], -1.0, 1e-6);
+    assert_eq!(logpdf[1], f32::NEG_INFINITY);
+    let pdf = f32_data(&expon::pdf(&x, &zero, &one).unwrap());
+    close(pdf[0], (-1.0_f32).exp(), 1e-6);
+    assert_eq!(pdf[1], 0.0);
+
+    let cdf = f32_data(&expon::cdf(&x, &zero, &one).unwrap());
+    close(cdf[0], 1.0 - (-1.0_f32).exp(), 1e-6);
+    assert_eq!(cdf[1], 0.0);
+    let logcdf = f32_data(&expon::logcdf(&x, &zero, &one).unwrap());
+    close(logcdf[0], (1.0 - (-1.0_f32).exp()).ln(), 1e-6);
+    assert_eq!(logcdf[1], f32::NEG_INFINITY);
+
+    let sf = f32_data(&expon::sf(&x, &zero, &one).unwrap());
+    close(sf[0], (-1.0_f32).exp(), 1e-6);
+    assert_eq!(sf[1], 1.0);
+    let logsf = f32_data(&expon::logsf(&x, &zero, &one).unwrap());
+    close(logsf[0], -1.0, 1e-6);
+    assert_eq!(logsf[1], 0.0);
+
+    let ppf = f32_data(&expon::ppf(&scalar(0.5), &zero, &one).unwrap())[0];
+    close(ppf, 2.0_f32.ln(), 1e-6);
+    let invalid = f32_data(&expon::ppf(&arr(vec![-0.1, 1.5, f32::NAN]), &zero, &one).unwrap());
+    assert!(invalid.iter().all(|value| value.is_nan()));
+
+    // Non-default loc/scale shift and stretch the distribution.
+    let shifted = f32_data(&expon::cdf(&arr(vec![2.0]), &scalar(2.0), &scalar(3.0)).unwrap())[0];
+    close(shifted, 0.0, 1e-7);
+    let stretched = f32_data(&expon::ppf(&scalar(0.5), &scalar(2.0), &scalar(3.0)).unwrap())[0];
+    close(stretched, 2.0 + 3.0 * 2.0_f32.ln(), 1e-4);
+}
+
+#[test]
+fn nn_log1mexp_uses_the_stable_branches() {
+    use jax::_src::nn::functions::log1mexp;
+    let values = arr(vec![1.0, 0.1, 50.0]);
+    let out = f32_data(&log1mexp(&values).unwrap());
+    close(out[0], (1.0 - (-1.0_f32).exp()).ln(), 1e-6);
+    close(out[1], (1.0 - (-0.1_f32).exp()).ln(), 1e-6);
+    // Large x: log1p(-exp(-x)) stays finite and close to -exp(-x).
+    assert!(out[2].is_finite());
+    close(out[2], -(-50.0_f32).exp(), 1e-7);
 }

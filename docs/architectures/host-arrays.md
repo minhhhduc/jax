@@ -158,6 +158,9 @@ the diagnostics for invalid shapes and empty concatenation.
 `select` for the CDF ladder, NaN/invalid-parameter handling). The functions
 operate on host arrays and assume the caller has already promoted operands to
 an inexact dtype, matching the layer below `promote_args_inexact`.
+`src/scipy/stats/expon.rs` translates `expon.{logpdf,pdf,cdf,logcdf,logsf,sf,ppf}`
+and uses the translated `nn.functions.log1mexp` (stable `log(1-exp(-x))`;
+the scipy-special `log1mexp` has different semantics and is not used here).
 `src/scipy/stats/norm.rs` translates `norm.{logpdf,pdf,cdf,logcdf,ppf,logsf,sf,
 isf}` from the source expressions; `ndtr`/`log_ndtr`/`ndtri` come from the
 `so-special` normal kernels (`norm_cdf`, `log_ndtr`, `norm_ppf`), so the log-CDF

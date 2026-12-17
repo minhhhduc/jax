@@ -29,6 +29,7 @@ pub mod lru_cache;
 pub mod mesh;
 pub mod mesh_utils;
 pub mod monitoring;
+pub mod nn;
 pub mod partition_spec;
 pub mod path;
 pub mod pretty_printer;
