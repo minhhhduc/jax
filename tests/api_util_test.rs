@@ -6,15 +6,17 @@ use std::sync::Arc;
 
 use indexmap::IndexMap;
 use jax::_src::api_util::{
-    FunctionSignature, HashableWithStrictTypeEquality, InternalFloatingPointError, ParameterKind,
-    ParameterSpec, WrapHashably, api_hook, argnums_partial, argnums_partial2, debug_info,
-    donation_vector, ensure_inbounds, ensure_index_tuple, ensure_str_tuple, flat_out_axes,
-    flatten_axes, flatten_fun, flatten_fun_nokwargs, infer_argnums_and_argnames,
-    prepend_static_args, rebase_donate_argnums, resolve_argnums,
+    _assert_no_intersection, _validate_argnames, _validate_argnums, FunctionSignature,
+    HashableWithStrictTypeEquality, InternalFloatingPointError, ParameterKind, ParameterSpec,
+    WrapHashably, api_hook, argnums_partial, argnums_partial2, debug_info, donation_vector,
+    ensure_inbounds, ensure_index_tuple, ensure_str_tuple, flat_out_axes, flatten_axes,
+    flatten_fun, flatten_fun_nokwargs, infer_argnums_and_argnames, prepend_static_args,
+    rebase_donate_argnums, resolve_argnums,
 };
 use jax::_src::core::{CoreIrValue, JaxprTuple, SourceErrorClass};
 use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
 use jax::_src::tree_util::{PyTreeDef, PyTreeDict, PyTreeNone, PyTreeTuple, tree_flatten};
+use num_bigint::BigInt;
 
 fn hash_of<T: Hash>(v: &T) -> u64 {
     let mut h = DefaultHasher::new();
@@ -329,4 +331,83 @@ fn donation_and_axes_and_signature_helpers_work() {
     assert_eq!(api_hook(42, "jit"), 42);
     let fp_err = InternalFloatingPointError::new("nan", "f32");
     assert!(fp_err.to_string().contains("nan"));
+}
+
+#[test]
+fn source_arg_validation_preserves_bigint_bounds_sets_and_macros() {
+    let fixed = FunctionSignature::new(vec![
+        ParameterSpec::new("pos_only", ParameterKind::PositionalOnly),
+        ParameterSpec::new("value", ParameterKind::PositionalOrKeyword),
+    ]);
+    let huge = BigInt::from(1_u8) << 200_usize;
+    let error =
+        _validate_argnums(&fixed, std::slice::from_ref(&huge), "static_argnums").unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        error.message,
+        format!(
+            "Jitted function has static_argnums=({},), but only accepts 2 positional arguments.",
+            huge
+        )
+    );
+    let macro_error = jax::macros::_src::api_util::_validate_argnums!(
+        &fixed,
+        std::slice::from_ref(&huge),
+        "static_argnums"
+    )
+    .unwrap_err();
+    assert_eq!(macro_error.message, error.message);
+
+    let varargs = FunctionSignature::new(vec![ParameterSpec::new(
+        "args",
+        ParameterKind::VarPositional,
+    )]);
+    _validate_argnums(&varargs, std::slice::from_ref(&huge), "donate_argnums").unwrap();
+
+    let positional_error = _validate_argnames(
+        &FunctionSignature::new(vec![
+            ParameterSpec::new("pos_only", ParameterKind::PositionalOnly),
+            ParameterSpec::new("kwargs", ParameterKind::VarKeyword),
+        ]),
+        &["pos_only".to_owned(), "pos_only".to_owned()],
+        "static_argnames",
+    )
+    .unwrap_err();
+    assert_eq!(
+        positional_error.message,
+        "Jitted function has invalid argnames {'pos_only'} in static_argnames. These are positional-only"
+    );
+    let positional_macro_error = jax::macros::_src::api_util::_validate_argnames!(
+        &FunctionSignature::new(vec![
+            ParameterSpec::new("pos_only", ParameterKind::PositionalOnly),
+            ParameterSpec::new("kwargs", ParameterKind::VarKeyword),
+        ]),
+        &["pos_only".to_owned(), "pos_only".to_owned()],
+        "static_argnames"
+    )
+    .unwrap_err();
+    assert_eq!(positional_macro_error.message, positional_error.message);
+
+    let static_names = vec!["x".to_owned(), "x".to_owned()];
+    let donate_names = vec!["x".to_owned(), "x".to_owned(), "y".to_owned()];
+    let intersection = _assert_no_intersection(&static_names, &donate_names).unwrap_err();
+    assert_eq!(
+        intersection.message,
+        "static_argnames and donate_argnames cannot intersect. Argument names {'x'} appear in both static_argnames and donate_argnames"
+    );
+    let intersection_macro =
+        jax::macros::_src::api_util::_assert_no_intersection!(&static_names, &donate_names)
+            .unwrap_err();
+    assert_eq!(intersection_macro.message, intersection.message);
+
+    let min_error = resolve_argnums(
+        "min_fn",
+        Some(&fixed),
+        Some(&[isize::MIN]),
+        None,
+        None,
+        None,
+    )
+    .unwrap_err();
+    assert!(min_error.message.contains("donate_argnums"));
 }
