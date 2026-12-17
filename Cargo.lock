@@ -99,6 +99,11 @@ dependencies = [
 [[package]]
 name = "jaxlib"
 version = "0.1.0"
+dependencies = [
+ "indexmap",
+ "num-bigint",
+ "unicode-general-category",
+]
 
 [[package]]
 name = "lazy_static"
