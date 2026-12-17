@@ -546,3 +546,48 @@ fn linspace_and_logspace_follow_endpoint_rules() {
     let logs = jnp::logspace(0.0, 2.0, 3, 10.0, true, DType::Float32).unwrap();
     close(&f32_data(&logs), &[1.0, 10.0, 100.0]);
 }
+
+#[test]
+fn diagonal_and_triangle_helpers_match_numpy() {
+    let matrix = arr(&[3, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0]);
+    close(
+        &f32_data(&jnp::triu(&matrix, 0).unwrap()),
+        &[1.0, 2.0, 3.0, 0.0, 5.0, 6.0, 0.0, 0.0, 9.0],
+    );
+    close(
+        &f32_data(&jnp::triu(&matrix, 1).unwrap()),
+        &[0.0, 2.0, 3.0, 0.0, 0.0, 6.0, 0.0, 0.0, 0.0],
+    );
+    close(
+        &f32_data(&jnp::tril(&matrix, 0).unwrap()),
+        &[1.0, 0.0, 0.0, 4.0, 5.0, 0.0, 7.0, 8.0, 9.0],
+    );
+    close(
+        &f32_data(&jnp::tril(&matrix, -1).unwrap()),
+        &[0.0, 0.0, 0.0, 4.0, 0.0, 0.0, 7.0, 8.0, 0.0],
+    );
+
+    let vector = arr(&[3], vec![1.0, 2.0, 3.0]);
+    close(
+        &f32_data(&jnp::diag(&vector, 0).unwrap()),
+        &[1.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 3.0],
+    );
+    close(
+        &f32_data(&jnp::diag(&vector, 1).unwrap()),
+        &[
+            0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0, 0.0, 0.0, 0.0,
+        ],
+    );
+    close(
+        &f32_data(&jnp::diag(&vector, -1).unwrap()),
+        &[
+            0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 2.0, 0.0, 0.0, 0.0, 0.0, 3.0, 0.0,
+        ],
+    );
+    close(&f32_data(&jnp::diag(&matrix, 0).unwrap()), &[1.0, 5.0, 9.0]);
+    close(&f32_data(&jnp::trace(&matrix).unwrap()), &[15.0]);
+
+    let outer = jnp::outer(&arr(&[2], vec![1.0, 2.0]), &arr(&[3], vec![3.0, 4.0, 5.0])).unwrap();
+    assert_eq!(host(&outer).shape(), &[2, 3]);
+    close(&f32_data(&outer), &[3.0, 4.0, 5.0, 6.0, 8.0, 10.0]);
+}

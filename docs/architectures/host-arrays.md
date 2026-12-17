@@ -129,6 +129,10 @@ array-valued indices and the `mode` argument remain part of the gather
 lowering. `jnp.linspace`/`logspace` build their samples in `f64` then materialize the
 requested dtype by casting (endpoint and `num<=1` rules follow NumPy);
 `logspace` reuses `power` with a scalar base.
+`jnp.triu`/`tril` build index grids with `iota`/comparisons and `select`;
+`jnp.diag` builds (padded vector + `broadcast_in_dim` + mask) or extracts the
+main diagonal, `jnp.trace` sums that diagonal, and `jnp.outer` reshapes to a
+column times a row.
 `jnp.atleast_1d/2d/3d`, `hstack`, and `vstack` are built from `reshape`,
 `expand_dims`, and `concatenate` rather than new kernels.
 `jnp.cumsum`/`cumprod` use the host cumulative kernel (exact integer sums,

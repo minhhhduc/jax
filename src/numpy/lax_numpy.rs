@@ -892,3 +892,117 @@ pub fn logspace(
         astype(&values, dtype)
     }
 }
+
+// ---------------------------------------------------------------------------
+// Diagonal and triangle helpers
+// ---------------------------------------------------------------------------
+
+fn scalar_i32(value: i32) -> Result<CoreIrValue, CoreIrError> {
+    full(&[], HostScalar::I64(value as i64))
+}
+
+fn iota_2d(rows: usize, columns: usize, dimension: usize) -> Result<CoreIrValue, CoreIrError> {
+    crate::_src::lax::lax::iota(DType::Int32, &[rows, columns], dimension)
+}
+
+/// Row-major index grid `rows[i, j] = i` and `columns[i, j] = j`.
+fn index_grids(rows: usize, columns: usize) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    Ok((iota_2d(rows, columns, 0)?, iota_2d(rows, columns, 1)?))
+}
+
+fn zeros_like_array(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    zeros(&shape, host_array(x)?.dtype())
+}
+
+/// `jnp.triu`.
+pub fn triu(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    if shape.len() != 2 {
+        return Err(shape_error("triu requires a 2-D array"));
+    }
+    let (rows, columns) = index_grids(shape[0], shape[1])?;
+    let offset = scalar_i32(k as i32)?;
+    let threshold = add(&rows, &offset)?;
+    let mask = greater_equal(&columns, &threshold)?;
+    crate::_src::lax::lax::select(&mask, x, &zeros_like_array(x)?)
+}
+
+/// `jnp.tril`.
+pub fn tril(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    if shape.len() != 2 {
+        return Err(shape_error("tril requires a 2-D array"));
+    }
+    let (rows, columns) = index_grids(shape[0], shape[1])?;
+    let offset = scalar_i32(k as i32)?;
+    let threshold = add(&rows, &offset)?;
+    let mask = less_equal(&columns, &threshold)?;
+    crate::_src::lax::lax::select(&mask, x, &zeros_like_array(x)?)
+}
+
+/// `jnp.trace` (2-D input, summed along the main diagonal).
+pub fn trace(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    if shape.len() != 2 {
+        return Err(shape_error("trace requires a 2-D array"));
+    }
+    let diagonal = diag(x, 0)?;
+    sum(&diagonal, None, false)
+}
+
+/// `jnp.outer`.
+pub fn outer(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let a_shape = host_shape(a)?;
+    let b_shape = host_shape(b)?;
+    if a_shape.len() != 1 || b_shape.len() != 1 {
+        return Err(shape_error("outer requires 1-D operands"));
+    }
+    let column = reshape(a, &[a_shape[0] as isize, 1])?;
+    let row = reshape(b, &[1, b_shape[0] as isize])?;
+    multiply(&column, &row)
+}
+
+/// `jnp.diag`: builds a matrix from a 1-D vector (`k` offsets the diagonal) or
+/// extracts the main diagonal of a 2-D matrix.
+pub fn diag(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    match shape.len() {
+        1 => {
+            let size = shape[0] + k.unsigned_abs();
+            let (rows, columns) = index_grids(size, size)?;
+            let offset = scalar_i32(k as i32)?;
+            let mask = if k >= 0 {
+                equal(&add(&rows, &offset)?, &columns)?
+            } else {
+                equal(&rows, &add(&columns, &scalar_i32(-(k as i32))?)?)?
+            };
+            // Pad the vector to `size` along the diagonal's axis so the
+            // broadcast can stretch it across both dimensions.
+            let zero = zeros(&[], host_array(x)?.dtype())?;
+            let padding = k.unsigned_abs() as isize;
+            let (padded, dims) = if k >= 0 {
+                (pad(x, &[(0, padding)], &zero)?, vec![0])
+            } else {
+                (pad(x, &[(0, padding)], &zero)?, vec![1])
+            };
+            let values = crate::_src::lax::lax::broadcast_in_dim(&padded, &[size, size], &dims)?;
+            let zeros_grid = zeros(&[size, size], host_array(x)?.dtype())?;
+            crate::_src::lax::lax::select(&mask, &values, &zeros_grid)
+        }
+        2 => {
+            if k != 0 {
+                return Err(shape_error(
+                    "diag extraction currently supports only the main diagonal (k=0)",
+                ));
+            }
+            let size = shape[0].min(shape[1]);
+            let trimmed = crate::_src::lax::lax::slice(x, &[0, 0], &[size, size], None)?;
+            let mask = eye(size, DType::Bool)?;
+            let zeros_grid = zeros(&[size, size], host_array(x)?.dtype())?;
+            let masked = crate::_src::lax::lax::select(&mask, &trimmed, &zeros_grid)?;
+            sum(&masked, Some(&[1]), false)
+        }
+        _ => Err(shape_error("diag requires a 1-D or 2-D array")),
+    }
+}
