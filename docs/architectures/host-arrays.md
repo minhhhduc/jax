@@ -85,3 +85,26 @@ instead of reimplementing existing functions.
 
 Deferred kernels that need host-array work rather than external crates:
 `reduce_window`, `conv*`, `ragged_dot`, `select_and_gather_add`.
+
+## Eager `jax.numpy` layer
+
+`src/numpy/lax_numpy.rs` translates the elementwise and shape operations of
+`jax/_src/numpy/lax_numpy.py` on top of the same `lax` primitives. Because no
+PJRT/XLA lowering exists yet, these functions call
+`lax::eval::eval_primitive_host`, the port-specific seam that binds one
+translated primitive over `HostArray` values and unpacks its result. The seam
+reuses the provider's parameter decoding and shape/type rules, so eager results
+match `eval_jaxpr` results for the same primitive; it is not a substitute for
+native lowering, and primitives without host kernels keep reporting the
+provider error.
+
+Source-facing signatures are preserved where the representation allows:
+`jnp.reshape/transpose/squeeze/expand_dims/broadcast_to/concatenate/stack/
+astype` keep their argument order and diagnostics (`ValueError` for
+out-of-bounds axes, rank mismatches, and non-broadcastable shapes).
+Comparisons and `logical_*` return bool arrays; `logical_not` therefore expects
+a boolean operand, matching the source's `lax.not` rule.
+
+Tests live in `tests/numpy_lax_test.rs`: reference values for binary/unary
+ufuncs, bool comparison/logical arrays, layout-preserving shape operations, and
+the diagnostics for invalid shapes and empty concatenation.

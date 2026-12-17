@@ -1,0 +1,316 @@
+//! Elementwise and shape operations from `jax/_src/numpy/lax_numpy.py`.
+//!
+//! The translated functions call the same `lax` primitives as the source and
+//! execute them through the host-array evaluation seam
+//! ([`eval_primitive_host`]) so eager results match the jaxpr evaluator. This
+//! is the reference execution path until PJRT/XLA lowering is available.
+
+use num_bigint::BigInt;
+
+use crate::_src::core::{
+    CoreIrError, CoreIrValue, JaxprParams, PrimitiveRef, SourceError, SourceErrorClass,
+};
+use crate::_src::dtypes::DType;
+use crate::_src::lax::eval::eval_primitive_host;
+use crate::_src::lax::lax;
+use crate::_src::tree_util::{PyTreeTuple, PyTreeValue};
+
+fn shape_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+fn parameter(name: &str, value: CoreIrValue) -> (String, CoreIrValue) {
+    (name.to_owned(), value)
+}
+
+fn int_tuple(values: &[usize]) -> CoreIrValue {
+    std::sync::Arc::new(PyTreeTuple(
+        values
+            .iter()
+            .map(|value| std::sync::Arc::new(BigInt::from(*value)) as PyTreeValue)
+            .collect(),
+    ))
+}
+
+fn params(entries: Vec<(String, CoreIrValue)>) -> JaxprParams {
+    std::sync::Arc::new(std::sync::RwLock::new(entries.into_iter().collect()))
+}
+
+fn apply(
+    primitive: &PrimitiveRef,
+    args: &[CoreIrValue],
+    parameters: JaxprParams,
+) -> Result<CoreIrValue, CoreIrError> {
+    let mut out = eval_primitive_host(primitive, args, parameters)?;
+    if out.len() != 1 {
+        return Err(shape_error(format!(
+            "{} returned {} results but one was expected",
+            primitive.name().map_err(CoreIrError::Source)?,
+            out.len()
+        )));
+    }
+    Ok(out.pop().expect("one result"))
+}
+
+fn unary(primitive: &PrimitiveRef, x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    apply(primitive, std::slice::from_ref(x), JaxprParams::default())
+}
+
+fn binary(
+    primitive: &PrimitiveRef,
+    x: &CoreIrValue,
+    y: &CoreIrValue,
+) -> Result<CoreIrValue, CoreIrError> {
+    apply(primitive, &[x.clone(), y.clone()], JaxprParams::default())
+}
+
+macro_rules! unary_op {
+    ($($name:ident => $prim:ident),* $(,)?) => {
+        $(
+            pub fn $name(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+                unary(lax::$prim(), x)
+            }
+        )*
+    };
+}
+
+macro_rules! binary_op {
+    ($($name:ident => $prim:ident),* $(,)?) => {
+        $(
+            pub fn $name(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+                binary(lax::$prim(), x, y)
+            }
+        )*
+    };
+}
+
+unary_op!(
+    negative => neg_p,
+    abs => abs_p,
+    sin => sin_p,
+    cos => cos_p,
+    tan => tan_p,
+    arcsin => asin_p,
+    arccos => acos_p,
+    arctan => atan_p,
+    sinh => sinh_p,
+    cosh => cosh_p,
+    tanh => tanh_p,
+    exp => exp_p,
+    exp2 => exp2_p,
+    expm1 => expm1_p,
+    log => log_p,
+    log1p => log1p_p,
+    log2 => log2_p,
+    sqrt => sqrt_p,
+    cbrt => cbrt_p,
+    floor => floor_p,
+    ceil => ceil_p,
+    sign => sign_p,
+    reciprocal => reciprocal_p,
+    logical_not => not_p,
+);
+
+binary_op!(
+    add => add_p,
+    subtract => sub_p,
+    multiply => mul_p,
+    divide => div_p,
+    true_divide => div_p,
+    power => pow_p,
+    maximum => max_p,
+    minimum => min_p,
+    equal => eq_p,
+    not_equal => ne_p,
+    less => lt_p,
+    less_equal => le_p,
+    greater => gt_p,
+    greater_equal => ge_p,
+    logical_and => and_p,
+    logical_or => or_p,
+);
+
+/// `jnp.square`: `lax.square` is the multiply-based reference rule.
+pub fn square(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    unary(lax::square_p(), x)
+}
+
+/// `jnp.positive`: identity for numeric arrays in the source.
+pub fn positive(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    Ok(x.clone())
+}
+
+fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {
+    let rank_i = rank as isize;
+    let axis = if axis < 0 { axis + rank_i } else { axis };
+    if axis < 0 || axis >= rank_i {
+        return Err(shape_error(format!(
+            "axis {axis} is out of bounds for array of dimension {rank}"
+        )));
+    }
+    Ok(axis as usize)
+}
+
+/// `jnp.reshape`.
+pub fn reshape(x: &CoreIrValue, new_shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    apply(
+        lax::reshape_p(),
+        std::slice::from_ref(x),
+        params(vec![parameter("new_sizes", int_tuple(new_shape))]),
+    )
+}
+
+/// `jnp.transpose` (`axes=None` reverses the dimensions).
+pub fn transpose(x: &CoreIrValue, axes: Option<&[isize]>) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    let permutation: Vec<usize> = match axes {
+        None => (0..shape.len()).rev().collect(),
+        Some(axes) => {
+            if axes.len() != shape.len() {
+                return Err(shape_error(format!(
+                    "transpose axes length {} does not match rank {}",
+                    axes.len(),
+                    shape.len()
+                )));
+            }
+            let mut permutation = Vec::with_capacity(axes.len());
+            for axis in axes {
+                permutation.push(canonicalize_axis(*axis, shape.len())?);
+            }
+            permutation
+        }
+    };
+    apply(
+        lax::transpose_p(),
+        std::slice::from_ref(x),
+        params(vec![parameter("permutation", int_tuple(&permutation))]),
+    )
+}
+
+/// `jnp.squeeze` (`axis=None` drops every size-1 dimension).
+pub fn squeeze(x: &CoreIrValue, axis: Option<&[isize]>) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    let dims: Vec<usize> = match axis {
+        None => shape
+            .iter()
+            .enumerate()
+            .filter_map(|(index, &size)| (size == 1).then_some(index))
+            .collect(),
+        Some(axes) => {
+            let mut dims = Vec::with_capacity(axes.len());
+            for value in axes {
+                let axis = canonicalize_axis(*value, shape.len())?;
+                if shape[axis] != 1 {
+                    return Err(shape_error(format!(
+                        "cannot select an axis to squeeze out which has size not equal to one, \
+                         got shape={shape:?} and dimensions={axes:?}"
+                    )));
+                }
+                dims.push(axis);
+            }
+            dims
+        }
+    };
+    apply(
+        lax::squeeze_p(),
+        std::slice::from_ref(x),
+        params(vec![parameter("dimensions", int_tuple(&dims))]),
+    )
+}
+
+/// `jnp.expand_dims`.
+pub fn expand_dims(x: &CoreIrValue, axis: isize) -> Result<CoreIrValue, CoreIrError> {
+    let mut shape = host_shape(x)?;
+    let rank = shape.len();
+    let axis = canonicalize_axis(axis, rank + 1)?;
+    shape.insert(axis, 1);
+    apply(
+        lax::reshape_p(),
+        std::slice::from_ref(x),
+        params(vec![parameter("new_sizes", int_tuple(&shape))]),
+    )
+}
+
+/// `jnp.broadcast_to`.
+pub fn broadcast_to(x: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    let in_shape = host_shape(x)?;
+    if in_shape.len() > shape.len() {
+        return Err(shape_error(format!(
+            "cannot broadcast array with shape {in_shape:?} to a shape with fewer dimensions {shape:?}"
+        )));
+    }
+    for (index, &dim) in in_shape.iter().enumerate() {
+        let target = shape[shape.len() - in_shape.len() + index];
+        if dim != target && dim != 1 {
+            return Err(shape_error(format!(
+                "cannot broadcast array with shape {in_shape:?} to shape {shape:?}"
+            )));
+        }
+    }
+    let dims: Vec<usize> = (shape.len() - in_shape.len()..shape.len()).collect();
+    apply(
+        lax::broadcast_in_dim_p(),
+        std::slice::from_ref(x),
+        params(vec![
+            parameter("shape", int_tuple(shape)),
+            parameter("broadcast_dimensions", int_tuple(&dims)),
+        ]),
+    )
+}
+
+/// `jnp.concatenate`.
+pub fn concatenate(arrays: &[CoreIrValue], axis: isize) -> Result<CoreIrValue, CoreIrError> {
+    if arrays.is_empty() {
+        return Err(shape_error(
+            "concatenate requires a non-empty sequence of arrays",
+        ));
+    }
+    let shape = host_shape(&arrays[0])?;
+    let axis = canonicalize_axis(axis, shape.len())?;
+    apply(
+        lax::concatenate_p(),
+        arrays,
+        params(vec![parameter(
+            "dimension",
+            std::sync::Arc::new(BigInt::from(axis)) as CoreIrValue,
+        )]),
+    )
+}
+
+/// `jnp.stack`.
+pub fn stack(arrays: &[CoreIrValue], axis: isize) -> Result<CoreIrValue, CoreIrError> {
+    if arrays.is_empty() {
+        return Err(shape_error("stack requires a non-empty sequence of arrays"));
+    }
+    let mut expanded = Vec::with_capacity(arrays.len());
+    for array in arrays {
+        expanded.push(expand_dims(array, axis)?);
+    }
+    let rank = host_shape(&expanded[0])?.len();
+    let axis = canonicalize_axis(axis, rank)?;
+    concatenate(&expanded, axis as isize)
+}
+
+/// `jnp.astype` / `lax.convert_element_type`.
+pub fn astype(x: &CoreIrValue, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    apply(
+        lax::convert_element_type_p(),
+        std::slice::from_ref(x),
+        params(vec![parameter(
+            "new_dtype",
+            std::sync::Arc::new(dtype) as CoreIrValue,
+        )]),
+    )
+}
+
+fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
+    (&**value as &dyn std::any::Any)
+        .downcast_ref::<crate::_src::host_array::HostArray>()
+        .map(|array| array.shape().to_vec())
+        .ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "numpy host operations require a host array operand",
+            ))
+        })
+}
