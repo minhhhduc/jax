@@ -1,6 +1,7 @@
 //! API argument, pytree, axis, and debug-info helpers from `jax._src.api_util`.
 
 use std::any::{Any, TypeId};
+use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
@@ -11,6 +12,9 @@ use indexmap::IndexMap;
 use jaxlib::python_compat::integer_to_string;
 use num_bigint::BigInt;
 
+use super::config::{
+    ConfigParseError, SourceStringInput, SourceStringValue, SourceValueDiagnostic,
+};
 use super::core::{CoreIrValue, JaxprTuple, SourceError, SourceErrorClass};
 use super::deprecations::python_repr;
 use super::linear_util::{
@@ -140,6 +144,76 @@ pub fn ensure_str_tuple<'a>(x: impl Into<StrTupleInput<'a>>) -> Vec<String> {
         StrTupleInput::Single(s) => vec![s.to_owned()],
         StrTupleInput::StrSlice(items) => items.iter().map(|s| (*s).to_owned()).collect(),
         StrTupleInput::StringSlice(items) => items.to_vec(),
+    }
+}
+
+/// A source string value combines the source `str` classification with the
+/// fallible conversion protocol used only for rejected values.
+pub trait SourceStrValue: SourceStringValue + super::util::SourceStrProtocol {}
+
+impl<T> SourceStrValue for T where T: SourceStringValue + super::util::SourceStrProtocol {}
+
+/// A narrow fallible iterable seam for `_ensure_str_tuple`.
+pub trait SourceStrIterable {
+    fn source_iter(
+        &self,
+    ) -> Result<super::util::PyArgsMaskIter<'_, Box<dyn SourceStrValue>>, SourceError>;
+}
+
+/// Typed scalar or iterable input for the source `_ensure_str_tuple` helper.
+pub enum EnsureStrTupleInput<'a> {
+    Scalar(&'a dyn SourceStrValue),
+    Iterable(&'a dyn SourceStrIterable),
+}
+
+impl SourceStringValue for String {
+    fn source_string_input(&self) -> SourceStringInput<'_> {
+        SourceStringInput::ExactString(self)
+    }
+
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError> {
+        Ok(SourceValueDiagnostic {
+            repr: self.clone(),
+            type_name: "<class 'str'>".to_owned(),
+        })
+    }
+}
+
+impl SourceStringValue for str {
+    fn source_string_input(&self) -> SourceStringInput<'_> {
+        SourceStringInput::ExactString(self)
+    }
+
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError> {
+        Ok(SourceValueDiagnostic {
+            repr: self.to_owned(),
+            type_name: "<class 'str'>".to_owned(),
+        })
+    }
+}
+
+/// Source `_ensure_str`: accepted strings and subclasses are returned without
+/// invoking the fallible conversion protocol.
+pub fn _ensure_str<'a>(value: &'a dyn SourceStrValue) -> Result<Cow<'a, str>, SourceError> {
+    match value.source_string_input() {
+        SourceStringInput::ExactString(text) | SourceStringInput::StringSubclass(text) => {
+            Ok(Cow::Borrowed(text))
+        }
+        SourceStringInput::None | SourceStringInput::Other => Ok(Cow::Owned(value.source_str()?)),
+    }
+}
+
+/// Source `_ensure_str_tuple`, validating iterable values lazily in order.
+pub fn _ensure_str_tuple(input: EnsureStrTupleInput<'_>) -> Result<Vec<String>, SourceError> {
+    match input {
+        EnsureStrTupleInput::Scalar(value) => Ok(vec![_ensure_str(value)?.into_owned()]),
+        EnsureStrTupleInput::Iterable(iterable) => {
+            let mut output = Vec::new();
+            for value in iterable.source_iter()? {
+                output.push(_ensure_str(value?.as_ref())?.into_owned());
+            }
+            Ok(output)
+        }
     }
 }
 

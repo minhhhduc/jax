@@ -82,8 +82,19 @@ macro_rules! api_util__non_static_arg_names {
     }};
 }
 
+#[macro_export]
+macro_rules! api_util__ensure_str {
+    ($value:expr $(,)?) => {{ $crate::_src::api_util::_ensure_str($value) }};
+}
+
+#[macro_export]
+macro_rules! api_util__ensure_str_tuple {
+    ($value:expr $(,)?) => {{ $crate::_src::api_util::_ensure_str_tuple($value) }};
+}
+
 pub use crate::{
     api_util__assert_no_intersection as _assert_no_intersection,
+    api_util__ensure_str as _ensure_str, api_util__ensure_str_tuple as _ensure_str_tuple,
     api_util__non_static_arg_names as _non_static_arg_names,
     api_util__validate_argnames as _validate_argnames,
     api_util__validate_argnums as _validate_argnums, api_util_argnums_partial as argnums_partial,
