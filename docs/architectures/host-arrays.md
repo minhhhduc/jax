@@ -119,7 +119,10 @@ shape/range rules (including one inferred `-1` in `reshape`). `where_` and
 dtype rules validate eagerly before the host kernel runs; N-D/batched
 contractions report `NotImplementedError` rather than computing a different
 contraction. The shared `lax.dot_general` binding also backs `lax.dot`'s
-default dimension numbers for simple matrix/vector products; the host
+default dimension numbers for simple matrix/vector products. `lax.pad`/
+`lax.iota` and `jnp.pad` (constant mode) / `jnp.eye` use the same seam;
+`jnp.pad` currently exposes only the constant padding form, and non-constant
+modes remain untranslated; the host
 `select_n` dispatch maps a boolean predicate to `case[0]` when true, matching
 `lax.select`.
 

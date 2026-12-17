@@ -2691,3 +2691,49 @@ pub fn dot(
     };
     dot_general(lhs, rhs, &dims)
 }
+
+/// `lax.pad` with a constant padding value and per-dimension
+/// `(low, high, interior)` triples.
+pub fn pad(
+    operand: &super::super::core::CoreIrValue,
+    padding_value: &super::super::core::CoreIrValue,
+    padding_config: &[(isize, isize, isize)],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let config = Arc::new(super::super::tree_util::PyTreeTuple(
+        padding_config
+            .iter()
+            .map(|(low, high, interior)| {
+                Arc::new(super::super::tree_util::PyTreeTuple(vec![
+                    Arc::new(BigInt::from(*low)) as super::super::core::CoreIrValue,
+                    Arc::new(BigInt::from(*high)) as super::super::core::CoreIrValue,
+                    Arc::new(BigInt::from(*interior)) as super::super::core::CoreIrValue,
+                ])) as super::super::core::CoreIrValue
+            })
+            .collect(),
+    )) as super::super::core::CoreIrValue;
+    bind_host(
+        pad_p(),
+        &[operand.clone(), padding_value.clone()],
+        host_params(vec![("padding_config", config)]),
+    )
+}
+
+/// `lax.iota`.
+pub fn iota(
+    dtype: DType,
+    shape: &[usize],
+    dimension: usize,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_host(
+        iota_p(),
+        &[],
+        host_params(vec![
+            ("dtype", Arc::new(dtype) as super::super::core::CoreIrValue),
+            ("shape", usizes(shape)),
+            (
+                "dimension",
+                Arc::new(BigInt::from(dimension)) as super::super::core::CoreIrValue,
+            ),
+        ]),
+    )
+}

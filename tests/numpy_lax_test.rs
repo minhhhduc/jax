@@ -278,3 +278,37 @@ fn dot_and_matmul_contract_one_and_two_dimension_operands() {
         Some(SourceErrorClass::NotImplementedError)
     );
 }
+
+#[test]
+fn pad_and_eye_follow_constant_mode_rules() {
+    let padded = jnp::pad(&arr(&[2], vec![1.0, 2.0]), &[(1, 0)], &arr(&[], vec![9.0])).unwrap();
+    assert_eq!(host(&padded).shape(), &[3]);
+    close(&f32_data(&padded), &[9.0, 1.0, 2.0]);
+
+    let padded_2d = jnp::pad(
+        &arr(&[1, 1], vec![5.0]),
+        &[(1, 1), (1, 1)],
+        &arr(&[], vec![0.0]),
+    )
+    .unwrap();
+    assert_eq!(host(&padded_2d).shape(), &[3, 3]);
+    close(
+        &f32_data(&padded_2d),
+        &[0.0, 0.0, 0.0, 0.0, 5.0, 0.0, 0.0, 0.0, 0.0],
+    );
+
+    let identity = jnp::eye(3, DType::Float32).unwrap();
+    assert_eq!(host(&identity).shape(), &[3, 3]);
+    close(
+        &f32_data(&identity),
+        &[1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0],
+    );
+
+    let err = jnp::pad(
+        &arr(&[2], vec![1.0, 2.0]),
+        &[(1, 0), (1, 0)],
+        &arr(&[], vec![0.0]),
+    )
+    .unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+}

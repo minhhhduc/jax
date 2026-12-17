@@ -170,3 +170,22 @@ fn dot_general_contracts_and_reports_shape_rules() {
     .unwrap_err();
     assert!(err.to_string().contains("contracting dimensions"), "{err}");
 }
+
+#[test]
+fn pad_and_iota_bind_their_parameters() {
+    let padded = lax::pad(
+        &arr(&[2], vec![1.0, 2.0]),
+        &arr(&[], vec![7.0]),
+        &[(1, 1, 0)],
+    )
+    .unwrap();
+    assert_eq!(host(&padded).shape(), &[4]);
+    assert_eq!(f32_data(&padded), vec![7.0, 1.0, 2.0, 7.0]);
+
+    let iota = lax::iota(DType::Int32, &[3], 0).unwrap();
+    assert_eq!(host(&iota).shape(), &[3]);
+    match host(&iota).storage() {
+        HostStorage::I32(values) => assert_eq!(values, &vec![0, 1, 2]),
+        other => panic!("expected i32 storage, got {other:?}"),
+    }
+}

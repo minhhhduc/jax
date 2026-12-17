@@ -535,3 +535,31 @@ pub fn matmul(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
     }
     crate::_src::lax::lax::dot_general(x, y, &((vec![1], vec![0]), (vec![], vec![])))
 }
+
+/// `jnp.pad` with the constant mode (other modes stay untranslated).
+pub fn pad(
+    x: &CoreIrValue,
+    pad_width: &[(isize, isize)],
+    constant_value: &CoreIrValue,
+) -> Result<CoreIrValue, CoreIrError> {
+    let rank = host_shape(x)?.len();
+    if pad_width.len() != rank {
+        return Err(shape_error(format!(
+            "pad_width must have one (before, after) pair per dimension, got {} pairs for rank {rank}",
+            pad_width.len()
+        )));
+    }
+    let config: Vec<(isize, isize, isize)> = pad_width
+        .iter()
+        .map(|(before, after)| (*before, *after, 0))
+        .collect();
+    crate::_src::lax::lax::pad(x, constant_value, &config)
+}
+
+/// `jnp.eye`.
+pub fn eye(size: usize, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    let rows = crate::_src::lax::lax::iota(DType::Int32, &[size, size], 0)?;
+    let columns = crate::_src::lax::lax::iota(DType::Int32, &[size, size], 1)?;
+    let equal = crate::_src::lax::lax::eq(&rows, &columns)?;
+    astype(&equal, dtype)
+}
