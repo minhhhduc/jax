@@ -832,25 +832,8 @@ pub struct SourceError {
     pub class: SourceErrorClass,
     pub message: String,
     cause: Option<Arc<dyn Error + Send + Sync>>,
+    arguments: Option<Arc<dyn Any + Send + Sync>>,
 }
-
-struct SourceErrorArguments {
-    value: Arc<dyn Any + Send + Sync>,
-}
-
-impl fmt::Debug for SourceErrorArguments {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("<deferred source arguments>")
-    }
-}
-
-impl fmt::Display for SourceErrorArguments {
-    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("<deferred source arguments>")
-    }
-}
-
-impl Error for SourceErrorArguments {}
 
 impl SourceError {
     pub fn new(class: SourceErrorClass, message: impl Into<String>) -> Self {
@@ -858,6 +841,7 @@ impl SourceError {
             class,
             message: message.into(),
             cause: None,
+            arguments: None,
         }
     }
 
@@ -869,6 +853,7 @@ impl SourceError {
             class,
             message: message.into(),
             cause: Some(Arc::new(cause)),
+            arguments: None,
         }
     }
 
@@ -885,9 +870,8 @@ impl SourceError {
         Self {
             class,
             message: message.into(),
-            cause: Some(Arc::new(SourceErrorArguments {
-                value: Arc::new(arguments),
-            })),
+            cause: None,
+            arguments: Some(Arc::new(arguments)),
         }
     }
 
@@ -898,23 +882,19 @@ impl SourceError {
         T: Any + Send + Sync + 'static,
         F: FnOnce(&T) -> Result<String, SourceError>,
     {
-        let Some(arguments) = self
-            .cause
-            .as_ref()
-            .and_then(|cause| cause.downcast_ref::<SourceErrorArguments>())
-        else {
+        let Some(arguments) = self.arguments.as_ref() else {
             return Ok(self.message.clone());
         };
-        let Some(arguments) = arguments.value.downcast_ref::<T>() else {
+        let Some(arguments) = arguments.downcast_ref::<T>() else {
             return Ok(self.message.clone());
         };
         render(arguments)
     }
 
     pub fn cause(&self) -> Option<&(dyn Error + 'static)> {
-        self.cause.as_deref().and_then(|error| {
-            (!error.is::<SourceErrorArguments>()).then_some(error as &(dyn Error + 'static))
-        })
+        self.cause
+            .as_deref()
+            .map(|error| error as &(dyn Error + 'static))
     }
 
     pub const fn class(&self) -> SourceErrorClass {
