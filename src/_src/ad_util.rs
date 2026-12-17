@@ -7,7 +7,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Arc, LazyLock, Once, RwLock};
 
 use super::core::{
-    AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, Primitive, PrimitiveCallback,
+    self, AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, Primitive, PrimitiveCallback,
     SourceError, SourceErrorClass,
 };
 use super::traceback_util;
@@ -27,6 +27,22 @@ static AVAL_ZEROS_LIKERS: LazyLock<RwLock<HashMap<TypeId, AvalLiker>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 static AVAL_EMPTY_LIKERS: LazyLock<RwLock<HashMap<TypeId, AvalLiker>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// The positional arguments retained by source `assert typematch(x, y),
+/// (x, y)`.  Keeping the original handles matters when a provider supplies
+/// identity-bearing abstract values; rendering is an explicit operation on
+/// the returned [`SourceError`], rather than a replacement for its arguments.
+type AddAbstractErrorArguments = (AbstractValueRef, AbstractValueRef);
+
+fn source_error_from_core(error: CoreIrError) -> SourceError {
+    match error {
+        CoreIrError::Source(source) => source,
+        other => {
+            let class = other.source_class().unwrap_or(SourceErrorClass::TypeError);
+            SourceError::new(class, other.to_string())
+        }
+    }
+}
 
 /// Provider seam for host-value abstractification, resharding, and HiType hooks.
 pub trait AdUtilProvider: Send + Sync {
@@ -131,18 +147,29 @@ static ADD_JAXVALS_P: LazyLock<Primitive> = LazyLock::new(|| {
                 "expected AbstractValueRef in add_any abstract_eval",
             ))
         })?;
-        if !a0.ptr_eq(a1) && a0.str_short(false, false).ok() != a1.str_short(false, false).ok() {
-            return Err(CoreIrError::Source(SourceError::new(
-                SourceErrorClass::AssertionError,
-                format!("({a0:?}, {a1:?})"),
-            )));
-        }
+        add_abstract(a0, a1)?;
         Ok(Arc::clone(&args[0]))
     });
     prim.def_impl(impl_cb);
     prim.def_abstract_eval(abstract_cb);
     prim
 });
+
+/// Source `ad_util.add_abstract`: validate matching abstract values and return
+/// the original left abstract-value handle.
+pub fn add_abstract(
+    x: &AbstractValueRef,
+    y: &AbstractValueRef,
+) -> Result<AbstractValueRef, CoreIrError> {
+    if !core::typematch(x, y, false) {
+        return Err(CoreIrError::Source(SourceError::with_arguments(
+            SourceErrorClass::AssertionError,
+            "<deferred add_abstract assertion arguments>",
+            (x.clone(), y.clone()) as AddAbstractErrorArguments,
+        )));
+    }
+    Ok(x.clone())
+}
 
 pub fn add_jaxvals_p() -> &'static Primitive {
     &ADD_JAXVALS_P
@@ -424,22 +451,18 @@ pub fn zero_from_primal(
     symbolic_zeros: bool,
     provider: &dyn AdUtilProvider,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let to_source_err = |e: CoreIrError| {
-        let class = e.source_class().unwrap_or(SourceErrorClass::TypeError);
-        SourceError::new(class, e.to_string())
-    };
     tree_util::tree_map(
         |args| {
             let leaf = &args[0];
             let t_aval = provider
                 .typeof_val(leaf)
-                .map_err(to_source_err)?
+                .map_err(source_error_from_core)?
                 .to_tangent_aval()
-                .map_err(to_source_err)?;
+                .map_err(source_error_from_core)?;
             if symbolic_zeros {
                 Ok(Arc::new(SymbolicZero::new(t_aval)) as CoreIrValue)
             } else {
-                zeros_like_aval(&t_aval, provider).map_err(to_source_err)
+                zeros_like_aval(&t_aval, provider).map_err(source_error_from_core)
             }
         },
         val,

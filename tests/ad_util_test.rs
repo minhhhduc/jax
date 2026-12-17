@@ -1,18 +1,22 @@
 use std::any::{Any, TypeId};
+use std::error::Error;
+use std::fmt;
 use std::sync::Arc;
 
 use jax::_src::ad_util::{
-    AdUtilProvider, SymbolicZero, Zero, a2tz, add_any_p, add_jaxvals, add_jaxvals_p,
+    AdUtilProvider, SymbolicZero, Zero, a2tz, add_abstract, add_any_p, add_jaxvals, add_jaxvals_p,
     empty_like_aval, instantiate, p2cz, p2tz, register_aval_empty_liker, register_aval_zeros_liker,
     register_raw_jaxval_adder, replace_internal_symbolic_zeros, replace_rule_output_symbolic_zeros,
     stop_gradient_impl, stop_gradient_p, zero_from_primal, zeros_like_aval, zeros_like_jaxval,
     zeros_like_p,
 };
 use jax::_src::core::{
-    AbstractValue, AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, JaxprTuple,
-    SourceError, SourceErrorClass,
+    AbstractValue, AbstractValueRef, AvalComparison, CoreIrError, CoreIrValue, JaxprParams,
+    JaxprTuple, MemorySpace, SourceError, SourceErrorClass,
 };
+use jax::_src::dtypes::DType;
 use jax::tree_util::{PyTreeTuple, tree_flatten, tree_unflatten};
+use num_bigint::BigInt;
 
 #[derive(Clone)]
 struct F32Aval {
@@ -37,11 +41,59 @@ impl AbstractValue for F32Aval {
     }
 }
 
+#[derive(Clone)]
+struct ComparableAval {
+    shape: usize,
+    weak_type: bool,
+    memory_space: MemorySpace,
+}
+
+impl AbstractValue for ComparableAval {
+    fn concrete_type_id(&self) -> Option<TypeId> {
+        Some(TypeId::of::<Self>())
+    }
+
+    fn to_tangent_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(AbstractValueRef::new(self.clone()))
+    }
+
+    fn to_ct_aval(&self) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(AbstractValueRef::new(self.clone()))
+    }
+
+    fn comparison(&self) -> Option<AvalComparison> {
+        Some(AvalComparison {
+            shape: vec![BigInt::from(self.shape)],
+            dtype: DType::Float32,
+            weak_type: self.weak_type,
+            memory_space: self.memory_space,
+            manual_axis_type: None,
+            layout: None,
+            sharding: None,
+        })
+    }
+
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok("same-provider-aval".to_owned())
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 struct HostF32Vec(Vec<f32>);
 
 #[derive(Debug)]
 struct InvalidInput;
+
+#[derive(Debug)]
+struct NestedProviderCause;
+
+impl fmt::Display for NestedProviderCause {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("nested provider cause")
+    }
+}
+
+impl Error for NestedProviderCause {}
 
 struct TestAdProvider;
 
@@ -59,6 +111,36 @@ impl AdUtilProvider for TestAdProvider {
 
     fn valid_jaxtype(&self, val: &CoreIrValue) -> bool {
         (&**val as &dyn Any).downcast_ref::<HostF32Vec>().is_some()
+    }
+}
+
+struct SourceFailingAdProvider;
+
+impl AdUtilProvider for SourceFailingAdProvider {
+    fn typeof_val(&self, _val: &CoreIrValue) -> Result<AbstractValueRef, CoreIrError> {
+        Err(CoreIrError::Source(SourceError::with_cause(
+            SourceErrorClass::TypeError,
+            "provider type failure",
+            NestedProviderCause,
+        )))
+    }
+
+    fn valid_jaxtype(&self, _val: &CoreIrValue) -> bool {
+        false
+    }
+}
+
+struct NonSourceFailingAdProvider;
+
+impl AdUtilProvider for NonSourceFailingAdProvider {
+    fn typeof_val(&self, _val: &CoreIrValue) -> Result<AbstractValueRef, CoreIrError> {
+        Err(CoreIrError::NotImplemented {
+            method: "provider_type",
+        })
+    }
+
+    fn valid_jaxtype(&self, _val: &CoreIrValue) -> bool {
+        false
     }
 }
 
@@ -105,6 +187,109 @@ fn ensure_test_ad_registrations() {
             }),
         );
     });
+}
+
+#[test]
+fn add_abstract_uses_typematch_and_retains_assert_arguments() {
+    let left = AbstractValueRef::new(ComparableAval {
+        shape: 2,
+        weak_type: false,
+        memory_space: MemorySpace::Device,
+    });
+    let weak_right = AbstractValueRef::new(ComparableAval {
+        shape: 2,
+        weak_type: true,
+        memory_space: MemorySpace::Device,
+    });
+    let direct = add_abstract(&left, &weak_right).unwrap();
+    assert!(direct.ptr_eq(&left));
+    let via_macro = jax::macros::_src::ad_util::add_abstract!(&left, &weak_right).unwrap();
+    assert!(via_macro.ptr_eq(&left));
+    let left_arg: CoreIrValue = Arc::new(left.clone());
+    let matched = add_jaxvals_p()
+        .abstract_eval(
+            &[Arc::clone(&left_arg), Arc::new(weak_right) as CoreIrValue],
+            &JaxprParams::default(),
+        )
+        .unwrap();
+    let matched = matched.downcast_ref::<JaxprTuple>().unwrap().items();
+    assert!(Arc::ptr_eq(&matched[0], &left_arg));
+    assert!(
+        matched[0]
+            .downcast_ref::<AbstractValueRef>()
+            .unwrap()
+            .ptr_eq(&left)
+    );
+
+    let different_memory = AbstractValueRef::new(ComparableAval {
+        shape: 2,
+        weak_type: false,
+        memory_space: MemorySpace::Host,
+    });
+    let error = add_jaxvals_p()
+        .abstract_eval(
+            &[
+                Arc::new(left.clone()) as CoreIrValue,
+                Arc::new(different_memory.clone()) as CoreIrValue,
+            ],
+            &JaxprParams::default(),
+        )
+        .unwrap_err();
+    let CoreIrError::Source(source) = error else {
+        panic!("expected source assertion error")
+    };
+    assert_eq!(source.class(), SourceErrorClass::AssertionError);
+    assert_eq!(
+        source.message(),
+        "<deferred add_abstract assertion arguments>"
+    );
+    let rendered = source
+        .try_message_with::<(AbstractValueRef, AbstractValueRef), _>(|arguments| {
+            Ok(format!("({:?}, {:?})", arguments.0, arguments.1))
+        })
+        .unwrap();
+    assert!(rendered.contains("same-provider-aval"));
+}
+
+#[test]
+fn zero_from_primal_preserves_nested_source_error_and_macro_parity() {
+    ensure_test_ad_registrations();
+    let provider = TestAdProvider;
+    let x: CoreIrValue = Arc::new(HostF32Vec(vec![1.0]));
+    let direct = zero_from_primal(&x, true, &provider).unwrap();
+    let via_macro = jax::macros::_src::ad_util::zero_from_primal!(&x, true, &provider).unwrap();
+    assert_eq!(
+        (&*direct as &dyn Any)
+            .downcast_ref::<SymbolicZero>()
+            .unwrap()
+            .aval
+            .source_repr()
+            .unwrap(),
+        (&*via_macro as &dyn Any)
+            .downcast_ref::<SymbolicZero>()
+            .unwrap()
+            .aval
+            .source_repr()
+            .unwrap()
+    );
+
+    let failing = SourceFailingAdProvider;
+    let error = zero_from_primal(&x, true, &failing).unwrap_err();
+    let CoreIrError::Source(source) = error else {
+        panic!("expected source error")
+    };
+    assert_eq!(source.class(), SourceErrorClass::TypeError);
+    assert_eq!(source.message(), "provider type failure");
+    let cause = source.cause().expect("nested provider cause retained");
+    assert_eq!(cause.to_string(), "nested provider cause");
+    assert!(cause.downcast_ref::<NestedProviderCause>().is_some());
+
+    let fallback = zero_from_primal(&x, true, &NonSourceFailingAdProvider).unwrap_err();
+    let CoreIrError::Source(fallback) = fallback else {
+        panic!("expected non-source error to be wrapped")
+    };
+    assert_eq!(fallback.class(), SourceErrorClass::NotImplementedError);
+    assert_eq!(fallback.message(), "must override");
 }
 
 #[test]
