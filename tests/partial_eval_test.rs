@@ -1864,3 +1864,67 @@ fn call_partial_eval_custom_rule_threads_residuals_and_jaxpr_params() {
     assert_eq!(known_jaxpr.eqns().read().unwrap().len(), 0);
     assert_eq!(staged_jaxpr.eqns().read().unwrap().len(), 1);
 }
+
+#[test]
+fn move_binders_preserves_attached_consts_and_strict_source_phases() {
+    let runtime = TestRuntime::new(true);
+    let constvar = Var::new(ScalarAval::new("const[]"));
+    let first = Var::new(ScalarAval::new("first[]"));
+    let second = Var::new(ScalarAval::new("second[]"));
+    let attached = Arc::new(HostScalar {
+        value: 7,
+        literalable: true,
+    }) as CoreIrValue;
+    let jaxpr = Jaxpr::new_normal(
+        &runtime,
+        vec![constvar.clone()],
+        vec![first.clone(), second.clone()],
+        vec![Atom::Var(first.clone())],
+        vec![],
+        Effects::new(),
+        Some(test_debug_info(
+            Some(vec!["first".to_owned(), "second".to_owned()]),
+            ResultPaths::Unknown,
+        )),
+        false,
+        Some(vec![Arc::clone(&attached)]),
+    )
+    .unwrap();
+
+    // `in_avals` and the mask cover explicit invars, not attached constvars.
+    let moved = move_binders_to_front(&runtime, &jaxpr, &[false, true]).unwrap();
+    assert_eq!(
+        moved.invars().read().unwrap().clone(),
+        vec![second.clone(), first.clone()]
+    );
+    assert_eq!(moved.constvars().read().unwrap().clone(), vec![constvar]);
+    assert!(Arc::ptr_eq(&moved.consts().read().unwrap()[0], &attached));
+    assert_eq!(
+        moved.debug_info().arg_names().unwrap().as_ref(),
+        ["second".to_owned(), "first".to_owned()]
+    );
+
+    let macro_moved = jax::macros::_src::interpreters::partial_eval::move_binders_to_back!(
+        &runtime,
+        &jaxpr,
+        &[true],
+    )
+    .unwrap();
+    assert_eq!(
+        macro_moved.invars().read().unwrap().clone(),
+        vec![second, first]
+    );
+
+    let front_error = move_binders_to_front(&runtime, &jaxpr, &[true]).unwrap_err();
+    assert_eq!(
+        front_error.source_class(),
+        Some(SourceErrorClass::AssertionError)
+    );
+    assert_eq!(front_error.to_string(), "");
+    let back_error = move_binders_to_back(&runtime, &jaxpr, &[true, false, true]).unwrap_err();
+    assert_eq!(
+        back_error.source_class(),
+        Some(SourceErrorClass::AssertionError)
+    );
+    assert_eq!(back_error.to_string(), "");
+}

@@ -2510,52 +2510,46 @@ pub fn close_jaxpr(jaxpr: Jaxpr) -> Jaxpr {
     jaxpr
 }
 
-fn permute_binders<T: Clone>(items: &[T], to_move: &[bool], front: bool) -> Vec<T> {
-    let mut moved = Vec::new();
-    let mut kept = Vec::new();
-    for (item, &mv) in items.iter().zip(to_move.iter()) {
-        if mv == front {
-            moved.push(item.clone());
-        } else {
-            kept.push(item.clone());
-        }
-    }
-    moved.extend(kept);
-    moved
+/// Source `_move_to_front`, using the shared strict sequence partition helper.
+///
+/// The source calls `safe_zip` independently for each sequence. Keeping this
+/// as a result-returning helper preserves that phase and avoids Rust's
+/// truncating iterator `zip` silently dropping a binder or mask entry.
+fn move_to_front<T: Clone>(items: &[T], to_move: &[bool]) -> Result<Vec<T>, JaxprError> {
+    let (kept, moved) =
+        util::partition_list(to_move, items).map_err(|error| JaxprError::Assertion {
+            message: error.to_string(),
+        })?;
+    Ok(moved.into_iter().chain(kept).collect())
 }
 
-/// Source `move_binders_to_front`: move the invars selected by `to_move` to the
-/// front, permuting `debug_info.arg_names` alongside them.
-pub fn move_binders_to_front(
+/// Source `_move_binders_to_front`: the cached body used by the public helper.
+///
+/// Rust currently has no weak-reference LRU equivalent for Jaxpr handles, so
+/// caching remains an explicit frontier; the body itself retains the source
+/// validation, two independent sequence passes, and replacement semantics.
+fn _move_binders_to_front(
     runtime: &dyn JaxprConstructionRuntime,
     jaxpr: &Jaxpr,
     to_move: &[bool],
 ) -> Result<Jaxpr, JaxprError> {
+    let in_avals = jaxpr.in_avals();
+    if in_avals.len() != to_move.len() {
+        return Err(JaxprError::Assertion {
+            message: String::new(),
+        });
+    }
     let invars = jaxpr
         .invars()
         .read()
         .expect("Jaxpr invars lock poisoned")
         .clone();
-    if invars.len() != to_move.len() {
-        return Err(JaxprError::Assertion {
-            message: format!(
-                "move_binders_to_front mask length {} does not match {} invars",
-                to_move.len(),
-                invars.len()
-            ),
-        });
-    }
-    let new_invars = permute_binders(&invars, to_move, true);
+    let new_invars = move_to_front(&invars, to_move)?;
     let dbg = jaxpr.debug_info();
-    let new_arg_names = dbg.arg_names().map(|names| {
-        names
-            .iter()
-            .zip(to_move.iter())
-            .filter(|(_, mv)| **mv)
-            .chain(names.iter().zip(to_move.iter()).filter(|(_, mv)| !**mv))
-            .map(|(name, _)| name.clone())
-            .collect::<Vec<String>>()
-    });
+    let new_arg_names = match dbg.arg_names() {
+        None => None,
+        Some(names) => Some(move_to_front(names, to_move)?),
+    };
     let new_dbg = dbg.replace(super::super::linear_util::DebugInfoReplacement {
         arg_names: Some(new_arg_names),
         ..super::super::linear_util::DebugInfoReplacement::default()
@@ -2568,6 +2562,16 @@ pub fn move_binders_to_front(
             ..JaxprReplacement::default()
         },
     )
+}
+
+/// Source `move_binders_to_front`: move the invars selected by `to_move` to the
+/// front, permuting `debug_info.arg_names` alongside them.
+pub fn move_binders_to_front(
+    runtime: &dyn JaxprConstructionRuntime,
+    jaxpr: &Jaxpr,
+    to_move: &[bool],
+) -> Result<Jaxpr, JaxprError> {
+    _move_binders_to_front(runtime, jaxpr, to_move)
 }
 
 /// Source `move_binders_to_back`: pad the mask and forward the complement.
@@ -2583,15 +2587,14 @@ pub fn move_binders_to_back(
         .len();
     if to_move.len() > invar_count {
         return Err(JaxprError::Assertion {
-            message: "to_move mask length exceeds jaxpr invars".to_owned(),
+            message: String::new(),
         });
     }
     let mut padded = to_move.to_vec();
     padded.resize(invar_count, false);
     let inverted: Vec<bool> = padded.iter().map(|mv| !mv).collect();
-    move_binders_to_front(runtime, jaxpr, &inverted)
+    _move_binders_to_front(runtime, jaxpr, &inverted)
 }
-
 /// Move the leading `invars` selected by `which` after the unselected leading `invars`.
 pub fn move_envvars(
     runtime: &dyn JaxprConstructionRuntime,
