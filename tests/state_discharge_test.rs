@@ -12,6 +12,9 @@ use jax::_src::state::discharge::{
     DischargeContext, Environment, discharged_aval, get_discharge_rule, is_neutral_memory_space,
     register_discharge_rule, register_neutral_memory_space,
 };
+use jax::_src::state::primitives::{
+    broadcast_to, create_linear_p, with_memory_space_constraint, with_memory_space_constraint_p,
+};
 use jax::_src::state::types::AbstractRef;
 
 fn shaped() -> AbstractValueRef {
@@ -95,4 +98,74 @@ fn neutral_memory_spaces_and_rule_registry() {
     assert_eq!(invals.len(), 1);
     assert_eq!(outvals.len(), 1);
     assert!(Arc::ptr_eq(invals[0].as_ref().unwrap(), &x));
+}
+
+#[test]
+fn memory_space_constraint_and_broadcast_primitives() {
+    let mut map = indexmap::IndexMap::new();
+    map.insert(
+        "memory_space".to_owned(),
+        Arc::new(MemorySpace::Host) as CoreIrValue,
+    );
+    let params = Arc::new(RwLock::new(map));
+    let aval = shaped();
+    let out = with_memory_space_constraint_p()
+        .as_primitive()
+        .unwrap()
+        .abstract_eval(&[Arc::new(aval) as CoreIrValue], &params)
+        .unwrap();
+    let pair = out.downcast_ref::<jax::_src::core::JaxprTuple>().unwrap();
+    let items = pair.items().to_vec();
+    let constrained = items[0].downcast_ref::<AbstractValueRef>().unwrap();
+    assert_eq!(
+        constrained.comparison().unwrap().memory_space,
+        MemorySpace::Host
+    );
+
+    let input: CoreIrValue = Arc::new(jax::_src::host_array::HostArray::from_vec_f32(vec![
+        1.0, 2.0, 3.0,
+    ]));
+    let same = with_memory_space_constraint(&input, MemorySpace::Host).unwrap();
+    let host = same
+        .downcast_ref::<jax::_src::host_array::HostArray>()
+        .unwrap();
+    assert_eq!(host.shape(), &[3]);
+
+    let broadcast = broadcast_to(
+        &input,
+        &[num_bigint::BigInt::from(2), num_bigint::BigInt::from(3)],
+    )
+    .unwrap();
+    let host = broadcast
+        .downcast_ref::<jax::_src::host_array::HostArray>()
+        .unwrap();
+    assert_eq!(host.shape(), &[2, 3]);
+    match host.storage() {
+        jax::_src::host_array::HostStorage::F32(values) => {
+            assert_eq!(values, &vec![1.0, 2.0, 3.0, 1.0, 2.0, 3.0])
+        }
+        other => panic!("expected f32 storage, got {other:?}"),
+    }
+}
+
+#[test]
+fn create_linear_abstract_eval_requires_shaped_types() {
+    let mut map = indexmap::IndexMap::new();
+    map.insert("ty".to_owned(), Arc::new(shaped()) as CoreIrValue);
+    map.insert(
+        "memory_space".to_owned(),
+        Arc::new(MemorySpace::Device) as CoreIrValue,
+    );
+    let params = Arc::new(RwLock::new(map));
+    let out = create_linear_p()
+        .as_primitive()
+        .unwrap()
+        .abstract_eval(&[], &params)
+        .unwrap();
+    let pair = out.downcast_ref::<jax::_src::core::JaxprTuple>().unwrap();
+    let items = pair.items().to_vec();
+    let lin = items[0]
+        .downcast_ref::<jax::_src::state::types::AbstractLinVal>()
+        .unwrap();
+    assert_eq!(lin.memory_space(), Some(MemorySpace::Device));
 }

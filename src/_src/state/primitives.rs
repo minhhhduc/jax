@@ -22,7 +22,9 @@ use super::super::core::{
 };
 use super::super::effects::{EffectValue, IntoEffectValue};
 use super::indexing::{DimIndexerInput, NDIndexer};
-use super::types::{AbstractRef, AccumEffect, ReadEffect, Transform, WriteEffect, transform_type};
+use super::types::{
+    AbstractLinVal, AbstractRef, AccumEffect, ReadEffect, Transform, WriteEffect, transform_type,
+};
 
 static GET: LazyLock<PrimitiveRef> = LazyLock::new(|| PrimitiveRef::new(Primitive::new("get")));
 static SWAP: LazyLock<PrimitiveRef> = LazyLock::new(|| PrimitiveRef::new(Primitive::new("swap")));
@@ -478,4 +480,170 @@ pub fn pp_addupdate_eqn(
         pp::text(" += ", annotation, None, None),
         value_doc,
     ]))
+}
+
+// ---------------------------------------------------------------------------
+// create_linear / broadcast_to / with_memory_space_constraint
+// ---------------------------------------------------------------------------
+
+static CREATE_LINEAR: LazyLock<PrimitiveRef> =
+    LazyLock::new(|| PrimitiveRef::new(Primitive::new("create_linear")));
+static BROADCAST_TO: LazyLock<PrimitiveRef> =
+    LazyLock::new(|| PrimitiveRef::new(Primitive::new("broadcast_to")));
+static WITH_MEMORY_SPACE: LazyLock<PrimitiveRef> =
+    LazyLock::new(|| PrimitiveRef::new(Primitive::new("with_memory_space_constraint")));
+
+/// Source `create_linear_p`.
+pub fn create_linear_p() -> &'static PrimitiveRef {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let prim = CREATE_LINEAR
+            .as_primitive()
+            .expect("create_linear is a concrete primitive");
+        prim.def_abstract_eval(Arc::new(|_args, params| {
+            let map = params.read().expect("JaxprParams lock poisoned");
+            let ty = map
+                .get("ty")
+                .and_then(|value| value.downcast_ref::<AbstractValueRef>().cloned())
+                .ok_or_else(|| {
+                    CoreIrError::Source(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        "create_linear requires a shaped `ty` parameter",
+                    ))
+                })?;
+            if ty.comparison().is_none() {
+                return Err(CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::NotImplementedError,
+                    "create_linear requires a ShapedArray type",
+                )));
+            }
+            let memory_space = map
+                .get("memory_space")
+                .and_then(|value| value.downcast_ref::<super::super::core::MemorySpace>())
+                .copied();
+            Ok(Arc::new(AbstractLinVal::new(ty, memory_space)) as CoreIrValue)
+        }));
+    });
+    &CREATE_LINEAR
+}
+
+/// Source `broadcast_to_p`.
+pub fn broadcast_to_p() -> &'static PrimitiveRef {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let prim = BROADCAST_TO
+            .as_primitive()
+            .expect("broadcast_to is a concrete primitive");
+        prim.def_abstract_eval(Arc::new(|args, params| {
+            let aval = args
+                .first()
+                .and_then(|arg| arg.downcast_ref::<AbstractValueRef>())
+                .ok_or_else(|| {
+                    CoreIrError::Source(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        "broadcast_to requires an operand aval",
+                    ))
+                })?;
+            let comparison = aval.comparison().ok_or_else(|| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "broadcast_to requires a shaped operand",
+                ))
+            })?;
+            let shape = crate::_src::lax::lax::param_ints(params, "shape")
+                .map_err(CoreIrError::Source)?
+                .ok_or_else(|| {
+                    CoreIrError::Source(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        "broadcast_to requires a shape parameter",
+                    ))
+                })?;
+            Ok(Arc::new(AbstractValueRef::new(ShapedArray::new(
+                shape,
+                comparison.dtype,
+                false,
+            ))) as CoreIrValue)
+        }));
+    });
+    &BROADCAST_TO
+}
+
+/// Source `broadcast_to` (identity when the shapes already match).
+pub fn broadcast_to(
+    a: &CoreIrValue,
+    shape: &[num_bigint::BigInt],
+) -> Result<CoreIrValue, CoreIrError> {
+    let host = crate::_src::lax::eval::host_shape(a)?;
+    let target: Vec<usize> = shape
+        .iter()
+        .map(|dim| {
+            usize::try_from(dim.clone()).map_err(|_| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    "broadcast_to shape must be non-negative",
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
+    if host == target {
+        return Ok(Arc::clone(a));
+    }
+    let dims: Vec<usize> = (target.len() - host.len()..target.len()).collect();
+    crate::_src::lax::lax::broadcast_in_dim(a, &target, &dims)
+}
+
+/// Source `with_memory_space_constraint_p`.
+pub fn with_memory_space_constraint_p() -> &'static PrimitiveRef {
+    static INSTALL: std::sync::Once = std::sync::Once::new();
+    INSTALL.call_once(|| {
+        let prim = WITH_MEMORY_SPACE
+            .as_primitive()
+            .expect("with_memory_space_constraint is a concrete primitive");
+        prim.def_abstract_eval(Arc::new(|args, params| {
+            let aval = args
+                .first()
+                .and_then(|arg| arg.downcast_ref::<AbstractValueRef>().cloned())
+                .ok_or_else(|| {
+                    CoreIrError::Source(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        "with_memory_space_constraint requires an operand aval",
+                    ))
+                })?;
+            let memory_space = params
+                .read()
+                .expect("JaxprParams lock poisoned")
+                .get("memory_space")
+                .cloned()
+                .ok_or_else(|| {
+                    CoreIrError::Source(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        "with_memory_space_constraint requires memory_space",
+                    ))
+                })?;
+            let updated = aval.update(&[("memory_space".to_owned(), memory_space)])?;
+            Ok(Arc::new(updated) as CoreIrValue)
+        }));
+    });
+    &WITH_MEMORY_SPACE
+}
+
+/// Source `with_memory_space_constraint`: value-preserving memory-space hint.
+pub fn with_memory_space_constraint(
+    x: &CoreIrValue,
+    memory_space: super::super::core::MemorySpace,
+) -> Result<CoreIrValue, CoreIrError> {
+    let mut map = indexmap::IndexMap::new();
+    map.insert(
+        "memory_space".to_owned(),
+        Arc::new(memory_space) as CoreIrValue,
+    );
+    let params = Arc::new(std::sync::RwLock::new(map));
+    let mut out = crate::_src::lax::eval::eval_primitive_host(
+        with_memory_space_constraint_p(),
+        &[Arc::clone(x)],
+        params,
+    )?;
+    Ok(out
+        .pop()
+        .expect("with_memory_space_constraint returns one value"))
 }

@@ -8134,6 +8134,7 @@ impl AbstractValue for ShapedArray {
         let mut dtype = None;
         let mut weak_type = None;
         let mut sharding = None;
+        let mut memory_space = None;
         for (key, value) in kwargs {
             match key.as_str() {
                 "shape" => {
@@ -8156,6 +8157,16 @@ impl AbstractValue for ShapedArray {
                 "sharding" => {
                     sharding = Some(Some(Arc::clone(value)));
                 }
+                "memory_space" => {
+                    memory_space = (&**value as &dyn Any)
+                        .downcast_ref::<MemorySpace>()
+                        .copied();
+                    if memory_space.is_none() {
+                        return Err(CoreIrError::ValueError {
+                            message: "memory_space must be a MemorySpace".to_owned(),
+                        });
+                    }
+                }
                 other => {
                     return Err(CoreIrError::ValueError {
                         message: format!("unexpected ShapedArray update keyword {other}"),
@@ -8164,7 +8175,8 @@ impl AbstractValue for ShapedArray {
             }
         }
         Ok(AbstractValueRef::new(
-            self.update(shape, dtype, weak_type, sharding),
+            self.update_options(memory_space, None, None)
+                .update(shape, dtype, weak_type, sharding),
         ))
     }
 

@@ -575,6 +575,21 @@ fn eval_lax_primitive(
             require_args(arrays, 3, name)?;
             single(reference::clamp(&arrays[0], &arrays[1], &arrays[2]).map_err(host_error)?)
         }
+        "with_memory_space_constraint" => {
+            require_args(arrays, 1, name)?;
+            single(arrays[0].clone())
+        }
+        "broadcast_to" => {
+            require_args(arrays, 1, name)?;
+            let shape = param_ints(params, "shape")
+                .map_err(CoreIrError::Source)?
+                .ok_or_else(|| provider_error("broadcast_to requires shape"))?;
+            let shape: Vec<usize> = shape
+                .iter()
+                .map(|dim| to_usize(dim, "broadcast_to shape"))
+                .collect::<Result<_, _>>()?;
+            single(arrays[0].broadcast_to(&shape).map_err(host_error)?)
+        }
         "remat" => {
             let jaxpr = params
                 .read()
