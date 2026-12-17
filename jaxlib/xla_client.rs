@@ -20,6 +20,8 @@ macro_rules! generate_pjrt_gpu_plugin_options {
     () => {{ $crate::xla_client::generate_pjrt_gpu_plugin_options() }};
 }
 
+pub use crate::generate_pjrt_gpu_plugin_options;
+
 /// A deferred GPU plugin option. Integers remain arbitrary precision until a
 /// later native-boundary adapter explicitly chooses an ABI representation.
 #[derive(Clone, Debug, PartialEq)]
@@ -49,6 +51,9 @@ pub enum PjrtGpuPluginOptionsError {
     },
     InvalidInteger {
         value: String,
+    },
+    IntegerDigitLimit {
+        digits: usize,
     },
 }
 
@@ -80,6 +85,10 @@ impl std::fmt::Display for PjrtGpuPluginOptionsError {
                 formatter,
                 "invalid literal for int() with base 10: {}",
                 python_quote(value)
+            ),
+            Self::IntegerDigitLimit { digits } => write!(
+                formatter,
+                "Exceeds the limit (4300 digits) for integer string conversion: value has {digits} digits; use sys.set_int_max_str_digits() to increase the limit"
             ),
         }
     }
@@ -218,7 +227,9 @@ fn parse_python_int(value: &str) -> Result<BigInt, PjrtGpuPluginOptionsError> {
         return Err(PjrtGpuPluginOptionsError::InvalidInteger { value: original });
     }
     if normalized.chars().count() > 4300 {
-        return Err(PjrtGpuPluginOptionsError::InvalidInteger { value: original });
+        return Err(PjrtGpuPluginOptionsError::IntegerDigitLimit {
+            digits: normalized.chars().count(),
+        });
     }
     let mut result = BigInt::parse_bytes(normalized.as_bytes(), 10).ok_or_else(|| {
         PjrtGpuPluginOptionsError::InvalidInteger {
@@ -551,7 +562,7 @@ mod tests {
     fn source_version_alias_and_bang_forwarding_compile() {
         assert_eq!(_version, 525);
         let _call: fn() -> Result<PjrtGpuPluginOptions, PjrtGpuPluginOptionsError> =
-            || crate::generate_pjrt_gpu_plugin_options!();
+            || crate::xla_client::generate_pjrt_gpu_plugin_options!();
     }
 
     #[test]
@@ -583,7 +594,7 @@ mod tests {
         });
         assert!(result.is_ok());
 
-        let rejected = "1".repeat(4301);
+        let rejected = "0".repeat(4301);
         let error = generate_pjrt_gpu_plugin_options_with(|name| {
             Ok(
                 if name == "XLA_PYTHON_CLIENT_ABORT_COLLECTIVES_ON_FAILURE" {
@@ -595,8 +606,12 @@ mod tests {
         })
         .unwrap_err();
         match error {
-            PjrtGpuPluginOptionsError::InvalidInteger { value } => {
-                assert_eq!(value.chars().count(), 4301)
+            PjrtGpuPluginOptionsError::IntegerDigitLimit { digits } => {
+                assert_eq!(digits, 4301);
+                assert_eq!(
+                    error.to_string(),
+                    "Exceeds the limit (4300 digits) for integer string conversion: value has 4301 digits; use sys.set_int_max_str_digits() to increase the limit"
+                );
             }
             other => panic!("unexpected error: {other:?}"),
         }
