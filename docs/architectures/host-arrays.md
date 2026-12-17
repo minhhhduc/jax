@@ -103,7 +103,13 @@ Source-facing signatures are preserved where the representation allows:
 astype` keep their argument order and diagnostics (`ValueError` for
 out-of-bounds axes, rank mismatches, and non-broadcastable shapes).
 Comparisons and `logical_*` return bool arrays; `logical_not` therefore expects
-a boolean operand, matching the source's `lax.not` rule.
+a boolean operand, matching the source's `lax.not` rule. Reductions
+(`sum/prod/max/min/mean/any/all`) apply the `HostArray` kernels for the same
+values; creation helpers (`zeros/ones/full/array/arange`) follow the source's
+shape/range rules (including one inferred `-1` in `reshape`). `where_` and
+`clip` lower to `select_n`/`clamp`, and `isfinite` to `is_finite`; the host
+`select_n` dispatch maps a boolean predicate to `case[0]` when true, matching
+`lax.select`.
 
 Tests live in `tests/numpy_lax_test.rs`: reference values for binary/unary
 ufuncs, bool comparison/logical arrays, layout-preserving shape operations, and
