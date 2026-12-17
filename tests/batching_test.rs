@@ -17,10 +17,10 @@ use jax::_src::interpreters::batching::{
     AxisData, BatchDim, BatchProvider, BatchTrace, BatchTracer, FancyBatcherRule, OutAxisDest,
     SpecMatchError, batch, batch_jaxpr, batch_jaxpr2, batch_process_primitive, batch_subtrace,
     batch_subtrace_2, bdim_at_front, bind_batch_primitive_with_parent, defbroadcasting, defreducer,
-    defvectorized, ensure_batching_builtin_rules, get_fancy_batcher, is_vmappable, make_iota,
-    matchaxis, matchaxis_symzeros, merge_bdims, ref_accum_error, register_fancy_batcher,
-    register_vmappable, shared_cotangent_error, to_elt, try_vectorized_batcher_error_message,
-    unregister_vmappable, vectorized_batcher,
+    defvectorized, ensure_batching_builtin_rules, expand_dims_batcher, get_fancy_batcher,
+    is_vmappable, make_iota, matchaxis, matchaxis_symzeros, merge_bdims, ref_accum_error,
+    register_fancy_batcher, register_vmappable, shared_cotangent_error, to_elt,
+    try_vectorized_batcher_error_message, unregister_vmappable, vectorized_batcher,
 };
 use jax::_src::interpreters::partial_eval::{DynamicJaxprTrace, DynamicJaxprTracer};
 use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
@@ -421,6 +421,7 @@ impl JaxprEqnContextProvider for EmptyCtxProvider {
 
 struct TestBatchProvider {
     prims: HashMap<usize, Primitive>,
+    fail_typeof_after: Option<(Arc<AtomicUsize>, usize)>,
 }
 
 impl TestBatchProvider {
@@ -445,12 +446,28 @@ impl TestBatchProvider {
         for p in prims {
             map.insert(p.allocation_id(), p);
         }
-        Self { prims: map }
+        Self {
+            prims: map,
+            fail_typeof_after: None,
+        }
+    }
+
+    fn fail_typeof_after(mut self, call: usize) -> Self {
+        self.fail_typeof_after = Some((Arc::new(AtomicUsize::new(0)), call));
+        self
     }
 }
 
 impl BatchProvider for TestBatchProvider {
     fn typeof_val(&self, val: &CoreIrValue) -> Result<AbstractValueRef, CoreIrError> {
+        if let Some((calls, fail_after)) = &self.fail_typeof_after
+            && calls.fetch_add(1, Ordering::SeqCst) >= *fail_after
+        {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::RuntimeError,
+                "late shape provider failure",
+            )));
+        }
         let t = (&**val as &dyn Any)
             .downcast_ref::<TensorVal>()
             .ok_or_else(|| {
@@ -1163,6 +1180,120 @@ fn vectorized_custom_dim_repr_is_deferred_and_fallible() {
     assert_eq!(render_error.message(), "custom batch dimension repr failed");
     assert_eq!(left_repr_calls.load(Ordering::SeqCst), 1);
     assert_eq!(right_repr_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn expand_dims_batcher_matches_source_unpacking_and_macro() {
+    let prim = Primitive::new("expand_dims_batcher_test");
+    prim.def_impl(Arc::new(|args, _| Ok(Arc::clone(&args[0]))));
+    let params = JaxprParams::default();
+    let x = TensorVal::arc(vec![2], vec![1.0, 2.0]);
+    let y = TensorVal::arc(vec![3], vec![3.0, 4.0, 5.0]);
+    let provider = TestBatchProvider::new(Vec::new());
+
+    let empty = expand_dims_batcher(
+        &prim,
+        None,
+        std::slice::from_ref(&x),
+        &[BatchDim::NotMapped],
+        &params,
+        &provider,
+    )
+    .unwrap_err();
+    assert_eq!(empty.source_class(), Some(SourceErrorClass::ValueError));
+    assert_eq!(
+        empty.to_string(),
+        "not enough values to unpack (expected 1, got 0)"
+    );
+
+    let multiple = expand_dims_batcher(
+        &prim,
+        None,
+        &[Arc::clone(&x), Arc::clone(&y)],
+        &[BatchDim::Axis(0), BatchDim::Axis(0)],
+        &params,
+        &provider,
+    )
+    .unwrap_err();
+    assert_eq!(multiple.source_class(), Some(SourceErrorClass::ValueError));
+    assert_eq!(
+        multiple.to_string(),
+        "too many values to unpack (expected 1)"
+    );
+
+    // The source set comprehension consumes every mapped argument before its
+    // one-element unpack, so this provider error wins over the size mismatch.
+    let late = TestBatchProvider::new(Vec::new()).fail_typeof_after(1);
+    let late_error = expand_dims_batcher(
+        &prim,
+        None,
+        &[Arc::clone(&x), Arc::clone(&y)],
+        &[BatchDim::Axis(0), BatchDim::Axis(0)],
+        &params,
+        &late,
+    )
+    .unwrap_err();
+    assert_eq!(
+        late_error.source_class(),
+        Some(SourceErrorClass::RuntimeError)
+    );
+    assert_eq!(late_error.to_string(), "late shape provider failure");
+
+    let invalid_axis = expand_dims_batcher(
+        &prim,
+        None,
+        std::slice::from_ref(&x),
+        &[BatchDim::Axis(2)],
+        &params,
+        &provider,
+    )
+    .unwrap_err();
+    assert_eq!(
+        invalid_axis.source_class(),
+        Some(SourceErrorClass::IndexError)
+    );
+    assert_eq!(invalid_axis.to_string(), "tuple index out of range");
+
+    let overflow_axis = expand_dims_batcher(
+        &prim,
+        None,
+        std::slice::from_ref(&x),
+        &[BatchDim::Axis(usize::MAX)],
+        &params,
+        &provider,
+    )
+    .unwrap_err();
+    assert_eq!(
+        overflow_axis.source_class(),
+        Some(SourceErrorClass::IndexError)
+    );
+    assert_eq!(
+        overflow_axis.to_string(),
+        "cannot fit 'int' into an index-sized integer"
+    );
+
+    let (direct, direct_dims) = expand_dims_batcher(
+        &prim,
+        None,
+        std::slice::from_ref(&x),
+        &[BatchDim::Axis(0)],
+        &params,
+        &provider,
+    )
+    .unwrap();
+    let (macro_out, macro_dims) = jax::macros::_src::interpreters::batching::expand_dims_batcher!(
+        &prim,
+        None,
+        std::slice::from_ref(&x),
+        &[BatchDim::Axis(0)],
+        &params,
+        &provider,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&direct, &x));
+    assert!(Arc::ptr_eq(&macro_out, &direct));
+    assert_eq!(direct_dims, vec![BatchDim::Axis(0)]);
+    assert_eq!(macro_dims, direct_dims);
 }
 
 #[test]

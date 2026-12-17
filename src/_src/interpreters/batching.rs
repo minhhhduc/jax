@@ -1399,27 +1399,43 @@ pub fn expand_dims_batcher(
     params: &JaxprParams,
     provider: &dyn BatchProvider,
 ) -> Result<(CoreIrValue, Vec<BatchDim>), CoreIrError> {
-    let mut size_opt = None;
+    // The source constructs a set comprehension over every mapped argument
+    // before unpacking exactly one element.  In particular, a later shape
+    // failure wins over a size mismatch already seen in an earlier argument.
+    let mut sizes = std::collections::HashSet::new();
     for (x, d) in args.iter().zip(dims.iter()) {
         if let Some(bd) = d.as_axis() {
-            let sz = shape_batch_core(provider, x)?[bd];
-            if let Some(prev) = size_opt
-                && prev != sz
-            {
+            let shape = shape_batch_core(provider, x)?;
+            if bd > isize::MAX as usize {
                 return Err(CoreIrError::Source(SourceError::new(
-                    SourceErrorClass::AssertionError,
-                    format!("mismatched batch sizes {prev} vs {sz} in expand_dims_batcher"),
+                    SourceErrorClass::IndexError,
+                    "cannot fit 'int' into an index-sized integer",
                 )));
             }
-            size_opt = Some(sz);
+            let sz = shape.get(bd).copied().ok_or_else(|| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::IndexError,
+                    "tuple index out of range",
+                ))
+            })?;
+            sizes.insert(sz);
         }
     }
-    let size = size_opt.ok_or_else(|| {
-        CoreIrError::Source(SourceError::new(
-            SourceErrorClass::AssertionError,
-            "expand_dims_batcher requires at least one mapped input",
-        ))
-    })?;
+    let size = match sizes.len() {
+        1 => sizes.into_iter().next().expect("one batch size exists"),
+        0 => {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                "not enough values to unpack (expected 1, got 0)",
+            )));
+        }
+        _ => {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                "too many values to unpack (expected 1)",
+            )));
+        }
+    };
     let mut aligned = Vec::with_capacity(args.len());
     for (x, d) in args.iter().zip(dims.iter()) {
         aligned.push(bdim_at_front(
