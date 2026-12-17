@@ -563,3 +563,60 @@ pub fn eye(size: usize, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
     let equal = crate::_src::lax::lax::eq(&rows, &columns)?;
     astype(&equal, dtype)
 }
+
+/// `jnp.ravel`.
+pub fn ravel(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    reshape(x, &[-1])
+}
+
+/// `jnp.swapaxes`.
+pub fn swapaxes(x: &CoreIrValue, axis1: isize, axis2: isize) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    let rank = shape.len();
+    let first = canonicalize_axis(axis1, rank)?;
+    let second = canonicalize_axis(axis2, rank)?;
+    let mut permutation: Vec<isize> = (0..rank as isize).collect();
+    permutation.swap(first, second);
+    transpose(x, Some(&permutation))
+}
+
+/// `jnp.moveaxis` for a single source/destination axis.
+pub fn moveaxis(
+    x: &CoreIrValue,
+    source: isize,
+    destination: isize,
+) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    let rank = shape.len();
+    let source = canonicalize_axis(source, rank)?;
+    let destination = canonicalize_axis(destination, rank)?;
+    let mut order: Vec<usize> = (0..rank).collect();
+    let moved = order.remove(source);
+    order.insert(destination, moved);
+    let permutation: Vec<isize> = order.into_iter().map(|axis| axis as isize).collect();
+    transpose(x, Some(&permutation))
+}
+
+/// `jnp.take` with constant indices along `axis` (`axis=None` flattens first).
+///
+/// Array-valued indices and the `mode` argument belong to the untranslated
+/// gather lowering; this binding covers constant index lists.
+pub fn take(
+    x: &CoreIrValue,
+    indices: &[i64],
+    axis: Option<isize>,
+) -> Result<CoreIrValue, CoreIrError> {
+    let source = match axis {
+        Some(_) => x.clone(),
+        None => ravel(x)?,
+    };
+    let rank = host_shape(&source)?.len();
+    let axis = match axis {
+        Some(axis) => canonicalize_axis(axis, rank)?,
+        None => 0,
+    };
+    let array = host_array(&source)?
+        .take(indices, axis)
+        .map_err(|error| shape_error(error.to_string()))?;
+    Ok(std::sync::Arc::new(array) as CoreIrValue)
+}

@@ -122,7 +122,11 @@ contraction. The shared `lax.dot_general` binding also backs `lax.dot`'s
 default dimension numbers for simple matrix/vector products. `lax.pad`/
 `lax.iota` and `jnp.pad` (constant mode) / `jnp.eye` use the same seam;
 `jnp.pad` currently exposes only the constant padding form, and non-constant
-modes remain untranslated; the host
+modes remain untranslated. Indexing helpers `jnp.take` (constant index lists,
+with `axis=None` flattening), `ravel`, `swapaxes`, and `moveaxis` use the
+`HostArray::take` kernel plus the translated transpose/reshape rules;
+array-valued indices and the `mode` argument remain part of the gather
+lowering; the host
 `select_n` dispatch maps a boolean predicate to `case[0]` when true, matching
 `lax.select`.
 

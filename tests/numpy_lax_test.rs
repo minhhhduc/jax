@@ -312,3 +312,39 @@ fn pad_and_eye_follow_constant_mode_rules() {
     .unwrap_err();
     assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
 }
+
+#[test]
+fn take_ravel_and_axis_moves_preserve_values() {
+    let vector = arr(&[3], vec![10.0, 20.0, 30.0]);
+    close(
+        &f32_data(&jnp::take(&vector, &[2, 0], Some(0)).unwrap()),
+        &[30.0, 10.0],
+    );
+    close(
+        &f32_data(&jnp::take(&vector, &[-1], Some(0)).unwrap()),
+        &[30.0],
+    );
+    close(
+        &f32_data(&jnp::ravel(&arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0])).unwrap()),
+        &[1.0, 2.0, 3.0, 4.0],
+    );
+
+    let matrix = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    let columns = jnp::take(&matrix, &[1], Some(1)).unwrap();
+    assert_eq!(host(&columns).shape(), &[2, 1]);
+    close(&f32_data(&columns), &[2.0, 4.0]);
+
+    let flattened_take = jnp::take(&matrix, &[3, 1], None).unwrap();
+    close(&f32_data(&flattened_take), &[4.0, 2.0]);
+
+    let swapped = jnp::swapaxes(&matrix, 0, 1).unwrap();
+    assert_eq!(f32_data(&swapped), vec![1.0, 3.0, 2.0, 4.0]);
+
+    let cube = arr(&[2, 1, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    let moved = jnp::moveaxis(&cube, 0, 2).unwrap();
+    assert_eq!(host(&moved).shape(), &[1, 2, 2]);
+    assert_eq!(f32_data(&moved), vec![1.0, 3.0, 2.0, 4.0]);
+
+    let err = jnp::take(&vector, &[5], Some(0)).unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+}
