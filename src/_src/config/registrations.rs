@@ -397,3 +397,340 @@ where
         remove_custom_partitioning_ptr_from_cache_key,
     })
 }
+/// Error-checking configuration declarations after the dtype modes.
+pub struct ErrorCheckingStates<P: NativeConfigProvider> {
+    pub disallow_mesh_context_manager: State<P>,
+    pub error_checking_behavior_nan: State<P>,
+    pub error_checking_behavior_divide: State<P>,
+    pub error_checking_behavior_oob: State<P>,
+}
+
+pub fn register_error_checking_states<P>(
+    config: &Config<P>,
+) -> Result<ErrorCheckingStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool> + SourceTruthiness + From<String> + SourceStringStateValue,
+{
+    register_error_checking_states_from(config, |name| std::env::var(name).ok())
+}
+
+pub fn register_error_checking_states_from<P>(
+    config: &Config<P>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<ErrorCheckingStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool> + SourceTruthiness + From<String> + SourceStringStateValue,
+{
+    let disallow_mesh_context_manager = bool_state(
+        config,
+        "jax_disallow_mesh_context_manager",
+        false,
+        concat!(
+            "If set to True, trying to use a mesh as a context manager will",
+            " result in a RuntimeError."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let error_checking_behavior_nan = enum_state_values(
+        config,
+        "jax_error_checking_behavior_nan",
+        vec!["ignore".to_owned(), "raise".to_owned()],
+        "ignore".to_owned(),
+        concat!(
+            "Specify the behavior when a NaN is encountered. Options are \"ignore\"",
+            " or \"raise\"."
+        ),
+        &lookup,
+        EnumStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let error_checking_behavior_divide = enum_state_values(
+        config,
+        "jax_error_checking_behavior_divide",
+        vec!["ignore".to_owned(), "raise".to_owned()],
+        "ignore".to_owned(),
+        concat!(
+            "Specify the behavior when a divide by zero is encountered. Options are",
+            " \"ignore\" or \"raise\"."
+        ),
+        &lookup,
+        EnumStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let error_checking_behavior_oob = enum_state_values(
+        config,
+        "jax_error_checking_behavior_oob",
+        vec!["ignore".to_owned(), "raise".to_owned()],
+        "ignore".to_owned(),
+        concat!(
+            "Specify the behavior when an out of bounds access is encountered.",
+            " Options are \"ignore\" or \"raise\"."
+        ),
+        &lookup,
+        EnumStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    Ok(ErrorCheckingStates {
+        disallow_mesh_context_manager,
+        error_checking_behavior_nan,
+        error_checking_behavior_divide,
+        error_checking_behavior_oob,
+    })
+}
+
+/// Runtime and lowering configuration declarations from `allow_f16_reductions`
+/// through `jax_xla_profile_version`, registered in source order.
+pub struct RuntimeStates<P: NativeConfigProvider> {
+    pub allow_f16_reductions: State<P>,
+    pub traceback_filtering: State<P>,
+    pub use_emit_pipeline_primitive: State<P>,
+    pub bcoo_cusparse_lowering: State<P>,
+    pub eager_constant_folding: State<P>,
+    pub enable_remat_opt_pass: State<P>,
+    pub no_tracing: State<P>,
+    pub no_execution: State<P>,
+    pub disable_vmap_shmap_error: State<P>,
+    pub mutable_array_checks: State<P>,
+    pub disable_bwd_checks: State<P>,
+    pub use_rgv3: State<P>,
+    pub xla_runtime_errors: State<P>,
+    pub jax_xla_profile_version: State<P>,
+}
+
+pub fn register_runtime_states<P>(
+    config: &Config<P>,
+) -> Result<RuntimeStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool>
+        + SourceTruthiness
+        + From<BigInt>
+        + SourceNumericValue
+        + From<String>
+        + SourceStringStateValue,
+{
+    register_runtime_states_from(config, |name| std::env::var(name).ok())
+}
+
+pub fn register_runtime_states_from<P>(
+    config: &Config<P>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<RuntimeStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool>
+        + SourceTruthiness
+        + From<BigInt>
+        + SourceNumericValue
+        + From<String>
+        + SourceStringStateValue,
+{
+    let allow_f16_reductions = bool_state(
+        config,
+        "jax_allow_f16_reductions",
+        true,
+        concat!(
+            "If False, `reduce_sum` on `f16` or `bf16` inputs will raise an error.",
+            "Defaults to True."
+        ),
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            include_in_jaxpr_eqn_ctx: true,
+            ..Default::default()
+        },
+    )?;
+    let traceback_filtering = enum_state_values(
+        config,
+        "jax_traceback_filtering",
+        vec![
+            "off".to_owned(),
+            "tracebackhide".to_owned(),
+            "remove_frames".to_owned(),
+            "quiet_remove_frames".to_owned(),
+            "auto".to_owned(),
+        ],
+        "auto".to_owned(),
+        concat!(
+            "Controls how JAX filters internal frames out of tracebacks. Valid values are:\n",
+            "- ``off``: disables traceback filtering.\n",
+            "- ``auto``: use ``tracebackhide`` if running under a sufficiently ",
+            "new IPython, or ``remove_frames`` otherwise.\n",
+            "- ``tracebackhide``: adds ``__tracebackhide__`` annotations to ",
+            "hidden stack frames, which some traceback printers support.\n",
+            "- ``remove_frames``: removes hidden frames from tracebacks, and adds ",
+            "the unfiltered traceback as a ``__cause__`` of the exception.\n",
+            "- ``quiet_remove_frames``: removes hidden frames from tracebacks, and adds ",
+            "a brief message (to the ``__cause__`` of the exception) describing that this has ",
+            "happened.\n\n"
+        ),
+        &lookup,
+        EnumStateOptions::default(),
+    )?;
+    let use_emit_pipeline_primitive = bool_state(
+        config,
+        "jax_use_emit_pipeline_primitive",
+        false,
+        "Controls whether to use the emit_pipeline primitive.",
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let bcoo_cusparse_lowering = bool_state(
+        config,
+        "jax_bcoo_cusparse_lowering",
+        false,
+        "Enables lowering BCOO ops to cuSparse.",
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let eager_constant_folding = bool_state(
+        config,
+        "eager_constant_folding",
+        false,
+        "Attempt constant folding during staging.",
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let enable_remat_opt_pass = bool_state(
+        config,
+        "jax_compiler_enable_remat_pass",
+        true,
+        concat!(
+            "Config to enable / disable the rematerialization HLO pass. ",
+            "Useful to allow XLA to automatically trade off memory and ",
+            "compute when encountering OOM errors. However, you are ",
+            "likely to get better results manually with jax.checkpoint"
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let no_tracing = bool_state(
+        config,
+        "jax_no_tracing",
+        false,
+        "Disallow tracing for JIT compilation.",
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let no_execution = bool_state(
+        config,
+        "jax_no_execution",
+        false,
+        "Disallow JAX executions.",
+        &lookup,
+        BoolStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let disable_vmap_shmap_error = bool_state(
+        config,
+        "jax_disable_vmap_shmap_error",
+        false,
+        "Temporary workaround to disable an error check in vmap-of-shmap.",
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let mutable_array_checks = bool_state(
+        config,
+        "jax_mutable_array_checks",
+        true,
+        "Enable error checks for mutable arrays that rule out aliasing.",
+        &lookup,
+        BoolStateOptions {
+            upgrade: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    let disable_bwd_checks = bool_state(
+        config,
+        "jax_disable_bwd_checks",
+        false,
+        "Disables all bwd pass checks",
+        &lookup,
+        BoolStateOptions {
+            upgrade: true,
+            ..Default::default()
+        },
+    )?;
+    let use_rgv3 = bool_state(
+        config,
+        "jax_use_rgv3",
+        true,
+        concat!(
+            "Whether to use StableHLO RGV3 (mesh-axes based replica groups) during",
+            " shard_map lowering."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let xla_runtime_errors = bool_state(
+        config,
+        "jax_experimental_unsafe_xla_runtime_errors",
+        false,
+        concat!(
+            "Enable XLA runtime errors for jax.experimental.checkify.checks ",
+            "on CPU and GPU. These errors are async, might get lost and are not ",
+            "very readable. But, they crash the computation and enable you to ",
+            "write jittable checks without needing to checkify. Does not work ",
+            "under pmap/pjit."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+    let jax_xla_profile_version = int_state(
+        config,
+        "jax_xla_profile_version",
+        BigInt::from(0),
+        concat!(
+            "Optional profile version for XLA compilation. This is meaningful ",
+            "only when XLA is configured to support the remote compilation ",
+            "profile feature."
+        ),
+        &lookup,
+        IntStateOptions {
+            include_in_jit_key: true,
+            include_in_trace_context: true,
+            ..Default::default()
+        },
+    )?;
+    Ok(RuntimeStates {
+        allow_f16_reductions,
+        traceback_filtering,
+        use_emit_pipeline_primitive,
+        bcoo_cusparse_lowering,
+        eager_constant_folding,
+        enable_remat_opt_pass,
+        no_tracing,
+        no_execution,
+        disable_vmap_shmap_error,
+        mutable_array_checks,
+        disable_bwd_checks,
+        use_rgv3,
+        xla_runtime_errors,
+        jax_xla_profile_version,
+    })
+}

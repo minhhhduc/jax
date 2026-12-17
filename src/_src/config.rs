@@ -3223,9 +3223,7 @@ where
         concat!(
             "Log a message each time `jit` or `pmap` compiles an XLA computation.",
             " Logging is performed with `logging`. When this option is set, the log",
-            " level is WARNING; otherwise the level is DEBUG.
-
-See",
+            " level is WARNING; otherwise the level is DEBUG.\n\nSee",
             " https://docs.jax.dev/en/latest/201/slow-compilation.html",
             " for more details."
         ),
@@ -3240,9 +3238,7 @@ See",
             "Each time there is a miss on one of the main caches (e.g. the tracing",
             " cache), log an explanation. Logging is performed with `logging`. When",
             " this option is set, the log level is WARNING; otherwise the level is",
-            " DEBUG.
-
-See https://docs.jax.dev/en/latest/201/slow-compilation.html",
+            " DEBUG.\n\nSee https://docs.jax.dev/en/latest/201/slow-compilation.html",
             " for more details."
         ),
         &lookup,
@@ -3613,13 +3609,10 @@ where
         None,
         concat!(
             "Uses `hlo.logistic` during lowering of logistic_p on TPUs. There are 3 ",
-            "valid values:
-",
+            "valid values:\n",
             " `None` - JAX chooses (Uses `hlo.logistic` for TPU gen >= 8 else uses ",
-            "current lowering)
-",
-            " `True` - use `hlo.logistic`
-",
+            "current lowering)\n",
+            " `True` - use `hlo.logistic`\n",
             " `False` - use the current lowering of logistic_p."
         ),
         &lookup,
@@ -3781,9 +3774,10 @@ where
 pub(crate) mod registrations;
 
 pub use registrations::{
-    AdditionalStates, CompilationCacheStates, register_additional_states,
-    register_additional_states_from, register_compilation_cache_states,
-    register_compilation_cache_states_from,
+    AdditionalStates, CompilationCacheStates, ErrorCheckingStates, RuntimeStates,
+    register_additional_states, register_additional_states_from, register_compilation_cache_states,
+    register_compilation_cache_states_from, register_error_checking_states,
+    register_error_checking_states_from, register_runtime_states, register_runtime_states_from,
 };
 
 #[cfg(test)]

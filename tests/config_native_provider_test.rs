@@ -24,8 +24,9 @@ use jax::_src::config::{
     optional_bool_state, optional_enum_state_value, optional_enum_state_values,
     optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
     optional_string_state_value, parse_bool_value, register_additional_states_from,
-    register_compilation_cache_states_from, register_initial_states_from,
-    register_prng_states_from, string_flag, string_state, string_state_parser,
+    register_compilation_cache_states_from, register_error_checking_states_from,
+    register_initial_states_from, register_prng_states_from, register_runtime_states_from,
+    string_flag, string_state, string_state_parser,
 };
 use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
@@ -1941,4 +1942,213 @@ fn native_legacy_str_enum_uses_string_constructor_semantics() {
     assert!(std::error::Error::source(&wrong_numpy).is_none());
 
     let _ = provider;
+}
+
+#[test]
+fn native_error_and_runtime_state_groups_preserve_order_metadata_and_errors() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let config = Config::new(provider);
+    let error_names = Arc::new(Mutex::new(Vec::new()));
+    let error_names_in_lookup = Arc::clone(&error_names);
+    let error_states = register_error_checking_states_from(&config, move |name| {
+        error_names_in_lookup.lock().unwrap().push(name.to_owned());
+        match name {
+            "JAX_DISALLOW_MESH_CONTEXT_MANAGER" => Some("true".to_owned()),
+            "JAX_ERROR_CHECKING_BEHAVIOR_NAN" => Some("raise".to_owned()),
+            "JAX_ERROR_CHECKING_BEHAVIOR_DIVIDE" => Some("raise".to_owned()),
+            _ => None,
+        }
+    })
+    .expect("error-checking states should register");
+    assert!(
+        error_states
+            .disallow_mesh_context_manager
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert_eq!(
+        error_states
+            .error_checking_behavior_nan
+            .typed_value::<String>()
+            .unwrap(),
+        "raise"
+    );
+    assert_eq!(
+        error_states
+            .error_checking_behavior_oob
+            .typed_value::<String>()
+            .unwrap(),
+        "ignore"
+    );
+    assert_eq!(
+        error_names.lock().unwrap().clone(),
+        [
+            "JAX_DISALLOW_MESH_CONTEXT_MANAGER",
+            "JAX_ERROR_CHECKING_BEHAVIOR_NAN",
+            "JAX_ERROR_CHECKING_BEHAVIOR_DIVIDE",
+            "JAX_ERROR_CHECKING_BEHAVIOR_OOB",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        config.jit_config_names().unwrap(),
+        [
+            "jax_error_checking_behavior_nan",
+            "jax_error_checking_behavior_divide",
+            "jax_error_checking_behavior_oob",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        config.trace_context_names().unwrap(),
+        config.jit_config_names().unwrap()
+    );
+
+    let runtime_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let runtime_config = Config::new(runtime_provider);
+    let runtime_states = register_runtime_states_from(&runtime_config, |name| {
+        Some(
+            match name {
+                "JAX_ALLOW_F16_REDUCTIONS" => "false",
+                "JAX_TRACEBACK_FILTERING" => "quiet_remove_frames",
+                "JAX_USE_EMIT_PIPELINE_PRIMITIVE" => "true",
+                "JAX_BCOO_CUSPARSE_LOWERING" => "true",
+                "EAGER_CONSTANT_FOLDING" => "true",
+                "JAX_COMPILER_ENABLE_REMAT_PASS" => "false",
+                "JAX_NO_TRACING" => "true",
+                "JAX_NO_EXECUTION" => "true",
+                "JAX_DISABLE_VMAP_SHMAP_ERROR" => "true",
+                "JAX_MUTABLE_ARRAY_CHECKS" => "false",
+                "JAX_DISABLE_BWD_CHECKS" => "true",
+                "JAX_USE_RGV3" => "false",
+                "JAX_EXPERIMENTAL_UNSAFE_XLA_RUNTIME_ERRORS" => "true",
+                "JAX_XLA_PROFILE_VERSION" => "7",
+                _ => return None,
+            }
+            .to_owned(),
+        )
+    })
+    .expect("runtime states should register");
+    assert!(
+        !runtime_states
+            .allow_f16_reductions
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert_eq!(
+        runtime_states
+            .traceback_filtering
+            .typed_value::<String>()
+            .unwrap(),
+        "quiet_remove_frames"
+    );
+    assert!(
+        runtime_states
+            .use_emit_pipeline_primitive
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(
+        runtime_states
+            .bcoo_cusparse_lowering
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(
+        runtime_states
+            .eager_constant_folding
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(
+        !runtime_states
+            .enable_remat_opt_pass
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(runtime_states.no_tracing.typed_value::<bool>().unwrap());
+    assert!(runtime_states.no_execution.typed_value::<bool>().unwrap());
+    assert!(
+        runtime_states
+            .disable_vmap_shmap_error
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(
+        !runtime_states
+            .mutable_array_checks
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(
+        runtime_states
+            .disable_bwd_checks
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(!runtime_states.use_rgv3.typed_value::<bool>().unwrap());
+    assert!(
+        runtime_states
+            .xla_runtime_errors
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert_eq!(
+        runtime_states
+            .jax_xla_profile_version
+            .typed_value::<BigInt>()
+            .unwrap(),
+        BigInt::from(7)
+    );
+    assert_eq!(
+        runtime_config.jaxpr_eqn_ctx_names().unwrap(),
+        vec!["jax_allow_f16_reductions".to_owned()]
+    );
+
+    let partial_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let partial = Config::new(partial_provider);
+    let error = register_error_checking_states_from(&partial, |name| {
+        (name == "JAX_ERROR_CHECKING_BEHAVIOR_NAN").then(|| "invalid".to_owned())
+    })
+    .err()
+    .unwrap_or_else(|| panic!("invalid enum environment should fail"));
+    assert!(error.to_string().contains("Invalid value"));
+    assert!(
+        partial
+            .read_current("jax_disallow_mesh_context_manager")
+            .is_ok()
+    );
+    assert!(
+        partial
+            .read_current("jax_error_checking_behavior_nan")
+            .is_err()
+    );
+
+    let macro_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let macro_config = Config::new(macro_provider);
+    let macro_states =
+        jax::macros::_src::config::register_runtime_states_from!(&macro_config, |_| None,)
+            .expect("runtime macro should forward to the shared registration");
+    assert!(
+        macro_states
+            .allow_f16_reductions
+            .typed_value::<bool>()
+            .unwrap()
+    );
 }
