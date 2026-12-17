@@ -49,13 +49,31 @@ pub enum PartitionInput {
 
 /// Source `UnreducedKind`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+#[repr(u8)]
 pub enum UnreducedKind {
-    Sum,
-    Max,
-    Min,
+    Sum = 1,
+    Max = 2,
+    Min = 3,
 }
 
 impl UnreducedKind {
+    /// Source `UnreducedKind.sum`.
+    #[allow(non_upper_case_globals)]
+    pub const sum: Self = Self::Sum;
+
+    /// Source `UnreducedKind.max`.
+    #[allow(non_upper_case_globals)]
+    pub const max: Self = Self::Max;
+
+    /// Source `UnreducedKind.min`.
+    #[allow(non_upper_case_globals)]
+    pub const min: Self = Self::Min;
+
+    /// Source `enum.value`.
+    pub const fn value(self) -> u8 {
+        self as u8
+    }
+
     /// Source `enum.name`.
     pub const fn name(self) -> &'static str {
         match self {
