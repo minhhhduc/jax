@@ -7,7 +7,8 @@
 
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+mod common;
 
 use jaxlib::config::{
     ConfigApiError, ConfigLibrary, ConfigValue, STATUS_ARITY, STATUS_INVALID_KEY, SnapshotKind,
@@ -51,15 +52,7 @@ fn build_fixture_library() -> (PathBuf, PathBuf) {
     let compiler = std::env::var_os("CXX")
         .or_else(|| std::env::var_os("CC"))
         .expect("CXX or CC must name the fixture C++ compiler");
-    let output_root = workspace_root().join("target").join(format!(
-        "config-api-fixture-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .expect("system clock")
-            .as_nanos()
-    ));
-    std::fs::create_dir_all(&output_root).expect("create fixture output directory");
+    let output_root = common::unique_fixture_root("config-api-fixture");
     let library = output_root.join(library_file_name());
 
     let mut command = Command::new(&compiler);

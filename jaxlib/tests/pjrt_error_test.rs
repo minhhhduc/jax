@@ -5,7 +5,8 @@ use std::mem::size_of;
 use std::os::windows::ffi::OsStrExt;
 use std::path::PathBuf;
 use std::process::Command;
-use std::time::{SystemTime, UNIX_EPOCH};
+
+mod common;
 
 use jaxlib::pjrt_error::{
     NativePjrtErrorCode, PJRT_ERROR_DESTROY_ARGS_SIZE, PJRT_ERROR_GET_CODE_ARGS_SIZE,
@@ -41,19 +42,7 @@ fn fixture() -> (PathBuf, Hmodule) {
         String::from_utf8_lossy(&target.stdout).trim(),
         "x86_64-w64-mingw32"
     );
-    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .unwrap()
-        .join("target")
-        .join(format!(
-            "pjrt-error-fixture-{}-{}",
-            std::process::id(),
-            SystemTime::now()
-                .duration_since(UNIX_EPOCH)
-                .unwrap()
-                .as_nanos()
-        ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::unique_fixture_root("pjrt-error-fixture");
     let output = root.join("pjrt_error_transport.dll");
     let status = Command::new(&compiler)
         .args(["-shared"])
