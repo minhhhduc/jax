@@ -1,3 +1,6 @@
-//! Compatibility facade for the internal `jax/_src/numpy/lax_numpy` module.
+//! Compatibility facade for the internal jax/_src/numpy modules.
 
-pub use crate::_src::numpy::lax_numpy::*;
+pub use crate::_src::numpy::{
+    array_constructors::*, array_creation::*, indexing::*, lax_numpy::*, reductions::*,
+    tensor_contractions::*, ufuncs::*,
+};

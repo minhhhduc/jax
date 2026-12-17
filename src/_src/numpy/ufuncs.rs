@@ -1,0 +1,102 @@
+//! Ufunc wrappers from jax/_src/numpy/ufuncs.py.
+
+use super::lax_numpy::{binary, host_array, shape_error, unary};
+use crate::_src::core::{CoreIrError, CoreIrValue};
+use crate::_src::lax::lax;
+
+macro_rules! unary_op {
+    ($($name:ident => $prim:ident),* $(,)?) => {
+        $(
+            pub fn $name(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+                unary(lax::$prim(), x)
+            }
+        )*
+    };
+}
+
+macro_rules! binary_op {
+    ($($name:ident => $prim:ident),* $(,)?) => {
+        $(
+            pub fn $name(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+                binary(lax::$prim(), x, y)
+            }
+        )*
+    };
+}
+
+unary_op!(
+    negative => neg_p,
+    abs => abs_p,
+    sin => sin_p,
+    cos => cos_p,
+    tan => tan_p,
+    arcsin => asin_p,
+    arccos => acos_p,
+    arctan => atan_p,
+    sinh => sinh_p,
+    cosh => cosh_p,
+    tanh => tanh_p,
+    exp => exp_p,
+    exp2 => exp2_p,
+    expm1 => expm1_p,
+    log => log_p,
+    log1p => log1p_p,
+    log2 => log2_p,
+    sqrt => sqrt_p,
+    cbrt => cbrt_p,
+    floor => floor_p,
+    ceil => ceil_p,
+    sign => sign_p,
+    reciprocal => reciprocal_p,
+    logical_not => not_p,
+);
+
+binary_op!(
+    add => add_p,
+    subtract => sub_p,
+    multiply => mul_p,
+    divide => div_p,
+    remainder => rem_p,
+    true_divide => div_p,
+    power => pow_p,
+    maximum => max_p,
+    minimum => min_p,
+    equal => eq_p,
+    not_equal => ne_p,
+    less => lt_p,
+    less_equal => le_p,
+    greater => gt_p,
+    greater_equal => ge_p,
+    logical_and => and_p,
+    logical_or => or_p,
+);
+
+pub fn square(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    unary(lax::square_p(), x)
+}
+
+pub fn positive(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    Ok(x.clone())
+}
+
+pub fn isfinite(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    unary(lax::is_finite_p(), x)
+}
+
+fn host_predicate(
+    x: &CoreIrValue,
+    op: crate::_src::host_array::UnOp,
+) -> Result<CoreIrValue, CoreIrError> {
+    let array = host_array(x)?
+        .unary(op)
+        .map_err(|error| shape_error(error.to_string()))?;
+    Ok(std::sync::Arc::new(array) as CoreIrValue)
+}
+
+pub fn isnan(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    host_predicate(x, crate::_src::host_array::UnOp::IsNan)
+}
+
+pub fn isinf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    host_predicate(x, crate::_src::host_array::UnOp::IsInf)
+}

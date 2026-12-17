@@ -1,30 +1,28 @@
-//! Elementwise and shape operations from `jax/_src/numpy/lax_numpy.py`.
-//!
-//! The translated functions call the same `lax` primitives as the source and
-//! execute them through the host-array evaluation seam
-//! ([`eval_primitive_host`]) so eager results match the jaxpr evaluator. This
-//! is the reference execution path until PJRT/XLA lowering is available.
+//! Shape, indexing, and orchestration helpers from jax/_src/numpy/lax_numpy.py.
 
-use num_bigint::BigInt;
-
+use super::array_creation::{full, zeros};
+use super::indexing::take;
+use super::reductions::sum;
+use super::ufuncs::{add, equal, greater_equal, less_equal};
 use crate::_src::core::{
     CoreIrError, CoreIrValue, JaxprParams, PrimitiveRef, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, HostArrayError, HostScalar};
+use crate::_src::host_array::{HostArray, HostScalar};
 use crate::_src::lax::eval::eval_primitive_host;
 use crate::_src::lax::lax;
 use crate::_src::tree_util::{PyTreeTuple, PyTreeValue};
+use num_bigint::BigInt;
 
-fn shape_error(message: impl Into<String>) -> CoreIrError {
+pub(crate) fn shape_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
-fn parameter(name: &str, value: CoreIrValue) -> (String, CoreIrValue) {
+pub(crate) fn parameter(name: &str, value: CoreIrValue) -> (String, CoreIrValue) {
     (name.to_owned(), value)
 }
 
-fn int_tuple(values: &[usize]) -> CoreIrValue {
+pub(crate) fn int_tuple(values: &[usize]) -> CoreIrValue {
     std::sync::Arc::new(PyTreeTuple(
         values
             .iter()
@@ -33,7 +31,7 @@ fn int_tuple(values: &[usize]) -> CoreIrValue {
     ))
 }
 
-fn isize_tuple(values: &[isize]) -> CoreIrValue {
+pub(crate) fn isize_tuple(values: &[isize]) -> CoreIrValue {
     std::sync::Arc::new(PyTreeTuple(
         values
             .iter()
@@ -42,11 +40,11 @@ fn isize_tuple(values: &[isize]) -> CoreIrValue {
     ))
 }
 
-fn params(entries: Vec<(String, CoreIrValue)>) -> JaxprParams {
+pub(crate) fn params(entries: Vec<(String, CoreIrValue)>) -> JaxprParams {
     std::sync::Arc::new(std::sync::RwLock::new(entries.into_iter().collect()))
 }
 
-fn apply(
+pub(crate) fn apply(
     primitive: &PrimitiveRef,
     args: &[CoreIrValue],
     parameters: JaxprParams,
@@ -62,11 +60,11 @@ fn apply(
     Ok(out.pop().expect("one result"))
 }
 
-fn unary(primitive: &PrimitiveRef, x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+pub(crate) fn unary(primitive: &PrimitiveRef, x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     apply(primitive, std::slice::from_ref(x), JaxprParams::default())
 }
 
-fn binary(
+pub(crate) fn binary(
     primitive: &PrimitiveRef,
     x: &CoreIrValue,
     y: &CoreIrValue,
@@ -74,84 +72,7 @@ fn binary(
     apply(primitive, &[x.clone(), y.clone()], JaxprParams::default())
 }
 
-macro_rules! unary_op {
-    ($($name:ident => $prim:ident),* $(,)?) => {
-        $(
-            pub fn $name(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-                unary(lax::$prim(), x)
-            }
-        )*
-    };
-}
-
-macro_rules! binary_op {
-    ($($name:ident => $prim:ident),* $(,)?) => {
-        $(
-            pub fn $name(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-                binary(lax::$prim(), x, y)
-            }
-        )*
-    };
-}
-
-unary_op!(
-    negative => neg_p,
-    abs => abs_p,
-    sin => sin_p,
-    cos => cos_p,
-    tan => tan_p,
-    arcsin => asin_p,
-    arccos => acos_p,
-    arctan => atan_p,
-    sinh => sinh_p,
-    cosh => cosh_p,
-    tanh => tanh_p,
-    exp => exp_p,
-    exp2 => exp2_p,
-    expm1 => expm1_p,
-    log => log_p,
-    log1p => log1p_p,
-    log2 => log2_p,
-    sqrt => sqrt_p,
-    cbrt => cbrt_p,
-    floor => floor_p,
-    ceil => ceil_p,
-    sign => sign_p,
-    reciprocal => reciprocal_p,
-    logical_not => not_p,
-);
-
-binary_op!(
-    add => add_p,
-    subtract => sub_p,
-    multiply => mul_p,
-    divide => div_p,
-    remainder => rem_p,
-    true_divide => div_p,
-    power => pow_p,
-    maximum => max_p,
-    minimum => min_p,
-    equal => eq_p,
-    not_equal => ne_p,
-    less => lt_p,
-    less_equal => le_p,
-    greater => gt_p,
-    greater_equal => ge_p,
-    logical_and => and_p,
-    logical_or => or_p,
-);
-
-/// `jnp.square`: `lax.square` is the multiply-based reference rule.
-pub fn square(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(lax::square_p(), x)
-}
-
-/// `jnp.positive`: identity for numeric arrays in the source.
-pub fn positive(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    Ok(x.clone())
-}
-
-fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {
+pub(crate) fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {
     let rank_i = rank as isize;
     let axis = if axis < 0 { axis + rank_i } else { axis };
     if axis < 0 || axis >= rank_i {
@@ -162,7 +83,74 @@ fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {
     Ok(axis as usize)
 }
 
-/// `jnp.reshape`.
+pub(crate) fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
+    (&**value as &dyn std::any::Any)
+        .downcast_ref::<HostArray>()
+        .map(|array| array.shape().to_vec())
+        .ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "numpy host operations require a host array operand",
+            ))
+        })
+}
+
+pub(crate) fn host_array(value: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+    (&**value as &dyn std::any::Any)
+        .downcast_ref::<HostArray>()
+        .ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "numpy host operations require a host array operand",
+            ))
+        })
+}
+
+pub(crate) fn bound_scalar(dtype: DType, lower: bool) -> Result<CoreIrValue, CoreIrError> {
+    match dtype.kind() {
+        crate::_src::dtypes::DTypeKind::RealFloating
+        | crate::_src::dtypes::DTypeKind::ComplexFloating => {
+            let value = if lower {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+            let scalar: CoreIrValue = std::sync::Arc::new(
+                HostArray::scalar(HostScalar::F64(value))
+                    .map_err(|error| shape_error(error.to_string()))?,
+            ) as CoreIrValue;
+            astype(&scalar, dtype)
+        }
+        _ => {
+            let info = crate::_src::host_array::integer_info(dtype)
+                .map_err(|error| shape_error(error.to_string()))?;
+            let value = if lower { info.min } else { info.max };
+            let scalar: CoreIrValue = std::sync::Arc::new(
+                HostArray::scalar(HostScalar::I64(value as i64))
+                    .map_err(|error| shape_error(error.to_string()))?,
+            ) as CoreIrValue;
+            astype(&scalar, dtype)
+        }
+    }
+}
+
+fn scalar_i32(value: i32) -> Result<CoreIrValue, CoreIrError> {
+    full(&[], HostScalar::I64(value as i64))
+}
+
+fn iota_2d(rows: usize, columns: usize, dimension: usize) -> Result<CoreIrValue, CoreIrError> {
+    crate::_src::lax::lax::iota(DType::Int32, &[rows, columns], dimension)
+}
+
+fn index_grids(rows: usize, columns: usize) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    Ok((iota_2d(rows, columns, 0)?, iota_2d(rows, columns, 1)?))
+}
+
+fn zeros_like_array(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    zeros(&shape, host_array(x)?.dtype())
+}
+
 pub fn reshape(x: &CoreIrValue, new_shape: &[isize]) -> Result<CoreIrValue, CoreIrError> {
     apply(
         lax::reshape_p(),
@@ -171,7 +159,6 @@ pub fn reshape(x: &CoreIrValue, new_shape: &[isize]) -> Result<CoreIrValue, Core
     )
 }
 
-/// `jnp.transpose` (`axes=None` reverses the dimensions).
 pub fn transpose(x: &CoreIrValue, axes: Option<&[isize]>) -> Result<CoreIrValue, CoreIrError> {
     let shape = host_shape(x)?;
     let permutation: Vec<usize> = match axes {
@@ -198,7 +185,6 @@ pub fn transpose(x: &CoreIrValue, axes: Option<&[isize]>) -> Result<CoreIrValue,
     )
 }
 
-/// `jnp.squeeze` (`axis=None` drops every size-1 dimension).
 pub fn squeeze(x: &CoreIrValue, axis: Option<&[isize]>) -> Result<CoreIrValue, CoreIrError> {
     let shape = host_shape(x)?;
     let dims: Vec<usize> = match axis {
@@ -229,7 +215,6 @@ pub fn squeeze(x: &CoreIrValue, axis: Option<&[isize]>) -> Result<CoreIrValue, C
     )
 }
 
-/// `jnp.expand_dims`.
 pub fn expand_dims(x: &CoreIrValue, axis: isize) -> Result<CoreIrValue, CoreIrError> {
     let mut shape = host_shape(x)?;
     let rank = shape.len();
@@ -242,7 +227,6 @@ pub fn expand_dims(x: &CoreIrValue, axis: isize) -> Result<CoreIrValue, CoreIrEr
     )
 }
 
-/// `jnp.broadcast_to`.
 pub fn broadcast_to(x: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
     let in_shape = host_shape(x)?;
     if in_shape.len() > shape.len() {
@@ -269,7 +253,6 @@ pub fn broadcast_to(x: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, Cor
     )
 }
 
-/// `jnp.concatenate`.
 pub fn concatenate(arrays: &[CoreIrValue], axis: isize) -> Result<CoreIrValue, CoreIrError> {
     if arrays.is_empty() {
         return Err(shape_error(
@@ -288,7 +271,6 @@ pub fn concatenate(arrays: &[CoreIrValue], axis: isize) -> Result<CoreIrValue, C
     )
 }
 
-/// `jnp.stack`.
 pub fn stack(arrays: &[CoreIrValue], axis: isize) -> Result<CoreIrValue, CoreIrError> {
     if arrays.is_empty() {
         return Err(shape_error("stack requires a non-empty sequence of arrays"));
@@ -302,7 +284,6 @@ pub fn stack(arrays: &[CoreIrValue], axis: isize) -> Result<CoreIrValue, CoreIrE
     concatenate(&expanded, axis as isize)
 }
 
-/// `jnp.astype` / `lax.convert_element_type`.
 pub fn astype(x: &CoreIrValue, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
     apply(
         lax::convert_element_type_p(),
@@ -314,122 +295,6 @@ pub fn astype(x: &CoreIrValue, dtype: DType) -> Result<CoreIrValue, CoreIrError>
     )
 }
 
-fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    (&**value as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
-        .map(|array| array.shape().to_vec())
-        .ok_or_else(|| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::TypeError,
-                "numpy host operations require a host array operand",
-            ))
-        })
-}
-
-// ---------------------------------------------------------------------------
-// Array creation and reductions
-//
-// The source routes reductions through `lax.reduce` with a reducer jaxpr;
-// until a host lowering for that higher-order primitive exists, the eager seam
-// applies the equivalent `HostArray` kernels, which define the same
-// sum/prod/max/min/any/all/mean values for the supported dtypes.
-// ---------------------------------------------------------------------------
-
-fn host_array(value: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
-    (&**value as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
-        .ok_or_else(|| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::TypeError,
-                "numpy host operations require a host array operand",
-            ))
-        })
-}
-
-type HostReduceFn = fn(&HostArray, Option<&[isize]>, bool) -> Result<HostArray, HostArrayError>;
-
-fn reduce_with(
-    x: &CoreIrValue,
-    axis: Option<&[isize]>,
-    keepdims: bool,
-    reduce: HostReduceFn,
-) -> Result<CoreIrValue, CoreIrError> {
-    let array =
-        reduce(host_array(x)?, axis, keepdims).map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(array) as CoreIrValue)
-}
-
-/// `jnp.sum`.
-pub fn sum(
-    x: &CoreIrValue,
-    axis: Option<&[isize]>,
-    keepdims: bool,
-) -> Result<CoreIrValue, CoreIrError> {
-    reduce_with(x, axis, keepdims, HostArray::sum)
-}
-
-/// `jnp.prod`.
-pub fn prod(
-    x: &CoreIrValue,
-    axis: Option<&[isize]>,
-    keepdims: bool,
-) -> Result<CoreIrValue, CoreIrError> {
-    reduce_with(x, axis, keepdims, HostArray::prod)
-}
-
-/// `jnp.max`.
-pub fn max(
-    x: &CoreIrValue,
-    axis: Option<&[isize]>,
-    keepdims: bool,
-) -> Result<CoreIrValue, CoreIrError> {
-    reduce_with(x, axis, keepdims, HostArray::max)
-}
-
-/// `jnp.min`.
-pub fn min(
-    x: &CoreIrValue,
-    axis: Option<&[isize]>,
-    keepdims: bool,
-) -> Result<CoreIrValue, CoreIrError> {
-    reduce_with(x, axis, keepdims, HostArray::min)
-}
-
-/// `jnp.mean`.
-pub fn mean(
-    x: &CoreIrValue,
-    axis: Option<&[isize]>,
-    keepdims: bool,
-) -> Result<CoreIrValue, CoreIrError> {
-    reduce_with(x, axis, keepdims, HostArray::mean)
-}
-
-/// `jnp.any`.
-pub fn any(
-    x: &CoreIrValue,
-    axis: Option<&[isize]>,
-    keepdims: bool,
-) -> Result<CoreIrValue, CoreIrError> {
-    reduce_with(x, axis, keepdims, HostArray::any)
-}
-
-/// `jnp.all`.
-pub fn all(
-    x: &CoreIrValue,
-    axis: Option<&[isize]>,
-    keepdims: bool,
-) -> Result<CoreIrValue, CoreIrError> {
-    reduce_with(x, axis, keepdims, HostArray::all)
-}
-
-/// `jnp.zeros`.
-pub fn zeros(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    let array =
-        HostArray::zeros(shape.to_vec(), dtype).map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(array) as CoreIrValue)
-}
-
-/// `jnp.select`: chained two-case `where` over the condition list.
 pub fn select(
     condlist: &[CoreIrValue],
     choicelist: &[CoreIrValue],
@@ -450,43 +315,6 @@ pub fn select(
     Ok(result)
 }
 
-/// `jnp.ones`.
-pub fn ones(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    let array =
-        HostArray::ones(shape.to_vec(), dtype).map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(array) as CoreIrValue)
-}
-
-/// `jnp.full`.
-pub fn full(shape: &[usize], value: HostScalar) -> Result<CoreIrValue, CoreIrError> {
-    let array =
-        HostArray::full(shape.to_vec(), value).map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(array) as CoreIrValue)
-}
-
-/// `jnp.array` for a flat `f32` literal buffer.
-pub fn array(values: Vec<f32>) -> CoreIrValue {
-    std::sync::Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
-}
-
-/// `jnp.arange` over `f32` values with the source's half-open range semantics.
-pub fn arange(start: f32, stop: f32, step: f32) -> Result<CoreIrValue, CoreIrError> {
-    if step == 0.0 {
-        return Err(shape_error("arange step must not be zero"));
-    }
-    let mut values = Vec::new();
-    let mut current = start;
-    while (step > 0.0 && current < stop) || (step < 0.0 && current > stop) {
-        values.push(current);
-        current += step;
-    }
-    Ok(array(values))
-}
-
-/// `jnp.where` for the two-case (predicate, x, y) form.
-///
-/// The source lowers this to `lax.select`, whose predicate is a boolean array
-/// and whose cases must share a dtype; the host seam enforces the same rules.
 pub fn where_(
     predicate: &CoreIrValue,
     x: &CoreIrValue,
@@ -499,35 +327,6 @@ pub fn where_(
     )
 }
 
-fn bound_scalar(dtype: DType, lower: bool) -> Result<CoreIrValue, CoreIrError> {
-    match dtype.kind() {
-        crate::_src::dtypes::DTypeKind::RealFloating
-        | crate::_src::dtypes::DTypeKind::ComplexFloating => {
-            let value = if lower {
-                f64::NEG_INFINITY
-            } else {
-                f64::INFINITY
-            };
-            let scalar: CoreIrValue = std::sync::Arc::new(
-                HostArray::scalar(HostScalar::F64(value))
-                    .map_err(|error| shape_error(error.to_string()))?,
-            ) as CoreIrValue;
-            astype(&scalar, dtype)
-        }
-        _ => {
-            let info = crate::_src::host_array::integer_info(dtype)
-                .map_err(|error| shape_error(error.to_string()))?;
-            let value = if lower { info.min } else { info.max };
-            let scalar: CoreIrValue = std::sync::Arc::new(
-                HostArray::scalar(HostScalar::I64(value as i64))
-                    .map_err(|error| shape_error(error.to_string()))?,
-            ) as CoreIrValue;
-            astype(&scalar, dtype)
-        }
-    }
-}
-
-/// `jnp.clip` with optional bounds (`None` selects the dtype's limit).
 pub fn clip(
     x: &CoreIrValue,
     min: Option<&CoreIrValue>,
@@ -560,73 +359,6 @@ pub fn clip(
     )
 }
 
-/// `jnp.isfinite`.
-pub fn isfinite(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(lax::is_finite_p(), x)
-}
-
-fn host_predicate(
-    x: &CoreIrValue,
-    op: crate::_src::host_array::UnOp,
-) -> Result<CoreIrValue, CoreIrError> {
-    let array = host_array(x)?
-        .unary(op)
-        .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(array) as CoreIrValue)
-}
-
-/// `jnp.isnan`.
-pub fn isnan(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    host_predicate(x, crate::_src::host_array::UnOp::IsNan)
-}
-
-/// `jnp.isinf`.
-pub fn isinf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    host_predicate(x, crate::_src::host_array::UnOp::IsInf)
-}
-
-/// `jnp.dot` for 1-D and 2-D operands.
-///
-/// N-D `np.dot`/`matmul` batching semantics are not translated yet; those ranks
-/// report an explicit error instead of computing a different contraction.
-pub fn dot(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let x_shape = host_shape(x)?;
-    let y_shape = host_shape(y)?;
-    let dims = match (x_shape.len(), y_shape.len()) {
-        (1, 1) => ((vec![0], vec![0]), (vec![], vec![])),
-        (1, 2) => ((vec![0], vec![0]), (vec![], vec![])),
-        (2, 1) => ((vec![1], vec![0]), (vec![], vec![])),
-        (2, 2) => ((vec![1], vec![0]), (vec![], vec![])),
-        _ => {
-            return Err(CoreIrError::Source(SourceError::new(
-                SourceErrorClass::NotImplementedError,
-                format!(
-                    "jnp.dot with operand ranks {x_shape:?} and {y_shape:?} requires the \
-                     untranslated N-D contraction path"
-                ),
-            )));
-        }
-    };
-    crate::_src::lax::lax::dot_general(x, y, &dims)
-}
-
-/// `jnp.matmul` for rank-2 operands (batched matmul stays untranslated).
-pub fn matmul(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let x_shape = host_shape(x)?;
-    let y_shape = host_shape(y)?;
-    if x_shape.len() != 2 || y_shape.len() != 2 {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            format!(
-                "jnp.matmul with operand ranks {x_shape:?} and {y_shape:?} requires the \
-                 untranslated batched matmul path"
-            ),
-        )));
-    }
-    crate::_src::lax::lax::dot_general(x, y, &((vec![1], vec![0]), (vec![], vec![])))
-}
-
-/// `jnp.pad` with the constant mode (other modes stay untranslated).
 pub fn pad(
     x: &CoreIrValue,
     pad_width: &[(isize, isize)],
@@ -646,7 +378,6 @@ pub fn pad(
     crate::_src::lax::lax::pad(x, constant_value, &config)
 }
 
-/// `jnp.eye`.
 pub fn eye(size: usize, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
     let rows = crate::_src::lax::lax::iota(DType::Int32, &[size, size], 0)?;
     let columns = crate::_src::lax::lax::iota(DType::Int32, &[size, size], 1)?;
@@ -654,12 +385,10 @@ pub fn eye(size: usize, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
     astype(&equal, dtype)
 }
 
-/// `jnp.ravel`.
 pub fn ravel(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     reshape(x, &[-1])
 }
 
-/// `jnp.swapaxes`.
 pub fn swapaxes(x: &CoreIrValue, axis1: isize, axis2: isize) -> Result<CoreIrValue, CoreIrError> {
     let shape = host_shape(x)?;
     let rank = shape.len();
@@ -670,7 +399,6 @@ pub fn swapaxes(x: &CoreIrValue, axis1: isize, axis2: isize) -> Result<CoreIrVal
     transpose(x, Some(&permutation))
 }
 
-/// `jnp.moveaxis` for a single source/destination axis.
 pub fn moveaxis(
     x: &CoreIrValue,
     source: isize,
@@ -687,31 +415,6 @@ pub fn moveaxis(
     transpose(x, Some(&permutation))
 }
 
-/// `jnp.take` with constant indices along `axis` (`axis=None` flattens first).
-///
-/// Array-valued indices and the `mode` argument belong to the untranslated
-/// gather lowering; this binding covers constant index lists.
-pub fn take(
-    x: &CoreIrValue,
-    indices: &[i64],
-    axis: Option<isize>,
-) -> Result<CoreIrValue, CoreIrError> {
-    let source = match axis {
-        Some(_) => x.clone(),
-        None => ravel(x)?,
-    };
-    let rank = host_shape(&source)?.len();
-    let axis = match axis {
-        Some(axis) => canonicalize_axis(axis, rank)?,
-        None => 0,
-    };
-    let array = host_array(&source)?
-        .take(indices, axis)
-        .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(array) as CoreIrValue)
-}
-
-/// `jnp.repeat` for a scalar repeat count along `axis` (`axis=None` flattens).
 pub fn repeat(
     x: &CoreIrValue,
     repeats: usize,
@@ -739,7 +442,6 @@ pub fn repeat(
     take(&source, &indices, Some(axis as isize))
 }
 
-/// `jnp.tile`.
 pub fn tile(x: &CoreIrValue, reps: &[usize]) -> Result<CoreIrValue, CoreIrError> {
     if reps.is_empty() {
         return Ok(x.clone());
@@ -794,7 +496,6 @@ pub fn tile(x: &CoreIrValue, reps: &[usize]) -> Result<CoreIrValue, CoreIrError>
     Ok(current)
 }
 
-/// `jnp.argmax` (`axis=None` flattens first).
 pub fn argmax(
     x: &CoreIrValue,
     axis: Option<isize>,
@@ -808,7 +509,6 @@ pub fn argmax(
     crate::_src::lax::lax::argmax(&source, axis, index_dtype)
 }
 
-/// `jnp.argmin` (`axis=None` flattens first).
 pub fn argmin(
     x: &CoreIrValue,
     axis: Option<isize>,
@@ -822,50 +522,6 @@ pub fn argmin(
     crate::_src::lax::lax::argmin(&source, axis, index_dtype)
 }
 
-fn cumulative(
-    x: &CoreIrValue,
-    axis: Option<isize>,
-    dtype: Option<DType>,
-    op: crate::_src::host_array::CumulativeOp,
-) -> Result<CoreIrValue, CoreIrError> {
-    let source = match axis {
-        Some(_) => x.clone(),
-        None => ravel(x)?,
-    };
-    let rank = host_shape(&source)?.len();
-    let axis = match axis {
-        Some(axis) => canonicalize_axis(axis, rank)?,
-        None => 0,
-    };
-    let array = host_array(&source)?
-        .cumulative(op, axis)
-        .map_err(|error| shape_error(error.to_string()))?;
-    let result: CoreIrValue = std::sync::Arc::new(array);
-    match dtype {
-        Some(dtype) if dtype != host_array(&result)?.dtype() => astype(&result, dtype),
-        _ => Ok(result),
-    }
-}
-
-/// `jnp.cumsum`.
-pub fn cumsum(
-    x: &CoreIrValue,
-    axis: Option<isize>,
-    dtype: Option<DType>,
-) -> Result<CoreIrValue, CoreIrError> {
-    cumulative(x, axis, dtype, crate::_src::host_array::CumulativeOp::Sum)
-}
-
-/// `jnp.cumprod`.
-pub fn cumprod(
-    x: &CoreIrValue,
-    axis: Option<isize>,
-    dtype: Option<DType>,
-) -> Result<CoreIrValue, CoreIrError> {
-    cumulative(x, axis, dtype, crate::_src::host_array::CumulativeOp::Prod)
-}
-
-/// `jnp.atleast_1d`.
 pub fn atleast_1d(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     if host_shape(x)?.is_empty() {
         reshape(x, &[1])
@@ -874,7 +530,6 @@ pub fn atleast_1d(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     }
 }
 
-/// `jnp.atleast_2d`.
 pub fn atleast_2d(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let shape = host_shape(x)?;
     match shape.len() {
@@ -884,7 +539,6 @@ pub fn atleast_2d(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     }
 }
 
-/// `jnp.atleast_3d`.
 pub fn atleast_3d(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let shape = host_shape(x)?;
     match shape.len() {
@@ -895,7 +549,6 @@ pub fn atleast_3d(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     }
 }
 
-/// `jnp.hstack`: 1-D inputs concatenate along 0, higher ranks along 1.
 pub fn hstack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
     if arrays.is_empty() {
         return Err(shape_error(
@@ -921,7 +574,6 @@ pub fn hstack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
     concatenate(&promoted, axis)
 }
 
-/// `jnp.vstack`: promote to 2-D and concatenate along axis 0.
 pub fn vstack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
     if arrays.is_empty() {
         return Err(shape_error(
@@ -932,80 +584,6 @@ pub fn vstack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
     concatenate(&promoted, 0)
 }
 
-/// `jnp.linspace` for scalar endpoints and an explicit result dtype.
-pub fn linspace(
-    start: f64,
-    stop: f64,
-    num: usize,
-    endpoint: bool,
-    dtype: DType,
-) -> Result<CoreIrValue, CoreIrError> {
-    let values: Vec<f32> = if num == 0 {
-        Vec::new()
-    } else if num == 1 {
-        vec![start as f32]
-    } else {
-        let divisor = if endpoint { num - 1 } else { num } as f64;
-        let step = (stop - start) / divisor;
-        let mut values: Vec<f32> = (0..num)
-            .map(|index| (start + step * index as f64) as f32)
-            .collect();
-        if endpoint {
-            values[num - 1] = stop as f32;
-        }
-        values
-    };
-    let result = array(values);
-    if dtype == DType::Float32 {
-        Ok(result)
-    } else {
-        astype(&result, dtype)
-    }
-}
-
-/// `jnp.logspace` for scalar exponents and an explicit result dtype.
-pub fn logspace(
-    start: f64,
-    stop: f64,
-    num: usize,
-    base: f64,
-    endpoint: bool,
-    dtype: DType,
-) -> Result<CoreIrValue, CoreIrError> {
-    let exponents = linspace(start, stop, num, endpoint, DType::Float64)?;
-    let exponent_array = astype(&exponents, DType::Float32)?;
-    let base_array = full(&[], HostScalar::F32(base as f32))?;
-    let values = power(&base_array, &exponent_array)?;
-    if dtype == DType::Float32 {
-        Ok(values)
-    } else {
-        astype(&values, dtype)
-    }
-}
-
-// ---------------------------------------------------------------------------
-// Diagonal and triangle helpers
-// ---------------------------------------------------------------------------
-
-fn scalar_i32(value: i32) -> Result<CoreIrValue, CoreIrError> {
-    full(&[], HostScalar::I64(value as i64))
-}
-
-fn iota_2d(rows: usize, columns: usize, dimension: usize) -> Result<CoreIrValue, CoreIrError> {
-    crate::_src::lax::lax::iota(DType::Int32, &[rows, columns], dimension)
-}
-
-/// Row-major index grid `rows[i, j] = i` and `columns[i, j] = j`.
-fn index_grids(rows: usize, columns: usize) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    Ok((iota_2d(rows, columns, 0)?, iota_2d(rows, columns, 1)?))
-}
-
-fn zeros_like_array(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let shape = host_shape(x)?;
-    zeros(&shape, host_array(x)?.dtype())
-}
-
-/// `jnp.triu`.
 pub fn triu(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
     let shape = host_shape(x)?;
     if shape.len() != 2 {
@@ -1018,7 +596,6 @@ pub fn triu(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
     crate::_src::lax::lax::select(&mask, x, &zeros_like_array(x)?)
 }
 
-/// `jnp.tril`.
 pub fn tril(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
     let shape = host_shape(x)?;
     if shape.len() != 2 {
@@ -1031,7 +608,6 @@ pub fn tril(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
     crate::_src::lax::lax::select(&mask, x, &zeros_like_array(x)?)
 }
 
-/// `jnp.trace` (2-D input, summed along the main diagonal).
 pub fn trace(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let shape = host_shape(x)?;
     if shape.len() != 2 {
@@ -1041,20 +617,6 @@ pub fn trace(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     sum(&diagonal, None, false)
 }
 
-/// `jnp.outer`.
-pub fn outer(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let a_shape = host_shape(a)?;
-    let b_shape = host_shape(b)?;
-    if a_shape.len() != 1 || b_shape.len() != 1 {
-        return Err(shape_error("outer requires 1-D operands"));
-    }
-    let column = reshape(a, &[a_shape[0] as isize, 1])?;
-    let row = reshape(b, &[1, b_shape[0] as isize])?;
-    multiply(&column, &row)
-}
-
-/// `jnp.diag`: builds a matrix from a 1-D vector (`k` offsets the diagonal) or
-/// extracts the main diagonal of a 2-D matrix.
 pub fn diag(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
     let shape = host_shape(x)?;
     match shape.len() {
