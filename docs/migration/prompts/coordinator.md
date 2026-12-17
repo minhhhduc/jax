@@ -52,21 +52,26 @@ only a genuinely undecidable product or semantic choice to the user. Ordinary
 Rust syntax, a missing prior macro-map entry, or elapsed time is not a reason
 to stop an implementation whose source-defined semantics are clear.
 
-For each returned task: inspect files, integrate, run meaningful focused and
-required integration checks, dispatch independent review, fix findings, and
-refresh Rust-only GitNexus. Verify its intended file coverage, no jax/ source,
+For each returned task: inspect the affected source behavior once, consolidate
+findings, integrate and batch meaningful checks. Use independent review only
+when needed. After fixes, check affected behavior and regressions; repeat wider
+checks only for new evidence. Refresh Rust-only GitNexus. Verify its intended file coverage, no jax/ source,
 symbol/flow relations and clean structural check. Record exact source hashes
 when Git freshness is unknown. Do not accept worker assertions as evidence.
 
 Deactivate only the exact wholly verified owned subtree; inspect parents,
-descendants and crossing edges. Write durable inventory/queue/progress
-evidence and reconcile full-scope graph IDs. Partial features stay active.
+descendants and crossing edges. Keep verification receipts in .degraph and
+.gitnexus, and task history in commits, labeled issues and PRs. Do not create
+per-task contracts, review reports or checkpoint documents. Update docs only
+for lasting requirements, architecture or API decisions. Partial features stay active.
 Immediately fill released slots with the next ready independent tasks.
 
-Continue until all R-01 through R-18 acceptance gates pass. If root confirms a
+Continue until every current requirement and full-scope acceptance gate passes. If root confirms a
 required user decision blocks a task, ask that narrow question and continue
 independent tasks. A failed tool is a diagnostic/recovery task, not permission to invent
-coverage. No global configuration, ancestor commits, pushes or publishing.
+coverage. No global configuration or ancestor-repository commits. Use the
+user-authorized branch pushes and GitHub PRs for history and integration;
+never infer additional publishing or force-push authorization.
 
 Communicate actual progress and blockers regularly. If execution ends before
 completion, persist exact resumable task/process/graph state and say what is

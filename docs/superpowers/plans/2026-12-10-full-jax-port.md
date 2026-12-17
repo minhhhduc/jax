@@ -35,7 +35,7 @@
 | `docs/migration/source-inventory.json` | Baseline source-to-target coverage, including non-`.py` Python |
 | `docs/migration/work-queue.json` | One canonical task per inventory item, workstream, dependency readiness, owner and evidence |
 | `docs/migration/work-queue.md` | Coverage counts and dispatch rules |
-| `docs/migration/contracts/<task-id>.md` | Source symbols, exact Rust interface, dependency providers, error/ownership/macro behavior and named test assertions |
+| Git commits, labeled issues and PRs | Source symbols, interface decisions, findings, check results and handoffs; existing lasting architecture contracts may be referenced |
 | `docs/migration/prompts/coordinator.md` | Persistent execution protocol and restart procedure |
 | `docs/migration/prompts/translator.md` | Worker prompt, instantiated for each task |
 | `docs/migration/prompts/reviewer.md` | Independent review and completion verdict |
@@ -143,15 +143,15 @@ Do not introduce an all-purpose dynamic value container or type system without s
 - [ ] Build/run examples and compile documentation code in their real namespaces. Do not silently delete executable Python examples to clear the inventory.
 - [ ] Audit non-`.py` shell/Bazel/workflow/native source for hidden Python invocations and dependencies.
 
-## Task 8: Execute the continuous worker/reviewer loop
+## Task 8: Execute the continuous implementation loop
 
-**Files:** queue, per-task contracts, prompts, progress and evidence artifacts; coordinator-owned Cargo/module wiring.
+**Tracking:** commits, labeled issues and PRs; machine receipts in `.degraph` and `.gitnexus`; coordinator-owned Cargo/module wiring. Do not create per-task contracts, review reports or checkpoint documents. Update documentation only for lasting requirements, architecture or API decisions.
 
 - [ ] Fill available worker slots with disjoint ready tasks. Before dispatch, instantiate every placeholder in the translator prompt and reserve files/targets.
 - [ ] If a provider contract is missing, assign bounded contract discovery; do not tell a worker to invent shared APIs and continue blindly. Only semantic behavior genuinely indeterminate from source/spec is a coordinator-to-user question; source-defined work continues.
 - [ ] For every decorator-bearing task, perform the canonical decorator/macro-map lookup before translation. Verify shared implementation core, options/defaults, expression order/count, hygiene, and stacked transformation order. A planned macro or pending mapping never counts as support, but a missing entry does not block implementing a source-defined equivalent. Use `jax::macros::<upstream-relative>!` for bang forms whenever the matching source-facing function/attribute identifier is already exported; preserve `jax::<upstream-relative>` for functions and `#[jax::<upstream-relative>]` for attributes.
-- [ ] Integrate shared module/export/Cargo changes. Run the task's named behavior and macro tests, then request independent review.
-- [ ] On findings, return a concrete fix task to the owner and keep graph state active. Re-review corrected behavior.
+- [ ] Integrate shared module/export/Cargo changes. Review the affected source behavior once, consolidating findings before returning them to the owner. Batch meaningful behavior/macro checks with integration; use an independent reviewer only when the change needs one.
+- [ ] On findings, return one concrete fix task to the owner and keep graph state active. Check the affected fixes and regressions; repeat broader checks only when new evidence justifies them.
 - [ ] Refresh the Rust-only GitNexus index and verify source coverage/exclusion, query affected symbols/flows, and run structural checks. Record source hashes if Git freshness is unknown.
 - [ ] Only then update the exact owned working subtree, inspect parent/crossing-edge effects and record durable receipts. Keep baselines unchanged.
 - [ ] Select the next ready task and repeat; do not stop merely because the initial batch passes. If all remaining tasks are blocked, record exact blockers and continue independent contract discovery or ask the specific required decision.
