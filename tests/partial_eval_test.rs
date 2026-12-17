@@ -1904,6 +1904,69 @@ fn move_binders_preserves_attached_consts_and_strict_source_phases() {
         ["second".to_owned(), "first".to_owned()]
     );
 
+    let macro_front = jax::macros::_src::interpreters::partial_eval::move_binders_to_front!(
+        &runtime,
+        &jaxpr,
+        &[false, true],
+    )
+    .unwrap();
+    assert_eq!(
+        macro_front.invars().read().unwrap().clone(),
+        vec![second.clone(), first.clone()]
+    );
+
+    // `safe_zip` reports a ValueError for metadata length mismatches, while
+    // the binder-mask assertion above remains a blank AssertionError.
+    let unchecked_runtime = TestRuntime::new(false);
+    let short_names = jaxpr
+        .replace(
+            &unchecked_runtime,
+            jax::_src::core::JaxprReplacement {
+                debug_info: Some(test_debug_info(
+                    Some(vec!["only-one".to_owned()]),
+                    ResultPaths::Unknown,
+                )),
+                ..jax::_src::core::JaxprReplacement::default()
+            },
+        )
+        .unwrap();
+    let short_error =
+        move_binders_to_front(&unchecked_runtime, &short_names, &[true, false]).unwrap_err();
+    assert_eq!(
+        short_error.source_class(),
+        Some(SourceErrorClass::ValueError)
+    );
+    assert_eq!(
+        short_error.to_string(),
+        "safe_zip() argument 2 is longer than argument 1"
+    );
+
+    let long_names = jaxpr
+        .replace(
+            &unchecked_runtime,
+            jax::_src::core::JaxprReplacement {
+                debug_info: Some(test_debug_info(
+                    Some(vec!["one".to_owned(), "two".to_owned(), "three".to_owned()]),
+                    ResultPaths::Unknown,
+                )),
+                ..jax::_src::core::JaxprReplacement::default()
+            },
+        )
+        .unwrap();
+    let long_error = jax::macros::_src::interpreters::partial_eval::move_binders_to_front!(
+        &unchecked_runtime,
+        &long_names,
+        &[true, false],
+    )
+    .unwrap_err();
+    assert_eq!(
+        long_error.source_class(),
+        Some(SourceErrorClass::ValueError)
+    );
+    assert_eq!(
+        long_error.to_string(),
+        "safe_zip() argument 2 is shorter than argument 1"
+    );
     let macro_moved = jax::macros::_src::interpreters::partial_eval::move_binders_to_back!(
         &runtime,
         &jaxpr,

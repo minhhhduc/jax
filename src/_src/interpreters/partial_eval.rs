@@ -2515,7 +2515,18 @@ pub fn close_jaxpr(jaxpr: Jaxpr) -> Jaxpr {
 /// The source calls `safe_zip` independently for each sequence. Keeping this
 /// as a result-returning helper preserves that phase and avoids Rust's
 /// truncating iterator `zip` silently dropping a binder or mask entry.
-fn move_to_front<T: Clone>(items: &[T], to_move: &[bool]) -> Result<Vec<T>, JaxprError> {
+fn _move_to_front<T: Clone>(items: &[T], to_move: &[bool]) -> Result<Vec<T>, JaxprError> {
+    if items.len() != to_move.len() {
+        let relation = if to_move.len() < items.len() {
+            "shorter"
+        } else {
+            "longer"
+        };
+        return Err(JaxprError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!("safe_zip() argument 2 is {relation} than argument 1"),
+        )));
+    }
     let (kept, moved) =
         util::partition_list(to_move, items).map_err(|error| JaxprError::Assertion {
             message: error.to_string(),
@@ -2544,11 +2555,11 @@ fn _move_binders_to_front(
         .read()
         .expect("Jaxpr invars lock poisoned")
         .clone();
-    let new_invars = move_to_front(&invars, to_move)?;
+    let new_invars = _move_to_front(&invars, to_move)?;
     let dbg = jaxpr.debug_info();
     let new_arg_names = match dbg.arg_names() {
         None => None,
-        Some(names) => Some(move_to_front(names, to_move)?),
+        Some(names) => Some(_move_to_front(names, to_move)?),
     };
     let new_dbg = dbg.replace(super::super::linear_util::DebugInfoReplacement {
         arg_names: Some(new_arg_names),
