@@ -460,3 +460,37 @@ pub fn arange(start: f32, stop: f32, step: f32) -> Result<CoreIrValue, CoreIrErr
     }
     Ok(array(values))
 }
+
+/// `jnp.where` for the two-case (predicate, x, y) form.
+///
+/// The source lowers this to `lax.select`, whose predicate is a boolean array
+/// and whose cases must share a dtype; the host seam enforces the same rules.
+pub fn where_(
+    predicate: &CoreIrValue,
+    x: &CoreIrValue,
+    y: &CoreIrValue,
+) -> Result<CoreIrValue, CoreIrError> {
+    apply(
+        lax::select_p(),
+        &[predicate.clone(), x.clone(), y.clone()],
+        JaxprParams::default(),
+    )
+}
+
+/// `jnp.clip`.
+pub fn clip(
+    x: &CoreIrValue,
+    min: &CoreIrValue,
+    max: &CoreIrValue,
+) -> Result<CoreIrValue, CoreIrError> {
+    apply(
+        lax::clamp_p(),
+        &[x.clone(), min.clone(), max.clone()],
+        JaxprParams::default(),
+    )
+}
+
+/// `jnp.isfinite`.
+pub fn isfinite(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    unary(lax::is_finite_p(), x)
+}

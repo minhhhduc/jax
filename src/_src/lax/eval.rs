@@ -645,7 +645,7 @@ fn host_select(which: &HostArray, cases: &[HostArray]) -> Result<HostArray, Core
             ));
         }
         if cases.len() == 2 {
-            result = HostArray::where_select(which, &cases[1], &cases[0]).map_err(host_error)?;
+            result = HostArray::where_select(which, &cases[0], &cases[1]).map_err(host_error)?;
         }
         return Ok(result);
     }

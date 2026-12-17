@@ -217,3 +217,31 @@ fn creation_helpers_fill_expected_buffers() {
     let err = jnp::arange(0.0, 1.0, 0.0).unwrap_err();
     assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
 }
+
+#[test]
+fn select_clip_and_isfinite_follow_lax_rules() {
+    let condition = jnp::greater(&arr(&[2], vec![1.0, 3.0]), &arr(&[2], vec![2.0, 2.0])).unwrap();
+    let selected = jnp::where_(
+        &condition,
+        &arr(&[2], vec![1.0, 2.0]),
+        &arr(&[2], vec![3.0, 4.0]),
+    )
+    .unwrap();
+    close(&f32_data(&selected), &[3.0, 2.0]);
+
+    let clipped = jnp::clip(
+        &arr(&[3], vec![-2.0, 0.5, 3.0]),
+        &arr(&[], vec![-1.0]),
+        &arr(&[], vec![1.0]),
+    )
+    .unwrap();
+    close(&f32_data(&clipped), &[-1.0, 0.5, 1.0]);
+
+    let finite = jnp::isfinite(&arr(&[3], vec![1.0, f32::INFINITY, f32::NAN])).unwrap();
+    match host(&finite).storage() {
+        jax::_src::host_array::HostStorage::Bool(values) => {
+            assert_eq!(values, &vec![true, false, false])
+        }
+        other => panic!("expected bool storage, got {other:?}"),
+    }
+}
