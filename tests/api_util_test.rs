@@ -490,4 +490,32 @@ fn non_static_arg_names_bind_or_fallback_in_source_order() {
     let same_name_names =
         _non_static_arg_names(Some(&positional_only), &args[..1], &same_name, &[], &[]).unwrap();
     assert_eq!(same_name_names, vec!["pos_only"]);
+
+    // The source comprehension also omits a bound *args tuple when its
+    // parameter name is present among the actual **kwargs keys.
+    let variadic = FunctionSignature::new(vec![
+        ParameterSpec::new("args", ParameterKind::VarPositional),
+        ParameterSpec::new("kwargs", ParameterKind::VarKeyword),
+    ]);
+    let mut variadic_kwargs = IndexMap::new();
+    variadic_kwargs.insert("args".to_owned(), Arc::new(2_i64) as CoreIrValue);
+    let variadic_names =
+        _non_static_arg_names(Some(&variadic), &args[..1], &variadic_kwargs, &[], &[]).unwrap();
+    assert_eq!(variadic_names, vec!["args"]);
+
+    let positional_default = FunctionSignature::new(vec![
+        ParameterSpec::new("x", ParameterKind::PositionalOnly).with_default(true),
+        ParameterSpec::new("rest", ParameterKind::VarKeyword),
+    ]);
+    let mut positional_as_keyword = IndexMap::new();
+    positional_as_keyword.insert("x".to_owned(), Arc::new(2_i64) as CoreIrValue);
+    let positional_default_names = _non_static_arg_names(
+        Some(&positional_default),
+        &[],
+        &positional_as_keyword,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(positional_default_names, vec!["kwargs['x']"]);
 }

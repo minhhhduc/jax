@@ -1297,6 +1297,9 @@ fn bind_non_static_args(
             match parameter.kind {
                 ParameterKind::PositionalOnly => {
                     var_keyword?;
+                    if !supplied.contains(parameter.name.as_str()) {
+                        return None;
+                    }
                     var_keyword_has_values = true;
                 }
                 ParameterKind::PositionalOrKeyword => {
@@ -1357,13 +1360,13 @@ fn bind_non_static_args(
     if args.len() > positional.len() {
         let start = positional.len();
         let values = args[start..].iter().map(Arc::clone).collect();
-        bound.push((
-            var_positional
-                .expect("checked that a variadic positional parameter exists")
-                .name
-                .clone(),
-            Arc::new(PyTreeTuple(values)),
-        ));
+        let var_positional_name = var_positional
+            .expect("checked that a variadic positional parameter exists")
+            .name
+            .clone();
+        if !kwargs.contains_key(&var_positional_name) {
+            bound.push((var_positional_name, Arc::new(PyTreeTuple(values))));
+        }
     }
 
     let var_keyword_name = var_keyword.map(|parameter| parameter.name.as_str());
