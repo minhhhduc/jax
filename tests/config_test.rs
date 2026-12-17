@@ -5,6 +5,8 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::ThreadId;
 
+use num_bigint::BigInt;
+
 use jax::_src::config::{
     BoolStateOptions, Config, ConfigError, ConfigHookError, ConfigMetadata, ConfigParseError,
     ExplicitX64Mode, NativeConfigProvider, NativeSlot, NumpyDtypePromotion, SourceEnumInput,
@@ -14,7 +16,7 @@ use jax::_src::config::{
     StateOptions, StringStateOptions, bool_env_from, bool_state, enum_state_parser_with_validator,
     float_state_parser, int_state_parser_with_validator, optional_string_state,
     optional_string_state_parser, parse_bool_value, register_check_states_from,
-    register_initial_states_from, string_state, string_state_parser,
+    register_export_states_from, register_initial_states_from, string_state, string_state_parser,
 };
 
 #[derive(Clone, Debug, Eq, PartialEq)]
@@ -44,6 +46,16 @@ impl std::error::Error for CodecError {}
 impl From<bool> for Value {
     fn from(value: bool) -> Self {
         Self::Bool(value)
+    }
+}
+impl From<BigInt> for Value {
+    fn from(value: BigInt) -> Self {
+        Self::Int(
+            value
+                .to_string()
+                .parse()
+                .expect("focused config test uses i64 values"),
+        )
     }
 }
 impl From<String> for Value {
@@ -1357,4 +1369,118 @@ fn snapshot_getters_and_jaxpr_operations_delegate() {
     ] {
         assert!(calls.contains(&call), "missing delegation: {call:?}");
     }
+}
+
+#[test]
+fn export_state_group_preserves_source_order_env_double_lookup_and_partial_failure() {
+    let provider = Arc::new(Provider::default());
+    let config = Config::new(Arc::clone(&provider));
+    let values = Arc::new(Mutex::new(HashMap::from([
+        (
+            "JAX2TF_DEFAULT_NATIVE_SERIALIZATION".to_owned(),
+            "false".to_owned(),
+        ),
+        ("JAX_SERIALIZATION_VERSION".to_owned(), "7".to_owned()),
+        (
+            "JAX_EXPORT_CALLING_CONVENTION_VERSION".to_owned(),
+            "11".to_owned(),
+        ),
+        (
+            "JAX_EXPORT_IGNORE_FORWARD_COMPATIBILIY".to_owned(),
+            "true".to_owned(),
+        ),
+        (
+            "JAX_EXPORT_DESERIALIZE_EXPIRED_VERSIONS".to_owned(),
+            "true".to_owned(),
+        ),
+    ])));
+    let lookups = Arc::new(Mutex::new(Vec::<String>::new()));
+    let states = register_export_states_from(&config, {
+        let values = Arc::clone(&values);
+        let lookups = Arc::clone(&lookups);
+        move |name| {
+            lookups.lock().unwrap().push(name.to_owned());
+            values.lock().unwrap().get(name).cloned()
+        }
+    })
+    .unwrap();
+    assert_eq!(
+        config
+            .values()
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        vec![
+            "jax2tf_associative_scan_reductions",
+            "jax2tf_default_native_serialization",
+            "jax_serialization_version",
+            "jax_export_calling_convention_version",
+            "jax_export_ignore_forward_compatibility",
+            "jax_export_deserialize_expired_versions",
+        ]
+    );
+    assert_eq!(
+        states.jax_serialization_version.value().unwrap(),
+        Value::Int(7)
+    );
+    assert_eq!(
+        states
+            .jax_export_calling_convention_version
+            .value()
+            .unwrap(),
+        Value::Int(11)
+    );
+    assert_eq!(
+        config
+            .option_help("jax_export_deserialize_expired_versions")
+            .unwrap(),
+        "Whether to allow deserialization of expired versions of JAX exports. If you turn this on, you may see obscure downstream errors in JAX or the compiler and runtime. Furthermore, you accept the fact that the behavior of the deserialized model may change at any time. Read carefully https://docs.jax.dev/en/latest/501/export.html#compatibility-guarantees."
+    );
+    assert_eq!(
+        lookups.lock().unwrap().as_slice(),
+        [
+            "JAX2TF_ASSOCIATIVE_SCAN_REDUCTIONS",
+            "JAX2TF_DEFAULT_NATIVE_SERIALIZATION",
+            "JAX2TF_DEFAULT_NATIVE_SERIALIZATION",
+            "JAX_SERIALIZATION_VERSION",
+            "JAX_SERIALIZATION_VERSION",
+            "JAX_EXPORT_CALLING_CONVENTION_VERSION",
+            "JAX_EXPORT_CALLING_CONVENTION_VERSION",
+            "JAX_EXPORT_IGNORE_FORWARD_COMPATIBILIY",
+            "JAX_EXPORT_IGNORE_FORWARD_COMPATIBILITY",
+            "JAX_EXPORT_DESERIALIZE_EXPIRED_VERSIONS",
+            "JAX_EXPORT_DESERIALIZE_EXPIRED_VERSIONS",
+        ]
+    );
+
+    let macro_config = Config::new(Arc::new(Provider::default()));
+    let macro_states =
+        jax::macros::_src::config::register_export_states_from!(&macro_config, |_| None).unwrap();
+    assert_eq!(
+        macro_states.jax_serialization_version.value().unwrap(),
+        Value::Int(0)
+    );
+
+    let partial_provider = Arc::new(Provider::default());
+    let partial_config = Config::new(Arc::clone(&partial_provider));
+    let error = match register_export_states_from(&partial_config, |name| {
+        (name == "JAX_SERIALIZATION_VERSION").then(|| "not-an-int".to_owned())
+    }) {
+        Ok(_) => panic!("invalid integer environment value was accepted"),
+        Err(error) => error,
+    };
+    assert!(matches!(error, ConfigError::Parse(_)));
+    assert_eq!(
+        partial_config
+            .values()
+            .unwrap()
+            .into_iter()
+            .map(|(name, _)| name)
+            .collect::<Vec<_>>(),
+        vec![
+            "jax2tf_associative_scan_reductions",
+            "jax2tf_default_native_serialization",
+        ]
+    );
 }

@@ -2797,6 +2797,27 @@ pub fn bool_env_from(
     }
 }
 
+/// Source int_env: parse an integer environment value without narrowing it.
+pub fn int_env<D: Into<BigInt>>(varname: &str, default: D) -> Result<BigInt, ConfigParseError> {
+    int_env_from(varname, default, |name| std::env::var(name).ok())
+}
+
+/// Source int_env with an injected environment lookup.
+pub fn int_env_from<D: Into<BigInt>>(
+    varname: &str,
+    default: D,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<BigInt, ConfigParseError> {
+    match lookup(varname) {
+        Some(value) => parse_integer_environment(&value).ok_or_else(|| {
+            ConfigParseError::new(format!(
+                "invalid literal for int() with base 10: {}",
+                python_repr(&value)
+            ))
+        }),
+        None => Ok(default.into()),
+    }
+}
 pub trait SourceEnum: Clone + 'static {
     fn source_name() -> &'static str;
     fn from_source_str(value: &str) -> Result<Self, ConfigParseError>;
@@ -2870,6 +2891,148 @@ impl<P: NativeConfigProvider> CheckStates<P> {
     }
 }
 
+/// The source configuration declarations between the jax2tf and export flags.
+///
+/// Registration is deliberately sequential: if a later environment default or
+/// provider registration fails, earlier declarations remain registered just as
+/// they do in the Python module's top-level execution.
+pub struct ExportStates<P: NativeConfigProvider> {
+    pub jax2tf_associative_scan_reductions: State<P>,
+    pub jax2tf_default_native_serialization: State<P>,
+    pub jax_serialization_version: State<P>,
+    pub jax_export_calling_convention_version: State<P>,
+    pub export_ignore_forward_compatibility: State<P>,
+    pub export_deserialize_expired_versions: State<P>,
+}
+
+pub fn register_export_states<P>(
+    config: &Config<P>,
+) -> Result<ExportStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool> + SourceTruthiness + From<BigInt> + SourceNumericValue,
+{
+    register_export_states_from(config, |name| std::env::var(name).ok())
+}
+
+pub fn register_export_states_from<P>(
+    config: &Config<P>,
+    lookup: impl Fn(&str) -> Option<String>,
+) -> Result<ExportStates<P>, ConfigError<P::Error>>
+where
+    P: NativeConfigProvider,
+    P::Value: From<bool> + SourceTruthiness + From<BigInt> + SourceNumericValue,
+{
+    let jax2tf_associative_scan_reductions = bool_state(
+        config,
+        "jax2tf_associative_scan_reductions",
+        false,
+        concat!(
+            "JAX has two separate lowering rules for the cumulative reduction ",
+            "primitives (cumsum, cumprod, cummax, cummin). On CPUs and GPUs it uses ",
+            "a lax.associative_scan, while for TPUs it uses the HLO ReduceWindow. ",
+            "The latter has a slow implementation on CPUs and GPUs. ",
+            "By default, jax2tf uses the TPU lowering. Set this flag to True to ",
+            "use the associative scan lowering usage, and only if it makes a difference ",
+            "for your application. ",
+            "See the jax2tf README.md for more details."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+
+    let jax2tf_default_native_serialization =
+        bool_env_from("JAX2TF_DEFAULT_NATIVE_SERIALIZATION", true, &lookup)
+            .map_err(ConfigError::Parse)?;
+    let jax2tf_default_native_serialization = bool_state(
+        config,
+        "jax2tf_default_native_serialization",
+        jax2tf_default_native_serialization,
+        concat!(
+            "Sets the default value of the native_serialization parameter to ",
+            "jax2tf.convert. Prefer using the parameter instead of the flag, ",
+            "the flag may be removed in the future. ",
+            "Starting with JAX 0.4.31 non-native serialization is deprecated."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+
+    let jax_serialization_version =
+        int_env_from("JAX_SERIALIZATION_VERSION", BigInt::from(0), &lookup)
+            .map_err(ConfigError::Parse)?;
+    let jax_serialization_version = int_state(
+        config,
+        "jax_serialization_version",
+        jax_serialization_version,
+        "DEPRECATED: use jax_export_calling_convention_version.",
+        &lookup,
+        IntStateOptions::default(),
+    )?;
+
+    let jax_export_calling_convention_version = int_env_from(
+        "JAX_EXPORT_CALLING_CONVENTION_VERSION",
+        BigInt::from(10),
+        &lookup,
+    )
+    .map_err(ConfigError::Parse)?;
+    let jax_export_calling_convention_version = int_state(
+        config,
+        "jax_export_calling_convention_version",
+        jax_export_calling_convention_version,
+        concat!(
+            "The calling convention version number to use for exporting. This must be ",
+            "within the range of versions supported by the tf.XlaCallModule ",
+            "used in your deployment environment. ",
+            "See https://docs.jax.dev/en/latest/501/export.html#calling-convention-versions."
+        ),
+        &lookup,
+        IntStateOptions::default(),
+    )?;
+
+    let export_ignore_forward_compatibility =
+        bool_env_from("JAX_EXPORT_IGNORE_FORWARD_COMPATIBILIY", false, &lookup)
+            .map_err(ConfigError::Parse)?;
+    let export_ignore_forward_compatibility = bool_state(
+        config,
+        "jax_export_ignore_forward_compatibility",
+        export_ignore_forward_compatibility,
+        concat!(
+            "Whether to ignore the forward compatibility lowering rules. ",
+            "See https://docs.jax.dev/en/latest/501/export.html#compatibility-guarantees-for-custom-calls."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+
+    let export_deserialize_expired_versions =
+        bool_env_from("JAX_EXPORT_DESERIALIZE_EXPIRED_VERSIONS", false, &lookup)
+            .map_err(ConfigError::Parse)?;
+    let export_deserialize_expired_versions = bool_state(
+        config,
+        "jax_export_deserialize_expired_versions",
+        export_deserialize_expired_versions,
+        concat!(
+            "Whether to allow deserialization of expired versions of JAX exports. ",
+            "If you turn this on, you may see obscure downstream errors in JAX or ",
+            "the compiler and runtime. Furthermore, you accept the fact that the ",
+            "behavior of the deserialized model may change at any time. ",
+            "Read carefully ",
+            "https://docs.jax.dev/en/latest/501/export.html#compatibility-guarantees."
+        ),
+        &lookup,
+        BoolStateOptions::default(),
+    )?;
+
+    Ok(ExportStates {
+        jax2tf_associative_scan_reductions,
+        jax2tf_default_native_serialization,
+        jax_serialization_version,
+        jax_export_calling_convention_version,
+        export_ignore_forward_compatibility,
+        export_deserialize_expired_versions,
+    })
+}
 pub fn register_check_states<P>(config: &Config<P>) -> Result<CheckStates<P>, ConfigError<P::Error>>
 where
     P: NativeConfigProvider,
