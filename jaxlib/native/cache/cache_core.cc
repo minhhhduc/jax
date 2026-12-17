@@ -51,33 +51,16 @@ ObjectKeyParts::~ObjectKeyParts() {
 }
 
 namespace {
-uint64_t MixObjectHash(uint64_t state, uint64_t value) {
-  state ^= value + UINT64_C(0x9e3779b97f4a7c15) + (state << 6) + (state >> 2);
-  return state;
-}
-
 uint64_t HashObjectView(const ObjectKeyView& view, const Callbacks& callbacks) {
-  if (callbacks.object_hash == nullptr) {
-    throw CallbackError("cache object hash callback is null");
+  if (callbacks.key_hash == nullptr) {
+    throw CallbackError("cache structured key hash callback is null");
   }
-  uint64_t result = UINT64_C(0x243f6a8885a308d3);
-  auto hash_object = [&](void* object) {
-    uint64_t value = 0;
-    if (callbacks.object_hash(callbacks.user, object, &value) != 0) {
-      throw CallbackError("cache object hash callback failed");
-    }
-    result = MixObjectHash(result, value);
-  };
-  if (view.context != nullptr) hash_object(view.context);
-  for (size_t i = 0; i < view.kwnames_len; ++i) {
-    result = MixObjectHash(
-        result, static_cast<uint64_t>(reinterpret_cast<uintptr_t>(view.kwnames[i])));
+  uint64_t hash = 0;
+  if (callbacks.key_hash(callbacks.user, &view, &hash) != 0) {
+    throw CallbackError("cache structured key hash callback failed");
   }
-  for (size_t i = 0; i < view.args_len; ++i) hash_object(const_cast<void*>(view.args[i]));
-  if (view.has_treedef && view.treedef != nullptr) hash_object(view.treedef);
-  return result;
+  return hash;
 }
-
 bool EqualObject(void* left, void* right, const Callbacks& callbacks) {
   if (left == nullptr || right == nullptr) return left == right;
   if (callbacks.object_equal == nullptr) {
@@ -92,26 +75,27 @@ bool EqualObject(void* left, void* right, const Callbacks& callbacks) {
 
 bool EqualObjectViews(const ObjectKeyView& left, const ObjectKeyView& right,
                       const Callbacks& callbacks, bool pointer_identity) {
-  if (left.context == nullptr || right.context == nullptr) {
-    if (left.context != right.context) return false;
-  } else if (pointer_identity ? left.context != right.context
-                              : !EqualObject(left.context, right.context, callbacks)) {
+  if (left.has_treedef != right.has_treedef) return false;
+  if (left.has_treedef &&
+      !EqualObject(left.treedef, right.treedef, callbacks)) {
     return false;
   }
-  if (left.kwnames_len != right.kwnames_len || left.args_len != right.args_len ||
-      left.has_treedef != right.has_treedef) return false;
+  if (pointer_identity ? left.context != right.context
+                       : !EqualObject(left.context, right.context, callbacks)) {
+    return false;
+  }
+  if (left.kwnames_len != right.kwnames_len) return false;
   for (size_t i = 0; i < left.kwnames_len; ++i) {
     if (left.kwnames[i] != right.kwnames[i]) return false;
   }
+  if (left.args_len != right.args_len) return false;
   for (size_t i = 0; i < left.args_len; ++i) {
     void* l = const_cast<void*>(left.args[i]);
     void* r = const_cast<void*>(right.args[i]);
     if (pointer_identity ? l != r : !EqualObject(l, r, callbacks)) return false;
   }
-  if (left.has_treedef && !EqualObject(left.treedef, right.treedef, callbacks)) return false;
   return true;
 }
-
 ObjectKeyView ViewOf(const ObjectKeyParts& parts) {
   ObjectKeyView view;
   view.context = parts.context;
@@ -195,6 +179,9 @@ StrongKey StrongCache::MakeKey(const uint8_t* data, size_t len) {
 }
 
 StrongKey StrongCache::MakeObjectKey(const ObjectKeyView& view) {
+  if (view.context == nullptr) {
+    throw std::invalid_argument("cache context handle is null");
+  }
   if ((view.kwnames_len != 0 && view.kwnames == nullptr) ||
       (view.args_len != 0 && view.args == nullptr)) {
     throw std::invalid_argument("cache object key array is null");

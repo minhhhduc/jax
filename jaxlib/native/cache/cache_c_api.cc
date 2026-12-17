@@ -43,7 +43,7 @@ struct Handle {
       : cache(jax::cache::Callbacks{callbacks.user, callbacks.hash,
                                     callbacks.equal, callbacks.value_retain,
                                     callbacks.value_release, callbacks.compute,
-                                    callbacks.object_hash, callbacks.object_equal,
+                                    callbacks.key_hash, callbacks.object_equal,
                                     callbacks.object_retain, callbacks.object_release,
                                     callbacks.compute_key},
               maxsize, num_shards) {}

@@ -1,6 +1,8 @@
-use jaxlib::cache::{CacheError, CacheKey, CacheValue, KeyProtocol, StrongLruCache};
+use jaxlib::cache::{
+    CacheError, CacheKey, CacheValue, KeyProtocol, ObjectKeyInput, StrongLruCache,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex};
 use std::thread;
 
 #[test]
@@ -196,13 +198,37 @@ fn callback_errors_are_thread_local() {
 
 #[test]
 fn structured_key_retains_parts_and_preserves_source_comparison_order() {
-    let cache = StrongLruCache::new(8).unwrap();
+    #[derive(Clone, Copy)]
+    struct Structured;
+    impl KeyProtocol for Structured {
+        fn hash(&self, key: &[u8]) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            Ok(left == right)
+        }
+        fn structured_hash(&self, key: &ObjectKeyInput<'_>) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key.context, &mut hasher);
+            for value in key.kwnames {
+                std::hash::Hash::hash(value, &mut hasher);
+            }
+            for value in key.args {
+                std::hash::Hash::hash(value, &mut hasher);
+            }
+            std::hash::Hash::hash(&key.treedef, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+    }
+    let cache = StrongLruCache::with_protocol(Structured, 8, 1).unwrap();
     let context = jaxlib::cache::CacheObject::new(b"context".to_vec());
     let keyword = jaxlib::cache::CacheObject::new(b"name".to_vec());
     let argument = jaxlib::cache::CacheObject::new(b"argument".to_vec());
     let treedef = jaxlib::cache::CacheObject::new(b"tree".to_vec());
     let key = jaxlib::cache::StructuredCacheKey::new(
-        Some(context.clone()),
+        context.clone(),
         vec![keyword.clone()],
         vec![argument.clone()],
         Some(treedef.clone()),
@@ -212,7 +238,7 @@ fn structured_key_retains_parts_and_preserves_source_comparison_order() {
         .unwrap();
     drop(key);
     let equal_values = jaxlib::cache::StructuredCacheKey::new(
-        Some(jaxlib::cache::CacheObject::new(b"context".to_vec())),
+        jaxlib::cache::CacheObject::new(b"context".to_vec()),
         vec![keyword],
         vec![jaxlib::cache::CacheObject::new(b"argument".to_vec())],
         Some(jaxlib::cache::CacheObject::new(b"tree".to_vec())),
@@ -226,7 +252,7 @@ fn structured_key_retains_parts_and_preserves_source_comparison_order() {
         b"value"
     );
     let different_keyword = jaxlib::cache::StructuredCacheKey::new(
-        Some(context),
+        context,
         vec![jaxlib::cache::CacheObject::new(b"name".to_vec())],
         vec![argument],
         Some(treedef),
@@ -236,5 +262,70 @@ fn structured_key_retains_parts_and_preserves_source_comparison_order() {
             .lookup_structured(&different_keyword)
             .unwrap()
             .is_none()
+    );
+}
+
+#[test]
+fn structured_key_equality_checks_treedef_before_context() {
+    #[derive(Clone)]
+    struct Ordered {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+    impl KeyProtocol for Ordered {
+        fn hash(&self, key: &[u8]) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            Ok(left == right)
+        }
+        fn structured_hash(&self, _key: &ObjectKeyInput<'_>) -> Result<u64, CacheError> {
+            self.events.lock().unwrap().push("hash".to_owned());
+            Ok(7)
+        }
+        fn object_equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            self.events.lock().unwrap().push(format!(
+                "equal:{}:{}",
+                String::from_utf8_lossy(left),
+                String::from_utf8_lossy(right)
+            ));
+            Ok(left == right)
+        }
+    }
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let cache = StrongLruCache::with_protocol(
+        Ordered {
+            events: Arc::clone(&events),
+        },
+        8,
+        1,
+    )
+    .unwrap();
+    let keyword = jaxlib::cache::CacheObject::new(b"name".to_vec());
+    let first = jaxlib::cache::StructuredCacheKey::new(
+        jaxlib::cache::CacheObject::new(b"context-a".to_vec()),
+        vec![keyword.clone()],
+        vec![jaxlib::cache::CacheObject::new(b"arg".to_vec())],
+        Some(jaxlib::cache::CacheObject::new(b"tree-a".to_vec())),
+    );
+    cache
+        .insert_structured(&first, &CacheValue::new(b"value".to_vec()))
+        .unwrap();
+    events.lock().unwrap().clear();
+    let second = jaxlib::cache::StructuredCacheKey::new(
+        jaxlib::cache::CacheObject::new(b"context-b".to_vec()),
+        vec![keyword],
+        vec![jaxlib::cache::CacheObject::new(b"arg".to_vec())],
+        Some(jaxlib::cache::CacheObject::new(b"tree-b".to_vec())),
+    );
+    assert!(cache.lookup_structured(&second).unwrap().is_none());
+    assert_eq!(
+        &*events.lock().unwrap(),
+        &[
+            "hash".to_owned(),
+            "equal:tree-a:tree-b".to_owned(),
+            "equal:tree-a:tree-b".to_owned(),
+        ]
     );
 }

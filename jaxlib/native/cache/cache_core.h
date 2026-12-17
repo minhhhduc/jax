@@ -43,7 +43,7 @@ struct Callbacks {
   void (*value_retain)(void*, void*) = nullptr;
   void (*value_release)(void*, void*) = nullptr;
   int (*compute)(void*, const uint8_t*, size_t, void**) = nullptr;
-  int (*object_hash)(void*, void*, uint64_t*) = nullptr;
+  int (*key_hash)(void*, const ObjectKeyView*, uint64_t*) = nullptr;
   int (*object_equal)(void*, void*, void*, int*) = nullptr;
   void (*object_retain)(void*, void*) = nullptr;
   void (*object_release)(void*, void*) = nullptr;

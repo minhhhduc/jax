@@ -41,7 +41,7 @@ typedef struct JaxCacheCallbacks {
   void (*value_retain)(void* user, void* value);
   void (*value_release)(void* user, void* value);
   int (*compute)(void* user, const uint8_t* data, size_t len, void** out_value);
-  int (*object_hash)(void* user, void* object, uint64_t* out_hash);
+  int (*key_hash)(void* user, const JaxCacheKeyView* key, uint64_t* out_hash);
   int (*object_equal)(void* user, void* left, void* right, int* out_equal);
   void (*object_retain)(void* user, void* object);
   void (*object_release)(void* user, void* object);

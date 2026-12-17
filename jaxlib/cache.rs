@@ -48,7 +48,7 @@ struct Callbacks {
     value_retain: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
     value_release: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
     compute: Option<unsafe extern "C" fn(*mut c_void, *const u8, usize, *mut *mut c_void) -> c_int>,
-    object_hash: Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut u64) -> c_int>,
+    key_hash: Option<unsafe extern "C" fn(*mut c_void, *const NativeKeyView, *mut u64) -> c_int>,
     object_equal:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_int) -> c_int>,
     object_retain: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
@@ -118,8 +118,10 @@ pub trait KeyProtocol: Send + Sync + 'static {
             "cache compute callback is not configured".into(),
         ))
     }
-    fn object_hash(&self, object: &[u8]) -> Result<u64, CacheError> {
-        self.hash(object)
+    fn structured_hash(&self, _key: &ObjectKeyInput<'_>) -> Result<u64, CacheError> {
+        Err(CacheError::Native(
+            "structured cache hash callback is not configured".into(),
+        ))
     }
     fn object_equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
         self.equal(left, right)
@@ -236,15 +238,33 @@ unsafe fn object_bytes<'a>(object: *mut c_void) -> &'a [u8] {
     unsafe { &(*object.cast::<ValueCell>()).bytes }
 }
 
-unsafe extern "C" fn object_hash_cb<P: KeyProtocol>(
+unsafe extern "C" fn key_hash_cb<P: KeyProtocol>(
     user: *mut c_void,
-    object: *mut c_void,
+    key: *const NativeKeyView,
     out: *mut u64,
 ) -> c_int {
     let state = unsafe { &*(user.cast::<State<P>>()) };
-    match catch_unwind(AssertUnwindSafe(|| {
-        state.protocol.object_hash(unsafe { object_bytes(object) })
-    })) {
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        let key = unsafe { &*key };
+        let kwnames = unsafe { std::slice::from_raw_parts(key.kwnames, key.kwnames_len) };
+        let args = unsafe { std::slice::from_raw_parts(key.args, key.args_len) };
+        let kw_bytes = kwnames
+            .iter()
+            .map(|object| unsafe { object_bytes((*object).cast_mut()) })
+            .collect::<Vec<_>>();
+        let arg_bytes = args
+            .iter()
+            .map(|object| unsafe { object_bytes((*object).cast_mut()) })
+            .collect::<Vec<_>>();
+        let input = ObjectKeyInput {
+            context: (!key.context.is_null()).then(|| unsafe { object_bytes(key.context) }),
+            kwnames: &kw_bytes,
+            args: &arg_bytes,
+            treedef: (!key.treedef.is_null()).then(|| unsafe { object_bytes(key.treedef) }),
+        };
+        state.protocol.structured_hash(&input)
+    }));
+    match result {
         Ok(Ok(hash)) => {
             unsafe { *out = hash };
             OK
@@ -259,7 +279,6 @@ unsafe extern "C" fn object_hash_cb<P: KeyProtocol>(
         }
     }
 }
-
 unsafe extern "C" fn object_equal_cb<P: KeyProtocol>(
     user: *mut c_void,
     left: *mut c_void,
@@ -382,14 +401,14 @@ impl Clone for CacheObject {
 }
 
 pub struct StructuredCacheKey {
-    context: Option<CacheObject>,
+    context: CacheObject,
     kwnames: Vec<CacheObject>,
     args: Vec<CacheObject>,
     treedef: Option<CacheObject>,
 }
 impl StructuredCacheKey {
     pub fn new(
-        context: Option<CacheObject>,
+        context: CacheObject,
         kwnames: Vec<CacheObject>,
         args: Vec<CacheObject>,
         treedef: Option<CacheObject>,
@@ -403,10 +422,7 @@ impl StructuredCacheKey {
     }
     fn native_parts(&self) -> NativeKeyParts {
         NativeKeyParts {
-            context: self
-                .context
-                .as_ref()
-                .map_or(std::ptr::null_mut(), CacheObject::raw),
+            context: self.context.raw(),
             kwnames: self.kwnames.iter().map(CacheObject::raw).collect(),
             args: self.args.iter().map(CacheObject::raw).collect(),
             treedef: self
@@ -542,7 +558,7 @@ impl<P: KeyProtocol> StrongLruCache<P> {
             value_retain: Some(retain_cb),
             value_release: Some(release_cb),
             compute: Some(compute_cb::<P>),
-            object_hash: Some(object_hash_cb::<P>),
+            key_hash: Some(key_hash_cb::<P>),
             object_equal: Some(object_equal_cb::<P>),
             object_retain: Some(retain_cb),
             object_release: Some(release_cb),
