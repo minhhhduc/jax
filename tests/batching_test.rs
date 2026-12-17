@@ -1,5 +1,7 @@
 use std::any::{Any, TypeId};
 use std::collections::HashMap;
+use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, LazyLock, Once, RwLock};
 
 use indexmap::IndexMap;
@@ -12,11 +14,13 @@ use jax::_src::core::{
 };
 use jax::_src::effects::Effects;
 use jax::_src::interpreters::batching::{
-    AxisData, BatchDim, BatchProvider, BatchTrace, BatchTracer, OutAxisDest, SpecMatchError, batch,
-    batch_jaxpr, batch_jaxpr2, batch_process_primitive, batch_subtrace, batch_subtrace_2,
-    bdim_at_front, bind_batch_primitive_with_parent, defbroadcasting, defreducer, defvectorized,
-    from_elt, is_vmappable, make_iota, matchaxis, matchaxis_symzeros, merge_bdims, ref_accum_error,
-    register_vmappable, shared_cotangent_error, to_elt, unregister_vmappable,
+    AxisData, BatchDim, BatchProvider, BatchTrace, BatchTracer, FancyBatcherRule, OutAxisDest,
+    SpecMatchError, batch, batch_jaxpr, batch_jaxpr2, batch_process_primitive, batch_subtrace,
+    batch_subtrace_2, bdim_at_front, bind_batch_primitive_with_parent, defbroadcasting, defreducer,
+    defvectorized, ensure_batching_builtin_rules, from_elt, get_fancy_batcher, is_vmappable,
+    make_iota, matchaxis, matchaxis_symzeros, merge_bdims, ref_accum_error, register_fancy_batcher,
+    register_vmappable, shared_cotangent_error, to_elt, try_vectorized_batcher_error_message,
+    unregister_vmappable, vectorized_batcher,
 };
 use jax::_src::interpreters::partial_eval::{DynamicJaxprTrace, DynamicJaxprTracer};
 use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
@@ -56,6 +60,40 @@ fn aval_shape(aval: &AbstractValueRef) -> Vec<usize> {
 struct TensorVal {
     shape: Vec<usize>,
     data: Vec<f64>,
+}
+
+#[derive(Clone, Copy)]
+enum CustomDimBehavior {
+    Equal(bool),
+    Error,
+    NonReflexive,
+}
+
+struct CustomDim {
+    label: &'static str,
+    calls: Arc<AtomicUsize>,
+    repr_calls: Arc<AtomicUsize>,
+    behavior: CustomDimBehavior,
+}
+
+impl CustomDim {
+    fn new(
+        label: &'static str,
+        behavior: CustomDimBehavior,
+    ) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
+        let calls = Arc::new(AtomicUsize::new(0));
+        let repr_calls = Arc::new(AtomicUsize::new(0));
+        (
+            Self {
+                label,
+                calls: Arc::clone(&calls),
+                repr_calls: Arc::clone(&repr_calls),
+                behavior,
+            },
+            calls,
+            repr_calls,
+        )
+    }
 }
 
 impl TensorVal {
@@ -431,6 +469,29 @@ impl BatchProvider for TestBatchProvider {
         (&**val as &dyn Any).downcast_ref::<TensorVal>().is_some()
     }
 
+    fn batch_dim_equal(&self, left: &BatchDim, right: &BatchDim) -> Result<bool, CoreIrError> {
+        let BatchDim::Custom(left_value) = left else {
+            return Ok(false);
+        };
+        let Some(left_dim) = (&**left_value as &dyn Any).downcast_ref::<CustomDim>() else {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "unknown custom batch dimension",
+            )));
+        };
+        left_dim.calls.fetch_add(1, Ordering::SeqCst);
+        match left_dim.behavior {
+            CustomDimBehavior::Equal(result) => Ok(result),
+            CustomDimBehavior::Error => Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "custom batch dimension equality failed",
+            ))),
+            CustomDimBehavior::NonReflexive => {
+                Ok(!matches!(right, BatchDim::Custom(value) if Arc::ptr_eq(left_value, value)))
+            }
+        }
+    }
+
     fn is_literalable(&self, _val: &CoreIrValue) -> bool {
         false
     }
@@ -529,6 +590,9 @@ impl BatchProvider for TestBatchProvider {
         args: &[CoreIrValue],
         params: &JaxprParams,
     ) -> Result<CoreIrValue, CoreIrError> {
+        if prim.same_identity(jax::_src::core::ref_p()) {
+            return Ok(Arc::clone(&args[0]));
+        }
         if prim.name().as_deref().ok() == Some("remat") {
             let jaxpr = params
                 .read()
@@ -564,7 +628,24 @@ impl BatchProvider for TestBatchProvider {
         )))
     }
 
+    fn batch_dim_repr(&self, val: &CoreIrValue) -> Result<String, SourceError> {
+        let dim = (&**val as &dyn Any)
+            .downcast_ref::<CustomDim>()
+            .expect("expected CustomDim in batch_dim_repr");
+        dim.repr_calls.fetch_add(1, Ordering::SeqCst);
+        if dim.label == "repr_error" {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "custom batch dimension repr failed",
+            ));
+        }
+        Ok(dim.label.to_string())
+    }
+
     fn invalid_output_repr(&self, val: &CoreIrValue) -> Result<(String, String), SourceError> {
+        if (&**val as &dyn Any).downcast_ref::<CustomDim>().is_some() {
+            panic!("batch dimension rendering must not use invalid_output_repr");
+        }
         Ok((
             if let Some(t) = (&**val as &dyn Any).downcast_ref::<TensorVal>() {
                 format!("TensorVal(shape={:?})", t.shape)
@@ -732,6 +813,296 @@ fn setup_batch_prims() -> (
         reduce_sum_p.clone(),
     ]);
     (neg_p, add_p, mul_p, reduce_sum_p, prov)
+}
+
+#[test]
+fn vectorized_forms_preserve_identity_error_order_and_macro_evaluation() {
+    let expected_value = TensorVal::arc(vec![2], vec![1.0, 2.0]);
+    let mut param_values = IndexMap::new();
+    param_values.insert("marker".to_owned(), Arc::new(7_usize) as CoreIrValue);
+    let params = Arc::new(RwLock::new(param_values));
+    let bind_count = Arc::new(AtomicUsize::new(0));
+    let prim = Primitive::new("vectorized_forms");
+    {
+        let expected_value = Arc::clone(&expected_value);
+        let bind_count = Arc::clone(&bind_count);
+        prim.def_impl(Arc::new(move |args, actual_params| {
+            assert!(Arc::ptr_eq(&args[0], &expected_value));
+            assert_eq!(param_usize(actual_params, "marker"), 7);
+            bind_count.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::clone(&args[0]))
+        }));
+    }
+    let provider = TestBatchProvider::new(Vec::new());
+
+    let mismatch = vectorized_batcher(
+        &prim,
+        None,
+        std::slice::from_ref(&expected_value),
+        &[BatchDim::Axis(0), BatchDim::Axis(1)],
+        &params,
+        &provider,
+    )
+    .unwrap_err();
+    assert_eq!(
+        mismatch.source_class(),
+        Some(SourceErrorClass::AssertionError)
+    );
+    assert_eq!(mismatch.to_string(), "(0, 1)");
+    assert_eq!(bind_count.load(Ordering::SeqCst), 0);
+
+    let mut defvectorized_calls = 0;
+    jax::macros::_src::interpreters::batching::defvectorized!({
+        defvectorized_calls += 1;
+        &prim
+    });
+    assert_eq!(defvectorized_calls, 1);
+
+    let mut macro_calls = [0_usize; 6];
+    let (out, dims) = jax::macros::_src::interpreters::batching::vectorized_batcher!(
+        {
+            macro_calls[0] += 1;
+            &prim
+        },
+        {
+            macro_calls[1] += 1;
+            Option::<&CoreIrValue>::None
+        },
+        {
+            macro_calls[2] += 1;
+            std::slice::from_ref(&expected_value)
+        },
+        {
+            macro_calls[3] += 1;
+            &[BatchDim::Axis(0)]
+        },
+        {
+            macro_calls[4] += 1;
+            &params
+        },
+        {
+            macro_calls[5] += 1;
+            &provider
+        },
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&out, &expected_value));
+    assert_eq!(dims, vec![BatchDim::Axis(0)]);
+    assert_eq!(macro_calls, [1; 6]);
+    assert_eq!(bind_count.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn fresh_registry_has_defaults_before_ensure_and_preserves_override() {
+    if std::env::var_os("JAX_BATCHING_FRESH_REGISTRY").is_some() {
+        let default = get_fancy_batcher(jax::_src::core::ref_p())
+            .expect("ref_p default must be visible on first lookup");
+        let custom: FancyBatcherRule = Arc::new(|_, _, _, _, _, _| {
+            Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::RuntimeError,
+                "custom ref_p batcher",
+            )))
+        });
+        register_fancy_batcher(
+            jax::_src::core::ref_p().as_primitive().as_ref().unwrap(),
+            Arc::clone(&custom),
+        );
+        ensure_batching_builtin_rules();
+        let overridden = get_fancy_batcher(jax::_src::core::ref_p()).unwrap();
+        assert!(!Arc::ptr_eq(&default, &overridden));
+        assert!(Arc::ptr_eq(&custom, &overridden));
+        let error = overridden(
+            None,
+            &AxisData::new(None, 1, None, None),
+            &[],
+            &[],
+            &JaxprParams::default(),
+            &TestBatchProvider::new(Vec::new()),
+        )
+        .unwrap_err();
+        assert_eq!(error.to_string(), "custom ref_p batcher");
+        return;
+    }
+    let status = Command::new(std::env::current_exe().unwrap())
+        .args([
+            "--exact",
+            "fresh_registry_has_defaults_before_ensure_and_preserves_override",
+            "--nocapture",
+        ])
+        .env("JAX_BATCHING_FRESH_REGISTRY", "1")
+        .status()
+        .unwrap();
+    assert!(status.success());
+}
+
+#[test]
+fn ensure_batching_builtins_registers_actual_ref_primitive() {
+    ensure_batching_builtin_rules();
+    let rule = get_fancy_batcher(jax::_src::core::ref_p()).unwrap();
+    let input = TensorVal::arc(vec![1], vec![1.0]);
+    let provider = TestBatchProvider::new(Vec::new());
+    let (output, dims) = rule(
+        None,
+        &AxisData::new(None, 1, None, None),
+        std::slice::from_ref(&input),
+        &[BatchDim::NotMapped],
+        &JaxprParams::default(),
+        &provider,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&output, &input));
+    assert_eq!(dims, vec![BatchDim::NotMapped]);
+}
+
+#[test]
+fn vectorized_custom_dims_use_provider_equality_left_to_right() {
+    let expected_value = TensorVal::arc(vec![1], vec![1.0]);
+    let params = Arc::new(RwLock::new(IndexMap::new()));
+    let bind_count = Arc::new(AtomicUsize::new(0));
+    let prim = Primitive::new("vectorized_custom_dims");
+    {
+        let bind_count = Arc::clone(&bind_count);
+        prim.def_impl(Arc::new(move |args, _| {
+            bind_count.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::clone(&args[0]))
+        }));
+    }
+    let provider = TestBatchProvider::new(Vec::new());
+    let (left, left_calls, left_repr_calls) =
+        CustomDim::new("left", CustomDimBehavior::Equal(false));
+    let (right, right_calls, right_repr_calls) =
+        CustomDim::new("right", CustomDimBehavior::Equal(true));
+    let err = vectorized_batcher(
+        &prim,
+        None,
+        std::slice::from_ref(&expected_value),
+        &[
+            BatchDim::Custom(Arc::new(left)),
+            BatchDim::Custom(Arc::new(right)),
+        ],
+        &params,
+        &provider,
+    )
+    .unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::AssertionError));
+    assert_eq!(err.to_string(), "<deferred vectorized batch_dims>");
+    assert_eq!(left_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(right_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(left_repr_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(right_repr_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bind_count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        try_vectorized_batcher_error_message(&err, &provider).unwrap(),
+        "(left, right)"
+    );
+    assert_eq!(left_repr_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(right_repr_calls.load(Ordering::SeqCst), 1);
+}
+
+#[test]
+fn vectorized_custom_dim_equality_errors_and_singletons_are_ordered() {
+    let expected_value = TensorVal::arc(vec![1], vec![1.0]);
+    let params = Arc::new(RwLock::new(IndexMap::new()));
+    let bind_count = Arc::new(AtomicUsize::new(0));
+    let prim = Primitive::new("vectorized_custom_dim_errors");
+    {
+        let bind_count = Arc::clone(&bind_count);
+        prim.def_impl(Arc::new(move |args, _| {
+            bind_count.fetch_add(1, Ordering::SeqCst);
+            Ok(Arc::clone(&args[0]))
+        }));
+    }
+    let provider = TestBatchProvider::new(Vec::new());
+    let (left, left_calls, left_repr_calls) = CustomDim::new("error", CustomDimBehavior::Error);
+    let (right, right_calls, right_repr_calls) =
+        CustomDim::new("right", CustomDimBehavior::Equal(true));
+    let err = vectorized_batcher(
+        &prim,
+        None,
+        std::slice::from_ref(&expected_value),
+        &[
+            BatchDim::Custom(Arc::new(left)),
+            BatchDim::Custom(Arc::new(right)),
+        ],
+        &params,
+        &provider,
+    )
+    .unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::TypeError));
+    assert_eq!(err.to_string(), "custom batch dimension equality failed");
+    assert_eq!(left_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(right_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(left_repr_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(right_repr_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(bind_count.load(Ordering::SeqCst), 0);
+
+    let (nonreflexive, calls, _) = CustomDim::new("nonreflexive", CustomDimBehavior::NonReflexive);
+    let (other, other_calls, _) = CustomDim::new("other", CustomDimBehavior::Equal(true));
+    let (out, dims) = vectorized_batcher(
+        &prim,
+        None,
+        std::slice::from_ref(&expected_value),
+        &[
+            BatchDim::Custom(Arc::new(nonreflexive)),
+            BatchDim::Custom(Arc::new(other)),
+        ],
+        &params,
+        &provider,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&out, &expected_value));
+    assert_eq!(dims.len(), 1);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+    assert_eq!(other_calls.load(Ordering::SeqCst), 0);
+
+    let (singleton, singleton_calls, _) = CustomDim::new("singleton", CustomDimBehavior::Error);
+    let (out, dims) = vectorized_batcher(
+        &prim,
+        None,
+        std::slice::from_ref(&expected_value),
+        &[BatchDim::Custom(Arc::new(singleton))],
+        &params,
+        &provider,
+    )
+    .unwrap();
+    assert!(Arc::ptr_eq(&out, &expected_value));
+    assert_eq!(dims.len(), 1);
+    assert_eq!(singleton_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn vectorized_custom_dim_repr_is_deferred_and_fallible() {
+    let expected_value = TensorVal::arc(vec![1], vec![1.0]);
+    let params = Arc::new(RwLock::new(IndexMap::new()));
+    let provider = TestBatchProvider::new(Vec::new());
+    let prim = Primitive::new("vectorized_custom_dim_repr");
+    let (left, left_calls, left_repr_calls) =
+        CustomDim::new("repr_error", CustomDimBehavior::Equal(false));
+    let (right, right_calls, right_repr_calls) =
+        CustomDim::new("right", CustomDimBehavior::Equal(true));
+    let err = vectorized_batcher(
+        &prim,
+        None,
+        std::slice::from_ref(&expected_value),
+        &[
+            BatchDim::Custom(Arc::new(left)),
+            BatchDim::Custom(Arc::new(right)),
+        ],
+        &params,
+        &provider,
+    )
+    .unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::AssertionError));
+    assert_eq!(err.to_string(), "<deferred vectorized batch_dims>");
+    assert_eq!(left_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(right_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(left_repr_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(right_repr_calls.load(Ordering::SeqCst), 0);
+    let render_error = try_vectorized_batcher_error_message(&err, &provider).unwrap_err();
+    assert_eq!(render_error.class(), SourceErrorClass::TypeError);
+    assert_eq!(render_error.message(), "custom batch dimension repr failed");
+    assert_eq!(left_repr_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(right_repr_calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]

@@ -46,6 +46,25 @@ macro_rules! batching_make_iota {
 }
 
 #[macro_export]
+macro_rules! batching_defvectorized {
+    ($prim:expr $(,)?) => {{ $crate::_src::interpreters::batching::defvectorized($prim) }};
+}
+
+#[macro_export]
+macro_rules! batching_vectorized_batcher {
+    ($prim:expr, $parent:expr, $batched_args:expr, $batch_dims:expr, $params:expr, $prov:expr $(,)?) => {{
+        $crate::_src::interpreters::batching::vectorized_batcher(
+            $prim,
+            $parent,
+            $batched_args,
+            $batch_dims,
+            $params,
+            $prov,
+        )
+    }};
+}
+
+#[macro_export]
 macro_rules! batching_batch_subtrace_2 {
     ($fun:expr, $parent:expr, $tag:expr, $axis_data:expr, $in_dims:expr, $in_vals:expr, $prov:expr $(,)?) => {{
         $crate::_src::interpreters::batching::batch_subtrace_2(
@@ -57,5 +76,6 @@ macro_rules! batching_batch_subtrace_2 {
 pub use crate::{
     batching_batch_jaxpr as batch_jaxpr, batching_batch_jaxpr_axes as batch_jaxpr_axes,
     batching_batch_subtrace as batch_subtrace, batching_batch_subtrace_2 as batch_subtrace_2,
-    batching_flatten_fun_for_vmap as flatten_fun_for_vmap, batching_make_iota as make_iota,
+    batching_defvectorized as defvectorized, batching_flatten_fun_for_vmap as flatten_fun_for_vmap,
+    batching_make_iota as make_iota, batching_vectorized_batcher as vectorized_batcher,
 };
