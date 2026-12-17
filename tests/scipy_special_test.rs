@@ -114,3 +114,78 @@ fn incomplete_gamma_and_bessel_values() {
         1e-7,
     );
 }
+
+#[test]
+fn xlogy_factorial_comb_and_entr_match_source() {
+    close(
+        f32_data(&special::xlogy(&scalar(0.0), &scalar(0.0)).unwrap())[0],
+        0.0,
+        0.0,
+    );
+    close(
+        f32_data(&special::xlogy(&scalar(1.0), &scalar(std::f32::consts::E)).unwrap())[0],
+        1.0,
+        1e-6,
+    );
+    assert!(f32_data(&special::xlogy(&scalar(0.0), &scalar(f32::NAN)).unwrap())[0].is_nan());
+    close(
+        f32_data(&special::xlog1py(&scalar(0.0), &scalar(-1.0)).unwrap())[0],
+        0.0,
+        0.0,
+    );
+
+    close(
+        f32_data(&special::factorial(&scalar(5.0), false).unwrap())[0],
+        120.0,
+        1e-4,
+    );
+    close(
+        f32_data(&special::factorial(&scalar(0.0), false).unwrap())[0],
+        1.0,
+        1e-6,
+    );
+    close(
+        f32_data(&special::factorial(&scalar(-1.0), false).unwrap())[0],
+        0.0,
+        0.0,
+    );
+    match special::factorial(&scalar(3.0), true) {
+        Ok(_) => panic!("exact factorial must be rejected"),
+        Err(err) => assert_eq!(
+            err.source_class(),
+            Some(jax::_src::core::SourceErrorClass::NotImplementedError)
+        ),
+    }
+
+    close(
+        f32_data(&special::comb(&scalar(5.0), &scalar(2.0), false).unwrap())[0],
+        10.0,
+        1e-4,
+    );
+    close(
+        f32_data(&special::comb(&scalar(5.0), &scalar(6.0), false).unwrap())[0],
+        0.0,
+        0.0,
+    );
+    close(
+        f32_data(&special::comb(&scalar(3.0), &scalar(2.0), true).unwrap())[0],
+        6.0,
+        1e-4,
+    );
+
+    close(f32_data(&special::entr(&scalar(0.0)).unwrap())[0], 0.0, 0.0);
+    close(
+        f32_data(&special::entr(&scalar(1.0)).unwrap())[0],
+        0.0,
+        1e-7,
+    );
+    close(
+        f32_data(&special::entr(&scalar(0.5)).unwrap())[0],
+        0.346_573_6,
+        1e-6,
+    );
+    assert_eq!(
+        f32_data(&special::entr(&scalar(-1.0)).unwrap())[0],
+        f32::NEG_INFINITY
+    );
+}

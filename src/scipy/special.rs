@@ -139,3 +139,107 @@ pub fn bessel_i0e(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 pub fn bessel_i1e(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     unary(x, reference::bessel_i1e)
 }
+
+// ---------------------------------------------------------------------------
+// xlogy / xlog1py / factorial / comb / entr
+// ---------------------------------------------------------------------------
+
+use crate::_src::host_array::HostScalar as Scalar;
+use crate::numpy::lax_numpy as jnp;
+
+fn f32_scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
+    Ok(Arc::new(HostArray::scalar(Scalar::F32(value)).map_err(host_error)?) as CoreIrValue)
+}
+
+fn const_like(x: &CoreIrValue, value: f32) -> Result<CoreIrValue, CoreIrError> {
+    let dtype = value_as_host_array(x)?.dtype();
+    jnp::astype(&f32_scalar(value)?, dtype)
+}
+
+fn nan_like(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    const_like(x, f32::NAN)
+}
+
+fn inf_like(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    const_like(x, f32::INFINITY)
+}
+
+/// `jax.scipy.special.xlogy`: `x * log(y)` with `xlogy(0, y) = 0`, except that
+/// a NaN `y` still propagates.
+pub fn xlogy(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let product = jnp::multiply(x, &jnp::log(y)?)?;
+    let zero_x = jnp::equal(x, &const_like(x, 0.0)?)?;
+    let nan_y = jnp::isnan(y)?;
+    let nan_case = jnp::where_(&nan_y, &nan_like(x)?, &const_like(x, 0.0)?)?;
+    jnp::where_(&zero_x, &nan_case, &product)
+}
+
+/// `jax.scipy.special.xlog1py`: `x * log1p(y)` with `xlog1py(0, y) = 0`.
+pub fn xlog1py(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let product = jnp::multiply(x, &jnp::log1p(y)?)?;
+    let zero_x = jnp::equal(x, &const_like(x, 0.0)?)?;
+    let nan_y = jnp::isnan(y)?;
+    let nan_case = jnp::where_(&nan_y, &nan_like(x)?, &const_like(x, 0.0)?)?;
+    jnp::where_(&zero_x, &nan_case, &product)
+}
+
+/// `jax.scipy.special.factorial` (`exact=True` is a `NotImplementedError`).
+pub fn factorial(n: &CoreIrValue, exact: bool) -> Result<CoreIrValue, CoreIrError> {
+    if exact {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "factorial with exact=True",
+        )));
+    }
+    let negative = jnp::less(n, &const_like(n, 0.0)?)?;
+    let zero = const_like(n, 0.0)?;
+    let one = const_like(n, 1.0)?;
+    let safe = jnp::where_(&negative, &zero, n)?;
+    let shifted = jnp::add(&safe, &one)?;
+    let result = gamma(&shifted)?;
+    jnp::where_(&negative, &zero, &result)
+}
+
+/// `jax.scipy.special.comb` (`exact` is not a JAX parameter).
+pub fn comb(
+    n: &CoreIrValue,
+    k: &CoreIrValue,
+    repetition: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    if repetition {
+        let k_zero = jnp::equal(k, &const_like(k, 0.0)?)?;
+        let n_nonneg = jnp::greater_equal(n, &const_like(n, 0.0)?)?;
+        let cond = jnp::logical_and(&k_zero, &n_nonneg)?;
+        let shifted = jnp::subtract(&jnp::add(n, k)?, &const_like(n, 1.0)?)?;
+        let result = comb(&shifted, k, false)?;
+        return jnp::where_(&cond, &const_like(n, 1.0)?, &result);
+    }
+    let zero = const_like(n, 0.0)?;
+    let one = const_like(n, 1.0)?;
+    let k_le_n = jnp::less_equal(k, n)?;
+    let n_nonneg = jnp::greater_equal(n, &zero)?;
+    let k_nonneg = jnp::greater_equal(k, &zero)?;
+    let cond = jnp::logical_and(&jnp::logical_and(&k_le_n, &n_nonneg)?, &k_nonneg)?;
+    let safe_n = jnp::where_(&cond, n, &zero)?;
+    let safe_k = jnp::where_(&cond, k, &zero)?;
+    let log_result = jnp::subtract(
+        &jnp::subtract(
+            &gammaln(&jnp::add(&safe_n, &one)?)?,
+            &gammaln(&jnp::add(&safe_k, &one)?)?,
+        )?,
+        &gammaln(&jnp::add(&jnp::subtract(&safe_n, &safe_k)?, &one)?)?,
+    )?;
+    let result = jnp::exp(&log_result)?;
+    jnp::where_(&cond, &result, &zero)
+}
+
+/// `jax.scipy.special.entr`.
+pub fn entr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let zero = const_like(x, 0.0)?;
+    let negative = jnp::less(x, &zero)?;
+    let positive = jnp::greater(x, &zero)?;
+    let neg_inf = jnp::negative(&inf_like(x)?)?;
+    let entropy = jnp::negative(&jnp::multiply(x, &jnp::log(x)?)?)?;
+    let zero_case = jnp::where_(&negative, &neg_inf, &zero)?;
+    jnp::where_(&positive, &entropy, &zero_case)
+}

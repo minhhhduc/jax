@@ -154,8 +154,11 @@ the diagnostics for invalid shapes and empty concatenation.
 ## `jax.scipy.special`
 
 `src/scipy/special.rs` exposes `gammaln`, `gamma`, `digamma`, `betaln`, `beta`,
-`betainc`, `gammainc`, `gammaincc`, `erf`, `erfc`, `erfinv`, `bessel_i0e`, and
-`bessel_i1e` over host arrays. The kernels are the translated
+`betainc`, `gammainc`, `gammaincc`, `erf`, `erfc`, `erfinv`, `bessel_i0e`,
+`bessel_i1e`, `xlogy`, `xlog1py`, `factorial`, `comb`, and `entr` over host
+arrays. `xlogy`/`xlog1py` preserve NaN propagation for a zero `x`, `factorial`
+rejects `exact=True`, and `comb` follows the source's safe-argument 0/exp(gammaln)
+construction. The kernels are the translated
 `lax_reference` implementations (the `so-special` dependency documented above);
 `gamma`/`beta` are computed as `exp` of their log forms for real operands.
 Rank-0 and rank-N inputs follow the broadcast/shape rules of the kernels.
