@@ -22,6 +22,8 @@ pub type Leaf = CoreIrValue;
 pub type PyTree = CoreIrValue;
 pub type PyTreeValue = CoreIrValue;
 
+pub type PlainFlattenMethod<T> = fn(&T) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError>;
+
 /// Built-in None node wrapper (`Arc::new(())` is also recognized as None).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct PyTreeNone;
@@ -235,8 +237,15 @@ pub trait PyTreeNodeClass: Any + Send + Sync + 'static {
 pub trait PyTreeWithKeysClass: Any + Send + Sync + 'static {
     fn tree_flatten_with_keys(&self) -> Result<(Vec<KeyLeafPair>, PyTreeAuxValue), SourceError>;
 
-    fn tree_flatten(&self) -> Option<Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError>> {
-        None
+    /// Class-level plain flatten method selected once at registration.
+    const PLAIN_TREE_FLATTEN: Option<PlainFlattenMethod<Self>> = None;
+    /// Plain flatten implementation used when [`Self::tree_flatten_method`]
+    /// returns `Some`. Implementations with no plain method need not override it.
+    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "plain PyTree flatten method is not registered",
+        ))
     }
 
     fn tree_unflatten(
@@ -1332,21 +1341,25 @@ where
         })?;
         typed.tree_flatten_with_keys()
     });
-    let flatten: FlattenFn = Arc::new(|value| {
-        let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
-            SourceError::new(
-                SourceErrorClass::TypeError,
-                "keyed pytree node class type mismatch",
-            )
-        })?;
-        match typed.tree_flatten() {
-            Some(result) => result,
-            None => {
-                let (pairs, aux) = typed.tree_flatten_with_keys()?;
+    let plain_method = T::PLAIN_TREE_FLATTEN;
+    let flatten: FlattenFn = match plain_method {
+        Some(method) => Arc::new(move |value| {
+            let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "keyed pytree node class type mismatch",
+                )
+            })?;
+            method(typed)
+        }),
+        None => {
+            let keyed_method: FlattenWithKeysFn = Arc::clone(&flatten_with_keys);
+            Arc::new(move |value| {
+                let (pairs, aux) = keyed_method(value)?;
                 Ok((pairs.into_iter().map(|(_, child)| child).collect(), aux))
-            }
+            })
         }
-    });
+    };
     let unflatten: UnflattenFn =
         Arc::new(|aux, children| Ok(Arc::new(T::tree_unflatten(aux, children)?) as PyTreeValue));
     register_pytree_node(
