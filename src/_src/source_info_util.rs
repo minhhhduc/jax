@@ -802,10 +802,15 @@ impl ExtendNameStack {
     }
 
     /// Source `__exit__`.
-    pub fn exit(&mut self) {
-        if let Some(prev) = self.prev.take() {
-            set_current(prev);
-        }
+    pub fn exit(&mut self) -> Result<(), SourceError> {
+        let prev = self.prev.as_ref().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::AttributeError,
+                "'ExtendNameStackContextManager' object has no attribute 'prev'",
+            )
+        })?;
+        set_current(prev.clone());
+        Ok(())
     }
 
     /// Source `__call__`: run `f` under a fresh manager.
@@ -817,7 +822,9 @@ impl ExtendNameStack {
         let mut manager = Self::new(self.name.clone());
         manager.enter();
         let result = f();
-        manager.exit();
+        manager
+            .exit()
+            .expect("entered ExtendNameStack manager must have previous context");
         result
     }
 }
@@ -851,10 +858,15 @@ impl SetNameStack {
     }
 
     /// Source `__exit__`.
-    pub fn exit(&mut self) {
-        if let Some(prev) = self.prev.take() {
-            set_current(prev);
-        }
+    pub fn exit(&mut self) -> Result<(), SourceError> {
+        let prev = self.prev.as_ref().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::AttributeError,
+                "'SetNameStackContextManager' object has no attribute 'prev'",
+            )
+        })?;
+        set_current(prev.clone());
+        Ok(())
     }
 
     /// Source `__call__`.
@@ -866,7 +878,9 @@ impl SetNameStack {
         let mut manager = Self::new(self.name_stack.clone());
         manager.enter();
         let result = f();
-        manager.exit();
+        manager
+            .exit()
+            .expect("entered SetNameStack manager must have previous context");
         result
     }
 }
@@ -907,10 +921,15 @@ impl TransformNameStack {
     }
 
     /// Source `__exit__`.
-    pub fn exit(&mut self) {
-        if let Some(prev) = self.prev.take() {
-            set_current(prev);
-        }
+    pub fn exit(&mut self) -> Result<(), SourceError> {
+        let prev = self.prev.as_ref().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::AttributeError,
+                "'TransformNameStackContextManager' object has no attribute 'prev'",
+            )
+        })?;
+        set_current(prev.clone());
+        Ok(())
     }
 
     /// Source `__call__`.
@@ -922,7 +941,9 @@ impl TransformNameStack {
         let mut manager = Self::new(self.name.clone());
         manager.enter();
         let result = f();
-        manager.exit();
+        manager
+            .exit()
+            .expect("entered TransformNameStack manager must have previous context");
         result
     }
 }

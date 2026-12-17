@@ -12,5 +12,5 @@ fn public_extend_facades_expose_existing_symbols() {
     let mut manager = source_info_util::set_name_stack(stack.clone());
     manager.enter();
     assert_eq!(source_info_util::current_name_stack(), stack);
-    manager.exit();
+    manager.exit().expect("exit");
 }
