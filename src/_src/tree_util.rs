@@ -1569,132 +1569,250 @@ pub type EqualityError = (KeyPath, String, String, String);
 #[derive(Debug)]
 struct EqualityLeaf;
 
-fn equality_node_label(treedef: &PyTreeDef) -> String {
-    let Some(node) = treedef.nodes.last() else {
-        return "pytree leaf".to_owned();
-    };
-    match &node.kind {
-        PyTreeNodeKind::Leaf => "pytree leaf".to_owned(),
-        PyTreeNodeKind::None => "NoneType".to_owned(),
-        PyTreeNodeKind::Tuple => "tuple".to_owned(),
-        PyTreeNodeKind::List => "list".to_owned(),
-        PyTreeNodeKind::Dict => "dict".to_owned(),
-        PyTreeNodeKind::Custom(_) => node
-            .custom_name
-            .clone()
-            .unwrap_or_else(|| "custom PyTree node".to_owned()),
-    }
+#[derive(Clone, Debug, Eq, PartialEq)]
+enum EqualityTypeKind {
+    None,
+    Tuple,
+    List,
+    Dict,
+    Custom(TypeId),
+    Leaf(TypeId),
 }
 
-fn equality_errors_rec(
-    path: &mut KeyPath,
-    tree1: &PyTreeValue,
-    tree2: &PyTreeValue,
-    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
-    errors: &mut Vec<EqualityError>,
-) -> Result<(), SourceError> {
-    let td1 = tree_structure(tree1, is_leaf)?;
-    let td2 = tree_structure(tree2, is_leaf)?;
-    if td1.is_strict_leaf() && td2.is_strict_leaf() {
-        return Ok(());
-    }
+struct EqualityTask {
+    path: KeyPath,
+    tree1: PyTreeValue,
+    tree2: PyTreeValue,
+}
 
-    let label1 = equality_node_label(&td1);
-    let label2 = equality_node_label(&td2);
-    let kind1 = td1.node_data().map(|(kind, _)| kind);
-    let kind2 = td2.node_data().map(|(kind, _)| kind);
-    if kind1 != kind2 {
-        errors.push((
-            path.clone(),
-            label1,
-            label2,
-            "their Python types differ".to_owned(),
-        ));
-        return Ok(());
-    }
+/// Lazy structural-difference iterator matching source generator evaluation.
+pub struct EqualityErrors<'a> {
+    tasks: Vec<EqualityTask>,
+    is_leaf: Option<&'a dyn Fn(&PyTreeValue) -> bool>,
+}
 
-    let (children1, metadata1) = default_registry()
-        .flatten_one_level_with_keys(tree1)?
-        .ok_or_else(|| {
-            SourceError::new(SourceErrorClass::ValueError, "can't tree-flatten leaf type")
-        })?;
-    let (children2, metadata2) = default_registry()
-        .flatten_one_level_with_keys(tree2)?
-        .ok_or_else(|| {
-            SourceError::new(SourceErrorClass::ValueError, "can't tree-flatten leaf type")
-        })?;
+impl Iterator for EqualityErrors<'_> {
+    type Item = Result<EqualityError, SourceError>;
 
-    if children1.len() != children2.len() {
-        errors.push((
-            path.clone(),
-            format!(
-                "{label1} with {} child{}",
-                children1.len(),
-                if children1.len() == 1 { "" } else { "ren" }
-            ),
-            format!(
-                "{label2} with {} child{}",
-                children2.len(),
-                if children2.len() == 1 { "" } else { "ren" }
-            ),
-            "the numbers of children do not match".to_owned(),
-        ));
-        return Ok(());
-    }
-    if metadata1 != metadata2 {
-        errors.push((
-            path.clone(),
-            format!("{label1} with pytree metadata {metadata1:?}"),
-            format!("{label2} with pytree metadata {metadata2:?}"),
-            "the pytree node metadata does not match".to_owned(),
-        ));
-        return Ok(());
-    }
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            let EqualityTask { path, tree1, tree2 } = self.tasks.pop()?;
+            let td1 = match tree_structure(&tree1, self.is_leaf) {
+                Ok(treedef) => treedef,
+                Err(error) => return Some(Err(error)),
+            };
+            let strict1 = td1.is_strict_leaf();
+            let td2 = if strict1 {
+                match tree_structure(&tree2, self.is_leaf) {
+                    Ok(treedef) => Some(treedef),
+                    Err(error) => return Some(Err(error)),
+                }
+            } else {
+                None
+            };
+            if strict1 && td2.as_ref().is_some_and(PyTreeDef::is_strict_leaf) {
+                continue;
+            }
 
-    for ((key1, child1), (key2, child2)) in children1.iter().zip(children2.iter()) {
-        if key1 != key2 {
-            errors.push((
-                path.clone(),
-                format!("{label1} with child keys"),
-                format!("{label2} with child keys"),
-                "the child keys do not match".to_owned(),
-            ));
-            return Ok(());
+            let type1 = equality_type_kind(&tree1);
+            let type2 = equality_type_kind(&tree2);
+            if type1 != type2 {
+                return Some(Ok((
+                    path,
+                    equality_type_label(&tree1, Some(&td1)),
+                    equality_type_label(&tree2, td2.as_ref()),
+                    "their Python types differ".to_owned(),
+                )));
+            }
+
+            if let (Some((name1, len1)), Some((name2, len2))) =
+                (equality_sequence_len(&tree1), equality_sequence_len(&tree2))
+            {
+                if len1 != len2 {
+                    return Some(Ok((
+                        path,
+                        format!("{name1} of length {len1}"),
+                        format!("{name2} of length {len2}"),
+                        "the lengths do not match".to_owned(),
+                    )));
+                }
+            }
+
+            let level1 = match default_registry().flatten_one_level_with_keys(&tree1) {
+                Ok(Some(level)) => level,
+                Ok(None) => {
+                    return Some(Err(SourceError::new(
+                        SourceErrorClass::ValueError,
+                        "can't tree-flatten leaf type",
+                    )));
+                }
+                Err(error) => return Some(Err(error)),
+            };
+            let level2 = match default_registry().flatten_one_level_with_keys(&tree2) {
+                Ok(Some(level)) => level,
+                Ok(None) => {
+                    return Some(Err(SourceError::new(
+                        SourceErrorClass::ValueError,
+                        "can't tree-flatten leaf type",
+                    )));
+                }
+                Err(error) => return Some(Err(error)),
+            };
+            let (children1, metadata1) = level1;
+            let (children2, metadata2) = level2;
+            let label1 = equality_type_label(&tree1, Some(&td1));
+            let label2 = equality_type_label(&tree2, td2.as_ref());
+
+            if children1.len() != children2.len() {
+                let keys1: Vec<_> = children1.iter().map(|(key, _)| key).collect();
+                let keys2: Vec<_> = children2.iter().map(|(key, _)| key).collect();
+                let mut diff = Vec::new();
+                for key in keys1.iter().chain(keys2.iter()) {
+                    if !keys1.contains(key) || !keys2.contains(key) {
+                        let rendered = equality_key_repr(key);
+                        if !diff.contains(&rendered) {
+                            diff.push(rendered);
+                        }
+                    }
+                }
+                let explanation = if diff.is_empty() {
+                    "the numbers of children do not match".to_owned()
+                } else {
+                    format!(
+                        "the numbers of children do not match, with the symmetric difference of key sets: {{{}}}",
+                        diff.join(" ")
+                    )
+                };
+                return Some(Ok((
+                    path,
+                    format!(
+                        "{label1} with {} child{}",
+                        children1.len(),
+                        if children1.len() == 1 { "" } else { "ren" }
+                    ),
+                    format!(
+                        "{label2} with {} child{}",
+                        children2.len(),
+                        if children2.len() == 1 { "" } else { "ren" }
+                    ),
+                    explanation,
+                )));
+            }
+            if metadata1 != metadata2 {
+                return Some(Ok((
+                    path,
+                    format!("{label1} with pytree metadata {}", metadata1.repr_str()),
+                    format!("{label2} with pytree metadata {}", metadata2.repr_str()),
+                    "the pytree node metadata does not match".to_owned(),
+                )));
+            }
+            let keys1: Vec<_> = children1.iter().map(|(key, _)| key).collect();
+            let keys2: Vec<_> = children2.iter().map(|(key, _)| key).collect();
+            if keys1 != keys2 {
+                return Some(Err(SourceError::new(
+                    SourceErrorClass::AssertionError,
+                    format!("equal pytree nodes gave different tree keys: {keys1:?} and {keys2:?}"),
+                )));
+            }
+            for ((key, child1), (_, child2)) in children1.into_iter().zip(children2).rev() {
+                let mut child_path = path.clone();
+                child_path.push(key);
+                self.tasks.push(EqualityTask {
+                    path: child_path,
+                    tree1: child1,
+                    tree2: child2,
+                });
+            }
         }
-        path.push(key1.clone());
-        equality_errors_rec(path, child1, child2, is_leaf, errors)?;
-        path.pop();
     }
-    Ok(())
 }
 
-/// Describe structural differences between two Rust PyTrees.
-pub fn equality_errors(
+fn equality_type_kind(value: &PyTreeValue) -> EqualityTypeKind {
+    let any = &**value as &dyn Any;
+    if any.is::<PyTreeNone>() || any.is::<()>() {
+        EqualityTypeKind::None
+    } else if any.is::<PyTreeTuple>() || any.is::<JaxprTuple>() {
+        EqualityTypeKind::Tuple
+    } else if any.is::<PyTreeList>() || any.is::<Vec<PyTreeValue>>() {
+        EqualityTypeKind::List
+    } else if any.is::<PyTreeDict>() || any.is::<IndexMap<String, PyTreeValue>>() {
+        EqualityTypeKind::Dict
+    } else if default_registry().is_node(any.type_id()) {
+        EqualityTypeKind::Custom(any.type_id())
+    } else {
+        EqualityTypeKind::Leaf(any.type_id())
+    }
+}
+
+fn equality_type_label(value: &PyTreeValue, treedef: Option<&PyTreeDef>) -> String {
+    match equality_type_kind(value) {
+        EqualityTypeKind::None => "<class 'NoneType'>".to_owned(),
+        EqualityTypeKind::Tuple => "<class 'tuple'>".to_owned(),
+        EqualityTypeKind::List => "<class 'list'>".to_owned(),
+        EqualityTypeKind::Dict => "<class 'dict'>".to_owned(),
+        EqualityTypeKind::Custom(_) => format!(
+            "<class '{}'>",
+            treedef
+                .and_then(|td| td.nodes.last())
+                .and_then(|node| node.custom_name.as_deref())
+                .unwrap_or("custom PyTree node")
+        ),
+        EqualityTypeKind::Leaf(_) => format!(
+            "<class '{}'>",
+            std::any::type_name_of_val(&**value as &dyn Any)
+        ),
+    }
+}
+
+fn equality_sequence_len(value: &PyTreeValue) -> Option<(&'static str, usize)> {
+    let any = &**value as &dyn Any;
+    if let Some(tuple) = any.downcast_ref::<PyTreeTuple>() {
+        Some(("tuple", tuple.0.len()))
+    } else if let Some(tuple) = any.downcast_ref::<JaxprTuple>() {
+        Some(("tuple", tuple.items().len()))
+    } else if let Some(list) = any.downcast_ref::<PyTreeList>() {
+        Some(("list", list.0.len()))
+    } else {
+        any.downcast_ref::<Vec<PyTreeValue>>()
+            .map(|list| ("list", list.len()))
+    }
+}
+
+fn equality_key_repr(key: &KeyEntry) -> String {
+    match key {
+        KeyEntry::Dict(key) => python_repr(&key.key),
+        KeyEntry::Sequence(key) => key.idx.to_string(),
+        KeyEntry::GetAttr(key) => python_repr(&key.name),
+        KeyEntry::FlattenedIndex(key) => key.key.to_string(),
+        KeyEntry::Custom(key) => key.clone(),
+    }
+}
+
+/// Lazily describe structural differences between two Rust PyTrees.
+pub fn equality_errors<'a>(
     tree1: &PyTreeValue,
     tree2: &PyTreeValue,
-    is_leaf: Option<&dyn Fn(&PyTreeValue) -> bool>,
-) -> Result<Vec<EqualityError>, SourceError> {
-    let mut errors = Vec::new();
-    equality_errors_rec(&mut Vec::new(), tree1, tree2, is_leaf, &mut errors)?;
-    Ok(errors)
+    is_leaf: Option<&'a dyn Fn(&PyTreeValue) -> bool>,
+) -> EqualityErrors<'a> {
+    EqualityErrors {
+        tasks: vec![EqualityTask {
+            path: Vec::new(),
+            tree1: Arc::clone(tree1),
+            tree2: Arc::clone(tree2),
+        }],
+        is_leaf,
+    }
 }
 
-/// Describe structural differences between two treedefs using synthetic leaves.
+/// Eagerly unflatten treedefs, then lazily describe their differences.
 pub fn equality_errors_pytreedef(
     tree1: &PyTreeDef,
     tree2: &PyTreeDef,
-) -> Result<Vec<EqualityError>, SourceError> {
-    let tree1 = tree1.unflatten(
-        (0..tree1.num_leaves())
-            .map(|_| Arc::new(EqualityLeaf) as PyTreeValue)
-            .collect(),
-    )?;
-    let tree2 = tree2.unflatten(
-        (0..tree2.num_leaves())
-            .map(|_| Arc::new(EqualityLeaf) as PyTreeValue)
-            .collect(),
-    )?;
-    equality_errors(&tree1, &tree2, None)
+) -> Result<EqualityErrors<'static>, SourceError> {
+    let leaf = Arc::new(EqualityLeaf) as PyTreeValue;
+    let tree1 = tree1.unflatten(vec![Arc::clone(&leaf); tree1.num_leaves()])?;
+    let tree2 = tree2.unflatten(vec![Arc::clone(&leaf); tree2.num_leaves()])?;
+    Ok(equality_errors(&tree1, &tree2, None))
 }
 pub fn tree_broadcast(
     prefix_tree: &PyTreeValue,

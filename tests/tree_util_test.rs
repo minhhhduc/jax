@@ -410,7 +410,7 @@ fn custom_registration_static_key_paths_debug_info_tree_module_and_macros() {
 }
 
 #[test]
-fn equality_errors_report_first_structural_difference_and_macros_match() {
+fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
     let left = val(PyTreeTuple(vec![
         val(1_i32),
         val(PyTreeList(vec![val(2_i32)])),
@@ -420,28 +420,94 @@ fn equality_errors_report_first_structural_difference_and_macros_match() {
         val(PyTreeList(vec![val(2_i32), val(3_i32)])),
     ]));
 
-    let direct: Vec<EqualityError> = equality_errors(&left, &right, None).unwrap();
+    let direct: Vec<EqualityError> = equality_errors(&left, &right, None)
+        .collect::<Result<_, _>>()
+        .unwrap();
     assert_eq!(direct.len(), 1);
     assert_eq!(
         direct[0].0,
         vec![KeyEntry::Sequence(SequenceKey { idx: 1 })]
     );
-    assert_eq!(direct[0].3, "the numbers of children do not match");
-    let via_macro = jax::macros::_src::tree_util::equality_errors!(&left, &right).unwrap();
+    assert_eq!(direct[0].1, "list of length 1");
+    assert_eq!(direct[0].2, "list of length 2");
+    assert_eq!(direct[0].3, "the lengths do not match");
+    let via_macro = jax::macros::_src::tree_util::equality_errors!(&left, &right)
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
     assert_eq!(via_macro, direct);
+
+    // The source checks list length before the root flatten call and uses the
+    // source-shaped length diagnostic.
+    let short = val(PyTreeList(vec![val(1_i32)]));
+    let long = val(PyTreeList(vec![val(1_i32), val(2_i32)]));
+    let length_error = equality_errors(&short, &long, None)
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(length_error.0, Vec::<KeyEntry>::new());
+    assert_eq!(length_error.1, "list of length 1");
+    assert_eq!(length_error.2, "list of length 2");
+    assert_eq!(length_error.3, "the lengths do not match");
+
+    // No tree2 structure callback is evaluated while tree1 has a non-leaf
+    // structure and its raw type already differs.
+    let calls = std::cell::Cell::new(0);
+    let callback = |value: &PyTreeValue| {
+        calls.set(calls.get() + 1);
+        assert!(!(&**value as &dyn std::any::Any).is::<PyTreeTuple>());
+        false
+    };
+    let mut lazy = equality_errors(&short, &val(PyTreeTuple(vec![val(1_i32)])), Some(&callback));
+    assert_eq!(calls.get(), 0);
+    let type_error = lazy.next().unwrap().unwrap();
+    assert_eq!(type_error.3, "their Python types differ");
+    assert!(calls.get() > 0);
 
     let left_td = tree_structure(&left, None).unwrap();
     let right_td = tree_structure(&right, None).unwrap();
-    let from_treedef = equality_errors_pytreedef(&left_td, &right_td).unwrap();
+    let from_treedef = equality_errors_pytreedef(&left_td, &right_td)
+        .unwrap()
+        .collect::<Result<Vec<_>, _>>()
+        .unwrap();
     let from_treedef_macro =
-        jax::macros::_src::tree_util::equality_errors_pytreedef!(&left_td, &right_td).unwrap();
+        jax::macros::_src::tree_util::equality_errors_pytreedef!(&left_td, &right_td)
+            .unwrap()
+            .collect::<Result<Vec<_>, _>>()
+            .unwrap();
     assert_eq!(from_treedef_macro, from_treedef);
     assert_eq!(from_treedef.len(), 1);
 
-    let leaf = |value: &PyTreeValue| (&**value as &dyn std::any::Any).is::<PyTreeList>();
-    assert!(
-        equality_errors(&left, &left, Some(&leaf))
-            .unwrap()
-            .is_empty()
+    #[derive(Clone, Debug)]
+    struct KeyedNode {
+        key: String,
+        value: i32,
+    }
+    register_pytree_with_keys(
+        TypeId::of::<KeyedNode>(),
+        "KeyedNode",
+        Arc::new(|value| {
+            let node = (&**value as &dyn std::any::Any)
+                .downcast_ref::<KeyedNode>()
+                .unwrap();
+            Ok((
+                vec![(KeyEntry::Custom(node.key.clone()), val(node.value))],
+                PyTreeAuxValue::none(),
+            ))
+        }),
+        Arc::new(|_, children| Ok(children.into_iter().next().unwrap())),
+        None,
     );
+    let keyed_left = val(KeyedNode {
+        key: "left".to_owned(),
+        value: 1,
+    });
+    let keyed_right = val(KeyedNode {
+        key: "right".to_owned(),
+        value: 1,
+    });
+    let key_error = equality_errors(&keyed_left, &keyed_right, None)
+        .next()
+        .unwrap()
+        .unwrap_err();
+    assert_eq!(key_error.class, SourceErrorClass::AssertionError);
 }
