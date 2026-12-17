@@ -2171,3 +2171,18 @@ pub fn ragged_dot(
     }
     Ok(out)
 }
+
+/// Source `ndtr` (standard normal CDF).
+pub fn ndtr(x: &HostArray) -> Result<HostArray, HostArrayError> {
+    special_unary(x, so_special::norm_cdf)
+}
+
+/// Source `log_ndtr`.
+pub fn log_ndtr(x: &HostArray) -> Result<HostArray, HostArrayError> {
+    special_unary(x, so_special::log_ndtr)
+}
+
+/// Source `ndtri` (inverse standard normal CDF).
+pub fn ndtri(x: &HostArray) -> Result<HostArray, HostArrayError> {
+    special_unary(x, so_special::norm_ppf)
+}

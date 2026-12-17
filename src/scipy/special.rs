@@ -48,6 +48,21 @@ pub fn digamma(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     unary(x, reference::digamma)
 }
 
+/// `jax.scipy.special.ndtr`.
+pub fn ndtr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    unary(x, reference::ndtr)
+}
+
+/// `jax.scipy.special.log_ndtr`.
+pub fn log_ndtr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    unary(x, reference::log_ndtr)
+}
+
+/// `jax.scipy.special.ndtri`.
+pub fn ndtri(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    unary(x, reference::ndtri)
+}
+
 /// `jax.scipy.special.erf`.
 pub fn erf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     unary(x, reference::erf)

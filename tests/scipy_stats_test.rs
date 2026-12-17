@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
-use jax::scipy::stats::bernoulli;
+use jax::scipy::stats::{bernoulli, norm};
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
     Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
@@ -23,6 +23,13 @@ fn f32_data(value: &CoreIrValue) -> Vec<f32> {
         HostStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
     }
+}
+
+fn close(actual: f32, expected: f32, tolerance: f32) {
+    assert!(
+        (actual - expected).abs() <= tolerance,
+        "{actual} != {expected} (tolerance {tolerance})"
+    );
 }
 
 #[test]
@@ -65,4 +72,34 @@ fn cdf_and_ppf_cover_bounds_and_invalid_parameters() {
     let ppf = f32_data(&bernoulli::ppf(&q, &p).unwrap());
     assert_eq!(ppf[..5], [0.0, 0.0, 0.0, 1.0, 1.0]);
     assert!(ppf[5].is_nan());
+}
+
+#[test]
+fn norm_distribution_functions_match_reference_values() {
+    let zero = scalar(0.0);
+    let one = scalar(1.0);
+    let pdf = f32_data(&norm::pdf(&zero, &zero, &one).unwrap())[0];
+    let expected = 1.0 / std::f32::consts::TAU.sqrt();
+    close(pdf, expected, 1e-6);
+    let logpdf = f32_data(&norm::logpdf(&zero, &zero, &one).unwrap())[0];
+    close(logpdf, expected.ln(), 1e-6);
+
+    let x = arr(vec![0.0, 1.96]);
+    let cdf = f32_data(&norm::cdf(&x, &zero, &one).unwrap());
+    close(cdf[0], 0.5, 1e-6);
+    close(cdf[1], 0.975_002_1, 1e-6);
+
+    let ppf = f32_data(&norm::ppf(&scalar(0.975), &zero, &one).unwrap())[0];
+    close(ppf, 1.959_964, 1e-4);
+
+    let sf = f32_data(&norm::sf(&arr(vec![1.96]), &zero, &one).unwrap())[0];
+    close(sf, 0.024_997_9, 1e-6);
+    let logsf = f32_data(&norm::logsf(&arr(vec![1.96]), &zero, &one).unwrap())[0];
+    close(logsf, 0.024_997_9_f32.ln(), 1e-5);
+    let isf = f32_data(&norm::isf(&scalar(0.025), &zero, &one).unwrap())[0];
+    close(isf, 1.959_964, 1e-4);
+
+    // log_ndtr keeps extreme tail values finite.
+    let tail = f32_data(&norm::logcdf(&scalar(-10.0), &zero, &one).unwrap())[0];
+    assert!(tail.is_finite() && tail < -40.0, "tail was {tail}");
 }
