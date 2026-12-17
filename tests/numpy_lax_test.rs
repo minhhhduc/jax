@@ -478,3 +478,32 @@ fn cumulative_sums_and_products_scan_each_axis() {
     let err = jnp::cumsum(&vector, Some(2), None).unwrap_err();
     assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
 }
+
+#[test]
+fn atleast_and_stack_helpers_promote_shapes() {
+    let scalar = arr(&[], vec![3.0]);
+    assert_eq!(host(&jnp::atleast_1d(&scalar).unwrap()).shape(), &[1]);
+    assert_eq!(host(&jnp::atleast_2d(&scalar).unwrap()).shape(), &[1, 1]);
+    assert_eq!(host(&jnp::atleast_3d(&scalar).unwrap()).shape(), &[1, 1, 1]);
+
+    let vector = arr(&[3], vec![1.0, 2.0, 3.0]);
+    assert_eq!(host(&jnp::atleast_2d(&vector).unwrap()).shape(), &[1, 3]);
+    assert_eq!(host(&jnp::atleast_3d(&vector).unwrap()).shape(), &[1, 3, 1]);
+
+    let matrix = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(host(&jnp::atleast_3d(&matrix).unwrap()).shape(), &[2, 2, 1]);
+
+    let h_vector = jnp::hstack(&[arr(&[2], vec![1.0, 2.0]), arr(&[2], vec![3.0, 4.0])]).unwrap();
+    assert_eq!(host(&h_vector).shape(), &[4]);
+    close(&f32_data(&h_vector), &[1.0, 2.0, 3.0, 4.0]);
+
+    let h_matrix = jnp::hstack(&[matrix.clone(), matrix.clone()]).unwrap();
+    assert_eq!(host(&h_matrix).shape(), &[2, 4]);
+
+    let v_matrix = jnp::vstack(&[arr(&[2], vec![1.0, 2.0]), arr(&[2], vec![3.0, 4.0])]).unwrap();
+    assert_eq!(host(&v_matrix).shape(), &[2, 2]);
+    close(&f32_data(&v_matrix), &[1.0, 2.0, 3.0, 4.0]);
+
+    let err = jnp::vstack(&[]).unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+}

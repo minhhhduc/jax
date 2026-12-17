@@ -774,3 +774,70 @@ pub fn cumprod(
 ) -> Result<CoreIrValue, CoreIrError> {
     cumulative(x, axis, dtype, crate::_src::host_array::CumulativeOp::Prod)
 }
+
+/// `jnp.atleast_1d`.
+pub fn atleast_1d(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    if host_shape(x)?.is_empty() {
+        reshape(x, &[1])
+    } else {
+        Ok(x.clone())
+    }
+}
+
+/// `jnp.atleast_2d`.
+pub fn atleast_2d(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    match shape.len() {
+        0 => reshape(x, &[1, 1]),
+        1 => reshape(x, &[1, shape[0] as isize]),
+        _ => Ok(x.clone()),
+    }
+}
+
+/// `jnp.atleast_3d`.
+pub fn atleast_3d(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    match shape.len() {
+        0 => reshape(x, &[1, 1, 1]),
+        1 => reshape(x, &[1, shape[0] as isize, 1]),
+        2 => reshape(x, &[shape[0] as isize, shape[1] as isize, 1]),
+        _ => Ok(x.clone()),
+    }
+}
+
+/// `jnp.hstack`: 1-D inputs concatenate along 0, higher ranks along 1.
+pub fn hstack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
+    if arrays.is_empty() {
+        return Err(shape_error(
+            "hstack requires a non-empty sequence of arrays",
+        ));
+    }
+    let mut promoted = Vec::with_capacity(arrays.len());
+    let mut rank = 1usize;
+    for array in arrays {
+        let value = atleast_1d(array)?;
+        rank = rank.max(host_shape(&value)?.len());
+        promoted.push(value);
+    }
+    let axis = if rank == 1 { 0 } else { 1 } as isize;
+    if rank > 1 {
+        for value in &mut promoted {
+            let shape = host_shape(value)?;
+            if shape.len() == 1 {
+                *value = expand_dims(value, 0)?;
+            }
+        }
+    }
+    concatenate(&promoted, axis)
+}
+
+/// `jnp.vstack`: promote to 2-D and concatenate along axis 0.
+pub fn vstack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
+    if arrays.is_empty() {
+        return Err(shape_error(
+            "vstack requires a non-empty sequence of arrays",
+        ));
+    }
+    let promoted: Vec<CoreIrValue> = arrays.iter().map(atleast_2d).collect::<Result<_, _>>()?;
+    concatenate(&promoted, 0)
+}
