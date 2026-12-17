@@ -1304,7 +1304,7 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     .expect_err("a promotion StrEnum is invalid for ExplicitX64Mode");
     assert_eq!(
         explicit_from_promotion.message,
-        "'standard' is not a valid ExplicitX64Mode"
+        "<NumpyDtypePromotion.STANDARD: 'standard'> is not a valid ExplicitX64Mode"
     );
 
     let (mesh_context_id, compute_context_id, metadata_context_id, pallas_context_id) = provider
@@ -1630,8 +1630,9 @@ fn native_legacy_str_enum_uses_string_constructor_semantics() {
     let legacy = NativeConfigValue::from(LegacyPrngKeyState::WARN);
     assert_eq!(LegacyPrngKeyState::ALLOW.value(), "allow");
     assert_eq!(LegacyPrngKeyState::WARN.name(), "WARN");
+    assert_eq!(LegacyPrngKeyState::ERROR.to_string(), "error");
     assert_eq!(
-        LegacyPrngKeyState::ERROR.display(),
+        LegacyPrngKeyState::ERROR.repr(),
         "<LegacyPrngKeyState.ERROR: 'error'>"
     );
 
@@ -1672,6 +1673,20 @@ fn native_legacy_str_enum_uses_string_constructor_semantics() {
         "<NumpyDtypePromotion.STANDARD: 'standard'> is not a valid LegacyPrngKeyState"
     );
     assert!(std::error::Error::source(&wrong).is_none());
+
+    let wrong_numpy = enum_state_parser::<ConfigNativeProvider, NumpyDtypePromotion>(
+        NativeConfigValue::from(LegacyPrngKeyState::WARN),
+    )
+    .expect_err("a Legacy StrEnum member must preserve repr for Numpy errors");
+    assert_eq!(
+        wrong_numpy.source_class(),
+        Some(SourceErrorClass::ValueError)
+    );
+    assert_eq!(
+        wrong_numpy.message,
+        "<LegacyPrngKeyState.WARN: 'warn'> is not a valid NumpyDtypePromotion"
+    );
+    assert!(std::error::Error::source(&wrong_numpy).is_none());
 
     let _ = provider;
 }

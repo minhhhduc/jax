@@ -2828,6 +2828,15 @@ impl SourceEnum for ExplicitX64Mode {
             ))),
         }
     }
+
+    fn from_source_str_with_repr(value: &str, repr: &str) -> Result<Self, ConfigParseError> {
+        Self::from_source_str(value).map_err(|_| {
+            ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!("{repr} is not a valid ExplicitX64Mode"),
+            )
+        })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -2858,12 +2867,18 @@ impl LegacyPrngKeyState {
         }
     }
 
-    pub const fn display(self) -> &'static str {
+    pub const fn repr(self) -> &'static str {
         match self {
             Self::Allow => "<LegacyPrngKeyState.ALLOW: 'allow'>",
             Self::Warn => "<LegacyPrngKeyState.WARN: 'warn'>",
             Self::Error => "<LegacyPrngKeyState.ERROR: 'error'>",
         }
+    }
+}
+
+impl fmt::Display for LegacyPrngKeyState {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.value())
     }
 }
 
@@ -2907,6 +2922,15 @@ impl SourceEnum for NumpyDtypePromotion {
                 python_repr(value)
             ))),
         }
+    }
+
+    fn from_source_str_with_repr(value: &str, repr: &str) -> Result<Self, ConfigParseError> {
+        Self::from_source_str(value).map_err(|_| {
+            ConfigParseError::with_class(
+                SourceErrorClass::ValueError,
+                format!("{repr} is not a valid NumpyDtypePromotion"),
+            )
+        })
     }
 }
 

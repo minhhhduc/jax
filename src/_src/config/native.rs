@@ -49,7 +49,7 @@ fn promotion_member_repr(value: NumpyDtypePromotion) -> String {
 }
 
 fn legacy_member_repr(value: LegacyPrngKeyState) -> String {
-    value.display().to_owned()
+    value.repr().to_owned()
 }
 fn tuple_element_repr(value: &CoreIrValue) -> Result<String, ConfigParseError> {
     let value = &**value as &dyn Any;
