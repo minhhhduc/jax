@@ -463,6 +463,15 @@ fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
     assert_eq!(type_error.3, "their Python types differ");
     assert!(calls.get() > 0);
 
+    let leaf_td = tree_structure(&val(7_i32), None).unwrap();
+    let list_td = tree_structure(&val(PyTreeList(vec![val(7_i32)])), None).unwrap();
+    let leaf_vs_list = equality_errors_pytreedef(&leaf_td, &list_td)
+        .unwrap()
+        .next()
+        .unwrap()
+        .unwrap();
+    assert_eq!(leaf_vs_list.1, "pytree leaf");
+    assert_eq!(leaf_vs_list.2, "<class 'list'>");
     #[derive(Clone, Debug)]
     struct FailNode;
     let flatten_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));

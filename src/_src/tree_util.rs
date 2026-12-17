@@ -1740,18 +1740,26 @@ fn equality_type_kind(value: &PyTreeValue) -> EqualityTypeKind {
 }
 
 fn equality_type_label(value: &PyTreeValue, treedef: Option<&PyTreeDef>) -> String {
+    if (&**value as &dyn Any).is::<EqualityLeaf>() {
+        return "pytree leaf".to_owned();
+    }
     match equality_type_kind(value) {
         EqualityTypeKind::None => "<class 'NoneType'>".to_owned(),
         EqualityTypeKind::Tuple => "<class 'tuple'>".to_owned(),
         EqualityTypeKind::List => "<class 'list'>".to_owned(),
         EqualityTypeKind::Dict => "<class 'dict'>".to_owned(),
-        EqualityTypeKind::Custom(_) => format!(
-            "<class '{}'>",
-            treedef
+        EqualityTypeKind::Custom(type_id) => {
+            let name = treedef
                 .and_then(|td| td.nodes.last())
-                .and_then(|node| node.custom_name.as_deref())
-                .unwrap_or("custom PyTree node")
-        ),
+                .and_then(|node| node.custom_name.clone())
+                .or_else(|| {
+                    default_registry()
+                        .custom_registration(type_id)
+                        .map(|reg| reg.type_name)
+                })
+                .unwrap_or_else(|| "custom PyTree node".to_owned());
+            format!("<class '{name}'>")
+        }
         EqualityTypeKind::Leaf(_) => format!(
             "<class '{}'>",
             std::any::type_name_of_val(&**value as &dyn Any)
@@ -1784,7 +1792,10 @@ fn equality_key_repr(key: &KeyEntry) -> String {
 }
 
 fn equality_child_keys(value: &PyTreeValue) -> Result<Vec<KeyEntry>, SourceError> {
-    let _ = tree_structure(value, None)?;
+    let treedef = tree_structure(value, None)?;
+    if treedef.is_strict_leaf() {
+        return Err(SourceError::new(SourceErrorClass::AssertionError, ""));
+    }
     let (pairs, _) = flatten_one_level_with_keys(value)?;
     Ok(pairs.into_iter().map(|(key, _)| key).collect())
 }
