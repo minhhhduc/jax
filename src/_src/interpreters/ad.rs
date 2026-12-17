@@ -929,7 +929,9 @@ pub fn defbilinear(
     );
 }
 
-fn fancy_bilinear_transpose(
+/// Standard fancy bilinear transpose (`ad.fancy_bilinear_transpose`): accumulates
+/// the picked-side cotangent into the live `GradAccum`.
+pub fn fancy_bilinear_transpose(
     lhs_rule: &BilinearTransposeSideRule,
     rhs_rule: &BilinearTransposeSideRule,
     cotangent: CoreIrValue,
@@ -961,7 +963,9 @@ fn fancy_bilinear_transpose(
     Ok(())
 }
 
-fn bilinear_transpose(
+/// Standard bilinear transpose (`ad.bilinear_transpose`) returning per-argument
+/// cotangents with `None` on the defined primal side.
+pub fn bilinear_transpose(
     lhs_rule: &BilinearTransposeSideRule,
     rhs_rule: &BilinearTransposeSideRule,
     cotangent: CoreIrValue,
@@ -2563,6 +2567,179 @@ where
     }
 
     Ok((out_primals, out_tangents))
+}
+
+/// Flattened outputs of the callable traced by [`linearize`].
+///
+/// Tree structure is handled by the caller; `aux` is populated only when
+/// `has_aux` is requested.
+pub struct LinearizeCallOutput {
+    pub outputs: Vec<CoreIrValue>,
+    pub aux: Vec<CoreIrValue>,
+}
+
+/// Result of [`linearize`], mirroring `ad.linearize`'s return tuple.
+///
+/// `jaxpr` is the open tangent jaxpr whose leading invars bind `consts`
+/// (as in upstream `_lift_linearized`, which calls `eval_jaxpr(jaxpr, consts,
+/// *tangents, *sres)`).
+pub struct LinearizeResult {
+    pub out_primals: Vec<CoreIrValue>,
+    pub out_zeros: Vec<bool>,
+    pub jaxpr: Jaxpr,
+    pub consts: Vec<CoreIrValue>,
+    pub structured_residuals: Vec<CoreIrValue>,
+    pub auxs: Vec<CoreIrValue>,
+}
+
+/// Primal-linearize a callable at `primals`, translating `ad.linearize`.
+///
+/// Traces `traceable` with a `LinearizeTrace` over a dynamic tangent trace,
+/// returning the primal outputs, per-output zero flags, the tangent jaxpr and
+/// its consts, the structured residuals captured by ambient effects, and any
+/// flattened aux outputs.
+pub fn linearize<F>(
+    traceable: F,
+    parent_trace: Option<&CoreIrValue>,
+    primals: &[CoreIrValue],
+    has_aux: bool,
+    is_vjp: bool,
+    in_nzs: Option<&[bool]>,
+    provider: &dyn AdProvider,
+) -> Result<LinearizeResult, JaxprError>
+where
+    F: FnOnce(
+        &TraceRef<LinearizeTrace>,
+        &[CoreIrValue],
+    ) -> Result<LinearizeCallOutput, CoreIrError>,
+{
+    ensure_ad_builtin_rules();
+    let nzs: Vec<bool> = match in_nzs {
+        None => vec![true; primals.len()],
+        Some(flags) if flags.len() == primals.len() => flags.to_vec(),
+        Some(flags) => {
+            return Err(JaxprError::Core(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::AssertionError,
+                format!(
+                    "linearize in_nzs length {} does not match {} primals",
+                    flags.len(),
+                    primals.len()
+                ),
+            ))));
+        }
+    };
+    let src = provider.current_source_info();
+    let dbg = DebugInfo::new("linearize", "<linearize>", None, ResultPaths::Unknown);
+    let tangent_trace =
+        DynamicJaxprTrace::new(Some(dbg.clone().with_unknown_names()), None, false, true);
+    let lin_trace = LinearizeTrace::new(parent_trace.cloned(), tangent_trace.clone(), is_vjp);
+
+    let mut tracers = Vec::with_capacity(primals.len());
+    for (p, nz) in primals.iter().zip(nzs.iter()) {
+        let mut tangent = if *nz {
+            let tangent_aval = typeof_core(provider, p)
+                .map_err(JaxprError::Core)?
+                .to_tangent_aval()
+                .map_err(JaxprError::Core)?;
+            Arc::new(partial_eval::dynamic_new_arg(
+                &tangent_trace,
+                tangent_aval,
+                src.clone(),
+            )) as CoreIrValue
+        } else {
+            p2tz_core(p, provider).map_err(JaxprError::Core)?
+        };
+        if *nz {
+            let tangent_aval = typeof_core(provider, &tangent).map_err(JaxprError::Core)?;
+            if is_zero(&tangent) || provider.is_float0(&tangent_aval) {
+                tangent = p2tz_core(p, provider).map_err(JaxprError::Core)?;
+            }
+        }
+        let tracer = LinearizeTracer::new(&lin_trace, Arc::clone(p), tangent, provider)
+            .map_err(JaxprError::Core)?;
+        tracers.push(tracer.full_lower());
+    }
+
+    let call = traceable(&lin_trace, &tracers).map_err(JaxprError::Core)?;
+    if !has_aux && !call.aux.is_empty() {
+        return Err(JaxprError::Core(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            "linearize callable returned aux output but has_aux is false",
+        ))));
+    }
+
+    let owner = lin_trace.owner();
+    let mut out_primals = Vec::with_capacity(call.outputs.len());
+    let mut out_tangents = Vec::with_capacity(call.outputs.len());
+    for val in &call.outputs {
+        let (p, t) = owner
+            .to_primal_tangent_pair(val, provider)
+            .map_err(JaxprError::Core)?;
+        out_primals.push(p);
+        out_tangents.push(t);
+    }
+    let structured_residuals = owner.structured_residuals();
+
+    let out_zeros: Vec<bool> = out_tangents.iter().map(is_zero).collect();
+    let mut nz_tangent_tracers = Vec::new();
+    for (t, zero) in out_tangents.iter().zip(out_zeros.iter()) {
+        if !*zero {
+            nz_tangent_tracers.push(
+                partial_eval::dynamic_to_jaxpr_tracer(
+                    &tangent_trace,
+                    DynamicJaxprValue::Known(Arc::clone(t)),
+                    src.clone(),
+                    provider,
+                )
+                .map_err(JaxprError::Core)?,
+            );
+        }
+    }
+
+    let (tangent_jaxpr_raw, tangent_consts_raw) =
+        tangent_trace
+            .owner()
+            .to_jaxpr(&nz_tangent_tracers, dbg.with_unknown_names(), provider)?;
+    tangent_trace.owner().invalidate();
+    let (jaxpr, consts) = dce_consts(&tangent_jaxpr_raw, &tangent_consts_raw, provider)?;
+
+    Ok(LinearizeResult {
+        out_primals,
+        out_zeros,
+        jaxpr,
+        consts,
+        structured_residuals,
+        auxs: call
+            .aux
+            .iter()
+            .map(|aux| strip_tracer(lin_trace.owner().tag(), aux))
+            .collect(),
+    })
+}
+
+/// Source `ad.identity`: returns its argument unchanged.
+pub fn identity(x: CoreIrValue) -> CoreIrValue {
+    x
+}
+
+/// Source `_strip_tracer`: replace linearize tracers from `tag` with their
+/// primal inside auxiliary outputs.
+pub fn strip_tracer(tag: &TraceTag, x: &CoreIrValue) -> CoreIrValue {
+    if let Some(tracer) = (&**x as &dyn Any).downcast_ref::<LinearizeTracer>()
+        && tracer.trace.owner().tag().same_identity(tag)
+    {
+        return Arc::clone(&tracer.primal);
+    }
+    Arc::clone(x)
+}
+
+/// `custom_lin`'s implementation: forward-mode autodiff through a
+/// `custom_vjp` function is a `TypeError`.
+pub fn raise_custom_vjp_error_on_jvp() -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::TypeError,
+        "can't apply forward-mode autodiff (jvp) to a custom_vjp function.",
+    ))
 }
 
 /// Trace forward-mode JVP of `jaxpr` into a closed JVP `Jaxpr`, returning

@@ -12,10 +12,11 @@ use jax::_src::core::{
 };
 use jax::_src::effects::Effects;
 use jax::_src::interpreters::ad::{
-    AdProvider, CustomLinBwd, CustomVJPException, GradAccum, UndefinedPrimal, backward_pass,
-    backward_pass3, bind_primitive_with_parent, call_transpose, custom_lin_p, defbilinear, defjvp,
-    defjvp_zero, defjvp2, deflinear, deflinear2, get_primitive_transpose, is_undefined_primal, jvp,
-    jvp_process_primitive, linearize_jaxpr, register_fancy_transpose, vjp_node,
+    AdProvider, CustomLinBwd, CustomVJPException, GradAccum, LinearizeCallOutput, UndefinedPrimal,
+    backward_pass, backward_pass3, bind_primitive_with_parent, call_transpose, custom_lin_p,
+    defbilinear, defjvp, defjvp_zero, defjvp2, deflinear, deflinear2, get_primitive_transpose,
+    identity, is_undefined_primal, jvp, jvp_process_primitive, linearize, linearize_jaxpr,
+    linearize_process_primitive, raise_custom_vjp_error_on_jvp, register_fancy_transpose, vjp_node,
 };
 use jax::_src::interpreters::partial_eval::{PartialEvalRuntime, PartialEvalValueProvider};
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
@@ -888,5 +889,122 @@ fn custom_lin_fancy_transpose_logs_and_errors_work() {
         CustomVJPException::new()
             .to_string()
             .contains("closed-over value")
+    );
+}
+
+#[test]
+fn linearize_returns_primals_zeros_jaxpr_and_consts() {
+    let (p, prov) = setup_math_prims();
+    let empty = JaxprParams::default();
+
+    // f(x) = sin(x) at x = 3: primal sin(3), tangent dx -> cos(3) * dx.
+    let lin = linearize(
+        |trace, args| {
+            let out = linearize_process_primitive(
+                trace,
+                &PrimitiveRef::from(&p.sin),
+                &[Arc::clone(&args[0])],
+                &empty,
+                &prov,
+            )?
+            .pop()
+            .unwrap();
+            Ok(LinearizeCallOutput {
+                outputs: vec![out],
+                aux: Vec::new(),
+            })
+        },
+        None,
+        &[f64_arc(3.0)],
+        false,
+        false,
+        None,
+        &prov,
+    )
+    .unwrap();
+
+    assert!((f64_val(&lin.out_primals[0]) - 3.0_f64.sin()).abs() < 1e-12);
+    assert_eq!(lin.out_zeros, vec![false]);
+    assert!(lin.structured_residuals.is_empty());
+    assert!(lin.auxs.is_empty());
+    let invars = lin.jaxpr.invars().read().unwrap().len();
+    let outvars = lin.jaxpr.outvars().read().unwrap().len();
+    assert_eq!(invars, lin.consts.len() + 1);
+    assert_eq!(outvars, 1);
+
+    let tangent_out = eval_jaxpr(
+        &lin.jaxpr,
+        &lin.consts,
+        &[f64_arc(1.0)],
+        true,
+        &mut AdEvalBridge(&prov),
+    )
+    .unwrap();
+    assert!((f64_val(&tangent_out[0]) - 3.0_f64.cos()).abs() < 1e-12);
+
+    // A zero-tangent input produces an all-zero output pattern and no tangent
+    // computation for that trace.
+    let zero_lin = linearize(
+        |trace, args| {
+            let out = linearize_process_primitive(
+                trace,
+                &PrimitiveRef::from(&p.sin),
+                &[Arc::clone(&args[0])],
+                &empty,
+                &prov,
+            )?
+            .pop()
+            .unwrap();
+            Ok(LinearizeCallOutput {
+                outputs: vec![out],
+                aux: Vec::new(),
+            })
+        },
+        None,
+        &[f64_arc(1.5)],
+        false,
+        false,
+        Some(&[false]),
+        &prov,
+    )
+    .unwrap();
+    assert!((f64_val(&zero_lin.out_primals[0]) - 1.5_f64.sin()).abs() < 1e-12);
+    assert_eq!(zero_lin.out_zeros, vec![true]);
+    assert!(zero_lin.consts.is_empty());
+
+    assert_eq!(f64_val(&identity(f64_arc(2.5))), 2.5);
+
+    // Aux outputs are stripped of LinearizeTracers from this trace.
+    let aux_lin = linearize(
+        |trace, args| {
+            let out = linearize_process_primitive(
+                trace,
+                &PrimitiveRef::from(&p.sin),
+                &[Arc::clone(&args[0])],
+                &empty,
+                &prov,
+            )?
+            .pop()
+            .unwrap();
+            Ok(LinearizeCallOutput {
+                outputs: vec![out],
+                aux: vec![Arc::clone(&args[0])],
+            })
+        },
+        None,
+        &[f64_arc(0.75)],
+        true,
+        false,
+        None,
+        &prov,
+    )
+    .unwrap();
+    assert_eq!(aux_lin.auxs.len(), 1);
+    assert_eq!(f64_val(&aux_lin.auxs[0]), 0.75);
+
+    let err = raise_custom_vjp_error_on_jvp();
+    assert_eq!(
+        err.to_string(),
+        "can't apply forward-mode autodiff (jvp) to a custom_vjp function."
     );
 }
