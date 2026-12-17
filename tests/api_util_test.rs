@@ -10,9 +10,9 @@ use jax::_src::api_util::{
     _assert_no_intersection, _ensure_str, _ensure_str_tuple, _non_static_arg_names,
     _validate_argnames, _validate_argnums, EnsureStrTupleInput, FunctionSignature,
     HashableWithStrictTypeEquality, InternalFloatingPointError, ParameterKind, ParameterSpec,
-    SourceStrIterable, SourceStrValue, WrapHashably, api_hook, argnums_partial, argnums_partial2,
-    debug_info, donation_vector, ensure_inbounds, ensure_index_tuple, ensure_str_tuple,
-    flat_out_axes, flatten_axes, flatten_fun, flatten_fun_nokwargs, infer_argnums_and_argnames,
+    SourceStrIterable, WrapHashably, api_hook, argnums_partial, argnums_partial2, debug_info,
+    donation_vector, ensure_inbounds, ensure_index_tuple, ensure_str_tuple, flat_out_axes,
+    flatten_axes, flatten_fun, flatten_fun_nokwargs, infer_argnums_and_argnames,
     prepend_static_args, rebase_donate_argnums, resolve_argnums,
 };
 use jax::_src::config::{
@@ -30,14 +30,14 @@ fn hash_of<T: Hash>(v: &T) -> u64 {
     h.finish()
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 enum ProbeKind {
     Exact,
     Subclass,
     Other,
 }
 
-#[derive(Clone)]
+#[derive(Clone, Debug)]
 struct EnsureStrProbe {
     text: String,
     kind: ProbeKind,
@@ -80,7 +80,7 @@ impl SourceStrProtocol for EnsureStrProbe {
 
 #[derive(Clone)]
 enum ProbeSequenceItem {
-    Value(EnsureStrProbe),
+    Value(Arc<EnsureStrProbe>),
     IterationError,
 }
 
@@ -89,12 +89,12 @@ struct EnsureStrSequence {
 }
 
 impl SourceStrIterable for EnsureStrSequence {
-    fn source_iter(
-        &self,
-    ) -> Result<PyArgsMaskIter<'_, Box<dyn SourceStrValue>>, jax::_src::core::SourceError> {
+    type Item = Arc<EnsureStrProbe>;
+
+    fn source_iter(&self) -> Result<PyArgsMaskIter<'_, Self::Item>, jax::_src::core::SourceError> {
         Ok(Box::new(self.items.iter().cloned().map(
             |item| match item {
-                ProbeSequenceItem::Value(value) => Ok(Box::new(value) as Box<dyn SourceStrValue>),
+                ProbeSequenceItem::Value(value) => Ok(value),
                 ProbeSequenceItem::IterationError => Err(jax::_src::core::SourceError::new(
                     SourceErrorClass::TypeError,
                     "probe is not iterable",
@@ -139,15 +139,10 @@ fn source_ensure_str_classifies_lazily_and_short_circuits_iteration() {
         fail_str: true,
     };
     let exact_result = _ensure_str(&exact).unwrap();
-    assert!(matches!(
-        exact_result,
-        std::borrow::Cow::Borrowed(text) if text.as_ptr() == exact.text.as_ptr()
-    ));
+    assert!(std::ptr::eq(exact_result, &exact));
     assert_eq!(exact_calls.load(Ordering::SeqCst), 0);
-    assert_eq!(
-        jax::macros::_src::api_util::_ensure_str!(&exact).unwrap(),
-        "exact"
-    );
+    let macro_exact = jax::macros::_src::api_util::_ensure_str!(&exact).unwrap();
+    assert_eq!(macro_exact.text.as_ptr(), exact.text.as_ptr());
 
     let subclass_calls = Arc::new(AtomicUsize::new(0));
     let subclass = EnsureStrProbe {
@@ -157,7 +152,8 @@ fn source_ensure_str_classifies_lazily_and_short_circuits_iteration() {
         diagnostic_calls: Arc::new(AtomicUsize::new(0)),
         fail_str: true,
     };
-    assert_eq!(_ensure_str(&subclass).unwrap(), "subclass");
+    let subclass_result = _ensure_str(&subclass).unwrap();
+    assert_eq!(subclass_result.text.as_ptr(), subclass.text.as_ptr());
     assert_eq!(subclass_calls.load(Ordering::SeqCst), 0);
 
     let rejected_calls = Arc::new(AtomicUsize::new(0));
@@ -168,7 +164,11 @@ fn source_ensure_str_classifies_lazily_and_short_circuits_iteration() {
         diagnostic_calls: Arc::new(AtomicUsize::new(0)),
         fail_str: false,
     };
-    assert_eq!(_ensure_str(&rejected).unwrap(), "converted");
+    let rejected_error = _ensure_str(&rejected).unwrap_err();
+    assert_eq!(
+        rejected_error.message,
+        "argument is not a string: converted"
+    );
     assert_eq!(rejected_calls.load(Ordering::SeqCst), 1);
 
     let failing = EnsureStrProbe {
@@ -186,15 +186,15 @@ fn source_ensure_str_classifies_lazily_and_short_circuits_iteration() {
     let later_calls = Arc::new(AtomicUsize::new(0));
     let sequence = EnsureStrSequence {
         items: vec![
-            ProbeSequenceItem::Value(exact.clone()),
-            ProbeSequenceItem::Value(failing),
-            ProbeSequenceItem::Value(EnsureStrProbe {
+            ProbeSequenceItem::Value(Arc::new(exact.clone())),
+            ProbeSequenceItem::Value(Arc::new(failing)),
+            ProbeSequenceItem::Value(Arc::new(EnsureStrProbe {
                 text: "later".to_owned(),
                 kind: ProbeKind::Exact,
                 str_calls: Arc::clone(&later_calls),
                 diagnostic_calls: Arc::new(AtomicUsize::new(0)),
                 fail_str: true,
-            }),
+            })),
         ],
     };
     assert_eq!(
@@ -204,6 +204,16 @@ fn source_ensure_str_classifies_lazily_and_short_circuits_iteration() {
         "probe str failed"
     );
     assert_eq!(later_calls.load(Ordering::SeqCst), 0);
+
+    let subclass_handle = Arc::new(subclass.clone());
+    let successful_sequence = EnsureStrSequence {
+        items: vec![ProbeSequenceItem::Value(Arc::clone(&subclass_handle))],
+    };
+    let returned = _ensure_str_tuple(EnsureStrTupleInput::Iterable(&successful_sequence)).unwrap();
+    assert!(Arc::ptr_eq(&returned[0], &subclass_handle));
+
+    let scalar_returned = _ensure_str_tuple(EnsureStrTupleInput::Scalar(&subclass)).unwrap();
+    assert_eq!(scalar_returned[0].text.as_ptr(), subclass.text.as_ptr());
 
     let iteration_error = EnsureStrSequence {
         items: vec![ProbeSequenceItem::IterationError],

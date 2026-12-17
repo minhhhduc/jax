@@ -1,7 +1,6 @@
 //! API argument, pytree, axis, and debug-info helpers from `jax._src.api_util`.
 
 use std::any::{Any, TypeId};
-use std::borrow::Cow;
 use std::collections::BTreeSet;
 use std::error::Error;
 use std::fmt;
@@ -24,6 +23,7 @@ use super::traceback_util;
 use super::tree_util::{
     self, PyTreeAuxValue, PyTreeDef, PyTreeDict, PyTreeList, PyTreeNone, PyTreeTuple,
 };
+use super::util::SourceStrProtocol;
 
 static REGISTER_EXCLUSION_ONCE: Once = Once::new();
 
@@ -149,21 +149,21 @@ pub fn ensure_str_tuple<'a>(x: impl Into<StrTupleInput<'a>>) -> Vec<String> {
 
 /// A source string value combines the source `str` classification with the
 /// fallible conversion protocol used only for rejected values.
-pub trait SourceStrValue: SourceStringValue + super::util::SourceStrProtocol {}
+pub trait SourceStrValue: SourceStringValue + SourceStrProtocol {}
 
-impl<T> SourceStrValue for T where T: SourceStringValue + super::util::SourceStrProtocol {}
+impl<T> SourceStrValue for T where T: SourceStringValue + SourceStrProtocol {}
 
 /// A narrow fallible iterable seam for `_ensure_str_tuple`.
 pub trait SourceStrIterable {
-    fn source_iter(
-        &self,
-    ) -> Result<super::util::PyArgsMaskIter<'_, Box<dyn SourceStrValue>>, SourceError>;
+    type Item: std::ops::Deref;
+
+    fn source_iter(&self) -> Result<super::util::PyArgsMaskIter<'_, Self::Item>, SourceError>;
 }
 
 /// Typed scalar or iterable input for the source `_ensure_str_tuple` helper.
-pub enum EnsureStrTupleInput<'a> {
-    Scalar(&'a dyn SourceStrValue),
-    Iterable(&'a dyn SourceStrIterable),
+pub enum EnsureStrTupleInput<'a, H> {
+    Scalar(H),
+    Iterable(&'a dyn SourceStrIterable<Item = H>),
 }
 
 impl SourceStringValue for String {
@@ -194,23 +194,35 @@ impl SourceStringValue for str {
 
 /// Source `_ensure_str`: accepted strings and subclasses are returned without
 /// invoking the fallible conversion protocol.
-pub fn _ensure_str<'a>(value: &'a dyn SourceStrValue) -> Result<Cow<'a, str>, SourceError> {
-    match value.source_string_input() {
-        SourceStringInput::ExactString(text) | SourceStringInput::StringSubclass(text) => {
-            Ok(Cow::Borrowed(text))
+pub fn _ensure_str<H>(value: H) -> Result<H, SourceError>
+where
+    H: std::ops::Deref,
+    H::Target: SourceStrValue,
+{
+    match value.deref().source_string_input() {
+        SourceStringInput::ExactString(_) | SourceStringInput::StringSubclass(_) => Ok(value),
+        SourceStringInput::None | SourceStringInput::Other => {
+            let rendered = value.deref().source_str()?;
+            Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("argument is not a string: {rendered}"),
+            ))
         }
-        SourceStringInput::None | SourceStringInput::Other => Ok(Cow::Owned(value.source_str()?)),
     }
 }
 
 /// Source `_ensure_str_tuple`, validating iterable values lazily in order.
-pub fn _ensure_str_tuple(input: EnsureStrTupleInput<'_>) -> Result<Vec<String>, SourceError> {
+pub fn _ensure_str_tuple<'a, H>(input: EnsureStrTupleInput<'a, H>) -> Result<Vec<H>, SourceError>
+where
+    H: std::ops::Deref,
+    H::Target: SourceStrValue,
+{
     match input {
-        EnsureStrTupleInput::Scalar(value) => Ok(vec![_ensure_str(value)?.into_owned()]),
+        EnsureStrTupleInput::Scalar(value) => Ok(vec![_ensure_str(value)?]),
         EnsureStrTupleInput::Iterable(iterable) => {
             let mut output = Vec::new();
             for value in iterable.source_iter()? {
-                output.push(_ensure_str(value?.as_ref())?.into_owned());
+                output.push(_ensure_str(value?)?);
             }
             Ok(output)
         }
