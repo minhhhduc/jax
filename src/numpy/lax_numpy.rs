@@ -477,12 +477,60 @@ pub fn where_(
     )
 }
 
-/// `jnp.clip`.
+fn bound_scalar(dtype: DType, lower: bool) -> Result<CoreIrValue, CoreIrError> {
+    match dtype.kind() {
+        crate::_src::dtypes::DTypeKind::RealFloating
+        | crate::_src::dtypes::DTypeKind::ComplexFloating => {
+            let value = if lower {
+                f64::NEG_INFINITY
+            } else {
+                f64::INFINITY
+            };
+            let scalar: CoreIrValue = std::sync::Arc::new(
+                HostArray::scalar(HostScalar::F64(value))
+                    .map_err(|error| shape_error(error.to_string()))?,
+            ) as CoreIrValue;
+            astype(&scalar, dtype)
+        }
+        _ => {
+            let info = crate::_src::host_array::integer_info(dtype)
+                .map_err(|error| shape_error(error.to_string()))?;
+            let value = if lower { info.min } else { info.max };
+            let scalar: CoreIrValue = std::sync::Arc::new(
+                HostArray::scalar(HostScalar::I64(value as i64))
+                    .map_err(|error| shape_error(error.to_string()))?,
+            ) as CoreIrValue;
+            astype(&scalar, dtype)
+        }
+    }
+}
+
+/// `jnp.clip` with optional bounds (`None` selects the dtype's limit).
 pub fn clip(
     x: &CoreIrValue,
-    min: &CoreIrValue,
-    max: &CoreIrValue,
+    min: Option<&CoreIrValue>,
+    max: Option<&CoreIrValue>,
 ) -> Result<CoreIrValue, CoreIrError> {
+    if min.is_none() && max.is_none() {
+        return Err(shape_error("clip requires at least one of a_min or a_max"));
+    }
+    let dtype = host_array(x)?.dtype();
+    let min_owned;
+    let min = match min {
+        Some(min) => min,
+        None => {
+            min_owned = bound_scalar(dtype, true)?;
+            &min_owned
+        }
+    };
+    let max_owned;
+    let max = match max {
+        Some(max) => max,
+        None => {
+            max_owned = bound_scalar(dtype, false)?;
+            &max_owned
+        }
+    };
     apply(
         lax::clamp_p(),
         &[x.clone(), min.clone(), max.clone()],

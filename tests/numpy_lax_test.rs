@@ -242,8 +242,8 @@ fn select_clip_and_isfinite_follow_lax_rules() {
 
     let clipped = jnp::clip(
         &arr(&[3], vec![-2.0, 0.5, 3.0]),
-        &arr(&[], vec![-1.0]),
-        &arr(&[], vec![1.0]),
+        Some(&arr(&[], vec![-1.0])),
+        Some(&arr(&[], vec![1.0])),
     )
     .unwrap();
     close(&f32_data(&clipped), &[-1.0, 0.5, 1.0]);
@@ -609,4 +609,26 @@ fn isnan_and_isinf_use_host_predicates() {
         other => panic!("expected bool storage, got {other:?}"),
     };
     assert_eq!(inf_mask, vec![false, false, true, true]);
+}
+
+#[test]
+fn clip_supports_single_sided_bounds() {
+    let values = arr(&[3], vec![-2.0, 0.5, 3.0]);
+    let lower_only = jnp::clip(&values, Some(&arr(&[], vec![0.0])), None).unwrap();
+    close(&f32_data(&lower_only), &[0.0, 0.5, 3.0]);
+    let upper_only = jnp::clip(&values, None, Some(&arr(&[], vec![1.0]))).unwrap();
+    close(&f32_data(&upper_only), &[-2.0, 0.5, 1.0]);
+
+    let ints: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![-5, 0, 7]));
+    let int_zero = jnp::astype(&arr(&[], vec![0.0]), DType::Int32).unwrap();
+    let clipped = jnp::clip(&ints, Some(&int_zero), None).unwrap();
+    match host(&clipped).storage() {
+        jax::_src::host_array::HostStorage::I32(values) => {
+            assert_eq!(values, &vec![0, 0, 7])
+        }
+        other => panic!("expected i32 storage, got {other:?}"),
+    }
+
+    let err = jnp::clip(&values, None, None).unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
 }
