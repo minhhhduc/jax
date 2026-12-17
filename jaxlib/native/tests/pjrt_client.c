@@ -79,6 +79,15 @@ static PJRT_Device* addressable_devices[2] = {(PJRT_Device*)&devices[0],
                                               (PJRT_Device*)&devices[2]};
 static PJRT_Device* null_addressable_devices[2] = {(PJRT_Device*)&devices[0], NULL};
 
+typedef struct FixtureMemory {
+  int id;
+} FixtureMemory;
+static FixtureMemory fixture_memories[2] = {{0}, {1}};
+static PJRT_Memory* memory_handles[2] = {(PJRT_Memory*)&fixture_memories[0],
+                                         (PJRT_Memory*)&fixture_memories[1]};
+static PJRT_Memory* null_second_memory[2] = {(PJRT_Memory*)&fixture_memories[0], NULL};
+static PJRT_Device* memory_devices[2] = {(PJRT_Device*)&devices[0], NULL};
+
 static int mode;
 static int create_calls;
 static int error_destroy_calls;
@@ -454,6 +463,94 @@ static PJRT_Error* fixture_device_local_hardware_id(PJRT_Device_LocalHardwareId_
   if (args == NULL || args->struct_size < PJRT_Device_LocalHardwareId_Args_STRUCT_SIZE) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short local id args");
   FixtureDevice* d = (FixtureDevice*)args->device; if (!d) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null device");
   args->local_hardware_id = d->local_hardware_id; if (mode == 26 || mode == 37) return make_error(PJRT_Error_Code_INTERNAL, "local id failed"); return NULL;
+}
+
+static PJRT_Error* fixture_device_addressable_memories(
+    PJRT_Device_AddressableMemories_Args* args) {
+  if (args == NULL ||
+      args->struct_size < PJRT_Device_AddressableMemories_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short memories args");
+  FixtureDevice* d = (FixtureDevice*)args->device;
+  if (d == NULL) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null device");
+  if (mode == 38) return make_error(PJRT_Error_Code_INTERNAL, "memories failed");
+  args->memories = (PJRT_Memory* const*)(mode == 39 ? NULL : memory_handles);
+  args->num_memories = 2;
+  if (mode == 40) args->memories = (PJRT_Memory* const*)null_second_memory;
+  return NULL;
+}
+
+static PJRT_Error* fixture_device_default_memory(
+    PJRT_Device_DefaultMemory_Args* args) {
+  if (args == NULL ||
+      args->struct_size < PJRT_Device_DefaultMemory_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short default memory args");
+  FixtureDevice* d = (FixtureDevice*)args->device;
+  if (d == NULL) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null device");
+  if (mode == 41) return make_error(PJRT_Error_Code_INTERNAL, "default memory failed");
+  args->memory = mode == 42 ? NULL : (PJRT_Memory*)&fixture_memories[0];
+  return NULL;
+}
+
+static PJRT_Error* fixture_memory_id(PJRT_Memory_Id_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Memory_Id_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short memory id args");
+  FixtureMemory* memory = (FixtureMemory*)args->memory;
+  if (memory == NULL) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null memory");
+  if (mode == 43) return make_error(PJRT_Error_Code_INTERNAL, "memory id failed");
+  args->id = memory->id;
+  return NULL;
+}
+
+static PJRT_Error* fixture_memory_kind(PJRT_Memory_Kind_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Memory_Kind_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short memory kind args");
+  FixtureMemory* memory = (FixtureMemory*)args->memory;
+  if (memory == NULL) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null memory");
+  if (mode == 43) return make_error(PJRT_Error_Code_INTERNAL, "memory kind failed");
+  static const char device_kind[] = "device";
+  static const char host_kind[] = "host";
+  args->kind = mode == 44 ? NULL : (memory->id == 0 ? device_kind : host_kind);
+  args->kind_size = mode == 44 ? 0 : (memory->id == 0 ? sizeof(device_kind) - 1
+                                                      : sizeof(host_kind) - 1);
+  return NULL;
+}
+
+static PJRT_Error* fixture_memory_debug_string(PJRT_Memory_DebugString_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Memory_DebugString_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short memory debug args");
+  FixtureMemory* memory = (FixtureMemory*)args->memory;
+  if (memory == NULL) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null memory");
+  if (mode == 43) return make_error(PJRT_Error_Code_INTERNAL, "memory debug failed");
+  static const char debug_strings[2][16] = {"memory-debug-0", "memory-debug-1"};
+  args->debug_string = debug_strings[memory->id];
+  args->debug_string_size = strlen(debug_strings[memory->id]);
+  return NULL;
+}
+
+static PJRT_Error* fixture_memory_to_string(PJRT_Memory_ToString_Args* args) {
+  if (args == NULL || args->struct_size < PJRT_Memory_ToString_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short memory string args");
+  FixtureMemory* memory = (FixtureMemory*)args->memory;
+  if (memory == NULL) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null memory");
+  if (mode == 43) return make_error(PJRT_Error_Code_INTERNAL, "memory string failed");
+  static const char to_strings[2][10] = {"Memory(0)", "Memory(1)"};
+  args->to_string = to_strings[memory->id];
+  args->to_string_size = strlen(to_strings[memory->id]);
+  return NULL;
+}
+
+static PJRT_Error* fixture_memory_addressable_by_devices(
+    PJRT_Memory_AddressableByDevices_Args* args) {
+  if (args == NULL ||
+      args->struct_size < PJRT_Memory_AddressableByDevices_Args_STRUCT_SIZE)
+    return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "short memory devices args");
+  FixtureMemory* memory = (FixtureMemory*)args->memory;
+  if (memory == NULL) return make_error(PJRT_Error_Code_INVALID_ARGUMENT, "null memory");
+  if (mode == 45) return make_error(PJRT_Error_Code_INTERNAL, "memory devices failed");
+  args->devices = mode == 46 ? NULL : memory_devices;
+  args->num_devices = mode == 46 ? 1 : 1;
+  if (mode == 46) return NULL;
+  return NULL;
 }
 
 static PJRT_Error* fixture_client_destroy(PJRT_Client_Destroy_Args* args) {
@@ -837,6 +934,13 @@ static PJRT_Api api = {
     .PJRT_Device_GetDescription = fixture_device_description,
     .PJRT_Device_IsAddressable = fixture_device_is_addressable,
     .PJRT_Device_LocalHardwareId = fixture_device_local_hardware_id,
+    .PJRT_Device_AddressableMemories = fixture_device_addressable_memories,
+    .PJRT_Device_DefaultMemory = fixture_device_default_memory,
+    .PJRT_Memory_Id = fixture_memory_id,
+    .PJRT_Memory_Kind = fixture_memory_kind,
+    .PJRT_Memory_DebugString = fixture_memory_debug_string,
+    .PJRT_Memory_ToString = fixture_memory_to_string,
+    .PJRT_Memory_AddressableByDevices = fixture_memory_addressable_by_devices,
     .PJRT_Executable_Destroy = fixture_executable_destroy,
     .PJRT_Executable_NumReplicas = fixture_executable_num_replicas,
     .PJRT_Executable_NumPartitions = fixture_executable_num_partitions,
@@ -936,6 +1040,13 @@ EXPORT void pjrt_client_fixture_reset(void) {
   api.PJRT_Device_GetDescription = fixture_device_description;
   api.PJRT_Device_IsAddressable = fixture_device_is_addressable;
   api.PJRT_Device_LocalHardwareId = fixture_device_local_hardware_id;
+  api.PJRT_Device_AddressableMemories = fixture_device_addressable_memories;
+  api.PJRT_Device_DefaultMemory = fixture_device_default_memory;
+  api.PJRT_Memory_Id = fixture_memory_id;
+  api.PJRT_Memory_Kind = fixture_memory_kind;
+  api.PJRT_Memory_DebugString = fixture_memory_debug_string;
+  api.PJRT_Memory_ToString = fixture_memory_to_string;
+  api.PJRT_Memory_AddressableByDevices = fixture_memory_addressable_by_devices;
   api.PJRT_LoadedExecutable_Destroy = fixture_loaded_executable_destroy;
   api.PJRT_LoadedExecutable_GetExecutable = fixture_loaded_executable_get_executable;
   api.PJRT_LoadedExecutable_AddressableDevices =
@@ -1136,6 +1247,13 @@ EXPORT size_t pjrt_client_fixture_description_to_string_slot_offset(void) { retu
 EXPORT size_t pjrt_client_fixture_device_get_description_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Device_GetDescription); }
 EXPORT size_t pjrt_client_fixture_device_is_addressable_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Device_IsAddressable); }
 EXPORT size_t pjrt_client_fixture_device_local_hardware_id_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Device_LocalHardwareId); }
+EXPORT size_t pjrt_client_fixture_device_addressable_memories_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Device_AddressableMemories); }
+EXPORT size_t pjrt_client_fixture_device_default_memory_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Device_DefaultMemory); }
+EXPORT size_t pjrt_client_fixture_memory_id_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Memory_Id); }
+EXPORT size_t pjrt_client_fixture_memory_kind_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Memory_Kind); }
+EXPORT size_t pjrt_client_fixture_memory_debug_string_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Memory_DebugString); }
+EXPORT size_t pjrt_client_fixture_memory_to_string_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Memory_ToString); }
+EXPORT size_t pjrt_client_fixture_memory_addressable_by_devices_slot_offset(void) { return offsetof(PJRT_Api, PJRT_Memory_AddressableByDevices); }
 EXPORT size_t pjrt_client_fixture_api_end(void) {
   return PJRT_STRUCT_SIZE(PJRT_Api, PJRT_Device_LocalHardwareId);
 }
