@@ -18,7 +18,7 @@ use jax::_src::interpreters::batching::{
     bdim_at_front, bind_batch_primitive_with_parent, defbroadcasting, defreducer, defvectorized,
     ensure_batching_builtin_rules, from_elt, get_fancy_batcher, is_vmappable, make_iota, matchaxis,
     matchaxis_symzeros, merge_bdims, ref_accum_error, register_vmappable, shared_cotangent_error,
-    to_elt, unregister_vmappable, vectorized_batcher,
+    to_elt, try_vectorized_batcher_error_message, unregister_vmappable, vectorized_batcher,
 };
 use jax::_src::interpreters::partial_eval::{DynamicJaxprTrace, DynamicJaxprTracer};
 use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
@@ -70,19 +70,26 @@ enum CustomDimBehavior {
 struct CustomDim {
     label: &'static str,
     calls: Arc<AtomicUsize>,
+    repr_calls: Arc<AtomicUsize>,
     behavior: CustomDimBehavior,
 }
 
 impl CustomDim {
-    fn new(label: &'static str, behavior: CustomDimBehavior) -> (Self, Arc<AtomicUsize>) {
+    fn new(
+        label: &'static str,
+        behavior: CustomDimBehavior,
+    ) -> (Self, Arc<AtomicUsize>, Arc<AtomicUsize>) {
         let calls = Arc::new(AtomicUsize::new(0));
+        let repr_calls = Arc::new(AtomicUsize::new(0));
         (
             Self {
                 label,
                 calls: Arc::clone(&calls),
+                repr_calls: Arc::clone(&repr_calls),
                 behavior,
             },
             calls,
+            repr_calls,
         )
     }
 }
@@ -622,6 +629,13 @@ impl BatchProvider for TestBatchProvider {
     fn invalid_output_repr(&self, val: &CoreIrValue) -> Result<(String, String), SourceError> {
         Ok((
             if let Some(dim) = (&**val as &dyn Any).downcast_ref::<CustomDim>() {
+                dim.repr_calls.fetch_add(1, Ordering::SeqCst);
+                if dim.label == "repr_error" {
+                    return Err(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        "custom batch dimension repr failed",
+                    ));
+                }
                 dim.label.to_string()
             } else if let Some(t) = (&**val as &dyn Any).downcast_ref::<TensorVal>() {
                 format!("TensorVal(shape={:?})", t.shape)
@@ -901,8 +915,10 @@ fn vectorized_custom_dims_use_provider_equality_left_to_right() {
         }));
     }
     let provider = TestBatchProvider::new(Vec::new());
-    let (left, left_calls) = CustomDim::new("left", CustomDimBehavior::Equal(false));
-    let (right, right_calls) = CustomDim::new("right", CustomDimBehavior::Equal(true));
+    let (left, left_calls, left_repr_calls) =
+        CustomDim::new("left", CustomDimBehavior::Equal(false));
+    let (right, right_calls, right_repr_calls) =
+        CustomDim::new("right", CustomDimBehavior::Equal(true));
     let err = vectorized_batcher(
         &prim,
         None,
@@ -916,10 +932,18 @@ fn vectorized_custom_dims_use_provider_equality_left_to_right() {
     )
     .unwrap_err();
     assert_eq!(err.source_class(), Some(SourceErrorClass::AssertionError));
-    assert_eq!(err.to_string(), "(left, right)");
+    assert_eq!(err.to_string(), "<deferred vectorized batch_dims>");
     assert_eq!(left_calls.load(Ordering::SeqCst), 1);
     assert_eq!(right_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(left_repr_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(right_repr_calls.load(Ordering::SeqCst), 0);
     assert_eq!(bind_count.load(Ordering::SeqCst), 0);
+    assert_eq!(
+        try_vectorized_batcher_error_message(&err, &provider).unwrap(),
+        "(left, right)"
+    );
+    assert_eq!(left_repr_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(right_repr_calls.load(Ordering::SeqCst), 1);
 }
 
 #[test]
@@ -936,8 +960,9 @@ fn vectorized_custom_dim_equality_errors_and_singletons_are_ordered() {
         }));
     }
     let provider = TestBatchProvider::new(Vec::new());
-    let (left, left_calls) = CustomDim::new("error", CustomDimBehavior::Error);
-    let (right, right_calls) = CustomDim::new("right", CustomDimBehavior::Equal(true));
+    let (left, left_calls, left_repr_calls) = CustomDim::new("error", CustomDimBehavior::Error);
+    let (right, right_calls, right_repr_calls) =
+        CustomDim::new("right", CustomDimBehavior::Equal(true));
     let err = vectorized_batcher(
         &prim,
         None,
@@ -954,10 +979,12 @@ fn vectorized_custom_dim_equality_errors_and_singletons_are_ordered() {
     assert_eq!(err.to_string(), "custom batch dimension equality failed");
     assert_eq!(left_calls.load(Ordering::SeqCst), 1);
     assert_eq!(right_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(left_repr_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(right_repr_calls.load(Ordering::SeqCst), 0);
     assert_eq!(bind_count.load(Ordering::SeqCst), 0);
 
-    let (nonreflexive, calls) = CustomDim::new("nonreflexive", CustomDimBehavior::NonReflexive);
-    let (other, other_calls) = CustomDim::new("other", CustomDimBehavior::Equal(true));
+    let (nonreflexive, calls, _) = CustomDim::new("nonreflexive", CustomDimBehavior::NonReflexive);
+    let (other, other_calls, _) = CustomDim::new("other", CustomDimBehavior::Equal(true));
     let (out, dims) = vectorized_batcher(
         &prim,
         None,
@@ -975,7 +1002,7 @@ fn vectorized_custom_dim_equality_errors_and_singletons_are_ordered() {
     assert_eq!(calls.load(Ordering::SeqCst), 1);
     assert_eq!(other_calls.load(Ordering::SeqCst), 0);
 
-    let (singleton, singleton_calls) = CustomDim::new("singleton", CustomDimBehavior::Error);
+    let (singleton, singleton_calls, _) = CustomDim::new("singleton", CustomDimBehavior::Error);
     let (out, dims) = vectorized_batcher(
         &prim,
         None,
@@ -988,6 +1015,41 @@ fn vectorized_custom_dim_equality_errors_and_singletons_are_ordered() {
     assert!(Arc::ptr_eq(&out, &expected_value));
     assert_eq!(dims.len(), 1);
     assert_eq!(singleton_calls.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn vectorized_custom_dim_repr_is_deferred_and_fallible() {
+    let expected_value = TensorVal::arc(vec![1], vec![1.0]);
+    let params = Arc::new(RwLock::new(IndexMap::new()));
+    let provider = TestBatchProvider::new(Vec::new());
+    let prim = Primitive::new("vectorized_custom_dim_repr");
+    let (left, left_calls, left_repr_calls) =
+        CustomDim::new("repr_error", CustomDimBehavior::Equal(false));
+    let (right, right_calls, right_repr_calls) =
+        CustomDim::new("right", CustomDimBehavior::Equal(true));
+    let err = vectorized_batcher(
+        &prim,
+        None,
+        std::slice::from_ref(&expected_value),
+        &[
+            BatchDim::Custom(Arc::new(left)),
+            BatchDim::Custom(Arc::new(right)),
+        ],
+        &params,
+        &provider,
+    )
+    .unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::AssertionError));
+    assert_eq!(err.to_string(), "<deferred vectorized batch_dims>");
+    assert_eq!(left_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(right_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(left_repr_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(right_repr_calls.load(Ordering::SeqCst), 0);
+    let render_error = try_vectorized_batcher_error_message(&err, &provider).unwrap_err();
+    assert_eq!(render_error.class(), SourceErrorClass::TypeError);
+    assert_eq!(render_error.message(), "custom batch dimension repr failed");
+    assert_eq!(left_repr_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(right_repr_calls.load(Ordering::SeqCst), 0);
 }
 
 #[test]

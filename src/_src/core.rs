@@ -834,6 +834,24 @@ pub struct SourceError {
     cause: Option<Arc<dyn Error + Send + Sync>>,
 }
 
+struct SourceErrorArguments {
+    value: Arc<dyn Any + Send + Sync>,
+}
+
+impl fmt::Debug for SourceErrorArguments {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<deferred source arguments>")
+    }
+}
+
+impl fmt::Display for SourceErrorArguments {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str("<deferred source arguments>")
+    }
+}
+
+impl Error for SourceErrorArguments {}
+
 impl SourceError {
     pub fn new(class: SourceErrorClass, message: impl Into<String>) -> Self {
         Self {
@@ -854,10 +872,49 @@ impl SourceError {
         }
     }
 
+    /// Retain identity-bearing source arguments without eagerly formatting
+    /// them.  [`Self::try_message_with`] is the explicit fallible render path.
+    pub fn with_arguments<T>(
+        class: SourceErrorClass,
+        message: impl Into<String>,
+        arguments: T,
+    ) -> Self
+    where
+        T: Any + Send + Sync + 'static,
+    {
+        Self {
+            class,
+            message: message.into(),
+            cause: Some(Arc::new(SourceErrorArguments {
+                value: Arc::new(arguments),
+            })),
+        }
+    }
+
+    /// Render retained source arguments through a caller-supplied fallible
+    /// representation provider.  Ordinary errors return their stored message.
+    pub fn try_message_with<T, F>(&self, render: F) -> Result<String, SourceError>
+    where
+        T: Any + Send + Sync + 'static,
+        F: FnOnce(&T) -> Result<String, SourceError>,
+    {
+        let Some(arguments) = self
+            .cause
+            .as_ref()
+            .and_then(|cause| cause.downcast_ref::<SourceErrorArguments>())
+        else {
+            return Ok(self.message.clone());
+        };
+        let Some(arguments) = arguments.value.downcast_ref::<T>() else {
+            return Ok(self.message.clone());
+        };
+        render(arguments)
+    }
+
     pub fn cause(&self) -> Option<&(dyn Error + 'static)> {
-        self.cause
-            .as_deref()
-            .map(|error| error as &(dyn Error + 'static))
+        self.cause.as_deref().and_then(|error| {
+            (!error.is::<SourceErrorArguments>()).then_some(error as &(dyn Error + 'static))
+        })
     }
 
     pub const fn class(&self) -> SourceErrorClass {
@@ -875,7 +932,7 @@ impl fmt::Debug for SourceError {
             .debug_struct("SourceError")
             .field("class", &self.class)
             .field("message", &self.message)
-            .field("cause", &self.cause.as_ref().map(ToString::to_string))
+            .field("cause", &self.cause().map(ToString::to_string))
             .finish()
     }
 }

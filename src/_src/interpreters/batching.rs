@@ -1103,10 +1103,14 @@ pub fn defvectorized(prim: &Primitive) {
     );
 }
 
+struct BatchDimsErrorArguments {
+    dims: Arc<[BatchDim]>,
+}
+
 fn batch_dims_repr(
     batch_dims: &[BatchDim],
     provider: &dyn BatchProvider,
-) -> Result<String, CoreIrError> {
+) -> Result<String, SourceError> {
     let mut repr = String::from("(");
     for (index, dim) in batch_dims.iter().enumerate() {
         if index > 0 {
@@ -1115,12 +1119,7 @@ fn batch_dims_repr(
         match dim {
             BatchDim::NotMapped => repr.push_str("None"),
             BatchDim::Axis(axis) => repr.push_str(&axis.to_string()),
-            BatchDim::Custom(value) => repr.push_str(
-                &provider
-                    .invalid_output_repr(value)
-                    .map_err(CoreIrError::Source)?
-                    .0,
-            ),
+            BatchDim::Custom(value) => repr.push_str(&provider.invalid_output_repr(value)?.0),
         }
     }
     if batch_dims.len() == 1 {
@@ -1128,6 +1127,40 @@ fn batch_dims_repr(
     }
     repr.push(')');
     Ok(repr)
+}
+
+fn batch_dims_builtin_repr(batch_dims: &[BatchDim]) -> String {
+    let mut repr = String::from("(");
+    for (index, dim) in batch_dims.iter().enumerate() {
+        if index > 0 {
+            repr.push_str(", ");
+        }
+        match dim {
+            BatchDim::NotMapped => repr.push_str("None"),
+            BatchDim::Axis(axis) => repr.push_str(&axis.to_string()),
+            BatchDim::Custom(_) => unreachable!("custom dimensions need provider repr"),
+        }
+    }
+    if batch_dims.len() == 1 {
+        repr.push(',');
+    }
+    repr.push(')');
+    repr
+}
+
+/// Render a vectorized batcher error through the provider's fallible source
+/// representation seam.  `Display` keeps deferred errors non-fallible and
+/// therefore returns the stored marker until this function is requested.
+pub fn try_vectorized_batcher_error_message(
+    error: &CoreIrError,
+    provider: &dyn BatchProvider,
+) -> Result<String, SourceError> {
+    let CoreIrError::Source(source) = error else {
+        return Ok(error.to_string());
+    };
+    source.try_message_with::<BatchDimsErrorArguments, _>(|arguments| {
+        batch_dims_repr(&arguments.dims, provider)
+    })
 }
 
 pub fn vectorized_batcher(
@@ -1164,10 +1197,24 @@ pub fn vectorized_batcher(
         }
     })?;
     if !equal {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::AssertionError,
-            batch_dims_repr(batch_dims, provider)?,
-        )));
+        let source = if batch_dims
+            .iter()
+            .any(|dim| matches!(dim, BatchDim::Custom(_)))
+        {
+            SourceError::with_arguments(
+                SourceErrorClass::AssertionError,
+                "<deferred vectorized batch_dims>",
+                BatchDimsErrorArguments {
+                    dims: Arc::from(batch_dims.to_vec()),
+                },
+            )
+        } else {
+            SourceError::new(
+                SourceErrorClass::AssertionError,
+                batch_dims_builtin_repr(batch_dims),
+            )
+        };
+        return Err(CoreIrError::Source(source));
     }
     let o = bind_batch_primitive_with_parent(parent, &prim_ref, batched_args, params, provider)?;
     let n = if prim.multiple_results() {
