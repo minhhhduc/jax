@@ -731,3 +731,46 @@ pub fn argmin(
     let axis = axis.unwrap_or(0);
     crate::_src::lax::lax::argmin(&source, axis, index_dtype)
 }
+
+fn cumulative(
+    x: &CoreIrValue,
+    axis: Option<isize>,
+    dtype: Option<DType>,
+    op: crate::_src::host_array::CumulativeOp,
+) -> Result<CoreIrValue, CoreIrError> {
+    let source = match axis {
+        Some(_) => x.clone(),
+        None => ravel(x)?,
+    };
+    let rank = host_shape(&source)?.len();
+    let axis = match axis {
+        Some(axis) => canonicalize_axis(axis, rank)?,
+        None => 0,
+    };
+    let array = host_array(&source)?
+        .cumulative(op, axis)
+        .map_err(|error| shape_error(error.to_string()))?;
+    let result: CoreIrValue = std::sync::Arc::new(array);
+    match dtype {
+        Some(dtype) if dtype != host_array(&result)?.dtype() => astype(&result, dtype),
+        _ => Ok(result),
+    }
+}
+
+/// `jnp.cumsum`.
+pub fn cumsum(
+    x: &CoreIrValue,
+    axis: Option<isize>,
+    dtype: Option<DType>,
+) -> Result<CoreIrValue, CoreIrError> {
+    cumulative(x, axis, dtype, crate::_src::host_array::CumulativeOp::Sum)
+}
+
+/// `jnp.cumprod`.
+pub fn cumprod(
+    x: &CoreIrValue,
+    axis: Option<isize>,
+    dtype: Option<DType>,
+) -> Result<CoreIrValue, CoreIrError> {
+    cumulative(x, axis, dtype, crate::_src::host_array::CumulativeOp::Prod)
+}

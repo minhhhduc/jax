@@ -1796,6 +1796,60 @@ fn numpy_float_sign(value: f64) -> f64 {
         0.0
     }
 }
+/// Cumulative operation kind for [`HostArray::cumulative`].
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum CumulativeOp {
+    Sum,
+    Prod,
+}
+
+fn combine_nums(left: Num, right: Num, op: CumulativeOp) -> Num {
+    let complex = |value: Num| -> (f64, f64) {
+        match value {
+            Num::C(re, im) => (re, im),
+            Num::F(inner) => (inner, 0.0),
+            Num::I(inner) => (inner as f64, 0.0),
+            Num::U(inner) => (inner as f64, 0.0),
+        }
+    };
+    if matches!(left, Num::C(..)) || matches!(right, Num::C(..)) {
+        let (lr, li) = complex(left);
+        let (rr, ri) = complex(right);
+        return match op {
+            CumulativeOp::Sum => Num::C(lr + rr, li + ri),
+            CumulativeOp::Prod => Num::C(lr * rr - li * ri, lr * ri + li * rr),
+        };
+    }
+    match (left, right) {
+        (Num::I(lhs), Num::I(rhs)) => match op {
+            CumulativeOp::Sum => Num::I(lhs + rhs),
+            CumulativeOp::Prod => Num::I(lhs * rhs),
+        },
+        (Num::U(lhs), Num::U(rhs)) => match op {
+            CumulativeOp::Sum => Num::U(lhs + rhs),
+            CumulativeOp::Prod => Num::U(lhs * rhs),
+        },
+        (lhs, rhs) => {
+            let lhs = match lhs {
+                Num::F(inner) => inner,
+                Num::I(inner) => inner as f64,
+                Num::U(inner) => inner as f64,
+                Num::C(re, _) => re,
+            };
+            let rhs = match rhs {
+                Num::F(inner) => inner,
+                Num::I(inner) => inner as f64,
+                Num::U(inner) => inner as f64,
+                Num::C(re, _) => re,
+            };
+            Num::F(match op {
+                CumulativeOp::Sum => lhs + rhs,
+                CumulativeOp::Prod => lhs * rhs,
+            })
+        }
+    }
+}
+
 /// Arg-reduction kind for [`HostArray::argreduce`].
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum ArgReduceOp {
@@ -2318,6 +2372,39 @@ impl HostArray {
         }
         let storage = gather_storage(&self.storage, &source_indices);
         Self::from_parts(out_shape, storage)
+    }
+
+    /// Cumulative sum/product along one axis (`jnp.cumsum`/`cumprod` kernels).
+    pub fn cumulative(&self, op: CumulativeOp, axis: usize) -> Result<Self, HostArrayError> {
+        if axis >= self.ndim() {
+            return Err(HostArrayError::AxisOutOfBounds {
+                axis,
+                ndim: self.ndim(),
+            });
+        }
+        let values = storage_to_nums(&self.storage);
+        let in_strides = row_major_strides(&self.shape);
+        let size: usize = self.shape.iter().product();
+        let mut out = vec![Num::I(0); size];
+        let mut indices = vec![0usize; self.ndim()];
+        for (flat, slot) in out.iter_mut().enumerate() {
+            let mut remainder = flat;
+            for dim in (0..self.ndim()).rev() {
+                let dim_size = self.shape[dim].max(1);
+                indices[dim] = remainder % dim_size;
+                remainder /= dim_size;
+            }
+            let coordinate = indices[axis];
+            let mut source = flat - coordinate * in_strides[axis];
+            let mut accumulator = values[source];
+            for _ in 0..coordinate {
+                source += in_strides[axis];
+                accumulator = combine_nums(accumulator, values[source], op);
+            }
+            *slot = accumulator;
+        }
+        let storage = nums_to_storage(&out, self.dtype());
+        Self::from_parts(self.shape.clone(), storage)
     }
 
     /// Source `np.argmax`/`np.argmin` reduced along one axis.

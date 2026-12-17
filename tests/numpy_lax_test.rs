@@ -448,3 +448,33 @@ fn argmax_and_argmin_reduce_with_numpy_tie_and_nan_rules() {
     let bad_axis = jnp::argmax(&vector, Some(4), DType::Int32).unwrap_err();
     assert_eq!(bad_axis.source_class(), Some(SourceErrorClass::ValueError));
 }
+
+#[test]
+fn cumulative_sums_and_products_scan_each_axis() {
+    let vector = arr(&[4], vec![1.0, 2.0, 3.0, 4.0]);
+    close(
+        &f32_data(&jnp::cumsum(&vector, Some(0), None).unwrap()),
+        &[1.0, 3.0, 6.0, 10.0],
+    );
+    close(
+        &f32_data(&jnp::cumprod(&vector, Some(0), None).unwrap()),
+        &[1.0, 2.0, 6.0, 24.0],
+    );
+
+    let matrix = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    let along_columns = jnp::cumsum(&matrix, Some(0), None).unwrap();
+    assert_eq!(host(&along_columns).shape(), &[2, 2]);
+    close(&f32_data(&along_columns), &[1.0, 2.0, 4.0, 6.0]);
+
+    let along_rows = jnp::cumsum(&matrix, Some(1), None).unwrap();
+    close(&f32_data(&along_rows), &[1.0, 3.0, 3.0, 7.0]);
+
+    let flattened = jnp::cumsum(&matrix, None, None).unwrap();
+    close(&f32_data(&flattened), &[1.0, 3.0, 6.0, 10.0]);
+
+    let as_f64 = jnp::cumsum(&vector, Some(0), Some(DType::Float64)).unwrap();
+    assert_eq!(host(&as_f64).dtype(), DType::Float64);
+
+    let err = jnp::cumsum(&vector, Some(2), None).unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+}
