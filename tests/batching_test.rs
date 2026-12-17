@@ -1003,6 +1003,63 @@ fn vectorized_custom_dims_use_provider_equality_left_to_right() {
 }
 
 #[test]
+fn merge_bdims_uses_provider_equality_and_preserves_left_identity() {
+    let provider = TestBatchProvider::new(Vec::new());
+    let (left, left_calls, _) = CustomDim::new("merge-left", CustomDimBehavior::Equal(true));
+    let (right, right_calls, _) = CustomDim::new("merge-right", CustomDimBehavior::Equal(false));
+    let left = Arc::new(left) as CoreIrValue;
+    let right = Arc::new(right) as CoreIrValue;
+    let merged = merge_bdims(
+        &BatchDim::Custom(Arc::clone(&left)),
+        &BatchDim::Custom(Arc::clone(&right)),
+        &provider,
+    )
+    .unwrap();
+    let BatchDim::Custom(merged) = merged else {
+        panic!("custom dimensions must remain custom");
+    };
+    assert!(Arc::ptr_eq(&merged, &left));
+    assert_eq!(left_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(right_calls.load(Ordering::SeqCst), 0);
+
+    let (error_dim, error_calls, _) = CustomDim::new("merge-error", CustomDimBehavior::Error);
+    let err = merge_bdims(
+        &BatchDim::Custom(Arc::new(error_dim)),
+        &BatchDim::NotMapped,
+        &provider,
+    )
+    .unwrap_err();
+    assert_eq!(error_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(err.source_class(), Some(SourceErrorClass::TypeError));
+
+    let custom_right = BatchDim::Custom(Arc::clone(&right));
+    let merged = merge_bdims(&BatchDim::NotMapped, &custom_right, &provider).unwrap();
+    let BatchDim::Custom(merged) = merged else {
+        panic!("unmapped left must return custom right");
+    };
+    assert!(Arc::ptr_eq(&merged, &right));
+
+    let mut calls = [0_usize; 3];
+    let merged = jax::macros::_src::interpreters::batching::_merge_bdims!(
+        {
+            calls[0] += 1;
+            &BatchDim::NotMapped
+        },
+        {
+            calls[1] += 1;
+            &BatchDim::Axis(3)
+        },
+        {
+            calls[2] += 1;
+            &provider
+        },
+    )
+    .unwrap();
+    assert_eq!(merged, BatchDim::Axis(3));
+    assert_eq!(calls, [1; 3]);
+}
+
+#[test]
 fn vectorized_custom_dim_equality_errors_and_singletons_are_ordered() {
     let expected_value = TensorVal::arc(vec![1], vec![1.0]);
     let params = Arc::new(RwLock::new(IndexMap::new()));
@@ -1278,10 +1335,11 @@ fn add_batched_and_axis_utilities_work() {
     assert!(err2.to_string().contains("SpecMatchError"));
 
     // bdim_at_front + merge_bdims + matchaxis_symzeros
+    // Provider-aware merge preserves source equality ordering.
     let front = bdim_at_front(None, x, &BatchDim::Axis(1), 2, None, &prov).unwrap();
     assert_eq!(tensor_ref(&front).shape, vec![2, 3]);
     assert_eq!(
-        merge_bdims(&BatchDim::NotMapped, &BatchDim::Axis(2)),
+        merge_bdims(&BatchDim::NotMapped, &BatchDim::Axis(2), &prov).unwrap(),
         BatchDim::Axis(2)
     );
     let z = Arc::new(Zero::new(AbstractValueRef::new(TensorAval {
