@@ -2,15 +2,31 @@
 
 use std::sync::Arc;
 
+use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput, DtypeConfig, DtypeResult};
-use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput};
+use crate::_src::host_array::{HostArray, HostScalar, HostStorage};
 use crate::_src::lax::eval::value_as_host_array;
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 
 fn source_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+/// The source's weak integer defaults, materialized for the typed host seam.
+#[doc(hidden)]
+pub fn default_integer(value: i64) -> CoreIrValue {
+    let dtype = dtypes::default_int_dtype(&dtype_config());
+    let storage = match dtype {
+        DType::Int32 => HostStorage::I32(vec![value as i32]),
+        DType::Int64 => HostStorage::I64(vec![value]),
+        _ => unreachable!("integer defaults require a signed integer dtype"),
+    };
+    Arc::new(
+        HostArray::from_storage(Vec::new(), storage)
+            .expect("signed integer default must be a valid scalar host array"),
+    ) as CoreIrValue
 }
 
 fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
@@ -29,13 +45,13 @@ fn promoted_dtype(name: &str, values: &[&CoreIrValue]) -> Result<DType, CoreIrEr
             )))
         })
         .collect::<Result<Vec<_>, CoreIrError>>()?;
-    let dtype = match dtypes::result_type(&DtypeConfig::default(), &dtypes)
-        .map_err(|error| source_error(format!("{name}: {error}")))?
-    {
-        DtypeResult::Builtin(dtype) => dtype,
-        DtypeResult::Extended(_) => return Err(source_error("extended dtypes are unsupported")),
-    };
-    Ok(dtypes::to_inexact_dtype(dtype))
+    let config = dtype_config();
+    let (dtype, _) = dtypes::lattice_builtin_result_type(&config, &dtypes)
+        .map_err(|error| source_error(format!("{name}: {error}")))?;
+    Ok(dtypes::canonicalize_dtype(
+        &config,
+        dtypes::to_inexact_dtype(dtype),
+    ))
 }
 
 /// Source `promote_args_inexact`, restricted to the typed host-array seam.
