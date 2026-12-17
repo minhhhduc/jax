@@ -517,8 +517,14 @@ struct VmappableEntry {
 
 static VMAPPABLES: LazyLock<RwLock<HashMap<TypeId, VmappableEntry>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
-static SPEC_TYPES: LazyLock<RwLock<HashSet<TypeId>>> =
-    LazyLock::new(|| RwLock::new(HashSet::new()));
+static SPEC_TYPES: LazyLock<RwLock<HashSet<TypeId>>> = LazyLock::new(|| {
+    let mut set = HashSet::new();
+    // Source initialization adds the built-in `Sum` and `Infer` marker
+    // classes before any vmappable registration occurs.
+    set.insert(TypeId::of::<Sum>());
+    set.insert(TypeId::of::<Infer>());
+    RwLock::new(set)
+});
 static TO_ELT_HANDLERS: LazyLock<RwLock<HashMap<TypeId, ToEltHandler>>> =
     LazyLock::new(|| RwLock::new(HashMap::new()));
 static FROM_ELT_HANDLERS: LazyLock<RwLock<HashMap<TypeId, FromEltHandler>>> =
@@ -1637,14 +1643,33 @@ pub fn add_batched(
 // Axis Manipulation Utilities & Jaxpr Batching
 // ---------------------------------------------------------------------------
 
-pub fn merge_bdims(x: &BatchDim, y: &BatchDim) -> BatchDim {
-    if x == y || y.is_not_mapped() {
-        x.clone()
+pub fn _merge_bdims(
+    x: &BatchDim,
+    y: &BatchDim,
+    provider: &dyn BatchProvider,
+) -> Result<BatchDim, CoreIrError> {
+    let equal = match (x, y) {
+        (BatchDim::Custom(_), _) | (_, BatchDim::Custom(_)) => provider.batch_dim_equal(x, y)?,
+        (BatchDim::NotMapped, BatchDim::NotMapped) => true,
+        (BatchDim::Axis(left), BatchDim::Axis(right)) => left == right,
+        _ => false,
+    };
+    if equal || y.is_not_mapped() {
+        Ok(x.clone())
     } else if x.is_not_mapped() {
-        y.clone()
+        Ok(y.clone())
     } else {
-        x.clone()
+        Ok(x.clone())
     }
+}
+
+/// Compatibility alias for callers using the pre-source-name Rust spelling.
+pub fn merge_bdims(
+    x: &BatchDim,
+    y: &BatchDim,
+    provider: &dyn BatchProvider,
+) -> Result<BatchDim, CoreIrError> {
+    _merge_bdims(x, y, provider)
 }
 
 pub fn matchaxis(
@@ -2396,6 +2421,18 @@ mod vmappable_registration_tests {
 
     #[test]
     fn registration_replaces_source_tables_in_order() {
+        assert!(
+            SPEC_TYPES
+                .read()
+                .expect("spec_types lock poisoned")
+                .contains(&TypeId::of::<Sum>())
+        );
+        assert!(
+            SPEC_TYPES
+                .read()
+                .expect("spec_types lock poisoned")
+                .contains(&TypeId::of::<Infer>())
+        );
         let state = Arc::new(DropState {
             data_type: TypeId::of::<Data>(),
             new_spec: TypeId::of::<NewSpec>(),

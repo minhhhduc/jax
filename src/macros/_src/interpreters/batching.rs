@@ -97,7 +97,13 @@ macro_rules! batching_batch_subtrace_2 {
     }};
 }
 
+#[macro_export]
+macro_rules! batching__merge_bdims {
+    ($left:expr, $right:expr, $prov:expr $(,)?) => {{ $crate::_src::interpreters::batching::_merge_bdims($left, $right, $prov) }};
+}
+
 pub use crate::{
+    batching__merge_bdims as _merge_bdims, batching__merge_bdims as merge_bdims,
     batching_batch_jaxpr as batch_jaxpr, batching_batch_jaxpr_axes as batch_jaxpr_axes,
     batching_batch_subtrace as batch_subtrace, batching_batch_subtrace_2 as batch_subtrace_2,
     batching_defvectorized as defvectorized, batching_flatten_fun_for_vmap as flatten_fun_for_vmap,
