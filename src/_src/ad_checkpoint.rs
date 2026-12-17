@@ -1,0 +1,241 @@
+//! Rematerialization policies from `jax/_src/ad_checkpoint.py`.
+//!
+//! The checkpoint/remat primitives and their transformation rules depend on
+//! dispatcher and lowering layers that are not translated yet; the policy
+//! functions below are the source-defined decision logic shared by those rules
+//! and are exercised independently.
+
+use std::collections::HashSet;
+use std::sync::Arc;
+
+use super::core::{AbstractValueRef, JaxprParams, PrimitiveRef, SourceError, SourceErrorClass};
+use super::interpreters::partial_eval::{RematCases, RematPolicyResult};
+use super::lax::lax::param_dimension_numbers;
+
+/// One policy query: primitive, operand avals and params (`policy(prim, *avals,
+/// **params)`).
+pub struct PolicyCall<'a> {
+    pub primitive: &'a PrimitiveRef,
+    pub avals: &'a [AbstractValueRef],
+    pub params: &'a JaxprParams,
+}
+
+pub type RematPolicy = Arc<dyn Fn(&PolicyCall<'_>) -> RematPolicyResult + Send + Sync>;
+
+fn policy_error(message: impl Into<String>) -> SourceError {
+    SourceError::new(SourceErrorClass::ValueError, message)
+}
+
+fn primitive_name(call: &PolicyCall<'_>) -> Result<String, SourceError> {
+    call.primitive.name()
+}
+
+fn param_name(call: &PolicyCall<'_>) -> Option<String> {
+    let value = call
+        .params
+        .read()
+        .expect("JaxprParams lock poisoned")
+        .get("name")
+        .cloned()?;
+    let any = &*value as &dyn std::any::Any;
+    any.downcast_ref::<String>().cloned()
+}
+
+/// Source `everything_saveable`.
+pub fn everything_saveable() -> RematPolicy {
+    Arc::new(|_call| RematPolicyResult::Bool(true))
+}
+
+/// Source `nothing_saveable`.
+pub fn nothing_saveable() -> RematPolicy {
+    Arc::new(|_call| RematPolicyResult::Bool(false))
+}
+
+fn is_dot_dense(primitive: &PrimitiveRef) -> Result<bool, SourceError> {
+    let name = primitive.name()?;
+    Ok(matches!(
+        name.as_str(),
+        "dot_general" | "conv_general_dilated" | "scaled_matmul_wrapper"
+    ))
+}
+
+/// Source `dots_saveable` (also `checkpoint_dots`).
+pub fn dots_saveable() -> RematPolicy {
+    Arc::new(|call| match is_dot_dense(call.primitive) {
+        Ok(saveable) => RematPolicyResult::Bool(saveable),
+        Err(_) => RematPolicyResult::Bool(false),
+    })
+}
+
+/// Source `dots_with_no_batch_dims_saveable`.
+pub fn dots_with_no_batch_dims_saveable() -> RematPolicy {
+    Arc::new(|call| {
+        let Ok(name) = call.primitive.name() else {
+            return RematPolicyResult::Bool(false);
+        };
+        match name.as_str() {
+            "dot_general" => {
+                let Ok(((_, _), (lhs_batch, rhs_batch))) = param_dimension_numbers(call.params)
+                else {
+                    return RematPolicyResult::Bool(false);
+                };
+                RematPolicyResult::Bool(lhs_batch.is_empty() && rhs_batch.is_empty())
+            }
+            "scaled_matmul_wrapper" => {
+                let batch = call
+                    .avals
+                    .first()
+                    .and_then(|aval| aval.comparison())
+                    .and_then(|comparison| comparison.shape.first().cloned());
+                RematPolicyResult::Bool(batch == Some(num_bigint::BigInt::from(1)))
+            }
+            _ => RematPolicyResult::Bool(false),
+        }
+    })
+}
+
+/// Source `offload_dot_with_no_batch_dims`.
+pub fn offload_dot_with_no_batch_dims(
+    offload_src: impl Into<String>,
+    offload_dst: impl Into<String>,
+) -> RematPolicy {
+    let offload_src = offload_src.into();
+    let offload_dst = offload_dst.into();
+    Arc::new(move |call| {
+        let Ok(name) = call.primitive.name() else {
+            return RematPolicyResult::Cases(RematCases::Recompute);
+        };
+        if name == "dot_general"
+            && let Ok(((_, _), (lhs_batch, rhs_batch))) = param_dimension_numbers(call.params)
+            && lhs_batch.is_empty()
+            && rhs_batch.is_empty()
+        {
+            return RematPolicyResult::Cases(RematCases::Offloadable {
+                src: offload_src.clone(),
+                dst: offload_dst.clone(),
+            });
+        }
+        RematPolicyResult::Cases(RematCases::Recompute)
+    })
+}
+
+/// Source `save_anything_except_these_names` (the source policy saves
+/// everything, so the name list is intentionally unused).
+pub fn save_anything_except_these_names(_names_not_to_save: &[&str]) -> RematPolicy {
+    Arc::new(|_call| RematPolicyResult::Bool(true))
+}
+
+fn named_policy(names: HashSet<String>, allow: bool) -> RematPolicy {
+    Arc::new(move |call| {
+        let Some(name) = param_name(call) else {
+            return RematPolicyResult::Bool(false);
+        };
+        RematPolicyResult::Bool(names.contains(&name) == allow)
+    })
+}
+
+/// Source `save_any_names_but_these`.
+pub fn save_any_names_but_these(names_not_to_save: &[&str]) -> RematPolicy {
+    let names: HashSet<String> = names_not_to_save
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    Arc::new(move |call| {
+        let Some(name) = param_name(call) else {
+            return RematPolicyResult::Bool(false);
+        };
+        RematPolicyResult::Bool(!names.contains(&name))
+    })
+}
+
+/// Source `save_only_these_names`.
+pub fn save_only_these_names(names_which_can_be_saved: &[&str]) -> RematPolicy {
+    let names: HashSet<String> = names_which_can_be_saved
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    named_policy(names, true)
+}
+
+/// Source `save_and_offload_only_these_names`.
+pub fn save_and_offload_only_these_names(
+    names_which_can_be_saved: &[&str],
+    names_which_can_be_offloaded: &[&str],
+    offload_src: impl Into<String>,
+    offload_dst: impl Into<String>,
+) -> Result<RematPolicy, SourceError> {
+    let saveable: HashSet<String> = names_which_can_be_saved
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    let offloadable: HashSet<String> = names_which_can_be_offloaded
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect();
+    let intersection: Vec<&String> = saveable.intersection(&offloadable).collect();
+    if !intersection.is_empty() {
+        return Err(policy_error(format!(
+            "The names should be exclusive and should not intersect in \
+             `names_which_can_be_saved` and `names_which_can_be_offloaded`. Got \
+             names_which_can_be_saved={saveable:?}, \
+             names_which_can_be_offloaded={offloadable:?} and \
+             the intersection={intersection:?}"
+        )));
+    }
+    let offload_src = offload_src.into();
+    let offload_dst = offload_dst.into();
+    Ok(Arc::new(move |call| {
+        let Some(name) = param_name(call) else {
+            return RematPolicyResult::Cases(RematCases::Recompute);
+        };
+        if saveable.contains(&name) {
+            return RematPolicyResult::Cases(RematCases::Saveable);
+        }
+        if offloadable.contains(&name) {
+            return RematPolicyResult::Cases(RematCases::Offloadable {
+                src: offload_src.clone(),
+                dst: offload_dst.clone(),
+            });
+        }
+        RematPolicyResult::Cases(RematCases::Recompute)
+    }))
+}
+
+/// Source `save_from_both_policies`: logical OR, erroring when either policy
+/// returns a non-boolean decision.
+pub fn save_from_both_policies(policy_1: RematPolicy, policy_2: RematPolicy) -> RematPolicy {
+    Arc::new(move |call| {
+        let out1 = policy_1(call);
+        let out2 = policy_2(call);
+        match (&out1, &out2) {
+            (RematPolicyResult::Bool(left), RematPolicyResult::Bool(right)) => {
+                RematPolicyResult::Bool(*left || *right)
+            }
+            _ => RematPolicyResult::Bool(false),
+        }
+    })
+}
+
+/// Test hook: evaluate `save_from_both_policies` and report the source
+/// ValueError for non-boolean policy results.
+pub fn try_save_from_both_policies(
+    policy_1: &RematPolicy,
+    policy_2: &RematPolicy,
+    call: &PolicyCall<'_>,
+) -> Result<bool, SourceError> {
+    let out1 = policy_1(call);
+    let out2 = policy_2(call);
+    match (&out1, &out2) {
+        (RematPolicyResult::Bool(left), RematPolicyResult::Bool(right)) => Ok(*left || *right),
+        _ => Err(policy_error(format!(
+            "The return value of the policies should be a boolean. Got: \
+             {out1:?} and {out2:?}. Please write a custom policy function directly, \
+             rather than using this helper function."
+        ))),
+    }
+}
+
+/// Source `remat_policy` primitive-name lookup used by the named policies.
+pub fn is_name_primitive(call: &PolicyCall<'_>) -> bool {
+    primitive_name(call).is_ok_and(|name| name == "name")
+}

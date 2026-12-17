@@ -33,3 +33,19 @@ Source: `jax/_src/monitoring.py`; public exports: `jax/monitoring.py`.
 - Missing-callback unregistration returns a structured Rust error rather than a Python `AssertionError`.
 - The baseline `clear_event_listeners` function replaces three event-listener lists but does not replace the scalar list because `_scalar_listeners` is absent from its global declaration. The Rust translation preserves and tests this observable baseline behavior; it is not silently fixed during translation.
 - Ordered metadata, live-list/replacement behavior, and arbitrary-precision integers are tested using pure-Rust `num-bigint` 0.5.1. Macro positional arguments are evaluated before metadata, once each; Python bool values map to integer 0/1. Listener selection and mutation are serialized against list replacement. Focused re-review resolved the four reported cache/monitoring findings; concurrent linearizability was checked in source, without an adversarial multi-thread test.
+
+## Remat policies
+
+Source: `jax/_src/ad_checkpoint.py`; Rust: `src/_src/ad_checkpoint.rs`, with the
+case types from `partial_eval.py` in `src/_src/interpreters/partial_eval.rs`.
+
+- A policy is `Arc<dyn Fn(&PolicyCall) -> RematPolicyResult>` because Python
+  policies receive `(prim, *avals, **params)` dynamically. `RematPolicyResult`
+  is either `Bool` or `Cases`; `ensure_enum` performs the source's
+  bool-to-`Saveable`/`Recompute` normalization.
+- `Offloadable` carries `src`/`dst` memory-kind strings, matching the source
+  NamedTuple; the device-put/reload equations themselves remain untranslated
+  with the dispatcher layer.
+- `save_from_both_policies` is provided as a policy, and the checked form
+  `try_save_from_both_policies` reproduces the source ValueError when a composed
+  policy returns a non-boolean decision.

@@ -1243,6 +1243,29 @@ pub trait PartialEvalEvalRuntime: PartialEvalRuntime + PartialEvalValueProvider 
 /// while tracing the known part.
 type TracedUnknownSplit = (Vec<bool>, Jaxpr, Vec<AbstractValueRef>, Vec<Option<usize>>);
 
+/// Rematerialization decision for one residual (`pe.RematCases`).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RematCases {
+    Recompute,
+    Saveable,
+    Offloadable { src: String, dst: String },
+}
+
+/// Source `ensure_enum`: normalize a policy result to [`RematCases`].
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum RematPolicyResult {
+    Bool(bool),
+    Cases(RematCases),
+}
+
+pub fn ensure_enum(case: RematPolicyResult) -> RematCases {
+    match case {
+        RematPolicyResult::Bool(true) => RematCases::Saveable,
+        RematPolicyResult::Bool(false) => RematCases::Recompute,
+        RematPolicyResult::Cases(case) => case,
+    }
+}
+
 /// Forwarding specification for [`partial_eval_jaxpr_nounits_fwd`].
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum FwdSpec {
