@@ -9,7 +9,7 @@ use std::cell::RefCell;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, RwLock, Weak};
+use std::sync::{Arc, LazyLock, RwLock, Weak};
 
 use indexmap::IndexMap;
 
@@ -1795,6 +1795,413 @@ where
         runtime.check_jaxpr(&jaxpr).map_err(JaxprError::Source)?;
     }
     Ok((jaxpr, out_avals))
+}
+
+/// Result tuple of a policy-driven partial-evaluation rule.
+pub struct PartialEvalCustomResult {
+    pub known_eqn: Option<JaxprEqn>,
+    pub staged_eqn: Option<JaxprEqn>,
+    pub unks_out: Vec<bool>,
+    pub inst_out: Vec<bool>,
+    pub residuals: Vec<Var>,
+}
+
+/// Rule registered for one primitive during policy-driven partial evaluation.
+pub type PartialEvalCustomRule = Arc<
+    dyn Fn(
+            &super::super::ad_checkpoint::RematPolicy,
+            &[bool],
+            &[bool],
+            &JaxprEqn,
+        ) -> Result<PartialEvalCustomResult, CoreIrError>
+        + Send
+        + Sync,
+>;
+
+static PARTIAL_EVAL_CUSTOM_RULES: LazyLock<RwLock<HashMap<usize, PartialEvalCustomRule>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+pub fn register_partial_eval_custom_rule(prim: &Primitive, rule: PartialEvalCustomRule) {
+    PARTIAL_EVAL_CUSTOM_RULES
+        .write()
+        .expect("partial_eval_jaxpr_custom_rules lock poisoned")
+        .insert(prim.allocation_id(), rule);
+}
+
+pub fn get_partial_eval_custom_rule(prim: &PrimitiveRef) -> Option<PartialEvalCustomRule> {
+    PARTIAL_EVAL_CUSTOM_RULES
+        .read()
+        .expect("partial_eval_jaxpr_custom_rules lock poisoned")
+        .get(&prim.allocation_id())
+        .cloned()
+}
+
+/// Output of [`partial_eval_jaxpr_stateful`].
+pub struct PartialEvalCustomOutput {
+    pub jaxpr_known: Jaxpr,
+    pub jaxpr_staged: Jaxpr,
+    pub out_unknowns: Vec<bool>,
+    pub out_inst: Vec<bool>,
+    pub num_res: usize,
+    pub num_res_ref: usize,
+}
+
+#[derive(Default)]
+struct CustomEnv {
+    // Variables are hashed by allocation identity: their aval lives behind a
+    // lock, so the `Var` value itself is not a stable map key.
+    values: HashMap<usize, (bool, bool)>,
+    residuals: Vec<Var>,
+    residual_set: HashSet<usize>,
+    residual_refs: Vec<Var>,
+    residual_ref_set: HashSet<usize>,
+}
+
+impl CustomEnv {
+    fn read(&self, atom: &Atom) -> Result<(bool, bool), JaxprError> {
+        match atom {
+            Atom::Var(var) => self
+                .values
+                .get(&var.allocation_id())
+                .copied()
+                .ok_or_else(|| JaxprError::Assertion {
+                    message: "partial_eval_jaxpr_custom read of an unbound variable".to_owned(),
+                }),
+            Atom::Literal(_) => Ok((false, true)),
+        }
+    }
+
+    fn write(&mut self, unknown: bool, instantiated: bool, var: &Var) -> Result<(), JaxprError> {
+        if unknown && !instantiated {
+            return Err(JaxprError::Assertion {
+                message: "partial_eval_jaxpr_custom cannot write (unknown, not instantiated)"
+                    .to_owned(),
+            });
+        }
+        self.values
+            .insert(var.allocation_id(), (unknown, instantiated));
+        Ok(())
+    }
+
+    fn ensure_instantiated(&mut self, instantiated: bool, atom: &Atom) {
+        if let Atom::Var(var) = atom
+            && !instantiated
+            && self.residual_set.insert(var.allocation_id())
+        {
+            self.residuals.push(var.clone());
+        }
+    }
+
+    fn add_residual(&mut self, var: &Var, is_ref: bool) {
+        if is_ref {
+            if self.residual_ref_set.insert(var.allocation_id()) {
+                self.residual_refs.push(var.clone());
+            }
+        } else if self.residual_set.insert(var.allocation_id()) {
+            self.residuals.push(var.clone());
+        }
+    }
+}
+
+fn atom_avals(eqn: &JaxprEqn) -> Vec<AbstractValueRef> {
+    eqn.invars()
+        .read()
+        .expect("Jaxpr eqn invars lock poisoned")
+        .iter()
+        .map(Atom::aval)
+        .collect()
+}
+
+/// Source `partial_eval_jaxpr_stateful`: split a jaxpr into known and staged
+/// parts using a remat policy, returning residual counts.
+#[allow(clippy::too_many_arguments)]
+pub fn partial_eval_jaxpr_stateful(
+    jaxpr: &Jaxpr,
+    in_unknowns: &[bool],
+    in_inst: &[bool],
+    ensure_out_unknowns: &[bool],
+    ensure_out_inst: &[bool],
+    saveable: Option<&super::super::ad_checkpoint::RematPolicy>,
+    runtime: &dyn PartialEvalRuntime,
+) -> Result<PartialEvalCustomOutput, JaxprError> {
+    let invars = jaxpr
+        .invars()
+        .read()
+        .expect("Jaxpr invars lock poisoned")
+        .clone();
+    let constvars = jaxpr
+        .constvars()
+        .read()
+        .expect("Jaxpr constvars lock poisoned")
+        .clone();
+    let outvars = jaxpr
+        .outvars()
+        .read()
+        .expect("Jaxpr outvars lock poisoned")
+        .clone();
+    let eqns = jaxpr
+        .eqns()
+        .read()
+        .expect("Jaxpr eqns lock poisoned")
+        .clone();
+    if in_unknowns.len() != invars.len()
+        || in_inst.len() != invars.len()
+        || ensure_out_unknowns.len() != outvars.len()
+        || ensure_out_inst.len() != outvars.len()
+    {
+        return Err(JaxprError::Assertion {
+            message: "partial_eval_jaxpr_stateful mask lengths do not match the jaxpr".to_owned(),
+        });
+    }
+    let default_policy = super::super::ad_checkpoint::everything_saveable();
+    let policy = saveable.unwrap_or(&default_policy);
+
+    let mut env = CustomEnv::default();
+    for (var, (unknown, instantiated)) in invars.iter().zip(in_unknowns.iter().zip(in_inst.iter()))
+    {
+        env.write(*unknown, *instantiated, var)?;
+    }
+    for var in &constvars {
+        env.write(false, true, var)?;
+    }
+
+    let mut known_eqns = Vec::new();
+    let mut staged_eqns = Vec::new();
+    for eqn in &eqns {
+        let mut unks_in = Vec::new();
+        let mut inst_in = Vec::new();
+        for atom in eqn
+            .invars()
+            .read()
+            .expect("Jaxpr eqn invars lock poisoned")
+            .iter()
+        {
+            let (unknown, instantiated) = env.read(atom)?;
+            unks_in.push(unknown);
+            inst_in.push(instantiated);
+        }
+        let outvars_eqn = eqn
+            .outvars()
+            .read()
+            .expect("Jaxpr eqn outvars lock poisoned")
+            .clone();
+        if let Some(rule) = get_partial_eval_custom_rule(&eqn.primitive()) {
+            let result = rule(policy, &unks_in, &inst_in, eqn).map_err(JaxprError::Core)?;
+            if let Some(known) = result.known_eqn {
+                known_eqns.push(known);
+            }
+            if let Some(staged) = result.staged_eqn {
+                staged_eqns.push(staged);
+            }
+            for residual in &result.residuals {
+                let is_ref = residual.aval().ref_parts().is_some();
+                env.add_residual(residual, is_ref);
+            }
+            for (var, (unknown, instantiated)) in outvars_eqn
+                .iter()
+                .zip(result.unks_out.iter().zip(result.inst_out.iter()))
+            {
+                env.write(*unknown, *instantiated, var)?;
+            }
+        } else if unks_in.iter().any(|unknown| *unknown) {
+            let mut inputs = Vec::with_capacity(outvars_eqn.len());
+            for (atom, instantiated) in eqn
+                .invars()
+                .read()
+                .expect("Jaxpr eqn invars lock poisoned")
+                .iter()
+                .zip(inst_in.iter())
+            {
+                env.ensure_instantiated(*instantiated, atom);
+                inputs.push(atom.clone());
+            }
+            staged_eqns.push(eqn.replace(core::JaxprEqnReplacement {
+                invars: Some(inputs),
+                ..core::JaxprEqnReplacement::default()
+            }));
+            for var in &outvars_eqn {
+                env.write(true, true, var)?;
+            }
+        } else {
+            known_eqns.push(eqn.clone());
+            let avals = atom_avals(eqn);
+            let decision = ensure_enum(policy(&super::super::ad_checkpoint::PolicyCall {
+                primitive: &eqn.primitive(),
+                avals: &avals,
+                params: &eqn.params(),
+            }));
+            let effectful = !eqn.effects().is_empty();
+            match decision {
+                _ if effectful || matches!(decision, RematCases::Saveable) => {
+                    // Effectful primitives run once in the known jaxpr and their
+                    // outputs stay available there.
+                    for var in &outvars_eqn {
+                        env.write(false, false, var)?;
+                    }
+                }
+                RematCases::Offloadable { .. } => {
+                    return Err(JaxprError::Core(CoreIrError::Source(SourceError::new(
+                        SourceErrorClass::ProviderError,
+                        "remat offload requires the untranslated device_put lowering",
+                    ))));
+                }
+                RematCases::Recompute => {
+                    let mut inputs = Vec::with_capacity(outvars_eqn.len());
+                    for (atom, instantiated) in eqn
+                        .invars()
+                        .read()
+                        .expect("Jaxpr eqn invars lock poisoned")
+                        .iter()
+                        .zip(inst_in.iter())
+                    {
+                        env.ensure_instantiated(*instantiated, atom);
+                        inputs.push(atom.clone());
+                    }
+                    staged_eqns.push(eqn.replace(core::JaxprEqnReplacement {
+                        invars: Some(inputs),
+                        ..core::JaxprEqnReplacement::default()
+                    }));
+                    for var in &outvars_eqn {
+                        env.write(false, true, var)?;
+                    }
+                }
+                RematCases::Saveable => unreachable!("handled by the guard arm"),
+            }
+        }
+    }
+
+    let mut out_unknowns = Vec::with_capacity(outvars.len());
+    let mut out_inst = Vec::with_capacity(outvars.len());
+    for atom in &outvars {
+        let (unknown, instantiated) = env.read(atom)?;
+        out_unknowns.push(unknown);
+        out_inst.push(instantiated);
+    }
+    for (unknown, ensure) in out_unknowns.iter_mut().zip(ensure_out_unknowns.iter()) {
+        *unknown |= *ensure;
+    }
+    for (instantiated, ensure) in out_inst.iter_mut().zip(ensure_out_inst.iter()) {
+        *instantiated |= *ensure;
+    }
+    for ((atom, instantiated), ensure) in outvars
+        .iter()
+        .zip(out_inst.iter())
+        .zip(ensure_out_inst.iter())
+    {
+        if *ensure {
+            env.ensure_instantiated(*instantiated, atom);
+        }
+    }
+
+    let ins_known: Vec<Var> = invars
+        .iter()
+        .zip(in_unknowns.iter())
+        .filter_map(|(var, unknown)| (!*unknown).then_some(var.clone()))
+        .collect();
+    let outs_known: Vec<Atom> = outvars
+        .iter()
+        .zip(out_unknowns.iter())
+        .filter_map(|(atom, unknown)| (!*unknown).then_some(atom.clone()))
+        .collect();
+    let ins_known_set: HashSet<usize> = ins_known.iter().map(Var::allocation_id).collect();
+    let mut non_input_refs = Vec::new();
+    for residual in &env.residual_refs {
+        if !ins_known_set.contains(&residual.allocation_id()) {
+            non_input_refs.push(residual.clone());
+        }
+    }
+    let mut ins_known_and_refs = ins_known.clone();
+    ins_known_and_refs.extend(non_input_refs.iter().cloned());
+    let mut known_outvars = outs_known;
+    known_outvars.extend(env.residuals.iter().cloned().map(Atom::Var));
+    let known_effects =
+        make_jaxpr_effects(&constvars, &ins_known_and_refs, &known_outvars, &known_eqns)?;
+    let jaxpr_known = jaxpr.replace(
+        runtime,
+        JaxprReplacement {
+            invars: Some(Some(ins_known_and_refs)),
+            outvars: Some(Some(known_outvars)),
+            eqns: Some(Some(known_eqns)),
+            effects: Some(known_effects),
+            debug_info: Some(jaxpr.debug_info().with_unknown_names()),
+            ..JaxprReplacement::default()
+        },
+    )?;
+    if runtime.enable_checks() {
+        runtime
+            .check_jaxpr(&jaxpr_known)
+            .map_err(JaxprError::Source)?;
+    }
+
+    let ins_staged: Vec<Var> = invars
+        .iter()
+        .zip(in_inst.iter())
+        .filter_map(|(var, instantiated)| (!*instantiated).then_some(var.clone()))
+        .collect();
+    let outs_staged: Vec<Atom> = outvars
+        .iter()
+        .zip(out_inst.iter())
+        .filter_map(|(atom, instantiated)| (!*instantiated).then_some(atom.clone()))
+        .collect();
+    let mut staged_invars = env.residuals.clone();
+    staged_invars.extend(non_input_refs.iter().cloned());
+    staged_invars.extend(ins_staged);
+    let staged_effects =
+        make_jaxpr_effects(&constvars, &staged_invars, &outs_staged, &staged_eqns)?;
+    let jaxpr_staged = jaxpr.replace(
+        runtime,
+        JaxprReplacement {
+            invars: Some(Some(staged_invars)),
+            outvars: Some(Some(outs_staged)),
+            eqns: Some(Some(staged_eqns)),
+            effects: Some(staged_effects),
+            debug_info: Some(jaxpr.debug_info().with_unknown_names()),
+            ..JaxprReplacement::default()
+        },
+    )?;
+    if runtime.enable_checks() {
+        runtime
+            .check_jaxpr(&jaxpr_staged)
+            .map_err(JaxprError::Source)?;
+    }
+
+    Ok(PartialEvalCustomOutput {
+        jaxpr_known,
+        jaxpr_staged,
+        out_unknowns,
+        out_inst,
+        num_res: env.residuals.len(),
+        num_res_ref: non_input_refs.len(),
+    })
+}
+
+/// Source `partial_eval_jaxpr_custom`: the stateful split, rejecting residual
+/// refs (the source raises `ValueError` for stateful jaxprs).
+pub fn partial_eval_jaxpr_custom(
+    jaxpr: &Jaxpr,
+    in_unknowns: &[bool],
+    in_inst: &[bool],
+    ensure_out_unknowns: &[bool],
+    ensure_out_inst: &[bool],
+    saveable: Option<&super::super::ad_checkpoint::RematPolicy>,
+    runtime: &dyn PartialEvalRuntime,
+) -> Result<PartialEvalCustomOutput, JaxprError> {
+    let out = partial_eval_jaxpr_stateful(
+        jaxpr,
+        in_unknowns,
+        in_inst,
+        ensure_out_unknowns,
+        ensure_out_inst,
+        saveable,
+        runtime,
+    )?;
+    if out.num_res_ref != 0 {
+        return Err(JaxprError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "Cannot use `partial_eval_jaxpr_custom` with stateful jaxprs.",
+        )));
+    }
+    Ok(out)
 }
 
 /// Source `prune_jaxpr_outputs`: drop outputs whose `used_outputs` entry is

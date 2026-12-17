@@ -49,3 +49,9 @@ case types from `partial_eval.py` in `src/_src/interpreters/partial_eval.rs`.
 - `save_from_both_policies` is provided as a policy, and the checked form
   `try_save_from_both_policies` reproduces the source ValueError when a composed
   policy returns a non-boolean decision.
+- `partial_eval_jaxpr_stateful`/`partial_eval_jaxpr_custom` accept explicit
+  boolean masks instead of the source's `bool | Sequence[bool]` union.
+  `Offloadable` decisions report a provider error while `device_put` lowering is
+  untranslated instead of silently recomputing. `has_effects` treats every
+  effect as effectful because the two internal effect kinds it excludes
+  (`NamedAxisEffect`, `InternalMutableArrayEffect`) are not ported yet.

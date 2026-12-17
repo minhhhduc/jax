@@ -18,10 +18,10 @@ use jax::_src::interpreters::partial_eval::{
     close_jaxpr, convert_constvars_jaxpr, dce_jaxpr, dce_jaxpr_closed_call_rule, dce_jaxpr_consts,
     dedup_jaxpr_outputs, default_process_primitive, dynamic_default_process_primitive,
     dynamic_new_arg, dynamic_to_jaxpr_tracer, has_effects, instantiate_const, make_jaxpr_effects,
-    move_binders_to_back, move_binders_to_front, move_envvars, new_eqn_recipe, partition_pvals,
-    prune_jaxpr_outputs, separate_consts, to_jaxpr_tracer, trace_to_jaxpr_dynamic,
-    trace_to_jaxpr_nocache, trace_to_jaxpr_nounits, trace_to_subjaxpr_nounits_fwd,
-    tracers_to_jaxpr,
+    move_binders_to_back, move_binders_to_front, move_envvars, new_eqn_recipe,
+    partial_eval_jaxpr_custom, partition_pvals, prune_jaxpr_outputs, separate_consts,
+    to_jaxpr_tracer, trace_to_jaxpr_dynamic, trace_to_jaxpr_nocache, trace_to_jaxpr_nounits,
+    trace_to_subjaxpr_nounits_fwd, tracers_to_jaxpr,
 };
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
 use jax::_src::source_info_util::{NameStack, SourceInfo, new_name_stack_with_name};
@@ -1651,4 +1651,126 @@ fn trace_to_jaxpr_nocache_closes_jaxpr_and_reports_no_tracing() {
     .unwrap_err();
     assert_eq!(err.source_class(), Some(SourceErrorClass::RuntimeError));
     assert!(err.to_string().contains("'no_tracing' is set"), "{err}");
+}
+
+#[test]
+fn partial_eval_jaxpr_custom_splits_by_remat_policy() {
+    use jax::_src::ad_checkpoint::{everything_saveable, nothing_saveable};
+    use jax::_src::core::{JaxprParams, primitive_ref};
+
+    let runtime = TestRuntime::new(true);
+    let sin = primitive("sin");
+    let mul = primitive("mul");
+    let a = Var::new(ScalarAval::new("f32[]"));
+    let b = Var::new(ScalarAval::new("f32[]"));
+    let c = Var::new(ScalarAval::new("f32[]"));
+    let d = Var::new(ScalarAval::new("f32[]"));
+    let make_jaxpr = || {
+        Jaxpr::new_normal(
+            &runtime,
+            vec![],
+            vec![a.clone(), b.clone()],
+            vec![Atom::Var(c.clone()), Atom::Var(d.clone())],
+            vec![
+                new_jaxpr_eqn(
+                    vec![Atom::Var(a.clone())],
+                    vec![c.clone()],
+                    primitive_ref(&sin),
+                    JaxprParams::default(),
+                    Effects::new(),
+                    Some(runtime.current_source_info()),
+                    runtime.current_jaxpr_eqn_context().unwrap(),
+                ),
+                new_jaxpr_eqn(
+                    vec![Atom::Var(c.clone()), Atom::Var(b.clone())],
+                    vec![d.clone()],
+                    primitive_ref(&mul),
+                    JaxprParams::default(),
+                    Effects::new(),
+                    Some(runtime.current_source_info()),
+                    runtime.current_jaxpr_eqn_context().unwrap(),
+                ),
+            ],
+            Effects::new(),
+            Some(test_debug_info(None, ResultPaths::Unknown)),
+            false,
+            None,
+        )
+        .unwrap()
+    };
+    let jaxpr = make_jaxpr();
+
+    // Fully known inputs with everything saveable: no staged jaxpr.
+    let out = partial_eval_jaxpr_custom(
+        &jaxpr,
+        &[false, false],
+        &[true, true],
+        &[false, false],
+        &[false, false],
+        Some(&everything_saveable()),
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(out.out_unknowns, vec![false, false]);
+    // `Saveable` writes outputs as available-but-not-instantiated, like source.
+    assert_eq!(out.out_inst, vec![false, false]);
+    assert_eq!(out.num_res, 0);
+    assert_eq!(out.jaxpr_known.eqns().read().unwrap().len(), 2);
+    assert_eq!(out.jaxpr_staged.eqns().read().unwrap().len(), 0);
+    // Source keeps non-instantiated outputs in the staged jaxpr's outvars.
+    assert_eq!(out.jaxpr_staged.outvars().read().unwrap().len(), 2);
+
+    // Same inputs with nothing saveable: equations are duplicated (known run
+    // plus staged recomputation) and the staged outputs are not instantiated.
+    let out = partial_eval_jaxpr_custom(
+        &jaxpr,
+        &[false, false],
+        &[true, true],
+        &[false, false],
+        &[false, false],
+        Some(&nothing_saveable()),
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(out.jaxpr_known.eqns().read().unwrap().len(), 2);
+    assert_eq!(out.jaxpr_staged.eqns().read().unwrap().len(), 2);
+    assert_eq!(out.out_unknowns, vec![false, false]);
+    assert_eq!(out.out_inst, vec![true, true]);
+    // Instantiated inputs are not re-bound as staged invars; the staged jaxpr
+    // references them from the known side.
+    assert_eq!(out.jaxpr_staged.invars().read().unwrap().len(), 0);
+
+    // Unknown inputs stay staged, and the non-instantiated known input becomes
+    // a residual threaded into both jaxprs.
+    let out = partial_eval_jaxpr_custom(
+        &jaxpr,
+        &[true, false],
+        &[true, false],
+        &[false, false],
+        &[false, false],
+        Some(&nothing_saveable()),
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(out.out_unknowns, vec![true, true]);
+    assert_eq!(out.num_res, 1);
+    assert_eq!(out.jaxpr_known.eqns().read().unwrap().len(), 0);
+    assert_eq!(out.jaxpr_known.outvars().read().unwrap().len(), 1);
+    assert_eq!(out.jaxpr_staged.invars().read().unwrap().len(), 2);
+    // Both outputs are instantiated on the staged side, so no staged outvars.
+    assert_eq!(out.jaxpr_staged.outvars().read().unwrap().len(), 0);
+
+    // ensure_out_unknowns forces the corresponding outputs to be unknown.
+    let forced = partial_eval_jaxpr_custom(
+        &jaxpr,
+        &[false, false],
+        &[true, true],
+        &[true, false],
+        &[false, false],
+        Some(&everything_saveable()),
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(forced.out_unknowns, vec![true, false]);
+    let _ = make_jaxpr;
 }
