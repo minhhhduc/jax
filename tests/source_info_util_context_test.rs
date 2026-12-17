@@ -20,7 +20,7 @@ fn extend_manager_pushes_a_scope_and_restores() {
     assert_eq!(stack, new_name_stack_with_name("vmap"));
     assert_eq!(current_name_stack(), stack);
     assert_eq!(current_name_stack().to_string(), "vmap");
-    manager.exit();
+    manager.exit().expect("exit");
     assert!(current_name_stack().is_empty());
 }
 
@@ -30,7 +30,7 @@ fn transform_manager_pushes_a_transform_and_restores() {
     let stack = manager.enter();
     assert_eq!(stack, new_name_stack().transform("grad"));
     assert!(current_name_stack().to_string().contains("grad"));
-    manager.exit();
+    manager.exit().expect("exit");
     assert!(current_name_stack().is_empty());
 }
 
@@ -40,13 +40,13 @@ fn set_and_reset_managers_replace_the_stack() {
     let mut manager = SetNameStack::new(new_name_stack_with_name("inner"));
     manager.enter();
     assert_eq!(current_name_stack(), new_name_stack_with_name("inner"));
-    manager.exit();
+    manager.exit().expect("exit");
     assert_eq!(current_name_stack(), new_name_stack_with_name("outer"));
 
     let mut reset = reset_name_stack();
     reset.enter();
     assert!(current_name_stack().is_empty());
-    reset.exit();
+    reset.exit().expect("exit");
     assert_eq!(current_name_stack(), new_name_stack_with_name("outer"));
 
     set_current(current().replace(None, Some(new_name_stack())));
@@ -83,6 +83,67 @@ fn call_restores_the_context_after_a_panic() {
 }
 
 #[test]
+fn managers_retain_previous_state_and_report_unentered_exit() {
+    let previous = new_name_stack_with_name("previous");
+    set_current(current().replace(None, Some(previous.clone())));
+
+    let mut extend = ExtendNameStack::new("extend");
+    let error = extend.exit().unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::AttributeError);
+    assert_eq!(
+        error.message(),
+        "'ExtendNameStackContextManager' object has no attribute 'prev'"
+    );
+    assert_eq!(current_name_stack(), previous);
+    let first_extend = extend.enter();
+    let second_extend = extend.enter();
+    assert!(second_extend.to_string().contains("extend"));
+    extend.exit().expect("repeated-enter exit");
+    assert_eq!(current_name_stack(), first_extend);
+    extend.exit().expect("repeated exit");
+    assert_eq!(current_name_stack(), first_extend);
+
+    let mut set = SetNameStack::new(new_name_stack_with_name("set"));
+    let error = set.exit().unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::AttributeError);
+    assert_eq!(
+        error.message(),
+        "'SetNameStackContextManager' object has no attribute 'prev'"
+    );
+    set.enter();
+    set.enter();
+    set.exit().expect("repeated-enter exit");
+    assert_eq!(current_name_stack(), new_name_stack_with_name("set"));
+    set.exit().expect("repeated exit");
+    assert_eq!(current_name_stack(), new_name_stack_with_name("set"));
+
+    let mut transform = TransformNameStack::new("transform");
+    let error = transform.exit().unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::AttributeError);
+    assert_eq!(
+        error.message(),
+        "'TransformNameStackContextManager' object has no attribute 'prev'"
+    );
+    transform.enter();
+    transform.enter();
+    transform.exit().expect("repeated-enter exit");
+    assert!(current_name_stack().to_string().contains("transform"));
+    transform.exit().expect("repeated exit");
+    assert!(current_name_stack().to_string().contains("transform"));
+
+    set_current(current().replace(None, Some(previous.clone())));
+    let result: Result<(), SourceError> = ExtendNameStack::new("error").call(|| {
+        Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            "body failure",
+        ))
+    });
+    assert_eq!(result.unwrap_err().message(), "body failure");
+    assert_eq!(current_name_stack(), previous);
+    set_current(current().replace(None, Some(new_name_stack())));
+}
+
+#[test]
 fn public_factories_and_bang_forms_forward_the_same_context_managers() {
     let mut extend = jax::extend::source_info_util::extend_name_stack("function");
     let extended = extend.enter();
@@ -91,7 +152,7 @@ fn public_factories_and_bang_forms_forward_the_same_context_managers() {
         jax::extend::source_info_util::current_name_stack(),
         extended
     );
-    extend.exit();
+    extend.exit().expect("exit");
     assert!(jax::extend::source_info_util::current_name_stack().is_empty());
 
     let mut set = jax::extend::source_info_util::set_name_stack(new_name_stack_with_name("set"));
@@ -100,11 +161,11 @@ fn public_factories_and_bang_forms_forward_the_same_context_managers() {
         jax::extend::source_info_util::current_name_stack(),
         new_name_stack_with_name("set")
     );
-    set.exit();
+    set.exit().expect("exit");
 
     let mut transform = jax::macros::extend::source_info_util::transform_name_stack!("bang");
     assert_eq!(transform.enter(), new_name_stack().transform("bang"));
-    transform.exit();
+    transform.exit().expect("exit");
 
     let calls = Cell::new(0);
     let mut macro_manager = jax::macros::extend::source_info_util::extend_name_stack!({
@@ -117,13 +178,13 @@ fn public_factories_and_bang_forms_forward_the_same_context_managers() {
         jax::extend::source_info_util::current_name_stack(),
         new_name_stack_with_name("once")
     );
-    macro_manager.exit();
+    macro_manager.exit().expect("exit");
 
     let mut internal_manager =
         jax::macros::_src::source_info_util::set_name_stack!(new_name_stack_with_name("internal"));
     internal_manager.enter();
     assert_eq!(current_name_stack(), new_name_stack_with_name("internal"));
-    internal_manager.exit();
+    internal_manager.exit().expect("exit");
 }
 
 #[test]
