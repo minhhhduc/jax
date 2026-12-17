@@ -45,6 +45,15 @@ macro_rules! partial_eval_tracers_to_jaxpr {
 }
 
 #[macro_export]
+macro_rules! partial_eval__move_to_front {
+    ($items:expr, $to_move:expr $(,)?) => {{ $crate::_src::interpreters::partial_eval::_move_to_front($items, $to_move) }};
+}
+
+#[macro_export]
+macro_rules! partial_eval__move_binders_to_front {
+    ($runtime:expr, $jaxpr:expr, $to_move:expr $(,)?) => {{ $crate::_src::interpreters::partial_eval::_move_binders_to_front($runtime, $jaxpr, $to_move) }};
+}
+#[macro_export]
 macro_rules! partial_eval_move_binders_to_front {
     ($runtime:expr, $jaxpr:expr, $to_move:expr $(,)?) => {{ $crate::_src::interpreters::partial_eval::move_binders_to_front($runtime, $jaxpr, $to_move) }};
 }
@@ -115,6 +124,8 @@ macro_rules! partial_eval_dce_jaxpr_consts {
 }
 
 pub use crate::{
+    partial_eval__move_binders_to_front as _move_binders_to_front,
+    partial_eval__move_to_front as _move_to_front,
     partial_eval_convert_constvars_jaxpr as convert_constvars_jaxpr,
     partial_eval_dce_jaxpr as dce_jaxpr, partial_eval_dce_jaxpr_consts as dce_jaxpr_consts,
     partial_eval_has_effects as has_effects, partial_eval_make_jaxpr_effects as make_jaxpr_effects,

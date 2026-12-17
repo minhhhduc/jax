@@ -1904,6 +1904,33 @@ fn move_binders_preserves_attached_consts_and_strict_source_phases() {
         ["second".to_owned(), "first".to_owned()]
     );
 
+    let direct_helper = jax::_src::interpreters::partial_eval::_move_to_front(
+        &[1_i32, 2, 3],
+        &[false, true, false],
+    )
+    .unwrap();
+    let macro_helper = jax::macros::_src::interpreters::partial_eval::_move_to_front!(
+        &[1_i32, 2, 3],
+        &[false, true, false],
+    )
+    .unwrap();
+    assert_eq!(direct_helper, macro_helper);
+    let direct_cached_body = jax::_src::interpreters::partial_eval::_move_binders_to_front(
+        &runtime,
+        &jaxpr,
+        &[false, true],
+    )
+    .unwrap();
+    let macro_cached_body = jax::macros::_src::interpreters::partial_eval::_move_binders_to_front!(
+        &runtime,
+        &jaxpr,
+        &[false, true],
+    )
+    .unwrap();
+    assert_eq!(
+        direct_cached_body.invars().read().unwrap().clone(),
+        macro_cached_body.invars().read().unwrap().clone()
+    );
     let macro_front = jax::macros::_src::interpreters::partial_eval::move_binders_to_front!(
         &runtime,
         &jaxpr,

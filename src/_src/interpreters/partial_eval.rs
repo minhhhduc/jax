@@ -2515,7 +2515,7 @@ pub fn close_jaxpr(jaxpr: Jaxpr) -> Jaxpr {
 /// The source calls `safe_zip` independently for each sequence. Keeping this
 /// as a result-returning helper preserves that phase and avoids Rust's
 /// truncating iterator `zip` silently dropping a binder or mask entry.
-fn _move_to_front<T: Clone>(items: &[T], to_move: &[bool]) -> Result<Vec<T>, JaxprError> {
+pub fn _move_to_front<T: Clone>(items: &[T], to_move: &[bool]) -> Result<Vec<T>, JaxprError> {
     if items.len() != to_move.len() {
         let relation = if to_move.len() < items.len() {
             "shorter"
@@ -2539,7 +2539,7 @@ fn _move_to_front<T: Clone>(items: &[T], to_move: &[bool]) -> Result<Vec<T>, Jax
 /// Rust currently has no weak-reference LRU equivalent for Jaxpr handles, so
 /// caching remains an explicit frontier; the body itself retains the source
 /// validation, two independent sequence passes, and replacement semantics.
-fn _move_binders_to_front(
+pub fn _move_binders_to_front(
     runtime: &dyn JaxprConstructionRuntime,
     jaxpr: &Jaxpr,
     to_move: &[bool],
