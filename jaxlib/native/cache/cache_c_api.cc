@@ -1,0 +1,140 @@
+#include "cache_c_api.h"
+
+#include <exception>
+#include <string>
+
+#include "cache_core.h"
+
+namespace {
+thread_local std::string g_last_error;
+
+void SetError(const char* message) { g_last_error = message == nullptr ? "" : message; }
+void SetError(const std::exception& error) { g_last_error = error.what(); }
+
+struct Handle {
+  jax::cache::ErrorState errors;
+  jax::cache::StrongCache cache;
+
+  Handle(JaxCacheCallbacks callbacks, int64_t maxsize, uint32_t num_shards)
+      : cache(jax::cache::Callbacks{callbacks.user, callbacks.hash,
+                                    callbacks.equal, callbacks.value_retain,
+                                    callbacks.value_release},
+              maxsize, num_shards, &errors) {}
+};
+
+int CreateStrong(const JaxCacheCallbacks* callbacks, int64_t maxsize,
+                 uint32_t num_shards, void** out_cache) noexcept {
+  try {
+    if (callbacks == nullptr || out_cache == nullptr || maxsize < -1 ||
+        num_shards == 0) {
+      SetError("invalid strong cache creation argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    *out_cache = new Handle(*callbacks, maxsize, num_shards);
+    return JAX_CACHE_OK;
+  } catch (const std::exception& error) {
+    SetError(error);
+    return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown strong cache creation failure");
+    return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
+
+void Destroy(void* raw) noexcept {
+  try {
+    delete static_cast<Handle*>(raw);
+  } catch (const std::exception& error) {
+    SetError(error);
+  } catch (...) {
+    SetError("unknown cache destruction failure");
+  }
+}
+
+int Lookup(void* raw, const uint8_t* data, size_t len,
+           void** out_value) noexcept {
+  try {
+    if (raw == nullptr || out_value == nullptr) {
+      SetError("invalid cache lookup argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    *out_value = static_cast<Handle*>(raw)->cache.Lookup(data, len);
+    return *out_value == nullptr ? JAX_CACHE_NOT_FOUND : JAX_CACHE_OK;
+  } catch (const jax::cache::CallbackError& error) {
+    SetError(error);
+    return JAX_CACHE_CALLBACK_ERROR;
+  } catch (const std::exception& error) {
+    SetError(error);
+    return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown cache lookup failure");
+    return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
+
+int Insert(void* raw, const uint8_t* data, size_t len, void* value) noexcept {
+  try {
+    if (raw == nullptr || value == nullptr) {
+      SetError("invalid cache insertion argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    static_cast<Handle*>(raw)->cache.Insert(data, len, value);
+    return JAX_CACHE_OK;
+  } catch (const jax::cache::CallbackError& error) {
+    SetError(error);
+    return JAX_CACHE_CALLBACK_ERROR;
+  } catch (const std::exception& error) {
+    SetError(error);
+    return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown cache insertion failure");
+    return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
+
+int Clear(void* raw) noexcept {
+  try {
+    if (raw == nullptr) {
+      SetError("invalid cache clear argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    static_cast<Handle*>(raw)->cache.Clear();
+    return JAX_CACHE_OK;
+  } catch (const std::exception& error) {
+    SetError(error);
+    return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown cache clear failure");
+    return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
+
+int Info(void* raw, JaxCacheInfo* out_info) noexcept {
+  try {
+    if (raw == nullptr || out_info == nullptr) {
+      SetError("invalid cache info argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    auto info = static_cast<Handle*>(raw)->cache.Info();
+    out_info->hits = info.hits;
+    out_info->misses = info.misses;
+    out_info->maxsize = info.maxsize;
+    out_info->currsize = info.currsize;
+    return JAX_CACHE_OK;
+  } catch (const std::exception& error) {
+    SetError(error);
+    return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown cache info failure");
+    return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
+
+const JaxCacheApi kApi = {sizeof(JaxCacheApi), 0, 2, &CreateStrong, &Destroy,
+                          &Lookup, &Insert, &Clear, &Info,
+                          []() -> const char* { return g_last_error.c_str(); }};
+}  // namespace
+
+extern "C" JAX_CACHE_EXPORT const JaxCacheApi* jax_cache_api(void) {
+  return &kApi;
+}

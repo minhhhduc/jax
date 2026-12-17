@@ -1,0 +1,150 @@
+#ifndef JAXLIB_NATIVE_CACHE_CORE_H_
+#define JAXLIB_NATIVE_CACHE_CORE_H_
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <mutex>
+#include <stdexcept>
+#include <vector>
+
+#include "reentrant_hash_map.h"
+
+namespace jax::cache {
+
+struct Callbacks {
+  void* user = nullptr;
+  int (*hash)(void*, const uint8_t*, size_t, uint64_t*) = nullptr;
+  int (*equal)(void*, const uint8_t*, size_t, const uint8_t*, size_t,
+               int*) = nullptr;
+  void (*value_retain)(void*, void*) = nullptr;
+  void (*value_release)(void*, void*) = nullptr;
+};
+
+struct ErrorState {
+  const char* message = nullptr;
+};
+
+class CallbackError : public std::runtime_error {
+ public:
+  explicit CallbackError(const char* message) : std::runtime_error(message) {}
+};
+
+class StrongKey {
+ public:
+  StrongKey(std::vector<uint8_t> bytes, uint64_t hash)
+      : bytes_(std::make_shared<const std::vector<uint8_t>>(std::move(bytes))),
+        hash_(hash) {}
+
+  const std::vector<uint8_t>& bytes() const { return *bytes_; }
+  uint64_t hash() const { return hash_; }
+  const void* identity() const { return bytes_.get(); }
+
+  struct PointerStrongKey {
+    std::shared_ptr<const std::vector<uint8_t>> bytes;
+    uint64_t hash;
+  };
+
+  struct CachedHash {
+    size_t operator()(const StrongKey& key) const {
+      return static_cast<size_t>(key.hash());
+    }
+    size_t operator()(const PointerStrongKey& key) const {
+      return static_cast<size_t>(key.hash);
+    }
+  };
+
+
+  struct SafeEqual {
+    Callbacks callbacks;
+    ErrorState* errors = nullptr;
+
+    bool operator()(StrongKey a, StrongKey b) const;
+    bool operator()(StrongKey a, const PointerStrongKey& b) const {
+      return a.hash() == b.hash && a.bytes_.get() == b.bytes.get();
+    }
+  };
+
+ private:
+  friend struct SafeEqual;
+  friend class StrongCache;
+  std::shared_ptr<const std::vector<uint8_t>> bytes_;
+  uint64_t hash_;
+};
+
+struct CacheInfo {
+  int64_t hits = 0;
+  int64_t misses = 0;
+  int64_t maxsize = 0;
+  int64_t currsize = 0;
+};
+
+class StrongCache;
+
+struct StrongCacheEntry {
+  StrongCache* parent;
+  StrongKey key;
+  void* value = nullptr;
+
+  struct LRUNode {
+    StrongCacheEntry* next = nullptr;
+    LRUNode* prev = nullptr;
+  } lru_node;
+
+  StrongCacheEntry(StrongCache* parent, StrongKey key)
+      : parent(parent), key(std::move(key)) {}
+  ~StrongCacheEntry();
+
+  bool IsLinked() const { return lru_node.prev != nullptr; }
+  void Unlink();
+};
+
+class StrongCache {
+ public:
+  StrongCache(Callbacks callbacks, int64_t maxsize, size_t num_shards,
+              ErrorState* errors);
+  StrongCache(const StrongCache&) = delete;
+  StrongCache& operator=(const StrongCache&) = delete;
+  ~StrongCache();
+
+  void Insert(const uint8_t* data, size_t len, void* value);
+  void* Lookup(const uint8_t* data, size_t len);
+  void Clear();
+  CacheInfo Info() const;
+
+ private:
+  using EntryPtr = std::shared_ptr<StrongCacheEntry>;
+  using Cache = ReentrantHashMap<StrongKey, EntryPtr, StrongKey::CachedHash,
+                                 StrongKey::SafeEqual>;
+
+  struct Shard {
+    mutable std::recursive_mutex lock;
+    Cache entries;
+    int64_t lru_size = 0;
+    StrongCacheEntry::LRUNode lru_head;
+    int64_t misses = 0;
+    int64_t total_queries = 0;
+
+    explicit Shard(const StrongKey::SafeEqual& equal) : entries(0, {}, equal) {
+      lru_head.prev = &lru_head;
+    }
+  };
+
+  StrongKey MakeKey(const uint8_t* data, size_t len);
+  friend struct StrongCacheEntry;
+  void Unlink(StrongCacheEntry* entry);
+  void PushFront(Shard& shard, StrongCacheEntry* entry);
+  void MoveToFront(Shard& shard, StrongCacheEntry* entry);
+  void EvictLeastRecentlyUsed(Shard& shard);
+  void ClearShard(Shard& shard);
+
+  Callbacks callbacks_;
+  int64_t maxsize_;
+  size_t num_shards_;
+  ErrorState* errors_;
+  std::vector<std::unique_ptr<Shard>> shards_;
+};
+
+}  // namespace jax::cache
+
+#endif  // JAXLIB_NATIVE_CACHE_CORE_H_
