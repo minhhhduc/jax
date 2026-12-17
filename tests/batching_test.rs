@@ -17,8 +17,8 @@ use jax::_src::interpreters::batching::{
     AxisData, BatchDim, BatchProvider, BatchTrace, BatchTracer, FancyBatcherRule, OutAxisDest,
     SpecMatchError, batch, batch_jaxpr, batch_jaxpr2, batch_process_primitive, batch_subtrace,
     batch_subtrace_2, bdim_at_front, bind_batch_primitive_with_parent, defbroadcasting, defreducer,
-    defvectorized, ensure_batching_builtin_rules, from_elt, get_fancy_batcher, is_vmappable,
-    make_iota, matchaxis, matchaxis_symzeros, merge_bdims, ref_accum_error, register_fancy_batcher,
+    defvectorized, ensure_batching_builtin_rules, get_fancy_batcher, is_vmappable, make_iota,
+    matchaxis, matchaxis_symzeros, merge_bdims, ref_accum_error, register_fancy_batcher,
     register_vmappable, shared_cotangent_error, to_elt, try_vectorized_batcher_error_message,
     unregister_vmappable, vectorized_batcher,
 };
@@ -391,15 +391,15 @@ fn ensure_custom_vmappable() {
             TypeId::of::<CustomVmappable>(),
             TypeId::of::<CustomVmappable>(),
             TypeId::of::<usize>(),
-            Arc::new(|prov, trace, val, spec| {
+            Arc::new(|cont, prov, trace, val, spec| {
                 let inner = &(&**val as &dyn Any)
                     .downcast_ref::<CustomVmappable>()
                     .unwrap()
                     .0;
-                to_elt(trace, inner, spec, prov)
+                cont(prov, trace, inner, spec)
             }),
-            Arc::new(|prov, trace, ax_sz, sum_match, idx, val, dest| {
-                let (elt, _) = from_elt(trace, ax_sz, sum_match, idx, val, dest, prov)?;
+            Arc::new(|cont, prov, trace, ax_sz, sum_match, idx, val, dest| {
+                let (elt, _) = cont(prov, trace, ax_sz, sum_match, idx, val, dest)?;
                 Ok(Arc::new(CustomVmappable(elt)))
             }),
             None,
@@ -1667,9 +1667,9 @@ fn ensure_custom_axis_size(prov: &TestBatchProvider) {
             TypeId::of::<CustomAxisSize>(),
             TypeId::of::<CustomAxisSize>(),
             TypeId::of::<CustomAxisSize>(),
-            Arc::new(|prov, trace, val, spec| to_elt(trace, val, spec, prov)),
-            Arc::new(|prov, trace, ax_sz, sum_match, idx, val, dest| {
-                let (elt, _) = from_elt(trace, ax_sz, sum_match, idx, val, dest, prov)?;
+            Arc::new(|cont, prov, trace, val, spec| cont(prov, trace, val, spec)),
+            Arc::new(|cont, prov, trace, ax_sz, sum_match, idx, val, dest| {
+                let (elt, _) = cont(prov, trace, ax_sz, sum_match, idx, val, dest)?;
                 Ok(elt)
             }),
             Some(Arc::new(|_prov, axis_size| {
@@ -1725,11 +1725,11 @@ fn vmappable_registration_macros_share_once_evaluation_and_lookup() {
         },
         {
             calls[3] += 1;
-            Arc::new(|_prov, _trace, val, _spec| Ok(Arc::clone(val)))
+            Arc::new(|_cont, _prov, _trace, val, _spec| Ok(Arc::clone(val)))
         },
         {
             calls[4] += 1;
-            Arc::new(|_prov, _trace, _axis_size, _sum_match, _idx, val, _dest| Ok(val))
+            Arc::new(|_cont, _prov, _trace, _axis_size, _sum_match, _idx, val, _dest| Ok(val))
         },
         {
             calls[5] += 1;
