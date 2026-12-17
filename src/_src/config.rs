@@ -3774,11 +3774,12 @@ where
 pub(crate) mod registrations;
 
 pub use registrations::{
-    AdditionalStates, CompilationCacheStates, ErrorCheckingStates, NumpyStates, RuntimeStates,
-    register_additional_states, register_additional_states_from, register_compilation_cache_states,
-    register_compilation_cache_states_from, register_error_checking_states,
-    register_error_checking_states_from, register_numpy_states, register_numpy_states_from,
-    register_runtime_states, register_runtime_states_from,
+    AdditionalStates, CompilationCacheStates, CompilerMemoryRuntimeStates, ErrorCheckingStates,
+    NumpyStates, RuntimeStates, register_additional_states, register_additional_states_from,
+    register_compilation_cache_states, register_compilation_cache_states_from,
+    register_compiler_memory_runtime_states, register_compiler_memory_runtime_states_from,
+    register_error_checking_states, register_error_checking_states_from, register_numpy_states,
+    register_numpy_states_from, register_runtime_states, register_runtime_states_from,
 };
 
 #[cfg(test)]
