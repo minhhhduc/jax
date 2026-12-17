@@ -29,13 +29,13 @@ fn transform_id(tag: &'static u8) -> usize {
     std::ptr::from_ref(tag) as usize
 }
 
-/// Ensure the built-in `add_jaxvals_p` batching rule is registered once.
-///
-/// Upstream also registers `ref_p` here, but this port has no `ref_p` primitive
-/// yet; mutable-array batching stays active until that provider exists.
+/// Ensure the built-in batching rules are registered once.
 pub fn ensure_batching_builtin_rules() {
     REGISTER_BATCHING_BUILTINS_ONCE.call_once(|| {
         register_fancy_batcher(ad_util::add_jaxvals_p(), Arc::new(add_batched));
+        if let Some(ref_primitive) = core::ref_p().as_primitive() {
+            defvectorized(&ref_primitive);
+        }
     });
 }
 
@@ -216,6 +216,15 @@ pub trait BatchProvider: Send + Sync {
     fn aval_shape(&self, aval: &AbstractValueRef) -> Result<Vec<usize>, CoreIrError>;
     fn valid_jaxtype(&self, val: &CoreIrValue) -> bool;
     fn is_literalable(&self, val: &CoreIrValue) -> bool;
+
+    /// Compare source batch-dimension values when Rust cannot use builtin
+    /// `None`/integer equality.  Providers own Python-like equality and error
+    /// propagation for custom values.
+    fn batch_dim_equal(&self, _left: &BatchDim, _right: &BatchDim) -> Result<bool, CoreIrError> {
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "batch dimension equality",
+        })
+    }
 
     fn shape(&self, val: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
         self.aval_shape(&self.typeof_val(val)?)
@@ -1094,6 +1103,33 @@ pub fn defvectorized(prim: &Primitive) {
     );
 }
 
+fn batch_dims_repr(
+    batch_dims: &[BatchDim],
+    provider: &dyn BatchProvider,
+) -> Result<String, CoreIrError> {
+    let mut repr = String::from("(");
+    for (index, dim) in batch_dims.iter().enumerate() {
+        if index > 0 {
+            repr.push_str(", ");
+        }
+        match dim {
+            BatchDim::NotMapped => repr.push_str("None"),
+            BatchDim::Axis(axis) => repr.push_str(&axis.to_string()),
+            BatchDim::Custom(value) => repr.push_str(
+                &provider
+                    .invalid_output_repr(value)
+                    .map_err(CoreIrError::Source)?
+                    .0,
+            ),
+        }
+    }
+    if batch_dims.len() == 1 {
+        repr.push(',');
+    }
+    repr.push(')');
+    Ok(repr)
+}
+
 pub fn vectorized_batcher(
     prim: &Primitive,
     parent: Option<&CoreIrValue>,
@@ -1114,10 +1150,23 @@ pub fn vectorized_batcher(
         return Ok((o, vec![BatchDim::NotMapped; n]));
     }
     let first = &batch_dims[0];
-    if !batch_dims.iter().all(|d| d == first) {
+    let equal = batch_dims.iter().skip(1).try_fold(true, |equal, dim| {
+        if !equal {
+            return Ok(false);
+        }
+        match (first, dim) {
+            (BatchDim::NotMapped, BatchDim::NotMapped) => Ok(true),
+            (BatchDim::Axis(left), BatchDim::Axis(right)) => Ok(left == right),
+            (BatchDim::NotMapped, BatchDim::Axis(_)) | (BatchDim::Axis(_), BatchDim::NotMapped) => {
+                Ok(false)
+            }
+            _ => provider.batch_dim_equal(first, dim),
+        }
+    })?;
+    if !equal {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::AssertionError,
-            format!("vectorized_batcher expected matching batch_dims, got {batch_dims:?}"),
+            batch_dims_repr(batch_dims, provider)?,
         )));
     }
     let o = bind_batch_primitive_with_parent(parent, &prim_ref, batched_args, params, provider)?;
