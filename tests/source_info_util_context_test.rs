@@ -1,10 +1,10 @@
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::source_info_util::{
     ExtendNameStack, Frame, JaxStackTraceBeforeTransformation, SetNameStack, SourceInfo, Traceback,
-    TransformNameStack, current, current_name_stack, excluded_paths, has_user_context,
-    included_paths, is_user_filename, new_name_stack, new_name_stack_with_name, new_source_info,
-    register_exclusion, register_inclusion, reset_name_stack, set_current, summarize,
-    traceback_handle,
+    TracebackFrame, TransformNameStack, current, current_name_stack, excluded_paths,
+    has_user_context, included_paths, is_user_filename, new_name_stack, new_name_stack_with_name,
+    new_source_info, register_exclusion, register_inclusion, reset_name_stack, set_current,
+    summarize, summarize_frames, traceback_handle,
 };
 use std::cell::Cell;
 use std::sync::Arc;
@@ -233,6 +233,29 @@ fn public_factories_and_bang_forms_forward_the_same_context_managers() {
     internal_manager.enter();
     assert_eq!(current_name_stack(), new_name_stack_with_name("internal"));
     internal_manager.exit().expect("exit");
+
+    let fresh = jax::macros::extend::source_info_util::new_source_info!();
+    assert!(
+        jax::macros::extend::source_info_util::current!()
+            .name_stack()
+            .is_empty()
+    );
+    assert!(jax::macros::extend::source_info_util::current_name_stack!().is_empty());
+    assert_eq!(
+        jax::macros::extend::source_info_util::summarize!(&fresh),
+        ""
+    );
+    let plain = SourceError::new(SourceErrorClass::ValueError, "plain");
+    assert!(!jax::macros::_src::source_info_util::has_user_context!(
+        &plain
+    ));
+    jax::macros::_src::source_info_util::register_inclusion!("macro-source-info-test/");
+    assert!(jax::macros::_src::source_info_util::is_user_filename!(
+        "macro-source-info-test/file.rs"
+    ));
+    let mut reset_macro = jax::macros::extend::source_info_util::reset_name_stack!();
+    reset_macro.enter();
+    reset_macro.exit().expect("macro reset exit");
 }
 
 #[test]
@@ -270,10 +293,23 @@ fn summarize_renders_reversed_frame_text() {
     let second = Frame::new("inner.py", "inner_fn", 42, 7, 42, 9);
     let frames = vec![first, second];
 
-    assert_eq!(summarize(&frames, 1), "outer.py:10 (outer_fn)");
+    assert_eq!(summarize_frames(&frames, 1), "outer.py:10 (outer_fn)");
     assert_eq!(
-        summarize(&frames, 2),
+        summarize_frames(&frames, 2),
         "inner.py:42:7 (inner_fn)\nouter.py:10 (outer_fn)"
     );
-    assert_eq!(summarize(&[], 3), "");
+    assert_eq!(summarize_frames(&[], 3), "");
+
+    let source_info = SourceInfo::new(
+        Some(traceback_handle(Traceback::new(vec![
+            TracebackFrame::new("outer.py", "outer_fn", 10, 0, 10, 0),
+            TracebackFrame::new("inner.py", "inner_fn", 42, 7, 42, 9),
+        ]))),
+        new_name_stack(),
+    );
+    assert_eq!(summarize(&source_info, 1), "outer.py:10 (outer_fn)");
+    assert_eq!(
+        summarize(&source_info, 2),
+        "inner.py:42:7 (inner_fn)\nouter.py:10 (outer_fn)"
+    );
 }

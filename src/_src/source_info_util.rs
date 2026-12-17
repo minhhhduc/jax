@@ -1065,8 +1065,8 @@ pub fn is_user_filename(filename: &str) -> bool {
 // Frame summaries
 // ---------------------------------------------------------------------------
 
-/// Source `summarize` over provider-decoded frames.
-pub fn summarize(frames: &[Frame], num_frames: usize) -> String {
+/// Rust-only frame rendering helper over provider-decoded frames.
+pub fn summarize_frames(frames: &[Frame], num_frames: usize) -> String {
     let mut summaries: Vec<String> = frames
         .iter()
         .take(num_frames)
@@ -1074,6 +1074,11 @@ pub fn summarize(frames: &[Frame], num_frames: usize) -> String {
         .collect();
     summaries.reverse();
     summaries.join("\n")
+}
+
+/// Source `summarize(source_info, num_frames=1)`.
+pub fn summarize(source_info: &SourceInfo, num_frames: usize) -> String {
+    summarize_frames(&user_frames(source_info.traceback()), num_frames)
 }
 
 // ---------------------------------------------------------------------------
@@ -1170,7 +1175,7 @@ pub fn user_frame(traceback: Option<&CoreIrValue>) -> Option<Frame> {
 
 /// Source `summarize` over a [`SourceInfo`] traceback.
 pub fn summarize_source_info(source_info: &SourceInfo, num_frames: usize) -> String {
-    summarize(&user_frames(source_info.traceback()), num_frames)
+    summarize(source_info, num_frames)
 }
 
 /// Attach a decoded traceback to a source info handle.
