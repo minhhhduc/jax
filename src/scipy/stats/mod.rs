@@ -4,6 +4,7 @@ pub mod bernoulli;
 pub mod beta;
 pub mod binom;
 pub mod cauchy;
+pub mod chi2;
 pub mod expon;
 pub mod gamma;
 pub mod norm;

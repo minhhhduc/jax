@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
-use jax::scipy::stats::{bernoulli, beta, binom, cauchy, expon, gamma, norm, poisson};
+use jax::scipy::stats::{bernoulli, beta, binom, cauchy, chi2, expon, gamma, norm, poisson};
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
     Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
@@ -302,4 +302,38 @@ fn cauchy_distribution_matches_reference_values() {
     // loc/scale shift and stretch the distribution.
     let shifted = f32_data(&cauchy::cdf(&arr(vec![3.0]), &scalar(1.0), &scalar(2.0)).unwrap())[0];
     close(shifted, 0.75, 1e-5);
+}
+
+#[test]
+fn chi2_distribution_matches_reference_values() {
+    let df = scalar(2.0);
+    let loc = scalar(0.0);
+    let scale = scalar(1.0);
+    let x = arr(vec![2.0, -1.0]);
+
+    // chi2(df=2) is exponential with rate 1/2.
+    let pdf = f32_data(&chi2::pdf(&x, &df, &loc, &scale).unwrap());
+    let expected_pdf = 0.5 * (-1.0_f32).exp();
+    close(pdf[0], expected_pdf, 1e-6);
+    assert_eq!(pdf[1], 0.0);
+    let logpdf = f32_data(&chi2::logpdf(&x, &df, &loc, &scale).unwrap());
+    close(logpdf[0], expected_pdf.ln(), 1e-5);
+    assert_eq!(logpdf[1], f32::NEG_INFINITY);
+
+    let cdf = f32_data(&chi2::cdf(&x, &df, &loc, &scale).unwrap());
+    close(cdf[0], 1.0 - (-1.0_f32).exp(), 1e-5);
+    assert_eq!(cdf[1], 0.0);
+    let logcdf = f32_data(&chi2::logcdf(&x, &df, &loc, &scale).unwrap());
+    close(logcdf[0], (1.0 - (-1.0_f32).exp()).ln(), 1e-5);
+
+    let sf = f32_data(&chi2::sf(&x, &df, &loc, &scale).unwrap());
+    close(sf[0], (-1.0_f32).exp(), 1e-5);
+    assert_eq!(sf[1], 1.0);
+    let logsf = f32_data(&chi2::logsf(&x, &df, &loc, &scale).unwrap());
+    close(logsf[0], -1.0, 1e-5);
+
+    // loc/scale shift and stretch the distribution.
+    let shifted =
+        f32_data(&chi2::cdf(&arr(vec![4.0]), &df, &scalar(2.0), &scalar(1.0)).unwrap())[0];
+    close(shifted, 1.0 - (-1.0_f32).exp(), 1e-5);
 }
