@@ -9,3 +9,7 @@ publish = false
 path = "lib.rs"
 
 
+[dependencies]
+indexmap = "2.14.2"
+num-bigint = "0.5.1"
+unicode-general-category = "=0.6.0"
