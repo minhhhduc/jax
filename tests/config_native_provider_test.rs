@@ -24,8 +24,8 @@ use jax::_src::config::{
     optional_bool_state, optional_enum_state_value, optional_enum_state_values,
     optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
     optional_string_state_value, parse_bool_value, register_additional_states_from,
-    register_initial_states_from, register_prng_states_from, string_flag, string_state,
-    string_state_parser,
+    register_compilation_cache_states_from, register_initial_states_from,
+    register_prng_states_from, string_flag, string_state, string_state_parser,
 };
 use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
@@ -1741,6 +1741,138 @@ fn native_additional_states_preserve_source_order_environment_and_partial_regist
         jax::macros::_src::config::register_additional_states_from!(&macro_config, |_| None,)
             .unwrap();
     assert!(!macro_states.check_vma.typed_value::<bool>().unwrap());
+}
+#[test]
+fn native_compilation_cache_states_preserve_order_defaults_and_partial_registration() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let config = Config::new(Arc::clone(&provider));
+    let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed_lookup = Arc::clone(&observed);
+    let states = register_compilation_cache_states_from(&config, move |name| {
+        observed_lookup.lock().unwrap().push(name.to_owned());
+        match name {
+            "JAX_ENABLE_PGLE" => Some("true".to_owned()),
+            "JAX_PGLE_PROFILING_RUNS" => Some("7".to_owned()),
+            "JAX_PGLE_AGGREGATION_PERCENTILE" => Some("80".to_owned()),
+            "JAX_ENABLE_COMPILATION_CACHE" => Some("false".to_owned()),
+            "JAX_COMPILATION_CACHE_DIR" => Some("/tmp/cache".to_owned()),
+            "JAX_COMPILATION_CACHE_CHECK_CONTENTS" => Some("true".to_owned()),
+            "JAX_COMPILATION_CACHE_EXPECT_PGLE" => Some("true".to_owned()),
+            "JAX_COMPILATION_CACHE_MAX_SIZE" => Some("-5".to_owned()),
+            "JAX_REMOVE_CUSTOM_PARTITIONING_PTR_FROM_CACHE_KEY" => Some("true".to_owned()),
+            _ => None,
+        }
+    })
+    .expect("compilation cache states should register");
+    assert!(states.enable_pgle.typed_value::<bool>().unwrap());
+    assert_eq!(
+        states.pgle_profiling_runs.typed_value::<BigInt>().unwrap(),
+        BigInt::from(7)
+    );
+    assert_eq!(
+        states
+            .pgle_aggregation_percentile
+            .typed_value::<BigInt>()
+            .unwrap(),
+        BigInt::from(80)
+    );
+    assert!(
+        !states
+            .enable_compilation_cache
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert_eq!(
+        states
+            .compilation_cache_dir
+            .typed_value::<String>()
+            .unwrap(),
+        "/tmp/cache"
+    );
+    assert!(
+        states
+            .compilation_cache_check_contents
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(
+        states
+            .compilation_cache_expect_pgle
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert_eq!(
+        states
+            .compilation_cache_max_size
+            .typed_value::<BigInt>()
+            .unwrap(),
+        BigInt::from(-5)
+    );
+    assert!(
+        states
+            .remove_custom_partitioning_ptr_from_cache_key
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert_eq!(
+        observed.lock().unwrap().clone(),
+        [
+            "JAX_ENABLE_PGLE",
+            "JAX_PGLE_PROFILING_RUNS",
+            "JAX_PGLE_AGGREGATION_PERCENTILE",
+            "JAX_ENABLE_COMPILATION_CACHE",
+            "JAX_COMPILATION_CACHE_DIR",
+            "JAX_COMPILATION_CACHE_CHECK_CONTENTS",
+            "JAX_COMPILATION_CACHE_EXPECT_PGLE",
+            "JAX_COMPILATION_CACHE_MAX_SIZE",
+            "JAX_REMOVE_CUSTOM_PARTITIONING_PTR_FROM_CACHE_KEY",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    );
+    assert!(
+        config
+            .jit_config_names()
+            .unwrap()
+            .contains(&"jax_enable_pgle".to_owned())
+    );
+    assert!(
+        config
+            .trace_context_names()
+            .unwrap()
+            .contains(&"jax_pgle_profiling_runs".to_owned())
+    );
+
+    let partial_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let partial = Config::new(Arc::clone(&partial_provider));
+    let error = match register_compilation_cache_states_from(&partial, |name| {
+        (name == "JAX_PGLE_PROFILING_RUNS").then(|| "bad".to_owned())
+    }) {
+        Ok(_) => panic!("invalid environment value should fail"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("Invalid value"));
+    assert!(partial.read_current("jax_enable_pgle").is_ok());
+    assert!(partial.read_current("jax_pgle_profiling_runs").is_err());
+
+    let macro_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let macro_config = Config::new(macro_provider);
+    let macro_states = jax::macros::_src::config::register_compilation_cache_states_from!(
+        &macro_config,
+        |_| None,
+    )
+    .unwrap();
+    assert!(!macro_states.enable_pgle.typed_value::<bool>().unwrap());
 }
 #[test]
 fn native_legacy_str_enum_uses_string_constructor_semantics() {

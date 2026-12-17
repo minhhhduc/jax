@@ -314,6 +314,15 @@ macro_rules! register_additional_states {
 macro_rules! register_additional_states_from {
     ($config:expr, $lookup:expr $(,)?) => {{ $crate::_src::config::register_additional_states_from($config, $lookup) }};
 }
+#[macro_export]
+macro_rules! register_compilation_cache_states {
+    ($config:expr $(,)?) => {{ $crate::_src::config::register_compilation_cache_states($config) }};
+}
+
+#[macro_export]
+macro_rules! register_compilation_cache_states_from {
+    ($config:expr, $lookup:expr $(,)?) => {{ $crate::_src::config::register_compilation_cache_states_from($config, $lookup) }};
+}
 pub use crate::{
     bool_env, bool_env_from, bool_flag, bool_flag_with_hook, bool_state, bool_state_parser,
     enum_class_state, enum_flag, enum_flag_with_hook, enum_state, enum_state_parser,
@@ -325,7 +334,8 @@ pub use crate::{
     optional_enum_state_values, optional_enum_string_state_parser, optional_string_state,
     optional_string_state_parser, optional_string_state_value, parse_bool_value, parse_enum_class,
     register_additional_states, register_additional_states_from, register_check_states,
-    register_check_states_from, register_debug_states, register_debug_states_from,
+    register_check_states_from, register_compilation_cache_states,
+    register_compilation_cache_states_from, register_debug_states, register_debug_states_from,
     register_export_states, register_export_states_from, register_initial_states,
     register_initial_states_from, register_prng_states, register_prng_states_from, string_flag,
     string_flag_with_hook, string_state, string_state_parser,
