@@ -626,18 +626,26 @@ impl BatchProvider for TestBatchProvider {
         )))
     }
 
+    fn batch_dim_repr(&self, val: &CoreIrValue) -> Result<String, SourceError> {
+        let dim = (&**val as &dyn Any)
+            .downcast_ref::<CustomDim>()
+            .expect("expected CustomDim in batch_dim_repr");
+        dim.repr_calls.fetch_add(1, Ordering::SeqCst);
+        if dim.label == "repr_error" {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "custom batch dimension repr failed",
+            ));
+        }
+        Ok(dim.label.to_string())
+    }
+
     fn invalid_output_repr(&self, val: &CoreIrValue) -> Result<(String, String), SourceError> {
+        if (&**val as &dyn Any).downcast_ref::<CustomDim>().is_some() {
+            panic!("batch dimension rendering must not use invalid_output_repr");
+        }
         Ok((
-            if let Some(dim) = (&**val as &dyn Any).downcast_ref::<CustomDim>() {
-                dim.repr_calls.fetch_add(1, Ordering::SeqCst);
-                if dim.label == "repr_error" {
-                    return Err(SourceError::new(
-                        SourceErrorClass::TypeError,
-                        "custom batch dimension repr failed",
-                    ));
-                }
-                dim.label.to_string()
-            } else if let Some(t) = (&**val as &dyn Any).downcast_ref::<TensorVal>() {
+            if let Some(t) = (&**val as &dyn Any).downcast_ref::<TensorVal>() {
                 format!("TensorVal(shape={:?})", t.shape)
             } else {
                 "<batched output>".to_owned()

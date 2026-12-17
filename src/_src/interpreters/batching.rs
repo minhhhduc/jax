@@ -226,6 +226,14 @@ pub trait BatchProvider: Send + Sync {
         })
     }
 
+    /// Render one custom batch dimension without probing unrelated type data.
+    fn batch_dim_repr(&self, _value: &CoreIrValue) -> Result<String, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::ProviderError,
+            "batch dimension representation requires a provider",
+        ))
+    }
+
     fn shape(&self, val: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
         self.aval_shape(&self.typeof_val(val)?)
     }
@@ -1119,7 +1127,7 @@ fn batch_dims_repr(
         match dim {
             BatchDim::NotMapped => repr.push_str("None"),
             BatchDim::Axis(axis) => repr.push_str(&axis.to_string()),
-            BatchDim::Custom(value) => repr.push_str(&provider.invalid_output_repr(value)?.0),
+            BatchDim::Custom(value) => repr.push_str(&provider.batch_dim_repr(value)?),
         }
     }
     if batch_dims.len() == 1 {
