@@ -18,6 +18,7 @@ use super::super::core::{
 use super::super::linear_util::{DebugInfo, DebugInfoReplacement, ResultPaths};
 use super::super::source_info_util::{NameStack, SourceInfo};
 use super::super::tree_util::{self, PyTreeAuxValue};
+use super::super::util;
 use super::partial_eval::{
     self, BoolOrMask, DceProvider, DynamicJaxprTrace, DynamicJaxprValue,
     DynamicPrimitiveEvalOutput, JaxprTrace, JaxprValue, PartialEvalRuntime,
@@ -2714,6 +2715,211 @@ where
             .iter()
             .map(|aux| strip_tracer(lin_trace.owner().tag(), aux))
             .collect(),
+    })
+}
+
+fn jaxpr_error_to_core(error: JaxprError) -> CoreIrError {
+    match error {
+        JaxprError::Core(error) => error,
+        JaxprError::Source(error) => CoreIrError::Source(error),
+        other => CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            other.to_string(),
+        )),
+    }
+}
+
+/// Source `jvp_subtrace_2`: JVP over flat primals/tangents with an explicit
+/// trace tag, returning flattened primal and tangent outputs.
+pub fn jvp_subtrace_2<F>(
+    f: F,
+    parent_trace: Option<&CoreIrValue>,
+    tag: TraceTag,
+    primals: &[CoreIrValue],
+    tangents: &[CoreIrValue],
+    provider: &dyn AdProvider,
+) -> Result<(Vec<CoreIrValue>, Vec<CoreIrValue>), CoreIrError>
+where
+    F: FnOnce(&TraceRef<JVPTrace>, &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>,
+{
+    if primals.len() != tangents.len() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            "jvp_subtrace_2 primals and tangents must have equal length",
+        )));
+    }
+    let trace = JVPTrace::new(parent_trace.cloned(), tag);
+    let mut in_tracers = Vec::with_capacity(primals.len());
+    for (primal, tangent) in primals.iter().zip(tangents.iter()) {
+        in_tracers.push(maybe_jvp_tracer(
+            &trace,
+            Arc::clone(primal),
+            Arc::clone(tangent),
+            provider,
+        )?);
+    }
+    let ans = f(&trace, &in_tracers)?;
+    let owner = trace.owner();
+    let mut out_primals = Vec::with_capacity(ans.len());
+    let mut out_tangents = Vec::with_capacity(ans.len());
+    for value in &ans {
+        let (primal, tangent) = owner.to_primal_tangent_pair(value, provider)?;
+        out_primals.push(primal);
+        out_tangents.push(tangent);
+    }
+    Ok((out_primals, out_tangents))
+}
+
+/// Output of [`linearize_subtrace_2`].
+pub struct LinearizeSubtrace2Result {
+    pub out_primals: Vec<CoreIrValue>,
+    pub ures: Vec<CoreIrValue>,
+    pub sres: Vec<CoreIrValue>,
+    pub fwd_out_avals: Vec<AbstractValueRef>,
+    pub out_nonzeros: Vec<bool>,
+    pub jaxpr: Jaxpr,
+    pub env: Vec<CoreIrValue>,
+    pub in_fwd: Vec<Option<usize>>,
+    pub out_fwd: Vec<Option<usize>>,
+}
+
+/// Source `linearize_subtrace_2`: linearize flat primals with an explicit trace
+/// tag, returning residuals, the tangent jaxpr and forwarding metadata.
+#[allow(clippy::too_many_arguments)]
+pub fn linearize_subtrace_2<F>(
+    f: F,
+    is_vjp: bool,
+    tag: TraceTag,
+    nzs_in: &[bool],
+    debug_info: DebugInfo,
+    parent_trace: Option<&CoreIrValue>,
+    primals: &[CoreIrValue],
+    provider: &dyn AdProvider,
+) -> Result<LinearizeSubtrace2Result, CoreIrError>
+where
+    F: FnOnce(&TraceRef<LinearizeTrace>, &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>,
+{
+    if primals.len() != nzs_in.len() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            "linearize_subtrace_2 nzs_in length does not match primals",
+        )));
+    }
+    let src = provider.current_source_info();
+    let tangent_trace =
+        DynamicJaxprTrace::new_with_tag(Some(debug_info.clone()), None, false, true, tag.clone());
+    let lin_trace = LinearizeTrace::new(parent_trace.cloned(), tangent_trace.clone(), is_vjp);
+    let mut tracers = Vec::with_capacity(primals.len());
+    for (primal, nonzero) in primals.iter().zip(nzs_in.iter()) {
+        if *nonzero {
+            let tangent_aval = typeof_core(provider, primal)?.to_tangent_aval()?;
+            let tangent: CoreIrValue = Arc::new(partial_eval::dynamic_new_arg(
+                &tangent_trace,
+                tangent_aval,
+                src.clone(),
+            ));
+            tracers.push(
+                LinearizeTracer::new(&lin_trace, Arc::clone(primal), tangent, provider)?
+                    .full_lower(),
+            );
+        } else {
+            tracers.push(Arc::clone(primal));
+        }
+    }
+    let ans = f(&lin_trace, &tracers)?;
+    let owner = lin_trace.owner();
+    let mut out_primals = Vec::with_capacity(ans.len());
+    let mut out_tangents = Vec::with_capacity(ans.len());
+    for value in &ans {
+        let (primal, tangent) = owner.to_primal_tangent_pair(value, provider)?;
+        out_primals.push(primal);
+        out_tangents.push(tangent);
+    }
+    let sres = owner.structured_residuals();
+    let out_nonzeros: Vec<bool> = out_tangents.iter().map(|t| !is_zero(t)).collect();
+
+    let mut out_tracers = Vec::new();
+    for (tangent, nonzero) in out_tangents.iter().zip(out_nonzeros.iter()) {
+        if *nonzero {
+            out_tracers.push(partial_eval::dynamic_to_jaxpr_tracer(
+                &tangent_trace,
+                DynamicJaxprValue::Known(Arc::clone(tangent)),
+                src.clone(),
+                provider,
+            )?);
+        }
+    }
+    let (jaxpr_raw, consts) = tangent_trace
+        .owner()
+        .to_jaxpr(&out_tracers, debug_info.with_unknown_names(), provider)
+        .map_err(jaxpr_error_to_core)?;
+    tangent_trace.owner().invalidate();
+    let which_env: Vec<bool> = consts
+        .iter()
+        .map(|constant| {
+            constant
+                .downcast_ref::<partial_eval::DynamicJaxprTracer>()
+                .is_some_and(|tracer| tracer.trace().owner().tag().same_identity(&tag))
+        })
+        .collect();
+    let jaxpr = partial_eval::move_envvars(provider, &jaxpr_raw, &which_env)
+        .map_err(jaxpr_error_to_core)?;
+    let (ures_all, env) = util::partition_list(&which_env, &consts).map_err(|error| {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            error.to_string(),
+        ))
+    })?;
+
+    let mut primal_ids: HashMap<usize, usize> = HashMap::new();
+    for (index, primal) in primals.iter().enumerate() {
+        primal_ids.insert(core_val_identity(primal), index);
+    }
+    let in_fwd: Vec<Option<usize>> = ures_all
+        .iter()
+        .map(|residual| primal_ids.get(&core_val_identity(residual)).copied())
+        .collect();
+    let mut out_ids: HashMap<usize, usize> = HashMap::new();
+    for (index, primal) in out_primals.iter().enumerate() {
+        out_ids.insert(core_val_identity(primal), index);
+    }
+    let out_fwd: Vec<Option<usize>> = ures_all
+        .iter()
+        .map(|residual| out_ids.get(&core_val_identity(residual)).copied())
+        .collect();
+    let ures: Vec<CoreIrValue> = ures_all
+        .iter()
+        .zip(in_fwd.iter().zip(out_fwd.iter()))
+        .filter_map(|(residual, (in_f, out_f))| {
+            (in_f.is_none() && out_f.is_none()).then_some(Arc::clone(residual))
+        })
+        .collect();
+
+    let mut fwd_out_avals = Vec::new();
+    for primal in &out_primals {
+        fwd_out_avals.push(typeof_core(provider, primal)?);
+    }
+    for residual in &ures {
+        fwd_out_avals.push(typeof_core(provider, residual)?);
+    }
+    let mut sres_leaves = Vec::new();
+    for residual in &sres {
+        for leaf in tree_util::tree_leaves(residual, None).map_err(CoreIrError::Source)? {
+            fwd_out_avals.push(typeof_core(provider, &leaf)?);
+            sres_leaves.push(leaf);
+        }
+    }
+
+    Ok(LinearizeSubtrace2Result {
+        out_primals,
+        ures,
+        sres: sres_leaves,
+        fwd_out_avals,
+        out_nonzeros,
+        jaxpr,
+        env,
+        in_fwd,
+        out_fwd,
     })
 }
 

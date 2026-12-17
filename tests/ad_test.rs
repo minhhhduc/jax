@@ -8,15 +8,16 @@ use jax::_src::core::{
     AbstractValue, AbstractValueRef, Atom, CoreIrError, CoreIrValue, EvalOutput, Jaxpr,
     JaxprConstructionRuntime, JaxprEqn, JaxprEqnContext, JaxprEqnContextProvider,
     JaxprEvalProvider, JaxprParams, JaxprTuple, Primitive, PrimitiveCallback, PrimitiveRef,
-    SourceError, SourceErrorClass, Var, eval_jaxpr, new_jaxpr_eqn,
+    SourceError, SourceErrorClass, TraceTag, Var, eval_jaxpr, new_jaxpr_eqn,
 };
 use jax::_src::effects::Effects;
 use jax::_src::interpreters::ad::{
     AdProvider, CustomLinBwd, CustomVJPException, GradAccum, LinearizeCallOutput, UndefinedPrimal,
     backward_pass, backward_pass3, bind_primitive_with_parent, call_transpose, custom_lin_p,
     defbilinear, defjvp, defjvp_zero, defjvp2, deflinear, deflinear2, get_primitive_transpose,
-    identity, is_undefined_primal, jvp, jvp_process_primitive, linearize, linearize_jaxpr,
-    linearize_process_primitive, raise_custom_vjp_error_on_jvp, register_fancy_transpose, vjp_node,
+    identity, is_undefined_primal, jvp, jvp_process_primitive, jvp_subtrace_2, linearize,
+    linearize_jaxpr, linearize_process_primitive, linearize_subtrace_2,
+    raise_custom_vjp_error_on_jvp, register_fancy_transpose, vjp_node,
 };
 use jax::_src::interpreters::partial_eval::{
     FwdSpec, Instantiate, PartialEvalEvalRuntime, PartialEvalRuntime, PartialEvalValueProvider,
@@ -1120,4 +1121,135 @@ fn partial_eval_jaxpr_nounits_splits_known_and_unknown_parts() {
     )
     .unwrap();
     assert!(unfwd.fwds.iter().all(Option::is_none));
+}
+
+#[test]
+fn ad_subtrace_2_helpers_expose_tagged_jvp_and_linearization() {
+    let (p, prov) = setup_math_prims();
+    let empty = JaxprParams::default();
+
+    let (primals, tangents) = jvp_subtrace_2(
+        |trace, args| {
+            let out = jvp_process_primitive(
+                trace,
+                &PrimitiveRef::from(&p.sin),
+                &[Arc::clone(&args[0])],
+                &empty,
+                &prov,
+            )?
+            .pop()
+            .unwrap();
+            Ok(vec![out])
+        },
+        None,
+        TraceTag::new(),
+        &[f64_arc(1.2)],
+        &[f64_arc(2.0)],
+        &prov,
+    )
+    .unwrap();
+    assert!((f64_val(&primals[0]) - 1.2_f64.sin()).abs() < 1e-12);
+    assert!((f64_val(&tangents[0]) - 2.0 * 1.2_f64.cos()).abs() < 1e-12);
+
+    let lin = linearize_subtrace_2(
+        |trace, args| {
+            let out = linearize_process_primitive(
+                trace,
+                &PrimitiveRef::from(&p.sin),
+                &[Arc::clone(&args[0])],
+                &empty,
+                &prov,
+            )?
+            .pop()
+            .unwrap();
+            Ok(vec![out])
+        },
+        false,
+        TraceTag::new(),
+        &[true],
+        DebugInfo::new(
+            "test",
+            "sin",
+            Some(vec!["x".to_owned()]),
+            ResultPaths::Unknown,
+        ),
+        None,
+        &[f64_arc(1.2)],
+        &prov,
+    )
+    .unwrap();
+    assert!((f64_val(&lin.out_primals[0]) - 1.2_f64.sin()).abs() < 1e-12);
+    assert_eq!(lin.out_nonzeros, vec![true]);
+    // The primal `cos(1.2)` folds into the tangent jaxpr as a literal, so the
+    // jaxpr takes only the tangent as an input (no residuals/env needed).
+    assert!(lin.ures.is_empty());
+    assert!(lin.env.is_empty());
+    assert!(lin.in_fwd.is_empty());
+    assert!(lin.out_fwd.is_empty());
+    assert!(lin.sres.is_empty());
+    assert_eq!(lin.jaxpr.invars().read().unwrap().len(), 1);
+    assert!(lin.jaxpr.consts().read().unwrap().is_empty());
+    let out = eval_jaxpr(
+        &lin.jaxpr,
+        &lin.jaxpr.consts().read().unwrap().clone(),
+        &[f64_arc(2.0)],
+        true,
+        &mut AdEvalBridge(&prov),
+    )
+    .unwrap();
+    assert!((f64_val(&out[0]) - 2.0 * 1.2_f64.cos()).abs() < 1e-12);
+
+    // With a primal supplied by an enclosing dynamic trace, the primal cos(x)
+    // becomes a residual (forwarded from the outer trace) instead of a literal.
+    let captured = std::cell::RefCell::new(None);
+    let _ = jax::_src::interpreters::partial_eval::trace_to_jaxpr_dynamic(
+        |outer, args| {
+            let outer_trace: CoreIrValue = Arc::new(outer.clone());
+            let inner = linearize_subtrace_2(
+                |trace, inner_args| {
+                    let value = linearize_process_primitive(
+                        trace,
+                        &PrimitiveRef::from(&p.sin),
+                        &[Arc::clone(&inner_args[0])],
+                        &empty,
+                        &prov,
+                    )?
+                    .pop()
+                    .unwrap();
+                    Ok(vec![value])
+                },
+                false,
+                TraceTag::new(),
+                &[true],
+                DebugInfo::new(
+                    "test",
+                    "sin",
+                    Some(vec!["x".to_owned()]),
+                    ResultPaths::Unknown,
+                ),
+                Some(&outer_trace),
+                &[Arc::clone(&args[0])],
+                &prov,
+            )
+            .unwrap();
+            let primal = inner.out_primals[0].clone();
+            captured.replace(Some(inner));
+            Ok(vec![primal])
+        },
+        &[f64_aval()],
+        None,
+        false,
+        false,
+        DebugInfo::new("outer", "outer", None, ResultPaths::Unknown),
+        None,
+        &prov,
+        &prov,
+    )
+    .unwrap();
+    let inner = captured.into_inner().unwrap();
+    assert_eq!(inner.ures.len(), 1);
+    assert!(inner.env.is_empty());
+    assert_eq!(inner.in_fwd, vec![None]);
+    assert_eq!(inner.out_fwd, vec![None]);
+    assert_eq!(inner.jaxpr.invars().read().unwrap().len(), 2);
 }

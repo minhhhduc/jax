@@ -2957,13 +2957,24 @@ impl DynamicJaxprTrace {
         lower: bool,
         auto_dce: bool,
     ) -> TraceRef<Self> {
+        Self::new_with_tag(debug_info, parent_trace, lower, auto_dce, TraceTag::new())
+    }
+
+    /// Construct with an explicit trace tag (source `tangent_trace.tag = tag`).
+    pub fn new_with_tag(
+        debug_info: Option<DebugInfo>,
+        parent_trace: Option<CoreIrValue>,
+        lower: bool,
+        auto_dce: bool,
+        tag: TraceTag,
+    ) -> TraceRef<Self> {
         TraceRef::new_cyclic(|weak| {
             let base = TraceBase::new(weak);
             base.set_requires_low(lower);
             Self {
                 base,
                 frame: RwLock::new(JaxprStackFrame::new(debug_info, auto_dce)),
-                tag: TraceTag::new(),
+                tag,
                 parent_trace,
             }
         })
