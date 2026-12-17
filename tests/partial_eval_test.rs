@@ -20,7 +20,8 @@ use jax::_src::interpreters::partial_eval::{
     dynamic_new_arg, dynamic_to_jaxpr_tracer, has_effects, instantiate_const, make_jaxpr_effects,
     move_binders_to_back, move_binders_to_front, move_envvars, new_eqn_recipe, partition_pvals,
     prune_jaxpr_outputs, separate_consts, to_jaxpr_tracer, trace_to_jaxpr_dynamic,
-    trace_to_jaxpr_nounits, trace_to_subjaxpr_nounits_fwd, tracers_to_jaxpr,
+    trace_to_jaxpr_nocache, trace_to_jaxpr_nounits, trace_to_subjaxpr_nounits_fwd,
+    tracers_to_jaxpr,
 };
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
 use jax::_src::source_info_util::{NameStack, SourceInfo, new_name_stack_with_name};
@@ -1587,4 +1588,67 @@ fn trace_to_jaxpr_dynamic_keeps_selected_inputs_and_checks_outputs() {
     )
     .unwrap_err();
     assert!(err.to_string().contains("keep_inputs length"));
+}
+
+#[test]
+fn trace_to_jaxpr_nocache_closes_jaxpr_and_reports_no_tracing() {
+    let runtime = TestRuntime::new(true);
+    let provider = TestValueProvider;
+    let aval = AbstractValueRef::new(ScalarAval::new("f32[]"));
+    let debug = test_debug_info(
+        Some(vec!["x".to_owned()]),
+        ResultPaths::Known(vec!["result".to_owned()].into()),
+    );
+
+    let (jaxpr, out_avals) = trace_to_jaxpr_nocache(
+        |_trace, args| {
+            assert_eq!(args.len(), 1);
+            Ok(vec![args[0].clone()])
+        },
+        std::slice::from_ref(&aval),
+        debug.clone(),
+        false,
+        false,
+        None,
+        &provider,
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(jaxpr.invars().read().unwrap().len(), 1);
+    assert!(jaxpr.consts().read().unwrap().is_empty());
+    assert_eq!(out_avals.len(), 1);
+    assert_eq!(
+        out_avals[0].source_repr().unwrap(),
+        aval.source_repr().unwrap()
+    );
+    assert_eq!(jaxpr.debug_info().arg_names().unwrap().len(), 1);
+
+    // requires_low traces through lo_ty/raise_val/lower_val defaults.
+    let (low_jaxpr, low_out_avals) = trace_to_jaxpr_nocache(
+        |_trace, args| Ok(vec![args[0].clone()]),
+        std::slice::from_ref(&aval),
+        debug,
+        true,
+        false,
+        None,
+        &provider,
+        &runtime,
+    )
+    .unwrap();
+    assert_eq!(low_jaxpr.invars().read().unwrap().len(), 1);
+    assert_eq!(low_out_avals.len(), 1);
+
+    let err = trace_to_jaxpr_nocache(
+        |_trace, args| Ok(vec![args[0].clone()]),
+        std::slice::from_ref(&aval),
+        test_debug_info(None, ResultPaths::Unknown),
+        false,
+        true,
+        None,
+        &provider,
+        &runtime,
+    )
+    .unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::RuntimeError));
+    assert!(err.to_string().contains("'no_tracing' is set"), "{err}");
 }

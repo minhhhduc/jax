@@ -1659,6 +1659,121 @@ pub fn partial_eval_jaxpr_nounits(
     partial_eval_jaxpr_nounits_fwd(jaxpr, unknowns, instantiate, FwdSpec::All(true), provider)
 }
 
+/// Source `trace_to_jaxpr_nocache`: trace a flat callable into a closed jaxpr,
+/// returning `(closed_jaxpr, out_avals)`.
+///
+/// `debug_info` must already carry the caller's result paths; pytree flattening
+/// happens at the API layer above this seam.
+#[allow(clippy::too_many_arguments)]
+pub fn trace_to_jaxpr_nocache<F>(
+    fun: F,
+    in_avals: &[AbstractValueRef],
+    debug_info: DebugInfo,
+    requires_low: bool,
+    no_tracing: bool,
+    parent_trace: Option<&CoreIrValue>,
+    provider: &dyn PartialEvalValueProvider,
+    runtime: &dyn PartialEvalRuntime,
+) -> Result<(Jaxpr, Vec<AbstractValueRef>), JaxprError>
+where
+    F: FnOnce(&TraceRef<DynamicJaxprTrace>, &[CoreIrValue]) -> Result<Vec<CoreIrValue>, JaxprError>,
+{
+    if no_tracing {
+        return Err(JaxprError::Source(SourceError::new(
+            SourceErrorClass::RuntimeError,
+            "re-tracing function <fun> for `jit`, but 'no_tracing' is set",
+        )));
+    }
+    if runtime.enable_checks() {
+        debug_info
+            .try_assert_arg_names(in_avals.len())
+            .map_err(JaxprError::Source)?;
+    }
+    let trace = DynamicJaxprTrace::new(
+        Some(debug_info.clone()),
+        parent_trace.cloned(),
+        requires_low,
+        false,
+    );
+    let src = runtime.current_source_info();
+    let mut in_tracers = Vec::with_capacity(in_avals.len());
+    for aval in in_avals {
+        if requires_low {
+            let lo_avals = aval.lo_ty();
+            let mut lo_tracers = Vec::with_capacity(lo_avals.len());
+            for lo_aval in lo_avals {
+                lo_tracers
+                    .push(Arc::new(dynamic_new_arg(&trace, lo_aval, src.clone())) as CoreIrValue);
+            }
+            in_tracers.push(aval.raise_val(&lo_tracers).map_err(JaxprError::Core)?);
+        } else {
+            in_tracers
+                .push(Arc::new(dynamic_new_arg(&trace, aval.clone(), src.clone())) as CoreIrValue);
+        }
+    }
+    let ans = fun(&trace, &in_tracers)?;
+    for value in &ans {
+        if typeof_value(provider, value).is_err() {
+            return Err(JaxprError::Core(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!(
+                    "function {} traced for {} returned a value which is not a valid JAX type",
+                    debug_info.func_src_info(),
+                    debug_info.traced_for()
+                ),
+            ))));
+        }
+    }
+    let out_avals: Vec<AbstractValueRef> = ans
+        .iter()
+        .map(|value| typeof_value(provider, value))
+        .collect::<Result<_, _>>()
+        .map_err(JaxprError::Core)?;
+
+    let mut out_tracers = Vec::new();
+    if requires_low {
+        for (aval, value) in out_avals.iter().zip(ans.iter()) {
+            for lo_value in aval
+                .lower_val(Arc::clone(value))
+                .map_err(JaxprError::Core)?
+            {
+                out_tracers.push(
+                    dynamic_to_jaxpr_tracer(
+                        &trace,
+                        DynamicJaxprValue::Known(lo_value),
+                        src.clone(),
+                        provider,
+                    )
+                    .map_err(JaxprError::Core)?,
+                );
+            }
+        }
+    } else {
+        for value in &ans {
+            out_tracers.push(
+                dynamic_to_jaxpr_tracer(
+                    &trace,
+                    DynamicJaxprValue::Known(Arc::clone(value)),
+                    src.clone(),
+                    provider,
+                )
+                .map_err(JaxprError::Core)?,
+            );
+        }
+    }
+    let (jaxpr_raw, consts) = trace.owner().to_jaxpr(&out_tracers, debug_info, runtime)?;
+    trace.owner().invalidate();
+    let jaxpr = if consts.is_empty() {
+        jaxpr_raw
+    } else {
+        jaxpr_raw.with_consts(consts)?
+    };
+    if runtime.enable_checks() {
+        runtime.check_jaxpr(&jaxpr).map_err(JaxprError::Source)?;
+    }
+    Ok((jaxpr, out_avals))
+}
+
 /// Source `prune_jaxpr_outputs`: drop outputs whose `used_outputs` entry is
 /// false, filtering `debug_info.result_paths` alongside.
 pub fn prune_jaxpr_outputs(
