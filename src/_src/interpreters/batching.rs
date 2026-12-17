@@ -1402,7 +1402,7 @@ pub fn expand_dims_batcher(
     // The source constructs a set comprehension over every mapped argument
     // before unpacking exactly one element.  In particular, a later shape
     // failure wins over a size mismatch already seen in an earlier argument.
-    let mut sizes = Vec::new();
+    let mut sizes = std::collections::HashSet::new();
     for (x, d) in args.iter().zip(dims.iter()) {
         if let Some(bd) = d.as_axis() {
             let shape = shape_batch_core(provider, x)?;
@@ -1418,14 +1418,12 @@ pub fn expand_dims_batcher(
                     "tuple index out of range",
                 ))
             })?;
-            if !sizes.contains(&sz) {
-                sizes.push(sz);
-            }
+            sizes.insert(sz);
         }
     }
-    let size = match sizes.as_slice() {
-        [size] => *size,
-        [] => {
+    let size = match sizes.len() {
+        1 => sizes.into_iter().next().expect("one batch size exists"),
+        0 => {
             return Err(CoreIrError::Source(SourceError::new(
                 SourceErrorClass::ValueError,
                 "not enough values to unpack (expected 1, got 0)",
