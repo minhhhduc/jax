@@ -755,12 +755,8 @@ impl UserContextManager {
     /// Source `__enter__`: install the supplied traceback and optional stack.
     pub fn enter(&mut self) {
         let prev = current();
-        let name_stack = self
-            .name_stack
-            .clone()
-            .unwrap_or_else(|| prev.name_stack().clone());
-        self.prev = Some(prev);
-        set_current(SourceInfo::new(self.traceback.clone(), name_stack));
+        self.prev = Some(prev.clone());
+        set_current(prev.replace(self.traceback.clone(), self.name_stack.clone()));
     }
 
     /// Source `__exit__`: restore the retained context.

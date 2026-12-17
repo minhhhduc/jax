@@ -1,11 +1,13 @@
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::source_info_util::{
-    ExtendNameStack, Frame, JaxStackTraceBeforeTransformation, SetNameStack, TransformNameStack,
-    current, current_name_stack, excluded_paths, has_user_context, included_paths,
-    is_user_filename, new_name_stack, new_name_stack_with_name, new_source_info,
+    ExtendNameStack, Frame, JaxStackTraceBeforeTransformation, SetNameStack, SourceInfo, Traceback,
+    TransformNameStack, current, current_name_stack, excluded_paths, has_user_context,
+    included_paths, is_user_filename, new_name_stack, new_name_stack_with_name, new_source_info,
     register_exclusion, register_inclusion, reset_name_stack, set_current, summarize,
+    traceback_handle,
 };
 use std::cell::Cell;
+use std::sync::Arc;
 
 #[test]
 fn default_context_is_empty() {
@@ -145,24 +147,32 @@ fn managers_retain_previous_state_and_report_unentered_exit() {
 
 #[test]
 fn user_context_swaps_source_info_and_retains_previous_state() {
-    let previous = current().replace(None, Some(new_name_stack_with_name("previous")));
+    let traceback = traceback_handle(Traceback::new(Vec::new()));
+    let previous = SourceInfo::new(
+        Some(traceback.clone()),
+        new_name_stack_with_name("previous"),
+    );
     set_current(previous.clone());
 
-    let traceback = jax::_src::source_info_util::traceback_handle(
-        jax::_src::source_info_util::Traceback::new(Vec::new()),
-    );
     let target_stack = new_name_stack_with_name("user");
-    let mut manager = jax::extend::source_info_util::user_context(
-        Some(traceback.clone()),
-        Some(target_stack.clone()),
-    );
+    let mut manager = jax::extend::source_info_util::user_context(None, Some(target_stack.clone()));
     let error = manager.exit().unwrap_err();
     assert_eq!(error.class, SourceErrorClass::AttributeError);
     assert_eq!(current_name_stack(), previous.name_stack().clone());
 
     manager.enter();
     assert_eq!(current_name_stack(), target_stack);
-    assert!(current().traceback().is_some());
+    assert!(Arc::ptr_eq(
+        current().traceback().unwrap(),
+        previous.traceback().unwrap()
+    ));
+    manager.exit().expect("exit restores previous");
+    assert_eq!(current_name_stack(), previous.name_stack().clone());
+    assert!(Arc::ptr_eq(
+        current().traceback().unwrap(),
+        previous.traceback().unwrap()
+    ));
+    manager.enter();
     manager.enter();
     manager.exit().expect("repeated-enter exit");
     assert_eq!(current_name_stack(), target_stack);
@@ -170,7 +180,7 @@ fn user_context_swaps_source_info_and_retains_previous_state() {
     assert_eq!(current_name_stack(), target_stack);
 
     let mut macro_manager = jax::macros::extend::source_info_util::user_context!(
-        Some(traceback),
+        Some(traceback.clone()),
         new_name_stack_with_name("macro-user")
     );
     macro_manager.enter();
