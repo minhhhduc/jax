@@ -1,4 +1,4 @@
-﻿[Index](README.md) | [Requirements](../requirements.md)
+[Index](README.md) | [Requirements](../requirements.md)
 
 # Native integration: confirmed direction
 
@@ -114,6 +114,9 @@ CPU DLL and its dependency/build/runtime evidence.
 The nanobind-coupled cache boundary follows R-27: the tracked cache core is
 Python-free C++ and is connected to Rust through a thin C ABI. The upstream
 cache files and native algorithms remain unchanged; Rust does not reimplement
-the cache algorithm and no Python dependency is introduced. The current core is
-compiled with the selected GCC/G++ toolchain and exposes explicit callback
-retention, weak-liveness, hashing/equality, error-status, and LRU operations.
+the cache algorithm and no Python dependency is introduced. The current bounded
+extraction is the strong LRU engine with callback retention/release,
+hashing/equality, error-status, LRU operations, and source-shaped in-flight
+computation deduplication. Context/args/treedef object-key ownership and the
+weak reverse-index/liveness layers remain pending; no weak-liveness hook is
+currently exposed by this ABI.
