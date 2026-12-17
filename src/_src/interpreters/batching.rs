@@ -1660,6 +1660,63 @@ impl JaxprEvalProvider for BatchEvalBridge<'_> {
     }
 }
 
+/// Source `batch`: round-trip values through a `BatchTrace` using map specs.
+///
+/// `in_dims` entries are source `MapSpec` ints (`None` means unmapped);
+/// `out_dim_dests` selects the output axis destination per flattened output.
+/// Axis-environment name accounting remains a caller/provider concern, matching
+/// the value-level seam used by [`batch_subtrace`].
+#[allow(clippy::too_many_arguments)]
+pub fn batch<F>(
+    fun: F,
+    parent_trace: Option<&CoreIrValue>,
+    tag: TraceTag,
+    axis_data: AxisData,
+    in_dims: &[Option<isize>],
+    in_vals: &[CoreIrValue],
+    out_dim_dests: &[OutAxisDest],
+    sum_match: bool,
+    provider: &dyn BatchProvider,
+) -> Result<(Vec<CoreIrValue>, Vec<OutAxisDest>), CoreIrError>
+where
+    F: FnOnce(&TraceRef<BatchTrace>, &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>,
+{
+    if in_dims.len() != in_vals.len() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            "batch in_dims length does not match in_vals",
+        )));
+    }
+    let trace = BatchTrace::new(parent_trace.cloned(), tag, axis_data.clone());
+    let mut in_tracers = Vec::with_capacity(in_vals.len());
+    for (value, dim) in in_vals.iter().zip(in_dims.iter()) {
+        in_tracers.push(to_elt(&trace, value, *dim, provider)?);
+    }
+    let outs = fun(&trace, &in_tracers)?;
+    if out_dim_dests.len() != outs.len() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            "batch out_dim_dests length does not match outputs",
+        )));
+    }
+    let mut out_vals = Vec::with_capacity(outs.len());
+    let mut out_dims = Vec::with_capacity(outs.len());
+    for (leaf_idx, (value, dest)) in outs.into_iter().zip(out_dim_dests.iter()).enumerate() {
+        let (value, dim) = from_elt(
+            &trace,
+            axis_data.size,
+            sum_match,
+            leaf_idx,
+            value,
+            dest,
+            provider,
+        )?;
+        out_vals.push(value);
+        out_dims.push(dim);
+    }
+    Ok((out_vals, out_dims))
+}
+
 /// Evaluate `fun` inside a fresh `BatchTrace` and extract `(out_vals, out_dims)`.
 pub fn batch_subtrace<F>(
     fun: F,

@@ -12,7 +12,7 @@ use jax::_src::core::{
 };
 use jax::_src::effects::Effects;
 use jax::_src::interpreters::batching::{
-    AxisData, BatchDim, BatchProvider, BatchTrace, BatchTracer, OutAxisDest, SpecMatchError,
+    AxisData, BatchDim, BatchProvider, BatchTrace, BatchTracer, OutAxisDest, SpecMatchError, batch,
     batch_jaxpr, batch_jaxpr2, batch_process_primitive, batch_subtrace, batch_subtrace_2,
     bdim_at_front, bind_batch_primitive_with_parent, defbroadcasting, defreducer, defvectorized,
     from_elt, is_vmappable, make_iota, matchaxis, matchaxis_symzeros, merge_bdims, ref_accum_error,
@@ -1327,4 +1327,83 @@ fn batch_subtrace_2_returns_output_batch_dims() {
     assert_eq!(dims, vec![BatchDim::Axis(0)]);
     // The returned values are the unwrapped batch values, not the mapped avals.
     assert_eq!(tensor_ref(&outs[0]).shape, vec![2, 3]);
+}
+
+#[test]
+fn batch_round_trips_values_with_map_specs() {
+    let (neg_p, _add_p, _mul_p, _reduce_sum_p, prov) = setup_batch_prims();
+    let axis_data = AxisData::new(Some("batch".to_owned()), 3, None, None);
+    let x = TensorVal::arc(vec![3], vec![1.0, -2.0, 3.5]);
+
+    let (outs, out_dims) = batch(
+        |trace, args| {
+            let neg = batch_process_primitive(
+                trace,
+                &PrimitiveRef::from(&neg_p),
+                std::slice::from_ref(&args[0]),
+                &JaxprParams::default(),
+                &prov,
+            )?
+            .pop()
+            .unwrap();
+            Ok(vec![neg])
+        },
+        None,
+        TraceTag::new(),
+        axis_data.clone(),
+        &[Some(0)],
+        &[x],
+        &[OutAxisDest::Infer],
+        false,
+        &prov,
+    )
+    .unwrap();
+    assert_eq!(outs.len(), 1);
+    assert_eq!(out_dims, vec![OutAxisDest::Axis(0)]);
+    assert_eq!(tensor_ref(&outs[0]).shape, vec![3]);
+    assert_eq!(tensor_ref(&outs[0]).data, vec![-1.0, 2.0, -3.5]);
+
+    // Unmapped input stays a constant inside the trace; an unmapped output
+    // destination suppresses the batch axis entirely.
+    let (outs, out_dims) = batch(
+        |_trace, args| Ok(vec![Arc::clone(&args[0])]),
+        None,
+        TraceTag::new(),
+        axis_data.clone(),
+        &[None],
+        &[TensorVal::arc(vec![], vec![2.0])],
+        &[OutAxisDest::NotMapped],
+        false,
+        &prov,
+    )
+    .unwrap();
+    assert_eq!(out_dims, vec![OutAxisDest::NotMapped]);
+    assert_eq!(tensor_ref(&outs[0]).shape, Vec::<usize>::new());
+    assert_eq!(tensor_ref(&outs[0]).data, vec![2.0]);
+
+    // Axis destination mismatches propagate the source SpecMatchError.
+    let err = batch(
+        |trace, _args| {
+            let neg = batch_process_primitive(
+                trace,
+                &PrimitiveRef::from(&neg_p),
+                &[TensorVal::arc(vec![3], vec![0.0, 0.0, 0.0])],
+                &JaxprParams::default(),
+                &prov,
+            )?
+            .pop()
+            .unwrap();
+            Ok(vec![neg])
+        },
+        None,
+        TraceTag::new(),
+        axis_data,
+        &[],
+        &[],
+        &[OutAxisDest::Axis(3)],
+        false,
+        &prov,
+    )
+    .unwrap_err();
+    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
 }
