@@ -8,7 +8,7 @@ use jax::_src::host_array::{HostArray, HostStorage};
 use jax::_src::{abstract_arrays, dtypes::DtypeConfig};
 use jax::scipy::stats::{
     bernoulli, beta, binom, cauchy, chi2, expon, gamma, geom, gumbel_l, gumbel_r, laplace,
-    logistic, norm, pareto, poisson, t, uniform,
+    logistic, nbinom, norm, pareto, poisson, t, uniform,
 };
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
@@ -756,4 +756,28 @@ fn pareto_distribution_matches_reference_values() {
     let invalid =
         f32_data(&pareto::ppf(&arr(vec![-0.1, 1.5, f32::NAN]), &b, &loc, &scale).unwrap());
     assert!(invalid.iter().all(|value| value.is_nan()));
+}
+
+#[test]
+fn nbinom_pmf_matches_geometric_special_case() {
+    // n = 1 is the geometric distribution with pmf(k) = p * (1-p)^k.
+    let n = scalar(1.0);
+    let p = scalar(0.5);
+    let loc = scalar(0.0);
+    let k = arr(vec![0.0, 1.0, 2.0, 1.5, -1.0]);
+    let pmf = f32_data(&nbinom::pmf(&k, &n, &p, &loc).unwrap());
+    close(pmf[0], 0.5, 1e-6);
+    close(pmf[1], 0.25, 1e-6);
+    close(pmf[2], 0.125, 1e-6);
+    assert_eq!(pmf[3], 0.0);
+    assert_eq!(pmf[4], 0.0);
+
+    let logpmf = f32_data(&nbinom::logpmf(&k, &n, &p, &loc).unwrap());
+    close(logpmf[1], 0.25_f32.ln(), 1e-6);
+    assert_eq!(logpmf[3], f32::NEG_INFINITY);
+
+    // loc shifts the support.
+    let shifted = f32_data(&nbinom::pmf(&arr(vec![1.0, 0.0]), &n, &p, &scalar(1.0)).unwrap());
+    close(shifted[0], 0.5, 1e-6);
+    assert_eq!(shifted[1], 0.0);
 }

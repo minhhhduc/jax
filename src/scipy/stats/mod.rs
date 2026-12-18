@@ -12,6 +12,7 @@ pub mod gumbel_l;
 pub mod gumbel_r;
 pub mod laplace;
 pub mod logistic;
+pub mod nbinom;
 pub mod norm;
 pub mod pareto;
 pub mod poisson;
