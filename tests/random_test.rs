@@ -162,7 +162,7 @@ fn randint_matches_recorded_reference_values() {
         jax::random::randint(&key(0), 0, 8, &[3, 3], jax::_src::dtypes::DType::Int32).unwrap();
     let host = (&*values as &dyn Any).downcast_ref::<HostArray>().unwrap();
     match host.storage() {
-        HostStorage::I32(values) => assert_eq!(values, &vec![2, 1, 3, 6, 1, 5, 6, 3, 4]),
+        HostStorage::I32(values) => assert_eq!(values.as_slice(), &[2_i32, 1, 3, 6, 1, 5, 6, 3, 4]),
         other => panic!("expected i32 storage, got {other:?}"),
     }
 
@@ -173,7 +173,7 @@ fn randint_matches_recorded_reference_values() {
         .downcast_ref::<HostArray>()
         .unwrap();
     match host.storage() {
-        HostStorage::I32(values) => assert_eq!(values, &vec![3, 3, 3, 3]),
+        HostStorage::I32(values) => assert_eq!(values.as_slice(), &[3_i32, 3, 3, 3]),
         other => panic!("expected i32 storage, got {other:?}"),
     }
     let bounded =
@@ -228,4 +228,153 @@ fn uniform_uses_legacy_mantissa_scaling() {
         CoreIrError::Source(error) => assert_eq!(error.class(), SourceErrorClass::TypeError),
         other => panic!("unexpected error {other:?}"),
     }
+}
+
+fn f32_values(value: &CoreIrValue) -> Vec<f32> {
+    let host = (&**value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    match host.storage() {
+        HostStorage::F32(values) => values.clone(),
+        other => panic!("expected f32 storage, got {other:?}"),
+    }
+}
+
+fn f64_values(value: &CoreIrValue) -> Vec<f64> {
+    let host = (&**value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    match host.storage() {
+        HostStorage::F64(values) => values.clone(),
+        other => panic!("expected f64 storage, got {other:?}"),
+    }
+}
+
+fn mean(values: &[f64]) -> f64 {
+    values.iter().sum::<f64>() / values.len() as f64
+}
+
+#[test]
+fn transform_samplers_follow_their_uniform_inputs() {
+    let dtype = jax::_src::dtypes::DType::Float64;
+    let shape = [7usize];
+
+    let exponential = jax::random::exponential(&key(1), &shape, dtype).unwrap();
+    let uniforms = f64_values(&jax::random::uniform(&key(1), 0.0, 1.0, &shape, dtype).unwrap());
+    for (value, uniform) in f64_values(&exponential).iter().zip(uniforms.iter()) {
+        assert!((value - (-f64::ln_1p(-uniform))).abs() <= 1e-12);
+        assert!(*value >= 0.0);
+    }
+
+    let logistic = jax::random::logistic(&key(1), &shape, dtype).unwrap();
+    let uniforms =
+        f64_values(&jax::random::uniform(&key(1), f64::MIN_POSITIVE, 1.0, &shape, dtype).unwrap());
+    for (value, uniform) in f64_values(&logistic).iter().zip(uniforms.iter()) {
+        assert!((value - (uniform.ln() - f64::ln_1p(-uniform))).abs() <= 1e-12);
+    }
+
+    let cauchy = jax::random::cauchy(&key(1), &shape, dtype).unwrap();
+    let uniforms =
+        f64_values(&jax::random::uniform(&key(1), f64::EPSILON, 1.0, &shape, dtype).unwrap());
+    for (value, uniform) in f64_values(&cauchy).iter().zip(uniforms.iter()) {
+        let expected = (std::f64::consts::PI * (uniform - 0.5)).tan();
+        assert!((value - expected).abs() <= 1e-12);
+    }
+
+    let laplace = jax::random::laplace(&key(1), &shape, dtype).unwrap();
+    let uniforms = f64_values(
+        &jax::random::uniform(&key(1), -1.0 + f64::EPSILON, 1.0, &shape, dtype).unwrap(),
+    );
+    for (value, uniform) in f64_values(&laplace).iter().zip(uniforms.iter()) {
+        let expected = uniform.signum() * f64::ln_1p(-uniform.abs());
+        assert!((value - expected).abs() <= 1e-12);
+    }
+
+    let gumbel = jax::random::gumbel(&key(1), &shape, dtype, "low").unwrap();
+    let uniforms =
+        f64_values(&jax::random::uniform(&key(1), f64::MIN_POSITIVE, 1.0, &shape, dtype).unwrap());
+    for (value, uniform) in f64_values(&gumbel).iter().zip(uniforms.iter()) {
+        assert!((value - (-(-uniform.ln()).ln())).abs() <= 1e-12);
+    }
+    assert!(jax::random::gumbel(&key(1), &shape, dtype, "bogus").is_err());
+
+    let pareto = jax::random::pareto(&key(1), 2.0, &shape, dtype).unwrap();
+    for (value, exponential) in f64_values(&pareto)
+        .iter()
+        .zip(f64_values(&jax::random::exponential(&key(1), &shape, dtype).unwrap()).iter())
+    {
+        assert!((value - (exponential / 2.0).exp()).abs() <= 1e-9);
+        assert!(*value >= 1.0);
+    }
+}
+
+#[test]
+fn distributional_samplers_match_their_moments() {
+    let dtype = jax::_src::dtypes::DType::Float64;
+    let n = 20_000usize;
+    let shape = [n];
+
+    let normals = f64_values(&jax::random::normal(&key(2), &shape, dtype).unwrap());
+    assert!(
+        mean(&normals).abs() < 0.05,
+        "normal mean {}",
+        mean(&normals)
+    );
+    let variance = mean(
+        &normals
+            .iter()
+            .map(|value| value * value)
+            .collect::<Vec<_>>(),
+    );
+    assert!((variance - 1.0).abs() < 0.08, "normal variance {variance}");
+
+    let exponential = f64_values(&jax::random::exponential(&key(2), &shape, dtype).unwrap());
+    assert!((mean(&exponential) - 1.0).abs() < 0.05);
+
+    let laplace = f64_values(&jax::random::laplace(&key(2), &shape, dtype).unwrap());
+    assert!(mean(&laplace).abs() < 0.05);
+    let laplace_second = mean(
+        &laplace
+            .iter()
+            .map(|value| value * value)
+            .collect::<Vec<_>>(),
+    );
+    assert!((laplace_second - 2.0).abs() < 0.15);
+
+    let gumbel = f64_values(&jax::random::gumbel(&key(2), &shape, dtype, "high").unwrap());
+    assert!((mean(&gumbel) - std::f64::consts::EULER_GAMMA).abs() < 0.05);
+
+    let maxwell = f64_values(&jax::random::maxwell(&key(2), &shape, dtype).unwrap());
+    let expected = 2.0 * (2.0 / std::f64::consts::PI).sqrt();
+    assert!((mean(&maxwell) - expected).abs() < 0.05);
+    assert!(maxwell.iter().all(|&value| value >= 0.0));
+
+    // Rademacher takes only +/-1, with roughly balanced signs.
+    let rademacher =
+        jax::random::rademacher(&key(2), &shape, jax::_src::dtypes::DType::Int32).unwrap();
+    let values = {
+        let host = (&*rademacher as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap();
+        match host.storage() {
+            HostStorage::I32(values) => values.clone(),
+            other => panic!("expected i32 storage, got {other:?}"),
+        }
+    };
+    assert!(values.iter().all(|&value| value == 1 || value == -1));
+    let ones = values.iter().filter(|&&value| value == 1).count() as f64;
+    assert!((ones / values.len() as f64 - 0.5).abs() < 0.03);
+
+    // Bernoulli probability is honoured.
+    let bernoulli =
+        jax::random::bernoulli(&key(2), 0.3, &[n], jax::_src::dtypes::DType::Float32).unwrap();
+    let host = (&*bernoulli as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .unwrap();
+    match host.storage() {
+        HostStorage::Bool(values) => {
+            let hits = values.iter().filter(|&&value| value).count() as f64;
+            assert!((hits / values.len() as f64 - 0.3).abs() < 0.03);
+        }
+        other => panic!("expected bool storage, got {other:?}"),
+    }
+
+    let _ =
+        f32_values(&jax::random::normal(&key(0), &[4], jax::_src::dtypes::DType::Float32).unwrap());
 }

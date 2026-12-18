@@ -15,7 +15,10 @@
 pub mod core;
 pub mod threefry2x32;
 
-pub use core::{randint, uniform};
+pub use core::{
+    bernoulli, cauchy, exponential, gumbel, laplace, logistic, maxwell, normal, pareto, rademacher,
+    randint, uniform,
+};
 
 use std::sync::Arc;
 
