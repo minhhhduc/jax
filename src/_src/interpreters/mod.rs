@@ -5,3 +5,4 @@ pub mod batching;
 pub mod mlir;
 pub mod partial_eval;
 pub mod pxla;
+pub mod remat;
