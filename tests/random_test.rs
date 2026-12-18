@@ -711,3 +711,85 @@ fn permutation_and_shuffle_preserve_multisets() {
     // Out-of-range axis is rejected.
     assert!(jax::random::permutation(&key(0), &grid, 5, false).is_err());
 }
+
+#[test]
+fn choice_samples_populations_and_probabilities() {
+    let draws = |result: CoreIrValue| -> Vec<i32> {
+        let host = (&*result as &dyn Any).downcast_ref::<HostArray>().unwrap();
+        match host.storage() {
+            HostStorage::I32(values) => values.clone(),
+            other => panic!("expected i32 storage, got {other:?}"),
+        }
+    };
+
+    // a = 5 (integer population): indices in [0, 5).
+    let indices = jax::random::choice(&key(0), None, 5, &[64], true, None, "low").unwrap();
+    let values = draws(indices);
+    assert_eq!(values.len(), 64);
+    assert!(values.iter().all(|&value| (0..5).contains(&value)));
+
+    // Every index appears for a large uniform draw.
+    let many = jax::random::choice(&key(1), None, 5, &[5_000], true, None, "low").unwrap();
+    let counts = draws(many);
+    for candidate in 0..5 {
+        assert!(counts.contains(&candidate));
+    }
+
+    // Without replacement the draws are a permutation prefix (no repeats).
+    let without = jax::random::choice(&key(2), None, 6, &[6], false, None, "low").unwrap();
+    let mut sorted = draws(without);
+    sorted.sort_unstable();
+    assert_eq!(sorted, (0..6).collect::<Vec<i32>>());
+
+    // Population array: values come from the population and keep its dtype.
+    let population: CoreIrValue = Arc::new(HostArray::from_vec_f64(vec![10.0, 20.0, 30.0]));
+    let picked =
+        jax::random::choice(&key(3), Some(&population), 3, &[8], true, None, "low").unwrap();
+    let host = (&*picked as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    match host.storage() {
+        HostStorage::F64(values) => {
+            assert!(
+                values
+                    .iter()
+                    .all(|&value| [10.0, 20.0, 30.0].contains(&value))
+            )
+        }
+        other => panic!("expected f64 storage, got {other:?}"),
+    }
+
+    // Weighted sampling with replacement follows p.
+    let n = 20_000usize;
+    let weighted =
+        jax::random::choice(&key(4), None, 2, &[n], true, Some(&[0.1, 0.9]), "low").unwrap();
+    let weighted = draws(weighted);
+    let fraction = weighted.iter().filter(|&&value| value == 1).count() as f64 / n as f64;
+    assert!((fraction - 0.9).abs() < 0.02, "p=0.9 frequency {fraction}");
+
+    // Weighted sampling without replacement (Gumbel top-k): the dominant
+    // probability is almost always among the draws, and draws are distinct.
+    let mut dominated = 0;
+    for seed in 0..200 {
+        let top = jax::random::choice(
+            &key(seed),
+            None,
+            3,
+            &[2],
+            false,
+            Some(&[0.05, 0.9, 0.05]),
+            "low",
+        )
+        .unwrap();
+        let chosen = draws(top);
+        assert_eq!(chosen.len(), 2);
+        assert_ne!(chosen[0], chosen[1]);
+        if chosen.contains(&1) {
+            dominated += 1;
+        }
+    }
+    assert!(dominated >= 190, "dominant index chosen {dominated}/200");
+
+    // Validation paths.
+    assert!(jax::random::choice(&key(0), None, 3, &[4], false, None, "low").is_err());
+    assert!(jax::random::choice(&key(0), None, 0, &[4], true, None, "low").is_err());
+    assert!(jax::random::choice(&key(0), None, 3, &[4], true, Some(&[0.5, 0.5]), "low").is_err());
+}

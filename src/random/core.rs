@@ -1170,3 +1170,139 @@ pub fn permutation(
         .map_err(|error| value_error(error.to_string()))?;
     Ok(Arc::new(result) as CoreIrValue)
 }
+
+fn i32_data(array: &HostArray) -> Vec<i64> {
+    match array.storage() {
+        HostStorage::I32(values) => values.iter().map(|&value| value as i64).collect(),
+        HostStorage::I64(values) => values.clone(),
+        other => panic!("expected integer storage, got {other:?}"),
+    }
+}
+
+/// `random.choice` returning the drawn values (or indices when `population` is
+/// `None`).
+///
+/// `population` is the array to sample from (`a` when it is an array);
+/// `n_inputs` is its size along `axis` (or the integer `a`). `shape` is the
+/// number of draws, `p` an optional probability vector.
+pub fn choice(
+    key: &CoreIrValue,
+    population: Option<&CoreIrValue>,
+    n_inputs: usize,
+    shape: &[usize],
+    replace: bool,
+    p: Option<&[f64]>,
+    mode: &str,
+) -> Result<CoreIrValue, CoreIrError> {
+    let dtype = jax_numpy_int();
+    let n_draws: usize = shape.iter().product();
+    if n_draws == 0 {
+        return reshape(HostArray::from_vec_i32(Vec::new()), shape);
+    }
+    if n_inputs == 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "a must be greater than 0 unless no samples are taken",
+        )));
+    }
+    if !replace && n_draws > n_inputs {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "Cannot take a larger sample (size {n_draws}) than population (size {n_inputs}) \
+                 when 'replace=False'"
+            ),
+        )));
+    }
+
+    let indices: Vec<i64> = match p {
+        None => {
+            if replace {
+                let drawn = randint(key, 0, n_inputs as i64, shape, dtype)?;
+                i32_data(host(&drawn)?)
+            } else {
+                let arange: CoreIrValue = Arc::new(HostArray::from_vec_i32(
+                    (0..n_inputs).map(|index| index as i32).collect(),
+                ));
+                let permuted = permutation(key, &arange, 0, false)?;
+                i32_data(host(&permuted)?)[..n_draws].to_vec()
+            }
+        }
+        Some(probabilities) => {
+            if probabilities.len() != n_inputs {
+                return Err(CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    format!(
+                        "p must be None or a 1D vector with the same size as a.shape[axis]. \
+                         p has shape ({},) and a.shape[axis] is {n_inputs}.",
+                        probabilities.len()
+                    ),
+                )));
+            }
+            if replace {
+                let mut cumulative = Vec::with_capacity(n_inputs);
+                let mut total = 0.0;
+                for &probability in probabilities {
+                    total += probability;
+                    cumulative.push(total);
+                }
+                let uniforms = uniform_values(key, 0.0, 1.0, shape, DType::Float64)?;
+                uniforms
+                    .into_iter()
+                    .map(|value| {
+                        let target = total * (1.0 - value);
+                        // `jnp.searchsorted` default side is "left".
+                        cumulative.partition_point(|&entry| entry < target) as i64
+                    })
+                    .collect()
+            } else {
+                let g = gumbel(key, &[n_inputs], DType::Float64, mode)?;
+                let gumbel_values = f64_values_of(&g);
+                let mut scores: Vec<(f64, usize)> = gumbel_values
+                    .iter()
+                    .zip(probabilities.iter())
+                    .enumerate()
+                    .map(|(index, (&gumbel, &probability))| (gumbel + probability.ln(), index))
+                    .collect();
+                scores.sort_by(|left, right| {
+                    right
+                        .0
+                        .partial_cmp(&left.0)
+                        .expect("gumbel scores are finite")
+                });
+                scores[..n_draws]
+                    .iter()
+                    .map(|&(_, index)| index as i64)
+                    .collect()
+            }
+        }
+    };
+
+    match population {
+        None => reshape(
+            HostArray::from_vec_i32(indices.iter().map(|&index| index as i32).collect()),
+            shape,
+        ),
+        Some(population) => {
+            let population_host = host(population)?;
+            let mut out_shape = shape.to_vec();
+            out_shape.extend_from_slice(&population_host.shape()[1..]);
+            let taken = population_host
+                .take(&indices, 0)
+                .map_err(|error| value_error(error.to_string()))?;
+            reshape(taken, &out_shape)
+        }
+    }
+}
+
+fn jax_numpy_int() -> DType {
+    DType::Int32
+}
+
+fn f64_values_of(value: &CoreIrValue) -> Vec<f64> {
+    match host(value).map(|host| host.storage().clone()) {
+        Ok(HostStorage::F32(values)) => values.iter().map(|&value| value as f64).collect(),
+        Ok(HostStorage::F64(values)) => values,
+        other => panic!("expected float storage, got {other:?}"),
+    }
+}

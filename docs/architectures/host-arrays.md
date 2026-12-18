@@ -262,6 +262,11 @@ rounds of stable random-key sorts along the axis, implemented per column so any
 axis works; non-independent permutations on arrays of rank > 1 shuffle an index
 vector and then take along the axis, preserving column pairing.
 
+`random::choice` samples indices with `randint` (with replacement) or a
+`permutation` prefix (without), and for probability vectors uses the source's
+`cumsum` + left `searchsorted` (replacement) or Gumbel top-k (no replacement);
+a population array is sampled with `take` along axis 0.
+
 `random::poisson` follows `_poisson_one_key`: Knuth's product-of-uniforms for
 `lam < 10` (or non-finite), Hormann transformed rejection above it, `lam == 0`
 pinned to zero, and `lam` narrowed to `float32` first, as `_poisson` does.
