@@ -1,0 +1,35 @@
+use std::any::Any;
+use std::sync::Arc;
+
+use jax::_src::core::CoreIrValue;
+use jax::_src::host_array::{HostArray, HostStorage};
+use jax::scipy::ndimage;
+
+fn arr(data: Vec<f32>) -> CoreIrValue {
+    Arc::new(HostArray::from_vec_f32(data)) as CoreIrValue
+}
+
+fn data(value: &CoreIrValue) -> Vec<f32> {
+    let h = (&**value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    match h.storage() {
+        HostStorage::F32(v) => v.clone(),
+        other => panic!("expected f32 storage, got {other:?}"),
+    }
+}
+
+#[test]
+fn map_coordinates_order_0_and_1_with_boundary_modes() {
+    let input = arr(vec![10.0, 20.0, 30.0]);
+    let coords = arr(vec![-0.5, 0.0, 0.5, 1.5, 2.5]);
+
+    let lin_const = data(&ndimage::map_coordinates(&input, &coords, 1, "constant", 0.0).unwrap());
+    assert_eq!(lin_const, vec![5.0, 10.0, 15.0, 25.0, 15.0]);
+
+    let lin_near = data(&ndimage::map_coordinates(&input, &coords, 1, "nearest", 0.0).unwrap());
+    assert_eq!(lin_near, vec![10.0, 10.0, 15.0, 25.0, 30.0]);
+
+    let ord0 = data(&ndimage::map_coordinates(&input, &arr(vec![0.4, 0.6, 2.9]), 0, "nearest", 0.0).unwrap());
+    assert_eq!(ord0, vec![10.0, 20.0, 30.0]);
+
+    assert!(ndimage::map_coordinates(&input, &coords, 3, "constant", 0.0).is_err());
+}
