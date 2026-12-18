@@ -40,6 +40,7 @@ pub mod path;
 pub mod pretty_printer;
 pub mod reduction_order;
 pub mod scipy;
+pub mod sharding;
 pub mod source_info_util;
 pub mod sourcemap;
 pub mod state;
