@@ -1,0 +1,319 @@
+//! Device transfer and compiled-executable dispatch bridge
+//! (upstream `jax/_src/dispatch.py`).
+//!
+//! Connects [`Array`], [`HostArray`], and `jaxlib`'s PJRT buffer/executable
+//! bindings. No fallback backend is fabricated: device operations require a
+//! real [`PjrtClient`]/[`PjrtDevice`]/[`PjrtLoadedExecutable`].
+
+use core::ffi::c_void;
+use std::ptr;
+
+use jaxlib::pjrt_buffer::{
+    PJRT_Buffer, PjrtBuffer, PjrtBufferError, PjrtHostBufferSemantics,
+};
+use jaxlib::pjrt_client::{PjrtClient, PjrtDevice};
+use jaxlib::pjrt_executable::{
+    PJRT_EXECUTE_OPTIONS_SIZE, PJRT_ExecuteOptions, PjrtExecutableError, PjrtLoadedExecutable,
+};
+use num_complex::{Complex32, Complex64};
+
+use crate::_src::array::{Array, dtype_to_pjrt_type, pjrt_type_to_dtype};
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::dtypes::DType;
+use crate::_src::host_array::{HostArray, HostStorage};
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+fn runtime_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::RuntimeError, message))
+}
+
+fn buf_err(err: PjrtBufferError) -> CoreIrError {
+    runtime_error(format!("PJRT buffer error: {err}"))
+}
+
+fn exec_err(err: PjrtExecutableError) -> CoreIrError {
+    runtime_error(format!("PJRT execute error: {err}"))
+}
+
+/// Encode a [`HostArray`] into little-endian contiguous raw bytes.
+pub fn host_to_bytes(host: &HostArray) -> Vec<u8> {
+    let mut out = Vec::new();
+    match host.storage() {
+        HostStorage::Bool(v) => out.extend(v.iter().map(|&b| u8::from(b))),
+        HostStorage::I8(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        HostStorage::I16(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        HostStorage::I32(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        HostStorage::I64(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        HostStorage::U8(v) => out.extend_from_slice(v),
+        HostStorage::U16(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        HostStorage::U32(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        HostStorage::U64(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        HostStorage::F32(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        HostStorage::F64(v) => out.extend(v.iter().flat_map(|x| x.to_le_bytes())),
+        HostStorage::C64(v) => {
+            for c in v {
+                out.extend_from_slice(&c.re.to_le_bytes());
+                out.extend_from_slice(&c.im.to_le_bytes());
+            }
+        }
+        HostStorage::C128(v) => {
+            for c in v {
+                out.extend_from_slice(&c.re.to_le_bytes());
+                out.extend_from_slice(&c.im.to_le_bytes());
+            }
+        }
+    }
+    out
+}
+
+/// Decode little-endian contiguous raw bytes into a [`HostArray`].
+pub fn bytes_to_host(
+    bytes: &[u8],
+    shape: Vec<usize>,
+    dtype: DType,
+) -> Result<HostArray, CoreIrError> {
+    let count: usize = shape.iter().product();
+    let storage = match dtype {
+        DType::Bool => {
+            if bytes.len() != count {
+                return Err(value_error("byte length mismatch for bool array"));
+            }
+            HostStorage::Bool(bytes.iter().map(|&b| b != 0).collect())
+        }
+        DType::Int8 => {
+            if bytes.len() != count {
+                return Err(value_error("byte length mismatch for int8 array"));
+            }
+            HostStorage::I8(bytes.iter().map(|&b| b as i8).collect())
+        }
+        DType::Int16 => decode_chunks(bytes, count, 2, "int16", |c| {
+            i16::from_le_bytes([c[0], c[1]])
+        })
+        .map(HostStorage::I16)?,
+        DType::Int32 => decode_chunks(bytes, count, 4, "int32", |c| {
+            i32::from_le_bytes([c[0], c[1], c[2], c[3]])
+        })
+        .map(HostStorage::I32)?,
+        DType::Int64 => decode_chunks(bytes, count, 8, "int64", |c| {
+            i64::from_le_bytes(c.try_into().unwrap())
+        })
+        .map(HostStorage::I64)?,
+        DType::Uint8 => {
+            if bytes.len() != count {
+                return Err(value_error("byte length mismatch for uint8 array"));
+            }
+            HostStorage::U8(bytes.to_vec())
+        }
+        DType::Uint16 => decode_chunks(bytes, count, 2, "uint16", |c| {
+            u16::from_le_bytes([c[0], c[1]])
+        })
+        .map(HostStorage::U16)?,
+        DType::Uint32 => decode_chunks(bytes, count, 4, "uint32", |c| {
+            u32::from_le_bytes([c[0], c[1], c[2], c[3]])
+        })
+        .map(HostStorage::U32)?,
+        DType::Uint64 => decode_chunks(bytes, count, 8, "uint64", |c| {
+            u64::from_le_bytes(c.try_into().unwrap())
+        })
+        .map(HostStorage::U64)?,
+        DType::Float32 => decode_chunks(bytes, count, 4, "float32", |c| {
+            f32::from_le_bytes([c[0], c[1], c[2], c[3]])
+        })
+        .map(HostStorage::F32)?,
+        DType::Float64 => decode_chunks(bytes, count, 8, "float64", |c| {
+            f64::from_le_bytes(c.try_into().unwrap())
+        })
+        .map(HostStorage::F64)?,
+        DType::Complex64 => decode_chunks(bytes, count, 8, "complex64", |c| {
+            Complex32::new(
+                f32::from_le_bytes([c[0], c[1], c[2], c[3]]),
+                f32::from_le_bytes([c[4], c[5], c[6], c[7]]),
+            )
+        })
+        .map(HostStorage::C64)?,
+        DType::Complex128 => decode_chunks(bytes, count, 16, "complex128", |c| {
+            Complex64::new(
+                f64::from_le_bytes(c[0..8].try_into().unwrap()),
+                f64::from_le_bytes(c[8..16].try_into().unwrap()),
+            )
+        })
+        .map(HostStorage::C128)?,
+        other => {
+            return Err(value_error(format!(
+                "unsupported dtype for byte decoding: {other:?}"
+            )));
+        }
+    };
+    HostArray::from_storage(shape, storage).map_err(|e| value_error(e.to_string()))
+}
+
+fn decode_chunks<T>(
+    bytes: &[u8],
+    count: usize,
+    width: usize,
+    name: &str,
+    convert: impl Fn(&[u8]) -> T,
+) -> Result<Vec<T>, CoreIrError> {
+    let expected = count
+        .checked_mul(width)
+        .ok_or_else(|| value_error("array byte size overflow"))?;
+    if bytes.len() != expected {
+        return Err(value_error(format!(
+            "byte length mismatch for {name} array: expected {expected}, got {}",
+            bytes.len()
+        )));
+    }
+    Ok(bytes.chunks_exact(width).map(convert).collect())
+}
+
+/// Transfer a [`HostArray`] onto `device`, returning a device-backed [`Array`].
+pub fn host_to_device(
+    client: &PjrtClient,
+    device: &PjrtDevice,
+    host: &HostArray,
+) -> Result<Array, CoreIrError> {
+    let element_type = dtype_to_pjrt_type(host.dtype()).ok_or_else(|| {
+        value_error(format!(
+            "unsupported dtype for PJRT host-to-device transfer: {:?}",
+            host.dtype()
+        ))
+    })?;
+    let dims: Vec<i64> = host
+        .shape()
+        .iter()
+        .map(|&d| i64::try_from(d).map_err(|_| value_error("dimension overflows i64")))
+        .collect::<Result<_, _>>()?;
+    let bytes = host_to_bytes(host);
+    // SAFETY: `bytes` and `dims` stay alive for the synchronous call, and we
+    // block on `done_with_host_buffer` before dropping `bytes`.
+    let result = unsafe {
+        client
+            .buffer_from_host_buffer_raw(
+                if bytes.is_empty() {
+                    ptr::null()
+                } else {
+                    bytes.as_ptr().cast::<c_void>()
+                },
+                element_type,
+                if dims.is_empty() {
+                    ptr::null()
+                } else {
+                    dims.as_ptr()
+                },
+                dims.len(),
+                ptr::null(),
+                0,
+                PjrtHostBufferSemantics::ImmutableOnlyDuringCall,
+                device.as_ptr(),
+                ptr::null_mut(),
+                ptr::null_mut(),
+            )
+            .map_err(buf_err)?
+    };
+    result
+        .done_with_host_buffer
+        .await_ready()
+        .map_err(|e| runtime_error(format!("PJRT event error: {e}")))?;
+    Array::from_buffer(result.buffer)
+}
+
+/// Copy an [`Array`] back to host storage as a [`HostArray`].
+pub fn device_to_host(array: &Array) -> Result<HostArray, CoreIrError> {
+    if let Some(host) = array.as_host() {
+        return Ok(host.clone());
+    }
+    let buffer = array
+        .as_buffer()
+        .ok_or_else(|| runtime_error("array has neither host nor device storage"))?;
+    let size = buffer.on_device_size_in_bytes().map_err(buf_err)?;
+    let mut dst = vec![0u8; size];
+    // SAFETY: `dst` stays alive until `result.event` completes.
+    let result = unsafe {
+        buffer
+            .to_host_buffer_raw(
+                ptr::null_mut(),
+                if dst.is_empty() {
+                    ptr::null_mut()
+                } else {
+                    dst.as_mut_ptr().cast::<c_void>()
+                },
+                dst.len(),
+            )
+            .map_err(buf_err)?
+    };
+    if let Some(event) = result.event {
+        event
+            .await_ready()
+            .map_err(|e| runtime_error(format!("PJRT event error: {e}")))?;
+    }
+    let dtype = pjrt_type_to_dtype(buffer.element_type().map_err(buf_err)?).ok_or_else(|| {
+        value_error("unsupported PJRT buffer element type on device-to-host copy")
+    })?;
+    bytes_to_host(&dst, array.shape().to_vec(), dtype)
+}
+
+/// Execute a compiled [`PjrtLoadedExecutable`] on a single device with
+/// device-backed [`Array`] arguments.
+pub fn execute_compiled(
+    loaded: &PjrtLoadedExecutable,
+    args: &[&Array],
+    execute_device: Option<&PjrtDevice>,
+) -> Result<Vec<Array>, CoreIrError> {
+    let executable = loaded.get_executable().map_err(exec_err)?;
+    let num_outputs = executable.num_outputs().map_err(exec_err)?;
+
+    let mut arg_ptrs: Vec<*mut PJRT_Buffer> = Vec::with_capacity(args.len());
+    for arg in args {
+        let buffer = arg.as_buffer().ok_or_else(|| {
+            value_error("execute_compiled requires device-backed Array arguments")
+        })?;
+        arg_ptrs.push(buffer.as_ptr());
+    }
+    let device_arg_list: *const *mut PJRT_Buffer = arg_ptrs.as_ptr();
+    let argument_lists: [*const *mut PJRT_Buffer; 1] = [device_arg_list];
+
+    // SAFETY: `PJRT_ExecuteOptions` is a C ABI struct where all-zero pointers
+    // and counts mean "default / none".
+    let mut options: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
+    options.struct_size = PJRT_EXECUTE_OPTIONS_SIZE;
+    let mut output_lists = vec![vec![ptr::null_mut(); num_outputs]];
+    let mut complete_events = [ptr::null_mut()];
+    let device_ptr = execute_device.map_or(ptr::null_mut(), PjrtDevice::as_ptr);
+
+    // SAFETY: `argument_lists`, `output_lists`, `options`, and `complete_events`
+    // remain valid for the duration of the synchronous call.
+    let result = unsafe {
+        loaded
+            .execute_raw(
+                &mut options,
+                argument_lists.as_ptr(),
+                1,
+                arg_ptrs.len(),
+                num_outputs,
+                &mut output_lists,
+                Some(&mut complete_events),
+                device_ptr,
+            )
+            .map_err(exec_err)?
+    };
+    for event in result.device_complete_events.into_iter().flatten() {
+        event
+            .await_ready()
+            .map_err(|e| runtime_error(format!("PJRT event error: {e}")))?;
+    }
+    let mut out = Vec::with_capacity(num_outputs);
+    for buffers in result.outputs {
+        for buffer in buffers {
+            out.push(Array::from_buffer(buffer)?);
+        }
+    }
+    Ok(out)
+}
+
+/// Convenience helper returning the raw element type count from a [`PjrtBuffer`].
+pub fn buffer_device_size(buffer: &PjrtBuffer) -> Result<usize, CoreIrError> {
+    buffer.on_device_size_in_bytes().map_err(buf_err)
+}
