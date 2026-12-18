@@ -163,7 +163,8 @@ via `inv`, `n=0` yields the identity).
 ## `jax.scipy.linalg`
 
 `src/scipy/linalg.rs` covers `cholesky`, `solve`, `inv`, `det`,
-`solve_triangular`, `lu`/`lu(permute_l=True)`, `eigh` and `qr` over host arrays, with batch
+`solve_triangular`, `lu`/`lu(permute_l=True)`, `eigh`, `qr`, `svd`, `expm` and
+`sqrtm` over host arrays, with batch
 axes in front of the last two matrix axes. `cholesky` returns NaN when the
 matrix is not positive definite (XLA semantics), `solve`/`inv`/`det` share a
 partial-pivoting LU, `solve_triangular` handles lower/upper, transposed and unit
@@ -172,7 +173,11 @@ construction (`A = P @ L @ U`). `eigh` uses Jacobi rotations on the requested
 triangle and supports the generalized problem through the Cholesky reduction
 `C = L^-1 A L^-T` (eigenvectors map back with `L^-T`); `qr` uses Householder
 reflections with `full`/`economic`/`r` modes and reports pivoting as
-`NotImplementedError`. Compute runs in `f64` and is cast back.
+`NotImplementedError`. `svd` uses one-sided Jacobi rotations with economic
+shapes (descending singular values, `compute_uv` optional) and rejects
+`full_matrices=True`; `expm` is scaling-and-squaring with the degree-13 Padé
+approximant; `sqrtm` uses the Denman-Beavers iteration. Compute runs in `f64`
+and is cast back.
 
 ## `jax.scipy.stats`
 

@@ -173,3 +173,49 @@ fn transpose(values: &[f64], rows: usize, columns: usize) -> Vec<f64> {
     }
     out
 }
+
+#[test]
+fn svd_expm_and_sqrtm() {
+    // SVD reconstructs the matrix and yields descending singular values.
+    let a = f64_arr(&[2, 2], vec![3.0, 0.0, 4.0, 5.0]);
+    let (u, s, vh) = linalg::svd(&a, false, true).unwrap();
+    let u = data(u.as_ref().unwrap());
+    let vh = data(vh.as_ref().unwrap());
+    let singular = data(&s);
+    close1(singular[0], 45f64.sqrt());
+    assert!(singular[0] >= singular[1]);
+    let diagonal = [singular[0], 0.0, 0.0, singular[1]];
+    let product = matmul(&matmul(&u, &diagonal, 2, 2, 2), &vh, 2, 2, 2);
+    close(&product, &data(&a));
+    // Orthonormal factors.
+    let gram = matmul(&transpose(&u, 2, 2), &u, 2, 2, 2);
+    close(&gram, &[1.0, 0.0, 0.0, 1.0]);
+    // values-only form.
+    let (u, _s, vh) = linalg::svd(&a, false, false).unwrap();
+    assert!(u.is_none() && vh.is_none());
+    assert!(linalg::svd(&a, true, true).is_err());
+
+    // expm(diag(a, b)) = diag(e^a, e^b); expm(0) = I.
+    let diagonal_matrix = f64_arr(&[2, 2], vec![1.0, 0.0, 0.0, 2.0]);
+    let exponential = data(&linalg::expm(&diagonal_matrix).unwrap());
+    close1(exponential[0], 1f64.exp());
+    close1(exponential[3], 2f64.exp());
+    close1(exponential[1], 0.0);
+    let zero = f64_arr(&[2, 2], vec![0.0; 4]);
+    close(&data(&linalg::expm(&zero).unwrap()), &[1.0, 0.0, 0.0, 1.0]);
+
+    // Larger norms exercise the scaling-and-squaring branch.
+    let large = f64_arr(&[2, 2], vec![10.0, 0.0, 0.0, 0.0]);
+    let exponentiated = data(&linalg::expm(&large).unwrap());
+    assert!((exponentiated[0] - 10f64.exp()).abs() / 10f64.exp() < 1e-12);
+    close1(exponentiated[1], 0.0);
+
+    // sqrtm squares back to the input for a positive definite matrix.
+    let positive = f64_arr(&[2, 2], vec![4.0, 1.0, 1.0, 3.0]);
+    let root = data(&linalg::sqrtm(&positive).unwrap());
+    close(&matmul(&root, &root, 2, 2, 2), &data(&positive));
+}
+
+fn close1(actual: f64, expected: f64) {
+    assert!((actual - expected).abs() <= 1e-9, "{actual} != {expected}");
+}

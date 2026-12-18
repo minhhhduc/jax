@@ -723,3 +723,333 @@ pub fn qr(
     }
     Ok((Some(build(q_values, &[m, q_cols], matrix.dtype())), r_array))
 }
+
+/// Thin SVD via one-sided Jacobi rotations.
+///
+/// Returns `(u, s, vh)` for `a = u @ diag(s) @ vh` with `u` `m x k`, `s` `k`
+/// and `vh` `k x n` (`k = min(m, n)`, economic shapes).
+fn thin_svd(matrix: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+    let transpose = m < n;
+    let (rows, columns) = if transpose { (n, m) } else { (m, n) };
+    // Work on the taller orientation.
+    let mut b = vec![0.0; rows * columns];
+    for row in 0..m {
+        for column in 0..n {
+            b[if transpose {
+                column * rows + row
+            } else {
+                row * columns + column
+            }] = matrix[row * n + column];
+        }
+    }
+    let mut v = vec![0.0; columns * columns];
+    for index in 0..columns {
+        v[index * columns + index] = 1.0;
+    }
+    for _sweep in 0..60 {
+        let mut converged = true;
+        for p in 0..columns {
+            for q in p + 1..columns {
+                let mut alpha = 0.0;
+                let mut beta = 0.0;
+                let mut gamma = 0.0;
+                for row in 0..rows {
+                    let bp = b[row * columns + p];
+                    let bq = b[row * columns + q];
+                    alpha += bp * bp;
+                    beta += bq * bq;
+                    gamma += bp * bq;
+                }
+                if gamma.abs() <= 1e-15 * (alpha * beta).sqrt().max(1.0) {
+                    continue;
+                }
+                converged = false;
+                let zeta = (beta - alpha) / (2.0 * gamma);
+                let t = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
+                let c = 1.0 / (1.0 + t * t).sqrt();
+                let s = c * t;
+                for row in 0..rows {
+                    let bp = b[row * columns + p];
+                    let bq = b[row * columns + q];
+                    b[row * columns + p] = c * bp - s * bq;
+                    b[row * columns + q] = s * bp + c * bq;
+                }
+                for row in 0..columns {
+                    let vp = v[row * columns + p];
+                    let vq = v[row * columns + q];
+                    v[row * columns + p] = c * vp - s * vq;
+                    v[row * columns + q] = s * vp + c * vq;
+                }
+            }
+        }
+        if converged {
+            break;
+        }
+    }
+    let mut singular = vec![0.0; columns];
+    for column in 0..columns {
+        let mut norm = 0.0;
+        for row in 0..rows {
+            let value = b[row * columns + column];
+            norm += value * value;
+        }
+        singular[column] = norm.sqrt();
+    }
+    let mut order: Vec<usize> = (0..columns).collect();
+    order.sort_by(|&left, &right| {
+        singular[right]
+            .partial_cmp(&singular[left])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let sorted_singular: Vec<f64> = order.iter().map(|&index| singular[index]).collect();
+    let mut u_columns = vec![0.0; rows * columns];
+    for (position, &source) in order.iter().enumerate() {
+        let norm = singular[source];
+        for row in 0..rows {
+            u_columns[row * columns + position] = if norm > 0.0 {
+                b[row * columns + source] / norm
+            } else {
+                0.0
+            };
+        }
+    }
+    let mut vh = vec![0.0; columns * columns];
+    for (position, &source) in order.iter().enumerate() {
+        for row in 0..columns {
+            vh[position * columns + row] = v[row * columns + source];
+        }
+    }
+    if transpose {
+        // A^T = U S Vh  =>  A = V S U^T.
+        let mut u = vec![0.0; m * columns];
+        for row in 0..m {
+            for column in 0..columns {
+                u[row * columns + column] = vh[column * columns + row];
+            }
+        }
+        let mut vh_out = vec![0.0; columns * n];
+        for row in 0..columns {
+            for column in 0..n {
+                vh_out[row * n + column] = u_columns[column * columns + row];
+            }
+        }
+        (u, sorted_singular, vh_out)
+    } else {
+        let mut u = vec![0.0; m * columns];
+        for row in 0..m {
+            for column in 0..columns {
+                u[row * columns + column] = u_columns[row * columns + column];
+            }
+        }
+        (u, sorted_singular, vh)
+    }
+}
+
+/// `jax.scipy.linalg.svd` (economic shapes; `full_matrices` is rejected).
+pub fn svd(
+    a: &CoreIrValue,
+    full_matrices: bool,
+    compute_uv: bool,
+) -> Result<(Option<CoreIrValue>, CoreIrValue, Option<CoreIrValue>), CoreIrError> {
+    if full_matrices {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "svd with full_matrices=True is not translated",
+        )));
+    }
+    let matrix = host(a)?;
+    let shape = matrix.shape().to_vec();
+    if shape.len() != 2 {
+        return Err(value_error("svd supports 2-dimensional inputs"));
+    }
+    let (m, n) = (shape[0], shape[1]);
+    let k = m.min(n);
+    let data = float_data(matrix);
+    let (u, s, vh) = thin_svd(&data, m, n);
+    let s_array = build(s, &[k], matrix.dtype());
+    if !compute_uv {
+        return Ok((None, s_array, None));
+    }
+    Ok((
+        Some(build(u, &[m, k], matrix.dtype())),
+        s_array,
+        Some(build(vh, &[k, n], matrix.dtype())),
+    ))
+}
+
+fn matmul_flat(left: &[f64], right: &[f64], m: usize, k: usize, n: usize) -> Vec<f64> {
+    let mut out = vec![0.0; m * n];
+    for row in 0..m {
+        for column in 0..n {
+            let mut sum = 0.0;
+            for inner in 0..k {
+                sum += left[row * k + inner] * right[inner * n + column];
+            }
+            out[row * n + column] = sum;
+        }
+    }
+    out
+}
+
+fn identity(n: usize) -> Vec<f64> {
+    let mut out = vec![0.0; n * n];
+    for index in 0..n {
+        out[index * n + index] = 1.0;
+    }
+    out
+}
+
+fn add_scaled(left: &[f64], right: &[f64], scale: f64) -> Vec<f64> {
+    left.iter()
+        .zip(right.iter())
+        .map(|(a, b)| a + scale * b)
+        .collect()
+}
+
+fn scale(values: &[f64], factor: f64) -> Vec<f64> {
+    values.iter().map(|value| value * factor).collect()
+}
+
+/// `jax.scipy.linalg.expm` (scaling and squaring with a degree-13 Padé
+/// approximant).
+pub fn expm(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let matrix = host(a)?;
+    let (batch, n, m) = matrix_shape(matrix)?;
+    if n != m {
+        return Err(value_error("Input must be square"));
+    }
+    let data = float_data(matrix);
+    let batch_count: usize = batch.iter().product::<usize>().max(1);
+    let mut output = Vec::with_capacity(data.len());
+    let coefficients = [
+        64764752532480000.0,
+        32382376266240000.0,
+        7771770303897600.0,
+        1187353796428800.0,
+        129060195264000.0,
+        10559470521600.0,
+        670442572800.0,
+        33522128640.0,
+        1323241920.0,
+        40840800.0,
+        960960.0,
+        16380.0,
+        182.0,
+        1.0,
+    ];
+    for block in 0..batch_count {
+        let input = &data[block * n * n..(block + 1) * n * n];
+        // 1-norm estimate for scaling.
+        let mut norm: f64 = 0.0;
+        for column in 0..n {
+            let mut sum = 0.0;
+            for row in 0..n {
+                sum += input[row * n + column].abs();
+            }
+            norm = norm.max(sum);
+        }
+        let theta = 5.371920351148152;
+        let mut squarings = 0u32;
+        let mut scaled = input.to_vec();
+        if norm > theta {
+            let mut ratio = norm / theta;
+            while ratio > 1.0 {
+                ratio /= 2.0;
+                squarings += 1;
+            }
+            let factor = 2f64.powi(-(squarings as i32));
+            scaled = scale(input, factor);
+        }
+        let a2 = matmul_flat(&scaled, &scaled, n, n, n);
+        let a4 = matmul_flat(&a2, &a2, n, n, n);
+        let a6 = matmul_flat(&a4, &a2, n, n, n);
+        let b = &coefficients;
+        let eye = identity(n);
+        // U = A ( A6 (b13 A6 + b11 A4 + b9 A2) + b7 A6 + b5 A4 + b3 A2 + b1 I )
+        let inner_u = matmul_flat(
+            &a6,
+            &add_scaled(&add_scaled(&scale(&a6, b[13]), &a4, b[11]), &a2, b[9]),
+            n,
+            n,
+            n,
+        );
+        let mut u_part = add_scaled(&inner_u, &a6, b[7]);
+        u_part = add_scaled(&u_part, &a4, b[5]);
+        u_part = add_scaled(&u_part, &a2, b[3]);
+        u_part = add_scaled(&u_part, &eye, b[1]);
+        let u = matmul_flat(&scaled, &u_part, n, n, n);
+        // V = A6 (b12 A6 + b10 A4 + b8 A2) + b6 A6 + b4 A4 + b2 A2 + b0 I
+        let inner_v = matmul_flat(
+            &a6,
+            &add_scaled(&add_scaled(&scale(&a6, b[12]), &a4, b[10]), &a2, b[8]),
+            n,
+            n,
+            n,
+        );
+        let mut v = add_scaled(&inner_v, &a6, b[6]);
+        v = add_scaled(&v, &a4, b[4]);
+        v = add_scaled(&v, &a2, b[2]);
+        v = add_scaled(&v, &eye, b[0]);
+        let numerator = add_scaled(&v, &u, 1.0);
+        let denominator = add_scaled(&v, &u, -1.0);
+        let mut result = solve_square(&denominator, &numerator, n)?;
+        for _ in 0..squarings {
+            result = matmul_flat(&result, &result, n, n, n);
+        }
+        output.extend_from_slice(&result);
+    }
+    let mut shape = batch;
+    shape.push(n);
+    shape.push(n);
+    Ok(build(output, &shape, matrix.dtype()))
+}
+
+fn solve_square(denominator: &[f64], numerator: &[f64], n: usize) -> Result<Vec<f64>, CoreIrError> {
+    let (lu, perm, _sign) = lu_decompose(denominator, n, n);
+    let mut result = vec![0.0; n * n];
+    for column in 0..n {
+        let rhs: Vec<f64> = (0..n).map(|row| numerator[row * n + column]).collect();
+        let solved = lu_solve(&lu, &perm, n, &rhs, false);
+        for row in 0..n {
+            result[row * n + column] = solved[row];
+        }
+    }
+    Ok(result)
+}
+
+/// `jax.scipy.linalg.sqrtm` through the Denman-Beavers iteration.
+pub fn sqrtm(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let matrix = host(a)?;
+    let (batch, n, m) = matrix_shape(matrix)?;
+    if n != m {
+        return Err(value_error("Input must be square"));
+    }
+    let data = float_data(matrix);
+    let batch_count: usize = batch.iter().product::<usize>().max(1);
+    let mut output = Vec::with_capacity(data.len());
+    for block in 0..batch_count {
+        let mut y = data[block * n * n..(block + 1) * n * n].to_vec();
+        let mut z = identity(n);
+        for _ in 0..30 {
+            let y_inverse = solve_square(&y, &identity(n), n)?;
+            let z_inverse = solve_square(&z, &identity(n), n)?;
+            let next_y = scale(&add_scaled(&y, &z_inverse, 1.0), 0.5);
+            let next_z = scale(&add_scaled(&z, &y_inverse, 1.0), 0.5);
+            let delta: f64 = next_y
+                .iter()
+                .zip(y.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0, f64::max);
+            y = next_y;
+            z = next_z;
+            if delta <= 1e-15 {
+                break;
+            }
+        }
+        output.extend_from_slice(&y);
+    }
+    let mut shape = batch;
+    shape.push(n);
+    shape.push(n);
+    Ok(build(output, &shape, matrix.dtype()))
+}
