@@ -3771,6 +3771,18 @@ where
     })
 }
 
+pub(crate) mod registrations;
+
+pub use registrations::{
+    AdditionalStates, CompilationCacheStates, CompilerMemoryRuntimeStates,
+    DEFAULT_CPU_COLLECTIVES_IMPL, ErrorCheckingStates, NumpyStates, RuntimeStates,
+    register_additional_states, register_additional_states_from, register_compilation_cache_states,
+    register_compilation_cache_states_from, register_compiler_memory_runtime_states,
+    register_compiler_memory_runtime_states_from, register_error_checking_states,
+    register_error_checking_states_from, register_numpy_states, register_numpy_states_from,
+    register_runtime_states, register_runtime_states_from,
+};
+
 #[cfg(test)]
 mod factory_parser_tests {
     use super::{parse_float_environment, parse_integer_environment, valid_float_literal};

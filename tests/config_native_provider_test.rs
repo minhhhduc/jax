@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use indexmap::IndexMap;
 use num_bigint::BigInt;
 
 use jax::_src::config::native::{ConfigNativeProvider, NativeConfigError, NativeConfigValue};
@@ -23,8 +24,11 @@ use jax::_src::config::{
     int_state, int_state_parser, int_state_parser_with_validator, make_user_context,
     optional_bool_state, optional_enum_state_value, optional_enum_state_values,
     optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
-    optional_string_state_value, parse_bool_value, register_initial_states_from,
-    register_prng_states_from, string_flag, string_state, string_state_parser,
+    optional_string_state_value, parse_bool_value, register_additional_states_from,
+    register_compilation_cache_states_from, register_compiler_memory_runtime_states_from,
+    register_error_checking_states_from, register_initial_states_from, register_numpy_states_from,
+    register_prng_states_from, register_runtime_states_from, string_flag, string_state,
+    string_state_parser,
 };
 use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
@@ -110,7 +114,8 @@ fn build_fixture_library() -> PathBuf {
         .expect("spawn the fixture compiler");
     assert!(
         output.status.success(),
-        "config provider fixture failed to build:\n{}",
+        "config provider fixture failed to build:
+{}",
         String::from_utf8_lossy(&output.stderr)
     );
     library
@@ -1623,6 +1628,256 @@ fn native_legacy_prng_key_state_roundtrips_as_singleton_enum_payload() {
 }
 
 #[test]
+fn native_additional_states_preserve_source_order_environment_and_partial_registration() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let config = Config::new(Arc::clone(&provider));
+    let names = Arc::new(Mutex::new(Vec::<String>::new()));
+    let names_in_lookup = Arc::clone(&names);
+    let states = register_additional_states_from(&config, move |name| {
+        names_in_lookup.lock().unwrap().push(name.to_owned());
+        match name {
+            "CHECK_VMA" => Some("true".to_owned()),
+            "JAX_SOFTMAX_CUSTOM_JVP" => Some("false".to_owned()),
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS" => Some("2.5".to_owned()),
+            "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES" => Some("all".to_owned()),
+            "JAX_TRACEBACK_IN_LOCATIONS_LIMIT" => Some("42".to_owned()),
+            "JAX_SHARE_BINARY_BETWEEN_HOSTS_TIMEOUT_MS" => Some("900".to_owned()),
+            _ => None,
+        }
+    })
+    .expect("additional states should register");
+    assert!(states.check_vma.typed_value::<bool>().unwrap());
+    assert!(!states.softmax_custom_jvp.typed_value::<bool>().unwrap());
+    assert_eq!(
+        states
+            .persistent_cache_min_compile_time_secs
+            .typed_value::<f64>()
+            .unwrap(),
+        2.5
+    );
+    assert_eq!(
+        states
+            .persistent_cache_enable_xla_caches
+            .typed_value::<String>()
+            .unwrap(),
+        "all"
+    );
+    assert_eq!(
+        states
+            .traceback_in_locations_limit
+            .typed_value::<BigInt>()
+            .unwrap(),
+        BigInt::from(42)
+    );
+    assert_eq!(
+        states
+            .share_binary_between_hosts_timeout_ms
+            .typed_value::<BigInt>()
+            .unwrap(),
+        BigInt::from(900)
+    );
+    let observed = names.lock().unwrap().clone();
+    assert_eq!(observed.len(), 13);
+    assert_eq!(
+        observed,
+        [
+            "CHECK_VMA",
+            "JAX_SOFTMAX_CUSTOM_JVP",
+            "JAX_RAISE_PERSISTENT_CACHE_ERRORS",
+            "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS",
+            "JAX_PERSISTENT_CACHE_MIN_ENTRY_SIZE_BYTES",
+            "JAX_PERSISTENT_CACHE_ENABLE_XLA_CACHES",
+            "JAX_COMPILATION_CACHE_INCLUDE_METADATA_IN_KEY",
+            "JAX_HLO_SOURCE_FILE_CANONICALIZATION_REGEX",
+            "JAX_SOURCE_URL_SCHEMA",
+            "JAX_INCLUDE_FULL_TRACEBACKS_IN_LOCATIONS",
+            "JAX_TRACEBACK_IN_LOCATIONS_LIMIT",
+            "JAX_SHARE_BINARY_BETWEEN_HOSTS",
+            "JAX_SHARE_BINARY_BETWEEN_HOSTS_TIMEOUT_MS",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    );
+    assert!(
+        config
+            .jit_config_names()
+            .unwrap()
+            .contains(&"check_vma".to_owned())
+    );
+    assert!(
+        config
+            .trace_context_names()
+            .unwrap()
+            .contains(&"jax_hlo_source_file_canonicalization_regex".to_owned())
+    );
+
+    let partial_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let partial = Config::new(Arc::clone(&partial_provider));
+    let error = match register_additional_states_from(&partial, |name| {
+        (name == "JAX_PERSISTENT_CACHE_MIN_COMPILE_TIME_SECS").then(|| "bad".to_owned())
+    }) {
+        Ok(_) => panic!("invalid environment value should fail"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("Invalid value"));
+    assert!(partial.read_current("check_vma").is_ok());
+    assert!(partial.read_current("jax_softmax_custom_jvp").is_ok());
+    assert!(
+        partial
+            .read("jax_persistent_cache_min_compile_time_secs")
+            .is_err()
+    );
+
+    let macro_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let macro_config = Config::new(macro_provider);
+    let macro_states =
+        jax::macros::_src::config::register_additional_states_from!(&macro_config, |_| None,)
+            .unwrap();
+    assert!(!macro_states.check_vma.typed_value::<bool>().unwrap());
+}
+#[test]
+fn native_compilation_cache_states_preserve_order_defaults_and_partial_registration() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let config = Config::new(Arc::clone(&provider));
+    let observed = Arc::new(Mutex::new(Vec::<String>::new()));
+    let observed_lookup = Arc::clone(&observed);
+    let states = register_compilation_cache_states_from(&config, move |name| {
+        observed_lookup.lock().unwrap().push(name.to_owned());
+        match name {
+            "JAX_ENABLE_PGLE" => Some("true".to_owned()),
+            "JAX_PGLE_PROFILING_RUNS" => Some("7".to_owned()),
+            "JAX_PGLE_AGGREGATION_PERCENTILE" => Some("80".to_owned()),
+            "JAX_ENABLE_COMPILATION_CACHE" => Some("false".to_owned()),
+            "JAX_COMPILATION_CACHE_DIR" => Some("/tmp/cache".to_owned()),
+            "JAX_COMPILATION_CACHE_CHECK_CONTENTS" => Some("true".to_owned()),
+            "JAX_COMPILATION_CACHE_EXPECT_PGLE" => Some("true".to_owned()),
+            "JAX_COMPILATION_CACHE_MAX_SIZE" => Some("-5".to_owned()),
+            "JAX_REMOVE_CUSTOM_PARTITIONING_PTR_FROM_CACHE_KEY" => Some("true".to_owned()),
+            _ => None,
+        }
+    })
+    .expect("compilation cache states should register");
+    assert!(states.enable_pgle.typed_value::<bool>().unwrap());
+    assert_eq!(
+        states.pgle_profiling_runs.typed_value::<BigInt>().unwrap(),
+        BigInt::from(7)
+    );
+    assert_eq!(
+        states
+            .pgle_aggregation_percentile
+            .typed_value::<BigInt>()
+            .unwrap(),
+        BigInt::from(80)
+    );
+    assert!(
+        !states
+            .enable_compilation_cache
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert_eq!(
+        states
+            .compilation_cache_dir
+            .typed_value::<String>()
+            .unwrap(),
+        "/tmp/cache"
+    );
+    assert!(
+        states
+            .compilation_cache_check_contents
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(
+        states
+            .compilation_cache_expect_pgle
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert_eq!(
+        states
+            .compilation_cache_max_size
+            .typed_value::<BigInt>()
+            .unwrap(),
+        BigInt::from(-5)
+    );
+    assert!(
+        states
+            .remove_custom_partitioning_ptr_from_cache_key
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert_eq!(
+        observed.lock().unwrap().clone(),
+        [
+            "JAX_ENABLE_PGLE",
+            "JAX_PGLE_PROFILING_RUNS",
+            "JAX_PGLE_AGGREGATION_PERCENTILE",
+            "JAX_ENABLE_COMPILATION_CACHE",
+            "JAX_COMPILATION_CACHE_DIR",
+            "JAX_COMPILATION_CACHE_CHECK_CONTENTS",
+            "JAX_COMPILATION_CACHE_EXPECT_PGLE",
+            "JAX_COMPILATION_CACHE_MAX_SIZE",
+            "JAX_REMOVE_CUSTOM_PARTITIONING_PTR_FROM_CACHE_KEY",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    );
+    assert!(
+        config
+            .jit_config_names()
+            .unwrap()
+            .contains(&"jax_enable_pgle".to_owned())
+    );
+    assert!(
+        config
+            .trace_context_names()
+            .unwrap()
+            .contains(&"jax_pgle_profiling_runs".to_owned())
+    );
+
+    let partial_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let partial = Config::new(Arc::clone(&partial_provider));
+    let error = match register_compilation_cache_states_from(&partial, |name| {
+        (name == "JAX_PGLE_PROFILING_RUNS").then(|| "bad".to_owned())
+    }) {
+        Ok(_) => panic!("invalid environment value should fail"),
+        Err(error) => error,
+    };
+    assert!(error.to_string().contains("Invalid value"));
+    assert!(partial.read_current("jax_enable_pgle").is_ok());
+    assert!(partial.read_current("jax_pgle_profiling_runs").is_err());
+
+    let macro_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let macro_config = Config::new(macro_provider);
+    let macro_states = jax::macros::_src::config::register_compilation_cache_states_from!(
+        &macro_config,
+        |_| None,
+    )
+    .unwrap();
+    assert!(!macro_states.enable_pgle.typed_value::<bool>().unwrap());
+}
+#[test]
 fn native_legacy_str_enum_uses_string_constructor_semantics() {
     let provider = Arc::new(
         ConfigNativeProvider::open_bundled().expect("load the Cargo-built native config provider"),
@@ -1689,4 +1944,404 @@ fn native_legacy_str_enum_uses_string_constructor_semantics() {
     assert!(std::error::Error::source(&wrong_numpy).is_none());
 
     let _ = provider;
+}
+
+#[test]
+fn native_error_and_runtime_state_groups_preserve_order_metadata_and_errors() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let config = Config::new(provider);
+    let error_names = Arc::new(Mutex::new(Vec::new()));
+    let error_names_in_lookup = Arc::clone(&error_names);
+    let error_states = register_error_checking_states_from(&config, move |name| {
+        error_names_in_lookup.lock().unwrap().push(name.to_owned());
+        match name {
+            "JAX_DISALLOW_MESH_CONTEXT_MANAGER" => Some("true".to_owned()),
+            "JAX_ERROR_CHECKING_BEHAVIOR_NAN" => Some("raise".to_owned()),
+            "JAX_ERROR_CHECKING_BEHAVIOR_DIVIDE" => Some("raise".to_owned()),
+            _ => None,
+        }
+    })
+    .expect("error-checking states should register");
+    assert!(
+        error_states
+            .disallow_mesh_context_manager
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert_eq!(
+        error_states
+            .error_checking_behavior_nan
+            .typed_value::<String>()
+            .unwrap(),
+        "raise"
+    );
+    assert_eq!(
+        error_states
+            .error_checking_behavior_oob
+            .typed_value::<String>()
+            .unwrap(),
+        "ignore"
+    );
+    assert_eq!(
+        error_names.lock().unwrap().clone(),
+        [
+            "JAX_DISALLOW_MESH_CONTEXT_MANAGER",
+            "JAX_ERROR_CHECKING_BEHAVIOR_NAN",
+            "JAX_ERROR_CHECKING_BEHAVIOR_DIVIDE",
+            "JAX_ERROR_CHECKING_BEHAVIOR_OOB",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        config.jit_config_names().unwrap(),
+        [
+            "jax_error_checking_behavior_nan",
+            "jax_error_checking_behavior_divide",
+            "jax_error_checking_behavior_oob",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        config.trace_context_names().unwrap(),
+        config.jit_config_names().unwrap()
+    );
+
+    let runtime_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let runtime_config = Config::new(runtime_provider);
+    let runtime_states = register_runtime_states_from(&runtime_config, |name| {
+        Some(
+            match name {
+                "JAX_ALLOW_F16_REDUCTIONS" => "false",
+                "JAX_TRACEBACK_FILTERING" => "quiet_remove_frames",
+                "JAX_USE_EMIT_PIPELINE_PRIMITIVE" => "true",
+                "JAX_BCOO_CUSPARSE_LOWERING" => "true",
+                "EAGER_CONSTANT_FOLDING" => "true",
+                "JAX_COMPILER_ENABLE_REMAT_PASS" => "false",
+                "JAX_NO_TRACING" => "true",
+                "JAX_NO_EXECUTION" => "true",
+                "JAX_DISABLE_VMAP_SHMAP_ERROR" => "true",
+                "JAX_MUTABLE_ARRAY_CHECKS" => "false",
+                "JAX_DISABLE_BWD_CHECKS" => "true",
+                "JAX_USE_RGV3" => "false",
+                "JAX_EXPERIMENTAL_UNSAFE_XLA_RUNTIME_ERRORS" => "true",
+                "JAX_XLA_PROFILE_VERSION" => "7",
+                _ => return None,
+            }
+            .to_owned(),
+        )
+    })
+    .expect("runtime states should register");
+    assert!(
+        !runtime_states
+            .allow_f16_reductions
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert_eq!(
+        runtime_states
+            .traceback_filtering
+            .typed_value::<String>()
+            .unwrap(),
+        "quiet_remove_frames"
+    );
+    assert!(
+        runtime_states
+            .use_emit_pipeline_primitive
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(
+        runtime_states
+            .bcoo_cusparse_lowering
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(
+        runtime_states
+            .eager_constant_folding
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(
+        !runtime_states
+            .enable_remat_opt_pass
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(runtime_states.no_tracing.typed_value::<bool>().unwrap());
+    assert!(runtime_states.no_execution.typed_value::<bool>().unwrap());
+    assert!(
+        runtime_states
+            .disable_vmap_shmap_error
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(
+        !runtime_states
+            .mutable_array_checks
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(
+        runtime_states
+            .disable_bwd_checks
+            .typed_value::<bool>()
+            .unwrap()
+    );
+    assert!(!runtime_states.use_rgv3.typed_value::<bool>().unwrap());
+    assert!(
+        runtime_states
+            .xla_runtime_errors
+            .typed_value::<bool>()
+            .unwrap()
+    );
+
+    assert_eq!(
+        runtime_states
+            .jax_xla_profile_version
+            .typed_value::<BigInt>()
+            .unwrap(),
+        BigInt::from(7)
+    );
+    assert_eq!(
+        runtime_config.jaxpr_eqn_ctx_names().unwrap(),
+        vec!["jax_allow_f16_reductions".to_owned()]
+    );
+
+    let partial_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let partial = Config::new(partial_provider);
+    let error = register_error_checking_states_from(&partial, |name| {
+        (name == "JAX_ERROR_CHECKING_BEHAVIOR_NAN").then(|| "invalid".to_owned())
+    })
+    .err()
+    .unwrap_or_else(|| panic!("invalid enum environment should fail"));
+    assert!(error.to_string().contains("Invalid value"));
+    assert!(
+        partial
+            .read_current("jax_disallow_mesh_context_manager")
+            .is_ok()
+    );
+    assert!(
+        partial
+            .read_current("jax_error_checking_behavior_nan")
+            .is_err()
+    );
+
+    let macro_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let macro_config = Config::new(macro_provider);
+    let macro_states =
+        jax::macros::_src::config::register_runtime_states_from!(&macro_config, |_| None,)
+            .expect("runtime macro should forward to the shared registration");
+    assert!(
+        macro_states
+            .allow_f16_reductions
+            .typed_value::<bool>()
+            .unwrap()
+    );
+}
+
+#[test]
+fn native_numpy_states_preserve_optional_precision_and_metadata() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let config = Config::new(provider);
+    let states = register_numpy_states_from(&config, |name| {
+        (name == "JAX_DEFAULT_MATMUL_PRECISION").then(|| "high".to_owned())
+    })
+    .expect("NumPy states should register");
+    assert_eq!(
+        states.numpy_rank_promotion.typed_value::<String>().unwrap(),
+        "allow"
+    );
+    assert!(states.auto_pcast.typed_value::<bool>().unwrap());
+    assert_eq!(
+        states
+            .default_matmul_precision
+            .typed_value::<String>()
+            .unwrap(),
+        "high"
+    );
+    assert_eq!(
+        config.jit_config_names().unwrap(),
+        [
+            "jax_numpy_rank_promotion",
+            "jax_auto_pcast",
+            "jax_default_matmul_precision",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        config.trace_context_names().unwrap(),
+        config.jit_config_names().unwrap()
+    );
+    assert!(config.jaxpr_eqn_ctx_names().unwrap().is_empty());
+
+    let none_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let none_config = Config::new(Arc::clone(&none_provider));
+    let none_states = register_numpy_states_from(&none_config, |_| None)
+        .expect("optional precision default should register");
+    assert!(none_provider.is_none(&none_states.default_matmul_precision.value().unwrap()));
+
+    let macro_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let macro_config = Config::new(macro_provider);
+    let macro_states =
+        jax::macros::_src::config::register_numpy_states_from!(&macro_config, |_| None,)
+            .expect("NumPy macro should forward to shared registration");
+    assert!(macro_states.auto_pcast.typed_value::<bool>().unwrap());
+}
+
+#[test]
+fn native_compiler_memory_runtime_states_preserve_flags_and_order() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let config = Config::new(provider);
+    let states = register_compiler_memory_runtime_states_from(&config, |name| {
+        Some(
+            match name {
+                "JAX_USE_SHARDY_PARTITIONER" => "false",
+                "JAX_USE_MAGMA" => "on",
+                "JAX_OPTIMIZATION_LEVEL" => "O3",
+                "JAX_CPU_COLLECTIVES_IMPLEMENTATION" => "mpi",
+                "JAX_RANDOM_NORMAL_MODE" => "high",
+                "JAX_DUMP_IR_TO" => "out/ir",
+                "JAX_INCLUDE_DEBUG_INFO_IN_DUMPS" => "false",
+                "JAX_PALLAS_VERBOSE_ERRORS" => "true",
+                "JAX_PALLAS_AUTO_ASSIGN_COLLECTIVE_IDS_LIMIT" => "7",
+                "JAX_MTLS_CERT_FILE" => "cert.pem",
+                "JAX_ACCURATE_ERF_INV" => "false",
+                "JAX_PARTITIONING" => "true",
+                _ => return None,
+            }
+            .to_owned(),
+        )
+    })
+    .expect("compiler and runtime states should register");
+    assert!(!states.use_shardy_partitioner.typed_value::<bool>().unwrap());
+    assert_eq!(states.gpu_use_magma.typed_value::<String>().unwrap(), "on");
+    assert_eq!(
+        states.optimization_level.typed_value::<String>().unwrap(),
+        "O3"
+    );
+    assert_eq!(
+        states
+            .cpu_collectives_implementation
+            .typed_value::<String>()
+            .unwrap(),
+        "mpi"
+    );
+    assert_eq!(
+        states.random_normal_mode.typed_value::<String>().unwrap(),
+        "high"
+    );
+    assert_eq!(
+        String::try_from((*states.jax_dump_ir_to.value()).clone()).unwrap(),
+        "out/ir"
+    );
+    assert!(!bool::try_from((*states.jax_include_debug_info_in_dumps.value()).clone()).unwrap());
+    assert!(bool::try_from((*states.jax_pallas_verbose_errors.value()).clone()).unwrap());
+    for (name, help) in [
+        (
+            "jax_dump_ir_to",
+            "Path to which IR(s) emitted by JAX should be dumped as text files.If omitted, JAX will not dump any IR. Supports the special value 'sponge' to pick the path from the environment variable TEST_UNDECLARED_OUTPUTS_DIR. See jax_dump_ir_modes for options governing what is dumped.",
+        ),
+        (
+            "jax_include_debug_info_in_dumps",
+            "Determine whether or not to keep debug symbols and location information when dumping IR code. By default, debug information will be preserved in the IR dump. To avoid exposing source code and potentially sensitive information, set to false ",
+        ),
+        (
+            "jax_dump_ir_modes",
+            "Comma-delimited modes in which to dump IR. Can be 'stablehlo' (the default), 'jaxpr', 'jaxpr_html', or 'eqn_count_pprof' for jaxpr equation count pprof profile.",
+        ),
+        (
+            "jax_pallas_verbose_errors",
+            "If True, print verbose error messages for Pallas kernels.",
+        ),
+    ] {
+        let kwargs = config.option_meta_kwargs(name).unwrap();
+        let kwargs = kwargs.downcast_ref::<IndexMap<String, String>>().unwrap();
+        assert_eq!(kwargs.get("help"), Some(&help.to_owned()));
+    }
+    assert_eq!(
+        states
+            .jax_pallas_auto_assign_collective_ids_limit
+            .typed_value::<BigInt>()
+            .unwrap(),
+        BigInt::from(7)
+    );
+    assert_eq!(
+        states.mtls_cert_file.typed_value::<String>().unwrap(),
+        "cert.pem"
+    );
+    assert!(!states.jax_accurate_erf_inv.typed_value::<bool>().unwrap());
+    assert!(states.jax_partitioning.typed_value::<bool>().unwrap());
+    assert_eq!(
+        config.jit_config_names().unwrap(),
+        [
+            "jax_optimization_level",
+            "jax_memory_fitting_level",
+            "jax_high_dynamic_range_gumbel",
+            "jax_random_normal_mode",
+            "jax_legacy_random_uniform",
+            "jax_pallas_enable_debug_checks",
+            "jax_pallas_auto_assign_collective_ids",
+            "jax_pallas_auto_assign_collective_ids_limit",
+            "jax_accurate_erf_inv",
+            "jax_tanh_sech_jvp",
+            "jax_accurate_logistic",
+            "jax_accurate_default_erfc",
+            "jax_partitioning",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        config.jaxpr_eqn_ctx_names().unwrap(),
+        vec!["jax_partitioning".to_owned()]
+    );
+
+    let macro_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let macro_config = Config::new(macro_provider);
+    let macro_states = jax::macros::_src::config::register_compiler_memory_runtime_states_from!(
+        &macro_config,
+        |_| None,
+    )
+    .expect("compiler/runtime macro should forward to shared registration");
+    assert!(
+        macro_states
+            .jax_mosaic_unzip_debug_locations
+            .typed_value::<bool>()
+            .unwrap()
+    );
 }

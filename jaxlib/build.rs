@@ -89,6 +89,7 @@ fn main() {
         copy_dir(&abseil_source, &abseil_copy);
     }
     patch_abseil(&abseil_copy, &workspace);
+    let guard_dir = manifest.join("native").join("guard");
     let sources = [
         source_dir.join("config_core.cc"),
         source_dir.join("config_c_api.cc"),
@@ -105,11 +106,12 @@ fn main() {
             .join("hash")
             .join("internal")
             .join("hash.cc"),
+        guard_dir.join("guard_core.cc"),
     ];
     for source in &sources {
         println!("cargo:rerun-if-changed={}", source.display());
     }
-    for directory in [&source_dir, &cache_dir] {
+    for directory in [&source_dir, &cache_dir, &guard_dir] {
         for entry in fs::read_dir(directory).expect("read native source directory") {
             let path = entry.expect("read native directory entry").path();
             if path.extension().and_then(|extension| extension.to_str()) == Some("h") {
@@ -145,7 +147,9 @@ fn main() {
         .arg("-I")
         .arg(&cache_dir)
         .arg("-I")
-        .arg(abseil_copy.to_str().expect("abseil path"));
+        .arg(abseil_copy.to_str().expect("abseil path"))
+        .arg("-I")
+        .arg(&guard_dir);
     if target_os != "windows" {
         command.arg("-fPIC");
     } else {

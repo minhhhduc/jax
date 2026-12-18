@@ -3,19 +3,30 @@ use std::collections::BTreeMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
 use indexmap::IndexMap;
+use jax::_src::api_util::SourceStrValue;
 use jax::_src::api_util::{
-    _assert_no_intersection, _validate_argnames, _validate_argnums, FunctionSignature,
+    _assert_no_intersection, _ensure_index, _ensure_str, _ensure_str_tuple, _non_static_arg_names,
+    _validate_argnames, _validate_argnums, EnsureIndexInput, EnsureIndexOperations,
+    EnsureIndexResult, EnsureStrTupleInput, EnsureStrTupleProvider, FunctionSignature,
     HashableWithStrictTypeEquality, InternalFloatingPointError, ParameterKind, ParameterSpec,
-    WrapHashably, api_hook, argnums_partial, argnums_partial2, debug_info, donation_vector,
-    ensure_inbounds, ensure_index_tuple, ensure_str_tuple, flat_out_axes, flatten_axes,
-    flatten_fun, flatten_fun_nokwargs, infer_argnums_and_argnames, prepend_static_args,
-    rebase_donate_argnums, resolve_argnums,
+    SourceStrIterable, WrapHashably, api_hook, argnums_partial, argnums_partial2, debug_info,
+    donation_vector, ensure_inbounds, ensure_index_tuple, ensure_str_tuple, flat_out_axes,
+    flatten_axes, flatten_fun, flatten_fun_nokwargs, infer_argnums_and_argnames,
+    prepend_static_args, rebase_donate_argnums, resolve_argnums,
 };
-use jax::_src::core::{CoreIrValue, JaxprTuple, SourceErrorClass};
+use jax::_src::config::{
+    ConfigParseError, SourceStringInput, SourceStringValue, SourceValueDiagnostic,
+};
+use jax::_src::core::{
+    ConcreteValueProvider, CoreIrValue, JaxprTuple, SourceError, SourceErrorClass,
+};
+use jax::_src::errors::TracerErrorInfo;
 use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
 use jax::_src::tree_util::{PyTreeDef, PyTreeDict, PyTreeNone, PyTreeTuple, tree_flatten};
+use jax::_src::util::{AxisError, AxisSequence, IndexProtocol, PyArgsMaskIter, SourceStrProtocol};
 use num_bigint::BigInt;
 
 fn hash_of<T: Hash>(v: &T) -> u64 {
@@ -24,6 +35,307 @@ fn hash_of<T: Hash>(v: &T) -> u64 {
     h.finish()
 }
 
+#[derive(Clone)]
+struct IndexProbe {
+    result: Result<BigInt, (SourceErrorClass, &'static str)>,
+    calls: Arc<AtomicUsize>,
+}
+
+impl IndexProtocol for IndexProbe {
+    fn source_index(&self) -> Result<BigInt, jax::_src::core::SourceError> {
+        self.calls.fetch_add(1, Ordering::SeqCst);
+        self.result
+            .clone()
+            .map_err(|(class, message)| jax::_src::core::SourceError::new(class, message))
+    }
+}
+
+struct IndexSequence {
+    items: Vec<IndexProbe>,
+}
+
+impl AxisSequence for IndexSequence {
+    fn visit_indices(
+        &self,
+        visit: &mut dyn FnMut(&dyn IndexProtocol) -> Result<(), AxisError>,
+    ) -> Result<(), AxisError> {
+        for item in &self.items {
+            visit(item)?;
+        }
+        Ok(())
+    }
+}
+
+struct IndexOperations {
+    index_calls: Arc<AtomicUsize>,
+    visit_calls: Arc<AtomicUsize>,
+}
+
+impl EnsureIndexOperations for IndexOperations {
+    fn source_index(&self, value: &CoreIrValue) -> Result<BigInt, SourceError> {
+        self.index_calls.fetch_add(1, Ordering::SeqCst);
+        let any = &**value as &dyn std::any::Any;
+        if let Some(probe) = any.downcast_ref::<IndexProbe>() {
+            probe.source_index()
+        } else {
+            Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "not a scalar index",
+            ))
+        }
+    }
+
+    fn visit_indices(
+        &self,
+        value: &CoreIrValue,
+        visit: &mut dyn FnMut(&CoreIrValue) -> Result<(), AxisError>,
+    ) -> Result<(), AxisError> {
+        self.visit_calls.fetch_add(1, Ordering::SeqCst);
+        let sequence = (&**value as &dyn std::any::Any)
+            .downcast_ref::<IndexSequence>()
+            .expect("index sequence");
+        for item in &sequence.items {
+            let item = Arc::new(item.clone()) as CoreIrValue;
+            visit(&item)?;
+        }
+        Ok(())
+    }
+}
+
+struct IndexInfo;
+
+impl TracerErrorInfo for IndexInfo {
+    fn error_repr(&self) -> Result<String, SourceError> {
+        Ok("traced index".to_owned())
+    }
+
+    fn source_repr(&self) -> Result<String, SourceError> {
+        Ok("traced index".to_owned())
+    }
+}
+
+struct IndexConcreteProvider {
+    tracer: bool,
+    concrete: Option<CoreIrValue>,
+}
+
+impl ConcreteValueProvider for IndexConcreteProvider {
+    fn is_tracer(&self, _value: &CoreIrValue) -> Result<bool, SourceError> {
+        Ok(self.tracer)
+    }
+
+    fn to_concrete_value(&self, _value: &CoreIrValue) -> Result<Option<CoreIrValue>, SourceError> {
+        Ok(self.concrete.clone())
+    }
+
+    fn tracer_error_info(
+        &self,
+        _value: &CoreIrValue,
+    ) -> Result<Arc<dyn TracerErrorInfo>, SourceError> {
+        Ok(Arc::new(IndexInfo))
+    }
+}
+#[derive(Clone, Copy, Debug)]
+enum ProbeKind {
+    Exact,
+    Subclass,
+    Other,
+}
+
+#[derive(Clone, Debug)]
+struct EnsureStrProbe {
+    text: String,
+    kind: ProbeKind,
+    str_calls: Arc<AtomicUsize>,
+    diagnostic_calls: Arc<AtomicUsize>,
+    fail_str: bool,
+}
+
+impl SourceStringValue for EnsureStrProbe {
+    fn source_string_input(&self) -> SourceStringInput<'_> {
+        match self.kind {
+            ProbeKind::Exact => SourceStringInput::ExactString(&self.text),
+            ProbeKind::Subclass => SourceStringInput::StringSubclass(&self.text),
+            ProbeKind::Other => SourceStringInput::Other,
+        }
+    }
+
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError> {
+        self.diagnostic_calls.fetch_add(1, Ordering::SeqCst);
+        Ok(SourceValueDiagnostic {
+            repr: self.text.clone(),
+            type_name: "<class 'Probe'>".to_owned(),
+        })
+    }
+}
+
+impl SourceStrValue for EnsureStrProbe {
+    fn source_format_empty(&self) -> Result<String, SourceError> {
+        if self.fail_str {
+            Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "probe str failed",
+            ))
+        } else {
+            Ok(self.text.clone())
+        }
+    }
+}
+impl SourceStrProtocol for EnsureStrProbe {
+    fn source_str(&self) -> Result<String, jax::_src::core::SourceError> {
+        self.str_calls.fetch_add(1, Ordering::SeqCst);
+        if self.fail_str {
+            Err(jax::_src::core::SourceError::new(
+                SourceErrorClass::TypeError,
+                "probe str failed",
+            ))
+        } else {
+            Ok(self.text.clone())
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+enum ProbeSequenceItem {
+    Value(Arc<EnsureStrProbe>),
+    IterationError,
+}
+
+#[derive(Debug)]
+struct EnsureStrSequence {
+    items: Vec<ProbeSequenceItem>,
+}
+
+impl SourceStrIterable for EnsureStrSequence {
+    type Item = Arc<EnsureStrProbe>;
+
+    fn source_iter(&self) -> Result<PyArgsMaskIter<'_, Self::Item>, jax::_src::core::SourceError> {
+        Ok(Box::new(self.items.iter().cloned().map(
+            |item| match item {
+                ProbeSequenceItem::Value(value) => Ok(value),
+                ProbeSequenceItem::IterationError => Err(jax::_src::core::SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "probe is not iterable",
+                )),
+            },
+        )))
+    }
+}
+
+#[derive(Debug)]
+struct FormatProbe {
+    format: &'static str,
+    string: &'static str,
+    fail_format: bool,
+}
+
+impl SourceStringValue for FormatProbe {
+    fn source_string_input(&self) -> SourceStringInput<'_> {
+        SourceStringInput::Other
+    }
+
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError> {
+        Ok(SourceValueDiagnostic {
+            repr: "format-probe".to_owned(),
+            type_name: "<class 'FormatProbe'>".to_owned(),
+        })
+    }
+}
+
+impl SourceStrProtocol for FormatProbe {
+    fn source_str(&self) -> Result<String, SourceError> {
+        Ok(self.string.to_owned())
+    }
+}
+
+impl SourceStrValue for FormatProbe {
+    fn source_format_empty(&self) -> Result<String, SourceError> {
+        if self.fail_format {
+            Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "format failed",
+            ))
+        } else {
+            Ok(self.format.to_owned())
+        }
+    }
+}
+
+#[derive(Debug)]
+enum TupleValue {
+    Probe(Arc<EnsureStrProbe>),
+    Sequence(Arc<EnsureStrSequence>),
+}
+
+struct RejectingTupleProvider;
+
+impl EnsureStrTupleProvider<TupleValue> for RejectingTupleProvider {
+    fn is_string(&self, value: &TupleValue) -> Result<bool, SourceError> {
+        Ok(matches!(
+            value,
+            TupleValue::Probe(probe)
+                if matches!(
+                    probe.source_string_input(),
+                    SourceStringInput::ExactString(_) | SourceStringInput::StringSubclass(_)
+                )
+        ))
+    }
+
+    fn ensure_string(&self, _value: TupleValue) -> Result<TupleValue, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "scalar conversion must not run",
+        ))
+    }
+
+    fn source_iter<'a>(
+        &'a self,
+        value: &'a TupleValue,
+    ) -> Result<PyArgsMaskIter<'a, TupleValue>, SourceError> {
+        TupleProvider.source_iter(value)
+    }
+}
+struct TupleProvider;
+
+impl EnsureStrTupleProvider<TupleValue> for TupleProvider {
+    fn is_string(&self, value: &TupleValue) -> Result<bool, SourceError> {
+        Ok(matches!(
+            value,
+            TupleValue::Probe(probe)
+                if matches!(
+                    probe.source_string_input(),
+                    SourceStringInput::ExactString(_) | SourceStringInput::StringSubclass(_)
+                )
+        ))
+    }
+
+    fn ensure_string(&self, value: TupleValue) -> Result<TupleValue, SourceError> {
+        match value {
+            TupleValue::Probe(probe) => _ensure_str(probe).map(TupleValue::Probe),
+            TupleValue::Sequence(_) => Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "sequence is not a string",
+            )),
+        }
+    }
+
+    fn source_iter<'a>(
+        &'a self,
+        value: &'a TupleValue,
+    ) -> Result<PyArgsMaskIter<'a, TupleValue>, SourceError> {
+        match value {
+            TupleValue::Sequence(sequence) => Ok(Box::new(
+                sequence
+                    .source_iter()?
+                    .map(|item| item.map(TupleValue::Probe)),
+            )),
+            TupleValue::Probe(_) => Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "probe is not iterable",
+            )),
+        }
+    }
+}
 fn leaf_i64(v: &CoreIrValue) -> i64 {
     *(&**v as &dyn Any).downcast_ref::<i64>().unwrap()
 }
@@ -46,6 +358,259 @@ fn ensure_helpers_and_inbounds_work() {
     let err = ensure_inbounds(false, 2, &[2]).unwrap_err();
     assert_eq!(err.class, SourceErrorClass::ValueError);
     assert!(err.message.contains("len(args) == 2"));
+}
+
+#[test]
+fn source_ensure_index_concretizes_before_index_and_falls_back_lazily() {
+    let operations = IndexOperations {
+        index_calls: Arc::new(AtomicUsize::new(0)),
+        visit_calls: Arc::new(AtomicUsize::new(0)),
+    };
+    let scalar = Arc::new(IndexProbe {
+        result: Ok(BigInt::from(7_i32)),
+        calls: Arc::new(AtomicUsize::new(0)),
+    }) as CoreIrValue;
+    let provider = IndexConcreteProvider {
+        tracer: false,
+        concrete: None,
+    };
+    assert!(matches!(
+        _ensure_index(EnsureIndexInput::new(&scalar, &provider, &operations)).unwrap(),
+        EnsureIndexResult::Scalar(value) if value == BigInt::from(7_i32)
+    ));
+    assert_eq!(operations.index_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(operations.visit_calls.load(Ordering::SeqCst), 0);
+
+    let first_calls = Arc::new(AtomicUsize::new(0));
+    let later_calls = Arc::new(AtomicUsize::new(0));
+    let sequence = Arc::new(IndexSequence {
+        items: vec![
+            IndexProbe {
+                result: Err((SourceErrorClass::TypeError, "bad first item")),
+                calls: Arc::clone(&first_calls),
+            },
+            IndexProbe {
+                result: Ok(BigInt::from(9_i32)),
+                calls: Arc::clone(&later_calls),
+            },
+        ],
+    }) as CoreIrValue;
+    let sequence_probe = Arc::new(IndexProbe {
+        result: Err((SourceErrorClass::TypeError, "not a scalar index")),
+        calls: Arc::new(AtomicUsize::new(0)),
+    }) as CoreIrValue;
+    let sequence_provider = IndexConcreteProvider {
+        tracer: true,
+        concrete: Some(Arc::clone(&sequence)),
+    };
+    let error = _ensure_index(EnsureIndexInput::new(
+        &sequence_probe,
+        &sequence_provider,
+        &operations,
+    ))
+    .unwrap_err();
+    assert_eq!(error.message, "bad first item");
+    assert_eq!(first_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(later_calls.load(Ordering::SeqCst), 0);
+
+    let rejected = Arc::new(()) as CoreIrValue;
+    let rejected_provider = IndexConcreteProvider {
+        tracer: true,
+        concrete: None,
+    };
+    let before_index = operations.index_calls.load(Ordering::SeqCst);
+    let before_visit = operations.visit_calls.load(Ordering::SeqCst);
+    let error = _ensure_index(EnsureIndexInput::new(
+        &rejected,
+        &rejected_provider,
+        &operations,
+    ))
+    .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ConcretizationTypeError);
+    assert!(
+        error
+            .message
+            .contains("expected a static index or sequence of indices.")
+    );
+    assert_eq!(operations.index_calls.load(Ordering::SeqCst), before_index);
+    assert_eq!(operations.visit_calls.load(Ordering::SeqCst), before_visit);
+
+    let non_type = Arc::new(IndexProbe {
+        result: Err((SourceErrorClass::ValueError, "provider failure")),
+        calls: Arc::new(AtomicUsize::new(0)),
+    }) as CoreIrValue;
+    let non_type_provider = IndexConcreteProvider {
+        tracer: false,
+        concrete: None,
+    };
+    let error = jax::macros::_src::api_util::_ensure_index!(EnsureIndexInput::new(
+        &non_type,
+        &non_type_provider,
+        &operations,
+    ))
+    .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::ValueError);
+    assert_eq!(error.message, "provider failure");
+
+    let concrete_scalar = Arc::new(IndexProbe {
+        result: Ok(BigInt::from(3_i32)),
+        calls: Arc::new(AtomicUsize::new(0)),
+    }) as CoreIrValue;
+    let tracer = Arc::new(()) as CoreIrValue;
+    let concrete_provider = IndexConcreteProvider {
+        tracer: true,
+        concrete: Some(concrete_scalar),
+    };
+    assert_eq!(
+        jax::macros::_src::api_util::_ensure_index_tuple!(EnsureIndexInput::new(
+            &tracer,
+            &concrete_provider,
+            &operations,
+        ))
+        .unwrap(),
+        vec![BigInt::from(3_i32)]
+    );
+}
+#[test]
+fn source_ensure_str_classifies_lazily_and_short_circuits_iteration() {
+    let formatted = FormatProbe {
+        format: "formatted value",
+        string: "string value",
+        fail_format: false,
+    };
+    assert_eq!(
+        _ensure_str(&formatted).unwrap_err().message,
+        "argument is not a string: formatted value"
+    );
+    let format_failure = FormatProbe {
+        format: "ignored",
+        string: "wrong fallback",
+        fail_format: true,
+    };
+    let error = _ensure_str(&format_failure).unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::TypeError);
+    assert_eq!(error.message, "format failed");
+    let exact_calls = Arc::new(AtomicUsize::new(0));
+    let exact = EnsureStrProbe {
+        text: "exact".to_owned(),
+        kind: ProbeKind::Exact,
+        str_calls: Arc::clone(&exact_calls),
+        diagnostic_calls: Arc::new(AtomicUsize::new(0)),
+        fail_str: true,
+    };
+    let exact_result = _ensure_str(&exact).unwrap();
+    assert!(std::ptr::eq(exact_result, &exact));
+    assert_eq!(exact_calls.load(Ordering::SeqCst), 0);
+    let macro_exact = jax::macros::_src::api_util::_ensure_str!(&exact).unwrap();
+    assert_eq!(macro_exact.text.as_ptr(), exact.text.as_ptr());
+
+    let subclass_calls = Arc::new(AtomicUsize::new(0));
+    let subclass = EnsureStrProbe {
+        text: "subclass".to_owned(),
+        kind: ProbeKind::Subclass,
+        str_calls: Arc::clone(&subclass_calls),
+        diagnostic_calls: Arc::new(AtomicUsize::new(0)),
+        fail_str: true,
+    };
+    let subclass_result = _ensure_str(&subclass).unwrap();
+    assert_eq!(subclass_result.text.as_ptr(), subclass.text.as_ptr());
+    assert_eq!(subclass_calls.load(Ordering::SeqCst), 0);
+
+    let rejected_calls = Arc::new(AtomicUsize::new(0));
+    let rejected = EnsureStrProbe {
+        text: "converted".to_owned(),
+        kind: ProbeKind::Other,
+        str_calls: Arc::clone(&rejected_calls),
+        diagnostic_calls: Arc::new(AtomicUsize::new(0)),
+        fail_str: false,
+    };
+    let rejected_error = _ensure_str(&rejected).unwrap_err();
+    assert_eq!(
+        rejected_error.message,
+        "argument is not a string: converted"
+    );
+    assert_eq!(rejected_calls.load(Ordering::SeqCst), 0);
+
+    let failing = EnsureStrProbe {
+        text: "failure".to_owned(),
+        kind: ProbeKind::Other,
+        str_calls: Arc::new(AtomicUsize::new(0)),
+        diagnostic_calls: Arc::new(AtomicUsize::new(0)),
+        fail_str: true,
+    };
+    assert_eq!(
+        _ensure_str(&failing).unwrap_err().message,
+        "probe str failed"
+    );
+
+    let later_calls = Arc::new(AtomicUsize::new(0));
+    let sequence = EnsureStrSequence {
+        items: vec![
+            ProbeSequenceItem::Value(Arc::new(exact.clone())),
+            ProbeSequenceItem::Value(Arc::new(failing)),
+            ProbeSequenceItem::Value(Arc::new(EnsureStrProbe {
+                text: "later".to_owned(),
+                kind: ProbeKind::Exact,
+                str_calls: Arc::clone(&later_calls),
+                diagnostic_calls: Arc::new(AtomicUsize::new(0)),
+                fail_str: true,
+            })),
+        ],
+    };
+    assert_eq!(
+        _ensure_str_tuple(EnsureStrTupleInput::new(
+            TupleValue::Sequence(Arc::new(sequence)),
+            &TupleProvider
+        ))
+        .unwrap_err()
+        .message,
+        "probe str failed"
+    );
+    assert_eq!(later_calls.load(Ordering::SeqCst), 0);
+
+    let subclass_handle = Arc::new(subclass.clone());
+    let successful_sequence = EnsureStrSequence {
+        items: vec![ProbeSequenceItem::Value(Arc::clone(&subclass_handle))],
+    };
+    let returned = _ensure_str_tuple(EnsureStrTupleInput::new(
+        TupleValue::Sequence(Arc::new(successful_sequence)),
+        &TupleProvider,
+    ))
+    .unwrap();
+    match &returned[0] {
+        TupleValue::Probe(handle) => assert!(Arc::ptr_eq(handle, &subclass_handle)),
+        TupleValue::Sequence(_) => panic!("string iterable item remained a sequence"),
+    }
+
+    let scalar_returned = _ensure_str_tuple(EnsureStrTupleInput::new(
+        TupleValue::Probe(Arc::clone(&subclass_handle)),
+        &TupleProvider,
+    ))
+    .unwrap();
+    let scalar_direct = _ensure_str_tuple(EnsureStrTupleInput::new(
+        TupleValue::Probe(Arc::clone(&subclass_handle)),
+        &RejectingTupleProvider,
+    ))
+    .unwrap();
+    match &scalar_direct[0] {
+        TupleValue::Probe(handle) => assert!(Arc::ptr_eq(handle, &subclass_handle)),
+        TupleValue::Sequence(_) => panic!("direct string became a sequence"),
+    }
+    match &scalar_returned[0] {
+        TupleValue::Probe(handle) => assert!(Arc::ptr_eq(handle, &subclass_handle)),
+        TupleValue::Sequence(_) => panic!("scalar string became a sequence"),
+    }
+
+    let iteration_error = EnsureStrSequence {
+        items: vec![ProbeSequenceItem::IterationError],
+    };
+    let error = jax::macros::_src::api_util::_ensure_str_tuple!(EnsureStrTupleInput::new(
+        TupleValue::Sequence(Arc::new(iteration_error)),
+        &TupleProvider,
+    ))
+    .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::TypeError);
+    assert_eq!(error.message, "probe is not iterable");
 }
 
 #[test]
@@ -427,4 +992,95 @@ fn source_arg_validation_preserves_bigint_bounds_sets_and_macros() {
     )
     .unwrap_err();
     assert!(min_error.message.contains("donate_argnums"));
+}
+
+#[test]
+fn non_static_arg_names_bind_or_fallback_in_source_order() {
+    let signature = FunctionSignature::new(vec![
+        ParameterSpec::new("pos_only", ParameterKind::PositionalOnly),
+        ParameterSpec::new("x", ParameterKind::PositionalOrKeyword),
+        ParameterSpec::new("y", ParameterKind::PositionalOrKeyword).with_default(true),
+        ParameterSpec::new("args", ParameterKind::VarPositional),
+        ParameterSpec::new("kw_only", ParameterKind::KeywordOnly).with_default(true),
+        ParameterSpec::new("kwargs", ParameterKind::VarKeyword),
+    ]);
+    let mut kwargs = IndexMap::new();
+    kwargs.insert("kw_only".to_owned(), Arc::new(4_i64) as CoreIrValue);
+    kwargs.insert("extra".to_owned(), Arc::new(5_i64) as CoreIrValue);
+    let args = vec![
+        Arc::new(1_i64) as CoreIrValue,
+        Arc::new(2_i64) as CoreIrValue,
+        Arc::new(3_i64) as CoreIrValue,
+    ];
+    let static_argnums = vec![BigInt::from(0_u8)];
+    let names = _non_static_arg_names(
+        Some(&signature),
+        &args,
+        &kwargs,
+        &static_argnums,
+        &["extra".to_owned()],
+    )
+    .unwrap();
+    assert_eq!(names, vec!["x", "y", "kw_only"]);
+    let macro_names = jax::macros::_src::api_util::_non_static_arg_names!(
+        Some(&signature),
+        &args,
+        &kwargs,
+        &static_argnums,
+        &["extra".to_owned()],
+    )
+    .unwrap();
+    assert_eq!(macro_names, names);
+
+    // Duplicate positional+keyword binding and missing required parameters
+    // both use the source fallback names.
+    let mut duplicate = IndexMap::new();
+    duplicate.insert("x".to_owned(), Arc::new(9_i64) as CoreIrValue);
+    let duplicate_names =
+        _non_static_arg_names(Some(&signature), &args[..2], &duplicate, &[], &[]).unwrap();
+    assert_eq!(duplicate_names, vec!["args[0]", "args[1]", "kwargs['x']"]);
+    let missing_names =
+        _non_static_arg_names(Some(&signature), &args[..1], &IndexMap::new(), &[], &[]).unwrap();
+    assert_eq!(missing_names, vec!["args[0]"]);
+
+    // A positional-only name captured by **kwargs follows the literal source
+    // post-binding ordering: the keyword entry is rendered as the parameter
+    // name, not as kwargs['pos_only'].
+    let positional_only = FunctionSignature::new(vec![
+        ParameterSpec::new("pos_only", ParameterKind::PositionalOnly),
+        ParameterSpec::new("kwargs", ParameterKind::VarKeyword),
+    ]);
+    let mut same_name = IndexMap::new();
+    same_name.insert("pos_only".to_owned(), Arc::new(2_i64) as CoreIrValue);
+    let same_name_names =
+        _non_static_arg_names(Some(&positional_only), &args[..1], &same_name, &[], &[]).unwrap();
+    assert_eq!(same_name_names, vec!["pos_only"]);
+
+    // The source comprehension also omits a bound *args tuple when its
+    // parameter name is present among the actual **kwargs keys.
+    let variadic = FunctionSignature::new(vec![
+        ParameterSpec::new("args", ParameterKind::VarPositional),
+        ParameterSpec::new("kwargs", ParameterKind::VarKeyword),
+    ]);
+    let mut variadic_kwargs = IndexMap::new();
+    variadic_kwargs.insert("args".to_owned(), Arc::new(2_i64) as CoreIrValue);
+    let variadic_names =
+        _non_static_arg_names(Some(&variadic), &args[..1], &variadic_kwargs, &[], &[]).unwrap();
+    assert_eq!(variadic_names, vec!["args"]);
+
+    let positional_default = FunctionSignature::new(vec![
+        ParameterSpec::new("x", ParameterKind::PositionalOnly).with_default(true),
+        ParameterSpec::new("rest", ParameterKind::VarKeyword),
+    ]);
+    let mut positional_as_keyword = IndexMap::new();
+    positional_as_keyword.insert("x".to_owned(), Arc::new(2_i64) as CoreIrValue);
+    let positional_default_names = _non_static_arg_names(
+        Some(&positional_default),
+        &[],
+        &positional_as_keyword,
+        &[],
+        &[],
+    )
+    .unwrap();
+    assert_eq!(positional_default_names, vec!["kwargs['x']"]);
 }

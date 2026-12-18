@@ -45,6 +45,19 @@ fn constructor_bang_forms_share_the_generated_dataclass_core() {
     assert_eq!(source, DeprecationState::with_all(true));
 }
 
+#[jax::_src::deprecations::dataclass(init = generated, eq = derive)]
+struct InitFalseDefaultBeforeRequired {
+    #[dataclass(init = false, default = false)]
+    hidden: bool,
+    required: bool,
+}
+
+#[test]
+fn generated_init_false_default_before_required_is_not_a_constructor_argument() {
+    let value = InitFalseDefaultBeforeRequired::new(true);
+    assert!(!value.hidden);
+    assert!(value.required);
+}
 #[test]
 fn generated_default_factory_runs_once_after_required_arguments() {
     FACTORY_CALLS.store(0, Ordering::SeqCst);

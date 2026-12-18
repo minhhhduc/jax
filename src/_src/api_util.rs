@@ -11,7 +11,13 @@ use indexmap::IndexMap;
 use jaxlib::python_compat::integer_to_string;
 use num_bigint::BigInt;
 
-use super::core::{CoreIrValue, JaxprTuple, SourceError, SourceErrorClass};
+use super::config::{
+    ConfigParseError, SourceStringInput, SourceStringValue, SourceValueDiagnostic,
+};
+use super::core::{
+    ConcreteValueProvider, CoreIrValue, JaxprTuple, SourceError, SourceErrorClass,
+    concrete_or_error,
+};
 use super::deprecations::python_repr;
 use super::linear_util::{
     self, AuxOutThunk, DebugInfo, ResultPaths, WrappedCallable, WrappedFun, clean_keystr_arg_names,
@@ -20,6 +26,7 @@ use super::traceback_util;
 use super::tree_util::{
     self, PyTreeAuxValue, PyTreeDef, PyTreeDict, PyTreeList, PyTreeNone, PyTreeTuple,
 };
+use super::util::{AxisError, SourceStrProtocol};
 
 static REGISTER_EXCLUSION_ONCE: Once = Once::new();
 
@@ -91,6 +98,105 @@ pub fn ensure_index_tuple<'a>(x: impl Into<IndexTupleInput<'a>>) -> Vec<isize> {
     }
 }
 
+/// Operations needed after source `concrete_or_error` has selected a value.
+///
+/// Implementations own the representation boundary: the core layer never
+/// guesses how an opaque value supports `operator.index` or iteration.
+pub trait EnsureIndexOperations {
+    fn source_index(&self, value: &CoreIrValue) -> Result<BigInt, SourceError>;
+
+    fn visit_indices(
+        &self,
+        value: &CoreIrValue,
+        visit: &mut dyn FnMut(&CoreIrValue) -> Result<(), AxisError>,
+    ) -> Result<(), AxisError>;
+}
+
+/// Input to source `_ensure_index`, including the explicit tracer adapter.
+pub struct EnsureIndexInput<'a> {
+    pub value: &'a CoreIrValue,
+    pub concrete_provider: &'a dyn ConcreteValueProvider,
+    pub operations: &'a dyn EnsureIndexOperations,
+}
+
+impl<'a> EnsureIndexInput<'a> {
+    pub fn new(
+        value: &'a CoreIrValue,
+        concrete_provider: &'a dyn ConcreteValueProvider,
+        operations: &'a dyn EnsureIndexOperations,
+    ) -> Self {
+        Self {
+            value,
+            concrete_provider,
+            operations,
+        }
+    }
+}
+
+/// Result shape of source `_ensure_index`.
+#[derive(Debug)]
+pub enum EnsureIndexResult {
+    Scalar(BigInt),
+    Tuple(Vec<BigInt>),
+}
+
+fn axis_error_source(error: AxisError) -> SourceError {
+    match error {
+        AxisError::Source(error) => error,
+        AxisError::ValueError { message } => {
+            SourceError::new(SourceErrorClass::ValueError, message)
+        }
+        AxisError::OverflowError { message } => {
+            SourceError::new(SourceErrorClass::OverflowError, message)
+        }
+        AxisError::MemoryError { message } => {
+            SourceError::new(SourceErrorClass::MemoryError, message)
+        }
+    }
+}
+
+fn ensure_index_sequence(
+    operations: &dyn EnsureIndexOperations,
+    sequence: &CoreIrValue,
+) -> Result<Vec<BigInt>, SourceError> {
+    let mut values = Vec::new();
+    operations
+        .visit_indices(sequence, &mut |item| {
+            operations
+                .source_index(item)
+                .map(|value| values.push(value))
+                .map_err(AxisError::Source)
+        })
+        .map_err(axis_error_source)?;
+    Ok(values)
+}
+
+/// Source `_ensure_index`; concretize first, then use `operator.index`, with
+/// only its `TypeError` selecting iteration.
+pub fn _ensure_index(input: EnsureIndexInput<'_>) -> Result<EnsureIndexResult, SourceError> {
+    let concrete = concrete_or_error(
+        None::<fn(&CoreIrValue) -> Result<CoreIrValue, SourceError>>,
+        input.value,
+        "expected a static index or sequence of indices.",
+        input.concrete_provider,
+    )?;
+    match input.operations.source_index(&concrete) {
+        Ok(value) => Ok(EnsureIndexResult::Scalar(value)),
+        Err(error) if error.class == SourceErrorClass::TypeError => Ok(EnsureIndexResult::Tuple(
+            ensure_index_sequence(input.operations, &concrete)?,
+        )),
+        Err(error) => Err(error),
+    }
+}
+
+/// Source `_ensure_index_tuple`; scalar results are wrapped once.
+pub fn _ensure_index_tuple(input: EnsureIndexInput<'_>) -> Result<Vec<BigInt>, SourceError> {
+    match _ensure_index(input)? {
+        EnsureIndexResult::Scalar(value) => Ok(vec![value]),
+        EnsureIndexResult::Tuple(values) => Ok(values),
+    }
+}
+
 /// Accepted input forms for [`ensure_str_tuple`].
 pub enum StrTupleInput<'a> {
     Single(&'a str),
@@ -143,6 +249,117 @@ pub fn ensure_str_tuple<'a>(x: impl Into<StrTupleInput<'a>>) -> Vec<String> {
     }
 }
 
+/// A source string value combines source `str` classification with the
+/// fallible empty-format operation used for rejected values.
+pub trait SourceStrValue: SourceStringValue + SourceStrProtocol {
+    /// Source `f"{value}"`, which may differ from `str(value)`.
+    fn source_format_empty(&self) -> Result<String, SourceError>;
+}
+
+/// A narrow fallible iterable seam for `_ensure_str_tuple`.
+pub trait SourceStrIterable {
+    type Item: std::ops::Deref;
+
+    fn source_iter(&self) -> Result<super::util::PyArgsMaskIter<'_, Self::Item>, SourceError>;
+}
+
+/// Provider-selected input for source `_ensure_str_tuple`.
+///
+/// The provider performs the source `isinstance(value, str)` decision before
+/// exposing either the original string handle or a lazy iterable. This keeps
+/// scalar strings, string subclasses, and non-string iterables distinct.
+pub trait EnsureStrTupleProvider<H> {
+    fn is_string(&self, value: &H) -> Result<bool, SourceError>;
+
+    fn ensure_string(&self, value: H) -> Result<H, SourceError>;
+
+    fn source_iter<'a>(
+        &'a self,
+        value: &'a H,
+    ) -> Result<super::util::PyArgsMaskIter<'a, H>, SourceError>;
+}
+
+/// Input to source `_ensure_str_tuple`; branch selection is provider-owned.
+pub struct EnsureStrTupleInput<'a, H> {
+    pub value: H,
+    pub provider: &'a dyn EnsureStrTupleProvider<H>,
+}
+
+impl<'a, H> EnsureStrTupleInput<'a, H> {
+    pub fn new(value: H, provider: &'a dyn EnsureStrTupleProvider<H>) -> Self {
+        Self { value, provider }
+    }
+}
+
+impl SourceStringValue for String {
+    fn source_string_input(&self) -> SourceStringInput<'_> {
+        SourceStringInput::ExactString(self)
+    }
+
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError> {
+        Ok(SourceValueDiagnostic {
+            repr: self.clone(),
+            type_name: "<class 'str'>".to_owned(),
+        })
+    }
+}
+
+impl SourceStrValue for String {
+    fn source_format_empty(&self) -> Result<String, SourceError> {
+        Ok(self.clone())
+    }
+}
+
+impl SourceStringValue for str {
+    fn source_string_input(&self) -> SourceStringInput<'_> {
+        SourceStringInput::ExactString(self)
+    }
+
+    fn source_string_diagnostic(&self) -> Result<SourceValueDiagnostic, ConfigParseError> {
+        Ok(SourceValueDiagnostic {
+            repr: self.to_owned(),
+            type_name: "<class 'str'>".to_owned(),
+        })
+    }
+}
+
+impl SourceStrValue for str {
+    fn source_format_empty(&self) -> Result<String, SourceError> {
+        Ok(self.to_owned())
+    }
+}
+
+/// Source `_ensure_str`: accepted strings and subclasses are returned without
+/// invoking the fallible conversion protocol.
+pub fn _ensure_str<H>(value: H) -> Result<H, SourceError>
+where
+    H: std::ops::Deref,
+    H::Target: SourceStrValue,
+{
+    match value.deref().source_string_input() {
+        SourceStringInput::ExactString(_) | SourceStringInput::StringSubclass(_) => Ok(value),
+        SourceStringInput::None | SourceStringInput::Other => {
+            let rendered = value.deref().source_format_empty()?;
+            Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("argument is not a string: {rendered}"),
+            ))
+        }
+    }
+}
+
+/// Source `_ensure_str_tuple`, selecting the scalar/iterable branch first.
+pub fn _ensure_str_tuple<'a, H>(input: EnsureStrTupleInput<'a, H>) -> Result<Vec<H>, SourceError> {
+    let EnsureStrTupleInput { value, provider } = input;
+    if provider.is_string(&value)? {
+        return Ok(vec![value]);
+    }
+    let mut output = Vec::new();
+    for item in provider.source_iter(&value)? {
+        output.push(provider.ensure_string(item?)?);
+    }
+    Ok(output)
+}
 /// Ensure argnums are within `[-num_args, num_args)` and resolve negative indices.
 pub fn ensure_inbounds(
     allow_invalid: bool,
@@ -895,6 +1112,7 @@ impl ParameterKind {
 pub struct ParameterSpec {
     pub name: String,
     pub kind: ParameterKind,
+    pub has_default: bool,
 }
 
 impl ParameterSpec {
@@ -902,7 +1120,14 @@ impl ParameterSpec {
         Self {
             name: name.into(),
             kind,
+            has_default: false,
         }
+    }
+
+    /// Mark this parameter as having a Python default value.
+    pub const fn with_default(mut self, has_default: bool) -> Self {
+        self.has_default = has_default;
+        self
     }
 }
 
@@ -1223,24 +1448,180 @@ pub fn api_hook<T>(fun: T, _tag: &str) -> T {
     fun
 }
 
-fn non_static_arg_names(
+fn static_arg_indices(args_len: usize, static_argnums: &[BigInt]) -> BTreeSet<usize> {
+    let zero = BigInt::from(0_u8);
+    let length = BigInt::from(args_len);
+    static_argnums
+        .iter()
+        .filter_map(|argnum| {
+            let normalized = if argnum < &zero {
+                argnum + &length
+            } else {
+                argnum.clone()
+            };
+            if normalized >= zero && normalized < length {
+                usize::try_from(normalized).ok()
+            } else {
+                None
+            }
+        })
+        .collect()
+}
+
+fn bind_non_static_args(
+    signature: &FunctionSignature,
+    args: &[CoreIrValue],
+    kwargs: &IndexMap<String, CoreIrValue>,
+) -> Option<Vec<(String, CoreIrValue)>> {
+    let positional: Vec<&ParameterSpec> = signature
+        .params
+        .iter()
+        .filter(|parameter| parameter.kind.is_positional())
+        .collect();
+    let var_positional = signature
+        .params
+        .iter()
+        .find(|parameter| parameter.kind == ParameterKind::VarPositional);
+    let var_keyword = signature
+        .params
+        .iter()
+        .find(|parameter| parameter.kind == ParameterKind::VarKeyword);
+
+    if var_positional.is_none() && args.len() > positional.len() {
+        return None;
+    }
+
+    let positional_count = positional.len().min(args.len());
+    let mut supplied = BTreeSet::new();
+    for parameter in positional.iter().take(positional_count) {
+        supplied.insert(parameter.name.as_str());
+    }
+
+    let parameter_by_name: std::collections::HashMap<&str, &ParameterSpec> = signature
+        .params
+        .iter()
+        .filter(|parameter| {
+            !matches!(
+                parameter.kind,
+                ParameterKind::VarPositional | ParameterKind::VarKeyword
+            )
+        })
+        .map(|parameter| (parameter.name.as_str(), parameter))
+        .collect();
+    let mut var_keyword_has_values = false;
+    for name in kwargs.keys() {
+        if let Some(parameter) = parameter_by_name.get(name.as_str()) {
+            match parameter.kind {
+                ParameterKind::PositionalOnly => {
+                    var_keyword?;
+                    if !supplied.contains(parameter.name.as_str()) {
+                        return None;
+                    }
+                    var_keyword_has_values = true;
+                }
+                ParameterKind::PositionalOrKeyword => {
+                    if supplied.contains(name.as_str()) {
+                        return None;
+                    }
+                    supplied.insert(parameter.name.as_str());
+                }
+                ParameterKind::KeywordOnly => {
+                    supplied.insert(parameter.name.as_str());
+                }
+                ParameterKind::VarKeyword | ParameterKind::VarPositional => unreachable!(),
+            }
+        } else if var_keyword.is_some() {
+            var_keyword_has_values = true;
+        } else {
+            return None;
+        }
+    }
+
+    for parameter in &signature.params {
+        if matches!(
+            parameter.kind,
+            ParameterKind::PositionalOnly
+                | ParameterKind::PositionalOrKeyword
+                | ParameterKind::KeywordOnly
+        ) && !supplied.contains(parameter.name.as_str())
+            && !parameter.has_default
+        {
+            return None;
+        }
+    }
+
+    let mut bound_names = supplied;
+    if args.len() > positional.len() {
+        bound_names.insert(
+            var_positional
+                .expect("checked that a variadic positional parameter exists")
+                .name
+                .as_str(),
+        );
+    }
+    if var_keyword_has_values {
+        bound_names.insert(
+            var_keyword
+                .expect("checked that a variadic keyword parameter exists")
+                .name
+                .as_str(),
+        );
+    }
+
+    let mut bound = Vec::new();
+    for (index, parameter) in positional.iter().take(positional_count).enumerate() {
+        if !kwargs.contains_key(&parameter.name) {
+            bound.push((parameter.name.clone(), Arc::clone(&args[index])));
+        }
+    }
+    if args.len() > positional.len() {
+        let start = positional.len();
+        let values = args[start..].iter().map(Arc::clone).collect();
+        let var_positional_name = var_positional
+            .expect("checked that a variadic positional parameter exists")
+            .name
+            .clone();
+        if !kwargs.contains_key(&var_positional_name) {
+            bound.push((var_positional_name, Arc::new(PyTreeTuple(values))));
+        }
+    }
+
+    let var_keyword_name = var_keyword.map(|parameter| parameter.name.as_str());
+    let mut sorted_kwargs: Vec<(&String, &CoreIrValue)> = kwargs.iter().collect();
+    sorted_kwargs.sort_by(|left, right| left.0.cmp(right.0));
+    for (name, value) in sorted_kwargs {
+        let output_name = if bound_names.contains(name.as_str()) {
+            name.clone()
+        } else {
+            format!(
+                "{}['{}']",
+                var_keyword_name.expect("unknown keyword requires **kwargs"),
+                name
+            )
+        };
+        bound.push((output_name, Arc::clone(value)));
+    }
+    Some(bound)
+}
+
+/// Source `_non_static_arg_names`, using Python signature binding when possible.
+pub fn _non_static_arg_names(
     signature: Option<&FunctionSignature>,
     args: &[CoreIrValue],
     kwargs: &IndexMap<String, CoreIrValue>,
-    static_argnums: &[isize],
+    static_argnums: &[BigInt],
     static_argnames: &[String],
 ) -> Result<Vec<String>, SourceError> {
-    let static_nums: BTreeSet<usize> = ensure_inbounds(true, args.len(), static_argnums)?
-        .into_iter()
-        .collect();
+    let static_nums = static_arg_indices(args.len(), static_argnums);
     let static_names: BTreeSet<&str> = static_argnames.iter().map(String::as_str).collect();
+    let static_sentinel = Arc::new(StaticArgSentinel) as CoreIrValue;
 
     let args_marked: Vec<CoreIrValue> = args
         .iter()
         .enumerate()
         .map(|(i, x)| {
             if static_nums.contains(&i) {
-                Arc::new(StaticArgSentinel) as CoreIrValue
+                Arc::clone(&static_sentinel)
             } else {
                 Arc::clone(x)
             }
@@ -1250,7 +1631,7 @@ fn non_static_arg_names(
         .iter()
         .map(|(k, v)| {
             let val = if static_names.contains(k.as_str()) {
-                Arc::new(StaticArgSentinel) as CoreIrValue
+                Arc::clone(&static_sentinel)
             } else {
                 Arc::clone(v)
             };
@@ -1258,78 +1639,8 @@ fn non_static_arg_names(
         })
         .collect();
 
-    let mut ordered_args: Option<Vec<(String, CoreIrValue)>> = None;
-    if let Some(sig) = signature {
-        let mut bound: Vec<(String, CoreIrValue)> = Vec::new();
-        let mut ok = true;
-        let var_kw_name = sig
-            .params
-            .iter()
-            .find(|p| p.kind == ParameterKind::VarKeyword)
-            .map(|p| p.name.as_str());
-        let var_pos = sig
-            .params
-            .iter()
-            .position(|p| p.kind == ParameterKind::VarPositional);
-        let pos_params: Vec<&ParameterSpec> = sig
-            .params
-            .iter()
-            .filter(|p| p.kind.is_positional())
-            .collect();
-
-        if var_pos.is_none() && args_marked.len() > pos_params.len() {
-            ok = false;
-        }
-        if ok {
-            let n_fixed = pos_params.len().min(args_marked.len());
-            for i in 0..n_fixed {
-                let p = pos_params[i];
-                if !kwargs_marked.contains_key(&p.name) {
-                    bound.push((p.name.clone(), Arc::clone(&args_marked[i])));
-                }
-            }
-            if args_marked.len() > pos_params.len()
-                && let Some(vp_idx) = var_pos
-            {
-                let rest: Vec<CoreIrValue> = args_marked[pos_params.len()..].to_vec();
-                bound.push((sig.params[vp_idx].name.clone(), Arc::new(PyTreeTuple(rest))));
-            }
-            // Remaining positional parameters supplied via kwargs
-            for p in &sig.params {
-                if p.kind.is_keyword()
-                    && kwargs_marked.contains_key(&p.name)
-                    && !bound.iter().any(|(n, _)| n == &p.name)
-                {
-                    // included below in sorted_kwargs
-                } else if p.kind == ParameterKind::KeywordOnly
-                    && !kwargs_marked.contains_key(&p.name)
-                {
-                    // default/omitted keyword-only parameter in signature fallback
-                }
-            }
-            let valid_param_names: BTreeSet<&str> = sig
-                .params
-                .iter()
-                .filter(|p| p.kind.is_keyword())
-                .map(|p| p.name.as_str())
-                .collect();
-            let mut sorted_kwargs: Vec<(&String, &CoreIrValue)> = kwargs_marked.iter().collect();
-            sorted_kwargs.sort_by(|a, b| a.0.cmp(b.0));
-            for (k, v) in sorted_kwargs {
-                if valid_param_names.contains(k.as_str()) {
-                    bound.push((k.clone(), Arc::clone(v)));
-                } else if let Some(vk) = var_kw_name {
-                    bound.push((format!("{vk}['{k}']"), Arc::clone(v)));
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                ordered_args = Some(bound);
-            }
-        }
-    }
+    let ordered_args =
+        signature.and_then(|sig| bind_non_static_args(sig, &args_marked, &kwargs_marked));
 
     let final_ordered = ordered_args.unwrap_or_else(|| {
         let mut out = vec![(
@@ -1374,7 +1685,8 @@ pub fn debug_info(
     static_argnames: &[String],
     result_paths: ResultPaths,
 ) -> Result<DebugInfo, SourceError> {
-    let names = non_static_arg_names(signature, args, kwargs, static_argnums, static_argnames)?;
+    let static_argnums: Vec<BigInt> = static_argnums.iter().copied().map(BigInt::from).collect();
+    let names = _non_static_arg_names(signature, args, kwargs, &static_argnums, static_argnames)?;
     Ok(DebugInfo::new(
         traced_for,
         func_src_info,

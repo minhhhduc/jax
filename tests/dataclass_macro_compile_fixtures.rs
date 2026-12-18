@@ -43,6 +43,13 @@ fn valid_dataclass_fixtures_compile_as_external_crates() {
         None,
         "dataclass",
     );
+    compile_fixture(
+        manifest_dir,
+        &build,
+        "dataclass_macro_init_false_default_before_required.rs",
+        None,
+        "dataclass",
+    );
 }
 
 #[test]
@@ -73,6 +80,10 @@ fn invalid_dataclass_fixtures_emit_macro_diagnostics() {
         (
             "dataclass_macro_cases/explicit_derive_conflict.rs",
             "conflicts with explicit PartialEq/Eq derive",
+        ),
+        (
+            "dataclass_macro_cases/init_false_missing_default.rs",
+            "cannot initialize an init = false field without a default",
         ),
     ] {
         compile_fixture(manifest_dir, &build, fixture, Some(diagnostic), "dataclass");

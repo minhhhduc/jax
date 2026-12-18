@@ -27,7 +27,7 @@ use super::effects::{
 };
 use super::linear_util::{DebugInfo, DebugInfoReplacement};
 use super::pretty_printer::{self as pp, Doc};
-use super::tree_util::{PyTreeAuxValue, PyTreeTuple};
+use super::tree_util::{PyTreeAuxValue, PyTreeNone, PyTreeTuple};
 pub use jax_macros::dataclass;
 
 /// An owned value passed through an abstract-value provider boundary.
@@ -797,6 +797,75 @@ impl SourceErrorClass {
                 | Self::ConcretizationTypeError
                 | Self::TracerIntegerConversionError
         )
+    }
+}
+
+/// Required provider boundary for source tracer concretization.
+///
+/// The core layer never guesses whether an opaque `CoreIrValue` is a tracer;
+/// callers must supply the adapter that owns that classification and its
+/// tracer diagnostics.
+pub trait ConcreteValueProvider {
+    fn is_tracer(&self, value: &CoreIrValue) -> Result<bool, SourceError>;
+
+    fn to_concrete_value(&self, value: &CoreIrValue) -> Result<Option<CoreIrValue>, SourceError>;
+
+    fn tracer_error_info(
+        &self,
+        value: &CoreIrValue,
+    ) -> Result<Arc<dyn crate::_src::errors::TracerErrorInfo>, SourceError>;
+}
+
+fn is_plain_none(value: &CoreIrValue) -> bool {
+    let any = &**value as &dyn Any;
+    any.is::<PyTreeNone>() || any.is::<()>()
+}
+
+/// Source `to_concrete_value` with an explicit opaque-tracer provider.
+pub fn to_concrete_value(
+    value: &CoreIrValue,
+    provider: &dyn ConcreteValueProvider,
+) -> Result<Option<CoreIrValue>, SourceError> {
+    if provider.is_tracer(value)? {
+        provider.to_concrete_value(value)
+    } else if is_plain_none(value) {
+        Ok(None)
+    } else {
+        Ok(Some(Arc::clone(value)))
+    }
+}
+
+/// Source `is_concrete`; plain `None` is intentionally non-concrete.
+pub fn is_concrete(
+    value: &CoreIrValue,
+    provider: &dyn ConcreteValueProvider,
+) -> Result<bool, SourceError> {
+    Ok(to_concrete_value(value, provider)?.is_some())
+}
+
+/// Source `concrete_or_error` with force-after-selection ordering.
+pub fn concrete_or_error<F>(
+    force: Option<F>,
+    value: &CoreIrValue,
+    context: &str,
+    provider: &dyn ConcreteValueProvider,
+) -> Result<CoreIrValue, SourceError>
+where
+    F: FnOnce(&CoreIrValue) -> Result<CoreIrValue, SourceError>,
+{
+    if !provider.is_tracer(value)? {
+        return force.map_or_else(|| Ok(Arc::clone(value)), |callback| callback(value));
+    }
+    let Some(concrete) = provider.to_concrete_value(value)? else {
+        let info = provider.tracer_error_info(value)?;
+        return Err(crate::_src::errors::concretization_type_error(
+            info.as_ref(),
+            context,
+        ));
+    };
+    match force {
+        Some(callback) => callback(&concrete),
+        None => Ok(concrete),
     }
 }
 

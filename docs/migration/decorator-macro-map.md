@@ -174,9 +174,9 @@ implemented under R-10/R-11.
 | `jax.sharding.Mesh` | `jax/jax/_src/mesh.py:239` | none | none | unmapped; context-decorator semantics require a contract |
 | `jax.sharding.auto_axes` / `jax.sharding.explicit_axes` | `jax/jax/_src/pjit.py:2995,3037` | none | none | unmapped; implementation required |
 | `jax.tree_util.Partial` | `jax/jax/_src/tree_util.py:535` | none | none | unmapped; implementation required |
-| `jax.tree_util.register_pytree_node_class` | `jax/jax/_src/tree_util.py:353` | none | none | unmapped; implementation required |
-| `jax.tree_util.register_pytree_with_keys_class` | `jax/jax/_src/tree_util.py:993` | none | none | unmapped; implementation required |
-| `jax.tree_util.register_dataclass` | `jax/jax/_src/tree_util.py:1042` | none | none | unmapped; implementation required |
+| `jax.tree_util.register_pytree_node_class` | `jax/jax/_src/tree_util.py:353` | `jax::_src::tree_util::register_pytree_node_class` | `jax::macros::_src::tree_util::register_pytree_node_class!` | verified typed trait/function/bang/attribute forms, inventory-backed automatic concrete registration, duplicate `ValueError`, and explicit `ClassToken` identity; generic attributes intentionally rejected |
+| `jax.tree_util.register_pytree_with_keys_class` | `jax/jax/_src/tree_util.py:993` | `jax::_src::tree_util::register_pytree_with_keys_class` | `jax::macros::_src::tree_util::register_pytree_with_keys_class!` | verified keyed trait/function/bang/attribute forms, optional plain-flatten selection, inventory-backed automatic concrete registration, duplicate `ValueError`, and explicit `ClassToken` identity; generic attributes intentionally rejected |
+| `jax.tree_util.register_dataclass` | `jax/jax/_src/tree_util.py:1042` | `jax::_src::tree_util::register_dataclass` | `jax::macros::_src::tree_util::register_dataclass!` | verified typed data/meta/drop field metadata, function/bang/attribute forms, inventory-backed concrete registration, duplicate validation, and typed flatten/unflatten hooks; dynamic Python field reflection remains active |
 | `jax.tree_util.register_static` | `jax/jax/_src/tree_util.py:1245` | none | none | unmapped; implementation required |
 | `jax.enable_checks` | `jax/jax/_src/config.py:1240` | none | none | unmapped; implementation required |
 | `jax.debug_key_reuse` | `jax/jax/_src/config.py:1245` | none | none | unmapped; implementation required |
