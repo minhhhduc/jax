@@ -939,3 +939,120 @@ pub fn dirichlet(
     }
     reshape(float_array(normalized, dtype), &out_shape)
 }
+
+fn lgamma_f32(value: f32) -> f64 {
+    let array = HostArray::from_vec_f32(vec![value]);
+    let result = crate::_src::lax_reference::lgamma(&array).expect("lgamma");
+    match result.storage() {
+        HostStorage::F32(values) => values[0] as f64,
+        other => panic!("lgamma returned unexpected storage {other:?}"),
+    }
+}
+
+/// `_poisson_knuth`: Knuth's product-of-uniforms algorithm.
+fn poisson_knuth(key: [u32; 2], lam: f64, dtype: DType) -> i64 {
+    let max_iters = match dtype {
+        DType::Int32 => i32::MAX as i64,
+        DType::Int64 => i64::MAX,
+        DType::Int8 => i8::MAX as i64,
+        DType::Int16 => i16::MAX as i64,
+        _ => i32::MAX as i64,
+    };
+    let mut rng = key;
+    let mut log_prod = 0.0f64;
+    let mut k: i64 = 0;
+    let mut iteration: i64 = 0;
+    while log_prod > -lam && iteration < max_iters {
+        let (next_rng, subkey) = split_pair(rng);
+        rng = next_rng;
+        if log_prod > -lam {
+            k += 1;
+        }
+        let u = uniform_scalar(subkey, DType::Float32);
+        log_prod += u.ln();
+        iteration += 1;
+    }
+    k - 1
+}
+
+/// `_poisson_rejection`: Hormann's transformed rejection.
+fn poisson_rejection(key: [u32; 2], lam: f64, dtype: DType) -> i64 {
+    let log_lam = lam.ln();
+    let b = 0.931 + 2.53 * lam.sqrt();
+    let a = -0.059 + 0.02483 * b;
+    let inv_alpha = 1.1239 + 1.1328 / (b - 3.4);
+    let v_r = 0.9277 - 3.6224 / (b - 2.0);
+    let max_iters = match dtype {
+        DType::Int32 => i32::MAX as i64,
+        DType::Int64 => i64::MAX,
+        DType::Int8 => i8::MAX as i64,
+        DType::Int16 => i16::MAX as i64,
+        _ => i32::MAX as i64,
+    };
+    let mut key = key;
+    let mut iteration = 0i64;
+    loop {
+        if iteration >= max_iters {
+            return -1;
+        }
+        let (next_key, subkey_0, subkey_1) = split_triple(key);
+        key = next_key;
+        let u = uniform_scalar(subkey_0, DType::Float32) - 0.5;
+        let v = uniform_scalar(subkey_1, DType::Float32);
+        let u_shifted = 0.5 - u.abs();
+        let k = ((2.0 * a / u_shifted + b) * u + lam + 0.43).floor();
+        let s = (v * inv_alpha / (a / (u_shifted * u_shifted) + b)).ln();
+        let t = -lam + k * log_lam - lgamma_f32((k + 1.0) as f32);
+        let accept1 = u_shifted >= 0.07 && v <= v_r;
+        let reject = k < 0.0 || (u_shifted < 0.013 && v > u_shifted);
+        let accept = accept1 || (!reject && s <= t);
+        iteration += 1;
+        if accept {
+            return k as i64;
+        }
+    }
+}
+
+/// `random.poisson` (`method="exact"`): Knuth for `lam < 10`, Hormann
+/// rejection above it, and zero for `lam == 0`.
+pub fn poisson(
+    key: &CoreIrValue,
+    lam: f64,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    let bits = dtype_bits(dtype).ok_or_else(|| {
+        type_error(format!(
+            "random_poisson requires an integer dtype, got {dtype}"
+        ))
+    })?;
+    if !bits.1 {
+        return Err(type_error(format!(
+            "random_poisson requires an integer dtype, got {dtype}"
+        )));
+    }
+    // `_poisson` converts `lam` to float32.
+    let lam = lam as f32 as f64;
+    let size: usize = shape.iter().product();
+    let keys = super::split(key, &[size])?;
+    let key_values = fry::check_key(&keys)?;
+    let mut samples = Vec::with_capacity(size);
+    for index in 0..size {
+        let sample_key = [key_values[2 * index], key_values[2 * index + 1]];
+        let value = if lam == 0.0 {
+            0
+        } else if !lam.is_finite() || lam < 10.0 {
+            poisson_knuth(sample_key, lam, dtype)
+        } else {
+            poisson_rejection(sample_key, lam, dtype)
+        };
+        samples.push(value);
+    }
+    let array = match dtype {
+        DType::Int8 => HostArray::from_vec_i8(samples.iter().map(|&v| v as i8).collect()),
+        DType::Int16 => HostArray::from_vec_i16(samples.iter().map(|&v| v as i16).collect()),
+        DType::Int32 => HostArray::from_vec_i32(samples.iter().map(|&v| v as i32).collect()),
+        _ => HostArray::from_vec_i64(samples),
+    };
+    reshape(array, shape)
+}

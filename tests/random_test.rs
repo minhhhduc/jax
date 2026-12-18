@@ -584,3 +584,50 @@ fn gamma_family_samplers_match_their_moments() {
 fn scalar_f64(value: f64) -> CoreIrValue {
     Arc::new(HostArray::scalar(jax::_src::host_array::HostScalar::F64(value)).unwrap())
 }
+
+#[test]
+fn poisson_sampler_matches_its_moments() {
+    let dtype = jax::_src::dtypes::DType::Int32;
+    let n = 20_000usize;
+    let values = |lam: f64, seed: i32| -> Vec<f64> {
+        let drawn = jax::random::poisson(&key(seed), lam, &[n], dtype).unwrap();
+        let host = (&*drawn as &dyn Any).downcast_ref::<HostArray>().unwrap();
+        match host.storage() {
+            HostStorage::I32(values) => values.iter().map(|&value| value as f64).collect(),
+            other => panic!("expected i32 storage, got {other:?}"),
+        }
+    };
+
+    // Knuth branch for lam < 10.
+    let small = values(3.0, 0);
+    assert!(small.iter().all(|&value| value >= 0.0));
+    assert!(
+        (mean(&small) - 3.0).abs() < 0.06,
+        "poisson(3) mean {}",
+        mean(&small)
+    );
+    let variance =
+        mean(&small.iter().map(|value| value * value).collect::<Vec<_>>()) - mean(&small).powi(2);
+    assert!(
+        (variance - 3.0).abs() < 0.15,
+        "poisson(3) variance {variance}"
+    );
+
+    // Hormann rejection branch for lam >= 10.
+    let large = values(100.0, 1);
+    assert!(
+        (mean(&large) - 100.0).abs() < 0.5,
+        "poisson(100) mean {}",
+        mean(&large)
+    );
+    let large_variance =
+        mean(&large.iter().map(|value| value * value).collect::<Vec<_>>()) - mean(&large).powi(2);
+    assert!(
+        (large_variance - 100.0).abs() < 1.5,
+        "poisson(100) variance {large_variance}"
+    );
+
+    // lam == 0 is always zero, and non-integer dtypes are rejected.
+    assert!(values(0.0, 2).iter().all(|&value| value == 0.0));
+    assert!(jax::random::poisson(&key(0), 1.0, &[1], jax::_src::dtypes::DType::Float32).is_err());
+}

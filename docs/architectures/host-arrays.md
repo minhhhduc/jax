@@ -256,3 +256,7 @@ source's squeeze/log acceptance loop and the alpha < 1 log-space boost;
 does (`2*gamma(df/2)`, normal/sqrt(gamma), normalized exponentials, softmax of
 log-gamma). Gamma-family samples are computed at `f64` precision and cast to the
 requested dtype.
+
+`random::poisson` follows `_poisson_one_key`: Knuth's product-of-uniforms for
+`lam < 10` (or non-finite), Hormann transformed rejection above it, `lam == 0`
+pinned to zero, and `lam` narrowed to `float32` first, as `_poisson` does.
