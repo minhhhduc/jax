@@ -2,4 +2,5 @@
 
 pub mod ad;
 pub mod batching;
+pub mod mlir;
 pub mod partial_eval;
