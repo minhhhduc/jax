@@ -239,6 +239,21 @@ fn emit_eqn(
                 "    {out_name} = stablehlo.broadcast_in_dim {arg}, dims = [{dims_str}] : ({aty}) -> {out_ty}"
             )
         }
+        "dot_general" => {
+            if invars.len() != 2 {
+                return Err(value_error("dot_general expects 2 operands"));
+            }
+            let (lhs, lty) = resolve_atom(&invars[0], env)?;
+            let (rhs, rty) = resolve_atom(&invars[1], env)?;
+            format!("    {out_name} = stablehlo.dot {lhs}, {rhs} : ({lty}, {rty}) -> {out_ty}")
+        }
+        "iota" => {
+            if !invars.is_empty() {
+                return Err(value_error("iota expects 0 operands"));
+            }
+            let dim = extract_int(eqn, "dimension")?;
+            format!("    {out_name} = stablehlo.iota dim = {dim} : {out_ty}")
+        }
         other => {
             return Err(not_implemented(format!(
                 "mlir lowering: primitive '{other}' is not yet implemented"
@@ -248,6 +263,27 @@ fn emit_eqn(
 
     env.push((outvars[0].clone(), out_name));
     Ok(line)
+}
+
+fn extract_int(eqn: &JaxprEqn, key: &str) -> Result<i64, CoreIrError> {
+    let prim_name = eqn.primitive().name().map_err(CoreIrError::Source)?;
+    let params = eqn.params();
+    let guard = params.read().expect("params lock poisoned");
+    let Some(value) = guard.get(key) else {
+        return Err(value_error(format!(
+            "mlir lowering: missing required parameter '{key}' on '{prim_name}'"
+        )));
+    };
+    if let Some(&n) = (&**value as &dyn Any).downcast_ref::<i64>() {
+        return Ok(n);
+    }
+    if let Some(n) = (&**value as &dyn Any).downcast_ref::<BigInt>() {
+        return i64::try_from(n)
+            .map_err(|_| value_error(format!("parameter '{key}' overflows i64")));
+    }
+    Err(value_error(format!(
+        "mlir lowering: parameter '{key}' must be an integer"
+    )))
 }
 
 fn extract_int_list(eqn: &JaxprEqn, key: &str) -> Result<Vec<i64>, CoreIrError> {
