@@ -1,6 +1,8 @@
-use jaxlib::cache::{CacheError, CacheKey, CacheValue, KeyProtocol, StrongLruCache};
+use jaxlib::cache::{
+    CacheError, CacheKey, CacheValue, KeyProtocol, ObjectKeyInput, StrongLruCache, WeakLruCache,
+};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier};
+use std::sync::{Arc, Barrier, Mutex, Weak};
 use std::thread;
 
 #[test]
@@ -192,4 +194,395 @@ fn callback_errors_are_thread_local() {
         messages[1],
         CacheError::Callback("hash failed for right".to_owned())
     );
+}
+
+#[test]
+fn structured_key_retains_parts_and_preserves_source_comparison_order() {
+    #[derive(Clone, Copy)]
+    struct Structured;
+    impl KeyProtocol for Structured {
+        fn hash(&self, key: &[u8]) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            Ok(left == right)
+        }
+        fn structured_hash(&self, key: &ObjectKeyInput<'_>) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key.context, &mut hasher);
+            for value in key.kwnames {
+                std::hash::Hash::hash(value, &mut hasher);
+            }
+            for value in key.args {
+                std::hash::Hash::hash(value, &mut hasher);
+            }
+            std::hash::Hash::hash(&key.treedef, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+    }
+    let cache = StrongLruCache::with_protocol(Structured, 8, 1).unwrap();
+    let context = jaxlib::cache::CacheObject::new(b"context".to_vec());
+    let keyword = jaxlib::cache::CacheObject::new(b"name".to_vec());
+    let argument = jaxlib::cache::CacheObject::new(b"argument".to_vec());
+    let treedef = jaxlib::cache::CacheObject::new(b"tree".to_vec());
+    let key = jaxlib::cache::StructuredCacheKey::new(
+        context.clone(),
+        vec![keyword.clone()],
+        vec![argument.clone()],
+        Some(treedef.clone()),
+    );
+    cache
+        .insert_structured(&key, &CacheValue::new(b"value".to_vec()))
+        .unwrap();
+    drop(key);
+    let equal_values = jaxlib::cache::StructuredCacheKey::new(
+        jaxlib::cache::CacheObject::new(b"context".to_vec()),
+        vec![keyword],
+        vec![jaxlib::cache::CacheObject::new(b"argument".to_vec())],
+        Some(jaxlib::cache::CacheObject::new(b"tree".to_vec())),
+    );
+    assert_eq!(
+        cache
+            .lookup_structured(&equal_values)
+            .unwrap()
+            .unwrap()
+            .as_bytes(),
+        b"value"
+    );
+    let different_keyword = jaxlib::cache::StructuredCacheKey::new(
+        context,
+        vec![jaxlib::cache::CacheObject::new(b"name".to_vec())],
+        vec![argument],
+        Some(treedef),
+    );
+    assert!(
+        cache
+            .lookup_structured(&different_keyword)
+            .unwrap()
+            .is_none()
+    );
+}
+
+#[test]
+fn structured_key_equality_checks_treedef_before_context() {
+    #[derive(Clone)]
+    struct Ordered {
+        events: Arc<Mutex<Vec<String>>>,
+    }
+    impl KeyProtocol for Ordered {
+        fn hash(&self, key: &[u8]) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            Ok(left == right)
+        }
+        fn structured_hash(&self, _key: &ObjectKeyInput<'_>) -> Result<u64, CacheError> {
+            self.events.lock().unwrap().push("hash".to_owned());
+            Ok(7)
+        }
+        fn object_equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            self.events.lock().unwrap().push(format!(
+                "equal:{}:{}",
+                String::from_utf8_lossy(left),
+                String::from_utf8_lossy(right)
+            ));
+            Ok(left == right)
+        }
+    }
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let cache = StrongLruCache::with_protocol(
+        Ordered {
+            events: Arc::clone(&events),
+        },
+        8,
+        1,
+    )
+    .unwrap();
+    let keyword = jaxlib::cache::CacheObject::new(b"name".to_vec());
+    let first = jaxlib::cache::StructuredCacheKey::new(
+        jaxlib::cache::CacheObject::new(b"context-a".to_vec()),
+        vec![keyword.clone()],
+        vec![jaxlib::cache::CacheObject::new(b"arg".to_vec())],
+        Some(jaxlib::cache::CacheObject::new(b"tree-a".to_vec())),
+    );
+    cache
+        .insert_structured(&first, &CacheValue::new(b"value".to_vec()))
+        .unwrap();
+    events.lock().unwrap().clear();
+    let second = jaxlib::cache::StructuredCacheKey::new(
+        jaxlib::cache::CacheObject::new(b"context-b".to_vec()),
+        vec![keyword],
+        vec![jaxlib::cache::CacheObject::new(b"arg".to_vec())],
+        Some(jaxlib::cache::CacheObject::new(b"tree-b".to_vec())),
+    );
+    assert!(cache.lookup_structured(&second).unwrap().is_none());
+    assert_eq!(
+        &*events.lock().unwrap(),
+        &[
+            "hash".to_owned(),
+            "equal:tree-a:tree-b".to_owned(),
+            "equal:tree-a:tree-b".to_owned(),
+        ]
+    );
+}
+
+#[test]
+fn weak_cache_uses_explicit_lifetime_expiration_hook() {
+    #[derive(Clone, Copy)]
+    struct WeakProtocol;
+    impl KeyProtocol for WeakProtocol {
+        fn hash(&self, key: &[u8]) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            Ok(left == right)
+        }
+        fn structured_hash(&self, key: &ObjectKeyInput<'_>) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key.context, &mut hasher);
+            for value in key.args {
+                std::hash::Hash::hash(value, &mut hasher);
+            }
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn weak_hash(&self, keys: &[&[u8]]) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for key in keys {
+                std::hash::Hash::hash(key, &mut hasher);
+            }
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+    }
+    let cache = WeakLruCache::with_protocol(WeakProtocol, 8, 1).unwrap();
+    let weak = jaxlib::cache::CacheObject::new(b"weak".to_vec());
+    let key = jaxlib::cache::WeakStructuredCacheKey::new(
+        vec![weak.clone()],
+        jaxlib::cache::StructuredCacheKey::new(
+            jaxlib::cache::CacheObject::new(b"context".to_vec()),
+            vec![],
+            vec![jaxlib::cache::CacheObject::new(b"arg".to_vec())],
+            None,
+        ),
+    );
+    cache
+        .insert_structured(&key, &CacheValue::new(b"value".to_vec()))
+        .unwrap();
+    assert_eq!(
+        cache.lookup_structured(&key).unwrap().unwrap().as_bytes(),
+        b"value"
+    );
+    cache.expire(&weak).unwrap();
+    assert!(cache.lookup_structured(&key).unwrap().is_none());
+}
+
+#[test]
+fn weak_cache_compares_equal_distinct_referents_and_expires_on_last_drop() {
+    #[derive(Clone)]
+    struct WeakProtocol {
+        fail_equal: Arc<AtomicUsize>,
+    }
+    impl KeyProtocol for WeakProtocol {
+        fn hash(&self, key: &[u8]) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            Ok(left == right)
+        }
+        fn structured_hash(&self, key: &ObjectKeyInput<'_>) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key.context, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn weak_hash(&self, keys: &[&[u8]]) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for key in keys {
+                std::hash::Hash::hash(key, &mut hasher);
+            }
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn weak_equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            if self.fail_equal.load(Ordering::SeqCst) != 0 {
+                return Err(CacheError::Callback("weak equality rejected".into()));
+            }
+            Ok(left == right)
+        }
+    }
+    let protocol = WeakProtocol {
+        fail_equal: Arc::new(AtomicUsize::new(0)),
+    };
+    let cache = WeakLruCache::with_protocol(protocol.clone(), 8, 1).unwrap();
+    let weak_one = jaxlib::cache::CacheObject::new(b"same".to_vec());
+    let key_one = jaxlib::cache::WeakStructuredCacheKey::new(
+        vec![weak_one.clone()],
+        jaxlib::cache::StructuredCacheKey::new(
+            jaxlib::cache::CacheObject::new(b"context".to_vec()),
+            vec![],
+            vec![],
+            None,
+        ),
+    );
+    cache
+        .insert_structured(&key_one, &CacheValue::new(b"value".to_vec()))
+        .unwrap();
+    let weak_two = jaxlib::cache::CacheObject::new(b"same".to_vec());
+    let key_two = jaxlib::cache::WeakStructuredCacheKey::new(
+        vec![weak_two.clone()],
+        jaxlib::cache::StructuredCacheKey::new(
+            jaxlib::cache::CacheObject::new(b"context".to_vec()),
+            vec![],
+            vec![],
+            None,
+        ),
+    );
+    assert_eq!(
+        cache
+            .lookup_structured(&key_two)
+            .unwrap()
+            .unwrap()
+            .as_bytes(),
+        b"value"
+    );
+    protocol.fail_equal.store(1, Ordering::SeqCst);
+    let error = match cache.lookup_structured(&key_two) {
+        Err(error) => error,
+        Ok(_) => panic!("weak equality should fail"),
+    };
+    assert_eq!(error, CacheError::Callback("weak equality rejected".into()));
+    drop(key_one);
+    drop(weak_one);
+    assert!(cache.lookup_structured(&key_two).unwrap().is_none());
+}
+
+#[test]
+fn weak_cache_drop_cancels_owner_watchers() {
+    #[derive(Clone, Copy)]
+    struct WeakProtocol;
+    impl KeyProtocol for WeakProtocol {
+        fn hash(&self, key: &[u8]) -> Result<u64, CacheError> {
+            Ok(key.len() as u64)
+        }
+        fn equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            Ok(left == right)
+        }
+        fn structured_hash(&self, _key: &ObjectKeyInput<'_>) -> Result<u64, CacheError> {
+            Ok(1)
+        }
+        fn weak_hash(&self, _keys: &[&[u8]]) -> Result<u64, CacheError> {
+            Ok(1)
+        }
+    }
+    let weak = jaxlib::cache::CacheObject::new(b"weak".to_vec());
+    {
+        let cache = WeakLruCache::with_protocol(WeakProtocol, 8, 1).unwrap();
+        let key = jaxlib::cache::WeakStructuredCacheKey::new(
+            vec![weak.clone()],
+            jaxlib::cache::StructuredCacheKey::new(
+                jaxlib::cache::CacheObject::new(b"context".to_vec()),
+                vec![],
+                vec![],
+                None,
+            ),
+        );
+        cache
+            .insert_structured(&key, &CacheValue::new(b"value".to_vec()))
+            .unwrap();
+    }
+    drop(weak);
+}
+
+#[test]
+fn weak_cache_reentrant_clear_keeps_comparison_keys_alive() {
+    struct ReentrantState {
+        cache: Mutex<Option<Weak<WeakLruCache<ReentrantProtocol>>>>,
+        clears: AtomicUsize,
+    }
+    #[derive(Clone)]
+    struct ReentrantProtocol {
+        state: Arc<ReentrantState>,
+    }
+    impl KeyProtocol for ReentrantProtocol {
+        fn hash(&self, key: &[u8]) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            Ok(left == right)
+        }
+        fn structured_hash(&self, key: &ObjectKeyInput<'_>) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key.context, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn weak_hash(&self, keys: &[&[u8]]) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for key in keys {
+                std::hash::Hash::hash(key, &mut hasher);
+            }
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn weak_equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            if self.state.clears.fetch_add(1, Ordering::SeqCst) == 0
+                && let Some(cache) = self
+                    .state
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+            {
+                cache.clear().unwrap();
+            }
+            Ok(left == right)
+        }
+    }
+
+    let state = Arc::new(ReentrantState {
+        cache: Mutex::new(None),
+        clears: AtomicUsize::new(0),
+    });
+    let cache = Arc::new(
+        WeakLruCache::with_protocol(
+            ReentrantProtocol {
+                state: Arc::clone(&state),
+            },
+            8,
+            1,
+        )
+        .unwrap(),
+    );
+    *state.cache.lock().unwrap() = Some(Arc::downgrade(&cache));
+
+    let key = |first: &[u8], second: &[u8]| {
+        jaxlib::cache::WeakStructuredCacheKey::new(
+            vec![
+                jaxlib::cache::CacheObject::new(first.to_vec()),
+                jaxlib::cache::CacheObject::new(second.to_vec()),
+            ],
+            jaxlib::cache::StructuredCacheKey::new(
+                jaxlib::cache::CacheObject::new(b"context".to_vec()),
+                vec![],
+                vec![],
+                None,
+            ),
+        )
+    };
+    let first = key(b"first", b"second");
+    cache
+        .insert_structured(&first, &CacheValue::new(b"value".to_vec()))
+        .unwrap();
+    let second = key(b"first", b"second");
+    assert!(cache.lookup_structured(&second).unwrap().is_none());
+    // The key has two weak tokens, so the equality callback runs once per
+    // token; the first comparison clears the cache reentrantly and the second
+    // must still have live comparison keys.
+    assert_eq!(state.clears.load(Ordering::SeqCst), 2);
 }
