@@ -5,7 +5,8 @@
 //! runtime while keeping upstream C++ PyTree sources untouched.
 
 use std::any::{Any, TypeId};
-use std::collections::{BTreeMap, HashMap};
+use std::cell::Cell;
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fmt;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::sync::{Arc, LazyLock, Mutex, OnceLock, RwLock};
@@ -16,7 +17,9 @@ use super::core::{CoreIrValue, JaxprTuple, SourceError, SourceErrorClass};
 use super::custom_api_util::ClassToken;
 use super::deprecations::python_repr;
 use super::linear_util::KeyPathProvider;
-pub use jax_macros::{register_pytree_node_class, register_pytree_with_keys_class};
+pub use jax_macros::{
+    register_dataclass, register_pytree_node_class, register_pytree_with_keys_class,
+};
 
 pub type Leaf = CoreIrValue;
 pub type PyTree = CoreIrValue;
@@ -229,6 +232,80 @@ pub trait PyTreeNodeClass: Any + Send + Sync + 'static {
         Self: Sized;
 }
 
+/// Static dataclass field information used when explicit data/meta lists are omitted.
+#[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
+pub struct PyTreeDataclassField {
+    pub name: &'static str,
+    pub init: bool,
+    pub static_: bool,
+}
+
+impl PyTreeDataclassField {
+    pub const fn new(name: &'static str, init: bool, static_: bool) -> Self {
+        Self {
+            name,
+            init,
+            static_,
+        }
+    }
+}
+
+/// Inventory metadata emitted by the shared `dataclass` attribute.
+///
+/// The registration attribute can consume this concrete type metadata even when
+/// the two attributes are stacked and no hand-written descriptor copy exists.
+pub struct PyTreeDataclassMetadataRegistration {
+    type_id: fn() -> TypeId,
+    fields: fn() -> &'static [PyTreeDataclassField],
+}
+
+impl PyTreeDataclassMetadataRegistration {
+    pub const fn new(
+        type_id: fn() -> TypeId,
+        fields: fn() -> &'static [PyTreeDataclassField],
+    ) -> Self {
+        Self { type_id, fields }
+    }
+
+    fn matches<T: 'static>(&self) -> bool {
+        (self.type_id)() == TypeId::of::<T>()
+    }
+
+    fn fields(&self) -> &'static [PyTreeDataclassField] {
+        (self.fields)()
+    }
+}
+
+inventory::collect!(PyTreeDataclassMetadataRegistration);
+
+/// A typed value returned by a dataclass field getter.
+pub enum PyTreeDataclassFieldValue {
+    Data(PyTreeValue),
+    Meta(PyTreeAuxValue),
+}
+
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct PyTreeDataclassAux {
+    pub meta: Vec<(String, PyTreeAuxValue)>,
+}
+
+/// Typed metadata and named-field access contract for `register_dataclass`.
+pub trait PyTreeDataclass: Any + Send + Sync + 'static {
+    /// Explicit lists supplied to `register_dataclass`, when present.
+    const DATA_FIELDS: Option<&'static [&'static str]> = None;
+    const META_FIELDS: Option<&'static [&'static str]> = None;
+    /// Static dataclass descriptors used to infer omitted lists.
+    const DATACLASS_FIELDS: Option<&'static [PyTreeDataclassField]> = None;
+    const DROP_FIELDS: &'static [&'static str] = &[];
+
+    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError>;
+
+    fn dataclass_construct(
+        fields: Vec<(String, PyTreeDataclassFieldValue)>,
+    ) -> Result<Self, SourceError>
+    where
+        Self: Sized;
+}
 /// Typed Rust equivalent of a source keyed pytree node class.
 ///
 /// `tree_flatten` returns `None` when the class has no plain flatten method;
@@ -239,7 +316,7 @@ pub trait PyTreeWithKeysClass: Any + Send + Sync + 'static {
 
     /// Class-level plain flatten method selected once at registration.
     const PLAIN_TREE_FLATTEN: Option<PlainFlattenMethod<Self>> = None;
-    /// Plain flatten implementation used when [`Self::tree_flatten_method`]
+    /// Plain flatten implementation used when [`Self::PLAIN_TREE_FLATTEN`]
     /// returns `Some`. Implementations with no plain method need not override it.
     fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
         Err(SourceError::new(
@@ -279,12 +356,24 @@ pub type UnflattenFn = Arc<
     dyn Fn(&PyTreeAuxValue, Vec<PyTreeValue>) -> Result<PyTreeValue, SourceError> + Send + Sync,
 >;
 
+pub type DataclassMetaFn =
+    Arc<dyn Fn(&PyTreeValue) -> Result<PyTreeAuxValue, SourceError> + Send + Sync>;
+
+pub type DataclassDataFn =
+    Arc<dyn Fn(&PyTreeValue, usize) -> Result<PyTreeValue, SourceError> + Send + Sync>;
+
 #[derive(Clone)]
 struct CustomNodeRegistration {
     type_name: String,
     flatten: FlattenFn,
+    flatten_full: Option<FlattenFn>,
     flatten_with_keys: Option<FlattenWithKeysFn>,
+    dataclass_meta: Option<DataclassMetaFn>,
+    dataclass_data: Option<DataclassDataFn>,
+    dataclass_data_fields: Option<Arc<[String]>>,
+    dataclass_data_count: usize,
     unflatten: UnflattenFn,
+    dataclass: bool,
 }
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -383,7 +472,15 @@ inventory::collect!(PyTreeClassRegistration);
 static PYTREE_CLASS_REGISTRATIONS: OnceLock<Result<(), (SourceErrorClass, String)>> =
     OnceLock::new();
 
+thread_local! {
+    static PYTREE_REGISTERING_CLASSES: Cell<bool> = const { Cell::new(false) };
+}
+
 fn ensure_pytree_class_registrations() -> Result<(), SourceError> {
+    if PYTREE_REGISTERING_CLASSES.with(Cell::get) {
+        return Ok(());
+    }
+    PYTREE_REGISTERING_CLASSES.with(|active| active.set(true));
     let result = PYTREE_CLASS_REGISTRATIONS.get_or_init(|| {
         for registration in inventory::iter::<PyTreeClassRegistration> {
             if let Err(error) = (registration.register)() {
@@ -392,12 +489,12 @@ fn ensure_pytree_class_registrations() -> Result<(), SourceError> {
         }
         Ok(())
     });
+    PYTREE_REGISTERING_CLASSES.with(|active| active.set(false));
     match result {
         Ok(()) => Ok(()),
         Err((class, message)) => Err(SourceError::new(*class, message.clone())),
     }
 }
-
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub enum PyTreeNodeKind {
     Leaf,
@@ -406,6 +503,7 @@ pub enum PyTreeNodeKind {
     List,
     Dict,
     Custom(TypeId),
+    Dataclass(TypeId),
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -475,19 +573,32 @@ impl PyTreeRegistry {
             .contains_key(&type_id)
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub fn register_node(
         &self,
         type_id: TypeId,
         type_name: impl Into<String>,
         flatten: FlattenFn,
+        flatten_full: Option<FlattenFn>,
         unflatten: UnflattenFn,
         flatten_with_keys: Option<FlattenWithKeysFn>,
+        dataclass_meta: Option<DataclassMetaFn>,
+        dataclass_data: Option<DataclassDataFn>,
+        dataclass_data_fields: Option<Arc<[String]>>,
+        dataclass_data_count: usize,
+        dataclass: bool,
     ) -> Result<(), SourceError> {
         let reg = CustomNodeRegistration {
             type_name: type_name.into(),
             flatten,
+            flatten_full,
             flatten_with_keys,
+            dataclass_meta,
+            dataclass_data,
+            dataclass_data_fields,
+            dataclass_data_count,
             unflatten,
+            dataclass,
         };
         let mut map = self
             .0
@@ -519,6 +630,7 @@ impl PyTreeRegistry {
         &self,
         value: &PyTreeValue,
         with_keys: bool,
+        full: bool,
     ) -> Result<Option<FlattenedLevel>, SourceError> {
         ensure_pytree_class_registrations()?;
         let any_ref: &dyn Any = &**value;
@@ -640,17 +752,27 @@ impl PyTreeRegistry {
                             .into_iter()
                             .enumerate()
                             .map(|(idx, child)| {
-                                (
-                                    KeyEntry::FlattenedIndex(FlattenedIndexKey { key: idx }),
-                                    child,
-                                )
+                                let key = reg
+                                    .dataclass_data_fields
+                                    .as_ref()
+                                    .and_then(|fields| fields.get(idx))
+                                    .map_or_else(
+                                        || KeyEntry::FlattenedIndex(FlattenedIndexKey { key: idx }),
+                                        |name| KeyEntry::GetAttr(GetAttrKey { name: name.clone() }),
+                                    );
+                                (key, child)
                             })
                             .collect();
                         (pairs, aux)
                     }
                 }
             } else {
-                let (children, aux) = (reg.flatten)(value)?;
+                let flatten = if full {
+                    reg.flatten_full.as_ref().unwrap_or(&reg.flatten)
+                } else {
+                    &reg.flatten
+                };
+                let (children, aux) = flatten(value)?;
                 let pairs = children
                     .into_iter()
                     .enumerate()
@@ -664,7 +786,11 @@ impl PyTreeRegistry {
                 (pairs, aux)
             };
             return Ok(Some((
-                PyTreeNodeKind::Custom(type_id),
+                if reg.dataclass {
+                    PyTreeNodeKind::Dataclass(type_id)
+                } else {
+                    PyTreeNodeKind::Custom(type_id)
+                },
                 Some(reg.type_name),
                 pairs,
                 aux,
@@ -679,7 +805,7 @@ impl PyTreeRegistry {
         tree: &PyTreeValue,
     ) -> Result<Option<(Vec<PyTreeValue>, PyTreeAuxValue)>, SourceError> {
         Ok(self
-            .try_flatten_node(tree, false)?
+            .try_flatten_node(tree, false, false)?
             .map(|(_, _, pairs, aux)| (pairs.into_iter().map(|(_, v)| v).collect(), aux)))
     }
 
@@ -688,7 +814,7 @@ impl PyTreeRegistry {
         tree: &PyTreeValue,
     ) -> Result<Option<(Vec<KeyLeafPair>, PyTreeAuxValue)>, SourceError> {
         Ok(self
-            .try_flatten_node(tree, true)?
+            .try_flatten_node(tree, true, false)?
             .map(|(_, _, pairs, aux)| (pairs, aux)))
     }
 
@@ -784,7 +910,56 @@ impl PyTreeRegistry {
             return Ok((1, 1));
         }
 
-        match self.try_flatten_node(tree, key_leaves.is_some())? {
+        ensure_pytree_class_registrations()?;
+        let type_id = (&**tree as &dyn Any).type_id();
+        if let Some(reg) = self.custom_registration(type_id)
+            && reg.dataclass
+        {
+            let meta = (reg
+                .dataclass_meta
+                .as_ref()
+                .expect("dataclass metadata callback"))(tree)?;
+            let data = reg
+                .dataclass_data
+                .as_ref()
+                .expect("dataclass data callback");
+            let data_fields = reg
+                .dataclass_data_fields
+                .as_ref()
+                .expect("dataclass data field names");
+            let mut num_leaves = 0;
+            let mut num_nodes = 1;
+            for index in 0..reg.dataclass_data_count {
+                let child = data(tree, index)?;
+                let field_name = data_fields
+                    .get(index)
+                    .expect("dataclass data field name index");
+                key_path.push(KeyEntry::GetAttr(GetAttrKey {
+                    name: field_name.clone(),
+                }));
+                let (child_leaves, child_nodes) = self.flatten_rec(
+                    &child,
+                    key_path,
+                    is_leaf,
+                    key_leaves.as_deref_mut(),
+                    nodes,
+                    leaves,
+                )?;
+                key_path.pop();
+                num_leaves += child_leaves;
+                num_nodes += child_nodes;
+            }
+            nodes.push(PyTreeNodeSpec {
+                kind: PyTreeNodeKind::Dataclass(type_id),
+                arity: reg.dataclass_data_count,
+                num_leaves,
+                num_nodes,
+                aux_data: meta,
+                custom_name: Some(reg.type_name),
+            });
+            return Ok((num_leaves, num_nodes));
+        }
+        match self.try_flatten_node(tree, key_leaves.is_some(), true)? {
             None => {
                 if let Some(kl) = key_leaves.as_deref_mut() {
                     kl.push((key_path.clone(), Arc::clone(tree)));
@@ -998,7 +1173,7 @@ impl PyTreeDef {
                     }
                     stack.push(Arc::new(PyTreeDict(map)));
                 }
-                PyTreeNodeKind::Custom(type_id) => {
+                PyTreeNodeKind::Custom(type_id) | PyTreeNodeKind::Dataclass(type_id) => {
                     let start = stack.len() - node.arity;
                     let children = stack.split_off(start);
                     let reg = self.registry.custom_registration(type_id).ok_or_else(|| {
@@ -1034,7 +1209,7 @@ impl PyTreeDef {
             out.push(Arc::clone(tree));
             return Ok(());
         }
-        let Some((kind, _, pairs, aux)) = self.registry.try_flatten_node(tree, false)? else {
+        let Some((kind, _, pairs, aux)) = self.registry.try_flatten_node(tree, false, true)? else {
             return Err(SourceError::new(
                 SourceErrorClass::ValueError,
                 format!("Expected PyTree node {:?}, got leaf", root.kind),
@@ -1144,7 +1319,7 @@ impl PyTreeDef {
                     .collect();
                 format!("{{{}}}", entries.join(", "))
             }
-            PyTreeNodeKind::Custom(_) => {
+            PyTreeNodeKind::Custom(_) | PyTreeNodeKind::Dataclass(_) => {
                 let name = root.custom_name.as_deref().unwrap_or("Custom");
                 format!(
                     "CustomNode({name}[{}], [{}])",
@@ -1244,6 +1419,57 @@ pub fn is_tree_node(type_id: TypeId) -> bool {
     default_registry().is_node(type_id)
 }
 
+#[allow(clippy::too_many_arguments)]
+fn register_pytree_node_kind(
+    type_id: TypeId,
+    type_name: String,
+    flatten: FlattenFn,
+    flatten_full: Option<FlattenFn>,
+    unflatten: UnflattenFn,
+
+    flatten_with_keys: Option<FlattenWithKeysFn>,
+    dataclass_meta: Option<DataclassMetaFn>,
+    dataclass_data: Option<DataclassDataFn>,
+    dataclass_data_fields: Option<Arc<[String]>>,
+    dataclass_data_count: usize,
+    dataclass: bool,
+    registry: Option<&PyTreeRegistry>,
+) -> Result<(), SourceError> {
+    ensure_pytree_class_registrations()?;
+    let _guard = PYTREE_REGISTRATION_LOCK
+        .lock()
+        .expect("PyTree registration lock poisoned");
+    let registries: Vec<&PyTreeRegistry> =
+        registry.map_or_else(|| all_registries().to_vec(), |registry| vec![registry]);
+    if registries
+        .iter()
+        .any(|registry| registry.custom_registration(type_id).is_some())
+    {
+        let message = if dataclass {
+            format!("Duplicate custom dataclass PyTreeDef type registration for {type_name}.")
+        } else {
+            format!("Duplicate custom PyTreeDef type registration for {type_name}.")
+        };
+        return Err(SourceError::new(SourceErrorClass::ValueError, message));
+    }
+    for registry in registries {
+        registry.register_node(
+            type_id,
+            type_name.clone(),
+            Arc::clone(&flatten),
+            flatten_full.as_ref().map(Arc::clone),
+            Arc::clone(&unflatten),
+            flatten_with_keys.clone(),
+            dataclass_meta.as_ref().map(Arc::clone),
+            dataclass_data.as_ref().map(Arc::clone),
+            dataclass_data_fields.as_ref().map(Arc::clone),
+            dataclass_data_count,
+            dataclass,
+        )?;
+    }
+    Ok(())
+}
+
 pub fn register_pytree_node(
     type_id: TypeId,
     type_name: impl Into<String>,
@@ -1251,33 +1477,21 @@ pub fn register_pytree_node(
     unflatten: UnflattenFn,
     flatten_with_keys: Option<FlattenWithKeysFn>,
 ) -> Result<(), SourceError> {
-    let type_name = Into::<String>::into(type_name);
-    let _guard = PYTREE_REGISTRATION_LOCK
-        .lock()
-        .expect("PyTree registration lock poisoned");
-    let registries = all_registries();
-    if registries
-        .iter()
-        .any(|registry| registry.custom_registration(type_id).is_some())
-    {
-        return Err(SourceError::new(
-            SourceErrorClass::ValueError,
-            format!("Duplicate custom PyTreeDef type registration for {type_name}."),
-        ));
-    }
-    let type_name = Into::<String>::into(type_name);
-    for registry in registries {
-        registry.register_node(
-            type_id,
-            type_name.clone(),
-            Arc::clone(&flatten),
-            Arc::clone(&unflatten),
-            flatten_with_keys.clone(),
-        )?;
-    }
-    Ok(())
+    register_pytree_node_kind(
+        type_id,
+        type_name.into(),
+        flatten,
+        None,
+        unflatten,
+        flatten_with_keys,
+        None,
+        None,
+        None,
+        0,
+        false,
+        None,
+    )
 }
-
 pub fn register_pytree_with_keys(
     type_id: TypeId,
     type_name: impl Into<String>,
@@ -1302,6 +1516,389 @@ pub fn register_pytree_with_keys(
         unflatten,
         Some(flatten_with_keys),
     )
+}
+pub fn register_dataclass<T>(class: ClassToken) -> Result<ClassToken, SourceError>
+where
+    T: PyTreeDataclass,
+{
+    register_dataclass_with_fields::<T>(class, T::DATA_FIELDS, T::META_FIELDS, T::DROP_FIELDS)
+}
+
+pub fn register_dataclass_with_fields<T>(
+    class: ClassToken,
+    data_fields: Option<&[&str]>,
+    meta_fields: Option<&[&str]>,
+    drop_fields: &[&str],
+) -> Result<ClassToken, SourceError>
+where
+    T: PyTreeDataclass,
+{
+    register_dataclass_with_descriptors::<T>(class, data_fields, meta_fields, drop_fields, None)
+}
+
+fn python_repr_class(name: &str) -> String {
+    format!("<class {}>", python_repr(name))
+}
+fn python_repr_field_list(fields: &[&str]) -> String {
+    format!(
+        "[{}]",
+        fields
+            .iter()
+            .map(|field| python_repr(field))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+fn python_repr_optional_field_list(fields: Option<&[&str]>) -> String {
+    fields.map_or_else(|| "None".to_owned(), python_repr_field_list)
+}
+
+fn python_repr_field_set(fields: &BTreeSet<&str>) -> String {
+    if fields.is_empty() {
+        "set()".to_owned()
+    } else {
+        format!(
+            "{{{}}}",
+            fields
+                .iter()
+                .map(|field| python_repr(field))
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    }
+}
+fn dataclass_metadata<T: PyTreeDataclass>() -> Option<&'static [PyTreeDataclassField]> {
+    T::DATACLASS_FIELDS.or_else(|| {
+        inventory::iter::<PyTreeDataclassMetadataRegistration>()
+            .find(|registration| registration.matches::<T>())
+            .map(PyTreeDataclassMetadataRegistration::fields)
+    })
+}
+
+pub fn register_dataclass_with_descriptors<T>(
+    class: ClassToken,
+    data_fields: Option<&[&str]>,
+    meta_fields: Option<&[&str]>,
+    drop_fields: &[&str],
+    descriptors: Option<&'static [PyTreeDataclassField]>,
+) -> Result<ClassToken, SourceError>
+where
+    T: PyTreeDataclass,
+{
+    register_dataclass_with_descriptors_in::<T>(
+        None,
+        class,
+        data_fields,
+        meta_fields,
+        drop_fields,
+        descriptors,
+    )
+}
+
+/// Register a dataclass in exactly one supplied registry.
+pub fn register_dataclass_with_registry<T>(
+    registry: &PyTreeRegistry,
+    class: ClassToken,
+    data_fields: Option<&[&str]>,
+    meta_fields: Option<&[&str]>,
+    drop_fields: &[&str],
+) -> Result<ClassToken, SourceError>
+where
+    T: PyTreeDataclass,
+{
+    register_dataclass_with_descriptors_in::<T>(
+        Some(registry),
+        class,
+        data_fields,
+        meta_fields,
+        drop_fields,
+        None,
+    )
+}
+fn register_dataclass_with_descriptors_in<T>(
+    registry: Option<&PyTreeRegistry>,
+    class: ClassToken,
+    data_fields: Option<&[&str]>,
+    meta_fields: Option<&[&str]>,
+    drop_fields: &[&str],
+    descriptors: Option<&'static [PyTreeDataclassField]>,
+) -> Result<ClassToken, SourceError>
+where
+    T: PyTreeDataclass,
+{
+    let descriptors = descriptors.or_else(dataclass_metadata::<T>);
+    let (data_fields, meta_fields): (Vec<&str>, Vec<&str>) = match (data_fields, meta_fields) {
+        (Some(data), Some(meta)) => (data.to_vec(), meta.to_vec()),
+        (Some(_), None) | (None, Some(_)) => {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!(
+                    "register_dataclass: data_fields and meta_fields must both be specified when either is specified. Got data_fields={} meta_fields={}.",
+                    python_repr_optional_field_list(data_fields),
+                    python_repr_optional_field_list(meta_fields)
+                ),
+            ));
+        }
+        (None, None) => {
+            let descriptors = descriptors.ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    format!(
+                        "register_dataclass: data_fields and meta_fields are required when nodetype is not a dataclass. Got nodetype={}.",
+                        python_repr_class(class.descriptor().display_name())
+                    ),
+                )
+            })?;
+            let data = descriptors
+                .iter()
+                .filter(|field| !field.static_ && !drop_fields.contains(&field.name))
+                .map(|field| field.name)
+                .collect();
+            let meta = descriptors
+                .iter()
+                .filter(|field| field.static_ && !drop_fields.contains(&field.name))
+                .map(|field| field.name)
+                .collect();
+            (data, meta)
+        }
+    };
+
+    if let Some(descriptors) = descriptors {
+        let init_fields: BTreeSet<&str> = descriptors
+            .iter()
+            .filter(|field| field.init && !drop_fields.contains(&field.name))
+            .map(|field| field.name)
+            .collect();
+        let registered_fields: BTreeSet<&str> = data_fields
+            .iter()
+            .chain(meta_fields.iter())
+            .copied()
+            .collect();
+        if registered_fields != init_fields {
+            let missing: BTreeSet<&str> = init_fields
+                .difference(&registered_fields)
+                .copied()
+                .collect();
+            let unexpected: BTreeSet<&str> = registered_fields
+                .difference(&init_fields)
+                .copied()
+                .collect();
+            let mut message = "data_fields and meta_fields must include all dataclass fields with ``init=True`` and only them.".to_owned();
+            if !missing.is_empty() {
+                message.push_str(&format!(
+                    " Missing fields: {}. Add them to drop_fields to suppress this error.",
+                    python_repr_field_set(&missing)
+                ));
+            }
+            if !unexpected.is_empty() {
+                message.push_str(&format!(
+                    " Unexpected fields: {}.",
+                    python_repr_field_set(&unexpected)
+                ));
+            }
+            return Err(SourceError::new(SourceErrorClass::ValueError, message));
+        }
+    }
+
+    let overlap: BTreeSet<&str> = data_fields
+        .iter()
+        .copied()
+        .collect::<BTreeSet<_>>()
+        .intersection(&meta_fields.iter().copied().collect())
+        .copied()
+        .collect();
+    if !overlap.is_empty() {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "data_fields and meta_fields must not overlap. Overlapping fields: {}.",
+                python_repr_field_set(&overlap)
+            ),
+        ));
+    }
+
+    let data_fields: Vec<String> = data_fields
+        .iter()
+        .map(|field| (*field).to_owned())
+        .collect();
+    let meta_fields: Vec<String> = meta_fields
+        .iter()
+        .map(|field| (*field).to_owned())
+        .collect();
+    let flatten_data_fields = data_fields.clone();
+    let flatten_meta_fields = meta_fields.clone();
+    let flatten: FlattenFn = Arc::new(move |value| {
+        let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "pytree dataclass type mismatch",
+            )
+        })?;
+        let mut children = Vec::with_capacity(flatten_data_fields.len());
+        for field in &flatten_data_fields {
+            match typed.dataclass_get_field(field)? {
+                PyTreeDataclassFieldValue::Data(child) => children.push(child),
+                PyTreeDataclassFieldValue::Meta(_) => {
+                    return Err(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        format!("dataclass field `{field}` is not a data field"),
+                    ));
+                }
+            }
+        }
+        let mut meta = Vec::with_capacity(flatten_meta_fields.len());
+        for field in &flatten_meta_fields {
+            match typed.dataclass_get_field(field)? {
+                PyTreeDataclassFieldValue::Meta(value) => meta.push((field.clone(), value)),
+                PyTreeDataclassFieldValue::Data(_) => {
+                    return Err(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        format!("dataclass field `{field}` is not a metadata field"),
+                    ));
+                }
+            }
+        }
+        Ok((children, PyTreeAuxValue::new(PyTreeDataclassAux { meta })))
+    });
+    let full_meta_fields = meta_fields.clone();
+    let full_data_fields = data_fields.clone();
+    let flatten_full: FlattenFn = Arc::new(move |value| {
+        let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "pytree dataclass type mismatch",
+            )
+        })?;
+        let mut meta = Vec::with_capacity(full_meta_fields.len());
+        for field in &full_meta_fields {
+            match typed.dataclass_get_field(field)? {
+                PyTreeDataclassFieldValue::Meta(value) => meta.push((field.clone(), value)),
+                PyTreeDataclassFieldValue::Data(_) => {
+                    return Err(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        format!("dataclass field `{field}` is not a metadata field"),
+                    ));
+                }
+            }
+        }
+        let mut children = Vec::with_capacity(full_data_fields.len());
+        for field in &full_data_fields {
+            match typed.dataclass_get_field(field)? {
+                PyTreeDataclassFieldValue::Data(child) => children.push(child),
+                PyTreeDataclassFieldValue::Meta(_) => {
+                    return Err(SourceError::new(
+                        SourceErrorClass::TypeError,
+                        format!("dataclass field `{field}` is not a data field"),
+                    ));
+                }
+            }
+        }
+        Ok((children, PyTreeAuxValue::new(PyTreeDataclassAux { meta })))
+    });
+    let callback_meta_fields = meta_fields.clone();
+    let dataclass_meta: DataclassMetaFn = Arc::new(move |value| {
+        let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "pytree dataclass type mismatch",
+            )
+        })?;
+        let mut meta = Vec::with_capacity(callback_meta_fields.len());
+        for field in &callback_meta_fields {
+            let PyTreeDataclassFieldValue::Meta(value) = typed.dataclass_get_field(field)? else {
+                return Err(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    format!("dataclass field `{field}` is not a metadata field"),
+                ));
+            };
+            meta.push((field.clone(), value));
+        }
+        Ok(PyTreeAuxValue::new(PyTreeDataclassAux { meta }))
+    });
+    let callback_data_fields = data_fields.clone();
+    let dataclass_data: DataclassDataFn = Arc::new(move |value, index| {
+        let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "pytree dataclass type mismatch",
+            )
+        })?;
+        let field = callback_data_fields.get(index).ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::IndexError,
+                "dataclass data field index out of range",
+            )
+        })?;
+        let PyTreeDataclassFieldValue::Data(child) = typed.dataclass_get_field(field)? else {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("dataclass field `{field}` is not a data field"),
+            ));
+        };
+        Ok(child)
+    });
+    let unflatten_meta_fields = meta_fields.clone();
+    let unflatten_data_fields = data_fields.clone();
+    let unflatten: UnflattenFn = Arc::new(move |aux, children| {
+        let dataclass_aux = aux.downcast_ref::<PyTreeDataclassAux>().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "pytree dataclass metadata mismatch",
+            )
+        })?;
+        if children.len() != unflatten_data_fields.len() {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "dataclass expected {} data fields, got {}",
+                    unflatten_data_fields.len(),
+                    children.len()
+                ),
+            ));
+        }
+        if dataclass_aux.meta.len() != unflatten_meta_fields.len() {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "dataclass expected {} metadata fields, got {}",
+                    unflatten_meta_fields.len(),
+                    dataclass_aux.meta.len()
+                ),
+            ));
+        }
+        let mut fields = Vec::with_capacity(unflatten_meta_fields.len() + children.len());
+        for (expected, (name, value)) in unflatten_meta_fields.iter().zip(&dataclass_aux.meta) {
+            if expected != name {
+                return Err(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    format!(
+                        "dataclass metadata field mismatch: expected `{expected}`, got `{name}`"
+                    ),
+                ));
+            }
+            fields.push((name.clone(), PyTreeDataclassFieldValue::Meta(value.clone())));
+        }
+        for (name, child) in unflatten_data_fields.iter().zip(children) {
+            fields.push((name.clone(), PyTreeDataclassFieldValue::Data(child)));
+        }
+        Ok(Arc::new(T::dataclass_construct(fields)?) as PyTreeValue)
+    });
+    register_pytree_node_kind(
+        TypeId::of::<T>(),
+        class.descriptor().display_name().to_owned(),
+        flatten,
+        Some(flatten_full),
+        unflatten,
+        None,
+        Some(dataclass_meta),
+        Some(dataclass_data),
+        Some(Arc::from(data_fields.clone())),
+        data_fields.len(),
+        true,
+        registry,
+    )?;
+    Ok(class)
 }
 pub fn register_pytree_node_class<T>(class: ClassToken) -> Result<ClassToken, SourceError>
 where

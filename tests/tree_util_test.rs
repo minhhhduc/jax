@@ -1,6 +1,6 @@
 use std::any::TypeId;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::{Arc, LazyLock, Mutex};
 
 use indexmap::IndexMap;
 use jax::_src::core::{JaxprTuple, SourceError, SourceErrorClass};
@@ -10,17 +10,21 @@ use jax::_src::tree_util::{EqualityError, equality_errors, equality_errors_pytre
 use jax::tree;
 use jax::tree_util::{
     DictKey, FlattenedIndexKey, GetAttrKey, KeyEntry, KeyLeafPair, PlainFlattenMethod,
-    PyTreeAuxValue, PyTreeDict, PyTreeKeyPaths, PyTreeList, PyTreeNodeClass, PyTreeTuple,
-    PyTreeValue, PyTreeWithKeysClass, SequenceKey, all_leaves,
+    PyTreeAuxValue, PyTreeDataclass, PyTreeDataclassAux, PyTreeDataclassField,
+    PyTreeDataclassFieldValue, PyTreeDict, PyTreeKeyPaths, PyTreeList, PyTreeNodeClass,
+    PyTreeTuple, PyTreeValue, PyTreeWithKeysClass, SequenceKey, all_leaves,
     broadcast_flattened_prefix_with_treedef, default_registry, flatten_one_level,
     flatten_one_level_with_keys, is_tree_node, keystr, none_leaf_registry, pytree_none,
-    register_pytree_node, register_pytree_node_class, register_pytree_with_keys,
-    register_pytree_with_keys_class, register_static, tracing_registry, tree_all, tree_broadcast,
-    tree_flatten, tree_flatten_with_path, tree_leaves, tree_leaves_checked, tree_leaves_with_path,
-    tree_map, tree_map_with_path, tree_reduce, tree_reduce_associative, tree_structure,
-    tree_transpose, tree_unflatten, treedef_children, treedef_is_leaf, treedef_is_strict_leaf,
-    treedef_tuple,
+    register_dataclass, register_dataclass_with_fields, register_pytree_node,
+    register_pytree_node_class, register_pytree_with_keys, register_pytree_with_keys_class,
+    register_static, tracing_registry, tree_all, tree_broadcast, tree_flatten,
+    tree_flatten_with_path, tree_leaves, tree_leaves_checked, tree_leaves_with_path, tree_map,
+    tree_map_with_path, tree_reduce, tree_reduce_associative, tree_structure, tree_transpose,
+    tree_unflatten, treedef_children, treedef_is_leaf, treedef_is_strict_leaf, treedef_tuple,
 };
+
+static OPTION_DATACLASS_EVENTS: LazyLock<Mutex<Vec<&'static str>>> =
+    LazyLock::new(|| Mutex::new(Vec::new()));
 
 fn val<T: Send + Sync + 'static>(v: T) -> PyTreeValue {
     Arc::new(v)
@@ -711,6 +715,321 @@ impl PyTreeWithKeysClass for ErrorKeyedClass {
         unreachable!()
     }
 }
+#[jax::_src::core::dataclass(init = preserve)]
+struct GeneratedDataclassMetadata {
+    value: i32,
+    #[dataclass(static_field)]
+    tag: bool,
+    #[dataclass(init = false)]
+    cache: i32,
+}
+struct RegisteredDataclass {
+    value: PyTreeValue,
+    meta: i32,
+    dropped: bool,
+}
+
+impl PyTreeNodeClass for RegisteredDataclass {
+    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+        Ok((
+            vec![Arc::clone(&self.value)],
+            PyTreeAuxValue::new((self.meta, self.dropped)),
+        ))
+    }
+
+    fn tree_unflatten(
+        aux_data: &PyTreeAuxValue,
+        children: Vec<PyTreeValue>,
+    ) -> Result<Self, SourceError> {
+        let (meta, dropped) = *aux_data.downcast_ref::<(i32, bool)>().ok_or_else(|| {
+            SourceError::new(SourceErrorClass::TypeError, "dataclass metadata mismatch")
+        })?;
+        Ok(Self {
+            value: Arc::clone(children.first().ok_or_else(|| {
+                SourceError::new(SourceErrorClass::ValueError, "dataclass child missing")
+            })?),
+            meta,
+            dropped,
+        })
+    }
+}
+
+impl PyTreeDataclass for RegisteredDataclass {
+    const DATA_FIELDS: Option<&'static [&'static str]> = None;
+    const META_FIELDS: Option<&'static [&'static str]> = None;
+    const DATACLASS_FIELDS: Option<&'static [PyTreeDataclassField]> = Some(&[
+        PyTreeDataclassField::new("value", true, false),
+        PyTreeDataclassField::new("meta", true, true),
+        PyTreeDataclassField::new("dropped", true, false),
+    ]);
+    const DROP_FIELDS: &'static [&'static str] = &["dropped"];
+
+    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+        match name {
+            "value" => Ok(PyTreeDataclassFieldValue::Data(Arc::clone(&self.value))),
+            "meta" => Ok(PyTreeDataclassFieldValue::Meta(PyTreeAuxValue::new(
+                self.meta,
+            ))),
+            "dropped" => Ok(PyTreeDataclassFieldValue::Meta(PyTreeAuxValue::new(
+                self.dropped,
+            ))),
+            _ => Err(SourceError::new(
+                SourceErrorClass::AttributeError,
+                format!("unknown dataclass field `{name}`"),
+            )),
+        }
+    }
+
+    fn dataclass_construct(
+        fields: Vec<(String, PyTreeDataclassFieldValue)>,
+    ) -> Result<Self, SourceError> {
+        if fields.len() != 2 {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "dataclass constructor received unexpected fields",
+            ));
+        }
+        let mut fields = fields.into_iter();
+        let (meta_name, meta_value) = fields.next().unwrap();
+        let meta = match (meta_name.as_str(), meta_value) {
+            ("meta", PyTreeDataclassFieldValue::Meta(value)) => {
+                *value.downcast_ref::<i32>().ok_or_else(|| {
+                    SourceError::new(SourceErrorClass::TypeError, "meta type mismatch")
+                })?
+            }
+            _ => {
+                return Err(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "meta field mismatch",
+                ));
+            }
+        };
+        let (data_name, data_value) = fields.next().unwrap();
+        let value = match (data_name.as_str(), data_value) {
+            ("value", PyTreeDataclassFieldValue::Data(value)) => value,
+            _ => {
+                return Err(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "data field mismatch",
+                ));
+            }
+        };
+        Ok(Self {
+            value,
+            meta,
+            dropped: false,
+        })
+    }
+}
+
+struct BangDataclass(RegisteredDataclass);
+
+impl PyTreeNodeClass for BangDataclass {
+    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+        self.0.tree_flatten()
+    }
+
+    fn tree_unflatten(
+        aux_data: &PyTreeAuxValue,
+        children: Vec<PyTreeValue>,
+    ) -> Result<Self, SourceError> {
+        Ok(Self(RegisteredDataclass::tree_unflatten(
+            aux_data, children,
+        )?))
+    }
+}
+
+impl PyTreeDataclass for BangDataclass {
+    const DATA_FIELDS: Option<&'static [&'static str]> = None;
+    const META_FIELDS: Option<&'static [&'static str]> = None;
+    const DATACLASS_FIELDS: Option<&'static [PyTreeDataclassField]> = Some(&[
+        PyTreeDataclassField::new("value", true, false),
+        PyTreeDataclassField::new("meta", true, true),
+        PyTreeDataclassField::new("dropped", true, false),
+    ]);
+    const DROP_FIELDS: &'static [&'static str] = &["dropped"];
+
+    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+        self.0.dataclass_get_field(name)
+    }
+
+    fn dataclass_construct(
+        fields: Vec<(String, PyTreeDataclassFieldValue)>,
+    ) -> Result<Self, SourceError> {
+        Ok(Self(RegisteredDataclass::dataclass_construct(fields)?))
+    }
+}
+struct DescriptorDataclass;
+
+impl PyTreeDataclass for DescriptorDataclass {
+    const DATACLASS_FIELDS: Option<&'static [PyTreeDataclassField]> = Some(&[
+        PyTreeDataclassField::new("x", true, false),
+        PyTreeDataclassField::new("meta", true, true),
+        PyTreeDataclassField::new("drop", true, false),
+    ]);
+
+    fn dataclass_get_field(&self, _name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::AttributeError,
+            "descriptor test does not flatten",
+        ))
+    }
+
+    fn dataclass_construct(
+        _fields: Vec<(String, PyTreeDataclassFieldValue)>,
+    ) -> Result<Self, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "descriptor test does not construct",
+        ))
+    }
+}
+
+struct BangOptionDataclass;
+
+impl PyTreeDataclass for BangOptionDataclass {
+    fn dataclass_get_field(&self, _name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::AttributeError,
+            "not flattened",
+        ))
+    }
+
+    fn dataclass_construct(
+        _fields: Vec<(String, PyTreeDataclassFieldValue)>,
+    ) -> Result<Self, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "not constructed",
+        ))
+    }
+}
+#[jax::_src::tree_util::register_dataclass(
+    data_fields = ["x"],
+    meta_fields = ["meta"],
+)]
+struct OptionAttributedDataclass {
+    x: PyTreeValue,
+    meta: i32,
+}
+
+impl PyTreeDataclass for OptionAttributedDataclass {
+    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+        match name {
+            "x" => {
+                OPTION_DATACLASS_EVENTS.lock().unwrap().push("x");
+                Ok(PyTreeDataclassFieldValue::Data(Arc::clone(&self.x)))
+            }
+            "meta" => {
+                OPTION_DATACLASS_EVENTS.lock().unwrap().push("meta");
+                Ok(PyTreeDataclassFieldValue::Meta(PyTreeAuxValue::new(
+                    self.meta,
+                )))
+            }
+            _ => Err(SourceError::new(
+                SourceErrorClass::AttributeError,
+                "unknown option field",
+            )),
+        }
+    }
+
+    fn dataclass_construct(
+        fields: Vec<(String, PyTreeDataclassFieldValue)>,
+    ) -> Result<Self, SourceError> {
+        let (meta_name, meta_value) = fields.first().ok_or_else(|| {
+            SourceError::new(SourceErrorClass::TypeError, "missing option metadata")
+        })?;
+        let meta = if meta_name == "meta" {
+            let PyTreeDataclassFieldValue::Meta(value) = meta_value else {
+                return Err(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "bad option metadata",
+                ));
+            };
+            *value.downcast_ref::<i32>().ok_or_else(|| {
+                SourceError::new(SourceErrorClass::TypeError, "bad option metadata")
+            })?
+        } else {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "bad option field order",
+            ));
+        };
+        let (data_name, data_value) = fields
+            .get(1)
+            .ok_or_else(|| SourceError::new(SourceErrorClass::TypeError, "missing option data"))?;
+        if data_name != "x" {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "bad option data order",
+            ));
+        }
+        let x = match data_value {
+            PyTreeDataclassFieldValue::Data(value) => Arc::clone(value),
+            PyTreeDataclassFieldValue::Meta(_) => {
+                return Err(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "bad option data",
+                ));
+            }
+        };
+        Ok(Self { x, meta })
+    }
+}
+struct UndescribedDataclass;
+
+impl PyTreeDataclass for UndescribedDataclass {
+    fn dataclass_get_field(&self, _name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::AttributeError,
+            "not used",
+        ))
+    }
+
+    fn dataclass_construct(
+        _fields: Vec<(String, PyTreeDataclassFieldValue)>,
+    ) -> Result<Self, SourceError> {
+        Err(SourceError::new(SourceErrorClass::TypeError, "not used"))
+    }
+}
+#[jax::_src::tree_util::register_dataclass]
+struct AttributedDataclass(RegisteredDataclass);
+
+impl PyTreeNodeClass for AttributedDataclass {
+    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+        self.0.tree_flatten()
+    }
+
+    fn tree_unflatten(
+        aux_data: &PyTreeAuxValue,
+        children: Vec<PyTreeValue>,
+    ) -> Result<Self, SourceError> {
+        Ok(Self(RegisteredDataclass::tree_unflatten(
+            aux_data, children,
+        )?))
+    }
+}
+
+impl PyTreeDataclass for AttributedDataclass {
+    const DATA_FIELDS: Option<&'static [&'static str]> = None;
+    const META_FIELDS: Option<&'static [&'static str]> = None;
+    const DATACLASS_FIELDS: Option<&'static [PyTreeDataclassField]> = Some(&[
+        PyTreeDataclassField::new("value", true, false),
+        PyTreeDataclassField::new("meta", true, true),
+        PyTreeDataclassField::new("dropped", true, false),
+    ]);
+    const DROP_FIELDS: &'static [&'static str] = &["dropped"];
+
+    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+        self.0.dataclass_get_field(name)
+    }
+
+    fn dataclass_construct(
+        fields: Vec<(String, PyTreeDataclassFieldValue)>,
+    ) -> Result<Self, SourceError> {
+        Ok(Self(RegisteredDataclass::dataclass_construct(fields)?))
+    }
+}
 #[jax::_src::tree_util::register_pytree_with_keys_class]
 struct AttributedKeyedClass(i32);
 
@@ -759,6 +1078,163 @@ impl PyTreeNodeClass for AttributedClassNode {
 
 #[test]
 fn class_registration_function_macro_attribute_and_duplicate_semantics() {
+    assert_eq!(
+        GeneratedDataclassMetadata::__PYTREE_DATACLASS_FIELDS,
+        &[
+            PyTreeDataclassField::new("value", true, false),
+            PyTreeDataclassField::new("tag", true, true),
+            PyTreeDataclassField::new("cache", false, false),
+        ]
+    );
+    let one_missing = register_dataclass_with_fields::<DescriptorDataclass>(
+        ClassToken::native::<DescriptorDataclass>(),
+        Some(&["x"]),
+        None,
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(one_missing.class, SourceErrorClass::TypeError);
+    assert_eq!(
+        one_missing.message,
+        "register_dataclass: data_fields and meta_fields must both be specified when either is specified. Got data_fields=['x'] meta_fields=None."
+    );
+    let missing_init = register_dataclass_with_fields::<DescriptorDataclass>(
+        ClassToken::native::<DescriptorDataclass>(),
+        Some(&["x"]),
+        Some(&["meta"]),
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(missing_init.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        missing_init.message,
+        "data_fields and meta_fields must include all dataclass fields with ``init=True`` and only them. Missing fields: {'drop'}. Add them to drop_fields to suppress this error."
+    );
+    let unexpected_init = register_dataclass_with_fields::<DescriptorDataclass>(
+        ClassToken::native::<DescriptorDataclass>(),
+        Some(&["x", "extra"]),
+        Some(&["meta"]),
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(unexpected_init.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        unexpected_init.message,
+        "data_fields and meta_fields must include all dataclass fields with ``init=True`` and only them. Missing fields: {'drop'}. Add them to drop_fields to suppress this error. Unexpected fields: {'extra'}."
+    );
+    register_dataclass_with_fields::<DescriptorDataclass>(
+        ClassToken::native::<DescriptorDataclass>(),
+        Some(&["x"]),
+        Some(&["meta"]),
+        &["drop"],
+    )
+    .unwrap();
+    let overlap = register_dataclass_with_fields::<UndescribedDataclass>(
+        ClassToken::native::<UndescribedDataclass>(),
+        Some(&["same"]),
+        Some(&["same"]),
+        &[],
+    )
+    .unwrap_err();
+    assert_eq!(overlap.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        overlap.message,
+        "data_fields and meta_fields must not overlap. Overlapping fields: {'same'}."
+    );
+    register_dataclass_with_fields::<UndescribedDataclass>(
+        ClassToken::native::<UndescribedDataclass>(),
+        Some(&[""]),
+        Some(&["meta"]),
+        &[],
+    )
+    .unwrap();
+    OPTION_DATACLASS_EVENTS.lock().unwrap().clear();
+    jax::macros::_src::tree_util::register_dataclass!(
+        BangOptionDataclass,
+        ClassToken::native::<BangOptionDataclass>(),
+        Some(&["x"]),
+        Some(&["meta"]),
+        &[],
+    )
+    .unwrap();
+    let option_value = val(OptionAttributedDataclass {
+        x: val(13_i32),
+        meta: 17,
+    });
+    let (option_children, option_aux) = flatten_one_level(&option_value).unwrap();
+    assert_eq!(as_i32(&option_children[0]), 13);
+    assert_eq!(
+        option_aux
+            .downcast_ref::<PyTreeDataclassAux>()
+            .unwrap()
+            .meta
+            .len(),
+        1
+    );
+    assert_eq!(*OPTION_DATACLASS_EVENTS.lock().unwrap(), ["x", "meta"]);
+    OPTION_DATACLASS_EVENTS.lock().unwrap().clear();
+    tree_flatten(&option_value, None).unwrap();
+    assert_eq!(*OPTION_DATACLASS_EVENTS.lock().unwrap(), ["meta", "x"]);
+    let dataclass_token = ClassToken::native::<RegisteredDataclass>();
+    assert_eq!(
+        register_dataclass::<RegisteredDataclass>(dataclass_token).unwrap(),
+        dataclass_token
+    );
+    let dataclass_value = val(RegisteredDataclass {
+        value: val(7_i32),
+        meta: 11,
+        dropped: true,
+    });
+    let (dataclass_children, dataclass_aux) = flatten_one_level(&dataclass_value).unwrap();
+    assert_eq!(as_i32(&dataclass_children[0]), 7);
+    assert_eq!(
+        dataclass_aux
+            .downcast_ref::<PyTreeDataclassAux>()
+            .map(|aux| {
+                aux.meta.first().and_then(|(name, value)| {
+                    value.downcast_ref::<i32>().map(|v| (name.as_str(), *v))
+                })
+            }),
+        Some(Some(("meta", 11))),
+    );
+    let dataclass_rebuilt = tree_unflatten(
+        &tree_structure(&dataclass_value, None).unwrap(),
+        dataclass_children,
+    )
+    .unwrap();
+    let rebuilt_dataclass = (&*dataclass_rebuilt as &dyn std::any::Any)
+        .downcast_ref::<RegisteredDataclass>()
+        .unwrap();
+    assert!(!rebuilt_dataclass.dropped);
+    assert_eq!(
+        as_i32(&flatten_one_level(&dataclass_rebuilt).unwrap().0[0]),
+        7
+    );
+
+    jax::macros::_src::tree_util::register_dataclass!(
+        BangDataclass,
+        ClassToken::native::<BangDataclass>(),
+    )
+    .unwrap();
+    let attributed_dataclass = val(AttributedDataclass(RegisteredDataclass {
+        value: val(8_i32),
+        meta: 12,
+        dropped: false,
+    }));
+    assert_eq!(
+        as_i32(&flatten_one_level(&attributed_dataclass).unwrap().0[0]),
+        8
+    );
+    let duplicate_dataclass =
+        register_dataclass::<RegisteredDataclass>(dataclass_token).unwrap_err();
+    assert_eq!(duplicate_dataclass.class, SourceErrorClass::ValueError);
+    assert_eq!(
+        duplicate_dataclass.message,
+        format!(
+            "Duplicate custom dataclass PyTreeDef type registration for {}.",
+            std::any::type_name::<RegisteredDataclass>()
+        )
+    );
     let node_token = ClassToken::native::<RegisteredClassNode>();
     assert_eq!(
         register_pytree_node_class::<RegisteredClassNode>(node_token).unwrap(),
