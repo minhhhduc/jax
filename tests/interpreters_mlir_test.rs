@@ -120,3 +120,64 @@ fn unsupported_primitive_returns_error() {
     .unwrap();
     assert!(lower_jaxpr_to_stablehlo("bad", &jaxpr).is_err());
 }
+
+#[test]
+fn lowers_dot_general_and_iota_to_stablehlo() {
+    let a_aval = AbstractValueRef::new(shaped(&[2, 3], DType::Float32));
+    let b_aval = AbstractValueRef::new(shaped(&[3, 4], DType::Float32));
+    let out_aval = AbstractValueRef::new(shaped(&[2, 4], DType::Float32));
+    let a = Var::new(a_aval);
+    let b = Var::new(b_aval);
+    let out = Var::new(out_aval);
+    let dot_eqn = eqn(vec![Atom::Var(a.clone()), Atom::Var(b.clone())], vec![out.clone()], "dot_general");
+    let dot_jaxpr = Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![a, b],
+        vec![Atom::Var(out)],
+        vec![dot_eqn],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let dot_mlir = lower_jaxpr_to_stablehlo("dot_fn", &dot_jaxpr).unwrap();
+    assert!(
+        dot_mlir.contains("stablehlo.dot %arg0, %arg1 : (tensor<2x3xf32>, tensor<3x4xf32>) -> tensor<2x4xf32>"),
+        "{dot_mlir}"
+    );
+
+    let iota_out = Var::new(AbstractValueRef::new(shaped(&[5], DType::Int32)));
+    let params = JaxprParams::default();
+    params
+        .write()
+        .unwrap()
+        .insert("dimension".to_owned(), std::sync::Arc::new(0i64));
+    let iota_eqn = new_jaxpr_eqn(
+        vec![],
+        vec![iota_out.clone()],
+        primitive_ref(&primitive("iota")),
+        params,
+        Effects::new(),
+        Some(new_source_info()),
+        JaxprEqnContext::new(&Ctx).unwrap(),
+    );
+    let iota_jaxpr = Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![],
+        vec![Atom::Var(iota_out)],
+        vec![iota_eqn],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let iota_mlir = lower_jaxpr_to_stablehlo("iota_fn", &iota_jaxpr).unwrap();
+    assert!(
+        iota_mlir.contains("stablehlo.iota dim = 0 : tensor<5xi32>"),
+        "{iota_mlir}"
+    );
+}
