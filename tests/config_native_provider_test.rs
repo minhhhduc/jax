@@ -24,9 +24,10 @@ use jax::_src::config::{
     optional_bool_state, optional_enum_state_value, optional_enum_state_values,
     optional_enum_string_state_parser, optional_string_state, optional_string_state_parser,
     optional_string_state_value, parse_bool_value, register_additional_states_from,
-    register_compilation_cache_states_from, register_error_checking_states_from,
-    register_initial_states_from, register_prng_states_from, register_runtime_states_from,
-    string_flag, string_state, string_state_parser,
+    register_compilation_cache_states_from, register_compiler_memory_runtime_states_from,
+    register_error_checking_states_from, register_initial_states_from, register_numpy_states_from,
+    register_prng_states_from, register_runtime_states_from, string_flag, string_state,
+    string_state_parser,
 };
 use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
@@ -2148,6 +2149,174 @@ fn native_error_and_runtime_state_groups_preserve_order_metadata_and_errors() {
     assert!(
         macro_states
             .allow_f16_reductions
+            .typed_value::<bool>()
+            .unwrap()
+    );
+}
+
+#[test]
+fn native_numpy_states_preserve_optional_precision_and_metadata() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let config = Config::new(provider);
+    let states = register_numpy_states_from(&config, |name| {
+        (name == "JAX_DEFAULT_MATMUL_PRECISION").then(|| "high".to_owned())
+    })
+    .expect("NumPy states should register");
+    assert_eq!(
+        states.numpy_rank_promotion.typed_value::<String>().unwrap(),
+        "allow"
+    );
+    assert!(states.auto_pcast.typed_value::<bool>().unwrap());
+    assert_eq!(
+        states
+            .default_matmul_precision
+            .typed_value::<String>()
+            .unwrap(),
+        "high"
+    );
+    assert_eq!(
+        config.jit_config_names().unwrap(),
+        [
+            "jax_numpy_rank_promotion",
+            "jax_auto_pcast",
+            "jax_default_matmul_precision",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        config.trace_context_names().unwrap(),
+        config.jit_config_names().unwrap()
+    );
+    assert!(config.jaxpr_eqn_ctx_names().unwrap().is_empty());
+
+    let none_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let none_config = Config::new(Arc::clone(&none_provider));
+    let none_states = register_numpy_states_from(&none_config, |_| None)
+        .expect("optional precision default should register");
+    assert!(none_provider.is_none(&none_states.default_matmul_precision.value().unwrap()));
+
+    let macro_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let macro_config = Config::new(macro_provider);
+    let macro_states =
+        jax::macros::_src::config::register_numpy_states_from!(&macro_config, |_| None,)
+            .expect("NumPy macro should forward to shared registration");
+    assert!(macro_states.auto_pcast.typed_value::<bool>().unwrap());
+}
+
+#[test]
+fn native_compiler_memory_runtime_states_preserve_flags_and_order() {
+    let provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let config = Config::new(provider);
+    let states = register_compiler_memory_runtime_states_from(&config, |name| {
+        Some(
+            match name {
+                "JAX_USE_SHARDY_PARTITIONER" => "false",
+                "JAX_USE_MAGMA" => "on",
+                "JAX_OPTIMIZATION_LEVEL" => "O3",
+                "JAX_CPU_COLLECTIVES_IMPLEMENTATION" => "mpi",
+                "JAX_RANDOM_NORMAL_MODE" => "high",
+                "JAX_DUMP_IR_TO" => "out/ir",
+                "JAX_INCLUDE_DEBUG_INFO_IN_DUMPS" => "false",
+                "JAX_PALLAS_VERBOSE_ERRORS" => "true",
+                "JAX_PALLAS_AUTO_ASSIGN_COLLECTIVE_IDS_LIMIT" => "7",
+                "JAX_MTLS_CERT_FILE" => "cert.pem",
+                "JAX_ACCURATE_ERF_INV" => "false",
+                "JAX_PARTITIONING" => "true",
+                _ => return None,
+            }
+            .to_owned(),
+        )
+    })
+    .expect("compiler and runtime states should register");
+    assert!(!states.use_shardy_partitioner.typed_value::<bool>().unwrap());
+    assert_eq!(states.gpu_use_magma.typed_value::<String>().unwrap(), "on");
+    assert_eq!(
+        states.optimization_level.typed_value::<String>().unwrap(),
+        "O3"
+    );
+    assert_eq!(
+        states
+            .cpu_collectives_implementation
+            .typed_value::<String>()
+            .unwrap(),
+        "mpi"
+    );
+    assert_eq!(
+        states.random_normal_mode.typed_value::<String>().unwrap(),
+        "high"
+    );
+    assert_eq!(
+        String::try_from((*states.jax_dump_ir_to.value()).clone()).unwrap(),
+        "out/ir"
+    );
+    assert!(!bool::try_from((*states.jax_include_debug_info_in_dumps.value()).clone()).unwrap());
+    assert!(bool::try_from((*states.jax_pallas_verbose_errors.value()).clone()).unwrap());
+    assert_eq!(
+        states
+            .jax_pallas_auto_assign_collective_ids_limit
+            .typed_value::<BigInt>()
+            .unwrap(),
+        BigInt::from(7)
+    );
+    assert_eq!(
+        states.mtls_cert_file.typed_value::<String>().unwrap(),
+        "cert.pem"
+    );
+    assert!(!states.jax_accurate_erf_inv.typed_value::<bool>().unwrap());
+    assert!(states.jax_partitioning.typed_value::<bool>().unwrap());
+    assert_eq!(
+        config.jit_config_names().unwrap(),
+        [
+            "jax_optimization_level",
+            "jax_memory_fitting_level",
+            "jax_high_dynamic_range_gumbel",
+            "jax_random_normal_mode",
+            "jax_legacy_random_uniform",
+            "jax_pallas_enable_debug_checks",
+            "jax_pallas_auto_assign_collective_ids",
+            "jax_pallas_auto_assign_collective_ids_limit",
+            "jax_accurate_erf_inv",
+            "jax_tanh_sech_jvp",
+            "jax_accurate_logistic",
+            "jax_accurate_default_erfc",
+            "jax_partitioning",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        config.jaxpr_eqn_ctx_names().unwrap(),
+        vec!["jax_partitioning".to_owned()]
+    );
+
+    let macro_provider = Arc::new(
+        ConfigNativeProvider::open(build_fixture_library())
+            .expect("load the isolated native config provider"),
+    );
+    let macro_config = Config::new(macro_provider);
+    let macro_states = jax::macros::_src::config::register_compiler_memory_runtime_states_from!(
+        &macro_config,
+        |_| None,
+    )
+    .expect("compiler/runtime macro should forward to shared registration");
+    assert!(
+        macro_states
+            .jax_mosaic_unzip_debug_locations
             .typed_value::<bool>()
             .unwrap()
     );

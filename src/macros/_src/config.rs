@@ -334,6 +334,26 @@ macro_rules! register_error_checking_states_from {
 }
 
 #[macro_export]
+macro_rules! register_numpy_states {
+    ($config:expr $(,)? ) => {{ $crate::_src::config::register_numpy_states($config) }};
+}
+
+#[macro_export]
+macro_rules! register_numpy_states_from {
+    ($config:expr, $lookup:expr $(,)? ) => {{ $crate::_src::config::register_numpy_states_from($config, $lookup) }};
+}
+
+#[macro_export]
+macro_rules! register_compiler_memory_runtime_states {
+    ($config:expr $(,)?) => {{ $crate::_src::config::register_compiler_memory_runtime_states($config) }};
+}
+
+#[macro_export]
+macro_rules! register_compiler_memory_runtime_states_from {
+    ($config:expr, $lookup:expr $(,)?) => {{ $crate::_src::config::register_compiler_memory_runtime_states_from($config, $lookup) }};
+}
+
+#[macro_export]
 macro_rules! register_runtime_states {
     ($config:expr $(,)?) => {{ $crate::_src::config::register_runtime_states($config) }};
 }
@@ -354,10 +374,12 @@ pub use crate::{
     optional_string_state_parser, optional_string_state_value, parse_bool_value, parse_enum_class,
     register_additional_states, register_additional_states_from, register_check_states,
     register_check_states_from, register_compilation_cache_states,
-    register_compilation_cache_states_from, register_debug_states, register_debug_states_from,
-    register_error_checking_states, register_error_checking_states_from, register_export_states,
-    register_export_states_from, register_initial_states, register_initial_states_from,
-    register_prng_states, register_prng_states_from, register_runtime_states,
-    register_runtime_states_from, string_flag, string_flag_with_hook, string_state,
-    string_state_parser,
+    register_compilation_cache_states_from, register_compiler_memory_runtime_states,
+    register_compiler_memory_runtime_states_from, register_debug_states,
+    register_debug_states_from, register_error_checking_states,
+    register_error_checking_states_from, register_export_states, register_export_states_from,
+    register_initial_states, register_initial_states_from, register_numpy_states,
+    register_numpy_states_from, register_prng_states, register_prng_states_from,
+    register_runtime_states, register_runtime_states_from, string_flag, string_flag_with_hook,
+    string_state, string_state_parser,
 };
