@@ -1,0 +1,57 @@
+use std::any::Any;
+use std::sync::Arc;
+
+use jax::_src::core::CoreIrValue;
+use jax::_src::host_array::{HostArray, HostStorage};
+use jax::nn;
+
+fn arr(data: Vec<f32>) -> CoreIrValue {
+    Arc::new(HostArray::from_vec_f32(data)) as CoreIrValue
+}
+
+fn data(value: &CoreIrValue) -> Vec<f32> {
+    let h = (&**value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    match h.storage() {
+        HostStorage::F32(v) => v.clone(),
+        other => panic!("expected f32 storage, got {other:?}"),
+    }
+}
+
+#[test]
+fn core_nn_activations_match_expected_values() {
+    let x = arr(vec![-2.0, 0.0, 2.0]);
+    assert_eq!(data(&nn::relu(&x).unwrap()), vec![0.0, 0.0, 2.0]);
+    assert_eq!(data(&nn::leaky_relu(&x, 0.1).unwrap()), vec![-0.2, 0.0, 2.0]);
+
+    let sig = data(&nn::sigmoid(&x).unwrap());
+    assert!((sig[1] - 0.5).abs() < 1e-6);
+    assert!((sig[0] + sig[2] - 1.0).abs() < 1e-6);
+
+    let lsig = data(&nn::log_sigmoid(&x).unwrap());
+    assert!((lsig[2].exp() - sig[2]).abs() < 1e-6);
+
+    let sp = data(&nn::softplus(&x).unwrap());
+    assert!((sp[1] - std::f32::consts::LN_2).abs() < 1e-6);
+
+    let si = data(&nn::silu(&x).unwrap());
+    assert!((si[2] - 2.0 * sig[2]).abs() < 1e-6);
+
+    let ge = data(&nn::gelu(&x, false).unwrap());
+    assert!((ge[1] - 0.0).abs() < 1e-6);
+    assert!(ge[2] > 1.9);
+
+    let probs = data(&nn::softmax(&arr(vec![1.0, 2.0, 3.0])).unwrap());
+    let sum: f32 = probs.iter().sum();
+    assert!((sum - 1.0).abs() < 1e-6);
+    assert!(probs[2] > probs[1] && probs[1] > probs[0]);
+
+    let lprobs = data(&nn::log_softmax(&arr(vec![1.0, 2.0, 3.0])).unwrap());
+    for (p, lp) in probs.iter().zip(lprobs.iter()) {
+        assert!((lp.exp() - p).abs() < 1e-6);
+    }
+
+    let e = data(&nn::elu(&arr(vec![-1.0, 0.0, 1.0]), 1.0).unwrap());
+    assert!((e[0] - ((-1.0f32).exp() - 1.0)).abs() < 1e-6);
+    assert_eq!(e[1], 0.0);
+    assert_eq!(e[2], 1.0);
+}

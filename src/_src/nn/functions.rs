@@ -29,6 +29,173 @@ pub fn log1mexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     jnp::where_(&below, &branch_low, &branch_high).map_err(source_error)
 }
 
+fn map_f64(x: &CoreIrValue, f: impl Fn(f64) -> f64) -> Result<CoreIrValue, SourceError> {
+    let host = (&**x as &dyn std::any::Any)
+        .downcast_ref::<crate::_src::host_array::HostArray>()
+        .ok_or_else(|| {
+            SourceError::new(
+                crate::_src::core::SourceErrorClass::TypeError,
+                "expected a host array",
+            )
+        })?;
+    let dtype = match host.dtype() {
+        crate::_src::dtypes::DType::Float64 => crate::_src::dtypes::DType::Float64,
+        _ => crate::_src::dtypes::DType::Float32,
+    };
+    let nums: Vec<crate::_src::host_array::Num> =
+        crate::_src::host_array::storage_to_nums(host.storage())
+            .into_iter()
+            .map(|n| crate::_src::host_array::Num::F(f(crate::_src::host_array::num_to_f64(n))))
+            .collect();
+    let out = crate::_src::host_array::HostArray::from_storage(
+        host.shape().to_vec(),
+        crate::_src::host_array::nums_to_storage(&nums, dtype),
+    )
+    .map_err(|e| {
+        SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            e.to_string(),
+        )
+    })?;
+    Ok(std::sync::Arc::new(out) as CoreIrValue)
+}
+
+/// Rectified linear unit: `max(x, 0)`.
+pub fn relu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| v.max(0.0))
+}
+
+/// Leaky ReLU: `x` if `x >= 0`, else `negative_slope * x`.
+pub fn leaky_relu(x: &CoreIrValue, negative_slope: f64) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| if v >= 0.0 { v } else { negative_slope * v })
+}
+
+/// Exponential linear unit: `x` if `x > 0`, else `alpha * (exp(x) - 1)`.
+pub fn elu(x: &CoreIrValue, alpha: f64) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| if v > 0.0 { v } else { alpha * v.exp_m1() })
+}
+
+/// Logistic sigmoid: `1 / (1 + exp(-x))`.
+pub fn sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| {
+        if v >= 0.0 {
+            1.0 / (1.0 + (-v).exp())
+        } else {
+            let e = v.exp();
+            e / (1.0 + e)
+        }
+    })
+}
+
+/// Stable `log(sigmoid(x))`.
+pub fn log_sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| {
+        if v >= 0.0 {
+            -(-v).exp().ln_1p()
+        } else {
+            v - v.exp().ln_1p()
+        }
+    })
+}
+
+/// Stable `log(1 + exp(x))`.
+pub fn softplus(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| {
+        if v > 0.0 {
+            v + (-v).exp().ln_1p()
+        } else {
+            v.exp().ln_1p()
+        }
+    })
+}
+
+/// SiLU / Swish activation: `x * sigmoid(x)`.
+pub fn silu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| {
+        let s = if v >= 0.0 {
+            1.0 / (1.0 + (-v).exp())
+        } else {
+            let e = v.exp();
+            e / (1.0 + e)
+        };
+        v * s
+    })
+}
+
+/// Alias for [`silu`].
+pub fn swish(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    silu(x)
+}
+
+/// Gaussian Error Linear Unit (exact via `erf` when `approximate == false`,
+/// tanh approximation otherwise).
+pub fn gelu(x: &CoreIrValue, approximate: bool) -> Result<CoreIrValue, SourceError> {
+    if approximate {
+        let k = (2.0 / std::f64::consts::PI).sqrt();
+        map_f64(x, |v| 0.5 * v * (1.0 + (k * (v + 0.044_715 * v * v * v)).tanh()))
+    } else {
+        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+        map_f64(x, |v| 0.5 * v * (1.0 + so_special::erf(v * inv_sqrt2)))
+    }
+}
+
+/// Stable `log_softmax` along the last axis.
+pub fn log_softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    let host = (&**x as &dyn std::any::Any)
+        .downcast_ref::<crate::_src::host_array::HostArray>()
+        .ok_or_else(|| {
+            SourceError::new(
+                crate::_src::core::SourceErrorClass::TypeError,
+                "expected a host array",
+            )
+        })?;
+    let shape = host.shape().to_vec();
+    if shape.is_empty() {
+        return Err(SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            "log_softmax requires rank >= 1",
+        ));
+    }
+    let last = *shape.last().unwrap();
+    let vals: Vec<f64> = crate::_src::host_array::storage_to_nums(host.storage())
+        .into_iter()
+        .map(crate::_src::host_array::num_to_f64)
+        .collect();
+    let mut out = vec![0.0; vals.len()];
+    if last > 0 {
+        for (in_row, out_row) in vals.chunks_exact(last).zip(out.chunks_exact_mut(last)) {
+            let max_v = in_row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            let log_sum = in_row.iter().map(|v| (v - max_v).exp()).sum::<f64>().ln() + max_v;
+            for (o, &v) in out_row.iter_mut().zip(in_row.iter()) {
+                *o = v - log_sum;
+            }
+        }
+    }
+    let dtype = match host.dtype() {
+        crate::_src::dtypes::DType::Float64 => crate::_src::dtypes::DType::Float64,
+        _ => crate::_src::dtypes::DType::Float32,
+    };
+    let nums: Vec<crate::_src::host_array::Num> =
+        out.into_iter().map(crate::_src::host_array::Num::F).collect();
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        shape,
+        crate::_src::host_array::nums_to_storage(&nums, dtype),
+    )
+    .map_err(|e| {
+        SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            e.to_string(),
+        )
+    })?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// Stable `softmax` along the last axis.
+pub fn softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    let lsm = log_softmax(x)?;
+    map_f64(&lsm, f64::exp)
+}
+
 fn source_error(error: crate::_src::core::CoreIrError) -> SourceError {
     match error {
         crate::_src::core::CoreIrError::Source(error) => error,
