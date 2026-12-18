@@ -38,6 +38,7 @@ pub mod mesh_utils;
 pub mod monitoring;
 pub mod nn;
 pub mod numpy;
+pub mod op_shardings;
 pub mod partition_spec;
 pub mod path;
 pub mod pjit;
