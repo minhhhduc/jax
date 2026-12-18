@@ -1,0 +1,67 @@
+use jax::_src::compiler::compile_jaxpr;
+use jax::_src::core::{
+    AbstractValueRef, Atom, CoreIrValue, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext,
+    JaxprEqnContextProvider, JaxprParams, ShapedArray, SourceError, Var, new_jaxpr_eqn,
+    primitive, primitive_ref,
+};
+use jax::_src::dtypes::DType;
+use jax::_src::effects::Effects;
+use jax::_src::source_info_util::new_source_info;
+use jax::_src::xla_bridge::{PJRT_PLUGIN_PATH_ENV, PjrtBackend, default_backend_plugin_path};
+use num_bigint::BigInt;
+
+struct Ctx;
+impl JaxprEqnContextProvider for Ctx {
+    fn current_xla_metadata(&self) -> Result<Option<Vec<(String, CoreIrValue)>>, SourceError> {
+        Ok(None)
+    }
+    fn jaxpr_eqn_ctx_values(&self) -> Result<Vec<CoreIrValue>, SourceError> {
+        Ok(Vec::new())
+    }
+}
+impl JaxprConstructionRuntime for Ctx {
+    fn enable_checks(&self) -> bool {
+        false
+    }
+}
+
+fn build_add_jaxpr() -> Jaxpr {
+    let aval = AbstractValueRef::new(ShapedArray::new(vec![BigInt::from(4)], DType::Float32, false));
+    let x = Var::new(aval.clone());
+    let y = Var::new(aval.clone());
+    let out = Var::new(aval);
+    let eqn = new_jaxpr_eqn(
+        vec![Atom::Var(x.clone()), Atom::Var(y.clone())],
+        vec![out.clone()],
+        primitive_ref(&primitive("add")),
+        JaxprParams::default(),
+        Effects::new(),
+        Some(new_source_info()),
+        JaxprEqnContext::new(&Ctx).unwrap(),
+    );
+    Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![x, y],
+        vec![Atom::Var(out)],
+        vec![eqn],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn optional_live_plugin_compiles_add_jaxpr() {
+    if std::env::var_os(PJRT_PLUGIN_PATH_ENV).is_none() {
+        return;
+    }
+    let path = default_backend_plugin_path().expect("non-empty plugin path");
+    let backend = unsafe { PjrtBackend::load(path) }.expect("load PJRT plugin");
+    let jaxpr = build_add_jaxpr();
+    let loaded = compile_jaxpr(&backend.client, "add_fn", &jaxpr, &[]).expect("compile add_fn");
+    let executable = loaded.get_executable().expect("get executable");
+    assert_eq!(executable.num_outputs().expect("num_outputs"), 1);
+}
