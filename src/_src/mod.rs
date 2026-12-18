@@ -11,6 +11,7 @@ pub mod config;
 pub mod core;
 pub mod custom_api_util;
 pub mod deprecations;
+pub mod dispatch;
 pub mod dtypes;
 pub mod effects;
 pub mod errors;
