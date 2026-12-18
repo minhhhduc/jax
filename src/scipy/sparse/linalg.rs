@@ -211,3 +211,151 @@ pub fn bicgstab(
     ) as CoreIrValue;
     Ok((x_array, None))
 }
+
+fn solve_upper_triangular(r: &[Vec<f64>], rhs: &[f64], k: usize) -> Vec<f64> {
+    let mut y = vec![0.0; k];
+    for row in (0..k).rev() {
+        let mut sum = rhs[row];
+        for col in (row + 1)..k {
+            sum -= r[row][col] * y[col];
+        }
+        let diag = r[row][row];
+        y[row] = if diag == 0.0 { 0.0 } else { sum / diag };
+    }
+    y
+}
+
+/// `jax.scipy.sparse.linalg.gmres`: restarted generalized minimal residual method.
+///
+/// Matches the dense host-matrix operator seam used by [`cg`] and [`bicgstab`].
+/// Returns `(x, info)` with `info = None`.
+pub fn gmres(
+    a: &CoreIrValue,
+    b: &CoreIrValue,
+    tol: f64,
+    atol: f64,
+    restart: Option<usize>,
+    maxiter: Option<usize>,
+) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
+    let matrix_host = host(a)?;
+    let rhs_host = host(b)?;
+    let matrix_shape = matrix_host.shape().to_vec();
+    let rhs_shape = rhs_host.shape().to_vec();
+    if matrix_shape.len() != 2 || matrix_shape[0] != matrix_shape[1] {
+        return Err(value_error("gmres requires a square matrix operator"));
+    }
+    let n = matrix_shape[0];
+    let vector_length: usize = rhs_shape.iter().product();
+    if vector_length != n {
+        return Err(value_error(format!(
+            "gmres shapes are incompatible: A is {n}x{n}, b has shape {rhs_shape:?}"
+        )));
+    }
+    let m = restart.unwrap_or(20).min(n.max(1));
+    if m == 0 {
+        return Err(value_error("gmres restart must be positive"));
+    }
+    let matrix = values(matrix_host);
+    let b_values = values(rhs_host);
+    let iterations = maxiter.unwrap_or(10 * n);
+    let b_norm = norm(&b_values);
+    let stop = (tol * b_norm).max(atol);
+
+    let mut x = vec![0.0; n];
+    if n == 0 || b_norm == 0.0 {
+        let dtype = if matches!(rhs_host.dtype(), crate::_src::dtypes::DType::Float64) {
+            crate::_src::dtypes::DType::Float64
+        } else {
+            crate::_src::dtypes::DType::Float32
+        };
+        let result: Vec<Num> = x.iter().map(|&value| Num::F(value)).collect();
+        let x_array = Arc::new(
+            HostArray::from_storage(rhs_shape, nums_to_storage(&result, dtype))
+                .expect("gmres result shape matches the buffer"),
+        ) as CoreIrValue;
+        return Ok((x_array, None));
+    }
+
+    for _ in 0..iterations {
+        let ax = matvec(&matrix, &x, n);
+        let r: Vec<f64> = b_values.iter().zip(ax.iter()).map(|(bi, axi)| bi - axi).collect();
+        let beta = norm(&r);
+        if beta <= stop {
+            break;
+        }
+
+        let mut basis: Vec<Vec<f64>> = Vec::with_capacity(m + 1);
+        basis.push(r.iter().map(|ri| ri / beta).collect());
+        let mut h = vec![vec![0.0; m]; m + 1];
+        let mut cs = vec![0.0; m];
+        let mut sn = vec![0.0; m];
+        let mut g = vec![0.0; m + 1];
+        g[0] = beta;
+
+        let mut steps = 0;
+        for j in 0..m {
+            let mut w = matvec(&matrix, &basis[j], n);
+            for (i, v) in basis.iter().enumerate().take(j + 1) {
+                let hij = dot(&w, v);
+                h[i][j] = hij;
+                for idx in 0..n {
+                    w[idx] -= hij * v[idx];
+                }
+            }
+            let h_next = norm(&w);
+            h[j + 1][j] = h_next;
+            if h_next != 0.0 {
+                basis.push(w.iter().map(|wi| wi / h_next).collect());
+            } else {
+                basis.push(vec![0.0; n]);
+            }
+
+            for i in 0..j {
+                let temp = cs[i] * h[i][j] + sn[i] * h[i + 1][j];
+                h[i + 1][j] = -sn[i] * h[i][j] + cs[i] * h[i + 1][j];
+                h[i][j] = temp;
+            }
+            let denom = h[j][j].hypot(h[j + 1][j]);
+            if denom == 0.0 {
+                cs[j] = 1.0;
+                sn[j] = 0.0;
+            } else {
+                cs[j] = h[j][j] / denom;
+                sn[j] = h[j + 1][j] / denom;
+            }
+            h[j][j] = cs[j] * h[j][j] + sn[j] * h[j + 1][j];
+            h[j + 1][j] = 0.0;
+
+            let g_next = -sn[j] * g[j];
+            g[j] = cs[j] * g[j];
+            g[j + 1] = g_next;
+            steps = j + 1;
+
+            if g[j + 1].abs() <= stop || h_next == 0.0 {
+                break;
+            }
+        }
+
+        let y = solve_upper_triangular(&h, &g, steps);
+        for (j, &yj) in y.iter().enumerate() {
+            for idx in 0..n {
+                x[idx] += yj * basis[j][idx];
+            }
+        }
+        if g[steps].abs() <= stop {
+            break;
+        }
+    }
+
+    let result: Vec<Num> = x.iter().map(|&value| Num::F(value)).collect();
+    let dtype = if matches!(rhs_host.dtype(), crate::_src::dtypes::DType::Float64) {
+        crate::_src::dtypes::DType::Float64
+    } else {
+        crate::_src::dtypes::DType::Float32
+    };
+    let x_array = Arc::new(
+        HostArray::from_storage(rhs_shape, nums_to_storage(&result, dtype))
+            .expect("gmres result shape matches the buffer"),
+    ) as CoreIrValue;
+    Ok((x_array, None))
+}

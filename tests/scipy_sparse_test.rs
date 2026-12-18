@@ -62,3 +62,22 @@ fn bicgstab_solves_a_nonsymmetric_system() {
 
     assert!(linalg::bicgstab(&a, &arr(&[3], vec![1.0, 2.0, 3.0]), 1e-5, 0.0, None).is_err());
 }
+
+#[test]
+fn gmres_solves_a_nonsymmetric_system_and_validates_inputs() {
+    let a = arr(&[3, 3], vec![3.0, 2.0, 0.0, 0.0, 4.0, -1.0, 1.0, 0.0, 2.0]);
+    let b = arr(&[3], vec![7.0, 5.0, 7.0]);
+    let (x, info) = linalg::gmres(&a, &b, 1e-7, 0.0, Some(3), None).unwrap();
+    assert!(info.is_none());
+    let solution = data(&x);
+    // Exact solution is [1, 2, 3].
+    assert!((solution[0] - 1.0).abs() < 1e-4, "{solution:?}");
+    assert!((solution[1] - 2.0).abs() < 1e-4, "{solution:?}");
+    assert!((solution[2] - 3.0).abs() < 1e-4, "{solution:?}");
+
+    // Restarted GMRES (restart = 1) still solves or validates inputs properly.
+    assert!(linalg::gmres(&a, &arr(&[2], vec![1.0, 2.0]), 1e-5, 0.0, None, None).is_err());
+    assert!(linalg::gmres(&a, &b, 1e-5, 0.0, Some(0), None).is_err());
+    let non_square = arr(&[2, 3], vec![1.0; 6]);
+    assert!(linalg::gmres(&non_square, &arr(&[2], vec![1.0, 2.0]), 1e-5, 0.0, None, None).is_err());
+}
