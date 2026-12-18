@@ -7,8 +7,8 @@ use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
 use jax::_src::{abstract_arrays, dtypes::DtypeConfig};
 use jax::scipy::stats::{
-    bernoulli, beta, binom, cauchy, chi2, expon, gamma, geom, gumbel_l, gumbel_r, laplace,
-    logistic, nbinom, norm, pareto, poisson, t, truncnorm, uniform,
+    bernoulli, beta, betabinom, binom, cauchy, chi2, expon, gamma, geom, gumbel_l, gumbel_r,
+    laplace, logistic, nbinom, norm, pareto, poisson, t, truncnorm, uniform,
 };
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
@@ -814,4 +814,35 @@ fn truncnorm_distribution_matches_reference_values() {
         &truncnorm::cdf(&arr(vec![0.0]), &scalar(1.0), &scalar(0.0), &loc, &scale).unwrap(),
     );
     assert!(invalid_cdf[0].is_nan());
+}
+
+#[test]
+fn betabinom_pmf_matches_uniform_special_case() {
+    // BetaBinom(n, 1, 1) is uniform on {0, ..., n}.
+    let a = scalar(1.0);
+    let b = scalar(1.0);
+    let loc = scalar(0.0);
+    let n = scalar(2.0);
+    let k = arr(vec![0.0, 1.0, 2.0, 1.5, 3.0]);
+    let pmf = f32_data(&betabinom::pmf(&k, &n, &a, &b, &loc).unwrap());
+    close(pmf[0], 1.0 / 3.0, 1e-6);
+    close(pmf[1], 1.0 / 3.0, 1e-6);
+    close(pmf[2], 1.0 / 3.0, 1e-6);
+    assert_eq!(pmf[3], 0.0);
+    assert_eq!(pmf[4], 0.0);
+
+    let logpmf = f32_data(&betabinom::logpmf(&k, &n, &a, &b, &loc).unwrap());
+    close(logpmf[0], (1.0_f32 / 3.0).ln(), 1e-6);
+    assert_eq!(logpmf[3], f32::NEG_INFINITY);
+
+    // Invalid shape parameters produce NaN.
+    let invalid =
+        f32_data(&betabinom::logpmf(&arr(vec![0.0]), &n, &scalar(0.0), &b, &loc).unwrap());
+    assert!(invalid[0].is_nan());
+
+    // loc shifts the support.
+    let shifted =
+        f32_data(&betabinom::pmf(&arr(vec![1.0, 0.0]), &n, &a, &b, &scalar(1.0)).unwrap());
+    close(shifted[0], 1.0 / 3.0, 1e-6);
+    assert_eq!(shifted[1], 0.0);
 }

@@ -2,6 +2,7 @@
 
 pub mod bernoulli;
 pub mod beta;
+pub mod betabinom;
 pub mod binom;
 pub mod cauchy;
 pub mod chi2;
