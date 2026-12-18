@@ -1,0 +1,186 @@
+//! Custom JVP and VJP wrapper abstractions
+//! (upstream `jax/_src/custom_derivatives.py`).
+//!
+//! Provides lightweight typed Rust handles that keep a primal callable paired
+//! with an optional user-supplied JVP or VJP rule without erasing types or
+//! fabricating default derivatives.
+
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+
+fn not_implemented(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        message,
+    ))
+}
+
+/// Wrapper pairing a primal function `F` with an optional custom JVP rule `J`.
+pub struct CustomJvp<F, J = ()> {
+    fun: F,
+    jvp: Option<J>,
+    nondiff_argnums: Vec<usize>,
+}
+
+impl<F> CustomJvp<F, ()> {
+    /// Wrap `fun` as a `custom_jvp` target before registering a JVP rule.
+    pub fn new(fun: F) -> Self {
+        Self {
+            fun,
+            jvp: None,
+            nondiff_argnums: Vec::new(),
+        }
+    }
+
+    /// Specify non-differentiable argument indices.
+    pub fn with_nondiff_argnums(mut self, argnums: Vec<usize>) -> Self {
+        self.nondiff_argnums = argnums;
+        self
+    }
+
+    /// Register a custom JVP rule via [`CustomJvp::defjvp`].
+    pub fn defjvp<J>(self, jvp: J) -> CustomJvp<F, J> {
+        CustomJvp {
+            fun: self.fun,
+            jvp: Some(jvp),
+            nondiff_argnums: self.nondiff_argnums,
+        }
+    }
+}
+
+impl<F, J> CustomJvp<F, J> {
+    /// Return a reference to the wrapped primal function.
+    pub fn fun(&self) -> &F {
+        &self.fun
+    }
+
+    /// Return non-differentiable argument indices.
+    pub fn nondiff_argnums(&self) -> &[usize] {
+        &self.nondiff_argnums
+    }
+
+    /// Return whether a custom JVP rule has been registered.
+    pub fn has_jvp(&self) -> bool {
+        self.jvp.is_some()
+    }
+
+    /// Invoke the wrapped primal function.
+    pub fn call<Args, Out>(&self, args: Args) -> Out
+    where
+        F: Fn(Args) -> Out,
+    {
+        (self.fun)(args)
+    }
+
+    /// Invoke the registered custom JVP rule, or return `NotImplementedError`
+    /// if no rule has been defined.
+    pub fn call_jvp<Primals, Tangents, Out>(
+        &self,
+        primals: Primals,
+        tangents: Tangents,
+    ) -> Result<Out, CoreIrError>
+    where
+        J: Fn(Primals, Tangents) -> Out,
+    {
+        let rule = self
+            .jvp
+            .as_ref()
+            .ok_or_else(|| not_implemented("custom_jvp has no JVP rule registered"))?;
+        Ok(rule(primals, tangents))
+    }
+}
+
+/// Construct a [`CustomJvp`] wrapper (source `jax.custom_jvp`).
+pub fn custom_jvp<F>(fun: F) -> CustomJvp<F, ()> {
+    CustomJvp::new(fun)
+}
+
+/// Wrapper pairing a primal function `F` with optional custom forward/backward
+/// VJP rules `(Fwd, Bwd)`.
+pub struct CustomVjp<F, Fwd = (), Bwd = ()> {
+    fun: F,
+    fwd: Option<Fwd>,
+    bwd: Option<Bwd>,
+    nondiff_argnums: Vec<usize>,
+}
+
+impl<F> CustomVjp<F, (), ()> {
+    /// Wrap `fun` as a `custom_vjp` target before registering forward/backward rules.
+    pub fn new(fun: F) -> Self {
+        Self {
+            fun,
+            fwd: None,
+            bwd: None,
+            nondiff_argnums: Vec::new(),
+        }
+    }
+
+    /// Specify non-differentiable argument indices.
+    pub fn with_nondiff_argnums(mut self, argnums: Vec<usize>) -> Self {
+        self.nondiff_argnums = argnums;
+        self
+    }
+
+    /// Register custom forward and backward VJP rules (source `defvjp`).
+    pub fn defvjp<Fwd, Bwd>(self, fwd: Fwd, bwd: Bwd) -> CustomVjp<F, Fwd, Bwd> {
+        CustomVjp {
+            fun: self.fun,
+            fwd: Some(fwd),
+            bwd: Some(bwd),
+            nondiff_argnums: self.nondiff_argnums,
+        }
+    }
+}
+
+impl<F, Fwd, Bwd> CustomVjp<F, Fwd, Bwd> {
+    /// Return a reference to the wrapped primal function.
+    pub fn fun(&self) -> &F {
+        &self.fun
+    }
+
+    /// Return non-differentiable argument indices.
+    pub fn nondiff_argnums(&self) -> &[usize] {
+        &self.nondiff_argnums
+    }
+
+    /// Return whether custom VJP rules have been registered.
+    pub fn has_vjp(&self) -> bool {
+        self.fwd.is_some() && self.bwd.is_some()
+    }
+
+    /// Invoke the wrapped primal function.
+    pub fn call<Args, Out>(&self, args: Args) -> Out
+    where
+        F: Fn(Args) -> Out,
+    {
+        (self.fun)(args)
+    }
+
+    /// Invoke the registered forward pass returning `(primal_out, residual)`.
+    pub fn call_fwd<Args, Out, Res>(&self, args: Args) -> Result<(Out, Res), CoreIrError>
+    where
+        Fwd: Fn(Args) -> (Out, Res),
+    {
+        let fwd = self
+            .fwd
+            .as_ref()
+            .ok_or_else(|| not_implemented("custom_vjp has no forward rule registered"))?;
+        Ok(fwd(args))
+    }
+
+    /// Invoke the registered backward pass with `(residual, cotangent)`.
+    pub fn call_bwd<Res, Cot, Out>(&self, res: Res, cotangent: Cot) -> Result<Out, CoreIrError>
+    where
+        Bwd: Fn(Res, Cot) -> Out,
+    {
+        let bwd = self
+            .bwd
+            .as_ref()
+            .ok_or_else(|| not_implemented("custom_vjp has no backward rule registered"))?;
+        Ok(bwd(res, cotangent))
+    }
+}
+
+/// Construct a [`CustomVjp`] wrapper (source `jax.custom_vjp`).
+pub fn custom_vjp<F>(fun: F) -> CustomVjp<F, (), ()> {
+    CustomVjp::new(fun)
+}
