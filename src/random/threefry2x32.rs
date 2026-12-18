@@ -202,6 +202,24 @@ pub fn random_bits(
     reshaped(array, shape)
 }
 
+/// `_threefry_raw_bits_original`: split the key in two and draw one 32-bit
+/// stream from each half.
+pub fn raw_bits(
+    key: &CoreIrValue,
+    shape: &[usize],
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let keys = split(key, &[2])?;
+    let values = check_key(&keys)?;
+    let first =
+        std::sync::Arc::new(HostArray::from_vec_u32(vec![values[0], values[1]])) as CoreIrValue;
+    let second =
+        std::sync::Arc::new(HostArray::from_vec_u32(vec![values[2], values[3]])) as CoreIrValue;
+    Ok((
+        random_bits(&first, 32, shape)?,
+        random_bits(&second, 32, shape)?,
+    ))
+}
+
 /// `threefry_fold_in`: `threefry_2x32(key, threefry_seed(data))`.
 pub fn fold_in(key: &CoreIrValue, data: u32) -> Result<CoreIrValue, CoreIrError> {
     let key_values = check_key(key)?;

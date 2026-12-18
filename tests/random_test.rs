@@ -429,3 +429,58 @@ fn truncated_normal_stays_inside_its_bounds() {
         other => panic!("unexpected error {other:?}"),
     }
 }
+
+#[test]
+fn bits_streams_and_key_data_round_trip() {
+    let dtype = jax::_src::dtypes::DType::Uint32;
+    let shape = [3usize];
+    let single = jax::random::bits(&key(0), &shape, dtype, None).unwrap();
+    assert_eq!(
+        u32_data(&single[0]),
+        u32_data(&jax::random::random_bits(&key(0), 32, &shape).unwrap())
+    );
+
+    // Multiple streams draw from per-stream subkeys.
+    let streams = jax::random::bits(&key(0), &shape, dtype, Some(2)).unwrap();
+    assert_eq!(streams.len(), 2);
+    assert_ne!(u32_data(&streams[0]), u32_data(&streams[1]));
+    let subkeys = jax::random::split(&key(0), &[2]).unwrap();
+    let subkey_values = u32_data(&subkeys);
+    for (index, stream) in streams.iter().enumerate() {
+        let subkey: CoreIrValue = Arc::new(HostArray::from_vec_u32(vec![
+            subkey_values[2 * index],
+            subkey_values[2 * index + 1],
+        ]));
+        assert_eq!(
+            u32_data(stream),
+            u32_data(&jax::random::random_bits(&subkey, 32, &shape).unwrap())
+        );
+    }
+    let four = jax::random::bits(&key(0), &shape, dtype, Some(4)).unwrap();
+    assert_eq!(four.len(), 4);
+    assert!(
+        four.windows(2)
+            .all(|pair| u32_data(&pair[0]) != u32_data(&pair[1]))
+    );
+
+    // uint64 combines the two raw words.
+    let wide = jax::random::bits(&key(0), &shape, jax::_src::dtypes::DType::Uint64, None).unwrap();
+    let host = (&*wide[0] as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    match host.storage() {
+        HostStorage::U64(values) => assert_eq!(values.len(), 3),
+        other => panic!("expected u64 storage, got {other:?}"),
+    }
+
+    assert!(jax::random::bits(&key(0), &shape, jax::_src::dtypes::DType::Int32, None).is_err());
+    assert!(jax::random::bits(&key(0), &shape, dtype, Some(3)).is_err());
+
+    // key_data / wrap_key_data round trip and reject malformed buffers.
+    let data = jax::random::key_data(&key(7)).unwrap();
+    assert_eq!(u32_data(&data), vec![0, 7]);
+    assert_eq!(
+        u32_data(&jax::random::wrap_key_data(&data).unwrap()),
+        vec![0, 7]
+    );
+    let malformed = Arc::new(HostArray::from_vec_u32(vec![1, 2, 3])) as CoreIrValue;
+    assert!(jax::random::wrap_key_data(&malformed).is_err());
+}
