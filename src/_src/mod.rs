@@ -3,6 +3,7 @@ pub mod abstract_arrays;
 pub mod ad_checkpoint;
 pub mod ad_util;
 pub mod api_util;
+pub mod array;
 pub mod clusters;
 pub mod compilation_cache_interface;
 pub mod compiler;
