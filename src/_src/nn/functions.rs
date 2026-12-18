@@ -196,6 +196,120 @@ pub fn softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     map_f64(&lsm, f64::exp)
 }
 
+/// Continuously differentiable ELU: `max(x, 0) + min(0, alpha * (exp(x / alpha) - 1))`.
+pub fn celu(x: &CoreIrValue, alpha: f64) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| {
+        v.max(0.0) + (alpha * (v / alpha).exp_m1()).min(0.0)
+    })
+}
+
+/// Scaled exponential linear unit (`jax.nn.selu`).
+pub fn selu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    const ALPHA: f64 = 1.673_263_242_354_377_2;
+    const SCALE: f64 = 1.050_700_987_355_480_5;
+    map_f64(x, |v| {
+        SCALE * if v > 0.0 { v } else { ALPHA * v.exp_m1() }
+    })
+}
+
+/// Mish activation: `x * tanh(softplus(x))`.
+pub fn mish(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| {
+        let sp = if v > 0.0 {
+            v + (-v).exp().ln_1p()
+        } else {
+            v.exp().ln_1p()
+        };
+        v * sp.tanh()
+    })
+}
+
+/// Stable `logsumexp` along the last axis.
+pub fn logsumexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    let host = (&**x as &dyn std::any::Any)
+        .downcast_ref::<crate::_src::host_array::HostArray>()
+        .ok_or_else(|| {
+            SourceError::new(
+                crate::_src::core::SourceErrorClass::TypeError,
+                "expected a host array",
+            )
+        })?;
+    let mut shape = host.shape().to_vec();
+    if shape.is_empty() {
+        return Err(SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            "logsumexp requires rank >= 1",
+        ));
+    }
+    let last = shape.pop().unwrap();
+    let vals: Vec<f64> = crate::_src::host_array::storage_to_nums(host.storage())
+        .into_iter()
+        .map(crate::_src::host_array::num_to_f64)
+        .collect();
+    let mut out = Vec::with_capacity(vals.len() / last.max(1));
+    if last == 0 {
+        let count: usize = shape.iter().product::<usize>().max(1);
+        out.resize(count, f64::NEG_INFINITY);
+    } else {
+        for row in vals.chunks_exact(last) {
+            let max_v = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            out.push(row.iter().map(|v| (v - max_v).exp()).sum::<f64>().ln() + max_v);
+        }
+    }
+    let dtype = match host.dtype() {
+        crate::_src::dtypes::DType::Float64 => crate::_src::dtypes::DType::Float64,
+        _ => crate::_src::dtypes::DType::Float32,
+    };
+    let nums: Vec<crate::_src::host_array::Num> =
+        out.into_iter().map(crate::_src::host_array::Num::F).collect();
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        shape,
+        crate::_src::host_array::nums_to_storage(&nums, dtype),
+    )
+    .map_err(|e| {
+        SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            e.to_string(),
+        )
+    })?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// One-hot encode integer indices `x` into `num_classes` float32 columns.
+pub fn one_hot(x: &CoreIrValue, num_classes: usize) -> Result<CoreIrValue, SourceError> {
+    let host = (&**x as &dyn std::any::Any)
+        .downcast_ref::<crate::_src::host_array::HostArray>()
+        .ok_or_else(|| {
+            SourceError::new(
+                crate::_src::core::SourceErrorClass::TypeError,
+                "expected a host array",
+            )
+        })?;
+    let mut shape = host.shape().to_vec();
+    shape.push(num_classes);
+    let indices: Vec<i64> = crate::_src::host_array::storage_to_nums(host.storage())
+        .into_iter()
+        .map(|n| crate::_src::host_array::num_to_f64(n) as i64)
+        .collect();
+    let mut out = vec![0.0f32; indices.len() * num_classes];
+    for (row, &idx) in indices.iter().enumerate() {
+        if idx >= 0 && (idx as usize) < num_classes {
+            out[row * num_classes + idx as usize] = 1.0;
+        }
+    }
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        shape,
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| {
+        SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            e.to_string(),
+        )
+    })?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
 fn source_error(error: crate::_src::core::CoreIrError) -> SourceError {
     match error {
         crate::_src::core::CoreIrError::Source(error) => error,
