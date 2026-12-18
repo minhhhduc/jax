@@ -530,17 +530,16 @@ fn weak_cache_reentrant_clear_keeps_comparison_keys_alive() {
             Ok(std::hash::Hasher::finish(&hasher))
         }
         fn weak_equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
-            if self.state.clears.fetch_add(1, Ordering::SeqCst) == 0 {
-                if let Some(cache) = self
+            if self.state.clears.fetch_add(1, Ordering::SeqCst) == 0
+                && let Some(cache) = self
                     .state
                     .cache
                     .lock()
                     .unwrap()
                     .as_ref()
                     .and_then(Weak::upgrade)
-                {
-                    cache.clear().unwrap();
-                }
+            {
+                cache.clear().unwrap();
             }
             Ok(left == right)
         }
