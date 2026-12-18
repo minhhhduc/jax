@@ -683,6 +683,25 @@ impl ConfigLibrary {
     pub fn api(&self) -> &ConfigApi {
         &self.api
     }
+
+    /// Resolves the guard table from this same pinned native library.
+    ///
+    /// The returned table is valid for the process lifetime because
+    /// ConfigLibrary deliberately never unloads its native module.
+    pub fn guard_api(&self) -> Result<crate::guard::GuardApi, ConfigApiError> {
+        // SAFETY: the symbol is resolved from the same live module that owns
+        // this configuration API; the export has the exact table-entry ABI.
+        let symbol = unsafe { self._pinned_library.symbol(b"jax_guard_api\0") }?;
+        let entry: unsafe extern "C" fn() -> *const crate::guard::JaxGuardApi =
+            unsafe { std::mem::transmute(symbol) };
+        // SAFETY: the native entry returns its process-lifetime immutable table.
+        let raw = unsafe { entry() };
+        // SAFETY: the loaded module remains pinned for the process lifetime.
+        unsafe { crate::guard::GuardApi::from_raw(raw) }.map_err(|error| ConfigApiError::Call {
+            code: crate::guard::STATUS_INTERNAL,
+            message: error.to_string(),
+        })
+    }
 }
 
 /// Minimal platform loader with the same error reporting as the PJRT loader.
