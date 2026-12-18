@@ -2,7 +2,7 @@ use jaxlib::cache::{
     CacheError, CacheKey, CacheValue, KeyProtocol, ObjectKeyInput, StrongLruCache, WeakLruCache,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Barrier, Mutex};
+use std::sync::{Arc, Barrier, Mutex, Weak};
 use std::thread;
 
 #[test]
@@ -496,4 +496,91 @@ fn weak_cache_drop_cancels_owner_watchers() {
             .unwrap();
     }
     drop(weak);
+}
+
+#[test]
+fn weak_cache_reentrant_clear_keeps_comparison_keys_alive() {
+    struct ReentrantState {
+        cache: Mutex<Option<Weak<WeakLruCache<ReentrantProtocol>>>>,
+        clears: AtomicUsize,
+    }
+    #[derive(Clone)]
+    struct ReentrantProtocol {
+        state: Arc<ReentrantState>,
+    }
+    impl KeyProtocol for ReentrantProtocol {
+        fn hash(&self, key: &[u8]) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            Ok(left == right)
+        }
+        fn structured_hash(&self, key: &ObjectKeyInput<'_>) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            std::hash::Hash::hash(&key.context, &mut hasher);
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn weak_hash(&self, keys: &[&[u8]]) -> Result<u64, CacheError> {
+            let mut hasher = std::collections::hash_map::DefaultHasher::new();
+            for key in keys {
+                std::hash::Hash::hash(key, &mut hasher);
+            }
+            Ok(std::hash::Hasher::finish(&hasher))
+        }
+        fn weak_equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+            if self.state.clears.fetch_add(1, Ordering::SeqCst) == 0 {
+                if let Some(cache) = self
+                    .state
+                    .cache
+                    .lock()
+                    .unwrap()
+                    .as_ref()
+                    .and_then(Weak::upgrade)
+                {
+                    cache.clear().unwrap();
+                }
+            }
+            Ok(left == right)
+        }
+    }
+
+    let state = Arc::new(ReentrantState {
+        cache: Mutex::new(None),
+        clears: AtomicUsize::new(0),
+    });
+    let cache = Arc::new(
+        WeakLruCache::with_protocol(
+            ReentrantProtocol {
+                state: Arc::clone(&state),
+            },
+            8,
+            1,
+        )
+        .unwrap(),
+    );
+    *state.cache.lock().unwrap() = Some(Arc::downgrade(&cache));
+
+    let key = |first: &[u8], second: &[u8]| {
+        jaxlib::cache::WeakStructuredCacheKey::new(
+            vec![
+                jaxlib::cache::CacheObject::new(first.to_vec()),
+                jaxlib::cache::CacheObject::new(second.to_vec()),
+            ],
+            jaxlib::cache::StructuredCacheKey::new(
+                jaxlib::cache::CacheObject::new(b"context".to_vec()),
+                vec![],
+                vec![],
+                None,
+            ),
+        )
+    };
+    let first = key(b"first", b"second");
+    cache
+        .insert_structured(&first, &CacheValue::new(b"value".to_vec()))
+        .unwrap();
+    let second = key(b"first", b"second");
+    assert!(cache.lookup_structured(&second).unwrap().is_none());
+    assert_eq!(state.clears.load(Ordering::SeqCst), 1);
 }

@@ -54,6 +54,8 @@ struct Callbacks {
         Option<unsafe extern "C" fn(*mut c_void, *const *const c_void, usize, *mut u64) -> c_int>,
     weak_equal:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_int) -> c_int>,
+    weak_retain: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
+    weak_release: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
     object_equal:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_int) -> c_int>,
     object_retain: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
@@ -111,6 +113,7 @@ struct Api {
     ) -> c_int,
     expire_weak: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
 
+    clear_weak: unsafe extern "C" fn(*mut c_void) -> c_int,
     clear: unsafe extern "C" fn(*mut c_void) -> c_int,
     info: unsafe extern "C" fn(*mut c_void, *mut CacheInfo) -> c_int,
     last_error: unsafe extern "C" fn() -> *const c_char,
@@ -497,6 +500,12 @@ unsafe extern "C" fn compute_key_cb<P: KeyProtocol>(
 unsafe extern "C" fn retain_cb(_user: *mut c_void, value: *mut c_void) {
     unsafe { Arc::increment_strong_count(value.cast::<ValueCell>()) };
 }
+unsafe extern "C" fn weak_retain_cb(_user: *mut c_void, value: *mut c_void) {
+    unsafe { Arc::increment_strong_count(value.cast::<WeakRefHandle>()) };
+}
+unsafe extern "C" fn weak_release_cb(_user: *mut c_void, value: *mut c_void) {
+    unsafe { Arc::decrement_strong_count(value.cast::<WeakRefHandle>()) };
+}
 unsafe extern "C" fn release_cb(_user: *mut c_void, value: *mut c_void) {
     unsafe { drop(Arc::from_raw(value.cast::<ValueCell>())) };
 }
@@ -714,7 +723,7 @@ impl Loaded {
         let ptr = NonNull::new(unsafe { entry() }.cast_mut())
             .ok_or_else(|| CacheError::Native("null cache API".into()))?;
         let api = unsafe { *ptr.as_ref() };
-        if api.major != 0 || api.minor < 6 || api.struct_size < std::mem::size_of::<Api>() {
+        if api.major != 0 || api.minor < 7 || api.struct_size < std::mem::size_of::<Api>() {
             return Err(CacheError::Native("unsupported cache ABI".into()));
         }
         Ok(Arc::new(Self {
@@ -780,6 +789,8 @@ impl<P: KeyProtocol> StrongLruCache<P> {
             key_hash: Some(key_hash_cb::<P>),
             weak_hash: Some(weak_hash_cb::<P>),
             weak_equal: Some(weak_equal_cb::<P>),
+            weak_retain: Some(weak_retain_cb),
+            weak_release: Some(weak_release_cb),
             object_equal: Some(object_equal_cb::<P>),
             object_retain: Some(retain_cb),
             object_release: Some(release_cb),
@@ -941,6 +952,8 @@ impl<P: KeyProtocol> WeakLruCache<P> {
             key_hash: Some(key_hash_cb::<P>),
             weak_hash: Some(weak_hash_cb::<P>),
             weak_equal: Some(weak_equal_cb::<P>),
+            weak_retain: Some(weak_retain_cb),
+            weak_release: Some(weak_release_cb),
             object_equal: Some(object_equal_cb::<P>),
             object_retain: Some(retain_cb),
             object_release: Some(release_cb),
@@ -1067,7 +1080,7 @@ impl<P: KeyProtocol> WeakLruCache<P> {
         Ok(())
     }
     pub fn clear(&self) -> Result<(), CacheError> {
-        let status = unsafe { (self.life.library.api.clear)(self.life.raw.as_ptr()) };
+        let status = unsafe { (self.life.library.api.clear_weak)(self.life.raw.as_ptr()) };
         if status == OK {
             Ok(())
         } else {

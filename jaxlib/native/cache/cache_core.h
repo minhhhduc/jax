@@ -46,6 +46,8 @@ struct Callbacks {
   int (*key_hash)(void*, const ObjectKeyView*, uint64_t*) = nullptr;
   int (*weak_hash)(void*, const void* const*, size_t, uint64_t*) = nullptr;
   int (*weak_equal)(void*, void*, void*, int*) = nullptr;
+  void (*weak_retain)(void*, void*) = nullptr;
+  void (*weak_release)(void*, void*) = nullptr;
   int (*object_equal)(void*, void*, void*, int*) = nullptr;
   void (*object_retain)(void*, void*) = nullptr;
   void (*object_release)(void*, void*) = nullptr;

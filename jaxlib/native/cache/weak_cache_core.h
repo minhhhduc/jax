@@ -33,8 +33,20 @@ namespace jax::cache {
 // Weak-reference callbacks are represented by the explicit Expire() hook;
 // generic C ABI handles do not expose a last-drop notification.
 struct WeakKey {
+  WeakKey() = default;
+  explicit WeakKey(Callbacks callbacks) : callbacks(callbacks) {}
+  WeakKey(const WeakKey& other);
+  WeakKey& operator=(const WeakKey& other);
+  WeakKey(WeakKey&& other) noexcept;
+  WeakKey& operator=(WeakKey&& other) noexcept;
+  ~WeakKey();
+
+  void RetainTokens();
+  void ReleaseTokens();
+
   std::vector<void*> tokens;
   uint64_t hash = 0;
+  Callbacks callbacks;
 };
 struct PointerWeakKey;
 struct WeakKeyHash {
@@ -49,8 +61,8 @@ struct PointerWeakKey {
 };
 struct WeakKeyEqual {
   Callbacks callbacks;
-  bool operator()(const WeakKey& left, const WeakKey& right) const;
-  bool operator()(const WeakKey& left, const PointerWeakKey& right) const;
+  bool operator()(WeakKey left, WeakKey right) const;
+  bool operator()(WeakKey left, const PointerWeakKey& right) const;
 };
 class WeakCache;
 struct WeakCacheEntry {

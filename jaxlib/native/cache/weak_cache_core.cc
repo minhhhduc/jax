@@ -33,12 +33,58 @@ struct WeakHashSequence {
 };
 }  // namespace
 
+void WeakKey::RetainTokens() {
+  if (callbacks.weak_retain == nullptr) return;
+  for (void* token : tokens) {
+    callbacks.weak_retain(callbacks.user, token);
+  }
+}
+
+void WeakKey::ReleaseTokens() {
+  if (callbacks.weak_release == nullptr) return;
+  for (void* token : tokens) {
+    callbacks.weak_release(callbacks.user, token);
+  }
+}
+
+WeakKey::WeakKey(const WeakKey& other)
+    : tokens(other.tokens), hash(other.hash), callbacks(other.callbacks) {
+  RetainTokens();
+}
+
+WeakKey& WeakKey::operator=(const WeakKey& other) {
+  if (this == &other) return *this;
+  ReleaseTokens();
+  tokens = other.tokens;
+  hash = other.hash;
+  callbacks = other.callbacks;
+  RetainTokens();
+  return *this;
+}
+
+WeakKey::WeakKey(WeakKey&& other) noexcept
+    : tokens(std::move(other.tokens)),
+      hash(other.hash),
+      callbacks(other.callbacks) {
+  other.tokens.clear();
+}
+
+WeakKey& WeakKey::operator=(WeakKey&& other) noexcept {
+  if (this == &other) return *this;
+  ReleaseTokens();
+  tokens = std::move(other.tokens);
+  hash = other.hash;
+  callbacks = other.callbacks;
+  other.tokens.clear();
+  return *this;
+}
+
+WeakKey::~WeakKey() { ReleaseTokens(); }
 size_t WeakKeyHash::operator()(const PointerWeakKey& key) const {
   return static_cast<size_t>(key.hash);
 }
 
-bool WeakKeyEqual::operator()(const WeakKey& left,
-                              const WeakKey& right) const {
+bool WeakKeyEqual::operator()(WeakKey left, WeakKey right) const {
   if (left.hash != right.hash || left.tokens.size() != right.tokens.size()) {
     return false;
   }
@@ -56,8 +102,7 @@ bool WeakKeyEqual::operator()(const WeakKey& left,
   return true;
 }
 
-bool WeakKeyEqual::operator()(const WeakKey& left,
-                              const PointerWeakKey& right) const {
+bool WeakKeyEqual::operator()(WeakKey left, const PointerWeakKey& right) const {
   return left.hash == right.hash && left.tokens == right.key->tokens;
 }
 
@@ -108,7 +153,7 @@ WeakKey WeakCache::MakeWeakKey(const void* const* weak_keys,
   if (weak_keys_len != 0 && weak_keys == nullptr) {
     throw std::invalid_argument("weak cache key array is null");
   }
-  WeakKey key;
+  WeakKey key(callbacks_);
   key.tokens.reserve(weak_keys_len);
   for (size_t i = 0; i < weak_keys_len; ++i) {
     if (weak_keys[i] == nullptr) {
@@ -116,6 +161,7 @@ WeakKey WeakCache::MakeWeakKey(const void* const* weak_keys,
     }
     key.tokens.push_back(const_cast<void*>(weak_keys[i]));
   }
+  key.RetainTokens();
   std::vector<uint64_t> item_hashes;
   item_hashes.reserve(weak_keys_len);
   for (size_t i = 0; i < weak_keys_len; ++i) {

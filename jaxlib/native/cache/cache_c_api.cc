@@ -44,7 +44,8 @@ struct WeakHandle {
                                     callbacks.equal, callbacks.value_retain,
                                     callbacks.value_release, callbacks.compute,
                                     callbacks.key_hash, callbacks.weak_hash,
-                                    callbacks.weak_equal, callbacks.object_equal,
+                                    callbacks.weak_equal, callbacks.weak_retain,
+                                    callbacks.weak_release, callbacks.object_equal,
                                     callbacks.object_retain,
                                     callbacks.object_release,
                                     callbacks.compute_key},
@@ -57,7 +58,7 @@ struct Handle {
       : cache(jax::cache::Callbacks{callbacks.user, callbacks.hash,
                                     callbacks.equal, callbacks.value_retain,
                                     callbacks.value_release, callbacks.compute,
-                                    callbacks.key_hash, nullptr, nullptr,
+                                    callbacks.key_hash, nullptr, nullptr, nullptr, nullptr,
                                     callbacks.object_equal,
                                     callbacks.object_retain, callbacks.object_release,
                                     callbacks.compute_key},
@@ -324,6 +325,22 @@ int ExpireWeak(void* raw, void* weak_key) noexcept {
     SetError("unknown weak cache expiration failure"); return JAX_CACHE_INTERNAL_ERROR;
   }
 }
+int ClearWeak(void* raw) noexcept {
+  try {
+    if (raw == nullptr) {
+      SetError("invalid weak cache clear argument");
+      return JAX_CACHE_INVALID_ARGUMENT;
+    }
+    static_cast<WeakHandle*>(raw)->cache.Clear();
+    return JAX_CACHE_OK;
+  } catch (const std::exception& error) {
+    SetError(error);
+    return JAX_CACHE_INTERNAL_ERROR;
+  } catch (...) {
+    SetError("unknown weak cache clear failure");
+    return JAX_CACHE_INTERNAL_ERROR;
+  }
+}
 int Clear(void* raw) noexcept {
   try {
     if (raw == nullptr) {
@@ -362,10 +379,10 @@ int Info(void* raw, JaxCacheInfo* out_info) noexcept {
   }
 }
 
-const JaxCacheApi kApi = {sizeof(JaxCacheApi), 0, 6, &CreateStrong, &Destroy,
+const JaxCacheApi kApi = {sizeof(JaxCacheApi), 0, 7, &CreateStrong, &Destroy,
                           &Lookup, &Insert, &Call, &LookupKey, &InsertKey,
                           &CallKey, &CreateWeak, &DestroyWeak, &LookupWeak,
-                          &InsertWeak, &CallWeak, &ExpireWeak, &Clear, &Info,
+                          &InsertWeak, &CallWeak, &ExpireWeak, &ClearWeak, &Clear, &Info,
                           []() -> const char* { return g_last_error.c_str(); }};
 }  // namespace
 
