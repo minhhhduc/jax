@@ -151,6 +151,16 @@ Tests live in `tests/numpy_lax_test.rs`: reference values for binary/unary
 ufuncs, bool comparison/logical arrays, layout-preserving shape operations, and
 the diagnostics for invalid shapes and empty concatenation.
 
+## ## `jax.scipy.linalg`
+
+`src/scipy/linalg.rs` covers `cholesky`, `solve`, `inv`, `det`,
+`solve_triangular` and `lu`/`lu(permute_l=True)` over host arrays, with batch
+axes in front of the last two matrix axes. `cholesky` returns NaN when the
+matrix is not positive definite (XLA semantics), `solve`/`inv`/`det` share a
+partial-pivoting LU, `solve_triangular` handles lower/upper, transposed and unit
+diagonal forms, and `lu` returns `(P, L, U)` matching `_lu`'s permutation-matrix
+construction (`A = P @ L @ U`). Compute runs in `f64` and is cast back.
+
 ## `jax.scipy.stats`
 
 `src/scipy/stats/bernoulli.rs` translates `bernoulli.logpmf`, `pmf`, `cdf`, and
