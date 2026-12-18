@@ -1,0 +1,281 @@
+//! Port of `jax/_src/scipy/fft.py`: the type-2 DCT family over host arrays.
+//!
+//! The source expresses `dct` through `jnp.fft.rfft`; here the same transform
+//! is evaluated with the direct cosine sum, which is exact up to floating
+//! point evaluation order. `norm` follows scipy: `None`/`"backward"` use the
+//! unnormalised pair and `"ortho"` the orthonormal pair.
+
+use std::sync::Arc;
+
+use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::dtypes::DType;
+use crate::_src::host_array::{HostArray, Num, nums_to_storage, storage_to_nums};
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+    (&**array as &dyn std::any::Any)
+        .downcast_ref::<HostArray>()
+        .ok_or_else(|| value_error("expected a host array"))
+}
+
+fn complex_parts(values: &[Num]) -> (Vec<f64>, Vec<f64>) {
+    let mut real = Vec::with_capacity(values.len());
+    let mut imag = Vec::with_capacity(values.len());
+    for value in values {
+        if let Num::C(re, im) = value {
+            real.push(*re);
+            imag.push(*im);
+        } else {
+            real.push(crate::_src::host_array::num_to_f64(*value));
+            imag.push(0.0);
+        }
+    }
+    (real, imag)
+}
+
+fn build(values: Vec<Num>, shape: &[usize], dtype: DType) -> CoreIrValue {
+    Arc::new(
+        HostArray::from_storage(shape.to_vec(), nums_to_storage(&values, dtype))
+            .expect("fft result shape matches the buffer"),
+    ) as CoreIrValue
+}
+
+fn float_dtype(input: DType) -> DType {
+    match input {
+        DType::Float64 | DType::Complex128 => DType::Float64,
+        _ => DType::Float32,
+    }
+}
+
+/// Type-2 DCT along `axis` for a `[lanes, length]` view.
+fn dct_lane(values: &[f64], length: usize, norm: &str, transform: bool) -> Vec<f64> {
+    let mut output = vec![0.0; length];
+    let scale = std::f64::consts::PI / (2.0 * length as f64);
+    if transform {
+        // Forward: y_k = 2 * sum x_n cos(pi k (2n+1) / 2N), or the orthonormal
+        // variant y_0 = sqrt(1/N) sum x, y_k = sqrt(2/N) sum x cos.
+        for (k, slot) in output.iter_mut().enumerate().take(length) {
+            let mut sum = 0.0;
+            for (n, &value) in values.iter().enumerate().take(length) {
+                sum += value * (scale * (k as f64) * (2 * n + 1) as f64).cos();
+            }
+            *slot = match norm {
+                "ortho" if k == 0 => sum / (length as f64).sqrt(),
+                "ortho" => sum * (2.0 / length as f64).sqrt(),
+                _ => 2.0 * sum,
+            };
+        }
+    } else {
+        // Inverse: x_n = (y_0 + 2 sum_{k>=1} y_k cos) / (2N), or the
+        // orthonormal transpose for `"ortho"`.
+        for (n, slot) in output.iter_mut().enumerate().take(length) {
+            *slot = match norm {
+                "ortho" => {
+                    let mut ortho_sum = values[0] / (length as f64).sqrt();
+                    for (k, &value) in values.iter().enumerate().skip(1) {
+                        ortho_sum += value
+                            * (2.0 / length as f64).sqrt()
+                            * (scale * (k as f64) * (2 * n + 1) as f64).cos();
+                    }
+                    ortho_sum
+                }
+                _ => {
+                    let mut sum = values[0];
+                    for (k, &value) in values.iter().enumerate().skip(1) {
+                        sum += 2.0 * value * (scale * (k as f64) * (2 * n + 1) as f64).cos();
+                    }
+                    sum / (2.0 * length as f64)
+                }
+            };
+        }
+    }
+    output
+}
+
+fn transform_axis(
+    x: &CoreIrValue,
+    axis: isize,
+    n: Option<usize>,
+    norm: &str,
+    inverse: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    let array = host(x)?;
+    let shape = array.shape().to_vec();
+    if shape.is_empty() {
+        return Err(value_error("dct requires an array with at least one axis"));
+    }
+    let rank = shape.len();
+    let axis = if axis < 0 {
+        (rank as isize + axis) as usize
+    } else {
+        axis as usize
+    };
+    if axis >= rank {
+        return Err(value_error("axis is out of bounds"));
+    }
+    let length = n.unwrap_or(shape[axis]);
+    let mut resized = shape.clone();
+    resized[axis] = length;
+    let strides_in = crate::_src::host_array::row_major_strides(&shape);
+    let strides_out = crate::_src::host_array::row_major_strides(&resized);
+    let lanes: usize = shape.iter().product::<usize>() / shape[axis].max(1);
+    let (real_values, imag_values) = complex_parts(&storage_to_nums(array.storage()));
+    let mut real_out = vec![0.0; resized.iter().product::<usize>()];
+    let mut imag_out = vec![0.0; real_out.len()];
+    let kept_dims: Vec<usize> = (0..rank).filter(|&dim| dim != axis).collect();
+    let kept_shape: Vec<usize> = kept_dims.iter().map(|&dim| shape[dim]).collect();
+    let kept_strides = crate::_src::host_array::row_major_strides(&kept_shape);
+    for lane in 0..lanes {
+        let mut lane_real = vec![0.0; length];
+        let mut lane_imag = vec![0.0; length];
+        let mut base = 0usize;
+        let mut remainder = lane;
+        for (position, &dim) in kept_dims.iter().enumerate() {
+            let coordinate = remainder.checked_div(kept_strides[position]).unwrap_or(0);
+            remainder %= kept_strides[position].max(1);
+            base += coordinate * strides_in[dim];
+        }
+        for index in 0..shape[axis].min(length) {
+            lane_real[index] = real_values[base + index * strides_in[axis]];
+            lane_imag[index] = imag_values[base + index * strides_in[axis]];
+        }
+        let transformed_real = dct_lane(&lane_real, length, norm, !inverse);
+        let transformed_imag = dct_lane(&lane_imag, length, norm, !inverse);
+        let mut base = 0usize;
+        let mut remainder = lane;
+        for (position, &dim) in kept_dims.iter().enumerate() {
+            let coordinate = remainder.checked_div(kept_strides[position]).unwrap_or(0);
+            remainder %= kept_strides[position].max(1);
+            base += coordinate * strides_out[dim];
+        }
+        for index in 0..length {
+            real_out[base + index * strides_out[axis]] = transformed_real[index];
+            imag_out[base + index * strides_out[axis]] = transformed_imag[index];
+        }
+    }
+    let complex_input = matches!(array.dtype(), DType::Complex64 | DType::Complex128);
+    let dtype = if complex_input {
+        if float_dtype(array.dtype()) == DType::Float64 {
+            DType::Complex128
+        } else {
+            DType::Complex64
+        }
+    } else {
+        float_dtype(array.dtype())
+    };
+    let values: Vec<Num> = if complex_input {
+        real_out
+            .into_iter()
+            .zip(imag_out)
+            .map(|(re, im)| Num::C(re, im))
+            .collect()
+    } else {
+        real_out.into_iter().map(Num::F).collect()
+    };
+    Ok(build(values, &resized, dtype))
+}
+
+fn check_norm(name: &str, norm: &str) -> Result<(), CoreIrError> {
+    if !matches!(norm, "backward" | "ortho" | "none") {
+        return Err(value_error(format!(
+            "jax.scipy.fft.{name}: norm={norm:?} is not implemented"
+        )));
+    }
+    Ok(())
+}
+
+/// `jax.scipy.fft.dct` (type 2 only, as in the source).
+pub fn dct(
+    x: &CoreIrValue,
+    type_: i32,
+    n: Option<usize>,
+    axis: isize,
+    norm: Option<&str>,
+) -> Result<CoreIrValue, CoreIrError> {
+    if type_ != 2 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!("jax.scipy.fft.dct: type {type_} is not implemented"),
+        )));
+    }
+    let norm = norm.unwrap_or("none");
+    check_norm("dct", norm)?;
+    transform_axis(x, axis, n, norm, false)
+}
+
+/// `jax.scipy.fft.idct` (type 2 only, as in the source).
+pub fn idct(
+    x: &CoreIrValue,
+    type_: i32,
+    n: Option<usize>,
+    axis: isize,
+    norm: Option<&str>,
+) -> Result<CoreIrValue, CoreIrError> {
+    if type_ != 2 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!("jax.scipy.fft.idct: type {type_} is not implemented"),
+        )));
+    }
+    let norm = norm.unwrap_or("none");
+    check_norm("idct", norm)?;
+    transform_axis(x, axis, n, norm, true)
+}
+
+/// `jax.scipy.fft.dctn`: compose 1-D DCTs over `axes` (default all axes).
+pub fn dctn(
+    x: &CoreIrValue,
+    type_: i32,
+    s: Option<&[usize]>,
+    axes: Option<&[isize]>,
+    norm: Option<&str>,
+) -> Result<CoreIrValue, CoreIrError> {
+    transform_nd(x, type_, s, axes, norm, false)
+}
+
+/// `jax.scipy.fft.idctn`.
+pub fn idctn(
+    x: &CoreIrValue,
+    type_: i32,
+    s: Option<&[usize]>,
+    axes: Option<&[isize]>,
+    norm: Option<&str>,
+) -> Result<CoreIrValue, CoreIrError> {
+    transform_nd(x, type_, s, axes, norm, true)
+}
+
+fn transform_nd(
+    x: &CoreIrValue,
+    type_: i32,
+    s: Option<&[usize]>,
+    axes: Option<&[isize]>,
+    norm: Option<&str>,
+    inverse: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    if type_ != 2 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!("jax.scipy.fft.dctn: type {type_} is not implemented"),
+        )));
+    }
+    let array = host(x)?;
+    let rank = array.shape().len();
+    let axes: Vec<isize> = match axes {
+        None => (0..rank as isize).collect(),
+        Some(axes) => axes.to_vec(),
+    };
+    if let Some(sizes) = s
+        && sizes.len() != axes.len()
+    {
+        return Err(value_error("s must have one length per transformed axis"));
+    }
+    let mut current = Arc::new(host(x)?.clone()) as CoreIrValue;
+    for (position, &axis) in axes.iter().enumerate() {
+        let length = s.map(|sizes| sizes[position]);
+        current = transform_axis(&current, axis, length, norm.unwrap_or("none"), inverse)?;
+    }
+    Ok(current)
+}

@@ -151,7 +151,16 @@ Tests live in `tests/numpy_lax_test.rs`: reference values for binary/unary
 ufuncs, bool comparison/logical arrays, layout-preserving shape operations, and
 the diagnostics for invalid shapes and empty concatenation.
 
-## ## `jax.numpy.linalg`
+## ## `jax.scipy.fft`
+
+`src/scipy/fft.rs` translates the type-2 DCT family: `dct`/`idct` (axis, `n`
+truncation/zero-padding, `norm=None`/`"backward"`/`"ortho"`, complex inputs
+transformed per component) and `dctn`/`idctn` (composing 1-D transforms over the
+requested axes). The source evaluates the transform through `jnp.fft.rfft`;
+here the equivalent direct cosine sum `y_k = 2 sum_n x_n cos(pi k (2n+1)/2N)`
+is used, with the orthonormal pair derived from it.
+
+## `jax.numpy.linalg`
 
 `src/_src/numpy/linalg.rs` provides `norm` (vector orders `None`/`2`/`1`/`inf`/
 `-inf`/`0`/general `p`, matrix Frobenius/`1`/`inf`, arbitrary axes and
