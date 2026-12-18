@@ -3,8 +3,9 @@ use std::sync::Arc;
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::custom_api_util::ClassToken;
 use jax::tree_util::{
-    GetAttrKey, KeyEntry, PyTreeAuxValue, PyTreeDataclass, PyTreeDataclassFieldValue, PyTreeValue,
-    flatten_one_level_with_keys, register_dataclass, tree_flatten, tree_flatten_with_path,
+    GetAttrKey, KeyEntry, PyTreeAuxValue, PyTreeDataclass, PyTreeDataclassFieldValue,
+    PyTreeRegistry, PyTreeValue, RegistryConfig, default_registry, flatten_one_level_with_keys,
+    register_dataclass, register_dataclass_with_registry, tree_flatten, tree_flatten_with_path,
 };
 use jax::tree_util::{PyTreeNodeClass, flatten_one_level, register_pytree_node_class};
 
@@ -150,6 +151,71 @@ impl PyTreeDataclass for LaterGetterDataclass {
     }
 }
 
+#[jax::_src::core::dataclass(init = preserve, eq = none)]
+struct SelectiveDataclass {
+    value: PyTreeValue,
+    #[dataclass(static_field)]
+    tag: i32,
+}
+
+impl PyTreeDataclass for SelectiveDataclass {
+    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+        match name {
+            "value" => Ok(PyTreeDataclassFieldValue::Data(Arc::clone(&self.value))),
+            "tag" => Ok(PyTreeDataclassFieldValue::Meta(PyTreeAuxValue::new(
+                self.tag,
+            ))),
+            _ => Err(SourceError::new(
+                SourceErrorClass::AttributeError,
+                "unknown field",
+            )),
+        }
+    }
+
+    fn dataclass_construct(
+        _fields: Vec<(String, PyTreeDataclassFieldValue)>,
+    ) -> Result<Self, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "not constructed",
+        ))
+    }
+}
+
+#[test]
+fn dataclass_explicit_registry_is_selective() {
+    let registry = PyTreeRegistry::new(RegistryConfig::default());
+    register_dataclass_with_registry::<SelectiveDataclass>(
+        &registry,
+        ClassToken::native::<SelectiveDataclass>(),
+        None,
+        None,
+        &[],
+    )
+    .unwrap();
+    let macro_registry = PyTreeRegistry::new(RegistryConfig::default());
+    jax::macros::_src::tree_util::register_dataclass!(
+        SelectiveDataclass,
+        ClassToken::native::<SelectiveDataclass>(),
+        &macro_registry,
+        None,
+        None,
+        &[],
+    )
+    .unwrap();
+    let tree = value(SelectiveDataclass {
+        value: value(11_i32),
+        tag: 3,
+    });
+    assert!(registry.flatten_one_level(&tree).unwrap().is_some());
+    assert!(macro_registry.flatten_one_level(&tree).unwrap().is_some());
+    assert!(
+        default_registry()
+            .flatten_one_level(&tree)
+            .unwrap()
+            .is_none()
+    );
+}
 #[test]
 fn dataclass_full_flatten_retains_later_getter_error() {
     register_dataclass::<LaterGetterDataclass>(ClassToken::native::<LaterGetterDataclass>())
