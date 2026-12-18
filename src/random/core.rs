@@ -484,3 +484,64 @@ pub fn maxwell(
         .collect();
     reshape(float_array(maxwell, dtype), shape)
 }
+
+/// `random.truncated_normal` in the default `mode="low"`.
+///
+/// `√2 * erfinv(uniform(erf(lower/√2), erf(upper/√2)))`, clamped to the open
+/// interval `(lower, upper)` after rounding, as in the source. The high/
+/// highest modes need the two-word fixed-point path and are rejected
+/// explicitly.
+pub fn truncated_normal(
+    key: &CoreIrValue,
+    lower: f64,
+    upper: f64,
+    shape: &[usize],
+    dtype: DType,
+    mode: &str,
+) -> Result<CoreIrValue, CoreIrError> {
+    check_float("truncated_normal", dtype)?;
+    if mode != "low" {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!(
+                "truncated_normal mode {mode:?} needs the fixed-point tail path; \
+                 only the low mode is translated"
+            ),
+        )));
+    }
+    let sqrt2 = std::f64::consts::SQRT_2;
+    let lower_std = std::sync::Arc::new(float_array(vec![lower / sqrt2], dtype)) as CoreIrValue;
+    let upper_std = std::sync::Arc::new(float_array(vec![upper / sqrt2], dtype)) as CoreIrValue;
+    let a = crate::scipy::special::erf(&lower_std)?;
+    let b = crate::scipy::special::erf(&upper_std)?;
+    let scalar_value = |array: &CoreIrValue| -> f64 {
+        match host(array).map(|host| host.storage().clone()) {
+            Ok(HostStorage::F32(values)) => values[0] as f64,
+            Ok(HostStorage::F64(values)) => values[0],
+            Ok(other) => panic!("erf returned unexpected storage {other:?}"),
+            Err(error) => panic!("erf failed: {error:?}"),
+        }
+    };
+    let (a, b) = (scalar_value(&a), scalar_value(&b));
+    let uniforms = uniform_values(key, a, b, shape, dtype)?;
+    let inputs = std::sync::Arc::new(float_array(uniforms, dtype)) as CoreIrValue;
+    let inverse = crate::scipy::special::erfinv(&inputs)?;
+    let host_inverse = host(&inverse)?;
+    let (min_out, max_out) = match dtype {
+        DType::Float32 => {
+            let lower = lower as f32;
+            let upper = upper as f32;
+            (lower.next_up() as f64, upper.next_down() as f64)
+        }
+        _ => (lower.next_up(), upper.next_down()),
+    };
+    let mut values: Vec<f64> = match host_inverse.storage() {
+        HostStorage::F32(values) => values.iter().map(|&value| sqrt2 * value as f64).collect(),
+        HostStorage::F64(values) => values.iter().map(|&value| sqrt2 * value).collect(),
+        other => panic!("erfinv returned unexpected storage {other:?}"),
+    };
+    for value in &mut values {
+        *value = value.clamp(min_out, max_out);
+    }
+    reshape(float_array(values, dtype), shape)
+}

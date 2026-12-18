@@ -378,3 +378,54 @@ fn distributional_samplers_match_their_moments() {
     let _ =
         f32_values(&jax::random::normal(&key(0), &[4], jax::_src::dtypes::DType::Float32).unwrap());
 }
+
+#[test]
+fn truncated_normal_stays_inside_its_bounds() {
+    let dtype = jax::_src::dtypes::DType::Float64;
+    let shape = [5_000usize];
+    let samples = jax::random::truncated_normal(&key(0), 0.0, 2.0, &shape, dtype, "low").unwrap();
+    let values = f64_values(&samples);
+    assert!(values.iter().all(|&value| value > 0.0 && value < 2.0));
+
+    // Identity with the source construction: sqrt(2) * erfinv(uniform(erf(a/sqrt2), erf(b/sqrt2))).
+    let sqrt2 = std::f64::consts::SQRT_2;
+    let ((a, b), uniforms) = {
+        let lower = std::sync::Arc::new(jax::_src::host_array::HostArray::from_vec_f64(vec![
+            0.0 / sqrt2,
+        ])) as CoreIrValue;
+        let upper = std::sync::Arc::new(jax::_src::host_array::HostArray::from_vec_f64(vec![
+            2.0 / sqrt2,
+        ])) as CoreIrValue;
+        let erf_a = f64_values(&jax::scipy::special::erf(&lower).unwrap())[0];
+        let erf_b = f64_values(&jax::scipy::special::erf(&upper).unwrap())[0];
+        let uniforms =
+            f64_values(&jax::random::uniform(&key(0), erf_a, erf_b, &shape, dtype).unwrap());
+        ((erf_a, erf_b), uniforms)
+    };
+    let _ = (a, b);
+    let inverse_input: CoreIrValue = std::sync::Arc::new(
+        jax::_src::host_array::HostArray::from_vec_f64(uniforms.clone()),
+    );
+    let expected = f64_values(&jax::scipy::special::erfinv(&inverse_input).unwrap());
+    for (value, inverse) in values.iter().zip(expected.iter()) {
+        let clamped = (sqrt2 * inverse).clamp(0.0_f64.next_up(), 2.0_f64.next_down());
+        assert!((value - clamped).abs() <= 1e-12);
+    }
+
+    // Mean of a standard normal truncated to [0, 2]:
+    // (phi(0) - phi(2)) / (Phi(2) - Phi(0)) ~= 0.7228.
+    assert!(
+        (mean(&values) - 0.7228).abs() < 0.02,
+        "mean {}",
+        mean(&values)
+    );
+
+    // Unsupported modes are rejected, not silently downgraded.
+    let error = jax::random::truncated_normal(&key(0), 0.0, 1.0, &[1], dtype, "high").unwrap_err();
+    match error {
+        CoreIrError::Source(error) => {
+            assert_eq!(error.class(), SourceErrorClass::NotImplementedError)
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
+}

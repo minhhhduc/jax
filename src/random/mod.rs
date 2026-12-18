@@ -17,7 +17,7 @@ pub mod threefry2x32;
 
 pub use core::{
     bernoulli, cauchy, exponential, gumbel, laplace, logistic, maxwell, normal, pareto, rademacher,
-    randint, uniform,
+    randint, truncated_normal, uniform,
 };
 
 use std::sync::Arc;
