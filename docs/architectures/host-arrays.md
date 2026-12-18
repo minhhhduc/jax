@@ -280,6 +280,13 @@ other output positions take the next index dimension), start indices map through
 (`drop` and batching dims report an explicit provider error). Collapsed slice
 dims contribute their base coordinate with no offset.
 
+`lax.scatter`/`scatter_add`/`scatter_mul` (`host_scatter`) mirror the XLA
+scatter: updates rank is the index-space rank plus the window rank, window dims
+map to the non-inserted operand dims (the full extent, so non-inserted mapped
+dims must start at 0), inserted dims take the start index directly, and
+`promise_in_bounds`/`clip`/`fill`/`drop` modes are supported (batching dims are
+an explicit provider error). Duplicate indices combine in scatter order.
+
 `scipy.stats.mode`, `rankdata` and `sem` (`src/scipy/stats/core.rs`) follow
 `_core.py`: mode computes per-lane most-frequent values/counts (with the
 `nan_policy` errors), rankdata implements the sort/`cumsum` rank ladder for

@@ -3205,3 +3205,217 @@ pub fn gather_abstract_eval(
         operand.weak_type,
     ))
 }
+
+// ---------------------------------------------------------------------------
+// Scatter
+// ---------------------------------------------------------------------------
+
+/// Source `ScatterDimensionNumbers`.
+#[derive(Clone, Debug, Default)]
+pub struct ScatterDimensionNumbers {
+    pub update_window_dims: Vec<usize>,
+    pub inserted_window_dims: Vec<usize>,
+    pub scatter_dims_to_operand_dims: Vec<usize>,
+    pub operand_batching_dims: Vec<usize>,
+    pub scatter_indices_batching_dims: Vec<usize>,
+}
+
+/// Combine operation applied by `lax.scatter*`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ScatterCombine {
+    Update,
+    Add,
+    Mul,
+}
+
+impl ScatterCombine {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Update => "update",
+            Self::Add => "add",
+            Self::Mul => "mul",
+        }
+    }
+}
+
+fn scatter_apply(
+    operand: &super::super::core::CoreIrValue,
+    scatter_indices: &super::super::core::CoreIrValue,
+    updates: &super::super::core::CoreIrValue,
+    dimension_numbers: &ScatterDimensionNumbers,
+    combine: ScatterCombine,
+    mode: GatherScatterMode,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let params = host_params(vec![
+        (
+            "dimension_numbers",
+            Arc::new(super::super::tree_util::PyTreeTuple(vec![
+                usizes(&dimension_numbers.update_window_dims),
+                usizes(&dimension_numbers.inserted_window_dims),
+                usizes(&dimension_numbers.scatter_dims_to_operand_dims),
+                usizes(&dimension_numbers.operand_batching_dims),
+                usizes(&dimension_numbers.scatter_indices_batching_dims),
+            ])) as super::super::core::CoreIrValue,
+        ),
+        (
+            "update_kind",
+            Arc::new(combine.as_str().to_owned()) as super::super::core::CoreIrValue,
+        ),
+        (
+            "mode",
+            Arc::new(mode.as_str().to_owned()) as super::super::core::CoreIrValue,
+        ),
+    ]);
+    bind_host(
+        scatter_p(),
+        &[operand.clone(), scatter_indices.clone(), updates.clone()],
+        params,
+    )
+}
+
+/// Source `scatter` (`scatter_p` with an update `XlaComputation`).
+pub fn scatter(
+    operand: &super::super::core::CoreIrValue,
+    scatter_indices: &super::super::core::CoreIrValue,
+    updates: &super::super::core::CoreIrValue,
+    dimension_numbers: &ScatterDimensionNumbers,
+    mode: GatherScatterMode,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    scatter_apply(
+        operand,
+        scatter_indices,
+        updates,
+        dimension_numbers,
+        ScatterCombine::Update,
+        mode,
+    )
+}
+
+/// Source `scatter_add`.
+pub fn scatter_add(
+    operand: &super::super::core::CoreIrValue,
+    scatter_indices: &super::super::core::CoreIrValue,
+    updates: &super::super::core::CoreIrValue,
+    dimension_numbers: &ScatterDimensionNumbers,
+    mode: GatherScatterMode,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    scatter_apply(
+        operand,
+        scatter_indices,
+        updates,
+        dimension_numbers,
+        ScatterCombine::Add,
+        mode,
+    )
+}
+
+/// Source `scatter_mul`.
+pub fn scatter_mul(
+    operand: &super::super::core::CoreIrValue,
+    scatter_indices: &super::super::core::CoreIrValue,
+    updates: &super::super::core::CoreIrValue,
+    dimension_numbers: &ScatterDimensionNumbers,
+    mode: GatherScatterMode,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    scatter_apply(
+        operand,
+        scatter_indices,
+        updates,
+        dimension_numbers,
+        ScatterCombine::Mul,
+        mode,
+    )
+}
+
+/// Source `scatter_p` (multiple results are not required).
+pub fn scatter_p() -> &'static PrimitiveRef {
+    static SCATTER_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("scatter");
+        register_single_param_primitive(&primitive, |avals, params| {
+            scatter_abstract_eval(avals, params)
+        });
+        PrimitiveRef::new(primitive)
+    });
+    &SCATTER_P
+}
+
+pub(crate) fn scatter_numbers(
+    params: &super::super::core::JaxprParams,
+) -> Result<ScatterDimensionNumbers, SourceError> {
+    use super::super::core::SourceErrorClass;
+    let bad = || {
+        SourceError::new(
+            SourceErrorClass::TypeError,
+            "scatter requires dimension_numbers as a 5-tuple",
+        )
+    };
+    let value = read_param(params, "dimension_numbers").ok_or_else(bad)?;
+    let outer = tuple_items(&value).ok_or_else(bad)?;
+    if outer.len() < 3 {
+        return Err(bad());
+    }
+    Ok(ScatterDimensionNumbers {
+        update_window_dims: read_ints(&outer[0]).ok_or_else(bad)?,
+        inserted_window_dims: read_ints(&outer[1]).ok_or_else(bad)?,
+        scatter_dims_to_operand_dims: read_ints(&outer[2]).ok_or_else(bad)?,
+        operand_batching_dims: outer.get(3).and_then(read_ints).unwrap_or_default(),
+        scatter_indices_batching_dims: outer.get(4).and_then(read_ints).unwrap_or_default(),
+    })
+}
+
+pub fn scatter_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    use super::super::core::SourceErrorClass;
+    if avals.len() != 3 {
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "scatter requires operand, scatter_indices and updates",
+        ));
+    }
+    let operand = operand_comparison(avals[0])?;
+    let indices = operand_comparison(avals[1])?;
+    let updates = operand_comparison(avals[2])?;
+    let numbers = scatter_numbers(params)?;
+    if indices.shape.is_empty() {
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "scatter indices must have rank >= 1",
+        ));
+    }
+    if numbers.scatter_dims_to_operand_dims.len()
+        != indices.shape[indices.shape.len() - 1]
+            .to_string()
+            .parse::<usize>()
+            .unwrap_or(0)
+    {
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "scatter scatter_dims_to_operand_dims length must match the index vector",
+        ));
+    }
+    let expected_updates_rank = indices.shape.len() - 1 + numbers.update_window_dims.len();
+    if updates.shape.len() != expected_updates_rank {
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "scatter updates rank must be {}, got {}",
+                expected_updates_rank,
+                updates.shape.len()
+            ),
+        ));
+    }
+    if updates.dtype != operand.dtype {
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "scatter operand and updates must have the same dtype",
+        ));
+    }
+    Ok(shaped_with(
+        &operand,
+        operand.shape.clone(),
+        operand.dtype,
+        operand.weak_type,
+    ))
+}

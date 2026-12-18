@@ -760,9 +760,41 @@ fn eval_lax_primitive(
                 fill_value.as_ref(),
             )?)
         }
-        "reduce" | "reduce_window" | "conv_general_dilated" | "scatter" => Err(provider_error(
-            format!("{name} has no host execution path; use the native backend"),
-        )),
+        "scatter" => {
+            require_args(arrays, 3, name)?;
+            let numbers = super::lax::scatter_numbers(params).map_err(CoreIrError::Source)?;
+            let combine = params
+                .read()
+                .expect("JaxprParams lock poisoned")
+                .get("update_kind")
+                .and_then(|value| {
+                    (&**value as &dyn std::any::Any)
+                        .downcast_ref::<String>()
+                        .cloned()
+                })
+                .unwrap_or_else(|| "update".to_owned());
+            let mode = params
+                .read()
+                .expect("JaxprParams lock poisoned")
+                .get("mode")
+                .map(|value| {
+                    let any = &**value as &dyn std::any::Any;
+                    any.downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| {
+                            any.downcast_ref::<super::lax::GatherScatterMode>()
+                                .map(|mode| mode.as_str().to_owned())
+                        })
+                        .unwrap_or_else(|| "promise_in_bounds".to_owned())
+                })
+                .unwrap_or_else(|| "promise_in_bounds".to_owned());
+            single(host_scatter(
+                &arrays[0], &arrays[1], &arrays[2], &numbers, &combine, &mode,
+            )?)
+        }
+        "reduce" | "reduce_window" | "conv_general_dilated" => Err(provider_error(format!(
+            "{name} has no host execution path; use the native backend"
+        ))),
         other => Err(provider_error(format!(
             "primitive {other} is not implemented by the host evaluation provider"
         ))),
@@ -1192,4 +1224,242 @@ fn host_gather(
         super::super::host_array::nums_to_storage(&output, operand.dtype()),
     )
     .map_err(host_error)
+}
+
+fn num_add(
+    left: super::super::host_array::Num,
+    right: super::super::host_array::Num,
+) -> super::super::host_array::Num {
+    use super::super::host_array::Num;
+    match (left, right) {
+        (Num::F(a), Num::F(b)) => Num::F(a + b),
+        (Num::C(ar, ai), Num::C(br, bi)) => Num::C(ar + br, ai + bi),
+        (Num::U(a), Num::U(b)) => Num::U(a.wrapping_add(b)),
+        (Num::U(a), Num::I(b)) => Num::I((a as i128).wrapping_add(b)),
+        (Num::I(a), Num::U(b)) => Num::I(a.wrapping_add(b as i128)),
+        (Num::I(a), Num::I(b)) => Num::I(a.wrapping_add(b)),
+        (a, b) => Num::F(
+            super::super::host_array::num_to_f64(a) + super::super::host_array::num_to_f64(b),
+        ),
+    }
+}
+
+fn num_mul(
+    left: super::super::host_array::Num,
+    right: super::super::host_array::Num,
+) -> super::super::host_array::Num {
+    use super::super::host_array::Num;
+    match (left, right) {
+        (Num::F(a), Num::F(b)) => Num::F(a * b),
+        (Num::C(ar, ai), Num::C(br, bi)) => Num::C(ar * br - ai * bi, ar * bi + ai * br),
+        (Num::U(a), Num::U(b)) => Num::U(a.wrapping_mul(b)),
+        (Num::U(a), Num::I(b)) => Num::I((a as i128).wrapping_mul(b)),
+        (Num::I(a), Num::U(b)) => Num::I(a.wrapping_mul(b as i128)),
+        (Num::I(a), Num::I(b)) => Num::I(a.wrapping_mul(b)),
+        (a, b) => Num::F(
+            super::super::host_array::num_to_f64(a) * super::super::host_array::num_to_f64(b),
+        ),
+    }
+}
+
+/// Host `lax.scatter*` for update/add/mul with empty batching dims.
+fn host_scatter(
+    operand: &HostArray,
+    indices: &HostArray,
+    updates: &HostArray,
+    numbers: &super::lax::ScatterDimensionNumbers,
+    combine: &str,
+    mode: &str,
+) -> Result<HostArray, CoreIrError> {
+    use super::super::host_array::{num_to_i128, nums_to_storage, storage_to_nums};
+    if !numbers.operand_batching_dims.is_empty() {
+        return Err(provider_error(
+            "scatter with operand_batching_dims is not implemented by the host provider",
+        ));
+    }
+    if !matches!(mode, "promise_in_bounds" | "clip" | "fill" | "drop") {
+        return Err(provider_error(format!(
+            "scatter mode {mode:?} is not implemented by the host provider"
+        )));
+    }
+    if !matches!(combine, "update" | "add" | "mul") {
+        return Err(provider_error(format!(
+            "scatter combine {combine:?} is not implemented by the host provider"
+        )));
+    }
+    let operand_shape = operand.shape().to_vec();
+    let operand_rank = operand_shape.len();
+    let index_shape = indices.shape().to_vec();
+    if index_shape.is_empty() {
+        return Err(provider_error("scatter indices must have rank >= 1"));
+    }
+    let index_vector_dim = index_shape.len() - 1;
+    let k = index_shape[index_vector_dim];
+    if k != numbers.scatter_dims_to_operand_dims.len() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            "scatter scatter_dims_to_operand_dims length must match the index vector",
+        )));
+    }
+    let index_space = &index_shape[..index_vector_dim];
+    let index_count: usize = index_space.iter().product();
+    let index_space_strides = super::super::host_array::row_major_strides(index_space);
+
+    let window_operand_dims: Vec<usize> = (0..operand_rank)
+        .filter(|dim| !numbers.inserted_window_dims.contains(dim))
+        .collect();
+    let window_extents: Vec<usize> = window_operand_dims
+        .iter()
+        .map(|&dim| operand_shape[dim])
+        .collect();
+    let window_rank = window_extents.len();
+    let updates_shape = updates.shape().to_vec();
+    if updates_shape.len() != index_space.len() + window_rank {
+        return Err(provider_error(
+            "scatter updates rank must equal the index space rank plus the window rank",
+        ));
+    }
+    // Decode the updates layout: window dims hold window coordinates, the rest
+    // hold index-space coordinates in order.
+    let mut updates_is_window = vec![false; updates_shape.len()];
+    for &position in &numbers.update_window_dims {
+        if position >= updates_shape.len() {
+            return Err(provider_error("scatter update_window_dims out of range"));
+        }
+        updates_is_window[position] = true;
+    }
+    let mut index_positions = Vec::new();
+    let mut window_positions = Vec::new();
+    let mut next_index = 0usize;
+    let mut next_window = 0usize;
+    for (position, &is_window) in updates_is_window.iter().enumerate() {
+        if is_window {
+            if next_window >= window_rank {
+                return Err(provider_error("scatter has too many update window dims"));
+            }
+            if updates_shape[position] != window_extents[next_window] {
+                return Err(provider_error(
+                    "scatter window dimension size must match the operand dimension",
+                ));
+            }
+            window_positions.push(position);
+            next_window += 1;
+        } else {
+            if next_index >= index_space.len() || updates_shape[position] != index_space[next_index]
+            {
+                return Err(provider_error(
+                    "scatter non-window update dims must match the index space",
+                ));
+            }
+            index_positions.push(position);
+            next_index += 1;
+        }
+    }
+    let updates_strides = super::super::host_array::row_major_strides(&updates_shape);
+    let operand_strides = super::super::host_array::row_major_strides(&operand_shape);
+    let window_strides = super::super::host_array::row_major_strides(&window_extents);
+    let window_size: usize = window_extents.iter().product();
+    let operand_values = storage_to_nums(operand.storage());
+    let index_values: Vec<i128> = storage_to_nums(indices.storage())
+        .into_iter()
+        .map(num_to_i128)
+        .collect();
+    let update_values = storage_to_nums(updates.storage());
+    let mut output = operand_values.clone();
+
+    for index_flat in 0..index_count {
+        let mut index_coords = vec![0usize; index_space.len()];
+        let mut remainder = index_flat;
+        for dim in 0..index_space.len() {
+            let stride = index_space_strides[dim];
+            index_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
+            remainder %= stride.max(1);
+        }
+        let mut base = vec![0i128; operand_rank];
+        let mut skip = false;
+        for (position, &operand_dim) in numbers.scatter_dims_to_operand_dims.iter().enumerate() {
+            if operand_dim >= operand_rank {
+                return Err(CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "Invalid scatter_dims_to_operand_dims entry",
+                )));
+            }
+            let value = index_values[index_flat * k + position];
+            let inserted = numbers.inserted_window_dims.contains(&operand_dim);
+            let extent = if inserted {
+                1
+            } else {
+                operand_shape[operand_dim]
+            };
+            let limit = operand_shape[operand_dim] as i128;
+            let value = match mode {
+                "clip" => value.clamp(0, (limit - extent as i128).max(0)),
+                "fill" | "drop" => value,
+                _ => value,
+            };
+            if value < 0 || value + extent as i128 > limit {
+                match mode {
+                    "fill" | "drop" => {
+                        skip = true;
+                        break;
+                    }
+                    "clip" => {}
+                    _ => {
+                        return Err(provider_error(format!(
+                            "scatter index {value} is out of bounds for operand dimension \
+                             {operand_dim}"
+                        )));
+                    }
+                }
+            }
+            if value < 0 || value + extent as i128 > limit {
+                return Err(provider_error(format!(
+                    "scatter index {value} is out of bounds for operand dimension {operand_dim}"
+                )));
+            }
+            base[operand_dim] = value;
+        }
+        if skip {
+            continue;
+        }
+        for window_flat in 0..window_size {
+            let mut window_coords = vec![0usize; window_rank];
+            let mut remainder = window_flat;
+            for dim in 0..window_rank {
+                let stride = window_strides[dim];
+                window_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
+                remainder %= stride.max(1);
+            }
+            let mut operand_flat = 0usize;
+            for &operand_dim in &window_operand_dims {
+                let window_index = window_operand_dims
+                    .iter()
+                    .position(|&dim| dim == operand_dim)
+                    .expect("window dim exists");
+                operand_flat += window_coords[window_index] * operand_strides[operand_dim];
+            }
+            for (operand_dim, &start) in base.iter().enumerate() {
+                if window_operand_dims.contains(&operand_dim) {
+                    continue;
+                }
+                operand_flat += start as usize * operand_strides[operand_dim];
+            }
+            let mut updates_flat = 0usize;
+            for (index_dim, &updates_dim) in index_positions.iter().enumerate() {
+                updates_flat += index_coords[index_dim] * updates_strides[updates_dim];
+            }
+            for (window_dim, &updates_dim) in window_positions.iter().enumerate() {
+                updates_flat += window_coords[window_dim] * updates_strides[updates_dim];
+            }
+            let update = update_values[updates_flat];
+            output[operand_flat] = match combine {
+                "add" => num_add(output[operand_flat], update),
+                "mul" => num_mul(output[operand_flat], update),
+                _ => update,
+            };
+        }
+    }
+
+    HostArray::from_storage(operand_shape, nums_to_storage(&output, operand.dtype()))
+        .map_err(host_error)
 }

@@ -440,7 +440,7 @@ fn unsupported_primitives_report_provider_errors() {
         vec![new_jaxpr_eqn(
             vec![Atom::Var(x)],
             vec![Var::new(aval(&[2], DType::Float32))],
-            primitive_ref("scatter"),
+            primitive_ref("conv_general_dilated"),
             IndexMap::new(),
             Effects::new(),
             Some(new_source_info()),
