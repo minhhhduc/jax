@@ -279,3 +279,226 @@ fn transform_nd(
     }
     Ok(current)
 }
+
+/// Type-2 DST along one lane.
+fn dst_lane(values: &[f64], length: usize, norm: &str, forward: bool) -> Vec<f64> {
+    let mut output = vec![0.0; length];
+    let scale = std::f64::consts::PI / (2.0 * length as f64);
+    if forward {
+        // Forward DST-II: y_k = 2 * sum_n x_n sin(pi (k+1) (2n+1) / (2N))
+        for (k, slot) in output.iter_mut().enumerate().take(length) {
+            let mut sum = 0.0;
+            for (n, &value) in values.iter().enumerate().take(length) {
+                sum += value * (scale * (k + 1) as f64 * (2 * n + 1) as f64).sin();
+            }
+            *slot = match norm {
+                "ortho" if k + 1 == length => sum / (length as f64).sqrt(),
+                "ortho" => sum * (2.0 / length as f64).sqrt(),
+                _ => 2.0 * sum,
+            };
+        }
+    } else {
+        // Inverse DST-II (DST-III).
+        for (n, slot) in output.iter_mut().enumerate().take(length) {
+            *slot = match norm {
+                "ortho" => {
+                    let mut sum = 0.0;
+                    for (k, &value) in values.iter().enumerate().take(length) {
+                        let factor = if k + 1 == length {
+                            1.0 / (length as f64).sqrt()
+                        } else {
+                            (2.0 / length as f64).sqrt()
+                        };
+                        sum += value * factor * (scale * (k + 1) as f64 * (2 * n + 1) as f64).sin();
+                    }
+                    sum
+                }
+                _ => {
+                    let mut sum = values[length - 1]
+                        * (scale * length as f64 * (2 * n + 1) as f64).sin();
+                    for (k, &value) in values.iter().enumerate().take(length - 1) {
+                        sum += 2.0 * value * (scale * (k + 1) as f64 * (2 * n + 1) as f64).sin();
+                    }
+                    sum / (2.0 * length as f64)
+                }
+            };
+        }
+    }
+    output
+}
+
+fn transform_dst_axis(
+    x: &CoreIrValue,
+    axis: isize,
+    n: Option<usize>,
+    norm: &str,
+    inverse: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    let array = host(x)?;
+    let shape = array.shape().to_vec();
+    if shape.is_empty() {
+        return Err(value_error("dst requires an array with at least one axis"));
+    }
+    let rank = shape.len();
+    let axis = if axis < 0 {
+        (rank as isize + axis) as usize
+    } else {
+        axis as usize
+    };
+    if axis >= rank {
+        return Err(value_error("axis is out of bounds"));
+    }
+    let length = n.unwrap_or(shape[axis]);
+    let mut resized = shape.clone();
+    resized[axis] = length;
+    let strides_in = crate::_src::host_array::row_major_strides(&shape);
+    let strides_out = crate::_src::host_array::row_major_strides(&resized);
+    let lanes: usize = shape.iter().product::<usize>() / shape[axis].max(1);
+    let (real_values, imag_values) = complex_parts(&storage_to_nums(array.storage()));
+    let mut real_out = vec![0.0; resized.iter().product::<usize>()];
+    let mut imag_out = vec![0.0; real_out.len()];
+    let kept_dims: Vec<usize> = (0..rank).filter(|&dim| dim != axis).collect();
+    let kept_shape: Vec<usize> = kept_dims.iter().map(|&dim| shape[dim]).collect();
+    let kept_strides = crate::_src::host_array::row_major_strides(&kept_shape);
+    for lane in 0..lanes {
+        let mut lane_real = vec![0.0; length];
+        let mut lane_imag = vec![0.0; length];
+        let mut base = 0usize;
+        let mut remainder = lane;
+        for (position, &dim) in kept_dims.iter().enumerate() {
+            let coordinate = remainder.checked_div(kept_strides[position]).unwrap_or(0);
+            remainder %= kept_strides[position].max(1);
+            base += coordinate * strides_in[dim];
+        }
+        for index in 0..shape[axis].min(length) {
+            lane_real[index] = real_values[base + index * strides_in[axis]];
+            lane_imag[index] = imag_values[base + index * strides_in[axis]];
+        }
+        let transformed_real = dst_lane(&lane_real, length, norm, !inverse);
+        let transformed_imag = dst_lane(&lane_imag, length, norm, !inverse);
+        let mut base = 0usize;
+        let mut remainder = lane;
+        for (position, &dim) in kept_dims.iter().enumerate() {
+            let coordinate = remainder.checked_div(kept_strides[position]).unwrap_or(0);
+            remainder %= kept_strides[position].max(1);
+            base += coordinate * strides_out[dim];
+        }
+        for index in 0..length {
+            real_out[base + index * strides_out[axis]] = transformed_real[index];
+            imag_out[base + index * strides_out[axis]] = transformed_imag[index];
+        }
+    }
+    let complex_input = matches!(array.dtype(), DType::Complex64 | DType::Complex128);
+    let dtype = if complex_input {
+        if float_dtype(array.dtype()) == DType::Float64 {
+            DType::Complex128
+        } else {
+            DType::Complex64
+        }
+    } else {
+        float_dtype(array.dtype())
+    };
+    let values: Vec<Num> = if complex_input {
+        real_out
+            .into_iter()
+            .zip(imag_out)
+            .map(|(re, im)| Num::C(re, im))
+            .collect()
+    } else {
+        real_out.into_iter().map(Num::F).collect()
+    };
+    Ok(build(values, &resized, dtype))
+}
+
+/// `jax.scipy.fft.dst` (type 2 only).
+pub fn dst(
+    x: &CoreIrValue,
+    type_: i32,
+    n: Option<usize>,
+    axis: isize,
+    norm: Option<&str>,
+) -> Result<CoreIrValue, CoreIrError> {
+    if type_ != 2 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!("jax.scipy.fft.dst: type {type_} is not implemented"),
+        )));
+    }
+    let norm = norm.unwrap_or("none");
+    check_norm("dst", norm)?;
+    transform_dst_axis(x, axis, n, norm, false)
+}
+
+/// `jax.scipy.fft.idst` (type 2 only).
+pub fn idst(
+    x: &CoreIrValue,
+    type_: i32,
+    n: Option<usize>,
+    axis: isize,
+    norm: Option<&str>,
+) -> Result<CoreIrValue, CoreIrError> {
+    if type_ != 2 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!("jax.scipy.fft.idst: type {type_} is not implemented"),
+        )));
+    }
+    let norm = norm.unwrap_or("none");
+    check_norm("idst", norm)?;
+    transform_dst_axis(x, axis, n, norm, true)
+}
+
+/// `jax.scipy.fft.dstn`: compose 1-D type-2 DSTs over `axes` (default all axes).
+pub fn dstn(
+    x: &CoreIrValue,
+    type_: i32,
+    s: Option<&[usize]>,
+    axes: Option<&[isize]>,
+    norm: Option<&str>,
+) -> Result<CoreIrValue, CoreIrError> {
+    transform_dst_nd(x, type_, s, axes, norm, false)
+}
+
+/// `jax.scipy.fft.idstn`.
+pub fn idstn(
+    x: &CoreIrValue,
+    type_: i32,
+    s: Option<&[usize]>,
+    axes: Option<&[isize]>,
+    norm: Option<&str>,
+) -> Result<CoreIrValue, CoreIrError> {
+    transform_dst_nd(x, type_, s, axes, norm, true)
+}
+
+fn transform_dst_nd(
+    x: &CoreIrValue,
+    type_: i32,
+    s: Option<&[usize]>,
+    axes: Option<&[isize]>,
+    norm: Option<&str>,
+    inverse: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    if type_ != 2 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!("jax.scipy.fft.dstn: type {type_} is not implemented"),
+        )));
+    }
+    let array = host(x)?;
+    let rank = array.shape().len();
+    let axes: Vec<isize> = match axes {
+        None => (0..rank as isize).collect(),
+        Some(axes) => axes.to_vec(),
+    };
+    if let Some(sizes) = s
+        && sizes.len() != axes.len()
+    {
+        return Err(value_error("s must have one length per transformed axis"));
+    }
+    let mut current = Arc::new(host(x)?.clone()) as CoreIrValue;
+    for (position, &axis) in axes.iter().enumerate() {
+        let length = s.map(|sizes| sizes[position]);
+        current = transform_dst_axis(&current, axis, length, norm.unwrap_or("none"), inverse)?;
+    }
+    Ok(current)
+}

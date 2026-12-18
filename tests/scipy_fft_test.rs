@@ -76,3 +76,28 @@ fn dctn_transforms_each_axis() {
         close(*actual, *expected);
     }
 }
+
+#[test]
+fn dst_and_dstn_round_trip() {
+    let x = arr(&[4], vec![1.0, 2.0, 3.0, 4.0]);
+    let transformed = fft::dst(&x, 2, None, -1, None).unwrap();
+    let restored = data(&fft::idst(&transformed, 2, None, -1, None).unwrap());
+    for (actual, expected) in restored.iter().zip([1.0, 2.0, 3.0, 4.0].iter()) {
+        close(*actual, *expected);
+    }
+
+    let ortho = fft::dst(&x, 2, None, -1, Some("ortho")).unwrap();
+    let ortho_back = data(&fft::idst(&ortho, 2, None, -1, Some("ortho")).unwrap());
+    for (actual, expected) in ortho_back.iter().zip([1.0, 2.0, 3.0, 4.0].iter()) {
+        close(*actual, *expected);
+    }
+
+    let matrix = arr(&[2, 3], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let m_t = fft::dstn(&matrix, 2, None, None, None).unwrap();
+    let m_back = data(&fft::idstn(&m_t, 2, None, None, None).unwrap());
+    for (actual, expected) in m_back.iter().zip([1.0, 2.0, 3.0, 4.0, 5.0, 6.0].iter()) {
+        close(*actual, *expected);
+    }
+
+    assert!(fft::dst(&x, 3, None, -1, None).is_err());
+}
