@@ -370,6 +370,7 @@ struct CustomNodeRegistration {
     flatten_with_keys: Option<FlattenWithKeysFn>,
     dataclass_meta: Option<DataclassMetaFn>,
     dataclass_data: Option<DataclassDataFn>,
+    dataclass_data_fields: Option<Arc<[String]>>,
     dataclass_data_count: usize,
     unflatten: UnflattenFn,
     dataclass: bool,
@@ -583,6 +584,7 @@ impl PyTreeRegistry {
         flatten_with_keys: Option<FlattenWithKeysFn>,
         dataclass_meta: Option<DataclassMetaFn>,
         dataclass_data: Option<DataclassDataFn>,
+        dataclass_data_fields: Option<Arc<[String]>>,
         dataclass_data_count: usize,
         dataclass: bool,
     ) -> Result<(), SourceError> {
@@ -593,6 +595,7 @@ impl PyTreeRegistry {
             flatten_with_keys,
             dataclass_meta,
             dataclass_data,
+            dataclass_data_fields,
             dataclass_data_count,
             unflatten,
             dataclass,
@@ -749,10 +752,15 @@ impl PyTreeRegistry {
                             .into_iter()
                             .enumerate()
                             .map(|(idx, child)| {
-                                (
-                                    KeyEntry::FlattenedIndex(FlattenedIndexKey { key: idx }),
-                                    child,
-                                )
+                                let key = reg
+                                    .dataclass_data_fields
+                                    .as_ref()
+                                    .and_then(|fields| fields.get(idx))
+                                    .map_or_else(
+                                        || KeyEntry::FlattenedIndex(FlattenedIndexKey { key: idx }),
+                                        |name| KeyEntry::GetAttr(GetAttrKey { name: name.clone() }),
+                                    );
+                                (key, child)
                             })
                             .collect();
                         (pairs, aux)
@@ -915,11 +923,20 @@ impl PyTreeRegistry {
                 .dataclass_data
                 .as_ref()
                 .expect("dataclass data callback");
+            let data_fields = reg
+                .dataclass_data_fields
+                .as_ref()
+                .expect("dataclass data field names");
             let mut num_leaves = 0;
             let mut num_nodes = 1;
             for index in 0..reg.dataclass_data_count {
                 let child = data(tree, index)?;
-                key_path.push(KeyEntry::FlattenedIndex(FlattenedIndexKey { key: index }));
+                let field_name = data_fields
+                    .get(index)
+                    .expect("dataclass data field name index");
+                key_path.push(KeyEntry::GetAttr(GetAttrKey {
+                    name: field_name.clone(),
+                }));
                 let (child_leaves, child_nodes) = self.flatten_rec(
                     &child,
                     key_path,
@@ -1413,6 +1430,7 @@ fn register_pytree_node_kind(
     flatten_with_keys: Option<FlattenWithKeysFn>,
     dataclass_meta: Option<DataclassMetaFn>,
     dataclass_data: Option<DataclassDataFn>,
+    dataclass_data_fields: Option<Arc<[String]>>,
     dataclass_data_count: usize,
     dataclass: bool,
 ) -> Result<(), SourceError> {
@@ -1442,6 +1460,7 @@ fn register_pytree_node_kind(
             flatten_with_keys.clone(),
             dataclass_meta.as_ref().map(Arc::clone),
             dataclass_data.as_ref().map(Arc::clone),
+            dataclass_data_fields.as_ref().map(Arc::clone),
             dataclass_data_count,
             dataclass,
         )?;
@@ -1463,6 +1482,7 @@ pub fn register_pytree_node(
         None,
         unflatten,
         flatten_with_keys,
+        None,
         None,
         None,
         0,
@@ -1829,6 +1849,7 @@ where
         None,
         Some(dataclass_meta),
         Some(dataclass_data),
+        Some(Arc::from(data_fields.clone())),
         data_fields.len(),
         true,
     )?;

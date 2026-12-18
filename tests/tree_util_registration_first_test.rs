@@ -3,7 +3,8 @@ use std::sync::Arc;
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::custom_api_util::ClassToken;
 use jax::tree_util::{
-    PyTreeAuxValue, PyTreeDataclass, PyTreeDataclassFieldValue, PyTreeValue, register_dataclass,
+    GetAttrKey, KeyEntry, PyTreeAuxValue, PyTreeDataclass, PyTreeDataclassFieldValue, PyTreeValue,
+    flatten_one_level_with_keys, register_dataclass, tree_flatten, tree_flatten_with_path,
 };
 use jax::tree_util::{PyTreeNodeClass, flatten_one_level, register_pytree_node_class};
 
@@ -117,6 +118,53 @@ impl PyTreeDataclass for StackedDataclass {
     }
 }
 
+#[jax::_src::core::dataclass(init = preserve, eq = none)]
+struct LaterGetterDataclass {
+    first: PyTreeValue,
+    #[allow(dead_code)]
+    later: PyTreeValue,
+}
+
+impl PyTreeDataclass for LaterGetterDataclass {
+    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+        match name {
+            "first" => Ok(PyTreeDataclassFieldValue::Data(Arc::clone(&self.first))),
+            "later" => Err(SourceError::new(
+                SourceErrorClass::AttributeError,
+                "later getter failed",
+            )),
+            _ => Err(SourceError::new(
+                SourceErrorClass::AttributeError,
+                "unknown field",
+            )),
+        }
+    }
+
+    fn dataclass_construct(
+        _fields: Vec<(String, PyTreeDataclassFieldValue)>,
+    ) -> Result<Self, SourceError> {
+        Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "not constructed",
+        ))
+    }
+}
+
+#[test]
+fn dataclass_full_flatten_retains_later_getter_error() {
+    register_dataclass::<LaterGetterDataclass>(ClassToken::native::<LaterGetterDataclass>())
+        .unwrap();
+    let error = tree_flatten(
+        &value(LaterGetterDataclass {
+            first: value(1_i32),
+            later: value(2_i32),
+        }),
+        None,
+    )
+    .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::AttributeError);
+    assert_eq!(error.message, "later getter failed");
+}
 #[test]
 fn manual_dataclass_registration_consumes_attribute_metadata_first() {
     let token = ClassToken::native::<EarlyAttributedDataclass>();
@@ -144,6 +192,31 @@ fn stacked_dataclass_registration_uses_generated_metadata_inventory() {
     }))
     .unwrap();
     assert_eq!(flattened.0.len(), 1);
+    let keyed = flatten_one_level_with_keys(&value(StackedDataclass {
+        value: value(5_i32),
+        tag: 9,
+    }))
+    .unwrap();
+    assert_eq!(
+        keyed.0[0].0,
+        KeyEntry::GetAttr(GetAttrKey {
+            name: "value".to_owned(),
+        })
+    );
+    let (paths, _) = tree_flatten_with_path(
+        &value(StackedDataclass {
+            value: value(6_i32),
+            tag: 10,
+        }),
+        None,
+    )
+    .unwrap();
+    assert_eq!(
+        paths[0].0,
+        vec![KeyEntry::GetAttr(GetAttrKey {
+            name: "value".to_owned(),
+        })]
+    );
     assert_eq!(
         flattened
             .1
