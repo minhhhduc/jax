@@ -28,6 +28,7 @@ pub mod indexing;
 pub mod interpreters;
 pub mod lax;
 pub mod lax_reference;
+pub mod layout;
 pub mod lib;
 pub mod linear_util;
 pub mod literals;
