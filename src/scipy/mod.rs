@@ -1,5 +1,6 @@
 //! Upstream `jax/scipy` translation.
 
+pub mod cluster;
 pub mod fft;
 pub mod integrate;
 pub mod linalg;
