@@ -43,6 +43,7 @@ pub mod pjit;
 pub mod pretty_printer;
 pub mod prng;
 pub mod reduction_order;
+pub mod r#ref;
 pub mod scipy;
 pub mod sharding;
 pub mod sharding_impls;
