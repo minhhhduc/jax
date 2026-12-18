@@ -189,3 +189,62 @@ fn pad_and_iota_bind_their_parameters() {
         other => panic!("expected i32 storage, got {other:?}"),
     }
 }
+
+#[test]
+fn sort_orders_operands_and_applies_the_permutation() {
+    // Ascending 1-D sort.
+    let x = arr(&[4], vec![3.0, -1.0, 2.0, 0.5]);
+    let sorted = lax::sort(&[Arc::clone(&x)], -1, true, 1).unwrap();
+    assert_eq!(f32_data(&sorted[0]), vec![-1.0, 0.5, 2.0, 3.0]);
+
+    // NaN sorts last and -0.0 equals 0.0.
+    let with_nan = arr(&[4], vec![f32::NAN, 1.0, -0.0, f32::NEG_INFINITY]);
+    let sorted = lax::sort(&[Arc::clone(&with_nan)], -1, true, 1).unwrap();
+    let values = f32_data(&sorted[0]);
+    assert_eq!(values[0], f32::NEG_INFINITY);
+    // -0.0 and 0.0 compare equal, so the stable sort keeps -0.0 first.
+    assert_eq!(values[1], 0.0);
+    assert!(values[1].is_sign_negative());
+    assert_eq!(values[2], 1.0);
+    assert!(values[3].is_nan());
+
+    // sort_key_val carries values along with the key permutation.
+    let keys = arr(&[3], vec![2.0, 1.0, 3.0]);
+    let values: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![20, 10, 30]));
+    let (sorted_keys, sorted_values) = lax::sort_key_val(&keys, &values, -1, true).unwrap();
+    assert_eq!(f32_data(&sorted_keys), vec![1.0, 2.0, 3.0]);
+    match host(&sorted_values).storage() {
+        HostStorage::I32(items) => assert_eq!(items, &vec![10, 20, 30]),
+        other => panic!("expected i32 storage, got {other:?}"),
+    }
+
+    // Sorting along axis 0 sorts each column independently.
+    let grid = arr(&[3, 2], vec![3.0, 1.0, 2.0, 4.0, 1.0, 2.0]);
+    let sorted = lax::sort(&[Arc::clone(&grid)], 0, true, 1).unwrap();
+    assert_eq!(f32_data(&sorted[0]), vec![1.0, 1.0, 2.0, 2.0, 3.0, 4.0]);
+    assert_eq!(host(&sorted[0]).shape(), &[3, 2]);
+
+    // Multi-key lexicographic ordering.
+    let primary: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![1, 0, 1, 0]));
+    let secondary: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![9, 5, 1, 5]));
+    let payload: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![0, 1, 2, 3]));
+    let sorted = lax::sort(&[primary, secondary, payload], -1, true, 2).unwrap();
+    match host(&sorted[0]).storage() {
+        HostStorage::I32(items) => assert_eq!(items, &vec![0, 0, 1, 1]),
+        other => panic!("expected i32 storage, got {other:?}"),
+    }
+    match host(&sorted[1]).storage() {
+        HostStorage::I32(items) => assert_eq!(items, &vec![5, 5, 1, 9]),
+        other => panic!("expected i32 storage, got {other:?}"),
+    }
+    match host(&sorted[2]).storage() {
+        HostStorage::I32(items) => assert_eq!(items, &vec![1, 3, 2, 0]),
+        other => panic!("expected i32 storage, got {other:?}"),
+    }
+
+    // Shape and num_keys validation.
+    let mismatched: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![1, 2]));
+    assert!(lax::sort(&[Arc::clone(&keys), mismatched], -1, true, 1).is_err());
+    assert!(lax::sort(&[Arc::clone(&keys)], -1, true, 2).is_err());
+    assert!(lax::sort(&[Arc::clone(&keys)], 5, true, 1).is_err());
+}

@@ -262,6 +262,16 @@ rounds of stable random-key sorts along the axis, implemented per column so any
 axis works; non-independent permutations on arrays of rank > 1 shuffle an index
 vector and then take along the axis, preserving column pairing.
 
+`lax.sort` (`src/_src/lax/lax.rs` + `host_sort` in `eval.rs`) implements XLA's
+total order per lane: ascending, `-0.0 == 0.0`, NaN last, complex lexicographic
+`(re, im)`, and lexicographic multi-key sorts for `num_keys > 1`; `sort_key_val`
+carries payload operands with the key permutation. The eager binding validates
+equal shapes, `num_keys` bounds and the axis in the host provider, because
+`Primitive.bind`'s abstract rule is bypassed on that path.
+`jnp.sort`/`jnp.argsort` (`src/_src/numpy/sorting.rs`) follow the source: `axis=None`
+flattens, descending reverses the ascending result (NaNs first), and stable
+descending `argsort` reverses array and iota before the sort.
+
 `src/random/philox.rs` translates `philox2x32` (1-word key) and `philox4x32`
 (2-word key): 10 Random123 rounds with `mulhilo`, the seed/fold-in hash mixing,
 `split` (counters from the 64-bit iota), raw bit streams, and the

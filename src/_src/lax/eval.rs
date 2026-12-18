@@ -652,6 +652,71 @@ fn eval_lax_primitive(
                     .map_err(host_error)?,
             )
         }
+        "sort" => {
+            if arrays.is_empty() {
+                return Err(provider_error("sort requires at least one operand"));
+            }
+            let dimension = param_int(params, "dimension")
+                .map_err(CoreIrError::Source)?
+                .map(|value| value.to_string().parse::<isize>().unwrap_or(-1))
+                .unwrap_or(-1);
+            let num_keys = param_int(params, "num_keys")
+                .map_err(CoreIrError::Source)?
+                .map(|value| value.to_string().parse::<usize>().unwrap_or(1))
+                .unwrap_or(1);
+            let rank = arrays[0].shape().len() as isize;
+            if rank == 0 {
+                return Err(provider_error("sort requires a non-scalar operand"));
+            }
+            let axis = if dimension < 0 {
+                (rank + dimension) as usize
+            } else {
+                dimension as usize
+            };
+            if axis >= rank as usize {
+                return Err(provider_error(format!(
+                    "sort: dimension {dimension} is out of bounds for rank {rank}"
+                )));
+            }
+            let shape = arrays[0].shape().to_vec();
+            if arrays.iter().any(|array| array.shape() != shape.as_slice()) {
+                let shapes = arrays
+                    .iter()
+                    .map(|array| {
+                        format!(
+                            "({})",
+                            array
+                                .shape()
+                                .iter()
+                                .map(|dim| dim.to_string())
+                                .collect::<Vec<_>>()
+                                .join(", ")
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                return Err(CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    format!("Arguments to sort must have equal shapes, got: {shapes}"),
+                )));
+            }
+            if num_keys == 0 || num_keys > arrays.len() {
+                return Err(CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    format!(
+                        "num_keys={num_keys} must be between 1 and len(operand)={}",
+                        arrays.len()
+                    ),
+                )));
+            }
+            let sorted = host_sort(arrays, axis, num_keys)?;
+            Ok(EvalOutput::Multiple(
+                sorted
+                    .into_iter()
+                    .map(|array| Arc::new(array) as CoreIrValue)
+                    .collect(),
+            ))
+        }
         "reduce" | "reduce_window" | "conv_general_dilated" | "gather" | "scatter" => {
             Err(provider_error(format!(
                 "{name} has no host execution path; use the native backend"
@@ -749,4 +814,137 @@ pub fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
 /// Read back a host array from an evaluated value.
 pub fn value_as_host_array(value: &CoreIrValue) -> Result<HostArray, CoreIrError> {
     as_array(value)
+}
+
+/// XLA total order for floats: `-inf < ... < 0 < ... < inf < NaN`, with
+/// `-0.0 == 0.0` and all NaN payloads equal.
+fn compare_float_total(left: f64, right: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (left.is_nan(), right.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            if left == right {
+                Ordering::Equal
+            } else {
+                left.partial_cmp(&right).unwrap_or(Ordering::Equal)
+            }
+        }
+    }
+}
+
+/// Source sort comparator for one key pair, covering complex lexicographic
+/// ordering and the float total order.
+fn compare_sort_values(
+    left: crate::_src::host_array::Num,
+    right: crate::_src::host_array::Num,
+) -> std::cmp::Ordering {
+    use crate::_src::host_array::Num;
+    use std::cmp::Ordering;
+    match (left, right) {
+        (Num::I(a), Num::I(b)) => a.cmp(&b),
+        (Num::U(a), Num::U(b)) => a.cmp(&b),
+        (Num::I(a), Num::U(b)) => {
+            if b > i128::MAX as u128 {
+                Ordering::Less
+            } else {
+                a.cmp(&(b as i128))
+            }
+        }
+        (Num::U(a), Num::I(b)) => {
+            if a > i128::MAX as u128 {
+                Ordering::Greater
+            } else {
+                (a as i128).cmp(&b)
+            }
+        }
+        (Num::F(a), Num::F(b)) => compare_float_total(a, b),
+        (Num::C(are, aim), Num::C(bre, bim)) => {
+            compare_float_total(are, bre).then_with(|| compare_float_total(aim, bim))
+        }
+        (a, b) => compare_float_total(
+            crate::_src::host_array::num_to_f64(a),
+            crate::_src::host_array::num_to_f64(b),
+        ),
+    }
+}
+
+/// Host implementation of `lax.sort`: lexicographic ordering on the first
+/// `num_keys` operands, applied per lane along `axis`.
+fn host_sort(
+    arrays: &[HostArray],
+    axis: usize,
+    num_keys: usize,
+) -> Result<Vec<HostArray>, CoreIrError> {
+    let shape = arrays[0].shape().to_vec();
+    let rank = shape.len();
+    let axis_len = shape[axis];
+    let size: usize = shape.iter().product();
+    let rest = size.checked_div(axis_len).unwrap_or(0);
+
+    let mut order: Vec<usize> = vec![axis];
+    order.extend((0..rank).filter(|&dim| dim != axis));
+    let mut inverse = vec![0usize; rank];
+    for (position, &dim) in order.iter().enumerate() {
+        inverse[dim] = position;
+    }
+
+    let fronts: Vec<HostArray> = arrays
+        .iter()
+        .map(|array| {
+            array
+                .transpose(Some(&order))
+                .and_then(|transposed| transposed.reshape(&[axis_len as isize, rest as isize]))
+                .map_err(host_error)
+        })
+        .collect::<Result<_, _>>()?;
+    let values: Vec<Vec<crate::_src::host_array::Num>> = fronts
+        .iter()
+        .map(|front| crate::_src::host_array::storage_to_nums(front.storage()))
+        .collect();
+
+    let mut lane_indices: Vec<Vec<i64>> = Vec::with_capacity(rest);
+    for lane in 0..rest {
+        let mut indices: Vec<usize> = (0..axis_len).collect();
+        indices.sort_by(|&left, &right| {
+            for key_values in values.iter().take(num_keys) {
+                let ordering = compare_sort_values(
+                    key_values[left * rest + lane],
+                    key_values[right * rest + lane],
+                );
+                if ordering != std::cmp::Ordering::Equal {
+                    return ordering;
+                }
+            }
+            std::cmp::Ordering::Equal
+        });
+        lane_indices.push(indices.into_iter().map(|index| index as i64).collect());
+    }
+
+    let mut restored = Vec::with_capacity(fronts.len());
+    let mut restored_shape = vec![axis_len];
+    restored_shape.extend(
+        shape
+            .iter()
+            .enumerate()
+            .filter(|(dim, _)| *dim != axis)
+            .map(|(_, &dim)| dim),
+    );
+    for front in fronts {
+        let mut columns = Vec::with_capacity(rest);
+        for (lane, indices) in lane_indices.iter().enumerate() {
+            let column = front.take(&[lane as i64], 1).map_err(host_error)?;
+            columns.push(column.take(indices, 0).map_err(host_error)?);
+        }
+        let sorted = HostArray::concatenate(&columns, 1).map_err(host_error)?;
+        let dims: Vec<isize> = restored_shape.iter().map(|&dim| dim as isize).collect();
+        restored.push(
+            sorted
+                .reshape(&dims)
+                .and_then(|reshaped| reshaped.transpose(Some(&inverse)))
+                .map_err(host_error)?,
+        );
+    }
+    Ok(restored)
 }

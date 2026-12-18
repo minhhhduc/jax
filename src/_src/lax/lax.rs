@@ -2873,3 +2873,136 @@ pub fn argmin(
         .map_err(super::super::core::CoreIrError::Source)?;
     bind_host(argmin_p(), std::slice::from_ref(operand), params)
 }
+
+// ---------------------------------------------------------------------------
+// Sort
+// ---------------------------------------------------------------------------
+
+/// Source `_sort_abstract_eval`: equal shapes across operands, `num_keys`
+/// between 1 and the operand count, and the same shape/dtype outputs.
+pub fn sort_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<Vec<AbstractValueRef>, SourceError> {
+    if avals.is_empty() {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "Sort requires at least one operand",
+        ));
+    }
+    let first = operand_comparison(avals[0])?;
+    for aval in &avals[1..] {
+        let comparison = operand_comparison(aval)?;
+        if comparison.shape != first.shape {
+            let shapes = avals
+                .iter()
+                .map(|aval| {
+                    operand_comparison(aval).map(|comparison| python_tuple(&comparison.shape))
+                })
+                .collect::<Result<Vec<_>, _>>()?
+                .join(" ");
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!("Arguments to sort must have equal shapes, got: {shapes}"),
+            ));
+        }
+    }
+    let num_keys = param_int(params, "num_keys")?
+        .map(|value| value.to_string().parse::<usize>().unwrap_or(1))
+        .unwrap_or(1);
+    if num_keys == 0 || num_keys > avals.len() {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "num_keys={num_keys} must be between 1 and len(operand)={}",
+                avals.len()
+            ),
+        ));
+    }
+    let dimension = param_int(params, "dimension")?
+        .map(|value| value.to_string().parse::<isize>().unwrap_or(-1))
+        .unwrap_or(-1);
+    let rank = first.shape.len() as isize;
+    if rank == 0 || dimension < -rank || dimension >= rank {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!("sort: dimension {dimension} is out of bounds for array of rank {rank}"),
+        ));
+    }
+    Ok(avals.iter().map(|aval| (*aval).clone()).collect())
+}
+
+/// Source `sort_p` (variadic; multiple results).
+pub fn sort_p() -> &'static PrimitiveRef {
+    static SORT_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("sort");
+        primitive.set_multiple_results(true);
+        primitive.def_abstract_eval(std::sync::Arc::new(
+            |args: &[CoreIrValue], params: &super::super::core::JaxprParams| {
+                let mut avals = Vec::with_capacity(args.len());
+                for arg in args {
+                    avals.push(value_as_aval(arg)?);
+                }
+                let refs: Vec<&AbstractValueRef> = avals.iter().collect();
+                let outs = sort_abstract_eval(&refs, params).map_err(CoreIrError::Source)?;
+                let items: Vec<super::super::tree_util::PyTreeValue> = outs
+                    .into_iter()
+                    .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::PyTreeValue)
+                    .collect();
+                Ok(std::sync::Arc::new(PyTreeTuple(items)) as CoreIrValue)
+            },
+        ));
+        PrimitiveRef::new(primitive)
+    });
+    &SORT_P
+}
+
+/// `lax.sort` over one or more operands (lexicographic on the first
+/// `num_keys` operands, XLA total order for floats).
+pub fn sort(
+    operands: &[super::super::core::CoreIrValue],
+    dimension: isize,
+    is_stable: bool,
+    num_keys: usize,
+) -> Result<Vec<super::super::core::CoreIrValue>, super::super::core::CoreIrError> {
+    if operands.is_empty() {
+        return Err(super::super::core::CoreIrError::Source(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "Sort requires at least one operand",
+        )));
+    }
+    let params = host_params(vec![
+        ("dimension", dimension_value(dimension)),
+        (
+            "is_stable",
+            std::sync::Arc::new(is_stable) as super::super::core::CoreIrValue,
+        ),
+        ("num_keys", dimension_value(num_keys as isize)),
+    ]);
+    // The eager host binding skips abstract evaluation, so `host_sort`
+    // re-checks the operand shapes, `num_keys` and the axis itself.
+    super::eval::eval_primitive_host(sort_p(), operands, params)
+}
+
+/// `lax.sort_key_val`: sort `keys` and apply the same permutation to `values`.
+pub fn sort_key_val(
+    keys: &super::super::core::CoreIrValue,
+    values: &super::super::core::CoreIrValue,
+    dimension: isize,
+    is_stable: bool,
+) -> Result<
+    (
+        super::super::core::CoreIrValue,
+        super::super::core::CoreIrValue,
+    ),
+    super::super::core::CoreIrError,
+> {
+    let mut outs = sort(&[keys.clone(), values.clone()], dimension, is_stable, 1)?;
+    let values = outs.pop().expect("sort returns one result per operand");
+    let keys = outs.pop().expect("sort returns one result per operand");
+    Ok((keys, values))
+}
+
+fn dimension_value(value: isize) -> super::super::core::CoreIrValue {
+    Arc::new(num_bigint::BigInt::from(value)) as super::super::core::CoreIrValue
+}
