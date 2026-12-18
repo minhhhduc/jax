@@ -3115,3 +3115,50 @@ impl crate::_src::interpreters::partial_eval::PartialEvalValueProvider for HostV
         false
     }
 }
+
+/// XLA total order for floats: `-inf < ... < 0 < ... < inf < NaN`, with
+/// `-0.0 == 0.0` and all NaN payloads equal.
+pub(crate) fn compare_float_total(left: f64, right: f64) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (left.is_nan(), right.is_nan()) {
+        (true, true) => Ordering::Equal,
+        (true, false) => Ordering::Greater,
+        (false, true) => Ordering::Less,
+        (false, false) => {
+            if left == right {
+                Ordering::Equal
+            } else {
+                left.partial_cmp(&right).unwrap_or(Ordering::Equal)
+            }
+        }
+    }
+}
+
+/// Source sort comparator for one pair, covering complex lexicographic
+/// ordering and the float total order.
+pub(crate) fn num_compare(left: Num, right: Num) -> std::cmp::Ordering {
+    use std::cmp::Ordering;
+    match (left, right) {
+        (Num::I(a), Num::I(b)) => a.cmp(&b),
+        (Num::U(a), Num::U(b)) => a.cmp(&b),
+        (Num::I(a), Num::U(b)) => {
+            if b > i128::MAX as u128 {
+                Ordering::Less
+            } else {
+                a.cmp(&(b as i128))
+            }
+        }
+        (Num::U(a), Num::I(b)) => {
+            if a > i128::MAX as u128 {
+                Ordering::Greater
+            } else {
+                (a as i128).cmp(&b)
+            }
+        }
+        (Num::F(a), Num::F(b)) => compare_float_total(a, b),
+        (Num::C(are, aim), Num::C(bre, bim)) => {
+            compare_float_total(are, bre).then_with(|| compare_float_total(aim, bim))
+        }
+        (a, b) => compare_float_total(num_to_f64(a), num_to_f64(b)),
+    }
+}

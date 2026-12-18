@@ -272,6 +272,13 @@ equal shapes, `num_keys` bounds and the axis in the host provider, because
 flattens, descending reverses the ascending result (NaNs first), and stable
 descending `argsort` reverses array and iota before the sort.
 
+`jnp.lexsort`, `jnp.take_along_axis` and `jnp.searchsorted` build on those
+primitives: lexsort sorts the reversed key sequence with `num_keys = len(keys)`
+(last key primary, `batch_size` validated), take_along_axis indexes host buffers
+directly with `_normalize_index` semantics (only negative indices shift by one
+period) and `fill`/`clip` out-of-bounds handling, and searchsorted scans the
+`a[sorter]` ordering with the shared total-order comparator.
+
 `lax.reduce_window` folds the reducer jaxpr over each window through
 `eval_host_jaxpr`: operands arrive first and `init_values` second (matching the
 source's bind order), the shape follows the dilated XLA formula

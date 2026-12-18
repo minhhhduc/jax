@@ -61,3 +61,74 @@ fn numpy_sort_and_argsort_match_reference_values() {
     // Out-of-range axis is rejected.
     assert!(numpy::sort(&grid, Some(4), true, false).is_err());
 }
+
+#[test]
+fn lexsort_take_along_axis_and_searchsorted() {
+    // lexsort: the last key is primary.
+    let secondary: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![1, 1, 2]));
+    let primary: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![2, 1, 1]));
+    let order = numpy::lexsort(&[secondary, primary], -1, 16).unwrap();
+    assert_eq!(i32_data(&order), vec![1, 2, 0]);
+
+    // A single key behaves like argsort (docstring example).
+    let key: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![4, 2, 3, 2, 5]));
+    let order = numpy::lexsort(&[key], -1, 16).unwrap();
+    assert_eq!(i32_data(&order), vec![1, 3, 2, 0, 4]);
+    assert!(numpy::lexsort(&[], -1, 16).is_err());
+    assert!(
+        numpy::lexsort(
+            &[
+                Arc::new(HostArray::from_vec_i32(vec![1, 2])) as CoreIrValue,
+                Arc::new(HostArray::from_vec_i32(vec![1, 2, 3])) as CoreIrValue,
+            ],
+            -1,
+            16
+        )
+        .is_err()
+    );
+
+    // take_along_axis docstring example.
+    let x = arr(&[2, 3], vec![5.0, 3.0, 4.0, 2.0, 7.0, 6.0]);
+    let indices = numpy::argsort(&x, Some(1), true, false).unwrap();
+    let picked = numpy::take_along_axis(&x, &indices, Some(1), true, "fill", None).unwrap();
+    assert_eq!(f32_data(&picked), vec![3.0, 4.0, 5.0, 2.0, 6.0, 7.0]);
+
+    // Negative indices wrap; out-of-bounds reads fill with NaN or clip.
+    let vector = arr(&[3], vec![10.0, 20.0, 30.0]);
+    let wrapped = numpy::take_along_axis(
+        &vector,
+        &(Arc::new(HostArray::from_vec_i32(vec![-1, 0])) as CoreIrValue),
+        Some(0),
+        true,
+        "fill",
+        None,
+    )
+    .unwrap();
+    assert_eq!(f32_data(&wrapped), vec![30.0, 10.0]);
+    let out_of_bounds = Arc::new(HostArray::from_vec_i32(vec![5])) as CoreIrValue;
+    let filled =
+        numpy::take_along_axis(&vector, &out_of_bounds, Some(0), true, "fill", None).unwrap();
+    assert!(f32_data(&filled)[0].is_nan());
+    let clipped =
+        numpy::take_along_axis(&vector, &out_of_bounds, Some(0), true, "clip", None).unwrap();
+    assert_eq!(f32_data(&clipped), vec![30.0]);
+
+    // searchsorted left/right and an explicit sorter.
+    let sorted: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![1, 3, 3, 5]));
+    let queries: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![0, 3, 4, 6]));
+    let left = numpy::searchsorted(&sorted, &queries, "left", None).unwrap();
+    assert_eq!(i32_data(&left), vec![0, 1, 3, 4]);
+    let right = numpy::searchsorted(&sorted, &queries, "right", None).unwrap();
+    assert_eq!(i32_data(&right), vec![0, 3, 3, 4]);
+
+    let unsorted: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![3, 1, 5]));
+    let sorter: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![1, 0, 2]));
+    let via_sorter = numpy::searchsorted(
+        &unsorted,
+        &(Arc::new(HostArray::from_vec_i32(vec![4])) as CoreIrValue),
+        "left",
+        Some(&sorter),
+    )
+    .unwrap();
+    assert_eq!(i32_data(&via_sorter), vec![2]);
+}

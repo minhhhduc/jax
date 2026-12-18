@@ -1045,60 +1045,6 @@ pub fn value_as_host_array(value: &CoreIrValue) -> Result<HostArray, CoreIrError
     as_array(value)
 }
 
-/// XLA total order for floats: `-inf < ... < 0 < ... < inf < NaN`, with
-/// `-0.0 == 0.0` and all NaN payloads equal.
-fn compare_float_total(left: f64, right: f64) -> std::cmp::Ordering {
-    use std::cmp::Ordering;
-    match (left.is_nan(), right.is_nan()) {
-        (true, true) => Ordering::Equal,
-        (true, false) => Ordering::Greater,
-        (false, true) => Ordering::Less,
-        (false, false) => {
-            if left == right {
-                Ordering::Equal
-            } else {
-                left.partial_cmp(&right).unwrap_or(Ordering::Equal)
-            }
-        }
-    }
-}
-
-/// Source sort comparator for one key pair, covering complex lexicographic
-/// ordering and the float total order.
-fn compare_sort_values(
-    left: crate::_src::host_array::Num,
-    right: crate::_src::host_array::Num,
-) -> std::cmp::Ordering {
-    use crate::_src::host_array::Num;
-    use std::cmp::Ordering;
-    match (left, right) {
-        (Num::I(a), Num::I(b)) => a.cmp(&b),
-        (Num::U(a), Num::U(b)) => a.cmp(&b),
-        (Num::I(a), Num::U(b)) => {
-            if b > i128::MAX as u128 {
-                Ordering::Less
-            } else {
-                a.cmp(&(b as i128))
-            }
-        }
-        (Num::U(a), Num::I(b)) => {
-            if a > i128::MAX as u128 {
-                Ordering::Greater
-            } else {
-                (a as i128).cmp(&b)
-            }
-        }
-        (Num::F(a), Num::F(b)) => compare_float_total(a, b),
-        (Num::C(are, aim), Num::C(bre, bim)) => {
-            compare_float_total(are, bre).then_with(|| compare_float_total(aim, bim))
-        }
-        (a, b) => compare_float_total(
-            crate::_src::host_array::num_to_f64(a),
-            crate::_src::host_array::num_to_f64(b),
-        ),
-    }
-}
-
 /// Host implementation of `lax.sort`: lexicographic ordering on the first
 /// `num_keys` operands, applied per lane along `axis`.
 fn host_sort(
@@ -1142,7 +1088,7 @@ fn host_sort(
         let mut indices: Vec<usize> = (0..axis_len).collect();
         indices.sort_by(|&left, &right| {
             for key_values in values.iter().take(num_keys) {
-                let ordering = compare_sort_values(
+                let ordering = super::super::host_array::num_compare(
                     key_values[left * rest + lane],
                     key_values[right * rest + lane],
                 );
