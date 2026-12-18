@@ -7,8 +7,8 @@ use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
 use jax::_src::{abstract_arrays, dtypes::DtypeConfig};
 use jax::scipy::stats::{
-    bernoulli, beta, binom, cauchy, chi2, expon, gamma, laplace, logistic, norm, poisson, t,
-    uniform,
+    bernoulli, beta, binom, cauchy, chi2, expon, gamma, gumbel_l, gumbel_r, laplace, logistic,
+    norm, poisson, t, uniform,
 };
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
@@ -643,4 +643,62 @@ fn logistic_reads_live_dtype_config_and_strict_promotion() {
     assert_eq!(error.to_string(), expected);
     drop(_config_guard);
     assert_eq!(abstract_arrays::dtype_config(), base);
+}
+
+#[test]
+fn gumbel_r_distribution_matches_reference_values() {
+    let loc = scalar(0.0);
+    let scale = scalar(1.0);
+    let x = arr(vec![0.0, 1.0]);
+
+    let logpdf = f32_data(&gumbel_r::logpdf(&x, &loc, &scale).unwrap());
+    close(logpdf[0], -1.0, 1e-6);
+    let pdf = f32_data(&gumbel_r::pdf(&x, &loc, &scale).unwrap());
+    close(pdf[0], (-1.0_f32).exp(), 1e-6);
+
+    let logcdf = f32_data(&gumbel_r::logcdf(&x, &loc, &scale).unwrap());
+    close(logcdf[0], -1.0, 1e-6);
+    let cdf = f32_data(&gumbel_r::cdf(&x, &loc, &scale).unwrap());
+    close(cdf[0], (-1.0_f32).exp(), 1e-6);
+
+    let sf = f32_data(&gumbel_r::sf(&x, &loc, &scale).unwrap());
+    close(sf[0], 1.0 - (-1.0_f32).exp(), 1e-6);
+    let logsf = f32_data(&gumbel_r::logsf(&x, &loc, &scale).unwrap());
+    close(logsf[0], (1.0 - (-1.0_f32).exp()).ln(), 1e-6);
+
+    let ppf = f32_data(&gumbel_r::ppf(&scalar(0.5), &loc, &scale).unwrap())[0];
+    close(ppf, 0.366_512_9, 1e-5);
+    let invalid = f32_data(&gumbel_r::ppf(&arr(vec![0.0, 1.0, f32::NAN]), &loc, &scale).unwrap());
+    assert!(invalid.iter().all(|value| value.is_nan()));
+
+    // Invalid scale yields NaN across the family.
+    let bad = f32_data(&gumbel_r::pdf(&arr(vec![0.0]), &loc, &scalar(0.0)).unwrap());
+    assert!(bad[0].is_nan());
+}
+
+#[test]
+fn gumbel_l_distribution_matches_reference_values() {
+    let loc = scalar(0.0);
+    let scale = scalar(1.0);
+    let x = arr(vec![0.0, -1.0]);
+
+    let logpdf = f32_data(&gumbel_l::logpdf(&x, &loc, &scale).unwrap());
+    close(logpdf[0], -1.0, 1e-6);
+    let pdf = f32_data(&gumbel_l::pdf(&x, &loc, &scale).unwrap());
+    close(pdf[0], (-1.0_f32).exp(), 1e-6);
+
+    let logcdf = f32_data(&gumbel_l::logcdf(&x, &loc, &scale).unwrap());
+    close(logcdf[0], (1.0 - (-1.0_f32).exp()).ln(), 1e-6);
+    let cdf = f32_data(&gumbel_l::cdf(&x, &loc, &scale).unwrap());
+    close(cdf[0], 1.0 - (-1.0_f32).exp(), 1e-6);
+
+    let logsf = f32_data(&gumbel_l::logsf(&x, &loc, &scale).unwrap());
+    close(logsf[0], -1.0, 1e-6);
+    let sf = f32_data(&gumbel_l::sf(&x, &loc, &scale).unwrap());
+    close(sf[0], (-1.0_f32).exp(), 1e-6);
+
+    let ppf = f32_data(&gumbel_l::ppf(&scalar(0.5), &loc, &scale).unwrap())[0];
+    close(ppf, -0.366_512_9, 1e-5);
+    let invalid = f32_data(&gumbel_l::ppf(&arr(vec![0.0, 1.0, f32::NAN]), &loc, &scale).unwrap());
+    assert!(invalid.iter().all(|value| value.is_nan()));
 }

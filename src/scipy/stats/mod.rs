@@ -7,6 +7,8 @@ pub mod cauchy;
 pub mod chi2;
 pub mod expon;
 pub mod gamma;
+pub mod gumbel_l;
+pub mod gumbel_r;
 pub mod laplace;
 pub mod logistic;
 pub mod norm;
