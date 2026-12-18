@@ -17,4 +17,5 @@ pub mod norm;
 pub mod pareto;
 pub mod poisson;
 pub mod t;
+pub mod truncnorm;
 pub mod uniform;

@@ -8,7 +8,7 @@ use jax::_src::host_array::{HostArray, HostStorage};
 use jax::_src::{abstract_arrays, dtypes::DtypeConfig};
 use jax::scipy::stats::{
     bernoulli, beta, binom, cauchy, chi2, expon, gamma, geom, gumbel_l, gumbel_r, laplace,
-    logistic, nbinom, norm, pareto, poisson, t, uniform,
+    logistic, nbinom, norm, pareto, poisson, t, truncnorm, uniform,
 };
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
@@ -780,4 +780,38 @@ fn nbinom_pmf_matches_geometric_special_case() {
     let shifted = f32_data(&nbinom::pmf(&arr(vec![1.0, 0.0]), &n, &p, &scalar(1.0)).unwrap());
     close(shifted[0], 0.5, 1e-6);
     assert_eq!(shifted[1], 0.0);
+}
+
+#[test]
+fn truncnorm_distribution_matches_reference_values() {
+    let a = scalar(-1.0);
+    let b = scalar(1.0);
+    let loc = scalar(0.0);
+    let scale = scalar(1.0);
+    let x = arr(vec![0.0, 2.0]);
+
+    let logpdf = f32_data(&truncnorm::logpdf(&x, &a, &b, &loc, &scale).unwrap());
+    // -log(sqrt(2*pi)) - log(ndtr(1) - ndtr(-1))
+    let expected = -(std::f32::consts::TAU.sqrt()).ln() - (0.682_689_5_f32).ln();
+    close(logpdf[0], expected, 1e-5);
+    assert_eq!(logpdf[1], f32::NEG_INFINITY);
+
+    let cdf = f32_data(&truncnorm::cdf(&x, &a, &b, &loc, &scale).unwrap());
+    close(cdf[0], 0.5, 1e-5);
+    let sf = f32_data(&truncnorm::sf(&x, &a, &b, &loc, &scale).unwrap());
+    close(sf[0], 0.5, 1e-5);
+    let logcdf = f32_data(&truncnorm::logcdf(&x, &a, &b, &loc, &scale).unwrap());
+    close(logcdf[0], 0.5_f32.ln(), 1e-5);
+    let logsf = f32_data(&truncnorm::logsf(&x, &a, &b, &loc, &scale).unwrap());
+    close(logsf[0], 0.5_f32.ln(), 1e-5);
+
+    // Invalid interval (a >= b) yields NaN.
+    let invalid = f32_data(
+        &truncnorm::logpdf(&arr(vec![0.0]), &scalar(1.0), &scalar(0.0), &loc, &scale).unwrap(),
+    );
+    assert!(invalid[0].is_nan());
+    let invalid_cdf = f32_data(
+        &truncnorm::cdf(&arr(vec![0.0]), &scalar(1.0), &scalar(0.0), &loc, &scale).unwrap(),
+    );
+    assert!(invalid_cdf[0].is_nan());
 }
