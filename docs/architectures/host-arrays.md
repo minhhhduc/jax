@@ -151,7 +151,15 @@ Tests live in `tests/numpy_lax_test.rs`: reference values for binary/unary
 ufuncs, bool comparison/logical arrays, layout-preserving shape operations, and
 the diagnostics for invalid shapes and empty concatenation.
 
-## ## `jax.scipy.fft`
+## ## `jax.scipy.sparse.linalg`
+
+`src/scipy/sparse/linalg.rs` translates `cg` and `bicgstab` with the dense host
+matrix as the linear operator (`A @ x`), zero initial guesses, the source's
+`max(square(tol) * <b,b>, square(atol))` stopping rule and its breakdown checks
+for `bicgstab`; both return `(x, None)` like the source. Callable operators are
+a representation seam and are rejected by the shape checks.
+
+## `jax.scipy.fft`
 
 `src/scipy/fft.rs` translates the type-2 DCT family: `dct`/`idct` (axis, `n`
 truncation/zero-padding, `norm=None`/`"backward"`/`"ortho"`, complex inputs

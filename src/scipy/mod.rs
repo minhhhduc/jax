@@ -2,5 +2,6 @@
 
 pub mod fft;
 pub mod linalg;
+pub mod sparse;
 pub mod special;
 pub mod stats;
