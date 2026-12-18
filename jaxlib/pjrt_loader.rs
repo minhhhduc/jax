@@ -3,7 +3,7 @@
 //! This module owns only the platform loader boundary. It does not select a
 //! backend, call PJRT operations, or manufacture a fallback API table.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 #[cfg(unix)]
 use std::ffi::{CStr, c_char, c_int};
@@ -278,16 +278,34 @@ impl PjrtApiLoader {
     pub fn close(&mut self) -> Result<(), PjrtLoaderError> {
         self.library.close()
     }
+
+    /// Pin this loaded native library for the remainder of the process so
+    /// [`Self::close`] and [`Drop`] do not unload it via `dlclose`/`FreeLibrary`.
+    ///
+    /// Needed for real XLA PJRT plugins (such as `pjrt_c_api_cpu_plugin.so`)
+    /// whose static C++ destructors can fault during dynamic unload.
+    pub fn pin_for_process(&self) {
+        self.library.state.pinned.set(true);
+    }
+
+    /// Return whether this library is pinned for the process lifetime.
+    pub fn is_pinned(&self) -> bool {
+        self.library.state.pinned.get()
+    }
 }
 
 #[derive(Debug)]
 struct LibraryState {
     raw: RefCell<Option<NonNull<c_void>>>,
     path: PathBuf,
+    pinned: Cell<bool>,
 }
 
 impl Drop for LibraryState {
     fn drop(&mut self) {
+        if self.pinned.get() {
+            return;
+        }
         let raw = self.raw.get_mut().take();
         if let Some(raw) = raw {
             let _ = release_platform_handle(raw);
@@ -332,6 +350,7 @@ impl LibraryHandle {
                 state: Rc::new(LibraryState {
                     raw: RefCell::new(Some(raw)),
                     path: path.to_path_buf(),
+                    pinned: Cell::new(false),
                 }),
             });
         }
@@ -358,6 +377,7 @@ impl LibraryHandle {
                 state: Rc::new(LibraryState {
                     raw: RefCell::new(Some(raw)),
                     path: path.to_path_buf(),
+                    pinned: Cell::new(false),
                 }),
             });
         }
@@ -430,6 +450,9 @@ impl LibraryHandle {
 
     #[allow(clippy::needless_return)]
     fn close(&mut self) -> Result<(), PjrtLoaderError> {
+        if self.state.pinned.get() {
+            return Ok(());
+        }
         if Rc::strong_count(&self.state) > 1 {
             return Err(PjrtLoaderError::ActiveLeases {
                 path: self.state.path.clone(),
