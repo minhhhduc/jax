@@ -1,0 +1,63 @@
+//! `jax._src.scipy.stats.multinomial` (logpmf and pmf).
+
+use std::sync::Arc;
+
+use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::host_array::{HostArray, HostScalar};
+use crate::numpy::lax_numpy as jnp;
+use crate::scipy::special;
+
+fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
+    Ok(
+        Arc::new(HostArray::scalar(HostScalar::F32(value)).map_err(|error| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                error.to_string(),
+            ))
+        })?) as CoreIrValue,
+    )
+}
+
+fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, CoreIrError> {
+    jnp::astype(&scalar(value)?, dtype)
+}
+
+fn dtype_of(x: &CoreIrValue) -> Result<crate::_src::dtypes::DType, CoreIrError> {
+    Ok(crate::_src::lax::eval::value_as_host_array(x)?.dtype())
+}
+
+/// `multinomial.logpmf` over the last axis.
+pub fn logpmf(
+    x: &CoreIrValue,
+    n: &CoreIrValue,
+    p: &CoreIrValue,
+) -> Result<CoreIrValue, CoreIrError> {
+    let dtype = dtype_of(x)?;
+    let rank = crate::_src::lax::eval::host_shape(x)?.len();
+    if rank == 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "multinomial.logpmf requires an array with a trailing category axis",
+        )));
+    }
+    let last_axis = rank as isize - 1;
+    let support = jnp::equal(&jnp::sum(x, Some(&[last_axis]), false)?, n)?;
+    let one = typed(1.0, dtype)?;
+    let logprobs = jnp::add(
+        &special::gammaln(&jnp::add(n, &one)?)?,
+        &jnp::sum(
+            &jnp::subtract(
+                &special::xlogy(x, p)?,
+                &special::gammaln(&jnp::add(x, &one)?)?,
+            )?,
+            Some(&[last_axis]),
+            false,
+        )?,
+    )?;
+    jnp::where_(&support, &logprobs, &typed(f32::NEG_INFINITY, dtype)?)
+}
+
+/// `multinomial.pmf`.
+pub fn pmf(x: &CoreIrValue, n: &CoreIrValue, p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    jnp::exp(&logpmf(x, n, p)?)
+}

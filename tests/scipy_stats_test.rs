@@ -8,7 +8,7 @@ use jax::_src::host_array::{HostArray, HostStorage};
 use jax::_src::{abstract_arrays, dtypes::DtypeConfig};
 use jax::scipy::stats::{
     bernoulli, beta, betabinom, binom, cauchy, chi2, expon, gamma, geom, gumbel_l, gumbel_r,
-    laplace, logistic, nbinom, norm, pareto, poisson, t, truncnorm, uniform, vonmises,
+    laplace, logistic, multinomial, nbinom, norm, pareto, poisson, t, truncnorm, uniform, vonmises,
 };
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
@@ -868,4 +868,29 @@ fn vonmises_density_matches_reference_values() {
     // Negative concentration is invalid.
     let invalid = f32_data(&vonmises::logpdf(&x, &scalar(-1.0)).unwrap());
     assert!(invalid.iter().all(|value| value.is_nan()));
+}
+
+#[test]
+fn multinomial_pmf_matches_reference_values() {
+    let n = scalar(3.0);
+    let p = arr(vec![0.5, 0.5]);
+
+    let logpmf = f32_data(&multinomial::logpmf(&arr(vec![2.0, 1.0]), &n, &p).unwrap())[0];
+    close(logpmf, (3.0_f32 / 8.0).ln(), 1e-6);
+    let pmf = f32_data(&multinomial::pmf(&arr(vec![2.0, 1.0]), &n, &p).unwrap())[0];
+    close(pmf, 0.375, 1e-6);
+
+    // Outcome not summing to n is out of support.
+    let unsupported = f32_data(&multinomial::logpmf(&arr(vec![2.0, 2.0]), &n, &p).unwrap())[0];
+    assert_eq!(unsupported, f32::NEG_INFINITY);
+
+    // Batched rows use the trailing axis for the support check and sum.
+    let batched: CoreIrValue = Arc::new(
+        HostArray::from_vec_f32(vec![2.0, 1.0, 3.0, 0.0])
+            .reshape(&[2, 2])
+            .unwrap(),
+    );
+    let batched_pmf = f32_data(&multinomial::pmf(&batched, &n, &p).unwrap());
+    close(batched_pmf[0], 0.375, 1e-6);
+    close(batched_pmf[1], 0.125, 1e-6);
 }
