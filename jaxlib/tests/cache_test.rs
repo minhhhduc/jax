@@ -581,5 +581,8 @@ fn weak_cache_reentrant_clear_keeps_comparison_keys_alive() {
         .unwrap();
     let second = key(b"first", b"second");
     assert!(cache.lookup_structured(&second).unwrap().is_none());
-    assert_eq!(state.clears.load(Ordering::SeqCst), 1);
+    // The key has two weak tokens, so the equality callback runs once per
+    // token; the first comparison clears the cache reentrantly and the second
+    // must still have live comparison keys.
+    assert_eq!(state.clears.load(Ordering::SeqCst), 2);
 }
