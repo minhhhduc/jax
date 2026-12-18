@@ -4,6 +4,7 @@ use super::lax_numpy::{astype, canonicalize_axis, host_array, host_shape, ravel,
 use crate::_src::core::{CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, HostArrayError};
+use crate::_src::host_array::{num_to_f64, row_major_strides, storage_to_nums};
 
 type HostReduceFn = fn(&HostArray, Option<&[isize]>, bool) -> Result<HostArray, HostArrayError>;
 
@@ -113,4 +114,157 @@ pub fn cumprod(
     dtype: Option<DType>,
 ) -> Result<CoreIrValue, CoreIrError> {
     cumulative(x, axis, dtype, crate::_src::host_array::CumulativeOp::Prod)
+}
+
+fn reduced_axes(
+    shape: &[usize],
+    axis: Option<&[isize]>,
+) -> Result<(Vec<bool>, Vec<usize>), CoreIrError> {
+    let rank = shape.len();
+    let mut reduced = vec![false; rank];
+    match axis {
+        None => reduced.iter_mut().for_each(|flag| *flag = true),
+        Some(axes) => {
+            for &axis in axes {
+                let index = canonicalize_axis(axis, rank)?;
+                reduced[index] = true;
+            }
+        }
+    }
+    let keep_shape: Vec<usize> = shape
+        .iter()
+        .enumerate()
+        .map(|(dim, &size)| if reduced[dim] { 1 } else { size })
+        .collect();
+    Ok((reduced, keep_shape))
+}
+
+type Moments = (Vec<f64>, Vec<f64>, Vec<usize>, Vec<usize>, Vec<bool>);
+
+fn centered_moments(x: &CoreIrValue, axis: Option<&[isize]>) -> Result<Moments, CoreIrError> {
+    let array = host_array(x)?;
+    let shape = array.shape().to_vec();
+    let (reduced, keep_shape) = reduced_axes(&shape, axis)?;
+    let values: Vec<f64> = storage_to_nums(array.storage())
+        .into_iter()
+        .map(num_to_f64)
+        .collect();
+    let input_strides = row_major_strides(&shape);
+    let output_strides = row_major_strides(&keep_shape);
+    let out_size: usize = keep_shape.iter().product();
+    let mut sums = vec![0.0f64; out_size];
+    let mut counts = vec![0.0f64; out_size];
+    for (flat, &value) in values.iter().enumerate() {
+        let mut remainder = flat;
+        let mut out_flat = 0usize;
+        for dim in 0..shape.len() {
+            let stride = input_strides[dim];
+            let coordinate = remainder.checked_div(stride).unwrap_or(0);
+            remainder %= stride.max(1);
+            if !reduced[dim] {
+                out_flat += coordinate * output_strides[dim];
+            }
+        }
+        sums[out_flat] += value;
+        counts[out_flat] += 1.0;
+    }
+    let means: Vec<f64> = sums
+        .iter()
+        .zip(counts.iter())
+        .map(|(&sum, &count)| if count == 0.0 { f64::NAN } else { sum / count })
+        .collect();
+    let mut squared = vec![0.0f64; out_size];
+    for (flat, &value) in values.iter().enumerate() {
+        let mut remainder = flat;
+        let mut out_flat = 0usize;
+        for dim in 0..shape.len() {
+            let stride = input_strides[dim];
+            let coordinate = remainder.checked_div(stride).unwrap_or(0);
+            remainder %= stride.max(1);
+            if !reduced[dim] {
+                out_flat += coordinate * output_strides[dim];
+            }
+        }
+        let delta = value - means[out_flat];
+        squared[out_flat] += delta * delta;
+    }
+    Ok((squared, counts, shape, keep_shape, reduced))
+}
+
+/// `jnp.var` for host arrays (`dtype` promotion happens at the caller layer).
+pub fn var(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    ddof: f64,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    let (squared, counts, shape, keep_shape, reduced) = centered_moments(x, axis)?;
+    let mut variances = Vec::with_capacity(squared.len());
+    for (&sum, &count) in squared.iter().zip(counts.iter()) {
+        let divisor = count - ddof;
+        variances.push(if count == 0.0 {
+            f64::NAN
+        } else {
+            sum / divisor
+        });
+    }
+    let array = host_array(x)?;
+    let dtype = match array.dtype() {
+        DType::Float32 | DType::Complex64 => DType::Float32,
+        _ => DType::Float64,
+    };
+    let output = if dtype == DType::Float32 {
+        HostArray::from_vec_f32(variances.into_iter().map(|value| value as f32).collect())
+    } else {
+        HostArray::from_vec_f64(variances)
+    };
+    finish_reduction(output, &shape, &keep_shape, &reduced, keepdims)
+}
+
+/// `jnp.std`.
+pub fn std(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    ddof: f64,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    let variance = var(x, axis, ddof, keepdims)?;
+    let root = |value: f64| value.sqrt();
+    let array = host_array(&variance)?;
+    let output = match array.storage() {
+        crate::_src::host_array::HostStorage::F32(values) => HostArray::from_vec_f32(
+            values
+                .iter()
+                .map(|&value| root(value as f64) as f32)
+                .collect(),
+        ),
+        crate::_src::host_array::HostStorage::F64(values) => {
+            HostArray::from_vec_f64(values.iter().map(|&value| root(value)).collect())
+        }
+        other => return Err(shape_error(format!("std got unexpected storage {other:?}"))),
+    };
+    Ok(std::sync::Arc::new(output) as CoreIrValue)
+}
+
+fn finish_reduction(
+    values: HostArray,
+    shape: &[usize],
+    keep_shape: &[usize],
+    reduced: &[bool],
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    let target: Vec<isize> = if keepdims {
+        keep_shape.iter().map(|&dim| dim as isize).collect()
+    } else {
+        shape
+            .iter()
+            .enumerate()
+            .filter(|(dim, _)| !reduced[*dim])
+            .map(|(_, &size)| size as isize)
+            .collect()
+    };
+    let values = values
+        .reshape(&target)
+        .map_err(|error| shape_error(error.to_string()))?;
+    Ok(std::sync::Arc::new(values) as CoreIrValue)
 }

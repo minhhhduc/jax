@@ -151,10 +151,23 @@ fn restore_axis(
     for (position, &dim) in order.iter().enumerate() {
         inverse[dim] = position;
     }
-    let mut restored = front_shape.to_vec();
-    restored[axis] = values.shape()[0];
+    // `values` is axis-first (`[count, rest...]`); reshape to that layout
+    // before transposing back to the original axis order.
+    let mut axis_first = vec![values.shape()[0]];
+    axis_first.extend(
+        front_shape
+            .iter()
+            .enumerate()
+            .filter(|(dim, _)| *dim != axis)
+            .map(|(_, &dim)| dim),
+    );
     let values = values
-        .reshape(&restored.iter().map(|&dim| dim as isize).collect::<Vec<_>>())
+        .reshape(
+            &axis_first
+                .iter()
+                .map(|&dim| dim as isize)
+                .collect::<Vec<_>>(),
+        )
         .map_err(|error| shape_error(error.to_string()))?;
     Ok(Arc::new(
         values

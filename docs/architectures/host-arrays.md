@@ -272,6 +272,15 @@ equal shapes, `num_keys` bounds and the axis in the host provider, because
 flattens, descending reverses the ascending result (NaNs first), and stable
 descending `argsort` reverses array and iota before the sort.
 
+`scipy.stats.mode`, `rankdata` and `sem` (`src/scipy/stats/core.rs`) follow
+`_core.py`: mode computes per-lane most-frequent values/counts (with the
+`nan_policy` errors), rankdata implements the sort/`cumsum` rank ladder for
+`average`/`min`/`max`/`dense`/`ordinal` (NaN propagates to every entry, and
+`axis` ranks each lane), and sem is the lane-wise
+`sqrt(sum((x-mean)^2)/(n-ddof))/sqrt(n)` with `propagate`/`omit`.
+`jnp.var`/`jnp.std` (`src/_src/numpy/reductions.rs`) use a two-pass centered
+moment computation with `ddof` and `keepdims`.
+
 `jnp.unique` (`src/_src/numpy/setops.rs`) mirrors `_unique`/`_unique_sorted_mask`:
 slices are lexicographically sorted with `lax.sort` (payload = iota) to obtain
 the permutation, the first-occurrence mask is built from `lax.ne` with the
