@@ -1,12 +1,23 @@
 /* Copyright 2024 The JAX Authors
 
 Licensed under the Apache License, Version 2.0 (the "License");
-Python-free extraction of jaxlib/guard_lib.cc at the pinned JAX revision.
-*/
+you may not use this file except in compliance with the License.
+You may obtain a copy of the License at
+
+    http://www.apache.org/licenses/LICENSE-2.0
+
+Unless required by applicable law or agreed to in writing, software
+distributed under the License is distributed on an "AS IS" BASIS,
+WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+See the License for the specific language governing permissions and
+limitations under the License.
+==============================================================================*/
+
+// Python-free extraction of jaxlib/guard_lib.cc at the pinned JAX revision.
 #include "guard_core.h"
 #include <algorithm>
 #include <cstring>
-#include <functional>
+
 #include <iostream>
 #include <mutex>
 #include <optional>
@@ -31,20 +42,37 @@ thread_local GuardState thread_local_state;
 constexpr int kDefaultLevel = JAX_GUARD_ALLOW;
 constexpr int kDefaultGc = JAX_GUARD_GC_ALLOW;
 
-void WriteError(const std::string& text, char* error, size_t capacity) {
+void WriteError(const char* text, char* error, size_t capacity) noexcept {
   if (error == nullptr || capacity == 0) return;
-  const size_t n = std::min(text.size(), capacity - 1);
-  std::memcpy(error, text.data(), n);
+  const size_t length = text == nullptr ? 0 : std::strlen(text);
+  const size_t n = std::min(length, capacity - 1);
+  std::memcpy(error, text == nullptr ? "" : text, n);
   error[n] = '\0';
 }
-int Catch(const std::function<void()>& f, char* error, size_t capacity) {
-  try { f(); return JAX_GUARD_OK; }
-  catch (const std::invalid_argument& e) { WriteError(e.what(), error, capacity); return JAX_GUARD_INVALID_ARGUMENT; }
-  catch (const std::runtime_error& e) { WriteError(e.what(), error, capacity); return JAX_GUARD_FAILED_PRECONDITION; }
-  catch (const std::exception& e) { WriteError(e.what(), error, capacity); return JAX_GUARD_INTERNAL; }
-  catch (...) { WriteError("unknown guard exception", error, capacity); return JAX_GUARD_INTERNAL; }
+void WriteError(const std::string& text, char* error, size_t capacity) noexcept {
+  WriteError(text.c_str(), error, capacity);
 }
-bool IsTransferKind(int kind) { return kind >= JAX_GUARD_HOST_TO_DEVICE && kind <= JAX_GUARD_DEVICE_TO_HOST; }
+template <typename F>
+int Catch(F&& f, char* error, size_t capacity) {
+  try {
+    return f();
+  } catch (const std::invalid_argument& e) {
+    WriteError(e.what(), error, capacity);
+    return JAX_GUARD_INVALID_ARGUMENT;
+  } catch (const std::runtime_error& e) {
+    WriteError(e.what(), error, capacity);
+    return JAX_GUARD_FAILED_PRECONDITION;
+  } catch (const std::exception& e) {
+    WriteError(e.what(), error, capacity);
+    return JAX_GUARD_INTERNAL;
+  } catch (...) {
+    WriteError("unknown guard exception", error, capacity);
+    return JAX_GUARD_INTERNAL;
+  }
+}
+bool IsTransferKind(int kind) {
+  return kind >= JAX_GUARD_HOST_TO_DEVICE && kind <= JAX_GUARD_DEVICE_TO_HOST;
+}
 std::optional<int>* TransferSlot(GuardState& state, int kind) {
   switch (kind) {
     case JAX_GUARD_HOST_TO_DEVICE: return &state.host_to_device;
@@ -61,28 +89,70 @@ const std::optional<int>* TransferSlot(const GuardState& state, int kind) {
     default: return nullptr;
   }
 }
-bool IsGlobal(const JaxGuardState* state) { return state == reinterpret_cast<const JaxGuardState*>(&global_state); }
-bool IsThreadLocal(const JaxGuardState* state) { return state == reinterpret_cast<const JaxGuardState*>(&thread_local_state); }
-bool IsKnown(const JaxGuardState* state) { return state != nullptr && (IsGlobal(state) || IsThreadLocal(state)); }
-GuardState& Mutable(JaxGuardState* state) { return *reinterpret_cast<GuardState*>(state); }
-const GuardState& Const(const JaxGuardState* state) { return *reinterpret_cast<const GuardState*>(state); }
-int ReadState(const JaxGuardState* state, const std::function<void(const GuardState&)>& f, char* error, size_t capacity) {
-  if (!IsKnown(state)) { WriteError("invalid guard state handle", error, capacity); return JAX_GUARD_INVALID_ARGUMENT; }
-  try {
-    if (IsGlobal(state)) { std::lock_guard<std::mutex> lock(global_mu); f(Const(state)); }
-    else f(Const(state));
-    return JAX_GUARD_OK;
-  } catch (const std::invalid_argument& e) { WriteError(e.what(), error, capacity); return JAX_GUARD_INVALID_ARGUMENT; }
-  catch (const std::exception& e) { WriteError(e.what(), error, capacity); return JAX_GUARD_INTERNAL; }
+bool IsGlobal(const JaxGuardState* state) {
+  return state == reinterpret_cast<const JaxGuardState*>(&global_state);
 }
-int WriteState(JaxGuardState* state, const std::function<void(GuardState&)>& f, char* error, size_t capacity) {
-  if (!IsKnown(state)) { WriteError("invalid guard state handle", error, capacity); return JAX_GUARD_INVALID_ARGUMENT; }
+bool IsThreadLocal(const JaxGuardState* state) {
+  return state == reinterpret_cast<const JaxGuardState*>(&thread_local_state);
+}
+bool IsKnown(const JaxGuardState* state) {
+  return state != nullptr && (IsGlobal(state) || IsThreadLocal(state));
+}
+GuardState& Mutable(JaxGuardState* state) {
+  return *reinterpret_cast<GuardState*>(state);
+}
+const GuardState& Const(const JaxGuardState* state) {
+  return *reinterpret_cast<const GuardState*>(state);
+}
+template <typename F>
+int ReadState(const JaxGuardState* state, F&& f, char* error, size_t capacity) {
+  if (!IsKnown(state)) {
+    WriteError("invalid guard state handle", error, capacity);
+    return JAX_GUARD_INVALID_ARGUMENT;
+  }
   try {
-    if (IsGlobal(state)) { std::lock_guard<std::mutex> lock(global_mu); f(Mutable(state)); }
-    else f(Mutable(state));
+    if (IsGlobal(state)) {
+      std::lock_guard<std::mutex> lock(global_mu);
+      f(Const(state));
+    } else {
+      f(Const(state));
+    }
     return JAX_GUARD_OK;
-  } catch (const std::invalid_argument& e) { WriteError(e.what(), error, capacity); return JAX_GUARD_INVALID_ARGUMENT; }
-  catch (const std::exception& e) { WriteError(e.what(), error, capacity); return JAX_GUARD_INTERNAL; }
+  } catch (const std::invalid_argument& e) {
+    WriteError(e.what(), error, capacity);
+    return JAX_GUARD_INVALID_ARGUMENT;
+  } catch (const std::exception& e) {
+    WriteError(e.what(), error, capacity);
+    return JAX_GUARD_INTERNAL;
+  } catch (...) {
+    WriteError("unknown guard exception", error, capacity);
+    return JAX_GUARD_INTERNAL;
+  }
+}
+template <typename F>
+int WriteState(JaxGuardState* state, F&& f, char* error, size_t capacity) {
+  if (!IsKnown(state)) {
+    WriteError("invalid guard state handle", error, capacity);
+    return JAX_GUARD_INVALID_ARGUMENT;
+  }
+  try {
+    if (IsGlobal(state)) {
+      std::lock_guard<std::mutex> lock(global_mu);
+      f(Mutable(state));
+    } else {
+      f(Mutable(state));
+    }
+    return JAX_GUARD_OK;
+  } catch (const std::invalid_argument& e) {
+    WriteError(e.what(), error, capacity);
+    return JAX_GUARD_INVALID_ARGUMENT;
+  } catch (const std::exception& e) {
+    WriteError(e.what(), error, capacity);
+    return JAX_GUARD_INTERNAL;
+  } catch (...) {
+    WriteError("unknown guard exception", error, capacity);
+    return JAX_GUARD_INTERNAL;
+  }
 }
 int ActionForLevel(int level, bool explicit_transfer) {
   switch (level) {
@@ -175,41 +245,99 @@ extern "C" int jax_guard_get_garbage_collection_level(void) {
   if (!level.has_value()) { std::lock_guard<std::mutex> lock(global_mu); level = global_state.garbage_collect_array; }
   return level.value_or(kDefaultGc);
 }
-extern "C" int jax_guard_apply_transfer(int kind, JaxGuardFormatterFn formatter, void* user, char* error, size_t capacity) {
-  if (!IsTransferKind(kind)) { WriteError("invalid transfer guard kind", error, capacity); return JAX_GUARD_INVALID_ARGUMENT; }
-  const bool explicit_transfer = kind == JAX_GUARD_DEVICE_TO_HOST ? thread_local_state.explicit_device_get : thread_local_state.explicit_device_put;
-  const int action = EffectiveAction(kind, explicit_transfer);
-  if (action == JAX_GUARD_ACTION_ALLOW) return JAX_GUARD_OK;
-  std::string text; const int status = Format(formatter, user, &text, error, capacity); if (status != JAX_GUARD_OK) return status;
-  if (action == JAX_GUARD_ACTION_LOG) { std::clog << TransferName(kind) << " transfer: " << text << std::endl; return JAX_GUARD_OK; }
-  WriteError("Disallowed " + std::string(TransferName(kind)) + " transfer: " + text, error, capacity);
-  return JAX_GUARD_INVALID_ARGUMENT;
-}
-extern "C" int jax_guard_update_thread_guard(int enabled, char* error, size_t capacity) {
-  return Catch([&] {
-    std::lock_guard<std::mutex> lock(global_mu);
-    if (enabled == 0) { global_state.thread_id.reset(); return; }
-    const auto current = std::this_thread::get_id();
-    if (global_state.thread_id.has_value() && *global_state.thread_id != current) throw std::runtime_error("The thread guard's global thread ID is already set. Nested thread guards in different threads are not supported.");
-    global_state.thread_id = current;
+extern "C" int jax_guard_apply_transfer(int kind, JaxGuardFormatterFn formatter,
+                                          void* user, char* error,
+                                          size_t capacity) {
+  return Catch([&]() -> int {
+    if (!IsTransferKind(kind)) {
+      WriteError("invalid transfer guard kind", error, capacity);
+      return JAX_GUARD_INVALID_ARGUMENT;
+    }
+    const bool explicit_transfer =
+        kind == JAX_GUARD_DEVICE_TO_HOST ? thread_local_state.explicit_device_get
+                                          : thread_local_state.explicit_device_put;
+    const int action = EffectiveAction(kind, explicit_transfer);
+    if (action == JAX_GUARD_ACTION_ALLOW) return JAX_GUARD_OK;
+    std::string text;
+    const int status = Format(formatter, user, &text, error, capacity);
+    if (status != JAX_GUARD_OK) return status;
+    if (action == JAX_GUARD_ACTION_LOG) {
+      std::clog << TransferName(kind) << " transfer: " << text << std::endl;
+      return JAX_GUARD_OK;
+    }
+    WriteError("Disallowed " + std::string(TransferName(kind)) +
+                   " transfer: " + text,
+               error, capacity);
+    return JAX_GUARD_INVALID_ARGUMENT;
   }, error, capacity);
 }
-extern "C" int jax_guard_check_thread_guard(JaxGuardProcessIndexFn probe, void* user, size_t count, char* error, size_t capacity) {
-  std::lock_guard<std::mutex> lock(global_mu);
-  if (!global_state.thread_id.has_value()) return JAX_GUARD_OK;
-  if (probe == nullptr || count == 0) { WriteError("device list must not be empty", error, capacity); return JAX_GUARD_INVALID_ARGUMENT; }
-  int32_t first = 0; char probe_error[512] = {};
-  if (probe(user, 0, &first, probe_error, sizeof(probe_error)) != 0) { WriteError(probe_error[0] == '\0' ? "process index probe failed" : probe_error, error, capacity); return JAX_GUARD_CALLBACK_ERROR; }
-  bool is_multiprocess = false;
-  for (size_t i = 0; i < count; ++i) {
-    int32_t process_index = 0; std::memset(probe_error, 0, sizeof(probe_error));
-    if (probe(user, i, &process_index, probe_error, sizeof(probe_error)) != 0) { WriteError(probe_error[0] == '\0' ? "process index probe failed" : probe_error, error, capacity); return JAX_GUARD_CALLBACK_ERROR; }
-    if (process_index != first) { is_multiprocess = true; break; }
-  }
-  if (!is_multiprocess || std::this_thread::get_id() == *global_state.thread_id) return JAX_GUARD_OK;
-  std::ostringstream current; std::ostringstream owner; current << std::this_thread::get_id(); owner << *global_state.thread_id;
-  WriteError("A multi-process JAX operation was called from thread " + current.str() + ". This is not allowed because the thread guard was set in thread " + owner.str() + ".", error, capacity);
-  return JAX_GUARD_FAILED_PRECONDITION;
+
+extern "C" int jax_guard_update_thread_guard(int enabled, char* error,
+                                               size_t capacity) {
+  return Catch([&]() -> int {
+    std::lock_guard<std::mutex> lock(global_mu);
+    if (enabled == 0) {
+      global_state.thread_id.reset();
+      return JAX_GUARD_OK;
+    }
+    const auto current = std::this_thread::get_id();
+    if (global_state.thread_id.has_value() && *global_state.thread_id != current) {
+      throw std::runtime_error(
+          "The thread guard's global thread ID is already set. Nested thread "
+          "guards in different threads are not supported.");
+    }
+    global_state.thread_id = current;
+    return JAX_GUARD_OK;
+  }, error, capacity);
+}
+
+extern "C" int jax_guard_check_thread_guard(JaxGuardProcessIndexFn probe,
+                                               void* user, size_t count,
+                                               char* error, size_t capacity) {
+  return Catch([&]() -> int {
+    std::lock_guard<std::mutex> lock(global_mu);
+    if (!global_state.thread_id.has_value()) return JAX_GUARD_OK;
+    if (probe == nullptr || count == 0) {
+      WriteError("device list must not be empty", error, capacity);
+      return JAX_GUARD_INVALID_ARGUMENT;
+    }
+    int32_t first = 0;
+    char probe_error[512] = {};
+    if (probe(user, 0, &first, probe_error, sizeof(probe_error)) != 0) {
+      WriteError(probe_error[0] == '\0' ? "process index probe failed"
+                                        : probe_error,
+                 error, capacity);
+      return JAX_GUARD_CALLBACK_ERROR;
+    }
+    bool is_multiprocess = false;
+    for (size_t i = 0; i < count; ++i) {
+      int32_t process_index = 0;
+      std::memset(probe_error, 0, sizeof(probe_error));
+      if (probe(user, i, &process_index, probe_error, sizeof(probe_error)) != 0) {
+        WriteError(probe_error[0] == '\0' ? "process index probe failed"
+                                          : probe_error,
+                   error, capacity);
+        return JAX_GUARD_CALLBACK_ERROR;
+      }
+      if (process_index != first) {
+        is_multiprocess = true;
+        break;
+      }
+    }
+    if (!is_multiprocess || std::this_thread::get_id() == *global_state.thread_id) {
+      return JAX_GUARD_OK;
+    }
+    std::ostringstream current;
+    std::ostringstream owner;
+    current << std::this_thread::get_id();
+    owner << *global_state.thread_id;
+    WriteError("A multi-process JAX operation was called from thread " +
+                   current.str() +
+                   ". This is not allowed because the thread guard was set in "
+                   "thread " + owner.str() + ".",
+               error, capacity);
+    return JAX_GUARD_FAILED_PRECONDITION;
+  }, error, capacity);
 }
 extern "C" JAX_GUARD_EXPORT const JaxGuardApi* jax_guard_api(void) {
   static const JaxGuardApi api = {

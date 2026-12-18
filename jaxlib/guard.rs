@@ -39,14 +39,8 @@ pub struct JaxGuardApi {
         *mut c_char,
         usize,
     ) -> c_int,
-    pub state_set_transfer: unsafe extern "C" fn(
-        *mut JaxGuardState,
-        c_int,
-        c_int,
-        c_int,
-        *mut c_char,
-        usize,
-    ) -> c_int,
+    pub state_set_transfer:
+        unsafe extern "C" fn(*mut JaxGuardState, c_int, c_int, c_int, *mut c_char, usize) -> c_int,
     pub state_get_garbage_collection: unsafe extern "C" fn(
         *const JaxGuardState,
         *mut c_int,
@@ -56,46 +50,34 @@ pub struct JaxGuardApi {
     ) -> c_int,
     pub state_set_garbage_collection:
         unsafe extern "C" fn(*mut JaxGuardState, c_int, c_int, *mut c_char, usize) -> c_int,
-    pub state_get_explicit_device_put: unsafe extern "C" fn(
-        *const JaxGuardState,
-        *mut c_int,
-        *mut c_char,
-        usize,
-    ) -> c_int,
+    pub state_get_explicit_device_put:
+        unsafe extern "C" fn(*const JaxGuardState, *mut c_int, *mut c_char, usize) -> c_int,
     pub state_set_explicit_device_put:
         unsafe extern "C" fn(*mut JaxGuardState, c_int, *mut c_char, usize) -> c_int,
-    pub state_get_explicit_device_get: unsafe extern "C" fn(
-        *const JaxGuardState,
-        *mut c_int,
-        *mut c_char,
-        usize,
-    ) -> c_int,
+    pub state_get_explicit_device_get:
+        unsafe extern "C" fn(*const JaxGuardState, *mut c_int, *mut c_char, usize) -> c_int,
     pub state_set_explicit_device_get:
         unsafe extern "C" fn(*mut JaxGuardState, c_int, *mut c_char, usize) -> c_int,
     pub get_transfer_action: unsafe extern "C" fn(c_int, c_int) -> c_int,
     pub get_garbage_collection_level: unsafe extern "C" fn() -> c_int,
     pub apply_transfer: unsafe extern "C" fn(
         c_int,
-        Option<unsafe extern "C" fn(
-            *mut c_void,
-            *mut *const c_char,
-            *mut usize,
-            *mut c_char,
-            usize,
-        ) -> c_int>,
+        Option<
+            unsafe extern "C" fn(
+                *mut c_void,
+                *mut *const c_char,
+                *mut usize,
+                *mut c_char,
+                usize,
+            ) -> c_int,
+        >,
         *mut c_void,
         *mut c_char,
         usize,
     ) -> c_int,
     pub update_thread_guard: unsafe extern "C" fn(c_int, *mut c_char, usize) -> c_int,
     pub check_thread_guard: unsafe extern "C" fn(
-        Option<unsafe extern "C" fn(
-            *mut c_void,
-            usize,
-            *mut i32,
-            *mut c_char,
-            usize,
-        ) -> c_int>,
+        Option<unsafe extern "C" fn(*mut c_void, usize, *mut i32, *mut c_char, usize) -> c_int>,
         *mut c_void,
         usize,
         *mut c_char,
@@ -144,7 +126,11 @@ pub struct GuardError {
 }
 impl fmt::Display for GuardError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "guard call failed ({}): {}", self.code, self.message)
+        write!(
+            formatter,
+            "guard call failed ({}): {}",
+            self.code, self.message
+        )
     }
 }
 impl std::error::Error for GuardError {}
@@ -254,11 +240,7 @@ impl GuardApi {
     pub fn update_thread_guard(&self, enabled: bool) -> Result<(), GuardError> {
         // SAFETY: the table is validated and the error buffer is valid.
         let status = unsafe {
-            (self.raw.update_thread_guard)(
-                enabled as c_int,
-                error_ptr(),
-                ERROR_CAPACITY,
-            )
+            (self.raw.update_thread_guard)(enabled as c_int, error_ptr(), ERROR_CAPACITY)
         };
         finish(status)
     }
@@ -307,7 +289,10 @@ fn finish(status: c_int) -> Result<(), GuardError> {
             .to_string_lossy()
             .into_owned()
     });
-    Err(GuardError { code: status, message })
+    Err(GuardError {
+        code: status,
+        message,
+    })
 }
 
 struct FormatterContext<'a, F> {
@@ -422,52 +407,161 @@ impl<'api> GuardState<'api> {
             _not_send_sync: PhantomData,
         }
     }
-    pub fn transfer(&self, kind: TransferGuardKind) -> Result<Option<TransferGuardLevel>, GuardError> {
+    pub fn transfer(
+        &self,
+        kind: TransferGuardKind,
+    ) -> Result<Option<TransferGuardLevel>, GuardError> {
         let mut is_set = 0;
         let mut level = 0;
-        let status = unsafe { (self.api.raw.state_get_transfer)(self.pointer.as_ptr(), kind as c_int, &mut is_set, &mut level, error_ptr(), ERROR_CAPACITY) };
+        let status = unsafe {
+            (self.api.raw.state_get_transfer)(
+                self.pointer.as_ptr(),
+                kind as c_int,
+                &mut is_set,
+                &mut level,
+                error_ptr(),
+                ERROR_CAPACITY,
+            )
+        };
         finish(status)?;
-        if is_set == 0 { return Ok(None); }
-        TransferGuardLevel::try_from(level).map(Some).map_err(|_| GuardError { code: STATUS_INTERNAL, message: format!("native returned invalid transfer level {level}") })
+        if is_set == 0 {
+            return Ok(None);
+        }
+        TransferGuardLevel::try_from(level)
+            .map(Some)
+            .map_err(|_| GuardError {
+                code: STATUS_INTERNAL,
+                message: format!("native returned invalid transfer level {level}"),
+            })
     }
-    pub fn set_transfer(&self, kind: TransferGuardKind, level: Option<TransferGuardLevel>) -> Result<(), GuardError> {
+    pub fn set_transfer(
+        &self,
+        kind: TransferGuardKind,
+        level: Option<TransferGuardLevel>,
+    ) -> Result<(), GuardError> {
         let (is_set, value) = level.map_or((0, 0), |value| (1, value as c_int));
-        let status = unsafe { (self.api.raw.state_set_transfer)(self.pointer.as_ptr(), kind as c_int, is_set, value, error_ptr(), ERROR_CAPACITY) };
+        let status = unsafe {
+            (self.api.raw.state_set_transfer)(
+                self.pointer.as_ptr(),
+                kind as c_int,
+                is_set,
+                value,
+                error_ptr(),
+                ERROR_CAPACITY,
+            )
+        };
         finish(status)
     }
     pub fn garbage_collection(&self) -> Result<Option<GarbageCollectionGuardLevel>, GuardError> {
-        let mut is_set = 0; let mut level = 0;
-        let status = unsafe { (self.api.raw.state_get_garbage_collection)(self.pointer.as_ptr(), &mut is_set, &mut level, error_ptr(), ERROR_CAPACITY) };
+        let mut is_set = 0;
+        let mut level = 0;
+        let status = unsafe {
+            (self.api.raw.state_get_garbage_collection)(
+                self.pointer.as_ptr(),
+                &mut is_set,
+                &mut level,
+                error_ptr(),
+                ERROR_CAPACITY,
+            )
+        };
         finish(status)?;
-        if is_set == 0 { return Ok(None); }
-        GarbageCollectionGuardLevel::try_from(level).map(Some).map_err(|_| GuardError { code: STATUS_INTERNAL, message: format!("native returned invalid garbage collection level {level}") })
+        if is_set == 0 {
+            return Ok(None);
+        }
+        GarbageCollectionGuardLevel::try_from(level)
+            .map(Some)
+            .map_err(|_| GuardError {
+                code: STATUS_INTERNAL,
+                message: format!("native returned invalid garbage collection level {level}"),
+            })
     }
-    pub fn set_garbage_collection(&self, level: Option<GarbageCollectionGuardLevel>) -> Result<(), GuardError> {
+    pub fn set_garbage_collection(
+        &self,
+        level: Option<GarbageCollectionGuardLevel>,
+    ) -> Result<(), GuardError> {
         let (is_set, value) = level.map_or((0, 0), |value| (1, value as c_int));
-        let status = unsafe { (self.api.raw.state_set_garbage_collection)(self.pointer.as_ptr(), is_set, value, error_ptr(), ERROR_CAPACITY) };
+        let status = unsafe {
+            (self.api.raw.state_set_garbage_collection)(
+                self.pointer.as_ptr(),
+                is_set,
+                value,
+                error_ptr(),
+                ERROR_CAPACITY,
+            )
+        };
         finish(status)
     }
     pub fn explicit_device_put(&self) -> Result<bool, GuardError> {
-        let mut value = 0; let status = unsafe { (self.api.raw.state_get_explicit_device_put)(self.pointer.as_ptr(), &mut value, error_ptr(), ERROR_CAPACITY) }; finish(status)?; Ok(value != 0)
+        let mut value = 0;
+        let status = unsafe {
+            (self.api.raw.state_get_explicit_device_put)(
+                self.pointer.as_ptr(),
+                &mut value,
+                error_ptr(),
+                ERROR_CAPACITY,
+            )
+        };
+        finish(status)?;
+        Ok(value != 0)
     }
     pub fn set_explicit_device_put(&self, value: bool) -> Result<(), GuardError> {
-        let status = unsafe { (self.api.raw.state_set_explicit_device_put)(self.pointer.as_ptr(), value as c_int, error_ptr(), ERROR_CAPACITY) }; finish(status)
+        let status = unsafe {
+            (self.api.raw.state_set_explicit_device_put)(
+                self.pointer.as_ptr(),
+                value as c_int,
+                error_ptr(),
+                ERROR_CAPACITY,
+            )
+        };
+        finish(status)
     }
     pub fn explicit_device_get(&self) -> Result<bool, GuardError> {
-        let mut value = 0; let status = unsafe { (self.api.raw.state_get_explicit_device_get)(self.pointer.as_ptr(), &mut value, error_ptr(), ERROR_CAPACITY) }; finish(status)?; Ok(value != 0)
+        let mut value = 0;
+        let status = unsafe {
+            (self.api.raw.state_get_explicit_device_get)(
+                self.pointer.as_ptr(),
+                &mut value,
+                error_ptr(),
+                ERROR_CAPACITY,
+            )
+        };
+        finish(status)?;
+        Ok(value != 0)
     }
     pub fn set_explicit_device_get(&self, value: bool) -> Result<(), GuardError> {
-        let status = unsafe { (self.api.raw.state_set_explicit_device_get)(self.pointer.as_ptr(), value as c_int, error_ptr(), ERROR_CAPACITY) }; finish(status)
+        let status = unsafe {
+            (self.api.raw.state_set_explicit_device_get)(
+                self.pointer.as_ptr(),
+                value as c_int,
+                error_ptr(),
+                ERROR_CAPACITY,
+            )
+        };
+        finish(status)
     }
 }
 
 impl TryFrom<c_int> for TransferGuardLevel {
     type Error = ();
     fn try_from(value: c_int) -> Result<Self, Self::Error> {
-        match value { 0 => Ok(Self::Allow), 1 => Ok(Self::Log), 2 => Ok(Self::Disallow), 3 => Ok(Self::LogExplicit), 4 => Ok(Self::DisallowExplicit), _ => Err(()) }
+        match value {
+            0 => Ok(Self::Allow),
+            1 => Ok(Self::Log),
+            2 => Ok(Self::Disallow),
+            3 => Ok(Self::LogExplicit),
+            4 => Ok(Self::DisallowExplicit),
+            _ => Err(()),
+        }
     }
 }
 impl TryFrom<c_int> for GarbageCollectionGuardLevel {
     type Error = ();
-    fn try_from(value: c_int) -> Result<Self, Self::Error> { match value { 0 => Ok(Self::Allow), 1 => Ok(Self::Log), 2 => Ok(Self::Fatal), _ => Err(()) } }
+    fn try_from(value: c_int) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::Allow),
+            1 => Ok(Self::Log),
+            2 => Ok(Self::Fatal),
+            _ => Err(()),
+        }
+    }
 }

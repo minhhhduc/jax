@@ -204,7 +204,7 @@ fn thread_guard_skips_unset_probe_and_scans_first_device_twice() {
     let seen_probe = Arc::clone(&seen);
     api.check_thread_guard(3, move |index| {
         seen_probe.lock().unwrap().push(index);
-        Ok::<_, &'static str>(if index == 2 { 1 } else { 0 })
+        Ok::<_, &'static str>(if index == 1 { 1 } else { 0 })
     })
     .unwrap();
     assert_eq!(*seen.lock().unwrap(), vec![0, 0, 1]);
