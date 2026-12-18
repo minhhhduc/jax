@@ -16,3 +16,17 @@ fn bfgs_minimizes_rosenbrock_and_quadratic() {
 
     assert!(minimize_bfgs(quad, &[], BfgsOptions::default()).is_err());
 }
+
+#[test]
+fn armijo_line_search_finds_descent_step() {
+    use jax::scipy::optimize::line_search::line_search_armijo;
+    let f = |x: &[f64]| x[0] * x[0];
+    let g = |x: &[f64]| vec![2.0 * x[0]];
+    let res = line_search_armijo(f, g, &[2.0], &[-4.0], 4.0, &[4.0], 1e-4, 20);
+    assert!(!res.failed);
+    assert!(res.f_k < 4.0);
+    assert!(res.a_k > 0.0);
+
+    let bad = line_search_armijo(f, g, &[2.0], &[1.0], 4.0, &[4.0], 1e-4, 20);
+    assert!(bad.failed);
+}
