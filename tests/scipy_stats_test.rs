@@ -7,9 +7,9 @@ use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
 use jax::_src::{abstract_arrays, dtypes::DtypeConfig};
 use jax::scipy::stats::{
-    bernoulli, beta, betabinom, binom, cauchy, chi2, dirichlet, expon, gamma, geom, gumbel_l,
-    gumbel_r, laplace, logistic, multinomial, nbinom, norm, pareto, poisson, t, truncnorm, uniform,
-    vonmises,
+    bernoulli, beta, betabinom, binom, cauchy, chi2, dirichlet, expon, gamma, gennorm, geom,
+    gumbel_l, gumbel_r, laplace, logistic, multinomial, nbinom, norm, pareto, poisson, t,
+    truncnorm, uniform, vonmises, wrapcauchy,
 };
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
@@ -928,4 +928,40 @@ fn dirichlet_logpdf_matches_reference_values() {
     // Second column is [0.25, 0.75]: (a-1).log(x) sum minus the same normalizer.
     let expected_second = (0.25_f32).ln() + (0.75_f32).ln() + (6.0_f32).ln();
     close(batched_logpdf[1], expected_second, 1e-5);
+}
+
+#[test]
+fn gennorm_density_and_cdf_match_reference_values() {
+    // beta = 2 reduces to the normal distribution up to the scale.
+    let logpdf = f32_data(&gennorm::logpdf(&arr(vec![0.0, 1.0]), &scalar(2.0)).unwrap());
+    // log(beta/2) - lgamma(1/beta) - |x|**beta
+    let expected_zero = -((std::f32::consts::PI).sqrt()).ln();
+    close(logpdf[0], expected_zero, 1e-5);
+    close(logpdf[1], expected_zero - 1.0, 1e-5);
+    let pdf = f32_data(&gennorm::pdf(&arr(vec![0.0]), &scalar(2.0)).unwrap());
+    close(pdf[0], (std::f32::consts::PI).sqrt().recip(), 1e-5);
+
+    let cdf = f32_data(&gennorm::cdf(&arr(vec![0.0, 1.0]), &scalar(2.0)).unwrap());
+    close(cdf[0], 0.5, 1e-6);
+    // 0.5 * (1 + erf(1)).
+    close(cdf[1], 0.5 * (1.0 + 0.842_700_8), 1e-5);
+}
+
+#[test]
+fn wrapcauchy_logpdf_matches_reference_values() {
+    let x = arr(vec![0.0, 7.0]);
+    let c = scalar(0.5);
+    let logpdf = f32_data(&wrapcauchy::logpdf(&x, &c).unwrap());
+    // log(1-c^2) - log(2*pi) - log(1+c^2-2c)
+    let expected = (0.75_f32).ln() - (std::f32::consts::TAU).ln() - (0.25_f32).ln();
+    close(logpdf[0], expected, 1e-6);
+    assert_eq!(logpdf[1], f32::NEG_INFINITY);
+    let pdf = f32_data(&wrapcauchy::pdf(&arr(vec![0.0]), &c).unwrap());
+    close(pdf[0], expected.exp(), 1e-6);
+
+    // c outside (0, 1) is invalid.
+    for bad in [0.0, 1.0, 1.5] {
+        let invalid = f32_data(&wrapcauchy::logpdf(&arr(vec![0.0]), &scalar(bad)).unwrap());
+        assert!(invalid[0].is_nan(), "c={bad} should be NaN");
+    }
 }
