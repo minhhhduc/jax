@@ -262,6 +262,13 @@ rounds of stable random-key sorts along the axis, implemented per column so any
 axis works; non-independent permutations on arrays of rank > 1 shuffle an index
 vector and then take along the axis, preserving column pairing.
 
+`src/random/philox.rs` translates `philox2x32` (1-word key) and `philox4x32`
+(2-word key): 10 Random123 rounds with `mulhilo`, the seed/fold-in hash mixing,
+`split` (counters from the 64-bit iota), raw bit streams, and the
+`_raw_bits_to_random_bits` folding for one stream. Both reproduce the
+`random_impl_test.py` known-answer vectors; key validation uses the same explicit
+`uint32`-shape seam as threefry.
+
 `random::multivariate_normal` supports the default `cholesky` method: it
 validates `mean.ndim >= 1`, `cov.shape[-2:] == (n, n)` and broadcast
 compatibility with the requested shape, factorizes each `n x n` block itself,

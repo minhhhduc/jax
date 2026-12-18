@@ -13,6 +13,7 @@
 //! are not `uint32[... , 2]` are rejected as invalid keys.
 
 pub mod core;
+pub mod philox;
 pub mod threefry2x32;
 
 pub use core::{
