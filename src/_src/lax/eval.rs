@@ -883,6 +883,10 @@ fn host_sort(
     let size: usize = shape.iter().product();
     let rest = size.checked_div(axis_len).unwrap_or(0);
 
+    if rest == 0 {
+        // Nothing to sort (an empty lane); return the inputs unchanged.
+        return Ok(arrays.to_vec());
+    }
     let mut order: Vec<usize> = vec![axis];
     order.extend((0..rank).filter(|&dim| dim != axis));
     let mut inverse = vec![0usize; rank];

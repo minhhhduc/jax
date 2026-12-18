@@ -1,0 +1,340 @@
+//! Port of `jax/_src/numpy/setops.py` `unique` family (host arrays).
+//!
+//! The implementation mirrors `_unique`/`_unique_sorted_mask`: lexicographically
+//! sort slices along the axis with `lax.sort`, build the "new value" mask,
+//! then derive values, first indices, inverse indices and counts.
+
+use std::sync::Arc;
+
+use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::dtypes::DType;
+use crate::_src::host_array::{HostArray, HostStorage, Num, storage_to_nums};
+use crate::_src::lax::lax;
+
+use super::lax_numpy::{canonicalize_axis, shape_error};
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+/// `lax.ne` with the `equal_nan` adjustment from `_unique_sorted_mask`.
+fn nums_equal(left: Num, right: Num, equal_nan: bool) -> bool {
+    match (left, right) {
+        (Num::I(a), Num::I(b)) => a == b,
+        (Num::U(a), Num::U(b)) => a == b,
+        (Num::F(a), Num::F(b)) => (a == b) || (equal_nan && a.is_nan() && b.is_nan()),
+        (Num::C(are, aim), Num::C(bre, bim)) => {
+            let re_equal = (are == bre) || (equal_nan && are.is_nan() && bre.is_nan());
+            let im_equal = (aim == bim) || (equal_nan && aim.is_nan() && bim.is_nan());
+            re_equal && im_equal
+        }
+        (a, b) => crate::_src::host_array::num_to_f64(a) == crate::_src::host_array::num_to_f64(b),
+    }
+}
+
+struct UniqueSorted {
+    /// Sorted slices, shape `[size, rest]`.
+    aux: HostArray,
+    /// `true` where a slice differs from its predecessor (first entry is true).
+    mask: Vec<bool>,
+    /// Permutation that sorts `aux` back to the input order.
+    perm: Vec<usize>,
+}
+
+fn unique_sorted(
+    ar: &HostArray,
+    axis: usize,
+    equal_nan: bool,
+) -> Result<UniqueSorted, CoreIrError> {
+    let shape = ar.shape().to_vec();
+    let rank = shape.len();
+    let size = shape[axis];
+    let rest: usize = shape.iter().product::<usize>() / size.max(1);
+
+    let mut order: Vec<usize> = vec![axis];
+    order.extend((0..rank).filter(|&dim| dim != axis));
+    let mut inverse = vec![0usize; rank];
+    for (position, &dim) in order.iter().enumerate() {
+        inverse[dim] = position;
+    }
+    let front = ar
+        .transpose(Some(&order))
+        .map_err(|error| shape_error(error.to_string()))?
+        .reshape(&[size as isize, rest as isize])
+        .map_err(|error| shape_error(error.to_string()))?;
+
+    // Lexicographic sort of each column (`num_keys = rest`), carrying the
+    // original row indices so the permutation is recoverable.
+    let mut operands = Vec::with_capacity(rest + 1);
+    for column in 0..rest {
+        let slice = front
+            .take(&[column as i64], 1)
+            .and_then(|selected| selected.reshape(&[size as isize]))
+            .map_err(|error| shape_error(error.to_string()))?;
+        operands.push(Arc::new(slice) as CoreIrValue);
+    }
+    let iota = lax::iota(DType::Int32, &[size], 0)?;
+    operands.push(iota);
+    let sorted = lax::sort(&operands, 0, true, rest.max(1))?;
+    let mut sorted_columns = Vec::with_capacity(rest);
+    for value in sorted.iter().take(rest) {
+        sorted_columns.push(
+            value
+                .as_ref()
+                .downcast_ref::<HostArray>()
+                .ok_or_else(|| value_error("sort returned a non-host array"))?
+                .clone(),
+        );
+    }
+    let iota_sorted = sorted[rest]
+        .as_ref()
+        .downcast_ref::<HostArray>()
+        .ok_or_else(|| value_error("sort returned a non-host array"))?
+        .clone();
+    let perm: Vec<usize> = match iota_sorted.storage() {
+        HostStorage::I32(values) => values.iter().map(|&value| value as usize).collect(),
+        other => panic!("sort iota returned unexpected storage {other:?}"),
+    };
+
+    // Reassemble the sorted slices as `[size, rest]`.
+    let mut columns = Vec::with_capacity(rest);
+    for column in &sorted_columns {
+        columns.push(
+            column
+                .reshape(&[size as isize, 1])
+                .map_err(|error| shape_error(error.to_string()))?,
+        );
+    }
+    let aux = if rest == 0 {
+        HostArray::zeros(vec![0], ar.dtype()).map_err(|error| shape_error(error.to_string()))?
+    } else {
+        HostArray::concatenate(&columns, 1).map_err(|error| shape_error(error.to_string()))?
+    };
+
+    let values: Vec<Num> = storage_to_nums(aux.storage());
+    let mut mask = vec![false; size];
+    if size > 0 {
+        mask[0] = true;
+        for row in 1..size {
+            let mut differs = false;
+            for column in 0..rest {
+                if !nums_equal(
+                    values[row * rest + column],
+                    values[(row - 1) * rest + column],
+                    equal_nan,
+                ) {
+                    differs = true;
+                    break;
+                }
+            }
+            mask[row] = differs;
+        }
+    }
+    Ok(UniqueSorted { aux, mask, perm })
+}
+
+fn i32_array(values: Vec<i32>) -> CoreIrValue {
+    Arc::new(HostArray::from_vec_i32(values)) as CoreIrValue
+}
+
+fn restore_axis(
+    values: HostArray,
+    axis: usize,
+    rank: usize,
+    front_shape: &[usize],
+) -> Result<CoreIrValue, CoreIrError> {
+    // `values` is `[count, rest]`; restore to `front_shape` with `axis` first,
+    // then undo the transpose.
+    let mut order: Vec<usize> = vec![axis];
+    order.extend((0..rank).filter(|&dim| dim != axis));
+    let mut inverse = vec![0usize; rank];
+    for (position, &dim) in order.iter().enumerate() {
+        inverse[dim] = position;
+    }
+    let mut restored = front_shape.to_vec();
+    restored[axis] = values.shape()[0];
+    let values = values
+        .reshape(&restored.iter().map(|&dim| dim as isize).collect::<Vec<_>>())
+        .map_err(|error| shape_error(error.to_string()))?;
+    Ok(Arc::new(
+        values
+            .transpose(Some(&inverse))
+            .map_err(|error| shape_error(error.to_string()))?,
+    ) as CoreIrValue)
+}
+
+/// `jnp.unique` result components; `None` marks an unrequested optional output.
+pub struct UniqueResult {
+    pub values: CoreIrValue,
+    pub indices: Option<CoreIrValue>,
+    pub inverse: Option<CoreIrValue>,
+    pub counts: Option<CoreIrValue>,
+}
+
+/// `jnp.unique`.
+#[allow(clippy::too_many_arguments)]
+pub fn unique(
+    ar: &CoreIrValue,
+    return_index: bool,
+    return_inverse: bool,
+    return_counts: bool,
+    axis: Option<isize>,
+    equal_nan: bool,
+    size: Option<usize>,
+    fill_value: Option<&CoreIrValue>,
+) -> Result<UniqueResult, CoreIrError> {
+    let input = (&**ar as &dyn std::any::Any)
+        .downcast_ref::<HostArray>()
+        .ok_or_else(|| value_error("unique expects a host array"))?
+        .clone();
+    let original_shape = input.shape().to_vec();
+    let (array, axis_index) = match axis {
+        None => (
+            input
+                .reshape(&[-1])
+                .map_err(|error| shape_error(error.to_string()))?,
+            0usize,
+        ),
+        Some(axis) => {
+            let rank = original_shape.len();
+            (input.clone(), canonicalize_axis(axis, rank)?)
+        }
+    };
+    let shape = array.shape().to_vec();
+    let size_axis = shape[axis_index];
+
+    if size_axis == 0 && size.unwrap_or(0) != 0 && fill_value.is_none() {
+        return Err(value_error(
+            "jnp.unique: for zero-sized input with nonzero size argument, fill_value must be \
+             specified",
+        ));
+    }
+
+    let UniqueSorted { aux, mask, perm } = unique_sorted(&array, axis_index, equal_nan)?;
+    let unique_positions: Vec<usize> = mask
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &set)| set.then_some(index))
+        .collect();
+    let limit = size
+        .unwrap_or(unique_positions.len())
+        .min(unique_positions.len());
+    let chosen = &unique_positions[..limit];
+
+    let take_rows = |rows: &[i64]| -> Result<HostArray, CoreIrError> {
+        aux.take(rows, 0)
+            .map_err(|error| shape_error(error.to_string()))
+    };
+    let rows: Vec<i64> = chosen.iter().map(|&index| index as i64).collect();
+    let mut values = if aux.size() == 0 {
+        aux.clone()
+    } else if rows.is_empty() {
+        HostArray::zeros(vec![0, aux.shape()[1]], aux.dtype())
+            .map_err(|error| shape_error(error.to_string()))?
+    } else {
+        take_rows(&rows)?
+    };
+
+    // Optional padding to `size` when a fill value is supplied.
+    if let (Some(size), Some(fill)) = (size, fill_value) {
+        let rest = aux.shape()[1];
+        let fill = (&**fill as &dyn std::any::Any)
+            .downcast_ref::<HostArray>()
+            .ok_or_else(|| value_error("unique fill_value must be a host array"))?
+            .cast(aux.dtype())
+            .map_err(|error| shape_error(error.to_string()))?;
+        let present = values.shape()[0];
+        if present < size {
+            let padding = fill
+                .broadcast_to(&[size - present, rest])
+                .map_err(|error| shape_error(error.to_string()))?;
+            values = if present == 0 {
+                padding
+            } else {
+                HostArray::concatenate(&[values, padding], 0)
+                    .map_err(|error| shape_error(error.to_string()))?
+            };
+        }
+    }
+
+    let values = restore_axis(values, axis_index, shape.len(), &shape)?;
+
+    let indices = return_index.then(|| {
+        i32_array(
+            chosen
+                .iter()
+                .map(|&position| perm[position] as i32)
+                .collect(),
+        )
+    });
+
+    let inverse = if return_inverse {
+        let mut imask = Vec::with_capacity(mask.len());
+        let mut running = 0i32;
+        for (index, &set) in mask.iter().enumerate() {
+            if set {
+                running += 1;
+            }
+            imask.push(if index == 0 { 0 } else { running - 1 });
+        }
+        let mut inverse = vec![0i32; mask.len()];
+        for (position, &source) in perm.iter().enumerate() {
+            inverse[source] = imask[position];
+        }
+        let inverse_array = HostArray::from_vec_i32(inverse);
+        let reshaped = match axis {
+            None => inverse_array
+                .reshape(
+                    &original_shape
+                        .iter()
+                        .map(|&dim| dim as isize)
+                        .collect::<Vec<_>>(),
+                )
+                .map_err(|error| shape_error(error.to_string()))?,
+            Some(_) => inverse_array,
+        };
+        Some(Arc::new(reshaped) as CoreIrValue)
+    } else {
+        None
+    };
+
+    let counts = if return_counts {
+        match size {
+            None => {
+                let mut idx: Vec<i64> =
+                    unique_positions.iter().map(|&index| index as i64).collect();
+                idx.push(mask.len() as i64);
+                let mut counts = Vec::with_capacity(idx.len().saturating_sub(1));
+                for window in idx.windows(2) {
+                    counts.push((window[1] - window[0]) as i32);
+                }
+                Some(i32_array(counts))
+            }
+            Some(size) => {
+                let mut idx: Vec<i64> = Vec::with_capacity(size + 1);
+                for index in 0..=size {
+                    idx.push(unique_positions.get(index).map(|&p| p as i64).unwrap_or(0));
+                }
+                for slot in idx.iter_mut().skip(1) {
+                    if *slot == 0 {
+                        *slot = mask.len() as i64;
+                    }
+                }
+                let mut counts = Vec::with_capacity(size);
+                for window in idx.windows(2) {
+                    counts.push((window[1] - window[0]).max(0) as i32);
+                }
+                Some(i32_array(counts))
+            }
+        }
+    } else {
+        None
+    };
+
+    Ok(UniqueResult {
+        values,
+        indices,
+        inverse,
+        counts,
+    })
+}

@@ -272,6 +272,14 @@ equal shapes, `num_keys` bounds and the axis in the host provider, because
 flattens, descending reverses the ascending result (NaNs first), and stable
 descending `argsort` reverses array and iota before the sort.
 
+`jnp.unique` (`src/_src/numpy/setops.rs`) mirrors `_unique`/`_unique_sorted_mask`:
+slices are lexicographically sorted with `lax.sort` (payload = iota) to obtain
+the permutation, the first-occurrence mask is built from `lax.ne` with the
+`equal_nan` adjustment, and values/indices/inverse/counts follow the source
+formulas, including `size` truncation, `fill_value` padding and the
+`axis=None` inverse reshape. `host_sort` returns its inputs unchanged for an
+empty lane (`rest == 0`), which empty inputs rely on.
+
 `src/random/philox.rs` translates `philox2x32` (1-word key) and `philox4x32`
 (2-word key): 10 Random123 rounds with `mulhilo`, the seed/fold-in hash mixing,
 `split` (counters from the 64-bit iota), raw bit streams, and the
