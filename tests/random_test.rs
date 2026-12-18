@@ -631,3 +631,83 @@ fn poisson_sampler_matches_its_moments() {
     assert!(values(0.0, 2).iter().all(|&value| value == 0.0));
     assert!(jax::random::poisson(&key(0), 1.0, &[1], jax::_src::dtypes::DType::Float32).is_err());
 }
+
+#[test]
+fn permutation_and_shuffle_preserve_multisets() {
+    let values: CoreIrValue = Arc::new(HostArray::from_vec_i32((0..10).collect()));
+    let mut seen = std::collections::BTreeSet::new();
+    for seed in 0..8 {
+        let permuted = jax::random::permutation(&key(seed), &values, 0, false).unwrap();
+        let host = (&*permuted as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap();
+        let order = match host.storage() {
+            HostStorage::I32(values) => values.clone(),
+            other => panic!("expected i32 storage, got {other:?}"),
+        };
+        let mut sorted = order.clone();
+        sorted.sort_unstable();
+        assert_eq!(sorted, (0..10).collect::<Vec<i32>>());
+        seen.insert(order);
+    }
+    // Independent keys give different permutations (not a constant map).
+    assert!(seen.len() > 1, "permutations were all identical: {seen:?}");
+
+    // Non-independent 2-D permutation moves whole rows, keeping columns paired.
+    let grid: CoreIrValue = Arc::new(
+        HostArray::from_vec_i32(vec![0, 1, 2, 3, 4, 5])
+            .reshape(&[3, 2])
+            .unwrap(),
+    );
+    let permuted = jax::random::permutation(&key(0), &grid, 0, false).unwrap();
+    let host = (&*permuted as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .unwrap();
+    assert_eq!(host.shape(), &[3, 2]);
+    let flat = match host.storage() {
+        HostStorage::I32(values) => values.clone(),
+        other => panic!("expected i32 storage, got {other:?}"),
+    };
+    let rows: Vec<(i32, i32)> = flat.chunks(2).map(|row| (row[0], row[1])).collect();
+    let mut expected: Vec<(i32, i32)> = vec![(0, 1), (2, 3), (4, 5)];
+    let mut actual = rows.clone();
+    expected.sort_unstable();
+    actual.sort_unstable();
+    assert_eq!(actual, expected);
+
+    // independent=true shuffles columns separately, breaking row pairing.
+    let shuffled = jax::random::permutation(&key(3), &grid, 0, true).unwrap();
+    let host = (&*shuffled as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .unwrap();
+    let flat = match host.storage() {
+        HostStorage::I32(values) => values.clone(),
+        other => panic!("expected i32 storage, got {other:?}"),
+    };
+    let mut per_column: Vec<Vec<i32>> = vec![Vec::new(), Vec::new()];
+    for row in flat.chunks(2) {
+        per_column[0].push(row[0]);
+        per_column[1].push(row[1]);
+    }
+    let mut sorted_columns = per_column.clone();
+    for column in &mut sorted_columns {
+        column.sort_unstable();
+    }
+    assert_eq!(sorted_columns[0], vec![0, 2, 4]);
+    assert_eq!(sorted_columns[1], vec![1, 3, 5]);
+    // shuffle over a multidimensional array preserves the element multiset.
+    let shuffled_flat = jax::random::shuffle(&key(4), &values, 0).unwrap();
+    let host = (&*shuffled_flat as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .unwrap();
+    let order = match host.storage() {
+        HostStorage::I32(values) => values.clone(),
+        other => panic!("expected i32 storage, got {other:?}"),
+    };
+    let mut sorted = order;
+    sorted.sort_unstable();
+    assert_eq!(sorted, (0..10).collect::<Vec<i32>>());
+
+    // Out-of-range axis is rejected.
+    assert!(jax::random::permutation(&key(0), &grid, 5, false).is_err());
+}

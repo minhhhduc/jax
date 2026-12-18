@@ -1056,3 +1056,117 @@ pub fn poisson(
     };
     reshape(array, shape)
 }
+
+/// `_shuffle`: repeated random-key stable sorts along `axis`, with
+/// tjablin@'s round count.
+pub fn shuffle(
+    key: &CoreIrValue,
+    x: &CoreIrValue,
+    axis: usize,
+) -> Result<CoreIrValue, CoreIrError> {
+    let array = host(x)?.clone();
+    let shape = array.shape().to_vec();
+    let size = array.size();
+    let axis_len = shape[axis];
+    let rest: usize = size.checked_div(axis_len).unwrap_or(0);
+    let keys = fry::check_key(key)?;
+    let mut key = [keys[0], keys[1]];
+
+    // Move `axis` to the front and collapse the remaining axes so each
+    // "column" is an independent slice along `axis`.
+    let mut order: Vec<usize> = vec![axis];
+    order.extend((0..shape.len()).filter(|&dim| dim != axis));
+    let mut inverse = vec![0usize; shape.len()];
+    for (position, &dim) in order.iter().enumerate() {
+        inverse[dim] = position;
+    }
+    let mut front = array
+        .transpose(Some(&order))
+        .map_err(|error| value_error(error.to_string()))?
+        .reshape(&[axis_len as isize, rest as isize])
+        .map_err(|error| value_error(error.to_string()))?;
+
+    let exponent = 3.0;
+    let uint32max = u32::MAX as f64;
+    let num_rounds = ((exponent * (size.max(1) as f64).ln()) / uint32max.ln())
+        .ceil()
+        .max(0.0) as usize;
+    for _ in 0..num_rounds {
+        let (next_key, subkey) = split_pair(key);
+        key = next_key;
+        let bits = fry::random_bits(&key_value(subkey), 32, &[axis_len, rest])?;
+        let sort_keys = match host(&bits).map(|host| host.storage().clone()) {
+            Ok(HostStorage::U32(values)) => values,
+            other => panic!("random_bits returned unexpected storage {other:?}"),
+        };
+        let mut columns = Vec::with_capacity(rest);
+        for column_index in 0..rest {
+            let column = front
+                .take(&[column_index as i64], 1)
+                .map_err(|error| value_error(error.to_string()))?;
+            let mut indices: Vec<usize> = (0..axis_len).collect();
+            indices.sort_by_key(|&position| sort_keys[position * rest + column_index]);
+            let indices: Vec<i64> = indices.into_iter().map(|index| index as i64).collect();
+            columns.push(
+                column
+                    .take(&indices, 0)
+                    .map_err(|error| value_error(error.to_string()))?,
+            );
+        }
+        front =
+            HostArray::concatenate(&columns, 1).map_err(|error| value_error(error.to_string()))?;
+    }
+
+    let mut restored_shape = vec![axis_len];
+    restored_shape.extend(
+        shape
+            .iter()
+            .enumerate()
+            .filter(|(dim, _)| *dim != axis)
+            .map(|(_, &dim)| dim),
+    );
+    let restored = front
+        .reshape(
+            &restored_shape
+                .iter()
+                .map(|&dim| dim as isize)
+                .collect::<Vec<_>>(),
+        )
+        .map_err(|error| value_error(error.to_string()))?
+        .transpose(Some(&inverse))
+        .map_err(|error| value_error(error.to_string()))?;
+    Ok(Arc::new(restored) as CoreIrValue)
+}
+
+/// `random.permutation`.
+pub fn permutation(
+    key: &CoreIrValue,
+    x: &CoreIrValue,
+    axis: usize,
+    independent: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    let array = host(x)?;
+    let ndim = array.shape().len();
+    if axis >= ndim {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!("axis {axis} is out of bounds for array of dimension {ndim}"),
+        )));
+    }
+    if independent || ndim == 1 {
+        return shuffle(key, x, axis);
+    }
+    let length = array.shape()[axis];
+    let arange: CoreIrValue = Arc::new(HostArray::from_vec_i32(
+        (0..length).map(|index| index as i32).collect(),
+    ));
+    let shuffled = shuffle(key, &arange, 0)?;
+    let indices: Vec<i64> = match host(&shuffled).map(|host| host.storage().clone()) {
+        Ok(HostStorage::I32(values)) => values.iter().map(|&value| value as i64).collect(),
+        other => panic!("arange shuffle returned unexpected storage {other:?}"),
+    };
+    let result = array
+        .take(&indices, axis)
+        .map_err(|error| value_error(error.to_string()))?;
+    Ok(Arc::new(result) as CoreIrValue)
+}
