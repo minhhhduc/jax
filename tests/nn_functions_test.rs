@@ -54,4 +54,22 @@ fn core_nn_activations_match_expected_values() {
     assert!((e[0] - ((-1.0f32).exp() - 1.0)).abs() < 1e-6);
     assert_eq!(e[1], 0.0);
     assert_eq!(e[2], 1.0);
+
+    let c = data(&nn::celu(&arr(vec![0.0, 2.0]), 1.0).unwrap());
+    assert_eq!(c, vec![0.0, 2.0]);
+    let s = data(&nn::selu(&arr(vec![0.0, 1.0])).unwrap());
+    assert_eq!(s[0], 0.0);
+    assert!((s[1] - 1.050_701).abs() < 1e-5);
+    let m = data(&nn::mish(&arr(vec![0.0])).unwrap());
+    assert_eq!(m, vec![0.0]);
+    let lse = data(&nn::logsumexp(&arr(vec![0.0, 0.0])).unwrap());
+    assert!((lse[0] - std::f32::consts::LN_2).abs() < 1e-6);
+
+    let oh = nn::one_hot(&arr(vec![0.0, 2.0, -1.0]), 3).unwrap();
+    let oh_h = (&*oh as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    assert_eq!(oh_h.shape(), &[3, 3]);
+    assert_eq!(
+        oh_h.storage(),
+        &HostStorage::F32(vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
+    );
 }
