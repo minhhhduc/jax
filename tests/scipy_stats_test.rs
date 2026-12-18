@@ -7,8 +7,9 @@ use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
 use jax::_src::{abstract_arrays, dtypes::DtypeConfig};
 use jax::scipy::stats::{
-    bernoulli, beta, betabinom, binom, cauchy, chi2, expon, gamma, geom, gumbel_l, gumbel_r,
-    laplace, logistic, multinomial, nbinom, norm, pareto, poisson, t, truncnorm, uniform, vonmises,
+    bernoulli, beta, betabinom, binom, cauchy, chi2, dirichlet, expon, gamma, geom, gumbel_l,
+    gumbel_r, laplace, logistic, multinomial, nbinom, norm, pareto, poisson, t, truncnorm, uniform,
+    vonmises,
 };
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
@@ -893,4 +894,38 @@ fn multinomial_pmf_matches_reference_values() {
     let batched_pmf = f32_data(&multinomial::pmf(&batched, &n, &p).unwrap());
     close(batched_pmf[0], 0.375, 1e-6);
     close(batched_pmf[1], 0.125, 1e-6);
+}
+
+#[test]
+fn dirichlet_logpdf_matches_reference_values() {
+    let alpha = arr(vec![2.0, 2.0]);
+    let x = arr(vec![0.5, 0.5]);
+    let logpdf = f32_data(&dirichlet::logpdf(&x, &alpha).unwrap());
+    // log(sum((a-1)*log x)) - (log Gamma(2)*2 - log Gamma(4))
+    close(logpdf[0], 0.405_465_1, 1e-5);
+    let pdf = f32_data(&dirichlet::pdf(&x, &alpha).unwrap());
+    close(pdf[0], 1.5, 1e-5);
+
+    // The final simplex component may be omitted.
+    let partial = arr(vec![0.5]);
+    let partial_logpdf = f32_data(&dirichlet::logpdf(&partial, &alpha).unwrap());
+    close(partial_logpdf[0], logpdf[0], 1e-5);
+
+    // Points off the simplex are out of support.
+    let off = f32_data(&dirichlet::logpdf(&arr(vec![0.6, 0.6]), &alpha).unwrap());
+    assert_eq!(off[0], f32::NEG_INFINITY);
+    let zero = f32_data(&dirichlet::logpdf(&arr(vec![0.0, 1.0]), &alpha).unwrap());
+    assert_eq!(zero[0], f32::NEG_INFINITY);
+
+    // Batched columns share the same alpha.
+    let batched: CoreIrValue = Arc::new(
+        HostArray::from_vec_f32(vec![0.5, 0.25, 0.5, 0.75])
+            .reshape(&[2, 2])
+            .unwrap(),
+    );
+    let batched_logpdf = f32_data(&dirichlet::logpdf(&batched, &alpha).unwrap());
+    close(batched_logpdf[0], logpdf[0], 1e-5);
+    // Second column is [0.25, 0.75]: (a-1).log(x) sum minus the same normalizer.
+    let expected_second = (0.25_f32).ln() + (0.75_f32).ln() + (6.0_f32).ln();
+    close(batched_logpdf[1], expected_second, 1e-5);
 }

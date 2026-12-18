@@ -6,6 +6,7 @@ pub mod betabinom;
 pub mod binom;
 pub mod cauchy;
 pub mod chi2;
+pub mod dirichlet;
 pub mod expon;
 pub mod gamma;
 pub mod geom;
