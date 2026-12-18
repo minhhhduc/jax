@@ -1,0 +1,51 @@
+use std::any::Any;
+use std::sync::Arc;
+
+use jax::_src::core::CoreIrValue;
+use jax::_src::host_array::{HostArray, HostStorage};
+use jax::numpy::fft;
+
+fn arr_f32(data: Vec<f32>) -> CoreIrValue {
+    Arc::new(HostArray::from_vec_f32(data)) as CoreIrValue
+}
+
+fn data_f32(value: &CoreIrValue) -> Vec<f32> {
+    let host = (&**value as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .expect("expected HostArray");
+    match host.storage() {
+        HostStorage::F32(values) => values.clone(),
+        other => panic!("expected f32 storage, got {other:?}"),
+    }
+}
+
+fn data_c64(value: &CoreIrValue) -> Vec<num_complex::Complex32> {
+    let host = (&**value as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .expect("expected HostArray");
+    match host.storage() {
+        HostStorage::C64(values) => values.clone(),
+        other => panic!("expected c64 storage, got {other:?}"),
+    }
+}
+
+#[test]
+fn fft_ifft_and_rfft_irfft_round_trip() {
+    let x = arr_f32(vec![1.0, 2.0, 3.0, 4.0]);
+    let spec = fft::fft(&x, None, "backward").unwrap();
+    let back = data_c64(&fft::ifft(&spec, None, "backward").unwrap());
+    for (actual, expected) in back.iter().zip([1.0f32, 2.0, 3.0, 4.0]) {
+        assert!((actual.re - expected).abs() < 1e-4, "{actual:?}");
+        assert!(actual.im.abs() < 1e-4, "{actual:?}");
+    }
+
+    let rspec = fft::rfft(&x, None, "backward").unwrap();
+    assert_eq!(data_c64(&rspec).len(), 3);
+    let rback = data_f32(&fft::irfft(&rspec, Some(4), "backward").unwrap());
+    for (actual, expected) in rback.iter().zip([1.0f32, 2.0, 3.0, 4.0]) {
+        assert!((actual - expected).abs() < 1e-4, "{actual} != {expected}");
+    }
+
+    assert_eq!(fft::fftfreq(4, 0.25), vec![0.0, 1.0, -2.0, -1.0]);
+    assert_eq!(fft::rfftfreq(4, 0.25), vec![0.0, 1.0, 2.0]);
+}
