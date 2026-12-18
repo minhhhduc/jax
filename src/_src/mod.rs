@@ -17,6 +17,7 @@ pub mod deprecations;
 pub mod dispatch;
 pub mod dtypes;
 pub mod effects;
+pub mod environment_info;
 pub mod errors;
 pub mod flattree;
 pub mod frozen_dict;
