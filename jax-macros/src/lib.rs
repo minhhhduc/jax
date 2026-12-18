@@ -197,11 +197,16 @@ struct FieldInfo {
     ident: Ident,
     ty: Type,
     default: Option<FieldDefault>,
+    init: bool,
+    static_: bool,
 }
-
-fn parse_field_attributes(field: &mut syn::Field) -> syn::Result<Option<FieldDefault>> {
+fn parse_field_attributes(
+    field: &mut syn::Field,
+) -> syn::Result<(Option<FieldDefault>, bool, bool)> {
     let mut retained = Vec::new();
     let mut default = None;
+    let mut init = true;
+    let mut static_ = false;
     for attribute in field.attrs.drain(..) {
         if !attribute.path().is_ident("dataclass") {
             retained.push(attribute);
@@ -216,56 +221,67 @@ fn parse_field_attributes(field: &mut syn::Field) -> syn::Result<Option<FieldDef
         let options =
             Punctuated::<Meta, Token![,]>::parse_terminated.parse2(list.tokens.clone())?;
         for option in options {
-            let Meta::NameValue(name_value) = option else {
-                return Err(syn::Error::new_spanned(
-                    list,
-                    "dataclass field options must be `default = false` or `default_factory = path`",
-                ));
-            };
-            if name_value.path.is_ident("default") {
-                let Expr::Lit(ExprLit {
-                    lit: Lit::Bool(ref value),
-                    ..
-                }) = name_value.value
-                else {
+            match option {
+                Meta::Path(path) if path.is_ident("static_field") => static_ = true,
+                Meta::NameValue(name_value) if name_value.path.is_ident("init") => {
+                    let Expr::Lit(ExprLit {
+                        lit: Lit::Bool(ref value),
+                        ..
+                    }) = name_value.value
+                    else {
+                        return Err(syn::Error::new_spanned(
+                            name_value,
+                            "dataclass field init must be a boolean",
+                        ));
+                    };
+                    init = value.value;
+                }
+                Meta::NameValue(name_value) if name_value.path.is_ident("default") => {
+                    let Expr::Lit(ExprLit {
+                        lit: Lit::Bool(ref value),
+                        ..
+                    }) = name_value.value
+                    else {
+                        return Err(syn::Error::new_spanned(
+                            name_value,
+                            "this bounded dataclass slice accepts only boolean immutable defaults",
+                        ));
+                    };
+                    if default.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            name_value,
+                            "dataclass field has more than one default",
+                        ));
+                    }
+                    default = Some(FieldDefault::Bool(value.value));
+                }
+                Meta::NameValue(name_value) if name_value.path.is_ident("default_factory") => {
+                    let Expr::Path(ref path) = name_value.value else {
+                        return Err(syn::Error::new_spanned(
+                            name_value,
+                            "default_factory must be a function path",
+                        ));
+                    };
+                    if default.is_some() {
+                        return Err(syn::Error::new_spanned(
+                            name_value,
+                            "dataclass field has more than one default",
+                        ));
+                    }
+                    default = Some(FieldDefault::Factory(path.path.clone()));
+                }
+                other => {
                     return Err(syn::Error::new_spanned(
-                        name_value,
-                        "this bounded dataclass slice accepts only boolean immutable defaults",
-                    ));
-                };
-                if default.is_some() {
-                    return Err(syn::Error::new_spanned(
-                        name_value,
-                        "dataclass field has more than one default",
+                        other,
+                        "unknown dataclass field option; use `static_field`, `init = bool`, `default = bool`, or `default_factory = path`",
                     ));
                 }
-                default = Some(FieldDefault::Bool(value.value));
-            } else if name_value.path.is_ident("default_factory") {
-                let Expr::Path(ref path) = name_value.value else {
-                    return Err(syn::Error::new_spanned(
-                        name_value,
-                        "default_factory must be a function path",
-                    ));
-                };
-                if default.is_some() {
-                    return Err(syn::Error::new_spanned(
-                        name_value,
-                        "dataclass field has more than one default",
-                    ));
-                }
-                default = Some(FieldDefault::Factory(path.path.clone()));
-            } else {
-                return Err(syn::Error::new_spanned(
-                    name_value,
-                    "unknown dataclass field option",
-                ));
             }
         }
     }
     field.attrs = retained;
-    Ok(default)
+    Ok((default, init, static_))
 }
-
 #[proc_macro_attribute]
 pub fn dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
     let options = parse_macro_input!(attr as DataclassOptions);
@@ -321,17 +337,18 @@ pub fn dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
                 .into_compile_error()
                 .into();
         };
-        let default = match parse_field_attributes(field) {
-            Ok(default) => default,
+        let (default, init, static_) = match parse_field_attributes(field) {
+            Ok(values) => values,
             Err(error) => return error.into_compile_error().into(),
         };
         infos.push(FieldInfo {
             ident,
             ty: field.ty.clone(),
             default,
+            init,
+            static_,
         });
     }
-
     let mut saw_default = false;
     for field in &infos {
         if field.default.is_some() {
@@ -378,10 +395,61 @@ pub fn dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
 
     let ident = item.ident.clone();
     let (impl_generics, type_generics, where_clause) = item.generics.split_for_impl();
+    let root = jax_crate_path();
+    let descriptor_fields = infos.iter().map(|field| {
+        let name = field.ident.to_string();
+        let init = field.init;
+        let static_ = field.static_;
+        quote!(#root::_src::tree_util::PyTreeDataclassField::new(#name, #init, #static_))
+    });
+    let descriptor = quote! {
+        impl #impl_generics #ident #type_generics #where_clause {
+            #[doc(hidden)]
+            pub const __PYTREE_DATACLASS_FIELDS: &'static [#root::_src::tree_util::PyTreeDataclassField] = &[
+                #(#descriptor_fields),*
+            ];
+        }
+    };
+    let metadata_registration = if item.generics.params.is_empty() {
+        let type_id_fn = format_ident!("__jax_dataclass_type_id_{}", ident);
+        let fields_fn = format_ident!("__jax_dataclass_fields_{}", ident);
+        quote! {
+            #[doc(hidden)]
+            #[allow(non_snake_case)]
+            fn #type_id_fn() -> ::core::any::TypeId {
+                ::core::any::TypeId::of::<#ident>()
+            }
+            #[doc(hidden)]
+            #[allow(non_snake_case)]
+            fn #fields_fn() -> &'static [#root::_src::tree_util::PyTreeDataclassField] {
+                #ident::__PYTREE_DATACLASS_FIELDS
+            }
+            #root::inventory::submit! {
+                #root::_src::tree_util::PyTreeDataclassMetadataRegistration::new(
+                    #type_id_fn,
+                    #fields_fn,
+                )
+            }
+        }
+    } else {
+        quote! {}
+    };
+    if options.init == InitMode::Generated
+        && let Some(field) = infos
+            .iter()
+            .find(|field| !field.init && field.default.is_none())
+    {
+        return syn::Error::new_spanned(
+            &field.ident,
+            "dataclass init = generated cannot initialize an init = false field without a default; use init = preserve or provide a default",
+        )
+        .into_compile_error()
+        .into();
+    }
     let generated = if options.init == InitMode::Generated {
         let required = infos
             .iter()
-            .filter(|field| field.default.is_none())
+            .filter(|field| field.init && field.default.is_none())
             .map(|field| {
                 let name = &field.ident;
                 let ty = &field.ty;
@@ -512,6 +580,8 @@ pub fn dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
         #generated
         #equality
         #repr
+        #descriptor
+        #metadata_registration
     }
     .into()
 }
@@ -682,19 +752,96 @@ pub fn register_custom_decorator_type(attr: TokenStream, item: TokenStream) -> T
     .into()
 }
 
+fn parse_dataclass_registration_options(
+    attr: TokenStream,
+) -> syn::Result<
+    Option<(
+        proc_macro2::TokenStream,
+        proc_macro2::TokenStream,
+        proc_macro2::TokenStream,
+    )>,
+> {
+    if attr.is_empty() {
+        return Ok(None);
+    }
+    let options = Punctuated::<Meta, Token![,]>::parse_terminated.parse2(attr.into())?;
+    let mut data = None;
+    let mut meta = None;
+    let mut drop = None;
+    for option in options {
+        let Meta::NameValue(name_value) = option else {
+            return Err(syn::Error::new_spanned(
+                option,
+                "register_dataclass options must be data_fields = [...], meta_fields = [...], or drop_fields = [...]",
+            ));
+        };
+        let slot = if name_value.path.is_ident("data_fields") {
+            &mut data
+        } else if name_value.path.is_ident("meta_fields") {
+            &mut meta
+        } else if name_value.path.is_ident("drop_fields") {
+            &mut drop
+        } else {
+            return Err(syn::Error::new_spanned(
+                name_value.path,
+                "unknown register_dataclass option",
+            ));
+        };
+        if slot.is_some() {
+            return Err(syn::Error::new_spanned(
+                name_value.path,
+                "duplicate register_dataclass option",
+            ));
+        }
+        let Expr::Array(array) = name_value.value else {
+            return Err(syn::Error::new_spanned(
+                name_value,
+                "register_dataclass field options must be string lists",
+            ));
+        };
+        let mut values = Vec::new();
+        for value in array.elems {
+            let Expr::Lit(ExprLit {
+                lit: Lit::Str(value),
+                ..
+            }) = value
+            else {
+                return Err(syn::Error::new_spanned(
+                    value,
+                    "register_dataclass field options must contain only strings",
+                ));
+            };
+            values.push(value);
+        }
+        *slot = Some(quote! { &[#(#values),*] });
+    }
+    let data = data.map_or_else(|| quote! { None }, |value| quote! { Some(#value) });
+    let meta = meta.map_or_else(|| quote! { None }, |value| quote! { Some(#value) });
+    let drop = drop.unwrap_or_else(|| quote! { &[] });
+    Ok(Some((data, meta, drop)))
+}
 fn register_pytree_class_attribute(
     attr: TokenStream,
     item: TokenStream,
     keyed: bool,
+    dataclass: bool,
 ) -> TokenStream {
-    if !attr.is_empty() {
-        return syn::Error::new(
-            proc_macro2::Span::call_site(),
-            "pytree class registration attributes do not accept arguments",
-        )
-        .into_compile_error()
-        .into();
-    }
+    let registration_options = if dataclass {
+        match parse_dataclass_registration_options(attr) {
+            Ok(value) => value,
+            Err(error) => return error.into_compile_error().into(),
+        }
+    } else {
+        if !attr.is_empty() {
+            return syn::Error::new(
+                proc_macro2::Span::call_site(),
+                "pytree class registration attributes do not accept arguments",
+            )
+            .into_compile_error()
+            .into();
+        }
+        None
+    };
     let item = parse_macro_input!(item as Item);
     let root = jax_crate_path();
     let (ident, generics) = match &item {
@@ -718,17 +865,28 @@ fn register_pytree_class_attribute(
         .into_compile_error()
         .into();
     }
-    let method = if keyed {
+    let method = if dataclass {
+        format_ident!("__register_dataclass")
+    } else if keyed {
         format_ident!("__register_pytree_with_keys_class")
     } else {
         format_ident!("__register_pytree_node_class")
     };
-    let auto_method = if keyed {
+    let auto_method = if dataclass {
+        format_ident!("__register_dataclass_auto")
+    } else if keyed {
         format_ident!("__register_pytree_with_keys_class_auto")
     } else {
         format_ident!("__register_pytree_node_class_auto")
     };
-    let register = if keyed {
+    let register = if dataclass {
+        match registration_options {
+            Some((data, meta, drop)) => quote! {
+                #root::_src::tree_util::register_dataclass_with_fields::<Self>(class, #data, #meta, #drop)
+            },
+            None => quote! { #root::_src::tree_util::register_dataclass::<Self>(class) },
+        }
+    } else if keyed {
         quote! { #root::_src::tree_util::register_pytree_with_keys_class::<Self>(class) }
     } else {
         quote! { #root::_src::tree_util::register_pytree_node_class::<Self>(class) }
@@ -765,13 +923,18 @@ fn register_pytree_class_attribute(
 /// Register a typed Rust PyTree class through the shared node registry.
 #[proc_macro_attribute]
 pub fn register_pytree_node_class(attr: TokenStream, item: TokenStream) -> TokenStream {
-    register_pytree_class_attribute(attr, item, false)
+    register_pytree_class_attribute(attr, item, false, false)
 }
 
 /// Register a typed Rust keyed PyTree class through the shared node registry.
 #[proc_macro_attribute]
 pub fn register_pytree_with_keys_class(attr: TokenStream, item: TokenStream) -> TokenStream {
-    register_pytree_class_attribute(attr, item, true)
+    register_pytree_class_attribute(attr, item, true, false)
+}
+/// Register a typed Rust dataclass PyTree node through the shared registry.
+#[proc_macro_attribute]
+pub fn register_dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
+    register_pytree_class_attribute(attr, item, false, true)
 }
 /// Attach typed, read-only source property metadata to an inherent method.
 ///
