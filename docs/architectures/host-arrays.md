@@ -193,6 +193,23 @@ isf}` from the source expressions; `ndtr`/`log_ndtr`/`ndtri` come from the
 `so-special` normal kernels (`norm_cdf`, `log_ndtr`, `norm_ppf`), so the log-CDF
 tail stays finite.
 
+`src/scipy/stats/betabinom.rs` translates `betabinom.logpmf`/`pmf` with the
+source's `betaln` combination/beta terms, the `y==0 & n==0` zero case, integral
+support mask, and NaN for invalid `n`/`a`/`b`.
+`src/scipy/stats/multinomial.rs` translates `multinomial.logpmf`/`pmf` over the
+trailing category axis (`gammaln(n+1) + sum(xlogy(x,p) - gammaln(x+1), axis=-1)`)
+with the support check summing the same axis, so batched rows are supported.
+`src/scipy/stats/dirichlet.rs` translates `dirichlet.logpdf`/`pdf`: the optional
+trailing simplex component is reconstructed from `1 - sum`, `alpha` is broadcast
+over batch columns, and the support check is `all(x>0) & |sum(x)-1| < 1e-6`.
+`src/scipy/stats/gennorm.rs` translates `gennorm.logpdf`/`cdf`/`pdf` (the cdf
+uses the regularized lower incomplete gamma).
+`src/scipy/stats/vonmises.rs` translates `vonmises.logpdf`/`pdf`; the source's
+`lax.bessel_i0e` maps to the translated `scipy.special.bessel_i0e` kernel, and
+`kappa < 0` yields NaN.
+`src/scipy/stats/wrapcauchy.rs` translates `wrapcauchy.logpdf`/`pdf` with the
+`c in (0,1)` NaN branch and the `[0, 2*pi]` support mask.
+
 ## `jax.scipy.special`
 
 `src/scipy/special.rs` exposes `gammaln`, `gamma`, `digamma`, `betaln`, `beta`,
@@ -204,3 +221,38 @@ construction. The kernels are the translated
 `lax_reference` implementations (the `so-special` dependency documented above);
 `gamma`/`beta` are computed as `exp` of their log forms for real operands.
 Rank-0 and rank-N inputs follow the broadcast/shape rules of the kernels.
+
+## `jax.random`
+
+`src/random/` translates the threefry2x32 PRNG. Keys are carried as plain
+`uint32` host arrays of shape `keys_shape + [2]`; the source's `key<fry>`
+extended dtype (`prng.KeyTyRules.base_arr_shape_to_keys_shape`) is exposed as
+`random::key_shape`/`random::keys_shape`/`random::base_arr_shape_to_keys_shape`,
+and any value without a trailing axis of size 2 or without `uint32` storage is
+rejected as an invalid key. `random::random_seed`, `split`, `fold_in` and
+`random_bits` follow the original, non-partitionable threefry stream
+(`jax_threefry_partitionable=False`); that is the stream with recorded reference
+values, and its bit values differ from the partitionable default. The host
+kernel reproduces the Random123 known answers and the recorded
+`random_test.py` split/fold-in constants.
+
+`random::uniform` applies the legacy mantissa-bitcast construction
+(`jax_legacy_random_uniform=True`) for `float32`/`float64`, and `random::randint`
+follows the two-key `2 * nbits` scheme including the source's
+`lax.rem(x, 0) == x` span-wraparound case. `random::exponential`, `laplace`,
+`logistic`, `cauchy`, `pareto`, `gumbel` (`low`/`high`), `bernoulli`,
+`rademacher`, `normal` (via `scipy.special.erfinv`) and `maxwell` cover the
+samplers that need only uniforms and inverse-CDF functions.
+`random::truncated_normal` covers the default `low` mode; `high`/`highest` and
+`gumbel`'s `highest` mode need the two-word fixed-point path and report an
+explicit `NotImplementedError` instead of falling back. `random::bits` returns
+1/2/4 independent streams using the `_raw_bits_to_random_bits` subkey logic, and
+`random::key_data`/`random::wrap_key_data` expose and validate the physical key
+buffer.
+
+`random::gamma`/`loggamma` implement Marsaglia-Tsang (`_gamma_one`) with the
+source's squeeze/log acceptance loop and the alpha < 1 log-space boost;
+`chisquare`, `t`, `beta` and `dirichlet` compose those draws the way the source
+does (`2*gamma(df/2)`, normal/sqrt(gamma), normalized exponentials, softmax of
+log-gamma). Gamma-family samples are computed at `f64` precision and cast to the
+requested dtype.
