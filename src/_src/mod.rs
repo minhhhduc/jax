@@ -57,3 +57,4 @@ pub mod tree_util;
 pub mod typing;
 pub mod util;
 pub mod xla_bridge;
+pub mod xla_metadata_lib;
