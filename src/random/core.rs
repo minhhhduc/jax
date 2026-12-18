@@ -651,3 +651,291 @@ pub fn wrap_key_data(data: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let _ = fry::check_key(data)?;
     Ok(std::sync::Arc::clone(data))
 }
+
+fn split_pair(key: [u32; 2]) -> ([u32; 2], [u32; 2]) {
+    let array = std::sync::Arc::new(HostArray::from_vec_u32(vec![key[0], key[1]])) as CoreIrValue;
+    let split = super::split(&array, &[2]).expect("split of a valid key");
+    let values = fry::check_key(&split).expect("split returns keys");
+    ([values[0], values[1]], [values[2], values[3]])
+}
+
+fn split_triple(key: [u32; 2]) -> ([u32; 2], [u32; 2], [u32; 2]) {
+    let array = std::sync::Arc::new(HostArray::from_vec_u32(vec![key[0], key[1]])) as CoreIrValue;
+    let split = super::split(&array, &[3]).expect("split of a valid key");
+    let values = fry::check_key(&split).expect("split returns keys");
+    (
+        [values[0], values[1]],
+        [values[2], values[3]],
+        [values[4], values[5]],
+    )
+}
+
+fn key_value(key: [u32; 2]) -> CoreIrValue {
+    std::sync::Arc::new(HostArray::from_vec_u32(vec![key[0], key[1]])) as CoreIrValue
+}
+
+fn uniform_scalar(key: [u32; 2], dtype: DType) -> f64 {
+    uniform_values(&key_value(key), 0.0, 1.0, &[], dtype).expect("uniform scalar")[0]
+}
+
+fn normal_scalar(key: [u32; 2], dtype: DType) -> f64 {
+    let sqrt2 = std::f64::consts::SQRT_2;
+    let lo = match dtype {
+        DType::Float32 => (-1.0f32).next_up() as f64,
+        _ => (-1.0f64).next_up(),
+    };
+    let u = uniform_values(&key_value(key), lo, 1.0, &[], dtype).expect("uniform scalar")[0];
+    let uniforms = std::sync::Arc::new(float_array(vec![u], dtype)) as CoreIrValue;
+    let inverse = crate::scipy::special::erfinv(&uniforms).expect("erfinv");
+    let value = match host(&inverse).map(|host| host.storage().clone()) {
+        Ok(HostStorage::F32(values)) => values[0] as f64,
+        Ok(HostStorage::F64(values)) => values[0],
+        other => panic!("erfinv returned unexpected storage {other:?}"),
+    };
+    sqrt2 * value
+}
+
+/// `_gamma_one`: Marsaglia-Tsang with the log-space variant.
+fn gamma_one(key: [u32; 2], alpha: f64, log_space: bool, dtype: DType) -> f64 {
+    let boost_mask = alpha >= 1.0;
+    let alpha_orig = alpha;
+    let alpha = if boost_mask { alpha } else { alpha + 1.0 };
+    let d = alpha - 1.0 / 3.0;
+    let c = (1.0 / 3.0) / d.sqrt();
+    let squeeze_const = 0.0331;
+
+    let (mut key, subkey) = split_pair(key);
+    let (mut x, mut v, mut u) = (0.0f64, 1.0f64, 2.0f64);
+    loop {
+        let cond = u >= 1.0 - squeeze_const * x * x && u.ln() >= 0.5 * x + d * (1.0 - v + v.ln());
+        if !cond {
+            break;
+        }
+        let (next_key, x_key, u_key) = split_triple(key);
+        key = next_key;
+        let mut probe = x_key;
+        loop {
+            let (next_probe, sub) = split_pair(probe);
+            probe = next_probe;
+            let candidate = normal_scalar(sub, dtype);
+            let candidate_v = 1.0 + candidate * c;
+            x = candidate;
+            v = candidate_v;
+            if v > 0.0 {
+                break;
+            }
+        }
+        u = uniform_scalar(u_key, dtype);
+    }
+
+    if log_space {
+        // `log_samples = -exponential(subkey) = log1p(-u)`.
+        let log_samples = f64::ln_1p(-uniform_scalar(subkey, dtype));
+        let log_boost = if boost_mask || log_samples == 0.0 {
+            0.0
+        } else {
+            log_samples / alpha_orig
+        };
+        d.ln() + 3.0 * v.ln() + log_boost
+    } else {
+        let samples = 1.0 - uniform_scalar(subkey, dtype);
+        let boost = if boost_mask {
+            1.0
+        } else {
+            samples.powf(1.0 / alpha_orig)
+        };
+        d * v * v * v * boost
+    }
+}
+
+fn alpha_values(alpha: &CoreIrValue) -> Result<Vec<f64>, CoreIrError> {
+    let host = host(alpha)?;
+    Ok(match host.storage() {
+        HostStorage::F32(values) => values.iter().map(|&value| value as f64).collect(),
+        HostStorage::F64(values) => values.clone(),
+        other => {
+            return Err(type_error(format!(
+                "gamma parameters must be floating dtypes, got {other:?}"
+            )));
+        }
+    })
+}
+
+fn gamma_samples(
+    key: &CoreIrValue,
+    alpha: &CoreIrValue,
+    shape: &[usize],
+    dtype: DType,
+    log_space: bool,
+) -> Result<Vec<f64>, CoreIrError> {
+    check_float("gamma", dtype)?;
+    let alphas = alpha_values(alpha)?;
+    let size: usize = shape.iter().product();
+    let keys = super::split(key, &[size])?;
+    let key_values = fry::check_key(&keys)?;
+    let mut samples = Vec::with_capacity(size);
+    for index in 0..size {
+        let key = [key_values[2 * index], key_values[2 * index + 1]];
+        samples.push(gamma_one(
+            key,
+            alphas[index % alphas.len()],
+            log_space,
+            dtype,
+        ));
+    }
+    Ok(samples)
+}
+
+/// `random.gamma`.
+pub fn gamma(
+    key: &CoreIrValue,
+    alpha: &CoreIrValue,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    let samples = gamma_samples(key, alpha, shape, dtype, false)?;
+    reshape(float_array(samples, dtype), shape)
+}
+
+/// `random.loggamma`.
+pub fn loggamma(
+    key: &CoreIrValue,
+    alpha: &CoreIrValue,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    let samples = gamma_samples(key, alpha, shape, dtype, true)?;
+    reshape(float_array(samples, dtype), shape)
+}
+
+/// `random.chisquare` (`method="exact"`): `2 * gamma(df / 2)`.
+pub fn chisquare(
+    key: &CoreIrValue,
+    df: f64,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    let half = std::sync::Arc::new(float_array(vec![df / 2.0], dtype)) as CoreIrValue;
+    let samples = gamma(key, &half, shape, dtype)?;
+    let values = match host(&samples).map(|host| host.storage().clone()) {
+        Ok(HostStorage::F32(values)) => values.iter().map(|&value| 2.0 * value as f64).collect(),
+        Ok(HostStorage::F64(values)) => values.iter().map(|&value| 2.0 * value).collect(),
+        other => panic!("gamma returned unexpected storage {other:?}"),
+    };
+    reshape(float_array(values, dtype), shape)
+}
+
+/// `random.t`: `normal * sqrt((df / 2) / gamma(df / 2))`.
+pub fn t(
+    key: &CoreIrValue,
+    df: f64,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    check_float("t", dtype)?;
+    let values = fry::check_key(key)?;
+    let (key_n, key_g) = split_pair([values[0], values[1]]);
+    let normals = normal(&key_value(key_n), shape, dtype)?;
+    let half = std::sync::Arc::new(float_array(vec![df / 2.0], dtype)) as CoreIrValue;
+    let gammas = gamma(&key_value(key_g), &half, shape, dtype)?;
+    let normals = match host(&normals).map(|host| host.storage().clone()) {
+        Ok(HostStorage::F32(values)) => {
+            values.iter().map(|&value| value as f64).collect::<Vec<_>>()
+        }
+        Ok(HostStorage::F64(values)) => values.clone(),
+        other => panic!("normal returned unexpected storage {other:?}"),
+    };
+    let gammas = match host(&gammas).map(|host| host.storage().clone()) {
+        Ok(HostStorage::F32(values)) => {
+            values.iter().map(|&value| value as f64).collect::<Vec<_>>()
+        }
+        Ok(HostStorage::F64(values)) => values.clone(),
+        other => panic!("gamma returned unexpected storage {other:?}"),
+    };
+    let half_df = df / 2.0;
+    let samples = normals
+        .iter()
+        .zip(gammas.iter())
+        .map(|(&normal, &gamma)| normal * (half_df / gamma).sqrt())
+        .collect();
+    reshape(float_array(samples, dtype), shape)
+}
+
+/// `random.beta`: normalize the exponentiated log-gamma draws.
+pub fn beta(
+    key: &CoreIrValue,
+    a: f64,
+    b: f64,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    check_float("beta", dtype)?;
+    let values = fry::check_key(key)?;
+    let (key_a, key_b) = split_pair([values[0], values[1]]);
+    let a_array = std::sync::Arc::new(float_array(vec![a], dtype)) as CoreIrValue;
+    let b_array = std::sync::Arc::new(float_array(vec![b], dtype)) as CoreIrValue;
+    let log_a = loggamma(&key_value(key_a), &a_array, shape, dtype)?;
+    let log_b = loggamma(&key_value(key_b), &b_array, shape, dtype)?;
+    let log_a = match host(&log_a).map(|host| host.storage().clone()) {
+        Ok(HostStorage::F32(values)) => {
+            values.iter().map(|&value| value as f64).collect::<Vec<_>>()
+        }
+        Ok(HostStorage::F64(values)) => values.clone(),
+        other => panic!("loggamma returned unexpected storage {other:?}"),
+    };
+    let log_b = match host(&log_b).map(|host| host.storage().clone()) {
+        Ok(HostStorage::F32(values)) => {
+            values.iter().map(|&value| value as f64).collect::<Vec<_>>()
+        }
+        Ok(HostStorage::F64(values)) => values.clone(),
+        other => panic!("loggamma returned unexpected storage {other:?}"),
+    };
+    let samples = log_a
+        .iter()
+        .zip(log_b.iter())
+        .map(|(&left, &right)| {
+            let max = left.max(right);
+            let scaled_left = (left - max).exp();
+            let scaled_right = (right - max).exp();
+            scaled_left / (scaled_left + scaled_right)
+        })
+        .collect();
+    reshape(float_array(samples, dtype), shape)
+}
+
+/// `random.dirichlet`: softmax over the log-gamma draws of the trailing axis.
+pub fn dirichlet(
+    key: &CoreIrValue,
+    alpha: &CoreIrValue,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    check_float("dirichlet", dtype)?;
+    let alpha_shape = host(alpha)?.shape().to_vec();
+    if alpha_shape.is_empty() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "dirichlet requires alpha.ndim >= 1",
+        )));
+    }
+    let last = *alpha_shape.last().expect("non-empty alpha shape");
+    let mut out_shape = shape.to_vec();
+    out_shape.push(last);
+    let samples = loggamma(key, alpha, &out_shape, dtype)?;
+    let values = match host(&samples).map(|host| host.storage().clone()) {
+        Ok(HostStorage::F32(values)) => {
+            values.iter().map(|&value| value as f64).collect::<Vec<_>>()
+        }
+        Ok(HostStorage::F64(values)) => values.clone(),
+        other => panic!("loggamma returned unexpected storage {other:?}"),
+    };
+    // Softmax along the last axis.
+    let mut normalized = Vec::with_capacity(values.len());
+    for chunk in values.chunks(last) {
+        let max = chunk.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        let exponentials: Vec<f64> = chunk.iter().map(|&value| (value - max).exp()).collect();
+        let total: f64 = exponentials.iter().sum();
+        normalized.extend(exponentials.into_iter().map(|value| value / total));
+    }
+    reshape(float_array(normalized, dtype), &out_shape)
+}

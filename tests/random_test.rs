@@ -484,3 +484,103 @@ fn bits_streams_and_key_data_round_trip() {
     let malformed = Arc::new(HostArray::from_vec_u32(vec![1, 2, 3])) as CoreIrValue;
     assert!(jax::random::wrap_key_data(&malformed).is_err());
 }
+
+#[test]
+fn gamma_family_samplers_match_their_moments() {
+    let dtype = jax::_src::dtypes::DType::Float64;
+    let n = 20_000usize;
+    let shape = [n];
+    let alpha = |value: f64| -> CoreIrValue { Arc::new(HostArray::from_vec_f64(vec![value])) };
+
+    // Gamma(3): mean = variance = 3.
+    let gammas = f64_values(&jax::random::gamma(&key(0), &alpha(3.0), &shape, dtype).unwrap());
+    assert!(
+        (mean(&gammas) - 3.0).abs() < 0.1,
+        "gamma mean {}",
+        mean(&gammas)
+    );
+    let variance =
+        mean(&gammas.iter().map(|value| value * value).collect::<Vec<_>>()) - mean(&gammas).powi(2);
+    assert!((variance - 3.0).abs() < 0.2, "gamma variance {variance}");
+
+    // Boosted branch: Gamma(0.5) has mean 0.5 and all-positive support.
+    let small = f64_values(&jax::random::gamma(&key(1), &alpha(0.5), &shape, dtype).unwrap());
+    assert!(small.iter().all(|&value| value > 0.0));
+    assert!(
+        (mean(&small) - 0.5).abs() < 0.05,
+        "gamma(0.5) mean {}",
+        mean(&small)
+    );
+
+    // exp(loggamma) has the same law as gamma.
+    let log_gammas =
+        f64_values(&jax::random::loggamma(&key(2), &alpha(3.0), &shape, dtype).unwrap());
+    let exponentiated = mean(
+        &log_gammas
+            .iter()
+            .map(|value| value.exp())
+            .collect::<Vec<_>>(),
+    );
+    assert!(
+        (exponentiated - 3.0).abs() < 0.15,
+        "exp(loggamma) mean {exponentiated}"
+    );
+
+    // Chi-square is 2 * Gamma(df / 2).
+    let chi = f64_values(&jax::random::chisquare(&key(3), 4.0, &shape, dtype).unwrap());
+    assert!((mean(&chi) - 4.0).abs() < 0.15, "chi2 mean {}", mean(&chi));
+
+    // Beta(2, 5) has mean 2 / 7.
+    let betas = f64_values(&jax::random::beta(&key(4), 2.0, 5.0, &shape, dtype).unwrap());
+    assert!(betas.iter().all(|&value| (0.0..=1.0).contains(&value)));
+    assert!(
+        (mean(&betas) - 2.0 / 7.0).abs() < 0.02,
+        "beta mean {}",
+        mean(&betas)
+    );
+
+    // Student t with 5 degrees of freedom has variance df / (df - 2).
+    let ts = f64_values(&jax::random::t(&key(5), 5.0, &shape, dtype).unwrap());
+    assert!(mean(&ts).abs() < 0.05);
+    let t_variance = mean(&ts.iter().map(|value| value * value).collect::<Vec<_>>());
+    assert!(
+        (t_variance - 5.0 / 3.0).abs() < 0.2,
+        "t variance {t_variance}"
+    );
+
+    // Dirichlet rows live on the simplex and average to alpha / sum(alpha).
+    let dirichlet_alpha = Arc::new(HostArray::from_vec_f64(vec![2.0, 2.0, 2.0])) as CoreIrValue;
+    let draws = jax::random::dirichlet(&key(6), &dirichlet_alpha, &[3_000], dtype).unwrap();
+    let host = (&*draws as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let values = match host.storage() {
+        HostStorage::F64(values) => values.clone(),
+        other => panic!("expected f64 storage, got {other:?}"),
+    };
+    assert_eq!(values.len(), 9_000);
+    for row in values.chunks(3) {
+        let total: f64 = row.iter().sum();
+        assert!((total - 1.0).abs() < 1e-12);
+        assert!(row.iter().all(|&value| value > 0.0 && value < 1.0));
+    }
+    for column in 0..3 {
+        let column_mean = mean(
+            &values
+                .iter()
+                .skip(column)
+                .step_by(3)
+                .copied()
+                .collect::<Vec<_>>(),
+        );
+        assert!(
+            (column_mean - 1.0 / 3.0).abs() < 0.02,
+            "column {column} mean {column_mean}"
+        );
+    }
+
+    // alpha.ndim == 0 is rejected.
+    assert!(jax::random::dirichlet(&key(6), &scalar_f64(0.5), &[2], dtype).is_err());
+}
+
+fn scalar_f64(value: f64) -> CoreIrValue {
+    Arc::new(HostArray::scalar(jax::_src::host_array::HostScalar::F64(value)).unwrap())
+}
