@@ -272,6 +272,13 @@ equal shapes, `num_keys` bounds and the axis in the host provider, because
 flattens, descending reverses the ascending result (NaNs first), and stable
 descending `argsort` reverses array and iota before the sort.
 
+`lax.conv_general_dilated` (`host_conv`) follows the source specs (`N`/`B`,
+`C`, `O`, `I`, digits for spatial axes): dilated windows with explicit low/high
+pads, `window_strides`, `lhs_dilation`/`rhs_dilation`, and
+`feature_group_count` channel grouping; `batch_group_count != 1` reports an
+explicit provider error. `conv_output_shape` computes the same shape for the
+abstract rule.
+
 `jnp.lexsort`, `jnp.take_along_axis` and `jnp.searchsorted` build on those
 primitives: lexsort sorts the reversed key sequence with `num_keys = len(keys)`
 (last key primary, `batch_size` validated), take_along_axis indexes host buffers

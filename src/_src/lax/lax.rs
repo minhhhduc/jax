@@ -3667,3 +3667,208 @@ pub fn reduce_window_p() -> &'static PrimitiveRef {
     });
     &REDUCE_WINDOW_P
 }
+
+// ---------------------------------------------------------------------------
+// Convolution
+// ---------------------------------------------------------------------------
+
+/// `lax.conv_general_dilated`.
+#[allow(clippy::too_many_arguments)]
+pub fn conv_general_dilated(
+    lhs: &super::super::core::CoreIrValue,
+    rhs: &super::super::core::CoreIrValue,
+    lhs_spec: &str,
+    rhs_spec: &str,
+    out_spec: &str,
+    window_strides: &[usize],
+    padding: &[(isize, isize)],
+    lhs_dilation: &[usize],
+    rhs_dilation: &[usize],
+    feature_group_count: usize,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let spec_value = |spec: &str| -> super::super::core::CoreIrValue {
+        Arc::new(spec.to_owned()) as super::super::core::CoreIrValue
+    };
+    let padding_value: super::super::core::CoreIrValue =
+        Arc::new(super::super::tree_util::PyTreeTuple(
+            padding
+                .iter()
+                .map(|&(low, high)| {
+                    Arc::new(super::super::tree_util::PyTreeTuple(vec![
+                        Arc::new(num_bigint::BigInt::from(low)) as super::super::core::CoreIrValue,
+                        Arc::new(num_bigint::BigInt::from(high)) as super::super::core::CoreIrValue,
+                        Arc::new(num_bigint::BigInt::from(0)) as super::super::core::CoreIrValue,
+                    ])) as super::super::core::CoreIrValue
+                })
+                .collect(),
+        )) as super::super::core::CoreIrValue;
+    let params = host_params(vec![
+        ("lhs_spec", spec_value(lhs_spec)),
+        ("rhs_spec", spec_value(rhs_spec)),
+        ("out_spec", spec_value(out_spec)),
+        ("window_strides", usizes(window_strides)),
+        ("padding", padding_value),
+        ("lhs_dilation", usizes(lhs_dilation)),
+        ("rhs_dilation", usizes(rhs_dilation)),
+        (
+            "feature_group_count",
+            Arc::new(num_bigint::BigInt::from(feature_group_count))
+                as super::super::core::CoreIrValue,
+        ),
+    ]);
+    bind_host(
+        conv_general_dilated_p(),
+        &[lhs.clone(), rhs.clone()],
+        params,
+    )
+}
+
+/// Source `conv_general_dilated_p`.
+pub fn conv_general_dilated_p() -> &'static PrimitiveRef {
+    static CONV_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("conv_general_dilated");
+        register_single_param_primitive(&primitive, |avals, params| {
+            conv_general_dilated_abstract_eval(avals, params)
+        });
+        PrimitiveRef::new(primitive)
+    });
+    &CONV_P
+}
+
+pub fn conv_general_dilated_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    use super::super::core::SourceErrorClass;
+    if avals.len() != 2 {
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "conv_general_dilated requires lhs and rhs",
+        ));
+    }
+    let lhs = operand_comparison(avals[0])?;
+    if lhs.shape.is_empty() {
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "conv_general_dilated lhs must have rank >= 1",
+        ));
+    }
+    let rhs = operand_comparison(avals[1])?;
+    let spec = |key: &str| -> Result<String, SourceError> {
+        read_param(params, key)
+            .and_then(|value| (&*value as &dyn Any).downcast_ref::<String>().cloned())
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    format!("conv_general_dilated requires {key}"),
+                )
+            })
+    };
+    let (lhs_spec, rhs_spec, out_spec) = (spec("lhs_spec")?, spec("rhs_spec")?, spec("out_spec")?);
+    let ints = |key: &str, count: usize, default: usize| -> Vec<usize> {
+        match param_ints(params, key) {
+            Ok(Some(values)) => values
+                .iter()
+                .map(|value| value.to_string().parse::<usize>().unwrap_or(default))
+                .collect(),
+            _ => vec![default; count],
+        }
+    };
+    let spatial_rank = out_spec.len().saturating_sub(2);
+    let strides = ints("window_strides", spatial_rank, 1);
+    let lhs_dilation = ints("lhs_dilation", spatial_rank, 1);
+    let rhs_dilation = ints("rhs_dilation", spatial_rank, 1);
+    let padding = param_padding_config(params, "padding")?.unwrap_or_default();
+    let padding: Vec<(i64, i64)> = padding
+        .iter()
+        .map(|(low, high, _)| {
+            (
+                low.to_string().parse::<i64>().unwrap_or(0),
+                high.to_string().parse::<i64>().unwrap_or(0),
+            )
+        })
+        .collect();
+    let shape = conv_output_shape(
+        &lhs.shape,
+        &rhs.shape,
+        &lhs_spec,
+        &rhs_spec,
+        &out_spec,
+        &strides,
+        &padding,
+        &lhs_dilation,
+        &rhs_dilation,
+    )?;
+    Ok(shaped_with(&lhs, shape, lhs.dtype, lhs.weak_type))
+}
+
+/// Output shape of a dilated convolution (`conv_general_dilated`).
+///
+/// `spec` strings use the source letters: `N`/`B` batch, `C` channels and the
+/// digits `0..9` for spatial axes.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn conv_output_shape(
+    lhs_shape: &[BigInt],
+    rhs_shape: &[BigInt],
+    lhs_spec: &str,
+    rhs_spec: &str,
+    out_spec: &str,
+    window_strides: &[usize],
+    padding: &[(i64, i64)],
+    lhs_dilation: &[usize],
+    rhs_dilation: &[usize],
+) -> Result<Vec<BigInt>, SourceError> {
+    use super::super::core::SourceErrorClass;
+    let number = |shape: &[BigInt], axis: usize| -> i64 {
+        shape
+            .get(axis)
+            .and_then(|value| value.to_string().parse::<i64>().ok())
+            .unwrap_or(0)
+    };
+    let spatial_rank = out_spec.len().saturating_sub(2);
+    let mut output_shape = vec![BigInt::from(0); out_spec.len()];
+    let lhs_batch = lhs_spec.find(['N', 'B']);
+    let rhs_batch = rhs_spec.find(['N', 'B']);
+    let out_batch = out_spec.find(['N', 'B']);
+    if let (Some(lhs_axis), Some(out_axis)) = (lhs_batch, out_batch) {
+        output_shape[out_axis] = BigInt::from(number(lhs_shape, lhs_axis));
+    } else if let (Some(rhs_axis), Some(out_axis)) = (rhs_batch, out_batch) {
+        output_shape[out_axis] = BigInt::from(number(rhs_shape, rhs_axis));
+    }
+    if let (Some(out_axis), Some(rhs_axis)) = (out_spec.find('C'), rhs_spec.find('O')) {
+        output_shape[out_axis] = BigInt::from(number(rhs_shape, rhs_axis));
+    }
+    for spatial in 0..spatial_rank {
+        let digit = char::from_digit(spatial as u32, 10).unwrap_or('0');
+        let lhs_axis = lhs_spec.find(digit).ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "conv lhs_spec is missing a spatial axis",
+            )
+        })?;
+        let rhs_axis = rhs_spec.find(digit).ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "conv rhs_spec is missing a spatial axis",
+            )
+        })?;
+        let out_axis = out_spec.find(digit).ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::TypeError,
+                "conv out_spec is missing a spatial axis",
+            )
+        })?;
+        let lhs_dilated = (number(lhs_shape, lhs_axis) - 1) * lhs_dilation[spatial] as i64 + 1;
+        let kernel = (number(rhs_shape, rhs_axis) - 1) * rhs_dilation[spatial] as i64 + 1;
+        let (low, high) = padding.get(spatial).copied().unwrap_or((0, 0));
+        let padded = lhs_dilated + low + high;
+        let stride = window_strides[spatial] as i64;
+        let size = if padded < kernel {
+            0
+        } else {
+            (padded - kernel) / stride + 1
+        };
+        output_shape[out_axis] = BigInt::from(size.max(0));
+    }
+    Ok(output_shape)
+}

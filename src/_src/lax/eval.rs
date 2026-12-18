@@ -948,7 +948,78 @@ fn eval_lax_primitive(
                     .collect(),
             ))
         }
-        "reduce" | "conv_general_dilated" => Err(provider_error(format!(
+        "conv_general_dilated" => {
+            require_args(arrays, 2, name)?;
+            let spec = |key: &str| -> Result<String, CoreIrError> {
+                params
+                    .read()
+                    .expect("JaxprParams lock poisoned")
+                    .get(key)
+                    .and_then(|value| {
+                        (&**value as &dyn std::any::Any)
+                            .downcast_ref::<String>()
+                            .cloned()
+                    })
+                    .ok_or_else(|| provider_error(format!("conv requires {key}")))
+            };
+            let lhs_spec = spec("lhs_spec")?;
+            let rhs_spec = spec("rhs_spec")?;
+            let out_spec = spec("out_spec")?;
+            let spatial_rank = out_spec.len().saturating_sub(2);
+            let ints = |key: &str, default: usize| -> Vec<usize> {
+                match param_ints(params, key) {
+                    Ok(Some(values)) => values
+                        .iter()
+                        .map(|value| to_usize(value, key).unwrap_or(default))
+                        .collect(),
+                    _ => vec![default; spatial_rank],
+                }
+            };
+            let strides = ints("window_strides", 1);
+            let lhs_dilation = ints("lhs_dilation", 1);
+            let rhs_dilation = ints("rhs_dilation", 1);
+            let padding = super::lax::param_padding_config(params, "padding")
+                .map_err(CoreIrError::Source)?
+                .map(|config| {
+                    config
+                        .into_iter()
+                        .map(|(low, high, _)| {
+                            (
+                                low.to_string().parse::<i64>().unwrap_or(0),
+                                high.to_string().parse::<i64>().unwrap_or(0),
+                            )
+                        })
+                        .collect::<Vec<(i64, i64)>>()
+                })
+                .unwrap_or_else(|| vec![(0, 0); spatial_rank]);
+            let feature_group_count = param_int(params, "feature_group_count")
+                .map_err(CoreIrError::Source)?
+                .map(|value| value.to_string().parse::<usize>().unwrap_or(1))
+                .unwrap_or(1);
+            let batch_group_count = param_int(params, "batch_group_count")
+                .map_err(CoreIrError::Source)?
+                .map(|value| value.to_string().parse::<usize>().unwrap_or(1))
+                .unwrap_or(1);
+            if batch_group_count != 1 {
+                return Err(provider_error(
+                    "conv_general_dilated with batch_group_count != 1 is not implemented by the \
+                     host provider",
+                ));
+            }
+            single(host_conv(
+                &arrays[0],
+                &arrays[1],
+                &lhs_spec,
+                &rhs_spec,
+                &out_spec,
+                &strides,
+                &padding,
+                &lhs_dilation,
+                &rhs_dilation,
+                feature_group_count,
+            )?)
+        }
+        "reduce" => Err(provider_error(format!(
             "{name} has no host execution path; use the native backend"
         ))),
         other => Err(provider_error(format!(
@@ -1736,4 +1807,183 @@ fn host_reduce_window(
             .map_err(host_error)
         })
         .collect()
+}
+
+/// Host `lax.conv_general_dilated` (batch_group_count == 1).
+#[allow(clippy::too_many_arguments)]
+fn host_conv(
+    lhs: &HostArray,
+    rhs: &HostArray,
+    lhs_spec: &str,
+    rhs_spec: &str,
+    out_spec: &str,
+    strides: &[usize],
+    padding: &[(i64, i64)],
+    lhs_dilation: &[usize],
+    rhs_dilation: &[usize],
+    feature_group_count: usize,
+) -> Result<HostArray, CoreIrError> {
+    use super::super::host_array::{num_to_f64, storage_to_nums};
+    let lhs_shape = lhs.shape().to_vec();
+    let rhs_shape = rhs.shape().to_vec();
+    let spatial_rank = out_spec.len().saturating_sub(2);
+    if lhs_spec.len() != spatial_rank + 2 || rhs_spec.len() != spatial_rank + 2 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            "conv specs must have two batch/channel axes plus the spatial axes",
+        )));
+    }
+    let axis_of = |spec: &str, needle: char| -> Result<usize, CoreIrError> {
+        spec.find(needle).ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("conv spec {spec:?} is missing {needle:?}"),
+            ))
+        })
+    };
+    let lhs_batch_axis = axis_of(lhs_spec, 'N').or_else(|_| axis_of(lhs_spec, 'B'))?;
+    let lhs_channel_axis = axis_of(lhs_spec, 'C')?;
+    let rhs_out_axis = axis_of(rhs_spec, 'O')?;
+    let rhs_in_axis = axis_of(rhs_spec, 'I')?;
+    let out_batch_axis = axis_of(out_spec, 'N').or_else(|_| axis_of(out_spec, 'B'))?;
+    let out_channel_axis = axis_of(out_spec, 'C')?;
+    let mut lhs_spatial = Vec::with_capacity(spatial_rank);
+    let mut rhs_spatial = Vec::with_capacity(spatial_rank);
+    let mut out_spatial = Vec::with_capacity(spatial_rank);
+    for spatial in 0..spatial_rank {
+        let digit = char::from_digit(spatial as u32, 10).unwrap_or('0');
+        lhs_spatial.push(axis_of(lhs_spec, digit)?);
+        rhs_spatial.push(axis_of(rhs_spec, digit)?);
+        out_spatial.push(axis_of(out_spec, digit)?);
+    }
+    let out_shape = super::lax::conv_output_shape(
+        &lhs_shape
+            .iter()
+            .map(|&dim| num_bigint::BigInt::from(dim))
+            .collect::<Vec<_>>(),
+        &rhs_shape
+            .iter()
+            .map(|&dim| num_bigint::BigInt::from(dim))
+            .collect::<Vec<_>>(),
+        lhs_spec,
+        rhs_spec,
+        out_spec,
+        strides,
+        padding,
+        lhs_dilation,
+        rhs_dilation,
+    )
+    .map_err(CoreIrError::Source)?;
+    let out_shape: Vec<usize> = out_shape
+        .iter()
+        .map(|value| value.to_string().parse::<usize>().unwrap_or(0))
+        .collect();
+    let out_size: usize = out_shape.iter().product();
+    let out_strides = super::super::host_array::row_major_strides(&out_shape);
+    let lhs_strides = super::super::host_array::row_major_strides(&lhs_shape);
+    let rhs_strides = super::super::host_array::row_major_strides(&rhs_shape);
+    let lhs_values: Vec<f64> = storage_to_nums(lhs.storage())
+        .into_iter()
+        .map(num_to_f64)
+        .collect();
+    let rhs_values: Vec<f64> = storage_to_nums(rhs.storage())
+        .into_iter()
+        .map(num_to_f64)
+        .collect();
+    let in_channels_total = lhs_shape[lhs_channel_axis];
+    let out_channels_total = rhs_shape[rhs_out_axis];
+    if feature_group_count == 0
+        || !in_channels_total.is_multiple_of(feature_group_count)
+        || !out_channels_total.is_multiple_of(feature_group_count)
+    {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "conv feature_group_count must divide both channel counts",
+        )));
+    }
+    let in_per_group = in_channels_total / feature_group_count;
+    let out_per_group = out_channels_total / feature_group_count;
+    if rhs_shape[rhs_in_axis] != in_per_group {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "conv rhs input channels must equal in_channels / feature_group_count",
+        )));
+    }
+    let kernel_shape: Vec<usize> = rhs_spatial.iter().map(|&axis| rhs_shape[axis]).collect();
+    let kernel_size: usize = kernel_shape.iter().product();
+    let kernel_strides = super::super::host_array::row_major_strides(&kernel_shape);
+    let mut output = vec![0.0f64; out_size];
+    for (out_flat, accumulator_slot) in output.iter_mut().enumerate() {
+        let mut remainder = out_flat;
+        let mut coords = vec![0usize; out_shape.len()];
+        for dim in 0..out_shape.len() {
+            coords[dim] = remainder.checked_div(out_strides[dim]).unwrap_or(0);
+            remainder %= out_strides[dim].max(1);
+        }
+        let batch = coords[out_batch_axis];
+        let out_channel = coords[out_channel_axis];
+        let group = out_channel / out_per_group;
+        let mut accumulator = 0.0f64;
+        for kernel_flat in 0..kernel_size {
+            let mut kr = kernel_flat;
+            let mut spatial_coords = vec![0usize; spatial_rank];
+            for dim in 0..spatial_rank {
+                spatial_coords[dim] = kr.checked_div(kernel_strides[dim]).unwrap_or(0);
+                kr %= kernel_strides[dim].max(1);
+            }
+            let mut lhs_spatial_coords = Vec::with_capacity(spatial_rank);
+            let mut inside = true;
+            for dim in 0..spatial_rank {
+                let (low, _) = padding.get(dim).copied().unwrap_or((0, 0));
+                let effective = coords[out_spatial[dim]] as i64 * strides[dim] as i64 - low
+                    + spatial_coords[dim] as i64 * rhs_dilation[dim] as i64;
+                let dilation = lhs_dilation[dim] as i64;
+                if effective < 0
+                    || effective % dilation != 0
+                    || effective / dilation >= lhs_shape[lhs_spatial[dim]] as i64
+                {
+                    inside = false;
+                    break;
+                }
+                lhs_spatial_coords.push((effective / dilation) as usize);
+            }
+            if !inside {
+                continue;
+            }
+            for in_local in 0..in_per_group {
+                let in_channel = group * in_per_group + in_local;
+                let mut lhs_flat = batch * lhs_strides[lhs_batch_axis]
+                    + in_channel * lhs_strides[lhs_channel_axis];
+                for dim in 0..spatial_rank {
+                    lhs_flat += lhs_spatial_coords[dim] * lhs_strides[lhs_spatial[dim]];
+                }
+                let mut rhs_flat =
+                    in_local * rhs_strides[rhs_in_axis] + out_channel * rhs_strides[rhs_out_axis];
+                for dim in 0..spatial_rank {
+                    rhs_flat += spatial_coords[dim] * rhs_strides[rhs_spatial[dim]];
+                }
+                accumulator += lhs_values[lhs_flat] * rhs_values[rhs_flat];
+            }
+        }
+        *accumulator_slot = accumulator;
+    }
+    HostArray::from_storage(out_shape, nums_to_storage_from_f64(&output, lhs.dtype()))
+        .map_err(host_error)
+}
+
+fn nums_to_storage_from_f64(values: &[f64], dtype: DType) -> super::super::host_array::HostStorage {
+    use super::super::host_array::{Num, nums_to_storage};
+    let nums: Vec<Num> = match dtype {
+        DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64 | DType::Bool => {
+            values.iter().map(|&value| Num::I(value as i128)).collect()
+        }
+        DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 => {
+            values.iter().map(|&value| Num::U(value as u128)).collect()
+        }
+        DType::Complex64 | DType::Complex128 => {
+            values.iter().map(|&value| Num::C(value, 0.0)).collect()
+        }
+        _ => values.iter().map(|&value| Num::F(value)).collect(),
+    };
+    nums_to_storage(&nums, dtype)
 }
