@@ -8,6 +8,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use indexmap::IndexMap;
 use num_bigint::BigInt;
 
 use jax::_src::config::native::{ConfigNativeProvider, NativeConfigError, NativeConfigValue};
@@ -2104,6 +2105,7 @@ fn native_error_and_runtime_state_groups_preserve_order_metadata_and_errors() {
             .typed_value::<bool>()
             .unwrap()
     );
+
     assert_eq!(
         runtime_states
             .jax_xla_profile_version
@@ -2265,6 +2267,28 @@ fn native_compiler_memory_runtime_states_preserve_flags_and_order() {
     );
     assert!(!bool::try_from((*states.jax_include_debug_info_in_dumps.value()).clone()).unwrap());
     assert!(bool::try_from((*states.jax_pallas_verbose_errors.value()).clone()).unwrap());
+    for (name, help) in [
+        (
+            "jax_dump_ir_to",
+            "Path to which IR(s) emitted by JAX should be dumped as text files.If omitted, JAX will not dump any IR. Supports the special value 'sponge' to pick the path from the environment variable TEST_UNDECLARED_OUTPUTS_DIR. See jax_dump_ir_modes for options governing what is dumped.",
+        ),
+        (
+            "jax_include_debug_info_in_dumps",
+            "Determine whether or not to keep debug symbols and location information when dumping IR code. By default, debug information will be preserved in the IR dump. To avoid exposing source code and potentially sensitive information, set to false ",
+        ),
+        (
+            "jax_dump_ir_modes",
+            "Comma-delimited modes in which to dump IR. Can be 'stablehlo', 'jaxpr', 'jaxpr_html', or 'eqn_count_pprof' for jaxpr equation count pprof profile.",
+        ),
+        (
+            "jax_pallas_verbose_errors",
+            "If True, print verbose error messages for Pallas kernels.",
+        ),
+    ] {
+        let kwargs = config.option_meta_kwargs(name).unwrap();
+        let kwargs = kwargs.downcast_ref::<IndexMap<String, String>>().unwrap();
+        assert_eq!(kwargs.get("help"), Some(&help.to_owned()));
+    }
     assert_eq!(
         states
             .jax_pallas_auto_assign_collective_ids_limit
