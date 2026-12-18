@@ -316,6 +316,10 @@ pads, `window_strides`, `lhs_dilation`/`rhs_dilation`, and
 explicit provider error. `conv_output_shape` computes the same shape for the
 abstract rule.
 
+`jnp.nonzero`/`argwhere` (with `size`/`fill_value` padding), `jnp.diff`
+(`prepend`/`append` via `lax.concatenate`), `jnp.roll` and `jnp.flip` (via
+`lax.rev`) extend the host indexing surface.
+
 `jnp.lexsort`, `jnp.take_along_axis` and `jnp.searchsorted` build on those
 primitives: lexsort sorts the reversed key sequence with `num_keys = len(keys)`
 (last key primary, `batch_size` validated), take_along_axis indexes host buffers
