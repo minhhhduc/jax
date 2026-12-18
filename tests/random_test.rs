@@ -793,3 +793,102 @@ fn choice_samples_populations_and_probabilities() {
     assert!(jax::random::choice(&key(0), None, 0, &[4], true, None, "low").is_err());
     assert!(jax::random::choice(&key(0), None, 3, &[4], true, Some(&[0.5, 0.5]), "low").is_err());
 }
+
+#[test]
+fn multivariate_normal_matches_covariance() {
+    let dtype = jax::_src::dtypes::DType::Float64;
+    let n = 20_000usize;
+    let mean_vector: CoreIrValue = Arc::new(HostArray::from_vec_f64(vec![0.5, -1.0]));
+    let cov: CoreIrValue = Arc::new(
+        HostArray::from_vec_f64(vec![2.0, 0.5, 0.5, 1.0])
+            .reshape(&[2, 2])
+            .unwrap(),
+    );
+    let samples = jax::random::multivariate_normal(
+        &key(0),
+        &mean_vector,
+        &cov,
+        Some(&[n]),
+        dtype,
+        "cholesky",
+    )
+    .unwrap();
+    let host = (&*samples as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    assert_eq!(host.shape(), &[n, 2]);
+    let values = match host.storage() {
+        HostStorage::F64(values) => values.clone(),
+        other => panic!("expected f64 storage, got {other:?}"),
+    };
+    let first: Vec<f64> = values.iter().step_by(2).copied().collect();
+    let second: Vec<f64> = values.iter().skip(1).step_by(2).copied().collect();
+    assert!((mean(&first) - 0.5).abs() < 0.05);
+    assert!((mean(&second) + 1.0).abs() < 0.05);
+    let var_first = mean(
+        &first
+            .iter()
+            .map(|value| (value - 0.5).powi(2))
+            .collect::<Vec<_>>(),
+    );
+    let var_second = mean(
+        &second
+            .iter()
+            .map(|value| (value + 1.0).powi(2))
+            .collect::<Vec<_>>(),
+    );
+    let covariance = mean(
+        &first
+            .iter()
+            .zip(second.iter())
+            .map(|(a, b)| (a - 0.5) * (b + 1.0))
+            .collect::<Vec<_>>(),
+    );
+    assert!((var_first - 2.0).abs() < 0.12, "var0 {var_first}");
+    assert!((var_second - 1.0).abs() < 0.08, "var1 {var_second}");
+    assert!((covariance - 0.5).abs() < 0.08, "cov {covariance}");
+
+    // Default shape is the broadcast batch shape (here scalar), and a batched
+    // covariance broadcasts a scalar-shaped mean over its batch axis.
+    let batched_cov: CoreIrValue = Arc::new(
+        HostArray::from_vec_f64(vec![
+            1.0, 0.0, 0.0, 1.0, //
+            4.0, 0.0, 0.0, 4.0,
+        ])
+        .reshape(&[2, 2, 2])
+        .unwrap(),
+    );
+    let batched = jax::random::multivariate_normal(
+        &key(1),
+        &mean_vector,
+        &batched_cov,
+        None,
+        dtype,
+        "cholesky",
+    )
+    .unwrap();
+    let host = (&*batched as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    assert_eq!(host.shape(), &[2, 2]);
+
+    // Validation and unsupported methods.
+    assert!(
+        jax::random::multivariate_normal(&key(0), &scalar_f64(1.0), &cov, None, dtype, "cholesky")
+            .is_err()
+    );
+    let bad_cov: CoreIrValue = Arc::new(
+        HostArray::from_vec_f64(vec![1.0, 0.0, 0.0])
+            .reshape(&[3])
+            .unwrap(),
+    );
+    assert!(
+        jax::random::multivariate_normal(&key(0), &mean_vector, &bad_cov, None, dtype, "cholesky")
+            .is_err()
+    );
+    let error =
+        jax::random::multivariate_normal(&key(0), &mean_vector, &cov, Some(&[1]), dtype, "svd")
+            .unwrap_err();
+    match error {
+        CoreIrError::Source(error) => {
+            assert_eq!(error.class(), SourceErrorClass::NotImplementedError)
+        }
+        other => panic!("unexpected error {other:?}"),
+    }
+}

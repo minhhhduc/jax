@@ -262,6 +262,13 @@ rounds of stable random-key sorts along the axis, implemented per column so any
 axis works; non-independent permutations on arrays of rank > 1 shuffle an index
 vector and then take along the axis, preserving column pairing.
 
+`random::multivariate_normal` supports the default `cholesky` method: it
+validates `mean.ndim >= 1`, `cov.shape[-2:] == (n, n)` and broadcast
+compatibility with the requested shape, factorizes each `n x n` block itself,
+and maps `normal` draws with `mean + L z` (batch fields broadcast per dimension).
+The `svd`/`eigh` methods need `lax.linalg` factorizations and report an explicit
+`NotImplementedError`.
+
 `random::choice` samples indices with `randint` (with replacement) or a
 `permutation` prefix (without), and for probability vectors uses the source's
 `cumsum` + left `searchsorted` (replacement) or Gumbel top-k (no replacement);

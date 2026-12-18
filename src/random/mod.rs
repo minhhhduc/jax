@@ -17,8 +17,9 @@ pub mod threefry2x32;
 
 pub use core::{
     bernoulli, beta, bits, cauchy, chisquare, choice, dirichlet, exponential, gamma, gumbel,
-    key_data, laplace, loggamma, logistic, maxwell, normal, pareto, permutation, poisson,
-    rademacher, randint, shuffle, t, truncated_normal, uniform, wrap_key_data,
+    key_data, laplace, loggamma, logistic, maxwell, multivariate_normal, normal, pareto,
+    permutation, poisson, rademacher, randint, shuffle, t, truncated_normal, uniform,
+    wrap_key_data,
 };
 
 use std::sync::Arc;

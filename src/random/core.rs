@@ -1306,3 +1306,155 @@ fn f64_values_of(value: &CoreIrValue) -> Vec<f64> {
         other => panic!("expected float storage, got {other:?}"),
     }
 }
+
+/// Flat index into an operand whose batch shape broadcasts against `batch`.
+fn broadcast_index(flat: usize, batch: &[usize], operand: &[usize]) -> usize {
+    if operand.is_empty() {
+        return 0;
+    }
+    let mut remaining = flat;
+    let mut indices = vec![0usize; batch.len()];
+    for position in (0..batch.len()).rev() {
+        let dim = batch[position];
+        indices[position] = if dim == 0 { 0 } else { remaining % dim };
+        remaining /= dim.max(1);
+    }
+    let mut operand_index = 0usize;
+    let offset = batch.len() - operand.len();
+    for (position, &dim) in operand.iter().enumerate() {
+        let index = if dim == 1 {
+            0
+        } else {
+            indices[offset + position]
+        };
+        operand_index = operand_index * dim.max(1) + index;
+    }
+    operand_index
+}
+
+fn cholesky(matrix: &[f64], n: usize) -> Vec<f64> {
+    let mut lower = vec![0.0; n * n];
+    for row in 0..n {
+        for column in 0..=row {
+            let mut sum = matrix[row * n + column];
+            for k in 0..column {
+                sum -= lower[row * n + k] * lower[column * n + k];
+            }
+            if row == column {
+                lower[row * n + column] = sum.max(0.0).sqrt();
+            } else {
+                let pivot = lower[column * n + column];
+                lower[row * n + column] = if pivot == 0.0 { 0.0 } else { sum / pivot };
+            }
+        }
+    }
+    lower
+}
+
+/// `random.multivariate_normal` with the default `cholesky` factorization.
+///
+/// The `svd`/`eigh` methods would need `jax.lax.linalg.svd`/`eigh`; they are
+/// rejected explicitly instead of being silently mapped onto Cholesky.
+pub fn multivariate_normal(
+    key: &CoreIrValue,
+    mean: &CoreIrValue,
+    cov: &CoreIrValue,
+    shape: Option<&[usize]>,
+    dtype: DType,
+    method: &str,
+) -> Result<CoreIrValue, CoreIrError> {
+    check_float("multivariate_normal", dtype)?;
+    if method != "cholesky" {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!(
+                "multivariate_normal method {method:?} needs lax.linalg factorization; \
+                 only 'cholesky' is translated"
+            ),
+        )));
+    }
+    let mean_host = host(mean)?;
+    let cov_host = host(cov)?;
+    let mean_shape = mean_host.shape().to_vec();
+    let cov_shape = cov_host.shape().to_vec();
+    if mean_shape.is_empty() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "multivariate_normal requires mean.ndim >= 1, got mean.ndim == {}",
+                mean_shape.len()
+            ),
+        )));
+    }
+    if cov_shape.len() < 2 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "multivariate_normal requires cov.ndim >= 2, got cov.ndim == {}",
+                cov_shape.len()
+            ),
+        )));
+    }
+    let n = *mean_shape.last().expect("non-empty mean shape");
+    if cov_shape[cov_shape.len() - 2..] != [n, n] {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "multivariate_normal requires cov.shape == (..., n, n) for n={n}, but got \
+                 cov.shape == {cov_shape:?}."
+            ),
+        )));
+    }
+    let mean_batch: Vec<usize> = mean_shape[..mean_shape.len() - 1].to_vec();
+    let cov_batch: Vec<usize> = cov_shape[..cov_shape.len() - 2].to_vec();
+    let batch_shape = match shape {
+        Some(shape) => shape.to_vec(),
+        None => crate::_src::host_array::broadcast_shapes(&mean_batch, &cov_batch)
+            .map_err(|error| value_error(error.to_string()))?,
+    };
+    // `_check_shape` requires the requested shape to broadcast with the
+    // parameter batch shapes, not to equal them.
+    let parameter_batch = crate::_src::host_array::broadcast_shapes(&mean_batch, &cov_batch)
+        .map_err(|error| value_error(error.to_string()))?;
+    let combined = crate::_src::host_array::broadcast_shapes(&batch_shape, &parameter_batch)
+        .map_err(|error| value_error(error.to_string()))?;
+    if combined != batch_shape {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "normal got parameter shape {parameter_batch:?}, but requested shape \
+                 {batch_shape:?}"
+            ),
+        )));
+    }
+
+    let batch: usize = batch_shape.iter().product();
+    let mean_values = f64_values_of(mean);
+    let cov_values = f64_values_of(cov);
+    let mean_count = mean_values.len() / n;
+    let cov_count = cov_values.len() / (n * n);
+
+    let mut out_shape = batch_shape.clone();
+    out_shape.push(n);
+    let normals = normal(key, &out_shape, dtype)?;
+    let normal_values = f64_values_of(&normals);
+
+    let _ = (mean_count, cov_count);
+    let mut samples = Vec::with_capacity(batch * n);
+    for index in 0..batch {
+        let mean_index = broadcast_index(index, &batch_shape, &mean_batch);
+        let cov_index = broadcast_index(index, &batch_shape, &cov_batch);
+        let mu = &mean_values[mean_index * n..mean_index * n + n];
+        let matrix = &cov_values[cov_index * n * n..cov_index * n * n + n * n];
+        let lower = cholesky(matrix, n);
+        let z = &normal_values[index * n..index * n + n];
+        for row in 0..n {
+            let mut value = mu[row];
+            for column in 0..=row {
+                value += lower[row * n + column] * z[column];
+            }
+            samples.push(value);
+        }
+    }
+    reshape(float_array(samples, dtype), &out_shape)
+}
