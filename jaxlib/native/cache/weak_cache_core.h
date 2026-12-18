@@ -36,17 +36,22 @@ struct WeakKey {
   std::vector<void*> tokens;
   uint64_t hash = 0;
 };
+struct PointerWeakKey;
 struct WeakKeyHash {
   size_t operator()(const WeakKey& key) const {
     return static_cast<size_t>(key.hash);
   }
+  size_t operator()(const PointerWeakKey& key) const;
+};
+struct PointerWeakKey {
+  const WeakKey* key;
+  uint64_t hash;
 };
 struct WeakKeyEqual {
-  bool operator()(const WeakKey& left, const WeakKey& right) const {
-    return left.hash == right.hash && left.tokens == right.tokens;
-  }
+  Callbacks callbacks;
+  bool operator()(const WeakKey& left, const WeakKey& right) const;
+  bool operator()(const WeakKey& left, const PointerWeakKey& right) const;
 };
-
 class WeakCache;
 struct WeakCacheEntry {
   WeakCache* parent;
@@ -77,11 +82,11 @@ class WeakCache {
   ~WeakCache();
 
   void Insert(const JaxCacheKeyView& view, const void* const* weak_keys,
-              size_t weak_keys_len, void* value);
+              size_t weak_keys_len, void* value, bool* inserted);
   void* Lookup(const JaxCacheKeyView& view, const void* const* weak_keys,
                size_t weak_keys_len);
   void* Call(const JaxCacheKeyView& view, const void* const* weak_keys,
-             size_t weak_keys_len);
+             size_t weak_keys_len, bool* inserted);
   void Expire(void* weak_token);
   void Clear();
   CacheInfo Info() const;
@@ -106,7 +111,9 @@ class WeakCache {
     int64_t lru_size = 0;
     int64_t misses = 0;
     int64_t total_queries = 0;
-    explicit Shard(const StrongKey::SafeEqual&) : buckets(0, {}, {}) {
+    explicit Shard(const StrongKey::SafeEqual&,
+                   const WeakKeyEqual& weak_equal)
+        : buckets(0, {}, weak_equal) {
       lru_head.prev = &lru_head;
     }
   };

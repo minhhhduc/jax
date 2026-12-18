@@ -7,7 +7,8 @@ use std::hash::{Hash, Hasher};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::path::Path;
 use std::ptr::NonNull;
-use std::sync::{Arc, OnceLock};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 #[cfg(windows)]
 use crate::pjrt_loader::{GetProcAddress, LoadLibraryW};
@@ -51,6 +52,8 @@ struct Callbacks {
     key_hash: Option<unsafe extern "C" fn(*mut c_void, *const NativeKeyView, *mut u64) -> c_int>,
     weak_hash:
         Option<unsafe extern "C" fn(*mut c_void, *const *const c_void, usize, *mut u64) -> c_int>,
+    weak_equal:
+        Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_int) -> c_int>,
     object_equal:
         Option<unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_int) -> c_int>,
     object_retain: Option<unsafe extern "C" fn(*mut c_void, *mut c_void)>,
@@ -96,6 +99,7 @@ struct Api {
         *const *const c_void,
         usize,
         *mut c_void,
+        *mut c_int,
     ) -> c_int,
     call_weak: unsafe extern "C" fn(
         *mut c_void,
@@ -103,6 +107,7 @@ struct Api {
         *const *const c_void,
         usize,
         *mut *mut c_void,
+        *mut c_int,
     ) -> c_int,
     expire_weak: unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int,
 
@@ -148,6 +153,9 @@ pub trait KeyProtocol: Send + Sync + 'static {
         Err(CacheError::Native(
             "weak cache key hash callback is not configured".into(),
         ))
+    }
+    fn weak_equal(&self, left: &[u8], right: &[u8]) -> Result<bool, CacheError> {
+        self.object_equal(left, right)
     }
     fn structured_hash(&self, _key: &ObjectKeyInput<'_>) -> Result<u64, CacheError> {
         Err(CacheError::Native(
@@ -247,7 +255,10 @@ unsafe extern "C" fn compute_cb<P: KeyProtocol>(
         state.protocol.compute(bytes(data, len))
     })) {
         Ok(Ok(result)) => {
-            let cell = Arc::new(ValueCell { bytes: result });
+            let cell = Arc::new(ValueCell {
+                bytes: result,
+                watchers: Mutex::new(Vec::new()),
+            });
             unsafe { *out = Arc::into_raw(cell).cast_mut().cast() };
             OK
         }
@@ -262,11 +273,50 @@ unsafe extern "C" fn compute_cb<P: KeyProtocol>(
     }
 }
 
+struct ExpiryWatcher {
+    id: usize,
+    callback: Arc<dyn Fn() + Send + Sync>,
+}
 struct ValueCell {
     bytes: Vec<u8>,
+    watchers: Mutex<Vec<ExpiryWatcher>>,
+}
+impl ValueCell {
+    fn add_watcher(&self, callback: Arc<dyn Fn() + Send + Sync>) -> usize {
+        static NEXT_WATCHER: AtomicUsize = AtomicUsize::new(1);
+        let id = NEXT_WATCHER.fetch_add(1, Ordering::Relaxed);
+        self.watchers
+            .lock()
+            .unwrap()
+            .push(ExpiryWatcher { id, callback });
+        id
+    }
+    fn remove_watcher(&self, id: usize) {
+        self.watchers
+            .lock()
+            .unwrap()
+            .retain(|watcher| watcher.id != id);
+    }
+}
+impl Drop for ValueCell {
+    fn drop(&mut self) {
+        let watchers = std::mem::take(self.watchers.get_mut().unwrap());
+        for watcher in watchers {
+            (watcher.callback)();
+        }
+    }
 }
 unsafe fn object_bytes<'a>(object: *mut c_void) -> &'a [u8] {
     unsafe { &(*object.cast::<ValueCell>()).bytes }
+}
+
+struct WeakRefHandle {
+    referent: Weak<ValueCell>,
+}
+
+fn weak_handle_bytes(object: *mut c_void) -> Option<Vec<u8>> {
+    let handle = unsafe { &*object.cast::<WeakRefHandle>() };
+    Some(handle.referent.upgrade()?.bytes.clone())
 }
 
 unsafe extern "C" fn key_hash_cb<P: KeyProtocol>(
@@ -321,13 +371,43 @@ unsafe extern "C" fn weak_hash_cb<P: KeyProtocol>(
         let keys = unsafe { std::slice::from_raw_parts(keys, len) };
         let bytes = keys
             .iter()
-            .map(|object| unsafe { object_bytes((*object).cast_mut()) })
-            .collect::<Vec<_>>();
-        state.protocol.weak_hash(&bytes)
+            .map(|object| weak_handle_bytes((*object).cast_mut()))
+            .collect::<Option<Vec<_>>>()
+            .ok_or_else(|| CacheError::Callback("weak cache referent expired".into()))?;
+        let refs = bytes.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        state.protocol.weak_hash(&refs)
     }));
     match result {
         Ok(Ok(hash)) => {
             unsafe { *out = hash };
+            OK
+        }
+        Ok(Err(error)) => {
+            push_callback_error(error);
+            CALLBACK_ERROR
+        }
+        Err(_) => {
+            push_callback_error(CacheError::CallbackPanicked);
+            CALLBACK_ERROR
+        }
+    }
+}
+unsafe extern "C" fn weak_equal_cb<P: KeyProtocol>(
+    user: *mut c_void,
+    left: *mut c_void,
+    right: *mut c_void,
+    out: *mut c_int,
+) -> c_int {
+    let state = unsafe { &*(user.cast::<State<P>>()) };
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        match (weak_handle_bytes(left), weak_handle_bytes(right)) {
+            (Some(left), Some(right)) => state.protocol.weak_equal(&left, &right),
+            _ => Ok(false),
+        }
+    }));
+    match result {
+        Ok(Ok(equal)) => {
+            unsafe { *out = i32::from(equal) };
             OK
         }
         Ok(Err(error)) => {
@@ -397,7 +477,10 @@ unsafe extern "C" fn compute_key_cb<P: KeyProtocol>(
     }));
     match result {
         Ok(Ok(result)) => {
-            let cell = Arc::new(ValueCell { bytes: result });
+            let cell = Arc::new(ValueCell {
+                bytes: result,
+                watchers: Mutex::new(Vec::new()),
+            });
             unsafe { *out = Arc::into_raw(cell).cast_mut().cast() };
             OK
         }
@@ -423,6 +506,7 @@ impl CacheValue {
     pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
         Self(Arc::new(ValueCell {
             bytes: bytes.into(),
+            watchers: Mutex::new(Vec::new()),
         }))
     }
     pub fn as_bytes(&self) -> &[u8] {
@@ -446,6 +530,7 @@ impl CacheObject {
     pub fn new(bytes: impl Into<Vec<u8>>) -> Self {
         Self(Arc::new(ValueCell {
             bytes: bytes.into(),
+            watchers: Mutex::new(Vec::new()),
         }))
     }
     pub fn as_bytes(&self) -> &[u8] {
@@ -453,6 +538,14 @@ impl CacheObject {
     }
     fn raw(&self) -> *mut c_void {
         Arc::as_ptr(&self.0).cast_mut().cast()
+    }
+    fn register_watcher(&self, callback: Arc<dyn Fn() + Send + Sync>) -> usize {
+        self.0.add_watcher(callback)
+    }
+    fn weak_handle(&self) -> Arc<WeakRefHandle> {
+        Arc::new(WeakRefHandle {
+            referent: Arc::downgrade(&self.0),
+        })
     }
 }
 impl Clone for CacheObject {
@@ -521,14 +614,25 @@ impl WeakStructuredCacheKey {
         Self { weak_keys, strong }
     }
     fn native_parts(&self) -> NativeWeakParts {
+        let weak_handles = self
+            .weak_keys
+            .iter()
+            .map(CacheObject::weak_handle)
+            .collect::<Vec<_>>();
+        let weak_keys = weak_handles
+            .iter()
+            .map(|handle| Arc::as_ptr(handle).cast_mut().cast())
+            .collect();
         NativeWeakParts {
             strong: self.strong.native_parts(),
-            weak_keys: self.weak_keys.iter().map(CacheObject::raw).collect(),
+            weak_handles,
+            weak_keys,
         }
     }
 }
 struct NativeWeakParts {
     strong: NativeKeyParts,
+    weak_handles: Vec<Arc<WeakRefHandle>>,
     weak_keys: Vec<*mut c_void>,
 }
 impl NativeWeakParts {
@@ -610,7 +714,7 @@ impl Loaded {
         let ptr = NonNull::new(unsafe { entry() }.cast_mut())
             .ok_or_else(|| CacheError::Native("null cache API".into()))?;
         let api = unsafe { *ptr.as_ref() };
-        if api.major != 0 || api.minor < 4 || api.struct_size < std::mem::size_of::<Api>() {
+        if api.major != 0 || api.minor < 6 || api.struct_size < std::mem::size_of::<Api>() {
             return Err(CacheError::Native("unsupported cache ABI".into()));
         }
         Ok(Arc::new(Self {
@@ -620,6 +724,36 @@ impl Loaded {
     }
 }
 
+struct WeakCacheLife {
+    library: Arc<Loaded>,
+    raw: NonNull<c_void>,
+    dead: AtomicBool,
+}
+unsafe impl Send for WeakCacheLife {}
+unsafe impl Sync for WeakCacheLife {}
+impl WeakCacheLife {
+    fn expire(&self, token: usize) -> Result<(), CacheError> {
+        if self.dead.load(Ordering::Acquire) {
+            return Ok(());
+        }
+        let status =
+            unsafe { (self.library.api.expire_weak)(self.raw.as_ptr(), token as *mut c_void) };
+        if status == OK {
+            Ok(())
+        } else {
+            Err(StrongLruCache::<BytesKeyProtocol>::error_from(
+                &self.library.api,
+            ))
+        }
+    }
+}
+impl Drop for WeakCacheLife {
+    fn drop(&mut self) {
+        if !self.dead.swap(true, Ordering::AcqRel) {
+            unsafe { (self.library.api.destroy_weak)(self.raw.as_ptr()) };
+        }
+    }
+}
 pub struct StrongLruCache<P = BytesKeyProtocol> {
     library: Arc<Loaded>,
     raw: NonNull<c_void>,
@@ -645,6 +779,7 @@ impl<P: KeyProtocol> StrongLruCache<P> {
             compute: Some(compute_cb::<P>),
             key_hash: Some(key_hash_cb::<P>),
             weak_hash: Some(weak_hash_cb::<P>),
+            weak_equal: Some(weak_equal_cb::<P>),
             object_equal: Some(object_equal_cb::<P>),
             object_retain: Some(retain_cb),
             object_release: Some(release_cb),
@@ -772,9 +907,22 @@ impl<P: KeyProtocol> StrongLruCache<P> {
         }
     }
 }
+pub struct WeakRegistration {
+    source: usize,
+    handle: Arc<WeakRefHandle>,
+    cell: Weak<ValueCell>,
+    id: usize,
+}
+impl WeakRegistration {
+    fn cancel(&self) {
+        if let Some(cell) = self.cell.upgrade() {
+            cell.remove_watcher(self.id);
+        }
+    }
+}
 pub struct WeakLruCache<P = BytesKeyProtocol> {
-    library: Arc<Loaded>,
-    raw: NonNull<c_void>,
+    life: Arc<WeakCacheLife>,
+    registrations: Mutex<Vec<WeakRegistration>>,
     _state: Box<State<P>>,
 }
 unsafe impl<P: KeyProtocol> Send for WeakLruCache<P> {}
@@ -792,6 +940,7 @@ impl<P: KeyProtocol> WeakLruCache<P> {
             compute: Some(compute_cb::<P>),
             key_hash: Some(key_hash_cb::<P>),
             weak_hash: Some(weak_hash_cb::<P>),
+            weak_equal: Some(weak_equal_cb::<P>),
             object_equal: Some(object_equal_cb::<P>),
             object_retain: Some(retain_cb),
             object_release: Some(release_cb),
@@ -806,10 +955,34 @@ impl<P: KeyProtocol> WeakLruCache<P> {
         let raw = NonNull::new(raw)
             .ok_or_else(|| CacheError::Native("native weak cache returned null".into()))?;
         Ok(Self {
-            library,
-            raw,
+            life: Arc::new(WeakCacheLife {
+                library,
+                raw,
+                dead: AtomicBool::new(false),
+            }),
+            registrations: Mutex::new(Vec::new()),
             _state: state,
         })
+    }
+    fn register_key(&self, key: &WeakStructuredCacheKey, parts: &NativeWeakParts) {
+        let weak_life = Arc::downgrade(&self.life);
+        let mut registrations = self.registrations.lock().unwrap();
+        for (object, handle) in key.weak_keys.iter().zip(&parts.weak_handles) {
+            let token = Arc::as_ptr(handle) as usize;
+            let life = weak_life.clone();
+            let callback = Arc::new(move || {
+                if let Some(life) = life.upgrade() {
+                    let _ = life.expire(token);
+                }
+            });
+            let id = object.register_watcher(callback);
+            registrations.push(WeakRegistration {
+                source: object.raw() as usize,
+                handle: Arc::clone(handle),
+                cell: Arc::downgrade(&object.0),
+                id,
+            });
+        }
     }
     pub fn insert_structured(
         &self,
@@ -818,20 +991,24 @@ impl<P: KeyProtocol> WeakLruCache<P> {
     ) -> Result<(), CacheError> {
         let parts = key.native_parts();
         let view = parts.strong.view();
+        let mut inserted = 0;
         let status = unsafe {
-            (self.library.api.insert_weak)(
-                self.raw.as_ptr(),
+            (self.life.library.api.insert_weak)(
+                self.life.raw.as_ptr(),
                 &view,
                 parts.weak_slice(),
                 parts.weak_keys.len(),
                 value.raw(),
+                &mut inserted,
             )
         };
-        if status == OK {
-            Ok(())
-        } else {
-            Err(self.error())
+        if status != OK {
+            return Err(self.error());
         }
+        if inserted != 0 {
+            self.register_key(key, &parts);
+        }
+        Ok(())
     }
     pub fn lookup_structured(
         &self,
@@ -841,8 +1018,8 @@ impl<P: KeyProtocol> WeakLruCache<P> {
         let view = parts.strong.view();
         let mut raw = std::ptr::null_mut();
         let status = unsafe {
-            (self.library.api.lookup_weak)(
-                self.raw.as_ptr(),
+            (self.life.library.api.lookup_weak)(
+                self.life.raw.as_ptr(),
                 &view,
                 parts.weak_slice(),
                 parts.weak_keys.len(),
@@ -859,31 +1036,38 @@ impl<P: KeyProtocol> WeakLruCache<P> {
         let parts = key.native_parts();
         let view = parts.strong.view();
         let mut raw = std::ptr::null_mut();
+        let mut inserted = 0;
         let status = unsafe {
-            (self.library.api.call_weak)(
-                self.raw.as_ptr(),
+            (self.life.library.api.call_weak)(
+                self.life.raw.as_ptr(),
                 &view,
                 parts.weak_slice(),
                 parts.weak_keys.len(),
                 &mut raw,
+                &mut inserted,
             )
         };
-        if status == OK {
-            Ok(unsafe { CacheValue::from_raw(raw) })
-        } else {
-            Err(self.error())
+        if status != OK {
+            return Err(self.error());
         }
+        if inserted != 0 {
+            self.register_key(key, &parts);
+        }
+        Ok(unsafe { CacheValue::from_raw(raw) })
     }
     pub fn expire(&self, weak_key: &CacheObject) -> Result<(), CacheError> {
-        let status = unsafe { (self.library.api.expire_weak)(self.raw.as_ptr(), weak_key.raw()) };
-        if status == OK {
-            Ok(())
-        } else {
-            Err(self.error())
+        let registrations = self.registrations.lock().unwrap();
+        for registration in registrations
+            .iter()
+            .filter(|registration| registration.source == weak_key.raw() as usize)
+        {
+            self.life
+                .expire(Arc::as_ptr(&registration.handle) as usize)?;
         }
+        Ok(())
     }
     pub fn clear(&self) -> Result<(), CacheError> {
-        let status = unsafe { (self.library.api.clear)(self.raw.as_ptr()) };
+        let status = unsafe { (self.life.library.api.clear)(self.life.raw.as_ptr()) };
         if status == OK {
             Ok(())
         } else {
@@ -891,12 +1075,17 @@ impl<P: KeyProtocol> WeakLruCache<P> {
         }
     }
     fn error(&self) -> CacheError {
-        StrongLruCache::<P>::error_from(&self.library.api)
+        StrongLruCache::<P>::error_from(&self.life.library.api)
     }
 }
 impl<P> Drop for WeakLruCache<P> {
     fn drop(&mut self) {
-        unsafe { (self.library.api.destroy_weak)(self.raw.as_ptr()) };
+        let registrations = std::mem::take(self.registrations.get_mut().unwrap());
+        for registration in registrations {
+            registration.cancel();
+        }
+        // Dropping life marks the native cache dead and destroys it after all
+        // Rust owner-cell callbacks have been detached.
     }
 }
 impl<P> Drop for StrongLruCache<P> {

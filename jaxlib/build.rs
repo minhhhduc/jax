@@ -4,16 +4,107 @@ use std::fs;
 use std::path::PathBuf;
 use std::process::Command;
 
+fn copy_dir(source: &std::path::Path, destination: &std::path::Path) {
+    fs::create_dir_all(destination).expect("create dependency copy");
+    for entry in fs::read_dir(source).expect("read dependency source") {
+        let entry = entry.expect("read dependency entry");
+        let source_path = entry.path();
+        let destination_path = destination.join(entry.file_name());
+        if source_path.is_dir() {
+            copy_dir(&source_path, &destination_path);
+        } else {
+            fs::copy(&source_path, &destination_path).expect("copy dependency file");
+        }
+    }
+}
+
+fn find_abseil_source(manifest: &std::path::Path) -> PathBuf {
+    if let Some(path) = env::var_os("JAXLIB_ABSEIL_SOURCE") {
+        return PathBuf::from(path);
+    }
+    let mut current = manifest;
+    loop {
+        let candidate = current
+            .join(".gitnexus")
+            .join("native-deps")
+            .join("abseil-cpp-20260526.0");
+        if candidate.join("absl").is_dir() {
+            return candidate;
+        }
+        current = current.parent().expect("find workspace root");
+    }
+}
+
+fn patch_abseil(copy: &std::path::Path, workspace: &std::path::Path) {
+    let btree = copy.join("absl/container/internal/btree.h");
+    let mut btree_text = fs::read_to_string(&btree).expect("read btree header");
+    let btree_old = "using iterator = std::conditional_t<\n      is_map_container::value,\n      btree_iterator<normal_node, normal_reference, normal_pointer>,\n      btree_iterator<normal_node, const_reference, const_pointer>>;";
+    let btree_new =
+        "using iterator =\n      btree_iterator<normal_node, normal_reference, normal_pointer>;";
+    if btree_text.contains(btree_old) {
+        btree_text = btree_text.replace(btree_old, btree_new);
+        fs::write(&btree, btree_text).expect("patch btree header");
+    }
+    let raw_hash = copy.join("absl/container/internal/raw_hash_set.h");
+    let mut raw_text = fs::read_to_string(&raw_hash).expect("read raw hash header");
+    let raw_old = "#ifdef __BMI2__\n#include <bmi2intrin.h>\n#endif  // __BMI2__";
+    let raw_new = "#if defined(__i386__) || defined(__x86_64__)\n#include <immintrin.h>\n#endif";
+    if raw_text.contains(raw_old) {
+        raw_text = raw_text.replace(raw_old, raw_new);
+        fs::write(&raw_hash, raw_text).expect("patch raw hash header");
+    }
+    println!(
+        "cargo:rerun-if-changed={}",
+        workspace
+            .join("jax")
+            .join("third_party")
+            .join("absl")
+            .join("btree.patch")
+            .display()
+    );
+    println!(
+        "cargo:rerun-if-changed={}",
+        workspace
+            .join("jax")
+            .join("third_party")
+            .join("absl")
+            .join("raw_hash_set.patch")
+            .display()
+    );
+}
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let source_dir = manifest.join("native").join("config");
+    let workspace = find_abseil_source(&manifest)
+        .parent()
+        .and_then(|p| p.parent())
+        .and_then(|p| p.parent())
+        .expect("workspace root")
+        .to_path_buf();
     let cache_dir = manifest.join("native").join("cache");
+    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
+    let abseil_source = find_abseil_source(&manifest);
+    let abseil_copy = out_dir.join("abseil-cpp");
+    if !abseil_copy.join("absl").is_dir() {
+        copy_dir(&abseil_source, &abseil_copy);
+    }
+    patch_abseil(&abseil_copy, &workspace);
     let sources = [
         source_dir.join("config_core.cc"),
         source_dir.join("config_c_api.cc"),
         cache_dir.join("cache_core.cc"),
         cache_dir.join("weak_cache_core.cc"),
         cache_dir.join("cache_c_api.cc"),
+        abseil_copy
+            .join("absl")
+            .join("hash")
+            .join("internal")
+            .join("city.cc"),
+        abseil_copy
+            .join("absl")
+            .join("hash")
+            .join("internal")
+            .join("hash.cc"),
     ];
     for source in &sources {
         println!("cargo:rerun-if-changed={}", source.display());
@@ -37,7 +128,6 @@ fn main() {
             },
         )
     });
-    let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS");
     let library_name = match target_os.as_str() {
         "windows" => "config_native.dll",
@@ -53,7 +143,9 @@ fn main() {
         .arg("-I")
         .arg(&source_dir)
         .arg("-I")
-        .arg(&cache_dir);
+        .arg(&cache_dir)
+        .arg("-I")
+        .arg(abseil_copy.to_str().expect("abseil path"));
     if target_os != "windows" {
         command.arg("-fPIC");
     } else {

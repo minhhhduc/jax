@@ -44,7 +44,7 @@ struct WeakHandle {
                                     callbacks.equal, callbacks.value_retain,
                                     callbacks.value_release, callbacks.compute,
                                     callbacks.key_hash, callbacks.weak_hash,
-                                    callbacks.object_equal,
+                                    callbacks.weak_equal, callbacks.object_equal,
                                     callbacks.object_retain,
                                     callbacks.object_release,
                                     callbacks.compute_key},
@@ -57,7 +57,8 @@ struct Handle {
       : cache(jax::cache::Callbacks{callbacks.user, callbacks.hash,
                                     callbacks.equal, callbacks.value_retain,
                                     callbacks.value_release, callbacks.compute,
-                                    callbacks.key_hash, nullptr, callbacks.object_equal,
+                                    callbacks.key_hash, nullptr, nullptr,
+                                    callbacks.object_equal,
                                     callbacks.object_retain, callbacks.object_release,
                                     callbacks.compute_key},
               maxsize, num_shards) {}
@@ -265,14 +266,17 @@ int LookupWeak(void* raw, const JaxCacheKeyView* key,
 
 int InsertWeak(void* raw, const JaxCacheKeyView* key,
                const void* const* weak_keys, size_t weak_keys_len,
-               void* value) noexcept {
+               void* value, int* out_inserted) noexcept {
   try {
-    if (raw == nullptr || key == nullptr || value == nullptr) {
+    if (raw == nullptr || key == nullptr || value == nullptr ||
+        out_inserted == nullptr) {
       SetError("invalid weak cache insertion argument");
       return JAX_CACHE_INVALID_ARGUMENT;
     }
+    bool inserted = false;
     static_cast<WeakHandle*>(raw)->cache.Insert(
-        ConvertKey(*key), weak_keys, weak_keys_len, value);
+        ConvertKey(*key), weak_keys, weak_keys_len, value, &inserted);
+    *out_inserted = inserted ? 1 : 0;
     return JAX_CACHE_OK;
   } catch (const jax::cache::CallbackError& error) {
     SetError(error); return JAX_CACHE_CALLBACK_ERROR;
@@ -285,14 +289,17 @@ int InsertWeak(void* raw, const JaxCacheKeyView* key,
 
 int CallWeak(void* raw, const JaxCacheKeyView* key,
              const void* const* weak_keys, size_t weak_keys_len,
-             void** out_value) noexcept {
+             void** out_value, int* out_inserted) noexcept {
   try {
-    if (raw == nullptr || key == nullptr || out_value == nullptr) {
+    if (raw == nullptr || key == nullptr || out_value == nullptr ||
+        out_inserted == nullptr) {
       SetError("invalid weak cache call argument");
       return JAX_CACHE_INVALID_ARGUMENT;
     }
+    bool inserted = false;
     *out_value = static_cast<WeakHandle*>(raw)->cache.Call(
-        ConvertKey(*key), weak_keys, weak_keys_len);
+        ConvertKey(*key), weak_keys, weak_keys_len, &inserted);
+    *out_inserted = inserted ? 1 : 0;
     return JAX_CACHE_OK;
   } catch (const jax::cache::CallbackError& error) {
     SetError(error); return JAX_CACHE_CALLBACK_ERROR;
@@ -355,7 +362,7 @@ int Info(void* raw, JaxCacheInfo* out_info) noexcept {
   }
 }
 
-const JaxCacheApi kApi = {sizeof(JaxCacheApi), 0, 4, &CreateStrong, &Destroy,
+const JaxCacheApi kApi = {sizeof(JaxCacheApi), 0, 6, &CreateStrong, &Destroy,
                           &Lookup, &Insert, &Call, &LookupKey, &InsertKey,
                           &CallKey, &CreateWeak, &DestroyWeak, &LookupWeak,
                           &InsertWeak, &CallWeak, &ExpireWeak, &Clear, &Info,

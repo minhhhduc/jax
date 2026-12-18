@@ -12,6 +12,7 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 ==============================================================================*/
 
 #include "weak_cache_core.h"
+#include "absl/hash/hash.h"
 
 #include <algorithm>
 #include <limits>
@@ -19,6 +20,47 @@ WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
 #include <utility>
 
 namespace jax::cache {
+namespace {
+struct WeakHashSequence {
+  const std::vector<uint64_t>& values;
+  template <typename H>
+  friend H AbslHashValue(H hash_state, const WeakHashSequence& sequence) {
+    for (uint64_t value : sequence.values) {
+      hash_state = H::combine(std::move(hash_state), value);
+    }
+    return hash_state;
+  }
+};
+}  // namespace
+
+size_t WeakKeyHash::operator()(const PointerWeakKey& key) const {
+  return static_cast<size_t>(key.hash);
+}
+
+bool WeakKeyEqual::operator()(const WeakKey& left,
+                              const WeakKey& right) const {
+  if (left.hash != right.hash || left.tokens.size() != right.tokens.size()) {
+    return false;
+  }
+  for (size_t i = 0; i < left.tokens.size(); ++i) {
+    if (callbacks.weak_equal == nullptr) {
+      throw CallbackError("weak cache equality callback is null");
+    }
+    int equal = 0;
+    if (callbacks.weak_equal(callbacks.user, left.tokens[i], right.tokens[i],
+                             &equal) != 0) {
+      throw CallbackError("weak cache equality callback failed");
+    }
+    if (!equal) return false;
+  }
+  return true;
+}
+
+bool WeakKeyEqual::operator()(const WeakKey& left,
+                              const PointerWeakKey& right) const {
+  return left.hash == right.hash && left.tokens == right.key->tokens;
+}
+
 namespace {
 struct RetainedValue {
   Callbacks callbacks;
@@ -46,14 +88,16 @@ WeakCache::WeakCache(Callbacks callbacks, int64_t maxsize, size_t num_shards)
     : callbacks_(callbacks), maxsize_(maxsize), num_shards_(num_shards) {
   if (num_shards == 0) throw std::invalid_argument("num_shards must be positive");
   if (callbacks_.weak_hash == nullptr || callbacks_.key_hash == nullptr ||
-      callbacks_.object_retain == nullptr || callbacks_.object_release == nullptr ||
+      callbacks_.weak_equal == nullptr || callbacks_.object_retain == nullptr ||
+      callbacks_.object_release == nullptr ||
       callbacks_.value_retain == nullptr || callbacks_.value_release == nullptr) {
     throw std::invalid_argument("weak cache callback is null");
   }
   StrongKey::SafeEqual equal{callbacks_};
+  WeakKeyEqual weak_equal{callbacks_};
   shards_.reserve(num_shards_);
   for (size_t i = 0; i < num_shards_; ++i) {
-    shards_.push_back(std::make_unique<Shard>(equal));
+    shards_.push_back(std::make_unique<Shard>(equal, weak_equal));
   }
 }
 
@@ -72,10 +116,17 @@ WeakKey WeakCache::MakeWeakKey(const void* const* weak_keys,
     }
     key.tokens.push_back(const_cast<void*>(weak_keys[i]));
   }
-  if (callbacks_.weak_hash(callbacks_.user, weak_keys, weak_keys_len,
-                           &key.hash) != 0) {
-    throw CallbackError("weak cache key hash callback failed");
+  std::vector<uint64_t> item_hashes;
+  item_hashes.reserve(weak_keys_len);
+  for (size_t i = 0; i < weak_keys_len; ++i) {
+    uint64_t item_hash = 0;
+    const void* item = weak_keys[i];
+    if (callbacks_.weak_hash(callbacks_.user, &item, 1, &item_hash) != 0) {
+      throw CallbackError("weak cache key hash callback failed");
+    }
+    item_hashes.push_back(item_hash);
   }
+  key.hash = absl::HashOf(WeakHashSequence{item_hashes});
   return key;
 }
 
@@ -127,7 +178,8 @@ void WeakCache::RemoveEntry(Shard& shard, const EntryPtr& entry) {
   entry->completion.notify_all();
   Unregister(shard, entry.get());
   Unlink(shard, entry.get());
-  auto bucket_it = shard.buckets.find(entry->weak_key);
+  auto bucket_it = shard.buckets.find(
+      PointerWeakKey{&entry->weak_key, entry->weak_key.hash});
   if (bucket_it == shard.buckets.end()) return;
   auto& bucket = bucket_it->second;
   auto inner_it = bucket->entries.find(StrongKey::ObjectPointerKey{
@@ -146,10 +198,13 @@ WeakCache::EntryPtr WeakCache::FindEntry(Shard& shard, const WeakKey& weak_key,
 }
 
 WeakCache::EntryPtr WeakCache::EvictLeastRecentlyUsed(Shard& shard) {
-  WeakCacheEntry* entry = shard.lru_head.prev == &shard.lru_head ? nullptr : shard.lru_head.prev->prev->next;
+  WeakCacheEntry* entry = shard.lru_head.prev == &shard.lru_head
+                             ? nullptr
+                             : shard.lru_head.prev->prev->next;
   if (entry == nullptr) return {};
   EntryPtr retired;
-  auto outer = shard.buckets.find(entry->weak_key);
+  auto outer = shard.buckets.find(
+      PointerWeakKey{&entry->weak_key, entry->weak_key.hash});
   if (outer != shard.buckets.end() && outer->second != nullptr) {
     auto inner = outer->second->entries.find(StrongKey::ObjectPointerKey{
         entry->strong_key.object_parts(), entry->strong_key.hash()});
@@ -163,8 +218,9 @@ WeakCache::EntryPtr WeakCache::EvictLeastRecentlyUsed(Shard& shard) {
 
 void WeakCache::Insert(const JaxCacheKeyView& view,
                        const void* const* weak_keys, size_t weak_keys_len,
-                       void* value) {
+                       void* value, bool* inserted) {
   if (value == nullptr) throw std::invalid_argument("cache value is null");
+  if (inserted != nullptr) *inserted = false;
   WeakKey weak_key = MakeWeakKey(weak_keys, weak_keys_len);
   StrongKey strong_key = MakeStrongKey(view);
   size_t shard_index = ShardIndex(weak_key);
@@ -180,18 +236,19 @@ void WeakCache::Insert(const JaxCacheKeyView& view,
     BucketPtr bucket;
     if (outer == shard.buckets.end()) {
       bucket = std::make_shared<Bucket>(StrongKey::SafeEqual{callbacks_});
-      auto inserted = shard.buckets.try_emplace(weak_key, bucket);
-      bucket = inserted.first->second;
+      auto inserted_bucket = shard.buckets.try_emplace(weak_key, bucket);
+      bucket = inserted_bucket.first->second;
     } else {
       bucket = outer->second;
     }
-    EntryPtr fresh = std::make_shared<WeakCacheEntry>(
-        this, weak_key, strong_key);
-    auto [inner, inserted] = bucket->entries.try_emplace(strong_key, fresh);
+    EntryPtr fresh =
+        std::make_shared<WeakCacheEntry>(this, weak_key, strong_key);
+    auto [inner, inserted_entry] = bucket->entries.try_emplace(strong_key, fresh);
     EntryPtr entry;
-    if (inserted) {
+    if (inserted_entry) {
       entry = std::move(fresh);
       entry->value = value;
+      if (inserted != nullptr) *inserted = true;
       Register(shard, entry.get());
       if (maxsize_ > 0) PushFront(shard, entry.get());
     } else {
@@ -232,7 +289,9 @@ void* WeakCache::Lookup(const JaxCacheKeyView& view,
 }
 
 void* WeakCache::Call(const JaxCacheKeyView& view,
-                      const void* const* weak_keys, size_t weak_keys_len) {
+                      const void* const* weak_keys, size_t weak_keys_len,
+                      bool* inserted) {
+  if (inserted != nullptr) *inserted = false;
   WeakKey weak_key = MakeWeakKey(weak_keys, weak_keys_len);
   StrongKey strong_key = MakeStrongKey(view);
   Shard& shard = *shards_[ShardIndex(weak_key)];
@@ -249,8 +308,8 @@ void* WeakCache::Call(const JaxCacheKeyView& view,
     } else {
       bucket = outer->second;
     }
-    auto [inner, inserted] = bucket->entries.try_emplace(strong_key, nullptr);
-    if (inserted) {
+    auto [inner, inserted_entry] = bucket->entries.try_emplace(strong_key, nullptr);
+    if (inserted_entry) {
       entry = std::make_shared<WeakCacheEntry>(this, weak_key, strong_key);
       entry->completed = false;
       entry->thread_id = std::this_thread::get_id();
@@ -258,6 +317,7 @@ void* WeakCache::Call(const JaxCacheKeyView& view,
       Register(shard, entry.get());
       if (maxsize_ > 0) PushFront(shard, entry.get());
       owner = true;
+      if (inserted != nullptr) *inserted = true;
       ++shard.misses;
     } else {
       entry = inner->second;
@@ -275,7 +335,7 @@ void* WeakCache::Call(const JaxCacheKeyView& view,
         return entry->value;
       }
       lock.unlock();
-      return Call(view, weak_keys, weak_keys_len);
+      return Call(view, weak_keys, weak_keys_len, inserted);
     }
   }
   if (!owner) throw std::logic_error("weak cache call lost owner");
@@ -314,6 +374,7 @@ void* WeakCache::Call(const JaxCacheKeyView& view,
   }
   return produced;
 }
+
 void WeakCache::Expire(void* weak_token) {
   if (weak_token == nullptr) throw std::invalid_argument("weak cache token is null");
   std::vector<EntryPtr> retired;
@@ -324,7 +385,8 @@ void WeakCache::Expire(void* weak_token) {
     if (reverse == shard.reverse.end()) continue;
     std::vector<WeakCacheEntry*> entries(reverse->second.begin(), reverse->second.end());
     for (WeakCacheEntry* raw : entries) {
-      auto outer = shard.buckets.find(raw->weak_key);
+      auto outer = shard.buckets.find(
+          PointerWeakKey{&raw->weak_key, raw->weak_key.hash});
       if (outer == shard.buckets.end() || outer->second == nullptr) continue;
       auto inner = outer->second->entries.find(StrongKey::ObjectPointerKey{
           raw->strong_key.object_parts(), raw->strong_key.hash()});
