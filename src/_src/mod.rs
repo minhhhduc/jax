@@ -5,6 +5,7 @@ pub mod ad_util;
 pub mod api_util;
 pub mod clusters;
 pub mod compilation_cache_interface;
+pub mod compiler;
 pub mod config;
 pub mod core;
 pub mod custom_api_util;
