@@ -2278,7 +2278,7 @@ fn native_compiler_memory_runtime_states_preserve_flags_and_order() {
         ),
         (
             "jax_dump_ir_modes",
-            "Comma-delimited modes in which to dump IR. Can be 'stablehlo', 'jaxpr', 'jaxpr_html', or 'eqn_count_pprof' for jaxpr equation count pprof profile.",
+            "Comma-delimited modes in which to dump IR. Can be 'stablehlo' (the default), 'jaxpr', 'jaxpr_html', or 'eqn_count_pprof' for jaxpr equation count pprof profile.",
         ),
         (
             "jax_pallas_verbose_errors",
