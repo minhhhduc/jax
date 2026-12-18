@@ -48,4 +48,10 @@ fn fft_ifft_and_rfft_irfft_round_trip() {
 
     assert_eq!(fft::fftfreq(4, 0.25), vec![0.0, 1.0, -2.0, -1.0]);
     assert_eq!(fft::rfftfreq(4, 0.25), vec![0.0, 1.0, 2.0]);
+
+    let odd = arr_f32(vec![0.0, 1.0, 2.0, -2.0, -1.0]);
+    let shifted = fft::fftshift(&odd).unwrap();
+    assert_eq!(data_f32(&shifted), vec![-2.0, -1.0, 0.0, 1.0, 2.0]);
+    let unshifted = fft::ifftshift(&shifted).unwrap();
+    assert_eq!(data_f32(&unshifted), vec![0.0, 1.0, 2.0, -2.0, -1.0]);
 }

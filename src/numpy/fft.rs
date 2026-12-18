@@ -169,3 +169,32 @@ pub fn rfftfreq(n: usize, d: f64) -> Vec<f64> {
     let val = 1.0 / (n as f64 * d);
     (0..=(n / 2)).map(|k| k as f64 * val).collect()
 }
+
+fn rotate_1d(a: &CoreIrValue, shift: usize) -> Result<CoreIrValue, CoreIrError> {
+    let h = host(a)?;
+    if h.shape().len() != 1 {
+        return Err(value_error("fftshift/ifftshift currently support 1-D arrays"));
+    }
+    let mut nums = storage_to_nums(h.storage());
+    let len = nums.len();
+    if len > 0 {
+        let s = shift % len;
+        nums.rotate_right(s);
+    }
+    Ok(Arc::new(
+        HostArray::from_storage(vec![len], nums_to_storage(&nums, h.dtype()))
+            .expect("shift result shape matches buffer"),
+    ) as CoreIrValue)
+}
+
+/// `jax.numpy.fft.fftshift` (1-D host array).
+pub fn fftshift(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let len = host(a)?.shape()[0];
+    rotate_1d(a, len / 2)
+}
+
+/// `jax.numpy.fft.ifftshift` (1-D host array).
+pub fn ifftshift(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let len = host(a)?.shape()[0];
+    rotate_1d(a, (len + 1) / 2)
+}
