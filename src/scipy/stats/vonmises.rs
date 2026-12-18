@@ -1,0 +1,46 @@
+//! `jax._src.scipy.stats.vonmises` (density).
+//!
+//! The source calls `lax.bessel_i0e`; at this layer the translated reference
+//! kernel from `jax.scipy.special` is the same exponentially scaled Bessel
+//! function.
+
+use std::sync::Arc;
+
+use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::host_array::{HostArray, HostScalar};
+use crate::numpy::lax_numpy as jnp;
+use crate::scipy::special;
+
+fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
+    Ok(
+        Arc::new(HostArray::scalar(HostScalar::F32(value)).map_err(|error| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                error.to_string(),
+            ))
+        })?) as CoreIrValue,
+    )
+}
+
+fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, CoreIrError> {
+    jnp::astype(&scalar(value)?, dtype)
+}
+
+/// `vonmises.logpdf`.
+pub fn logpdf(x: &CoreIrValue, kappa: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let dtype = crate::_src::lax::eval::value_as_host_array(x)?.dtype();
+    let zero = typed(0.0, dtype)?;
+    let valid = jnp::greater_equal(kappa, &zero)?;
+    let linear = jnp::multiply(kappa, &jnp::subtract(&jnp::cos(x)?, &jnp::sign(kappa)?)?)?;
+    let normalizer = jnp::add(
+        &typed((2.0 * std::f32::consts::PI).ln(), dtype)?,
+        &jnp::log(&special::bessel_i0e(kappa)?)?,
+    )?;
+    let log_probs = jnp::subtract(&linear, &normalizer)?;
+    jnp::where_(&valid, &log_probs, &typed(f32::NAN, dtype)?)
+}
+
+/// `vonmises.pdf`.
+pub fn pdf(x: &CoreIrValue, kappa: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    jnp::exp(&logpdf(x, kappa)?)
+}

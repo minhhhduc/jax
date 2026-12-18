@@ -20,3 +20,4 @@ pub mod poisson;
 pub mod t;
 pub mod truncnorm;
 pub mod uniform;
+pub mod vonmises;

@@ -8,7 +8,7 @@ use jax::_src::host_array::{HostArray, HostStorage};
 use jax::_src::{abstract_arrays, dtypes::DtypeConfig};
 use jax::scipy::stats::{
     bernoulli, beta, betabinom, binom, cauchy, chi2, expon, gamma, geom, gumbel_l, gumbel_r,
-    laplace, logistic, nbinom, norm, pareto, poisson, t, truncnorm, uniform,
+    laplace, logistic, nbinom, norm, pareto, poisson, t, truncnorm, uniform, vonmises,
 };
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
@@ -845,4 +845,27 @@ fn betabinom_pmf_matches_uniform_special_case() {
         f32_data(&betabinom::pmf(&arr(vec![1.0, 0.0]), &n, &a, &b, &scalar(1.0)).unwrap());
     close(shifted[0], 1.0 / 3.0, 1e-6);
     assert_eq!(shifted[1], 0.0);
+}
+
+#[test]
+fn vonmises_density_matches_reference_values() {
+    let x = arr(vec![0.0, 1.0]);
+
+    // kappa = 0 is uniform on the circle.
+    let uniform_logpdf = f32_data(&vonmises::logpdf(&x, &scalar(0.0)).unwrap());
+    close(uniform_logpdf[0], -(std::f32::consts::TAU).ln(), 1e-6);
+    close(uniform_logpdf[1], -(std::f32::consts::TAU).ln(), 1e-6);
+    let uniform_pdf = f32_data(&vonmises::pdf(&x, &scalar(0.0)).unwrap());
+    close(uniform_pdf[0], 1.0 / std::f32::consts::TAU, 1e-6);
+
+    // kappa = 1, x = 0: -log(2*pi) - log(i0e(1)).
+    let logpdf = f32_data(&vonmises::logpdf(&x, &scalar(1.0)).unwrap());
+    let expected = -(std::f32::consts::TAU).ln() - (0.465_759_6_f32).ln();
+    close(logpdf[0], expected, 1e-5);
+    let pdf = f32_data(&vonmises::pdf(&x, &scalar(1.0)).unwrap());
+    close(pdf[0], expected.exp(), 1e-6);
+
+    // Negative concentration is invalid.
+    let invalid = f32_data(&vonmises::logpdf(&x, &scalar(-1.0)).unwrap());
+    assert!(invalid.iter().all(|value| value.is_nan()));
 }
