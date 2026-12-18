@@ -153,3 +153,79 @@ fn invalid_keys_are_rejected() {
     );
     assert_eq!(jax::random::base_arr_shape_to_keys_shape(&[5]), None);
 }
+
+#[test]
+fn randint_matches_recorded_reference_values() {
+    // jax/tests/random_test.py::testPRNGValues (threefry_partitionable=False),
+    // random.randint(key(0), (3, 3), 0, 8, dtype='int32').
+    let values =
+        jax::random::randint(&key(0), 0, 8, &[3, 3], jax::_src::dtypes::DType::Int32).unwrap();
+    let host = (&*values as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    match host.storage() {
+        HostStorage::I32(values) => assert_eq!(values, &vec![2, 1, 3, 6, 1, 5, 6, 3, 4]),
+        other => panic!("expected i32 storage, got {other:?}"),
+    }
+
+    // Degenerate span returns minval; non-power-of-two spans stay in range.
+    let constant =
+        jax::random::randint(&key(0), 3, 3, &[4], jax::_src::dtypes::DType::Int32).unwrap();
+    let host = (&*constant as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .unwrap();
+    match host.storage() {
+        HostStorage::I32(values) => assert_eq!(values, &vec![3, 3, 3, 3]),
+        other => panic!("expected i32 storage, got {other:?}"),
+    }
+    let bounded =
+        jax::random::randint(&key(0), 0, 10, &[16], jax::_src::dtypes::DType::Int32).unwrap();
+    let host = (&*bounded as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    match host.storage() {
+        HostStorage::I32(values) => assert!(values.iter().all(|&v| (0..10).contains(&v))),
+        other => panic!("expected i32 storage, got {other:?}"),
+    }
+
+    // Non-integer dtype is rejected.
+    let error =
+        jax::random::randint(&key(0), 0, 2, &[1], jax::_src::dtypes::DType::Float32).unwrap_err();
+    match error {
+        CoreIrError::Source(error) => assert_eq!(error.class(), SourceErrorClass::TypeError),
+        other => panic!("unexpected error {other:?}"),
+    }
+}
+
+#[test]
+fn uniform_uses_legacy_mantissa_scaling() {
+    let shape = [5usize];
+    let samples =
+        jax::random::uniform(&key(0), 0.0, 1.0, &shape, jax::_src::dtypes::DType::Float32).unwrap();
+    let host = (&*samples as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let f32_values = match host.storage() {
+        HostStorage::F32(values) => values.clone(),
+        other => panic!("expected f32 storage, got {other:?}"),
+    };
+
+    // Recompute the documented legacy transform from the raw bit stream:
+    // bitcast((bits >> (32 - 23)) | 0x3f800000) - 1, clamped to [minval, max).
+    let raw = jax::random::random_bits(&key(0), 32, &shape).unwrap();
+    for (&raw_bits, &value) in u32_data(&raw).iter().zip(f32_values.iter()) {
+        let expected = f32::from_bits((raw_bits >> 9) | 0x3f80_0000) - 1.0;
+        assert!((value - f64::max(0.0, expected as f64) as f32).abs() <= 1e-7);
+        assert!((0.0..1.0).contains(&value));
+    }
+
+    // Bounds are applied after scaling.
+    let bounded =
+        jax::random::uniform(&key(3), 5.0, 6.0, &[4], jax::_src::dtypes::DType::Float32).unwrap();
+    let host = (&*bounded as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    match host.storage() {
+        HostStorage::F32(values) => assert!(values.iter().all(|&v| (5.0..6.0).contains(&v))),
+        other => panic!("expected f32 storage, got {other:?}"),
+    }
+
+    let error =
+        jax::random::uniform(&key(0), 0.0, 1.0, &[1], jax::_src::dtypes::DType::Int32).unwrap_err();
+    match error {
+        CoreIrError::Source(error) => assert_eq!(error.class(), SourceErrorClass::TypeError),
+        other => panic!("unexpected error {other:?}"),
+    }
+}

@@ -12,7 +12,10 @@
 //! This is an explicit representation seam, not a silent fallback: values that
 //! are not `uint32[... , 2]` are rejected as invalid keys.
 
+pub mod core;
 pub mod threefry2x32;
+
+pub use core::{randint, uniform};
 
 use std::sync::Arc;
 
