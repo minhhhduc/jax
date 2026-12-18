@@ -7,6 +7,7 @@ pub mod extend;
 pub mod macros;
 pub mod monitoring;
 pub mod numpy;
+pub mod random;
 pub mod scipy;
 pub mod tree;
 pub mod tree_util;
