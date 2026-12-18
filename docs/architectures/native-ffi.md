@@ -72,6 +72,29 @@ loader and native error transport have bounded independent acceptance.
 Refer to the implementation reports and reviews in
 `docs/migration/` for the exact checks and current findings.
 
+## Linux/WSL2 real CPU PJRT plugin (2026-12-19)
+
+Under the updated Q-04 decision (Option 2: Linux/WSL2 CPU first), the unchanged
+upstream XLA target `//xla/pjrt/c:pjrt_c_api_cpu_plugin.so` was built in WSL2
+Ubuntu with Bazel 8.8.2 (`--config=linux_cpu --jobs=3 --local_ram_resources=4800
+--strip=always`), completing all 13,139 actions with zero edits to XLA sources.
+
+- Artifact: `/root/pjrt_c_api_cpu_plugin.so` (215 MB stripped ELF x86-64).
+- SHA-256: `e2a2fbdd3ba5a5a2319e959f1794452968f0a62befcab5bdcbede1a5fdf71243`.
+- Dynamic closure (`ldd`): `linux-vdso.so.1`, `librt.so.1`, `libm.so.6`,
+  `libdl.so.2`, `libpthread.so.0`, `libc.so.6`, `ld-linux-x86-64.so.2` (zero
+  `libpython` or `libstdc++`; `libc++` is statically linked).
+- Export table (`nm -D`): only `GetPjrtApi@@VERS_1.0`.
+- Smoke test (using `jaxlib/native/xla/pjrt/c/pjrt_c_api.h`):
+  `struct_size=1144` (matches header `1144`), PJRT version `0.118`,
+  `PJRT_Plugin_Initialize` ok, `PJRT_Client_Create` ok, platform `cpu`,
+  devices `4`, `PJRT_Client_Destroy` ok, exit code `0`.
+- Teardown note: calling `dlclose()` on the plugin triggered a segmentation
+  fault during static destructor teardown; keep the loaded CPU plugin pinned
+  for the process lifetime (matching JAX's plugin-lease model).
+- Cleanup: `/root/xla-build` and `/root/.cache/bazel` were removed immediately
+  after verification, reclaiming ~21 GB (WSL2 `/` back to 5.1 GB used).
+
 Loading is explicitly unsafe for a trusted native library. Prefix validation
 checks sizes and copies initialized scalar fields; it does not prove later
 function slots are physically readable or callable. The error adapter has a
