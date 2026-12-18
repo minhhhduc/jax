@@ -7,8 +7,8 @@ use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
 use jax::_src::{abstract_arrays, dtypes::DtypeConfig};
 use jax::scipy::stats::{
-    bernoulli, beta, binom, cauchy, chi2, expon, gamma, gumbel_l, gumbel_r, laplace, logistic,
-    norm, poisson, t, uniform,
+    bernoulli, beta, binom, cauchy, chi2, expon, gamma, geom, gumbel_l, gumbel_r, laplace,
+    logistic, norm, pareto, poisson, t, uniform,
 };
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
@@ -700,5 +700,60 @@ fn gumbel_l_distribution_matches_reference_values() {
     let ppf = f32_data(&gumbel_l::ppf(&scalar(0.5), &loc, &scale).unwrap())[0];
     close(ppf, -0.366_512_9, 1e-5);
     let invalid = f32_data(&gumbel_l::ppf(&arr(vec![0.0, 1.0, f32::NAN]), &loc, &scale).unwrap());
+    assert!(invalid.iter().all(|value| value.is_nan()));
+}
+
+#[test]
+fn geom_pmf_matches_reference_values() {
+    let p = scalar(0.5);
+    let loc = scalar(0.0);
+    let k = arr(vec![1.0, 2.0, 0.0, 1.5]);
+    let pmf = f32_data(&geom::pmf(&k, &p, &loc).unwrap());
+    close(pmf[0], 0.5, 1e-6);
+    close(pmf[1], 0.25, 1e-6);
+    assert_eq!(pmf[2], 0.0);
+    assert_eq!(pmf[3], 0.0);
+    let logpmf = f32_data(&geom::logpmf(&k, &p, &loc).unwrap());
+    close(logpmf[0], 0.5_f32.ln(), 1e-6);
+    assert_eq!(logpmf[2], f32::NEG_INFINITY);
+
+    // loc shifts the support.
+    let shifted = f32_data(&geom::pmf(&arr(vec![2.0, 1.0]), &p, &scalar(1.0)).unwrap());
+    close(shifted[0], 0.5, 1e-6);
+    assert_eq!(shifted[1], 0.0);
+}
+
+#[test]
+fn pareto_distribution_matches_reference_values() {
+    let b = scalar(1.0);
+    let loc = scalar(0.0);
+    let scale = scalar(1.0);
+    let x = arr(vec![2.0, 0.5]);
+
+    let logpdf = f32_data(&pareto::logpdf(&x, &b, &loc, &scale).unwrap());
+    close(logpdf[0], 0.25_f32.ln(), 1e-6);
+    assert_eq!(logpdf[1], f32::NEG_INFINITY);
+    let pdf = f32_data(&pareto::pdf(&x, &b, &loc, &scale).unwrap());
+    close(pdf[0], 0.25, 1e-6);
+    assert_eq!(pdf[1], 0.0);
+
+    let cdf = f32_data(&pareto::cdf(&x, &b, &loc, &scale).unwrap());
+    close(cdf[0], 0.5, 1e-6);
+    assert_eq!(cdf[1], 0.0);
+    let logcdf = f32_data(&pareto::logcdf(&x, &b, &loc, &scale).unwrap());
+    close(logcdf[0], 0.5_f32.ln(), 1e-6);
+    assert_eq!(logcdf[1], f32::NEG_INFINITY);
+
+    let sf = f32_data(&pareto::sf(&x, &b, &loc, &scale).unwrap());
+    close(sf[0], 0.5, 1e-6);
+    assert_eq!(sf[1], 1.0);
+    let logsf = f32_data(&pareto::logsf(&x, &b, &loc, &scale).unwrap());
+    close(logsf[0], 0.5_f32.ln(), 1e-6);
+    assert_eq!(logsf[1], 0.0);
+
+    let ppf = f32_data(&pareto::ppf(&scalar(0.5), &b, &loc, &scale).unwrap())[0];
+    close(ppf, 2.0, 1e-5);
+    let invalid =
+        f32_data(&pareto::ppf(&arr(vec![-0.1, 1.5, f32::NAN]), &b, &loc, &scale).unwrap());
     assert!(invalid.iter().all(|value| value.is_nan()));
 }
