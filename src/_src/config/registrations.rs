@@ -1,4 +1,8 @@
 use super::*;
+use indexmap::IndexMap;
+
+/// Source default from `config.py`.
+pub const DEFAULT_CPU_COLLECTIVES_IMPL: &str = "gloo";
 
 /// The source configuration declarations from `_check_vma` through
 /// `share_binary_between_hosts_timeout_ms`, registered in source order.
@@ -997,7 +1001,7 @@ where
         config,
         "jax_cpu_collectives_implementation",
         vec!["gloo".to_owned(), "mpi".to_owned(), "megascale".to_owned()],
-        Some("gloo".to_owned()),
+        Some(DEFAULT_CPU_COLLECTIVES_IMPL.to_owned()),
         "Cross-process collective implementation used on CPU. Must be one of (\"gloo\", \"mpi\")",
         &lookup,
         OptionalEnumStateOptions::default(),
@@ -1048,7 +1052,12 @@ where
         "jax_dump_ir_to",
         lookup("JAX_DUMP_IR_TO").unwrap_or_default(),
         (),
-        (),
+        IndexMap::from([(
+            String::from("help"),
+            String::from(
+                "Path to which IR(s) emitted by JAX should be dumped as text files.If omitted, JAX will not dump any IR. Supports the special value 'sponge' to pick the path from the environment variable TEST_UNDECLARED_OUTPUTS_DIR. See jax_dump_ir_modes for options governing what is dumped.",
+            ),
+        )]),
     )?;
     let jax_include_debug_info_in_dumps = bool_flag(
         config,
@@ -1056,14 +1065,24 @@ where
         bool_env_from("JAX_INCLUDE_DEBUG_INFO_IN_DUMPS", true, &lookup)
             .map_err(ConfigError::Parse)?,
         (),
-        (),
+        IndexMap::from([(
+            String::from("help"),
+            String::from(
+                "Determine whether or not to keep debug symbols and location information when dumping IR code. By default, debug information will be preserved in the IR dump. To avoid exposing source code and potentially sensitive information, set to false ",
+            ),
+        )]),
     )?;
     let jax_dump_ir_modes = string_flag(
         config,
         "jax_dump_ir_modes",
         lookup("JAX_DUMP_IR_MODES").unwrap_or_else(|| "stablehlo".to_owned()),
         (),
-        (),
+        IndexMap::from([(
+            String::from("help"),
+            String::from(
+                "Comma-delimited modes in which to dump IR. Can be 'stablehlo', 'jaxpr', 'jaxpr_html', or 'eqn_count_pprof' for jaxpr equation count pprof profile.",
+            ),
+        )]),
     )?;
     let jax_ragged_dot_use_ragged_dot_instruction = bool_state(
         config,
@@ -1082,7 +1101,10 @@ where
         "jax_pallas_verbose_errors",
         bool_env_from("JAX_PALLAS_VERBOSE_ERRORS", false, &lookup).map_err(ConfigError::Parse)?,
         (),
-        (),
+        IndexMap::from([(
+            String::from("help"),
+            String::from("If True, print verbose error messages for Pallas kernels."),
+        )]),
     )?;
     let jax_pallas_enable_debug_checks = bool_state(
         config,
