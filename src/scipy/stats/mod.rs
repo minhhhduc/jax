@@ -17,6 +17,7 @@ pub mod gumbel_r;
 pub mod laplace;
 pub mod logistic;
 pub mod multinomial;
+pub mod multivariate_normal;
 pub mod nbinom;
 pub mod norm;
 pub mod pareto;
