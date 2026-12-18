@@ -3006,3 +3006,202 @@ pub fn sort_key_val(
 fn dimension_value(value: isize) -> super::super::core::CoreIrValue {
     Arc::new(num_bigint::BigInt::from(value)) as super::super::core::CoreIrValue
 }
+
+// ---------------------------------------------------------------------------
+// Gather
+// ---------------------------------------------------------------------------
+
+/// Source `GatherDimensionNumbers` (XLA gather dimension numbers).
+#[derive(Clone, Debug, Default)]
+pub struct GatherDimensionNumbers {
+    pub offset_dims: Vec<usize>,
+    pub collapsed_slice_dims: Vec<usize>,
+    pub start_index_map: Vec<usize>,
+    pub operand_batching_dims: Vec<usize>,
+    pub start_indices_batching_dims: Vec<usize>,
+}
+
+/// Source `GatherScatterMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GatherScatterMode {
+    Clip,
+    Fill,
+    Drop,
+    PromiseInBounds,
+}
+
+impl GatherScatterMode {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            Self::Clip => "clip",
+            Self::Fill => "fill",
+            Self::Drop => "drop",
+            Self::PromiseInBounds => "promise_in_bounds",
+        }
+    }
+}
+
+/// `lax.gather`.
+#[allow(clippy::too_many_arguments)]
+pub fn gather(
+    operand: &super::super::core::CoreIrValue,
+    start_indices: &super::super::core::CoreIrValue,
+    dimension_numbers: GatherDimensionNumbers,
+    slice_sizes: &[usize],
+    mode: GatherScatterMode,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let offsets = dimension_numbers.offset_dims.clone();
+    let collapsed = dimension_numbers.collapsed_slice_dims.clone();
+    let start_map = dimension_numbers.start_index_map.clone();
+    let operand_batching = dimension_numbers.operand_batching_dims.clone();
+    let start_batching = dimension_numbers.start_indices_batching_dims.clone();
+    let params = host_params(vec![
+        (
+            "dimension_numbers",
+            Arc::new(super::super::tree_util::PyTreeTuple(vec![
+                usizes(&offsets),
+                usizes(&collapsed),
+                usizes(&start_map),
+                usizes(&operand_batching),
+                usizes(&start_batching),
+            ])) as super::super::core::CoreIrValue,
+        ),
+        ("slice_sizes", usizes(slice_sizes)),
+        (
+            "mode",
+            Arc::new(mode.as_str().to_owned()) as super::super::core::CoreIrValue,
+        ),
+    ]);
+    bind_host(
+        gather_p(),
+        &[operand.clone(), start_indices.clone()],
+        params,
+    )
+}
+
+/// Source `gather_p`.
+pub fn gather_p() -> &'static PrimitiveRef {
+    static GATHER_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("gather");
+        register_single_param_primitive(&primitive, |avals, params| {
+            gather_abstract_eval(avals, params)
+        });
+        PrimitiveRef::new(primitive)
+    });
+    &GATHER_P
+}
+
+pub(crate) fn gather_numbers(
+    params: &super::super::core::JaxprParams,
+) -> Result<GatherDimensionNumbers, SourceError> {
+    use super::super::core::SourceErrorClass;
+    let bad = || {
+        SourceError::new(
+            SourceErrorClass::TypeError,
+            "gather requires dimension_numbers as a 5-tuple",
+        )
+    };
+    let value = read_param(params, "dimension_numbers").ok_or_else(bad)?;
+    let outer = tuple_items(&value).ok_or_else(bad)?;
+    if outer.len() != 5 {
+        return Err(bad());
+    }
+    Ok(GatherDimensionNumbers {
+        offset_dims: read_ints(&outer[0]).ok_or_else(bad)?,
+        collapsed_slice_dims: read_ints(&outer[1]).ok_or_else(bad)?,
+        start_index_map: read_ints(&outer[2]).ok_or_else(bad)?,
+        operand_batching_dims: read_ints(&outer[3]).unwrap_or_default(),
+        start_indices_batching_dims: read_ints(&outer[4]).unwrap_or_default(),
+    })
+}
+
+pub fn gather_abstract_eval(
+    avals: &[&AbstractValueRef],
+    params: &super::super::core::JaxprParams,
+) -> Result<AbstractValueRef, SourceError> {
+    use super::super::core::SourceErrorClass;
+    if avals.len() != 2 {
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "gather requires an operand and start_indices",
+        ));
+    }
+    let operand = operand_comparison(avals[0])?;
+    let indices = operand_comparison(avals[1])?;
+    let numbers = gather_numbers(params)?;
+    let slice_sizes = param_ints(params, "slice_sizes")?.ok_or_else(|| {
+        SourceError::new(SourceErrorClass::TypeError, "gather requires slice_sizes")
+    })?;
+    let operand_rank = operand.shape.len();
+    if indices.shape.is_empty() {
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "gather indices must have rank >= 1",
+        ));
+    }
+    let index_vector_dim = indices.shape.len() - 1;
+    if numbers.start_index_map.len()
+        != indices.shape[index_vector_dim]
+            .to_string()
+            .parse::<usize>()
+            .unwrap_or(0)
+    {
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "Gather op has {} elements in start_index_map and the bound of dimension \
+                 {index_vector_dim} of indices is {}",
+                numbers.start_index_map.len(),
+                indices.shape[index_vector_dim]
+            ),
+        ));
+    }
+    if slice_sizes.len() != operand_rank {
+        return Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "Gather op must have one slice size for every input dimension",
+        ));
+    }
+    for &dim in &numbers.collapsed_slice_dims {
+        if slice_sizes[dim].to_string() != "1" {
+            return Err(SourceError::new(
+                SourceErrorClass::TypeError,
+                "Gather op can only collapse slice dims with bound 1",
+            ));
+        }
+    }
+    // `_gather_shape_computation`: walk the output rank, taking either the next
+    // index dimension or the next non-collapsed slice size.
+    let output_rank = numbers.offset_dims.len() + indices.shape.len() - 1;
+    let mut index_dims = indices.shape[..index_vector_dim].iter().cloned();
+    let batching: Vec<usize> = numbers.operand_batching_dims.clone();
+    let mut slice_dims = slice_sizes
+        .iter()
+        .enumerate()
+        .filter(|(dim, _)| !numbers.collapsed_slice_dims.contains(dim) && !batching.contains(dim))
+        .map(|(_, size)| size.clone());
+    let mut output_shape: Vec<BigInt> = Vec::with_capacity(output_rank);
+    for position in 0..output_rank {
+        if numbers.offset_dims.contains(&position) {
+            output_shape.push(slice_dims.next().ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "gather offset_dims exceed the sliced operand rank",
+                )
+            })?);
+        } else {
+            output_shape.push(index_dims.next().ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "gather output rank exceeds the index dimensions",
+                )
+            })?);
+        }
+    }
+    Ok(shaped_with(
+        &operand,
+        output_shape,
+        operand.dtype,
+        operand.weak_type,
+    ))
+}

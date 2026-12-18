@@ -717,11 +717,52 @@ fn eval_lax_primitive(
                     .collect(),
             ))
         }
-        "reduce" | "reduce_window" | "conv_general_dilated" | "gather" | "scatter" => {
-            Err(provider_error(format!(
-                "{name} has no host execution path; use the native backend"
-            )))
+        "gather" => {
+            require_args(arrays, 2, name)?;
+            let numbers = super::lax::gather_numbers(params).map_err(CoreIrError::Source)?;
+            let slice_sizes = param_ints(params, "slice_sizes")
+                .map_err(CoreIrError::Source)?
+                .ok_or_else(|| provider_error("gather requires slice_sizes"))?;
+            let slice_sizes: Vec<usize> = slice_sizes
+                .iter()
+                .map(|dim| to_usize(dim, "gather slice size"))
+                .collect::<Result<_, _>>()?;
+            let mode = params
+                .read()
+                .expect("JaxprParams lock poisoned")
+                .get("mode")
+                .map(|value| {
+                    let any = &**value as &dyn std::any::Any;
+                    any.downcast_ref::<String>()
+                        .cloned()
+                        .or_else(|| {
+                            any.downcast_ref::<super::lax::GatherScatterMode>()
+                                .map(|mode| mode.as_str().to_owned())
+                        })
+                        .unwrap_or_else(|| "promise_in_bounds".to_owned())
+                })
+                .unwrap_or_else(|| "promise_in_bounds".to_owned());
+            let fill_value = params
+                .read()
+                .expect("JaxprParams lock poisoned")
+                .get("fill_value")
+                .and_then(|value| {
+                    (&**value as &dyn std::any::Any)
+                        .downcast_ref::<HostArray>()
+                        .cloned()
+                });
+            single(host_gather(
+                &arrays[0],
+                &arrays[1],
+                &numbers,
+                &slice_sizes,
+                &mode,
+                fill_value.as_ref(),
+            )?)
         }
+        "reduce" | "reduce_window" | "conv_general_dilated" | "scatter" => Err(provider_error(
+            format!("{name} has no host execution path; use the native backend"),
+        )),
         other => Err(provider_error(format!(
             "primitive {other} is not implemented by the host evaluation provider"
         ))),
@@ -951,4 +992,204 @@ fn host_sort(
         );
     }
     Ok(restored)
+}
+
+/// Host `lax.gather` (empty operand/start batching dims).
+fn host_gather(
+    operand: &HostArray,
+    indices: &HostArray,
+    numbers: &super::lax::GatherDimensionNumbers,
+    slice_sizes: &[usize],
+    mode: &str,
+    fill_value: Option<&HostArray>,
+) -> Result<HostArray, CoreIrError> {
+    if !numbers.operand_batching_dims.is_empty() {
+        return Err(provider_error(
+            "gather with operand_batching_dims is not implemented by the host provider",
+        ));
+    }
+    if !matches!(mode, "promise_in_bounds" | "clip" | "fill") {
+        return Err(provider_error(format!(
+            "gather mode {mode:?} is not implemented by the host provider"
+        )));
+    }
+    let operand_shape = operand.shape().to_vec();
+    let operand_rank = operand_shape.len();
+    let index_shape = indices.shape().to_vec();
+    if index_shape.is_empty() {
+        return Err(provider_error("gather indices must have rank >= 1"));
+    }
+    let index_vector_dim = index_shape.len() - 1;
+    let k = index_shape[index_vector_dim];
+    if k != numbers.start_index_map.len() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            "Gather op start_index_map length must match the index vector dimension",
+        )));
+    }
+    if slice_sizes.len() != operand_rank {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            "Gather op must have one slice size for every input dimension",
+        )));
+    }
+    if numbers
+        .start_index_map
+        .iter()
+        .any(|&dim| dim >= operand_rank)
+    {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            "Invalid start_index_map entry",
+        )));
+    }
+    for &dim in &numbers.collapsed_slice_dims {
+        if dim >= operand_rank || slice_sizes[dim] != 1 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "Gather op can only collapse slice dims with bound 1",
+            )));
+        }
+    }
+    let index_space = &index_shape[..index_vector_dim];
+    let index_count: usize = index_space.iter().product();
+    let index_space_strides = super::super::host_array::row_major_strides(index_space);
+    let operand_strides = super::super::host_array::row_major_strides(&operand_shape);
+
+    // Output shape and the offset mapping, mirroring `_gather_shape_computation`.
+    let output_rank = numbers.offset_dims.len() + index_space.len();
+    let mut output_shape = Vec::with_capacity(output_rank);
+    // For each output position: `Some(offset_index)` for an offset dim, else the
+    // index-space position it consumes.
+    let mut offset_positions: Vec<(usize, usize)> = Vec::new();
+    let mut index_positions: Vec<(usize, usize)> = Vec::new();
+    let batching = &numbers.operand_batching_dims;
+    let offset_operand_dims: Vec<usize> = (0..operand_rank)
+        .filter(|dim| !numbers.collapsed_slice_dims.contains(dim) && !batching.contains(dim))
+        .collect();
+    let mut next_index_dim = 0usize;
+    let mut next_offset = 0usize;
+    for position in 0..output_rank {
+        if numbers.offset_dims.contains(&position) {
+            let operand_dim = *offset_operand_dims.get(next_offset).ok_or_else(|| {
+                provider_error("gather offset_dims exceed the sliced operand rank")
+            })?;
+            output_shape.push(slice_sizes[operand_dim]);
+            offset_positions.push((position, operand_dim));
+            next_offset += 1;
+        } else {
+            output_shape.push(index_space[next_index_dim]);
+            index_positions.push((position, next_index_dim));
+            next_index_dim += 1;
+        }
+    }
+    let output_strides = super::super::host_array::row_major_strides(&output_shape);
+    let output_size: usize = output_shape.iter().product();
+
+    let operand_values = super::super::host_array::storage_to_nums(operand.storage());
+    let index_values: Vec<i128> = super::super::host_array::storage_to_nums(indices.storage())
+        .into_iter()
+        .map(super::super::host_array::num_to_i128)
+        .collect();
+    let fill_num = fill_value
+        .and_then(|array| {
+            super::super::host_array::storage_to_nums(array.storage())
+                .first()
+                .copied()
+        })
+        .or_else(|| match operand.dtype() {
+            DType::Bool => Some(super::super::host_array::Num::I(0)),
+            DType::Float32 | DType::Float64 => Some(super::super::host_array::Num::F(0.0)),
+            DType::Complex64 | DType::Complex128 => {
+                Some(super::super::host_array::Num::C(0.0, 0.0))
+            }
+            DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 => {
+                Some(super::super::host_array::Num::U(0))
+            }
+            _ => Some(super::super::host_array::Num::I(0)),
+        });
+
+    // Slice extents in output order.
+    let slice_extents: Vec<usize> = offset_operand_dims
+        .iter()
+        .map(|&dim| slice_sizes[dim])
+        .collect();
+    let slice_size: usize = slice_extents.iter().product();
+
+    let mut output = vec![fill_num.expect("fill default"); output_size];
+    for index_flat in 0..index_count {
+        let mut index_coords = vec![0usize; index_space.len()];
+        let mut remainder = index_flat;
+        for dim in 0..index_space.len() {
+            let stride = index_space_strides[dim];
+            index_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
+            remainder %= stride.max(1);
+        }
+        let mut base = vec![0i128; operand_rank];
+        let mut skip = false;
+        for (position, &operand_dim) in numbers.start_index_map.iter().enumerate() {
+            let value = index_values[index_flat * k + position];
+            let limit = operand_shape[operand_dim] as i128;
+            let slice = slice_sizes[operand_dim] as i128;
+            let value = match mode {
+                "clip" => value.clamp(0, (limit - slice).max(0)),
+                _ => value,
+            };
+            if mode != "promise_in_bounds" && (value < 0 || value + slice > limit) {
+                if mode == "fill" {
+                    skip = true;
+                    break;
+                }
+                return Err(provider_error(format!(
+                    "gather index {value} is out of bounds for operand dimension {operand_dim}"
+                )));
+            }
+            if value < 0 || value + slice > limit {
+                return Err(provider_error(format!(
+                    "gather index {value} is out of bounds for operand dimension {operand_dim}                      (promise_in_bounds)"
+                )));
+            }
+            base[operand_dim] = value;
+        }
+        if skip {
+            continue;
+        }
+        for slice_flat in 0..slice_size {
+            let mut offset_coords = vec![0usize; slice_extents.len()];
+            let mut remainder = slice_flat;
+            let slice_strides = super::super::host_array::row_major_strides(&slice_extents);
+            for dim in 0..slice_extents.len() {
+                let stride = slice_strides[dim];
+                offset_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
+                remainder %= stride.max(1);
+            }
+            let mut operand_flat = 0usize;
+            // Every start index contributes its base coordinate, including
+            // collapsed dims (which take no offset).
+            for (operand_dim, &coordinate) in base.iter().enumerate() {
+                operand_flat += coordinate as usize * operand_strides[operand_dim];
+            }
+            for (offset_index, &operand_dim) in offset_operand_dims.iter().enumerate() {
+                operand_flat += offset_coords[offset_index] * operand_strides[operand_dim];
+            }
+            let mut output_flat = 0usize;
+            for &(position, index_dim) in &index_positions {
+                output_flat += index_coords[index_dim] * output_strides[position];
+            }
+            for &(position, operand_dim) in &offset_positions {
+                let offset_index = offset_operand_dims
+                    .iter()
+                    .position(|&dim| dim == operand_dim)
+                    .expect("offset dim is sliced");
+                output_flat += offset_coords[offset_index] * output_strides[position];
+            }
+            output[output_flat] = operand_values[operand_flat];
+        }
+    }
+
+    HostArray::from_storage(
+        output_shape,
+        super::super::host_array::nums_to_storage(&output, operand.dtype()),
+    )
+    .map_err(host_error)
 }

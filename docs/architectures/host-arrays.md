@@ -272,6 +272,14 @@ equal shapes, `num_keys` bounds and the axis in the host provider, because
 flattens, descending reverses the ascending result (NaNs first), and stable
 descending `argsort` reverses array and iota before the sort.
 
+`lax.gather` (`src/_src/lax/lax.rs` + `host_gather`) implements the XLA gather
+for empty operand/start-index batching dims: output shape follows
+`_gather_shape_computation` (offset dims take the next non-collapsed slice size,
+other output positions take the next index dimension), start indices map through
+`start_index_map`, and `promise_in_bounds`/`clip`/`fill` modes are supported
+(`drop` and batching dims report an explicit provider error). Collapsed slice
+dims contribute their base coordinate with no offset.
+
 `scipy.stats.mode`, `rankdata` and `sem` (`src/scipy/stats/core.rs`) follow
 `_core.py`: mode computes per-lane most-frequent values/counts (with the
 `nan_policy` errors), rankdata implements the sort/`cumsum` rank ladder for
