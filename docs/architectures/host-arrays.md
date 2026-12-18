@@ -151,7 +151,16 @@ Tests live in `tests/numpy_lax_test.rs`: reference values for binary/unary
 ufuncs, bool comparison/logical arrays, layout-preserving shape operations, and
 the diagnostics for invalid shapes and empty concatenation.
 
-## ## `jax.scipy.linalg`
+## ## `jax.numpy.linalg`
+
+`src/_src/numpy/linalg.rs` provides `norm` (vector orders `None`/`2`/`1`/`inf`/
+`-inf`/`0`/general `p`, matrix Frobenius/`1`/`inf`, arbitrary axes and
+`keepdims`; matrix `2`/`nuc` report `NotImplementedError` because they need an
+SVD), `det`, `inv`, `solve` (delegating to the translated
+`jax.scipy.linalg`) and `matrix_power` (repeated squaring, negative exponents
+via `inv`, `n=0` yields the identity).
+
+## `jax.scipy.linalg`
 
 `src/scipy/linalg.rs` covers `cholesky`, `solve`, `inv`, `det`,
 `solve_triangular` and `lu`/`lu(permute_l=True)` over host arrays, with batch

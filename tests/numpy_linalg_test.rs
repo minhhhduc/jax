@@ -1,0 +1,122 @@
+use std::any::Any;
+use std::sync::Arc;
+
+use jax::_src::core::CoreIrValue;
+use jax::_src::host_array::{HostArray, HostStorage};
+use jax::numpy::linalg;
+
+fn arr(shape: &[usize], data: Vec<f64>) -> CoreIrValue {
+    let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
+    Arc::new(HostArray::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
+}
+
+fn data(value: &CoreIrValue) -> Vec<f64> {
+    let host = (&**value as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .expect("expected HostArray");
+    match host.storage() {
+        HostStorage::F64(values) => values.clone(),
+        other => panic!("expected f64 storage, got {other:?}"),
+    }
+}
+
+fn shape_of(value: &CoreIrValue) -> Vec<usize> {
+    (&**value as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .expect("expected HostArray")
+        .shape()
+        .to_vec()
+}
+
+fn close(actual: f64, expected: f64) {
+    assert!((actual - expected).abs() <= 1e-9, "{actual} != {expected}");
+}
+
+#[test]
+fn vector_and_matrix_norms() {
+    let vector = arr(&[2], vec![3.0, -4.0]);
+    close(
+        data(&linalg::norm(&vector, None, None, false).unwrap())[0],
+        5.0,
+    );
+    close(
+        data(&linalg::norm(&vector, Some("1"), None, false).unwrap())[0],
+        7.0,
+    );
+    close(
+        data(&linalg::norm(&vector, Some("inf"), None, false).unwrap())[0],
+        4.0,
+    );
+    close(
+        data(&linalg::norm(&vector, Some("-inf"), None, false).unwrap())[0],
+        3.0,
+    );
+    close(
+        data(&linalg::norm(&vector, Some("0"), None, false).unwrap())[0],
+        2.0,
+    );
+
+    // Matrix norms over the last two axes: 1 = max column sum, inf = max row sum.
+    let matrix = arr(&[2, 3], vec![1.0, -2.0, 3.0, 4.0, 5.0, -6.0]);
+    close(
+        data(&linalg::norm(&matrix, None, Some(&[0, 1]), false).unwrap())[0],
+        91f64.sqrt(),
+    );
+    close(
+        data(&linalg::norm(&matrix, Some("1"), Some(&[0, 1]), false).unwrap())[0],
+        9.0,
+    );
+    close(
+        data(&linalg::norm(&matrix, Some("inf"), Some(&[0, 1]), false).unwrap())[0],
+        15.0,
+    );
+
+    // Batched matrix norms with keepdims.
+    let batch = arr(&[2, 2, 2], vec![3.0, 0.0, 0.0, 4.0, 1.0, 1.0, 1.0, 1.0]);
+    let norms = linalg::norm(&batch, None, Some(&[1, 2]), false).unwrap();
+    assert_eq!(shape_of(&norms), vec![2]);
+    assert_eq!(data(&norms), vec![5.0, 2.0]);
+    let kept = linalg::norm(&batch, None, Some(&[1, 2]), true).unwrap();
+    assert_eq!(shape_of(&kept), vec![2, 1, 1]);
+
+    // Vector norms along one axis of a matrix.
+    let columns = linalg::norm(&matrix, None, Some(&[0]), false).unwrap();
+    assert_eq!(shape_of(&columns), vec![3]);
+    close(data(&columns)[0], 17f64.sqrt());
+
+    // Matrix ord=2 needs an SVD and is rejected explicitly.
+    assert!(linalg::norm(&matrix, Some("2"), Some(&[0, 1]), false).is_err());
+}
+
+#[test]
+fn det_inv_solve_and_matrix_power() {
+    let a = arr(&[2, 2], vec![4.0, 1.0, 1.0, 3.0]);
+    close(data(&linalg::det(&a).unwrap())[0], 11.0);
+    close(data(&linalg::inv(&a).unwrap())[0], 3.0 / 11.0);
+
+    let b = arr(&[2, 1], vec![9.0, 8.0]);
+    let x = data(&linalg::solve(&a, &b).unwrap());
+    close(x[0], 19.0 / 11.0);
+    close(x[1], 23.0 / 11.0);
+
+    // a^3 = a @ a @ a.
+    let cubed = data(&linalg::matrix_power(&a, 3).unwrap());
+    let expected = [
+        17.0 * 4.0 + 7.0 * 1.0,
+        17.0 * 1.0 + 7.0 * 3.0,
+        7.0 * 4.0 + 10.0 * 1.0,
+        7.0 * 1.0 + 10.0 * 3.0,
+    ];
+    for (actual, expected) in cubed.iter().zip(expected.iter()) {
+        close(*actual, *expected);
+    }
+
+    // a^0 is the identity, a^-1 inverts.
+    assert_eq!(
+        data(&linalg::matrix_power(&a, 0).unwrap()),
+        vec![1.0, 0.0, 0.0, 1.0]
+    );
+    let inverse = data(&linalg::matrix_power(&a, -1).unwrap());
+    close(inverse[0], 3.0 / 11.0);
+    close(inverse[3], 4.0 / 11.0);
+}
