@@ -350,7 +350,7 @@ pub fn dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
         });
     }
     let mut saw_default = false;
-    for field in &infos {
+    for field in infos.iter().filter(|field| field.init) {
         if field.default.is_some() {
             saw_default = true;
         } else if saw_default {

@@ -1433,12 +1433,14 @@ fn register_pytree_node_kind(
     dataclass_data_fields: Option<Arc<[String]>>,
     dataclass_data_count: usize,
     dataclass: bool,
+    registry: Option<&PyTreeRegistry>,
 ) -> Result<(), SourceError> {
     ensure_pytree_class_registrations()?;
     let _guard = PYTREE_REGISTRATION_LOCK
         .lock()
         .expect("PyTree registration lock poisoned");
-    let registries = all_registries();
+    let registries: Vec<&PyTreeRegistry> =
+        registry.map_or_else(|| all_registries().to_vec(), |registry| vec![registry]);
     if registries
         .iter()
         .any(|registry| registry.custom_registration(type_id).is_some())
@@ -1487,6 +1489,7 @@ pub fn register_pytree_node(
         None,
         0,
         false,
+        None,
     )
 }
 pub fn register_pytree_with_keys(
@@ -1574,6 +1577,47 @@ fn dataclass_metadata<T: PyTreeDataclass>() -> Option<&'static [PyTreeDataclassF
 }
 
 pub fn register_dataclass_with_descriptors<T>(
+    class: ClassToken,
+    data_fields: Option<&[&str]>,
+    meta_fields: Option<&[&str]>,
+    drop_fields: &[&str],
+    descriptors: Option<&'static [PyTreeDataclassField]>,
+) -> Result<ClassToken, SourceError>
+where
+    T: PyTreeDataclass,
+{
+    register_dataclass_with_descriptors_in::<T>(
+        None,
+        class,
+        data_fields,
+        meta_fields,
+        drop_fields,
+        descriptors,
+    )
+}
+
+/// Register a dataclass in exactly one supplied registry.
+pub fn register_dataclass_with_registry<T>(
+    registry: &PyTreeRegistry,
+    class: ClassToken,
+    data_fields: Option<&[&str]>,
+    meta_fields: Option<&[&str]>,
+    drop_fields: &[&str],
+) -> Result<ClassToken, SourceError>
+where
+    T: PyTreeDataclass,
+{
+    register_dataclass_with_descriptors_in::<T>(
+        Some(registry),
+        class,
+        data_fields,
+        meta_fields,
+        drop_fields,
+        None,
+    )
+}
+fn register_dataclass_with_descriptors_in<T>(
+    registry: Option<&PyTreeRegistry>,
     class: ClassToken,
     data_fields: Option<&[&str]>,
     meta_fields: Option<&[&str]>,
@@ -1852,6 +1896,7 @@ where
         Some(Arc::from(data_fields.clone())),
         data_fields.len(),
         true,
+        registry,
     )?;
     Ok(class)
 }
