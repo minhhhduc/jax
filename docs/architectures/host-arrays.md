@@ -272,6 +272,13 @@ equal shapes, `num_keys` bounds and the axis in the host provider, because
 flattens, descending reverses the ascending result (NaNs first), and stable
 descending `argsort` reverses array and iota before the sort.
 
+`lax.reduce_window` folds the reducer jaxpr over each window through
+`eval_host_jaxpr`: operands arrive first and `init_values` second (matching the
+source's bind order), the shape follows the dilated XLA formula
+`floor(((size-1)*base_dil + 1 + pad - ((window-1)*window_dil + 1))/stride) + 1`,
+out-of-range window positions contribute the init value, and `SAME` padding
+triples are resolved into explicit low/high pads.
+
 `lax.cond`/`lax.while_loop` (`cond_p`/`while_p`) execute the branch and
 cond/body jaxprs through `eval_host_jaxpr` with the host provider. `while`
 splits operands into `cond_nconsts`, `body_nconsts` and the carry and iterates

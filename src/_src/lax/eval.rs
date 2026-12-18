@@ -875,7 +875,80 @@ fn eval_lax_primitive(
                     .collect(),
             ))
         }
-        "reduce" | "reduce_window" | "conv_general_dilated" => Err(provider_error(format!(
+        "reduce_window" => {
+            if arrays.len() < 2 || !arrays.len().is_multiple_of(2) {
+                return Err(provider_error(
+                    "reduce_window requires operands and init_values in equal numbers",
+                ));
+            }
+            let n = arrays.len() / 2;
+            let operands = &arrays[..n];
+            let inits = &arrays[n..];
+            let jaxpr =
+                super::lax::read_jaxpr_param(params, "jaxpr").map_err(CoreIrError::Source)?;
+            let dimensions = param_ints(params, "window_dimensions")
+                .map_err(CoreIrError::Source)?
+                .ok_or_else(|| provider_error("reduce_window requires window_dimensions"))?;
+            let dimensions: Vec<usize> = dimensions
+                .iter()
+                .map(|dim| to_usize(dim, "window dimension"))
+                .collect::<Result<_, _>>()?;
+            let strides = match param_ints(params, "window_strides").map_err(CoreIrError::Source)? {
+                Some(strides) => strides
+                    .iter()
+                    .map(|stride| to_usize(stride, "window stride"))
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => vec![1; dimensions.len()],
+            };
+            let base_dilation =
+                match param_ints(params, "base_dilation").map_err(CoreIrError::Source)? {
+                    Some(values) => values
+                        .iter()
+                        .map(|value| to_usize(value, "base dilation"))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    None => vec![1; dimensions.len()],
+                };
+            let window_dilation =
+                match param_ints(params, "window_dilation").map_err(CoreIrError::Source)? {
+                    Some(values) => values
+                        .iter()
+                        .map(|value| to_usize(value, "window dilation"))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    None => vec![1; dimensions.len()],
+                };
+            let padding = super::lax::param_padding_config(params, "padding")
+                .map_err(CoreIrError::Source)?
+                .map(|config| {
+                    config
+                        .into_iter()
+                        .map(|(low, high, kind)| {
+                            (
+                                low.to_string().parse::<i64>().unwrap_or(0),
+                                high.to_string().parse::<i64>().unwrap_or(0),
+                                kind.to_string().parse::<i64>().unwrap_or(0),
+                            )
+                        })
+                        .collect::<Vec<(i64, i64, i64)>>()
+                })
+                .unwrap_or_else(|| vec![(0, 0, 0); dimensions.len()]);
+            let outputs = host_reduce_window(
+                operands,
+                inits,
+                &jaxpr,
+                &dimensions,
+                &strides,
+                &base_dilation,
+                &window_dilation,
+                &padding,
+            )?;
+            Ok(EvalOutput::Multiple(
+                outputs
+                    .into_iter()
+                    .map(|array| Arc::new(array) as CoreIrValue)
+                    .collect(),
+            ))
+        }
+        "reduce" | "conv_general_dilated" => Err(provider_error(format!(
             "{name} has no host execution path; use the native backend"
         ))),
         other => Err(provider_error(format!(
@@ -1574,6 +1647,147 @@ fn eval_host_jaxpr(
                 .downcast_ref::<HostArray>()
                 .cloned()
                 .ok_or_else(|| provider_error("control-flow jaxpr returned a non-host array"))
+        })
+        .collect()
+}
+
+/// Host `lax.reduce_window`: fold the reducer jaxpr over each window.
+#[allow(clippy::too_many_arguments)]
+fn host_reduce_window(
+    operands: &[HostArray],
+    inits: &[HostArray],
+    jaxpr: &super::super::core::Jaxpr,
+    dimensions: &[usize],
+    strides: &[usize],
+    base_dilation: &[usize],
+    window_dilation: &[usize],
+    padding: &[(i64, i64, i64)],
+) -> Result<Vec<HostArray>, CoreIrError> {
+    use super::super::host_array::{nums_to_storage, storage_to_nums};
+    let operand_shape = operands[0].shape().to_vec();
+    let rank = operand_shape.len();
+    if dimensions.len() != rank
+        || strides.len() != rank
+        || base_dilation.len() != rank
+        || window_dilation.len() != rank
+        || padding.len() != rank
+    {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            "reduce_window parameter lengths must match the operand rank",
+        )));
+    }
+    let mut padded_sizes = Vec::with_capacity(rank);
+    let mut output_shape = Vec::with_capacity(rank);
+    let mut pads = Vec::with_capacity(rank);
+    for dim in 0..rank {
+        let size = operand_shape[dim] as i64;
+        let window = (dimensions[dim] as i64 - 1) * window_dilation[dim] as i64 + 1;
+        let (low, high) = if padding[dim].2 == 1 {
+            // `SAME` padding: distribute the total padding, larger half last.
+            let out = (size + strides[dim] as i64 - 1) / strides[dim] as i64;
+            let total = ((out - 1) * strides[dim] as i64 + window - size).max(0);
+            (total / 2, total - total / 2)
+        } else {
+            (padding[dim].0, padding[dim].1)
+        };
+        pads.push((low, high));
+        let padded = (size - 1) * base_dilation[dim] as i64 + 1 + low + high;
+        if padded < window {
+            output_shape.push(0usize);
+        } else {
+            output_shape.push(((padded - window) / strides[dim] as i64 + 1) as usize);
+        }
+        padded_sizes.push(padded.max(0) as usize);
+    }
+    let output_size: usize = output_shape.iter().product();
+    let output_strides = super::super::host_array::row_major_strides(&output_shape);
+    let operand_strides = super::super::host_array::row_major_strides(&operand_shape);
+    let window_strides_flat = super::super::host_array::row_major_strides(dimensions);
+    let window_size: usize = dimensions.iter().product();
+    let operand_values: Vec<Vec<super::super::host_array::Num>> = operands
+        .iter()
+        .map(|operand| storage_to_nums(operand.storage()))
+        .collect();
+    let init_values: Vec<super::super::host_array::Num> = inits
+        .iter()
+        .map(|init| {
+            storage_to_nums(init.storage())
+                .first()
+                .copied()
+                .ok_or_else(|| provider_error("reduce_window init_values must be scalars"))
+        })
+        .collect::<Result<_, _>>()?;
+
+    if inits.len() != operands.len() {
+        return Err(provider_error(
+            "reduce_window requires one init_value per operand",
+        ));
+    }
+    let mut result: Vec<Vec<super::super::host_array::Num>> = operands
+        .iter()
+        .map(|_| Vec::with_capacity(output_size))
+        .collect();
+    for output_flat in 0..output_size {
+        let mut output_coords = vec![0usize; rank];
+        let mut remainder = output_flat;
+        for dim in 0..rank {
+            let stride = output_strides[dim];
+            output_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
+            remainder %= stride.max(1);
+        }
+        let mut accumulators: Vec<HostArray> = inits.to_vec();
+        for window_flat in 0..window_size {
+            let mut window_coords = vec![0usize; rank];
+            let mut remainder = window_flat;
+            for dim in 0..rank {
+                let stride = window_strides_flat[dim];
+                window_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
+                remainder %= stride.max(1);
+            }
+            let mut element_flat = 0usize;
+            let mut inside = true;
+            for dim in 0..rank {
+                let effective = output_coords[dim] as i64 * strides[dim] as i64 - pads[dim].0
+                    + window_coords[dim] as i64 * window_dilation[dim] as i64;
+                let base = base_dilation[dim] as i64;
+                if effective < 0 || effective >= padded_sizes[dim] as i64 || effective % base != 0 {
+                    inside = false;
+                    break;
+                }
+                element_flat += (effective / base) as usize * operand_strides[dim];
+            }
+            let mut args: Vec<HostArray> = accumulators.clone();
+            for (operand_index, operand) in operands.iter().enumerate() {
+                let value = if inside {
+                    operand_values[operand_index][element_flat]
+                } else {
+                    init_values[operand_index]
+                };
+                let scalar =
+                    HostArray::from_storage(Vec::new(), nums_to_storage(&[value], operand.dtype()))
+                        .map_err(host_error)?;
+                args.push(scalar);
+            }
+            accumulators = eval_host_jaxpr(jaxpr, &args)?;
+        }
+        for (operand_index, accumulator) in accumulators.iter().enumerate() {
+            let value = storage_to_nums(accumulator.storage())
+                .first()
+                .copied()
+                .ok_or_else(|| provider_error("reduce_window reducer returned no value"))?;
+            result[operand_index].push(value);
+        }
+    }
+    operands
+        .iter()
+        .enumerate()
+        .map(|(index, operand)| {
+            HostArray::from_storage(
+                output_shape.clone(),
+                nums_to_storage(&result[index], operand.dtype()),
+            )
+            .map_err(host_error)
         })
         .collect()
 }

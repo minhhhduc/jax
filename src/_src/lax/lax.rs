@@ -3605,3 +3605,65 @@ fn configure_variadic_abstract_eval(
         },
     ));
 }
+
+/// `lax.reduce_window`.
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_window(
+    operands: &[super::super::core::CoreIrValue],
+    init_values: &[super::super::core::CoreIrValue],
+    jaxpr: &super::super::core::Jaxpr,
+    window_dimensions: &[usize],
+    window_strides: &[usize],
+    padding: &[(isize, isize)],
+    base_dilation: &[usize],
+    window_dilation: &[usize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    let padding_value: CoreIrValue = Arc::new(super::super::tree_util::PyTreeTuple(
+        padding
+            .iter()
+            .map(|&(low, high)| {
+                Arc::new(super::super::tree_util::PyTreeTuple(vec![
+                    Arc::new(num_bigint::BigInt::from(low)) as CoreIrValue,
+                    Arc::new(num_bigint::BigInt::from(high)) as CoreIrValue,
+                    Arc::new(num_bigint::BigInt::from(0)) as CoreIrValue,
+                ])) as CoreIrValue
+            })
+            .collect(),
+    )) as CoreIrValue;
+    let params = host_params(vec![
+        (
+            "jaxpr",
+            Arc::new(jaxpr.clone()) as super::super::core::CoreIrValue,
+        ),
+        ("window_dimensions", usizes(window_dimensions)),
+        ("window_strides", usizes(window_strides)),
+        ("base_dilation", usizes(base_dilation)),
+        ("window_dilation", usizes(window_dilation)),
+        ("padding", padding_value),
+    ]);
+    let mut args = Vec::with_capacity(operands.len() + init_values.len());
+    args.extend(operands.iter().cloned());
+    args.extend(init_values.iter().cloned());
+    bind_host(reduce_window_p(), &args, params)
+}
+
+/// Source `reduce_window_p`.
+pub fn reduce_window_p() -> &'static PrimitiveRef {
+    static REDUCE_WINDOW_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("reduce_window");
+        primitive.set_multiple_results(true);
+        configure_variadic_abstract_eval(&primitive, |args, params| {
+            let _ = args;
+            let jaxpr = read_jaxpr_param(params, "jaxpr")?;
+            Ok(jaxpr
+                .outvars()
+                .read()
+                .expect("jaxpr outvars lock poisoned")
+                .iter()
+                .map(|atom| atom.aval())
+                .collect::<Vec<_>>())
+        });
+        PrimitiveRef::new(primitive)
+    });
+    &REDUCE_WINDOW_P
+}

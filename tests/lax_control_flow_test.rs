@@ -189,3 +189,82 @@ fn control_flow_runs_inside_a_larger_jaxpr() {
     let results = jax::_src::core::eval_jaxpr(&jaxpr, &[], &args, false, &mut provider).unwrap();
     assert_eq!(scalar_output(&results[0]), 3.0);
 }
+
+fn reducer_jaxpr(name: &str) -> Jaxpr {
+    let left = Var::new(aval(DType::Float32));
+    let right = Var::new(aval(DType::Float32));
+    let out = Var::new(aval(DType::Float32));
+    Jaxpr::new_normal(
+        &EmptyCtxProvider,
+        Vec::new(),
+        vec![left.clone(), right.clone()],
+        vec![Atom::Var(out.clone())],
+        vec![new_jaxpr_eqn(
+            vec![Atom::Var(left), Atom::Var(right)],
+            vec![out],
+            primitive_ref(name),
+            IndexMap::new(),
+            Effects::new(),
+            Some(jax::_src::source_info_util::new_source_info()),
+            ctx(),
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap()
+}
+
+fn f32_vector(values: Vec<f32>) -> CoreIrValue {
+    Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
+}
+
+fn f32_values(value: &CoreIrValue) -> Vec<f32> {
+    let host = (&**value as &dyn std::any::Any)
+        .downcast_ref::<HostArray>()
+        .expect("expected HostArray");
+    match host.storage() {
+        jax::_src::host_array::HostStorage::F32(values) => values.clone(),
+        other => panic!("expected f32 storage, got {other:?}"),
+    }
+}
+
+#[test]
+fn reduce_window_sums_sliding_windows() {
+    let add = reducer_jaxpr("add");
+    let operand = f32_vector(vec![1.0, 2.0, 3.0, 4.0]);
+    let init = scalar_input(0.0);
+
+    let result = lax::reduce_window(
+        std::slice::from_ref(&operand),
+        std::slice::from_ref(&init),
+        &add,
+        &[2],
+        &[1],
+        &[(0, 0)],
+        &[1],
+        &[1],
+    )
+    .unwrap();
+    assert_eq!(f32_values(&result), vec![3.0, 5.0, 7.0]);
+
+    // Stride 2.
+    let result = lax::reduce_window(
+        std::slice::from_ref(&operand),
+        std::slice::from_ref(&init),
+        &add,
+        &[2],
+        &[2],
+        &[(0, 0)],
+        &[1],
+        &[1],
+    )
+    .unwrap();
+    assert_eq!(f32_values(&result), vec![3.0, 7.0]);
+
+    // Explicit low padding includes the initial value in the first window.
+    let result =
+        lax::reduce_window(&[operand], &[init], &add, &[2], &[1], &[(1, 0)], &[1], &[1]).unwrap();
+    assert_eq!(f32_values(&result), vec![1.0, 3.0, 5.0, 7.0]);
+}
