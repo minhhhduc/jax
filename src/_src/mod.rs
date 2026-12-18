@@ -44,6 +44,7 @@ pub mod scipy;
 pub mod sharding;
 pub mod source_info_util;
 pub mod sourcemap;
+pub mod stages;
 pub mod state;
 pub mod test_util;
 pub mod test_warning_util;
