@@ -424,3 +424,302 @@ fn lu_parts(a: &CoreIrValue) -> Result<LuParts, CoreIrError> {
         product: (product, l_shape, dtype),
     })
 }
+
+/// Symmetric eigendecomposition with Jacobi rotations.
+///
+/// Returns `(eigenvalues ascending, eigenvectors)` where the eigenvectors are
+/// the columns of the returned matrix (the source's `v`).
+fn symmetric_eigen(matrix: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
+    let mut a = matrix.to_vec();
+    let mut v = vec![0.0; n * n];
+    for row in 0..n {
+        v[row * n + row] = 1.0;
+    }
+    for _sweep in 0..100 {
+        let mut off_diagonal = 0.0;
+        for row in 0..n {
+            for column in row + 1..n {
+                off_diagonal += a[row * n + column].abs();
+            }
+        }
+        if off_diagonal <= 1e-14 {
+            break;
+        }
+        for p in 0..n {
+            for q in p + 1..n {
+                let apq = a[p * n + q];
+                if apq.abs() <= 1e-18 {
+                    continue;
+                }
+                let theta = (a[q * n + q] - a[p * n + p]) / (2.0 * apq);
+                let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
+                let c = 1.0 / (t * t + 1.0).sqrt();
+                let s = t * c;
+                for k in 0..n {
+                    let akp = a[k * n + p];
+                    let akq = a[k * n + q];
+                    a[k * n + p] = c * akp - s * akq;
+                    a[k * n + q] = s * akp + c * akq;
+                }
+                for k in 0..n {
+                    let apk = a[p * n + k];
+                    let aqk = a[q * n + k];
+                    a[p * n + k] = c * apk - s * aqk;
+                    a[q * n + k] = s * apk + c * aqk;
+                }
+                for k in 0..n {
+                    let vkp = v[k * n + p];
+                    let vkq = v[k * n + q];
+                    v[k * n + p] = c * vkp - s * vkq;
+                    v[k * n + q] = s * vkp + c * vkq;
+                }
+            }
+        }
+    }
+    let mut order: Vec<usize> = (0..n).collect();
+    order.sort_by(|&left, &right| {
+        a[left * n + left]
+            .partial_cmp(&a[right * n + right])
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    let eigenvalues: Vec<f64> = order.iter().map(|&index| a[index * n + index]).collect();
+    let mut eigenvectors = vec![0.0; n * n];
+    for (position, &source) in order.iter().enumerate() {
+        for row in 0..n {
+            eigenvectors[row * n + position] = v[row * n + source];
+        }
+    }
+    (eigenvalues, eigenvectors)
+}
+
+/// `jax.scipy.linalg.eigh`.
+///
+/// `b` enables the generalized problem `a v = w b v` via the Cholesky
+/// reduction `C = L^-1 A L^-T`; `eigvals_only` returns just the eigenvalues.
+pub fn eigh(
+    a: &CoreIrValue,
+    b: Option<&CoreIrValue>,
+    lower: bool,
+    eigvals_only: bool,
+) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
+    let matrix = host(a)?;
+    let (batch, n, m) = matrix_shape(matrix)?;
+    if n != m {
+        return Err(value_error("Input must be square"));
+    }
+    let data = float_data(matrix);
+    let batch_count: usize = batch.iter().product::<usize>().max(1);
+    let mut eigenvalues = Vec::with_capacity(batch_count * n);
+    let mut eigenvectors = Vec::with_capacity(data.len());
+    let chol = match b {
+        Some(b) => {
+            let b_host = host(b)?;
+            let (b_batch, bn, bm) = matrix_shape(b_host)?;
+            if b_batch != batch || bn != n || bm != n {
+                return Err(value_error("eigh: b must have the same shape as a"));
+            }
+            Some(float_data(b_host))
+        }
+        None => None,
+    };
+    for block in 0..batch_count {
+        // Symmetrize using the requested triangle.
+        let raw = &data[block * n * n..(block + 1) * n * n];
+        let mut symmetric = vec![0.0; n * n];
+        for row in 0..n {
+            for column in 0..n {
+                // Diagonal entries are shared; the requested triangle is
+                // mirrored into the other one.
+                let value = if row == column || (row > column) == lower {
+                    raw[row * n + column]
+                } else {
+                    raw[column * n + row]
+                };
+                symmetric[row * n + column] = value;
+            }
+        }
+        let (values, vectors) = match &chol {
+            None => symmetric_eigen(&symmetric, n),
+            Some(chol_data) => {
+                let b_block = &chol_data[block * n * n..(block + 1) * n * n];
+                let mut b_matrix = vec![0.0; n * n];
+                for row in 0..n {
+                    for column in 0..n {
+                        b_matrix[row * n + column] = if row == column || (row > column) == lower {
+                            b_block[row * n + column]
+                        } else {
+                            b_block[column * n + row]
+                        };
+                    }
+                }
+                let l = cholesky_lower(&b_matrix, n)
+                    .ok_or_else(|| value_error("eigh: b must be positive definite"))?;
+                // C = L^-1 A L^-T, solved column by column.
+                let mut temp = vec![0.0; n * n];
+                for column in 0..n {
+                    let rhs: Vec<f64> = (0..n).map(|row| symmetric[row * n + column]).collect();
+                    let solved = solve_lower(&l, n, &rhs);
+                    for row in 0..n {
+                        temp[row * n + column] = solved[row];
+                    }
+                }
+                let mut c_matrix = vec![0.0; n * n];
+                for row in 0..n {
+                    let rhs: Vec<f64> = (0..n).map(|column| temp[row * n + column]).collect();
+                    let solved = solve_lower(&l, n, &rhs);
+                    for column in 0..n {
+                        c_matrix[row * n + column] = solved[column];
+                    }
+                }
+                let (values, vectors_c) = symmetric_eigen(&c_matrix, n);
+                // v = L^-T v_c, i.e. solve L^T x = v_c per column.
+                let mut vectors = vec![0.0; n * n];
+                for column in 0..n {
+                    let rhs: Vec<f64> = (0..n).map(|row| vectors_c[row * n + column]).collect();
+                    let mut solved = vec![0.0; n];
+                    for row in (0..n).rev() {
+                        let mut sum = rhs[row];
+                        for k in row + 1..n {
+                            sum -= l[k * n + row] * solved[k];
+                        }
+                        solved[row] = sum / l[row * n + row];
+                    }
+                    for row in 0..n {
+                        vectors[row * n + column] = solved[row];
+                    }
+                }
+                (values, vectors)
+            }
+        };
+        eigenvalues.extend_from_slice(&values);
+        eigenvectors.extend_from_slice(&vectors);
+    }
+    let mut w_shape = batch.clone();
+    w_shape.push(n);
+    let w = build(eigenvalues, &w_shape, matrix.dtype());
+    if eigvals_only {
+        return Ok((w, None));
+    }
+    let mut v_shape = batch;
+    v_shape.push(n);
+    v_shape.push(n);
+    Ok((w, Some(build(eigenvectors, &v_shape, matrix.dtype()))))
+}
+
+fn solve_lower(lower: &[f64], n: usize, rhs: &[f64]) -> Vec<f64> {
+    let mut x = vec![0.0; n];
+    for row in 0..n {
+        let mut sum = rhs[row];
+        for k in 0..row {
+            sum -= lower[row * n + k] * x[k];
+        }
+        x[row] = sum / lower[row * n + row];
+    }
+    x
+}
+
+/// `jax.scipy.linalg.qr` (Householder reflections).
+///
+/// `mode` is `"full"`, `"economic"` or `"r"`; the returned `q`/`r` follow the
+/// source shapes (`q` is `m x m`/`m x k`, `r` is `m x n`/`k x n`, `k = min`).
+pub fn qr(
+    a: &CoreIrValue,
+    mode: &str,
+    pivoting: bool,
+) -> Result<(Option<CoreIrValue>, CoreIrValue), CoreIrError> {
+    if pivoting {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "qr pivoting is not translated",
+        )));
+    }
+    if !matches!(mode, "full" | "economic" | "r") {
+        return Err(value_error(format!(
+            "Unsupported QR decomposition mode '{mode}'"
+        )));
+    }
+    let matrix = host(a)?;
+    let shape = matrix.shape().to_vec();
+    if shape.len() != 2 {
+        return Err(value_error("qr supports 2-dimensional inputs"));
+    }
+    let (m, n) = (shape[0], shape[1]);
+    let k = m.min(n);
+    let data = float_data(matrix);
+    let mut r = data.clone();
+    let mut q = vec![0.0; m * m];
+    for row in 0..m {
+        q[row * m + row] = 1.0;
+    }
+    for column in 0..k {
+        // Householder vector for column `column` below the diagonal.
+        let mut norm = 0.0;
+        for row in column..m {
+            norm += r[row * n + column] * r[row * n + column];
+        }
+        norm = norm.sqrt();
+        if norm <= 0.0 {
+            continue;
+        }
+        let alpha = if r[column * n + column] >= 0.0 {
+            -norm
+        } else {
+            norm
+        };
+        let mut v = vec![0.0; m];
+        v[column] = r[column * n + column] - alpha;
+        for row in column + 1..m {
+            v[row] = r[row * n + column];
+        }
+        let mut v_norm = 0.0;
+        for value in &v {
+            v_norm += value * value;
+        }
+        if v_norm <= 0.0 {
+            continue;
+        }
+        let beta = 2.0 / v_norm;
+        // R <- H R
+        for col in column..n {
+            let mut dot = 0.0;
+            for row in 0..m {
+                dot += v[row] * r[row * n + col];
+            }
+            dot *= beta;
+            for row in 0..m {
+                r[row * n + col] -= dot * v[row];
+            }
+        }
+        // Q <- Q H
+        for row in 0..m {
+            let mut dot = 0.0;
+            for col in 0..m {
+                dot += q[row * m + col] * v[col];
+            }
+            dot *= beta;
+            for col in 0..m {
+                q[row * m + col] -= dot * v[col];
+            }
+        }
+    }
+    let full = mode == "full";
+    let r_rows = if full { m } else { k };
+    let mut r_values = vec![0.0; r_rows * n];
+    for row in 0..r_rows {
+        for column in 0..n {
+            r_values[row * n + column] = r[row * n + column];
+        }
+    }
+    let r_array = build(r_values, &[r_rows, n], matrix.dtype());
+    if mode == "r" {
+        return Ok((None, r_array));
+    }
+    let q_cols = if full { m } else { k };
+    let mut q_values = vec![0.0; m * q_cols];
+    for row in 0..m {
+        for column in 0..q_cols {
+            q_values[row * q_cols + column] = q[row * m + column];
+        }
+    }
+    Ok((Some(build(q_values, &[m, q_cols], matrix.dtype())), r_array))
+}

@@ -163,12 +163,16 @@ via `inv`, `n=0` yields the identity).
 ## `jax.scipy.linalg`
 
 `src/scipy/linalg.rs` covers `cholesky`, `solve`, `inv`, `det`,
-`solve_triangular` and `lu`/`lu(permute_l=True)` over host arrays, with batch
+`solve_triangular`, `lu`/`lu(permute_l=True)`, `eigh` and `qr` over host arrays, with batch
 axes in front of the last two matrix axes. `cholesky` returns NaN when the
 matrix is not positive definite (XLA semantics), `solve`/`inv`/`det` share a
 partial-pivoting LU, `solve_triangular` handles lower/upper, transposed and unit
 diagonal forms, and `lu` returns `(P, L, U)` matching `_lu`'s permutation-matrix
-construction (`A = P @ L @ U`). Compute runs in `f64` and is cast back.
+construction (`A = P @ L @ U`). `eigh` uses Jacobi rotations on the requested
+triangle and supports the generalized problem through the Cholesky reduction
+`C = L^-1 A L^-T` (eigenvectors map back with `L^-T`); `qr` uses Householder
+reflections with `full`/`economic`/`r` modes and reports pivoting as
+`NotImplementedError`. Compute runs in `f64` and is cast back.
 
 ## `jax.scipy.stats`
 

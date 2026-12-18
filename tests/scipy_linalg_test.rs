@@ -109,3 +109,67 @@ fn solve_triangular_and_lu_factorizations() {
     let dets = data(&linalg::det(&batched).unwrap());
     close(&dets, &[2.0, 5.0]);
 }
+
+#[test]
+fn eigh_and_qr_factorizations() {
+    let a = f64_arr(&[2, 2], vec![2.0, 1.0, 1.0, 2.0]);
+    let (w, v) = linalg::eigh(&a, None, true, false).unwrap();
+    close(&data(&w), &[1.0, 3.0]);
+    let vectors = data(v.as_ref().unwrap());
+    close(
+        &matmul(&data(&a), &vectors, 2, 2, 2),
+        &[
+            vectors[0] * 1.0,
+            vectors[1] * 3.0,
+            vectors[2] * 1.0,
+            vectors[3] * 3.0,
+        ],
+    );
+    // Orthonormal eigenvector columns.
+    let gram = matmul(&transpose(&vectors, 2, 2), &vectors, 2, 2, 2);
+    close(&gram, &[1.0, 0.0, 0.0, 1.0]);
+
+    // eigvals_only omits the eigenvectors.
+    let (w, v) = linalg::eigh(&a, None, false, true).unwrap();
+    close(&data(&w), &[1.0, 3.0]);
+    assert!(v.is_none());
+
+    // Generalized problem A v = w B v with B = 2 I.
+    let b = f64_arr(&[2, 2], vec![2.0, 0.0, 0.0, 2.0]);
+    let (w, _v) = linalg::eigh(&a, Some(&b), true, true).unwrap();
+    close(&data(&w), &[0.5, 1.5]);
+
+    // QR: A = Q R with orthonormal columns.
+    let (q, r) = linalg::qr(&a, "economic", false).unwrap();
+    let q = q.unwrap();
+    let product = matmul(&data(&q), &data(&r), 2, 2, 2);
+    close(&product, &data(&a));
+    let gram = matmul(&transpose(&data(&q), 2, 2), &data(&q), 2, 2, 2);
+    close(&gram, &[1.0, 0.0, 0.0, 1.0]);
+
+    // Rectangular input (m > n) keeps the source shapes.
+    let tall = f64_arr(&[3, 2], vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    let (q, r) = linalg::qr(&tall, "economic", false).unwrap();
+    let q = q.unwrap();
+    let host_q = (&*q as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let host_r = (&*r as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    assert_eq!(host_q.shape(), &[3, 2]);
+    assert_eq!(host_r.shape(), &[2, 2]);
+    let product = matmul(&data(&q), &data(&r), 3, 2, 2);
+    close(&product, &data(&tall));
+
+    // mode="r" returns only R; pivoting is not translated.
+    let (q, _r) = linalg::qr(&a, "r", false).unwrap();
+    assert!(q.is_none());
+    assert!(linalg::qr(&a, "economic", true).is_err());
+}
+
+fn transpose(values: &[f64], rows: usize, columns: usize) -> Vec<f64> {
+    let mut out = vec![0.0; rows * columns];
+    for row in 0..rows {
+        for column in 0..columns {
+            out[column * rows + row] = values[row * columns + column];
+        }
+    }
+    out
+}
