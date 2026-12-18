@@ -12,3 +12,9 @@ pub mod scipy;
 pub mod tree;
 pub mod tree_util;
 pub mod version;
+
+pub use _src::api::{
+    JitCompiled, block_until_ready, default_backend, device_count, device_get, device_put,
+    devices, jit_compile_jaxpr, local_device_count, local_devices, process_index,
+};
+pub use _src::array::Array;
