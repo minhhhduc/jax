@@ -14,6 +14,7 @@ pub mod gennorm;
 pub mod geom;
 pub mod gumbel_l;
 pub mod gumbel_r;
+pub mod kde;
 pub mod laplace;
 pub mod logistic;
 pub mod multinomial;
