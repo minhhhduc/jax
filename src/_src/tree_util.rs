@@ -250,6 +250,34 @@ impl PyTreeDataclassField {
     }
 }
 
+/// Inventory metadata emitted by the shared `dataclass` attribute.
+///
+/// The registration attribute can consume this concrete type metadata even when
+/// the two attributes are stacked and no hand-written descriptor copy exists.
+pub struct PyTreeDataclassMetadataRegistration {
+    type_id: fn() -> TypeId,
+    fields: fn() -> &'static [PyTreeDataclassField],
+}
+
+impl PyTreeDataclassMetadataRegistration {
+    pub const fn new(
+        type_id: fn() -> TypeId,
+        fields: fn() -> &'static [PyTreeDataclassField],
+    ) -> Self {
+        Self { type_id, fields }
+    }
+
+    fn matches<T: 'static>(&self) -> bool {
+        (self.type_id)() == TypeId::of::<T>()
+    }
+
+    fn fields(&self) -> &'static [PyTreeDataclassField] {
+        (self.fields)()
+    }
+}
+
+inventory::collect!(PyTreeDataclassMetadataRegistration);
+
 /// A typed value returned by a dataclass field getter.
 pub enum PyTreeDataclassFieldValue {
     Data(PyTreeValue),
@@ -1482,24 +1510,79 @@ pub fn register_dataclass_with_fields<T>(
 where
     T: PyTreeDataclass,
 {
+    register_dataclass_with_descriptors::<T>(class, data_fields, meta_fields, drop_fields, None)
+}
+
+fn python_repr_class(name: &str) -> String {
+    format!("<class {}>", python_repr(name))
+}
+fn python_repr_field_list(fields: &[&str]) -> String {
+    format!(
+        "[{}]",
+        fields
+            .iter()
+            .map(|field| python_repr(field))
+            .collect::<Vec<_>>()
+            .join(", "),
+    )
+}
+
+fn python_repr_optional_field_list(fields: Option<&[&str]>) -> String {
+    fields.map_or_else(|| "None".to_owned(), python_repr_field_list)
+}
+
+fn python_repr_field_set(fields: &BTreeSet<&str>) -> String {
+    if fields.is_empty() {
+        "set()".to_owned()
+    } else {
+        format!(
+            "{{{}}}",
+            fields
+                .iter()
+                .map(|field| python_repr(field))
+                .collect::<Vec<_>>()
+                .join(", "),
+        )
+    }
+}
+fn dataclass_metadata<T: PyTreeDataclass>() -> Option<&'static [PyTreeDataclassField]> {
+    T::DATACLASS_FIELDS.or_else(|| {
+        inventory::iter::<PyTreeDataclassMetadataRegistration>()
+            .find(|registration| registration.matches::<T>())
+            .map(PyTreeDataclassMetadataRegistration::fields)
+    })
+}
+
+pub fn register_dataclass_with_descriptors<T>(
+    class: ClassToken,
+    data_fields: Option<&[&str]>,
+    meta_fields: Option<&[&str]>,
+    drop_fields: &[&str],
+    descriptors: Option<&'static [PyTreeDataclassField]>,
+) -> Result<ClassToken, SourceError>
+where
+    T: PyTreeDataclass,
+{
+    let descriptors = descriptors.or_else(dataclass_metadata::<T>);
     let (data_fields, meta_fields): (Vec<&str>, Vec<&str>) = match (data_fields, meta_fields) {
         (Some(data), Some(meta)) => (data.to_vec(), meta.to_vec()),
         (Some(_), None) | (None, Some(_)) => {
             return Err(SourceError::new(
                 SourceErrorClass::TypeError,
                 format!(
-                    "register_dataclass: data_fields and meta_fields must both be specified when either is specified. Got data_fields={:?} meta_fields={:?}.",
-                    data_fields, meta_fields
+                    "register_dataclass: data_fields and meta_fields must both be specified when either is specified. Got data_fields={} meta_fields={}.",
+                    python_repr_optional_field_list(data_fields),
+                    python_repr_optional_field_list(meta_fields)
                 ),
             ));
         }
         (None, None) => {
-            let descriptors = T::DATACLASS_FIELDS.ok_or_else(|| {
+            let descriptors = descriptors.ok_or_else(|| {
                 SourceError::new(
                     SourceErrorClass::TypeError,
                     format!(
                         "register_dataclass: data_fields and meta_fields are required when nodetype is not a dataclass. Got nodetype={}.",
-                        std::any::type_name::<T>()
+                        python_repr_class(class.descriptor().display_name())
                     ),
                 )
             })?;
@@ -1517,7 +1600,7 @@ where
         }
     };
 
-    if let Some(descriptors) = T::DATACLASS_FIELDS {
+    if let Some(descriptors) = descriptors {
         let init_fields: BTreeSet<&str> = descriptors
             .iter()
             .filter(|field| field.init && !drop_fields.contains(&field.name))
@@ -1540,12 +1623,15 @@ where
             let mut message = "data_fields and meta_fields must include all dataclass fields with ``init=True`` and only them.".to_owned();
             if !missing.is_empty() {
                 message.push_str(&format!(
-                    " Missing fields: {:?}. Add them to drop_fields to suppress this error.",
-                    missing
+                    " Missing fields: {}. Add them to drop_fields to suppress this error.",
+                    python_repr_field_set(&missing)
                 ));
             }
             if !unexpected.is_empty() {
-                message.push_str(&format!(" Unexpected fields: {:?}.", unexpected));
+                message.push_str(&format!(
+                    " Unexpected fields: {}.",
+                    python_repr_field_set(&unexpected)
+                ));
             }
             return Err(SourceError::new(SourceErrorClass::ValueError, message));
         }
@@ -1562,8 +1648,8 @@ where
         return Err(SourceError::new(
             SourceErrorClass::ValueError,
             format!(
-                "data_fields and meta_fields must not overlap. Overlapping fields: {:?}.",
-                overlap
+                "data_fields and meta_fields must not overlap. Overlapping fields: {}.",
+                python_repr_field_set(&overlap)
             ),
         ));
     }

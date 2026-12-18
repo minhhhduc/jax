@@ -715,7 +715,7 @@ impl PyTreeWithKeysClass for ErrorKeyedClass {
         unreachable!()
     }
 }
-#[jax::_src::core::dataclass]
+#[jax::_src::core::dataclass(init = preserve)]
 struct GeneratedDataclassMetadata {
     value: i32,
     #[dataclass(static_field)]
@@ -1094,7 +1094,10 @@ fn class_registration_function_macro_attribute_and_duplicate_semantics() {
     )
     .unwrap_err();
     assert_eq!(one_missing.class, SourceErrorClass::TypeError);
-    assert!(one_missing.message.contains("must both be specified"));
+    assert_eq!(
+        one_missing.message,
+        "register_dataclass: data_fields and meta_fields must both be specified when either is specified. Got data_fields=['x'] meta_fields=None."
+    );
     let missing_init = register_dataclass_with_fields::<DescriptorDataclass>(
         ClassToken::native::<DescriptorDataclass>(),
         Some(&["x"]),
@@ -1103,7 +1106,10 @@ fn class_registration_function_macro_attribute_and_duplicate_semantics() {
     )
     .unwrap_err();
     assert_eq!(missing_init.class, SourceErrorClass::ValueError);
-    assert!(missing_init.message.contains("Missing fields"));
+    assert_eq!(
+        missing_init.message,
+        "data_fields and meta_fields must include all dataclass fields with ``init=True`` and only them. Missing fields: {'drop'}. Add them to drop_fields to suppress this error."
+    );
     let unexpected_init = register_dataclass_with_fields::<DescriptorDataclass>(
         ClassToken::native::<DescriptorDataclass>(),
         Some(&["x", "extra"]),
@@ -1112,7 +1118,10 @@ fn class_registration_function_macro_attribute_and_duplicate_semantics() {
     )
     .unwrap_err();
     assert_eq!(unexpected_init.class, SourceErrorClass::ValueError);
-    assert!(unexpected_init.message.contains("Unexpected fields"));
+    assert_eq!(
+        unexpected_init.message,
+        "data_fields and meta_fields must include all dataclass fields with ``init=True`` and only them. Missing fields: {'drop'}. Add them to drop_fields to suppress this error. Unexpected fields: {'extra'}."
+    );
     register_dataclass_with_fields::<DescriptorDataclass>(
         ClassToken::native::<DescriptorDataclass>(),
         Some(&["x"]),
@@ -1128,7 +1137,10 @@ fn class_registration_function_macro_attribute_and_duplicate_semantics() {
     )
     .unwrap_err();
     assert_eq!(overlap.class, SourceErrorClass::ValueError);
-    assert!(overlap.message.contains("must not overlap"));
+    assert_eq!(
+        overlap.message,
+        "data_fields and meta_fields must not overlap. Overlapping fields: {'same'}."
+    );
     register_dataclass_with_fields::<UndescribedDataclass>(
         ClassToken::native::<UndescribedDataclass>(),
         Some(&[""]),

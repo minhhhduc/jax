@@ -410,10 +410,46 @@ pub fn dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
             ];
         }
     };
+    let metadata_registration = if item.generics.params.is_empty() {
+        let type_id_fn = format_ident!("__jax_dataclass_type_id_{}", ident);
+        let fields_fn = format_ident!("__jax_dataclass_fields_{}", ident);
+        quote! {
+            #[doc(hidden)]
+            #[allow(non_snake_case)]
+            fn #type_id_fn() -> ::core::any::TypeId {
+                ::core::any::TypeId::of::<#ident>()
+            }
+            #[doc(hidden)]
+            #[allow(non_snake_case)]
+            fn #fields_fn() -> &'static [#root::_src::tree_util::PyTreeDataclassField] {
+                #ident::__PYTREE_DATACLASS_FIELDS
+            }
+            #root::inventory::submit! {
+                #root::_src::tree_util::PyTreeDataclassMetadataRegistration::new(
+                    #type_id_fn,
+                    #fields_fn,
+                )
+            }
+        }
+    } else {
+        quote! {}
+    };
+    if options.init == InitMode::Generated
+        && let Some(field) = infos
+            .iter()
+            .find(|field| !field.init && field.default.is_none())
+    {
+        return syn::Error::new_spanned(
+            &field.ident,
+            "dataclass init = generated cannot initialize an init = false field without a default; use init = preserve or provide a default",
+        )
+        .into_compile_error()
+        .into();
+    }
     let generated = if options.init == InitMode::Generated {
         let required = infos
             .iter()
-            .filter(|field| field.default.is_none())
+            .filter(|field| field.init && field.default.is_none())
             .map(|field| {
                 let name = &field.ident;
                 let ty = &field.ty;
@@ -545,6 +581,7 @@ pub fn dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
         #equality
         #repr
         #descriptor
+        #metadata_registration
     }
     .into()
 }
