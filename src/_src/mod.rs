@@ -38,6 +38,7 @@ pub mod nn;
 pub mod numpy;
 pub mod partition_spec;
 pub mod path;
+pub mod pjit;
 pub mod pretty_printer;
 pub mod reduction_order;
 pub mod scipy;
