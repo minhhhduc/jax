@@ -2,6 +2,7 @@
 pub mod abstract_arrays;
 pub mod ad_checkpoint;
 pub mod ad_util;
+pub mod api;
 pub mod api_util;
 pub mod array;
 pub mod clusters;
