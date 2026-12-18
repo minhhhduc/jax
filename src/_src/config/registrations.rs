@@ -1080,7 +1080,7 @@ where
         IndexMap::from([(
             String::from("help"),
             String::from(
-                "Comma-delimited modes in which to dump IR. Can be 'stablehlo', 'jaxpr', 'jaxpr_html', or 'eqn_count_pprof' for jaxpr equation count pprof profile.",
+                "Comma-delimited modes in which to dump IR. Can be 'stablehlo' (the default), 'jaxpr', 'jaxpr_html', or 'eqn_count_pprof' for jaxpr equation count pprof profile.",
             ),
         )]),
     )?;
