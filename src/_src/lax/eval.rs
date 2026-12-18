@@ -792,6 +792,89 @@ fn eval_lax_primitive(
                 &arrays[0], &arrays[1], &arrays[2], &numbers, &combine, &mode,
             )?)
         }
+        "cond" => {
+            if arrays.is_empty() {
+                return Err(provider_error("cond requires a branch index"));
+            }
+            let branches = super::lax::read_branches(params).map_err(CoreIrError::Source)?;
+            let index = match arrays[0].storage() {
+                super::super::host_array::HostStorage::I32(values) => {
+                    values.first().copied().unwrap_or(0) as usize
+                }
+                super::super::host_array::HostStorage::I64(values) => {
+                    values.first().copied().unwrap_or(0) as usize
+                }
+                other => {
+                    return Err(provider_error(format!(
+                        "cond branch index must be an integer, got {other:?}"
+                    )));
+                }
+            };
+            let branch = branches.get(index).ok_or_else(|| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    format!(
+                        "branch index {index} is out of range for {} branches",
+                        branches.len()
+                    ),
+                ))
+            })?;
+            let outs = eval_host_jaxpr(branch, &arrays[1..])?;
+            Ok(EvalOutput::Multiple(
+                outs.into_iter()
+                    .map(|array| Arc::new(array) as CoreIrValue)
+                    .collect(),
+            ))
+        }
+        "while" => {
+            let cond_jaxpr =
+                super::lax::read_jaxpr_param(params, "cond_jaxpr").map_err(CoreIrError::Source)?;
+            let body_jaxpr =
+                super::lax::read_jaxpr_param(params, "body_jaxpr").map_err(CoreIrError::Source)?;
+            let cond_nconsts = param_int(params, "cond_nconsts")
+                .map_err(CoreIrError::Source)?
+                .map(|value| value.to_string().parse::<usize>().unwrap_or(0))
+                .unwrap_or(0);
+            let body_nconsts = param_int(params, "body_nconsts")
+                .map_err(CoreIrError::Source)?
+                .map(|value| value.to_string().parse::<usize>().unwrap_or(0))
+                .unwrap_or(0);
+            if arrays.len() < cond_nconsts + body_nconsts {
+                return Err(provider_error(
+                    "while requires cond consts, body consts and the carry",
+                ));
+            }
+            let (cond_consts, rest) = arrays.split_at(cond_nconsts);
+            let (body_consts, carry) = rest.split_at(body_nconsts);
+            let mut carry: Vec<HostArray> = carry.to_vec();
+            loop {
+                let mut cond_args: Vec<HostArray> = cond_consts.to_vec();
+                cond_args.extend(carry.iter().cloned());
+                let cond_outs = eval_host_jaxpr(&cond_jaxpr, &cond_args)?;
+                let pred = match cond_outs.first().map(|array| array.storage()) {
+                    Some(super::super::host_array::HostStorage::Bool(values)) => {
+                        values.first().copied().unwrap_or(false)
+                    }
+                    other => {
+                        return Err(provider_error(format!(
+                            "while cond jaxpr must return a boolean, got {other:?}"
+                        )));
+                    }
+                };
+                if !pred {
+                    break;
+                }
+                let mut body_args: Vec<HostArray> = body_consts.to_vec();
+                body_args.extend(carry.iter().cloned());
+                carry = eval_host_jaxpr(&body_jaxpr, &body_args)?;
+            }
+            Ok(EvalOutput::Multiple(
+                carry
+                    .into_iter()
+                    .map(|array| Arc::new(array) as CoreIrValue)
+                    .collect(),
+            ))
+        }
         "reduce" | "reduce_window" | "conv_general_dilated" => Err(provider_error(format!(
             "{name} has no host execution path; use the native backend"
         ))),
@@ -1462,4 +1545,35 @@ fn host_scatter(
 
     HostArray::from_storage(operand_shape, nums_to_storage(&output, operand.dtype()))
         .map_err(host_error)
+}
+
+/// Evaluate a closed jaxpr over host arrays with the host provider.
+fn eval_host_jaxpr(
+    jaxpr: &super::super::core::Jaxpr,
+    values: &[HostArray],
+) -> Result<Vec<HostArray>, CoreIrError> {
+    let consts = jaxpr
+        .consts()
+        .read()
+        .expect("Jaxpr consts lock poisoned")
+        .clone();
+    let args: Vec<CoreIrValue> = values
+        .iter()
+        .cloned()
+        .map(|array| Arc::new(array) as CoreIrValue)
+        .collect();
+    let mut provider = HostArrayEvalProvider;
+    let outs = super::super::core::eval_jaxpr(jaxpr, &consts, &args, false, &mut provider)
+        .map_err(|error| match error {
+            super::super::core::JaxprError::Core(error) => error,
+            other => provider_error(other.to_string()),
+        })?;
+    outs.into_iter()
+        .map(|value| {
+            (&*value as &dyn std::any::Any)
+                .downcast_ref::<HostArray>()
+                .cloned()
+                .ok_or_else(|| provider_error("control-flow jaxpr returned a non-host array"))
+        })
+        .collect()
 }

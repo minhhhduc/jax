@@ -3419,3 +3419,189 @@ pub fn scatter_abstract_eval(
         operand.weak_type,
     ))
 }
+
+// ---------------------------------------------------------------------------
+// Control flow (`cond` / `while`)
+// ---------------------------------------------------------------------------
+
+pub(crate) fn read_jaxpr_param(
+    params: &super::super::core::JaxprParams,
+    key: &str,
+) -> Result<super::super::core::Jaxpr, SourceError> {
+    read_param(params, key)
+        .and_then(|value| {
+            let any = &*value as &dyn Any;
+            any.downcast_ref::<super::super::core::Jaxpr>()
+                .cloned()
+                .or_else(|| {
+                    any.downcast_ref::<Arc<super::super::core::Jaxpr>>()
+                        .map(|jaxpr| (**jaxpr).clone())
+                })
+        })
+        .ok_or_else(|| {
+            SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!("{key} parameter must be a jaxpr"),
+            )
+        })
+}
+
+pub(crate) fn read_branches(
+    params: &super::super::core::JaxprParams,
+) -> Result<Vec<super::super::core::Jaxpr>, SourceError> {
+    let bad = || {
+        SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            "branches parameter must be a sequence of jaxprs",
+        )
+    };
+    let value = read_param(params, "branches").ok_or_else(bad)?;
+    let items = tuple_items(&value).ok_or_else(bad)?;
+    items
+        .iter()
+        .map(|item| {
+            let any = &**item as &dyn Any;
+            any.downcast_ref::<super::super::core::Jaxpr>()
+                .cloned()
+                .or_else(|| {
+                    any.downcast_ref::<Arc<super::super::core::Jaxpr>>()
+                        .map(|jaxpr| (**jaxpr).clone())
+                })
+                .ok_or_else(bad)
+        })
+        .collect()
+}
+
+/// Source `cond_p` (single-output index branches).
+pub fn cond(
+    index: usize,
+    operands: &[super::super::core::CoreIrValue],
+    branches: &[super::super::core::Jaxpr],
+) -> Result<Vec<super::super::core::CoreIrValue>, super::super::core::CoreIrError> {
+    use super::super::core::CoreIrError;
+    let items: Vec<super::super::tree_util::PyTreeValue> = branches
+        .iter()
+        .map(|jaxpr| Arc::new(jaxpr.clone()) as super::super::tree_util::PyTreeValue)
+        .collect();
+    let params = host_params(vec![(
+        "branches",
+        Arc::new(super::super::tree_util::PyTreeList(items)) as super::super::core::CoreIrValue,
+    )]);
+    let index_value: super::super::core::CoreIrValue =
+        Arc::new(crate::_src::host_array::HostArray::from_vec_i32(vec![
+            index as i32,
+        ])) as super::super::core::CoreIrValue;
+    let mut args = Vec::with_capacity(operands.len() + 1);
+    args.push(index_value);
+    args.extend(operands.iter().cloned());
+    if branches.is_empty() {
+        return Err(CoreIrError::Source(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            "cond requires at least one branch",
+        )));
+    }
+    super::eval::eval_primitive_host(cond_p(), &args, params)
+}
+
+/// Source `while_p` (cond/body jaxprs with `cond_nconsts`/`body_nconsts`).
+pub fn while_loop(
+    cond_jaxpr: &super::super::core::Jaxpr,
+    body_jaxpr: &super::super::core::Jaxpr,
+    cond_nconsts: usize,
+    body_nconsts: usize,
+    operands: &[super::super::core::CoreIrValue],
+) -> Result<Vec<super::super::core::CoreIrValue>, super::super::core::CoreIrError> {
+    let params = host_params(vec![
+        (
+            "cond_jaxpr",
+            Arc::new(cond_jaxpr.clone()) as super::super::core::CoreIrValue,
+        ),
+        (
+            "body_jaxpr",
+            Arc::new(body_jaxpr.clone()) as super::super::core::CoreIrValue,
+        ),
+        (
+            "cond_nconsts",
+            Arc::new(num_bigint::BigInt::from(cond_nconsts)) as super::super::core::CoreIrValue,
+        ),
+        (
+            "body_nconsts",
+            Arc::new(num_bigint::BigInt::from(body_nconsts)) as super::super::core::CoreIrValue,
+        ),
+    ]);
+    super::eval::eval_primitive_host(while_p(), operands, params)
+}
+
+/// Source `cond_p`.
+pub fn cond_p() -> &'static PrimitiveRef {
+    static COND_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("cond");
+        primitive.set_multiple_results(true);
+        configure_variadic_abstract_eval(&primitive, |args, params| {
+            args.first().ok_or_else(|| {
+                SourceError::new(
+                    super::super::core::SourceErrorClass::TypeError,
+                    "cond requires a branch index",
+                )
+            })?;
+            let branches = read_branches(params)?;
+            let branch = branches.first().ok_or_else(|| {
+                SourceError::new(
+                    super::super::core::SourceErrorClass::ValueError,
+                    "cond requires at least one branch",
+                )
+            })?;
+            Ok(branch
+                .outvars()
+                .read()
+                .expect("jaxpr outvars lock poisoned")
+                .iter()
+                .map(|atom| atom.aval())
+                .collect::<Vec<_>>())
+        });
+        PrimitiveRef::new(primitive)
+    });
+    &COND_P
+}
+
+/// Source `while_p`.
+pub fn while_p() -> &'static PrimitiveRef {
+    static WHILE_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("while");
+        primitive.set_multiple_results(true);
+        configure_variadic_abstract_eval(&primitive, |_args, params| {
+            let body = read_jaxpr_param(params, "body_jaxpr")?;
+            Ok(body
+                .outvars()
+                .read()
+                .expect("jaxpr outvars lock poisoned")
+                .iter()
+                .map(|atom| atom.aval())
+                .collect::<Vec<_>>())
+        });
+        PrimitiveRef::new(primitive)
+    });
+    &WHILE_P
+}
+
+fn configure_variadic_abstract_eval(
+    primitive: &Primitive,
+    rule: impl Fn(
+        &[CoreIrValue],
+        &super::super::core::JaxprParams,
+    ) -> Result<Vec<super::super::core::AbstractValueRef>, SourceError>
+    + Send
+    + Sync
+    + 'static,
+) {
+    primitive.def_abstract_eval(std::sync::Arc::new(
+        move |args: &[CoreIrValue], params: &super::super::core::JaxprParams| {
+            let outs = rule(args, params).map_err(super::super::core::CoreIrError::Source)?;
+            let items: Vec<super::super::tree_util::PyTreeValue> = outs
+                .into_iter()
+                .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::PyTreeValue)
+                .collect();
+            Ok(std::sync::Arc::new(PyTreeTuple(items)) as CoreIrValue)
+        },
+    ));
+}

@@ -272,6 +272,13 @@ equal shapes, `num_keys` bounds and the axis in the host provider, because
 flattens, descending reverses the ascending result (NaNs first), and stable
 descending `argsort` reverses array and iota before the sort.
 
+`lax.cond`/`lax.while_loop` (`cond_p`/`while_p`) execute the branch and
+cond/body jaxprs through `eval_host_jaxpr` with the host provider. `while`
+splits operands into `cond_nconsts`, `body_nconsts` and the carry and iterates
+until the cond jaxpr returns false (XLA's semantics, no iteration cap); `cond`
+selects the branch by the integer index operand and reports out-of-range
+indices as a `ValueError`.
+
 `lax.gather` (`src/_src/lax/lax.rs` + `host_gather`) implements the XLA gather
 for empty operand/start-index batching dims: output shape follows
 `_gather_shape_computation` (offset dims take the next non-collapsed slice size,
