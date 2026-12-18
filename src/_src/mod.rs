@@ -40,6 +40,7 @@ pub mod partition_spec;
 pub mod path;
 pub mod pjit;
 pub mod pretty_printer;
+pub mod prng;
 pub mod reduction_order;
 pub mod scipy;
 pub mod sharding;
