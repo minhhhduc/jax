@@ -1,6 +1,9 @@
 //! Cluster providers following the upstream JAX layout.
 
+pub mod cloud_tpu_cluster;
 pub mod cluster;
+pub mod k8s_cluster;
+pub mod mpi4py_cluster;
 pub mod ompi_cluster;
 pub mod slurm_cluster;
 
