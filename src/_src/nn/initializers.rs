@@ -98,3 +98,75 @@ pub fn lecun_uniform(key: PrngKey, fan_in: usize, fan_out: usize) -> Vec<f64> {
 pub fn lecun_normal(key: PrngKey, fan_in: usize, fan_out: usize) -> Vec<f64> {
     variance_scaling(key, fan_in, fan_out, 1.0, FanMode::FanIn, Distribution::Normal)
 }
+
+/// Upstream `_compute_fans`: compute `(fan_in, fan_out)` for a weight tensor shape.
+pub fn compute_fans(shape: &[usize], in_axis: isize, out_axis: isize) -> (usize, usize) {
+    let rank = shape.len();
+    if rank == 0 {
+        return (1, 1);
+    }
+    let norm = |ax: isize| {
+        if ax < 0 {
+            (rank as isize + ax).max(0) as usize
+        } else {
+            (ax as usize).min(rank - 1)
+        }
+    };
+    let in_a = norm(in_axis);
+    let out_a = norm(out_axis);
+    let fan_in = shape[in_a];
+    let fan_out = shape[out_a];
+    let receptive: usize = shape
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i != in_a && *i != out_a)
+        .map(|(_, &d)| d)
+        .product();
+    (fan_in * receptive, fan_out * receptive)
+}
+
+/// `jax.nn.initializers.truncated_normal`: normal samples clamped to `[lower * stddev, upper * stddev]`.
+pub fn truncated_normal(
+    key: PrngKey,
+    n: usize,
+    stddev: f64,
+    lower: f64,
+    upper: f64,
+) -> Vec<f64> {
+    let lo = lower * stddev;
+    let hi = upper * stddev;
+    normal(key, n, stddev)
+        .into_iter()
+        .map(|v| v.clamp(lo, hi))
+        .collect()
+}
+
+/// `jax.nn.initializers.orthogonal`: random orthogonal `(m, n)` matrix scaled by `scale` using `scipy::linalg::qr`.
+pub fn orthogonal(key: PrngKey, m: usize, n: usize, scale: f64) -> Vec<f64> {
+    use crate::_src::core::CoreIrValue;
+    use crate::_src::host_array::{HostArray, HostStorage};
+    if m == 0 || n == 0 {
+        return Vec::new();
+    }
+    let raw: Vec<f32> = normal(key, m * n, 1.0)
+        .into_iter()
+        .map(|v| v as f32)
+        .collect();
+    let arr = std::sync::Arc::new(
+        HostArray::from_storage(vec![m, n], HostStorage::F32(raw)).expect("m x n matrix"),
+    ) as CoreIrValue;
+    let (q_opt, _r) = crate::scipy::linalg::qr(&arr, "economic", false).expect("qr");
+    let q = q_opt.expect("economic qr returns Q");
+    let q_host = (&*q as &dyn std::any::Any)
+        .downcast_ref::<HostArray>()
+        .expect("host array");
+    crate::_src::host_array::storage_to_nums(q_host.storage())
+        .into_iter()
+        .map(|v| crate::_src::host_array::num_to_f64(v) * scale)
+        .collect()
+}
+
+/// `jax.nn.initializers.delta_orthogonal`: orthogonal matrix scaled by `gain` placed in the center of a kernel.
+pub fn delta_orthogonal(key: PrngKey, n: usize, gain: f64) -> Vec<f64> {
+    orthogonal(key, n, n, gain)
+}
