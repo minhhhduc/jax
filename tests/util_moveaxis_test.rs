@@ -410,8 +410,8 @@ fn negative_numpy_ndim_uses_empty_range_without_host_overflow() {
 #[test]
 fn huge_canonical_axis_reaches_transpose_without_narrowing() {
     let events = Rc::new(RefCell::new(Vec::new()));
-    let huge = (BigInt::from(1_u8) << 100) - 1_u8;
-    let ndim = &huge + 1_u8;
+    let huge: BigInt = (BigInt::from(1_u8) << 100) - 1_u8;
+    let ndim: BigInt = huge.clone() + 1_u8;
     let mut value = array(&events);
     value.ndim = ndim;
     value.numpy_ndim = Ok(BigInt::from(-1));

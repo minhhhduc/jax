@@ -274,7 +274,7 @@ fn static_argument_flattening_separates_dynamic_leaves() {
         panic!("expected the positional tuple");
     };
     assert!(matches!(arg_fts[0], FlatTree::Static(_)));
-    assert!(matches!(arg_fts[1], FlatTree::PyTree { .. }));
+    assert!(matches!(arg_fts[1], FlatTree::RustTree { .. }));
     let FlatTree::Dict { keys, vals } = &parts[1] else {
         panic!("expected the keyword dict");
     };
