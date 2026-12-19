@@ -1154,3 +1154,25 @@ fn batch_indexing_and_polynomial_roots() {
     assert!((r[1].0 - 2.0).abs() < 1e-6 && r[1].1.abs() < 1e-6);
     assert!((r[2].0 - 3.0).abs() < 1e-6 && r[2].1.abs() < 1e-6);
 }
+
+#[test]
+fn batch_float_decomp_and_ix() {
+    use jax::_src::numpy::lax_numpy;
+
+    let (frac, integ) = lax_numpy::modf(&arr(&[2], vec![2.75, -1.5])).unwrap();
+    close(&f32_data(&frac), &[0.75, -0.5]);
+    close(&f32_data(&integ), &[2.0, -1.0]);
+
+    let (m, e) = lax_numpy::frexp(&arr(&[2], vec![8.0, 0.0])).unwrap();
+    close(&f32_data(&m), &[0.5, 0.0]);
+    assert_eq!(i32_data(&e), vec![4, 0]);
+
+    let na = lax_numpy::nextafter(&arr(&[1], vec![1.0]), &arr(&[1], vec![2.0])).unwrap();
+    assert!(f32_data(&na)[0] > 1.0);
+    let sp = lax_numpy::spacing(&arr(&[1], vec![1.0])).unwrap();
+    assert!((f32_data(&sp)[0] - f32::EPSILON).abs() < 1e-10);
+
+    let ix = lax_numpy::ix_(&[arr(&[2], vec![1.0, 2.0]), arr(&[3], vec![10.0, 20.0, 30.0])]).unwrap();
+    assert_eq!(host(&ix[0]).shape(), &[2, 1]);
+    assert_eq!(host(&ix[1]).shape(), &[1, 3]);
+}
