@@ -777,6 +777,8 @@ pub enum SourceErrorClass {
     TracerIntegerConversionError,
     SpecMatchError,
     InconclusiveDimensionOperation,
+    ShardingTypeError,
+    ForbiddenCollectiveError,
     AttributeError,
     ProviderError,
     AssertionError,
