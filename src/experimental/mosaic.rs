@@ -13,4 +13,15 @@ impl MosaicConfig {
             enable_pipeline_emit: false,
         }
     }
+
+    pub fn with_pipeline_emit(mut self, enabled: bool) -> Self {
+        self.enable_pipeline_emit = enabled;
+        self
+    }
+
+    pub fn is_hopper_or_newer(&self) -> bool {
+        self.target_arch
+            .as_deref()
+            .is_some_and(|a| a.starts_with("sm_9") || a.starts_with("sm_10"))
+    }
 }

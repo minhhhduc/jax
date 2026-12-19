@@ -16,4 +16,13 @@ impl FusedOptions {
         }
         Ok(())
     }
+
+    pub fn with_space(mut self, space: impl Into<String>) -> Self {
+        self.out_spaces.push(space.into());
+        self
+    }
+
+    pub fn output_count(&self) -> usize {
+        self.out_spaces.len()
+    }
 }

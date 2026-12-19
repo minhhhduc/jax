@@ -16,3 +16,13 @@ pub fn process_index() -> usize {
 pub fn process_count() -> usize {
     current_state().map_or(1, |s| s.num_processes)
 }
+
+/// Single-host local fallback for `broadcast_one_to_all`.
+pub fn broadcast_one_to_all_f64(data: &[f64]) -> Vec<f64> {
+    data.to_vec()
+}
+
+/// Single-host local fallback for `process_allgather` (returns 1 copy per host).
+pub fn process_allgather_f64(data: &[f64]) -> Vec<Vec<f64>> {
+    vec![data.to_vec(); process_count().max(1)]
+}
