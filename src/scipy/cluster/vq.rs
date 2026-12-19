@@ -97,3 +97,84 @@ pub fn vq(
     ) as CoreIrValue;
     Ok((codes_arr, dists_arr))
 }
+
+/// Normalizes each feature column of row-major `[n_obs, n_features]` by its std dev.
+pub fn whiten(obs: &[f64], n_obs: usize, n_features: usize) -> Result<Vec<f64>, CoreIrError> {
+    if n_obs == 0 || n_features == 0 || obs.len() != n_obs * n_features {
+        return Err(value_error("invalid observation dimensions for whiten"));
+    }
+    let mut out = vec![0.0; obs.len()];
+    for f in 0..n_features {
+        let mean = (0..n_obs).map(|i| obs[i * n_features + f]).sum::<f64>() / n_obs as f64;
+        let var = (0..n_obs)
+            .map(|i| (obs[i * n_features + f] - mean).powi(2))
+            .sum::<f64>()
+            / n_obs as f64;
+        let std = var.sqrt();
+        for i in 0..n_obs {
+            let v = obs[i * n_features + f];
+            out[i * n_features + f] = if std == 0.0 { v } else { v / std };
+        }
+    }
+    Ok(out)
+}
+
+/// Deterministic Lloyd's k-means clustering returning `(centroids, mean_distortion)`.
+pub fn kmeans_lloyd(
+    obs: &[f64],
+    n_obs: usize,
+    n_features: usize,
+    init_centroids: &[f64],
+    k: usize,
+    max_iter: usize,
+) -> Result<(Vec<f64>, f64), CoreIrError> {
+    if n_obs == 0 || k == 0 || n_features == 0 {
+        return Err(value_error("n_obs, k, and n_features must be non-zero"));
+    }
+    if obs.len() != n_obs * n_features || init_centroids.len() != k * n_features {
+        return Err(value_error("buffer length does not match shape"));
+    }
+    let mut centroids = init_centroids.to_vec();
+    let mut distortion = 0.0;
+    for _ in 0..max_iter {
+        let mut sums = vec![0.0; k * n_features];
+        let mut counts = vec![0_usize; k];
+        distortion = 0.0;
+        for i in 0..n_obs {
+            let mut best_c = 0;
+            let mut best_d2 = f64::INFINITY;
+            for c in 0..k {
+                let mut d2 = 0.0;
+                for f in 0..n_features {
+                    let diff = obs[i * n_features + f] - centroids[c * n_features + f];
+                    d2 += diff * diff;
+                }
+                if d2 < best_d2 {
+                    best_d2 = d2;
+                    best_c = c;
+                }
+            }
+            distortion += best_d2.sqrt();
+            counts[best_c] += 1;
+            for f in 0..n_features {
+                sums[best_c * n_features + f] += obs[i * n_features + f];
+            }
+        }
+        let mut changed = false;
+        for c in 0..k {
+            if counts[c] > 0 {
+                for f in 0..n_features {
+                    let next = sums[c * n_features + f] / counts[c] as f64;
+                    if (next - centroids[c * n_features + f]).abs() > 1e-12 {
+                        changed = true;
+                    }
+                    centroids[c * n_features + f] = next;
+                }
+            }
+        }
+        if !changed {
+            break;
+        }
+    }
+    Ok((centroids, distortion / n_obs as f64))
+}
