@@ -1,0 +1,83 @@
+//! Port of `jax/_src/export/serialization.py` (versioned export envelope).
+
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+/// Magic header identifying a `rust-jax` exported computation envelope.
+pub const EXPORT_MAGIC: &[u8; 4] = b"JXER";
+
+/// Supported serialization format version range matching upstream `jax.export`.
+pub const MIN_SUPPORTED_CALLING_CONVENTION_VERSION: u32 = 9;
+pub const MAX_SUPPORTED_CALLING_CONVENTION_VERSION: u32 = 10;
+
+/// Minimal versioned serialized export envelope (no Python/pickle dependency).
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ExportedEnvelope {
+    pub version: u32,
+    pub function_name: String,
+    pub mlir_module: Vec<u8>,
+}
+
+impl ExportedEnvelope {
+    /// Encode this envelope into a deterministic binary byte vector.
+    pub fn serialize(&self) -> Result<Vec<u8>, CoreIrError> {
+        if self.version < MIN_SUPPORTED_CALLING_CONVENTION_VERSION
+            || self.version > MAX_SUPPORTED_CALLING_CONVENTION_VERSION
+        {
+            return Err(value_error(format!(
+                "unsupported export calling convention version {}; expected [{MIN_SUPPORTED_CALLING_CONVENTION_VERSION}..={MAX_SUPPORTED_CALLING_CONVENTION_VERSION}]",
+                self.version
+            )));
+        }
+        let name_bytes = self.function_name.as_bytes();
+        let mut out = Vec::with_capacity(16 + name_bytes.len() + self.mlir_module.len());
+        out.extend_from_slice(EXPORT_MAGIC);
+        out.extend_from_slice(&self.version.to_le_bytes());
+        out.extend_from_slice(&(name_bytes.len() as u32).to_le_bytes());
+        out.extend_from_slice(name_bytes);
+        out.extend_from_slice(&(self.mlir_module.len() as u64).to_le_bytes());
+        out.extend_from_slice(&self.mlir_module);
+        Ok(out)
+    }
+
+    /// Decode an [`ExportedEnvelope`] from bytes produced by [`Self::serialize`].
+    pub fn deserialize(bytes: &[u8]) -> Result<Self, CoreIrError> {
+        if bytes.len() < 12 || &bytes[..4] != EXPORT_MAGIC {
+            return Err(value_error("invalid export envelope header"));
+        }
+        let version = u32::from_le_bytes(bytes[4..8].try_into().unwrap());
+        if version < MIN_SUPPORTED_CALLING_CONVENTION_VERSION
+            || version > MAX_SUPPORTED_CALLING_CONVENTION_VERSION
+        {
+            return Err(value_error(format!(
+                "unsupported export calling convention version {version}"
+            )));
+        }
+        let name_len = u32::from_le_bytes(bytes[8..12].try_into().unwrap()) as usize;
+        let name_end = 12usize
+            .checked_add(name_len)
+            .ok_or_else(|| value_error("export name length overflow"))?;
+        if bytes.len() < name_end + 8 {
+            return Err(value_error("truncated export envelope"));
+        }
+        let function_name = std::str::from_utf8(&bytes[12..name_end])
+            .map_err(|_| value_error("invalid UTF-8 function name in export envelope"))?
+            .to_owned();
+        let mlir_len = u64::from_le_bytes(bytes[name_end..name_end + 8].try_into().unwrap()) as usize;
+        let mlir_start = name_end + 8;
+        let mlir_end = mlir_start
+            .checked_add(mlir_len)
+            .ok_or_else(|| value_error("export module length overflow"))?;
+        if bytes.len() != mlir_end {
+            return Err(value_error("export envelope length mismatch"));
+        }
+        Ok(Self {
+            version,
+            function_name,
+            mlir_module: bytes[mlir_start..mlir_end].to_vec(),
+        })
+    }
+}
