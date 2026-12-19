@@ -16,3 +16,41 @@ impl Default for OdeOptions {
         }
     }
 }
+
+/// Integrates `dy/dt = f(y, t)` on `t_grid` using classic 4th-order Runge-Kutta.
+pub fn odeint_rk4<F>(f: F, y0: &[f64], t_grid: &[f64]) -> Vec<Vec<f64>>
+where
+    F: Fn(&[f64], f64) -> Vec<f64>,
+{
+    if t_grid.is_empty() {
+        return Vec::new();
+    }
+    let dim = y0.len();
+    let mut results = Vec::with_capacity(t_grid.len());
+    let mut y = y0.to_vec();
+    results.push(y.clone());
+    let mut tmp = vec![0.0; dim];
+
+    for pair in t_grid.windows(2) {
+        let t = pair[0];
+        let h = pair[1] - t;
+        let k1 = f(&y, t);
+        for i in 0..dim {
+            tmp[i] = y[i] + 0.5 * h * k1[i];
+        }
+        let k2 = f(&tmp, t + 0.5 * h);
+        for i in 0..dim {
+            tmp[i] = y[i] + 0.5 * h * k2[i];
+        }
+        let k3 = f(&tmp, t + 0.5 * h);
+        for i in 0..dim {
+            tmp[i] = y[i] + h * k3[i];
+        }
+        let k4 = f(&tmp, t + h);
+        for i in 0..dim {
+            y[i] += (h / 6.0) * (k1[i] + 2.0 * k2[i] + 2.0 * k3[i] + k4[i]);
+        }
+        results.push(y.clone());
+    }
+    results
+}
