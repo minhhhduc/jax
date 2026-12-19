@@ -1014,3 +1014,23 @@ fn pallas_batch15_mosaic_prefetch() {
     assert!(should_await_prefetch(1, false));
     assert!(!should_await_prefetch(1, true));
 }
+
+#[test]
+fn pallas_batch16_tpu_interpret_mode_state() {
+    use jax::_src::pallas::mosaic::interpret::{
+        interpret_pallas_call::{
+            current_tpu_interpret_mode, force_tpu_interpret_mode, reset_tpu_interpret_mode_state,
+            set_tpu_interpret_mode,
+        },
+        params::InterpretParams,
+    };
+
+    reset_tpu_interpret_mode_state();
+    set_tpu_interpret_mode(None);
+    assert!(current_tpu_interpret_mode().is_none());
+
+    let p = InterpretParams::default();
+    let seen = force_tpu_interpret_mode(p.clone(), || current_tpu_interpret_mode());
+    assert_eq!(seen, Some(p));
+    assert!(current_tpu_interpret_mode().is_none());
+}
