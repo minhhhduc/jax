@@ -608,3 +608,42 @@ fn pallas_full_file_batch_fusion_and_mosaic_helpers() {
     assert_eq!(run_on_first_core(2, 0, || 7), Some(7));
     assert_eq!(run_on_first_core(2, 1, || 7), None);
 }
+
+#[test]
+fn pallas_batch2_custom_evaluate_layout_rules_fusible() {
+    use jax::_src::pallas::fuser::custom_evaluate::{
+        CustomEvaluateSettings, DISALLOWED_PRIMITIVES,
+    };
+    use jax::_src::pallas::fuser::fusible::{
+        validate_fusible_batch_size, FusibleMeta, DISABLE_NESTED_FUSE_CONFIG,
+    };
+    use jax::_src::pallas::mosaic_gpu::layout_rules::GPUTiledLayout;
+
+    assert_eq!(DISALLOWED_PRIMITIVES, ["scan", "while", "cond"]);
+    assert!(CustomEvaluateSettings::default().allow_transpose);
+
+    assert_eq!(DISABLE_NESTED_FUSE_CONFIG, "pallas_fuser_disable_nested_fuse");
+    assert!(validate_fusible_batch_size(1).is_ok());
+    assert!(validate_fusible_batch_size(4).is_err());
+    let meta = FusibleMeta::new(2, 3, true);
+    assert_eq!(meta.num_consts, 2);
+    assert_eq!(meta.num_in_avals, 3);
+
+    let layout = GPUTiledLayout {
+        tiling: vec![vec![8, 16]],
+        warp_dims: vec![0],
+        lane_dims: vec![1],
+        vector_dim: 1,
+    };
+    assert_eq!(layout.base_tile_shape(), &[8, 16]);
+    assert!(layout.validate_shape(&[2, 16, 32]).is_ok());
+    assert!(layout.validate_shape(&[16]).is_err());
+    assert!(layout.validate_shape(&[10, 32]).is_err());
+    let empty_layout = GPUTiledLayout {
+        tiling: vec![],
+        warp_dims: vec![],
+        lane_dims: vec![],
+        vector_dim: 0,
+    };
+    assert!(empty_layout.validate_shape(&[8, 16]).is_err());
+}
