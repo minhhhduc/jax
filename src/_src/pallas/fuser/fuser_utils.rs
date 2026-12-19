@@ -32,3 +32,419 @@ pub fn jaxpr_total_eqns(jaxpr: &Jaxpr) -> Result<usize, SourceError> {
     }
     Ok(local + nested)
 }
+
+// ---------------------------------------------------------------------------
+// Jaxpr structural comparison
+// ---------------------------------------------------------------------------
+
+use std::sync::Arc;
+
+use crate::_src::core::{AbstractValueRef, Atom, CoreIrValue, JaxprParams, Var};
+use crate::_src::host_array::HostArray;
+use crate::_src::pallas::core::{BlockSpec, IndexMapFunc};
+use crate::_src::tree_util::{RustTreeList, RustTreeTuple};
+
+/// Where a variable's value comes from inside a jaxpr.
+#[derive(Clone)]
+enum Origin {
+    Invar(usize),
+    Const(CoreIrValue),
+    Eqn { eqn: usize, index: usize },
+}
+
+struct SideCtx {
+    eqns: Vec<crate::_src::core::JaxprEqn>,
+    origins: Vec<(Var, Origin)>,
+    effectful: Vec<usize>,
+}
+
+impl SideCtx {
+    fn new(jaxpr: &Jaxpr) -> Self {
+        let eqns = jaxpr.eqns().read().expect("jaxpr eqns lock").clone();
+        let mut origins: Vec<(Var, Origin)> = Vec::new();
+        for (index, var) in jaxpr
+            .invars()
+            .read()
+            .expect("jaxpr invars lock")
+            .iter()
+            .enumerate()
+        {
+            origins.push((var.clone(), Origin::Invar(index)));
+        }
+        let constvars = jaxpr
+            .constvars()
+            .read()
+            .expect("jaxpr constvars lock")
+            .clone();
+        let consts = jaxpr.consts().read().expect("jaxpr consts lock").clone();
+        for (var, value) in constvars.iter().zip(consts.iter()) {
+            origins.push((var.clone(), Origin::Const(value.clone())));
+        }
+        for (eqn_index, eqn) in eqns.iter().enumerate() {
+            for (index, var) in eqn
+                .outvars()
+                .read()
+                .expect("eqn outvars lock")
+                .iter()
+                .enumerate()
+            {
+                origins.push((var.clone(), Origin::Eqn { eqn: eqn_index, index }));
+            }
+        }
+        let effectful = eqns
+            .iter()
+            .enumerate()
+            .filter_map(|(index, eqn)| (!eqn.effects().is_empty()).then_some(index))
+            .collect();
+        Self {
+            eqns,
+            origins,
+            effectful,
+        }
+    }
+
+    fn origin_of(&self, var: &Var) -> Option<&Origin> {
+        self.origins
+            .iter()
+            .find(|(candidate, _)| candidate == var)
+            .map(|(_, origin)| origin)
+    }
+}
+
+fn aval_eq(left: &AbstractValueRef, right: &AbstractValueRef) -> bool {
+    match (left.comparison(), right.comparison()) {
+        (Some(left), Some(right)) => {
+            left.shape == right.shape
+                && left.dtype == right.dtype
+                && left.weak_type == right.weak_type
+                && left.memory_space == right.memory_space
+                && option_eq(&left.sharding, &right.sharding)
+                && option_eq(&left.manual_axis_type, &right.manual_axis_type)
+                && option_eq(&left.layout, &right.layout)
+        }
+        _ => left.ptr_eq(right),
+    }
+}
+
+fn option_eq(left: &Option<CoreIrValue>, right: &Option<CoreIrValue>) -> bool {
+    match (left, right) {
+        (None, None) => true,
+        (Some(left), Some(right)) => Arc::ptr_eq(left, right),
+        _ => false,
+    }
+}
+
+fn avals_eq(left: &[AbstractValueRef], right: &[AbstractValueRef]) -> bool {
+    left.len() == right.len() && left.iter().zip(right.iter()).all(|(a, b)| aval_eq(a, b))
+}
+
+const MAX_COMPARE_DEPTH: usize = 64;
+
+/// Source `compare_jaxprs`: symbolic equivalence up to renaming and DCE.
+///
+/// Conservative: may return `false` for equivalent jaxprs, never `true` for
+/// different ones.
+pub fn compare_jaxprs(left: &Jaxpr, right: &Jaxpr) -> bool {
+    compare_jaxprs_at(left, right, 0)
+}
+
+fn same_value(left: &CoreIrValue, right: &CoreIrValue, depth: usize) -> bool {
+    if Arc::ptr_eq(left, right) {
+        return true;
+    }
+    let left_any = &**left as &dyn std::any::Any;
+    let right_any = &**right as &dyn std::any::Any;
+    if let (Some(a), Some(b)) = (
+        left_any.downcast_ref::<HostArray>(),
+        right_any.downcast_ref::<HostArray>(),
+    ) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (
+        left_any.downcast_ref::<num_bigint::BigInt>(),
+        right_any.downcast_ref::<num_bigint::BigInt>(),
+    ) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (
+        left_any.downcast_ref::<String>(),
+        right_any.downcast_ref::<String>(),
+    ) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (
+        left_any.downcast_ref::<bool>(),
+        right_any.downcast_ref::<bool>(),
+    ) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (
+        left_any.downcast_ref::<usize>(),
+        right_any.downcast_ref::<usize>(),
+    ) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (
+        left_any.downcast_ref::<i64>(),
+        right_any.downcast_ref::<i64>(),
+    ) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (
+        left_any.downcast_ref::<crate::_src::dtypes::DType>(),
+        right_any.downcast_ref::<crate::_src::dtypes::DType>(),
+    ) {
+        return a == b;
+    }
+    if let (Some(a), Some(b)) = (
+        left_any.downcast_ref::<Jaxpr>(),
+        right_any.downcast_ref::<Jaxpr>(),
+    ) {
+        return compare_jaxprs_at(a, b, depth + 1);
+    }
+    if let (Some(a), Some(b)) = (
+        left_any.downcast_ref::<RustTreeTuple>(),
+        right_any.downcast_ref::<RustTreeTuple>(),
+    ) {
+        return a.0.len() == b.0.len()
+            && a.0.iter().zip(b.0.iter()).all(|(a, b)| same_value(a, b, depth));
+    }
+    if let (Some(a), Some(b)) = (
+        left_any.downcast_ref::<RustTreeList>(),
+        right_any.downcast_ref::<RustTreeList>(),
+    ) {
+        return a.0.len() == b.0.len()
+            && a.0.iter().zip(b.0.iter()).all(|(a, b)| same_value(a, b, depth));
+    }
+    false
+}
+
+fn same_params(left: &JaxprParams, right: &JaxprParams, depth: usize) -> bool {
+    let left = left.read().expect("params lock").clone();
+    let right = right.read().expect("params lock").clone();
+    if left.len() != right.len() {
+        return false;
+    }
+    for (key, value) in left.iter() {
+        let Some(other) = right.get(key) else {
+            return false;
+        };
+        if !same_value(value, other, depth) {
+            return false;
+        }
+    }
+    true
+}
+
+fn same_atom(left: &Atom, right: &Atom, ctx1: &SideCtx, ctx2: &SideCtx, depth: usize) -> bool {
+    if !aval_eq(&left.aval(), &right.aval()) {
+        return false;
+    }
+    match (left, right) {
+        (Atom::Literal(left), Atom::Literal(right)) => same_value(&left.val(), &right.val(), depth),
+        (Atom::Var(left), Atom::Var(right)) => {
+            match (ctx1.origin_of(left), ctx2.origin_of(right)) {
+                (Some(Origin::Invar(a)), Some(Origin::Invar(b))) => a == b,
+                (Some(Origin::Const(a)), Some(Origin::Const(b))) => same_value(a, b, depth),
+                (
+                    Some(Origin::Eqn { eqn: e1, index: i1 }),
+                    Some(Origin::Eqn { eqn: e2, index: i2 }),
+                ) => i1 == i2 && same_eqn(*e1, *e2, ctx1, ctx2, depth),
+                _ => false,
+            }
+        }
+        _ => false,
+    }
+}
+
+fn same_eqn(
+    index1: usize,
+    index2: usize,
+    ctx1: &SideCtx,
+    ctx2: &SideCtx,
+    depth: usize,
+) -> bool {
+    let eqn1 = &ctx1.eqns[index1];
+    let eqn2 = &ctx2.eqns[index2];
+    let effects1 = eqn1.effects();
+    let effects2 = eqn2.effects();
+    if !effects1.is_empty() || !effects2.is_empty() {
+        // Effectful equations must correspond in program order.
+        let position1 = ctx1.effectful.iter().position(|&index| index == index1);
+        let position2 = ctx2.effectful.iter().position(|&index| index == index2);
+        if position1.is_none() || position1 != position2 {
+            return false;
+        }
+    }
+    if !eqn1.primitive().same_identity(&eqn2.primitive()) {
+        return false;
+    }
+    let invars1 = eqn1.invars().read().expect("eqn invars lock").clone();
+    let invars2 = eqn2.invars().read().expect("eqn invars lock").clone();
+    if invars1.len() != invars2.len() {
+        return false;
+    }
+    if !same_params(&eqn1.params(), &eqn2.params(), depth) {
+        return false;
+    }
+    invars1
+        .iter()
+        .zip(invars2.iter())
+        .all(|(a, b)| same_atom(a, b, ctx1, ctx2, depth))
+}
+
+fn compare_jaxprs_at(jaxpr1: &Jaxpr, jaxpr2: &Jaxpr, depth: usize) -> bool {
+    if depth > MAX_COMPARE_DEPTH {
+        return false;
+    }
+    if !avals_eq(&jaxpr1.in_avals(), &jaxpr2.in_avals())
+        || !avals_eq(&jaxpr1.out_avals(), &jaxpr2.out_avals())
+    {
+        return false;
+    }
+    let ctx1 = SideCtx::new(jaxpr1);
+    let ctx2 = SideCtx::new(jaxpr2);
+    if ctx1.effectful.len() != ctx2.effectful.len() {
+        return false;
+    }
+    let outvars1 = jaxpr1
+        .outvars()
+        .read()
+        .expect("jaxpr outvars lock")
+        .clone();
+    let outvars2 = jaxpr2
+        .outvars()
+        .read()
+        .expect("jaxpr outvars lock")
+        .clone();
+    if outvars1.len() != outvars2.len() {
+        return false;
+    }
+    if !outvars1
+        .iter()
+        .zip(outvars2.iter())
+        .all(|(a, b)| same_atom(a, b, &ctx1, &ctx2, depth))
+    {
+        return false;
+    }
+    // Effectful equations without outvars are unreachable from the outputs.
+    ctx1.effectful
+        .iter()
+        .zip(ctx2.effectful.iter())
+        .all(|(&e1, &e2)| same_eqn(e1, e2, &ctx1, &ctx2, depth))
+}
+
+// ---------------------------------------------------------------------------
+// State-discharge helpers
+// ---------------------------------------------------------------------------
+
+/// Source `get_write_indices`: positions of written/accumulated consts/invars.
+pub fn get_write_indices(jaxpr: &Jaxpr) -> BTreeSet<usize> {
+
+    use crate::_src::state::types::{AccumEffect, WriteEffect};
+
+    let mut all_vars: Vec<Var> = Vec::new();
+    all_vars.extend(
+        jaxpr
+            .constvars()
+            .read()
+            .expect("jaxpr constvars lock")
+            .iter()
+            .cloned(),
+    );
+    all_vars.extend(
+        jaxpr
+            .invars()
+            .read()
+            .expect("jaxpr invars lock")
+            .iter()
+            .cloned(),
+    );
+    let mut indices = BTreeSet::new();
+    let eqns = jaxpr.eqns().read().expect("jaxpr eqns lock").clone();
+    for eqn in eqns.iter() {
+        for effect in eqn.effects().iter() {
+            let writes = effect.is_instance_of::<WriteEffect>()
+                || effect.is_instance_of::<AccumEffect>();
+            if !writes {
+                continue;
+            }
+            let Some(input) = effect
+                .as_effect()
+                .jaxpr_input_atom_effect()
+                .map(|effect| *effect.input())
+            else {
+                continue;
+            };
+            // The translated ref effects store the constvar/invar position.
+            if input < all_vars.len() {
+                indices.insert(input);
+            }
+        }
+    }
+    indices
+}
+
+// ---------------------------------------------------------------------------
+// Block-spec helpers
+// ---------------------------------------------------------------------------
+
+/// Source `filter_no_block_specs`: `no_block_spec` entries become `None`.
+pub fn filter_no_block_specs(
+    values: &[CoreIrValue],
+    block_specs: &[Option<BlockSpec>],
+) -> (Vec<Option<CoreIrValue>>, Vec<Option<BlockSpec>>) {
+    let filtered_values = values
+        .iter()
+        .zip(block_specs.iter())
+        .map(|(value, spec)| match spec {
+            Some(_) => Some(value.clone()),
+            None => None,
+        })
+        .collect();
+    let filtered_specs = block_specs
+        .iter()
+        .map(|spec| spec.clone())
+        .collect();
+    (filtered_values, filtered_specs)
+}
+
+/// Source `block_spec_with_prefetch`: append the scalar-prefetch refs to each
+/// block spec's index map.
+pub fn block_spec_with_prefetch(
+    block_specs: &[Option<BlockSpec>],
+    scalar_prefetch_smem_refs: &[CoreIrValue],
+) -> Vec<Option<BlockSpec>> {
+    block_specs
+        .iter()
+        .map(|spec| {
+            let Some(spec) = spec else {
+                return None;
+            };
+            let Some(index_map) = &spec.index_map else {
+                return Some(spec.clone());
+            };
+            let original = index_map.clone();
+            let refs = scalar_prefetch_smem_refs.to_vec();
+            let mut wrapped = spec.clone();
+            wrapped.index_map = Some(IndexMapFunc::new(move |args: &[CoreIrValue]| {
+                let mut extended = args.to_vec();
+                extended.extend(refs.iter().cloned());
+                original.call(&extended)
+            }));
+            Some(wrapped)
+        })
+        .collect()
+}
+
+/// The `no_block_spec` sentinel re-exported for callers.
+pub const NO_BLOCK_SPEC_VALUE: crate::_src::pallas::core::NoBlockSpec =
+    crate::_src::pallas::core::NO_BLOCK_SPEC;
+
+/// Source `make_jaxpr` and `discharge_state` need the tracing/discharge layers.
+pub fn discharge_state_boundary() -> crate::_src::core::CoreIrError {
+    crate::_src::core::CoreIrError::Source(SourceError::new(
+        crate::_src::core::SourceErrorClass::NotImplementedError,
+        "fuser_utils.discharge_state needs the state-discharge jaxpr interpreter",
+    ))
+}
