@@ -18,8 +18,12 @@ fn experimental_pallas_ops_and_random_reexports() {
         jax::experimental::pallas::ops::tpu::splash_attention::splash_attention_kernel::KERNEL_NAME,
         "splash_attention_kernel"
     );
-    let p = jax::experimental::pallas::ops::tpu::random::philox::philox_4x32([0, 0], [0, 0, 0, 0]);
-    let t = jax::experimental::pallas::ops::tpu::random::threefry::threefry_4x32([0, 0, 0, 0], [0, 0, 0, 0]);
-    assert_ne!(p, [0, 0, 0, 0]);
-    assert_ne!(t, [0, 0, 0, 0]);
+    let p = jax::experimental::pallas::ops::tpu::random::philox::philox_4x32(1, 2, 3, 4, 5, 6, 10);
+    assert_ne!(p, (0, 0, 0, 0));
+    let grid = jax::experimental::pallas::ops::tpu::random::threefry::validate_threefry_grid(
+        &[512, 512],
+        (256, 256),
+    )
+    .unwrap();
+    assert_eq!(grid, vec![2, 2]);
 }
