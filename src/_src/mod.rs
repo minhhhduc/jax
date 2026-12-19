@@ -80,6 +80,7 @@ pub mod prng;
 pub mod profiler;
 pub mod program_order;
 pub mod public_test_util;
+pub mod random;
 pub mod reduction_order;
 pub mod r#ref;
 pub mod scipy;
