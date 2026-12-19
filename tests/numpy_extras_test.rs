@@ -60,4 +60,15 @@ fn numpy_error_helpers_match_upstream() {
     assert!(check_precondition_oob_gather(&[4], &[4], Behavior::Ignore).is_ok());
     assert!(check_precondition_oob_gather(&[4], &[4], Behavior::Raise).unwrap_err().to_string().contains("Out of bounds"));
     assert!(check_precondition_oob_gather(&[4], &[-5], Behavior::Raise).is_err());
+
+    use jax::_src::numpy::util::{
+        canonicalize_axis, check_no_float0s, rank_promotion_error, ref_arg_error, shape_size,
+    };
+    assert_eq!(canonicalize_axis(-1, 3).unwrap(), 2);
+    assert!(canonicalize_axis(3, 3).is_err());
+    assert_eq!(shape_size(&[2, 3, 4]), 24);
+    assert!(rank_promotion_error("add", &[&[2], &[3, 4]]).to_string().contains("jax_numpy_rank_promotion='raise'"));
+    assert!(ref_arg_error("add", "Ref{f32[2]}", Some(0)).to_string().contains("at position 0"));
+    assert!(check_no_float0s("add", &[DType::Float32]).is_ok());
+    assert!(check_no_float0s("add", &[DType::Float0]).unwrap_err().to_string().contains("float0 array"));
 }
