@@ -80,27 +80,22 @@ impl DecisionByElimination {
         if let Some(c) = poly.to_const() {
             return ShapeDecision::from_option_bool(Some(c >= 0));
         }
-        let vars = poly.get_vars();
-        if vars.len() == 1 {
-            let var = vars.into_iter().next().unwrap();
-            let term = DimTerm::from_var(&var);
-            let (lb, ub) = self.term_bounds(&term);
-            let mut z = BTreeMap::new();
-            z.insert(var.clone(), 0usize);
-            let mut o = BTreeMap::new();
-            o.insert(var, 1usize);
-            if let (Ok(v0), Ok(v1)) = (poly.evaluate(&z), poly.evaluate(&o)) {
-                let slope = (v1 - v0) as f64;
-                let base = v0 as f64;
-                let min_v = if slope >= 0.0 { base + slope * lb } else { base + slope * ub };
-                let max_v = if slope >= 0.0 { base + slope * ub } else { base + slope * lb };
-                if min_v >= 0.0 {
-                    return ShapeDecision::True;
-                }
-                if max_v < 0.0 {
-                    return ShapeDecision::False;
-                }
-            }
+        // Sound interval bound accumulation over all terms in `poly`.
+        let mut min_total = 0.0_f64;
+        let mut max_total = 0.0_f64;
+        for (term, &coeff_i) in poly.terms() {
+            let coeff = coeff_i as f64;
+            let (lb, ub) = self.term_bounds(term);
+            let a = coeff * lb;
+            let b = coeff * ub;
+            min_total += a.min(b);
+            max_total += a.max(b);
+        }
+        if min_total >= 0.0 {
+            return ShapeDecision::True;
+        }
+        if max_total < 0.0 {
+            return ShapeDecision::False;
         }
         ShapeDecision::Unknown
     }

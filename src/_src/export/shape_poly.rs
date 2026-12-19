@@ -247,6 +247,24 @@ impl DimPoly {
         self.terms.keys().flat_map(DimTerm::get_vars).collect()
     }
 
+    pub fn terms(&self) -> &BTreeMap<DimTerm, i64> {
+        &self.terms
+    }
+
+    /// Parse a polynomial dimension expression such as `"2*b + n - 1"` or `"(a + 1)*b"`.
+    pub fn parse(expr: &str) -> Result<Self, CoreIrError> {
+        let mut p = PolyParser::new(expr);
+        let result = p.parse_add_sub()?;
+        p.skip_ws();
+        if !p.is_eof() {
+            return Err(value_error(format!(
+                "unexpected trailing input {:?} in dimension expression {expr:?}",
+                &p.input[p.pos..]
+            )));
+        }
+        Ok(result)
+    }
+
     pub fn add(&self, other: &Self) -> Self {
         let mut terms = self.terms.clone();
         for (t, &c) in &other.terms {
@@ -436,6 +454,152 @@ pub fn symbolic_shape(shape_spec: &str) -> Result<Vec<DimExpr>, CoreIrError> {
             out.push(DimExpr::Var(tok.to_owned()));
         } else {
             return Err(value_error(format!("invalid symbolic dimension token {tok:?}")));
+        }
+    }
+    Ok(out)
+}
+
+struct PolyParser<'a> {
+    input: &'a str,
+    pos: usize,
+}
+
+impl<'a> PolyParser<'a> {
+    fn new(input: &'a str) -> Self {
+        Self { input, pos: 0 }
+    }
+
+    fn is_eof(&self) -> bool {
+        self.pos >= self.input.len()
+    }
+
+    fn peek(&self) -> Option<char> {
+        self.input[self.pos..].chars().next()
+    }
+
+    fn skip_ws(&mut self) {
+        while let Some(c) = self.peek() {
+            if c.is_ascii_whitespace() {
+                self.pos += c.len_utf8();
+            } else {
+                break;
+            }
+        }
+    }
+
+    fn parse_add_sub(&mut self) -> Result<DimPoly, CoreIrError> {
+        let mut acc = self.parse_mul()?;
+        loop {
+            self.skip_ws();
+            match self.peek() {
+                Some('+') => {
+                    self.pos += 1;
+                    let rhs = self.parse_mul()?;
+                    acc = acc.add(&rhs);
+                }
+                Some('-') => {
+                    self.pos += 1;
+                    let rhs = self.parse_mul()?;
+                    acc = acc.sub(&rhs);
+                }
+                _ => break,
+            }
+        }
+        Ok(acc)
+    }
+
+    fn parse_mul(&mut self) -> Result<DimPoly, CoreIrError> {
+        let mut acc = self.parse_unary()?;
+        loop {
+            self.skip_ws();
+            if self.peek() == Some('*') {
+                self.pos += 1;
+                let rhs = self.parse_unary()?;
+                acc = acc.mul(&rhs);
+            } else {
+                break;
+            }
+        }
+        Ok(acc)
+    }
+
+    fn parse_unary(&mut self) -> Result<DimPoly, CoreIrError> {
+        self.skip_ws();
+        match self.peek() {
+            Some('+') => {
+                self.pos += 1;
+                self.parse_unary()
+            }
+            Some('-') => {
+                self.pos += 1;
+                Ok(self.parse_unary()?.neg())
+            }
+            _ => self.parse_primary(),
+        }
+    }
+
+    fn parse_primary(&mut self) -> Result<DimPoly, CoreIrError> {
+        self.skip_ws();
+        match self.peek() {
+            Some('(') => {
+                self.pos += 1;
+                let inner = self.parse_add_sub()?;
+                self.skip_ws();
+                if self.peek() != Some(')') {
+                    return Err(value_error("unclosed '(' in dimension expression"));
+                }
+                self.pos += 1;
+                Ok(inner)
+            }
+            Some(c) if c.is_ascii_digit() => {
+                let start = self.pos;
+                while let Some(d) = self.peek() {
+                    if d.is_ascii_digit() {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                let val: i64 = self.input[start..self.pos]
+                    .parse()
+                    .map_err(|e| value_error(format!("invalid integer in dimension expression: {e}")))?;
+                Ok(DimPoly::from_const(val))
+            }
+            Some(c) if c.is_ascii_alphabetic() || c == '_' => {
+                let start = self.pos;
+                while let Some(ch) = self.peek() {
+                    if ch.is_ascii_alphanumeric() || ch == '_' {
+                        self.pos += 1;
+                    } else {
+                        break;
+                    }
+                }
+                Ok(DimPoly::from_var(&self.input[start..self.pos]))
+            }
+            other => Err(value_error(format!(
+                "unexpected token {other:?} in dimension expression {:?}",
+                self.input
+            ))),
+        }
+    }
+}
+
+/// Parse a comma-separated symbolic shape spec into full [`DimPoly`] expressions.
+pub fn symbolic_shape_polys(shape_spec: &str) -> Result<Vec<DimPoly>, CoreIrError> {
+    let trimmed = shape_spec.trim();
+    if trimmed.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut out = Vec::new();
+    for (idx, raw) in trimmed.split(',').enumerate() {
+        let tok = raw.trim();
+        if tok.is_empty() {
+            continue;
+        }
+        if tok == "_" {
+            out.push(DimPoly::from_var(format!("_dim{idx}")));
+        } else {
+            out.push(DimPoly::parse(tok)?);
         }
     }
     Ok(out)
