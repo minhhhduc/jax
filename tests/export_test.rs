@@ -44,3 +44,20 @@ fn symbolic_shape_parses_and_evaluates() {
     assert_eq!(dims[2].evaluate(&bindings).unwrap(), 4);
     assert!(symbolic_shape("a + b").is_err());
 }
+
+#[test]
+fn export_serialization_version_and_decision_helpers() {
+    use jax::_src::export::serialization::{expired_error_msg, SERIALIZATION_VERSION};
+    use jax::_src::export::shape_poly_decision::{bounds_decision_const, sgn};
+
+    assert_eq!(SERIALIZATION_VERSION, 13);
+    let msg = expired_error_msg(5, Some("0.8.0"));
+    assert!(msg.contains("serialization version 5."));
+    assert!(msg.contains("created with JAX version 0.8.0."));
+    assert!(!expired_error_msg(5, None).contains("created with JAX version"));
+
+    assert_eq!(sgn(0.0), 1);
+    assert_eq!(sgn(3.0), 1);
+    assert_eq!(sgn(-1.0), -1);
+    assert_eq!(bounds_decision_const(4.0), (4.0, 4.0));
+}
