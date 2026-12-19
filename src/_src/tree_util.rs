@@ -2632,3 +2632,16 @@ impl KeyPathProvider for PyTreeKeyPaths<'_> {
             .collect())
     }
 }
+
+// Rust-idiomatic aliases matching the planned `PyTree` -> `RustTree` rename.
+pub type RustTree = PyTree;
+pub type RustTreeValue = PyTreeValue;
+pub type RustTreeNone = PyTreeNone;
+pub type RustTreeTuple = PyTreeTuple;
+pub type RustTreeList = PyTreeList;
+pub type RustTreeDict = PyTreeDict;
+pub type RustTreeAuxValue = PyTreeAuxValue;
+pub type RustTreeRegistry = PyTreeRegistry;
+pub type RustTreeNodeKind = PyTreeNodeKind;
+pub type RustTreeNodeSpec = PyTreeNodeSpec;
+pub type RustTreeDef = PyTreeDef;
