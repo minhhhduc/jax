@@ -60,4 +60,31 @@ fn export_serialization_version_and_decision_helpers() {
     assert_eq!(sgn(3.0), 1);
     assert_eq!(sgn(-1.0), -1);
     assert_eq!(bounds_decision_const(4.0), (4.0, 4.0));
+
+    use jax::_src::export::shape_poly::{DimFactor, DimFactorOp};
+    let mut env = BTreeMap::new();
+    env.insert("a".to_owned(), 7);
+    let f_div = DimFactor::from_operation(
+        DimFactorOp::FloorDiv,
+        vec![DimExpr::Var("a".to_owned()), DimExpr::Const(2)],
+    );
+    let f_mod = DimFactor::from_operation(
+        DimFactorOp::Mod,
+        vec![DimExpr::Var("a".to_owned()), DimExpr::Const(2)],
+    );
+    let f_max = DimFactor::from_operation(
+        DimFactorOp::Max,
+        vec![DimExpr::Var("a".to_owned()), DimExpr::Const(10)],
+    );
+    let f_min = DimFactor::from_operation(
+        DimFactorOp::Min,
+        vec![DimExpr::Var("a".to_owned()), DimExpr::Const(10)],
+    );
+    assert_eq!(f_div.to_string(), "floordiv(a, 2)");
+    assert_eq!(f_div.evaluate(&env).unwrap(), 3);
+    assert_eq!(f_mod.evaluate(&env).unwrap(), 1);
+    assert_eq!(f_max.evaluate(&env).unwrap(), 10);
+    assert_eq!(f_min.evaluate(&env).unwrap(), 7);
+    assert!(f_div.get_vars().contains("a"));
+    assert!(DimFactor::from_var("missing").evaluate(&env).unwrap_err().to_string().contains("not appearing in the shapes"));
 }
