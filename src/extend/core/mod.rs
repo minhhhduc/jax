@@ -4,6 +4,8 @@
 //! still require Python-only primitive or dynamic-type machinery remain absent
 //! until their internal implementations exist.
 
+pub mod primitives;
+
 pub use crate::_src::core::{
     AbstractToken, DropVar, Jaxpr, JaxprEqn, Literal, Primitive, TraceTag, Var, check_jaxpr,
     find_top_trace, gensym, get_opaque_trace_state, jaxpr_as_fun, jaxprs_in_params, mapped_aval,
