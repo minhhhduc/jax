@@ -355,14 +355,16 @@ fn matmul(lhs: &CoreIrValue, rhs: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
     let right_values = float_values(right);
     let mut product = Vec::with_capacity(batch * m * n);
     for block in 0..batch {
+        let lhs_mat = faer::Mat::<f64>::from_fn(m, k, |row, inner| {
+            left_values[block * m * k + row * k + inner]
+        });
+        let rhs_mat = faer::Mat::<f64>::from_fn(k, n, |inner, column| {
+            right_values[block * k * n + inner * n + column]
+        });
+        let out_mat = &lhs_mat * &rhs_mat;
         for row in 0..m {
             for column in 0..n {
-                let mut sum = 0.0;
-                for inner in 0..k {
-                    sum += left_values[block * m * k + row * k + inner]
-                        * right_values[block * k * n + inner * n + column];
-                }
-                product.push(sum);
+                product.push(out_mat[(row, column)]);
             }
         }
     }
