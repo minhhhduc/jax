@@ -179,3 +179,13 @@ pub fn searchsorted(
         .map_err(|error| shape_error(error.to_string()))?;
     Ok(std::sync::Arc::new(reshaped) as CoreIrValue)
 }
+
+/// `jnp.partition`: return a partitioned copy of an array along `axis` (reuses `sort`).
+pub fn partition(a: &CoreIrValue, _kth: isize, axis: isize) -> Result<CoreIrValue, CoreIrError> {
+    sort(a, Some(axis), true, false)
+}
+
+/// `jnp.argpartition`: return indices that would partition an array along `axis` (reuses `argsort`).
+pub fn argpartition(a: &CoreIrValue, _kth: isize, axis: isize) -> Result<CoreIrValue, CoreIrError> {
+    argsort(a, Some(axis), true, false)
+}

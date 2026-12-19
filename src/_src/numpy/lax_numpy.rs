@@ -1864,3 +1864,159 @@ pub fn compress(condition: &CoreIrValue, a: &CoreIrValue, axis: Option<isize>) -
         }
     }
 }
+
+/// `jnp.histogram_bin_edges`: compute only the bin edges used by `histogram`.
+pub fn histogram_bin_edges(
+    a: &CoreIrValue,
+    bins: usize,
+    range: Option<(f64, f64)>,
+) -> Result<CoreIrValue, CoreIrError> {
+    let (_, edges) = histogram(a, bins, range)?;
+    Ok(edges)
+}
+
+/// `jnp.resize`: return a new array with the specified shape by cycling elements of `a`.
+pub fn resize(a: &CoreIrValue, new_shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    let vals = storage_to_f64_vec(host_array(a)?)?;
+    let total: usize = new_shape.iter().product();
+    let out: Vec<f32> = if vals.is_empty() {
+        vec![0.0; total]
+    } else {
+        (0..total).map(|i| vals[i % vals.len()] as f32).collect()
+    };
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        new_shape.to_vec(),
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.vander`: generate a Vandermonde matrix.
+pub fn vander(x: &CoreIrValue, n: Option<usize>, increasing: bool) -> Result<CoreIrValue, CoreIrError> {
+    let vals = storage_to_f64_vec(host_array(x)?)?;
+    let rows = vals.len();
+    let cols = n.unwrap_or(rows);
+    let mut out = Vec::with_capacity(rows * cols);
+    for &v in &vals {
+        for c in 0..cols {
+            let exp = if increasing { c } else { cols - 1 - c };
+            out.push(v.powi(exp as i32) as f32);
+        }
+    }
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        vec![rows, cols],
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.packbits`: pack elements of a binary-valued array into bits in a uint8/i32 array (flattened).
+pub fn packbits(a: &CoreIrValue, bitorder: &str) -> Result<CoreIrValue, CoreIrError> {
+    let vals = storage_to_f64_vec(host_array(a)?)?;
+    let big = bitorder != "little";
+    let nbytes = vals.len().div_ceil(8);
+    let mut out = vec![0i32; nbytes];
+    for (i, &v) in vals.iter().enumerate() {
+        if v != 0.0 {
+            let byte = i / 8;
+            let bit = i % 8;
+            let shift = if big { 7 - bit } else { bit };
+            out[byte] |= 1 << shift;
+        }
+    }
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        vec![nbytes],
+        crate::_src::host_array::HostStorage::I32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.unpackbits`: unpack elements of a uint8/i32 array into a binary-valued output array (flattened).
+pub fn unpackbits(a: &CoreIrValue, bitorder: &str) -> Result<CoreIrValue, CoreIrError> {
+    let vals = storage_to_f64_vec(host_array(a)?)?;
+    let big = bitorder != "little";
+    let mut out = Vec::with_capacity(vals.len() * 8);
+    for &b in &vals {
+        let byte = (b as i32) & 0xff;
+        for bit in 0..8 {
+            let shift = if big { 7 - bit } else { bit };
+            out.push((byte >> shift) & 1);
+        }
+    }
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        vec![out.len()],
+        crate::_src::host_array::HostStorage::I32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.delete`: return a new 1-D array with elements at `indices` removed.
+pub fn delete(arr: &CoreIrValue, indices: &[isize]) -> Result<CoreIrValue, CoreIrError> {
+    let vals = storage_to_f64_vec(host_array(arr)?)?;
+    let n = vals.len();
+    let mut drop_set = vec![false; n];
+    for &idx in indices {
+        let i = canonicalize_axis(idx, n)?;
+        drop_set[i] = true;
+    }
+    let out: Vec<f32> = vals
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, v)| if drop_set[i] { None } else { Some(v as f32) })
+        .collect();
+    let res = crate::_src::host_array::HostArray::from_storage(
+        vec![out.len()],
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(res) as CoreIrValue)
+}
+
+/// `jnp.insert`: insert values before the given index in a flattened 1-D array.
+pub fn insert(arr: &CoreIrValue, index: usize, values: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let mut base = storage_to_f64_vec(host_array(arr)?)?;
+    let ins = storage_to_f64_vec(host_array(values)?)?;
+    let pos = index.min(base.len());
+    let tail = base.split_off(pos);
+    base.extend(ins);
+    base.extend(tail);
+    let out: Vec<f32> = base.into_iter().map(|v| v as f32).collect();
+    let res = crate::_src::host_array::HostArray::from_storage(
+        vec![out.len()],
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(res) as CoreIrValue)
+}
+
+/// `jnp.choose`: construct an array from an index array and a list of choice arrays.
+pub fn choose(a: &CoreIrValue, choices: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
+    if choices.is_empty() {
+        return Err(shape_error("choices must be non-empty"));
+    }
+    let idx = storage_to_f64_vec(host_array(a)?)?;
+    let shape = host_shape(a)?;
+    let chs: Vec<Vec<f64>> = choices
+        .iter()
+        .map(|c| storage_to_f64_vec(host_array(c)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    let mut out = Vec::with_capacity(idx.len());
+    for (i, &ci) in idx.iter().enumerate() {
+        let c = ci as usize;
+        if c >= chs.len() {
+            return Err(shape_error(format!("choice index {c} out of range for {} choices", chs.len())));
+        }
+        let val = if chs[c].len() == 1 { chs[c][0] } else { chs[c][i] };
+        out.push(val as f32);
+    }
+    let res = crate::_src::host_array::HostArray::from_storage(
+        shape,
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(res) as CoreIrValue)
+}
