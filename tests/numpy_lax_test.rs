@@ -1096,3 +1096,31 @@ fn bitwise_and_shift_ufuncs() {
     assert_eq!(i32_data(&ufuncs::left_shift(&a, &s).unwrap()), vec![12, 12]);
     assert_eq!(i32_data(&ufuncs::right_shift(&a, &s).unwrap()), vec![3, 0]);
 }
+
+#[test]
+fn batch_shape_bits_and_partition() {
+    use jax::_src::numpy::{lax_numpy, sorting};
+
+    close(
+        &f32_data(&lax_numpy::histogram_bin_edges(&arr(&[3], vec![0.0, 1.0, 2.0]), 2, Some((0.0, 2.0))).unwrap()),
+        &[0.0, 1.0, 2.0],
+    );
+    let r = lax_numpy::resize(&arr(&[2], vec![1.0, 2.0]), &[2, 3]).unwrap();
+    assert_eq!(host(&r).shape(), &[2, 3]);
+    close(&f32_data(&r), &[1.0, 2.0, 1.0, 2.0, 1.0, 2.0]);
+    let v = lax_numpy::vander(&arr(&[2], vec![2.0, 3.0]), Some(3), true).unwrap();
+    assert_eq!(host(&v).shape(), &[2, 3]);
+    close(&f32_data(&v), &[1.0, 2.0, 4.0, 1.0, 3.0, 9.0]);
+    let packed = lax_numpy::packbits(&arr(&[8], vec![1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]), "big").unwrap();
+    assert_eq!(i32_data(&packed), vec![0b1010_0001]);
+    let unpacked = lax_numpy::unpackbits(&packed, "big").unwrap();
+    assert_eq!(i32_data(&unpacked), vec![1, 0, 1, 0, 0, 0, 0, 1]);
+    close(&f32_data(&lax_numpy::delete(&arr(&[4], vec![1.0, 2.0, 3.0, 4.0]), &[1, -1]).unwrap()), &[1.0, 3.0]);
+    close(&f32_data(&lax_numpy::insert(&arr(&[3], vec![1.0, 2.0, 3.0]), 1, &arr(&[2], vec![9.0, 8.0])).unwrap()), &[1.0, 9.0, 8.0, 2.0, 3.0]);
+    close(
+        &f32_data(&lax_numpy::choose(&arr(&[3], vec![0.0, 1.0, 0.0]), &[arr(&[3], vec![10.0, 20.0, 30.0]), arr(&[3], vec![100.0, 200.0, 300.0])]).unwrap()),
+        &[10.0, 200.0, 30.0],
+    );
+    close(&f32_data(&sorting::partition(&arr(&[4], vec![3.0, 1.0, 4.0, 2.0]), 2, 0).unwrap()), &[1.0, 2.0, 3.0, 4.0]);
+    assert_eq!(i32_data(&sorting::argpartition(&arr(&[4], vec![3.0, 1.0, 4.0, 2.0]), 2, 0).unwrap()), vec![1, 3, 0, 2]);
+}
