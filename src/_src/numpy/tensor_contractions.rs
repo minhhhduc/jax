@@ -50,3 +50,43 @@ pub fn outer(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     let row = reshape(b, &[1, b_shape[0] as isize])?;
     multiply(&column, &row)
 }
+
+/// `jnp.vdot`: dot product of two flattened vectors.
+pub fn vdot(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let af = super::lax_numpy::ravel(a)?;
+    let bf = super::lax_numpy::ravel(b)?;
+    dot(&af, &bf)
+}
+
+/// `jnp.inner`: inner product along the last axes of `a` and `b`.
+pub fn inner(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let a_shape = host_shape(a)?;
+    let b_shape = host_shape(b)?;
+    if a_shape.is_empty() || b_shape.is_empty() {
+        return multiply(a, b);
+    }
+    let a_last = a_shape.len() - 1;
+    let b_last = b_shape.len() - 1;
+    crate::_src::lax::lax::dot_general(a, b, &((vec![a_last], vec![b_last]), (vec![], vec![])))
+}
+
+/// `jnp.kron`: Kronecker product of two 1-D or 2-D arrays.
+pub fn kron(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let a_shape = host_shape(a)?;
+    let b_shape = host_shape(b)?;
+    match (a_shape.len(), b_shape.len()) {
+        (1, 1) => {
+            let out = outer(a, b)?;
+            reshape(&out, &[(a_shape[0] * b_shape[0]) as isize])
+        }
+        (2, 2) => {
+            let (m, n) = (a_shape[0], a_shape[1]);
+            let (p, q) = (b_shape[0], b_shape[1]);
+            let a_exp = reshape(a, &[m as isize, 1, n as isize, 1])?;
+            let b_exp = reshape(b, &[1, p as isize, 1, q as isize])?;
+            let prod = multiply(&a_exp, &b_exp)?;
+            reshape(&prod, &[(m * p) as isize, (n * q) as isize])
+        }
+        _ => Err(shape_error("kron currently supports 1-D or 2-D operands")),
+    }
+}
