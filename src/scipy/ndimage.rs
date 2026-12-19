@@ -126,14 +126,16 @@ pub fn gaussian_filter1d(
     for w in &mut kernel {
         *w /= sum;
     }
-    let mut out = Vec::with_capacity(input.len());
-    for i in 0..input.len() as isize {
-        let mut acc = 0.0;
-        for (idx, &w) in kernel.iter().enumerate() {
-            let k = idx as isize - radius;
-            acc += sample_1d(input, i + k, mode, cval)? * w;
-        }
-        out.push(acc);
-    }
-    Ok(out)
+    use rayon::prelude::*;
+    (0..input.len() as isize)
+        .into_par_iter()
+        .map(|i| {
+            let mut acc = 0.0;
+            for (idx, &w) in kernel.iter().enumerate() {
+                let k = idx as isize - radius;
+                acc += sample_1d(input, i + k, mode, cval)? * w;
+            }
+            Ok(acc)
+        })
+        .collect()
 }

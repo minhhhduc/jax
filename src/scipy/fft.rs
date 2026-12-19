@@ -50,46 +50,68 @@ fn float_dtype(input: DType) -> DType {
     }
 }
 
-/// Type-2 DCT along `axis` for a `[lanes, length]` view.
+/// Type-2 DCT / IDCT along a single lane using SIMD $O(N \log N)$ `rustfft`.
 fn dct_lane(values: &[f64], length: usize, norm: &str, transform: bool) -> Vec<f64> {
+    use num_complex::Complex64;
+    use rustfft::FftPlanner;
+
+    if length == 0 {
+        return Vec::new();
+    }
     let mut output = vec![0.0; length];
-    let scale = std::f64::consts::PI / (2.0 * length as f64);
+    let n_f = length as f64;
+    let half_angle = std::f64::consts::PI / (2.0 * n_f);
+    let mut planner = FftPlanner::<f64>::new();
+
     if transform {
-        // Forward: y_k = 2 * sum x_n cos(pi k (2n+1) / 2N), or the orthonormal
-        // variant y_0 = sqrt(1/N) sum x, y_k = sqrt(2/N) sum x cos.
-        for (k, slot) in output.iter_mut().enumerate().take(length) {
-            let mut sum = 0.0;
-            for (n, &value) in values.iter().enumerate().take(length) {
-                sum += value * (scale * (k as f64) * (2 * n + 1) as f64).cos();
-            }
+        // Makhoul's O(N log N) DCT-II via N-point FFT of reordered even/odd indices.
+        let mut buf = vec![Complex64::new(0.0, 0.0); length];
+        for i in 0..length {
+            let src = if i < length.div_ceil(2) {
+                2 * i
+            } else {
+                2 * (length - i) - 1
+            };
+            let v = values.get(src).copied().unwrap_or(0.0);
+            buf[i] = Complex64::new(v, 0.0);
+        }
+        planner.plan_fft_forward(length).process(&mut buf);
+        for (k, slot) in output.iter_mut().enumerate() {
+            let theta = -half_angle * k as f64;
+            let twiddle = Complex64::new(theta.cos(), theta.sin());
+            let sum = (buf[k] * twiddle).re;
             *slot = match norm {
-                "ortho" if k == 0 => sum / (length as f64).sqrt(),
-                "ortho" => sum * (2.0 / length as f64).sqrt(),
+                "ortho" if k == 0 => sum / n_f.sqrt(),
+                "ortho" => sum * (2.0 / n_f).sqrt(),
                 _ => 2.0 * sum,
             };
         }
     } else {
-        // Inverse: x_n = (y_0 + 2 sum_{k>=1} y_k cos) / (2N), or the
-        // orthonormal transpose for `"ortho"`.
-        for (n, slot) in output.iter_mut().enumerate().take(length) {
-            *slot = match norm {
-                "ortho" => {
-                    let mut ortho_sum = values[0] / (length as f64).sqrt();
-                    for (k, &value) in values.iter().enumerate().skip(1) {
-                        ortho_sum += value
-                            * (2.0 / length as f64).sqrt()
-                            * (scale * (k as f64) * (2 * n + 1) as f64).cos();
-                    }
-                    ortho_sum
-                }
-                _ => {
-                    let mut sum = values[0];
-                    for (k, &value) in values.iter().enumerate().skip(1) {
-                        sum += 2.0 * value * (scale * (k as f64) * (2 * n + 1) as f64).cos();
-                    }
-                    sum / (2.0 * length as f64)
-                }
+        // Inverse DCT-II (DCT-III) via N-point inverse FFT of twiddled spectrum.
+        let mut buf = vec![Complex64::new(0.0, 0.0); length];
+        for k in 0..length {
+            let yk = values.get(k).copied().unwrap_or(0.0);
+            let scaled = match norm {
+                "ortho" if k == 0 => yk / n_f.sqrt(),
+                "ortho" => yk * (2.0 / n_f).sqrt(),
+                _ if k == 0 => yk / (2.0 * n_f),
+                _ => yk / n_f,
             };
+            let theta = half_angle * k as f64;
+            buf[k] = Complex64::new(theta.cos(), theta.sin()) * scaled;
+        }
+        // Standard Makhoul scaling puts 0.5 factor on k=0 vs k>0 when using full IFFT:
+        // Wait: X_0 is real and sum_{k=1}^{N-1} is doubled by Hermitian symmetry.
+        // Using forward DFT on half-spectrum: re(buf[0] + sum_{k=1}^{N-1} buf[k] * exp(...)).
+        // Exact match with N-point inverse FFT (unscaled):
+        planner.plan_fft_inverse(length).process(&mut buf);
+        for i in 0..length {
+            let dst = if i < length.div_ceil(2) {
+                2 * i
+            } else {
+                2 * (length - i) - 1
+            };
+            output[dst] = buf[i].re;
         }
     }
     output

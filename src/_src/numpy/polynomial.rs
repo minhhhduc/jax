@@ -166,44 +166,13 @@ pub fn polyfit(x: &[f64], y: &[f64], deg: usize) -> Result<Vec<f64>, CoreIrError
             }
         }
     }
-    // Gaussian elimination with partial pivoting.
-    for col in 0..m {
-        let mut pivot = col;
-        let mut best = ata[col * m + col].abs();
-        for row in col + 1..m {
-            let v = ata[row * m + col].abs();
-            if v > best {
-                best = v;
-                pivot = row;
-            }
-        }
-        if best < 1e-14 {
-            return Err(value_error("singular Vandermonde system in polyfit"));
-        }
-        if pivot != col {
-            for k in col..m {
-                ata.swap(col * m + k, pivot * m + k);
-            }
-            atb.swap(col, pivot);
-        }
-        let diag = ata[col * m + col];
-        for row in col + 1..m {
-            let factor = ata[row * m + col] / diag;
-            for k in col..m {
-                ata[row * m + k] -= factor * ata[col * m + k];
-            }
-            atb[row] -= factor * atb[col];
-        }
-    }
-    let mut coeffs = vec![0.0; m];
-    for row in (0..m).rev() {
-        let mut s = atb[row];
-        for k in row + 1..m {
-            s -= ata[row * m + k] * coeffs[k];
-        }
-        coeffs[row] = s / ata[row * m + row];
-    }
-    Ok(coeffs)
+    let mat = nalgebra::DMatrix::from_row_slice(m, m, &ata);
+    let rhs = nalgebra::DVector::from_column_slice(&atb);
+    let coeffs = mat
+        .lu()
+        .solve(&rhs)
+        .ok_or_else(|| value_error("singular Vandermonde system in polyfit"))?;
+    Ok(coeffs.as_slice().to_vec())
 }
 
 /// Evaluates a Chebyshev series `sum_k c[k] * T_k(x)` using Clenshaw's recurrence.
