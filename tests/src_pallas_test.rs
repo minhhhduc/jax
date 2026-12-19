@@ -1,0 +1,25 @@
+use jax::_src::pallas::core::{BlockSpec, MemorySpace};
+use jax::_src::pallas::cost_estimate::CostEstimate;
+use jax::_src::pallas::pallas_call::PallasCallOptions;
+use jax::_src::pallas::primitives::PALLAS_PRIMITIVE_NAMES;
+use jax::_src::pallas::triton::TritonCompilerParams;
+use jax::_src::pallas::utils::{cdiv, next_power_of_2};
+
+#[test]
+fn src_pallas_helpers_work() {
+    let bs = BlockSpec::new(vec![Some(16), Some(32)], MemorySpace::Vmem);
+    assert_eq!(bs.memory_space, MemorySpace::Vmem);
+
+    let ce = CostEstimate::default();
+    assert_eq!(ce.flops, 0);
+
+    assert_eq!(cdiv(10, 3), 4);
+    assert_eq!(cdiv(10, 0), 0);
+    assert_eq!(next_power_of_2(0), 1);
+    assert_eq!(next_power_of_2(5), 8);
+    assert_eq!(next_power_of_2(8), 8);
+
+    assert!(!PallasCallOptions::default().interpret);
+    assert!(PALLAS_PRIMITIVE_NAMES.contains(&"load"));
+    assert_eq!(TritonCompilerParams::default().num_warps, 0);
+}
