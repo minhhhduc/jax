@@ -1,2 +1,145 @@
-//! Port of `jax/experimental/pallas/kernel.py`.
+//! Source translation of `jax/experimental/pallas/ops/tpu/ragged_paged_attention/kernel.py`
+//! (`DEFAULT_MASK_VALUE`, `static_validate_inputs`, and `dynamic_validate_inputs`).
+
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::dtypes::DType;
+
 pub const KERNEL_NAME: &str = "kernel";
+
+/// Exact value `-0.7 * float(jnp.finfo(jnp.float32).max)`.
+pub const DEFAULT_MASK_VALUE: f32 = -0.7 * f32::MAX;
+
+fn value_error(msg: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn static_validate_inputs(
+    q_shape: (usize, usize, usize),
+    kv_pages_shape: (usize, usize, usize, usize),
+    kv_lens_shape: &[usize],
+    kv_lens_dtype: DType,
+    page_indices_shape: (usize, usize),
+    page_indices_dtype: DType,
+    cu_q_lens_shape: &[usize],
+    cu_q_lens_dtype: DType,
+    num_seqs_shape: &[usize],
+    sliding_window: Option<isize>,
+    soft_cap: Option<f64>,
+    num_kv_pages_per_block: Option<usize>,
+    num_queries_per_block: Option<isize>,
+    vmem_limit_bytes: Option<isize>,
+) -> Result<(), CoreIrError> {
+    let (_, num_q_heads, head_dim) = q_shape;
+    let (_, _, num_combined_kv_heads, head_dim_k) = kv_pages_shape;
+    if !num_combined_kv_heads.is_multiple_of(2) || num_combined_kv_heads == 0 {
+        return Err(value_error("num_combined_kv_heads must be a positive even integer"));
+    }
+    let num_kv_heads = num_combined_kv_heads / 2;
+    let (max_num_seqs, pages_per_seq) = page_indices_shape;
+
+    if num_seqs_shape != [1] {
+        return Err(value_error(format!(
+            "num_seqs.shape={num_seqs_shape:?} must be (1,)"
+        )));
+    }
+    if head_dim_k != head_dim {
+        return Err(value_error(format!(
+            "Q head_dim {head_dim} must be the same as that of K/V {head_dim_k}."
+        )));
+    }
+    if kv_lens_shape != [max_num_seqs] {
+        return Err(value_error(format!(
+            "Expected kv_lens.shape={kv_lens_shape:?} to be ({max_num_seqs},) where `max_num_seqs` is `page_indices.shape[0]`."
+        )));
+    }
+    if cu_q_lens_shape != [max_num_seqs + 1] {
+        return Err(value_error(format!(
+            "Expected cu_q_lens.shape={cu_q_lens_shape:?} to be ({},)  where `max_num_seqs` is `page_indices.shape[0]`.",
+            max_num_seqs + 1
+        )));
+    }
+    if kv_lens_dtype != DType::Int32
+        || page_indices_dtype != DType::Int32
+        || cu_q_lens_dtype != DType::Int32
+    {
+        return Err(value_error(format!(
+            "The dtype of `kv_lens`, `page_indices`, and `cu_q_lens` must be int32. Got kv_lens.dtype={kv_lens_dtype:?}, page_indices.dtype={page_indices_dtype:?}, cu_q_lens.dtype={cu_q_lens_dtype:?}."
+        )));
+    }
+    if !num_q_heads.is_multiple_of(num_kv_heads) {
+        return Err(value_error(format!(
+            "num_q_heads={num_q_heads} must be divisible by num_kv_heads={num_kv_heads}"
+        )));
+    }
+    if let Some(sw) = sliding_window {
+        if sw <= 0 {
+            return Err(value_error(format!("sliding_window={sw} must be positive.")));
+        }
+    }
+    if soft_cap == Some(0.0) {
+        return Err(value_error("soft_cap=0.0 must not be 0.0."));
+    }
+    if let Some(np) = num_kv_pages_per_block {
+        if np == 0 || np > pages_per_seq {
+            return Err(value_error(format!(
+                "num_kv_pages_per_block={np} must be in range (0, {pages_per_seq}]."
+            )));
+        }
+    }
+    if let Some(nq) = num_queries_per_block {
+        if nq <= 0 {
+            return Err(value_error(format!(
+                "num_queries_per_block={nq} must be positive."
+            )));
+        }
+    }
+    if let Some(vb) = vmem_limit_bytes {
+        if vb <= 0 {
+            return Err(value_error(format!(
+                "vmem_limit_bytes={vb} must be positive."
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Validates runtime sequence counts, page counts, and query/KV lengths.
+pub fn dynamic_validate_inputs(
+    max_num_batched_tokens: usize,
+    page_size: usize,
+    max_num_seqs: usize,
+    pages_per_seq: usize,
+    kv_lens: &[usize],
+    cu_q_lens: &[usize],
+    num_seqs: usize,
+) -> Result<(), CoreIrError> {
+    if num_seqs > max_num_seqs {
+        return Err(value_error(format!(
+            "num_seqs[0]={num_seqs} must be less or equal to max_num_seqs={max_num_seqs}"
+        )));
+    }
+    let max_kv_len = kv_lens.iter().copied().max().unwrap_or(0);
+    let min_pages_per_seq = max_kv_len.div_ceil(page_size.max(1));
+    if pages_per_seq < min_pages_per_seq {
+        return Err(value_error(format!(
+            "pages_per_seq={pages_per_seq} must be greater or equal to min_pages_per_seq={min_pages_per_seq} given max_kv_len={max_kv_len} and page_size={page_size}."
+        )));
+    }
+    if cu_q_lens[num_seqs] > max_num_batched_tokens {
+        return Err(value_error(format!(
+            "Total q tokens {} must be less or equal to max_num_batched_tokens={max_num_batched_tokens}.",
+            cu_q_lens[num_seqs]
+        )));
+    }
+    for i in 0..num_seqs {
+        let q_len = cu_q_lens[i + 1] - cu_q_lens[i];
+        let kv_len = kv_lens[i];
+        if q_len > kv_len {
+            return Err(value_error(format!(
+                "q_len={q_len} must be less or equal to kv_len={kv_len} at sequence {i}."
+            )));
+        }
+    }
+    Ok(())
+}
