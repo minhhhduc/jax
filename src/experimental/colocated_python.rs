@@ -13,4 +13,14 @@ impl ColocatedSpec {
             num_devices,
         }
     }
+
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if self.name.is_empty() {
+            return Err("colocated spec name must be non-empty");
+        }
+        if self.num_devices == 0 {
+            return Err("colocated spec requires at least one device");
+        }
+        Ok(())
+    }
 }

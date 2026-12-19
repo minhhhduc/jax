@@ -12,4 +12,12 @@ impl<T> Thunk<T> {
     pub fn get_or_init<F: FnOnce() -> T>(&mut self, init: F) -> &T {
         self.value.get_or_insert_with(init)
     }
+
+    pub fn is_initialized(&self) -> bool {
+        self.value.is_some()
+    }
+
+    pub fn take(&mut self) -> Option<T> {
+        self.value.take()
+    }
 }

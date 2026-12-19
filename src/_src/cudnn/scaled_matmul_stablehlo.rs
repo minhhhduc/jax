@@ -11,4 +11,10 @@ impl ScaledMatmulConfig {
             preferred_element_type: Some(dtype.into()),
         }
     }
+
+    pub fn is_fp8(&self) -> bool {
+        self.preferred_element_type
+            .as_deref()
+            .is_some_and(|d| d.starts_with("f8_"))
+    }
 }
