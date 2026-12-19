@@ -1,4 +1,4 @@
-//! Port of `jax/_src/ops/special.py` (`logsumexp` helper).
+//! Port of `jax/_src/ops/special.py` (`logsumexp`, `log_softmax`, `softmax`).
 
 /// Numerically stable `log(sum(exp(x)))` for a 1-D slice.
 pub fn logsumexp(xs: &[f64]) -> f64 {
@@ -11,4 +11,15 @@ pub fn logsumexp(xs: &[f64]) -> f64 {
     }
     let sum: f64 = xs.iter().map(|&x| (x - max).exp()).sum();
     max + sum.ln()
+}
+
+/// Numerically stable `log(softmax(x))` for a 1-D slice.
+pub fn log_softmax(xs: &[f64]) -> Vec<f64> {
+    let lse = logsumexp(xs);
+    xs.iter().map(|&x| x - lse).collect()
+}
+
+/// Numerically stable `softmax(x)` for a 1-D slice.
+pub fn softmax(xs: &[f64]) -> Vec<f64> {
+    log_softmax(xs).into_iter().map(f64::exp).collect()
 }
