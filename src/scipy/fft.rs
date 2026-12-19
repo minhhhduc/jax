@@ -302,51 +302,35 @@ fn transform_nd(
     Ok(current)
 }
 
-/// Type-2 DST along one lane.
+/// Type-2 DST / IDST along one lane, reduced to SIMD $O(N \log N)$ `dct_lane`
+/// via the sign-flip identity `DST-II(x)[k] = DCT-II((-1)^n x[n])[N - 1 - k]`.
 fn dst_lane(values: &[f64], length: usize, norm: &str, forward: bool) -> Vec<f64> {
-    let mut output = vec![0.0; length];
-    let scale = std::f64::consts::PI / (2.0 * length as f64);
-    if forward {
-        // Forward DST-II: y_k = 2 * sum_n x_n sin(pi (k+1) (2n+1) / (2N))
-        for (k, slot) in output.iter_mut().enumerate().take(length) {
-            let mut sum = 0.0;
-            for (n, &value) in values.iter().enumerate().take(length) {
-                sum += value * (scale * (k + 1) as f64 * (2 * n + 1) as f64).sin();
-            }
-            *slot = match norm {
-                "ortho" if k + 1 == length => sum / (length as f64).sqrt(),
-                "ortho" => sum * (2.0 / length as f64).sqrt(),
-                _ => 2.0 * sum,
-            };
-        }
-    } else {
-        // Inverse DST-II (DST-III).
-        for (n, slot) in output.iter_mut().enumerate().take(length) {
-            *slot = match norm {
-                "ortho" => {
-                    let mut sum = 0.0;
-                    for (k, &value) in values.iter().enumerate().take(length) {
-                        let factor = if k + 1 == length {
-                            1.0 / (length as f64).sqrt()
-                        } else {
-                            (2.0 / length as f64).sqrt()
-                        };
-                        sum += value * factor * (scale * (k + 1) as f64 * (2 * n + 1) as f64).sin();
-                    }
-                    sum
-                }
-                _ => {
-                    let mut sum = values[length - 1]
-                        * (scale * length as f64 * (2 * n + 1) as f64).sin();
-                    for (k, &value) in values.iter().enumerate().take(length - 1) {
-                        sum += 2.0 * value * (scale * (k + 1) as f64 * (2 * n + 1) as f64).sin();
-                    }
-                    sum / (2.0 * length as f64)
-                }
-            };
-        }
+    if length == 0 {
+        return Vec::new();
     }
-    output
+    if forward {
+        let flipped: Vec<f64> = (0..length)
+            .map(|n| {
+                let v = values.get(n).copied().unwrap_or(0.0);
+                if n % 2 == 0 { v } else { -v }
+            })
+            .collect();
+        let mut dct = dct_lane(&flipped, length, norm, true);
+        dct.reverse();
+        dct
+    } else {
+        let mut rev = vec![0.0; length];
+        for k in 0..length {
+            rev[length - 1 - k] = values.get(k).copied().unwrap_or(0.0);
+        }
+        let mut out = dct_lane(&rev, length, norm, false);
+        for (n, v) in out.iter_mut().enumerate() {
+            if n % 2 == 1 {
+                *v = -*v;
+            }
+        }
+        out
+    }
 }
 
 fn transform_dst_axis(
