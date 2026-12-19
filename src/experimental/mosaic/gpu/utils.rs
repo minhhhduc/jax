@@ -1,2 +1,44 @@
-//! Port of `jax/experimental/mosaic/gpu/utils.py`.
+//! Source translation of `jax/experimental/mosaic/gpu/utils.py`
+//! (constants, PTX constraint inference, and alignment helpers).
+
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 pub use crate::_src::pallas::helpers::{align_down, align_up, cdiv, is_power_of_2, next_power_of_2};
+
+pub const WARP_SIZE: usize = 32;
+pub const WARPGROUP_SIZE: usize = 128;
+pub const WARPS_IN_WARPGROUP: usize = WARPGROUP_SIZE / WARP_SIZE;
+pub const DYNAMIC: i64 = -9_223_372_036_854_775_808;
+pub const DYNAMIC32: i32 = -2_147_483_648;
+pub const MBARRIER_BYTES: usize = 8;
+
+/// Minimal IR type classification for [`ptx_constraint`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PtxValueType {
+    Int(u16),
+    Float(u16),
+    Pointer { address_space: u32 },
+}
+
+/// Exact translation of `_ptx_constraint`.
+pub fn ptx_constraint(ty: PtxValueType) -> Result<&'static str, CoreIrError> {
+    match ty {
+        PtxValueType::Int(1) => Ok("b"),
+        PtxValueType::Int(16) => Ok("h"),
+        PtxValueType::Int(32) => Ok("r"),
+        PtxValueType::Int(64) => Ok("l"),
+        PtxValueType::Float(16) => Ok("h"),
+        PtxValueType::Float(32) => Ok("f"),
+        PtxValueType::Float(64) => Ok("d"),
+        PtxValueType::Pointer { address_space } => {
+            if address_space == 0 || address_space == 1 {
+                Ok("l")
+            } else {
+                Ok("r")
+            }
+        }
+        other => Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!("Unknown PTX constraint for type: {other:?}"),
+        ))),
+    }
+}
