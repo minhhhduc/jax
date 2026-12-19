@@ -659,4 +659,12 @@ fn creation_like_and_geomspace_helpers() {
     close(&f32_data(&gs_neg), &[-1.0, -10.0, -100.0]);
     assert!(jnp::geomspace(0.0, 10.0, 3, true, DType::Float32).is_err());
     assert!(jnp::geomspace(-1.0, 10.0, 3, true, DType::Float32).is_err());
+
+    let id = jnp::identity(2, DType::Float32).unwrap();
+    assert_eq!(host(&id).shape(), &[2, 2]);
+    close(&f32_data(&id), &[1.0, 0.0, 0.0, 1.0]);
+    let emp = jnp::empty(&[2, 3], DType::Float32).unwrap();
+    assert_eq!(host(&emp).shape(), &[2, 3]);
+    let emp_l = jnp::empty_like(&emp, None).unwrap();
+    assert_eq!(host(&emp_l).shape(), &[2, 3]);
 }

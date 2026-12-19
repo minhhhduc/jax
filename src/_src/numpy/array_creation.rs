@@ -137,3 +137,18 @@ pub fn geomspace(
         Ok(out)
     }
 }
+
+/// `jnp.identity`: returns the `n x n` identity matrix.
+pub fn identity(n: usize, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    super::lax_numpy::eye(n, dtype)
+}
+
+/// `jnp.empty`: host-backed equivalent returning a zero-initialized array of `shape`/`dtype`.
+pub fn empty(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    zeros(shape, dtype)
+}
+
+/// `jnp.empty_like`: host-backed equivalent matching `a`'s shape and optional `dtype`.
+pub fn empty_like(a: &CoreIrValue, dtype: Option<DType>) -> Result<CoreIrValue, CoreIrError> {
+    zeros_like(a, dtype)
+}
