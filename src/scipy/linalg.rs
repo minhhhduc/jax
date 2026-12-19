@@ -272,26 +272,27 @@ pub fn solve(
     let data = float_data(matrix);
     let rhs = float_data(rhs_array);
     let columns = rhs_shape[1];
-    let mat = nalgebra::DMatrix::from_row_slice(n, n, &data);
-    let mat = if transposed { mat.transpose() } else { mat };
-    let b_mat = nalgebra::DMatrix::from_row_slice(n, columns, &rhs);
-    let lu = mat.lu();
-    let solved = lu.solve(&b_mat);
-    let mut output = vec![f64::NAN; n * columns];
-    if let Some(sol) = solved {
-        for row in 0..n {
-            for column in 0..columns {
-                output[row * columns + column] = sol[(row, column)];
-            }
+    let mat = faer::Mat::from_fn(n, n, |r, c| {
+        if transposed {
+            data[c * n + r]
+        } else {
+            data[r * n + c]
+        }
+    });
+    use faer::linalg::solvers::Solve;
+    let b_mat = faer::Mat::from_fn(n, columns, |r, c| rhs[r * columns + c]);
+    let sol = mat.partial_piv_lu().solve(&b_mat);
+    let mut output = Vec::with_capacity(n * columns);
+    for r in 0..n {
+        for c in 0..columns {
+            output.push(sol[(r, c)]);
         }
     }
     Ok(build(output, &[n, columns], rhs_array.dtype()))
 }
 
-/// `jax.scipy.linalg.inv` backed by `nalgebra` and parallelized across batches with `rayon`.
+/// `jax.scipy.linalg.inv` backed by `faer` (SIMD + library-managed parallelism).
 pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    use rayon::prelude::*;
-
     let matrix = host(a)?;
     let (batch, n, m) = matrix_shape(matrix)?;
     if n != m {
@@ -304,36 +305,26 @@ pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     } else {
         data.len() / block_size
     };
-    let out_blocks: Vec<Vec<f64>> = (0..blocks)
-        .into_par_iter()
-        .map(|block| {
-            let block_data = &data[block * block_size..(block + 1) * block_size];
-            let mat = nalgebra::DMatrix::from_row_slice(n, n, block_data);
-            match mat.try_inverse() {
-                Some(inv_mat) => {
-                    let mut out = Vec::with_capacity(block_size);
-                    for row in 0..n {
-                        for col in 0..n {
-                            out.push(inv_mat[(row, col)]);
-                        }
-                    }
-                    out
-                }
-                None => vec![f64::NAN; block_size],
+    let mut output = Vec::with_capacity(data.len());
+    for block in 0..blocks {
+        let block_data = &data[block * block_size..(block + 1) * block_size];
+        use faer::linalg::solvers::DenseSolveCore;
+        let mat = faer::Mat::from_fn(n, n, |r, c| block_data[r * n + c]);
+        let inv_mat = mat.partial_piv_lu().inverse();
+        for r in 0..n {
+            for c in 0..n {
+                output.push(inv_mat[(r, c)]);
             }
-        })
-        .collect();
-    let output: Vec<f64> = out_blocks.into_iter().flatten().collect();
+        }
+    }
     let mut shape = batch;
     shape.push(n);
     shape.push(n);
     Ok(build(output, &shape, matrix.dtype()))
 }
 
-/// `jax.scipy.linalg.det` backed by `nalgebra` and parallelized across batches with `rayon`.
+/// `jax.scipy.linalg.det` backed by `faer` (SIMD + library-managed parallelism).
 pub fn det(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    use rayon::prelude::*;
-
     let matrix = host(a)?;
     let (batch, n, m) = matrix_shape(matrix)?;
     if n != m {
@@ -346,13 +337,12 @@ pub fn det(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     } else {
         data.len() / block_size
     };
-    let determinants: Vec<f64> = (0..blocks)
-        .into_par_iter()
-        .map(|block| {
-            let block_data = &data[block * block_size..(block + 1) * block_size];
-            nalgebra::DMatrix::from_row_slice(n, n, block_data).determinant()
-        })
-        .collect();
+    let mut determinants = Vec::with_capacity(blocks);
+    for block in 0..blocks {
+        let block_data = &data[block * block_size..(block + 1) * block_size];
+        let mat = faer::Mat::from_fn(n, n, |r, c| block_data[r * n + c]);
+        determinants.push(mat.determinant());
+    }
     Ok(build(determinants, &batch, matrix.dtype()))
 }
 
@@ -1128,16 +1118,18 @@ pub fn kron(
 }
 
 /// Solves `A x = b` for symmetric positive-definite row-major `[n, n]` matrix `A`
-/// using `nalgebra`'s Cholesky factorization.
+/// using `faer`'s Cholesky (`llt`) factorization.
 pub fn cholesky_solve(a: &[f64], b: &[f64]) -> Result<Vec<f64>, CoreIrError> {
     let n = b.len();
     if a.len() != n * n {
         return Err(value_error("matrix A length must equal n * n"));
     }
-    let mat = nalgebra::DMatrix::from_row_slice(n, n, a);
-    let rhs = nalgebra::DVector::from_column_slice(b);
+    let mat = faer::Mat::from_fn(n, n, |r, c| a[r * n + c]);
+    let rhs = faer::Mat::from_fn(n, 1, |r, _| b[r]);
+    use faer::linalg::solvers::Solve;
     let chol = mat
-        .cholesky()
-        .ok_or_else(|| value_error("matrix is not positive definite"))?;
-    Ok(chol.solve(&rhs).as_slice().to_vec())
+        .llt(faer::Side::Lower)
+        .map_err(|_| value_error("matrix is not positive definite"))?;
+    let sol = chol.solve(&rhs);
+    Ok((0..n).map(|r| sol[(r, 0)]).collect())
 }

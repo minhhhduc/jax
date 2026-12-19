@@ -156,26 +156,21 @@ pub fn conv2d_valid(
     if kh == 0 || kw == 0 || kh > h || kw > w {
         return Err(value_error("invalid kernel dimensions for valid conv2d"));
     }
-    use rayon::prelude::*;
     let oh = h - kh + 1;
     let ow = w - kw + 1;
-    let rows: Vec<Vec<f64>> = (0..oh)
-        .into_par_iter()
-        .map(|r| {
-            let mut row = vec![0.0; ow];
-            for c in 0..ow {
-                let mut sum = 0.0;
-                for kr in 0..kh {
-                    for kc in 0..kw {
-                        sum += input[(r + kr) * w + (c + kc)] * kernel[kr * kw + kc];
-                    }
+    let mut out = vec![0.0; oh * ow];
+    for r in 0..oh {
+        for c in 0..ow {
+            let mut sum = 0.0;
+            for kr in 0..kh {
+                for kc in 0..kw {
+                    sum += input[(r + kr) * w + (c + kc)] * kernel[kr * kw + kc];
                 }
-                row[c] = sum;
             }
-            row
-        })
-        .collect();
-    Ok(rows.into_iter().flatten().collect())
+            out[r * ow + c] = sum;
+        }
+    }
+    Ok(out)
 }
 
 /// 2-D max pooling on row-major `[h, w]` input.

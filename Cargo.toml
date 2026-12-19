@@ -18,11 +18,11 @@ inventory = "0.3.25"
 indexmap = "2.14.2"
 jax-macros = { path = "jax-macros" }
 jaxlib = { path = "jaxlib" }
+faer = "0.24"
 ndarray = "0.17.2"
 nalgebra = "0.35"
 num-bigint = "0.5.1"
 num-complex = "0.4.6"
-rayon = "1.12"
 rustfft = "6.4"
 so-special = "0.4.0"
 sprs = "0.11"
