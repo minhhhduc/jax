@@ -572,3 +572,39 @@ fn pallas_random_splash_and_mosaic_gpu_core_source() {
     assert!(ValueSite::new("op", VariableType::Argument, 0, Some(0)).is_ok());
     assert!(ValueSite::new("op", VariableType::Argument, 0, None).is_err());
 }
+
+#[test]
+fn pallas_full_file_batch_fusion_and_mosaic_helpers() {
+    use jax::_src::pallas::fuser::fusion::{Fusion, TensorType};
+    use jax::_src::pallas::mosaic::helpers::{
+        join_bits, pack_fp6, run_on_first_core, split_bits, unpack_fp6,
+    };
+
+    let fusion = Fusion::new(
+        |x: Vec<f32>| Ok(x.into_iter().map(|v| v * 2.0).collect::<Vec<_>>()),
+        vec![TensorType::new(vec![4], DType::Float32)],
+        vec![TensorType::new(vec![4], DType::Float32)],
+        true,
+    );
+    assert_eq!(fusion.shape(), vec![vec![4]]);
+    assert_eq!(fusion.dtype(), vec![DType::Float32]);
+    assert_eq!(fusion.in_shape(), vec![vec![4]]);
+    assert_eq!(fusion.in_dtype(), vec![DType::Float32]);
+    assert_eq!(fusion.call(vec![1.0, 2.5]).unwrap(), vec![2.0, 5.0]);
+
+    let (shape, packed) = join_bits(Some((&[3], &[1, 2, 3])), Some((&[3], &[5, 10, 15]))).unwrap();
+    assert_eq!(shape, vec![3]);
+    assert_eq!(packed, vec![0b01_0101, 0b10_1010, 0b11_1111]);
+    let (hi, lo) = pack_fp6(&packed).unwrap();
+    assert_eq!(hi, vec![1, 2, 3]);
+    assert_eq!(lo, vec![5, 10, 15]);
+    assert_eq!(unpack_fp6((&[3], &hi), (&[3], &lo)).unwrap().1, packed);
+    assert!(join_bits(None, None).is_err());
+    assert!(join_bits(Some((&[2], &[1, 2])), Some((&[3], &[1, 2, 3]))).is_err());
+    assert!(split_bits(&[0], &[4, 4, 2]).is_err());
+    assert!(split_bits(&[0], &[3]).is_err());
+
+    assert_eq!(run_on_first_core(1, 0, || 7), Some(7));
+    assert_eq!(run_on_first_core(2, 0, || 7), Some(7));
+    assert_eq!(run_on_first_core(2, 1, || 7), None);
+}
