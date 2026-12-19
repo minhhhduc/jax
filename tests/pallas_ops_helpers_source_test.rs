@@ -1094,3 +1094,97 @@ fn experimental_batch2_topologies_scheduling_fused_serialize() {
     assert!(validate_execution_devices_backend("cpu", "1.0", "cpu", "1.0").is_ok());
     assert!(validate_execution_devices_backend("cpu", "1.0", "gpu", "2.0").is_err());
 }
+
+#[test]
+fn experimental_batch3_context_and_helpers() {
+    use jax::experimental::{
+        buffer_callback::BufferCallbackOptions,
+        compute_on::{check_valid_compute_type, current_compute_type, extend_compute_type},
+        custom_partitioning::CustomPartitioningOptions,
+        jet::{jet_add, jet_exp, jet_mul, jet_sin_cos, jet_sub},
+        layout::{get_layout_mode, use_layout_mode, Format, Layout, LayoutMode, AUTO_LAYOUT},
+        multihost_utils::{broadcast_one_to_all_f64, is_primary_process, process_allgather_f64, process_count, process_index},
+        ode::{odeint_rk2, odeint_rk4, odeint_rk4_substeps, OdeOptions},
+        overlap::{is_overlap_enabled, with_overlap},
+        profiler::{active_server_port, start_server, stop_server, ProfileOptions},
+        rnn::{gru_cell, lstm_cell, LstmConfig},
+        transfer::{TransferDirection, TransferRequest},
+        x64_context::{disable_x64, enable_x64, is_x64_enabled},
+    };
+
+    // compute_on
+    assert!(check_valid_compute_type("device_host").is_ok());
+    assert!(check_valid_compute_type("device").is_ok());
+    assert!(check_valid_compute_type("tpu_sparsecore").is_ok());
+    assert!(check_valid_compute_type("gpu_stream:1").is_ok());
+    assert!(check_valid_compute_type("bad").unwrap_err().contains("Current supported values"));
+    {
+        let _g = extend_compute_type(Some("device_host")).unwrap();
+        assert_eq!(current_compute_type().as_deref(), Some("device_host"));
+    }
+    assert!(current_compute_type().is_none());
+
+    // layout
+    assert_eq!(AUTO_LAYOUT.to_string(), "AutoLayout");
+    assert_eq!(get_layout_mode(), LayoutMode::Auto);
+    let inner = use_layout_mode(LayoutMode::PallasGpu, get_layout_mode);
+    assert_eq!(inner, LayoutMode::PallasGpu);
+    let lay = Layout::row_major(3);
+    assert_eq!(lay.minor_to_major(), vec![2, 1, 0]);
+    assert_eq!(Layout::from_minor_to_major(&[2, 1, 0], None, 0), lay);
+    let fmt: Format<()> = Format::new(Some(lay), None);
+    assert!(fmt.layout.is_some());
+
+    // profiler
+    let _po = ProfileOptions::default();
+    stop_server();
+    assert!(start_server(9999).is_ok());
+    assert_eq!(active_server_port(), Some(9999));
+    assert!(start_server(9998).is_err());
+    stop_server();
+    assert!(active_server_port().is_none());
+
+    // custom_partitioning, buffer_callback, overlap, transfer, x64_context
+    let cp = CustomPartitioningOptions::new("cp", vec![0]);
+    assert_eq!(cp.static_argnums, vec![0]);
+    let bc = BufferCallbackOptions::default();
+    assert!(!bc.command_buffer_compatible && !bc.side_effect);
+    {
+        let _ov = with_overlap(true);
+        assert!(is_overlap_enabled());
+    }
+    assert!(!is_overlap_enabled());
+    assert!(TransferRequest::new(TransferDirection::DeviceToDevice, 16, 0, 0).is_err());
+    assert!(TransferRequest::new(TransferDirection::HostToDevice, 16, 0, 1).is_ok());
+    assert!(enable_x64(|| disable_x64(|| !is_x64_enabled()) && is_x64_enabled()));
+
+    // ode, rnn, jet, multihost_utils
+    let _ode = OdeOptions::default();
+    let sol = odeint_rk4(|y, _| vec![y[0]], &[1.0], &[0.0, 1.0]);
+    assert!((sol[1][0] - 1.0_f64.exp()).abs() < 1e-2);
+    let sol2 = odeint_rk2(|y, _| vec![y[0]], &[1.0], &[0.0, 0.5]);
+    assert!(sol2.len() == 2);
+    let sol4 = odeint_rk4_substeps(|y, _| vec![y[0]], &[1.0], &[0.0, 1.0], 10);
+    assert!((sol4[1][0] - 1.0_f64.exp()).abs() < 1e-5);
+    assert!((sol4[1][0] - 1.0_f64.exp()).abs() < (sol[1][0] - 1.0_f64.exp()).abs() / 100.0);
+
+    let _cfg = LstmConfig { hidden_size: 2, num_layers: 1, bidirectional: false };
+    let (h, c) = lstm_cell(&[0.0, 0.0], &[0.0, 0.0], &[0.0, 0.0], &[0.0, 0.0], &[1.0, 2.0]);
+    assert_eq!(h.len(), 2);
+    assert!((c[0] - 0.5).abs() < 1e-12);
+    assert_eq!(gru_cell(&[0.0], &[0.0], &[1.0]).len(), 1);
+
+    assert_eq!(jet_add((1.0, &[2.0]), (3.0, &[4.0])), (4.0, vec![6.0]));
+    assert_eq!(jet_sub((5.0, &[4.0]), (2.0, &[1.0])), (3.0, vec![3.0]));
+    assert_eq!(jet_mul((2.0, &[3.0]), (4.0, &[5.0])), (8.0, vec![22.0]));
+    let (e0, e1) = jet_exp((0.0, &[1.0, 0.0]));
+    assert!((e0 - 1.0).abs() < 1e-12 && (e1[0] - 1.0).abs() < 1e-12 && (e1[1] - 1.0).abs() < 1e-12);
+    let ((s0, _), (c0, _)) = jet_sin_cos((0.0, &[1.0]));
+    assert!(s0.abs() < 1e-12 && (c0 - 1.0).abs() < 1e-12);
+
+    assert!(is_primary_process());
+    assert_eq!(process_index(), 0);
+    assert_eq!(process_count(), 1);
+    assert_eq!(broadcast_one_to_all_f64(&[1.0, 2.0]), vec![1.0, 2.0]);
+    assert_eq!(process_allgather_f64(&[1.0]), vec![vec![1.0]]);
+}

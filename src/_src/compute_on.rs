@@ -13,7 +13,7 @@ pub fn check_valid_compute_type(c_type: &str) -> Result<(), String> {
         Ok(())
     } else {
         Err(format!(
-            "Invalid compute type {c_type}. Supported values are `device_host`, `device`, `tpu_sparsecore`, and `gpu_stream:#`."
+            "Invalid compute type {c_type}. Current supported values are `device_host`, `device`, `tpu_sparsecore`, and `gpu_stream:#`."
         ))
     }
 }
