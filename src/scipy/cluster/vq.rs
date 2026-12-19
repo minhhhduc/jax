@@ -137,24 +137,31 @@ pub fn kmeans_lloyd(
     let mut centroids = init_centroids.to_vec();
     let mut distortion = 0.0;
     for _ in 0..max_iter {
+        use rayon::prelude::*;
+        let assignments: Vec<(usize, f64)> = (0..n_obs)
+            .into_par_iter()
+            .map(|i| {
+                let mut best_c = 0;
+                let mut best_d2 = f64::INFINITY;
+                for c in 0..k {
+                    let mut d2 = 0.0;
+                    for f in 0..n_features {
+                        let diff = obs[i * n_features + f] - centroids[c * n_features + f];
+                        d2 += diff * diff;
+                    }
+                    if d2 < best_d2 {
+                        best_d2 = d2;
+                        best_c = c;
+                    }
+                }
+                (best_c, best_d2.sqrt())
+            })
+            .collect();
         let mut sums = vec![0.0; k * n_features];
         let mut counts = vec![0_usize; k];
         distortion = 0.0;
-        for i in 0..n_obs {
-            let mut best_c = 0;
-            let mut best_d2 = f64::INFINITY;
-            for c in 0..k {
-                let mut d2 = 0.0;
-                for f in 0..n_features {
-                    let diff = obs[i * n_features + f] - centroids[c * n_features + f];
-                    d2 += diff * diff;
-                }
-                if d2 < best_d2 {
-                    best_d2 = d2;
-                    best_c = c;
-                }
-            }
-            distortion += best_d2.sqrt();
+        for (i, &(best_c, dist)) in assignments.iter().enumerate() {
+            distortion += dist;
             counts[best_c] += 1;
             for f in 0..n_features {
                 sums[best_c * n_features + f] += obs[i * n_features + f];

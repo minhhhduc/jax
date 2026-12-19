@@ -272,41 +272,58 @@ pub fn solve(
     let data = float_data(matrix);
     let rhs = float_data(rhs_array);
     let columns = rhs_shape[1];
-    let (lu, perm, _sign) = lu_decompose(&data, n, n);
-    let mut output = vec![0.0; n * columns];
-    for column in 0..columns {
-        let column_rhs: Vec<f64> = (0..n).map(|row| rhs[row * columns + column]).collect();
-        let solved = lu_solve(&lu, &perm, n, &column_rhs, transposed);
+    let mat = nalgebra::DMatrix::from_row_slice(n, n, &data);
+    let mat = if transposed { mat.transpose() } else { mat };
+    let b_mat = nalgebra::DMatrix::from_row_slice(n, columns, &rhs);
+    let lu = mat.lu();
+    let solved = lu.solve(&b_mat);
+    let mut output = vec![f64::NAN; n * columns];
+    if let Some(sol) = solved {
         for row in 0..n {
-            output[row * columns + column] = solved[row];
+            for column in 0..columns {
+                output[row * columns + column] = sol[(row, column)];
+            }
         }
     }
     Ok(build(output, &[n, columns], rhs_array.dtype()))
 }
 
-/// `jax.scipy.linalg.inv`.
+/// `jax.scipy.linalg.inv` backed by `nalgebra` and parallelized across batches with `rayon`.
 pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    use rayon::prelude::*;
+
     let matrix = host(a)?;
     let (batch, n, m) = matrix_shape(matrix)?;
     if n != m {
         return Err(value_error("Input must be square"));
     }
     let data = float_data(matrix);
-    let mut output = Vec::with_capacity(data.len());
-    for block in 0..data.len() / (n * n).max(1) {
-        let block_data = &data[block * n * n..(block + 1) * n * n];
-        let (lu, perm, _sign) = lu_decompose(block_data, n, n);
-        let mut inverse = vec![0.0; n * n];
-        for column in 0..n {
-            let mut rhs = vec![0.0; n];
-            rhs[column] = 1.0;
-            let solved = lu_solve(&lu, &perm, n, &rhs, false);
-            for row in 0..n {
-                inverse[row * n + column] = solved[row];
+    let block_size = n * n;
+    let blocks = if block_size == 0 {
+        0
+    } else {
+        data.len() / block_size
+    };
+    let out_blocks: Vec<Vec<f64>> = (0..blocks)
+        .into_par_iter()
+        .map(|block| {
+            let block_data = &data[block * block_size..(block + 1) * block_size];
+            let mat = nalgebra::DMatrix::from_row_slice(n, n, block_data);
+            match mat.try_inverse() {
+                Some(inv_mat) => {
+                    let mut out = Vec::with_capacity(block_size);
+                    for row in 0..n {
+                        for col in 0..n {
+                            out.push(inv_mat[(row, col)]);
+                        }
+                    }
+                    out
+                }
+                None => vec![f64::NAN; block_size],
             }
-        }
-        output.extend_from_slice(&inverse);
-    }
+        })
+        .collect();
+    let output: Vec<f64> = out_blocks.into_iter().flatten().collect();
     let mut shape = batch;
     shape.push(n);
     shape.push(n);
