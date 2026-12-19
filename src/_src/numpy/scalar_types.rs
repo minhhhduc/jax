@@ -17,3 +17,14 @@ pub const FLOAT32: DType = DType::Float32;
 pub const FLOAT64: DType = DType::Float64;
 pub const COMPLEX64: DType = DType::Complex64;
 pub const COMPLEX128: DType = DType::Complex128;
+
+pub const FLOAT8_E4M3FN: DType = DType::Float8E4M3Fn;
+pub const FLOAT8_E5M2: DType = DType::Float8E5M2;
+pub const SINGLE: DType = FLOAT32;
+pub const DOUBLE: DType = FLOAT64;
+pub const CSINGLE: DType = COMPLEX64;
+pub const CDOUBLE: DType = COMPLEX128;
+pub const INT_: DType = INT64;
+pub const UINT: DType = UINT64;
+pub const FLOAT_: DType = FLOAT64;
+pub const COMPLEX_: DType = COMPLEX128;
