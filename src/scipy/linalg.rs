@@ -9,6 +9,7 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, Num, num_to_f64, nums_to_storage};
+use crate::_src::linalg_adapter;
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
@@ -50,27 +51,9 @@ fn matrix_shape(array: &HostArray) -> Result<(Vec<usize>, usize, usize), CoreIrE
     Ok((batch, n, m))
 }
 
-/// Lower Cholesky factor (row-major `n x n`). Returns `None` when the matrix is
-/// not positive definite, mirroring XLA's NaN result.
+/// Lower Cholesky factor (row-major `n x n`) delegated to `faer` via `linalg_adapter`.
 fn cholesky_lower(matrix: &[f64], n: usize) -> Option<Vec<f64>> {
-    let mut lower = vec![0.0; n * n];
-    for row in 0..n {
-        for column in 0..=row {
-            let mut sum = matrix[row * n + column];
-            for k in 0..column {
-                sum -= lower[row * n + k] * lower[column * n + k];
-            }
-            if row == column {
-                if sum <= 0.0 || sum.is_nan() {
-                    return None;
-                }
-                lower[row * n + column] = sum.sqrt();
-            } else {
-                lower[row * n + column] = sum / lower[column * n + column];
-            }
-        }
-    }
-    Some(lower)
+    linalg_adapter::cholesky_lower(matrix, n)
 }
 
 /// LU decomposition with partial pivoting: returns `(lu, perm, sign)` where
@@ -272,26 +255,19 @@ pub fn solve(
     let data = float_data(matrix);
     let rhs = float_data(rhs_array);
     let columns = rhs_shape[1];
-    let mat = faer::Mat::from_fn(n, n, |r, c| {
-        if transposed {
-            data[c * n + r]
-        } else {
-            data[r * n + c]
-        }
-    });
-    use faer::linalg::solvers::Solve;
-    let b_mat = faer::Mat::from_fn(n, columns, |r, c| rhs[r * columns + c]);
-    let sol = mat.partial_piv_lu().solve(&b_mat);
-    let mut output = Vec::with_capacity(n * columns);
-    for r in 0..n {
-        for c in 0..columns {
-            output.push(sol[(r, c)]);
-        }
-    }
+    let output = if transposed {
+        let data_ref = &data;
+        let transposed_data: Vec<f64> = (0..n)
+            .flat_map(|r| (0..n).map(move |c| data_ref[c * n + r]))
+            .collect();
+        linalg_adapter::solve_lu(&transposed_data, n, &rhs, columns)
+    } else {
+        linalg_adapter::solve_lu(&data, n, &rhs, columns)
+    };
     Ok(build(output, &[n, columns], rhs_array.dtype()))
 }
 
-/// `jax.scipy.linalg.inv` backed by `faer` (SIMD + library-managed parallelism).
+/// `jax.scipy.linalg.inv` backed by `faer` via `linalg_adapter`.
 pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let matrix = host(a)?;
     let (batch, n, m) = matrix_shape(matrix)?;
@@ -308,14 +284,7 @@ pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let mut output = Vec::with_capacity(data.len());
     for block in 0..blocks {
         let block_data = &data[block * block_size..(block + 1) * block_size];
-        use faer::linalg::solvers::DenseSolveCore;
-        let mat = faer::Mat::from_fn(n, n, |r, c| block_data[r * n + c]);
-        let inv_mat = mat.partial_piv_lu().inverse();
-        for r in 0..n {
-            for c in 0..n {
-                output.push(inv_mat[(r, c)]);
-            }
-        }
+        output.extend_from_slice(&linalg_adapter::inverse_lu(block_data, n));
     }
     let mut shape = batch;
     shape.push(n);
@@ -340,8 +309,7 @@ pub fn det(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let mut determinants = Vec::with_capacity(blocks);
     for block in 0..blocks {
         let block_data = &data[block * block_size..(block + 1) * block_size];
-        let mat = faer::Mat::from_fn(n, n, |r, c| block_data[r * n + c]);
-        determinants.push(mat.determinant());
+        determinants.push(linalg_adapter::det(block_data, n));
     }
     Ok(build(determinants, &batch, matrix.dtype()))
 }
