@@ -1333,13 +1333,13 @@ impl RustTreeDef {
 
 impl fmt::Debug for RustTreeDef {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "PyTreeDef({})", self.format_slice(&self.nodes))
+        write!(formatter, "RustTreeDef({})", self.format_slice(&self.nodes))
     }
 }
 
 impl fmt::Display for RustTreeDef {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "PyTreeDef({})", self.format_slice(&self.nodes))
+        write!(formatter, "RustTreeDef({})", self.format_slice(&self.nodes))
     }
 }
 
