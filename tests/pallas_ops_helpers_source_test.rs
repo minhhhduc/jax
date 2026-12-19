@@ -218,3 +218,54 @@ fn all_gather_gmm_and_inference_utils_source() {
     op.attrs.insert("in_layouts".to_owned(), vec!["WGMMA".to_owned()]);
     assert_eq!(op.in_layouts().unwrap(), &["WGMMA".to_owned()]);
 }
+
+#[test]
+fn example_kernel_launch_context_and_attention_mgpu_source() {
+    use jax::experimental::mosaic::gpu::launch_context::{
+        reduction_op_to_ptx, HBM_ALIGNMENT, TMA_DESCRIPTOR_BYTES,
+    };
+    use jax::experimental::pallas::ops::gpu::attention_mgpu::{
+        validate_attention_inputs, TuningConfig,
+    };
+    use jax::experimental::pallas::ops::tpu::example_kernel::double;
+
+    assert_eq!(double(&[1.0, 2.5, -3.0]), vec![2.0, 5.0, -6.0]);
+    assert_eq!(TMA_DESCRIPTOR_BYTES, 128);
+    assert_eq!(HBM_ALIGNMENT, 256);
+    assert_eq!(reduction_op_to_ptx("smin"), "min");
+    assert_eq!(reduction_op_to_ptx("umax"), "max");
+    assert_eq!(reduction_op_to_ptx("add"), "add");
+
+    let cfg = TuningConfig {
+        block_q: 64,
+        block_kv: 128,
+        max_concurrent_steps: 2,
+        use_schedule_barrier: true,
+        causal: false,
+        compute_wgs_bwd: 1,
+        block_q_dkv: None,
+        block_kv_dkv: None,
+        block_q_dq: None,
+        block_kv_dq: None,
+    };
+    assert!(cfg.validate().is_ok());
+    assert!(!cfg.has_backward_blocks());
+    assert!(validate_attention_inputs(
+        &[2, 128, 8, 64],
+        &[2, 128, 4, 64],
+        &[2, 128, 4, 64],
+        DType::Bfloat16,
+        DType::Bfloat16,
+        DType::Bfloat16,
+    )
+    .is_ok());
+    assert!(validate_attention_inputs(
+        &[2, 128, 8, 64],
+        &[2, 128, 4, 64],
+        &[2, 128, 4, 64],
+        DType::Float32,
+        DType::Float32,
+        DType::Float32,
+    )
+    .is_err());
+}
