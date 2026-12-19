@@ -682,4 +682,17 @@ fn creation_like_and_geomspace_helpers() {
         1.0, 0.0, 0.0,
         1.0, 1.0, 0.0,
     ]);
+
+    let a1 = arr(&[2], vec![1.0, 2.0]);
+    let b1 = arr(&[2], vec![3.0, 4.0]);
+    close(&f32_data(&jnp::row_stack(&[a1.clone(), b1.clone()]).unwrap()), &[1.0, 2.0, 3.0, 4.0]);
+    let cs = jnp::column_stack(&[a1.clone(), b1.clone()]).unwrap();
+    assert_eq!(host(&cs).shape(), &[2, 2]);
+    close(&f32_data(&cs), &[1.0, 3.0, 2.0, 4.0]);
+    let ds = jnp::dstack(&[a1, b1]).unwrap();
+    assert_eq!(host(&ds).shape(), &[1, 2, 2]);
+    close(&f32_data(&jnp::rot90(&m, 1, (0, 1)).unwrap()), &[2.0, 4.0, 1.0, 3.0]);
+    close(&f32_data(&jnp::rot90(&m, 2, (0, 1)).unwrap()), &[4.0, 3.0, 2.0, 1.0]);
+    close(&f32_data(&jnp::rot90(&m, 3, (0, 1)).unwrap()), &[3.0, 1.0, 4.0, 2.0]);
+    close(&f32_data(&jnp::rot90(&m, 4, (0, 1)).unwrap()), &[1.0, 2.0, 3.0, 4.0]);
 }
