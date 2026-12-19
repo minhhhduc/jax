@@ -16,6 +16,7 @@ pub mod scalar_types;
 pub mod setops;
 pub mod sorting;
 pub mod tensor_contractions;
+pub mod ufunc_api;
 pub mod ufuncs;
 pub mod vectorize;
 pub mod window_functions;

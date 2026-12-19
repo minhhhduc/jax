@@ -13,6 +13,7 @@ pub mod config;
 pub mod core;
 pub mod custom_api_util;
 pub mod custom_derivatives;
+pub mod debugger;
 pub mod deprecations;
 pub mod dispatch;
 pub mod dtypes;
