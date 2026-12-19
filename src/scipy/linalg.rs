@@ -95,52 +95,6 @@ fn lu_decompose(matrix: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<usize>, f6
     (lu, perm, sign)
 }
 
-fn lu_solve(lu: &[f64], perm: &[usize], n: usize, rhs: &[f64], transposed: bool) -> Vec<f64> {
-    let mut x = vec![0.0; n];
-    for row in 0..n {
-        x[row] = rhs[perm[row]];
-    }
-    if !transposed {
-        // Forward substitution (unit lower triangular).
-        for row in 0..n {
-            let mut sum = x[row];
-            for k in 0..row {
-                sum -= lu[row * n + k] * x[k];
-            }
-            x[row] = sum;
-        }
-        // Back substitution.
-        for row in (0..n).rev() {
-            let mut sum = x[row];
-            for k in row + 1..n {
-                sum -= lu[row * n + k] * x[k];
-            }
-            x[row] = sum / lu[row * n + row];
-        }
-    } else {
-        // Solve A^T x = b using U^T then L^T.
-        let mut y = x.clone();
-        for row in 0..n {
-            let mut sum = y[row];
-            for k in 0..row {
-                sum -= lu[k * n + row] * y[k];
-            }
-            y[row] = sum / lu[row * n + row];
-        }
-        for row in (0..n).rev() {
-            let mut sum = y[row];
-            for k in row + 1..n {
-                sum -= lu[k * n + row] * y[k];
-            }
-            y[row] = sum;
-        }
-        for row in 0..n {
-            x[perm[row]] = y[row];
-        }
-    }
-    x
-}
-
 /// `jax.scipy.linalg.cholesky`.
 pub fn cholesky(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrError> {
     let array = host(a)?;
@@ -410,65 +364,11 @@ fn lu_parts(a: &CoreIrValue) -> Result<LuParts, CoreIrError> {
 /// Returns `(eigenvalues ascending, eigenvectors)` where the eigenvectors are
 /// the columns of the returned matrix (the source's `v`).
 fn symmetric_eigen(matrix: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
-    let mut a = matrix.to_vec();
-    let mut v = vec![0.0; n * n];
-    for row in 0..n {
-        v[row * n + row] = 1.0;
-    }
-    for _sweep in 0..100 {
-        let mut off_diagonal = 0.0;
-        for row in 0..n {
-            for column in row + 1..n {
-                off_diagonal += a[row * n + column].abs();
-            }
-        }
-        if off_diagonal <= 1e-14 {
-            break;
-        }
-        for p in 0..n {
-            for q in p + 1..n {
-                let apq = a[p * n + q];
-                if apq.abs() <= 1e-18 {
-                    continue;
-                }
-                let theta = (a[q * n + q] - a[p * n + p]) / (2.0 * apq);
-                let t = theta.signum() / (theta.abs() + (theta * theta + 1.0).sqrt());
-                let c = 1.0 / (t * t + 1.0).sqrt();
-                let s = t * c;
-                for k in 0..n {
-                    let akp = a[k * n + p];
-                    let akq = a[k * n + q];
-                    a[k * n + p] = c * akp - s * akq;
-                    a[k * n + q] = s * akp + c * akq;
-                }
-                for k in 0..n {
-                    let apk = a[p * n + k];
-                    let aqk = a[q * n + k];
-                    a[p * n + k] = c * apk - s * aqk;
-                    a[q * n + k] = s * apk + c * aqk;
-                }
-                for k in 0..n {
-                    let vkp = v[k * n + p];
-                    let vkq = v[k * n + q];
-                    v[k * n + p] = c * vkp - s * vkq;
-                    v[k * n + q] = s * vkp + c * vkq;
-                }
-            }
-        }
-    }
-    let mut order: Vec<usize> = (0..n).collect();
-    order.sort_by(|&left, &right| {
-        a[left * n + left]
-            .partial_cmp(&a[right * n + right])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let eigenvalues: Vec<f64> = order.iter().map(|&index| a[index * n + index]).collect();
-    let mut eigenvectors = vec![0.0; n * n];
-    for (position, &source) in order.iter().enumerate() {
-        for row in 0..n {
-            eigenvectors[row * n + position] = v[row * n + source];
-        }
-    }
+    let mat = linalg_adapter::mat_from_row_major(matrix, n, n);
+    let eig = mat.self_adjoint_eigen(faer::Side::Lower).expect("faer self_adjoint_eigen converges");
+    let s = eig.S().column_vector();
+    let eigenvalues: Vec<f64> = (0..s.nrows()).map(|i| s[i]).collect();
+    let eigenvectors = linalg_adapter::mat_to_row_major(eig.U());
     (eigenvalues, eigenvectors)
 }
 
@@ -699,17 +599,7 @@ pub fn svd(
 }
 
 fn matmul_flat(left: &[f64], right: &[f64], m: usize, k: usize, n: usize) -> Vec<f64> {
-    let mut out = vec![0.0; m * n];
-    for row in 0..m {
-        for column in 0..n {
-            let mut sum = 0.0;
-            for inner in 0..k {
-                sum += left[row * k + inner] * right[inner * n + column];
-            }
-            out[row * n + column] = sum;
-        }
-    }
-    out
+    linalg_adapter::matmul(left, m, k, right, n)
 }
 
 fn identity(n: usize) -> Vec<f64> {
@@ -826,18 +716,8 @@ pub fn expm(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 }
 
 fn solve_square(denominator: &[f64], numerator: &[f64], n: usize) -> Result<Vec<f64>, CoreIrError> {
-    let (lu, perm, _sign) = lu_decompose(denominator, n, n);
-    let mut result = vec![0.0; n * n];
-    for column in 0..n {
-        let rhs: Vec<f64> = (0..n).map(|row| numerator[row * n + column]).collect();
-        let solved = lu_solve(&lu, &perm, n, &rhs, false);
-        for row in 0..n {
-            result[row * n + column] = solved[row];
-        }
-    }
-    Ok(result)
+    Ok(linalg_adapter::solve_lu(denominator, n, numerator, n))
 }
-
 /// `jax.scipy.linalg.sqrtm` through the Denman-Beavers iteration.
 pub fn sqrtm(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let matrix = host(a)?;
