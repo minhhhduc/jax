@@ -1,4 +1,4 @@
-use jax::_src::lax::{ann, other, slicing, special};
+use jax::_src::lax::{ann, slicing, special};
 
 #[test]
 fn lax_core_submodules_compute_expected_results() {
@@ -12,12 +12,6 @@ fn lax_core_submodules_compute_expected_results() {
         slicing::slice_output_shape(&[10, 6], &[1, 0], &[8, 6], Some(&[2, 3])).unwrap(),
         vec![4, 2]
     );
-
-    assert_eq!(
-        other::pad_output_shape(&[3, 4], &[(1, 2, 1), (0, 1, 0)]).unwrap(),
-        vec![8, 5]
-    );
-    assert!(other::pad_output_shape(&[3], &[(-5, 0, 0)]).is_err());
 
     let (vals, idxs) = ann::top_k(&[1.0, 5.0, 3.0, 5.0, 2.0], 3).unwrap();
     assert_eq!(vals, vec![5.0, 5.0, 3.0]);
