@@ -726,4 +726,9 @@ fn creation_like_and_geomspace_helpers() {
         &f32_data(&jnp::logaddexp2(&arr(&[1], vec![1.0]), &arr(&[1], vec![1.0])).unwrap()),
         &[2.0],
     );
+    close(&f32_data(&jnp::fabs(&arr(&[2], vec![-3.0, 4.0])).unwrap()), &[3.0, 4.0]);
+    close(&f32_data(&jnp::absolute(&arr(&[2], vec![-3.0, 4.0])).unwrap()), &[3.0, 4.0]);
+    close(&f32_data(&jnp::log10(&arr(&[2], vec![1.0, 100.0])).unwrap()), &[0.0, 2.0]);
+    close(&f32_data(&jnp::fmax(&arr(&[1], vec![2.0]), &arr(&[1], vec![5.0])).unwrap()), &[5.0]);
+    close(&f32_data(&jnp::fmin(&arr(&[1], vec![2.0]), &arr(&[1], vec![5.0])).unwrap()), &[2.0]);
 }
