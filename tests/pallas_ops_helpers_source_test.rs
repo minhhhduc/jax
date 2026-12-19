@@ -785,3 +785,25 @@ fn pallas_batch6_pipeline_shard_map_and_jaxpr_fusion() {
     assert!(opts.resolve_fusion_dtypes && opts.strict_mode && !opts.debug);
     assert!(reject_ref_arg("fn@1", "Ref{f32[4]}").to_string().contains("close over such Refs"));
 }
+
+#[test]
+fn pallas_batch7_mosaic_and_gpu_core_enums() {
+    use jax::_src::pallas::mosaic::core::{CoreType, GridDimensionSemantics, SideEffectType};
+    use jax::_src::pallas::mosaic_gpu::core::{TraceScope, SMEM_ALIGNMENT, TMEM_COL_ALIGNMENT};
+
+    assert_eq!(CoreType::Tc.as_str(), "tc");
+    assert_eq!(CoreType::ScScalarSubcore.as_str(), "sc_scalar_subcore");
+    assert_eq!(CoreType::ScVectorSubcore.as_str(), "sc_vector_subcore");
+    assert_eq!(GridDimensionSemantics::Parallel.as_str(), "parallel");
+    assert_eq!(GridDimensionSemantics::CoreParallel.as_str(), "core_parallel");
+    assert_eq!(GridDimensionSemantics::SubcoreParallel.as_str(), "subcore_parallel");
+    assert_eq!(GridDimensionSemantics::Arbitrary.as_str(), "arbitrary");
+    assert_eq!(SideEffectType::Pure.as_str(), "pure");
+    assert_eq!(SideEffectType::DataflowSideEffecting.as_str(), "dataflow_side_effecting");
+    assert_eq!(SideEffectType::SideEffecting.as_str(), "side_effecting");
+
+    assert_eq!(SMEM_ALIGNMENT, 1024);
+    assert_eq!(TMEM_COL_ALIGNMENT, 4);
+    assert_eq!(TraceScope::Warp.as_str(), "warp");
+    assert_eq!(TraceScope::Warpgroup.as_str(), "warpgroup");
+}
