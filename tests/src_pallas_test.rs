@@ -1,7 +1,7 @@
 use jax::_src::pallas::core::{BlockDim, BlockSpec, MemorySpace};
 use jax::_src::pallas::cost_estimate::CostEstimate;
 use jax::_src::pallas::pallas_call::PallasCallOptions;
-use jax::_src::pallas::primitives::PALLAS_PRIMITIVE_NAMES;
+use jax::_src::pallas::primitives::{load_p, program_id_p};
 use jax::_src::pallas::triton::TritonCompilerParams;
 use jax::_src::pallas::utils::{cdiv, next_power_of_2};
 
@@ -23,6 +23,7 @@ fn src_pallas_helpers_work() {
     assert_eq!(next_power_of_2(8), 8);
 
     assert!(!PallasCallOptions::default().interpret);
-    assert!(PALLAS_PRIMITIVE_NAMES.contains(&"load"));
+    assert_eq!(program_id_p().name().unwrap(), "program_id");
+    assert_eq!(load_p().name().unwrap(), "masked_load");
     assert_eq!(TritonCompilerParams::default().num_warps, 0);
 }

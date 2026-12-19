@@ -1,6 +1,6 @@
 use jax::_src::lax::digamma::digamma;
 use jax::_src::lax::lgamma::lgamma;
-use jax::_src::pallas::primitives::is_pallas_primitive;
+use jax::_src::pallas::primitives::{load_p, program_id_p};
 use jax::_src::random::threefry4x32::threefry_4x32;
 use jax::_src::test_loader::filter_tests;
 use jax::experimental::colocated_python::ColocatedSpec;
@@ -24,8 +24,8 @@ fn deepened_runtime_batch_works() {
     assert_ne!(a, b);
     assert_eq!(a, threefry_4x32([1, 2, 3, 4], [0, 0, 0, 0]));
 
-    assert!(is_pallas_primitive("load"));
-    assert!(!is_pallas_primitive("nope"));
+    assert_eq!(program_id_p().name().unwrap(), "program_id");
+    assert_eq!(load_p().name().unwrap(), "masked_load");
 
     assert!(FusedOptions::new(vec!["hbm".into()]).validate().is_ok());
     assert!(FusedOptions::new(vec!["".into()]).validate().is_err());
