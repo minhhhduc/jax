@@ -109,3 +109,27 @@ pub fn correlate(
             .expect("correlate result shape matches buffer"),
     ) as CoreIrValue)
 }
+
+/// Linearly detrends a 1-D slice by subtracting its ordinary least-squares line.
+pub fn detrend_linear(y: &[f64]) -> Vec<f64> {
+    let n = y.len();
+    if n <= 1 {
+        return vec![0.0; n];
+    }
+    let nf = n as f64;
+    let mean_x = 0.5 * (nf - 1.0);
+    let mean_y = y.iter().sum::<f64>() / nf;
+    let mut num = 0.0;
+    let mut den = 0.0;
+    for (i, &yi) in y.iter().enumerate() {
+        let dx = i as f64 - mean_x;
+        num += dx * (yi - mean_y);
+        den += dx * dx;
+    }
+    let slope = if den == 0.0 { 0.0 } else { num / den };
+    let intercept = mean_y - slope * mean_x;
+    y.iter()
+        .enumerate()
+        .map(|(i, &yi)| yi - (intercept + slope * i as f64))
+        .collect()
+}
