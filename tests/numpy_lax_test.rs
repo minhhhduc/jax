@@ -731,4 +731,20 @@ fn creation_like_and_geomspace_helpers() {
     close(&f32_data(&jnp::log10(&arr(&[2], vec![1.0, 100.0])).unwrap()), &[0.0, 2.0]);
     close(&f32_data(&jnp::fmax(&arr(&[1], vec![2.0]), &arr(&[1], vec![5.0])).unwrap()), &[5.0]);
     close(&f32_data(&jnp::fmin(&arr(&[1], vec![2.0]), &arr(&[1], vec![5.0])).unwrap()), &[2.0]);
+
+    let va = arr(&[2], vec![1.0, 2.0]);
+    let vb = arr(&[2], vec![3.0, 4.0]);
+    close(&f32_data(&jnp::vdot(&va, &vb).unwrap()), &[11.0]);
+    close(&f32_data(&jnp::inner(&va, &vb).unwrap()), &[11.0]);
+    close(&f32_data(&jnp::kron(&va, &vb).unwrap()), &[3.0, 4.0, 6.0, 8.0]);
+    let ka = arr(&[2, 2], vec![1.0, 0.0, 0.0, 1.0]);
+    let kb = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    let k2 = jnp::kron(&ka, &kb).unwrap();
+    assert_eq!(host(&k2).shape(), &[4, 4]);
+    close(&f32_data(&k2), &[
+        1.0, 2.0, 0.0, 0.0,
+        3.0, 4.0, 0.0, 0.0,
+        0.0, 0.0, 1.0, 2.0,
+        0.0, 0.0, 3.0, 4.0,
+    ]);
 }
