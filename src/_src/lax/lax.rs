@@ -1979,6 +1979,68 @@ pub fn reduce_prod(
 }
 
 // ---------------------------------------------------------------------------
+// empty
+// ---------------------------------------------------------------------------
+
+/// Source `empty_p`.
+pub fn empty_p() -> &'static PrimitiveRef {
+    static EMPTY_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("empty");
+        register_single_param_primitive(&primitive, |_avals, params| {
+            let shape = param_ints(params, "shape")?
+                .ok_or_else(|| {
+                    SourceError::new(
+                        super::super::core::SourceErrorClass::TypeError,
+                        "empty requires a shape",
+                    )
+                })?;
+            let dtype = param_dtype(params, "dtype")?.ok_or_else(|| {
+                SourceError::new(
+                    super::super::core::SourceErrorClass::TypeError,
+                    "empty requires a dtype",
+                )
+            })?;
+            let major_to_minor: Vec<usize> = (0..shape.len()).collect();
+            let layout = super::super::layout::Layout::new(major_to_minor, None, 0);
+            Ok(AbstractValueRef::new(
+                super::super::core::ShapedArray::new_with(
+                    shape,
+                    dtype,
+                    false,
+                    None,
+                    None,
+                    super::super::core::MemorySpace::Device,
+                    Some(Arc::new(layout) as CoreIrValue),
+                ),
+            ))
+        });
+        PrimitiveRef::new(primitive)
+    });
+    &EMPTY_P
+}
+
+/// `lax.empty`: an array of possibly uninitialized values.
+///
+/// The host provider initializes the storage to zeros; the source leaves the
+/// initialization backend-defined, so shape/dtype/layout are the contract.
+pub fn empty(
+    shape: &[usize],
+    dtype: DType,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_host(
+        empty_p(),
+        &[],
+        host_params(vec![
+            ("shape", usizes(shape)),
+            (
+                "dtype",
+                Arc::new(dtype) as super::super::core::CoreIrValue,
+            ),
+        ]),
+    )
+}
+
+// ---------------------------------------------------------------------------
 // Clamp, split and iota
 // ---------------------------------------------------------------------------
 

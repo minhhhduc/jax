@@ -704,6 +704,24 @@ fn eval_lax_primitive(
                     .map_err(host_error)?,
             )
         }
+        "empty" => {
+            if !arrays.is_empty() {
+                return Err(provider_error("empty takes no operands"));
+            }
+            let shape: Vec<usize> = param_ints(params, "shape")
+                .map_err(CoreIrError::Source)?
+                .unwrap_or_default()
+                .iter()
+                .map(|dim| to_usize(dim, "shape dimension"))
+                .collect::<Result<_, _>>()?;
+            let dtype = super::lax::param_dtype(params, "dtype")
+                .map_err(CoreIrError::Source)?
+                .ok_or_else(|| provider_error("empty requires a dtype"))?;
+            single(
+                HostArray::zeros(shape, dtype)
+                    .map_err(|error| provider_error(error.to_string()))?,
+            )
+        }
         "scaled_dot" => {
             require_args(arrays, 4, name)?;
             let dimension_numbers = param_dimension_numbers(params).map_err(CoreIrError::Source)?;
