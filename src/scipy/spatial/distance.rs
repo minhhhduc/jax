@@ -70,3 +70,52 @@ pub fn cdist_euclidean(
     }
     Ok(out)
 }
+
+/// Squared Euclidean distance between equal-length vectors.
+pub fn sqeuclidean(u: &[f64], v: &[f64]) -> Result<f64, &'static str> {
+    if u.len() != v.len() {
+        return Err("vectors must have equal length");
+    }
+    Ok(u.iter().zip(v.iter()).map(|(&a, &b)| (a - b) * (a - b)).sum())
+}
+
+/// Canberra distance `sum(|u_i - v_i| / (|u_i| + |v_i|))` (skipping zero denominators).
+pub fn canberra(u: &[f64], v: &[f64]) -> Result<f64, &'static str> {
+    if u.len() != v.len() {
+        return Err("vectors must have equal length");
+    }
+    Ok(u.iter()
+        .zip(v.iter())
+        .map(|(&a, &b)| {
+            let denom = a.abs() + b.abs();
+            if denom == 0.0 {
+                0.0
+            } else {
+                (a - b).abs() / denom
+            }
+        })
+        .sum())
+}
+
+/// Bray-Curtis dissimilarity `sum(|u_i - v_i|) / sum(|u_i + v_i|)`.
+pub fn braycurtis(u: &[f64], v: &[f64]) -> Result<f64, &'static str> {
+    if u.len() != v.len() {
+        return Err("vectors must have equal length");
+    }
+    let num: f64 = u.iter().zip(v.iter()).map(|(&a, &b)| (a - b).abs()).sum();
+    let den: f64 = u.iter().zip(v.iter()).map(|(&a, &b)| (a + b).abs()).sum();
+    if den == 0.0 {
+        Ok(0.0)
+    } else {
+        Ok(num / den)
+    }
+}
+
+/// Hamming distance (fraction of disagreeing positions).
+pub fn hamming(u: &[f64], v: &[f64]) -> Result<f64, &'static str> {
+    if u.is_empty() || u.len() != v.len() {
+        return Err("vectors must be non-empty and equal length");
+    }
+    let diff = u.iter().zip(v.iter()).filter(|(a, b)| a != b).count();
+    Ok(diff as f64 / u.len() as f64)
+}
