@@ -11,7 +11,7 @@ use super::core::{
     SourceError, SourceErrorClass,
 };
 use super::traceback_util;
-use super::tree_util::{self, PyTreeAuxValue};
+use super::tree_util::{self, RustTreeAuxValue};
 
 static REGISTER_EXCLUSION_ONCE: Once = Once::new();
 static REGISTER_ZERO_PYTREE_ONCE: Once = Once::new();
@@ -328,7 +328,7 @@ impl Zero {
     }
 }
 
-/// Wrapper storing an [`AbstractValueRef`] by allocation identity for `PyTreeAuxValue`.
+/// Wrapper storing an [`AbstractValueRef`] by allocation identity for `RustTreeAuxValue`.
 #[derive(Clone)]
 pub struct ZeroAuxKey(pub AbstractValueRef);
 
@@ -357,7 +357,7 @@ impl fmt::Debug for ZeroAuxKey {
     }
 }
 
-/// Register `Zero` as a 0-child custom PyTree node in all PyTree registries.
+/// Register `Zero` as a 0-child custom RustTree node in all RustTree registries.
 pub fn register_zero_pytree() {
     REGISTER_ZERO_PYTREE_ONCE.call_once(|| {
         tree_util::register_pytree_node(
@@ -369,14 +369,14 @@ pub fn register_zero_pytree() {
                 })?;
                 Ok((
                     Vec::new(),
-                    PyTreeAuxValue::new(ZeroAuxKey(zero.aval.clone())),
+                    RustTreeAuxValue::new(ZeroAuxKey(zero.aval.clone())),
                 ))
             }),
             Arc::new(|aux, children| {
                 if !children.is_empty() {
                     return Err(SourceError::new(
                         SourceErrorClass::ValueError,
-                        "Zero PyTree node expects zero children",
+                        "Zero RustTree node expects zero children",
                     ));
                 }
                 let key = aux.downcast_ref::<ZeroAuxKey>().ok_or_else(|| {

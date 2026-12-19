@@ -22,7 +22,7 @@ use indexmap::IndexMap;
 use super::api_util::WrapHashably;
 use super::core::{CoreIrValue, SourceError, SourceErrorClass};
 use super::tree_util::{
-    KeyEntry, PyTreeAuxValue, PyTreeDef, PyTreeDict, PyTreeNodeKind, PyTreeRegistry, PyTreeTuple,
+    KeyEntry, RustTreeAuxValue, RustTreeDef, RustTreeDict, RustTreeNodeKind, RustTreeRegistry, RustTreeTuple,
     pytree_none, tracing_registry, treedef_children, treedef_tuple_tracing_registry,
 };
 use super::util::{self, Either};
@@ -37,10 +37,10 @@ pub enum FlatTree {
         keys: Vec<String>,
         vals: Vec<FlatTree>,
     },
-    /// Source `FTPyTree`: flat leaves plus their `PyTreeDef`.
-    PyTree {
+    /// Source `FTPyTree`: flat leaves plus their `RustTreeDef`.
+    RustTree {
         xs: Vec<CoreIrValue>,
-        treedef: PyTreeDef,
+        treedef: RustTreeDef,
     },
     /// Source `FTSingleton`.
     Singleton(CoreIrValue),
@@ -80,7 +80,7 @@ impl FlatTree {
         match self {
             Self::Tuple(elts) => elts.iter().try_fold(0usize, |n, e| Ok(n + e.len()?)),
             Self::Dict { vals, .. } => vals.iter().try_fold(0usize, |n, v| Ok(n + v.len()?)),
-            Self::PyTree { xs, .. } => Ok(xs.len()),
+            Self::RustTree { xs, .. } => Ok(xs.len()),
             Self::Singleton(_) => Ok(1),
             Self::Static(_) => Ok(0),
             Self::Filtered(inner) => {
@@ -100,9 +100,9 @@ impl FlatTree {
     }
 
     /// Source `tree`; `FTSingleton`/`FTFiltered` have no such property.
-    pub fn tree(&self) -> Result<PyTreeDef, SourceError> {
+    pub fn tree(&self) -> Result<RustTreeDef, SourceError> {
         match self {
-            Self::PyTree { treedef, .. } => Ok(treedef.clone()),
+            Self::RustTree { treedef, .. } => Ok(treedef.clone()),
             Self::Tuple(elts) => {
                 let children = elts.iter().map(Self::tree).collect::<Result<Vec<_>, _>>()?;
                 Ok(treedef_tuple_tracing_registry(&children))
@@ -151,7 +151,7 @@ impl FlatTree {
                     .map(|v| v.map_dyn(f))
                     .collect::<Result<Vec<_>, _>>()?,
             }),
-            Self::PyTree { xs, treedef } => Ok(Self::PyTree {
+            Self::RustTree { xs, treedef } => Ok(Self::RustTree {
                 xs: xs
                     .iter()
                     .map(|x| f(Arc::clone(x)))
@@ -235,7 +235,7 @@ impl FlatTree {
         let mut zs = Vec::new();
         for leaf in self.vals()? {
             let pair = (&*leaf as &dyn Any)
-                .downcast_ref::<PyTreeTuple>()
+                .downcast_ref::<RustTreeTuple>()
                 .ok_or_else(|| {
                     SourceError::new(SourceErrorClass::TypeError, "unzip2 leaf is not a 2-tuple")
                 })?;
@@ -255,9 +255,9 @@ impl FlatTree {
     pub fn unpackable(&self) -> bool {
         match self {
             Self::Tuple(_) => true,
-            Self::PyTree { treedef, .. } => matches!(
+            Self::RustTree { treedef, .. } => matches!(
                 treedef.node_data().map(|(kind, _)| kind),
-                Some(PyTreeNodeKind::Tuple | PyTreeNodeKind::List)
+                Some(RustTreeNodeKind::Tuple | RustTreeNodeKind::List)
             ),
             _ => false,
         }
@@ -267,16 +267,16 @@ impl FlatTree {
     pub fn unpack(&self) -> Result<Vec<FlatTree>, SourceError> {
         match self {
             Self::Tuple(elts) => Ok(elts.clone()),
-            Self::PyTree { xs, treedef } => {
+            Self::RustTree { xs, treedef } => {
                 let treedefs = treedef_children(treedef);
-                let sizes: Vec<usize> = treedefs.iter().map(PyTreeDef::num_leaves).collect();
+                let sizes: Vec<usize> = treedefs.iter().map(RustTreeDef::num_leaves).collect();
                 let parts = util::split_list_checked(xs, &sizes).map_err(|error| {
                     SourceError::new(SourceErrorClass::ValueError, error.to_string())
                 })?;
                 Ok(treedefs
                     .into_iter()
                     .zip(parts)
-                    .map(|(treedef, xs)| Self::PyTree { xs, treedef })
+                    .map(|(treedef, xs)| Self::RustTree { xs, treedef })
                     .collect())
             }
             Self::Filtered(inner) => Ok(inner
@@ -325,8 +325,8 @@ impl FlatTree {
     /// Source `unflatten`.
     pub fn unflatten(&self) -> Result<CoreIrValue, SourceError> {
         match self {
-            Self::PyTree { xs, treedef } => treedef.unflatten(xs.clone()),
-            Self::Tuple(elts) => Ok(Arc::new(PyTreeTuple(
+            Self::RustTree { xs, treedef } => treedef.unflatten(xs.clone()),
+            Self::Tuple(elts) => Ok(Arc::new(RustTreeTuple(
                 elts.iter()
                     .map(Self::unflatten)
                     .collect::<Result<Vec<_>, _>>()?,
@@ -336,7 +336,7 @@ impl FlatTree {
                 for (key, val) in keys.iter().zip(vals) {
                     entries.insert(key.clone(), val.unflatten()?);
                 }
-                Ok(Arc::new(PyTreeDict(entries)) as CoreIrValue)
+                Ok(Arc::new(RustTreeDict(entries)) as CoreIrValue)
             }
             Self::Static(static_value) => Ok(Arc::clone(&static_value.val)),
             Self::Singleton(val) => Ok(Arc::clone(val)),
@@ -451,7 +451,7 @@ impl FlatTree {
     pub fn enumerate(&self) -> Result<FlatTree, SourceError> {
         let mut index = 0usize;
         self.map(&mut |leaf| {
-            let pair = PyTreeTuple(vec![Arc::new(index) as CoreIrValue, leaf]);
+            let pair = RustTreeTuple(vec![Arc::new(index) as CoreIrValue, leaf]);
             index += 1;
             Ok(Arc::new(pair) as CoreIrValue)
         })
@@ -485,16 +485,16 @@ pub fn pack_args(args: Vec<PackInput>, kwargs: Vec<(String, PackInput)>) -> Flat
 pub fn flatten(
     tree: &CoreIrValue,
     is_leaf: Option<&dyn Fn(&CoreIrValue) -> bool>,
-    registry: &PyTreeRegistry,
+    registry: &RustTreeRegistry,
 ) -> Result<FlatTree, SourceError> {
     let (xs, treedef) = registry.flatten(tree, is_leaf)?;
-    Ok(FlatTree::PyTree { xs, treedef })
+    Ok(FlatTree::RustTree { xs, treedef })
 }
 
 /// Source `flatten_args(*arg_trees)`.
 pub fn flatten_args(
     arg_trees: &[CoreIrValue],
-    registry: &PyTreeRegistry,
+    registry: &RustTreeRegistry,
 ) -> Result<FlatTree, SourceError> {
     let arg_fts = arg_trees
         .iter()
@@ -537,7 +537,7 @@ pub fn statics_mask(
 fn static_or_flat(
     value: &CoreIrValue,
     is_static: bool,
-    registry: &PyTreeRegistry,
+    registry: &RustTreeRegistry,
 ) -> Result<FlatTree, SourceError> {
     if is_static {
         Ok(FlatTree::Static(WrapHashably::from_core_value(Arc::clone(
@@ -554,7 +554,7 @@ pub fn flatten_static_argnums_argnames(
     kwargs: &IndexMap<String, CoreIrValue>,
     static_argnums: &[isize],
     static_argnames: &[String],
-    registry: &PyTreeRegistry,
+    registry: &RustTreeRegistry,
 ) -> Result<FlatTree, SourceError> {
     let mask = statics_mask(args, kwargs, static_argnums, static_argnames);
     let mut mask_iter = mask.iter();
@@ -579,7 +579,7 @@ pub fn flatten_static_argnums_argnames(
     ]))
 }
 
-type VariousTrees = (FlatTree, PyTreeDef, PyTreeDef);
+type VariousTrees = (FlatTree, RustTreeDef, RustTreeDef);
 
 /// Source `flatten_static_argnums_argnames_and_return_various_trees`.
 pub fn flatten_static_argnums_argnames_and_return_various_trees(
@@ -615,9 +615,9 @@ pub fn flatten_static_argnums_argnames_and_return_various_trees(
             },
         );
     }
-    let none_tree = Arc::new(PyTreeTuple(vec![
-        Arc::new(PyTreeTuple(none_args)) as CoreIrValue,
-        Arc::new(PyTreeDict(none_kwargs)) as CoreIrValue,
+    let none_tree = Arc::new(RustTreeTuple(vec![
+        Arc::new(RustTreeTuple(none_args)) as CoreIrValue,
+        Arc::new(RustTreeDict(none_kwargs)) as CoreIrValue,
     ])) as CoreIrValue;
     let (_, tree_nones) = registry.flatten(&none_tree, None)?;
 
@@ -635,9 +635,9 @@ pub fn flatten_static_argnums_argnames_and_return_various_trees(
             kept_kwargs.insert(key.clone(), Arc::clone(value));
         }
     }
-    let filtered_tree = Arc::new(PyTreeTuple(vec![
-        Arc::new(PyTreeTuple(kept_args)) as CoreIrValue,
-        Arc::new(PyTreeDict(kept_kwargs)) as CoreIrValue,
+    let filtered_tree = Arc::new(RustTreeTuple(vec![
+        Arc::new(RustTreeTuple(kept_args)) as CoreIrValue,
+        Arc::new(RustTreeDict(kept_kwargs)) as CoreIrValue,
     ])) as CoreIrValue;
     let (_, tree_filtered) = registry.flatten(&filtered_tree, None)?;
     Ok((ans_ft, tree_nones, tree_filtered))
@@ -692,15 +692,15 @@ pub fn ft_filtered(tree: FlatTree) -> FlatTree {
 }
 
 /// Source `treedef_to_ft`.
-pub fn treedef_to_ft(treedef: &PyTreeDef) -> FlatTree {
-    FlatTree::PyTree {
+pub fn treedef_to_ft(treedef: &RustTreeDef) -> FlatTree {
+    FlatTree::RustTree {
         xs: vec![pytree_none(); treedef.num_leaves()],
         treedef: treedef.clone(),
     }
 }
 
 /// Source `treedef_args_to_ft`.
-pub fn treedef_args_to_ft(tree: &PyTreeDef, vals: &[CoreIrValue]) -> Result<FlatTree, SourceError> {
+pub fn treedef_args_to_ft(tree: &RustTreeDef, vals: &[CoreIrValue]) -> Result<FlatTree, SourceError> {
     let elts: Vec<FlatTree> = treedef_children(tree).iter().map(treedef_to_ft).collect();
     FlatTree::Tuple(elts).update(vals)
 }
@@ -734,7 +734,7 @@ fn value_repr(value: &CoreIrValue) -> String {
     if let Some(number) = any.downcast_ref::<f64>() {
         return number.to_string();
     }
-    if let Some(value) = any.downcast_ref::<PyTreeAuxValue>() {
+    if let Some(value) = any.downcast_ref::<RustTreeAuxValue>() {
         return value.repr_str();
     }
     if let Some(either) = any.downcast_ref::<Either<CoreIrValue>>() {
@@ -830,11 +830,11 @@ impl PartialEq for FlatTree {
                 lk == rk && lv == rv
             }
             (
-                Self::PyTree {
+                Self::RustTree {
                     xs: lx,
                     treedef: lt,
                 },
-                Self::PyTree {
+                Self::RustTree {
                     xs: rx,
                     treedef: rt,
                 },
@@ -876,7 +876,7 @@ impl Hash for FlatTree {
                 keys.hash(state);
                 vals.hash(state);
             }
-            Self::PyTree { xs, treedef } => {
+            Self::RustTree { xs, treedef } => {
                 2_u8.hash(state);
                 treedef.hash(state);
                 for value in xs {
@@ -927,7 +927,7 @@ impl fmt::Display for FlatTree {
                     .collect();
                 write!(formatter, "{{{}}}", items.join(", "))
             }
-            Self::PyTree { xs, treedef } => {
+            Self::RustTree { xs, treedef } => {
                 let items: Vec<String> = xs.iter().map(value_repr).collect();
                 write!(
                     formatter,

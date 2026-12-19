@@ -24,7 +24,7 @@ use super::linear_util::{
 };
 use super::traceback_util;
 use super::tree_util::{
-    self, PyTreeAuxValue, PyTreeDef, PyTreeDict, PyTreeList, PyTreeNone, PyTreeTuple,
+    self, RustTreeAuxValue, RustTreeDef, RustTreeDict, RustTreeList, RustTreeNone, RustTreeTuple,
 };
 use super::util::{AxisError, SourceStrProtocol};
 
@@ -392,11 +392,11 @@ pub fn ensure_inbounds(
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct HashableWithStrictTypeEquality {
     pub type_id: TypeId,
-    pub val: PyTreeAuxValue,
+    pub val: RustTreeAuxValue,
 }
 
 impl HashableWithStrictTypeEquality {
-    pub fn new(type_id: TypeId, val: PyTreeAuxValue) -> Self {
+    pub fn new(type_id: TypeId, val: RustTreeAuxValue) -> Self {
         Self { type_id, val }
     }
 
@@ -406,7 +406,7 @@ impl HashableWithStrictTypeEquality {
     {
         Self {
             type_id: TypeId::of::<T>(),
-            val: PyTreeAuxValue::new(value),
+            val: RustTreeAuxValue::new(value),
         }
     }
 }
@@ -416,12 +416,12 @@ impl HashableWithStrictTypeEquality {
 #[derive(Clone)]
 pub struct WrapHashably {
     pub val: CoreIrValue,
-    key: Option<PyTreeAuxValue>,
+    key: Option<RustTreeAuxValue>,
     hash_val: u64,
 }
 
 impl WrapHashably {
-    pub fn new(val: CoreIrValue, key: Option<PyTreeAuxValue>) -> Self {
+    pub fn new(val: CoreIrValue, key: Option<RustTreeAuxValue>) -> Self {
         let hash_val = if let Some(ref key) = key {
             let mut h = DefaultHasher::new();
             key.hash(&mut h);
@@ -469,59 +469,59 @@ impl fmt::Debug for WrapHashably {
     }
 }
 
-fn try_extract_aux_key(val: &CoreIrValue) -> Option<PyTreeAuxValue> {
+fn try_extract_aux_key(val: &CoreIrValue) -> Option<RustTreeAuxValue> {
     let any_ref: &dyn Any = &**val;
     if let Some(v) = any_ref.downcast_ref::<i64>() {
-        return Some(PyTreeAuxValue::new(*v));
+        return Some(RustTreeAuxValue::new(*v));
     }
     if let Some(v) = any_ref.downcast_ref::<i32>() {
-        return Some(PyTreeAuxValue::new(*v));
+        return Some(RustTreeAuxValue::new(*v));
     }
     if let Some(v) = any_ref.downcast_ref::<isize>() {
-        return Some(PyTreeAuxValue::new(*v));
+        return Some(RustTreeAuxValue::new(*v));
     }
     if let Some(v) = any_ref.downcast_ref::<usize>() {
-        return Some(PyTreeAuxValue::new(*v));
+        return Some(RustTreeAuxValue::new(*v));
     }
     if let Some(v) = any_ref.downcast_ref::<u32>() {
-        return Some(PyTreeAuxValue::new(*v));
+        return Some(RustTreeAuxValue::new(*v));
     }
     if let Some(v) = any_ref.downcast_ref::<u64>() {
-        return Some(PyTreeAuxValue::new(*v));
+        return Some(RustTreeAuxValue::new(*v));
     }
     if let Some(v) = any_ref.downcast_ref::<bool>() {
-        return Some(PyTreeAuxValue::new(*v));
+        return Some(RustTreeAuxValue::new(*v));
     }
     if let Some(v) = any_ref.downcast_ref::<String>() {
-        return Some(PyTreeAuxValue::new(v.clone()));
+        return Some(RustTreeAuxValue::new(v.clone()));
     }
     if let Some(v) = any_ref.downcast_ref::<&'static str>() {
-        return Some(PyTreeAuxValue::new(*v));
+        return Some(RustTreeAuxValue::new(*v));
     }
     if any_ref.downcast_ref::<()>().is_some() {
-        return Some(PyTreeAuxValue::none());
+        return Some(RustTreeAuxValue::none());
     }
-    if any_ref.downcast_ref::<PyTreeNone>().is_some() {
-        return Some(PyTreeAuxValue::new(PyTreeNone));
+    if any_ref.downcast_ref::<RustTreeNone>().is_some() {
+        return Some(RustTreeAuxValue::new(RustTreeNone));
     }
-    if let Some(v) = any_ref.downcast_ref::<PyTreeAuxValue>() {
+    if let Some(v) = any_ref.downcast_ref::<RustTreeAuxValue>() {
         return Some(v.clone());
     }
-    if let Some(v) = any_ref.downcast_ref::<PyTreeDef>() {
-        return Some(PyTreeAuxValue::new(v.clone()));
+    if let Some(v) = any_ref.downcast_ref::<RustTreeDef>() {
+        return Some(RustTreeAuxValue::new(v.clone()));
     }
     None
 }
 
 fn unpack_positional_seq(val: &CoreIrValue) -> Result<Vec<CoreIrValue>, SourceError> {
     let any_ref: &dyn Any = &**val;
-    if let Some(t) = any_ref.downcast_ref::<PyTreeTuple>() {
+    if let Some(t) = any_ref.downcast_ref::<RustTreeTuple>() {
         return Ok(t.0.clone());
     }
     if let Some(t) = any_ref.downcast_ref::<JaxprTuple>() {
         return Ok(t.items().to_vec());
     }
-    if let Some(l) = any_ref.downcast_ref::<PyTreeList>() {
+    if let Some(l) = any_ref.downcast_ref::<RustTreeList>() {
         return Ok(l.0.clone());
     }
     if let Some(l) = any_ref.downcast_ref::<Vec<CoreIrValue>>() {
@@ -535,7 +535,7 @@ fn unpack_positional_seq(val: &CoreIrValue) -> Result<Vec<CoreIrValue>, SourceEr
 
 fn unpack_kwargs_dict(val: &CoreIrValue) -> Result<IndexMap<String, CoreIrValue>, SourceError> {
     let any_ref: &dyn Any = &**val;
-    if let Some(dict) = any_ref.downcast_ref::<PyTreeDict>() {
+    if let Some(dict) = any_ref.downcast_ref::<RustTreeDict>() {
         return Ok(dict
             .0
             .iter()
@@ -551,13 +551,13 @@ fn unpack_kwargs_dict(val: &CoreIrValue) -> Result<IndexMap<String, CoreIrValue>
     ))
 }
 
-fn pack_flat_outputs(ans: &CoreIrValue) -> Result<(Vec<CoreIrValue>, PyTreeDef), SourceError> {
+fn pack_flat_outputs(ans: &CoreIrValue) -> Result<(Vec<CoreIrValue>, RustTreeDef), SourceError> {
     tree_util::tree_flatten(ans, None)
 }
 
 fn store_out_tree(
     store: Option<linear_util::WrappedStore>,
-    out_tree: PyTreeDef,
+    out_tree: RustTreeDef,
 ) -> Result<(), SourceError> {
     let store = store.ok_or_else(|| {
         SourceError::new(
@@ -573,13 +573,13 @@ fn store_out_tree(
 fn flatten_fun_transform(
     prev: WrappedCallable,
     store: Option<linear_util::WrappedStore>,
-    static_args: &[PyTreeAuxValue],
+    static_args: &[RustTreeAuxValue],
     args_flat: &[CoreIrValue],
     _kwargs: &IndexMap<String, CoreIrValue>,
 ) -> Result<CoreIrValue, SourceError> {
     let in_tree = static_args
         .first()
-        .and_then(|a| a.downcast_ref::<PyTreeDef>())
+        .and_then(|a| a.downcast_ref::<RustTreeDef>())
         .ok_or_else(|| {
             SourceError::new(
                 SourceErrorClass::ValueError,
@@ -608,13 +608,13 @@ fn flatten_fun_transform(
 fn flatten_fun_nokwargs_transform(
     prev: WrappedCallable,
     store: Option<linear_util::WrappedStore>,
-    static_args: &[PyTreeAuxValue],
+    static_args: &[RustTreeAuxValue],
     args_flat: &[CoreIrValue],
     _kwargs: &IndexMap<String, CoreIrValue>,
 ) -> Result<CoreIrValue, SourceError> {
     let in_tree = static_args
         .first()
-        .and_then(|a| a.downcast_ref::<PyTreeDef>())
+        .and_then(|a| a.downcast_ref::<RustTreeDef>())
         .ok_or_else(|| {
             SourceError::new(
                 SourceErrorClass::ValueError,
@@ -632,14 +632,14 @@ fn flatten_fun_nokwargs_transform(
 
 /// Source `api_util.flatten_fun`: unflatten `(args, kwargs)` via `in_tree`,
 /// invoke `fun`, flatten outputs, and store `out_tree` into the aux thunk.
-pub fn flatten_fun(fun: &WrappedFun, in_tree: PyTreeDef) -> (WrappedFun, AuxOutThunk) {
+pub fn flatten_fun(fun: &WrappedFun, in_tree: RustTreeDef) -> (WrappedFun, AuxOutThunk) {
     ensure_exclusion();
     linear_util::transformation_with_aux2(
         transform_id(&FLATTEN_FUN_ID),
         "flatten_fun",
         Arc::new(flatten_fun_transform),
         fun,
-        vec![PyTreeAuxValue::new(in_tree)],
+        vec![RustTreeAuxValue::new(in_tree)],
         false,
         true,
     )
@@ -647,14 +647,14 @@ pub fn flatten_fun(fun: &WrappedFun, in_tree: PyTreeDef) -> (WrappedFun, AuxOutT
 
 /// Source `api_util.flatten_fun_nokwargs`: unflatten `args` via `in_tree`,
 /// invoke `fun`, flatten outputs, and store `out_tree` into the aux thunk.
-pub fn flatten_fun_nokwargs(fun: &WrappedFun, in_tree: PyTreeDef) -> (WrappedFun, AuxOutThunk) {
+pub fn flatten_fun_nokwargs(fun: &WrappedFun, in_tree: RustTreeDef) -> (WrappedFun, AuxOutThunk) {
     ensure_exclusion();
     linear_util::transformation_with_aux2(
         transform_id(&FLATTEN_FUN_NOKWARGS_ID),
         "flatten_fun_nokwargs",
         Arc::new(flatten_fun_nokwargs_transform),
         fun,
-        vec![PyTreeAuxValue::new(in_tree)],
+        vec![RustTreeAuxValue::new(in_tree)],
         false,
         true,
     )
@@ -673,7 +673,7 @@ pub fn argnums_partial(
     fun: &WrappedFun,
     dyn_argnums: &[isize],
     args: &[CoreIrValue],
-    static_aux: Option<&[Option<PyTreeAuxValue>]>,
+    static_aux: Option<&[Option<RustTreeAuxValue>]>,
     require_static_args_hashable: bool,
 ) -> Result<(WrappedFun, Vec<CoreIrValue>), SourceError> {
     ensure_exclusion();
@@ -733,7 +733,7 @@ pub fn argnums_partial(
     let transform = Arc::new(
         move |prev: WrappedCallable,
               _store: Option<linear_util::WrappedStore>,
-              _static_args: &[PyTreeAuxValue],
+              _static_args: &[RustTreeAuxValue],
               dyn_in: &[CoreIrValue],
               kwargs: &IndexMap<String, CoreIrValue>|
               -> Result<CoreIrValue, SourceError> {
@@ -768,7 +768,7 @@ pub fn argnums_partial(
         "argnums_partial",
         transform,
         fun,
-        vec![PyTreeAuxValue::new(key)],
+        vec![RustTreeAuxValue::new(key)],
     );
     Ok((wrapped, dyn_args))
 }
@@ -832,7 +832,7 @@ pub fn prepend_static_args(fun: &WrappedFun, static_args: Vec<CoreIrValue>) -> W
     let transform = Arc::new(
         move |prev: WrappedCallable,
               _store: Option<linear_util::WrappedStore>,
-              _static_args: &[PyTreeAuxValue],
+              _static_args: &[RustTreeAuxValue],
               args: &[CoreIrValue],
               kwargs: &IndexMap<String, CoreIrValue>|
               -> Result<CoreIrValue, SourceError> {
@@ -847,7 +847,7 @@ pub fn prepend_static_args(fun: &WrappedFun, static_args: Vec<CoreIrValue>) -> W
         "prepend_static_args",
         transform,
         fun,
-        vec![PyTreeAuxValue::new((keys, key_len))],
+        vec![RustTreeAuxValue::new((keys, key_len))],
     )
 }
 
@@ -855,7 +855,7 @@ pub fn prepend_static_args(fun: &WrappedFun, static_args: Vec<CoreIrValue>) -> W
 pub fn donation_vector(
     donate_argnums: &[usize],
     donate_argnames: &[String],
-    in_tree: &PyTreeDef,
+    in_tree: &RustTreeDef,
     kws: bool,
 ) -> Result<Vec<bool>, SourceError> {
     let mut res = Vec::new();
@@ -865,7 +865,7 @@ pub fn donation_vector(
             return Err(SourceError::new(
                 SourceErrorClass::ValueError,
                 format!(
-                    "expected (args, kwargs) PyTreeDef with 2 children, got {}",
+                    "expected (args, kwargs) RustTreeDef with 2 children, got {}",
                     children.len()
                 ),
             ));
@@ -889,7 +889,7 @@ pub fn donation_vector(
                 .ok_or_else(|| {
                     SourceError::new(
                         SourceErrorClass::ValueError,
-                        "expected Dict PyTreeDef for kwargs in donation_vector",
+                        "expected Dict RustTreeDef for kwargs in donation_vector",
                     )
                 })?;
             for (key, val_td) in keys.iter().zip(children) {
@@ -947,10 +947,10 @@ pub fn rebase_donate_argnums(
     Ok(out)
 }
 
-/// Broadcast an axis-specification prefix tree against a full `PyTreeDef`.
+/// Broadcast an axis-specification prefix tree against a full `RustTreeDef`.
 pub fn flatten_axes(
     name: &str,
-    treedef: &PyTreeDef,
+    treedef: &RustTreeDef,
     axis_tree: &CoreIrValue,
     kws: bool,
     tupled_args: bool,
@@ -983,7 +983,7 @@ pub fn flatten_axes(
              wrapped in a tuple representing the argument list."
         ));
         if eff_treedef.children().len() == 1 {
-            let wrapped = Arc::new(PyTreeTuple(vec![Arc::clone(&eff_axis_tree)])) as CoreIrValue;
+            let wrapped = Arc::new(RustTreeTuple(vec![Arc::clone(&eff_axis_tree)])) as CoreIrValue;
             if flatten_axes(name, &eff_treedef, &wrapped, false, false).is_ok() {
                 hint.push_str(&format!(
                     " In particular, you're passing in a single argument which \
@@ -1015,7 +1015,7 @@ pub fn flatten_axes(
     ))
 }
 
-/// Broadcast `out_spec` across the actual return PyTree of `fun`.
+/// Broadcast `out_spec` across the actual return RustTree of `fun`.
 pub fn flat_out_axes(
     fun: &WrappedFun,
     out_spec: &CoreIrValue,
@@ -1032,14 +1032,14 @@ pub fn flat_out_axes(
     let transform = Arc::new(
         move |prev: WrappedCallable,
               store: Option<linear_util::WrappedStore>,
-              _static_args: &[PyTreeAuxValue],
+              _static_args: &[RustTreeAuxValue],
               args: &[CoreIrValue],
               kwargs: &IndexMap<String, CoreIrValue>|
               -> Result<CoreIrValue, SourceError> {
             let ans = prev(args, kwargs)?;
             let spec = tree_util::tree_unflatten(&td_clone, leaves_clone.clone())?;
             let is_none_leaf = |x: &CoreIrValue| {
-                x.downcast_ref::<PyTreeNone>().is_some() || x.downcast_ref::<()>().is_some()
+                x.downcast_ref::<RustTreeNone>().is_some() || x.downcast_ref::<()>().is_some()
             };
             let spec_flat = match tree_util::broadcast_prefix(&spec, &ans, Some(&is_none_leaf)) {
                 Ok(flat) => flat,
@@ -1066,7 +1066,7 @@ pub fn flat_out_axes(
                 )
             })?;
             store
-                .store_val(Arc::new(PyTreeTuple(spec_flat)))
+                .store_val(Arc::new(RustTreeTuple(spec_flat)))
                 .map_err(|e| SourceError::new(SourceErrorClass::RuntimeError, e.to_string()))?;
             Ok(ans)
         },
@@ -1076,7 +1076,7 @@ pub fn flat_out_axes(
         "flat_out_axes",
         transform,
         fun,
-        vec![PyTreeAuxValue::new((key_leaves, treedef))],
+        vec![RustTreeAuxValue::new((key_leaves, treedef))],
         false,
         false,
     );
@@ -1582,7 +1582,7 @@ fn bind_non_static_args(
             .name
             .clone();
         if !kwargs.contains_key(&var_positional_name) {
-            bound.push((var_positional_name, Arc::new(PyTreeTuple(values))));
+            bound.push((var_positional_name, Arc::new(RustTreeTuple(values))));
         }
     }
 
@@ -1645,7 +1645,7 @@ pub fn _non_static_arg_names(
     let final_ordered = ordered_args.unwrap_or_else(|| {
         let mut out = vec![(
             "args".to_owned(),
-            Arc::new(PyTreeTuple(args_marked)) as CoreIrValue,
+            Arc::new(RustTreeTuple(args_marked)) as CoreIrValue,
         )];
         let mut kw: Vec<(&String, &CoreIrValue)> = kwargs_marked
             .iter()
