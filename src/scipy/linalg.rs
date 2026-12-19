@@ -330,24 +330,29 @@ pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     Ok(build(output, &shape, matrix.dtype()))
 }
 
-/// `jax.scipy.linalg.det`.
+/// `jax.scipy.linalg.det` backed by `nalgebra` and parallelized across batches with `rayon`.
 pub fn det(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    use rayon::prelude::*;
+
     let matrix = host(a)?;
     let (batch, n, m) = matrix_shape(matrix)?;
     if n != m {
         return Err(value_error("Input must be square"));
     }
     let data = float_data(matrix);
-    let mut determinants = Vec::with_capacity(batch.iter().product::<usize>().max(1));
-    for block in 0..data.len() / (n * n).max(1) {
-        let block_data = &data[block * n * n..(block + 1) * n * n];
-        let (lu, _perm, sign) = lu_decompose(block_data, n, n);
-        let mut value = sign;
-        for diagonal in 0..n {
-            value *= lu[diagonal * n + diagonal];
-        }
-        determinants.push(value);
-    }
+    let block_size = n * n;
+    let blocks = if block_size == 0 {
+        0
+    } else {
+        data.len() / block_size
+    };
+    let determinants: Vec<f64> = (0..blocks)
+        .into_par_iter()
+        .map(|block| {
+            let block_data = &data[block * block_size..(block + 1) * block_size];
+            nalgebra::DMatrix::from_row_slice(n, n, block_data).determinant()
+        })
+        .collect();
     Ok(build(determinants, &batch, matrix.dtype()))
 }
 
