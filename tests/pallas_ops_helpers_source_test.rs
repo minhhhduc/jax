@@ -119,3 +119,51 @@ fn mosaic_gpu_utils_constraints_and_mask_info() {
     assert_eq!(classify_block_mask(&[false, true]), 1);
     assert_eq!(classify_block_mask(&[true, true]), 2);
 }
+
+#[test]
+fn tiling_flash_blocks_and_tuned_sizes() {
+    use jax::experimental::mosaic::gpu::fragmented_array::Tiling;
+    use jax::experimental::pallas::ops::tpu::flash_attention::{BlockSizes, NUM_LANES, NUM_SUBLANES};
+    use jax::experimental::pallas::ops::tpu::ragged_paged_attention::tuned_block_sizes::{
+        lookup_tpu_v6, TunedBlockKey, MAX_PAGES_PER_SEQ,
+    };
+
+    let t = Tiling::new(vec![vec![8, 16], vec![4]]).unwrap();
+    assert_eq!(t.tile_shape(&[16, 32]).unwrap(), vec![2, 2, 8, 4, 4]);
+    assert!(Tiling::new(vec![vec![4], vec![8, 16]]).is_err());
+    assert!(Tiling::new(vec![vec![0, 4]]).is_err());
+    assert!(t.tile_shape(&[15, 32]).is_err());
+
+    assert_eq!(NUM_LANES, 128);
+    assert_eq!(NUM_SUBLANES, 8);
+    let bs = BlockSizes {
+        block_q: 128,
+        block_k_major: 256,
+        block_k: 128,
+        block_b: 1,
+        block_q_major_dkv: None,
+        block_k_major_dkv: None,
+        block_k_dkv: None,
+        block_q_dkv: None,
+        block_k_major_dq: None,
+        block_k_dq: None,
+        block_q_dq: None,
+    };
+    assert!(bs.validate().is_ok());
+    assert!(!bs.has_backward_blocks());
+
+    assert_eq!(MAX_PAGES_PER_SEQ, 16);
+    assert_eq!(
+        lookup_tpu_v6(TunedBlockKey {
+            q_dtype: "bfloat16",
+            kv_dtype: "bfloat16",
+            num_q_heads_per_blk: 12,
+            num_kv_heads_per_blk: 2,
+            head_dim: 128,
+            page_size: 128,
+            max_num_batched_tokens: 1024,
+            max_model_len: 1024,
+        }),
+        Some((8, 32))
+    );
+}
