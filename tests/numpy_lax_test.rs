@@ -632,3 +632,31 @@ fn clip_supports_single_sided_bounds() {
     let err = jnp::clip(&values, None, None).unwrap_err();
     assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
 }
+
+#[test]
+fn creation_like_and_geomspace_helpers() {
+    use jax::_src::host_array::HostScalar;
+    let template = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+
+    let zl = jnp::zeros_like(&template, None).unwrap();
+    assert_eq!(host(&zl).shape(), &[2, 2]);
+    close(&f32_data(&zl), &[0.0, 0.0, 0.0, 0.0]);
+
+    let ol = jnp::ones_like(&template, Some(DType::Int32)).unwrap();
+    assert_eq!(host(&ol).shape(), &[2, 2]);
+    match host(&ol).storage() {
+        jax::_src::host_array::HostStorage::I32(v) => assert_eq!(v, &vec![1, 1, 1, 1]),
+        jax::_src::host_array::HostStorage::I64(v) => assert_eq!(v, &vec![1, 1, 1, 1]),
+        other => panic!("expected integer storage, got {other:?}"),
+    }
+
+    let fl = jnp::full_like(&template, HostScalar::F32(7.0)).unwrap();
+    close(&f32_data(&fl), &[7.0, 7.0, 7.0, 7.0]);
+
+    let gs = jnp::geomspace(1.0, 100.0, 3, true, DType::Float32).unwrap();
+    close(&f32_data(&gs), &[1.0, 10.0, 100.0]);
+    let gs_neg = jnp::geomspace(-1.0, -100.0, 3, true, DType::Float32).unwrap();
+    close(&f32_data(&gs_neg), &[-1.0, -10.0, -100.0]);
+    assert!(jnp::geomspace(0.0, 10.0, 3, true, DType::Float32).is_err());
+    assert!(jnp::geomspace(-1.0, 10.0, 3, true, DType::Float32).is_err());
+}

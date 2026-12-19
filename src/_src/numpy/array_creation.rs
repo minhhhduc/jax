@@ -1,7 +1,7 @@
 //! Array creation helpers from jax/_src/numpy/array_creation.py.
 
 use super::array_constructors::array;
-use super::lax_numpy::{astype, shape_error};
+use super::lax_numpy::{astype, host_array, shape_error};
 use super::ufuncs::power;
 use crate::_src::core::{CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
@@ -84,5 +84,56 @@ pub fn logspace(
         Ok(values)
     } else {
         astype(&values, dtype)
+    }
+}
+
+/// `jnp.zeros_like`: returns an array of zeros with the same shape and dtype as `a`.
+pub fn zeros_like(a: &CoreIrValue, dtype: Option<DType>) -> Result<CoreIrValue, CoreIrError> {
+    let arr = host_array(a)?;
+    zeros(arr.shape(), dtype.unwrap_or_else(|| arr.dtype()))
+}
+
+/// `jnp.ones_like`: returns an array of ones with the same shape and dtype as `a`.
+pub fn ones_like(a: &CoreIrValue, dtype: Option<DType>) -> Result<CoreIrValue, CoreIrError> {
+    let arr = host_array(a)?;
+    ones(arr.shape(), dtype.unwrap_or_else(|| arr.dtype()))
+}
+
+/// `jnp.full_like`: returns an array filled with `fill_value` matching `a`'s shape.
+pub fn full_like(a: &CoreIrValue, fill_value: HostScalar) -> Result<CoreIrValue, CoreIrError> {
+    let arr = host_array(a)?;
+    full(arr.shape(), fill_value)
+}
+
+/// `jnp.geomspace`: numbers spaced evenly on a log scale (geometric progression).
+pub fn geomspace(
+    start: f64,
+    stop: f64,
+    num: usize,
+    endpoint: bool,
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    if start == 0.0 || stop == 0.0 {
+        return Err(shape_error("Geometric sequence cannot include zero"));
+    }
+    if (start < 0.0) != (stop < 0.0) {
+        return Err(shape_error(
+            "geomspace requires start and stop to have the same sign for real dtypes",
+        ));
+    }
+    let sign = if start < 0.0 { -1.0 } else { 1.0 };
+    let out = logspace(
+        start.abs().log10(),
+        stop.abs().log10(),
+        num,
+        10.0,
+        endpoint,
+        dtype,
+    )?;
+    if sign < 0.0 {
+        let neg = full(&[], HostScalar::F32(-1.0))?;
+        super::ufuncs::multiply(&neg, &out)
+    } else {
+        Ok(out)
     }
 }
