@@ -48,3 +48,36 @@ pub fn jet_exp(x: (f64, &[f64])) -> (f64, Vec<f64>) {
     }
     (p0, series)
 }
+
+/// Computes `x - y` for Taylor series `(primals, series)`.
+pub fn jet_sub(x: (f64, &[f64]), y: (f64, &[f64])) -> (f64, Vec<f64>) {
+    let series = x.1.iter().zip(y.1.iter()).map(|(a, b)| a - b).collect();
+    (x.0 - y.0, series)
+}
+
+/// Computes `(sin(x), cos(x))` Taylor series simultaneously via coupled recurrence.
+pub fn jet_sin_cos(x: (f64, &[f64])) -> ((f64, Vec<f64>), (f64, Vec<f64>)) {
+    let s0 = x.0.sin();
+    let c0 = x.0.cos();
+    let k = x.1.len();
+    let mut s_series = Vec::with_capacity(k);
+    let mut c_series = Vec::with_capacity(k);
+    for n in 1..=k {
+        let mut s_acc = 0.0;
+        let mut c_acc = 0.0;
+        let mut binom = 1.0_f64;
+        for j in 0..n {
+            let sj = if j == 0 { s0 } else { s_series[j - 1] };
+            let cj = if j == 0 { c0 } else { c_series[j - 1] };
+            let dx = x.1[n - 1 - j];
+            s_acc += binom * cj * dx;
+            c_acc -= binom * sj * dx;
+            if j + 1 < n {
+                binom = binom * (n - 1 - j) as f64 / (j + 1) as f64;
+            }
+        }
+        s_series.push(s_acc);
+        c_series.push(c_acc);
+    }
+    ((s0, s_series), (c0, c_series))
+}
