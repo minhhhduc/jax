@@ -1,7 +1,9 @@
 //! Experimental public APIs following the upstream JAX namespace.
 
+pub mod array_serialization;
 pub mod buffer_callback;
 pub mod checkify;
+pub mod colocated_python;
 pub mod compilation_cache;
 pub mod compute_on;
 pub mod custom_partitioning;
@@ -18,9 +20,11 @@ pub mod pjit;
 pub mod profiler;
 pub mod random;
 pub mod rnn;
+pub mod roofline;
 pub mod scheduling_groups;
 pub mod serialize_executable;
 pub mod shard_map;
+pub mod source_mapper;
 pub mod sparse;
 pub mod thunky;
 pub mod topologies;
