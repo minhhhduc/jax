@@ -1,6 +1,9 @@
 //! Port of `jax/_src/pallas/utils.py` (tiling arithmetic and lowering helpers).
 
+use std::sync::Arc;
+
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::host_array::HostArray;
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
@@ -268,5 +271,417 @@ impl MeshInfo {
             axis_names,
             mesh_strides,
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// select_n lowering helper
+// ---------------------------------------------------------------------------
+
+/// Source `select_n_lowering_helper`: lower `select_n` into a balanced tree
+/// of two-way selects.
+pub fn select_n_lowering_helper(
+    which: &crate::_src::core::CoreIrValue,
+    cases: &[crate::_src::core::CoreIrValue],
+) -> Result<crate::_src::core::CoreIrValue, CoreIrError> {
+    fn select(
+        which: &crate::_src::core::CoreIrValue,
+        offset: usize,
+        cases: &[crate::_src::core::CoreIrValue],
+    ) -> Result<crate::_src::core::CoreIrValue, CoreIrError> {
+        if cases.len() == 1 {
+            return Ok(cases[0].clone());
+        }
+        let mid = cases.len() / 2;
+        let dtype = crate::_src::lax::eval::value_as_host_array(which)
+            .map_err(|error| error)?
+            .dtype();
+        let bound = HostArray::from_vec_i32(vec![(offset + mid) as i32])
+            .cast(dtype)
+            .map_err(|error| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    error.to_string(),
+                ))
+            })?;
+        let bound = Arc::new(bound) as crate::_src::core::CoreIrValue;
+        let condition = crate::_src::lax::lax::lt(which, &bound)?;
+        let on_true = select(which, offset, &cases[..mid])?;
+        let on_false = select(which, offset + mid, &cases[mid..])?;
+        crate::_src::lax::lax::select(&condition, &on_true, &on_false)
+    }
+    if cases.is_empty() {
+        return Err(value_error("select_n_lowering_helper requires at least one case"));
+    }
+    select(which, 0, cases)
+}
+
+// ---------------------------------------------------------------------------
+// scan/while -> fori_loop pattern matching
+// ---------------------------------------------------------------------------
+
+fn atom_is_var(atom: &crate::_src::core::Atom, var: &crate::_src::core::Var) -> bool {
+    matches!(atom, crate::_src::core::Atom::Var(candidate) if candidate == var)
+}
+
+fn literal_is_one(atom: &crate::_src::core::Atom) -> bool {
+    let crate::_src::core::Atom::Literal(literal) = atom else {
+        return false;
+    };
+    let value = literal.val();
+    crate::_src::lax::eval::value_as_host_array(&value)
+        .ok()
+        .and_then(|array| array.scalar_value().ok())
+        .is_some_and(|scalar| match scalar {
+            crate::_src::host_array::HostScalar::I64(value) => value == 1,
+            crate::_src::host_array::HostScalar::U64(value) => value == 1,
+            crate::_src::host_array::HostScalar::F32(value) => value == 1.0,
+            crate::_src::host_array::HostScalar::F64(value) => value == 1.0,
+            _ => false,
+        })
+}
+
+fn primitive_is(jaxpr: &crate::_src::core::JaxprEqn, name: &str) -> bool {
+    jaxpr
+        .primitive()
+        .name()
+        .map(|actual| actual == name)
+        .unwrap_or(false)
+}
+
+fn index_aval_is_scalar_int(aval: &crate::_src::core::AbstractValueRef) -> bool {
+    aval.comparison().is_some_and(|comparison| {
+        comparison.shape.is_empty()
+            && matches!(
+                comparison.dtype,
+                crate::_src::dtypes::DType::Int32 | crate::_src::dtypes::DType::Int64
+            )
+    })
+}
+
+/// Source `pattern_match_scan_to_fori_loop`: drop the explicit loop-index
+/// increment so the scan body can run as a `fori_loop` body.
+pub fn pattern_match_scan_to_fori_loop(
+    runtime: &dyn crate::_src::core::JaxprConstructionRuntime,
+    jaxpr: &crate::_src::core::Jaxpr,
+    num_consts: usize,
+    num_carry: usize,
+) -> Result<(crate::_src::core::Jaxpr, bool), CoreIrError> {
+    let invars = jaxpr.invars().read().expect("jaxpr invars lock").clone();
+    let outvars = jaxpr.outvars().read().expect("jaxpr outvars lock").clone();
+    let num_extensive_inputs = invars.len() as isize - num_consts as isize - num_carry as isize;
+    let num_extensive_outputs = outvars.len() as isize - num_carry as isize;
+    if num_extensive_outputs != 0 {
+        return Err(value_error(format!(
+            "Scan with {num_extensive_outputs} extensive output(s) is not supported."
+        )));
+    }
+    if num_extensive_inputs != 0 {
+        return Err(value_error(format!(
+            "Scan with {num_extensive_inputs} extensive argument(s) is not supported. Found \
+             {num_consts} consts and {num_carry} carry arguments."
+        )));
+    }
+    if num_carry == 0 {
+        return Ok((jaxpr.clone(), false));
+    }
+    let in_index_var = invars[num_consts].clone();
+    let out_index_atom = outvars[0].clone();
+    if !index_aval_is_scalar_int(&in_index_var.aval()) {
+        return Ok((jaxpr.clone(), false));
+    }
+    let eqns = jaxpr.eqns().read().expect("jaxpr eqns lock").clone();
+    let mut found = None;
+    for (index, eqn) in eqns.iter().enumerate() {
+        if !primitive_is(eqn, "add") {
+            continue;
+        }
+        let eqn_invars = eqn.invars().read().expect("eqn invars lock").clone();
+        let eqn_outvars = eqn.outvars().read().expect("eqn outvars lock").clone();
+        if eqn_invars.len() == 2
+            && atom_is_var(&eqn_invars[0], &in_index_var)
+            && literal_is_one(&eqn_invars[1])
+            && eqn_outvars.first().is_some_and(|out| atom_is_var(&out_index_atom, out))
+        {
+            found = Some(index);
+            break;
+        }
+    }
+    let Some(eqn_index) = found else {
+        return Ok((jaxpr.clone(), false));
+    };
+    let mut remaining = eqns;
+    remaining.remove(eqn_index);
+    let replacement = crate::_src::core::JaxprReplacement {
+        eqns: Some(Some(remaining)),
+        outvars: Some(Some(outvars[1..].to_vec())),
+        ..Default::default()
+    };
+    let rewritten = jaxpr
+        .replace(runtime, replacement)
+        .map_err(|error| CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, error.to_string())))?;
+    Ok((rewritten, true))
+}
+
+/// Source `pattern_match_while_to_fori_loop`: recognize a counted `while`
+/// loop and rewrite the body for `fori_loop`.
+///
+/// Returns `(Some(jaxpr), None)` on success and `(None, Some(reason))` when the
+/// loop does not match, matching the source's failure messages.
+pub fn pattern_match_while_to_fori_loop(
+    runtime: &dyn crate::_src::core::JaxprConstructionRuntime,
+    cond_jaxpr: &crate::_src::core::Jaxpr,
+    cond_nconsts: usize,
+    body_jaxpr: &crate::_src::core::Jaxpr,
+    body_nconsts: usize,
+) -> Result<(Option<crate::_src::core::Jaxpr>, Option<String>), CoreIrError> {
+    if cond_nconsts != 0 {
+        return Ok((
+            None,
+            Some("Conditional jaxpr can't contain consts.".to_owned()),
+        ));
+    }
+    let cond_invars = cond_jaxpr.invars().read().expect("cond invars lock").clone();
+    if cond_invars.len() < 2 {
+        return Ok((
+            None,
+            Some("Conditional jaxpr have only two carry args.".to_owned()),
+        ));
+    }
+    let first = cond_invars[0].aval();
+    let second = cond_invars[1].aval();
+    if !index_aval_is_scalar_int(&first) {
+        return Ok((
+            None,
+            Some("First conditional jaxpr carry arg is not a scalar int.".to_owned()),
+        ));
+    }
+    if !index_aval_is_scalar_int(&second) {
+        return Ok((
+            None,
+            Some("Second conditional jaxpr carry arg is not a scalar int.".to_owned()),
+        ));
+    }
+    let v1 = cond_invars[0].clone();
+    let v2 = cond_invars[1].clone();
+    let cond_outvars = cond_jaxpr.outvars().read().expect("cond outvars lock").clone();
+    let outvar = cond_outvars[0].clone();
+    if outvar
+        .aval()
+        .comparison()
+        .map(|comparison| comparison.dtype)
+        != Some(crate::_src::dtypes::DType::Bool)
+    {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            "conditional output must be a bool",
+        )));
+    }
+    let cond_eqns = cond_jaxpr.eqns().read().expect("cond eqns lock").clone();
+    if cond_eqns.len() != 1 {
+        return Ok((
+            None,
+            Some("Non-trivial conditional jaxprs not supported.".to_owned()),
+        ));
+    }
+    let eqn = cond_eqns[0].clone();
+    if !primitive_is(&eqn, "lt") {
+        return Ok((
+            None,
+            Some("Non-trivial conditional jaxprs not supported.".to_owned()),
+        ));
+    }
+    let eqn_invars = eqn.invars().read().expect("eqn invars lock").clone();
+    let eqn_outvars = eqn.outvars().read().expect("eqn outvars lock").clone();
+    if eqn_outvars.len() != 1 || !atom_is_var(&outvar, &eqn_outvars[0]) {
+        return Ok((
+            None,
+            Some("Non-trivial conditional jaxprs not supported.".to_owned()),
+        ));
+    }
+    if eqn_invars.len() != 2
+        || !atom_is_var(&eqn_invars[0], &v1)
+        || !atom_is_var(&eqn_invars[1], &v2)
+    {
+        return Ok((
+            None,
+            Some("Non-trivial conditional jaxprs not supported.".to_owned()),
+        ));
+    }
+    let body_invars = body_jaxpr.invars().read().expect("body invars lock").clone();
+    let body_outvars = body_jaxpr.outvars().read().expect("body outvars lock").clone();
+    if body_invars.len() < body_nconsts + 2 || body_outvars.len() < 2 {
+        return Ok((
+            None,
+            Some("Loop index not incremented in body.".to_owned()),
+        ));
+    }
+    let body_v1 = body_invars[body_nconsts].clone();
+    let body_v2 = body_invars[body_nconsts + 1].clone();
+    let body_vo1 = body_outvars[0].clone();
+    let body_vo2 = body_outvars[1].clone();
+    if !atom_is_var(&body_vo2, &body_v2) {
+        return Ok((None, Some("Loop upper bound is not constant.".to_owned())));
+    }
+    let body_eqns = body_jaxpr.eqns().read().expect("body eqns lock").clone();
+    let mut found = None;
+    for (index, eqn) in body_eqns.iter().enumerate() {
+        if !primitive_is(eqn, "add") {
+            continue;
+        }
+        let in_ = eqn.invars().read().expect("eqn invars lock").clone();
+        let out = eqn.outvars().read().expect("eqn outvars lock").clone();
+        if in_.len() == 2
+            && atom_is_var(&in_[0], &body_v1)
+            && literal_is_one(&in_[1])
+            && out.first().is_some_and(|candidate| atom_is_var(&body_vo1, candidate))
+        {
+            found = Some(index);
+            break;
+        }
+    }
+    let Some(eqn_index) = found else {
+        return Ok((None, Some("Loop index not incremented in body.".to_owned())));
+    };
+    let mut new_invars = body_invars[..body_nconsts].to_vec();
+    new_invars.push(body_v1);
+    new_invars.extend_from_slice(&body_invars[body_nconsts + 2..]);
+    let new_outvars = body_outvars[2..].to_vec();
+    let mut remaining = body_eqns;
+    remaining.remove(eqn_index);
+    let mut debug_info_replacement = crate::_src::linear_util::DebugInfoReplacement::default();
+    if let Some(arg_names) = body_jaxpr.debug_info().arg_names() {
+        let mut names: Vec<String> = arg_names.to_vec();
+        if names.len() > body_nconsts {
+            names[body_nconsts] = String::new();
+        }
+        if names.len() > body_nconsts + 2 {
+            names.drain(body_nconsts + 1..body_nconsts + 2);
+        }
+        debug_info_replacement.arg_names = Some(Some(names));
+    }
+    let mut debug_info = body_jaxpr.debug_info().as_ref().clone();
+    debug_info = debug_info.replace(debug_info_replacement);
+    let replacement = crate::_src::core::JaxprReplacement {
+        invars: Some(Some(new_invars)),
+        outvars: Some(Some(new_outvars)),
+        eqns: Some(Some(remaining)),
+        debug_info: Some(debug_info),
+        ..Default::default()
+    };
+    let rewritten = body_jaxpr
+        .replace(runtime, replacement)
+        .map_err(|error| CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, error.to_string())))?;
+    Ok((Some(rewritten), None))
+}
+
+// ---------------------------------------------------------------------------
+// Lowering helpers with dtype dispatch
+// ---------------------------------------------------------------------------
+
+/// Source `erf_inv_lowering_helper`: float32/float64 polynomial helpers, or a
+/// `NotImplementedError` for other dtypes.
+pub fn erf_inv_lowering_helper(
+    dtype: crate::_src::dtypes::DType,
+    value: f64,
+) -> Result<f64, CoreIrError> {
+    match dtype {
+        crate::_src::dtypes::DType::Float32 => {
+            Ok(f64::from(erf_inv_32_lowering_helper(value as f32)))
+        }
+        crate::_src::dtypes::DType::Float64 => Ok(erf_inv_64_lowering_helper(value)),
+        other => Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!(
+                "erf_inv_lowering_helper not implemented for {}",
+                crate::_src::lax::utils::dtype_to_string(other)
+            ),
+        ))),
+    }
+}
+
+/// Source `sign_lowering_helper`: dtype-dispatched sign without a `sign`
+/// primitive (unsigned, integer and floating branches).
+pub fn sign_lowering_helper(
+    x: &crate::_src::core::CoreIrValue,
+) -> Result<crate::_src::core::CoreIrValue, CoreIrError> {
+    use crate::_src::dtypes::{DTypeKind, isdtype};
+    use crate::_src::lax::lax;
+
+    let dtype = crate::_src::lax::eval::value_as_host_array(x)
+        .map_err(|error| error)?
+        .dtype();
+    if isdtype(dtype, DTypeKind::UnsignedInteger) {
+        let nonzero = lax::ne(x, &zero_like(x)?)?;
+        return lax::convert_element_type(&nonzero, dtype);
+    }
+    if isdtype(dtype, DTypeKind::Integral) {
+        let zero = zero_like(x)?;
+        let positive = lax::gt(x, &zero)?;
+        let negative = lax::lt(x, &zero)?;
+        let positive = lax::convert_element_type(&positive, dtype)?;
+        let negative = lax::convert_element_type(&negative, dtype)?;
+        return lax::sub(&positive, &negative);
+    }
+    if isdtype(dtype, DTypeKind::RealFloating) {
+        let zero = zero_like(x)?;
+        let positive = lax::convert_element_type(&lax::gt(x, &zero)?, dtype)?;
+        let negative = lax::convert_element_type(&lax::lt(x, &zero)?, dtype)?;
+        let out = lax::sub(&positive, &negative)?;
+        let isnan = lax::ne(x, x)?;
+        let nan = crate::_src::pallas::primitives::uninitialized_value(&[], dtype)?;
+        return lax::select(&isnan, &nan, &out);
+    }
+    Err(CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        format!(
+            "sign_lowering_helper not implemented for {}",
+            crate::_src::lax::utils::dtype_to_string(dtype)
+        ),
+    )))
+}
+
+fn zero_like(
+    x: &crate::_src::core::CoreIrValue,
+) -> Result<crate::_src::core::CoreIrValue, CoreIrError> {
+    let dtype = crate::_src::lax::eval::value_as_host_array(x)
+        .map_err(|error| error)?
+        .dtype();
+    let zeros = HostArray::zeros(Vec::new(), dtype).map_err(|error| {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            error.to_string(),
+        ))
+    })?;
+    Ok(Arc::new(zeros) as crate::_src::core::CoreIrValue)
+}
+
+
+
+/// Source `ShapedAbstractValue` protocol: a value with `shape` and `dtype`.
+pub trait ShapedAbstractValue {
+    /// The value's shape.
+    fn shape(&self) -> Vec<usize>;
+    /// The value's dtype.
+    fn dtype(&self) -> crate::_src::dtypes::DType;
+}
+
+impl ShapedAbstractValue for crate::_src::core::AbstractValueRef {
+    fn shape(&self) -> Vec<usize> {
+        self.comparison()
+            .map(|comparison| {
+                comparison
+                    .shape
+                    .iter()
+                    .map(|dim| dim.to_string().parse::<usize>().unwrap_or(0))
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    fn dtype(&self) -> crate::_src::dtypes::DType {
+        self.comparison()
+            .map(|comparison| comparison.dtype)
+            .unwrap_or(crate::_src::dtypes::DType::Float32)
     }
 }
