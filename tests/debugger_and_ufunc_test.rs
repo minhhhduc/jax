@@ -29,6 +29,10 @@ fn debugger_registry_ufunc_info_and_key_reuse_tracker() {
     assert_eq!(add.nargs(), 3);
     assert_eq!(add.identity.as_deref(), Some("0"));
     assert!(add.is_binary() && !add.is_unary());
+    assert_eq!(add.to_string(), "<jnp.ufunc 'add'>");
+    assert!(add.check_call_unsupported_args(false, false).is_ok());
+    assert!(add.check_call_unsupported_args(true, false).unwrap_err().to_string().contains("out argument of <jnp.ufunc 'add'>"));
+    assert!(add.check_call_unsupported_args(false, true).unwrap_err().to_string().contains("where argument of <jnp.ufunc 'add'>"));
     assert!(UfuncInfo::at_inplace_warning(true).unwrap().contains("inplace=False"));
     assert!(UfuncInfo::at_inplace_warning(false).is_none());
 
