@@ -2,6 +2,7 @@
 pub mod _reduction_order;
 pub mod ann;
 pub mod bessel;
+pub mod control_flow;
 pub mod convolution;
 pub mod digamma;
 pub mod double_word;
