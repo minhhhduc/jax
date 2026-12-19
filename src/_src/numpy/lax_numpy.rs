@@ -672,3 +672,34 @@ pub fn diag(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
         _ => Err(shape_error("diag requires a 1-D or 2-D array")),
     }
 }
+
+/// `jnp.flipud`: reverse the order of elements along axis 0 (up/down).
+pub fn flipud(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let rank = host_shape(x)?.len();
+    if rank < 1 {
+        return Err(shape_error("flipud requires at least a 1-D array"));
+    }
+    super::indexing::flip(x, Some(&[0]))
+}
+
+/// `jnp.fliplr`: reverse the order of elements along axis 1 (left/right).
+pub fn fliplr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let rank = host_shape(x)?.len();
+    if rank < 2 {
+        return Err(shape_error("fliplr requires at least a 2-D array"));
+    }
+    super::indexing::flip(x, Some(&[1]))
+}
+
+/// `jnp.diagflat`: create a 2-D array with the flattened input as a diagonal.
+pub fn diagflat(x: &CoreIrValue, k: isize) -> Result<CoreIrValue, CoreIrError> {
+    let flat = ravel(x)?;
+    diag(&flat, k)
+}
+
+/// `jnp.tri`: array with ones at and below the given diagonal and zeros elsewhere.
+pub fn tri(n: usize, m: Option<usize>, k: isize, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    let cols = m.unwrap_or(n);
+    let ones_mat = super::array_creation::ones(&[n, cols], dtype)?;
+    tril(&ones_mat, k)
+}
