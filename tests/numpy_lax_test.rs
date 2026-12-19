@@ -753,4 +753,9 @@ fn creation_like_and_geomspace_helpers() {
     assert!(jnp::broadcast_shapes(&[&[2, 3], &[4, 3]]).is_err());
     let r3 = arr(&[2, 3, 4], (0..24).map(|i| i as f32).collect());
     assert_eq!(host(&jnp::rollaxis(&r3, 2, 0).unwrap()).shape(), &[4, 2, 3]);
+    assert_eq!(jnp::ndim(&r3).unwrap(), 3);
+    assert_eq!(jnp::shape(&r3).unwrap(), vec![2, 3, 4]);
+    assert_eq!(jnp::size(&r3, None).unwrap(), 24);
+    assert_eq!(jnp::size(&r3, Some(-1)).unwrap(), 4);
+    close(&f32_data(&jnp::ptp(&arr(&[3], vec![2.0, 9.0, 4.0]), None, false).unwrap()), &[7.0]);
 }
