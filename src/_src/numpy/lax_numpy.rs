@@ -975,3 +975,21 @@ pub fn heaviside(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, Core
     let non_neg = where_(&is_zero, x2, &one)?;
     where_(&is_neg, &zero, &non_neg)
 }
+
+/// `jnp.copysign`: change the sign of `x1` to that of `x2`, element-wise.
+pub fn copysign(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let mag = super::ufuncs::abs(x1)?;
+    let neg_mag = super::ufuncs::negative(&mag)?;
+    where_(&signbit(x2)?, &neg_mag, &mag)
+}
+
+/// `jnp.fix` / `jnp.trunc`: round to nearest integer towards zero.
+pub fn fix(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let zero = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(0.0))?;
+    let is_non_neg = super::ufuncs::greater_equal(x, &zero)?;
+    where_(&is_non_neg, &super::ufuncs::floor(x)?, &super::ufuncs::ceil(x)?)
+}
+
+pub fn trunc(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    fix(x)
+}
