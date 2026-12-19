@@ -268,3 +268,14 @@ fn finish_reduction(
         .map_err(|error| shape_error(error.to_string()))?;
     Ok(std::sync::Arc::new(values) as CoreIrValue)
 }
+
+/// `jnp.ptp`: range of values (`maximum - minimum`) along an axis.
+pub fn ptp(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    let hi = max(x, axis, keepdims)?;
+    let lo = min(x, axis, keepdims)?;
+    super::ufuncs::subtract(&hi, &lo)
+}

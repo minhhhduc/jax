@@ -883,3 +883,22 @@ pub fn rollaxis(a: &CoreIrValue, axis: isize, start: isize) -> Result<CoreIrValu
     let dest = if ax < st { st - 1 } else { st };
     moveaxis(a, ax as isize, dest as isize)
 }
+
+/// `jnp.ndim`: return the number of dimensions of an array.
+pub fn ndim(a: &CoreIrValue) -> Result<usize, CoreIrError> {
+    Ok(host_shape(a)?.len())
+}
+
+/// `jnp.shape`: return the shape of an array.
+pub fn shape(a: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
+    host_shape(a)
+}
+
+/// `jnp.size`: return the number of elements along a given axis (or total if `None`).
+pub fn size(a: &CoreIrValue, axis: Option<isize>) -> Result<usize, CoreIrError> {
+    let s = host_shape(a)?;
+    match axis {
+        None => Ok(s.iter().product()),
+        Some(ax) => Ok(s[canonicalize_axis(ax, s.len())?]),
+    }
+}
