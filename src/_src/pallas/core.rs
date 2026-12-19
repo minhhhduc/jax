@@ -25,7 +25,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use crate::_src::core::{
-    AbstractValueRef, CoreIrError, CoreIrValue, ShapedArray, SourceError, SourceErrorClass,
+    AbstractValueRef, CoreIrError, CoreIrValue, Jaxpr, ShapedArray, SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
 use crate::_src::effects::{self, EffectValue};
@@ -1042,3 +1042,533 @@ pub fn get_interpret_effects() -> effects::Effects {
     effects::no_effects.clone()
 }
 
+
+// ---------------------------------------------------------------------------
+// Ref transforms
+// ---------------------------------------------------------------------------
+
+use crate::_src::state::types as state_types;
+
+/// Source `undo_transforms`: the transforms that reverse `transforms`.
+pub fn undo_transforms(
+    aval: &AbstractValueRef,
+    memory_transforms: &[Arc<dyn state_types::Transform>],
+) -> Result<Vec<Box<dyn state_types::Transform>>, CoreIrError> {
+    if memory_transforms.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut avals = vec![aval.clone()];
+    let mut current = aval.clone();
+    for transform in &memory_transforms[..memory_transforms.len() - 1] {
+        current = transform.transform_type(&current)?;
+        avals.push(current.clone());
+    }
+    let mut undos = Vec::with_capacity(memory_transforms.len());
+    for (transform, aval) in memory_transforms.iter().zip(avals.iter()).rev() {
+        undos.push(transform.undo(aval)?);
+    }
+    Ok(undos)
+}
+
+/// Source `_UnpadRef`: slice back to the original shape.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnpadRefTransform {
+    /// The target shape after unpadding.
+    pub shape: Vec<usize>,
+}
+
+impl state_types::Transform for UnpadRefTransform {
+    fn transform_type(&self, _x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        Err(CoreIrError::NotImplemented {
+            method: "_UnpadRef.transform_type",
+        })
+    }
+
+    fn pretty_print(
+        &self,
+        _context: &crate::_src::core::JaxprPpContext,
+    ) -> crate::_src::pretty_printer::Doc {
+        crate::_src::pretty_printer::text(
+            format!("{{unpad({:?})}}", self.shape),
+            None,
+            None,
+            None,
+        )
+    }
+}
+
+/// Source `PadTransform`: virtually pad a ref to `shape`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PadTransform {
+    /// The padded shape.
+    pub shape: Vec<usize>,
+}
+
+impl state_types::Transform for PadTransform {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        if let Some((inner, memory_space)) = x.ref_parts() {
+            let inner = self.transform_type(&inner)?;
+            let reference = state_types::AbstractRef::new(inner, memory_space, x.ref_kind())
+                .map_err(CoreIrError::Source)?;
+            return Ok(AbstractValueRef::new(reference));
+        }
+        let comparison = x.comparison().ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                "Cannot pad a non-shaped abstract value",
+            ))
+        })?;
+        if comparison.shape.len() != self.shape.len() {
+            return Err(value_error(format!(
+                "Padded shape rank {} does not match ref rank {}",
+                self.shape.len(),
+                comparison.shape.len()
+            )));
+        }
+        for (orig_dim, pad_dim) in comparison.shape.iter().zip(self.shape.iter()) {
+            let orig = orig_dim.to_string().parse::<usize>().unwrap_or(0);
+            if orig > *pad_dim {
+                return Err(value_error(format!(
+                    "Padded dim {pad_dim} cannot be smaller than original dim {orig}"
+                )));
+            }
+        }
+        Ok(AbstractValueRef::new(ShapedArray::new_with(
+            self.shape
+                .iter()
+                .map(|&dim| num_bigint::BigInt::from(dim))
+                .collect(),
+            comparison.dtype,
+            comparison.weak_type,
+            comparison.sharding,
+            comparison.manual_axis_type,
+            comparison.memory_space,
+            comparison.layout,
+        )))
+    }
+
+    fn undo(
+        &self,
+        x: &AbstractValueRef,
+    ) -> Result<Box<dyn state_types::Transform>, CoreIrError> {
+        let shape = x
+            .comparison()
+            .map(|comparison| {
+                comparison
+                    .shape
+                    .iter()
+                    .map(|dim| dim.to_string().parse::<usize>().unwrap_or(0))
+                    .collect()
+            })
+            .unwrap_or_default();
+        Ok(Box::new(UnpadRefTransform { shape }))
+    }
+
+    fn pretty_print(
+        &self,
+        _context: &crate::_src::core::JaxprPpContext,
+    ) -> crate::_src::pretty_printer::Doc {
+        crate::_src::pretty_printer::text(
+            format!("{{pad({:?})}}", self.shape),
+            None,
+            None,
+            None,
+        )
+    }
+}
+
+/// Source `pad_ref`: append a [`PadTransform`] to a ref view.
+pub fn pad_ref(
+    reference: &state_types::TransformedRef,
+    shape: &[usize],
+) -> Result<state_types::TransformedRef, CoreIrError> {
+    state_types::apply_transform(reference, Arc::new(PadTransform {
+        shape: shape.to_vec(),
+    }))
+    .map_err(CoreIrError::Source)
+}
+
+// ---------------------------------------------------------------------------
+// Block mappings
+// ---------------------------------------------------------------------------
+
+fn usize_of(dim: &num_bigint::BigInt) -> usize {
+    dim.to_string().parse::<usize>().unwrap_or(0)
+}
+
+/// Source `BlockMapping`: the canonicalized `BlockSpec` for one operand.
+#[derive(Clone, Debug)]
+pub struct BlockMapping {
+    /// Canonical block shape.
+    pub block_shape: Vec<BlockDim>,
+    /// The block's ref aval.
+    pub block_aval: AbstractValueRef,
+    /// The traced index-map jaxpr (its outvars are the start indices).
+    pub index_map_jaxpr: Jaxpr,
+    /// The whole array's aval.
+    pub array_aval: AbstractValueRef,
+    /// The source origin string (for diagnostics).
+    pub origin: OriginStr,
+    /// Pipeline buffering mode.
+    pub pipeline_mode: Option<Buffered>,
+    /// Whether to print full mappings.
+    pub debug: bool,
+}
+
+impl BlockMapping {
+    /// Source `BlockMapping.__post_init__`: captured constants are rejected
+    /// unless the caller permits them.
+    pub fn new(
+        block_shape: Vec<BlockDim>,
+        block_aval: AbstractValueRef,
+        index_map_jaxpr: Jaxpr,
+        array_aval: AbstractValueRef,
+        origin: OriginStr,
+        pipeline_mode: Option<Buffered>,
+        debug: bool,
+        allow_captured_consts: bool,
+    ) -> Result<Self, CoreIrError> {
+        if !allow_captured_consts {
+            let consts = index_map_jaxpr
+                .consts()
+                .read()
+                .expect("jaxpr consts lock poisoned")
+                .clone();
+            if !consts.is_empty() {
+                let rendered: Vec<String> = consts
+                    .iter()
+                    .map(crate::_src::core::value_source_repr)
+                    .collect();
+                return Err(value_error(format!(
+                    "BlockMapping for {origin} has captured constants: [{}]",
+                    rendered.join(", ")
+                )));
+            }
+        }
+        let mapping = Self {
+            block_shape,
+            block_aval,
+            index_map_jaxpr,
+            array_aval,
+            origin,
+            pipeline_mode,
+            debug,
+        };
+        mapping.check_invariants()?;
+        Ok(mapping)
+    }
+
+    /// Source `check_invariants`.
+    pub fn check_invariants(&self) -> Result<(), CoreIrError> {
+        let ref_block_shape = ref_block_shape(&self.block_shape);
+        let block_inner = match self.block_aval.ref_parts() {
+            Some((inner, _)) => inner,
+            None => self.block_aval.clone(),
+        };
+        let block_comparison = block_inner.comparison().ok_or_else(|| {
+            value_error(format!(
+                "BlockMapping for {} requires a shaped block aval",
+                self.origin
+            ))
+        })?;
+        let block_shape: Vec<usize> = block_comparison.shape.iter().map(usize_of).collect();
+        if ref_block_shape != block_shape {
+            return Err(value_error(format!(
+                "BlockMapping for {} has block shape {:?} but ref block shape {:?}",
+                self.origin, ref_block_shape, block_shape
+            )));
+        }
+        let array_comparison = self.array_aval.comparison().ok_or_else(|| {
+            value_error(format!(
+                "BlockMapping for {} requires a shaped array aval",
+                self.origin
+            ))
+        })?;
+        if self.block_shape.len() != array_comparison.shape.len() {
+            return Err(value_error(format!(
+                "BlockMapping for {} has {} block dims for an array of rank {}",
+                self.origin,
+                self.block_shape.len(),
+                array_comparison.shape.len()
+            )));
+        }
+        for out in self
+            .index_map_jaxpr
+            .outvars()
+            .read()
+            .expect("jaxpr outvars lock poisoned")
+            .iter()
+        {
+            let comparison = out.aval().comparison().ok_or_else(|| {
+                value_error("index map outputs must be shaped")
+            })?;
+            let is_scalar_int = comparison.shape.is_empty()
+                && matches!(comparison.dtype, DType::Int32 | DType::Int64);
+            if !is_scalar_int {
+                return Err(value_error(format!(
+                    "BlockMapping for {} index map outputs must be scalar int32/int64",
+                    self.origin
+                )));
+            }
+        }
+        Ok(())
+    }
+
+    /// Source `replace`: update fields and re-check invariants.
+    #[allow(clippy::too_many_arguments)]
+    pub fn replace(
+        &self,
+        block_shape: Option<Vec<BlockDim>>,
+        block_aval: Option<AbstractValueRef>,
+        array_aval: Option<AbstractValueRef>,
+        pipeline_mode: Option<Option<Buffered>>,
+        debug: Option<bool>,
+    ) -> Result<Self, CoreIrError> {
+        let mapping = Self {
+            block_shape: block_shape.unwrap_or_else(|| self.block_shape.clone()),
+            block_aval: block_aval.unwrap_or_else(|| self.block_aval.clone()),
+            index_map_jaxpr: self.index_map_jaxpr.clone(),
+            array_aval: array_aval.unwrap_or_else(|| self.array_aval.clone()),
+            origin: self.origin.clone(),
+            pipeline_mode: pipeline_mode.unwrap_or(self.pipeline_mode),
+            debug: debug.unwrap_or(self.debug),
+        };
+        mapping.check_invariants()?;
+        Ok(mapping)
+    }
+
+    /// Source `has_trivial_window`: the block covers the array and the index
+    /// map returns zeros.
+    pub fn has_trivial_window(&self) -> bool {
+        let Some(comparison) = self.array_aval.comparison() else {
+            return false;
+        };
+        for (dim, array_dim) in self.block_shape.iter().zip(comparison.shape.iter()) {
+            if dim.dim_size() != usize_of(array_dim) {
+                return false;
+            }
+        }
+        for atom in self
+            .index_map_jaxpr
+            .outvars()
+            .read()
+            .expect("jaxpr outvars lock poisoned")
+            .iter()
+        {
+            let crate::_src::core::Atom::Literal(literal) = atom else {
+                return false;
+            };
+            let value = literal.val();
+            let zero = crate::_src::lax::eval::value_as_host_array(&value)
+                .ok()
+                .and_then(|array| array.scalar_value().ok())
+                .is_some_and(|scalar| match scalar {
+                    crate::_src::host_array::HostScalar::I64(value) => value == 0,
+                    crate::_src::host_array::HostScalar::U64(value) => value == 0,
+                    crate::_src::host_array::HostScalar::F32(value) => value == 0.0,
+                    crate::_src::host_array::HostScalar::F64(value) => value == 0.0,
+                    _ => false,
+                });
+            if !zero {
+                return false;
+            }
+        }
+        true
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Grid mappings
+// ---------------------------------------------------------------------------
+
+/// Source slice objects over `*index, *ins, *outs, *scratch` operand lists.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OpSlice {
+    /// A `start..end` range.
+    Index(usize, usize),
+    /// The last `n` operands.
+    Tail(usize),
+}
+
+/// Source `GridMapping`: the canonicalized `GridSpec`.
+#[derive(Clone, Debug)]
+pub struct GridMapping {
+    /// Grid sizes (`dynamic_grid_dim` marks run-time sizes).
+    pub grid: GridMappingGrid,
+    /// Grid axis names, when the grid is named.
+    pub grid_names: Option<Vec<String>>,
+    /// Block mappings for `*inputs, *outputs`.
+    pub block_mappings: Vec<BlockMapping>,
+    /// Avals of the index-map inputs (`*program_ids, *index`).
+    pub index_map_avals: Vec<AbstractValueRef>,
+    /// Which grid dimensions are vmapped.
+    pub vmapped_dims: Vec<usize>,
+    /// Scratch avals.
+    pub scratch_avals: Vec<AbstractValueRef>,
+    /// Number of scalar-prefetch index operands.
+    pub num_index_operands: usize,
+    /// Number of inputs.
+    pub num_inputs: usize,
+    /// Number of outputs.
+    pub num_outputs: usize,
+    /// Whether to print full mappings.
+    pub debug: bool,
+}
+
+impl GridMapping {
+    /// Source `check_invariants`.
+    pub fn check_invariants(&self) -> Result<(), CoreIrError> {
+        if self.block_mappings.len() != self.num_inputs + self.num_outputs {
+            return Err(value_error(format!(
+                "GridMapping expects {} block mappings for {} inputs and {} outputs",
+                self.num_inputs + self.num_outputs,
+                self.num_inputs,
+                self.num_outputs
+            )));
+        }
+        if self.index_map_avals.len() != self.grid.len() + self.num_index_operands {
+            return Err(value_error(
+                "GridMapping index_map_avals must cover the grid and index operands",
+            ));
+        }
+        for (index, aval) in self.index_map_avals.iter().enumerate() {
+            if index >= self.grid.len() {
+                break;
+            }
+            let comparison = aval.comparison().ok_or_else(|| {
+                value_error("GridMapping program-id avals must be shaped")
+            })?;
+            if !comparison.shape.is_empty()
+                || comparison.dtype != DType::Int32
+            {
+                return Err(value_error(
+                    "GridMapping program-id avals must be int32 scalars",
+                ));
+            }
+        }
+        if self.vmapped_dims.len() > self.grid.len()
+            || self.vmapped_dims.iter().any(|&dim| dim >= self.grid.len())
+        {
+            return Err(value_error(
+                "GridMapping vmapped_dims must be in range of the grid",
+            ));
+        }
+        if let Some(names) = &self.grid_names {
+            if names.len() != self.grid.len() {
+                return Err(value_error(
+                    "GridMapping grid_names must have one name per grid dimension",
+                ));
+            }
+        }
+        for mapping in &self.block_mappings {
+            mapping.check_invariants()?;
+        }
+        Ok(())
+    }
+
+    /// Source `replace`: update fields and re-check invariants.
+    pub fn replace(
+        &self,
+        block_mappings: Option<Vec<BlockMapping>>,
+        num_inputs: Option<usize>,
+        num_outputs: Option<usize>,
+        scratch_avals: Option<Vec<AbstractValueRef>>,
+    ) -> Result<Self, CoreIrError> {
+        let mapping = Self {
+            grid: self.grid.clone(),
+            grid_names: self.grid_names.clone(),
+            block_mappings: block_mappings.unwrap_or_else(|| self.block_mappings.clone()),
+            index_map_avals: self.index_map_avals.clone(),
+            vmapped_dims: self.vmapped_dims.clone(),
+            scratch_avals: scratch_avals.unwrap_or_else(|| self.scratch_avals.clone()),
+            num_index_operands: self.num_index_operands,
+            num_inputs: num_inputs.unwrap_or(self.num_inputs),
+            num_outputs: num_outputs.unwrap_or(self.num_outputs),
+            debug: self.debug,
+        };
+        mapping.check_invariants()?;
+        Ok(mapping)
+    }
+
+    /// Source `num_dynamic_grid_bounds`.
+    pub fn num_dynamic_grid_bounds(&self) -> usize {
+        self.grid
+            .iter()
+            .filter(|dim| matches!(dim, GridMappingDim::Dynamic(_)))
+            .count()
+    }
+
+    /// Source `num_scratch_operands`.
+    pub fn num_scratch_operands(&self) -> usize {
+        self.scratch_avals.len()
+    }
+
+    /// Source `static_grid`: the grid sizes, requiring fully static bounds.
+    pub fn static_grid(&self) -> Result<StaticGrid, CoreIrError> {
+        if self.num_dynamic_grid_bounds() != 0 {
+            return Err(value_error("Expected a grid with fully static bounds"));
+        }
+        Ok(self
+            .grid
+            .iter()
+            .map(|dim| match dim {
+                GridMappingDim::Static(size) => *size,
+                GridMappingDim::Dynamic(_) => 0,
+            })
+            .collect())
+    }
+
+    /// Source `slice_index_ops`.
+    pub fn slice_index_ops(&self) -> OpSlice {
+        OpSlice::Index(0, self.num_index_operands)
+    }
+
+    /// Source `slice_block_ops`.
+    pub fn slice_block_ops(&self) -> OpSlice {
+        OpSlice::Index(
+            self.num_index_operands,
+            self.num_index_operands + self.block_mappings.len(),
+        )
+    }
+
+    /// Source `slice_scratch_ops`.
+    pub fn slice_scratch_ops(&self) -> OpSlice {
+        if self.num_scratch_operands() != 0 {
+            OpSlice::Tail(self.num_scratch_operands())
+        } else {
+            OpSlice::Index(0, 0)
+        }
+    }
+
+    /// Source `block_mappings_output`.
+    pub fn block_mappings_output(&self) -> &[BlockMapping] {
+        &self.block_mappings[self.num_inputs..self.num_inputs + self.num_outputs]
+    }
+
+    /// Source `out_shapes`: the output `(shape, dtype)` pairs.
+    pub fn out_shapes(&self) -> Vec<(Vec<num_bigint::BigInt>, DType)> {
+        self.block_mappings_output()
+            .iter()
+            .filter_map(|mapping| {
+                mapping
+                    .array_aval
+                    .comparison()
+                    .map(|comparison| (comparison.shape, comparison.dtype))
+            })
+            .collect()
+    }
+}
+
+impl std::fmt::Display for BlockMapping {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        if self.debug {
+            write!(
+                formatter,
+                "BlockMapping(block_shape={:?}, origin={})",
+                self.block_shape, self.origin
+            )
+        } else {
+            write!(formatter, "BlockMapping(block_shape={:?})", self.block_shape)
+        }
+    }
+}
