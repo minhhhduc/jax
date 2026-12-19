@@ -1,0 +1,72 @@
+//! Port of `jax/scipy/spatial/distance.py` (core vector distance metrics).
+
+/// Euclidean (L2) distance between equal-length vectors.
+pub fn euclidean(u: &[f64], v: &[f64]) -> Result<f64, &'static str> {
+    if u.len() != v.len() {
+        return Err("vectors must have equal length");
+    }
+    Ok(u.iter()
+        .zip(v.iter())
+        .map(|(&a, &b)| (a - b) * (a - b))
+        .sum::<f64>()
+        .sqrt())
+}
+
+/// Manhattan (cityblock / L1) distance between equal-length vectors.
+pub fn cityblock(u: &[f64], v: &[f64]) -> Result<f64, &'static str> {
+    if u.len() != v.len() {
+        return Err("vectors must have equal length");
+    }
+    Ok(u.iter().zip(v.iter()).map(|(&a, &b)| (a - b).abs()).sum())
+}
+
+/// Chebyshev (L-infinity) distance between equal-length vectors.
+pub fn chebyshev(u: &[f64], v: &[f64]) -> Result<f64, &'static str> {
+    if u.len() != v.len() {
+        return Err("vectors must have equal length");
+    }
+    Ok(u.iter()
+        .zip(v.iter())
+        .map(|(&a, &b)| (a - b).abs())
+        .fold(0.0_f64, f64::max))
+}
+
+/// Cosine distance `1 - (u . v) / (||u|| ||v||)` between equal-length vectors.
+pub fn cosine(u: &[f64], v: &[f64]) -> Result<f64, &'static str> {
+    if u.len() != v.len() {
+        return Err("vectors must have equal length");
+    }
+    let mut dot = 0.0;
+    let mut nu = 0.0;
+    let mut nv = 0.0;
+    for (&a, &b) in u.iter().zip(v.iter()) {
+        dot += a * b;
+        nu += a * a;
+        nv += b * b;
+    }
+    let denom = (nu * nv).sqrt();
+    if denom == 0.0 {
+        return Err("zero-norm vector in cosine distance");
+    }
+    Ok(1.0 - dot / denom)
+}
+
+/// Pairwise Euclidean distance matrix `[m, n]` between row-major `xa` (`[m, d]`) and `xb` (`[n, d]`).
+pub fn cdist_euclidean(
+    xa: &[f64],
+    m: usize,
+    xb: &[f64],
+    n: usize,
+    d: usize,
+) -> Result<Vec<f64>, &'static str> {
+    if xa.len() != m * d || xb.len() != n * d {
+        return Err("cdist buffer length does not match shape");
+    }
+    let mut out = Vec::with_capacity(m * n);
+    for i in 0..m {
+        for j in 0..n {
+            out.push(euclidean(&xa[i * d..(i + 1) * d], &xb[j * d..(j + 1) * d])?);
+        }
+    }
+    Ok(out)
+}

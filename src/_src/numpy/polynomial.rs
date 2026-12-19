@@ -224,3 +224,46 @@ pub fn chebval(x: f64, c: &[f64]) -> f64 {
     }
     c0 + c1 * x
 }
+
+/// Evaluates a Legendre series `sum_k c[k] * P_k(x)` using the three-term recurrence.
+pub fn legval(x: f64, c: &[f64]) -> f64 {
+    if c.is_empty() {
+        return 0.0;
+    }
+    let mut p0 = 1.0;
+    let mut sum = c[0] * p0;
+    if c.len() == 1 {
+        return sum;
+    }
+    let mut p1 = x;
+    sum += c[1] * p1;
+    for (k, &coef) in c.iter().enumerate().skip(2) {
+        let kf = k as f64;
+        let p2 = ((2.0 * kf - 1.0) * x * p1 - (kf - 1.0) * p0) / kf;
+        sum += coef * p2;
+        p0 = p1;
+        p1 = p2;
+    }
+    sum
+}
+
+/// Evaluates a physicists' Hermite series `sum_k c[k] * H_k(x)`.
+pub fn hermval(x: f64, c: &[f64]) -> f64 {
+    if c.is_empty() {
+        return 0.0;
+    }
+    let mut h0 = 1.0;
+    let mut sum = c[0] * h0;
+    if c.len() == 1 {
+        return sum;
+    }
+    let mut h1 = 2.0 * x;
+    sum += c[1] * h1;
+    for (k, &coef) in c.iter().enumerate().skip(2) {
+        let h2 = 2.0 * x * h1 - 2.0 * (k - 1) as f64 * h0;
+        sum += coef * h2;
+        h0 = h1;
+        h1 = h2;
+    }
+    sum
+}
