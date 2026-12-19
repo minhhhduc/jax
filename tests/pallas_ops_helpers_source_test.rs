@@ -933,3 +933,29 @@ fn pallas_batch11_semaphore_mesh_location_and_triton_lowering() {
     assert_eq!(bi.full_shape, vec![16, 32]);
     assert_eq!(lr.num_warps, 4);
 }
+
+#[test]
+fn pallas_batch12_fusible_dtype_callbacks_and_sc_primitives() {
+    use jax::_src::pallas::{
+        fuser::fusible_dtype::{
+            pack_non_fusion_dtype_error, unpack_non_fusion_dtype_error,
+            PACK_DTYPE_PRIMITIVE_NAME, UNPACK_DTYPE_PRIMITIVE_NAME,
+        },
+        mosaic::sc_primitives::{validate_load_mask, LOAD_PRIMITIVE_NAME},
+        mosaic_gpu::interpret::gpu_callbacks::is_gmem_memory_space,
+    };
+
+    assert_eq!(PACK_DTYPE_PRIMITIVE_NAME, "pack_dtype");
+    assert_eq!(UNPACK_DTYPE_PRIMITIVE_NAME, "unpack_dtype");
+    assert!(pack_non_fusion_dtype_error("f32").to_string().contains("non-fusion dtype"));
+    assert!(unpack_non_fusion_dtype_error("f32").to_string().contains("non-fusion dtype"));
+
+    assert!(is_gmem_memory_space(None));
+    assert!(is_gmem_memory_space(Some("gmem")));
+    assert!(!is_gmem_memory_space(Some("smem")));
+
+    assert_eq!(LOAD_PRIMITIVE_NAME, "load");
+    assert!(validate_load_mask(&[4, 8], &[4, 8], DType::Bool).is_ok());
+    assert!(validate_load_mask(&[4, 8], &[4, 8], DType::Int32).is_err());
+    assert!(validate_load_mask(&[4, 8], &[4, 4], DType::Bool).is_err());
+}
