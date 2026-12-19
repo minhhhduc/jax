@@ -48,7 +48,7 @@ The graph store is gitignored, so its mutable flags must not be the sole record 
 | `active` | Translation or verification remains, including blocked or unsupported behavior. |
 | `deactive` | Translation is implemented and verified for the entire affected owned subtree. |
 
-Do not use the same flags for temporary focus filtering. A file can be worked on without changing its state. Deactivate only after source mappings, tests, and review establish that all affected work is complete; never deactivate a parent to skip unfinished descendants.
+Do not use the same flags for temporary focus filtering. A file can be worked on without changing its state. Deactivate only after source mappings, tests, and review establish that all affected work is complete; never deactivate a parent to skip unfinished descendants. When an entire file or module is complete, deactivate the `file:...` or module-level node directly in one call rather than issuing dozens of per-function calls (each CLI `deactivate` reloads the full graph, so file-level deactivation avoids large latency and token overhead).
 
 The final completion gate is full inventory coverage, every node in the full-scope working graph deactive, passing Rust checks, and a fresh Rust-only GitNexus check/review with no unresolved findings. The existing 7-file interpreter graph alone cannot establish completion of the whole JAX port.
 
