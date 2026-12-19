@@ -944,3 +944,34 @@ pub fn allclose(
     let close = isclose(a, b, rtol, atol)?;
     super::reductions::all(&close, None, false)
 }
+
+/// `jnp.signbit`: returns element-wise `True` where `x < 0`.
+pub fn signbit(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let zero = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(0.0))?;
+    super::ufuncs::less(x, &zero)
+}
+
+/// `jnp.sinc`: normalized sinc function `sin(pi * x) / (pi * x)` with `sinc(0) = 1`.
+pub fn sinc(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let pi = super::array_creation::full(
+        &[],
+        crate::_src::host_array::HostScalar::F32(std::f32::consts::PI),
+    )?;
+    let one = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(1.0))?;
+    let zero = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(0.0))?;
+    let is_zero = super::ufuncs::equal(x, &zero)?;
+    let safe_x = where_(&is_zero, &one, x)?;
+    let pix = super::ufuncs::multiply(&pi, &safe_x)?;
+    let ratio = super::ufuncs::true_divide(&super::ufuncs::sin(&pix)?, &pix)?;
+    where_(&is_zero, &one, &ratio)
+}
+
+/// `jnp.heaviside`: Heaviside step function `0` for `x1 < 0`, `x2` for `x1 == 0`, `1` for `x1 > 0`.
+pub fn heaviside(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let zero = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(0.0))?;
+    let one = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(1.0))?;
+    let is_neg = super::ufuncs::less(x1, &zero)?;
+    let is_zero = super::ufuncs::equal(x1, &zero)?;
+    let non_neg = where_(&is_zero, x2, &one)?;
+    where_(&is_neg, &zero, &non_neg)
+}
