@@ -714,3 +714,38 @@ fn pallas_batch4_mosaic_random_and_torch_helpers() {
     assert!(validate_single_main_func(1).is_ok());
     assert!(validate_single_main_func(2).is_err());
 }
+
+#[test]
+fn pallas_batch5_custom_fusion_ndloop_and_sc_core() {
+    use jax::_src::pallas::fuser::custom_fusion_lib::{
+        validate_custom_fusion_rules, PRIMITIVE_NAME,
+    };
+    use jax::_src::pallas::mosaic::sc_core::{ScalarSubcoreMesh, VectorSubcoreMesh};
+    use jax::_src::pallas::mosaic_gpu::helpers::nd_loop_schedule;
+
+    assert_eq!(PRIMITIVE_NAME, "custom_fusion");
+    assert!(validate_custom_fusion_rules("f", true, true).is_ok());
+    assert!(validate_custom_fusion_rules("f", false, true).is_err());
+    assert!(validate_custom_fusion_rules("f", true, false).is_err());
+
+    let s0 = nd_loop_schedule(&[2, 3], None, 0, 4).unwrap();
+    assert_eq!(s0.iter().map(|i| i.index.clone()).collect::<Vec<_>>(), vec![vec![0, 0], vec![1, 1]]);
+    let s3 = nd_loop_schedule(&[2, 3], None, 3, 4).unwrap();
+    assert_eq!(s3.iter().map(|i| i.index.clone()).collect::<Vec<_>>(), vec![vec![1, 0]]);
+    assert!(nd_loop_schedule(&[4, 4], Some(&[2, 2]), 0, 2).is_ok());
+    assert!(nd_loop_schedule(&[4, 5], Some(&[2, 2]), 0, 2).is_err());
+
+    let scalar = ScalarSubcoreMesh { axis_name: "sc".to_owned(), num_cores: 4 };
+    let vec_ok = VectorSubcoreMesh {
+        core_axis_name: "sc".to_owned(),
+        subcore_axis_name: "sub".to_owned(),
+        num_cores: 4,
+        num_subcores: 16,
+    };
+    assert!(scalar.validate(4).is_ok());
+    assert!(scalar.validate(2).is_err());
+    assert!(scalar.check_compatible_with_scalar(&scalar).is_err());
+    assert!(scalar.check_compatible_with_vector(&vec_ok).is_ok());
+    assert!(vec_ok.validate(4, 16).is_ok());
+    assert!(vec_ok.validate(4, 8).is_err());
+}
