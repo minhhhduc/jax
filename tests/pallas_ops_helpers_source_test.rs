@@ -1055,3 +1055,42 @@ fn experimental_xla_metadata_and_random_source() {
     let k2 = rng.next_key();
     assert_ne!(k1, k2);
 }
+
+#[test]
+fn experimental_batch2_topologies_scheduling_fused_serialize() {
+    use jax::_src::xla_metadata::current_xla_metadata;
+    use jax::experimental::{
+        fused::{fused_abstract_eval_spaces, FUSED_PRIMITIVE_NAME},
+        scheduling_groups::scheduling_group,
+        serialize_executable::{
+            validate_execution_devices_backend, validate_serialization_version,
+            SERIALIZATION_VERSION,
+        },
+        topologies::{compile_only_device_spec, DEVICE_KIND_TO_TOPOLOGY},
+    };
+
+    assert_eq!(DEVICE_KIND_TO_TOPOLOGY.len(), 11);
+    assert_eq!(compile_only_device_spec("TPU v5e").unwrap(), ("v5e=1x1", "tpu"));
+    assert_eq!(compile_only_device_spec("TPU7x").unwrap(), ("tpu7x=1x1x1", "tpu"));
+    assert!(compile_only_device_spec("GPU").unwrap_err().to_string().contains("Unsupported device_kind: GPU"));
+
+    {
+        let _g = scheduling_group("grp0");
+        let meta = current_xla_metadata().unwrap();
+        assert_eq!(meta.val().get("scheduling_group").map(String::as_str), Some("grp0"));
+    }
+    assert!(current_xla_metadata().is_none());
+
+    assert_eq!(FUSED_PRIMITIVE_NAME, "fused_call");
+    assert_eq!(
+        fused_abstract_eval_spaces(2, &["gmem".to_owned(), "smem".to_owned()]).unwrap(),
+        vec!["gmem", "smem"]
+    );
+    assert!(fused_abstract_eval_spaces(1, &["gmem".to_owned(), "smem".to_owned()]).is_err());
+
+    assert_eq!(SERIALIZATION_VERSION, 3);
+    assert!(validate_serialization_version(3).is_ok());
+    assert!(validate_serialization_version(2).unwrap_err().to_string().contains("Unexpected serialized version 2."));
+    assert!(validate_execution_devices_backend("cpu", "1.0", "cpu", "1.0").is_ok());
+    assert!(validate_execution_devices_backend("cpu", "1.0", "gpu", "2.0").is_err());
+}
