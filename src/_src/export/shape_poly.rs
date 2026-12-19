@@ -30,7 +30,7 @@ impl DimFactorOp {
 }
 
 /// Subset port of upstream `_DimFactor` supporting variables and `floordiv`/`mod`/`max`/`min`.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum DimFactor {
     Var(String),
     Op {
@@ -112,8 +112,101 @@ impl fmt::Display for DimFactor {
     }
 }
 
+/// Port of upstream `_DimTerm`: product of `(DimFactor, exponent)` pairs (`exponent >= 1`).
+#[derive(Clone, Debug, Default, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub struct DimTerm {
+    factors: Vec<(DimFactor, usize)>,
+}
+
+impl DimTerm {
+    pub fn one() -> Self {
+        Self { factors: Vec::new() }
+    }
+
+    pub fn from_var(v: impl Into<String>) -> Self {
+        Self::from_factor(DimFactor::from_var(v), 1)
+    }
+
+    pub fn from_factor(f: DimFactor, exp: usize) -> Self {
+        if exp == 0 {
+            Self::one()
+        } else {
+            Self { factors: vec![(f, exp)] }
+        }
+    }
+
+    pub fn is_constant(&self) -> bool {
+        self.factors.is_empty()
+    }
+
+    pub fn to_factor(&self) -> Option<&DimFactor> {
+        if self.factors.len() == 1 && self.factors[0].1 == 1 {
+            Some(&self.factors[0].0)
+        } else {
+            None
+        }
+    }
+
+    pub fn to_var(&self) -> Option<&str> {
+        match self.to_factor() {
+            Some(DimFactor::Var(v)) => Some(v.as_str()),
+            _ => None,
+        }
+    }
+
+    pub fn get_vars(&self) -> BTreeSet<String> {
+        self.factors.iter().flat_map(|(f, _)| f.get_vars()).collect()
+    }
+
+    pub fn mul(&self, other: &Self) -> Self {
+        let mut map: BTreeMap<DimFactor, usize> = BTreeMap::new();
+        for (f, e) in self.factors.iter().chain(other.factors.iter()) {
+            *map.entry(f.clone()).or_insert(0) += *e;
+        }
+        Self {
+            factors: map.into_iter().filter(|(_, e)| *e > 0).collect(),
+        }
+    }
+
+    pub fn evaluate(&self, env: &BTreeMap<String, usize>) -> Result<usize, CoreIrError> {
+        let mut acc = 1usize;
+        for (f, e) in &self.factors {
+            let base = f.evaluate(env)?;
+            let pow = base
+                .checked_pow(*e as u32)
+                .ok_or_else(|| value_error("overflow evaluating DimTerm"))?;
+            acc = acc
+                .checked_mul(pow)
+                .ok_or_else(|| value_error("overflow evaluating DimTerm"))?;
+        }
+        Ok(acc)
+    }
+}
+
+impl fmt::Display for DimTerm {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.factors.is_empty() {
+            return f.write_str("1");
+        }
+        let mut sorted = self.factors.clone();
+        sorted.sort();
+        let s = sorted
+            .into_iter()
+            .map(|(fact, exp)| {
+                if exp == 1 {
+                    fact.to_string()
+                } else {
+                    format!("{fact}^{exp}")
+                }
+            })
+            .collect::<Vec<_>>()
+            .join("*");
+        f.write_str(&s)
+    }
+}
+
 /// One dimension in a polymorphic shape specification.
-#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+#[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum DimExpr {
     Const(usize),
     Var(String),

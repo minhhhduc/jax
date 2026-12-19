@@ -87,4 +87,16 @@ fn export_serialization_version_and_decision_helpers() {
     assert_eq!(f_min.evaluate(&env).unwrap(), 7);
     assert!(f_div.get_vars().contains("a"));
     assert!(DimFactor::from_var("missing").evaluate(&env).unwrap_err().to_string().contains("not appearing in the shapes"));
+
+    use jax::_src::export::shape_poly::DimTerm;
+    env.insert("b".to_owned(), 3);
+    let ta = DimTerm::from_var("a");
+    let tb = DimTerm::from_var("b");
+    let prod = ta.mul(&ta).mul(&tb);
+    assert!(DimTerm::one().is_constant());
+    assert_eq!(ta.to_var(), Some("a"));
+    assert_eq!(prod.to_var(), None);
+    assert_eq!(prod.to_string(), "a^2*b");
+    assert_eq!(prod.evaluate(&env).unwrap(), 147);
+    assert_eq!(prod.get_vars().len(), 2);
 }
