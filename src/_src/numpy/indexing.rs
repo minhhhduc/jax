@@ -415,3 +415,108 @@ pub fn flip(a: &CoreIrValue, axes: Option<&[isize]>) -> Result<CoreIrValue, Core
     };
     crate::_src::lax::lax::rev(a, &axes)
 }
+
+/// `jnp.put`: functional copy of `a` with flattened indices `ind` replaced by `v` (wrapping or clipping).
+pub fn put(
+    a: &CoreIrValue,
+    ind: &[isize],
+    v: &CoreIrValue,
+    mode: &str,
+) -> Result<CoreIrValue, CoreIrError> {
+    let arr = host_array(a)?;
+    let shape = arr.shape().to_vec();
+    let mut values = storage_to_nums(arr.storage());
+    let repl = storage_to_nums(host_array(v)?.storage());
+    let n = values.len();
+    if n == 0 || repl.is_empty() {
+        return Ok(Arc::clone(a));
+    }
+    for (k, &idx) in ind.iter().enumerate() {
+        let pos = match mode {
+            "wrap" => idx.rem_euclid(n as isize) as usize,
+            "clip" => idx.clamp(0, (n - 1) as isize) as usize,
+            _ => {
+                let p = if idx < 0 { idx + n as isize } else { idx };
+                if p < 0 || p >= n as isize {
+                    return Err(value_error(format!("index {idx} is out of bounds for size {n}")));
+                }
+                p as usize
+            }
+        };
+        values[pos] = repl[k % repl.len()];
+    }
+    let out = HostArray::from_storage(shape, nums_to_storage(&values, arr.dtype()))
+        .map_err(|e| shape_error(e.to_string()))?;
+    Ok(Arc::new(out) as CoreIrValue)
+}
+
+/// `jnp.place`: functional copy of `arr` where positions with `mask != 0` are replaced cyclically by `vals`.
+pub fn place(
+    arr: &CoreIrValue,
+    mask: &CoreIrValue,
+    vals: &CoreIrValue,
+) -> Result<CoreIrValue, CoreIrError> {
+    let a = host_array(arr)?;
+    let shape = a.shape().to_vec();
+    let mut values = storage_to_nums(a.storage());
+    let masks = storage_to_nums(host_array(mask)?.storage());
+    let repl = storage_to_nums(host_array(vals)?.storage());
+    if values.len() != masks.len() {
+        return Err(value_error("place: arr and mask must have the same number of elements"));
+    }
+    if repl.is_empty() {
+        return Ok(Arc::clone(arr));
+    }
+    let mut ri = 0usize;
+    for (slot, m) in values.iter_mut().zip(masks.iter()) {
+        if crate::_src::host_array::num_to_f64(*m) != 0.0 {
+            *slot = repl[ri % repl.len()];
+            ri += 1;
+        }
+    }
+    let out = HostArray::from_storage(shape, nums_to_storage(&values, a.dtype()))
+        .map_err(|e| shape_error(e.to_string()))?;
+    Ok(Arc::new(out) as CoreIrValue)
+}
+
+/// `jnp.put_along_axis`: functional copy of `arr` with values written at `indices` along `axis`.
+pub fn put_along_axis(
+    arr: &CoreIrValue,
+    indices: &CoreIrValue,
+    values: &CoreIrValue,
+    axis: isize,
+) -> Result<CoreIrValue, CoreIrError> {
+    let a = host_array(arr)?;
+    let shape = a.shape().to_vec();
+    let rank = shape.len();
+    let ax = canonicalize_axis(axis, rank)?;
+    let idx_arr = host_array(indices)?;
+    let idx_shape = idx_arr.shape().to_vec();
+    if idx_shape.len() != rank {
+        return Err(value_error("indices and arr must have the same number of dimensions"));
+    }
+    let mut out_nums = storage_to_nums(a.storage());
+    let idx_nums = storage_to_nums(idx_arr.storage());
+    let val_nums = storage_to_nums(host_array(values)?.storage());
+    let out_strides = row_major_strides(&shape);
+    let idx_strides = row_major_strides(&idx_shape);
+    for (flat, &idx_num) in idx_nums.iter().enumerate() {
+        let mut rem = flat;
+        let mut target_flat = 0usize;
+        for dim in 0..rank {
+            let coord = rem.checked_div(idx_strides[dim]).unwrap_or(0);
+            rem %= idx_strides[dim].max(1);
+            let mapped = if dim == ax {
+                let raw = crate::_src::host_array::num_to_i128(idx_num) as isize;
+                canonicalize_axis(raw, shape[ax])?
+            } else {
+                coord
+            };
+            target_flat += mapped * out_strides[dim];
+        }
+        out_nums[target_flat] = val_nums[flat % val_nums.len()];
+    }
+    let out = HostArray::from_storage(shape, nums_to_storage(&out_nums, a.dtype()))
+        .map_err(|e| shape_error(e.to_string()))?;
+    Ok(Arc::new(out) as CoreIrValue)
+}

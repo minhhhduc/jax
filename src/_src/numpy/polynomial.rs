@@ -258,3 +258,81 @@ pub fn lagval(x: f64, c: &[f64]) -> f64 {
     }
     sum
 }
+
+/// Finds the real/complex roots of polynomial `p` (highest degree first) via Durand-Kerner iteration.
+/// Returns `(re, im)` pairs sorted by real part.
+pub fn roots(p: &[f64], strip_zeros: bool) -> Vec<(f64, f64)> {
+    let start = if strip_zeros {
+        p.iter().position(|&c| c != 0.0).unwrap_or(p.len())
+    } else {
+        0
+    };
+    let coeffs = &p[start..];
+    if coeffs.len() <= 1 {
+        return Vec::new();
+    }
+    let lead = coeffs[0];
+    let deg = coeffs.len() - 1;
+    let monic: Vec<f64> = coeffs.iter().map(|&c| c / lead).collect();
+    if deg == 1 {
+        return vec![(-monic[1], 0.0)];
+    }
+    if deg == 2 {
+        let b = monic[1];
+        let c = monic[2];
+        let disc = b * b - 4.0 * c;
+        let mut out = if disc >= 0.0 {
+            let s = disc.sqrt();
+            vec![((-b - s) * 0.5, 0.0), ((-b + s) * 0.5, 0.0)]
+        } else {
+            let s = (-disc).sqrt();
+            vec![(-b * 0.5, -s * 0.5), (-b * 0.5, s * 0.5)]
+        };
+        out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        return out;
+    }
+    let cmul = |a: (f64, f64), b: (f64, f64)| (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
+    let cdiv = |a: (f64, f64), b: (f64, f64)| {
+        let denom = b.0 * b.0 + b.1 * b.1;
+        ((a.0 * b.0 + a.1 * b.1) / denom, (a.1 * b.0 - a.0 * b.1) / denom)
+    };
+    let eval_poly = |z: (f64, f64)| {
+        let mut acc = (monic[0], 0.0);
+        for &c in &monic[1..] {
+            let p = cmul(acc, z);
+            acc = (p.0 + c, p.1);
+        }
+        acc
+    };
+    let radius = 1.0 + monic[1..].iter().map(|c| c.abs()).fold(0.0_f64, f64::max);
+    let mut z: Vec<(f64, f64)> = (0..deg)
+        .map(|k| {
+            let angle = 2.0 * std::f64::consts::PI * (k as f64) / (deg as f64) + 0.37;
+            (radius * angle.cos(), radius * angle.sin())
+        })
+        .collect();
+    for _ in 0..500 {
+        let mut max_step = 0.0_f64;
+        for i in 0..deg {
+            let mut denom = (1.0, 0.0);
+            for j in 0..deg {
+                if i != j {
+                    denom = cmul(denom, (z[i].0 - z[j].0, z[i].1 - z[j].1));
+                }
+            }
+            let delta = cdiv(eval_poly(z[i]), denom);
+            z[i] = (z[i].0 - delta.0, z[i].1 - delta.1);
+            max_step = max_step.max((delta.0 * delta.0 + delta.1 * delta.1).sqrt());
+        }
+        if max_step < 1e-12 {
+            break;
+        }
+    }
+    for root in &mut z {
+        if root.1.abs() < 1e-10 {
+            root.1 = 0.0;
+        }
+    }
+    z.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    z
+}

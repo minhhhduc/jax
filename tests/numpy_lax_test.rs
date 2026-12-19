@@ -1124,3 +1124,33 @@ fn batch_shape_bits_and_partition() {
     close(&f32_data(&sorting::partition(&arr(&[4], vec![3.0, 1.0, 4.0, 2.0]), 2, 0).unwrap()), &[1.0, 2.0, 3.0, 4.0]);
     assert_eq!(i32_data(&sorting::argpartition(&arr(&[4], vec![3.0, 1.0, 4.0, 2.0]), 2, 0).unwrap()), vec![1, 3, 0, 2]);
 }
+
+#[test]
+fn batch_indexing_and_polynomial_roots() {
+    use jax::_src::host_array::HostStorage;
+    use jax::_src::numpy::{indexing, polynomial};
+
+    let a = arr(&[4], vec![1.0, 2.0, 3.0, 4.0]);
+    close(
+        &f32_data(&indexing::put(&a, &[0, 3], &arr(&[2], vec![9.0, 8.0]), "raise").unwrap()),
+        &[9.0, 2.0, 3.0, 8.0],
+    );
+    close(
+        &f32_data(&indexing::place(&a, &arr(&[4], vec![0.0, 1.0, 0.0, 1.0]), &arr(&[2], vec![7.0, 6.0])).unwrap()),
+        &[1.0, 7.0, 3.0, 6.0],
+    );
+    let m = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    let idx = Arc::new(HostArray::from_storage(vec![2, 1], HostStorage::I32(vec![1, 0])).unwrap()) as CoreIrValue;
+    let vals = arr(&[2, 1], vec![9.0, 8.0]);
+    close(
+        &f32_data(&indexing::put_along_axis(&m, &idx, &vals, 1).unwrap()),
+        &[1.0, 9.0, 8.0, 4.0],
+    );
+
+    // (x - 1)(x - 2)(x - 3) = x^3 - 6x^2 + 11x - 6
+    let r = polynomial::roots(&[1.0, -6.0, 11.0, -6.0], true);
+    assert_eq!(r.len(), 3);
+    assert!((r[0].0 - 1.0).abs() < 1e-6 && r[0].1.abs() < 1e-6);
+    assert!((r[1].0 - 2.0).abs() < 1e-6 && r[1].1.abs() < 1e-6);
+    assert!((r[2].0 - 3.0).abs() < 1e-6 && r[2].1.abs() < 1e-6);
+}
