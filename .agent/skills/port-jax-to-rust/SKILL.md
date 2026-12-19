@@ -52,6 +52,7 @@ Before translating any Python decorator or decorator factory, read the canonical
   engine. Preserve device identity, source aliases/copies, errors, and operation
   order; `jax.numpy` and native numerical execution remain separate scope.
 - Preserve validation, shapes, dtypes, promotion, effects, errors, and transformation composition. Do not substitute eager calculations for tracing or AD semantics merely to produce a working example.
+- Keep JAX's outer module/function structure and signatures as thin wrappers delegating internally to proven Rust libraries already in `Cargo.toml` (`faer`, `ndarray`, `ndarray-einsum`, `nalgebra`, `rustfft`, `so-special`, `sprs`, `statrs`, `num-bigint`, `num-complex`) wherever possible instead of hand-writing numerical kernels or loops.
 - Keep native algorithms in their existing implementation. Consult [integrate-jax-native](../integrate-jax-native/SKILL.md) at native boundaries.
 - Provide function and function-like macro forms, plus attribute macros for decorator usage, through one shared implementation. Preserve options/defaults, expression evaluation count/order, macro hygiene, and stacked transformation order.
 - For every decorator-bearing source file, record the map lookup in the worker report. Verify that function, function-like macro, and attribute forms reuse the same core, preserve options/defaults and evaluation count/order, and preserve Python stacked-decorator application order. A planned or named macro does not count as support.
@@ -67,6 +68,6 @@ another method. Use observable overriding providers and failure paths to test
 that the required delegation actually occurs. Do not encode an implementation's
 current behavior as an expected result without checking the pinned source.
 
-Add focused Rust checks for translated behavior and relevant combinations such as `jit(grad(f))`. Compare invocation forms and compile-check valid/invalid macro syntax. Use specifications and existing expected data without executing Python.
+Add focused Rust checks for translated behavior and relevant combinations such as `jit(grad(f))`. Work in file/module batches and run one targeted test command for the new behavior per batch; do not re-run already-passed suites or loop tests unnecessarily. Compare invocation forms and compile-check valid/invalid macro syntax. Use specifications and existing expected data without executing Python.
 
 Report mapped paths/symbols, implemented behavior, untranslated parts, actual check results, and blockers. Documentation examples express design intent, not proof that an API compiles. Do not introduce Python bridges or treat unavailable graph edges as evidence that code is unnecessary.
