@@ -73,3 +73,24 @@ fn core_nn_activations_match_expected_values() {
         &HostStorage::F32(vec![1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0])
     );
 }
+
+#[test]
+fn batch_extra_nn_activations() {
+    use jax::_src::nn::functions as nnf;
+
+    let x = arr(vec![-2.0, 0.0, 2.0]);
+    assert_eq!(data(&nnf::identity(&x).unwrap()), vec![-2.0, 0.0, 2.0]);
+    assert!((data(&nnf::squareplus(&arr(vec![0.0]), 4.0).unwrap())[0] - 1.0).abs() < 1e-6);
+    assert_eq!(data(&nnf::sparse_plus(&x).unwrap()), vec![0.0, 0.25, 2.0]);
+    assert!((data(&nnf::soft_sign(&x).unwrap())[2] - 2.0 / 3.0).abs() < 1e-6);
+    assert_eq!(data(&nnf::sparse_sigmoid(&x).unwrap()), vec![0.0, 0.5, 1.0]);
+    assert_eq!(data(&nnf::hard_tanh(&x).unwrap()), vec![-1.0, 0.0, 1.0]);
+    assert_eq!(data(&nnf::relu6(&arr(vec![-1.0, 3.0, 9.0])).unwrap()), vec![0.0, 3.0, 6.0]);
+    assert_eq!(data(&nnf::hard_sigmoid(&arr(vec![-4.0, 0.0, 4.0])).unwrap()), vec![0.0, 0.5, 1.0]);
+    assert_eq!(data(&nnf::hard_silu(&arr(vec![-4.0, 0.0, 4.0])).unwrap()), vec![0.0, 0.0, 4.0]);
+    let g = data(&nnf::glu(&arr(vec![2.0, 4.0, 0.0, 0.0])).unwrap());
+    assert_eq!(g, vec![1.0, 2.0]);
+    assert!((data(&nnf::logmeanexp(&arr(vec![0.0, 0.0])).unwrap())[0]).abs() < 1e-6);
+    let std_v = data(&nnf::standardize(&arr(vec![1.0, 3.0]), 0.0).unwrap());
+    assert!((std_v[0] + 1.0).abs() < 1e-5 && (std_v[1] - 1.0).abs() < 1e-5);
+}

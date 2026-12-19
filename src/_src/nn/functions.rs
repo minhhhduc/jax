@@ -310,6 +310,173 @@ pub fn one_hot(x: &CoreIrValue, num_classes: usize) -> Result<CoreIrValue, Sourc
     Ok(std::sync::Arc::new(arr) as CoreIrValue)
 }
 
+/// `jax.nn.identity`: returns the input unchanged.
+pub fn identity(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    Ok(std::sync::Arc::clone(x))
+}
+
+/// `jax.nn.squareplus`: `0.5 * (x + sqrt(x^2 + b))`.
+pub fn squareplus(x: &CoreIrValue, b: f64) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| 0.5 * (v + (v * v + b).sqrt()))
+}
+
+/// `jax.nn.sparse_plus`: piecewise smooth sparse ReLU approximation.
+pub fn sparse_plus(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| {
+        if v <= -1.0 {
+            0.0
+        } else if v >= 1.0 {
+            v
+        } else {
+            0.25 * (v + 1.0) * (v + 1.0)
+        }
+    })
+}
+
+/// `jax.nn.soft_sign`: `x / (|x| + 1)`.
+pub fn soft_sign(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| v / (v.abs() + 1.0))
+}
+
+/// `jax.nn.sparse_sigmoid`: piecewise linear sigmoid clamped to `[0, 1]`.
+pub fn sparse_sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| (0.5 * (v + 1.0)).clamp(0.0, 1.0))
+}
+
+/// `jax.nn.hard_tanh`: clamp to `[-1, 1]`.
+pub fn hard_tanh(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| v.clamp(-1.0, 1.0))
+}
+
+/// `jax.nn.relu6`: clamp to `[0, 6]`.
+pub fn relu6(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| v.clamp(0.0, 6.0))
+}
+
+/// `jax.nn.hard_sigmoid`: `relu6(x + 3) / 6`.
+pub fn hard_sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| (v + 3.0).clamp(0.0, 6.0) / 6.0)
+}
+
+/// `jax.nn.hard_silu`: `x * hard_sigmoid(x)`.
+pub fn hard_silu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    map_f64(x, |v| v * (v + 3.0).clamp(0.0, 6.0) / 6.0)
+}
+
+/// `jax.nn.glu`: Gated Linear Unit splitting along the last axis.
+pub fn glu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    let host = (&**x as &dyn std::any::Any)
+        .downcast_ref::<crate::_src::host_array::HostArray>()
+        .ok_or_else(|| {
+            SourceError::new(
+                crate::_src::core::SourceErrorClass::TypeError,
+                "expected a host array",
+            )
+        })?;
+    let mut shape = host.shape().to_vec();
+    let last = shape.pop().ok_or_else(|| {
+        SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            "glu requires rank >= 1",
+        )
+    })?;
+    if !last.is_multiple_of(2) {
+        return Err(SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            format!("glu last dimension must be even, got {last}"),
+        ));
+    }
+    let half = last / 2;
+    shape.push(half);
+    let vals: Vec<f64> = crate::_src::host_array::storage_to_nums(host.storage())
+        .into_iter()
+        .map(crate::_src::host_array::num_to_f64)
+        .collect();
+    let mut out = Vec::with_capacity(vals.len() / 2);
+    for row in vals.chunks_exact(last) {
+        for i in 0..half {
+            let a = row[i];
+            let b = row[half + i];
+            out.push((a / (1.0 + (-b).exp())) as f32);
+        }
+    }
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        shape,
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| {
+        SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            e.to_string(),
+        )
+    })?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jax.nn.logmeanexp`: `logsumexp(x) - log(n)` along the last axis.
+pub fn logmeanexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
+    let host = (&**x as &dyn std::any::Any)
+        .downcast_ref::<crate::_src::host_array::HostArray>()
+        .ok_or_else(|| {
+            SourceError::new(
+                crate::_src::core::SourceErrorClass::TypeError,
+                "expected a host array",
+            )
+        })?;
+    let last = *host.shape().last().ok_or_else(|| {
+        SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            "logmeanexp requires rank >= 1",
+        )
+    })?;
+    let lse = logsumexp(x)?;
+    let log_n = (last as f64).ln();
+    map_f64(&lse, |v| v - log_n)
+}
+
+/// `jax.nn.standardize`: zero-mean, unit-variance normalization along the last axis.
+pub fn standardize(x: &CoreIrValue, epsilon: f64) -> Result<CoreIrValue, SourceError> {
+    let host = (&**x as &dyn std::any::Any)
+        .downcast_ref::<crate::_src::host_array::HostArray>()
+        .ok_or_else(|| {
+            SourceError::new(
+                crate::_src::core::SourceErrorClass::TypeError,
+                "expected a host array",
+            )
+        })?;
+    let shape = host.shape().to_vec();
+    let last = *shape.last().ok_or_else(|| {
+        SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            "standardize requires rank >= 1",
+        )
+    })?;
+    let vals: Vec<f64> = crate::_src::host_array::storage_to_nums(host.storage())
+        .into_iter()
+        .map(crate::_src::host_array::num_to_f64)
+        .collect();
+    let mut out = Vec::with_capacity(vals.len());
+    for row in vals.chunks_exact(last) {
+        let mean = row.iter().sum::<f64>() / last as f64;
+        let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / last as f64;
+        let denom = (var + epsilon).sqrt();
+        for &v in row {
+            out.push(((v - mean) / denom) as f32);
+        }
+    }
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        shape,
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| {
+        SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            e.to_string(),
+        )
+    })?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
 fn source_error(error: crate::_src::core::CoreIrError) -> SourceError {
     match error {
         crate::_src::core::CoreIrError::Source(error) => error,
