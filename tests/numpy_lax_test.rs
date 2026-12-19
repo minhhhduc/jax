@@ -695,4 +695,20 @@ fn creation_like_and_geomspace_helpers() {
     close(&f32_data(&jnp::rot90(&m, 2, (0, 1)).unwrap()), &[4.0, 3.0, 2.0, 1.0]);
     close(&f32_data(&jnp::rot90(&m, 3, (0, 1)).unwrap()), &[3.0, 1.0, 4.0, 2.0]);
     close(&f32_data(&jnp::rot90(&m, 4, (0, 1)).unwrap()), &[1.0, 2.0, 3.0, 4.0]);
+
+    let vs = jnp::vsplit(&m, 2).unwrap();
+    assert_eq!(vs.len(), 2);
+    close(&f32_data(&vs[0]), &[1.0, 2.0]);
+    close(&f32_data(&vs[1]), &[3.0, 4.0]);
+    let hs = jnp::hsplit(&m, 2).unwrap();
+    close(&f32_data(&hs[0]), &[1.0, 3.0]);
+    close(&f32_data(&hs[1]), &[2.0, 4.0]);
+    let ds_in = jnp::dstack(&[arr(&[2], vec![1.0, 2.0]), arr(&[2], vec![3.0, 4.0])]).unwrap();
+    let ds_out = jnp::dsplit(&ds_in, 2).unwrap();
+    assert_eq!(ds_out.len(), 2);
+    assert!(jnp::split(&m, 3, 0).is_err());
+    close(
+        &f32_data(&jnp::append(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![3.0, 4.0]), None).unwrap()),
+        &[1.0, 2.0, 3.0, 4.0],
+    );
 }

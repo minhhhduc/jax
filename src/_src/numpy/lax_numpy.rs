@@ -762,3 +762,68 @@ pub fn rot90(
         super::indexing::flip(&swapped, Some(&[ax1 as isize]))
     }
 }
+
+/// `jnp.split`: split an array into `sections` equal sub-arrays along `axis`.
+pub fn split(
+    ary: &CoreIrValue,
+    sections: usize,
+    axis: isize,
+) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    if sections == 0 {
+        return Err(shape_error("array split does not result in an equal division"));
+    }
+    let shape = host_shape(ary)?;
+    let ax = canonicalize_axis(axis, shape.len())?;
+    let dim = shape[ax];
+    if !dim.is_multiple_of(sections) {
+        return Err(shape_error("array split does not result in an equal division"));
+    }
+    let size = dim / sections;
+    let mut out = Vec::with_capacity(sections);
+    for i in 0..sections {
+        let mut starts = vec![0usize; shape.len()];
+        let mut limits = shape.clone();
+        starts[ax] = i * size;
+        limits[ax] = (i + 1) * size;
+        out.push(crate::_src::lax::lax::slice(ary, &starts, &limits, None)?);
+    }
+    Ok(out)
+}
+
+/// `jnp.vsplit`: split an array vertically (along axis 0).
+pub fn vsplit(ary: &CoreIrValue, sections: usize) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    if host_shape(ary)?.len() < 2 {
+        return Err(shape_error("vsplit only works on arrays of 2 or more dimensions"));
+    }
+    split(ary, sections, 0)
+}
+
+/// `jnp.hsplit`: split an array horizontally (along axis 1 for >=2-D, axis 0 for 1-D).
+pub fn hsplit(ary: &CoreIrValue, sections: usize) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    let rank = host_shape(ary)?.len();
+    if rank == 0 {
+        return Err(shape_error("hsplit only works on arrays of 1 or more dimensions"));
+    }
+    let axis = if rank == 1 { 0 } else { 1 };
+    split(ary, sections, axis)
+}
+
+/// `jnp.dsplit`: split an array along the 3rd axis (depth).
+pub fn dsplit(ary: &CoreIrValue, sections: usize) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    if host_shape(ary)?.len() < 3 {
+        return Err(shape_error("dsplit only works on arrays of 3 or more dimensions"));
+    }
+    split(ary, sections, 2)
+}
+
+/// `jnp.append`: append values to the end of an array (flattening if `axis` is `None`).
+pub fn append(
+    arr: &CoreIrValue,
+    values: &CoreIrValue,
+    axis: Option<isize>,
+) -> Result<CoreIrValue, CoreIrError> {
+    match axis {
+        None => concatenate(&[ravel(arr)?, ravel(values)?], 0),
+        Some(ax) => concatenate(&[arr.clone(), values.clone()], ax),
+    }
+}
