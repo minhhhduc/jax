@@ -8,6 +8,7 @@ pub mod config;
 pub mod dtypes;
 pub mod errors;
 pub mod experimental;
+pub mod export;
 pub mod extend;
 pub mod lax;
 pub mod macros;
