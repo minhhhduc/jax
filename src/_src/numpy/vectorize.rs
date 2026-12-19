@@ -1,9 +1,92 @@
 //! Port of `jax/_src/numpy/vectorize.py` (signature parsing helpers).
 
+use std::collections::BTreeMap;
+
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+fn type_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
+}
+
+/// Exact translation of `_update_dim_sizes`.
+pub fn update_dim_sizes(
+    dim_sizes: &mut BTreeMap<String, usize>,
+    shape: &[usize],
+    core_dims: &[String],
+    error_context: &str,
+    is_input: bool,
+) -> Result<(), CoreIrError> {
+    let num_core_dims = core_dims.len();
+    if is_input {
+        if shape.len() < num_core_dims {
+            return Err(value_error(format!(
+                "input with shape {shape:?} does not have enough dimensions for all core dimensions {core_dims:?} {error_context}"
+            )));
+        }
+    } else if shape.len() != num_core_dims {
+        return Err(value_error(format!(
+            "output shape {shape:?} does not match core dimensions {core_dims:?} {error_context}"
+        )));
+    }
+    let core_shape = if num_core_dims == 0 {
+        &[]
+    } else {
+        &shape[shape.len() - num_core_dims..]
+    };
+    for (dim, &size) in core_dims.iter().zip(core_shape.iter()) {
+        if let Some(&existing) = dim_sizes.get(dim) {
+            if size != existing {
+                return Err(value_error(format!(
+                    "inconsistent size for core dimension {dim:?}: {size} vs {existing} {error_context}"
+                )));
+            }
+        } else {
+            dim_sizes.insert(dim.clone(), size);
+        }
+    }
+    Ok(())
+}
+
+/// Exact translation of `_parse_input_dimensions`.
+pub fn parse_input_dimensions(
+    shapes: &[&[usize]],
+    input_core_dims: &[Vec<String>],
+    error_context: &str,
+) -> Result<(Vec<usize>, BTreeMap<String, usize>), CoreIrError> {
+    if shapes.len() != input_core_dims.len() {
+        return Err(type_error(format!(
+            "wrong number of positional arguments: expected {}, got {} {error_context}",
+            input_core_dims.len(),
+            shapes.len()
+        )));
+    }
+    let mut batch_shapes: Vec<&[usize]> = Vec::with_capacity(shapes.len());
+    let mut dim_sizes = BTreeMap::new();
+    for (&shape, core_dims) in shapes.iter().zip(input_core_dims.iter()) {
+        update_dim_sizes(&mut dim_sizes, shape, core_dims, error_context, true)?;
+        let ndim = shape.len() - core_dims.len();
+        batch_shapes.push(&shape[..ndim]);
+    }
+    let max_rank = batch_shapes.iter().map(|s| s.len()).max().unwrap_or(0);
+    let mut broadcast_shape = vec![1usize; max_rank];
+    for s in batch_shapes {
+        let offset = max_rank - s.len();
+        for (i, &d) in s.iter().enumerate() {
+            let cur = broadcast_shape[offset + i];
+            if cur == 1 {
+                broadcast_shape[offset + i] = d;
+            } else if d != 1 && d != cur {
+                return Err(value_error(format!(
+                    "Incompatible shapes for broadcasting: {cur} vs {d}"
+                )));
+            }
+        }
+    }
+    Ok((broadcast_shape, dim_sizes))
 }
 
 /// Parsed NumPy generalized-ufunc signature (`(a,b),(b,c)->(a,c)`).
