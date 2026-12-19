@@ -56,6 +56,9 @@ pub const ORDERED: &[DTypeKind] = &[
     DTypeKind::RealFloating,
     DTypeKind::Bool,
 ];
+/// Source `_float | _complex` (`standard_unop` input for `logistic`).
+pub const FLOAT_OR_COMPLEX: &[DTypeKind] =
+    &[DTypeKind::RealFloating, DTypeKind::ComplexFloating];
 
 pub const BINARY_NUM: &[&[DTypeKind]] = &[NUM, NUM];
 pub const BINARY_ANY: &[&[DTypeKind]] = &[ANY, ANY];
@@ -109,6 +112,8 @@ fn resolve_result_kind(kind: ResultKind, avals: &[&AbstractValueRef]) -> DType {
         },
         ResultKind::ComplexDtype => match dtype {
             DType::Complex64 | DType::Complex128 => dtype,
+            // Source `_complex_dtype`: `(zeros(dtype) + zeros(complex64)).dtype`.
+            DType::Float64 => DType::Complex128,
             _ => DType::Complex64,
         },
         ResultKind::Fixed(dtype) => dtype,
@@ -306,6 +311,14 @@ make_getter!(
 );
 make_getter!(clz_p, CLZ_P, "clz", &[INT], ResultKind::Input, true);
 make_getter!(not_p, NOT_P, "not", &[BOOL_OR_INT], ResultKind::Input, true);
+make_getter!(
+    logistic_p,
+    LOGISTIC_P,
+    "logistic",
+    &[FLOAT_OR_COMPLEX],
+    ResultKind::Input,
+    true
+);
 
 /// Source `_pow_dtype_rule`.
 pub fn pow_dtype_rule(avals: &[&AbstractValueRef]) -> Result<DType, SourceError> {
@@ -1048,7 +1061,7 @@ pub fn rev_abstract_eval(
     ))
 }
 
-fn register_param_abstract_eval(
+pub(crate) fn register_param_abstract_eval(
     primitive: &Primitive,
     rule: impl Fn(
         &[&AbstractValueRef],
@@ -2090,7 +2103,7 @@ fn host_params(
     ))
 }
 
-fn usizes(values: &[usize]) -> super::super::core::CoreIrValue {
+pub(crate) fn usizes(values: &[usize]) -> super::super::core::CoreIrValue {
     Arc::new(super::super::tree_util::RustTreeTuple(
         values
             .iter()
@@ -2180,6 +2193,7 @@ lax_unary!(
     conj => conj_p,
     real => real_p,
     imag => imag_p,
+    logistic => logistic_p,
 );
 
 lax_binary!(
@@ -2202,6 +2216,64 @@ lax_binary!(
     bitwise_xor => xor_p,
     atan2 => atan2_p,
 );
+
+/// Source `_complex_dtype`: `(zeros(dtype) + zeros(complex64)).dtype`.
+fn complex_dtype_rule(avals: &[&AbstractValueRef]) -> Result<DType, SourceError> {
+    // `_complex_elem_types = {np.float32, np.float64}`.
+    for (index, aval) in avals.iter().enumerate() {
+        let dtype = aval
+            .comparison()
+            .map(|comparison| comparison.dtype)
+            .ok_or_else(|| {
+                SourceError::new(
+                    super::super::core::SourceErrorClass::TypeError,
+                    "Attempting to pass an unexpected type to primitive complex",
+                )
+            })?;
+        if !matches!(dtype, DType::Float32 | DType::Float64) {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!(
+                    "complex does not accept dtype {} at position {index}. Accepted dtypes at \
+                     position {index} are subtypes of float32, float64.",
+                    utils::dtype_to_string(dtype)
+                ),
+            ));
+        }
+    }
+    utils::check_same_dtypes("complex", avals)?;
+    Ok(match input_dtype(&avals[..1])? {
+        DType::Float64 => DType::Complex128,
+        _ => DType::Complex64,
+    })
+}
+
+/// Source `complex_p`.
+pub fn complex_p() -> &'static PrimitiveRef {
+    static COMPLEX_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+        let primitive = Primitive::new("complex");
+        utils::register_standard_abstract_eval(
+            &primitive,
+            "complex",
+            |avals| utils::broadcasting_shape_rule("complex", avals),
+            complex_dtype_rule,
+        );
+        PrimitiveRef::new(primitive)
+    });
+    &COMPLEX_P
+}
+
+/// `lax.complex`: elementwise `x + jy`.
+pub fn complex(
+    x: &super::super::core::CoreIrValue,
+    y: &super::super::core::CoreIrValue,
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_host(
+        complex_p(),
+        &[x.clone(), y.clone()],
+        super::super::core::JaxprParams::default(),
+    )
+}
 
 /// `lax.convert_element_type`.
 pub fn convert_element_type(
@@ -3871,4 +3943,161 @@ pub(crate) fn conv_output_shape(
         output_shape[out_axis] = BigInt::from(size.max(0));
     }
     Ok(output_shape)
+}
+
+// ---------------------------------------------------------------------------
+// Padding, precision and dilation helpers
+// ---------------------------------------------------------------------------
+
+/// Source `Precision` (matrix-multiply precision enum).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Precision {
+    /// Fastest, least accurate.
+    Default,
+    /// Slower, more accurate.
+    High,
+    /// Slowest, most accurate.
+    Highest,
+}
+
+/// Source `_precision_strings`.
+fn precision_from_str(text: &str) -> Option<Precision> {
+    match text {
+        "highest" | "float32" => Some(Precision::Highest),
+        "high" | "bfloat16_3x" | "tensorfloat32" => Some(Precision::High),
+        "default" | "bfloat16" | "fastest" => Some(Precision::Default),
+        _ => None,
+    }
+}
+
+/// Source `PrecisionLike` (the string, `Precision` and pair forms; the
+/// `DotAlgorithm`/preset forms are not ported yet).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum PrecisionLike {
+    /// One precision applied to both operands.
+    Single(Precision),
+    /// Separate `(lhs, rhs)` precisions.
+    Pair(Precision, Precision),
+}
+
+impl PrecisionLike {
+    /// Parse a `PrecisionLike` from its string form.
+    pub fn parse(text: &str) -> Result<Self, SourceError> {
+        match precision_from_str(text) {
+            Some(precision) => Ok(PrecisionLike::Single(precision)),
+            None => Err(SourceError::new(
+                super::super::core::SourceErrorClass::ValueError,
+                format!("Unexpected precision value {text}"),
+            )),
+        }
+    }
+}
+
+/// Source `canonicalize_precision`: turn an API precision specification into
+/// the `(lhs, rhs)` enumeration pair.
+pub fn canonicalize_precision(
+    precision: Option<&PrecisionLike>,
+) -> Result<Option<(Precision, Precision)>, SourceError> {
+    match precision {
+        None => Ok(None),
+        Some(PrecisionLike::Single(value)) => Ok(Some((*value, *value))),
+        Some(PrecisionLike::Pair(lhs, rhs)) => Ok(Some((*lhs, *rhs))),
+    }
+}
+
+/// Source `PaddingType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PaddingType {
+    /// `SAME`.
+    Same,
+    /// `SAME_LOWER`.
+    SameLower,
+    /// `VALID`.
+    Valid,
+}
+
+impl PaddingType {
+    /// Source `PaddingType[...]` lookup (case-insensitive) used by
+    /// `padtype_to_pads`.
+    pub fn parse(text: &str) -> Result<Self, SourceError> {
+        match text.to_uppercase().as_str() {
+            "VALID" => Ok(Self::Valid),
+            "SAME" => Ok(Self::Same),
+            "SAME_LOWER" => Ok(Self::SameLower),
+            _ => Err(SourceError::new(
+                super::super::core::SourceErrorClass::RuntimeError,
+                format!(
+                    "Unrecognized padding type: expected 'VALID', 'SAME', or 'SAME_LOWER', got \
+                     {text}."
+                ),
+            )),
+        }
+    }
+}
+
+/// Source `_ceil_divide`: `-(-x // y)`.
+fn ceil_divide(numerator: &BigInt, denominator: &BigInt) -> BigInt {
+    let quotient = numerator / denominator;
+    let remainder = numerator % denominator;
+    let same_sign = (numerator > &BigInt::from(0)) == (denominator > &BigInt::from(0));
+    if remainder != BigInt::from(0) && same_sign {
+        quotient + BigInt::from(1)
+    } else {
+        quotient
+    }
+}
+
+/// Source `_dilate_shape`.
+pub fn dilate_shape(shape: &[BigInt], dilation: &[BigInt]) -> Result<Vec<BigInt>, SourceError> {
+    if dilation.iter().any(|factor| factor <= &BigInt::from(0)) {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::TypeError,
+            format!(
+                "All dilations must be positive, got {}.",
+                python_tuple(dilation)
+            ),
+        ));
+    }
+    let padded_len = shape.len().saturating_sub(dilation.len());
+    let factors: Vec<BigInt> = std::iter::repeat_n(BigInt::from(1), padded_len)
+        .chain(dilation.iter().cloned())
+        .collect();
+    Ok(shape
+        .iter()
+        .zip(factors.iter())
+        .map(|(dim, factor)| super::super::core::dilate_dim(dim, factor))
+        .collect())
+}
+
+/// Source `padtype_to_pads`: resolve `"VALID"`/`"SAME"`/`"SAME_LOWER"` into
+/// per-dimension `(low, high)` padding pairs.
+pub fn padtype_to_pads(
+    in_shape: &[BigInt],
+    window_shape: &[BigInt],
+    window_strides: &[BigInt],
+    padding: PaddingType,
+) -> Result<Vec<(BigInt, BigInt)>, SourceError> {
+    match padding {
+        PaddingType::Same | PaddingType::SameLower => {
+            let mut pads = Vec::with_capacity(in_shape.len());
+            for ((dim, window), stride) in in_shape.iter().zip(window_shape.iter()).zip(
+                window_strides
+                    .iter()
+                    .chain(std::iter::repeat(&BigInt::from(1))),
+            ) {
+                let out_shape = ceil_divide(dim, stride);
+                let raw = (out_shape - BigInt::from(1)) * stride + window - dim;
+                let pad_size = super::super::core::max_dim(&raw, &BigInt::from(0));
+                let half = &pad_size / BigInt::from(2);
+                let rest = &pad_size - &half;
+                pads.push(if padding == PaddingType::Same {
+                    (half.clone(), rest)
+                } else {
+                    (rest, half)
+                });
+            }
+            Ok(pads)
+        }
+        PaddingType::Valid => Ok(vec![(BigInt::from(0), BigInt::from(0)); in_shape.len()]),
+    }
 }

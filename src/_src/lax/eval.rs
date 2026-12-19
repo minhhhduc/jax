@@ -130,6 +130,10 @@ fn eval_lax_primitive(
             require_args(arrays, 2, name)?;
             single(reference::div(&arrays[0], &arrays[1]).map_err(host_error)?)
         }
+        "select" => {
+            require_args(arrays, 3, name)?;
+            single(reference::select(&arrays[0], &arrays[1], &arrays[2]).map_err(host_error)?)
+        }
         "rem" => {
             require_args(arrays, 2, name)?;
             single(binary(arrays, BinOp::Remainder)?)
@@ -348,6 +352,14 @@ fn eval_lax_primitive(
         "imag" => {
             require_args(arrays, 1, name)?;
             single(reference::imag(&arrays[0]).map_err(host_error)?)
+        }
+        "complex" => {
+            require_args(arrays, 2, name)?;
+            single(reference::complex(&arrays[0], &arrays[1]).map_err(host_error)?)
+        }
+        "logistic" => {
+            require_args(arrays, 1, name)?;
+            single(reference::logistic(&arrays[0]).map_err(host_error)?)
         }
         "bitwise_not" => {
             require_args(arrays, 1, name)?;
@@ -692,6 +704,26 @@ fn eval_lax_primitive(
                     .map_err(host_error)?,
             )
         }
+        "scaled_dot" => {
+            require_args(arrays, 4, name)?;
+            let dimension_numbers = param_dimension_numbers(params).map_err(CoreIrError::Source)?;
+            let preferred =
+                super::lax::param_dtype(params, "preferred_element_type").map_err(CoreIrError::Source)?;
+            let values: Vec<CoreIrValue> = arrays
+                .iter()
+                .cloned()
+                .map(|array| Arc::new(array) as CoreIrValue)
+                .collect();
+            let out = super::scaled_dot::scaled_dot_impl(
+                &values[0],
+                &values[1],
+                &values[2],
+                &values[3],
+                &dimension_numbers,
+                preferred,
+            )?;
+            single(as_array(&out)?)
+        }
         "sort" => {
             if arrays.is_empty() {
                 return Err(provider_error("sort requires at least one operand"));
@@ -974,7 +1006,7 @@ fn eval_lax_primitive(
             let outputs = host_reduce_window(
                 operands,
                 inits,
-                &jaxpr,
+                WindowReducer::Jaxpr(&jaxpr),
                 &dimensions,
                 &strides,
                 &base_dilation,
@@ -987,6 +1019,76 @@ fn eval_lax_primitive(
                     .map(|array| Arc::new(array) as CoreIrValue)
                     .collect(),
             ))
+        }
+        "reduce_window_sum" | "reduce_window_max" | "reduce_window_min" => {
+            require_args(arrays, 1, name)?;
+            let op = match name {
+                "reduce_window_sum" => BinOp::Add,
+                "reduce_window_max" => BinOp::Maximum,
+                _ => BinOp::Minimum,
+            };
+            let dimensions: Vec<usize> =
+                param_ints(params, "window_dimensions")
+                    .map_err(CoreIrError::Source)?
+                    .ok_or_else(|| provider_error(format!("{name} requires window_dimensions")))?
+                    .iter()
+                    .map(|dim| to_usize(dim, "window dimension"))
+                    .collect::<Result<_, _>>()?;
+            let rank = dimensions.len();
+            let strides = match param_ints(params, "window_strides").map_err(CoreIrError::Source)? {
+                Some(strides) => strides
+                    .iter()
+                    .map(|stride| to_usize(stride, "window stride"))
+                    .collect::<Result<Vec<_>, _>>()?,
+                None => vec![1; rank],
+            };
+            let base_dilation =
+                match param_ints(params, "base_dilation").map_err(CoreIrError::Source)? {
+                    Some(values) => values
+                        .iter()
+                        .map(|value| to_usize(value, "base dilation"))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    None => vec![1; rank],
+                };
+            let window_dilation =
+                match param_ints(params, "window_dilation").map_err(CoreIrError::Source)? {
+                    Some(values) => values
+                        .iter()
+                        .map(|value| to_usize(value, "window dilation"))
+                        .collect::<Result<Vec<_>, _>>()?,
+                    None => vec![1; rank],
+                };
+            let padding = super::lax::param_padding_config(params, "padding")
+                .map_err(CoreIrError::Source)?
+                .map(|config| {
+                    config
+                        .into_iter()
+                        .map(|(low, high, kind)| {
+                            (
+                                low.to_string().parse::<i64>().unwrap_or(0),
+                                high.to_string().parse::<i64>().unwrap_or(0),
+                                kind.to_string().parse::<i64>().unwrap_or(0),
+                            )
+                        })
+                        .collect::<Vec<(i64, i64, i64)>>()
+                })
+                .unwrap_or_else(|| vec![(0, 0, 0); rank]);
+            let init = monoid_identity(arrays[0].dtype(), op)?;
+            let outputs = host_reduce_window(
+                arrays,
+                &[init],
+                WindowReducer::Monoid(op),
+                &dimensions,
+                &strides,
+                &base_dilation,
+                &window_dilation,
+                &padding,
+            )?;
+            let out = outputs
+                .into_iter()
+                .next()
+                .ok_or_else(|| provider_error("windowed reduction produced no result"))?;
+            single(out)
         }
         "conv_general_dilated" => {
             require_args(arrays, 2, name)?;
@@ -1708,12 +1810,73 @@ fn eval_host_jaxpr(
         .collect()
 }
 
-/// Host `lax.reduce_window`: fold the reducer jaxpr over each window.
+/// Monoid identity scalar for `lax.reduce_window_sum/max/min` (`lax._zero`,
+/// `lax._get_max_identity`, `lax._get_min_identity`).
+fn monoid_identity(dtype: DType, op: BinOp) -> Result<HostArray, CoreIrError> {
+    use super::super::host_array::{nums_to_storage, Num};
+    let integer = matches!(
+        dtype,
+        DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64
+    );
+    let unsigned = matches!(
+        dtype,
+        DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64
+    );
+    let complex = matches!(dtype, DType::Complex64 | DType::Complex128);
+    let value = match op {
+        BinOp::Add => {
+            if complex {
+                Num::C(0.0, 0.0)
+            } else if unsigned {
+                Num::U(0)
+            } else if integer {
+                Num::I(0)
+            } else {
+                Num::F(0.0)
+            }
+        }
+        BinOp::Maximum => {
+            if unsigned {
+                Num::U(0)
+            } else if integer {
+                Num::I(i64::MIN as i128)
+            } else {
+                Num::F(f64::NEG_INFINITY)
+            }
+        }
+        BinOp::Minimum => {
+            if unsigned {
+                Num::U(u128::from(u64::MAX))
+            } else if integer {
+                Num::I(i64::MAX as i128)
+            } else {
+                Num::F(f64::INFINITY)
+            }
+        }
+        other => {
+            return Err(provider_error(format!(
+                "windowed reduction has no identity for {}",
+                other.name()
+            )))
+        }
+    };
+    HostArray::from_storage(Vec::new(), nums_to_storage(&[value], dtype)).map_err(host_error)
+}
+
+/// Reducer used by the host windowed reduction.
+enum WindowReducer<'a> {
+    /// Fold the reducer jaxpr over each window (`lax.reduce_window`).
+    Jaxpr(&'a super::super::core::Jaxpr),
+    /// Fold a monoid primitive (`add`/`max`/`min`) over each window.
+    Monoid(BinOp),
+}
+
+/// Host `lax.reduce_window`: fold the reducer over each window.
 #[allow(clippy::too_many_arguments)]
 fn host_reduce_window(
     operands: &[HostArray],
     inits: &[HostArray],
-    jaxpr: &super::super::core::Jaxpr,
+    reducer: WindowReducer<'_>,
     dimensions: &[usize],
     strides: &[usize],
     base_dilation: &[usize],
@@ -1749,13 +1912,16 @@ fn host_reduce_window(
             (padding[dim].0, padding[dim].1)
         };
         pads.push((low, high));
-        let padded = (size - 1) * base_dilation[dim] as i64 + 1 + low + high;
+        let dilated_operand = (size - 1) * base_dilation[dim] as i64 + 1;
+        let padded = dilated_operand + low + high;
         if padded < window {
             output_shape.push(0usize);
         } else {
             output_shape.push(((padded - window) / strides[dim] as i64 + 1) as usize);
         }
-        padded_sizes.push(padded.max(0) as usize);
+        // `effective` below is measured in the *dilated operand* frame, so the
+        // bound excludes the padding that was subtracted off.
+        padded_sizes.push(dilated_operand.max(0) as usize);
     }
     let output_size: usize = output_shape.iter().product();
     let output_strides = super::super::host_array::row_major_strides(&output_shape);
@@ -1826,7 +1992,16 @@ fn host_reduce_window(
                         .map_err(host_error)?;
                 args.push(scalar);
             }
-            accumulators = eval_host_jaxpr(jaxpr, &args)?;
+            accumulators = match &reducer {
+                WindowReducer::Jaxpr(jaxpr) => eval_host_jaxpr(jaxpr, &args)?,
+                WindowReducer::Monoid(op) => args[accumulators.len()..]
+                    .iter()
+                    .zip(accumulators.iter())
+                    .map(|(update, accumulator)| {
+                        accumulator.binary(update, *op).map_err(host_error)
+                    })
+                    .collect::<Result<_, _>>()?,
+            };
         }
         for (operand_index, accumulator) in accumulators.iter().enumerate() {
             let value = storage_to_nums(accumulator.storage())
