@@ -183,7 +183,47 @@ fn eval_lax_primitive(
             single(reference::atan2(&arrays[0], &arrays[1]).map_err(host_error)?)
         }
         "shift_left" | "shift_right_arithmetic" => {
-            Err(provider_error(format!("{name} has no host implementation")))
+            use crate::_src::host_array::HostStorage;
+            require_args(arrays, 2, name)?;
+            let shape = arrays[0].shape().to_vec();
+            let storage = match (arrays[0].storage(), arrays[1].storage()) {
+                (HostStorage::I32(lhs), HostStorage::I32(rhs)) => {
+                    let out = lhs
+                        .iter()
+                        .zip(rhs.iter())
+                        .map(|(&x, &s)| {
+                            let sh = s.clamp(0, 31) as u32;
+                            if name == "shift_left" {
+                                x.wrapping_shl(sh)
+                            } else {
+                                x.wrapping_shr(sh)
+                            }
+                        })
+                        .collect();
+                    HostStorage::I32(out)
+                }
+                (HostStorage::I64(lhs), HostStorage::I64(rhs)) => {
+                    let out = lhs
+                        .iter()
+                        .zip(rhs.iter())
+                        .map(|(&x, &s)| {
+                            let sh = s.clamp(0, 63) as u32;
+                            if name == "shift_left" {
+                                x.wrapping_shl(sh)
+                            } else {
+                                x.wrapping_shr(sh)
+                            }
+                        })
+                        .collect();
+                    HostStorage::I64(out)
+                }
+                _ => {
+                    return Err(provider_error(format!(
+                        "{name} supports matching I32/I64 host arrays"
+                    )));
+                }
+            };
+            single(HostArray::from_storage(shape, storage).map_err(host_error)?)
         }
         "abs" => {
             require_args(arrays, 1, name)?;
