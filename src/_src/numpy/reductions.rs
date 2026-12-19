@@ -381,3 +381,53 @@ pub fn nancumsum(x: &CoreIrValue, axis: Option<isize>) -> Result<CoreIrValue, Co
 pub fn nancumprod(x: &CoreIrValue, axis: Option<isize>) -> Result<CoreIrValue, CoreIrError> {
     cumprod(&replace_nan(x, 1.0)?, axis, None)
 }
+
+fn sorted_values_f64(x: &CoreIrValue, skip_nan: bool) -> Result<Vec<f64>, CoreIrError> {
+    let arr = host_array(x)?;
+    let mut vals: Vec<f64> = crate::_src::host_array::storage_to_nums(arr.storage())
+        .into_iter()
+        .map(crate::_src::host_array::num_to_f64)
+        .collect();
+    if skip_nan {
+        vals.retain(|v| !v.is_nan());
+    }
+    vals.sort_by(|a, b| a.total_cmp(b));
+    Ok(vals)
+}
+
+/// `jnp.quantile`: compute the `q`-th quantile (0.0 <= q <= 1.0) of the flattened data (linear interpolation).
+pub fn quantile(x: &CoreIrValue, q: f64, skip_nan: bool) -> Result<CoreIrValue, CoreIrError> {
+    if !(0.0..=1.0).contains(&q) {
+        return Err(shape_error("Quantiles must be in the range [0, 1]"));
+    }
+    let vals = sorted_values_f64(x, skip_nan)?;
+    if vals.is_empty() {
+        return Ok(std::sync::Arc::new(HostArray::from_vec_f32(vec![f32::NAN])) as CoreIrValue);
+    }
+    if !skip_nan && vals.iter().any(|v| v.is_nan()) {
+        return Ok(std::sync::Arc::new(HostArray::from_vec_f32(vec![f32::NAN])) as CoreIrValue);
+    }
+    let idx = q * (vals.len() - 1) as f64;
+    let lo = idx.floor() as usize;
+    let hi = idx.ceil() as usize;
+    let frac = idx - lo as f64;
+    let result = vals[lo] + frac * (vals[hi] - vals[lo]);
+    let arr = HostArray::from_storage(vec![], crate::_src::host_array::HostStorage::F32(vec![result as f32]))
+        .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.percentile`: compute the `q`-th percentile (0.0 <= q <= 100.0) of the flattened data.
+pub fn percentile(x: &CoreIrValue, q: f64, skip_nan: bool) -> Result<CoreIrValue, CoreIrError> {
+    quantile(x, q / 100.0, skip_nan)
+}
+
+/// `jnp.median`: compute the median of the flattened data.
+pub fn median(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    quantile(x, 0.5, false)
+}
+
+/// `jnp.nanmedian`: compute the median of the flattened data ignoring NaNs.
+pub fn nanmedian(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    quantile(x, 0.5, true)
+}

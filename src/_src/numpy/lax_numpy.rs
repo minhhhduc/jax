@@ -1335,3 +1335,362 @@ pub fn unwrap(p: &CoreIrValue, discont: Option<f64>, period: f64) -> Result<Core
     .map_err(|e| shape_error(e.to_string()))?;
     Ok(std::sync::Arc::new(res) as CoreIrValue)
 }
+
+/// `jnp.convolve`: discrete, linear convolution of two 1-D sequences (`mode`: "full", "same", "valid").
+pub fn convolve(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrValue, CoreIrError> {
+    let av = storage_to_f64_vec(host_array(a)?)?;
+    let vv = storage_to_f64_vec(host_array(v)?)?;
+    if av.is_empty() || vv.is_empty() {
+        return Err(shape_error("convolve inputs cannot be empty"));
+    }
+    let full_len = av.len() + vv.len() - 1;
+    let mut full = vec![0.0_f64; full_len];
+    for (i, &x) in av.iter().enumerate() {
+        for (j, &y) in vv.iter().enumerate() {
+            full[i + j] += x * y;
+        }
+    }
+    let slice: Vec<f32> = match mode {
+        "full" => full.into_iter().map(|x| x as f32).collect(),
+        "same" => {
+            let out_len = av.len().max(vv.len());
+            let start = (full_len - out_len) / 2;
+            full[start..start + out_len].iter().map(|&x| x as f32).collect()
+        }
+        "valid" => {
+            let out_len = av.len().max(vv.len()) - av.len().min(vv.len()) + 1;
+            let start = av.len().min(vv.len()) - 1;
+            full[start..start + out_len].iter().map(|&x| x as f32).collect()
+        }
+        other => return Err(shape_error(format!("unsupported convolve mode: {other}"))),
+    };
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        vec![slice.len()],
+        crate::_src::host_array::HostStorage::F32(slice),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.correlate`: cross-correlation of two 1-D sequences (`mode`: "full", "same", "valid").
+pub fn correlate(a: &CoreIrValue, v: &CoreIrValue, mode: &str) -> Result<CoreIrValue, CoreIrError> {
+    let v_rev = super::indexing::flip(v, None)?;
+    convolve(a, &v_rev, mode)
+}
+
+/// `jnp.cross`: cross product of two 3-D vectors.
+pub fn cross(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let av = storage_to_f64_vec(host_array(a)?)?;
+    let bv = storage_to_f64_vec(host_array(b)?)?;
+    if av.len() != 3 || bv.len() != 3 {
+        return Err(shape_error("cross expects two 3-element vectors"));
+    }
+    let out = vec![
+        (av[1] * bv[2] - av[2] * bv[1]) as f32,
+        (av[2] * bv[0] - av[0] * bv[2]) as f32,
+        (av[0] * bv[1] - av[1] * bv[0]) as f32,
+    ];
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        vec![3],
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.bincount`: count number of occurrences of each value in array of non-negative ints.
+pub fn bincount(
+    x: &CoreIrValue,
+    weights: Option<&CoreIrValue>,
+    minlength: usize,
+) -> Result<CoreIrValue, CoreIrError> {
+    let xv = storage_to_f64_vec(host_array(x)?)?;
+    let max_val = xv.iter().map(|&v| v.max(0.0) as usize).max().unwrap_or(0);
+    let len = if xv.is_empty() {
+        minlength
+    } else {
+        (max_val + 1).max(minlength)
+    };
+    if let Some(w) = weights {
+        let wv = storage_to_f64_vec(host_array(w)?)?;
+        if wv.len() != xv.len() {
+            return Err(shape_error("weights and x must have the same length"));
+        }
+        let mut out = vec![0.0_f64; len];
+        for (&bin, &weight) in xv.iter().zip(wv.iter()) {
+            if bin >= 0.0 {
+                out[bin as usize] += weight;
+            }
+        }
+        let arr = crate::_src::host_array::HostArray::from_storage(
+            vec![len],
+            crate::_src::host_array::HostStorage::F32(out.into_iter().map(|v| v as f32).collect()),
+        )
+        .map_err(|e| shape_error(e.to_string()))?;
+        Ok(std::sync::Arc::new(arr) as CoreIrValue)
+    } else {
+        let mut out = vec![0i32; len];
+        for &bin in &xv {
+            if bin >= 0.0 {
+                out[bin as usize] += 1;
+            }
+        }
+        let arr = crate::_src::host_array::HostArray::from_storage(
+            vec![len],
+            crate::_src::host_array::HostStorage::I32(out),
+        )
+        .map_err(|e| shape_error(e.to_string()))?;
+        Ok(std::sync::Arc::new(arr) as CoreIrValue)
+    }
+}
+
+/// `jnp.histogram`: compute the histogram of a dataset.
+pub fn histogram(
+    a: &CoreIrValue,
+    bins: usize,
+    range: Option<(f64, f64)>,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    if bins == 0 {
+        return Err(shape_error("bins must be positive"));
+    }
+    let av = storage_to_f64_vec(host_array(a)?)?;
+    let (lo, hi) = match range {
+        Some(r) => r,
+        None => {
+            let min_v = av.iter().copied().fold(f64::INFINITY, f64::min);
+            let max_v = av.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+            if !min_v.is_finite() || !max_v.is_finite() {
+                (0.0, 1.0)
+            } else if min_v == max_v {
+                (min_v - 0.5, max_v + 0.5)
+            } else {
+                (min_v, max_v)
+            }
+        }
+    };
+    let width = (hi - lo) / bins as f64;
+    let edges: Vec<f32> = (0..=bins).map(|i| (lo + i as f64 * width) as f32).collect();
+    let mut counts = vec![0i32; bins];
+    for v in av {
+        if v < lo || v > hi {
+            continue;
+        }
+        let idx = if v == hi {
+            bins - 1
+        } else {
+            ((v - lo) / width).floor() as usize
+        };
+        counts[idx.min(bins - 1)] += 1;
+    }
+    let c_arr = crate::_src::host_array::HostArray::from_storage(
+        vec![bins],
+        crate::_src::host_array::HostStorage::I32(counts),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    let e_arr = crate::_src::host_array::HostArray::from_storage(
+        vec![bins + 1],
+        crate::_src::host_array::HostStorage::F32(edges),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok((
+        std::sync::Arc::new(c_arr) as CoreIrValue,
+        std::sync::Arc::new(e_arr) as CoreIrValue,
+    ))
+}
+
+/// `jnp.ravel_multi_index`: converts a tuple of coordinate arrays into a flat index array.
+pub fn ravel_multi_index(multi_index: &[CoreIrValue], dims: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    if multi_index.len() != dims.len() {
+        return Err(shape_error("multi_index length must match dims length"));
+    }
+    if dims.is_empty() {
+        return Ok(std::sync::Arc::new(
+            crate::_src::host_array::HostArray::from_storage(
+                vec![],
+                crate::_src::host_array::HostStorage::I32(vec![0]),
+            )
+            .map_err(|e| shape_error(e.to_string()))?,
+        ) as CoreIrValue);
+    }
+    let coords: Vec<Vec<f64>> = multi_index
+        .iter()
+        .map(|c| storage_to_f64_vec(host_array(c)?))
+        .collect::<Result<Vec<_>, _>>()?;
+    let n = coords[0].len();
+    let mut out = vec![0i32; n];
+    for i in 0..n {
+        let mut flat = 0usize;
+        for (axis, &dim) in dims.iter().enumerate() {
+            let c = coords[axis][i] as usize;
+            flat = flat * dim + c;
+        }
+        out[i] = flat as i32;
+    }
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        host_shape(&multi_index[0])?,
+        crate::_src::host_array::HostStorage::I32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.unravel_index`: converts flat indices into coordinate arrays for the given `shape`.
+pub fn unravel_index(indices: &CoreIrValue, shape: &[usize]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    let idx = storage_to_f64_vec(host_array(indices)?)?;
+    let out_shape = host_shape(indices)?;
+    let rank = shape.len();
+    let mut cols = vec![vec![0i32; idx.len()]; rank];
+    for (pos, &flat_f) in idx.iter().enumerate() {
+        let mut rem = flat_f as usize;
+        for axis in (0..rank).rev() {
+            let d = shape[axis];
+            cols[axis][pos] = (rem % d) as i32;
+            rem /= d;
+        }
+    }
+    cols.into_iter()
+        .map(|c| {
+            let arr = crate::_src::host_array::HostArray::from_storage(
+                out_shape.clone(),
+                crate::_src::host_array::HostStorage::I32(c),
+            )
+            .map_err(|e| shape_error(e.to_string()))?;
+            Ok(std::sync::Arc::new(arr) as CoreIrValue)
+        })
+        .collect()
+}
+
+/// `jnp.meshgrid`: return coordinate matrices from 1-D coordinate vectors (`indexing`: "xy" or "ij").
+pub fn meshgrid(xi: &[CoreIrValue], indexing: &str) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    if xi.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut inputs = xi.to_vec();
+    let mut lengths: Vec<usize> = inputs
+        .iter()
+        .map(|a| Ok(host_shape(a)?.iter().product()))
+        .collect::<Result<Vec<_>, CoreIrError>>()?;
+    if indexing == "xy" && inputs.len() >= 2 {
+        inputs.swap(0, 1);
+        lengths.swap(0, 1);
+    }
+    let ndim = inputs.len();
+    let mut outputs = Vec::with_capacity(ndim);
+    for (i, inp) in inputs.iter().enumerate() {
+        let mut shape = vec![1usize; ndim];
+        shape[i] = lengths[i];
+        let s_i: Vec<isize> = shape.iter().map(|&d| d as isize).collect();
+        let reshaped = reshape(inp, &s_i)?;
+        outputs.push(broadcast_to(&reshaped, &lengths)?);
+    }
+    if indexing == "xy" && outputs.len() >= 2 {
+        outputs.swap(0, 1);
+    }
+    Ok(outputs)
+}
+
+/// `jnp.nanargmax`: return the index of the maximum value in the flattened array ignoring NaNs.
+pub fn nanargmax(a: &CoreIrValue) -> Result<usize, CoreIrError> {
+    let vals = storage_to_f64_vec(host_array(a)?)?;
+    let mut best: Option<(usize, f64)> = None;
+    for (i, v) in vals.into_iter().enumerate() {
+        if v.is_nan() {
+            continue;
+        }
+        if best.is_none_or(|(_, bv)| v > bv) {
+            best = Some((i, v));
+        }
+    }
+    best.map(|(i, _)| i)
+        .ok_or_else(|| shape_error("All-NaN slice encountered in nanargmax"))
+}
+
+/// `jnp.nanargmin`: return the index of the minimum value in the flattened array ignoring NaNs.
+pub fn nanargmin(a: &CoreIrValue) -> Result<usize, CoreIrError> {
+    let vals = storage_to_f64_vec(host_array(a)?)?;
+    let mut best: Option<(usize, f64)> = None;
+    for (i, v) in vals.into_iter().enumerate() {
+        if v.is_nan() {
+            continue;
+        }
+        if best.is_none_or(|(_, bv)| v < bv) {
+            best = Some((i, v));
+        }
+    }
+    best.map(|(i, _)| i)
+        .ok_or_else(|| shape_error("All-NaN slice encountered in nanargmin"))
+}
+
+/// `jnp.gradient`: return the gradient of a 1-D array using second-order accurate central differences.
+pub fn gradient(f: &CoreIrValue, spacing: f64) -> Result<CoreIrValue, CoreIrError> {
+    let v = storage_to_f64_vec(host_array(f)?)?;
+    let n = v.len();
+    if n < 2 {
+        return Err(shape_error("gradient requires at least 2 elements"));
+    }
+    let mut out = vec![0.0_f32; n];
+    out[0] = ((v[1] - v[0]) / spacing) as f32;
+    out[n - 1] = ((v[n - 1] - v[n - 2]) / spacing) as f32;
+    for i in 1..n - 1 {
+        out[i] = ((v[i + 1] - v[i - 1]) / (2.0 * spacing)) as f32;
+    }
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        vec![n],
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.cov`: estimate covariance matrix of 1-D or 2-D array `m` (each row is a variable).
+pub fn cov(m: &CoreIrValue, ddof: f64) -> Result<CoreIrValue, CoreIrError> {
+    let arr = host_array(m)?;
+    let shape = arr.shape().to_vec();
+    let vals = storage_to_f64_vec(arr)?;
+    let (rows, cols) = match shape.as_slice() {
+        [n] => (1, *n),
+        [r, c] => (*r, *c),
+        _ => return Err(shape_error("cov supports 1-D or 2-D arrays")),
+    };
+    let denom = (cols as f64) - ddof;
+    let mut means = vec![0.0_f64; rows];
+    for r in 0..rows {
+        means[r] = (0..cols).map(|c| vals[r * cols + c]).sum::<f64>() / cols as f64;
+    }
+    let mut out = vec![0.0_f32; rows * rows];
+    for i in 0..rows {
+        for j in 0..rows {
+            let s: f64 = (0..cols)
+                .map(|c| (vals[i * cols + c] - means[i]) * (vals[j * cols + c] - means[j]))
+                .sum();
+            out[i * rows + j] = (s / denom) as f32;
+        }
+    }
+    let res = crate::_src::host_array::HostArray::from_storage(
+        vec![rows, rows],
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(res) as CoreIrValue)
+}
+
+/// `jnp.corrcoef`: return Pearson product-moment correlation coefficients.
+pub fn corrcoef(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let c = cov(x, 1.0)?;
+    let c_arr = host_array(&c)?;
+    let n = c_arr.shape()[0];
+    let vals = storage_to_f64_vec(c_arr)?;
+    let diag: Vec<f64> = (0..n).map(|i| vals[i * n + i].sqrt()).collect();
+    let mut out = vec![0.0_f32; n * n];
+    for i in 0..n {
+        for j in 0..n {
+            out[i * n + j] = (vals[i * n + j] / (diag[i] * diag[j])) as f32;
+        }
+    }
+    let res = crate::_src::host_array::HostArray::from_storage(
+        vec![n, n],
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(res) as CoreIrValue)
+}
