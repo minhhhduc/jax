@@ -205,6 +205,118 @@ impl fmt::Display for DimTerm {
     }
 }
 
+/// Port of upstream `_DimExpr` polynomial: linear combination of [`DimTerm`]s with integer coefficients.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct DimPoly {
+    terms: BTreeMap<DimTerm, i64>,
+}
+
+impl DimPoly {
+    pub fn from_const(c: i64) -> Self {
+        let mut terms = BTreeMap::new();
+        if c != 0 {
+            terms.insert(DimTerm::one(), c);
+        }
+        Self { terms }
+    }
+
+    pub fn from_var(v: impl Into<String>) -> Self {
+        Self::from_term(DimTerm::from_var(v), 1)
+    }
+
+    pub fn from_term(term: DimTerm, coeff: i64) -> Self {
+        let mut terms = BTreeMap::new();
+        if coeff != 0 {
+            terms.insert(term, coeff);
+        }
+        Self { terms }
+    }
+
+    pub fn to_const(&self) -> Option<i64> {
+        if self.terms.is_empty() {
+            Some(0)
+        } else if self.terms.len() == 1 {
+            let (t, &c) = self.terms.iter().next().unwrap();
+            if t.is_constant() { Some(c) } else { None }
+        } else {
+            None
+        }
+    }
+
+    pub fn get_vars(&self) -> BTreeSet<String> {
+        self.terms.keys().flat_map(DimTerm::get_vars).collect()
+    }
+
+    pub fn add(&self, other: &Self) -> Self {
+        let mut terms = self.terms.clone();
+        for (t, &c) in &other.terms {
+            let entry = terms.entry(t.clone()).or_insert(0);
+            *entry += c;
+            if *entry == 0 {
+                terms.remove(t);
+            }
+        }
+        Self { terms }
+    }
+
+    pub fn neg(&self) -> Self {
+        Self {
+            terms: self.terms.iter().map(|(t, &c)| (t.clone(), -c)).collect(),
+        }
+    }
+
+    pub fn sub(&self, other: &Self) -> Self {
+        self.add(&other.neg())
+    }
+
+    pub fn mul(&self, other: &Self) -> Self {
+        let mut terms = BTreeMap::new();
+        for (t1, &c1) in &self.terms {
+            for (t2, &c2) in &other.terms {
+                let prod_term = t1.mul(t2);
+                let entry = terms.entry(prod_term.clone()).or_insert(0);
+                *entry += c1 * c2;
+                if *entry == 0 {
+                    terms.remove(&prod_term);
+                }
+            }
+        }
+        Self { terms }
+    }
+
+    pub fn evaluate(&self, env: &BTreeMap<String, usize>) -> Result<i64, CoreIrError> {
+        let mut acc = 0i64;
+        for (t, &c) in &self.terms {
+            let tv = t.evaluate(env)? as i64;
+            acc = acc
+                .checked_add(c.checked_mul(tv).ok_or_else(|| value_error("overflow evaluating DimPoly"))?)
+                .ok_or_else(|| value_error("overflow evaluating DimPoly"))?;
+        }
+        Ok(acc)
+    }
+}
+
+impl fmt::Display for DimPoly {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if self.terms.is_empty() {
+            return f.write_str("0");
+        }
+        let mut parts = Vec::new();
+        for (t, &c) in &self.terms {
+            if t.is_constant() {
+                parts.push(c.to_string());
+            } else if c == 1 {
+                parts.push(t.to_string());
+            } else if c == -1 {
+                parts.push(format!("-{t}"));
+            } else {
+                parts.push(format!("{c}*{t}"));
+            }
+        }
+        f.write_str(&parts.join(" + "))
+    }
+}
+
 /// One dimension in a polymorphic shape specification.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum DimExpr {

@@ -99,4 +99,15 @@ fn export_serialization_version_and_decision_helpers() {
     assert_eq!(prod.to_string(), "a^2*b");
     assert_eq!(prod.evaluate(&env).unwrap(), 147);
     assert_eq!(prod.get_vars().len(), 2);
+
+    use jax::_src::export::shape_poly::DimPoly;
+    let pa = DimPoly::from_var("a");
+    let pb = DimPoly::from_var("b");
+    let p_sum = pa.add(&pb);
+    let p_diff = pa.sub(&pb);
+    let p_sq = p_sum.mul(&p_diff); // a^2 - b^2
+    assert_eq!(p_sq.evaluate(&env).unwrap(), 49 - 9);
+    assert_eq!(DimPoly::from_const(5).to_const(), Some(5));
+    assert_eq!(pa.sub(&pa).to_const(), Some(0));
+    assert_eq!(pa.to_const(), None);
 }
