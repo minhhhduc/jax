@@ -21,3 +21,24 @@ pub fn top_k(operand: &[f64], k: usize) -> Result<(Vec<f64>, Vec<usize>), CoreIr
     let indices = pairs.iter().map(|&(i, _)| i).collect();
     Ok((values, indices))
 }
+
+/// Exact host implementation of `approx_max_k` (descending order).
+pub fn approx_max_k(operand: &[f64], k: usize) -> Result<(Vec<f64>, Vec<usize>), CoreIrError> {
+    top_k(operand, k)
+}
+
+/// Exact host implementation of `approx_min_k` (ascending order).
+pub fn approx_min_k(operand: &[f64], k: usize) -> Result<(Vec<f64>, Vec<usize>), CoreIrError> {
+    if k > operand.len() {
+        return Err(value_error(format!(
+            "k={k} is larger than operand length {}",
+            operand.len()
+        )));
+    }
+    let mut pairs: Vec<(usize, f64)> = operand.iter().copied().enumerate().collect();
+    pairs.sort_by(|a, b| a.1.total_cmp(&b.1).then_with(|| a.0.cmp(&b.0)));
+    pairs.truncate(k);
+    let values = pairs.iter().map(|&(_, v)| v).collect();
+    let indices = pairs.iter().map(|&(i, _)| i).collect();
+    Ok((values, indices))
+}
