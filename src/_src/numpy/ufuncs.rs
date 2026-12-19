@@ -172,3 +172,37 @@ pub fn logaddexp2(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreI
     let sum_exp = add(&exp2(&dx)?, &exp2(&dy)?)?;
     add(&m, &log2(&sum_exp)?)
 }
+
+/// `jnp.absolute` / `jnp.fabs`: element-wise absolute value.
+pub fn absolute(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    abs(x)
+}
+
+pub fn fabs(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    abs(x)
+}
+
+/// `jnp.log10`: base-10 logarithm (`log2(x) / log2(10)`).
+pub fn log10(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let denom = super::array_creation::full(
+        &[],
+        crate::_src::host_array::HostScalar::F32(10.0_f32.log2()),
+    )?;
+    divide(&log2(x)?, &denom)
+}
+
+/// `jnp.logical_xor`: element-wise boolean XOR.
+pub fn logical_xor(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let or_xy = logical_or(x, y)?;
+    let and_xy = logical_and(x, y)?;
+    logical_and(&or_xy, &logical_not(&and_xy)?)
+}
+
+/// `jnp.fmax` / `jnp.fmin` aliases delegating to `maximum` / `minimum`.
+pub fn fmax(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    maximum(x, y)
+}
+
+pub fn fmin(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    minimum(x, y)
+}
