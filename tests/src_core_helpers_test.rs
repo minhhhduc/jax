@@ -1,0 +1,55 @@
+use std::collections::BTreeMap;
+
+use jax::_src::avals::F32;
+use jax::_src::basearray::BaseArray;
+use jax::_src::cloud_tpu_init::{get_tpu_library_path, jax_force_tpu_init, running_in_cloud_tpu_vm};
+use jax::_src::earray::EArray;
+use jax::_src::lazy_loader::LazyModuleSpec;
+use jax::_src::tpu_info::{chip_version_from_device_kind, ChipVersion};
+use jax::_src::xla_metadata::{clear_xla_metadata, current_xla_metadata, set_xla_metadata};
+
+#[test]
+fn core_helpers_behave_as_expected() {
+    let ea = EArray::new(vec![2, 3], F32, vec![0.0_f32; 6]);
+    assert_eq!(ea.ndim(), 2);
+    assert_eq!(ea.size(), 6);
+    assert_eq!(ea.len(), Some(2));
+    assert!(!ea.is_empty());
+    assert_eq!(ea.dtype(), F32);
+
+    assert!(!running_in_cloud_tpu_vm());
+    let _ = jax_force_tpu_init();
+    let _ = get_tpu_library_path();
+
+    let spec = LazyModuleSpec::attach("jax.scipy", ["linalg", "fft"]);
+    assert_eq!(spec.dir(), &["linalg", "fft"]);
+    assert!(spec.contains("fft"));
+    assert!(!spec.contains("nope"));
+
+    let v5e = chip_version_from_device_kind("TPU v5e").unwrap();
+    assert_eq!(v5e, ChipVersion::TpuV5e);
+    assert!(v5e.is_lite());
+    assert!(!v5e.supports_megacore());
+    assert_eq!(v5e.num_physical_tensor_cores_per_chip(), 1);
+    assert_eq!(chip_version_from_device_kind("unknown"), None);
+
+    assert!(current_xla_metadata().is_none());
+    {
+        let mut updates = BTreeMap::new();
+        updates.insert("k".to_owned(), Some("v".to_owned()));
+        let _g = set_xla_metadata(updates);
+        assert_eq!(
+            current_xla_metadata().unwrap().val().get("k").map(String::as_str),
+            Some("v")
+        );
+        {
+            let _c = clear_xla_metadata();
+            assert!(current_xla_metadata().is_none());
+        }
+        assert_eq!(
+            current_xla_metadata().unwrap().val().get("k").map(String::as_str),
+            Some("v")
+        );
+    }
+    assert!(current_xla_metadata().is_none());
+}
