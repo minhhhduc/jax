@@ -24,6 +24,7 @@ pub mod r#ref;
 pub mod scipy;
 pub mod sharding;
 pub mod stages;
+pub mod tools;
 pub mod tree;
 pub mod tree_util;
 pub mod version;
