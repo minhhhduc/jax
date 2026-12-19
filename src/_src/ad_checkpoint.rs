@@ -520,7 +520,7 @@ fn remat_jvp_rule(
         Some(_) => prevent_cse_value,
         None => {
             let original = prevent_cse_value
-                .downcast_ref::<super::tree_util::PyTreeTuple>()
+                .downcast_ref::<super::tree_util::RustTreeTuple>()
                 .map(|tuple| tuple.0.clone())
                 .unwrap_or_default();
             let mut flags: Vec<CoreIrValue> = consts
@@ -533,7 +533,7 @@ fn remat_jvp_rule(
                     .iter()
                     .map(|_| Arc::new(true) as CoreIrValue),
             );
-            Arc::new(super::tree_util::PyTreeTuple(flags)) as CoreIrValue
+            Arc::new(super::tree_util::RustTreeTuple(flags)) as CoreIrValue
         }
     };
     let policy = param_remat_policy(params);
@@ -614,8 +614,8 @@ fn prevent_cse_equal(left: &CoreIrValue, right: &CoreIrValue) -> bool {
     match (left.downcast_ref::<bool>(), right.downcast_ref::<bool>()) {
         (Some(left), Some(right)) => left == right,
         _ => match (
-            left.downcast_ref::<super::tree_util::PyTreeTuple>(),
-            right.downcast_ref::<super::tree_util::PyTreeTuple>(),
+            left.downcast_ref::<super::tree_util::RustTreeTuple>(),
+            right.downcast_ref::<super::tree_util::RustTreeTuple>(),
         ) {
             (Some(left), Some(right)) => {
                 left.0.len() == right.0.len()
@@ -664,7 +664,7 @@ pub fn remat_partial_eval_custom_params_updater(
     }
     let params_staged = set_differentiated(&params_staged);
     let Some(flags) = prevent_cse_known
-        .downcast_ref::<super::tree_util::PyTreeTuple>()
+        .downcast_ref::<super::tree_util::RustTreeTuple>()
         .map(|tuple| tuple.0.clone())
     else {
         return Ok((params_known, params_staged));
@@ -683,11 +683,11 @@ pub fn remat_partial_eval_custom_params_updater(
     })?;
     let params_known = set_prevent_cse(
         &params_known,
-        Arc::new(super::tree_util::PyTreeTuple(known_flags)) as CoreIrValue,
+        Arc::new(super::tree_util::RustTreeTuple(known_flags)) as CoreIrValue,
     );
     let params_staged = set_prevent_cse(
         &params_staged,
-        Arc::new(super::tree_util::PyTreeTuple(staged_flags)) as CoreIrValue,
+        Arc::new(super::tree_util::RustTreeTuple(staged_flags)) as CoreIrValue,
     );
     Ok((params_known, params_staged))
 }
@@ -742,11 +742,11 @@ pub fn remat_dce(
     let prevent_cse = match read_prevent_cse_raw(&eqn.params()) {
         Some(value)
             if value
-                .downcast_ref::<super::tree_util::PyTreeTuple>()
+                .downcast_ref::<super::tree_util::RustTreeTuple>()
                 .is_some() =>
         {
             let flags = value
-                .downcast_ref::<super::tree_util::PyTreeTuple>()
+                .downcast_ref::<super::tree_util::RustTreeTuple>()
                 .unwrap()
                 .0
                 .clone();
@@ -755,7 +755,7 @@ pub fn remat_dce(
                 .zip(used_inputs.iter())
                 .filter_map(|(flag, used)| used.then_some(flag))
                 .collect();
-            Arc::new(super::tree_util::PyTreeTuple(filtered)) as CoreIrValue
+            Arc::new(super::tree_util::RustTreeTuple(filtered)) as CoreIrValue
         }
         Some(value) => value,
         None => Arc::new(true) as CoreIrValue,
@@ -861,7 +861,7 @@ fn remat_vmap_rule(
         Some(_) => prevent_cse_value,
         None => {
             let original = prevent_cse_value
-                .downcast_ref::<super::tree_util::PyTreeTuple>()
+                .downcast_ref::<super::tree_util::RustTreeTuple>()
                 .map(|tuple| tuple.0.clone())
                 .unwrap_or_default();
             let mut flags: Vec<CoreIrValue> = consts
@@ -869,7 +869,7 @@ fn remat_vmap_rule(
                 .map(|_| Arc::new(false) as CoreIrValue)
                 .collect();
             flags.extend(original);
-            Arc::new(super::tree_util::PyTreeTuple(flags)) as CoreIrValue
+            Arc::new(super::tree_util::RustTreeTuple(flags)) as CoreIrValue
         }
     };
     let policy = param_remat_policy(params);

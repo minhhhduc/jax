@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, Once};
 use num_bigint::BigInt;
 
 use super::core::{self, CoreIrValue, PySliceSpec, SourceError, SourceErrorClass};
-use super::tree_util::{self, PyTreeAuxValue, PyTreeValue, pytree_none};
+use super::tree_util::{self, RustTreeAuxValue, RustTreeValue, pytree_none};
 
 /// One slice bound: a static integer or a dynamic array value.
 #[derive(Clone, Debug)]
@@ -61,7 +61,7 @@ fn ensure_registered() {
         tree_util::register_pytree_node(
             TypeId::of::<Slice>(),
             "Slice",
-            Arc::new(|value: &PyTreeValue| {
+            Arc::new(|value: &RustTreeValue| {
                 let slice = (&**value as &dyn Any)
                     .downcast_ref::<Slice>()
                     .ok_or_else(|| {
@@ -72,7 +72,7 @@ fn ensure_registered() {
                     })?;
                 Ok(slice.tree_flatten())
             }),
-            Arc::new(|aux: &PyTreeAuxValue, children: Vec<PyTreeValue>| {
+            Arc::new(|aux: &RustTreeAuxValue, children: Vec<RustTreeValue>| {
                 let aux = aux.downcast_ref::<SliceAux>().ok_or_else(|| {
                     SourceError::new(
                         SourceErrorClass::TypeError,
@@ -80,7 +80,7 @@ fn ensure_registered() {
                     )
                 })?;
                 let slice = Slice::tree_unflatten(aux.clone(), children)?;
-                Ok(Arc::new(slice) as PyTreeValue)
+                Ok(Arc::new(slice) as RustTreeValue)
             }),
             None,
         )
@@ -116,8 +116,8 @@ impl Slice {
     }
 
     /// Source `tree_flatten`: static fields become `None` placeholders.
-    pub fn tree_flatten(&self) -> (Vec<PyTreeValue>, PyTreeAuxValue) {
-        let mut xs: Vec<PyTreeValue> = Vec::with_capacity(2);
+    pub fn tree_flatten(&self) -> (Vec<RustTreeValue>, RustTreeAuxValue) {
+        let mut xs: Vec<RustTreeValue> = Vec::with_capacity(2);
         let mut start_aux = None;
         let mut size_aux = None;
         match &self.start {
@@ -139,7 +139,7 @@ impl Slice {
             size: size_aux,
             stride: self.stride.clone(),
         };
-        (xs, PyTreeAuxValue::new(aux))
+        (xs, RustTreeAuxValue::new(aux))
     }
 
     /// Source `tree_unflatten`.

@@ -17,7 +17,7 @@ use unicode_general_category::{GeneralCategory, get_general_category};
 use super::core::{AbstractValueRef, CoreIrValue, SourceError, SourceErrorClass};
 use super::deprecations;
 use super::deprecations::python_repr;
-use super::tree_util::PyTreeAuxValue;
+use super::tree_util::RustTreeAuxValue;
 
 pub use jax_macros::property;
 
@@ -1055,7 +1055,7 @@ pub type TransformGenerator = Arc<
     dyn Fn(
             WrappedCallable,
             Option<WrappedStore>,
-            &[PyTreeAuxValue],
+            &[RustTreeAuxValue],
             &[CoreIrValue],
             &IndexMap<String, CoreIrValue>,
         ) -> Result<CoreIrValue, SourceError>
@@ -1076,8 +1076,8 @@ impl WrappedStore {
             Self::Store(s) => s.store(val),
             Self::EqualStore(s) => s.store_with(val, |old, new| {
                 let eq = match (
-                    (&**old as &dyn Any).downcast_ref::<PyTreeAuxValue>(),
-                    (&**new as &dyn Any).downcast_ref::<PyTreeAuxValue>(),
+                    (&**old as &dyn Any).downcast_ref::<RustTreeAuxValue>(),
+                    (&**new as &dyn Any).downcast_ref::<RustTreeAuxValue>(),
                 ) {
                     (Some(a), Some(b)) => a == b,
                     _ => Arc::ptr_eq(old, new),
@@ -1112,9 +1112,9 @@ pub struct WrappedFun {
     f_id: usize,
     f: WrappedCallable,
     f_transformed: WrappedCallable,
-    transforms: Vec<(usize, String, Vec<PyTreeAuxValue>)>,
+    transforms: Vec<(usize, String, Vec<RustTreeAuxValue>)>,
     stores: Vec<Option<WrappedStore>>,
-    params: Vec<(String, PyTreeAuxValue)>,
+    params: Vec<(String, RustTreeAuxValue)>,
     raw_params: IndexMap<String, CoreIrValue>,
     in_type: Option<Vec<AbstractValueRef>>,
     debug_info: DebugInfo,
@@ -1130,7 +1130,7 @@ impl WrappedFun {
         self.f_id
     }
 
-    pub fn transforms(&self) -> &[(usize, String, Vec<PyTreeAuxValue>)] {
+    pub fn transforms(&self) -> &[(usize, String, Vec<RustTreeAuxValue>)] {
         &self.transforms
     }
 
@@ -1138,7 +1138,7 @@ impl WrappedFun {
         &self.stores
     }
 
-    pub fn params(&self) -> &[(String, PyTreeAuxValue)] {
+    pub fn params(&self) -> &[(String, RustTreeAuxValue)] {
         &self.params
     }
 
@@ -1155,7 +1155,7 @@ impl WrappedFun {
         gen_id: usize,
         gen_name: impl Into<String>,
         gen_fn: TransformGenerator,
-        gen_static_args: Vec<PyTreeAuxValue>,
+        gen_static_args: Vec<RustTreeAuxValue>,
         out_store: Option<WrappedStore>,
     ) -> Self {
         let prev = Arc::clone(&self.f_transformed);
@@ -1276,7 +1276,7 @@ impl Hash for WrappedFun {
 pub fn wrap_init(
     name: impl Into<String>,
     f: WrappedCallable,
-    params: Option<IndexMap<String, (CoreIrValue, PyTreeAuxValue)>>,
+    params: Option<IndexMap<String, (CoreIrValue, RustTreeAuxValue)>>,
     debug_info: DebugInfo,
 ) -> WrappedFun {
     let name = name.into();
@@ -1284,7 +1284,7 @@ pub fn wrap_init(
     let mut sorted_params = Vec::new();
     let mut raw_params = IndexMap::new();
     if let Some(params) = params {
-        let mut entries: Vec<(String, (CoreIrValue, PyTreeAuxValue))> =
+        let mut entries: Vec<(String, (CoreIrValue, RustTreeAuxValue))> =
             params.into_iter().collect();
         entries.sort_by(|a, b| a.0.cmp(&b.0));
         for (k, (raw, aux)) in entries {
@@ -1348,7 +1348,7 @@ pub fn transformation2(
     gen_name: impl Into<String>,
     gen_fn: TransformGenerator,
     fun: &WrappedFun,
-    gen_static_args: Vec<PyTreeAuxValue>,
+    gen_static_args: Vec<RustTreeAuxValue>,
 ) -> WrappedFun {
     fun.wrap(gen_id, gen_name, gen_fn, gen_static_args, None)
 }
@@ -1360,7 +1360,7 @@ pub fn transformation_with_aux2(
     gen_name: impl Into<String>,
     gen_fn: TransformGenerator,
     fun: &WrappedFun,
-    gen_static_args: Vec<PyTreeAuxValue>,
+    gen_static_args: Vec<RustTreeAuxValue>,
     use_eq_store: bool,
     unk_names: bool,
 ) -> (WrappedFun, AuxOutThunk) {
@@ -1380,11 +1380,11 @@ pub fn transformation_with_aux2(
 
 #[derive(Clone, Eq, Hash, PartialEq)]
 struct WrappedCacheKey {
-    transforms: Vec<(usize, String, Vec<PyTreeAuxValue>)>,
-    params: Vec<(String, PyTreeAuxValue)>,
+    transforms: Vec<(usize, String, Vec<RustTreeAuxValue>)>,
+    params: Vec<(String, RustTreeAuxValue)>,
     in_type_ids: Option<Vec<usize>>,
-    args: Vec<PyTreeAuxValue>,
-    trace_context: PyTreeAuxValue,
+    args: Vec<RustTreeAuxValue>,
+    trace_context: RustTreeAuxValue,
 }
 
 type WrappedCacheEntry = (CoreIrValue, Vec<Option<WrappedStore>>);
@@ -1404,8 +1404,8 @@ impl WrappedFunCache {
     pub fn call_cached<F>(
         &self,
         fun: &WrappedFun,
-        args: Vec<PyTreeAuxValue>,
-        trace_context: PyTreeAuxValue,
+        args: Vec<RustTreeAuxValue>,
+        trace_context: RustTreeAuxValue,
         compute: F,
     ) -> Result<CoreIrValue, SourceError>
     where

@@ -11,7 +11,7 @@ use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, HostScalar};
 use crate::_src::lax::eval::eval_primitive_host;
 use crate::_src::lax::lax;
-use crate::_src::tree_util::{PyTreeTuple, PyTreeValue};
+use crate::_src::tree_util::{RustTreeTuple, RustTreeValue};
 use num_bigint::BigInt;
 
 pub(crate) fn shape_error(message: impl Into<String>) -> CoreIrError {
@@ -23,19 +23,19 @@ pub(crate) fn parameter(name: &str, value: CoreIrValue) -> (String, CoreIrValue)
 }
 
 pub(crate) fn int_tuple(values: &[usize]) -> CoreIrValue {
-    std::sync::Arc::new(PyTreeTuple(
+    std::sync::Arc::new(RustTreeTuple(
         values
             .iter()
-            .map(|value| std::sync::Arc::new(BigInt::from(*value)) as PyTreeValue)
+            .map(|value| std::sync::Arc::new(BigInt::from(*value)) as RustTreeValue)
             .collect(),
     ))
 }
 
 pub(crate) fn isize_tuple(values: &[isize]) -> CoreIrValue {
-    std::sync::Arc::new(PyTreeTuple(
+    std::sync::Arc::new(RustTreeTuple(
         values
             .iter()
-            .map(|value| std::sync::Arc::new(BigInt::from(*value)) as PyTreeValue)
+            .map(|value| std::sync::Arc::new(BigInt::from(*value)) as RustTreeValue)
             .collect(),
     ))
 }

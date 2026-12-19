@@ -566,7 +566,7 @@ pub fn value_as_aval(value: &CoreIrValue) -> Result<AbstractValueRef, CoreIrErro
 // Parameter-driven primitives (convert/bitcast/reshape/broadcast/transpose/rev)
 // ---------------------------------------------------------------------------
 
-use super::super::tree_util::{PyTreeList, PyTreeNone, PyTreeTuple};
+use super::super::tree_util::{RustTreeList, RustTreeNone, RustTreeTuple};
 
 /// Read one primitive parameter handle.
 fn read_param(params: &super::super::core::JaxprParams, key: &str) -> Option<CoreIrValue> {
@@ -621,13 +621,13 @@ pub fn param_ints(
         return Ok(None);
     };
     let any = &*value as &dyn std::any::Any;
-    if any.is::<PyTreeNone>() {
+    if any.is::<RustTreeNone>() {
         return Ok(None);
     }
     let items: Option<Vec<CoreIrValue>> = any
-        .downcast_ref::<PyTreeTuple>()
+        .downcast_ref::<RustTreeTuple>()
         .map(|tuple| tuple.0.clone())
-        .or_else(|| any.downcast_ref::<PyTreeList>().map(|list| list.0.clone()));
+        .or_else(|| any.downcast_ref::<RustTreeList>().map(|list| list.0.clone()));
     let Some(items) = items else {
         return Err(SourceError::new(
             super::super::core::SourceErrorClass::TypeError,
@@ -1336,13 +1336,13 @@ pub fn param_padding_config(
         return Ok(None);
     };
     let any = &*value as &dyn std::any::Any;
-    if any.is::<PyTreeNone>() {
+    if any.is::<RustTreeNone>() {
         return Ok(None);
     }
     let items = any
-        .downcast_ref::<PyTreeTuple>()
+        .downcast_ref::<RustTreeTuple>()
         .map(|tuple| tuple.0.clone())
-        .or_else(|| any.downcast_ref::<PyTreeList>().map(|list| list.0.clone()));
+        .or_else(|| any.downcast_ref::<RustTreeList>().map(|list| list.0.clone()));
     let Some(items) = items else {
         return Err(SourceError::new(
             super::super::core::SourceErrorClass::TypeError,
@@ -1353,11 +1353,11 @@ pub fn param_padding_config(
     for item in items {
         let item_any = &*item as &dyn std::any::Any;
         let triple = item_any
-            .downcast_ref::<PyTreeTuple>()
+            .downcast_ref::<RustTreeTuple>()
             .map(|tuple| tuple.0.clone())
             .or_else(|| {
                 item_any
-                    .downcast_ref::<PyTreeList>()
+                    .downcast_ref::<RustTreeList>()
                     .map(|list| list.0.clone())
             })
             .ok_or_else(|| {
@@ -1821,11 +1821,11 @@ pub fn reduce_p() -> &'static PrimitiveRef {
                 }
                 let refs: Vec<&AbstractValueRef> = avals.iter().collect();
                 let outs = reduce_abstract_eval(&refs, params).map_err(CoreIrError::Source)?;
-                let items: Vec<super::super::tree_util::PyTreeValue> = outs
+                let items: Vec<super::super::tree_util::RustTreeValue> = outs
                     .into_iter()
-                    .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::PyTreeValue)
+                    .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::RustTreeValue)
                     .collect();
-                Ok(std::sync::Arc::new(PyTreeTuple(items)) as CoreIrValue)
+                Ok(std::sync::Arc::new(RustTreeTuple(items)) as CoreIrValue)
             },
         ));
         PrimitiveRef::new(primitive)
@@ -1995,11 +1995,11 @@ pub fn split_p() -> &'static PrimitiveRef {
                 }
                 let refs: Vec<&AbstractValueRef> = avals.iter().collect();
                 let outs = split_abstract_eval(&refs, params).map_err(CoreIrError::Source)?;
-                let items: Vec<super::super::tree_util::PyTreeValue> = outs
+                let items: Vec<super::super::tree_util::RustTreeValue> = outs
                     .into_iter()
-                    .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::PyTreeValue)
+                    .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::RustTreeValue)
                     .collect();
-                Ok(std::sync::Arc::new(PyTreeTuple(items)) as CoreIrValue)
+                Ok(std::sync::Arc::new(RustTreeTuple(items)) as CoreIrValue)
             },
         ));
         PrimitiveRef::new(primitive)
@@ -2091,7 +2091,7 @@ fn host_params(
 }
 
 fn usizes(values: &[usize]) -> super::super::core::CoreIrValue {
-    Arc::new(super::super::tree_util::PyTreeTuple(
+    Arc::new(super::super::tree_util::RustTreeTuple(
         values
             .iter()
             .map(|value| {
@@ -2102,7 +2102,7 @@ fn usizes(values: &[usize]) -> super::super::core::CoreIrValue {
 }
 
 fn signed(values: &[isize]) -> super::super::core::CoreIrValue {
-    Arc::new(super::super::tree_util::PyTreeTuple(
+    Arc::new(super::super::tree_util::RustTreeTuple(
         values
             .iter()
             .map(|value| {
@@ -2355,10 +2355,10 @@ fn tuple_items(
     value: &super::super::core::CoreIrValue,
 ) -> Option<Vec<super::super::core::CoreIrValue>> {
     let any = &**value as &dyn Any;
-    any.downcast_ref::<super::super::tree_util::PyTreeTuple>()
+    any.downcast_ref::<super::super::tree_util::RustTreeTuple>()
         .map(|tuple| tuple.0.clone())
         .or_else(|| {
-            any.downcast_ref::<super::super::tree_util::PyTreeList>()
+            any.downcast_ref::<super::super::tree_util::RustTreeList>()
                 .map(|list| list.0.clone())
         })
 }
@@ -2618,12 +2618,12 @@ pub fn dot_general_p() -> &'static PrimitiveRef {
 
 fn dimension_numbers_value(dims: &DotDimensionNumbers) -> super::super::core::CoreIrValue {
     let pair = |lhs: &[usize], rhs: &[usize]| {
-        Arc::new(super::super::tree_util::PyTreeTuple(vec![
+        Arc::new(super::super::tree_util::RustTreeTuple(vec![
             usizes(lhs),
             usizes(rhs),
         ])) as super::super::core::CoreIrValue
     };
-    Arc::new(super::super::tree_util::PyTreeTuple(vec![
+    Arc::new(super::super::tree_util::RustTreeTuple(vec![
         pair(&dims.0.0, &dims.0.1),
         pair(&dims.1.0, &dims.1.1),
     ])) as super::super::core::CoreIrValue
@@ -2701,11 +2701,11 @@ pub fn pad(
     padding_value: &super::super::core::CoreIrValue,
     padding_config: &[(isize, isize, isize)],
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    let config = Arc::new(super::super::tree_util::PyTreeTuple(
+    let config = Arc::new(super::super::tree_util::RustTreeTuple(
         padding_config
             .iter()
             .map(|(low, high, interior)| {
-                Arc::new(super::super::tree_util::PyTreeTuple(vec![
+                Arc::new(super::super::tree_util::RustTreeTuple(vec![
                     Arc::new(BigInt::from(*low)) as super::super::core::CoreIrValue,
                     Arc::new(BigInt::from(*high)) as super::super::core::CoreIrValue,
                     Arc::new(BigInt::from(*interior)) as super::super::core::CoreIrValue,
@@ -2945,11 +2945,11 @@ pub fn sort_p() -> &'static PrimitiveRef {
                 }
                 let refs: Vec<&AbstractValueRef> = avals.iter().collect();
                 let outs = sort_abstract_eval(&refs, params).map_err(CoreIrError::Source)?;
-                let items: Vec<super::super::tree_util::PyTreeValue> = outs
+                let items: Vec<super::super::tree_util::RustTreeValue> = outs
                     .into_iter()
-                    .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::PyTreeValue)
+                    .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::RustTreeValue)
                     .collect();
-                Ok(std::sync::Arc::new(PyTreeTuple(items)) as CoreIrValue)
+                Ok(std::sync::Arc::new(RustTreeTuple(items)) as CoreIrValue)
             },
         ));
         PrimitiveRef::new(primitive)
@@ -3058,7 +3058,7 @@ pub fn gather(
     let params = host_params(vec![
         (
             "dimension_numbers",
-            Arc::new(super::super::tree_util::PyTreeTuple(vec![
+            Arc::new(super::super::tree_util::RustTreeTuple(vec![
                 usizes(&offsets),
                 usizes(&collapsed),
                 usizes(&start_map),
@@ -3249,7 +3249,7 @@ fn scatter_apply(
     let params = host_params(vec![
         (
             "dimension_numbers",
-            Arc::new(super::super::tree_util::PyTreeTuple(vec![
+            Arc::new(super::super::tree_util::RustTreeTuple(vec![
                 usizes(&dimension_numbers.update_window_dims),
                 usizes(&dimension_numbers.inserted_window_dims),
                 usizes(&dimension_numbers.scatter_dims_to_operand_dims),
@@ -3479,13 +3479,13 @@ pub fn cond(
     branches: &[super::super::core::Jaxpr],
 ) -> Result<Vec<super::super::core::CoreIrValue>, super::super::core::CoreIrError> {
     use super::super::core::CoreIrError;
-    let items: Vec<super::super::tree_util::PyTreeValue> = branches
+    let items: Vec<super::super::tree_util::RustTreeValue> = branches
         .iter()
-        .map(|jaxpr| Arc::new(jaxpr.clone()) as super::super::tree_util::PyTreeValue)
+        .map(|jaxpr| Arc::new(jaxpr.clone()) as super::super::tree_util::RustTreeValue)
         .collect();
     let params = host_params(vec![(
         "branches",
-        Arc::new(super::super::tree_util::PyTreeList(items)) as super::super::core::CoreIrValue,
+        Arc::new(super::super::tree_util::RustTreeList(items)) as super::super::core::CoreIrValue,
     )]);
     let index_value: super::super::core::CoreIrValue =
         Arc::new(crate::_src::host_array::HostArray::from_vec_i32(vec![
@@ -3597,11 +3597,11 @@ fn configure_variadic_abstract_eval(
     primitive.def_abstract_eval(std::sync::Arc::new(
         move |args: &[CoreIrValue], params: &super::super::core::JaxprParams| {
             let outs = rule(args, params).map_err(super::super::core::CoreIrError::Source)?;
-            let items: Vec<super::super::tree_util::PyTreeValue> = outs
+            let items: Vec<super::super::tree_util::RustTreeValue> = outs
                 .into_iter()
-                .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::PyTreeValue)
+                .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::RustTreeValue)
                 .collect();
-            Ok(std::sync::Arc::new(PyTreeTuple(items)) as CoreIrValue)
+            Ok(std::sync::Arc::new(RustTreeTuple(items)) as CoreIrValue)
         },
     ));
 }
@@ -3618,11 +3618,11 @@ pub fn reduce_window(
     base_dilation: &[usize],
     window_dilation: &[usize],
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
-    let padding_value: CoreIrValue = Arc::new(super::super::tree_util::PyTreeTuple(
+    let padding_value: CoreIrValue = Arc::new(super::super::tree_util::RustTreeTuple(
         padding
             .iter()
             .map(|&(low, high)| {
-                Arc::new(super::super::tree_util::PyTreeTuple(vec![
+                Arc::new(super::super::tree_util::RustTreeTuple(vec![
                     Arc::new(num_bigint::BigInt::from(low)) as CoreIrValue,
                     Arc::new(num_bigint::BigInt::from(high)) as CoreIrValue,
                     Arc::new(num_bigint::BigInt::from(0)) as CoreIrValue,
@@ -3690,11 +3690,11 @@ pub fn conv_general_dilated(
         Arc::new(spec.to_owned()) as super::super::core::CoreIrValue
     };
     let padding_value: super::super::core::CoreIrValue =
-        Arc::new(super::super::tree_util::PyTreeTuple(
+        Arc::new(super::super::tree_util::RustTreeTuple(
             padding
                 .iter()
                 .map(|&(low, high)| {
-                    Arc::new(super::super::tree_util::PyTreeTuple(vec![
+                    Arc::new(super::super::tree_util::RustTreeTuple(vec![
                         Arc::new(num_bigint::BigInt::from(low)) as super::super::core::CoreIrValue,
                         Arc::new(num_bigint::BigInt::from(high)) as super::super::core::CoreIrValue,
                         Arc::new(num_bigint::BigInt::from(0)) as super::super::core::CoreIrValue,

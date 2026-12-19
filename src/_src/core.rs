@@ -27,7 +27,7 @@ use super::effects::{
 };
 use super::linear_util::{DebugInfo, DebugInfoReplacement};
 use super::pretty_printer::{self as pp, Doc};
-use super::tree_util::{PyTreeAuxValue, PyTreeNone, PyTreeTuple};
+use super::tree_util::{RustTreeAuxValue, RustTreeNone, RustTreeTuple};
 pub use jax_macros::dataclass;
 
 /// An owned value passed through an abstract-value provider boundary.
@@ -818,7 +818,7 @@ pub trait ConcreteValueProvider {
 
 fn is_plain_none(value: &CoreIrValue) -> bool {
     let any = &**value as &dyn Any;
-    any.is::<PyTreeNone>() || any.is::<()>()
+    any.is::<RustTreeNone>() || any.is::<()>()
 }
 
 /// Source `to_concrete_value` with an explicit opaque-tracer provider.
@@ -7347,7 +7347,7 @@ fn param_value_str(value: &CoreIrValue) -> String {
     if let Some(number) = any.downcast_ref::<f64>() {
         return format_python_float(*number);
     }
-    if let Some(value) = any.downcast_ref::<PyTreeAuxValue>() {
+    if let Some(value) = any.downcast_ref::<RustTreeAuxValue>() {
         return value.repr_str();
     }
     "<value>".to_owned()
@@ -8244,7 +8244,7 @@ impl AbstractValue for ShapedArray {
         for (key, value) in kwargs {
             match key.as_str() {
                 "shape" => {
-                    let tuple = (&**value as &dyn Any).downcast_ref::<PyTreeTuple>();
+                    let tuple = (&**value as &dyn Any).downcast_ref::<RustTreeTuple>();
                     let items = tuple
                         .map(|tuple| tuple.0.clone())
                         .unwrap_or_else(|| vec![Arc::clone(value)]);
@@ -9432,7 +9432,7 @@ pub fn value_source_repr(value: &CoreIrValue) -> String {
     if let Some(number) = any.downcast_ref::<BigInt>() {
         return number.to_string();
     }
-    if let Some(value) = any.downcast_ref::<PyTreeAuxValue>() {
+    if let Some(value) = any.downcast_ref::<RustTreeAuxValue>() {
         return value.repr_str();
     }
     "<value>".to_owned()
