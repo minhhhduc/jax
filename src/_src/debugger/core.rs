@@ -3,8 +3,68 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+
 /// Registered debugger callback receiving a formatted breakpoint message.
 pub type DebuggerCallback = Arc<dyn Fn(&str) + Send + Sync>;
+
+/// Port of upstream `DebuggerFrame` metadata container.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DebuggerFrame {
+    pub filename: String,
+    pub code_context: String,
+    pub source: Vec<String>,
+    pub lineno: usize,
+    pub offset: Option<usize>,
+}
+
+/// Validates mutually exclusive breakpoint arguments matching upstream `breakpoint`.
+pub fn validate_breakpoint_args(ordered: bool, has_token: bool) -> Result<(), CoreIrError> {
+    if has_token && ordered {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "`ordered` and `token` are mutually exclusive arguments.",
+        )));
+    }
+    Ok(())
+}
+
+/// Registers a debugger rejecting duplicates with the exact upstream error message.
+pub fn try_register_debugger(
+    name: &str,
+    callback: DebuggerCallback,
+    priority: i32,
+) -> Result<(), CoreIrError> {
+    let mut guard = registry().lock().expect("debugger registry poisoned");
+    if guard.contains_key(name) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!("Debugger with name \"{name}\" already registered."),
+        )));
+    }
+    guard.insert(name.to_owned(), Entry { priority, callback });
+    Ok(())
+}
+
+/// Retrieves the requested backend or highest-priority debugger matching `get_debugger`.
+pub fn get_debugger(backend: Option<&str>) -> Result<DebuggerCallback, CoreIrError> {
+    let guard = registry().lock().expect("debugger registry poisoned");
+    if let Some(name) = backend
+        && let Some(entry) = guard.get(name)
+    {
+        return Ok(Arc::clone(&entry.callback));
+    }
+    guard
+        .values()
+        .max_by_key(|e| e.priority)
+        .map(|e| Arc::clone(&e.callback))
+        .ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                "No debuggers registered!",
+            ))
+        })
+}
 
 struct Entry {
     priority: i32,
