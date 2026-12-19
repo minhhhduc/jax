@@ -30,3 +30,10 @@ fn armijo_line_search_finds_descent_step() {
     let bad = line_search_armijo(f, g, &[2.0], &[1.0], 4.0, &[4.0], 1e-4, 20);
     assert!(bad.failed);
 }
+
+#[test]
+fn golden_section_finds_1d_minimum() {
+    use jax::scipy::optimize::line_search::golden_section_minimize;
+    let x_min = golden_section_minimize(|x| (x - 2.7).powi(2), 0.0, 5.0, 1e-8, 200);
+    assert!((x_min - 2.7).abs() < 1e-7);
+}
