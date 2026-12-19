@@ -59,6 +59,7 @@ pub mod lax_reference;
 pub mod layout;
 pub mod lazy_loader;
 pub mod lib;
+pub mod linalg_adapter;
 pub mod linear_util;
 pub mod literals;
 pub mod logging_config;
