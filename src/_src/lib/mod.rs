@@ -4,6 +4,9 @@
 //! integration frontier. This module owns only the pure version gate and
 //! deliberately does not discover or invent a native version.
 
+pub mod mosaic_gpu;
+pub mod triton;
+
 use std::error::Error;
 use std::fmt;
 

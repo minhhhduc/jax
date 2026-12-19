@@ -97,6 +97,7 @@ pub mod test_multiprocess;
 pub mod test_util;
 pub mod test_warning_util;
 pub mod thunky;
+pub mod tpu;
 pub mod tpu_custom_call;
 pub mod tpu_info;
 pub mod traceback_util;
