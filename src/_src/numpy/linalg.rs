@@ -371,3 +371,98 @@ fn matmul(lhs: &CoreIrValue, rhs: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
     out_shape.push(n);
     Ok(build(&product, &out_shape, left.dtype()))
 }
+
+/// `jnp.linalg.cholesky`: Cholesky decomposition delegating to `jax.scipy.linalg.cholesky`.
+pub fn cholesky(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    scipy_linalg::cholesky(a, true)
+}
+
+/// `jnp.linalg.qr`: QR factorization delegating to `jax.scipy.linalg.qr`.
+pub fn qr(a: &CoreIrValue, mode: &str) -> Result<(Option<CoreIrValue>, CoreIrValue), CoreIrError> {
+    let scipy_mode = match mode {
+        "reduced" => "economic",
+        "r" => "r",
+        "complete" => "full",
+        other => other,
+    };
+    scipy_linalg::qr(a, scipy_mode, false)
+}
+
+/// `jnp.linalg.svd`: Singular Value Decomposition delegating to `jax.scipy.linalg.svd`.
+pub fn svd(
+    a: &CoreIrValue,
+    full_matrices: bool,
+    compute_uv: bool,
+) -> Result<(Option<CoreIrValue>, CoreIrValue, Option<CoreIrValue>), CoreIrError> {
+    scipy_linalg::svd(a, full_matrices, compute_uv)
+}
+
+/// `jnp.linalg.eigh`: Eigenvalues and eigenvectors of a symmetric/Hermitian matrix.
+pub fn eigh(a: &CoreIrValue) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
+    scipy_linalg::eigh(a, None, true, false)
+}
+
+/// `jnp.linalg.eigvalsh`: Eigenvalues of a symmetric/Hermitian matrix.
+pub fn eigvalsh(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let (w, _) = scipy_linalg::eigh(a, None, true, true)?;
+    Ok(w)
+}
+
+/// `jnp.linalg.slogdet`: sign and natural logarithm of the determinant.
+pub fn slogdet(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let d = det(a)?;
+    let arr = host(&d)?;
+    let vals = float_values(arr);
+    let signs: Vec<f64> = vals
+        .iter()
+        .map(|&v| {
+            if v > 0.0 {
+                1.0
+            } else if v < 0.0 {
+                -1.0
+            } else {
+                0.0
+            }
+        })
+        .collect();
+    let logabs: Vec<f64> = vals.iter().map(|&v| v.abs().ln()).collect();
+    Ok((
+        build(&signs, arr.shape(), arr.dtype()),
+        build(&logabs, arr.shape(), arr.dtype()),
+    ))
+}
+
+/// `jnp.linalg.trace`: sum along diagonals of a 2-D array.
+pub fn trace(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    super::lax_numpy::trace(a)
+}
+
+/// `jnp.linalg.diagonal`: return specified diagonals of a 2-D array.
+pub fn diagonal(a: &CoreIrValue, offset: isize) -> Result<CoreIrValue, CoreIrError> {
+    super::lax_numpy::diag(a, offset)
+}
+
+/// `jnp.linalg.matrix_transpose`: transpose the last two axes.
+pub fn matrix_transpose(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    super::lax_numpy::matrix_transpose(a)
+}
+
+/// `jnp.linalg.cross`: cross product of two 3-D vectors.
+pub fn cross(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    super::lax_numpy::cross(a, b)
+}
+
+/// `jnp.linalg.outer`: outer product of two 1-D vectors.
+pub fn outer(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    super::tensor_contractions::outer(a, b)
+}
+
+/// `jnp.linalg.vecdot`: vector dot product along the last axis.
+pub fn vecdot(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    super::tensor_contractions::inner(a, b)
+}
+
+/// `jnp.linalg.matmul_`: matrix product of two 2-D arrays.
+pub fn matmul_(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    super::tensor_contractions::matmul(a, b)
+}

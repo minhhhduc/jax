@@ -90,3 +90,25 @@ pub fn kron(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError
         _ => Err(shape_error("kron currently supports 1-D or 2-D operands")),
     }
 }
+
+/// `jnp.tensordot`: compute tensor dot product along specified axes.
+pub fn tensordot(
+    a: &CoreIrValue,
+    b: &CoreIrValue,
+    axes_a: &[usize],
+    axes_b: &[usize],
+) -> Result<CoreIrValue, CoreIrError> {
+    if axes_a.len() != axes_b.len() {
+        return Err(shape_error("tensordot axes lists must have equal length"));
+    }
+    crate::_src::lax::lax::dot_general(
+        a,
+        b,
+        &((axes_a.to_vec(), axes_b.to_vec()), (vec![], vec![])),
+    )
+}
+
+/// `jnp.vecdot`: vector dot product along the last axes of `a` and `b`.
+pub fn vecdot(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    inner(a, b)
+}

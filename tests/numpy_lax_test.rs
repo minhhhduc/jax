@@ -979,3 +979,49 @@ fn batch_setops_stats_signal_and_grid() {
     let cc = lax_numpy::corrcoef(&cm).unwrap();
     close(&f32_data(&cc), &[1.0, 1.0, 1.0, 1.0]);
 }
+
+#[test]
+fn batch_linalg_and_tensor_contractions() {
+    use jax::_src::numpy::{linalg, tensor_contractions};
+
+    let spd = arr(&[2, 2], vec![4.0, 2.0, 2.0, 3.0]);
+    let l = linalg::cholesky(&spd).unwrap();
+    assert_eq!(host(&l).shape(), &[2, 2]);
+    let (q, r) = linalg::qr(&spd, "reduced").unwrap();
+    assert!(q.is_some());
+    assert_eq!(host(&r).shape(), &[2, 2]);
+    let (u, s, vt) = linalg::svd(&spd, false, true).unwrap();
+    assert!(u.is_some() && vt.is_some());
+    assert_eq!(host(&s).shape(), &[2]);
+    let (w, v) = linalg::eigh(&spd).unwrap();
+    assert_eq!(host(&w).shape(), &[2]);
+    assert!(v.is_some());
+    let w_only = linalg::eigvalsh(&spd).unwrap();
+    assert_eq!(host(&w_only).shape(), &[2]);
+    let (sign, logabs) = linalg::slogdet(&spd).unwrap();
+    close(&f32_data(&sign), &[1.0]);
+    close(&f32_data(&logabs), &[8.0_f32.ln()]);
+    close(&f32_data(&linalg::trace(&spd).unwrap()), &[7.0]);
+    close(&f32_data(&linalg::diagonal(&spd, 0).unwrap()), &[4.0, 3.0]);
+    close(&f32_data(&linalg::matrix_transpose(&arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0])).unwrap()), &[1.0, 3.0, 2.0, 4.0]);
+    close(
+        &f32_data(&linalg::cross(&arr(&[3], vec![1.0, 0.0, 0.0]), &arr(&[3], vec![0.0, 1.0, 0.0])).unwrap()),
+        &[0.0, 0.0, 1.0],
+    );
+    close(
+        &f32_data(&linalg::outer(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![3.0, 4.0])).unwrap()),
+        &[3.0, 4.0, 6.0, 8.0],
+    );
+    close(
+        &f32_data(&linalg::vecdot(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![3.0, 4.0])).unwrap()),
+        &[11.0],
+    );
+    close(
+        &f32_data(&tensor_contractions::tensordot(&arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]), &arr(&[2, 2], vec![1.0, 0.0, 0.0, 1.0]), &[1], &[0]).unwrap()),
+        &[1.0, 2.0, 3.0, 4.0],
+    );
+    close(
+        &f32_data(&tensor_contractions::vecdot(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![3.0, 4.0])).unwrap()),
+        &[11.0],
+    );
+}
