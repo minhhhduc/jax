@@ -477,6 +477,123 @@ pub fn standardize(x: &CoreIrValue, epsilon: f64) -> Result<CoreIrValue, SourceE
     Ok(std::sync::Arc::new(arr) as CoreIrValue)
 }
 
+/// Upstream `_get_causal_mask`: boolean lower-triangular mask of shape `[t, s]`.
+pub fn get_causal_mask(t: usize, s: usize) -> Vec<bool> {
+    let mut mask = Vec::with_capacity(t * s);
+    for i in 0..t {
+        for j in 0..s {
+            mask.push(i >= j);
+        }
+    }
+    mask
+}
+
+/// `jax.nn.dot_product_attention`: scaled dot-product attention for 2-D `[T, D]` / `[S, D]` host arrays.
+pub fn dot_product_attention(
+    query: &CoreIrValue,
+    key: &CoreIrValue,
+    value: &CoreIrValue,
+    is_causal: bool,
+    scale: Option<f64>,
+) -> Result<CoreIrValue, SourceError> {
+    use crate::_src::host_array::{HostArray, HostStorage, num_to_f64, storage_to_nums};
+    fn as_host(v: &CoreIrValue) -> Result<&crate::_src::host_array::HostArray, SourceError> {
+        (&**v as &dyn std::any::Any)
+            .downcast_ref::<crate::_src::host_array::HostArray>()
+            .ok_or_else(|| {
+                SourceError::new(
+                    crate::_src::core::SourceErrorClass::TypeError,
+                    "expected a host array",
+                )
+            })
+    }
+    let q = as_host(query)?;
+    let k = as_host(key)?;
+    let v = as_host(value)?;
+    let (t, d) = match q.shape() {
+        [t, d] => (*t, *d),
+        other => {
+            return Err(SourceError::new(
+                crate::_src::core::SourceErrorClass::ValueError,
+                format!("dot_product_attention expects 2-D query, got {other:?}"),
+            ));
+        }
+    };
+    let (s, dk) = match k.shape() {
+        [s, dk] => (*s, *dk),
+        other => {
+            return Err(SourceError::new(
+                crate::_src::core::SourceErrorClass::ValueError,
+                format!("dot_product_attention expects 2-D key, got {other:?}"),
+            ));
+        }
+    };
+    let (sv, dv) = match v.shape() {
+        [sv, dv] => (*sv, *dv),
+        other => {
+            return Err(SourceError::new(
+                crate::_src::core::SourceErrorClass::ValueError,
+                format!("dot_product_attention expects 2-D value, got {other:?}"),
+            ));
+        }
+    };
+    if d != dk || s != sv {
+        return Err(SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            "dot_product_attention shape mismatch between query/key/value",
+        ));
+    }
+    let qv: Vec<f64> = storage_to_nums(q.storage()).into_iter().map(num_to_f64).collect();
+    let kv: Vec<f64> = storage_to_nums(k.storage()).into_iter().map(num_to_f64).collect();
+    let vv: Vec<f64> = storage_to_nums(v.storage()).into_iter().map(num_to_f64).collect();
+    let sc = scale.unwrap_or_else(|| 1.0 / (d.max(1) as f64).sqrt());
+
+    // Delegate Q @ K^T and P @ V matrix multiplications to `faer`.
+    let q_mat = faer::Mat::<f64>::from_fn(t, d, |i, m| qv[i * d + m]);
+    let kt_mat = faer::Mat::<f64>::from_fn(d, s, |m, j| kv[j * d + m]);
+    let v_mat = faer::Mat::<f64>::from_fn(s, dv, |j, m| vv[j * dv + m]);
+    let scores = (&q_mat * &kt_mat) * faer::Scale(sc);
+    let mut probs_norm = faer::Mat::<f64>::zeros(t, s);
+    for i in 0..t {
+        let mut max_l = f64::NEG_INFINITY;
+        for j in 0..s {
+            if !(is_causal && j > i) {
+                let val = scores[(i, j)];
+                if val > max_l {
+                    max_l = val;
+                }
+            }
+        }
+        let mut denom = 0.0;
+        for j in 0..s {
+            if !(is_causal && j > i) {
+                let w = (scores[(i, j)] - max_l).exp();
+                probs_norm[(i, j)] = w;
+                denom += w;
+            }
+        }
+        if denom > 0.0 {
+            for j in 0..s {
+                probs_norm[(i, j)] /= denom;
+            }
+        }
+    }
+    let out_mat = &probs_norm * &v_mat;
+    let mut out = Vec::with_capacity(t * dv);
+    for i in 0..t {
+        for m in 0..dv {
+            out.push(out_mat[(i, m)] as f32);
+        }
+    }
+    let arr = HostArray::from_storage(vec![t, dv], HostStorage::F32(out)).map_err(|e| {
+        SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            e.to_string(),
+        )
+    })?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
 fn source_error(error: crate::_src::core::CoreIrError) -> SourceError {
     match error {
         crate::_src::core::CoreIrError::Source(error) => error,

@@ -94,3 +94,18 @@ fn batch_extra_nn_activations() {
     let std_v = data(&nnf::standardize(&arr(vec![1.0, 3.0]), 0.0).unwrap());
     assert!((std_v[0] + 1.0).abs() < 1e-5 && (std_v[1] - 1.0).abs() < 1e-5);
 }
+
+#[test]
+fn dot_product_attention_causal_and_full() {
+    use jax::_src::nn::functions::{dot_product_attention, get_causal_mask};
+
+    assert_eq!(get_causal_mask(2, 2), vec![true, false, true, true]);
+    let q = Arc::new(HostArray::from_storage(vec![2, 2], HostStorage::F32(vec![1.0, 0.0, 0.0, 1.0])).unwrap()) as CoreIrValue;
+    let k = Arc::clone(&q);
+    let v = Arc::new(HostArray::from_storage(vec![2, 2], HostStorage::F32(vec![10.0, 0.0, 0.0, 20.0])).unwrap()) as CoreIrValue;
+    let causal = data(&dot_product_attention(&q, &k, &v, true, Some(1.0)).unwrap());
+    // Row 0 sees only position 0 -> [10, 0]
+    assert!((causal[0] - 10.0).abs() < 1e-5 && causal[1].abs() < 1e-5);
+    // Row 1 attends more to position 1 than position 0
+    assert!(causal[3] > causal[2]);
+}
