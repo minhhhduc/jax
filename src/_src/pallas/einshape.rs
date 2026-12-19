@@ -170,11 +170,244 @@ pub fn get_einshape_dims(
                 }
                 dim_sizes.insert(unknown[0], shape_val / known_product);
             } else {
+                let group_repr: Vec<String> = group
+                    .iter()
+                    .map(|name| format!("'{name}'"))
+                    .collect();
+                let unknown_repr: Vec<String> = unknown
+                    .iter()
+                    .map(|name| format!("'{name}'"))
+                    .collect();
                 return Err(value_error(format!(
-                    "Multiple unknown dimensions {unknown:?} in group {group:?}"
+                    "Ambiguous split for [{}] with size {shape_val}. Unknowns: [{}]. Provide \
+                     sizes via kwargs.",
+                    group_repr.join(", "),
+                    unknown_repr.join(", ")
                 )));
             }
         }
     }
     Ok(dim_sizes)
+}
+
+fn format_groups(groups: &[Vec<char>]) -> String {
+    let inner: Vec<String> = groups
+        .iter()
+        .map(|group| {
+            let names: Vec<String> = group
+                .iter()
+                .map(|name| format!("'{name}'"))
+                .collect();
+            format!("[{}]", names.join(", "))
+        })
+        .collect();
+    format!("[{}]", inner.join(", "))
+}
+
+fn format_shape_usize(shape: &[usize]) -> String {
+    let items: Vec<String> = shape.iter().map(ToString::to_string).collect();
+    if items.len() == 1 {
+        format!("({},)", items[0])
+    } else {
+        format!("({})", items.join(", "))
+    }
+}
+
+/// Source `get_einshape_transforms`: parse an equation into split/transpose/
+/// merge transforms for `input_shape`.
+pub fn get_einshape_transforms(
+    equation: &str,
+    input_shape: &[usize],
+    sizes: &BTreeMap<char, usize>,
+) -> Result<Vec<Transform>, CoreIrError> {
+    let (lhs, rhs) = parse_equation(equation)?;
+    if lhs.len() != input_shape.len() {
+        return Err(value_error(format!(
+            "Equation LHS has {} groups but input has {} dims. LHS: {}, Input shape: {}",
+            lhs.len(),
+            input_shape.len(),
+            format_groups(&lhs),
+            format_shape_usize(input_shape)
+        )));
+    }
+    let mut dim_sizes = get_einshape_dims(&lhs, input_shape, sizes)?;
+    let flat_rhs: Vec<char> = rhs.iter().flatten().copied().collect();
+    for name in flat_rhs {
+        if !dim_sizes.contains_key(&name) {
+            match sizes.get(&name) {
+                Some(size) => {
+                    dim_sizes.insert(name, *size);
+                }
+                None => {
+                    return Err(value_error(format!("Unknown dimension {name} in RHS")));
+                }
+            }
+        }
+    }
+    let mut ops: Vec<Transform> = Vec::new();
+    // 1. Decompose LHS.
+    let mut current_idx = 0usize;
+    for group in &lhs {
+        if group.len() > 1 {
+            let atomic_sizes: Vec<usize> = group
+                .iter()
+                .map(|name| dim_sizes[name])
+                .collect();
+            ops.push(Transform::Split(SplitDims {
+                index: current_idx,
+                sizes: atomic_sizes,
+            }));
+            current_idx += group.len();
+        } else {
+            current_idx += 1;
+        }
+    }
+    // 2. Transpose.
+    let lhs_atomic: Vec<char> = lhs.iter().flatten().copied().collect();
+    let rhs_atomic: Vec<char> = rhs.iter().flatten().copied().collect();
+    let lhs_set: std::collections::BTreeSet<char> = lhs_atomic.iter().copied().collect();
+    let rhs_set: std::collections::BTreeSet<char> = rhs_atomic.iter().copied().collect();
+    if lhs_set != rhs_set {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "Only reordering/splitting/merging supported (no broadcast yet).",
+        )));
+    }
+    if lhs_atomic != rhs_atomic {
+        let permutation: Vec<usize> = rhs_atomic
+            .iter()
+            .map(|name| {
+                lhs_atomic
+                    .iter()
+                    .position(|candidate| candidate == name)
+                    .expect("names match by set equality")
+            })
+            .collect();
+        ops.push(Transform::Transpose(Transpose { permutation }));
+    }
+    // 3. Compose RHS.
+    let mut current_idx = 0usize;
+    for group in &rhs {
+        if group.len() > 1 {
+            ops.push(Transform::Merge(MergeDims {
+                index: current_idx,
+                count: group.len(),
+            }));
+            current_idx += 1;
+        } else {
+            current_idx += 1;
+        }
+    }
+    Ok(ops)
+}
+
+fn host_shape(value: &crate::_src::core::CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
+    crate::_src::lax::eval::value_as_host_array(value)
+        .map(|array| array.shape().to_vec())
+}
+
+/// Source `_einshape`: reshape and transpose according to the equation.
+pub fn einshape(
+    equation: &str,
+    value: &crate::_src::core::CoreIrValue,
+    sizes: &BTreeMap<char, usize>,
+) -> Result<crate::_src::core::CoreIrValue, CoreIrError> {
+    let transforms = get_einshape_transforms(equation, &host_shape(value)?, sizes)?;
+    let mut value = value.clone();
+    for transform in transforms {
+        match transform {
+            Transform::Split(split) => {
+                let new_shape = split.transform_shape(&host_shape(&value)?);
+                let sizes: Vec<isize> = new_shape.iter().map(|&dim| dim as isize).collect();
+                value = crate::_src::lax::lax::reshape(&value, &sizes)?;
+            }
+            Transform::Merge(merge) => {
+                let new_shape = merge.transform_shape(&host_shape(&value)?);
+                let sizes: Vec<isize> = new_shape.iter().map(|&dim| dim as isize).collect();
+                value = crate::_src::lax::lax::reshape(&value, &sizes)?;
+            }
+            Transform::Transpose(transpose) => {
+                value = crate::_src::lax::lax::transpose(&value, &transpose.permutation)?;
+            }
+        }
+    }
+    Ok(value)
+}
+
+/// Source `_einshape_lo_abstract_eval`: the output aval of `einshape_lo`.
+pub fn einshape_lo_abstract_eval(
+    x_aval: &crate::_src::core::AbstractValueRef,
+    equation: &str,
+    sizes: &BTreeMap<char, usize>,
+) -> Result<crate::_src::core::AbstractValueRef, CoreIrError> {
+    let comparison = x_aval.comparison().ok_or_else(|| {
+        value_error("einshape_lo requires a shaped operand")
+    })?;
+    let input_shape: Vec<usize> = comparison
+        .shape
+        .iter()
+        .map(|dim| dim.to_string().parse::<usize>().unwrap_or(0))
+        .collect();
+    let transforms = get_einshape_transforms(equation, &input_shape, sizes)?;
+    let mut shape = input_shape;
+    for transform in &transforms {
+        shape = transform.transform_shape(&shape);
+    }
+    Ok(crate::_src::core::AbstractValueRef::new(
+        crate::_src::core::ShapedArray::new(
+            shape
+                .iter()
+                .map(|&dim| num_bigint::BigInt::from(dim))
+                .collect(),
+            comparison.dtype,
+            comparison.weak_type,
+        ),
+    ))
+}
+
+/// Source `einshape_lo_p`.
+pub fn einshape_lo_p() -> &'static crate::_src::core::PrimitiveRef {
+    static EINSHAPE_LO_P: std::sync::LazyLock<crate::_src::core::PrimitiveRef> =
+        std::sync::LazyLock::new(|| {
+            let primitive = crate::_src::core::Primitive::new("einshape_lo");
+            crate::_src::lax::lax::register_param_abstract_eval(&primitive, |avals, params| {
+                let x_aval = avals.first().ok_or_else(|| {
+                    SourceError::new(
+                        SourceErrorClass::TypeError,
+                        "einshape_lo requires one operand",
+                    )
+                })?;
+                let equation = params
+                    .read()
+                    .expect("JaxprParams lock poisoned")
+                    .get("equation")
+                    .and_then(|value| {
+                        (&**value as &dyn std::any::Any)
+                            .downcast_ref::<String>()
+                            .cloned()
+                    })
+                    .ok_or_else(|| {
+                        SourceError::new(
+                            SourceErrorClass::TypeError,
+                            "einshape_lo requires an equation",
+                        )
+                    })?;
+                let sizes: BTreeMap<char, usize> = params
+                    .read()
+                    .expect("JaxprParams lock poisoned")
+                    .get("sizes")
+                    .and_then(|value| {
+                        (&**value as &dyn std::any::Any)
+                            .downcast_ref::<BTreeMap<char, usize>>()
+                            .cloned()
+                    })
+                    .unwrap_or_default();
+                einshape_lo_abstract_eval(x_aval, &equation, &sizes).map_err(|error| match error {
+                    CoreIrError::Source(error) => error,
+                    other => SourceError::new(SourceErrorClass::TypeError, other.to_string()),
+                })
+            });
+            crate::_src::core::PrimitiveRef::new(primitive)
+        });
+    &EINSHAPE_LO_P
 }
