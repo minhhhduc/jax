@@ -2,7 +2,8 @@
 
 use jax::_src::pallas::einshape::validate_einshape_spec;
 use jax::_src::pallas::helpers::{align_down, align_up, is_power_of_2, prod_usize};
-use jax::_src::pallas::hlo_interpreter::{eval_hlo_binary, eval_hlo_unary, HloOp};
+use jax::_src::dtypes::DType;
+use jax::_src::pallas::hlo_interpreter::{LogicalDType, get_next_indices, logical_to_interpret_mode_dtype};
 use jax::_src::random::philox2x32::philox_2x32;
 use jax::_src::random::philox4x32::philox_4x32;
 use jax::_src::random::rbg::{rbg_uniform_f64, PrngKey};
@@ -35,8 +36,13 @@ fn pallas_helpers_einshape_and_hlo_interpreter() {
     assert!(validate_einshape_spec("invalid").is_err());
 
     assert_eq!(
-        eval_hlo_binary(HloOp::Add, &[1.0, 2.0], &[3.0, 4.0]).unwrap(),
-        vec![4.0, 6.0]
+        logical_to_interpret_mode_dtype(LogicalDType::Semaphore),
+        DType::Int16
     );
-    assert_eq!(eval_hlo_unary(HloOp::Neg, &[1.0, -2.0]).unwrap(), vec![-1.0, 2.0]);
+    assert_eq!(
+        logical_to_interpret_mode_dtype(LogicalDType::Builtin(DType::Float32)),
+        DType::Float32
+    );
+    assert_eq!(get_next_indices(&[2, 2], &[0, 1]), vec![1, 0]);
+    assert_eq!(get_next_indices(&[2, 2], &[1, 1]), vec![0, 0]);
 }
