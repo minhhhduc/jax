@@ -997,3 +997,20 @@ fn pallas_batch14_block_spec_and_primitives() {
     assert!(check_ref_is_abstract_ref(true, "x", "Ref").is_ok());
     assert!(check_ref_is_abstract_ref(false, "x", "ShapedArray").is_err());
 }
+
+#[test]
+fn pallas_batch15_mosaic_prefetch() {
+    use jax::_src::pallas::mosaic::prefetch::{
+        compute_buffer_shape, needs_semaphore, should_await_prefetch,
+    };
+
+    assert_eq!(compute_buffer_shape(&[16, 32], &[8, 8], 2, true, false), vec![16, 32]);
+    assert_eq!(compute_buffer_shape(&[64], &[16], 3, false, false), vec![48]);
+    assert_eq!(compute_buffer_shape(&[64], &[16], 3, false, true), vec![3, 16]);
+    assert_eq!(compute_buffer_shape(&[64, 64], &[16, 16], 2, false, false), vec![2, 16, 16]);
+    assert!(!needs_semaphore(true, false, 2));
+    assert!(!needs_semaphore(false, true, 0));
+    assert!(needs_semaphore(false, true, 1));
+    assert!(should_await_prefetch(1, false));
+    assert!(!should_await_prefetch(1, true));
+}
