@@ -1034,3 +1034,24 @@ fn pallas_batch16_tpu_interpret_mode_state() {
     assert_eq!(seen, Some(p));
     assert!(current_tpu_interpret_mode().is_none());
 }
+
+#[test]
+fn experimental_xla_metadata_and_random_source() {
+    use jax::experimental::random::StatefulRng;
+    use jax::experimental::xla_metadata::must_fuse_kwargs;
+
+    let kw = must_fuse_kwargs("blk0", Some(2), Some(&[4, 8]), Some(&[2, 2]), Some(128), None).unwrap();
+    assert_eq!(kw.get("MUST_FUSE").map(String::as_str), Some("blk0"));
+    assert_eq!(kw.get("buffering_level").map(String::as_str), Some("2"));
+    assert_eq!(kw.get("kernel_window_bounds").map(String::as_str), Some("4,8"));
+    assert_eq!(kw.get("output_window_bounds").map(String::as_str), Some("2,2"));
+    assert_eq!(kw.get("scoped_vmem_limit_kib").map(String::as_str), Some("128"));
+    assert!(must_fuse_kwargs("blk0", Some(2), None, None, None, Some(7)).is_err());
+    let kw_int = must_fuse_kwargs("blk1", None, None, None, None, Some(7)).unwrap();
+    assert_eq!(kw_int.get("integer").map(String::as_str), Some("7"));
+
+    let mut rng = StatefulRng::new(42);
+    let k1 = rng.next_key();
+    let k2 = rng.next_key();
+    assert_ne!(k1, k2);
+}
