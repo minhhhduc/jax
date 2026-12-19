@@ -975,3 +975,25 @@ fn pallas_batch13_gpu_interpret_validators() {
     assert!(validate_grid_and_cluster_dims(&[2, 4], 1, &[2, 4], &[], 1).is_err());
     assert!(validate_grid_and_cluster_dims(&[2, 4], 0, &[2, 2], &[], 1).is_err());
 }
+
+#[test]
+fn pallas_batch14_block_spec_and_primitives() {
+    use jax::_src::pallas::{
+        fuser::block_spec::{BlockIndexTransform, STATEFUL_PRIMITIVES},
+        mosaic::primitives::{repeat_reps, BITCAST_PRIMITIVE_NAME},
+        mosaic_gpu::primitives::{check_ref_is_abstract_ref, WARPGROUP_SIZE, WARP_SIZE},
+    };
+
+    assert_eq!(STATEFUL_PRIMITIVES, ["dynamic_update_slice"]);
+    let bit = BlockIndexTransform { block_shape: Some(vec![Some(8), None]), memory_space: None };
+    assert!(bit.block_shape.is_some());
+
+    assert_eq!(BITCAST_PRIMITIVE_NAME, "bitcast");
+    assert_eq!(repeat_reps(3, 4, -1).unwrap(), vec![1, 1, 4]);
+    assert!(repeat_reps(2, 3, 5).is_err());
+
+    assert_eq!(WARP_SIZE, 32);
+    assert_eq!(WARPGROUP_SIZE, 128);
+    assert!(check_ref_is_abstract_ref(true, "x", "Ref").is_ok());
+    assert!(check_ref_is_abstract_ref(false, "x", "ShapedArray").is_err());
+}
