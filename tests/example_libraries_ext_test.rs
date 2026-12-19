@@ -22,3 +22,23 @@ fn optimizers_and_stax_extensions_work() {
     assert_eq!(max_pool_1d(&[1.0, 5.0, 2.0, 4.0], 2, 2), vec![5.0, 4.0]);
     assert_eq!(avg_pool_1d(&[1.0, 5.0, 2.0, 4.0], 2, 2), vec![3.0, 3.0]);
 }
+
+#[test]
+fn stax_2d_and_losses_work() {
+    use jax::example_libraries::stax::{
+        avg_pool_2d, binary_cross_entropy_with_logits, conv2d_valid, max_pool_2d,
+        softmax_cross_entropy,
+    };
+    let img = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
+    let k = vec![1.0, 0.0, 0.0, 1.0];
+    assert_eq!(conv2d_valid(&img, (3, 3), &k, (2, 2)).unwrap(), vec![6.0, 8.0, 12.0, 14.0]);
+
+    let m = vec![1.0, 3.0, 2.0, 4.0];
+    assert_eq!(max_pool_2d(&m, (2, 2), (2, 2), (2, 2)), vec![4.0]);
+    assert_eq!(avg_pool_2d(&m, (2, 2), (2, 2), (2, 2)), vec![2.5]);
+
+    let ce = softmax_cross_entropy(&[0.0, 0.0], &[1.0, 0.0]).unwrap();
+    assert!((ce - 2.0_f64.ln()).abs() < 1e-12);
+    let bce = binary_cross_entropy_with_logits(&[0.0], &[1.0]).unwrap();
+    assert!((bce - 2.0_f64.ln()).abs() < 1e-12);
+}

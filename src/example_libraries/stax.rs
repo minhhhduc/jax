@@ -140,3 +140,127 @@ pub fn avg_pool_1d(inputs: &[f64], window: usize, stride: usize) -> Vec<f64> {
     }
     out
 }
+
+/// Single-channel 2-D valid cross-correlation on row-major `[h, w]` input and `[kh, kw]` kernel.
+pub fn conv2d_valid(
+    input: &[f64],
+    in_shape: (usize, usize),
+    kernel: &[f64],
+    k_shape: (usize, usize),
+) -> Result<Vec<f64>, CoreIrError> {
+    let (h, w) = in_shape;
+    let (kh, kw) = k_shape;
+    if input.len() != h * w || kernel.len() != kh * kw {
+        return Err(value_error("input or kernel buffer length does not match shape"));
+    }
+    if kh == 0 || kw == 0 || kh > h || kw > w {
+        return Err(value_error("invalid kernel dimensions for valid conv2d"));
+    }
+    let oh = h - kh + 1;
+    let ow = w - kw + 1;
+    let mut out = vec![0.0; oh * ow];
+    for r in 0..oh {
+        for c in 0..ow {
+            let mut sum = 0.0;
+            for kr in 0..kh {
+                for kc in 0..kw {
+                    sum += input[(r + kr) * w + (c + kc)] * kernel[kr * kw + kc];
+                }
+            }
+            out[r * ow + c] = sum;
+        }
+    }
+    Ok(out)
+}
+
+/// 2-D max pooling on row-major `[h, w]` input.
+pub fn max_pool_2d(
+    input: &[f64],
+    in_shape: (usize, usize),
+    window: (usize, usize),
+    stride: (usize, usize),
+) -> Vec<f64> {
+    let (h, w) = in_shape;
+    let (wh, ww) = window;
+    let (sh, sw) = stride;
+    if wh == 0 || ww == 0 || sh == 0 || sw == 0 || h < wh || w < ww || input.len() != h * w {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut r = 0;
+    while r + wh <= h {
+        let mut c = 0;
+        while c + ww <= w {
+            let mut m = f64::NEG_INFINITY;
+            for kr in 0..wh {
+                for kc in 0..ww {
+                    m = m.max(input[(r + kr) * w + (c + kc)]);
+                }
+            }
+            out.push(m);
+            c += sw;
+        }
+        r += sh;
+    }
+    out
+}
+
+/// 2-D average pooling on row-major `[h, w]` input.
+pub fn avg_pool_2d(
+    input: &[f64],
+    in_shape: (usize, usize),
+    window: (usize, usize),
+    stride: (usize, usize),
+) -> Vec<f64> {
+    let (h, w) = in_shape;
+    let (wh, ww) = window;
+    let (sh, sw) = stride;
+    if wh == 0 || ww == 0 || sh == 0 || sw == 0 || h < wh || w < ww || input.len() != h * w {
+        return Vec::new();
+    }
+    let area = (wh * ww) as f64;
+    let mut out = Vec::new();
+    let mut r = 0;
+    while r + wh <= h {
+        let mut c = 0;
+        while c + ww <= w {
+            let mut s = 0.0;
+            for kr in 0..wh {
+                for kc in 0..ww {
+                    s += input[(r + kr) * w + (c + kc)];
+                }
+            }
+            out.push(s / area);
+            c += sw;
+        }
+        r += sh;
+    }
+    out
+}
+
+/// Numerically stable softmax cross-entropy loss `-sum(target * log_softmax(logits))`.
+pub fn softmax_cross_entropy(logits: &[f64], targets: &[f64]) -> Result<f64, CoreIrError> {
+    if logits.is_empty() || logits.len() != targets.len() {
+        return Err(value_error("logits and targets must be non-empty and equal length"));
+    }
+    let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    let lse = max + logits.iter().map(|&x| (x - max).exp()).sum::<f64>().ln();
+    Ok(-logits
+        .iter()
+        .zip(targets.iter())
+        .map(|(&l, &t)| t * (l - lse))
+        .sum::<f64>())
+}
+
+/// Numerically stable binary cross-entropy with logits.
+pub fn binary_cross_entropy_with_logits(logits: &[f64], targets: &[f64]) -> Result<f64, CoreIrError> {
+    if logits.is_empty() || logits.len() != targets.len() {
+        return Err(value_error("logits and targets must be non-empty and equal length"));
+    }
+    let sum: f64 = logits
+        .iter()
+        .zip(targets.iter())
+        .map(|(&x, &y)| x.max(0.0) - x * y + (-x.abs()).exp().ln_1p())
+        .sum();
+    Ok(sum / logits.len() as f64)
+}
