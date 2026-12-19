@@ -13,6 +13,23 @@ pub const EXPORT_MAGIC: &[u8; 4] = b"JXER";
 pub const MIN_SUPPORTED_CALLING_CONVENTION_VERSION: u32 = 9;
 pub const MAX_SUPPORTED_CALLING_CONVENTION_VERSION: u32 = 10;
 
+/// Exact upstream flatbuffers schema version (`_SERIALIZATION_VERSION`).
+pub const SERIALIZATION_VERSION: u32 = 13;
+
+/// Exact upstream `_expired_error_msg` helper for out-of-window exports.
+pub fn expired_error_msg(serialization_version: u32, jax_version: Option<&str>) -> String {
+    let mut msg = format!(
+        "Exported being deserialized seems to be older than the 6-month \
+backward-compatibility window and cannot be deserialized anymore.\
+The Exported uses serialization version {serialization_version}."
+    );
+    if let Some(jv) = jax_version {
+        msg.push_str(&format!(" It was created with JAX version {jv}."));
+    }
+    msg.push_str(" See https://docs.jax.dev/en/latest/501/export.html#compatibility-guarantees.");
+    msg
+}
+
 /// Minimal versioned serialized export envelope (no Python/pickle dependency).
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct ExportedEnvelope {
