@@ -34,3 +34,14 @@ fn trapezoid_regular_and_irregular_grids() {
 
     assert!(integrate::trapezoid(&y, Some(&arr(&[2], vec![0.0, 1.0])), 1.0, -1).is_err());
 }
+
+#[test]
+fn simpson_uniform_exact_for_quadratic() {
+    // integral of x^2 from 0 to 4 is 64/3
+    let y: Vec<f64> = (0..=4).map(|i| (i * i) as f64).collect();
+    let got = integrate::simpson_uniform(&y, 1.0).unwrap();
+    assert!((got - 64.0 / 3.0).abs() < 1e-12);
+    assert!(integrate::simpson_uniform(&[], 1.0).is_err());
+    assert_eq!(integrate::simpson_uniform(&[5.0], 1.0).unwrap(), 0.0);
+    assert_eq!(integrate::simpson_uniform(&[2.0, 4.0], 0.5).unwrap(), 1.5);
+}
