@@ -506,3 +506,92 @@ fn squeeze_axis(
         .map_err(|error| shape_error(error.to_string()))?;
     Ok(Arc::new(reshaped) as CoreIrValue)
 }
+
+/// Standardizes a 1-D slice to zero mean and unit variance (`ddof` degrees of freedom).
+pub fn zscore(xs: &[f64], ddof: usize) -> Vec<f64> {
+    if xs.len() <= ddof {
+        return vec![f64::NAN; xs.len()];
+    }
+    let n = xs.len() as f64;
+    let mean = xs.iter().sum::<f64>() / n;
+    let var = xs.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / (xs.len() - ddof) as f64;
+    let std = var.sqrt();
+    if std == 0.0 {
+        vec![0.0; xs.len()]
+    } else {
+        xs.iter().map(|&x| (x - mean) / std).collect()
+    }
+}
+
+/// Sample skewness (third standardized central moment).
+pub fn skew(xs: &[f64]) -> f64 {
+    if xs.is_empty() {
+        return f64::NAN;
+    }
+    let n = xs.len() as f64;
+    let mean = xs.iter().sum::<f64>() / n;
+    let m2 = xs.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / n;
+    let m3 = xs.iter().map(|&x| (x - mean).powi(3)).sum::<f64>() / n;
+    if m2 == 0.0 {
+        0.0
+    } else {
+        m3 / m2.powf(1.5)
+    }
+}
+
+/// Excess (Fisher) kurtosis (fourth standardized central moment minus 3).
+pub fn kurtosis_excess(xs: &[f64]) -> f64 {
+    if xs.is_empty() {
+        return f64::NAN;
+    }
+    let n = xs.len() as f64;
+    let mean = xs.iter().sum::<f64>() / n;
+    let m2 = xs.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / n;
+    let m4 = xs.iter().map(|&x| (x - mean).powi(4)).sum::<f64>() / n;
+    if m2 == 0.0 {
+        0.0
+    } else {
+        m4 / (m2 * m2) - 3.0
+    }
+}
+
+/// Pearson correlation coefficient between equal-length slices `x` and `y`.
+pub fn pearsonr(x: &[f64], y: &[f64]) -> Result<f64, CoreIrError> {
+    if x.is_empty() || x.len() != y.len() {
+        return Err(value_error("x and y must be non-empty and equal length"));
+    }
+    let n = x.len() as f64;
+    let mx = x.iter().sum::<f64>() / n;
+    let my = y.iter().sum::<f64>() / n;
+    let mut num = 0.0;
+    let mut dx2 = 0.0;
+    let mut dy2 = 0.0;
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        let dx = xi - mx;
+        let dy = yi - my;
+        num += dx * dy;
+        dx2 += dx * dx;
+        dy2 += dy * dy;
+    }
+    let denom = (dx2 * dy2).sqrt();
+    if denom == 0.0 {
+        Ok(0.0)
+    } else {
+        Ok(num / denom)
+    }
+}
+
+/// Shannon entropy `-sum(p_i * ln(p_i))` of a normalized nonnegative probability vector.
+pub fn entropy(pk: &[f64]) -> f64 {
+    let total: f64 = pk.iter().sum();
+    if total <= 0.0 {
+        return f64::NAN;
+    }
+    -pk.iter()
+        .filter(|&&p| p > 0.0)
+        .map(|&p| {
+            let pn = p / total;
+            pn * pn.ln()
+        })
+        .sum::<f64>()
+}
