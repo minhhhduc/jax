@@ -1,7 +1,7 @@
 use jax::experimental::fused::FusedOptions;
 use jax::experimental::jet::JetOrder;
 use jax::experimental::multihost_utils::is_primary_process;
-use jax::experimental::ode::OdeOptions;
+use jax::experimental::ode::{odeint_rk4, OdeOptions};
 use jax::experimental::overlap::OverlapOptions;
 use jax::experimental::rnn::LstmConfig;
 use jax::experimental::scheduling_groups::SchedulingGroup;
@@ -49,4 +49,9 @@ fn experimental_root_closeout_works() {
         TransferDirection::HostToDevice,
         TransferDirection::HostToDevice
     );
+
+    // dy/dt = y, y(0) = 1 -> y(1) = e
+    let ts: Vec<f64> = (0..=100).map(|i| i as f64 / 100.0).collect();
+    let sol = odeint_rk4(|y, _t| vec![y[0]], &[1.0], &ts);
+    assert!((sol.last().unwrap()[0] - std::f64::consts::E).abs() < 1e-8);
 }
