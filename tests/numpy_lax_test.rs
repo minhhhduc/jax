@@ -790,4 +790,10 @@ fn creation_like_and_geomspace_helpers() {
         &f32_data(&jnp::nan_to_num(&special, 0.0, 9.0, -9.0).unwrap()),
         &[0.0, 9.0, -9.0, 3.0],
     );
+    close(
+        &f32_data(&jnp::copysign(&arr(&[2], vec![3.0, -4.0]), &arr(&[2], vec![-1.0, 1.0])).unwrap()),
+        &[-3.0, 4.0],
+    );
+    close(&f32_data(&jnp::fix(&arr(&[3], vec![-2.7, 0.5, 3.9])).unwrap()), &[-2.0, 0.0, 3.0]);
+    close(&f32_data(&jnp::trunc(&arr(&[3], vec![-2.7, 0.5, 3.9])).unwrap()), &[-2.0, 0.0, 3.0]);
 }
