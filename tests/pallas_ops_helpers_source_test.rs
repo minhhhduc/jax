@@ -647,3 +647,37 @@ fn pallas_batch2_custom_evaluate_layout_rules_fusible() {
     };
     assert!(empty_layout.validate_shape(&[8, 16]).is_err());
 }
+
+#[test]
+fn pallas_batch3_mosaic_gpu_interpret_params_and_race_state() {
+    use jax::_src::pallas::mosaic::interpret::vector_clock::NpVectorClock;
+    use jax::_src::pallas::mosaic_gpu::interpret::{
+        params::{InterpretGPUParams, OnRace},
+        race_detection_state::GPURaceDetectionState,
+    };
+
+    let mut params = InterpretGPUParams::default();
+    assert_eq!(params.num_tma_threads_per_device, 5);
+    assert_eq!(params.inline_mgpu, "error");
+    assert!(params.validate().is_ok());
+    params.shared.vector_clock_size = Some(4);
+    assert!(params.validate().is_err());
+    params.shared.vector_clock_size = None;
+    params.num_tma_threads_per_device = 0;
+    assert!(params.validate().is_err());
+
+    let state = GPURaceDetectionState::new(OnRace::Raise);
+    state.tag_ref_union_member("buf_a", "u0", 0);
+    state.tag_ref_union_member("buf_b", "u0", 1);
+
+    let c1 = NpVectorClock { clock: vec![1, 0] };
+    let c2 = NpVectorClock { clock: vec![2, 0] }; // ordered after c1
+    let c_unord = NpVectorClock { clock: vec![0, 1] }; // unordered vs c1
+
+    // Write via group 0, then ordered read via group 1 -> ValueError (RefUnion violation).
+    assert!(state.check_ref_union("t0", &c1, "buf_a", true, Some("k.py:1")).is_ok());
+    assert!(state.check_ref_union("t0", &c2, "buf_b", false, Some("k.py:2")).is_err());
+    // Unordered read via group 1 -> RuntimeError (RACE DETECTED).
+    assert!(state.check_ref_union("t1", &c_unord, "buf_b", false, Some("k.py:3")).is_err());
+    assert!(state.races_found());
+}
