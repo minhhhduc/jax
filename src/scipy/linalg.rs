@@ -1053,3 +1053,54 @@ pub fn sqrtm(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     shape.push(n);
     Ok(build(output, &shape, matrix.dtype()))
 }
+
+/// Trace of a square row-major `[n, n]` matrix.
+pub fn trace_square(matrix: &[f64], n: usize) -> Result<f64, CoreIrError> {
+    if matrix.len() != n * n {
+        return Err(value_error("matrix length must equal n * n"));
+    }
+    Ok((0..n).map(|i| matrix[i * n + i]).sum())
+}
+
+/// Frobenius norm of a slice.
+pub fn frobenius_norm(matrix: &[f64]) -> f64 {
+    matrix.iter().map(|&v| v * v).sum::<f64>().sqrt()
+}
+
+/// Outer product of 1-D slices `a` and `b`, returning row-major `[a.len(), b.len()]`.
+pub fn outer(a: &[f64], b: &[f64]) -> Vec<f64> {
+    let mut out = Vec::with_capacity(a.len() * b.len());
+    for &ai in a {
+        for &bj in b {
+            out.push(ai * bj);
+        }
+    }
+    out
+}
+
+/// Kronecker product of row-major 2-D matrices `a` (`[ma, na]`) and `b` (`[mb, nb]`).
+pub fn kron(
+    a: &[f64],
+    a_shape: (usize, usize),
+    b: &[f64],
+    b_shape: (usize, usize),
+) -> Result<Vec<f64>, CoreIrError> {
+    let (ma, na) = a_shape;
+    let (mb, nb) = b_shape;
+    if a.len() != ma * na || b.len() != mb * nb {
+        return Err(value_error("kron buffer length does not match shape"));
+    }
+    let out_cols = na * nb;
+    let mut out = vec![0.0; ma * mb * out_cols];
+    for ia in 0..ma {
+        for ja in 0..na {
+            let av = a[ia * na + ja];
+            for ib in 0..mb {
+                for jb in 0..nb {
+                    out[(ia * mb + ib) * out_cols + (ja * nb + jb)] = av * b[ib * nb + jb];
+                }
+            }
+        }
+    }
+    Ok(out)
+}
