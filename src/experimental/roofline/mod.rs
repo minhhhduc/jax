@@ -39,3 +39,6 @@ impl RooflineResult {
         compute.max(memory)
     }
 }
+
+pub mod roofline;
+pub mod rooflines;
