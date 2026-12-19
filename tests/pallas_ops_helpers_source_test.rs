@@ -269,3 +269,141 @@ fn example_kernel_launch_context_and_attention_mgpu_source() {
     )
     .is_err());
 }
+
+#[test]
+fn pallas_gpu_matmul_and_collective_ops_source() {
+    use jax::experimental::pallas::ops::gpu::{
+        all_gather_mgpu::plan_all_gather,
+        blackwell_matmul_mgpu::{validate_matmul_config, TuningConfig as BlackwellConfig},
+        collective_matmul_mgpu::validate_all_gather_lhs_matmul,
+        hopper_matmul_mgpu::{
+            validate_kernel_config, MatmulDimension, TuningConfig as HopperConfig,
+        },
+        hopper_mixed_type_matmul_mgpu::validate_mixed_matmul,
+        reduce_scatter_mgpu::plan_reduce_scatter,
+    };
+
+    let hcfg = HopperConfig::default();
+    let hplan = validate_kernel_config(
+        (256, 128),
+        (128, 512),
+        DType::Float16,
+        DType::Float16,
+        None,
+        DType::Float16,
+        &hcfg,
+    )
+    .unwrap();
+    assert_eq!(hplan.cta_tile_m, 128);
+    assert_eq!(hplan.cta_tile_n, 256);
+    assert_eq!(hplan.m_iters, 2);
+    assert_eq!(hplan.n_iters, 2);
+    assert_eq!(hplan.k_iters, 2);
+    assert_eq!(hplan.num_out_slots, 2);
+    assert!(validate_kernel_config(
+        (256, 128),
+        (64, 512),
+        DType::Float16,
+        DType::Float16,
+        None,
+        DType::Float16,
+        &hcfg,
+    )
+    .is_err());
+
+    let bcfg = BlackwellConfig {
+        collective: true,
+        ..BlackwellConfig::default()
+    };
+    let bplan = validate_matmul_config(
+        (256, 128),
+        (128, 256),
+        DType::Bfloat16,
+        DType::Bfloat16,
+        &bcfg,
+    )
+    .unwrap();
+    assert_eq!(bplan.tile_m, 256);
+    assert_eq!(bplan.tile_n, 256);
+    assert_eq!(bplan.m_iters, 1);
+    assert_eq!(bplan.n_iters, 1);
+    assert!(validate_matmul_config(
+        (256, 128),
+        (128, 256),
+        DType::Float16,
+        DType::Bfloat16,
+        &bcfg,
+    )
+    .is_err());
+
+    let ag = plan_all_gather(&[4, 256], DType::Float16, 4, 0, None, None).unwrap();
+    assert_eq!(ag.output_shape, vec![16, 256]);
+    assert_eq!(ag.vec_size, 8);
+    assert!(plan_all_gather(&[4, 256], DType::Int32, 4, 0, None, Some(2)).is_err());
+    assert!(plan_all_gather(&[4, 256], DType::Float16, 4, 5, None, None).is_err());
+
+    let rs = plan_reduce_scatter(&[8, 256], DType::Float32, 4, Some(0), None, None).unwrap();
+    assert_eq!(rs.output_shape, vec![2, 256]);
+    assert_eq!(rs.vec_size, 4);
+    let ar = plan_reduce_scatter(&[8, 256], DType::Float32, 4, None, None, None).unwrap();
+    assert_eq!(ar.output_shape, vec![8, 256]);
+    assert!(plan_reduce_scatter(&[7, 256], DType::Float32, 4, Some(0), None, None).is_err());
+
+    let cta_m = validate_all_gather_lhs_matmul(
+        (128, 128),
+        (128, 256),
+        DType::Float16,
+        DType::Float16,
+        DType::Float16,
+        4,
+        4,
+        1,
+        4,
+        &hcfg,
+    )
+    .unwrap();
+    assert_eq!(cta_m, 128);
+    let bad_cluster = HopperConfig {
+        cluster_dimension: Some(MatmulDimension::M),
+        ..hcfg
+    };
+    assert!(validate_all_gather_lhs_matmul(
+        (128, 128),
+        (128, 256),
+        DType::Float16,
+        DType::Float16,
+        DType::Float16,
+        4,
+        4,
+        1,
+        4,
+        &bad_cluster,
+    )
+    .is_err());
+
+    let (mm_m, mm_n) = validate_mixed_matmul(
+        (128, 128),
+        (128, 256),
+        DType::Int8,
+        DType::Bfloat16,
+        &hcfg,
+    )
+    .unwrap();
+    assert_eq!((mm_m, mm_n), (128, 256));
+    assert!(validate_mixed_matmul(
+        (128, 128),
+        (128, 256),
+        DType::Float16,
+        DType::Float16,
+        &hcfg,
+    )
+    .is_err());
+    assert!(validate_mixed_matmul(
+        (128, 128),
+        (128, 256),
+        DType::Float32,
+        DType::Float16,
+        &hcfg,
+    )
+    .is_err());
+}
