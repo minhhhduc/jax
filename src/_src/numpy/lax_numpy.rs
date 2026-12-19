@@ -902,3 +902,45 @@ pub fn size(a: &CoreIrValue, axis: Option<isize>) -> Result<usize, CoreIrError> 
         Some(ax) => Ok(s[canonicalize_axis(ax, s.len())?]),
     }
 }
+
+/// `jnp.average`: compute the (optionally weighted) average along the specified axis.
+pub fn average(
+    a: &CoreIrValue,
+    axis: Option<&[isize]>,
+    weights: Option<&CoreIrValue>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    match weights {
+        None => super::reductions::mean(a, axis, keepdims),
+        Some(w) => {
+            let num = super::reductions::sum(&super::ufuncs::multiply(a, w)?, axis, keepdims)?;
+            let den = super::reductions::sum(w, axis, keepdims)?;
+            super::ufuncs::true_divide(&num, &den)
+        }
+    }
+}
+
+/// `jnp.isclose`: returns a boolean array where `|a - b| <= atol + rtol * |b|`.
+pub fn isclose(
+    a: &CoreIrValue,
+    b: &CoreIrValue,
+    rtol: f32,
+    atol: f32,
+) -> Result<CoreIrValue, CoreIrError> {
+    let diff = super::ufuncs::abs(&super::ufuncs::subtract(a, b)?)?;
+    let rtol_s = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(rtol))?;
+    let atol_s = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(atol))?;
+    let tol = super::ufuncs::add(&atol_s, &super::ufuncs::multiply(&rtol_s, &super::ufuncs::abs(b)?)?)?;
+    super::ufuncs::less_equal(&diff, &tol)
+}
+
+/// `jnp.allclose`: returns true if two arrays are element-wise equal within a tolerance.
+pub fn allclose(
+    a: &CoreIrValue,
+    b: &CoreIrValue,
+    rtol: f32,
+    atol: f32,
+) -> Result<CoreIrValue, CoreIrError> {
+    let close = isclose(a, b, rtol, atol)?;
+    super::reductions::all(&close, None, false)
+}

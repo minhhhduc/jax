@@ -758,4 +758,19 @@ fn creation_like_and_geomspace_helpers() {
     assert_eq!(jnp::size(&r3, None).unwrap(), 24);
     assert_eq!(jnp::size(&r3, Some(-1)).unwrap(), 4);
     close(&f32_data(&jnp::ptp(&arr(&[3], vec![2.0, 9.0, 4.0]), None, false).unwrap()), &[7.0]);
+
+    let av_a = arr(&[3], vec![1.0, 2.0, 3.0]);
+    let av_w = arr(&[3], vec![1.0, 2.0, 1.0]);
+    close(&f32_data(&jnp::average(&av_a, None, None, false).unwrap()), &[2.0]);
+    close(&f32_data(&jnp::average(&av_a, None, Some(&av_w), false).unwrap()), &[2.0]);
+    let ic = jnp::isclose(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![1.0 + 1e-6, 3.0]), 1e-5, 1e-5).unwrap();
+    match host(&ic).storage() {
+        jax::_src::host_array::HostStorage::Bool(v) => assert_eq!(v, &vec![true, false]),
+        other => panic!("expected bool storage, got {other:?}"),
+    }
+    let ac = jnp::allclose(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![1.0 + 1e-6, 2.0]), 1e-5, 1e-5).unwrap();
+    match host(&ac).storage() {
+        jax::_src::host_array::HostStorage::Bool(v) => assert_eq!(v, &vec![true]),
+        other => panic!("expected bool storage, got {other:?}"),
+    }
 }
