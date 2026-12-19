@@ -2020,3 +2020,134 @@ pub fn choose(a: &CoreIrValue, choices: &[CoreIrValue]) -> Result<CoreIrValue, C
     .map_err(|e| shape_error(e.to_string()))?;
     Ok(std::sync::Arc::new(res) as CoreIrValue)
 }
+
+/// `jnp.modf`: return the fractional and integral parts of an array, element-wise.
+pub fn modf(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let arr = host_array(x)?;
+    let shape = arr.shape().to_vec();
+    let vals = storage_to_f64_vec(arr)?;
+    let mut frac = Vec::with_capacity(vals.len());
+    let mut integ = Vec::with_capacity(vals.len());
+    for v in vals {
+        let i = v.trunc();
+        integ.push(i as f32);
+        frac.push((v - i) as f32);
+    }
+    let f_arr = crate::_src::host_array::HostArray::from_storage(
+        shape.clone(),
+        crate::_src::host_array::HostStorage::F32(frac),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    let i_arr = crate::_src::host_array::HostArray::from_storage(
+        shape,
+        crate::_src::host_array::HostStorage::F32(integ),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok((
+        std::sync::Arc::new(f_arr) as CoreIrValue,
+        std::sync::Arc::new(i_arr) as CoreIrValue,
+    ))
+}
+
+/// `jnp.frexp`: decompose elements into mantissa `m` and exponent `e` with `x = m * 2^e`.
+pub fn frexp(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let arr = host_array(x)?;
+    let shape = arr.shape().to_vec();
+    let vals = storage_to_f64_vec(arr)?;
+    let mut mant = Vec::with_capacity(vals.len());
+    let mut exp = Vec::with_capacity(vals.len());
+    for v in vals {
+        if v == 0.0 || !v.is_finite() {
+            mant.push(v as f32);
+            exp.push(0i32);
+        } else {
+            let e = v.abs().log2().floor() as i32 + 1;
+            let m = v / 2.0_f64.powi(e);
+            mant.push(m as f32);
+            exp.push(e);
+        }
+    }
+    let m_arr = crate::_src::host_array::HostArray::from_storage(
+        shape.clone(),
+        crate::_src::host_array::HostStorage::F32(mant),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    let e_arr = crate::_src::host_array::HostArray::from_storage(
+        shape,
+        crate::_src::host_array::HostStorage::I32(exp),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok((
+        std::sync::Arc::new(m_arr) as CoreIrValue,
+        std::sync::Arc::new(e_arr) as CoreIrValue,
+    ))
+}
+
+/// `jnp.nextafter`: return the next floating-point value after `x1` towards `x2`.
+pub fn nextafter(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let a = host_array(x1)?;
+    let shape = a.shape().to_vec();
+    let v1 = storage_to_f64_vec(a)?;
+    let v2 = storage_to_f64_vec(host_array(x2)?)?;
+    let out: Vec<f32> = v1
+        .into_iter()
+        .enumerate()
+        .map(|(i, x)| {
+            let y = v2[i % v2.len()];
+            let xf = x as f32;
+            let yf = y as f32;
+            if xf.is_nan() || yf.is_nan() {
+                f32::NAN
+            } else if xf == yf {
+                yf
+            } else if yf > xf {
+                xf.next_up()
+            } else {
+                xf.next_down()
+            }
+        })
+        .collect();
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        shape,
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.spacing`: return the distance between `x` and the nearest adjacent representable float.
+pub fn spacing(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let a = host_array(x)?;
+    let shape = a.shape().to_vec();
+    let vals = storage_to_f64_vec(a)?;
+    let out: Vec<f32> = vals
+        .into_iter()
+        .map(|v| {
+            let vf = v.abs() as f32;
+            if !vf.is_finite() {
+                f32::NAN
+            } else {
+                vf.next_up() - vf
+            }
+        })
+        .collect();
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        shape,
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.ix_`: construct an open mesh from multiple 1-D sequences.
+pub fn ix_(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    let n = args.len();
+    let mut out = Vec::with_capacity(n);
+    for (k, arg) in args.iter().enumerate() {
+        let len = host_shape(arg)?.iter().product::<usize>() as isize;
+        let mut shape = vec![1isize; n];
+        shape[k] = len;
+        out.push(reshape(arg, &shape)?);
+    }
+    Ok(out)
+}
