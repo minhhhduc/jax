@@ -23,3 +23,22 @@ pub fn log_softmax(xs: &[f64]) -> Vec<f64> {
 pub fn softmax(xs: &[f64]) -> Vec<f64> {
     log_softmax(xs).into_iter().map(f64::exp).collect()
 }
+
+/// Numerically stable `log(1 + exp(x))` (softplus).
+pub fn log1pexp(x: f64) -> f64 {
+    if x > 0.0 {
+        x + (-x).exp().ln_1p()
+    } else {
+        x.exp().ln_1p()
+    }
+}
+
+/// Numerically stable logistic sigmoid `1 / (1 + exp(-x))`.
+pub fn sigmoid(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        let e = x.exp();
+        e / (1.0 + e)
+    }
+}

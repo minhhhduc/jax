@@ -20,3 +20,50 @@ pub fn resize_linear_1d(input: &[f64], out_len: usize) -> Vec<f64> {
         })
         .collect()
 }
+
+/// Nearest-neighbor 1-D resize using align-corners-false sampling.
+pub fn resize_nearest_1d(input: &[f64], out_len: usize) -> Vec<f64> {
+    if input.is_empty() || out_len == 0 {
+        return Vec::new();
+    }
+    let scale = input.len() as f64 / out_len as f64;
+    let max_idx = input.len() - 1;
+    (0..out_len)
+        .map(|i| {
+            let idx = (((i as f64 + 0.5) * scale).floor() as isize).clamp(0, max_idx as isize);
+            input[idx as usize]
+        })
+        .collect()
+}
+
+/// Bilinear 2-D resize on row-major `(h, w)` input to `(out_h, out_w)`.
+pub fn resize_bilinear_2d(
+    input: &[f64],
+    in_h: usize,
+    in_w: usize,
+    out_h: usize,
+    out_w: usize,
+) -> Vec<f64> {
+    if input.len() != in_h * in_w || in_h == 0 || in_w == 0 || out_h == 0 || out_w == 0 {
+        return Vec::new();
+    }
+    let scale_y = in_h as f64 / out_h as f64;
+    let scale_x = in_w as f64 / out_w as f64;
+    let mut out = Vec::with_capacity(out_h * out_w);
+    for oy in 0..out_h {
+        let py = ((oy as f64 + 0.5) * scale_y - 0.5).clamp(0.0, (in_h - 1) as f64);
+        let y0 = py.floor() as usize;
+        let y1 = (y0 + 1).min(in_h - 1);
+        let fy = py - y0 as f64;
+        for ox in 0..out_w {
+            let px = ((ox as f64 + 0.5) * scale_x - 0.5).clamp(0.0, (in_w - 1) as f64);
+            let x0 = px.floor() as usize;
+            let x1 = (x0 + 1).min(in_w - 1);
+            let fx = px - x0 as f64;
+            let top = input[y0 * in_w + x0] * (1.0 - fx) + input[y0 * in_w + x1] * fx;
+            let bot = input[y1 * in_w + x0] * (1.0 - fx) + input[y1 * in_w + x1] * fx;
+            out.push(top * (1.0 - fy) + bot * fy);
+        }
+    }
+    out
+}
