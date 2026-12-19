@@ -525,3 +525,50 @@ fn pallas_gpu_ragged_and_tpu_paged_attention_source() {
     assert!(dynamic_validate_inputs(64, 16, 4, 8, &[32, 16, 0, 0], &[0, 8, 12, 12, 12], 2).is_ok());
     assert!(dynamic_validate_inputs(64, 16, 4, 8, &[4, 16, 0, 0], &[0, 8, 12, 12, 12], 2).is_err());
 }
+
+#[test]
+fn pallas_random_splash_and_mosaic_gpu_core_source() {
+    use jax::experimental::mosaic::gpu::{
+        core::{SharedMemoryConfig, FWD_COMPAT_IR_VERSION},
+        dialect_lowering::LoweringContextState,
+        layout_inference::{ValueSite, VariableType, DEFAULT_LAYOUT_INFERENCE_FUEL},
+        test_util::RegisterLayout,
+    };
+    use jax::experimental::pallas::ops::tpu::{
+        random::{
+            philox::{mul32_hi_lo, philox_4x32},
+            threefry::validate_threefry_grid,
+        },
+        splash_attention::splash_attention_kernel::{get_kernel_name, DEFAULT_MASK_VALUE},
+    };
+
+    assert_eq!(mul32_hi_lo(0x1000_0000, 0x20), (2, 0));
+    let (a, b, c, d) = philox_4x32(1, 2, 3, 4, 5, 6, 10);
+    assert_eq!(philox_4x32(1, 2, 3, 4, 5, 6, 10), (a, b, c, d));
+    assert_ne!((a, b, c, d), (1, 2, 3, 4));
+
+    assert_eq!(validate_threefry_grid(&[2, 512, 256], (256, 256)).unwrap(), vec![2, 2, 1]);
+    assert!(validate_threefry_grid(&[2, 500, 256], (256, 256)).is_err());
+
+    assert_eq!(DEFAULT_MASK_VALUE, -0.7 * f32::MAX);
+    assert_eq!(
+        get_kernel_name(true, true, true, "fwd").unwrap(),
+        "splash_mqa_fwd_segmented_residuals"
+    );
+    assert!(get_kernel_name(false, true, false, "dq").is_err());
+    assert!(get_kernel_name(false, false, false, "bad").is_err());
+
+    assert_eq!(FWD_COMPAT_IR_VERSION, 9);
+    assert_eq!(SharedMemoryConfig::with_limit(4096).artificial_limit, Some(4096));
+    assert_eq!(RegisterLayout::Wgmma.name(), "WGMMA");
+    assert_eq!(DEFAULT_LAYOUT_INFERENCE_FUEL, 100_000);
+
+    let mut lc = LoweringContextState::default();
+    assert!(lc.check_collective(None).is_ok());
+    assert!(lc.check_collective(Some(true)).is_ok());
+    assert!(lc.check_collective(Some(false)).is_err());
+
+    assert!(ValueSite::new("op", VariableType::Operand, 0, None).is_ok());
+    assert!(ValueSite::new("op", VariableType::Argument, 0, Some(0)).is_ok());
+    assert!(ValueSite::new("op", VariableType::Argument, 0, None).is_err());
+}

@@ -1,2 +1,60 @@
-//! Port of jax/experimental/pallas/ops/tpu/random/philox.py.
-pub use crate::_src::random::philox4x32::philox_4x32;
+//! Source translation of `jax/experimental/pallas/ops/tpu/random/philox.py`
+//! (`mul32_hi_lo`, `philox_4x32`, and Philox constants).
+
+pub const KERNEL_NAME: &str = "philox";
+pub const BLOCK_SIZE: (usize, usize) = (256, 256);
+
+pub const K_HI_32: u32 = 0x9E37_79B9;
+pub const K_LO_32: u32 = 0xBB67_AE85;
+pub const MUL_A: u32 = 0xCD9E_8D57;
+pub const MUL_B: u32 = 0xD251_1F53;
+
+/// Multiplies two 32-bit unsigned integers and returns `(hi, lo)`.
+#[inline]
+pub fn mul32_hi_lo(x: u32, y: u32) -> (u32, u32) {
+    let xhi = x >> 16;
+    let yhi = y >> 16;
+    let xlo = x & 0xffff;
+    let ylo = y & 0xffff;
+
+    let xy_hi = xhi.wrapping_mul(yhi);
+    let xy_lo = xlo.wrapping_mul(ylo);
+    let cross_xy = xhi.wrapping_mul(ylo);
+    let cross_yx = xlo.wrapping_mul(yhi);
+    let carry = (cross_xy & 0xffff)
+        .wrapping_add(cross_yx & 0xffff)
+        .wrapping_add(xy_lo >> 16);
+    let result_hi = xy_hi
+        .wrapping_add(cross_xy >> 16)
+        .wrapping_add(cross_yx >> 16)
+        .wrapping_add(carry >> 16);
+    let result_lo = (carry << 16).wrapping_add(xy_lo & 0xffff);
+    (result_hi, result_lo)
+}
+
+/// Philox 4x32 keyed hash function.
+pub fn philox_4x32(
+    mut hi0: u32,
+    mut lo0: u32,
+    mut hi1: u32,
+    mut lo1: u32,
+    mut k_hi: u32,
+    mut k_lo: u32,
+    rounds: usize,
+) -> (u32, u32, u32, u32) {
+    for i in 0..rounds {
+        let (mut new_hi0, new_lo0) = mul32_hi_lo(MUL_A, hi1);
+        new_hi0 ^= lo0 ^ k_hi;
+        let (mut new_hi1, new_lo1) = mul32_hi_lo(MUL_B, hi0);
+        new_hi1 ^= lo1 ^ k_lo;
+        hi0 = new_hi0;
+        lo0 = new_lo0;
+        hi1 = new_hi1;
+        lo1 = new_lo1;
+        if i + 1 != rounds {
+            k_hi = k_hi.wrapping_add(K_HI_32);
+            k_lo = k_lo.wrapping_add(K_LO_32);
+        }
+    }
+    (hi0, lo0, hi1, lo1)
+}
