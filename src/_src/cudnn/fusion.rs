@@ -4,3 +4,9 @@
 pub struct FusionOptions {
     pub allow_reorder: bool,
 }
+
+impl FusionOptions {
+    pub fn new(allow_reorder: bool) -> Self {
+        Self { allow_reorder }
+    }
+}

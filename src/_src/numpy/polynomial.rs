@@ -94,3 +94,44 @@ pub fn polyint(p: &[f64], m: usize, k: f64) -> Result<Vec<f64>, CoreIrError> {
     }
     Ok(cur)
 }
+
+/// Real roots of quadratic `a*x^2 + b*x + c = 0`, sorted ascending.
+pub fn roots_quadratic(a: f64, b: f64, c: f64) -> Vec<f64> {
+    if a == 0.0 {
+        return if b == 0.0 { vec![] } else { vec![-c / b] };
+    }
+    let disc = b * b - 4.0 * a * c;
+    if disc < 0.0 {
+        vec![]
+    } else if disc == 0.0 {
+        vec![-b / (2.0 * a)]
+    } else {
+        let s = disc.sqrt();
+        let mut r = vec![(-b - s) / (2.0 * a), (-b + s) / (2.0 * a)];
+        r.sort_by(|x, y| x.total_cmp(y));
+        r
+    }
+}
+
+/// Polynomial long division returning `(quotient, remainder)` in descending-power order.
+pub fn polydiv(u: &[f64], v: &[f64]) -> Result<(Vec<f64>, Vec<f64>), CoreIrError> {
+    let v = trim_zeros(v);
+    if v.len() == 1 && v[0] == 0.0 {
+        return Err(value_error("division by zero polynomial"));
+    }
+    let mut rem = trim_zeros(u);
+    let v_deg = v.len() - 1;
+    if rem.len() < v.len() {
+        return Ok((vec![0.0], rem));
+    }
+    let q_len = rem.len() - v_deg;
+    let mut q = vec![0.0; q_len];
+    for i in 0..q_len {
+        let coef = rem[i] / v[0];
+        q[i] = coef;
+        for j in 0..v.len() {
+            rem[i + j] -= coef * v[j];
+        }
+    }
+    Ok((trim_zeros(&q), trim_zeros(&rem)))
+}

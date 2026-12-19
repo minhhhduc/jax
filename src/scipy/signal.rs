@@ -133,3 +133,39 @@ pub fn detrend_linear(y: &[f64]) -> Vec<f64> {
         .map(|(i, &yi)| yi - (intercept + slope * i as f64))
         .collect()
 }
+
+/// Symmetric Hann window of length `m`.
+pub fn hann_window(m: usize) -> Vec<f64> {
+    if m <= 1 {
+        return vec![1.0; m];
+    }
+    let denom = (m - 1) as f64;
+    (0..m)
+        .map(|n| 0.5 - 0.5 * (2.0 * std::f64::consts::PI * n as f64 / denom).cos())
+        .collect()
+}
+
+/// Symmetric Hamming window of length `m`.
+pub fn hamming_window(m: usize) -> Vec<f64> {
+    if m <= 1 {
+        return vec![1.0; m];
+    }
+    let denom = (m - 1) as f64;
+    (0..m)
+        .map(|n| 0.54 - 0.46 * (2.0 * std::f64::consts::PI * n as f64 / denom).cos())
+        .collect()
+}
+
+/// Symmetric Blackman window of length `m`.
+pub fn blackman_window(m: usize) -> Vec<f64> {
+    if m <= 1 {
+        return vec![1.0; m];
+    }
+    let denom = (m - 1) as f64;
+    (0..m)
+        .map(|n| {
+            let t = 2.0 * std::f64::consts::PI * n as f64 / denom;
+            0.42 - 0.5 * t.cos() + 0.08 * (2.0 * t).cos()
+        })
+        .collect()
+}
