@@ -681,3 +681,36 @@ fn pallas_batch3_mosaic_gpu_interpret_params_and_race_state() {
     assert!(state.check_ref_union("t1", &c_unord, "buf_b", false, Some("k.py:3")).is_err());
     assert!(state.races_found());
 }
+
+#[test]
+fn pallas_batch4_mosaic_random_and_torch_helpers() {
+    use jax::_src::pallas::mosaic::random::{
+        is_pallas_impl, seed_func, split_key_error, validate_bit_width,
+        validate_sample_block_shapes, TPU_KEY_NAME, TPU_KEY_SHAPE, TPU_KEY_TAG,
+        TPU_STATEFUL_NAME, TPU_STATEFUL_TAG,
+    };
+    use jax::_src::pallas::mosaic_gpu::torch::{
+        mlir_to_torch_dtype_name, strip_torch_dtype_prefix, validate_single_main_func,
+    };
+
+    assert_eq!(TPU_KEY_SHAPE, [1, 2]);
+    assert_eq!(TPU_KEY_TAG, "pl");
+    assert_eq!(TPU_STATEFUL_TAG, "_pl_stateful");
+    assert!(is_pallas_impl(TPU_KEY_NAME));
+    assert!(is_pallas_impl(TPU_STATEFUL_NAME));
+    assert!(!is_pallas_impl("threefry2x32"));
+    assert_eq!(seed_func(7), [7, 7]);
+    assert!(validate_bit_width(32).is_ok());
+    assert!(validate_bit_width(64).is_err());
+    assert!(split_key_error().to_string().contains("Cannot split a Pallas key"));
+    assert!(validate_sample_block_shapes(&[8, 16], &[4, 4]).is_ok());
+    assert!(validate_sample_block_shapes(&[8, 16], &[4]).is_err());
+
+    assert_eq!(strip_torch_dtype_prefix("torch.float32"), "float32");
+    assert_eq!(mlir_to_torch_dtype_name("bf16").unwrap(), "bfloat16");
+    assert_eq!(mlir_to_torch_dtype_name("i32").unwrap(), "int32");
+    assert_eq!(mlir_to_torch_dtype_name("u8").unwrap(), "uint8");
+    assert!(mlir_to_torch_dtype_name("f64").is_err());
+    assert!(validate_single_main_func(1).is_ok());
+    assert!(validate_single_main_func(2).is_err());
+}
