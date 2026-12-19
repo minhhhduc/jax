@@ -192,3 +192,29 @@ fn mosaic_mma_and_tpu_matmul_source() {
     assert_eq!(select_acc_dtype(DType::Bfloat16), DType::Float32);
     assert_eq!(matmul_f64(&[1.0, 2.0, 3.0, 4.0], 2, 2, &[5.0, 6.0, 7.0, 8.0], 2), vec![19.0, 22.0, 43.0, 50.0]);
 }
+
+#[test]
+fn all_gather_gmm_and_inference_utils_source() {
+    use jax::experimental::mosaic::gpu::inference_utils::OpLayoutAttrs;
+    use jax::experimental::pallas::ops::tpu::all_gather::{all_gather_ring, get_neighbor};
+    use jax::experimental::pallas::ops::tpu::megablox::gmm::gmm_f64;
+
+    assert_eq!(get_neighbor(0, 4, "left"), 3);
+    assert_eq!(get_neighbor(3, 4, "right"), 0);
+    let shards = vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]];
+    let gathered = all_gather_ring(&shards);
+    for g in &gathered {
+        assert_eq!(g, &vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
+    }
+
+    // Group 0: [[1, 0]] * [[2, 3], [4, 5]] = [[2, 3]]
+    // Group 1: [[0, 1], [1, 1]] * [[1, 0], [0, 2]] = [[0, 2], [1, 2]]
+    let lhs = [1.0, 0.0, 0.0, 1.0, 1.0, 1.0];
+    let rhs = [2.0, 3.0, 4.0, 5.0, 1.0, 0.0, 0.0, 2.0];
+    assert_eq!(gmm_f64(&lhs, 2, &rhs, 2, &[1, 2]), vec![2.0, 3.0, 0.0, 2.0, 1.0, 2.0]);
+
+    let mut op = OpLayoutAttrs { name: "test_op".to_owned(), ..Default::default() };
+    assert!(op.in_layouts().is_err());
+    op.attrs.insert("in_layouts".to_owned(), vec!["WGMMA".to_owned()]);
+    assert_eq!(op.in_layouts().unwrap(), &["WGMMA".to_owned()]);
+}
