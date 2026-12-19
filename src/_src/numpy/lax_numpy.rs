@@ -703,3 +703,62 @@ pub fn tri(n: usize, m: Option<usize>, k: isize, dtype: DType) -> Result<CoreIrV
     let ones_mat = super::array_creation::ones(&[n, cols], dtype)?;
     tril(&ones_mat, k)
 }
+
+/// `jnp.row_stack`: stack arrays in sequence vertically (alias for `vstack`).
+pub fn row_stack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
+    vstack(arrays)
+}
+
+/// `jnp.column_stack`: stack 1-D arrays as columns into a 2-D array.
+pub fn column_stack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
+    let cols: Result<Vec<CoreIrValue>, CoreIrError> = arrays
+        .iter()
+        .map(|a| {
+            let shape = host_shape(a)?;
+            if shape.len() == 1 {
+                reshape(a, &[shape[0] as isize, 1])
+            } else {
+                atleast_2d(a)
+            }
+        })
+        .collect();
+    hstack(&cols?)
+}
+
+/// `jnp.dstack`: stack arrays in sequence depth-wise (along third axis).
+pub fn dstack(arrays: &[CoreIrValue]) -> Result<CoreIrValue, CoreIrError> {
+    let promoted: Result<Vec<CoreIrValue>, CoreIrError> =
+        arrays.iter().map(atleast_3d).collect();
+    concatenate(&promoted?, 2)
+}
+
+/// `jnp.rot90`: rotate an array by 90 degrees in the plane specified by `(axis0, axis1)`.
+pub fn rot90(
+    m: &CoreIrValue,
+    k: isize,
+    axes: (isize, isize),
+) -> Result<CoreIrValue, CoreIrError> {
+    let rank = host_shape(m)?.len();
+    if rank < 2 {
+        return Err(shape_error("Input must >= 2-d."));
+    }
+    let ax0 = canonicalize_axis(axes.0, rank)?;
+    let ax1 = canonicalize_axis(axes.1, rank)?;
+    if ax0 == ax1 {
+        return Err(shape_error("Axes must be different."));
+    }
+    let steps = k.rem_euclid(4);
+    if steps == 0 {
+        return Ok(m.clone());
+    }
+    if steps == 2 {
+        return super::indexing::flip(m, Some(&[ax0 as isize, ax1 as isize]));
+    }
+    if steps == 1 {
+        let flipped = super::indexing::flip(m, Some(&[ax1 as isize]))?;
+        swapaxes(&flipped, ax0 as isize, ax1 as isize)
+    } else {
+        let swapped = swapaxes(m, ax0 as isize, ax1 as isize)?;
+        super::indexing::flip(&swapped, Some(&[ax1 as isize]))
+    }
+}
