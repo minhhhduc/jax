@@ -1,2 +1,81 @@
-//! Port of `jax/experimental/mosaic/gpu/mma.py`.
+//! Source translation of `jax/experimental/mosaic/gpu/mma.py`
+//! (`MMALayouts::for_shape` warp-tile selection and `ptx_dtype_str`).
+
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::dtypes::DType;
+
 pub const MMA_WARPGROUP_SIZE: usize = 128;
+
+/// Warp distribution `(m_warps, n_warps)` along M and N dimensions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MmaWarpConfig {
+    pub m_warps: usize,
+    pub n_warps: usize,
+    pub elems_per_reg: usize,
+    pub k: usize,
+    pub sub_k: usize,
+}
+
+impl MmaWarpConfig {
+    pub fn new(bitwidth: usize, m_warps: usize) -> Result<Self, CoreIrError> {
+        if !matches!(m_warps, 1 | 2 | 4) {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!("m_warps must be 1, 2, or 4, but got m_warps={m_warps}"),
+            )));
+        }
+        let n_warps = 4 / m_warps;
+        let elems_per_reg = (32 / bitwidth.max(1)).max(1);
+        let k = 8 * elems_per_reg;
+        let sub_k = 4 * elems_per_reg;
+        Ok(Self {
+            m_warps,
+            n_warps,
+            elems_per_reg,
+            k,
+            sub_k,
+        })
+    }
+
+    /// Exact translation of `MMALayouts.for_shape`.
+    pub fn for_shape(bitwidth: usize, m: usize, n: usize) -> Result<Self, CoreIrError> {
+        for m_warps in [4, 2, 1] {
+            let n_warps = 4 / m_warps;
+            if m.is_multiple_of(m_warps * 16) && n.is_multiple_of(n_warps * 8) {
+                return Self::new(bitwidth, m_warps);
+            }
+        }
+        Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "No valid m_warps in (1, 2, 4) for MMA shape ({m}, {n}): the accumulator tile (m_warps * 16, (4 // m_warps) * 8) must evenly divide the shape."
+            ),
+        )))
+    }
+}
+
+/// Exact translation of `_ptx_dtype_str`.
+pub fn ptx_dtype_str(dtype: DType, is_signed: Option<bool>) -> Result<String, CoreIrError> {
+    match dtype {
+        DType::Float8E4M3Fn => Ok("e4m3".to_owned()),
+        DType::Float8E5M2 => Ok("e5m2".to_owned()),
+        DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64
+        | DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 => {
+            let signed = is_signed.ok_or_else(|| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    "is_signed must be specified for integer types",
+                ))
+            })?;
+            let prefix = if signed { "s" } else { "u" };
+            let width = match dtype {
+                DType::Int8 | DType::Uint8 => 8,
+                DType::Int16 | DType::Uint16 => 16,
+                DType::Int32 | DType::Uint32 => 32,
+                _ => 64,
+            };
+            Ok(format!("{prefix}{width}"))
+        }
+        other => Ok(format!("{other:?}")),
+    }
+}

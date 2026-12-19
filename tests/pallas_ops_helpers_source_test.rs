@@ -167,3 +167,28 @@ fn tiling_flash_blocks_and_tuned_sizes() {
         Some((8, 32))
     );
 }
+
+#[test]
+fn mosaic_mma_and_tpu_matmul_source() {
+    use jax::experimental::mosaic::gpu::mma::{ptx_dtype_str, MmaWarpConfig};
+    use jax::experimental::pallas::ops::tpu::matmul::{
+        deduce_out_dtype, matmul_f64, select_acc_dtype,
+    };
+
+    let cfg = MmaWarpConfig::for_shape(16, 64, 16).unwrap();
+    assert_eq!(cfg.m_warps, 4);
+    assert_eq!(cfg.n_warps, 1);
+    assert_eq!(cfg.elems_per_reg, 2);
+    assert_eq!(cfg.k, 16);
+    assert!(MmaWarpConfig::for_shape(16, 7, 7).is_err());
+
+    assert_eq!(ptx_dtype_str(DType::Float8E4M3Fn, None).unwrap(), "e4m3");
+    assert_eq!(ptx_dtype_str(DType::Int8, Some(true)).unwrap(), "s8");
+    assert!(ptx_dtype_str(DType::Int8, None).is_err());
+
+    assert_eq!(deduce_out_dtype(DType::Float32, DType::Float32, None).unwrap(), DType::Float32);
+    assert!(deduce_out_dtype(DType::Float32, DType::Bfloat16, None).is_err());
+    assert_eq!(select_acc_dtype(DType::Int8), DType::Int32);
+    assert_eq!(select_acc_dtype(DType::Bfloat16), DType::Float32);
+    assert_eq!(matmul_f64(&[1.0, 2.0, 3.0, 4.0], 2, 2, &[5.0, 6.0, 7.0, 8.0], 2), vec![19.0, 22.0, 43.0, 50.0]);
+}
