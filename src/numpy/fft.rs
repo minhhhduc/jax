@@ -1,9 +1,9 @@
 //! Port of `jax/_src/numpy/fft.py` (1-D FFT family over host arrays).
 
-use std::f64::consts::PI;
 use std::sync::Arc;
 
 use num_complex::Complex64;
+use rustfft::FftPlanner;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
@@ -60,7 +60,6 @@ fn dft(input: &[Complex64], inverse: bool, norm: &str) -> Result<Vec<Complex64>,
     if n == 0 {
         return Ok(Vec::new());
     }
-    let sign = if inverse { 1.0 } else { -1.0 };
     let scale = match (norm, inverse) {
         ("backward", false) | ("forward", true) => 1.0,
         ("backward", true) | ("forward", false) => 1.0 / n as f64,
@@ -71,16 +70,20 @@ fn dft(input: &[Complex64], inverse: bool, norm: &str) -> Result<Vec<Complex64>,
             )));
         }
     };
-    let mut out = vec![Complex64::new(0.0, 0.0); n];
-    for (k, slot) in out.iter_mut().enumerate() {
-        let mut sum = Complex64::new(0.0, 0.0);
-        for (j, &x) in input.iter().enumerate() {
-            let angle = sign * 2.0 * PI * (k as f64) * (j as f64) / (n as f64);
-            sum += x * Complex64::new(angle.cos(), angle.sin());
+    let mut buf = input.to_vec();
+    let mut planner = FftPlanner::<f64>::new();
+    let fft = if inverse {
+        planner.plan_fft_inverse(n)
+    } else {
+        planner.plan_fft_forward(n)
+    };
+    fft.process(&mut buf);
+    if scale != 1.0 {
+        for slot in &mut buf {
+            *slot *= scale;
         }
-        *slot = sum * scale;
     }
-    Ok(out)
+    Ok(buf)
 }
 
 fn resize_complex(mut input: Vec<Complex64>, n: Option<usize>) -> Vec<Complex64> {
