@@ -30,4 +30,34 @@ fn numpy_extras_einsum_index_tricks_and_scalars() {
     assert_eq!(scalar_types::FLOAT32, DType::Float32);
     assert_eq!(scalar_types::BFLOAT16, DType::Bfloat16);
     assert_eq!(scalar_types::COMPLEX128, DType::Complex128);
+    assert_eq!(scalar_types::SINGLE, DType::Float32);
+    assert_eq!(scalar_types::DOUBLE, DType::Float64);
+    assert_eq!(scalar_types::CSINGLE, DType::Complex64);
+    assert_eq!(scalar_types::CDOUBLE, DType::Complex128);
+    assert_eq!(scalar_types::INT_, DType::Int64);
+    assert_eq!(scalar_types::UINT, DType::Uint64);
+    assert_eq!(scalar_types::FLOAT_, DType::Float64);
+    assert_eq!(scalar_types::COMPLEX_, DType::Complex128);
+}
+
+#[test]
+fn numpy_error_helpers_match_upstream() {
+    use jax::_src::numpy::error::{
+        check_divide_by_zero_slice, check_nan_slice, check_precondition_oob_gather, Behavior,
+        ErrorCheckingSettings,
+    };
+
+    let s = ErrorCheckingSettings::resolve(Some(Behavior::Ignore), Some(Behavior::Raise), None, None);
+    assert_eq!(s.nan, Some(Behavior::Raise));
+    assert_eq!(s.divide, Some(Behavior::Ignore));
+    assert_eq!(s.oob, Some(Behavior::Ignore));
+
+    assert!(check_nan_slice(&[f64::NAN], Behavior::Ignore).is_ok());
+    assert!(check_nan_slice(&[f64::NAN], Behavior::Raise).unwrap_err().to_string().contains("NaN encountered"));
+    assert!(check_divide_by_zero_slice(&[0.0], Behavior::Ignore).is_ok());
+    assert!(check_divide_by_zero_slice(&[0.0], Behavior::Raise).unwrap_err().to_string().contains("Division by zero encountered"));
+    assert!(check_precondition_oob_gather(&[4], &[0, 3], Behavior::Raise).is_ok());
+    assert!(check_precondition_oob_gather(&[4], &[4], Behavior::Ignore).is_ok());
+    assert!(check_precondition_oob_gather(&[4], &[4], Behavior::Raise).unwrap_err().to_string().contains("Out of bounds"));
+    assert!(check_precondition_oob_gather(&[4], &[-5], Behavior::Raise).is_err());
 }
