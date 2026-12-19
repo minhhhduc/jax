@@ -19,6 +19,7 @@ pub mod monitoring;
 pub mod nn;
 pub mod numpy;
 pub mod ops;
+pub mod pallas;
 pub mod random;
 pub mod r#ref;
 pub mod scipy;
