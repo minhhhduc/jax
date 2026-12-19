@@ -110,4 +110,15 @@ fn export_serialization_version_and_decision_helpers() {
     assert_eq!(DimPoly::from_const(5).to_const(), Some(5));
     assert_eq!(pa.sub(&pa).to_const(), Some(0));
     assert_eq!(pa.to_const(), None);
+
+    use jax::_src::export::shape_poly::{Comparator, SymbolicScope};
+    let mut scope = SymbolicScope::new();
+    scope.add_constraint(Comparator::Geq, pa.sub(&pb), "a >= b");
+    scope.mark_initialized();
+    assert!(scope.is_initialized());
+    assert!(scope.check_constraints(&env).is_ok()); // 7 >= 3
+    let mut bad_env = BTreeMap::new();
+    bad_env.insert("a".to_owned(), 2);
+    bad_env.insert("b".to_owned(), 5);
+    assert!(scope.check_constraints(&bad_env).unwrap_err().to_string().contains("a >= b"));
 }

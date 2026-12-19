@@ -317,6 +317,72 @@ impl fmt::Display for DimPoly {
     }
 }
 
+/// Comparison operator for symbolic dimension constraints (upstream `Comparator`).
+#[derive(Clone, Copy, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
+pub enum Comparator {
+    Eq,
+    Geq,
+}
+
+/// Explicit symbolic constraint `diff == 0` or `diff >= 0`.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DimConstraint {
+    pub cmp: Comparator,
+    pub diff: DimPoly,
+    pub debug_str: String,
+}
+
+/// Port of upstream `SymbolicScope`: stores explicit symbolic dimension constraints.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct SymbolicScope {
+    constraints: Vec<DimConstraint>,
+    initialized: bool,
+}
+
+impl SymbolicScope {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    pub fn add_constraint(&mut self, cmp: Comparator, diff: DimPoly, debug_str: impl Into<String>) {
+        self.constraints.push(DimConstraint {
+            cmp,
+            diff,
+            debug_str: debug_str.into(),
+        });
+    }
+
+    pub fn constraints(&self) -> &[DimConstraint] {
+        &self.constraints
+    }
+
+    pub fn mark_initialized(&mut self) {
+        self.initialized = true;
+    }
+
+    pub fn is_initialized(&self) -> bool {
+        self.initialized
+    }
+
+    /// Evaluates every explicit constraint under concrete variable bindings.
+    pub fn check_constraints(&self, env: &BTreeMap<String, usize>) -> Result<(), CoreIrError> {
+        for c in &self.constraints {
+            let val = c.diff.evaluate(env)?;
+            let ok = match c.cmp {
+                Comparator::Eq => val == 0,
+                Comparator::Geq => val >= 0,
+            };
+            if !ok {
+                return Err(value_error(format!(
+                    "Symbolic dimension constraint violated: {} (got {val})",
+                    c.debug_str
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 /// One dimension in a polymorphic shape specification.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum DimExpr {
