@@ -24,6 +24,7 @@ pub mod export;
 pub mod flatten_util;
 pub mod flattree;
 pub mod frozen_dict;
+pub mod gpu_info;
 pub mod hardware_utils;
 pub mod hashable_array;
 pub mod host_array;
