@@ -8,3 +8,5 @@
 !tests/**
 !benchmarks/
 !benchmarks/**
+!jaxlib/cache/
+!jaxlib/cache/**
