@@ -843,3 +843,30 @@ fn pallas_batch8_mpmd_registration_and_sc_lowering() {
     assert!(get_memory_space_for_core(PallasMemorySpace::Semaphore, CoreType::ScVectorSubcore).is_err());
     assert_eq!(SC_KERNEL_TYPES, [CoreType::ScScalarSubcore, CoreType::ScVectorSubcore]);
 }
+
+#[test]
+fn pallas_batch9_test_util_and_gpu_pallas_call() {
+    use jax::_src::pallas::mosaic_gpu::{
+        pallas_call::partition_grid_by_semantics,
+        pallas_call_registration::validate_barrier_collective_id,
+    };
+    use jax::_src::pallas::pallas_test_util::{
+        should_skip_pallas_test, should_skip_pallas_tpu_test,
+    };
+
+    assert!(should_skip_pallas_test(true, "cpu", false, true).is_none());
+    assert!(should_skip_pallas_test(true, "cuda", true, false).is_some());
+    assert!(should_skip_pallas_test(false, "cpu", false, false).is_some());
+    assert!(should_skip_pallas_test(false, "cuda", false, false).is_some());
+    assert!(should_skip_pallas_test(false, "cuda", true, true).is_some());
+    assert!(should_skip_pallas_test(false, "cuda", true, false).is_none());
+    assert!(should_skip_pallas_tpu_test(false, "cpu").is_some());
+    assert!(should_skip_pallas_tpu_test(true, "cpu").is_none());
+
+    let (seq, par) = partition_grid_by_semantics(&[4, 8, 16], Some(&["parallel", "sequential", "parallel"]));
+    assert_eq!(seq, vec![8]);
+    assert_eq!(par, vec![4, 16]);
+    assert!(validate_barrier_collective_id(false, None).is_ok());
+    assert!(validate_barrier_collective_id(true, Some(1)).is_ok());
+    assert!(validate_barrier_collective_id(true, None).is_err());
+}
