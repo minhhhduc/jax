@@ -134,4 +134,12 @@ fn export_serialization_version_and_decision_helpers() {
     assert_eq!(dec.is_geq(&pa.sub(&DimPoly::from_const(4))), ShapeDecision::True);
     assert_eq!(dec.is_geq(&pa.sub(&DimPoly::from_const(5))), ShapeDecision::Unknown);
     assert_eq!(dec.is_geq(&DimPoly::from_const(2).sub(&pb)), ShapeDecision::False);
+
+    use jax::_src::export::_export::DisabledSafetyCheck;
+    let p = DisabledSafetyCheck::platform();
+    assert_eq!(p.to_string(), "platform");
+    assert_eq!(p.is_custom_call(), None);
+    let cc = DisabledSafetyCheck::custom_call("my_op");
+    assert_eq!(cc.to_string(), "custom_call:my_op");
+    assert_eq!(cc.is_custom_call(), Some("my_op"));
 }
