@@ -784,4 +784,10 @@ fn creation_like_and_geomspace_helpers() {
         &f32_data(&jnp::heaviside(&arr(&[3], vec![-2.0, 0.0, 2.0]), &arr(&[1], vec![0.5])).unwrap()),
         &[0.0, 0.5, 1.0],
     );
+
+    let special = arr(&[4], vec![f32::NAN, f32::INFINITY, f32::NEG_INFINITY, 3.0]);
+    close(
+        &f32_data(&jnp::nan_to_num(&special, 0.0, 9.0, -9.0).unwrap()),
+        &[0.0, 9.0, -9.0, 3.0],
+    );
 }
