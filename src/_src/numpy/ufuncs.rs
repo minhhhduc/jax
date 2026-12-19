@@ -206,3 +206,30 @@ pub fn fmax(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError
 pub fn fmin(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     minimum(x, y)
 }
+
+/// `jnp.isposinf`: element-wise `True` where `x == +inf`.
+pub fn isposinf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let zero = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(0.0))?;
+    logical_and(&isinf(x)?, &greater(x, &zero)?)
+}
+
+/// `jnp.isneginf`: element-wise `True` where `x == -inf`.
+pub fn isneginf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let zero = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(0.0))?;
+    logical_and(&isinf(x)?, &less(x, &zero)?)
+}
+
+/// `jnp.nan_to_num`: replace NaN with `nan`, +inf with `posinf`, -inf with `neginf`.
+pub fn nan_to_num(
+    x: &CoreIrValue,
+    nan: f32,
+    posinf: f32,
+    neginf: f32,
+) -> Result<CoreIrValue, CoreIrError> {
+    let nan_v = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(nan))?;
+    let pos_v = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(posinf))?;
+    let neg_v = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(neginf))?;
+    let r = super::lax_numpy::where_(&isnan(x)?, &nan_v, x)?;
+    let r = super::lax_numpy::where_(&isposinf(&r)?, &pos_v, &r)?;
+    super::lax_numpy::where_(&isneginf(&r)?, &neg_v, &r)
+}
