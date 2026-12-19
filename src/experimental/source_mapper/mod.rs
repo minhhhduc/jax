@@ -35,3 +35,9 @@ impl SourceMap {
         self.entries.is_empty()
     }
 }
+
+pub mod common;
+pub mod generate_map;
+pub mod hlo;
+pub mod jaxpr;
+pub mod mlir;

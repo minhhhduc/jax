@@ -37,3 +37,5 @@ impl KeyReuseTracker {
         self.consumed.len()
     }
 }
+
+pub mod _core;
