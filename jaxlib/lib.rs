@@ -7,8 +7,16 @@
 
 pub mod cache;
 pub mod config;
-
+pub mod cpu_sparse;
+pub mod gpu_common_utils;
+pub mod gpu_linalg;
+pub mod gpu_prng;
+pub mod gpu_rnn;
+pub mod gpu_solver;
+pub mod gpu_sparse;
+pub mod gpu_triton;
 pub mod guard;
+pub mod lapack;
 pub mod pjrt_buffer;
 pub mod pjrt_c_api;
 pub mod pjrt_client;
@@ -18,5 +26,6 @@ pub mod pjrt_executable;
 pub mod pjrt_loader;
 pub mod pjrt_memory;
 pub mod pjrt_plugin;
+pub mod plugin_support;
 pub mod python_compat;
 pub mod xla_client;
