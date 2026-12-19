@@ -1694,3 +1694,173 @@ pub fn corrcoef(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     .map_err(|e| shape_error(e.to_string()))?;
     Ok(std::sync::Arc::new(res) as CoreIrValue)
 }
+
+/// `jnp.isscalar`: returns `true` if `element` has rank 0.
+pub fn isscalar(element: &CoreIrValue) -> Result<bool, CoreIrError> {
+    Ok(host_shape(element)?.is_empty())
+}
+
+/// `jnp.iscomplex`: returns a bool array where `imag(x) != 0`.
+pub fn iscomplex(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let im = super::ufuncs::imag(x)?;
+    let zero = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(0.0))?;
+    super::ufuncs::not_equal(&im, &zero)
+}
+
+/// `jnp.isreal`: returns a bool array where `imag(x) == 0`.
+pub fn isreal(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let im = super::ufuncs::imag(x)?;
+    let zero = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(0.0))?;
+    super::ufuncs::equal(&im, &zero)
+}
+
+/// `jnp.ediff1d`: differences between consecutive elements of the flattened array.
+pub fn ediff1d(ary: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let vals = storage_to_f64_vec(host_array(ary)?)?;
+    if vals.len() < 2 {
+        let arr = crate::_src::host_array::HostArray::from_storage(
+            vec![0],
+            crate::_src::host_array::HostStorage::F32(Vec::new()),
+        )
+        .map_err(|e| shape_error(e.to_string()))?;
+        return Ok(std::sync::Arc::new(arr) as CoreIrValue);
+    }
+    let out: Vec<f32> = vals.windows(2).map(|w| (w[1] - w[0]) as f32).collect();
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        vec![out.len()],
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.flatnonzero`: return indices that are non-zero in the flattened version of `a`.
+pub fn flatnonzero(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let vals = storage_to_f64_vec(host_array(a)?)?;
+    let idx: Vec<i32> = vals
+        .into_iter()
+        .enumerate()
+        .filter_map(|(i, v)| if v != 0.0 { Some(i as i32) } else { None })
+        .collect();
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        vec![idx.len()],
+        crate::_src::host_array::HostStorage::I32(idx),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.indices`: return an array representing the indices of a grid.
+pub fn indices(dimensions: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    let ndim = dimensions.len();
+    let total: usize = dimensions.iter().product();
+    let mut strides = vec![1usize; ndim];
+    for i in (0..ndim.saturating_sub(1)).rev() {
+        strides[i] = strides[i + 1] * dimensions[i + 1];
+    }
+    let mut out = Vec::with_capacity(ndim * total);
+    for axis in 0..ndim {
+        let dim = dimensions[axis];
+        let stride = strides[axis];
+        for flat in 0..total {
+            out.push(((flat / stride) % dim) as i32);
+        }
+    }
+    let mut shape = Vec::with_capacity(ndim + 1);
+    shape.push(ndim);
+    shape.extend_from_slice(dimensions);
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        shape,
+        crate::_src::host_array::HostStorage::I32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.diag_indices_from`: return the indices to access the main diagonal from an array.
+pub fn diag_indices_from(arr: &CoreIrValue) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    let shape = host_shape(arr)?;
+    if shape.len() < 2 {
+        return Err(shape_error("input array must be at least 2-D"));
+    }
+    let n = shape[0];
+    if shape.iter().any(|&d| d != n) {
+        return Err(shape_error("All dimensions of input must be of equal length"));
+    }
+    diag_indices(n, shape.len())
+}
+
+/// `jnp.triu_indices_from`: return the indices for the upper-triangle of `arr`.
+pub fn triu_indices_from(arr: &CoreIrValue, k: isize) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let shape = host_shape(arr)?;
+    if shape.len() != 2 {
+        return Err(shape_error("input array must be 2-D"));
+    }
+    triu_indices(shape[0], k, Some(shape[1]))
+}
+
+/// `jnp.tril_indices_from`: return the indices for the lower-triangle of `arr`.
+pub fn tril_indices_from(arr: &CoreIrValue, k: isize) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let shape = host_shape(arr)?;
+    if shape.len() != 2 {
+        return Err(shape_error("input array must be 2-D"));
+    }
+    tril_indices(shape[0], k, Some(shape[1]))
+}
+
+/// `jnp.trim_zeros`: trim leading and/or trailing zeros from a 1-D array (`trim`: "f", "b", "fb").
+pub fn trim_zeros(filt: &CoreIrValue, trim: &str) -> Result<CoreIrValue, CoreIrError> {
+    let vals = storage_to_f64_vec(host_array(filt)?)?;
+    let mut start = 0usize;
+    let mut end = vals.len();
+    if trim.contains('f') || trim.contains('F') {
+        while start < end && vals[start] == 0.0 {
+            start += 1;
+        }
+    }
+    if trim.contains('b') || trim.contains('B') {
+        while end > start && vals[end - 1] == 0.0 {
+            end -= 1;
+        }
+    }
+    let out: Vec<f32> = vals[start..end].iter().map(|&v| v as f32).collect();
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        vec![out.len()],
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// `jnp.extract`: return the elements of an array that satisfy some condition.
+pub fn extract(condition: &CoreIrValue, arr: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let cond = storage_to_f64_vec(host_array(condition)?)?;
+    let vals = storage_to_f64_vec(host_array(arr)?)?;
+    let out: Vec<f32> = vals
+        .into_iter()
+        .zip(cond)
+        .filter_map(|(v, c)| if c != 0.0 { Some(v as f32) } else { None })
+        .collect();
+    let res = crate::_src::host_array::HostArray::from_storage(
+        vec![out.len()],
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(res) as CoreIrValue)
+}
+
+/// `jnp.compress`: return selected slices of an array along given axis (flattened when `axis` is `None`).
+pub fn compress(condition: &CoreIrValue, a: &CoreIrValue, axis: Option<isize>) -> Result<CoreIrValue, CoreIrError> {
+    match axis {
+        None => extract(condition, a),
+        Some(ax) => {
+            let cond = storage_to_f64_vec(host_array(condition)?)?;
+            let indices: Vec<i64> = cond
+                .into_iter()
+                .enumerate()
+                .filter_map(|(i, c)| if c != 0.0 { Some(i as i64) } else { None })
+                .collect();
+            super::indexing::take(a, &indices, Some(ax))
+        }
+    }
+}

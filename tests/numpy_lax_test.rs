@@ -1025,3 +1025,55 @@ fn batch_linalg_and_tensor_contractions() {
         &[11.0],
     );
 }
+
+#[test]
+fn batch_indices_and_filters() {
+    use jax::_src::numpy::{lax_numpy, reductions};
+
+    assert!(lax_numpy::isscalar(&arr(&[], vec![1.0])).unwrap());
+    assert!(!lax_numpy::isscalar(&arr(&[1], vec![1.0])).unwrap());
+    let ic = lax_numpy::iscomplex(&arr(&[2], vec![1.0, 2.0])).unwrap();
+    match host(&ic).storage() {
+        jax::_src::host_array::HostStorage::Bool(v) => assert_eq!(v, &vec![false, false]),
+        other => panic!("expected bool storage, got {other:?}"),
+    }
+    let ir = lax_numpy::isreal(&arr(&[2], vec![1.0, 2.0])).unwrap();
+    match host(&ir).storage() {
+        jax::_src::host_array::HostStorage::Bool(v) => assert_eq!(v, &vec![true, true]),
+        other => panic!("expected bool storage, got {other:?}"),
+    }
+    close(&f32_data(&lax_numpy::ediff1d(&arr(&[4], vec![1.0, 2.0, 4.0, 7.0])).unwrap()), &[1.0, 2.0, 3.0]);
+    assert_eq!(i32_data(&lax_numpy::flatnonzero(&arr(&[5], vec![0.0, 3.0, 0.0, -1.0, 0.0])).unwrap()), vec![1, 3]);
+    let grid = lax_numpy::indices(&[2, 3]).unwrap();
+    assert_eq!(host(&grid).shape(), &[2, 2, 3]);
+    assert_eq!(i32_data(&grid), vec![0, 0, 0, 1, 1, 1, 0, 1, 2, 0, 1, 2]);
+
+    let m = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    let dif = lax_numpy::diag_indices_from(&m).unwrap();
+    assert_eq!(dif.len(), 2);
+    assert_eq!(i32_data(&dif[0]), vec![0, 1]);
+    let (ur, uc) = lax_numpy::triu_indices_from(&m, 0).unwrap();
+    assert_eq!(i32_data(&ur), vec![0, 0, 1]);
+    assert_eq!(i32_data(&uc), vec![0, 1, 1]);
+    let (lr, lc) = lax_numpy::tril_indices_from(&m, 0).unwrap();
+    assert_eq!(i32_data(&lr), vec![0, 1, 1]);
+    assert_eq!(i32_data(&lc), vec![0, 0, 1]);
+    close(
+        &f32_data(&lax_numpy::trim_zeros(&arr(&[6], vec![0.0, 0.0, 1.0, 2.0, 0.0, 0.0]), "fb").unwrap()),
+        &[1.0, 2.0],
+    );
+    close(
+        &f32_data(&lax_numpy::extract(&arr(&[4], vec![0.0, 1.0, 0.0, 1.0]), &arr(&[4], vec![10.0, 20.0, 30.0, 40.0])).unwrap()),
+        &[20.0, 40.0],
+    );
+    close(
+        &f32_data(&lax_numpy::compress(&arr(&[2], vec![0.0, 1.0]), &m, Some(0)).unwrap()),
+        &[3.0, 4.0],
+    );
+    let nz = reductions::count_nonzero(&arr(&[4], vec![0.0, 1.0, 0.0, 2.0]), None, false).unwrap();
+    match host(&nz).storage() {
+        jax::_src::host_array::HostStorage::I32(v) => assert_eq!(v, &vec![2]),
+        jax::_src::host_array::HostStorage::I64(v) => assert_eq!(v, &vec![2]),
+        other => panic!("expected int storage, got {other:?}"),
+    }
+}
