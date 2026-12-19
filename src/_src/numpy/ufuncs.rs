@@ -55,6 +55,10 @@ unary_op!(
     sign => sign_p,
     reciprocal => reciprocal_p,
     logical_not => not_p,
+    arcsinh => asinh_p,
+    arccosh => acosh_p,
+    arctanh => atanh_p,
+    invert => bitwise_not_p,
 );
 
 binary_op!(
@@ -65,6 +69,7 @@ binary_op!(
     remainder => rem_p,
     true_divide => div_p,
     power => pow_p,
+    float_power => pow_p,
     maximum => max_p,
     minimum => min_p,
     equal => eq_p,
@@ -75,6 +80,12 @@ binary_op!(
     greater_equal => ge_p,
     logical_and => and_p,
     logical_or => or_p,
+    arctan2 => atan2_p,
+    bitwise_and => and_p,
+    bitwise_or => or_p,
+    bitwise_xor => xor_p,
+    left_shift => shift_left_p,
+    right_shift => shift_right_arithmetic_p,
 );
 
 /// `jnp.logaddexp` over the host reference seam.
@@ -232,4 +243,96 @@ pub fn nan_to_num(
     let r = super::lax_numpy::where_(&isnan(x)?, &nan_v, x)?;
     let r = super::lax_numpy::where_(&isposinf(&r)?, &pos_v, &r)?;
     super::lax_numpy::where_(&isneginf(&r)?, &neg_v, &r)
+}
+
+/// `jnp.mod`: alias for `remainder`.
+pub fn mod_(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    remainder(x, y)
+}
+
+/// `jnp.floor_divide`: largest integer less than or equal to the division of the inputs.
+pub fn floor_divide(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    floor(&divide(x, y)?)
+}
+
+/// `jnp.fmod`: element-wise C-style remainder of division (sign of dividend).
+pub fn fmod(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let q = super::lax_numpy::trunc(&divide(x, y)?)?;
+    subtract(x, &multiply(&q, y)?)
+}
+
+/// `jnp.divmod`: element-wise quotient and remainder simultaneously.
+pub fn divmod(
+    x: &CoreIrValue,
+    y: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    Ok((floor_divide(x, y)?, mod_(x, y)?))
+}
+
+/// `jnp.ldexp`: return `x1 * 2**x2`, element-wise.
+pub fn ldexp(x1: &CoreIrValue, x2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    multiply(x1, &exp2(x2)?)
+}
+
+/// `jnp.rint`: round elements of the array to the nearest integer (ties to even).
+pub fn rint(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    use crate::_src::host_array::{HostArray, HostStorage};
+    let arr = host_array(x)?;
+    let shape = arr.shape().to_vec();
+    let storage = match arr.storage() {
+        HostStorage::F32(v) => HostStorage::F32(v.iter().map(|a| a.round_ties_even()).collect()),
+        HostStorage::F64(v) => HostStorage::F64(v.iter().map(|a| a.round_ties_even()).collect()),
+        other => other.clone(),
+    };
+    let out = HostArray::from_storage(shape, storage)
+        .map_err(|error| shape_error(error.to_string()))?;
+    Ok(std::sync::Arc::new(out) as CoreIrValue)
+}
+
+/// `jnp.bitwise_not` / `jnp.bitwise_invert`: aliases for `invert`.
+pub fn bitwise_not(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    invert(x)
+}
+
+pub fn bitwise_invert(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    invert(x)
+}
+
+fn is_complex_dtype(dtype: crate::_src::dtypes::DType) -> bool {
+    matches!(
+        dtype,
+        crate::_src::dtypes::DType::Complex64 | crate::_src::dtypes::DType::Complex128
+    )
+}
+
+/// `jnp.real`: return the real part of the complex argument (identity for real dtypes).
+pub fn real(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    if is_complex_dtype(host_array(x)?.dtype()) {
+        unary(lax::real_p(), x)
+    } else {
+        Ok(x.clone())
+    }
+}
+
+/// `jnp.imag`: return the imaginary part of the complex argument (zeros for real dtypes).
+pub fn imag(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let arr = host_array(x)?;
+    if is_complex_dtype(arr.dtype()) {
+        unary(lax::imag_p(), x)
+    } else {
+        super::array_creation::zeros_like(x, Some(arr.dtype()))
+    }
+}
+
+/// `jnp.conj` / `jnp.conjugate`: complex conjugate (identity for real dtypes).
+pub fn conj(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    if is_complex_dtype(host_array(x)?.dtype()) {
+        unary(lax::conj_p(), x)
+    } else {
+        Ok(x.clone())
+    }
+}
+
+pub fn conjugate(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    conj(x)
 }
