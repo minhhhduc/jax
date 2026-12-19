@@ -100,3 +100,40 @@ pub fn map_coordinates(
             .expect("map_coordinates result shape matches buffer"),
     ) as CoreIrValue)
 }
+
+/// 1-D Gaussian filter on `input` with standard deviation `sigma` and boundary `mode`.
+pub fn gaussian_filter1d(
+    input: &[f64],
+    sigma: f64,
+    mode: &str,
+    cval: f64,
+) -> Result<Vec<f64>, CoreIrError> {
+    if sigma < 0.0 {
+        return Err(value_error("sigma must be non-negative"));
+    }
+    if input.is_empty() || sigma == 0.0 {
+        return Ok(input.to_vec());
+    }
+    let radius = (4.0 * sigma).ceil() as isize;
+    let mut kernel = Vec::with_capacity((2 * radius + 1) as usize);
+    let mut sum = 0.0;
+    let denom = 2.0 * sigma * sigma;
+    for k in -radius..=radius {
+        let w = (-(k as f64 * k as f64) / denom).exp();
+        kernel.push(w);
+        sum += w;
+    }
+    for w in &mut kernel {
+        *w /= sum;
+    }
+    let mut out = Vec::with_capacity(input.len());
+    for i in 0..input.len() as isize {
+        let mut acc = 0.0;
+        for (idx, &w) in kernel.iter().enumerate() {
+            let k = idx as isize - radius;
+            acc += sample_1d(input, i + k, mode, cval)? * w;
+        }
+        out.push(acc);
+    }
+    Ok(out)
+}

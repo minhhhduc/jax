@@ -33,3 +33,13 @@ fn map_coordinates_order_0_and_1_with_boundary_modes() {
 
     assert!(ndimage::map_coordinates(&input, &coords, 3, "constant", 0.0).is_err());
 }
+
+#[test]
+fn gaussian_filter1d_preserves_constant() {
+    let input = vec![5.0; 10];
+    let out = ndimage::gaussian_filter1d(&input, 1.5, "nearest", 0.0).unwrap();
+    assert_eq!(out.len(), 10);
+    assert!(out.iter().all(|&v| (v - 5.0).abs() < 1e-12));
+    assert_eq!(ndimage::gaussian_filter1d(&input, 0.0, "nearest", 0.0).unwrap(), input);
+    assert!(ndimage::gaussian_filter1d(&input, -1.0, "nearest", 0.0).is_err());
+}

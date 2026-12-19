@@ -43,3 +43,10 @@ fn convolve_and_correlate_modes() {
     );
     assert!(signal::convolve(&a, &b, "invalid").is_err());
 }
+
+#[test]
+fn detrend_linear_removes_exact_line() {
+    let line: Vec<f64> = (0..5).map(|i| 2.0 * i as f64 + 3.0).collect();
+    let d = signal::detrend_linear(&line);
+    assert!(d.iter().all(|&v| v.abs() < 1e-12));
+}
