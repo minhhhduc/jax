@@ -959,3 +959,19 @@ fn pallas_batch12_fusible_dtype_callbacks_and_sc_primitives() {
     assert!(validate_load_mask(&[4, 8], &[4, 8], DType::Int32).is_err());
     assert!(validate_load_mask(&[4, 8], &[4, 4], DType::Bool).is_err());
 }
+
+#[test]
+fn pallas_batch13_gpu_interpret_validators() {
+    use jax::_src::pallas::mosaic_gpu::interpret::{
+        interpret_pallas_call::validate_grid_and_cluster_dims,
+        jaxpr_interpret::validate_gpu_memory_space,
+    };
+
+    assert!(validate_gpu_memory_space(None).is_ok());
+    assert!(validate_gpu_memory_space(Some("smem")).is_ok());
+    assert!(validate_gpu_memory_space(Some("hbm")).is_err());
+
+    assert!(validate_grid_and_cluster_dims(&[2, 4, 2], 0, &[2, 2], &[2], 2).is_ok());
+    assert!(validate_grid_and_cluster_dims(&[2, 4], 1, &[2, 4], &[], 1).is_err());
+    assert!(validate_grid_and_cluster_dims(&[2, 4], 0, &[2, 2], &[], 1).is_err());
+}
