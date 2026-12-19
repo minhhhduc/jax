@@ -1,4 +1,5 @@
 //! Upstream `jax/_src/lax` modules.
+pub mod _reduction_order;
 pub mod ann;
 pub mod bessel;
 pub mod convolution;
