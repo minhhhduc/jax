@@ -3,9 +3,11 @@
 pub mod array_api_metadata;
 pub mod array_constructors;
 pub mod array_creation;
+pub mod array_methods;
 pub mod einsum;
 pub mod error;
 pub mod fft;
+pub mod hijax;
 pub mod index_tricks;
 pub mod indexing;
 pub mod lax_numpy;
@@ -18,5 +20,6 @@ pub mod sorting;
 pub mod tensor_contractions;
 pub mod ufunc_api;
 pub mod ufuncs;
+pub mod util;
 pub mod vectorize;
 pub mod window_functions;
