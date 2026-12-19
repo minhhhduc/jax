@@ -24,3 +24,8 @@ impl TritonCompilerParams {
         Ok(())
     }
 }
+
+pub mod core;
+pub mod lowering;
+pub mod pallas_call_registration;
+pub mod primitives;
