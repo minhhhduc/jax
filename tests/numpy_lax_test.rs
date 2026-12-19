@@ -1077,3 +1077,22 @@ fn batch_indices_and_filters() {
         other => panic!("expected int storage, got {other:?}"),
     }
 }
+
+#[test]
+fn bitwise_and_shift_ufuncs() {
+    use jax::_src::host_array::HostStorage;
+    use jax::_src::numpy::ufuncs;
+
+    let a = Arc::new(HostArray::from_storage(vec![2], HostStorage::I32(vec![6, 3])).unwrap()) as CoreIrValue;
+    let b = Arc::new(HostArray::from_storage(vec![2], HostStorage::I32(vec![3, 5])).unwrap()) as CoreIrValue;
+    let s = Arc::new(HostArray::from_storage(vec![2], HostStorage::I32(vec![1, 2])).unwrap()) as CoreIrValue;
+
+    assert_eq!(i32_data(&ufuncs::bitwise_and(&a, &b).unwrap()), vec![2, 1]);
+    assert_eq!(i32_data(&ufuncs::bitwise_or(&a, &b).unwrap()), vec![7, 7]);
+    assert_eq!(i32_data(&ufuncs::bitwise_xor(&a, &b).unwrap()), vec![5, 6]);
+    assert_eq!(i32_data(&ufuncs::invert(&a).unwrap()), vec![!6, !3]);
+    assert_eq!(i32_data(&ufuncs::bitwise_not(&a).unwrap()), vec![!6, !3]);
+    assert_eq!(i32_data(&ufuncs::bitwise_invert(&a).unwrap()), vec![!6, !3]);
+    assert_eq!(i32_data(&ufuncs::left_shift(&a, &s).unwrap()), vec![12, 12]);
+    assert_eq!(i32_data(&ufuncs::right_shift(&a, &s).unwrap()), vec![3, 0]);
+}
