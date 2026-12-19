@@ -407,3 +407,121 @@ fn pallas_gpu_matmul_and_collective_ops_source() {
     )
     .is_err());
 }
+
+#[test]
+fn pallas_gpu_ragged_and_tpu_paged_attention_source() {
+    use jax::experimental::pallas::ops::gpu::{
+        blackwell_matmul_mgpu::MatmulDimension,
+        blackwell_ragged_dot_mgpu::TuningConfig as BlackwellRaggedConfig,
+        ragged_dot_mgpu::{validate_ragged_dot, GroupInfo},
+        transposed_ragged_dot_mgpu::{compute_group_block_bounds, validate_transposed_ragged_dot},
+    };
+    use jax::experimental::pallas::ops::tpu::{
+        megablox::ops::{gmm_fwd_f64, DEFAULT_TILING, GMM_NONDIFF_ARGNUMS},
+        paged_attention::paged_attention_kernel::{
+            validate_paged_attention_inputs, MegacoreMode, DEFAULT_MASK_VALUE as PA_MASK,
+        },
+        ragged_paged_attention::kernel::{
+            dynamic_validate_inputs, static_validate_inputs, DEFAULT_MASK_VALUE as RPA_MASK,
+        },
+    };
+
+    let gi = GroupInfo::create(&[10, 5], 8, 1);
+    assert_eq!(gi.group_id, 0);
+    assert_eq!(gi.block, 1);
+    assert_eq!(gi.actual_start, 8);
+    assert_eq!(gi.actual_end, 10);
+    assert_eq!(gi.actual_size, 2);
+    assert_eq!(
+        validate_ragged_dot((16, 64), (2, 64, 32), 2, DType::Float16, DType::Float16, 32, false)
+            .unwrap(),
+        (16, 64, 32, 2)
+    );
+    assert!(
+        validate_ragged_dot((16, 64), (2, 64, 32), 3, DType::Float16, DType::Float16, 32, false)
+            .is_err()
+    );
+
+    let brc = BlackwellRaggedConfig {
+        tile_m: 128,
+        tile_n: 128,
+        tile_k: 64,
+        max_concurrent_steps: 2,
+        collective: true,
+        grid_tile_width: 1,
+        grid_minor_dim: MatmulDimension::N,
+        epilogue_tile_n: 64,
+    };
+    assert_eq!(brc.effective_tiles(), (256, 256));
+    assert_eq!(brc.k_iters(256), 4);
+
+    let bounds = compute_group_block_bounds(&[10, 14], 8);
+    assert_eq!(bounds.group_starts, vec![0, 10]);
+    assert_eq!(bounds.group_ends, vec![10, 24]);
+    assert_eq!(bounds.group_block_starts, vec![0, 8]);
+    assert_eq!(bounds.group_block_ends, vec![16, 24]);
+    assert_eq!(bounds.group_num_blocks, vec![2, 2]);
+    assert!(validate_transposed_ragged_dot(
+        (64, 128),
+        (64, 256),
+        DType::Bfloat16,
+        DType::Bfloat16,
+        64,
+        128
+    )
+    .is_ok());
+
+    assert_eq!(GMM_NONDIFF_ARGNUMS, [3, 4, 7, 8]);
+    assert_eq!(DEFAULT_TILING, (128, 128, 128));
+    let (out, n_groups) = gmm_fwd_f64(&[1.0, 2.0], 2, &[3.0, 4.0], 1, &[1]);
+    assert_eq!(out, vec![11.0]);
+    assert_eq!(n_groups, 1);
+
+    assert_eq!(PA_MASK, -0.7 * f32::MAX);
+    assert_eq!(RPA_MASK, -0.7 * f32::MAX);
+    assert_eq!(
+        validate_paged_attention_inputs(
+            (4, 8, 64),
+            (2, 10, 16, 64),
+            (2, 10, 16, 64),
+            &[4],
+            DType::Int32,
+            (4, 8),
+            4,
+            MegacoreMode::KvHead
+        )
+        .unwrap(),
+        (2, 4)
+    );
+    assert!(validate_paged_attention_inputs(
+        (3, 8, 64),
+        (2, 10, 16, 64),
+        (2, 10, 16, 64),
+        &[3],
+        DType::Int32,
+        (3, 8),
+        4,
+        MegacoreMode::Batch
+    )
+    .is_err());
+
+    assert!(static_validate_inputs(
+        (64, 8, 64),
+        (16, 16, 4, 64),
+        &[4],
+        DType::Int32,
+        (4, 8),
+        DType::Int32,
+        &[5],
+        DType::Int32,
+        &[1],
+        Some(32),
+        None,
+        Some(4),
+        Some(8),
+        Some(1024),
+    )
+    .is_ok());
+    assert!(dynamic_validate_inputs(64, 16, 4, 8, &[32, 16, 0, 0], &[0, 8, 12, 12, 12], 2).is_ok());
+    assert!(dynamic_validate_inputs(64, 16, 4, 8, &[4, 16, 0, 0], &[0, 8, 12, 12, 12], 2).is_err());
+}
