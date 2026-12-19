@@ -1,4 +1,4 @@
-//! Array constructors from jax/_src/numpy/array_constructors.py.
+//! Array constructors from `jax/_src/numpy/array_constructors.py`.
 
 use crate::_src::core::CoreIrValue;
 use crate::_src::host_array::HostArray;
