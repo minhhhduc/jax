@@ -1161,8 +1161,43 @@ fn eval_lax_primitive(
                 feature_group_count,
             )?)
         }
+        "reduce_sum" | "reduce_max" | "reduce_min" | "reduce_prod" | "reduce_and"
+        | "reduce_or" => {
+            require_args(arrays, 1, name)?;
+            let axes_bigint: Vec<num_bigint::BigInt> = param_ints(params, "axes")
+                .map_err(CoreIrError::Source)?
+                .unwrap_or_default();
+            super::lax::check_reduction_axes(
+                &arrays[0]
+                    .shape()
+                    .iter()
+                    .map(|&dim| num_bigint::BigInt::from(dim))
+                    .collect::<Vec<_>>(),
+                arrays[0].dtype(),
+                &axes_bigint,
+            )
+            .map_err(CoreIrError::Source)?;
+            let axes: Vec<isize> = axes_bigint
+                .iter()
+                .map(|axis| axis.to_string().parse::<isize>().unwrap_or(0))
+                .collect();
+            let computation = match name {
+                "reduce_sum" => reference::ReduceComputation::Add,
+                "reduce_max" => reference::ReduceComputation::Max,
+                "reduce_min" => reference::ReduceComputation::Min,
+                "reduce_prod" => reference::ReduceComputation::Mul,
+                "reduce_and" => reference::ReduceComputation::And,
+                _ => reference::ReduceComputation::Or,
+            };
+            let init = reduce_identity_scalar(arrays[0].dtype(), computation);
+            single(reference::reduce(&arrays[0], init, computation, &axes).map_err(host_error)?)
+        }
         "reduce" => Err(provider_error(format!(
             "{name} has no host execution path; use the native backend"
+        ))),
+        "psum" | "pmax" | "pmin" | "pxor" => Err(provider_error(format!(
+            "{name} requires a mapped axis context/device mesh; the host-array provider cannot \
+             execute collectives"
         ))),
         other => Err(provider_error(format!(
             "primitive {other} is not implemented by the host evaluation provider"
@@ -1869,6 +1904,68 @@ enum WindowReducer<'a> {
     Jaxpr(&'a super::super::core::Jaxpr),
     /// Fold a monoid primitive (`add`/`max`/`min`) over each window.
     Monoid(BinOp),
+}
+
+/// Identity scalar for the fixed reduction primitives (`lax._zero`,
+/// `lax._get_max_identity`, `lax._get_min_identity`, `lax._one`).
+fn reduce_identity_scalar(
+    dtype: DType,
+    computation: reference::ReduceComputation,
+) -> HostScalar {
+    use reference::ReduceComputation as Op;
+    let integer = matches!(
+        dtype,
+        DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64
+    );
+    let unsigned = matches!(
+        dtype,
+        DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64
+    );
+    let boolean = dtype == DType::Bool;
+    match computation {
+        Op::Add => {
+            if unsigned {
+                HostScalar::U64(0)
+            } else if integer || boolean {
+                HostScalar::I64(0)
+            } else {
+                HostScalar::F64(0.0)
+            }
+        }
+        Op::Mul => {
+            if unsigned {
+                HostScalar::U64(1)
+            } else if integer || boolean {
+                HostScalar::I64(1)
+            } else {
+                HostScalar::F64(1.0)
+            }
+        }
+        Op::Max => {
+            if unsigned {
+                HostScalar::U64(u64::MIN)
+            } else if integer {
+                HostScalar::I64(i64::MIN)
+            } else if boolean {
+                HostScalar::Bool(false)
+            } else {
+                HostScalar::F64(f64::NEG_INFINITY)
+            }
+        }
+        Op::Min => {
+            if unsigned {
+                HostScalar::U64(u64::MAX)
+            } else if integer {
+                HostScalar::I64(i64::MAX)
+            } else if boolean {
+                HostScalar::Bool(true)
+            } else {
+                HostScalar::F64(f64::INFINITY)
+            }
+        }
+        Op::And => HostScalar::Bool(true),
+        Op::Or | Op::Xor => HostScalar::Bool(false),
+    }
 }
 
 /// Host `lax.reduce_window`: fold the reducer over each window.

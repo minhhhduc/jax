@@ -1846,6 +1846,138 @@ pub fn reduce_p() -> &'static PrimitiveRef {
     &REDUCE_P
 }
 
+/// Source `_reduce_op_shape_rule` validation: unique, in-range axes.
+pub fn check_reduction_axes(
+    shape: &[BigInt],
+    dtype: DType,
+    axes: &[BigInt],
+) -> Result<(), SourceError> {
+    let mut seen = std::collections::HashSet::new();
+    if !axes.iter().all(|axis| seen.insert(axis.clone())) {
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "duplicate value in 'axes' of reduction: {}",
+                python_tuple(axes)
+            ),
+        ));
+    }
+    let ndim = BigInt::from(shape.len());
+    let out_of_bounds = axes
+        .iter()
+        .any(|axis| axis < &BigInt::from(0) || axis >= &ndim);
+    if out_of_bounds {
+        let operand = format!(
+            "{}[{}]",
+            utils::dtype_to_string(dtype),
+            shape
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(",")
+        );
+        return Err(SourceError::new(
+            super::super::core::SourceErrorClass::ValueError,
+            format!(
+                "reduction axes {} contains out-of-bounds indices for {}.",
+                python_tuple(axes),
+                operand
+            ),
+        ));
+    }
+    Ok(())
+}
+
+/// Source `_reduce_op_shape_rule`: unique in-range axes, ones removed.
+pub fn reduce_op_shape_rule(
+    comparison: &super::super::core::AvalComparison,
+    axes: &[BigInt],
+) -> Result<Vec<BigInt>, SourceError> {
+    check_reduction_axes(&comparison.shape, comparison.dtype, axes)?;
+    Ok(comparison
+        .shape
+        .iter()
+        .enumerate()
+        .filter(|(index, _)| !axes.iter().any(|axis| axis == &BigInt::from(*index)))
+        .map(|(_, dim)| dim.clone())
+        .collect())
+}
+
+macro_rules! reduce_op_primitive {
+    ($getter:ident, $static:ident, $name:literal) => {
+        /// Source reduction primitive binding.
+        pub fn $getter() -> &'static PrimitiveRef {
+            static $static: LazyLock<PrimitiveRef> = LazyLock::new(|| {
+                let primitive = Primitive::new($name);
+                register_single_param_primitive(&primitive, |avals, params| {
+                    let comparison = operand_comparison(avals[0])?;
+                    let axes = param_ints(params, "axes")?.unwrap_or_default();
+                    let shape = reduce_op_shape_rule(&comparison, &axes)?;
+                    Ok(shaped_with(
+                        &comparison,
+                        shape,
+                        comparison.dtype,
+                        comparison.weak_type,
+                    ))
+                });
+                PrimitiveRef::new(primitive)
+            });
+            &$static
+        }
+    };
+}
+
+reduce_op_primitive!(reduce_sum_p, REDUCE_SUM_P, "reduce_sum");
+reduce_op_primitive!(reduce_max_p, REDUCE_MAX_P, "reduce_max");
+reduce_op_primitive!(reduce_min_p, REDUCE_MIN_P, "reduce_min");
+reduce_op_primitive!(reduce_prod_p, REDUCE_PROD_P, "reduce_prod");
+reduce_op_primitive!(reduce_and_p, REDUCE_AND_P, "reduce_and");
+reduce_op_primitive!(reduce_or_p, REDUCE_OR_P, "reduce_or");
+
+fn bind_reduce_op(
+    primitive: &'static PrimitiveRef,
+    operand: &super::super::core::CoreIrValue,
+    axes: &[usize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_host(
+        primitive,
+        std::slice::from_ref(operand),
+        host_params(vec![("axes", usizes(axes))]),
+    )
+}
+
+/// `lax.reduce_sum`.
+pub fn reduce_sum(
+    operand: &super::super::core::CoreIrValue,
+    axes: &[usize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_reduce_op(reduce_sum_p(), operand, axes)
+}
+
+/// `lax.reduce_max`.
+pub fn reduce_max(
+    operand: &super::super::core::CoreIrValue,
+    axes: &[usize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_reduce_op(reduce_max_p(), operand, axes)
+}
+
+/// `lax.reduce_min`.
+pub fn reduce_min(
+    operand: &super::super::core::CoreIrValue,
+    axes: &[usize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_reduce_op(reduce_min_p(), operand, axes)
+}
+
+/// `lax.reduce_prod`.
+pub fn reduce_prod(
+    operand: &super::super::core::CoreIrValue,
+    axes: &[usize],
+) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
+    bind_reduce_op(reduce_prod_p(), operand, axes)
+}
+
 // ---------------------------------------------------------------------------
 // Clamp, split and iota
 // ---------------------------------------------------------------------------
