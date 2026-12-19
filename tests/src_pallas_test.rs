@@ -1,4 +1,4 @@
-use jax::_src::pallas::core::{BlockSpec, MemorySpace};
+use jax::_src::pallas::core::{BlockDim, BlockSpec, MemorySpace};
 use jax::_src::pallas::cost_estimate::CostEstimate;
 use jax::_src::pallas::pallas_call::PallasCallOptions;
 use jax::_src::pallas::primitives::PALLAS_PRIMITIVE_NAMES;
@@ -7,8 +7,11 @@ use jax::_src::pallas::utils::{cdiv, next_power_of_2};
 
 #[test]
 fn src_pallas_helpers_work() {
-    let bs = BlockSpec::new(vec![Some(16), Some(32)], MemorySpace::Vmem);
-    assert_eq!(bs.memory_space, MemorySpace::Vmem);
+    let bs = BlockSpec::new(
+        vec![BlockDim::blocked(16), BlockDim::blocked(32)],
+        Some(MemorySpace::Default),
+    );
+    assert_eq!(bs.memory_space(), MemorySpace::Default);
 
     let ce = CostEstimate::default();
     assert_eq!(ce.flops, 0);
