@@ -1,0 +1,49 @@
+//! Source-verified tests for `mosaic/pipeline.py` and `mosaic/gpu/layouts.py`.
+
+use jax::_src::pallas::mosaic::pipeline::{
+    create_blocked_slice, create_bounded_slice, DynamicSlice,
+};
+use jax::experimental::mosaic::gpu::layouts::{
+    pprint_layout, to_layout_attr_string, FragmentedLayout, LayoutKind,
+};
+
+#[test]
+fn pipeline_blocked_and_bounded_slices() {
+    assert_eq!(
+        create_blocked_slice(1, 16, 64, None).unwrap(),
+        DynamicSlice { start: 16, size: 16 }
+    );
+    assert!(create_blocked_slice(0, 16, 50, None).is_err());
+    assert!(create_blocked_slice(0, 15, 50, Some(8)).is_err());
+    assert_eq!(
+        create_blocked_slice(3, 16, 50, Some(8)).unwrap(),
+        DynamicSlice { start: 48, size: 8 }
+    );
+    assert_eq!(
+        create_blocked_slice(0, 16, 50, Some(8)).unwrap(),
+        DynamicSlice { start: 0, size: 16 }
+    );
+
+    assert_eq!(
+        create_bounded_slice(40, 16, 16, 50, Some(8)).unwrap(),
+        DynamicSlice { start: 40, size: 16 }
+    );
+    assert_eq!(
+        create_bounded_slice(45, 16, 16, 50, Some(8)).unwrap(),
+        DynamicSlice { start: 45, size: 8 }
+    );
+}
+
+#[test]
+fn mosaic_gpu_layouts_pprint_and_attr() {
+    assert_eq!(
+        pprint_layout(&FragmentedLayout::Named(LayoutKind::Wgmma)),
+        "WGMMA"
+    );
+    assert_eq!(
+        pprint_layout(&FragmentedLayout::Named(LayoutKind::TmemNative)),
+        "TCGEN05_TMEM_NATIVE"
+    );
+    let splat = FragmentedLayout::WGSplatFragLayout { shape: vec![128, 64] };
+    assert!(to_layout_attr_string(&splat).contains("WGSplatFragLayout"));
+}

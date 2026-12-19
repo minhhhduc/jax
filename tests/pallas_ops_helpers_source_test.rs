@@ -1,0 +1,97 @@
+//! Source-verified tests for `splash_attention_mask`, `megablox/common`, and `random/prng_utils`.
+
+use jax::_src::dtypes::DType;
+use jax::experimental::pallas::ops::tpu::megablox::common::{
+    assert_is_supported_dtype, parse_tpu_generation, select_input_dtype,
+    supports_bfloat16_matmul_for_device,
+};
+use jax::experimental::pallas::ops::tpu::random::prng_utils::{
+    blocked_iota, compute_scalar_offset, round_up,
+};
+use jax::experimental::pallas::ops::tpu::splash_attention::splash_attention_mask::{
+    make_causal_mask, make_chunk_attention_mask, make_local_attention_mask, mask_and, mask_or,
+};
+
+#[test]
+fn splash_attention_masks_match_upstream() {
+    assert_eq!(
+        make_causal_mask((2, 3), 0),
+        vec![true, false, false, true, true, false]
+    );
+    assert_eq!(
+        make_local_attention_mask((3, 3), (Some(1), Some(0)), 0),
+        vec![true, false, false, true, true, false, false, true, true]
+    );
+    assert!(make_chunk_attention_mask((4, 4), 0).is_err());
+    let cm = make_chunk_attention_mask((4, 4), 2).unwrap();
+    // Row 2 belongs to chunk 1, so it attends only to kv=2, not kv=0,1
+    assert!(!cm[2 * 4]);
+    assert!(!cm[2 * 4 + 1]);
+    assert!(cm[2 * 4 + 2]);
+    assert!(!cm[2 * 4 + 3]);
+
+    let a = [true, false];
+    let b = [false, false];
+    assert_eq!(mask_or(&a, &b).unwrap(), vec![true, false]);
+    assert_eq!(mask_and(&a, &b).unwrap(), vec![false, false]);
+}
+
+#[test]
+fn megablox_common_and_prng_utils() {
+    assert_eq!(parse_tpu_generation("TPU v5p").unwrap(), 5);
+    assert_eq!(parse_tpu_generation("TPU7x").unwrap(), 7);
+    assert!(parse_tpu_generation("CPU").is_err());
+    assert!(supports_bfloat16_matmul_for_device("TPU v4"));
+    assert!(!supports_bfloat16_matmul_for_device("TPU v3"));
+    assert!(assert_is_supported_dtype(DType::Bfloat16).is_ok());
+    assert!(assert_is_supported_dtype(DType::Float64).is_err());
+    assert_eq!(
+        select_input_dtype(DType::Bfloat16, DType::Bfloat16, true),
+        DType::Bfloat16
+    );
+    assert_eq!(
+        select_input_dtype(DType::Bfloat16, DType::Float32, true),
+        DType::Float32
+    );
+
+    assert_eq!(round_up(13, 8), 16);
+    assert_eq!(blocked_iota(&[2, 2], &[4, 8]), vec![0, 1, 8, 9]);
+    assert_eq!(compute_scalar_offset(&[1, 2], &[4, 8], &[2, 2]), 20);
+}
+
+#[test]
+fn mosaic_gpu_tcgen05_mma_utils_and_wgmma() {
+    use jax::experimental::mosaic::gpu::mma_utils::{encode_addr, Dim, SmemDescriptor};
+    use jax::experimental::mosaic::gpu::tcgen05::{
+        create_instr_descriptor, TMEM_EXCLUSIVE_MAX_COLS, TMEM_MAX_COLS, TMEM_ROWS,
+    };
+    use jax::experimental::mosaic::gpu::wgmma::validate_wgmma_zero_args;
+
+    assert_eq!(TMEM_ROWS, 128);
+    assert_eq!(TMEM_MAX_COLS, 512);
+    assert_eq!(TMEM_EXCLUSIVE_MAX_COLS, 576);
+    let desc = create_instr_descriptor(DType::Float32, DType::Bfloat16, DType::Bfloat16, None).unwrap();
+    // d_type=1 (<<4 = 0x10), a_type=1 (<<7 = 0x80), b_type=1 (<<10 = 0x400)
+    assert_eq!(desc, 0x10 | 0x80 | 0x400);
+    assert!(create_instr_descriptor(DType::Float32, DType::Float64, DType::Float32, None).is_err());
+
+    assert_eq!(encode_addr(0x100), 0x10);
+    let smem = SmemDescriptor {
+        fastest_dim: Dim::K,
+        desc_const: 0x0040_0000,
+        mn_tiles: 4,
+        k_tiles: 4,
+        mn_tiling: 8,
+        k_tiling: 16,
+        mn_tile_stride: 128,
+        k_tile_stride: 64,
+        k_tiling_stride: 8,
+        element_bitwidth: 16,
+    };
+    assert_eq!(smem.encoded_offset(8, 0).unwrap(), (1, 0x0040_0010));
+    assert!(smem.slice_addr_offset(3, 0).is_err());
+
+    assert!(validate_wgmma_zero_args(64, 16, Some(true)).is_ok());
+    assert!(validate_wgmma_zero_args(32, 16, None).is_err());
+    assert!(validate_wgmma_zero_args(64, 16, Some(false)).is_err());
+}
