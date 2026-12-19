@@ -1,4 +1,4 @@
-//! Port of `jax/scipy/linalg.py` (dense linear algebra over host arrays).
+﻿//! Port of `jax/scipy/linalg.py` (dense linear algebra over host arrays).
 //!
 //! Batched inputs use the source convention: the matrices are the last two
 //! axes (`a.shape[-2:]`) and the leading axes are batch dimensions. Computations
@@ -626,203 +626,44 @@ pub fn qr(
     let (m, n) = (shape[0], shape[1]);
     let k = m.min(n);
     let data = float_data(matrix);
-    let mut r = data.clone();
-    let mut q = vec![0.0; m * m];
-    for row in 0..m {
-        q[row * m + row] = 1.0;
-    }
-    for column in 0..k {
-        // Householder vector for column `column` below the diagonal.
-        let mut norm = 0.0;
-        for row in column..m {
-            norm += r[row * n + column] * r[row * n + column];
-        }
-        norm = norm.sqrt();
-        if norm <= 0.0 {
-            continue;
-        }
-        let alpha = if r[column * n + column] >= 0.0 {
-            -norm
-        } else {
-            norm
-        };
-        let mut v = vec![0.0; m];
-        v[column] = r[column * n + column] - alpha;
-        for row in column + 1..m {
-            v[row] = r[row * n + column];
-        }
-        let mut v_norm = 0.0;
-        for value in &v {
-            v_norm += value * value;
-        }
-        if v_norm <= 0.0 {
-            continue;
-        }
-        let beta = 2.0 / v_norm;
-        // R <- H R
-        for col in column..n {
-            let mut dot = 0.0;
-            for row in 0..m {
-                dot += v[row] * r[row * n + col];
-            }
-            dot *= beta;
-            for row in 0..m {
-                r[row * n + col] -= dot * v[row];
-            }
-        }
-        // Q <- Q H
-        for row in 0..m {
-            let mut dot = 0.0;
-            for col in 0..m {
-                dot += q[row * m + col] * v[col];
-            }
-            dot *= beta;
-            for col in 0..m {
-                q[row * m + col] -= dot * v[col];
-            }
-        }
-    }
+    let mat = linalg_adapter::mat_from_row_major(&data, m, n);
+    let fact = mat.qr();
     let full = mode == "full";
+    let r_values = if full {
+        linalg_adapter::mat_to_row_major(fact.R())
+    } else {
+        linalg_adapter::mat_to_row_major(fact.thin_R())
+    };
     let r_rows = if full { m } else { k };
-    let mut r_values = vec![0.0; r_rows * n];
-    for row in 0..r_rows {
-        for column in 0..n {
-            r_values[row * n + column] = r[row * n + column];
-        }
-    }
     let r_array = build(r_values, &[r_rows, n], matrix.dtype());
     if mode == "r" {
         return Ok((None, r_array));
     }
+    let q_values = if full {
+        linalg_adapter::mat_to_row_major(fact.compute_Q().as_ref())
+    } else {
+        linalg_adapter::mat_to_row_major(fact.compute_thin_Q().as_ref())
+    };
     let q_cols = if full { m } else { k };
-    let mut q_values = vec![0.0; m * q_cols];
-    for row in 0..m {
-        for column in 0..q_cols {
-            q_values[row * q_cols + column] = q[row * m + column];
-        }
-    }
     Ok((Some(build(q_values, &[m, q_cols], matrix.dtype())), r_array))
 }
 
-/// Thin SVD via one-sided Jacobi rotations.
-///
-/// Returns `(u, s, vh)` for `a = u @ diag(s) @ vh` with `u` `m x k`, `s` `k`
-/// and `vh` `k x n` (`k = min(m, n)`, economic shapes).
+/// Thin SVD delegated to `faer::Mat::thin_svd` (SIMD + library-managed parallelism).
 fn thin_svd(matrix: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-    let transpose = m < n;
-    let (rows, columns) = if transpose { (n, m) } else { (m, n) };
-    // Work on the taller orientation.
-    let mut b = vec![0.0; rows * columns];
-    for row in 0..m {
-        for column in 0..n {
-            b[if transpose {
-                column * rows + row
-            } else {
-                row * columns + column
-            }] = matrix[row * n + column];
+    let mat = linalg_adapter::mat_from_row_major(matrix, m, n);
+    let svd = mat.thin_svd().expect("faer thin_svd converges");
+    let u = linalg_adapter::mat_to_row_major(svd.U());
+    let s_diag = svd.S().column_vector();
+    let s: Vec<f64> = (0..s_diag.nrows()).map(|i| s_diag[i]).collect();
+    let v = svd.V();
+    let k = s.len();
+    let mut vh = Vec::with_capacity(k * n);
+    for row in 0..k {
+        for col in 0..n {
+            vh.push(v[(col, row)]);
         }
     }
-    let mut v = vec![0.0; columns * columns];
-    for index in 0..columns {
-        v[index * columns + index] = 1.0;
-    }
-    for _sweep in 0..60 {
-        let mut converged = true;
-        for p in 0..columns {
-            for q in p + 1..columns {
-                let mut alpha = 0.0;
-                let mut beta = 0.0;
-                let mut gamma = 0.0;
-                for row in 0..rows {
-                    let bp = b[row * columns + p];
-                    let bq = b[row * columns + q];
-                    alpha += bp * bp;
-                    beta += bq * bq;
-                    gamma += bp * bq;
-                }
-                if gamma.abs() <= 1e-15 * (alpha * beta).sqrt().max(1.0) {
-                    continue;
-                }
-                converged = false;
-                let zeta = (beta - alpha) / (2.0 * gamma);
-                let t = zeta.signum() / (zeta.abs() + (1.0 + zeta * zeta).sqrt());
-                let c = 1.0 / (1.0 + t * t).sqrt();
-                let s = c * t;
-                for row in 0..rows {
-                    let bp = b[row * columns + p];
-                    let bq = b[row * columns + q];
-                    b[row * columns + p] = c * bp - s * bq;
-                    b[row * columns + q] = s * bp + c * bq;
-                }
-                for row in 0..columns {
-                    let vp = v[row * columns + p];
-                    let vq = v[row * columns + q];
-                    v[row * columns + p] = c * vp - s * vq;
-                    v[row * columns + q] = s * vp + c * vq;
-                }
-            }
-        }
-        if converged {
-            break;
-        }
-    }
-    let mut singular = vec![0.0; columns];
-    for column in 0..columns {
-        let mut norm = 0.0;
-        for row in 0..rows {
-            let value = b[row * columns + column];
-            norm += value * value;
-        }
-        singular[column] = norm.sqrt();
-    }
-    let mut order: Vec<usize> = (0..columns).collect();
-    order.sort_by(|&left, &right| {
-        singular[right]
-            .partial_cmp(&singular[left])
-            .unwrap_or(std::cmp::Ordering::Equal)
-    });
-    let sorted_singular: Vec<f64> = order.iter().map(|&index| singular[index]).collect();
-    let mut u_columns = vec![0.0; rows * columns];
-    for (position, &source) in order.iter().enumerate() {
-        let norm = singular[source];
-        for row in 0..rows {
-            u_columns[row * columns + position] = if norm > 0.0 {
-                b[row * columns + source] / norm
-            } else {
-                0.0
-            };
-        }
-    }
-    let mut vh = vec![0.0; columns * columns];
-    for (position, &source) in order.iter().enumerate() {
-        for row in 0..columns {
-            vh[position * columns + row] = v[row * columns + source];
-        }
-    }
-    if transpose {
-        // A^T = U S Vh  =>  A = V S U^T.
-        let mut u = vec![0.0; m * columns];
-        for row in 0..m {
-            for column in 0..columns {
-                u[row * columns + column] = vh[column * columns + row];
-            }
-        }
-        let mut vh_out = vec![0.0; columns * n];
-        for row in 0..columns {
-            for column in 0..n {
-                vh_out[row * n + column] = u_columns[column * columns + row];
-            }
-        }
-        (u, sorted_singular, vh_out)
-    } else {
-        let mut u = vec![0.0; m * columns];
-        for row in 0..m {
-            for column in 0..columns {
-                u[row * columns + column] = u_columns[row * columns + column];
-            }
-        }
-        (u, sorted_singular, vh)
-    }
+    (u, s, vh)
 }
 
 /// `jax.scipy.linalg.svd` (economic shapes; `full_matrices` is rejected).
@@ -890,7 +731,7 @@ fn scale(values: &[f64], factor: f64) -> Vec<f64> {
     values.iter().map(|value| value * factor).collect()
 }
 
-/// `jax.scipy.linalg.expm` (scaling and squaring with a degree-13 Padé
+/// `jax.scipy.linalg.expm` (scaling and squaring with a degree-13 PadÃ©
 /// approximant).
 pub fn expm(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let matrix = host(a)?;
