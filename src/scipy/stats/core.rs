@@ -596,7 +596,7 @@ pub fn entropy(pk: &[f64]) -> f64 {
         .sum::<f64>()
 }
 
-/// Linear-interpolated percentile `q` in `[0, 100]` of a 1-D slice.
+/// Linear-interpolated percentile `q` in `[0, 100]` matching NumPy/JAX R-7 method.
 pub fn percentile(xs: &[f64], q: f64) -> Result<f64, CoreIrError> {
     if xs.is_empty() || !(0.0..=100.0).contains(&q) {
         return Err(value_error("percentile requires non-empty input and q in [0, 100]"));
@@ -615,7 +615,7 @@ pub fn median(xs: &[f64]) -> Result<f64, CoreIrError> {
     percentile(xs, 50.0)
 }
 
-/// Interquartile range (`Q75 - Q25`).
+/// Interquartile range (`Q75 - Q25`) using NumPy/JAX R-7 method.
 pub fn iqr(xs: &[f64]) -> Result<f64, CoreIrError> {
     Ok(percentile(xs, 75.0)? - percentile(xs, 25.0)?)
 }

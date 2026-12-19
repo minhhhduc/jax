@@ -1106,31 +1106,16 @@ pub fn kron(
 }
 
 /// Solves `A x = b` for symmetric positive-definite row-major `[n, n]` matrix `A`
-/// using Cholesky factorization.
+/// using `nalgebra`'s Cholesky factorization.
 pub fn cholesky_solve(a: &[f64], b: &[f64]) -> Result<Vec<f64>, CoreIrError> {
     let n = b.len();
     if a.len() != n * n {
         return Err(value_error("matrix A length must equal n * n"));
     }
-    let l = cholesky_lower(a, n)
+    let mat = nalgebra::DMatrix::from_row_slice(n, n, a);
+    let rhs = nalgebra::DVector::from_column_slice(b);
+    let chol = mat
+        .cholesky()
         .ok_or_else(|| value_error("matrix is not positive definite"))?;
-    // Forward substitution: L y = b
-    let mut y = vec![0.0; n];
-    for i in 0..n {
-        let mut s = b[i];
-        for j in 0..i {
-            s -= l[i * n + j] * y[j];
-        }
-        y[i] = s / l[i * n + i];
-    }
-    // Back substitution: L^T x = y
-    let mut x = vec![0.0; n];
-    for i in (0..n).rev() {
-        let mut s = y[i];
-        for j in i + 1..n {
-            s -= l[j * n + i] * x[j];
-        }
-        x[i] = s / l[i * n + i];
-    }
-    Ok(x)
+    Ok(chol.solve(&rhs).as_slice().to_vec())
 }

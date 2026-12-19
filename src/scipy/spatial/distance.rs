@@ -51,7 +51,8 @@ pub fn cosine(u: &[f64], v: &[f64]) -> Result<f64, &'static str> {
     Ok(1.0 - dot / denom)
 }
 
-/// Pairwise Euclidean distance matrix `[m, n]` between row-major `xa` (`[m, d]`) and `xb` (`[n, d]`).
+/// Pairwise Euclidean distance matrix `[m, n]` between row-major `xa` (`[m, d]`) and `xb` (`[n, d]`),
+/// parallelized across rows with `rayon`.
 pub fn cdist_euclidean(
     xa: &[f64],
     m: usize,
@@ -59,16 +60,23 @@ pub fn cdist_euclidean(
     n: usize,
     d: usize,
 ) -> Result<Vec<f64>, &'static str> {
+    use rayon::prelude::*;
+
     if xa.len() != m * d || xb.len() != n * d {
         return Err("cdist buffer length does not match shape");
     }
-    let mut out = Vec::with_capacity(m * n);
-    for i in 0..m {
-        for j in 0..n {
-            out.push(euclidean(&xa[i * d..(i + 1) * d], &xb[j * d..(j + 1) * d])?);
-        }
-    }
-    Ok(out)
+    let rows: Result<Vec<Vec<f64>>, &'static str> = (0..m)
+        .into_par_iter()
+        .map(|i| {
+            let a = &xa[i * d..(i + 1) * d];
+            let mut row = Vec::with_capacity(n);
+            for j in 0..n {
+                row.push(euclidean(a, &xb[j * d..(j + 1) * d])?);
+            }
+            Ok(row)
+        })
+        .collect();
+    Ok(rows?.into_iter().flatten().collect())
 }
 
 /// Squared Euclidean distance between equal-length vectors.
