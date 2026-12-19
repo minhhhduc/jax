@@ -1188,3 +1188,35 @@ fn experimental_batch3_context_and_helpers() {
     assert_eq!(broadcast_one_to_all_f64(&[1.0, 2.0]), vec![1.0, 2.0]);
     assert_eq!(process_allgather_f64(&[1.0]), vec![vec![1.0]]);
 }
+
+#[test]
+fn pallas_lowering_constants_and_barrier_spec() {
+    use jax::_src::pallas::mosaic::lowering::{
+        BOOL_MEMREF_DTYPE, DIM_LOWER_BOUND, DIM_UPPER_BOUND, MLIR_DYNAMIC,
+    };
+    use jax::_src::pallas::mosaic_gpu::lowering::{
+        get_barrier_spec, LoweringSemantics, ResourceEstimatorContext, WARPGROUP_SIZE,
+    };
+
+    assert_eq!(BOOL_MEMREF_DTYPE, DType::Int32);
+    assert_eq!(MLIR_DYNAMIC, i64::MIN);
+    assert_eq!(DIM_UPPER_BOUND, i32::MAX);
+    assert_eq!(DIM_LOWER_BOUND, -128);
+
+    assert_eq!(WARPGROUP_SIZE, 128);
+    let lane_ctx = ResourceEstimatorContext {
+        reduction_scratch_bytes: 0,
+        lowering_semantics: LoweringSemantics::Lane,
+    };
+    let wg_ctx = ResourceEstimatorContext {
+        reduction_scratch_bytes: 0,
+        lowering_semantics: LoweringSemantics::Warpgroup,
+    };
+    assert_eq!(lane_ctx.arrival_multiplier(), 128);
+    assert_eq!(wg_ctx.arrival_multiplier(), 1);
+
+    let b1 = get_barrier_spec(2, &[3, 4], false, lane_ctx.arrival_multiplier());
+    assert_eq!((b1.num_arrivals, b1.num_barriers, b1.orders_tensor_core), (256, 12, false));
+    let b2 = get_barrier_spec(2, &[3, 4], true, lane_ctx.arrival_multiplier());
+    assert_eq!((b2.num_arrivals, b2.num_barriers, b2.orders_tensor_core), (2, 12, true));
+}
