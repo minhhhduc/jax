@@ -35,3 +35,16 @@ fn vq_matches_upstream_example() {
 
     assert!(vq::vq(&arr(&[2], vec![1.0, 2.0]), &cb).is_err());
 }
+
+#[test]
+fn whiten_and_kmeans_lloyd_work() {
+    let data = vec![0.0, 0.0, 1.0, 0.0, 10.0, 0.0, 11.0, 0.0];
+    let w = vq::whiten(&data, 4, 2).unwrap();
+    assert_eq!(w.len(), 8);
+    assert_eq!(w[1], 0.0); // zero-variance column preserved
+
+    let (centroids, dist) = vq::kmeans_lloyd(&data, 4, 2, &[0.0, 0.0, 10.0, 0.0], 2, 20).unwrap();
+    assert!((centroids[0] - 0.5).abs() < 1e-12);
+    assert!((centroids[2] - 10.5).abs() < 1e-12);
+    assert!((dist - 0.5).abs() < 1e-12);
+}
