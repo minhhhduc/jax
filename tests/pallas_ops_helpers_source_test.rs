@@ -807,3 +807,39 @@ fn pallas_batch7_mosaic_and_gpu_core_enums() {
     assert_eq!(TraceScope::Warp.as_str(), "warp");
     assert_eq!(TraceScope::Warpgroup.as_str(), "warpgroup");
 }
+
+#[test]
+fn pallas_batch8_mpmd_registration_and_sc_lowering() {
+    use std::collections::BTreeMap;
+    use jax::_src::pallas::mosaic::{
+        core::CoreType,
+        pallas_call_registration::{
+            get_memory_space_for_core, PallasMemorySpace, TpuCustomCallMemorySpace,
+        },
+        sc_lowering::SC_KERNEL_TYPES,
+    };
+    use jax::_src::pallas::mpmd::{get_super_mesh_shape, MPMD_MAP_PRIMITIVE_NAME};
+
+    assert_eq!(MPMD_MAP_PRIMITIVE_NAME, "mpmd_map");
+    let m1 = BTreeMap::from([("x".to_owned(), 2), ("y".to_owned(), 4)]);
+    let m2 = BTreeMap::from([("y".to_owned(), 4), ("z".to_owned(), 8)]);
+    let m_bad = BTreeMap::from([("y".to_owned(), 16)]);
+    assert_eq!(get_super_mesh_shape(&[m1.clone(), m2]).unwrap().len(), 3);
+    assert!(get_super_mesh_shape(&[m1, m_bad]).is_err());
+
+    assert_eq!(
+        get_memory_space_for_core(PallasMemorySpace::Vmem, CoreType::Tc).unwrap(),
+        TpuCustomCallMemorySpace::Vmem
+    );
+    assert_eq!(
+        get_memory_space_for_core(PallasMemorySpace::Vmem, CoreType::ScVectorSubcore).unwrap(),
+        TpuCustomCallMemorySpace::ScVectorVmem
+    );
+    assert!(get_memory_space_for_core(PallasMemorySpace::Vmem, CoreType::ScScalarSubcore).is_err());
+    assert_eq!(
+        get_memory_space_for_core(PallasMemorySpace::Semaphore, CoreType::ScScalarSubcore).unwrap(),
+        TpuCustomCallMemorySpace::ScScalarSemaphoreMem
+    );
+    assert!(get_memory_space_for_core(PallasMemorySpace::Semaphore, CoreType::ScVectorSubcore).is_err());
+    assert_eq!(SC_KERNEL_TYPES, [CoreType::ScScalarSubcore, CoreType::ScVectorSubcore]);
+}
