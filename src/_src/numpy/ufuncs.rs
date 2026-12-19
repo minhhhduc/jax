@@ -129,3 +129,46 @@ pub fn isnan(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 pub fn isinf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     host_predicate(x, crate::_src::host_array::UnOp::IsInf)
 }
+
+/// `jnp.deg2rad` / `jnp.radians`: convert angles from degrees to radians.
+pub fn deg2rad(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let factor = super::array_creation::full(
+        &[],
+        crate::_src::host_array::HostScalar::F32(std::f32::consts::PI / 180.0),
+    )?;
+    multiply(x, &factor)
+}
+
+pub fn radians(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    deg2rad(x)
+}
+
+/// `jnp.rad2deg` / `jnp.degrees`: convert angles from radians to degrees.
+pub fn rad2deg(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let factor = super::array_creation::full(
+        &[],
+        crate::_src::host_array::HostScalar::F32(180.0 / std::f32::consts::PI),
+    )?;
+    multiply(x, &factor)
+}
+
+pub fn degrees(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    rad2deg(x)
+}
+
+/// `jnp.hypot`: element-wise `sqrt(x^2 + y^2)`.
+pub fn hypot(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let x2 = square(x)?;
+    let y2 = square(y)?;
+    let s = add(&x2, &y2)?;
+    sqrt(&s)
+}
+
+/// `jnp.logaddexp2`: numerically stable `log2(2^x + 2^y)`.
+pub fn logaddexp2(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let m = maximum(x, y)?;
+    let dx = subtract(x, &m)?;
+    let dy = subtract(y, &m)?;
+    let sum_exp = add(&exp2(&dx)?, &exp2(&dy)?)?;
+    add(&m, &log2(&sum_exp)?)
+}

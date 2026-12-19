@@ -711,4 +711,19 @@ fn creation_like_and_geomspace_helpers() {
         &f32_data(&jnp::append(&arr(&[2], vec![1.0, 2.0]), &arr(&[2], vec![3.0, 4.0]), None).unwrap()),
         &[1.0, 2.0, 3.0, 4.0],
     );
+
+    let deg = arr(&[2], vec![0.0, 180.0]);
+    let rad = jnp::deg2rad(&deg).unwrap();
+    close(&f32_data(&rad), &[0.0, std::f32::consts::PI]);
+    close(&f32_data(&jnp::rad2deg(&rad).unwrap()), &[0.0, 180.0]);
+    close(&f32_data(&jnp::radians(&deg).unwrap()), &[0.0, std::f32::consts::PI]);
+    close(&f32_data(&jnp::degrees(&rad).unwrap()), &[0.0, 180.0]);
+    close(
+        &f32_data(&jnp::hypot(&arr(&[1], vec![3.0]), &arr(&[1], vec![4.0])).unwrap()),
+        &[5.0],
+    );
+    close(
+        &f32_data(&jnp::logaddexp2(&arr(&[1], vec![1.0]), &arr(&[1], vec![1.0])).unwrap()),
+        &[2.0],
+    );
 }
