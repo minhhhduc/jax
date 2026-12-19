@@ -10067,3 +10067,36 @@ pub fn new_ref_impl_error() -> CoreIrError {
         operation: "ref_p implementation",
     }
 }
+
+/// Source `NamedAxisEffect`: a side-effect introducing a new named axis into the current scope.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub struct NamedAxisEffect {
+    pub name: String,
+}
+
+impl NamedAxisEffect {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self { name: name.into() }
+    }
+}
+
+impl fmt::Display for NamedAxisEffect {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "NamedAxisEffect(name={:?})", self.name)
+    }
+}
+
+impl crate::_src::effects::Effect for NamedAxisEffect {
+    fn value_eq(&self, other: &dyn crate::_src::effects::Effect) -> bool {
+        (other as &dyn Any)
+            .downcast_ref::<Self>()
+            .is_some_and(|other| self == other)
+    }
+
+    fn value_hash(&self) -> Option<u64> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        TypeId::of::<Self>().hash(&mut hasher);
+        self.hash(&mut hasher);
+        Some(hasher.finish())
+    }
+}

@@ -184,3 +184,16 @@ fn ref_primitives_carry_source_flags() {
     let value = Arc::new(7_i64) as CoreIrValue;
     assert!(Arc::ptr_eq(&accum_grad_in_ref(Arc::clone(&value)), &value));
 }
+
+#[test]
+fn named_axis_effect_value_eq_and_hash() {
+    use jax::_src::core::NamedAxisEffect;
+    use jax::_src::effects::IntoEffectValue;
+
+    let a1 = NamedAxisEffect::new("batch").into_effect_value();
+    let a2 = NamedAxisEffect::new("batch").into_effect_value();
+    let b = NamedAxisEffect::new("seq").into_effect_value();
+    assert_eq!(a1, a2);
+    assert_ne!(a1, b);
+    assert_eq!(NamedAxisEffect::new("batch").to_string(), "NamedAxisEffect(name=\"batch\")");
+}
