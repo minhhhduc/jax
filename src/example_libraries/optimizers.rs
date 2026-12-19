@@ -142,3 +142,27 @@ impl AdagradState {
         }
     }
 }
+
+/// Exponential learning-rate decay schedule (`optimizers.exponential_decay`).
+pub fn exponential_decay(step_size: f64, decay_steps: f64, decay_rate: f64, step: f64) -> f64 {
+    step_size * decay_rate.powf(step / decay_steps)
+}
+
+/// Cosine decay learning-rate schedule clamped at `decay_steps`.
+pub fn cosine_decay(step_size: f64, decay_steps: f64, alpha: f64, step: f64) -> f64 {
+    let clamped = step.clamp(0.0, decay_steps);
+    let cos_val = 0.5 * (1.0 + (std::f64::consts::PI * clamped / decay_steps).cos());
+    let decayed = (1.0 - alpha) * cos_val + alpha;
+    step_size * decayed
+}
+
+/// Piecewise-constant learning-rate schedule.
+pub fn piecewise_constant(boundaries: &[usize], values: &[f64], step: usize) -> f64 {
+    let mut idx = 0;
+    for &b in boundaries {
+        if step >= b {
+            idx += 1;
+        }
+    }
+    values[idx.min(values.len().saturating_sub(1))]
+}
