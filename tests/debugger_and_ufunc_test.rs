@@ -28,6 +28,9 @@ fn debugger_registry_ufunc_info_and_key_reuse_tracker() {
     let add = UfuncInfo::new("add", 2, 1, Some("0"));
     assert_eq!(add.nargs(), 3);
     assert_eq!(add.identity.as_deref(), Some("0"));
+    assert!(add.is_binary() && !add.is_unary());
+    assert!(UfuncInfo::at_inplace_warning(true).unwrap().contains("inplace=False"));
+    assert!(UfuncInfo::at_inplace_warning(false).is_none());
 
     let mut tracker = KeyReuseTracker::new();
     assert!(!tracker.is_consumed(42));
