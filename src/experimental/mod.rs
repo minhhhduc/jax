@@ -1,4 +1,5 @@
 //! Experimental public APIs following the upstream JAX namespace.
 
+pub mod compilation_cache;
 pub mod mesh_utils;
 pub mod sparse;
