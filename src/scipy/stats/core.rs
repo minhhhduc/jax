@@ -595,3 +595,54 @@ pub fn entropy(pk: &[f64]) -> f64 {
         })
         .sum::<f64>()
 }
+
+/// Linear-interpolated percentile `q` in `[0, 100]` of a 1-D slice.
+pub fn percentile(xs: &[f64], q: f64) -> Result<f64, CoreIrError> {
+    if xs.is_empty() || !(0.0..=100.0).contains(&q) {
+        return Err(value_error("percentile requires non-empty input and q in [0, 100]"));
+    }
+    let mut sorted = xs.to_vec();
+    sorted.sort_by(|a, b| a.total_cmp(b));
+    let pos = (q / 100.0) * (sorted.len() - 1) as f64;
+    let lo = pos.floor() as usize;
+    let hi = pos.ceil() as usize;
+    let frac = pos - lo as f64;
+    Ok(sorted[lo] * (1.0 - frac) + sorted[hi] * frac)
+}
+
+/// Sample median (50th percentile).
+pub fn median(xs: &[f64]) -> Result<f64, CoreIrError> {
+    percentile(xs, 50.0)
+}
+
+/// Interquartile range (`Q75 - Q25`).
+pub fn iqr(xs: &[f64]) -> Result<f64, CoreIrError> {
+    Ok(percentile(xs, 75.0)? - percentile(xs, 25.0)?)
+}
+
+fn ranks_average(xs: &[f64]) -> Vec<f64> {
+    let mut idx: Vec<usize> = (0..xs.len()).collect();
+    idx.sort_by(|&a, &b| xs[a].total_cmp(&xs[b]));
+    let mut ranks = vec![0.0; xs.len()];
+    let mut i = 0;
+    while i < idx.len() {
+        let mut j = i;
+        while j + 1 < idx.len() && xs[idx[j + 1]] == xs[idx[i]] {
+            j += 1;
+        }
+        let avg_rank = 0.5 * (i + j) as f64 + 1.0;
+        for k in i..=j {
+            ranks[idx[k]] = avg_rank;
+        }
+        i = j + 1;
+    }
+    ranks
+}
+
+/// Spearman rank correlation coefficient between equal-length slices `x` and `y`.
+pub fn spearmanr(x: &[f64], y: &[f64]) -> Result<f64, CoreIrError> {
+    if x.is_empty() || x.len() != y.len() {
+        return Err(value_error("x and y must be non-empty and equal length"));
+    }
+    pearsonr(&ranks_average(x), &ranks_average(y))
+}
