@@ -54,3 +54,33 @@ where
     }
     results
 }
+
+/// Integrates `dy/dt = f(y, t)` on `t_grid` using the 2nd-order midpoint (RK2) method.
+pub fn odeint_rk2<F>(f: F, y0: &[f64], t_grid: &[f64]) -> Vec<Vec<f64>>
+where
+    F: Fn(&[f64], f64) -> Vec<f64>,
+{
+    if t_grid.is_empty() {
+        return Vec::new();
+    }
+    let dim = y0.len();
+    let mut results = Vec::with_capacity(t_grid.len());
+    let mut y = y0.to_vec();
+    results.push(y.clone());
+    let mut mid = vec![0.0; dim];
+
+    for pair in t_grid.windows(2) {
+        let t = pair[0];
+        let h = pair[1] - t;
+        let k1 = f(&y, t);
+        for i in 0..dim {
+            mid[i] = y[i] + 0.5 * h * k1[i];
+        }
+        let k2 = f(&mid, t + 0.5 * h);
+        for i in 0..dim {
+            y[i] += h * k2[i];
+        }
+        results.push(y.clone());
+    }
+    results
+}

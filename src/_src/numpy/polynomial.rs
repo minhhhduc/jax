@@ -205,3 +205,22 @@ pub fn polyfit(x: &[f64], y: &[f64], deg: usize) -> Result<Vec<f64>, CoreIrError
     }
     Ok(coeffs)
 }
+
+/// Evaluates a Chebyshev series `sum_k c[k] * T_k(x)` using Clenshaw's recurrence.
+pub fn chebval(x: f64, c: &[f64]) -> f64 {
+    if c.is_empty() {
+        return 0.0;
+    }
+    if c.len() == 1 {
+        return c[0];
+    }
+    let x2 = 2.0 * x;
+    let mut c0 = c[c.len() - 2];
+    let mut c1 = c[c.len() - 1];
+    for &coef in c[..c.len() - 2].iter().rev() {
+        let tmp = c0;
+        c0 = coef - c1;
+        c1 = tmp + c1 * x2;
+    }
+    c0 + c1 * x
+}
