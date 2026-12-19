@@ -901,3 +901,35 @@ fn pallas_batch10_triton_core_registration_and_primitives() {
     assert_eq!(approx_tanh_asm(DType::Float64).unwrap(), ("tanh.approx.f64 $0, $1;", "d"));
     assert!(approx_tanh_asm(DType::Int32).is_err());
 }
+
+#[test]
+fn pallas_batch11_semaphore_mesh_location_and_triton_lowering() {
+    use jax::_src::pallas::{
+        mosaic::interpret::{shared_memory::Semaphore, vector_clock::NpVectorClock},
+        mosaic_gpu::interpret::shared_memory::{HostAllocationKey, MeshLocation},
+        triton::lowering::{BlockInfo, LoweringResult},
+    };
+
+    let sem = Semaphore::new(0, 2, true);
+    let clk = NpVectorClock { clock: vec![3, 1] };
+    std::thread::scope(|s| {
+        s.spawn(|| sem.signal(2, 1, Some(&clk)));
+        let got = sem.wait(2, 1);
+        assert_eq!(got, Some(clk.clone()));
+    });
+    assert_eq!(sem.read(1), 0);
+
+    let loc = MeshLocation::new(vec![0], vec![1], vec![2], 3, Some(0));
+    let key = HostAllocationKey { memory_space_idx: 1, allocation_id: 42 };
+    assert_eq!(loc.thread_id, 3);
+    assert_eq!(key.allocation_id, 42);
+
+    let bi = BlockInfo {
+        full_shape: vec![16, 32],
+        start_indices_alignment: vec![16, 16],
+        block_shape: vec![Some(16), Some(32)],
+    };
+    let lr = LoweringResult { name: "k".to_owned(), grid: (2, 1, 1), num_warps: 4, num_stages: 3 };
+    assert_eq!(bi.full_shape, vec![16, 32]);
+    assert_eq!(lr.num_warps, 4);
+}
