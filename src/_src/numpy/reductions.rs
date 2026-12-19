@@ -431,3 +431,14 @@ pub fn median(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 pub fn nanmedian(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     quantile(x, 0.5, true)
 }
+
+/// `jnp.count_nonzero`: count the number of non-zero values in the array.
+pub fn count_nonzero(
+    a: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    let zero = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(0.0))?;
+    let nz = super::ufuncs::not_equal(a, &zero)?;
+    sum(&nz, axis, keepdims)
+}
