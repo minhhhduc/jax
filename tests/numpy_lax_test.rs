@@ -797,3 +797,114 @@ fn creation_like_and_geomspace_helpers() {
     close(&f32_data(&jnp::fix(&arr(&[3], vec![-2.7, 0.5, 3.9])).unwrap()), &[-2.0, 0.0, 3.0]);
     close(&f32_data(&jnp::trunc(&arr(&[3], vec![-2.7, 0.5, 3.9])).unwrap()), &[-2.0, 0.0, 3.0]);
 }
+
+#[test]
+fn batch_ufuncs_lax_helpers_and_nan_reductions() {
+    use jax::_src::numpy::{lax_numpy, reductions, ufuncs};
+
+    // ufuncs batch
+    close(&f32_data(&ufuncs::arcsinh(&arr(&[1], vec![0.0])).unwrap()), &[0.0]);
+    close(&f32_data(&ufuncs::arccosh(&arr(&[1], vec![1.0])).unwrap()), &[0.0]);
+    close(&f32_data(&ufuncs::arctanh(&arr(&[1], vec![0.0])).unwrap()), &[0.0]);
+    close(
+        &f32_data(&ufuncs::arctan2(&arr(&[1], vec![0.0]), &arr(&[1], vec![1.0])).unwrap()),
+        &[0.0],
+    );
+    close(&f32_data(&ufuncs::real(&arr(&[2], vec![1.0, -2.0])).unwrap()), &[1.0, -2.0]);
+    close(&f32_data(&ufuncs::imag(&arr(&[2], vec![1.0, -2.0])).unwrap()), &[0.0, 0.0]);
+    close(&f32_data(&ufuncs::conj(&arr(&[2], vec![1.0, -2.0])).unwrap()), &[1.0, -2.0]);
+    close(&f32_data(&ufuncs::conjugate(&arr(&[2], vec![1.0, -2.0])).unwrap()), &[1.0, -2.0]);
+    close(
+        &f32_data(&ufuncs::floor_divide(&arr(&[2], vec![7.0, -7.0]), &arr(&[1], vec![2.0])).unwrap()),
+        &[3.0, -4.0],
+    );
+    close(
+        &f32_data(&ufuncs::fmod(&arr(&[2], vec![7.0, -7.0]), &arr(&[1], vec![2.0])).unwrap()),
+        &[1.0, -1.0],
+    );
+    let (dq, dr) = ufuncs::divmod(&arr(&[1], vec![7.0]), &arr(&[1], vec![2.0])).unwrap();
+    close(&f32_data(&dq), &[3.0]);
+    close(&f32_data(&dr), &[1.0]);
+    close(
+        &f32_data(&ufuncs::ldexp(&arr(&[2], vec![1.0, 3.0]), &arr(&[2], vec![2.0, 1.0])).unwrap()),
+        &[4.0, 6.0],
+    );
+    close(
+        &f32_data(&ufuncs::rint(&arr(&[4], vec![0.5, 1.5, 2.5, -2.5])).unwrap()),
+        &[0.0, 2.0, 2.0, -2.0],
+    );
+    close(
+        &f32_data(&ufuncs::float_power(&arr(&[2], vec![2.0, 3.0]), &arr(&[1], vec![2.0])).unwrap()),
+        &[4.0, 9.0],
+    );
+
+    // lax_numpy helpers batch
+    close(&f32_data(&lax_numpy::round(&arr(&[2], vec![1.234, 5.678]), 2).unwrap()), &[1.23, 5.68]);
+    close(&f32_data(&lax_numpy::around(&arr(&[2], vec![1.234, 5.678]), 1).unwrap()), &[1.2, 5.7]);
+    close(&f32_data(&lax_numpy::angle(&arr(&[2], vec![1.0, -1.0]), false).unwrap()), &[0.0, std::f32::consts::PI]);
+    close(&f32_data(&lax_numpy::angle(&arr(&[2], vec![1.0, -1.0]), true).unwrap()), &[0.0, 180.0]);
+    let ba = lax_numpy::broadcast_arrays(&[
+        arr(&[1, 3], vec![1.0, 2.0, 3.0]),
+        arr(&[2, 1], vec![10.0, 20.0]),
+    ])
+    .unwrap();
+    assert_eq!(host(&ba[0]).shape(), &[2, 3]);
+    assert_eq!(host(&ba[1]).shape(), &[2, 3]);
+    let as_parts = lax_numpy::array_split(&arr(&[5], vec![1.0, 2.0, 3.0, 4.0, 5.0]), 3, 0).unwrap();
+    assert_eq!(as_parts.len(), 3);
+    assert_eq!(host(&as_parts[0]).shape(), &[2]);
+    assert_eq!(host(&as_parts[1]).shape(), &[2]);
+    assert_eq!(host(&as_parts[2]).shape(), &[1]);
+    let us = lax_numpy::unstack(&arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]), 0).unwrap();
+    assert_eq!(us.len(), 2);
+    close(&f32_data(&us[0]), &[1.0, 2.0]);
+    close(&f32_data(&us[1]), &[3.0, 4.0]);
+    close(&f32_data(&lax_numpy::trapezoid(&arr(&[3], vec![1.0, 2.0, 3.0]), None, 1.0).unwrap()), &[4.0]);
+    let di = lax_numpy::diag_indices(3, 2).unwrap();
+    assert_eq!(di.len(), 2);
+    assert_eq!(i32_data(&di[0]), vec![0, 1, 2]);
+    let (ur, uc) = lax_numpy::triu_indices(2, 0, None).unwrap();
+    assert_eq!(i32_data(&ur), vec![0, 0, 1]);
+    assert_eq!(i32_data(&uc), vec![0, 1, 1]);
+    let (lr, lc) = lax_numpy::tril_indices(2, 0, None).unwrap();
+    assert_eq!(i32_data(&lr), vec![0, 1, 1]);
+    assert_eq!(i32_data(&lc), vec![0, 0, 1]);
+    let dg = lax_numpy::digitize(
+        &arr(&[4], vec![0.2, 1.5, 2.0, 3.5]),
+        &arr(&[3], vec![1.0, 2.0, 3.0]),
+        false,
+    )
+    .unwrap();
+    assert_eq!(i32_data(&dg), vec![0, 1, 2, 3]);
+    let ip = lax_numpy::interp(
+        &arr(&[3], vec![0.5, 1.5, 5.0]),
+        &arr(&[3], vec![1.0, 2.0, 3.0]),
+        &arr(&[3], vec![10.0, 20.0, 30.0]),
+        Some(-1.0),
+        Some(99.0),
+    )
+    .unwrap();
+    close(&f32_data(&ip), &[-1.0, 15.0, 99.0]);
+    let uw = lax_numpy::unwrap(
+        &arr(&[3], vec![0.0, 3.0, -3.0]),
+        None,
+        2.0 * std::f64::consts::PI,
+    )
+    .unwrap();
+    assert!(f32_data(&uw)[2] > 3.0);
+
+    // nan reductions batch
+    let nan_arr = arr(&[4], vec![1.0, f32::NAN, 3.0, 5.0]);
+    close(&f32_data(&reductions::nansum(&nan_arr, None, false).unwrap()), &[9.0]);
+    close(&f32_data(&reductions::nanprod(&nan_arr, None, false).unwrap()), &[15.0]);
+    close(&f32_data(&reductions::nanmin(&nan_arr, None, false).unwrap()), &[1.0]);
+    close(&f32_data(&reductions::nanmax(&nan_arr, None, false).unwrap()), &[5.0]);
+    close(&f32_data(&reductions::nanmean(&nan_arr, None, false).unwrap()), &[3.0]);
+    close(&f32_data(&reductions::nanvar(&nan_arr, None, 0.0, false).unwrap()), &[8.0 / 3.0]);
+    close(
+        &f32_data(&reductions::nanstd(&nan_arr, None, 0.0, false).unwrap()),
+        &[(8.0_f32 / 3.0).sqrt()],
+    );
+    close(&f32_data(&reductions::nancumsum(&nan_arr, Some(0)).unwrap()), &[1.0, 1.0, 4.0, 9.0]);
+    close(&f32_data(&reductions::nancumprod(&nan_arr, Some(0)).unwrap()), &[1.0, 1.0, 3.0, 15.0]);
+}

@@ -279,3 +279,105 @@ pub fn ptp(
     let lo = min(x, axis, keepdims)?;
     super::ufuncs::subtract(&hi, &lo)
 }
+
+fn replace_nan(x: &CoreIrValue, replacement: f32) -> Result<CoreIrValue, CoreIrError> {
+    let mask = super::ufuncs::isnan(x)?;
+    let fill = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(replacement))?;
+    super::lax_numpy::where_(&mask, &fill, x)
+}
+
+/// `jnp.nansum`: sum of array elements over a given axis treating NaNs as zero.
+pub fn nansum(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    sum(&replace_nan(x, 0.0)?, axis, keepdims)
+}
+
+/// `jnp.nanprod`: product of array elements over a given axis treating NaNs as ones.
+pub fn nanprod(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    prod(&replace_nan(x, 1.0)?, axis, keepdims)
+}
+
+/// `jnp.nanmin`: minimum of array elements over a given axis ignoring NaNs.
+pub fn nanmin(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    min(&replace_nan(x, f32::INFINITY)?, axis, keepdims)
+}
+
+/// `jnp.nanmax`: maximum of array elements over a given axis ignoring NaNs.
+pub fn nanmax(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    max(&replace_nan(x, f32::NEG_INFINITY)?, axis, keepdims)
+}
+
+/// `jnp.nanmean`: arithmetic mean along the specified axis ignoring NaNs.
+pub fn nanmean(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    let mask = super::ufuncs::isnan(x)?;
+    let valid = super::lax_numpy::where_(
+        &mask,
+        &super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(0.0))?,
+        &super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(1.0))?,
+    )?;
+    let total = nansum(x, axis, keepdims)?;
+    let count = sum(&valid, axis, keepdims)?;
+    super::ufuncs::true_divide(&total, &count)
+}
+
+/// `jnp.nanvar`: variance along the specified axis ignoring NaNs.
+pub fn nanvar(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    ddof: f64,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    let mu = nanmean(x, axis, true)?;
+    let diff = super::ufuncs::subtract(x, &mu)?;
+    let sq = super::ufuncs::square(&diff)?;
+    let sq_sum = nansum(&sq, axis, keepdims)?;
+    let mask = super::ufuncs::isnan(x)?;
+    let valid = super::lax_numpy::where_(
+        &mask,
+        &super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(0.0))?,
+        &super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(1.0))?,
+    )?;
+    let count = sum(&valid, axis, keepdims)?;
+    let ddof_s = super::array_creation::full(&[], crate::_src::host_array::HostScalar::F32(ddof as f32))?;
+    let denom = super::ufuncs::subtract(&count, &ddof_s)?;
+    super::ufuncs::true_divide(&sq_sum, &denom)
+}
+
+/// `jnp.nanstd`: standard deviation along the specified axis ignoring NaNs.
+pub fn nanstd(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    ddof: f64,
+    keepdims: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    super::ufuncs::sqrt(&nanvar(x, axis, ddof, keepdims)?)
+}
+
+/// `jnp.nancumsum`: cumulative sum treating NaNs as zero.
+pub fn nancumsum(x: &CoreIrValue, axis: Option<isize>) -> Result<CoreIrValue, CoreIrError> {
+    cumsum(&replace_nan(x, 0.0)?, axis, None)
+}
+
+/// `jnp.nancumprod`: cumulative product treating NaNs as ones.
+pub fn nancumprod(x: &CoreIrValue, axis: Option<isize>) -> Result<CoreIrValue, CoreIrError> {
+    cumprod(&replace_nan(x, 1.0)?, axis, None)
+}
