@@ -31,39 +31,6 @@ fn to_f64_vec(array: &HostArray) -> Vec<f64> {
         .collect()
 }
 
-fn cholesky_lower(a: &[f64], n: usize) -> Result<Vec<f64>, CoreIrError> {
-    let mut l = vec![0.0; n * n];
-    for i in 0..n {
-        for j in 0..=i {
-            let mut sum = a[i * n + j];
-            for k in 0..j {
-                sum -= l[i * n + k] * l[j * n + k];
-            }
-            if i == j {
-                if sum <= 0.0 || !sum.is_finite() {
-                    return Err(value_error("covariance matrix must be positive definite"));
-                }
-                l[i * n + j] = sum.sqrt();
-            } else {
-                l[i * n + j] = sum / l[j * n + j];
-            }
-        }
-    }
-    Ok(l)
-}
-
-fn solve_lower_triangular(l: &[f64], rhs: &[f64], n: usize) -> Vec<f64> {
-    let mut y = vec![0.0; n];
-    for i in 0..n {
-        let mut sum = rhs[i];
-        for j in 0..i {
-            sum -= l[i * n + j] * y[j];
-        }
-        y[i] = sum / l[i * n + i];
-    }
-    y
-}
-
 fn scalar_output(val: f64, dtype: DType) -> CoreIrValue {
     let out_dtype = if matches!(dtype, DType::Float64) {
         DType::Float64
@@ -127,10 +94,16 @@ pub fn logpdf(
             "multivariate_normal.logpdf got incompatible shapes",
         ));
     }
-    let l = cholesky_lower(&c_vals, n)?;
-    let y = solve_lower_triangular(&l, &diff, n);
-    let quad: f64 = y.iter().map(|yi| yi * yi).sum();
-    let log_det_half: f64 = (0..n).map(|i| l[i * n + i].ln()).sum();
+    let cov_mat = faer::Mat::from_fn(n, n, |r, c| c_vals[r * n + c]);
+    let chol = cov_mat
+        .llt(faer::Side::Lower)
+        .map_err(|_| value_error("covariance matrix must be positive definite"))?;
+    use faer::linalg::solvers::Solve;
+    let l = chol.L();
+    let rhs = faer::Mat::from_fn(n, 1, |r, _| diff[r]);
+    let inv_diff = chol.solve(&rhs);
+    let quad: f64 = (0..n).map(|i| diff[i] * inv_diff[(i, 0)]).sum();
+    let log_det_half: f64 = (0..n).map(|i| l[(i, i)].ln()).sum();
     let lp = -0.5 * quad - (n as f64) * 0.5 * (2.0 * PI).ln() - log_det_half;
     Ok(scalar_output(lp, x_h.dtype()))
 }

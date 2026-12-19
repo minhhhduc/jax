@@ -30,12 +30,38 @@ fn convolve_1d(a: &[f64], v: &[f64], mode: &str) -> Result<Vec<f64>, CoreIrError
         return Err(value_error("inputs to convolve/correlate must be non-empty"));
     }
     let full_len = a.len() + v.len() - 1;
-    let mut full = vec![0.0; full_len];
-    for (i, &ai) in a.iter().enumerate() {
-        for (j, &vj) in v.iter().enumerate() {
-            full[i + j] += ai * vj;
+    let full = if a.len() * v.len() >= 1024 {
+        use num_complex::Complex64;
+        use rustfft::FftPlanner;
+
+        let fft_len = full_len.next_power_of_two();
+        let mut fa = vec![Complex64::new(0.0, 0.0); fft_len];
+        let mut fv = vec![Complex64::new(0.0, 0.0); fft_len];
+        for (i, &ai) in a.iter().enumerate() {
+            fa[i].re = ai;
         }
-    }
+        for (j, &vj) in v.iter().enumerate() {
+            fv[j].re = vj;
+        }
+        let mut planner = FftPlanner::<f64>::new();
+        let fwd = planner.plan_fft_forward(fft_len);
+        fwd.process(&mut fa);
+        fwd.process(&mut fv);
+        for (ai, vj) in fa.iter_mut().zip(fv.iter()) {
+            *ai *= *vj;
+        }
+        planner.plan_fft_inverse(fft_len).process(&mut fa);
+        let inv_n = 1.0 / fft_len as f64;
+        fa.into_iter().take(full_len).map(|c| c.re * inv_n).collect()
+    } else {
+        let mut buf = vec![0.0; full_len];
+        for (i, &ai) in a.iter().enumerate() {
+            for (j, &vj) in v.iter().enumerate() {
+                buf[i + j] += ai * vj;
+            }
+        }
+        buf
+    };
     match mode {
         "full" => Ok(full),
         "same" => {
