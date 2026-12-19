@@ -749,3 +749,39 @@ fn pallas_batch5_custom_fusion_ndloop_and_sc_core() {
     assert!(vec_ok.validate(4, 16).is_ok());
     assert!(vec_ok.validate(4, 8).is_err());
 }
+
+#[test]
+fn pallas_batch6_pipeline_shard_map_and_jaxpr_fusion() {
+    use jax::_src::pallas::fuser::{
+        jaxpr_fusion::{reject_ref_arg, FuseOptions},
+        shard_map_fusion::validate_shard_block_containment,
+    };
+    use jax::_src::pallas::mosaic_gpu::pipeline::{
+        get_block_shape, get_block_size, is_fully_in_bounds, BlockDimSpec,
+    };
+
+    assert_eq!(get_block_size(BlockDimSpec::Blocked(32)).unwrap(), 32);
+    assert!(get_block_size(BlockDimSpec::Squeezed).is_err());
+    assert_eq!(
+        get_block_shape(
+            Some(&[BlockDimSpec::Squeezed, BlockDimSpec::Int(16), BlockDimSpec::Blocked(32)]),
+            &[4, 16, 64]
+        )
+        .unwrap(),
+        vec![16, 32]
+    );
+    assert!(is_fully_in_bounds(
+        Some(&[BlockDimSpec::Int(16), BlockDimSpec::Blocked(32)]),
+        &[32, 64]
+    )
+    .unwrap());
+    assert!(!is_fully_in_bounds(Some(&[BlockDimSpec::Element(16)]), &[32]).unwrap());
+    assert!(!is_fully_in_bounds(Some(&[BlockDimSpec::Blocked(16)]), &[30]).unwrap());
+
+    assert!(validate_shard_block_containment(&[16, 32], &[8, 16], &[8, 8]).is_ok());
+    assert!(validate_shard_block_containment(&[16, 32], &[8, 16], &[12, 8]).is_err());
+
+    let opts = FuseOptions::default();
+    assert!(opts.resolve_fusion_dtypes && opts.strict_mode && !opts.debug);
+    assert!(reject_ref_arg("fn@1", "Ref{f32[4]}").to_string().contains("close over such Refs"));
+}
