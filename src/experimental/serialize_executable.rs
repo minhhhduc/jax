@@ -3,6 +3,40 @@
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+
+/// Upstream `_SERIALIZATION_VERSION`.
+pub const SERIALIZATION_VERSION: u32 = 3;
+
+/// Validates the serialized executable version matching `deserialize_and_load`.
+pub fn validate_serialization_version(version: u32) -> Result<(), CoreIrError> {
+    if version != SERIALIZATION_VERSION {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!("Unexpected serialized version {version}."),
+        )));
+    }
+    Ok(())
+}
+
+/// Validates that execution devices belong to the expected backend client.
+pub fn validate_execution_devices_backend(
+    backend_platform: &str,
+    backend_version: &str,
+    device_platform: &str,
+    device_version: &str,
+) -> Result<(), CoreIrError> {
+    if (backend_platform, backend_version) != (device_platform, device_version) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "Execution devices belong to a client other than `backend`. Got backend client: ({backend_platform:?}, {backend_version:?}) and execution devices client: ({device_platform:?}, {device_version:?})"
+            ),
+        )));
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SerializedExecutable {
     pub bytes: Vec<u8>,

@@ -1,5 +1,27 @@
 //! Port of `jax/experimental/fused.py` (fusion annotation metadata).
 
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+
+/// Upstream primitive name for `fused_p = core.Primitive('fused_call')`.
+pub const FUSED_PRIMITIVE_NAME: &str = "fused_call";
+
+/// Upstream `_fused_abstract_eval` memory-space zip check.
+pub fn fused_abstract_eval_spaces(
+    out_avals_len: usize,
+    out_spaces: &[String],
+) -> Result<Vec<String>, CoreIrError> {
+    if out_avals_len != out_spaces.len() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "safe_zip length mismatch: {out_avals_len} out_avals vs {} out_spaces",
+                out_spaces.len()
+            ),
+        )));
+    }
+    Ok(out_spaces.to_vec())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct FusedOptions {
     pub out_spaces: Vec<String>,
