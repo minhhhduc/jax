@@ -121,4 +121,17 @@ fn export_serialization_version_and_decision_helpers() {
     bad_env.insert("a".to_owned(), 2);
     bad_env.insert("b".to_owned(), 5);
     assert!(scope.check_constraints(&bad_env).unwrap_err().to_string().contains("a >= b"));
+
+    use jax::_src::export::shape_poly_decision::{DecisionByElimination, ShapeDecision};
+    let mut s2 = SymbolicScope::new();
+    // a >= 4
+    s2.add_constraint(Comparator::Geq, pa.sub(&DimPoly::from_const(4)), "a >= 4");
+    // b == 3
+    s2.add_constraint(Comparator::Eq, pb.sub(&DimPoly::from_const(3)), "b == 3");
+    let dec = DecisionByElimination::build(&s2);
+    assert_eq!(dec.term_bounds(&ta), (4.0, f64::INFINITY));
+    assert_eq!(dec.term_bounds(&tb), (3.0, 3.0));
+    assert_eq!(dec.is_geq(&pa.sub(&DimPoly::from_const(4))), ShapeDecision::True);
+    assert_eq!(dec.is_geq(&pa.sub(&DimPoly::from_const(5))), ShapeDecision::Unknown);
+    assert_eq!(dec.is_geq(&DimPoly::from_const(2).sub(&pb)), ShapeDecision::False);
 }
