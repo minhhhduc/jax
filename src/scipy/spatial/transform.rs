@@ -35,4 +35,34 @@ impl Rotation {
             v[2] + qw * tz + (qx * ty - qy * tx),
         ]
     }
+
+    /// Returns the inverse rotation (conjugate of a unit quaternion).
+    pub fn inv(&self) -> Self {
+        let [x, y, z, w] = self.quat;
+        Self {
+            quat: [-x, -y, -z, w],
+        }
+    }
+
+    /// Composes two rotations (`self * other`, applying `other` first).
+    pub fn mul(&self, other: &Self) -> Self {
+        let [ax, ay, az, aw] = self.quat;
+        let [bx, by, bz, bw] = other.quat;
+        Self {
+            quat: [
+                aw * bx + ax * bw + ay * bz - az * by,
+                aw * by - ax * bz + ay * bw + az * bx,
+                aw * bz + ax * by - ay * bx + az * bw,
+                aw * bw - ax * bx - ay * by - az * bz,
+            ],
+        }
+    }
+
+    /// Builds a rotation of `angle_rad` radians around the Z axis.
+    pub fn from_euler_z(angle_rad: f64) -> Self {
+        let half = 0.5 * angle_rad;
+        Self {
+            quat: [0.0, 0.0, half.sin(), half.cos()],
+        }
+    }
 }
