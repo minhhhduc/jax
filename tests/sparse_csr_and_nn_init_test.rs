@@ -12,4 +12,12 @@ fn csr_and_nn_initializers_reexport_work() {
     assert!(csr.matvec(&[1.0]).is_err());
 
     assert_eq!(zeros(2), vec![0.0, 0.0]);
+
+    let t = csr.transpose();
+    assert_eq!(t.shape, [3, 2]);
+    assert_eq!(t.todense(), vec![1.0, 0.0, 0.0, 3.0, 2.0, 0.0]);
+
+    // [2, 3] * [3, 2]
+    let prod = csr.matmul_dense(&[1.0, 0.0, 0.0, 1.0, 1.0, 1.0], 2).unwrap();
+    assert_eq!(prod, vec![3.0, 2.0, 0.0, 3.0]);
 }

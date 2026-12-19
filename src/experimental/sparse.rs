@@ -162,4 +162,54 @@ impl CSR {
         }
         Ok(out)
     }
+
+    /// Transpose this CSR matrix, returning a new `[cols, rows]` [`CSR`] matrix.
+    pub fn transpose(&self) -> Self {
+        let [rows, cols] = self.shape;
+        let mut counts = vec![0_usize; cols];
+        for &c in &self.indices {
+            counts[c] += 1;
+        }
+        let mut indptr = Vec::with_capacity(cols + 1);
+        indptr.push(0);
+        for &cnt in &counts {
+            indptr.push(indptr.last().copied().unwrap() + cnt);
+        }
+        let mut next = indptr.clone();
+        let mut data = vec![0.0; self.data.len()];
+        let mut indices = vec![0_usize; self.indices.len()];
+        for r in 0..rows {
+            for k in self.indptr[r]..self.indptr[r + 1] {
+                let c = self.indices[k];
+                let dst = next[c];
+                indices[dst] = r;
+                data[dst] = self.data[k];
+                next[c] += 1;
+            }
+        }
+        Self {
+            data,
+            indices,
+            indptr,
+            shape: [cols, rows],
+        }
+    }
+
+    /// Sparse-dense matrix product `A * B` where `B` is row-major `[cols, n]`.
+    pub fn matmul_dense(&self, b: &[f64], b_cols: usize) -> Result<Vec<f64>, CoreIrError> {
+        if b.len() != self.shape[1] * b_cols {
+            return Err(value_error("dense RHS buffer length does not match shape"));
+        }
+        let mut out = vec![0.0; self.shape[0] * b_cols];
+        for r in 0..self.shape[0] {
+            for k in self.indptr[r]..self.indptr[r + 1] {
+                let c = self.indices[k];
+                let a_val = self.data[k];
+                for j in 0..b_cols {
+                    out[r * b_cols + j] += a_val * b[c * b_cols + j];
+                }
+            }
+        }
+        Ok(out)
+    }
 }
