@@ -267,3 +267,25 @@ pub fn hermval(x: f64, c: &[f64]) -> f64 {
     }
     sum
 }
+
+/// Evaluates a Laguerre series `sum_k c[k] * L_k(x)` using the three-term recurrence.
+pub fn lagval(x: f64, c: &[f64]) -> f64 {
+    if c.is_empty() {
+        return 0.0;
+    }
+    let mut l0 = 1.0;
+    let mut sum = c[0] * l0;
+    if c.len() == 1 {
+        return sum;
+    }
+    let mut l1 = 1.0 - x;
+    sum += c[1] * l1;
+    for (k, &coef) in c.iter().enumerate().skip(2) {
+        let kf = k as f64;
+        let l2 = ((2.0 * kf - 1.0 - x) * l1 - (kf - 1.0) * l0) / kf;
+        sum += coef * l2;
+        l0 = l1;
+        l1 = l2;
+    }
+    sum
+}
