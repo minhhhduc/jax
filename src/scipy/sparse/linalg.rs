@@ -359,3 +359,77 @@ pub fn gmres(
     ) as CoreIrValue;
     Ok((x_array, None))
 }
+
+/// Jacobi iterative solver for diagonally dominant dense row-major `[n, n]` system `A x = b`.
+pub fn jacobi_solve(
+    a: &[f64],
+    b: &[f64],
+    tol: f64,
+    max_iter: usize,
+) -> Result<(Vec<f64>, bool), CoreIrError> {
+    let n = b.len();
+    if a.len() != n * n {
+        return Err(value_error("matrix A length must equal n * n"));
+    }
+    let mut x = vec![0.0; n];
+    let mut x_next = vec![0.0; n];
+    for _ in 0..max_iter {
+        let mut max_diff = 0.0_f64;
+        for i in 0..n {
+            let diag = a[i * n + i];
+            if diag == 0.0 {
+                return Err(value_error("zero diagonal entry in jacobi_solve"));
+            }
+            let mut sum = b[i];
+            for j in 0..n {
+                if j != i {
+                    sum -= a[i * n + j] * x[j];
+                }
+            }
+            let val = sum / diag;
+            max_diff = max_diff.max((val - x[i]).abs());
+            x_next[i] = val;
+        }
+        std::mem::swap(&mut x, &mut x_next);
+        if max_diff <= tol {
+            return Ok((x, true));
+        }
+    }
+    Ok((x, false))
+}
+
+/// Gauss-Seidel iterative solver for dense row-major `[n, n]` system `A x = b`.
+pub fn gauss_seidel_solve(
+    a: &[f64],
+    b: &[f64],
+    tol: f64,
+    max_iter: usize,
+) -> Result<(Vec<f64>, bool), CoreIrError> {
+    let n = b.len();
+    if a.len() != n * n {
+        return Err(value_error("matrix A length must equal n * n"));
+    }
+    let mut x = vec![0.0; n];
+    for _ in 0..max_iter {
+        let mut max_diff = 0.0_f64;
+        for i in 0..n {
+            let diag = a[i * n + i];
+            if diag == 0.0 {
+                return Err(value_error("zero diagonal entry in gauss_seidel_solve"));
+            }
+            let mut sum = b[i];
+            for j in 0..n {
+                if j != i {
+                    sum -= a[i * n + j] * x[j];
+                }
+            }
+            let val = sum / diag;
+            max_diff = max_diff.max((val - x[i]).abs());
+            x[i] = val;
+        }
+        if max_diff <= tol {
+            return Ok((x, true));
+        }
+    }
+    Ok((x, false))
+}

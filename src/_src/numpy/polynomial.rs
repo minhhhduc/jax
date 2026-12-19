@@ -135,3 +135,73 @@ pub fn polydiv(u: &[f64], v: &[f64]) -> Result<(Vec<f64>, Vec<f64>), CoreIrError
     }
     Ok((trim_zeros(&q), trim_zeros(&rem)))
 }
+
+/// Evaluates polynomial `p` (descending powers) at every point in `xs`.
+pub fn polyval_slice(p: &[f64], xs: &[f64]) -> Vec<f64> {
+    xs.iter().map(|&x| polyval(p, x)).collect()
+}
+
+/// Ordinary least-squares polynomial fit of degree `deg` in descending-power order
+/// (matching `jax.numpy.polyfit`).
+pub fn polyfit(x: &[f64], y: &[f64], deg: usize) -> Result<Vec<f64>, CoreIrError> {
+    if x.is_empty() || x.len() != y.len() {
+        return Err(value_error("x and y must be non-empty and equal length"));
+    }
+    let m = deg + 1;
+    if x.len() < m {
+        return Err(value_error("polyfit requires at least deg + 1 data points"));
+    }
+    // Build normal equations (V^T V) c = V^T y in descending power order.
+    let mut ata = vec![0.0; m * m];
+    let mut atb = vec![0.0; m];
+    for (&xi, &yi) in x.iter().zip(y.iter()) {
+        let mut powers = vec![1.0; m];
+        for j in (0..m - 1).rev() {
+            powers[j] = powers[j + 1] * xi;
+        }
+        for r in 0..m {
+            atb[r] += powers[r] * yi;
+            for c in 0..m {
+                ata[r * m + c] += powers[r] * powers[c];
+            }
+        }
+    }
+    // Gaussian elimination with partial pivoting.
+    for col in 0..m {
+        let mut pivot = col;
+        let mut best = ata[col * m + col].abs();
+        for row in col + 1..m {
+            let v = ata[row * m + col].abs();
+            if v > best {
+                best = v;
+                pivot = row;
+            }
+        }
+        if best < 1e-14 {
+            return Err(value_error("singular Vandermonde system in polyfit"));
+        }
+        if pivot != col {
+            for k in col..m {
+                ata.swap(col * m + k, pivot * m + k);
+            }
+            atb.swap(col, pivot);
+        }
+        let diag = ata[col * m + col];
+        for row in col + 1..m {
+            let factor = ata[row * m + col] / diag;
+            for k in col..m {
+                ata[row * m + k] -= factor * ata[col * m + k];
+            }
+            atb[row] -= factor * atb[col];
+        }
+    }
+    let mut coeffs = vec![0.0; m];
+    for row in (0..m).rev() {
+        let mut s = atb[row];
+        for k in row + 1..m {
+            s -= ata[row * m + k] * coeffs[k];
+        }
+        coeffs[row] = s / ata[row * m + row];
+    }
+    Ok(coeffs)
+}
