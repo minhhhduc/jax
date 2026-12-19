@@ -908,3 +908,74 @@ fn batch_ufuncs_lax_helpers_and_nan_reductions() {
     close(&f32_data(&reductions::nancumsum(&nan_arr, Some(0)).unwrap()), &[1.0, 1.0, 4.0, 9.0]);
     close(&f32_data(&reductions::nancumprod(&nan_arr, Some(0)).unwrap()), &[1.0, 1.0, 3.0, 15.0]);
 }
+
+#[test]
+fn batch_setops_stats_signal_and_grid() {
+    use jax::_src::numpy::{lax_numpy, reductions, setops};
+
+    // setops
+    let s1 = arr(&[4], vec![1.0, 2.0, 3.0, 2.0]);
+    let s2 = arr(&[3], vec![2.0, 3.0, 4.0]);
+    close(&f32_data(&setops::union1d(&s1, &s2).unwrap()), &[1.0, 2.0, 3.0, 4.0]);
+    close(&f32_data(&setops::intersect1d(&s1, &s2).unwrap()), &[2.0, 3.0]);
+    close(&f32_data(&setops::setdiff1d(&s1, &s2).unwrap()), &[1.0]);
+    close(&f32_data(&setops::setxor1d(&s1, &s2).unwrap()), &[1.0, 4.0]);
+    let mem = setops::isin(&s1, &s2, false).unwrap();
+    match host(&mem).storage() {
+        jax::_src::host_array::HostStorage::Bool(v) => assert_eq!(v, &vec![false, true, true, true]),
+        other => panic!("expected bool storage, got {other:?}"),
+    }
+
+    // stats reductions
+    let st = arr(&[5], vec![1.0, 2.0, 3.0, 4.0, 5.0]);
+    close(&f32_data(&reductions::median(&st).unwrap()), &[3.0]);
+    close(&f32_data(&reductions::quantile(&st, 0.25, false).unwrap()), &[2.0]);
+    close(&f32_data(&reductions::percentile(&st, 75.0, false).unwrap()), &[4.0]);
+    let st_nan = arr(&[4], vec![1.0, f32::NAN, 3.0, 5.0]);
+    close(&f32_data(&reductions::nanmedian(&st_nan).unwrap()), &[3.0]);
+
+    // signal / linalg / grid / stats helpers
+    close(
+        &f32_data(&lax_numpy::convolve(&arr(&[3], vec![1.0, 2.0, 3.0]), &arr(&[2], vec![0.0, 1.0]), "full").unwrap()),
+        &[0.0, 1.0, 2.0, 3.0],
+    );
+    close(
+        &f32_data(&lax_numpy::correlate(&arr(&[3], vec![1.0, 2.0, 3.0]), &arr(&[3], vec![0.0, 1.0, 0.5]), "valid").unwrap()),
+        &[3.5],
+    );
+    close(
+        &f32_data(&lax_numpy::cross(&arr(&[3], vec![1.0, 0.0, 0.0]), &arr(&[3], vec![0.0, 1.0, 0.0])).unwrap()),
+        &[0.0, 0.0, 1.0],
+    );
+    assert_eq!(
+        i32_data(&lax_numpy::bincount(&arr(&[4], vec![0.0, 1.0, 1.0, 3.0]), None, 0).unwrap()),
+        vec![1, 2, 0, 1]
+    );
+    let (hist, edges) = lax_numpy::histogram(&arr(&[4], vec![0.0, 0.5, 1.5, 2.0]), 2, Some((0.0, 2.0))).unwrap();
+    assert_eq!(i32_data(&hist), vec![2, 2]);
+    close(&f32_data(&edges), &[0.0, 1.0, 2.0]);
+    let rmi = lax_numpy::ravel_multi_index(
+        &[arr(&[2], vec![0.0, 1.0]), arr(&[2], vec![2.0, 0.0])],
+        &[2, 3],
+    )
+    .unwrap();
+    assert_eq!(i32_data(&rmi), vec![2, 3]);
+    let ui = lax_numpy::unravel_index(&rmi, &[2, 3]).unwrap();
+    assert_eq!(i32_data(&ui[0]), vec![0, 1]);
+    assert_eq!(i32_data(&ui[1]), vec![2, 0]);
+    let mg = lax_numpy::meshgrid(
+        &[arr(&[2], vec![1.0, 2.0]), arr(&[3], vec![10.0, 20.0, 30.0])],
+        "xy",
+    )
+    .unwrap();
+    assert_eq!(host(&mg[0]).shape(), &[3, 2]);
+    assert_eq!(host(&mg[1]).shape(), &[3, 2]);
+    assert_eq!(lax_numpy::nanargmax(&arr(&[4], vec![f32::NAN, 1.0, 5.0, 2.0])).unwrap(), 2);
+    assert_eq!(lax_numpy::nanargmin(&arr(&[4], vec![f32::NAN, 1.0, 5.0, 2.0])).unwrap(), 1);
+    close(&f32_data(&lax_numpy::gradient(&arr(&[3], vec![1.0, 3.0, 7.0]), 1.0).unwrap()), &[2.0, 3.0, 4.0]);
+    let cm = arr(&[2, 3], vec![1.0, 2.0, 3.0, 2.0, 4.0, 6.0]);
+    let cv = lax_numpy::cov(&cm, 1.0).unwrap();
+    close(&f32_data(&cv), &[1.0, 2.0, 2.0, 4.0]);
+    let cc = lax_numpy::corrcoef(&cm).unwrap();
+    close(&f32_data(&cc), &[1.0, 1.0, 1.0, 1.0]);
+}
