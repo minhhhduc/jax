@@ -747,4 +747,10 @@ fn creation_like_and_geomspace_helpers() {
         0.0, 0.0, 1.0, 2.0,
         0.0, 0.0, 3.0, 4.0,
     ]);
+
+    close(&f32_data(&jnp::matrix_transpose(&m).unwrap()), &[1.0, 3.0, 2.0, 4.0]);
+    assert_eq!(jnp::broadcast_shapes(&[&[2, 1, 4], &[3, 1]]).unwrap(), vec![2, 3, 4]);
+    assert!(jnp::broadcast_shapes(&[&[2, 3], &[4, 3]]).is_err());
+    let r3 = arr(&[2, 3, 4], (0..24).map(|i| i as f32).collect());
+    assert_eq!(host(&jnp::rollaxis(&r3, 2, 0).unwrap()).shape(), &[4, 2, 3]);
 }

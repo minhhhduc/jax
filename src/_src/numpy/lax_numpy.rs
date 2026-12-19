@@ -827,3 +827,59 @@ pub fn append(
         Some(ax) => concatenate(&[arr.clone(), values.clone()], ax),
     }
 }
+
+/// `jnp.matrix_transpose`: transposes the last two axes of `x`.
+pub fn matrix_transpose(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let rank = host_shape(x)?.len();
+    if rank < 2 {
+        return Err(shape_error("matrix_transpose requires at least a 2-D array"));
+    }
+    swapaxes(x, (rank - 1) as isize, (rank - 2) as isize)
+}
+
+/// `jnp.broadcast_shapes`: computes the NumPy-broadcasted output shape of `shapes`.
+pub fn broadcast_shapes(shapes: &[&[usize]]) -> Result<Vec<usize>, CoreIrError> {
+    let max_rank = shapes.iter().map(|s| s.len()).max().unwrap_or(0);
+    let mut out = vec![1usize; max_rank];
+    for &shape in shapes {
+        let offset = max_rank - shape.len();
+        for (i, &dim) in shape.iter().enumerate() {
+            let cur = out[offset + i];
+            if cur == 1 {
+                out[offset + i] = dim;
+            } else if dim != 1 && dim != cur {
+                return Err(shape_error(format!(
+                    "Incompatible shapes for broadcasting: {cur} vs {dim}"
+                )));
+            }
+        }
+    }
+    Ok(out)
+}
+
+/// `jnp.rollaxis`: roll the specified axis backwards until it lies in `start`.
+pub fn rollaxis(a: &CoreIrValue, axis: isize, start: isize) -> Result<CoreIrValue, CoreIrError> {
+    let rank = host_shape(a)?.len();
+    let ax = canonicalize_axis(axis, rank)?;
+    let st = if start < 0 {
+        let s = rank as isize + start;
+        if s < 0 {
+            return Err(shape_error(format!(
+                "start {start} is out of bounds for array of dimension {rank}"
+            )));
+        }
+        s as usize
+    } else {
+        start as usize
+    };
+    if st > rank {
+        return Err(shape_error(format!(
+            "start {start} is out of bounds for array of dimension {rank}"
+        )));
+    }
+    if st == ax {
+        return Ok(a.clone());
+    }
+    let dest = if ax < st { st - 1 } else { st };
+    moveaxis(a, ax as isize, dest as isize)
+}
