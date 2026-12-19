@@ -268,3 +268,54 @@ pub fn entr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let zero_case = jnp::where_(&negative, &neg_inf, &zero)?;
     jnp::where_(&positive, &entropy, &zero_case)
 }
+
+/// Elementwise `x * ln(y)` returning `0.0` when `x == 0.0` (`scipy.special.xlogy`).
+pub fn xlogy_f64(x: f64, y: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x * y.ln()
+    }
+}
+
+/// Elementwise `x * ln(1 + y)` returning `0.0` when `x == 0.0` (`scipy.special.xlog1py`).
+pub fn xlog1py_f64(x: f64, y: f64) -> f64 {
+    if x == 0.0 {
+        0.0
+    } else {
+        x * y.ln_1p()
+    }
+}
+
+/// Relative entropy `x * ln(x / y) - x + y` (`scipy.special.kl_div`).
+pub fn kl_div_f64(x: f64, y: f64) -> f64 {
+    if x > 0.0 && y > 0.0 {
+        x * (x / y).ln() - x + y
+    } else if x == 0.0 && y >= 0.0 {
+        y
+    } else {
+        f64::INFINITY
+    }
+}
+
+/// Huber loss function `scipy.special.huber(delta, r)`.
+pub fn huber_f64(delta: f64, r: f64) -> f64 {
+    if delta < 0.0 {
+        return f64::INFINITY;
+    }
+    let abs_r = r.abs();
+    if abs_r <= delta {
+        0.5 * r * r
+    } else {
+        delta * (abs_r - 0.5 * delta)
+    }
+}
+
+/// Pseudo-Huber loss `delta^2 * (sqrt(1 + (r/delta)^2) - 1)`.
+pub fn pseudo_huber_f64(delta: f64, r: f64) -> f64 {
+    if delta <= 0.0 {
+        return f64::INFINITY;
+    }
+    let d2 = delta * delta;
+    d2 * ((1.0 + (r / delta).powi(2)).sqrt() - 1.0)
+}
