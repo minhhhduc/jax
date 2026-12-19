@@ -667,4 +667,19 @@ fn creation_like_and_geomspace_helpers() {
     assert_eq!(host(&emp).shape(), &[2, 3]);
     let emp_l = jnp::empty_like(&emp, None).unwrap();
     assert_eq!(host(&emp_l).shape(), &[2, 3]);
+
+    let m = arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    close(&f32_data(&jnp::flipud(&m).unwrap()), &[3.0, 4.0, 1.0, 2.0]);
+    close(&f32_data(&jnp::fliplr(&m).unwrap()), &[2.0, 1.0, 4.0, 3.0]);
+    assert!(jnp::fliplr(&arr(&[2], vec![1.0, 2.0])).is_err());
+    close(&f32_data(&jnp::diagflat(&m, 0).unwrap()), &[
+        1.0, 0.0, 0.0, 0.0,
+        0.0, 2.0, 0.0, 0.0,
+        0.0, 0.0, 3.0, 0.0,
+        0.0, 0.0, 0.0, 4.0,
+    ]);
+    close(&f32_data(&jnp::tri(2, Some(3), 0, DType::Float32).unwrap()), &[
+        1.0, 0.0, 0.0,
+        1.0, 1.0, 0.0,
+    ]);
 }
