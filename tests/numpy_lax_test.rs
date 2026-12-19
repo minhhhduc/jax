@@ -773,4 +773,15 @@ fn creation_like_and_geomspace_helpers() {
         jax::_src::host_array::HostStorage::Bool(v) => assert_eq!(v, &vec![true]),
         other => panic!("expected bool storage, got {other:?}"),
     }
+
+    let sb = jnp::signbit(&arr(&[3], vec![-1.0, 0.0, 2.0])).unwrap();
+    match host(&sb).storage() {
+        jax::_src::host_array::HostStorage::Bool(v) => assert_eq!(v, &vec![true, false, false]),
+        other => panic!("expected bool storage, got {other:?}"),
+    }
+    close(&f32_data(&jnp::sinc(&arr(&[2], vec![0.0, 1.0])).unwrap()), &[1.0, 0.0]);
+    close(
+        &f32_data(&jnp::heaviside(&arr(&[3], vec![-2.0, 0.0, 2.0]), &arr(&[1], vec![0.5])).unwrap()),
+        &[0.0, 0.5, 1.0],
+    );
 }
