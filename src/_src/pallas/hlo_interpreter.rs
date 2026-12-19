@@ -1,34 +1,273 @@
-//! Port of `jax/_src/pallas/hlo_interpreter.py` (minimal host elementwise HLO op eval).
+//! Port of `jax/_src/pallas/hlo_interpreter.py`.
+//!
+//! Scope: the logical→interpret dtype/aval mapping, the dynamic slice/update
+//! helpers, the grid-index carry, block-dimension padding and the
+//! higher-order-primitive rule registry.
+//!
+//! Provider boundaries kept explicit:
+//! - `kernel_to_hlo_jaxpr`/`eval_jaxpr_recursive`/`pallas_call_hlo_interpret`
+//!   need the state-discharge jaxpr interpreter (`discharge_state`) which is
+//!   not translated; `_initialize_output_vals` needs `BlockMapping`.
 
-pub const INTERPRETER_NAME: &str = "hlo";
+use std::collections::HashMap;
+use std::sync::{Arc, LazyLock, RwLock};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum HloOp {
-    Add,
-    Sub,
-    Mul,
-    Div,
-    Neg,
-    Exp,
+use crate::_src::core::{
+    AbstractValueRef, CoreIrError, CoreIrValue, Jaxpr, JaxprParams, Primitive, PrimitiveRef,
+    ShapedArray, SourceError, SourceErrorClass,
+};
+use crate::_src::dtypes::DType;
+use crate::_src::state::types::AbstractRef;
+
+use super::core::{Semaphore, BarrierSemaphore};
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
-pub fn eval_hlo_unary(op: HloOp, x: &[f64]) -> Result<Vec<f64>, &'static str> {
-    match op {
-        HloOp::Neg => Ok(x.iter().map(|&v| -v).collect()),
-        HloOp::Exp => Ok(x.iter().map(|&v| v.exp()).collect()),
-        _ => Err("expected unary HLO op"),
+fn not_implemented(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::NotImplementedError, message))
+}
+
+/// A logical Pallas dtype: a builtin dtype or a semaphore extended dtype.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LogicalDType {
+    /// A builtin dtype.
+    Builtin(DType),
+    /// The `semaphore` extended dtype.
+    Semaphore,
+    /// The `barrier_semaphore` extended dtype.
+    BarrierSemaphore,
+}
+
+/// Source `_logical_to_interpret_mode_dtype`: semaphores interpret as `int16`.
+pub fn logical_to_interpret_mode_dtype(dtype: LogicalDType) -> DType {
+    match dtype {
+        LogicalDType::Builtin(dtype) => dtype,
+        LogicalDType::Semaphore | LogicalDType::BarrierSemaphore => {
+            super::core::SEMAPHORE_INTERPRET_DTYPE
+        }
     }
 }
 
-pub fn eval_hlo_binary(op: HloOp, a: &[f64], b: &[f64]) -> Result<Vec<f64>, &'static str> {
-    if a.len() != b.len() {
-        return Err("operand lengths must match");
+/// The source's `_rules.pallas_interpret_element_aval` dtype lookup.
+pub fn semaphore_interpret_dtype<T: super::core::AbstractSemaphoreTyRules>() -> DType {
+    let _ = T::pallas_interpret_element_aval();
+    super::core::SEMAPHORE_INTERPRET_DTYPE
+}
+
+/// Source `_logical_aval_to_interpret_mode_aval`.
+pub fn logical_aval_to_interpret_mode_aval(
+    aval: &AbstractValueRef,
+    dtype: LogicalDType,
+) -> Result<AbstractValueRef, CoreIrError> {
+    if let Some((inner, memory_space)) = aval.ref_parts() {
+        let inner = logical_aval_to_interpret_mode_aval(&inner, dtype)?;
+        let reference = AbstractRef::new(inner, memory_space, aval.ref_kind())
+            .map_err(CoreIrError::Source)?;
+        return Ok(AbstractValueRef::new(reference));
     }
-    match op {
-        HloOp::Add => Ok(a.iter().zip(b).map(|(&x, &y)| x + y).collect()),
-        HloOp::Sub => Ok(a.iter().zip(b).map(|(&x, &y)| x - y).collect()),
-        HloOp::Mul => Ok(a.iter().zip(b).map(|(&x, &y)| x * y).collect()),
-        HloOp::Div => Ok(a.iter().zip(b).map(|(&x, &y)| x / y).collect()),
-        _ => Err("expected binary HLO op"),
+    let comparison = aval.comparison().ok_or_else(|| {
+        value_error("interpret mode conversion requires a shaped aval")
+    })?;
+    Ok(AbstractValueRef::new(ShapedArray::new(
+        comparison.shape,
+        logical_to_interpret_mode_dtype(dtype),
+        comparison.weak_type,
+    )))
+}
+
+/// Source `_dynamic_slice`: dynamic slice then squeeze the scalar index
+/// dimensions.
+pub fn dynamic_slice(
+    start_idx: &[CoreIrValue],
+    block_shape: &[usize],
+    value: &CoreIrValue,
+    is_squeeze: &[bool],
+) -> Result<CoreIrValue, CoreIrError> {
+    let mut args = Vec::with_capacity(1 + start_idx.len());
+    args.push(value.clone());
+    args.extend(start_idx.iter().cloned());
+    let params: JaxprParams = Arc::new(RwLock::new(
+        [("slice_sizes".to_owned(), crate::_src::lax::lax::usizes(block_shape))]
+            .into_iter()
+            .collect(),
+    ));
+    let out = crate::_src::lax::eval::eval_primitive_host(
+        crate::_src::lax::lax::dynamic_slice_p(),
+        &args,
+        params,
+    )?
+    .into_iter()
+    .next()
+    .ok_or_else(|| value_error("dynamic_slice produced no result"))?;
+    let squeeze_dims: Vec<usize> = is_squeeze
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &squeeze)| if squeeze { Some(index) } else { None })
+        .collect();
+    if squeeze_dims.is_empty() {
+        Ok(out)
+    } else {
+        crate::_src::lax::lax::squeeze(&out, &squeeze_dims)
     }
+}
+
+/// Source `_dynamic_update_slice`: broadcast the update to the block shape
+/// (over non-squeezed dims) then update.
+pub fn dynamic_update_slice(
+    start_idx: &[CoreIrValue],
+    block_shape: &[usize],
+    value: &CoreIrValue,
+    update: &CoreIrValue,
+    is_squeeze: &[bool],
+) -> Result<CoreIrValue, CoreIrError> {
+    let broadcast_dims: Vec<usize> = is_squeeze
+        .iter()
+        .enumerate()
+        .filter_map(|(index, &squeeze)| if !squeeze { Some(index) } else { None })
+        .collect();
+    let update = crate::_src::lax::lax::broadcast_in_dim(update, block_shape, &broadcast_dims)?;
+    let mut args = Vec::with_capacity(2 + start_idx.len());
+    args.push(value.clone());
+    args.push(update);
+    args.extend(start_idx.iter().cloned());
+    crate::_src::lax::eval::eval_primitive_host(
+        crate::_src::lax::lax::dynamic_update_slice_p(),
+        &args,
+        JaxprParams::default(),
+    )?
+    .into_iter()
+    .next()
+    .ok_or_else(|| value_error("dynamic_update_slice produced no result"))
+}
+
+/// Source `_get_next_indices`: increment the grid index with carry, wrapping to
+/// zero at each dimension boundary.
+pub fn get_next_indices(grid: &[usize], indices: &[usize]) -> Vec<usize> {
+    let mut next = vec![0usize; indices.len()];
+    let mut carry = true;
+    for position in (0..indices.len()).rev() {
+        let index = indices[position];
+        let incremented = if carry { index + 1 } else { index };
+        carry = grid[position] == incremented;
+        next[position] = if carry { 0 } else { incremented };
+    }
+    next
+}
+
+/// Source `_pad_to_block_dimension`: pad every dimension up to a multiple of
+/// its block size with uninitialized values.
+pub fn pad_to_block_dimension(
+    value: &CoreIrValue,
+    block_shape: &[usize],
+) -> Result<CoreIrValue, CoreIrError> {
+    let shape = crate::_src::lax::eval::value_as_host_array(value)
+        .map_err(|error| error)?
+        .shape()
+        .to_vec();
+    if shape.len() != block_shape.len() {
+        return Err(value_error(
+            "value rank must match the block shape rank",
+        ));
+    }
+    let padded_shape: Vec<usize> = shape
+        .iter()
+        .zip(block_shape.iter())
+        .map(|(&dim, &block)| dim.div_ceil(block) * block)
+        .collect();
+    if padded_shape == shape {
+        return Ok(value.clone());
+    }
+    let padding_config: Vec<(isize, isize, isize)> = padded_shape
+        .iter()
+        .zip(shape.iter())
+        .map(|(&padded, &dim)| (0, (padded - dim) as isize, 0))
+        .collect();
+    let dtype = crate::_src::lax::eval::value_as_host_array(value)
+        .map_err(|error| error)?
+        .dtype();
+    let pad_value = super::primitives::uninitialized_value(&[], dtype)?;
+    crate::_src::lax::lax::pad(value, &pad_value, &padding_config)
+}
+
+// ---------------------------------------------------------------------------
+// Higher-order primitive rules
+// ---------------------------------------------------------------------------
+
+/// Recurse into a sub-jaxpr of a higher-order primitive.
+pub trait HopRecurse {
+    /// Recurse into `jaxpr` with `args`.
+    fn recurse(
+        &self,
+        jaxpr: &Jaxpr,
+        args: &[CoreIrValue],
+    ) -> Result<Vec<CoreIrValue>, CoreIrError>;
+}
+
+/// A rule for a higher-order primitive (`make_hop_rule`).
+pub type HopRule = Arc<
+    dyn Fn(&dyn HopRecurse, &[CoreIrValue], &JaxprParams) -> Result<Vec<CoreIrValue>, CoreIrError>
+        + Send
+        + Sync,
+>;
+
+static HOP_RULES: LazyLock<RwLock<HashMap<usize, HopRule>>> =
+    LazyLock::new(|| RwLock::new(HashMap::new()));
+
+/// Source `make_hop_rule`: register one rule for `primitive`.
+pub fn make_hop_rule(primitive: &Primitive, rule: HopRule) {
+    HOP_RULES
+        .write()
+        .expect("hop-rules lock poisoned")
+        .insert(primitive.allocation_id(), rule);
+}
+
+/// Look up the rule registered for `primitive`.
+pub fn get_hop_rule(primitive: &PrimitiveRef) -> Option<HopRule> {
+    HOP_RULES
+        .read()
+        .expect("hop-rules lock poisoned")
+        .get(&primitive.allocation_id())
+        .cloned()
+}
+
+// ---------------------------------------------------------------------------
+// Boundaries
+// ---------------------------------------------------------------------------
+
+/// Source `_initialize_output_vals`.
+pub fn initialize_output_vals() -> Result<(), CoreIrError> {
+    Err(not_implemented(
+        "hlo_interpreter._initialize_output_vals needs BlockMapping, which is not translated",
+    ))
+}
+
+/// Source `kernel_to_hlo_jaxpr`.
+pub fn kernel_to_hlo_jaxpr() -> Result<(), CoreIrError> {
+    Err(not_implemented(
+        "kernel_to_hlo_jaxpr needs state_discharge.discharge_state, which is not translated",
+    ))
+}
+
+/// Source `eval_jaxpr_recursive`.
+pub fn eval_jaxpr_recursive() -> Result<(), CoreIrError> {
+    Err(not_implemented(
+        "eval_jaxpr_recursive needs the discharge-capable jaxpr interpreter",
+    ))
+}
+
+/// Source `pallas_call_hlo_interpret`.
+pub fn pallas_call_hlo_interpret() -> Result<(), CoreIrError> {
+    Err(not_implemented(
+        "pallas_call_hlo_interpret needs kernel_to_hlo_jaxpr and the jaxpr interpreter",
+    ))
+}
+
+/// Keep the semaphore dtype helpers linked for callers that only need names.
+pub fn semaphore_interpret_dtypes() -> (DType, DType) {
+    (
+        semaphore_interpret_dtype::<Semaphore>(),
+        semaphore_interpret_dtype::<BarrierSemaphore>(),
+    )
 }
