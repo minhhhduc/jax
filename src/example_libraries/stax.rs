@@ -96,3 +96,47 @@ pub fn log_softmax(inputs: &[f64]) -> Vec<f64> {
 pub fn softmax(inputs: &[f64]) -> Vec<f64> {
     log_softmax(inputs).into_iter().map(f64::exp).collect()
 }
+
+/// Layer normalization over a 1-D feature slice (`stax.LayerNorm`).
+pub fn layer_norm(inputs: &[f64], eps: f64) -> Vec<f64> {
+    if inputs.is_empty() {
+        return Vec::new();
+    }
+    let mean = inputs.iter().sum::<f64>() / inputs.len() as f64;
+    let var = inputs.iter().map(|&x| (x - mean).powi(2)).sum::<f64>() / inputs.len() as f64;
+    let inv_std = 1.0 / (var + eps).sqrt();
+    inputs.iter().map(|&x| (x - mean) * inv_std).collect()
+}
+
+/// 1-D max pooling with window size `window` and stride `stride`.
+pub fn max_pool_1d(inputs: &[f64], window: usize, stride: usize) -> Vec<f64> {
+    if window == 0 || stride == 0 || inputs.len() < window {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start + window <= inputs.len() {
+        let m = inputs[start..start + window]
+            .iter()
+            .copied()
+            .fold(f64::NEG_INFINITY, f64::max);
+        out.push(m);
+        start += stride;
+    }
+    out
+}
+
+/// Average pooling in 1-D with window size `window` and stride `stride`.
+pub fn avg_pool_1d(inputs: &[f64], window: usize, stride: usize) -> Vec<f64> {
+    if window == 0 || stride == 0 || inputs.len() < window {
+        return Vec::new();
+    }
+    let mut out = Vec::new();
+    let mut start = 0;
+    while start + window <= inputs.len() {
+        let avg = inputs[start..start + window].iter().sum::<f64>() / window as f64;
+        out.push(avg);
+        start += stride;
+    }
+    out
+}

@@ -77,3 +77,68 @@ impl RmsPropState {
         }
     }
 }
+
+/// Compute the Euclidean (L2) norm of a gradient vector.
+pub fn l2_norm(grads: &[f64]) -> f64 {
+    grads.iter().map(|&g| g * g).sum::<f64>().sqrt()
+}
+
+/// Clip gradients by global L2 norm (`optimizers.clip_grads`).
+pub fn clip_grads(grads: &[f64], max_norm: f64) -> Vec<f64> {
+    let norm = l2_norm(grads);
+    if norm <= max_norm || norm == 0.0 {
+        grads.to_vec()
+    } else {
+        let scale = max_norm / norm;
+        grads.iter().map(|&g| g * scale).collect()
+    }
+}
+
+/// Momentum SGD optimizer state (`optimizers.momentum`).
+#[derive(Clone, Debug)]
+pub struct MomentumState {
+    pub params: Vec<f64>,
+    pub velocity: Vec<f64>,
+}
+
+impl MomentumState {
+    pub fn init(params: Vec<f64>) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            velocity: vec![0.0; n],
+        }
+    }
+
+    pub fn update(&mut self, grads: &[f64], step_size: f64, mass: f64) {
+        for i in 0..self.params.len() {
+            self.velocity[i] = mass * self.velocity[i] - (1.0 - mass) * grads[i];
+            self.params[i] += step_size * self.velocity[i];
+        }
+    }
+}
+
+/// Adagrad optimizer state (`optimizers.adagrad`).
+#[derive(Clone, Debug)]
+pub struct AdagradState {
+    pub params: Vec<f64>,
+    pub g_sq: Vec<f64>,
+}
+
+impl AdagradState {
+    pub fn init(params: Vec<f64>) -> Self {
+        let n = params.len();
+        Self {
+            params,
+            g_sq: vec![0.0; n],
+        }
+    }
+
+    pub fn update(&mut self, grads: &[f64], step_size: f64, momentum: f64) {
+        for i in 0..self.params.len() {
+            let g = grads[i];
+            self.g_sq[i] += g * g;
+            self.params[i] -= step_size * g / (self.g_sq[i].sqrt() + momentum);
+        }
+    }
+}
