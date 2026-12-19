@@ -65,7 +65,7 @@ fn builtin_containers_flatten_unflatten_display_and_none_leaf_registry() {
     assert!(!treedef_is_leaf(&treedef));
     assert_eq!(
         treedef.to_string(),
-        "PyTreeDef([(*, None), {'a': *, 'b': *}])"
+        "RustTreeDef([(*, None), {'a': *, 'b': *}])"
     );
 
     // Unflatten and re-verify structure.
@@ -91,7 +91,7 @@ fn builtin_containers_flatten_unflatten_display_and_none_leaf_registry() {
         idx_leaves.iter().map(as_i32).collect::<Vec<_>>(),
         vec![8, 9]
     );
-    assert_eq!(idx_td.to_string(), "PyTreeDef(({'a': *, 'z': *}, None))");
+    assert_eq!(idx_td.to_string(), "RustTreeDef(({'a': *, 'z': *}, None))");
 
     // none_leaf_registry treats None as a leaf with 1 leaf.
     let (none_leaves, none_td) = none_leaf_registry().flatten(&pytree_none(), None).unwrap();
@@ -129,7 +129,7 @@ fn treedef_children_compose_tuple_checked_and_walk_work() {
     let outer = tree_structure(&val(PyTreeTuple(vec![val(0_i32), val(0_i32)])), None).unwrap();
     let composed = outer.compose(&td1);
     assert_eq!(composed.num_leaves(), 4);
-    assert_eq!(composed.to_string(), "PyTreeDef(((*, *), (*, *)))");
+    assert_eq!(composed.to_string(), "RustTreeDef(((*, *), (*, *)))");
 
     let walked = td1
         .walk(
@@ -216,7 +216,7 @@ fn tree_map_transpose_reduce_all_and_broadcast_work() {
     let outer_td = tree_structure(&val(PyTreeList(vec![val(0_i32), val(0_i32)])), None).unwrap();
     let transposed = tree_transpose(&outer_td, None, &matrix).unwrap();
     let cols_td = tree_structure(&transposed, None).unwrap();
-    assert_eq!(cols_td.to_string(), "PyTreeDef(([*, *], [*, *], [*, *]))");
+    assert_eq!(cols_td.to_string(), "RustTreeDef(([*, *], [*, *], [*, *]))");
     assert_eq!(
         tree_leaves(&transposed, None)
             .unwrap()
