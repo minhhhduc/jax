@@ -870,3 +870,34 @@ fn pallas_batch9_test_util_and_gpu_pallas_call() {
     assert!(validate_barrier_collective_id(true, Some(1)).is_ok());
     assert!(validate_barrier_collective_id(true, None).is_err());
 }
+
+#[test]
+fn pallas_batch10_triton_core_registration_and_primitives() {
+    use jax::_src::pallas::triton::{
+        core::CompilerParams,
+        pallas_call_registration::{
+            avals_to_layouts, normalize_grid, validate_triton_lowering_args,
+            CUSTOM_CALL_TARGET_NAME,
+        },
+        primitives::approx_tanh_asm,
+    };
+
+    let cp = CompilerParams::default();
+    assert_eq!(cp.num_warps, None);
+    assert_eq!(cp.num_stages, None);
+
+    assert_eq!(CUSTOM_CALL_TARGET_NAME, "__gpu$xla.gpu.triton");
+    assert_eq!(normalize_grid(&[4, 8]).unwrap(), (4, 8, 1));
+    assert!(normalize_grid(&[1, 2, 3, 4]).is_err());
+    assert_eq!(avals_to_layouts(&[0, 1, 3]), vec![vec![], vec![0], vec![2, 1, 0]]);
+    assert!(validate_triton_lowering_args(0, 0, false).is_ok());
+    assert!(validate_triton_lowering_args(1, 0, false).is_err());
+    assert!(validate_triton_lowering_args(0, 1, false).is_err());
+    assert!(validate_triton_lowering_args(0, 0, true).is_err());
+
+    assert_eq!(approx_tanh_asm(DType::Float16).unwrap(), ("tanh.approx.f16 $0, $1;", "h"));
+    assert_eq!(approx_tanh_asm(DType::Bfloat16).unwrap(), ("tanh.approx.bf16 $0, $1;", "h"));
+    assert_eq!(approx_tanh_asm(DType::Float32).unwrap(), ("tanh.approx.f32 $0, $1;", "f"));
+    assert_eq!(approx_tanh_asm(DType::Float64).unwrap(), ("tanh.approx.f64 $0, $1;", "d"));
+    assert!(approx_tanh_asm(DType::Int32).is_err());
+}
