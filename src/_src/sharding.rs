@@ -62,7 +62,7 @@ impl<D> SingleDeviceSharding<D> {
     }
 }
 
-impl<D> Sharding for SingleDeviceSharding<D> {
+impl<D: MeshDevice> Sharding for SingleDeviceSharding<D> {
     fn num_devices(&self) -> usize {
         1
     }
@@ -80,7 +80,7 @@ impl<D> Sharding for SingleDeviceSharding<D> {
     }
 
     fn is_fully_addressable(&self) -> bool {
-        true
+        self.device.is_local()
     }
 }
 
