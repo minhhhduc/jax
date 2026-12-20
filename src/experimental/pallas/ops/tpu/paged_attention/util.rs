@@ -1,9 +1,29 @@
 //! Exact translation of `jax/experimental/pallas/ops/tpu/paged_attention/util.py`.
 
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::ops::special::softmax;
 
 pub const KERNEL_NAME: &str = "util";
 pub const MASK_VALUE: f32 = -0.7 * f32::MAX;
+
+fn assertion_error(msg: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, msg))
+}
+
+fn overflow_error(msg: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, msg))
+}
+
+fn zero_division_error(msg: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ZeroDivisionError, msg))
+}
+
+fn checked_product(values: &[usize], what: &str) -> Result<usize, CoreIrError> {
+    values.iter().copied().try_fold(1_usize, |acc, dim| {
+        acc.checked_mul(dim)
+            .ok_or_else(|| overflow_error(format!("{what} exceeds host limits")))
+    })
+}
 
 /// Reference grouped query attention with a single query per request.
 ///
@@ -25,15 +45,33 @@ pub fn grouped_query_attention_reference(
     max_seq_len: usize,
     head_dim: usize,
     soft_cap: Option<f32>,
-) -> Vec<f32> {
-    assert_eq!(num_q_heads % num_kv_heads, 0);
-    assert_eq!(queries.len(), batch_size * num_q_heads * head_dim);
-    assert_eq!(k_pages.len(), batch_size * num_kv_heads * max_seq_len * head_dim);
-    assert_eq!(v_pages.len(), k_pages.len());
-    assert_eq!(seq_lens.len(), batch_size);
+) -> Result<Vec<f32>, CoreIrError> {
+    if num_kv_heads == 0 {
+        return Err(zero_division_error("integer division or modulo by zero"));
+    }
+    if !num_q_heads.is_multiple_of(num_kv_heads) {
+        return Err(assertion_error("num_q_heads must be divisible by num_kv_heads"));
+    }
+    let query_len = checked_product(&[batch_size, num_q_heads, head_dim], "query shape")?;
+    let page_len = checked_product(
+        &[batch_size, num_kv_heads, max_seq_len, head_dim],
+        "page shape",
+    )?;
+    if queries.len() != query_len {
+        return Err(assertion_error("queries shape does not match its buffer"));
+    }
+    if k_pages.len() != page_len {
+        return Err(assertion_error("k_pages shape does not match its buffer"));
+    }
+    if v_pages.len() != k_pages.len() {
+        return Err(assertion_error("k_pages and v_pages must have the same shape"));
+    }
+    if seq_lens.len() != batch_size {
+        return Err(assertion_error("seq_lens shape does not match batch_size"));
+    }
 
     let num_groups = num_q_heads / num_kv_heads;
-    let mut out = vec![0.0_f32; batch_size * num_q_heads * head_dim];
+    let mut out = vec![0.0_f32; query_len];
 
     for b in 0..batch_size {
         let valid_len = seq_lens[b];
@@ -54,7 +92,7 @@ pub fn grouped_query_attention_reference(
                     {
                         dot = (dot / cap as f64).tanh() * cap as f64;
                     }
-                    if (t as i32) >= valid_len {
+                    if (t as i64) >= i64::from(valid_len) {
                         dot += MASK_VALUE as f64;
                     }
                     scores.push(dot);
@@ -71,5 +109,5 @@ pub fn grouped_query_attention_reference(
             }
         }
     }
-    out
+    Ok(out)
 }

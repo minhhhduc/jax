@@ -22,10 +22,18 @@ fn grouped_query_attention_masks_beyond_seq_len() {
     let q = vec![1.0_f32, 0.0, 1.0, 0.0];
     let k = vec![1.0, 0.0, 100.0, 0.0, 100.0, 0.0];
     let v = vec![3.0, 7.0, 999.0, 999.0, 999.0, 999.0];
-    let out = grouped_query_attention_reference(&q, &k, &v, &[1], 1, 2, 1, 3, 2, None);
+    let out = grouped_query_attention_reference(&q, &k, &v, &[1], 1, 2, 1, 3, 2, None).unwrap();
     // Only t=0 is unmasked -> output must equal v[0] = [3.0, 7.0] for both q heads
     assert!((out[0] - 3.0).abs() < 1e-4);
     assert!((out[1] - 7.0).abs() < 1e-4);
     assert!((out[2] - 3.0).abs() < 1e-4);
     assert!((out[3] - 7.0).abs() < 1e-4);
+}
+
+#[test]
+fn grouped_query_attention_rejects_invalid_shapes_without_panicking() {
+    assert!(grouped_query_attention_reference(&[1.0], &[1.0], &[1.0], &[1], 1, 1, 0, 1, 1, None)
+        .is_err());
+    assert!(grouped_query_attention_reference(&[1.0], &[1.0], &[1.0], &[], 1, 1, 1, 1, 1, None)
+        .is_err());
 }
