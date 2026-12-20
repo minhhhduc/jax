@@ -957,6 +957,12 @@ fn shift_arg_names_matches_source_boundary_movement() {
         &["b".to_owned()]
     );
 
+    let over_narrowed = shift_arg_names(&info, -3);
+    assert_eq!(
+        over_narrowed.arg_names().expect("names").as_ref(),
+        &[] as &[String]
+    );
+
     let unchanged = shift_arg_names(&info, 0);
     assert_eq!(unchanged.arg_names(), info.arg_names());
 

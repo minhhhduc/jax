@@ -4709,8 +4709,8 @@ pub fn shift_arg_names(
             .chain(names.iter().cloned())
             .collect()
     } else {
-        let taken = usize::try_from(-delta).expect("negative shift magnitude fits usize");
-        names[names.len().saturating_sub(taken)..].to_vec()
+        let start = delta.unsigned_abs().min(names.len());
+        names[start..].to_vec()
     };
     debug_info.replace(DebugInfoReplacement {
         arg_names: Some(Some(shifted)),
@@ -6044,7 +6044,7 @@ fn shift_jaxpr_arg_names(debug_info: &DebugInfo, delta: isize) -> DebugInfo {
         shifted.extend(names.iter().cloned());
         shifted
     } else {
-        let start = ((-delta) as usize).min(names.len());
+        let start = delta.unsigned_abs().min(names.len());
         names[start..].to_vec()
     };
     debug_info.replace(DebugInfoReplacement {
