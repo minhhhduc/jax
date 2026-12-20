@@ -237,3 +237,11 @@ fn intrinsics_register_after_name_validation() {
     assert!(register_intrinsic("", Arc::new(|_| unreachable!())).is_err());
     assert!(get_intrinsic("missing_intrinsic").is_none());
 }
+
+#[test]
+fn reduction_order_contract_surface_preserves_aliases() {
+    let lane = xlane(name("linear"), name("unordered"), 128, PadModeInput::None).unwrap();
+    assert_eq!(lane.split, Split::Strided);
+    assert_eq!(lane.pad, None);
+    assert!(is_leaf_order(&Order::Reduction(ReductionOrder::Linear)));
+}
