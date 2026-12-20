@@ -23,6 +23,37 @@ pub fn validate_random_bits_width(bit_width: usize) -> Result<(), CoreIrError> {
     Ok(())
 }
 
+/// Validates shape and block_size for `philox_4x32_kernel` and returns grid dimensions.
+pub fn validate_philox_grid(
+    shape: &[usize],
+    block_size: (usize, usize),
+) -> Result<Vec<usize>, CoreIrError> {
+    let total: u128 = shape.iter().map(|&d| d as u128).product();
+    if total > u32::MAX as u128 {
+        return Err(value_error(format!(
+            "Shape too large: {total} > {}",
+            u32::MAX
+        )));
+    }
+    if shape.len() < 2 {
+        return Err(value_error("shape must have rank >= 2"));
+    }
+    let last2 = (shape[shape.len() - 2], shape[shape.len() - 1]);
+    if block_size.0 == 0
+        || block_size.1 == 0
+        || !last2.0.is_multiple_of(block_size.0)
+        || !last2.1.is_multiple_of(block_size.1)
+    {
+        return Err(value_error(format!(
+            "Shape dimension {last2:?} must be divisible by {block_size:?}"
+        )));
+    }
+    let mut grid = shape[..shape.len() - 2].to_vec();
+    grid.push(last2.0 / block_size.0);
+    grid.push(last2.1 / block_size.1);
+    Ok(grid)
+}
+
 /// Plans the canonical and padded shapes used by `philox_4x32_count`.
 pub fn normalize_count_shapes(shape: &[usize]) -> (Vec<usize>, Vec<usize>) {
     let canonical = match shape.len() {
