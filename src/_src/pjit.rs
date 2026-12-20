@@ -45,6 +45,20 @@ impl PjitOptions {
         }
         Ok(())
     }
+
+    /// Return the source donation mask after validating all donated indices.
+    pub fn donation_mask(&self, num_inputs: usize) -> Result<Vec<bool>, CoreIrError> {
+        let mut donated = vec![false; num_inputs];
+        for &argnum in &self.donate_argnums {
+            if argnum >= num_inputs {
+                return Err(value_error(format!(
+                    "donate_argnums entry {argnum} out of bounds for {num_inputs} inputs"
+                )));
+            }
+            donated[argnum] = true;
+        }
+        Ok(donated)
+    }
 }
 
 /// Lower a `Jaxpr` under validated [`PjitOptions`] to a [`Lowered`] StableHLO stage.
