@@ -8492,30 +8492,27 @@ pub fn python_complex_aval(enable_x64: bool) -> ShapedArray {
 ///
 /// Tracers compare by referent identity in the source; opaque handles here
 /// compare by allocation identity, and the common scalar cases compare by value.
+fn integer_scalar_value(value: &dyn Any) -> Option<BigInt> {
+    macro_rules! integer {
+        ($($ty:ty),* $(,)?) => {
+            $(if let Some(value) = value.downcast_ref::<$ty>() {
+                return Some(BigInt::from(*value));
+            })*
+        };
+    }
+    if let Some(value) = value.downcast_ref::<bool>() {
+        return Some(BigInt::from(*value as u8));
+    }
+    integer!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize);
+    value.downcast_ref::<BigInt>().cloned()
+}
+
 pub fn definitely_equal(x: &CoreIrValue, y: &CoreIrValue) -> bool {
     if Arc::ptr_eq(x, y) {
         return true;
     }
     let (left, right) = (&**x as &dyn Any, &**y as &dyn Any);
-    if let (Some(a), Some(b)) = (
-        left.downcast_ref::<BigInt>(),
-        right.downcast_ref::<BigInt>(),
-    ) {
-        return a == b;
-    }
-    if let (Some(a), Some(b)) = (left.downcast_ref::<i64>(), right.downcast_ref::<i64>()) {
-        return a == b;
-    }
-    if let (Some(a), Some(b)) = (left.downcast_ref::<i32>(), right.downcast_ref::<i32>()) {
-        return a == b;
-    }
-    if let (Some(a), Some(b)) = (left.downcast_ref::<u64>(), right.downcast_ref::<u64>()) {
-        return a == b;
-    }
-    if let (Some(a), Some(b)) = (left.downcast_ref::<usize>(), right.downcast_ref::<usize>()) {
-        return a == b;
-    }
-    if let (Some(a), Some(b)) = (left.downcast_ref::<bool>(), right.downcast_ref::<bool>()) {
+    if let (Some(a), Some(b)) = (integer_scalar_value(left), integer_scalar_value(right)) {
         return a == b;
     }
     false
@@ -8537,8 +8534,7 @@ pub fn definitely_equal_one_of_dim(d1: &CoreIrValue, dlist: &[CoreIrValue]) -> b
 
 /// Source `is_constant_dim` for opaque values: an integer scalar is constant.
 fn is_constant_dim_value(value: &CoreIrValue) -> bool {
-    let any = &**value as &dyn Any;
-    any.is::<BigInt>() || any.is::<i64>() || any.is::<i32>() || any.is::<u64>() || any.is::<usize>()
+    integer_scalar_value(&**value as &dyn Any).is_some()
 }
 
 /// Source `is_constant_shape`.
@@ -8549,23 +8545,8 @@ pub fn is_constant_shape(s: &[CoreIrValue]) -> bool {
 /// Source `is_empty_shape`.
 pub fn is_empty_shape(s: &[CoreIrValue]) -> bool {
     s.iter().any(|d| {
-        let any = &**d as &dyn Any;
-        if let Some(value) = any.downcast_ref::<BigInt>() {
-            return *value == BigInt::from(0);
-        }
-        if let Some(value) = any.downcast_ref::<i64>() {
-            return *value == 0;
-        }
-        if let Some(value) = any.downcast_ref::<i32>() {
-            return *value == 0;
-        }
-        if let Some(value) = any.downcast_ref::<u64>() {
-            return *value == 0;
-        }
-        if let Some(value) = any.downcast_ref::<usize>() {
-            return *value == 0;
-        }
-        false
+        integer_scalar_value(&**d as &dyn Any)
+            .is_some_and(|value| value == BigInt::from(0))
     })
 }
 
