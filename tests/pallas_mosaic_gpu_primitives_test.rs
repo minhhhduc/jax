@@ -264,3 +264,67 @@ fn copy_param_extraction() {
     assert_eq!(swizzle, None);
     assert_eq!(reversed.len(), 1);
 }
+
+#[test]
+fn barrier_base_index_and_gmem_slice() {
+    use jax::_src::pallas::mosaic_gpu::primitives::{
+        BarrierIndex, BarrierTransform, GmemSlicePart, barrier_base_index, split_gmem_slice,
+    };
+
+    assert_eq!(barrier_base_index(&[2, 3, 4], &[]).unwrap(), None);
+    // strides for [2,3,4] are [12, 4, 1].
+    let int_only = [BarrierTransform::Indexer(vec![
+        BarrierIndex::Int(1),
+        BarrierIndex::Int(2),
+        BarrierIndex::Int(3),
+    ])];
+    assert_eq!(barrier_base_index(&[2, 3, 4], &int_only).unwrap(), Some(12 + 8 + 3));
+    let sliced = [BarrierTransform::Indexer(vec![
+        BarrierIndex::Slice {
+            start: Some(1),
+            stride: Some(1),
+        },
+        BarrierIndex::Int(2),
+    ])];
+    // The popped stride affects later transforms, not the current term.
+    assert_eq!(barrier_base_index(&[2, 3, 4], &sliced).unwrap(), Some(12 + 8));
+    assert!(source_error(
+        barrier_base_index(
+            &[2],
+            &[BarrierTransform::Indexer(vec![BarrierIndex::Slice {
+                start: Some(0),
+                stride: Some(2),
+            }])]
+        )
+        .unwrap_err()
+    )
+    .message()
+    .contains("Barrier does not support slice with `stride != 1`"));
+    assert!(source_error(
+        barrier_base_index(
+            &[2],
+            &[BarrierTransform::Indexer(vec![BarrierIndex::Slice {
+                start: None,
+                stride: None,
+            }])]
+        )
+        .unwrap_err()
+    )
+    .message()
+    .contains("Barrier can only be indexed with integers or slices, got None"));
+    assert!(source_error(
+        barrier_base_index(&[2], &[BarrierTransform::Other("transpose".to_owned())]).unwrap_err()
+    )
+    .message()
+    .contains("Barrier does not support arbitrary transforms"));
+
+    let parts = [
+        GmemSlicePart::StaticSlice { start: 2, stop: 6 },
+        GmemSlicePart::StaticSlice { start: 0, stop: 4 },
+    ];
+    assert_eq!(split_gmem_slice(&parts).unwrap(), (vec![2, 0], vec![4, 4]));
+    assert!(matches!(
+        split_gmem_slice(&[GmemSlicePart::Ir("value".to_owned())]),
+        Err(CoreIrError::UnsupportedProvider { .. })
+    ));
+}
