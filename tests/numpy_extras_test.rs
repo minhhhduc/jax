@@ -41,6 +41,24 @@ fn numpy_extras_einsum_index_tricks_and_scalars() {
 }
 
 #[test]
+fn numpy_scalar_type_aliases_cover_extended_dtypes() {
+    assert_eq!(scalar_types::INT2, DType::Int2);
+    assert_eq!(scalar_types::INT4, DType::Int4);
+    assert_eq!(scalar_types::UINT2, DType::Uint2);
+    assert_eq!(scalar_types::UINT4, DType::Uint4);
+    assert_eq!(scalar_types::FLOAT4_E2M1FN, DType::Float4E2M1Fn);
+    assert_eq!(scalar_types::FLOAT6_E2M3FN, DType::Float6E2M3Fn);
+    assert_eq!(scalar_types::FLOAT6_E3M2FN, DType::Float6E3M2Fn);
+    assert_eq!(scalar_types::FLOAT8_E3M4, DType::Float8E3M4);
+    assert_eq!(scalar_types::FLOAT8_E4M3FNUZ, DType::Float8E4M3Fnuz);
+    assert_eq!(scalar_types::FLOAT8_E5M2FNUZ, DType::Float8E5M2Fnuz);
+    assert_eq!(scalar_types::FLOAT8_E5M3FNU, DType::Float8E5M3Fnu);
+    assert_eq!(scalar_types::FLOAT8_E8M0FNU, DType::Float8E8M0Fnu);
+    assert_eq!(scalar_types::BCOMPLEX32, DType::Bcomplex32);
+    assert_eq!(scalar_types::COMPLEX32, DType::Complex32);
+}
+
+#[test]
 fn numpy_error_helpers_match_upstream() {
     use jax::_src::numpy::error::{
         check_divide_by_zero_slice, check_nan_slice, check_precondition_oob_gather, Behavior,
