@@ -251,7 +251,6 @@ fn swizzle_and_batch_transforms() {
         .message()
         .contains("requires the trailing dimension to be of size 8"));
 
-    use jax::_src::state::types::Transform as _;
     assert!(swizzle.undo(&aval(&[8])).is_ok());
     let unswizzle = unswizzle_of(&swizzle);
     assert!(unswizzle
@@ -388,4 +387,108 @@ fn unswizzle_of(
     jax::_src::pallas::mosaic_gpu::core::UnswizzleRef {
         swizzle: swizzle.swizzle,
     }
+}
+
+#[test]
+fn im2col_and_extract_aliased_ref() {
+    use std::sync::Arc;
+
+    use jax::_src::core::{AbstractValueRef, CoreIrValue, ShapedArray};
+    use jax::_src::pallas::mosaic_gpu::core::{
+        ExtractAliasedRef, Im2ColTransform, im2col_ref,
+    };
+    use jax::_src::state::types::{RefTarget, Transform, TransformedRef};
+
+    fn aval(shape: &[usize], dtype: DType) -> AbstractValueRef {
+        AbstractValueRef::new(ShapedArray::new(
+            shape
+                .iter()
+                .map(|&dim| num_bigint::BigInt::from(dim))
+                .collect(),
+            dtype,
+            false,
+        ))
+    }
+    fn shape_of(value: &AbstractValueRef) -> Vec<num_bigint::BigInt> {
+        value.comparison().expect("shaped aval").shape
+    }
+
+    assert!(source_error(Im2ColTransform::new(vec![1, 1, 1, 1], vec![(0, 0); 4]).unwrap_err())
+        .message()
+        .contains("im2col_ref requires 1, 2, or 3 spatial dimensions, got 4"));
+    assert!(source_error(Im2ColTransform::new(vec![1, 1], vec![(0, 0)]).unwrap_err())
+        .message()
+        .contains("Expected 2 (pad_lo, pad_hi) pairs in padding, got 1"));
+    assert!(source_error(Im2ColTransform::new(vec![0], vec![(0, 0)]).unwrap_err())
+        .message()
+        .contains("window_shape[0] must be in [1, 65536] with 1 spatial dims, got 0"));
+    assert!(source_error(Im2ColTransform::new(vec![2], vec![(-1, 0)]).unwrap_err())
+        .message()
+        .contains("padding[0] must be non-negative, got (-1, 0)"));
+    assert!(source_error(Im2ColTransform::new(vec![2], vec![(40000, 0)]).unwrap_err())
+        .message()
+        .contains("padding[0][0] must be at most 32768 with 1 spatial dims, got 40000"));
+    assert!(source_error(Im2ColTransform::new(vec![4], vec![(0, 40000)]).unwrap_err())
+        .message()
+        .contains("padding[0][1] must be in"));
+
+    let one_d = Im2ColTransform::new(vec![3], vec![(1, 1)]).unwrap();
+    assert_eq!(one_d.window_start_bounds(), vec![(-1isize, -1isize)]);
+    assert_eq!(one_d.spatial_out_shape(&[2, 5, 4]), vec![5]);
+    assert_eq!(
+        shape_of(&one_d.transform_type(&aval(&[2, 5, 4], DType::Float32)).unwrap()),
+        vec![10, 3, 4]
+            .into_iter()
+            .map(num_bigint::BigInt::from)
+            .collect::<Vec<_>>()
+    );
+    assert!(source_error(one_d.transform_type(&aval(&[2, 5], DType::Float32)).unwrap_err())
+        .message()
+        .contains("requires a rank-3 (N, *spatial, C) reference"));
+    assert!(source_error(
+        Im2ColTransform::new(vec![3], vec![(0, 0)])
+            .unwrap()
+            .transform_type(&aval(&[2, 1, 4], DType::Float32))
+            .unwrap_err()
+    )
+    .message()
+    .contains("has non-positive output size -1"));
+
+    let two_d = Im2ColTransform::new(vec![2, 2], vec![(0, 0), (0, 0)]).unwrap();
+    assert_eq!(
+        shape_of(&two_d.transform_type(&aval(&[2, 4, 4, 8], DType::Float32)).unwrap()),
+        vec![18, 2, 2, 8]
+            .into_iter()
+            .map(num_bigint::BigInt::from)
+            .collect::<Vec<_>>()
+    );
+
+    let value: CoreIrValue = Arc::new(
+        jax::_src::host_array::HostArray::scalar(jax::_src::host_array::HostScalar::F32(0.0))
+            .unwrap(),
+    );
+    let reference = TransformedRef::new(RefTarget::Single(value), Vec::new()).unwrap();
+    let view = im2col_ref(
+        &reference,
+        &aval(&[2, 4, 4, 8], DType::Float32),
+        vec![2, 2],
+        None,
+    )
+    .unwrap();
+    assert_eq!(view.transforms().len(), 1);
+    assert!(source_error(
+        im2col_ref(&view, &aval(&[2, 4, 4, 8], DType::Float32), vec![2, 2], None)
+            .unwrap_err()
+    )
+    .message()
+    .contains("im2col_ref must be applied to an untransformed reference"));
+
+    let extract = ExtractAliasedRef::from_ref(DType::Int8, vec![16], 8, 2);
+    let extracted = extract.transform_type(&aval(&[4], DType::Float32)).unwrap();
+    assert_eq!(extracted.comparison().unwrap().dtype, DType::Int8);
+    assert_eq!(
+        shape_of(&extracted),
+        vec![16].into_iter().map(num_bigint::BigInt::from).collect::<Vec<_>>()
+    );
+    assert_eq!(extract.alias_group_idx, 2);
 }
