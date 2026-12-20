@@ -45,7 +45,7 @@ fn deepened_core_batch_works() {
     assert!((es[1] - 1.0).abs() < 1e-12);
 
     let meta = SerializationMetadata { path: "p".into(), shape: vec![4, 8], dtype: "f32".into() };
-    let decoded = SerializationMetadata::decode_header(&meta.encode_header(), "p").unwrap();
+    let decoded = SerializationMetadata::decode_header(&meta.encode_header().unwrap(), "p").unwrap();
     assert_eq!(decoded, meta);
 
     let mut smap = SourceMap::new();
