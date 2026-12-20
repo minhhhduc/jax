@@ -2521,10 +2521,13 @@ fn mosaic_gpu_memref_transforms() {
         vec![5, 2, 4, 64, 32]
     );
     assert_eq!(
-        tile.transform_strides(&[16384, 128, 1]),
+        tile.transform_strides(&[16384, 128, 1]).unwrap(),
         vec![16384, 8192, 32, 128, 1]
     );
-    assert_eq!(tile.transform_index(&[3, 100, 70]), vec![3, 1, 2, 36, 6]);
+    assert_eq!(
+        tile.transform_index(&[3, 100, 70]).unwrap(),
+        vec![3, 1, 2, 36, 6]
+    );
     assert_eq!(
         tile.transform_gmem_shape(&[5, 128, 128]).unwrap(),
         vec![5, 2, 4, 64, 32]
@@ -2576,6 +2579,49 @@ fn mosaic_gpu_memref_transforms() {
         .contains("Expected dimension 1 to have size 1 in shape [2, 3, 4], but got 3"));
     assert_eq!(drop.transform_index(&[7, 9, 11]), vec![7, 11]);
     assert_eq!(drop.transform_strides(&[16, 4, 1]), vec![16, 1]);
+}
+
+#[test]
+fn mosaic_gpu_launch_context_boundary_contracts() {
+    use jax::_src::core::{CoreIrError, SourceErrorClass};
+    use jax::experimental::mosaic::gpu::launch_context::{
+        Scratch, TileTransform, TMA_DESCRIPTOR_ALIGNMENT,
+    };
+
+    fn class(error: CoreIrError) -> SourceErrorClass {
+        match error {
+            CoreIrError::Source(error) => error.class(),
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+
+    let zero_tiling = TileTransform {
+        tiling: vec![0],
+        rounding: None,
+    };
+    assert_eq!(
+        class(zero_tiling.transform_shape(&[4]).unwrap_err()),
+        SourceErrorClass::ZeroDivisionError
+    );
+    let rank_mismatch = TileTransform {
+        tiling: vec![2, 2],
+        rounding: None,
+    };
+    assert_eq!(
+        class(rank_mismatch.transform_shape(&[4]).unwrap_err()),
+        SourceErrorClass::ValueError
+    );
+
+    let mut scratch = Scratch {
+        next_offset: usize::MAX - TMA_DESCRIPTOR_ALIGNMENT + 1,
+        ..Scratch::new()
+    };
+    assert_eq!(
+        class(scratch
+            .alloc_scratch(TMA_DESCRIPTOR_ALIGNMENT, Some(TMA_DESCRIPTOR_ALIGNMENT), false)
+            .unwrap_err()),
+        SourceErrorClass::OverflowError
+    );
 }
 
 #[test]
