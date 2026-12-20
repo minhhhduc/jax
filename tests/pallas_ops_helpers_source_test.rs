@@ -2733,9 +2733,10 @@ fn mosaic_gpu_utils_pure() {
         GpuAddressSpace, WORKGROUP_NVPTX_ADDRESS_SPACE, get_contiguous_strides,
     };
 
-    assert_eq!(get_contiguous_strides(&[2, 3, 4]), vec![12, 4, 1]);
-    assert_eq!(get_contiguous_strides(&[7]), vec![1]);
-    assert!(get_contiguous_strides(&[]).is_empty());
+    assert_eq!(get_contiguous_strides(&[2, 3, 4]).unwrap(), vec![12, 4, 1]);
+    assert_eq!(get_contiguous_strides(&[7]).unwrap(), vec![1]);
+    assert!(get_contiguous_strides(&[]).unwrap().is_empty());
+    assert!(get_contiguous_strides(&[usize::MAX, 2]).is_err());
     assert_eq!(GpuAddressSpace::Global.to_nvptx(), 1);
     assert_eq!(WORKGROUP_NVPTX_ADDRESS_SPACE, 3);
 }
