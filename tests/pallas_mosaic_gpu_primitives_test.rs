@@ -71,3 +71,77 @@ fn layout_mode_and_wait_checks() {
         .message()
         .contains("n must be a non-negative integer, got -1"));
 }
+
+#[test]
+fn copy_abstract_checks() {
+    use jax::_src::dtypes::DType;
+    use jax::_src::pallas::mosaic_gpu::primitives::{
+        CopyOperand, GmemToSmemOptions, IM2COL_INDEXING_ERROR, copy_gmem_to_smem_checks,
+        copy_smem_to_gmem_checks,
+    };
+
+    let operand = |space, dtype, shape: &[usize]| CopyOperand {
+        memory_space: Some(space),
+        dtype,
+        shape: shape.to_vec(),
+        aval_repr: "Ref".to_owned(),
+    };
+    let smem = operand(MemorySpace::Smem, DType::Float32, &[4, 8]);
+    let gmem = operand(MemorySpace::Gmem, DType::Float32, &[4, 8]);
+
+    assert!(copy_smem_to_gmem_checks(&smem, &gmem).is_ok());
+    assert!(source_error(
+        copy_smem_to_gmem_checks(&gmem, &gmem).unwrap_err()
+    )
+    .message()
+    .contains("src must be a SMEM reference"));
+    assert!(source_error(copy_smem_to_gmem_checks(
+        &smem,
+        &operand(MemorySpace::Gmem, DType::Float32, &[4, 9])
+    )
+    .unwrap_err())
+    .message()
+    .contains("Expected shapes to match, but src has shape (4, 8) and dst has shape (4, 9)"));
+    assert!(source_error(copy_smem_to_gmem_checks(
+        &smem,
+        &operand(MemorySpace::Gmem, DType::Float64, &[4, 8])
+    )
+    .unwrap_err())
+    .message()
+    .contains("Expected dtypes to match but src had type float32 and dst had type float64"));
+
+    assert!(copy_gmem_to_smem_checks(&gmem, &smem, &GmemToSmemOptions::default()).is_ok());
+    let mut options = GmemToSmemOptions::default();
+    options.barrier = Some(operand(MemorySpace::Gmem, DType::Int32, &[]));
+    assert!(source_error(
+        copy_gmem_to_smem_checks(&gmem, &smem, &options).unwrap_err()
+    )
+    .message()
+    .contains("barrier must be a SMEM reference"));
+
+    let mut im2col = GmemToSmemOptions::default();
+    im2col.first_transform_is_im2col = true;
+    im2col.src_ndim = 2;
+    assert!(copy_gmem_to_smem_checks(&gmem, &smem, &im2col).is_ok());
+    im2col.non_indexer_names = vec!["transpose".to_owned()];
+    assert!(source_error(copy_gmem_to_smem_checks(&gmem, &smem, &im2col).unwrap_err())
+        .message()
+        .contains("Only indexing is supported on im2col-transformed refs, got [transpose]"));
+    let mut bad_rank = GmemToSmemOptions::default();
+    bad_rank.first_transform_is_im2col = true;
+    bad_rank.src_ndim = 3;
+    assert!(source_error(copy_gmem_to_smem_checks(&gmem, &smem, &bad_rank).unwrap_err())
+        .message()
+        .contains(IM2COL_INDEXING_ERROR));
+
+    // A partitioned copy expects `axis_size` times the partitioned dst dim.
+    let partitioned_dst = operand(MemorySpace::Smem, DType::Float32, &[4, 8]);
+    let partitioned_src = operand(MemorySpace::Gmem, DType::Float32, &[4, 16]);
+    let mut partitioned = GmemToSmemOptions::default();
+    partitioned.partition_axis = Some(1);
+    partitioned.axis_size = 2;
+    assert!(copy_gmem_to_smem_checks(&partitioned_src, &partitioned_dst, &partitioned).is_ok());
+    assert!(source_error(copy_gmem_to_smem_checks(&gmem, &partitioned_dst, &partitioned).unwrap_err())
+        .message()
+        .contains("Dim 1 is partitioned over an axis of size 2."));
+}

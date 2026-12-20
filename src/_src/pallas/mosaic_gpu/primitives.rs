@@ -125,3 +125,147 @@ pub fn check_ref_from_pallas(
         ))),
     }
 }
+
+/// One operand of a GPU copy primitive, reduced to its abstract facts.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CopyOperand {
+    /// The operand's GPU memory space (`None` means missing/`DEFAULT`).
+    pub memory_space: Option<MemorySpace>,
+    /// The operand dtype.
+    pub dtype: crate::_src::dtypes::DType,
+    /// The operand shape.
+    pub shape: Vec<usize>,
+    /// A representation used in diagnostics.
+    pub aval_repr: String,
+}
+
+/// Source `_IM2COL_INDEXING_ERROR`.
+pub const IM2COL_INDEXING_ERROR: &str = "im2col_ref must be indexed with a unit-stride row slice, scalar filter offsets for each window dimension, and a unit-stride channel slice.";
+
+fn py_shape(shape: &[usize]) -> String {
+    match shape {
+        [] => "()".to_owned(),
+        [only] => format!("({only},)"),
+        _ => format!(
+            "({})",
+            shape
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+fn check_copy_dtypes_and_shapes(
+    src: &CopyOperand,
+    dst: &CopyOperand,
+) -> Result<(), CoreIrError> {
+    if src.dtype != dst.dtype {
+        return Err(value_error(format!(
+            "Expected dtypes to match but src had type {} and dst had type {}",
+            src.dtype, dst.dtype
+        )));
+    }
+    if src.shape != dst.shape {
+        return Err(value_error(format!(
+            "Expected shapes to match, but src has shape {} and dst has shape {}",
+            py_shape(&src.shape),
+            py_shape(&dst.shape)
+        )));
+    }
+    Ok(())
+}
+
+/// Source `_copy_smem_to_gmem_abstract_eval` checks.
+pub fn copy_smem_to_gmem_checks(
+    src: &CopyOperand,
+    dst: &CopyOperand,
+) -> Result<(), CoreIrError> {
+    check_ref(src.memory_space, MemorySpace::Smem, "src", &src.aval_repr)?;
+    check_ref(dst.memory_space, MemorySpace::Gmem, "dst", &dst.aval_repr)?;
+    check_copy_dtypes_and_shapes(src, dst)
+}
+
+/// Options of the gmem-to-smem copy abstract evaluation.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct GmemToSmemOptions {
+    /// The optional barrier operand.
+    pub barrier: Option<CopyOperand>,
+    /// Whether the first source transform is an im2col transform.
+    pub first_transform_is_im2col: bool,
+    /// Names of the transforms following the im2col transform that are not
+    /// indexers (the source rejects those).
+    pub non_indexer_names: Vec<String>,
+    /// The source ref rank after transforms.
+    pub src_ndim: usize,
+    /// The partitioned dimension for leader-tracked copies.
+    pub partition_axis: Option<usize>,
+    /// Product of the collective axis sizes.
+    pub axis_size: usize,
+}
+
+/// Source `_copy_gmem_to_smem_abstract_eval` checks.
+pub fn copy_gmem_to_smem_checks(
+    src: &CopyOperand,
+    dst: &CopyOperand,
+    options: &GmemToSmemOptions,
+) -> Result<(), CoreIrError> {
+    check_ref(src.memory_space, MemorySpace::Gmem, "src", &src.aval_repr)?;
+    check_ref(dst.memory_space, MemorySpace::Smem, "dst", &dst.aval_repr)?;
+    if let Some(barrier) = &options.barrier {
+        check_ref(
+            barrier.memory_space,
+            MemorySpace::Smem,
+            "barrier",
+            &barrier.aval_repr,
+        )?;
+    }
+    if options.first_transform_is_im2col {
+        if !options.non_indexer_names.is_empty() {
+            return Err(CoreIrError::Source(crate::_src::core::SourceError::new(
+                crate::_src::core::SourceErrorClass::NotImplementedError,
+                format!(
+                    "Only indexing is supported on im2col-transformed refs, got [{}]",
+                    options.non_indexer_names.join(", ")
+                ),
+            )));
+        }
+        if options.src_ndim != 2 {
+            return Err(value_error(IM2COL_INDEXING_ERROR));
+        }
+    }
+    if src.dtype != dst.dtype {
+        return Err(value_error(format!(
+            "Expected dtypes to match but src had type {} and dst had type {}",
+            src.dtype, dst.dtype
+        )));
+    }
+    let axis_size = options.axis_size;
+    let expected_src_shape: Vec<usize> = dst
+        .shape
+        .iter()
+        .enumerate()
+        .map(|(index, &dim)| {
+            if Some(index) == options.partition_axis {
+                dim * axis_size
+            } else {
+                dim
+            }
+        })
+        .collect();
+    if src.shape != expected_src_shape {
+        let partitioned_desc = match options.partition_axis {
+            Some(axis) => format!(
+                "Dim {axis} is partitioned over an axis of size {axis_size}."
+            ),
+            None => String::new(),
+        };
+        return Err(value_error(format!(
+            "Expected source shape to be {}, but got {}. {partitioned_desc}",
+            py_shape(&expected_src_shape),
+            py_shape(&src.shape)
+        )));
+    }
+    Ok(())
+}
