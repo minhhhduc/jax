@@ -1489,6 +1489,20 @@ impl GridMapping {
         }
         for mapping in &self.block_mappings {
             mapping.check_invariants()?;
+            let index_map_invars_lock = mapping.index_map_jaxpr.invars();
+            let index_map_invars = index_map_invars_lock
+                .read()
+                .expect("jaxpr invars lock poisoned");
+            if index_map_invars.len() != self.index_map_avals.len()
+                || index_map_invars
+                    .iter()
+                    .zip(&self.index_map_avals)
+                    .any(|(var, aval)| !aval_eq(&var.aval(), aval))
+            {
+                return Err(value_error(
+                    "GridMapping index_map_avals must match every index-map jaxpr input",
+                ));
+            }
         }
         Ok(())
     }
@@ -1584,7 +1598,12 @@ impl GridMapping {
 
     /// Source `block_mappings_output`.
     pub fn block_mappings_output(&self) -> &[BlockMapping] {
-        &self.block_mappings[self.num_inputs..self.num_inputs + self.num_outputs]
+        let Some(end) = self.num_inputs.checked_add(self.num_outputs) else {
+            return &[];
+        };
+        self.block_mappings
+            .get(self.num_inputs..end)
+            .unwrap_or(&[])
     }
 
     /// Return the shapes and dtypes passed to an index map and kernel.
