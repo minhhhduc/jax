@@ -18,6 +18,24 @@ pub const SYMMETRIC_MEMORY_ARGS_ATTR: &str = "mosaic_gpu.symmetric_memory_args";
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct LaunchContext {
     pub grid: [usize; 3],
+    /// Parameters per peer.
+    pub num_params: usize,
+    /// Number of peers in the mesh.
+    pub num_peers: usize,
+    /// Whether a barrier-semaphore parameter is used.
+    pub use_barrier_semaphore: bool,
+}
+
+impl LaunchContext {
+    /// Source `num_metadata_params`.
+    pub const fn num_metadata_params(&self) -> usize {
+        self.num_params + self.use_barrier_semaphore as usize
+    }
+
+    /// The collective-metadata entry count used by `_collective_metadata`.
+    pub fn collective_metadata_entries(&self) -> usize {
+        get_collective_metadata_size(self.num_metadata_params(), self.num_peers)
+    }
 }
 
 /// Exact translation of `_reduction_op_to_ptx`.
