@@ -183,6 +183,9 @@ impl<D: MeshDevice> Sharding for NamedSharding<D> {
                     .checked_mul(self.axis_size(axis)?)
                     .ok_or_else(|| value_error("mesh axis product overflow"))?;
             }
+            if factor == 0 {
+                return Err(value_error("sharding factor must be positive"));
+            }
             if out[dim_idx] % factor != 0 {
                 return Err(value_error(format!(
                     "global dimension {dim_idx} size {} is not divisible by sharding factor {factor}",
