@@ -480,3 +480,60 @@ pub fn unwrap_core_memory_space(memory_space: MemorySpaceValue) -> MemorySpaceVa
         other => other,
     }
 }
+
+/// Source `TensorCoreMesh`: a mesh of TensorCores.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TensorCoreMesh {
+    /// The mesh axis name.
+    pub axis_name: String,
+    /// The number of TensorCores.
+    pub num_cores: usize,
+}
+
+impl TensorCoreMesh {
+    /// Source `core_type`.
+    pub const fn core_type(&self) -> CoreType {
+        CoreType::Tc
+    }
+
+    /// Source `default_memory_space` (`pallas_core.MemorySpace.ANY`).
+    pub fn default_memory_space(&self) -> MemorySpaceValue {
+        MemorySpaceValue::Pallas(pallas_core::MemorySpace::Any)
+    }
+
+    /// Source `shape`.
+    pub fn shape(&self) -> Vec<(String, usize)> {
+        vec![(self.axis_name.clone(), self.num_cores)]
+    }
+
+    /// Source `dimension_semantics`.
+    pub fn dimension_semantics(&self) -> Vec<GridDimensionSemantics> {
+        vec![GridDimensionSemantics::Parallel]
+    }
+
+    /// Source `discharges_effect`.
+    pub const fn discharges_effect(&self) -> bool {
+        false
+    }
+
+    /// Source `supported_memory_spaces`.
+    pub fn supported_memory_spaces(&self) -> Vec<MemorySpaceValue> {
+        vec![
+            MemorySpaceValue::Mosaic(MemorySpace::Vmem),
+            MemorySpaceValue::Mosaic(MemorySpace::Smem),
+            MemorySpaceValue::Mosaic(MemorySpace::Cmem),
+            MemorySpaceValue::Mosaic(MemorySpace::Semaphore),
+        ]
+    }
+
+    /// Source `check_is_compatible_with` for another TensorCore mesh.
+    pub fn check_is_compatible_with(
+        &self,
+        other: &TensorCoreMesh,
+    ) -> Result<bool, CoreIrError> {
+        if self != other {
+            return Err(value_error("You can't use two different TensorCoreMeshes."));
+        }
+        Ok(true)
+    }
+}
