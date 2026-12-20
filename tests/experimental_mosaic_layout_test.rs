@@ -11,3 +11,19 @@ fn mosaic_gpu_submodules_and_constants() {
     );
     assert_eq!(jax::experimental::mosaic::gpu::utils::align_up(10, 8), 16);
 }
+
+#[test]
+fn mosaic_gpu_src_package_reexports_compiler_params() {
+    assert_eq!(
+        jax::_src::pallas::mosaic_gpu::MosaicGpuCompilerParams::default().num_stages,
+        0
+    );
+}
+
+#[test]
+fn extend_src_package_keeps_random_facade() {
+    assert_ne!(
+        jax::_src::extend::random::threefry2x32::threefry_2x32([1, 2], &[0, 0]),
+        [0, 0]
+    );
+}
