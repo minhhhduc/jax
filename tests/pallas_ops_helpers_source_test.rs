@@ -253,13 +253,16 @@ fn all_gather_gmm_and_inference_utils_source() {
     use jax::experimental::pallas::ops::tpu::all_gather::{all_gather_ring, get_neighbor};
     use jax::experimental::pallas::ops::tpu::megablox::gmm::gmm_f64;
 
-    assert_eq!(get_neighbor(0, 4, "left"), 3);
-    assert_eq!(get_neighbor(3, 4, "right"), 0);
+    assert_eq!(get_neighbor(0, 4, "left").unwrap(), 3);
+    assert_eq!(get_neighbor(3, 4, "right").unwrap(), 0);
+    assert!(get_neighbor(0, 0, "left").is_err());
+    assert!(get_neighbor(0, 4, "up").is_err());
     let shards = vec![vec![1.0, 2.0], vec![3.0, 4.0], vec![5.0, 6.0]];
-    let gathered = all_gather_ring(&shards);
+    let gathered = all_gather_ring(&shards).unwrap();
     for g in &gathered {
         assert_eq!(g, &vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0]);
     }
+    assert!(all_gather_ring(&[vec![1.0], vec![2.0, 3.0]]).is_err());
 
     // Group 0: [[1, 0]] * [[2, 3], [4, 5]] = [[2, 3]]
     // Group 1: [[0, 1], [1, 1]] * [[1, 0], [0, 2]] = [[0, 2], [1, 2]]
