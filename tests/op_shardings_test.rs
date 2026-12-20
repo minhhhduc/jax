@@ -30,3 +30,13 @@ fn tiled_sharding_with_replication_maps_devices_to_slices() {
     assert_eq!(idxs[2], vec![DimSlice::range(4, 8), DimSlice::FULL]);
     assert_eq!(idxs[3], vec![DimSlice::range(4, 8), DimSlice::FULL]);
 }
+
+#[test]
+fn op_shardings_contract_surface_handles_replication_and_validation() {
+    let replicated = HloSharding::replicated(1);
+    assert!(jax::_src::op_shardings::is_hlo_sharding_replicated(&replicated));
+
+    let tiled = HloSharding::tiled(vec![2], vec![0, 1], vec![], false);
+    let error = op_sharding_to_indices(&tiled, &[3], 2).unwrap_err();
+    assert!(error.to_string().contains("evenly divisible"));
+}
