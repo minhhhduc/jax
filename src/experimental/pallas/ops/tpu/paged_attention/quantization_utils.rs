@@ -1,7 +1,24 @@
 //! Exact translation of `jax/experimental/pallas/ops/tpu/paged_attention/quantization_utils.py`.
 
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+
 pub const KERNEL_NAME: &str = "quantization_utils";
 pub const MAX_INT8: f32 = 127.5;
+
+fn value_error(msg: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
+}
+
+fn overflow_error(msg: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, msg))
+}
+
+fn shape_size(shape: &[usize]) -> Result<usize, CoreIrError> {
+    shape.iter().copied().try_fold(1_usize, |acc, dim| {
+        acc.checked_mul(dim)
+            .ok_or_else(|| overflow_error("quantized shape exceeds host limits"))
+    })
+}
 
 /// A tensor quantized to `i8` with per-row scales along the trailing dimension.
 #[derive(Debug, Clone, PartialEq)]
@@ -29,36 +46,59 @@ pub fn from_int8(x: &[i8], h: f32) -> Vec<f32> {
 }
 
 /// Computes per-row absolute maximum scales along the trailing dimension `last_dim`.
-pub fn get_quantization_scales(x: &[f32], last_dim: usize) -> Vec<f32> {
-    if last_dim == 0 || x.is_empty() {
-        return Vec::new();
+pub fn get_quantization_scales(x: &[f32], last_dim: usize) -> Result<Vec<f32>, CoreIrError> {
+    if last_dim == 0 {
+        return Err(value_error("the trailing quantization dimension must be positive"));
     }
-    x.chunks(last_dim)
+    if !x.len().is_multiple_of(last_dim) {
+        return Err(value_error(
+            "the input buffer length must be divisible by the trailing dimension",
+        ));
+    }
+    Ok(x
+        .chunks(last_dim)
         .map(|row| row.iter().copied().map(f32::abs).fold(0.0_f32, f32::max))
-        .collect()
+        .collect())
 }
 
 /// Quantizes a row-major float array to an int8 [`QuantizedTensor`].
-pub fn quantize_to_int8(x: &[f32], shape: &[usize]) -> QuantizedTensor {
-    let last_dim = shape.last().copied().unwrap_or(0);
-    let scales = get_quantization_scales(x, last_dim);
+pub fn quantize_to_int8(x: &[f32], shape: &[usize]) -> Result<QuantizedTensor, CoreIrError> {
+    let last_dim = shape
+        .last()
+        .copied()
+        .ok_or_else(|| value_error("quantization requires a non-scalar shape"))?;
+    if shape_size(shape)? != x.len() {
+        return Err(value_error("input buffer length does not match shape"));
+    }
+    let scales = get_quantization_scales(x, last_dim)?;
     let mut weight = Vec::with_capacity(x.len());
     for (row, &h) in x.chunks(last_dim.max(1)).zip(scales.iter()) {
         weight.extend(to_int8(row, h));
     }
-    QuantizedTensor {
+    Ok(QuantizedTensor {
         weight,
         scales,
         shape: shape.to_vec(),
-    }
+    })
 }
 
 /// Unquantizes an int8 [`QuantizedTensor`] back to `f32`.
-pub fn unquantize_from_int8(q: &QuantizedTensor) -> Vec<f32> {
-    let last_dim = q.shape.last().copied().unwrap_or(0);
+pub fn unquantize_from_int8(q: &QuantizedTensor) -> Result<Vec<f32>, CoreIrError> {
+    let last_dim = q
+        .shape
+        .last()
+        .copied()
+        .ok_or_else(|| value_error("quantization requires a non-scalar shape"))?;
+    if shape_size(&q.shape)? != q.weight.len() {
+        return Err(value_error("weight buffer length does not match shape"));
+    }
+    let rows = q.weight.len() / last_dim;
+    if q.scales.len() != rows {
+        return Err(value_error("scale count does not match the input rows"));
+    }
     let mut out = Vec::with_capacity(q.weight.len());
     for (row, &h) in q.weight.chunks(last_dim.max(1)).zip(q.scales.iter()) {
         out.extend(from_int8(row, h));
     }
-    out
+    Ok(out)
 }
