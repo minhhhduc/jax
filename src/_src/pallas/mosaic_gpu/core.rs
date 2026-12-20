@@ -875,6 +875,10 @@ impl Transform for UnswizzleRef {
             None,
         )
     }
+
+    fn swizzle_width(&self) -> Option<usize> {
+        Some(self.swizzle)
+    }
 }
 
 /// Source `CollapseLeadingBatchDimensionsTransform`.

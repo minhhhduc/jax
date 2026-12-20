@@ -309,3 +309,135 @@ pub fn print_layout_effects() -> crate::_src::effects::Effects {
     effects.insert(crate::_src::debugging::debug_effect());
     effects
 }
+
+/// Source `_extract_im2col_copy_params` result.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Im2ColCopyParams {
+    /// Window start bounds from the transform.
+    pub window_start_bounds: Vec<(isize, isize)>,
+    /// `(n, *window_starts, col_base)` start indices.
+    pub start_indices: Vec<isize>,
+    /// Filter offsets selected by the indexers.
+    pub filter_offsets: Vec<isize>,
+}
+
+/// Source `_extract_im2col_copy_params` arithmetic.
+///
+/// `indexers_valid` is the caller's merged-indexer check (one unit-stride row
+/// slice, scalar filter offsets, one unit-stride channel slice).
+pub fn extract_im2col_copy_params(
+    gmem_shape: &[usize],
+    transform: &crate::_src::pallas::mosaic_gpu::core::Im2ColTransform,
+    row_base: isize,
+    col_base: isize,
+    filter_offsets: &[isize],
+    indexers_valid: bool,
+) -> Result<Im2ColCopyParams, CoreIrError> {
+    if !indexers_valid {
+        return Err(value_error(IM2COL_INDEXING_ERROR));
+    }
+    let spatial_out = transform.spatial_out_shape(gmem_shape);
+    let window_start_bounds = transform.window_start_bounds();
+    let mut flat_idx = row_base;
+    let mut window_starts = Vec::with_capacity(spatial_out.len());
+    for (&s_out, &(lo, _)) in spatial_out.iter().rev().zip(window_start_bounds.iter().rev()) {
+        let start = flat_idx.rem_euclid(s_out) + lo;
+        window_starts.push(start);
+        flat_idx = flat_idx.div_euclid(s_out);
+    }
+    window_starts.reverse();
+    let mut start_indices = Vec::with_capacity(window_starts.len() + 2);
+    start_indices.push(flat_idx);
+    start_indices.extend(window_starts);
+    start_indices.push(col_base);
+    Ok(Im2ColCopyParams {
+        window_start_bounds,
+        start_indices,
+        filter_offsets: filter_offsets.to_vec(),
+    })
+}
+
+/// One GMEM-ref transform kind in [`extract_gmem_copy_params`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GmemTransformKind {
+    /// A peer-memory transform.
+    Peer,
+    /// A multicast transform with its collective axes.
+    Multicast { collective_axes: Vec<String> },
+    /// An indexer.
+    Indexer,
+    /// Any other transform (its name).
+    Other(String),
+}
+
+/// Source `_extract_gmem_copy_params` validation.
+pub fn extract_gmem_copy_params(
+    kinds: &[GmemTransformKind],
+    supports_multicast: bool,
+    mesh_axis_names: Option<&[String]>,
+) -> Result<(), CoreIrError> {
+    for kind in kinds {
+        match kind {
+            GmemTransformKind::Peer | GmemTransformKind::Indexer => {}
+            GmemTransformKind::Multicast { collective_axes } => {
+                if !supports_multicast {
+                    return Err(value_error(
+                        "Multicast refs are not supported by this primitive.",
+                    ));
+                }
+                let Some(mesh_axis_names) = mesh_axis_names else {
+                    return Err(value_error(
+                        "JAX device mesh is required by multicast copies, but not defined. Use jax.set_mesh.",
+                    ));
+                };
+                let mut requested: Vec<&String> = collective_axes.iter().collect();
+                requested.sort();
+                requested.dedup();
+                let mut mesh: Vec<&String> = mesh_axis_names.iter().collect();
+                mesh.sort();
+                mesh.dedup();
+                if requested != mesh {
+                    return Err(CoreIrError::Source(crate::_src::core::SourceError::new(
+                        crate::_src::core::SourceErrorClass::NotImplementedError,
+                        format!(
+                            "Only collective_axes that include all JAX device mesh  axes are supported, but got {collective_axes:?}. Make sure to pass collective_axes={mesh_axis_names:?}"
+                        ),
+                    )));
+                }
+            }
+            GmemTransformKind::Other(_) => {
+                return Err(CoreIrError::Source(crate::_src::core::SourceError::new(
+                    crate::_src::core::SourceErrorClass::NotImplementedError,
+                    "Non-indexing transforms on GMEM refs are not implemented.",
+                )));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Source `_extract_smem_copy_params`: split off a leading unswizzle and undo
+/// the remaining transforms.
+///
+/// The source then converts each undone transform with `to_gpu_transform`;
+/// that MGpu conversion is a provider boundary here.
+pub fn extract_smem_copy_params(
+    aval: &crate::_src::core::AbstractValueRef,
+    transforms: &[std::sync::Arc<dyn crate::_src::state::types::Transform>],
+) -> Result<
+    (
+        Option<usize>,
+        Vec<Box<dyn crate::_src::state::types::Transform>>,
+    ),
+    CoreIrError,
+> {
+    if transforms.is_empty() {
+        return Ok((None, Vec::new()));
+    }
+    let (swizzle, remaining) = match transforms[0].swizzle_width() {
+        Some(swizzle) => (Some(swizzle), &transforms[1..]),
+        None => (None, transforms),
+    };
+    let reversed = crate::_src::pallas::core::undo_transforms(aval, remaining)?;
+    Ok((swizzle, reversed))
+}
