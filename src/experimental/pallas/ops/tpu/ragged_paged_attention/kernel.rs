@@ -13,6 +13,10 @@ fn value_error(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
 }
 
+fn zero_division_error(msg: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ZeroDivisionError, msg))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn static_validate_inputs(
     q_shape: (usize, usize, usize),
@@ -53,10 +57,13 @@ pub fn static_validate_inputs(
             "Expected kv_lens.shape={kv_lens_shape:?} to be ({max_num_seqs},) where `max_num_seqs` is `page_indices.shape[0]`."
         )));
     }
-    if cu_q_lens_shape != [max_num_seqs + 1] {
+    let expected_cu_q_lens_len = max_num_seqs
+        .checked_add(1)
+        .ok_or_else(|| value_error("cu_q_lens shape exceeds host limits"))?;
+    if cu_q_lens_shape != [expected_cu_q_lens_len] {
         return Err(value_error(format!(
             "Expected cu_q_lens.shape={cu_q_lens_shape:?} to be ({},)  where `max_num_seqs` is `page_indices.shape[0]`.",
-            max_num_seqs + 1
+            expected_cu_q_lens_len
         )));
     }
     if kv_lens_dtype != DType::Int32
@@ -114,13 +121,29 @@ pub fn dynamic_validate_inputs(
     cu_q_lens: &[usize],
     num_seqs: usize,
 ) -> Result<(), CoreIrError> {
+    if page_size == 0 {
+        return Err(zero_division_error("integer division or modulo by zero"));
+    }
+    if kv_lens.len() != max_num_seqs {
+        return Err(value_error(format!(
+            "kv_lens must contain exactly {max_num_seqs} sequence lengths"
+        )));
+    }
+    let required_cu_q_lens_len = max_num_seqs
+        .checked_add(1)
+        .ok_or_else(|| value_error("cu_q_lens shape exceeds host limits"))?;
+    if cu_q_lens.len() != required_cu_q_lens_len {
+        return Err(value_error(format!(
+            "cu_q_lens must contain exactly {required_cu_q_lens_len} cumulative lengths"
+        )));
+    }
     if num_seqs > max_num_seqs {
         return Err(value_error(format!(
             "num_seqs[0]={num_seqs} must be less or equal to max_num_seqs={max_num_seqs}"
         )));
     }
     let max_kv_len = kv_lens.iter().copied().max().unwrap_or(0);
-    let min_pages_per_seq = max_kv_len.div_ceil(page_size.max(1));
+    let min_pages_per_seq = max_kv_len.div_ceil(page_size);
     if pages_per_seq < min_pages_per_seq {
         return Err(value_error(format!(
             "pages_per_seq={pages_per_seq} must be greater or equal to min_pages_per_seq={min_pages_per_seq} given max_kv_len={max_kv_len} and page_size={page_size}."
@@ -133,7 +156,7 @@ pub fn dynamic_validate_inputs(
         )));
     }
     for i in 0..num_seqs {
-        let q_len = cu_q_lens[i + 1] - cu_q_lens[i];
+        let q_len = cu_q_lens[i + 1].saturating_sub(cu_q_lens[i]);
         let kv_len = kv_lens[i];
         if q_len > kv_len {
             return Err(value_error(format!(

@@ -647,6 +647,8 @@ fn pallas_gpu_ragged_and_tpu_paged_attention_source() {
     .is_ok());
     assert!(dynamic_validate_inputs(64, 16, 4, 8, &[32, 16, 0, 0], &[0, 8, 12, 12, 12], 2).is_ok());
     assert!(dynamic_validate_inputs(64, 16, 4, 8, &[4, 16, 0, 0], &[0, 8, 12, 12, 12], 2).is_err());
+    assert!(dynamic_validate_inputs(64, 0, 4, 8, &[32, 16, 0, 0], &[0, 8, 12, 12, 12], 2).is_err());
+    assert!(dynamic_validate_inputs(64, 16, 4, 8, &[32], &[0, 8], 2).is_err());
 }
 
 #[test]
