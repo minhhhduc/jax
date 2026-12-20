@@ -16,6 +16,49 @@ use crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
 
 const MLIR_FORMAT: &[u8] = b"mlir";
 
+/// XLA compiler effort levels exposed by the source compiler options.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i32)]
+pub enum CompilerEffortLevel {
+    Unknown = 0,
+    O0 = 9,
+    O1 = 19,
+    O2 = 29,
+    O3 = 39,
+}
+
+impl CompilerEffortLevel {
+    /// Parse the source enum names used by compiler configuration.
+    pub fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "UNKNOWN" => Some(Self::Unknown),
+            "O0" => Some(Self::O0),
+            "O1" => Some(Self::O1),
+            "O2" => Some(Self::O2),
+            "O3" => Some(Self::O3),
+            _ => None,
+        }
+    }
+
+    pub fn value(self) -> i32 {
+        self as i32
+    }
+}
+
+/// Add an HLO pass to a comma-separated disabled-pass list without dropping
+/// entries supplied through `XLA_FLAGS`.
+pub fn add_disabled_hlo_pass(disabled_passes: &str, pass_name: &str) -> String {
+    let mut passes = disabled_passes
+        .split(',')
+        .map(str::trim)
+        .filter(|pass| !pass.is_empty())
+        .collect::<Vec<_>>();
+    if !passes.iter().any(|pass| *pass == pass_name) {
+        passes.push(pass_name);
+    }
+    passes.join(",")
+}
+
 /// Source `CompileOptionsProto` defaults for a single-device compile:
 /// `executable_build_options { num_replicas = 1; num_partitions = 1 }`.
 ///
