@@ -1814,3 +1814,42 @@ fn mosaic_gpu_tiling_methods_and_layout_shapes() {
     assert_eq!(spec.vector_length().unwrap(), 2);
     assert_eq!(spec.registers_shape(&[128, 128]).unwrap(), vec![1, 64, 1, 1, 1, 1]);
 }
+
+#[test]
+fn mosaic_gpu_tile_nested_shape_strides() {
+    use jax::experimental::mosaic::gpu::fragmented_array::Tiling;
+
+    fn source_error(error: jax::_src::core::CoreIrError) -> jax::_src::core::SourceError {
+        match error {
+            jax::_src::core::CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+
+    let tiling = Tiling::new(vec![vec![64, 64]]).unwrap();
+    let (shape, strides) = tiling
+        .tile_nested_shape_strides(
+            &[vec![2, 64], vec![2, 64]],
+            &[vec![2 * 64 * 64, 64], vec![64 * 64, 1]],
+        )
+        .unwrap();
+    assert_eq!(shape, vec![vec![2], vec![2], vec![64], vec![64]]);
+    assert_eq!(strides, vec![vec![8192], vec![4096], vec![64], vec![1]]);
+
+    // A tile dimension that does not divide the shape fails.
+    assert!(source_error(
+        tiling
+            .tile_nested_shape_strides(&[vec![3, 65], vec![1]], &[vec![1, 1], vec![1]])
+            .unwrap_err()
+    )
+    .message()
+    .contains("does not apply to shape"));
+
+    assert!(source_error(
+        tiling
+            .tile_nested_shape_strides(&[vec![2]], &[vec![1], vec![1]])
+            .unwrap_err()
+    )
+    .message()
+    .contains("must have the same length"));
+}
