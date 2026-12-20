@@ -1334,3 +1334,18 @@ impl Transform for ExtractAliasedRef {
         )
     }
 }
+
+/// Source `_memory_effect`: GPU memory accesses.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct MemoryEffect;
+
+impl crate::_src::effects::Effect for MemoryEffect {}
+
+/// Source `_memory_effect` effect value.
+pub fn memory_effect() -> crate::_src::effects::EffectValue {
+    static MEMORY_EFFECT: std::sync::LazyLock<crate::_src::effects::EffectValue> =
+        std::sync::LazyLock::new(|| {
+            crate::_src::effects::EffectValue::new(MemoryEffect)
+        });
+    MEMORY_EFFECT.clone()
+}
