@@ -17,6 +17,11 @@ fn pjit_pmap_frontend_contracts_validate_donation_and_axis_size() {
     };
     assert_eq!(pjit.donation_mask(2).unwrap(), [false, true]);
     assert!(pjit.donation_mask(1).is_err());
+    assert_eq!(
+        pjit.donation_mask_after_static(3, &[0]).unwrap(),
+        [true, false]
+    );
+    assert!(pjit.donation_mask_after_static(2, &[1]).is_err());
 
     let pmap = PmapOptions {
         static_broadcasted_argnums: vec![0],
@@ -25,6 +30,14 @@ fn pjit_pmap_frontend_contracts_validate_donation_and_axis_size() {
     };
     assert!(pmap.validate(2).is_ok());
     assert!(pmap.validate(1).is_err());
+    assert_eq!(pmap.donation_mask(2).unwrap(), [true]);
+    assert!(PmapOptions {
+        static_broadcasted_argnums: vec![0],
+        donate_argnums: vec![0],
+        ..Default::default()
+    }
+    .validate(1)
+    .is_err());
     assert_eq!(pmap.mapped_axis_size(4, None).unwrap(), 4);
     assert_eq!(pmap.mapped_axis_size(4, Some(8)).unwrap(), 8);
     assert!(pmap.mapped_axis_size(4, Some(0)).is_err());

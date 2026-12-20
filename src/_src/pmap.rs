@@ -1,5 +1,8 @@
 //! Port of `jax/_src/pmap.py` (`pmap` configuration options).
 
+use std::collections::BTreeSet;
+
+use crate::_src::api_util::rebase_donate_argnums;
 use crate::_src::core::{SourceError, SourceErrorClass};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -38,7 +41,29 @@ impl PmapOptions {
                 ));
             }
         }
+        rebase_donate_argnums(&self.donate_argnums, &self.static_broadcasted_argnums)?;
         Ok(())
+    }
+
+    /// Return the donation mask on the dynamic arguments left after static
+    /// broadcasted arguments have been stripped.
+    pub fn donation_mask(&self, num_inputs: usize) -> Result<Vec<bool>, SourceError> {
+        self.validate(num_inputs)?;
+        let static_count = self
+            .static_broadcasted_argnums
+            .iter()
+            .copied()
+            .collect::<BTreeSet<_>>()
+            .len();
+        let rebased = rebase_donate_argnums(
+            &self.donate_argnums,
+            &self.static_broadcasted_argnums,
+        )?;
+        let mut donated = vec![false; num_inputs - static_count];
+        for argnum in rebased {
+            donated[argnum] = true;
+        }
+        Ok(donated)
     }
 
     /// Resolve the mapped axis size when no traced argument supplies one.
