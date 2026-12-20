@@ -37,15 +37,24 @@ impl MeshDevice for FakeDevice {
 
 #[test]
 fn single_device_sharding_reports_expected_metadata() {
-    let s = SingleDeviceSharding::new("cpu:0", Some("device".to_owned()));
+    let s = SingleDeviceSharding::new(
+        FakeDevice { id: 0, local: true },
+        Some("device".to_owned()),
+    );
     assert_eq!(s.num_devices(), 1);
     assert_eq!(s.memory_kind(), Some("device"));
-    assert_eq!(s.device(), &"cpu:0");
+    assert_eq!(s.device().id, 0);
     assert!(s.is_fully_replicated());
     assert!(s.is_fully_addressable());
     assert_eq!(s.shard_shape(&[4, 8]).unwrap(), vec![4, 8]);
     let s2 = s.with_memory_kind(Some("pinned_host".to_owned()));
     assert_eq!(s2.memory_kind(), Some("pinned_host"));
+}
+
+#[test]
+fn single_device_sharding_respects_process_addressability() {
+    let remote = SingleDeviceSharding::new(FakeDevice { id: 1, local: false }, None);
+    assert!(!remote.is_fully_addressable());
 }
 
 #[test]
