@@ -273,6 +273,27 @@ fn block_dimensions_canonicalize_and_compute_slices() {
 }
 
 #[test]
+fn pallas_core_numeric_boundaries_return_source_errors() {
+    let error = BlockDim::Blocked(usize::MAX).start_index(2).unwrap_err();
+    assert_eq!(source_error(error).class(), SourceErrorClass::OverflowError);
+
+    let grid = core::GridMapping {
+        grid: vec![GridMappingDim::Static(1)],
+        grid_names: None,
+        block_mappings: Vec::new(),
+        index_map_avals: Vec::new(),
+        vmapped_dims: Vec::new(),
+        scratch_avals: Vec::new(),
+        num_index_operands: usize::MAX,
+        num_inputs: 0,
+        num_outputs: 0,
+        debug: false,
+    };
+    let error = grid.check_invariants().unwrap_err();
+    assert_eq!(source_error(error).class(), SourceErrorClass::OverflowError);
+}
+
+#[test]
 fn block_specs_validate_rank_and_defaults() {
     let spec = BlockSpec::new(
         vec![BlockDim::Blocked(4), BlockDim::Squeezed],
