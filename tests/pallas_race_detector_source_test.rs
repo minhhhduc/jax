@@ -37,6 +37,13 @@ fn race_detector_detects_concurrent_overlapping_write_read() {
     let r3 = [RangeEntry::Slice { start: 4, stop: 8, step: None }];
     assert!(ranges_overlap(&r1, &r2));
     assert!(!ranges_overlap(&r1, &r3));
+    assert!(!ranges_overlap(
+        &[RangeEntry::Slice { start: 0, stop: 4, step: None }],
+        &[
+            RangeEntry::Slice { start: 0, stop: 4, step: None },
+            RangeEntry::Slice { start: 2, stop: 2, step: None },
+        ],
+    ));
 
     let state = RaceDetectionState::new(OnRace::Raise);
     let mut c0 = NpVectorClock::new(2);
