@@ -262,3 +262,239 @@ mod buffered_ref {
         );
     }
 }
+
+mod buffered_ref_plan {
+    use super::*;
+    use jax::_src::pallas::core::MemorySpace as PallasMemorySpace;
+    use jax::_src::pallas::mosaic::pipeline::{
+        BufferedRef, BufferedRefPlan, plan_buffered_ref,
+    };
+    use jax::_src::tpu_info::Tiling;
+
+    fn spec(block_shape: Option<Vec<BlockDim>>, memory_space: Option<PallasMemorySpace>) -> BlockSpec {
+        BlockSpec {
+            block_shape,
+            index_map: None,
+            memory_space,
+            pipeline_mode: None,
+        }
+    }
+
+    #[test]
+    fn plans_alias_and_allocate_windows() {
+        let aliased = plan_buffered_ref(
+            &spec(Some(vec![BlockDim::Blocked(16)]), Some(PallasMemorySpace::Default)),
+            &[64],
+            BufferType::Input,
+            BufferCount::Int(2),
+            None,
+            false,
+            &MemorySpaceValue::Mosaic(MemorySpace::Vmem),
+            None,
+            false,
+            0,
+        )
+        .unwrap();
+        assert!(aliased.aliases_source);
+        assert_eq!(aliased.in_buffer_count, 0);
+        assert_eq!(aliased.window_shape, None);
+
+        let allocated = plan_buffered_ref(
+            &spec(Some(vec![BlockDim::Blocked(16)]), Some(PallasMemorySpace::Default)),
+            &[64],
+            BufferType::Input,
+            BufferCount::Int(2),
+            None,
+            false,
+            &MemorySpaceValue::None,
+            None,
+            false,
+            0,
+        )
+        .unwrap();
+        assert!(!allocated.aliases_source);
+        assert_eq!(allocated.window_shape, Some(vec![32]));
+        assert!(allocated.needs_input_semaphores);
+        assert!(!allocated.needs_output_semaphores);
+
+        let in_out = plan_buffered_ref(
+            &spec(Some(vec![BlockDim::Blocked(4), BlockDim::Blocked(8)]), Some(PallasMemorySpace::Default)),
+            &[64, 64],
+            BufferType::InputOutput,
+            BufferCount::Pair((2, 1)),
+            None,
+            false,
+            &MemorySpaceValue::None,
+            None,
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(in_out.window_shape, Some(vec![2, 4, 8]));
+        assert!(in_out.needs_input_semaphores && in_out.needs_output_semaphores);
+
+        let sparse = plan_buffered_ref(
+            &spec(Some(vec![BlockDim::Blocked(8)]), Some(PallasMemorySpace::Default)),
+            &[64],
+            BufferType::Input,
+            BufferCount::Int(2),
+            None,
+            false,
+            &MemorySpaceValue::None,
+            Some(Tiling::SparseCore),
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(sparse.window_shape, Some(vec![2, 8]));
+
+        let trivial = plan_buffered_ref(
+            &spec(Some(vec![BlockDim::Blocked(4), BlockDim::Blocked(8)]), Some(PallasMemorySpace::Default)),
+            &[4, 8],
+            BufferType::InputOutput,
+            BufferCount::Pair((2, 2)),
+            None,
+            false,
+            &MemorySpaceValue::None,
+            None,
+            true,
+            0,
+        )
+        .unwrap();
+        assert_eq!(trivial.window_shape, Some(vec![4, 8]));
+        assert!(!trivial.needs_input_semaphores);
+        assert!(!trivial.needs_output_semaphores);
+    }
+
+    #[test]
+    fn plan_validations_match_the_source() {
+        let any_space = spec(Some(vec![BlockDim::Blocked(4)]), Some(PallasMemorySpace::Any));
+        assert!(source_error(
+            plan_buffered_ref(
+                &any_space,
+                &[8],
+                BufferType::Input,
+                BufferCount::Int(2),
+                None,
+                false,
+                &MemorySpaceValue::None,
+                None,
+                false,
+                0,
+            )
+            .unwrap_err()
+        )
+        .message()
+        .contains("Unsupported buffer memory space:"));
+
+        let vmem = spec(Some(vec![BlockDim::Blocked(4)]), Some(PallasMemorySpace::Default));
+        assert!(source_error(
+            plan_buffered_ref(
+                &vmem,
+                &[8],
+                BufferType::Input,
+                BufferCount::Int(1),
+                Some(1),
+                true,
+                &MemorySpaceValue::None,
+                None,
+                false,
+                0,
+            )
+            .unwrap_err()
+        )
+        .message()
+        .contains("use_lookahead=True requires input buffer_count >= 2, got buffer_count=1 for BufferType.INPUT."));
+        assert!(source_error(
+            plan_buffered_ref(
+                &vmem,
+                &[8],
+                BufferType::Input,
+                BufferCount::Int(2),
+                None,
+                true,
+                &MemorySpaceValue::None,
+                None,
+                false,
+                0,
+            )
+            .unwrap_err()
+        )
+        .message()
+        .contains("grid_rank must be specified when use_lookahead is True."));
+        assert!(source_error(
+            plan_buffered_ref(
+                &vmem,
+                &[8],
+                BufferType::Input,
+                BufferCount::Int(2),
+                None,
+                false,
+                &MemorySpaceValue::None,
+                None,
+                false,
+                3,
+            )
+            .unwrap_err()
+        )
+        .message()
+        .contains("prefetched_count must be at most in_buffer_count for non-trivial windowing, got prefetched_count=3 and in_buffer_count=2"));
+
+    }
+
+    #[test]
+    fn buffered_ref_slots_wrap_statically() {
+        let plan = BufferedRefPlan {
+            aliases_source: false,
+            in_buffer_count: 2,
+            out_buffer_count: 0,
+            grid_rank: Some(2),
+            window_shape: Some(vec![32]),
+            needs_input_semaphores: true,
+            needs_output_semaphores: false,
+            tiling: None,
+            is_trivial_windowing: false,
+            prefetched_count: 0,
+        };
+        let reference = BufferedRef::from_plan(
+            plan,
+            spec(Some(vec![BlockDim::Blocked(16)]), Some(PallasMemorySpace::Default)),
+            BufferType::Input,
+        );
+        assert!(reference.use_lookahead());
+        assert_eq!(reference.buffer_count().unwrap(), 2);
+        assert!(reference.has_allocated_buffer);
+        let reference = reference
+            .with_slot_index(
+                Some(GridDim::Static(3)),
+                None,
+                Some(GridDim::Dynamic),
+                None,
+            )
+            .with_next_fetch(Some(vec![GridDim::Static(1)]));
+        assert_eq!(reference.current_copy_in_slot(), GridDim::Static(1));
+        assert_eq!(reference.current_wait_in_slot(), GridDim::Dynamic);
+        assert_eq!(reference.next_fetch, Some(vec![GridDim::Static(1)]));
+
+        let unbuffered = BufferedRef::from_plan(
+            BufferedRefPlan {
+                aliases_source: true,
+                in_buffer_count: 0,
+                out_buffer_count: 0,
+                grid_rank: None,
+                window_shape: None,
+                needs_input_semaphores: false,
+                needs_output_semaphores: false,
+                tiling: None,
+                is_trivial_windowing: false,
+                prefetched_count: 0,
+            },
+            spec(None, None),
+            BufferType::Input,
+        );
+        assert!(!unbuffered.use_lookahead());
+        assert!(source_error(unbuffered.buffer_count().unwrap_err())
+            .message()
+            .contains("buffer count is undefined"));
+    }
+}
