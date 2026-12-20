@@ -618,6 +618,8 @@ fn pallas_batch2_custom_evaluate_layout_rules_fusible() {
         validate_fusible_batch_size, FusibleMeta, DISABLE_NESTED_FUSE_CONFIG,
     };
     use jax::_src::pallas::mosaic_gpu::layout_rules::GPUTiledLayout;
+    use jax::experimental::mosaic::gpu::fragmented_array::Tiling;
+    use jax::experimental::mosaic::gpu::layouts::{FragmentedLayout, WarpOrLaneDim};
 
     assert_eq!(DISALLOWED_PRIMITIVES, ["scan", "while", "cond"]);
     assert!(CustomEvaluateSettings::default().allow_transpose);
@@ -629,23 +631,32 @@ fn pallas_batch2_custom_evaluate_layout_rules_fusible() {
     assert_eq!(meta.num_consts, 2);
     assert_eq!(meta.num_in_avals, 3);
 
-    let layout = GPUTiledLayout {
-        tiling: vec![vec![8, 16]],
-        warp_dims: vec![0],
-        lane_dims: vec![1],
+    let tiled = FragmentedLayout::TiledLayout {
+        tiles: vec![vec![8, 16]],
+        warp_dims: vec![WarpOrLaneDim::Dim(0)],
+        lane_dims: vec![WarpOrLaneDim::Dim(1)],
         vector_dim: 1,
     };
+    let layout = GPUTiledLayout::for_array(&[2, 16, 32], &tiled).unwrap();
     assert_eq!(layout.base_tile_shape(), &[8, 16]);
-    assert!(layout.validate_shape(&[2, 16, 32]).is_ok());
-    assert!(layout.validate_shape(&[16]).is_err());
-    assert!(layout.validate_shape(&[10, 32]).is_err());
-    let empty_layout = GPUTiledLayout {
-        tiling: vec![],
+    assert_eq!(layout.tiling, Tiling::new(vec![vec![8, 16]]).unwrap());
+    assert_eq!(layout.warp_dims, vec![WarpOrLaneDim::Dim(0)]);
+    assert_eq!(layout.vector_dim, 1);
+    assert!(GPUTiledLayout::for_array(&[16], &tiled).is_err());
+    assert!(GPUTiledLayout::for_array(&[10, 32], &tiled).is_err());
+    let empty = FragmentedLayout::TiledLayout {
+        tiles: vec![],
         warp_dims: vec![],
         lane_dims: vec![],
         vector_dim: 0,
     };
-    assert!(empty_layout.validate_shape(&[8, 16]).is_err());
+    assert!(GPUTiledLayout::for_array(&[8, 16], &empty).is_err());
+    assert!(matches!(
+        GPUTiledLayout::from_fa_layout(&FragmentedLayout::Named(
+            jax::experimental::mosaic::gpu::layouts::LayoutKind::Wgmma
+        )),
+        Err(jax::_src::core::CoreIrError::Source(_))
+    ));
 }
 
 #[test]
