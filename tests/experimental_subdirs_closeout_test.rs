@@ -19,3 +19,12 @@ fn experimental_subdir_modules_are_exported() {
     );
     let _ = std::any::type_name::<jax::experimental::source_mapper::mlir::SourceMap>();
 }
+
+#[test]
+fn experimental_package_and_mosaic_dialects_contracts_are_exported() {
+    let _ = std::any::type_name::<jax::experimental::array_serialization::SerializationMetadata>();
+    assert_eq!(
+        jax::experimental::mosaic::dialects::arith::DIALECT_NAMESPACE,
+        "arith"
+    );
+}
