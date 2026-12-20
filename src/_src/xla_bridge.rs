@@ -112,12 +112,9 @@ pub fn get_num_nodes_from_gpu_topology(topology: &str) -> Result<usize, XlaBridg
     else {
         return Err(XlaBridgeError::InvalidGpuTopology(topology.to_owned()));
     };
-    let Some(devices_per_host) = parts.next() else {
+    let Some(_devices_per_host) = parts.next() else {
         return Err(XlaBridgeError::InvalidGpuTopology(topology.to_owned()));
     };
-    if devices_per_host.trim().parse::<usize>().is_err() {
-        return Err(XlaBridgeError::InvalidGpuTopology(topology.to_owned()));
-    }
     slices
         .checked_mul(hosts_per_slice)
         .ok_or_else(|| XlaBridgeError::InvalidGpuTopology(topology.to_owned()))
@@ -296,7 +293,8 @@ pub fn parse_pjrt_plugin_names_and_library_paths(input: &str) -> Vec<(String, Pa
     let separator = if cfg!(windows) { ';' } else { ':' };
     let mut plugins = Vec::new();
     for entry in input.split(',') {
-        let Some((name, path)) = entry.split_once(separator) else {
+        let mut fields = entry.split(separator);
+        let (Some(name), Some(path), None) = (fields.next(), fields.next(), fields.next()) else {
             continue;
         };
         if name.is_empty() || path.is_empty() {
