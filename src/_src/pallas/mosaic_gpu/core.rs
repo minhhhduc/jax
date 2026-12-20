@@ -261,32 +261,29 @@ pub struct RefShape<'a> {
 }
 
 /// Source `_ref_group_size`: bytes used by a group of aliased SMEM refs.
+fn leaf_bytes(dtype: DType, shape: &[usize]) -> Result<usize, CoreIrError> {
+    let bits = itemsize_bits(dtype).map_err(|error| value_error(error.to_string()))?;
+    if !matches!(
+        dtype.kind(),
+        DTypeKind::SignedInteger | DTypeKind::UnsignedInteger | DTypeKind::RealFloating
+    ) {
+        return Err(not_implemented(format!("Unsupported dtype: {dtype}")));
+    }
+    let ref_bits = shape.iter().product::<usize>() * usize::from(bits);
+    if ref_bits % 8 != 0 {
+        return Err(value_error(format!(
+            "Only byte-aligned shapes are supported. Got shape: {dtype}{shape:?}"
+        )));
+    }
+    Ok(ref_bits / 8)
+}
+
 pub fn ref_group_size(refs: &[RefShape<'_>]) -> Result<usize, CoreIrError> {
     let mut size = 0usize;
     for reference in refs {
         size = usize::try_from(align_to(size as i64, SMEM_ALIGNMENT as i64)?)
             .expect("non-negative aligned size");
-        let bits = itemsize_bits(reference.dtype)
-            .map_err(|error| value_error(error.to_string()))?;
-        if !matches!(
-            reference.dtype.kind(),
-            DTypeKind::SignedInteger
-                | DTypeKind::UnsignedInteger
-                | DTypeKind::RealFloating
-        ) {
-            return Err(not_implemented(format!(
-                "Unsupported dtype: {}",
-                reference.dtype
-            )));
-        }
-        let ref_bits = reference.shape.iter().product::<usize>() * usize::from(bits);
-        if ref_bits % 8 != 0 {
-            return Err(value_error(format!(
-                "Only byte-aligned shapes are supported. Got shape: {}{:?}",
-                reference.dtype, reference.shape
-            )));
-        }
-        size += ref_bits / 8;
+        size += leaf_bytes(reference.dtype, reference.shape)?;
     }
     Ok(size)
 }
@@ -1439,5 +1436,69 @@ impl RefUnion {
             ));
         }
         Ok(first)
+    }
+}
+
+/// One flattened aliased ref produced by [`flatten_ref_union`].
+#[derive(Clone, Debug)]
+pub struct FlattenedUnionRef {
+    /// The leaf ref metadata.
+    pub spec: GPURefSpec,
+    /// The aliasing extract transform (offset and group index).
+    pub extract: ExtractAliasedRef,
+}
+
+/// Source `flatten_ref_union` for the representable SMEM unions.
+///
+/// The source wraps each leaf in a `TransformedRef` over the union; this port
+/// returns the per-leaf extract transforms, since the union's value handle is
+/// not part of the metadata model.
+pub fn flatten_ref_union(
+    union: &RefUnion,
+) -> Result<Vec<Vec<FlattenedUnionRef>>, CoreIrError> {
+    match union.memory_space {
+        MemorySpace::Smem => {
+            let mut flattened = Vec::with_capacity(union.refs.len());
+            let mut union_bytes = 0usize;
+            for (group_idx, group) in union.refs.iter().enumerate() {
+                let mut byte_offset = 0usize;
+                let mut leaves = Vec::with_capacity(group.len());
+                for reference in group {
+                    byte_offset = usize::try_from(align_to(
+                        byte_offset as i64,
+                        SMEM_ALIGNMENT as i64,
+                    )?)
+                    .expect("non-negative aligned offset");
+                    leaves.push(FlattenedUnionRef {
+                        spec: reference.clone(),
+                        extract: ExtractAliasedRef::from_ref(
+                            reference.dtype,
+                            reference.shape.clone(),
+                            byte_offset,
+                            group_idx,
+                        ),
+                    });
+                    byte_offset += leaf_bytes(reference.dtype, &reference.shape)?;
+                }
+                union_bytes = union_bytes.max(byte_offset);
+                flattened.push(leaves);
+            }
+            if union_bytes != union.shape[0] {
+                return Err(assertion_error(format!(
+                    "assert union_bytes == ref_union.shape[0], ({union_bytes}, {})",
+                    union.shape[0]
+                )));
+            }
+            Ok(flattened)
+        }
+        MemorySpace::Tmem => Err(CoreIrError::UnsupportedProvider {
+            operation: "mosaic_gpu.flatten_ref_union TMEM (TMEM layout columns)",
+        }),
+        other => Err(not_implemented(
+            format!(
+                "Only SMEM and TMEM refs are supported. Got {}.",
+                other.as_str()
+            ),
+        )),
     }
 }

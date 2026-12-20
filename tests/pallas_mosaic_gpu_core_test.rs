@@ -589,3 +589,60 @@ fn gpu_memory_ref_and_ref_union_properties() {
         .message()
         .contains("collective attribute is only defined for TMEM refs"));
 }
+
+#[test]
+fn flatten_ref_union_smem_offsets() {
+    use jax::_src::pallas::mosaic_gpu::core::{
+        GPURefSpec, RefUnion, flatten_ref_union, new_ref_union,
+    };
+
+    let first_group = vec![
+        GPURefSpec {
+            shape: vec![4],
+            dtype: DType::Float32,
+            memory_space: MemorySpace::Smem,
+        },
+        GPURefSpec {
+            shape: vec![8],
+            dtype: DType::Int8,
+            memory_space: MemorySpace::Smem,
+        },
+    ];
+    let second_group = vec![GPURefSpec {
+        shape: vec![3],
+        dtype: DType::Int8,
+        memory_space: MemorySpace::Smem,
+    }];
+    let union = new_ref_union(&[first_group, second_group]).unwrap();
+    let flattened = flatten_ref_union(&union).unwrap();
+    assert_eq!(flattened.len(), 2);
+    assert_eq!(flattened[0].len(), 2);
+    assert_eq!(flattened[0][0].extract.offset, 0);
+    assert_eq!(flattened[0][1].extract.offset, SMEM_ALIGNMENT);
+    assert_eq!(flattened[0][0].extract.alias_group_idx, 0);
+    assert_eq!(flattened[0][1].extract.alias_group_idx, 0);
+    assert_eq!(flattened[1][0].extract.offset, 0);
+    assert_eq!(flattened[1][0].extract.alias_group_idx, 1);
+
+    // A union whose aval does not cover the largest group is invalid.
+    let mismatched = RefUnion {
+        refs: union.refs.clone(),
+        shape: vec![8],
+        dtype: DType::Int8,
+        memory_space: MemorySpace::Smem,
+        collective: None,
+    };
+    assert!(source_error(flatten_ref_union(&mismatched).unwrap_err())
+        .message()
+        .contains("assert union_bytes == ref_union.shape[0]"));
+
+    let tmem = RefUnion {
+        shape: vec![128, 8],
+        memory_space: MemorySpace::Tmem,
+        ..union
+    };
+    assert!(matches!(
+        flatten_ref_union(&tmem),
+        Err(CoreIrError::UnsupportedProvider { .. })
+    ));
+}
