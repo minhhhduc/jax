@@ -6,6 +6,16 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
+fn dense_len(shape: [usize; 2]) -> Result<usize, CoreIrError> {
+    shape[0]
+        .checked_mul(shape[1])
+        .ok_or_else(|| overflow_error("sparse matrix shape exceeds usize"))
+}
+
 /// 2-D COO sparse matrix mirroring `jax.experimental.sparse.BCOO`.
 #[derive(Clone, Debug, PartialEq)]
 pub struct BCOO {
@@ -44,7 +54,7 @@ impl BCOO {
 
     /// Build a [`BCOO`] matrix from a dense row-major 2-D buffer.
     pub fn fromdense(dense: &[f64], shape: [usize; 2]) -> Result<Self, CoreIrError> {
-        if dense.len() != shape[0] * shape[1] {
+        if dense.len() != dense_len(shape)? {
             return Err(value_error("dense buffer length does not match shape"));
         }
         let mut data = Vec::new();
@@ -106,9 +116,31 @@ pub struct CSR {
 }
 
 impl CSR {
+    /// Construct a CSR matrix after validating its compressed structure.
+    pub fn new(
+        data: Vec<f64>,
+        indices: Vec<usize>,
+        indptr: Vec<usize>,
+        shape: [usize; 2],
+    ) -> Result<Self, CoreIrError> {
+        sprs::CsMat::try_new(
+            (shape[0], shape[1]),
+            indptr.clone(),
+            indices.clone(),
+            data.clone(),
+        )
+        .map_err(|(_, _, _, error)| value_error(format!("invalid CSR structure: {error}")))?;
+        Ok(Self {
+            data,
+            indices,
+            indptr,
+            shape,
+        })
+    }
+
     /// Build a [`CSR`] matrix from a dense row-major 2-D buffer.
     pub fn fromdense(dense: &[f64], shape: [usize; 2]) -> Result<Self, CoreIrError> {
-        if dense.len() != shape[0] * shape[1] {
+        if dense.len() != dense_len(shape)? {
             return Err(value_error("dense buffer length does not match shape"));
         }
         let mut data = Vec::new();
@@ -125,12 +157,7 @@ impl CSR {
             }
             indptr.push(data.len());
         }
-        Ok(Self {
-            data,
-            indices,
-            indptr,
-            shape,
-        })
+        Self::new(data, indices, indptr, shape)
     }
 
     /// Number of stored entries.
@@ -154,14 +181,19 @@ impl CSR {
         if x.len() != self.shape[1] {
             return Err(value_error("vector length does not match matrix columns"));
         }
-        let mat = sprs::CsMat::new(
+        let mat = self.as_csr()?;
+        let rhs = ndarray::ArrayView1::from(x);
+        Ok((&mat * &rhs).to_vec())
+    }
+
+    fn as_csr(&self) -> Result<sprs::CsMat<f64>, CoreIrError> {
+        sprs::CsMat::try_new(
             (self.shape[0], self.shape[1]),
             self.indptr.clone(),
             self.indices.clone(),
             self.data.clone(),
-        );
-        let rhs = ndarray::ArrayView1::from(x);
-        Ok((&mat * &rhs).to_vec())
+        )
+        .map_err(|(_, _, _, error)| value_error(format!("invalid CSR structure: {error}")))
     }
 
     /// Transpose this CSR matrix, returning a new `[cols, rows]` [`CSR`] matrix
@@ -185,15 +217,14 @@ impl CSR {
     /// Sparse-dense matrix product `A * B` where `B` is row-major `[cols, n]`,
     /// backed by `sprs::CsMat`.
     pub fn matmul_dense(&self, b: &[f64], b_cols: usize) -> Result<Vec<f64>, CoreIrError> {
-        if b.len() != self.shape[1] * b_cols {
+        let expected = self
+            .shape[1]
+            .checked_mul(b_cols)
+            .ok_or_else(|| overflow_error("dense RHS shape exceeds usize"))?;
+        if b.len() != expected {
             return Err(value_error("dense RHS buffer length does not match shape"));
         }
-        let mat = sprs::CsMat::new(
-            (self.shape[0], self.shape[1]),
-            self.indptr.clone(),
-            self.indices.clone(),
-            self.data.clone(),
-        );
+        let mat = self.as_csr()?;
         let rhs = ndarray::ArrayView2::from_shape((self.shape[1], b_cols), b)
             .map_err(|_| value_error("invalid dense RHS shape"))?;
         Ok((&mat * &rhs).iter().copied().collect())
