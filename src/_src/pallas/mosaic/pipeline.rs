@@ -1,6 +1,6 @@
 //! Source translation of `jax/_src/pallas/mosaic/pipeline.py` (slice calculations).
 
-use crate::_src::core::{CoreIrError, Jaxpr, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, CoreIrValue, Jaxpr, SourceError, SourceErrorClass};
 use crate::_src::pallas::core::{BlockDim, BlockSpec, MemorySpace as PallasMemorySpace};
 use crate::_src::tpu_info::Tiling;
 use crate::_src::pallas::mosaic::core::{
@@ -1129,14 +1129,12 @@ fn add_offset(indices: &[GridDim], offsets: &[GridDim]) -> Vec<GridDim> {
 }
 
 fn product(grid: &[GridDim]) -> GridDim {
-    let mut product = 1usize;
-    for dim in grid {
-        match dim {
-            GridDim::Static(size) => product = product.wrapping_mul(*size),
-            GridDim::Dynamic => return GridDim::Dynamic,
-        }
-    }
-    GridDim::Static(product)
+    grid.iter()
+        .try_fold(1usize, |acc, dim| match dim {
+            GridDim::Static(size) => Some(acc.wrapping_mul(*size)),
+            GridDim::Dynamic => None,
+        })
+        .map_or(GridDim::Dynamic, GridDim::Static)
 }
 
 impl Scheduler {
@@ -1472,4 +1470,45 @@ pub fn plan_pipeline_allocations(
         inputs: input_plans,
         outputs: output_plans,
     })
+}
+
+/// Source `_rebind_grid_mapping_consts`: rebind index-map constants from the
+/// flattened pipeline arguments.
+pub fn rebind_grid_mapping_consts(
+    grid_mapping: &crate::_src::pallas::core::GridMapping,
+    all_index_map_consts: &[CoreIrValue],
+) -> Result<crate::_src::pallas::core::GridMapping, CoreIrError> {
+
+    let counts: Vec<usize> = grid_mapping
+        .block_mappings
+        .iter()
+        .map(|mapping| {
+            mapping
+                .index_map_jaxpr
+                .consts()
+                .read()
+                .expect("jaxpr consts lock")
+                .len()
+        })
+        .collect();
+    let consts_per_mapping = crate::_src::util::split_list_checked(all_index_map_consts, &counts)
+        .map_err(|error| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::AssertionError,
+                error.to_string(),
+            ))
+        })?;
+    let mut updated = grid_mapping.clone();
+    for (mapping, consts) in updated.block_mappings.iter_mut().zip(consts_per_mapping) {
+        mapping.index_map_jaxpr = mapping
+            .index_map_jaxpr
+            .with_consts(consts)
+            .map_err(|error| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::AssertionError,
+                    format!("{error:?}"),
+                ))
+            })?;
+    }
+    Ok(updated)
 }

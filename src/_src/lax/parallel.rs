@@ -512,14 +512,19 @@ pub fn check_unreduced_kind(
 }
 
 fn canonicalize_axis_index(axis: isize, ndim: usize) -> Result<usize, CoreIrError> {
-    let ndim_i = ndim as isize;
-    if axis < -ndim_i || axis >= ndim_i {
-        return Err(CoreIrError::Source(SourceError::new(
+    let canonical =
+        crate::_src::util::canonicalize_axis(&axis, &ndim).map_err(|error| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                error.to_string(),
+            ))
+        })?;
+    usize::try_from(canonical).map_err(|_| {
+        CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
-            format!("axis {axis} is out of bounds for array of dimension {ndim}"),
-        )));
-    }
-    Ok(if axis < 0 { (axis + ndim_i) as usize } else { axis as usize })
+            "canonicalized axis is negative",
+        ))
+    })
 }
 
 /// Source `_all_to_all_is_async` axis checks and adjustment.
