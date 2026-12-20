@@ -305,7 +305,10 @@ pub struct MeshDevices<D> {
 impl<D> MeshDevices<D> {
     /// Build a dense device grid. `shape` is the source `devices.shape`.
     pub fn new(shape: Vec<usize>, devices: Vec<D>) -> Result<Self, SourceError> {
-        let expected: usize = shape.iter().product();
+        let expected = shape.iter().try_fold(1usize, |size, &dimension| {
+            size.checked_mul(dimension)
+                .ok_or_else(|| value_error("Mesh device array shape overflows usize"))
+        })?;
         if expected != devices.len() {
             return Err(value_error(format!(
                 "Mesh device array shape {shape:?} does not match the {} supplied devices",

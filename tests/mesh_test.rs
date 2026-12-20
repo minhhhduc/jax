@@ -214,6 +214,7 @@ fn abstract_mesh_updates_and_forbidden_device_accessors() {
 
 #[test]
 fn mesh_validates_device_rank_and_axes() {
+    assert!(MeshDevices::<FakeDevice>::new(vec![usize::MAX, 2], Vec::new()).is_err());
     let devices = MeshDevices::new(vec![2, 2], (0..4).map(|id| device(id, id < 2)).collect())
         .expect("dense grid");
     let mesh = Mesh::new(devices, names(&["x", "y"]), None).unwrap();
