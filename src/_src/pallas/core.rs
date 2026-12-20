@@ -592,14 +592,21 @@ thread_local! {
     static GRID_ENV_STACK: RefCell<Vec<Vec<GridAxis>>> = const { RefCell::new(Vec::new()) };
 }
 
+struct GridContextGuard(Option<PallasGridContext>);
+
+impl Drop for GridContextGuard {
+    fn drop(&mut self) {
+        let previous = self.0.take();
+        GRID_CONTEXT.with(|slot| {
+            *slot.borrow_mut() = previous;
+        });
+    }
+}
+
 /// Run `body` with `context` as the active `PallasGridContext`.
 pub fn with_grid_context<R>(context: PallasGridContext, body: impl FnOnce() -> R) -> R {
-    let previous = GRID_CONTEXT.with(|slot| slot.replace(Some(context)));
-    let result = body();
-    GRID_CONTEXT.with(|slot| {
-        *slot.borrow_mut() = previous;
-    });
-    result
+    let _guard = GridContextGuard(GRID_CONTEXT.with(|slot| slot.replace(Some(context))));
+    body()
 }
 
 /// Source `axis_frame`: the active `PallasGridContext`.
@@ -658,11 +665,16 @@ pub type GridEnv = Vec<GridAxis>;
 /// Source `grid_env`: run `body` with `env` pushed on the grid-env stack.
 pub fn grid_env<R>(env: GridEnv, body: impl FnOnce() -> R) -> R {
     GRID_ENV_STACK.with(|stack| stack.borrow_mut().push(env));
-    let result = body();
-    GRID_ENV_STACK.with(|stack| {
-        stack.borrow_mut().pop();
-    });
-    result
+    struct GridEnvGuard;
+    impl Drop for GridEnvGuard {
+        fn drop(&mut self) {
+            GRID_ENV_STACK.with(|stack| {
+                stack.borrow_mut().pop();
+            });
+        }
+    }
+    let _guard = GridEnvGuard;
+    body()
 }
 
 /// Source `current_grid_env`.
