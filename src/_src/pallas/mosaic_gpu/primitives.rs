@@ -7,7 +7,11 @@ pub const WARP_SIZE: usize = 32;
 pub const WARPGROUP_SIZE: usize = 128;
 
 /// Matches `_check_ref` reference-type validation.
-pub fn check_ref_is_abstract_ref(is_ref: bool, name: &str, aval_repr: &str) -> Result<(), CoreIrError> {
+pub fn check_ref_is_abstract_ref(
+    is_ref: bool,
+    name: &str,
+    aval_repr: &str,
+) -> Result<(), CoreIrError> {
     if !is_ref {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::TypeError,
@@ -192,10 +196,7 @@ fn py_shape(shape: &[usize]) -> String {
     }
 }
 
-fn check_copy_dtypes_and_shapes(
-    src: &CopyOperand,
-    dst: &CopyOperand,
-) -> Result<(), CoreIrError> {
+fn check_copy_dtypes_and_shapes(src: &CopyOperand, dst: &CopyOperand) -> Result<(), CoreIrError> {
     if src.dtype != dst.dtype {
         return Err(value_error(format!(
             "Expected dtypes to match but src had type {} and dst had type {}",
@@ -213,10 +214,7 @@ fn check_copy_dtypes_and_shapes(
 }
 
 /// Source `_copy_smem_to_gmem_abstract_eval` checks.
-pub fn copy_smem_to_gmem_checks(
-    src: &CopyOperand,
-    dst: &CopyOperand,
-) -> Result<(), CoreIrError> {
+pub fn copy_smem_to_gmem_checks(src: &CopyOperand, dst: &CopyOperand) -> Result<(), CoreIrError> {
     check_ref(src.memory_space, MemorySpace::Smem, "src", &src.aval_repr)?;
     check_ref(dst.memory_space, MemorySpace::Gmem, "dst", &dst.aval_repr)?;
     check_copy_dtypes_and_shapes(src, dst)
@@ -291,9 +289,7 @@ pub fn copy_gmem_to_smem_checks(
         .collect();
     if src.shape != expected_src_shape {
         let partitioned_desc = match options.partition_axis {
-            Some(axis) => format!(
-                "Dim {axis} is partitioned over an axis of size {axis_size}."
-            ),
+            Some(axis) => format!("Dim {axis} is partitioned over an axis of size {axis_size}."),
             None => String::new(),
         };
         return Err(value_error(format!(
@@ -371,11 +367,20 @@ pub fn extract_im2col_copy_params(
     if !indexers_valid {
         return Err(value_error(IM2COL_INDEXING_ERROR));
     }
-    let spatial_out = transform.spatial_out_shape(gmem_shape);
+    let spatial_out = transform.spatial_out_shape(gmem_shape)?;
     let window_start_bounds = transform.window_start_bounds();
     let mut flat_idx = row_base;
     let mut window_starts = Vec::with_capacity(spatial_out.len());
-    for (&s_out, &(lo, _)) in spatial_out.iter().rev().zip(window_start_bounds.iter().rev()) {
+    for (&s_out, &(lo, _)) in spatial_out
+        .iter()
+        .rev()
+        .zip(window_start_bounds.iter().rev())
+    {
+        if s_out < 1 {
+            return Err(value_error(format!(
+                "im2col_ref spatial output size must be positive, got {s_out}"
+            )));
+        }
         let start = flat_idx.rem_euclid(s_out) + lo;
         window_starts.push(start);
         flat_idx = flat_idx.div_euclid(s_out);
@@ -570,9 +575,7 @@ pub enum GmemSlicePart {
 }
 
 /// Source `_split_gmem_slice` for static slices; IR values are a boundary.
-pub fn split_gmem_slice(
-    parts: &[GmemSlicePart],
-) -> Result<(Vec<isize>, Vec<isize>), CoreIrError> {
+pub fn split_gmem_slice(parts: &[GmemSlicePart]) -> Result<(Vec<isize>, Vec<isize>), CoreIrError> {
     let mut indices = Vec::with_capacity(parts.len());
     let mut lengths = Vec::with_capacity(parts.len());
     for part in parts {

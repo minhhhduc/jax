@@ -27,6 +27,17 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn zero_division_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::ZeroDivisionError,
+        message,
+    ))
+}
+
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(
         SourceErrorClass::NotImplementedError,
@@ -242,13 +253,15 @@ impl CompilerParams {
 /// Source `align_to`: rounds `x` up with Python modulo semantics.
 pub fn align_to(x: i64, alignment: i64) -> Result<i64, CoreIrError> {
     if alignment == 0 {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::ZeroDivisionError,
-            "integer modulo by zero",
-        )));
+        return Err(zero_division_error("integer modulo by zero"));
     }
     let rem = x.rem_euclid(alignment);
-    Ok(if rem != 0 { x + alignment - rem } else { x })
+    if rem == 0 {
+        return Ok(x);
+    }
+    x.checked_add(alignment)
+        .and_then(|aligned| aligned.checked_sub(rem))
+        .ok_or_else(|| overflow_error("aligned value exceeds i64"))
 }
 
 /// A ref's shape and dtype for [`ref_group_size`].
@@ -269,7 +282,14 @@ fn leaf_bytes(dtype: DType, shape: &[usize]) -> Result<usize, CoreIrError> {
     ) {
         return Err(not_implemented(format!("Unsupported dtype: {dtype}")));
     }
-    let ref_bits = shape.iter().product::<usize>() * usize::from(bits);
+    let elements = shape.iter().try_fold(1usize, |elements, &dim| {
+        elements
+            .checked_mul(dim)
+            .ok_or_else(|| overflow_error("reference element count exceeds usize"))
+    })?;
+    let ref_bits = elements
+        .checked_mul(usize::from(bits))
+        .ok_or_else(|| overflow_error("reference size exceeds usize"))?;
     if ref_bits % 8 != 0 {
         return Err(value_error(format!(
             "Only byte-aligned shapes are supported. Got shape: {dtype}{shape:?}"
@@ -281,9 +301,13 @@ fn leaf_bytes(dtype: DType, shape: &[usize]) -> Result<usize, CoreIrError> {
 pub fn ref_group_size(refs: &[RefShape<'_>]) -> Result<usize, CoreIrError> {
     let mut size = 0usize;
     for reference in refs {
-        size = usize::try_from(align_to(size as i64, SMEM_ALIGNMENT as i64)?)
-            .expect("non-negative aligned size");
-        size += leaf_bytes(reference.dtype, reference.shape)?;
+        let aligned = i64::try_from(size)
+            .map_err(|_| overflow_error("aligned reference offset exceeds i64"))?;
+        size = usize::try_from(align_to(aligned, SMEM_ALIGNMENT as i64)?)
+            .map_err(|_| overflow_error("aligned reference offset exceeds usize"))?;
+        size = size
+            .checked_add(leaf_bytes(reference.dtype, reference.shape)?)
+            .ok_or_else(|| overflow_error("reference group size exceeds usize"))?;
     }
     Ok(size)
 }
@@ -394,20 +418,37 @@ fn assertion_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, message))
 }
 
-fn reshape(aval: &AbstractValueRef, shape: Vec<num_bigint::BigInt>) -> AbstractValueRef {
-    let comparison = aval.comparison().expect("shaped aval");
-    AbstractValueRef::new(ShapedArray::new(shape, comparison.dtype, comparison.weak_type))
+fn reshape(
+    aval: &AbstractValueRef,
+    shape: Vec<num_bigint::BigInt>,
+) -> Result<AbstractValueRef, CoreIrError> {
+    let comparison = aval
+        .comparison()
+        .ok_or_else(|| value_error("expected a shaped aval"))?;
+    Ok(AbstractValueRef::new(ShapedArray::new(
+        shape,
+        comparison.dtype,
+        comparison.weak_type,
+    )))
 }
 
-fn shape_as_usizes(aval: &AbstractValueRef) -> Option<Vec<usize>> {
-    aval.comparison()
-        .map(|comparison| {
-            comparison
-                .shape
-                .iter()
-                .map(|dim| usize::try_from(dim.clone()).expect("non-negative dim"))
-                .collect()
+fn shape_as_usizes(aval: &AbstractValueRef) -> Result<Option<Vec<usize>>, CoreIrError> {
+    let Some(comparison) = aval.comparison() else {
+        return Ok(None);
+    };
+    let shape = comparison
+        .shape
+        .iter()
+        .map(|dim| {
+            usize::try_from(dim.clone()).map_err(|_| {
+                value_error(format!(
+                    "Shape dimensions must be non-negative: {:?}",
+                    comparison.shape
+                ))
+            })
         })
+        .collect::<Result<Vec<_>, _>>()?;
+    Ok(Some(shape))
 }
 
 /// Source `TilingTransform`: splits the trailing dimensions into tiles.
@@ -419,11 +460,21 @@ pub struct TilingTransform {
 
 impl Transform for TilingTransform {
     fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
-        let Some(shape) = shape_as_usizes(x) else {
+        let Some(shape) = shape_as_usizes(x)? else {
             return Err(CoreIrError::UnsupportedProvider {
                 operation: "TilingTransform.transform_type on a ref aval",
             });
         };
+        if self.tiling.len() > shape.len() {
+            return Err(value_error(format!(
+                "Tiling rank {} exceeds shape rank {}",
+                self.tiling.len(),
+                shape.len()
+            )));
+        }
+        if self.tiling.contains(&0) {
+            return Err(zero_division_error("integer modulo by zero"));
+        }
         let split = shape.len() - self.tiling.len();
         let tiled = &shape[split..];
         if !tiled
@@ -431,10 +482,7 @@ impl Transform for TilingTransform {
             .zip(&self.tiling)
             .all(|(dim, tile)| dim.is_multiple_of(*tile))
         {
-            return Err(assertion_error(format!(
-                "({shape:?}, {:?})",
-                self.tiling
-            )));
+            return Err(assertion_error(format!("({shape:?}, {:?})", self.tiling)));
         }
         let mut new_shape: Vec<num_bigint::BigInt> = shape[..split]
             .iter()
@@ -446,8 +494,12 @@ impl Transform for TilingTransform {
                 .zip(&self.tiling)
                 .map(|(dim, tile)| num_bigint::BigInt::from(dim / tile)),
         );
-        new_shape.extend(self.tiling.iter().map(|&tile| num_bigint::BigInt::from(tile)));
-        Ok(reshape(x, new_shape))
+        new_shape.extend(
+            self.tiling
+                .iter()
+                .map(|&tile| num_bigint::BigInt::from(tile)),
+        );
+        reshape(x, new_shape)
     }
 
     fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
@@ -470,19 +522,30 @@ pub struct UntilingTransform {
 
 impl Transform for UntilingTransform {
     fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
-        let Some(shape) = shape_as_usizes(x) else {
+        let Some(shape) = shape_as_usizes(x)? else {
             return Err(CoreIrError::UnsupportedProvider {
                 operation: "UntilingTransform.transform_type on a ref aval",
             });
         };
-        let split = shape.len() - self.tiling.len();
-        if shape[split..] != self.tiling {
-            return Err(assertion_error(format!(
-                "({shape:?}, {:?})",
-                self.tiling
+        if self.tiling.len() > shape.len() {
+            return Err(value_error(format!(
+                "Tiling rank {} exceeds shape rank {}",
+                self.tiling.len(),
+                shape.len()
             )));
         }
+        let split = shape.len() - self.tiling.len();
+        if shape[split..] != self.tiling {
+            return Err(assertion_error(format!("({shape:?}, {:?})", self.tiling)));
+        }
         let blocks = &shape[..split];
+        if self.tiling.len() > blocks.len() {
+            return Err(value_error(format!(
+                "Tiling rank {} exceeds untiled shape rank {}",
+                self.tiling.len(),
+                blocks.len()
+            )));
+        }
         let block_split = blocks.len() - self.tiling.len();
         let mut new_shape: Vec<num_bigint::BigInt> = blocks[..block_split]
             .iter()
@@ -492,9 +555,11 @@ impl Transform for UntilingTransform {
             blocks[block_split..]
                 .iter()
                 .zip(&self.tiling)
-                .map(|(block, tile)| num_bigint::BigInt::from(block * tile)),
+                .map(|(block, tile)| {
+                    num_bigint::BigInt::from(*block) * num_bigint::BigInt::from(*tile)
+                }),
         );
-        Ok(reshape(x, new_shape))
+        reshape(x, new_shape)
     }
 
     fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
@@ -769,19 +834,22 @@ impl SwizzleTransform {
 
     /// Source `UnswizzleRef.swizzle_elems`.
     pub fn swizzle_elems(swizzle: usize, dtype: DType) -> Result<usize, CoreIrError> {
-        let bits = usize::from(itemsize_bits(dtype).map_err(|error| value_error(error.to_string()))?);
+        let bits =
+            usize::from(itemsize_bits(dtype).map_err(|error| value_error(error.to_string()))?);
         Ok((swizzle * 8) / bits)
     }
 }
 
 impl Transform for SwizzleTransform {
     fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
-        let Some(shape) = shape_as_usizes(x) else {
+        let Some(shape) = shape_as_usizes(x)? else {
             return Err(CoreIrError::UnsupportedProvider {
                 operation: "SwizzleTransform.transform_type on a ref aval",
             });
         };
-        let comparison = x.comparison().expect("shaped aval");
+        let comparison = x
+            .comparison()
+            .ok_or_else(|| value_error("expected a shaped aval"))?;
         let swizzle_elems = Self::swizzle_elems(self.swizzle, comparison.dtype)?;
         if shape.last() != Some(&swizzle_elems) {
             return Err(value_error(format!(
@@ -841,8 +909,11 @@ impl UnswizzleRef {
         let last = comparison
             .shape
             .last()
-            .map(|dim| usize::try_from(dim.clone()).unwrap_or(0))
-            .unwrap_or(0);
+            .ok_or_else(|| value_error("Reshape requires a non-empty shape"))
+            .and_then(|dim| {
+                usize::try_from(dim.clone())
+                    .map_err(|_| value_error("Shape dimensions must be non-negative"))
+            })?;
         if last != swizzle_elems {
             return Err(value_error(format!(
                 "Reshape shape {:?} is not divisible by swizzle elements {swizzle_elems}",
@@ -865,12 +936,7 @@ impl Transform for UnswizzleRef {
     }
 
     fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
-        pp::text(
-            format!("{{unswizzle({})}}", self.swizzle),
-            None,
-            None,
-            None,
-        )
+        pp::text(format!("{{unswizzle({})}}", self.swizzle), None, None, None)
     }
 
     fn swizzle_width(&self) -> Option<usize> {
@@ -884,7 +950,7 @@ pub struct CollapseLeadingBatchDimensionsTransform;
 
 impl Transform for CollapseLeadingBatchDimensionsTransform {
     fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
-        let Some(shape) = shape_as_usizes(x) else {
+        let Some(shape) = shape_as_usizes(x)? else {
             return Err(CoreIrError::UnsupportedProvider {
                 operation: "CollapseLeadingBatchDimensionsTransform (ref aval)",
             });
@@ -892,16 +958,24 @@ impl Transform for CollapseLeadingBatchDimensionsTransform {
         if shape.len() < 2 {
             return Err(value_error(format!("Unsupported ndim: {}", shape.len())));
         }
-        let batch_size = shape[..shape.len() - 2].iter().product::<usize>();
+        let batch_size = shape[..shape.len() - 2]
+            .iter()
+            .try_fold(1usize, |size, &dim| {
+                size.checked_mul(dim)
+                    .ok_or_else(|| overflow_error("batch size exceeds usize"))
+            })?;
+        let collapsed = batch_size
+            .checked_mul(shape[shape.len() - 1])
+            .ok_or_else(|| overflow_error("collapsed batch size exceeds usize"))?;
         let new_shape = vec![
             num_bigint::BigInt::from(shape[shape.len() - 2]),
-            num_bigint::BigInt::from(batch_size * shape[shape.len() - 1]),
+            num_bigint::BigInt::from(collapsed),
         ];
-        Ok(reshape(x, new_shape))
+        reshape(x, new_shape)
     }
 
     fn undo(&self, x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
-        let Some(shape) = shape_as_usizes(x) else {
+        let Some(shape) = shape_as_usizes(x)? else {
             return Err(CoreIrError::UnsupportedProvider {
                 operation: "CollapseLeadingBatchDimensionsTransform.undo (ref aval)",
             });
@@ -925,7 +999,7 @@ pub struct ExpandLeadingBatchDimensionsTransform {
 
 impl Transform for ExpandLeadingBatchDimensionsTransform {
     fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
-        let Some(shape) = shape_as_usizes(x) else {
+        let Some(shape) = shape_as_usizes(x)? else {
             return Err(CoreIrError::UnsupportedProvider {
                 operation: "ExpandLeadingBatchDimensionsTransform (ref aval)",
             });
@@ -933,7 +1007,13 @@ impl Transform for ExpandLeadingBatchDimensionsTransform {
         if shape.len() != 2 {
             return Err(value_error(format!("Unsupported shape: {shape:?}")));
         }
-        let batch_size = self.batch_shape.iter().product::<usize>();
+        let batch_size = self.batch_shape.iter().try_fold(1usize, |size, &dim| {
+            size.checked_mul(dim)
+                .ok_or_else(|| overflow_error("batch size exceeds usize"))
+        })?;
+        if batch_size == 0 {
+            return Err(zero_division_error("integer modulo by zero"));
+        }
         if shape[1] % batch_size != 0 {
             return Err(value_error(format!(
                 "Second dimension {} must be divisible by batch_size {batch_size}",
@@ -947,7 +1027,7 @@ impl Transform for ExpandLeadingBatchDimensionsTransform {
             .collect();
         new_shape.push(num_bigint::BigInt::from(shape[0]));
         new_shape.push(num_bigint::BigInt::from(shape[1] / batch_size));
-        Ok(reshape(x, new_shape))
+        reshape(x, new_shape)
     }
 
     fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
@@ -1162,9 +1242,7 @@ impl Im2ColTransform {
         }
         let max_window_size = 1usize << (16 / num_spatial);
         let max_bound = (max_window_size / 2) as isize;
-        for (index, (&k, &(pad_lo, pad_hi))) in
-            window_shape.iter().zip(&padding).enumerate()
-        {
+        for (index, (&k, &(pad_lo, pad_hi))) in window_shape.iter().zip(&padding).enumerate() {
             if k < 1 || k > max_window_size {
                 return Err(value_error(format!(
                     "window_shape[{index}] must be in [1, {max_window_size}] with {num_spatial} spatial dims, got {k}"
@@ -1204,19 +1282,32 @@ impl Im2ColTransform {
     }
 
     /// Source `spatial_out_shape`.
-    pub fn spatial_out_shape(&self, gmem_shape: &[usize]) -> Vec<isize> {
+    pub fn spatial_out_shape(&self, gmem_shape: &[usize]) -> Result<Vec<isize>, CoreIrError> {
+        if gmem_shape.len() < 2 || gmem_shape.len() - 2 != self.window_shape.len() {
+            return Err(value_error(format!(
+                "Expected a rank-{} (N, *spatial, C) shape, got {:?}",
+                self.window_shape.len() + 2,
+                gmem_shape
+            )));
+        }
         let bounds = self.window_start_bounds();
         gmem_shape[1..gmem_shape.len() - 1]
             .iter()
             .zip(&bounds)
-            .map(|(&size, &(lo, hi))| size as isize + hi - lo)
+            .map(|(&size, &(lo, hi))| {
+                let size = isize::try_from(size)
+                    .map_err(|_| overflow_error("spatial dimension exceeds isize"))?;
+                size.checked_add(hi)
+                    .and_then(|size| size.checked_sub(lo))
+                    .ok_or_else(|| overflow_error("spatial output dimension exceeds isize"))
+            })
             .collect()
     }
 }
 
 impl Transform for Im2ColTransform {
     fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
-        let Some(shape) = shape_as_usizes(x) else {
+        let Some(shape) = shape_as_usizes(x)? else {
             return Err(CoreIrError::UnsupportedProvider {
                 operation: "Im2ColTransform.transform_type on a ref aval",
             });
@@ -1228,7 +1319,7 @@ impl Transform for Im2ColTransform {
                 self.window_shape.len()
             )));
         }
-        let spatial_out = self.spatial_out_shape(&shape);
+        let spatial_out = self.spatial_out_shape(&shape)?;
         for (index, &out) in spatial_out.iter().enumerate() {
             if out < 1 {
                 return Err(value_error(format!(
@@ -1239,7 +1330,17 @@ impl Transform for Im2ColTransform {
                 )));
             }
         }
-        let num_windows: usize = shape[0] * spatial_out.iter().map(|&out| out as usize).product::<usize>();
+        let spatial_windows = spatial_out.iter().try_fold(1usize, |windows, &out| {
+            windows
+                .checked_mul(
+                    usize::try_from(out)
+                        .map_err(|_| overflow_error("number of windows exceeds usize"))?,
+                )
+                .ok_or_else(|| overflow_error("number of windows exceeds usize"))
+        })?;
+        let num_windows = shape[0]
+            .checked_mul(spatial_windows)
+            .ok_or_else(|| overflow_error("number of windows exceeds usize"))?;
         let mut new_shape: Vec<num_bigint::BigInt> = Vec::with_capacity(expected_ndim);
         new_shape.push(num_bigint::BigInt::from(num_windows));
         new_shape.extend(
@@ -1248,11 +1349,16 @@ impl Transform for Im2ColTransform {
                 .map(|&k| num_bigint::BigInt::from(k)),
         );
         new_shape.push(num_bigint::BigInt::from(shape[shape.len() - 1]));
-        Ok(reshape(x, new_shape))
+        reshape(x, new_shape)
     }
 
     fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
-        pp::text(format!("{{im2col({:?})}}", self.window_shape), None, None, None)
+        pp::text(
+            format!("{{im2col({:?})}}", self.window_shape),
+            None,
+            None,
+            None,
+        )
     }
 }
 
@@ -1345,9 +1451,7 @@ impl crate::_src::effects::Effect for MemoryEffect {}
 /// Source `_memory_effect` effect value.
 pub fn memory_effect() -> crate::_src::effects::EffectValue {
     static MEMORY_EFFECT: std::sync::LazyLock<crate::_src::effects::EffectValue> =
-        std::sync::LazyLock::new(|| {
-            crate::_src::effects::EffectValue::new(MemoryEffect)
-        });
+        std::sync::LazyLock::new(|| crate::_src::effects::EffectValue::new(MemoryEffect));
     MEMORY_EFFECT.clone()
 }
 
@@ -1413,7 +1517,9 @@ impl RefUnion {
     /// Source `AbstractRefUnion.layout`: TMEM-only default layout.
     pub fn layout(&self) -> Result<usize, CoreIrError> {
         if self.memory_space != MemorySpace::Tmem {
-            return Err(value_error("layout attribute is only defined for TMEM refs"));
+            return Err(value_error(
+                "layout attribute is only defined for TMEM refs",
+            ));
         }
         Err(CoreIrError::UnsupportedProvider {
             operation: "mosaic_gpu.RefUnion.layout (tmem_default_layout)",
@@ -1453,22 +1559,24 @@ pub struct FlattenedUnionRef {
 /// The source wraps each leaf in a `TransformedRef` over the union; this port
 /// returns the per-leaf extract transforms, since the union's value handle is
 /// not part of the metadata model.
-pub fn flatten_ref_union(
-    union: &RefUnion,
-) -> Result<Vec<Vec<FlattenedUnionRef>>, CoreIrError> {
+pub fn flatten_ref_union(union: &RefUnion) -> Result<Vec<Vec<FlattenedUnionRef>>, CoreIrError> {
     match union.memory_space {
         MemorySpace::Smem => {
+            let union_size = union
+                .shape
+                .first()
+                .copied()
+                .ok_or_else(|| value_error("SMEM RefUnion shape must contain its byte size"))?;
             let mut flattened = Vec::with_capacity(union.refs.len());
             let mut union_bytes = 0usize;
             for (group_idx, group) in union.refs.iter().enumerate() {
                 let mut byte_offset = 0usize;
                 let mut leaves = Vec::with_capacity(group.len());
                 for reference in group {
-                    byte_offset = usize::try_from(align_to(
-                        byte_offset as i64,
-                        SMEM_ALIGNMENT as i64,
-                    )?)
-                    .expect("non-negative aligned offset");
+                    let aligned = i64::try_from(byte_offset)
+                        .map_err(|_| overflow_error("aligned reference offset exceeds i64"))?;
+                    byte_offset = usize::try_from(align_to(aligned, SMEM_ALIGNMENT as i64)?)
+                        .map_err(|_| overflow_error("aligned reference offset exceeds usize"))?;
                     leaves.push(FlattenedUnionRef {
                         spec: reference.clone(),
                         extract: ExtractAliasedRef::from_ref(
@@ -1478,15 +1586,17 @@ pub fn flatten_ref_union(
                             group_idx,
                         ),
                     });
-                    byte_offset += leaf_bytes(reference.dtype, &reference.shape)?;
+                    byte_offset = byte_offset
+                        .checked_add(leaf_bytes(reference.dtype, &reference.shape)?)
+                        .ok_or_else(|| overflow_error("reference group size exceeds usize"))?;
                 }
                 union_bytes = union_bytes.max(byte_offset);
                 flattened.push(leaves);
             }
-            if union_bytes != union.shape[0] {
+            if union_bytes != union_size {
                 return Err(assertion_error(format!(
                     "assert union_bytes == ref_union.shape[0], ({union_bytes}, {})",
-                    union.shape[0]
+                    union_size
                 )));
             }
             Ok(flattened)
@@ -1494,12 +1604,10 @@ pub fn flatten_ref_union(
         MemorySpace::Tmem => Err(CoreIrError::UnsupportedProvider {
             operation: "mosaic_gpu.flatten_ref_union TMEM (TMEM layout columns)",
         }),
-        other => Err(not_implemented(
-            format!(
-                "Only SMEM and TMEM refs are supported. Got {}.",
-                other.as_str()
-            ),
-        )),
+        other => Err(not_implemented(format!(
+            "Only SMEM and TMEM refs are supported. Got {}.",
+            other.as_str()
+        ))),
     }
 }
 
@@ -1560,10 +1668,7 @@ pub fn extract_ref_and_transforms(
     reference: Option<&TransformedRef>,
 ) -> (Option<TransformedRef>, Vec<Arc<dyn Transform>>) {
     match reference {
-        Some(reference) => (
-            Some(reference.clone()),
-            reference.transforms().to_vec(),
-        ),
+        Some(reference) => (Some(reference.clone()), reference.transforms().to_vec()),
         None => (None, Vec::new()),
     }
 }
