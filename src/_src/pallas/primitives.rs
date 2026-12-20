@@ -516,10 +516,7 @@ pub fn check_debug_print_format(fmt: &str, arg_count: usize) -> Result<(), CoreI
                         Some(':') | Some('!') => spec_or_conversion = true,
                         Some(other) => field.push(other),
                         None => {
-                            return Err(value_error(
-                                "The format string should not contain any format specs or \
-                                 conversions",
-                            ))
+                            return Err(value_error("Single '{' encountered in format string"));
                         }
                     }
                 }
@@ -537,6 +534,8 @@ pub fn check_debug_print_format(fmt: &str, arg_count: usize) -> Result<(), CoreI
             '}' => {
                 if chars.peek() == Some(&'}') {
                     chars.next();
+                } else {
+                    return Err(value_error("Single '}' encountered in format string"));
                 }
             }
             _ => {}
