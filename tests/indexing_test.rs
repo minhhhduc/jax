@@ -4,7 +4,9 @@ use std::sync::Arc;
 use num_bigint::BigInt;
 
 use jax::_src::core::{CoreIrValue, PySliceSpec, SourceErrorClass, canonicalize_slice};
-use jax::_src::indexing::{DimValue, DsliceResult, Slice, SliceAux, dslice, ensure_slice_pytree};
+use jax::_src::indexing::{
+    DimValue, DsliceResult, Slice, SliceAux, ds, dslice, ensure_slice_pytree,
+};
 use jax::_src::tree_util::{self, PyTreeAuxValue, tracing_registry};
 
 fn int(value: i64) -> BigInt {
@@ -154,6 +156,25 @@ fn dslice_mirrors_the_builtin_slice_forms() {
             assert_eq!(slice.stride, int(1));
         }
         _ => panic!("expected a Slice"),
+    }
+}
+
+#[test]
+fn ds_alias_preserves_range_and_zero_stride_contracts() {
+    match ds(None, None, Some(-1)).unwrap() {
+        DsliceResult::Range(range) => {
+            assert_eq!(range, PySliceSpec::new(None, None, Some(int(-1))));
+        }
+        _ => panic!("ds(None, None, stride) must produce a builtin slice"),
+    }
+
+    match ds(None, Some(static_dim(2)), Some(0)).unwrap() {
+        DsliceResult::Slice(slice) => {
+            assert_eq!(slice.stride, int(0));
+            assert!(matches!(&slice.start, DimValue::Static(value) if *value == int(0)));
+            assert!(matches!(&slice.size, DimValue::Static(value) if *value == int(2)));
+        }
+        _ => panic!("ds(None, size, stride) must produce a dynamic slice"),
     }
 }
 
