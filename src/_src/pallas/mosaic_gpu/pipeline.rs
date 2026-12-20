@@ -73,3 +73,86 @@ pub fn promise_in_bounds_boundary() -> CoreIrError {
         operation: "mosaic_gpu.maybe_promise_in_bounds (OOBFillMode block spec)",
     }
 }
+
+use crate::_src::pallas::mosaic::pipeline::GridDim;
+
+/// Source `_inc_grid_by_1`: increments the grid indices, wrapping to zero.
+pub fn inc_grid_by_1(indices: &[GridDim], grid: &[GridDim]) -> Vec<GridDim> {
+    fn inc1(value: GridDim) -> GridDim {
+        match value {
+            GridDim::Static(value) => GridDim::Static(value + 1),
+            GridDim::Dynamic => GridDim::Dynamic,
+        }
+    }
+    fn eq(left: GridDim, right: GridDim) -> Option<bool> {
+        match (left, right) {
+            (GridDim::Static(left), GridDim::Static(right)) => Some(left == right),
+            _ => None,
+        }
+    }
+    let mut out = Vec::with_capacity(indices.len());
+    let mut carry: Option<bool> = Some(true);
+    for (index, size) in indices.iter().zip(grid).rev() {
+        let next = match carry {
+            Some(true) => inc1(*index),
+            Some(false) => *index,
+            None => GridDim::Dynamic,
+        };
+        carry = eq(next, *size);
+        out.push(match carry {
+            Some(true) => GridDim::Static(0),
+            Some(false) => next,
+            None => GridDim::Dynamic,
+        });
+    }
+    out.reverse();
+    out
+}
+
+/// Source `_in_smem`: the default memory space lives in SMEM.
+///
+/// The GPU-specific `SMEM` enum value is not representable in a pallas
+/// `BlockSpec`, so only `None`/`DEFAULT` reach this predicate.
+pub fn in_smem(memory_space: Option<crate::_src::pallas::core::MemorySpace>) -> bool {
+    matches!(
+        memory_space,
+        None | Some(crate::_src::pallas::core::MemorySpace::Default)
+    )
+}
+
+/// Source `_downcast_spec`: rejects `pipeline_mode`; the GPU block-spec
+/// conversion is a provider gap.
+pub fn downcast_spec(pipeline_mode_present: bool) -> Result<(), CoreIrError> {
+    if pipeline_mode_present {
+        return Err(not_implemented(
+            "pl.BlockSpec with pipeline_mode= is not supported",
+        ));
+    }
+    Err(CoreIrError::UnsupportedProvider {
+        operation: "mosaic_gpu._downcast_spec (gpu_core.BlockSpec)",
+    })
+}
+
+/// Source `_compute_registers`: registers per compute thread, snapped down to
+/// a multiple of 8 and clamped to 256.
+pub fn compute_registers(
+    memory_registers: usize,
+    num_compute_wgs: usize,
+) -> Result<i64, CoreIrError> {
+    if num_compute_wgs == 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ZeroDivisionError,
+            "float division by zero",
+        )));
+    }
+    let registers = (512.0 - memory_registers as f64) / num_compute_wgs as f64;
+    let n_registers = registers.min(256.0);
+    Ok(((n_registers / 8.0).floor() * 8.0) as i64)
+}
+
+/// Source `_is_index_invariant`: needs index-map tracing and DCE.
+pub fn is_index_invariant_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "mosaic_gpu.is_index_invariant (index-map tracing)",
+    }
+}
