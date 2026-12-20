@@ -85,7 +85,7 @@ pub enum CompilerError {
 impl fmt::Display for CompilerError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Lowering(err) => write!(f, "compiler lowering error: {err:?}"),
+            Self::Lowering(err) => write!(f, "compiler lowering error: {err}"),
             Self::Pjrt(err) => write!(f, "compiler PJRT error: {err}"),
         }
     }
