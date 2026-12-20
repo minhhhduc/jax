@@ -1273,6 +1273,7 @@ fn experimental_batch2_topologies_scheduling_fused_serialize() {
             SERIALIZATION_VERSION,
         },
         topologies::{compile_only_device_spec, DEVICE_KIND_TO_TOPOLOGY},
+        xla_metadata::{fuse_limit, with_must_fuse},
     };
 
     assert_eq!(DEVICE_KIND_TO_TOPOLOGY.len(), 11);
@@ -1285,6 +1286,20 @@ fn experimental_batch2_topologies_scheduling_fused_serialize() {
         let meta = current_xla_metadata().unwrap();
         assert_eq!(meta.val().get("scheduling_group").map(String::as_str), Some("grp0"));
     }
+    assert!(current_xla_metadata().is_none());
+
+    {
+        let _g = fuse_limit();
+        assert_eq!(
+            current_xla_metadata().unwrap().val().get("FUSE_LIMIT"),
+            Some(&"True".to_owned())
+        );
+    }
+    let seen = with_must_fuse("blk2", None, None, None, None, None, || {
+        current_xla_metadata().unwrap().val().clone()
+    })
+    .unwrap();
+    assert_eq!(seen.get("MUST_FUSE"), Some(&"blk2".to_owned()));
     assert!(current_xla_metadata().is_none());
 
     assert_eq!(FUSED_PRIMITIVE_NAME, "fused_call");
