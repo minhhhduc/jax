@@ -6,7 +6,7 @@ use jaxlib::pjrt_executable::PjrtLoadedExecutable;
 
 use crate::_src::array::Array;
 use crate::_src::compiler::{CompilerError, compile_stablehlo};
-use crate::_src::core::{CoreIrError, Jaxpr};
+use crate::_src::core::{CoreIrError, Jaxpr, SourceError, SourceErrorClass};
 use crate::_src::dispatch::execute_compiled;
 use crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
 
@@ -44,6 +44,20 @@ impl Lowered {
     /// Return the textual StableHLO IR (source `Lowered.as_text()`).
     pub fn as_text(&self) -> &str {
         &self.mlir_text
+    }
+
+    /// Return compiler IR for a requested dialect.
+    pub fn compiler_ir(&self, dialect: Option<&str>) -> Result<String, CoreIrError> {
+        match dialect.unwrap_or("stablehlo") {
+            "stablehlo" => Ok(self.mlir_text.clone()),
+            "hlo" => Err(CoreIrError::UnsupportedProvider {
+                operation: "lowered compiler_ir hlo dialect",
+            }),
+            dialect => Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!("unknown dialect: {dialect}"),
+            ))),
+        }
     }
 
     /// Compile this lowered StableHLO module on `client`.

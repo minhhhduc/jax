@@ -1,6 +1,7 @@
 use jax::_src::core::{
     AbstractValueRef, Atom, CoreIrValue, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext,
-    JaxprEqnContextProvider, JaxprParams, ShapedArray, SourceError, Var, new_jaxpr_eqn,
+    JaxprEqnContextProvider, JaxprParams, ShapedArray, SourceError, SourceErrorClass, Var,
+    new_jaxpr_eqn,
     primitive, primitive_ref,
 };
 use jax::_src::dtypes::DType;
@@ -57,4 +58,12 @@ fn wrapped_lowers_jaxpr_to_inspectable_stablehlo_text() {
     let lowered = wrapped.lower().unwrap();
     assert_eq!(lowered.module_name(), "mul_fn");
     assert!(lowered.as_text().contains("stablehlo.multiply"));
+    assert_eq!(lowered.compiler_ir(None).unwrap(), lowered.as_text());
+    assert!(matches!(
+        lowered.compiler_ir(Some("hlo")),
+        Err(jax::_src::core::CoreIrError::UnsupportedProvider { .. })
+    ));
+    let error = lowered.compiler_ir(Some("unknown")).unwrap_err();
+    assert_eq!(error.source_class(), Some(SourceErrorClass::ValueError));
+    assert_eq!(error.to_string(), "unknown dialect: unknown");
 }
