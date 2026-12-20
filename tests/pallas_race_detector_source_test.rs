@@ -31,6 +31,24 @@ fn interpret_params_validation_and_vector_clock_size() {
 }
 
 #[test]
+fn interpret_params_reject_vector_clock_size_overflow() {
+    let bad_total = SharedInterpretParams {
+        num_cores_or_threads: 2,
+        ..SharedInterpretParams::default()
+    };
+    assert!(bad_total.get_vector_clock_size(usize::MAX).is_err());
+
+    let error = SharedInterpretParams::default()
+        .get_vector_clock_size(usize::MAX)
+        .unwrap_err();
+    assert!(matches!(
+        error,
+        jax::_src::core::CoreIrError::Source(ref error)
+            if error.message().contains("default vector clock size")
+    ));
+}
+
+#[test]
 fn race_detector_detects_concurrent_overlapping_write_read() {
     let r1 = [RangeEntry::Slice { start: 0, stop: 4, step: None }];
     let r2 = [RangeEntry::Slice { start: 2, stop: 6, step: None }];

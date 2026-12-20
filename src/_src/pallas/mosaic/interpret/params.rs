@@ -103,7 +103,9 @@ impl SharedInterpretParams {
     }
 
     pub fn get_vector_clock_size(&self, num_devices: usize) -> Result<usize, CoreIrError> {
-        let total = num_devices * self.num_cores_or_threads;
+        let total = num_devices
+            .checked_mul(self.num_cores_or_threads)
+            .ok_or_else(|| value_error("total number of cores/threads exceeds usize"))?;
         if let Some(vcs) = self.vector_clock_size {
             if total >= vcs {
                 return Err(value_error(format!(
@@ -112,7 +114,9 @@ impl SharedInterpretParams {
             }
             Ok(vcs)
         } else {
-            Ok(2 * total)
+            total
+                .checked_mul(2)
+                .ok_or_else(|| value_error("default vector clock size exceeds usize"))
         }
     }
 }
