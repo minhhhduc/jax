@@ -1079,3 +1079,188 @@ impl BufferedRef {
         crate::_src::core::CoreIrError::UnsupportedProvider { operation }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Scheduler
+// ---------------------------------------------------------------------------
+
+/// Source `Scheduler`: sequences pipeline copies and waits.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Scheduler {
+    /// Inner step number.
+    pub step: GridDim,
+    /// Offset-applied grid indices for the present step.
+    pub indices: Vec<GridDim>,
+    /// The pallas grid.
+    pub grid: Vec<GridDim>,
+    /// Grid index offsets (megacore).
+    pub grid_offsets: Vec<GridDim>,
+    /// Pipeline stage count.
+    pub num_stages: usize,
+    /// Whether blocks are traced under named scopes.
+    pub trace_scopes: bool,
+    /// Whether the pipeline uses explicit indices.
+    pub explicit_indices: bool,
+    /// Total number of linear steps.
+    pub num_steps: GridDim,
+    /// `step == 0`.
+    pub first_step: Option<bool>,
+    /// `step == num_steps - 1`.
+    pub last_step: Option<bool>,
+    /// Offset-applied indices for the next step.
+    pub next_indices: Vec<GridDim>,
+    /// Lookahead indices, indexed by lookahead distance.
+    pub fetch_indices: Vec<Vec<GridDim>>,
+    /// Lagging indices, indexed by lag distance.
+    pub prev_indices: Vec<Vec<GridDim>>,
+}
+
+fn add_offset(indices: &[GridDim], offsets: &[GridDim]) -> Vec<GridDim> {
+    indices
+        .iter()
+        .zip(offsets)
+        .map(|(index, offset)| match (index, offset) {
+            (GridDim::Static(index), GridDim::Static(offset)) => {
+                GridDim::Static(index.wrapping_add(*offset))
+            }
+            _ => GridDim::Dynamic,
+        })
+        .collect()
+}
+
+fn product(grid: &[GridDim]) -> GridDim {
+    let mut product = 1usize;
+    for dim in grid {
+        match dim {
+            GridDim::Static(size) => product = product.wrapping_mul(*size),
+            GridDim::Dynamic => return GridDim::Dynamic,
+        }
+    }
+    GridDim::Static(product)
+}
+
+impl Scheduler {
+    /// Source `Scheduler.__init__`.
+    #[allow(clippy::too_many_arguments)]
+    pub fn new(
+        step: GridDim,
+        indices: &[GridDim],
+        grid: &[GridDim],
+        grid_offsets: &[GridDim],
+        num_stages: usize,
+        trace_scopes: bool,
+        explicit_indices: bool,
+    ) -> Self {
+        let num_steps = product(grid);
+        let first_step = match step {
+            GridDim::Static(step) => Some(step == 0),
+            GridDim::Dynamic => None,
+        };
+        let last_step = match (step, num_steps) {
+            (GridDim::Static(step), GridDim::Static(num_steps)) => {
+                Some(step as isize == num_steps as isize - 1)
+            }
+            _ => None,
+        };
+        let present = add_offset(indices, grid_offsets);
+        let mut raw_next = next_index(indices, grid, false);
+        let next = add_offset(&raw_next, grid_offsets);
+        let mut fetch_indices = vec![present.clone(), next.clone()];
+        let mut prev_indices = vec![present.clone()];
+        let mut raw_prev = indices.to_vec();
+        for _ in 0..num_stages.saturating_sub(1) {
+            raw_prev = prev_index(&raw_prev, grid);
+            raw_next = next_index(&raw_next, grid, false);
+            prev_indices.push(add_offset(&raw_prev, grid_offsets));
+            fetch_indices.push(add_offset(&raw_next, grid_offsets));
+        }
+        Self {
+            step,
+            indices: present,
+            grid: grid.to_vec(),
+            grid_offsets: grid_offsets.to_vec(),
+            num_stages,
+            trace_scopes,
+            explicit_indices,
+            num_steps,
+            first_step,
+            last_step,
+            next_indices: next,
+            fetch_indices,
+            prev_indices,
+        }
+    }
+
+    /// Source `out_of_fetch`: whether there are no more blocks to fetch.
+    pub fn out_of_fetch(&self, buffered_ref: &dyn BufferedRefBase) -> Option<bool> {
+        if !buffered_ref.is_buffered() {
+            return Some(false);
+        }
+        match (self.step, self.num_steps) {
+            (GridDim::Static(step), GridDim::Static(num_steps)) => Some(
+                step as isize
+                    >= num_steps as isize - buffered_ref.in_buffer_count() as isize + 1,
+            ),
+            _ => None,
+        }
+    }
+
+    fn index_map_boundary(operation: &'static str) -> CoreIrError {
+        crate::_src::core::CoreIrError::UnsupportedProvider { operation }
+    }
+
+    /// Source `has_changed`: whether the block changed at `step - steps_back + 1`.
+    pub fn has_changed(
+        &self,
+        buffered_ref: &dyn BufferedRefBase,
+        steps_back: usize,
+    ) -> Result<Option<bool>, CoreIrError> {
+        if steps_back < 1 {
+            return Err(value_error("steps_back must be at least 1"));
+        }
+        self.change_check(buffered_ref, "Scheduler.has_changed (index-map evaluation)")
+    }
+
+    fn change_check(
+        &self,
+        buffered_ref: &dyn BufferedRefBase,
+        operation: &'static str,
+    ) -> Result<Option<bool>, CoreIrError> {
+        if !buffered_ref.is_buffered() || buffered_ref.is_trivial_windowing() {
+            return Ok(Some(false));
+        }
+        if buffered_ref.has_indirect() {
+            return Ok(Some(true));
+        }
+        Err(Self::index_map_boundary(operation))
+    }
+
+    /// Source `will_change_current`.
+    pub fn will_change_current(
+        &self,
+        buffered_ref: &dyn BufferedRefBase,
+    ) -> Result<Option<bool>, CoreIrError> {
+        self.change_check(
+            buffered_ref,
+            "Scheduler.will_change_current (index-map evaluation)",
+        )
+    }
+
+    /// Source `will_change_fetch`.
+    pub fn will_change_fetch(
+        &self,
+        buffered_ref: &dyn BufferedRefBase,
+    ) -> Result<Option<bool>, CoreIrError> {
+        if buffered_ref.is_buffered()
+            && !buffered_ref.is_trivial_windowing()
+            && !buffered_ref.has_indirect()
+            && buffered_ref.in_buffer_count() < 2
+        {
+            return self.has_changed(buffered_ref, 1);
+        }
+        self.change_check(
+            buffered_ref,
+            "Scheduler.will_change_fetch (index-map evaluation)",
+        )
+    }
+}

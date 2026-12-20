@@ -650,3 +650,149 @@ mod buffered_ref_lifecycle {
         );
     }
 }
+
+mod scheduler {
+    use super::*;
+    use jax::_src::pallas::mosaic::pipeline::Scheduler;
+
+    fn ref_with(in_buffer_count: usize, indirect: bool, trivial: bool) -> jax::_src::pallas::mosaic::pipeline::BufferedRefPlan {
+        jax::_src::pallas::mosaic::pipeline::BufferedRefPlan {
+            aliases_source: false,
+            in_buffer_count,
+            out_buffer_count: 0,
+            grid_rank: None,
+            window_shape: Some(vec![8]),
+            needs_input_semaphores: true,
+            needs_output_semaphores: false,
+            tiling: None,
+            is_trivial_windowing: trivial,
+            prefetched_count: 0,
+        }
+    }
+
+    fn make_ref(plan: jax::_src::pallas::mosaic::pipeline::BufferedRefPlan, block_shape: Option<Vec<BlockDim>>) -> jax::_src::pallas::mosaic::pipeline::BufferedRef {
+        jax::_src::pallas::mosaic::pipeline::BufferedRef::from_plan(
+            plan,
+            BlockSpec {
+                block_shape,
+                index_map: None,
+                memory_space: None,
+                pipeline_mode: None,
+            },
+            BufferType::Input,
+        )
+    }
+
+    #[test]
+    fn scheduler_precomputes_step_indices() {
+        let scheduler = Scheduler::new(
+            GridDim::Static(1),
+            &[GridDim::Static(1), GridDim::Static(2)],
+            &[GridDim::Static(2), GridDim::Static(3)],
+            &[GridDim::Static(0), GridDim::Static(0)],
+            2,
+            true,
+            false,
+        );
+        assert_eq!(scheduler.num_steps, GridDim::Static(6));
+        assert_eq!(scheduler.first_step, Some(false));
+        assert_eq!(scheduler.last_step, Some(false));
+        assert_eq!(scheduler.indices, vec![GridDim::Static(1), GridDim::Static(2)]);
+        assert_eq!(scheduler.next_indices, vec![GridDim::Static(0), GridDim::Static(0)]);
+        assert_eq!(
+            scheduler.fetch_indices,
+            vec![
+                vec![GridDim::Static(1), GridDim::Static(2)],
+                vec![GridDim::Static(0), GridDim::Static(0)],
+                vec![GridDim::Static(0), GridDim::Static(1)],
+            ]
+        );
+        assert_eq!(
+            scheduler.prev_indices,
+            vec![
+                vec![GridDim::Static(1), GridDim::Static(2)],
+                vec![GridDim::Static(1), GridDim::Static(1)],
+            ]
+        );
+
+        // Offsets are applied to every index list.
+        let offset = Scheduler::new(
+            GridDim::Static(0),
+            &[GridDim::Static(1), GridDim::Static(2)],
+            &[GridDim::Static(2), GridDim::Static(3)],
+            &[GridDim::Static(10), GridDim::Static(20)],
+            2,
+            true,
+            false,
+        );
+        assert_eq!(offset.first_step, Some(true));
+        assert_eq!(offset.indices, vec![GridDim::Static(11), GridDim::Static(22)]);
+        assert_eq!(offset.next_indices, vec![GridDim::Static(10), GridDim::Static(20)]);
+        assert_eq!(
+            offset.prev_indices[1],
+            vec![GridDim::Static(11), GridDim::Static(21)]
+        );
+
+        // Dynamic steps make the step predicates unknown.
+        let dynamic = Scheduler::new(
+            GridDim::Dynamic,
+            &[GridDim::Static(0), GridDim::Static(0)],
+            &[GridDim::Static(2), GridDim::Static(3)],
+            &[GridDim::Static(0), GridDim::Static(0)],
+            1,
+            false,
+            true,
+        );
+        assert_eq!(dynamic.first_step, None);
+        assert_eq!(dynamic.last_step, None);
+        assert_eq!(dynamic.num_steps, GridDim::Static(6));
+        assert_eq!(dynamic.fetch_indices.len(), 2);
+        assert_eq!(dynamic.prev_indices.len(), 1);
+    }
+
+    #[test]
+    fn scheduler_fetch_and_change_guards() {
+        let scheduler = Scheduler::new(
+            GridDim::Static(5),
+            &[GridDim::Static(0), GridDim::Static(0)],
+            &[GridDim::Static(2), GridDim::Static(3)],
+            &[GridDim::Static(0), GridDim::Static(0)],
+            1,
+            true,
+            false,
+        );
+        let buffered = make_ref(ref_with(2, false, false), Some(vec![BlockDim::Blocked(4)]));
+        assert_eq!(scheduler.out_of_fetch(&buffered), Some(true));
+        let early = Scheduler::new(
+            GridDim::Static(4),
+            &[GridDim::Static(0), GridDim::Static(0)],
+            &[GridDim::Static(2), GridDim::Static(3)],
+            &[GridDim::Static(0), GridDim::Static(0)],
+            1,
+            true,
+            false,
+        );
+        assert_eq!(early.out_of_fetch(&buffered), Some(false));
+        let unbuffered = make_ref(ref_with(0, false, false), None);
+        assert_eq!(scheduler.out_of_fetch(&unbuffered), Some(false));
+
+        let indirect = make_ref(
+            ref_with(2, true, false),
+            Some(vec![BlockDim::Blocked(4), BlockDim::Indirect(8)]),
+        );
+        assert_eq!(scheduler.has_changed(&indirect, 1).unwrap(), Some(true));
+        assert_eq!(scheduler.will_change_current(&indirect).unwrap(), Some(true));
+        assert_eq!(scheduler.will_change_fetch(&indirect).unwrap(), Some(true));
+
+        let trivial = make_ref(ref_with(2, false, true), Some(vec![BlockDim::Blocked(4)]));
+        assert_eq!(scheduler.has_changed(&trivial, 1).unwrap(), Some(false));
+        assert_eq!(scheduler.will_change_current(&trivial).unwrap(), Some(false));
+
+        // Plain buffered refs require the index map, which is a provider gap.
+        assert!(matches!(
+            scheduler.will_change_current(&buffered).unwrap_err(),
+            jax::_src::core::CoreIrError::UnsupportedProvider { .. }
+        ));
+        assert!(scheduler.has_changed(&buffered, 0).is_err());
+    }
+}
