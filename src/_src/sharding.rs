@@ -1,14 +1,85 @@
 //! Sharding abstractions built on [`Mesh`] and [`PartitionSpec`]
 //! (upstream `jax/_src/sharding.py` and `sharding_impls.py`).
 
+use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
-use crate::_src::mesh::{Mesh, MeshDevice};
+use crate::_src::mesh::{AxisType, Mesh, MeshDevice};
 use crate::_src::partition_spec::{Partition, PartitionSpec};
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+fn validate_named_sharding_spec<D>(mesh: &Mesh<D>, spec: &PartitionSpec) -> Result<(), CoreIrError> {
+    let mut seen = BTreeSet::new();
+    let mut duplicate = BTreeSet::new();
+    for partition in spec.partitions() {
+        for axis in entry_axes(partition) {
+            if !seen.insert(axis) {
+                duplicate.insert(axis.to_owned());
+            }
+        }
+    }
+    if !duplicate.is_empty() {
+        let axes = duplicate
+            .iter()
+            .map(|axis| format!("`{axis}`"))
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::Exception,
+            format!(
+                "A single NamedSharding spec specification can map every mesh axis to at most one positional dimension, but {} has duplicate entries for {axes}",
+                spec.repr()
+            ),
+        )));
+    }
+
+    for partition in spec.partitions() {
+        for axis in entry_axes(partition) {
+            if !mesh.axis_names().iter().any(|name| name == axis) {
+                return Err(value_error(format!(
+                    "Resource axis: {axis} of {} is not found in mesh: {:?}.",
+                    spec.repr(),
+                    mesh.axis_names()
+                )));
+            }
+        }
+    }
+    if spec
+        .partitions()
+        .iter()
+        .any(|partition| matches!(partition, Partition::Unconstrained))
+        && !mesh.axis_types().contains(&AxisType::Auto)
+    {
+        return Err(value_error(format!(
+            "{} cannot contain `P.UNCONSTRAINED` when no mesh axis_types are `Auto`. Got mesh axis_types: {:?}",
+            spec.repr(),
+            mesh.axis_types()
+        )));
+    }
+
+    for (kind, axes) in [("Unreduced", spec.unreduced()), ("Reduced", spec.reduced())] {
+        for axis in axes {
+            let Some(index) = mesh.axis_names().iter().position(|name| name == axis) else {
+                return Err(value_error(format!(
+                    "{kind} axes {axis} is not found in mesh axis_names={:?}. Got spec={}",
+                    mesh.axis_names(),
+                    spec.repr()
+                )));
+            };
+            if matches!(mesh.axis_types()[index], AxisType::Auto | AxisType::Manual) {
+                return Err(value_error(format!(
+                    "{kind} axes can only refer to mesh axes that is of type `Explicit`. Got {kind} axes: {:?} and mesh axis_types: {:?}",
+                    axes,
+                    mesh.axis_types()
+                )));
+            }
+        }
+    }
+    Ok(())
 }
 
 /// Base interface for JAX shardings.
@@ -99,16 +170,7 @@ impl<D> NamedSharding<D> {
         spec: Arc<PartitionSpec>,
         memory_kind: Option<String>,
     ) -> Result<Self, CoreIrError> {
-        let axis_names = mesh.axis_names();
-        for entry in spec.iter().map_err(CoreIrError::Source)? {
-            for axis in entry_axes(entry) {
-                if !axis_names.iter().any(|name| name == axis) {
-                    return Err(value_error(format!(
-                        "PartitionSpec references unknown mesh axis '{axis}'"
-                    )));
-                }
-            }
-        }
+        validate_named_sharding_spec(&mesh, &spec)?;
         Ok(Self {
             mesh,
             spec,
@@ -147,6 +209,23 @@ impl<D> NamedSharding<D> {
             .ok_or_else(|| value_error(format!("unknown mesh axis '{axis}'")))?;
         Ok(self.mesh.devices().shape()[idx])
     }
+
+    /// Source `NamedSharding.check_compatible_aval`.
+    pub fn check_compatible_aval(&self, aval_shape: &[usize]) -> Result<(), CoreIrError> {
+        if aval_shape.len() < self.spec.len() {
+            let extra = if aval_shape.is_empty() {
+                " For scalars the PartitionSpec should be P()"
+            } else {
+                ""
+            };
+            return Err(value_error(format!(
+                "Sharding NamedSharding is only valid for values of rank at least {}, but was applied to a value of rank {}.{extra}",
+                self.spec.len(),
+                aval_shape.len()
+            )));
+        }
+        Ok(())
+    }
 }
 
 fn entry_axes(entry: &Partition) -> Vec<&str> {
@@ -168,17 +247,22 @@ impl<D: MeshDevice> Sharding for NamedSharding<D> {
 
     fn shard_shape(&self, global_shape: &[usize]) -> Result<Vec<usize>, CoreIrError> {
         let mut out = global_shape.to_vec();
-        if self.spec.len() > global_shape.len() {
-            return Err(value_error(format!(
-                "PartitionSpec rank {} exceeds global array rank {}",
-                self.spec.len(),
-                global_shape.len()
-            )));
+        self.check_compatible_aval(global_shape)?;
+        if self.is_fully_replicated() || self.mesh.meta().are_all_axes_manual() {
+            return Ok(out);
         }
-        let entries = self.spec.iter().map_err(CoreIrError::Source)?;
-        for (dim_idx, entry) in entries.enumerate() {
+        for (dim_idx, entry) in self.spec.partitions().iter().enumerate() {
             let mut factor = 1usize;
             for axis in entry_axes(entry) {
+                let axis_index = self
+                    .mesh
+                    .axis_names()
+                    .iter()
+                    .position(|name| name == axis)
+                    .expect("NamedSharding validates mesh axes at construction");
+                if self.mesh.axis_types()[axis_index] == AxisType::Manual {
+                    continue;
+                }
                 factor = factor
                     .checked_mul(self.axis_size(axis)?)
                     .ok_or_else(|| value_error("mesh axis product overflow"))?;
@@ -198,10 +282,17 @@ impl<D: MeshDevice> Sharding for NamedSharding<D> {
     }
 
     fn is_fully_replicated(&self) -> bool {
-        self.spec
-            .iter()
-            .map(|mut it| it.all(|entry| entry_axes(entry).is_empty()))
-            .unwrap_or(false)
+        if self.mesh.size() == 1 {
+            return true;
+        }
+        if !self.spec.unreduced().is_empty() {
+            return false;
+        }
+        self.spec.partitions().iter().all(|entry| {
+            entry_axes(entry)
+                .iter()
+                .all(|axis| self.axis_size(axis).unwrap_or(0) == 1)
+        })
     }
 
     fn is_fully_addressable(&self) -> bool {

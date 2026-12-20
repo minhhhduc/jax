@@ -128,6 +128,99 @@ fn named_sharding_computes_shard_shape_and_validates_axes() {
 }
 
 #[test]
+fn named_sharding_validates_spec_resource_contracts() {
+    let devices = MeshDevices::new(
+        vec![2, 2],
+        (0..4)
+            .map(|id| FakeDevice { id, local: true })
+            .collect(),
+    )
+    .unwrap();
+    let mesh = Mesh::new(devices, vec!["x".to_owned(), "y".to_owned()], None).unwrap();
+
+    let duplicate = PartitionSpec::new(
+        vec![
+            PartitionInput::Axis("x".to_owned()),
+            PartitionInput::Axis("x".to_owned()),
+        ],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        None,
+    )
+    .unwrap();
+    let duplicate_error = NamedSharding::new(mesh.clone(), duplicate, None).unwrap_err();
+    assert_eq!(duplicate_error.source_class(), Some(jax::_src::core::SourceErrorClass::Exception));
+    assert!(duplicate_error.to_string().contains("duplicate entries"));
+
+    let explicit_mesh = Mesh::new(
+        mesh.devices().clone(),
+        mesh.axis_names().to_vec(),
+        Some(&[jax::_src::mesh::AxisType::Explicit; 2]),
+    )
+    .unwrap();
+    let unconstrained = PartitionSpec::new(
+        vec![PartitionInput::Unconstrained],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        None,
+    )
+    .unwrap();
+    assert!(NamedSharding::new(explicit_mesh.clone(), unconstrained, None).is_err());
+
+    let unreduced = PartitionSpec::new(
+        vec![PartitionInput::None],
+        ["x".to_owned()].into_iter().collect(),
+        BTreeSet::new(),
+        None,
+    )
+    .unwrap();
+    assert!(NamedSharding::new(mesh.clone(), unreduced.clone(), None).is_err());
+    assert!(NamedSharding::new(explicit_mesh, unreduced, None).is_ok());
+
+    let manual_mesh = Mesh::new(
+        MeshDevices::new(
+            vec![2],
+            vec![FakeDevice { id: 0, local: true }, FakeDevice { id: 1, local: true }],
+        )
+        .unwrap(),
+        vec!["x".to_owned()],
+        Some(&[jax::_src::mesh::AxisType::Manual]),
+    )
+    .unwrap();
+    let manual_spec = PartitionSpec::new(
+        vec![PartitionInput::Axis("x".to_owned())],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        None,
+    )
+    .unwrap();
+    let manual = NamedSharding::new(manual_mesh, manual_spec, None).unwrap();
+    assert_eq!(manual.shard_shape(&[3]).unwrap(), vec![3]);
+
+    let one_mesh = Mesh::new(
+        MeshDevices::new(vec![1], vec![FakeDevice { id: 0, local: true }]).unwrap(),
+        vec!["x".to_owned()],
+        None,
+    )
+    .unwrap();
+    let one = NamedSharding::new(
+        one_mesh,
+        PartitionSpec::new(
+            vec![PartitionInput::Axis("x".to_owned())],
+            BTreeSet::new(),
+            BTreeSet::new(),
+            None,
+        )
+        .unwrap(),
+        None,
+    )
+    .unwrap();
+    assert!(one.is_fully_replicated());
+    assert_eq!(one.shard_shape(&[3]).unwrap(), vec![3]);
+    assert!(one.check_compatible_aval(&[]).is_err());
+}
+
+#[test]
 fn sharding_impls_host_assignment_contracts_round_trip() {
     assert_eq!(strides_for_sizes(&[2, 3, 4]).unwrap(), [12, 4, 1]);
     let dims = unflatten_superdims(&[0, 1, 2, 3, 4, 5]).unwrap();
