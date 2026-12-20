@@ -28,3 +28,9 @@ fn experimental_package_and_mosaic_dialects_contracts_are_exported() {
         "arith"
     );
 }
+
+#[test]
+fn pallas_ops_package_markers_expose_gpu_and_tpu_modules() {
+    let _ = std::any::type_name::<jax::experimental::pallas::ops::gpu::attention_mgpu::TuningConfig>();
+    let _ = std::any::type_name::<jax::experimental::pallas::ops::tpu::flash_attention::BlockSizes>();
+}
