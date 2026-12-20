@@ -1,4 +1,4 @@
-//! Port of `jax/_src/random/prng.py` (PRNG key type and `split`).
+//! Port of `jax/_src/random/prng.py` (PRNG key type, `split` and `fold_in`).
 
 use super::threefry2x32::threefry_2x32;
 
@@ -14,5 +14,13 @@ impl PrngKey {
         (0..num)
             .map(|i| Self(threefry_2x32(self.0, [0, i as u32])))
             .collect()
+    }
+
+    /// Source `_threefry_fold_in`: `threefry_2x32(key, threefry_seed(data))`.
+    ///
+    /// `threefry_seed(data)` is `[data >> 32, data & 0xFFFFFFFF]`, so a scalar
+    /// `u32` folds in as the counter `[0, data]`.
+    pub fn fold_in(self, data: u32) -> Self {
+        Self(threefry_2x32(self.0, [0, data]))
     }
 }
