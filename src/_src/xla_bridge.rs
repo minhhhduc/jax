@@ -7,16 +7,23 @@
 //! via [`PjrtApiLoader::pin_for_process`] to avoid unsafe static C++
 //! destructor teardown during dynamic unload.
 
-use std::fmt;
 use std::collections::BTreeSet;
+use std::fmt;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use jaxlib::pjrt_client::{PjrtClient, PjrtClientError, PjrtDevice, create_pjrt_client};
 use jaxlib::pjrt_loader::{PjrtApiLoader, PjrtLoaderError};
-use jaxlib::pjrt_plugin::{PjrtNamedValueInput, PjrtPluginInitializeError, initialize_pjrt_plugin};
+use jaxlib::pjrt_plugin::{
+    PjrtNamedValueInput, PjrtNamedValueValue, PjrtPluginInitializeError, initialize_pjrt_plugin,
+};
+use serde_json::Value;
 
 /// Environment variable naming a real PJRT plugin library path (`.so`/`.dll`/`.dylib`).
 pub const PJRT_PLUGIN_PATH_ENV: &str = "JAX_PJRT_PLUGIN_PATH";
+
+/// Environment variable containing comma-separated PJRT plugin name/path pairs.
+pub const PJRT_NAMES_AND_LIBRARY_PATHS_ENV: &str = "PJRT_NAMES_AND_LIBRARY_PATHS";
 
 /// Errors raised while loading, initializing, or querying a PJRT backend.
 #[derive(Debug)]
@@ -30,6 +37,10 @@ pub enum XlaBridgeError {
         available: Vec<String>,
     },
     InvalidProcessIndex(i32),
+    InvalidPluginConfig {
+        path: PathBuf,
+        message: String,
+    },
 }
 
 impl fmt::Display for XlaBridgeError {
@@ -52,6 +63,13 @@ impl fmt::Display for XlaBridgeError {
             ),
             Self::InvalidProcessIndex(index) => {
                 write!(f, "Unknown process_index {index}")
+            }
+            Self::InvalidPluginConfig { path, message } => {
+                write!(
+                    f,
+                    "PJRT plugin config error in {}: {message}",
+                    path.display()
+                )
             }
         }
     }
@@ -77,8 +95,7 @@ impl From<PjrtClientError> for XlaBridgeError {
     }
 }
 
-const PLATFORM_ALIASES: [(&str, &str); 3] =
-    [("cuda", "gpu"), ("rocm", "gpu"), ("oneapi", "gpu")];
+const PLATFORM_ALIASES: [(&str, &str); 3] = [("cuda", "gpu"), ("rocm", "gpu"), ("oneapi", "gpu")];
 
 /// Parse the source mock GPU topology and return its slice/host count.
 pub fn get_num_nodes_from_gpu_topology(topology: &str) -> Result<usize, XlaBridgeError> {
@@ -122,11 +139,7 @@ pub fn expand_platform_alias(platform: &str) -> Vec<String> {
 
 /// Return the known platform set for the registered backend names.
 pub fn known_platforms(registered: &[String]) -> BTreeSet<String> {
-    let mut platforms = BTreeSet::from([
-        "cpu".to_owned(),
-        "tpu".to_owned(),
-        "proxy".to_owned(),
-    ]);
+    let mut platforms = BTreeSet::from(["cpu".to_owned(), "tpu".to_owned(), "proxy".to_owned()]);
     platforms.extend(registered.iter().cloned());
     for (platform, alias) in PLATFORM_ALIASES {
         platforms.insert(platform.to_owned());
@@ -158,6 +171,147 @@ pub fn canonicalize_platform(
         })
 }
 
+/// Parsed PJRT plugin configuration from the source JSON contract.
+#[derive(Clone, Debug)]
+pub struct PjrtPluginConfig {
+    pub library_path: PathBuf,
+    pub create_options: Vec<PjrtNamedValueInput>,
+}
+
+fn plugin_config_error(path: &Path, message: impl Into<String>) -> XlaBridgeError {
+    XlaBridgeError::InvalidPluginConfig {
+        path: path.to_owned(),
+        message: message.into(),
+    }
+}
+
+fn value_to_pjrt_option(
+    path: &Path,
+    name: &str,
+    value: &Value,
+) -> Result<PjrtNamedValueInput, XlaBridgeError> {
+    let converted = if let Some(value) = value.as_str() {
+        PjrtNamedValueValue::String(value.as_bytes().to_vec())
+    } else if let Some(value) = value.as_bool() {
+        PjrtNamedValueValue::Bool(value)
+    } else if let Some(value) = value.as_i64() {
+        PjrtNamedValueValue::Int64(value)
+    } else if let Some(value) = value.as_f64() {
+        PjrtNamedValueValue::Float(value as f32)
+    } else if let Some(values) = value.as_array() {
+        let mut integers = Vec::with_capacity(values.len());
+        for item in values {
+            let Some(item) = item.as_i64() else {
+                return Err(plugin_config_error(
+                    path,
+                    format!(
+                        "create_options['{name}'] must be a string, number, boolean, or list of integers"
+                    ),
+                ));
+            };
+            integers.push(item);
+        }
+        PjrtNamedValueValue::Int64List(integers)
+    } else {
+        return Err(plugin_config_error(
+            path,
+            format!("create_options['{name}'] has an unsupported JSON value"),
+        ));
+    };
+    Ok(PjrtNamedValueInput::new(
+        name.as_bytes().to_vec(),
+        converted,
+    ))
+}
+
+/// Parse a PJRT plugin configuration JSON document using the source's
+/// `library_path` and `create_options` fields.
+pub fn parse_pjrt_plugin_config(
+    path: impl AsRef<Path>,
+    json: &str,
+) -> Result<PjrtPluginConfig, XlaBridgeError> {
+    let path = path.as_ref();
+    let value: Value =
+        serde_json::from_str(json).map_err(|error| plugin_config_error(path, error.to_string()))?;
+    let object = value.as_object().ok_or_else(|| {
+        plugin_config_error(path, "PJRT plugin config must contain a JSON object")
+    })?;
+    let Some(library_path) = object.get("library_path").and_then(Value::as_str) else {
+        return Err(plugin_config_error(
+            path,
+            "PJRT plugin config file should contain \"library_path\" field.",
+        ));
+    };
+    let mut create_options = Vec::new();
+    if let Some(options) = object.get("create_options") {
+        let Some(options) = options.as_object() else {
+            return Err(plugin_config_error(
+                path,
+                "create_options must be a JSON object",
+            ));
+        };
+        for (name, value) in options {
+            create_options.push(value_to_pjrt_option(path, name, value)?);
+        }
+    }
+    Ok(PjrtPluginConfig {
+        library_path: PathBuf::from(library_path),
+        create_options,
+    })
+}
+
+/// Read and parse a PJRT plugin configuration JSON file.
+pub fn get_pjrt_plugin_config(path: impl AsRef<Path>) -> Result<PjrtPluginConfig, XlaBridgeError> {
+    let path = path.as_ref();
+    let json =
+        fs::read_to_string(path).map_err(|error| plugin_config_error(path, error.to_string()))?;
+    parse_pjrt_plugin_config(path, &json)
+}
+
+/// Parse `name:path` entries from `PJRT_NAMES_AND_LIBRARY_PATHS`.
+///
+/// Malformed entries are ignored, matching the source warning-and-continue
+/// behavior. The path separator is platform-native (`:` on Unix, `;` on Windows).
+pub fn parse_pjrt_plugin_names_and_library_paths(input: &str) -> Vec<(String, PathBuf)> {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let mut plugins = Vec::new();
+    for entry in input.split(',') {
+        let Some((name, path)) = entry.split_once(separator) else {
+            continue;
+        };
+        if name.is_empty() || path.is_empty() {
+            continue;
+        }
+        let plugin = (name.to_owned(), PathBuf::from(path));
+        if let Some(existing) = plugins
+            .iter_mut()
+            .find(|(registered, _)| registered == name)
+        {
+            *existing = plugin;
+        } else {
+            plugins.push(plugin);
+        }
+    }
+    // The source stores entries in a dict: duplicate names replace the value
+    // while retaining the first insertion position.
+    plugins
+}
+
+/// Resolve a plugin path entry, loading JSON options when the path ends in `.json`.
+pub fn resolve_pjrt_plugin_config(
+    path: impl AsRef<Path>,
+) -> Result<PjrtPluginConfig, XlaBridgeError> {
+    let path = path.as_ref();
+    if path.extension().and_then(|extension| extension.to_str()) == Some("json") {
+        get_pjrt_plugin_config(path)
+    } else {
+        Ok(PjrtPluginConfig {
+            library_path: path.to_owned(),
+            create_options: Vec::new(),
+        })
+    }
+}
+
 /// Owned handle keeping the PJRT API loader and its initialized client paired.
 ///
 /// The loader is pinned for the process lifetime on creation so dropping this
@@ -175,8 +329,31 @@ impl PjrtBackend {
     /// `path` must refer to a trusted PJRT C API plugin shared library whose
     /// exported `GetPjrtApi` table matches the compiled header ABI.
     pub unsafe fn load(path: impl AsRef<Path>) -> Result<Self, XlaBridgeError> {
-        let (loader, client) = unsafe { load_pjrt_backend(path, &[])? };
+        unsafe { Self::load_with_options(path, &[]) }
+    }
+
+    /// Load a plugin and create its client with validated PJRT name/value options.
+    ///
+    /// # Safety
+    ///
+    /// `path` must refer to a trusted PJRT C API plugin shared library whose
+    /// exported `GetPjrtApi` table matches the compiled header ABI.
+    pub unsafe fn load_with_options(
+        path: impl AsRef<Path>,
+        options: &[PjrtNamedValueInput],
+    ) -> Result<Self, XlaBridgeError> {
+        let (loader, client) = unsafe { load_pjrt_backend(path, options)? };
         Ok(Self { loader, client })
+    }
+
+    /// Load a plugin from the source JSON configuration contract.
+    ///
+    /// # Safety
+    ///
+    /// `config.library_path` must refer to a trusted PJRT C API plugin shared
+    /// library whose exported `GetPjrtApi` table matches the compiled header ABI.
+    pub unsafe fn load_config(config: &PjrtPluginConfig) -> Result<Self, XlaBridgeError> {
+        unsafe { Self::load_with_options(&config.library_path, &config.create_options) }
     }
 
     /// Return the backend platform name reported by the client (e.g. `"cpu"`).
