@@ -9,23 +9,26 @@ use jax::_src::sharding_impls::{
 use num_bigint::BigInt;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-struct FakeDevice(i64);
+struct FakeDevice {
+    id: i64,
+    local: bool,
+}
 
 impl MeshDevice for FakeDevice {
     fn id(&self) -> BigInt {
-        BigInt::from(self.0)
+        BigInt::from(self.id)
     }
     fn platform(&self) -> String {
         "cpu".to_owned()
     }
     fn process_index(&self) -> BigInt {
-        BigInt::from(0)
+        BigInt::from(if self.local { 0 } else { 1 })
     }
     fn device_kind(&self) -> String {
         "cpu".to_owned()
     }
     fn is_local(&self) -> bool {
-        true
+        self.local
     }
     fn num_cores(&self) -> Option<BigInt> {
         Some(BigInt::from(1))
@@ -48,7 +51,13 @@ fn single_device_sharding_reports_expected_metadata() {
 #[test]
 fn named_sharding_computes_shard_shape_and_validates_axes() {
     let devices =
-        MeshDevices::new(vec![2, 2], (0..4).map(FakeDevice).collect()).expect("dense grid");
+        MeshDevices::new(
+            vec![2, 2],
+            (0..4)
+                .map(|id| FakeDevice { id, local: true })
+                .collect(),
+        )
+        .expect("dense grid");
     let mesh = Mesh::new(devices, vec!["x".to_owned(), "y".to_owned()], None).unwrap();
 
     let spec = PartitionSpec::new(
@@ -69,6 +78,19 @@ fn named_sharding_computes_shard_shape_and_validates_axes() {
     let replicated = NamedSharding::new(mesh.clone(), replicated_spec, None).unwrap();
     assert!(replicated.is_fully_replicated());
     assert_eq!(replicated.shard_shape(&[8, 6]).unwrap(), vec![8, 6]);
+
+    let mixed_devices = MeshDevices::new(
+        vec![2],
+        vec![
+            FakeDevice { id: 0, local: true },
+            FakeDevice { id: 1, local: false },
+        ],
+    )
+    .unwrap();
+    let mixed_mesh = Mesh::new(mixed_devices, vec!["x".to_owned()], None).unwrap();
+    let mixed_spec = PartitionSpec::new(vec![], BTreeSet::new(), BTreeSet::new(), None).unwrap();
+    let mixed_sharding = NamedSharding::new(mixed_mesh, mixed_spec, None).unwrap();
+    assert!(!mixed_sharding.is_fully_addressable());
 
     let bad_spec = PartitionSpec::new(
         vec![PartitionInput::Axis("missing".to_owned())],

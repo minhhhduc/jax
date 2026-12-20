@@ -4,7 +4,7 @@
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
-use crate::_src::mesh::Mesh;
+use crate::_src::mesh::{Mesh, MeshDevice};
 use crate::_src::partition_spec::{Partition, PartitionSpec};
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
@@ -157,7 +157,7 @@ fn entry_axes(entry: &Partition) -> Vec<&str> {
     }
 }
 
-impl<D> Sharding for NamedSharding<D> {
+impl<D: MeshDevice> Sharding for NamedSharding<D> {
     fn num_devices(&self) -> usize {
         self.mesh.size()
     }
@@ -202,6 +202,6 @@ impl<D> Sharding for NamedSharding<D> {
     }
 
     fn is_fully_addressable(&self) -> bool {
-        self.mesh.size() > 0
+        self.mesh.local_devices().len() == self.mesh.size()
     }
 }
