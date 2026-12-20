@@ -3,6 +3,9 @@ use std::collections::BTreeSet;
 use jax::_src::mesh::{Mesh, MeshDevice, MeshDevices};
 use jax::_src::partition_spec::{PartitionInput, PartitionSpec};
 use jax::_src::sharding::{NamedSharding, Sharding, SingleDeviceSharding};
+use jax::_src::sharding_impls::{
+    _slice_as_tuple, explode_superdims, strides_for_sizes, unflatten_array, unflatten_superdims,
+};
 use num_bigint::BigInt;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -75,4 +78,22 @@ fn named_sharding_computes_shard_shape_and_validates_axes() {
     )
     .unwrap();
     assert!(NamedSharding::new(mesh, bad_spec, None).is_err());
+}
+
+#[test]
+fn sharding_impls_host_assignment_contracts_round_trip() {
+    assert_eq!(strides_for_sizes(&[2, 3, 4]).unwrap(), [12, 4, 1]);
+    let dims = unflatten_superdims(&[0, 1, 2, 3, 4, 5]).unwrap();
+    assert_eq!(dims, [(6, 1)]);
+    assert_eq!(explode_superdims(&[2, 3], &dims).unwrap(), [(2, 3), (3, 1)]);
+    assert_eq!(
+        unflatten_array(
+            &[("x".to_owned(), 2), ("y".to_owned(), 3)],
+            &[0, 1, 2, 3, 4, 5],
+        )
+        .unwrap(),
+        ["x", "y"]
+    );
+    assert_eq!(_slice_as_tuple(Some(1), Some(4), None).unwrap(), (Some(1), Some(4)));
+    assert!(_slice_as_tuple(Some(1), Some(4), Some(2)).is_err());
 }
