@@ -66,15 +66,20 @@ impl GpuAddressSpace {
 pub const WORKGROUP_NVPTX_ADDRESS_SPACE: usize = GpuAddressSpace::Workgroup.to_nvptx();
 
 /// Source `get_contiguous_strides`: row-major strides for `xs`.
-pub fn get_contiguous_strides(xs: &[usize]) -> Vec<usize> {
+pub fn get_contiguous_strides(xs: &[usize]) -> Result<Vec<usize>, CoreIrError> {
     let mut strides = Vec::with_capacity(xs.len());
     let mut stride = 1usize;
     for &dim in xs.iter().rev() {
         strides.push(stride);
-        stride *= dim;
+        stride = stride.checked_mul(dim).ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::OverflowError,
+                "contiguous stride exceeds host limits",
+            ))
+        })?;
     }
     strides.reverse();
-    strides
+    Ok(strides)
 }
 
 /// Source `dump_to_file_or_stdout`: writes `content` to `path/name` when `path`
