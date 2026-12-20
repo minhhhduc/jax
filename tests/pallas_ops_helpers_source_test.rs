@@ -736,6 +736,15 @@ fn pallas_batch4_mosaic_random_and_torch_helpers() {
 }
 
 #[test]
+fn pallas_mosaic_tpu_info_forwarding_shim() {
+    use jax::_src::pallas::mosaic::tpu_info::{chip_version_from_device_kind, ChipVersion, Tiling};
+
+    assert_eq!(chip_version_from_device_kind("TPU v5p"), Some(ChipVersion::TpuV5p));
+    assert_eq!(ChipVersion::TpuV5p.as_str(), "v5p");
+    assert_eq!(Tiling::Compact.shape(None), vec![8, 128]);
+}
+
+#[test]
 fn pallas_batch5_custom_fusion_ndloop_and_sc_core() {
     use jax::_src::pallas::fuser::custom_fusion_lib::{
         validate_custom_fusion_rules, PRIMITIVE_NAME,
