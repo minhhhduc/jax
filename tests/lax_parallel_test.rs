@@ -8,8 +8,9 @@ use jax::_src::core::{AbstractValueRef, CoreIrValue, ShapedArray, SourceError};
 use jax::_src::dtypes::DType;
 use jax::_src::host_array::{HostArray, HostStorage};
 use jax::_src::lax::parallel::{
-    AxisName, AxisSizes, allreduce_abstract_eval, pmax, pmean, pmin, psum, validate_collective_axes,
-    validate_reduce_axis_index_groups,
+    AxisName, AxisSizes, all_to_all_axes, allreduce_abstract_eval, check_unreduced_kind,
+    pbroadcast_dynamic_checks, pmax, pmean, pmin, precv_abstract_value, psum,
+    validate_collective_axes, validate_reduce_axis_index_groups,
 };
 use jax::_src::lax::lax;
 use num_bigint::BigInt;
@@ -182,4 +183,59 @@ fn fixed_reductions_match_the_reduce_op_shape_rule() {
     assert!(source_error(error)
         .message()
         .contains("reduction axes (2,) contains out-of-bounds indices for float32[2,3]."));
+}
+
+#[test]
+fn all_to_all_axis_rules_match_the_source() {
+    // Until-tiled: group size must equal the split dimension.
+    assert_eq!(
+        all_to_all_axes(&[4, 8], 0, 1, 4, "i", false).unwrap(),
+        (0, 2)
+    );
+    assert_eq!(
+        all_to_all_axes(&[4, 8], 1, 0, 8, "i", false).unwrap(),
+        (1, 0)
+    );
+    assert_eq!(
+        all_to_all_axes(&[4, 8], -2, -1, 4, "i", false).unwrap(),
+        (0, 2)
+    );
+    assert!(source_error(all_to_all_axes(&[4, 8], 0, 1, 2, "i", false).unwrap_err())
+        .message()
+        .contains("all_to_all requires the size of the mapped axis axis_name to equal x.shape[split_axis], but they are 2 and 4 respectively."));
+
+    // Tiled: the split dimension must divide the group size.
+    assert_eq!(
+        all_to_all_axes(&[8, 4], 0, 1, 4, "i", true).unwrap(),
+        (0, 1)
+    );
+    assert!(source_error(all_to_all_axes(&[6, 4], 0, 1, 4, "i", true).unwrap_err())
+        .message()
+        .contains("The size of all_to_all split_axis (6) has to be divisible by the size of the named axis i (4)"));
+    assert!(source_error(all_to_all_axes(&[6, 4], 2, 0, 4, "i", true).unwrap_err())
+        .message()
+        .contains("axis 2 is out of bounds for array of dimension 2"));
+}
+
+#[test]
+fn unreduced_kind_and_pbroadcast_precv_rules() {
+    assert!(check_unreduced_kind("pmean", "reduced", "reduced").is_ok());
+    assert!(source_error(check_unreduced_kind("pmean", "vary", "reduced").unwrap_err())
+        .message()
+        .contains(
+            "pmean cannot accept args with unreduced_kind=vary. Expected unreduced_kind=reduced"
+        ));
+
+    assert!(pbroadcast_dynamic_checks(DType::Int32, 0).is_ok());
+    assert!(source_error(pbroadcast_dynamic_checks(DType::Float32, 0).unwrap_err())
+        .message()
+        .contains("pbroadcast dynamic source must be an i32 array, got float32"));
+    assert!(source_error(pbroadcast_dynamic_checks(DType::Int32, 1).unwrap_err())
+        .message()
+        .contains("pbroadcast dynamic source must be a scalar"));
+
+    let recv = precv_abstract_value(&[3, 4], DType::Float32);
+    let comparison = recv.comparison().expect("shaped aval");
+    assert_eq!(comparison.shape, vec![BigInt::from(3), BigInt::from(4)]);
+    assert_eq!(comparison.dtype, DType::Float32);
 }
