@@ -41,4 +41,9 @@ fn pjit_pmap_frontend_contracts_validate_donation_and_axis_size() {
     assert_eq!(pmap.mapped_axis_size(4, None).unwrap(), 4);
     assert_eq!(pmap.mapped_axis_size(4, Some(8)).unwrap(), 8);
     assert!(pmap.mapped_axis_size(4, Some(0)).is_err());
+    assert_eq!(pmap.global_axis_size(4, 1, None).unwrap(), 4);
+    assert_eq!(pmap.global_axis_size(4, 2, None).unwrap(), 8);
+    assert_eq!(pmap.global_axis_size(4, 2, Some(16)).unwrap(), 16);
+    assert!(pmap.global_axis_size(4, 1, Some(8)).is_err());
+    assert!(pmap.global_axis_size(usize::MAX, 2, None).is_err());
 }
