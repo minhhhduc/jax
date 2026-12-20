@@ -147,6 +147,13 @@ fn pad_to_block_dimension_pads_with_uninitialized_values() {
 
     let error = pad_to_block_dimension(&value, &[2]).unwrap_err();
     assert!(source_error(error).message().contains("rank must match"));
+
+    let zero_block = pad_to_block_dimension(&value, &[0, 4]).unwrap_err();
+    assert!(matches!(
+        zero_block,
+        jax::_src::core::CoreIrError::Source(ref source)
+            if source.class() == jax::_src::core::SourceErrorClass::ZeroDivisionError
+    ));
 }
 
 struct EmptyCtxProvider;

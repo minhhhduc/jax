@@ -25,6 +25,10 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::NotImplementedError, message))
 }
@@ -174,8 +178,18 @@ pub fn pad_to_block_dimension(
     let padded_shape: Vec<usize> = shape
         .iter()
         .zip(block_shape.iter())
-        .map(|(&dim, &block)| dim.div_ceil(block) * block)
-        .collect();
+        .map(|(&dim, &block)| {
+            if block == 0 {
+                return Err(CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::ZeroDivisionError,
+                    "integer division or modulo by zero",
+                )));
+            }
+            dim.div_ceil(block)
+                .checked_mul(block)
+                .ok_or_else(|| overflow_error("padded block dimension exceeds usize"))
+        })
+        .collect::<Result<_, _>>()?;
     if padded_shape == shape {
         return Ok(value.clone());
     }
