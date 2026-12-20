@@ -142,6 +142,19 @@ fn forward_attr_preserves_provider_error_type_message_and_source() {
 }
 
 #[test]
+fn forward_attr_forwards_every_def_prefix_name() {
+    let wrapper = Wrapper {
+        fun: StoredFunction {
+            defjvp: BoundMethod("defjvp"),
+            ordinary: BoundMethod("ordinary"),
+        },
+    };
+
+    let error = custom_api_util::forward_attr(&wrapper, "default").unwrap_err();
+    assert!(matches!(error, AttributeLookupError::Provider(_)));
+}
+
+#[test]
 fn forward_attr_accepts_computed_bound_values_from_the_provider() {
     let wrapper = ComputedWrapper {
         fun: ComputedFunction,
