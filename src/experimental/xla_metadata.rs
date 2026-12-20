@@ -14,7 +14,7 @@ pub fn fuse_limit() -> XlaMetadataGuard {
 
 /// Exact translation of `_must_fuse_kwargs`.
 pub fn must_fuse_kwargs(
-    identifier: &str,
+    identifier: impl ToString,
     buffering_level: Option<i64>,
     kernel_window_bounds: Option<&[i64]>,
     output_window_bounds: Option<&[i64]>,
@@ -32,7 +32,7 @@ pub fn must_fuse_kwargs(
         )));
     }
     let mut kwargs = BTreeMap::new();
-    kwargs.insert("MUST_FUSE".to_owned(), identifier.to_owned());
+    kwargs.insert("MUST_FUSE".to_owned(), identifier.to_string());
     if let Some(level) = buffering_level {
         kwargs.insert("buffering_level".to_owned(), level.to_string());
     }
@@ -63,7 +63,7 @@ pub fn must_fuse_kwargs(
 
 /// Apply `must_fuse` metadata for the duration of a Rust closure.
 pub fn with_must_fuse<R>(
-    identifier: &str,
+    identifier: impl ToString,
     buffering_level: Option<i64>,
     kernel_window_bounds: Option<&[i64]>,
     output_window_bounds: Option<&[i64]>,
