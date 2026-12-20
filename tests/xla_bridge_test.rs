@@ -99,6 +99,23 @@ fn plugin_config_file_preserves_missing_library_path_error() {
 }
 
 #[test]
+fn plugin_config_rejects_numeric_values_not_representable_by_pjrt() {
+    let integer = parse_pjrt_plugin_config(
+        "plugin.json",
+        r#"{"library_path":"/root/cpu.so","create_options":{"too_large":18446744073709551615}}"#,
+    )
+    .unwrap_err();
+    assert!(integer.to_string().contains("integer must fit in int64"));
+
+    let float = parse_pjrt_plugin_config(
+        "plugin.json",
+        r#"{"library_path":"/root/cpu.so","create_options":{"too_large":1e100}}"#,
+    )
+    .unwrap_err();
+    assert!(float.to_string().contains("float must fit in float32"));
+}
+
+#[test]
 fn optional_live_plugin_initializes_and_reports_devices() {
     if std::env::var_os(PJRT_PLUGIN_PATH_ENV).is_none() {
         return;

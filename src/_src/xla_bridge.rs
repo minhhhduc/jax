@@ -194,10 +194,30 @@ fn value_to_pjrt_option(
         PjrtNamedValueValue::String(value.as_bytes().to_vec())
     } else if let Some(value) = value.as_bool() {
         PjrtNamedValueValue::Bool(value)
-    } else if let Some(value) = value.as_i64() {
-        PjrtNamedValueValue::Int64(value)
-    } else if let Some(value) = value.as_f64() {
-        PjrtNamedValueValue::Float(value as f32)
+    } else if let Some(number) = value.as_number() {
+        if let Some(value) = number.as_i64() {
+            PjrtNamedValueValue::Int64(value)
+        } else if number.is_u64() {
+            return Err(plugin_config_error(
+                path,
+                format!("create_options['{name}'] integer must fit in int64"),
+            ));
+        } else {
+            let value = number.as_f64().ok_or_else(|| {
+                plugin_config_error(
+                    path,
+                    format!("create_options['{name}'] has an unsupported JSON number"),
+                )
+            })?;
+            let value = value as f32;
+            if !value.is_finite() {
+                return Err(plugin_config_error(
+                    path,
+                    format!("create_options['{name}'] float must fit in float32"),
+                ));
+            }
+            PjrtNamedValueValue::Float(value)
+        }
     } else if let Some(values) = value.as_array() {
         let mut integers = Vec::with_capacity(values.len());
         for item in values {
