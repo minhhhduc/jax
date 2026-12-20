@@ -50,3 +50,28 @@ pub fn validate_jaxpr_for_custom_evaluate(
     }
     Ok(())
 }
+
+use crate::_src::core::{CoreIrValue, JaxprError, JaxprEvalProvider};
+
+/// Source `_custom_evaluate_jaxpr`: validate the fuser constraints, then
+/// evaluate the jaxpr equation by equation through `provider`.
+pub fn custom_evaluate_jaxpr(
+    settings: CustomEvaluateSettings,
+    jaxpr: &Jaxpr,
+    consts: &[CoreIrValue],
+    args: &[CoreIrValue],
+    provider: &mut dyn JaxprEvalProvider,
+) -> Result<Vec<CoreIrValue>, JaxprError> {
+    validate_jaxpr_for_custom_evaluate(settings, jaxpr).map_err(JaxprError::Core)?;
+    crate::_src::core::eval_jaxpr(jaxpr, consts, args, true, provider)
+}
+
+/// Source `evaluate`: traces `f` and re-binds its jaxpr equation by equation.
+///
+/// Provider boundary: needs the `fuser_utils.make_jaxpr` tracing entry point.
+pub fn evaluate_boundary() -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        "evaluate needs fuser_utils.make_jaxpr tracing and pytree flattening",
+    ))
+}
