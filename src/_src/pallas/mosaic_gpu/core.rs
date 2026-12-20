@@ -739,3 +739,395 @@ pub fn commute_transpose_indexer_boundary() -> CoreIrError {
         operation: "mosaic_gpu.commute_transpose_indexer (NDIndexer)",
     }
 }
+
+/// Source `OOBFillMode`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum OOBFillMode {
+    /// Undefined behavior for out-of-bounds accesses.
+    Undefined,
+    /// Promises accesses stay in bounds.
+    PromiseInBounds,
+    /// Fills out-of-bounds accesses with zeros.
+    Zeros,
+}
+
+/// Source `SwizzleTransform`: requires the trailing dimension to match the
+/// swizzle width in elements.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct SwizzleTransform {
+    /// Swizzle width in bytes (32, 64, or 128).
+    pub swizzle: usize,
+}
+
+impl SwizzleTransform {
+    /// Source `__post_init__`.
+    pub fn new(swizzle: usize) -> Result<Self, CoreIrError> {
+        if !matches!(swizzle, 32 | 64 | 128) {
+            return Err(value_error(format!(
+                "Swizzle {swizzle} is not supported. Only 32, 64 and 128 are accepted."
+            )));
+        }
+        Ok(Self { swizzle })
+    }
+
+    /// Source `UnswizzleRef.swizzle_elems`.
+    pub fn swizzle_elems(swizzle: usize, dtype: DType) -> Result<usize, CoreIrError> {
+        let bits = usize::from(itemsize_bits(dtype).map_err(|error| value_error(error.to_string()))?);
+        Ok((swizzle * 8) / bits)
+    }
+}
+
+impl Transform for SwizzleTransform {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        let Some(shape) = shape_as_usizes(x) else {
+            return Err(CoreIrError::UnsupportedProvider {
+                operation: "SwizzleTransform.transform_type on a ref aval",
+            });
+        };
+        let comparison = x.comparison().expect("shaped aval");
+        let swizzle_elems = Self::swizzle_elems(self.swizzle, comparison.dtype)?;
+        if shape.last() != Some(&swizzle_elems) {
+            return Err(value_error(format!(
+                "Swizzle {} requires the trailing dimension to be of size {swizzle_elems}, but got shape: {shape:?}",
+                self.swizzle
+            )));
+        }
+        Ok(x.clone())
+    }
+
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Ok(Box::new(UnswizzleRef {
+            swizzle: self.swizzle,
+        }))
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text(format!("{{swizzle({})}}", self.swizzle), None, None, None)
+    }
+}
+
+/// Source `UnswizzleRef`: the inverse of [`SwizzleTransform`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UnswizzleRef {
+    /// Swizzle width in bytes.
+    pub swizzle: usize,
+}
+
+impl UnswizzleRef {
+    /// Source `swizzle_elems`.
+    pub fn swizzle_elems(&self, dtype: DType) -> Result<usize, CoreIrError> {
+        SwizzleTransform::swizzle_elems(self.swizzle, dtype)
+    }
+
+    /// Source `commute_transpose`: the swizzled dimension must stay last.
+    pub fn commute_transpose(
+        &self,
+        transpose: &TransposeTransform,
+    ) -> Result<TransposeTransform, CoreIrError> {
+        let perm = &transpose.permutation;
+        if perm.last() != Some(&(perm.len() - 1)) {
+            return Err(value_error("Can't transpose the swizzled dimension."));
+        }
+        Ok(transpose.clone())
+    }
+
+    /// Source `commute_reshape`.
+    pub fn commute_reshape(
+        &self,
+        aval: &AbstractValueRef,
+        transform: &crate::_src::state::types::ReshapeTransform,
+    ) -> Result<crate::_src::state::types::ReshapeTransform, CoreIrError> {
+        let comparison = aval
+            .comparison()
+            .ok_or_else(|| value_error("commute_reshape needs a shaped aval"))?;
+        let swizzle_elems = self.swizzle_elems(comparison.dtype)?;
+        let last = comparison
+            .shape
+            .last()
+            .map(|dim| usize::try_from(dim.clone()).unwrap_or(0))
+            .unwrap_or(0);
+        if last != swizzle_elems {
+            return Err(value_error(format!(
+                "Reshape shape {:?} is not divisible by swizzle elements {swizzle_elems}",
+                comparison.shape
+            )));
+        }
+        Ok(transform.clone())
+    }
+}
+
+impl Transform for UnswizzleRef {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(x.clone())
+    }
+
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Ok(Box::new(SwizzleTransform {
+            swizzle: self.swizzle,
+        }))
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text(
+            format!("{{unswizzle({})}}", self.swizzle),
+            None,
+            None,
+            None,
+        )
+    }
+}
+
+/// Source `CollapseLeadingBatchDimensionsTransform`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct CollapseLeadingBatchDimensionsTransform;
+
+impl Transform for CollapseLeadingBatchDimensionsTransform {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        let Some(shape) = shape_as_usizes(x) else {
+            return Err(CoreIrError::UnsupportedProvider {
+                operation: "CollapseLeadingBatchDimensionsTransform (ref aval)",
+            });
+        };
+        if shape.len() < 2 {
+            return Err(value_error(format!("Unsupported ndim: {}", shape.len())));
+        }
+        let batch_size = shape[..shape.len() - 2].iter().product::<usize>();
+        let new_shape = vec![
+            num_bigint::BigInt::from(shape[shape.len() - 2]),
+            num_bigint::BigInt::from(batch_size * shape[shape.len() - 1]),
+        ];
+        Ok(reshape(x, new_shape))
+    }
+
+    fn undo(&self, x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        let Some(shape) = shape_as_usizes(x) else {
+            return Err(CoreIrError::UnsupportedProvider {
+                operation: "CollapseLeadingBatchDimensionsTransform.undo (ref aval)",
+            });
+        };
+        Ok(Box::new(ExpandLeadingBatchDimensionsTransform {
+            batch_shape: shape[..shape.len().saturating_sub(2)].to_vec(),
+        }))
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text("{collapse_leading_batch}", None, None, None)
+    }
+}
+
+/// Source `ExpandLeadingBatchDimensionsTransform`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExpandLeadingBatchDimensionsTransform {
+    /// The leading batch shape to restore.
+    pub batch_shape: Vec<usize>,
+}
+
+impl Transform for ExpandLeadingBatchDimensionsTransform {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        let Some(shape) = shape_as_usizes(x) else {
+            return Err(CoreIrError::UnsupportedProvider {
+                operation: "ExpandLeadingBatchDimensionsTransform (ref aval)",
+            });
+        };
+        if shape.len() != 2 {
+            return Err(value_error(format!("Unsupported shape: {shape:?}")));
+        }
+        let batch_size = self.batch_shape.iter().product::<usize>();
+        if shape[1] % batch_size != 0 {
+            return Err(value_error(format!(
+                "Second dimension {} must be divisible by batch_size {batch_size}",
+                shape[1]
+            )));
+        }
+        let mut new_shape: Vec<num_bigint::BigInt> = self
+            .batch_shape
+            .iter()
+            .map(|&dim| num_bigint::BigInt::from(dim))
+            .collect();
+        new_shape.push(num_bigint::BigInt::from(shape[0]));
+        new_shape.push(num_bigint::BigInt::from(shape[1] / batch_size));
+        Ok(reshape(x, new_shape))
+    }
+
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Ok(Box::new(CollapseLeadingBatchDimensionsTransform))
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text("{expand_leading_batch}", None, None, None)
+    }
+}
+
+/// Source `IdentityTransform`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct IdentityTransform;
+
+impl Transform for IdentityTransform {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(x.clone())
+    }
+
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Ok(Box::new(IdentityTransform))
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text("{identity}", None, None, None)
+    }
+}
+
+/// Source `BarrierType` metadata (its extended dtype is not representable).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BarrierType {
+    /// Number of arrivals.
+    pub num_arrivals: usize,
+    /// Whether the barrier orders TensorCore operations.
+    pub orders_tensor_core: bool,
+}
+
+impl BarrierType {
+    /// Source dtype name.
+    pub const fn name(&self) -> &'static str {
+        "barrier"
+    }
+}
+
+/// Source `ClusterBarrierType` metadata.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClusterBarrierType {
+    /// Collective axes (axis name or tuple of names per entry).
+    pub collective_axes: Vec<Vec<String>>,
+    /// Number of arrivals.
+    pub num_arrivals: usize,
+    /// Whether the barrier orders TensorCore operations.
+    pub orders_tensor_core: bool,
+    /// Whether the leader tracks the barrier.
+    pub leader_tracked: bool,
+}
+
+impl ClusterBarrierType {
+    /// Source dtype name.
+    pub const fn name(&self) -> &'static str {
+        "cluster_barrier"
+    }
+}
+
+/// Source `Barrier`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Barrier {
+    /// Number of arrivals.
+    pub num_arrivals: usize,
+    /// Shape of the barrier array.
+    pub num_barriers: Vec<usize>,
+    /// Whether the barrier orders TensorCore operations.
+    pub orders_tensor_core: bool,
+}
+
+impl Default for Barrier {
+    fn default() -> Self {
+        Self {
+            num_arrivals: 1,
+            num_barriers: Vec::new(),
+            orders_tensor_core: false,
+        }
+    }
+}
+
+impl Barrier {
+    /// Source `__post_init__`.
+    pub fn new(
+        num_arrivals: usize,
+        num_barriers: Vec<usize>,
+        orders_tensor_core: bool,
+    ) -> Result<Self, CoreIrError> {
+        if num_arrivals < 1 {
+            return Err(value_error(format!(
+                "Num arrivals must be at least 1, but got {num_arrivals}"
+            )));
+        }
+        Ok(Self {
+            num_arrivals,
+            num_barriers,
+            orders_tensor_core,
+        })
+    }
+
+    /// Source `get_array_aval`.
+    pub fn get_array_aval(&self) -> CoreIrError {
+        value_error("Barriers are not arrays")
+    }
+
+    /// Source `get_ref_aval`: needs an extended barrier dtype.
+    pub fn get_ref_aval(&self) -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "mosaic_gpu.Barrier.get_ref_aval (extended barrier dtype)",
+        }
+    }
+}
+
+/// Source `ClusterBarrier`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ClusterBarrier {
+    /// Collective axes.
+    pub collective_axes: Vec<Vec<String>>,
+    /// Shape of the barrier array.
+    pub num_barriers: Vec<usize>,
+    /// Number of arrivals.
+    pub num_arrivals: usize,
+    /// Whether the barrier orders TensorCore operations.
+    pub orders_tensor_core: bool,
+    /// Whether the leader tracks the barrier.
+    pub leader_tracked: bool,
+}
+
+impl ClusterBarrier {
+    /// Source `__post_init__`.
+    pub fn new(
+        collective_axes: Vec<Vec<String>>,
+        num_barriers: Vec<usize>,
+        num_arrivals: usize,
+        orders_tensor_core: bool,
+        leader_tracked: bool,
+    ) -> Result<Self, CoreIrError> {
+        if num_arrivals < 1 {
+            return Err(value_error(format!(
+                "Num arrivals must be at least 1, but got {num_arrivals}"
+            )));
+        }
+        Ok(Self {
+            collective_axes,
+            num_barriers,
+            num_arrivals,
+            orders_tensor_core,
+            leader_tracked,
+        })
+    }
+
+    /// Source `get_array_aval`.
+    pub fn get_array_aval(&self) -> CoreIrError {
+        value_error("Cluster barriers are not arrays")
+    }
+
+    /// Source `get_ref_aval`: needs an extended barrier dtype.
+    pub fn get_ref_aval(&self) -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "mosaic_gpu.ClusterBarrier.get_ref_aval (extended barrier dtype)",
+        }
+    }
+}
+
+/// Source GPU `BlockSpec.to_block_mapping` validation.
+pub fn validate_gpu_block_spec(
+    has_collective_axes: bool,
+    transforms: usize,
+) -> Result<(), CoreIrError> {
+    if has_collective_axes {
+        return Err(value_error(
+            "collective_axes is not supported in pallas_call. Use plgpu.kernel with plgpu.emit_pipeline_warp_specialized instead.",
+        ));
+    }
+    if transforms != 0 {
+        return Err(assertion_error("assert not self.transforms"));
+    }
+    Ok(())
+}
