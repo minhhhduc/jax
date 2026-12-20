@@ -180,6 +180,9 @@ impl TMEM {
                 operation: "mosaic_gpu.core.TMEM layout type check (tcgen05)",
             });
         }
+        if packing == Some(0) {
+            return Err(zero_division_error());
+        }
         Ok(Self {
             shape,
             dtype,
@@ -388,11 +391,16 @@ pub fn launch_checks(
         if cluster.len() != 3 {
             return Err(value_error(format!("Clusters must be 3D. Got: {cluster:?}")));
         }
+        if grid.len() != 3 {
+            return Err(value_error(format!(
+                "Grid must be 3D when clusters are specified. Got: {grid:?}"
+            )));
+        }
         for (index, (&grid_size, &cluster_size)) in
             grid.iter().zip(cluster).enumerate()
         {
             if cluster_size == 0 {
-                return Err(zero_division_error());
+                return Err(value_error("Cluster dimensions must be positive"));
             }
             if !grid_size.is_multiple_of(cluster_size) {
                 let axis = ["x", "y", "z"][index.min(2)];

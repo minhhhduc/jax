@@ -2734,6 +2734,67 @@ fn mosaic_gpu_profiler_spec() {
 }
 
 #[test]
+fn mosaic_gpu_core_constraints_profiler_contracts() {
+    use jax::_src::core::{CoreIrError, SourceErrorClass};
+    use jax::_src::dtypes::DType;
+    use jax::experimental::mosaic::gpu::constraints::SmemTransforms;
+    use jax::experimental::mosaic::gpu::core::{
+        SmemTree, TMEM, launch_checks, smem_tree_size,
+    };
+    use jax::experimental::mosaic::gpu::profiler::{ProfilerSpec, ThreadSubset};
+
+    fn source_error(error: CoreIrError) -> jax::_src::core::SourceError {
+        match error {
+            CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+
+    assert!(SmemTransforms::new(Some(vec![4, 8]), Some(128)).is_ok());
+    assert!(SmemTransforms::new(None, Some(16)).is_err());
+
+    assert_eq!(
+        source_error(TMEM::new((128, 16), DType::Int32, None, false, Some(0)).unwrap_err())
+            .class(),
+        SourceErrorClass::ZeroDivisionError
+    );
+    assert_eq!(
+        source_error(
+            smem_tree_size(&SmemTree::Buffer {
+                shape: vec![usize::MAX, 2],
+                dtype: DType::Float32,
+            })
+            .unwrap_err()
+        )
+        .class(),
+        SourceErrorClass::OverflowError
+    );
+
+    let overflowing = ProfilerSpec::new(usize::MAX, "/tmp/trace", ThreadSubset::Warp, false);
+    assert_eq!(
+        source_error(overflowing.num_traces(&[1], &[usize::MAX, 2]).unwrap_err()).class(),
+        SourceErrorClass::OverflowError
+    );
+    assert_eq!(
+        source_error(
+            launch_checks(
+                false,
+                false,
+                0,
+                0,
+                &[1],
+                usize::MAX,
+                &[1, 1],
+                &[2, 1, 1],
+            )
+            .unwrap_err(),
+        )
+        .class(),
+        SourceErrorClass::ValueError
+    );
+}
+
+#[test]
 fn mosaic_gpu_utils_pure() {
     use jax::experimental::mosaic::gpu::utils::{
         GpuAddressSpace, WORKGROUP_NVPTX_ADDRESS_SPACE, get_contiguous_strides,
