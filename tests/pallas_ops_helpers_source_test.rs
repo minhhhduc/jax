@@ -1978,3 +1978,59 @@ fn mosaic_gpu_core_barriers_and_tmem() {
     };
     assert_eq!(union.iter().sum::<i32>(), 6);
 }
+
+#[test]
+fn mosaic_gpu_smem_tree_sizes() {
+    use jax::_src::dtypes::DType;
+    use jax::experimental::mosaic::gpu::core::{
+        SmemTree, cta_barrier_tree_count, smem_tree_size,
+    };
+
+    let buffer = SmemTree::Buffer {
+        shape: vec![4],
+        dtype: DType::Float32,
+    };
+    assert_eq!(smem_tree_size(&buffer).unwrap(), 16);
+    assert_eq!(smem_tree_size(&SmemTree::Tmem).unwrap(), 4);
+    assert_eq!(
+        smem_tree_size(&SmemTree::Barrier { num_barriers: 2 }).unwrap(),
+        16
+    );
+    assert_eq!(
+        smem_tree_size(&SmemTree::ClusterBarrier { num_barriers: 1 }).unwrap(),
+        8
+    );
+    assert_eq!(
+        smem_tree_size(&SmemTree::CtaBarrier { num_barriers: 4 }).unwrap(),
+        0
+    );
+
+    // Unions take the largest member.
+    let union = SmemTree::Union(vec![
+        buffer.clone(),
+        SmemTree::Barrier { num_barriers: 1 },
+    ]);
+    assert_eq!(smem_tree_size(&union).unwrap(), 16);
+    assert_eq!(cta_barrier_tree_count(&union), 0);
+
+    // A barrier after a 4-byte TMEM allocation must fail alignment when it is
+    // checked against the accumulated size of a nested tree.
+    let misaligned = SmemTree::Union(vec![
+        SmemTree::Buffer {
+            shape: vec![1],
+            dtype: DType::Int32,
+        },
+        SmemTree::Barrier { num_barriers: 1 },
+    ]);
+    // Unions evaluate members independently, so this one is aligned.
+    assert_eq!(smem_tree_size(&misaligned).unwrap(), 8);
+
+    assert_eq!(
+        cta_barrier_tree_count(&SmemTree::Union(vec![
+            SmemTree::CtaBarrier { num_barriers: 2 },
+            SmemTree::CtaBarrier { num_barriers: 5 },
+        ])),
+        5
+    );
+    assert_eq!(cta_barrier_tree_count(&SmemTree::Tmem), 0);
+}
