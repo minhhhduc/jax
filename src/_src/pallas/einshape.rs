@@ -9,6 +9,10 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
 /// Source `SplitDims`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SplitDims {
@@ -72,6 +76,53 @@ impl Transform {
             Self::Transpose(t) => t.transform_shape(shape),
         }
     }
+
+    pub fn try_transform_shape(&self, shape: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        match self {
+            Self::Split(split) => {
+                if split.index >= shape.len() {
+                    return Err(value_error(format!(
+                        "SplitDims index {} is out of bounds for shape {:?}",
+                        split.index, shape
+                    )));
+                }
+                Ok(split.transform_shape(shape))
+            }
+            Self::Merge(merge) => {
+                let end = merge.index.checked_add(merge.count).ok_or_else(|| {
+                    overflow_error("MergeDims index and count overflowed the shape rank")
+                })?;
+                if merge.count == 0 || end > shape.len() {
+                    return Err(value_error(format!(
+                        "MergeDims ({}, {}) is out of bounds for shape {:?}",
+                        merge.index, merge.count, shape
+                    )));
+                }
+                let merged = shape[merge.index..end]
+                    .iter()
+                    .try_fold(1usize, |product, &dim| product.checked_mul(dim))
+                    .ok_or_else(|| overflow_error("einshape merged dimension exceeds usize"))?;
+                let mut out = Vec::with_capacity(shape.len() + 1 - merge.count);
+                out.extend_from_slice(&shape[..merge.index]);
+                out.push(merged);
+                out.extend_from_slice(&shape[end..]);
+                Ok(out)
+            }
+            Self::Transpose(transpose) => {
+                let mut out = Vec::with_capacity(transpose.permutation.len());
+                for &index in &transpose.permutation {
+                    let Some(&dim) = shape.get(index) else {
+                        return Err(value_error(format!(
+                            "Transpose index {index} is out of bounds for shape {:?}",
+                            shape
+                        )));
+                    };
+                    out.push(dim);
+                }
+                Ok(out)
+            }
+        }
+    }
 }
 
 /// Validates an `"lhs->rhs"` einshape specification contains both sides.
@@ -130,6 +181,13 @@ pub fn get_einshape_dims(
     shape: &[usize],
     sizes: &BTreeMap<char, usize>,
 ) -> Result<BTreeMap<char, usize>, CoreIrError> {
+    if parsed_side.len() != shape.len() {
+        return Err(value_error(format!(
+            "Einshape side has {} groups but input has {} dims",
+            parsed_side.len(),
+            shape.len()
+        )));
+    }
     let mut dim_sizes = BTreeMap::new();
     for (i, group) in parsed_side.iter().enumerate() {
         let shape_val = shape[i];
@@ -149,9 +207,13 @@ pub fn get_einshape_dims(
             for &name in group {
                 if let Some(&sz) = sizes.get(&name) {
                     dim_sizes.insert(name, sz);
-                    known_product *= sz;
+                    known_product = known_product
+                        .checked_mul(sz)
+                        .ok_or_else(|| overflow_error("einshape split dimension exceeds usize"))?;
                 } else if let Some(&sz) = dim_sizes.get(&name) {
-                    known_product *= sz;
+                    known_product = known_product
+                        .checked_mul(sz)
+                        .ok_or_else(|| overflow_error("einshape split dimension exceeds usize"))?;
                 } else {
                     unknown.push(name);
                 }
@@ -317,12 +379,14 @@ pub fn einshape(
     for transform in transforms {
         match transform {
             Transform::Split(split) => {
-                let new_shape = split.transform_shape(&host_shape(&value)?);
+                let new_shape =
+                    Transform::Split(split).try_transform_shape(&host_shape(&value)?)?;
                 let sizes: Vec<isize> = new_shape.iter().map(|&dim| dim as isize).collect();
                 value = crate::_src::lax::lax::reshape(&value, &sizes)?;
             }
             Transform::Merge(merge) => {
-                let new_shape = merge.transform_shape(&host_shape(&value)?);
+                let new_shape =
+                    Transform::Merge(merge).try_transform_shape(&host_shape(&value)?)?;
                 let sizes: Vec<isize> = new_shape.iter().map(|&dim| dim as isize).collect();
                 value = crate::_src::lax::lax::reshape(&value, &sizes)?;
             }
@@ -346,12 +410,18 @@ pub fn einshape_lo_abstract_eval(
     let input_shape: Vec<usize> = comparison
         .shape
         .iter()
-        .map(|dim| dim.to_string().parse::<usize>().unwrap_or(0))
-        .collect();
+        .map(|dim| {
+            dim.to_string().parse::<usize>().map_err(|_| {
+                value_error(format!(
+                    "einshape_lo requires concrete usize dimensions, got {dim}"
+                ))
+            })
+        })
+        .collect::<Result<_, _>>()?;
     let transforms = get_einshape_transforms(equation, &input_shape, sizes)?;
     let mut shape = input_shape;
     for transform in &transforms {
-        shape = transform.transform_shape(&shape);
+        shape = transform.try_transform_shape(&shape)?;
     }
     Ok(crate::_src::core::AbstractValueRef::new(
         crate::_src::core::ShapedArray::new(
