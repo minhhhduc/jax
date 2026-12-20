@@ -30,6 +30,13 @@ fn overflow_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
 }
 
+fn zero_division_error() -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::ZeroDivisionError,
+        "integer division or modulo by zero",
+    ))
+}
+
 /// Source `Union`: an iteration order over heterogeneous members.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Union<T> {
@@ -317,7 +324,7 @@ pub fn tmem_dialect_alloc_ncols(
     packing: usize,
 ) -> Result<usize, CoreIrError> {
     if packing == 0 {
-        return Err(value_error("division by zero"));
+        return Err(zero_division_error());
     }
     Ok(shape.1 / packing)
 }
@@ -385,7 +392,7 @@ pub fn launch_checks(
             grid.iter().zip(cluster).enumerate()
         {
             if cluster_size == 0 {
-                return Err(value_error("Cluster dimensions must be positive"));
+                return Err(zero_division_error());
             }
             if !grid_size.is_multiple_of(cluster_size) {
                 let axis = ["x", "y", "z"][index.min(2)];

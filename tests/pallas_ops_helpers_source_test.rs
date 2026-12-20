@@ -2308,7 +2308,7 @@ fn mosaic_gpu_smem_tree_sizes() {
 
 #[test]
 fn mosaic_gpu_launch_and_multihost_checks() {
-    use jax::_src::core::CoreIrError;
+    use jax::_src::core::{CoreIrError, SourceErrorClass};
     use jax::experimental::mosaic::gpu::core::{
         is_known_multihost_mesh, launch_checks, tmem_dialect_alloc_ncols,
     };
@@ -2328,7 +2328,10 @@ fn mosaic_gpu_launch_and_multihost_checks() {
     assert!(is_known_multihost_mesh(Some(&[(0, 0, 0), (0, 0, 1)])));
 
     assert_eq!(tmem_dialect_alloc_ncols((128, 16), 2).unwrap(), 8);
-    assert!(tmem_dialect_alloc_ncols((128, 16), 0).is_err());
+    assert_eq!(
+        source_error(tmem_dialect_alloc_ncols((128, 16), 0).unwrap_err()).class(),
+        SourceErrorClass::ZeroDivisionError
+    );
 
     // No profiler: user bytes pass through.
     assert_eq!(
@@ -2367,6 +2370,13 @@ fn mosaic_gpu_launch_and_multihost_checks() {
     )
     .message()
     .contains("Grid dimension x must be divisible by cluster dimension: 4 % 3 != 0"));
+    assert_eq!(
+        source_error(
+            launch_checks(false, false, 0, 0, &[1], 1, &[1, 1, 1], &[0, 1, 1]).unwrap_err()
+        )
+        .class(),
+        SourceErrorClass::ZeroDivisionError
+    );
 }
 
 #[test]
