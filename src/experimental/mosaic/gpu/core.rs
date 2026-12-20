@@ -191,3 +191,84 @@ pub fn is_single_process_multi_device_topology() -> CoreIrError {
         operation: "mosaic_gpu.is_single_process_multi_device_topology (devices)",
     }
 }
+
+/// A shared-memory allocation tree used by the size/count helpers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SmemTree {
+    /// A union of alternative allocations (the largest member is used).
+    Union(Vec<SmemTree>),
+    /// A barrier allocation.
+    Barrier {
+        /// Number of barriers.
+        num_barriers: usize,
+    },
+    /// A cluster-barrier allocation.
+    ClusterBarrier {
+        /// Number of barriers.
+        num_barriers: usize,
+    },
+    /// A CTA-barrier allocation (no shared-memory bytes).
+    CtaBarrier {
+        /// Number of barriers.
+        num_barriers: usize,
+    },
+    /// A TMEM allocation (4 bytes for the address).
+    Tmem,
+    /// A shared-memory buffer.
+    Buffer {
+        /// The buffer shape.
+        shape: Vec<usize>,
+        /// The buffer dtype.
+        dtype: DType,
+    },
+}
+
+/// Source `_smem_tree_size`.
+pub fn smem_tree_size(tree: &SmemTree) -> Result<usize, CoreIrError> {
+    smem_tree_size_with(tree, 0)
+}
+
+fn smem_tree_size_with(
+    tree: &SmemTree,
+    current: usize,
+) -> Result<usize, CoreIrError> {
+    match tree {
+        SmemTree::Union(members) => {
+            let mut best = 0usize;
+            for member in members {
+                best = best.max(smem_tree_size(member)?);
+            }
+            Ok(current + best)
+        }
+        SmemTree::Barrier { num_barriers } | SmemTree::ClusterBarrier { num_barriers } => {
+            if current % crate::experimental::mosaic::gpu::utils::MBARRIER_BYTES != 0 {
+                return Err(CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::NotImplementedError,
+                    format!(
+                        "Misaligned barrier allocation. Expected smem size ({current} bytes) to be divisible by the size of the barrier: {} bytes.",
+                        crate::experimental::mosaic::gpu::utils::MBARRIER_BYTES
+                    ),
+                )));
+            }
+            Ok(current + num_barriers * crate::experimental::mosaic::gpu::utils::MBARRIER_BYTES)
+        }
+        SmemTree::CtaBarrier { .. } => Ok(current),
+        SmemTree::Tmem => Ok(current + 4),
+        SmemTree::Buffer { shape, dtype } => {
+            Ok(current + count_buffer_bytes(shape, *dtype)?)
+        }
+    }
+}
+
+/// Source `_cta_barrier_tree_count`.
+pub fn cta_barrier_tree_count(tree: &SmemTree) -> usize {
+    match tree {
+        SmemTree::Union(members) => members
+            .iter()
+            .map(cta_barrier_tree_count)
+            .max()
+            .unwrap_or(0),
+        SmemTree::CtaBarrier { num_barriers } => *num_barriers,
+        _ => 0,
+    }
+}
