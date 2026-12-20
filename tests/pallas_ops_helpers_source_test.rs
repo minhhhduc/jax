@@ -1774,3 +1774,43 @@ fn mosaic_gpu_tiled_layout_validation() {
     );
     assert!(tiling.tile_dimension(2).is_err());
 }
+
+#[test]
+fn mosaic_gpu_tiling_methods_and_layout_shapes() {
+    fn source_error(error: jax::_src::core::CoreIrError) -> jax::_src::core::SourceError {
+        match error {
+            jax::_src::core::CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+    use jax::experimental::mosaic::gpu::fragmented_array::{
+        LayoutDim, TiledLayoutSpec, Tiling,
+    };
+
+    let tiling = Tiling::new(vec![vec![2, 2]]).unwrap();
+    assert_eq!(tiling.to_string(), "Tiling((2, 2))");
+    assert_eq!(tiling.tiling_rank(), 2);
+    assert_eq!(tiling.tile_shape(&[6, 6]).unwrap(), vec![3, 3, 2, 2]);
+    assert_eq!(tiling.untile_shape(&[3, 3, 2, 2]).unwrap(), vec![6, 6]);
+    assert!(source_error(tiling.untile_shape(&[3, 3, 2, 4]).unwrap_err())
+        .message()
+        .contains("is not a valid result of applying tiling Tiling((2, 2))"));
+    assert_eq!(tiling.remove_dimension(1).unwrap(), Tiling::new(vec![vec![2]]).unwrap());
+    assert!(tiling.remove_dimension(2).is_err());
+    assert_eq!(tiling.tile_indices(&[3, 3]), vec![1, 1, 1, 1]);
+    assert_eq!(tiling.untile_indices(&[1, 1, 1, 1]), vec![3, 3]);
+
+    let spec = TiledLayoutSpec {
+        tiling: Tiling::new(vec![vec![128, 2], vec![32, 2]]).unwrap(),
+        warp_dims: vec![LayoutDim::Dim(-4)],
+        lane_dims: vec![LayoutDim::Dim(-2)],
+        vector_dim: -1,
+        unreduced_operation: None,
+        check_canonical: true,
+    };
+    assert_eq!(spec.base_tile_shape(), &[128, 2]);
+    assert_eq!(spec.tiled_tiling_shape().unwrap(), vec![4, 1, 32, 2]);
+    assert_eq!(spec.tiled_tiling_rank().unwrap(), 4);
+    assert_eq!(spec.vector_length().unwrap(), 2);
+    assert_eq!(spec.registers_shape(&[128, 128]).unwrap(), vec![1, 64, 1, 1, 1, 1]);
+}

@@ -369,3 +369,184 @@ pub fn validate_tiled_layout(spec: &TiledLayoutSpec) -> Result<(), CoreIrError> 
     }
     Ok(())
 }
+
+fn py_tuple(values: &[usize]) -> String {
+    match values {
+        [] => "()".to_owned(),
+        [only] => format!("({only},)"),
+        _ => format!(
+            "({})",
+            values
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+impl std::fmt::Display for Tiling {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str("Tiling(")?;
+        for tile in &self.tiles {
+            formatter.write_str(&py_tuple(tile))?;
+        }
+        formatter.write_str(")")
+    }
+}
+
+impl Tiling {
+    /// The rank of the base tile.
+    pub fn tiling_rank(&self) -> usize {
+        self.tiles.first().map(Vec::len).unwrap_or(0)
+    }
+
+    /// Source `untile_shape`: the shape before tiling.
+    pub fn untile_shape(&self, shape: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        let orig_shape = shape.to_vec();
+        let mut shape = shape.to_vec();
+        for tile in self.tiles.iter().rev() {
+            let fail = || {
+                value_error(format!(
+                    "shape {} is not a valid result of applying tiling {self}.",
+                    py_tuple(&orig_shape)
+                ))
+            };
+            if tile.len() > shape.len() {
+                return Err(fail());
+            }
+            let untiled = shape[..shape.len() - 2 * tile.len()].to_vec();
+            let tiled = &shape[shape.len() - 2 * tile.len()..shape.len() - tile.len()];
+            let tiling = &shape[shape.len() - tile.len()..];
+            if tiling != tile.as_slice() {
+                return Err(fail());
+            }
+            let mut next = untiled;
+            next.extend(
+                tiled
+                    .iter()
+                    .zip(tile)
+                    .map(|(&dim, &tile_dim)| dim * tile_dim),
+            );
+            shape = next;
+        }
+        Ok(shape)
+    }
+
+    /// Source `remove_dimension`.
+    pub fn remove_dimension(&self, dim: usize) -> Result<Self, CoreIrError> {
+        let tiling_rank = self.tiling_rank();
+        if dim >= tiling_rank {
+            return Err(value_error(format!(
+                "Invalid dimension {dim} for tiling {self}"
+            )));
+        }
+        let mut dim_in_tile = dim as isize;
+        let mut tiles = Vec::with_capacity(self.tiles.len());
+        let mut last_tile_rank = self.tiles[0].len();
+        for tile in &self.tiles {
+            debug_assert!(last_tile_rank >= tile.len());
+            dim_in_tile -= (last_tile_rank - tile.len()) as isize;
+            last_tile_rank = tile.len();
+            let mut tile = tile.clone();
+            if dim_in_tile >= 0 {
+                tile.remove(dim_in_tile as usize);
+            }
+            if tile.is_empty() {
+                break;
+            }
+            tiles.push(tile);
+        }
+        Self::new(tiles)
+    }
+
+    /// Source `tile_indices`.
+    pub fn tile_indices(&self, indices: &[usize]) -> Vec<usize> {
+        let mut indices = indices.to_vec();
+        for tile in &self.tiles {
+            let untiled = indices[..indices.len() - tile.len()].to_vec();
+            let tiled = &indices[indices.len() - tile.len()..];
+            let mut next = untiled;
+            next.extend(tiled.iter().zip(tile).map(|(&index, &tile_dim)| index / tile_dim));
+            next.extend(tiled.iter().zip(tile).map(|(&index, &tile_dim)| index % tile_dim));
+            indices = next;
+        }
+        indices
+    }
+
+    /// Source `untile_indices`.
+    pub fn untile_indices(&self, indices: &[usize]) -> Vec<usize> {
+        let mut indices = indices.to_vec();
+        for tile in self.tiles.iter().rev() {
+            let untiled = indices[..indices.len() - 2 * tile.len()].to_vec();
+            let outer = &indices[indices.len() - 2 * tile.len()..indices.len() - tile.len()];
+            let inner = &indices[indices.len() - tile.len()..];
+            let mut next = untiled;
+            next.extend(
+                outer
+                    .iter()
+                    .zip(inner)
+                    .zip(tile)
+                    .map(|((&outer, &inner), &tile_dim)| outer * tile_dim + inner),
+            );
+            indices = next;
+        }
+        indices
+    }
+}
+
+impl TiledLayoutSpec {
+    /// Source `base_tile_shape`: the first tiling level.
+    pub fn base_tile_shape(&self) -> &[usize] {
+        self.tiling.tiles.first().map(Vec::as_slice).unwrap_or(&[])
+    }
+
+    /// Source `tiled_tiling_shape`.
+    pub fn tiled_tiling_shape(&self) -> Result<Vec<usize>, CoreIrError> {
+        let base = self.base_tile_shape();
+        let tiled = self.tiling.tile_shape(base)?;
+        Ok(tiled[base.len()..].to_vec())
+    }
+
+    /// Source `tiled_tiling_rank`.
+    pub fn tiled_tiling_rank(&self) -> Result<usize, CoreIrError> {
+        Ok(self.tiled_tiling_shape()?.len())
+    }
+
+    /// Source `vector_length`: the tiled shape at `vector_dim`.
+    pub fn vector_length(&self) -> Result<usize, CoreIrError> {
+        let tiled = self.tiled_tiling_shape()?;
+        let normalized = usize::try_from(tiled.len() as isize + self.vector_dim)
+            .map_err(|_| value_error("Dimension out of range"))?;
+        tiled
+            .get(normalized)
+            .copied()
+            .ok_or_else(|| value_error("Dimension out of range"))
+    }
+
+    /// Source `registers_shape`.
+    pub fn registers_shape(&self, shape: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        let mut tiled = self.tiling.tile_shape(shape)?;
+        let set_one = |tiled: &mut Vec<usize>, dim: isize| -> Result<(), CoreIrError> {
+            let normalized = usize::try_from(tiled.len() as isize + dim)
+                .map_err(|_| value_error("Dimension out of range"))?;
+            let slot = tiled
+                .get_mut(normalized)
+                .ok_or_else(|| value_error("Dimension out of range"))?;
+            *slot = 1;
+            Ok(())
+        };
+        for dim in &self.warp_dims {
+            if let LayoutDim::Dim(dim) = dim {
+                set_one(&mut tiled, *dim)?;
+            }
+        }
+        for dim in &self.lane_dims {
+            if let LayoutDim::Dim(dim) = dim {
+                set_one(&mut tiled, *dim)?;
+            }
+        }
+        set_one(&mut tiled, self.vector_dim)?;
+        Ok(tiled)
+    }
+}
