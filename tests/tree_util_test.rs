@@ -1335,3 +1335,14 @@ fn class_registration_function_macro_attribute_and_duplicate_semantics() {
     let attributed = val(AttributedClassNode(9));
     assert_eq!(as_i32(&flatten_one_level(&attributed).unwrap().0[0]), 9);
 }
+
+#[test]
+fn tree_module_contract_facade_round_trips_flattened_values() {
+    let value = val(PyTreeTuple(vec![val(3_i32), val(5_i32)]));
+    let (leaves, treedef) = tree::flatten(&value, None).unwrap();
+    assert_eq!(leaves.iter().map(as_i32).collect::<Vec<_>>(), vec![3, 5]);
+    assert_eq!(tree::leaves(&value, None).unwrap().len(), 2);
+    assert_eq!(tree::structure(&value, None).unwrap(), treedef);
+    let rebuilt = tree::unflatten(&treedef, vec![val(8_i32), val(13_i32)]).unwrap();
+    assert_eq!(tree::leaves(&rebuilt, None).unwrap().iter().map(as_i32).collect::<Vec<_>>(), vec![8, 13]);
+}
