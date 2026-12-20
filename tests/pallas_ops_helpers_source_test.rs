@@ -70,10 +70,55 @@ fn mosaic_gpu_tcgen05_mma_utils_and_wgmma() {
     assert_eq!(TMEM_ROWS, 128);
     assert_eq!(TMEM_MAX_COLS, 512);
     assert_eq!(TMEM_EXCLUSIVE_MAX_COLS, 576);
-    let desc = create_instr_descriptor(DType::Float32, DType::Bfloat16, DType::Bfloat16, None).unwrap();
-    // d_type=1 (<<4 = 0x10), a_type=1 (<<7 = 0x80), b_type=1 (<<10 = 0x400)
-    assert_eq!(desc, 0x10 | 0x80 | 0x400);
-    assert!(create_instr_descriptor(DType::Float32, DType::Float64, DType::Float32, None).is_err());
+    let desc = create_instr_descriptor(
+        128,
+        64,
+        DType::Float32,
+        DType::Bfloat16,
+        DType::Bfloat16,
+        true,
+        false,
+        Some(2),
+    )
+    .unwrap();
+    // d_type=1, input encodings=1, sparsity=2, transpose_a, N=64, M=128.
+    assert_eq!(
+        desc,
+        0x10 | 0x80 | 0x400 | 2 | 4 | (1 << 15) | (8 << 17) | (8 << 24)
+    );
+    assert!(create_instr_descriptor(
+        128,
+        64,
+        DType::Float32,
+        DType::Float64,
+        DType::Float32,
+        false,
+        false,
+        None,
+    )
+    .is_err());
+    assert!(create_instr_descriptor(
+        128,
+        64,
+        DType::Float32,
+        DType::Bfloat16,
+        DType::Bfloat16,
+        false,
+        false,
+        Some(3),
+    )
+    .is_err());
+    assert!(create_instr_descriptor(
+        128,
+        7,
+        DType::Float32,
+        DType::Bfloat16,
+        DType::Bfloat16,
+        false,
+        false,
+        None,
+    )
+    .is_err());
 
     assert_eq!(encode_addr(0x100), 0x10);
     let smem = SmemDescriptor {
