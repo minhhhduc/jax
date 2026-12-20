@@ -393,12 +393,12 @@ fn is_local_filesystem(path: &str) -> bool {
 
 fn normalize_local_path(path: &Path) -> PathBuf {
     let path_string = path.to_string_lossy();
-    let Some(mut local_path) = path_string.strip_prefix("file://") else {
+    let Some(local_path) = path_string.strip_prefix("file://") else {
         return path.to_owned();
     };
-
     #[cfg(windows)]
-    {
+    let local_path = {
+        let mut local_path = local_path;
         // Canonical file URIs use `file:///C:/...`; the extra slash is URI
         // syntax and must not become a root-relative `\C:` path. Accept the
         // source-compatible `file://C:/...` spelling as well.
@@ -407,7 +407,8 @@ fn normalize_local_path(path: &Path) -> PathBuf {
         } else if let Some(unc) = local_path.strip_prefix("//") {
             return PathBuf::from(format!(r"\\{}", unc.replace('/', "\\")));
         }
-    }
+        local_path
+    };
 
     PathBuf::from(local_path)
 }
