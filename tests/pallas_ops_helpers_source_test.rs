@@ -1255,6 +1255,8 @@ fn experimental_xla_metadata_and_random_source() {
     assert!(must_fuse_kwargs("blk0", Some(2), None, None, None, Some(7)).is_err());
     let kw_int = must_fuse_kwargs("blk1", None, None, None, None, Some(7)).unwrap();
     assert_eq!(kw_int.get("integer").map(String::as_str), Some("7"));
+    let kw_numeric = must_fuse_kwargs(17, None, None, None, None, None).unwrap();
+    assert_eq!(kw_numeric.get("MUST_FUSE").map(String::as_str), Some("17"));
 
     let mut rng = StatefulRng::new(42);
     let k1 = rng.next_key();
