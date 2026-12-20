@@ -23,6 +23,7 @@ use jax::_src::pallas::primitives::{
     transform_semaphore, check_sem_avals, transforms_param,
     check_semaphore_device_id, check_semaphore_signal_value, check_semaphore_wait_value,
     semaphore_read_abstract_eval,
+    semaphore_signal_abstract_eval, semaphore_wait_abstract_eval,
 };
 use jax::_src::pretty_printer::{self as pp, Doc};
 use jax::_src::state::types::Transform;
@@ -310,6 +311,20 @@ fn semaphores_and_globals_check_their_avals() {
         transform_semaphore(&shaped(&[4], DType::Int16), &[Arc::new(DropAxis) as Arc<dyn Transform>])
             .unwrap();
     assert!(transformed.comparison().unwrap().shape.is_empty());
+
+    let signal_effects = semaphore_signal_abstract_eval(
+        &semaphore,
+        &[],
+        DType::Int32,
+        &[DType::Int32],
+    )
+    .unwrap();
+    assert!(signal_effects.contains(jax::_src::pallas::primitives::sem_effect()));
+    assert!(signal_effects.contains(core::comms_effect()));
+    let error = semaphore_signal_abstract_eval(&semaphore, &[], DType::Int16, &[]).unwrap_err();
+    assert!(error.message().contains("Must signal an int32 value"));
+    let error = semaphore_wait_abstract_eval(&semaphore, &[], DType::Float32).unwrap_err();
+    assert!(error.message().contains("Must wait an int32 value"));
 
     let aval = get_global_abstract_eval(&ScratchShape::MemorySpace(
         MemorySpace::Any,
