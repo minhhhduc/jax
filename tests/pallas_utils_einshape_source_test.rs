@@ -26,6 +26,12 @@ fn pallas_utils_match_upstream_semantics() {
             .to_string()
             .contains("non-negative integer")
     );
+    let error = next_power_of_2_checked((1_i64 << 62) + 1).unwrap_err();
+    assert!(matches!(
+        error,
+        jax::_src::core::CoreIrError::Source(ref source)
+            if source.class() == jax::_src::core::SourceErrorClass::OverflowError
+    ));
     assert!(erf_inv_32_lowering_helper(0.0).abs() < 1e-7);
     assert_eq!(erf_inv_32_lowering_helper(1.0), f32::INFINITY);
     assert!(erf_inv_64_lowering_helper(0.0).abs() < 1e-12);
