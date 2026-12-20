@@ -2711,6 +2711,7 @@ fn triton_lowering_pure_helpers() {
         }
         other => panic!("expected a source error, got {other:?}"),
     }
+    assert!(process_grid_to_3d_grid(&grid_mapping(vec![usize::MAX, 2], vec![])).is_err());
 
     assert!(check_tensor_size(&[Some(4), Some(8)]).is_ok());
     assert!(check_tensor_size(&[None, Some(0)]).is_ok());
@@ -2718,6 +2719,7 @@ fn triton_lowering_pure_helpers() {
         CoreIrError::Source(error) => assert!(error.message().contains("shape [Some(3)]")),
         other => panic!("expected a source error, got {other:?}"),
     }
+    assert!(check_tensor_size(&[Some(usize::MAX), Some(2)]).is_err());
 }
 
 #[test]
