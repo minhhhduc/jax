@@ -250,10 +250,15 @@ fn block_mappings_check_their_invariants() {
 #[test]
 fn grid_mappings_expose_operand_slices_and_shapes() {
     let block_shape = vec![BlockDim::Blocked(2)];
+    let index_map_invars = vec![
+        Var::new(shaped(&[], DType::Int32)),
+        Var::new(shaped(&[], DType::Int32)),
+        Var::new(shaped(&[2], DType::Int32)),
+    ];
     let mapping = BlockMapping::new(
         block_shape,
         ref_aval(&[2], DType::Float32),
-        outvar_jaxpr(vec![int32_literal(0)], Vec::new()),
+        outvar_jaxpr(vec![int32_literal(0)], index_map_invars.clone()),
         shaped(&[8], DType::Float32),
         "x".to_owned(),
         Buffered::with_count(BufferCount::Single(2)).ok(),
@@ -308,6 +313,19 @@ fn grid_mappings_expose_operand_slices_and_shapes() {
     };
     assert!(bad.check_invariants().is_err());
 
+    let bad_index_map = GridMapping {
+        index_map_avals: vec![shaped(&[], DType::Int32)],
+        ..grid.clone()
+    };
+    assert!(bad_index_map.check_invariants().is_err());
+
+    let malformed_outputs = GridMapping {
+        num_inputs: usize::MAX,
+        num_outputs: 1,
+        ..grid.clone()
+    };
+    assert!(malformed_outputs.block_mappings_output().is_empty());
+
     // vmapped dims must be in range.
     let bad = GridMapping {
         vmapped_dims: vec![5],
@@ -319,9 +337,13 @@ fn grid_mappings_expose_operand_slices_and_shapes() {
     let dynamic = GridMapping {
         grid: vec![GridMappingDim::Dynamic(core::DYNAMIC_GRID_DIM)],
         grid_names: None,
-        index_map_avals: vec![shaped(&[], DType::Int32), shaped(&[2], DType::Int32)],
+        index_map_avals: vec![
+            shaped(&[], DType::Int32),
+            shaped(&[], DType::Int32),
+            shaped(&[2], DType::Int32),
+        ],
         vmapped_dims: Vec::new(),
-        num_index_operands: 1,
+        num_index_operands: 2,
         ..grid.clone()
     };
     assert!(dynamic.check_invariants().is_ok());
