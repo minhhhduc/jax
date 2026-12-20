@@ -32,3 +32,20 @@ fn experimental_subdirs_work() {
     };
     assert_eq!(entry.line, 10);
 }
+
+#[test]
+fn experimental_subdirs_roundtrips_serialization_metadata_safely() {
+    let meta = SerializationMetadata {
+        path: "/tmp/arr".into(),
+        shape: vec![2, 3],
+        dtype: "f32".into(),
+    };
+    let decoded = SerializationMetadata::decode_header(&meta.encode_header().unwrap(), &meta.path)
+        .unwrap();
+    assert_eq!(decoded, meta);
+
+    assert_eq!(
+        SerializationMetadata::decode_header(b"JXS1\xff\xff\xff\xff", "bad").unwrap_err(),
+        "truncated serialization header dtype"
+    );
+}
