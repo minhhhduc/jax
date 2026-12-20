@@ -5,6 +5,13 @@ use std::collections::BTreeMap;
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 pub use crate::_src::xla_metadata::*;
 
+/// Scope the XLA fusion-boundary metadata used by the source `fuse_limit`.
+pub fn fuse_limit() -> XlaMetadataGuard {
+    let mut updates = BTreeMap::new();
+    updates.insert("FUSE_LIMIT".to_owned(), Some("True".to_owned()));
+    set_xla_metadata(updates)
+}
+
 /// Exact translation of `_must_fuse_kwargs`.
 pub fn must_fuse_kwargs(
     identifier: &str,
@@ -52,4 +59,29 @@ pub fn must_fuse_kwargs(
         kwargs.insert("integer".to_owned(), cfg.to_string());
     }
     Ok(kwargs)
+}
+
+/// Apply `must_fuse` metadata for the duration of a Rust closure.
+pub fn with_must_fuse<R>(
+    identifier: &str,
+    buffering_level: Option<i64>,
+    kernel_window_bounds: Option<&[i64]>,
+    output_window_bounds: Option<&[i64]>,
+    scoped_vmem_limit_kib: Option<i64>,
+    integer_config: Option<i64>,
+    f: impl FnOnce() -> R,
+) -> Result<R, CoreIrError> {
+    let updates = must_fuse_kwargs(
+        identifier,
+        buffering_level,
+        kernel_window_bounds,
+        output_window_bounds,
+        scoped_vmem_limit_kib,
+        integer_config,
+    )?
+    .into_iter()
+    .map(|(key, value)| (key, Some(value)))
+    .collect();
+    let _guard = set_xla_metadata(updates);
+    Ok(f())
 }
