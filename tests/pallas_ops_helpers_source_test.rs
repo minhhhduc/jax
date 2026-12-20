@@ -126,7 +126,8 @@ fn mosaic_gpu_tcgen05_mma_utils_and_wgmma() {
     )
     .is_err());
 
-    assert_eq!(encode_addr(0x100), 0x10);
+    assert_eq!(encode_addr(0x100).unwrap(), 0x10);
+    assert!(encode_addr(3).is_err());
     let smem = SmemDescriptor {
         fastest_dim: Dim::K,
         desc_const: 0x0040_0000,
@@ -141,6 +142,7 @@ fn mosaic_gpu_tcgen05_mma_utils_and_wgmma() {
     };
     assert_eq!(smem.encoded_offset(8, 0).unwrap(), (1, 0x0040_0010));
     assert!(smem.slice_addr_offset(3, 0).is_err());
+    assert!(SmemDescriptor { mn_tiling: 0, ..smem }.slice_addr_offset(0, 0).is_err());
 
     assert!(validate_wgmma_zero_args(64, 16, Some(true)).is_ok());
     assert!(validate_wgmma_zero_args(32, 16, None).is_err());
