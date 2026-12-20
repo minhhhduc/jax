@@ -11,6 +11,7 @@ use std::rc::Rc;
 use std::sync::{Arc, OnceLock, RwLock};
 
 use indexmap::IndexMap;
+use jaxlib::pjrt_client::{PjrtClientError, PjrtDevice};
 use ndarray::{Array1, Array2, ArrayD, ArrayView, Axis, IxDyn, ShapeBuilder, Slice, concatenate};
 use num_bigint::BigInt;
 use unicode_general_category::{GeneralCategory, get_general_category};
@@ -706,6 +707,197 @@ pub trait HybridDeviceMeshInput<D: Clone>: CreateDeviceMeshInput<D> {
         device: &D,
         process_is_granule: bool,
     ) -> Result<BigInt, SourceError>;
+}
+
+fn pjrt_source_error(error: PjrtClientError) -> SourceError {
+    SourceError::with_cause(
+        SourceErrorClass::RuntimeError,
+        format!("PJRT mesh device query failed: {error}"),
+        error,
+    )
+}
+
+fn pjrt_utf8_error(operation: &'static str, error: std::string::FromUtf8Error) -> SourceError {
+    SourceError::with_cause(
+        SourceErrorClass::RuntimeError,
+        format!("PJRT {operation} returned non-UTF-8 metadata"),
+        error,
+    )
+}
+
+fn pjrt_metadata_unavailable(operation: &'static str) -> SourceError {
+    SourceError::new(
+        SourceErrorClass::ProviderError,
+        format!("PJRT device metadata does not expose `{operation}`"),
+    )
+}
+
+impl DeviceKindInput for PjrtDevice {
+    fn device_kind(&self) -> Result<Option<String>, SourceError> {
+        String::from_utf8(PjrtDevice::device_kind(self).map_err(pjrt_source_error)?)
+            .map(Some)
+            .map_err(|error| pjrt_utf8_error("device_kind", error))
+    }
+}
+
+/// A native PJRT-backed provider for the host-side mesh dispatcher.
+///
+/// PJRT exposes the device identity, kind, platform, and process index used by
+/// CPU/GPU mesh construction. TPU coordinate/core metadata remains an explicit
+/// provider concern because it is not part of the portable PJRT device API.
+pub struct PjrtDeviceMeshInput<'a> {
+    devices: &'a [PjrtDevice],
+}
+
+impl<'a> PjrtDeviceMeshInput<'a> {
+    pub fn new(devices: &'a [PjrtDevice]) -> Self {
+        Self { devices }
+    }
+
+    pub fn devices(&self) -> &'a [PjrtDevice] {
+        self.devices
+    }
+}
+
+impl DeviceInput<PjrtDevice> for PjrtDeviceMeshInput<'_> {
+    fn device_len(&self) -> Result<usize, SourceError> {
+        Ok(self.devices.len())
+    }
+
+    fn as_device_grid(&self) -> Result<DeviceGrid<PjrtDevice>, SourceError> {
+        DeviceGrid::from_vec(self.devices.to_vec(), &[self.devices.len()])
+    }
+}
+
+impl DeviceMetadataInput<PjrtDevice> for PjrtDeviceMeshInput<'_> {
+    fn coordinates(&self) -> Result<DeviceCoordsIter<'_>, SourceError> {
+        Ok(Box::new(std::iter::once(Err(pjrt_metadata_unavailable(
+            "coords",
+        )))))
+    }
+
+    fn capture_devices(&self) -> Result<Vec<PjrtDevice>, SourceError> {
+        Ok(self.devices.to_vec())
+    }
+
+    fn coordinates_for_devices<'b>(
+        &'b self,
+        _devices: &'b [PjrtDevice],
+    ) -> Result<DeviceCoordsIter<'b>, SourceError> {
+        Ok(Box::new(std::iter::once(Err(pjrt_metadata_unavailable(
+            "coords",
+        )))))
+    }
+
+    fn device_len(&self) -> Result<usize, SourceError> {
+        Ok(self.devices.len())
+    }
+
+    fn as_device_grid_in_order(
+        &self,
+        devices: &[PjrtDevice],
+    ) -> Result<DeviceGrid<PjrtDevice>, SourceError> {
+        DeviceGrid::from_vec(devices.to_vec(), &[devices.len()])
+    }
+}
+
+impl PhysicalDeviceInput<PjrtDevice> for PjrtDeviceMeshInput<'_> {
+    fn first_device_kind(&self) -> Result<String, SourceError> {
+        let device = self
+            .devices
+            .first()
+            .ok_or_else(|| index_error("list index out of range"))?;
+        Ok(DeviceKindInput::device_kind(device)?.unwrap_or_default())
+    }
+
+    fn physical_coordinates(&self) -> Result<PhysicalCoordsIter<'_>, SourceError> {
+        Ok(Box::new(std::iter::once(Err(pjrt_metadata_unavailable(
+            "coords",
+        )))))
+    }
+
+    fn physical_core_on_chip(&self) -> Result<PhysicalCoreIter<'_>, SourceError> {
+        Ok(Box::new(std::iter::once(Err(pjrt_metadata_unavailable(
+            "core_on_chip",
+        )))))
+    }
+
+    fn physical_placements(&self) -> Result<PhysicalPlacementIter<'_, PjrtDevice>, SourceError> {
+        Ok(Box::new(self.devices.iter().cloned().map(Ok)))
+    }
+
+    fn physical_coordinates_for_device(
+        &self,
+        _device: &PjrtDevice,
+    ) -> Result<Vec<BigInt>, SourceError> {
+        Err(pjrt_metadata_unavailable("coords"))
+    }
+
+    fn physical_core_on_chip_for_device(
+        &self,
+        _device: &PjrtDevice,
+    ) -> Result<BigInt, SourceError> {
+        Err(pjrt_metadata_unavailable("core_on_chip"))
+    }
+
+    fn physical_core_for_device(&self, _device: &PjrtDevice) -> Result<BigInt, SourceError> {
+        Err(pjrt_metadata_unavailable("core_on_chip"))
+    }
+
+    fn physical_device_repr(&self, device: &PjrtDevice) -> Result<String, SourceError> {
+        String::from_utf8(PjrtDevice::to_string(device).map_err(pjrt_source_error)?)
+            .map_err(|error| pjrt_utf8_error("device", error))
+    }
+
+    fn physical_device_representations(&self) -> Result<Vec<String>, SourceError> {
+        self.devices
+            .iter()
+            .map(|device| self.physical_device_repr(device))
+            .collect()
+    }
+}
+
+impl CreateDeviceMeshInput<PjrtDevice> for PjrtDeviceMeshInput<'_> {
+    fn last_device(&self) -> Result<PjrtDevice, SourceError> {
+        self.devices
+            .last()
+            .cloned()
+            .ok_or_else(|| index_error("list index out of range"))
+    }
+
+    fn device_platform(&self, device: &PjrtDevice) -> Result<String, SourceError> {
+        device.platform().map_err(pjrt_source_error)
+    }
+
+    fn device_id(&self, device: &PjrtDevice) -> Result<BigInt, SourceError> {
+        device.id().map(BigInt::from).map_err(pjrt_source_error)
+    }
+}
+
+impl HybridDeviceMeshInput<PjrtDevice> for PjrtDeviceMeshInput<'_> {
+    fn first_device(&self) -> Result<PjrtDevice, SourceError> {
+        self.devices
+            .first()
+            .cloned()
+            .ok_or_else(|| index_error("list index out of range"))
+    }
+
+    fn hybrid_granule_key(
+        &self,
+        device: &PjrtDevice,
+        process_is_granule: bool,
+    ) -> Result<BigInt, SourceError> {
+        if !process_is_granule {
+            return Err(SourceError::new(
+                SourceErrorClass::AttributeError,
+                "slice_index",
+            ));
+        }
+        device
+            .process_index()
+            .map(BigInt::from)
+            .map_err(pjrt_source_error)
+    }
 }
 
 fn value_error(message: impl Into<String>) -> SourceError {
@@ -2233,8 +2425,8 @@ where
 /// Creates a performant device mesh from an explicit device provider.
 ///
 /// Device acquisition is provider-owned and occurs before shape conversion,
-/// matching the source's `devices = xb.devices()` phase. The default backend
-/// acquisition and native/global handler binding remain active frontiers.
+/// matching the source's `devices = xb.devices()` phase. Use
+/// [`create_device_mesh_for_backend`] when the provider is a real PJRT backend.
 pub fn create_device_mesh<S, I, D>(
     mesh_shape: &S,
     devices: &I,
@@ -2264,6 +2456,35 @@ where
         move |kind, shape, provider, contiguous| {
             registry_dispatch(&registry, kind, shape, provider, contiguous)
         },
+    )
+}
+
+/// Create a mesh from devices owned by a real PJRT backend.
+///
+/// The backend owns device acquisition and lifetime; this adapter only
+/// supplies the host-side metadata contract used by `create_device_mesh`.
+pub fn create_device_mesh_for_backend<S>(
+    mesh_shape: &S,
+    backend: &crate::_src::xla_bridge::PjrtBackend,
+    contiguous_submeshes: bool,
+    allow_split_physical_axes: bool,
+) -> Result<DeviceGrid<PjrtDevice>, SourceError>
+where
+    S: MeshShapeInput + ?Sized,
+{
+    let devices = backend.devices().map_err(|error| {
+        SourceError::with_cause(
+            SourceErrorClass::RuntimeError,
+            format!("xla_bridge devices failed: {error}"),
+            error,
+        )
+    })?;
+    let provider = PjrtDeviceMeshInput::new(&devices);
+    create_device_mesh(
+        mesh_shape,
+        &provider,
+        contiguous_submeshes,
+        allow_split_physical_axes,
     )
 }
 
@@ -2551,10 +2772,10 @@ fn hybrid_block_tree<D: Clone>(
 
 /// Construct a hybrid mesh from an explicit provider-backed device sequence.
 ///
-/// The default backend acquisition path remains outside this bounded seam.
-/// Granules are grouped in source order, optionally sorted by their source
-/// key, and each group is passed through the same `create_device_mesh` core as
-/// the ordinary public path.
+/// Granules are grouped in source order, optionally sorted by their source key,
+/// and each group is passed through the same `create_device_mesh` core as the
+/// ordinary public path. Use [`create_hybrid_device_mesh_for_backend`] for a
+/// real PJRT backend.
 pub fn create_hybrid_device_mesh<MS, DS, I, D>(
     mesh_shape: &MS,
     dcn_mesh_shape: &DS,
@@ -2674,6 +2895,37 @@ where
     let output_shape = assembled.shape().to_vec();
     let values = assembled.into_raw_vec_and_offset().0;
     DeviceGrid::from_vec(values, &output_shape)
+}
+
+/// Create a hybrid mesh from devices owned by a real PJRT backend.
+pub fn create_hybrid_device_mesh_for_backend<MS, DS>(
+    mesh_shape: &MS,
+    dcn_mesh_shape: &DS,
+    backend: &crate::_src::xla_bridge::PjrtBackend,
+    process_is_granule: bool,
+    should_sort_granules_by_key: bool,
+    allow_split_physical_axes: bool,
+) -> Result<DeviceGrid<PjrtDevice>, SourceError>
+where
+    MS: MeshShapeInput + ?Sized,
+    DS: MeshShapeInput + ?Sized,
+{
+    let devices = backend.devices().map_err(|error| {
+        SourceError::with_cause(
+            SourceErrorClass::RuntimeError,
+            format!("xla_bridge devices failed: {error}"),
+            error,
+        )
+    })?;
+    let provider = PjrtDeviceMeshInput::new(&devices);
+    create_hybrid_device_mesh(
+        mesh_shape,
+        dcn_mesh_shape,
+        &provider,
+        process_is_granule,
+        should_sort_granules_by_key,
+        allow_split_physical_axes,
+    )
 }
 
 pub fn _get_prime_factors(mut x: BigInt) -> Result<Vec<BigInt>, SourceError> {

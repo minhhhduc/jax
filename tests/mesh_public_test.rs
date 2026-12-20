@@ -281,6 +281,21 @@ fn public_dispatch_preserves_generic_order_and_bigint_product_gate() {
 }
 
 #[test]
+fn pjrt_provider_preserves_empty_device_error_without_fabricating_backend_devices() {
+    let devices: Vec<jaxlib::pjrt_client::PjrtDevice> = Vec::new();
+    let provider = jax::experimental::mesh_utils::PjrtDeviceMeshInput::new(&devices);
+    let error = jax::experimental::mesh_utils::create_device_mesh(
+        &[0_usize],
+        &provider,
+        false,
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(error.class, SourceErrorClass::IndexError);
+    assert_eq!(error.message, "list index out of range");
+}
+
+#[test]
 fn public_shape_conversion_precedes_explicit_device_length() {
     let _guard = public_registry_test_guard();
     let devices = Devices::new("cpu", None, &[0]);
