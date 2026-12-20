@@ -55,3 +55,23 @@ fn registers_runs_in_order_and_clears_transforms() {
         Some(&["cpu"])
     ));
 }
+
+#[test]
+fn public_xla_facade_reexports_pipeline_contract() {
+    assert_eq!(
+        jax::extend::xla::normalize_platforms(None),
+        vec!["cpu"]
+    );
+    let name = "public_xla_facade_pr415";
+    jax::extend::xla::register_hlo_module_transformation(
+        Arc::new(|bytes: &[u8]| Some(bytes.to_vec())),
+        name,
+        jax::extend::xla::PipelineStage::PreScheduler,
+        Some(&["cpu"]),
+    );
+    assert!(jax::extend::xla::clear_hlo_module_transformation(
+        name,
+        jax::extend::xla::PipelineStage::PreScheduler,
+        Some(&["cpu"]),
+    ));
+}
