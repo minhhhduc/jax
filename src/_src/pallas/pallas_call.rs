@@ -2,7 +2,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::_src::core::{SourceError, SourceErrorClass};
+use crate::_src::core::{AbstractValueRef, SourceError, SourceErrorClass};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct PallasCallOptions {
@@ -47,6 +47,45 @@ impl PallasCallOptions {
                     SourceErrorClass::ValueError,
                     format!(
                         "input_output_aliases output index {output} out of bounds for {output_count} outputs"
+                    ),
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Validate the source alias contract, including input/output shape and
+    /// dtype equality, before the alias reaches a backend lowering.
+    pub fn validate_alias_contract(
+        &self,
+        input_avals: &[AbstractValueRef],
+        output_avals: &[AbstractValueRef],
+    ) -> Result<(), SourceError> {
+        self.validate_aliases(input_avals.len(), output_avals.len())?;
+        for (&input, &output) in &self.input_output_aliases {
+            let input_comparison = input_avals[input].comparison().ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::ValueError,
+                    format!(
+                        "input_output_aliases contains the mapping '{input}:{output}' with an unshaped input abstract value"
+                    ),
+                )
+            })?;
+            let output_comparison = output_avals[output].comparison().ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::ValueError,
+                    format!(
+                        "input_output_aliases contains the mapping '{input}:{output}' with an unshaped output abstract value"
+                    ),
+                )
+            })?;
+            if input_comparison.shape != output_comparison.shape
+                || input_comparison.dtype != output_comparison.dtype
+            {
+                return Err(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    format!(
+                        "input_output_aliases contains the mapping '{input}:{output}' with a different abstract value shape or dtype"
                     ),
                 ));
             }
