@@ -116,6 +116,11 @@ pub fn indexed_shape(
             "The number of indices does not match ref.ndim={ref_ndim}"
         )));
     }
+    if index_sizes.len() != index_ndims.len() {
+        return Err(value_error(format!(
+            "The number of indices does not match ref.ndim={ref_ndim}"
+        )));
+    }
     let mut size = None;
     for (ndim, index_size) in index_ndims.iter().zip(index_sizes) {
         if *ndim != 1 {
@@ -133,7 +138,9 @@ pub fn indexed_shape(
         }
         size = Some(*index_size);
     }
-    Ok(vec![size.expect("at least one index")])
+    size.map(|size| vec![size]).ok_or_else(|| {
+        CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, ""))
+    })
 }
 
 /// Source `_gather_abstract_eval` ref/mask checks.
