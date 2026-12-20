@@ -57,9 +57,12 @@ fn megablox_common_and_prng_utils() {
         DType::Float32
     );
 
-    assert_eq!(round_up(13, 8), 16);
-    assert_eq!(blocked_iota(&[2, 2], &[4, 8]), vec![0, 1, 8, 9]);
-    assert_eq!(compute_scalar_offset(&[1, 2], &[4, 8], &[2, 2]), 20);
+    assert_eq!(round_up(13, 8).unwrap(), 16);
+    assert!(round_up(1, 0).is_err());
+    assert_eq!(blocked_iota(&[2, 2], &[4, 8]).unwrap(), vec![0, 1, 8, 9]);
+    assert!(blocked_iota(&[2], &[4, 8]).is_err());
+    assert_eq!(compute_scalar_offset(&[1, 2], &[4, 8], &[2, 2]).unwrap(), 20);
+    assert!(compute_scalar_offset(&[1], &[4, 8], &[2]).is_err());
 }
 
 #[test]
