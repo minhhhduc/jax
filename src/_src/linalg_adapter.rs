@@ -58,3 +58,54 @@ pub fn inverse_lu(a: &[f64], n: usize) -> Vec<f64> {
 pub fn det(a: &[f64], n: usize) -> f64 {
     mat_from_row_major(a, n, n).determinant()
 }
+
+/// Solve triangular `A x = B` for row-major square `A` (`n x n`) and `B`
+/// (`n x cols`), delegating to faer's triangular solvers.
+pub fn solve_triangular(
+    a: &[f64],
+    n: usize,
+    b: &[f64],
+    cols: usize,
+    lower: bool,
+    transposed: bool,
+    unit_diagonal: bool,
+) -> Vec<f64> {
+    let lhs = mat_from_row_major(a, n, n);
+    let lhs = if transposed { lhs.transpose().to_owned() } else { lhs };
+    let mut rhs = mat_from_row_major(b, n, cols);
+    // Transposing flips the triangular side of the stored matrix.
+    let lower = lower != transposed;
+    match (lower, unit_diagonal) {
+        (true, false) => lhs.solve_lower_triangular_in_place(rhs.as_mut()),
+        (true, true) => lhs.solve_unit_lower_triangular_in_place(rhs.as_mut()),
+        (false, false) => lhs.solve_upper_triangular_in_place(rhs.as_mut()),
+        (false, true) => lhs.solve_unit_upper_triangular_in_place(rhs.as_mut()),
+    }
+    mat_to_row_major(rhs.as_ref())
+}
+
+/// Transpose row-major `[rows, cols]` into row-major `[cols, rows]`.
+pub fn transpose_row_major(data: &[f64], rows: usize, cols: usize) -> Vec<f64> {
+    mat_to_row_major(mat_from_row_major(data, rows, cols).transpose())
+}
+
+/// Row-major `n x n` identity matrix.
+pub fn identity_row_major(n: usize) -> Vec<f64> {
+    mat_to_row_major(Mat::<f64>::identity(n, n).as_ref())
+}
+
+/// Row-major Kronecker product of `a` (`ar x ac`) and `b` (`br x bc`).
+pub fn kron_row_major(
+    a: &[f64],
+    ar: usize,
+    ac: usize,
+    b: &[f64],
+    br: usize,
+    bc: usize,
+) -> Vec<f64> {
+    let lhs = mat_from_row_major(a, ar, ac);
+    let rhs = mat_from_row_major(b, br, bc);
+    let mut out = Mat::<f64>::zeros(ar * br, ac * bc);
+    faer::linalg::kron::kron(out.as_mut(), lhs.as_ref(), rhs.as_ref());
+    mat_to_row_major(out.as_ref())
+}
