@@ -1131,3 +1131,206 @@ pub fn validate_gpu_block_spec(
     }
     Ok(())
 }
+
+/// Source `Im2ColTransform`: a windowed view of a channels-last GMEM ref.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct Im2ColTransform {
+    /// Window size along each spatial dimension.
+    pub window_shape: Vec<usize>,
+    /// `(lo, hi)` padding along each spatial dimension.
+    pub padding: Vec<(isize, isize)>,
+}
+
+impl Im2ColTransform {
+    /// Source `__post_init__` validation.
+    pub fn new(
+        window_shape: Vec<usize>,
+        padding: Vec<(isize, isize)>,
+    ) -> Result<Self, CoreIrError> {
+        let num_spatial = window_shape.len();
+        if !matches!(num_spatial, 1 | 2 | 3) {
+            return Err(value_error(format!(
+                "im2col_ref requires 1, 2, or 3 spatial dimensions, got {num_spatial} ({window_shape:?})"
+            )));
+        }
+        if padding.len() != num_spatial {
+            return Err(value_error(format!(
+                "Expected {num_spatial} (pad_lo, pad_hi) pairs in padding, got {}",
+                padding.len()
+            )));
+        }
+        let max_window_size = 1usize << (16 / num_spatial);
+        let max_bound = (max_window_size / 2) as isize;
+        for (index, (&k, &(pad_lo, pad_hi))) in
+            window_shape.iter().zip(&padding).enumerate()
+        {
+            if k < 1 || k > max_window_size {
+                return Err(value_error(format!(
+                    "window_shape[{index}] must be in [1, {max_window_size}] with {num_spatial} spatial dims, got {k}"
+                )));
+            }
+            if pad_lo < 0 || pad_hi < 0 {
+                return Err(value_error(format!(
+                    "padding[{index}] must be non-negative, got ({pad_lo}, {pad_hi})"
+                )));
+            }
+            if pad_lo > max_bound {
+                return Err(value_error(format!(
+                    "padding[{index}][0] must be at most {max_bound} with {num_spatial} spatial dims, got {pad_lo}"
+                )));
+            }
+            let min_pad_hi = 0isize.max(k as isize - 1 - max_bound);
+            let max_pad_hi = k as isize - 2 + max_bound;
+            if pad_hi < min_pad_hi || pad_hi > max_pad_hi {
+                return Err(value_error(format!(
+                    "padding[{index}][1] must be in [{min_pad_hi}, {max_pad_hi}] with window_shape[{index}]={k} and {num_spatial} spatial dims, got {pad_hi}"
+                )));
+            }
+        }
+        Ok(Self {
+            window_shape,
+            padding,
+        })
+    }
+
+    /// Source `window_start_bounds`.
+    pub fn window_start_bounds(&self) -> Vec<(isize, isize)> {
+        self.window_shape
+            .iter()
+            .zip(&self.padding)
+            .map(|(&k, &(pad_lo, pad_hi))| (-pad_lo, pad_hi - k as isize + 1))
+            .collect()
+    }
+
+    /// Source `spatial_out_shape`.
+    pub fn spatial_out_shape(&self, gmem_shape: &[usize]) -> Vec<isize> {
+        let bounds = self.window_start_bounds();
+        gmem_shape[1..gmem_shape.len() - 1]
+            .iter()
+            .zip(&bounds)
+            .map(|(&size, &(lo, hi))| size as isize + hi - lo)
+            .collect()
+    }
+}
+
+impl Transform for Im2ColTransform {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        let Some(shape) = shape_as_usizes(x) else {
+            return Err(CoreIrError::UnsupportedProvider {
+                operation: "Im2ColTransform.transform_type on a ref aval",
+            });
+        };
+        let expected_ndim = self.window_shape.len() + 2;
+        if shape.len() != expected_ndim {
+            return Err(value_error(format!(
+                "im2col_ref with {} spatial dims requires a rank-{expected_ndim} (N, *spatial, C) reference, got shape {shape:?}",
+                self.window_shape.len()
+            )));
+        }
+        let spatial_out = self.spatial_out_shape(&shape);
+        for (index, &out) in spatial_out.iter().enumerate() {
+            if out < 1 {
+                return Err(value_error(format!(
+                    "im2col_ref spatial dim {index} has non-positive output size {out} for input size {}, window size {}, and padding {:?}",
+                    shape[index + 1],
+                    self.window_shape[index],
+                    self.padding[index]
+                )));
+            }
+        }
+        let num_windows: usize = shape[0] * spatial_out.iter().map(|&out| out as usize).product::<usize>();
+        let mut new_shape: Vec<num_bigint::BigInt> = Vec::with_capacity(expected_ndim);
+        new_shape.push(num_bigint::BigInt::from(num_windows));
+        new_shape.extend(
+            self.window_shape
+                .iter()
+                .map(|&k| num_bigint::BigInt::from(k)),
+        );
+        new_shape.push(num_bigint::BigInt::from(shape[shape.len() - 1]));
+        Ok(reshape(x, new_shape))
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text(format!("{{im2col({:?})}}", self.window_shape), None, None, None)
+    }
+}
+
+/// Source `im2col_ref`: validate the ref has no transforms and eagerly check
+/// its shape, then append the im2col transform.
+pub fn im2col_ref(
+    reference: &TransformedRef,
+    aval: &AbstractValueRef,
+    window_shape: Vec<usize>,
+    padding: Option<Vec<(isize, isize)>>,
+) -> Result<TransformedRef, CoreIrError> {
+    if !reference.transforms().is_empty() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            "im2col_ref must be applied to an untransformed reference",
+        )));
+    }
+    let padding = match padding {
+        Some(padding) => padding,
+        None => vec![(0, 0); window_shape.len()],
+    };
+    let transform = Im2ColTransform::new(window_shape, padding)?;
+    transform.transform_type(aval)?;
+    append_transform(reference, Arc::new(transform))
+}
+
+/// Source `ExtractAliasedRef`: bitcasts the underlying ref at an offset.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExtractAliasedRef {
+    /// The extracted dtype.
+    pub dtype: DType,
+    /// The extracted shape.
+    pub shape: Vec<usize>,
+    /// Byte or column offset into the backing ref.
+    pub offset: usize,
+    /// Index of the aliased group within the input RefUnion.
+    pub alias_group_idx: usize,
+}
+
+impl ExtractAliasedRef {
+    /// Source `from_ref` for a ref with `dtype`/`shape` metadata.
+    pub fn from_ref(
+        dtype: DType,
+        shape: Vec<usize>,
+        offset: usize,
+        alias_group_idx: usize,
+    ) -> Self {
+        Self {
+            dtype,
+            shape,
+            offset,
+            alias_group_idx,
+        }
+    }
+}
+
+impl Transform for ExtractAliasedRef {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        let Some(comparison) = x.comparison() else {
+            return Err(CoreIrError::UnsupportedProvider {
+                operation: "ExtractAliasedRef.transform_type on a ref aval",
+            });
+        };
+        Ok(AbstractValueRef::new(ShapedArray::new(
+            self.shape
+                .iter()
+                .map(|&dim| num_bigint::BigInt::from(dim))
+                .collect(),
+            self.dtype,
+            comparison.weak_type,
+        )))
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text(
+            format!("{{extract_aliased(offset={})}}", self.offset),
+            None,
+            None,
+            None,
+        )
+    }
+}
