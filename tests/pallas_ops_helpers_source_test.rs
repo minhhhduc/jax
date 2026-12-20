@@ -384,6 +384,7 @@ fn pallas_gpu_matmul_and_collective_ops_source() {
     let ag = plan_all_gather(&[4, 256], DType::Float16, 4, 0, None, None).unwrap();
     assert_eq!(ag.output_shape, vec![16, 256]);
     assert_eq!(ag.vec_size, 8);
+    assert!(plan_all_gather(&[4, 256], DType::Float16, 0, 0, None, None).is_err());
     assert!(plan_all_gather(&[4, 256], DType::Int32, 4, 0, None, Some(2)).is_err());
     assert!(plan_all_gather(&[4, 256], DType::Float16, 4, 5, None, None).is_err());
 
@@ -392,6 +393,7 @@ fn pallas_gpu_matmul_and_collective_ops_source() {
     assert_eq!(rs.vec_size, 4);
     let ar = plan_reduce_scatter(&[8, 256], DType::Float32, 4, None, None, None).unwrap();
     assert_eq!(ar.output_shape, vec![8, 256]);
+    assert!(plan_reduce_scatter(&[8, 256], DType::Float32, 0, None, None, None).is_err());
     assert!(plan_reduce_scatter(&[7, 256], DType::Float32, 4, Some(0), None, None).is_err());
 
     let cta_m = validate_all_gather_lhs_matmul(
@@ -500,7 +502,7 @@ fn pallas_gpu_ragged_and_tpu_paged_attention_source() {
     assert_eq!(brc.effective_tiles(), (256, 256));
     assert_eq!(brc.k_iters(256), 4);
 
-    let bounds = compute_group_block_bounds(&[10, 14], 8);
+    let bounds = compute_group_block_bounds(&[10, 14], 8).unwrap();
     assert_eq!(bounds.group_starts, vec![0, 10]);
     assert_eq!(bounds.group_ends, vec![10, 24]);
     assert_eq!(bounds.group_block_starts, vec![0, 8]);
@@ -512,9 +514,21 @@ fn pallas_gpu_ragged_and_tpu_paged_attention_source() {
         DType::Bfloat16,
         DType::Bfloat16,
         64,
-        128
+        128,
+        64
     )
     .is_ok());
+    assert!(compute_group_block_bounds(&[10], 0).is_err());
+    assert!(validate_transposed_ragged_dot(
+        (64, 128),
+        (64, 256),
+        DType::Bfloat16,
+        DType::Bfloat16,
+        64,
+        128,
+        0
+    )
+    .is_err());
 
     assert_eq!(GMM_NONDIFF_ARGNUMS, [3, 4, 7, 8]);
     assert_eq!(DEFAULT_TILING, (128, 128, 128));
