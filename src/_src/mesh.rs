@@ -522,6 +522,92 @@ impl<D: MeshDevice> Mesh<D> {
         self.devices.local_devices()
     }
 
+    /// Return the smallest contiguous device subcube for one process.
+    pub fn local_mesh_for_process(&self, process_index: &BigInt) -> Result<Self, SourceError>
+    where
+        D: Clone,
+    {
+        if self.empty() {
+            return Ok(self.clone());
+        }
+        let shape = self.axis_sizes();
+        let mut strides = vec![1; shape.len()];
+        let mut stride = 1usize;
+        for axis in (0..shape.len()).rev() {
+            strides[axis] = stride;
+            stride = stride
+                .checked_mul(shape[axis])
+                .ok_or_else(|| value_error("mesh shape overflows usize"))?;
+        }
+
+        let mut bounds: Option<(Vec<usize>, Vec<usize>)> = None;
+        for (index, device) in self.flat_devices().iter().enumerate() {
+            if device.process_index() != *process_index {
+                continue;
+            }
+            let coordinates = shape
+                .iter()
+                .enumerate()
+                .map(|(axis, size)| (index / strides[axis]) % size)
+                .collect::<Vec<_>>();
+            if let Some((lower, upper)) = &mut bounds {
+                for axis in 0..shape.len() {
+                    lower[axis] = lower[axis].min(coordinates[axis]);
+                    upper[axis] = upper[axis].max(coordinates[axis]);
+                }
+            } else {
+                bounds = Some((coordinates.clone(), coordinates));
+            }
+        }
+        let Some((lower, upper)) = bounds else {
+            return Err(value_error("no devices belong to the requested process"));
+        };
+        let local_shape = lower
+            .iter()
+            .zip(&upper)
+            .map(|(start, end)| end - start + 1)
+            .collect::<Vec<_>>();
+        let local_size = local_shape.iter().try_fold(1usize, |size, dim| {
+            size.checked_mul(*dim)
+                .ok_or_else(|| value_error("local mesh shape overflows usize"))
+        })?;
+        let mut local_strides = vec![1; local_shape.len()];
+        let mut local_stride = 1usize;
+        for axis in (0..local_shape.len()).rev() {
+            local_strides[axis] = local_stride;
+            local_stride = local_stride
+                .checked_mul(local_shape[axis])
+                .ok_or_else(|| value_error("local mesh shape overflows usize"))?;
+        }
+        let contiguous_error = || {
+            value_error(
+                "When passing host local inputs to pjit, devices connected to a single host must form a contiguous subcube of the global device mesh",
+            )
+        };
+        let mut local_devices = Vec::with_capacity(local_size);
+        for local_index in 0..local_size {
+            let source_index = (0..shape.len()).try_fold(0usize, |index, axis| {
+                let coordinate = (local_index / local_strides[axis]) % local_shape[axis];
+                index
+                    .checked_add((lower[axis] + coordinate) * strides[axis])
+                    .ok_or_else(|| value_error("mesh device index overflows usize"))
+            })?;
+            let device = self
+                .flat_devices()
+                .get(source_index)
+                .ok_or_else(contiguous_error)?;
+            if device.process_index() != *process_index {
+                return Err(contiguous_error());
+            }
+            local_devices.push(device.clone());
+        }
+        Self::new(
+            MeshDevices::new(local_shape, local_devices)?,
+            self.axis_names().to_vec(),
+            Some(self.axis_types()),
+        )
+    }
+
     /// Source `is_multi_process`.
     pub fn is_multi_process(&self) -> bool {
         self.devices.size() != self.local_devices().len()
