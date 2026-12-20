@@ -24,3 +24,33 @@ fn parse_and_redact_mosaic_locations() {
     assert!(err.message.starts_with(MLIR_ERR_PREFIX));
     assert!(err.message.ends_with("mismatch"));
 }
+
+#[test]
+fn runtime_errors_are_reformatted_and_redacted() {
+    use jax::_src::pallas::mosaic::error_handling::{
+        mlir_error_to_verification_error, mosaic_error_from_runtime_error,
+        register_runtime_error_handler, verification_message,
+    };
+
+    let loc = r#"loc("add"(callsite("foo"("a.py":12:4))))"#;
+    let message = format!("Mosaic failure\n{loc}\ntrailing");
+    let error = mosaic_error_from_runtime_error(&message).unwrap().unwrap();
+    assert_eq!(error.message, "Mosaic failure\ntrailing");
+
+    // Non-Mosaic or location-less messages are skipped.
+    assert!(mosaic_error_from_runtime_error("plain error").unwrap().is_none());
+    assert!(mosaic_error_from_runtime_error("Mosaic without location")
+        .unwrap()
+        .is_none());
+
+    assert_eq!(
+        verification_message("top", &["first".to_owned(), "second".to_owned()]),
+        "top\n first\n second"
+    );
+    let verification = mlir_error_to_verification_error("mismatch", &["note".to_owned()]);
+    assert!(verification.message.ends_with("mismatch\n note"));
+
+    assert!(register_runtime_error_handler()
+        .to_string()
+        .contains("register_xla_runtime_error_handler"));
+}
