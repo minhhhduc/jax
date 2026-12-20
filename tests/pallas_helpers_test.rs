@@ -12,6 +12,7 @@ use jax::_src::pallas::helpers::{
     align_down, align_up, empty, empty_like, empty_like_aval, empty_ref_like, kernel, loop_body,
     loop_with_carry, prod_usize, select_ref, when, when_array, with_scoped,
 };
+use jax::_src::pallas::primitives::check_debug_print_format;
 
 fn source_error(error: CoreIrError) -> SourceError {
     match error {
@@ -109,6 +110,22 @@ fn loop_body_visits_lower_plus_index_times_step() {
         jax::_src::core::SourceErrorClass::ZeroDivisionError
     );
     assert!(seen.is_empty(), "a zero step does not iterate");
+}
+
+#[test]
+fn pallas_contract_boundaries_preserve_source_errors() {
+    let error = loop_body(isize::MIN, isize::MAX, 1, |_| {}).unwrap_err();
+    assert_eq!(
+        source_error(error).class(),
+        jax::_src::core::SourceErrorClass::OverflowError
+    );
+
+    assert!(source_error(check_debug_print_format("unmatched }", 0).unwrap_err())
+        .message()
+        .contains("Single '}' encountered in format string"));
+    assert!(source_error(check_debug_print_format("unmatched {", 0).unwrap_err())
+        .message()
+        .contains("Single '{' encountered in format string"));
 }
 
 #[test]

@@ -29,6 +29,10 @@ fn not_implemented(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::NotImplementedError, message))
 }
 
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
 /// Whether `x` is a power of two (`x != 0`).
 pub fn is_power_of_2(x: usize) -> bool {
     x != 0 && (x & (x - 1)) == 0
@@ -119,7 +123,18 @@ fn trip_count(lower: isize, upper: isize, step: isize) -> Result<isize, CoreIrEr
             "integer division or modulo by zero",
         )));
     }
-    Ok(crate::_src::pallas::utils::cdiv_signed((upper - lower) as i64, step as i64) as isize)
+    // Keep the subtraction and ceiling-division intermediates wider than the
+    // public index type; Python's integers do not wrap at this boundary.
+    let delta = upper as i128 - lower as i128;
+    let divisor = step as i128;
+    let numerator = delta + divisor - 1;
+    let count = if (numerator < 0) != (divisor < 0) {
+        -((-numerator).div_euclid(divisor))
+    } else {
+        numerator.div_euclid(divisor)
+    };
+    isize::try_from(count)
+        .map_err(|_| overflow_error("pallas loop trip count does not fit in isize"))
 }
 
 /// Source `loop` without a carry: call `body(lower + idx * step)` for each
