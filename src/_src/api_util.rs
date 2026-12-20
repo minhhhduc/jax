@@ -1347,7 +1347,7 @@ pub fn infer_argnums_and_argnames(
 
 /// Return type of [`resolve_argnums`]:
 /// `(donate_argnums, donate_argnames, static_argnums, static_argnames)`.
-pub type ResolvedArgnums = (Vec<usize>, Vec<String>, Vec<usize>, Vec<String>);
+pub type ResolvedArgnums = (Vec<isize>, Vec<String>, Vec<isize>, Vec<String>);
 
 /// Validate and complete `(donate_argnums, donate_argnames, static_argnums, static_argnames)`.
 pub fn resolve_argnums(
@@ -1369,30 +1369,10 @@ pub fn resolve_argnums(
                     ),
                 ));
             }
-            let s_nums: Vec<usize> = static_argnums
-                .unwrap_or(&[])
-                .iter()
-                .map(|&i| {
-                    usize::try_from(i).map_err(|_| {
-                        SourceError::new(
-                            SourceErrorClass::ValueError,
-                            format!("negative static_argnums {i} requires a known signature"),
-                        )
-                    })
-                })
-                .collect::<Result<_, _>>()?;
-            let d_nums: Vec<usize> = donate_argnums
-                .unwrap_or(&[])
-                .iter()
-                .map(|&i| {
-                    usize::try_from(i).map_err(|_| {
-                        SourceError::new(
-                            SourceErrorClass::ValueError,
-                            format!("negative donate_argnums {i} requires a known signature"),
-                        )
-                    })
-                })
-                .collect::<Result<_, _>>()?;
+            // Match JAX's signature-less path: built-ins cannot be validated,
+            // so preserve the caller's indices, including negative values.
+            let s_nums = static_argnums.unwrap_or(&[]).to_vec();
+            let d_nums = donate_argnums.unwrap_or(&[]).to_vec();
             (
                 d_nums,
                 Vec::new(),
@@ -1413,18 +1393,20 @@ pub fn resolve_argnums(
                 .iter()
                 .any(|p| p.kind == ParameterKind::VarPositional);
             let n_pos_args = sig.params.iter().filter(|p| p.kind.is_positional()).count();
-            let resolve_list = |raw: &[isize]| -> Result<Vec<usize>, SourceError> {
+            let resolve_list = |raw: &[isize]| -> Result<Vec<isize>, SourceError> {
                 raw.iter()
                     .map(|&i| {
                         if !has_var_pos && n_pos_args > 0 && i < 0 {
-                            Ok(i.rem_euclid(n_pos_args as isize) as usize)
+                            Ok(i.rem_euclid(n_pos_args as isize))
                         } else {
-                            usize::try_from(i).map_err(|_| {
-                                SourceError::new(
+                            if i < 0 {
+                                Err(SourceError::new(
                                     SourceErrorClass::ValueError,
                                     format!("invalid negative argnum {i}"),
-                                )
-                            })
+                                ))
+                            } else {
+                                Ok(i)
+                            }
                         }
                     })
                     .collect()
