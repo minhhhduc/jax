@@ -86,7 +86,14 @@ pub fn process_grid_to_3d_grid(
     let mut new_grid = Vec::with_capacity(prog_id_dims.len() + 1);
     let mut dims = Vec::with_capacity(prog_id_dims.len() + 1);
     if !collapse_dims.is_empty() {
-        let collapsed: usize = collapse_dims.iter().product();
+        let collapsed = collapse_dims.iter().try_fold(1usize, |size, &dim| {
+            size.checked_mul(dim).ok_or_else(|| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::AssertionError,
+                    "Cannot fix pallas kernel launch grid within CUDA limits",
+                ))
+            })
+        })?;
         if collapsed >= (1usize << 31) - 1 {
             return Err(CoreIrError::Source(SourceError::new(
                 SourceErrorClass::AssertionError,
@@ -106,10 +113,10 @@ pub fn process_grid_to_3d_grid(
 
 /// Source `_check_tensor_size`: shapes must have a power-of-two element count.
 pub fn check_tensor_size(shape: &[Option<usize>]) -> Result<(), CoreIrError> {
-    let size: usize = shape
-        .iter()
-        .map(|dim| dim.unwrap_or(1))
-        .product();
+    let size = shape.iter().try_fold(1usize, |size, dim| {
+        size.checked_mul(dim.unwrap_or(1))
+            .ok_or_else(|| value_error("array size overflow"))
+    })?;
     // Python `size & (size - 1) == 0` accepts 0 as a power of two.
     let power_of_2 = size == 0 || size.is_power_of_two();
     if !power_of_2 {
