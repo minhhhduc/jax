@@ -65,3 +65,15 @@ fn optional_live_plugin_compiles_add_jaxpr() {
     let executable = loaded.get_executable().expect("get executable");
     assert_eq!(executable.num_outputs().expect("num_outputs"), 1);
 }
+
+#[test]
+fn default_compile_options_request_one_replica_and_partition() {
+    let options = jax::_src::compiler::DEFAULT_COMPILE_OPTIONS;
+    // CompileOptionsProto.executable_build_options = 3 (length-delimited).
+    assert_eq!(options[0], 0x1A);
+    let len = options[1] as usize;
+    assert_eq!(len, options.len() - 2);
+    let build_options = &options[2..];
+    // ExecutableBuildOptionsProto.num_replicas = 4 and num_partitions = 5.
+    assert_eq!(build_options, &[0x20, 0x01, 0x28, 0x01]);
+}

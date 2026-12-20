@@ -16,6 +16,22 @@ use crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
 
 const MLIR_FORMAT: &[u8] = b"mlir";
 
+/// Source `CompileOptionsProto` defaults for a single-device compile:
+/// `executable_build_options { num_replicas = 1; num_partitions = 1 }`.
+///
+/// The XLA CPU client rejects an absent `CompileOptionsProto` because
+/// `ParseDeviceAssignmentCompileOptions` then derives a zero replica count;
+/// upstream JAX always serializes these build options.
+pub const DEFAULT_COMPILE_OPTIONS: &[u8] = &[0x1A, 0x04, 0x20, 0x01, 0x28, 0x01];
+
+fn compile_options_or_default(compile_options: &[u8]) -> &[u8] {
+    if compile_options.is_empty() {
+        DEFAULT_COMPILE_OPTIONS
+    } else {
+        compile_options
+    }
+}
+
 /// Errors raised while lowering or compiling a program for a PJRT backend.
 #[derive(Debug)]
 pub enum CompilerError {
@@ -68,11 +84,8 @@ pub fn compile_stablehlo(
         format: MLIR_FORMAT.as_ptr().cast::<c_char>(),
         format_size: MLIR_FORMAT.len(),
     };
-    let options_ptr = if compile_options.is_empty() {
-        ptr::null()
-    } else {
-        compile_options.as_ptr().cast::<c_char>()
-    };
+    let compile_options = compile_options_or_default(compile_options);
+    let options_ptr = compile_options.as_ptr().cast::<c_char>();
     // SAFETY: `program` and its backing `code`/`MLIR_FORMAT`/`compile_options`
     // buffers remain valid for the duration of the synchronous `compile_raw` call.
     let executable =
@@ -102,10 +115,6 @@ pub fn deserialize_executable(
     bytes: &[u8],
     compile_options: &[u8],
 ) -> Result<PjrtLoadedExecutable, CompilerError> {
-    let options = if compile_options.is_empty() {
-        None
-    } else {
-        Some(compile_options)
-    };
-    Ok(client.deserialize_and_load(bytes, options)?)
+    let compile_options = compile_options_or_default(compile_options);
+    Ok(client.deserialize_and_load(bytes, Some(compile_options))?)
 }
