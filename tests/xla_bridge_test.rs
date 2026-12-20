@@ -21,6 +21,7 @@ fn missing_plugin_path_returns_loader_error() {
 fn platform_contracts_preserve_alias_and_topology_validation() {
     assert_eq!(get_num_nodes_from_gpu_topology("2x3x8").unwrap(), 6);
     assert_eq!(get_num_nodes_from_gpu_topology(" 2 x 3 x 8 ").unwrap(), 6);
+    assert_eq!(get_num_nodes_from_gpu_topology("2x3xignored").unwrap(), 6);
     let error = get_num_nodes_from_gpu_topology("2x3").unwrap_err();
     assert!(
         error
@@ -51,7 +52,7 @@ fn platform_contracts_preserve_alias_and_topology_validation() {
 fn plugin_registration_contracts_parse_paths_and_name_values() {
     let separator = if cfg!(windows) { ';' } else { ':' };
     let entries = parse_pjrt_plugin_names_and_library_paths(&format!(
-        "cpu{separator}/root/cpu.so,bad,cuda{separator}/root/old.so,cuda{separator}/root/new.so"
+        "cpu{separator}/root/cpu.so,bad,cuda{separator}/root/old.so,cuda{separator}/root/new.so,rocm{separator}/root/a{separator}extra"
     ));
     assert_eq!(
         entries,
