@@ -1572,3 +1572,193 @@ impl std::fmt::Display for BlockMapping {
         }
     }
 }
+
+// ---------------------------------------------------------------------------
+// Grid specs and memory-space avals
+// ---------------------------------------------------------------------------
+
+/// The grid argument forms accepted by [`GridSpec`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GridSpecInput {
+    /// A single grid dimension.
+    Single(usize),
+    /// A positional grid.
+    Tuple(Vec<usize>),
+    /// A named grid of `(name, size)` pairs.
+    Named(Vec<(String, usize)>),
+}
+
+/// Source `GridSpec`: the grid parameters for `pallas_call`.
+#[derive(Clone, Debug, PartialEq)]
+pub struct GridSpec {
+    /// The grid sizes.
+    pub grid: Vec<GridMappingDim>,
+    /// The grid axis names, when the grid is named.
+    pub grid_names: Option<Vec<String>>,
+    /// Input block specs (`None` for `no_block_spec`).
+    pub in_specs: Vec<Option<BlockSpec>>,
+    /// Output block specs.
+    pub out_specs: Vec<Option<BlockSpec>>,
+    /// Scratch shape tree leaves.
+    pub scratch_shapes: Vec<ScratchShape>,
+}
+
+impl GridSpec {
+    /// Source `GridSpec.__init__` (the list→tuple leniency is type-level here;
+    /// a non-sequence `in_specs` cannot be expressed).
+    pub fn new(
+        grid: GridSpecInput,
+        in_specs: Vec<Option<BlockSpec>>,
+        out_specs: Vec<Option<BlockSpec>>,
+        scratch_shapes: Vec<ScratchShape>,
+    ) -> Result<Self, CoreIrError> {
+        let (grid_names, grid) = match grid {
+            GridSpecInput::Single(size) => (None, vec![GridMappingDim::Static(size)]),
+            GridSpecInput::Tuple(sizes) => (
+                None,
+                sizes.into_iter().map(GridMappingDim::Static).collect(),
+            ),
+            GridSpecInput::Named(pairs) => {
+                let (names, sizes): (Vec<String>, Vec<usize>) = pairs.into_iter().unzip();
+                (
+                    Some(names),
+                    sizes.into_iter().map(GridMappingDim::Static).collect(),
+                )
+            }
+        };
+        Ok(Self {
+            grid,
+            grid_names,
+            in_specs,
+            out_specs,
+            scratch_shapes,
+        })
+    }
+}
+
+/// Source `unzip_dynamic_grid_bounds`.
+///
+/// Returns the grid spec with dynamic bounds replaced by `None` (unless
+/// dynamic-shape export is enabled) and the dynamic bounds in order.
+pub fn unzip_dynamic_grid_bounds(
+    grid_spec: &GridSpec,
+    dynamic_shapes_export_enabled: bool,
+) -> (Vec<Option<GridMappingDim>>, Vec<GridMappingDim>) {
+    let dynamic_bounds: Vec<GridMappingDim> = grid_spec
+        .grid
+        .iter()
+        .copied()
+        .filter(|dim| matches!(dim, GridMappingDim::Dynamic(_)))
+        .collect();
+    let new_grid = grid_spec
+        .grid
+        .iter()
+        .map(|dim| match dim {
+            GridMappingDim::Static(size) => Some(GridMappingDim::Static(*size)),
+            GridMappingDim::Dynamic(_) => {
+                if dynamic_shapes_export_enabled {
+                    Some(*dim)
+                } else {
+                    None
+                }
+            }
+        })
+        .collect();
+    (new_grid, dynamic_bounds)
+}
+
+/// One pytree mismatch: `(path, what1-shape/kind, what2-shape/kind, reason)`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PytreeMismatch {
+    /// The key path to the mismatching leaf (empty for the root).
+    pub path: String,
+    /// The first tree's node description.
+    pub thing1: String,
+    /// The second tree's node description.
+    pub thing2: String,
+    /// Why the nodes differ.
+    pub explanation: String,
+}
+
+/// Source `pytreedef_mismatch_err_msg`.
+pub fn pytreedef_mismatch_err_msg(
+    what1: &str,
+    what2: &str,
+    mismatches: &[PytreeMismatch],
+) -> String {
+    let mut msg = vec![format!(
+        "Pytree for {what1} and {what2} do not match. There are {} mismatches, including:",
+        mismatches.len()
+    )];
+    for mismatch in mismatches {
+        let where_ = if mismatch.path.is_empty() {
+            String::new()
+        } else {
+            format!("at {}, ", mismatch.path)
+        };
+        msg.push(format!(
+            "    * {where_}{what1} is a {} but {what2} is a {}, so {}",
+            mismatch.thing1, mismatch.thing2, mismatch.explanation
+        ));
+    }
+    msg.join("\n")
+}
+
+/// Source `get_memory_space_aval`: the core memory space of an aval, if any.
+pub fn get_memory_space_aval(
+    aval: &AbstractValueRef,
+) -> Result<Option<crate::_src::core::MemorySpace>, CoreIrError> {
+    if let Some((inner, memory_space)) = aval.ref_parts() {
+        if let Some(space) = memory_space {
+            return Ok(Some(space));
+        }
+        return get_memory_space_aval(&inner);
+    }
+    if let Some(comparison) = aval.comparison() {
+        if comparison.memory_space == crate::_src::core::MemorySpace::Host {
+            return Ok(Some(crate::_src::core::MemorySpace::Host));
+        }
+    }
+    Ok(None)
+}
+
+/// Source `_get_sds`: the shape/dtype/space descriptor of a ref or array aval.
+pub fn get_sds(
+    aval: &AbstractValueRef,
+) -> Result<MemoryRef<MemorySpace>, CoreIrError> {
+    if let Some((inner, memory_space)) = aval.ref_parts() {
+        if let Some(space) = memory_space {
+            let comparison = inner.comparison().ok_or_else(|| {
+                value_error("memory-space ref avals must be shaped")
+            })?;
+            let pallas_space = match space {
+                crate::_src::core::MemorySpace::Any => MemorySpace::Any,
+                _ => MemorySpace::Default,
+            };
+            return Ok(MemoryRef::new(
+                AbstractValueRef::new(ShapedArray::new(
+                    comparison.shape,
+                    comparison.dtype,
+                    comparison.weak_type,
+                )),
+                Some(pallas_space),
+            ));
+        }
+        return get_sds(&inner);
+    }
+    let comparison = aval.comparison().ok_or_else(|| {
+        value_error("Unsupported abstract value for pallas_out_shape")
+    })?;
+    let pallas_space = match comparison.memory_space {
+        crate::_src::core::MemorySpace::Any => MemorySpace::Any,
+        _ => MemorySpace::Default,
+    };
+    Ok(MemoryRef::new(
+        AbstractValueRef::new(ShapedArray::new(
+            comparison.shape,
+            comparison.dtype,
+            comparison.weak_type,
+        )),
+        Some(pallas_space),
+    ))
+}
