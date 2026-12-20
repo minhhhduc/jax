@@ -28,3 +28,7 @@ pub mod truncnorm;
 pub mod uniform;
 pub mod vonmises;
 pub mod wrapcauchy;
+
+pub use core::{mode, rankdata, sem};
+#[allow(non_camel_case_types)]
+pub use kde::GaussianKde as gaussian_kde;

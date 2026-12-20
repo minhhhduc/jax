@@ -20,6 +20,14 @@ fn scipy_stats_public_facade_preserves_distribution_modules() {
     let _ = poisson::pmf;
 }
 
+#[test]
+fn scipy_stats_namespace_reexports_core_helpers() {
+    let _ = jax::scipy::stats::mode;
+    let _ = jax::scipy::stats::rankdata;
+    let _ = jax::scipy::stats::sem;
+    assert!(std::mem::size_of::<jax::scipy::stats::gaussian_kde>() > 0);
+}
+
 fn arr(values: Vec<f32>) -> CoreIrValue {
     Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
 }
