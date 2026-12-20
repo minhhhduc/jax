@@ -945,6 +945,60 @@ fn pallas_mosaic_gpu_call_contracts() {
 }
 
 #[test]
+fn pallas_mosaic_gpu_torch_alias_contracts() {
+    use jax::_src::pallas::mosaic_gpu::torch::{
+        TorchOutputAlias, output_input_aliases,
+    };
+
+    assert_eq!(
+        output_input_aliases(
+            3,
+            &[
+                TorchOutputAlias {
+                    output_tuple_indices: vec![],
+                    operand_tuple_indices: vec![],
+                    operand_index: 1,
+                },
+                TorchOutputAlias {
+                    output_tuple_indices: vec![2],
+                    operand_tuple_indices: vec![],
+                    operand_index: 4,
+                },
+            ]
+        )
+        .unwrap(),
+        vec![Some(1), None, Some(4)]
+    );
+    assert!(output_input_aliases(
+        1,
+        &[TorchOutputAlias {
+            output_tuple_indices: vec![],
+            operand_tuple_indices: vec![0],
+            operand_index: 0,
+        }]
+    )
+    .is_err());
+    assert!(output_input_aliases(
+        1,
+        &[TorchOutputAlias {
+            output_tuple_indices: vec![0, 1],
+            operand_tuple_indices: vec![],
+            operand_index: 0,
+        }]
+    )
+    .is_err());
+    assert!(output_input_aliases(
+        1,
+        &[TorchOutputAlias {
+            output_tuple_indices: vec![1],
+            operand_tuple_indices: vec![],
+            operand_index: 0,
+        }]
+    )
+    .is_err());
+}
+
+#[test]
 fn pallas_batch10_triton_core_registration_and_primitives() {
     use jax::_src::pallas::triton::{
         core::CompilerParams,
