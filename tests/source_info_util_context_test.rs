@@ -10,6 +10,13 @@ use std::cell::Cell;
 use std::sync::Arc;
 
 #[test]
+fn public_source_info_facade_exports_name_stack_contract() {
+    let stack = jax::extend::source_info_util::new_name_stack();
+    assert!(stack.is_empty());
+    assert_eq!(jax::extend::source_info_util::current_name_stack(), stack);
+}
+
+#[test]
 fn default_context_is_empty() {
     assert!(current().name_stack().is_empty());
     assert!(current_name_stack().is_empty());
