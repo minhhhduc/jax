@@ -56,6 +56,12 @@ fn indexed_shape_requires_matching_index_vectors() {
     assert!(source_error(indexed_shape(2, &[1, 1], &[4, 5]).unwrap_err())
         .message()
         .contains("Indices must have the same size, got 4 and 5"));
+    assert!(source_error(indexed_shape(2, &[1, 1], &[4]).unwrap_err())
+        .message()
+        .contains("The number of indices does not match ref.ndim=2"));
+    let empty = source_error(indexed_shape(0, &[], &[]).unwrap_err());
+    assert_eq!(empty.class(), jax::_src::core::SourceErrorClass::AssertionError);
+    assert!(empty.message().is_empty());
 }
 
 #[test]
