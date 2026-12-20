@@ -161,6 +161,7 @@ fn uninitialized_values_follow_the_dtype() {
         panic!("expected i16 storage");
     };
     assert_eq!(values, &[0]);
+
 }
 
 #[test]
@@ -176,6 +177,23 @@ fn dynamic_slice_padding_adds_and_removes_uninitialized_tail() {
 
     let unpadded = unpad_values_to_avoid_dynamic_slice_oob_shift(&padded, &[2]).unwrap();
     assert_eq!(host(&unpadded).shape(), &[3]);
+
+    let overflow = pad_values_to_avoid_dynamic_slice_oob_shift(
+        &value,
+        &[usize::MAX],
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(
+        source_error(overflow).class(),
+        jax::_src::core::SourceErrorClass::OverflowError
+    );
+
+    let overflow = uninitialized_value(&[usize::MAX, 2], DType::Float32).unwrap_err();
+    assert_eq!(
+        source_error(overflow).class(),
+        jax::_src::core::SourceErrorClass::OverflowError
+    );
 }
 
 #[test]

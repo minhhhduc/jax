@@ -34,6 +34,10 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
 fn type_error(message: impl Into<String>) -> SourceError {
     SourceError::new(SourceErrorClass::TypeError, message)
 }
@@ -149,7 +153,10 @@ pub fn multiple_of(operand: &CoreIrValue, _values: &[usize]) -> Result<CoreIrVal
 // ---------------------------------------------------------------------------
 
 fn full(shape: &[usize], value: Num, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    let size: usize = shape.iter().product();
+    let size = shape
+        .iter()
+        .try_fold(1usize, |size, &dim| size.checked_mul(dim))
+        .ok_or_else(|| overflow_error("uninitialized value shape exceeds usize"))?;
     let storage = nums_to_storage(&vec![value; size], dtype);
     let array = HostArray::from_storage(shape.to_vec(), storage).map_err(|error| {
         CoreIrError::Source(SourceError::new(
@@ -204,8 +211,12 @@ pub fn pad_values_to_avoid_dynamic_slice_oob_shift(
     let dtype = host_dtype(value)?;
     let mut padding_config: Vec<(isize, isize, isize)> = slice_sizes
         .iter()
-        .map(|&size| (0, size as isize, 0))
-        .collect();
+        .map(|&size| {
+            isize::try_from(size)
+                .map(|size| (0, size, 0))
+                .map_err(|_| overflow_error("dynamic-slice padding exceeds isize"))
+        })
+        .collect::<Result<_, _>>()?;
     if unpad {
         padding_config = padding_config
             .into_iter()
