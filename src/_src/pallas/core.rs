@@ -35,6 +35,10 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
 fn type_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
 }
@@ -773,7 +777,9 @@ impl BlockDim {
     pub fn start_index(self, index: usize) -> Result<usize, CoreIrError> {
         match self {
             Self::Squeezed | Self::Element { .. } => Ok(index),
-            Self::Blocked(block_size) => Ok(block_size * index),
+            Self::Blocked(block_size) => block_size
+                .checked_mul(index)
+                .ok_or_else(|| overflow_error("blocked dimension start index overflows usize")),
             other => Err(value_error(format!(
                 "Unsupported block dim type: {other:?}"
             ))),
@@ -1430,15 +1436,24 @@ pub struct GridMapping {
 impl GridMapping {
     /// Source `check_invariants`.
     pub fn check_invariants(&self) -> Result<(), CoreIrError> {
-        if self.block_mappings.len() != self.num_inputs + self.num_outputs {
+        let expected_block_mappings = self
+            .num_inputs
+            .checked_add(self.num_outputs)
+            .ok_or_else(|| overflow_error("GridMapping block-mapping count overflows usize"))?;
+        if self.block_mappings.len() != expected_block_mappings {
             return Err(value_error(format!(
                 "GridMapping expects {} block mappings for {} inputs and {} outputs",
-                self.num_inputs + self.num_outputs,
+                expected_block_mappings,
                 self.num_inputs,
                 self.num_outputs
             )));
         }
-        if self.index_map_avals.len() != self.grid.len() + self.num_index_operands {
+        let expected_index_map_avals = self
+            .grid
+            .len()
+            .checked_add(self.num_index_operands)
+            .ok_or_else(|| overflow_error("GridMapping index-aval count overflows usize"))?;
+        if self.index_map_avals.len() != expected_index_map_avals {
             return Err(value_error(
                 "GridMapping index_map_avals must cover the grid and index operands",
             ));
