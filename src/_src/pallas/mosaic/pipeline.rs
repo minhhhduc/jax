@@ -14,6 +14,17 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn zero_division_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::ZeroDivisionError,
+        message,
+    ))
+}
+
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(
         SourceErrorClass::NotImplementedError,
@@ -34,7 +45,12 @@ pub fn create_blocked_slice(
     dim_size: i64,
     tiling: Option<i64>,
 ) -> Result<DynamicSlice, CoreIrError> {
-    let block_start = block_size * block_index;
+    if block_size == 0 {
+        return Err(zero_division_error("integer modulo by zero"));
+    }
+    let block_start = block_size
+        .checked_mul(block_index)
+        .ok_or_else(|| overflow_error("block slice start overflows int64"))?;
     let dim_rem = dim_size.rem_euclid(block_size);
     if dim_rem == 0 {
         return Ok(DynamicSlice {
@@ -47,6 +63,9 @@ pub fn create_blocked_slice(
             "If tiling is None, block_size must divide dim_size.",
         ));
     };
+    if tiling == 0 {
+        return Err(zero_division_error("integer modulo by zero"));
+    }
     if block_size.rem_euclid(tiling) != 0 {
         return Err(value_error(format!(
             "Block size must divide tiling: block_size={block_size}, tiling={tiling}"
@@ -74,6 +93,11 @@ pub fn create_bounded_slice(
     tiling: Option<i64>,
 ) -> Result<DynamicSlice, CoreIrError> {
     if let Some(t) = tiling
+        && t == 0
+    {
+        return Err(zero_division_error("integer modulo by zero"));
+    }
+    if let Some(t) = tiling
         && block_size.rem_euclid(t) != 0
     {
         return Err(value_error(format!(
@@ -86,8 +110,13 @@ pub fn create_bounded_slice(
             size: slice_size,
         });
     };
-    let is_oob = slice_start + slice_size > dim_size;
-    let remaining = dim_size - slice_start;
+    let end = slice_start
+        .checked_add(slice_size)
+        .ok_or_else(|| overflow_error("bounded slice end overflows int64"))?;
+    let is_oob = end > dim_size;
+    let remaining = dim_size
+        .checked_sub(slice_start)
+        .ok_or_else(|| overflow_error("bounded slice remainder overflows int64"))?;
     let rounded_size = if is_oob { remaining } else { slice_size };
     Ok(DynamicSlice {
         start: slice_start,
