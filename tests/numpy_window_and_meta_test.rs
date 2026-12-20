@@ -50,6 +50,17 @@ fn window_functions_match_upstream_examples_and_symmetry() {
 }
 
 #[test]
+fn window_functions_preserve_odd_length_mirror_contract() {
+    let blackman_values = data(&blackman(5).unwrap());
+    assert_eq!(blackman_values[1], blackman_values[3]);
+    assert_eq!(blackman_values[2], 1.0);
+
+    let hamming_values = data(&hamming(5).unwrap());
+    assert_eq!(hamming_values[1], hamming_values[3]);
+    assert_eq!(hamming_values[0], hamming_values[4]);
+}
+
+#[test]
 fn array_api_metadata_and_state_bitcast_shape() {
     assert!(check_api_version(None).is_ok());
     assert!(check_api_version(Some(ARRAY_API_VERSION)).is_ok());
