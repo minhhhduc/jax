@@ -146,7 +146,7 @@ fn mosaic_gpu_utils_constraints_and_mask_info() {
     use jax::experimental::mosaic::gpu::constraints::SmemTransforms;
     use jax::experimental::mosaic::gpu::utils::{ptx_constraint, PtxValueType};
     use jax::experimental::pallas::ops::tpu::splash_attention::splash_attention_mask_info::{
-        classify_block_mask, downcast_to_small_type, SmallIntArray,
+        check_mask, classify_block_mask, downcast_to_small_type, SmallIntArray,
     };
 
     assert_eq!(ptx_constraint(PtxValueType::Int(32)).unwrap(), "r");
@@ -160,6 +160,9 @@ fn mosaic_gpu_utils_constraints_and_mask_info() {
     assert_eq!(downcast_to_small_type(&[0, 5, 127]).unwrap(), SmallIntArray::I8(vec![0, 5, 127]));
     assert_eq!(downcast_to_small_type(&[0, 200]).unwrap(), SmallIntArray::I16(vec![0, 200]));
     assert!(downcast_to_small_type(&[-1]).is_err());
+    assert!(check_mask(&[true, false, false, true], (2, 2)).is_ok());
+    assert!(check_mask(&[true, false, false, false], (2, 2)).is_err());
+    assert!(check_mask(&[], (0, 0)).is_ok());
     assert_eq!(classify_block_mask(&[false, false]), 0);
     assert_eq!(classify_block_mask(&[false, true]), 1);
     assert_eq!(classify_block_mask(&[true, true]), 2);
