@@ -1651,3 +1651,126 @@ fn mosaic_gpu_fragmented_array_pure_helpers() {
     ));
     assert_eq!(Unreduced { times: 2 }.times, 2);
 }
+
+#[test]
+fn mosaic_gpu_tiled_layout_validation() {
+    fn source_error(error: jax::_src::core::CoreIrError) -> jax::_src::core::SourceError {
+        match error {
+            jax::_src::core::CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+    use jax::experimental::mosaic::gpu::fragmented_array::{
+        LayoutDim, TiledLayoutSpec, Tiling, validate_tiled_layout,
+    };
+
+    let valid = TiledLayoutSpec {
+        tiling: Tiling::new(vec![vec![128, 2], vec![32, 2]]).unwrap(),
+        warp_dims: vec![LayoutDim::Dim(-4)],
+        lane_dims: vec![LayoutDim::Dim(-2)],
+        vector_dim: -1,
+        unreduced_operation: None,
+        check_canonical: true,
+    };
+    assert!(validate_tiled_layout(&valid).is_ok());
+
+    let empty = TiledLayoutSpec {
+        tiling: Tiling::new(vec![]).unwrap(),
+        ..valid.clone()
+    };
+    assert!(source_error(validate_tiled_layout(&empty).unwrap_err())
+        .message()
+        .contains("Tiling must have at least one tile"));
+
+    let duplicate = TiledLayoutSpec {
+        lane_dims: vec![LayoutDim::Dim(-4)],
+        ..valid.clone()
+    };
+    assert!(source_error(validate_tiled_layout(&duplicate).unwrap_err())
+        .message()
+        .contains("Duplicate partitioning dimensions"));
+
+    let positive = TiledLayoutSpec {
+        warp_dims: vec![LayoutDim::Dim(4)],
+        ..valid.clone()
+    };
+    assert!(source_error(validate_tiled_layout(&positive).unwrap_err())
+        .message()
+        .contains("All dimensions must be negative"));
+
+    let out_of_range = TiledLayoutSpec {
+        warp_dims: vec![LayoutDim::Dim(-8)],
+        ..valid.clone()
+    };
+    assert!(source_error(validate_tiled_layout(&out_of_range).unwrap_err())
+        .message()
+        .contains("Dimension out of range"));
+
+    let bad_warp = TiledLayoutSpec {
+        warp_dims: vec![LayoutDim::Replicated(2)],
+        ..valid.clone()
+    };
+    assert!(source_error(validate_tiled_layout(&bad_warp).unwrap_err())
+        .message()
+        .contains("The product of warp dims does not equal the number of warps in a warpgroup"));
+
+    let bad_lane = TiledLayoutSpec {
+        lane_dims: vec![LayoutDim::Replicated(16)],
+        ..valid.clone()
+    };
+    assert!(source_error(validate_tiled_layout(&bad_lane).unwrap_err())
+        .message()
+        .contains("The product of lane dims does not equal the warp size"));
+
+    let missing_op = TiledLayoutSpec {
+        lane_dims: vec![LayoutDim::Unreduced(32)],
+        ..valid.clone()
+    };
+    assert!(source_error(validate_tiled_layout(&missing_op).unwrap_err())
+        .message()
+        .contains("layout has unreduced dimensions but unreduced_operation is None"));
+    let unexpected_op = TiledLayoutSpec {
+        unreduced_operation: Some("max".to_owned()),
+        ..valid.clone()
+    };
+    assert!(source_error(validate_tiled_layout(&unexpected_op).unwrap_err())
+        .message()
+        .contains("unreduced_operation is set but layout has no unreduced dimensions"));
+
+    // A redundant repeated tiling is not canonical.
+    let non_canonical = TiledLayoutSpec {
+        tiling: Tiling::new(vec![vec![8, 4], vec![8, 4]]).unwrap(),
+        warp_dims: vec![LayoutDim::Dim(-1)],
+        lane_dims: vec![LayoutDim::Replicated(4), LayoutDim::Dim(-2)],
+        vector_dim: -3,
+        unreduced_operation: None,
+        check_canonical: true,
+    };
+    assert!(source_error(validate_tiled_layout(&non_canonical).unwrap_err())
+        .message()
+        .contains("is not canonical."));
+
+    let mut unchecked = non_canonical;
+    unchecked.check_canonical = false;
+    assert!(validate_tiled_layout(&unchecked).is_ok());
+
+    // Tiling helpers.
+    assert_eq!(
+        Tiling::new(vec![vec![8, 8], vec![8, 8]]).unwrap().canonicalize().unwrap(),
+        Tiling::new(vec![vec![8, 8]]).unwrap()
+    );
+    assert_eq!(
+        Tiling::new(vec![vec![8, 8], vec![1, 4]])
+            .unwrap()
+            .canonicalize()
+            .unwrap(),
+        Tiling::new(vec![vec![8, 8], vec![4]]).unwrap()
+    );
+    let tiling = Tiling::new(vec![vec![8, 4]]).unwrap();
+    assert_eq!(tiling.tile_strides(&[4, 1]), vec![4 * 8, 1 * 4, 4, 1]);
+    assert_eq!(
+        tiling.tile_dimension(0).unwrap(),
+        vec![true, false, true, false]
+    );
+    assert!(tiling.tile_dimension(2).is_err());
+}
