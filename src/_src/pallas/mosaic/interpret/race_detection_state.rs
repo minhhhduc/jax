@@ -20,15 +20,29 @@ fn range_entry_to_bounds(entry: RangeEntry) -> (isize, isize) {
 }
 
 pub fn slices_overlap(a: RangeEntry, b: RangeEntry) -> bool {
+    if matches!(a, RangeEntry::Slice { start, stop, .. } if start >= stop)
+        || matches!(b, RangeEntry::Slice { start, stop, .. } if start >= stop)
+    {
+        return false;
+    }
     let (a0, a1) = range_entry_to_bounds(a);
     let (b0, b1) = range_entry_to_bounds(b);
     (a0 <= b0 && b0 < a1) || (b0 <= a0 && a0 < b1)
 }
 
 pub fn ranges_overlap(r1: &[RangeEntry], r2: &[RangeEntry]) -> bool {
-    r1.iter()
-        .zip(r2.iter())
-        .all(|(&a, &b)| slices_overlap(a, b))
+    let full_range = RangeEntry::Slice {
+        start: 0,
+        stop: isize::MAX,
+        step: None,
+    };
+    let dimensions = r1.len().max(r2.len());
+    (0..dimensions).all(|axis| {
+        slices_overlap(
+            r1.get(axis).copied().unwrap_or(full_range),
+            r2.get(axis).copied().unwrap_or(full_range),
+        )
+    })
 }
 
 #[derive(Debug, Clone)]
