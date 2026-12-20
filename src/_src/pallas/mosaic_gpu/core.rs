@@ -18,3 +18,289 @@ impl TraceScope {
         }
     }
 }
+
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::dtypes::{DType, DTypeKind, itemsize_bits};
+use crate::_src::pallas::mosaic_gpu::lowering::LoweringSemantics;
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+fn not_implemented(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        message,
+    ))
+}
+
+/// Source `DimensionSemantics`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum DimensionSemantics {
+    /// Dimensions may execute in any order.
+    Parallel,
+    /// Dimensions must execute sequentially.
+    Sequential,
+}
+
+/// One index expression for [`is_trivial_index`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IndexPart {
+    /// `...`
+    Ellipsis,
+    /// `:` (a full slice).
+    Full,
+    /// `slice(start, stop, step)`.
+    Slice {
+        /// Start (or `None`).
+        start: Option<isize>,
+        /// Stop (or `None`).
+        stop: Option<isize>,
+        /// Step (or `None`).
+        step: Option<isize>,
+    },
+}
+
+fn slice_selects_all(part: IndexPart, dim: usize) -> bool {
+    match part {
+        IndexPart::Full => true,
+        IndexPart::Slice { start, stop, step } => {
+            matches!(start, None | Some(0))
+                && match stop {
+                    None => true,
+                    Some(value) => value >= 0 && value as usize == dim,
+                }
+                && matches!(step, None | Some(1))
+        }
+        IndexPart::Ellipsis => false,
+    }
+}
+
+/// Source `is_trivial_index`: whether `idx` selects the entire shape.
+pub fn is_trivial_index(idx: &[IndexPart], shape: &[usize]) -> bool {
+    if idx.len() > 1 {
+        return idx
+            .iter()
+            .zip(shape)
+            .all(|(part, &dim)| slice_selects_all(*part, dim));
+    }
+    match idx.first() {
+        Some(IndexPart::Ellipsis) => true,
+        Some(part) => shape.len() == 1 && slice_selects_all(*part, shape[0]),
+        None => false,
+    }
+}
+
+/// Source `MemorySpace`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum MemorySpace {
+    /// Global memory.
+    Gmem,
+    /// Shared memory.
+    Smem,
+    /// Tensor memory (Blackwell).
+    Tmem,
+    /// Registers.
+    Regs,
+}
+
+impl MemorySpace {
+    /// The source enum value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Gmem => "gmem",
+            Self::Smem => "smem",
+            Self::Tmem => "tmem",
+            Self::Regs => "regs",
+        }
+    }
+}
+
+/// Source `SemaphoreType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum SemaphoreType {
+    /// A regular semaphore.
+    Regular,
+    /// A barrier semaphore.
+    Barrier,
+}
+
+impl SemaphoreType {
+    /// The source enum value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Barrier => "barrier",
+        }
+    }
+
+    /// Source `get_array_aval`/`get_ref_aval`: extended semaphore dtypes are
+    /// not representable on the port's avals.
+    pub fn get_array_aval(self) -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "mosaic_gpu.SemaphoreType.get_array_aval (extended semaphore dtype)",
+        }
+    }
+}
+
+/// Source `PrimitiveSemantics`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum PrimitiveSemantics {
+    /// Warp-level primitive.
+    Warp,
+    /// Warpgroup-level primitive.
+    Warpgroup,
+}
+
+/// Source `LANExWG_SEMANTICS`.
+pub const LANE_X_WG_SEMANTICS: (LoweringSemantics, PrimitiveSemantics) =
+    (LoweringSemantics::Lane, PrimitiveSemantics::Warpgroup);
+/// Source `LANExWARP_SEMANTICS`.
+pub const LANE_X_WARP_SEMANTICS: (LoweringSemantics, PrimitiveSemantics) =
+    (LoweringSemantics::Lane, PrimitiveSemantics::Warp);
+/// Source `WGxWG_SEMANTICS`.
+pub const WG_X_WG_SEMANTICS: (LoweringSemantics, PrimitiveSemantics) =
+    (LoweringSemantics::Warpgroup, PrimitiveSemantics::Warpgroup);
+/// Source `WGxWARP_SEMANTICS`.
+pub const WG_X_WARP_SEMANTICS: (LoweringSemantics, PrimitiveSemantics) =
+    (LoweringSemantics::Warpgroup, PrimitiveSemantics::Warp);
+
+/// Source `MAX_COLLECTIVE_IDS` from `mgpu.launch_context`.
+pub const MAX_COLLECTIVE_IDS: usize = 32;
+
+/// Source `CompilerParams`: Mosaic GPU compiler parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompilerParams {
+    /// Allow approximate math implementations.
+    pub approx_math: bool,
+    /// Per-grid-dimension execution semantics.
+    pub dimension_semantics: Option<Vec<DimensionSemantics>>,
+    /// Sequential stages active concurrently.
+    pub max_concurrent_steps: usize,
+    /// Skip conservative automatic barriers.
+    pub unsafe_no_auto_barriers: bool,
+    /// Shared memory reserved for cross-warp reductions.
+    pub reduction_scratch_bytes: usize,
+    /// Number of profiler events per invocation.
+    pub profile_space: usize,
+    /// Directory for profiling traces.
+    pub profile_dir: String,
+    /// Profiling trace scope.
+    pub profile_trace_scope: TraceScope,
+    /// Drop profiler events beyond `profile_space`.
+    pub profile_bounds_check: bool,
+    /// Lowering semantics.
+    pub lowering_semantics: LoweringSemantics,
+    /// Skip the cross-device barrier before launch.
+    pub skip_device_barrier: bool,
+    /// Kernel performs cross-process communication.
+    pub is_multi_process: bool,
+    /// Collective kernel id.
+    pub collective_id: Option<usize>,
+}
+
+impl Default for CompilerParams {
+    fn default() -> Self {
+        Self {
+            approx_math: false,
+            dimension_semantics: None,
+            max_concurrent_steps: 1,
+            unsafe_no_auto_barriers: false,
+            reduction_scratch_bytes: 128 * 4 * 4,
+            profile_space: 0,
+            profile_dir: String::new(),
+            profile_trace_scope: TraceScope::Warpgroup,
+            profile_bounds_check: false,
+            lowering_semantics: LoweringSemantics::Warpgroup,
+            skip_device_barrier: false,
+            is_multi_process: false,
+            collective_id: None,
+        }
+    }
+}
+
+impl CompilerParams {
+    /// Source `__post_init__` validation (the port validates after
+    /// construction instead of inside a dataclass initializer).
+    pub fn validate(&self) -> Result<(), CoreIrError> {
+        if let Some(collective_id) = self.collective_id
+            && collective_id >= MAX_COLLECTIVE_IDS
+        {
+            return Err(value_error(format!(
+                "collective_id must be in [0, {MAX_COLLECTIVE_IDS}), got {collective_id}"
+            )));
+        }
+        if (self.profile_space != 0) != (!self.profile_dir.is_empty()) {
+            return Err(value_error(
+                "Either both profile_space and profile_dir must be set, or neither.",
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Source `align_to`.
+pub fn align_to(x: i64, alignment: i64) -> i64 {
+    crate::_src::pallas::utils::align_to(x, alignment)
+}
+
+/// A ref's shape and dtype for [`ref_group_size`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RefShape<'a> {
+    /// The ref shape.
+    pub shape: &'a [usize],
+    /// The ref dtype.
+    pub dtype: DType,
+}
+
+/// Source `_ref_group_size`: bytes used by a group of aliased SMEM refs.
+pub fn ref_group_size(refs: &[RefShape<'_>]) -> Result<usize, CoreIrError> {
+    let mut size = 0usize;
+    for reference in refs {
+        size = usize::try_from(align_to(size as i64, SMEM_ALIGNMENT as i64))
+            .expect("non-negative aligned size");
+        let bits = itemsize_bits(reference.dtype)
+            .map_err(|error| value_error(error.to_string()))?;
+        if !matches!(
+            reference.dtype.kind(),
+            DTypeKind::SignedInteger
+                | DTypeKind::UnsignedInteger
+                | DTypeKind::RealFloating
+        ) {
+            return Err(not_implemented(format!(
+                "Unsupported dtype: {}",
+                reference.dtype
+            )));
+        }
+        let ref_bits = reference.shape.iter().product::<usize>() * usize::from(bits);
+        if ref_bits % 8 != 0 {
+            return Err(value_error(format!(
+                "Only byte-aligned shapes are supported. Got shape: {}{:?}",
+                reference.dtype, reference.shape
+            )));
+        }
+        size += ref_bits / 8;
+    }
+    Ok(size)
+}
+
+/// Source `_check_no_semaphore_outputs`: needs semaphore dtypes on outputs.
+pub fn check_no_semaphore_outputs() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "mosaic_gpu.check_no_semaphore_outputs (extended semaphore dtype)",
+    }
+}
+
+/// Source `alloc_semaphore`: allocates a GMEM semaphore ref (needs refs).
+pub fn alloc_semaphore() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "mosaic_gpu.alloc_semaphore (ref allocation)",
+    }
+}
+
+/// Source `infer_tmem_layout`: needs the tcgen05 layout inference.
+pub fn infer_tmem_layout() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "mosaic_gpu.infer_tmem_layout (tcgen05)",
+    }
+}
