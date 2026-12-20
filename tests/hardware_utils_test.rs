@@ -191,3 +191,11 @@ fn function_like_macros_forward_to_the_same_hardware_probes() {
     );
     assert_eq!(jax::get_shm_size_in_mb!(), get_shm_size_in_mb());
 }
+
+#[test]
+fn hardware_utils_contract_surface_preserves_probe_sentinels() {
+    assert_eq!(num_available_amd_gpus(Some(BigInt::from(0_u8))), BigInt::from(0_u8));
+    assert!(get_shm_size_in_mb().is_finite());
+    let (count, version) = num_available_tpu_chips_and_device_id();
+    assert_eq!(count == BigInt::from(0_u8), version.is_none());
+}
