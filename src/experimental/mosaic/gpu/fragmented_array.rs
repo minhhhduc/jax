@@ -200,22 +200,26 @@ impl Tiling {
     }
 
     /// Source `tile_strides`: strides after applying the tiling.
-    pub fn tile_strides(&self, strides: &[usize]) -> Vec<usize> {
+    pub fn tile_strides(&self, strides: &[usize]) -> Result<Vec<usize>, CoreIrError> {
         let mut strides = strides.to_vec();
         for tile in &self.tiles {
+            if tile.len() > strides.len() {
+                return Err(value_error("Tiling rank exceeds stride rank"));
+            }
             let untiled = strides[..strides.len() - tile.len()].to_vec();
             let tiled = &strides[strides.len() - tile.len()..];
             let mut next = untiled;
-            next.extend(
-                tiled
-                    .iter()
-                    .zip(tile)
-                    .map(|(&stride, &tile_dim)| stride * tile_dim),
-            );
+            for (&stride, &tile_dim) in tiled.iter().zip(tile) {
+                next.push(
+                    stride
+                        .checked_mul(tile_dim)
+                        .ok_or_else(|| value_error("Tiled stride exceeds host limits"))?,
+                );
+            }
             next.extend_from_slice(tiled);
             strides = next;
         }
-        strides
+        Ok(strides)
     }
 
     /// Source `tile_dimension`: which output dims came from `dim`.
@@ -230,7 +234,7 @@ impl Tiling {
         let mut strides = vec![1usize; tiling_rank];
         strides[dim] = 0;
         Ok(self
-            .tile_strides(&strides)
+            .tile_strides(&strides)?
             .into_iter()
             .map(|stride| stride == 0)
             .collect())
@@ -416,11 +420,15 @@ impl Tiling {
                     py_tuple(&orig_shape)
                 ))
             };
-            if tile.len() > shape.len() {
+            let tile_width = tile
+                .len()
+                .checked_mul(2)
+                .ok_or_else(|| value_error("Tiling rank exceeds host limits"))?;
+            if tile_width > shape.len() {
                 return Err(fail());
             }
-            let untiled = shape[..shape.len() - 2 * tile.len()].to_vec();
-            let tiled = &shape[shape.len() - 2 * tile.len()..shape.len() - tile.len()];
+            let untiled = shape[..shape.len() - tile_width].to_vec();
+            let tiled = &shape[shape.len() - tile_width..shape.len() - tile.len()];
             let tiling = &shape[shape.len() - tile.len()..];
             if tiling != tile.as_slice() {
                 return Err(fail());
@@ -430,7 +438,11 @@ impl Tiling {
                 tiled
                     .iter()
                     .zip(tile)
-                    .map(|(&dim, &tile_dim)| dim * tile_dim),
+                    .map(|(&dim, &tile_dim)| {
+                        dim.checked_mul(tile_dim)
+                            .ok_or_else(|| value_error("Untiled shape exceeds host limits"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
             );
             shape = next;
         }
@@ -465,9 +477,12 @@ impl Tiling {
     }
 
     /// Source `tile_indices`.
-    pub fn tile_indices(&self, indices: &[usize]) -> Vec<usize> {
+    pub fn tile_indices(&self, indices: &[usize]) -> Result<Vec<usize>, CoreIrError> {
         let mut indices = indices.to_vec();
         for tile in &self.tiles {
+            if tile.len() > indices.len() || tile.contains(&0) {
+                return Err(value_error("Tiling does not apply to index rank"));
+            }
             let untiled = indices[..indices.len() - tile.len()].to_vec();
             let tiled = &indices[indices.len() - tile.len()..];
             let mut next = untiled;
@@ -475,15 +490,22 @@ impl Tiling {
             next.extend(tiled.iter().zip(tile).map(|(&index, &tile_dim)| index % tile_dim));
             indices = next;
         }
-        indices
+        Ok(indices)
     }
 
     /// Source `untile_indices`.
-    pub fn untile_indices(&self, indices: &[usize]) -> Vec<usize> {
+    pub fn untile_indices(&self, indices: &[usize]) -> Result<Vec<usize>, CoreIrError> {
         let mut indices = indices.to_vec();
         for tile in self.tiles.iter().rev() {
-            let untiled = indices[..indices.len() - 2 * tile.len()].to_vec();
-            let outer = &indices[indices.len() - 2 * tile.len()..indices.len() - tile.len()];
+            let tile_width = tile
+                .len()
+                .checked_mul(2)
+                .ok_or_else(|| value_error("Tiling rank exceeds host limits"))?;
+            if tile_width > indices.len() || tile.contains(&0) {
+                return Err(value_error("Untiling does not apply to index rank"));
+            }
+            let untiled = indices[..indices.len() - tile_width].to_vec();
+            let outer = &indices[indices.len() - tile_width..indices.len() - tile.len()];
             let inner = &indices[indices.len() - tile.len()..];
             let mut next = untiled;
             next.extend(
@@ -491,11 +513,17 @@ impl Tiling {
                     .iter()
                     .zip(inner)
                     .zip(tile)
-                    .map(|((&outer, &inner), &tile_dim)| outer * tile_dim + inner),
+                    .map(|((&outer, &inner), &tile_dim)| {
+                        outer
+                            .checked_mul(tile_dim)
+                            .and_then(|value| value.checked_add(inner))
+                            .ok_or_else(|| value_error("Untiled index exceeds host limits"))
+                    })
+                    .collect::<Result<Vec<_>, _>>()?,
             );
             indices = next;
         }
-        indices
+        Ok(indices)
     }
 }
 

@@ -2049,7 +2049,8 @@ fn mosaic_gpu_tiled_layout_validation() {
         Tiling::new(vec![vec![8, 8], vec![4]]).unwrap()
     );
     let tiling = Tiling::new(vec![vec![8, 4]]).unwrap();
-    assert_eq!(tiling.tile_strides(&[4, 1]), vec![4 * 8, 1 * 4, 4, 1]);
+    assert_eq!(tiling.tile_strides(&[4, 1]).unwrap(), vec![4 * 8, 1 * 4, 4, 1]);
+    assert!(tiling.tile_strides(&[4]).is_err());
     assert_eq!(
         tiling.tile_dimension(0).unwrap(),
         vec![true, false, true, false]
@@ -2079,8 +2080,10 @@ fn mosaic_gpu_tiling_methods_and_layout_shapes() {
         .contains("is not a valid result of applying tiling Tiling((2, 2))"));
     assert_eq!(tiling.remove_dimension(1).unwrap(), Tiling::new(vec![vec![2]]).unwrap());
     assert!(tiling.remove_dimension(2).is_err());
-    assert_eq!(tiling.tile_indices(&[3, 3]), vec![1, 1, 1, 1]);
-    assert_eq!(tiling.untile_indices(&[1, 1, 1, 1]), vec![3, 3]);
+    assert_eq!(tiling.tile_indices(&[3, 3]).unwrap(), vec![1, 1, 1, 1]);
+    assert_eq!(tiling.untile_indices(&[1, 1, 1, 1]).unwrap(), vec![3, 3]);
+    assert!(tiling.tile_indices(&[3]).is_err());
+    assert!(tiling.untile_indices(&[1, 1, 1]).is_err());
 
     let spec = TiledLayoutSpec {
         tiling: Tiling::new(vec![vec![128, 2], vec![32, 2]]).unwrap(),
