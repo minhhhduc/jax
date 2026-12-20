@@ -1,4 +1,6 @@
-use jax::_src::compiler::{add_disabled_hlo_pass, compile_jaxpr, CompilerEffortLevel};
+use jax::_src::compiler::{
+    add_disabled_hlo_pass, compile_jaxpr, validate_stablehlo_text, CompilerEffortLevel,
+};
 use jax::_src::core::{
     AbstractValueRef, Atom, CoreIrValue, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext,
     JaxprEqnContextProvider, JaxprParams, ShapedArray, SourceError, Var, new_jaxpr_eqn,
@@ -7,6 +9,7 @@ use jax::_src::core::{
 use jax::_src::dtypes::DType;
 use jax::_src::effects::Effects;
 use jax::_src::source_info_util::new_source_info;
+use jax::_src::stages::Wrapped;
 use jax::_src::xla_bridge::{PJRT_PLUGIN_PATH_ENV, PjrtBackend, default_backend_plugin_path};
 use num_bigint::BigInt;
 
@@ -100,5 +103,19 @@ fn compiler_error_display_preserves_source_lowering_message() {
     assert_eq!(
         error.to_string(),
         "compiler lowering error: invalid StableHLO module"
+    );
+}
+
+#[test]
+fn compiler_frontend_rejects_empty_stablehlo_before_pjrt() {
+    let error = validate_stablehlo_text(" \n\t").unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "compiler lowering error: StableHLO MLIR text must not be empty"
+    );
+    let empty_name_error = Wrapped::new("", build_add_jaxpr()).lower().unwrap_err();
+    assert_eq!(
+        empty_name_error.to_string(),
+        "StableHLO module name must not be empty"
     );
 }
