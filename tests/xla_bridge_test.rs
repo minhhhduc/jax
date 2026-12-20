@@ -1,7 +1,10 @@
 use jax::_src::xla_bridge::{
     PJRT_PLUGIN_PATH_ENV, PjrtBackend, canonicalize_platform, default_backend_plugin_path,
-    expand_platform_alias, get_num_nodes_from_gpu_topology, is_known_platform, known_platforms,
+    expand_platform_alias, get_num_nodes_from_gpu_topology, get_pjrt_plugin_config,
+    is_known_platform, known_platforms, parse_pjrt_plugin_config,
+    parse_pjrt_plugin_names_and_library_paths, resolve_pjrt_plugin_config,
 };
+use jaxlib::pjrt_plugin::PjrtNamedValueValue;
 
 #[test]
 fn missing_plugin_path_returns_loader_error() {
@@ -19,7 +22,11 @@ fn platform_contracts_preserve_alias_and_topology_validation() {
     assert_eq!(get_num_nodes_from_gpu_topology("2x3x8").unwrap(), 6);
     assert_eq!(get_num_nodes_from_gpu_topology(" 2 x 3 x 8 ").unwrap(), 6);
     let error = get_num_nodes_from_gpu_topology("2x3").unwrap_err();
-    assert!(error.to_string().contains("Mock topology must be of the form"));
+    assert!(
+        error
+            .to_string()
+            .contains("Mock topology must be of the form")
+    );
 
     assert_eq!(
         expand_platform_alias("gpu"),
@@ -38,6 +45,57 @@ fn platform_contracts_preserve_alias_and_topology_validation() {
         "rocm"
     );
     assert!(canonicalize_platform("gpu", &["cpu".to_owned()]).is_err());
+}
+
+#[test]
+fn plugin_registration_contracts_parse_paths_and_name_values() {
+    let separator = if cfg!(windows) { ';' } else { ':' };
+    let entries = parse_pjrt_plugin_names_and_library_paths(&format!(
+        "cpu{separator}/root/cpu.so,bad,cuda{separator}/root/old.so,cuda{separator}/root/new.so"
+    ));
+    assert_eq!(
+        entries,
+        vec![
+            ("cpu".to_owned(), "/root/cpu.so".into()),
+            ("cuda".to_owned(), "/root/new.so".into()),
+        ]
+    );
+
+    let config = parse_pjrt_plugin_config(
+        "plugin.json",
+        r#"{"library_path":"/root/cpu.so","create_options":{
+          "mode":"async","replicas":3,"tiles":[0,2],"ratio":1.5,"enabled":true
+        }}"#,
+    )
+    .unwrap();
+    assert_eq!(config.library_path, std::path::PathBuf::from("/root/cpu.so"));
+    assert_eq!(config.create_options.len(), 5);
+    assert!(config.create_options.iter().any(|option| {
+        option.name == b"replicas" && option.value == PjrtNamedValueValue::Int64(3)
+    }));
+    assert!(config.create_options.iter().any(|option| {
+        option.name == b"tiles" && option.value == PjrtNamedValueValue::Int64List(vec![0, 2])
+    }));
+
+    let plain = resolve_pjrt_plugin_config("/root/cpu.so").unwrap();
+    assert!(plain.create_options.is_empty());
+}
+
+#[test]
+fn plugin_config_file_preserves_missing_library_path_error() {
+    let path = std::env::temp_dir().join(format!(
+        "rust_jax_pjrt_plugin_{}_{}.json",
+        std::process::id(),
+        "missing-library"
+    ));
+    std::fs::write(&path, "{}").unwrap();
+    let error = get_pjrt_plugin_config(&path).unwrap_err();
+    std::fs::remove_file(&path).unwrap();
+    assert!(
+        error
+            .to_string()
+            .contains("PJRT plugin config file should contain \"library_path\" field.")
+    );
 }
 
 #[test]
