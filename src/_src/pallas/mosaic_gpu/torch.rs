@@ -104,6 +104,43 @@ pub struct TorchModulePlan {
     pub output_indices: Vec<usize>,
 }
 
+/// One StableHLO output-to-input alias descriptor from a Mosaic GPU call.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TorchOutputAlias {
+    /// Tuple path to the aliased output.
+    pub output_tuple_indices: Vec<usize>,
+    /// Tuple path to the aliased input; nested tuples are unsupported.
+    pub operand_tuple_indices: Vec<usize>,
+    /// Flat operand index.
+    pub operand_index: usize,
+}
+
+/// Converts source output aliases into the flat output reuse table.
+pub fn output_input_aliases(
+    num_results: usize,
+    aliases: &[TorchOutputAlias],
+) -> Result<Vec<Option<usize>>, CoreIrError> {
+    let mut output_input_aliases = vec![None; num_results];
+    for alias in aliases {
+        if !alias.operand_tuple_indices.is_empty() {
+            return Err(not_implemented("Tupled operand indices not supported"));
+        }
+        if alias.output_tuple_indices.len() > 1 {
+            return Err(not_implemented(
+                "Expected one element in output_tuple_indices",
+            ));
+        }
+        let output_index = alias.output_tuple_indices.first().copied().unwrap_or(0);
+        if output_index >= num_results {
+            return Err(value_error(format!(
+                "Output alias index {output_index} is out of range for {num_results} results"
+            )));
+        }
+        output_input_aliases[output_index] = Some(alias.operand_index);
+    }
+    Ok(output_input_aliases)
+}
+
 /// Source `_find_mgpu_call` validation and output-index derivation.
 pub fn find_mgpu_call(ops: &[TorchOp]) -> Result<TorchModulePlan, CoreIrError> {
     let mut kernel_results: Option<usize> = None;
