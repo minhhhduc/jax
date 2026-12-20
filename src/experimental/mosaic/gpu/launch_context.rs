@@ -28,13 +28,15 @@ pub struct LaunchContext {
 
 impl LaunchContext {
     /// Source `num_metadata_params`.
-    pub const fn num_metadata_params(&self) -> usize {
-        self.num_params + self.use_barrier_semaphore as usize
+    pub fn num_metadata_params(&self) -> Result<usize, CoreIrError> {
+        self.num_params
+            .checked_add(self.use_barrier_semaphore as usize)
+            .ok_or_else(|| overflow_error("metadata parameter count exceeds host limits"))
     }
 
     /// The collective-metadata entry count used by `_collective_metadata`.
-    pub fn collective_metadata_entries(&self) -> usize {
-        get_collective_metadata_size(self.num_metadata_params(), self.num_peers)
+    pub fn collective_metadata_entries(&self) -> Result<usize, CoreIrError> {
+        get_collective_metadata_size(self.num_metadata_params()?, self.num_peers)
     }
 }
 
@@ -116,8 +118,17 @@ impl OOBFillMode {
 }
 
 /// Source `get_collective_metadata_size`.
-pub fn get_collective_metadata_size(num_params: usize, num_peers: usize) -> usize {
-    COLLECTIVE_METADATA_SIZE + num_peers * num_params + num_params
+pub fn get_collective_metadata_size(
+    num_params: usize,
+    num_peers: usize,
+) -> Result<usize, CoreIrError> {
+    let peer_entries = num_peers
+        .checked_mul(num_params)
+        .ok_or_else(|| overflow_error("collective metadata size exceeds host limits"))?;
+    COLLECTIVE_METADATA_SIZE
+        .checked_add(peer_entries)
+        .and_then(|size| size.checked_add(num_params))
+        .ok_or_else(|| overflow_error("collective metadata size exceeds host limits"))
 }
 
 /// Source `_is_tma_reduction_op_supported`.

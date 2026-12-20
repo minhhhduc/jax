@@ -2466,8 +2466,9 @@ fn mosaic_gpu_launch_context_helpers() {
         }
     }
 
-    assert_eq!(get_collective_metadata_size(5, 2), 4 + 2 * 5 + 5);
-    assert_eq!(get_collective_metadata_size(0, 0), 4);
+    assert_eq!(get_collective_metadata_size(5, 2).unwrap(), 4 + 2 * 5 + 5);
+    assert_eq!(get_collective_metadata_size(0, 0).unwrap(), 4);
+    assert!(get_collective_metadata_size(usize::MAX, 2).is_err());
 
     assert!(is_tma_reduction_op_supported(None, DType::Float64));
     assert!(is_tma_reduction_op_supported(Some("add"), DType::Int64));
@@ -2857,11 +2858,11 @@ fn mosaic_gpu_dump_and_launch_accounting() {
         num_peers: 4,
         use_barrier_semaphore: false,
     };
-    assert_eq!(ctx.num_metadata_params(), 3);
-    assert_eq!(ctx.collective_metadata_entries(), 4 + 4 * 3 + 3);
+    assert_eq!(ctx.num_metadata_params().unwrap(), 3);
+    assert_eq!(ctx.collective_metadata_entries().unwrap(), 4 + 4 * 3 + 3);
     ctx.use_barrier_semaphore = true;
-    assert_eq!(ctx.num_metadata_params(), 4);
-    assert_eq!(ctx.collective_metadata_entries(), 4 + 4 * 4 + 4);
+    assert_eq!(ctx.num_metadata_params().unwrap(), 4);
+    assert_eq!(ctx.collective_metadata_entries().unwrap(), 4 + 4 * 4 + 4);
 }
 
 #[test]
