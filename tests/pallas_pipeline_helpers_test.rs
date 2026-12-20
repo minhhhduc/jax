@@ -1,0 +1,178 @@
+//! Port checks for the pure helpers of `jax/_src/pallas/mosaic/pipeline.py`.
+
+use jax::_src::core::{CoreIrError, SourceError};
+use jax::_src::pallas::core::{BlockDim, BlockSpec};
+use jax::_src::pallas::mosaic::core::{GridDimensionSemantics, MemorySpace, MemorySpaceValue};
+use jax::_src::pallas::mosaic::pipeline::{
+    BufferCount, BufferType, GridDim, SliceIndex, filter_indices, get_block_shape, next_index, or,
+    partition_grid, prev_index, slices_differ, total_buffer_count, tuple_lt, tuples_differ,
+    window_aliases_source,
+};
+
+fn source_error(error: CoreIrError) -> SourceError {
+    match error {
+        CoreIrError::Source(error) => error,
+        other => panic!("expected a source error, got {other:?}"),
+    }
+}
+
+#[test]
+fn buffer_counts_follow_the_source_rules() {
+    use BufferCount::{Int, Pair};
+    use BufferType::{Input, InputOutput, Manual, Output};
+
+    assert_eq!(normalize(Int(3), Input), (3, 0));
+    assert_eq!(normalize(Int(3), Output), (0, 3));
+    assert_eq!(normalize(Int(3), InputOutput), (3, 1));
+    assert_eq!(normalize(Pair((2, 3)), InputOutput), (2, 3));
+    assert_eq!(total_buffer_count(2, 3, InputOutput), 4);
+    assert_eq!(total_buffer_count(3, 0, Input), 3);
+
+    assert!(BufferType::Manual.manual_deprecation_key().is_some());
+    assert!(BufferType::Input.manual_deprecation_key().is_none());
+    assert!(source_error(count_error(Int(1), Manual))
+        .message()
+        .contains("Cannot infer buffer counts for BufferType.MANUAL."));
+    assert!(source_error(count_error(Pair((2, 3)), Input))
+        .message()
+        .contains("buffer_count must be a static int, or a static (in, out) pair of ints for input_output buffers; got (2, 3) for BufferType.INPUT"));
+    assert!(source_error(count_error(Int(0), Input))
+        .message()
+        .contains("buffer_count must be at least 1, got 0"));
+}
+
+fn normalize(buffer_count: BufferCount, buffer_type: BufferType) -> (usize, usize) {
+    jax::_src::pallas::mosaic::pipeline::normalize_buffer_count(buffer_count, buffer_type)
+        .unwrap()
+}
+
+fn count_error(buffer_count: BufferCount, buffer_type: BufferType) -> CoreIrError {
+    jax::_src::pallas::mosaic::pipeline::normalize_buffer_count(buffer_count, buffer_type)
+        .unwrap_err()
+}
+
+#[test]
+fn block_shape_drops_squeezed_axes() {
+    let spec = BlockSpec {
+        block_shape: Some(vec![BlockDim::Blocked(4), BlockDim::Squeezed, BlockDim::Blocked(2)]),
+        index_map: None,
+        memory_space: None,
+        pipeline_mode: None,
+    };
+    assert_eq!(get_block_shape(&spec).unwrap(), vec![4, 2]);
+    let spec = BlockSpec {
+        block_shape: None,
+        index_map: None,
+        memory_space: None,
+        pipeline_mode: None,
+    };
+    assert!(source_error(get_block_shape(&spec).unwrap_err())
+        .message()
+        .contains("Block shape must be specified."));
+}
+
+#[test]
+fn window_aliases_vmem_and_hbm() {
+    let vmem = MemorySpaceValue::Mosaic(MemorySpace::Vmem);
+    let hbm = MemorySpaceValue::Mosaic(MemorySpace::Hbm);
+    // The default buffer space is VMEM.
+    assert!(window_aliases_source(None, &vmem).unwrap());
+    assert!(!window_aliases_source(None, &hbm).unwrap());
+    assert!(window_aliases_source(Some(&hbm), &vmem).unwrap());
+}
+
+#[test]
+fn dynamic_boolean_and_tuple_helpers() {
+    assert_eq!(or(Some(true), None), Some(true));
+    assert_eq!(or(Some(false), None), None);
+    assert_eq!(or(None, None), None);
+
+    let slice = |start: i64| SliceIndex {
+        start: Some(start),
+        size: Some(4),
+        stride: Some(1),
+    };
+    assert_eq!(slices_differ(&slice(0), &slice(1)), Some(true));
+    assert_eq!(slices_differ(&slice(0), &slice(0)), Some(false));
+    assert_eq!(tuples_differ(&[slice(0), slice(1)], &[slice(0), slice(0)]), Some(true));
+    assert_eq!(tuple_lt(&[Some(1), Some(2)], &[Some(3), Some(2)]), Some(false));
+    assert_eq!(tuple_lt(&[Some(5)], &[Some(3)]), Some(false));
+    assert_eq!(tuple_lt(&[None], &[Some(3)]), None);
+}
+
+#[test]
+fn grid_indices_increment_and_wrap() {
+    let grid = [GridDim::Static(2), GridDim::Static(3)];
+    let s = GridDim::Static;
+    let next = |indices: &[GridDim], allow_overflow: bool| {
+        next_index(indices, &grid, allow_overflow)
+    };
+    assert_eq!(next(&[s(0), s(0)], false), vec![s(0), s(1)]);
+    assert_eq!(next(&[s(0), s(2)], false), vec![s(1), s(0)]);
+    assert_eq!(next(&[s(1), s(2)], false), vec![s(0), s(0)]);
+    assert_eq!(next(&[s(1), s(2)], true), vec![s(2), s(0)]);
+    assert_eq!(prev_index(&[s(0), s(0)], &grid), vec![s(1), s(2)]);
+    assert_eq!(prev_index(&[s(1), s(2)], &grid), vec![s(1), s(1)]);
+
+    let unit_grid = [GridDim::Static(1), GridDim::Static(3)];
+    assert_eq!(
+        filter_indices(&[GridDim::Static(7), GridDim::Static(2)], &unit_grid),
+        vec![GridDim::Static(0), GridDim::Static(2)]
+    );
+    assert_eq!(
+        next_index(&[GridDim::Static(0), GridDim::Dynamic], &unit_grid, false),
+        vec![GridDim::Static(0), GridDim::Dynamic]
+    );
+}
+
+#[test]
+fn partition_grid_splits_divisible_and_uneven_dimensions() {
+    use GridDimensionSemantics::{Arbitrary, Parallel};
+    let s = GridDim::Static;
+
+    let partitioned = partition_grid(
+        &[s(8), s(2)],
+        Some(&[Parallel, Arbitrary]),
+        Some(s(4)),
+        Some(s(2)),
+    )
+    .unwrap();
+    assert_eq!(partitioned.grid, vec![s(2), s(2)]);
+    assert_eq!(partitioned.offsets, vec![s(4), s(0)]);
+
+    let partitioned =
+        partition_grid(&[s(5)], Some(&[Parallel]), Some(s(2)), Some(s(0))).unwrap();
+    assert_eq!(partitioned.grid, vec![s(3)]);
+    assert_eq!(partitioned.offsets, vec![s(0)]);
+    let partitioned =
+        partition_grid(&[s(5)], Some(&[Parallel]), Some(s(2)), Some(s(1))).unwrap();
+    assert_eq!(partitioned.grid, vec![s(2)]);
+    assert_eq!(partitioned.offsets, vec![s(3)]);
+
+    let partitioned =
+        partition_grid(&[GridDim::Dynamic], Some(&[Parallel]), Some(s(2)), Some(s(1))).unwrap();
+    assert_eq!(partitioned.grid, vec![GridDim::Dynamic]);
+    assert_eq!(partitioned.offsets, vec![GridDim::Dynamic]);
+
+    assert!(source_error(
+        partition_grid(&[s(4), s(2)], Some(&[Parallel, Arbitrary]), Some(s(2)), None).unwrap_err()
+    )
+    .message()
+    .contains("Either both num_cores and core_id should be provided, or neither."));
+    assert!(source_error(
+        partition_grid(&[s(4)], Some(&[Arbitrary]), Some(s(2)), Some(s(0))).unwrap_err()
+    )
+    .message()
+    .contains("Cannot partition over cores without parallel grid dimensions"));
+    assert!(source_error(
+        partition_grid(
+            &[GridDim::Dynamic, GridDim::Dynamic],
+            Some(&[Parallel, Parallel]),
+            Some(s(2)),
+            Some(s(0))
+        )
+        .unwrap_err()
+    )
+    .message()
+    .contains("Cannot partition over multiple dynamic parallel dimensions"));
+}

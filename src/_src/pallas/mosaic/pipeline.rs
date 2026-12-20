@@ -1,12 +1,23 @@
 //! Source translation of `jax/_src/pallas/mosaic/pipeline.py` (slice calculations).
 
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::pallas::core::{BlockDim, BlockSpec};
+use crate::_src::pallas::mosaic::core::{
+    CoreType, MemorySpace, MemorySpaceValue, memory_space_to_tpu_memory_space,
+};
 use crate::_src::pallas::utils::{align_to, cdiv_signed};
 
 pub const MODULE_NAME: &str = "pipeline";
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+fn not_implemented(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        message,
+    ))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -80,5 +91,471 @@ pub fn create_bounded_slice(
     Ok(DynamicSlice {
         start: slice_start,
         size: align_to(rounded_size, tiling),
+    })
+}
+
+// ---------------------------------------------------------------------------
+// Buffer types and counts
+// ---------------------------------------------------------------------------
+
+/// Source `BufferType`: pipeline buffer semantics.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum BufferType {
+    /// Inputs only.
+    Input,
+    /// Outputs only.
+    Output,
+    /// Both inputs and outputs.
+    InputOutput,
+    /// Manually managed buffers (deprecated in the source).
+    Manual,
+}
+
+impl BufferType {
+    /// Source `is_input`.
+    pub const fn is_input(self) -> bool {
+        matches!(self, Self::Input | Self::InputOutput)
+    }
+
+    /// Source `is_output`.
+    pub const fn is_output(self) -> bool {
+        matches!(self, Self::Output | Self::InputOutput)
+    }
+
+    /// Source deprecation key raised on `BufferType.MANUAL` access.
+    pub const fn manual_deprecation_key(self) -> Option<&'static str> {
+        match self {
+            Self::Manual => Some("jax-pallas-buffertype-manual"),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for BufferType {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(match self {
+            Self::Input => "BufferType.INPUT",
+            Self::Output => "BufferType.OUTPUT",
+            Self::InputOutput => "BufferType.INPUT_OUTPUT",
+            Self::Manual => "BufferType.MANUAL",
+        })
+    }
+}
+
+/// Source `buffer_count`: an int or an `(in, out)` pair.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BufferCount {
+    /// A single count.
+    Int(usize),
+    /// An `(in, out)` pair (input_output buffers only).
+    Pair((usize, usize)),
+}
+
+impl std::fmt::Display for BufferCount {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Int(count) => write!(formatter, "{count}"),
+            Self::Pair((input, output)) => write!(formatter, "({input}, {output})"),
+        }
+    }
+}
+
+/// Source `_normalize_buffer_count`.
+pub fn normalize_buffer_count(
+    buffer_count: BufferCount,
+    buffer_type: BufferType,
+) -> Result<(usize, usize), CoreIrError> {
+    if !buffer_type.is_input() && !buffer_type.is_output() {
+        return Err(value_error(format!(
+            "Cannot infer buffer counts for {buffer_type}."
+        )));
+    }
+    let counts = match (buffer_count, buffer_type) {
+        (BufferCount::Int(count), BufferType::InputOutput) => (count, 1),
+        (BufferCount::Int(count), _) => (
+            if buffer_type.is_input() { count } else { 0 },
+            if buffer_type.is_output() { count } else { 0 },
+        ),
+        (BufferCount::Pair(pair), BufferType::InputOutput) => pair,
+        _ => {
+            return Err(value_error(format!(
+                "buffer_count must be a static int, or a static (in, out) pair of ints for input_output buffers; got {buffer_count} for {buffer_type}"
+            )));
+        }
+    };
+    let (in_count, out_count) = counts;
+    if (buffer_type.is_input() && in_count < 1)
+        || (buffer_type.is_output() && out_count < 1)
+    {
+        return Err(value_error(format!(
+            "buffer_count must be at least 1, got {buffer_count}"
+        )));
+    }
+    Ok((in_count, out_count))
+}
+
+/// Source `_total_buffer_count`.
+pub fn total_buffer_count(in_count: usize, out_count: usize, buffer_type: BufferType) -> usize {
+    in_count + out_count - usize::from(buffer_type == BufferType::InputOutput)
+}
+
+/// Source `_get_block_shape`: the block shape without squeezed axes.
+pub fn get_block_shape(spec: &BlockSpec) -> Result<Vec<usize>, CoreIrError> {
+    let Some(block_shape) = spec.block_shape.as_ref() else {
+        return Err(value_error("Block shape must be specified."));
+    };
+    Ok(block_shape
+        .iter()
+        .filter(|dim| !matches!(dim, BlockDim::Squeezed))
+        .map(|dim| dim.block_size())
+        .collect())
+}
+
+/// Source `_buffer_memory_space`: the buffer memory space for the TC core.
+pub fn buffer_memory_space(
+    spec_memory_space: Option<&MemorySpaceValue>,
+) -> Result<MemorySpaceValue, CoreIrError> {
+    let spec_memory_space = match spec_memory_space {
+        None => MemorySpaceValue::Mosaic(MemorySpace::Vmem),
+        Some(space) => space.clone(),
+    };
+    memory_space_to_tpu_memory_space(&spec_memory_space, CoreType::Tc)
+}
+
+/// Source `_window_aliases_source`.
+pub fn window_aliases_source(
+    spec_memory_space: Option<&MemorySpaceValue>,
+    source_memory_space: &MemorySpaceValue,
+) -> Result<bool, CoreIrError> {
+    let buffer_space = buffer_memory_space(spec_memory_space)?;
+    Ok(
+        matches!(buffer_space, MemorySpaceValue::Mosaic(MemorySpace::Hbm))
+            || &buffer_space == source_memory_space,
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Dynamic index arithmetic
+// ---------------------------------------------------------------------------
+
+/// A grid dimension or index component: statically known or dynamic.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GridDim {
+    /// A statically known value.
+    Static(usize),
+    /// A value only known while tracing.
+    Dynamic,
+}
+
+/// The static subset of a source slice (`jax.ds`/`pl.ds`) index.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct SliceIndex {
+    /// Slice start.
+    pub start: Option<i64>,
+    /// Slice size.
+    pub size: Option<i64>,
+    /// Slice stride.
+    pub stride: Option<i64>,
+}
+
+/// Source `_or`, with `None` carrying the dynamic case.
+pub fn or(a: Option<bool>, b: Option<bool>) -> Option<bool> {
+    match (a, b) {
+        (Some(true), _) | (_, Some(true)) => Some(true),
+        (Some(false), other) | (other, Some(false)) => other,
+        _ => None,
+    }
+}
+
+fn differ(x: Option<i64>, y: Option<i64>) -> Option<bool> {
+    match (x, y) {
+        (Some(x), Some(y)) => Some(x != y),
+        _ => None,
+    }
+}
+
+/// Source `_tuples_differ` for one slice component triple.
+pub fn slices_differ(x: &SliceIndex, y: &SliceIndex) -> Option<bool> {
+    or(
+        or(differ(x.start, y.start), differ(x.size, y.size)),
+        differ(x.stride, y.stride),
+    )
+}
+
+/// Source `_tuples_differ`: dynamic index-tuple comparison.
+pub fn tuples_differ(xs: &[SliceIndex], ys: &[SliceIndex]) -> Option<bool> {
+    xs.iter().zip(ys).fold(Some(false), |acc, (x, y)| {
+        or(acc, slices_differ(x, y))
+    })
+}
+
+/// Source `_tuple_all_binop` with `<`.
+pub fn tuple_lt(xs: &[Option<i64>], ys: &[Option<i64>]) -> Option<bool> {
+    xs.iter().zip(ys).fold(Some(true), |acc, (x, y)| {
+        let lt = match (x, y) {
+            (Some(x), Some(y)) => Some(x < y),
+            _ => None,
+        };
+        match (acc, lt) {
+            (Some(false), _) | (_, Some(false)) => Some(false),
+            (Some(true), Some(true)) => Some(true),
+            _ => None,
+        }
+    })
+}
+
+fn select(cond: Option<bool>, if_true: GridDim, if_false: GridDim) -> GridDim {
+    match cond {
+        Some(true) => if_true,
+        Some(false) => if_false,
+        None => GridDim::Dynamic,
+    }
+}
+
+fn increment(value: GridDim, delta: isize) -> GridDim {
+    match value {
+        GridDim::Static(value) => GridDim::Static(value.wrapping_add_signed(delta)),
+        GridDim::Dynamic => GridDim::Dynamic,
+    }
+}
+
+fn equals(left: GridDim, right: GridDim) -> Option<bool> {
+    match (left, right) {
+        (GridDim::Static(left), GridDim::Static(right)) => Some(left == right),
+        _ => None,
+    }
+}
+
+/// Source `_filter_indices`: unit grid dimensions always index zero.
+pub fn filter_indices(indices: &[GridDim], grid: &[GridDim]) -> Vec<GridDim> {
+    indices
+        .iter()
+        .zip(grid)
+        .map(|(index, dim)| {
+            if *dim == GridDim::Static(1) {
+                GridDim::Static(0)
+            } else {
+                *index
+            }
+        })
+        .collect()
+}
+
+/// Source `_next_index`: increments the grid indices by one.
+pub fn next_index(
+    indices: &[GridDim],
+    grid: &[GridDim],
+    allow_overflow: bool,
+) -> Vec<GridDim> {
+    let mut out = Vec::with_capacity(indices.len());
+    let mut carry: Option<bool> = Some(true);
+    for (position, (index, dim)) in indices.iter().zip(grid).rev().enumerate() {
+        let inc = select(carry, increment(*index, 1), *index);
+        carry = if allow_overflow && position == grid.len() - 1 {
+            Some(false)
+        } else {
+            equals(inc, *dim)
+        };
+        out.push(select(carry, GridDim::Static(0), inc));
+    }
+    out.reverse();
+    if allow_overflow {
+        out
+    } else {
+        filter_indices(&out, grid)
+    }
+}
+
+/// Source `_prev_index`: decrements the grid indices by one.
+pub fn prev_index(indices: &[GridDim], grid: &[GridDim]) -> Vec<GridDim> {
+    let mut out = Vec::with_capacity(indices.len());
+    let mut borrow: Option<bool> = Some(true);
+    for (index, dim) in indices.iter().zip(grid).rev() {
+        let dec = select(borrow, decrement(*index), *index);
+        borrow = equals(dec, GridDim::Static(usize::MAX)); // `dec == -1`
+        out.push(select(borrow, decrement(*dim), dec));
+    }
+    out.reverse();
+    filter_indices(&out, grid)
+}
+
+fn decrement(value: GridDim) -> GridDim {
+    match value {
+        GridDim::Static(0) => GridDim::Static(usize::MAX),
+        GridDim::Static(value) => GridDim::Static(value - 1),
+        GridDim::Dynamic => GridDim::Dynamic,
+    }
+}
+
+/// Source `_filter_specs_and_refs`: drops unwindowed specs and their refs.
+pub fn filter_specs_and_refs<T: Clone>(
+    specs: &[Option<BlockSpec>],
+    refs: &[T],
+) -> (Vec<Option<BlockSpec>>, Vec<Option<T>>) {
+    let kept = specs.iter().map(|spec| spec.clone()).collect();
+    let filtered = refs
+        .iter()
+        .zip(specs)
+        .map(|(item, spec)| spec.as_ref().map(|_| item.clone()))
+        .collect();
+    (kept, filtered)
+}
+
+/// The result of [`partition_grid`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PartitionedGrid {
+    /// The per-core grid.
+    pub grid: Vec<GridDim>,
+    /// The per-core grid offsets.
+    pub offsets: Vec<GridDim>,
+}
+
+/// Source `_partition_grid`: distributes the grid over cores.
+pub fn partition_grid(
+    grid: &[GridDim],
+    dimension_semantics: Option<&[crate::_src::pallas::mosaic::core::GridDimensionSemantics]>,
+    num_cores: Option<GridDim>,
+    core_id: Option<GridDim>,
+) -> Result<PartitionedGrid, CoreIrError> {
+    use crate::_src::pallas::mosaic::core::GridDimensionSemantics;
+
+    if num_cores.is_some() != core_id.is_some() {
+        return Err(value_error(
+            "Either both num_cores and core_id should be provided, or neither.",
+        ));
+    }
+    let (Some(num_cores), Some(core_id)) = (num_cores, core_id) else {
+        return Ok(PartitionedGrid {
+            grid: grid.to_vec(),
+            offsets: vec![GridDim::Static(0); grid.len()],
+        });
+    };
+    let GridDim::Static(num_cores) = num_cores else {
+        return Err(not_implemented(
+            "Cannot partition grid over dynamic number of cores.",
+        ));
+    };
+    if num_cores == 1 {
+        return Ok(PartitionedGrid {
+            grid: grid.to_vec(),
+            offsets: vec![GridDim::Static(0); grid.len()],
+        });
+    }
+    let semantics = match dimension_semantics {
+        Some(semantics) => semantics.to_vec(),
+        None => vec![GridDimensionSemantics::Arbitrary; grid.len()],
+    };
+    if semantics.len() != grid.len() {
+        return Err(value_error(
+            "dimension_semantics must be the same length as grid.",
+        ));
+    }
+    let parallel_dimensions: Vec<usize> = semantics
+        .iter()
+        .enumerate()
+        .filter(|(_, semantics)| **semantics == GridDimensionSemantics::Parallel)
+        .map(|(index, _)| index)
+        .collect();
+    if parallel_dimensions.is_empty() {
+        return Err(not_implemented(format!(
+            "Cannot partition over cores without parallel grid dimensions: dimension_semantics={semantics:?}"
+        )));
+    }
+    let divisible_dimensions: Vec<usize> = parallel_dimensions
+        .iter()
+        .copied()
+        .filter(|&index| match grid[index] {
+            GridDim::Static(size) => size % num_cores == 0,
+            GridDim::Dynamic => false,
+        })
+        .collect();
+    if let Some(&first_divisible_dimension) = divisible_dimensions.first() {
+        let GridDim::Static(size) = grid[first_divisible_dimension] else {
+            unreachable!("divisible dimensions are static");
+        };
+        let partitioned_dim_size = size / num_cores;
+        let partitioned_dim_offset = match core_id {
+            GridDim::Static(core_id) => GridDim::Static(core_id * partitioned_dim_size),
+            GridDim::Dynamic => GridDim::Dynamic,
+        };
+        let mut new_grid = grid.to_vec();
+        new_grid[first_divisible_dimension] = GridDim::Static(partitioned_dim_size);
+        let mut offsets = vec![GridDim::Static(0); grid.len()];
+        offsets[first_divisible_dimension] = partitioned_dim_offset;
+        return Ok(PartitionedGrid {
+            grid: new_grid,
+            offsets,
+        });
+    }
+
+    let dynamic_dims: Vec<usize> = parallel_dimensions
+        .iter()
+        .copied()
+        .filter(|&index| grid[index] == GridDim::Dynamic)
+        .collect();
+    let static_dims: Vec<usize> = parallel_dimensions
+        .iter()
+        .copied()
+        .filter(|&index| matches!(grid[index], GridDim::Static(_)))
+        .collect();
+    if dynamic_dims.len() > 1 {
+        return Err(not_implemented(format!(
+            "Cannot partition over multiple dynamic parallel dimensions: grid={grid:?}"
+        )));
+    }
+    let partition_dimension = if let (Some(&dynamic), true) = (dynamic_dims.first(), static_dims.is_empty())
+    {
+        dynamic
+    } else {
+        let largest = static_dims
+            .iter()
+            .map(|&index| match grid[index] {
+                GridDim::Static(size) => size,
+                GridDim::Dynamic => unreachable!("static dimensions are static"),
+            })
+            .max()
+            .expect("a static parallel dimension exists");
+        *static_dims
+            .iter()
+            .find(|&&index| grid[index] == GridDim::Static(largest))
+            .expect("the largest dimension is listed")
+    };
+
+    let (base_num_iters, rem) = match grid[partition_dimension] {
+        GridDim::Static(size) => (size / num_cores, size % num_cores),
+        GridDim::Dynamic => {
+            let mut new_grid = grid.to_vec();
+            new_grid[partition_dimension] = GridDim::Dynamic;
+            let mut offsets = vec![GridDim::Static(0); grid.len()];
+            offsets[partition_dimension] = GridDim::Dynamic;
+            return Ok(PartitionedGrid {
+                grid: new_grid,
+                offsets,
+            });
+        }
+    };
+    let (num_iters, grid_offset) = match core_id {
+        GridDim::Static(core_id) => {
+            let num_iters = if core_id < rem {
+                base_num_iters + 1
+            } else {
+                base_num_iters
+            };
+            let grid_offset = if core_id < rem {
+                core_id * num_iters
+            } else {
+                core_id * base_num_iters + rem
+            };
+            (GridDim::Static(num_iters), GridDim::Static(grid_offset))
+        }
+        GridDim::Dynamic => (GridDim::Dynamic, GridDim::Dynamic),
+    };
+    let mut new_grid = grid.to_vec();
+    new_grid[partition_dimension] = num_iters;
+    let mut offsets = vec![GridDim::Static(0); grid.len()];
+    offsets[partition_dimension] = grid_offset;
+    Ok(PartitionedGrid {
+        grid: new_grid,
+        offsets,
     })
 }
