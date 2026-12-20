@@ -1,6 +1,8 @@
 //! Source translation of `jax/experimental/pallas/ops/tpu/random/philox.py`
 //! (`mul32_hi_lo`, `philox_4x32`, and Philox constants).
 
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+
 pub const KERNEL_NAME: &str = "philox";
 pub const BLOCK_SIZE: (usize, usize) = (256, 256);
 
@@ -8,6 +10,46 @@ pub const K_HI_32: u32 = 0x9E37_79B9;
 pub const K_LO_32: u32 = 0xBB67_AE85;
 pub const MUL_A: u32 = 0xCD9E_8D57;
 pub const MUL_B: u32 = 0xD251_1F53;
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+/// Validates the source's supported random-bit width.
+pub fn validate_random_bits_width(bit_width: usize) -> Result<(), CoreIrError> {
+    if bit_width != 32 {
+        return Err(value_error("Only 32-bit PRNG supported."));
+    }
+    Ok(())
+}
+
+/// Plans the canonical and padded shapes used by `philox_4x32_count`.
+pub fn normalize_count_shapes(shape: &[usize]) -> (Vec<usize>, Vec<usize>) {
+    let canonical = match shape.len() {
+        0 => vec![1, 1],
+        1 => vec![1, shape[0]],
+        _ => shape.to_vec(),
+    };
+    let mut kernel_shape = canonical.clone();
+    let rank = kernel_shape.len();
+    if !kernel_shape[rank - 2].is_multiple_of(BLOCK_SIZE.0)
+        || !kernel_shape[rank - 1].is_multiple_of(BLOCK_SIZE.1)
+    {
+        kernel_shape[rank - 2] = super::prng_utils::round_up(kernel_shape[rank - 2], BLOCK_SIZE.0);
+        kernel_shape[rank - 1] = super::prng_utils::round_up(kernel_shape[rank - 1], BLOCK_SIZE.1);
+    }
+    (canonical, kernel_shape)
+}
+
+/// Preserves the source check that `offset` is a scalar array.
+pub fn validate_offset_shape(offset_shape: &[usize]) -> Result<(), CoreIrError> {
+    if !offset_shape.is_empty() {
+        return Err(value_error(format!(
+            "Offset must be scalar, got {offset_shape:?}"
+        )));
+    }
+    Ok(())
+}
 
 /// Multiplies two 32-bit unsigned integers and returns `(hi, lo)`.
 #[inline]
