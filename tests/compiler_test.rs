@@ -89,3 +89,16 @@ fn compiler_config_contracts_preserve_effort_values_and_disabled_passes() {
     );
     assert_eq!(add_disabled_hlo_pass("cse,fusion", "fusion"), "cse,fusion");
 }
+
+#[test]
+fn compiler_error_display_preserves_source_lowering_message() {
+    let error = jax::_src::compiler::CompilerError::Lowering(
+        jax::_src::core::CoreIrError::ValueError {
+            message: "invalid StableHLO module".to_owned(),
+        },
+    );
+    assert_eq!(
+        error.to_string(),
+        "compiler lowering error: invalid StableHLO module"
+    );
+}
