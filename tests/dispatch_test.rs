@@ -6,6 +6,7 @@ use jax::_src::core::{
 };
 use jax::_src::dispatch::{
     bytes_to_host, device_to_host, execute_compiled, host_to_bytes, host_to_device,
+    jaxpr_has_primitive, should_tuple_args,
 };
 use jax::_src::dtypes::DType;
 use jax::_src::effects::Effects;
@@ -98,4 +99,87 @@ fn optional_live_plugin_executes_add_end_to_end() {
         out_host.storage(),
         &HostStorage::F32(vec![11.0, 22.0, 33.0, 44.0])
     );
+}
+
+fn dispatch_test_jaxpr(primitive: &jax::_src::core::PrimitiveRef) -> Jaxpr {
+    let aval = AbstractValueRef::new(ShapedArray::new(
+        vec![BigInt::from(4)],
+        DType::Float32,
+        false,
+    ));
+    let input = Var::new(aval.clone());
+    let output = Var::new(aval);
+    let equation = new_jaxpr_eqn(
+        vec![Atom::Var(input.clone())],
+        vec![output.clone()],
+        primitive.clone(),
+        JaxprParams::default(),
+        Effects::new(),
+        Some(new_source_info()),
+        JaxprEqnContext::new(&Ctx).unwrap(),
+    );
+    Jaxpr::new_normal(
+        &Ctx,
+        Vec::new(),
+        vec![input],
+        vec![Atom::Var(output)],
+        vec![equation],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap()
+}
+
+fn dispatch_test_jaxpr_with_subjaxpr(
+    primitive: &jax::_src::core::PrimitiveRef,
+    subjaxpr: Jaxpr,
+) -> Jaxpr {
+    let aval = AbstractValueRef::new(ShapedArray::new(
+        vec![BigInt::from(4)],
+        DType::Float32,
+        false,
+    ));
+    let input = Var::new(aval.clone());
+    let output = Var::new(aval);
+    let mut params = std::collections::BTreeMap::new();
+    params.insert("jaxpr".to_owned(), std::sync::Arc::new(subjaxpr) as CoreIrValue);
+    let equation = new_jaxpr_eqn(
+        vec![Atom::Var(input.clone())],
+        vec![output.clone()],
+        primitive.clone(),
+        params,
+        Effects::new(),
+        Some(new_source_info()),
+        JaxprEqnContext::new(&Ctx).unwrap(),
+    );
+    Jaxpr::new_normal(
+        &Ctx,
+        Vec::new(),
+        vec![input],
+        vec![Atom::Var(output)],
+        vec![equation],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap()
+}
+
+#[test]
+fn dispatch_frontend_contracts_cover_tuple_policy_and_nested_primitives() {
+    assert!(!should_tuple_args(2_000, "tpu"));
+    assert!(should_tuple_args(2_001, "tpu"));
+    assert!(!should_tuple_args(10_000, "cpu"));
+
+    let nested_primitive = primitive("nested");
+    let outer_primitive = primitive("outer");
+    let absent_primitive = primitive("absent");
+    let nested = dispatch_test_jaxpr(&primitive_ref(&nested_primitive));
+    let outer = dispatch_test_jaxpr_with_subjaxpr(&primitive_ref(&outer_primitive), nested);
+    assert!(jaxpr_has_primitive(&outer, &primitive_ref(&outer_primitive)));
+    assert!(jaxpr_has_primitive(&outer, &primitive_ref(&nested_primitive)));
+    assert!(!jaxpr_has_primitive(&outer, &primitive_ref(&absent_primitive)));
 }

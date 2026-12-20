@@ -18,7 +18,9 @@ use jaxlib::pjrt_executable::{
 use num_complex::{Complex32, Complex64};
 
 use crate::_src::array::{Array, dtype_to_pjrt_type, pjrt_type_to_dtype};
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{
+    subjaxprs, CoreIrError, Jaxpr, PrimitiveRef, SourceError, SourceErrorClass,
+};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, HostStorage};
 
@@ -36,6 +38,25 @@ fn buf_err(err: PjrtBufferError) -> CoreIrError {
 
 fn exec_err(err: PjrtExecutableError) -> CoreIrError {
     runtime_error(format!("PJRT execute error: {err}"))
+}
+
+/// Return whether the backend needs tupled argument lists at dispatch time.
+pub fn should_tuple_args(num_args: usize, platform: &str) -> bool {
+    platform == "tpu" && num_args > 2000
+}
+
+/// Check for a primitive anywhere in a Jaxpr, including nested sub-Jaxprs.
+pub fn jaxpr_has_primitive(jaxpr: &Jaxpr, primitive: &PrimitiveRef) -> bool {
+    if jaxpr
+        .eqns()
+        .read()
+        .expect("jaxpr eqns lock")
+        .iter()
+        .any(|eqn| eqn.primitive().same_identity(primitive))
+    {
+        return true;
+    }
+    subjaxprs(jaxpr).any(|sub| sub.is_ok_and(|sub| jaxpr_has_primitive(&sub, primitive)))
 }
 
 /// Encode a [`HostArray`] into little-endian contiguous raw bytes.
