@@ -493,3 +493,113 @@ pub fn pxor(
     bind_collective(pxor_p(), operand, axes, groups.as_deref())
 }
 
+
+/// Source `check_unreduced_kind`.
+pub fn check_unreduced_kind(
+    name: &str,
+    unreduced_kind: &str,
+    kind: &str,
+) -> Result<(), CoreIrError> {
+    if unreduced_kind != kind {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "{name} cannot accept args with unreduced_kind={unreduced_kind}. Expected unreduced_kind={kind}"
+            ),
+        )));
+    }
+    Ok(())
+}
+
+fn canonicalize_axis_index(axis: isize, ndim: usize) -> Result<usize, CoreIrError> {
+    let ndim_i = ndim as isize;
+    if axis < -ndim_i || axis >= ndim_i {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!("axis {axis} is out of bounds for array of dimension {ndim}"),
+        )));
+    }
+    Ok(if axis < 0 { (axis + ndim_i) as usize } else { axis as usize })
+}
+
+/// Source `_all_to_all_is_async` axis checks and adjustment.
+///
+/// Returns the canonical `(split_axis, concat_axis)` used when binding the
+/// collective: for untiled all-to-all, a `concat_axis` after `split_axis` is
+/// shifted past the removed axis.
+pub fn all_to_all_axes(
+    shape: &[usize],
+    split_axis: isize,
+    concat_axis: isize,
+    group_size: usize,
+    axis_name_label: &str,
+    tiled: bool,
+) -> Result<(usize, usize), CoreIrError> {
+    let split_axis = canonicalize_axis_index(split_axis, shape.len())?;
+    let mut concat_axis = canonicalize_axis_index(concat_axis, shape.len())?;
+    if tiled {
+        if shape[split_axis] % group_size != 0 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "The size of all_to_all split_axis ({}) has to be divisible by the size of the named axis {axis_name_label} ({group_size})",
+                    shape[split_axis]
+                ),
+            )));
+        }
+    } else {
+        if group_size != shape[split_axis] {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "all_to_all requires the size of the mapped axis axis_name to equal x.shape[split_axis], but they are {group_size} and {} respectively.",
+                    shape[split_axis]
+                ),
+            )));
+        }
+        if split_axis < concat_axis {
+            concat_axis += 1;
+        }
+    }
+    Ok((split_axis, concat_axis))
+}
+
+/// Source `_pbroadcast_dynamic_abstract_eval` dtype/shape checks.
+///
+/// The source also consults the mapped-axis contexts and unreduced kinds;
+/// those checks need the axis environment and are not modeled here.
+pub fn pbroadcast_dynamic_checks(
+    source_dtype: crate::_src::dtypes::DType,
+    source_ndim: usize,
+) -> Result<(), CoreIrError> {
+    if source_dtype != crate::_src::dtypes::DType::Int32 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "pbroadcast dynamic source must be an i32 array, got {source_dtype}"
+            ),
+        )));
+    }
+    if source_ndim != 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!("pbroadcast dynamic source must be a scalar, got shape ({source_ndim} dims)"),
+        )));
+    }
+    Ok(())
+}
+
+/// Source `_precv_abstract_eval` output aval (without the axis effects).
+pub fn precv_abstract_value(
+    out_shape: &[usize],
+    dtype: crate::_src::dtypes::DType,
+) -> crate::_src::core::AbstractValueRef {
+    crate::_src::core::AbstractValueRef::new(crate::_src::core::ShapedArray::new(
+        out_shape
+            .iter()
+            .map(|&dim| num_bigint::BigInt::from(dim))
+            .collect(),
+        dtype,
+        false,
+    ))
+}
