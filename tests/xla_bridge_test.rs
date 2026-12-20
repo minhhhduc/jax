@@ -45,6 +45,10 @@ fn platform_contracts_preserve_alias_and_topology_validation() {
         canonicalize_platform("gpu", &["rocm".to_owned(), "cpu".to_owned()]).unwrap(),
         "rocm"
     );
+    assert_eq!(
+        canonicalize_platform("gpu", &["rocm".to_owned(), "cuda".to_owned()]).unwrap(),
+        "cuda"
+    );
     assert!(canonicalize_platform("gpu", &["cpu".to_owned()]).is_err());
 }
 
