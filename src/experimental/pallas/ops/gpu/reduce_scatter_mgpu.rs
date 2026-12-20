@@ -10,6 +10,14 @@ fn value_error(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
 }
 
+fn checked_product(values: &[usize], name: &str) -> Result<usize, CoreIrError> {
+    values.iter().try_fold(1usize, |product, &value| {
+        product
+            .checked_mul(value)
+            .ok_or_else(|| value_error(format!("{name} is too large")))
+    })
+}
+
 fn is_integer_dtype(dtype: DType) -> bool {
     matches!(
         dtype,
@@ -57,10 +65,13 @@ pub fn plan_reduce_scatter(
     vec_size: Option<usize>,
 ) -> Result<ReduceScatterPlan, CoreIrError> {
     let ndim = input_shape.len();
+    if num_devices == 0 {
+        return Err(value_error("num_devices must be greater than zero"));
+    }
     let (major_dims, scatter_dim, minor_dims, output_scatter_dim, output_shape) =
         match scatter_dimension {
             None => {
-                let total: usize = input_shape.iter().product();
+                let total = checked_product(input_shape, "input size")?;
                 (1, total, 1, total, input_shape.to_vec())
             }
             Some(sd) => {
@@ -77,8 +88,11 @@ pub fn plan_reduce_scatter(
                         "Scattered dimension {idx} of input ({sdim}) must be divisible by number of devices ({num_devices})"
                     )));
                 }
-                let major = input_shape[..idx].iter().product();
-                let minor = input_shape[idx + 1..].iter().product();
+                let major = checked_product(&input_shape[..idx], "major dimension size")?;
+                let minor = checked_product(
+                    &input_shape[idx + 1..],
+                    "minor dimension size",
+                )?;
                 let out_sdim = sdim / num_devices;
                 let mut out_shape = input_shape.to_vec();
                 out_shape[idx] = out_sdim;
@@ -86,7 +100,7 @@ pub fn plan_reduce_scatter(
             }
         };
 
-    let output_size: usize = output_shape.iter().product();
+    let output_size = checked_product(&output_shape, "output size")?;
     if !output_size.is_multiple_of(128) {
         return Err(value_error("Output size must be divisible by 128"));
     }
@@ -118,7 +132,9 @@ pub fn plan_reduce_scatter(
         )));
     }
 
-    let min_transfer_elems = 128 * vec_size;
+    let min_transfer_elems = vec_size
+        .checked_mul(128)
+        .ok_or_else(|| value_error("minimum transfer size is too large"))?;
     let tile_size = tile_size.unwrap_or_else(|| {
         let unroll_factor = (output_size / min_transfer_elems).min(8);
         unroll_factor * min_transfer_elems

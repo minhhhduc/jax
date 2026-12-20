@@ -24,7 +24,13 @@ pub struct GroupBlockBounds {
 }
 
 /// Computes aligned block start/end/count arrays matching `transposed_ragged_dot`.
-pub fn compute_group_block_bounds(group_sizes: &[i64], block_k: i64) -> GroupBlockBounds {
+pub fn compute_group_block_bounds(
+    group_sizes: &[i64],
+    block_k: i64,
+) -> Result<GroupBlockBounds, CoreIrError> {
+    if block_k <= 0 {
+        return Err(value_error("block_k must be greater than zero"));
+    }
     let mut group_starts = Vec::with_capacity(group_sizes.len());
     let mut group_ends = Vec::with_capacity(group_sizes.len());
     let mut group_block_starts = Vec::with_capacity(group_sizes.len());
@@ -34,24 +40,40 @@ pub fn compute_group_block_bounds(group_sizes: &[i64], block_k: i64) -> GroupBlo
     let mut acc = 0i64;
     for &sz in group_sizes {
         let start = acc;
-        acc += sz;
+        acc = acc
+            .checked_add(sz)
+            .ok_or_else(|| value_error("group sizes exceed i64 range"))?;
         let end = acc;
-        let b_start = start.div_euclid(block_k) * block_k;
-        let b_end = -((-end).div_euclid(block_k)) * block_k;
+        let b_start = start
+            .div_euclid(block_k)
+            .checked_mul(block_k)
+            .ok_or_else(|| value_error("aligned group start exceeds i64 range"))?;
+        let end_floor = end.div_euclid(block_k);
+        let b_end = if end.rem_euclid(block_k) == 0 {
+            end
+        } else {
+            end_floor
+                .checked_add(1)
+                .and_then(|q| q.checked_mul(block_k))
+                .ok_or_else(|| value_error("aligned group end exceeds i64 range"))?
+        };
+        let block_span = b_end
+            .checked_sub(b_start)
+            .ok_or_else(|| value_error("group block span exceeds i64 range"))?;
         group_starts.push(start);
         group_ends.push(end);
         group_block_starts.push(b_start);
         group_block_ends.push(b_end);
-        group_num_blocks.push((b_end - b_start) / block_k);
+        group_num_blocks.push(block_span / block_k);
     }
 
-    GroupBlockBounds {
+    Ok(GroupBlockBounds {
         group_starts,
         group_ends,
         group_block_starts,
         group_block_ends,
         group_num_blocks,
-    }
+    })
 }
 
 /// Validates `transposed_ragged_dot` shapes, dtypes, and block divisibility.
@@ -62,6 +84,7 @@ pub fn validate_transposed_ragged_dot(
     rhs_dtype: DType,
     block_m: usize,
     block_n: usize,
+    block_k: i64,
 ) -> Result<(), CoreIrError> {
     if lhs_dtype != rhs_dtype {
         return Err(not_implemented(format!(
@@ -84,6 +107,9 @@ pub fn validate_transposed_ragged_dot(
         return Err(value_error(format!(
             "n={n} must be a multiple of block_n={block_n}"
         )));
+    }
+    if block_k <= 0 {
+        return Err(value_error(format!("block_k={block_k} must be greater than zero")));
     }
     Ok(())
 }

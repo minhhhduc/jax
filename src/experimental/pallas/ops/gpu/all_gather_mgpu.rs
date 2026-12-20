@@ -10,6 +10,14 @@ fn value_error(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
 }
 
+fn checked_product(values: &[usize], name: &str) -> Result<usize, CoreIrError> {
+    values.iter().try_fold(1usize, |product, &value| {
+        product
+            .checked_mul(value)
+            .ok_or_else(|| value_error(format!("{name} is too large")))
+    })
+}
+
 fn not_implemented(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::NotImplementedError, msg))
 }
@@ -71,6 +79,9 @@ pub fn plan_all_gather(
 ) -> Result<AllGatherPlan, CoreIrError> {
     let ndim = input_shape.len();
     let ndim_i = ndim as isize;
+    if num_devices == 0 {
+        return Err(value_error("num_devices must be greater than zero"));
+    }
     if gather_dimension < -ndim_i || gather_dimension >= ndim_i {
         return Err(value_error(format!(
             "gather_dimension {gather_dimension} out of bounds for array of rank {ndim}"
@@ -83,13 +94,18 @@ pub fn plan_all_gather(
     };
 
     let input_gather_dim = input_shape[gather_dimension];
-    let major_dims: usize = input_shape[..gather_dimension].iter().product();
-    let minor_dims: usize = input_shape[gather_dimension + 1..].iter().product();
-    let output_gather_dim = input_gather_dim * num_devices;
+    let major_dims = checked_product(&input_shape[..gather_dimension], "major dimension size")?;
+    let minor_dims = checked_product(
+        &input_shape[gather_dimension + 1..],
+        "minor dimension size",
+    )?;
+    let output_gather_dim = input_gather_dim
+        .checked_mul(num_devices)
+        .ok_or_else(|| value_error("output gather dimension is too large"))?;
     let mut output_shape = input_shape.to_vec();
     output_shape[gather_dimension] = output_gather_dim;
 
-    let output_size: usize = output_shape.iter().product();
+    let output_size = checked_product(&output_shape, "output size")?;
     if !output_size.is_multiple_of(128) {
         return Err(value_error("Output size must be divisible by 128"));
     }
@@ -121,8 +137,10 @@ pub fn plan_all_gather(
         )));
     }
 
-    let min_transfer_elems = 128 * vec_size;
-    let input_size: usize = input_shape.iter().product();
+    let min_transfer_elems = vec_size
+        .checked_mul(128)
+        .ok_or_else(|| value_error("minimum transfer size is too large"))?;
+    let input_size = checked_product(input_shape, "input size")?;
     let tile_size = tile_size.unwrap_or_else(|| {
         let unroll_factor = (input_size / min_transfer_elems).min(8);
         unroll_factor * min_transfer_elems
