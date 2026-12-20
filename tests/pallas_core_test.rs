@@ -157,6 +157,22 @@ fn grid_context_and_grid_env_track_nesting() {
 }
 
 #[test]
+fn grid_context_and_grid_env_restore_after_unwind() {
+    let context = core::PallasGridContext {
+        grid: vec![GridMappingDim::Static(2)],
+        mapped_dims: Vec::new(),
+    };
+    let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        core::with_grid_context(context, || {
+            grid_env(vec![GridAxis::concrete(0, 2)], || panic!("stop"));
+        });
+    }));
+    assert!(result.is_err());
+    assert!(axis_frame().is_err());
+    assert!(current_grid_env().is_none());
+}
+
+#[test]
 fn lowering_rule_registry_checks_the_platform() {
     struct Params;
     register_lowering_rule::<Params>("rule", "tpu");
