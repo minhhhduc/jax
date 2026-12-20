@@ -1503,6 +1503,21 @@ impl GridMapping {
         self.scratch_avals.len()
     }
 
+    /// Run `body` with the source Pallas grid context installed.
+    ///
+    /// The Rust tracing layer does not yet expose Python's axis environment;
+    /// the grid context is the native contract consumed by translated Pallas
+    /// helpers and is restored when `body` returns.
+    pub fn trace_env<R>(&self, body: impl FnOnce() -> R) -> R {
+        with_grid_context(
+            PallasGridContext {
+                grid: self.grid.clone(),
+                mapped_dims: self.vmapped_dims.clone(),
+            },
+            body,
+        )
+    }
+
     /// Source `static_grid`: the grid sizes, requiring fully static bounds.
     pub fn static_grid(&self) -> Result<StaticGrid, CoreIrError> {
         if self.num_dynamic_grid_bounds() != 0 {
@@ -1543,6 +1558,30 @@ impl GridMapping {
     /// Source `block_mappings_output`.
     pub fn block_mappings_output(&self) -> &[BlockMapping] {
         &self.block_mappings[self.num_inputs..self.num_inputs + self.num_outputs]
+    }
+
+    /// Return the shapes and dtypes passed to an index map and kernel.
+    ///
+    /// The leading grid dimensions are program IDs and are omitted here; the
+    /// remaining index-map avals are scalar-prefetch operands followed by the
+    /// complete input arrays.
+    pub fn in_shapes(&self) -> Vec<(Vec<num_bigint::BigInt>, DType)> {
+        let mut shapes = self
+            .index_map_avals
+            .iter()
+            .skip(self.grid.len())
+            .filter_map(|aval| {
+                aval.comparison()
+                    .map(|comparison| (comparison.shape, comparison.dtype))
+            })
+            .collect::<Vec<_>>();
+        shapes.extend(self.block_mappings[..self.num_inputs].iter().filter_map(|mapping| {
+            mapping
+                .array_aval
+                .comparison()
+                .map(|comparison| (comparison.shape, comparison.dtype))
+        }));
+        shapes
     }
 
     /// Source `out_shapes`: the output `(shape, dtype)` pairs.

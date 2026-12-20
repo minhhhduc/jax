@@ -281,6 +281,19 @@ fn grid_mappings_expose_operand_slices_and_shapes() {
     assert_eq!(grid.num_dynamic_grid_bounds(), 0);
     assert_eq!(grid.static_grid().unwrap(), vec![4, 2]);
     assert_eq!(grid.num_scratch_operands(), 1);
+    assert_eq!(
+        grid.in_shapes(),
+        vec![
+            (vec![BigInt::from(2)], DType::Int32),
+            (vec![BigInt::from(8)], DType::Float32),
+        ]
+    );
+    grid.trace_env(|| {
+        let context = core::axis_frame().expect("grid context");
+        assert_eq!(context.grid, grid.grid);
+        assert_eq!(context.mapped_dims, grid.vmapped_dims);
+    });
+    assert!(core::axis_frame().is_err());
     assert_eq!(grid.slice_index_ops(), OpSlice::Index(0, 1));
     assert_eq!(grid.slice_block_ops(), OpSlice::Index(1, 3));
     assert_eq!(grid.slice_scratch_ops(), OpSlice::Tail(1));
