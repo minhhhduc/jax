@@ -28,4 +28,10 @@ fn src_package_markers_keep_rust_facades() {
     let _ = jax::_src::scipy::sparse::linalg::cg;
     assert!(std::mem::size_of::<jax::_src::scipy::spatial::transform::Rotation>() > 0);
     assert!(std::mem::size_of::<jax::_src::lib::mlir::ir::MlirModule>() > 0);
+    assert_eq!(
+        jax::experimental::mosaic::gpu::examples::flash_attention::EXAMPLE_NAME,
+        "flash_attention"
+    );
+    assert_eq!(jax::extend::mlir::dialects::arith::DIALECT_NAMESPACE, "arith");
+    assert!(std::mem::size_of::<jax::scipy::spatial::transform::Rotation>() > 0);
 }
