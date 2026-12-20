@@ -1,8 +1,11 @@
 //! Partitioned JIT (`pjit`) specification and staged lowering/compilation
 //! (upstream `jax/_src/pjit.py`).
 
+use std::collections::BTreeSet;
+
 use jaxlib::pjrt_client::PjrtClient;
 
+use crate::_src::api_util::rebase_donate_argnums;
 use crate::_src::compiler::CompilerError;
 use crate::_src::core::{CoreIrError, Jaxpr, SourceError, SourceErrorClass};
 use crate::_src::stages::{Compiled, Lowered};
@@ -59,6 +62,40 @@ impl PjitOptions {
         }
         Ok(donated)
     }
+
+    /// Return the donation mask after static positional arguments are removed.
+    ///
+    /// `pjit` rebases donation indices onto the dynamic argument list before
+    /// tracing; a donated static argument is therefore a source error rather
+    /// than a silently ignored donation.
+    pub fn donation_mask_after_static(
+        &self,
+        num_inputs: usize,
+        static_argnums: &[usize],
+    ) -> Result<Vec<bool>, CoreIrError> {
+        let static_set: BTreeSet<usize> = static_argnums.iter().copied().collect();
+        for &argnum in &static_set {
+            if argnum >= num_inputs {
+                return Err(value_error(format!(
+                    "static_argnums entry {argnum} out of bounds for {num_inputs} inputs"
+                )));
+            }
+        }
+        for &argnum in &self.donate_argnums {
+            if argnum >= num_inputs {
+                return Err(value_error(format!(
+                    "donate_argnums entry {argnum} out of bounds for {num_inputs} inputs"
+                )));
+            }
+        }
+        let rebased = rebase_donate_argnums(&self.donate_argnums, static_argnums)
+            .map_err(CoreIrError::Source)?;
+        let mut donated = vec![false; num_inputs - static_set.len()];
+        for argnum in rebased {
+            donated[argnum] = true;
+        }
+        Ok(donated)
+    }
 }
 
 /// Lower a `Jaxpr` under validated [`PjitOptions`] to a [`Lowered`] StableHLO stage.
@@ -67,12 +104,9 @@ pub fn pjit_lower(
     jaxpr: &Jaxpr,
     options: &PjitOptions,
 ) -> Result<Lowered, CoreIrError> {
-    let num_inputs = jaxpr.invars().read().expect("invars lock poisoned").len()
-        + jaxpr
-            .constvars()
-            .read()
-            .expect("constvars lock poisoned")
-            .len();
+    // Constants are expanded with their own default shardings by the native
+    // lowering path; user `in_shardings` describe only dynamic invars.
+    let num_inputs = jaxpr.invars().read().expect("invars lock poisoned").len();
     let num_outputs = jaxpr.outvars().read().expect("outvars lock poisoned").len();
     options.validate(num_inputs, num_outputs)?;
     Lowered::from_jaxpr(module_name, jaxpr)
