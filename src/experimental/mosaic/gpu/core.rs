@@ -26,6 +26,10 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
 /// Source `Union`: an iteration order over heterogeneous members.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Union<T> {
@@ -182,7 +186,15 @@ impl TMEM {
 /// Source `_count_buffer_bytes`.
 pub fn count_buffer_bytes(shape: &[usize], dtype: DType) -> Result<usize, CoreIrError> {
     let bits = usize::from(itemsize_bits(dtype).map_err(|error| value_error(error.to_string()))?);
-    Ok(shape.iter().product::<usize>() * bits / 8)
+    let elements = shape.iter().try_fold(1usize, |elements, &dim| {
+        elements
+            .checked_mul(dim)
+            .ok_or_else(|| overflow_error("buffer element count exceeds usize"))
+    })?;
+    let bits = elements
+        .checked_mul(bits)
+        .ok_or_else(|| overflow_error("buffer size exceeds usize"))?;
+    Ok(bits / 8)
 }
 
 /// Source `is_single_process_multi_device_topology`: device-dependent.
@@ -238,7 +250,9 @@ fn smem_tree_size_with(
             for member in members {
                 best = best.max(smem_tree_size(member)?);
             }
-            Ok(current + best)
+            current
+                .checked_add(best)
+                .ok_or_else(|| overflow_error("shared-memory tree size exceeds usize"))
         }
         SmemTree::Barrier { num_barriers } | SmemTree::ClusterBarrier { num_barriers } => {
             if current % crate::experimental::mosaic::gpu::utils::MBARRIER_BYTES != 0 {
@@ -250,12 +264,21 @@ fn smem_tree_size_with(
                     ),
                 )));
             }
-            Ok(current + num_barriers * crate::experimental::mosaic::gpu::utils::MBARRIER_BYTES)
+            let bytes = num_barriers
+                .checked_mul(crate::experimental::mosaic::gpu::utils::MBARRIER_BYTES)
+                .ok_or_else(|| overflow_error("barrier allocation size exceeds usize"))?;
+            current
+                .checked_add(bytes)
+                .ok_or_else(|| overflow_error("shared-memory tree size exceeds usize"))
         }
         SmemTree::CtaBarrier { .. } => Ok(current),
-        SmemTree::Tmem => Ok(current + 4),
+        SmemTree::Tmem => current
+            .checked_add(4)
+            .ok_or_else(|| overflow_error("shared-memory tree size exceeds usize")),
         SmemTree::Buffer { shape, dtype } => {
-            Ok(current + count_buffer_bytes(shape, *dtype)?)
+            current
+                .checked_add(count_buffer_bytes(shape, *dtype)?)
+                .ok_or_else(|| overflow_error("shared-memory tree size exceeds usize"))
         }
     }
 }
@@ -335,8 +358,13 @@ pub fn launch_checks(
     }
     let smem_bytes = if profiler_spec_present {
         let align = 8usize;
-        let profiler_start = (user_smem_bytes + align - 1) & !(align - 1);
-        profiler_start + profiler_smem_bytes
+        let profiler_start = user_smem_bytes
+            .checked_add(align - 1)
+            .ok_or_else(|| overflow_error("profiler shared-memory offset exceeds usize"))?
+            & !(align - 1);
+        profiler_start
+            .checked_add(profiler_smem_bytes)
+            .ok_or_else(|| overflow_error("profiler shared-memory size exceeds usize"))?
     } else {
         user_smem_bytes
     };
@@ -345,13 +373,20 @@ pub fn launch_checks(
             "Mosaic GPU kernel exceeds available shared memory: smem_bytes={smem_bytes} > max_smem_bytes={max_smem_bytes}"
         )));
     }
-    if cluster.iter().product::<usize>() != 1 {
+    let cluster_size = cluster.iter().try_fold(1usize, |size, &dim| {
+        size.checked_mul(dim)
+            .ok_or_else(|| overflow_error("cluster size exceeds usize"))
+    })?;
+    if cluster_size != 1 {
         if cluster.len() != 3 {
             return Err(value_error(format!("Clusters must be 3D. Got: {cluster:?}")));
         }
         for (index, (&grid_size, &cluster_size)) in
             grid.iter().zip(cluster).enumerate()
         {
+            if cluster_size == 0 {
+                return Err(value_error("Cluster dimensions must be positive"));
+            }
             if !grid_size.is_multiple_of(cluster_size) {
                 let axis = ["x", "y", "z"][index.min(2)];
                 return Err(value_error(format!(
