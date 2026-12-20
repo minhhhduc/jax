@@ -2285,3 +2285,41 @@ fn mosaic_gpu_subbyte_packing_transform() {
     );
     assert_eq!(packing.batch(), packing);
 }
+
+#[test]
+fn mosaic_gpu_profiler_spec() {
+    use jax::_src::core::CoreIrError;
+    use jax::experimental::mosaic::gpu::profiler::{ProfilerSpec, ThreadSubset};
+
+    fn source_error(error: CoreIrError) -> jax::_src::core::SourceError {
+        match error {
+            CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+
+    let mut spec = ProfilerSpec::new(64, "sponge", ThreadSubset::Warpgroup, false);
+    assert!(!spec.dump_path.is_empty());
+    assert_eq!(
+        spec.num_traces(&[2, 2], &[128, 1]).unwrap(),
+        4
+    );
+    assert!(source_error(spec.num_traces(&[1], &[127]).unwrap_err())
+        .message()
+        .contains("Block size is not a multiple of 128"));
+    assert_eq!(spec.buffer_entries(&[2], &[128]).unwrap(), 2 * 64);
+    assert_eq!(spec.smem_i32_elements(&[128]).unwrap(), 64);
+    assert_eq!(spec.smem_bytes(&[128]).unwrap(), 256);
+
+    let warp_spec = ProfilerSpec::new(16, "sponge", ThreadSubset::Warp, false);
+    assert_eq!(warp_spec.num_traces(&[1], &[32]).unwrap(), 1);
+
+    assert_eq!(spec.intern_name("a").unwrap(), 0);
+    assert_eq!(spec.intern_name("b").unwrap(), 1);
+    assert_eq!(spec.intern_name("a").unwrap(), 0);
+    assert_eq!(spec.interned_names.len(), 2);
+
+    let explicit = ProfilerSpec::new(8, "/tmp/trace", ThreadSubset::Warp, true);
+    assert_eq!(explicit.dump_path, "/tmp/trace");
+    assert!(explicit.bounds_check);
+}
