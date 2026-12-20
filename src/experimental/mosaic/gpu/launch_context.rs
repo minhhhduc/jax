@@ -55,6 +55,10 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
 /// Source `GlobalBroadcast` / `GLOBAL_BROADCAST`: the broadcast peer marker.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct GlobalBroadcast;
@@ -202,11 +206,28 @@ pub struct TileTransform {
 }
 
 impl TileTransform {
+    fn validate_tiling(&self, rank: usize) -> Result<(), CoreIrError> {
+        if self.tiling.len() > rank {
+            return Err(value_error(format!(
+                "Tiling rank {} exceeds shape rank {rank}",
+                self.tiling.len()
+            )));
+        }
+        if self.tiling.contains(&0) {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ZeroDivisionError,
+                "integer division or modulo by zero",
+            )));
+        }
+        Ok(())
+    }
+
     /// Source `transform_gmem_shape`.
     pub fn transform_gmem_shape(
         &self,
         shape: &[usize],
     ) -> Result<Vec<usize>, CoreIrError> {
+        self.validate_tiling(shape.len())?;
         let untiled_rank = shape.len();
         let tiling_rank = self.tiling.len();
         let tiled_rank = untiled_rank + tiling_rank;
@@ -248,7 +269,8 @@ impl TileTransform {
     }
 
     /// Source `transform_index`.
-    pub fn transform_index(&self, idx: &[usize]) -> Vec<usize> {
+    pub fn transform_index(&self, idx: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        self.validate_tiling(idx.len())?;
         let tiling_rank = self.tiling.len();
         let mut out = idx[..idx.len() - tiling_rank].to_vec();
         out.extend(
@@ -263,11 +285,12 @@ impl TileTransform {
                 .zip(&self.tiling)
                 .map(|(&index, &tile)| index % tile),
         );
-        out
+        Ok(out)
     }
 
     /// Source `transform_shape`.
     pub fn transform_shape(&self, shape: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        self.validate_tiling(shape.len())?;
         let tiling_rank = self.tiling.len();
         let suffix = &shape[shape.len() - tiling_rank..];
         match self.rounding {
@@ -303,7 +326,8 @@ impl TileTransform {
     }
 
     /// Source `transform_strides`.
-    pub fn transform_strides(&self, strides: &[usize]) -> Vec<usize> {
+    pub fn transform_strides(&self, strides: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        self.validate_tiling(strides.len())?;
         let tiling_rank = self.tiling.len();
         let mut out = strides[..strides.len() - tiling_rank].to_vec();
         let suffix = &strides[strides.len() - tiling_rank..];
@@ -311,10 +335,15 @@ impl TileTransform {
             suffix
                 .iter()
                 .zip(&self.tiling)
-                .map(|(&stride, &tile)| stride * tile),
+                .map(|(&stride, &tile)| {
+                    stride
+                        .checked_mul(tile)
+                        .ok_or_else(|| overflow_error("tiled stride exceeds usize"))
+                })
+                .collect::<Result<Vec<_>, _>>()?,
         );
         out.extend(suffix);
-        out
+        Ok(out)
     }
 }
 
@@ -629,7 +658,10 @@ impl Scratch {
             return Err(not_implemented("GMEM scratch alignment padding"));
         }
         let alloc_base = self.next_offset;
-        self.next_offset += size;
+        self.next_offset = self
+            .next_offset
+            .checked_add(size)
+            .ok_or_else(|| overflow_error("GMEM scratch allocation exceeds usize"))?;
         self.descriptor_offsets.push(alloc_base);
         self.descriptor_prefetch.push(prefetch);
         Ok(alloc_base)
