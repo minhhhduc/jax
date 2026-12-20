@@ -118,6 +118,16 @@ pub fn wait_smem_to_gmem_checks(n: i64) -> Result<(), CoreIrError> {
     Ok(())
 }
 
+/// Source `wgmma_wait_effectful_abstract_eval` argument check.
+pub fn wgmma_wait_checks(n: i64) -> Result<(), CoreIrError> {
+    if n < 0 {
+        return Err(value_error(format!(
+            "n must be a non-negative integer, got {n}"
+        )));
+    }
+    Ok(())
+}
+
 /// Source `_set_max_registers_abstract_eval` argument checks.
 pub fn set_max_registers_checks(n: i64, action: &str) -> Result<(), CoreIrError> {
     if n <= 0 || n % 8 != 0 {
