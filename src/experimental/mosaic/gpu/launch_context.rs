@@ -456,3 +456,111 @@ impl DropUnitDimsTransform {
             .collect()
     }
 }
+
+/// Source `SubBytePackingTransform`: packs sub-byte elements into bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SubBytePackingTransform {
+    /// The element bitwidth (1, 2 or 4).
+    pub bitwidth: usize,
+}
+
+impl SubBytePackingTransform {
+    /// Source `__post_init__`.
+    pub fn new(bitwidth: usize) -> Result<Self, CoreIrError> {
+        if !matches!(bitwidth, 1 | 2 | 4) {
+            return Err(value_error(format!(
+                "`bitwidth` must be 2 or 4, got {bitwidth}"
+            )));
+        }
+        Ok(Self { bitwidth })
+    }
+
+    /// Source `packing`.
+    pub const fn packing(self) -> usize {
+        8 / self.bitwidth
+    }
+
+    /// Source `transform_gmem_shape`.
+    pub fn transform_gmem_shape(
+        &self,
+        shape: &[usize],
+    ) -> Result<Vec<usize>, CoreIrError> {
+        self.transform_shape(shape)
+    }
+
+    /// Source `transform_index`.
+    pub fn transform_index(&self, idx: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        let packing = self.packing();
+        let Some(&last) = idx.last() else {
+            return Err(value_error(
+                "Empty index unexpected for SubBytePackingTransform.",
+            ));
+        };
+        if !last.is_multiple_of(packing) {
+            return Err(value_error(format!(
+                "Sub-byte async copies for {}-bit types require the minor-most slice base index to be statically known to be divisible by {packing}.",
+                self.bitwidth
+            )));
+        }
+        let mut out = idx[..idx.len() - 1].to_vec();
+        out.push(last / packing);
+        Ok(out)
+    }
+
+    /// Source `transform_shape`.
+    pub fn transform_shape(&self, shape: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        let packing = self.packing();
+        let Some(&last) = shape.last() else {
+            return Err(value_error(
+                "Empty shape unexpected for SubBytePackingTransform.",
+            ));
+        };
+        if !last.is_multiple_of(packing) {
+            return Err(value_error(format!(
+                "Sub-byte async copies for {}-bit types require the minor-most dimension size to be divisible by {packing}, got {last}.",
+                self.bitwidth
+            )));
+        }
+        let mut out = shape[..shape.len() - 1].to_vec();
+        out.push(last / packing);
+        Ok(out)
+    }
+
+    /// Source `transform_strides`.
+    pub fn transform_strides(
+        &self,
+        strides: &[usize],
+    ) -> Result<Vec<usize>, CoreIrError> {
+        let packing = self.packing();
+        let Some(&last) = strides.last() else {
+            return Err(value_error(
+                "Empty strides unexpected for SubBytePackingTransform.",
+            ));
+        };
+        if last != 1 {
+            return Err(value_error(format!(
+                "Sub-byte async copies require the last stride to be contiguous (=1).Minor-most stride is {last}."
+            )));
+        }
+        if strides[..strides.len() - 1]
+            .iter()
+            .any(|&stride| !stride.is_multiple_of(packing))
+        {
+            return Err(value_error(format!(
+                "Sub-byte async copies for {}-bit types require all strides except the last one to be divisible by {packing}, got {strides:?}.",
+                self.bitwidth
+            )));
+        }
+        let mut out: Vec<usize> = strides[..strides.len() - 1]
+            .iter()
+            .map(|&stride| stride / packing)
+            .collect();
+        out.push(last);
+        Ok(out)
+    }
+
+    /// Source `batch`.
+    pub const fn batch(self) -> Self {
+        self
+    }
+}

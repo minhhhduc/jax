@@ -2241,3 +2241,47 @@ fn mosaic_gpu_memref_transforms() {
     assert_eq!(drop.transform_index(&[7, 9, 11]), vec![7, 11]);
     assert_eq!(drop.transform_strides(&[16, 4, 1]), vec![16, 1]);
 }
+
+#[test]
+fn mosaic_gpu_subbyte_packing_transform() {
+    use jax::_src::core::CoreIrError;
+    use jax::experimental::mosaic::gpu::launch_context::SubBytePackingTransform;
+
+    fn source_error(error: CoreIrError) -> jax::_src::core::SourceError {
+        match error {
+            CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+
+    assert!(source_error(SubBytePackingTransform::new(3).unwrap_err())
+        .message()
+        .contains("`bitwidth` must be 2 or 4, got 3"));
+    let packing = SubBytePackingTransform::new(2).unwrap();
+    assert_eq!(packing.packing(), 4);
+    assert_eq!(packing.transform_shape(&[4, 8]).unwrap(), vec![4, 2]);
+    assert!(source_error(packing.transform_shape(&[4, 6]).unwrap_err())
+        .message()
+        .contains("minor-most dimension size to be divisible by 4, got 6"));
+    assert!(packing.transform_shape(&[]).is_err());
+    assert_eq!(packing.transform_index(&[8]).unwrap(), vec![2]);
+    assert!(source_error(packing.transform_index(&[6]).unwrap_err())
+        .message()
+        .contains("minor-most slice base index to be statically known to be divisible by 4"));
+    assert!(packing.transform_index(&[]).is_err());
+    assert_eq!(
+        packing.transform_strides(&[8, 4, 1]).unwrap(),
+        vec![2, 1, 1]
+    );
+    assert!(source_error(packing.transform_strides(&[8, 2]).unwrap_err())
+        .message()
+        .contains("Minor-most stride is 2"));
+    assert!(source_error(packing.transform_strides(&[6, 1]).unwrap_err())
+        .message()
+        .contains("got [6, 1]"));
+    assert_eq!(
+        packing.transform_gmem_shape(&[4, 8]).unwrap(),
+        vec![4, 2]
+    );
+    assert_eq!(packing.batch(), packing);
+}
