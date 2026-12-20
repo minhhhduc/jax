@@ -2525,3 +2525,67 @@ fn triton_lowering_pure_helpers() {
         other => panic!("expected a source error, got {other:?}"),
     }
 }
+
+#[test]
+fn pallas_fuser_fusible_payload() {
+    use jax::_src::core::CoreIrError;
+    use jax::_src::pallas::fuser::fusible::{
+        Fusible, validate_fusible_batch_size,
+    };
+
+    struct Ctx;
+    impl jax::_src::core::JaxprEqnContextProvider for Ctx {
+        fn current_xla_metadata(
+            &self,
+        ) -> Result<Option<Vec<(String, jax::_src::core::CoreIrValue)>>, jax::_src::core::SourceError>
+        {
+            Ok(None)
+        }
+        fn jaxpr_eqn_ctx_values(
+            &self,
+        ) -> Result<Vec<jax::_src::core::CoreIrValue>, jax::_src::core::SourceError> {
+            Ok(Vec::new())
+        }
+    }
+    impl jax::_src::core::JaxprConstructionRuntime for Ctx {
+        fn enable_checks(&self) -> bool {
+            false
+        }
+    }
+
+    let aval = jax::_src::core::AbstractValueRef::new(jax::_src::core::ShapedArray::new(
+        vec![2.into()],
+        jax::_src::dtypes::DType::Float32,
+        false,
+    ));
+    let invar = jax::_src::core::Var::new(aval.clone());
+    let outvar = jax::_src::core::Var::new(aval.clone());
+    let jaxpr = jax::_src::core::Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![invar],
+        vec![jax::_src::core::Atom::Var(outvar)],
+        vec![],
+        jax::_src::effects::Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+
+    let fusible = Fusible::new(jaxpr, vec![aval.clone()], aval, true, 0);
+    assert!(fusible.effects.is_empty());
+    assert_eq!(fusible.num_consts, 0);
+    assert!(fusible.output_fusion_prefix);
+    assert!(validate_fusible_batch_size(1).is_ok());
+    match validate_fusible_batch_size(2).unwrap_err() {
+        CoreIrError::Source(error) => assert!(error
+            .message()
+            .contains("Fusible does not support non-trivial batching")),
+        other => panic!("expected a source error, got {other:?}"),
+    }
+    assert!(matches!(
+        Fusible::physicalize_boundary(),
+        CoreIrError::UnsupportedProvider { .. }
+    ));
+}
