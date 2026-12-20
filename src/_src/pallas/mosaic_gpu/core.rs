@@ -304,3 +304,80 @@ pub fn infer_tmem_layout() -> CoreIrError {
         operation: "mosaic_gpu.infer_tmem_layout (tcgen05)",
     }
 }
+
+/// Metadata for one GPU memory ref leaf.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GPURefSpec {
+    /// The ref shape.
+    pub shape: Vec<usize>,
+    /// The ref dtype.
+    pub dtype: DType,
+    /// The ref memory space.
+    pub memory_space: MemorySpace,
+}
+
+/// Source `RefUnion` for SMEM aliases: the union aval and its ref groups.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RefUnion {
+    /// The aliased ref groups.
+    pub refs: Vec<Vec<GPURefSpec>>,
+    /// The union shape (`[num_bytes]`).
+    pub shape: Vec<usize>,
+    /// The union dtype (`int8`).
+    pub dtype: DType,
+    /// The union memory space.
+    pub memory_space: MemorySpace,
+    /// Whether the aliased TMEM refs are collective (always `None` for SMEM).
+    pub collective: Option<bool>,
+}
+
+/// Source `RefUnion.__init__` for the representable (SMEM) case.
+pub fn new_ref_union(refs: &[Vec<GPURefSpec>]) -> Result<RefUnion, CoreIrError> {
+    let leaves: Vec<&GPURefSpec> = refs.iter().flatten().collect();
+    if leaves.is_empty() {
+        return Err(value_error(
+            "RefUnion requires at least one aliased reference",
+        ));
+    }
+    let all_smem = leaves
+        .iter()
+        .all(|reference| reference.memory_space == MemorySpace::Smem);
+    let all_tmem = leaves
+        .iter()
+        .all(|reference| reference.memory_space == MemorySpace::Tmem);
+    if all_smem {
+        let mut num_bytes = 0usize;
+        for group in refs {
+            let group_size = ref_group_size(
+                &group
+                    .iter()
+                    .map(|reference| RefShape {
+                        shape: &reference.shape,
+                        dtype: reference.dtype,
+                    })
+                    .collect::<Vec<_>>(),
+            )?;
+            num_bytes = num_bytes.max(group_size);
+        }
+        return Ok(RefUnion {
+            refs: refs.to_vec(),
+            shape: vec![num_bytes],
+            dtype: DType::Int8,
+            memory_space: MemorySpace::Smem,
+            collective: None,
+        });
+    }
+    if all_tmem {
+        return Err(CoreIrError::UnsupportedProvider {
+            operation: "mosaic_gpu.RefUnion TMEM (TMEM layout columns)",
+        });
+    }
+    let spaces = leaves
+        .iter()
+        .map(|reference| reference.memory_space.as_str())
+        .collect::<Vec<_>>()
+        .join(", ");
+    Err(not_implemented(format!(
+        "All aliased Refs must have the same memory space (SMEM or TMEM). Got [{spaces}]."
+    )))
+}
