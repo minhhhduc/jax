@@ -158,9 +158,9 @@ pub fn canonicalize_platform(
     if candidates.len() == 1 && candidates[0] == platform {
         return Ok(platform.to_owned());
     }
-    available
+    candidates
         .iter()
-        .find(|candidate| candidates.iter().any(|value| value == *candidate))
+        .find(|candidate| available.iter().any(|value| value == *candidate))
         .cloned()
         .ok_or_else(|| XlaBridgeError::InvalidBackend {
             platform: platform.to_owned(),
