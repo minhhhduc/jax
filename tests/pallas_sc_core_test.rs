@@ -137,6 +137,8 @@ fn sparse_core_info_and_supported_shapes() {
     assert!(source_error(supported_shapes(DType::Float64, 8).unwrap_err())
         .message()
         .contains("Unsupported dtype: float64"));
+    let overflow = source_error(supported_shapes(DType::Int8, usize::MAX).unwrap_err());
+    assert_eq!(overflow.class(), jax::_src::core::SourceErrorClass::OverflowError);
 }
 
 #[test]
