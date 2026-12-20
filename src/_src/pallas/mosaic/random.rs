@@ -56,3 +56,102 @@ pub fn validate_sample_block_shapes(
     }
     Ok(())
 }
+
+// ---------------------------------------------------------------------------
+// Key helpers, sampling and stateful boundaries
+// ---------------------------------------------------------------------------
+
+use crate::_src::random::threefry2x32::apply_round;
+
+/// Source `_fold_in`: mix `data` into the second key word, then apply one
+/// Threefry round with rotation 13.
+pub fn fold_in(key: [u32; 2], data: u32) -> [u32; 2] {
+    let key1 = key[1].wrapping_add(data);
+    apply_round([key[0], key1], 13)
+}
+
+/// Source `_random_bits`: 32-bit random bits sampled from the stateful PRNG.
+pub fn random_bits(bit_width: usize) -> Result<(), CoreIrError> {
+    validate_bit_width(bit_width)?;
+    Err(CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        "plm.random_bits needs the stateful prng_seed/random_bits primitives",
+    )))
+}
+
+/// Source `to_pallas_key`: convert non-Pallas keys into Pallas keys.
+pub fn to_pallas_key() -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        "to_pallas_key needs the typed PRNG key registry",
+    ))
+}
+
+/// Source `_pl_stateful_fold_in`: unsupported by design.
+pub fn stateful_fold_in_error() -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        "stateful Pallas keys do not support fold_in",
+    ))
+}
+
+/// Source `sample_block`: sample a block via `blocked_fold_in` plus the
+/// blocked sampler, resolving the block index from `program_id` when absent.
+#[allow(clippy::too_many_arguments)]
+pub fn sample_block<F>(
+    sampler: F,
+    global_key: [u32; 2],
+    block_size: &[usize],
+    tile_size: &[usize],
+    total_size: &[usize],
+    block_index: Option<&[usize]>,
+) -> Result<CoreIrValue, CoreIrError>
+where
+    F: Fn(
+        crate::_src::random::prng::PrngKey,
+        &[usize],
+    ) -> Result<CoreIrValue, CoreIrError>,
+{
+    if block_size.len() != tile_size.len() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "block_size ({}) and tile_size ({}) must have the same length.",
+                block_size.len(),
+                tile_size.len()
+            ),
+        )));
+    }
+    let resolved: Vec<usize> = match block_index {
+        Some(index) => index.to_vec(),
+        None => {
+            let mut indices = Vec::with_capacity(block_size.len());
+            for axis in 0..block_size.len() {
+                let value = crate::_src::pallas::primitives::program_id(axis)?;
+                let index = (&*value as &dyn std::any::Any)
+                    .downcast_ref::<num_bigint::BigInt>()
+                    .and_then(|value| value.to_string().parse::<usize>().ok())
+                    .ok_or_else(|| {
+                        CoreIrError::Source(SourceError::new(
+                            SourceErrorClass::NotImplementedError,
+                            "sample_block needs a concrete program_id index",
+                        ))
+                    })?;
+                indices.push(index);
+            }
+            indices
+        }
+    };
+    let key = crate::_src::random::prng::PrngKey(global_key);
+    let grid = crate::_src::blocked_sampler::blocked_fold_in(
+        key,
+        total_size,
+        block_size,
+        tile_size,
+        &resolved,
+    )?;
+    crate::_src::blocked_sampler::sample_block(sampler, &grid, block_size, tile_size)
+}
+
+/// Re-export CoreIrValue for the sampler signature.
+use crate::_src::core::CoreIrValue;
