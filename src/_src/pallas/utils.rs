@@ -55,7 +55,14 @@ pub fn next_power_of_2_checked(x: i64) -> Result<i64, CoreIrError> {
     if x == 0 {
         Ok(1)
     } else {
-        Ok(1_i64 << (64 - (x - 1).leading_zeros()))
+        let shift = 64 - (x - 1).leading_zeros();
+        if shift >= 63 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::OverflowError,
+                "`next_power_of_2` result does not fit in int64.",
+            )));
+        }
+        Ok(1_i64 << shift)
     }
 }
 
