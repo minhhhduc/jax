@@ -1353,3 +1353,91 @@ pub fn memory_effect() -> crate::_src::effects::EffectValue {
         });
     MEMORY_EFFECT.clone()
 }
+
+/// Source `GPUMemoryRef` metadata (a GPU memory reference).
+#[derive(Clone, Debug)]
+pub struct GPUMemoryRef {
+    /// The ref shape.
+    pub shape: Vec<usize>,
+    /// The ref dtype.
+    pub dtype: DType,
+    /// The ref memory space.
+    pub memory_space: MemorySpace,
+    /// The ref transforms.
+    pub transforms: Vec<Arc<dyn Transform>>,
+    /// TMEM layout columns (`None` outside TMEM).
+    pub layout_cols: Option<usize>,
+    /// Whether the TMEM ref is collective (`None` outside TMEM).
+    pub collective: Option<bool>,
+}
+
+impl GPUMemoryRef {
+    /// Source `__post_init__`: TMEM refs must carry a layout and a collective
+    /// flag, and non-TMEM refs must not.
+    pub fn new(
+        shape: Vec<usize>,
+        dtype: DType,
+        memory_space: MemorySpace,
+        transforms: Vec<Arc<dyn Transform>>,
+        layout_cols: Option<usize>,
+        collective: Option<bool>,
+    ) -> Result<Self, CoreIrError> {
+        let is_tmem = memory_space == MemorySpace::Tmem;
+        if layout_cols.is_some() != is_tmem {
+            return Err(assertion_error("(self.layout is not None) == is_tmem"));
+        }
+        if collective.is_some() != is_tmem {
+            return Err(assertion_error("(self.collective is not None) == is_tmem"));
+        }
+        Ok(Self {
+            shape,
+            dtype,
+            memory_space,
+            transforms,
+            layout_cols,
+            collective,
+        })
+    }
+
+    /// Source `get_ref_transforms`.
+    pub fn get_ref_transforms(&self) -> Vec<Arc<dyn Transform>> {
+        self.transforms.clone()
+    }
+
+    /// Source `get_ref_aval`: needs extended TMEM ref avals.
+    pub fn get_ref_aval(&self) -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "mosaic_gpu.GPUMemoryRef.get_ref_aval (ref avals)",
+        }
+    }
+}
+
+impl RefUnion {
+    /// Source `AbstractRefUnion.layout`: TMEM-only default layout.
+    pub fn layout(&self) -> Result<usize, CoreIrError> {
+        if self.memory_space != MemorySpace::Tmem {
+            return Err(value_error("layout attribute is only defined for TMEM refs"));
+        }
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "mosaic_gpu.RefUnion.layout (tmem_default_layout)",
+        })
+    }
+
+    /// Source `AbstractRefUnion.collective`.
+    pub fn collective(&self, leaf_collective: &[bool]) -> Result<bool, CoreIrError> {
+        if self.memory_space != MemorySpace::Tmem {
+            return Err(value_error(
+                "collective attribute is only defined for TMEM refs",
+            ));
+        }
+        let Some(&first) = leaf_collective.first() else {
+            return Err(value_error("RefUnion requires at least one aliased ref"));
+        };
+        if leaf_collective.iter().any(|&flag| flag != first) {
+            return Err(assertion_error(
+                "assert all(ref.collective == first_ref.collective for ref in ref_leaves)",
+            ));
+        }
+        Ok(first)
+    }
+}
