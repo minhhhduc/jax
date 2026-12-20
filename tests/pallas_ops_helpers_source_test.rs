@@ -1295,3 +1295,21 @@ fn pallas_fuser_block_spec_shape_helpers() {
     );
     assert_eq!(transforms[0].as_ref().unwrap().block_shape.as_deref(), Some(&shape[..]));
 }
+
+#[test]
+fn pallas_jaxpr_fusion_output_permutation() {
+    use jax::_src::pallas::fuser::jaxpr_fusion::construct_output_permutation;
+
+    assert_eq!(
+        construct_output_permutation(&[vec![true, false, true], vec![false, true]]).unwrap(),
+        vec![0, 2, 1]
+    );
+    assert_eq!(
+        construct_output_permutation(&[vec![false, true], vec![true, false]]).unwrap(),
+        vec![1, 0]
+    );
+    assert_eq!(
+        construct_output_permutation(&[vec![false, false], vec![false, false]]).unwrap(),
+        Vec::<usize>::new()
+    );
+}
