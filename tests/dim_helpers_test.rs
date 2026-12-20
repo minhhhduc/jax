@@ -53,6 +53,19 @@ fn shape_equality_and_emptiness_follow_the_source() {
 }
 
 #[test]
+fn integer_dimension_scalars_match_across_rust_types() {
+    let signed: CoreIrValue = Arc::new(-3_i8);
+    let wide: CoreIrValue = Arc::new(BigInt::from(-3_i128));
+    let boolean: CoreIrValue = Arc::new(true);
+    let one: CoreIrValue = Arc::new(1_u32);
+
+    assert!(definitely_equal(&signed, &wide));
+    assert!(definitely_equal(&boolean, &one));
+    assert!(is_constant_shape(&[signed, boolean]));
+    assert!(is_empty_shape(&[Arc::new(0_u16) as CoreIrValue]));
+}
+
+#[test]
 fn divide_shape_sizes_reports_remainders_and_zero_sizes() {
     assert_eq!(
         divide_shape_sizes(&dims(&[6]), &dims(&[2, 3])).unwrap(),
