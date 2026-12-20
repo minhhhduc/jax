@@ -2792,6 +2792,7 @@ fn mosaic_gpu_mma_layouts() {
 
     let cfg = MmaWarpConfig::new(16, 4).unwrap();
     assert_eq!((cfg.n_warps, cfg.elems_per_reg, cfg.k, cfg.sub_k), (1, 2, 16, 8));
+    assert!(MmaWarpConfig::new(0, 4).is_err());
 
     let layouts = MmaLayouts::new(16, 4).unwrap();
     assert_eq!(

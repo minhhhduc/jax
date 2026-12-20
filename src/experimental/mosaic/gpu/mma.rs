@@ -6,6 +6,13 @@ use crate::_src::dtypes::DType;
 
 pub const MMA_WARPGROUP_SIZE: usize = 128;
 
+fn zero_division_error() -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::ZeroDivisionError,
+        "integer division or modulo by zero",
+    ))
+}
+
 /// Warp distribution `(m_warps, n_warps)` along M and N dimensions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct MmaWarpConfig {
@@ -18,6 +25,9 @@ pub struct MmaWarpConfig {
 
 impl MmaWarpConfig {
     pub fn new(bitwidth: usize, m_warps: usize) -> Result<Self, CoreIrError> {
+        if bitwidth == 0 {
+            return Err(zero_division_error());
+        }
         if !matches!(m_warps, 1 | 2 | 4) {
             return Err(CoreIrError::Source(SourceError::new(
                 SourceErrorClass::ValueError,
@@ -25,7 +35,7 @@ impl MmaWarpConfig {
             )));
         }
         let n_warps = 4 / m_warps;
-        let elems_per_reg = (32 / bitwidth.max(1)).max(1);
+        let elems_per_reg = (32 / bitwidth).max(1);
         let k = 8 * elems_per_reg;
         let sub_k = 4 * elems_per_reg;
         Ok(Self {
