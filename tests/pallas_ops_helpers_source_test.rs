@@ -1853,3 +1853,70 @@ fn mosaic_gpu_tile_nested_shape_strides() {
     .message()
     .contains("must have the same length"));
 }
+
+#[test]
+fn mosaic_gpu_splat_and_strided_layouts() {
+    use jax::_src::core::CoreIrError;
+    use jax::experimental::mosaic::gpu::fragmented_array::{
+        WGSplatFragLayout, WGStridedFragLayout,
+    };
+
+    fn source_error(error: CoreIrError) -> jax::_src::core::SourceError {
+        match error {
+            CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+
+    let splat = WGSplatFragLayout {
+        shape: vec![1, 4],
+    };
+    assert!(splat.can_broadcast_to(&[8, 1, 4]));
+    assert!(splat.can_broadcast_to(&[1, 4]));
+    assert!(splat.can_broadcast_to(&[2, 4]));
+    assert!(!splat.can_broadcast_to(&[4]));
+    assert!(splat.registers_shape().is_empty());
+    assert_eq!(splat.shape_from_registers_shape(), vec![1, 4]);
+    assert!(matches!(
+        splat.thread_idxs(&[1, 4]),
+        CoreIrError::NotImplemented { .. }
+    ));
+    assert!(matches!(
+        splat.thread_idxs(&[1, 8]),
+        CoreIrError::Source(_)
+    ));
+
+    let strided = WGStridedFragLayout::new(vec![256], 2).unwrap();
+    assert_eq!(strided.registers_shape(&[256]).unwrap(), vec![1]);
+    assert!(source_error(strided.registers_shape(&[128]).unwrap_err())
+        .message()
+        .contains("is not compatible with"));
+    assert!(source_error(WGStridedFragLayout::new(vec![100], 1).unwrap_err())
+        .message()
+        .contains("128"));
+    assert_eq!(strided.shape_from_registers_shape(), vec![256]);
+
+    assert_eq!(
+        WGStridedFragLayout::from_shaped_type(&[128], 32),
+        Some(WGStridedFragLayout {
+            shape: vec![128],
+            vec_size: 1
+        })
+    );
+    assert_eq!(
+        WGStridedFragLayout::from_shaped_type(&[256], 8),
+        Some(WGStridedFragLayout {
+            shape: vec![256],
+            vec_size: 2
+        })
+    );
+    assert_eq!(
+        WGStridedFragLayout::from_shaped_type(&[256], 64),
+        Some(WGStridedFragLayout {
+            shape: vec![256],
+            vec_size: 1
+        })
+    );
+    assert_eq!(WGStridedFragLayout::from_shaped_type(&[129], 32), None);
+    assert_eq!(WGStridedFragLayout::from_shaped_type(&[256], 0), None);
+}

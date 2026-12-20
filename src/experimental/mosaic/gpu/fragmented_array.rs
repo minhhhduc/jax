@@ -10,6 +10,10 @@ fn value_error(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
 }
 
+fn assertion_error(msg: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, msg))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct FragmentedArrayLayout {
     pub num_warps: usize,
@@ -646,5 +650,103 @@ impl Tiling {
                 .collect()
         };
         Ok((normalize(shape), normalize(strides)))
+    }
+}
+
+/// Source `WARPGROUP_SIZE`.
+pub const WARPGROUP_SIZE: usize = 128;
+
+/// Source `WGSplatFragLayout`: a splat array (one register per thread).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WGSplatFragLayout {
+    /// The logical shape.
+    pub shape: Vec<usize>,
+}
+
+impl WGSplatFragLayout {
+    /// Source `can_broadcast_to`.
+    pub fn can_broadcast_to(&self, shape: &[usize]) -> bool {
+        self.shape.len() <= shape.len()
+            && self
+                .shape
+                .iter()
+                .rev()
+                .zip(shape.iter().rev())
+                .all(|(&dim1, &dim2)| dim1 == dim2 || dim1 == 1)
+    }
+
+    /// Source `registers_shape`: a splat is a single scalar register.
+    pub fn registers_shape(&self) -> Vec<usize> {
+        Vec::new()
+    }
+
+    /// Source `shape_from_registers_shape`.
+    pub fn shape_from_registers_shape(&self) -> Vec<usize> {
+        self.shape.clone()
+    }
+
+    /// Source `thread_idxs`: asserts the shape and needs IR values.
+    pub fn thread_idxs(&self, shape: &[usize]) -> CoreIrError {
+        if shape != self.shape.as_slice() {
+            return assertion_error("assert shape == self.shape");
+        }
+        CoreIrError::NotImplemented {
+            method: "WGSplatFragLayout.thread_idxs",
+        }
+    }
+}
+
+/// Source `WGStridedFragLayout`: a 1-D sharding across the warpgroup.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WGStridedFragLayout {
+    /// The logical shape.
+    pub shape: Vec<usize>,
+    /// The vector width.
+    pub vec_size: usize,
+}
+
+impl WGStridedFragLayout {
+    /// Source `__post_init__`.
+    pub fn new(shape: Vec<usize>, vec_size: usize) -> Result<Self, CoreIrError> {
+        let cardinality: usize = shape.iter().product();
+        if !cardinality.is_multiple_of(vec_size * WARPGROUP_SIZE) {
+            return Err(value_error(format!(
+                "(WGStridedFragLayout {{ shape: {shape:?}, vec_size: {vec_size} }}, {WARPGROUP_SIZE})"
+            )));
+        }
+        Ok(Self { shape, vec_size })
+    }
+
+    /// Source `from_shaped_type`: `None` when no strided layout applies.
+    pub fn from_shaped_type(shape: &[usize], bitwidth: usize) -> Option<Self> {
+        let size: usize = shape.iter().product();
+        if bitwidth == 0 || !size.is_multiple_of(WARPGROUP_SIZE) {
+            return None;
+        }
+        let max_vec_size = size / WARPGROUP_SIZE;
+        let mut vec_size = (64 / bitwidth).min(max_vec_size);
+        while vec_size > 0 && !size.is_multiple_of(vec_size * WARPGROUP_SIZE) {
+            vec_size /= 2;
+        }
+        if vec_size == 0 || !(vec_size * bitwidth).is_multiple_of(8) {
+            return None;
+        }
+        Self::new(shape.to_vec(), vec_size).ok()
+    }
+
+    /// Source `registers_shape`.
+    pub fn registers_shape(&self, shape: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        if shape != self.shape.as_slice() {
+            return Err(value_error(format!(
+                "Shape {shape:?} is not compatible with {self:?}"
+            )));
+        }
+        let cardinality: usize = self.shape.iter().product();
+        Ok(vec![cardinality / (WARPGROUP_SIZE * self.vec_size)])
+    }
+
+    /// Source `shape_from_registers_shape`.
+    pub fn shape_from_registers_shape(&self) -> Vec<usize> {
+        self.shape.clone()
     }
 }
