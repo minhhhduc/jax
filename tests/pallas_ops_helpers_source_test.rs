@@ -328,6 +328,7 @@ fn pallas_gpu_matmul_and_collective_ops_source() {
             validate_kernel_config, MatmulDimension, TuningConfig as HopperConfig,
         },
         hopper_mixed_type_matmul_mgpu::validate_mixed_matmul,
+        ragged_dot_mgpu::GroupInfo,
         reduce_scatter_mgpu::plan_reduce_scatter,
     };
 
@@ -358,6 +359,23 @@ fn pallas_gpu_matmul_and_collective_ops_source() {
         &hcfg,
     )
     .is_err());
+    let zero_epilogue = HopperConfig {
+        epi_tile_m: Some(0),
+        epi_tile_n: Some(0),
+        ..hcfg
+    };
+    let zero_plan = validate_kernel_config(
+        (256, 128),
+        (128, 512),
+        DType::Float16,
+        DType::Float16,
+        None,
+        DType::Float16,
+        &zero_epilogue,
+    )
+    .unwrap();
+    assert_eq!((zero_plan.epi_tile_m, zero_plan.epi_tile_n), (128, 128));
+    assert_eq!(zero_plan.num_out_slots, 1);
 
     let bcfg = BlackwellConfig {
         collective: true,
@@ -430,6 +448,22 @@ fn pallas_gpu_matmul_and_collective_ops_source() {
         &bad_cluster,
     )
     .is_err());
+    assert_eq!(
+        validate_all_gather_lhs_matmul(
+            (128, 128),
+            (128, 256),
+            DType::Float16,
+            DType::Float16,
+            DType::Float16,
+            4,
+            4,
+            1,
+            4,
+            &zero_epilogue,
+        )
+        .unwrap(),
+        cta_m
+    );
 
     let (mm_m, mm_n) = validate_mixed_matmul(
         (128, 128),
@@ -456,6 +490,30 @@ fn pallas_gpu_matmul_and_collective_ops_source() {
         &hcfg,
     )
     .is_err());
+    assert_eq!(
+        validate_mixed_matmul(
+            (128, 128),
+            (128, 256),
+            DType::Int8,
+            DType::Bfloat16,
+            &zero_epilogue,
+        )
+        .unwrap(),
+        (mm_m, mm_n)
+    );
+    assert!(validate_mixed_matmul(
+        (128, 128),
+        (128, 256),
+        DType::Int8,
+        DType::Bfloat16,
+        &HopperConfig {
+            tile_m: 0,
+            ..hcfg
+        },
+    )
+    .is_err());
+    assert!(GroupInfo::create(&[10], 0, 0).is_err());
+    assert!(GroupInfo::create(&[-1], 8, 0).is_err());
 }
 
 #[test]
@@ -476,7 +534,7 @@ fn pallas_gpu_ragged_and_tpu_paged_attention_source() {
         },
     };
 
-    let gi = GroupInfo::create(&[10, 5], 8, 1);
+    let gi = GroupInfo::create(&[10, 5], 8, 1).unwrap();
     assert_eq!(gi.group_id, 0);
     assert_eq!(gi.block, 1);
     assert_eq!(gi.actual_start, 8);

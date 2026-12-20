@@ -43,8 +43,12 @@ pub fn validate_mixed_matmul(
             "Matmul LHS and RHS have incompatible shapes {a_shape:?} vs {b_shape:?}"
         )));
     }
-    let epi_tile_n = config.epi_tile_n.unwrap_or(config.tile_n);
-    let epi_tile_m = config.epi_tile_m.unwrap_or(config.tile_m);
+    if config.tile_m == 0 || config.tile_n == 0 || config.tile_k == 0 {
+        return Err(value_error("tile_m, tile_n, and tile_k must be positive"));
+    }
+    // Match Python's `config.epi_tile_* or tile_*` fallback for zero values.
+    let epi_tile_n = config.epi_tile_n.filter(|&value| value != 0).unwrap_or(config.tile_n);
+    let epi_tile_m = config.epi_tile_m.filter(|&value| value != 0).unwrap_or(config.tile_m);
     if epi_tile_n == 0 || !config.tile_n.is_multiple_of(epi_tile_n) {
         return Err(value_error(format!(
             "tile_n={} must be divisible by epi_tile_n={epi_tile_n}",
