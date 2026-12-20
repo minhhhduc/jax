@@ -34,3 +34,56 @@ impl FusibleMeta {
         }
     }
 }
+
+use std::sync::Arc;
+
+use crate::_src::core::{AbstractValueRef, Jaxpr};
+use crate::_src::effects::Effects;
+
+/// Source `Fusible`: the fusible higher-order primitive payload.
+///
+/// Tracing, JVP/VJP and batching over tracers are boundaries; the payload and
+/// its effect set are modelled.
+#[derive(Clone)]
+pub struct Fusible {
+    /// The fused jaxpr.
+    pub jaxpr: Jaxpr,
+    /// The flattened input avals (`consts + args`).
+    pub in_avals: Vec<AbstractValueRef>,
+    /// The output aval (possibly a pytree).
+    pub out_aval: AbstractValueRef,
+    /// Source `output_fusion_prefix`.
+    pub output_fusion_prefix: bool,
+    /// Number of leading const arguments.
+    pub num_consts: usize,
+    /// The positional effects of the jaxpr.
+    pub effects: Arc<Effects>,
+}
+
+impl Fusible {
+    /// Source `__init__` (payload part).
+    pub fn new(
+        jaxpr: Jaxpr,
+        in_avals: Vec<AbstractValueRef>,
+        out_aval: AbstractValueRef,
+        output_fusion_prefix: bool,
+        num_consts: usize,
+    ) -> Self {
+        let effects = Arc::new(crate::_src::core::positional_effects(&jaxpr));
+        Self {
+            jaxpr,
+            in_avals,
+            out_aval,
+            output_fusion_prefix,
+            num_consts,
+            effects,
+        }
+    }
+
+    /// Source `physicalize`: requires fusion-dtype physicalization, a boundary.
+    pub fn physicalize_boundary() -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "pallas.fuser.Fusible.physicalize (fusion dtype physicalization)",
+        }
+    }
+}
