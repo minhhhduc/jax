@@ -108,6 +108,31 @@ pub fn wait_gmem_to_smem_checks(n: i64) -> Result<(), CoreIrError> {
     Ok(())
 }
 
+/// Source `_wait_smem_to_gmem_abstract_eval` argument check.
+pub fn wait_smem_to_gmem_checks(n: i64) -> Result<(), CoreIrError> {
+    if n < 0 {
+        return Err(value_error(format!(
+            "n must be a non-negative integer, got {n}"
+        )));
+    }
+    Ok(())
+}
+
+/// Source `_set_max_registers_abstract_eval` argument checks.
+pub fn set_max_registers_checks(n: i64, action: &str) -> Result<(), CoreIrError> {
+    if n <= 0 || n % 8 != 0 {
+        return Err(value_error(format!(
+            "n must be a positive multiple of 8, got {n}"
+        )));
+    }
+    if action != "increase" && action != "decrease" {
+        return Err(value_error(format!(
+            "action must be 'increase' or 'decrease', got '{action}'"
+        )));
+    }
+    Ok(())
+}
+
 /// Source `_check_ref` accepting the pallas default memory space.
 pub fn check_ref_from_pallas(
     memory_space: Option<PallasMemorySpace>,
