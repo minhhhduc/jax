@@ -1381,7 +1381,7 @@ fn pallas_mosaic_gpu_tiling_transforms() {
     use jax::_src::core::{AbstractValueRef, ShapedArray};
     use jax::_src::dtypes::DType;
     use jax::_src::pallas::mosaic_gpu::core::{TilingTransform, UntilingTransform};
-    use jax::_src::state::types::{Transform, TransposeTransform};
+    use jax::_src::state::types::Transform;
 
     fn aval(shape: &[usize]) -> AbstractValueRef {
         AbstractValueRef::new(ShapedArray::new(
@@ -1503,4 +1503,96 @@ fn untiling_commute_invalid(
     untiling.commute_transpose(&jax::_src::state::types::TransposeTransform {
         permutation: vec![1, 0, 3, 2],
     })
+}
+
+#[test]
+fn pallas_mosaic_gpu_ref_transforms() {
+    use std::sync::Arc;
+
+    use jax::_src::core::{AbstractValueRef, CoreIrValue, ShapedArray};
+    use jax::_src::dtypes::DType;
+    use jax::_src::pallas::mosaic_gpu::core::{
+        cluster_ref, multicast_ref, remote_ref, ClusterRefTransform, MulticastRef, PeerMemRef,
+    };
+    use jax::_src::pallas::primitives::{DeviceId, DeviceIdType};
+    use jax::_src::state::types::{RefTarget, Transform, TransformedRef};
+
+    fn plain_ref() -> TransformedRef {
+        let value: CoreIrValue = Arc::new(jax::_src::host_array::HostArray::scalar(
+            jax::_src::host_array::HostScalar::F32(1.0),
+        )
+        .unwrap());
+        TransformedRef::new(RefTarget::Single(value), Vec::new()).unwrap()
+    }
+
+    let reference = plain_ref();
+    let peer = remote_ref(
+        &reference,
+        DeviceId {
+            id_type: DeviceIdType::Logical,
+            id: 3,
+        },
+        None,
+    )
+    .unwrap();
+    assert_eq!(peer.transforms().len(), 1);
+    assert!(peer.transforms()[0].is_peer_mem_ref());
+    assert!(!peer.transforms()[0].is_multicast_ref());
+
+    let multicast = multicast_ref(&reference, vec!["x".to_owned()]).unwrap();
+    assert_eq!(multicast.transforms().len(), 1);
+    assert!(multicast.transforms()[0].is_multicast_ref());
+
+    // Peer and multicast references are mutually exclusive.
+    assert!(remote_ref(
+        &multicast,
+        DeviceId {
+            id_type: DeviceIdType::Logical,
+            id: 0,
+        },
+        None
+    )
+    .unwrap_err()
+    .to_string()
+    .contains("Can't make a multicast reference into a peer reference."));
+    assert!(multicast_ref(&peer, vec!["x".to_owned()])
+        .unwrap_err()
+        .to_string()
+        .contains("Can't make a peer reference into a multicast reference."));
+
+    let cluster = cluster_ref(
+        &reference,
+        vec![("x".to_owned(), Arc::new(7i64) as CoreIrValue)],
+    )
+    .unwrap();
+    assert_eq!(cluster.transforms().len(), 1);
+    assert!(cluster.transforms()[0]
+        .transform_type(&AbstractValueRef::new(ShapedArray::new(
+            vec![num_bigint::BigInt::from(4)],
+            DType::Float32,
+            false
+        )))
+        .is_ok());
+    assert!(ClusterRefTransform::new(vec!["x".to_owned()], Vec::new()).is_err());
+
+    // The transforms are identity type-wise and reject undo.
+    let aval = AbstractValueRef::new(ShapedArray::new(
+        vec![num_bigint::BigInt::from(4)],
+        DType::Float32,
+        false,
+    ));
+    let peer_t = PeerMemRef {
+        device_id: DeviceId {
+            id_type: DeviceIdType::Logical,
+            id: 1,
+        },
+        device_id_type: DeviceIdType::Logical,
+    };
+    assert!(peer_t.transform_type(&aval).is_ok());
+    assert!(peer_t.undo(&aval).is_err());
+    let multi_t = MulticastRef {
+        collective_axes: vec!["x".to_owned()],
+    };
+    assert!(multi_t.transform_type(&aval).is_ok());
+    assert!(multi_t.undo(&aval).is_err());
 }

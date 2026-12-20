@@ -554,3 +554,188 @@ impl UntilingTransform {
         }
     }
 }
+
+use std::sync::Arc;
+
+use crate::_src::pallas::primitives::{DeviceId, DeviceIdType};
+use crate::_src::state::types::TransformedRef;
+
+/// Marker trait methods are overridden by the GPU ref transforms below.
+fn ref_is_multicast(reference: &TransformedRef) -> bool {
+    reference
+        .transforms()
+        .iter()
+        .any(|transform| transform.is_multicast_ref())
+}
+
+fn ref_is_peer(reference: &TransformedRef) -> bool {
+    reference
+        .transforms()
+        .iter()
+        .any(|transform| transform.is_peer_mem_ref())
+}
+
+/// Source `PeerMemRef`: a symmetric memref on a peer device.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PeerMemRef {
+    /// The peer device id.
+    pub device_id: DeviceId,
+    /// How to interpret the device id.
+    pub device_id_type: DeviceIdType,
+}
+
+impl Transform for PeerMemRef {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(x.clone())
+    }
+
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Err(CoreIrError::NotImplemented { method: "undo" })
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text("{peer_memref}", None, None, None)
+    }
+
+    fn is_peer_mem_ref(&self) -> bool {
+        true
+    }
+}
+
+/// Source `MulticastRef`: a multicast reference over collective axes.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct MulticastRef {
+    /// The collective mesh axes.
+    pub collective_axes: Vec<String>,
+}
+
+impl Transform for MulticastRef {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(x.clone())
+    }
+
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Err(CoreIrError::NotImplemented { method: "undo" })
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text("{multicast_ref}", None, None, None)
+    }
+
+    fn is_multicast_ref(&self) -> bool {
+        true
+    }
+}
+
+/// Source `ClusterRefTransform`: a peer memref inside the cluster.
+#[derive(Clone, Debug)]
+pub struct ClusterRefTransform {
+    /// Cluster axis names.
+    pub dims: Vec<String>,
+    /// Per-axis block ids.
+    pub idxs: Vec<crate::_src::core::CoreIrValue>,
+}
+
+impl PartialEq for ClusterRefTransform {
+    fn eq(&self, other: &Self) -> bool {
+        self.dims == other.dims
+            && self.idxs.len() == other.idxs.len()
+            && self
+                .idxs
+                .iter()
+                .zip(&other.idxs)
+                .all(|(left, right)| std::sync::Arc::ptr_eq(left, right))
+    }
+}
+
+impl ClusterRefTransform {
+    /// Source `__post_init__`: the dims and ids must line up.
+    pub fn new(
+        dims: Vec<String>,
+        idxs: Vec<crate::_src::core::CoreIrValue>,
+    ) -> Result<Self, CoreIrError> {
+        if dims.len() != idxs.len() {
+            return Err(value_error("dims and idxs must have the same length"));
+        }
+        Ok(Self { dims, idxs })
+    }
+}
+
+impl Transform for ClusterRefTransform {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        Ok(x.clone())
+    }
+
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Err(CoreIrError::NotImplemented { method: "undo" })
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text("{cluster_ref}", None, None, None)
+    }
+}
+
+fn append_transform(
+    reference: &TransformedRef,
+    transform: Arc<dyn Transform>,
+) -> Result<TransformedRef, CoreIrError> {
+    let mut transforms = reference.transforms().to_vec();
+    transforms.push(transform);
+    TransformedRef::new(reference.target().clone(), transforms).map_err(CoreIrError::Source)
+}
+
+/// Source `remote_ref`: append a `PeerMemRef` transform.
+pub fn remote_ref(
+    reference: &TransformedRef,
+    device_id: DeviceId,
+    device_id_type: Option<DeviceIdType>,
+) -> Result<TransformedRef, CoreIrError> {
+    let device_id_type = match device_id_type {
+        Some(device_id_type) => device_id_type,
+        None => DeviceIdType::Mesh(Vec::new()),
+    };
+    let device_id = crate::_src::pallas::primitives::canonicalize_device_id(device_id)?;
+    if ref_is_multicast(reference) {
+        return Err(value_error(
+            "Can't make a multicast reference into a peer reference.",
+        ));
+    }
+    append_transform(
+        reference,
+        Arc::new(PeerMemRef {
+            device_id,
+            device_id_type,
+        }),
+    )
+}
+
+/// Source `cluster_ref`: append a `ClusterRefTransform`.
+pub fn cluster_ref(
+    reference: &TransformedRef,
+    block_id: Vec<(String, crate::_src::core::CoreIrValue)>,
+) -> Result<TransformedRef, CoreIrError> {
+    let (dims, idxs): (Vec<String>, Vec<crate::_src::core::CoreIrValue>) =
+        block_id.into_iter().unzip();
+    let transform = ClusterRefTransform::new(dims, idxs)?;
+    append_transform(reference, Arc::new(transform))
+}
+
+/// Source `multicast_ref`: append a `MulticastRef` transform.
+pub fn multicast_ref(
+    reference: &TransformedRef,
+    collective_axes: Vec<String>,
+) -> Result<TransformedRef, CoreIrError> {
+    if ref_is_peer(reference) {
+        return Err(value_error(
+            "Can't make a peer reference into a multicast reference.",
+        ));
+    }
+    append_transform(reference, Arc::new(MulticastRef { collective_axes }))
+}
+
+/// Source `commute_transpose_indexer`: needs the unported `NDIndexer`.
+pub fn commute_transpose_indexer_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "mosaic_gpu.commute_transpose_indexer (NDIndexer)",
+    }
+}

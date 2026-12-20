@@ -459,6 +459,16 @@ pub trait Transform: fmt::Debug + Send + Sync {
     fn is_memory_space_cast(&self) -> bool {
         false
     }
+
+    /// Whether this is the Mosaic GPU `PeerMemRef` transform.
+    fn is_peer_mem_ref(&self) -> bool {
+        false
+    }
+
+    /// Whether this is the Mosaic GPU `MulticastRef` transform.
+    fn is_multicast_ref(&self) -> bool {
+        false
+    }
 }
 
 /// Marker for the source `RefEffect` base class in effect-type registries.
