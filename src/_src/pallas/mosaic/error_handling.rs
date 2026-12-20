@@ -151,3 +151,56 @@ pub fn parse_location_string(location_string: &str) -> Result<(String, Vec<RawFr
     }
     Ok((loc_name, frames))
 }
+
+// ---------------------------------------------------------------------------
+// Runtime-error reformatting
+// ---------------------------------------------------------------------------
+
+/// Source `_handle_xla_runtime_error` (portable string form).
+///
+/// Returns `None` when the message is not a Mosaic error or carries no
+/// location string, matching the source's skip path. The Python traceback
+/// attachment needs the runtime traceback objects, which are not translated.
+pub fn mosaic_error_from_runtime_error(
+    message: &str,
+) -> Result<Option<MosaicError>, CoreIrError> {
+    if !message.contains("Mosaic") {
+        return Ok(None);
+    }
+    let parsed = parse_location_string(message);
+    let Ok(_) = parsed else {
+        return Ok(None);
+    };
+    Ok(Some(MosaicError {
+        message: redact_locations(message),
+    }))
+}
+
+/// Source `_get_diagnostic_message`: append notes with a single-space indent.
+pub fn verification_message(message: &str, notes: &[String]) -> String {
+    let mut current = message.to_owned();
+    for note in notes {
+        current.push_str("\n ");
+        current.push_str(&verification_message(note, &[]));
+    }
+    current
+}
+
+/// Source `mlir_error_to_verification_error` for the diagnostic message and
+/// notes (location-based traceback attachment needs MLIR bindings).
+pub fn mlir_error_to_verification_error(
+    message: &str,
+    notes: &[String],
+) -> VerificationError {
+    VerificationError::new(&verification_message(message, notes))
+}
+
+/// Source `compiler.register_xla_runtime_error_handler` installation.
+///
+/// Provider boundary: the compiler error-handler registry is not translated.
+pub fn register_runtime_error_handler() -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        "compiler.register_xla_runtime_error_handler is not translated",
+    ))
+}
