@@ -1596,3 +1596,58 @@ fn pallas_mosaic_gpu_ref_transforms() {
     assert!(multi_t.transform_type(&aval).is_ok());
     assert!(multi_t.undo(&aval).is_err());
 }
+
+#[test]
+fn mosaic_gpu_fragmented_array_pure_helpers() {
+    use jax::experimental::mosaic::gpu::fragmented_array::{
+        Rounding, Unreduced, can_relayout_wgmma_2x_to_wgmma, can_relayout_wgmma_4x_to_wgmma_2x,
+        enumerate_negative, tma_indices_4_layout, tma_indices_layout, tmem_native_layout,
+        tmem_native_layout_default,
+    };
+    use jax::experimental::mosaic::gpu::layouts::{FragmentedLayout, WarpOrLaneDim};
+
+    assert_eq!(Rounding::ToNearestEven.ptx(), "rn");
+    assert_eq!(Rounding::ToPositiveInfinity.ptx(), "rp");
+    assert_eq!(Rounding::ToZero.ptx(), "rz");
+
+    assert_eq!(
+        enumerate_negative(&["a", "b", "c"]),
+        vec![(-3, "a"), (-2, "b"), (-1, "c")]
+    );
+    assert!(enumerate_negative::<u8>(&[]).is_empty());
+
+    assert!(can_relayout_wgmma_4x_to_wgmma_2x(4));
+    assert!(!can_relayout_wgmma_4x_to_wgmma_2x(8));
+    assert!(can_relayout_wgmma_2x_to_wgmma(4));
+    assert!(can_relayout_wgmma_2x_to_wgmma(8));
+    assert!(can_relayout_wgmma_2x_to_wgmma(16));
+    assert!(!can_relayout_wgmma_2x_to_wgmma(32));
+
+    assert_eq!(
+        tmem_native_layout(4),
+        FragmentedLayout::TiledLayout {
+            tiles: vec![vec![128, 4], vec![32, 4]],
+            warp_dims: vec![WarpOrLaneDim::Dim(-4)],
+            lane_dims: vec![WarpOrLaneDim::Dim(-2)],
+            vector_dim: -1,
+        }
+    );
+    assert_eq!(
+        tmem_native_layout_default(),
+        FragmentedLayout::TiledLayout {
+            tiles: vec![vec![128, 2], vec![32, 2]],
+            warp_dims: vec![WarpOrLaneDim::Dim(-4)],
+            lane_dims: vec![WarpOrLaneDim::Dim(-2)],
+            vector_dim: -1,
+        }
+    );
+    assert!(matches!(
+        tma_indices_layout(),
+        FragmentedLayout::TiledLayout { .. }
+    ));
+    assert!(matches!(
+        tma_indices_4_layout(),
+        FragmentedLayout::TiledLayout { .. }
+    ));
+    assert_eq!(Unreduced { times: 2 }.times, 2);
+}
