@@ -10,6 +10,10 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
 fn runtime_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::RuntimeError, message))
 }
@@ -89,7 +93,14 @@ impl ProfilerSpec {
                 "Block size is not a multiple of {scope_size}"
             )));
         }
-        Ok(grid.iter().product::<usize>() * block_size / scope_size)
+        let grid_size = grid.iter().try_fold(1usize, |size, &dim| {
+            size.checked_mul(dim)
+                .ok_or_else(|| overflow_error("grid size exceeds usize"))
+        })?;
+        grid_size
+            .checked_mul(block_size)
+            .map(|size| size / scope_size)
+            .ok_or_else(|| overflow_error("profile trace count exceeds usize"))
     }
 
     /// The buffer entry count for the given grid and block.
@@ -98,19 +109,25 @@ impl ProfilerSpec {
         grid: &[usize],
         block: &[usize],
     ) -> Result<usize, CoreIrError> {
-        Ok(self.num_traces(grid, block)? * self.entries_per_warpgroup)
+        self.num_traces(grid, block)?
+            .checked_mul(self.entries_per_warpgroup)
+            .ok_or_else(|| overflow_error("profile buffer entry count exceeds usize"))
     }
 
     /// Source `smem_i32_elements`.
     pub fn smem_i32_elements(&self, block: &[usize]) -> Result<usize, CoreIrError> {
         let num_traces = self.num_traces(&[], block)?;
-        Ok(num_traces * self.entries_per_warpgroup)
+        num_traces
+            .checked_mul(self.entries_per_warpgroup)
+            .ok_or_else(|| overflow_error("profile shared-memory element count exceeds usize"))
     }
 
     /// Source `smem_bytes`.
     pub fn smem_bytes(&self, block: &[usize]) -> Result<usize, CoreIrError> {
         const BYTES_PER_ENTRY: usize = 4;
-        Ok(self.smem_i32_elements(block)? * BYTES_PER_ENTRY)
+        self.smem_i32_elements(block)?
+            .checked_mul(BYTES_PER_ENTRY)
+            .ok_or_else(|| overflow_error("profile shared-memory size exceeds usize"))
     }
 
     /// Source `intern_name`.
@@ -118,7 +135,8 @@ impl ProfilerSpec {
         if let Some(name_id) = self.interned_names.get(name) {
             return Ok(*name_id);
         }
-        let name_id = self.interned_names.len() as u32;
+        let name_id = u32::try_from(self.interned_names.len())
+            .map_err(|_| runtime_error("Allocated too many names"))?;
         self.interned_names.insert(name.to_owned(), name_id);
         if name_id & EXIT != 0 {
             return Err(runtime_error("Allocated too many names"));
