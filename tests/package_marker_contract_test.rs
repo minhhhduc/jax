@@ -34,4 +34,6 @@ fn src_package_markers_keep_rust_facades() {
     );
     assert_eq!(jax::extend::mlir::dialects::arith::DIALECT_NAMESPACE, "arith");
     assert!(std::mem::size_of::<jax::scipy::spatial::transform::Rotation>() > 0);
+    let _ = jax::scipy::cluster::vq::vq;
+    let _ = jax::scipy::sparse::linalg::cg;
 }
