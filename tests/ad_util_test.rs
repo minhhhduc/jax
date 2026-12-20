@@ -408,3 +408,15 @@ fn ad_util_primitives_zero_pytree_and_macros_work() {
     assert!(Arc::ptr_eq(&untouched2, &x));
     assert!(SymbolicZero::from_primal_value(&x, &provider).is_ok());
 }
+
+#[test]
+fn ad_util_contract_surface_keeps_zero_identity() {
+    ensure_test_ad_registrations();
+    let provider = TestAdProvider;
+    let value: CoreIrValue = Arc::new(HostF32Vec(vec![1.0]));
+    let zero = p2tz(&value, &provider).unwrap();
+    let replaced = replace_internal_symbolic_zeros(Arc::new(zero.clone()));
+    assert!((&*replaced as &dyn Any).downcast_ref::<SymbolicZero>().is_some());
+    let restored = replace_rule_output_symbolic_zeros(replaced);
+    assert!((&*restored as &dyn Any).downcast_ref::<Zero>().is_some());
+}
