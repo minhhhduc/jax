@@ -979,13 +979,21 @@ fn pallas_batch13_gpu_interpret_validators() {
 #[test]
 fn pallas_batch14_block_spec_and_primitives() {
     use jax::_src::pallas::{
-        fuser::block_spec::{BlockIndexTransform, STATEFUL_PRIMITIVES},
+        fuser::block_spec::{BlockIndexSelector, BlockIndexTransform, STATEFUL_PRIMITIVES},
         mosaic::primitives::{repeat_reps, BITCAST_PRIMITIVE_NAME},
         mosaic_gpu::primitives::{check_ref_is_abstract_ref, WARPGROUP_SIZE, WARP_SIZE},
     };
 
     assert_eq!(STATEFUL_PRIMITIVES, ["dynamic_update_slice"]);
-    let bit = BlockIndexTransform { block_shape: Some(vec![Some(8), None]), memory_space: None };
+    let bit = BlockIndexTransform {
+        block_shape: Some(vec![
+            jax::_src::pallas::core::BlockDim::Blocked(8),
+            jax::_src::pallas::core::BlockDim::Squeezed,
+        ]),
+        block_index_transform: BlockIndexSelector::Null,
+        memory_space: None,
+        pipeline_mode: None,
+    };
     assert!(bit.block_shape.is_some());
 
     assert_eq!(BITCAST_PRIMITIVE_NAME, "bitcast");
@@ -1231,4 +1239,59 @@ fn mosaic_sync_copy_and_core_barrier_report_boundaries() {
     assert!(core_barrier()
         .to_string()
         .contains("semaphore_signal/semaphore_wait"));
+}
+
+#[test]
+fn pallas_fuser_block_spec_shape_helpers() {
+    use jax::_src::pallas::core::BlockDim;
+    use jax::_src::pallas::fuser::block_spec::{
+        BlockIndexSelector, block_shapes_equal, block_specs_equal, init_block_transforms,
+        is_squeezed, ref_block_axis, ref_block_shape,
+    };
+    use jax::_src::pallas::core::BlockSpec;
+
+    let shape = [
+        BlockDim::Blocked(4),
+        BlockDim::Squeezed,
+        BlockDim::Blocked(8),
+    ];
+    assert!(!is_squeezed(shape[0]));
+    assert!(is_squeezed(shape[1]));
+    assert_eq!(ref_block_shape(&shape), vec![4, 8]);
+    assert_eq!(ref_block_axis(&shape, 0), 0);
+    assert_eq!(ref_block_axis(&shape, 2), 1);
+    assert_eq!(ref_block_axis(&shape, 3), 2);
+
+    let spec = BlockSpec {
+        block_shape: Some(shape.to_vec()),
+        index_map: None,
+        memory_space: None,
+        pipeline_mode: None,
+    };
+    assert!(block_shapes_equal(spec.block_shape.as_deref(), spec.block_shape.as_deref()));
+    assert!(block_shapes_equal(None, None));
+    assert!(!block_shapes_equal(Some(&shape[..1]), None));
+
+    let sibling = BlockSpec {
+        block_shape: Some(shape.to_vec()),
+        index_map: None,
+        memory_space: None,
+        pipeline_mode: None,
+    };
+    assert!(block_specs_equal(Some(&spec), Some(&sibling), true));
+    assert!(block_specs_equal(None, None, true));
+    assert!(!block_specs_equal(Some(&spec), None, true));
+
+    // The first equivalent spec is selected for both identical specs.
+    let transforms = init_block_transforms(&[Some(spec.clone()), Some(sibling), None]);
+    assert!(transforms[2].is_none());
+    assert_eq!(
+        transforms[0].as_ref().unwrap().block_index_transform,
+        BlockIndexSelector::Arg(0)
+    );
+    assert_eq!(
+        transforms[1].as_ref().unwrap().block_index_transform,
+        BlockIndexSelector::Arg(0)
+    );
+    assert_eq!(transforms[0].as_ref().unwrap().block_shape.as_deref(), Some(&shape[..]));
 }
