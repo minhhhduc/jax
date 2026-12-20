@@ -2034,3 +2034,66 @@ fn mosaic_gpu_smem_tree_sizes() {
     );
     assert_eq!(cta_barrier_tree_count(&SmemTree::Tmem), 0);
 }
+
+#[test]
+fn mosaic_gpu_launch_and_multihost_checks() {
+    use jax::_src::core::CoreIrError;
+    use jax::experimental::mosaic::gpu::core::{
+        is_known_multihost_mesh, launch_checks, tmem_dialect_alloc_ncols,
+    };
+
+    fn source_error(error: CoreIrError) -> jax::_src::core::SourceError {
+        match error {
+            CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+
+    assert!(!is_known_multihost_mesh(None));
+    assert!(!is_known_multihost_mesh(Some(&[])));
+    assert!(!is_known_multihost_mesh(Some(&[(0, 0, 0), (0, 0, 0)])));
+    assert!(is_known_multihost_mesh(Some(&[(0, 0, 0), (1, 0, 0)])));
+    assert!(is_known_multihost_mesh(Some(&[(0, 0, 0), (0, 1, 0)])));
+    assert!(is_known_multihost_mesh(Some(&[(0, 0, 0), (0, 0, 1)])));
+
+    assert_eq!(tmem_dialect_alloc_ncols((128, 16), 2).unwrap(), 8);
+    assert!(tmem_dialect_alloc_ncols((128, 16), 0).is_err());
+
+    // No profiler: user bytes pass through.
+    assert_eq!(
+        launch_checks(false, false, 1024, 0, &[8, 8, 8], 227 * 1024, &[1, 2, 4], &[1, 1, 1])
+            .unwrap(),
+        1024
+    );
+    // Profiler starts at the next 8-byte boundary.
+    assert_eq!(
+        launch_checks(true, true, 1000, 64, &[8, 8, 8], 227 * 1024, &[1, 1, 1], &[1, 1, 1])
+            .unwrap(),
+        1000 + 64
+    );
+    assert_eq!(
+        launch_checks(true, true, 1001, 64, &[8, 8, 8], 227 * 1024, &[1, 1, 1], &[1, 1, 1])
+            .unwrap(),
+        1008 + 64
+    );
+    assert!(source_error(
+        launch_checks(true, false, 0, 0, &[1], 1, &[1], &[1]).unwrap_err()
+    )
+    .message()
+    .contains("Both profiler_spec and maybe_prof_buffer must be specified"));
+    assert!(source_error(
+        launch_checks(false, false, 300 * 1024, 0, &[1], 227 * 1024, &[1], &[1]).unwrap_err()
+    )
+    .message()
+    .contains("exceeds available shared memory"));
+    assert!(source_error(
+        launch_checks(false, false, 0, 0, &[1], 1, &[4, 4], &[2, 2]).unwrap_err()
+    )
+    .message()
+    .contains("Clusters must be 3D."));
+    assert!(source_error(
+        launch_checks(false, false, 0, 0, &[1], 1, &[4, 4, 4], &[3, 2, 2]).unwrap_err()
+    )
+    .message()
+    .contains("Grid dimension x must be divisible by cluster dimension: 4 % 3 != 0"));
+}

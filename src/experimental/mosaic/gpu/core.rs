@@ -272,3 +272,93 @@ pub fn cta_barrier_tree_count(tree: &SmemTree) -> usize {
         _ => 0,
     }
 }
+
+/// Source `_is_known_multihost_mesh`: `None` stands for no mesh/non-Mesh, an
+/// empty slice for an empty mesh; each tuple is
+/// `(slice_index, logical_task_id, process_index)`.
+pub fn is_known_multihost_mesh(
+    device_tasks: Option<&[(usize, usize, usize)]>,
+) -> bool {
+    let Some(tasks) = device_tasks else {
+        return false;
+    };
+    let mut unique: Vec<(usize, usize, usize)> = tasks.to_vec();
+    unique.sort_unstable();
+    unique.dedup();
+    unique.len() > 1
+}
+
+/// Source `_TMEMDialectAlloc.alloc`'s column count: `shape[1] / packing`.
+pub fn tmem_dialect_alloc_ncols(
+    shape: (usize, usize),
+    packing: usize,
+) -> Result<usize, CoreIrError> {
+    if packing == 0 {
+        return Err(value_error("division by zero"));
+    }
+    Ok(shape.1 / packing)
+}
+
+/// Source `_slice_smem`: both branches emit MLIR (`dialect.slice_smem` or
+/// `memref.view`).
+pub fn slice_smem_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "mosaic_gpu._slice_smem (MLIR slice/view)",
+    }
+}
+
+/// Source `_cluster_arrive_relaxed_aligned` / `_cluster_wait_aligned`: inline
+/// PTX (MLIR op).
+pub fn cluster_barrier_ptx_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "mosaic_gpu cluster barrier inline PTX",
+    }
+}
+
+/// Source `_launch` validation and shared-memory sizing.
+#[allow(clippy::too_many_arguments)]
+pub fn launch_checks(
+    profiler_spec_present: bool,
+    prof_buffer_present: bool,
+    user_smem_bytes: usize,
+    profiler_smem_bytes: usize,
+    block: &[usize],
+    max_smem_bytes: usize,
+    grid: &[usize],
+    cluster: &[usize],
+) -> Result<usize, CoreIrError> {
+    let _ = block;
+    if profiler_spec_present != prof_buffer_present {
+        return Err(value_error(
+            "Both profiler_spec and maybe_prof_buffer must be specified or left unspecified.",
+        ));
+    }
+    let smem_bytes = if profiler_spec_present {
+        let align = 8usize;
+        let profiler_start = (user_smem_bytes + align - 1) & !(align - 1);
+        profiler_start + profiler_smem_bytes
+    } else {
+        user_smem_bytes
+    };
+    if smem_bytes > max_smem_bytes {
+        return Err(value_error(format!(
+            "Mosaic GPU kernel exceeds available shared memory: smem_bytes={smem_bytes} > max_smem_bytes={max_smem_bytes}"
+        )));
+    }
+    if cluster.iter().product::<usize>() != 1 {
+        if cluster.len() != 3 {
+            return Err(value_error(format!("Clusters must be 3D. Got: {cluster:?}")));
+        }
+        for (index, (&grid_size, &cluster_size)) in
+            grid.iter().zip(cluster).enumerate()
+        {
+            if !grid_size.is_multiple_of(cluster_size) {
+                let axis = ["x", "y", "z"][index.min(2)];
+                return Err(value_error(format!(
+                    "Grid dimension {axis} must be divisible by cluster dimension: {grid_size} % {cluster_size} != 0"
+                )));
+            }
+        }
+    }
+    Ok(smem_bytes)
+}
