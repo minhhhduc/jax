@@ -17,3 +17,105 @@ pub struct LoweringResult {
     pub num_warps: usize,
     pub num_stages: usize,
 }
+
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::pallas::core::{BlockDim, GridMapping};
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+/// Source `_get_index_alignment`: per-dimension index alignment.
+pub fn get_index_alignment(block_shape: &[BlockDim]) -> Result<Vec<usize>, CoreIrError> {
+    block_shape
+        .iter()
+        .map(|dim| match dim {
+            BlockDim::Squeezed => Ok(1),
+            BlockDim::Element { .. } => Ok(1),
+            BlockDim::Blocked(block_size) => Ok(*block_size),
+            other => Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::Exception,
+                format!("Unsupported block dim type: {other:?}"),
+            ))),
+        })
+        .collect()
+}
+
+/// The launch grid after `_process_grid_to_3d_grid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Triton3DGrid {
+    /// The grid dimensions in launch order (collapsed prefix + program ids).
+    pub new_grid: Vec<usize>,
+    /// The pallas grid dimension covered by each `new_grid` entry.
+    pub launch_to_pallas: Vec<usize>,
+}
+
+/// Source `_process_grid_to_3d_grid` (static-grid part; program-id values are a
+/// boundary).
+pub fn process_grid_to_3d_grid(
+    grid_mapping: &GridMapping,
+) -> Result<Triton3DGrid, CoreIrError> {
+    const CUDA_YZ_LIMIT: usize = (1 << 16) - 1;
+    let grid = grid_mapping.static_grid()?;
+
+    let mut launch_grid: Vec<usize> = Vec::new();
+    let mut launch_to_pallas: Vec<usize> = Vec::new();
+    // Preserve grid order provided to pallas_call.
+    for (i, &size) in grid.iter().enumerate() {
+        if !grid_mapping.vmapped_dims.contains(&i) {
+            launch_grid.push(size);
+            launch_to_pallas.push(i);
+        }
+    }
+    // For mapped dims, iterate from inner to outer.
+    for &dim in grid_mapping.vmapped_dims.iter().rev() {
+        launch_grid.push(grid[dim]);
+        launch_to_pallas.push(dim);
+    }
+
+    let mut num_collapse = launch_grid.len().saturating_sub(2);
+    if num_collapse + 1 < launch_grid.len() && launch_grid[num_collapse + 1] > CUDA_YZ_LIMIT
+    {
+        num_collapse += 2;
+    } else if num_collapse < launch_grid.len() && launch_grid[num_collapse] > CUDA_YZ_LIMIT {
+        num_collapse += 1;
+    }
+
+    let collapse_dims = &launch_grid[..num_collapse];
+    let prog_id_dims = &launch_grid[num_collapse..];
+    let mut new_grid = Vec::with_capacity(prog_id_dims.len() + 1);
+    let mut dims = Vec::with_capacity(prog_id_dims.len() + 1);
+    if !collapse_dims.is_empty() {
+        let collapsed: usize = collapse_dims.iter().product();
+        if collapsed >= (1usize << 31) - 1 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::AssertionError,
+                "Cannot fix pallas kernel launch grid within CUDA limits",
+            )));
+        }
+        new_grid.push(collapsed);
+        dims.push(launch_to_pallas[0]);
+    }
+    new_grid.extend_from_slice(prog_id_dims);
+    dims.extend_from_slice(&launch_to_pallas[num_collapse..]);
+    Ok(Triton3DGrid {
+        new_grid,
+        launch_to_pallas: dims,
+    })
+}
+
+/// Source `_check_tensor_size`: shapes must have a power-of-two element count.
+pub fn check_tensor_size(shape: &[Option<usize>]) -> Result<(), CoreIrError> {
+    let size: usize = shape
+        .iter()
+        .map(|dim| dim.unwrap_or(1))
+        .product();
+    // Python `size & (size - 1) == 0` accepts 0 as a power of two.
+    let power_of_2 = size == 0 || size.is_power_of_two();
+    if !power_of_2 {
+        return Err(value_error(format!(
+            "The Pallas Triton lowering currently requires that all operations have array arguments and results whose size is a power of 2. Encountered an array of shape {shape:?}"
+        )));
+    }
+    Ok(())
+}

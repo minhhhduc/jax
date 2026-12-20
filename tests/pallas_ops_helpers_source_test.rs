@@ -2454,3 +2454,74 @@ fn mosaic_gpu_dump_and_launch_accounting() {
     assert_eq!(ctx.num_metadata_params(), 4);
     assert_eq!(ctx.collective_metadata_entries(), 4 + 4 * 4 + 4);
 }
+
+#[test]
+fn triton_lowering_pure_helpers() {
+    use jax::_src::core::{CoreIrError, SourceErrorClass};
+    use jax::_src::pallas::core::{BlockDim, GridMapping};
+    use jax::_src::pallas::triton::lowering::{
+        check_tensor_size, get_index_alignment, process_grid_to_3d_grid,
+    };
+
+    assert_eq!(
+        get_index_alignment(&[
+            BlockDim::Squeezed,
+            BlockDim::Blocked(8),
+            BlockDim::Element { block_size: 4, padding: (0, 0) },
+        ])
+        .unwrap(),
+        vec![1, 8, 1]
+    );
+
+    fn grid_mapping(grid: Vec<usize>, vmapped_dims: Vec<usize>) -> GridMapping {
+        GridMapping {
+            grid: grid
+                .into_iter()
+                .map(jax::_src::pallas::core::GridMappingDim::Static)
+                .collect(),
+            grid_names: None,
+            block_mappings: Vec::new(),
+            index_map_avals: Vec::new(),
+            vmapped_dims,
+            scratch_avals: Vec::new(),
+            num_index_operands: 0,
+            num_inputs: 0,
+            num_outputs: 0,
+            debug: false,
+        }
+    }
+
+    let out = process_grid_to_3d_grid(&grid_mapping(vec![2, 3], vec![1])).unwrap();
+    assert_eq!(out.new_grid, vec![2, 3]);
+    assert_eq!(out.launch_to_pallas, vec![0, 1]);
+
+    let out = process_grid_to_3d_grid(&grid_mapping(vec![2, 3, 4], vec![])).unwrap();
+    assert_eq!(out.new_grid, vec![2, 3, 4]);
+    assert_eq!(out.launch_to_pallas, vec![0, 1, 2]);
+
+    let out = process_grid_to_3d_grid(&grid_mapping(vec![2, 70000, 3], vec![])).unwrap();
+    assert_eq!(out.new_grid, vec![140000, 3]);
+    assert_eq!(out.launch_to_pallas, vec![0, 2]);
+
+    let out = process_grid_to_3d_grid(&grid_mapping(vec![2, 3, 70000], vec![])).unwrap();
+    assert_eq!(out.new_grid, vec![420000]);
+    assert_eq!(out.launch_to_pallas, vec![0]);
+
+    let error = process_grid_to_3d_grid(&grid_mapping(vec![1 << 31, 1], vec![])).unwrap_err();
+    match error {
+        CoreIrError::Source(error) => {
+            assert_eq!(error.class(), SourceErrorClass::AssertionError);
+            assert!(error
+                .message()
+                .contains("Cannot fix pallas kernel launch grid within CUDA limits"));
+        }
+        other => panic!("expected a source error, got {other:?}"),
+    }
+
+    assert!(check_tensor_size(&[Some(4), Some(8)]).is_ok());
+    assert!(check_tensor_size(&[None, Some(0)]).is_ok());
+    match check_tensor_size(&[Some(3)]).unwrap_err() {
+        CoreIrError::Source(error) => assert!(error.message().contains("shape [Some(3)]")),
+        other => panic!("expected a source error, got {other:?}"),
+    }
+}
