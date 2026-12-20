@@ -255,3 +255,12 @@ fn dlpack_device_codes_are_exact_and_unknown_values_fail() {
         &negative_huge
     );
 }
+
+#[test]
+fn typing_contract_batch_keeps_protocol_metadata_source_shaped() {
+    let dtype = DTypeLike::name("float32");
+    assert!(matches!(dtype, DTypeLike::Name(name) if name == "float32"));
+    let shape: Shape = vec![ShapeDim::from("batch"), ShapeDim::from(4_i64)];
+    assert_eq!(shape[0], ShapeDim::Symbolic("batch".to_owned()));
+    assert_eq!(shape[1], ShapeDim::Integer(BigInt::from(4_i64)));
+}
