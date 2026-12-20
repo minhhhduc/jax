@@ -40,11 +40,17 @@ fn to_usize_tiles(tiles: &[Vec<i64>]) -> Result<Vec<Vec<usize>>, CoreIrError> {
         .map(|tile| {
             tile.iter()
                 .map(|&size| {
-                    usize::try_from(size).map_err(|_| {
+                    let size = usize::try_from(size).map_err(|_| {
                         value_error(format!(
                             "Tile shape must only have positive sizes, got: {tiles:?}"
                         ))
-                    })
+                    })?;
+                    if size == 0 {
+                        return Err(value_error(format!(
+                            "Tile shape must only have positive sizes, got: {tiles:?}"
+                        )));
+                    }
+                    Ok(size)
                 })
                 .collect()
         })
@@ -80,10 +86,7 @@ impl GPUTiledLayout {
 
     /// Source `GPUTiledLayout.for_array`: validates `shape` against the base
     /// tile and converts the core layout.
-    pub fn for_array(
-        shape: &[usize],
-        layout: &FragmentedLayout,
-    ) -> Result<Self, CoreIrError> {
+    pub fn for_array(shape: &[usize], layout: &FragmentedLayout) -> Result<Self, CoreIrError> {
         let FragmentedLayout::TiledLayout { tiles, .. } = layout else {
             return Err(not_implemented(format!(
                 "Unsupported layout type: {layout:?}"

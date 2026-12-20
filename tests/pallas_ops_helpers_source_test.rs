@@ -644,6 +644,15 @@ fn pallas_batch2_custom_evaluate_layout_rules_fusible() {
     assert_eq!(layout.vector_dim, 1);
     assert!(GPUTiledLayout::for_array(&[16], &tiled).is_err());
     assert!(GPUTiledLayout::for_array(&[10, 32], &tiled).is_err());
+    for bad_tiles in [vec![vec![0, 16]], vec![vec![-1, 16]]] {
+        let bad = FragmentedLayout::TiledLayout {
+            tiles: bad_tiles,
+            warp_dims: vec![],
+            lane_dims: vec![],
+            vector_dim: 0,
+        };
+        assert!(GPUTiledLayout::for_array(&[8, 16], &bad).is_err());
+    }
     let empty = FragmentedLayout::TiledLayout {
         tiles: vec![],
         warp_dims: vec![],
