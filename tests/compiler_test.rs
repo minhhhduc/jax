@@ -1,4 +1,4 @@
-use jax::_src::compiler::compile_jaxpr;
+use jax::_src::compiler::{add_disabled_hlo_pass, compile_jaxpr, CompilerEffortLevel};
 use jax::_src::core::{
     AbstractValueRef, Atom, CoreIrValue, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext,
     JaxprEqnContextProvider, JaxprParams, ShapedArray, SourceError, Var, new_jaxpr_eqn,
@@ -76,4 +76,16 @@ fn default_compile_options_request_one_replica_and_partition() {
     let build_options = &options[2..];
     // ExecutableBuildOptionsProto.num_replicas = 4 and num_partitions = 5.
     assert_eq!(build_options, &[0x20, 0x01, 0x28, 0x01]);
+}
+
+#[test]
+fn compiler_config_contracts_preserve_effort_values_and_disabled_passes() {
+    assert_eq!(CompilerEffortLevel::from_name("UNKNOWN").unwrap().value(), 0);
+    assert_eq!(CompilerEffortLevel::from_name("O2").unwrap().value(), 29);
+    assert_eq!(CompilerEffortLevel::from_name("missing"), None);
+    assert_eq!(
+        add_disabled_hlo_pass(" cse, , algebraic-simplifier ", "fusion"),
+        "cse,algebraic-simplifier,fusion"
+    );
+    assert_eq!(add_disabled_hlo_pass("cse,fusion", "fusion"), "cse,fusion");
 }
