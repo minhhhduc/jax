@@ -36,6 +36,30 @@ pub fn downcast_to_small_type(array: &[i32]) -> Result<SmallIntArray, CoreIrErro
     }
 }
 
+/// Validates the two-dimensional mask before attention softmax is lowered.
+/// A row with no enabled KV positions would divide by zero in the softmax.
+pub fn check_mask(mask: &[bool], shape: (usize, usize)) -> Result<(), CoreIrError> {
+    let (rows, cols) = shape;
+    let expected = rows
+        .checked_mul(cols)
+        .ok_or_else(|| value_error("Mask shape is too large"))?;
+    if mask.len() != expected {
+        return Err(value_error(format!(
+            "Mask has {} elements, expected shape ({rows}, {cols})",
+            mask.len()
+        )));
+    }
+    if rows == 0 {
+        return Ok(());
+    }
+    if cols == 0 || mask.chunks_exact(cols).any(|row| !row.iter().any(|&v| v)) {
+        return Err(value_error(
+            "Some rows of the mask (along the kv dimension) are all zeros.\nThis is would result in a division by zero when computing the attention softmax.",
+        ));
+    }
+    Ok(())
+}
+
 /// Block classification matching `MaskInfo.block_mask` (`0` = empty, `1` = partial, `2` = full).
 pub fn classify_block_mask(block: &[bool]) -> u8 {
     if block.is_empty() || block.iter().all(|&b| !b) {
