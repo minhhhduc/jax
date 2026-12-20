@@ -2160,3 +2160,84 @@ fn mosaic_gpu_launch_context_helpers() {
         CopyPartition::Partitioned { axis: 0 }
     );
 }
+
+#[test]
+fn mosaic_gpu_memref_transforms() {
+    use jax::_src::core::CoreIrError;
+    use jax::experimental::mosaic::gpu::launch_context::{
+        CollapseLeadingIndicesTransform, DropUnitDimsTransform, Rounding, TileTransform,
+        TransposeTransform,
+    };
+
+    fn source_error(error: CoreIrError) -> jax::_src::core::SourceError {
+        match error {
+            CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+
+    let tile = TileTransform {
+        tiling: vec![64, 32],
+        rounding: None,
+    };
+    assert_eq!(
+        tile.transform_shape(&[5, 128, 128]).unwrap(),
+        vec![5, 2, 4, 64, 32]
+    );
+    assert_eq!(
+        tile.transform_strides(&[16384, 128, 1]),
+        vec![16384, 8192, 32, 128, 1]
+    );
+    assert_eq!(tile.transform_index(&[3, 100, 70]), vec![3, 1, 2, 36, 6]);
+    assert_eq!(
+        tile.transform_gmem_shape(&[5, 128, 128]).unwrap(),
+        vec![5, 2, 4, 64, 32]
+    );
+    assert!(source_error(tile.transform_shape(&[5, 130, 128]).unwrap_err())
+        .message()
+        .contains("Expected GMEM slice shape"));
+    assert!(source_error(tile.transform_gmem_shape(&[5, 130, 128]).unwrap_err())
+        .message()
+        .contains("dimension 1 must have size smaller or a multiple of its tiling"));
+    let rounded = TileTransform {
+        tiling: vec![64, 32],
+        rounding: Some(Rounding::Down),
+    };
+    assert_eq!(
+        rounded.transform_gmem_shape(&[5, 130, 130]).unwrap(),
+        vec![5, 2, 4, 64, 32]
+    );
+
+    let transpose = TransposeTransform::new(vec![2, 0, 1]).unwrap();
+    assert_eq!(transpose.transform_shape(&[2, 3, 4]).unwrap(), vec![4, 2, 3]);
+    assert_eq!(transpose.transform_strides(&[12, 4, 1]).unwrap(), vec![1, 12, 4]);
+    assert_eq!(transpose.transform_index(&[0, 1, 2]).unwrap(), vec![2, 0, 1]);
+    assert!(source_error(TransposeTransform::new(vec![0, 0]).unwrap_err())
+        .message()
+        .contains("All elements of `permutation` must be unique"));
+    assert_eq!(
+        transpose.batch(2).unwrap().permutation,
+        vec![0, 1, 4, 2, 3]
+    );
+
+    let collapse = CollapseLeadingIndicesTransform {
+        strides: vec![8, 2],
+    };
+    assert_eq!(collapse.common_stride(), 2);
+    assert_eq!(collapse.transform_shape(&[1, 1, 4]).unwrap(), vec![1, 4]);
+    assert!(source_error(collapse.transform_shape(&[2, 1, 4]).unwrap_err())
+        .message()
+        .contains("Expected leading indices to be squeezed"));
+    assert_eq!(collapse.transform_index(&[2, 3, 5]), vec![11, 5]);
+    assert_eq!(collapse.transform_strides(&[8, 2, 1]), vec![2, 1]);
+
+    let drop = DropUnitDimsTransform {
+        unit_dims: vec![1],
+    };
+    assert_eq!(drop.transform_shape(&[2, 1, 4]).unwrap(), vec![2, 4]);
+    assert!(source_error(drop.transform_shape(&[2, 3, 4]).unwrap_err())
+        .message()
+        .contains("Expected dimension 1 to have size 1 in shape [2, 3, 4], but got 3"));
+    assert_eq!(drop.transform_index(&[7, 9, 11]), vec![7, 11]);
+    assert_eq!(drop.transform_strides(&[16, 4, 1]), vec![16, 1]);
+}

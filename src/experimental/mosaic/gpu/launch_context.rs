@@ -173,3 +173,286 @@ pub fn tma_dma_type(
         },
     }
 }
+
+/// Source `TileTransform`: tiles a suffix of the memory-ref dimensions.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TileTransform {
+    /// The tile shape for the trailing dimensions.
+    pub tiling: Vec<usize>,
+    /// Optional rounding when the dimension is not a tile multiple.
+    pub rounding: Option<Rounding>,
+}
+
+impl TileTransform {
+    /// Source `transform_gmem_shape`.
+    pub fn transform_gmem_shape(
+        &self,
+        shape: &[usize],
+    ) -> Result<Vec<usize>, CoreIrError> {
+        let untiled_rank = shape.len();
+        let tiling_rank = self.tiling.len();
+        let tiled_rank = untiled_rank + tiling_rank;
+        let mut shape = shape.to_vec();
+        for (&tile, dim) in self.tiling.iter().rev().zip((0..untiled_rank).rev()) {
+            let mut size = shape[dim];
+            let tile = if size > tile {
+                if !size.is_multiple_of(tile) {
+                    match self.rounding {
+                        None => {
+                            return Err(value_error(format!(
+                                "When no rounding mode is specified, dimension {dim} must have size smaller or a multiple of its tiling {tile}, but got {size}"
+                            )));
+                        }
+                        Some(Rounding::Up) => {
+                            return Err(CoreIrError::NotImplemented {
+                                method: "TileTransform.transform_gmem_shape (rounding=UP)",
+                            });
+                        }
+                        Some(Rounding::Down) => {
+                            size = size / tile * tile;
+                            tile
+                        }
+                    }
+                } else {
+                    tile
+                }
+            } else {
+                size
+            };
+            shape[dim] = size / tile;
+            shape.insert(dim + 1, tile);
+        }
+        let permutation: Vec<usize> = (0..untiled_rank - tiling_rank)
+            .chain((untiled_rank - tiling_rank..tiled_rank).step_by(2))
+            .chain((untiled_rank - tiling_rank + 1..tiled_rank).step_by(2))
+            .collect();
+        TransposeTransform::new(permutation)?.transform_shape(&shape)
+    }
+
+    /// Source `transform_index`.
+    pub fn transform_index(&self, idx: &[usize]) -> Vec<usize> {
+        let tiling_rank = self.tiling.len();
+        let mut out = idx[..idx.len() - tiling_rank].to_vec();
+        out.extend(
+            idx[idx.len() - tiling_rank..]
+                .iter()
+                .zip(&self.tiling)
+                .map(|(&index, &tile)| index / tile),
+        );
+        out.extend(
+            idx[idx.len() - tiling_rank..]
+                .iter()
+                .zip(&self.tiling)
+                .map(|(&index, &tile)| index % tile),
+        );
+        out
+    }
+
+    /// Source `transform_shape`.
+    pub fn transform_shape(&self, shape: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        let tiling_rank = self.tiling.len();
+        let suffix = &shape[shape.len() - tiling_rank..];
+        match self.rounding {
+            None => {
+                for (&size, &tile) in suffix.iter().zip(&self.tiling) {
+                    if !size.is_multiple_of(tile) {
+                        return Err(value_error(format!(
+                            "Expected GMEM slice shape {shape:?} suffix to be a multiple of tiling {:?}.\nIf you're using padded async copies, your slice might need to extend out of bounds of the GMEM buffer (OOB accesses will be skipped).",
+                            self.tiling
+                        )));
+                    }
+                }
+            }
+            Some(Rounding::Down) => {}
+            Some(other) => {
+                return Err(CoreIrError::NotImplemented {
+                    method: match other {
+                        Rounding::Up => "TileTransform.transform_shape (rounding=UP)",
+                        Rounding::Down => unreachable!(),
+                    },
+                });
+            }
+        }
+        let mut out = shape[..shape.len() - tiling_rank].to_vec();
+        out.extend(
+            suffix
+                .iter()
+                .zip(&self.tiling)
+                .map(|(&size, &tile)| size / tile),
+        );
+        out.extend(&self.tiling);
+        Ok(out)
+    }
+
+    /// Source `transform_strides`.
+    pub fn transform_strides(&self, strides: &[usize]) -> Vec<usize> {
+        let tiling_rank = self.tiling.len();
+        let mut out = strides[..strides.len() - tiling_rank].to_vec();
+        let suffix = &strides[strides.len() - tiling_rank..];
+        out.extend(
+            suffix
+                .iter()
+                .zip(&self.tiling)
+                .map(|(&stride, &tile)| stride * tile),
+        );
+        out.extend(suffix);
+        out
+    }
+}
+
+/// Source `TransposeTransform` (launch-context version).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TransposeTransform {
+    /// The permutation.
+    pub permutation: Vec<usize>,
+}
+
+impl TransposeTransform {
+    /// Source `__post_init__`.
+    pub fn new(permutation: Vec<usize>) -> Result<Self, CoreIrError> {
+        let mut unique = permutation.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        if unique.len() != permutation.len() {
+            return Err(value_error("All elements of `permutation` must be unique"));
+        }
+        Ok(Self { permutation })
+    }
+
+    /// Source `transform_shape`.
+    pub fn transform_shape(&self, shape: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        Ok(self.permutation.iter().map(|&index| shape[index]).collect())
+    }
+
+    /// Source `transform_strides`.
+    pub fn transform_strides(&self, strides: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        Ok(self
+            .permutation
+            .iter()
+            .map(|&index| strides[index])
+            .collect())
+    }
+
+    /// Source `transform_index`.
+    pub fn transform_index(&self, idx: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        Ok(self.permutation.iter().map(|&index| idx[index]).collect())
+    }
+
+    /// Source `batch`.
+    pub fn batch(&self, leading_rank: usize) -> Result<Self, CoreIrError> {
+        let mut permutation: Vec<usize> = (0..leading_rank).collect();
+        permutation.extend(self.permutation.iter().map(|&dim| dim + leading_rank));
+        Self::new(permutation)
+    }
+}
+
+/// Source `CollapseLeadingIndicesTransform`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CollapseLeadingIndicesTransform {
+    /// The leading strides.
+    pub strides: Vec<usize>,
+}
+
+impl CollapseLeadingIndicesTransform {
+    /// Source `common_stride`.
+    pub fn common_stride(&self) -> usize {
+        self.strides
+            .iter()
+            .copied()
+            .reduce(|left, right| gcd(left, right))
+            .unwrap_or(0)
+    }
+
+    /// Source `transform_index` over static indices.
+    pub fn transform_index(&self, idx: &[usize]) -> Vec<usize> {
+        let common = self.common_stride();
+        let mut flat = 0usize;
+        for (&index, &stride) in idx.iter().zip(&self.strides) {
+            flat += index * (stride / common);
+        }
+        let mut out = vec![flat];
+        out.extend(&idx[self.strides.len()..]);
+        out
+    }
+
+    /// Source `transform_shape`.
+    pub fn transform_shape(&self, shape: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        if shape[..self.strides.len()].iter().any(|&size| size != 1) {
+            return Err(value_error("Expected leading indices to be squeezed"));
+        }
+        let mut out = vec![1];
+        out.extend(&shape[self.strides.len()..]);
+        Ok(out)
+    }
+
+    /// Source `transform_strides`.
+    pub fn transform_strides(&self, strides: &[usize]) -> Vec<usize> {
+        let mut out = vec![self.common_stride()];
+        out.extend(&strides[self.strides.len()..]);
+        out
+    }
+
+    /// Source `transform_gmem_shape` (unused in the source).
+    pub fn transform_gmem_shape(&self) -> CoreIrError {
+        CoreIrError::NotImplemented {
+            method: "CollapseLeadingIndicesTransform.transform_gmem_shape",
+        }
+    }
+}
+
+fn gcd(left: usize, right: usize) -> usize {
+    let mut left = left;
+    let mut right = right;
+    while right != 0 {
+        let remainder = left % right;
+        left = right;
+        right = remainder;
+    }
+    left
+}
+
+/// Source `DropUnitDimsTransform`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DropUnitDimsTransform {
+    /// The unit-dimension positions.
+    pub unit_dims: Vec<usize>,
+}
+
+impl DropUnitDimsTransform {
+    /// Source `transform_index`.
+    pub fn transform_index(&self, idx: &[usize]) -> Vec<usize> {
+        idx.iter()
+            .enumerate()
+            .filter(|(index, _)| !self.unit_dims.contains(index))
+            .map(|(_, &value)| value)
+            .collect()
+    }
+
+    /// Source `transform_shape`.
+    pub fn transform_shape(&self, shape: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        for &dim in &self.unit_dims {
+            if shape[dim] != 1 {
+                return Err(value_error(format!(
+                    "Expected dimension {dim} to have size 1 in shape {shape:?}, but got {}",
+                    shape[dim]
+                )));
+            }
+        }
+        Ok(shape
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !self.unit_dims.contains(index))
+            .map(|(_, &size)| size)
+            .collect())
+    }
+
+    /// Source `transform_strides`.
+    pub fn transform_strides(&self, strides: &[usize]) -> Vec<usize> {
+        strides
+            .iter()
+            .enumerate()
+            .filter(|(index, _)| !self.unit_dims.contains(index))
+            .map(|(_, &stride)| stride)
+            .collect()
+    }
+}
