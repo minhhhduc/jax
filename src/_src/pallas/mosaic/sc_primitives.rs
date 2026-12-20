@@ -6,6 +6,19 @@ use crate::_src::dtypes::DType;
 
 pub const LOAD_PRIMITIVE_NAME: &str = "load";
 
+/// Source `sc_primitives.bitcast` shape contract.
+///
+/// The deprecated SparseCore facade always delegates to the TPU bitcast along
+/// the minormost dimension; value lowering remains owned by that provider.
+pub fn bitcast_shape(
+    x_shape: &[usize],
+    x_dtype: DType,
+    target_dtype: DType,
+) -> Result<Vec<usize>, CoreIrError> {
+    let dim = super::primitives::canonicalize_bitcast_dim(x_shape.len(), -1)?;
+    super::primitives::bitcast_abstract_eval(x_shape, x_dtype, target_dtype, dim)
+}
+
 fn type_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
 }
