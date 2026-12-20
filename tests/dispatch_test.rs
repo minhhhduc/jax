@@ -6,7 +6,7 @@ use jax::_src::core::{
 };
 use jax::_src::dispatch::{
     bytes_to_host, device_to_host, execute_compiled, host_to_bytes, host_to_device,
-    jaxpr_has_primitive, should_tuple_args,
+    jaxpr_has_primitive, jaxpr_has_primitive_name, should_tuple_args,
 };
 use jax::_src::dtypes::DType;
 use jax::_src::effects::Effects;
@@ -182,4 +182,7 @@ fn dispatch_frontend_contracts_cover_tuple_policy_and_nested_primitives() {
     assert!(jaxpr_has_primitive(&outer, &primitive_ref(&outer_primitive)));
     assert!(jaxpr_has_primitive(&outer, &primitive_ref(&nested_primitive)));
     assert!(!jaxpr_has_primitive(&outer, &primitive_ref(&absent_primitive)));
+    assert!(jaxpr_has_primitive_name(&outer, "nest"));
+    assert!(!jaxpr_has_primitive_name(&outer, "missing"));
+    assert!(bytes_to_host(&[], vec![usize::MAX, 2], DType::Uint8).is_err());
 }
