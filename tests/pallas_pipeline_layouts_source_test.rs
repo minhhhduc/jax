@@ -3,6 +3,7 @@
 use jax::_src::pallas::mosaic::pipeline::{
     create_blocked_slice, create_bounded_slice, DynamicSlice,
 };
+use jax::_src::core::{CoreIrError, SourceErrorClass};
 use jax::experimental::mosaic::gpu::layouts::{
     pprint_layout, to_layout_attr_string, FragmentedLayout, LayoutKind,
 };
@@ -32,6 +33,27 @@ fn pipeline_blocked_and_bounded_slices() {
         create_bounded_slice(45, 16, 16, 50, Some(8)).unwrap(),
         DynamicSlice { start: 45, size: 8 }
     );
+
+    let zero_block = create_blocked_slice(0, 0, 1, None).unwrap_err();
+    assert!(matches!(
+        zero_block,
+        CoreIrError::Source(error) if error.class() == SourceErrorClass::ZeroDivisionError
+    ));
+    let zero_tiling = create_bounded_slice(0, 1, 1, 1, Some(0)).unwrap_err();
+    assert!(matches!(
+        zero_tiling,
+        CoreIrError::Source(error) if error.class() == SourceErrorClass::ZeroDivisionError
+    ));
+    let start_overflow = create_blocked_slice(2, i64::MAX, 1, None).unwrap_err();
+    assert!(matches!(
+        start_overflow,
+        CoreIrError::Source(error) if error.class() == SourceErrorClass::OverflowError
+    ));
+    let end_overflow = create_bounded_slice(i64::MAX, 1, 1, i64::MAX, Some(1)).unwrap_err();
+    assert!(matches!(
+        end_overflow,
+        CoreIrError::Source(error) if error.class() == SourceErrorClass::OverflowError
+    ));
 }
 
 #[test]
