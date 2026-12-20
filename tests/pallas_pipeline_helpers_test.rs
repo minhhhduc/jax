@@ -498,3 +498,155 @@ mod buffered_ref_plan {
             .contains("buffer count is undefined"));
     }
 }
+
+mod buffered_ref_lifecycle {
+    use super::*;
+    use jax::_src::pallas::core::MemorySpace as PallasMemorySpace;
+    use jax::_src::pallas::mosaic::pipeline::{
+        BufferedRef, BufferedRefPlan, plan_buffered_ref,
+    };
+
+    fn input_plan(prefetched_count: usize, grid_rank: Option<usize>) -> BufferedRefPlan {
+        BufferedRefPlan {
+            aliases_source: false,
+            in_buffer_count: 2,
+            out_buffer_count: 0,
+            grid_rank,
+            window_shape: Some(vec![32]),
+            needs_input_semaphores: true,
+            needs_output_semaphores: false,
+            tiling: None,
+            is_trivial_windowing: false,
+            prefetched_count,
+        }
+    }
+
+    fn vmem_spec() -> BlockSpec {
+        BlockSpec {
+            block_shape: Some(vec![BlockDim::Blocked(16)]),
+            index_map: None,
+            memory_space: Some(PallasMemorySpace::Default),
+            pipeline_mode: None,
+        }
+    }
+
+    #[test]
+    fn initialize_slots_sets_each_direction() {
+        let input = BufferedRef::from_plan(input_plan(0, Some(2)), vmem_spec(), BufferType::Input)
+            .initialize_slots()
+            .unwrap();
+        assert_eq!(input.copy_in_slot, Some(GridDim::Static(0)));
+        assert_eq!(input.wait_in_slot, Some(GridDim::Static(0)));
+        assert_eq!(input.copy_out_slot, None);
+        assert_eq!(input.wait_out_slot, None);
+        assert_eq!(
+            input.next_fetch,
+            Some(vec![GridDim::Static(0), GridDim::Static(0)])
+        );
+
+        let output = BufferedRef::from_plan(
+            BufferedRefPlan {
+                in_buffer_count: 0,
+                out_buffer_count: 1,
+                needs_input_semaphores: false,
+                needs_output_semaphores: true,
+                ..input_plan(0, None)
+            },
+            vmem_spec(),
+            BufferType::Output,
+        )
+        .initialize_slots()
+        .unwrap();
+        assert_eq!(output.copy_in_slot, None);
+        assert_eq!(output.wait_in_slot, None);
+        assert_eq!(output.copy_out_slot, Some(GridDim::Static(0)));
+        assert_eq!(output.wait_out_slot, Some(GridDim::Static(0)));
+        assert_eq!(output.next_fetch, None);
+
+        let prefetched =
+            BufferedRef::from_plan(input_plan(2, None), vmem_spec(), BufferType::Input);
+        assert!(source_error(prefetched.initialize_slots().unwrap_err())
+            .message()
+            .contains("Expected external window buffer to be bound for prefetched input (prefetched_count=2), but window_ref is None."));
+        let alias_plan = BufferedRefPlan {
+            aliases_source: true,
+            in_buffer_count: 0,
+            out_buffer_count: 0,
+            grid_rank: None,
+            window_shape: None,
+            needs_input_semaphores: false,
+            needs_output_semaphores: false,
+            tiling: None,
+            is_trivial_windowing: false,
+            prefetched_count: 2,
+        };
+        let bound = BufferedRef::from_plan(alias_plan.clone(), vmem_spec(), BufferType::Input)
+            .bind_existing_ref()
+            .initialize_slots()
+            .unwrap();
+        assert!(bound.window_bound);
+        assert!(!BufferedRef::from_plan(alias_plan, vmem_spec(), BufferType::Input)
+            .bind_existing_ref()
+            .unbind_refs()
+            .window_bound);
+    }
+
+    #[test]
+    fn advances_respect_direction_and_predicates() {
+        let input = BufferedRef::from_plan(input_plan(0, Some(2)), vmem_spec(), BufferType::Input)
+            .initialize_slots()
+            .unwrap();
+        let advanced = input.clone().advance_copy_in_slot(Some(true));
+        assert_eq!(advanced.copy_in_slot, Some(GridDim::Static(1)));
+        let held = advanced.clone().advance_copy_in_slot(Some(false));
+        assert_eq!(held.copy_in_slot, Some(GridDim::Static(1)));
+        let dynamic = held.advance_copy_in_slot(None);
+        assert_eq!(dynamic.copy_in_slot, Some(GridDim::Dynamic));
+        // Input refs never advance output slots.
+        assert_eq!(
+            dynamic.clone().advance_copy_out_slot(Some(true)).copy_out_slot,
+            None
+        );
+
+        let fetched = input
+            .advance_next_fetch(&[GridDim::Static(3), GridDim::Static(3)])
+            .unwrap();
+        assert_eq!(
+            fetched.next_fetch_indices().unwrap(),
+            &[GridDim::Static(0), GridDim::Static(1)]
+        );
+        let no_fetch = BufferedRef::from_plan(input_plan(0, None), vmem_spec(), BufferType::Input);
+        assert!(source_error(no_fetch.clone().next_fetch_indices().unwrap_err())
+            .message()
+            .contains("Can only get fetch indices if using lookahead."));
+        assert!(source_error(no_fetch.advance_next_fetch(&[GridDim::Static(0)]).unwrap_err())
+            .message()
+            .contains("next_fetch is None"));
+    }
+
+    #[test]
+    fn plan_matches_create_for_a_buffered_input() {
+        let plan = plan_buffered_ref(
+            &vmem_spec(),
+            &[64],
+            BufferType::Input,
+            BufferCount::Int(2),
+            None,
+            false,
+            &MemorySpaceValue::None,
+            None,
+            false,
+            0,
+        )
+        .unwrap();
+        assert_eq!(plan.window_shape, Some(vec![32]));
+        assert_eq!(
+            jax::_src::pallas::mosaic::pipeline::total_buffer_count(
+                plan.in_buffer_count,
+                plan.out_buffer_count,
+                BufferType::Input
+            ),
+            2
+        );
+    }
+}

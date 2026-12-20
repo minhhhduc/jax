@@ -822,6 +822,9 @@ pub struct BufferedRef {
     pub prefetched_count: usize,
     /// Whether the folded pipeline awaits prefetched slots.
     pub await_prefetch: bool,
+    /// Whether an external window ref has been bound (the source
+    /// `window_ref is not None` check; the handle itself is opaque here).
+    pub window_bound: bool,
 }
 
 impl BufferedRefBase for BufferedRef {
@@ -877,6 +880,7 @@ impl BufferedRef {
             has_allocated_buffer: !plan.aliases_source,
             prefetched_count: plan.prefetched_count,
             await_prefetch: false,
+            window_bound: false,
         }
     }
 
@@ -959,5 +963,119 @@ impl BufferedRef {
     /// Source `current_wait_out_slot`.
     pub fn current_wait_out_slot(&self) -> GridDim {
         self.slot_modulo(self.wait_out_slot)
+    }
+}
+
+impl BufferedRef {
+    /// Source `next_fetch_indices`.
+    pub fn next_fetch_indices(&self) -> Result<&[GridDim], CoreIrError> {
+        if !self.use_lookahead() {
+            return Err(value_error("Can only get fetch indices if using lookahead."));
+        }
+        self.next_fetch
+            .as_deref()
+            .ok_or_else(|| value_error("next_fetch is None"))
+    }
+
+    /// Source `bind_existing_ref` (binding an external window ref).
+    pub fn bind_existing_ref(mut self) -> Self {
+        if !self.is_buffered() && !self.has_allocated_buffer {
+            self.window_bound = true;
+        }
+        self
+    }
+
+    /// Source `unbind_refs`.
+    pub fn unbind_refs(mut self) -> Self {
+        if !self.is_buffered() && !self.has_allocated_buffer {
+            self.window_bound = false;
+        }
+        self
+    }
+
+    /// Source `initialize_slots`: slots start at zero for each direction.
+    pub fn initialize_slots(mut self) -> Result<Self, CoreIrError> {
+        if !self.window_bound && self.prefetched_count > 0 {
+            return Err(value_error(format!(
+                "Expected external window buffer to be bound for prefetched input (prefetched_count={}), but window_ref is None. Ensure .with_window_ref(...) is called on the BufferedRef in allocations.",
+                self.prefetched_count
+            )));
+        }
+        let is_input = self.is_input();
+        let is_output = self.is_output();
+        self.copy_in_slot = is_input.then_some(GridDim::Static(0));
+        self.wait_in_slot = is_input.then_some(GridDim::Static(0));
+        self.copy_out_slot = is_output.then_some(GridDim::Static(0));
+        self.wait_out_slot = is_output.then_some(GridDim::Static(0));
+        self.next_fetch = self
+            .grid_rank
+            .map(|rank| vec![GridDim::Static(0); rank]);
+        Ok(self)
+    }
+
+    fn advance_slot(slot: Option<GridDim>, predicate: Option<bool>) -> Option<GridDim> {
+        let slot = slot?;
+        match predicate {
+            Some(true) => Some(increment(slot, 1)),
+            Some(false) => Some(slot),
+            None => Some(GridDim::Dynamic),
+        }
+    }
+
+    /// Source `advance_copy_in_slot`.
+    pub fn advance_copy_in_slot(mut self, predicate: Option<bool>) -> Self {
+        if !self.is_buffered() || !self.is_input() {
+            return self;
+        }
+        self.copy_in_slot = Self::advance_slot(self.copy_in_slot, predicate);
+        self
+    }
+
+    /// Source `advance_wait_in_slot`.
+    pub fn advance_wait_in_slot(mut self, predicate: Option<bool>) -> Self {
+        if !self.is_buffered() || !self.is_input() {
+            return self;
+        }
+        self.wait_in_slot = Self::advance_slot(self.wait_in_slot, predicate);
+        self
+    }
+
+    /// Source `advance_copy_out_slot`.
+    pub fn advance_copy_out_slot(mut self, predicate: Option<bool>) -> Self {
+        if !self.is_buffered() || !self.is_output() {
+            return self;
+        }
+        self.copy_out_slot = Self::advance_slot(self.copy_out_slot, predicate);
+        self
+    }
+
+    /// Source `advance_wait_out_slot`.
+    pub fn advance_wait_out_slot(mut self, predicate: Option<bool>) -> Self {
+        if !self.is_buffered() || !self.is_output() {
+            return self;
+        }
+        self.wait_out_slot = Self::advance_slot(self.wait_out_slot, predicate);
+        self
+    }
+
+    /// Source `advance_next_fetch`.
+    pub fn advance_next_fetch(mut self, grid: &[GridDim]) -> Result<Self, CoreIrError> {
+        let Some(next_fetch) = self.next_fetch.take() else {
+            return Err(value_error("next_fetch is None"));
+        };
+        self.next_fetch = Some(next_index(&next_fetch, grid, false));
+        Ok(self)
+    }
+
+    /// Source `compute_slice`: needs the index map evaluation.
+    pub fn compute_slice(&self) -> CoreIrError {
+        crate::_src::core::CoreIrError::UnsupportedProvider {
+            operation: "BufferedRef.compute_slice (index-map evaluation)",
+        }
+    }
+
+    /// The DMA copies are effectful tracing operations.
+    pub fn copy_boundary(operation: &'static str) -> CoreIrError {
+        crate::_src::core::CoreIrError::UnsupportedProvider { operation }
     }
 }
