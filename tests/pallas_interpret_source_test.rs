@@ -4,6 +4,7 @@ use jax::_src::pallas::mosaic::interpret::utils::{
     clip_range_to_shape, get_indices, get_next_indices, is_range_out_of_bounds_for_shape, Access,
     Counter, RangeEntry, TpuLoggingInfo,
 };
+use jax::_src::core::{CoreIrError, SourceErrorClass};
 use jax::_src::pallas::mosaic::interpret::vector_clock::NpVectorClock;
 
 #[test]
@@ -69,6 +70,12 @@ fn interpret_utils_counter_access_and_grid_indices() {
         }
     );
 
-    assert_eq!(get_indices(&[2, 3, 4], 14), vec![1, 0, 2]);
+    assert_eq!(get_indices(&[2, 3, 4], 14).unwrap(), vec![1, 0, 2]);
     assert_eq!(get_next_indices(&[2, 3, 4], &[0, 2, 3]), vec![1, 0, 0]);
+
+    let error = get_indices(&[2, 0, 4], 0).unwrap_err();
+    assert!(matches!(
+        error,
+        CoreIrError::Source(source) if source.class() == SourceErrorClass::ZeroDivisionError
+    ));
 }

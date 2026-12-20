@@ -3,6 +3,8 @@
 
 use std::sync::Mutex;
 
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+
 pub const MODULE_NAME: &str = "utils";
 
 /// Source `Counter` (thread-safe monotonically increasing counter).
@@ -170,12 +172,18 @@ pub fn get_next_indices(grid: &[usize], indices: &[usize]) -> Vec<usize> {
 }
 
 /// Exact translation of `get_indices`.
-pub fn get_indices(grid: &[usize], mut loop_index: usize) -> Vec<usize> {
+pub fn get_indices(grid: &[usize], mut loop_index: usize) -> Result<Vec<usize>, CoreIrError> {
     let mut indices = Vec::with_capacity(grid.len());
     for &dim_size in grid.iter().rev() {
+        if dim_size == 0 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ZeroDivisionError,
+                "integer modulo by zero",
+            )));
+        }
         indices.push(loop_index % dim_size);
         loop_index /= dim_size;
     }
     indices.reverse();
-    indices
+    Ok(indices)
 }
