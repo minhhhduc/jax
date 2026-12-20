@@ -995,6 +995,21 @@ fn source_arg_validation_preserves_bigint_bounds_sets_and_macros() {
 }
 
 #[test]
+fn signatureless_argnums_preserve_unvalidated_negative_indices() {
+    let resolved = resolve_argnums(
+        "builtin",
+        None,
+        Some(&[-3, 1]),
+        None,
+        Some(&[-2]),
+        None,
+    )
+    .unwrap();
+    assert_eq!(resolved.0, vec![-3, 1]);
+    assert_eq!(resolved.2, vec![-2]);
+}
+
+#[test]
 fn non_static_arg_names_bind_or_fallback_in_source_order() {
     let signature = FunctionSignature::new(vec![
         ParameterSpec::new("pos_only", ParameterKind::PositionalOnly),
