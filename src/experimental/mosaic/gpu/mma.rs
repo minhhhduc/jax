@@ -79,3 +79,100 @@ pub fn ptx_dtype_str(dtype: DType, is_signed: Option<bool>) -> Result<String, Co
         other => Ok(format!("{other:?}")),
     }
 }
+
+use crate::experimental::mosaic::gpu::fragmented_array::{LayoutDim, Tiling};
+
+/// A tiled layout shape as constructed by `MMALayouts` (no `_check_canonical`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MmaTiledLayout {
+    /// The (canonicalized) tiling.
+    pub tiling: Tiling,
+    /// Warp partition dimensions.
+    pub warp_dims: Vec<LayoutDim>,
+    /// Lane partition dimensions.
+    pub lane_dims: Vec<LayoutDim>,
+    /// The vectorized dimension.
+    pub vector_dim: isize,
+}
+
+impl MmaTiledLayout {
+    fn new(
+        tiles: Vec<Vec<usize>>,
+        warp_dims: Vec<LayoutDim>,
+        lane_dims: Vec<LayoutDim>,
+        vector_dim: isize,
+    ) -> Result<Self, CoreIrError> {
+        // The source passes `_check_canonical=False` and canonicalizes only the
+        // tiling.
+        let tiling = Tiling::new(tiles)?.canonicalize()?;
+        Ok(Self {
+            tiling,
+            warp_dims,
+            lane_dims,
+            vector_dim,
+        })
+    }
+}
+
+/// Source `MMALayouts`: MMA operand/accumulator layouts for a warp configuration.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MmaLayouts {
+    /// LHS operand layout.
+    pub lhs: MmaTiledLayout,
+    /// RHS operand layout.
+    pub rhs: MmaTiledLayout,
+    /// Accumulator layout.
+    pub acc: MmaTiledLayout,
+}
+
+impl MmaLayouts {
+    /// Source `MMALayouts.__init__`.
+    pub fn new(bitwidth: usize, m_warps: usize) -> Result<Self, CoreIrError> {
+        let cfg = MmaWarpConfig::new(bitwidth, m_warps)?;
+        let (m_warps, n_warps, elems_per_reg, k, sub_k) = (
+            cfg.m_warps,
+            cfg.n_warps,
+            cfg.elems_per_reg,
+            cfg.k,
+            cfg.sub_k,
+        );
+        let lhs = MmaTiledLayout::new(
+            vec![
+                vec![m_warps * 16, k],
+                vec![16, sub_k],
+                vec![8, sub_k],
+                vec![elems_per_reg],
+            ],
+            vec![LayoutDim::Dim(-7), LayoutDim::Replicated(4 / m_warps)],
+            vec![LayoutDim::Dim(-3), LayoutDim::Dim(-2)],
+            -1,
+        )?;
+        let rhs = MmaTiledLayout::new(
+            vec![
+                vec![k, n_warps * 8],
+                vec![sub_k, 8],
+                vec![elems_per_reg, 1],
+            ],
+            vec![LayoutDim::Replicated(4 / n_warps), LayoutDim::Dim(-5)],
+            vec![LayoutDim::Dim(-3), LayoutDim::Dim(-4)],
+            -2,
+        )?;
+        let acc = MmaTiledLayout::new(
+            vec![
+                vec![m_warps * 16, n_warps * 8],
+                vec![16, 8],
+                vec![8, 8],
+                vec![2],
+            ],
+            vec![LayoutDim::Dim(-7), LayoutDim::Dim(-6)],
+            vec![LayoutDim::Dim(-3), LayoutDim::Dim(-2)],
+            -1,
+        )?;
+        Ok(Self { lhs, rhs, acc })
+    }
+
+    /// Source `MMALayouts.for_shape`.
+    pub fn for_shape(bitwidth: usize, m: usize, n: usize) -> Result<Self, CoreIrError> {
+        Self::new(bitwidth, MmaWarpConfig::for_shape(bitwidth, m, n)?.m_warps)
+    }
+}

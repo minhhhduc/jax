@@ -2374,3 +2374,34 @@ fn mosaic_gpu_scratch_accounting() {
         SourceErrorClass::ZeroDivisionError
     );
 }
+
+#[test]
+fn mosaic_gpu_mma_layouts() {
+    use jax::experimental::mosaic::gpu::fragmented_array::LayoutDim;
+    use jax::experimental::mosaic::gpu::mma::{MmaLayouts, MmaWarpConfig};
+
+    let cfg = MmaWarpConfig::new(16, 4).unwrap();
+    assert_eq!((cfg.n_warps, cfg.elems_per_reg, cfg.k, cfg.sub_k), (1, 2, 16, 8));
+
+    let layouts = MmaLayouts::new(16, 4).unwrap();
+    assert_eq!(
+        layouts.lhs.warp_dims,
+        vec![LayoutDim::Dim(-7), LayoutDim::Replicated(1)]
+    );
+    assert_eq!(
+        layouts.rhs.warp_dims,
+        vec![LayoutDim::Replicated(4), LayoutDim::Dim(-5)]
+    );
+    assert_eq!(
+        layouts.acc.warp_dims,
+        vec![LayoutDim::Dim(-7), LayoutDim::Dim(-6)]
+    );
+    assert_eq!(layouts.lhs.vector_dim, -1);
+    assert_eq!(layouts.rhs.vector_dim, -2);
+    assert_eq!(layouts.acc.vector_dim, -1);
+
+    // `for_shape` picks the largest valid m_warps.
+    assert_eq!(MmaLayouts::for_shape(32, 64, 8).unwrap(), MmaLayouts::new(32, 4).unwrap());
+    assert_eq!(MmaLayouts::for_shape(32, 32, 16).unwrap(), MmaLayouts::new(32, 2).unwrap());
+    assert_eq!(MmaLayouts::for_shape(32, 16, 32).unwrap(), MmaLayouts::new(32, 1).unwrap());
+}
