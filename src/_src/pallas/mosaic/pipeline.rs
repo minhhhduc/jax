@@ -559,3 +559,106 @@ pub fn partition_grid(
         offsets,
     })
 }
+
+// ---------------------------------------------------------------------------
+// Buffered refs
+// ---------------------------------------------------------------------------
+
+use crate::_src::pallas::core::IndexMapFunc;
+
+/// Source `BufferedRefBase`: the metadata interface shared by buffered refs.
+pub trait BufferedRefBase {
+    /// Source `spec`.
+    fn spec(&self) -> &BlockSpec;
+
+    /// Source `buffer_type`.
+    fn buffer_type(&self) -> BufferType;
+
+    /// Source `in_buffer_count`.
+    fn in_buffer_count(&self) -> usize {
+        0
+    }
+
+    /// Source `out_buffer_count`.
+    fn out_buffer_count(&self) -> usize {
+        0
+    }
+
+    /// Source `is_buffered`.
+    fn is_buffered(&self) -> bool {
+        false
+    }
+
+    /// Source `is_input`.
+    fn is_input(&self) -> bool {
+        self.buffer_type().is_input()
+    }
+
+    /// Source `is_output`.
+    fn is_output(&self) -> bool {
+        self.buffer_type().is_output()
+    }
+
+    /// Source `is_input_output`.
+    fn is_input_output(&self) -> bool {
+        self.buffer_type() == BufferType::InputOutput
+    }
+
+    /// Source `is_manual`.
+    fn is_manual(&self) -> bool {
+        self.buffer_type() == BufferType::Manual
+    }
+
+    /// Source `is_trivial_windowing`.
+    fn is_trivial_windowing(&self) -> bool {
+        false
+    }
+
+    /// Source `prefetched_count`.
+    fn prefetched_count(&self) -> usize {
+        0
+    }
+
+    /// Source `await_prefetch`.
+    fn await_prefetch(&self) -> bool {
+        false
+    }
+
+    /// Source `block_shape`.
+    fn block_shape(&self) -> Option<&[BlockDim]> {
+        self.spec().block_shape.as_deref()
+    }
+
+    /// Source `has_indirect`: whether any block dimension is indirect.
+    fn has_indirect(&self) -> bool {
+        self.block_shape()
+            .is_some_and(|block_shape| block_shape.iter().any(|dim| matches!(dim, BlockDim::Indirect(_))))
+    }
+
+    /// Source `compute_index`.
+    fn compute_index(&self) -> Option<&IndexMapFunc> {
+        self.spec().index_map.as_ref()
+    }
+
+    /// Source `bind_existing_ref`: the base ref aliases itself.
+    fn bind_existing_ref(&self) -> &Self
+    where
+        Self: Sized,
+    {
+        self
+    }
+}
+
+/// Source `_to_window_slice`: window slices start at zero for every
+/// non-squeezed block dimension.
+pub fn to_window_slice(dma_slice: &[DynamicSlice], block_shape: &[BlockDim]) -> Vec<DynamicSlice> {
+    dma_slice
+        .iter()
+        .zip(block_shape)
+        .filter(|(_, dim)| !matches!(dim, BlockDim::Squeezed))
+        .map(|(slice, _)| DynamicSlice {
+            start: 0,
+            size: slice.size,
+        })
+        .collect()
+}
