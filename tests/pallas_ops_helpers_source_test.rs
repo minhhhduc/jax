@@ -900,6 +900,23 @@ fn pallas_batch9_test_util_and_gpu_pallas_call() {
 }
 
 #[test]
+fn pallas_mosaic_gpu_registration_contracts() {
+    use jax::_src::pallas::mosaic_gpu::pallas_call_registration::{
+        validate_gpu_mesh, validate_no_external_meshes, validate_no_scratch_operands,
+        validate_single_jaxpr,
+    };
+
+    assert!(validate_single_jaxpr(1).is_ok());
+    assert!(validate_single_jaxpr(2).is_err());
+    assert!(validate_no_external_meshes(false).is_ok());
+    assert!(validate_no_external_meshes(true).is_err());
+    assert!(validate_gpu_mesh(true, "gpu").is_ok());
+    assert!(validate_gpu_mesh(false, "cpu").is_err());
+    assert!(validate_no_scratch_operands(5, 3, 2).is_ok());
+    assert!(validate_no_scratch_operands(6, 3, 2).is_err());
+}
+
+#[test]
 fn pallas_mosaic_gpu_call_contracts() {
     use jax::_src::pallas::core::{BlockDim, BlockSpec, IndexMapFunc};
     use jax::_src::pallas::mosaic_gpu::{
