@@ -797,3 +797,40 @@ pub fn check_semaphore_device_id(dtype: DType) -> Result<(), CoreIrError> {
     }
     Ok(())
 }
+
+/// Source semaphore-signal abstract evaluation: validate the ref, increment,
+/// and optional remote device ids before returning the semaphore effect.
+pub fn semaphore_signal_abstract_eval(
+    sem_aval: &AbstractValueRef,
+    transforms: &[Arc<dyn Transform>],
+    value_dtype: DType,
+    device_id_dtypes: &[DType],
+) -> Result<effects::Effects, SourceError> {
+    let transformed = transformed_ref_aval(sem_aval, transforms).map_err(source_error)?;
+    check_sem_avals(&transformed).map_err(source_error)?;
+    check_semaphore_signal_value(value_dtype).map_err(source_error)?;
+    for dtype in device_id_dtypes {
+        check_semaphore_device_id(*dtype).map_err(source_error)?;
+    }
+    let mut result = effects::Effects::new();
+    result.insert(sem_effect());
+    if !device_id_dtypes.is_empty() {
+        result.insert(super::core::comms_effect());
+    }
+    Ok(result)
+}
+
+/// Source semaphore-wait abstract evaluation: validate the ref and wait value
+/// and return the semaphore effect.
+pub fn semaphore_wait_abstract_eval(
+    sem_aval: &AbstractValueRef,
+    transforms: &[Arc<dyn Transform>],
+    value_dtype: DType,
+) -> Result<effects::Effects, SourceError> {
+    let transformed = transformed_ref_aval(sem_aval, transforms).map_err(source_error)?;
+    check_sem_avals(&transformed).map_err(source_error)?;
+    check_semaphore_wait_value(value_dtype).map_err(source_error)?;
+    let mut result = effects::Effects::new();
+    result.insert(sem_effect());
+    Ok(result)
+}
