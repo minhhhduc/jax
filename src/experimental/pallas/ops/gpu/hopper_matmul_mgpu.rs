@@ -98,6 +98,9 @@ pub fn validate_kernel_config(
     if k != k2 {
         return Err(value_error(format!("k ({k}) must equal k2 ({k2})")));
     }
+    if config.tile_m == 0 || config.tile_n == 0 || config.tile_k == 0 {
+        return Err(value_error("tile_m, tile_n, and tile_k must be positive"));
+    }
 
     let cta_tile_m = config.tile_m * (1 + usize::from(config.wg_dimension == MatmulDimension::M));
     let cta_tile_n = config.tile_n * (1 + usize::from(config.wg_dimension == MatmulDimension::N));
@@ -123,8 +126,10 @@ pub fn validate_kernel_config(
         )));
     }
 
-    let epi_tile_m = config.epi_tile_m.unwrap_or(config.tile_m);
-    let epi_tile_n = config.epi_tile_n.unwrap_or(config.tile_n);
+    // The source uses `config.epi_tile_* or tile_*`, so an explicit zero is
+    // treated like an omitted epilogue tile.
+    let epi_tile_m = config.epi_tile_m.filter(|&value| value != 0).unwrap_or(config.tile_m);
+    let epi_tile_n = config.epi_tile_n.filter(|&value| value != 0).unwrap_or(config.tile_n);
     let denom = epi_tile_m.saturating_mul(epi_tile_n).max(1);
     let num_out_slots = 2.min((config.tile_m.saturating_mul(config.tile_n)) / denom);
 

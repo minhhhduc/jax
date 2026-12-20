@@ -28,7 +28,10 @@ pub struct GroupInfo {
 
 impl GroupInfo {
     /// Get the group info for the current block tile `tid`.
-    pub fn create(group_lengths: &[i32], tile: i32, tid: i32) -> Self {
+    pub fn create(group_lengths: &[i32], tile: i32, tid: i32) -> Result<Self, CoreIrError> {
+        if tile <= 0 {
+            return Err(value_error("tile must be positive"));
+        }
         let mut block = 0i32;
         let mut group = 0i32;
         let mut group_start = 0i32;
@@ -36,15 +39,26 @@ impl GroupInfo {
         let mut end = 0i32;
 
         for (i, &b) in group_lengths.iter().enumerate() {
+            if b < 0 {
+                return Err(value_error("group lengths must be non-negative"));
+            }
             let start = end;
-            end = start + b;
+            end = start
+                .checked_add(b)
+                .ok_or_else(|| value_error("group lengths overflow i32"))?;
             let final_idx = end - 1;
             let start_block = start.div_euclid(tile);
             let final_block = final_idx.div_euclid(tile);
-            let block_end = final_block + 1;
-            let i_i32 = i as i32;
-            let tid_begin = start_block + i_i32;
-            let tid_end = block_end + i_i32;
+            let block_end = final_block
+                .checked_add(1)
+                .ok_or_else(|| value_error("group block count overflow i32"))?;
+            let i_i32 = i32::try_from(i).map_err(|_| value_error("group index overflows i32"))?;
+            let tid_begin = start_block
+                .checked_add(i_i32)
+                .ok_or_else(|| value_error("group thread range overflows i32"))?;
+            let tid_end = block_end
+                .checked_add(i_i32)
+                .ok_or_else(|| value_error("group thread range overflows i32"))?;
             if tid_begin <= tid && tid < tid_end {
                 block = tid - tid_begin + start_block;
                 group = i_i32;
@@ -53,12 +67,17 @@ impl GroupInfo {
             }
         }
 
-        let block_start = block * tile;
+        let block_start = block
+            .checked_mul(tile)
+            .ok_or_else(|| value_error("block start overflows i32"))?;
+        let block_end = block_start
+            .checked_add(tile)
+            .ok_or_else(|| value_error("block end overflows i32"))?;
         let actual_start = group_start.max(block_start);
-        let actual_end = group_end.min(block_start + tile);
+        let actual_end = group_end.min(block_end);
         let start_within_block = actual_start - block_start;
         let actual_size = actual_end - actual_start;
-        Self {
+        Ok(Self {
             group_id: group,
             block,
             block_start,
@@ -66,7 +85,7 @@ impl GroupInfo {
             actual_end,
             start_within_block,
             actual_size,
-        }
+        })
     }
 }
 

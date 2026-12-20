@@ -54,6 +54,9 @@ pub fn validate_all_gather_lhs_matmul(
             "Cluster dimension must be None for all-gather matmuls.",
         ));
     }
+    if config.tile_m == 0 || config.tile_n == 0 || config.tile_k == 0 {
+        return Err(value_error("tile_m, tile_n, and tile_k must be positive"));
+    }
     let (_, k) = lhs_shape;
     let (k2, _) = rhs_shape;
     if k != k2 {
@@ -69,8 +72,9 @@ pub fn validate_all_gather_lhs_matmul(
     if config.max_concurrent_steps < 2 {
         return Err(value_error("max_concurrent_steps must be >= 2"));
     }
-    let epi_tile_n = config.epi_tile_n.unwrap_or(config.tile_n);
-    let epi_tile_m = config.epi_tile_m.unwrap_or(config.tile_m);
+    // Match Python's `config.epi_tile_* or tile_*` fallback for zero values.
+    let epi_tile_n = config.epi_tile_n.filter(|&value| value != 0).unwrap_or(config.tile_n);
+    let epi_tile_m = config.epi_tile_m.filter(|&value| value != 0).unwrap_or(config.tile_m);
     if epi_tile_n == 0 || !config.tile_n.is_multiple_of(epi_tile_n) {
         return Err(value_error(format!(
             "tile_n={} must be divisible by epi_tile_n={epi_tile_n}",
