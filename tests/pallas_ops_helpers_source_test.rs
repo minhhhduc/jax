@@ -2624,7 +2624,7 @@ fn mosaic_gpu_subbyte_packing_transform() {
 
 #[test]
 fn mosaic_gpu_profiler_spec() {
-    use jax::_src::core::CoreIrError;
+    use jax::_src::core::{CoreIrError, SourceErrorClass};
     use jax::experimental::mosaic::gpu::profiler::{ProfilerSpec, ThreadSubset};
 
     fn source_error(error: CoreIrError) -> jax::_src::core::SourceError {
@@ -2658,6 +2658,16 @@ fn mosaic_gpu_profiler_spec() {
     let explicit = ProfilerSpec::new(8, "/tmp/trace", ThreadSubset::Warp, true);
     assert_eq!(explicit.dump_path, "/tmp/trace");
     assert!(explicit.bounds_check);
+
+    let overflowing = ProfilerSpec::new(usize::MAX, "/tmp/trace", ThreadSubset::Warp, false);
+    assert_eq!(
+        source_error(overflowing.buffer_entries(&[1], &[128]).unwrap_err()).class(),
+        SourceErrorClass::OverflowError
+    );
+    assert_eq!(
+        source_error(overflowing.num_traces(&[usize::MAX, 2], &[128]).unwrap_err()).class(),
+        SourceErrorClass::OverflowError
+    );
 }
 
 #[test]
