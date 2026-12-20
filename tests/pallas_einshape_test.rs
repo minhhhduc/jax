@@ -143,3 +143,41 @@ fn einshape_lo_abstract_eval_reports_the_output_shape() {
     );
     assert_eq!(comparison.dtype, DType::Float32);
 }
+
+#[test]
+fn einshape_reports_shape_bounds_and_overflow_as_source_errors() {
+    use jax::_src::core::CoreIrError;
+    use jax::_src::pallas::einshape::{MergeDims, Transform, get_einshape_dims};
+
+    let bounds = Transform::Merge(MergeDims { index: 1, count: 2 })
+        .try_transform_shape(&[2])
+        .unwrap_err();
+    assert!(source_error(bounds).message().contains("out of bounds"));
+
+    let overflow = get_einshape_dims(
+        &[vec!['a', 'b']],
+        &[usize::MAX],
+        &sizes(&[('a', usize::MAX), ('b', 2)]),
+    )
+    .unwrap_err();
+    assert!(
+        matches!(overflow, CoreIrError::Source(ref error) if error.class() == jax::_src::core::SourceErrorClass::OverflowError)
+    );
+
+    let invalid_aval = AbstractValueRef::new(ShapedArray::new(
+        vec![num_bigint::BigInt::from(-1_i32)],
+        DType::Float32,
+        false,
+    ));
+    let error = jax::_src::pallas::einshape::einshape_lo_abstract_eval(
+        &invalid_aval,
+        "a->a",
+        &BTreeMap::new(),
+    )
+    .unwrap_err();
+    assert!(
+        source_error(error)
+            .message()
+            .contains("requires concrete usize dimensions")
+    );
+}
