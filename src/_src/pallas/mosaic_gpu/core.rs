@@ -239,9 +239,16 @@ impl CompilerParams {
     }
 }
 
-/// Source `align_to`.
-pub fn align_to(x: i64, alignment: i64) -> i64 {
-    crate::_src::pallas::utils::align_to(x, alignment)
+/// Source `align_to`: rounds `x` up with Python modulo semantics.
+pub fn align_to(x: i64, alignment: i64) -> Result<i64, CoreIrError> {
+    if alignment == 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ZeroDivisionError,
+            "integer modulo by zero",
+        )));
+    }
+    let rem = x.rem_euclid(alignment);
+    Ok(if rem != 0 { x + alignment - rem } else { x })
 }
 
 /// A ref's shape and dtype for [`ref_group_size`].
@@ -257,7 +264,7 @@ pub struct RefShape<'a> {
 pub fn ref_group_size(refs: &[RefShape<'_>]) -> Result<usize, CoreIrError> {
     let mut size = 0usize;
     for reference in refs {
-        size = usize::try_from(align_to(size as i64, SMEM_ALIGNMENT as i64))
+        size = usize::try_from(align_to(size as i64, SMEM_ALIGNMENT as i64)?)
             .expect("non-negative aligned size");
         let bits = itemsize_bits(reference.dtype)
             .map_err(|error| value_error(error.to_string()))?;
@@ -380,4 +387,170 @@ pub fn new_ref_union(refs: &[Vec<GPURefSpec>]) -> Result<RefUnion, CoreIrError> 
     Err(not_implemented(format!(
         "All aliased Refs must have the same memory space (SMEM or TMEM). Got [{spaces}]."
     )))
+}
+
+use crate::_src::core::{AbstractValueRef, ShapedArray};
+use crate::_src::pretty_printer::{self as pp, Doc};
+use crate::_src::state::types::{Transform, TransposeTransform};
+
+fn assertion_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, message))
+}
+
+fn reshape(aval: &AbstractValueRef, shape: Vec<num_bigint::BigInt>) -> AbstractValueRef {
+    let comparison = aval.comparison().expect("shaped aval");
+    AbstractValueRef::new(ShapedArray::new(shape, comparison.dtype, comparison.weak_type))
+}
+
+fn shape_as_usizes(aval: &AbstractValueRef) -> Option<Vec<usize>> {
+    aval.comparison()
+        .map(|comparison| {
+            comparison
+                .shape
+                .iter()
+                .map(|dim| usize::try_from(dim.clone()).expect("non-negative dim"))
+                .collect()
+        })
+}
+
+/// Source `TilingTransform`: splits the trailing dimensions into tiles.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TilingTransform {
+    /// The tile sizes for the trailing dimensions.
+    pub tiling: Vec<usize>,
+}
+
+impl Transform for TilingTransform {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        let Some(shape) = shape_as_usizes(x) else {
+            return Err(CoreIrError::UnsupportedProvider {
+                operation: "TilingTransform.transform_type on a ref aval",
+            });
+        };
+        let split = shape.len() - self.tiling.len();
+        let tiled = &shape[split..];
+        if !tiled
+            .iter()
+            .zip(&self.tiling)
+            .all(|(dim, tile)| dim.is_multiple_of(*tile))
+        {
+            return Err(assertion_error(format!(
+                "({shape:?}, {:?})",
+                self.tiling
+            )));
+        }
+        let mut new_shape: Vec<num_bigint::BigInt> = shape[..split]
+            .iter()
+            .map(|&dim| num_bigint::BigInt::from(dim))
+            .collect();
+        new_shape.extend(
+            tiled
+                .iter()
+                .zip(&self.tiling)
+                .map(|(dim, tile)| num_bigint::BigInt::from(dim / tile)),
+        );
+        new_shape.extend(self.tiling.iter().map(|&tile| num_bigint::BigInt::from(tile)));
+        Ok(reshape(x, new_shape))
+    }
+
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Ok(Box::new(UntilingTransform {
+            tiling: self.tiling.clone(),
+        }))
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text(format!("{{tiling={:?}}}", self.tiling), None, None, None)
+    }
+}
+
+/// Source `UntilingTransform`: merges tiles back into full dimensions.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UntilingTransform {
+    /// The tile sizes for the trailing dimensions.
+    pub tiling: Vec<usize>,
+}
+
+impl Transform for UntilingTransform {
+    fn transform_type(&self, x: &AbstractValueRef) -> Result<AbstractValueRef, CoreIrError> {
+        let Some(shape) = shape_as_usizes(x) else {
+            return Err(CoreIrError::UnsupportedProvider {
+                operation: "UntilingTransform.transform_type on a ref aval",
+            });
+        };
+        let split = shape.len() - self.tiling.len();
+        if shape[split..] != self.tiling {
+            return Err(assertion_error(format!(
+                "({shape:?}, {:?})",
+                self.tiling
+            )));
+        }
+        let blocks = &shape[..split];
+        let block_split = blocks.len() - self.tiling.len();
+        let mut new_shape: Vec<num_bigint::BigInt> = blocks[..block_split]
+            .iter()
+            .map(|&dim| num_bigint::BigInt::from(dim))
+            .collect();
+        new_shape.extend(
+            blocks[block_split..]
+                .iter()
+                .zip(&self.tiling)
+                .map(|(block, tile)| num_bigint::BigInt::from(block * tile)),
+        );
+        Ok(reshape(x, new_shape))
+    }
+
+    fn undo(&self, _x: &AbstractValueRef) -> Result<Box<dyn Transform>, CoreIrError> {
+        Ok(Box::new(TilingTransform {
+            tiling: self.tiling.clone(),
+        }))
+    }
+
+    fn pretty_print(&self, _context: &crate::_src::core::JaxprPpContext) -> Doc {
+        pp::text(format!("{{untiling={:?}}}", self.tiling), None, None, None)
+    }
+}
+
+impl UntilingTransform {
+    /// Source `commute_transpose`: moves a transpose before the untiling.
+    pub fn commute_transpose(
+        &self,
+        transpose: &TransposeTransform,
+    ) -> Result<(TransposeTransform, UntilingTransform), CoreIrError> {
+        let perm = &transpose.permutation;
+        let off = perm.len();
+        let new_suffix: Vec<usize> = perm[perm.len() - self.tiling.len()..]
+            .iter()
+            .map(|index| index + off)
+            .collect();
+        let mut expected: Vec<usize> = (off..off + self.tiling.len()).collect();
+        expected.sort_unstable();
+        let mut suffix_sorted = new_suffix.clone();
+        suffix_sorted.sort_unstable();
+        if suffix_sorted != expected {
+            return Err(value_error(format!(
+                "Transpose cannot be moved before a tiling transform when it changes the set of tiled dimensions. (permutation: {perm:?}, tiling: {:?})",
+                self.tiling
+            )));
+        }
+        let new_tiling: Vec<usize> = new_suffix
+            .iter()
+            .map(|index| self.tiling[index - off])
+            .collect();
+        let mut new_perm = perm.clone();
+        new_perm.extend(&new_suffix);
+        Ok((
+            TransposeTransform {
+                permutation: new_perm,
+            },
+            UntilingTransform { tiling: new_tiling },
+        ))
+    }
+
+    /// Source `commute_ndindexer`: needs the unported `NDIndexer`.
+    pub fn commute_ndindexer_boundary() -> CoreIrError {
+        CoreIrError::UnsupportedProvider {
+            operation: "UntilingTransform.commute_ndindexer (NDIndexer)",
+        }
+    }
 }

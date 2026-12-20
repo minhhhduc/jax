@@ -1375,3 +1375,132 @@ fn pallas_mosaic_gpu_pipeline_helpers() {
         jax::_src::core::CoreIrError::UnsupportedProvider { .. }
     ));
 }
+
+#[test]
+fn pallas_mosaic_gpu_tiling_transforms() {
+    use jax::_src::core::{AbstractValueRef, ShapedArray};
+    use jax::_src::dtypes::DType;
+    use jax::_src::pallas::mosaic_gpu::core::{TilingTransform, UntilingTransform};
+    use jax::_src::state::types::{Transform, TransposeTransform};
+
+    fn aval(shape: &[usize]) -> AbstractValueRef {
+        AbstractValueRef::new(ShapedArray::new(
+            shape
+                .iter()
+                .map(|&dim| num_bigint::BigInt::from(dim))
+                .collect(),
+            DType::Float32,
+            false,
+        ))
+    }
+    fn shape_of(aval: &AbstractValueRef) -> Vec<num_bigint::BigInt> {
+        aval.comparison().expect("shaped aval").shape
+    }
+
+    let tiling = TilingTransform {
+        tiling: vec![64, 32],
+    };
+    assert_eq!(
+        shape_of(&tiling.transform_type(&aval(&[256, 256])).unwrap()),
+        vec![4, 8, 64, 32]
+            .into_iter()
+            .map(num_bigint::BigInt::from)
+            .collect::<Vec<_>>()
+    );
+    assert_eq!(
+        shape_of(&tiling.transform_type(&aval(&[5, 256, 256])).unwrap()),
+        vec![5, 4, 8, 64, 32]
+            .into_iter()
+            .map(num_bigint::BigInt::from)
+            .collect::<Vec<_>>()
+    );
+    let error = tiling.transform_type(&aval(&[10, 256])).unwrap_err();
+    assert!(error.to_string().contains("10, 256"));
+
+    let undo = tiling.undo(&aval(&[4, 8, 64, 32])).unwrap();
+    assert_eq!(
+        shape_of(&undo.transform_type(&aval(&[4, 8, 64, 32])).unwrap()),
+        vec![256, 256]
+            .into_iter()
+            .map(num_bigint::BigInt::from)
+            .collect::<Vec<_>>()
+    );
+
+    let untiling = UntilingTransform {
+        tiling: vec![64, 32],
+    };
+    assert_eq!(
+        shape_of(&untiling_shape_helper(&untiling)),
+        vec![256, 256]
+            .into_iter()
+            .map(num_bigint::BigInt::from)
+            .collect::<Vec<_>>()
+    );
+    // The suffix must exactly match the tiling.
+    assert!(untiling_shape_helper_error(&untiling).is_some());
+
+    let transposed = untiling_commute_valid(&untiling);
+    assert_eq!(transposed.0.permutation, vec![2, 3, 0, 1, 4, 5]);
+    assert_eq!(transposed.1.tiling, vec![64, 32]);
+    assert!(untiling_commute_invalid(&untiling).is_err());
+}
+
+fn untiling_shape_helper(
+    untiling: &jax::_src::pallas::mosaic_gpu::core::UntilingTransform,
+) -> jax::_src::core::AbstractValueRef {
+    use jax::_src::core::{AbstractValueRef, ShapedArray};
+    use jax::_src::dtypes::DType;
+    use jax::_src::state::types::Transform;
+    let aval = AbstractValueRef::new(ShapedArray::new(
+        vec![
+            num_bigint::BigInt::from(4),
+            num_bigint::BigInt::from(8),
+            num_bigint::BigInt::from(64),
+            num_bigint::BigInt::from(32),
+        ],
+        DType::Float32,
+        false,
+    ));
+    untiling.transform_type(&aval).unwrap()
+}
+
+fn untiling_shape_helper_error(
+    untiling: &jax::_src::pallas::mosaic_gpu::core::UntilingTransform,
+) -> Option<jax::_src::core::CoreIrError> {
+    use jax::_src::core::{AbstractValueRef, ShapedArray};
+    use jax::_src::dtypes::DType;
+    use jax::_src::state::types::Transform;
+    let aval = AbstractValueRef::new(ShapedArray::new(
+        vec![num_bigint::BigInt::from(4), num_bigint::BigInt::from(7)],
+        DType::Float32,
+        false,
+    ));
+    untiling.transform_type(&aval).err()
+}
+
+fn untiling_commute_valid(
+    untiling: &jax::_src::pallas::mosaic_gpu::core::UntilingTransform,
+) -> (
+    jax::_src::state::types::TransposeTransform,
+    jax::_src::pallas::mosaic_gpu::core::UntilingTransform,
+) {
+    untiling
+        .commute_transpose(&jax::_src::state::types::TransposeTransform {
+            permutation: vec![2, 3, 0, 1],
+        })
+        .unwrap()
+}
+
+fn untiling_commute_invalid(
+    untiling: &jax::_src::pallas::mosaic_gpu::core::UntilingTransform,
+) -> Result<
+    (
+        jax::_src::state::types::TransposeTransform,
+        jax::_src::pallas::mosaic_gpu::core::UntilingTransform,
+    ),
+    jax::_src::core::CoreIrError,
+> {
+    untiling.commute_transpose(&jax::_src::state::types::TransposeTransform {
+        permutation: vec![1, 0, 3, 2],
+    })
+}
