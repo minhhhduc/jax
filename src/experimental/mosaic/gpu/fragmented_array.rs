@@ -171,3 +171,201 @@ pub fn tma_indices_4_layout() -> crate::experimental::mosaic::gpu::layouts::Frag
         vector_dim: -1,
     }
 }
+
+impl Tiling {
+    /// Source `canonicalize`: drop redundant trailing tiling actions.
+    pub fn canonicalize(&self) -> Result<Self, CoreIrError> {
+        if self.tiles.len() <= 1 {
+            return Ok(self.clone());
+        }
+        let mut shape = self.tiles[0].clone();
+        let mut new_tiling = vec![self.tiles[0].clone()];
+        for tile in &self.tiles[1..] {
+            let canonical_tile: Vec<usize> = match tile.iter().position(|&dim| dim != 1) {
+                Some(index) => tile[index..].to_vec(),
+                None => vec![1],
+            };
+            let tiled_dims = &shape[shape.len().saturating_sub(canonical_tile.len())..];
+            if tiled_dims == canonical_tile.as_slice() {
+                continue;
+            }
+            shape = canonical_tile.clone();
+            new_tiling.push(canonical_tile);
+        }
+        Self::new(new_tiling)
+    }
+
+    /// Source `tile_strides`: strides after applying the tiling.
+    pub fn tile_strides(&self, strides: &[usize]) -> Vec<usize> {
+        let mut strides = strides.to_vec();
+        for tile in &self.tiles {
+            let untiled = strides[..strides.len() - tile.len()].to_vec();
+            let tiled = &strides[strides.len() - tile.len()..];
+            let mut next = untiled;
+            next.extend(
+                tiled
+                    .iter()
+                    .zip(tile)
+                    .map(|(&stride, &tile_dim)| stride * tile_dim),
+            );
+            next.extend_from_slice(tiled);
+            strides = next;
+        }
+        strides
+    }
+
+    /// Source `tile_dimension`: which output dims came from `dim`.
+    pub fn tile_dimension(&self, dim: usize) -> Result<Vec<bool>, CoreIrError> {
+        let tiling_rank = self.tiles[0].len();
+        if dim >= tiling_rank {
+            return Err(value_error(format!(
+                "Invalid dimension {dim} for tiling {:?}",
+                self.tiles
+            )));
+        }
+        let mut strides = vec![1usize; tiling_rank];
+        strides[dim] = 0;
+        Ok(self
+            .tile_strides(&strides)
+            .into_iter()
+            .map(|stride| stride == 0)
+            .collect())
+    }
+}
+
+/// Source `WARP_SIZE`.
+pub const WARP_SIZE: usize = 32;
+/// Source `WARPS_IN_WARPGROUP` (`WARPGROUP_SIZE / WARP_SIZE`).
+pub const WARPS_IN_WARPGROUP: usize = 4;
+
+/// One partition dimension of a tiled layout.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LayoutDim {
+    /// A concrete (negative) dimension index.
+    Dim(isize),
+    /// A replicated dimension.
+    Replicated(usize),
+    /// An unreduced dimension.
+    Unreduced(usize),
+}
+
+impl LayoutDim {
+    fn product_term(self, min_tiled_shape: &[usize]) -> Result<usize, CoreIrError> {
+        match self {
+            Self::Dim(index) => {
+                let normalized = usize::try_from(
+                    min_tiled_shape.len() as isize + index,
+                )
+                .map_err(|_| value_error("Dimension out of range"))?;
+                min_tiled_shape
+                    .get(normalized)
+                    .copied()
+                    .ok_or_else(|| value_error("Dimension out of range"))
+            }
+            Self::Replicated(times) | Self::Unreduced(times) => Ok(times),
+        }
+    }
+}
+
+/// Source `TiledLayout` fields validated by `__post_init__`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TiledLayoutSpec {
+    /// The tiling expression.
+    pub tiling: Tiling,
+    /// Warp partition dimensions.
+    pub warp_dims: Vec<LayoutDim>,
+    /// Lane partition dimensions.
+    pub lane_dims: Vec<LayoutDim>,
+    /// The vectorized dimension.
+    pub vector_dim: isize,
+    /// The unreduced operation, when the layout has unreduced dimensions.
+    pub unreduced_operation: Option<String>,
+    /// Whether to enforce canonicality.
+    pub check_canonical: bool,
+}
+
+/// Source `TiledLayout.__post_init__`.
+pub fn validate_tiled_layout(spec: &TiledLayoutSpec) -> Result<(), CoreIrError> {
+    if spec.tiling.tiles.is_empty() {
+        return Err(value_error("Tiling must have at least one tile"));
+    }
+    let min_shape = &spec.tiling.tiles[0];
+    let min_tiled_shape = spec.tiling.tile_shape(min_shape)?;
+    let partitioned_warp: Vec<isize> = spec
+        .warp_dims
+        .iter()
+        .filter_map(|dim| match dim {
+            LayoutDim::Dim(index) => Some(*index),
+            _ => None,
+        })
+        .collect();
+    let partitioned_lane: Vec<isize> = spec
+        .lane_dims
+        .iter()
+        .filter_map(|dim| match dim {
+            LayoutDim::Dim(index) => Some(*index),
+            _ => None,
+        })
+        .collect();
+    let mut all_dims: Vec<isize> = partitioned_warp.clone();
+    all_dims.extend(&partitioned_lane);
+    all_dims.push(spec.vector_dim);
+    let mut unique = all_dims.clone();
+    unique.sort_unstable();
+    unique.dedup();
+    if unique.len() != all_dims.len() {
+        return Err(value_error("Duplicate partitioning dimensions"));
+    }
+    let max_negative = (min_tiled_shape.len() - min_shape.len()) as isize;
+    for &dim in &all_dims {
+        if dim >= 0 {
+            return Err(value_error("All dimensions must be negative"));
+        }
+        if dim < -max_negative {
+            return Err(value_error("Dimension out of range"));
+        }
+    }
+    let mut warp_product = 1usize;
+    for dim in &spec.warp_dims {
+        warp_product *= dim.product_term(&min_tiled_shape)?;
+    }
+    if warp_product != WARPS_IN_WARPGROUP {
+        return Err(value_error(
+            "The product of warp dims does not equal the number of warps in a warpgroup",
+        ));
+    }
+    let mut lane_product = 1usize;
+    for dim in &spec.lane_dims {
+        lane_product *= dim.product_term(&min_tiled_shape)?;
+    }
+    if lane_product != WARP_SIZE {
+        return Err(value_error("The product of lane dims does not equal the warp size"));
+    }
+    let has_unreduced = spec
+        .warp_dims
+        .iter()
+        .chain(&spec.lane_dims)
+        .any(|dim| matches!(dim, LayoutDim::Unreduced(_)));
+    match (&spec.unreduced_operation, has_unreduced) {
+        (Some(_), false) => {
+            return Err(value_error(
+                "unreduced_operation is set but layout has no unreduced dimensions",
+            ));
+        }
+        (None, true) => {
+            return Err(value_error(
+                "layout has unreduced dimensions but unreduced_operation is None",
+            ));
+        }
+        _ => {}
+    }
+    if spec.check_canonical {
+        let canonical = spec.tiling.canonicalize()?;
+        if canonical != spec.tiling {
+            return Err(value_error(format!(
+                "{spec:?} is not canonical."
+            )));
+        }
+    }
+    Ok(())
+}
