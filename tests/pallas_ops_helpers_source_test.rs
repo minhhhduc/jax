@@ -2336,3 +2336,41 @@ fn mosaic_gpu_utils_pure() {
     assert_eq!(GpuAddressSpace::Global.to_nvptx(), 1);
     assert_eq!(WORKGROUP_NVPTX_ADDRESS_SPACE, 3);
 }
+
+#[test]
+fn mosaic_gpu_scratch_accounting() {
+    use jax::_src::core::{CoreIrError, SourceErrorClass};
+    use jax::experimental::mosaic::gpu::launch_context::{
+        Scratch, TMA_DESCRIPTOR_ALIGNMENT,
+    };
+
+    fn class(error: CoreIrError) -> SourceErrorClass {
+        match error {
+            CoreIrError::Source(error) => error.class(),
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+
+    assert_eq!(TMA_DESCRIPTOR_ALIGNMENT, 64);
+    let mut scratch = Scratch::new();
+    assert_eq!(scratch.finalized_size(), 0);
+    // Alignment defaults to the allocation size.
+    assert_eq!(scratch.alloc_scratch(128, None, true).unwrap(), 0);
+    assert_eq!(scratch.alloc_scratch(64, None, false).unwrap(), 128);
+    assert_eq!(scratch.finalized_size(), 192);
+    assert_eq!(scratch.descriptor_offsets, vec![0, 128]);
+    assert_eq!(scratch.descriptor_prefetch, vec![true, false]);
+
+    // Misaligned allocation is a `NotImplementedError` boundary.
+    let mut misaligned = Scratch::new();
+    misaligned.alloc_scratch(96, None, true).unwrap();
+    assert_eq!(
+        class(misaligned.alloc_scratch(128, None, true).unwrap_err()),
+        SourceErrorClass::NotImplementedError
+    );
+    // Zero-size default alignment divides by zero like the source.
+    assert_eq!(
+        class(Scratch::new().alloc_scratch(0, None, true).unwrap_err()),
+        SourceErrorClass::ZeroDivisionError
+    );
+}
