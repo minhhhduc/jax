@@ -441,3 +441,117 @@ pub fn extract_smem_copy_params(
     let reversed = crate::_src::pallas::core::undo_transforms(aval, remaining)?;
     Ok((swizzle, reversed))
 }
+
+/// One barrier index: an integer or a slice.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BarrierIndex {
+    /// An integer index.
+    Int(isize),
+    /// A slice with an optional start and optional stride.
+    Slice {
+        /// The slice start (or `None`).
+        start: Option<isize>,
+        /// The slice stride (or `None` for the source default of 1).
+        stride: Option<isize>,
+    },
+}
+
+/// One transform accepted by [`barrier_base_index`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum BarrierTransform {
+    /// An indexer with its indices.
+    Indexer(Vec<BarrierIndex>),
+    /// Any other transform.
+    Other(String),
+}
+
+/// Source `_get_barrier_base_index` arithmetic for static indices.
+pub fn barrier_base_index(
+    shape: &[usize],
+    transforms: &[BarrierTransform],
+) -> Result<Option<isize>, CoreIrError> {
+    if transforms.is_empty() {
+        return Ok(None);
+    }
+    let mut strides: Vec<isize> = crate::_src::pallas::utils::strides_from_shape(shape)
+        .into_iter()
+        .map(|stride| stride as isize)
+        .collect();
+    let mut base_index: Option<isize> = None;
+    for transform in transforms {
+        let BarrierTransform::Indexer(indices) = transform else {
+            return Err(value_error("Barrier does not support arbitrary transforms"));
+        };
+        let snapshot = strides.clone();
+        let mut num_int_idxs = 0usize;
+        for (position, (index, stride)) in indices.iter().zip(&snapshot).enumerate() {
+            let value = match index {
+                BarrierIndex::Slice { start, stride } => {
+                    if let Some(stride) = stride
+                        && *stride != 1
+                    {
+                        return Err(CoreIrError::Source(crate::_src::core::SourceError::new(
+                            crate::_src::core::SourceErrorClass::NotImplementedError,
+                            "Barrier does not support slice with `stride != 1`",
+                        )));
+                    }
+                    match start {
+                        Some(start) => *start,
+                        None => {
+                            return Err(value_error(format!(
+                                "Barrier can only be indexed with integers or slices, got None"
+                            )));
+                        }
+                    }
+                }
+                BarrierIndex::Int(value) => {
+                    strides.remove(position - num_int_idxs);
+                    num_int_idxs += 1;
+                    *value
+                }
+            };
+            let contribution = value * stride;
+            base_index = Some(match base_index {
+                Some(current) => current + contribution,
+                None => contribution,
+            });
+        }
+    }
+    Ok(base_index)
+}
+
+/// One GMEM slice part for [`split_gmem_slice`].
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum GmemSlicePart {
+    /// A static `slice(start, stop)`.
+    StaticSlice {
+        /// The slice start.
+        start: isize,
+        /// The slice stop.
+        stop: isize,
+    },
+    /// A value only known at lowering time.
+    Ir(String),
+}
+
+/// Source `_split_gmem_slice` for static slices; IR values are a boundary.
+pub fn split_gmem_slice(
+    parts: &[GmemSlicePart],
+) -> Result<(Vec<isize>, Vec<isize>), CoreIrError> {
+    let mut indices = Vec::with_capacity(parts.len());
+    let mut lengths = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            GmemSlicePart::StaticSlice { start, stop } => {
+                indices.push(*start);
+                lengths.push(stop - start);
+            }
+            GmemSlicePart::Ir(name) => {
+                return Err(CoreIrError::UnsupportedProvider {
+                    operation: "mosaic_gpu._split_gmem_slice (IR values)",
+                });
+            }
+        }
+    }
+    Ok((indices, lengths))
+}
