@@ -2097,3 +2097,66 @@ fn mosaic_gpu_launch_and_multihost_checks() {
     .message()
     .contains("Grid dimension x must be divisible by cluster dimension: 4 % 3 != 0"));
 }
+
+#[test]
+fn mosaic_gpu_launch_context_helpers() {
+    use jax::_src::core::CoreIrError;
+    use jax::_src::dtypes::DType;
+    use jax::experimental::mosaic::gpu::launch_context::{
+        CopyPartition, OOBFillMode, get_collective_metadata_size,
+        is_tma_reduction_op_supported, tma_dma_type,
+    };
+
+    fn source_error(error: CoreIrError) -> jax::_src::core::SourceError {
+        match error {
+            CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+
+    assert_eq!(get_collective_metadata_size(5, 2), 4 + 2 * 5 + 5);
+    assert_eq!(get_collective_metadata_size(0, 0), 4);
+
+    assert!(is_tma_reduction_op_supported(None, DType::Float64));
+    assert!(is_tma_reduction_op_supported(Some("add"), DType::Int64));
+    assert!(!is_tma_reduction_op_supported(Some("add"), DType::Float64));
+    assert!(is_tma_reduction_op_supported(Some("max"), DType::Bfloat16));
+    assert!(!is_tma_reduction_op_supported(Some("max"), DType::Float32));
+    assert!(is_tma_reduction_op_supported(Some("smin"), DType::Int64));
+    assert!(!is_tma_reduction_op_supported(Some("smin"), DType::Float16));
+    assert!(is_tma_reduction_op_supported(Some("inc"), DType::Int32));
+    assert!(!is_tma_reduction_op_supported(Some("inc"), DType::Int64));
+    assert!(is_tma_reduction_op_supported(Some("xor"), DType::Int64));
+    assert!(!is_tma_reduction_op_supported(Some("xor"), DType::Float32));
+    assert!(!is_tma_reduction_op_supported(Some("unknown"), DType::Int32));
+
+    assert_eq!(tma_dma_type(DType::Int8, None).unwrap(), 1);
+    assert_eq!(tma_dma_type(DType::Int16, None).unwrap(), 2);
+    assert_eq!(tma_dma_type(DType::Int32, None).unwrap(), 3);
+    assert_eq!(tma_dma_type(DType::Int32, Some("smin")).unwrap(), 9);
+    assert_eq!(tma_dma_type(DType::Int64, None).unwrap(), 4);
+    assert_eq!(tma_dma_type(DType::Int64, Some("smax")).unwrap(), 10);
+    assert_eq!(tma_dma_type(DType::Float16, None).unwrap(), 5);
+    assert_eq!(tma_dma_type(DType::Float32, None).unwrap(), 6);
+    assert_eq!(tma_dma_type(DType::Bfloat16, None).unwrap(), 7);
+    assert_eq!(tma_dma_type(DType::Float8E5M2, None).unwrap(), 1);
+    assert_eq!(tma_dma_type(DType::Float4E2M1Fn, None).unwrap(), 1);
+    assert!(source_error(tma_dma_type(DType::Float64, None).unwrap_err())
+        .message()
+        .contains("unsupported TMA dtype float64"));
+    assert!(source_error(tma_dma_type(DType::Bool, None).unwrap_err())
+        .message()
+        .contains("Unsupported integer bitwidth: 1"));
+
+    assert_eq!(OOBFillMode::Undefined.value(), 0);
+    assert_eq!(OOBFillMode::PromiseInBounds.value(), 1);
+    assert_eq!(OOBFillMode::Zeros.value(), 2);
+    assert_eq!(
+        CopyPartition::Partitioned { axis: 2 },
+        CopyPartition::Partitioned { axis: 2 }
+    );
+    assert_ne!(
+        CopyPartition::Replicated,
+        CopyPartition::Partitioned { axis: 0 }
+    );
+}
