@@ -494,3 +494,35 @@ fn get_returns_kept_leaves_by_index() {
     assert_eq!(error.class(), SourceErrorClass::IndexError);
     assert_eq!(error.message(), "tuple index out of range");
 }
+
+#[test]
+fn flat_tree_contract_batch_preserves_leaf_order_and_filter_restore() {
+    let tree = flatten(
+        &tuple_value(vec![leaf(1), leaf(2), leaf(3)]),
+        None,
+        tracing_registry(),
+    )
+    .unwrap();
+    assert_eq!(
+        tree.vals()
+            .unwrap()
+            .iter()
+            .map(|value| *downcast::<i64>(value))
+            .collect::<Vec<_>>(),
+        vec![1, 2, 3]
+    );
+
+    let filtered = tree.filter_with_mask(&[true, false, true]).unwrap();
+    assert_eq!(filtered.len().unwrap(), 2);
+    assert_eq!(filtered.unfilter().unwrap(), tree);
+    let updated = tree.update(&[leaf(4), leaf(5), leaf(6)]).unwrap();
+    assert_eq!(
+        updated
+            .vals()
+            .unwrap()
+            .iter()
+            .map(|value| *downcast::<i64>(value))
+            .collect::<Vec<_>>(),
+        vec![4, 5, 6]
+    );
+}
