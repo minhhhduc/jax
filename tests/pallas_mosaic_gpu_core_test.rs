@@ -157,9 +157,11 @@ fn ref_group_size_aligns_and_validates() {
         .message()
         .contains("Only byte-aligned shapes are supported. Got shape: int4[1]"));
 
-    assert_eq!(align_to(100, 1024), 1024);
-    assert_eq!(align_to(1024, 1024), 1024);
-    assert_eq!(align_to(0, 7), 0);
+    assert_eq!(align_to(100, 1024).unwrap(), 1024);
+    assert_eq!(align_to(1024, 1024).unwrap(), 1024);
+    assert_eq!(align_to(0, 7).unwrap(), 0);
+    assert_eq!(align_to(-2000, 1024).unwrap(), -1024);
+    assert!(align_to(0, 0).is_err());
 }
 
 #[test]
