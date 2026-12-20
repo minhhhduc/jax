@@ -474,3 +474,15 @@ fn mutable_handler_registry_aliases_replaces_reenters_and_falls_through() {
     registry.restore_defaults();
     assert_eq!(registry.snapshot().len(), 11);
 }
+
+#[test]
+fn mesh_utils_contract_surface_is_exported() {
+    assert_eq!(jax::_src::mesh_utils::_TRAY_RING_ORDER.len(), 8);
+    assert_eq!(jax::_src::mesh_utils::_TRAY_RING_ORDER[4], 6);
+    assert_eq!(
+        jax::experimental::mesh_utils::device_kind_handler_dict()
+            .snapshot()
+            .len(),
+        11
+    );
+}
