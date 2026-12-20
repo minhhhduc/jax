@@ -270,6 +270,36 @@ fn mesh_validates_device_rank_and_axes() {
 }
 
 #[test]
+fn mesh_local_subcube_preserves_shape_and_rejects_noncontiguous_hosts() {
+    let mesh = Mesh::new(
+        MeshDevices::new(vec![2, 2], (0..4).map(|id| device(id, id < 2)).collect())
+            .unwrap(),
+        names(&["x", "y"]),
+        None,
+    )
+    .unwrap();
+    let local = mesh.local_mesh_for_process(&BigInt::from(0)).unwrap();
+    assert_eq!(local.axis_sizes(), &[1, 2]);
+    assert_eq!(local.device_ids(), vec![BigInt::from(0), BigInt::from(1)]);
+
+    let diagonal = Mesh::new(
+        MeshDevices::new(
+            vec![2, 2],
+            vec![device(0, true), device(1, false), device(2, false), device(3, true)],
+        )
+        .unwrap(),
+        names(&["x", "y"]),
+        None,
+    )
+    .unwrap();
+    assert!(diagonal
+        .local_mesh_for_process(&BigInt::from(0))
+        .unwrap_err()
+        .message()
+        .contains("contiguous subcube"));
+}
+
+#[test]
 fn mesh_updates_scalar_empty_and_abstract_views() {
     let devices = MeshDevices::new(vec![2], vec![device(0, true), device(1, true)]).unwrap();
     let mesh = Mesh::new(devices, names(&["x"]), Some(&[AxisType::Explicit])).unwrap();
