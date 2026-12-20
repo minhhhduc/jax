@@ -314,6 +314,9 @@ fn extract_int_list(eqn: &JaxprEqn, key: &str) -> Result<Vec<i64>, CoreIrError> 
 
 /// Lower a [`Jaxpr`] to a textual StableHLO MLIR module string.
 pub fn lower_jaxpr_to_stablehlo(module_name: &str, jaxpr: &Jaxpr) -> Result<String, CoreIrError> {
+    if module_name.is_empty() {
+        return Err(value_error("StableHLO module name must not be empty"));
+    }
     let mut env: Vec<(Var, String)> = Vec::new();
     let mut args: Vec<String> = Vec::new();
     let mut next_arg = 0usize;

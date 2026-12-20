@@ -75,6 +75,16 @@ fn compile_options_or_default(compile_options: &[u8]) -> &[u8] {
     }
 }
 
+/// Validate textual StableHLO before handing it to the PJRT C API.
+pub fn validate_stablehlo_text(mlir_text: &str) -> Result<(), CompilerError> {
+    if mlir_text.trim().is_empty() {
+        return Err(CompilerError::Lowering(CoreIrError::ValueError {
+            message: "StableHLO MLIR text must not be empty".to_owned(),
+        }));
+    }
+    Ok(())
+}
+
 /// Errors raised while lowering or compiling a program for a PJRT backend.
 #[derive(Debug)]
 pub enum CompilerError {
@@ -114,6 +124,7 @@ pub fn compile_stablehlo(
     mlir_text: &str,
     compile_options: &[u8],
 ) -> Result<PjrtLoadedExecutable, CompilerError> {
+    validate_stablehlo_text(mlir_text)?;
     let mut code = mlir_text.as_bytes().to_vec();
     let program = PJRT_Program {
         struct_size: PJRT_PROGRAM_STRUCT_SIZE,
