@@ -550,3 +550,101 @@ impl TiledLayoutSpec {
         Ok(tiled)
     }
 }
+
+impl Tiling {
+    /// Source `tile_nested_shape_strides`: fused tiling of nested shapes and
+    /// strides.
+    pub fn tile_nested_shape_strides(
+        &self,
+        shape: &[Vec<usize>],
+        strides: &[Vec<usize>],
+    ) -> Result<(Vec<Vec<usize>>, Vec<Vec<usize>>), CoreIrError> {
+        if shape.len() != strides.len() {
+            return Err(value_error(format!(
+                "Shape {shape:?} and strides {strides:?} must have the same length"
+            )));
+        }
+        let fail = |shape: &[Vec<usize>]| {
+            value_error(format!(
+                "Tiling {} does not apply to shape {shape:?}",
+                self.tiles
+                    .iter()
+                    .map(|tile| format!("{tile:?}"))
+                    .collect::<String>()
+            ))
+        };
+        let mut shape = shape.to_vec();
+        let mut strides = strides.to_vec();
+        for tile in &self.tiles {
+            if tile.len() > shape.len() {
+                return Err(fail(&shape));
+            }
+            let untiled_shape = shape[..shape.len() - tile.len()].to_vec();
+            let tiled_shape = &shape[shape.len() - tile.len()..];
+            let untiled_strides = strides[..strides.len() - tile.len()].to_vec();
+            let tiled_strides = &strides[strides.len() - tile.len()..];
+            let mut major_dim_shapes: Vec<Vec<usize>> = Vec::new();
+            let mut major_dim_strides: Vec<Vec<usize>> = Vec::new();
+            let mut minor_dim_shapes: Vec<Vec<usize>> = Vec::new();
+            let mut minor_dim_strides: Vec<Vec<usize>> = Vec::new();
+            for ((tile_dim, dim_shape), dim_strides) in
+                tile.iter().zip(tiled_shape).zip(tiled_strides)
+            {
+                let mut remaining = *tile_dim;
+                let mut major_shape_rev: Vec<usize> = Vec::new();
+                let mut major_stride_rev: Vec<usize> = Vec::new();
+                let mut minor_shape_rev: Vec<usize> = Vec::new();
+                let mut minor_stride_rev: Vec<usize> = Vec::new();
+                for (&dim, &stride) in dim_shape.iter().rev().zip(dim_strides.iter().rev()) {
+                    if dim < remaining {
+                        if remaining % dim != 0 {
+                            return Err(fail(&shape));
+                        }
+                        remaining /= dim;
+                        minor_shape_rev.push(dim);
+                        minor_stride_rev.push(stride);
+                    } else if remaining != 1 {
+                        if dim % remaining != 0 {
+                            return Err(fail(&shape));
+                        }
+                        minor_shape_rev.push(remaining);
+                        minor_stride_rev.push(stride);
+                        if dim != remaining {
+                            major_shape_rev.push(dim / remaining);
+                            major_stride_rev.push(stride * remaining);
+                        }
+                        remaining = 1;
+                    } else {
+                        major_shape_rev.push(dim);
+                        major_stride_rev.push(stride);
+                    }
+                }
+                if remaining != 1 {
+                    return Err(fail(&shape));
+                }
+                major_shape_rev.reverse();
+                major_stride_rev.reverse();
+                minor_shape_rev.reverse();
+                minor_stride_rev.reverse();
+                major_dim_shapes.push(major_shape_rev);
+                major_dim_strides.push(major_stride_rev);
+                minor_dim_shapes.push(minor_shape_rev);
+                minor_dim_strides.push(minor_stride_rev);
+            }
+            let mut next_shape = untiled_shape;
+            next_shape.extend(major_dim_shapes);
+            next_shape.extend(minor_dim_shapes);
+            shape = next_shape;
+            let mut next_strides = untiled_strides;
+            next_strides.extend(major_dim_strides);
+            next_strides.extend(minor_dim_strides);
+            strides = next_strides;
+        }
+        let normalize = |dims: Vec<Vec<usize>>| {
+            dims.into_iter()
+                .map(|dim| if dim.is_empty() { vec![1] } else { dim })
+                .collect()
+        };
+        Ok((normalize(shape), normalize(strides)))
+    }
+}
