@@ -655,7 +655,7 @@ mod scheduler {
     use super::*;
     use jax::_src::pallas::mosaic::pipeline::Scheduler;
 
-    fn ref_with(in_buffer_count: usize, indirect: bool, trivial: bool) -> jax::_src::pallas::mosaic::pipeline::BufferedRefPlan {
+    fn ref_with(in_buffer_count: usize, _indirect: bool, trivial: bool) -> jax::_src::pallas::mosaic::pipeline::BufferedRefPlan {
         jax::_src::pallas::mosaic::pipeline::BufferedRefPlan {
             aliases_source: false,
             in_buffer_count,
@@ -794,5 +794,285 @@ mod scheduler {
             jax::_src::core::CoreIrError::UnsupportedProvider { .. }
         ));
         assert!(scheduler.has_changed(&buffered, 0).is_err());
+    }
+}
+
+mod allocation_planning {
+    use super::*;
+    use jax::_src::core::{
+        AbstractValueRef, Atom, CoreIrValue, Effects, Jaxpr, JaxprConstructionRuntime,
+        JaxprEqnContext, JaxprEqnContextProvider, JaxprParams, ShapedArray, Var, new_jaxpr_eqn,
+        primitive, primitive_ref,
+    };
+    use jax::_src::dtypes::DType;
+    use jax::_src::pallas::core::{
+        BufferCount as CoreBufferCount, Buffered, GridMapIndex, RevisitMode,
+    };
+    use jax::_src::pallas::mosaic::pipeline::{
+        PipelineRefSpec, jaxpr_has_primitive, plan_pipeline_allocations,
+        spec_has_trivial_windowing, zip_grid,
+    };
+
+    struct Ctx;
+    impl JaxprEqnContextProvider for Ctx {
+        fn current_xla_metadata(&self) -> Result<Option<Vec<(String, CoreIrValue)>>, SourceError> {
+            Ok(None)
+        }
+        fn jaxpr_eqn_ctx_values(&self) -> Result<Vec<CoreIrValue>, SourceError> {
+            Ok(Vec::new())
+        }
+    }
+    impl JaxprConstructionRuntime for Ctx {
+        fn enable_checks(&self) -> bool {
+            false
+        }
+    }
+
+    fn spec_with(
+        block_shape: Option<Vec<BlockDim>>,
+        mode: Option<Buffered>,
+    ) -> BlockSpec {
+        BlockSpec {
+            block_shape,
+            index_map: None,
+            memory_space: None,
+            pipeline_mode: mode,
+        }
+    }
+
+    fn ref_spec<'a>(spec: Option<BlockSpec>, shape: &'a [usize]) -> PipelineRefSpec<'a> {
+        PipelineRefSpec {
+            spec,
+            value_shape: shape,
+            memory_space: MemorySpaceValue::None,
+        }
+    }
+
+    #[test]
+    fn trivial_windowing_detection() {
+        assert!(spec_has_trivial_windowing(None, &[], &[4]).unwrap());
+        assert!(spec_has_trivial_windowing(Some(&spec_with(None, None)), &[], &[4]).unwrap());
+        assert!(spec_has_trivial_windowing(
+            Some(&spec_with(Some(vec![BlockDim::Blocked(4)]), None)),
+            &[],
+            &[4]
+        )
+        .unwrap());
+        assert!(!spec_has_trivial_windowing(
+            Some(&spec_with(Some(vec![BlockDim::Blocked(2)]), None)),
+            &[],
+            &[4]
+        )
+        .unwrap());
+        assert!(!spec_has_trivial_windowing(
+            Some(&spec_with(Some(vec![BlockDim::BoundedSlice(4)]), None)),
+            &[],
+            &[4]
+        )
+        .unwrap());
+
+        // An index map with a nontrivial grid needs tracing.
+        let mut spec = spec_with(Some(vec![BlockDim::Blocked(4)]), None);
+        spec.index_map = Some(jax::_src::pallas::core::IndexMapFunc::new(
+            |indices| Ok(indices.iter().map(|_| GridMapIndex::Index(0)).collect()),
+        ));
+        assert!(spec_has_trivial_windowing(Some(&spec), &[GridDim::Static(1)], &[4]).unwrap());
+        assert!(matches!(
+            spec_has_trivial_windowing(Some(&spec), &[GridDim::Static(2)], &[4]).unwrap_err(),
+            CoreIrError::UnsupportedProvider { .. }
+        ));
+    }
+
+    #[test]
+    fn zip_grid_fills_dynamic_dims() {
+        assert_eq!(
+            zip_grid(
+                &[GridDim::Static(7), GridDim::Static(9)],
+                &[GridDim::Static(1), GridDim::Dynamic, GridDim::Static(3)]
+            ),
+            vec![GridDim::Static(1), GridDim::Static(7), GridDim::Static(3)]
+        );
+    }
+
+    #[test]
+    fn jaxpr_primitive_search_includes_nested_jaxprs() {
+        let roll_prim = primitive("roll");
+        let map_prim = primitive("map");
+        let inner = add_test_jaxpr(&primitive_ref(&roll_prim));
+        let outer =
+            add_test_jaxpr_with_subjaxpr(&primitive_ref(&map_prim), inner.clone());
+        let roll = primitive_ref(&roll_prim);
+        let map = primitive_ref(&map_prim);
+        assert!(jaxpr_has_primitive(&inner, &roll));
+        assert!(!jaxpr_has_primitive(&inner, &map));
+        assert!(jaxpr_has_primitive(&outer, &map));
+        assert!(jaxpr_has_primitive(&outer, &roll));
+    }
+
+    #[test]
+    fn pipeline_allocations_follow_buffering_rules() {
+        let inputs = [ref_spec(
+            Some(spec_with(Some(vec![BlockDim::Blocked(4)]), None)),
+            &[4],
+        )];
+        let outputs = [ref_spec(
+            Some(spec_with(Some(vec![BlockDim::Blocked(4)]), None)),
+            &[4],
+        )];
+        let plans = plan_pipeline_allocations(
+            &inputs,
+            &outputs,
+            Some(&[GridDim::Static(2)]),
+            None,
+        )
+        .unwrap();
+        // Trivial inputs/outputs without explicit buffering use one slot.
+        assert_eq!(plans.inputs[0].in_buffer_count, 1);
+        assert_eq!(plans.outputs[0].out_buffer_count, 1);
+        assert_eq!(plans.into_vec().len(), 2);
+
+        // Non-trivial blocks default to two input slots.
+        let nontrivial = [ref_spec(
+            Some(spec_with(Some(vec![BlockDim::Blocked(2)]), None)),
+            &[8],
+        )];
+        let plans = plan_pipeline_allocations(
+            &nontrivial,
+            &[],
+            Some(&[GridDim::Static(2)]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plans.inputs[0].in_buffer_count, 2);
+
+        // Explicit buffering controls lookahead; lookahead needs a grid.
+        let lookahead_spec = spec_with(
+            Some(vec![BlockDim::Blocked(2)]),
+            Some(Buffered {
+                buffer_count: CoreBufferCount::Single(2),
+                use_lookahead: true,
+                revisit: None,
+                prefetched_count: 0,
+            }),
+        );
+        let lookahead = [ref_spec(Some(lookahead_spec), &[8])];
+        assert!(source_error(
+            plan_pipeline_allocations(&lookahead, &[], None, None).unwrap_err()
+        )
+        .message()
+        .contains("Grid must be specified when using lookahead."));
+        let plans = plan_pipeline_allocations(
+            &lookahead,
+            &[],
+            Some(&[GridDim::Static(2)]),
+            None,
+        )
+        .unwrap();
+        assert_eq!(plans.inputs[0].grid_rank, Some(1));
+
+        // Output buffering rejects lookahead and RevisitMode.
+        let output_lookahead = [ref_spec(
+            Some(spec_with(
+                Some(vec![BlockDim::Blocked(2)]),
+                Some(Buffered {
+                    buffer_count: CoreBufferCount::Single(2),
+                    use_lookahead: true,
+                    revisit: None,
+                    prefetched_count: 0,
+                }),
+            )),
+            &[8],
+        )];
+        assert!(source_error(
+            plan_pipeline_allocations(&[], &output_lookahead, Some(&[GridDim::Static(2)]), None)
+                .unwrap_err()
+        )
+        .message()
+        .contains("Output buffering does not support lookahead."));
+        let output_revisit = [ref_spec(
+            Some(spec_with(
+                Some(vec![BlockDim::Blocked(2)]),
+                Some(Buffered {
+                    buffer_count: CoreBufferCount::Single(2),
+                    use_lookahead: false,
+                    revisit: Some(RevisitMode::Any),
+                    prefetched_count: 0,
+                }),
+            )),
+            &[8],
+        )];
+        assert!(source_error(
+            plan_pipeline_allocations(&[], &output_revisit, Some(&[GridDim::Static(2)]), None)
+                .unwrap_err()
+        )
+        .message()
+        .contains("emit_pipeline does not implement RevisitMode."));
+    }
+
+    fn add_test_jaxpr(prim: &jax::_src::core::PrimitiveRef) -> Jaxpr {
+        let aval = AbstractValueRef::new(ShapedArray::new(
+            vec![num_bigint::BigInt::from(4)],
+            DType::Float32,
+            false,
+        ));
+        let x = Var::new(aval.clone());
+        let out = Var::new(aval);
+        let eqn = new_jaxpr_eqn(
+            vec![Atom::Var(x.clone())],
+            vec![out.clone()],
+            prim.clone(),
+            JaxprParams::default(),
+            Effects::new(),
+            Some(jax::_src::source_info_util::new_source_info()),
+            JaxprEqnContext::new(&Ctx).unwrap(),
+        );
+        Jaxpr::new_normal(
+            &Ctx,
+            Vec::new(),
+            vec![x],
+            vec![Atom::Var(out)],
+            vec![eqn],
+            Effects::new(),
+            None,
+            false,
+            None,
+        )
+        .unwrap()
+    }
+
+    fn add_test_jaxpr_with_subjaxpr(
+        prim: &jax::_src::core::PrimitiveRef,
+        inner: Jaxpr,
+    ) -> Jaxpr {
+        let aval = AbstractValueRef::new(ShapedArray::new(
+            vec![num_bigint::BigInt::from(4)],
+            DType::Float32,
+            false,
+        ));
+        let x = Var::new(aval.clone());
+        let out = Var::new(aval);
+        let mut params = std::collections::BTreeMap::new();
+        params.insert("jaxpr".to_owned(), std::sync::Arc::new(inner) as CoreIrValue);
+        let eqn = new_jaxpr_eqn(
+            vec![Atom::Var(x.clone())],
+            vec![out.clone()],
+            prim.clone(),
+            params,
+            Effects::new(),
+            Some(jax::_src::source_info_util::new_source_info()),
+            JaxprEqnContext::new(&Ctx).unwrap(),
+        );
+        Jaxpr::new_normal(
+            &Ctx,
+            Vec::new(),
+            vec![x],
+            vec![Atom::Var(out)],
+            vec![eqn],
+            Effects::new(),
+            None,
+            false,
+            None,
+        )
+        .unwrap()
     }
 }

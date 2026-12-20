@@ -1,6 +1,6 @@
 //! Source translation of `jax/_src/pallas/mosaic/pipeline.py` (slice calculations).
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, Jaxpr, SourceError, SourceErrorClass};
 use crate::_src::pallas::core::{BlockDim, BlockSpec, MemorySpace as PallasMemorySpace};
 use crate::_src::tpu_info::Tiling;
 use crate::_src::pallas::mosaic::core::{
@@ -1263,4 +1263,213 @@ impl Scheduler {
             "Scheduler.will_change_fetch (index-map evaluation)",
         )
     }
+}
+
+// ---------------------------------------------------------------------------
+// Pipeline allocation planning
+// ---------------------------------------------------------------------------
+
+/// Source `_zip_grid`: fills static grid dims from the dynamic grid spec.
+pub fn zip_grid(dynamic_grid_spec: &[GridDim], static_grid_spec: &[GridDim]) -> Vec<GridDim> {
+    let mut dynamic = dynamic_grid_spec.iter();
+    static_grid_spec
+        .iter()
+        .map(|dim| match dim {
+            GridDim::Dynamic => dynamic.next().copied().unwrap_or(GridDim::Dynamic),
+            other => *other,
+        })
+        .collect()
+}
+
+/// Source `_jaxpr_has_primitive`, including nested subjaxprs.
+pub fn jaxpr_has_primitive(
+    jaxpr: &Jaxpr,
+    primitive: &crate::_src::core::PrimitiveRef,
+) -> bool {
+    if jaxpr
+        .eqns()
+        .read()
+        .expect("jaxpr eqns lock")
+        .iter()
+        .any(|eqn| eqn.primitive().same_identity(primitive))
+    {
+        return true;
+    }
+    crate::_src::core::subjaxprs(jaxpr).any(|sub| {
+        sub.is_ok_and(|sub| jaxpr_has_primitive(&sub, primitive))
+    })
+}
+
+/// Source `_spec_has_trivial_windowing`.
+pub fn spec_has_trivial_windowing(
+    spec: Option<&BlockSpec>,
+    grid: &[GridDim],
+    full_shape: &[usize],
+) -> Result<bool, CoreIrError> {
+    let Some(spec) = spec else {
+        return Ok(true);
+    };
+    let Some(block_shape) = spec.block_shape.as_ref() else {
+        return Ok(true);
+    };
+    for (block_dim, full_dim) in block_shape.iter().zip(full_shape) {
+        if matches!(
+            block_dim,
+            BlockDim::BoundedSlice(_) | BlockDim::Indirect(_) | BlockDim::Squeezed
+        ) {
+            return Ok(false);
+        }
+        if block_dim.block_size() != *full_dim {
+            return Ok(false);
+        }
+    }
+    if spec.index_map.is_none() {
+        return Ok(true);
+    }
+    let nontrivial = grid
+        .iter()
+        .any(|dim| !matches!(dim, GridDim::Static(1)));
+    if !nontrivial {
+        return Ok(true);
+    }
+    Err(crate::_src::core::CoreIrError::UnsupportedProvider {
+        operation: "spec_has_trivial_windowing (index-map tracing)",
+    })
+}
+
+/// Source `PipelineStep`: context for one pipeline body invocation.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PipelineStep {
+    /// Multi-dimensional grid indices for the current step.
+    pub index: Vec<GridDim>,
+    /// Linear iteration counter.
+    pub local_index: GridDim,
+}
+
+/// One pipeline argument: its spec, value shape, and source memory space.
+#[derive(Clone, Debug)]
+pub struct PipelineRefSpec<'a> {
+    /// The block spec (`None` for unwindowed arguments).
+    pub spec: Option<BlockSpec>,
+    /// Shape of the ref's value.
+    pub value_shape: &'a [usize],
+    /// Memory space of the source ref.
+    pub memory_space: MemorySpaceValue,
+}
+
+/// Planned pipeline allocations, in source order.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct PipelineAllocationPlans {
+    /// Input buffer plans.
+    pub inputs: Vec<BufferedRefPlan>,
+    /// Output buffer plans.
+    pub outputs: Vec<BufferedRefPlan>,
+}
+
+impl PipelineAllocationPlans {
+    /// The flattened `(*in_brefs, *out_brefs)` order.
+    pub fn into_vec(self) -> Vec<BufferedRefPlan> {
+        let mut plans = self.inputs;
+        plans.extend(self.outputs);
+        plans
+    }
+}
+
+fn pipeline_buffer_count(count: crate::_src::pallas::core::BufferCount) -> BufferCount {
+    use crate::_src::pallas::core::BufferCount as Core;
+    match count {
+        Core::Single(count) => BufferCount::Int(count),
+        Core::Pair(inputs, outputs) => BufferCount::Pair((inputs, outputs)),
+    }
+}
+
+/// Source `_make_pipeline_allocations` without the ref allocations.
+pub fn plan_pipeline_allocations(
+    inputs: &[PipelineRefSpec<'_>],
+    outputs: &[PipelineRefSpec<'_>],
+    grid: Option<&[GridDim]>,
+    tiling: Option<Tiling>,
+) -> Result<PipelineAllocationPlans, CoreIrError> {
+    let mut input_plans = Vec::with_capacity(inputs.len());
+    for input in inputs {
+        let Some(spec) = input.spec.as_ref() else {
+            continue;
+        };
+        let mut buffer_count = BufferCount::Int(2);
+        let mut use_lookahead = false;
+        let mut prefetched_count = 0;
+        let has_buffering = spec.pipeline_mode.is_some();
+        if let Some(mode) = spec.pipeline_mode {
+            buffer_count = pipeline_buffer_count(mode.buffer_count);
+            use_lookahead = mode.use_lookahead;
+            prefetched_count = mode.prefetched_count;
+        }
+        if use_lookahead && grid.is_none() {
+            return Err(value_error("Grid must be specified when using lookahead."));
+        }
+        let grid_dims = grid.unwrap_or(&[]);
+        let grid_rank = grid.map(<[GridDim]>::len);
+        let is_trivial = spec_has_trivial_windowing(Some(spec), grid_dims, input.value_shape)?;
+        if !has_buffering && is_trivial {
+            buffer_count = BufferCount::Int(1);
+        }
+        input_plans.push(plan_buffered_ref(
+            spec,
+            input.value_shape,
+            BufferType::Input,
+            buffer_count,
+            grid_rank,
+            use_lookahead,
+            &input.memory_space,
+            tiling,
+            is_trivial,
+            prefetched_count,
+        )?);
+    }
+
+    let mut output_plans = Vec::with_capacity(outputs.len());
+    for output in outputs {
+        let Some(spec) = output.spec.as_ref() else {
+            continue;
+        };
+        let mut buffer_count = BufferCount::Int(2);
+        let has_buffering = spec.pipeline_mode.is_some();
+        if let Some(mode) = spec.pipeline_mode {
+            buffer_count = pipeline_buffer_count(mode.buffer_count);
+            if mode.use_lookahead {
+                return Err(value_error(
+                    "Output buffering does not support lookahead.",
+                ));
+            }
+            if mode.revisit.is_some() {
+                return Err(crate::_src::core::CoreIrError::Source(
+                    SourceError::new(
+                        SourceErrorClass::NotImplementedError,
+                        "emit_pipeline does not implement RevisitMode. A block may be revisited once the previous write back has landed: it is awaited out_buffer_count - 1 steps after the visit that wrote it, and an input_output block is re-fetched in_buffer_count - 1 steps before the revisit, so visits must be in_buffer_count + out_buffer_count - 1 grid steps apart.",
+                    ),
+                ));
+            }
+        }
+        let is_trivial =
+            spec_has_trivial_windowing(Some(spec), grid.unwrap_or(&[]), output.value_shape)?;
+        if !has_buffering && is_trivial {
+            buffer_count = BufferCount::Int(1);
+        }
+        output_plans.push(plan_buffered_ref(
+            spec,
+            output.value_shape,
+            BufferType::Output,
+            buffer_count,
+            None,
+            false,
+            &output.memory_space,
+            tiling,
+            is_trivial,
+            0,
+        )?);
+    }
+    Ok(PipelineAllocationPlans {
+        inputs: input_plans,
+        outputs: output_plans,
+    })
 }
