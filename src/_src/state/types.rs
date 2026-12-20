@@ -469,6 +469,11 @@ pub trait Transform: fmt::Debug + Send + Sync {
     fn is_multicast_ref(&self) -> bool {
         false
     }
+
+    /// The GPU swizzle width for `UnswizzleRef` (used by SMEM copies).
+    fn swizzle_width(&self) -> Option<usize> {
+        None
+    }
 }
 
 /// Marker for the source `RefEffect` base class in effect-type registries.

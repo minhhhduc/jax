@@ -180,3 +180,87 @@ fn copy_barrier_and_debug_effects() {
     assert!(sets[3].contains(&DebugEffect));
     assert!(sets[4].contains(&DebugEffect));
 }
+
+#[test]
+fn copy_param_extraction() {
+    use std::sync::Arc;
+
+    use jax::_src::core::{AbstractValueRef, ShapedArray};
+    use jax::_src::dtypes::DType;
+    use jax::_src::pallas::mosaic_gpu::core::{Im2ColTransform, UnswizzleRef};
+    use jax::_src::pallas::mosaic_gpu::primitives::{
+        GmemTransformKind, IM2COL_INDEXING_ERROR, extract_gmem_copy_params,
+        extract_im2col_copy_params, extract_smem_copy_params,
+    };
+    use jax::_src::state::types::{Transform, TransposeTransform};
+
+    let transform = Im2ColTransform::new(vec![2, 2], vec![(0, 0), (0, 0)]).unwrap();
+    let params = extract_im2col_copy_params(
+        &[2, 4, 4, 8],
+        &transform,
+        4,
+        0,
+        &[1, 0],
+        true,
+    )
+    .unwrap();
+    assert_eq!(params.window_start_bounds, vec![(0isize, -1isize), (0, -1)]);
+    assert_eq!(params.start_indices, vec![0, 1, 1, 0]);
+    assert_eq!(params.filter_offsets, vec![1, 0]);
+    assert!(source_error(
+        extract_im2col_copy_params(&[2, 4, 4, 8], &transform, 0, 0, &[], false).unwrap_err()
+    )
+    .message()
+    .contains(IM2COL_INDEXING_ERROR));
+
+    let multicast = GmemTransformKind::Multicast {
+        collective_axes: vec!["x".to_owned()],
+    };
+    assert!(source_error(
+        extract_gmem_copy_params(&[multicast.clone()], false, None).unwrap_err()
+    )
+    .message()
+    .contains("Multicast refs are not supported by this primitive."));
+    assert!(source_error(
+        extract_gmem_copy_params(&[multicast.clone()], true, None).unwrap_err()
+    )
+    .message()
+    .contains("JAX device mesh is required by multicast copies, but not defined."));
+    assert!(source_error(
+        extract_gmem_copy_params(&[multicast.clone()], true, Some(&["x".to_owned(), "y".to_owned()]))
+            .unwrap_err()
+    )
+    .message()
+    .contains("Only collective_axes that include all JAX device mesh  axes are supported"));
+    assert!(extract_gmem_copy_params(
+        &[GmemTransformKind::Peer, multicast, GmemTransformKind::Indexer],
+        true,
+        Some(&["x".to_owned()])
+    )
+    .is_ok());
+    assert!(source_error(
+        extract_gmem_copy_params(&[GmemTransformKind::Other("transpose".to_owned())], false, None)
+            .unwrap_err()
+    )
+    .message()
+    .contains("Non-indexing transforms on GMEM refs are not implemented."));
+
+    let aval = AbstractValueRef::new(ShapedArray::new(
+        vec![num_bigint::BigInt::from(8)],
+        DType::Float32,
+        false,
+    ));
+    let empty = extract_smem_copy_params(&aval, &[]).unwrap();
+    assert_eq!(empty.0, None);
+    assert!(empty.1.is_empty());
+    let unswizzle: Arc<dyn Transform> = Arc::new(UnswizzleRef { swizzle: 64 });
+    let (swizzle, reversed) = extract_smem_copy_params(&aval, &[unswizzle]).unwrap();
+    assert_eq!(swizzle, Some(64));
+    assert!(reversed.is_empty());
+    let transpose: Arc<dyn Transform> = Arc::new(TransposeTransform {
+        permutation: vec![1, 0],
+    });
+    let (swizzle, reversed) = extract_smem_copy_params(&aval, &[transpose]).unwrap();
+    assert_eq!(swizzle, None);
+    assert_eq!(reversed.len(), 1);
+}
