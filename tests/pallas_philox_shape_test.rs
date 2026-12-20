@@ -4,17 +4,17 @@ use jax::experimental::pallas::ops::tpu::random::philox::{
 
 #[test]
 fn philox_shape_and_argument_contracts_match_source() {
-    assert_eq!(normalize_count_shapes(&[]), (vec![1, 1], vec![256, 256]));
+    assert_eq!(normalize_count_shapes(&[]).unwrap(), (vec![1, 1], vec![256, 256]));
     assert_eq!(
-        normalize_count_shapes(&[513]),
+        normalize_count_shapes(&[513]).unwrap(),
         (vec![1, 513], vec![256, 768])
     );
     assert_eq!(
-        normalize_count_shapes(&[2, 512, 256]),
+        normalize_count_shapes(&[2, 512, 256]).unwrap(),
         (vec![2, 512, 256], vec![2, 512, 256])
     );
     assert_eq!(
-        normalize_count_shapes(&[2, 500, 257]),
+        normalize_count_shapes(&[2, 500, 257]).unwrap(),
         (vec![2, 500, 257], vec![2, 512, 512])
     );
     assert!(validate_random_bits_width(32).is_ok());

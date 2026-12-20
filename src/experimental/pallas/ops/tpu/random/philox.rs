@@ -55,7 +55,9 @@ pub fn validate_philox_grid(
 }
 
 /// Plans the canonical and padded shapes used by `philox_4x32_count`.
-pub fn normalize_count_shapes(shape: &[usize]) -> (Vec<usize>, Vec<usize>) {
+pub fn normalize_count_shapes(
+    shape: &[usize],
+) -> Result<(Vec<usize>, Vec<usize>), CoreIrError> {
     let canonical = match shape.len() {
         0 => vec![1, 1],
         1 => vec![1, shape[0]],
@@ -66,10 +68,12 @@ pub fn normalize_count_shapes(shape: &[usize]) -> (Vec<usize>, Vec<usize>) {
     if !kernel_shape[rank - 2].is_multiple_of(BLOCK_SIZE.0)
         || !kernel_shape[rank - 1].is_multiple_of(BLOCK_SIZE.1)
     {
-        kernel_shape[rank - 2] = super::prng_utils::round_up(kernel_shape[rank - 2], BLOCK_SIZE.0);
-        kernel_shape[rank - 1] = super::prng_utils::round_up(kernel_shape[rank - 1], BLOCK_SIZE.1);
+        kernel_shape[rank - 2] =
+            super::prng_utils::round_up(kernel_shape[rank - 2], BLOCK_SIZE.0)?;
+        kernel_shape[rank - 1] =
+            super::prng_utils::round_up(kernel_shape[rank - 1], BLOCK_SIZE.1)?;
     }
-    (canonical, kernel_shape)
+    Ok((canonical, kernel_shape))
 }
 
 /// Preserves the source check that `offset` is a scalar array.

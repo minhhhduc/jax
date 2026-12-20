@@ -63,8 +63,10 @@ pub fn normalize_random_bits_shapes(
     if !kernel_shape[rank - 2].is_multiple_of(BLOCK_SIZE.0)
         || !kernel_shape[rank - 1].is_multiple_of(BLOCK_SIZE.1)
     {
-        kernel_shape[rank - 2] = super::prng_utils::round_up(kernel_shape[rank - 2], BLOCK_SIZE.0);
-        kernel_shape[rank - 1] = super::prng_utils::round_up(kernel_shape[rank - 1], BLOCK_SIZE.1);
+        kernel_shape[rank - 2] =
+            super::prng_utils::round_up(kernel_shape[rank - 2], BLOCK_SIZE.0)?;
+        kernel_shape[rank - 1] =
+            super::prng_utils::round_up(kernel_shape[rank - 1], BLOCK_SIZE.1)?;
     }
     Ok((canonical, kernel_shape))
 }
