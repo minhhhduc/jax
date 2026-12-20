@@ -12,6 +12,14 @@ use jax::scipy::stats::{
     truncnorm, uniform, vonmises, wrapcauchy,
 };
 
+#[test]
+fn scipy_stats_public_facade_preserves_distribution_modules() {
+    let _ = bernoulli::pmf;
+    let _ = beta::pdf;
+    let _ = norm::cdf;
+    let _ = poisson::pmf;
+}
+
 fn arr(values: Vec<f32>) -> CoreIrValue {
     Arc::new(HostArray::from_vec_f32(values)) as CoreIrValue
 }
