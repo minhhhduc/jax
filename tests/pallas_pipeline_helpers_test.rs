@@ -176,3 +176,89 @@ fn partition_grid_splits_divisible_and_uneven_dimensions() {
     .message()
     .contains("Cannot partition over multiple dynamic parallel dimensions"));
 }
+
+mod buffered_ref {
+    use super::*;
+    use jax::_src::pallas::mosaic::pipeline::{BufferedRefBase, DynamicSlice, to_window_slice};
+
+    struct TestRef {
+        spec: BlockSpec,
+        buffer_type: BufferType,
+    }
+
+    impl BufferedRefBase for TestRef {
+        fn spec(&self) -> &BlockSpec {
+            &self.spec
+        }
+
+        fn buffer_type(&self) -> BufferType {
+            self.buffer_type
+        }
+    }
+
+    fn make_ref(buffer_type: BufferType, block_shape: Option<Vec<BlockDim>>) -> TestRef {
+        TestRef {
+            spec: BlockSpec {
+                block_shape,
+                index_map: None,
+                memory_space: None,
+                pipeline_mode: None,
+            },
+            buffer_type,
+        }
+    }
+
+    #[test]
+    fn buffer_type_predicates_and_defaults() {
+        let input = make_ref(BufferType::Input, None);
+        assert!(input.is_input());
+        assert!(!input.is_output());
+        assert!(!input.is_input_output());
+        assert!(!input.is_manual());
+        assert_eq!(input.in_buffer_count(), 0);
+        assert_eq!(input.out_buffer_count(), 0);
+        assert!(!input.is_buffered());
+        assert!(!input.is_trivial_windowing());
+        assert_eq!(input.prefetched_count(), 0);
+        assert!(!input.await_prefetch());
+        assert!(input.compute_index().is_none());
+        assert!(std::ptr::eq(input.bind_existing_ref(), &input));
+
+        let both = make_ref(BufferType::InputOutput, None);
+        assert!(both.is_input() && both.is_output() && both.is_input_output());
+        let manual = make_ref(BufferType::Manual, None);
+        assert!(manual.is_manual());
+        assert!(!manual.is_input() && !manual.is_output());
+    }
+
+    #[test]
+    fn indirect_block_dims_and_window_slices() {
+        let direct = make_ref(BufferType::Input, Some(vec![BlockDim::Blocked(4)]));
+        assert!(!direct.has_indirect());
+        let indirect = make_ref(
+            BufferType::Input,
+            Some(vec![BlockDim::Blocked(4), BlockDim::Indirect(8)]),
+        );
+        assert!(indirect.has_indirect());
+        assert!(!indirect.is_trivial_windowing());
+
+        let dma_slice = [
+            DynamicSlice { start: 8, size: 4 },
+            DynamicSlice { start: 0, size: 1 },
+            DynamicSlice { start: 16, size: 8 },
+        ];
+        let block_shape = [
+            BlockDim::Blocked(4),
+            BlockDim::Squeezed,
+            BlockDim::Blocked(8),
+        ];
+        let window = to_window_slice(&dma_slice, &block_shape);
+        assert_eq!(
+            window,
+            vec![
+                DynamicSlice { start: 0, size: 4 },
+                DynamicSlice { start: 0, size: 8 },
+            ]
+        );
+    }
+}
