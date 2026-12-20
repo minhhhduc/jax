@@ -59,6 +59,27 @@ pub fn jaxpr_has_primitive(jaxpr: &Jaxpr, primitive: &PrimitiveRef) -> bool {
     subjaxprs(jaxpr).any(|sub| sub.is_ok_and(|sub| jaxpr_has_primitive(&sub, primitive)))
 }
 
+/// Return whether a primitive name fragment occurs in this Jaxpr or a nested
+/// sub-Jaxpr, matching dispatch's source-level name lookup contract.
+pub fn jaxpr_has_primitive_name(jaxpr: &Jaxpr, name_fragment: &str) -> bool {
+    if jaxpr
+        .eqns()
+        .read()
+        .expect("jaxpr eqns lock")
+        .iter()
+        .any(|eqn| {
+            eqn.primitive()
+                .name()
+                .is_ok_and(|name| name.contains(name_fragment))
+        })
+    {
+        return true;
+    }
+    subjaxprs(jaxpr).any(|sub| {
+        sub.is_ok_and(|sub| jaxpr_has_primitive_name(&sub, name_fragment))
+    })
+}
+
 /// Encode a [`HostArray`] into little-endian contiguous raw bytes.
 pub fn host_to_bytes(host: &HostArray) -> Vec<u8> {
     let mut out = Vec::new();
@@ -96,7 +117,11 @@ pub fn bytes_to_host(
     shape: Vec<usize>,
     dtype: DType,
 ) -> Result<HostArray, CoreIrError> {
-    let count: usize = shape.iter().product();
+    let count = shape.iter().try_fold(1usize, |count, &dimension| {
+        count
+            .checked_mul(dimension)
+            .ok_or_else(|| value_error("array size overflow"))
+    })?;
     let storage = match dtype {
         DType::Bool => {
             if bytes.len() != count {
