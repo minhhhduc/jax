@@ -50,3 +50,30 @@ pub fn validate_triton_lowering_args(
     }
     Ok(())
 }
+
+/// The resolved Triton compiler parameters for one lowering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct ResolvedCompilerParams {
+    /// `num_warps`.
+    pub num_warps: usize,
+    /// `num_stages`.
+    pub num_stages: usize,
+}
+
+/// Source compiler-parameter defaults: 4 warps, and 1 stage on ROCm or 3
+/// otherwise.
+pub fn resolve_compiler_params(
+    params: Option<&crate::_src::pallas::triton::core::CompilerParams>,
+    lowering_platform: &str,
+) -> ResolvedCompilerParams {
+    let num_warps = params
+        .and_then(|params| params.num_warps)
+        .unwrap_or(4);
+    let num_stages = params
+        .and_then(|params| params.num_stages)
+        .unwrap_or(if lowering_platform == "rocm" { 1 } else { 3 });
+    ResolvedCompilerParams {
+        num_warps,
+        num_stages,
+    }
+}
