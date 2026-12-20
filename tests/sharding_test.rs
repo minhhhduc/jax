@@ -100,6 +100,22 @@ fn named_sharding_computes_shard_shape_and_validates_axes() {
     )
     .unwrap();
     assert!(NamedSharding::new(mesh, bad_spec, None).is_err());
+
+    let empty_mesh = Mesh::new(
+        MeshDevices::new(vec![0], Vec::<FakeDevice>::new()).unwrap(),
+        vec!["x".to_owned()],
+        None,
+    )
+    .unwrap();
+    let empty_spec = PartitionSpec::new(
+        vec![PartitionInput::Axis("x".to_owned())],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        None,
+    )
+    .unwrap();
+    let empty_sharding = NamedSharding::new(empty_mesh, empty_spec, None).unwrap();
+    assert!(empty_sharding.shard_shape(&[8]).is_err());
 }
 
 #[test]
