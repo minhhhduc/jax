@@ -564,3 +564,61 @@ impl SubBytePackingTransform {
         self
     }
 }
+
+fn not_implemented(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        message,
+    ))
+}
+
+/// Source `Scratch`: GMEM scratch accounting for TMA descriptors.
+///
+/// Only the offset bookkeeping is modelled here; the lazy MLIR op creation and
+/// host initialization callbacks are boundaries.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Scratch {
+    /// The next free byte offset.
+    pub next_offset: usize,
+    /// The byte offset of each descriptor.
+    pub descriptor_offsets: Vec<usize>,
+    /// Whether each descriptor is prefetched.
+    pub descriptor_prefetch: Vec<bool>,
+}
+
+impl Scratch {
+    /// A fresh, empty scratch (source `__init__`).
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Source `_alloc_scratch` (accounting only).
+    pub fn alloc_scratch(
+        &mut self,
+        size: usize,
+        alignment: Option<usize>,
+        prefetch: bool,
+    ) -> Result<usize, CoreIrError> {
+        let alignment = alignment.unwrap_or(size);
+        if alignment == 0 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ZeroDivisionError,
+                "integer modulo by zero",
+            )));
+        }
+        if !self.next_offset.is_multiple_of(alignment) {
+            // TODO(apaszke): Pad to match alignment
+            return Err(not_implemented("GMEM scratch alignment padding"));
+        }
+        let alloc_base = self.next_offset;
+        self.next_offset += size;
+        self.descriptor_offsets.push(alloc_base);
+        self.descriptor_prefetch.push(prefetch);
+        Ok(alloc_base)
+    }
+
+    /// The scratch byte size; source `finalize_size` returns early when 0.
+    pub const fn finalized_size(&self) -> usize {
+        self.next_offset
+    }
+}
