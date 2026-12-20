@@ -2405,3 +2405,52 @@ fn mosaic_gpu_mma_layouts() {
     assert_eq!(MmaLayouts::for_shape(32, 32, 16).unwrap(), MmaLayouts::new(32, 2).unwrap());
     assert_eq!(MmaLayouts::for_shape(32, 16, 32).unwrap(), MmaLayouts::new(32, 1).unwrap());
 }
+
+#[test]
+fn mosaic_gpu_dump_and_launch_accounting() {
+    use jax::_src::core::CoreIrError;
+    use jax::experimental::mosaic::gpu::launch_context::LaunchContext;
+    use jax::experimental::mosaic::gpu::utils::dump_to_file_or_stdout;
+
+    fn source_error(error: CoreIrError) -> jax::_src::core::SourceError {
+        match error {
+            CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+
+    assert!(source_error(dump_to_file_or_stdout("x", "", "/tmp").unwrap_err())
+        .message()
+        .contains("name must be non-empty"));
+    assert!(dump_to_file_or_stdout("hello", "trace.txt", "").is_ok());
+
+    let dir = std::env::temp_dir().join(format!(
+        "rust-jax-dump-{}-{}",
+        std::process::id(),
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos()
+    ));
+    std::fs::create_dir_all(&dir).unwrap();
+    dump_to_file_or_stdout("hello", "trace.txt", dir.to_str().unwrap()).unwrap();
+    assert_eq!(
+        std::fs::read_to_string(dir.join("trace.txt")).unwrap(),
+        "hello\n"
+    );
+    // Unwritable directory falls back to stdout and still succeeds.
+    assert!(dump_to_file_or_stdout("x", "y", dir.join("missing").to_str().unwrap()).is_ok());
+    std::fs::remove_dir_all(&dir).unwrap();
+
+    let mut ctx = LaunchContext {
+        grid: [1, 1, 1],
+        num_params: 3,
+        num_peers: 4,
+        use_barrier_semaphore: false,
+    };
+    assert_eq!(ctx.num_metadata_params(), 3);
+    assert_eq!(ctx.collective_metadata_entries(), 4 + 4 * 3 + 3);
+    ctx.use_barrier_semaphore = true;
+    assert_eq!(ctx.num_metadata_params(), 4);
+    assert_eq!(ctx.collective_metadata_entries(), 4 + 4 * 4 + 4);
+}

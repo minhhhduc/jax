@@ -76,3 +76,32 @@ pub fn get_contiguous_strides(xs: &[usize]) -> Vec<usize> {
     strides.reverse();
     strides
 }
+
+/// Source `dump_to_file_or_stdout`: writes `content` to `path/name` when `path`
+/// is non-empty, otherwise prints it. Write failures fall back to stdout.
+pub fn dump_to_file_or_stdout(
+    content: &str,
+    name: &str,
+    path: &str,
+) -> Result<(), CoreIrError> {
+    if name.is_empty() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "name must be non-empty",
+        )));
+    }
+    if path.is_empty() {
+        println!("{content}");
+        return Ok(());
+    }
+    let filepath = std::path::Path::new(path).join(name);
+    match std::fs::write(&filepath, format!("{content}\n")) {
+        Ok(()) => Ok(()),
+        Err(error) => {
+            eprintln!("Failed to write output to {}: {error}", filepath.display());
+            eprintln!("Output will be written to stdout instead.");
+            println!("{content}");
+            Ok(())
+        }
+    }
+}
