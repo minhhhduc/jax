@@ -29,3 +29,27 @@ pub fn reject_ref_arg(func_src_info: &str, ref_repr: &str) -> CoreIrError {
         ),
     ))
 }
+
+/// Source `_construct_output_permutation`: the reordering that deduplicates and
+/// topologically sorts the used output positions across candidate fusions.
+pub fn construct_output_permutation(used: &[Vec<bool>]) -> Result<Vec<usize>, CoreIrError> {
+    let mut order: Vec<usize> = Vec::new();
+    for row in used {
+        order.extend(
+            row.iter()
+                .enumerate()
+                .filter(|(_, used)| **used)
+                .map(|(index, _)| index),
+        );
+    }
+    (0..order.len())
+        .map(|index| {
+            order.iter().position(|candidate| *candidate == index).ok_or_else(|| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    format!("{index} is not in list"),
+                ))
+            })
+        })
+        .collect()
+}
