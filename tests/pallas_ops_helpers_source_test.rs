@@ -15,11 +15,11 @@ use jax::experimental::pallas::ops::tpu::splash_attention::splash_attention_mask
 #[test]
 fn splash_attention_masks_match_upstream() {
     assert_eq!(
-        make_causal_mask((2, 3), 0),
+        make_causal_mask((2, 3), 0).unwrap(),
         vec![true, false, false, true, true, false]
     );
     assert_eq!(
-        make_local_attention_mask((3, 3), (Some(1), Some(0)), 0),
+        make_local_attention_mask((3, 3), (Some(1), Some(0)), 0).unwrap(),
         vec![true, false, false, true, true, false, false, true, true]
     );
     assert!(make_chunk_attention_mask((4, 4), 0).is_err());
@@ -34,6 +34,9 @@ fn splash_attention_masks_match_upstream() {
     let b = [false, false];
     assert_eq!(mask_or(&a, &b).unwrap(), vec![true, false]);
     assert_eq!(mask_and(&a, &b).unwrap(), vec![false, false]);
+    assert!(make_causal_mask((usize::MAX, 2), 0).is_err());
+    assert!(make_local_attention_mask((usize::MAX, 2), (None, None), 0).is_err());
+    assert!(make_chunk_attention_mask((usize::MAX, 2), 1).is_err());
 }
 
 #[test]

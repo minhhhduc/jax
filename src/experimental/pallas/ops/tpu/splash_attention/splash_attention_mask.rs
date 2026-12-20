@@ -9,16 +9,27 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
+fn mask_len(shape: (usize, usize)) -> Result<usize, CoreIrError> {
+    shape
+        .0
+        .checked_mul(shape.1)
+        .ok_or_else(|| overflow_error("attention mask shape is too large"))
+}
+
 /// Source `make_causal_mask((q_seq_len, kv_seq_len), offset)` returning row-major `Vec<bool>`.
-pub fn make_causal_mask(shape: (usize, usize), offset: isize) -> Vec<bool> {
+pub fn make_causal_mask(shape: (usize, usize), offset: isize) -> Result<Vec<bool>, CoreIrError> {
     let (q_len, kv_len) = shape;
-    let mut out = Vec::with_capacity(q_len * kv_len);
+    let mut out = Vec::with_capacity(mask_len(shape)?);
     for q in 0..q_len {
         for kv in 0..kv_len {
             out.push((q as isize) + offset >= (kv as isize));
         }
     }
-    out
+    Ok(out)
 }
 
 /// Source `make_local_attention_mask((q_seq_len, kv_seq_len), (left, right), offset)`.
@@ -26,10 +37,10 @@ pub fn make_local_attention_mask(
     shape: (usize, usize),
     window_size: (Option<isize>, Option<isize>),
     offset: isize,
-) -> Vec<bool> {
+) -> Result<Vec<bool>, CoreIrError> {
     let (q_len, kv_len) = shape;
     let (left, right) = window_size;
-    let mut out = Vec::with_capacity(q_len * kv_len);
+    let mut out = Vec::with_capacity(mask_len(shape)?);
     for q in 0..q_len {
         let q_i = q as isize;
         for kv in 0..kv_len {
@@ -44,7 +55,7 @@ pub fn make_local_attention_mask(
             out.push(ok);
         }
     }
-    out
+    Ok(out)
 }
 
 /// Source `make_chunk_attention_mask((q_seq_len, kv_seq_len), chunk_size)`.
@@ -56,7 +67,7 @@ pub fn make_chunk_attention_mask(
         return Err(value_error("chunk_size must be positive"));
     }
     let (q_len, kv_len) = shape;
-    let mut out = Vec::with_capacity(q_len * kv_len);
+    let mut out = Vec::with_capacity(mask_len(shape)?);
     for q in 0..q_len {
         for kv in 0..kv_len {
             let same_chunk = (q / chunk_size) == (kv / chunk_size);
