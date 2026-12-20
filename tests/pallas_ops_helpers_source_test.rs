@@ -2295,6 +2295,61 @@ fn mosaic_gpu_launch_and_multihost_checks() {
 }
 
 #[test]
+fn mosaic_gpu_numeric_contract_boundaries_return_source_errors() {
+    use jax::_src::core::{CoreIrError, SourceErrorClass};
+    use jax::_src::dtypes::DType;
+    use jax::experimental::mosaic::gpu::core::{
+        SmemTree, count_buffer_bytes, launch_checks, smem_tree_size,
+    };
+
+    fn source_error(error: CoreIrError) -> jax::_src::core::SourceError {
+        match error {
+            CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        source_error(count_buffer_bytes(&[usize::MAX], DType::Float32).unwrap_err()).class(),
+        SourceErrorClass::OverflowError
+    );
+    assert_eq!(
+        source_error(
+            smem_tree_size(&SmemTree::Buffer {
+                shape: vec![usize::MAX],
+                dtype: DType::Float32,
+            })
+            .unwrap_err()
+        )
+        .class(),
+        SourceErrorClass::OverflowError
+    );
+    assert_eq!(
+        source_error(
+            launch_checks(
+                true,
+                true,
+                usize::MAX,
+                8,
+                &[1, 1, 1],
+                usize::MAX,
+                &[1, 1, 1],
+                &[1, 1, 1],
+            )
+            .unwrap_err()
+        )
+        .class(),
+        SourceErrorClass::OverflowError
+    );
+    assert!(source_error(
+        launch_checks(false, false, 0, 0, &[1], usize::MAX, &[1, 1, 1], &[0, 0, 0])
+            .unwrap_err()
+    )
+    .message()
+    .contains("Cluster dimensions must be positive"));
+}
+
+#[test]
 fn mosaic_gpu_launch_context_helpers() {
     use jax::_src::core::CoreIrError;
     use jax::_src::dtypes::DType;
