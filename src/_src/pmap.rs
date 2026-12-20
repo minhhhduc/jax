@@ -81,4 +81,43 @@ impl PmapOptions {
         }
         Ok(axis_size)
     }
+
+    /// Resolve the global mapped size using the source single-/multi-process
+    /// rules before device selection begins.
+    pub fn global_axis_size(
+        &self,
+        local_axis_size: usize,
+        process_count: usize,
+        requested_axis_size: Option<usize>,
+    ) -> Result<usize, SourceError> {
+        if local_axis_size == 0 || process_count == 0 {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                "pmap requires at least one local device and process",
+            ));
+        }
+        if let Some(axis_size) = requested_axis_size {
+            if axis_size == 0 {
+                return Err(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    "pmap axis_size must be positive",
+                ));
+            }
+            if process_count == 1 && axis_size != local_axis_size {
+                return Err(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    format!(
+                        "Specified axis_size {axis_size} doesn't match received axis_size {local_axis_size}."
+                    ),
+                ));
+            }
+            return Ok(axis_size);
+        }
+        local_axis_size.checked_mul(process_count).ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::OverflowError,
+                "pmap global axis_size overflow",
+            )
+        })
+    }
 }
