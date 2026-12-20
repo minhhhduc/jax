@@ -21,6 +21,8 @@ use jax::_src::pallas::primitives::{
     program_id, reciprocal, run_scoped_abstract_eval, swap_abstract_eval,
     uninitialized_value, unpad_values_to_avoid_dynamic_slice_oob_shift,
     transform_semaphore, check_sem_avals, transforms_param,
+    check_semaphore_device_id, check_semaphore_signal_value, check_semaphore_wait_value,
+    semaphore_read_abstract_eval,
 };
 use jax::_src::pretty_printer::{self as pp, Doc};
 use jax::_src::state::types::Transform;
@@ -375,4 +377,25 @@ fn run_scoped_abstract_eval_returns_the_scoped_outputs() {
     let outs = run_scoped_abstract_eval(&[], &params).unwrap();
     assert_eq!(outs.len(), 1);
     assert_eq!(outs[0].comparison().unwrap().dtype, DType::Float32);
+}
+
+#[test]
+fn semaphore_read_and_value_checks() {
+    let read = semaphore_read_abstract_eval();
+    let comparison = read.comparison().expect("shaped aval");
+    assert!(comparison.shape.is_empty());
+    assert_eq!(comparison.dtype, DType::Int32);
+
+    assert!(check_semaphore_signal_value(DType::Int32).is_ok());
+    assert!(source_error(check_semaphore_signal_value(DType::Float32).unwrap_err())
+        .message()
+        .contains("Must signal an int32 value, but got float32"));
+    assert!(check_semaphore_wait_value(DType::Int32).is_ok());
+    assert!(source_error(check_semaphore_wait_value(DType::Float32).unwrap_err())
+        .message()
+        .contains("Must wait an int32 value."));
+    assert!(check_semaphore_device_id(DType::Int32).is_ok());
+    assert!(source_error(check_semaphore_device_id(DType::Int64).unwrap_err())
+        .message()
+        .contains("`device_id`s must be an int32 value, but got int64"));
 }

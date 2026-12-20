@@ -763,3 +763,37 @@ pub fn delay_effects() -> effects::Effects {
 
 
 
+
+/// Source `_semaphore_read_abstract_eval`: reading a semaphore yields a
+/// scalar `int32` value.
+pub fn semaphore_read_abstract_eval() -> AbstractValueRef {
+    AbstractValueRef::new(ShapedArray::new(Vec::new(), DType::Int32, false))
+}
+
+/// Source `_semaphore_signal_abstract_eval` value check.
+pub fn check_semaphore_signal_value(dtype: DType) -> Result<(), CoreIrError> {
+    if dtype != DType::Int32 {
+        return Err(value_error(format!(
+            "Must signal an int32 value, but got {dtype}"
+        )));
+    }
+    Ok(())
+}
+
+/// Source `_semaphore_wait_abstract_eval` value check.
+pub fn check_semaphore_wait_value(dtype: DType) -> Result<(), CoreIrError> {
+    if dtype != DType::Int32 {
+        return Err(value_error("Must wait an int32 value."));
+    }
+    Ok(())
+}
+
+/// Source `_semaphore_signal_abstract_eval` device-id checks.
+pub fn check_semaphore_device_id(dtype: DType) -> Result<(), CoreIrError> {
+    if dtype != DType::Int32 {
+        return Err(value_error(format!(
+            "`device_id`s must be an int32 value, but got {dtype}"
+        )));
+    }
+    Ok(())
+}
