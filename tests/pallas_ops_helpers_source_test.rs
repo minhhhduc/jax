@@ -1332,3 +1332,46 @@ fn pallas_jaxpr_fusion_output_permutation() {
         Vec::<usize>::new()
     );
 }
+
+#[test]
+fn pallas_mosaic_gpu_pipeline_helpers() {
+    use jax::_src::pallas::core::MemorySpace;
+    use jax::_src::pallas::mosaic::pipeline::GridDim;
+    use jax::_src::pallas::mosaic_gpu::pipeline::{
+        compute_registers, downcast_spec, in_smem, inc_grid_by_1, is_index_invariant_boundary,
+    };
+
+    assert_eq!(compute_registers(0, 4).unwrap(), 128);
+    assert_eq!(compute_registers(64, 1).unwrap(), 256);
+    assert_eq!(compute_registers(400, 2).unwrap(), 56);
+    assert_eq!(compute_registers(401, 2).unwrap(), 48);
+    assert!(compute_registers(0, 0).is_err());
+
+    assert!(in_smem(None));
+    assert!(in_smem(Some(MemorySpace::Default)));
+    assert!(!in_smem(Some(MemorySpace::Any)));
+
+    let grid = [GridDim::Static(2), GridDim::Static(3)];
+    assert_eq!(
+        inc_grid_by_1(&[GridDim::Static(1), GridDim::Static(2)], &grid),
+        vec![GridDim::Static(0), GridDim::Static(0)]
+    );
+    assert_eq!(
+        inc_grid_by_1(&[GridDim::Static(0), GridDim::Static(2)], &grid),
+        vec![GridDim::Static(1), GridDim::Static(0)]
+    );
+    assert_eq!(
+        inc_grid_by_1(&[GridDim::Dynamic, GridDim::Static(0)], &grid),
+        vec![GridDim::Dynamic, GridDim::Static(1)]
+    );
+
+    assert!(downcast_spec(true).unwrap_err().to_string().contains("pipeline_mode"));
+    assert!(matches!(
+        downcast_spec(false),
+        Err(jax::_src::core::CoreIrError::UnsupportedProvider { .. })
+    ));
+    assert!(matches!(
+        is_index_invariant_boundary(),
+        jax::_src::core::CoreIrError::UnsupportedProvider { .. }
+    ));
+}
