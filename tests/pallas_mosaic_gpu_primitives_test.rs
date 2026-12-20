@@ -328,3 +328,47 @@ fn barrier_base_index_and_gmem_slice() {
         Err(CoreIrError::UnsupportedProvider { .. })
     ));
 }
+
+#[test]
+fn primitive_integer_boundaries_reject_overflow() {
+    use jax::_src::core::SourceErrorClass;
+    use jax::_src::dtypes::DType;
+    use jax::_src::pallas::mosaic_gpu::primitives::{
+        BarrierTransform, CopyOperand, GmemToSmemOptions, GmemSlicePart,
+        barrier_base_index, copy_gmem_to_smem_checks, split_gmem_slice,
+    };
+
+    let operand = |space, shape: &[usize]| CopyOperand {
+        memory_space: Some(space),
+        dtype: DType::Float32,
+        shape: shape.to_vec(),
+        aval_repr: "Ref".to_owned(),
+    };
+    let src = operand(MemorySpace::Gmem, &[usize::MAX, 2]);
+    let dst = operand(MemorySpace::Smem, &[usize::MAX, 2]);
+    let options = GmemToSmemOptions {
+        partition_axis: Some(0),
+        axis_size: 2,
+        ..Default::default()
+    };
+    let error = source_error(copy_gmem_to_smem_checks(&src, &dst, &options).unwrap_err());
+    assert_eq!(error.class(), SourceErrorClass::OverflowError);
+
+    let error = source_error(
+        barrier_base_index(
+            &[usize::MAX, 2],
+            &[BarrierTransform::Indexer(Vec::new())],
+        )
+        .unwrap_err(),
+    );
+    assert_eq!(error.class(), SourceErrorClass::OverflowError);
+
+    let error = source_error(
+        split_gmem_slice(&[GmemSlicePart::StaticSlice {
+            start: isize::MIN,
+            stop: isize::MAX,
+        }])
+        .unwrap_err(),
+    );
+    assert_eq!(error.class(), SourceErrorClass::OverflowError);
+}
