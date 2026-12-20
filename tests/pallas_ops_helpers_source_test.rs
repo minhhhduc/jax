@@ -1920,3 +1920,61 @@ fn mosaic_gpu_splat_and_strided_layouts() {
     assert_eq!(WGStridedFragLayout::from_shaped_type(&[129], 32), None);
     assert_eq!(WGStridedFragLayout::from_shaped_type(&[256], 0), None);
 }
+
+#[test]
+fn mosaic_gpu_core_barriers_and_tmem() {
+    use jax::_src::core::CoreIrError;
+    use jax::_src::dtypes::DType;
+    use jax::experimental::mosaic::gpu::core::{
+        Barrier, ClusterBarrier, CtaBarrier, TMEM, Union, count_buffer_bytes,
+    };
+
+    fn source_error(error: CoreIrError) -> jax::_src::core::SourceError {
+        match error {
+            CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+
+    let barrier = Barrier::new(2, 3, true).unwrap();
+    assert_eq!(barrier.arrival_count, 2);
+    assert_eq!(barrier.num_barriers, 3);
+    assert!(barrier.orders_tensor_core);
+    assert!(source_error(Barrier::new(0, 1, false).unwrap_err())
+        .message()
+        .contains("Arrival count must be at least 1, but got 0"));
+
+    let cluster = ClusterBarrier {
+        collective_dims: vec![],
+        ..ClusterBarrier::default()
+    };
+    assert_eq!(cluster.arrival_count, 1);
+    assert_eq!(cluster.num_barriers, 1);
+
+    assert!(CtaBarrier::new(64, 1).is_ok());
+    assert!(source_error(CtaBarrier::new(33, 1).unwrap_err())
+        .message()
+        .contains("Arrival count must be a multiple of 32, but got 33"));
+    assert!(source_error(CtaBarrier::new(64, 0).unwrap_err())
+        .message()
+        .contains("Num barriers must be at least 1, but got 0"));
+
+    let tmem = TMEM::new((128, 8), DType::Int32, None, true, Some(2)).unwrap();
+    assert!(tmem.collective);
+    assert_eq!(tmem.packing, Some(2));
+    assert!(source_error(TMEM::new((128, 8), DType::Int32, Some(8), false, Some(1)).unwrap_err())
+        .message()
+        .contains("Cannot specify both layout and packing"));
+    assert!(matches!(
+        TMEM::new((128, 8), DType::Int32, Some(8), false, None),
+        Err(CoreIrError::UnsupportedProvider { .. })
+    ));
+
+    assert_eq!(count_buffer_bytes(&[4, 8], DType::Float32).unwrap(), 128);
+    assert_eq!(count_buffer_bytes(&[2], DType::Bool).unwrap(), 2);
+
+    let union = Union {
+        members: vec![1, 2, 3],
+    };
+    assert_eq!(union.iter().sum::<i32>(), 6);
+}
