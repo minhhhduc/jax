@@ -891,6 +891,51 @@ fn pallas_batch9_test_util_and_gpu_pallas_call() {
 }
 
 #[test]
+fn pallas_mosaic_gpu_call_contracts() {
+    use jax::_src::pallas::core::{BlockDim, BlockSpec, IndexMapFunc};
+    use jax::_src::pallas::mosaic_gpu::{
+        core::DimensionSemantics,
+        pallas_call::{normalize_dimension_semantics, normalize_specs, partition_grid},
+    };
+
+    assert_eq!(
+        normalize_dimension_semantics(&[4, 8], None).unwrap(),
+        vec![DimensionSemantics::Parallel, DimensionSemantics::Parallel]
+    );
+    assert!(normalize_dimension_semantics(
+        &[4, 8],
+        Some(&[DimensionSemantics::Parallel])
+    )
+    .is_err());
+    assert_eq!(
+        partition_grid(
+            &[4, 8, 16],
+            Some(&[
+                DimensionSemantics::Parallel,
+                DimensionSemantics::Sequential,
+                DimensionSemantics::Parallel,
+            ])
+        )
+        .unwrap(),
+        (vec![8], vec![4, 16])
+    );
+
+    let indexed = BlockSpec::empty().with_index_map(IndexMapFunc::new(|_| Ok(vec![])));
+    let normalized = normalize_specs(
+        Some(&[Some(indexed), None]),
+        &[vec![2, 4], vec![8]],
+    )
+    .unwrap();
+    assert_eq!(
+        normalized[0].block_shape,
+        Some(vec![BlockDim::Blocked(2), BlockDim::Blocked(4)])
+    );
+    assert_eq!(normalized[1], BlockSpec::default());
+    assert_eq!(normalize_specs(None, &[vec![1], vec![2]]).unwrap().len(), 2);
+    assert!(normalize_specs(Some(&[None]), &[vec![1], vec![2]]).is_err());
+}
+
+#[test]
 fn pallas_batch10_triton_core_registration_and_primitives() {
     use jax::_src::pallas::triton::{
         core::CompilerParams,
