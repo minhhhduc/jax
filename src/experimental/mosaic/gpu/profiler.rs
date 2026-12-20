@@ -87,7 +87,10 @@ impl ProfilerSpec {
         block: &[usize],
     ) -> Result<usize, CoreIrError> {
         let scope_size = self.trace_scope.scope_size();
-        let block_size: usize = block.iter().product();
+        let block_size = block.iter().try_fold(1usize, |size, &dim| {
+            size.checked_mul(dim)
+                .ok_or_else(|| overflow_error("block size exceeds usize"))
+        })?;
         if !block_size.is_multiple_of(scope_size) {
             return Err(value_error(format!(
                 "Block size is not a multiple of {scope_size}"
