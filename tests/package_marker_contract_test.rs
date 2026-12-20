@@ -16,4 +16,16 @@ fn src_package_markers_keep_rust_facades() {
         "cudnn_fusion"
     );
     let _: fn(f64, f64) -> f64 = jax::_src::third_party::scipy::special::xlogy_f64;
+    assert_eq!(
+        jax::_src::pallas::mosaic::interpret::thread_map::TOP_LEVEL_TOKEN_VALUE,
+        42
+    );
+    assert!(jax::_src::pallas::mosaic_gpu::interpret::gpu_callbacks::is_gmem_memory_space(
+        Some("gmem")
+    ));
+    let _ = jax::_src::scipy::cluster::vq::vq;
+    assert!(std::mem::size_of::<jax::_src::scipy::optimize::minimize::BfgsOptions>() > 0);
+    let _ = jax::_src::scipy::sparse::linalg::cg;
+    assert!(std::mem::size_of::<jax::_src::scipy::spatial::transform::Rotation>() > 0);
+    assert!(std::mem::size_of::<jax::_src::lib::mlir::ir::MlirModule>() > 0);
 }
