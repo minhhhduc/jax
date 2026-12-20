@@ -8,12 +8,16 @@ use jax::experimental::pallas::ops::tpu::paged_attention::util::grouped_query_at
 #[test]
 fn int8_quantize_unquantize_roundtrip() {
     let x = vec![0.0_f32, 1.0, -1.0, 0.5, 2.0, -2.0, 0.0, 1.0];
-    let q = quantize_to_int8(&x, &[2, 4]);
+    let q = quantize_to_int8(&x, &[2, 4]).unwrap();
     assert_eq!(q.scales, vec![1.0, 2.0]);
-    let rt = unquantize_from_int8(&q);
+    let rt = unquantize_from_int8(&q).unwrap();
     for (a, b) in x.iter().zip(rt.iter()) {
         assert!((a - b).abs() < 0.02, "{a} vs {b}");
     }
+    assert!(quantize_to_int8(&x[..7], &[2, 4]).is_err());
+    let mut malformed = q;
+    malformed.scales.clear();
+    assert!(unquantize_from_int8(&malformed).is_err());
 }
 
 #[test]
