@@ -58,6 +58,10 @@ fn cholesky_lower(matrix: &[f64], n: usize) -> Option<Vec<f64>> {
 
 /// LU decomposition with partial pivoting: returns `(lu, perm, sign)` where
 /// `perm[row]` is the original row now occupying `row`.
+///
+/// ponytail: hand-written because `jax.scipy.linalg.lu` accepts rectangular
+/// `[m, n]` and faer 0.24's `partial_piv_lu` is square-only. Use faer's
+/// `PartialPivLu` (through `linalg_adapter`) if rectangular `lu` leaves scope.
 fn lu_decompose(matrix: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<usize>, f64) {
     let mut lu = matrix.to_vec();
     let mut perm: Vec<usize> = (0..m).collect();
@@ -150,41 +154,15 @@ pub fn solve_triangular(
     let data = float_data(matrix);
     let rhs = float_data(rhs_array);
     let columns = rhs_shape[1];
-    let forward = (lower && !transposed) || (!lower && transposed);
-    let mut output = vec![0.0; n * columns];
-    for column in 0..columns {
-        let mut solved = vec![0.0; n];
-        let rows: Vec<usize> = if forward {
-            (0..n).collect()
-        } else {
-            (0..n).rev().collect()
-        };
-        for &row in &rows {
-            let mut sum = rhs[row * columns + column];
-            let neighbours: Vec<usize> = if forward {
-                (0..row).collect()
-            } else {
-                (row + 1..n).collect()
-            };
-            for k in neighbours {
-                let coefficient = if transposed {
-                    data[k * n + row]
-                } else {
-                    data[row * n + k]
-                };
-                sum -= coefficient * solved[k];
-            }
-            let diagonal = if unit_diagonal {
-                1.0
-            } else {
-                data[row * n + row]
-            };
-            solved[row] = sum / diagonal;
-        }
-        for row in 0..n {
-            output[row * columns + column] = solved[row];
-        }
-    }
+    let output = linalg_adapter::solve_triangular(
+        &data,
+        n,
+        &rhs,
+        columns,
+        lower,
+        transposed,
+        unit_diagonal,
+    );
     Ok(build(output, &[n, columns], rhs_array.dtype()))
 }
 
@@ -434,40 +412,15 @@ pub fn eigh(
                 }
                 let l = cholesky_lower(&b_matrix, n)
                     .ok_or_else(|| value_error("eigh: b must be positive definite"))?;
-                // C = L^-1 A L^-T, solved column by column.
-                let mut temp = vec![0.0; n * n];
-                for column in 0..n {
-                    let rhs: Vec<f64> = (0..n).map(|row| symmetric[row * n + column]).collect();
-                    let solved = solve_lower(&l, n, &rhs);
-                    for row in 0..n {
-                        temp[row * n + column] = solved[row];
-                    }
-                }
-                let mut c_matrix = vec![0.0; n * n];
-                for row in 0..n {
-                    let rhs: Vec<f64> = (0..n).map(|column| temp[row * n + column]).collect();
-                    let solved = solve_lower(&l, n, &rhs);
-                    for column in 0..n {
-                        c_matrix[row * n + column] = solved[column];
-                    }
-                }
+                // C = L^-1 A L^-T.
+                let temp = linalg_adapter::solve_triangular(&l, n, &symmetric, n, true, false, false);
+                let temp_t = linalg_adapter::transpose_row_major(&temp, n, n);
+                let c_t = linalg_adapter::solve_triangular(&l, n, &temp_t, n, true, false, false);
+                let c_matrix = linalg_adapter::transpose_row_major(&c_t, n, n);
                 let (values, vectors_c) = symmetric_eigen(&c_matrix, n);
-                // v = L^-T v_c, i.e. solve L^T x = v_c per column.
-                let mut vectors = vec![0.0; n * n];
-                for column in 0..n {
-                    let rhs: Vec<f64> = (0..n).map(|row| vectors_c[row * n + column]).collect();
-                    let mut solved = vec![0.0; n];
-                    for row in (0..n).rev() {
-                        let mut sum = rhs[row];
-                        for k in row + 1..n {
-                            sum -= l[k * n + row] * solved[k];
-                        }
-                        solved[row] = sum / l[row * n + row];
-                    }
-                    for row in 0..n {
-                        vectors[row * n + column] = solved[row];
-                    }
-                }
+                // v = L^-T v_c.
+                let vectors =
+                    linalg_adapter::solve_triangular(&l, n, &vectors_c, n, true, true, false);
                 (values, vectors)
             }
         };
@@ -486,17 +439,6 @@ pub fn eigh(
     Ok((w, Some(build(eigenvectors, &v_shape, matrix.dtype()))))
 }
 
-fn solve_lower(lower: &[f64], n: usize, rhs: &[f64]) -> Vec<f64> {
-    let mut x = vec![0.0; n];
-    for row in 0..n {
-        let mut sum = rhs[row];
-        for k in 0..row {
-            sum -= lower[row * n + k] * x[k];
-        }
-        x[row] = sum / lower[row * n + row];
-    }
-    x
-}
 
 /// `jax.scipy.linalg.qr` (Householder reflections).
 ///
@@ -603,11 +545,7 @@ fn matmul_flat(left: &[f64], right: &[f64], m: usize, k: usize, n: usize) -> Vec
 }
 
 fn identity(n: usize) -> Vec<f64> {
-    let mut out = vec![0.0; n * n];
-    for index in 0..n {
-        out[index * n + index] = 1.0;
-    }
-    out
+    linalg_adapter::identity_row_major(n)
 }
 
 fn add_scaled(left: &[f64], right: &[f64], scale: f64) -> Vec<f64> {
@@ -770,13 +708,7 @@ pub fn frobenius_norm(matrix: &[f64]) -> f64 {
 
 /// Outer product of 1-D slices `a` and `b`, returning row-major `[a.len(), b.len()]`.
 pub fn outer(a: &[f64], b: &[f64]) -> Vec<f64> {
-    let mut out = Vec::with_capacity(a.len() * b.len());
-    for &ai in a {
-        for &bj in b {
-            out.push(ai * bj);
-        }
-    }
-    out
+    linalg_adapter::matmul(a, a.len(), 1, b, b.len())
 }
 
 /// Kronecker product of row-major 2-D matrices `a` (`[ma, na]`) and `b` (`[mb, nb]`).
@@ -791,19 +723,7 @@ pub fn kron(
     if a.len() != ma * na || b.len() != mb * nb {
         return Err(value_error("kron buffer length does not match shape"));
     }
-    let out_cols = na * nb;
-    let mut out = vec![0.0; ma * mb * out_cols];
-    for ia in 0..ma {
-        for ja in 0..na {
-            let av = a[ia * na + ja];
-            for ib in 0..mb {
-                for jb in 0..nb {
-                    out[(ia * mb + ib) * out_cols + (ja * nb + jb)] = av * b[ib * nb + jb];
-                }
-            }
-        }
-    }
-    Ok(out)
+    Ok(linalg_adapter::kron_row_major(a, ma, na, b, mb, nb))
 }
 
 /// Solves `A x = b` for symmetric positive-definite row-major `[n, n]` matrix `A`
