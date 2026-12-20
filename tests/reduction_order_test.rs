@@ -245,3 +245,9 @@ fn reduction_order_contract_surface_preserves_aliases() {
     assert_eq!(lane.pad, None);
     assert!(is_leaf_order(&Order::Reduction(ReductionOrder::Linear)));
 }
+
+#[test]
+fn lax_reduction_order_namespace_reexports_the_core_contract() {
+    let order = jax::_src::lax::_reduction_order::normalize_order(name("linear")).unwrap();
+    assert_eq!(order, Order::Reduction(ReductionOrder::Linear));
+}
