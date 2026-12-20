@@ -161,3 +161,56 @@ fn ref_group_size_aligns_and_validates() {
     assert_eq!(align_to(1024, 1024), 1024);
     assert_eq!(align_to(0, 7), 0);
 }
+
+#[test]
+fn ref_union_unions_smem_groups() {
+    use jax::_src::pallas::mosaic_gpu::core::{GPURefSpec, new_ref_union};
+
+    let float_group = vec![
+        GPURefSpec {
+            shape: vec![4],
+            dtype: DType::Float32,
+            memory_space: MemorySpace::Smem,
+        },
+        GPURefSpec {
+            shape: vec![8],
+            dtype: DType::Int8,
+            memory_space: MemorySpace::Smem,
+        },
+    ];
+    // 16 byte-aligned starts + 8 bytes for the second ref.
+    let int_group = vec![GPURefSpec {
+        shape: vec![3],
+        dtype: DType::Int8,
+        memory_space: MemorySpace::Smem,
+    }];
+    let union = new_ref_union(&[float_group, int_group]).unwrap();
+    assert_eq!(union.shape, vec![SMEM_ALIGNMENT + 8]);
+    assert_eq!(union.dtype, DType::Int8);
+    assert_eq!(union.memory_space, MemorySpace::Smem);
+    assert_eq!(union.collective, None);
+    assert_eq!(union.refs.len(), 2);
+
+    let tmem = vec![GPURefSpec {
+        shape: vec![128, 8],
+        dtype: DType::Int32,
+        memory_space: MemorySpace::Tmem,
+    }];
+    assert!(matches!(
+        new_ref_union(&[tmem.clone()]),
+        Err(CoreIrError::UnsupportedProvider { .. })
+    ));
+
+    let smem = vec![GPURefSpec {
+        shape: vec![4],
+        dtype: DType::Float32,
+        memory_space: MemorySpace::Smem,
+    }];
+    assert!(source_error(new_ref_union(&[smem, tmem]).unwrap_err())
+        .message()
+        .contains("All aliased Refs must have the same memory space (SMEM or TMEM). Got [smem, tmem]."));
+
+    assert!(source_error(new_ref_union(&[]).unwrap_err())
+        .message()
+        .contains("RefUnion requires at least one aliased reference"));
+}
