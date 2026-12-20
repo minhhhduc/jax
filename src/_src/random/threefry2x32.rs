@@ -22,3 +22,15 @@ pub fn threefry_2x32(key: [u32; 2], count: [u32; 2]) -> [u32; 2] {
     }
     [x0, x1]
 }
+
+/// Source `_make_rotate_left(uint32)`: `x << d | x >> (32 - d)`.
+pub fn rotate_left(x: u32, d: u32) -> u32 {
+    x.rotate_left(d % 32)
+}
+
+/// Source `apply_round`: one Threefry round on a key/counter pair.
+pub fn apply_round(v: [u32; 2], rot: u32) -> [u32; 2] {
+    let v0 = v[0].wrapping_add(v[1]);
+    let v1 = rotate_left(v[1], rot) ^ v0;
+    [v0, v1]
+}
