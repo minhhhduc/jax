@@ -7,6 +7,10 @@ fn value_error(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
 }
 
+fn overflow_error(msg: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, msg))
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ScalarSubcoreMesh {
     pub axis_name: String,
@@ -101,8 +105,11 @@ pub fn supported_shapes(
     if packing_factor == 1 {
         return Ok(vec![vec![num_lanes]]);
     }
+    let packed_lanes = num_lanes
+        .checked_mul(packing_factor)
+        .ok_or_else(|| overflow_error("SparseCore shape exceeds host limits"))?;
     Ok(vec![
-        vec![num_lanes * packing_factor],
+        vec![packed_lanes],
         vec![packing_factor, num_lanes],
     ])
 }
