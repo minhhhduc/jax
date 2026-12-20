@@ -2723,3 +2723,9 @@ fn pallas_fuser_fusible_payload() {
         CoreIrError::UnsupportedProvider { .. }
     ));
 }
+
+#[test]
+fn pallas_package_markers_expose_mosaic_namespace() {
+    let _ = std::any::type_name::<jax::_src::pallas::mosaic::TpuCompilerParams>();
+    let _ = std::any::type_name::<jax::_src::pallas::core::GridMapping>();
+}
