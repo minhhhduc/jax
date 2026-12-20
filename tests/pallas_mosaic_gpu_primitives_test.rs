@@ -145,3 +145,38 @@ fn copy_abstract_checks() {
         .message()
         .contains("Dim 1 is partitioned over an axis of size 2."));
 }
+
+#[test]
+fn copy_barrier_and_debug_effects() {
+    use jax::_src::debugging::{
+        DebugEffect, OrderedDebugEffect, debug_effect, registered_debug_effect_sets,
+    };
+    use jax::_src::pallas::mosaic_gpu::core::memory_effect;
+    use jax::_src::pallas::mosaic_gpu::primitives::{
+        barrier_effects, barrier_test_abstract_value, copy_effects, print_layout_effects,
+    };
+    use jax::_src::state::types::{ReadEffect, WriteEffect};
+
+    let copies = copy_effects();
+    assert!(copies.contains(ReadEffect::new(0)));
+    assert!(copies.contains(WriteEffect::new(1)));
+    assert!(!copies.contains(WriteEffect::new(0)));
+
+    let barriers = barrier_effects();
+    assert!(barriers.contains(memory_effect()));
+
+    let printed = print_layout_effects();
+    assert!(printed.contains(debug_effect()));
+
+    let test_aval = barrier_test_abstract_value();
+    let comparison = test_aval.comparison().expect("shaped aval");
+    assert!(comparison.shape.is_empty());
+    assert_eq!(comparison.dtype, jax::_src::dtypes::DType::Bool);
+
+    let sets = registered_debug_effect_sets();
+    assert!(sets[0].contains(&OrderedDebugEffect));
+    assert!(sets[1].contains(&DebugEffect));
+    assert!(sets[2].contains(&OrderedDebugEffect));
+    assert!(sets[3].contains(&DebugEffect));
+    assert!(sets[4].contains(&DebugEffect));
+}

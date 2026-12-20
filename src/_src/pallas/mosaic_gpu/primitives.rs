@@ -269,3 +269,43 @@ pub fn copy_gmem_to_smem_checks(
     }
     Ok(())
 }
+
+/// Effects of the copy primitives: read the source ref, write the destination.
+pub fn copy_effects() -> crate::_src::effects::Effects {
+    use crate::_src::state::types::{ReadEffect, WriteEffect};
+    let mut effects = crate::_src::effects::Effects::new();
+    effects.insert(ReadEffect::new(0));
+    effects.insert(WriteEffect::new(1));
+    effects
+}
+
+/// Source `_barrier_arrive_abstract_eval` checks.
+pub fn barrier_arrive_checks(
+    memory_space: Option<MemorySpace>,
+    aval_repr: &str,
+) -> Result<(), CoreIrError> {
+    check_barrier_ref(memory_space, aval_repr)
+}
+
+/// Source barrier arrive/arrive-and-wait effects.
+pub fn barrier_effects() -> crate::_src::effects::Effects {
+    let mut effects = crate::_src::effects::Effects::new();
+    effects.insert(crate::_src::pallas::mosaic_gpu::core::memory_effect());
+    effects
+}
+
+/// Source `_barrier_test_abstract_eval` output aval (a scalar bool).
+pub fn barrier_test_abstract_value() -> crate::_src::core::AbstractValueRef {
+    crate::_src::core::AbstractValueRef::new(crate::_src::core::ShapedArray::new(
+        Vec::new(),
+        crate::_src::dtypes::DType::Bool,
+        false,
+    ))
+}
+
+/// Source `_print_layout_abstract_eval` effects.
+pub fn print_layout_effects() -> crate::_src::effects::Effects {
+    let mut effects = crate::_src::effects::Effects::new();
+    effects.insert(crate::_src::debugging::debug_effect());
+    effects
+}
