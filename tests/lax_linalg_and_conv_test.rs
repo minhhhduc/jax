@@ -16,7 +16,10 @@ fn lax_conv_window_and_parallel_helpers() {
         vec![(0, 0)]
     );
 
-    assert!(parallel::validate_axis_index_groups(4, &[vec![0, 1], vec![2, 3]]).is_ok());
-    assert!(parallel::validate_axis_index_groups(4, &[vec![0, 0]]).is_err());
-    assert!(parallel::validate_axis_index_groups(4, &[vec![0, 4]]).is_err());
+    assert!(parallel::validate_reduce_axis_index_groups(None).is_ok());
+    assert!(
+        parallel::validate_reduce_axis_index_groups(Some(&[vec![0, 1], vec![2, 3]])).is_ok()
+    );
+    assert!(parallel::validate_reduce_axis_index_groups(Some(&[vec![0, 0]])).is_err());
+    assert!(parallel::validate_reduce_axis_index_groups(Some(&[vec![0, 2]])).is_err());
 }
