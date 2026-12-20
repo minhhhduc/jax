@@ -42,3 +42,37 @@ pub fn ptx_constraint(ty: PtxValueType) -> Result<&'static str, CoreIrError> {
         ))),
     }
 }
+
+/// The `jaxlib.mosaic.dialect.gpu.AddressSpace` variants this port models.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum GpuAddressSpace {
+    /// Source `gpu.AddressSpace.Global`.
+    Global,
+    /// Source `gpu.AddressSpace.Workgroup`.
+    Workgroup,
+}
+
+impl GpuAddressSpace {
+    /// Source `gpu_address_space_to_nvptx` (the two supported variants).
+    pub const fn to_nvptx(self) -> usize {
+        match self {
+            Self::Global => 1,
+            Self::Workgroup => 3,
+        }
+    }
+}
+
+/// Source `WORKGROUP_NVPTX_ADDRESS_SPACE`.
+pub const WORKGROUP_NVPTX_ADDRESS_SPACE: usize = GpuAddressSpace::Workgroup.to_nvptx();
+
+/// Source `get_contiguous_strides`: row-major strides for `xs`.
+pub fn get_contiguous_strides(xs: &[usize]) -> Vec<usize> {
+    let mut strides = Vec::with_capacity(xs.len());
+    let mut stride = 1usize;
+    for &dim in xs.iter().rev() {
+        strides.push(stride);
+        stride *= dim;
+    }
+    strides.reverse();
+    strides
+}

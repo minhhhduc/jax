@@ -2323,3 +2323,16 @@ fn mosaic_gpu_profiler_spec() {
     assert_eq!(explicit.dump_path, "/tmp/trace");
     assert!(explicit.bounds_check);
 }
+
+#[test]
+fn mosaic_gpu_utils_pure() {
+    use jax::experimental::mosaic::gpu::utils::{
+        GpuAddressSpace, WORKGROUP_NVPTX_ADDRESS_SPACE, get_contiguous_strides,
+    };
+
+    assert_eq!(get_contiguous_strides(&[2, 3, 4]), vec![12, 4, 1]);
+    assert_eq!(get_contiguous_strides(&[7]), vec![1]);
+    assert!(get_contiguous_strides(&[]).is_empty());
+    assert_eq!(GpuAddressSpace::Global.to_nvptx(), 1);
+    assert_eq!(WORKGROUP_NVPTX_ADDRESS_SPACE, 3);
+}
