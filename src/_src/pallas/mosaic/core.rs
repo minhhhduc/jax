@@ -537,3 +537,173 @@ impl TensorCoreMesh {
         Ok(true)
     }
 }
+
+/// Source `CompilerParams`: Mosaic TPU compiler parameters.
+#[derive(Clone, Debug, PartialEq)]
+pub struct CompilerParams {
+    /// Per-grid-dimension execution semantics.
+    pub dimension_semantics: Option<Vec<GridDimensionSemantics>>,
+    /// Whether input fusion is allowed per argument.
+    pub allow_input_fusion: Option<Vec<bool>>,
+    /// VMEM limit override.
+    pub vmem_limit_bytes: Option<u64>,
+    /// Barrier semaphore selector.
+    pub collective_id: Option<usize>,
+    /// Whether the kernel has side effects.
+    pub has_side_effects: HasSideEffects,
+    /// Command-line flags for the kernel.
+    pub flags: Option<std::collections::BTreeMap<String, FlagValue>>,
+    /// Mosaic internal scratch size.
+    pub internal_scratch_in_bytes: Option<u64>,
+    /// Kernel body serialization format.
+    pub serialization_format: u64,
+    /// Disable bounds checks.
+    pub disable_bounds_checks: bool,
+    /// Disable semaphore checks.
+    pub disable_semaphore_checks: bool,
+    /// Skip the default device barrier.
+    pub skip_device_barrier: bool,
+    /// Allow `collective_id` without a custom barrier.
+    pub allow_collective_id_without_custom_barrier: bool,
+    /// Shape-invariant numerics.
+    pub shape_invariant_numerics: bool,
+    /// Use TensorCore tiling on SparseCore.
+    pub use_tc_tiling_on_sc: Option<bool>,
+    /// Run vector layout inference passes.
+    pub needs_layout_passes: bool,
+    /// Fuse a transposed LHS in matmul.
+    pub fuse_transposed_lhs_in_matmul: bool,
+    /// SparseCore optimization level.
+    pub opt_level: Option<crate::_src::tpu_custom_call::OptLevel>,
+}
+
+/// Source `has_side_effects` argument: a bool or a `SideEffectType`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HasSideEffects {
+    /// A plain bool.
+    Bool(bool),
+    /// An explicit side-effect type.
+    SideEffectType(SideEffectType),
+}
+
+impl Default for CompilerParams {
+    fn default() -> Self {
+        Self {
+            dimension_semantics: None,
+            allow_input_fusion: None,
+            vmem_limit_bytes: None,
+            collective_id: None,
+            has_side_effects: HasSideEffects::Bool(false),
+            flags: None,
+            internal_scratch_in_bytes: None,
+            serialization_format: 1,
+            disable_bounds_checks: false,
+            disable_semaphore_checks: false,
+            skip_device_barrier: false,
+            allow_collective_id_without_custom_barrier: false,
+            shape_invariant_numerics: true,
+            use_tc_tiling_on_sc: None,
+            needs_layout_passes: true,
+            fuse_transposed_lhs_in_matmul: false,
+            opt_level: None,
+        }
+    }
+}
+
+impl CompilerParams {
+    /// Source `replace` (a fresh value with the provided overrides).
+    pub fn replace(mut self, overrides: CompilerParamsOverride) -> Self {
+        if let Some(value) = overrides.dimension_semantics {
+            self.dimension_semantics = value;
+        }
+        if let Some(value) = overrides.allow_input_fusion {
+            self.allow_input_fusion = value;
+        }
+        if let Some(value) = overrides.vmem_limit_bytes {
+            self.vmem_limit_bytes = value;
+        }
+        if let Some(value) = overrides.collective_id {
+            self.collective_id = value;
+        }
+        if let Some(value) = overrides.has_side_effects {
+            self.has_side_effects = value;
+        }
+        if let Some(value) = overrides.flags {
+            self.flags = value;
+        }
+        if let Some(value) = overrides.internal_scratch_in_bytes {
+            self.internal_scratch_in_bytes = value;
+        }
+        if let Some(value) = overrides.serialization_format {
+            self.serialization_format = value;
+        }
+        if let Some(value) = overrides.disable_bounds_checks {
+            self.disable_bounds_checks = value;
+        }
+        if let Some(value) = overrides.disable_semaphore_checks {
+            self.disable_semaphore_checks = value;
+        }
+        if let Some(value) = overrides.skip_device_barrier {
+            self.skip_device_barrier = value;
+        }
+        if let Some(value) = overrides.allow_collective_id_without_custom_barrier {
+            self.allow_collective_id_without_custom_barrier = value;
+        }
+        if let Some(value) = overrides.shape_invariant_numerics {
+            self.shape_invariant_numerics = value;
+        }
+        if let Some(value) = overrides.use_tc_tiling_on_sc {
+            self.use_tc_tiling_on_sc = value.inner;
+        }
+        if let Some(value) = overrides.needs_layout_passes {
+            self.needs_layout_passes = value;
+        }
+        if let Some(value) = overrides.fuse_transposed_lhs_in_matmul {
+            self.fuse_transposed_lhs_in_matmul = value;
+        }
+        if let Some(value) = overrides.opt_level {
+            self.opt_level = value.inner;
+        }
+        self
+    }
+}
+
+/// Explicitly-set field overrides for [`CompilerParams::replace`].
+#[derive(Clone, Debug, Default, PartialEq)]
+pub struct CompilerParamsOverride {
+    pub dimension_semantics: Option<Option<Vec<GridDimensionSemantics>>>,
+    pub allow_input_fusion: Option<Option<Vec<bool>>>,
+    pub vmem_limit_bytes: Option<Option<u64>>,
+    pub collective_id: Option<Option<usize>>,
+    pub has_side_effects: Option<HasSideEffects>,
+    pub flags: Option<Option<std::collections::BTreeMap<String, FlagValue>>>,
+    pub internal_scratch_in_bytes: Option<Option<u64>>,
+    pub serialization_format: Option<u64>,
+    pub disable_bounds_checks: Option<bool>,
+    pub disable_semaphore_checks: Option<bool>,
+    pub skip_device_barrier: Option<bool>,
+    pub allow_collective_id_without_custom_barrier: Option<bool>,
+    pub shape_invariant_numerics: Option<bool>,
+    pub use_tc_tiling_on_sc: Option<Nullable<bool>>,
+    pub needs_layout_passes: Option<bool>,
+    pub fuse_transposed_lhs_in_matmul: Option<bool>,
+    pub opt_level: Option<Nullable<crate::_src::tpu_custom_call::OptLevel>>,
+}
+
+/// An explicitly-set optional value (including an explicit `None`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Nullable<T> {
+    /// The value.
+    pub inner: Option<T>,
+}
+
+/// A Mosaic compiler flag value (`bool | int | float`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum FlagValue {
+    /// A boolean flag.
+    Bool(bool),
+    /// An integer flag.
+    Int(i64),
+    /// A floating-point flag.
+    Float(f64),
+}

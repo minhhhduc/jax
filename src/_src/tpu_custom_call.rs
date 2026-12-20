@@ -16,3 +16,34 @@ impl Default for TpuCustomCallOptions {
         }
     }
 }
+
+/// Source `OptLevel`: optimization levels for TPU custom calls.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum OptLevel {
+    /// No optimization.
+    O0,
+    /// Basic optimization.
+    O1,
+    /// Default optimization.
+    O2,
+    /// Aggressive optimization.
+    O3,
+}
+
+impl OptLevel {
+    /// The source enum value.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::O0 => "O0",
+            Self::O1 => "O1",
+            Self::O2 => "O2",
+            Self::O3 => "O3",
+        }
+    }
+}
+
+impl std::fmt::Display for OptLevel {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        formatter.write_str(self.as_str())
+    }
+}
