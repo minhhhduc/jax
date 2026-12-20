@@ -39,6 +39,20 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     ))
 }
 
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    crate::_src::core::CoreIrError::Source(crate::_src::core::SourceError::new(
+        crate::_src::core::SourceErrorClass::OverflowError,
+        message,
+    ))
+}
+
+fn zero_division_error(message: impl Into<String>) -> CoreIrError {
+    crate::_src::core::CoreIrError::Source(crate::_src::core::SourceError::new(
+        crate::_src::core::SourceErrorClass::ZeroDivisionError,
+        message,
+    ))
+}
+
 fn gpu_space_name(space: MemorySpace) -> &'static str {
     match space {
         MemorySpace::Gmem => "GMEM",
@@ -281,12 +295,13 @@ pub fn copy_gmem_to_smem_checks(
         .enumerate()
         .map(|(index, &dim)| {
             if Some(index) == options.partition_axis {
-                dim * axis_size
+                dim.checked_mul(axis_size)
             } else {
-                dim
+                Some(dim)
             }
         })
-        .collect();
+        .collect::<Option<Vec<_>>>()
+        .ok_or_else(|| overflow_error("copy source shape overflows usize"))?;
     if src.shape != expected_src_shape {
         let partitioned_desc = match options.partition_axis {
             Some(axis) => format!("Dim {axis} is partitioned over an axis of size {axis_size}."),
@@ -513,10 +528,23 @@ pub fn barrier_base_index(
     if transforms.is_empty() {
         return Ok(None);
     }
-    let mut strides: Vec<isize> = crate::_src::pallas::utils::strides_from_shape(shape)
-        .into_iter()
-        .map(|stride| stride as isize)
-        .collect();
+    let mut size = 1usize;
+    for &dimension in shape {
+        size = size
+            .checked_mul(dimension)
+            .ok_or_else(|| overflow_error("barrier reference shape overflows usize"))?;
+    }
+    let mut strides = Vec::with_capacity(shape.len());
+    for &dimension in shape {
+        if dimension == 0 {
+            return Err(zero_division_error("integer division or modulo by zero"));
+        }
+        size /= dimension;
+        strides.push(
+            isize::try_from(size)
+                .map_err(|_| overflow_error("barrier reference stride overflows isize"))?,
+        );
+    }
     let mut base_index: Option<isize> = None;
     for transform in transforms {
         let BarrierTransform::Indexer(indices) = transform else {
@@ -550,9 +578,13 @@ pub fn barrier_base_index(
                     *value
                 }
             };
-            let contribution = value * stride;
+            let contribution = value
+                .checked_mul(*stride)
+                .ok_or_else(|| overflow_error("barrier base index overflows isize"))?;
             base_index = Some(match base_index {
-                Some(current) => current + contribution,
+                Some(current) => current
+                    .checked_add(contribution)
+                    .ok_or_else(|| overflow_error("barrier base index overflows isize"))?,
                 None => contribution,
             });
         }
@@ -582,7 +614,10 @@ pub fn split_gmem_slice(parts: &[GmemSlicePart]) -> Result<(Vec<isize>, Vec<isiz
         match part {
             GmemSlicePart::StaticSlice { start, stop } => {
                 indices.push(*start);
-                lengths.push(stop - start);
+                lengths.push(
+                    stop.checked_sub(*start)
+                        .ok_or_else(|| overflow_error("GMEM slice length overflows isize"))?,
+                );
             }
             GmemSlicePart::Ir(_name) => {
                 return Err(CoreIrError::UnsupportedProvider {
