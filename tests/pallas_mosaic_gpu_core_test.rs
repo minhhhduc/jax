@@ -216,3 +216,176 @@ fn ref_union_unions_smem_groups() {
         .message()
         .contains("RefUnion requires at least one aliased reference"));
 }
+
+#[test]
+fn swizzle_and_batch_transforms() {
+
+    use jax::_src::core::{AbstractValueRef, ShapedArray};
+    use jax::_src::pallas::mosaic_gpu::core::{
+        CollapseLeadingBatchDimensionsTransform, ExpandLeadingBatchDimensionsTransform,
+        IdentityTransform, SwizzleTransform,
+    };
+    use jax::_src::state::types::{ReshapeTransform, Transform, TransposeTransform};
+
+    fn aval(shape: &[usize]) -> AbstractValueRef {
+        AbstractValueRef::new(ShapedArray::new(
+            shape
+                .iter()
+                .map(|&dim| num_bigint::BigInt::from(dim))
+                .collect(),
+            DType::Float32,
+            false,
+        ))
+    }
+    fn shape_of(value: &AbstractValueRef) -> Vec<num_bigint::BigInt> {
+        value.comparison().expect("shaped aval").shape
+    }
+
+    assert!(source_error(SwizzleTransform::new(48).unwrap_err())
+        .message()
+        .contains("Swizzle 48 is not supported. Only 32, 64 and 128 are accepted."));
+    let swizzle = SwizzleTransform::new(32).unwrap();
+    assert_eq!(SwizzleTransform::swizzle_elems(32, DType::Float32).unwrap(), 8);
+    assert!(swizzle.transform_type(&aval(&[4, 8])).is_ok());
+    assert!(source_error(swizzle.transform_type(&aval(&[4, 7])).unwrap_err())
+        .message()
+        .contains("requires the trailing dimension to be of size 8"));
+
+    use jax::_src::state::types::Transform as _;
+    assert!(swizzle.undo(&aval(&[8])).is_ok());
+    let unswizzle = unswizzle_of(&swizzle);
+    assert!(unswizzle
+        .commute_transpose(&TransposeTransform {
+            permutation: vec![0, 1]
+        })
+        .is_ok());
+    assert!(source_error(
+        unswizzle
+            .commute_transpose(&TransposeTransform {
+                permutation: vec![1, 0]
+            })
+            .unwrap_err()
+    )
+    .message()
+    .contains("Can't transpose the swizzled dimension."));
+    assert!(unswizzle
+        .commute_reshape(
+            &aval(&[4, 8]),
+            &ReshapeTransform {
+                shape: vec![
+                    num_bigint::BigInt::from(4),
+                    num_bigint::BigInt::from(8)
+                ]
+            }
+        )
+        .is_ok());
+    assert!(source_error(
+        unswizzle
+            .commute_reshape(
+                &aval(&[4, 7]),
+                &ReshapeTransform {
+                    shape: vec![num_bigint::BigInt::from(4)]
+                }
+            )
+            .unwrap_err()
+    )
+    .message()
+    .contains("not divisible by swizzle elements 8"));
+
+    let collapsed = CollapseLeadingBatchDimensionsTransform
+        .transform_type(&aval(&[2, 3, 4, 8]))
+        .unwrap();
+    assert_eq!(
+        shape_of(&collapsed),
+        vec![4, 48].into_iter().map(num_bigint::BigInt::from).collect::<Vec<_>>()
+    );
+    assert!(source_error(
+        CollapseLeadingBatchDimensionsTransform
+            .transform_type(&aval(&[4]))
+            .unwrap_err()
+    )
+    .message()
+    .contains("Unsupported ndim: 1"));
+    let undo = CollapseLeadingBatchDimensionsTransform
+        .undo(&aval(&[2, 3, 4, 8]))
+        .unwrap();
+    assert_eq!(
+        shape_of(&undo.transform_type(&aval(&[4, 48])).unwrap()),
+        vec![2, 3, 4, 8]
+            .into_iter()
+            .map(num_bigint::BigInt::from)
+            .collect::<Vec<_>>()
+    );
+    let expand = ExpandLeadingBatchDimensionsTransform {
+        batch_shape: vec![2, 3],
+    };
+    assert_eq!(
+        shape_of(&expand.transform_type(&aval(&[4, 48])).unwrap()),
+        vec![2, 3, 4, 8]
+            .into_iter()
+            .map(num_bigint::BigInt::from)
+            .collect::<Vec<_>>()
+    );
+    assert!(source_error(expand.transform_type(&aval(&[4, 47])).unwrap_err())
+        .message()
+        .contains("must be divisible by batch_size 6"));
+    assert!(source_error(expand.transform_type(&aval(&[4, 8, 2])).unwrap_err())
+        .message()
+        .contains("Unsupported shape"));
+
+    let identity = IdentityTransform;
+    assert!(identity.transform_type(&aval(&[4])).is_ok());
+    assert!(identity.undo(&aval(&[4])).is_ok());
+}
+
+
+#[test]
+fn barriers_and_gpu_block_spec_validation() {
+    use jax::_src::pallas::mosaic_gpu::core::{
+        Barrier, ClusterBarrier, validate_gpu_block_spec,
+    };
+
+    let barrier = Barrier::new(2, vec![3], true).unwrap();
+    assert_eq!(barrier.num_arrivals, 2);
+    assert_eq!(barrier.num_barriers, vec![3]);
+    assert!(barrier.orders_tensor_core);
+    assert!(source_error(Barrier::new(0, vec![], false).unwrap_err())
+        .message()
+        .contains("Num arrivals must be at least 1, but got 0"));
+    assert!(source_error(barrier.get_array_aval())
+        .message()
+        .contains("Barriers are not arrays"));
+    assert!(matches!(
+        barrier.get_ref_aval(),
+        CoreIrError::UnsupportedProvider { .. }
+    ));
+
+    let cluster = ClusterBarrier::new(
+        vec![vec!["x".to_owned()]],
+        vec![2],
+        1,
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(cluster.collective_axes, vec![vec!["x".to_owned()]]);
+    assert!(source_error(cluster.get_array_aval())
+        .message()
+        .contains("Cluster barriers are not arrays"));
+    assert!(source_error(ClusterBarrier::new(vec![], vec![], 0, false, false).unwrap_err())
+        .message()
+        .contains("Num arrivals must be at least 1"));
+
+    assert!(source_error(validate_gpu_block_spec(true, 0).unwrap_err())
+        .message()
+        .contains("collective_axes is not supported in pallas_call."));
+    assert!(validate_gpu_block_spec(false, 1).is_err());
+    assert!(validate_gpu_block_spec(false, 0).is_ok());
+}
+fn unswizzle_of(
+    swizzle: &jax::_src::pallas::mosaic_gpu::core::SwizzleTransform,
+) -> jax::_src::pallas::mosaic_gpu::core::UnswizzleRef {
+    jax::_src::pallas::mosaic_gpu::core::UnswizzleRef {
+        swizzle: swizzle.swizzle,
+    }
+}
