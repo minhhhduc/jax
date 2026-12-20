@@ -1,7 +1,8 @@
 //! Source translation of `jax/_src/pallas/mosaic/pipeline.py` (slice calculations).
 
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
-use crate::_src::pallas::core::{BlockDim, BlockSpec};
+use crate::_src::pallas::core::{BlockDim, BlockSpec, MemorySpace as PallasMemorySpace};
+use crate::_src::tpu_info::Tiling;
 use crate::_src::pallas::mosaic::core::{
     CoreType, MemorySpace, MemorySpaceValue, memory_space_to_tpu_memory_space,
 };
@@ -661,4 +662,302 @@ pub fn to_window_slice(dma_slice: &[DynamicSlice], block_shape: &[BlockDim]) -> 
             size: slice.size,
         })
         .collect()
+}
+
+// ---------------------------------------------------------------------------
+// BufferedRef
+// ---------------------------------------------------------------------------
+
+/// The computed, allocation-free part of `BufferedRef.create`.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct BufferedRefPlan {
+    /// Whether the buffer aliases the source ref (no pipeline slots).
+    pub aliases_source: bool,
+    /// Input slots.
+    pub in_buffer_count: usize,
+    /// Output slots.
+    pub out_buffer_count: usize,
+    /// Pipeline grid rank (set only for lookahead buffers).
+    pub grid_rank: Option<usize>,
+    /// Shape of the allocated window buffer, when one is needed.
+    pub window_shape: Option<Vec<usize>>,
+    /// Whether input semaphores are needed.
+    pub needs_input_semaphores: bool,
+    /// Whether output semaphores are needed.
+    pub needs_output_semaphores: bool,
+    /// The assumed tiling.
+    pub tiling: Option<Tiling>,
+    /// Whether the window covers the whole array.
+    pub is_trivial_windowing: bool,
+    /// Number of prefetched slots.
+    pub prefetched_count: usize,
+}
+
+/// Source `BufferedRef.create` without the ref/semaphore allocations.
+#[allow(clippy::too_many_arguments)]
+pub fn plan_buffered_ref(
+    spec: &BlockSpec,
+    ty_shape: &[usize],
+    buffer_type: BufferType,
+    buffer_count: BufferCount,
+    grid_rank: Option<usize>,
+    use_lookahead: bool,
+    source_memory_space: &MemorySpaceValue,
+    tiling: Option<Tiling>,
+    is_trivial_windowing: bool,
+    prefetched_count: usize,
+) -> Result<BufferedRefPlan, CoreIrError> {
+    use crate::_src::pallas::mosaic::core::MemorySpace::Hbm;
+
+    let spec_space = spec
+        .memory_space
+        .map(|space| MemorySpaceValue::Pallas(space));
+    let buffer_memory_space = buffer_memory_space(spec_space.as_ref())?;
+    if !matches!(
+        buffer_memory_space,
+        MemorySpaceValue::Mosaic(MemorySpace::Smem | MemorySpace::Vmem | MemorySpace::Hbm)
+    ) {
+        return Err(value_error(format!(
+            "Unsupported buffer memory space: {buffer_memory_space:?}"
+        )));
+    }
+    let (in_buffer_count, out_buffer_count) = normalize_buffer_count(buffer_count, buffer_type)?;
+    if use_lookahead && in_buffer_count < 2 {
+        return Err(value_error(format!(
+            "use_lookahead=True requires input buffer_count >= 2, got buffer_count={buffer_count} for {buffer_type}."
+        )));
+    }
+    if window_aliases_source(spec_space.as_ref(), source_memory_space)? {
+        if buffer_memory_space == MemorySpaceValue::Mosaic(Hbm)
+            && !matches!(
+                source_memory_space,
+                MemorySpaceValue::None | MemorySpaceValue::Pallas(PallasMemorySpace::Any) | MemorySpaceValue::Mosaic(Hbm)
+            )
+        {
+            return Err(value_error(format!(
+                "You cannot request HBM block spec for a non-HBM source for spec={spec:?} and source_memory_space={source_memory_space:?}"
+            )));
+        }
+        return Ok(BufferedRefPlan {
+            aliases_source: true,
+            in_buffer_count: 0,
+            out_buffer_count: 0,
+            grid_rank: None,
+            window_shape: None,
+            needs_input_semaphores: false,
+            needs_output_semaphores: false,
+            tiling: None,
+            is_trivial_windowing,
+            prefetched_count,
+        });
+    }
+    if use_lookahead && grid_rank.is_none() {
+        return Err(value_error(
+            "grid_rank must be specified when use_lookahead is True.",
+        ));
+    }
+    let total = total_buffer_count(in_buffer_count, out_buffer_count, buffer_type);
+    let window_shape = if is_trivial_windowing {
+        Some(ty_shape.to_vec())
+    } else {
+        let block_shape = get_block_shape(spec)?;
+        if block_shape.len() == 1 && tiling != Some(Tiling::SparseCore) {
+            Some(vec![total * block_shape[0]])
+        } else {
+            let mut shape = Vec::with_capacity(block_shape.len() + 1);
+            shape.push(total);
+            shape.extend(block_shape);
+            Some(shape)
+        }
+    };
+    if prefetched_count > 0 && !is_trivial_windowing && prefetched_count > in_buffer_count {
+        return Err(value_error(format!(
+            "prefetched_count must be at most in_buffer_count for non-trivial windowing, got prefetched_count={prefetched_count} and in_buffer_count={in_buffer_count}"
+        )));
+    }
+    Ok(BufferedRefPlan {
+        aliases_source: false,
+        in_buffer_count,
+        out_buffer_count,
+        grid_rank: if use_lookahead { grid_rank } else { None },
+        window_shape: if prefetched_count > 0 { None } else { window_shape },
+        needs_input_semaphores: buffer_type != BufferType::Output && !is_trivial_windowing,
+        needs_output_semaphores: buffer_type != BufferType::Input && !is_trivial_windowing,
+        tiling,
+        is_trivial_windowing,
+        prefetched_count,
+    })
+}
+
+/// A source `BufferedRef`: pipeline slot metadata plus its cumulative slots.
+#[derive(Clone, Debug)]
+pub struct BufferedRef {
+    /// The block spec.
+    pub spec: BlockSpec,
+    /// Buffer semantics.
+    pub buffer_type: BufferType,
+    /// Input slots.
+    pub in_buffer_count: usize,
+    /// Output slots.
+    pub out_buffer_count: usize,
+    /// Pipeline grid rank (lookahead buffers only).
+    pub grid_rank: Option<usize>,
+    /// Cumulative copy-in counter.
+    pub copy_in_slot: Option<GridDim>,
+    /// Cumulative wait-in counter.
+    pub wait_in_slot: Option<GridDim>,
+    /// Cumulative copy-out counter.
+    pub copy_out_slot: Option<GridDim>,
+    /// Cumulative wait-out counter.
+    pub wait_out_slot: Option<GridDim>,
+    /// Next grid indices to fetch for lookahead.
+    pub next_fetch: Option<Vec<GridDim>>,
+    /// The assumed tiling.
+    pub tiling: Option<Tiling>,
+    /// Whether the window covers the whole array.
+    pub is_trivial_windowing: bool,
+    /// Whether the buffer was allocated apart from the source.
+    pub has_allocated_buffer: bool,
+    /// Number of prefetched slots.
+    pub prefetched_count: usize,
+    /// Whether the folded pipeline awaits prefetched slots.
+    pub await_prefetch: bool,
+}
+
+impl BufferedRefBase for BufferedRef {
+    fn spec(&self) -> &BlockSpec {
+        &self.spec
+    }
+
+    fn buffer_type(&self) -> BufferType {
+        self.buffer_type
+    }
+
+    fn in_buffer_count(&self) -> usize {
+        self.in_buffer_count
+    }
+
+    fn out_buffer_count(&self) -> usize {
+        self.out_buffer_count
+    }
+
+    fn is_buffered(&self) -> bool {
+        self.in_buffer_count > 0 || self.out_buffer_count > 0
+    }
+
+    fn is_trivial_windowing(&self) -> bool {
+        self.is_trivial_windowing
+    }
+
+    fn prefetched_count(&self) -> usize {
+        self.prefetched_count
+    }
+
+    fn await_prefetch(&self) -> bool {
+        self.await_prefetch
+    }
+}
+
+impl BufferedRef {
+    /// Builds a ref from a plan (allocation is the caller's responsibility).
+    pub fn from_plan(plan: BufferedRefPlan, spec: BlockSpec, buffer_type: BufferType) -> Self {
+        Self {
+            spec,
+            buffer_type,
+            in_buffer_count: plan.in_buffer_count,
+            out_buffer_count: plan.out_buffer_count,
+            grid_rank: plan.grid_rank,
+            copy_in_slot: None,
+            wait_in_slot: None,
+            copy_out_slot: None,
+            wait_out_slot: None,
+            next_fetch: None,
+            tiling: plan.tiling,
+            is_trivial_windowing: plan.is_trivial_windowing,
+            has_allocated_buffer: !plan.aliases_source,
+            prefetched_count: plan.prefetched_count,
+            await_prefetch: false,
+        }
+    }
+
+    /// Source `use_lookahead`.
+    pub fn use_lookahead(&self) -> bool {
+        self.grid_rank.is_some()
+    }
+
+    /// Source `buffer_count`.
+    pub fn buffer_count(&self) -> Result<usize, CoreIrError> {
+        if !self.is_buffered() {
+            return Err(value_error("buffer count is undefined"));
+        }
+        Ok(total_buffer_count(
+            self.in_buffer_count,
+            self.out_buffer_count,
+            self.buffer_type,
+        ))
+    }
+
+    /// Source `with_spec`.
+    pub fn with_spec(mut self, spec: BlockSpec) -> Self {
+        self.spec = spec;
+        self
+    }
+
+    /// Source `with_next_fetch`.
+    pub fn with_next_fetch(mut self, next_fetch: Option<Vec<GridDim>>) -> Self {
+        self.next_fetch = next_fetch;
+        self
+    }
+
+    /// Source `with_slot_index`: only provided slots are replaced.
+    pub fn with_slot_index(
+        mut self,
+        copy_in_slot: Option<GridDim>,
+        copy_out_slot: Option<GridDim>,
+        wait_in_slot: Option<GridDim>,
+        wait_out_slot: Option<GridDim>,
+    ) -> Self {
+        if let Some(slot) = copy_in_slot {
+            self.copy_in_slot = Some(slot);
+        }
+        if let Some(slot) = copy_out_slot {
+            self.copy_out_slot = Some(slot);
+        }
+        if let Some(slot) = wait_in_slot {
+            self.wait_in_slot = Some(slot);
+        }
+        if let Some(slot) = wait_out_slot {
+            self.wait_out_slot = Some(slot);
+        }
+        self
+    }
+
+    fn slot_modulo(&self, cumulative: Option<GridDim>) -> GridDim {
+        match cumulative {
+            Some(GridDim::Static(value)) => {
+                GridDim::Static(value % self.buffer_count().expect("buffered ref"))
+            }
+            _ => GridDim::Dynamic,
+        }
+    }
+
+    /// Source `current_copy_in_slot`.
+    pub fn current_copy_in_slot(&self) -> GridDim {
+        self.slot_modulo(self.copy_in_slot)
+    }
+
+    /// Source `current_copy_out_slot`.
+    pub fn current_copy_out_slot(&self) -> GridDim {
+        self.slot_modulo(self.copy_out_slot)
+    }
+
+    /// Source `current_wait_in_slot`.
+    pub fn current_wait_in_slot(&self) -> GridDim {
+        self.slot_modulo(self.wait_in_slot)
+    }
+
+    /// Source `current_wait_out_slot`.
+    pub fn current_wait_out_slot(&self) -> GridDim {
+        self.slot_modulo(self.wait_out_slot)
+    }
 }
