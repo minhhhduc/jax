@@ -1502,3 +1502,68 @@ pub fn flatten_ref_union(
         )),
     }
 }
+
+/// Source `WGMMAAccumulatorRef`: a WGMMA accumulator reference description.
+#[derive(Clone, Debug)]
+pub struct WGMMAAccumulatorRef {
+    /// The accumulator shape.
+    pub shape: (usize, usize),
+    /// The accumulator dtype.
+    pub dtype: DType,
+    /// The preinitialized value, when created via `init`.
+    pub init: Option<crate::_src::core::CoreIrValue>,
+}
+
+impl WGMMAAccumulatorRef {
+    /// The source's default accumulator dtype.
+    pub const DEFAULT_DTYPE: DType = DType::Float32;
+
+    /// Create an uninitialized accumulator reference.
+    pub fn new(shape: (usize, usize), dtype: DType) -> Self {
+        Self {
+            shape,
+            dtype,
+            init: None,
+        }
+    }
+
+    /// Source `init`: a preinitialized accumulator (run_state only).
+    pub fn init(
+        shape: (usize, usize),
+        dtype: DType,
+        value: crate::_src::core::CoreIrValue,
+    ) -> Self {
+        Self {
+            shape,
+            dtype,
+            init: Some(value),
+        }
+    }
+
+    /// Source `get_ref_aval`: preinitialized accumulators are rejected, and the
+    /// accumulator ref aval needs the WGMMA abstract ref (a boundary).
+    pub fn get_ref_aval(&self) -> CoreIrError {
+        if self.init.is_some() {
+            return value_error(
+                "Preinitialized WGMMAAccumulatorRef only supported in pl.run_state.",
+            );
+        }
+        CoreIrError::UnsupportedProvider {
+            operation: "mosaic_gpu.WGMMAAccumulatorRef.get_ref_aval (WGMMA accumulator ref)",
+        }
+    }
+}
+
+/// Source `_extract_ref_and_transforms`: split a transformed ref into its
+/// target and transforms; anything else yields the input with no transforms.
+pub fn extract_ref_and_transforms(
+    reference: Option<&TransformedRef>,
+) -> (Option<TransformedRef>, Vec<Arc<dyn Transform>>) {
+    match reference {
+        Some(reference) => (
+            Some(reference.clone()),
+            reference.transforms().to_vec(),
+        ),
+        None => (None, Vec::new()),
+    }
+}

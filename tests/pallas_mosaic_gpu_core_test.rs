@@ -646,3 +646,55 @@ fn flatten_ref_union_smem_offsets() {
         Err(CoreIrError::UnsupportedProvider { .. })
     ));
 }
+
+#[test]
+fn wgmma_accumulator_ref_and_ref_extraction() {
+    use std::sync::Arc;
+
+    use jax::_src::core::{AbstractValueRef, CoreIrValue, ShapedArray};
+    use jax::_src::pallas::mosaic_gpu::core::{
+        TilingTransform, WGMMAAccumulatorRef, extract_ref_and_transforms,
+    };
+    use jax::_src::state::types::{RefTarget, TransformedRef};
+
+    let accumulator = WGMMAAccumulatorRef::new((128, 64), WGMMAAccumulatorRef::DEFAULT_DTYPE);
+    assert_eq!(accumulator.shape, (128, 64));
+    assert_eq!(accumulator.dtype, DType::Float32);
+    assert!(matches!(
+        accumulator.get_ref_aval(),
+        CoreIrError::UnsupportedProvider { .. }
+    ));
+
+    let value: CoreIrValue = Arc::new(
+        jax::_src::host_array::HostArray::scalar(jax::_src::host_array::HostScalar::F32(0.0))
+            .unwrap(),
+    );
+    let preinitialized = WGMMAAccumulatorRef::init(
+        (64, 32),
+        DType::Float32,
+        value.clone(),
+    );
+    assert!(source_error(preinitialized.get_ref_aval())
+        .message()
+        .contains("Preinitialized WGMMAAccumulatorRef only supported in pl.run_state."));
+
+    let (target, transforms) = extract_ref_and_transforms(None);
+    assert!(target.is_none());
+    assert!(transforms.is_empty());
+
+    let reference = TransformedRef::new(
+        RefTarget::Single(value),
+        vec![Arc::new(TilingTransform { tiling: vec![8] })],
+    )
+    .unwrap();
+    let (extracted, transforms) = extract_ref_and_transforms(Some(&reference));
+    assert!(extracted.is_some());
+    assert_eq!(transforms.len(), 1);
+    // The extracted target keeps the original aval shape.
+    let aval = AbstractValueRef::new(ShapedArray::new(
+        vec![num_bigint::BigInt::from(8)],
+        DType::Float32,
+        false,
+    ));
+    assert!(transforms[0].transform_type(&aval).is_ok());
+}

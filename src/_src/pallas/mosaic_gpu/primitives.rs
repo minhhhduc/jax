@@ -546,7 +546,7 @@ pub fn split_gmem_slice(
                 indices.push(*start);
                 lengths.push(stop - start);
             }
-            GmemSlicePart::Ir(name) => {
+            GmemSlicePart::Ir(_name) => {
                 return Err(CoreIrError::UnsupportedProvider {
                     operation: "mosaic_gpu._split_gmem_slice (IR values)",
                 });
