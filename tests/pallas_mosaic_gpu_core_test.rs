@@ -492,3 +492,100 @@ fn im2col_and_extract_aliased_ref() {
     );
     assert_eq!(extract.alias_group_idx, 2);
 }
+
+#[test]
+fn gpu_memory_ref_and_ref_union_properties() {
+    use std::sync::Arc;
+
+    use jax::_src::pallas::mosaic_gpu::core::{
+        GPUMemoryRef, RefUnion, TilingTransform,
+    };
+
+    let smem = GPUMemoryRef::new(
+        vec![4, 8],
+        DType::Float32,
+        MemorySpace::Smem,
+        vec![],
+        None,
+        None,
+    )
+    .unwrap();
+    assert_eq!(smem.get_ref_transforms().len(), 0);
+    assert!(matches!(
+        smem.get_ref_aval(),
+        CoreIrError::UnsupportedProvider { .. }
+    ));
+    assert!(source_error(
+        GPUMemoryRef::new(
+            vec![4],
+            DType::Float32,
+            MemorySpace::Smem,
+            vec![],
+            Some(8),
+            None
+        )
+        .unwrap_err()
+    )
+    .message()
+    .contains("(self.layout is not None) == is_tmem"));
+    assert!(source_error(
+        GPUMemoryRef::new(
+            vec![4],
+            DType::Float32,
+            MemorySpace::Smem,
+            vec![],
+            None,
+            Some(false)
+        )
+        .unwrap_err()
+    )
+    .message()
+    .contains("(self.collective is not None) == is_tmem"));
+    assert!(GPUMemoryRef::new(
+        vec![4],
+        DType::Int32,
+        MemorySpace::Tmem,
+        vec![],
+        None,
+        Some(false)
+    )
+    .is_err());
+    let tmem = GPUMemoryRef::new(
+        vec![128, 8],
+        DType::Int32,
+        MemorySpace::Tmem,
+        vec![Arc::new(TilingTransform { tiling: vec![8] })],
+        Some(8),
+        Some(false),
+    )
+    .unwrap();
+    assert_eq!(tmem.get_ref_transforms().len(), 1);
+    assert_eq!(tmem.layout_cols, Some(8));
+
+    let union = RefUnion {
+        refs: vec![],
+        shape: vec![16],
+        dtype: DType::Int8,
+        memory_space: MemorySpace::Tmem,
+        collective: None,
+    };
+    assert!(matches!(
+        union.layout(),
+        Err(CoreIrError::UnsupportedProvider { .. })
+    ));
+    assert_eq!(union.collective(&[true, true]).unwrap(), true);
+    assert!(source_error(union.collective(&[true, false]).unwrap_err())
+        .message()
+        .contains("all(ref.collective == first_ref.collective"));
+    assert!(union.collective(&[]).is_err());
+    let smem_union = RefUnion {
+        memory_space: MemorySpace::Smem,
+        ..union
+    };
+    assert!(source_error(smem_union.layout().unwrap_err())
+        .message()
+        .contains("layout attribute is only defined for TMEM refs"));
+    assert!(source_error(smem_union.collective(&[true]).unwrap_err())
+        .message()
+        .contains("collective attribute is only defined for TMEM refs"));
+}
