@@ -95,3 +95,23 @@ pub fn run_on_first_core<R>(num_cores: usize, core_id: usize, f: impl FnOnce() -
         None
     }
 }
+
+/// Source `sync_copy`: a synchronous DMA copy over a PyTree of refs.
+///
+/// Provider boundary: needs `run_scoped` and the async-copy descriptors.
+pub fn sync_copy(_add: bool) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        "plm.sync_copy needs run_scoped and the async-copy primitives",
+    ))
+}
+
+/// Source `core_barrier`: synchronize all cores in an axis.
+///
+/// Provider boundary: needs `semaphore_signal`/`semaphore_wait`.
+pub fn core_barrier() -> CoreIrError {
+    CoreIrError::Source(SourceError::new(
+        SourceErrorClass::NotImplementedError,
+        "plm.core_barrier needs the semaphore_signal/semaphore_wait primitives",
+    ))
+}

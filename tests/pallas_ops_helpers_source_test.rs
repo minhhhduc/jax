@@ -1220,3 +1220,15 @@ fn pallas_lowering_constants_and_barrier_spec() {
     let b2 = get_barrier_spec(2, &[3, 4], true, lane_ctx.arrival_multiplier());
     assert_eq!((b2.num_arrivals, b2.num_barriers, b2.orders_tensor_core), (2, 12, true));
 }
+
+#[test]
+fn mosaic_sync_copy_and_core_barrier_report_boundaries() {
+    use jax::_src::pallas::mosaic::helpers::{core_barrier, sync_copy};
+
+    assert!(sync_copy(false)
+        .to_string()
+        .contains("run_scoped and the async-copy primitives"));
+    assert!(core_barrier()
+        .to_string()
+        .contains("semaphore_signal/semaphore_wait"));
+}
