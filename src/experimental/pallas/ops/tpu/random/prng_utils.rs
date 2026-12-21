@@ -16,6 +16,20 @@ fn zero_division_error(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ZeroDivisionError, msg))
 }
 
+pub(super) fn shape_product_u32(shape: &[usize]) -> Result<u32, CoreIrError> {
+    let total = shape.iter().try_fold(1_u128, |total, &dimension| {
+        total
+            .checked_mul(dimension as u128)
+            .ok_or_else(|| overflow_error("random shape product exceeds u128"))
+    })?;
+    u32::try_from(total).map_err(|_| {
+        value_error(format!(
+            "Shape too large: {total} > {}",
+            u32::MAX
+        ))
+    })
+}
+
 pub fn round_up(x: usize, y: usize) -> Result<usize, CoreIrError> {
     if y == 0 {
         return Err(zero_division_error("integer division or modulo by zero"));

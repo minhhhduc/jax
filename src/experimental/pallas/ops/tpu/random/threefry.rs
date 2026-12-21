@@ -15,13 +15,7 @@ pub fn validate_threefry_grid(
     shape: &[usize],
     block_size: (usize, usize),
 ) -> Result<Vec<usize>, CoreIrError> {
-    let total: u128 = shape.iter().map(|&d| d as u128).product();
-    if total > u32::MAX as u128 {
-        return Err(value_error(format!(
-            "Shape too large: {total} > {}",
-            u32::MAX
-        )));
-    }
+    super::prng_utils::shape_product_u32(shape)?;
     if shape.len() < 2 {
         return Err(value_error("shape must have rank >= 2"));
     }
