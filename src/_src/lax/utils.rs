@@ -10,11 +10,13 @@
 
 use num_bigint::BigInt;
 
+use super::super::abstract_arrays::dtype_config;
 use super::super::core::{
     AbstractValueRef, CoreIrError, JaxprParams, MemorySpace, ShapedArray, SourceError,
     SourceErrorClass,
 };
-use super::super::dtypes::{DType, DTypeKind};
+use super::super::dtypes::{DType, DTypeKind, canonicalize_dtype};
+use super::super::partition_spec::{Partition, PartitionSpec};
 
 /// Source `_try_broadcast_shapes`.
 pub fn try_broadcast_shapes(
@@ -73,6 +75,124 @@ fn python_shape(shape: &[BigInt]) -> String {
 
 fn type_error(message: impl Into<String>) -> SourceError {
     SourceError::new(SourceErrorClass::TypeError, message)
+}
+
+/// Source `input_dtype`: use an explicit output dtype when supplied and
+/// otherwise read the first shaped aval.
+pub fn input_dtype(
+    aval: &AbstractValueRef,
+    out_dtype: Option<DType>,
+) -> Result<DType, SourceError> {
+    if let Some(dtype) = out_dtype {
+        return Ok(canonicalize_dtype(&dtype_config(), dtype));
+    }
+    aval.comparison()
+        .map(|comparison| comparison.dtype)
+        .ok_or_else(|| type_error("expected a shaped aval"))
+}
+
+/// Source `_argnum_weak_type` for the already-resolved positional indices.
+pub fn argnum_weak_type(
+    argnums: &[usize],
+    avals: &[&AbstractValueRef],
+) -> Result<bool, SourceError> {
+    argnums.iter().try_fold(true, |weak, &argnum| {
+        let aval = avals.get(argnum).ok_or_else(|| {
+            type_error(format!(
+                "argument index {argnum} out of bounds for {} arguments",
+                avals.len()
+            ))
+        })?;
+        Ok(weak
+            && aval
+                .comparison()
+                .map(|comparison| comparison.weak_type)
+                .ok_or_else(|| {
+                    type_error("Attempting to pass an unexpected type to a primitive")
+                })?)
+    })
+}
+
+/// Source `_axis_pos` over the Rust `PartitionSpec` representation.
+pub fn axis_pos(spec: &PartitionSpec, axis: &str) -> Option<(usize, Vec<String>)> {
+    spec.partitions()
+        .iter()
+        .enumerate()
+        .find_map(|(index, partition)| {
+            let axes = match partition {
+                Partition::Axis(name) => std::slice::from_ref(name),
+                Partition::Axes(names) => names.as_slice(),
+                Partition::None | Partition::Unconstrained => return None,
+            };
+            axes.iter()
+                .position(|name| name == axis)
+                .map(|position| (index, axes[..position].to_vec()))
+        })
+}
+
+/// Source `int_dtype_for_dim` for concrete Rust shape dimensions.
+pub fn int_dtype_for_dim(dim: &BigInt, signed: bool) -> DType {
+    if signed {
+        if dim > &BigInt::from(i32::MAX) {
+            DType::Int64
+        } else {
+            DType::Int32
+        }
+    } else if dim > &BigInt::from(u32::MAX) {
+        DType::Uint64
+    } else {
+        DType::Uint32
+    }
+}
+
+/// Source `int_dtype_for_shape` for concrete Rust shape dimensions.
+pub fn int_dtype_for_shape(shape: &[BigInt], signed: bool) -> DType {
+    if shape.iter().any(|dim| {
+        if signed {
+            dim > &BigInt::from(i32::MAX)
+        } else {
+            dim > &BigInt::from(u32::MAX)
+        }
+    }) {
+        if signed { DType::Int64 } else { DType::Uint64 }
+    } else if signed {
+        DType::Int32
+    } else {
+        DType::Uint32
+    }
+}
+
+/// Source `ensure_shaped`; refs are accepted because they carry an inner aval.
+pub fn ensure_shaped(avals: &[&AbstractValueRef]) -> Result<Vec<AbstractValueRef>, SourceError> {
+    if avals
+        .iter()
+        .any(|aval| aval.comparison().is_none() && aval.ref_parts().is_none())
+    {
+        let rendered = avals
+            .iter()
+            .map(|aval| {
+                aval.source_repr()
+                    .unwrap_or_else(|_| "<unknown>".to_owned())
+            })
+            .collect::<Vec<_>>();
+        return Err(type_error(format!(
+            "Expected ShapedArray; got {rendered:?}"
+        )));
+    }
+    Ok(avals.iter().map(|aval| (*aval).clone()).collect())
+}
+
+/// Source `index_dtype_for_axis_size`.
+pub fn index_dtype_for_axis_size(
+    indices_dtype: DType,
+    axis_size: &BigInt,
+    wrap_negative_indices: bool,
+) -> DType {
+    if !wrap_negative_indices || indices_dtype.kind() == DTypeKind::UnsignedInteger {
+        indices_dtype
+    } else {
+        int_dtype_for_dim(axis_size, true)
+    }
 }
 
 /// Source `broadcasting_shape_rule`.
