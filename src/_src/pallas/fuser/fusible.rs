@@ -17,6 +17,28 @@ pub fn validate_fusible_batch_size(axis_size: usize) -> Result<(), CoreIrError> 
     Ok(())
 }
 
+/// Validate the flattened const/argument split stored on a fusible primitive.
+pub fn validate_fusible_metadata(
+    num_consts: usize,
+    num_in_avals: usize,
+) -> Result<(), CoreIrError> {
+    if num_consts > num_in_avals {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!("Fusible has {num_consts} consts but only {num_in_avals} input avals"),
+        )));
+    }
+    Ok(())
+}
+
+/// The decorator needs tracing and higher-order primitive registration. The
+/// payload validation remains usable without that provider.
+pub fn fusible_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "pallas.fuser.fusible (primitive tracing)",
+    }
+}
+
 /// Metadata stored on a `Fusible` higher-order primitive.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FusibleMeta {
@@ -69,6 +91,7 @@ impl Fusible {
         output_fusion_prefix: bool,
         num_consts: usize,
     ) -> Self {
+        debug_assert!(num_consts <= in_avals.len());
         let effects = Arc::new(crate::_src::core::positional_effects(&jaxpr));
         Self {
             jaxpr,
@@ -78,6 +101,11 @@ impl Fusible {
             num_consts,
             effects,
         }
+    }
+
+    /// Validate this payload before it is handed to a fusion/native boundary.
+    pub fn validate(&self) -> Result<(), CoreIrError> {
+        validate_fusible_metadata(self.num_consts, self.in_avals.len())
     }
 
     /// Source `physicalize`: requires fusion-dtype physicalization, a boundary.

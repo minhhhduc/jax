@@ -3,9 +3,40 @@
 
 use std::collections::BTreeSet;
 
-use crate::_src::core::{self, Jaxpr, SourceError};
+use crate::_src::core::{self, Jaxpr, SourceError, SourceErrorClass};
 
 pub const MODULE_NAME: &str = "fuser_utils";
+
+/// The source `make_jaxpr` entry point requires the tracing layer. Keep that
+/// boundary explicit instead of silently evaluating a fusion eagerly.
+pub fn make_jaxpr_boundary() -> crate::_src::core::CoreIrError {
+    crate::_src::core::CoreIrError::UnsupportedProvider {
+        operation: "pallas.fuser.fuser_utils.make_jaxpr (jaxpr tracing)",
+    }
+}
+
+/// Validate the closed-over values accepted by `get_fusion_values`.
+pub fn validate_fusion_values(
+    contains_refs: bool,
+    stateful_primitives: &[&str],
+    discharge_refs: bool,
+) -> Result<(), SourceError> {
+    if contains_refs && !discharge_refs {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            "Ref values are only supported in get_fusion_values when discharge_refs is True.",
+        ));
+    }
+    if !discharge_refs && !stateful_primitives.is_empty() {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "Stateful primitives {stateful_primitives:?} are not supported in get_fusion_values when discharge_refs is False."
+            ),
+        ));
+    }
+    Ok(())
+}
 
 /// Source `jaxpr_all_prims`: collects every primitive name used in `jaxpr`
 /// and recursively inside its subjaxprs.
@@ -88,7 +119,13 @@ impl SideCtx {
                 .iter()
                 .enumerate()
             {
-                origins.push((var.clone(), Origin::Eqn { eqn: eqn_index, index }));
+                origins.push((
+                    var.clone(),
+                    Origin::Eqn {
+                        eqn: eqn_index,
+                        index,
+                    },
+                ));
             }
         }
         let effectful = eqns
@@ -207,14 +244,20 @@ fn same_value(left: &CoreIrValue, right: &CoreIrValue, depth: usize) -> bool {
         right_any.downcast_ref::<RustTreeTuple>(),
     ) {
         return a.0.len() == b.0.len()
-            && a.0.iter().zip(b.0.iter()).all(|(a, b)| same_value(a, b, depth));
+            && a.0
+                .iter()
+                .zip(b.0.iter())
+                .all(|(a, b)| same_value(a, b, depth));
     }
     if let (Some(a), Some(b)) = (
         left_any.downcast_ref::<RustTreeList>(),
         right_any.downcast_ref::<RustTreeList>(),
     ) {
         return a.0.len() == b.0.len()
-            && a.0.iter().zip(b.0.iter()).all(|(a, b)| same_value(a, b, depth));
+            && a.0
+                .iter()
+                .zip(b.0.iter())
+                .all(|(a, b)| same_value(a, b, depth));
     }
     false
 }
@@ -257,13 +300,7 @@ fn same_atom(left: &Atom, right: &Atom, ctx1: &SideCtx, ctx2: &SideCtx, depth: u
     }
 }
 
-fn same_eqn(
-    index1: usize,
-    index2: usize,
-    ctx1: &SideCtx,
-    ctx2: &SideCtx,
-    depth: usize,
-) -> bool {
+fn same_eqn(index1: usize, index2: usize, ctx1: &SideCtx, ctx2: &SideCtx, depth: usize) -> bool {
     let eqn1 = &ctx1.eqns[index1];
     let eqn2 = &ctx2.eqns[index2];
     let effects1 = eqn1.effects();
@@ -307,16 +344,8 @@ fn compare_jaxprs_at(jaxpr1: &Jaxpr, jaxpr2: &Jaxpr, depth: usize) -> bool {
     if ctx1.effectful.len() != ctx2.effectful.len() {
         return false;
     }
-    let outvars1 = jaxpr1
-        .outvars()
-        .read()
-        .expect("jaxpr outvars lock")
-        .clone();
-    let outvars2 = jaxpr2
-        .outvars()
-        .read()
-        .expect("jaxpr outvars lock")
-        .clone();
+    let outvars1 = jaxpr1.outvars().read().expect("jaxpr outvars lock").clone();
+    let outvars2 = jaxpr2.outvars().read().expect("jaxpr outvars lock").clone();
     if outvars1.len() != outvars2.len() {
         return false;
     }
@@ -340,7 +369,6 @@ fn compare_jaxprs_at(jaxpr1: &Jaxpr, jaxpr2: &Jaxpr, depth: usize) -> bool {
 
 /// Source `get_write_indices`: positions of written/accumulated consts/invars.
 pub fn get_write_indices(jaxpr: &Jaxpr) -> BTreeSet<usize> {
-
     use crate::_src::state::types::{AccumEffect, WriteEffect};
 
     let mut all_vars: Vec<Var> = Vec::new();
@@ -364,8 +392,8 @@ pub fn get_write_indices(jaxpr: &Jaxpr) -> BTreeSet<usize> {
     let eqns = jaxpr.eqns().read().expect("jaxpr eqns lock").clone();
     for eqn in eqns.iter() {
         for effect in eqn.effects().iter() {
-            let writes = effect.is_instance_of::<WriteEffect>()
-                || effect.is_instance_of::<AccumEffect>();
+            let writes =
+                effect.is_instance_of::<WriteEffect>() || effect.is_instance_of::<AccumEffect>();
             if !writes {
                 continue;
             }
@@ -402,11 +430,55 @@ pub fn filter_no_block_specs(
             None => None,
         })
         .collect();
-    let filtered_specs = block_specs
-        .iter()
-        .map(|spec| spec.clone())
-        .collect();
+    let filtered_specs = block_specs.iter().map(|spec| spec.clone()).collect();
     (filtered_values, filtered_specs)
+}
+
+/// Checked variant used at the frontend boundary where Python's tree-map
+/// would reject mismatched structures instead of truncating with `zip`.
+pub fn filter_no_block_specs_checked(
+    values: &[CoreIrValue],
+    block_specs: &[Option<BlockSpec>],
+) -> Result<(Vec<Option<CoreIrValue>>, Vec<Option<BlockSpec>>), SourceError> {
+    if values.len() != block_specs.len() {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "values and block_specs must have the same number of leaves, got {} and {}",
+                values.len(),
+                block_specs.len()
+            ),
+        ));
+    }
+    Ok(filter_no_block_specs(values, block_specs))
+}
+
+/// Partition closed-over values in the source order while retaining the
+/// scalar-prefetch mask for the caller's descriptor.
+pub fn partition_fusion_values(
+    values: &[CoreIrValue],
+    scalar_prefetch: &[bool],
+) -> Result<(Vec<CoreIrValue>, Vec<CoreIrValue>), SourceError> {
+    if values.len() != scalar_prefetch.len() {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "values and scalar_prefetch must have the same length, got {} and {}",
+                values.len(),
+                scalar_prefetch.len()
+            ),
+        ));
+    }
+    let mut regular = Vec::new();
+    let mut prefetched = Vec::new();
+    for (value, is_prefetched) in values.iter().zip(scalar_prefetch) {
+        if *is_prefetched {
+            prefetched.push(value.clone());
+        } else {
+            regular.push(value.clone());
+        }
+    }
+    Ok((regular, prefetched))
 }
 
 /// Source `block_spec_with_prefetch`: append the scalar-prefetch refs to each
