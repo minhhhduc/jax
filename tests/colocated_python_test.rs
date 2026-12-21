@@ -5,6 +5,10 @@ use jax::experimental::colocated_python::func::{
 };
 use jax::experimental::colocated_python::func_backend::ResultStore;
 use jax::experimental::colocated_python::obj_backend::{ConsumableRef, ObjectStore};
+use jax::experimental::colocated_python::serialization::{
+    lookup_cpu_device_id, with_deserialization_lock, with_deserialization_state,
+    with_serialization_state, CommonObjectHandle,
+};
 use jax::experimental::colocated_python::ColocatedSpec;
 use jax::experimental::colocated_python::obj::InstanceRegistry;
 use jax::_src::core::{SourceError, SourceErrorClass};
@@ -157,4 +161,29 @@ fn colocated_backend_stores_preserve_single_use_and_initialization_contracts() {
         .unwrap();
     assert_eq!(first_error.class(), SourceErrorClass::RuntimeError);
     assert_eq!(second_error.message, "init failed");
+}
+
+#[test]
+fn colocated_serialization_frontend_contracts_preserve_common_objects_and_cpu_ids() {
+    with_serialization_state(|state| {
+        assert_eq!(state.reduce_key("mesh"), CommonObjectHandle::New(0));
+        assert_eq!(state.reduce_key("mesh"), CommonObjectHandle::Existing(0));
+        assert_eq!(state.reduce_key("devices"), CommonObjectHandle::New(1));
+    });
+
+    with_deserialization_lock(|| {
+        with_deserialization_state(|state| {
+            state.remember_new(0, "mesh-value").unwrap();
+            assert_eq!(state.existing(0).unwrap(), "mesh-value");
+            assert!(state.existing(1).is_err());
+            assert!(state.remember_new(2, "out-of-order").is_err());
+        });
+    });
+
+    let cpu_ids = BTreeSet::from([3, 7]);
+    assert_eq!(lookup_cpu_device_id(&cpu_ids, 7).unwrap(), 7);
+    assert!(lookup_cpu_device_id(&cpu_ids, 9)
+        .unwrap_err()
+        .message
+        .contains("only CPU devices"));
 }
