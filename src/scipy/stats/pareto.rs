@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 
 fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
@@ -40,6 +41,11 @@ pub fn logpdf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, b, loc, scale])?;
+    let x = &promoted[0];
+    let b = &promoted[1];
+    let loc = &promoted[2];
+    let scale = &promoted[3];
     let dtype = dtype_of(x)?;
     let one = typed(1.0, dtype)?;
     let scaled_x = scaled(x, loc, scale)?;
@@ -70,6 +76,11 @@ pub fn cdf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, b, loc, scale])?;
+    let x = &promoted[0];
+    let b = &promoted[1];
+    let loc = &promoted[2];
+    let scale = &promoted[3];
     let dtype = dtype_of(x)?;
     let one = typed(1.0, dtype)?;
     let scaled_x = scaled(x, loc, scale)?;
@@ -85,6 +96,11 @@ pub fn logcdf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, b, loc, scale])?;
+    let x = &promoted[0];
+    let b = &promoted[1];
+    let loc = &promoted[2];
+    let scale = &promoted[3];
     let dtype = dtype_of(x)?;
     let scaled_x = scaled(x, loc, scale)?;
     let safe = jnp::where_(
@@ -108,6 +124,11 @@ pub fn logsf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, b, loc, scale])?;
+    let x = &promoted[0];
+    let b = &promoted[1];
+    let loc = &promoted[2];
+    let scale = &promoted[3];
     let dtype = dtype_of(x)?;
     let one = typed(1.0, dtype)?;
     let scaled_x = scaled(x, loc, scale)?;
@@ -133,6 +154,11 @@ pub fn ppf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[q, b, loc, scale])?;
+    let q = &promoted[0];
+    let b = &promoted[1];
+    let loc = &promoted[2];
+    let scale = &promoted[3];
     let dtype = dtype_of(q)?;
     let zero = typed(0.0, dtype)?;
     let one = typed(1.0, dtype)?;
