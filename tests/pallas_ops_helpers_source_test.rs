@@ -2770,6 +2770,27 @@ fn mosaic_gpu_launch_and_multihost_checks() {
 }
 
 #[test]
+fn mosaic_gpu_artificial_shared_memory_limit_scopes_and_restores() {
+    use jax::experimental::mosaic::gpu::core::{
+        artificial_shared_memory_limit, current_artificial_shared_memory_limit, launch_checks,
+    };
+
+    assert_eq!(current_artificial_shared_memory_limit(), None);
+    {
+        let _outer = artificial_shared_memory_limit(Some(1024));
+        assert_eq!(current_artificial_shared_memory_limit(), Some(1024));
+        assert!(launch_checks(false, false, 1025, 0, &[1, 1, 1], 4096, &[1], &[1]).is_err());
+        {
+            let _inner = artificial_shared_memory_limit(Some(2048));
+            assert_eq!(current_artificial_shared_memory_limit(), Some(2048));
+            assert!(launch_checks(false, false, 1500, 0, &[1, 1, 1], 4096, &[1], &[1]).is_ok());
+        }
+        assert_eq!(current_artificial_shared_memory_limit(), Some(1024));
+    }
+    assert_eq!(current_artificial_shared_memory_limit(), None);
+}
+
+#[test]
 fn mosaic_gpu_numeric_contract_boundaries_return_source_errors() {
     use jax::_src::core::{CoreIrError, SourceErrorClass};
     use jax::_src::dtypes::DType;

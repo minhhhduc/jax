@@ -1,6 +1,8 @@
 //! Source translation of `jax/experimental/mosaic/gpu/core.py`
 //! (IR version and shared memory limit guard).
 
+use std::cell::Cell;
+
 pub const KERNEL_NAME: &str = "core";
 /// Tracks the latest Mosaic GPU IR version with a monthly delay.
 pub const FWD_COMPAT_IR_VERSION: usize = 9;
@@ -16,6 +18,31 @@ impl SharedMemoryConfig {
             artificial_limit: Some(limit),
         }
     }
+}
+
+thread_local! {
+    static ARTIFICIAL_SMEM_LIMIT: Cell<Option<usize>> = const { Cell::new(None) };
+}
+
+/// Restores the previous artificial shared-memory bound when dropped.
+pub struct ArtificialSharedMemoryLimitGuard {
+    previous: Option<usize>,
+}
+
+impl Drop for ArtificialSharedMemoryLimitGuard {
+    fn drop(&mut self) {
+        ARTIFICIAL_SMEM_LIMIT.with(|limit| limit.set(self.previous));
+    }
+}
+
+/// Temporarily cap the shared-memory limit used by front-end launch checks.
+pub fn artificial_shared_memory_limit(limit: Option<usize>) -> ArtificialSharedMemoryLimitGuard {
+    let previous = ARTIFICIAL_SMEM_LIMIT.with(|current| current.replace(limit));
+    ArtificialSharedMemoryLimitGuard { previous }
+}
+
+pub fn current_artificial_shared_memory_limit() -> Option<usize> {
+    ARTIFICIAL_SMEM_LIMIT.with(Cell::get)
 }
 
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
@@ -378,6 +405,8 @@ pub fn launch_checks(
     } else {
         user_smem_bytes
     };
+    let max_smem_bytes = current_artificial_shared_memory_limit()
+        .map_or(max_smem_bytes, |limit| max_smem_bytes.min(limit));
     if smem_bytes > max_smem_bytes {
         return Err(value_error(format!(
             "Mosaic GPU kernel exceeds available shared memory: smem_bytes={smem_bytes} > max_smem_bytes={max_smem_bytes}"
