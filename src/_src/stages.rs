@@ -5,7 +5,9 @@ use jaxlib::pjrt_client::{PjrtClient, PjrtDevice};
 use jaxlib::pjrt_executable::PjrtLoadedExecutable;
 
 use crate::_src::array::Array;
-use crate::_src::compiler::{CompilerError, compile_stablehlo};
+use crate::_src::compiler::{
+    CompileOptions, CompilerError, compile_stablehlo, compile_stablehlo_with_options,
+};
 use crate::_src::core::{CoreIrError, Jaxpr, SourceError, SourceErrorClass};
 use crate::_src::dispatch::execute_compiled;
 use crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
@@ -67,6 +69,16 @@ impl Lowered {
         compile_options: &[u8],
     ) -> Result<Compiled, CompilerError> {
         let executable = compile_stablehlo(client, &self.mlir_text, compile_options)?;
+        Ok(Compiled { executable })
+    }
+
+    /// Compile this lowered module with front-end topology options.
+    pub fn compile_with_options(
+        &self,
+        client: &PjrtClient,
+        options: CompileOptions,
+    ) -> Result<Compiled, CompilerError> {
+        let executable = compile_stablehlo_with_options(client, &self.mlir_text, options)?;
         Ok(Compiled { executable })
     }
 }

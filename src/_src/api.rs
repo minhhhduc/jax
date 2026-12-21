@@ -8,7 +8,9 @@ use jaxlib::pjrt_client::{PjrtClient, PjrtDevice};
 use jaxlib::pjrt_executable::PjrtLoadedExecutable;
 
 use crate::_src::array::Array;
-use crate::_src::compiler::{CompilerError, compile_jaxpr};
+use crate::_src::compiler::{
+    CompileOptions, CompilerError, compile_jaxpr, compile_jaxpr_with_options,
+};
 use crate::_src::core::{CoreIrError, Jaxpr, SourceError, SourceErrorClass};
 use crate::_src::dispatch::{device_to_host, execute_compiled, host_to_device};
 use crate::_src::host_array::HostArray;
@@ -44,6 +46,17 @@ pub fn jit_compile_jaxpr(
     compile_options: &[u8],
 ) -> Result<JitCompiled, CompilerError> {
     let executable = compile_jaxpr(client, module_name, jaxpr, compile_options)?;
+    Ok(JitCompiled { executable })
+}
+
+/// Lower `jaxpr` and compile it with front-end topology options on `client`.
+pub fn jit_compile_jaxpr_with_options(
+    client: &PjrtClient,
+    module_name: &str,
+    jaxpr: &Jaxpr,
+    options: CompileOptions,
+) -> Result<JitCompiled, CompilerError> {
+    let executable = compile_jaxpr_with_options(client, module_name, jaxpr, options)?;
     Ok(JitCompiled { executable })
 }
 
