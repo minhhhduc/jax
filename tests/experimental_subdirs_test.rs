@@ -26,6 +26,7 @@ fn experimental_subdirs_work() {
     let r = RooflineResult {
         flops: 100,
         unshared_hbm_bytes: 20,
+        ..Default::default()
     };
     assert!((r.arithmetic_intensity() - 5.0).abs() < 1e-12);
     assert_eq!(RooflineResult::default().arithmetic_intensity(), 0.0);
