@@ -528,6 +528,46 @@ impl Tiling {
 }
 
 impl TiledLayoutSpec {
+    /// Whether this layout carries a pending cross-thread reduction.
+    pub fn has_unreduced_dims(&self) -> bool {
+        self.unreduced_operation.is_some()
+    }
+
+    /// Negative dimensions partitioned across warps.
+    pub fn partitioned_warp_dims(&self) -> Vec<isize> {
+        self.warp_dims
+            .iter()
+            .filter_map(|dim| match dim {
+                LayoutDim::Dim(index) => Some(*index),
+                LayoutDim::Replicated(_) | LayoutDim::Unreduced(_) => None,
+            })
+            .collect()
+    }
+
+    /// Negative dimensions partitioned across lanes.
+    pub fn partitioned_lane_dims(&self) -> Vec<isize> {
+        self.lane_dims
+            .iter()
+            .filter_map(|dim| match dim {
+                LayoutDim::Dim(index) => Some(*index),
+                LayoutDim::Replicated(_) | LayoutDim::Unreduced(_) => None,
+            })
+            .collect()
+    }
+
+    /// The product of explicit replicated warp and lane dimensions.
+    pub fn replication_factor(&self) -> Result<usize, CoreIrError> {
+        self.warp_dims
+            .iter()
+            .chain(&self.lane_dims)
+            .try_fold(1usize, |factor, dim| match dim {
+                LayoutDim::Replicated(times) => factor
+                    .checked_mul(*times)
+                    .ok_or_else(|| value_error("Replication factor exceeds host limits")),
+                LayoutDim::Dim(_) | LayoutDim::Unreduced(_) => Ok(factor),
+            })
+    }
+
     /// Source `base_tile_shape`: the first tiling level.
     pub fn base_tile_shape(&self) -> &[usize] {
         self.tiling.tiles.first().map(Vec::as_slice).unwrap_or(&[])
@@ -580,6 +620,21 @@ impl TiledLayoutSpec {
         }
         set_one(&mut tiled, self.vector_dim)?;
         Ok(tiled)
+    }
+
+    /// Return the negative tile index and position containing a dimension.
+    pub fn find_dim_in_tiling(&self, dim: isize) -> Result<(isize, usize), CoreIrError> {
+        if dim >= 0 {
+            return Err(value_error("Tiled dimensions must be negative"));
+        }
+        let mut dims = 0isize;
+        for (offset, tile) in self.tiling.tiles.iter().rev().enumerate() {
+            dims -= tile.len() as isize;
+            if dim >= dims {
+                return Ok((-((offset as isize) + 1), (dim - dims) as usize));
+            }
+        }
+        Err(value_error(format!("Dimension {dim} not found in tiling")))
     }
 }
 
