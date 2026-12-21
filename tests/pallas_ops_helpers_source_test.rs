@@ -361,7 +361,8 @@ fn tiling_flash_blocks_and_tuned_sizes() {
     use jax::experimental::mosaic::gpu::fragmented_array::Tiling;
     use jax::experimental::pallas::ops::tpu::flash_attention::{BlockSizes, NUM_LANES, NUM_SUBLANES};
     use jax::experimental::pallas::ops::tpu::ragged_paged_attention::tuned_block_sizes::{
-        lookup_tpu_v6, TunedBlockKey, MAX_PAGES_PER_SEQ,
+        get_min_page_size, get_tuned_block_sizes, lookup_tpu_v6, next_power_of_2, simplify_key,
+        TunedBlockKey, MAX_PAGES_PER_SEQ,
     };
 
     let t = Tiling::new(vec![vec![8, 16], vec![4]]).unwrap();
@@ -402,6 +403,32 @@ fn tiling_flash_blocks_and_tuned_sizes() {
         }),
         Some((8, 32))
     );
+    assert_eq!(next_power_of_2(17).unwrap(), 32);
+    assert!(next_power_of_2(0).is_err());
+    let simplified = simplify_key("bfloat16", "bfloat16", 12, 2, 129, 127, 1000, 9).unwrap();
+    assert_eq!(simplified.num_q_heads_per_blk, 16);
+    assert_eq!(simplified.head_dim, 256);
+    assert_eq!(simplified.page_size, 128);
+    assert_eq!(simplified.max_model_len, 2048);
+    assert_eq!(
+        get_tuned_block_sizes(
+            6,
+            "TPU v6",
+            "bfloat16",
+            "bfloat16",
+            12,
+            2,
+            128,
+            128,
+            1024,
+            8,
+        )
+        .unwrap(),
+        (8, 32)
+    );
+    assert_eq!(get_tuned_block_sizes(4, "TPU v4", "f32", "f32", 1, 1, 1, 16, 64, 2).unwrap(), (2, 32));
+    assert_eq!(get_min_page_size(1024, 16).unwrap(), 64);
+    assert!(get_tuned_block_sizes(3, "TPU v3", "bfloat16", "bfloat16", 1, 1, 128, 16, 32, 1).is_err());
 }
 
 #[test]
