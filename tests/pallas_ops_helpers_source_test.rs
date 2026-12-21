@@ -14,6 +14,8 @@ use jax::experimental::pallas::ops::tpu::splash_attention::splash_attention_mask
 
 #[test]
 fn splash_attention_masks_match_upstream() {
+    use jax::experimental::pallas::ops::tpu::splash_attention::splash_attention_mask::
+        ComputableMask;
     assert_eq!(
         make_causal_mask((2, 3), 0).unwrap(),
         vec![true, false, false, true, true, false]
@@ -37,6 +39,13 @@ fn splash_attention_masks_match_upstream() {
     assert!(make_causal_mask((usize::MAX, 2), 0).is_err());
     assert!(make_local_attention_mask((usize::MAX, 2), (None, None), 0).is_err());
     assert!(make_chunk_attention_mask((usize::MAX, 2), 1).is_err());
+    let causal = ComputableMask::causal((4, 4), 0, 2).unwrap();
+    assert_eq!(causal.slice(1..3, 0..3).unwrap(), vec![true, true, false, true, true, true]);
+    let chunked = ComputableMask::chunked_causal((4, 4), 2, 1).unwrap();
+    assert_eq!(chunked.slice(0..4, 0..4).unwrap(), make_chunk_attention_mask((4, 4), 2).unwrap());
+    let local = ComputableMask::local((3, 3), (Some(1), Some(0)), 0, 1).unwrap();
+    assert_eq!(local.slice(0..3, 0..3).unwrap(), make_local_attention_mask((3, 3), (Some(1), Some(0)), 0).unwrap());
+    assert!(ComputableMask::causal((3, 3), 0, 2).is_err());
 }
 
 #[test]
