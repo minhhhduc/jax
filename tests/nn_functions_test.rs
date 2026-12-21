@@ -96,6 +96,27 @@ fn batch_extra_nn_activations() {
 }
 
 #[test]
+fn nn_shape_and_dtype_contracts_preserve_float64_and_empty_axes() {
+    use jax::_src::nn::functions as nnf;
+
+    let input = Arc::new(HostArray::from_vec_f64(vec![2.0, 4.0, 0.0, 0.0])) as CoreIrValue;
+    let gated = nnf::glu(&input).unwrap();
+    let gated_host = (&*gated as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    assert_eq!(gated_host.dtype(), jax::_src::dtypes::DType::Float64);
+    assert_eq!(gated_host.shape(), &[2]);
+
+    let empty = Arc::new(
+        HostArray::from_storage(vec![2, 0], HostStorage::F32(Vec::new())).unwrap(),
+    ) as CoreIrValue;
+    let standardized = nnf::standardize(&empty, 1e-5).unwrap();
+    let standardized_host = (&*standardized as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .unwrap();
+    assert_eq!(standardized_host.shape(), &[2, 0]);
+    assert_eq!(standardized_host.storage(), &HostStorage::F32(Vec::new()));
+}
+
+#[test]
 fn dot_product_attention_causal_and_full() {
     use jax::_src::nn::functions::{dot_product_attention, get_causal_mask};
 
