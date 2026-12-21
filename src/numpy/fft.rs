@@ -192,12 +192,20 @@ fn rotate_1d(a: &CoreIrValue, shift: usize) -> Result<CoreIrValue, CoreIrError> 
 
 /// `jax.numpy.fft.fftshift` (1-D host array).
 pub fn fftshift(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let len = host(a)?.shape()[0];
+    let h = host(a)?;
+    if h.shape().len() != 1 {
+        return Err(value_error("fftshift currently supports 1-D arrays"));
+    }
+    let len = h.shape()[0];
     rotate_1d(a, len / 2)
 }
 
 /// `jax.numpy.fft.ifftshift` (1-D host array).
 pub fn ifftshift(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let len = host(a)?.shape()[0];
+    let h = host(a)?;
+    if h.shape().len() != 1 {
+        return Err(value_error("ifftshift currently supports 1-D arrays"));
+    }
+    let len = h.shape()[0];
     rotate_1d(a, (len + 1) / 2)
 }
