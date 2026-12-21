@@ -29,3 +29,31 @@ pub fn get_tpu_library_path() -> Option<String> {
 pub fn set_running_in_cloud_tpu_vm(value: bool) {
     RUNNING_IN_CLOUD_TPU_VM.store(value, Ordering::Relaxed);
 }
+
+/// Parse the numeric prefix of a libtpu version (`_parse_version`).
+pub fn parse_version(version: &str) -> Result<Vec<u32>, String> {
+    let numeric = version
+        .split_once("rc")
+        .or_else(|| version.split_once("dev"))
+        .map_or(version, |(prefix, _)| prefix);
+    let numeric = numeric
+        .chars()
+        .take_while(|character| character.is_ascii_digit() || *character == '.')
+        .collect::<String>();
+    let numeric = numeric.trim_end_matches('.');
+    if numeric.is_empty() {
+        return Err(format!("Unable to parse version {version:?}"));
+    }
+    numeric
+        .split('.')
+        .map(|part| {
+            part.parse::<u32>()
+                .map_err(|_| format!("Unable to parse version {version:?}"))
+        })
+        .collect()
+}
+
+/// Compare two libtpu version strings without importing the Python package.
+pub fn is_libtpu_version_at_least(actual: &str, required: &str) -> Result<bool, String> {
+    Ok(parse_version(actual)? >= parse_version(required)?)
+}
