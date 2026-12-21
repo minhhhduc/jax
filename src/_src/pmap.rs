@@ -120,4 +120,32 @@ impl PmapOptions {
             )
         })
     }
+
+    /// Validate scalar `in_axes`/`out_axes` specs after they are broadcast to
+    /// the flattened input and output avals.
+    pub fn validate_axes(
+        &self,
+        input_ranks: &[usize],
+        output_ranks: &[usize],
+    ) -> Result<(), SourceError> {
+        validate_axis_spec(self.in_axes, input_ranks, "in_axes")?;
+        validate_axis_spec(self.out_axes, output_ranks, "out_axes")
+    }
+}
+
+fn validate_axis_spec(axis: Option<usize>, ranks: &[usize], name: &str) -> Result<(), SourceError> {
+    let Some(axis) = axis else {
+        return Ok(());
+    };
+    for (index, &rank) in ranks.iter().enumerate() {
+        if axis >= rank {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "pmap {name} axis {axis} is out of bounds for argument {index} with rank {rank}"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
