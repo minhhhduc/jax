@@ -12,7 +12,7 @@ use jaxlib::pjrt_client::PjrtDevice;
 use num_bigint::BigInt;
 
 use crate::_src::core::{AbstractValueRef, CoreIrError, ShapedArray, SourceError, SourceErrorClass};
-use crate::_src::dtypes::DType;
+use crate::_src::dtypes::{DType, itemsize_bits};
 use crate::_src::host_array::HostArray;
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
@@ -157,9 +157,69 @@ impl Array {
         self.shape.iter().product()
     }
 
+    /// Return the leading dimension, matching Python's `len(array)` error for
+    /// scalar arrays.
+    pub fn len(&self) -> Result<usize, CoreIrError> {
+        self.shape
+            .first()
+            .copied()
+            .ok_or_else(|| value_error("len() of unsized object"))
+    }
+
+    /// Return the logical byte size exposed by the array contract.
+    pub fn nbytes(&self) -> Result<usize, CoreIrError> {
+        if let ArrayStorage::Device(buffer) = &self.storage {
+            return buffer.on_device_size_in_bytes().map_err(buffer_error);
+        }
+        let bytes_per_element = usize::from(
+            itemsize_bits(self.dtype).map_err(|error| value_error(error.to_string()))?,
+        )
+        .div_ceil(8);
+        self.size()
+            .checked_mul(bytes_per_element)
+            .ok_or_else(|| value_error("array byte size overflow"))
+    }
+
     /// Return whether this array is backed by a PJRT device buffer.
     pub fn is_on_device(&self) -> bool {
         matches!(self.storage, ArrayStorage::Device(_))
+    }
+
+    /// Return whether this array was explicitly placed on a device.
+    pub fn committed(&self) -> bool {
+        self.is_on_device()
+    }
+
+    /// A host array is local by construction; a device array delegates the
+    /// addressability decision to its PJRT device.
+    pub fn is_fully_addressable(&self) -> Result<bool, CoreIrError> {
+        match &self.storage {
+            ArrayStorage::Host(_) => Ok(true),
+            ArrayStorage::Device(buffer) => {
+                let device = buffer.device().map_err(buffer_error)?;
+                device.is_addressable().map_err(|error| {
+                    value_error(format!("PJRT device addressability error: {error}"))
+                })
+            }
+        }
+    }
+
+    /// The current container represents one logical buffer, so it is fully
+    /// replicated until a sharded Array representation is introduced.
+    pub fn is_fully_replicated(&self) -> bool {
+        true
+    }
+
+    /// Wait for the device buffer's PJRT readiness event.
+    pub fn block_until_ready(&self) -> Result<(), CoreIrError> {
+        if let ArrayStorage::Device(buffer) = &self.storage {
+            buffer
+                .ready_event()
+                .map_err(buffer_error)?
+                .await_ready()
+                .map_err(|error| value_error(format!("PJRT await_ready error: {error}")))?;
+        }
+        Ok(())
     }
 
     /// Return the [`AbstractValueRef`] (`ShapedArray`) describing this array.

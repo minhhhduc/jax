@@ -45,3 +45,21 @@ fn host_backed_array_metadata_and_aval() {
     assert_eq!(cmp.dtype, DType::Float32);
     assert_eq!(cmp.shape.len(), 2);
 }
+
+#[test]
+fn array_frontend_metadata_and_ready_contract() {
+    let scalar = Array::from_host(HostArray::from_vec_f32(vec![1.0]).reshape(&[]).unwrap());
+    assert_eq!(scalar.len().unwrap_err().to_string(), "len() of unsized object");
+
+    let array = Array::from_host(
+        HostArray::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0])
+            .reshape(&[2, 2])
+            .unwrap(),
+    );
+    assert_eq!(array.len().unwrap(), 2);
+    assert_eq!(array.nbytes().unwrap(), 16);
+    assert!(!array.committed());
+    assert!(array.is_fully_addressable().unwrap());
+    assert!(array.is_fully_replicated());
+    array.block_until_ready().unwrap();
+}
