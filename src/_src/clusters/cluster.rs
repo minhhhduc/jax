@@ -19,6 +19,17 @@ use crate::_src::logging_config::{self, LogLevel};
 pub const DEFAULT_CLUSTER_IMPORT_ORDER: &[&str] =
     &["ompi", "slurm", "mpi4py", "tpu", "gcetpu", "gketpu", ""];
 
+/// Public names re-exported by the source `clusters/__init__.py`, in order.
+pub const DEFAULT_CLUSTER_EXPORT_ORDER: &[&str] = &[
+    "ClusterEnv",
+    "OmpiCluster",
+    "SlurmCluster",
+    "Mpi4pyCluster",
+    "GkeTpuCluster",
+    "GceTpuCluster",
+    "K8sCluster",
+];
+
 /// Cloud TPU status supplied by the owning cloud-TPU provider.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CloudTpuStatus {

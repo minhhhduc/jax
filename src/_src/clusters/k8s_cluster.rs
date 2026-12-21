@@ -9,6 +9,24 @@ use super::cluster::{ClusterContext, ClusterEnv, ClusterError};
 
 pub const COORDINATOR_PORT: &str = "55527";
 
+/// Preserve the source `override_coordinator_port or _coordinator_port`
+/// defaulting rule.
+pub fn normalize_coordinator_port(override_port: Option<&str>) -> &str {
+    override_port
+        .filter(|port| !port.is_empty())
+        .unwrap_or(COORDINATOR_PORT)
+}
+
+/// Source `get_coordinator_address` only bootstraps Kubernetes Jobs/JobSets.
+pub fn validate_controller_kind(kind: &str) -> Result<(), ClusterError> {
+    if kind != "Job" {
+        return Err(ClusterError::RuntimeError {
+            message: "In K8s, cluster automatic bootstrap only supports Job/JobSet.".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 #[derive(Clone, Debug, Default, PartialEq, Eq)]
 pub struct K8sOwnerReference {
     pub kind: String,
@@ -119,11 +137,7 @@ impl K8sCluster {
         override_coordinator_port: Option<&str>,
     ) -> Result<String, ClusterError> {
         let (provider, pod, job, controller) = Self::resources(context)?;
-        if controller.kind != "Job" {
-            return Err(ClusterError::RuntimeError {
-                message: "In K8s, cluster automatic bootstrap only supports Job/JobSet.".to_owned(),
-            });
-        }
+        validate_controller_kind(&controller.kind)?;
 
         let hostname = if let Some(jobset) = job.labels.get("jobset.sigs.k8s.io/jobset-name") {
             format!("{}-0.{jobset}", job.name)
@@ -161,10 +175,10 @@ impl K8sCluster {
         {
             provider.wait_for_host(&hostname, timeout_secs)?;
         }
-        let port = override_coordinator_port
-            .filter(|port| !port.is_empty())
-            .unwrap_or(COORDINATOR_PORT);
-        Ok(format!("{hostname}:{port}"))
+        Ok(format!(
+            "{hostname}:{}",
+            normalize_coordinator_port(override_coordinator_port)
+        ))
     }
 
     pub fn get_process_count(context: &dyn ClusterContext) -> Result<BigInt, ClusterError> {

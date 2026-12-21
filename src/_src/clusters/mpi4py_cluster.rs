@@ -4,6 +4,17 @@ use num_bigint::BigInt;
 
 use super::cluster::{ClusterContext, ClusterEnv, ClusterError};
 
+/// Preserve the source failure when the optional mpi4py/native adapter is
+/// absent.
+pub fn validate_adapter_available(has_provider: bool) -> Result<(), ClusterError> {
+    if !has_provider {
+        return Err(ClusterError::RuntimeError {
+            message: "mpi4py is not available for distributed initialization.".to_owned(),
+        });
+    }
+    Ok(())
+}
+
 #[derive(Clone, Copy, Debug, Default)]
 pub struct Mpi4pyCluster;
 
@@ -11,9 +22,9 @@ impl Mpi4pyCluster {
     fn provider<'a>(
         context: &'a dyn ClusterContext,
     ) -> Result<&'a dyn super::cluster::Mpi4pyProvider, ClusterError> {
-        context.mpi4py_provider().ok_or(ClusterError::RuntimeError {
-            message: "mpi4py is not available for distributed initialization.".to_owned(),
-        })
+        let provider = context.mpi4py_provider();
+        validate_adapter_available(provider.is_some())?;
+        Ok(provider.expect("validated mpi4py provider"))
     }
 }
 
