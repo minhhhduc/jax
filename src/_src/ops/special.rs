@@ -6,6 +6,11 @@ pub fn logsumexp(xs: &[f64]) -> f64 {
         return f64::NEG_INFINITY;
     }
     let max = xs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+    // JAX evaluates `exp(+inf - +inf)` as NaN instead of short-circuiting to
+    // +inf, so preserve that source-visible boundary.
+    if max == f64::INFINITY {
+        return f64::NAN;
+    }
     if !max.is_finite() {
         return max;
     }
