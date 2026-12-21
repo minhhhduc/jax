@@ -23,14 +23,32 @@ fn data(value: &CoreIrValue) -> Vec<f32> {
 #[test]
 fn trapezoid_regular_and_irregular_grids() {
     let y = arr(&[7], vec![1.0, 2.0, 3.0, 2.0, 3.0, 2.0, 1.0]);
-    assert_eq!(data(&integrate::trapezoid(&y, None, 1.0, -1).unwrap()), vec![13.0]);
+    assert_eq!(
+        data(&integrate::trapezoid(&y, None, 1.0, -1).unwrap()),
+        vec![13.0]
+    );
 
     let x = arr(&[7], vec![0.0, 2.0, 5.0, 7.0, 10.0, 15.0, 20.0]);
-    assert_eq!(data(&integrate::trapezoid(&y, Some(&x), 1.0, -1).unwrap()), vec![43.0]);
+    assert_eq!(
+        data(&integrate::trapezoid(&y, Some(&x), 1.0, -1).unwrap()),
+        vec![43.0]
+    );
 
     let mat = arr(&[2, 3], vec![1.0, 2.0, 3.0, 2.0, 4.0, 6.0]);
-    assert_eq!(data(&integrate::trapezoid(&mat, None, 1.0, -1).unwrap()), vec![4.0, 8.0]);
-    assert_eq!(data(&integrate::trapezoid(&mat, None, 2.0, 0).unwrap()), vec![3.0, 6.0, 9.0]);
+    assert_eq!(
+        data(&integrate::trapezoid(&mat, None, 1.0, -1).unwrap()),
+        vec![4.0, 8.0]
+    );
+    assert_eq!(
+        data(&integrate::trapezoid(&mat, None, 2.0, 0).unwrap()),
+        vec![3.0, 6.0, 9.0]
+    );
+
+    let full_rank_x = arr(&[2, 3], vec![0.0, 2.0, 5.0, 0.0, 1.0, 3.0]);
+    assert_eq!(
+        data(&integrate::trapezoid(&mat, Some(&full_rank_x), 1.0, -1).unwrap()),
+        vec![10.5, 13.0]
+    );
 
     assert!(integrate::trapezoid(&y, Some(&arr(&[2], vec![0.0, 1.0])), 1.0, -1).is_err());
 }
