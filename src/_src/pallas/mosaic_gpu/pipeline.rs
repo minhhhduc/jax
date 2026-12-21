@@ -44,13 +44,26 @@ pub fn is_fully_in_bounds(
     let Some(block_shape) = block_shape else {
         return Ok(true);
     };
+    if block_shape.len() != operand_shape.len() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "block_shape and operand_shape must have the same length, got {} and {}",
+                block_shape.len(),
+                operand_shape.len()
+            ),
+        )));
+    }
     for (dim, size) in block_shape.iter().zip(operand_shape) {
         match dim {
             BlockDim::Blocked(block_size) => {
-                // A zero block size would divide by zero in the source; it
-                // cannot come from a canonical block spec, so treat it as an
-                // unsupported layout rather than dividing.
-                if *block_size == 0 || !size.is_multiple_of(*block_size) {
+                if *block_size == 0 {
+                    return Err(CoreIrError::Source(SourceError::new(
+                        SourceErrorClass::ZeroDivisionError,
+                        "integer modulo by zero",
+                    )));
+                }
+                if !size.is_multiple_of(*block_size) {
                     return Ok(false);
                 }
             }

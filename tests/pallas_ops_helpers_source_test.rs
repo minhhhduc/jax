@@ -947,6 +947,12 @@ fn pallas_batch6_pipeline_shard_map_and_jaxpr_fusion() {
     )
     .unwrap());
     assert!(!is_fully_in_bounds(Some(&[BlockDim::Blocked(16)]), &[30]).unwrap());
+    assert!(matches!(
+        is_fully_in_bounds(Some(&[BlockDim::Blocked(0)]), &[30]),
+        Err(jax::_src::core::CoreIrError::Source(error))
+            if error.class() == jax::_src::core::SourceErrorClass::ZeroDivisionError
+    ));
+    assert!(is_fully_in_bounds(Some(&[BlockDim::Blocked(16)]), &[32, 64]).is_err());
 
     assert!(validate_shard_block_containment(&[16, 32], &[8, 16], &[8, 8]).is_ok());
     assert!(validate_shard_block_containment(&[16, 32], &[8, 16], &[12, 8]).is_err());
