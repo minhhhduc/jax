@@ -3,19 +3,97 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 
 /// Registered debugger callback receiving a formatted breakpoint message.
 pub type DebuggerCallback = Arc<dyn Fn(&str) + Send + Sync>;
 
+/// Runtime-provided debugger bindings. Values stay opaque until a debugger
+/// backend chooses how to display or flatten them.
+pub type DebuggerBindings = BTreeMap<String, CoreIrValue>;
+
+/// Frame metadata supplied by the runtime boundary to the frontend.
+#[derive(Clone)]
+pub struct DebuggerFrameInfo {
+    pub filename: String,
+    pub locals: DebuggerBindings,
+    pub code_context: String,
+    pub source: Vec<String>,
+    pub lineno: usize,
+    pub source_start_line: usize,
+}
+
+impl DebuggerFrameInfo {
+    pub fn new(
+        filename: impl Into<String>,
+        locals: DebuggerBindings,
+        code_context: impl Into<String>,
+        source: Vec<String>,
+        lineno: usize,
+        source_start_line: usize,
+    ) -> Self {
+        Self {
+            filename: filename.into(),
+            locals,
+            code_context: code_context.into(),
+            source,
+            lineno,
+            source_start_line,
+        }
+    }
+}
+
 /// Port of upstream `DebuggerFrame` metadata container.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone)]
 pub struct DebuggerFrame {
     pub filename: String,
+    pub locals: DebuggerBindings,
+    pub globals: DebuggerBindings,
     pub code_context: String,
     pub source: Vec<String>,
     pub lineno: usize,
     pub offset: Option<usize>,
+}
+
+impl DebuggerFrame {
+    pub fn new(
+        filename: impl Into<String>,
+        locals: DebuggerBindings,
+        globals: DebuggerBindings,
+        code_context: impl Into<String>,
+        source: Vec<String>,
+        lineno: usize,
+        offset: Option<usize>,
+    ) -> Self {
+        Self {
+            filename: filename.into(),
+            locals,
+            globals,
+            code_context: code_context.into(),
+            source,
+            lineno,
+            offset,
+        }
+    }
+
+    /// Builds the source-facing frame after runtime frame inspection.
+    pub fn from_frame_info(info: DebuggerFrameInfo) -> Self {
+        let offset = info.lineno.saturating_sub(info.source_start_line.max(1));
+        let (source, offset) = if offset >= info.source.len() {
+            (Vec::new(), None)
+        } else {
+            (info.source, Some(offset))
+        };
+        Self::new(
+            info.filename,
+            info.locals,
+            BTreeMap::new(),
+            info.code_context,
+            source,
+            info.lineno,
+            offset,
+        )
+    }
 }
 
 /// Validates mutually exclusive breakpoint arguments matching upstream `breakpoint`.
@@ -78,17 +156,16 @@ fn registry() -> &'static Mutex<BTreeMap<String, Entry>> {
 
 /// Register a named debugger callback with priority (higher runs first).
 pub fn register_debugger(name: &str, callback: DebuggerCallback, priority: i32) {
-    registry().lock().expect("debugger registry poisoned").insert(
-        name.to_owned(),
-        Entry { priority, callback },
-    );
+    registry()
+        .lock()
+        .expect("debugger registry poisoned")
+        .insert(name.to_owned(), Entry { priority, callback });
 }
 
 /// List registered debugger names ordered by descending priority.
 pub fn current_debuggers() -> Vec<String> {
     let guard = registry().lock().expect("debugger registry poisoned");
-    let mut items: Vec<(&String, i32)> =
-        guard.iter().map(|(k, v)| (k, v.priority)).collect();
+    let mut items: Vec<(&String, i32)> = guard.iter().map(|(k, v)| (k, v.priority)).collect();
     items.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(b.0)));
     items.into_iter().map(|(k, _)| k.clone()).collect()
 }
