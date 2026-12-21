@@ -491,13 +491,39 @@ pub fn put_along_axis(
     let rank = shape.len();
     let ax = canonicalize_axis(axis, rank)?;
     let idx_arr = host_array(indices)?;
+    if !matches!(
+        idx_arr.dtype(),
+        DType::Int8
+            | DType::Int16
+            | DType::Int32
+            | DType::Int64
+            | DType::Uint8
+            | DType::Uint16
+            | DType::Uint32
+            | DType::Uint64
+    ) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!("put_along_axis indices must be of integer type, got {}", idx_arr.dtype()),
+        )));
+    }
     let idx_shape = idx_arr.shape().to_vec();
     if idx_shape.len() != rank {
         return Err(value_error("indices and arr must have the same number of dimensions"));
     }
+    if idx_shape.iter().enumerate().any(|(dim, &size)| {
+        dim != ax && shape[dim] != 1 && size > shape[dim]
+    }) {
+        return Err(value_error(
+            "indices shape cannot exceed arr shape outside the indexed axis",
+        ));
+    }
     let mut out_nums = storage_to_nums(a.storage());
     let idx_nums = storage_to_nums(idx_arr.storage());
     let val_nums = storage_to_nums(host_array(values)?.storage());
+    if val_nums.is_empty() {
+        return Err(value_error("put_along_axis values must not be empty"));
+    }
     let out_strides = row_major_strides(&shape);
     let idx_strides = row_major_strides(&idx_shape);
     for (flat, &idx_num) in idx_nums.iter().enumerate() {
