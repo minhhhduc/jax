@@ -189,6 +189,35 @@ fn mosaic_gpu_utils_constraints_and_mask_info() {
 }
 
 #[test]
+fn mosaic_gpu_constraints_expression_contracts() {
+    use std::collections::HashMap;
+
+    use jax::experimental::mosaic::gpu::constraints::{
+        reduce_expression, CollapseShape, Constant, Expression, MemorySpace, Reduce,
+        SmemTransforms, Transpose, Variable,
+    };
+
+    let variable = Variable::new("x", vec![8, 16], MemorySpace::Smem);
+    let transforms = SmemTransforms::new(Some(vec![2, 4]), Some(128)).unwrap();
+    let mut assignments = HashMap::new();
+    assignments.insert(variable.clone(), Constant::SmemTransforms(transforms));
+
+    let transpose = Transpose::new(Expression::Variable(variable.clone()), vec![1, 0]).unwrap();
+    let reduced = reduce_expression(&Expression::Transpose(Box::new(transpose)), &assignments)
+        .unwrap();
+    assert_eq!(
+        reduced,
+        Expression::Constant(Constant::SmemTransforms(
+            SmemTransforms::new(Some(vec![4, 2]), Some(128)).unwrap()
+        ))
+    );
+    assert!(Transpose::new(Expression::Variable(variable.clone()), vec![0, 0]).is_err());
+    assert!(CollapseShape::new(Expression::Variable(variable.clone()), vec![2, 4], vec![0, 2])
+        .is_err());
+    assert!(Reduce::new(Expression::Variable(variable), vec![], 2, false).is_err());
+}
+
+#[test]
 fn tiling_flash_blocks_and_tuned_sizes() {
     use jax::experimental::mosaic::gpu::fragmented_array::Tiling;
     use jax::experimental::pallas::ops::tpu::flash_attention::{BlockSizes, NUM_LANES, NUM_SUBLANES};
