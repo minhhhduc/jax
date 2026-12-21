@@ -75,6 +75,7 @@ pub mod ops;
 pub mod pallas;
 pub mod partition_spec;
 pub mod path;
+pub mod pickle_util;
 pub mod pjit;
 pub mod pmap;
 pub mod pretty_printer;
