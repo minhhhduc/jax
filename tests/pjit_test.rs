@@ -5,7 +5,8 @@ use jax::_src::core::{
 };
 use jax::_src::dtypes::DType;
 use jax::_src::effects::Effects;
-use jax::_src::pjit::{PjitOptions, pjit_lower, validate_aval_shardings};
+use jax::_src::core::Inline;
+use jax::_src::pjit::{PjitFrontendOptions, PjitOptions, pjit_lower, validate_aval_shardings};
 use jax::_src::sharding::Sharding;
 use jax::_src::source_info_util::new_source_info;
 use num_bigint::BigInt;
@@ -127,4 +128,38 @@ fn pjit_aval_sharding_contracts_validate_shape_and_unspecified_entries() {
             .contains("pjit arguments with pytree key path arg0")
     );
     assert!(validate_aval_shardings(&[None], &[&[4]], &[], "pjit outputs").is_err());
+}
+
+#[test]
+fn pjit_frontend_contract_normalizes_arguments_and_placement() {
+    let frontend = PjitFrontendOptions {
+        static_argnums: vec![0],
+        static_argnames: vec!["scale".to_owned()],
+        donate_argnums: vec![1],
+        donate_argnames: vec!["x".to_owned()],
+        keep_unused: true,
+        inline: Inline::JaxLate,
+        ..Default::default()
+    };
+    frontend.validate(3, false, false).unwrap();
+    assert_eq!(frontend.dynamic_donation_mask(3).unwrap(), [true, false]);
+    assert!(frontend.keep_unused);
+    assert_eq!(frontend.inline, Inline::JaxLate);
+
+    let error = PjitFrontendOptions {
+        static_argnums: vec![0],
+        donate_argnums: vec![0],
+        ..Default::default()
+    }
+    .validate(1, false, false)
+    .unwrap_err();
+    assert!(error.to_string().contains("cannot intersect"));
+
+    let error = PjitFrontendOptions {
+        backend: Some("cpu".to_owned()),
+        ..Default::default()
+    }
+    .validate(1, true, false)
+    .unwrap_err();
+    assert!(error.to_string().contains("in_shardings should not be specified"));
 }

@@ -3,11 +3,11 @@
 
 use std::collections::BTreeSet;
 
-use jaxlib::pjrt_client::PjrtClient;
+use jaxlib::pjrt_client::{PjrtClient, PjrtDevice};
 
 use crate::_src::api_util::rebase_donate_argnums;
 use crate::_src::compiler::{CompileOptions, CompilerError};
-use crate::_src::core::{CoreIrError, Jaxpr, SourceError, SourceErrorClass};
+use crate::_src::core::{CoreIrError, Inline, Jaxpr, SourceError, SourceErrorClass};
 use crate::_src::sharding::Sharding;
 use crate::_src::stages::{Compiled, Lowered};
 
@@ -47,6 +47,106 @@ pub fn validate_aval_shardings(
         })?;
     }
     Ok(())
+}
+
+/// Front-end arguments normalized before a `jit`/`pjit` call is traced.
+///
+/// This is the Rust contract equivalent of the source `PjitInfo` fields that
+/// affect argument selection and placement. The lowering options remain
+/// separate because static arguments are removed before the lowered `Jaxpr`
+/// reaches [`pjit_lower`].
+#[derive(Clone, Debug)]
+pub struct PjitFrontendOptions {
+    pub static_argnums: Vec<usize>,
+    pub static_argnames: Vec<String>,
+    pub donate_argnums: Vec<usize>,
+    pub donate_argnames: Vec<String>,
+    pub keep_unused: bool,
+    pub inline: Inline,
+    pub device: Option<PjrtDevice>,
+    pub backend: Option<String>,
+}
+
+impl Default for PjitFrontendOptions {
+    fn default() -> Self {
+        Self {
+            static_argnums: Vec::new(),
+            static_argnames: Vec::new(),
+            donate_argnums: Vec::new(),
+            donate_argnames: Vec::new(),
+            keep_unused: false,
+            inline: Inline::Auto,
+            device: None,
+            backend: None,
+        }
+    }
+}
+
+impl PjitFrontendOptions {
+    /// Validate source argument and placement contracts before tracing.
+    pub fn validate(
+        &self,
+        num_inputs: usize,
+        in_shardings_specified: bool,
+        out_shardings_specified: bool,
+    ) -> Result<(), CoreIrError> {
+        for (name, argnums) in [
+            ("static_argnums", &self.static_argnums),
+            ("donate_argnums", &self.donate_argnums),
+        ] {
+            for &argnum in argnums {
+                if argnum >= num_inputs {
+                    return Err(value_error(format!(
+                        "{name} entry {argnum} out of bounds for {num_inputs} inputs"
+                    )));
+                }
+            }
+        }
+
+        rebase_donate_argnums(&self.donate_argnums, &self.static_argnums)
+            .map_err(CoreIrError::Source)?;
+
+        let static_names = self.static_argnames.iter().collect::<BTreeSet<_>>();
+        let donate_names = self.donate_argnames.iter().collect::<BTreeSet<_>>();
+        if let Some(name) = static_names.intersection(&donate_names).next() {
+            return Err(value_error(format!(
+                "static_argnames and donate_argnames cannot intersect. Argument name {name} appears in both"
+            )));
+        }
+
+        if self.device.is_some() && self.backend.is_some() {
+            return Err(value_error(format!(
+                "can't specify both a device and a backend, got device={:?} and backend={:?}",
+                self.device, self.backend
+            )));
+        }
+        if self.device.is_some() || self.backend.is_some() {
+            if in_shardings_specified {
+                return Err(value_error(
+                    "If backend or device is specified on jit, then in_shardings should not be specified.",
+                ));
+            }
+            if out_shardings_specified {
+                return Err(value_error(
+                    "If backend or device is specified on jit, then out_shardings should not be specified.",
+                ));
+            }
+        }
+        Ok(())
+    }
+
+    /// Return the donation mask after static positional arguments are removed.
+    pub fn dynamic_donation_mask(&self, num_inputs: usize) -> Result<Vec<bool>, CoreIrError> {
+        self.validate(num_inputs, false, false)?;
+        let static_set = self.static_argnums.iter().copied().collect::<BTreeSet<_>>();
+        let rebased = rebase_donate_argnums(&self.donate_argnums, &self.static_argnums)
+            .map_err(CoreIrError::Source)?;
+        let mut donated = vec![false; num_inputs - static_set.len()];
+        for argnum in rebased {
+            donated[argnum] = true;
+        }
+        Ok(donated)
+    }
 }
 
 /// Configuration metadata for a partitioned `pjit` computation.
