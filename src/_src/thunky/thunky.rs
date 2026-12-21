@@ -3,6 +3,8 @@
 use std::collections::HashSet;
 use std::sync::OnceLock;
 
+use serde_json::Value;
+
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{DType, itemsize_bits};
 
@@ -138,7 +140,7 @@ pub struct CustomCallSpec {
     pub target_name: String,
     pub operands: Vec<SliceSpec>,
     pub results: Vec<SliceSpec>,
-    pub backend_config: Vec<(String, String)>,
+    pub backend_config: Vec<(String, Value)>,
 }
 
 /// Contract descriptor for multi-stream execution.
@@ -162,8 +164,20 @@ pub fn memzero(slice: &SliceSpec) -> Result<(), CoreIrError> {
 
 /// Validates the source `memset` 32-bit scalar and element contract.
 pub fn memset(slice: &SliceSpec, _value_bits: u32) -> Result<(), CoreIrError> {
-    let bits = itemsize_bits(slice.dtype).map_err(|error| value_error(error.to_string()))?;
-    if bits != 32 {
+    validate_memset_value(slice, DType::Uint32)
+}
+
+/// Validates the scalar dtype and destination element width used by Python's memset.
+pub fn validate_memset_value(slice: &SliceSpec, value_dtype: DType) -> Result<(), CoreIrError> {
+    let value_bits = itemsize_bits(value_dtype).map_err(|error| value_error(error.to_string()))?;
+    if value_bits != 32 {
+        return Err(not_implemented(format!(
+            "thunky.memset currently only supports 32-bit scalar values, got {value_dtype}"
+        )));
+    }
+    let element_bits =
+        itemsize_bits(slice.dtype).map_err(|error| value_error(error.to_string()))?;
+    if element_bits != 32 {
         return Err(not_implemented(format!(
             "thunky.memset currently only supports 32-bit element types, got {}",
             slice.dtype
@@ -220,7 +234,7 @@ pub fn custom_call(
     target_name: impl Into<String>,
     operands: &[SliceSpec],
     results: &[SliceSpec],
-    backend_config: Option<&[(&str, &str)]>,
+    backend_config: Option<&[(&str, Value)]>,
 ) -> Result<CustomCallSpec, CoreIrError> {
     for slice in operands.iter().chain(results) {
         slice.nbytes()?;
@@ -228,7 +242,7 @@ pub fn custom_call(
     let mut config = backend_config
         .unwrap_or_default()
         .iter()
-        .map(|(key, value)| ((*key).to_owned(), (*value).to_owned()))
+        .map(|(key, value)| ((*key).to_owned(), value.clone()))
         .collect::<Vec<_>>();
     config.sort_by(|left, right| left.0.cmp(&right.0));
     Ok(CustomCallSpec {
@@ -376,29 +390,40 @@ pub fn collective_permute(
     source_target_pairs: &[(usize, usize)],
     group_size: usize,
 ) -> Result<(), CoreIrError> {
-    if group_size == 0 {
-        return Err(value_error(
-            "collective_permute requires a non-empty replica group",
-        ));
-    }
+    normalize_collective_permute_pairs(source_target_pairs, group_size)?;
     if src.nbytes()? != dst.nbytes()? || src.dtype != dst.dtype {
         return Err(value_error(format!(
             "collective_permute buffer mismatch: {src:?} vs {dst:?}"
         )));
     }
+    Ok(())
+}
+
+/// Applies the source modulo-group normalization and uniqueness checks.
+pub fn normalize_collective_permute_pairs(
+    source_target_pairs: &[(usize, usize)],
+    group_size: usize,
+) -> Result<Vec<(usize, usize)>, CoreIrError> {
+    if group_size == 0 {
+        return Err(value_error(
+            "collective_permute requires a non-empty replica group",
+        ));
+    }
+    let pairs = source_target_pairs
+        .iter()
+        .map(|&(source, target)| (source % group_size, target % group_size))
+        .collect::<Vec<_>>();
     let mut sources = HashSet::new();
     let mut destinations = HashSet::new();
-    if source_target_pairs.iter().any(|&(source, target)| {
-        source >= group_size
-            || target >= group_size
-            || !sources.insert(source)
-            || !destinations.insert(target)
-    }) {
+    if pairs
+        .iter()
+        .any(|&(source, target)| !sources.insert(source) || !destinations.insert(target))
+    {
         return Err(value_error(format!(
             "collective_permute sources and destinations must be unique, got {source_target_pairs:?}."
         )));
     }
-    Ok(())
+    Ok(pairs)
 }
 
 pub fn validate_axis_index_groups(groups: Option<&[Vec<usize>]>) -> Result<(), CoreIrError> {
@@ -410,6 +435,23 @@ pub fn validate_axis_index_groups(groups: Option<&[Vec<usize>]>) -> Result<(), C
         return Err(value_error(
             "axis_index_groups must cover all indices exactly once",
         ));
+    }
+    Ok(())
+}
+
+/// Adds the source mesh-size check to [`validate_axis_index_groups`].
+pub fn validate_axis_index_groups_for_size(
+    groups: Option<&[Vec<usize>]>,
+    axis_size: usize,
+) -> Result<(), CoreIrError> {
+    validate_axis_index_groups(groups)?;
+    if let Some(groups) = groups {
+        let total = groups.iter().map(Vec::len).sum::<usize>();
+        if total != axis_size {
+            return Err(value_error(format!(
+                "axis_index_groups total size ({total}) must match axis size ({axis_size})"
+            )));
+        }
     }
     Ok(())
 }
