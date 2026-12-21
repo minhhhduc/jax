@@ -374,6 +374,11 @@ impl TransposeTransform {
         if unique.len() != permutation.len() {
             return Err(value_error("All elements of `permutation` must be unique"));
         }
+        if unique != (0..permutation.len()).collect::<Vec<_>>() {
+            return Err(value_error(format!(
+                "Permutation must contain each dimension exactly once, got {permutation:?}"
+            )));
+        }
         Ok(Self { permutation })
     }
 
@@ -620,6 +625,70 @@ impl SubBytePackingTransform {
     /// Source `batch`.
     pub const fn batch(self) -> Self {
         self
+    }
+}
+
+/// A native-independent memref transform contract.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum MemRefTransform {
+    Tile(TileTransform),
+    Transpose(TransposeTransform),
+    CollapseLeadingIndices(CollapseLeadingIndicesTransform),
+    DropUnitDims(DropUnitDimsTransform),
+    SubBytePacking(SubBytePackingTransform),
+}
+
+impl MemRefTransform {
+    pub fn transform_gmem_shape(&self, shape: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        match self {
+            Self::Tile(transform) => transform.transform_gmem_shape(shape),
+            Self::Transpose(transform) => transform.transform_shape(shape),
+            Self::CollapseLeadingIndices(transform) => Err(transform.transform_gmem_shape()),
+            Self::DropUnitDims(transform) => transform.transform_shape(shape),
+            Self::SubBytePacking(transform) => transform.transform_shape(shape),
+        }
+    }
+
+    pub fn transform_index(&self, index: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        match self {
+            Self::Tile(transform) => transform.transform_index(index),
+            Self::Transpose(transform) => transform.transform_index(index),
+            Self::CollapseLeadingIndices(transform) => Ok(transform.transform_index(index)),
+            Self::DropUnitDims(transform) => Ok(transform.transform_index(index)),
+            Self::SubBytePacking(transform) => transform.transform_index(index),
+        }
+    }
+
+    pub fn transform_shape(&self, shape: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        match self {
+            Self::Tile(transform) => transform.transform_shape(shape),
+            Self::Transpose(transform) => transform.transform_shape(shape),
+            Self::CollapseLeadingIndices(transform) => transform.transform_shape(shape),
+            Self::DropUnitDims(transform) => transform.transform_shape(shape),
+            Self::SubBytePacking(transform) => transform.transform_shape(shape),
+        }
+    }
+
+    pub fn transform_strides(&self, strides: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        match self {
+            Self::Tile(transform) => transform.transform_strides(strides),
+            Self::Transpose(transform) => transform.transform_strides(strides),
+            Self::CollapseLeadingIndices(transform) => Ok(transform.transform_strides(strides)),
+            Self::DropUnitDims(transform) => Ok(transform.transform_strides(strides)),
+            Self::SubBytePacking(transform) => transform.transform_strides(strides),
+        }
+    }
+
+    pub fn batch(&self, leading_rank: usize) -> Result<Self, CoreIrError> {
+        match self {
+            Self::Tile(transform) => Ok(Self::Tile(transform.clone())),
+            Self::Transpose(transform) => Ok(Self::Transpose(transform.batch(leading_rank)?)),
+            Self::CollapseLeadingIndices(_) => Err(not_implemented(
+                "CollapseLeadingIndicesTransform.batch",
+            )),
+            Self::DropUnitDims(_) => Err(not_implemented("DropUnitDimsTransform.batch")),
+            Self::SubBytePacking(transform) => Ok(Self::SubBytePacking(*transform)),
+        }
     }
 }
 
