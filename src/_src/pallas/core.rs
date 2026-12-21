@@ -1669,8 +1669,15 @@ pub enum GridSpecInput {
     Single(usize),
     /// A positional grid.
     Tuple(Vec<usize>),
+    /// A positional grid containing static or dynamic dimensions.
+    ///
+    /// The source accepts concrete, symbolic, and array-valued dimensions;
+    /// `GridMappingDim::Dynamic` is the Rust descriptor for the latter two.
+    Dimensions(Vec<GridMappingDim>),
     /// A named grid of `(name, size)` pairs.
     Named(Vec<(String, usize)>),
+    /// A named grid containing static or dynamic dimensions.
+    NamedDimensions(Vec<(String, GridMappingDim)>),
 }
 
 /// Source `GridSpec`: the grid parameters for `pallas_call`.
@@ -1703,12 +1710,18 @@ impl GridSpec {
                 None,
                 sizes.into_iter().map(GridMappingDim::Static).collect(),
             ),
+            GridSpecInput::Dimensions(dimensions) => (None, dimensions),
             GridSpecInput::Named(pairs) => {
                 let (names, sizes): (Vec<String>, Vec<usize>) = pairs.into_iter().unzip();
                 (
                     Some(names),
                     sizes.into_iter().map(GridMappingDim::Static).collect(),
                 )
+            }
+            GridSpecInput::NamedDimensions(pairs) => {
+                let (names, dimensions): (Vec<String>, Vec<GridMappingDim>) =
+                    pairs.into_iter().unzip();
+                (Some(names), dimensions)
             }
         };
         Ok(Self {

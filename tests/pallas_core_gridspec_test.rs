@@ -62,6 +62,32 @@ fn grid_specs_normalize_their_grid_forms() {
     .unwrap();
     assert_eq!(spec.grid_names, Some(vec!["i".to_owned(), "j".to_owned()]));
     assert_eq!(spec.grid.len(), 2);
+
+    let dynamic = GridSpec::new(
+        GridSpecInput::Dimensions(vec![
+            GridMappingDim::Static(4),
+            GridMappingDim::Dynamic(core::DYNAMIC_GRID_DIM),
+        ]),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(dynamic.grid[1], GridMappingDim::Dynamic(core::DYNAMIC_GRID_DIM));
+    assert!(dynamic.grid_names.is_none());
+
+    let named_dynamic = GridSpec::new(
+        GridSpecInput::NamedDimensions(vec![
+            ("i".to_owned(), GridMappingDim::Static(4)),
+            ("j".to_owned(), GridMappingDim::Dynamic(core::DYNAMIC_GRID_DIM)),
+        ]),
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(named_dynamic.grid_names, Some(vec!["i".to_owned(), "j".to_owned()]));
+    assert_eq!(named_dynamic.grid[1], GridMappingDim::Dynamic(core::DYNAMIC_GRID_DIM));
 }
 
 #[test]
