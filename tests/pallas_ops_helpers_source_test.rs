@@ -73,7 +73,9 @@ fn mosaic_gpu_tcgen05_mma_utils_and_wgmma() {
     use jax::experimental::mosaic::gpu::tcgen05::{
         create_instr_descriptor, TMEM_EXCLUSIVE_MAX_COLS, TMEM_MAX_COLS, TMEM_ROWS,
     };
-    use jax::experimental::mosaic::gpu::wgmma::validate_wgmma_zero_args;
+    use jax::experimental::mosaic::gpu::wgmma::{
+        validate_wgmma_shape_contract, validate_wgmma_zero_args,
+    };
 
     assert_eq!(TMEM_ROWS, 128);
     assert_eq!(TMEM_MAX_COLS, 512);
@@ -159,6 +161,15 @@ fn mosaic_gpu_tcgen05_mma_utils_and_wgmma() {
     assert!(validate_wgmma_zero_args(64, 16, Some(true)).is_ok());
     assert!(validate_wgmma_zero_args(32, 16, None).is_err());
     assert!(validate_wgmma_zero_args(64, 16, Some(false)).is_err());
+    assert_eq!(
+        validate_wgmma_shape_contract(&[1, 2, 64, 32], &[2, 2, 32, 64], &[64, 128], 128, 2)
+            .unwrap(),
+        (64, 128, 64)
+    );
+    assert!(validate_wgmma_shape_contract(&[1, 2, 64, 32], &[2, 2, 32, 64], &[64, 64], 128, 2)
+        .is_err());
+    assert!(validate_wgmma_shape_contract(&[1, 2, 64, 32], &[2, 2, 32, 64], &[64, 128], 16, 2)
+        .is_err());
 }
 
 #[test]

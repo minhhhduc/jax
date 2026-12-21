@@ -24,3 +24,78 @@ pub fn validate_wgmma_zero_args(
     }
     Ok(())
 }
+
+/// Validate the shape contract consumed by the native WGMMA lowering.
+pub fn validate_wgmma_shape_contract(
+    a_shape: &[usize],
+    b_shape: &[usize],
+    accumulator_shape: &[usize],
+    swizzle_bytes: usize,
+    element_bytes: usize,
+) -> Result<(usize, usize, usize), CoreIrError> {
+    if swizzle_bytes == 16 {
+        return Err(CoreIrError::NotImplemented {
+            method: "wgmma unswizzled descriptors",
+        });
+    }
+    if element_bytes == 0 || !swizzle_bytes.is_multiple_of(element_bytes) {
+        return Err(value_error(
+            "WGMMA swizzle must be divisible by element width",
+        ));
+    }
+    let a = tiled_shape(a_shape)?;
+    let b = tiled_shape(b_shape)?;
+    if a[1] != b[0] {
+        return Err(value_error(format!(
+            "WGMMA requires A and B to have the same contraction dimension (K), got {} and {}",
+            a[1], b[0]
+        )));
+    }
+    if accumulator_shape != [a[0], b[1]] {
+        return Err(value_error(format!(
+            "Accumulator shape mismatch: expected [{}, {}], got {accumulator_shape:?}",
+            a[0], b[1]
+        )));
+    }
+    if b[1] > 256 || !b[1].is_multiple_of(8) {
+        return Err(value_error(format!(
+            "N must be a multiple of 8 and <= 256, got: {}",
+            b[1]
+        )));
+    }
+    if !a[0].is_multiple_of(64) {
+        return Err(value_error(format!(
+            "M must be a multiple of 64, got: {}",
+            a[0]
+        )));
+    }
+    let k_group = swizzle_bytes / element_bytes;
+    if !a[1].is_multiple_of(k_group) {
+        return Err(value_error(format!(
+            "K must be a multiple of {k_group}, got: {}",
+            a[1]
+        )));
+    }
+    Ok((a[0], b[1], a[1]))
+}
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+fn tiled_shape(shape: &[usize]) -> Result<[usize; 2], CoreIrError> {
+    if shape.len() != 4 {
+        return Err(value_error(format!(
+            "WGMMA operands must be rank-4 tiled memrefs, got rank {}",
+            shape.len()
+        )));
+    }
+    Ok([
+        shape[0]
+            .checked_mul(shape[2])
+            .ok_or_else(|| value_error("WGMMA M shape exceeds usize"))?,
+        shape[1]
+            .checked_mul(shape[3])
+            .ok_or_else(|| value_error("WGMMA K/N shape exceeds usize"))?,
+    ])
+}
