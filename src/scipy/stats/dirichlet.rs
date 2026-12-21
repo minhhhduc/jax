@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 
@@ -28,6 +29,9 @@ fn dtype_of(x: &CoreIrValue) -> Result<crate::_src::dtypes::DType, CoreIrError> 
 
 /// `dirichlet.logpdf`.
 pub fn logpdf(x: &CoreIrValue, alpha: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, alpha])?;
+    let x = &promoted[0];
+    let alpha = &promoted[1];
     let dtype = dtype_of(x)?;
     let one = typed(1.0, dtype)?;
     let x_shape = crate::_src::lax::eval::host_shape(x)?;

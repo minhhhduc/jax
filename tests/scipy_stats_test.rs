@@ -303,6 +303,34 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
             .storage(),
         HostStorage::F32(_)
     ));
+
+    let integer_alpha =
+        Arc::new(HostArray::from_storage(vec![2], HostStorage::I32(vec![1, 1])).unwrap())
+            as CoreIrValue;
+    let dirichlet = dirichlet::logpdf(&integer_x, &integer_alpha).unwrap();
+    assert!(matches!(
+        (&*dirichlet as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
+
+    let truncnorm = truncnorm::logpdf(
+        &integer_x,
+        &integer_zero,
+        &integer_one,
+        &integer_zero,
+        &integer_one,
+    )
+    .unwrap();
+    assert!(matches!(
+        (&*truncnorm as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
 }
 
 #[test]

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 use crate::scipy::stats::norm;
@@ -62,6 +63,12 @@ pub fn logpdf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, a, b, loc, scale])?;
+    let x = &promoted[0];
+    let a = &promoted[1];
+    let b = &promoted[2];
+    let loc = &promoted[3];
+    let scale = &promoted[4];
     let dtype = dtype_of(x)?;
     let val = jnp::subtract(&norm::logpdf(x, loc, scale)?, &log_gauss_mass(a, b)?)?;
     let x_scaled = jnp::divide(&jnp::subtract(x, loc)?, scale)?;
@@ -90,6 +97,12 @@ pub fn logcdf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, a, b, loc, scale])?;
+    let x = &promoted[0];
+    let a = &promoted[1];
+    let b = &promoted[2];
+    let loc = &promoted[3];
+    let scale = &promoted[4];
     let dtype = dtype_of(x)?;
     let zero = typed(0.0, dtype)?;
     let neg_inf = typed(f32::NEG_INFINITY, dtype)?;
@@ -132,6 +145,12 @@ pub fn logsf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, a, b, loc, scale])?;
+    let x = &promoted[0];
+    let a = &promoted[1];
+    let b = &promoted[2];
+    let loc = &promoted[3];
+    let scale = &promoted[4];
     logcdf(
         &jnp::negative(x)?,
         &jnp::negative(b)?,
