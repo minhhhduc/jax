@@ -9,7 +9,9 @@ use jax::_src::core::{
     typecompat, typematch,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::effects::{Effects, ErrorEffect};
+use jax::_src::effects::{
+    Effect, EffectValue, Effects, ErrorEffect, JaxprInputEffectClass,
+};
 use jax::_src::source_info_util::new_source_info;
 
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -18,6 +20,33 @@ struct Boom;
 impl std::fmt::Display for Boom {
     fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         formatter.write_str("Boom")
+    }
+}
+
+#[derive(Debug)]
+struct VarInputEffect {
+    var: Var,
+}
+
+impl Effect for VarInputEffect {
+    fn jaxpr_input_effect_var(&self) -> Option<&dyn JaxprInputEffectClass<Input = Var>> {
+        Some(self)
+    }
+}
+
+impl JaxprInputEffectClass for VarInputEffect {
+    type Input = Var;
+
+    fn source_class_id(&self) -> std::any::TypeId {
+        std::any::TypeId::of::<Self>()
+    }
+
+    fn input(&self) -> &Self::Input {
+        &self.var
+    }
+
+    fn replace_input(&self, input: Self::Input) -> Self {
+        Self { var: input }
     }
 }
 
@@ -279,6 +308,56 @@ fn effect_mismatches_are_rejected() {
         "{}",
         error.message()
     );
+}
+
+#[test]
+fn jaxpr_input_effects_must_reference_a_lambda_input() {
+    let x = Var::new(scalar_aval(DType::Float32, false));
+    let y = Var::new(scalar_aval(DType::Float32, false));
+    let foreign = Var::new(scalar_aval(DType::Float32, false));
+    let effect = EffectValue::new(VarInputEffect { var: foreign });
+    let primitive = Primitive::new("check_input_effect");
+    let inferred_effect = effect.clone();
+    primitive.def_effectful_abstract_eval(Arc::new(move |args, _| {
+        let mut effects = Effects::new();
+        effects.insert(inferred_effect.clone());
+        Ok(Arc::new(JaxprTuple::new(vec![
+            args[0].clone(),
+            Arc::new(effects) as CoreIrValue,
+        ])) as CoreIrValue)
+    }));
+    let mut equation_effects = Effects::new();
+    equation_effects.insert(effect.clone());
+    let mut jaxpr_effects = Effects::new();
+    jaxpr_effects.insert(effect);
+    let jaxpr = Jaxpr::new_normal(
+        &EmptyCtxProvider,
+        Vec::new(),
+        vec![x.clone()],
+        vec![Atom::Var(y.clone())],
+        vec![new_jaxpr_eqn(
+            vec![Atom::Var(x)],
+            vec![y],
+            PrimitiveRef::from(&primitive),
+            IndexMap::new(),
+            equation_effects,
+            Some(new_source_info()),
+            ctx(),
+        )],
+        jaxpr_effects,
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+
+    let error = check_jaxpr(&jaxpr).unwrap_err();
+    assert_eq!(error.class(), SourceErrorClass::JaxprTypeError);
+    assert!(error
+        .message()
+        .contains("Invalid `JaxprInputEffect`: must correspond to a jaxpr invar"),
+        "{}",
+        error.message());
 }
 
 #[test]
