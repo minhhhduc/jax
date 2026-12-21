@@ -13,6 +13,7 @@ use crate::_src::compiler::{
 };
 use crate::_src::core::{CoreIrError, Jaxpr, SourceError, SourceErrorClass};
 use crate::_src::dispatch::{device_to_host, execute_compiled, host_to_device};
+use crate::_src::dtypes::{DType, DTypeKind};
 use crate::_src::host_array::HostArray;
 use crate::_src::xla_bridge::{self, PjrtBackend, XlaBridgeError};
 
@@ -159,4 +160,71 @@ pub fn backend_pjrt_c_api_version(backend: &PjrtBackend) -> (i32, i32) {
 /// Return the canonical platform name reported by `backend` (e.g. `"cpu"`).
 pub fn default_backend(backend: &PjrtBackend) -> Result<String, XlaBridgeError> {
     xla_bridge::default_backend(&backend.client)
+}
+
+/// Validate the dtype and scalar-output contract shared by `grad` and
+/// `value_and_grad` before tracing reaches the autodiff provider.
+pub fn validate_grad_contract(
+    argnums: &[usize],
+    arg_dtypes: &[DType],
+    output_shape: &[usize],
+    output_dtype: DType,
+    holomorphic: bool,
+    allow_int: bool,
+) -> Result<(), CoreIrError> {
+    if argnums.is_empty() {
+        return Err(type_error(
+            "grad requires at least one differentiated argument",
+        ));
+    }
+    for &argnum in argnums {
+        let dtype = arg_dtypes.get(argnum).ok_or_else(|| {
+            type_error(format!(
+                "differentiating with respect to argnum={argnum} requires a corresponding positional argument"
+            ))
+        })?;
+        if holomorphic {
+            if dtype.kind() != DTypeKind::ComplexFloating {
+                return Err(type_error(format!(
+                    "grad with holomorphic=True requires inputs with complex dtype, but got {dtype}"
+                )));
+            }
+        } else {
+            let discrete = matches!(
+                dtype.kind(),
+                DTypeKind::Bool | DTypeKind::SignedInteger | DTypeKind::UnsignedInteger
+            );
+            if discrete && !allow_int {
+                return Err(type_error(format!(
+                    "grad requires real- or complex-valued inputs, but got {dtype}; set allow_int=True for integer inputs"
+                )));
+            }
+            if !crate::_src::dtypes::is_inexact(*dtype) && !discrete {
+                return Err(type_error(format!(
+                    "grad requires numerical-valued inputs, but got {dtype}"
+                )));
+            }
+        }
+    }
+    if !output_shape.is_empty() {
+        return Err(type_error(format!(
+            "Gradient only defined for scalar-output functions; output shape was {output_shape:?}"
+        )));
+    }
+    if holomorphic {
+        if output_dtype.kind() != DTypeKind::ComplexFloating {
+            return Err(type_error(format!(
+                "grad with holomorphic=True requires outputs with complex dtype, but got {output_dtype}"
+            )));
+        }
+    } else if output_dtype.kind() != DTypeKind::RealFloating {
+        return Err(type_error(format!(
+            "grad requires real-valued outputs, but got {output_dtype}"
+        )));
+    }
+    Ok(())
+}
+
+fn type_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
 }

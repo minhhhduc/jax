@@ -49,6 +49,66 @@ fn splash_attention_masks_match_upstream() {
 }
 
 #[test]
+fn api_gradient_contracts() {
+    use jax::_src::api::validate_grad_contract;
+
+    assert!(validate_grad_contract(
+        &[0],
+        &[DType::Float32],
+        &[],
+        DType::Float32,
+        false,
+        false,
+    )
+    .is_ok());
+    assert!(validate_grad_contract(
+        &[0],
+        &[DType::Int32],
+        &[],
+        DType::Float32,
+        false,
+        false,
+    )
+    .is_err());
+    assert!(validate_grad_contract(
+        &[0],
+        &[DType::Int32],
+        &[],
+        DType::Float32,
+        false,
+        true,
+    )
+    .is_ok());
+    assert!(validate_grad_contract(
+        &[0],
+        &[DType::Complex64],
+        &[],
+        DType::Complex64,
+        true,
+        false,
+    )
+    .is_ok());
+    assert!(validate_grad_contract(
+        &[0],
+        &[DType::Float32],
+        &[1],
+        DType::Float32,
+        false,
+        false,
+    )
+    .is_err());
+    assert!(validate_grad_contract(
+        &[1],
+        &[DType::Float32],
+        &[],
+        DType::Float32,
+        false,
+        false,
+    )
+    .is_err());
+}
+
+#[test]
 fn megablox_common_and_prng_utils() {
     assert_eq!(parse_tpu_generation("TPU v5p").unwrap(), 5);
     assert_eq!(parse_tpu_generation("TPU7x").unwrap(), 7);
