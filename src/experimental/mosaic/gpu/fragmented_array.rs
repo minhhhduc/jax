@@ -152,9 +152,7 @@ pub fn tmem_native_layout_default() -> crate::experimental::mosaic::gpu::layouts
 
 /// Source `TMA_INDICES_LAYOUT`.
 pub fn tma_indices_layout() -> crate::experimental::mosaic::gpu::layouts::FragmentedLayout {
-    use crate::experimental::mosaic::gpu::layouts::{
-        FragmentedLayout, Replicated, WarpOrLaneDim,
-    };
+    use crate::experimental::mosaic::gpu::layouts::{FragmentedLayout, Replicated, WarpOrLaneDim};
     FragmentedLayout::TiledLayout {
         tiles: vec![vec![16], vec![4]],
         warp_dims: vec![WarpOrLaneDim::Dim(-2)],
@@ -165,9 +163,7 @@ pub fn tma_indices_layout() -> crate::experimental::mosaic::gpu::layouts::Fragme
 
 /// Source `TMA_INDICES_4_LAYOUT`.
 pub fn tma_indices_4_layout() -> crate::experimental::mosaic::gpu::layouts::FragmentedLayout {
-    use crate::experimental::mosaic::gpu::layouts::{
-        FragmentedLayout, Replicated, WarpOrLaneDim,
-    };
+    use crate::experimental::mosaic::gpu::layouts::{FragmentedLayout, Replicated, WarpOrLaneDim};
     FragmentedLayout::TiledLayout {
         tiles: vec![vec![4]],
         warp_dims: vec![WarpOrLaneDim::Replicated(Replicated { times: 4 })],
@@ -261,10 +257,8 @@ impl LayoutDim {
     fn product_term(self, min_tiled_shape: &[usize]) -> Result<usize, CoreIrError> {
         match self {
             Self::Dim(index) => {
-                let normalized = usize::try_from(
-                    min_tiled_shape.len() as isize + index,
-                )
-                .map_err(|_| value_error("Dimension out of range"))?;
+                let normalized = usize::try_from(min_tiled_shape.len() as isize + index)
+                    .map_err(|_| value_error("Dimension out of range"))?;
                 min_tiled_shape
                     .get(normalized)
                     .copied()
@@ -347,7 +341,9 @@ pub fn validate_tiled_layout(spec: &TiledLayoutSpec) -> Result<(), CoreIrError> 
         lane_product *= dim.product_term(&min_tiled_shape)?;
     }
     if lane_product != WARP_SIZE {
-        return Err(value_error("The product of lane dims does not equal the warp size"));
+        return Err(value_error(
+            "The product of lane dims does not equal the warp size",
+        ));
     }
     let has_unreduced = spec
         .warp_dims
@@ -370,9 +366,7 @@ pub fn validate_tiled_layout(spec: &TiledLayoutSpec) -> Result<(), CoreIrError> 
     if spec.check_canonical {
         let canonical = spec.tiling.canonicalize()?;
         if canonical != spec.tiling {
-            return Err(value_error(format!(
-                "{spec:?} is not canonical."
-            )));
+            return Err(value_error(format!("{spec:?} is not canonical.")));
         }
     }
     Ok(())
@@ -486,8 +480,18 @@ impl Tiling {
             let untiled = indices[..indices.len() - tile.len()].to_vec();
             let tiled = &indices[indices.len() - tile.len()..];
             let mut next = untiled;
-            next.extend(tiled.iter().zip(tile).map(|(&index, &tile_dim)| index / tile_dim));
-            next.extend(tiled.iter().zip(tile).map(|(&index, &tile_dim)| index % tile_dim));
+            next.extend(
+                tiled
+                    .iter()
+                    .zip(tile)
+                    .map(|(&index, &tile_dim)| index / tile_dim),
+            );
+            next.extend(
+                tiled
+                    .iter()
+                    .zip(tile)
+                    .map(|(&index, &tile_dim)| index % tile_dim),
+            );
             indices = next;
         }
         Ok(indices)
@@ -636,6 +640,309 @@ impl TiledLayoutSpec {
         }
         Err(value_error(format!("Dimension {dim} not found in tiling")))
     }
+
+    /// Source `remove_dimension`: remove one logical dimension and preserve
+    /// the replication metadata needed by the native reduction boundary.
+    pub fn remove_dimension(
+        &self,
+        dim: usize,
+        local_only: bool,
+        op: Option<&str>,
+    ) -> Result<Self, CoreIrError> {
+        if dim >= self.tiling.tiling_rank() {
+            return Err(value_error(format!(
+                "Dimension {dim} is out of range for {self:?}"
+            )));
+        }
+        let mut new_tiling = self.tiling.remove_dimension(dim)?;
+        let tiled_shape = self.tiled_tiling_shape()?;
+        let removed_dim = self.tiling.tile_dimension(dim)?;
+        let mut dim_offsets = vec![0usize; removed_dim.len()];
+        let mut removed_after = 0usize;
+        for index in (0..removed_dim.len()).rev() {
+            if removed_dim[index] {
+                removed_after = removed_after
+                    .checked_add(1)
+                    .ok_or_else(|| value_error("Dimension offset exceeds host limits"))?;
+            }
+            dim_offsets[index] = removed_after;
+        }
+
+        let vector_index = normalize_negative_dim(self.vector_dim, removed_dim.len())?;
+        let new_vector_dim = if removed_dim[vector_index] {
+            new_tiling.tiles.push(vec![1]);
+            dim_offsets.iter_mut().for_each(|offset| *offset -= 1);
+            -1
+        } else {
+            self.vector_dim
+                .checked_add(dim_offsets[vector_index] as isize)
+                .ok_or_else(|| value_error("Vector dimension exceeds host limits"))?
+        };
+
+        let replace_dim = |layout_dim: LayoutDim| -> Result<LayoutDim, CoreIrError> {
+            match layout_dim {
+                LayoutDim::Replicated(times) => Ok(LayoutDim::Replicated(times)),
+                LayoutDim::Unreduced(times) => Ok(LayoutDim::Unreduced(times)),
+                LayoutDim::Dim(index) => {
+                    let full_index = normalize_negative_dim(index, removed_dim.len())?;
+                    let shape_index = normalize_negative_dim(index, tiled_shape.len())?;
+                    if removed_dim[full_index] {
+                        let size = tiled_shape[shape_index];
+                        Ok(if local_only {
+                            LayoutDim::Unreduced(size)
+                        } else {
+                            LayoutDim::Replicated(size)
+                        })
+                    } else {
+                        Ok(LayoutDim::Dim(
+                            (full_index as isize - removed_dim.len() as isize)
+                                .checked_add(dim_offsets[full_index] as isize)
+                                .ok_or_else(|| {
+                                    value_error("Layout dimension exceeds host limits")
+                                })?,
+                        ))
+                    }
+                }
+            }
+        };
+        let warp_dims = self
+            .warp_dims
+            .iter()
+            .copied()
+            .map(replace_dim)
+            .collect::<Result<Vec<_>, _>>()?;
+        let lane_dims = self
+            .lane_dims
+            .iter()
+            .copied()
+            .map(replace_dim)
+            .collect::<Result<Vec<_>, _>>()?;
+        let has_unreduced = warp_dims
+            .iter()
+            .chain(&lane_dims)
+            .any(|dim| matches!(dim, LayoutDim::Unreduced(_)));
+        let unreduced_operation = if has_unreduced {
+            op.or(self.unreduced_operation.as_deref())
+                .map(str::to_owned)
+        } else {
+            None
+        };
+        let new_spec = Self {
+            tiling: new_tiling,
+            warp_dims,
+            lane_dims,
+            vector_dim: new_vector_dim,
+            unreduced_operation,
+            check_canonical: false,
+        };
+        new_spec.canonicalize()
+    }
+
+    /// Source `reduce`: remove axes and optionally preserve a pending
+    /// cross-thread reduction for a later full reduction.
+    pub fn reduce(
+        &self,
+        axes: &[usize],
+        local_only: bool,
+        op: Option<&str>,
+    ) -> Result<Self, CoreIrError> {
+        if local_only && op.is_none() {
+            return Err(value_error(
+                "op must be specified for local-only reductions",
+            ));
+        }
+        if local_only {
+            if let (Some(existing), Some(requested)) = (self.unreduced_operation.as_deref(), op) {
+                if existing != requested {
+                    return Err(value_error(format!(
+                        "Cannot partially reduce layout with op {requested:?} when it is already unreduced with respect to {existing:?}"
+                    )));
+                }
+            }
+        }
+        let mut sorted_axes = axes.to_vec();
+        sorted_axes.sort_unstable_by(|left, right| right.cmp(left));
+        let mut reduced = self.clone();
+        for axis in sorted_axes {
+            reduced = reduced.remove_dimension(axis, local_only, op)?;
+        }
+        if !local_only && reduced.has_unreduced_dims() {
+            reduced.warp_dims = reduced
+                .warp_dims
+                .into_iter()
+                .map(|dim| match dim {
+                    LayoutDim::Unreduced(times) => LayoutDim::Replicated(times),
+                    other => other,
+                })
+                .collect();
+            reduced.lane_dims = reduced
+                .lane_dims
+                .into_iter()
+                .map(|dim| match dim {
+                    LayoutDim::Unreduced(times) => LayoutDim::Replicated(times),
+                    other => other,
+                })
+                .collect();
+            reduced.unreduced_operation = None;
+        }
+        Ok(reduced)
+    }
+
+    /// Source `canonicalize`: remove redundant singleton dimensions from the
+    /// layout metadata while retaining the logical tiling contract.
+    pub fn canonicalize(&self) -> Result<Self, CoreIrError> {
+        let canonical_tiling = self.tiling.canonicalize()?;
+        let base_shape = self.base_tile_shape();
+        let tiled_shape = self.tiled_tiling_shape()?;
+        let canonical_tiled_shape =
+            canonical_tiling.tile_shape(base_shape)?[base_shape.len()..].to_vec();
+        let mut offset = canonical_tiled_shape.len() as isize - 1;
+        let mut removed_reversed = Vec::with_capacity(tiled_shape.len());
+        for &size in tiled_shape.iter().rev() {
+            if offset >= 0 && size == canonical_tiled_shape[offset as usize] {
+                removed_reversed.push(false);
+                offset -= 1;
+            } else {
+                removed_reversed.push(true);
+            }
+        }
+        if offset != -1 {
+            return Err(value_error(
+                "Canonical tiling is not a suffix of the layout",
+            ));
+        }
+        removed_reversed.reverse();
+        let mut dim_offsets = vec![0usize; removed_reversed.len()];
+        let mut removed_after = 0usize;
+        for index in (0..removed_reversed.len()).rev() {
+            dim_offsets[index] = removed_after;
+            if removed_reversed[index] {
+                removed_after = removed_after
+                    .checked_add(1)
+                    .ok_or_else(|| value_error("Dimension offset exceeds host limits"))?;
+            }
+        }
+        let map_dim = |dim: LayoutDim| -> Result<LayoutDim, CoreIrError> {
+            match dim {
+                LayoutDim::Dim(index) => {
+                    let normalized = normalize_negative_dim(index, tiled_shape.len())?;
+                    Ok(LayoutDim::Dim(
+                        index
+                            .checked_add(dim_offsets[normalized] as isize)
+                            .ok_or_else(|| value_error("Layout dimension exceeds host limits"))?,
+                    ))
+                }
+                other => Ok(other),
+            }
+        };
+        let keep_dim = |dim: LayoutDim| -> Result<bool, CoreIrError> {
+            match dim {
+                LayoutDim::Dim(index) => {
+                    let normalized = normalize_negative_dim(index, tiled_shape.len())?;
+                    Ok(tiled_shape[normalized] != 1)
+                }
+                LayoutDim::Replicated(_) | LayoutDim::Unreduced(_) => Ok(true),
+            }
+        };
+        let filter_dims = |dims: &[LayoutDim]| -> Result<Vec<LayoutDim>, CoreIrError> {
+            dims.iter()
+                .copied()
+                .filter_map(|dim| match keep_dim(dim) {
+                    Ok(true) => Some(map_dim(dim)),
+                    Ok(false) => None,
+                    Err(error) => Some(Err(error)),
+                })
+                .collect()
+        };
+        Ok(Self {
+            tiling: canonical_tiling,
+            warp_dims: filter_dims(&self.warp_dims)?,
+            lane_dims: filter_dims(&self.lane_dims)?,
+            vector_dim: match map_dim(LayoutDim::Dim(self.vector_dim))? {
+                LayoutDim::Dim(index) => index,
+                _ => unreachable!(),
+            },
+            unreduced_operation: self.unreduced_operation.clone(),
+            check_canonical: false,
+        })
+    }
+
+    /// Source `subdivide_tile`: insert a new tiling level after a negative
+    /// tile index and duplicate affected partition dimensions.
+    pub fn subdivide_tile(
+        &self,
+        tile_idx: isize,
+        new_tile: Vec<usize>,
+    ) -> Result<Self, CoreIrError> {
+        if tile_idx >= -1 {
+            if tile_idx != -1 {
+                return Err(value_error("tile_idx must be negative"));
+            }
+        }
+        let tile_count = self.tiling.tiles.len() as isize;
+        let target = tile_count
+            .checked_add(tile_idx)
+            .ok_or_else(|| value_error("tile_idx is out of range"))?;
+        if target < 0 || target >= tile_count {
+            return Err(value_error("tile_idx is out of range"));
+        }
+        if new_tile.len() != self.tiling.tiles[target as usize].len() {
+            return Err(value_error(
+                "new_tile must have the same rank as the selected tile",
+            ));
+        }
+        let stable_start = target as usize;
+        let stable_dim_suffix: usize = self.tiling.tiles[stable_start..].iter().map(Vec::len).sum();
+        let insertion = if tile_idx == -1 {
+            self.tiling.tiles.len()
+        } else {
+            target as usize + 1
+        };
+        let mut new_tiles = self.tiling.tiles.clone();
+        new_tiles.insert(insertion, new_tile.clone());
+        let stable_boundary = -(stable_dim_suffix as isize);
+        let split_boundary = stable_boundary + new_tile.len() as isize;
+        if self.vector_dim < split_boundary {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::NotImplementedError,
+                "Multiple vector dimensions not supported.",
+            )));
+        }
+        let adjust = |dim: LayoutDim| -> Vec<LayoutDim> {
+            match dim {
+                LayoutDim::Dim(index) if index < stable_boundary => {
+                    vec![LayoutDim::Dim(index - new_tile.len() as isize)]
+                }
+                LayoutDim::Dim(index) if index < split_boundary => vec![
+                    LayoutDim::Dim(index - new_tile.len() as isize),
+                    LayoutDim::Dim(index),
+                ],
+                other => vec![other],
+            }
+        };
+        Ok(Self {
+            tiling: Tiling::new(new_tiles)?,
+            warp_dims: self.warp_dims.iter().copied().flat_map(adjust).collect(),
+            lane_dims: self.lane_dims.iter().copied().flat_map(adjust).collect(),
+            vector_dim: self.vector_dim,
+            unreduced_operation: self.unreduced_operation.clone(),
+            check_canonical: false,
+        }
+        .canonicalize()?)
+    }
+}
+
+fn normalize_negative_dim(dim: isize, rank: usize) -> Result<usize, CoreIrError> {
+    if dim >= 0 {
+        return Err(value_error("All dimensions must be negative"));
+    }
+    let normalized = (rank as isize)
+        .checked_add(dim)
+        .ok_or_else(|| value_error("Dimension out of range"))?;
+    if normalized < 0 {
+        return Err(value_error("Dimension out of range"));
+    }
+    usize::try_from(normalized).map_err(|_| value_error("Dimension out of range"))
 }
 
 impl Tiling {
