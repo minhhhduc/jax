@@ -47,3 +47,24 @@ fn pjit_pmap_frontend_contracts_validate_donation_and_axis_size() {
     assert!(pmap.global_axis_size(4, 1, Some(8)).is_err());
     assert!(pmap.global_axis_size(usize::MAX, 2, None).is_err());
 }
+
+#[test]
+fn pmap_axis_contracts_validate_broadcast_specs_against_ranks() {
+    let pmap = PmapOptions {
+        in_axes: Some(1),
+        out_axes: Some(0),
+        ..Default::default()
+    };
+    assert!(pmap.validate_axes(&[2, 3], &[1, 2]).is_ok());
+    assert!(pmap.validate_axes(&[1, 3], &[1, 2]).is_err());
+    assert!(pmap.validate_axes(&[2], &[0]).is_err());
+    assert!(
+        PmapOptions {
+            in_axes: None,
+            out_axes: None,
+            ..Default::default()
+        }
+        .validate_axes(&[0], &[0])
+        .is_ok()
+    );
+}
