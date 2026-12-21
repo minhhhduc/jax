@@ -1,5 +1,7 @@
 //! Port of `jax/example_libraries/stax.py` (minimal composable neural-network layers).
 
+use ndarray::{Array1, Array2};
+
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
@@ -25,7 +27,9 @@ impl DenseParams {
         out_dim: usize,
     ) -> Result<Self, CoreIrError> {
         if weights.len() != in_dim * out_dim {
-            return Err(value_error("Dense weights length must equal in_dim * out_dim"));
+            return Err(value_error(
+                "Dense weights length must equal in_dim * out_dim",
+            ));
         }
         if bias.len() != out_dim {
             return Err(value_error("Dense bias length must equal out_dim"));
@@ -40,21 +44,24 @@ impl DenseParams {
 }
 
 /// Apply a dense affine layer `x @ W + b` to a 2-D row-major `[batch, in_dim]` input.
-pub fn dense_apply(params: &DenseParams, inputs: &[f64], batch: usize) -> Result<Vec<f64>, CoreIrError> {
+pub fn dense_apply(
+    params: &DenseParams,
+    inputs: &[f64],
+    batch: usize,
+) -> Result<Vec<f64>, CoreIrError> {
     if inputs.len() != batch * params.in_dim {
         return Err(value_error("Dense input length must equal batch * in_dim"));
     }
-    let mut out = vec![0.0; batch * params.out_dim];
-    for b in 0..batch {
-        for o in 0..params.out_dim {
-            let mut sum = params.bias[o];
-            for i in 0..params.in_dim {
-                sum += inputs[b * params.in_dim + i] * params.weights[i * params.out_dim + o];
-            }
-            out[b * params.out_dim + o] = sum;
-        }
+    let input = Array2::from_shape_vec((batch, params.in_dim), inputs.to_vec())
+        .map_err(|_| value_error("Dense input shape is invalid"))?;
+    let weights = Array2::from_shape_vec((params.in_dim, params.out_dim), params.weights.clone())
+        .map_err(|_| value_error("Dense weight shape is invalid"))?;
+    let bias = Array1::from_vec(params.bias.clone());
+    let mut out = input.dot(&weights);
+    for mut row in out.rows_mut() {
+        row += &bias;
     }
-    Ok(out)
+    Ok(out.into_raw_vec_and_offset().0)
 }
 
 /// Elementwise ReLU layer (`stax.Relu`).
@@ -151,7 +158,9 @@ pub fn conv2d_valid(
     let (h, w) = in_shape;
     let (kh, kw) = k_shape;
     if input.len() != h * w || kernel.len() != kh * kw {
-        return Err(value_error("input or kernel buffer length does not match shape"));
+        return Err(value_error(
+            "input or kernel buffer length does not match shape",
+        ));
     }
     if kh == 0 || kw == 0 || kh > h || kw > w {
         return Err(value_error("invalid kernel dimensions for valid conv2d"));
@@ -241,7 +250,9 @@ pub fn avg_pool_2d(
 /// Numerically stable softmax cross-entropy loss `-sum(target * log_softmax(logits))`.
 pub fn softmax_cross_entropy(logits: &[f64], targets: &[f64]) -> Result<f64, CoreIrError> {
     if logits.is_empty() || logits.len() != targets.len() {
-        return Err(value_error("logits and targets must be non-empty and equal length"));
+        return Err(value_error(
+            "logits and targets must be non-empty and equal length",
+        ));
     }
     let max = logits.iter().copied().fold(f64::NEG_INFINITY, f64::max);
     let lse = max + logits.iter().map(|&x| (x - max).exp()).sum::<f64>().ln();
@@ -253,9 +264,14 @@ pub fn softmax_cross_entropy(logits: &[f64], targets: &[f64]) -> Result<f64, Cor
 }
 
 /// Numerically stable binary cross-entropy with logits.
-pub fn binary_cross_entropy_with_logits(logits: &[f64], targets: &[f64]) -> Result<f64, CoreIrError> {
+pub fn binary_cross_entropy_with_logits(
+    logits: &[f64],
+    targets: &[f64],
+) -> Result<f64, CoreIrError> {
     if logits.is_empty() || logits.len() != targets.len() {
-        return Err(value_error("logits and targets must be non-empty and equal length"));
+        return Err(value_error(
+            "logits and targets must be non-empty and equal length",
+        ));
     }
     let sum: f64 = logits
         .iter()
@@ -263,4 +279,358 @@ pub fn binary_cross_entropy_with_logits(logits: &[f64], targets: &[f64]) -> Resu
         .map(|(&x, &y)| x.max(0.0) - x * y + (-x.abs()).exp().ln_1p())
         .sum();
     Ok(sum / logits.len() as f64)
+}
+
+/// Source layer-construction contract. Numerical execution stays in the existing
+/// array/native front-end; this value carries the Python layer's call contract.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct LayerContract {
+    pub name: &'static str,
+    pub init_requires_rng: bool,
+    pub apply_accepts_rng: bool,
+    pub shape_dependent: bool,
+    pub input_arity: Option<usize>,
+}
+
+impl LayerContract {
+    const fn new(
+        name: &'static str,
+        init_requires_rng: bool,
+        apply_accepts_rng: bool,
+        shape_dependent: bool,
+        input_arity: Option<usize>,
+    ) -> Self {
+        Self {
+            name,
+            init_requires_rng,
+            apply_accepts_rng,
+            shape_dependent,
+            input_arity,
+        }
+    }
+}
+
+fn layer(name: &'static str) -> LayerContract {
+    LayerContract::new(name, true, true, false, Some(1))
+}
+
+fn validate_padding(padding: &str) -> Result<(), CoreIrError> {
+    if matches!(padding, "VALID" | "SAME") {
+        Ok(())
+    } else {
+        Err(value_error(format!(
+            "padding must be 'VALID' or 'SAME', got {padding:?}"
+        )))
+    }
+}
+
+fn validate_dimension_numbers(
+    dimension_numbers: (&str, &str, &str),
+    filter_rank: usize,
+) -> Result<(), CoreIrError> {
+    let (lhs, rhs, out) = dimension_numbers;
+    if lhs.len() != rhs.len() || lhs.len() != out.len() || !lhs.contains('N') || !lhs.contains('C')
+    {
+        return Err(value_error(
+            "dimension_numbers must contain equally-ranked N/C specifications",
+        ));
+    }
+    if rhs.matches('I').count() != 1 || rhs.matches('O').count() != 1 {
+        return Err(value_error(
+            "filter dimension_numbers must contain exactly one I and one O",
+        ));
+    }
+    if rhs.len().saturating_sub(2) != filter_rank {
+        return Err(value_error(
+            "filter_shape rank does not match dimension_numbers",
+        ));
+    }
+    Ok(())
+}
+
+pub fn dense(out_dim: usize) -> Result<LayerContract, CoreIrError> {
+    if out_dim == 0 {
+        return Err(value_error("out_dim must be positive"));
+    }
+    Ok(layer("Dense"))
+}
+
+#[allow(non_snake_case)]
+pub fn Dense(out_dim: usize) -> Result<LayerContract, CoreIrError> {
+    dense(out_dim)
+}
+
+pub fn general_conv(
+    dimension_numbers: (&str, &str, &str),
+    out_chan: usize,
+    filter_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+) -> Result<LayerContract, CoreIrError> {
+    if out_chan == 0 || filter_shape.is_empty() || filter_shape.contains(&0) {
+        return Err(value_error(
+            "out_chan and filter_shape dimensions must be positive",
+        ));
+    }
+    if let Some(strides) = strides
+        && (strides.len() != filter_shape.len() || strides.contains(&0))
+    {
+        return Err(value_error(
+            "strides must match filter_shape and be positive",
+        ));
+    }
+    validate_padding(padding)?;
+    validate_dimension_numbers(dimension_numbers, filter_shape.len())?;
+    Ok(layer("GeneralConv"))
+}
+
+#[allow(non_snake_case)]
+pub fn GeneralConv(
+    dimension_numbers: (&str, &str, &str),
+    out_chan: usize,
+    filter_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+) -> Result<LayerContract, CoreIrError> {
+    general_conv(dimension_numbers, out_chan, filter_shape, strides, padding)
+}
+
+#[allow(non_snake_case)]
+pub fn Conv(
+    out_chan: usize,
+    filter_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+) -> Result<LayerContract, CoreIrError> {
+    general_conv(
+        ("NHWC", "HWIO", "NHWC"),
+        out_chan,
+        filter_shape,
+        strides,
+        padding,
+    )
+}
+
+pub fn general_conv_transpose(
+    dimension_numbers: (&str, &str, &str),
+    out_chan: usize,
+    filter_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+) -> Result<LayerContract, CoreIrError> {
+    let contract = general_conv(dimension_numbers, out_chan, filter_shape, strides, padding)?;
+    Ok(LayerContract::new(
+        "GeneralConvTranspose",
+        contract.init_requires_rng,
+        contract.apply_accepts_rng,
+        contract.shape_dependent,
+        contract.input_arity,
+    ))
+}
+
+#[allow(non_snake_case)]
+pub fn GeneralConvTranspose(
+    dimension_numbers: (&str, &str, &str),
+    out_chan: usize,
+    filter_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+) -> Result<LayerContract, CoreIrError> {
+    general_conv_transpose(dimension_numbers, out_chan, filter_shape, strides, padding)
+}
+
+#[allow(non_snake_case)]
+pub fn Conv1DTranspose(
+    out_chan: usize,
+    filter_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+) -> Result<LayerContract, CoreIrError> {
+    general_conv_transpose(
+        ("NHC", "HIO", "NHC"),
+        out_chan,
+        filter_shape,
+        strides,
+        padding,
+    )
+}
+
+#[allow(non_snake_case)]
+pub fn ConvTranspose(
+    out_chan: usize,
+    filter_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+) -> Result<LayerContract, CoreIrError> {
+    general_conv_transpose(
+        ("NHWC", "HWIO", "NHWC"),
+        out_chan,
+        filter_shape,
+        strides,
+        padding,
+    )
+}
+
+#[allow(non_snake_case)]
+pub fn BatchNorm(
+    axis: &[isize],
+    epsilon: f64,
+    center: bool,
+    scale: bool,
+) -> Result<LayerContract, CoreIrError> {
+    if axis.is_empty() || epsilon < 0.0 {
+        return Err(value_error(
+            "axis must be non-empty and epsilon non-negative",
+        ));
+    }
+    Ok(LayerContract::new("BatchNorm", true, true, false, Some(1)))
+}
+
+pub fn elementwise(name: &'static str) -> LayerContract {
+    LayerContract::new(name, true, true, false, Some(1))
+}
+
+pub fn pooling_layer(
+    name: &'static str,
+    window_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+) -> Result<LayerContract, CoreIrError> {
+    if window_shape.is_empty() || window_shape.contains(&0) {
+        return Err(value_error("window_shape must contain positive dimensions"));
+    }
+    if let Some(strides) = strides
+        && (strides.len() != window_shape.len() || strides.contains(&0))
+    {
+        return Err(value_error(
+            "strides must match window_shape and be positive",
+        ));
+    }
+    validate_padding(padding)?;
+    Ok(layer(name))
+}
+
+#[allow(non_snake_case)]
+pub fn MaxPool(
+    window_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+) -> Result<LayerContract, CoreIrError> {
+    pooling_layer("MaxPool", window_shape, strides, padding)
+}
+
+#[allow(non_snake_case)]
+pub fn SumPool(
+    window_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+) -> Result<LayerContract, CoreIrError> {
+    pooling_layer("SumPool", window_shape, strides, padding)
+}
+
+#[allow(non_snake_case)]
+pub fn AvgPool(
+    window_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+) -> Result<LayerContract, CoreIrError> {
+    pooling_layer("AvgPool", window_shape, strides, padding)
+}
+
+pub(crate) fn normalize_by_window_size(
+    dims: &[usize],
+    strides: &[usize],
+    padding: &str,
+) -> Result<LayerContract, CoreIrError> {
+    pooling_layer("AvgPoolRescaler", dims, Some(strides), padding)
+}
+
+#[allow(non_snake_case)]
+pub const Flatten: LayerContract = LayerContract::new("Flatten", true, true, false, Some(1));
+#[allow(non_snake_case)]
+pub const Identity: LayerContract = LayerContract::new("Identity", true, true, false, Some(1));
+#[allow(non_snake_case)]
+pub const FanInSum: LayerContract = LayerContract::new("FanInSum", true, true, false, None);
+#[allow(non_upper_case_globals)]
+pub const glorot: &str = "glorot_normal";
+#[allow(non_upper_case_globals)]
+pub const randn: &str = "normal";
+#[allow(non_upper_case_globals)]
+pub const logsoftmax: &str = "log_softmax";
+
+#[allow(non_upper_case_globals)]
+pub const Tanh: LayerContract = LayerContract::new("Tanh", true, true, false, Some(1));
+#[allow(non_upper_case_globals)]
+pub const Relu: LayerContract = LayerContract::new("Relu", true, true, false, Some(1));
+#[allow(non_upper_case_globals)]
+pub const Exp: LayerContract = LayerContract::new("Exp", true, true, false, Some(1));
+#[allow(non_upper_case_globals)]
+pub const LogSoftmax: LayerContract = LayerContract::new("LogSoftmax", true, true, false, Some(1));
+#[allow(non_upper_case_globals)]
+pub const Softmax: LayerContract = LayerContract::new("Softmax", true, true, false, Some(1));
+#[allow(non_upper_case_globals)]
+pub const Softplus: LayerContract = LayerContract::new("Softplus", true, true, false, Some(1));
+#[allow(non_upper_case_globals)]
+pub const Sigmoid: LayerContract = LayerContract::new("Sigmoid", true, true, false, Some(1));
+#[allow(non_upper_case_globals)]
+pub const Elu: LayerContract = LayerContract::new("Elu", true, true, false, Some(1));
+#[allow(non_upper_case_globals)]
+pub const LeakyRelu: LayerContract = LayerContract::new("LeakyRelu", true, true, false, Some(1));
+#[allow(non_upper_case_globals)]
+pub const Selu: LayerContract = LayerContract::new("Selu", true, true, false, Some(1));
+#[allow(non_upper_case_globals)]
+pub const Gelu: LayerContract = LayerContract::new("Gelu", true, true, false, Some(1));
+
+pub fn fan_out(num: usize) -> Result<LayerContract, CoreIrError> {
+    if num == 0 {
+        return Err(value_error("num must be positive"));
+    }
+    Ok(LayerContract::new("FanOut", true, true, false, Some(1)))
+}
+
+pub fn fan_in_sum() -> LayerContract {
+    FanInSum
+}
+
+pub fn fan_in_concat(axis: isize) -> LayerContract {
+    let _ = axis;
+    LayerContract::new("FanInConcat", true, true, false, None)
+}
+
+pub fn dropout(rate: f64, mode: &str) -> Result<LayerContract, CoreIrError> {
+    if !(0.0 < rate && rate <= 1.0) || !matches!(mode, "train" | "test") {
+        return Err(value_error(
+            "dropout rate must be in (0, 1] and mode must be train or test",
+        ));
+    }
+    Ok(LayerContract::new("Dropout", true, true, false, Some(1)))
+}
+
+#[allow(non_snake_case)]
+pub fn Dropout(rate: f64, mode: &str) -> Result<LayerContract, CoreIrError> {
+    dropout(rate, mode)
+}
+
+pub fn serial(layers: &[LayerContract]) -> Result<LayerContract, CoreIrError> {
+    if layers.is_empty() {
+        return Err(value_error("serial requires at least one layer"));
+    }
+    Ok(LayerContract::new("serial", true, true, false, Some(1)))
+}
+
+pub fn parallel(layers: &[LayerContract]) -> Result<LayerContract, CoreIrError> {
+    if layers.is_empty() {
+        return Err(value_error("parallel requires at least one layer"));
+    }
+    Ok(LayerContract::new(
+        "parallel",
+        true,
+        true,
+        false,
+        Some(layers.len()),
+    ))
+}
+
+pub fn shape_dependent() -> LayerContract {
+    LayerContract::new("shape_dependent", true, true, true, Some(1))
 }

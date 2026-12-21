@@ -1,5 +1,10 @@
-use jax::example_libraries::optimizers::{clip_grads, l2_norm, AdagradState, MomentumState};
-use jax::example_libraries::stax::{avg_pool_1d, layer_norm, max_pool_1d};
+use jax::example_libraries::optimizers::{
+    AdagradState, MomentumState, adamax, clip_grads, inverse_time_decay, l2_norm, polynomial_decay,
+};
+use jax::example_libraries::stax::{
+    LayerContract, avg_pool_1d, fan_in_concat, layer_norm, max_pool_1d, parallel, serial,
+    shape_dependent,
+};
 
 #[test]
 fn optimizers_and_stax_extensions_work() {
@@ -21,6 +26,10 @@ fn optimizers_and_stax_extensions_work() {
 
     assert_eq!(max_pool_1d(&[1.0, 5.0, 2.0, 4.0], 2, 2), vec![5.0, 4.0]);
     assert_eq!(avg_pool_1d(&[1.0, 5.0, 2.0, 4.0], 2, 2), vec![3.0, 3.0]);
+
+    assert!((inverse_time_decay(1.0, 10.0, 1.0, false).at(10) - 0.5).abs() < 1e-12);
+    assert!((polynomial_decay(1.0, 10.0, 0.0, 1.0).at(5) - 0.5).abs() < 1e-12);
+    assert!(adamax(0.1, 0.9, 0.999, 1e-8).is_ok());
 }
 
 #[test]
@@ -31,7 +40,10 @@ fn stax_2d_and_losses_work() {
     };
     let img = vec![1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0];
     let k = vec![1.0, 0.0, 0.0, 1.0];
-    assert_eq!(conv2d_valid(&img, (3, 3), &k, (2, 2)).unwrap(), vec![6.0, 8.0, 12.0, 14.0]);
+    assert_eq!(
+        conv2d_valid(&img, (3, 3), &k, (2, 2)).unwrap(),
+        vec![6.0, 8.0, 12.0, 14.0]
+    );
 
     let m = vec![1.0, 3.0, 2.0, 4.0];
     assert_eq!(max_pool_2d(&m, (2, 2), (2, 2), (2, 2)), vec![4.0]);
@@ -41,4 +53,16 @@ fn stax_2d_and_losses_work() {
     assert!((ce - 2.0_f64.ln()).abs() < 1e-12);
     let bce = binary_cross_entropy_with_logits(&[0.0], &[1.0]).unwrap();
     assert!((bce - 2.0_f64.ln()).abs() < 1e-12);
+
+    let layer = LayerContract {
+        name: "test",
+        init_requires_rng: true,
+        apply_accepts_rng: true,
+        shape_dependent: false,
+        input_arity: Some(1),
+    };
+    assert_eq!(serial(&[layer]).unwrap().name, "serial");
+    assert_eq!(parallel(&[layer, layer]).unwrap().input_arity, Some(2));
+    assert_eq!(fan_in_concat(-1).name, "FanInConcat");
+    assert!(shape_dependent().shape_dependent);
 }
