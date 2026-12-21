@@ -90,3 +90,17 @@ fn unique_along_axis_and_nan_handling() {
     // Zero-sized input with a nonzero size requires fill_value.
     assert!(numpy::unique(&empty, false, false, false, None, true, Some(2), None).is_err());
 }
+
+#[test]
+fn setops_contract_preserves_common_dtype() {
+    let ints = arr(&[3], vec![3, 1, 2]);
+    let other_ints = arr(&[2], vec![2, 4]);
+    let union = numpy::union1d(&ints, &other_ints).unwrap();
+    assert_eq!(host(&union).dtype(), jax::_src::dtypes::DType::Int32);
+    assert_eq!(i32_data(&union), vec![1, 2, 3, 4]);
+
+    let left = Arc::new(HostArray::from_vec_f64(vec![1.0, 3.0])) as CoreIrValue;
+    let right = Arc::new(HostArray::from_vec_f64(vec![2.0, 3.0])) as CoreIrValue;
+    let diff = numpy::setdiff1d(&left, &right).unwrap();
+    assert_eq!(host(&diff).dtype(), jax::_src::dtypes::DType::Float64);
+}

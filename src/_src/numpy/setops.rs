@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, HostStorage, Num, storage_to_nums};
+use crate::_src::host_array::{HostArray, HostStorage, Num, nums_to_storage, storage_to_nums};
 use crate::_src::lax::lax;
 
 use super::lax_numpy::{canonicalize_axis, shape_error};
@@ -369,49 +369,63 @@ fn sorted_unique_f64(v: &CoreIrValue) -> Result<Vec<f64>, CoreIrError> {
     Ok(vals)
 }
 
-fn f32_array(values: Vec<f32>) -> CoreIrValue {
+fn setop_dtype(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<DType, CoreIrError> {
+    let left = host_array_from_value(ar1)?.dtype();
+    let right = host_array_from_value(ar2)?.dtype();
+    if left == right {
+        Ok(left)
+    } else if matches!(left, DType::Float64) || matches!(right, DType::Float64) {
+        Ok(DType::Float64)
+    } else {
+        Ok(DType::Float32)
+    }
+}
+
+fn numeric_array(values: Vec<f64>, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
     let len = values.len();
-    Arc::new(
-        HostArray::from_storage(vec![len], HostStorage::F32(values))
-            .expect("1-D f32 host array"),
-    ) as CoreIrValue
+    let nums: Vec<Num> = values.into_iter().map(Num::F).collect();
+    let array = HostArray::from_storage(vec![len], nums_to_storage(&nums, dtype))
+        .map_err(|error| shape_error(error.to_string()))?;
+    Ok(Arc::new(array) as CoreIrValue)
 }
 
 /// `jnp.union1d`: return the unique, sorted array of values that are in either input array.
 pub fn union1d(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let dtype = setop_dtype(ar1, ar2)?;
     let mut vals = sorted_unique_f64(ar1)?;
     vals.extend(sorted_unique_f64(ar2)?);
     vals.sort_by(|a, b| a.total_cmp(b));
     vals.dedup_by(|a, b| a.to_bits() == b.to_bits() || (*a == *b));
-    Ok(f32_array(vals.into_iter().map(|x| x as f32).collect()))
+    numeric_array(vals, dtype)
 }
 
 /// `jnp.intersect1d`: return the sorted, unique values that are in both input arrays.
 pub fn intersect1d(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let dtype = setop_dtype(ar1, ar2)?;
     let a = sorted_unique_f64(ar1)?;
     let b = sorted_unique_f64(ar2)?;
-    let out: Vec<f32> = a
+    let out: Vec<f64> = a
         .into_iter()
         .filter(|x| b.iter().any(|y| x.to_bits() == y.to_bits() || *x == *y))
-        .map(|x| x as f32)
         .collect();
-    Ok(f32_array(out))
+    numeric_array(out, dtype)
 }
 
 /// `jnp.setdiff1d`: return the unique values in `ar1` that are not in `ar2`.
 pub fn setdiff1d(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let dtype = setop_dtype(ar1, ar2)?;
     let a = sorted_unique_f64(ar1)?;
     let b = sorted_unique_f64(ar2)?;
-    let out: Vec<f32> = a
+    let out: Vec<f64> = a
         .into_iter()
         .filter(|x| !b.iter().any(|y| x.to_bits() == y.to_bits() || *x == *y))
-        .map(|x| x as f32)
         .collect();
-    Ok(f32_array(out))
+    numeric_array(out, dtype)
 }
 
 /// `jnp.setxor1d`: return the sorted, unique values that are in only one of the input arrays.
 pub fn setxor1d(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let dtype = setop_dtype(ar1, ar2)?;
     let a = sorted_unique_f64(ar1)?;
     let b = sorted_unique_f64(ar2)?;
     let mut out = Vec::new();
@@ -426,7 +440,7 @@ pub fn setxor1d(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<CoreIrValue, Cor
         }
     }
     out.sort_by(|a, b| a.total_cmp(b));
-    Ok(f32_array(out.into_iter().map(|x| x as f32).collect()))
+    numeric_array(out, dtype)
 }
 
 /// `jnp.isin`: returns a boolean array of the same shape as `element` indicating membership in `test_elements`.
