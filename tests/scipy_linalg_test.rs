@@ -10,6 +10,16 @@ fn f64_arr(shape: &[usize], data: Vec<f64>) -> CoreIrValue {
     Arc::new(HostArray::from_vec_f64(data).reshape(&dims).unwrap()) as CoreIrValue
 }
 
+#[test]
+fn scipy_qr_mode_contract_matches_source() {
+    use jax::scipy::linalg::QrMode;
+
+    assert_eq!(QrMode::parse("full").unwrap(), QrMode::Full);
+    assert_eq!(QrMode::parse("economic").unwrap(), QrMode::Economic);
+    assert_eq!(QrMode::parse("r").unwrap(), QrMode::R);
+    assert!(QrMode::parse("reduced").is_err());
+}
+
 fn data(value: &CoreIrValue) -> Vec<f64> {
     let host = (&**value as &dyn Any)
         .downcast_ref::<HostArray>()
