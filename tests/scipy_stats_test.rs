@@ -174,6 +174,11 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
         .downcast_ref::<HostArray>()
         .unwrap();
     assert!(matches!(bernoulli.storage(), HostStorage::F32(_)));
+
+    let cauchy_ppf = cauchy::ppf(&scalar(0.5), &scalar(2.0), &scalar(3.0)).unwrap();
+    close(f32_data(&cauchy_ppf)[0], 2.0, 1e-6);
+    let cauchy_isf = cauchy::isf(&scalar(0.5), &scalar(2.0), &scalar(3.0)).unwrap();
+    close(f32_data(&cauchy_isf)[0], 2.0, 1e-6);
 }
 
 #[test]

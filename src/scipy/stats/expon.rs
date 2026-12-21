@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::host_array::{HostArray, HostScalar};
 use crate::_src::nn::functions::log1mexp;
+use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 
 fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
@@ -32,11 +33,12 @@ pub fn logpdf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let log_scale = jnp::log(scale)?;
-    let linear_term = jnp::divide(&jnp::subtract(x, loc)?, scale)?;
+    let promoted = promote_args_inexact(&[x, loc, scale])?;
+    let log_scale = jnp::log(&promoted[2])?;
+    let linear_term = jnp::divide(&jnp::subtract(&promoted[0], &promoted[1])?, &promoted[2])?;
     let log_probs = jnp::negative(&jnp::add(&linear_term, &log_scale)?)?;
-    let condition = jnp::less(x, loc)?;
-    let dtype = crate::_src::lax::eval::value_as_host_array(x)?.dtype();
+    let condition = jnp::less(&promoted[0], &promoted[1])?;
+    let dtype = crate::_src::lax::eval::value_as_host_array(&promoted[0])?.dtype();
     let neg_inf = jnp::astype(&scalar(f32::NEG_INFINITY)?, dtype)?;
     jnp::where_(&condition, &neg_inf, &log_probs)
 }
@@ -56,8 +58,9 @@ pub fn cdf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let neg_scaled_x = jnp::divide(&jnp::subtract(loc, x)?, scale)?;
-    let below = jnp::less(x, loc)?;
+    let promoted = promote_args_inexact(&[x, loc, scale])?;
+    let neg_scaled_x = jnp::divide(&jnp::subtract(&promoted[1], &promoted[0])?, &promoted[2])?;
+    let below = jnp::less(&promoted[0], &promoted[1])?;
     let zeros = zeros_like(&neg_scaled_x)?;
     let tail = jnp::negative(&jnp::expm1(&neg_scaled_x)?)?;
     jnp::where_(&below, &zeros, &tail)
@@ -69,9 +72,10 @@ pub fn logcdf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let scaled_x = jnp::divide(&jnp::subtract(x, loc)?, scale)?;
-    let below = jnp::less(x, loc)?;
-    let dtype = crate::_src::lax::eval::value_as_host_array(x)?.dtype();
+    let promoted = promote_args_inexact(&[x, loc, scale])?;
+    let scaled_x = jnp::divide(&jnp::subtract(&promoted[0], &promoted[1])?, &promoted[2])?;
+    let below = jnp::less(&promoted[0], &promoted[1])?;
+    let dtype = crate::_src::lax::eval::value_as_host_array(&promoted[0])?.dtype();
     let safe_x = jnp::where_(&below, &jnp::astype(&scalar(1.0)?, dtype)?, &scaled_x)?;
     let log1m = log1mexp(&safe_x).map_err(CoreIrError::Source)?;
     let neg_inf = jnp::astype(&scalar(f32::NEG_INFINITY)?, dtype)?;
@@ -84,8 +88,9 @@ pub fn logsf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let neg_scaled_x = jnp::divide(&jnp::subtract(loc, x)?, scale)?;
-    let below = jnp::less(x, loc)?;
+    let promoted = promote_args_inexact(&[x, loc, scale])?;
+    let neg_scaled_x = jnp::divide(&jnp::subtract(&promoted[1], &promoted[0])?, &promoted[2])?;
+    let below = jnp::less(&promoted[0], &promoted[1])?;
     let zeros = zeros_like(&neg_scaled_x)?;
     jnp::where_(&below, &zeros, &neg_scaled_x)
 }
@@ -105,16 +110,17 @@ pub fn ppf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let dtype = crate::_src::lax::eval::value_as_host_array(q)?.dtype();
+    let promoted = promote_args_inexact(&[q, loc, scale])?;
+    let dtype = crate::_src::lax::eval::value_as_host_array(&promoted[0])?.dtype();
     let zero = jnp::astype(&scalar(0.0)?, dtype)?;
     let one = jnp::astype(&scalar(1.0)?, dtype)?;
     let invalid = jnp::logical_or(
-        &jnp::logical_or(&jnp::isnan(q)?, &jnp::less(q, &zero)?)?,
-        &jnp::greater(q, &one)?,
+        &jnp::logical_or(&jnp::isnan(&promoted[0])?, &jnp::less(&promoted[0], &zero)?)?,
+        &jnp::greater(&promoted[0], &one)?,
     )?;
     let result = jnp::subtract(
-        loc,
-        &jnp::multiply(scale, &jnp::log1p(&jnp::negative(q)?)?)?,
+        &promoted[1],
+        &jnp::multiply(&promoted[2], &jnp::log1p(&jnp::negative(&promoted[0])?)?)?,
     )?;
     let nan = jnp::astype(&scalar(f32::NAN)?, dtype)?;
     jnp::where_(&invalid, &nan, &result)
