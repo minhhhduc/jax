@@ -67,7 +67,9 @@ fn megablox_common_and_prng_utils() {
 
 #[test]
 fn mosaic_gpu_tcgen05_mma_utils_and_wgmma() {
-    use jax::experimental::mosaic::gpu::mma_utils::{encode_addr, Dim, SmemDescriptor};
+    use jax::experimental::mosaic::gpu::mma_utils::{
+        encode_addr, encode_descriptor_constant, tiled_memref_shape, Dim, SmemDescriptor,
+    };
     use jax::experimental::mosaic::gpu::tcgen05::{
         create_instr_descriptor, TMEM_EXCLUSIVE_MAX_COLS, TMEM_MAX_COLS, TMEM_ROWS,
     };
@@ -128,6 +130,13 @@ fn mosaic_gpu_tcgen05_mma_utils_and_wgmma() {
 
     assert_eq!(encode_addr(0x100).unwrap(), 0x10);
     assert!(encode_addr(3).is_err());
+    assert_eq!(tiled_memref_shape(&[2, 3, 4, 5]).unwrap(), [8, 15]);
+    assert!(tiled_memref_shape(&[2, 3, 4]).is_err());
+    assert_eq!(
+        encode_descriptor_constant(0x100, 0x200, Some(128), 0x40).unwrap(),
+        0x40 | (0x10 << 16) | (0x20 << 32) | (1_u64 << 62)
+    );
+    assert!(encode_descriptor_constant(0, 0, Some(16), 0).is_err());
     let smem = SmemDescriptor {
         fastest_dim: Dim::K,
         desc_const: 0x0040_0000,
@@ -141,6 +150,9 @@ fn mosaic_gpu_tcgen05_mma_utils_and_wgmma() {
         element_bitwidth: 16,
     };
     assert_eq!(smem.encoded_offset(8, 0).unwrap(), (1, 0x0040_0010));
+    let crossing = smem.encoded_offset_with_instr(0, 8, 16, true).unwrap();
+    assert_eq!(crossing.0, 0x10001);
+    assert!(smem.encoded_offset_with_instr(0, 8, 16, false).is_err());
     assert!(smem.slice_addr_offset(3, 0).is_err());
     assert!(SmemDescriptor { mn_tiling: 0, ..smem }.slice_addr_offset(0, 0).is_err());
 
