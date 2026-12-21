@@ -1353,6 +1353,21 @@ pub fn transformation2(
     fun.wrap(gen_id, gen_name, gen_fn, gen_static_args, None)
 }
 
+/// Compatibility entrypoint for the legacy source spelling.
+///
+/// The Rust boundary accepts the already-normalized [`TransformGenerator`]
+/// callback; generator-coroutine adaptation remains at the Python/native
+/// caller boundary.
+pub fn transformation(
+    gen_id: usize,
+    gen_name: impl Into<String>,
+    gen_fn: TransformGenerator,
+    fun: &WrappedFun,
+    gen_static_args: Vec<RustTreeAuxValue>,
+) -> WrappedFun {
+    transformation2(gen_id, gen_name, gen_fn, fun, gen_static_args)
+}
+
 /// Source `lu.transformation_with_aux2`: attach one transformation layer with
 /// an auxiliary output store and thunk.
 pub fn transformation_with_aux2(
@@ -1376,6 +1391,29 @@ pub fn transformation_with_aux2(
         wrapped = wrapped.with_unknown_names();
     }
     (wrapped, out_thunk)
+}
+
+/// Compatibility entrypoint for the legacy auxiliary-transform spelling.
+///
+/// The auxiliary value is retained in the wrapped store; callers that need a
+/// thunk should use [`transformation_with_aux2`].
+pub fn transformation_with_aux(
+    gen_id: usize,
+    gen_name: impl Into<String>,
+    gen_fn: TransformGenerator,
+    fun: &WrappedFun,
+    gen_static_args: Vec<RustTreeAuxValue>,
+) -> WrappedFun {
+    transformation_with_aux2(
+        gen_id,
+        gen_name,
+        gen_fn,
+        fun,
+        gen_static_args,
+        false,
+        false,
+    )
+    .0
 }
 
 #[derive(Clone, Eq, Hash, PartialEq)]
