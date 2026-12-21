@@ -1,6 +1,6 @@
 use jax::_src::compiler::{
-    CompileOptions, add_disabled_hlo_pass, compile_jaxpr, validate_stablehlo_text,
-    CompilerEffortLevel,
+    CompileOptions, CompilerEffortLevel, add_disabled_hlo_pass, compile_jaxpr,
+    validate_device_assignment_shape, validate_stablehlo_text,
 };
 use jax::_src::core::{
     AbstractValueRef, Atom, CoreIrValue, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext,
@@ -137,6 +137,41 @@ fn compiler_compile_options_contracts_encode_topology_and_reject_invalid_dimensi
         (i32::MAX as usize + 1, 1, "num_replicas and num_partitions must fit in int32"),
     ] {
         let error = CompileOptions::new(replicas, partitions).unwrap_err();
+        assert_eq!(error.to_string(), format!("compiler lowering error: {message}"));
+    }
+}
+
+#[test]
+fn compiler_device_assignment_contracts_normalize_and_validate_shape() {
+    assert_eq!(
+        validate_device_assignment_shape(4, 1, &[4]).unwrap(),
+        [4, 1]
+    );
+    assert_eq!(
+        validate_device_assignment_shape(4, 2, &[4, 2]).unwrap(),
+        [4, 2]
+    );
+    for (replicas, partitions, shape, message) in [
+        (
+            3,
+            1,
+            &[4][..],
+            "device_assignment does not match num_replicas: [4] vs 3",
+        ),
+        (
+            4,
+            2,
+            &[4, 1][..],
+            "device_assignment does not match num_partitions: [4, 1] vs 2",
+        ),
+        (
+            4,
+            1,
+            &[4, 1, 1][..],
+            "device_assignment must have rank 1 or 2, got shape [4, 1, 1]",
+        ),
+    ] {
+        let error = validate_device_assignment_shape(replicas, partitions, shape).unwrap_err();
         assert_eq!(error.to_string(), format!("compiler lowering error: {message}"));
     }
 }

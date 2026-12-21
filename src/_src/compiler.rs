@@ -129,6 +129,39 @@ impl CompileOptions {
     }
 }
 
+/// Normalize and validate the source `device_assignment` shape before it is
+/// handed to the PJRT compile boundary.
+pub fn validate_device_assignment_shape(
+    num_replicas: usize,
+    num_partitions: usize,
+    shape: &[usize],
+) -> Result<[usize; 2], CompilerError> {
+    let normalized = match shape {
+        [replicas] if num_partitions == 1 => [*replicas, 1],
+        [replicas, partitions] => [*replicas, *partitions],
+        _ => {
+            return Err(CompilerError::Lowering(CoreIrError::ValueError {
+                message: format!("device_assignment must have rank 1 or 2, got shape {shape:?}"),
+            }));
+        }
+    };
+    if normalized[0] != num_replicas {
+        return Err(CompilerError::Lowering(CoreIrError::ValueError {
+            message: format!(
+                "device_assignment does not match num_replicas: {shape:?} vs {num_replicas}"
+            ),
+        }));
+    }
+    if normalized[1] != num_partitions {
+        return Err(CompilerError::Lowering(CoreIrError::ValueError {
+            message: format!(
+                "device_assignment does not match num_partitions: {shape:?} vs {num_partitions}"
+            ),
+        }));
+    }
+    Ok(normalized)
+}
+
 fn encode_varint_field(output: &mut Vec<u8>, field_number: u8, wire_type: u8, value: u64) {
     output.push(field_number << 3 | wire_type);
     let mut value = value;
