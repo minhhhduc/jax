@@ -11,3 +11,22 @@ pub mod random;
 pub mod sharding;
 pub mod source_info_util;
 pub mod xla;
+
+/// Names exported by the pinned `jax.extend` package.
+pub const EXTEND_PUBLIC_EXPORTS: &[&str] = &[
+    "backend",
+    "core",
+    "ifrt_programs",
+    "linear_util",
+    "lowering",
+    "mlir",
+    "pallas",
+    "random",
+    "sharding",
+    "source_info_util",
+    "xla",
+];
+
+pub fn has_extend_export(name: &str) -> bool {
+    EXTEND_PUBLIC_EXPORTS.contains(&name)
+}
