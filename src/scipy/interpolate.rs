@@ -1,5 +1,17 @@
 //! Port of `jax/scipy/interpolate.py` (1-D linear grid interpolation).
 
+use crate::_src::core::CoreIrError;
+
+pub const INTERPOLATE_PUBLIC_EXPORTS: &[&str] = &["RegularGridInterpolator"];
+
+pub fn has_interpolate_export(name: &str) -> bool {
+    INTERPOLATE_PUBLIC_EXPORTS.contains(&name)
+}
+
+pub fn native_boundary(operation: &'static str) -> CoreIrError {
+    CoreIrError::UnsupportedProvider { operation }
+}
+
 /// Evaluates 1-D piecewise linear interpolation on strictly increasing `xp` / `fp`.
 pub fn interp_linear(x: f64, xp: &[f64], fp: &[f64]) -> Result<f64, &'static str> {
     if xp.is_empty() || xp.len() != fp.len() {

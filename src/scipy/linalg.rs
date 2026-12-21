@@ -1,4 +1,4 @@
-﻿//! Port of `jax/scipy/linalg.py` (dense linear algebra over host arrays).
+//! Port of `jax/scipy/linalg.py` (dense linear algebra over host arrays).
 //!
 //! Batched inputs use the source convention: the matrices are the last two
 //! axes (`a.shape[-2:]`) and the leading axes are batch dimensions. Computations
@@ -175,15 +175,8 @@ pub fn solve_triangular(
     let data = float_data(matrix);
     let rhs = float_data(rhs_array);
     let columns = rhs_shape[1];
-    let output = linalg_adapter::solve_triangular(
-        &data,
-        n,
-        &rhs,
-        columns,
-        lower,
-        transposed,
-        unit_diagonal,
-    );
+    let output =
+        linalg_adapter::solve_triangular(&data, n, &rhs, columns, lower, transposed, unit_diagonal);
     Ok(build(output, &[n, columns], rhs_array.dtype()))
 }
 
@@ -364,7 +357,9 @@ fn lu_parts(a: &CoreIrValue) -> Result<LuParts, CoreIrError> {
 /// the columns of the returned matrix (the source's `v`).
 fn symmetric_eigen(matrix: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     let mat = linalg_adapter::mat_from_row_major(matrix, n, n);
-    let eig = mat.self_adjoint_eigen(faer::Side::Lower).expect("faer self_adjoint_eigen converges");
+    let eig = mat
+        .self_adjoint_eigen(faer::Side::Lower)
+        .expect("faer self_adjoint_eigen converges");
     let s = eig.S().column_vector();
     let eigenvalues: Vec<f64> = (0..s.nrows()).map(|i| s[i]).collect();
     let eigenvectors = linalg_adapter::mat_to_row_major(eig.U());
@@ -434,7 +429,8 @@ pub fn eigh(
                 let l = cholesky_lower(&b_matrix, n)
                     .ok_or_else(|| value_error("eigh: b must be positive definite"))?;
                 // C = L^-1 A L^-T.
-                let temp = linalg_adapter::solve_triangular(&l, n, &symmetric, n, true, false, false);
+                let temp =
+                    linalg_adapter::solve_triangular(&l, n, &symmetric, n, true, false, false);
                 let temp_t = linalg_adapter::transpose_row_major(&temp, n, n);
                 let c_t = linalg_adapter::solve_triangular(&l, n, &temp_t, n, true, false, false);
                 let c_matrix = linalg_adapter::transpose_row_major(&c_t, n, n);
@@ -459,7 +455,6 @@ pub fn eigh(
     v_shape.push(n);
     Ok((w, Some(build(eigenvectors, &v_shape, matrix.dtype()))))
 }
-
 
 /// `jax.scipy.linalg.qr` (Householder reflections).
 ///
@@ -721,6 +716,58 @@ pub fn trace_square(matrix: &[f64], n: usize) -> Result<f64, CoreIrError> {
 /// Frobenius norm of a slice.
 pub fn frobenius_norm(matrix: &[f64]) -> f64 {
     matrix.iter().map(|&v| v * v).sum::<f64>().sqrt()
+}
+
+/// Names exported by the pinned `jax.scipy.linalg` facade.
+pub const SCIPY_LINALG_PUBLIC_EXPORTS: &[&str] = &[
+    "block_diag",
+    "cholesky",
+    "cho_factor",
+    "cho_solve",
+    "circulant",
+    "companion",
+    "convolution_matrix",
+    "det",
+    "dft",
+    "eigh",
+    "eigh_tridiagonal",
+    "expm",
+    "expm_frechet",
+    "fiedler",
+    "fiedler_companion",
+    "funm",
+    "hadamard",
+    "helmert",
+    "hessenberg",
+    "hankel",
+    "hilbert",
+    "inv",
+    "invhilbert",
+    "invpascal",
+    "leslie",
+    "lu",
+    "lu_factor",
+    "lu_solve",
+    "pascal",
+    "polar",
+    "qr",
+    "qr_multiply",
+    "rsf2csf",
+    "schur",
+    "sqrtm",
+    "solve",
+    "solve_sylvester",
+    "solve_triangular",
+    "svd",
+    "toeplitz",
+];
+
+pub fn has_linalg_export(name: &str) -> bool {
+    SCIPY_LINALG_PUBLIC_EXPORTS.contains(&name)
+}
+
+pub fn native_boundary(operation: &'static str) -> CoreIrError {
+    CoreIrError::UnsupportedProvider { operation }
 }
 
 /// Outer product of 1-D slices `a` and `b`, returning row-major `[a.len(), b.len()]`.
