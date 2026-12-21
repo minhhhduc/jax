@@ -19,12 +19,15 @@ impl PallasCallOptions {
         self
     }
 
-    pub fn total_programs(&self) -> usize {
-        if self.grid.is_empty() {
-            1
-        } else {
-            self.grid.iter().product()
-        }
+    pub fn total_programs(&self) -> Result<usize, SourceError> {
+        self.grid.iter().try_fold(1usize, |total, &size| {
+            total.checked_mul(size).ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::OverflowError,
+                    "pallas grid program count exceeds usize",
+                )
+            })
+        })
     }
 
     /// Validate the source alias contract before any backend lowering.

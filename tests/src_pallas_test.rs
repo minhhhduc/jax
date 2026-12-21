@@ -64,3 +64,22 @@ fn pallas_call_contract_validates_aliases_and_grid_spec_exclusivity() {
     assert!(validate_grid_spec_exclusivity(true, &[], true, true, true).is_ok());
     assert!(validate_grid_spec_exclusivity(true, &[], false, true, true).is_err());
 }
+
+#[test]
+fn pallas_call_grid_program_count_is_checked() {
+    assert_eq!(
+        PallasCallOptions::default()
+            .with_grid(vec![2, 3, 4])
+            .total_programs()
+            .unwrap(),
+        24
+    );
+    let error = PallasCallOptions::default()
+        .with_grid(vec![usize::MAX, 2])
+        .total_programs()
+        .unwrap_err();
+    assert_eq!(
+        error.class(),
+        jax::_src::core::SourceErrorClass::OverflowError
+    );
+}
