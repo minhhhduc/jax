@@ -4,14 +4,69 @@ use super::lax_numpy::{host_shape, reshape, shape_error};
 use super::ufuncs::multiply;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 
+pub fn validate_tensordot_axes(
+    a_shape: &[usize],
+    b_shape: &[usize],
+    axes_a: &[usize],
+    axes_b: &[usize],
+) -> Result<(), CoreIrError> {
+    if axes_a.len() != axes_b.len() {
+        return Err(shape_error("tensordot axes lists must have equal length"));
+    }
+    let mut seen_a = vec![false; a_shape.len()];
+    let mut seen_b = vec![false; b_shape.len()];
+    for (&axis_a, &axis_b) in axes_a.iter().zip(axes_b) {
+        if axis_a >= a_shape.len() || axis_b >= b_shape.len() {
+            return Err(shape_error("tensordot axis is out of bounds"));
+        }
+        if seen_a[axis_a] || seen_b[axis_b] {
+            return Err(shape_error("tensordot axes must be unique"));
+        }
+        seen_a[axis_a] = true;
+        seen_b[axis_b] = true;
+        if a_shape[axis_a] != b_shape[axis_b] {
+            return Err(shape_error(format!(
+                "tensordot contracted dimensions do not match: {} != {}",
+                a_shape[axis_a], b_shape[axis_b]
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn validate_matmul_shapes(a_shape: &[usize], b_shape: &[usize]) -> Result<(), CoreIrError> {
+    if a_shape.len() != 2 || b_shape.len() != 2 {
+        return Err(shape_error("matmul requires 2-D operands"));
+    }
+    if a_shape[1] != b_shape[0] {
+        return Err(shape_error(format!(
+            "matmul core dimensions do not match: {} != {}",
+            a_shape[1], b_shape[0]
+        )));
+    }
+    Ok(())
+}
+
 pub fn dot(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let x_shape = host_shape(x)?;
     let y_shape = host_shape(y)?;
     let dims = match (x_shape.len(), y_shape.len()) {
-        (1, 1) => ((vec![0], vec![0]), (vec![], vec![])),
-        (1, 2) => ((vec![0], vec![0]), (vec![], vec![])),
-        (2, 1) => ((vec![1], vec![0]), (vec![], vec![])),
-        (2, 2) => ((vec![1], vec![0]), (vec![], vec![])),
+        (1, 1) => {
+            validate_tensordot_axes(&x_shape, &y_shape, &[0], &[0])?;
+            ((vec![0], vec![0]), (vec![], vec![]))
+        }
+        (1, 2) => {
+            validate_tensordot_axes(&x_shape, &y_shape, &[0], &[0])?;
+            ((vec![0], vec![0]), (vec![], vec![]))
+        }
+        (2, 1) => {
+            validate_tensordot_axes(&x_shape, &y_shape, &[1], &[0])?;
+            ((vec![1], vec![0]), (vec![], vec![]))
+        }
+        (2, 2) => {
+            validate_tensordot_axes(&x_shape, &y_shape, &[1], &[0])?;
+            ((vec![1], vec![0]), (vec![], vec![]))
+        }
         _ => {
             return Err(CoreIrError::Source(SourceError::new(
                 SourceErrorClass::NotImplementedError,
@@ -28,15 +83,7 @@ pub fn dot(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError>
 pub fn matmul(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let x_shape = host_shape(x)?;
     let y_shape = host_shape(y)?;
-    if x_shape.len() != 2 || y_shape.len() != 2 {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            format!(
-                "jnp.matmul with operand ranks {x_shape:?} and {y_shape:?} requires the \
-                 untranslated batched matmul path"
-            ),
-        )));
-    }
+    validate_matmul_shapes(&x_shape, &y_shape)?;
     crate::_src::lax::lax::dot_general(x, y, &((vec![1], vec![0]), (vec![], vec![])))
 }
 
@@ -67,6 +114,7 @@ pub fn inner(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     }
     let a_last = a_shape.len() - 1;
     let b_last = b_shape.len() - 1;
+    validate_tensordot_axes(&a_shape, &b_shape, &[a_last], &[b_last])?;
     crate::_src::lax::lax::dot_general(a, b, &((vec![a_last], vec![b_last]), (vec![], vec![])))
 }
 
@@ -98,9 +146,9 @@ pub fn tensordot(
     axes_a: &[usize],
     axes_b: &[usize],
 ) -> Result<CoreIrValue, CoreIrError> {
-    if axes_a.len() != axes_b.len() {
-        return Err(shape_error("tensordot axes lists must have equal length"));
-    }
+    let a_shape = host_shape(a)?;
+    let b_shape = host_shape(b)?;
+    validate_tensordot_axes(&a_shape, &b_shape, axes_a, axes_b)?;
     crate::_src::lax::lax::dot_general(
         a,
         b,

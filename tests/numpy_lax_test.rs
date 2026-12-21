@@ -46,6 +46,20 @@ fn reduction_axis_contract_rejects_duplicates_and_out_of_range() {
     );
 }
 
+#[test]
+fn tensor_contraction_contract_validates_axes_and_dimensions() {
+    use jax::_src::numpy::tensor_contractions::{
+        validate_matmul_shapes, validate_tensordot_axes,
+    };
+
+    validate_tensordot_axes(&[2, 3], &[3, 4], &[1], &[0]).unwrap();
+    assert!(validate_tensordot_axes(&[2, 3], &[4, 2], &[1], &[0]).is_err());
+    assert!(validate_tensordot_axes(&[2, 3], &[3, 4], &[2], &[0]).is_err());
+    assert!(validate_tensordot_axes(&[2, 2], &[2, 2], &[0, 0], &[0, 1]).is_err());
+    validate_matmul_shapes(&[2, 3], &[3, 4]).unwrap();
+    assert!(validate_matmul_shapes(&[2, 3], &[4, 2]).is_err());
+}
+
 fn close_i32(actual: &[i32], expected: &[i32]) {
     assert_eq!(actual, expected);
 }
