@@ -1,6 +1,9 @@
 //! Port of core cases from `jax/tests/nn_test.py`.
-use jax::nn::initializers::{glorot_uniform, normal, ones, zeros};
 use jax::_src::random::prng::PrngKey;
+use jax::nn::initializers::{glorot_uniform, normal, ones, zeros};
+use jax::nn::{
+    NN_PUBLIC_SIGNATURES, get_scaled_dot_general_config, has_initializer_export, has_nn_export,
+};
 
 #[test]
 fn nn_initializers_shapes_and_stats() {
@@ -15,7 +18,9 @@ fn nn_initializers_shapes_and_stats() {
 
 #[test]
 fn extra_initializers_work() {
-    use jax::_src::nn::initializers::{compute_fans, delta_orthogonal, orthogonal, truncated_normal};
+    use jax::_src::nn::initializers::{
+        compute_fans, delta_orthogonal, orthogonal, truncated_normal,
+    };
     let key = PrngKey::from_seed(42);
     assert_eq!(compute_fans(&[3, 3, 16, 32], -2, -1), (144, 288));
     let tn = truncated_normal(key, 64, 0.5, -2.0, 2.0);
@@ -36,7 +41,10 @@ fn initializer_axis_and_variance_contracts_match_source() {
     };
 
     assert_eq!(FanMode::parse("fan_geo_avg").unwrap(), FanMode::FanGeoAvg);
-    assert_eq!(Distribution::parse("truncated_normal").unwrap(), Distribution::TruncatedNormal);
+    assert_eq!(
+        Distribution::parse("truncated_normal").unwrap(),
+        Distribution::TruncatedNormal
+    );
     assert!(FanMode::parse("bad").is_err());
     assert_eq!(
         compute_fans_with_axes(&[3, 3, 16, 32], &[-2], &[-1], &[]).unwrap(),
@@ -51,4 +59,24 @@ fn initializer_axis_and_variance_contracts_match_source() {
         variance_scaling_variance(2.0, 4.0, 8.0, FanMode::FanAvg),
         1.0 / 3.0
     );
+}
+
+#[test]
+fn nn_public_facade_and_scaled_config_contracts() {
+    assert!(has_nn_export("hard_swish"));
+    assert!(has_nn_export("get_scaled_dot_general_config"));
+    assert!(
+        NN_PUBLIC_SIGNATURES
+            .iter()
+            .any(|signature| signature.starts_with("logsumexp"))
+    );
+    assert!(has_initializer_export("xavier_uniform"));
+
+    let nvfp4 = get_scaled_dot_general_config("nvfp4", None).unwrap();
+    assert_eq!(nvfp4.block_size, 16);
+    assert_eq!(nvfp4.global_scale, Some(1.0));
+    let mxfp4 = get_scaled_dot_general_config("mxfp4", None).unwrap();
+    assert_eq!(mxfp4.block_size, 32);
+    assert!(get_scaled_dot_general_config("mxfp4", Some(1.0)).is_err());
+    assert!(get_scaled_dot_general_config("unsupported", None).is_err());
 }
