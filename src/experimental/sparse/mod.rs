@@ -82,12 +82,8 @@ impl BCOO {
     }
 
     /// Materialize this sparse matrix into a row-major dense buffer.
-    pub fn todense(&self) -> Vec<f64> {
-        let mut out = vec![0.0; self.shape[0] * self.shape[1]];
-        for (&val, &[r, c]) in self.data.iter().zip(self.indices.iter()) {
-            out[r * self.shape[1] + c] += val;
-        }
-        out
+    pub fn todense(&self) -> Result<Vec<f64>, CoreIrError> {
+        Ok(self.as_csr()?.to_dense().iter().copied().collect())
     }
 
     /// Sparse matrix-vector product `A @ x`.
@@ -99,11 +95,31 @@ impl BCOO {
                 self.shape[1]
             )));
         }
-        let mut out = vec![0.0; self.shape[0]];
-        for (&val, &[r, c]) in self.data.iter().zip(self.indices.iter()) {
-            out[r] += val * x[c];
+        let mat = self.as_csr()?;
+        let rhs = ndarray::ArrayView1::from(x);
+        Ok((&mat * &rhs).to_vec())
+    }
+
+    fn as_csr(&self) -> Result<sprs::CsMat<f64>, CoreIrError> {
+        dense_len(self.shape)?;
+        if self.data.len() != self.indices.len() {
+            return Err(value_error(format!(
+                "BCOO data length {} does not match indices length {}",
+                self.data.len(),
+                self.indices.len()
+            )));
         }
-        Ok(out)
+        let mut matrix = sprs::TriMat::with_capacity(self.shape.into(), self.data.len());
+        for (&value, &[row, col]) in self.data.iter().zip(self.indices.iter()) {
+            if row >= self.shape[0] || col >= self.shape[1] {
+                return Err(value_error(format!(
+                    "BCOO index [{row}, {col}] out of bounds for shape {:?}",
+                    self.shape
+                )));
+            }
+            matrix.add_triplet(row, col, value);
+        }
+        Ok(matrix.to_csr())
     }
 }
 
@@ -174,14 +190,8 @@ impl CSR {
     }
 
     /// Materialize this CSR matrix into a row-major dense buffer.
-    pub fn todense(&self) -> Vec<f64> {
-        let mut out = vec![0.0; self.shape[0] * self.shape[1]];
-        for r in 0..self.shape[0] {
-            for k in self.indptr[r]..self.indptr[r + 1] {
-                out[r * self.shape[1] + self.indices[k]] += self.data[k];
-            }
-        }
-        out
+    pub fn todense(&self) -> Result<Vec<f64>, CoreIrError> {
+        Ok(self.as_csr()?.to_dense().iter().copied().collect())
     }
 
     /// Sparse matrix-vector product `A * x` backed by `sprs::CsMat`.
@@ -195,6 +205,7 @@ impl CSR {
     }
 
     fn as_csr(&self) -> Result<sprs::CsMat<f64>, CoreIrError> {
+        dense_len(self.shape)?;
         sprs::CsMat::try_new(
             (self.shape[0], self.shape[1]),
             self.indptr.clone(),
@@ -206,20 +217,15 @@ impl CSR {
 
     /// Transpose this CSR matrix, returning a new `[cols, rows]` [`CSR`] matrix
     /// backed by `sprs::CsMat::transpose_into`.
-    pub fn transpose(&self) -> Self {
-        let mat = sprs::CsMat::new(
-            (self.shape[0], self.shape[1]),
-            self.indptr.clone(),
-            self.indices.clone(),
-            self.data.clone(),
-        );
+    pub fn transpose(&self) -> Result<Self, CoreIrError> {
+        let mat = self.as_csr()?;
         let t = mat.transpose_into().to_csr();
-        Self {
+        Ok(Self {
             data: t.data().to_vec(),
             indices: t.indices().to_vec(),
             indptr: t.indptr().to_proper().to_vec(),
             shape: [t.rows(), t.cols()],
-        }
+        })
     }
 
     /// Sparse-dense matrix product `A * B` where `B` is row-major `[cols, n]`,
