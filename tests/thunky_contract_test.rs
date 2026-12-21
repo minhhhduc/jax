@@ -4,8 +4,10 @@ use jax::_src::core::SourceErrorClass;
 use jax::_src::dtypes::DType;
 use jax::_src::thunky::thunky::{
     SliceSpec, all_gather, all_reduce, all_to_all, async_start, call_jax, collective_group,
-    collective_permute, cond, copy, custom_call, memset, memzero, ptx_kernel, reduce_scatter,
-    switch, validate_axis_index_groups, while_loop,
+    collective_permute, cond, copy, custom_call, memset, memzero,
+    normalize_collective_permute_pairs, ptx_kernel, reduce_scatter, switch,
+    validate_axis_index_groups, validate_axis_index_groups_for_size, validate_memset_value,
+    while_loop,
 };
 
 fn f32_slice(shape: &[usize]) -> SliceSpec {
@@ -19,8 +21,10 @@ fn buffer_and_native_descriptor_contracts_validate() {
     assert_eq!(src.nbytes().unwrap(), 32);
     memzero(&src).unwrap();
     memset(&src, 0).unwrap();
+    validate_memset_value(&src, DType::Float32).unwrap();
     copy(&src, &dst).unwrap();
     assert!(memset(&SliceSpec::whole(vec![2, 4], DType::Float64).unwrap(), 0).is_err());
+    assert!(validate_memset_value(&src, DType::Float64).is_err());
 
     let ptx = ptx_kernel(&[src.clone()], &[true], "kernel", "ptx", None, None, 0).unwrap();
     assert_eq!(ptx.grid_dim, [1, 1, 1]);
@@ -31,11 +35,15 @@ fn buffer_and_native_descriptor_contracts_validate() {
         "target",
         &[src.clone()],
         &[dst.clone()],
-        Some(&[("z", "2"), ("a", "1")]),
+        Some(&[
+            ("z", serde_json::json!(2)),
+            ("a", serde_json::json!({"n": 1})),
+        ]),
     )
     .unwrap();
     assert_eq!(call.backend_config[0].0, "a");
     assert_eq!(call.backend_config[1].0, "z");
+    assert_eq!(call.backend_config[0].1["n"], 1);
     assert_eq!(call_jax(&[src], &[dst]).unwrap().outputs.len(), 1);
 }
 
@@ -65,9 +73,16 @@ fn collective_contracts_validate_sizes_groups_and_pairs() {
     reduce_scatter(&src, &dst).unwrap();
     all_to_all(&[src.clone()], &[dst.clone()], true, 2).unwrap();
     collective_permute(&src, &dst, &[(0, 1), (1, 0)], 2).unwrap();
+    assert_eq!(
+        normalize_collective_permute_pairs(&[(2, 3), (3, 2)], 2).unwrap(),
+        [(0, 1), (1, 0)]
+    );
     assert!(collective_permute(&src, &dst, &[(0, 1), (0, 0)], 2).is_err());
+    assert!(normalize_collective_permute_pairs(&[(0, 1)], 0).is_err());
     validate_axis_index_groups(Some(&[vec![0], vec![1]])).unwrap();
+    validate_axis_index_groups_for_size(Some(&[vec![0], vec![1]]), 2).unwrap();
     assert!(validate_axis_index_groups(Some(&[vec![0], vec![0]])).is_err());
+    assert!(validate_axis_index_groups_for_size(Some(&[vec![0]]), 2).is_err());
     collective_group(&["thunky.all_reduce", "thunky.all_gather"]).unwrap();
     assert!(collective_group(&["thunky.memzero"]).is_err());
 }
