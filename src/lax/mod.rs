@@ -5,6 +5,8 @@
 //! `exp_log`/`trig`, which stay available under `_src::lax` until their array
 //! primitives are translated.
 
+use crate::_src::core::CoreIrError;
+
 pub use crate::_src::lax::*;
 
 pub use crate::_src::lax::ann::*;
@@ -18,8 +20,8 @@ pub use crate::_src::lax::slicing::*;
 pub use crate::_src::lax::special::*;
 
 pub use crate::_src::lax::convolution::{
-    ConvDimensionNumbers, ConvDimensionNumbersSpec, conv_dimension_numbers,
-    conv_general_dilated, conv_general_permutations, conv_vjp_lhs_padding, conv_output_length,
+    ConvDimensionNumbers, ConvDimensionNumbersSpec, conv_dimension_numbers, conv_general_dilated,
+    conv_general_permutations, conv_output_length, conv_vjp_lhs_padding,
 };
 
 pub use crate::_src::lax::windowed_reductions::{
@@ -30,3 +32,16 @@ pub use crate::_src::lax::windowed_reductions::{
 };
 
 pub mod linalg;
+
+/// Direct names owned by the pinned `jax.lax.__init__` facade rather than by
+/// one of the already translated internal modules.
+pub const LAX_PUBLIC_EXPORTS: &[&str] = &["linalg", "precv", "psend"];
+
+pub fn has_lax_public_export(name: &str) -> bool {
+    LAX_PUBLIC_EXPORTS.contains(&name) || crate::_src::lax::has_lax_export(name)
+}
+
+/// Deprecated `psend`/`precv` lowering stays at the native provider boundary.
+pub fn native_boundary(operation: &'static str) -> CoreIrError {
+    CoreIrError::UnsupportedProvider { operation }
+}
