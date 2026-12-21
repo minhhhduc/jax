@@ -5,7 +5,8 @@ use jax::_src::pallas::mosaic::pipeline::{
 };
 use jax::_src::core::{CoreIrError, SourceErrorClass};
 use jax::experimental::mosaic::gpu::layouts::{
-    pprint_layout, to_layout_attr_string, FragmentedLayout, LayoutKind,
+    from_layout_attr, pprint_layout, splat_is_compatible_with_tiled, to_layout_attr,
+    to_layout_attr_string, FragmentedLayout, LayoutAttr, LayoutKind, WarpOrLaneDim,
 };
 
 #[test]
@@ -68,4 +69,25 @@ fn mosaic_gpu_layouts_pprint_and_attr() {
     );
     let splat = FragmentedLayout::WGSplatFragLayout { shape: vec![128, 64] };
     assert!(to_layout_attr_string(&splat).contains("WGSplatFragLayout"));
+    let attr = to_layout_attr(&splat).unwrap();
+    assert_eq!(from_layout_attr(&attr), splat);
+    assert_eq!(
+        attr,
+        LayoutAttr::WGSplat {
+            shape: vec![128, 64]
+        }
+    );
+    let tiled = FragmentedLayout::TiledLayout {
+        tiles: vec![vec![64, 8]],
+        warp_dims: vec![WarpOrLaneDim::Dim(-1)],
+        lane_dims: vec![WarpOrLaneDim::Dim(-2)],
+        vector_dim: -1,
+    };
+    assert!(splat_is_compatible_with_tiled(&splat, &tiled));
+    assert!(!splat_is_compatible_with_tiled(
+        &FragmentedLayout::WGSplatFragLayout {
+            shape: vec![63, 64]
+        },
+        &tiled
+    ));
 }
