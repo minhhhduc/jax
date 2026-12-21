@@ -213,6 +213,32 @@ fn abstract_mesh_updates_and_forbidden_device_accessors() {
 }
 
 #[test]
+fn mesh_abstract_context_size_contract() {
+    let previous = AbstractMesh::new(vec![BigInt::from(2)], names(&["x"]), None, None).unwrap();
+    let same_size = AbstractMesh::new(
+        vec![BigInt::from(1), BigInt::from(2)],
+        names(&["x", "y"]),
+        None,
+        None,
+    )
+    .unwrap();
+    let different_size =
+        AbstractMesh::new(vec![BigInt::from(3)], names(&["x"]), None, None).unwrap();
+    let empty = AbstractMesh::empty_abstract_mesh();
+
+    assert!(previous.validate_context_swap(&same_size).is_ok());
+    assert!(previous.validate_context_swap(&empty).is_ok());
+    assert!(empty.validate_context_swap(&previous).is_ok());
+    let error = previous.validate_context_swap(&different_size).unwrap_err();
+    assert_eq!(error.class(), SourceErrorClass::ValueError);
+    assert!(
+        error
+            .message()
+            .contains("cannot change the size of the mesh")
+    );
+}
+
+#[test]
 fn mesh_validates_device_rank_and_axes() {
     assert!(MeshDevices::<FakeDevice>::new(vec![usize::MAX, 2], Vec::new()).is_err());
     let devices = MeshDevices::new(vec![2, 2], (0..4).map(|id| device(id, id < 2)).collect())
