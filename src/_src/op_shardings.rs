@@ -116,15 +116,30 @@ pub fn get_num_ways_dim_sharded(hlo_sharding: &HloSharding) -> Result<(Vec<usize
     let subgroups = &hlo_sharding.subgroup_types;
 
     if *subgroups == [OpShardingSubgroupType::Replicated] {
+        if dims.is_empty() {
+            return Err(value_error(
+                "replicated OpSharding is missing tile assignment dimensions",
+            ));
+        }
         return Ok((dims[..dims.len() - 1].to_vec(), dims[dims.len() - 1]));
     }
     if *subgroups == [OpShardingSubgroupType::Unreduced] {
+        if dims.is_empty() {
+            return Err(value_error(
+                "unreduced OpSharding is missing tile assignment dimensions",
+            ));
+        }
         return Ok((dims[..dims.len() - 1].to_vec(), 1));
     }
     if subgroups.len() == 2
         && subgroups.contains(&OpShardingSubgroupType::Replicated)
         && subgroups.contains(&OpShardingSubgroupType::Unreduced)
     {
+        if dims.len() < 2 {
+            return Err(value_error(
+                "OpSharding subgroup dimensions must contain two entries",
+            ));
+        }
         let rep_loc = subgroups
             .iter()
             .position(|&s| s == OpShardingSubgroupType::Replicated)
@@ -133,6 +148,11 @@ pub fn get_num_ways_dim_sharded(hlo_sharding: &HloSharding) -> Result<(Vec<usize
         return Ok((dims[..dims.len() - 2].to_vec(), tail[rep_loc]));
     }
     if hlo_sharding.replicate_on_last_tile_dim {
+        if dims.is_empty() {
+            return Err(value_error(
+                "replicated OpSharding is missing tile assignment dimensions",
+            ));
+        }
         return Ok((dims[..dims.len() - 1].to_vec(), dims[dims.len() - 1]));
     }
     if !subgroups.is_empty() {
@@ -204,6 +224,11 @@ pub fn op_sharding_to_indices(
     let mut dev_iter = hlo_sharding.tile_assignment_devices.iter().copied();
     let mut current = Vec::with_capacity(axis_indices.len());
     assign_product(&axis_indices, 0, &mut current, num_replicas, &mut dev_iter, &mut out)?;
+    if dev_iter.next().is_some() {
+        return Err(value_error(
+            "tile_assignment_devices contains more entries than the sharding dimensions",
+        ));
+    }
     Ok(out)
 }
 
