@@ -1,6 +1,7 @@
 //! Source translation of `jax/experimental/mosaic/gpu/wgmma.py` validation helpers.
 
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::dtypes::DType;
 
 pub const MIN_SM_ARCH: &str = "sm_90a";
 
@@ -77,6 +78,69 @@ pub fn validate_wgmma_shape_contract(
         )));
     }
     Ok((a[0], b[1], a[1]))
+}
+
+/// Validate the dtype/accumulator contract before dispatching to WGMMA PTX.
+///
+/// This mirrors the source checks in `wgmma`: FP8 inputs may be mixed only
+/// with the two supported FP8 encodings, floating accumulators are restricted
+/// by input family, and register-backed integer A operands must be signed.
+pub fn validate_wgmma_dtype_contract(
+    a_dtype: DType,
+    b_dtype: DType,
+    accumulator_dtype: DType,
+    accumulator_signed: bool,
+    a_in_registers: bool,
+    a_signed: Option<bool>,
+) -> Result<(), CoreIrError> {
+    let a_fp8 = is_supported_fp8(a_dtype);
+    let b_fp8 = is_supported_fp8(b_dtype);
+    if a_dtype != b_dtype && !(a_fp8 && b_fp8) {
+        return Err(value_error(format!(
+            "WGMMA requires A and B to have the same element type (or be a mix of the e4m3/e5m2 FP8 types), got: {a_dtype} and {b_dtype}"
+        )));
+    }
+
+    match b_dtype {
+        DType::Float32 | DType::Bfloat16 => {
+            if accumulator_dtype != DType::Float32 {
+                return Err(value_error(format!(
+                    "WGMMA with element type {b_dtype} only supports accumulators of type f32, but got: {accumulator_dtype}"
+                )));
+            }
+        }
+        DType::Float16 | DType::Float8E5M2 | DType::Float8E4M3Fn => {
+            if !matches!(accumulator_dtype, DType::Float16 | DType::Float32) {
+                return Err(value_error(format!(
+                    "WGMMA with element type {b_dtype} only supports accumulators of type f32 or f16, but got: {accumulator_dtype}"
+                )));
+            }
+        }
+        DType::Int8 | DType::Uint8 => {
+            if a_in_registers && a_signed == Some(false) {
+                return Err(CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::NotImplementedError,
+                    "WGMMA with lhs of type u8",
+                )));
+            }
+            if accumulator_dtype != DType::Int32 || !accumulator_signed {
+                return Err(value_error(format!(
+                    "WGMMA with element type {b_dtype} only supports accumulators of type s32, but got: {accumulator_dtype}"
+                )));
+            }
+        }
+        other => {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::NotImplementedError,
+                format!("Unsupported element type: {other}"),
+            )));
+        }
+    }
+    Ok(())
+}
+
+const fn is_supported_fp8(dtype: DType) -> bool {
+    matches!(dtype, DType::Float8E4M3Fn | DType::Float8E5M2)
 }
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
