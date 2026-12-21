@@ -3,7 +3,9 @@
 use std::collections::BTreeMap;
 
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
-use crate::_src::dtypes::DType;
+use crate::_src::dtypes::{DType, DTypeKind};
+use crate::_src::xla_bridge::{PjrtBackend, XlaBridgeError};
+use jaxlib::pjrt_client::PjrtDevice;
 
 /// Array API specification version advertised by JAX 0.12.1.
 pub const ARRAY_API_VERSION: &str = "2025.12";
@@ -26,6 +28,23 @@ pub fn check_api_version(api_version: Option<&str>) -> Result<(), CoreIrError> {
 pub struct ArrayNamespaceInfo;
 
 impl ArrayNamespaceInfo {
+    /// JAX arrays are uncommitted by default, so no device is selected here.
+    pub const fn default_device(&self) -> Option<()> {
+        None
+    }
+
+    /// Return the uncommitted sentinel followed by devices from each backend.
+    pub fn devices(
+        &self,
+        backends: &[&PjrtBackend],
+    ) -> Result<Vec<Option<PjrtDevice>>, XlaBridgeError> {
+        let mut devices = vec![None];
+        for backend in backends {
+            devices.extend(backend.devices()?.into_iter().map(Some));
+        }
+        Ok(devices)
+    }
+
     /// Return Array API capability flags.
     pub fn capabilities(&self) -> BTreeMap<&'static str, CapabilityValue> {
         let mut map = BTreeMap::new();
@@ -66,9 +85,49 @@ impl ArrayNamespaceInfo {
             DType::Complex64,
         ];
         if enable_x64 {
-            out.extend([DType::Int64, DType::Uint64, DType::Float64, DType::Complex128]);
+            out.extend([
+                DType::Int64,
+                DType::Uint64,
+                DType::Float64,
+                DType::Complex128,
+            ]);
         }
         out
+    }
+
+    /// Return Array API dtypes filtered by one or more source kind names.
+    pub fn dtypes_by_kind(
+        &self,
+        enable_x64: bool,
+        kinds: Option<&[&str]>,
+    ) -> Result<BTreeMap<&'static str, DType>, CoreIrError> {
+        let all = self.dtypes(enable_x64);
+        let selected = kinds.unwrap_or(&["numeric", "bool"]);
+        let mut out = BTreeMap::new();
+        for kind in selected {
+            let predicate = match *kind {
+                "bool" => |dtype: DType| dtype.kind() == DTypeKind::Bool,
+                "integral" => |dtype: DType| {
+                    matches!(
+                        dtype.kind(),
+                        DTypeKind::SignedInteger | DTypeKind::UnsignedInteger
+                    )
+                },
+                "real floating" => |dtype: DType| dtype.kind() == DTypeKind::RealFloating,
+                "complex floating" => |dtype: DType| dtype.kind() == DTypeKind::ComplexFloating,
+                "numeric" => |dtype: DType| !matches!(dtype.kind(), DTypeKind::Bool),
+                unknown => {
+                    return Err(CoreIrError::Source(SourceError::new(
+                        SourceErrorClass::KeyError,
+                        format!("unknown Array API dtype kind {unknown:?}"),
+                    )));
+                }
+            };
+            for dtype in all.iter().copied().filter(|dtype| predicate(*dtype)) {
+                out.insert(dtype.name(), dtype);
+            }
+        }
+        Ok(out)
     }
 }
 
