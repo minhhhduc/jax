@@ -96,6 +96,20 @@ fn mode_and_sem_match_reference_values() {
     assert_eq!(host(&keep.mode).shape(), &[2, 1]);
     assert_eq!(host(&keep.count).shape(), &[2, 1]);
 
+    let flattened = core::mode(&matrix, None, "propagate", false).unwrap();
+    assert!(host(&flattened.mode).shape().is_empty());
+    assert_eq!(f32_data(&flattened.mode), vec![3.0]);
+    assert_eq!(i32_data(&flattened.count), vec![3]);
+    let flattened_keep = core::mode(&matrix, None, "propagate", true).unwrap();
+    assert_eq!(host(&flattened_keep.mode).shape(), &[1, 1]);
+    assert_eq!(host(&flattened_keep.count).shape(), &[1, 1]);
+
+    let scalar = arr(&[], vec![7.0]);
+    let scalar_mode = core::mode(&scalar, Some(0), "propagate", false).unwrap();
+    assert!(host(&scalar_mode.mode).shape().is_empty());
+    assert_eq!(f32_data(&scalar_mode.mode), vec![7.0]);
+    assert!(core::mode(&matrix, Some(2), "propagate", false).is_err());
+
     assert!(core::mode(&x, Some(0), "omit", false).is_err());
 
     // sem: standard error with ddof=1.
@@ -116,4 +130,11 @@ fn mode_and_sem_match_reference_values() {
     let omitted = core::sem(&with_nan, None, 1.0, "omit", false).unwrap();
     close(f32_data(&omitted)[0], 0.5);
     assert!(core::sem(&rows, None, 1.0, "raise", false).is_err());
+
+    let integer = Arc::new(HostArray::from_storage(vec![2], HostStorage::I32(vec![1, 2])).unwrap())
+        as CoreIrValue;
+    assert!(matches!(
+        host(&core::sem(&integer, None, 1.0, "propagate", false).unwrap()).storage(),
+        HostStorage::F32(_)
+    ));
 }

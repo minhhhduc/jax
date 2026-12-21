@@ -5,8 +5,9 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{
-    HostArray, HostStorage, num_to_f64, row_major_strides, storage_to_nums,
+    num_to_f64, nums_to_storage, row_major_strides, storage_to_nums, HostArray, HostStorage, Num,
 };
+use crate::_src::scipy::stats::promote_args_inexact;
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
@@ -50,14 +51,33 @@ fn check_nan_policy(name: &str, nan_policy: &str) -> Result<(), CoreIrError> {
     Ok(())
 }
 
+fn canonical_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {
+    let axis = if axis < 0 { rank as isize + axis } else { axis };
+    if axis < 0 || axis >= rank as isize {
+        return Err(value_error(format!(
+            "axis {axis} is out of bounds for array of dimension {rank}"
+        )));
+    }
+    Ok(axis as usize)
+}
+
 /// `_core.invert_permutation`.
 pub fn invert_permutation(indices: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let array = host(indices)?;
     match array.storage() {
         HostStorage::I32(values) => {
             let mut inverse = vec![0i32; values.len()];
+            let mut seen = vec![false; values.len()];
             for (position, &value) in values.iter().enumerate() {
-                inverse[value as usize] = position as i32;
+                let index = usize::try_from(value)
+                    .ok()
+                    .filter(|&index| index < values.len())
+                    .ok_or_else(|| value_error("invert_permutation received an invalid index"))?;
+                if seen[index] {
+                    return Err(value_error("invert_permutation received duplicate indices"));
+                }
+                seen[index] = true;
+                inverse[index] = position as i32;
             }
             Ok(Arc::new(HostArray::from_vec_i32(inverse)) as CoreIrValue)
         }
@@ -162,7 +182,14 @@ pub fn rankdata(
     if !matches!(method, "average" | "min" | "max" | "dense" | "ordinal") {
         return Err(value_error(format!("unknown method '{method}'")));
     }
-    let array = host(a)?;
+    let input = host(a)?;
+    let array = if input.shape().is_empty() {
+        input
+            .reshape(&[1])
+            .map_err(|error| shape_error(error.to_string()))?
+    } else {
+        input.clone()
+    };
     let rank_lane = |values: &[f64]| -> Vec<f64> {
         let length = values.len();
         if values.iter().any(|value| value.is_nan()) {
@@ -244,12 +271,8 @@ pub fn rankdata(
         }
         Some(axis) => {
             let rank = array.shape().len();
-            let axis = if axis < 0 {
-                (rank as isize + axis) as usize
-            } else {
-                axis as usize
-            };
-            let (front, size, rest, _order, inverse) = lane_view(array, axis)?;
+            let axis = canonical_axis(axis, rank)?;
+            let (front, size, rest, _order, inverse) = lane_view(&array, axis)?;
             let mut lanes = Vec::with_capacity(rest);
             for column in 0..rest {
                 let values = lane_values(&front, column, size)?;
@@ -275,19 +298,30 @@ pub fn mode(
     keepdims: bool,
 ) -> Result<ModeResult, CoreIrError> {
     check_nan_policy("mode", nan_policy)?;
-    let array = host(a)?;
-    let rank = array.shape().len();
-    let axis = match axis {
-        None => 0,
+    let input = host(a)?;
+    let normalized = if input.shape().is_empty() {
+        input
+            .reshape(&[1])
+            .map_err(|error| shape_error(error.to_string()))?
+    } else {
+        input.clone()
+    };
+    let original_shape = normalized.shape().to_vec();
+    let axis_none = axis.is_none();
+    let (array, axis) = match axis {
+        None => (
+            normalized
+                .reshape(&[-1])
+                .map_err(|error| shape_error(error.to_string()))?,
+            0,
+        ),
         Some(axis) => {
-            if axis < 0 {
-                (rank as isize + axis) as usize
-            } else {
-                axis as usize
-            }
+            let axis = canonical_axis(axis, normalized.shape().len())?;
+            (normalized, axis)
         }
     };
-    let (front, size, rest, _order, inverse) = lane_view(array, axis)?;
+    let shape = array.shape().to_vec();
+    let (front, size, rest, _order, inverse) = lane_view(&array, axis)?;
     let mut modes = Vec::with_capacity(rest);
     let mut counts = Vec::with_capacity(rest);
     for column in 0..rest {
@@ -316,14 +350,16 @@ pub fn mode(
         modes.push(best_value);
         counts.push(best_count as f64);
     }
-    let mode_array = if rest == 0 {
-        HostArray::from_vec_f32(Vec::new())
+    let mode_dtype = if size == 0 {
+        DType::Float32
     } else {
-        HostArray::from_vec_f32(modes.iter().map(|&value| value as f32).collect())
-    }
-    .reshape(&[1, rest as isize])
-    .map_err(|error| shape_error(error.to_string()))?;
-    let mode_values = restore_lanes(mode_array, axis, array.shape(), &inverse, 1)?;
+        array.dtype()
+    };
+    let mode_nums: Vec<Num> = modes.iter().copied().map(Num::F).collect();
+    let mode_array =
+        HostArray::from_storage(vec![1, rest], nums_to_storage(&mode_nums, mode_dtype))
+            .map_err(|error| shape_error(error.to_string()))?;
+    let mode_values = restore_lanes(mode_array, axis, &shape, &inverse, 1)?;
 
     let count_array = if rest == 0 {
         HostArray::from_vec_i32(Vec::new())
@@ -332,30 +368,27 @@ pub fn mode(
     }
     .reshape(&[1, rest as isize])
     .map_err(|error| shape_error(error.to_string()))?;
-    let count_restored = restore_lanes(count_array, axis, array.shape(), &inverse, 1)?;
-    let mode_values = squeeze_axis(mode_values, array.shape(), axis, keepdims)?;
-    let count_values = if keepdims {
-        count_restored
-    } else {
-        let mut squeezed = array.shape().to_vec();
-        squeezed[axis] = 1;
-        let reshaped = host(&count_restored)?
-            .reshape(&squeezed.iter().map(|&dim| dim as isize).collect::<Vec<_>>())
-            .map_err(|error| shape_error(error.to_string()))?;
-        let target: Vec<isize> = array
-            .shape()
-            .iter()
-            .enumerate()
-            .filter(|(dim, _)| *dim != axis)
-            .map(|(_, &size)| size as isize)
+    let count_restored = restore_lanes(count_array, axis, &shape, &inverse, 1)?;
+    let mode_values = squeeze_axis(mode_values, &shape, axis, keepdims)?;
+    let count_values = squeeze_axis(count_restored, &shape, axis, keepdims)?;
+    let (mode_values, count_values) = if axis_none && keepdims {
+        let target: Vec<isize> = vec![1; original_shape.len()]
+            .into_iter()
+            .map(|size| size as isize)
             .collect();
-        Arc::new(
-            reshaped
-                .reshape(&target)
-                .map_err(|error| shape_error(error.to_string()))?,
-        ) as CoreIrValue
+        let mode = host(&mode_values)?
+            .reshape(&target)
+            .map_err(|error| shape_error(error.to_string()))?;
+        let count = host(&count_values)?
+            .reshape(&target)
+            .map_err(|error| shape_error(error.to_string()))?;
+        (
+            Arc::new(mode) as CoreIrValue,
+            Arc::new(count) as CoreIrValue,
+        )
+    } else {
+        (mode_values, count_values)
     };
-    let count_values = squeeze_axis(count_values, array.shape(), axis, keepdims)?;
     Ok(ModeResult {
         mode: mode_values,
         count: count_values,
@@ -373,18 +406,15 @@ pub fn sem(
     if !matches!(nan_policy, "propagate" | "omit") {
         return Err(value_error(format!("{nan_policy} is not supported")));
     }
-    let array = host(a)?;
+    let promoted = promote_args_inexact(&[a])?;
+    let array = host(&promoted[0])?;
     let shape = array.shape().to_vec();
     let rank = shape.len();
     let reduced: Vec<bool> = match axis {
         None => vec![true; rank],
         Some(axis) => {
             let mut flags = vec![false; rank];
-            let index = if axis < 0 {
-                (rank as isize + axis) as usize
-            } else {
-                axis as usize
-            };
+            let index = canonical_axis(axis, rank)?;
             flags[index] = true;
             flags
         }
@@ -599,7 +629,9 @@ pub fn entropy(pk: &[f64]) -> f64 {
 /// Linear-interpolated percentile `q` in `[0, 100]` matching NumPy/JAX R-7 method.
 pub fn percentile(xs: &[f64], q: f64) -> Result<f64, CoreIrError> {
     if xs.is_empty() || !(0.0..=100.0).contains(&q) {
-        return Err(value_error("percentile requires non-empty input and q in [0, 100]"));
+        return Err(value_error(
+            "percentile requires non-empty input and q in [0, 100]",
+        ));
     }
     let mut sorted = xs.to_vec();
     sorted.sort_by(|a, b| a.total_cmp(b));
