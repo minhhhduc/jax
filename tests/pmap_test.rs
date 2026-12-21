@@ -68,3 +68,31 @@ fn pmap_axis_contracts_validate_broadcast_specs_against_ranks() {
         .is_ok()
     );
 }
+
+#[test]
+fn pmap_call_contract_carries_placement_and_global_axis_metadata() {
+    let pmap = PmapOptions {
+        axis_name: Some("i".to_owned()),
+        backend: Some("cpu".to_owned()),
+        axis_size: Some(8),
+        donate_argnums: vec![1],
+        ..Default::default()
+    };
+    let contract = pmap.call_contract(&[2, 3], &[1], 4, 2).unwrap();
+    assert_eq!(contract.axis_name, "i");
+    assert_eq!(contract.in_axes, Some(0));
+    assert_eq!(contract.out_axes, Some(0));
+    assert_eq!(contract.global_axis_size, 8);
+    assert_eq!(contract.donated_invars, [false, true]);
+    assert_eq!(contract.backend.as_deref(), Some("cpu"));
+    assert_eq!(contract.device_count, None);
+    assert_eq!(pmap.effective_axis_size(4).unwrap(), 8);
+
+    let error = PmapOptions {
+        devices: Some(Vec::new()),
+        ..Default::default()
+    }
+    .validate(1)
+    .unwrap_err();
+    assert!(error.to_string().contains("'devices' argument to pmap must be non-empty"));
+}
