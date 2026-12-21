@@ -377,6 +377,15 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
         invalid_multinomial.source_class(),
         Some(jax::_src::core::SourceErrorClass::ValueError)
     );
+
+    let t = t::logpdf(&integer_x, &integer_one, &integer_zero, &integer_one).unwrap();
+    assert!(matches!(
+        (&*t as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
 }
 
 #[test]
