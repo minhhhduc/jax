@@ -7,7 +7,7 @@ fn bcoo_fromdense_todense_and_matvec() {
     let dense = vec![1.0, 0.0, 2.0, 0.0, 3.0, 0.0];
     let sp = BCOO::fromdense(&dense, [2, 3]).unwrap();
     assert_eq!(sp.nse(), 3);
-    assert_eq!(sp.todense(), dense);
+    assert_eq!(sp.todense().unwrap(), dense);
     assert_eq!(sp.matvec(&[10.0, 20.0, 30.0]).unwrap(), vec![70.0, 60.0]);
     assert!(sp.matvec(&[1.0]).is_err());
     assert!(BCOO::new(vec![1.0], vec![[5, 0]], [2, 3]).is_err());
@@ -34,7 +34,27 @@ fn csr_constructor_validates_structure() {
         shape: [1, 1],
     };
     assert!(malformed.matvec(&[1.0]).is_err());
+    assert!(malformed.todense().is_err());
     assert!(CSR::fromdense(&[], [usize::MAX, 2]).is_err());
+}
+
+#[test]
+fn sparse_materialization_uses_validated_native_boundaries() {
+    let bcoo = BCOO {
+        data: vec![2.0, 3.0],
+        indices: vec![[0, 1], [0, 1]],
+        shape: [1, 2],
+    };
+    assert_eq!(bcoo.todense().unwrap(), vec![0.0, 5.0]);
+    assert_eq!(bcoo.matvec(&[4.0, 5.0]).unwrap(), vec![25.0]);
+
+    let malformed = BCOO {
+        data: vec![1.0],
+        indices: vec![[2, 0]],
+        shape: [1, 1],
+    };
+    assert!(malformed.todense().is_err());
+    assert!(malformed.matvec(&[1.0]).is_err());
 }
 
 #[test]
