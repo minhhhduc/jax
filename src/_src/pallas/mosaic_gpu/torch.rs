@@ -155,16 +155,23 @@ pub fn find_mgpu_call(ops: &[TorchOp]) -> Result<TorchModulePlan, CoreIrError> {
                 kernel_results = Some(*num_results);
             }
             TorchOp::Return { operands } => {
-                if kernel_results.is_none() {
+                let Some(num_results) = kernel_results else {
                     return Err(value_error("No Mosaic GPU call found in the module"));
-                }
+                };
                 if output_indices.is_some() {
                     return Err(value_error("Multiple return ops found in the module"));
                 }
                 let mut indices = Vec::with_capacity(operands.len());
                 for operand in operands {
                     match operand {
-                        ReturnOperand::KernelResult(index) => indices.push(*index),
+                        ReturnOperand::KernelResult(index) => {
+                            if *index >= num_results {
+                                return Err(value_error(
+                                    "The function can only return kernel results",
+                                ));
+                            }
+                            indices.push(*index);
+                        }
                         ReturnOperand::Other => {
                             return Err(value_error(
                                 "The function can only return kernel results",
