@@ -129,3 +129,11 @@ fn index_tricks_slice_contract_rejects_non_finite_bounds() {
     assert!(slice_range(f64::NEG_INFINITY, 1.0, 1.0).is_err());
     assert!(slice_range(0.0, 1.0, f64::NAN).is_err());
 }
+
+#[test]
+fn einsum_contract_rejects_empty_expression_and_operands() {
+    use jax::_src::numpy::einsum::einsum;
+
+    assert!(einsum("", &[]).is_err());
+    assert!(einsum("ij->ij", &[]).is_err());
+}
