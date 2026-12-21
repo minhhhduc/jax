@@ -2,9 +2,122 @@
 //! (`BlockIndexTransform`, the block-shape comparisons, and
 //! `_init_block_transforms`).
 
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::pallas::core::{
     BlockDim, BlockSpec, Buffered, MemorySpace, ref_block_shape as core_ref_block_shape,
 };
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+/// How a block value is consumed by a fuser equation.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Ord, PartialOrd)]
+pub enum Usage {
+    /// The value participates in the regular block computation.
+    Regular,
+    /// The value is only needed to compute a block index.
+    ScalarPrefetch,
+}
+
+/// Rust form of `make_scalar_prefetch_handler`.
+///
+/// Python returns a callable that walks a nested tuple. Rust callers pass the
+/// already-flattened path and receive the selected value with bounds checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ScalarPrefetchHandler {
+    path: Vec<usize>,
+}
+
+impl ScalarPrefetchHandler {
+    pub fn new(path: impl Into<Vec<usize>>) -> Self {
+        Self { path: path.into() }
+    }
+
+    pub fn select<T: Clone>(&self, values: &[T]) -> Result<T, CoreIrError> {
+        if self.path.len() > 1 {
+            return Err(CoreIrError::UnsupportedProvider {
+                operation: "nested scalar-prefetch PyTree selection",
+            });
+        }
+        let index = self.path.first().copied().unwrap_or(0);
+        values
+            .get(index)
+            .cloned()
+            .ok_or_else(|| value_error(format!("scalar prefetch index {index} is out of bounds")))
+    }
+}
+
+/// Build the Rust equivalent of the source scalar-prefetch selector.
+pub fn make_scalar_prefetch_handler(path: &[usize]) -> ScalarPrefetchHandler {
+    ScalarPrefetchHandler::new(path.to_vec())
+}
+
+/// Validate the argument shape shared by block-spec propagation entry points.
+pub fn validate_block_spec_arity(expected: usize, actual: usize) -> Result<(), CoreIrError> {
+    if expected != actual {
+        return Err(value_error(format!(
+            "Expected {expected} block specs, got {actual}"
+        )));
+    }
+    Ok(())
+}
+
+/// Preserve the source error when a scalar-prefetching fusion has no grid.
+pub fn validate_scalar_prefetch_grid(
+    grid_len: Option<usize>,
+    uses_scalar_prefetch: bool,
+    caller_name: &str,
+) -> Result<(), CoreIrError> {
+    if uses_scalar_prefetch && grid_len.is_none() {
+        return Err(value_error(format!(
+            "Grid must be provided to {caller_name}."
+        )));
+    }
+    Ok(())
+}
+
+/// Validate the number of scalar-prefetch values selected for one fusion.
+pub fn validate_scalar_prefetch_count(
+    expected: usize,
+    actual: usize,
+    fusion_name: &str,
+) -> Result<(), CoreIrError> {
+    if expected != actual {
+        return Err(value_error(format!(
+            "Fusion {fusion_name} prefetches {expected} scalars but was given {actual}"
+        )));
+    }
+    Ok(())
+}
+
+/// Boundary for the tracing-heavy `pull_block_spec` implementation.
+pub fn pull_block_spec_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "pallas.fuser.pull_block_spec (jaxpr tracing)",
+    }
+}
+
+/// Boundary for the tracing-heavy `push_block_spec` implementation.
+pub fn push_block_spec_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "pallas.fuser.push_block_spec (jaxpr tracing)",
+    }
+}
+
+/// Boundary for the combined push/pull block-spec implementation.
+pub fn push_pull_block_spec_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "pallas.fuser.push_pull_block_spec (jaxpr tracing)",
+    }
+}
+
+/// Boundary for tracing closed-over fusion values.
+pub fn get_fusion_values_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "pallas.fuser.get_fusion_values (jaxpr tracing)",
+    }
+}
 
 /// Primitives considered stateful during block-spec propagation.
 pub const STATEFUL_PRIMITIVES: [&str; 1] = ["dynamic_update_slice"];
@@ -54,10 +167,7 @@ pub fn ref_block_axis(block_shape: &[BlockDim], axis: usize) -> usize {
 }
 
 /// Source `_block_shapes_equal` (canonical comparison).
-pub fn block_shapes_equal(
-    left: Option<&[BlockDim]>,
-    right: Option<&[BlockDim]>,
-) -> bool {
+pub fn block_shapes_equal(left: Option<&[BlockDim]>, right: Option<&[BlockDim]>) -> bool {
     left == right
 }
 

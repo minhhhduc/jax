@@ -20,6 +20,25 @@ pub fn unpack_non_fusion_dtype_error(dtype_name: &str) -> CoreIrError {
     ))
 }
 
+/// Validate component counts before invoking a custom dtype's abstract pack or
+/// unpack callback.
+pub fn validate_component_count(
+    operation: &str,
+    dtype_name: &str,
+    expected: usize,
+    actual: usize,
+) -> Result<(), CoreIrError> {
+    if expected != actual {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "{operation} for fusion dtype {dtype_name} expected {expected} components, got {actual}"
+            ),
+        )));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // Fusion dtypes
 // ---------------------------------------------------------------------------
@@ -42,15 +61,9 @@ pub trait FusionDType: Send + Sync {
     /// The dtype name (source `str(self)`).
     fn name(&self) -> String;
     /// Source `abstract_unpack`.
-    fn abstract_unpack(
-        &self,
-        x: &AbstractValueRef,
-    ) -> Result<Vec<AbstractValueRef>, CoreIrError>;
+    fn abstract_unpack(&self, x: &AbstractValueRef) -> Result<Vec<AbstractValueRef>, CoreIrError>;
     /// Source `abstract_pack`.
-    fn abstract_pack(
-        &self,
-        xs: &[AbstractValueRef],
-    ) -> Result<AbstractValueRef, CoreIrError>;
+    fn abstract_pack(&self, xs: &[AbstractValueRef]) -> Result<AbstractValueRef, CoreIrError>;
     /// Source `pull_block_spec_one_step`.
     fn pull_block_spec_one_step(
         &self,
@@ -115,6 +128,13 @@ impl FusionOpRegistry {
             .expect("fusion op registry lock poisoned")
             .get(&primitive.allocation_id())
             .cloned()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.rules
+            .read()
+            .expect("fusion op registry lock poisoned")
+            .is_empty()
     }
 }
 

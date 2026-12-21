@@ -41,6 +41,15 @@ impl<A, K> Fusion<A, K> {
         }
     }
 
+    /// Constructor matching the source dataclass default `strict_mode=True`.
+    pub fn with_defaults(
+        func: impl Fn(A) -> Result<K, SourceError> + Send + Sync + 'static,
+        in_type: Vec<TensorType>,
+        out_type: Vec<TensorType>,
+    ) -> Self {
+        Self::new(func, in_type, out_type, true)
+    }
+
     pub fn call(&self, args: A) -> Result<K, SourceError> {
         (self.func)(args)
     }
@@ -55,6 +64,10 @@ impl<A, K> Fusion<A, K> {
 
     pub fn out_type(&self) -> &[TensorType] {
         &self.out_type
+    }
+
+    pub const fn strict_mode(&self) -> bool {
+        self.strict_mode
     }
 
     pub fn in_shape(&self) -> Vec<Vec<usize>> {
