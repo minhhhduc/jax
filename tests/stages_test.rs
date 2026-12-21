@@ -6,8 +6,10 @@ use jax::_src::core::{
 };
 use jax::_src::dtypes::DType;
 use jax::_src::effects::Effects;
+use jax::_src::host_array::HostArray;
 use jax::_src::source_info_util::new_source_info;
-use jax::_src::stages::Wrapped;
+use jax::_src::stages::{ArgInfo, Wrapped, validate_stage_call_args};
+use jax::Array;
 use num_bigint::BigInt;
 
 struct Ctx;
@@ -25,8 +27,7 @@ impl JaxprConstructionRuntime for Ctx {
     }
 }
 
-#[test]
-fn wrapped_lowers_jaxpr_to_inspectable_stablehlo_text() {
+fn build_mul_jaxpr() -> Jaxpr {
     let aval = AbstractValueRef::new(ShapedArray::new(vec![BigInt::from(2)], DType::Float32, false));
     let x = Var::new(aval.clone());
     let y = Var::new(aval.clone());
@@ -40,7 +41,7 @@ fn wrapped_lowers_jaxpr_to_inspectable_stablehlo_text() {
         Some(new_source_info()),
         JaxprEqnContext::new(&Ctx).unwrap(),
     );
-    let jaxpr = Jaxpr::new_normal(
+    Jaxpr::new_normal(
         &Ctx,
         vec![],
         vec![x, y],
@@ -51,7 +52,12 @@ fn wrapped_lowers_jaxpr_to_inspectable_stablehlo_text() {
         false,
         None,
     )
-    .unwrap();
+    .unwrap()
+}
+
+#[test]
+fn wrapped_lowers_jaxpr_to_inspectable_stablehlo_text() {
+    let jaxpr = build_mul_jaxpr();
 
     let wrapped = Wrapped::new("mul_fn", jaxpr);
     assert_eq!(wrapped.module_name(), "mul_fn");
@@ -66,4 +72,31 @@ fn wrapped_lowers_jaxpr_to_inspectable_stablehlo_text() {
     let error = lowered.compiler_ir(Some("unknown")).unwrap_err();
     assert_eq!(error.source_class(), Some(SourceErrorClass::ValueError));
     assert_eq!(error.to_string(), "unknown dialect: unknown");
+}
+
+#[test]
+fn stage_metadata_preserves_aval_and_donation_contracts() {
+    let lowered = Wrapped::new("mul_fn", build_mul_jaxpr()).lower().unwrap();
+    assert_eq!(lowered.in_avals().len(), 2);
+    assert_eq!(lowered.out_avals().len(), 1);
+    assert_eq!(lowered.donate_argnums(), Vec::<usize>::new());
+    assert_eq!(lowered.args_info()[0].shape().unwrap(), vec![BigInt::from(2)]);
+    assert_eq!(lowered.args_info()[0].dtype().unwrap(), DType::Float32);
+
+    let donated = ArgInfo::new(lowered.in_avals()[0].clone(), true);
+    assert!(donated.donated());
+    assert_eq!(donated.shape().unwrap(), vec![BigInt::from(2)]);
+    assert_eq!(donated.dtype().unwrap(), DType::Float32);
+
+    let expected = [ArgInfo::new(lowered.in_avals()[0].clone(), false)];
+    let good = Array::from_host(HostArray::from_vec_f32(vec![1.0, 2.0]));
+    assert!(validate_stage_call_args(&expected, &[&good]).is_ok());
+    let wrong_shape = Array::from_host(
+        HostArray::from_vec_f32(vec![1.0, 2.0, 3.0])
+            .reshape(&[3])
+            .unwrap(),
+    );
+    let error = validate_stage_call_args(&expected, &[&wrong_shape]).unwrap_err();
+    assert!(error.to_string().contains("compiled argument 0 has shape"));
+    assert!(validate_stage_call_args(&expected, &[]).is_err());
 }
