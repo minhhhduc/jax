@@ -236,14 +236,33 @@ fn mosaic_gpu_constraints_expression_contracts() {
     };
     assert_eq!(minor.holds().unwrap(), Some(true));
     assert_eq!(Constraint::MinorDimDivisibleBy {
-        expression: Expression::Constant(assigned_constant),
+        expression: Expression::Constant(assigned_constant.clone()),
         divisor: 3,
     }.holds().unwrap(), Some(false));
     let one_of = Constraint::OneOf {
-        expression: Expression::Variable(assigned),
+        expression: Expression::Variable(assigned.clone()),
         allowed: vec![],
     };
     assert_eq!(one_of.clone().canonicalize(), one_of);
+
+    let system = jax::experimental::mosaic::gpu::constraints::ConstraintSystem::new(
+        HashMap::new(),
+        vec![Constraint::Equals {
+            lhs: Expression::Variable(assigned.clone()),
+            rhs: Expression::Constant(assigned_constant.clone()),
+        }],
+    );
+    let reduced_system = system.reduce().unwrap();
+    assert_eq!(reduced_system.assignments.get(&assigned), Some(&assigned_constant));
+    assert!(reduced_system.constraints.is_empty());
+    let unresolved = jax::experimental::mosaic::gpu::constraints::ConstraintSystem::new(
+        HashMap::new(),
+        vec![Constraint::Divides {
+            expression: Expression::Variable(assigned.clone()),
+            tiling_multiple: vec![16, 32],
+        }],
+    );
+    assert_eq!(unresolved.unknowns(), vec![assigned]);
 }
 
 #[test]
