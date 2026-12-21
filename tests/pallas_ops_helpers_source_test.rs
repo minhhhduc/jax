@@ -753,7 +753,9 @@ fn pallas_random_splash_and_mosaic_gpu_core_source() {
     use jax::experimental::mosaic::gpu::{
         core::{SharedMemoryConfig, FWD_COMPAT_IR_VERSION},
         dialect_lowering::LoweringContextState,
-        layout_inference::{ValueSite, VariableType, DEFAULT_LAYOUT_INFERENCE_FUEL},
+        layout_inference::{
+            is_hopper, prime_decomposition, ValueSite, VariableType, DEFAULT_LAYOUT_INFERENCE_FUEL,
+        },
         test_util::RegisterLayout,
     };
     use jax::experimental::pallas::ops::tpu::{
@@ -793,6 +795,11 @@ fn pallas_random_splash_and_mosaic_gpu_core_source() {
     assert!(ValueSite::new("op", VariableType::Operand, 0, None).is_ok());
     assert!(ValueSite::new("op", VariableType::Argument, 0, Some(0)).is_ok());
     assert!(ValueSite::new("op", VariableType::Argument, 0, None).is_err());
+    assert_eq!(ValueSite::new("%0 = op", VariableType::Result, 2, None).unwrap().to_string(), "%0 = op:r-2");
+    assert!(is_hopper((9, 0)));
+    assert!(!is_hopper((10, 0)));
+    assert_eq!(prime_decomposition(360).unwrap(), vec![2, 2, 2, 3, 3, 5]);
+    assert!(prime_decomposition(0).is_err());
 }
 
 #[test]
