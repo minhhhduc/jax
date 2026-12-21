@@ -249,7 +249,8 @@ fn mosaic_gpu_utils_constraints_and_mask_info() {
     use jax::experimental::mosaic::gpu::constraints::SmemTransforms;
     use jax::experimental::mosaic::gpu::utils::{ptx_constraint, PtxValueType};
     use jax::experimental::pallas::ops::tpu::splash_attention::splash_attention_mask_info::{
-        check_mask, classify_block_mask, downcast_to_small_type, SmallIntArray,
+        check_mask, classify_block_mask, downcast_to_small_type, validate_dynamic_mask_contract,
+        SmallIntArray,
     };
 
     assert_eq!(ptx_constraint(PtxValueType::Int(32)).unwrap(), "r");
@@ -269,6 +270,13 @@ fn mosaic_gpu_utils_constraints_and_mask_info() {
     assert_eq!(classify_block_mask(&[false, false]), 0);
     assert_eq!(classify_block_mask(&[false, true]), 1);
     assert_eq!(classify_block_mask(&[true, true]), 2);
+    let dynamic = validate_dynamic_mask_contract(&[4, 128, 256], (64, 128), 2, 2).unwrap();
+    assert_eq!(dynamic.q_blocks_count, 2);
+    assert_eq!(dynamic.kv_blocks_count, 2);
+    assert_eq!(dynamic.heads_per_shard, 2);
+    assert_eq!(dynamic.q_blocks_per_shard, 1);
+    assert!(validate_dynamic_mask_contract(&[4, 127, 256], (64, 128), 2, 2).is_err());
+    assert!(validate_dynamic_mask_contract(&[4, 128, 256], (64, 128), 3, 2).is_err());
 }
 
 #[test]
