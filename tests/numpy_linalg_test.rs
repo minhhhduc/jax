@@ -120,3 +120,19 @@ fn det_inv_solve_and_matrix_power() {
     close(inverse[0], 3.0 / 11.0);
     close(inverse[3], 4.0 / 11.0);
 }
+
+#[test]
+fn numpy_linalg_contract_axes_and_shapes_match_source() {
+    use jax::_src::numpy::linalg::{canonicalize_linalg_axes, validate_square_matrix_shape};
+
+    assert_eq!(canonicalize_linalg_axes(Some(&[-1, -2]), 3).unwrap(), vec![2, 1]);
+    assert!(canonicalize_linalg_axes(Some(&[0, -3]), 3).is_err());
+    assert!(canonicalize_linalg_axes(Some(&[1, -2]), 3).is_err());
+    assert!(validate_square_matrix_shape(&[2, 3], "solve").is_err());
+    validate_square_matrix_shape(&[4, 2, 2], "solve").unwrap();
+
+    let rank_three = arr(&[2, 2, 2], vec![1.0; 8]);
+    let flattened = linalg::norm(&rank_three, None, None, false).unwrap();
+    assert_eq!(shape_of(&flattened), Vec::<usize>::new());
+    close(data(&flattened)[0], 8.0_f64.sqrt());
+}

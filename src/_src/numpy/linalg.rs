@@ -29,6 +29,45 @@ fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
         .ok_or_else(|| value_error("expected a host array"))
 }
 
+/// Canonicalize the axis tuple accepted by `jnp.linalg.norm`.
+pub fn canonicalize_linalg_axes(
+    axis: Option<&[isize]>,
+    rank: usize,
+) -> Result<Vec<usize>, CoreIrError> {
+    let axes = axis
+        .map(|axes| axes.to_vec())
+        .unwrap_or_else(|| (0..rank).map(|axis| axis as isize).collect());
+    let mut canonical = Vec::with_capacity(axes.len());
+    for axis in axes {
+        let normalized = if axis < 0 {
+            rank as isize + axis
+        } else {
+            axis
+        };
+        if normalized < 0 || normalized >= rank as isize {
+            return Err(value_error(format!(
+                "axis {axis} is out of bounds for an array of dimension {rank}"
+            )));
+        }
+        let normalized = normalized as usize;
+        if canonical.contains(&normalized) {
+            return Err(value_error(format!("duplicate axis {axis} in norm axes")));
+        }
+        canonical.push(normalized);
+    }
+    Ok(canonical)
+}
+
+/// Validate the matrix shape contract shared by NumPy linear algebra entry points.
+pub fn validate_square_matrix_shape(shape: &[usize], operation: &str) -> Result<(), CoreIrError> {
+    if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
+        return Err(value_error(format!(
+            "{operation} requires square matrices"
+        )));
+    }
+    Ok(())
+}
+
 fn float_values(array: &HostArray) -> Vec<f64> {
     storage_to_nums(array.storage())
         .into_iter()
@@ -108,21 +147,16 @@ pub fn norm(
     let shape = array.shape().to_vec();
     let rank = shape.len();
     let values = float_values(array);
-    let axes: Vec<usize> = match axis {
-        None => (0..rank).collect(),
-        Some(axes) => axes
-            .iter()
-            .map(|&axis| {
-                if axis < 0 {
-                    (rank as isize + axis) as usize
-                } else {
-                    axis as usize
-                }
-            })
-            .collect(),
-    };
-    if axes.iter().any(|&axis| axis >= rank) {
-        return Err(value_error("axis is out of bounds"));
+    let axis_was_omitted = axis.is_none();
+    let axes = canonicalize_linalg_axes(axis, rank)?;
+    if axis_was_omitted && ord.is_none() {
+        let squares: Vec<f64> = values.iter().map(|value| value * value).collect();
+        let (sums, out_shape) = reduce_axes(&squares, &shape, &axes, keepdims, 0.0, |a, b| a + b);
+        return Ok(build(
+            &sums.iter().map(|value| value.sqrt()).collect::<Vec<_>>(),
+            &out_shape,
+            array.dtype(),
+        ));
     }
     let is_matrix = axes.len() == 2;
     if is_matrix {
@@ -304,9 +338,7 @@ pub fn solve(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
 pub fn matrix_power(a: &CoreIrValue, n: i64) -> Result<CoreIrValue, CoreIrError> {
     let array = host(a)?;
     let shape = array.shape().to_vec();
-    if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
-        return Err(value_error("matrix_power requires square matrices"));
-    }
+    validate_square_matrix_shape(&shape, "matrix_power")?;
     if n == 0 {
         let dimension = shape[shape.len() - 1];
         let batch: usize = shape[..shape.len() - 2].iter().product();
