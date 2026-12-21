@@ -1,4 +1,4 @@
-//! `jax._src.scipy.stats.poisson` (logpmf, pmf, cdf).
+//! `jax._src.scipy.stats.poisson` (logpmf, pmf, cdf, entropy).
 
 use std::sync::Arc;
 
@@ -79,4 +79,88 @@ pub fn cdf(
     let shape = jnp::floor(&jnp::add(&one, &x)?)?;
     let p = special::gammaincc(&shape, mu)?;
     jnp::where_(&jnp::less(&x, &zero)?, &zero, &p)
+}
+
+fn entropy_sum(
+    mu: &CoreIrValue,
+    max_k: usize,
+    upper: &CoreIrValue,
+) -> Result<CoreIrValue, CoreIrError> {
+    let dtype = crate::_src::lax::eval::value_as_host_array(mu)?.dtype();
+    let k = crate::_src::lax::lax::iota(crate::_src::dtypes::DType::Int32, &[max_k], 0)?;
+    let k = jnp::astype(&jnp::reshape(&k, &[max_k as isize, 1])?, dtype)?;
+    let log_probs = logpmf(&k, mu, &typed(0.0, dtype)?)?;
+    let terms = jnp::negative(&jnp::multiply(&jnp::exp(&log_probs)?, &log_probs)?)?;
+    let mask = jnp::less(&k, upper)?;
+    let zeros = jnp::broadcast_to(&typed(0.0, dtype)?, &jnp::shape(&terms)?)?;
+    let terms = jnp::where_(&mask, &terms, &zeros)?;
+    crate::_src::numpy::reductions::sum(&terms, Some(&[0]), false)
+}
+
+/// `poisson.entropy`, with the source's small/medium/large regimes.
+pub fn entropy(mu: &CoreIrValue, loc: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[mu, loc])?;
+    let mu = &promoted[0];
+    let loc = &promoted[1];
+    let dtype = crate::_src::lax::eval::value_as_host_array(mu)?.dtype();
+    let mu_shape = jnp::shape(mu)?;
+    let loc_shape = jnp::shape(loc)?;
+    let result_shape = jnp::broadcast_shapes(&[&mu_shape, &loc_shape])?;
+    let mu_flat = jnp::ravel(mu)?;
+    let flat_shape = jnp::shape(&mu_flat)?;
+    let zero = typed(0.0, dtype)?;
+    let one = typed(1.0, dtype)?;
+    let ten = typed(10.0, dtype)?;
+    let hundred = typed(100.0, dtype)?;
+    let twenty = typed(20.0, dtype)?;
+
+    let zero_result = jnp::broadcast_to(&zero, &flat_shape)?;
+    let is_zero = jnp::equal(&mu_flat, &zero)?;
+    let small_mu = jnp::where_(
+        &jnp::logical_or(&is_zero, &jnp::greater_equal(&mu_flat, &ten)?)?,
+        &one,
+        &mu_flat,
+    )?;
+    let medium_mu = jnp::where_(
+        &jnp::logical_or(
+            &jnp::less(&mu_flat, &ten)?,
+            &jnp::greater_equal(&mu_flat, &hundred)?,
+        )?,
+        &ten,
+        &mu_flat,
+    )?;
+    let large_mu = jnp::where_(&jnp::less(&mu_flat, &hundred)?, &hundred, &mu_flat)?;
+
+    let small_upper = jnp::ceil(&jnp::add(&small_mu, &twenty)?)?;
+    let small = entropy_sum(&small_mu, 35, &small_upper)?;
+    let medium_upper = jnp::ceil(&jnp::add(
+        &jnp::add(&medium_mu, &jnp::multiply(&ten, &jnp::sqrt(&medium_mu)?)?)?,
+        &twenty,
+    )?)?;
+    let medium = entropy_sum(&medium_mu, 250, &medium_upper)?;
+    let two_pi_e = typed(
+        (2.0 * std::f64::consts::PI * std::f64::consts::E) as f32,
+        dtype,
+    )?;
+    let large = jnp::subtract(
+        &jnp::multiply(
+            &typed(0.5, dtype)?,
+            &jnp::log(&jnp::multiply(&two_pi_e, &large_mu)?)?,
+        )?,
+        &jnp::divide(&one, &jnp::multiply(&typed(12.0, dtype)?, &large_mu)?)?,
+    )?;
+    let result = jnp::where_(
+        &is_zero,
+        &zero_result,
+        &jnp::where_(
+            &jnp::less(&mu_flat, &ten)?,
+            &small,
+            &jnp::where_(&jnp::less(&mu_flat, &hundred)?, &medium, &large)?,
+        )?,
+    )?;
+    let result = jnp::reshape(
+        &result,
+        &mu_shape.iter().map(|&dim| dim as isize).collect::<Vec<_>>(),
+    )?;
+    jnp::broadcast_to(&result, &result_shape)
 }
