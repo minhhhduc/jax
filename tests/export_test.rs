@@ -1,9 +1,12 @@
 use std::collections::BTreeMap;
 
+use jax::_src::core::ShapedArray;
+use jax::_src::dtypes::DType;
 use jax::_src::export::serialization::{
     ExportedEnvelope, MAX_SUPPORTED_CALLING_CONVENTION_VERSION,
 };
 use jax::_src::export::shape_poly::{DimExpr, symbolic_shape};
+use num_bigint::BigInt;
 
 #[test]
 fn export_envelope_round_trip_and_version_check() {
@@ -23,6 +26,37 @@ fn export_envelope_round_trip_and_version_check() {
     };
     assert!(bad.serialize().is_err());
     assert!(ExportedEnvelope::deserialize(b"NOPE").is_err());
+}
+
+#[test]
+fn exported_descriptor_validates_frontend_metadata_before_native_handoff() {
+    let exported = jax::_src::export::_export::Exported {
+        fun_name: "add".into(),
+        in_tree: "(args, kwargs)".into(),
+        in_avals: vec![ShapedArray::new(
+            vec![BigInt::from(2)],
+            DType::Float32,
+            false,
+        )],
+        out_tree: "result".into(),
+        out_avals: vec![],
+        nr_devices: 1,
+        platforms: vec!["cpu".into()],
+        ordered_effects: vec![],
+        unordered_effects: vec![],
+        disabled_safety_checks: vec![],
+        mlir_module_serialized: b"vhlo".to_vec(),
+        calling_convention_version: MAX_SUPPORTED_CALLING_CONVENTION_VERSION,
+        module_kept_var_idx: vec![0],
+        uses_global_constants: false,
+    };
+    assert!(exported.validate().is_ok());
+    assert_eq!(exported.mlir_module_serialized().unwrap(), b"vhlo");
+    assert!(exported.mlir_module().is_err());
+
+    let mut invalid = exported.clone();
+    invalid.module_kept_var_idx = vec![1];
+    assert!(invalid.validate().is_err());
 }
 
 #[test]
@@ -47,7 +81,7 @@ fn symbolic_shape_parses_and_evaluates() {
 
 #[test]
 fn export_serialization_version_and_decision_helpers() {
-    use jax::_src::export::serialization::{expired_error_msg, SERIALIZATION_VERSION};
+    use jax::_src::export::serialization::{SERIALIZATION_VERSION, expired_error_msg};
     use jax::_src::export::shape_poly_decision::{bounds_decision_const, sgn};
 
     assert_eq!(SERIALIZATION_VERSION, 13);
@@ -86,7 +120,13 @@ fn export_serialization_version_and_decision_helpers() {
     assert_eq!(f_max.evaluate(&env).unwrap(), 10);
     assert_eq!(f_min.evaluate(&env).unwrap(), 7);
     assert!(f_div.get_vars().contains("a"));
-    assert!(DimFactor::from_var("missing").evaluate(&env).unwrap_err().to_string().contains("not appearing in the shapes"));
+    assert!(
+        DimFactor::from_var("missing")
+            .evaluate(&env)
+            .unwrap_err()
+            .to_string()
+            .contains("not appearing in the shapes")
+    );
 
     use jax::_src::export::shape_poly::DimTerm;
     env.insert("b".to_owned(), 3);
@@ -120,7 +160,13 @@ fn export_serialization_version_and_decision_helpers() {
     let mut bad_env = BTreeMap::new();
     bad_env.insert("a".to_owned(), 2);
     bad_env.insert("b".to_owned(), 5);
-    assert!(scope.check_constraints(&bad_env).unwrap_err().to_string().contains("a >= b"));
+    assert!(
+        scope
+            .check_constraints(&bad_env)
+            .unwrap_err()
+            .to_string()
+            .contains("a >= b")
+    );
 
     use jax::_src::export::shape_poly_decision::{DecisionByElimination, ShapeDecision};
     let mut s2 = SymbolicScope::new();
@@ -131,9 +177,18 @@ fn export_serialization_version_and_decision_helpers() {
     let dec = DecisionByElimination::build(&s2);
     assert_eq!(dec.term_bounds(&ta), (4.0, f64::INFINITY));
     assert_eq!(dec.term_bounds(&tb), (3.0, 3.0));
-    assert_eq!(dec.is_geq(&pa.sub(&DimPoly::from_const(4))), ShapeDecision::True);
-    assert_eq!(dec.is_geq(&pa.sub(&DimPoly::from_const(5))), ShapeDecision::Unknown);
-    assert_eq!(dec.is_geq(&DimPoly::from_const(2).sub(&pb)), ShapeDecision::False);
+    assert_eq!(
+        dec.is_geq(&pa.sub(&DimPoly::from_const(4))),
+        ShapeDecision::True
+    );
+    assert_eq!(
+        dec.is_geq(&pa.sub(&DimPoly::from_const(5))),
+        ShapeDecision::Unknown
+    );
+    assert_eq!(
+        dec.is_geq(&DimPoly::from_const(2).sub(&pb)),
+        ShapeDecision::False
+    );
 
     use jax::_src::export::_export::DisabledSafetyCheck;
     let p = DisabledSafetyCheck::platform();
