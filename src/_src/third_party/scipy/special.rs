@@ -17,16 +17,56 @@ fn not_implemented(message: impl Into<String>) -> CoreIrError {
     source_error(SourceErrorClass::NotImplementedError, message)
 }
 
+fn unsupported_dtype(dtype: crate::_src::dtypes::DType) -> CoreIrError {
+    not_implemented(format!(
+        "Support for {} dtype is not implemented yet.",
+        dtype.name()
+    ))
+}
+
 fn real_values(array: &HostArray) -> Result<Vec<f64>, CoreIrError> {
-    if matches!(array.storage(), HostStorage::C64(_) | HostStorage::C128(_)) {
-        return Err(not_implemented(
-            "Support for complex-valued inputs is not implemented yet.",
-        ));
+    match array.storage() {
+        HostStorage::F32(_) | HostStorage::F64(_) => {}
+        HostStorage::C64(_) | HostStorage::C128(_) => {
+            return Err(not_implemented(
+                "Support for complex-valued inputs is not implemented yet.",
+            ));
+        }
+        _ => return Err(unsupported_dtype(array.dtype())),
     }
     Ok(storage_to_nums(array.storage())
         .into_iter()
         .map(num_to_f64)
         .collect())
+}
+
+fn promoted_real_values(
+    array: &HostArray,
+) -> Result<(Vec<f64>, crate::_src::dtypes::DType), CoreIrError> {
+    let dtype = match array.storage() {
+        HostStorage::F32(_) => crate::_src::dtypes::DType::Float32,
+        HostStorage::F64(_) => crate::_src::dtypes::DType::Float64,
+        HostStorage::I64(_) | HostStorage::U64(_) => crate::_src::dtypes::DType::Float64,
+        HostStorage::Bool(_)
+        | HostStorage::I8(_)
+        | HostStorage::I16(_)
+        | HostStorage::I32(_)
+        | HostStorage::U8(_)
+        | HostStorage::U16(_)
+        | HostStorage::U32(_) => crate::_src::dtypes::DType::Float32,
+        HostStorage::C64(_) | HostStorage::C128(_) => {
+            return Err(not_implemented(
+                "Support for complex-valued inputs is not implemented yet.",
+            ));
+        }
+    };
+    Ok((
+        storage_to_nums(array.storage())
+            .into_iter()
+            .map(num_to_f64)
+            .collect(),
+        dtype,
+    ))
 }
 
 fn real_output(
@@ -130,11 +170,25 @@ pub fn fresnel(x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrErro
     let array = (&**x as &dyn std::any::Any)
         .downcast_ref::<HostArray>()
         .ok_or_else(|| value_error("expected a host array"))?;
-    let values = real_values(array)?;
+    let (values, dtype) = promoted_real_values(array)?;
     let (s_values, c_values): (Vec<_>, Vec<_>) = values.into_iter().map(fresnel_f64).unzip();
     Ok((
-        real_output(s_values, array.shape(), array.storage())?,
-        real_output(c_values, array.shape(), array.storage())?,
+        real_output(
+            s_values,
+            array.shape(),
+            &match dtype {
+                crate::_src::dtypes::DType::Float32 => HostStorage::F32(Vec::new()),
+                _ => HostStorage::F64(Vec::new()),
+            },
+        )?,
+        real_output(
+            c_values,
+            array.shape(),
+            &match dtype {
+                crate::_src::dtypes::DType::Float32 => HostStorage::F32(Vec::new()),
+                _ => HostStorage::F64(Vec::new()),
+            },
+        )?,
     ))
 }
 

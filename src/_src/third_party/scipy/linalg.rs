@@ -143,4 +143,12 @@ where
     })
 }
 
+/// Source-compatible default form of `funm`, where `disp=True`.
+pub fn funm_default<F>(a: &CoreIrValue, func: F) -> Result<FunmResult, CoreIrError>
+where
+    F: Fn(Complex64) -> Complex64,
+{
+    funm(a, func, true)
+}
+
 pub use crate::scipy::linalg::*;
