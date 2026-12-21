@@ -36,6 +36,11 @@ fn scalar(value: f32) -> CoreIrValue {
     arr(vec![value])
 }
 
+fn int_arr(values: Vec<i32>) -> CoreIrValue {
+    let shape = vec![values.len()];
+    Arc::new(HostArray::from_storage(shape, HostStorage::I32(values)).unwrap()) as CoreIrValue
+}
+
 fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     let host = (&**value as &dyn Any)
         .downcast_ref::<HostArray>()
@@ -348,6 +353,30 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
             .storage(),
         HostStorage::F32(_)
     ));
+
+    let multinomial = multinomial::logpmf(
+        &int_arr(vec![2, 1]),
+        &int_arr(vec![3]),
+        &arr(vec![0.5, 0.5]),
+    )
+    .unwrap();
+    assert!(matches!(
+        (&*multinomial as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
+    let invalid_multinomial = multinomial::logpmf(
+        &arr(vec![2.0, 1.0]),
+        &int_arr(vec![3]),
+        &arr(vec![0.5, 0.5]),
+    )
+    .unwrap_err();
+    assert_eq!(
+        invalid_multinomial.source_class(),
+        Some(jax::_src::core::SourceErrorClass::ValueError)
+    );
 }
 
 #[test]
@@ -1086,24 +1115,21 @@ fn vonmises_density_matches_reference_values() {
 
 #[test]
 fn multinomial_pmf_matches_reference_values() {
-    let n = scalar(3.0);
+    let n = int_arr(vec![3]);
     let p = arr(vec![0.5, 0.5]);
 
-    let logpmf = f32_data(&multinomial::logpmf(&arr(vec![2.0, 1.0]), &n, &p).unwrap())[0];
+    let logpmf = f32_data(&multinomial::logpmf(&int_arr(vec![2, 1]), &n, &p).unwrap())[0];
     close(logpmf, (3.0_f32 / 8.0).ln(), 1e-6);
-    let pmf = f32_data(&multinomial::pmf(&arr(vec![2.0, 1.0]), &n, &p).unwrap())[0];
+    let pmf = f32_data(&multinomial::pmf(&int_arr(vec![2, 1]), &n, &p).unwrap())[0];
     close(pmf, 0.375, 1e-6);
 
     // Outcome not summing to n is out of support.
-    let unsupported = f32_data(&multinomial::logpmf(&arr(vec![2.0, 2.0]), &n, &p).unwrap())[0];
+    let unsupported = f32_data(&multinomial::logpmf(&int_arr(vec![2, 2]), &n, &p).unwrap())[0];
     assert_eq!(unsupported, f32::NEG_INFINITY);
 
     // Batched rows use the trailing axis for the support check and sum.
-    let batched: CoreIrValue = Arc::new(
-        HostArray::from_vec_f32(vec![2.0, 1.0, 3.0, 0.0])
-            .reshape(&[2, 2])
-            .unwrap(),
-    );
+    let batched: CoreIrValue =
+        Arc::new(HostArray::from_storage(vec![2, 2], HostStorage::I32(vec![2, 1, 3, 0])).unwrap());
     let batched_pmf = f32_data(&multinomial::pmf(&batched, &n, &p).unwrap());
     close(batched_pmf[0], 0.375, 1e-6);
     close(batched_pmf[1], 0.125, 1e-6);
