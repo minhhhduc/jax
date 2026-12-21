@@ -31,6 +31,7 @@ impl BCOO {
         indices: Vec<[usize; 2]>,
         shape: [usize; 2],
     ) -> Result<Self, CoreIrError> {
+        dense_len(shape)?;
         if data.len() != indices.len() {
             return Err(value_error(format!(
                 "BCOO data length {} does not match indices length {}",
@@ -123,6 +124,10 @@ impl CSR {
         indptr: Vec<usize>,
         shape: [usize; 2],
     ) -> Result<Self, CoreIrError> {
+        dense_len(shape)?;
+        shape[0]
+            .checked_add(1)
+            .ok_or_else(|| overflow_error("CSR row pointer shape exceeds usize"))?;
         sprs::CsMat::try_new(
             (shape[0], shape[1]),
             indptr.clone(),
@@ -145,7 +150,10 @@ impl CSR {
         }
         let mut data = Vec::new();
         let mut indices = Vec::new();
-        let mut indptr = Vec::with_capacity(shape[0] + 1);
+        let indptr_capacity = shape[0]
+            .checked_add(1)
+            .ok_or_else(|| overflow_error("CSR row pointer shape exceeds usize"))?;
+        let mut indptr = Vec::with_capacity(indptr_capacity);
         indptr.push(0);
         for r in 0..shape[0] {
             for c in 0..shape[1] {

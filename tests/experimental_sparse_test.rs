@@ -38,6 +38,33 @@ fn csr_constructor_validates_structure() {
 }
 
 #[test]
+fn sparse_shape_contracts_reject_unrepresentable_dense_storage() {
+    use jax::_src::core::{CoreIrError, SourceErrorClass};
+
+    fn source_error(error: CoreIrError) -> jax::_src::core::SourceError {
+        match error {
+            CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+
+    assert_eq!(
+        source_error(
+            BCOO::new(vec![1.0], vec![[0, 0]], [usize::MAX, 2]).unwrap_err()
+        )
+        .class(),
+        SourceErrorClass::OverflowError
+    );
+    assert_eq!(
+        source_error(
+            CSR::new(vec![], vec![], vec![], [usize::MAX, 0]).unwrap_err()
+        )
+        .class(),
+        SourceErrorClass::OverflowError
+    );
+}
+
+#[test]
 fn numpy_error_and_vectorize_signature_parsing() {
     assert_eq!(parse_category("oob").unwrap(), Category::Oob);
     assert!(parse_category("nan").is_err());
