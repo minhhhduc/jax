@@ -2,16 +2,21 @@
 
 use std::collections::BTreeSet;
 
+use jaxlib::pjrt_client::PjrtDevice;
+
 use crate::_src::api_util::rebase_donate_argnums;
 use crate::_src::core::{SourceError, SourceErrorClass};
 
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 pub struct PmapOptions {
     pub axis_name: Option<String>,
     pub in_axes: Option<usize>,
     pub out_axes: Option<usize>,
     pub static_broadcasted_argnums: Vec<usize>,
     pub donate_argnums: Vec<usize>,
+    pub devices: Option<Vec<PjrtDevice>>,
+    pub backend: Option<String>,
+    pub axis_size: Option<usize>,
 }
 
 impl Default for PmapOptions {
@@ -22,13 +27,40 @@ impl Default for PmapOptions {
             out_axes: Some(0),
             static_broadcasted_argnums: Vec::new(),
             donate_argnums: Vec::new(),
+            devices: None,
+            backend: None,
+            axis_size: None,
         }
     }
+}
+
+/// Validated pmap metadata passed to the shard-map/native lowering boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PmapCallContract {
+    pub axis_name: String,
+    pub in_axes: Option<usize>,
+    pub out_axes: Option<usize>,
+    pub global_axis_size: usize,
+    pub donated_invars: Vec<bool>,
+    pub backend: Option<String>,
+    pub device_count: Option<usize>,
 }
 
 impl PmapOptions {
     /// Validate positional argument metadata before pmap tracing starts.
     pub fn validate(&self, num_inputs: usize) -> Result<(), SourceError> {
+        if self.devices.as_ref().is_some_and(|devices| devices.is_empty()) {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                "'devices' argument to pmap must be non-empty, or None.",
+            ));
+        }
+        if self.axis_size == Some(0) {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                "pmap axis_size must be positive",
+            ));
+        }
         for &argnum in self
             .static_broadcasted_argnums
             .iter()
@@ -43,6 +75,35 @@ impl PmapOptions {
         }
         rebase_donate_argnums(&self.donate_argnums, &self.static_broadcasted_argnums)?;
         Ok(())
+    }
+
+    /// Build the complete frontend descriptor for one pmap invocation.
+    pub fn call_contract(
+        &self,
+        input_ranks: &[usize],
+        output_ranks: &[usize],
+        local_axis_size: usize,
+        process_count: usize,
+    ) -> Result<PmapCallContract, SourceError> {
+        self.validate(input_ranks.len())?;
+        self.validate_axes(input_ranks, output_ranks)?;
+        let global_axis_size = self.global_axis_size(
+            local_axis_size,
+            process_count,
+            self.axis_size,
+        )?;
+        Ok(PmapCallContract {
+            axis_name: self
+                .axis_name
+                .clone()
+                .unwrap_or_else(|| "_internal_pmap_axis_name".to_owned()),
+            in_axes: self.in_axes,
+            out_axes: self.out_axes,
+            global_axis_size,
+            donated_invars: self.donation_mask(input_ranks.len())?,
+            backend: self.backend.clone(),
+            device_count: self.devices.as_ref().map(Vec::len),
+        })
     }
 
     /// Return the donation mask on the dynamic arguments left after static
@@ -80,6 +141,11 @@ impl PmapOptions {
             ));
         }
         Ok(axis_size)
+    }
+
+    /// Resolve an explicit `axis_size` option against the inferred local size.
+    pub fn effective_axis_size(&self, local_axis_size: usize) -> Result<usize, SourceError> {
+        self.mapped_axis_size(local_axis_size, self.axis_size)
     }
 
     /// Resolve the global mapped size using the source single-/multi-process
