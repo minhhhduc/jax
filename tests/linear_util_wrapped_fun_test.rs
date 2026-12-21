@@ -10,7 +10,7 @@ use jax::_src::core::{
 };
 use jax::_src::linear_util::{
     DebugInfo, ResultPaths, TransformGenerator, WrappedCallable, WrappedFunCache, annotate,
-    transformation_with_aux2, transformation2, wrap_init,
+    transformation, transformation_with_aux, transformation_with_aux2, transformation2, wrap_init,
 };
 use jax::_src::tree_util::PyTreeAuxValue;
 
@@ -170,4 +170,23 @@ fn wrapped_fun_stacking_aux_stores_cache_and_equality_work() {
     let _ = aux_thunk2;
     cache.evict_function(wf.f_id());
     cache.cache_clear();
+}
+
+#[test]
+fn linear_util_legacy_transform_entrypoints_use_typed_callback_boundary() {
+    let base: WrappedCallable = Arc::new(|args, _| Ok(Arc::clone(&args[0])));
+    let dbg = DebugInfo::new("jit", "f", None, ResultPaths::Unknown);
+    let fun = wrap_init("f", base, None, dbg);
+    let add_one: TransformGenerator = Arc::new(|next, _store, _static, args, kwargs| {
+        let value = *(&*args[0] as &dyn Any).downcast_ref::<i32>().unwrap();
+        next(&[Arc::new(value + 1)], kwargs)
+    });
+
+    let transformed = transformation(1, "add_one", Arc::clone(&add_one), &fun, Vec::new());
+    let aux_transformed = transformation_with_aux(2, "add_one_aux", add_one, &fun, Vec::new());
+    let kwargs = IndexMap::new();
+    let first = transformed.call_wrapped(&[Arc::new(4_i32)], &kwargs).unwrap();
+    let second = aux_transformed.call_wrapped(&[Arc::new(4_i32)], &kwargs).unwrap();
+    assert_eq!(*(&*first as &dyn Any).downcast_ref::<i32>().unwrap(), 5);
+    assert_eq!(*(&*second as &dyn Any).downcast_ref::<i32>().unwrap(), 5);
 }
