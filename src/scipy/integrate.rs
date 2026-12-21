@@ -33,14 +33,12 @@ pub fn trapezoid(
     let y_host = host(y)?;
     let shape = y_host.shape().to_vec();
     if shape.is_empty() {
-        return Err(value_error("trapezoid requires an array with at least one axis"));
+        return Err(value_error(
+            "trapezoid requires an array with at least one axis",
+        ));
     }
     let rank = shape.len();
-    let ax = if axis < 0 {
-        rank as isize + axis
-    } else {
-        axis
-    };
+    let ax = if axis < 0 { rank as isize + axis } else { axis };
     if ax < 0 || ax >= rank as isize {
         return Err(value_error("axis is out of bounds"));
     }
@@ -51,13 +49,15 @@ pub fn trapezoid(
     let x_vals = if let Some(x_arr) = x {
         let x_host = host(x_arr)?;
         let xv = to_f64_vec(x_host);
-        if x_host.shape() != [len] {
+        let full_rank = x_host.shape() == shape.as_slice();
+        if x_host.shape() != [len] && !full_rank {
             return Err(value_error(format!(
-                "x must be 1-D with length {len}, got shape {:?}",
+                "x must be 1-D with length {len} or have y's shape {:?}, got shape {:?}",
+                shape,
                 x_host.shape()
             )));
         }
-        Some(xv)
+        Some((xv, full_rank))
     } else {
         None
     };
@@ -85,7 +85,10 @@ pub fn trapezoid(
                 let y0 = y_vals[base + i * strides[ax]];
                 let y1 = y_vals[base + (i + 1) * strides[ax]];
                 let step = match &x_vals {
-                    Some(xv) => xv[i + 1] - xv[i],
+                    Some((xv, true)) => {
+                        xv[base + (i + 1) * strides[ax]] - xv[base + i * strides[ax]]
+                    }
+                    Some((xv, false)) => xv[i + 1] - xv[i],
                     None => dx,
                 };
                 acc += 0.5 * (y0 + y1) * step;
