@@ -2,9 +2,9 @@
 //!
 //! Python installs `pytype_aval_mappings` entries for NumPy arrays/scalars,
 //! Python scalars and the typed literal classes. The port registers the value
-//! types it can represent (host scalars, text and typed scalars) in the core
-//! `TypeId`-keyed registry. NumPy arrays, masked arrays and complex literals
-//! have no ported host value type yet, so their registrations stay active.
+//! types represented by its host-array substrate in the core `TypeId`-keyed
+//! registry. Masked arrays and unsupported NumPy dtype families remain active
+//! provider boundaries.
 //!
 //! The source reads `config.enable_x64` live; the port keeps an installed
 //! [`DtypeConfig`] snapshot because configuration is provider-owned here.
@@ -22,8 +22,9 @@ use super::core::{
     AbstractValueRef, CoreIrValue, SourceError, SourceErrorClass, python_bool_aval,
     python_float_aval, python_int_aval,
 };
-use super::dtypes::{DType, DtypeConfig};
-use super::literals::{TypedComplex, TypedFloat, TypedInt};
+use super::dtypes::{DType, DtypeConfig, canonicalize_dtype};
+use super::host_array::HostArray;
+use super::literals::{TypedComplex, TypedFloat, TypedInt, TypedNdArray};
 
 static INSTALLED_CONFIG: LazyLock<RwLock<DtypeConfig>> =
     LazyLock::new(|| RwLock::new(DtypeConfig::default()));
@@ -41,6 +42,8 @@ static REGISTERED: LazyLock<()> = LazyLock::new(|| {
     register_pytype_aval_mapping::<TypedInt>("TypedInt", aval_fn_typed_int());
     register_pytype_aval_mapping::<TypedFloat>("TypedFloat", aval_fn_typed_float());
     register_pytype_aval_mapping::<TypedComplex>("TypedComplex", aval_fn_typed_complex());
+    register_pytype_aval_mapping::<HostArray>("ndarray", aval_fn_host_array());
+    register_pytype_aval_mapping::<TypedNdArray>("TypedNdArray", aval_fn_typed_ndarray());
 
     register_literalable_scalar_type::<bool>();
     register_literalable_scalar_type::<i64>();
@@ -53,6 +56,8 @@ static REGISTERED: LazyLock<()> = LazyLock::new(|| {
     register_literalable_scalar_type::<TypedInt>();
     register_literalable_scalar_type::<TypedFloat>();
     register_literalable_scalar_type::<TypedComplex>();
+    register_literalable_type::<HostArray>();
+    register_literalable_type::<TypedNdArray>();
 });
 
 /// Install the dtype configuration used by the registered abstractifiers.
@@ -161,6 +166,42 @@ fn aval_fn_typed_complex() -> PyTypeAvalFn {
                 )
             })?;
         Ok(AbstractValueRef::new(literal.aval()))
+    })
+}
+
+fn aval_fn_host_array() -> PyTypeAvalFn {
+    Arc::new(|value: &CoreIrValue| {
+        let array = (&**value as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "host array abstractification received a different value type",
+                )
+            })?;
+        Ok(AbstractValueRef::new(ShapedArray::new(
+            array
+                .shape()
+                .iter()
+                .map(|&dimension| BigInt::from(dimension))
+                .collect(),
+            canonicalize_dtype(&runtime_config(), array.dtype()),
+            false,
+        )))
+    })
+}
+
+fn aval_fn_typed_ndarray() -> PyTypeAvalFn {
+    Arc::new(|value: &CoreIrValue| {
+        let array = (&**value as &dyn Any)
+            .downcast_ref::<TypedNdArray>()
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "typed ndarray abstractification received a different value type",
+                )
+            })?;
+        Ok(AbstractValueRef::new(array.aval()))
     })
 }
 
