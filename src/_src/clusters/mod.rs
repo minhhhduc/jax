@@ -12,5 +12,7 @@ pub use cluster::{
     CloudTpuStatus, ClusterContext, ClusterEnv, ClusterError, ClusterRegistry,
     DEFAULT_CLUSTER_IMPORT_ORDER, Mpi4pyProvider, SystemClusterContext, default_cluster_registry,
 };
+pub use k8s_cluster::{K8sApiProvider, K8sCluster, K8sJob, K8sOwnerReference, K8sPod, K8sService};
+pub use mpi4py_cluster::Mpi4pyCluster;
 pub use ompi_cluster::OmpiCluster;
 pub use slurm_cluster::SlurmCluster;
