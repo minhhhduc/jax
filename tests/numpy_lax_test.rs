@@ -257,6 +257,18 @@ fn creation_helpers_fill_expected_buffers() {
 }
 
 #[test]
+fn array_creation_arange_rejects_non_finite_contract_inputs() {
+    for args in [
+        (f32::INFINITY, 1.0, 1.0),
+        (0.0, f32::NEG_INFINITY, -1.0),
+        (0.0, 1.0, f32::NAN),
+    ] {
+        let error = jnp::arange(args.0, args.1, args.2).unwrap_err();
+        assert_eq!(error.source_class(), Some(SourceErrorClass::ValueError));
+    }
+}
+
+#[test]
 fn select_clip_and_isfinite_follow_lax_rules() {
     let condition = jnp::greater(&arr(&[2], vec![1.0, 3.0]), &arr(&[2], vec![2.0, 2.0])).unwrap();
     let selected = jnp::where_(
