@@ -26,6 +26,15 @@ fn ops_special_log1pexp_and_sigmoid_are_stable() {
 }
 
 #[test]
+fn ops_special_logsumexp_preserves_positive_infinity_nan_contract() {
+    let value = jax::_src::ops::special::logsumexp(&[f64::INFINITY, 1.0]);
+    assert!(value.is_nan());
+    assert!(jax::_src::ops::special::softmax(&[f64::INFINITY, 1.0])
+        .into_iter()
+        .all(f64::is_nan));
+}
+
+#[test]
 fn lazy_thunk_initializes_once() {
     let thunk = LazyThunk::new();
     assert!(!thunk.is_initialized());
