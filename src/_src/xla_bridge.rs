@@ -330,6 +330,19 @@ pub fn resolve_pjrt_plugin_config(
     }
 }
 
+/// Parse and resolve every plugin entry from `PJRT_NAMES_AND_LIBRARY_PATHS`.
+///
+/// The returned order matches the source dictionary's first insertion order;
+/// duplicate names retain their position while replacing their path.
+pub fn resolve_pjrt_plugin_configs_from_env(
+    input: &str,
+) -> Result<Vec<(String, PjrtPluginConfig)>, XlaBridgeError> {
+    parse_pjrt_plugin_names_and_library_paths(input)
+        .into_iter()
+        .map(|(name, path)| resolve_pjrt_plugin_config(path).map(|config| (name, config)))
+        .collect()
+}
+
 /// Owned handle keeping the PJRT API loader and its initialized client paired.
 ///
 /// The loader is pinned for the process lifetime on creation so dropping this
@@ -412,6 +425,12 @@ impl PjrtBackend {
     /// Return all process indices represented by this backend.
     pub fn process_indices(&self) -> Result<Vec<i32>, XlaBridgeError> {
         process_indices(&self.client)
+    }
+
+    /// Return the validated PJRT C API version advertised by this backend.
+    pub fn pjrt_c_api_version(&self) -> (i32, i32) {
+        let metadata = self.loader.metadata();
+        (metadata.major_version, metadata.minor_version)
     }
 
     /// Return devices addressable by `process_index`, defaulting to this host.

@@ -3,6 +3,7 @@ use jax::_src::xla_bridge::{
     expand_platform_alias, get_num_nodes_from_gpu_topology, get_pjrt_plugin_config,
     is_known_platform, known_platforms, parse_pjrt_plugin_config,
     parse_pjrt_plugin_names_and_library_paths, resolve_pjrt_plugin_config,
+    resolve_pjrt_plugin_configs_from_env,
 };
 use jaxlib::pjrt_plugin::PjrtNamedValueValue;
 
@@ -84,6 +85,18 @@ fn plugin_registration_contracts_parse_paths_and_name_values() {
 
     let plain = resolve_pjrt_plugin_config("/root/cpu.so").unwrap();
     assert!(plain.create_options.is_empty());
+
+    let resolved = resolve_pjrt_plugin_configs_from_env(&format!(
+        "cpu{separator}/root/cpu.so,cuda{separator}/root/cuda.so,cpu{separator}/root/new.so"
+    ))
+    .unwrap();
+    assert_eq!(resolved.len(), 2);
+    assert_eq!(resolved[0].0, "cpu");
+    assert_eq!(
+        resolved[0].1.library_path,
+        std::path::PathBuf::from("/root/new.so")
+    );
+    assert_eq!(resolved[1].0, "cuda");
 }
 
 #[test]
