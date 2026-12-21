@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
+use jax::_src::scipy::gamma;
 use jax::scipy::special;
 
 fn arr(values: Vec<f32>) -> CoreIrValue {
@@ -25,6 +26,13 @@ fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     match host(value).storage() {
         HostStorage::F32(values) => values.clone(),
         other => panic!("expected f32 storage, got {other:?}"),
+    }
+}
+
+fn f64_data(value: &CoreIrValue) -> Vec<f64> {
+    match host(value).storage() {
+        HostStorage::F64(values) => values.clone(),
+        other => panic!("expected f64 storage, got {other:?}"),
     }
 }
 
@@ -67,6 +75,16 @@ fn gamma_family_matches_known_values() {
         0.25,
         1e-6,
     );
+}
+
+#[test]
+fn gamma_real_preserves_reflection_sign_and_inexact_promotion() {
+    let input = Arc::new(HostArray::from_vec_f64(vec![0.5, -0.5, -1.0])) as CoreIrValue;
+    let output = gamma::gamma_real(&input).unwrap();
+    let values = f64_data(&output);
+    assert!((values[0] - std::f64::consts::PI.sqrt()).abs() < 1e-12);
+    assert!((values[1] + 2.0 * std::f64::consts::PI.sqrt()).abs() < 1e-12);
+    assert!(values[2].is_nan());
 }
 
 #[test]

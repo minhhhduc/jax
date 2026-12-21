@@ -114,14 +114,9 @@ pub fn gammaincc(a: &CoreIrValue, x: &CoreIrValue) -> Result<CoreIrValue, CoreIr
     binary(a, x, reference::igammac)
 }
 
-/// `jax.scipy.special.gamma` for real operands (`exp(gammaln(x))`).
+/// `jax.scipy.special.gamma` for real operands.
 pub fn gamma(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let array = value_as_host_array(x)?;
-    let log = reference::lgamma(&array).map_err(host_error)?;
-    Ok(wrap(
-        log.unary(crate::_src::host_array::UnOp::Exp)
-            .map_err(host_error)?,
-    ))
+    crate::_src::scipy::gamma::gamma_real(x)
 }
 
 /// `jax.scipy.special.betaln`.
