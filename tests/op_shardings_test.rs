@@ -40,3 +40,17 @@ fn op_shardings_contract_surface_handles_replication_and_validation() {
     let error = op_sharding_to_indices(&tiled, &[3], 2).unwrap_err();
     assert!(error.to_string().contains("evenly divisible"));
 }
+
+#[test]
+fn malformed_native_sharding_descriptors_are_rejected_before_slicing() {
+    let missing_dimensions = HloSharding::tiled(
+        vec![],
+        vec![0],
+        vec![OpShardingSubgroupType::Replicated],
+        false,
+    );
+    assert!(get_num_ways_dim_sharded(&missing_dimensions).is_err());
+
+    let extra_devices = HloSharding::tiled(vec![2], vec![0, 1, 2], vec![], false);
+    assert!(op_sharding_to_indices(&extra_devices, &[8], 3).is_err());
+}
