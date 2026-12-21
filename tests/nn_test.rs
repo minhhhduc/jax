@@ -27,3 +27,28 @@ fn extra_initializers_work() {
     let d = delta_orthogonal(key, 3, 2.0);
     assert_eq!(d.len(), 9);
 }
+
+#[test]
+fn initializer_axis_and_variance_contracts_match_source() {
+    use jax::_src::nn::initializers::{
+        Distribution, FanMode, compute_fans_with_axes, variance_scaling_denominator,
+        variance_scaling_variance,
+    };
+
+    assert_eq!(FanMode::parse("fan_geo_avg").unwrap(), FanMode::FanGeoAvg);
+    assert_eq!(Distribution::parse("truncated_normal").unwrap(), Distribution::TruncatedNormal);
+    assert!(FanMode::parse("bad").is_err());
+    assert_eq!(
+        compute_fans_with_axes(&[3, 3, 16, 32], &[-2], &[-1], &[]).unwrap(),
+        (144.0, 288.0)
+    );
+    assert!(compute_fans_with_axes(&[3], &[-2], &[-1], &[]).is_err());
+    assert_eq!(
+        variance_scaling_denominator(4.0, 16.0, FanMode::FanGeoAvg),
+        8.0
+    );
+    assert_eq!(
+        variance_scaling_variance(2.0, 4.0, 8.0, FanMode::FanAvg),
+        1.0 / 3.0
+    );
+}
