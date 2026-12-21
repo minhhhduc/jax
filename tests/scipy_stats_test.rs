@@ -267,6 +267,16 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
             .storage(),
         HostStorage::F32(_)
     ));
+
+    let entropy =
+        poisson::entropy(&arr(vec![1.0, 10.0, 100.0]), &arr(vec![0.0, 1.0, 2.0])).unwrap();
+    let entropy = f32_data(&entropy);
+    close(entropy[0], 1.304_842, 1e-4);
+    close(entropy[1], 2.561_409, 1e-4);
+    close(entropy[2], 3.720_690, 1e-4);
+
+    let zero_entropy = f32_data(&poisson::entropy(&integer_zero, &integer_zero).unwrap());
+    assert_eq!(zero_entropy, [0.0]);
 }
 
 #[test]
