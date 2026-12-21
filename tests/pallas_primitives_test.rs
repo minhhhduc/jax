@@ -375,6 +375,10 @@ fn semaphores_and_globals_check_their_avals() {
     let semaphore = shaped(&[], DType::Int16);
     assert!(check_sem_avals(&semaphore).is_ok());
     assert!(check_sem_avals(&shaped(&[4], DType::Int16)).is_ok());
+    let error = check_sem_avals(&shaped(&[], DType::Float32)).unwrap_err();
+    assert!(source_error(error)
+        .message()
+        .contains("interpreted semaphore dtype int16"));
     let error = check_sem_avals(&shaped(&[2, 2], DType::Int16)).unwrap_err();
     assert!(source_error(error)
         .message()
