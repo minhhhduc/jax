@@ -1,6 +1,29 @@
 //! Port of `jax/_src/random/prng.py` (PRNG key type, `split` and `fold_in`).
 
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+
 use super::threefry2x32::threefry_2x32;
+
+pub const PRNG_KEY_SHAPE: &[usize] = &[2];
+
+pub fn key_shape() -> &'static [usize] {
+    PRNG_KEY_SHAPE
+}
+
+/// Validate the trailing shape required by the source PRNG key implementation.
+pub fn validate_key_shape(shape: &[usize]) -> Result<(), CoreIrError> {
+    if shape == PRNG_KEY_SHAPE {
+        Ok(())
+    } else {
+        Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "JAX encountered invalid PRNG key data: expected key shape {:?}; got shape {:?}",
+                PRNG_KEY_SHAPE, shape
+            ),
+        )))
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct PrngKey(pub [u32; 2]);
