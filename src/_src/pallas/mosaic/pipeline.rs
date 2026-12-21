@@ -71,10 +71,10 @@ pub fn create_blocked_slice(
             "Block size must divide tiling: block_size={block_size}, tiling={tiling}"
         )));
     }
-    let num_blocks = cdiv_signed(dim_size, block_size);
+    let num_blocks = cdiv_signed(dim_size, block_size)?;
     let is_last = block_index == num_blocks - 1;
     let rounded_size = if is_last {
-        align_to(dim_rem, tiling)
+        align_to(dim_rem, tiling)?
     } else {
         block_size
     };
@@ -120,7 +120,7 @@ pub fn create_bounded_slice(
     let rounded_size = if is_oob { remaining } else { slice_size };
     Ok(DynamicSlice {
         start: slice_start,
-        size: align_to(rounded_size, tiling),
+        size: align_to(rounded_size, tiling)?,
     })
 }
 

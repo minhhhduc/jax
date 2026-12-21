@@ -28,8 +28,8 @@ fn philox_and_rbg_are_deterministic_and_bounded() {
 fn pallas_helpers_einshape_and_hlo_interpreter() {
     assert!(is_power_of_2(16));
     assert!(!is_power_of_2(12));
-    assert_eq!(align_up(13, 8), 16);
-    assert_eq!(align_down(13, 8), 8);
+    assert_eq!(align_up(13, 8).unwrap(), 16);
+    assert_eq!(align_down(13, 8).unwrap(), 8);
     assert_eq!(prod_usize(&[2, 3, 4]), 24);
 
     assert_eq!(validate_einshape_spec("ab->ba").unwrap(), ("ab", "ba"));

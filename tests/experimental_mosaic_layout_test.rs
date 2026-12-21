@@ -9,7 +9,7 @@ fn mosaic_gpu_submodules_and_constants() {
         jax::experimental::mosaic::gpu::examples::flash_attention::EXAMPLE_NAME,
         "flash_attention"
     );
-    assert_eq!(jax::experimental::mosaic::gpu::utils::align_up(10, 8), 16);
+    assert_eq!(jax::experimental::mosaic::gpu::utils::align_up(10, 8).unwrap(), 16);
 }
 
 #[test]

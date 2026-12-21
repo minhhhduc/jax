@@ -9,24 +9,41 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn zero_division_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ZeroDivisionError, message))
+}
+
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
 /// Ceiling integer division `a / b` for non-negative `usize`.
-pub fn cdiv(a: usize, b: usize) -> usize {
-    if b == 0 { 0 } else { a.div_ceil(b) }
+pub fn cdiv(a: usize, b: usize) -> Result<usize, CoreIrError> {
+    if b == 0 {
+        return Err(zero_division_error("integer division or modulo by zero"));
+    }
+    Ok(a.div_ceil(b))
 }
 
 /// Exact signed ceiling division matching `jax._src.pallas.utils.cdiv`.
-pub fn cdiv_signed(a: i64, b: i64) -> i64 {
-    let n = a + b - 1;
-    if (n < 0) != (b < 0) {
-        -((-n).div_euclid(b))
-    } else {
-        n.div_euclid(b)
+pub fn cdiv_signed(a: i64, b: i64) -> Result<i64, CoreIrError> {
+    if b == 0 {
+        return Err(zero_division_error("integer division or modulo by zero"));
     }
+    let n = a as i128 + b as i128 - 1;
+    if (n < 0) != (b < 0) {
+        i64::try_from(-((-n).div_euclid(b as i128)))
+    } else {
+        i64::try_from(n.div_euclid(b as i128))
+    }
+    .map_err(|_| overflow_error("ceiling division result exceeds int64"))
 }
 
 /// Rounds `a` up to the nearest multiple of `alignment`.
-pub fn align_to(a: i64, alignment: i64) -> i64 {
-    cdiv_signed(a, alignment) * alignment
+pub fn align_to(a: i64, alignment: i64) -> Result<i64, CoreIrError> {
+    let quotient = cdiv_signed(a, alignment)? as i128;
+    i64::try_from(quotient * alignment as i128)
+        .map_err(|_| overflow_error("aligned value exceeds int64"))
 }
 
 /// Computes row-major strides from `shape`.
