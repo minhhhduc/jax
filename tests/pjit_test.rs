@@ -5,11 +5,45 @@ use jax::_src::core::{
 };
 use jax::_src::dtypes::DType;
 use jax::_src::effects::Effects;
-use jax::_src::pjit::{PjitOptions, pjit_lower};
+use jax::_src::pjit::{PjitOptions, pjit_lower, validate_aval_shardings};
+use jax::_src::sharding::Sharding;
 use jax::_src::source_info_util::new_source_info;
 use num_bigint::BigInt;
 
 struct Ctx;
+
+struct DivisibleSharding;
+
+impl Sharding for DivisibleSharding {
+    fn num_devices(&self) -> usize {
+        2
+    }
+
+    fn memory_kind(&self) -> Option<&str> {
+        None
+    }
+
+    fn shard_shape(
+        &self,
+        global_shape: &[usize],
+    ) -> Result<Vec<usize>, jax::_src::core::CoreIrError> {
+        if global_shape.first().is_some_and(|size| size % 2 != 0) {
+            return Err(jax::_src::core::CoreIrError::ValueError {
+                message: "leading dimension is not divisible by mesh axis".to_owned(),
+            });
+        }
+        Ok(global_shape.iter().map(|size| size / 2).collect())
+    }
+
+    fn is_fully_replicated(&self) -> bool {
+        false
+    }
+
+    fn is_fully_addressable(&self) -> bool {
+        true
+    }
+}
+
 impl JaxprEqnContextProvider for Ctx {
     fn current_xla_metadata(&self) -> Result<Option<Vec<(String, CoreIrValue)>>, SourceError> {
         Ok(None)
@@ -70,4 +104,27 @@ fn pjit_lower_validates_options_and_emits_stablehlo() {
         ..Default::default()
     };
     assert!(pjit_lower("pjit_neg", &jaxpr, &bad_in).is_err());
+}
+
+#[test]
+fn pjit_aval_sharding_contracts_validate_shape_and_unspecified_entries() {
+    let sharding = DivisibleSharding;
+    assert!(
+        validate_aval_shardings(
+            &[Some(&sharding), None],
+            &[&[4, 8], &[3]],
+            &["x", "y"],
+            "pjit arguments",
+        )
+        .is_ok()
+    );
+    let error =
+        validate_aval_shardings(&[Some(&sharding)], &[&[3, 8]], &["arg0"], "pjit arguments")
+            .unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("pjit arguments with pytree key path arg0")
+    );
+    assert!(validate_aval_shardings(&[None], &[&[4]], &[], "pjit outputs").is_err());
 }

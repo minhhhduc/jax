@@ -8,10 +8,45 @@ use jaxlib::pjrt_client::PjrtClient;
 use crate::_src::api_util::rebase_donate_argnums;
 use crate::_src::compiler::{CompileOptions, CompilerError};
 use crate::_src::core::{CoreIrError, Jaxpr, SourceError, SourceErrorClass};
+use crate::_src::sharding::Sharding;
 use crate::_src::stages::{Compiled, Lowered};
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+/// Validate strict `pjit` sharding annotations against flattened aval shapes.
+/// `None` represents the source `UNSPECIFIED` sentinel.
+pub fn validate_aval_shardings(
+    shardings: &[Option<&dyn Sharding>],
+    aval_shapes: &[&[usize]],
+    names: &[&str],
+    what_aval: &str,
+) -> Result<(), CoreIrError> {
+    if shardings.len() != aval_shapes.len() || shardings.len() != names.len() {
+        return Err(value_error(format!(
+            "{what_aval} sharding metadata must have matching lengths: shardings={}, avals={}, names={}",
+            shardings.len(),
+            aval_shapes.len(),
+            names.len()
+        )));
+    }
+    for ((sharding, shape), name) in shardings.iter().zip(aval_shapes).zip(names) {
+        let Some(sharding) = sharding else {
+            continue;
+        };
+        let name_suffix = if name.is_empty() {
+            String::new()
+        } else {
+            format!(" with pytree key path {name}")
+        };
+        sharding.shard_shape(shape).map_err(|error| {
+            value_error(format!(
+                "One of {what_aval}{name_suffix} is incompatible with its sharding annotation: {error}"
+            ))
+        })?;
+    }
+    Ok(())
 }
 
 /// Configuration metadata for a partitioned `pjit` computation.
