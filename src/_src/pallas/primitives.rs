@@ -760,6 +760,13 @@ pub fn check_sem_avals(ref_aval: &AbstractValueRef) -> Result<(), CoreIrError> {
     let comparison = ref_aval
         .comparison()
         .ok_or_else(|| value_error("Semaphore ref must have a shaped aval"))?;
+    if comparison.dtype != super::core::SEMAPHORE_INTERPRET_DTYPE {
+        return Err(value_error(format!(
+            "Semaphore ref must use the interpreted semaphore dtype {}, got {}.",
+            super::core::SEMAPHORE_INTERPRET_DTYPE,
+            comparison.dtype
+        )));
+    }
     if comparison.shape.len() > 1 {
         return Err(value_error(format!(
             "Semaphore should be a scalar ref or contain a single dimension, got shape {:?}.",
