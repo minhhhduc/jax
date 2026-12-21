@@ -734,6 +734,17 @@ impl AbstractMesh {
         self.update(None, None, Some(axis_types), None)
     }
 
+    /// Validate the source `use_abstract_mesh` context swap before changing
+    /// the thread-local mesh.
+    pub fn validate_context_swap(&self, next: &Self) -> Result<(), SourceError> {
+        if !self.empty() && !next.empty() && self.size != next.size {
+            return Err(value_error(format!(
+                "use_abstract_mesh cannot change the size of the mesh. Got new mesh: {next}"
+            )));
+        }
+        Ok(())
+    }
+
     pub fn meta(&self) -> &MeshAxisMeta {
         &self.meta
     }
