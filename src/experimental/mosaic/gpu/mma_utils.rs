@@ -24,6 +24,46 @@ pub enum Dim {
     MN,
 }
 
+/// Return the logical 2D shape represented by a tiled 4D memref.
+pub fn tiled_memref_shape(shape: &[usize]) -> Result<[usize; 2], CoreIrError> {
+    if shape.len() != 4 {
+        return Err(value_error(format!(
+            "Expected a 4D memref, got rank {}",
+            shape.len()
+        )));
+    }
+    Ok([
+        shape[0]
+            .checked_mul(shape[2])
+            .ok_or_else(|| overflow_error("tiled memref row shape exceeds host limits"))?,
+        shape[1]
+            .checked_mul(shape[3])
+            .ok_or_else(|| overflow_error("tiled memref column shape exceeds host limits"))?,
+    ])
+}
+
+/// Encode the static 64-bit portion of an MMA shared-memory descriptor.
+pub fn encode_descriptor_constant(
+    leading_byte_offset: usize,
+    stride_byte_offset: usize,
+    swizzle_bytes: Option<usize>,
+    const_init: u64,
+) -> Result<u64, CoreIrError> {
+    let swizzle_encoding = match swizzle_bytes {
+        None | Some(0) => 0,
+        Some(128) => 1,
+        Some(64) => 2,
+        Some(32) => 3,
+        Some(value) => {
+            return Err(value_error(format!("Unsupported swizzle width: {value}")));
+        }
+    };
+    Ok(const_init
+        | (encode_addr(leading_byte_offset)? << 16)
+        | (encode_addr(stride_byte_offset)? << 32)
+        | (swizzle_encoding << 62))
+}
+
 /// 16-byte encoded shared memory address `((byte_offset & 0x3FFFF) >> 4)`.
 #[inline]
 pub fn encode_addr(byte_offset: usize) -> Result<u64, CoreIrError> {
@@ -105,8 +145,50 @@ impl SmemDescriptor {
         encode_addr(bit_offset / 8)
     }
 
+    /// Computes `(base_scale, offset)` for a slice, including a supported
+    /// two-swizzle-tile crossing when absolute-address mode is available.
+    pub fn encoded_offset_with_instr(
+        &self,
+        mn_idx: usize,
+        k_idx: usize,
+        instr_k: usize,
+        supports_absolute_address: bool,
+    ) -> Result<(u64, u64), CoreIrError> {
+        let offset = self.desc_const | self.slice_addr_offset(mn_idx, k_idx)?;
+        let next_tile_k = k_idx
+            .checked_div(self.k_tiling)
+            .and_then(|tile| tile.checked_add(1))
+            .and_then(|tile| tile.checked_mul(self.k_tiling))
+            .ok_or_else(|| overflow_error("MMA K tile boundary exceeds host limits"))?;
+        if self.fastest_dim == Dim::K
+            && k_idx
+                .checked_add(instr_k)
+                .is_some_and(|end| end > next_tile_k)
+        {
+            if !supports_absolute_address {
+                return Err(value_error(
+                    "MMA slices crossing K swizzle tiles require sm_103a or sm_107a",
+                ));
+            }
+            let second_boundary = next_tile_k
+                .checked_add(self.k_tiling)
+                .ok_or_else(|| overflow_error("MMA K tile boundary exceeds host limits"))?;
+            if k_idx
+                .checked_add(instr_k)
+                .is_some_and(|end| end > second_boundary)
+            {
+                return Err(value_error(
+                    "MMA slice cannot span more than 2 K swizzle tiles",
+                ));
+            }
+            let next_tile = self.slice_addr_offset(mn_idx, next_tile_k)?;
+            return Ok((0x10001, offset | (next_tile << 16) | (1_u64 << 52)));
+        }
+        Ok((1, offset))
+    }
+
     /// Computes `(base_scale, offset)` descriptor pair for a non-crossing slice.
     pub fn encoded_offset(&self, mn_idx: usize, k_idx: usize) -> Result<(u64, u64), CoreIrError> {
-        Ok((1, self.desc_const | self.slice_addr_offset(mn_idx, k_idx)?))
+        self.encoded_offset_with_instr(mn_idx, k_idx, 0, false)
     }
 }
