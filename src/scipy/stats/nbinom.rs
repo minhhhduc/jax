@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 
@@ -29,6 +30,11 @@ pub fn logpmf(
     p: &CoreIrValue,
     loc: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[k, n, p, loc])?;
+    let k = &promoted[0];
+    let n = &promoted[1];
+    let p = &promoted[2];
+    let loc = &promoted[3];
     let dtype = crate::_src::lax::eval::value_as_host_array(k)?.dtype();
     let zero = typed(0.0, dtype)?;
     let one = typed(1.0, dtype)?;
