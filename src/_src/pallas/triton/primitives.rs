@@ -4,6 +4,16 @@
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 
+/// Frontend descriptor for `elementwise_inline_asm`; native lowering consumes
+/// the assembly payload after this contract has been checked.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct InlineAsmContract {
+    pub asm: String,
+    pub constraints: String,
+    pub pack: usize,
+    pub results: Vec<(Vec<usize>, DType)>,
+}
+
 /// Returns `(asm, constraint)` for PTX/ROCm `approx_tanh` matching `approx_tanh`.
 pub fn approx_tanh_asm(dtype: DType) -> Result<(&'static str, &'static str), CoreIrError> {
     match dtype {
@@ -19,6 +29,17 @@ pub fn approx_tanh_asm(dtype: DType) -> Result<(&'static str, &'static str), Cor
             ),
         ))),
     }
+}
+
+/// Applies the source CUDA/ROCm restriction for the f64 approximate tanh path.
+pub fn validate_approx_tanh_platform(dtype: DType, platform: &str) -> Result<(), CoreIrError> {
+    if dtype == DType::Float64 && platform != "rocm" {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            "approx_tanh does not support float64 on CUDA; it is only supported on ROCm",
+        )));
+    }
+    Ok(())
 }
 
 /// Source `AtomicOpType`.
@@ -70,11 +91,35 @@ pub fn elementwise_inline_asm_abstract_eval(
             )));
         }
     }
+    if result_shapes.len() != result_dtypes.len() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "result_shape_dtypes must contain a shape and dtype for every result",
+        )));
+    }
     Ok(result_shapes
         .iter()
         .cloned()
         .zip(result_dtypes.iter().copied())
         .collect())
+}
+
+/// Builds the non-native portion of `elementwise_inline_asm_p.bind`.
+pub fn build_elementwise_inline_asm_contract(
+    asm: &str,
+    constraints: &str,
+    pack: usize,
+    arg_shapes: &[&[usize]],
+    result_shapes: &[Vec<usize>],
+    result_dtypes: &[DType],
+) -> Result<InlineAsmContract, CoreIrError> {
+    let results = elementwise_inline_asm_abstract_eval(arg_shapes, result_shapes, result_dtypes)?;
+    Ok(InlineAsmContract {
+        asm: asm.to_owned(),
+        constraints: constraints.to_owned(),
+        pack,
+        results,
+    })
 }
 
 /// Source `atomic_rmw` value-dtype validation (the swap type check follows).
@@ -107,7 +152,9 @@ pub fn atomic_abstract_eval(
     if ref_shape != value_shape {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
-            format!("Invalid shape for `swap`. Ref shape: {ref_shape:?}. Value shape: {value_shape:?}."),
+            format!(
+                "Invalid shape for `swap`. Ref shape: {ref_shape:?}. Value shape: {value_shape:?}."
+            ),
         )));
     }
     if ref_dtype != value_dtype {
@@ -168,9 +215,7 @@ impl crate::_src::effects::Effect for BarrierEffect {}
 /// Source `barrier_effect`.
 pub fn barrier_effect() -> crate::_src::effects::EffectValue {
     static BARRIER_EFFECT: std::sync::LazyLock<crate::_src::effects::EffectValue> =
-        std::sync::LazyLock::new(|| {
-            crate::_src::effects::EffectValue::new(BarrierEffect)
-        });
+        std::sync::LazyLock::new(|| crate::_src::effects::EffectValue::new(BarrierEffect));
     BARRIER_EFFECT.clone()
 }
 
@@ -183,13 +228,19 @@ pub fn max_contiguous(
         .map_err(|error| error)?
         .shape()
         .len();
+    validate_max_contiguous(rank, values)?;
+    Ok(operand.clone())
+}
+
+/// Validates the compiler hint before it is passed to the native lowering.
+pub fn validate_max_contiguous(rank: usize, values: &[usize]) -> Result<(), CoreIrError> {
     if rank != values.len() {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::AssertionError,
             format!("max_contiguous expects one value per dimension: {values:?} for rank {rank}"),
         )));
     }
-    Ok(operand.clone())
+    Ok(())
 }
 
 /// Source `load`/`store` for Triton refs delegate to the Pallas primitives.

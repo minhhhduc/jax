@@ -48,13 +48,42 @@ pub struct Triton3DGrid {
     pub new_grid: Vec<usize>,
     /// The pallas grid dimension covered by each `new_grid` entry.
     pub launch_to_pallas: Vec<usize>,
+    /// Original dimensions folded into the collapsed launch dimension.
+    pub collapsed_pallas_dims: Vec<usize>,
+    /// Original dimensions represented by individual program ids.
+    pub program_id_pallas_dims: Vec<usize>,
+}
+
+/// Validates the frontend restrictions enforced before native Triton lowering.
+pub fn validate_lowering_args(
+    num_dynamic_grid_bounds: usize,
+    num_index_operands: usize,
+    num_scratch_operands: usize,
+) -> Result<(), CoreIrError> {
+    if num_dynamic_grid_bounds != 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "dynamic grid bounds not supported in the Triton backend",
+        )));
+    }
+    if num_index_operands != 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "scalar prefetch not implemented in the Triton backend",
+        )));
+    }
+    if num_scratch_operands != 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "scratch memory not implemented in the Triton backend",
+        )));
+    }
+    Ok(())
 }
 
 /// Source `_process_grid_to_3d_grid` (static-grid part; program-id values are a
 /// boundary).
-pub fn process_grid_to_3d_grid(
-    grid_mapping: &GridMapping,
-) -> Result<Triton3DGrid, CoreIrError> {
+pub fn process_grid_to_3d_grid(grid_mapping: &GridMapping) -> Result<Triton3DGrid, CoreIrError> {
     const CUDA_YZ_LIMIT: usize = (1 << 16) - 1;
     let grid = grid_mapping.static_grid()?;
 
@@ -74,8 +103,7 @@ pub fn process_grid_to_3d_grid(
     }
 
     let mut num_collapse = launch_grid.len().saturating_sub(2);
-    if num_collapse + 1 < launch_grid.len() && launch_grid[num_collapse + 1] > CUDA_YZ_LIMIT
-    {
+    if num_collapse + 1 < launch_grid.len() && launch_grid[num_collapse + 1] > CUDA_YZ_LIMIT {
         num_collapse += 2;
     } else if num_collapse < launch_grid.len() && launch_grid[num_collapse] > CUDA_YZ_LIMIT {
         num_collapse += 1;
@@ -83,6 +111,8 @@ pub fn process_grid_to_3d_grid(
 
     let collapse_dims = &launch_grid[..num_collapse];
     let prog_id_dims = &launch_grid[num_collapse..];
+    let collapsed_pallas_dims = launch_to_pallas[..num_collapse].to_vec();
+    let program_id_pallas_dims = launch_to_pallas[num_collapse..].to_vec();
     let mut new_grid = Vec::with_capacity(prog_id_dims.len() + 1);
     let mut dims = Vec::with_capacity(prog_id_dims.len() + 1);
     if !collapse_dims.is_empty() {
@@ -108,6 +138,8 @@ pub fn process_grid_to_3d_grid(
     Ok(Triton3DGrid {
         new_grid,
         launch_to_pallas: dims,
+        collapsed_pallas_dims,
+        program_id_pallas_dims,
     })
 }
 
