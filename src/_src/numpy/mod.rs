@@ -23,3 +23,13 @@ pub mod ufuncs;
 pub mod util;
 pub mod vectorize;
 pub mod window_functions;
+
+// `jax._src.numpy` exposes these facade contracts at package scope.
+pub use array_methods::{
+    register_jax_array_methods, ArrayMethodRegistration, ARRAY_IMPL_ONLY_METHOD_NAMES,
+    ARRAY_METHOD_NAMES, ARRAY_METHOD_REGISTRATION, ARRAY_OPERATOR_NAMES, ARRAY_PROPERTY_NAMES,
+};
+pub use hijax::{
+    EinsumContract, EinsumOptimize, NonzeroContract, SearchSortedContract,
+    SEARCH_SORTED_METHODS,
+};
