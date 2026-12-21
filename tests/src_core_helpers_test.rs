@@ -58,6 +58,16 @@ fn core_helpers_behave_as_expected() {
 }
 
 #[test]
+fn earray_frontend_contract_exposes_aval_and_storage_metadata() {
+    let ea = EArray::new(vec![2, 3], F32, vec![0.0_f32; 6]);
+    assert_eq!(ea.aval().shape(), &[2.into(), 3.into()]);
+    assert_eq!(ea.itemsize_bits().unwrap(), 32);
+    assert_eq!(ea.itemsize().unwrap(), 4);
+    assert_eq!(ea.data().len(), 6);
+    assert_eq!(ea.copy(), ea);
+}
+
+#[test]
 fn cloud_tpu_versions_parse_and_compare_source_prefixes() {
     assert_eq!(parse_version("0.1.2rc3").unwrap(), vec![0, 1, 2]);
     assert_eq!(parse_version("0.1.2.dev2026").unwrap(), vec![0, 1, 2]);
