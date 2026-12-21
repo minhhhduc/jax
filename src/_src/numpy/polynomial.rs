@@ -22,6 +22,23 @@ pub fn polyval(p: &[f64], x: f64) -> f64 {
     p.iter().fold(0.0, |acc, &c| acc * x + c)
 }
 
+/// Build coefficients for a polynomial from its roots (`jax.numpy.poly`).
+///
+/// Coefficients are returned in descending-power order.  As in NumPy, an
+/// empty root sequence represents the constant polynomial one.
+pub fn poly(roots: &[f64]) -> Vec<f64> {
+    let mut coefficients = vec![1.0];
+    for &root in roots {
+        let mut next = vec![0.0; coefficients.len() + 1];
+        for (index, &coefficient) in coefficients.iter().enumerate() {
+            next[index] += coefficient;
+            next[index + 1] -= coefficient * root;
+        }
+        coefficients = next;
+    }
+    coefficients
+}
+
 /// Add two polynomials (`jax.numpy.polyadd`).
 pub fn polyadd(a1: &[f64], a2: &[f64]) -> Vec<f64> {
     let n = a1.len().max(a2.len());
