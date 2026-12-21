@@ -8,14 +8,33 @@ use crate::_src::host_array::{num_to_f64, row_major_strides, storage_to_nums};
 
 type HostReduceFn = fn(&HostArray, Option<&[isize]>, bool) -> Result<HostArray, HostArrayError>;
 
+fn validate_reduction_axes(
+    shape: &[usize],
+    axis: Option<&[isize]>,
+) -> Result<(), CoreIrError> {
+    let Some(axes) = axis else {
+        return Ok(());
+    };
+    let mut seen = vec![false; shape.len()];
+    for &axis in axes {
+        let canonical = canonicalize_axis(axis, shape.len())?;
+        if seen[canonical] {
+            return Err(shape_error(format!("duplicate axis {axis} in reduction")));
+        }
+        seen[canonical] = true;
+    }
+    Ok(())
+}
+
 fn reduce_with(
     x: &CoreIrValue,
     axis: Option<&[isize]>,
     keepdims: bool,
     reduce: HostReduceFn,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let array =
-        reduce(host_array(x)?, axis, keepdims).map_err(|error| shape_error(error.to_string()))?;
+    let input = host_array(x)?;
+    validate_reduction_axes(input.shape(), axis)?;
+    let array = reduce(input, axis, keepdims).map_err(|error| shape_error(error.to_string()))?;
     Ok(std::sync::Arc::new(array) as CoreIrValue)
 }
 
@@ -121,6 +140,7 @@ fn reduced_axes(
     axis: Option<&[isize]>,
 ) -> Result<(Vec<bool>, Vec<usize>), CoreIrError> {
     let rank = shape.len();
+    validate_reduction_axes(shape, axis)?;
     let mut reduced = vec![false; rank];
     match axis {
         None => reduced.iter_mut().for_each(|flag| *flag = true),
