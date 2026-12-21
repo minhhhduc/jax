@@ -13,6 +13,12 @@ pub fn einsum(
     subscripts: &str,
     operands: &[(&[usize], &[f64])],
 ) -> Result<(Vec<usize>, Vec<f64>), CoreIrError> {
+    if subscripts.trim().is_empty() {
+        return Err(value_error("einsum subscripts must not be empty"));
+    }
+    if operands.is_empty() {
+        return Err(value_error("einsum requires at least one operand"));
+    }
     let mut arrays: Vec<ArrayD<f64>> = Vec::with_capacity(operands.len());
     for &(shape, data) in operands {
         let arr = ArrayD::from_shape_vec(IxDyn(shape), data.to_vec())
