@@ -88,6 +88,16 @@ fn gamma_real_preserves_reflection_sign_and_inexact_promotion() {
 }
 
 #[test]
+fn betaln_contract_promotes_and_broadcasts_real_inputs() {
+    let lhs = Arc::new(HostArray::from_vec_f32(vec![1.0, 2.0])) as CoreIrValue;
+    let rhs = scalar(1.0);
+    let output = special::betaln(&lhs, &rhs).unwrap();
+    let values = f32_data(&output);
+    close(values[0], 0.0, 1e-6);
+    close(values[1], -2.0_f32.ln(), 1e-6);
+}
+
+#[test]
 fn error_functions_and_inverse_round_trip() {
     close(f32_data(&special::erf(&scalar(0.0)).unwrap())[0], 0.0, 1e-7);
     close(

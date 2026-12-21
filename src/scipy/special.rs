@@ -121,22 +121,7 @@ pub fn gamma(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jax.scipy.special.betaln`.
 pub fn betaln(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let lhs = value_as_host_array(a)?;
-    let rhs = value_as_host_array(b)?;
-    let lhs_log = reference::lgamma(&lhs).map_err(host_error)?;
-    let rhs_log = reference::lgamma(&rhs).map_err(host_error)?;
-    let sum = lhs
-        .binary(&rhs, crate::_src::host_array::BinOp::Add)
-        .map_err(host_error)?;
-    let sum_log = reference::lgamma(&sum).map_err(host_error)?;
-    let partial = lhs_log
-        .binary(&rhs_log, crate::_src::host_array::BinOp::Add)
-        .map_err(host_error)?;
-    Ok(wrap(
-        partial
-            .binary(&sum_log, crate::_src::host_array::BinOp::Subtract)
-            .map_err(host_error)?,
-    ))
+    crate::_src::scipy::betaln::betaln(a, b)
 }
 
 /// `jax.scipy.special.beta` for real operands (`exp(betaln(a, b))`).
