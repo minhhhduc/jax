@@ -33,6 +33,19 @@ fn f32_data(value: &CoreIrValue) -> Vec<f32> {
     }
 }
 
+#[test]
+fn reduction_axis_contract_rejects_duplicates_and_out_of_range() {
+    use jax::_src::numpy::reductions;
+
+    let matrix = arr(&[2, 3], vec![1.0; 6]);
+    assert!(reductions::sum(&matrix, Some(&[0, -2]), false).is_err());
+    assert!(reductions::var(&matrix, Some(&[0, 3]), 0.0, false).is_err());
+    assert_eq!(
+        f32_data(&reductions::sum(&matrix, Some(&[-1]), false).unwrap()),
+        vec![3.0, 3.0]
+    );
+}
+
 fn close_i32(actual: &[i32], expected: &[i32]) {
     assert_eq!(actual, expected);
 }
