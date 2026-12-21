@@ -38,13 +38,10 @@ fn single_key(key: &CoreIrValue) -> Result<[u32; 2], CoreIrError> {
 }
 
 fn reshape(array: HostArray, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
-    let mut array = array;
-    if shape.len() > 1 {
-        let target: Vec<isize> = shape.iter().map(|&dim| dim as isize).collect();
-        array = array
-            .reshape(&target)
-            .map_err(|error| value_error(error.to_string()))?;
-    }
+    let target: Vec<isize> = shape.iter().map(|&dim| dim as isize).collect();
+    let array = array
+        .reshape(&target)
+        .map_err(|error| value_error(error.to_string()))?;
     Ok(Arc::new(array) as CoreIrValue)
 }
 

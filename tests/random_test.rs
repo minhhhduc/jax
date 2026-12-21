@@ -230,6 +230,21 @@ fn uniform_uses_legacy_mantissa_scaling() {
     }
 }
 
+#[test]
+fn uniform_scalar_preserves_empty_shape_contract() {
+    let value = jax::random::uniform(
+        &key(0),
+        0.0,
+        1.0,
+        &[],
+        jax::_src::dtypes::DType::Float32,
+    )
+    .unwrap();
+    let host = (&*value as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    assert_eq!(host.shape(), &[] as &[usize]);
+    assert_eq!(host.size(), 1);
+}
+
 fn f32_values(value: &CoreIrValue) -> Vec<f32> {
     let host = (&**value as &dyn Any).downcast_ref::<HostArray>().unwrap();
     match host.storage() {
