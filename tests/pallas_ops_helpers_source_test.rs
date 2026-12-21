@@ -193,8 +193,8 @@ fn mosaic_gpu_constraints_expression_contracts() {
     use std::collections::HashMap;
 
     use jax::experimental::mosaic::gpu::constraints::{
-        reduce_expression, CollapseShape, Constant, Expression, MemorySpace, Reduce,
-        SmemTransforms, Transpose, Variable,
+        reduce_constraint, reduce_expression, CollapseShape, Constraint, Constant, Expression,
+        MemorySpace, Reduce, SmemTransforms, Transpose, Variable,
     };
 
     let variable = Variable::new("x", vec![8, 16], MemorySpace::Smem);
@@ -215,6 +215,35 @@ fn mosaic_gpu_constraints_expression_contracts() {
     assert!(CollapseShape::new(Expression::Variable(variable.clone()), vec![2, 4], vec![0, 2])
         .is_err());
     assert!(Reduce::new(Expression::Variable(variable), vec![], 2, false).is_err());
+
+    let assigned = Variable::new("assigned", vec![8, 16], MemorySpace::Smem);
+    let assigned_constant = Constant::SmemTransforms(SmemTransforms::new(Some(vec![8, 16]), None).unwrap());
+    let mut constraint_assignments = HashMap::new();
+    constraint_assignments.insert(assigned.clone(), assigned_constant.clone());
+    let equality = Constraint::Equals {
+        lhs: Expression::Variable(assigned.clone()),
+        rhs: Expression::Constant(assigned_constant.clone()),
+    };
+    assert_eq!(reduce_constraint(&equality, &constraint_assignments).unwrap(), Constraint::AlwaysTrue);
+    let divides = Constraint::Divides {
+        expression: Expression::Constant(assigned_constant.clone()),
+        tiling_multiple: vec![16, 32],
+    };
+    assert_eq!(divides.holds().unwrap(), Some(true));
+    let minor = Constraint::MinorDimDivisibleBy {
+        expression: Expression::Constant(assigned_constant.clone()),
+        divisor: 8,
+    };
+    assert_eq!(minor.holds().unwrap(), Some(true));
+    assert_eq!(Constraint::MinorDimDivisibleBy {
+        expression: Expression::Constant(assigned_constant),
+        divisor: 3,
+    }.holds().unwrap(), Some(false));
+    let one_of = Constraint::OneOf {
+        expression: Expression::Variable(assigned),
+        allowed: vec![],
+    };
+    assert_eq!(one_of.clone().canonicalize(), one_of);
 }
 
 #[test]
