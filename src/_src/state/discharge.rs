@@ -1,4 +1,4 @@
-//! State-primitive discharge scaffolding from `jax/_src/state/discharge.py`.
+//! State-primitive discharge contracts from `jax/_src/state/discharge.py`.
 //!
 //! The full `discharge_state` interpreter needs the stateful tracing layer
 //! (`run_state`, gather/scatter transforms, pjit and custom-call discharge
@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::{Arc, LazyLock, RwLock};
 
 use super::super::core::{
-    AbstractValueRef, CoreIrError, CoreIrValue, JaxprParams, MemorySpace, PrimitiveRef,
+    AbstractValueRef, Atom, CoreIrError, CoreIrValue, JaxprParams, MemorySpace, PrimitiveRef,
     ShapedArray, SourceError, Var,
 };
 
@@ -33,6 +33,17 @@ impl Environment {
     pub fn read(&self, var: &Var) -> Option<&CoreIrValue> {
         self.values.get(&var.allocation_id())
     }
+
+    /// Source `Environment.read` for either a variable or a literal.
+    pub fn read_atom(&self, atom: &Atom) -> Result<CoreIrValue, CoreIrError> {
+        match atom {
+            Atom::Literal(literal) => Ok(literal.val()),
+            Atom::Var(var) => self
+                .read(var)
+                .cloned()
+                .ok_or_else(|| CoreIrError::KeyError { key: var.clone() }),
+        }
+    }
 }
 
 /// Source `DischargeContext`.
@@ -42,6 +53,85 @@ pub struct DischargeContext {
     pub out_avals: Vec<AbstractValueRef>,
     pub should_discharge: Vec<bool>,
     pub strip_memory_space: bool,
+}
+
+/// Source `discharge_state`'s bool-or-sequence argument.
+#[derive(Clone, Copy, Debug)]
+pub enum DischargeSelection<'a> {
+    All(bool),
+    PerInput(&'a [bool]),
+}
+
+/// Normalized options passed to the state-discharge interpreter.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DischargeOptions {
+    pub should_discharge: Vec<bool>,
+    pub lower: bool,
+    pub strip_memory_space: bool,
+}
+
+/// Validated frontend input contract for state discharge.
+///
+/// The tracing interpreter consumes this plan. Native execution and Jaxpr
+/// tracing remain provider-owned boundaries.
+#[derive(Clone, Debug)]
+pub struct DischargePlan {
+    input_avals: Vec<AbstractValueRef>,
+    discharged_avals: Vec<AbstractValueRef>,
+    options: DischargeOptions,
+}
+
+impl DischargePlan {
+    pub fn input_avals(&self) -> &[AbstractValueRef] {
+        &self.input_avals
+    }
+
+    pub fn discharged_avals(&self) -> &[AbstractValueRef] {
+        &self.discharged_avals
+    }
+
+    pub fn options(&self) -> &DischargeOptions {
+        &self.options
+    }
+}
+
+/// Normalize and validate the `discharge_state` frontend arguments.
+pub fn plan_discharge(
+    in_avals: &[AbstractValueRef],
+    selection: Option<DischargeSelection<'_>>,
+    lower: bool,
+    strip_memory_space: bool,
+) -> Result<DischargePlan, CoreIrError> {
+    let should_discharge = match selection {
+        None => vec![true; in_avals.len()],
+        Some(DischargeSelection::All(value)) => vec![value; in_avals.len()],
+        Some(DischargeSelection::PerInput(values)) => {
+            if values.len() != in_avals.len() {
+                return Err(CoreIrError::ValueError {
+                    message: format!(
+                        "should_discharge must have {} entries, got {}",
+                        in_avals.len(),
+                        values.len()
+                    ),
+                });
+            }
+            values.to_vec()
+        }
+    };
+    let discharged_avals = in_avals
+        .iter()
+        .zip(should_discharge.iter().copied())
+        .map(|(aval, discharge)| discharged_aval(aval, discharge, strip_memory_space))
+        .collect();
+    Ok(DischargePlan {
+        input_avals: in_avals.to_vec(),
+        discharged_avals,
+        options: DischargeOptions {
+            should_discharge,
+            lower,
+            strip_memory_space,
+        },
+    })
 }
 
 /// Source `DischargeRule`: returns `(new_invals, new_outvals)`.

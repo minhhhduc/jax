@@ -10,8 +10,9 @@ use jax::_src::core::{
 use jax::_src::dtypes::DType;
 use jax::_src::host_array::HostValueProvider;
 use jax::_src::state::discharge::{
-    DischargeContext, Environment, constrain, discharged_aval, get_discharge_rule,
-    is_neutral_memory_space, register_discharge_rule, register_neutral_memory_space, unconstrain,
+    DischargeContext, DischargeSelection, Environment, constrain, discharged_aval,
+    get_discharge_rule, is_neutral_memory_space, plan_discharge, register_discharge_rule,
+    register_neutral_memory_space, unconstrain,
 };
 use jax::_src::state::primitives::{
     broadcast_to, create_linear_p, with_memory_space_constraint, with_memory_space_constraint_p,
@@ -68,6 +69,85 @@ fn discharged_aval_replaces_refs_with_inner_values() {
     // `discharge=false` keeps the Ref aval.
     let kept = discharged_aval(&host_ref, false, true);
     assert!(kept.ref_parts().is_some());
+}
+
+#[test]
+fn discharge_plan_normalizes_selection_and_memory_space() {
+    let inner = shaped();
+    let host_ref = AbstractValueRef::new(
+        AbstractRef::new(inner.clone(), Some(MemorySpace::Host), None).unwrap(),
+    );
+    let in_avals = [host_ref.clone(), inner.clone()];
+
+    let default = plan_discharge(&in_avals, None, true, false).unwrap();
+    assert_eq!(default.options().should_discharge, vec![true, true]);
+    assert_eq!(default.options().lower, true);
+    assert_eq!(
+        default.discharged_avals()[0]
+            .comparison()
+            .unwrap()
+            .memory_space,
+        MemorySpace::Host
+    );
+
+    let selected = [false, true];
+    let stripped = plan_discharge(
+        &in_avals,
+        Some(DischargeSelection::PerInput(&selected)),
+        false,
+        true,
+    )
+    .unwrap();
+    assert_eq!(stripped.options().should_discharge, selected);
+    assert!(stripped.discharged_avals()[0].ref_parts().is_some());
+    assert_eq!(
+        stripped.discharged_avals()[1]
+            .comparison()
+            .unwrap()
+            .memory_space,
+        MemorySpace::Device
+    );
+
+    let all_kept =
+        plan_discharge(&in_avals, Some(DischargeSelection::All(false)), true, true).unwrap();
+    assert!(all_kept.discharged_avals()[0].ref_parts().is_some());
+    assert!(
+        plan_discharge(
+            &in_avals,
+            Some(DischargeSelection::PerInput(&[true])),
+            true,
+            false,
+        )
+        .is_err()
+    );
+}
+
+#[test]
+fn environment_reads_literals_and_reports_missing_vars() {
+    let env = Environment::new();
+    let literal = jax::_src::core::Literal::new(Arc::new(7_i32), shaped());
+    assert_eq!(
+        *env.read_atom(&jax::_src::core::Atom::Literal(literal))
+            .unwrap()
+            .downcast_ref::<i32>()
+            .unwrap(),
+        7
+    );
+    let missing = env.read_atom(&jax::_src::core::Atom::Var(Var::new(shaped())));
+    assert!(matches!(
+        missing,
+        Err(jax::_src::core::CoreIrError::KeyError { .. })
+    ));
+}
+
+#[test]
+fn state_module_reexports_source_init_symbols() {
+    let reference =
+        jax::_src::state::shaped_array_ref(vec![BigInt::from(2)], DType::Float32, false).unwrap();
+    assert_eq!(
+        reference.inner_aval().comparison().unwrap().shape,
+        vec![BigInt::from(2)]
+    );
 }
 
 #[test]
