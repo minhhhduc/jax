@@ -3,8 +3,10 @@
 
 pub use crate::_src::debugger::*;
 
+use std::sync::Arc;
 use std::sync::Once;
 
+use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::effects::{Effect, EffectValue, EffectTypeSet};
 
 /// Source `DebugEffect`.
@@ -74,4 +76,90 @@ pub fn registered_debug_effect_sets() -> [&'static EffectTypeSet; 5] {
         &crate::_src::effects::remat_allowed_effects,
         &crate::_src::effects::custom_derivatives_allowed_effects,
     ]
+}
+
+pub type DebugHostCallback =
+    Arc<dyn Fn(&[CoreIrValue]) -> Result<(), CoreIrError> + Send + Sync>;
+
+#[derive(Clone)]
+pub struct DebugCallbackSpec {
+    pub ordered: bool,
+    pub partitioned: bool,
+    callback: DebugHostCallback,
+}
+
+impl DebugCallbackSpec {
+    pub fn invoke(&self, args: &[CoreIrValue]) -> Result<(), CoreIrError> {
+        (self.callback)(args)
+    }
+}
+
+pub fn debug_callback(
+    callback: DebugHostCallback,
+    ordered: bool,
+    partitioned: bool,
+) -> DebugCallbackSpec {
+    register_debug_effects();
+    DebugCallbackSpec {
+        ordered,
+        partitioned,
+        callback,
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DebugPrintSpec {
+    pub format: String,
+    pub ordered: bool,
+    pub partitioned: bool,
+    pub placeholder_count: usize,
+}
+
+pub fn debug_print(
+    format: impl Into<String>,
+    arg_count: usize,
+    ordered: bool,
+    partitioned: bool,
+) -> Result<DebugPrintSpec, CoreIrError> {
+    let format = format.into();
+    let placeholder_count = count_format_placeholders(&format)?;
+    if placeholder_count != arg_count {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "Unused positional arguments: expected {placeholder_count}, got {arg_count}"
+            ),
+        )));
+    }
+    register_debug_effects();
+    Ok(DebugPrintSpec {
+        format,
+        ordered,
+        partitioned,
+        placeholder_count,
+    })
+}
+
+fn count_format_placeholders(format: &str) -> Result<usize, CoreIrError> {
+    let chars: Vec<char> = format.chars().collect();
+    let mut count = 0;
+    let mut index = 0;
+    while index < chars.len() {
+        match chars[index] {
+            '{' if chars.get(index + 1) == Some(&'{') => index += 2,
+            '}' if chars.get(index + 1) == Some(&'}') => index += 2,
+            '{' if chars.get(index + 1) == Some(&'}') => {
+                count += 1;
+                index += 2;
+            }
+            '{' | '}' => {
+                return Err(CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    "invalid debug_print format: unmatched brace",
+                )));
+            }
+            _ => index += 1,
+        }
+    }
+    Ok(count)
 }
