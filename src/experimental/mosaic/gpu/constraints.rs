@@ -463,3 +463,192 @@ pub fn reduce_constraint(
     };
     Ok(reduced.canonicalize())
 }
+
+/// A constraint system containing variable assignments and residual rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ConstraintSystem {
+    pub assignments: std::collections::HashMap<Variable, Constant>,
+    pub constraints: Vec<Constraint>,
+}
+
+impl ConstraintSystem {
+    pub fn new(
+        assignments: std::collections::HashMap<Variable, Constant>,
+        constraints: Vec<Constraint>,
+    ) -> Self {
+        Self {
+            assignments,
+            constraints,
+        }
+    }
+
+    /// Return free variables in first-seen constraint order.
+    pub fn unknowns(&self) -> Vec<Variable> {
+        let mut variables = Vec::new();
+        for constraint in &self.constraints {
+            constraint.variables(&mut variables);
+        }
+        variables
+            .into_iter()
+            .filter(|variable| !self.assignments.contains_key(variable))
+            .collect()
+    }
+
+    /// Combine two systems, rejecting conflicting assignments.
+    pub fn merge(self, other: Self) -> Result<Self, Unsatisfiable> {
+        let mut assignments = self.assignments;
+        for (variable, constant) in other.assignments {
+            if let Some(existing) = assignments.get(&variable)
+                && existing != &constant
+            {
+                return Err(Unsatisfiable);
+            }
+            assignments.insert(variable, constant);
+        }
+        let mut constraints = self.constraints;
+        constraints.extend(other.constraints);
+        Ok(Self {
+            assignments,
+            constraints,
+        })
+    }
+
+    /// Reduce assignments and remove constraints that now hold.
+    pub fn reduce(mut self) -> Result<Self, Unsatisfiable> {
+        loop {
+            let old_constraints = self.constraints.clone();
+            let mut assignments = self.assignments.clone();
+            let mut constraints = Vec::new();
+            let mut changed = false;
+            for original in &old_constraints {
+                let reduced = reduce_constraint(original, &assignments)?;
+                match reduced {
+                    Constraint::Equals {
+                        lhs: Expression::Variable(variable),
+                        rhs: Expression::Constant(constant),
+                    }
+                    | Constraint::Equals {
+                        lhs: Expression::Constant(constant),
+                        rhs: Expression::Variable(variable),
+                    } => {
+                        if !is_valid_assignment(&variable, &constant) {
+                            return Err(Unsatisfiable);
+                        }
+                        if let Some(existing) = assignments.get(&variable)
+                            && existing != &constant
+                        {
+                            return Err(Unsatisfiable);
+                        }
+                        assignments.insert(variable, constant);
+                        changed = true;
+                    }
+                    reduced => match reduced.holds() {
+                        Ok(Some(true)) => changed = true,
+                        Ok(Some(false)) | Err(_) => return Err(Unsatisfiable),
+                        Ok(None) => {
+                            changed |= reduced != *original;
+                            constraints.push(reduced);
+                        }
+                    },
+                }
+            }
+            if !changed {
+                return Ok(Self {
+                    assignments,
+                    constraints,
+                });
+            }
+            self = Self {
+                assignments,
+                constraints,
+            };
+        }
+    }
+}
+
+impl Constraint {
+    fn variables(&self, output: &mut Vec<Variable>) {
+        let mut add_expression = |expression: &Expression| expression.variables(output);
+        match self {
+            Self::AlwaysTrue => {}
+            Self::Equals { lhs, rhs } => {
+                add_expression(lhs);
+                add_expression(rhs);
+            }
+            Self::Divides { expression, .. }
+            | Self::MinorDimDivisibleBy { expression, .. }
+            | Self::OneOf { expression, .. } => add_expression(expression),
+        }
+    }
+}
+
+impl Expression {
+    fn variables(&self, output: &mut Vec<Variable>) {
+        match self {
+            Self::Variable(variable) => {
+                if !output.contains(variable) {
+                    output.push(variable.clone());
+                }
+            }
+            Self::Constant(_) => {}
+            Self::Reduce(expression) => expression.expression.variables(output),
+            Self::Reshape(expression) => expression.expression.variables(output),
+            Self::Transpose(expression) => expression.expression.variables(output),
+            Self::CollapseShape(expression) => expression.expression.variables(output),
+        }
+    }
+}
+
+/// Check whether a layout constant is compatible with a variable's memory and shape.
+pub fn is_valid_assignment(variable: &Variable, constant: &Constant) -> bool {
+    match (variable.memory_space, constant) {
+        (MemorySpace::Reg, Constant::RegisterLayout(layout)) => match &layout.value {
+            FragmentedLayout::WGSplatFragLayout { shape }
+            | FragmentedLayout::WGStridedFragLayout { shape, .. } => {
+                same_shape(&variable.shape, shape)
+            }
+            FragmentedLayout::TiledLayout { tiles, .. } => {
+                tiled_shape_accepts(&variable.shape, tiles)
+            }
+            FragmentedLayout::Named(_) => false,
+        },
+        (MemorySpace::Smem, Constant::SmemTransforms(transforms)) => {
+            transforms.tiling.as_ref().map_or(true, |tiling| {
+                !tiling.is_empty()
+                    && tiling.len() <= variable.shape.len()
+                    && variable.shape[variable.shape.len() - tiling.len()..]
+                        .iter()
+                        .zip(tiling)
+                        .all(|(&shape, &tile)| tile != 0 && shape % tile == 0)
+            })
+        }
+        (MemorySpace::Tmem, Constant::TmemLayout(layout)) => match &layout.value {
+            FragmentedLayout::TiledLayout { tiles, .. } => {
+                tiled_shape_accepts(&variable.shape, tiles)
+            }
+            _ => false,
+        },
+        _ => false,
+    }
+}
+
+fn same_shape(shape: &[usize], layout_shape: &[i64]) -> bool {
+    shape.len() == layout_shape.len()
+        && shape
+            .iter()
+            .zip(layout_shape)
+            .all(|(&actual, &expected)| i64::try_from(actual).ok() == Some(expected))
+}
+
+fn tiled_shape_accepts(shape: &[usize], tiles: &[Vec<i64>]) -> bool {
+    let Some(tile) = tiles.first() else {
+        return false;
+    };
+    tile.len() <= shape.len()
+        && shape[shape.len() - tile.len()..]
+            .iter()
+            .zip(tile)
+            .all(|(&actual, &expected)| {
+                usize::try_from(expected).is_ok_and(|tile| tile != 0 && actual % tile == 0)
+            })
+}
