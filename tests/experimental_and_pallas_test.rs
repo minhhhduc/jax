@@ -1,6 +1,7 @@
 use jax::experimental::checkify::{CheckifyError, ErrorCategory};
-use jax::experimental::compute_on::check_valid_compute_type;
-use jax::experimental::shard_map::ShardMapOptions;
+use jax::experimental::compute_on::{ComputeOnOptions, check_valid_compute_type, compute_on};
+use jax::experimental::random::stateful_rng;
+use jax::experimental::shard_map::{ShardMapOptions, shard_map};
 use jax::pallas::fuser::FuserOptions;
 use jax::pallas::mosaic_gpu::MosaicGpuCompilerParams;
 use jax::pallas::tpu::TpuCompilerParams;
@@ -17,4 +18,23 @@ fn experimental_and_pallas_facades_work() {
     assert_eq!(MosaicGpuCompilerParams::default().num_stages, 0);
     assert_eq!(TpuCompilerParams::default().vmem_limit_bytes, None);
     assert_eq!(TpuScCompilerParams::default().num_subcores, 0);
+}
+
+#[test]
+fn experimental_frontend_contract_batch() {
+    let compute_options = ComputeOnOptions::new("device", ["device"])
+        .unwrap()
+        .with_compiler_options("{}");
+    let compute_wrapped = compute_on(|value: i32| value + 1, compute_options.clone());
+    assert_eq!(compute_wrapped.apply(4), 5);
+    assert_eq!(compute_wrapped.options(), &compute_options);
+
+    let shard_options = ShardMapOptions::new(true, ["x"]).unwrap();
+    let shard_wrapped = shard_map(|value: i32| value * 2, shard_options.clone());
+    assert_eq!(shard_wrapped.apply(3), 6);
+    assert_eq!(shard_wrapped.options(), &shard_options);
+    assert!(ShardMapOptions::new(true, [""]).is_err());
+
+    let mut rng = stateful_rng(7);
+    assert_ne!(rng.next_key(), rng.next_key());
 }

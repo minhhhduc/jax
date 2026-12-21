@@ -52,3 +52,60 @@ pub fn extend_compute_type(c_type: Option<&str>) -> Result<ComputeTypeGuard, Str
         restore: true,
     })
 }
+
+/// Front-end options carried by the `experimental.compute_on` decorator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ComputeOnOptions {
+    pub compute_type: String,
+    pub out_memory_spaces: Vec<String>,
+    pub compiler_options: Option<String>,
+}
+
+impl ComputeOnOptions {
+    pub fn new<I, S>(compute_type: impl Into<String>, out_memory_spaces: I) -> Result<Self, String>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let compute_type = compute_type.into();
+        check_valid_compute_type(&compute_type)?;
+        Ok(Self {
+            compute_type,
+            out_memory_spaces: out_memory_spaces.into_iter().map(Into::into).collect(),
+            compiler_options: None,
+        })
+    }
+
+    pub fn with_compiler_options(mut self, compiler_options: impl Into<String>) -> Self {
+        self.compiler_options = Some(compiler_options.into());
+        self
+    }
+}
+
+/// A validated callable wrapper for the host-side `compute_on` contract.
+#[derive(Debug, Clone)]
+pub struct ComputeOn<F> {
+    function: F,
+    options: ComputeOnOptions,
+}
+
+impl<F> ComputeOn<F> {
+    pub fn options(&self) -> &ComputeOnOptions {
+        &self.options
+    }
+}
+
+impl<F> ComputeOn<F> {
+    pub fn apply<T, U>(&self, input: T) -> U
+    where
+        F: Fn(T) -> U,
+    {
+        let _guard = extend_compute_type(Some(&self.options.compute_type))
+            .expect("ComputeOnOptions validates compute_type");
+        (self.function)(input)
+    }
+}
+
+pub fn compute_on<F>(function: F, options: ComputeOnOptions) -> ComputeOn<F> {
+    ComputeOn { function, options }
+}
