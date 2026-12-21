@@ -154,6 +154,29 @@ fn norm_distribution_functions_match_reference_values() {
 }
 
 #[test]
+fn scipy_stats_promotes_integer_distribution_inputs() {
+    let _config_guard = DtypeConfigGuard::install(DtypeConfig::default());
+    let integer_x =
+        Arc::new(HostArray::from_storage(vec![2], HostStorage::I32(vec![0, 1])).unwrap())
+            as CoreIrValue;
+    let integer_zero =
+        Arc::new(HostArray::from_storage(vec![1], HostStorage::I32(vec![0])).unwrap())
+            as CoreIrValue;
+    let integer_one = Arc::new(HostArray::from_storage(vec![1], HostStorage::I32(vec![1])).unwrap())
+        as CoreIrValue;
+
+    let normal = norm::logpdf(&integer_x, &integer_zero, &integer_one).unwrap();
+    let normal = (&*normal as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    assert!(matches!(normal.storage(), HostStorage::F32(_)));
+
+    let bernoulli = bernoulli::logpmf(&integer_x, &integer_one, &integer_zero).unwrap();
+    let bernoulli = (&*bernoulli as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .unwrap();
+    assert!(matches!(bernoulli.storage(), HostStorage::F32(_)));
+}
+
+#[test]
 fn expon_distribution_functions_match_reference_values() {
     let zero = scalar(0.0);
     let one = scalar(1.0);
