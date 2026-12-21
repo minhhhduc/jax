@@ -1,5 +1,5 @@
 use jax::_src::random::core::{bernoulli, uniform_f64};
-use jax::_src::random::prng::PrngKey;
+use jax::_src::random::prng::{PrngKey, key_shape, validate_key_shape};
 use jax::_src::random::stateful_rng::StatefulRng;
 use jax::_src::random::threefry2x32::threefry_2x32;
 use jax::_src::random::threefry4x32::threefry_4x32;
@@ -29,4 +29,12 @@ fn threefry_prng_is_deterministic_and_bounded() {
     let k1 = rng.next_key();
     let k2 = rng.next_key();
     assert_ne!(k1, k2);
+}
+
+#[test]
+fn prng_key_shape_contract_matches_source_validation() {
+    assert_eq!(key_shape(), &[2]);
+    assert!(validate_key_shape(&[2]).is_ok());
+    let error = validate_key_shape(&[3]).unwrap_err();
+    assert!(error.to_string().contains("invalid PRNG key data"));
 }
