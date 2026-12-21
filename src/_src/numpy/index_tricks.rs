@@ -32,7 +32,10 @@ pub fn c_concat(columns: &[&[f64]]) -> Result<(Vec<f64>, usize, usize), CoreIrEr
             )));
         }
     }
-    let mut out = vec![0.0; rows * cols];
+    let size = rows
+        .checked_mul(cols)
+        .ok_or_else(|| value_error("c_concat output size overflows usize"))?;
+    let mut out = vec![0.0; size];
     for r in 0..rows {
         for c in 0..cols {
             out[r * cols + c] = columns[c][r];
@@ -43,8 +46,8 @@ pub fn c_concat(columns: &[&[f64]]) -> Result<(Vec<f64>, usize, usize), CoreIrEr
 
 /// Generate a 1-D evenly spaced slice `[start, stop)` with `step`.
 pub fn slice_range(start: f64, stop: f64, step: f64) -> Result<Vec<f64>, CoreIrError> {
-    if step == 0.0 || !step.is_finite() {
-        return Err(value_error("step must be a finite non-zero number"));
+    if !start.is_finite() || !stop.is_finite() || step == 0.0 || !step.is_finite() {
+        return Err(value_error("slice bounds and step must be finite, with a non-zero step"));
     }
     let mut out = Vec::new();
     let mut cur = start;
