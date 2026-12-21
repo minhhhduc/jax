@@ -13,6 +13,7 @@ use num_bigint::BigInt;
 
 use super::core::{CoreIrValue, ShapedArray};
 use super::dtypes::DType;
+use super::host_array::HostArray;
 
 /// Source `TypedInt`.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
@@ -98,6 +99,44 @@ pub struct TypedComplex {
     real: f64,
     imag: f64,
     dtype: DType,
+}
+
+/// Source `TypedNdArray`: a host array carrying an explicit JAX aval.
+///
+/// The backing value stays in the existing host-array substrate; this type
+/// only preserves the tracing metadata that NumPy's ndarray subclass carries.
+#[derive(Clone, Debug, PartialEq)]
+pub struct TypedNdArray {
+    value: HostArray,
+    aval: Option<ShapedArray>,
+}
+
+impl TypedNdArray {
+    pub fn new(value: HostArray, aval: Option<ShapedArray>) -> Self {
+        Self { value, aval }
+    }
+
+    pub fn aval(&self) -> ShapedArray {
+        self.aval.clone().unwrap_or_else(|| {
+            ShapedArray::new(
+                self.value
+                    .shape()
+                    .iter()
+                    .map(|&dimension| BigInt::from(dimension))
+                    .collect(),
+                self.value.dtype(),
+                false,
+            )
+        })
+    }
+
+    pub fn weak_type(&self) -> bool {
+        self.aval().weak_type()
+    }
+
+    pub fn val(&self) -> &HostArray {
+        &self.value
+    }
 }
 
 impl TypedComplex {

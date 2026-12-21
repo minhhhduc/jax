@@ -9388,7 +9388,12 @@ pub fn valid_jaxtype(value: &CoreIrValue) -> bool {
 
 fn is_host_scalar(value: &CoreIrValue) -> bool {
     let any = &**value as &dyn Any;
-    any.is::<bool>()
+    any.downcast_ref::<crate::_src::host_array::HostArray>()
+        .is_some_and(|array| array.ndim() == 0)
+        || any
+            .downcast_ref::<crate::_src::literals::TypedNdArray>()
+            .is_some_and(|array| array.aval().ndim() == 0)
+        || any.is::<bool>()
         || any.is::<i64>()
         || any.is::<i32>()
         || any.is::<u64>()
