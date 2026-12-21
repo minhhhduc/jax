@@ -2584,8 +2584,8 @@ fn mosaic_gpu_launch_context_helpers() {
 fn mosaic_gpu_memref_transforms() {
     use jax::_src::core::CoreIrError;
     use jax::experimental::mosaic::gpu::launch_context::{
-        CollapseLeadingIndicesTransform, DropUnitDimsTransform, Rounding, TileTransform,
-        TransposeTransform,
+        CollapseLeadingIndicesTransform, DropUnitDimsTransform, MemRefTransform, Rounding,
+        TileTransform, TransposeTransform,
     };
 
     fn source_error(error: CoreIrError) -> jax::_src::core::SourceError {
@@ -2637,9 +2637,25 @@ fn mosaic_gpu_memref_transforms() {
     assert!(source_error(TransposeTransform::new(vec![0, 0]).unwrap_err())
         .message()
         .contains("All elements of `permutation` must be unique"));
+    assert!(TransposeTransform::new(vec![0, 3]).is_err());
     assert_eq!(
         transpose.batch(2).unwrap().permutation,
         vec![0, 1, 4, 2, 3]
+    );
+
+    let transform = MemRefTransform::Tile(tile.clone());
+    assert_eq!(
+        transform.transform_shape(&[5, 128, 128]).unwrap(),
+        vec![5, 2, 4, 64, 32]
+    );
+    let transposed = MemRefTransform::Transpose(transpose.clone());
+    assert_eq!(
+        transposed.transform_index(&[0, 1, 2]).unwrap(),
+        vec![2, 0, 1]
+    );
+    assert_eq!(
+        transposed.batch(2).unwrap(),
+        MemRefTransform::Transpose(transpose.batch(2).unwrap())
     );
 
     let collapse = CollapseLeadingIndicesTransform {
