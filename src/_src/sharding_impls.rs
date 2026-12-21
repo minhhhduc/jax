@@ -1,6 +1,7 @@
 //! Concrete sharding implementations and sentinel helpers
 //! (upstream `jax/_src/sharding_impls.py`).
 
+use std::any::Any;
 use std::collections::BTreeMap;
 
 use crate::_src::core::{SourceError, SourceErrorClass};
@@ -14,9 +15,10 @@ pub struct UnspecifiedValue;
 /// Canonical unspecified-sharding sentinel (source `UNSPECIFIED`).
 pub const UNSPECIFIED: UnspecifiedValue = UnspecifiedValue;
 
-/// Return whether an optional sharding specification is absent (`None`).
-pub fn is_unspecified<T>(sharding: Option<&T>) -> bool {
+/// Return whether a sharding specification is absent or the source sentinel.
+pub fn is_unspecified<T: Any>(sharding: Option<&T>) -> bool {
     sharding.is_none()
+        || sharding.is_some_and(|value| (value as &dyn Any).is::<UnspecifiedValue>())
 }
 
 fn unsupported_sharding_conversion() -> SourceError {
