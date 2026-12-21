@@ -67,12 +67,20 @@ fn array_api_metadata_and_state_bitcast_shape() {
     assert!(check_api_version(Some("1999.01")).is_err());
 
     let info = array_namespace_info();
+    assert_eq!(info.default_device(), None);
     assert_eq!(
         info.capabilities().get("max dimensions"),
         Some(&CapabilityValue::Int(64))
     );
     assert_eq!(info.dtypes(false).len(), 9);
     assert_eq!(info.dtypes(true).len(), 13);
+    assert_eq!(
+        info.dtypes_by_kind(false, Some(&["integral"]))
+            .unwrap()
+            .len(),
+        6
+    );
+    assert!(info.dtypes_by_kind(false, Some(&["missing"])).is_err());
     assert_eq!(info.default_dtypes(false)["real floating"], DType::Float32);
     assert_eq!(info.default_dtypes(true)["real floating"], DType::Float64);
 
