@@ -33,12 +33,31 @@ pub use num_bigint::BigInt;
 pub const VERSION: &str = "0.12.1";
 /// Minimum compatible jaxlib version from the pinned source tree.
 pub const MINIMUM_JAXLIB_VERSION: &str = "0.12.1";
+/// Public source spelling of `jax.__version__`.
+pub const __version__: &str = VERSION;
 
 // Build/release tooling replaces these two markers in copied source files.
 // Each marker intentionally occurs twice in this file: once as metadata and
 // once in the replacement validator below. Do not edit one occurrence alone.
 pub const RELEASE_VERSION: Option<&str> = None;
 pub const GIT_HASH: Option<&str> = None;
+
+pub const VERSION_PUBLIC_EXPORTS: &[&str] = &[
+    "__version__",
+    "__version_info__",
+    "_get_version_string",
+    "_get_version_for_build",
+    "_is_prerelease",
+    "_version_as_tuple",
+    "_version_from_git_tree",
+    "_version_from_todays_date",
+    "_write_version",
+    "_get_cmdclass",
+];
+
+pub fn has_version_export(name: &str) -> bool {
+    VERSION_PUBLIC_EXPORTS.contains(&name)
+}
 
 const RELEASE_MARKER: &str = "pub const RELEASE_VERSION: Option<&str> = None;";
 const GIT_HASH_MARKER: &str = "pub const GIT_HASH: Option<&str> = None;";
