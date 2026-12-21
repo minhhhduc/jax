@@ -7,7 +7,7 @@
 //! via [`PjrtApiLoader::pin_for_process`] to avoid unsafe static C++
 //! destructor teardown during dynamic unload.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -41,6 +41,12 @@ pub enum XlaBridgeError {
         path: PathBuf,
         message: String,
     },
+    BackendAlreadyInitialized(String),
+    BackendInitialization {
+        platform: String,
+        message: String,
+    },
+    NoDefaultBackend,
 }
 
 impl fmt::Display for XlaBridgeError {
@@ -71,6 +77,13 @@ impl fmt::Display for XlaBridgeError {
                     path.display()
                 )
             }
+            Self::BackendAlreadyInitialized(platform) => {
+                write!(f, "Backend {platform} already initialized")
+            }
+            Self::BackendInitialization { platform, message } => {
+                write!(f, "Unable to initialize backend '{platform}': {message}")
+            }
+            Self::NoDefaultBackend => write!(f, "No backend is available"),
         }
     }
 }
@@ -352,6 +365,300 @@ pub struct PjrtBackend {
     pub client: PjrtClient,
 }
 
+/// Factory for a frontend backend registration.
+pub type BackendFactory = fn() -> Result<PjrtBackend, XlaBridgeError>;
+
+/// Frontend metadata used when selecting and initializing a backend.
+#[derive(Clone, Copy, Debug)]
+pub struct BackendRegistration {
+    pub priority: i32,
+    pub fail_quietly: bool,
+    pub experimental: bool,
+    pub factory: Option<BackendFactory>,
+}
+
+impl BackendRegistration {
+    pub const fn new(
+        factory: BackendFactory,
+        priority: i32,
+        fail_quietly: bool,
+        experimental: bool,
+    ) -> Self {
+        Self {
+            priority,
+            fail_quietly,
+            experimental,
+            factory: Some(factory),
+        }
+    }
+
+    const fn initialized(priority: i32, fail_quietly: bool, experimental: bool) -> Self {
+        Self {
+            priority,
+            fail_quietly,
+            experimental,
+            factory: None,
+        }
+    }
+}
+
+/// Rust equivalent of the source backend factory/cache state.
+///
+/// Registration is frontend metadata; the factory remains the only place
+/// allowed to cross the native PJRT boundary.
+#[derive(Default)]
+pub struct BackendRegistry {
+    registrations: Vec<(String, BackendRegistration)>,
+    backends: BTreeMap<String, PjrtBackend>,
+    backend_errors: BTreeMap<String, String>,
+    default_backend: Option<String>,
+}
+
+impl BackendRegistry {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Register or replace a factory until that backend has been initialized.
+    pub fn register_backend_factory(
+        &mut self,
+        name: impl Into<String>,
+        registration: BackendRegistration,
+    ) -> Result<(), XlaBridgeError> {
+        let name = name.into();
+        if self.backends.contains_key(&name) {
+            return Err(XlaBridgeError::BackendAlreadyInitialized(name));
+        }
+        if let Some((_, existing)) = self
+            .registrations
+            .iter_mut()
+            .find(|(registered, _)| registered == &name)
+        {
+            *existing = registration;
+        } else {
+            self.registrations.push((name, registration));
+        }
+        Ok(())
+    }
+
+    /// Initialize registered factories, honoring explicit platform order.
+    pub fn initialize(&mut self, platforms: Option<&str>) -> Result<(), XlaBridgeError> {
+        if !self.backends.is_empty() {
+            return Ok(());
+        }
+
+        let requested = platforms.map(|value| {
+            value
+                .split(',')
+                .flat_map(|platform| expand_platform_alias(platform.trim()))
+                .collect::<Vec<_>>()
+        });
+        let candidates: Vec<(String, i32, bool)> = match requested {
+            Some(names) => {
+                let count = names.len();
+                names
+                    .into_iter()
+                    .enumerate()
+                    .map(|(index, name)| (name, (count - index) as i32, false))
+                    .collect()
+            }
+            None => self
+                .registrations
+                .iter()
+                .map(|(name, registration)| {
+                    (
+                        name.clone(),
+                        registration.priority,
+                        registration.fail_quietly,
+                    )
+                })
+                .collect(),
+        };
+        let mut default_priority = -1000;
+
+        for (platform, priority, fail_quietly) in candidates {
+            let Some((_, registration)) = self
+                .registrations
+                .iter()
+                .find(|(name, _)| name == &platform)
+                .map(|(name, registration)| (name, *registration))
+            else {
+                let error = format!("Backend '{platform}' is not registered");
+                if fail_quietly {
+                    self.backend_errors.insert(platform, error);
+                    continue;
+                }
+                return Err(XlaBridgeError::BackendInitialization {
+                    platform,
+                    message: error,
+                });
+            };
+            let Some(factory) = registration.factory else {
+                let error = "Backend has no factory".to_owned();
+                if fail_quietly {
+                    self.backend_errors.insert(platform, error);
+                    continue;
+                }
+                return Err(XlaBridgeError::BackendInitialization {
+                    platform,
+                    message: error,
+                });
+            };
+            let result = factory();
+            match result {
+                Ok(backend) => {
+                    let device_count = match backend.device_count() {
+                        Ok(count) => count,
+                        Err(error) if fail_quietly => {
+                            self.backend_errors.insert(platform, error.to_string());
+                            continue;
+                        }
+                        Err(error) => {
+                            return Err(XlaBridgeError::BackendInitialization {
+                                platform,
+                                message: error.to_string(),
+                            });
+                        }
+                    };
+                    if device_count == 0 {
+                        let error = "Backend provides no devices".to_owned();
+                        if fail_quietly {
+                            self.backend_errors.insert(platform, error);
+                            continue;
+                        }
+                        return Err(XlaBridgeError::BackendInitialization {
+                            platform,
+                            message: error,
+                        });
+                    }
+                    self.backends.insert(platform.clone(), backend);
+                    if priority > default_priority {
+                        self.default_backend = Some(platform);
+                        default_priority = priority;
+                    }
+                }
+                Err(error) if fail_quietly => {
+                    self.backend_errors.insert(platform, error.to_string());
+                }
+                Err(error) => {
+                    return Err(XlaBridgeError::BackendInitialization {
+                        platform,
+                        message: error.to_string(),
+                    });
+                }
+            }
+        }
+
+        self.default_backend
+            .clone()
+            .ok_or(XlaBridgeError::NoDefaultBackend)
+            .map(|_| ())
+    }
+
+    /// Insert an already initialized PJRT backend, preserving registration order.
+    pub fn register_initialized_backend(
+        &mut self,
+        name: impl Into<String>,
+        backend: PjrtBackend,
+        registration: BackendRegistration,
+    ) -> Result<(), XlaBridgeError> {
+        let name = name.into();
+        if self.backends.contains_key(&name) {
+            return Err(XlaBridgeError::BackendAlreadyInitialized(name));
+        }
+        if let Some((_, existing)) = self
+            .registrations
+            .iter_mut()
+            .find(|(registered, _)| registered == &name)
+        {
+            *existing = registration;
+        } else {
+            self.registrations.push((name.clone(), registration));
+        }
+        self.backends.insert(name.clone(), backend);
+        self.backend_errors.remove(&name);
+        if self.default_backend.is_none() {
+            self.default_backend = Some(name);
+        }
+        Ok(())
+    }
+
+    /// Load the source `PJRT_NAMES_AND_LIBRARY_PATHS` entries into this registry.
+    ///
+    /// # Safety
+    /// Each configured library must be a trusted PJRT C API plugin.
+    pub unsafe fn load_pjrt_plugins_from_env(
+        &mut self,
+        input: &str,
+    ) -> Result<Vec<String>, XlaBridgeError> {
+        let mut names = Vec::new();
+        for (name, config) in resolve_pjrt_plugin_configs_from_env(input)? {
+            let backend = unsafe { PjrtBackend::load_config(&config) }.map_err(|error| {
+                XlaBridgeError::BackendInitialization {
+                    platform: name.clone(),
+                    message: error.to_string(),
+                }
+            })?;
+            let experimental = !matches!(name.as_str(), "cuda" | "rocm");
+            self.register_initialized_backend(
+                name.clone(),
+                backend,
+                BackendRegistration::initialized(400, false, experimental),
+            )?;
+            names.push(name);
+        }
+        Ok(names)
+    }
+
+    pub fn backends_are_initialized(&self) -> bool {
+        !self.backends.is_empty()
+    }
+
+    pub fn registered_platforms(&self) -> Vec<String> {
+        self.registrations
+            .iter()
+            .map(|(name, _)| name.clone())
+            .collect()
+    }
+
+    pub fn backend_names(&self) -> Vec<String> {
+        self.backends.keys().cloned().collect()
+    }
+
+    pub fn backend_errors(&self) -> &BTreeMap<String, String> {
+        &self.backend_errors
+    }
+
+    pub fn get_backend(&self, platform: Option<&str>) -> Result<&PjrtBackend, XlaBridgeError> {
+        let platform = match platform {
+            Some(platform) => canonicalize_platform(platform, &self.backend_names())?,
+            None => self
+                .default_backend
+                .clone()
+                .ok_or(XlaBridgeError::NoDefaultBackend)?,
+        };
+        self.backends
+            .get(&platform)
+            .ok_or_else(|| XlaBridgeError::InvalidBackend {
+                platform,
+                available: self.backend_names(),
+            })
+    }
+
+    pub fn default_backend(&self) -> Result<&PjrtBackend, XlaBridgeError> {
+        self.get_backend(None)
+    }
+
+    /// Clear initialized clients while retaining registered factories.
+    pub fn clear_backends(&mut self) {
+        self.backends.clear();
+        self.backend_errors.clear();
+        self.default_backend = None;
+        self.registrations
+            .retain(|(_, registration)| registration.factory.is_some());
+    }
+}
+
 impl PjrtBackend {
     /// Load, pin, initialize, and instantiate a PJRT client from `path`.
     ///
@@ -498,6 +805,11 @@ pub fn process_index(client: &PjrtClient) -> Result<i32, XlaBridgeError> {
     Ok(client.process_index()?)
 }
 
+/// Deprecated source alias for [`process_index`].
+pub fn host_id(client: &PjrtClient) -> Result<i32, XlaBridgeError> {
+    process_index(client)
+}
+
 /// Return the number of process indices represented by `client`.
 pub fn process_count(client: &PjrtClient) -> Result<usize, XlaBridgeError> {
     let mut maximum = None;
@@ -514,6 +826,16 @@ pub fn process_count(client: &PjrtClient) -> Result<usize, XlaBridgeError> {
 /// Return the process indices represented by `client` in ascending order.
 pub fn process_indices(client: &PjrtClient) -> Result<Vec<i32>, XlaBridgeError> {
     Ok((0..process_count(client)? as i32).collect())
+}
+
+/// Deprecated source alias for [`process_count`].
+pub fn host_count(client: &PjrtClient) -> Result<usize, XlaBridgeError> {
+    process_count(client)
+}
+
+/// Deprecated source alias for [`process_indices`].
+pub fn host_ids(client: &PjrtClient) -> Result<Vec<i32>, XlaBridgeError> {
+    process_indices(client)
 }
 
 /// Return devices local to the requested process, preserving client order.
