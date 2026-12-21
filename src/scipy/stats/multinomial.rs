@@ -3,7 +3,9 @@
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::dtypes::DTypeKind;
 use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 
@@ -32,7 +34,27 @@ pub fn logpmf(
     n: &CoreIrValue,
     p: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let dtype = dtype_of(x)?;
+    let x_dtype = dtype_of(x)?;
+    let n_dtype = dtype_of(n)?;
+    let is_integer = |dtype: crate::_src::dtypes::DType| {
+        matches!(
+            dtype.kind(),
+            DTypeKind::SignedInteger | DTypeKind::UnsignedInteger
+        )
+    };
+    if !is_integer(x_dtype) || !is_integer(n_dtype) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "x and n must be of integer type; got x.dtype={}, n.dtype={}",
+                x_dtype.name(),
+                n_dtype.name()
+            ),
+        )));
+    }
+    let p = promote_args_inexact(&[p])?;
+    let p = &p[0];
+    let dtype = dtype_of(p)?;
     let rank = crate::_src::lax::eval::host_shape(x)?.len();
     if rank == 0 {
         return Err(CoreIrError::Source(SourceError::new(
@@ -42,13 +64,15 @@ pub fn logpmf(
     }
     let last_axis = rank as isize - 1;
     let support = jnp::equal(&jnp::sum(x, Some(&[last_axis]), false)?, n)?;
+    let x = jnp::astype(x, dtype)?;
+    let n = jnp::astype(n, dtype)?;
     let one = typed(1.0, dtype)?;
     let logprobs = jnp::add(
-        &special::gammaln(&jnp::add(n, &one)?)?,
+        &special::gammaln(&jnp::add(&n, &one)?)?,
         &jnp::sum(
             &jnp::subtract(
-                &special::xlogy(x, p)?,
-                &special::gammaln(&jnp::add(x, &one)?)?,
+                &special::xlogy(&x, p)?,
+                &special::gammaln(&jnp::add(&x, &one)?)?,
             )?,
             Some(&[last_axis]),
             false,
