@@ -113,6 +113,13 @@ fn accumulator_refs_validate_against_the_tpu_info() {
     assert!(source_error(error)
         .message()
         .contains("product of the major dimensions must be a multiple of 8, but got 15"));
+    let error = space
+        .array(&[usize::MAX, 2, 128], DType::Float32, &info)
+        .unwrap_err();
+    assert_eq!(
+        source_error(error).class(),
+        jax::_src::core::SourceErrorClass::OverflowError
+    );
 }
 
 #[test]
