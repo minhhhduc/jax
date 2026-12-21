@@ -2004,6 +2004,25 @@ fn mosaic_gpu_tiled_layout_validation() {
         check_canonical: true,
     };
     assert!(validate_tiled_layout(&valid).is_ok());
+    assert!(!valid.has_unreduced_dims());
+    assert_eq!(valid.partitioned_warp_dims(), vec![-4]);
+    assert_eq!(valid.partitioned_lane_dims(), vec![-2]);
+    assert_eq!(valid.replication_factor().unwrap(), 1);
+    assert_eq!(valid.find_dim_in_tiling(-1).unwrap(), (-1, 1));
+    assert_eq!(valid.find_dim_in_tiling(-3).unwrap(), (-2, 1));
+    assert!(valid.find_dim_in_tiling(0).is_err());
+
+    let replicated = TiledLayoutSpec {
+        warp_dims: vec![LayoutDim::Replicated(2)],
+        lane_dims: vec![LayoutDim::Replicated(16)],
+        ..valid.clone()
+    };
+    assert_eq!(replicated.replication_factor().unwrap(), 32);
+    assert!(TiledLayoutSpec {
+        unreduced_operation: Some("max".to_owned()),
+        ..valid.clone()
+    }
+    .has_unreduced_dims());
 
     let empty = TiledLayoutSpec {
         tiling: Tiling::new(vec![]).unwrap(),
