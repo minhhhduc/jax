@@ -15,7 +15,13 @@ fn deepened_math_batch_works() {
     assert!(TransferRequest::new(TransferDirection::DeviceToDevice, 64, 0, 1).is_ok());
     assert!(TransferRequest::new(TransferDirection::DeviceToDevice, 64, 0, 0).is_err());
 
-    assert_eq!(PallasCallOptions::default().with_grid(vec![2, 3, 4]).total_programs(), 24);
+    assert_eq!(
+        PallasCallOptions::default()
+            .with_grid(vec![2, 3, 4])
+            .total_programs()
+            .unwrap(),
+        24
+    );
     assert!(TritonCompilerParams::new(4, 2).validate().is_ok());
     assert!(TritonCompilerParams::new(3, 2).validate().is_err());
     assert!(FusionOptions::new(true).allow_reorder);
