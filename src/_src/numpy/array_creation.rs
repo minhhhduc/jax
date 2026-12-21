@@ -26,6 +26,9 @@ pub fn full(shape: &[usize], value: HostScalar) -> Result<CoreIrValue, CoreIrErr
 }
 
 pub fn arange(start: f32, stop: f32, step: f32) -> Result<CoreIrValue, CoreIrError> {
+    if !start.is_finite() || !stop.is_finite() || !step.is_finite() {
+        return Err(shape_error("arange arguments must be finite"));
+    }
     if step == 0.0 {
         return Err(shape_error("arange step must not be zero"));
     }
