@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use jax::_src::core::CoreIrValue;
 use jax::_src::host_array::{HostArray, HostStorage};
-use jax::_src::numpy::lax_numpy::{concatenate, expand_dims, reshape, squeeze, stack};
+use jax::_src::numpy::lax_numpy::{concatenate, expand_dims, reshape, squeeze, stack, transpose};
 
 fn f64_arr(shape: &[usize], data: Vec<f64>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|d| *d as isize).collect();
@@ -36,4 +36,14 @@ fn reshape_expand_squeeze_concat_and_stack() {
 
     let st = stack(&[a, b], 0).unwrap();
     assert_eq!(data_f64(&st), vec![1.0, 2.0, 3.0, 4.0]);
+}
+
+#[test]
+fn lax_numpy_shape_contracts_reject_duplicate_axes_and_incompatible_concat() {
+    let matrix = f64_arr(&[2, 2], vec![1.0, 2.0, 3.0, 4.0]);
+    assert!(transpose(&matrix, Some(&[0, 0])).is_err());
+    assert!(squeeze(&matrix, Some(&[0, 0])).is_err());
+
+    let other = f64_arr(&[2, 3], vec![0.0; 6]);
+    assert!(concatenate(&[matrix, other], 0).is_err());
 }
