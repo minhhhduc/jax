@@ -2,6 +2,22 @@
 
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 
+/// Names exported by the baseline `jax.ops` facade.
+pub const OPS_PUBLIC_EXPORTS: &[&str] = &[
+    "segment_sum",
+    "segment_prod",
+    "segment_min",
+    "segment_max",
+];
+
+pub fn has_ops_export(name: &str) -> bool {
+    OPS_PUBLIC_EXPORTS.contains(&name)
+}
+
+pub fn native_boundary(operation: &'static str) -> CoreIrError {
+    CoreIrError::UnsupportedProvider { operation }
+}
+
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }

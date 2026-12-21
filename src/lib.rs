@@ -24,6 +24,22 @@ pub mod flatten_util;
 pub mod image;
 pub mod interpreters;
 pub mod lax;
+pub mod lib {
+    use crate::_src::core::CoreIrError;
+
+    /// Source `jax.lib.__version__`.
+    pub const __version__: &str = crate::version::VERSION;
+
+    pub const LIB_PUBLIC_EXPORTS: &[&str] = &["__version__"];
+
+    pub fn has_lib_export(name: &str) -> bool {
+        LIB_PUBLIC_EXPORTS.contains(&name)
+    }
+
+    pub fn native_boundary(operation: &'static str) -> CoreIrError {
+        CoreIrError::UnsupportedProvider { operation }
+    }
+}
 pub mod macros;
 pub mod monitoring;
 pub mod nn;

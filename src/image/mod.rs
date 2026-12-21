@@ -2,6 +2,17 @@
 
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 
+/// Names exported by the baseline `jax.image` facade.
+pub const IMAGE_PUBLIC_EXPORTS: &[&str] = &["resize", "ResizeMethod", "scale_and_translate"];
+
+pub fn has_image_export(name: &str) -> bool {
+    IMAGE_PUBLIC_EXPORTS.contains(&name)
+}
+
+pub fn native_boundary(operation: &'static str) -> CoreIrError {
+    CoreIrError::UnsupportedProvider { operation }
+}
+
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
