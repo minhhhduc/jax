@@ -31,6 +31,67 @@ use crate::_src::host_array::{HostArray, HostStorage};
 
 use threefry2x32 as fry;
 
+/// Names exported by the baseline `jax.random` facade.
+pub const RANDOM_PUBLIC_EXPORTS: &[&str] = &[
+    "Key",
+    "PRNGKey",
+    "ball",
+    "bernoulli",
+    "binomial",
+    "beta",
+    "bits",
+    "categorical",
+    "cauchy",
+    "chisquare",
+    "choice",
+    "clone",
+    "dirichlet",
+    "double_sided_maxwell",
+    "exponential",
+    "f",
+    "fold_in",
+    "gamma",
+    "generalized_normal",
+    "geometric",
+    "gumbel",
+    "key",
+    "key_data",
+    "key_dtype",
+    "key_impl",
+    "laplace",
+    "logistic",
+    "loggamma",
+    "lognormal",
+    "maxwell",
+    "multinomial",
+    "multivariate_normal",
+    "normal",
+    "orthogonal",
+    "pareto",
+    "permutation",
+    "poisson",
+    "rademacher",
+    "randint",
+    "random_gamma_p",
+    "rayleigh",
+    "split",
+    "t",
+    "triangular",
+    "truncated_normal",
+    "uniform",
+    "wald",
+    "weibull_min",
+    "wrap_key_data",
+];
+
+pub fn has_random_export(name: &str) -> bool {
+    RANDOM_PUBLIC_EXPORTS.contains(&name)
+}
+
+pub fn native_boundary(operation: &'static str) -> CoreIrError {
+    CoreIrError::UnsupportedProvider { operation }
+}
+
 /// Physical shape of a single threefry key (`PRNGImpl.key_shape`).
 pub const KEY_SHAPE: [usize; 1] = [2];
 /// Implementation name (`PRNGImpl.name`).
