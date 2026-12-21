@@ -1,5 +1,6 @@
 use std::collections::BTreeMap;
 
+use jax::_src::array::Array;
 use jax::_src::avals::F32;
 use jax::_src::basearray::BaseArray;
 use jax::_src::cloud_tpu_init::{
@@ -8,7 +9,7 @@ use jax::_src::cloud_tpu_init::{
 };
 use jax::_src::earray::EArray;
 use jax::_src::lazy_loader::LazyModuleSpec;
-use jax::_src::tpu_info::{chip_version_from_device_kind, ChipVersion};
+use jax::_src::tpu_info::{ChipVersion, chip_version_from_device_kind};
 use jax::_src::xla_metadata::{clear_xla_metadata, current_xla_metadata, set_xla_metadata};
 
 #[test]
@@ -42,7 +43,11 @@ fn core_helpers_behave_as_expected() {
         updates.insert("k".to_owned(), Some("v".to_owned()));
         let _g = set_xla_metadata(updates);
         assert_eq!(
-            current_xla_metadata().unwrap().val().get("k").map(String::as_str),
+            current_xla_metadata()
+                .unwrap()
+                .val()
+                .get("k")
+                .map(String::as_str),
             Some("v")
         );
         {
@@ -50,7 +55,11 @@ fn core_helpers_behave_as_expected() {
             assert!(current_xla_metadata().is_none());
         }
         assert_eq!(
-            current_xla_metadata().unwrap().val().get("k").map(String::as_str),
+            current_xla_metadata()
+                .unwrap()
+                .val()
+                .get("k")
+                .map(String::as_str),
             Some("v")
         );
     }
@@ -65,6 +74,20 @@ fn earray_frontend_contract_exposes_aval_and_storage_metadata() {
     assert_eq!(ea.itemsize().unwrap(), 4);
     assert_eq!(ea.data().len(), 6);
     assert_eq!(ea.copy(), ea);
+}
+
+#[test]
+fn basearray_contract_exposes_common_array_metadata() {
+    let array = Array::from_host(
+        jax::_src::host_array::HostArray::from_vec_f32(vec![1.0, 2.0, 3.0, 4.0])
+            .reshape(&[2, 2])
+            .unwrap(),
+    );
+    let view: &dyn BaseArray = &array;
+    assert_eq!(view.dtype(), F32);
+    assert_eq!(view.shape(), &[2, 2]);
+    assert_eq!(view.ndim(), 2);
+    assert_eq!(view.size(), 4);
 }
 
 #[test]

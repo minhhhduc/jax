@@ -19,3 +19,13 @@ pub trait BaseArray {
         self.shape().iter().product()
     }
 }
+
+impl BaseArray for Array {
+    fn dtype(&self) -> AvalDType {
+        AvalDType::new(self.dtype())
+    }
+
+    fn shape(&self) -> &[usize] {
+        self.shape()
+    }
+}
