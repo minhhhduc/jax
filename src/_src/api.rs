@@ -113,9 +113,32 @@ pub fn local_device_count(backend: &PjrtBackend) -> Result<usize, XlaBridgeError
     xla_bridge::local_device_count(&backend.client)
 }
 
+/// Return the number of processes represented by `backend`.
+pub fn process_count(backend: &PjrtBackend) -> Result<usize, XlaBridgeError> {
+    xla_bridge::process_count(&backend.client)
+}
+
+/// Return all process indices represented by `backend`.
+pub fn process_indices(backend: &PjrtBackend) -> Result<Vec<i32>, XlaBridgeError> {
+    xla_bridge::process_indices(&backend.client)
+}
+
+/// Return devices local to the requested process, defaulting to this process.
+pub fn local_devices_for_process(
+    backend: &PjrtBackend,
+    process_index: Option<i32>,
+) -> Result<Vec<PjrtDevice>, XlaBridgeError> {
+    xla_bridge::local_devices_for_process(&backend.client, process_index)
+}
+
 /// Return the process index reported by `backend`.
 pub fn process_index(backend: &PjrtBackend) -> Result<i32, XlaBridgeError> {
     xla_bridge::process_index(&backend.client)
+}
+
+/// Return the validated PJRT C API version advertised by `backend`.
+pub fn backend_pjrt_c_api_version(backend: &PjrtBackend) -> (i32, i32) {
+    backend.pjrt_c_api_version()
 }
 
 /// Return the canonical platform name reported by `backend` (e.g. `"cpu"`).
