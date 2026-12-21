@@ -4,7 +4,8 @@ use jax::_src::mesh::{Mesh, MeshDevice, MeshDevices};
 use jax::_src::partition_spec::{PartitionInput, PartitionSpec};
 use jax::_src::sharding::{NamedSharding, Sharding, SingleDeviceSharding};
 use jax::_src::sharding_impls::{
-    _slice_as_tuple, explode_superdims, strides_for_sizes, unflatten_array, unflatten_superdims,
+    _slice_as_tuple, explode_superdims, is_unspecified, strides_for_sizes, unflatten_array,
+    unflatten_superdims, UNSPECIFIED,
 };
 use num_bigint::BigInt;
 
@@ -236,4 +237,11 @@ fn sharding_impls_host_assignment_contracts_round_trip() {
     );
     assert_eq!(_slice_as_tuple(Some(1), Some(4), None).unwrap(), (Some(1), Some(4)));
     assert!(_slice_as_tuple(Some(1), Some(4), Some(2)).is_err());
+}
+
+#[test]
+fn sharding_unspecified_helper_recognizes_none_and_sentinel() {
+    assert!(is_unspecified::<u8>(None));
+    assert!(is_unspecified(Some(&UNSPECIFIED)));
+    assert!(!is_unspecified(Some(&7_u8)));
 }
