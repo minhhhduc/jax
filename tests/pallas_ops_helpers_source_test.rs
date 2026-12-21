@@ -2242,6 +2242,16 @@ fn mosaic_gpu_tiled_layout_validation() {
     unchecked.check_canonical = false;
     assert!(validate_tiled_layout(&unchecked).is_ok());
 
+    let local_reduction = valid.reduce(&[0], true, Some("add")).unwrap();
+    assert!(local_reduction.has_unreduced_dims());
+    assert!(local_reduction
+        .reduce(&[0], false, None)
+        .unwrap()
+        .unreduced_operation
+        .is_none());
+    assert!(valid.reduce(&[0], true, None).is_err());
+    assert!(valid.subdivide_tile(-2, vec![64, 2]).is_ok());
+
     // Tiling helpers.
     assert_eq!(
         Tiling::new(vec![vec![8, 8], vec![8, 8]]).unwrap().canonicalize().unwrap(),
