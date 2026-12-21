@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use num_bigint::BigInt;
 
+use crate::_src::clusters::cloud_tpu_cluster::TpuMetadataProvider;
 use crate::_src::logging_config::{self, LogLevel};
 
 /// The source class-registration order after `clusters/__init__.py` imports
@@ -30,6 +31,12 @@ pub enum CloudTpuStatus {
 /// Environment/context seam used by cluster providers.
 pub trait ClusterContext {
     fn env(&self, name: &str) -> Option<String>;
+
+    /// Optional metadata/file seam used by the Cloud TPU providers.  The
+    /// default context deliberately has no HTTP, DNS, or filesystem adapter.
+    fn tpu_metadata_provider(&self) -> Option<&dyn TpuMetadataProvider> {
+        None
+    }
 
     fn cloud_tpu_status(&self) -> CloudTpuStatus {
         CloudTpuStatus::Unknown
@@ -296,14 +303,8 @@ pub fn default_cluster_registry() -> ClusterRegistry {
         name: "tpu",
         source_class_name: "BaseTpuCluster",
     });
-    registry.register(UnsupportedClusterEnv {
-        name: "gcetpu",
-        source_class_name: "GceTpuCluster",
-    });
-    registry.register(UnsupportedClusterEnv {
-        name: "gketpu",
-        source_class_name: "GkeTpuCluster",
-    });
+    registry.register(crate::_src::clusters::cloud_tpu_cluster::GceTpuCluster);
+    registry.register(crate::_src::clusters::cloud_tpu_cluster::GkeTpuCluster);
     registry.register(UnsupportedClusterEnv {
         name: "",
         source_class_name: "K8sCluster",

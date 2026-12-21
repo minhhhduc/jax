@@ -76,7 +76,7 @@ impl ClusterEnv for FakeProvider {
 }
 
 #[test]
-fn default_registry_keeps_source_import_order_and_explicit_unsupported_entries() {
+fn default_registry_keeps_source_import_order_and_provider_names() {
     assert_eq!(
         DEFAULT_CLUSTER_IMPORT_ORDER,
         &["ompi", "slurm", "mpi4py", "tpu", "gcetpu", "gketpu", ""]
@@ -109,18 +109,20 @@ fn default_registry_keeps_source_class_names_separate_from_provider_keys() {
 }
 
 #[test]
-fn source_provider_names_remain_explicitly_unavailable() {
+fn source_provider_names_include_cloud_tpu_providers() {
     let registry = default_cluster_registry();
-    for method in ["gcetpu", "gketpu", ""] {
-        let error = registry
+    assert!(
+        registry
             .providers()
             .iter()
-            .find(|provider| provider.name() == method)
-            .unwrap()
-            .get_process_id(&MapContext::new(CloudTpuStatus::Unknown))
-            .unwrap_err();
-        assert_eq!(error, ClusterError::UnsupportedProvider { name: method });
-    }
+            .any(|provider| provider.name() == "gcetpu")
+    );
+    assert!(
+        registry
+            .providers()
+            .iter()
+            .any(|provider| provider.name() == "gketpu")
+    );
 }
 
 #[test]
