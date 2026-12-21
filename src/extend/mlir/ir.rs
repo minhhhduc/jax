@@ -13,6 +13,10 @@ impl MlirModule {
         }
         Ok(Self { text })
     }
+
+    pub fn as_str(&self) -> &str {
+        &self.text
+    }
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]

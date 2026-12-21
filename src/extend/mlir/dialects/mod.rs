@@ -12,3 +12,22 @@ pub mod sdy;
 pub mod sparse_tensor;
 pub mod stablehlo;
 pub mod vector;
+
+pub const DIALECTS: &[&str] = &[
+    "arith",
+    "builtin",
+    "chlo",
+    "func",
+    "math",
+    "memref",
+    "mpmd",
+    "scf",
+    "sdy",
+    "sparse_tensor",
+    "stablehlo",
+    "vector",
+];
+
+pub fn has_dialect(name: &str) -> bool {
+    DIALECTS.contains(&name)
+}
