@@ -308,9 +308,6 @@ pub fn execute_compiled(
     args: &[&Array],
     execute_device: Option<&PjrtDevice>,
 ) -> Result<Vec<Array>, CoreIrError> {
-    let executable = loaded.get_executable().map_err(exec_err)?;
-    let num_outputs = executable.num_outputs().map_err(exec_err)?;
-
     let mut arg_ptrs: Vec<*mut PJRT_Buffer> = Vec::with_capacity(args.len());
     for arg in args {
         let buffer = arg.as_buffer().ok_or_else(|| {
@@ -325,22 +322,19 @@ pub fn execute_compiled(
     // and counts mean "default / none".
     let mut options: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
     options.struct_size = PJRT_EXECUTE_OPTIONS_SIZE;
-    let mut output_lists = vec![vec![ptr::null_mut(); num_outputs]];
-    let mut complete_events = [ptr::null_mut()];
     let device_ptr = execute_device.map_or(ptr::null_mut(), PjrtDevice::as_ptr);
 
-    // SAFETY: `argument_lists`, `output_lists`, `options`, and `complete_events`
-    // remain valid for the duration of the synchronous call.
+    // SAFETY: `argument_lists`, `options`, and the device pointer remain valid
+    // for the synchronous call. The existing PJRT binding owns output/event
+    // allocation and validates the returned native matrix before wrapping it.
     let result = unsafe {
         loaded
-            .execute_raw(
+            .execute_with_outputs_raw(
                 &mut options,
                 argument_lists.as_ptr(),
                 1,
                 arg_ptrs.len(),
-                num_outputs,
-                &mut output_lists,
-                Some(&mut complete_events),
+                true,
                 device_ptr,
             )
             .map_err(exec_err)?
@@ -350,7 +344,7 @@ pub fn execute_compiled(
             .await_ready()
             .map_err(|e| runtime_error(format!("PJRT event error: {e}")))?;
     }
-    let mut out = Vec::with_capacity(num_outputs);
+    let mut out = Vec::new();
     for buffers in result.outputs {
         for buffer in buffers {
             out.push(Array::from_buffer(buffer)?);
