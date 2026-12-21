@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 
 fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
@@ -27,9 +28,10 @@ pub fn logpdf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let dtype = crate::_src::lax::eval::value_as_host_array(x)?.dtype();
-    let z = jnp::divide(&jnp::subtract(x, loc)?, scale)?;
-    let log_probs = jnp::negative(&jnp::log(scale)?)?;
+    let promoted = promote_args_inexact(&[x, loc, scale])?;
+    let dtype = crate::_src::lax::eval::value_as_host_array(&promoted[0])?.dtype();
+    let z = jnp::divide(&jnp::subtract(&promoted[0], &promoted[1])?, &promoted[2])?;
+    let log_probs = jnp::negative(&jnp::log(&promoted[2])?)?;
     let outside = jnp::logical_or(
         &jnp::less(&z, &typed(0.0, dtype)?)?,
         &jnp::greater(&z, &typed(1.0, dtype)?)?,
@@ -58,8 +60,9 @@ pub fn cdf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let dtype = crate::_src::lax::eval::value_as_host_array(x)?.dtype();
-    let z = jnp::divide(&jnp::subtract(x, loc)?, scale)?;
+    let promoted = promote_args_inexact(&[x, loc, scale])?;
+    let dtype = crate::_src::lax::eval::value_as_host_array(&promoted[0])?.dtype();
+    let z = jnp::divide(&jnp::subtract(&promoted[0], &promoted[1])?, &promoted[2])?;
     jnp::clip(&z, Some(&typed(0.0, dtype)?), Some(&typed(1.0, dtype)?))
 }
 
@@ -69,14 +72,15 @@ pub fn ppf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let dtype = crate::_src::lax::eval::value_as_host_array(q)?.dtype();
+    let promoted = promote_args_inexact(&[q, loc, scale])?;
+    let dtype = crate::_src::lax::eval::value_as_host_array(&promoted[0])?.dtype();
     let zero = typed(0.0, dtype)?;
     let one = typed(1.0, dtype)?;
     let invalid = jnp::logical_or(
-        &jnp::logical_or(&jnp::isnan(q)?, &jnp::less(q, &zero)?)?,
-        &jnp::greater(q, &one)?,
+        &jnp::logical_or(&jnp::isnan(&promoted[0])?, &jnp::less(&promoted[0], &zero)?)?,
+        &jnp::greater(&promoted[0], &one)?,
     )?;
-    let result = jnp::add(loc, &jnp::multiply(scale, q)?)?;
+    let result = jnp::add(&promoted[1], &jnp::multiply(&promoted[2], &promoted[0])?)?;
     let nan = typed(f32::NAN, dtype)?;
     jnp::where_(&invalid, &nan, &result)
 }
