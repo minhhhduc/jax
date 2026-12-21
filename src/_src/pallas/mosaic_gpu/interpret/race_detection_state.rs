@@ -42,7 +42,12 @@ impl GPURaceDetectionState {
         self.lock.lock().unwrap().races_found
     }
 
-    pub fn tag_ref_union_member(&self, key: impl Into<String>, union: impl Into<String>, alias_group: usize) {
+    pub fn tag_ref_union_member(
+        &self,
+        key: impl Into<String>,
+        union: impl Into<String>,
+        alias_group: usize,
+    ) {
         self.lock
             .lock()
             .unwrap()
