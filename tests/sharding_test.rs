@@ -1,7 +1,11 @@
 use std::collections::BTreeSet;
 
 use jax::_src::mesh::{Mesh, MeshDevice, MeshDevices};
-use jax::_src::partition_spec::{PartitionInput, PartitionSpec};
+use jax::_src::named_sharding::{
+    flatten_spec, flatten_spec_no_none, get_array_mapping, get_non_one_sized_mesh_spec,
+    get_replicated_axes, remove_size_one_mesh_axis_from_spec, strip_trailing_nones,
+};
+use jax::_src::partition_spec::{Partition, PartitionInput, PartitionSpec};
 use jax::_src::sharding::{NamedSharding, Sharding, SingleDeviceSharding};
 use jax::_src::sharding_impls::{
     _slice_as_tuple, UNSPECIFIED, explode_superdims, is_unspecified, strides_for_sizes,
@@ -275,4 +279,39 @@ fn sharding_unspecified_helper_recognizes_none_and_sentinel() {
     assert!(is_unspecified::<u8>(None));
     assert!(is_unspecified(Some(&UNSPECIFIED)));
     assert!(!is_unspecified(Some(&7_u8)));
+}
+
+#[test]
+fn named_sharding_helper_contracts_preserve_partition_metadata() {
+    let mesh = Mesh::new(
+        MeshDevices::new(
+            vec![1, 2],
+            vec![FakeDevice { id: 0, local: true }, FakeDevice { id: 1, local: true }],
+        )
+        .unwrap(),
+        vec!["x".to_owned(), "y".to_owned()],
+        None,
+    )
+    .unwrap();
+    let spec = PartitionSpec::new(
+        vec![
+            PartitionInput::Axes(vec!["x".to_owned(), "y".to_owned()]),
+            PartitionInput::None,
+        ],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        None,
+    )
+    .unwrap();
+    assert_eq!(strip_trailing_nones(&spec).len(), 1);
+    assert_eq!(flatten_spec(&spec).len(), 3);
+    assert_eq!(flatten_spec_no_none(&spec).len(), 2);
+    assert_eq!(get_array_mapping(&spec).get("x"), Some(&0));
+    assert!(get_replicated_axes(&spec, &mesh).is_empty());
+
+    let reduced = remove_size_one_mesh_axis_from_spec(&spec, &mesh).unwrap();
+    assert_eq!(reduced.partitions(), &[Partition::Axis("y".to_owned()), Partition::None]);
+    let (filtered_mesh, filtered_spec) = get_non_one_sized_mesh_spec(&mesh, &spec).unwrap();
+    assert_eq!(filtered_mesh.axis_names(), &["y"]);
+    assert_eq!(filtered_spec.partitions(), reduced.partitions());
 }
