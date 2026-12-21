@@ -34,6 +34,16 @@ fn vq_matches_upstream_example() {
     }
 
     assert!(vq::vq(&arr(&[2], vec![1.0, 2.0]), &cb).is_err());
+
+    let (unchecked_codes, unchecked_distances) = vq::vq_with_options(&obs, &cb, false).unwrap();
+    let unchecked_codes_h = (&*unchecked_codes as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .unwrap();
+    let unchecked_distances_h = (&*unchecked_distances as &dyn Any)
+        .downcast_ref::<HostArray>()
+        .unwrap();
+    assert_eq!(unchecked_codes_h.storage(), &HostStorage::I32(vec![0, 3]));
+    assert_eq!(unchecked_distances_h.shape(), &[2]);
 }
 
 #[test]

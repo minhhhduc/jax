@@ -5,7 +5,7 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{
-    HostArray, HostStorage, Num, num_to_f64, nums_to_storage, numpy_promote, storage_to_nums,
+    HostArray, HostStorage, Num, num_to_f64, numpy_promote, nums_to_storage, storage_to_nums,
 };
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
@@ -30,6 +30,15 @@ fn to_f64_vec(array: &HostArray) -> Vec<f64> {
 pub fn vq(
     obs: &CoreIrValue,
     code_book: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    vq_with_options(obs, code_book, true)
+}
+
+/// Source-compatible `check_finite` option; JAX intentionally ignores it.
+pub fn vq_with_options(
+    obs: &CoreIrValue,
+    code_book: &CoreIrValue,
+    _check_finite: bool,
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
     let obs_host = host(obs)?;
     let cb_host = host(code_book)?;
@@ -80,8 +89,8 @@ pub fn vq(
         dists.push(Num::F(best_dist));
     }
 
-    let promoted = numpy_promote(obs_host.dtype(), cb_host.dtype())
-        .map_err(|e| value_error(e.to_string()))?;
+    let promoted =
+        numpy_promote(obs_host.dtype(), cb_host.dtype()).map_err(|e| value_error(e.to_string()))?;
     let dist_dtype = if matches!(promoted, DType::Float64) {
         DType::Float64
     } else {
