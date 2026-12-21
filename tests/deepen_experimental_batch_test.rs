@@ -10,6 +10,7 @@ fn roofline_bound_and_time_estimate() {
     let r = RooflineResult {
         flops: 1000,
         unshared_hbm_bytes: 500,
+        ..Default::default()
     };
     assert!((r.arithmetic_intensity() - 2.0).abs() < 1e-12);
     assert!(r.is_memory_bound(1000.0, 100.0)); // ridge = 10 > 2
