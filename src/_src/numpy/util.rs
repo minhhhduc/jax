@@ -21,6 +21,35 @@ pub fn shape_size(shape: &[usize]) -> usize {
     shape.iter().product()
 }
 
+/// Computes a NumPy-compatible broadcast shape for a sequence of shapes.
+pub fn broadcast_shapes(shapes: &[&[usize]]) -> Result<Vec<usize>, CoreIrError> {
+    let Some(first) = shapes.first() else {
+        return Ok(Vec::new());
+    };
+    let mut result = first.to_vec();
+    for shape in &shapes[1..] {
+        result = crate::_src::host_array::broadcast_shapes(&result, shape).map_err(|error| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                error.to_string(),
+            ))
+        })?;
+    }
+    Ok(result)
+}
+
+/// Computes a shape size without allowing `usize` overflow.
+pub fn checked_shape_size(shape: &[usize]) -> Result<usize, CoreIrError> {
+    shape.iter().try_fold(1usize, |size, &dimension| {
+        size.checked_mul(dimension).ok_or_else(|| {
+            CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!("shape size overflows usize: {shape:?}"),
+            ))
+        })
+    })
+}
+
 /// Exact upstream `_rank_promotion_warning_or_error` message for `raise` mode.
 pub fn rank_promotion_error(fun_name: &str, shapes: &[&[usize]]) -> CoreIrError {
     let joined = shapes
