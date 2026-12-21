@@ -5,6 +5,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 
 use crate::_src::core::{SourceError, SourceErrorClass};
+use crate::_src::partition_spec::{Partition, PartitionSpec};
 
 pub use crate::_src::sharding::{NamedSharding, Sharding, SingleDeviceSharding};
 
@@ -19,6 +20,56 @@ pub const UNSPECIFIED: UnspecifiedValue = UnspecifiedValue;
 pub fn is_unspecified<T: Any>(sharding: Option<&T>) -> bool {
     sharding.is_none()
         || sharding.is_some_and(|value| (value as &dyn Any).is::<UnspecifiedValue>())
+}
+
+/// Validate a `PartitionSpec` leaf using the source `prepare_axis_resources`
+/// contract before it enters a jit/pjit boundary.
+pub fn validate_partition_spec_resources(
+    spec: &PartitionSpec,
+    arg_name: &str,
+    allow_unconstrained_dims: bool,
+) -> Result<(), SourceError> {
+    if !allow_unconstrained_dims
+        && spec
+            .partitions()
+            .iter()
+            .any(|partition| matches!(partition, Partition::Unconstrained))
+    {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "Unconstrained dims are not allowed when passed to {arg_name}: {}",
+                spec.repr()
+            ),
+        ));
+    }
+
+    let mut counts = BTreeMap::<String, usize>::new();
+    let mut record_axis = |axis: &str| {
+        *counts.entry(axis.to_owned()).or_default() += 1;
+    };
+    for partition in spec.partitions() {
+        match partition {
+            Partition::None | Partition::Unconstrained => {}
+            Partition::Axis(axis) => record_axis(axis),
+            Partition::Axes(axes) => axes.iter().for_each(|axis| record_axis(axis)),
+        }
+    }
+    let duplicate_axes = counts
+        .iter()
+        .filter_map(|(axis, count)| (*count > 1).then_some(axis.clone()))
+        .collect::<Vec<_>>();
+    if !duplicate_axes.is_empty() {
+        return Err(SourceError::new(
+            SourceErrorClass::Exception,
+            format!(
+                "A single {arg_name} specification can map every mesh axis to at most one positional dimension, but {} has duplicate entries for {}",
+                spec.repr(),
+                duplicate_axes.join(", ")
+            ),
+        ));
+    }
+    Ok(())
 }
 
 fn unsupported_sharding_conversion() -> SourceError {
