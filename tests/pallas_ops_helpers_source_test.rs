@@ -67,6 +67,9 @@ fn megablox_common_and_prng_utils() {
 
 #[test]
 fn mosaic_gpu_tcgen05_mma_utils_and_wgmma() {
+    use jax::experimental::mosaic::gpu::mma::{
+        ptx_dtype_str, validate_mma_dtype_contract, validate_mma_shape_contract,
+    };
     use jax::experimental::mosaic::gpu::mma_utils::{
         encode_addr, encode_descriptor_constant, tiled_memref_shape, Dim, SmemDescriptor,
     };
@@ -197,6 +200,22 @@ fn mosaic_gpu_tcgen05_mma_utils_and_wgmma() {
         Some(false),
     )
     .is_err());
+    assert_eq!(
+        validate_mma_shape_contract(&[128, 64], &[64, 32], &[128, 32]).unwrap(),
+        (128, 32, 64)
+    );
+    assert!(validate_mma_shape_contract(&[128, 64], &[32, 32], &[128, 32]).is_err());
+    assert!(
+        validate_mma_dtype_contract(DType::Float16, DType::Float16, DType::Float32, None).is_ok()
+    );
+    assert!(
+        validate_mma_dtype_contract(DType::Int8, DType::Int8, DType::Int32, Some(true)).is_ok()
+    );
+    assert!(
+        validate_mma_dtype_contract(DType::Int8, DType::Int8, DType::Int32, Some(false)).is_err()
+    );
+    assert_eq!(ptx_dtype_str(DType::Int8, Some(true)).unwrap(), "s8");
+    assert!(ptx_dtype_str(DType::Int8, None).is_err());
 }
 
 #[test]
