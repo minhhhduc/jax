@@ -359,7 +359,9 @@ fn mosaic_gpu_constraints_expression_contracts() {
 #[test]
 fn tiling_flash_blocks_and_tuned_sizes() {
     use jax::experimental::mosaic::gpu::fragmented_array::Tiling;
-    use jax::experimental::pallas::ops::tpu::flash_attention::{BlockSizes, NUM_LANES, NUM_SUBLANES};
+    use jax::experimental::pallas::ops::tpu::flash_attention::{
+        validate_attention_contract, verify_block, BlockSizes, NUM_LANES, NUM_SUBLANES,
+    };
     use jax::experimental::pallas::ops::tpu::ragged_paged_attention::tuned_block_sizes::{
         get_min_page_size, get_tuned_block_sizes, lookup_tpu_v6, next_power_of_2, simplify_key,
         TunedBlockKey, MAX_PAGES_PER_SEQ,
@@ -388,6 +390,35 @@ fn tiling_flash_blocks_and_tuned_sizes() {
     };
     assert!(bs.validate().is_ok());
     assert!(!bs.has_backward_blocks());
+    assert!(BlockSizes::get_default(1, 8, 128, 128, 64)
+        .validate()
+        .is_ok());
+    let default = BlockSizes::get_default(1, 8, 128, 128, 64);
+    assert_eq!(default.block_b, 1);
+    assert!(default.has_backward_blocks());
+    assert_eq!(
+        validate_attention_contract(
+            &[2, 8, 128, 64],
+            &[2, 8, 256, 64],
+            &[2, 8, 256, 64],
+            Some(&[2, 8, 128, 256]),
+            Some(&[2, 128]),
+            Some(&[2, 256]),
+        )
+        .unwrap(),
+        (2, 8, 128, 256, 64)
+    );
+    assert!(validate_attention_contract(
+        &[2, 8, 128, 64],
+        &[3, 8, 256, 64],
+        &[2, 8, 256, 64],
+        None,
+        None,
+        None,
+    )
+    .is_err());
+    assert!(verify_block("block_k", "k", 32, 128, true).is_ok());
+    assert!(verify_block("block_k", "k", 30, 128, true).is_err());
 
     assert_eq!(MAX_PAGES_PER_SEQ, 16);
     assert_eq!(

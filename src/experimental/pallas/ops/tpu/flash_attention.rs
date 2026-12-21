@@ -17,7 +17,9 @@ fn verify_major_minor(
     if minor > major {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
-            format!("{prefix}{suffix}={minor} should be smaller than {prefix}_major{suffix}={major}"),
+            format!(
+                "{prefix}{suffix}={minor} should be smaller than {prefix}_major{suffix}={major}"
+            ),
         )));
     }
     if minor == 0 || !major.is_multiple_of(minor) {
@@ -46,6 +48,29 @@ pub struct BlockSizes {
 }
 
 impl BlockSizes {
+    /// Source `BlockSizes.get_default`.
+    pub const fn get_default(
+        _batch_size: usize,
+        _num_heads: usize,
+        _q_seq_len: usize,
+        _kv_len: usize,
+        _d_model: usize,
+    ) -> Self {
+        Self {
+            block_q: 128,
+            block_k_major: 128,
+            block_k: 128,
+            block_b: 1,
+            block_q_major_dkv: Some(128),
+            block_k_major_dkv: Some(128),
+            block_k_dkv: Some(128),
+            block_q_dkv: Some(128),
+            block_k_major_dq: Some(128),
+            block_k_dq: Some(128),
+            block_q_dq: Some(128),
+        }
+    }
+
     pub fn validate(&self) -> Result<(), CoreIrError> {
         verify_major_minor("block_k", "", self.block_k_major, self.block_k)?;
         if let (Some(maj), Some(min)) = (self.block_q_major_dkv, self.block_q_dkv) {
@@ -69,4 +94,107 @@ impl BlockSizes {
             && self.block_k_dq.is_some()
             && self.block_q_dq.is_some()
     }
+}
+
+/// Validate the public Q/K/V, bias, and segment-id shape contract before the
+/// native flash-attention launcher is selected.
+pub fn validate_attention_contract(
+    q_shape: &[usize],
+    k_shape: &[usize],
+    v_shape: &[usize],
+    bias_shape: Option<&[usize]>,
+    q_segment_shape: Option<&[usize]>,
+    kv_segment_shape: Option<&[usize]>,
+) -> Result<(usize, usize, usize, usize, usize), CoreIrError> {
+    let [batch_size, num_heads, q_seq_len, d_model] = q_shape else {
+        return Err(value_error(format!(
+            "Expected rank-4 Q shape, got {q_shape:?}"
+        )));
+    };
+    let [batch_size_k, num_heads_k, kv_seq_len, d_model_k] = k_shape else {
+        return Err(value_error(format!(
+            "Expected rank-4 K shape, got {k_shape:?}"
+        )));
+    };
+    let [batch_size_v, num_heads_v, kv_seq_len_v, d_model_v] = v_shape else {
+        return Err(value_error(format!(
+            "Expected rank-4 V shape, got {v_shape:?}"
+        )));
+    };
+    if batch_size != batch_size_k || batch_size != batch_size_v {
+        return Err(value_error(format!(
+            "Batch size mismatch: got {batch_size}, {batch_size_k} and {batch_size_v} (for q, k, v respectively)"
+        )));
+    }
+    if num_heads != num_heads_k || num_heads != num_heads_v {
+        return Err(value_error(format!(
+            "Head count mismatch: got {num_heads}, {num_heads_k}, {num_heads_v}"
+        )));
+    }
+    if d_model != d_model_k {
+        return Err(value_error(format!(
+            "Model dimension mismatch: got {d_model} and {d_model_k} (for q and k respectively)"
+        )));
+    }
+    if d_model != d_model_v {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "V model dimension unequal to KV model dimension unsupported",
+        )));
+    }
+    if kv_seq_len != kv_seq_len_v {
+        return Err(value_error(format!(
+            "KV sequence length mismatch: got {kv_seq_len} and {kv_seq_len_v}"
+        )));
+    }
+    if let Some(shape) = bias_shape {
+        let expected = [*batch_size, *num_heads, *q_seq_len, *kv_seq_len];
+        if shape != expected {
+            return Err(value_error(format!(
+                "Attention bias shape mismatch: expected {expected:?}, got {shape:?}"
+            )));
+        }
+    }
+    if let Some(shape) = q_segment_shape {
+        let expected = [*batch_size, *q_seq_len];
+        if shape != expected {
+            return Err(value_error(format!(
+                "Q segment ids shape mismatch: expected {expected:?}, got {shape:?}"
+            )));
+        }
+    }
+    if let Some(shape) = kv_segment_shape {
+        let expected = [*batch_size, *kv_seq_len];
+        if shape != expected {
+            return Err(value_error(format!(
+                "KV segment ids shape mismatch: expected {expected:?}, got {shape:?}"
+            )));
+        }
+    }
+    Ok((*batch_size, *num_heads, *q_seq_len, *kv_seq_len, *d_model))
+}
+
+/// Source `_verify_block` helper.
+pub fn verify_block(
+    block_name: &str,
+    dim_name: &str,
+    block: usize,
+    dim: usize,
+    should_divide: bool,
+) -> Result<(), CoreIrError> {
+    if block > dim {
+        return Err(value_error(format!(
+            "{block_name}={block} should be smaller or equal to {dim_name}={dim}"
+        )));
+    }
+    if should_divide && (block == 0 || !dim.is_multiple_of(block)) {
+        return Err(value_error(format!(
+            "{dim_name}={dim} should be divisible by {block_name}={block}"
+        )));
+    }
+    Ok(())
+}
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
