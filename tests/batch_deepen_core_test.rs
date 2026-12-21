@@ -1,6 +1,7 @@
 use jax::_src::ops::scatter::{
     scatter_add_1d, scatter_max_1d, scatter_min_1d, scatter_mul_1d, scatter_sub_1d,
     scatter_update_1d, segment_max_1d, segment_min_1d, segment_prod_1d, segment_sum_1d,
+    segment_update_1d_with_options, GatherScatterMode, ScatterContract, ScatterOp,
 };
 use jax::_src::ops::special::{log_softmax, softmax};
 use jax::_src::pallas::cost_estimate::CostEstimate;
@@ -72,4 +73,41 @@ fn scatter_segment_contracts_cover_identities_and_dropped_ids() {
     assert_eq!(segment_sum_1d(&data, &[0, 3, 1], Some(2)).unwrap(), vec![2.0, 4.0]);
     assert!(segment_sum_1d(&data, &[0], Some(2)).is_err());
     assert!(segment_sum_1d(&[], &[], None).is_err());
+}
+
+#[test]
+fn scatter_frontend_contracts_validate_modes_and_segment_options() {
+    let descriptor = ScatterContract::new(ScatterOp::Add, true, false, Some("fill-or-drop"))
+        .unwrap();
+    assert_eq!(descriptor.mode, GatherScatterMode::FillOrDrop);
+    assert!(ScatterContract::new(ScatterOp::Add, false, false, Some("invalid")).is_err());
+
+    let clipped = segment_update_1d_with_options(
+        &[2.0, 3.0, 4.0],
+        &[-1, 0, 9],
+        Some(2),
+        ScatterOp::Add,
+        Some("clip"),
+        None,
+    )
+    .unwrap();
+    assert_eq!(clipped, vec![5.0, 4.0]);
+    assert!(segment_update_1d_with_options(
+        &[1.0],
+        &[3],
+        Some(2),
+        ScatterOp::Add,
+        Some("promise-in-bounds"),
+        None,
+    )
+    .is_err());
+    assert!(segment_update_1d_with_options(
+        &[1.0],
+        &[0],
+        Some(1),
+        ScatterOp::Add,
+        None,
+        Some(0),
+    )
+    .is_err());
 }
