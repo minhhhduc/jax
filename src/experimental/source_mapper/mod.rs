@@ -6,6 +6,10 @@ pub use common::{
     CompileFn, GenerateDumpFn, Pass, SourceMapDump, SourceMapperError, all_passes, filter_passes,
     register_pass,
 };
+pub use generate_map::{SourceMapGenerator, generate_sourcemaps};
+pub use hlo::{HloPass, parse_hlo_dump};
+pub use jaxpr::{canonicalize_filename, make_jaxpr_dump};
+pub use mlir::{create_mlir_sourcemap, parse_mlir_locations};
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceMapEntry {
@@ -38,6 +42,10 @@ impl SourceMap {
 
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
+    }
+
+    pub fn entries(&self) -> impl Iterator<Item = (&String, &SourceMapEntry)> {
+        self.entries.iter()
     }
 }
 
