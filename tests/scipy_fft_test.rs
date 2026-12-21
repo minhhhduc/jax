@@ -58,6 +58,7 @@ fn dct_and_idct_round_trip() {
     // Invalid type and norm are rejected.
     assert!(fft::dct(&x, 3, None, -1, None).is_err());
     assert!(fft::dct(&x, 2, None, -1, Some("bogus")).is_err());
+    assert!(fft::dct(&x, 2, None, -1, Some("none")).is_err());
 }
 
 #[test]

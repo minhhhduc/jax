@@ -209,6 +209,16 @@ fn check_norm(name: &str, norm: &str) -> Result<(), CoreIrError> {
     Ok(())
 }
 
+fn normalize_norm<'a>(name: &str, norm: Option<&'a str>) -> Result<&'a str, CoreIrError> {
+    match norm {
+        None => Ok("none"),
+        Some(value @ ("backward" | "ortho")) => Ok(value),
+        Some(other) => Err(value_error(format!(
+            "jax.scipy.fft.{name}: norm={other:?} is not implemented"
+        ))),
+    }
+}
+
 /// `jax.scipy.fft.dct` (type 2 only, as in the source).
 pub fn dct(
     x: &CoreIrValue,
@@ -223,8 +233,7 @@ pub fn dct(
             format!("jax.scipy.fft.dct: type {type_} is not implemented"),
         )));
     }
-    let norm = norm.unwrap_or("none");
-    check_norm("dct", norm)?;
+    let norm = normalize_norm("dct", norm)?;
     transform_axis(x, axis, n, norm, false)
 }
 
@@ -242,8 +251,7 @@ pub fn idct(
             format!("jax.scipy.fft.idct: type {type_} is not implemented"),
         )));
     }
-    let norm = norm.unwrap_or("none");
-    check_norm("idct", norm)?;
+    let norm = normalize_norm("idct", norm)?;
     transform_axis(x, axis, n, norm, true)
 }
 
@@ -255,7 +263,7 @@ pub fn dctn(
     axes: Option<&[isize]>,
     norm: Option<&str>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    transform_nd(x, type_, s, axes, norm, false)
+    transform_nd(x, type_, s, axes, norm, false, "dctn")
 }
 
 /// `jax.scipy.fft.idctn`.
@@ -266,7 +274,7 @@ pub fn idctn(
     axes: Option<&[isize]>,
     norm: Option<&str>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    transform_nd(x, type_, s, axes, norm, true)
+    transform_nd(x, type_, s, axes, norm, true, "idctn")
 }
 
 fn transform_nd(
@@ -276,6 +284,7 @@ fn transform_nd(
     axes: Option<&[isize]>,
     norm: Option<&str>,
     inverse: bool,
+    name: &str,
 ) -> Result<CoreIrValue, CoreIrError> {
     if type_ != 2 {
         return Err(CoreIrError::Source(SourceError::new(
@@ -294,10 +303,11 @@ fn transform_nd(
     {
         return Err(value_error("s must have one length per transformed axis"));
     }
+    let norm = normalize_norm(name, norm)?;
     let mut current = Arc::new(host(x)?.clone()) as CoreIrValue;
     for (position, &axis) in axes.iter().enumerate() {
         let length = s.map(|sizes| sizes[position]);
-        current = transform_axis(&current, axis, length, norm.unwrap_or("none"), inverse)?;
+        current = transform_axis(&current, axis, length, norm, inverse)?;
     }
     Ok(current)
 }
