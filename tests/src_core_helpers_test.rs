@@ -2,7 +2,10 @@ use std::collections::BTreeMap;
 
 use jax::_src::avals::F32;
 use jax::_src::basearray::BaseArray;
-use jax::_src::cloud_tpu_init::{get_tpu_library_path, jax_force_tpu_init, running_in_cloud_tpu_vm};
+use jax::_src::cloud_tpu_init::{
+    get_tpu_library_path, is_libtpu_version_at_least, jax_force_tpu_init, parse_version,
+    running_in_cloud_tpu_vm,
+};
 use jax::_src::earray::EArray;
 use jax::_src::lazy_loader::LazyModuleSpec;
 use jax::_src::tpu_info::{chip_version_from_device_kind, ChipVersion};
@@ -52,4 +55,13 @@ fn core_helpers_behave_as_expected() {
         );
     }
     assert!(current_xla_metadata().is_none());
+}
+
+#[test]
+fn cloud_tpu_versions_parse_and_compare_source_prefixes() {
+    assert_eq!(parse_version("0.1.2rc3").unwrap(), vec![0, 1, 2]);
+    assert_eq!(parse_version("0.1.2.dev2026").unwrap(), vec![0, 1, 2]);
+    assert!(is_libtpu_version_at_least("1.2.0", "1.1").unwrap());
+    assert!(!is_libtpu_version_at_least("1.1", "1.2").unwrap());
+    assert!(parse_version("not-a-version").is_err());
 }
