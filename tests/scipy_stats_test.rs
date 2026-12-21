@@ -286,6 +286,23 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
             .storage(),
         HostStorage::F32(_)
     ));
+
+    let gumbel_l = gumbel_l::logpdf(&integer_x, &integer_zero, &integer_one).unwrap();
+    assert!(matches!(
+        (&*gumbel_l as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
+    let gumbel_r = gumbel_r::logpdf(&integer_x, &integer_zero, &integer_one).unwrap();
+    assert!(matches!(
+        (&*gumbel_r as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
 }
 
 #[test]
