@@ -522,7 +522,8 @@ fn example_kernel_launch_context_and_attention_mgpu_source() {
         reduction_op_to_ptx, HBM_ALIGNMENT, TMA_DESCRIPTOR_BYTES,
     };
     use jax::experimental::pallas::ops::gpu::attention_mgpu::{
-        validate_attention_inputs, TuningConfig,
+        validate_attention_inputs, validate_attention_plan, validate_causal_cuda_runtime,
+        TuningConfig,
     };
     use jax::experimental::pallas::ops::tpu::example_kernel::double;
 
@@ -565,6 +566,30 @@ fn example_kernel_launch_context_and_attention_mgpu_source() {
         DType::Float32,
     )
     .is_err());
+    let plan = validate_attention_plan(
+        &[2, 128, 8, 64],
+        &[2, 256, 4, 64],
+        &[2, 256, 4, 64],
+        DType::Bfloat16,
+        DType::Bfloat16,
+        DType::Bfloat16,
+        &cfg,
+    )
+    .unwrap();
+    assert_eq!(plan.q_heads_per_kv_head, 2);
+    assert_eq!(plan.max_concurrent_steps, 2);
+    assert!(validate_attention_plan(
+        &[2, 128, 8, 64],
+        &[2, 250, 4, 64],
+        &[2, 250, 4, 64],
+        DType::Bfloat16,
+        DType::Bfloat16,
+        DType::Bfloat16,
+        &cfg,
+    )
+    .is_err());
+    assert!(validate_causal_cuda_runtime(true, 12080).is_err());
+    assert!(validate_causal_cuda_runtime(true, 12091).is_ok());
 }
 
 #[test]
