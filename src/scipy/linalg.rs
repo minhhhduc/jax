@@ -21,6 +21,27 @@ fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
         .ok_or_else(|| value_error("expected a host array"))
 }
 
+/// Source-compatible modes accepted by `jax.scipy.linalg.qr`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum QrMode {
+    Full,
+    Economic,
+    R,
+}
+
+impl QrMode {
+    pub fn parse(mode: &str) -> Result<Self, CoreIrError> {
+        match mode {
+            "full" => Ok(Self::Full),
+            "economic" => Ok(Self::Economic),
+            "r" => Ok(Self::R),
+            _ => Err(value_error(format!(
+                "Unsupported QR decomposition mode '{mode}'"
+            ))),
+        }
+    }
+}
+
 fn float_data(array: &HostArray) -> Vec<f64> {
     crate::_src::host_array::storage_to_nums(array.storage())
         .into_iter()
@@ -455,11 +476,7 @@ pub fn qr(
             "qr pivoting is not translated",
         )));
     }
-    if !matches!(mode, "full" | "economic" | "r") {
-        return Err(value_error(format!(
-            "Unsupported QR decomposition mode '{mode}'"
-        )));
-    }
+    let mode = QrMode::parse(mode)?;
     let matrix = host(a)?;
     let shape = matrix.shape().to_vec();
     if shape.len() != 2 {
@@ -470,7 +487,7 @@ pub fn qr(
     let data = float_data(matrix);
     let mat = linalg_adapter::mat_from_row_major(&data, m, n);
     let fact = mat.qr();
-    let full = mode == "full";
+    let full = mode == QrMode::Full;
     let r_values = if full {
         linalg_adapter::mat_to_row_major(fact.R())
     } else {
@@ -478,7 +495,7 @@ pub fn qr(
     };
     let r_rows = if full { m } else { k };
     let r_array = build(r_values, &[r_rows, n], matrix.dtype());
-    if mode == "r" {
+    if mode == QrMode::R {
         return Ok((None, r_array));
     }
     let q_values = if full {
