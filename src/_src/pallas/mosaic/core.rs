@@ -79,6 +79,10 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn overflow_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::OverflowError, message))
+}
+
 /// Source `mosaic.core.MemorySpace`: TPU memory spaces.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum MemorySpace {
@@ -202,7 +206,10 @@ pub fn check_accumulator_ref(
             info.mxu_column_size
         )));
     }
-    let m: usize = shape[..shape.len() - 1].iter().product();
+    let m = shape[..shape.len() - 1]
+        .iter()
+        .try_fold(1usize, |product, &dim| product.checked_mul(dim))
+        .ok_or_else(|| overflow_error("The product of the major dimensions overflows usize"))?;
     if m == 0 || !m.is_multiple_of(info.num_sublanes) {
         return Err(value_error(format!(
             "The product of the major dimensions must be a multiple of {}, but got {m}",
