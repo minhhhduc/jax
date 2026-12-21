@@ -6,7 +6,7 @@ use std::collections::BTreeSet;
 use jaxlib::pjrt_client::PjrtClient;
 
 use crate::_src::api_util::rebase_donate_argnums;
-use crate::_src::compiler::CompilerError;
+use crate::_src::compiler::{CompileOptions, CompilerError};
 use crate::_src::core::{CoreIrError, Jaxpr, SourceError, SourceErrorClass};
 use crate::_src::stages::{Compiled, Lowered};
 
@@ -122,4 +122,16 @@ pub fn pjit_compile(
 ) -> Result<Compiled, CompilerError> {
     let lowered = pjit_lower(module_name, jaxpr, options)?;
     lowered.compile(client, compile_options)
+}
+
+/// Lower and compile a `Jaxpr` with front-end topology options on `client`.
+pub fn pjit_compile_with_options(
+    client: &PjrtClient,
+    module_name: impl Into<String>,
+    jaxpr: &Jaxpr,
+    options: &PjitOptions,
+    compile_options: CompileOptions,
+) -> Result<Compiled, CompilerError> {
+    let lowered = pjit_lower(module_name, jaxpr, options)?;
+    lowered.compile_with_options(client, compile_options)
 }
