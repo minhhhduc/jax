@@ -46,6 +46,10 @@ pub trait ClusterContext {
     fn mpi4py_provider(&self) -> Option<&dyn Mpi4pyProvider> {
         None
     }
+
+    fn k8s_api_provider(&self) -> Option<&dyn super::k8s_cluster::K8sApiProvider> {
+        None
+    }
 }
 
 /// Real process environment context. Cloud TPU detection remains unknown until
@@ -295,20 +299,14 @@ pub fn default_cluster_registry() -> ClusterRegistry {
     let mut registry = ClusterRegistry::new();
     registry.register(crate::_src::clusters::ompi_cluster::OmpiCluster);
     registry.register(crate::_src::clusters::slurm_cluster::SlurmCluster);
-    registry.register(UnsupportedClusterEnv {
-        name: "mpi4py",
-        source_class_name: "Mpi4pyCluster",
-    });
+    registry.register(crate::_src::clusters::mpi4py_cluster::Mpi4pyCluster);
     registry.register(UnsupportedClusterEnv {
         name: "tpu",
         source_class_name: "BaseTpuCluster",
     });
     registry.register(crate::_src::clusters::cloud_tpu_cluster::GceTpuCluster);
     registry.register(crate::_src::clusters::cloud_tpu_cluster::GkeTpuCluster);
-    registry.register(UnsupportedClusterEnv {
-        name: "",
-        source_class_name: "K8sCluster",
-    });
+    registry.register(crate::_src::clusters::k8s_cluster::K8sCluster);
     registry
 }
 
