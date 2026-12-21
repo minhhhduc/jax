@@ -557,6 +557,31 @@ fn mosaic_mma_and_tpu_matmul_source() {
 }
 
 #[test]
+fn megablox_gmm_metadata_frontend_contract() {
+    use jax::experimental::pallas::ops::tpu::megablox::gmm::{
+        calculate_irregular_num_tiles, calculate_num_tiles, group_size, make_group_metadata,
+        store_mask,
+    };
+
+    assert_eq!(calculate_num_tiles(8, 4).unwrap(), 2);
+    assert_eq!(calculate_irregular_num_tiles(9, 4).unwrap(), (3, 1));
+    assert!(calculate_num_tiles(7, 4).is_err());
+
+    let (metadata, active_tiles) = make_group_metadata(&[3, 5], 8, 4, 0, 2, false).unwrap();
+    assert_eq!(metadata.group_offsets, vec![0, 3, 8]);
+    assert_eq!(metadata.group_ids, vec![0, 1, 1]);
+    assert_eq!(metadata.m_tile_ids, vec![0, 0, 1]);
+    assert_eq!(active_tiles, 3);
+    assert_eq!(group_size(&metadata, 1).unwrap(), 5);
+    assert_eq!(store_mask(&metadata, 1, 4, 2).unwrap()[0], vec![false, false]);
+    assert_eq!(store_mask(&metadata, 2, 4, 2).unwrap()[0], vec![true, true]);
+
+    let (_, sharded_tiles) = make_group_metadata(&[3, 5], 8, 4, 1, 1, false).unwrap();
+    assert_eq!(sharded_tiles, 2);
+    assert!(make_group_metadata(&[3, 4], 8, 4, 0, 2, false).is_err());
+}
+
+#[test]
 fn all_gather_gmm_and_inference_utils_source() {
     use jax::experimental::mosaic::gpu::inference_utils::OpLayoutAttrs;
     use jax::experimental::pallas::ops::tpu::all_gather::{all_gather_ring, get_neighbor};
