@@ -277,6 +277,15 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
 
     let zero_entropy = f32_data(&poisson::entropy(&integer_zero, &integer_zero).unwrap());
     assert_eq!(zero_entropy, [0.0]);
+
+    let pareto = pareto::logpdf(&integer_x, &integer_one, &integer_zero, &integer_one).unwrap();
+    assert!(matches!(
+        (&*pareto as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
 }
 
 #[test]
