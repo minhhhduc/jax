@@ -120,3 +120,12 @@ fn array_constructor_shape_contract_rejects_mismatched_values() {
     assert!(array_with_shape(vec![1.0, 2.0], vec![3]).is_err());
     assert!(array_with_shape(Vec::new(), vec![usize::MAX, 2]).is_err());
 }
+
+#[test]
+fn index_tricks_slice_contract_rejects_non_finite_bounds() {
+    use jax::_src::numpy::index_tricks::slice_range;
+
+    assert!(slice_range(0.0, f64::INFINITY, 1.0).is_err());
+    assert!(slice_range(f64::NEG_INFINITY, 1.0, 1.0).is_err());
+    assert!(slice_range(0.0, 1.0, f64::NAN).is_err());
+}
