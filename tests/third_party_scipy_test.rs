@@ -4,7 +4,7 @@ use jax::_src::core::CoreIrValue;
 use jax::_src::dtypes::DType;
 use jax::_src::host_array::{HostArray, HostStorage};
 use jax::_src::third_party::scipy::interpolate::RegularGridInterpolator;
-use jax::_src::third_party::scipy::linalg::funm;
+use jax::_src::third_party::scipy::linalg::{funm, funm_default};
 use jax::_src::third_party::scipy::signal_helper::{_median_bias, _triage_segments, WindowSpec};
 use jax::_src::third_party::scipy::special::{fresnel, sincospisquaredhalf};
 
@@ -40,6 +40,29 @@ fn regular_grid_interpolator_preserves_linear_nearest_and_fill_contracts() {
         vec![2.0, -7.0]
     );
     assert_eq!(interpolator.output_shape(3), vec![3]);
+
+    let default_fill = RegularGridInterpolator::new_default(
+        vec![vec![0.0, 1.0]],
+        &[0.0, 1.0],
+        &[2],
+        "linear",
+        false,
+    )
+    .unwrap();
+    assert!(default_fill.call(&[vec![-1.0]], None).unwrap()[0].is_nan());
+    assert!(
+        RegularGridInterpolator::new(
+            vec![vec![0.0, 1.0]],
+            &[0.0, 1.0],
+            &[2],
+            "cubic",
+            false,
+            None,
+        )
+        .unwrap_err()
+        .to_string()
+        .contains("method 'cubic' is not defined")
+    );
 }
 
 #[test]
@@ -52,6 +75,12 @@ fn funm_uses_complex_schur_and_honors_disp() {
     };
     assert!((values[0].re - 1.0_f64.exp()).abs() < 1e-12);
     assert!((values[3].re - 2.0_f64.exp()).abs() < 1e-12);
+    assert!(
+        funm_default(&input, |value| value.exp())
+            .unwrap()
+            .error
+            .is_none()
+    );
 }
 
 #[test]
@@ -91,4 +120,13 @@ fn special_helpers_return_source_order_and_dtype() {
     };
     assert!((s_values[0] - 0.06473243285999929).abs() < 1e-10);
     assert!((c_values[0] - 0.4923442258714464).abs() < 1e-10);
+}
+
+#[test]
+fn fresnel_promotes_integer_inputs_like_promote_args_inexact() {
+    let input = host(vec![2], HostStorage::I32(vec![0, 1]));
+    let (s, c) = fresnel(&input).unwrap();
+    assert!(matches!(as_host(&s).storage(), HostStorage::F32(_)));
+    assert!(matches!(as_host(&c).storage(), HostStorage::F32(_)));
+    assert!(sincospisquaredhalf(&input).is_err());
 }

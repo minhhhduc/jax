@@ -31,7 +31,7 @@ impl InterpolationMethod {
         match method {
             "linear" => Ok(Self::Linear),
             "nearest" => Ok(Self::Nearest),
-            _ => Err(value_error(format!("method {method:?} is not defined"))),
+            _ => Err(value_error(format!("method '{method}' is not defined"))),
         }
     }
 }
@@ -51,6 +51,24 @@ pub struct RegularGridInterpolator {
 }
 
 impl RegularGridInterpolator {
+    /// Constructs the source object with its default `fill_value=np.nan`.
+    pub fn new_default(
+        points: Vec<Vec<f64>>,
+        values: &[f64],
+        values_shape: &[usize],
+        method: &str,
+        bounds_error: bool,
+    ) -> Result<Self, CoreIrError> {
+        Self::new(
+            points,
+            values,
+            values_shape,
+            method,
+            bounds_error,
+            Some(f64::NAN),
+        )
+    }
+
     /// Constructs the source object with its Python-visible validation order.
     pub fn new(
         points: Vec<Vec<f64>>,
