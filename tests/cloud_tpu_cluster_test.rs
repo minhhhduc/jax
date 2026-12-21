@@ -1,6 +1,7 @@
 //! Port of core cases from `jax/tests/cloud_tpu_cluster_test.py`.
 use jax::_src::clusters::cloud_tpu_cluster::{
-    GceTpuCluster, GkeTpuCluster, TpuMetadata, TpuMetadataProvider,
+    BaseTpuCluster, GceTpuCluster, GkeTpuCluster, TpuMetadata, TpuMetadataProvider,
+    get_tpu_env_value, get_tpu_env_value_from_metadata,
 };
 use jax::_src::clusters::{ClusterContext, ClusterEnv, ClusterError};
 use num_bigint::BigInt;
@@ -66,6 +67,13 @@ fn cloud_tpu_provider_gce_uses_metadata_worker_contract() {
             status: 200,
         },
     );
+    metadata.values.insert(
+        "tpu-env".into(),
+        TpuMetadata {
+            text: String::new(),
+            status: 200,
+        },
+    );
     let context = Context { values, metadata };
     let provider = GceTpuCluster;
     assert!(provider.is_env_present(&context));
@@ -99,6 +107,13 @@ fn cloud_tpu_provider_gke_validates_file_backed_worker_addresses() {
     metadata
         .files
         .insert("/tmp/tpu-addresses".into(), "worker-a,worker-b".into());
+    metadata.values.insert(
+        "tpu-env".into(),
+        TpuMetadata {
+            text: String::new(),
+            status: 200,
+        },
+    );
     let context = Context { values, metadata };
     let provider = GkeTpuCluster;
     assert!(provider.is_env_present(&context));
@@ -110,4 +125,36 @@ fn cloud_tpu_provider_gke_validates_file_backed_worker_addresses() {
         provider.get_process_id(&context).unwrap(),
         BigInt::from(1_u8)
     );
+}
+
+#[test]
+fn cloud_tpu_metadata_env_fallback_and_base_contract() {
+    let mut metadata = Metadata::default();
+    metadata.values.insert(
+        "tpu-env".into(),
+        TpuMetadata {
+            text: "MEGASCALE_NUM_SLICES: '3'\nMEGASCALE_SLICE_ID: '2'".into(),
+            status: 200,
+        },
+    );
+    let context = Context {
+        values: HashMap::new(),
+        metadata,
+    };
+    assert_eq!(
+        get_tpu_env_value_from_metadata(&context, "MEGASCALE_NUM_SLICES")
+            .unwrap()
+            .as_deref(),
+        Some("3")
+    );
+    assert_eq!(
+        get_tpu_env_value(&context, "MEGASCALE_SLICE_ID")
+            .unwrap()
+            .as_deref(),
+        Some("2")
+    );
+    let base = BaseTpuCluster;
+    assert!(!base.is_env_present(&context));
+    assert_eq!(base.name(), "tpu");
+    assert!(base.get_process_id(&context).is_err());
 }

@@ -7,7 +7,10 @@ pub mod mpi4py_cluster;
 pub mod ompi_cluster;
 pub mod slurm_cluster;
 
-pub use cloud_tpu_cluster::{GceTpuCluster, GkeTpuCluster, TpuMetadata, TpuMetadataProvider};
+pub use cloud_tpu_cluster::{
+    BaseTpuCluster, GceTpuCluster, GkeTpuCluster, TpuMetadata, TpuMetadataProvider,
+    get_tpu_env_value, get_tpu_env_value_from_metadata,
+};
 pub use cluster::{
     CloudTpuStatus, ClusterContext, ClusterEnv, ClusterError, ClusterRegistry,
     DEFAULT_CLUSTER_IMPORT_ORDER, Mpi4pyProvider, SystemClusterContext, default_cluster_registry,

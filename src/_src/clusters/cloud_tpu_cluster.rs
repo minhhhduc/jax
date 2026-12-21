@@ -34,6 +34,35 @@ pub trait TpuMetadataProvider: Send + Sync {
     }
 }
 
+/// Read a named value from the source `tpu-env` metadata payload.
+pub fn get_tpu_env_value_from_metadata(
+    context: &dyn ClusterContext,
+    key: &str,
+) -> Result<Option<String>, ClusterError> {
+    let payload = context
+        .tpu_metadata_provider()
+        .ok_or_else(|| ClusterError::RuntimeError {
+            message: "Cloud TPU metadata provider is not installed".to_owned(),
+        })?
+        .get_metadata("tpu-env")?
+        .text;
+    Ok(payload.lines().find_map(|line| {
+        let (row_key, value) = line.split_once(':')?;
+        (row_key.trim() == key).then(|| value.trim().trim_matches('\'').to_owned())
+    }))
+}
+
+/// Prefer the process environment, then use the source TPU metadata fallback.
+pub fn get_tpu_env_value(
+    context: &dyn ClusterContext,
+    key: &str,
+) -> Result<Option<String>, ClusterError> {
+    context.env(key).map_or_else(
+        || get_tpu_env_value_from_metadata(context, key),
+        |value| Ok(Some(value)),
+    )
+}
+
 /// Return whether the source Cloud TPU worker environment is present.
 pub fn is_env_present() -> bool {
     std::env::var_os("TPU_WORKER_HOSTNAMES").is_some() || std::env::var_os("TPU_NAME").is_some()
@@ -44,6 +73,53 @@ pub fn process_id() -> Option<usize> {
     std::env::var("TPU_WORKER_ID")
         .ok()
         .and_then(|v| v.parse::<usize>().ok())
+}
+
+/// Abstract source provider. Concrete GCE and GKE providers supply the worker
+/// list and process id; the base class itself is never an environment match.
+#[derive(Clone, Copy, Debug, Default)]
+pub struct BaseTpuCluster;
+
+impl BaseTpuCluster {
+    pub const NAME: &'static str = "tpu";
+}
+
+impl ClusterEnv for BaseTpuCluster {
+    fn name(&self) -> &'static str {
+        Self::NAME
+    }
+
+    fn source_class_name(&self) -> &'static str {
+        "BaseTpuCluster"
+    }
+
+    fn is_env_present(&self, _context: &dyn ClusterContext) -> bool {
+        false
+    }
+
+    fn get_coordinator_address(
+        &self,
+        _context: &dyn ClusterContext,
+        _timeout_secs: Option<BigInt>,
+        _override_coordinator_port: Option<&str>,
+    ) -> Result<String, ClusterError> {
+        Err(ClusterError::UnsupportedProvider { name: Self::NAME })
+    }
+
+    fn get_process_count(&self, _context: &dyn ClusterContext) -> Result<BigInt, ClusterError> {
+        Err(ClusterError::UnsupportedProvider { name: Self::NAME })
+    }
+
+    fn get_process_id(&self, _context: &dyn ClusterContext) -> Result<BigInt, ClusterError> {
+        Err(ClusterError::UnsupportedProvider { name: Self::NAME })
+    }
+
+    fn get_local_process_id(
+        &self,
+        _context: &dyn ClusterContext,
+    ) -> Result<Option<BigInt>, ClusterError> {
+        Err(ClusterError::UnsupportedProvider { name: Self::NAME })
+    }
 }
 
 #[derive(Clone, Copy, Debug, Default)]
@@ -91,14 +167,18 @@ impl GceTpuCluster {
 
     fn num_slices(context: &dyn ClusterContext) -> Result<BigInt, ClusterError> {
         parse_optional_integer(
-            context.env("MEGASCALE_NUM_SLICES"),
+            get_tpu_env_value(context, "MEGASCALE_NUM_SLICES")?,
             "MEGASCALE_NUM_SLICES",
             1,
         )
     }
 
     fn slice_id(context: &dyn ClusterContext) -> Result<BigInt, ClusterError> {
-        parse_optional_integer(context.env("MEGASCALE_SLICE_ID"), "MEGASCALE_SLICE_ID", 0)
+        parse_optional_integer(
+            get_tpu_env_value(context, "MEGASCALE_SLICE_ID")?,
+            "MEGASCALE_SLICE_ID",
+            0,
+        )
     }
 }
 
@@ -125,7 +205,7 @@ impl ClusterEnv for GceTpuCluster {
         timeout_secs: Option<BigInt>,
         override_coordinator_port: Option<&str>,
     ) -> Result<String, ClusterError> {
-        let host = match context.env("MEGASCALE_COORDINATOR_ADDRESS") {
+        let host = match get_tpu_env_value(context, "MEGASCALE_COORDINATOR_ADDRESS")? {
             Some(host) => host,
             None => Self::worker_list(context)?
                 .into_iter()
@@ -211,14 +291,18 @@ impl GkeTpuCluster {
 
     fn num_slices(context: &dyn ClusterContext) -> Result<BigInt, ClusterError> {
         parse_optional_integer(
-            context.env("MEGASCALE_NUM_SLICES"),
+            get_tpu_env_value(context, "MEGASCALE_NUM_SLICES")?,
             "MEGASCALE_NUM_SLICES",
             1,
         )
     }
 
     fn slice_id(context: &dyn ClusterContext) -> Result<BigInt, ClusterError> {
-        parse_optional_integer(context.env("MEGASCALE_SLICE_ID"), "MEGASCALE_SLICE_ID", 0)
+        parse_optional_integer(
+            get_tpu_env_value(context, "MEGASCALE_SLICE_ID")?,
+            "MEGASCALE_SLICE_ID",
+            0,
+        )
     }
 }
 
@@ -241,7 +325,7 @@ impl ClusterEnv for GkeTpuCluster {
         timeout_secs: Option<BigInt>,
         override_coordinator_port: Option<&str>,
     ) -> Result<String, ClusterError> {
-        let host = match context.env("MEGASCALE_COORDINATOR_ADDRESS") {
+        let host = match get_tpu_env_value(context, "MEGASCALE_COORDINATOR_ADDRESS")? {
             Some(host) => host,
             None => Self::worker_list(context)?
                 .into_iter()
@@ -301,6 +385,7 @@ fn parse_required_integer(
 
 fn parse_integer(value: String, variable: &'static str) -> Result<BigInt, ClusterError> {
     value
+        .trim()
         .parse::<BigInt>()
         .map_err(|_| ClusterError::InvalidInteger { variable, value })
 }
