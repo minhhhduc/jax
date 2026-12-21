@@ -2,6 +2,11 @@
 
 use std::collections::BTreeMap;
 
+pub use common::{
+    CompileFn, GenerateDumpFn, Pass, SourceMapDump, SourceMapperError, all_passes, filter_passes,
+    register_pass,
+};
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SourceMapEntry {
     pub file: String,
