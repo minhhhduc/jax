@@ -3,9 +3,10 @@
 use std::any::Any;
 use std::sync::Arc;
 
-use jax::_src::core::CoreIrValue;
+use jax::_src::core::{CoreIrValue, SourceErrorClass};
 use jax::_src::host_array::{HostArray, HostStorage};
-use jax::_src::numpy::ufuncs::{isinf, isnan, logaddexp, positive};
+use jax::_src::numpy::ufuncs::{hypot, isinf, isnan, logaddexp, positive};
+use num_complex::Complex32;
 
 fn f64_arr(data: Vec<f64>) -> CoreIrValue {
     let dims = vec![data.len() as isize];
@@ -31,4 +32,18 @@ fn ufuncs_logaddexp_positive_isnan_isinf() {
     assert_eq!(data_f64(&positive(&a).unwrap()), vec![0.0, 1.0]);
     assert!(isnan(&f64_arr(vec![f64::NAN])).is_ok());
     assert!(isinf(&f64_arr(vec![f64::INFINITY])).is_ok());
+}
+
+#[test]
+fn hypot_contract_is_stable_and_rejects_complex_inputs() {
+    let left = f64_arr(vec![3.0e200]);
+    let right = f64_arr(vec![4.0e200]);
+    let result = data_f64(&hypot(&left, &right).unwrap());
+    assert!((result[0] - 5.0e200).abs() / 5.0e200 < 1e-15);
+
+    let complex = Arc::new(HostArray::from_vec_c64(vec![Complex32::new(3.0, 4.0)]))
+        as CoreIrValue;
+    let error = hypot(&complex, &left).unwrap_err();
+    assert_eq!(error.source_class(), Some(SourceErrorClass::ValueError));
+    assert!(error.to_string().contains("not well defined for complex-valued inputs"));
 }
