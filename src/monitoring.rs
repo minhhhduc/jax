@@ -38,3 +38,30 @@ pub use crate::{
     unregister_event_duration_listener, unregister_event_listener,
     unregister_event_time_span_listener, unregister_scalar_listener,
 };
+
+use crate::_src::core::CoreIrError;
+
+/// Names exported by the baseline `jax.monitoring` facade.
+pub const MONITORING_PUBLIC_EXPORTS: &[&str] = &[
+    "clear_event_listeners",
+    "record_event_duration_secs",
+    "record_event_time_span",
+    "record_event",
+    "record_scalar",
+    "register_event_duration_secs_listener",
+    "register_event_listener",
+    "register_event_time_span_listener",
+    "register_scalar_listener",
+    "unregister_event_duration_listener",
+    "unregister_event_listener",
+    "unregister_event_time_span_listener",
+    "unregister_scalar_listener",
+];
+
+pub fn has_monitoring_export(name: &str) -> bool {
+    MONITORING_PUBLIC_EXPORTS.contains(&name)
+}
+
+pub fn native_boundary(operation: &'static str) -> CoreIrError {
+    CoreIrError::UnsupportedProvider { operation }
+}
