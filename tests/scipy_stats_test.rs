@@ -331,6 +331,23 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
             .storage(),
         HostStorage::F32(_)
     ));
+
+    let vonmises = vonmises::logpdf(&integer_x, &integer_one).unwrap();
+    assert!(matches!(
+        (&*vonmises as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
+    let wrapcauchy = wrapcauchy::logpdf(&integer_x, &integer_one).unwrap();
+    assert!(matches!(
+        (&*wrapcauchy as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
 }
 
 #[test]

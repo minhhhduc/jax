@@ -8,6 +8,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 
@@ -28,6 +29,9 @@ fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, C
 
 /// `vonmises.logpdf`.
 pub fn logpdf(x: &CoreIrValue, kappa: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, kappa])?;
+    let x = &promoted[0];
+    let kappa = &promoted[1];
     let dtype = crate::_src::lax::eval::value_as_host_array(x)?.dtype();
     let zero = typed(0.0, dtype)?;
     let valid = jnp::greater_equal(kappa, &zero)?;

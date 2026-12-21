@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 
 fn scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
@@ -27,6 +28,9 @@ fn dtype_of(x: &CoreIrValue) -> Result<crate::_src::dtypes::DType, CoreIrError> 
 
 /// `wrapcauchy.logpdf`.
 pub fn logpdf(x: &CoreIrValue, c: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, c])?;
+    let x = &promoted[0];
+    let c = &promoted[1];
     let dtype = dtype_of(x)?;
     let zero = typed(0.0, dtype)?;
     let one = typed(1.0, dtype)?;
