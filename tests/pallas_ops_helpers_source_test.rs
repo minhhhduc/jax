@@ -162,6 +162,32 @@ fn mosaic_gpu_tcgen05_mma_utils_and_wgmma() {
 }
 
 #[test]
+fn mosaic_gpu_tmem_layout_contracts() {
+    use jax::experimental::mosaic::gpu::tcgen05::{
+        fa_m64_collective_layout, scales_128_lane_layout, scales_layout,
+        tmem_default_layout, tmem_half_lane_layout, tmem_m64_collective_layout,
+    };
+
+    let default = tmem_default_layout(2).unwrap();
+    assert_eq!(default.base_tile_shape(), &[128, 2]);
+    assert_eq!(default.vector_length().unwrap(), 2);
+    assert_eq!(default.cols_in_shape(&[128, 16], 16).unwrap(), 8);
+    assert!(default.check_type(&[64, 16], 16).is_err());
+    assert!(default.check_type(&[128, 16], 8).is_err());
+    assert_eq!(default.as_tiled_layout().unwrap().clone(), default.as_tiled_layout().unwrap());
+
+    let half = tmem_half_lane_layout(64, 2).unwrap();
+    assert_eq!(half.vector_length().unwrap(), 2);
+    assert!(tmem_half_lane_layout(63, 1).is_err());
+    let collective = tmem_m64_collective_layout(64, 2).unwrap();
+    assert_eq!(collective.vector_length().unwrap(), 2);
+    assert!(tmem_m64_collective_layout(64, 3).is_err());
+    assert!(fa_m64_collective_layout(63).is_err());
+    assert_eq!(scales_layout().unwrap().vector_length().unwrap(), 4);
+    assert_eq!(scales_128_lane_layout().unwrap().vector_length().unwrap(), 4);
+}
+
+#[test]
 fn mosaic_gpu_utils_constraints_and_mask_info() {
     use jax::experimental::mosaic::gpu::constraints::SmemTransforms;
     use jax::experimental::mosaic::gpu::utils::{ptx_constraint, PtxValueType};
