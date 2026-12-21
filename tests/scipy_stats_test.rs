@@ -219,6 +219,54 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
             .storage(),
         HostStorage::F32(_)
     ));
+
+    let binom = binom::logpmf(&integer_x, &integer_one, &integer_one, &integer_zero).unwrap();
+    assert!(matches!(
+        (&*binom as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
+    let betabinom = betabinom::logpmf(
+        &integer_x,
+        &integer_one,
+        &integer_one,
+        &integer_one,
+        &integer_zero,
+    )
+    .unwrap();
+    assert!(matches!(
+        (&*betabinom as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
+    let geom = geom::logpmf(&integer_x, &integer_one, &integer_zero).unwrap();
+    assert!(matches!(
+        (&*geom as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
+    let nbinom = nbinom::logpmf(&integer_x, &integer_one, &integer_one, &integer_zero).unwrap();
+    assert!(matches!(
+        (&*nbinom as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
+    let poisson = poisson::logpmf(&integer_x, &integer_one, &integer_zero).unwrap();
+    assert!(matches!(
+        (&*poisson as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
 }
 
 #[test]
