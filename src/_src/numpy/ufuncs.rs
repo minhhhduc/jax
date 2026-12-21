@@ -169,10 +169,46 @@ pub fn degrees(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jnp.hypot`: element-wise `sqrt(x^2 + y^2)`.
 pub fn hypot(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let x2 = square(x)?;
-    let y2 = square(y)?;
-    let s = add(&x2, &y2)?;
-    sqrt(&s)
+    let left = host_array(x)?;
+    let right = host_array(y)?;
+    if is_complex_dtype(left.dtype()) || is_complex_dtype(right.dtype()) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "jnp.hypot is not well defined for complex-valued inputs. Please convert to real values first, such as by using abs(x)",
+        )));
+    }
+    let dtype = if matches!(left.dtype(), dtypes::DType::Float64)
+        || matches!(right.dtype(), dtypes::DType::Float64)
+    {
+        dtypes::DType::Float64
+    } else {
+        dtypes::DType::Float32
+    };
+    let shape = crate::_src::host_array::broadcast_shapes(left.shape(), right.shape())
+        .map_err(|error| shape_error(error.to_string()))?;
+    let left = left
+        .cast(dtype)
+        .map_err(|error| shape_error(error.to_string()))?
+        .broadcast_to(&shape)
+        .map_err(|error| shape_error(error.to_string()))?;
+    let right = right
+        .cast(dtype)
+        .map_err(|error| shape_error(error.to_string()))?
+        .broadcast_to(&shape)
+        .map_err(|error| shape_error(error.to_string()))?;
+    let values = crate::_src::host_array::storage_to_nums(left.storage())
+        .into_iter()
+        .zip(crate::_src::host_array::storage_to_nums(right.storage()))
+        .map(|(x, y)| crate::_src::host_array::Num::F(
+            crate::_src::host_array::num_to_f64(x).hypot(crate::_src::host_array::num_to_f64(y)),
+        ))
+        .collect::<Vec<_>>();
+    let result = crate::_src::host_array::HostArray::from_storage(
+        shape,
+        crate::_src::host_array::nums_to_storage(&values, dtype),
+    )
+    .map_err(|error| shape_error(error.to_string()))?;
+    Ok(std::sync::Arc::new(result) as CoreIrValue)
 }
 
 /// `jnp.logaddexp2`: numerically stable `log2(2^x + 2^y)`.
