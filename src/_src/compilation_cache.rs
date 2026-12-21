@@ -1,6 +1,7 @@
 //! Port of `jax/_src/compilation_cache.py` (in-memory/filesystem cache state).
 
 use std::collections::HashMap;
+use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
 use crate::_src::compilation_cache_interface::CacheInterface;
@@ -17,10 +18,7 @@ impl MemoryCache {
     }
 
     pub fn len(&self) -> usize {
-        self.entries
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .len()
+        self.entries.lock().unwrap_or_else(|e| e.into_inner()).len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -50,6 +48,7 @@ impl CacheInterface for MemoryCache {
 }
 
 static CACHE_INITIALIZED: LazyLock<Mutex<bool>> = LazyLock::new(|| Mutex::new(false));
+static CACHE_DIR: LazyLock<Mutex<Option<PathBuf>>> = LazyLock::new(|| Mutex::new(None));
 
 pub fn is_initialized() -> bool {
     *CACHE_INITIALIZED.lock().unwrap_or_else(|e| e.into_inner())
@@ -57,4 +56,20 @@ pub fn is_initialized() -> bool {
 
 pub fn set_initialized(val: bool) {
     *CACHE_INITIALIZED.lock().unwrap_or_else(|e| e.into_inner()) = val;
+}
+
+/// Set the persistent compilation-cache directory used by later cache setup.
+pub fn set_cache_dir(path: impl Into<PathBuf>) {
+    *CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner()) = Some(path.into());
+    set_initialized(false);
+}
+
+/// Return the configured persistent compilation-cache directory.
+pub fn cache_dir() -> Option<PathBuf> {
+    CACHE_DIR.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Reset runtime cache state without discarding the configured directory.
+pub fn reset_cache() {
+    set_initialized(false);
 }
