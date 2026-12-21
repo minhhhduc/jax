@@ -90,3 +90,17 @@ fn numpy_error_helpers_match_upstream() {
     assert!(check_no_float0s("add", &[DType::Float32]).is_ok());
     assert!(check_no_float0s("add", &[DType::Float0]).unwrap_err().to_string().contains("float0 array"));
 }
+
+#[test]
+fn numpy_util_shape_contracts_broadcast_and_reject_overflow() {
+    use jax::_src::numpy::util::{broadcast_shapes, checked_shape_size};
+
+    assert_eq!(
+        broadcast_shapes(&[&[2, 1, 4], &[1, 3, 4], &[4][..]]).unwrap(),
+        vec![2, 3, 4]
+    );
+    let error = broadcast_shapes(&[&[2, 3], &[4, 3]]).unwrap_err();
+    assert!(error.to_string().contains("broadcast"));
+    assert_eq!(checked_shape_size(&[2, 3, 4]).unwrap(), 24);
+    assert!(checked_shape_size(&[usize::MAX, 2]).is_err());
+}
