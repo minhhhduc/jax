@@ -19,6 +19,7 @@ pub struct CustomJvp<F, J = ()> {
     fun: F,
     jvp: Option<J>,
     nondiff_argnums: Vec<usize>,
+    symbolic_zeros: bool,
 }
 
 impl<F> CustomJvp<F, ()> {
@@ -28,21 +29,32 @@ impl<F> CustomJvp<F, ()> {
             fun,
             jvp: None,
             nondiff_argnums: Vec::new(),
+            symbolic_zeros: false,
         }
     }
 
     /// Specify non-differentiable argument indices.
     pub fn with_nondiff_argnums(mut self, argnums: Vec<usize>) -> Self {
-        self.nondiff_argnums = argnums;
+        self.nondiff_argnums = normalized_argnums(argnums);
         self
     }
 
     /// Register a custom JVP rule via [`CustomJvp::defjvp`].
     pub fn defjvp<J>(self, jvp: J) -> CustomJvp<F, J> {
+        self.defjvp_with_symbolic_zeros(jvp, false)
+    }
+
+    /// Register a custom JVP rule with the source `symbolic_zeros` option.
+    pub fn defjvp_with_symbolic_zeros<J>(
+        self,
+        jvp: J,
+        symbolic_zeros: bool,
+    ) -> CustomJvp<F, J> {
         CustomJvp {
             fun: self.fun,
             jvp: Some(jvp),
             nondiff_argnums: self.nondiff_argnums,
+            symbolic_zeros,
         }
     }
 }
@@ -56,6 +68,11 @@ impl<F, J> CustomJvp<F, J> {
     /// Return non-differentiable argument indices.
     pub fn nondiff_argnums(&self) -> &[usize] {
         &self.nondiff_argnums
+    }
+
+    /// Return whether the JVP rule receives symbolic-zero tangents.
+    pub fn symbolic_zeros(&self) -> bool {
+        self.symbolic_zeros
     }
 
     /// Return whether a custom JVP rule has been registered.
@@ -101,6 +118,7 @@ pub struct CustomVjp<F, Fwd = (), Bwd = ()> {
     fwd: Option<Fwd>,
     bwd: Option<Bwd>,
     nondiff_argnums: Vec<usize>,
+    symbolic_zeros: bool,
 }
 
 impl<F> CustomVjp<F, (), ()> {
@@ -111,22 +129,34 @@ impl<F> CustomVjp<F, (), ()> {
             fwd: None,
             bwd: None,
             nondiff_argnums: Vec::new(),
+            symbolic_zeros: false,
         }
     }
 
     /// Specify non-differentiable argument indices.
     pub fn with_nondiff_argnums(mut self, argnums: Vec<usize>) -> Self {
-        self.nondiff_argnums = argnums;
+        self.nondiff_argnums = normalized_argnums(argnums);
         self
     }
 
     /// Register custom forward and backward VJP rules (source `defvjp`).
     pub fn defvjp<Fwd, Bwd>(self, fwd: Fwd, bwd: Bwd) -> CustomVjp<F, Fwd, Bwd> {
+        self.defvjp_with_symbolic_zeros(fwd, bwd, false)
+    }
+
+    /// Register custom VJP rules with the source `symbolic_zeros` option.
+    pub fn defvjp_with_symbolic_zeros<Fwd, Bwd>(
+        self,
+        fwd: Fwd,
+        bwd: Bwd,
+        symbolic_zeros: bool,
+    ) -> CustomVjp<F, Fwd, Bwd> {
         CustomVjp {
             fun: self.fun,
             fwd: Some(fwd),
             bwd: Some(bwd),
             nondiff_argnums: self.nondiff_argnums,
+            symbolic_zeros,
         }
     }
 }
@@ -140,6 +170,11 @@ impl<F, Fwd, Bwd> CustomVjp<F, Fwd, Bwd> {
     /// Return non-differentiable argument indices.
     pub fn nondiff_argnums(&self) -> &[usize] {
         &self.nondiff_argnums
+    }
+
+    /// Return whether the VJP forward rule receives symbolic-zero tangents.
+    pub fn symbolic_zeros(&self) -> bool {
+        self.symbolic_zeros
     }
 
     /// Return whether custom VJP rules have been registered.
@@ -183,4 +218,10 @@ impl<F, Fwd, Bwd> CustomVjp<F, Fwd, Bwd> {
 /// Construct a [`CustomVjp`] wrapper (source `jax.custom_vjp`).
 pub fn custom_vjp<F>(fun: F) -> CustomVjp<F, (), ()> {
     CustomVjp::new(fun)
+}
+
+fn normalized_argnums(mut argnums: Vec<usize>) -> Vec<usize> {
+    argnums.sort_unstable();
+    argnums.dedup();
+    argnums
 }

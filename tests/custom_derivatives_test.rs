@@ -11,6 +11,22 @@ fn custom_jvp_invokes_primal_and_registered_jvp_rule() {
 }
 
 #[test]
+fn custom_derivative_registration_normalizes_options() {
+    let jvp = custom_jvp(|x: f64| x)
+        .with_nondiff_argnums(vec![3, 1, 3])
+        .defjvp_with_symbolic_zeros(|x: f64, t: f64| (x, t), true);
+    assert_eq!(jvp.nondiff_argnums(), &[1, 3]);
+    assert!(jvp.symbolic_zeros());
+
+    let vjp = custom_vjp(|x: f64| x).defvjp_with_symbolic_zeros(
+        |x: f64| (x, x),
+        |x: f64, g: f64| x + g,
+        true,
+    );
+    assert!(vjp.symbolic_zeros());
+}
+
+#[test]
 fn custom_vjp_invokes_primal_fwd_and_bwd_rules() {
     let f = custom_vjp(|x: f64| x * x * x).defvjp(
         |x: f64| (x * x * x, x),
