@@ -6,6 +6,35 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+/// Compatibility fallback used when an older export omitted its platform.
+pub fn get_platform_from_device_kind(device_kind: &str) -> Result<&'static str, CoreIrError> {
+    let lowered = device_kind.to_ascii_lowercase();
+    if lowered.contains("cpu") {
+        Ok("cpu")
+    } else if lowered.contains("tpu") {
+        Ok("tpu")
+    } else if ["nvidia", "tesla", "amd"]
+        .iter()
+        .any(|name| lowered.contains(name))
+    {
+        Ok("gpu")
+    } else {
+        Err(value_error(format!(
+            "Got unexpected device_kind='{device_kind}'"
+        )))
+    }
+}
+
+/// Matches `_serialize_exported`'s recursive VJP precondition.
+pub fn validate_vjp_order(vjp_order: usize, has_vjp: bool) -> Result<(), CoreIrError> {
+    if vjp_order > 0 && !has_vjp {
+        return Err(value_error(
+            "serialization of an Exported that does not have vjps of high-enough order",
+        ));
+    }
+    Ok(())
+}
+
 /// Magic header identifying a `rust-jax` exported computation envelope.
 pub const EXPORT_MAGIC: &[u8; 4] = b"JXER";
 
@@ -83,7 +112,8 @@ impl ExportedEnvelope {
         let function_name = std::str::from_utf8(&bytes[12..name_end])
             .map_err(|_| value_error("invalid UTF-8 function name in export envelope"))?
             .to_owned();
-        let mlir_len = u64::from_le_bytes(bytes[name_end..name_end + 8].try_into().unwrap()) as usize;
+        let mlir_len =
+            u64::from_le_bytes(bytes[name_end..name_end + 8].try_into().unwrap()) as usize;
         let mlir_start = name_end + 8;
         let mlir_end = mlir_start
             .checked_add(mlir_len)

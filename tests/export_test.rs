@@ -198,3 +198,27 @@ fn export_serialization_version_and_decision_helpers() {
     assert_eq!(cc.to_string(), "custom_call:my_op");
     assert_eq!(cc.is_custom_call(), Some("my_op"));
 }
+
+#[test]
+fn generated_export_schema_and_compatibility_helpers_match_source() {
+    use jax::_src::export::serialization::{get_platform_from_device_kind, validate_vjp_order};
+    use jax::_src::export::serialization_generated::{
+        AbstractValueKind, DTypeKind, EXPORTED_FIELDS, EXPORTED_FLATBUFFER_FILE_IDENTIFIER,
+        PyTreeDefKind,
+    };
+
+    assert_eq!(EXPORTED_FLATBUFFER_FILE_IDENTIFIER, "JXEX");
+    assert_eq!(PyTreeDefKind::Custom as u8, 5);
+    assert_eq!(AbstractValueKind::AbstractToken as u8, 1);
+    assert_eq!(DTypeKind::KeyUnsafeRbg as u8, 29);
+    assert_eq!(EXPORTED_FIELDS.len(), 27);
+    assert_eq!(EXPORTED_FIELDS[0], "serialization_version");
+    assert_eq!(EXPORTED_FIELDS[26], "jax_version");
+
+    assert_eq!(get_platform_from_device_kind("NVIDIA H100").unwrap(), "gpu");
+    assert_eq!(get_platform_from_device_kind("cpu").unwrap(), "cpu");
+    assert!(get_platform_from_device_kind("unknown").is_err());
+    assert!(validate_vjp_order(0, false).is_ok());
+    assert!(validate_vjp_order(1, true).is_ok());
+    assert!(validate_vjp_order(1, false).is_err());
+}
