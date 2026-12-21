@@ -1,5 +1,9 @@
 //! Port of `jax/_src/callback.py` (pure/io callback options).
 
+use std::sync::Arc;
+
+use crate::_src::core::{CoreIrError, CoreIrValue, ShapeDtypeStruct, SourceError, SourceErrorClass};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CallbackKind {
     Pure,
@@ -29,5 +33,76 @@ impl CallbackSpec {
             ordered,
             vmap_method,
         }
+    }
+
+    pub fn debug() -> Self {
+        Self {
+            kind: CallbackKind::Debug,
+            ordered: false,
+            vmap_method: None,
+        }
+    }
+
+    pub fn validate_vmap_method(method: Option<&str>) -> Result<(), CoreIrError> {
+        const ALLOWED: &[&str] = &[
+            "sequential",
+            "sequential_unrolled",
+            "expand_dims",
+            "broadcast_all",
+            "legacy_vectorized",
+        ];
+        if method.is_some_and(|value| !ALLOWED.contains(&value)) {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!("vmap_method must be one of {ALLOWED:?}, but got: {method:?}"),
+            )));
+        }
+        Ok(())
+    }
+}
+
+pub type HostCallback =
+    Arc<dyn Fn(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> + Send + Sync>;
+
+/// Frontend descriptor passed to the native callback/lowering provider.
+#[derive(Clone)]
+pub struct CallbackDescriptor {
+    pub spec: CallbackSpec,
+    pub result_shape_dtypes: Vec<ShapeDtypeStruct>,
+    callback: HostCallback,
+}
+
+impl CallbackDescriptor {
+    pub fn invoke(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        (self.callback)(args)
+    }
+
+    pub fn result_shape_dtypes(&self) -> &[ShapeDtypeStruct] {
+        &self.result_shape_dtypes
+    }
+}
+
+pub fn pure_callback(
+    callback: HostCallback,
+    result_shape_dtypes: Vec<ShapeDtypeStruct>,
+    vmap_method: Option<String>,
+) -> Result<CallbackDescriptor, CoreIrError> {
+    CallbackSpec::validate_vmap_method(vmap_method.as_deref())?;
+    Ok(CallbackDescriptor {
+        spec: CallbackSpec::pure(vmap_method),
+        result_shape_dtypes,
+        callback,
+    })
+}
+
+pub fn io_callback(
+    callback: HostCallback,
+    result_shape_dtypes: Vec<ShapeDtypeStruct>,
+    ordered: bool,
+) -> CallbackDescriptor {
+    CallbackDescriptor {
+        spec: CallbackSpec::io(ordered, None),
+        result_shape_dtypes,
+        callback,
     }
 }
