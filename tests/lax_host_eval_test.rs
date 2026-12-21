@@ -14,6 +14,7 @@ use jax::_src::core::{
 use jax::_src::dtypes::DType;
 use jax::_src::host_array::HostArray;
 use jax::_src::lax::eval::{HostArrayEvalProvider, value_as_host_array};
+use jax::_src::lax::eval_jaxpr::eval_jaxpr_p;
 use jax::_src::source_info_util::new_source_info;
 use jax::_src::tree_util::PyTreeTuple;
 
@@ -65,6 +66,39 @@ fn tuple_value(values: &[i64]) -> CoreIrValue {
             .map(|value| Arc::new(BigInt::from(*value)) as CoreIrValue)
             .collect(),
     )) as CoreIrValue
+}
+
+#[test]
+fn eval_jaxpr_call_primitive_registers_contract_and_abstract_eval() {
+    let input = Var::new(aval(&[], DType::Float32));
+    let call_jaxpr = Jaxpr::new_normal(
+        &EmptyCtxProvider,
+        Vec::new(),
+        vec![input.clone()],
+        vec![Atom::Var(input)],
+        Vec::new(),
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let primitive = eval_jaxpr_p();
+    assert!(primitive.multiple_results());
+
+    let result = primitive
+        .abstract_eval(
+            &[Arc::new(aval(&[], DType::Float32)) as CoreIrValue],
+            &params(vec![("call_jaxpr", Arc::new(call_jaxpr) as CoreIrValue)]),
+        )
+        .unwrap();
+    let pair = result.downcast_ref::<jax::_src::core::JaxprTuple>().unwrap();
+    let items = pair.items();
+    assert_eq!(items.len(), 2);
+    let outputs = items[0].downcast_ref::<jax::_src::core::JaxprTuple>().unwrap();
+    assert_eq!(outputs.items().len(), 1);
+    assert!(outputs.items()[0].downcast_ref::<AbstractValueRef>().is_some());
+    assert!(items[1].downcast_ref::<Effects>().unwrap().is_empty());
 }
 
 fn run_binary(name: &str, lhs: f32, rhs: f32) -> f32 {
