@@ -1,4 +1,7 @@
-use jax::example_libraries::stax::{DenseParams, dense_apply, log_softmax, relu, sigmoid, softmax, tanh};
+use jax::example_libraries::stax::{
+    BatchNorm, Conv, Dense, DenseParams, Dropout, FanInSum, Flatten, Identity, MaxPool, Relu,
+    dense_apply, log_softmax, relu, sigmoid, softmax, tanh,
+};
 
 #[test]
 fn stax_dense_and_activations_work() {
@@ -18,4 +21,20 @@ fn stax_dense_and_activations_work() {
 
     assert!(DenseParams::new(vec![1.0], vec![0.0], 2, 2).is_err());
     assert!(dense_apply(&params, &[1.0], 1).is_err());
+
+    assert_eq!(Dense(2).unwrap().name, "Dense");
+    assert_eq!(
+        Conv(2, &[3, 3], Some(&[1, 1]), "VALID").unwrap().name,
+        "GeneralConv"
+    );
+    assert_eq!(MaxPool(&[2, 2], None, "SAME").unwrap().name, "MaxPool");
+    assert_eq!(
+        BatchNorm(&[0, 1], 1e-5, true, true).unwrap().name,
+        "BatchNorm"
+    );
+    assert_eq!(Dropout(0.5, "train").unwrap().name, "Dropout");
+    assert_eq!(Flatten.name, "Flatten");
+    assert_eq!(Identity.name, "Identity");
+    assert_eq!(FanInSum.name, "FanInSum");
+    assert_eq!(Relu.name, "Relu");
 }
