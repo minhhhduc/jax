@@ -8942,6 +8942,11 @@ fn check_jaxpr_inner(
         .read()
         .expect("Jaxpr invars lock poisoned")
         .clone();
+    let input_var_ids: HashSet<usize> = constvars
+        .iter()
+        .chain(invars.iter())
+        .map(Var::allocation_id)
+        .collect();
     for var in constvars.iter().chain(invars.iter()) {
         check_write(var, &var.aval(), &mut env, context)?;
     }
@@ -8975,6 +8980,13 @@ fn check_jaxpr_inner(
             }
             let jaxpr_effects = jaxpr.effects();
             for effect in eqn_effects.iter() {
+                if let Some(input_effect) = effect.as_effect().jaxpr_input_effect_var()
+                    && !input_var_ids.contains(&input_effect.input().allocation_id())
+                {
+                    return Err(check_error(
+                        "Invalid `JaxprInputEffect`: must correspond to a jaxpr invar",
+                    ));
+                }
                 if !jaxpr_effects.contains(effect.clone()) {
                     if effect.as_effect().jaxpr_input_atom_effect().is_some() {
                         return Err(check_error(format!(
