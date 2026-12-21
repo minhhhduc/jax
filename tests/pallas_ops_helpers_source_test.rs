@@ -997,8 +997,14 @@ fn pallas_random_splash_and_mosaic_gpu_core_source() {
         core::{SharedMemoryConfig, FWD_COMPAT_IR_VERSION},
         dialect_lowering::LoweringContextState,
         layout_inference::{
-            is_hopper, prime_decomposition, ValueSite, VariableType, DEFAULT_LAYOUT_INFERENCE_FUEL,
+            check_layout_assignment, is_hopper, prime_decomposition, ValueSite, VariableType,
+            DEFAULT_LAYOUT_INFERENCE_FUEL,
         },
+        constraints::{
+            Constant, MemorySpace, RegisterLayout as ConstraintRegisterLayout, SmemTransforms,
+            Variable,
+        },
+        layouts::{FragmentedLayout, LayoutKind},
         test_util::RegisterLayout,
     };
     use jax::experimental::pallas::ops::tpu::{
@@ -1043,6 +1049,25 @@ fn pallas_random_splash_and_mosaic_gpu_core_source() {
     assert!(!is_hopper((10, 0)));
     assert_eq!(prime_decomposition(360).unwrap(), vec![2, 2, 2, 3, 3, 5]);
     assert!(prime_decomposition(0).is_err());
+
+    let reg_var = Variable::new("reg", vec![8, 8], MemorySpace::Reg);
+    let reg_layout = Constant::RegisterLayout(ConstraintRegisterLayout {
+        value: FragmentedLayout::WGSplatFragLayout { shape: vec![8, 8] },
+    });
+    assert!(check_layout_assignment(&reg_var, &reg_layout).is_ok());
+    let bad_layout = Constant::SmemTransforms(SmemTransforms::new(Some(vec![4]), None).unwrap());
+    let error = check_layout_assignment(&reg_var, &bad_layout).unwrap_err();
+    assert!(matches!(
+        error,
+        jax::_src::core::CoreIrError::Source(error)
+            if error.class() == jax::_src::core::SourceErrorClass::ValueError
+                && error.message().contains("memory space REG")
+    ));
+
+    let named = Constant::RegisterLayout(ConstraintRegisterLayout {
+        value: FragmentedLayout::Named(LayoutKind::Wgmma),
+    });
+    assert!(check_layout_assignment(&reg_var, &named).is_err());
 }
 
 #[test]
