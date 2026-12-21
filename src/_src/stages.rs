@@ -94,6 +94,21 @@ impl Compiled {
         &self.executable
     }
 
+    /// Return the replica count reported by the native executable.
+    pub fn num_replicas(&self) -> Result<usize, CompilerError> {
+        Ok(self.executable.get_executable()?.num_replicas()?)
+    }
+
+    /// Return the partition count reported by the native executable.
+    pub fn num_partitions(&self) -> Result<usize, CompilerError> {
+        Ok(self.executable.get_executable()?.num_partitions()?)
+    }
+
+    /// Return output dimensions copied from the native executable metadata.
+    pub fn output_dimensions(&self) -> Result<Vec<Vec<i64>>, CompilerError> {
+        Ok(self.executable.get_executable()?.output_dimensions()?)
+    }
+
     /// Execute the compiled program on device-backed [`Array`] arguments.
     pub fn call(
         &self,
