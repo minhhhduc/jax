@@ -1,4 +1,6 @@
-use jax::experimental::checkify::{CheckifyError, ErrorCategory};
+use jax::experimental::checkify::{
+    CheckifyError, Error, ErrorCategory, all_checks, check, check_error, checkify, debug_check,
+};
 use jax::experimental::compute_on::{ComputeOnOptions, check_valid_compute_type, compute_on};
 use jax::experimental::random::stateful_rng;
 use jax::experimental::shard_map::{ShardMapOptions, shard_map};
@@ -37,4 +39,16 @@ fn experimental_frontend_contract_batch() {
 
     let mut rng = stateful_rng(7);
     assert_ne!(rng.next_key(), rng.next_key());
+}
+
+#[test]
+fn experimental_checkify_frontend_contract() {
+    assert_eq!(all_checks.len(), 4);
+    assert!(check(true, "ok").is_ok());
+    assert!(debug_check(false, "boom").unwrap_err().to_string().contains("check"));
+
+    let (error, value) = checkify(|| 11_u32)();
+    assert_eq!(value, 11);
+    assert!(check_error(&error).is_ok());
+    assert_eq!(Error::ok(), error);
 }
