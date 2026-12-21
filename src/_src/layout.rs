@@ -4,6 +4,12 @@
 use std::cell::Cell;
 use std::fmt;
 
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
 /// Sentinel representing automatic device layout selection (source `AutoLayout`).
 #[derive(Clone, Copy, Debug, Default, Eq, Hash, PartialEq)]
 pub struct AutoLayoutSingleton;
@@ -92,6 +98,32 @@ impl Layout {
     /// Return the corresponding XLA `minor_to_major` order.
     pub fn minor_to_major(&self) -> Vec<usize> {
         self.major_to_minor.iter().copied().rev().collect()
+    }
+
+    /// Return a copy with selected fields replaced (`Layout.update`).
+    pub fn update(
+        &self,
+        major_to_minor: Option<Vec<usize>>,
+        tiling: Option<Option<Vec<Vec<usize>>>>,
+        sub_byte_element_size_in_bits: Option<usize>,
+    ) -> Self {
+        Self {
+            major_to_minor: major_to_minor.unwrap_or_else(|| self.major_to_minor.clone()),
+            tiling: tiling.unwrap_or_else(|| self.tiling.clone()),
+            sub_byte_element_size_in_bits: sub_byte_element_size_in_bits
+                .unwrap_or(self.sub_byte_element_size_in_bits),
+        }
+    }
+
+    /// Validate that this layout rank matches an array shape rank.
+    pub fn check_compatible_aval(&self, aval_shape: &[usize]) -> Result<(), CoreIrError> {
+        if self.major_to_minor.len() != aval_shape.len() {
+            return Err(value_error(format!(
+                "Length of major_to_minor and the rank of the value should match. Got major_to_minor={:?} and shape={aval_shape:?}",
+                self.major_to_minor
+            )));
+        }
+        Ok(())
     }
 }
 
