@@ -132,12 +132,49 @@ pub fn searchsorted(
             "searchsorted: a must be one-dimensional".to_string(),
         )));
     }
+    let sorter_array = sorter.map(host_array).transpose()?;
+    if let Some(sorter_array) = &sorter_array {
+        if sorter_array.shape() != array.shape() {
+            return Err(CoreIrError::Source(SourceError::new(
+                crate::_src::core::SourceErrorClass::ValueError,
+                "searchsorted: sorter must have the same shape as a".to_string(),
+            )));
+        }
+        if !matches!(
+            sorter_array.dtype(),
+            DType::Int8
+                | DType::Int16
+                | DType::Int32
+                | DType::Int64
+                | DType::Uint8
+                | DType::Uint16
+                | DType::Uint32
+                | DType::Uint64
+        ) {
+            return Err(CoreIrError::Source(SourceError::new(
+                crate::_src::core::SourceErrorClass::TypeError,
+                "searchsorted: sorter must contain integer indices".to_string(),
+            )));
+        }
+    }
     let order: Vec<usize> = match sorter {
         Some(sorter) => storage_to_nums(host_array(sorter)?.storage())
             .into_iter()
             .map(num_to_i128)
-            .map(|value| value as usize)
-            .collect(),
+            .map(|value| {
+                if value < 0 || value >= array.shape()[0] as i128 {
+                    Err(CoreIrError::Source(SourceError::new(
+                        crate::_src::core::SourceErrorClass::ValueError,
+                        format!(
+                            "searchsorted: sorter index {value} is out of bounds for length {}",
+                            array.shape()[0]
+                        ),
+                    )))
+                } else {
+                    Ok(value as usize)
+                }
+            })
+            .collect::<Result<_, _>>()?,
         None => (0..array.shape()[0]).collect(),
     };
     let ordered: Vec<crate::_src::host_array::Num> = storage_to_nums(array.storage());

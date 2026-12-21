@@ -132,3 +132,18 @@ fn lexsort_take_along_axis_and_searchsorted() {
     .unwrap();
     assert_eq!(i32_data(&via_sorter), vec![2]);
 }
+
+#[test]
+fn searchsorted_sorter_contract_rejects_invalid_indices() {
+    let sorted: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![1, 3, 5]));
+    let query: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![4]));
+
+    let wrong_shape: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![0, 1]));
+    assert!(numpy::searchsorted(&sorted, &query, "left", Some(&wrong_shape)).is_err());
+
+    let negative: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![-1, 0, 1]));
+    assert!(numpy::searchsorted(&sorted, &query, "left", Some(&negative)).is_err());
+
+    let non_integer: CoreIrValue = Arc::new(HostArray::from_vec_f32(vec![0.0, 1.0, 2.0]));
+    assert!(numpy::searchsorted(&sorted, &query, "left", Some(&non_integer)).is_err());
+}
