@@ -1,6 +1,7 @@
 //! Source translation of `jax/experimental/mosaic/gpu/layouts.py`.
 
 use crate::_src::core::CoreIrError;
+use crate::experimental::mosaic::gpu::launch_context::{MemRefTransform, TileTransform};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LayoutKind {
@@ -64,6 +65,55 @@ pub enum LayoutAttr {
     },
 }
 
+/// The Mosaic dialect swizzle values accepted by `SwizzleTransformAttr`.
+///
+/// The generated Python enum exposes the byte width as its value; keeping that
+/// value here lets the front-end descriptor remain independent of MLIR.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[repr(usize)]
+pub enum SwizzlingMode {
+    NoSwizzle = 0,
+    Byte128 = 128,
+    Byte64 = 64,
+    Byte32 = 32,
+}
+
+impl SwizzlingMode {
+    pub const fn value(self) -> usize {
+        self as usize
+    }
+}
+
+impl TryFrom<usize> for SwizzlingMode {
+    type Error = CoreIrError;
+
+    fn try_from(value: usize) -> Result<Self, Self::Error> {
+        match value {
+            0 => Ok(Self::NoSwizzle),
+            128 => Ok(Self::Byte128),
+            64 => Ok(Self::Byte64),
+            32 => Ok(Self::Byte32),
+            _ => Err(CoreIrError::NotImplemented {
+                method: "layouts.from_transform_attr swizzle mode",
+            }),
+        }
+    }
+}
+
+/// Native-independent descriptors corresponding to Mosaic transform attrs.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransformAttr {
+    Tile { tiling: Vec<usize> },
+    Swizzle { mode: SwizzlingMode },
+}
+
+/// Result of decoding a transform descriptor at the front-end boundary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TransformValue {
+    MemRef(MemRefTransform),
+    Swizzle(SwizzlingMode),
+}
+
 impl FragmentedLayout {
     /// The first tiling action is the divisibility-constrained base tile.
     pub fn base_tile_shape(&self) -> Option<&[i64]> {
@@ -122,6 +172,36 @@ pub fn from_layout_attr(attr: &LayoutAttr) -> FragmentedLayout {
             lane_dims: lane_dims.clone(),
             vector_dim: *vector_dim,
         },
+    }
+}
+
+/// Convert a memory-reference transform to its Mosaic dialect descriptor.
+pub fn to_transform_attr(transform: &MemRefTransform) -> Result<TransformAttr, CoreIrError> {
+    match transform {
+        MemRefTransform::Tile(tile) => Ok(TransformAttr::Tile {
+            tiling: tile.tiling.clone(),
+        }),
+        _ => Err(CoreIrError::NotImplemented {
+            method: "layouts.to_transform_attr non-tile transform",
+        }),
+    }
+}
+
+/// Convert a swizzle enum to its Mosaic dialect descriptor.
+pub const fn to_swizzle_transform_attr(mode: SwizzlingMode) -> TransformAttr {
+    TransformAttr::Swizzle { mode }
+}
+
+/// Decode a Mosaic transform descriptor into its front-end value.
+pub fn from_transform_attr(attr: &TransformAttr) -> Result<TransformValue, CoreIrError> {
+    match attr {
+        TransformAttr::Tile { tiling } => Ok(TransformValue::MemRef(MemRefTransform::Tile(
+            TileTransform {
+                tiling: tiling.clone(),
+                rounding: None,
+            },
+        ))),
+        TransformAttr::Swizzle { mode } => Ok(TransformValue::Swizzle(*mode)),
     }
 }
 
