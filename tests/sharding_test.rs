@@ -4,8 +4,8 @@ use jax::_src::mesh::{Mesh, MeshDevice, MeshDevices};
 use jax::_src::partition_spec::{PartitionInput, PartitionSpec};
 use jax::_src::sharding::{NamedSharding, Sharding, SingleDeviceSharding};
 use jax::_src::sharding_impls::{
-    _slice_as_tuple, explode_superdims, is_unspecified, strides_for_sizes, unflatten_array,
-    unflatten_superdims, UNSPECIFIED,
+    _slice_as_tuple, UNSPECIFIED, explode_superdims, is_unspecified, strides_for_sizes,
+    unflatten_array, unflatten_superdims, validate_partition_spec_resources,
 };
 use num_bigint::BigInt;
 
@@ -126,6 +126,37 @@ fn named_sharding_computes_shard_shape_and_validates_axes() {
     .unwrap();
     let empty_sharding = NamedSharding::new(empty_mesh, empty_spec, None).unwrap();
     assert!(empty_sharding.shard_shape(&[8]).is_err());
+}
+
+#[test]
+fn axis_resources_contracts_reject_unconstrained_and_duplicate_axes() {
+    let duplicate = PartitionSpec::new(
+        vec![
+            PartitionInput::Axis("x".to_owned()),
+            PartitionInput::Axis("x".to_owned()),
+        ],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        None,
+    )
+    .unwrap();
+    let duplicate_error =
+        validate_partition_spec_resources(&duplicate, "in_shardings", false).unwrap_err();
+    assert_eq!(
+        duplicate_error.class(),
+        jax::_src::core::SourceErrorClass::Exception
+    );
+    assert!(duplicate_error.message().contains("duplicate entries"));
+
+    let unconstrained = PartitionSpec::new(
+        vec![PartitionInput::Unconstrained],
+        BTreeSet::new(),
+        BTreeSet::new(),
+        None,
+    )
+    .unwrap();
+    assert!(validate_partition_spec_resources(&unconstrained, "out_shardings", false).is_err());
+    assert!(validate_partition_spec_resources(&unconstrained, "out_shardings", true).is_ok());
 }
 
 #[test]
