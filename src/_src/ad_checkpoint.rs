@@ -70,6 +70,11 @@ pub fn dots_saveable() -> RematPolicy {
     })
 }
 
+/// Source compatibility alias `checkpoint_policies.checkpoint_dots`.
+pub fn checkpoint_dots() -> RematPolicy {
+    dots_saveable()
+}
+
 /// Source `dots_with_no_batch_dims_saveable`.
 pub fn dots_with_no_batch_dims_saveable() -> RematPolicy {
     Arc::new(|call| {
@@ -95,6 +100,11 @@ pub fn dots_with_no_batch_dims_saveable() -> RematPolicy {
             _ => RematPolicyResult::Bool(false),
         }
     })
+}
+
+/// Source compatibility alias `checkpoint_policies.checkpoint_dots_with_no_batch_dims`.
+pub fn checkpoint_dots_with_no_batch_dims() -> RematPolicy {
+    dots_with_no_batch_dims_saveable()
 }
 
 /// Source `offload_dot_with_no_batch_dims`.
@@ -291,6 +301,22 @@ pub fn checkpoint_name(x: &CoreIrValue, name: &str) -> Result<CoreIrValue, CoreI
 /// Source `checkpoint_name_fwd` (the same identity binding on the forward path).
 pub fn checkpoint_name_fwd(x: &CoreIrValue, name: &str) -> Result<CoreIrValue, CoreIrError> {
     checkpoint_name(x, name)
+}
+
+/// Source `checkpoint_name3`, whose public argument order is name then value.
+pub fn checkpoint_name3(name: &str, x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    checkpoint_name(x, name)
+}
+
+/// Source `jax.checkpoint_policies` namespace.
+pub mod checkpoint_policies {
+    pub use super::{
+        checkpoint_dots, checkpoint_dots_with_no_batch_dims, dots_saveable,
+        dots_with_no_batch_dims_saveable, everything_saveable, nothing_saveable,
+        offload_dot_with_no_batch_dims, save_and_offload_only_these_names,
+        save_any_names_but_these, save_anything_except_these_names, save_from_both_policies,
+        save_only_these_names,
+    };
 }
 
 /// Register the source `name_jvp` and `name_batcher` rules once.

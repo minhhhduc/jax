@@ -1,14 +1,16 @@
 //! Remat policy decisions from `jax/_src/ad_checkpoint.py`.
 
+use std::any::Any;
 use std::sync::{Arc, RwLock};
 
 use indexmap::IndexMap;
 use num_bigint::BigInt;
 
 use jax::_src::ad_checkpoint::{
-    PolicyCall, checkpoint_name, checkpoint_name_fwd, dots_saveable,
-    dots_with_no_batch_dims_saveable, everything_saveable, install_name_rules, name_p,
-    nothing_saveable, offload_dot_with_no_batch_dims, remat_partial_eval_custom_params_updater,
+    PolicyCall, checkpoint_dots, checkpoint_dots_with_no_batch_dims, checkpoint_name,
+    checkpoint_name3, checkpoint_name_fwd, dots_saveable, dots_with_no_batch_dims_saveable,
+    everything_saveable, install_name_rules, name_p, nothing_saveable,
+    offload_dot_with_no_batch_dims, remat_partial_eval_custom_params_updater,
     save_and_offload_only_these_names, save_any_names_but_these, save_from_both_policies,
     save_only_these_names, try_save_from_both_policies,
 };
@@ -67,6 +69,44 @@ fn constant_policies_and_dot_policies() {
         params: &no_params,
     };
     assert_eq!(dots_saveable()(&add_call), RematPolicyResult::Bool(false));
+}
+
+#[test]
+fn checkpoint_policy_aliases_and_name3_match_source_surface() {
+    let dot = PrimitiveRef::from(&primitive("dot_general"));
+    let add = PrimitiveRef::from(&primitive("add"));
+    let params = JaxprParams::default();
+    let dot_call = PolicyCall {
+        primitive: &dot,
+        avals: &[],
+        params: &params,
+    };
+    let add_call = PolicyCall {
+        primitive: &add,
+        avals: &[],
+        params: &params,
+    };
+    assert_eq!(checkpoint_dots()(&dot_call), dots_saveable()(&dot_call));
+    assert_eq!(
+        checkpoint_dots_with_no_batch_dims()(&add_call),
+        dots_with_no_batch_dims_saveable()(&add_call)
+    );
+
+    let value: CoreIrValue = Arc::new(HostArray::from_vec_i32(vec![7]));
+    let named = checkpoint_name3("alias", &value).unwrap();
+    let forwarded = checkpoint_name_fwd(&value, "alias").unwrap();
+    assert_eq!(
+        (&*named as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        (&*forwarded as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage()
+    );
+    let namespace_policy = jax::_src::ad_checkpoint::checkpoint_policies::checkpoint_dots();
+    assert_eq!(namespace_policy(&dot_call), RematPolicyResult::Bool(true));
 }
 
 #[test]
