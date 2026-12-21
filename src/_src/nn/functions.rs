@@ -397,12 +397,18 @@ pub fn glu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
         for i in 0..half {
             let a = row[i];
             let b = row[half + i];
-            out.push((a / (1.0 + (-b).exp())) as f32);
+            out.push(a / (1.0 + (-b).exp()));
         }
     }
+    let dtype = match host.dtype() {
+        crate::_src::dtypes::DType::Float64 => crate::_src::dtypes::DType::Float64,
+        _ => crate::_src::dtypes::DType::Float32,
+    };
+    let nums: Vec<crate::_src::host_array::Num> =
+        out.into_iter().map(crate::_src::host_array::Num::F).collect();
     let arr = crate::_src::host_array::HostArray::from_storage(
         shape,
-        crate::_src::host_array::HostStorage::F32(out),
+        crate::_src::host_array::nums_to_storage(&nums, dtype),
     )
     .map_err(|e| {
         SourceError::new(
@@ -456,17 +462,25 @@ pub fn standardize(x: &CoreIrValue, epsilon: f64) -> Result<CoreIrValue, SourceE
         .map(crate::_src::host_array::num_to_f64)
         .collect();
     let mut out = Vec::with_capacity(vals.len());
-    for row in vals.chunks_exact(last) {
-        let mean = row.iter().sum::<f64>() / last as f64;
-        let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / last as f64;
-        let denom = (var + epsilon).sqrt();
-        for &v in row {
-            out.push(((v - mean) / denom) as f32);
+    if last > 0 {
+        for row in vals.chunks_exact(last) {
+            let mean = row.iter().sum::<f64>() / last as f64;
+            let var = row.iter().map(|v| (v - mean) * (v - mean)).sum::<f64>() / last as f64;
+            let denom = (var + epsilon).sqrt();
+            for &v in row {
+                out.push((v - mean) / denom);
+            }
         }
     }
+    let dtype = match host.dtype() {
+        crate::_src::dtypes::DType::Float64 => crate::_src::dtypes::DType::Float64,
+        _ => crate::_src::dtypes::DType::Float32,
+    };
+    let nums: Vec<crate::_src::host_array::Num> =
+        out.into_iter().map(crate::_src::host_array::Num::F).collect();
     let arr = crate::_src::host_array::HostArray::from_storage(
         shape,
-        crate::_src::host_array::HostStorage::F32(out),
+        crate::_src::host_array::nums_to_storage(&nums, dtype),
     )
     .map_err(|e| {
         SourceError::new(
