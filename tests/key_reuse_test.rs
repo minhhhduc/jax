@@ -36,6 +36,10 @@ fn key_reuse_signature_partitions_flow_and_validates_sinks() {
 
     let mut tracker = KeyReuseTracker::new();
     tracker
+        .check_signature(&signature, &[11, 12], "random_bits")
+        .unwrap();
+    assert_eq!(tracker.consumed_count(), 0);
+    tracker
         .consume_signature(&signature, &[11, 12], "random_bits")
         .unwrap();
     assert!(tracker.is_consumed(12));
