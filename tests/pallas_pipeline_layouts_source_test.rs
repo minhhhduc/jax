@@ -10,6 +10,10 @@ use jax::experimental::mosaic::gpu::layouts::{
     FragmentedLayout, LayoutAttr, LayoutKind, SwizzlingMode, TransformAttr, TransformValue,
     WarpOrLaneDim,
 };
+use jax::experimental::mosaic::gpu::dialect_lowering::{
+    memref_transforms_from_transforms_attr, swizzle_from_transforms_attr, tile_offset,
+    tile_strides,
+};
 use jax::experimental::mosaic::gpu::launch_context::{MemRefTransform, TileTransform};
 
 #[test]
@@ -129,4 +133,36 @@ fn mosaic_gpu_transform_attrs_roundtrip_frontend_contract() {
         to_transform_attr(&unsupported),
         Err(CoreIrError::NotImplemented { .. })
     ));
+}
+
+#[test]
+fn mosaic_gpu_dialect_transform_helpers_match_source_contracts() {
+    let attrs = vec![
+        TransformAttr::Tile { tiling: vec![8, 4] },
+        TransformAttr::Swizzle {
+            mode: SwizzlingMode::Byte128,
+        },
+    ];
+    assert_eq!(
+        swizzle_from_transforms_attr(&attrs).unwrap(),
+        SwizzlingMode::Byte128
+    );
+    assert_eq!(memref_transforms_from_transforms_attr(&attrs).len(), 1);
+    assert!(swizzle_from_transforms_attr(&[
+        TransformAttr::Swizzle {
+            mode: SwizzlingMode::Byte32,
+        },
+        TransformAttr::Swizzle {
+            mode: SwizzlingMode::Byte64,
+        },
+    ])
+    .is_err());
+
+    assert_eq!(tile_offset(&[0, 32, 64], &[16, 32]).unwrap(), vec![0, 2, 2, 0, 0]);
+    assert!(tile_offset(&[1, 32], &[16, 32]).is_err());
+    assert_eq!(
+        tile_strides(&[2048, 32, 1], &[8, 4]).unwrap(),
+        vec![2048, 256, 32, 4, 1]
+    );
+    assert!(tile_strides(&[32, 2048, 1], &[8, 4]).is_err());
 }
