@@ -2,6 +2,7 @@
 //! (`DEFAULT_LAYOUT_INFERENCE_FUEL`, `VariableType`, and `ValueSite`).
 
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::experimental::mosaic::gpu::constraints::{self, Constant, Variable};
 
 pub const KERNEL_NAME: &str = "layout_inference";
 pub const DEFAULT_LAYOUT_INFERENCE_FUEL: usize = 100_000;
@@ -82,4 +83,30 @@ pub fn prime_decomposition(mut value: usize) -> Result<Vec<usize>, CoreIrError> 
         factors.push(value);
     }
     Ok(factors)
+}
+
+/// Validate a candidate layout before it is attached to an IR value.
+///
+/// This is the front-end contract used by layout inference; native lowering
+/// remains responsible for materializing the accepted descriptor.
+pub fn check_layout_assignment(
+    variable: &Variable,
+    layout: &Constant,
+) -> Result<(), CoreIrError> {
+    if constraints::is_valid_assignment(variable, layout) {
+        return Ok(());
+    }
+
+    let layout_type = match layout {
+        Constant::RegisterLayout(_) => "RegisterLayout",
+        Constant::TmemLayout(_) => "TmemLayout",
+        Constant::SmemTransforms(_) => "SMEMTransforms",
+    };
+    Err(CoreIrError::Source(SourceError::new(
+        SourceErrorClass::ValueError,
+        format!(
+            "Variable {variable} in memory space {} should not be assigned a layout of type {layout_type}. This is a bug.",
+            variable.memory_space
+        ),
+    )))
 }
