@@ -3,8 +3,11 @@ use jax::experimental::colocated_python::api::{colocated_cpu_device_ids, DeviceI
 use jax::experimental::colocated_python::func::{
     OutputSpecsFn, Specialization, SpecializationUpdate,
 };
+use jax::experimental::colocated_python::func_backend::ResultStore;
+use jax::experimental::colocated_python::obj_backend::{ConsumableRef, ObjectStore};
 use jax::experimental::colocated_python::ColocatedSpec;
 use jax::experimental::colocated_python::obj::InstanceRegistry;
+use jax::_src::core::{SourceError, SourceErrorClass};
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -103,4 +106,55 @@ fn colocated_specialization_update_rejects_duplicate_contract_fields() {
         .unwrap()
         .to_string()
         .contains("out_specs_fn already specified"));
+}
+
+#[test]
+fn colocated_backend_stores_preserve_single_use_and_initialization_contracts() {
+    let results = ResultStore::new();
+    results.push(9, [4, 8]).unwrap();
+    assert_eq!(results.pop(9).unwrap(), vec![4, 8]);
+    assert!(results.push(9, [1]).is_ok());
+    assert!(results.push(9, [2]).is_err());
+    assert!(results.pop(99).is_err());
+
+    let reference = ConsumableRef::new(String::from("backend-object"));
+    let held = reference.consume().unwrap();
+    assert_eq!(&*held, "backend-object");
+    assert_eq!(reference.consume().as_deref().map(String::as_str), Some("backend-object"));
+    drop(held);
+    assert!(reference.consume().is_none());
+
+    let store = ObjectStore::<String>::new();
+    let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let first_calls = calls.clone();
+    assert_eq!(
+        &*store
+            .get_or_create(7, move || {
+                first_calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                Ok(Arc::new(String::from("initialized")))
+            })
+            .unwrap(),
+        "initialized"
+    );
+    assert_eq!(
+        &*store
+            .get_or_create(7, || Ok(Arc::new(String::from("must-not-run"))))
+            .unwrap(),
+        "initialized"
+    );
+    assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+    let failing = ObjectStore::<String>::new();
+    let first_error = failing
+        .get_or_create(8, || {
+            Err(SourceError::new(SourceErrorClass::RuntimeError, "init failed"))
+        })
+        .err()
+        .unwrap();
+    let second_error = failing
+        .get_or_create(8, || Ok(Arc::new(String::from("must-not-run"))))
+        .err()
+        .unwrap();
+    assert_eq!(first_error.class(), SourceErrorClass::RuntimeError);
+    assert_eq!(second_error.message, "init failed");
 }
