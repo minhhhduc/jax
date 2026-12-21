@@ -104,3 +104,19 @@ fn numpy_util_shape_contracts_broadcast_and_reject_overflow() {
     assert_eq!(checked_shape_size(&[2, 3, 4]).unwrap(), 24);
     assert!(checked_shape_size(&[usize::MAX, 2]).is_err());
 }
+
+#[test]
+fn array_constructor_shape_contract_rejects_mismatched_values() {
+    use jax::_src::numpy::array_constructors::array_with_shape;
+
+    let value = array_with_shape(vec![1.0, 2.0, 3.0, 4.0], vec![2, 2]).unwrap();
+    assert_eq!(
+        (&*value as &dyn std::any::Any)
+            .downcast_ref::<jax::_src::host_array::HostArray>()
+            .unwrap()
+            .shape(),
+        &[2, 2]
+    );
+    assert!(array_with_shape(vec![1.0, 2.0], vec![3]).is_err());
+    assert!(array_with_shape(Vec::new(), vec![usize::MAX, 2]).is_err());
+}
