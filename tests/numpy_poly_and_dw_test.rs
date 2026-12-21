@@ -1,8 +1,10 @@
 use jax::_src::lax::double_word::DoubleWord;
-use jax::_src::numpy::polynomial::{polyadd, polyder, polyint, polymul, polysub, polyval};
+use jax::_src::numpy::polynomial::{poly, polyadd, polyder, polyint, polymul, polysub, polyval};
 
 #[test]
 fn polynomial_operations_match_numpy_conventions() {
+    assert_eq!(poly(&[1.0, 2.0, 3.0]), vec![1.0, -6.0, 11.0, -6.0]);
+    assert_eq!(poly(&[]), vec![1.0]);
     assert_eq!(polyval(&[1.0, -2.0, 1.0], 3.0), 4.0);
     assert_eq!(polyadd(&[1.0, 2.0], &[3.0, 4.0, 5.0]), vec![3.0, 5.0, 7.0]);
     assert_eq!(polysub(&[1.0, 2.0, 3.0], &[1.0, 2.0, 1.0]), vec![2.0]);
