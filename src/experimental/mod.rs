@@ -1,5 +1,7 @@
 //! Experimental public APIs following the upstream JAX namespace.
 
+use crate::_src::core::CoreIrError;
+
 pub mod array_serialization;
 pub mod buffer_callback;
 pub mod checkify;
@@ -34,3 +36,17 @@ pub mod topologies;
 pub mod transfer;
 pub mod x64_context;
 pub mod xla_metadata;
+
+pub use crate::_src::callback::io_callback;
+pub use crate::_src::dtypes::primal_tangent_dtype;
+pub use crate::_src::earray::EArray;
+
+pub const EXPERIMENTAL_PUBLIC_EXPORTS: &[&str] = &["io_callback", "primal_tangent_dtype", "EArray"];
+
+pub fn has_experimental_export(name: &str) -> bool {
+    EXPERIMENTAL_PUBLIC_EXPORTS.contains(&name)
+}
+
+pub fn native_boundary(operation: &'static str) -> CoreIrError {
+    CoreIrError::UnsupportedProvider { operation }
+}
