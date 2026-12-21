@@ -69,8 +69,14 @@ pub fn ptx_dtype_str(dtype: DType, is_signed: Option<bool>) -> Result<String, Co
     match dtype {
         DType::Float8E4M3Fn => Ok("e4m3".to_owned()),
         DType::Float8E5M2 => Ok("e5m2".to_owned()),
-        DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64
-        | DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 => {
+        DType::Int8
+        | DType::Int16
+        | DType::Int32
+        | DType::Int64
+        | DType::Uint8
+        | DType::Uint16
+        | DType::Uint32
+        | DType::Uint64 => {
             let signed = is_signed.ok_or_else(|| {
                 CoreIrError::Source(SourceError::new(
                     SourceErrorClass::ValueError,
@@ -88,6 +94,98 @@ pub fn ptx_dtype_str(dtype: DType, is_signed: Option<bool>) -> Result<String, Co
         }
         other => Ok(format!("{other:?}")),
     }
+}
+
+/// Validate the source `mma` operand shapes before native lowering.
+pub fn validate_mma_shape_contract(
+    a_shape: &[usize],
+    b_shape: &[usize],
+    accumulator_shape: &[usize],
+) -> Result<(usize, usize, usize), CoreIrError> {
+    let [m, k] = a_shape else {
+        return Err(value_error(format!(
+            "Expected rank-2 A shape, got {a_shape:?}"
+        )));
+    };
+    let [k2, n] = b_shape else {
+        return Err(value_error(format!(
+            "Expected rank-2 B shape, got {b_shape:?}"
+        )));
+    };
+    let [m2, n2] = accumulator_shape else {
+        return Err(value_error(format!(
+            "Expected rank-2 accumulator shape, got {accumulator_shape:?}"
+        )));
+    };
+    if m != m2 {
+        return Err(value_error(format!("M mismatch: {m} != {m2}")));
+    }
+    if n != n2 {
+        return Err(value_error(format!("N mismatch: {n} != {n2}")));
+    }
+    if k != k2 {
+        return Err(value_error(format!("K mismatch: {k} != {k2}")));
+    }
+    Ok((*m, *n, *k))
+}
+
+/// Validate the source `mma` dtype and accumulator contract.
+pub fn validate_mma_dtype_contract(
+    operand_dtype: DType,
+    other_operand_dtype: DType,
+    accumulator_dtype: DType,
+    accumulator_signed: Option<bool>,
+) -> Result<(), CoreIrError> {
+    if operand_dtype != other_operand_dtype {
+        return Err(value_error(format!(
+            "Dtype mismatch: {operand_dtype} != {other_operand_dtype}"
+        )));
+    }
+    if !matches!(
+        operand_dtype,
+        DType::Bfloat16
+            | DType::Float16
+            | DType::Float64
+            | DType::Float8E4M3Fn
+            | DType::Float8E5M2
+            | DType::Int4
+            | DType::Int8
+    ) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            format!("Unsupported operand type: {operand_dtype}"),
+        )));
+    }
+    if operand_dtype == DType::Int4 || operand_dtype == DType::Int8 {
+        if accumulator_dtype != DType::Int32 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::NotImplementedError,
+                "Only s32 accumulator supported for integer operands",
+            )));
+        }
+        if accumulator_signed != Some(true) {
+            return Err(value_error(
+                "Only signed accumulator supported for integer operands",
+            ));
+        }
+    } else if operand_dtype == DType::Float64 {
+        if accumulator_dtype != DType::Float64 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::NotImplementedError,
+                "Only f64 accumulator supported for f64 operands",
+            )));
+        }
+    } else if accumulator_dtype != DType::Float32 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "Only f32 accumulator supported for floating operands",
+        )));
+    }
+    Ok(())
+}
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
 use crate::experimental::mosaic::gpu::fragmented_array::{LayoutDim, Tiling};
@@ -158,11 +256,7 @@ impl MmaLayouts {
             -1,
         )?;
         let rhs = MmaTiledLayout::new(
-            vec![
-                vec![k, n_warps * 8],
-                vec![sub_k, 8],
-                vec![elems_per_reg, 1],
-            ],
+            vec![vec![k, n_warps * 8], vec![sub_k, 8], vec![elems_per_reg, 1]],
             vec![LayoutDim::Replicated(4 / n_warps), LayoutDim::Dim(-5)],
             vec![LayoutDim::Dim(-3), LayoutDim::Dim(-4)],
             -2,
