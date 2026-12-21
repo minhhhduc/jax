@@ -85,6 +85,15 @@ fn module_errors_match_the_source() {
     .unwrap_err())
     .message()
     .contains("The function can only return kernel results"));
+    assert!(source_error(find_mgpu_call(&[
+        call.clone(),
+        TorchOp::Return {
+            operands: vec![ReturnOperand::KernelResult(1)],
+        },
+    ])
+    .unwrap_err())
+    .message()
+    .contains("The function can only return kernel results"));
 
     let constant = |shaped, splat, i32| TorchOp::Constant {
         label: "constant".to_owned(),
