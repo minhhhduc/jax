@@ -39,15 +39,24 @@ pub fn is_power_of_2(x: usize) -> bool {
 }
 
 /// Round `x` up to a multiple of `alignment`.
-pub fn align_up(x: usize, alignment: usize) -> usize {
-    assert!(alignment > 0, "alignment must be positive");
-    cdiv(x, alignment) * alignment
+pub fn align_up(x: usize, alignment: usize) -> Result<usize, CoreIrError> {
+    let quotient = cdiv(x, alignment)?;
+    quotient
+        .checked_mul(alignment)
+        .ok_or_else(|| overflow_error("aligned value exceeds usize"))
 }
 
 /// Round `x` down to a multiple of `alignment`.
-pub fn align_down(x: usize, alignment: usize) -> usize {
-    assert!(alignment > 0, "alignment must be positive");
-    (x / alignment) * alignment
+pub fn align_down(x: usize, alignment: usize) -> Result<usize, CoreIrError> {
+    if alignment == 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ZeroDivisionError,
+            "integer division or modulo by zero",
+        )));
+    }
+    (x / alignment)
+        .checked_mul(alignment)
+        .ok_or_else(|| overflow_error("aligned value exceeds usize"))
 }
 
 /// Product of a shape.

@@ -13,10 +13,11 @@ use jax::_src::pallas::utils::{
 
 #[test]
 fn pallas_utils_match_upstream_semantics() {
-    assert_eq!(cdiv_signed(8, 2), 4);
-    assert_eq!(cdiv_signed(9, 2), 5);
-    assert_eq!(align_to(8, 4), 8);
-    assert_eq!(align_to(5, 4), 8);
+    assert_eq!(cdiv_signed(8, 2).unwrap(), 4);
+    assert_eq!(cdiv_signed(9, 2).unwrap(), 5);
+    assert!(cdiv_signed(8, 0).is_err());
+    assert_eq!(align_to(8, 4).unwrap(), 8);
+    assert_eq!(align_to(5, 4).unwrap(), 8);
     assert_eq!(strides_from_shape(&[2, 3, 4]), vec![12, 4, 1]);
     assert_eq!(next_power_of_2_checked(0).unwrap(), 1);
     assert_eq!(next_power_of_2_checked(5).unwrap(), 8);

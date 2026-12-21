@@ -156,8 +156,8 @@ fn scoped_allocation_and_kernel_report_their_boundaries() {
         .message()
         .contains("needs mpmd.mpmd_map"));
 
-    assert_eq!(align_up(5, 4), 8);
-    assert_eq!(align_down(5, 4), 4);
+    assert_eq!(align_up(5, 4).unwrap(), 8);
+    assert_eq!(align_down(5, 4).unwrap(), 4);
     assert_eq!(prod_usize(&[2, 3, 4]), 24);
     let bools = empty_like(&[2], DType::Bool).unwrap();
     let storage = host(&bools).storage();
