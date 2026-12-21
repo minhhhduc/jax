@@ -275,3 +275,191 @@ pub fn reduce_expression(
         }
     }
 }
+
+/// A native-independent layout constraint.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Constraint {
+    AlwaysTrue,
+    Equals {
+        lhs: Expression,
+        rhs: Expression,
+    },
+    Divides {
+        expression: Expression,
+        tiling_multiple: Vec<usize>,
+    },
+    MinorDimDivisibleBy {
+        expression: Expression,
+        divisor: usize,
+    },
+    OneOf {
+        expression: Expression,
+        allowed: Vec<Constant>,
+    },
+}
+
+impl Constraint {
+    /// Canonicalize identity and singleton constraints without solving them.
+    pub fn canonicalize(self) -> Self {
+        match self {
+            Self::Equals { lhs, rhs } if lhs == rhs => Self::AlwaysTrue,
+            Self::OneOf {
+                expression,
+                mut allowed,
+            } => {
+                let mut deduplicated = Vec::with_capacity(allowed.len());
+                for constant in allowed.drain(..) {
+                    if !deduplicated.contains(&constant) {
+                        deduplicated.push(constant);
+                    }
+                }
+                if deduplicated.len() == 1 {
+                    Self::Equals {
+                        lhs: expression,
+                        rhs: Expression::Constant(deduplicated.remove(0)),
+                    }
+                    .canonicalize()
+                } else {
+                    Self::OneOf {
+                        expression,
+                        allowed: deduplicated,
+                    }
+                }
+            }
+            constraint => constraint,
+        }
+    }
+
+    /// Evaluate a fully constant constraint; unknown expressions return `None`.
+    pub fn holds(&self) -> Result<Option<bool>, CoreIrError> {
+        match self {
+            Self::AlwaysTrue => Ok(Some(true)),
+            Self::Equals { lhs, rhs } => match (lhs, rhs) {
+                (Expression::Constant(left), Expression::Constant(right)) => {
+                    Ok(Some(left == right))
+                }
+                _ => Ok(None),
+            },
+            Self::Divides {
+                expression,
+                tiling_multiple,
+            } => {
+                let Some(constant) = expression.constant() else {
+                    return Ok(None);
+                };
+                let Some(tiling) = constraint_tiling(constant)? else {
+                    return Ok(Some(true));
+                };
+                if tiling.len() > tiling_multiple.len() {
+                    return Ok(Some(false));
+                }
+                Ok(Some(
+                    tiling
+                        .iter()
+                        .rev()
+                        .zip(tiling_multiple.iter().rev())
+                        .all(|(&size, &multiple)| size != 0 && multiple % size == 0),
+                ))
+            }
+            Self::MinorDimDivisibleBy {
+                expression,
+                divisor,
+            } => {
+                if *divisor == 0 {
+                    return Err(value_error("divisor must be non-zero"));
+                }
+                let Some(constant) = expression.constant() else {
+                    return Ok(None);
+                };
+                let Some(tiling) = smem_tiling(constant)? else {
+                    return Err(value_error("MinorDimDivisibleBy requires SMEM transforms"));
+                };
+                Ok(Some(tiling.last().map_or(true, |size| size % divisor == 0)))
+            }
+            Self::OneOf {
+                expression,
+                allowed,
+            } => match expression {
+                Expression::Constant(constant) => Ok(Some(allowed.contains(constant))),
+                Expression::Variable(_) => Ok(None),
+                _ => Ok(None),
+            },
+        }
+    }
+}
+
+impl Expression {
+    fn constant(&self) -> Option<&Constant> {
+        match self {
+            Self::Constant(constant) => Some(constant),
+            _ => None,
+        }
+    }
+}
+
+fn smem_tiling(constant: &Constant) -> Result<Option<Vec<usize>>, CoreIrError> {
+    match constant {
+        Constant::SmemTransforms(transforms) => Ok(transforms.tiling.clone()),
+        Constant::RegisterLayout(_) | Constant::TmemLayout(_) => Ok(None),
+    }
+}
+
+fn constraint_tiling(constant: &Constant) -> Result<Option<Vec<usize>>, CoreIrError> {
+    match constant {
+        Constant::SmemTransforms(transforms) => Ok(transforms.tiling.clone()),
+        Constant::RegisterLayout(layout) => layout_tiling(&layout.value),
+        Constant::TmemLayout(layout) => layout_tiling(&layout.value),
+    }
+}
+
+fn layout_tiling(layout: &FragmentedLayout) -> Result<Option<Vec<usize>>, CoreIrError> {
+    let FragmentedLayout::TiledLayout { tiles, .. } = layout else {
+        return Ok(None);
+    };
+    let Some(tile) = tiles.first() else {
+        return Ok(Some(Vec::new()));
+    };
+    tile.iter()
+        .map(|&size| {
+            usize::try_from(size)
+                .map_err(|_| value_error("layout tile dimensions must be non-negative"))
+        })
+        .collect::<Result<Vec<_>, _>>()
+        .map(Some)
+}
+
+/// Reduce all expressions in a constraint against known assignments.
+pub fn reduce_constraint(
+    constraint: &Constraint,
+    assignments: &std::collections::HashMap<Variable, Constant>,
+) -> Result<Constraint, Unsatisfiable> {
+    let reduced = match constraint {
+        Constraint::AlwaysTrue => Constraint::AlwaysTrue,
+        Constraint::Equals { lhs, rhs } => Constraint::Equals {
+            lhs: reduce_expression(lhs, assignments)?,
+            rhs: reduce_expression(rhs, assignments)?,
+        },
+        Constraint::Divides {
+            expression,
+            tiling_multiple,
+        } => Constraint::Divides {
+            expression: reduce_expression(expression, assignments)?,
+            tiling_multiple: tiling_multiple.clone(),
+        },
+        Constraint::MinorDimDivisibleBy {
+            expression,
+            divisor,
+        } => Constraint::MinorDimDivisibleBy {
+            expression: reduce_expression(expression, assignments)?,
+            divisor: *divisor,
+        },
+        Constraint::OneOf {
+            expression,
+            allowed,
+        } => Constraint::OneOf {
+            expression: reduce_expression(expression, assignments)?,
+            allowed: allowed.clone(),
+        },
+    };
+    Ok(reduced.canonicalize())
+}
