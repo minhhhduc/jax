@@ -4143,6 +4143,239 @@ pub(crate) fn conv_output_shape(
 // Padding, precision and dilation helpers
 // ---------------------------------------------------------------------------
 
+/// Source `RoundingMethod`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i32)]
+pub enum RoundingMethod {
+    AwayFromZero = 0,
+    ToNearestEven = 1,
+}
+
+impl RoundingMethod {
+    pub fn from_i32(value: i32) -> Result<Self, SourceError> {
+        match value {
+            0 => Ok(Self::AwayFromZero),
+            1 => Ok(Self::ToNearestEven),
+            _ => Err(SourceError::new(
+                super::super::core::SourceErrorClass::ValueError,
+                format!("Unknown rounding method {value}"),
+            )),
+        }
+    }
+}
+
+/// Source `Tolerance` validation for accuracy-sensitive primitive metadata.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Tolerance {
+    pub atol: f64,
+    pub rtol: f64,
+    pub ulps: u64,
+}
+
+impl Tolerance {
+    pub fn new(atol: f64, rtol: f64, ulps: u64) -> Result<Self, SourceError> {
+        if atol < 0.0 || rtol < 0.0 {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::ValueError,
+                "Tolerances must be non-negative.",
+            ));
+        }
+        if atol == 0.0 && rtol == 0.0 && ulps == 0 {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::ValueError,
+                "At least one of atol, rtol, or ulps must be set.",
+            ));
+        }
+        Ok(Self { atol, rtol, ulps })
+    }
+}
+
+/// Source `AccuracyMode`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum AccuracyMode {
+    Highest = 1,
+    Default = 2,
+}
+
+/// Source `DotAlgorithm` descriptor. Lowering/provider conversion is deferred
+/// until a native dot implementation consumes this metadata.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct DotAlgorithm {
+    pub lhs_precision_type: DType,
+    pub rhs_precision_type: DType,
+    pub accumulation_type: DType,
+    pub lhs_component_count: usize,
+    pub rhs_component_count: usize,
+    pub num_primitive_operations: usize,
+    pub allow_imprecise_accumulation: bool,
+}
+
+impl DotAlgorithm {
+    pub fn new(
+        lhs_precision_type: DType,
+        rhs_precision_type: DType,
+        accumulation_type: DType,
+        lhs_component_count: usize,
+        rhs_component_count: usize,
+        num_primitive_operations: usize,
+        allow_imprecise_accumulation: bool,
+    ) -> Result<Self, SourceError> {
+        if lhs_component_count == 0 || rhs_component_count == 0 || num_primitive_operations == 0 {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::ValueError,
+                "DotAlgorithm component and operation counts must be positive.",
+            ));
+        }
+        Ok(Self {
+            lhs_precision_type,
+            rhs_precision_type,
+            accumulation_type,
+            lhs_component_count,
+            rhs_component_count,
+            num_primitive_operations,
+            allow_imprecise_accumulation,
+        })
+    }
+}
+
+/// Source `DotAlgorithmPreset` names. The native provider resolves the actual
+/// precision types when a preset reaches lowering.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum DotAlgorithmPreset {
+    Default,
+    AnyF8AnyF8F32,
+    AnyF8AnyF8F32FastAccum,
+    AnyF8AnyF8Any,
+    AnyF8AnyF8AnyFastAccum,
+    F16F16F16,
+    F16F16F32,
+    Bf16Bf16Bf16,
+    Bf16Bf16F32,
+    Bf16Bf16F32X3,
+    Bf16Bf16F32X6,
+    Bf16Bf16F32X9,
+    F8E4M3FnF8E4M3FnF32X3,
+    F8E4M3FnF8E4M3FnF32X4,
+    Tf32Tf32F32,
+    Tf32Tf32F32X3,
+    F32F32F32,
+    F64F64F64,
+}
+
+impl DotAlgorithmPreset {
+    pub fn parse(name: &str) -> Result<Self, SourceError> {
+        let normalized = name.to_ascii_uppercase();
+        let value = match normalized.as_str() {
+            "DEFAULT" => Self::Default,
+            "ANY_F8_ANY_F8_F32" => Self::AnyF8AnyF8F32,
+            "ANY_F8_ANY_F8_F32_FAST_ACCUM" => Self::AnyF8AnyF8F32FastAccum,
+            "ANY_F8_ANY_F8_ANY" => Self::AnyF8AnyF8Any,
+            "ANY_F8_ANY_F8_ANY_FAST_ACCUM" => Self::AnyF8AnyF8AnyFastAccum,
+            "F16_F16_F16" => Self::F16F16F16,
+            "F16_F16_F32" => Self::F16F16F32,
+            "BF16_BF16_BF16" => Self::Bf16Bf16Bf16,
+            "BF16_BF16_F32" => Self::Bf16Bf16F32,
+            "BF16_BF16_F32_X3" => Self::Bf16Bf16F32X3,
+            "BF16_BF16_F32_X6" => Self::Bf16Bf16F32X6,
+            "BF16_BF16_F32_X9" => Self::Bf16Bf16F32X9,
+            "F8E4M3FN_F8E4M3FN_F32_X3" => Self::F8E4M3FnF8E4M3FnF32X3,
+            "F8E4M3FN_F8E4M3FN_F32_X4" => Self::F8E4M3FnF8E4M3FnF32X4,
+            "TF32_TF32_F32" => Self::Tf32Tf32F32,
+            "TF32_TF32_F32_X3" => Self::Tf32Tf32F32X3,
+            "F32_F32_F32" => Self::F32F32F32,
+            "F64_F64_F64" => Self::F64F64F64,
+            _ => {
+                return Err(SourceError::new(
+                    super::super::core::SourceErrorClass::ValueError,
+                    format!("Unknown DotAlgorithmPreset {name}"),
+                ));
+            }
+        };
+        Ok(value)
+    }
+}
+
+/// Source `RandomAlgorithm`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i32)]
+pub enum RandomAlgorithm {
+    Default = 0,
+    ThreeFry = 1,
+    Philox = 2,
+}
+
+impl RandomAlgorithm {
+    pub fn from_i32(value: i32) -> Result<Self, SourceError> {
+        match value {
+            0 => Ok(Self::Default),
+            1 => Ok(Self::ThreeFry),
+            2 => Ok(Self::Philox),
+            _ => Err(SourceError::new(
+                super::super::core::SourceErrorClass::ValueError,
+                format!("Unknown random algorithm {value}"),
+            )),
+        }
+    }
+}
+
+/// Source ragged dot mode classification.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u8)]
+pub enum RaggedDotMode {
+    RaggedNoncontracting = 1,
+    RaggedContracting = 2,
+    RaggedBatch = 3,
+}
+
+/// Source `RaggedDotDimensionNumbers` metadata.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct RaggedDotDimensionNumbers {
+    pub dot_dimension_numbers: DotDimensionNumbers,
+    pub lhs_ragged_dimensions: Vec<usize>,
+    pub rhs_group_dimensions: Vec<usize>,
+}
+
+impl RaggedDotDimensionNumbers {
+    pub fn new(
+        dot_dimension_numbers: DotDimensionNumbers,
+        lhs_ragged_dimensions: Vec<usize>,
+        rhs_group_dimensions: Vec<usize>,
+    ) -> Self {
+        Self {
+            dot_dimension_numbers,
+            lhs_ragged_dimensions,
+            rhs_group_dimensions,
+        }
+    }
+
+    /// Source `_ragged_dot_mode` classification without lowering metadata.
+    pub fn mode(&self, lhs_rank: usize) -> Result<(RaggedDotMode, usize), SourceError> {
+        if self.lhs_ragged_dimensions.len() != 1 {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                "ragged dot requires exactly one lhs ragged dimension",
+            ));
+        }
+        let ragged = self.lhs_ragged_dimensions[0];
+        let (lhs_contracting, _) = &self.dot_dimension_numbers.0;
+        let (lhs_batch, _) = &self.dot_dimension_numbers.1;
+        let mode = if lhs_contracting.contains(&ragged) {
+            RaggedDotMode::RaggedContracting
+        } else if lhs_batch.contains(&ragged) {
+            RaggedDotMode::RaggedBatch
+        } else if ragged < lhs_rank {
+            RaggedDotMode::RaggedNoncontracting
+        } else {
+            return Err(SourceError::new(
+                super::super::core::SourceErrorClass::TypeError,
+                format!("lhs_ragged_dim {ragged} is outside lhs rank {lhs_rank}"),
+            ));
+        };
+        Ok((mode, ragged))
+    }
+}
+
 /// Source `Precision` (matrix-multiply precision enum).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Precision {

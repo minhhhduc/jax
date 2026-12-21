@@ -5,8 +5,9 @@ use num_bigint::BigInt;
 use jax::_src::core::{AbstractValueRef, ShapedArray, SourceErrorClass};
 use jax::_src::dtypes::DType;
 use jax::_src::lax::lax::{
-    BINARY_ANY, BINARY_NUM, abs_p, add_p, and_p, binary_abstract_eval, eq_p, not_p,
-    select_abstract_eval, select_p,
+    BINARY_ANY, BINARY_NUM, AccuracyMode, DotAlgorithm, DotAlgorithmPreset, RandomAlgorithm,
+    RaggedDotDimensionNumbers, RaggedDotMode, RoundingMethod, Tolerance, abs_p, add_p, and_p,
+    binary_abstract_eval, eq_p, not_p, select_abstract_eval, select_p,
 };
 use jax::_src::lax::utils;
 
@@ -178,6 +179,42 @@ fn weak_types_and_complex_abs_follow_the_source() {
         let out = jax::_src::lax::lax::abs_abstract_eval(&[&input]).unwrap();
         assert_eq!(out.comparison().unwrap().dtype, expected);
     }
+}
+
+#[test]
+fn lax_contract_metadata_matches_source_validation() {
+    assert_eq!(RoundingMethod::from_i32(1).unwrap(), RoundingMethod::ToNearestEven);
+    assert!(RoundingMethod::from_i32(7).is_err());
+    assert!(Tolerance::new(0.0, 0.0, 0).is_err());
+    assert!(Tolerance::new(-1.0, 0.0, 1).is_err());
+    assert_eq!(Tolerance::new(0.25, 0.0, 0).unwrap().atol, 0.25);
+    assert_eq!(AccuracyMode::Highest as u8, 1);
+    assert_eq!(RandomAlgorithm::from_i32(2).unwrap(), RandomAlgorithm::Philox);
+
+    let algorithm = DotAlgorithm::new(
+        DType::Float16,
+        DType::Float16,
+        DType::Float32,
+        1,
+        1,
+        1,
+        false,
+    )
+    .unwrap();
+    assert_eq!(algorithm.accumulation_type, DType::Float32);
+    assert!(DotAlgorithm::new(DType::Float16, DType::Float16, DType::Float32, 0, 1, 1, false).is_err());
+    assert_eq!(
+        DotAlgorithmPreset::parse("bf16_bf16_f32_x3").unwrap(),
+        DotAlgorithmPreset::Bf16Bf16F32X3
+    );
+    assert!(DotAlgorithmPreset::parse("unknown").is_err());
+
+    let ragged = RaggedDotDimensionNumbers::new(
+        ((vec![1], vec![1]), (vec![], vec![])),
+        vec![0],
+        vec![0],
+    );
+    assert_eq!(ragged.mode(3).unwrap(), (RaggedDotMode::RaggedNoncontracting, 0));
 }
 
 #[test]
