@@ -251,20 +251,12 @@ pub fn entr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// Elementwise `x * ln(y)` returning `0.0` when `x == 0.0` (`scipy.special.xlogy`).
 pub fn xlogy_f64(x: f64, y: f64) -> f64 {
-    if x == 0.0 {
-        0.0
-    } else {
-        x * y.ln()
-    }
+    if x == 0.0 { 0.0 } else { x * y.ln() }
 }
 
 /// Elementwise `x * ln(1 + y)` returning `0.0` when `x == 0.0` (`scipy.special.xlog1py`).
 pub fn xlog1py_f64(x: f64, y: f64) -> f64 {
-    if x == 0.0 {
-        0.0
-    } else {
-        x * y.ln_1p()
-    }
+    if x == 0.0 { 0.0 } else { x * y.ln_1p() }
 }
 
 /// Relative entropy `x * ln(x / y) - x + y` (`scipy.special.kl_div`).
@@ -298,4 +290,79 @@ pub fn pseudo_huber_f64(delta: f64, r: f64) -> f64 {
     }
     let d2 = delta * delta;
     d2 * ((1.0 + (r / delta).powi(2)).sqrt() - 1.0)
+}
+
+/// Names exported by the pinned `jax.scipy.special` facade.
+pub const SCIPY_SPECIAL_PUBLIC_EXPORTS: &[&str] = &[
+    "bernoulli",
+    "bessel_jn",
+    "beta",
+    "betainc",
+    "betaln",
+    "boxcox",
+    "boxcox1p",
+    "comb",
+    "dawsn",
+    "digamma",
+    "entr",
+    "erf",
+    "erfc",
+    "erfcinv",
+    "erfcx",
+    "erfinv",
+    "exp1",
+    "expi",
+    "expit",
+    "expn",
+    "factorial",
+    "fresnel",
+    "gamma",
+    "gammainc",
+    "gammaincc",
+    "gammainccinv",
+    "gammaincinv",
+    "gammaln",
+    "gammasgn",
+    "hyp1f1",
+    "hyp2f1",
+    "i0",
+    "i0e",
+    "i1",
+    "i1e",
+    "iv",
+    "jn",
+    "kl_div",
+    "kn",
+    "log_ndtr",
+    "log_softmax",
+    "loggamma",
+    "logit",
+    "logsumexp",
+    "lpmn",
+    "lpmn_values",
+    "multigammaln",
+    "ndtr",
+    "ndtri",
+    "ndtri_exp",
+    "owens_t",
+    "poch",
+    "polygamma",
+    "rel_entr",
+    "sici",
+    "softmax",
+    "spence",
+    "sph_harm_y",
+    "wofz",
+    "xlog1py",
+    "xlogy",
+    "yn",
+    "zeta",
+];
+
+pub fn has_special_export(name: &str) -> bool {
+    SCIPY_SPECIAL_PUBLIC_EXPORTS.contains(&name)
+}
+
+pub fn native_boundary(operation: &'static str) -> CoreIrError {
+    CoreIrError::UnsupportedProvider { operation }
 }
