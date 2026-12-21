@@ -44,3 +44,42 @@ impl ValueSite {
         })
     }
 }
+
+impl std::fmt::Display for ValueSite {
+    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let suffix = match self.var_type {
+            VariableType::Operand => 'o',
+            VariableType::Result => 'r',
+            VariableType::Argument => 'a',
+        };
+        write!(formatter, "{}:{}-{}", self.operation, suffix, self.index)
+    }
+}
+
+/// Whether an SM architecture is Hopper, matching the layout-inference policy.
+pub fn is_hopper(arch: (usize, usize)) -> bool {
+    arch == (9, 0)
+}
+
+/// Return the prime factors of a positive integer in ascending order.
+pub fn prime_decomposition(mut value: usize) -> Result<Vec<usize>, CoreIrError> {
+    if value == 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "prime decomposition requires a positive integer",
+        )));
+    }
+    let mut factors = Vec::new();
+    let mut divisor = 2usize;
+    while divisor <= value / divisor {
+        while value.is_multiple_of(divisor) {
+            value /= divisor;
+            factors.push(divisor);
+        }
+        divisor += 1;
+    }
+    if value > 1 {
+        factors.push(value);
+    }
+    Ok(factors)
+}
