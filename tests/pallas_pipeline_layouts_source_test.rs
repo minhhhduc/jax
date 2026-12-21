@@ -5,9 +5,12 @@ use jax::_src::pallas::mosaic::pipeline::{
 };
 use jax::_src::core::{CoreIrError, SourceErrorClass};
 use jax::experimental::mosaic::gpu::layouts::{
-    from_layout_attr, pprint_layout, splat_is_compatible_with_tiled, to_layout_attr,
-    to_layout_attr_string, FragmentedLayout, LayoutAttr, LayoutKind, WarpOrLaneDim,
+    from_layout_attr, from_transform_attr, pprint_layout, splat_is_compatible_with_tiled,
+    to_layout_attr, to_layout_attr_string, to_swizzle_transform_attr, to_transform_attr,
+    FragmentedLayout, LayoutAttr, LayoutKind, SwizzlingMode, TransformAttr, TransformValue,
+    WarpOrLaneDim,
 };
+use jax::experimental::mosaic::gpu::launch_context::{MemRefTransform, TileTransform};
 
 #[test]
 fn pipeline_blocked_and_bounded_slices() {
@@ -89,5 +92,41 @@ fn mosaic_gpu_layouts_pprint_and_attr() {
             shape: vec![63, 64]
         },
         &tiled
+    ));
+}
+
+#[test]
+fn mosaic_gpu_transform_attrs_roundtrip_frontend_contract() {
+    let transform = MemRefTransform::Tile(TileTransform {
+        tiling: vec![8, 16],
+        rounding: None,
+    });
+    let tile_attr = to_transform_attr(&transform).unwrap();
+    assert_eq!(
+        tile_attr,
+        TransformAttr::Tile {
+            tiling: vec![8, 16]
+        }
+    );
+    assert_eq!(
+        from_transform_attr(&tile_attr).unwrap(),
+        TransformValue::MemRef(transform)
+    );
+
+    let swizzle_attr = to_swizzle_transform_attr(SwizzlingMode::Byte128);
+    assert_eq!(SwizzlingMode::try_from(128).unwrap(), SwizzlingMode::Byte128);
+    assert_eq!(SwizzlingMode::Byte128.value(), 128);
+    assert_eq!(
+        from_transform_attr(&swizzle_attr).unwrap(),
+        TransformValue::Swizzle(SwizzlingMode::Byte128)
+    );
+
+    let unsupported = MemRefTransform::Transpose(
+        jax::experimental::mosaic::gpu::launch_context::TransposeTransform::new(vec![0])
+            .unwrap(),
+    );
+    assert!(matches!(
+        to_transform_attr(&unsupported),
+        Err(CoreIrError::NotImplemented { .. })
     ));
 }
