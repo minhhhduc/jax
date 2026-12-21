@@ -193,8 +193,8 @@ impl KeyReuseTracker {
     }
 
     /// Validate and apply the sink portion of a source key-flow signature.
-    pub fn consume_signature(
-        &mut self,
+    pub fn check_signature(
+        &self,
         signature: &KeyReuseSignature,
         inputs: &[u64],
         function_name: &str,
@@ -217,6 +217,17 @@ impl KeyReuseTracker {
                 ))));
             }
         }
+        Ok(())
+    }
+
+    /// Validate and apply the sink portion of a source key-flow signature.
+    pub fn consume_signature(
+        &mut self,
+        signature: &KeyReuseSignature,
+        inputs: &[u64],
+        function_name: &str,
+    ) -> Result<(), CoreIrError> {
+        self.check_signature(signature, inputs, function_name)?;
         for sink in signature.sinks() {
             if sink.mask().is_active() {
                 self.consumed.insert(inputs[sink.idx()]);
