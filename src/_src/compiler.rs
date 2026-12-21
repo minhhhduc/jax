@@ -129,6 +129,125 @@ impl CompileOptions {
     }
 }
 
+/// Normalized logical-to-physical device assignment passed by the compiler
+/// frontend. The native PJRT layer still owns the device assignment ABI.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct DeviceAssignment {
+    shape: [usize; 2],
+    ids: Vec<i32>,
+}
+
+impl DeviceAssignment {
+    /// Normalize a rank-1 single-partition assignment and validate its IDs.
+    pub fn new(
+        num_replicas: usize,
+        num_partitions: usize,
+        shape: &[usize],
+        ids: &[i32],
+    ) -> Result<Self, CompilerError> {
+        let shape = validate_device_assignment_shape(num_replicas, num_partitions, shape)?;
+        let expected = shape[0].checked_mul(shape[1]).ok_or_else(|| {
+            CompilerError::Lowering(CoreIrError::ValueError {
+                message: "device_assignment size overflow".to_owned(),
+            })
+        })?;
+        if ids.len() != expected {
+            return Err(CompilerError::Lowering(CoreIrError::ValueError {
+                message: format!(
+                    "device_assignment contains {} device ids, expected {expected}",
+                    ids.len()
+                ),
+            }));
+        }
+        Ok(Self {
+            shape,
+            ids: ids.to_vec(),
+        })
+    }
+
+    pub const fn shape(&self) -> [usize; 2] {
+        self.shape
+    }
+
+    pub fn ids(&self) -> &[i32] {
+        &self.ids
+    }
+}
+
+/// Frontend compile metadata collected before the opaque PJRT compile call.
+///
+/// This mirrors the source `get_compile_options` contract while keeping the
+/// native serialized options and backend-specific algorithms opaque.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompilerOptionsContract {
+    pub topology: CompileOptions,
+    pub device_assignment: Option<DeviceAssignment>,
+    pub optimization_level: CompilerEffortLevel,
+    pub memory_fitting_level: CompilerEffortLevel,
+    pub fdo_profile: Option<Vec<u8>>,
+    pub detailed_logging: bool,
+    pub disable_most_optimizations: bool,
+    pub remat_opt_pass_enabled: bool,
+    pub disabled_hlo_passes: String,
+    pub profile_version: i32,
+    pub env_option_overrides: Vec<(String, serde_json::Value)>,
+}
+
+impl CompilerOptionsContract {
+    /// Use the source defaults for compiler frontend metadata.
+    pub fn new(num_replicas: usize, num_partitions: usize) -> Result<Self, CompilerError> {
+        Ok(Self {
+            topology: CompileOptions::new(num_replicas, num_partitions)?,
+            device_assignment: None,
+            optimization_level: CompilerEffortLevel::Unknown,
+            memory_fitting_level: CompilerEffortLevel::O2,
+            fdo_profile: None,
+            detailed_logging: true,
+            disable_most_optimizations: false,
+            remat_opt_pass_enabled: true,
+            disabled_hlo_passes: String::new(),
+            profile_version: -1,
+            env_option_overrides: Vec::new(),
+        })
+    }
+
+    pub fn with_device_assignment(
+        mut self,
+        shape: &[usize],
+        ids: &[i32],
+    ) -> Result<Self, CompilerError> {
+        self.device_assignment = Some(DeviceAssignment::new(
+            self.topology.num_replicas(),
+            self.topology.num_partitions(),
+            shape,
+            ids,
+        )?);
+        Ok(self)
+    }
+
+    /// Apply the source rematerialization-pass policy without dropping flags.
+    pub fn with_remat_opt_pass_policy(mut self, existing_disabled_passes: &str) -> Self {
+        self.disabled_hlo_passes = if self.remat_opt_pass_enabled {
+            existing_disabled_passes.to_owned()
+        } else {
+            add_disabled_hlo_pass(existing_disabled_passes, "rematerialization")
+        };
+        self
+    }
+
+    /// Resolve the source AutoFDO precedence without invoking native code.
+    pub const fn resolve_profile_version(configured: i32, latest: Option<i32>) -> i32 {
+        if configured > 0 {
+            configured
+        } else {
+            match latest {
+                Some(version) if version != 0 => version,
+                _ => -1,
+            }
+        }
+    }
+}
+
 /// Normalize and validate the source `device_assignment` shape before it is
 /// handed to the PJRT compile boundary.
 pub fn validate_device_assignment_shape(

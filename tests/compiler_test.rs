@@ -1,5 +1,5 @@
 use jax::_src::compiler::{
-    CompileOptions, CompilerEffortLevel, add_disabled_hlo_pass, compile_jaxpr,
+    CompileOptions, CompilerEffortLevel, CompilerOptionsContract, add_disabled_hlo_pass, compile_jaxpr,
     validate_device_assignment_shape, validate_stablehlo_text,
 };
 use jax::_src::core::{
@@ -174,4 +174,46 @@ fn compiler_device_assignment_contracts_normalize_and_validate_shape() {
         let error = validate_device_assignment_shape(replicas, partitions, shape).unwrap_err();
         assert_eq!(error.to_string(), format!("compiler lowering error: {message}"));
     }
+}
+
+#[test]
+fn compiler_frontend_options_preserve_compile_metadata_contract() {
+    let contract = CompilerOptionsContract::new(2, 1)
+        .unwrap()
+        .with_device_assignment(&[2], &[7, 9])
+        .unwrap()
+        .with_remat_opt_pass_policy("cse, rematerialization");
+    assert_eq!(contract.topology.num_replicas(), 2);
+    assert_eq!(contract.topology.num_partitions(), 1);
+    assert_eq!(contract.device_assignment.as_ref().unwrap().shape(), [2, 1]);
+    assert_eq!(contract.device_assignment.as_ref().unwrap().ids(), [7, 9]);
+    assert_eq!(contract.optimization_level, CompilerEffortLevel::Unknown);
+    assert_eq!(contract.memory_fitting_level, CompilerEffortLevel::O2);
+    assert!(contract.detailed_logging);
+    assert_eq!(contract.disabled_hlo_passes, "cse, rematerialization");
+
+    let disabled = CompilerOptionsContract {
+        remat_opt_pass_enabled: false,
+        ..CompilerOptionsContract::new(1, 1).unwrap()
+    }
+    .with_remat_opt_pass_policy(" cse, ");
+    assert_eq!(disabled.disabled_hlo_passes, "cse,rematerialization");
+    assert_eq!(
+        CompilerOptionsContract::resolve_profile_version(7, Some(9)),
+        7
+    );
+    assert_eq!(
+        CompilerOptionsContract::resolve_profile_version(0, Some(9)),
+        9
+    );
+    assert_eq!(
+        CompilerOptionsContract::resolve_profile_version(0, Some(0)),
+        -1
+    );
+
+    let error = CompilerOptionsContract::new(2, 1)
+        .unwrap()
+        .with_device_assignment(&[2], &[7])
+        .unwrap_err();
+    assert!(error.to_string().contains("contains 1 device ids, expected 2"));
 }
