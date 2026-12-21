@@ -5300,7 +5300,9 @@ pub fn eval_jaxpr(
                 ans
             }
             Err(error) => {
-                let _ = exit_result;
+                if let Err(exit_error) = exit_result {
+                    return Err(JaxprError::Source(exit_error));
+                }
                 return Err(JaxprError::Core(error));
             }
         };
