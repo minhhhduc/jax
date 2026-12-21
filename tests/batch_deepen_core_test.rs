@@ -1,6 +1,6 @@
 use jax::_src::ops::scatter::{
     scatter_add_1d, scatter_max_1d, scatter_min_1d, scatter_mul_1d, scatter_sub_1d,
-    scatter_update_1d,
+    scatter_update_1d, segment_max_1d, segment_min_1d, segment_prod_1d, segment_sum_1d,
 };
 use jax::_src::ops::special::{log_softmax, softmax};
 use jax::_src::pallas::cost_estimate::CostEstimate;
@@ -59,4 +59,17 @@ fn deepened_core_batch_works() {
     assert!(is_primary_process());
     assert_eq!(process_index(), 0);
     assert_eq!(process_count(), 1);
+}
+
+#[test]
+fn scatter_segment_contracts_cover_identities_and_dropped_ids() {
+    let data = [2.0, 3.0, 4.0];
+    let ids = [0, 0, 2];
+    assert_eq!(segment_sum_1d(&data, &ids, Some(4)).unwrap(), vec![5.0, 0.0, 4.0, 0.0]);
+    assert_eq!(segment_prod_1d(&data, &ids, Some(4)).unwrap(), vec![6.0, 1.0, 4.0, 1.0]);
+    assert_eq!(segment_max_1d(&data, &ids, Some(4)).unwrap(), vec![3.0, f64::NEG_INFINITY, 4.0, f64::NEG_INFINITY]);
+    assert_eq!(segment_min_1d(&data, &ids, Some(4)).unwrap(), vec![2.0, f64::INFINITY, 4.0, f64::INFINITY]);
+    assert_eq!(segment_sum_1d(&data, &[0, 3, 1], Some(2)).unwrap(), vec![2.0, 4.0]);
+    assert!(segment_sum_1d(&data, &[0], Some(2)).is_err());
+    assert!(segment_sum_1d(&[], &[], None).is_err());
 }
