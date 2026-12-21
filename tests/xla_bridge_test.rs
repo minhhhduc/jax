@@ -1,9 +1,9 @@
 use jax::_src::xla_bridge::{
-    PJRT_PLUGIN_PATH_ENV, PjrtBackend, canonicalize_platform, default_backend_plugin_path,
-    expand_platform_alias, get_num_nodes_from_gpu_topology, get_pjrt_plugin_config,
-    is_known_platform, known_platforms, parse_pjrt_plugin_config,
-    parse_pjrt_plugin_names_and_library_paths, resolve_pjrt_plugin_config,
-    resolve_pjrt_plugin_configs_from_env,
+    BackendRegistration, BackendRegistry, PJRT_PLUGIN_PATH_ENV, PjrtBackend, XlaBridgeError,
+    canonicalize_platform, default_backend_plugin_path, expand_platform_alias,
+    get_num_nodes_from_gpu_topology, get_pjrt_plugin_config, is_known_platform, known_platforms,
+    parse_pjrt_plugin_config, parse_pjrt_plugin_names_and_library_paths,
+    resolve_pjrt_plugin_config, resolve_pjrt_plugin_configs_from_env,
 };
 use jaxlib::pjrt_plugin::PjrtNamedValueValue;
 
@@ -74,7 +74,10 @@ fn plugin_registration_contracts_parse_paths_and_name_values() {
         }}"#,
     )
     .unwrap();
-    assert_eq!(config.library_path, std::path::PathBuf::from("/root/cpu.so"));
+    assert_eq!(
+        config.library_path,
+        std::path::PathBuf::from("/root/cpu.so")
+    );
     assert_eq!(config.create_options.len(), 5);
     assert!(config.create_options.iter().any(|option| {
         option.name == b"replicas" && option.value == PjrtNamedValueValue::Int64(3)
@@ -131,6 +134,40 @@ fn plugin_config_rejects_numeric_values_not_representable_by_pjrt() {
     )
     .unwrap_err();
     assert!(float.to_string().contains("float must fit in float32"));
+}
+
+fn failing_backend_factory() -> Result<PjrtBackend, XlaBridgeError> {
+    Err(XlaBridgeError::NoDefaultBackend)
+}
+
+#[test]
+fn backend_registry_preserves_source_registration_and_failure_contracts() {
+    let mut registry = BackendRegistry::new();
+    registry
+        .register_backend_factory(
+            "cpu",
+            BackendRegistration::new(failing_backend_factory, 0, true, false),
+        )
+        .unwrap();
+    assert_eq!(registry.registered_platforms(), ["cpu".to_owned()]);
+    assert!(!registry.backends_are_initialized());
+
+    let error = registry.initialize(None).unwrap_err();
+    assert_eq!(error.to_string(), "No backend is available");
+    assert_eq!(
+        registry.backend_errors().get("cpu").map(String::as_str),
+        Some("No backend is available")
+    );
+    assert!(registry.default_backend().is_err());
+
+    let error = registry.initialize(Some("cpu")).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .contains("Unable to initialize backend 'cpu'")
+    );
+    registry.clear_backends();
+    assert_eq!(registry.registered_platforms(), ["cpu".to_owned()]);
 }
 
 #[test]
