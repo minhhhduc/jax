@@ -1,4 +1,33 @@
-//! Port of `jax/_src/image/scale.py` (1-D linear resize kernel helper).
+//! Frontend contracts for `jax/_src/image/scale.py`.
+
+use crate::_src::core::CoreIrError;
+
+pub use crate::image::ResizeMethod;
+
+/// Parse a source resize method and delegate the validated request to the
+/// host resize boundary.
+pub fn resize_1d_contract(
+    input: &[f64],
+    out_len: usize,
+    method: &str,
+    antialias: bool,
+) -> Result<Vec<f64>, CoreIrError> {
+    let method = ResizeMethod::from_str(method)?;
+    crate::image::resize_1d_with_options(input, out_len, method, antialias)
+}
+
+/// Validate and execute the one-dimensional `scale_and_translate` contract.
+pub fn scale_and_translate_1d_contract(
+    input: &[f64],
+    out_len: usize,
+    scale: f64,
+    translation: f64,
+    method: &str,
+    antialias: bool,
+) -> Result<Vec<f64>, CoreIrError> {
+    let method = ResizeMethod::from_str(method)?;
+    crate::image::scale_and_translate_1d(input, out_len, scale, translation, method, antialias)
+}
 
 /// Linearly resizes a 1-D slice to `out_len` elements using align-corners-false sampling.
 pub fn resize_linear_1d(input: &[f64], out_len: usize) -> Vec<f64> {
