@@ -179,6 +179,46 @@ fn scipy_stats_promotes_integer_distribution_inputs() {
     close(f32_data(&cauchy_ppf)[0], 2.0, 1e-6);
     let cauchy_isf = cauchy::isf(&scalar(0.5), &scalar(2.0), &scalar(3.0)).unwrap();
     close(f32_data(&cauchy_isf)[0], 2.0, 1e-6);
+
+    let beta = beta::logpdf(
+        &integer_x,
+        &integer_one,
+        &integer_one,
+        &integer_zero,
+        &integer_one,
+    )
+    .unwrap();
+    assert!(matches!(
+        (&*beta as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
+    let chi2 = chi2::logpdf(&integer_x, &integer_one, &integer_zero, &integer_one).unwrap();
+    assert!(matches!(
+        (&*chi2 as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
+    let gamma = gamma::logpdf(&integer_x, &integer_one, &integer_zero, &integer_one).unwrap();
+    assert!(matches!(
+        (&*gamma as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
+    let gennorm = gennorm::logpdf(&integer_x, &integer_one).unwrap();
+    assert!(matches!(
+        (&*gennorm as &dyn Any)
+            .downcast_ref::<HostArray>()
+            .unwrap()
+            .storage(),
+        HostStorage::F32(_)
+    ));
 }
 
 #[test]

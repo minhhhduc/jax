@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 
@@ -33,6 +34,11 @@ pub fn logpdf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, a, loc, scale])?;
+    let x = &promoted[0];
+    let a = &promoted[1];
+    let loc = &promoted[2];
+    let scale = &promoted[3];
     let dtype = dtype_of(x)?;
     let one = typed(1.0, dtype)?;
     let ok = jnp::greater_equal(x, loc)?;
@@ -62,6 +68,11 @@ pub fn cdf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, a, loc, scale])?;
+    let x = &promoted[0];
+    let a = &promoted[1];
+    let loc = &promoted[2];
+    let scale = &promoted[3];
     let dtype = dtype_of(x)?;
     let y = jnp::divide(&jnp::subtract(x, loc)?, scale)?;
     let bounded = jnp::clip(
@@ -89,6 +100,11 @@ pub fn sf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, a, loc, scale])?;
+    let x = &promoted[0];
+    let a = &promoted[1];
+    let loc = &promoted[2];
+    let scale = &promoted[3];
     let dtype = dtype_of(x)?;
     let y = jnp::divide(&jnp::subtract(x, loc)?, scale)?;
     let tail = special::gammaincc(a, &y)?;

@@ -4,6 +4,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::scipy::stats::promote_args_inexact;
 use crate::numpy::lax_numpy as jnp;
 use crate::scipy::special;
 
@@ -38,6 +39,12 @@ pub fn logpdf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, a, b, loc, scale])?;
+    let x = &promoted[0];
+    let a = &promoted[1];
+    let b = &promoted[2];
+    let loc = &promoted[3];
+    let scale = &promoted[4];
     let dtype = crate::_src::lax::eval::value_as_host_array(x)?.dtype();
     let zero = typed(0.0, dtype)?;
     let one = typed(1.0, dtype)?;
@@ -79,6 +86,12 @@ pub fn cdf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, a, b, loc, scale])?;
+    let x = &promoted[0];
+    let a = &promoted[1];
+    let b = &promoted[2];
+    let loc = &promoted[3];
+    let scale = &promoted[4];
     let dtype = crate::_src::lax::eval::value_as_host_array(x)?.dtype();
     let y = scaled_unit(x, loc, scale)?;
     let clamped = jnp::clip(&y, Some(&typed(0.0, dtype)?), Some(&typed(1.0, dtype)?))?;
@@ -104,6 +117,12 @@ pub fn sf(
     loc: &CoreIrValue,
     scale: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = promote_args_inexact(&[x, a, b, loc, scale])?;
+    let x = &promoted[0];
+    let a = &promoted[1];
+    let b = &promoted[2];
+    let loc = &promoted[3];
+    let scale = &promoted[4];
     let dtype = crate::_src::lax::eval::value_as_host_array(x)?.dtype();
     let y = scaled_unit(x, loc, scale)?;
     let clamped = jnp::clip(&y, Some(&typed(0.0, dtype)?), Some(&typed(1.0, dtype)?))?;
