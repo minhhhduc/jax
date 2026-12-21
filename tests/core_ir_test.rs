@@ -1065,6 +1065,7 @@ struct RecordingEvalProvider {
     ambient_stack: jax::_src::source_info_util::NameStack,
     events: Vec<String>,
     fail_on_prim: Option<&'static str>,
+    fail_on_exit: Option<&'static str>,
 }
 
 impl RecordingEvalProvider {
@@ -1075,6 +1076,7 @@ impl RecordingEvalProvider {
             ambient_stack: new_name_stack_with_name("ambient"),
             events: Vec::new(),
             fail_on_prim: None,
+            fail_on_exit: None,
         }
     }
 }
@@ -1109,6 +1111,12 @@ impl JaxprEvalProvider for RecordingEvalProvider {
     fn exit_eqn_context(&mut self, eqn: &jax::_src::core::JaxprEqn) -> Result<(), SourceError> {
         let name = eqn.primitive().name()?;
         self.events.push(format!("exit:{name}"));
+        if self.fail_on_exit == Some(name.as_str()) {
+            return Err(SourceError::new(
+                SourceErrorClass::RuntimeError,
+                "eqn context exit failed",
+            ));
+        }
         Ok(())
     }
 
@@ -1258,6 +1266,22 @@ fn eval_jaxpr_and_jaxpr_as_fun_preserve_scoping_cleanup_dropvar_and_macros() {
         failing.events,
         vec!["enter:add_const:ambient/local:tb=true", "exit:add_const",]
     );
+
+    // A context-manager exit error masks a bind error, just like Python's
+    // `with eqn.ctx.manager:` contract.
+    let mut exit_failing = RecordingEvalProvider::new(false);
+    exit_failing.fail_on_prim = Some("add_const");
+    exit_failing.fail_on_exit = Some("add_const");
+    let exit_err = eval_jaxpr(
+        &jaxpr,
+        &[Arc::new(5_i64)],
+        &[Arc::new(7_i64)],
+        true,
+        &mut exit_failing,
+    )
+    .unwrap_err();
+    assert_eq!(exit_err.source_class(), Some(SourceErrorClass::RuntimeError));
+    assert!(exit_err.to_string().contains("eqn context exit failed"));
 
     // enable_checks triggers typecheck failure.
     let mut bad_type = RecordingEvalProvider::new(true);
