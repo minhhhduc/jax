@@ -27,6 +27,7 @@ use jax::_src::pallas::primitives::{
 };
 use jax::_src::pretty_printer::{self as pp, Doc};
 use jax::_src::state::types::Transform;
+use jax::_src::state::types::{ReadEffect, WriteEffect};
 
 fn f32_arr(shape: &[usize], data: Vec<f32>) -> CoreIrValue {
     let dims: Vec<isize> = shape.iter().map(|dim| *dim as isize).collect();
@@ -314,6 +315,59 @@ fn load_and_swap_abstract_rules_type_the_transformed_ref() {
     let error = load_abstract_eval(&[&ref_aval], &params(Vec::new())).unwrap_err();
     assert!(error.message().contains("require a transforms parameter"));
     let _ = TransformsParam(Vec::new());
+}
+
+#[test]
+fn load_and_swap_primitives_preserve_state_effects() {
+    let ref_aval = shaped(&[3, 4], DType::Float32);
+    let transforms = transforms_param(vec![Arc::new(DropAxis) as Arc<dyn Transform>]);
+    let load_primitive = jax::_src::pallas::primitives::load_p()
+        .as_primitive()
+        .unwrap();
+    let load_result = jax::_src::core::primitive_abstract_eval(
+        &load_primitive,
+        &[Arc::new(ref_aval.clone()) as CoreIrValue],
+        &params(vec![("transforms", transforms)]),
+    )
+    .unwrap();
+    let load_items = load_result
+        .downcast_ref::<jax::_src::core::JaxprTuple>()
+        .expect("effectful load result")
+        .items();
+    let load_effects = load_items[1]
+        .downcast_ref::<Effects>()
+        .expect("load effects");
+    assert!(load_effects.iter().any(|effect| {
+        effect
+            .downcast_ref::<ReadEffect>()
+            .is_some_and(|effect| effect.input() == 0)
+    }));
+
+    let transforms = transforms_param(vec![Arc::new(DropAxis) as Arc<dyn Transform>]);
+    let swap_primitive = jax::_src::pallas::primitives::swap_p()
+        .as_primitive()
+        .unwrap();
+    let swap_result = jax::_src::core::primitive_abstract_eval(
+        &swap_primitive,
+        &[
+            Arc::new(ref_aval) as CoreIrValue,
+            Arc::new(shaped(&[4], DType::Float32)) as CoreIrValue,
+        ],
+        &params(vec![("transforms", transforms)]),
+    )
+    .unwrap();
+    let swap_items = swap_result
+        .downcast_ref::<jax::_src::core::JaxprTuple>()
+        .expect("effectful swap result")
+        .items();
+    let swap_effects = swap_items[1]
+        .downcast_ref::<Effects>()
+        .expect("swap effects");
+    assert!(swap_effects.iter().any(|effect| {
+        effect
+            .downcast_ref::<WriteEffect>()
+            .is_some_and(|effect| effect.input() == 0)
+    }));
 }
 
 #[test]

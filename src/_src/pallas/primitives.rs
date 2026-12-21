@@ -24,9 +24,9 @@ use crate::_src::core::{
     SourceError, SourceErrorClass,
 };
 use crate::_src::dtypes::{self, DType, DTypeKind, DtypeConfig};
-use crate::_src::effects::{self, Effect, EffectValue};
+use crate::_src::effects::{self, Effect, EffectValue, IntoEffectValue};
 use crate::_src::host_array::{HostArray, Num, nums_to_storage};
-use crate::_src::state::types::Transform;
+use crate::_src::state::types::{ReadEffect, Transform, WriteEffect};
 
 use super::core::{GridMappingDim, current_grid_env};
 
@@ -334,7 +334,20 @@ pub fn load_abstract_eval(
 pub fn load_p() -> &'static PrimitiveRef {
     static LOAD_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
         let primitive = Primitive::new("masked_load");
-        crate::_src::lax::lax::register_param_abstract_eval(&primitive, load_abstract_eval);
+        primitive.def_effectful_abstract_eval(Arc::new(|args, params| {
+            let avals: Vec<AbstractValueRef> = args
+                .iter()
+                .map(crate::_src::lax::lax::value_as_aval)
+                .collect::<Result<_, _>>()?;
+            let refs: Vec<&AbstractValueRef> = avals.iter().collect();
+            let output = load_abstract_eval(&refs, params).map_err(CoreIrError::Source)?;
+            let mut effects = effects::Effects::new();
+            effects.insert(ReadEffect::new(0).into_effect_value());
+            Ok(Arc::new(crate::_src::core::JaxprTuple::new(vec![
+                Arc::new(output) as CoreIrValue,
+                Arc::new(effects) as CoreIrValue,
+            ])) as CoreIrValue)
+        }));
         PrimitiveRef::new(primitive)
     });
     &LOAD_P
@@ -377,7 +390,20 @@ pub fn swap_abstract_eval(
 pub fn swap_p() -> &'static PrimitiveRef {
     static SWAP_P: LazyLock<PrimitiveRef> = LazyLock::new(|| {
         let primitive = Primitive::new("masked_swap");
-        crate::_src::lax::lax::register_param_abstract_eval(&primitive, swap_abstract_eval);
+        primitive.def_effectful_abstract_eval(Arc::new(|args, params| {
+            let avals: Vec<AbstractValueRef> = args
+                .iter()
+                .map(crate::_src::lax::lax::value_as_aval)
+                .collect::<Result<_, _>>()?;
+            let refs: Vec<&AbstractValueRef> = avals.iter().collect();
+            let output = swap_abstract_eval(&refs, params).map_err(CoreIrError::Source)?;
+            let mut effects = effects::Effects::new();
+            effects.insert(WriteEffect::new(0).into_effect_value());
+            Ok(Arc::new(crate::_src::core::JaxprTuple::new(vec![
+                Arc::new(output) as CoreIrValue,
+                Arc::new(effects) as CoreIrValue,
+            ])) as CoreIrValue)
+        }));
         PrimitiveRef::new(primitive)
     });
     &SWAP_P
