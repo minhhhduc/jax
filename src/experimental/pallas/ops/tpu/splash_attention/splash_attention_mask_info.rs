@@ -16,6 +16,68 @@ pub enum SmallIntArray {
     I32(Vec<i32>),
 }
 
+/// Validated dimensions consumed by the dynamic-mask descriptor builder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DynamicMaskShape {
+    pub head_count: usize,
+    pub q_seq_len: usize,
+    pub kv_seq_len: usize,
+    pub q_blocks_count: usize,
+    pub kv_blocks_count: usize,
+    pub heads_per_shard: usize,
+    pub q_blocks_per_shard: usize,
+}
+
+/// Validate `_process_dynamic_mask` dimensions before materializing mask data.
+pub fn validate_dynamic_mask_contract(
+    mask_shape: &[usize],
+    block_shape: (usize, usize),
+    head_shards: usize,
+    q_seq_shards: usize,
+) -> Result<DynamicMaskShape, CoreIrError> {
+    let [head_count, q_seq_len, kv_seq_len] = mask_shape else {
+        return Err(value_error(format!(
+            "Expected a 3-dim mask, instead got: {mask_shape:?}."
+        )));
+    };
+    let (q_block_size, kv_block_size) = block_shape;
+    if q_block_size == 0 || !q_seq_len.is_multiple_of(q_block_size) {
+        return Err(value_error(format!(
+            "q_block_size={q_block_size} should divide q_seq_len={q_seq_len}."
+        )));
+    }
+    if kv_block_size == 0 || !kv_seq_len.is_multiple_of(kv_block_size) {
+        return Err(value_error(format!(
+            "kv_block_size={kv_block_size} should divide kv_seq_len={kv_seq_len}."
+        )));
+    }
+    if q_seq_shards == 0 || !q_seq_len.is_multiple_of(q_seq_shards) {
+        return Err(value_error(format!(
+            "q_seq_shards={q_seq_shards} should divide q_seq_len={q_seq_len}."
+        )));
+    }
+    let q_seq_len_per_shard = q_seq_len / q_seq_shards;
+    if !q_seq_len_per_shard.is_multiple_of(q_block_size) {
+        return Err(value_error(format!(
+            "q_block_size={q_block_size} should divide q_seq_len_per_shard={q_seq_len_per_shard}."
+        )));
+    }
+    if head_shards == 0 || !head_count.is_multiple_of(head_shards) {
+        return Err(value_error(format!(
+            "head_shards={head_shards} should divide head_count={head_count}."
+        )));
+    }
+    Ok(DynamicMaskShape {
+        head_count: *head_count,
+        q_seq_len: *q_seq_len,
+        kv_seq_len: *kv_seq_len,
+        q_blocks_count: q_seq_len / q_block_size,
+        kv_blocks_count: kv_seq_len / kv_block_size,
+        heads_per_shard: head_count / head_shards,
+        q_blocks_per_shard: q_seq_len_per_shard / q_block_size,
+    })
+}
+
 /// Exact translation of `_downcast_to_small_type` for non-negative `i32` slices.
 pub fn downcast_to_small_type(array: &[i32]) -> Result<SmallIntArray, CoreIrError> {
     if array.iter().any(|&v| v < 0) {
