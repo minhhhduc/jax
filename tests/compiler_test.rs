@@ -1,5 +1,6 @@
 use jax::_src::compiler::{
-    add_disabled_hlo_pass, compile_jaxpr, validate_stablehlo_text, CompilerEffortLevel,
+    CompileOptions, add_disabled_hlo_pass, compile_jaxpr, validate_stablehlo_text,
+    CompilerEffortLevel,
 };
 use jax::_src::core::{
     AbstractValueRef, Atom, CoreIrValue, Jaxpr, JaxprConstructionRuntime, JaxprEqnContext,
@@ -118,4 +119,24 @@ fn compiler_frontend_rejects_empty_stablehlo_before_pjrt() {
         empty_name_error.to_string(),
         "StableHLO module name must not be empty"
     );
+}
+
+#[test]
+fn compiler_compile_options_contracts_encode_topology_and_reject_invalid_dimensions() {
+    let options = CompileOptions::new(300, 129).unwrap();
+    assert_eq!(options.num_replicas(), 300);
+    assert_eq!(options.num_partitions(), 129);
+    assert_eq!(
+        options.serialize(),
+        [0x1A, 0x06, 0x20, 0xAC, 0x02, 0x28, 0x81, 0x01]
+    );
+
+    for (replicas, partitions, message) in [
+        (0, 1, "num_replicas and num_partitions must be positive"),
+        (1, 0, "num_replicas and num_partitions must be positive"),
+        (i32::MAX as usize + 1, 1, "num_replicas and num_partitions must fit in int32"),
+    ] {
+        let error = CompileOptions::new(replicas, partitions).unwrap_err();
+        assert_eq!(error.to_string(), format!("compiler lowering error: {message}"));
+    }
 }

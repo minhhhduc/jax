@@ -15,6 +15,7 @@ use crate::_src::core::{CoreIrError, Jaxpr};
 use crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
 
 const MLIR_FORMAT: &[u8] = b"mlir";
+const MAX_COMPILE_DIMENSION: usize = i32::MAX as usize;
 
 /// XLA compiler effort levels exposed by the source compiler options.
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
@@ -66,6 +67,77 @@ pub fn add_disabled_hlo_pass(disabled_passes: &str, pass_name: &str) -> String {
 /// `ParseDeviceAssignmentCompileOptions` then derives a zero replica count;
 /// upstream JAX always serializes these build options.
 pub const DEFAULT_COMPILE_OPTIONS: &[u8] = &[0x1A, 0x04, 0x20, 0x01, 0x28, 0x01];
+
+/// The topology portion of the source `CompileOptionsProto` descriptor.
+///
+/// Device assignment and backend-specific overrides remain opaque bytes at
+/// the PJRT boundary; this value covers the front-end replica/partition
+/// contract shared by `jit`, `pjit`, and `pmap`.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub struct CompileOptions {
+    num_replicas: u32,
+    num_partitions: u32,
+}
+
+impl CompileOptions {
+    /// Build compile options with the positive int32 dimensions accepted by
+    /// XLA's `CompileOptionsProto`.
+    pub fn new(num_replicas: usize, num_partitions: usize) -> Result<Self, CompilerError> {
+        if num_replicas == 0 || num_partitions == 0 {
+            return Err(CompilerError::Lowering(CoreIrError::ValueError {
+                message: "num_replicas and num_partitions must be positive".to_owned(),
+            }));
+        }
+        let num_replicas = u32::try_from(num_replicas).ok().filter(|&value| {
+            value <= MAX_COMPILE_DIMENSION as u32
+        });
+        let num_partitions = u32::try_from(num_partitions).ok().filter(|&value| {
+            value <= MAX_COMPILE_DIMENSION as u32
+        });
+        match (num_replicas, num_partitions) {
+            (Some(num_replicas), Some(num_partitions)) => Ok(Self {
+                num_replicas,
+                num_partitions,
+            }),
+            _ => Err(CompilerError::Lowering(CoreIrError::ValueError {
+                message: "num_replicas and num_partitions must fit in int32".to_owned(),
+            })),
+        }
+    }
+
+    /// Return the replica count used by the descriptor.
+    pub const fn num_replicas(self) -> usize {
+        self.num_replicas as usize
+    }
+
+    /// Return the partition count used by the descriptor.
+    pub const fn num_partitions(self) -> usize {
+        self.num_partitions as usize
+    }
+
+    /// Serialize the nested `executable_build_options` protobuf fields used by
+    /// the PJRT compile boundary.
+    pub fn serialize(self) -> Vec<u8> {
+        let mut build_options = Vec::with_capacity(4);
+        encode_varint_field(&mut build_options, 4, 0, self.num_replicas as u64);
+        encode_varint_field(&mut build_options, 5, 0, self.num_partitions as u64);
+
+        let mut options = Vec::with_capacity(build_options.len() + 2);
+        encode_varint_field(&mut options, 3, 2, build_options.len() as u64);
+        options.extend_from_slice(&build_options);
+        options
+    }
+}
+
+fn encode_varint_field(output: &mut Vec<u8>, field_number: u8, wire_type: u8, value: u64) {
+    output.push(field_number << 3 | wire_type);
+    let mut value = value;
+    while value >= 0x80 {
+        output.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+    output.push(value as u8);
+}
 
 fn compile_options_or_default(compile_options: &[u8]) -> &[u8] {
     if compile_options.is_empty() {
@@ -147,6 +219,16 @@ pub fn compile_stablehlo(
     Ok(executable)
 }
 
+/// Compile textual StableHLO with front-end topology options.
+pub fn compile_stablehlo_with_options(
+    client: &PjrtClient,
+    mlir_text: &str,
+    options: CompileOptions,
+) -> Result<PjrtLoadedExecutable, CompilerError> {
+    let serialized = options.serialize();
+    compile_stablehlo(client, mlir_text, &serialized)
+}
+
 /// Lower `jaxpr` to textual StableHLO and compile it on `client`.
 pub fn compile_jaxpr(
     client: &PjrtClient,
@@ -156,6 +238,17 @@ pub fn compile_jaxpr(
 ) -> Result<PjrtLoadedExecutable, CompilerError> {
     let mlir = lower_jaxpr_to_stablehlo(module_name, jaxpr)?;
     compile_stablehlo(client, &mlir, compile_options)
+}
+
+/// Lower and compile a `Jaxpr` with front-end topology options.
+pub fn compile_jaxpr_with_options(
+    client: &PjrtClient,
+    module_name: &str,
+    jaxpr: &Jaxpr,
+    options: CompileOptions,
+) -> Result<PjrtLoadedExecutable, CompilerError> {
+    let mlir = lower_jaxpr_to_stablehlo(module_name, jaxpr)?;
+    compile_stablehlo_with_options(client, &mlir, options)
 }
 
 /// Serialize a compiled PJRT executable to opaque platform bytes.
