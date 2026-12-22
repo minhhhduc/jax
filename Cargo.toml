@@ -75,6 +75,30 @@ name = "build_root_contract_batch_test"
 path = "tests/build_root_contract_batch_test.rs"
 
 [[bin]]
+name = "build_rocm_wheels"
+path = "build/rocm/tools/build_wheels.rs"
+
+[[bin]]
+name = "fixwheel"
+path = "build/rocm/tools/fixwheel.rs"
+
+[[bin]]
+name = "get_rocm"
+path = "build/rocm/tools/get_rocm.rs"
+
+[[bin]]
+name = "rocm_libc"
+path = "build/rocm/tools/libc.rs"
+
+[[bin]]
+name = "rocm_symbols"
+path = "build/rocm/tools/symbols.rs"
+
+[[test]]
+name = "build_rocm_tools_contract_batch_test"
+path = "tests/build_rocm_tools_contract_batch_test.rs"
+
+[[bin]]
 name = "generate_invocation_id"
 path = "ci/utilities/generate_invocation_id.rs"
 
