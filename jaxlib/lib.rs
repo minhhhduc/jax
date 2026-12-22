@@ -33,4 +33,5 @@ pub mod pjrt_plugin;
 pub mod plugin_support;
 pub mod python_compat;
 pub mod tools;
+pub mod triton;
 pub mod xla_client;
