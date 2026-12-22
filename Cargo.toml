@@ -117,3 +117,7 @@ path = "tests/jaxlib_mosaic_python_contract_test.rs"
 [[test]]
 name = "jaxlib_mlir_libs_contract_test"
 path = "tests/jaxlib_mlir_libs_contract_test.rs"
+
+[[test]]
+name = "export_back_compat_cuda_lgamma_contract_test"
+path = "tests/export_back_compat_cuda_lgamma_contract_test.rs"
