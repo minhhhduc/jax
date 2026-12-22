@@ -122,6 +122,53 @@ pub fn get_fusion_values_boundary() -> CoreIrError {
 /// Primitives considered stateful during block-spec propagation.
 pub const STATEFUL_PRIMITIVES: [&str; 1] = ["dynamic_update_slice"];
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum RuleKind {
+    Usage,
+    Eval,
+    PullBlockSpec,
+    PushBlockSpec,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RuleRegistration {
+    pub primitive: String,
+    pub kind: RuleKind,
+}
+
+fn register_rule(primitive: impl Into<String>, kind: RuleKind) -> RuleRegistration {
+    RuleRegistration {
+        primitive: primitive.into(),
+        kind,
+    }
+}
+
+pub fn register_usage_rule(primitive: impl Into<String>) -> RuleRegistration {
+    register_rule(primitive, RuleKind::Usage)
+}
+
+pub fn register_eval_rule(primitive: impl Into<String>) -> RuleRegistration {
+    register_rule(primitive, RuleKind::Eval)
+}
+
+pub fn register_pull_block_spec_rule(primitive: impl Into<String>) -> RuleRegistration {
+    register_rule(primitive, RuleKind::PullBlockSpec)
+}
+
+pub fn register_push_block_spec_rule(primitive: impl Into<String>) -> RuleRegistration {
+    register_rule(primitive, RuleKind::PushBlockSpec)
+}
+
+pub fn compute_usage(
+    jaxpr: &crate::_src::core::Jaxpr,
+    _used_out: &[std::collections::BTreeSet<Usage>],
+) -> Result<Vec<std::collections::BTreeSet<Usage>>, CoreIrError> {
+    let _ = jaxpr;
+    Err(CoreIrError::UnsupportedProvider {
+        operation: "pallas.fuser.compute_usage (jaxpr usage analysis)",
+    })
+}
+
 /// Source `_null_block_index_trafo` / `_select_block_indices(i)`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BlockIndexSelector {
@@ -214,4 +261,20 @@ pub fn init_block_transforms(
             })
         })
         .collect()
+}
+
+pub fn pull_block_spec() -> CoreIrError {
+    pull_block_spec_boundary()
+}
+
+pub fn push_block_spec() -> CoreIrError {
+    push_block_spec_boundary()
+}
+
+pub fn push_pull_block_spec() -> CoreIrError {
+    push_pull_block_spec_boundary()
+}
+
+pub fn get_fusion_values() -> CoreIrError {
+    get_fusion_values_boundary()
 }

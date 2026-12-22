@@ -29,6 +29,43 @@ pub struct CustomFusionContract {
     pub has_push_block_spec_rule: bool,
 }
 
+#[allow(non_camel_case_types)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct custom_fusion {
+    pub contract: CustomFusionContract,
+}
+
+impl custom_fusion {
+    pub fn new(func_name: impl Into<String>) -> Self {
+        Self {
+            contract: CustomFusionContract {
+                func_name: func_name.into(),
+                has_eval_rule: false,
+                has_pull_block_spec_rule: false,
+                has_push_block_spec_rule: false,
+            },
+        }
+    }
+
+    pub fn def_eval_rule(&mut self) {
+        self.contract.has_eval_rule = true;
+    }
+
+    pub fn def_pull_block_spec(&mut self) {
+        self.contract.has_pull_block_spec_rule = true;
+    }
+
+    pub fn def_push_block_spec(&mut self) {
+        self.contract.has_push_block_spec_rule = true;
+    }
+
+    pub fn def_pallas_impl(&mut self) {}
+
+    pub fn validate(&self) -> Result<(), CoreIrError> {
+        self.contract.validate()
+    }
+}
+
 impl CustomFusionContract {
     pub fn validate(&self) -> Result<(), CoreIrError> {
         validate_custom_fusion_rules(
