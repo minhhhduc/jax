@@ -14,7 +14,7 @@ pub const CUDA_LIBRARY_CANDIDATES: &[(&str, &[&str])] = &[
     ("cublas", &["libcublas.so.12", "libcublasLt.so.12", "libcublas.so.13", "libcublasLt.so.13"]),
     ("nccl", &["libnccl.so.2"]),
     ("cuda_cupti", &["libcupti.so.12", "libcupti.so.13"]),
-    ("cusparse", &["libcusparse.so.12", "libcusparse.so.12"]),
+    ("cusparse", &["libcusparse.so.12"]),
     ("cusolver", &["libcusolver.so.11", "libcusolver.so.12"]),
     ("cufft", &["libcufft.so.11", "libcufft.so.12"]),
     ("nvshmem", &["libnvshmem_host.so.3"]),
@@ -64,6 +64,23 @@ pub struct CudaVersionComponent {
 pub struct CudaVersionIssue {
     pub name: String,
     pub message: String,
+    pub installed: bool,
+    pub passed: bool,
+    pub build_version: Option<u64>,
+    pub version: Option<u64>,
+    pub minimum_supported: Option<u64>,
+}
+
+pub fn should_validate_cuda(jax_platforms: Option<&str>, skip_constraints_check: bool) -> bool {
+    if skip_constraints_check {
+        return false;
+    }
+    jax_platforms.filter(|value| !value.is_empty()).map_or(true, |value| {
+        value
+            .split(',')
+            .flat_map(|platform| crate::_src::xla_bridge::expand_platform_alias(platform.trim()))
+            .any(|platform| platform == "cuda")
+    })
 }
 
 pub fn _check_cuda_versions(
@@ -77,6 +94,11 @@ pub fn _check_cuda_versions(
             let issue = CudaVersionIssue {
                 name: component.name.clone(),
                 message: format!("Unable to load {}. Is it installed?", component.name),
+                installed: false,
+                passed: false,
+                build_version: None,
+                version: None,
+                minimum_supported: None,
             };
             if raise_on_first_error {
                 return Err(issue);
@@ -89,9 +111,18 @@ pub fn _check_cuda_versions(
         });
         if runtime < minimum || debug {
             let message = if runtime < minimum {
+                let requirement = if minimum != 0 {
+                    format!(
+                        "The local installation version must be no lower than {}.",
+                        minimum
+                    )
+                } else {
+                    "The local installation must be the same version as the version against which JAX was built."
+                        .to_owned()
+                };
                 format!(
-                    "Outdated {} installation found.\nVersion JAX was built against: {}\nMinimum supported: {}\nInstalled version: {}",
-                    component.name, component.build_version, minimum, runtime
+                    "Outdated {} installation found.\nVersion JAX was built against: {}\nMinimum supported: {}\nInstalled version: {}\n{}",
+                    component.name, component.build_version, minimum, runtime, requirement
                 )
             } else {
                 format!(
@@ -99,7 +130,15 @@ pub fn _check_cuda_versions(
                     component.name, component.build_version, minimum, runtime
                 )
             };
-            let issue = CudaVersionIssue { name: component.name.clone(), message };
+            let issue = CudaVersionIssue {
+                name: component.name.clone(),
+                message,
+                installed: true,
+                passed: runtime >= minimum,
+                build_version: Some(component.build_version),
+                version: Some(runtime),
+                minimum_supported: Some(minimum),
+            };
             if runtime < minimum && raise_on_first_error {
                 return Err(issue);
             }

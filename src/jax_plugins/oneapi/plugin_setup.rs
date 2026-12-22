@@ -25,3 +25,14 @@ pub const RUNTIME_VERSIONS: &[(&str, &str)] = &[
 ];
 
 pub const HAS_EXT_MODULES: bool = true;
+
+pub fn runtime_requirements() -> Vec<String> {
+    RUNTIME_VERSIONS
+        .iter()
+        .map(|(name, version)| format!("{name}{version}"))
+        .collect()
+}
+
+pub fn install_requires(version: &str) -> String {
+    format!("jax-oneapi-pjrt=={version}")
+}
