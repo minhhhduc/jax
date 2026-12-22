@@ -6,7 +6,7 @@
 
 use std::any::{Any, TypeId};
 use std::cell::{Cell, RefCell};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::error::Error;
 use std::fmt;
@@ -26,12 +26,216 @@ use super::effects::{
     DimensionOwnerError, DimensionOwnerErrorClass, Effect, OwnedDimensionValue, ShapeDim,
 };
 use super::linear_util::{DebugInfo, DebugInfoReplacement};
+use super::partition_spec::UnreducedKind;
 use super::pretty_printer::{self as pp, Doc};
 use super::tree_util::{RustTreeAuxValue, RustTreeNone, RustTreeTuple};
 pub use jax_macros::dataclass;
 
 /// An owned value passed through an abstract-value provider boundary.
 pub type CoreIrValue = Arc<dyn Any + Send + Sync>;
+
+/// Concrete source `AxisEnv` metadata used by frontend callers that do not
+/// need the opaque runtime provider. Axis names are narrowed to strings, as in
+/// the ported mesh and partition contracts.
+#[derive(Clone, Debug, Default, Eq, PartialEq)]
+pub struct AxisEnv {
+    axis_sizes: BTreeMap<String, usize>,
+    spmd_axis_names: BTreeSet<String>,
+    explicit_mesh_axis_names: BTreeSet<String>,
+}
+
+impl AxisEnv {
+    pub fn new(
+        axis_sizes: BTreeMap<String, usize>,
+        spmd_axis_names: BTreeSet<String>,
+        explicit_mesh_axis_names: BTreeSet<String>,
+    ) -> Self {
+        Self {
+            axis_sizes,
+            spmd_axis_names,
+            explicit_mesh_axis_names,
+        }
+    }
+
+    pub fn with_axis(mut self, name: impl Into<String>, size: usize) -> Self {
+        self.axis_sizes.insert(name.into(), size);
+        self
+    }
+
+    pub fn axis_size(&self, name: &str) -> Result<usize, SourceError> {
+        self.axis_sizes.get(name).copied().ok_or_else(|| {
+            SourceError::new(
+                SourceErrorClass::NameError,
+                format!("unbound axis name: {name}"),
+            )
+        })
+    }
+
+    pub fn axis_exists(&self, name: &str) -> bool {
+        self.axis_sizes.contains_key(name)
+    }
+
+    pub fn axis_names(&self) -> Vec<String> {
+        self.axis_sizes.keys().cloned().collect()
+    }
+
+    pub fn spmd_axis_names(&self) -> &BTreeSet<String> {
+        &self.spmd_axis_names
+    }
+
+    pub fn explicit_mesh_axis_names(&self) -> &BTreeSet<String> {
+        &self.explicit_mesh_axis_names
+    }
+
+    pub fn pop_pure(&self, name: &str) -> Self {
+        let mut output = self.clone();
+        output.axis_sizes.remove(name);
+        output
+    }
+
+    pub fn extend_pure(&self, pairs: &[(String, usize)]) -> Self {
+        let mut output = self.clone();
+        output.axis_sizes.extend(pairs.iter().cloned());
+        output
+    }
+
+    pub fn add_spmd_axis_names(&self, names: &BTreeSet<String>) -> Self {
+        let mut output = self.clone();
+        output.spmd_axis_names.extend(names.iter().cloned());
+        output
+    }
+
+    pub fn add_explicit_mesh_axis_names(&self, names: &BTreeSet<String>) -> Self {
+        let mut output = self.clone();
+        output.explicit_mesh_axis_names.extend(names.iter().cloned());
+        output
+    }
+
+    pub fn remove_explicit_mesh_axis_names(&self, names: &BTreeSet<String>) -> Self {
+        let mut output = self.clone();
+        for name in names {
+            output.explicit_mesh_axis_names.remove(name);
+        }
+        output
+    }
+}
+
+/// Source `ManualAxisType` metadata independent of the provider-owned mesh.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct ManualAxisType {
+    varying: BTreeSet<String>,
+    unreduced: BTreeSet<String>,
+    reduced: BTreeSet<String>,
+    unreduced_kind: Option<UnreducedKind>,
+}
+
+impl ManualAxisType {
+    pub fn new(
+        varying: BTreeSet<String>,
+        unreduced: BTreeSet<String>,
+        reduced: BTreeSet<String>,
+        unreduced_kind: Option<UnreducedKind>,
+    ) -> Result<Self, SourceError> {
+        if !varying.is_disjoint(&unreduced) {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "varying and unreduced cannot have common mesh axes. Got varying={varying:?} and unreduced={unreduced:?}"
+                ),
+            ));
+        }
+        if !varying.is_disjoint(&reduced) {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "varying and reduced cannot have common mesh axes. Got varying={varying:?} and reduced={reduced:?}"
+                ),
+            ));
+        }
+        if !unreduced.is_disjoint(&reduced) {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "`unreduced` and `reduced` argument to ManualAxisType cannot overlap. Got unreduced: {unreduced:?} and reduced: {reduced:?}"
+                ),
+            ));
+        }
+        let unreduced_kind = match (unreduced.is_empty(), unreduced_kind) {
+            (false, None) => Some(UnreducedKind::Sum),
+            (true, Some(kind)) => {
+                return Err(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    format!(
+                        "`unreduced_kind` should be `None` when an `unreduced` set is empty. Got unreduced_kind={kind:?} and unreduced={unreduced:?}"
+                    ),
+                ));
+            }
+            (_, kind) => kind,
+        };
+        Ok(Self {
+            varying,
+            unreduced,
+            reduced,
+            unreduced_kind,
+        })
+    }
+
+    pub fn empty() -> Self {
+        Self {
+            varying: BTreeSet::new(),
+            unreduced: BTreeSet::new(),
+            reduced: BTreeSet::new(),
+            unreduced_kind: None,
+        }
+    }
+
+    pub fn varying(&self) -> &BTreeSet<String> {
+        &self.varying
+    }
+
+    pub fn unreduced(&self) -> &BTreeSet<String> {
+        &self.unreduced
+    }
+
+    pub fn reduced(&self) -> &BTreeSet<String> {
+        &self.reduced
+    }
+
+    pub fn unreduced_kind(&self) -> Option<UnreducedKind> {
+        self.unreduced_kind
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.varying.is_empty() && self.unreduced.is_empty() && self.reduced.is_empty()
+    }
+
+    pub fn vur(&self) -> BTreeSet<String> {
+        self.varying
+            .union(&self.unreduced)
+            .cloned()
+            .chain(self.reduced.iter().cloned())
+            .collect()
+    }
+
+    pub fn invarying(&self, manual_axes: &BTreeSet<String>) -> BTreeSet<String> {
+        manual_axes.difference(&self.vur()).cloned().collect()
+    }
+
+    pub fn to_ct_mat(&self) -> Result<Self, SourceError> {
+        if self.unreduced_kind.is_some_and(|kind| kind != UnreducedKind::Sum) {
+            return Err(SourceError::new(
+                SourceErrorClass::AssertionError,
+                "ManualAxisType cotangent conversion requires sum unreduced_kind",
+            ));
+        }
+        Self::new(
+            self.varying.clone(),
+            self.reduced.clone(),
+            self.unreduced.clone(),
+            (!self.reduced.is_empty()).then_some(UnreducedKind::Sum),
+        )
+    }
+}
 
 /// The raw callback ABI shared by primitive implementation and
 /// abstract-evaluation rules.
@@ -9352,6 +9556,67 @@ pub fn typeof_value(value: &CoreIrValue) -> Result<AbstractValueRef, SourceError
         SourceErrorClass::TypeError,
         format!("Argument '{repr}' of type '{type_name}' is not a valid JAX type"),
     ))
+}
+
+/// Source `shaped_abstractify` for values represented by the Rust host-value
+/// registry. Duck-typed foreign arrays remain an explicit provider boundary.
+pub fn shaped_abstractify(value: &CoreIrValue) -> Result<AbstractValueRef, SourceError> {
+    typeof_value(value)
+}
+
+/// Source `check_scalar_conversion` for an abstract array shape.
+pub fn check_scalar_conversion(shape: &[BigInt]) -> Result<(), SourceError> {
+    if shape.is_empty() {
+        Ok(())
+    } else {
+        Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!(
+                "Only scalar arrays can be converted to Python scalars; got ndim={}",
+                shape.len()
+            ),
+        ))
+    }
+}
+
+/// Source `check_integer_conversion` for a scalar integer array.
+pub fn check_integer_conversion(shape: &[BigInt], dtype: DType) -> Result<(), SourceError> {
+    if shape.is_empty()
+        && matches!(
+            dtype.kind(),
+            crate::_src::dtypes::DTypeKind::SignedInteger
+                | crate::_src::dtypes::DTypeKind::UnsignedInteger
+        )
+    {
+        Ok(())
+    } else {
+        Err(SourceError::new(
+            SourceErrorClass::TypeError,
+            "Only integer scalar arrays can be converted to a scalar index.",
+        ))
+    }
+}
+
+/// Source `check_bool_conversion` for a concrete array element count.
+pub fn check_bool_conversion(size: &BigInt) -> Result<(), SourceError> {
+    if size == &BigInt::from(0) {
+        Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            "The truth value of an empty array is ambiguous. Use `array.size > 0` to check that an array is not empty.",
+        ))
+    } else if size > &BigInt::from(1) {
+        Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            "The truth value of an array with more than one element is ambiguous. Use a.any() or a.all()",
+        ))
+    } else {
+        Ok(())
+    }
+}
+
+/// Source `dimension_as_value` for the constant-dimension path.
+pub fn dimension_as_value(dimension: &BigInt) -> BigInt {
+    dimension.clone()
 }
 
 /// Source `is_literalable`.
