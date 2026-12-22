@@ -59,6 +59,7 @@ pub mod hijax;
 pub mod host_array;
 pub mod hypothesis_test_util;
 pub mod image;
+pub mod internal_test_util;
 pub mod indexing;
 pub mod interpreters;
 pub mod jaxpr_util;
