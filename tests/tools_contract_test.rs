@@ -50,6 +50,26 @@ fn jax_to_ir_shape_and_destination_contracts_match_source() {
 }
 
 #[test]
+fn jax_to_ir_shape_parser_covers_source_dtype_and_error_contracts() {
+    for dtype in [
+        "pred", "u1", "u2", "u4", "u8", "u16", "u32", "u64", "s1", "s2", "s4",
+        "s8", "s16", "s32", "s64", "bf16", "f16", "f32", "f64", "c64", "c128",
+    ] {
+        let parsed = parse_shape_str(&format!("{dtype}[ 1, 2 ]")).unwrap();
+        assert_eq!(parsed.dtype, dtype);
+        assert_eq!(parsed.shape.as_slice(), &[1, 2]);
+    }
+
+    assert_eq!(parse_shape_str("f32[0]").unwrap().shape.as_slice(), &[0]);
+    assert_eq!(parse_shape_str("f32[ ]").unwrap().shape, Vec::<usize>::new());
+    for invalid in ["foo[]", "f32", "f32[1,]", "f32[-1]", "f32[1.0]"] {
+        let error = parse_shape_str(invalid).unwrap_err();
+        assert!(error.to_string().contains(&format!("Invalid shape {invalid}")));
+        assert!(error.to_string().contains("dtype must be one of"));
+    }
+}
+
+#[test]
 fn pgo_converter_contract_selects_report_and_extracts_kernel() {
     let options = PgoConverterOptions::new("profile.sqlite");
     assert!(options.validate().is_ok());

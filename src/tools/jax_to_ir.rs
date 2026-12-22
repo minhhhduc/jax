@@ -100,7 +100,7 @@ fn supported_dtype(dtype: &str) -> bool {
 
 fn invalid_shape(value: &str) -> CoreIrError {
     value_error(format!(
-        "Invalid shape {value}. Valid example: \"f32[1,2,3]\"."
+        "Invalid shape {value}. Valid example: \"f32[1,2,3]\". Note that dtype must be one of [\"pred\", \"u1\", \"u2\", \"u4\", \"u8\", \"u16\", \"u32\", \"u64\", \"s1\", \"s2\", \"s4\", \"s8\", \"s16\", \"s32\", \"s64\", \"bf16\", \"f16\", \"f32\", \"f64\", \"c64\", \"c128\"]"
     ))
 }
 
