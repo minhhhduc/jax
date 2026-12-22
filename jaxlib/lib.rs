@@ -6,6 +6,10 @@
 //! or expose a fake/default backend.
 
 pub mod cache;
+pub mod _ifrt_proxy;
+pub mod _pathways;
+pub mod _xla;
+pub mod backport_stubs;
 pub mod config;
 pub mod cpu_sparse;
 pub mod gpu_common_utils;
