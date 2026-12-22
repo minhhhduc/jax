@@ -2,8 +2,9 @@
 
 use num_bigint::BigInt;
 
-use crate::_src::core::ShapedArray;
+use crate::_src::core::{ShapedArray, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
+use crate::_src::mesh::AxisType;
 
 /// Typed abstract-value constructor matching `jax.avals.AvalDType`.
 #[derive(Clone, Copy, Debug, Eq, Hash, PartialEq)]
@@ -31,6 +32,39 @@ impl AvalDType {
     pub fn scalar(&self) -> ShapedArray {
         ShapedArray::new(Vec::new(), self.dtype, false)
     }
+
+    /// Build an aval from host-sized dimensions without a lossy cast.
+    pub fn shape_usize(&self, dims: &[usize]) -> ShapedArray {
+        ShapedArray::new(
+            dims.iter().copied().map(BigInt::from).collect(),
+            self.dtype,
+            false,
+        )
+    }
+}
+
+/// Validate the `AvalDType[ShardedMeshAxis]` explicit-axis contract.
+pub fn validate_explicit_mesh_axes(
+    axis_names: &[String],
+    axis_types: &[AxisType],
+) -> Result<(), SourceError> {
+    if axis_names.len() != axis_types.len() {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            "mesh axis names and axis types must have the same length",
+        ));
+    }
+    for (name, axis_type) in axis_names.iter().zip(axis_types) {
+        if *axis_type != AxisType::Explicit {
+            return Err(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "Sharded axis {name:?} is not an Explicit axis in the active context mesh"
+                ),
+            ));
+        }
+    }
+    Ok(())
 }
 
 pub const BOOL: AvalDType = AvalDType::new(DType::Bool);
