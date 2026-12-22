@@ -1,5 +1,9 @@
 //! Port of `jax/tools/evaluate_sampler_bias.py` (empirical sampler bias metrics).
 
+use indexmap::IndexMap;
+
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+
 /// Computes mean, variance, and max absolute deviation from a uniform `[0, 1)` sample.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct BiasStats {
@@ -28,7 +32,6 @@ pub fn uniform_bias_stats(samples: &[f64]) -> BiasStats {
         var_error: (variance - 1.0 / 12.0).abs(),
     }
 }
-use indexmap::IndexMap;
 
 #[derive(Debug, Clone, PartialEq)]
 pub enum ParsedValue {
@@ -61,6 +64,17 @@ pub struct EvaluationResult {
     pub max_abs_error: f64,
     pub max_rel_error: f64,
     pub max_z_score: f64,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct DistributionSpec {
+    pub name: String,
+    pub kwargs: IndexMap<String, ParsedValue>,
+    pub discrete: bool,
+}
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
 pub const EVALUATE_SAMPLER_BIAS_PUBLIC_EXPORTS: &[&str] = &[
@@ -109,4 +123,106 @@ pub fn parse_extra_kwargs(args: &[&str]) -> IndexMap<String, ParsedValue> {
         index += 1;
     }
     kwargs
+}
+
+/// Build the source distribution descriptor without embedding SciPy.
+pub fn get_scipy_distribution(
+    sampler_name: &str,
+    kwargs: &IndexMap<String, ParsedValue>,
+) -> Result<DistributionSpec, CoreIrError> {
+    let name = sampler_name.to_ascii_lowercase();
+    let discrete = matches!(
+        name.as_str(),
+        "poisson" | "bernoulli" | "geometric" | "binomial"
+    );
+    let supported = matches!(
+        name.as_str(),
+        "gamma"
+            | "normal"
+            | "standard_normal"
+            | "poisson"
+            | "bernoulli"
+            | "geometric"
+            | "binomial"
+            | "uniform"
+            | "beta"
+            | "exponential"
+            | "cauchy"
+            | "laplace"
+            | "logistic"
+            | "pareto"
+            | "chisquare"
+            | "chi2"
+            | "gumbel"
+            | "t"
+            | "weibull_min"
+            | "triangular"
+            | "lognormal"
+            | "rayleigh"
+            | "wald"
+            | "maxwell"
+    );
+    if !supported {
+        return Err(value_error(format!(
+            "Unknown or unsupported distribution for analytical quantiles: {sampler_name}"
+        )));
+    }
+    Ok(DistributionSpec {
+        name,
+        kwargs: kwargs.clone(),
+        discrete,
+    })
+}
+
+/// Validate the source arguments, then leave random sampling/Scipy evaluation
+/// to the provider boundary instead of emulating either runtime in Rust.
+pub fn evaluate_bias(
+    sampler_name: &str,
+    kwargs: &IndexMap<String, ParsedValue>,
+    num_samples: usize,
+    seed: u64,
+    dtype: &str,
+    quantiles: &[f64],
+) -> Result<EvaluationResult, CoreIrError> {
+    let _distribution = get_scipy_distribution(sampler_name, kwargs)?;
+    if num_samples == 0 {
+        return Err(value_error("num_samples must be positive"));
+    }
+    if quantiles
+        .iter()
+        .any(|quantile| !quantile.is_finite() || !(0.0..=1.0).contains(quantile))
+    {
+        return Err(value_error("quantiles must be in [0, 1]"));
+    }
+    let _ = (seed, dtype);
+    Err(CoreIrError::UnsupportedProvider {
+        operation: "jax.tools.evaluate_sampler_bias sampling/Scipy evaluation",
+    })
+}
+
+pub fn format_table_output(data: &EvaluationResult) -> String {
+    let mut output = format!(
+        "================================================================================\nSampler Bias Evaluation: jax.random.{}\n  Arguments: {:?}\n  Num Samples: {} | Seed: {} | Dtype: {}\n================================================================================\n",
+        data.sampler_name, data.kwargs, data.num_samples, data.seed, data.dtype
+    );
+    output.push_str("Quantile | Empirical | Analytical | Abs Error | Rel Error | Std Error | Z-Score\n");
+    for result in &data.results {
+        output.push_str(&format!(
+            "{:.4} | {:.6} | {:.6} | {:+.4e} | {:+.4e} | {:.4e} | {:+.2}\n",
+            result.quantile,
+            result.empirical,
+            result.analytical,
+            result.abs_error,
+            result.rel_error,
+            result.std_error,
+            result.z_score,
+        ));
+    }
+    output.push_str(&format!(
+        "\nSummary:\n  Max Absolute Error: {:.4e}\n  Max Relative Error: {:.4}%\n  Max Z-Score:        {:.2}\n",
+        data.max_abs_error,
+        data.max_rel_error * 100.0,
+        data.max_z_score,
+    ));
+    output
 }

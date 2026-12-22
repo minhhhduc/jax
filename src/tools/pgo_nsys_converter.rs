@@ -59,13 +59,26 @@ pub struct KernelProfileEntry {
     pub duration_ns: u64,
 }
 
-/// Aggregates total duration per kernel name, sorted descending by total time.
+/// Selects the maximum instruction cost per kernel name, matching `--post_process`.
 pub fn aggregate_kernel_durations(entries: &[KernelProfileEntry]) -> Vec<(String, u64)> {
     let mut totals = std::collections::BTreeMap::<String, u64>::new();
     for e in entries {
-        *totals.entry(e.name.clone()).or_insert(0) += e.duration_ns;
+        let total = totals.entry(e.name.clone()).or_insert(0);
+        *total = (*total).max(e.duration_ns);
     }
     let mut out: Vec<(String, u64)> = totals.into_iter().collect();
     out.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
     out
+}
+
+pub fn format_cost_lines(entries: &[KernelProfileEntry]) -> String {
+    aggregate_kernel_durations(entries)
+        .into_iter()
+        .map(|(name, duration_ns)| {
+            format!(
+                "costs {{ name: \"{name}\" cost_us: {} }}\n",
+                duration_ns as f64 / 1000.0
+            )
+        })
+        .collect()
 }

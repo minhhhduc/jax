@@ -18,7 +18,7 @@ fn tools_sampler_bias_and_pgo_converter() {
         KernelProfileEntry { name: "gemm".to_owned(), duration_ns: 50 },
     ];
     let agg = aggregate_kernel_durations(&entries);
-    assert_eq!(agg[0], ("gemm".to_owned(), 150));
+    assert_eq!(agg[0], ("gemm".to_owned(), 100));
     assert_eq!(agg[1], ("softmax".to_owned(), 40));
 
     let _ = jax::interpreters::xla::default_backend_plugin_path;
