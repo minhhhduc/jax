@@ -217,3 +217,7 @@ path = "tests/lax_parallel_contract_batch_test.rs"
 [[test]]
 name = "core_contract_batch_test"
 path = "tests/core_contract_batch_test.rs"
+
+[[test]]
+name = "api_shard_map_contract_batch_test"
+path = "tests/api_shard_map_contract_batch_test.rs"

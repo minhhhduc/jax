@@ -225,6 +225,132 @@ pub fn validate_grad_contract(
     Ok(())
 }
 
+/// Normalize Python-style derivative argument indices at the API boundary.
+pub fn normalize_argnums(
+    argnums: &[isize],
+    positional_count: usize,
+) -> Result<Vec<usize>, CoreIrError> {
+    crate::_src::api_util::ensure_inbounds(false, positional_count, argnums)
+        .map_err(CoreIrError::Source)
+}
+
+/// Preserve the source deprecation failure for removed reduction arguments.
+pub fn validate_reduce_axes_empty(reduce_axes_nonempty: bool) -> Result<(), CoreIrError> {
+    if reduce_axes_nonempty {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "reduce_axes argument to grad is deprecated",
+        )));
+    }
+    Ok(())
+}
+
+/// Validate the flat leaf contract used by `jax.jvp` before AD tracing.
+pub fn validate_jvp_contract(
+    primals: &[&Array],
+    tangents: &[&Array],
+) -> Result<(), CoreIrError> {
+    if primals.len() != tangents.len() {
+        return Err(type_error(format!(
+            "primal and tangent arguments to jax.jvp must have the same tree structure; got {} primal leaves and {} tangent leaves",
+            primals.len(),
+            tangents.len()
+        )));
+    }
+    for (primal, tangent) in primals.iter().zip(tangents) {
+        let expected = if crate::_src::dtypes::is_inexact(primal.dtype()) {
+            primal.dtype()
+        } else {
+            DType::Float0
+        };
+        if tangent.dtype() != expected {
+            return Err(type_error(format!(
+                "primal and tangent arguments to jax.jvp do not match; dtypes must be equal, or in case of int/bool primal dtype the tangent dtype must be float0. Got primal dtype {} and so expected tangent dtype {}, but got {} instead.",
+                primal.dtype(),
+                expected,
+                tangent.dtype()
+            )));
+        }
+        if primal.shape() != tangent.shape() {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!(
+                    "jvp called with different primal and tangent shapes; Got primal shape {:?} and tangent shape {:?}",
+                    primal.shape(),
+                    tangent.shape()
+                ),
+            )));
+        }
+    }
+    Ok(())
+}
+
+/// Resolve the mapped axis size used by `vmap` from observed array axes.
+pub fn validate_vmap_axis_size(
+    mapped_sizes: &[usize],
+    explicit_axis_size: Option<usize>,
+) -> Result<usize, CoreIrError> {
+    let mut sizes = mapped_sizes.to_vec();
+    if let Some(size) = explicit_axis_size {
+        if size == 0 {
+            return Err(value_error("vmap axis_size must be a positive integer"));
+        }
+        sizes.push(size);
+    }
+    sizes.sort_unstable();
+    sizes.dedup();
+    match sizes.as_slice() {
+        [size] => Ok(*size),
+        [] => Err(value_error(
+            "vmap must have at least one non-None value in in_axes or axis_size must be specified",
+        )),
+        _ => Err(value_error(
+            "vmap got inconsistent sizes for array axes to be mapped",
+        )),
+    }
+}
+
+/// Validate the dtype subset accepted by `jacfwd`'s frontend contract.
+pub fn validate_jacfwd_input(dtype: DType, holomorphic: bool) -> Result<(), CoreIrError> {
+    if holomorphic {
+        if dtype.kind() != DTypeKind::ComplexFloating {
+            return Err(type_error(format!(
+                "jacfwd with holomorphic=True requires inputs with complex dtype, but got {dtype}"
+            )));
+        }
+    } else if dtype.kind() != DTypeKind::RealFloating {
+        return Err(type_error(format!(
+            "jacfwd requires real-valued inputs, but got {dtype}. For holomorphic differentiation, pass holomorphic=True. For differentiation of non-holomorphic functions involving complex inputs or integer inputs, use jax.jvp directly."
+        )));
+    }
+    Ok(())
+}
+
+/// Validate the output dtype restriction that `jacfwd` applies in holomorphic mode.
+pub fn validate_jacfwd_output(dtype: DType, holomorphic: bool) -> Result<(), CoreIrError> {
+    if holomorphic && dtype.kind() != DTypeKind::ComplexFloating {
+        return Err(type_error(format!(
+            "jacfwd with holomorphic=True requires outputs with complex dtype, but got {dtype}"
+        )));
+    }
+    Ok(())
+}
+
+/// Validate the mutually exclusive copy/donation flags of `device_put`.
+pub fn validate_device_put_options(
+    donate: bool,
+    may_alias: Option<bool>,
+) -> Result<(), CoreIrError> {
+    if donate && may_alias == Some(true) {
+        return Err(value_error("may_alias and donate cannot be True at the same time."));
+    }
+    Ok(())
+}
+
 fn type_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
+}
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
