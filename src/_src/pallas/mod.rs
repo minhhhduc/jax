@@ -14,3 +14,9 @@ pub mod pallas_test_util;
 pub mod primitives;
 pub mod triton;
 pub mod utils;
+
+pub use helpers::{KernelBodyMode, validate_kernel_arguments};
+pub use hlo_interpreter::initialize_output_values;
+pub use mpmd::validate_mpmd_map_inputs;
+pub use pallas_call::validate_mesh_grid_shape;
+pub use primitives::validate_load_mask_shape;

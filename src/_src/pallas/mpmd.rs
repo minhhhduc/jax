@@ -7,6 +7,14 @@ use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 
 pub const MPMD_MAP_PRIMITIVE_NAME: &str = "mpmd_map";
 
+/// Validate the source `_mpmd_map` non-empty mesh/function contract.
+pub fn validate_mpmd_map_inputs(pair_count: usize) -> Result<(), CoreIrError> {
+    if pair_count == 0 {
+        return Err(value_error("At least one mesh/function pair is required"));
+    }
+    Ok(())
+}
+
 /// Computes the union mesh shape across `meshes`, returning `AssertionError`
 /// on conflicting axis sizes matching `get_super_mesh_shape`.
 pub fn get_super_mesh_shape(
