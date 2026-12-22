@@ -19,7 +19,10 @@ pub use crate::_src::pallas::mosaic_gpu::core::{
 pub use crate::_src::pallas::mosaic_gpu::helpers::{
     NDLoopInfo, find_swizzle, format_tcgen05_sparse_metadata, planar_snake, warp_map,
 };
-pub use crate::_src::pallas::mosaic_gpu::interpret::params::InterpretGPUParams;
+pub use crate::_src::pallas::mosaic_gpu::interpret::params::{
+    InterpretGPUParams, current_gpu_interpret_mode, force_gpu_interpret_mode,
+    get_interpret_effects, set_gpu_interpret_mode,
+};
 pub use crate::_src::pallas::mosaic_gpu::lowering::LoweringSemantics;
 pub use crate::_src::pallas::mosaic_gpu::primitives::{
     check_barrier_ref, check_is_ref, check_layout_mode, check_ref, set_max_registers_checks,

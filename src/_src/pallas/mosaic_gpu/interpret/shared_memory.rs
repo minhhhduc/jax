@@ -57,6 +57,18 @@ impl HostAllocationRequest {
     }
 }
 
+impl Default for HostAllocationRequest {
+    fn default() -> Self {
+        Self {
+            memory_space_id: 0,
+            device_id: 0,
+            block_id: 0,
+            thread_id: 0,
+            initial_ref_count: 1,
+        }
+    }
+}
+
 impl HostAllocationKey {
     pub fn from_request(request: &HostAllocationRequest, buffer_id: usize) -> Self {
         Self {
@@ -169,6 +181,16 @@ impl Warpgroup {
     }
 }
 
+impl fmt::Display for Warpgroup {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Warpgroup(device_id={}, cluster_id={}, block_id={}, warpgroup_id={})",
+            self.device_id, self.cluster_id, self.block_id, self.warpgroup_id
+        )
+    }
+}
+
 /// A physical warp with flattened IDs.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct Warp {
@@ -190,9 +212,74 @@ impl Warp {
     }
 }
 
+impl fmt::Display for Warp {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(
+            formatter,
+            "Warp(device_id={}, cluster_id={}, block_id={}, warpgroup_id={} warp_id={})",
+            self.device_id, self.cluster_id, self.block_id, self.warpgroup_id, self.warp_id
+        )
+    }
+}
+
 /// The source `Thread = Warpgroup | Warp` union.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Thread {
     Warpgroup(Warpgroup),
     Warp(Warp),
 }
+
+impl Thread {
+    pub const fn device_id(self) -> i64 {
+        match self {
+            Self::Warpgroup(thread) => thread.device_id,
+            Self::Warp(thread) => thread.device_id,
+        }
+    }
+}
+
+/// Frontend logging descriptor used by GPU callbacks.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct GpuLoggingInfo {
+    pub mesh_location: Option<MeshLocation>,
+    pub thread: Option<Thread>,
+    pub device_id: i64,
+    pub source_info: Option<String>,
+}
+
+impl GpuLoggingInfo {
+    pub fn new(
+        mesh_location: Option<MeshLocation>,
+        thread: Option<Thread>,
+        source_info: Option<String>,
+    ) -> Self {
+        let device_id = thread.map(Thread::device_id).unwrap_or(-1);
+        Self {
+            mesh_location,
+            thread,
+            device_id,
+            source_info,
+        }
+    }
+
+    pub fn get_location_str(&self) -> String {
+        format!("Mesh location: {:?}, Thread: {:?}", self.mesh_location, self.thread)
+    }
+
+    pub fn format(&self, message: &str, line_prefix: Option<&str>) -> String {
+        let prefix = match line_prefix {
+            None => format!("{}: ", self.get_location_str()),
+            Some(prefix) => format!("{}: {} --", self.get_location_str(), prefix.trim()),
+        };
+        let mut lines: Vec<String> = message
+            .split('\n')
+            .map(|line| format!("{} {}", prefix, line.trim()))
+            .collect();
+        if let Some(source_info) = &self.source_info {
+            lines.push(format!("{} {}.", prefix, source_info));
+        }
+        lines.join("\n")
+    }
+}
+
+pub const GPU_MEMORY_SPACE_COUNT: usize = 4;

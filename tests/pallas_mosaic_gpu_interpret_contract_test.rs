@@ -1,17 +1,30 @@
 //! Contract checks for `jax/_src/pallas/mosaic_gpu/interpret/`.
 
+use std::collections::BTreeMap;
+
 use jax::_src::core::{CoreIrError, SourceError};
+use jax::_src::pallas::mosaic::interpret::params::OnRace;
+use jax::_src::pallas::mosaic::interpret::vector_clock::NpVectorClock;
 use jax::_src::pallas::mosaic::interpret::params::SharedInterpretParams;
 use jax::_src::pallas::mosaic_gpu::interpret::{
-    gpu_callbacks::{GpuTransform, validate_transforms},
-    interpret_pallas_call::{
-        InterpretMeshContract, resolve_grid_and_cluster_dims, validate_grid_and_cluster_dims,
+    gpu_callbacks::{
+        BarrierContract, CallbackDescriptor, GpuTransform, ordering_barrier,
+        validate_allocation_request, validate_tma_destination, validate_transforms,
     },
-    jaxpr_interpret::{resolve_collective_axes, validate_collective_allocation},
-    params::InterpretGPUParams,
+    interpret_pallas_call::{
+        InterpretMeshContract, get_grid_bounds, resolve_grid_and_cluster_dims,
+        validate_grid_and_cluster_dims, validate_input_output_aliases,
+    },
+    jaxpr_interpret::{
+        DeviceInfo, get_num_threads_sharing_collective_allocation, resolve_collective_axes,
+        validate_collective_allocation,
+    },
+    params::{InterpretGPUParams, current_gpu_interpret_mode, force_gpu_interpret_mode,
+        get_interpret_effects},
+    race_detection_state::GPURaceDetectionState,
     shared_memory::{
-        Device, HostAllocationKey, HostAllocationRequest, MeshLocation, Warpgroup,
-        get_memory_space_idx,
+        Device, GpuLoggingInfo, HostAllocationKey, HostAllocationRequest, MeshLocation, Thread,
+        Warp, Warpgroup, get_memory_space_idx,
     },
 };
 
@@ -123,4 +136,80 @@ fn grid_collective_and_transform_validation_preserves_source_errors() {
     let mut shared = SharedInterpretParams::default();
     shared.vector_clock_size = Some(0);
     assert!(shared.validate().is_err());
+}
+
+#[test]
+fn gpu_interpret_mode_and_callback_contracts_match_source() {
+    assert_eq!(get_interpret_effects(), &["ordered_io"]);
+    let params = InterpretGPUParams::default();
+    assert!(current_gpu_interpret_mode().is_none());
+    let seen = force_gpu_interpret_mode(params.clone(), || current_gpu_interpret_mode());
+    assert_eq!(seen, Some(params));
+    assert!(current_gpu_interpret_mode().is_none());
+
+    let request = HostAllocationRequest::default();
+    assert!(validate_allocation_request(&request).is_ok());
+    let mut invalid = request.clone();
+    invalid.initial_ref_count = 0;
+    assert!(source_error(validate_allocation_request(&invalid).unwrap_err())
+        .message()
+        .contains("initial_ref_count"));
+    assert!(BarrierContract {
+        num_arrivals: 1,
+        orders_tensor_core: true,
+        flat_num_barriers: 2,
+        ref_count: 1,
+    }
+    .validate()
+    .is_ok());
+    assert_eq!(ordering_barrier(7_i32), 7);
+    let descriptor = CallbackDescriptor::new("barrier_wait", None);
+    assert_eq!(descriptor.token_dtype, "int32");
+    assert!(validate_tma_destination(&[GpuTransform::Transpose]).is_err());
+}
+
+#[test]
+fn gpu_device_and_race_contracts_match_source() {
+    let mut sizes = BTreeMap::new();
+    sizes.insert(String::from("x"), 2);
+    sizes.insert(String::from("y"), 3);
+    let mut indices = BTreeMap::new();
+    indices.insert(String::from("x"), 1);
+    indices.insert(String::from("y"), 2);
+    let info = DeviceInfo::new(sizes, indices).unwrap();
+    assert_eq!(info.device_id().unwrap(), 5);
+    assert_eq!(info.num_devices().unwrap(), 6);
+    assert_eq!(get_num_threads_sharing_collective_allocation(&[2, 4], true).unwrap(), 4);
+    assert_eq!(get_num_threads_sharing_collective_allocation(&[2, 4], false).unwrap(), 1);
+    assert!(get_grid_bounds(&[Some(2), Some(3)], 0).is_ok());
+    assert!(validate_input_output_aliases(&[(0, 0)], 1, 1).is_ok());
+    assert!(validate_input_output_aliases(&[(1, 0)], 1, 1).is_err());
+
+    let state = GPURaceDetectionState::new(OnRace::Raise);
+    state.tag_ref_union_member("a", "u", 0);
+    state.tag_ref_union_member("b", "u", 1);
+    let mut ordered = NpVectorClock::new(2);
+    ordered.inc(0).unwrap();
+    assert!(state.check_write("t0", &ordered, "a", Some("source")).is_ok());
+    let mut later = ordered.clone();
+    later.inc(0).unwrap();
+    assert!(state.check_read("t0", &later, "b", Some("source")).is_err());
+    state.reset();
+    assert!(!state.races_found());
+}
+
+#[test]
+fn gpu_logging_and_thread_descriptors_match_source() {
+    let warpgroup = Warpgroup::new(1, 0, 2, 3);
+    let warp = Warp { device_id: 1, cluster_id: 0, block_id: 2, warpgroup_id: 3, warp_id: 1 };
+    assert_eq!(warpgroup.warps().len(), 4);
+    assert_eq!(warp.warpgroup(), warpgroup);
+    let info = GpuLoggingInfo::new(
+        Some(MeshLocation::new(vec![0], vec![1], vec![2], 3, Some(1))),
+        Some(Thread::Warp(warp)),
+        Some(String::from("kernel.py:1")),
+    );
+    assert_eq!(info.device_id, 1);
+    assert!(info.format("trace", Some("event")).contains("event -- trace"));
+    assert_eq!(Device::new(4).to_string(), "Device(4)");
 }
