@@ -77,3 +77,15 @@ fn harness_parameterization_keeps_factory_names_and_native_boundary() {
         Err(HarnessError::UnsupportedProvider { .. })
     ));
 }
+
+#[test]
+fn harness_without_group_preserves_source_testcase_name_contract() {
+    let harness = Harness::new_without_group(
+        "shape=(2, 3)",
+        "lax.reshape",
+        Vec::new(),
+        "float32",
+    );
+    assert_eq!(harness.fullname, "shape__2__3_");
+    assert_eq!(harness.to_string(), "shape__2__3_");
+}

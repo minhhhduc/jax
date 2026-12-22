@@ -3,8 +3,9 @@ use std::collections::BTreeMap;
 use jax::_src::test_util::{
     _dims_of_shape, _get_device_tags, BufferDonationTestCase, JaxTestCase, MeshSpec, PromotionMode,
     ScalarShape, ShapeSpec, TestUtilError, complex_plane_sample, create_mesh, dtypes,
-    format_shape_dtype_string, parameterized_filterable, parse_version, rand_uniform,
-    sanitize_test_name, strict_promotion_if_dtypes_match, with_mesh,
+    format_shape_dtype_string, join_tolerance, normalize_tolerance, num_float_bits,
+    is_sequence, parameterized_filterable, parse_version, rand_uniform, sanitize_test_name,
+    strict_promotion_if_dtypes_match, to_default_dtype, with_mesh, with_jax_dtype_defaults,
 };
 
 #[test]
@@ -74,4 +75,19 @@ fn test_util_provider_boundaries_and_error_contracts_are_explicit() {
     let test_case = BufferDonationTestCase(JaxTestCase::new());
     assert!(test_case.assert_deleted(true).is_ok());
     assert!(test_case.assert_not_deleted(false).is_ok());
+}
+
+#[test]
+fn test_util_dtype_defaults_and_tolerance_contracts_match_source() {
+    assert_eq!(num_float_bits("float32").unwrap(), 32);
+    assert!(num_float_bits("int32").is_err());
+    assert!(is_sequence(&[1, 2, 3]));
+    assert_eq!(to_default_dtype("float64"), "float32");
+    assert_eq!(
+        with_jax_dtype_defaults(true).options["use_defaults"],
+        "true"
+    );
+    let first = normalize_tolerance(Some(1e-6), None);
+    let second = normalize_tolerance(Some(1e-5), None);
+    assert_eq!(join_tolerance(&first, &second)["float32"], 1e-5);
 }

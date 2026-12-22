@@ -213,6 +213,27 @@ impl Harness {
         }
     }
 
+    /// Source `Harness` variant with no primitive group prefix.
+    pub fn new_without_group(
+        name: impl Into<String>,
+        callable_name: impl Into<String>,
+        arg_descriptors: impl Into<Vec<ArgDescriptor>>,
+        dtype: impl Into<String>,
+    ) -> Self {
+        let name = sanitize_test_name(name.into());
+        Self {
+            group_name: String::new(),
+            fullname: name.clone(),
+            name,
+            callable_name: callable_name.into(),
+            arg_descriptors: arg_descriptors.into(),
+            dtype: dtype.into(),
+            jax_unimplemented: Vec::new(),
+            rng_factory: "rand_default".to_owned(),
+            params: BTreeMap::new(),
+        }
+    }
+
     pub fn with_limitation(mut self, limitation: Limitation) -> Self {
         self.jax_unimplemented.push(limitation);
         self

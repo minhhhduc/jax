@@ -289,6 +289,97 @@ pub fn sanitize_test_name(value: &str) -> String {
     output
 }
 
+/// Source `num_float_bits`, narrowed to the dtype names understood by Rust.
+pub fn num_float_bits(dtype: &str) -> Result<usize, TestUtilError> {
+    let bits = match dtype {
+        "float4_e2m1fn" => 4,
+        "float8_e4m3b11fnuz" | "float8_e4m3fn" | "float8_e4m3fnuz"
+        | "float8_e5m2" | "float8_e5m2fnuz" | "float8_e8m0fnu" => 8,
+        "bfloat16" | "float16" => 16,
+        "float32" => 32,
+        "float64" => 64,
+        _ => {
+            return Err(TestUtilError::InvalidArgument(format!(
+                "dtype {dtype} has no floating-point finfo"
+            )))
+        }
+    };
+    Ok(bits)
+}
+
+/// Source `to_default_dtype`: return the default JAX dtype for a host dtype.
+pub fn to_default_dtype(dtype: &str) -> String {
+    if std::env::var("JAX_ENABLE_X64").ok().as_deref() == Some("1") {
+        return dtype.to_owned();
+    }
+    match dtype {
+        "int64" => "int32",
+        "uint64" => "uint32",
+        "float64" => "float32",
+        "complex128" => "complex64",
+        _ => dtype,
+    }
+    .to_owned()
+}
+
+/// Contract descriptor for source `with_jax_dtype_defaults`.
+pub fn with_jax_dtype_defaults(use_defaults: bool) -> DecoratorContract {
+    DecoratorContract {
+        name: "with_jax_dtype_defaults",
+        options: BTreeMap::from([(String::from("use_defaults"), use_defaults.to_string())]),
+    }
+}
+
+/// Typed Rust form of source `is_sequence`; slices are the supported iterable boundary.
+pub fn is_sequence<T>(_value: &[T]) -> bool {
+    true
+}
+
+pub type ToleranceMap = BTreeMap<String, f64>;
+
+const DEFAULT_TOLERANCE_DTYPES: &[&str] = &[
+    "bool",
+    "int8",
+    "int16",
+    "int32",
+    "int64",
+    "uint8",
+    "uint16",
+    "uint32",
+    "uint64",
+    "float16",
+    "bfloat16",
+    "float32",
+    "float64",
+    "complex64",
+    "complex128",
+];
+
+/// Source `_normalize_tolerance` with dtype names replacing NumPy dtype keys.
+pub fn normalize_tolerance(value: Option<f64>, overrides: Option<&ToleranceMap>) -> ToleranceMap {
+    if let Some(overrides) = overrides {
+        return overrides.clone();
+    }
+    DEFAULT_TOLERANCE_DTYPES
+        .iter()
+        .map(|dtype| ((*dtype).to_owned(), value.unwrap_or(0.0)))
+        .collect()
+}
+
+pub fn _normalize_tolerance(value: Option<f64>, overrides: Option<&ToleranceMap>) -> ToleranceMap {
+    normalize_tolerance(value, overrides)
+}
+
+/// Source `join_tolerance`, taking the largest tolerance for each dtype.
+pub fn join_tolerance(first: &ToleranceMap, second: &ToleranceMap) -> ToleranceMap {
+    let mut joined = first.clone();
+    for (dtype, value) in second {
+        let entry = joined.entry(dtype.clone()).or_insert(0.0);
+        *entry = (*entry).max(*value);
+    }
+    joined
+}
+
 pub fn jaxlib_version() -> Vec<u32> {
     vec![0, 12, 1]
 }
