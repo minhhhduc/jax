@@ -12,10 +12,11 @@ fn special_and_schedules_work() {
     assert_eq!(huber_f64(1.0, 3.0), 2.5);
     assert!(pseudo_huber_f64(1.0, 0.0).abs() < 1e-12);
 
-    assert!((exponential_decay(1.0, 10.0, 0.5, 10.0) - 0.5).abs() < 1e-12);
+    assert!((exponential_decay(1.0, 10.0, 0.5).at(10) - 0.5).abs() < 1e-12);
     assert!((cosine_decay(1.0, 100.0, 0.0, 0.0) - 1.0).abs() < 1e-12);
     assert!((cosine_decay(1.0, 100.0, 0.0, 100.0)).abs() < 1e-12);
-    assert_eq!(piecewise_constant(&[10, 20], &[1.0, 0.5, 0.1], 5), 1.0);
-    assert_eq!(piecewise_constant(&[10, 20], &[1.0, 0.5, 0.1], 15), 0.5);
-    assert_eq!(piecewise_constant(&[10, 20], &[1.0, 0.5, 0.1], 25), 0.1);
+    let schedule = piecewise_constant(&[10, 20], &[1.0, 0.5, 0.1]).unwrap();
+    assert_eq!(schedule.at(5), 1.0);
+    assert_eq!(schedule.at(15), 0.5);
+    assert_eq!(schedule.at(25), 0.1);
 }

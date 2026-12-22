@@ -18,6 +18,14 @@ fn type_error(message: impl Into<String>) -> CoreIrError {
 pub struct Schedule(Arc<dyn Fn(usize) -> f64 + Send + Sync>);
 
 impl Schedule {
+    /// Build a schedule from the source callable contract.
+    pub fn from_fn<F>(schedule: F) -> Self
+    where
+        F: Fn(usize) -> f64 + Send + Sync + 'static,
+    {
+        Self(Arc::new(schedule))
+    }
+
     pub fn at(&self, step: usize) -> f64 {
         (self.0)(step)
     }
@@ -105,6 +113,28 @@ impl Optimizer {
             | OptimizerKind::Sm3 { .. } => 2,
             OptimizerKind::RmsProp { .. } => 1,
         }
+    }
+
+    pub fn name(&self) -> &'static str {
+        match self.kind {
+            OptimizerKind::Sgd => "sgd",
+            OptimizerKind::Momentum { .. } => "momentum",
+            OptimizerKind::Nesterov { .. } => "nesterov",
+            OptimizerKind::Adagrad { .. } => "adagrad",
+            OptimizerKind::RmsProp { .. } => "rmsprop",
+            OptimizerKind::RmsPropMomentum { .. } => "rmsprop_momentum",
+            OptimizerKind::Adam { .. } => "adam",
+            OptimizerKind::Adamax { .. } => "adamax",
+            OptimizerKind::Sm3 { .. } => "sm3",
+        }
+    }
+
+    pub fn slot_count_for_contract(&self) -> usize {
+        self.slot_count()
+    }
+
+    pub fn schedule_for_contract(&self) -> Schedule {
+        self.schedule.clone()
     }
 
     /// Source `tree_init`: initialize one optimizer state for each parameter leaf.
@@ -345,6 +375,10 @@ pub fn adagrad<T: Into<ScheduleInput>>(
     )))
 }
 
+pub fn adagrad_default<T: Into<ScheduleInput>>(step_size: T) -> Result<Optimizer, CoreIrError> {
+    adagrad(step_size, 0.9)
+}
+
 pub fn rmsprop<T: Into<ScheduleInput>>(
     step_size: T,
     gamma: f64,
@@ -354,6 +388,10 @@ pub fn rmsprop<T: Into<ScheduleInput>>(
         OptimizerKind::RmsProp { gamma, eps },
         make_schedule(step_size)?,
     )))
+}
+
+pub fn rmsprop_default<T: Into<ScheduleInput>>(step_size: T) -> Result<Optimizer, CoreIrError> {
+    rmsprop(step_size, 0.9, 1e-8)
 }
 
 pub fn rmsprop_momentum<T: Into<ScheduleInput>>(
@@ -372,6 +410,12 @@ pub fn rmsprop_momentum<T: Into<ScheduleInput>>(
     )))
 }
 
+pub fn rmsprop_momentum_default<T: Into<ScheduleInput>>(
+    step_size: T,
+) -> Result<Optimizer, CoreIrError> {
+    rmsprop_momentum(step_size, 0.9, 1e-8, 0.9)
+}
+
 pub fn adam<T: Into<ScheduleInput>>(
     step_size: T,
     b1: f64,
@@ -382,6 +426,10 @@ pub fn adam<T: Into<ScheduleInput>>(
         OptimizerKind::Adam { b1, b2, eps },
         make_schedule(step_size)?,
     )))
+}
+
+pub fn adam_default<T: Into<ScheduleInput>>(step_size: T) -> Result<Optimizer, CoreIrError> {
+    adam(step_size, 0.9, 0.999, 1e-8)
 }
 
 pub fn adamax<T: Into<ScheduleInput>>(
@@ -396,11 +444,19 @@ pub fn adamax<T: Into<ScheduleInput>>(
     )))
 }
 
+pub fn adamax_default<T: Into<ScheduleInput>>(step_size: T) -> Result<Optimizer, CoreIrError> {
+    adamax(step_size, 0.9, 0.999, 1e-8)
+}
+
 pub fn sm3<T: Into<ScheduleInput>>(step_size: T, momentum: f64) -> Result<Optimizer, CoreIrError> {
     Ok(optimizer(Optimizer::new(
         OptimizerKind::Sm3 { momentum },
         make_schedule(step_size)?,
     )))
+}
+
+pub fn sm3_default<T: Into<ScheduleInput>>(step_size: T) -> Result<Optimizer, CoreIrError> {
+    sm3(step_size, 0.9)
 }
 
 pub fn unpack_optimizer_state(opt_state: &OptimizerState) -> Vec<JoinPoint> {
