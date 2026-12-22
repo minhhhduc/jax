@@ -3,7 +3,8 @@
 use jax::_src::core::{CoreIrError, SourceError};
 use jax::_src::dtypes::DType;
 use jax::_src::tpu_info::{
-    ChipVersion, Tiling, infer_tiling, tpu_info_impl,
+    ChipVersion, Tiling, chip_version_from_device_kind, get_tpu_info_for_chip, infer_tiling,
+    tpu_info_impl,
 };
 
 fn source_error(error: CoreIrError) -> SourceError {
@@ -40,6 +41,32 @@ fn chip_tables_match_the_source() {
         v8t.sparse_core.expect("v8t sparse core").vmem_capacity_bytes,
         256 * 1024
     );
+}
+
+#[test]
+fn chip_kind_aliases_and_logical_core_validation_match_source() {
+    for (kind, version) in [
+        ("TPU v2", ChipVersion::TpuV2),
+        ("TPU v3", ChipVersion::TpuV3),
+        ("TPU v4 lite", ChipVersion::TpuV4i),
+        ("TPU v4", ChipVersion::TpuV4),
+        ("TPU v5 lite", ChipVersion::TpuV5e),
+        ("TPU v5", ChipVersion::TpuV5p),
+        ("TPU v6 lite", ChipVersion::TpuV6e),
+        ("TPU7", ChipVersion::Tpu7),
+        ("TPU7x", ChipVersion::Tpu7x),
+        ("TPU8i", ChipVersion::Tpu8i),
+        ("TPU8t", ChipVersion::Tpu8t),
+    ] {
+        assert_eq!(chip_version_from_device_kind(kind), Some(version));
+    }
+    assert_eq!(chip_version_from_device_kind("CPU"), None);
+    assert_eq!(
+        get_tpu_info_for_chip(ChipVersion::TpuV5p, 2).unwrap().num_cores,
+        2
+    );
+    let error = get_tpu_info_for_chip(ChipVersion::TpuV3, 2).unwrap_err();
+    assert!(source_error(error).message().contains("must have num_tensor_cores_per_logical_device=1"));
 }
 
 #[test]

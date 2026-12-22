@@ -24,7 +24,9 @@ pub use crate::_src::pallas::mosaic::interpret::interpret_pallas_call::{
 pub use crate::_src::pallas::mosaic::interpret::params::InterpretParams;
 pub use crate::_src::pallas::mosaic::pipeline::{BufferType, BufferedRef, PipelineStep};
 pub use crate::_src::pallas::mosaic::random::{sample_block, to_pallas_key};
-pub use crate::_src::pallas::mosaic::tpu_info::{ChipVersion, Tiling, TpuInfo};
+pub use crate::_src::pallas::mosaic::tpu_info::{
+    ChipVersion, Tiling, TpuInfo, get_tpu_info_for_chip,
+};
 pub use crate::_src::pallas::primitives::reciprocal;
 
 #[allow(non_camel_case_types)]

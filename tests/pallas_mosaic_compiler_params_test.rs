@@ -22,6 +22,12 @@ fn compiler_param_defaults_match_the_source() {
     assert!(params.needs_layout_passes);
     assert!(!params.fuse_transposed_lhs_in_matmul);
     assert_eq!(params.opt_level, None);
+    assert_eq!(SideEffectType::Pure.as_str(), "pure");
+    assert_eq!(
+        SideEffectType::DATAFLOW_SIDE_EFFECTING.as_str(),
+        "dataflow_side_effecting"
+    );
+    assert_eq!(SideEffectType::SIDE_EFFECTING.as_str(), "side_effecting");
 }
 
 #[test]

@@ -378,6 +378,27 @@ pub fn tpu_info_impl(
     Ok(info)
 }
 
+/// Source `get_tpu_info_for_chip` without an implicit device runtime.
+pub fn get_tpu_info_for_chip(
+    chip_version: ChipVersion,
+    num_tensor_cores_per_logical_device: usize,
+) -> Result<TpuInfo, crate::_src::core::CoreIrError> {
+    if (!chip_version.supports_megacore()
+        && chip_version.num_physical_tensor_cores_per_chip() == 2
+        || chip_version.is_lite()
+        || matches!(
+            chip_version,
+            ChipVersion::Tpu7 | ChipVersion::Tpu7x | ChipVersion::Tpu8i | ChipVersion::Tpu8t
+        ))
+        && num_tensor_cores_per_logical_device != 1
+    {
+        return Err(value_error(format!(
+            "Lite chips, single core chips, and dual-core chips that do not support Megacore must have num_tensor_cores_per_logical_device=1, but got {num_tensor_cores_per_logical_device}."
+        )));
+    }
+    tpu_info_impl(chip_version, num_tensor_cores_per_logical_device)
+}
+
 impl TpuInfo {
     /// Source `is_megacore`.
     pub fn is_megacore(&self) -> bool {
