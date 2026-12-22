@@ -18,7 +18,7 @@ pub fn try_nvidia_smi() -> Option<String> {
 /// When `return_string` is `false`, prints the report to stdout and returns `None`.
 pub fn print_environment_info(return_string: bool) -> Option<String> {
     let mut info = format!(
-        "jax:      {}\nplatform: {}-{}",
+        "jax:    {}\njaxlib: 0.12.1\nplatform: {}-{}",
         version::VERSION,
         std::env::consts::OS,
         std::env::consts::ARCH

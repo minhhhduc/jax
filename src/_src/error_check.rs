@@ -1,5 +1,6 @@
 //! Port of `jax/_src/error_check.py` (runtime error-code registry).
 
+use std::cell::RefCell;
 use std::sync::{LazyLock, Mutex};
 
 /// Default error code meaning no error occurred (`u32::MAX`).
@@ -13,6 +14,10 @@ pub struct JaxValueError {
 }
 
 static ERROR_LIST: LazyLock<Mutex<Vec<(String, String)>>> = LazyLock::new(|| Mutex::new(Vec::new()));
+
+thread_local! {
+    static CURRENT_ERROR: RefCell<Option<u32>> = const { RefCell::new(None) };
+}
 
 pub fn register_error(message: impl Into<String>, traceback: impl Into<String>) -> u32 {
     let mut guard = ERROR_LIST.lock().unwrap_or_else(|e| e.into_inner());
@@ -43,5 +48,39 @@ pub fn check_error_code(code: u32) -> Result<(), JaxValueError> {
                 .to_owned(),
             traceback: "Traceback not available for corrupted error codes.".to_owned(),
         })
+    }
+}
+
+pub struct ErrorCheckingContext {
+    previous: Option<u32>,
+}
+
+pub fn error_checking_context() -> ErrorCheckingContext {
+    let previous = CURRENT_ERROR.with(|error| error.replace(None));
+    ErrorCheckingContext { previous }
+}
+
+impl Drop for ErrorCheckingContext {
+    fn drop(&mut self) {
+        CURRENT_ERROR.with(|error| *error.borrow_mut() = self.previous);
+    }
+}
+
+pub fn set_error_if(pred: bool, message: impl Into<String>) {
+    if pred {
+        CURRENT_ERROR.with(|error| {
+            let mut error = error.borrow_mut();
+            if error.is_none() {
+                *error = Some(register_error(message, ""));
+            }
+        });
+    }
+}
+
+pub fn raise_if_error() -> Result<(), JaxValueError> {
+    let code = CURRENT_ERROR.with(|error| error.replace(None));
+    match code {
+        Some(code) if code != NO_ERROR => check_error_code(code),
+        _ => Ok(()),
     }
 }

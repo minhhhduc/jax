@@ -121,6 +121,61 @@ pub fn gpu_info_from_version(gpu_version: GpuVersion) -> GpuInfo {
     }
 }
 
+pub fn get_gpu_info_from_version(gpu_version: GpuVersion) -> GpuInfo {
+    gpu_info_from_version(gpu_version)
+}
+
+pub fn get_device_kind() -> String {
+    std::env::var("JAX_DEVICE_KIND").unwrap_or_else(|_| "cpu".to_owned())
+}
+
+pub fn get_device_platform() -> String {
+    if let Ok(platform) = std::env::var("JAX_DEVICE_PLATFORM") {
+        return if matches!(platform.as_str(), "cuda" | "rocm" | "gpu") {
+            "gpu".to_owned()
+        } else {
+            platform
+        };
+    }
+    if get_device_kind().starts_with("NVIDIA") || get_device_kind().starts_with("gfx") {
+        "gpu".to_owned()
+    } else {
+        "cpu".to_owned()
+    }
+}
+
+pub fn is_gpu_device() -> bool {
+    get_device_platform() == "gpu"
+}
+
+pub fn get_gpu_info() -> Result<GpuInfo, String> {
+    let device_kind = get_device_kind();
+    if let Some(version) = gpu_version_from_device_kind(&device_kind) {
+        return Ok(gpu_info_from_version(version));
+    }
+    if is_gpu_device() && device_kind.starts_with("gfx") {
+        return Ok(GpuInfo {
+            gpu_version: None,
+            arch_name: device_kind,
+            compute_capability: 0,
+        });
+    }
+    if is_gpu_device() && device_kind.starts_with("NVIDIA") {
+        let arch_name = std::env::var("JAX_COMPUTE_CAPABILITY").map_err(|_| {
+            format!("Cannot infer architecture of an unknown abstract GPU {device_kind:?}")
+        })?;
+        let compute_capability = arch_name.replace('.', "").parse::<u32>().map_err(|_| {
+            format!("Cannot infer architecture of an unknown abstract GPU {device_kind:?}")
+        })?;
+        return Ok(GpuInfo {
+            gpu_version: None,
+            arch_name,
+            compute_capability,
+        });
+    }
+    Err(format!("Unsupported GPU device kind: {device_kind}"))
+}
+
 /// Query visible NVIDIA GPU names via `nvidia-smi`, or return an empty list.
 pub fn get_gpu_names() -> Vec<String> {
     let Ok(output) = Command::new("nvidia-smi")
