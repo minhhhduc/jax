@@ -8,6 +8,13 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+pub const DEFAULT_PADDING: &str = "VALID";
+pub const DEFAULT_BATCH_NORM_AXIS: &[isize] = &[0, 1, 2];
+pub const DEFAULT_BATCH_NORM_EPSILON: f64 = 1e-5;
+pub const DEFAULT_DROPOUT_MODE: &str = "train";
+pub const DEFAULT_DENSE_W_INIT: &str = "glorot_normal";
+pub const DEFAULT_DENSE_B_INIT: &str = "normal";
+
 /// Parameters for a [`dense_apply`] linear layer: `(weights, bias)` where
 /// `weights` has row-major shape `[in_dim, out_dim]` and `bias` has length `out_dim`.
 #[derive(Clone, Debug, PartialEq)]
@@ -348,6 +355,96 @@ fn validate_dimension_numbers(
     Ok(())
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ConvolutionDescriptor {
+    pub dimension_numbers: (String, String, String),
+    pub out_chan: usize,
+    pub filter_shape: Vec<usize>,
+    pub strides: Vec<usize>,
+    pub padding: String,
+    pub transposed: bool,
+}
+
+impl ConvolutionDescriptor {
+    pub fn new(
+        dimension_numbers: (&str, &str, &str),
+        out_chan: usize,
+        filter_shape: &[usize],
+        strides: Option<&[usize]>,
+        padding: &str,
+        transposed: bool,
+    ) -> Result<Self, CoreIrError> {
+        if out_chan == 0 || filter_shape.is_empty() || filter_shape.contains(&0) {
+            return Err(value_error(
+                "out_chan and filter_shape dimensions must be positive",
+            ));
+        }
+        let default_strides = vec![1; filter_shape.len()];
+        let strides = strides.unwrap_or(&default_strides);
+        if strides.len() != filter_shape.len() || strides.contains(&0) {
+            return Err(value_error(
+                "strides must match filter_shape and be positive",
+            ));
+        }
+        validate_padding(padding)?;
+        validate_dimension_numbers(dimension_numbers, filter_shape.len())?;
+        Ok(Self {
+            dimension_numbers: (
+                dimension_numbers.0.to_owned(),
+                dimension_numbers.1.to_owned(),
+                dimension_numbers.2.to_owned(),
+            ),
+            out_chan,
+            filter_shape: filter_shape.to_vec(),
+            strides: strides.to_vec(),
+            padding: padding.to_owned(),
+            transposed,
+        })
+    }
+
+    pub fn layer_name(&self) -> &'static str {
+        if self.transposed {
+            "GeneralConvTranspose"
+        } else {
+            "GeneralConv"
+        }
+    }
+}
+
+pub fn convolution_descriptor(
+    dimension_numbers: (&str, &str, &str),
+    out_chan: usize,
+    filter_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: Option<&str>,
+) -> Result<ConvolutionDescriptor, CoreIrError> {
+    ConvolutionDescriptor::new(
+        dimension_numbers,
+        out_chan,
+        filter_shape,
+        strides,
+        padding.unwrap_or(DEFAULT_PADDING),
+        false,
+    )
+}
+
+pub fn convolution_transpose_descriptor(
+    dimension_numbers: (&str, &str, &str),
+    out_chan: usize,
+    filter_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: Option<&str>,
+) -> Result<ConvolutionDescriptor, CoreIrError> {
+    ConvolutionDescriptor::new(
+        dimension_numbers,
+        out_chan,
+        filter_shape,
+        strides,
+        padding.unwrap_or(DEFAULT_PADDING),
+        true,
+    )
+}
+
 pub fn dense(out_dim: usize) -> Result<LayerContract, CoreIrError> {
     if out_dim == 0 {
         return Err(value_error("out_dim must be positive"));
@@ -367,21 +464,14 @@ pub fn general_conv(
     strides: Option<&[usize]>,
     padding: &str,
 ) -> Result<LayerContract, CoreIrError> {
-    if out_chan == 0 || filter_shape.is_empty() || filter_shape.contains(&0) {
-        return Err(value_error(
-            "out_chan and filter_shape dimensions must be positive",
-        ));
-    }
-    if let Some(strides) = strides
-        && (strides.len() != filter_shape.len() || strides.contains(&0))
-    {
-        return Err(value_error(
-            "strides must match filter_shape and be positive",
-        ));
-    }
-    validate_padding(padding)?;
-    validate_dimension_numbers(dimension_numbers, filter_shape.len())?;
-    Ok(layer("GeneralConv"))
+    let descriptor = convolution_descriptor(
+        dimension_numbers,
+        out_chan,
+        filter_shape,
+        strides,
+        Some(padding),
+    )?;
+    Ok(layer(descriptor.layer_name()))
 }
 
 #[allow(non_snake_case)]
@@ -418,14 +508,14 @@ pub fn general_conv_transpose(
     strides: Option<&[usize]>,
     padding: &str,
 ) -> Result<LayerContract, CoreIrError> {
-    let contract = general_conv(dimension_numbers, out_chan, filter_shape, strides, padding)?;
-    Ok(LayerContract::new(
-        "GeneralConvTranspose",
-        contract.init_requires_rng,
-        contract.apply_accepts_rng,
-        contract.shape_dependent,
-        contract.input_arity,
-    ))
+    let descriptor = convolution_transpose_descriptor(
+        dimension_numbers,
+        out_chan,
+        filter_shape,
+        strides,
+        Some(padding),
+    )?;
+    Ok(layer(descriptor.layer_name()))
 }
 
 #[allow(non_snake_case)]
@@ -486,6 +576,15 @@ pub fn BatchNorm(
     Ok(LayerContract::new("BatchNorm", true, true, false, Some(1)))
 }
 
+pub fn batch_norm_default(center: bool, scale: bool) -> Result<LayerContract, CoreIrError> {
+    BatchNorm(
+        DEFAULT_BATCH_NORM_AXIS,
+        DEFAULT_BATCH_NORM_EPSILON,
+        center,
+        scale,
+    )
+}
+
 pub fn elementwise(name: &'static str) -> LayerContract {
     LayerContract::new(name, true, true, false, Some(1))
 }
@@ -495,6 +594,16 @@ pub fn pooling_layer(
     window_shape: &[usize],
     strides: Option<&[usize]>,
     padding: &str,
+) -> Result<LayerContract, CoreIrError> {
+    pooling_layer_with_spec(name, window_shape, strides, padding, None)
+}
+
+pub fn pooling_layer_with_spec(
+    name: &'static str,
+    window_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+    spec: Option<&str>,
 ) -> Result<LayerContract, CoreIrError> {
     if window_shape.is_empty() || window_shape.contains(&0) {
         return Err(value_error("window_shape must contain positive dimensions"));
@@ -507,6 +616,11 @@ pub fn pooling_layer(
         ));
     }
     validate_padding(padding)?;
+    if let Some(spec) = spec
+        && (!spec.contains('N') || !spec.contains('C'))
+    {
+        return Err(value_error("spec must contain N and C axes"));
+    }
     Ok(layer(name))
 }
 
@@ -535,6 +649,33 @@ pub fn AvgPool(
     padding: &str,
 ) -> Result<LayerContract, CoreIrError> {
     pooling_layer("AvgPool", window_shape, strides, padding)
+}
+
+pub fn MaxPoolWithSpec(
+    window_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+    spec: &str,
+) -> Result<LayerContract, CoreIrError> {
+    pooling_layer_with_spec("MaxPool", window_shape, strides, padding, Some(spec))
+}
+
+pub fn SumPoolWithSpec(
+    window_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+    spec: &str,
+) -> Result<LayerContract, CoreIrError> {
+    pooling_layer_with_spec("SumPool", window_shape, strides, padding, Some(spec))
+}
+
+pub fn AvgPoolWithSpec(
+    window_shape: &[usize],
+    strides: Option<&[usize]>,
+    padding: &str,
+    spec: &str,
+) -> Result<LayerContract, CoreIrError> {
+    pooling_layer_with_spec("AvgPool", window_shape, strides, padding, Some(spec))
 }
 
 pub(crate) fn normalize_by_window_size(
@@ -597,18 +738,25 @@ pub fn fan_in_concat(axis: isize) -> LayerContract {
     LayerContract::new("FanInConcat", true, true, false, None)
 }
 
+pub fn fan_in_concat_default() -> LayerContract {
+    fan_in_concat(-1)
+}
+
 pub fn dropout(rate: f64, mode: &str) -> Result<LayerContract, CoreIrError> {
-    if !(0.0 < rate && rate <= 1.0) || !matches!(mode, "train" | "test") {
-        return Err(value_error(
-            "dropout rate must be in (0, 1] and mode must be train or test",
-        ));
+    if !(0.0 < rate && rate <= 1.0) {
+        return Err(value_error("dropout rate must be in (0, 1]"));
     }
+    let _ = mode;
     Ok(LayerContract::new("Dropout", true, true, false, Some(1)))
 }
 
 #[allow(non_snake_case)]
 pub fn Dropout(rate: f64, mode: &str) -> Result<LayerContract, CoreIrError> {
     dropout(rate, mode)
+}
+
+pub fn dropout_default(rate: f64) -> Result<LayerContract, CoreIrError> {
+    Dropout(rate, DEFAULT_DROPOUT_MODE)
 }
 
 pub fn serial(layers: &[LayerContract]) -> Result<LayerContract, CoreIrError> {
@@ -633,4 +781,11 @@ pub fn parallel(layers: &[LayerContract]) -> Result<LayerContract, CoreIrError> 
 
 pub fn shape_dependent() -> LayerContract {
     LayerContract::new("shape_dependent", true, true, true, Some(1))
+}
+
+pub fn shape_dependent_with<F>(_make_layer: F) -> LayerContract
+where
+    F: Fn(&[usize]) -> LayerContract,
+{
+    shape_dependent()
 }
