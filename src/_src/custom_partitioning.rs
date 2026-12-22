@@ -11,11 +11,22 @@ pub struct CustomPartitioningOptions {
 }
 
 impl CustomPartitioningOptions {
-    pub fn new(name: impl Into<String>, static_argnums: Vec<usize>) -> Self {
+    pub fn new(name: impl Into<String>, mut static_argnums: Vec<usize>) -> Self {
+        static_argnums.sort_unstable();
+        static_argnums.dedup();
         Self {
             name: name.into(),
             static_argnums,
         }
+    }
+
+    pub fn validate_static_argnums(&self, arity: usize) -> Result<(), String> {
+        if let Some(index) = self.static_argnums.iter().find(|&&index| index >= arity) {
+            return Err(format!(
+                "static_argnums contains argument index {index} outside the range [0, {arity})."
+            ));
+        }
+        Ok(())
     }
 
     /// Validates the frontend portion of `def_partition` and resolves a text
@@ -113,6 +124,22 @@ pub fn reject_static_tracers(has_tracer: bool) -> Result<(), String> {
     } else {
         Ok(())
     }
+}
+
+pub fn reject_callbacks_without_sharding_rule(
+    has_sharding_rule: bool,
+    has_propagate_user_sharding: bool,
+    has_infer_sharding_from_operands: bool,
+) -> Result<(), String> {
+    if !has_sharding_rule
+        && (has_propagate_user_sharding || has_infer_sharding_from_operands)
+    {
+        return Err(
+            "Shardy is used, but sharding propagation callbacks instead of sharding_rule are provided. Need to provide sharding_rule to migrate to Shardy."
+                .to_owned(),
+        );
+    }
+    Ok(())
 }
 
 fn reject_rule_options(options: &SdyShardingRuleOptions) -> Result<(), String> {

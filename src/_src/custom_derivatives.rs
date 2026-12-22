@@ -35,7 +35,7 @@ impl<F> CustomJvp<F, ()> {
 
     /// Specify non-differentiable argument indices.
     pub fn with_nondiff_argnums(mut self, argnums: Vec<usize>) -> Self {
-        self.nondiff_argnums = normalized_argnums(argnums);
+        self.nondiff_argnums = normalize_nondiff_argnums(argnums);
         self
     }
 
@@ -57,6 +57,22 @@ impl<F> CustomJvp<F, ()> {
             symbolic_zeros,
         }
     }
+}
+
+pub fn normalize_nondiff_argnums(mut argnums: Vec<usize>) -> Vec<usize> {
+    argnums.sort_unstable();
+    argnums.dedup();
+    argnums
+}
+
+pub fn validate_defjvps(nondiff_argnums: &[usize]) -> Result<(), CoreIrError> {
+    if nondiff_argnums.is_empty() {
+        return Ok(());
+    }
+    Err(CoreIrError::Source(SourceError::new(
+        SourceErrorClass::TypeError,
+        "Can't use ``defjvps`` with ``nondiff_argnums``.",
+    )))
 }
 
 impl<F, J> CustomJvp<F, J> {
@@ -119,6 +135,8 @@ pub struct CustomVjp<F, Fwd = (), Bwd = ()> {
     bwd: Option<Bwd>,
     nondiff_argnums: Vec<usize>,
     symbolic_zeros: bool,
+    optimize_remat: bool,
+    generic_batching: bool,
 }
 
 impl<F> CustomVjp<F, (), ()> {
@@ -130,12 +148,14 @@ impl<F> CustomVjp<F, (), ()> {
             bwd: None,
             nondiff_argnums: Vec::new(),
             symbolic_zeros: false,
+            optimize_remat: false,
+            generic_batching: false,
         }
     }
 
     /// Specify non-differentiable argument indices.
     pub fn with_nondiff_argnums(mut self, argnums: Vec<usize>) -> Self {
-        self.nondiff_argnums = normalized_argnums(argnums);
+        self.nondiff_argnums = normalize_nondiff_argnums(argnums);
         self
     }
 
@@ -151,13 +171,32 @@ impl<F> CustomVjp<F, (), ()> {
         bwd: Bwd,
         symbolic_zeros: bool,
     ) -> CustomVjp<F, Fwd, Bwd> {
-        CustomVjp {
+        self.defvjp_with_options(fwd, bwd, symbolic_zeros, false, false)
+            .expect("symbolic zeros without remat optimization is valid")
+    }
+
+    pub fn defvjp_with_options<Fwd, Bwd>(
+        self,
+        fwd: Fwd,
+        bwd: Bwd,
+        symbolic_zeros: bool,
+        optimize_remat: bool,
+        generic_batching: bool,
+    ) -> Result<CustomVjp<F, Fwd, Bwd>, CoreIrError> {
+        if symbolic_zeros && optimize_remat {
+            return Err(not_implemented(
+                "remat optimization for custom_vjp does not support symbolic zeros",
+            ));
+        }
+        Ok(CustomVjp {
             fun: self.fun,
             fwd: Some(fwd),
             bwd: Some(bwd),
             nondiff_argnums: self.nondiff_argnums,
             symbolic_zeros,
-        }
+            optimize_remat,
+            generic_batching,
+        })
     }
 }
 
@@ -180,6 +219,14 @@ impl<F, Fwd, Bwd> CustomVjp<F, Fwd, Bwd> {
     /// Return whether custom VJP rules have been registered.
     pub fn has_vjp(&self) -> bool {
         self.fwd.is_some() && self.bwd.is_some()
+    }
+
+    pub fn optimize_remat(&self) -> bool {
+        self.optimize_remat
+    }
+
+    pub fn generic_batching(&self) -> bool {
+        self.generic_batching
     }
 
     /// Invoke the wrapped primal function.
@@ -218,10 +265,4 @@ impl<F, Fwd, Bwd> CustomVjp<F, Fwd, Bwd> {
 /// Construct a [`CustomVjp`] wrapper (source `jax.custom_vjp`).
 pub fn custom_vjp<F>(fun: F) -> CustomVjp<F, (), ()> {
     CustomVjp::new(fun)
-}
-
-fn normalized_argnums(mut argnums: Vec<usize>) -> Vec<usize> {
-    argnums.sort_unstable();
-    argnums.dedup();
-    argnums
 }
