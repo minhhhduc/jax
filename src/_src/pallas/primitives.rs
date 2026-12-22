@@ -307,6 +307,22 @@ fn shapes_broadcast(left: &[BigInt], right: &[BigInt]) -> bool {
     true
 }
 
+/// Validate the source `load` mask broadcast contract for concrete shapes.
+pub fn validate_load_mask_shape(
+    mask_shape: &[usize],
+    load_shape: &[usize],
+) -> Result<(), SourceError> {
+    let mask: Vec<BigInt> = mask_shape.iter().map(|&dim| BigInt::from(dim)).collect();
+    let load: Vec<BigInt> = load_shape.iter().map(|&dim| BigInt::from(dim)).collect();
+    if mask != load && !shapes_broadcast(&mask, &load) {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!("Cannot broadcast mask shape {mask_shape:?} to load shape {load_shape:?}"),
+        ));
+    }
+    Ok(())
+}
+
 /// Source `_load_abstract_eval`: the load result type, with the mask checked
 /// against the transformed ref shape.
 pub fn load_abstract_eval(
@@ -322,7 +338,7 @@ pub fn load_abstract_eval(
     if let Some(mask_aval) = avals.get(1) {
         let (mask_shape, _) = shaped_parts(mask_aval)?;
         if mask_shape != shape && !shapes_broadcast(&mask_shape, &shape) {
-            return Err(type_error(format!(
+            return Err(SourceError::new(SourceErrorClass::ValueError, format!(
                 "Cannot broadcast mask shape {mask_shape:?} to load shape {shape:?}"
             )));
         }
@@ -370,14 +386,14 @@ pub fn swap_abstract_eval(
         .ok_or_else(|| type_error("swap requires a value operand"))?;
     let (value_shape, value_dtype) = shaped_parts(value_aval)?;
     if shape != value_shape {
-        return Err(type_error(format!(
+        return Err(SourceError::new(SourceErrorClass::ValueError, format!(
             "Invalid shape for `swap`. Ref shape: {shape:?}. Value shape: {value_shape:?}. \
              Transforms: {}.",
             transforms.0.len()
         )));
     }
     if dtype != value_dtype {
-        return Err(type_error(format!(
+        return Err(SourceError::new(SourceErrorClass::ValueError, format!(
             "Invalid dtype for `swap`. Ref dtype: {}. Value dtype: {}.",
             crate::_src::lax::utils::dtype_to_string(dtype),
             crate::_src::lax::utils::dtype_to_string(value_dtype)

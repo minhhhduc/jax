@@ -60,6 +60,56 @@ pub fn semaphore_interpret_dtype<T: super::core::AbstractSemaphoreTyRules>() -> 
     super::core::SEMAPHORE_INTERPRET_DTYPE
 }
 
+/// Initialize Pallas outputs, reusing aliased inputs and filling other outputs
+/// with the source `uninitialized_value` sentinel.
+pub fn initialize_output_values(
+    input_args: &[CoreIrValue],
+    output_avals: &[AbstractValueRef],
+    input_output_aliases: &[(usize, usize)],
+) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    let mut aliased_inputs = HashMap::new();
+    for &(input, output) in input_output_aliases {
+        if input >= input_args.len() {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::IndexError,
+                format!("input alias index {input} is out of bounds"),
+            )));
+        }
+        if output >= output_avals.len() {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::IndexError,
+                format!("output alias index {output} is out of bounds"),
+            )));
+        }
+        aliased_inputs.insert(output, input);
+    }
+
+    output_avals
+        .iter()
+        .enumerate()
+        .map(|(index, aval)| {
+            if let Some(&input) = aliased_inputs.get(&index) {
+                return Ok(input_args[input].clone());
+            }
+            let comparison = aval.comparison().ok_or_else(|| {
+                value_error("initialize_output_values requires shaped output avals")
+            })?;
+            let shape = comparison
+                .shape
+                .iter()
+                .map(|dim| {
+                    dim.to_string().parse::<usize>().map_err(|_| {
+                        value_error(format!(
+                            "initialize_output_values requires concrete output dimensions, got {dim}"
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            super::primitives::uninitialized_value(&shape, comparison.dtype)
+        })
+        .collect()
+}
+
 /// Source `_logical_aval_to_interpret_mode_aval`.
 pub fn logical_aval_to_interpret_mode_aval(
     aval: &AbstractValueRef,

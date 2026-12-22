@@ -136,3 +136,19 @@ pub fn validate_grid_spec_exclusivity(
     }
     Ok(())
 }
+
+/// Validate the source mesh/grid compatibility check before lowering.
+pub fn validate_mesh_grid_shape(
+    mesh_shape: &[usize],
+    grid_shape: &[usize],
+) -> Result<(), SourceError> {
+    if mesh_shape != grid_shape {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "Mesh shape {mesh_shape:?} does not match grid shape {grid_shape:?}."
+            ),
+        ));
+    }
+    Ok(())
+}

@@ -25,6 +25,38 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+/// The three source `pl.kernel` call modes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum KernelBodyMode {
+    Decorator,
+    Single,
+    Multiple,
+}
+
+/// Validate the source `pl.kernel` body/mesh sequence contract before tracing.
+pub fn validate_kernel_arguments(
+    body: KernelBodyMode,
+    mesh_is_sequence: bool,
+    body_count: usize,
+    mesh_count: usize,
+) -> Result<(), CoreIrError> {
+    match body {
+        KernelBodyMode::Decorator if mesh_is_sequence => Err(value_error(
+            "mesh cannot be a sequence when using pl.kernel as a decorator.",
+        )),
+        KernelBodyMode::Single if mesh_is_sequence => Err(value_error(
+            "mesh cannot be a sequence when body is a single callable.",
+        )),
+        KernelBodyMode::Multiple if !mesh_is_sequence => Err(value_error(
+            "mesh must be a sequence when body is a sequence of callables.",
+        )),
+        KernelBodyMode::Multiple if body_count != mesh_count => Err(value_error(
+            "body and mesh sequences must have the same length.",
+        )),
+        _ => Ok(()),
+    }
+}
+
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::NotImplementedError, message))
 }
