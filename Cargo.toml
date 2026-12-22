@@ -289,3 +289,7 @@ path = "tests/export_generated_contract_batch_test.rs"
 [[test]]
 name = "experimental_source_mapper_roofline_batch_test"
 path = "tests/experimental_source_mapper_roofline_batch_test.rs"
+
+[[test]]
+name = "experimental_key_reuse_cache_pallas_batch_test"
+path = "tests/experimental_key_reuse_cache_pallas_batch_test.rs"
