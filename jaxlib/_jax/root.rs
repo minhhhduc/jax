@@ -6,7 +6,7 @@
 
 use std::collections::BTreeMap;
 use std::fmt;
-use std::hash::{Hash, Hasher};
+use std::hash::Hash;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 
@@ -34,6 +34,7 @@ pub enum AutotuneCacheMode {
     READ = 2,
 }
 
+#[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[repr(i32)]
 pub enum HostBufferSemantics {
@@ -42,6 +43,7 @@ pub enum HostBufferSemantics {
     ZERO_COPY = 2,
 }
 
+#[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[repr(i32)]
 pub enum ArrayCopySemantics {
@@ -2260,7 +2262,9 @@ pub fn approx_top_k_reduction_output_size(
 pub const DLPACK_VERSION: (i32, i32) = (1, 0);
 pub const DL_PACK_VERSION: (i32, i32) = DLPACK_VERSION;
 pub const XLA_VERSION_NUMBER: i64 = 0;
+#[allow(non_upper_case_globals)]
 pub const dlpack_version: (i32, i32) = DLPACK_VERSION;
+#[allow(non_upper_case_globals)]
 pub const xla_version_number: i64 = XLA_VERSION_NUMBER;
 
 pub fn set_invalid_input_exception_type(value: usize) -> ContractResult<()> {

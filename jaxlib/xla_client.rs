@@ -213,6 +213,7 @@ pub fn make_c_api_client(
     )
 }
 
+#[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 #[repr(u32)]
 pub enum CustomCallTargetTraits {

@@ -5,12 +5,12 @@ use std::collections::BTreeMap;
 use jax::_src::core::CoreIrError;
 use jax::_src::dtypes::DType;
 
-use super::{make_call, register_targets, value_error, ArraySpec, Attribute, FfiExampleCall};
+use super::{make_call_default, register_targets_default, value_error, ArraySpec, Attribute, FfiExampleCall};
 
 pub const REGISTRATIONS: &[&str] = &["array_attr", "dictionary_attr", "counter", "aliasing"];
 
 pub fn register() {
-    register_targets(REGISTRATIONS, "cpu");
+    register_targets_default(REGISTRATIONS);
 }
 
 pub fn array_attr(num: i64) -> Result<FfiExampleCall, CoreIrError> {
@@ -23,9 +23,8 @@ pub fn array_attr(num: i64) -> Result<FfiExampleCall, CoreIrError> {
     };
     let mut attributes = BTreeMap::new();
     attributes.insert("array".to_owned(), Attribute::I32Array(values));
-    make_call(
+    make_call_default(
         "array_attr",
-        "cpu",
         0,
         1,
         None,
@@ -44,9 +43,8 @@ pub fn dictionary_attr(attributes: &BTreeMap<String, Attribute>) -> Result<FfiEx
     if attributes.values().any(|value| !matches!(value, Attribute::I32(_) | Attribute::String(_))) {
         return Err(value_error("Wrong attribute type"));
     }
-    make_call(
+    make_call_default(
         "dictionary_attr",
-        "cpu",
         0,
         2,
         None,
@@ -59,9 +57,8 @@ pub fn dictionary_attr(attributes: &BTreeMap<String, Attribute>) -> Result<FfiEx
 pub fn counter(index: i64) -> Result<FfiExampleCall, CoreIrError> {
     let mut attributes = BTreeMap::new();
     attributes.insert("index".to_owned(), Attribute::I64(index));
-    make_call(
+    make_call_default(
         "counter",
-        "cpu",
         0,
         1,
         None,
@@ -72,9 +69,8 @@ pub fn counter(index: i64) -> Result<FfiExampleCall, CoreIrError> {
 }
 
 pub fn aliasing(x: &ArraySpec) -> Result<FfiExampleCall, CoreIrError> {
-    make_call(
+    make_call_default(
         "aliasing",
-        "cpu",
         1,
         1,
         None,

@@ -296,6 +296,7 @@ pub fn source_map(doc: Doc, source: CoreIrValue) -> Doc {
 }
 
 /// Source `join(sep, docs)`.
+#[allow(dead_code)]
 pub fn join(sep: Doc, docs: Vec<Doc>) -> Doc {
     if docs.is_empty() {
         return nil();
@@ -314,11 +315,13 @@ pub fn join(sep: Doc, docs: Vec<Doc>) -> Doc {
 }
 
 /// Source `type_annotation`.
+#[allow(dead_code)]
 pub fn type_annotation(doc: Doc) -> Doc {
     color(doc, Some(Color::Magenta), None, Some(Intensity::Normal))
 }
 
 /// Source `keyword`.
+#[allow(dead_code)]
 pub fn keyword(doc: Doc) -> Doc {
     color(doc, Some(Color::Blue), None, Some(Intensity::Bright))
 }
@@ -327,12 +330,14 @@ pub fn keyword(doc: Doc) -> Doc {
 ///
 /// A Rust binary has no IPython shell, so the port keeps only the terminal
 /// branch of the source check.
+#[allow(dead_code)]
 pub fn can_use_color() -> bool {
     use std::io::IsTerminal;
     std::io::stdout().is_terminal()
 }
 
 /// The source's terminal branch, exposed for deterministic tests.
+#[allow(dead_code)]
 pub const fn can_use_color_for(is_terminal: bool) -> bool {
     is_terminal
 }

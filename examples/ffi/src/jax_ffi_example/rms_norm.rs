@@ -5,7 +5,7 @@ use std::collections::BTreeMap;
 use jax::_src::core::CoreIrError;
 use jax::_src::dtypes::DType;
 
-use super::{make_call, register_targets, value_error, ArraySpec, Attribute, FfiExampleCall};
+use super::{make_call_default, register_targets_default, value_error, ArraySpec, Attribute, FfiExampleCall};
 
 pub const REGISTRATIONS: &[&str] = &["rms_norm", "rms_norm_fwd", "rms_norm_bwd"];
 pub const NONDIFF_ARGNUMS: &[usize] = &[1];
@@ -17,7 +17,7 @@ pub struct RmsNormResidual {
 }
 
 pub fn register() {
-    register_targets(REGISTRATIONS, "cpu");
+    register_targets_default(REGISTRATIONS);
 }
 
 fn validate_input(x: &ArraySpec) -> Result<(), CoreIrError> {
@@ -38,7 +38,7 @@ pub fn rms_norm(x: &ArraySpec, eps: f64) -> Result<FfiExampleCall, CoreIrError> 
     validate_input(x)?;
     let mut attributes = BTreeMap::new();
     attributes.insert("eps".to_owned(), eps_attribute(eps));
-    make_call("rms_norm", "cpu", 1, 1, Some("broadcast_all"), Vec::new(), attributes, vec![x.clone()])
+    make_call_default("rms_norm", 1, 1, Some("broadcast_all"), Vec::new(), attributes, vec![x.clone()])
 }
 
 pub fn rms_norm_fwd(x: &ArraySpec, eps: f64) -> Result<(FfiExampleCall, RmsNormResidual), CoreIrError> {
@@ -46,9 +46,8 @@ pub fn rms_norm_fwd(x: &ArraySpec, eps: f64) -> Result<(FfiExampleCall, RmsNormR
     let mut attributes = BTreeMap::new();
     attributes.insert("eps".to_owned(), eps_attribute(eps));
     let res = x.without_last_dim();
-    let call = make_call(
+    let call = make_call_default(
         "rms_norm_fwd",
-        "cpu",
         1,
         2,
         Some("broadcast_all"),
@@ -67,9 +66,8 @@ pub fn rms_norm_bwd(
     if residual.x != *ct || residual.res != ct.without_last_dim() {
         return Err(value_error("RmsNorm backward residual and cotangent shapes do not match"));
     }
-    make_call(
+    make_call_default(
         "rms_norm_bwd",
-        "cpu",
         3,
         1,
         Some("broadcast_all"),

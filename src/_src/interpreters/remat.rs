@@ -5,8 +5,6 @@
 //! from [`crate::_src::ad_checkpoint`] so the `interpreters` module hierarchy
 //! matches upstream JAX 0.12.1.
 
-use std::sync::Arc;
-
 use crate::_src::core::{CoreIrError, CoreIrValue, Jaxpr, SourceError, SourceErrorClass};
 
 pub use crate::_src::ad_checkpoint::{
