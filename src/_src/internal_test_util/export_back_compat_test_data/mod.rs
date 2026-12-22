@@ -18,6 +18,7 @@ pub mod cpu_triangular_solve_blas_trsm;
 pub mod cpu_tridiagonal_solve_lapack_gtsv;
 pub mod cpu_tridiagonal_lapack_sytrd_hetrd;
 pub mod cuda_digamma;
+pub mod cuda_lgamma;
 pub mod cuda_cholesky_solver_potrf;
 pub mod cuda_eigh_cusolver_syev;
 pub mod cuda_lu_cusolver_getrf;
