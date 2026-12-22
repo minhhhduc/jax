@@ -251,5 +251,9 @@ name = "paged_attention_contract_batch_test"
 path = "tests/paged_attention_contract_batch_test.rs"
 
 [[test]]
+name = "ragged_paged_attention_contract_batch_test"
+path = "tests/ragged_paged_attention_contract_batch_test.rs"
+
+[[test]]
 name = "colocated_python_contract_batch_test"
 path = "tests/colocated_python_contract_batch_test.rs"
