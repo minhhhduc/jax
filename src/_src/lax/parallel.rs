@@ -542,6 +542,12 @@ pub fn all_to_all_axes(
 ) -> Result<(usize, usize), CoreIrError> {
     let split_axis = canonicalize_axis_index(split_axis, shape.len())?;
     let mut concat_axis = canonicalize_axis_index(concat_axis, shape.len())?;
+    if group_size == 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ZeroDivisionError,
+            "integer division or modulo by zero",
+        )));
+    }
     if tiled {
         if shape[split_axis] % group_size != 0 {
             return Err(CoreIrError::Source(SourceError::new(
@@ -567,6 +573,265 @@ pub fn all_to_all_axes(
         }
     }
     Ok((split_axis, concat_axis))
+}
+
+/// Validate the source `ppermute` pair contract before native lowering.
+pub fn validate_ppermute_pairs(perm: &[(usize, usize)]) -> Result<(), CoreIrError> {
+    let mut sources = HashSet::new();
+    let mut destinations = HashSet::new();
+    for &(source, destination) in perm {
+        if !sources.insert(source) || !destinations.insert(destination) {
+            return Err(value_error(
+                "ppermute perm must not repeat a source or destination index",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the source `pshuffle` permutation contract.
+pub fn validate_pshuffle_permutation(perm: &[usize]) -> Result<(), CoreIrError> {
+    let expected: HashSet<usize> = (0..perm.len()).collect();
+    let actual: HashSet<usize> = perm.iter().copied().collect();
+    if actual != expected || actual.len() != perm.len() {
+        return Err(value_error(format!(
+            "`perm` does not represent a permutation: {perm:?}"
+        )));
+    }
+    Ok(())
+}
+
+/// Compute the source all-gather output shape.
+pub fn all_gather_output_shape(
+    input_shape: &[usize],
+    axis: isize,
+    axis_size: usize,
+    tiled: bool,
+) -> Result<Vec<usize>, CoreIrError> {
+    let rank = if tiled {
+        input_shape.len()
+    } else {
+        input_shape.len() + 1
+    };
+    let axis = canonicalize_axis_index(axis, rank)?;
+    let mut shape = input_shape.to_vec();
+    if tiled {
+        shape[axis] = shape[axis]
+            .checked_mul(axis_size)
+            .ok_or_else(|| CoreIrError::Source(SourceError::new(
+                SourceErrorClass::OverflowError,
+                "all_gather output dimension exceeds usize",
+            )))?;
+    } else {
+        shape.insert(axis, axis_size);
+    }
+    Ok(shape)
+}
+
+/// Compute the source reduce-scatter output shape and preserve its validation
+/// order. Native reduction remains a provider boundary.
+pub fn reduce_scatter_output_shape(
+    name: &str,
+    input_shape: &[usize],
+    scatter_dimension: isize,
+    axis_size: usize,
+    tiled: bool,
+) -> Result<Vec<usize>, CoreIrError> {
+    let scatter_dimension = canonicalize_axis_index(scatter_dimension, input_shape.len())?;
+    if axis_size == 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ZeroDivisionError,
+            "integer division or modulo by zero",
+        )));
+    }
+    let dimension = input_shape[scatter_dimension];
+    let mut shape = input_shape.to_vec();
+    if tiled {
+        if !dimension.is_multiple_of(axis_size) {
+            return Err(value_error(format!(
+                "tiled {name} operand scatter dimension size {dimension} must be divisible by shard_count {axis_size}"
+            )));
+        }
+        shape[scatter_dimension] = dimension / axis_size;
+    } else {
+        if dimension != axis_size {
+            return Err(value_error(format!(
+                "{name} operand scatter dimension size {dimension} must match shard count {axis_size}"
+            )));
+        }
+        shape.remove(scatter_dimension);
+    }
+    Ok(shape)
+}
+
+/// Validate the source all-gather `to` mode before selecting a native path.
+pub fn validate_all_gather_target(
+    to: &str,
+    axis_index_groups_present: bool,
+    check_vma_enabled: bool,
+) -> Result<(), CoreIrError> {
+    if !matches!(to, "varying" | "reduced" | "invarying") {
+        return Err(value_error(
+            "Got unexpected `to` value for `jax.lax.all_gather`. Allowed `to` values are: varying, reduced, invarying",
+        ));
+    }
+    if check_vma_enabled && matches!(to, "reduced" | "invarying") && axis_index_groups_present {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "axis_index_groups is not supported for non-varying all_gather",
+        )));
+    }
+    Ok(())
+}
+
+fn python_shape(shape: &[usize]) -> String {
+    match shape {
+        [] => "()".to_owned(),
+        [dim] => format!("({dim},)"),
+        dims => format!(
+            "({})",
+            dims.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
+        ),
+    }
+}
+
+fn validate_ragged_vector(
+    name: &str,
+    shape: &[usize],
+    integer: bool,
+) -> Result<(), CoreIrError> {
+    if !integer {
+        return Err(value_error(format!(
+            "ragged_all_to_all {name} must be integer type."
+        )));
+    }
+    if shape.len() != 1 || shape[0] < 1 {
+        return Err(value_error(format!(
+            "ragged_all_to_all {name} must be rank 1 with positive dimension size, but got shape {}",
+            python_shape(shape)
+        )));
+    }
+    Ok(())
+}
+
+/// Validate the source ragged collective operand metadata.
+pub fn validate_ragged_all_to_all_contract(
+    input_offsets_shape: &[usize],
+    send_sizes_shape: &[usize],
+    output_offsets_shape: &[usize],
+    recv_sizes_shape: &[usize],
+    input_offsets_integer: bool,
+    send_sizes_integer: bool,
+    output_offsets_integer: bool,
+    recv_sizes_integer: bool,
+) -> Result<(), CoreIrError> {
+    validate_ragged_vector("input_offsets", input_offsets_shape, input_offsets_integer)?;
+    validate_ragged_vector("send_sizes", send_sizes_shape, send_sizes_integer)?;
+    validate_ragged_vector("output_offsets", output_offsets_shape, output_offsets_integer)?;
+    validate_ragged_vector("recv_sizes", recv_sizes_shape, recv_sizes_integer)
+}
+
+/// Validate the equal-size replica-group requirement used by ragged lowering.
+pub fn validate_equal_replica_groups(groups: &[Vec<usize>]) -> Result<usize, CoreIrError> {
+    let Some(first) = groups.first() else {
+        return Err(value_error("Replica groups must be equally sized"));
+    };
+    if groups.iter().any(|group| group.len() != first.len()) {
+        return Err(value_error("Replica groups must be equally sized"));
+    }
+    Ok(first.len())
+}
+
+/// Validate source `pcast` target selection before choosing a cast primitive.
+pub fn validate_pcast_contract(
+    axis_name_repr: &str,
+    axis_name_is_set: bool,
+    axis_name_empty: bool,
+    from: &str,
+    to: &str,
+) -> Result<(), CoreIrError> {
+    if axis_name_is_set {
+        return Err(type_error(format!(
+            "axis_name={axis_name_repr} must be a tuple or a str. Got {axis_name_repr}"
+        )));
+    }
+    if axis_name_empty {
+        return Ok(());
+    }
+    if !matches!(to, "unreduced" | "reduced" | "varying") {
+        return Err(value_error(
+            "Got unexpected `to` value. Allowed `to` values are: unreduced, reduced, varying",
+        ));
+    }
+    let supported = matches!(
+        (from, to),
+        ("invarying", "varying")
+            | ("invarying", "reduced")
+            | ("varying", "unreduced")
+            | ("reduced", "varying")
+    );
+    if !supported {
+        return Err(value_error(format!("Unsupported pcast from={from}, to={to}")));
+    }
+    Ok(())
+}
+
+/// Validate the metadata preconditions for the varying-to-reduced gather.
+pub fn validate_all_gather_reduced_contract(
+    axis_names: &[AxisName],
+    input_is_varying: bool,
+    axes_are_varying: bool,
+    tiled: bool,
+    dimension_is_sharded: bool,
+    input_repr: &str,
+) -> Result<(), CoreIrError> {
+    if !input_is_varying {
+        return Err(value_error(format!(
+            "all_gather_reduced only accepts inputs that are varying. Got {input_repr}"
+        )));
+    }
+    if !axes_are_varying {
+        return Err(value_error(format!(
+            "all_gather_reduced is a Varying -> Reduced collective. This means that the axis_name={axis_names:?} passed to `all_gather_reduced` must be present in jax.typeof(x).mat.varying"
+        )));
+    }
+    if !tiled && dimension_is_sharded {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ShardingTypeError,
+            format!(
+                "all_gather_reduced with tiled=False does not support operands sharded on Explicit mesh axes. Got {input_repr}. Please use tiled=True."
+            ),
+        )));
+    }
+    Ok(())
+}
+
+/// Validate the common unreduced collective state transition checks.
+pub fn validate_unreduced_collective_contract(
+    name: &str,
+    axes: &[AxisName],
+    input_has_unreduced: bool,
+    axes_are_unreduced: bool,
+    input_repr: &str,
+    unreduced_kind: &str,
+    expected_kind: &str,
+) -> Result<(), CoreIrError> {
+    if axes.iter().any(AxisName::is_positional) {
+        return Err(value_error(format!(
+            "{name} does not accept integer axis_name. Got axis_name={axes:?}"
+        )));
+    }
+    if !input_has_unreduced {
+        return Err(value_error(format!(
+            "{name} only accepts inputs that are unreduced. Got {input_repr}"
+        )));
+    }
+    if !axes_are_unreduced {
+        return Err(value_error(format!(
+            "{name} is a Unreduced -> Invariant collective. This means that the axes={axes:?} passed to `{name}` must be present in jax.typeof(x).mat.unreduced={input_repr}"
+        )));
+    }
+    check_unreduced_kind(name, unreduced_kind, expected_kind)
 }
 
 /// Source `_pbroadcast_dynamic_abstract_eval` dtype/shape checks.
