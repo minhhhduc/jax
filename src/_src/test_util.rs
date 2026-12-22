@@ -281,3 +281,7 @@ pub fn collect_lowered_jaxprs() -> Result<CollectLoweredJaxprsGuard, SourceError
         })
     })
 }
+
+#[path = "test_util_contract.rs"]
+mod test_util_contract;
+pub use test_util_contract::*;
