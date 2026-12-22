@@ -13,6 +13,10 @@ fn filecheck_frontend_exports_and_extension_descriptors() {
         "module_to_string",
         "merge_mlir_modules",
         "jaxpr_subcomp",
+        "lower_fun",
+        "lower_jaxpr_to_module",
+        "dtype_to_ir_type",
+        "aval_to_ir_type",
     ] {
         assert!(has_mlir_export(name), "missing MLIR export: {name}");
     }

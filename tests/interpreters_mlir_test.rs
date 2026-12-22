@@ -425,3 +425,33 @@ fn filecheck_module_names_are_preserved() {
         assert!(mlir.starts_with(&format!("module @{name} {{")), "{mlir}");
     }
 }
+
+#[test]
+fn filecheck_dtype_and_shape_goldens_match_stablehlo_spelling() {
+    for (dtype, spelling) in [
+        (DType::Bool, "i1"),
+        (DType::Int8, "i8"),
+        (DType::Int16, "i16"),
+        (DType::Int32, "i32"),
+        (DType::Int64, "i64"),
+        (DType::Uint8, "ui8"),
+        (DType::Uint16, "ui16"),
+        (DType::Uint32, "ui32"),
+        (DType::Uint64, "ui64"),
+        (DType::Float16, "f16"),
+        (DType::Float32, "f32"),
+        (DType::Float64, "f64"),
+        (DType::Complex64, "complex<f32>"),
+        (DType::Complex128, "complex<f64>"),
+    ] {
+        assert_eq!(dtype_to_ir_type(dtype).unwrap(), spelling);
+    }
+    assert_eq!(
+        aval_to_ir_type(&AbstractValueRef::new(shaped(&[0], DType::Int16))).unwrap(),
+        "tensor<0xi16>"
+    );
+    assert_eq!(
+        aval_to_ir_type(&AbstractValueRef::new(shaped(&[2, 3, 4], DType::Int64))).unwrap(),
+        "tensor<2x3x4xi64>"
+    );
+}
