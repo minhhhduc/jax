@@ -145,3 +145,7 @@ path = "tests/jaxlib_setup_contract_test.rs"
 [[test]]
 name = "jaxlib_config_contract_test"
 path = "tests/jaxlib_config_contract_test.rs"
+
+[[test]]
+name = "jaxlib_pretty_printer_contract_test"
+path = "tests/jaxlib_pretty_printer_contract_test.rs"

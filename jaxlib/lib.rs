@@ -10,6 +10,7 @@ pub mod cpu_feature_guard;
 pub mod cuda;
 pub mod _jax;
 pub mod _ifrt_proxy;
+pub mod _pretty_printer;
 pub mod _pathways;
 pub mod _xla;
 pub mod backport_stubs;
