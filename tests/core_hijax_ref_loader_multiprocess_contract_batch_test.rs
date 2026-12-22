@@ -30,6 +30,29 @@ fn hijax_contract_preserves_required_attributes_and_hidden_params() {
 }
 
 #[test]
+fn hijax_primitive_dce_and_registration_contracts_are_explicit() {
+    let prim = HiPrim::from_contract(
+        "effectful",
+        Some(vec!["f32[2]".into()]),
+        Some("f32[2]".into()),
+        Some(BTreeMap::new()),
+        true,
+    )
+    .unwrap();
+    assert!(prim.dce(&[false]).is_some());
+    assert_eq!(prim.repr(), "effectful");
+
+    jax::_src::hijax::register_hitype::<u128>(std::sync::Arc::new(|_| {
+        Err(jax::_src::core::SourceError::new(
+            jax::_src::core::SourceErrorClass::TypeError,
+            "test mapping",
+        ))
+    }));
+    let value = std::sync::Arc::new(1_u128) as jax::_src::core::CoreIrValue;
+    assert!(jax::_src::core::has_pytype_aval_mapping(&value));
+}
+
+#[test]
 fn test_loader_matches_source_search_and_exclusion_contracts() {
     let config = TestLoaderConfig::new(Some("Foo.*slow"), Some("skip"), 3);
     assert_eq!(config.filter_case_names("Foo", &["slow_one", "fast", "skip_slow"]), vec!["slow_one"]);
