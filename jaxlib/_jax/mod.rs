@@ -8,5 +8,8 @@ pub mod ifrt_programs;
 pub mod jax_jit;
 pub mod mlir;
 pub mod pytree;
+pub mod root;
 pub mod runtime_error;
 pub mod transfer_guard_lib;
+
+pub use root::*;
