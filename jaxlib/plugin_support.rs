@@ -6,6 +6,17 @@ pub struct PluginLibraryInfo {
     pub path: String,
 }
 
+/// A plugin submodule selected by the Python loader contract.
+///
+/// The actual dynamic import remains a native/package-loader boundary; this
+/// value carries the resolved names without pretending to load a library.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginSubmodule {
+    pub plugin_module: String,
+    pub submodule_name: String,
+    pub version: Option<String>,
+}
+
 pub const CUDA_PLUGIN_MODULES: &[&str] = &["jax_cuda13_plugin", "jax_cuda12_plugin"];
 pub const ROCM_PLUGIN_MODULES: &[&str] =
     &["jax_rocm10_plugin", "jax_rocm7_plugin", "jax_rocm60_plugin"];
@@ -76,4 +87,52 @@ pub fn check_plugin_version(
         return Ok(true);
     }
     Ok(parse_version_prefix(jaxlib_version)? == parse_version_prefix(plugin_version)?)
+}
+
+/// Resolve an installed submodule using the same ordered candidates as JAX.
+/// `installed` is supplied by the package/native loader instead of importing
+/// Python modules.
+pub fn maybe_import_plugin_submodule(
+    plugin_module_names: &[&str],
+    submodule_name: &str,
+    check_version: bool,
+    jaxlib_version: &str,
+    installed: &[PluginSubmodule],
+) -> Result<Option<PluginSubmodule>, PluginSupportError> {
+    for module_name in plugin_module_names {
+        let Some(candidate) = installed.iter().find(|candidate| {
+            candidate.plugin_module == *module_name
+                && candidate.submodule_name == submodule_name
+        }) else {
+            continue;
+        };
+        if !check_version {
+            return Ok(Some(candidate.clone()));
+        }
+        let Some(plugin_version) = candidate.version.as_deref() else {
+            return Ok(Some(candidate.clone()));
+        };
+        if check_plugin_version(module_name, jaxlib_version, plugin_version)? {
+            return Ok(Some(candidate.clone()));
+        }
+    }
+    Ok(None)
+}
+
+/// Resolve a submodule from one of the known plugin families.
+pub fn import_from_plugin(
+    plugin_name: &str,
+    submodule_name: &str,
+    check_version: bool,
+    jaxlib_version: &str,
+    installed: &[PluginSubmodule],
+) -> Result<Option<PluginSubmodule>, PluginSupportError> {
+    let candidates = plugin_module_names(plugin_name)?;
+    maybe_import_plugin_submodule(
+        candidates,
+        submodule_name,
+        check_version,
+        jaxlib_version,
+        installed,
+    )
 }
