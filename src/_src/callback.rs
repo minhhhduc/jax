@@ -106,3 +106,12 @@ pub fn io_callback(
         callback,
     }
 }
+
+/// Frontend descriptor for `debug.callback`, which has no result avals.
+pub fn debug_callback(callback: HostCallback) -> CallbackDescriptor {
+    CallbackDescriptor {
+        spec: CallbackSpec::debug(),
+        result_shape_dtypes: Vec::new(),
+        callback,
+    }
+}

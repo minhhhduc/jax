@@ -5,6 +5,9 @@ use std::path::PathBuf;
 use std::sync::{LazyLock, Mutex};
 
 use crate::_src::compilation_cache_interface::CacheInterface;
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+
+pub const TIME_BYTES: usize = 4;
 
 /// Simple thread-safe in-memory [`CacheInterface`] implementation.
 #[derive(Default)]
@@ -72,4 +75,26 @@ pub fn cache_dir() -> Option<PathBuf> {
 /// Reset runtime cache state without discarding the configured directory.
 pub fn reset_cache() {
     set_initialized(false);
+}
+
+pub fn combine_executable_and_time(serialized_executable: &[u8], compile_time: u32) -> Vec<u8> {
+    compile_time
+        .to_be_bytes()
+        .into_iter()
+        .chain(serialized_executable.iter().copied())
+        .collect()
+}
+
+pub fn extract_executable_and_time(
+    executable_and_time: &[u8],
+) -> Result<(Vec<u8>, u32), CoreIrError> {
+    if executable_and_time.len() < TIME_BYTES {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!("cache entry must contain at least {TIME_BYTES} bytes"),
+        )));
+    }
+    let mut time = [0u8; TIME_BYTES];
+    time.copy_from_slice(&executable_and_time[..TIME_BYTES]);
+    Ok((executable_and_time[TIME_BYTES..].to_vec(), u32::from_be_bytes(time)))
 }
