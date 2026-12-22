@@ -23,6 +23,7 @@ pub mod gpu_sparse;
 pub mod gpu_triton;
 pub mod guard;
 pub mod lapack;
+pub mod mosaic;
 pub mod pjrt_buffer;
 pub mod pjrt_c_api;
 pub mod pjrt_client;
