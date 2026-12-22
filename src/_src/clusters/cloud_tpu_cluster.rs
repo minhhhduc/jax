@@ -256,7 +256,10 @@ impl GkeTpuCluster {
     }
 
     fn worker_hostnames(context: &dyn ClusterContext) -> Result<Option<String>, ClusterError> {
-        if let Some(path) = context.env("TPU_PROCESS_ADDRESSES_PATH") {
+        if let Some(path) = context
+            .env("TPU_PROCESS_ADDRESSES_PATH")
+            .filter(|path| !path.is_empty())
+        {
             let contents = context
                 .tpu_metadata_provider()
                 .ok_or_else(|| ClusterError::RuntimeError {

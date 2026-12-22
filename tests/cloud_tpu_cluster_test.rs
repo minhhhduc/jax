@@ -158,3 +158,85 @@ fn cloud_tpu_metadata_env_fallback_and_base_contract() {
     assert_eq!(base.name(), "tpu");
     assert!(base.get_process_id(&context).is_err());
 }
+
+#[test]
+fn gke_worker_addresses_match_source_precedence_and_errors() {
+    let mut values = HashMap::new();
+    values.insert("JAX_RUNNING_IN_CLOUD_TPU_VM".into(), "1".into());
+    values.insert("TPU_PROCESS_ADDRESSES_PATH".into(), "/addresses".into());
+    values.insert("TPU_PROCESS_ADDRESSES".into(), "env-worker".into());
+    values.insert("TPU_WORKER_HOSTNAMES".into(), "fallback-worker".into());
+    values.insert("TPU_WORKER_ID".into(), "1".into());
+    let mut metadata = Metadata::default();
+    metadata.files.insert(
+        "/addresses".into(),
+        "  worker-a:8476,worker-b:8476 \n".into(),
+    );
+    metadata.values.insert(
+        "tpu-env".into(),
+        TpuMetadata {
+            text: String::new(),
+            status: 200,
+        },
+    );
+    let context = Context { values, metadata };
+    let provider = GkeTpuCluster;
+    assert!(provider.is_env_present(&context));
+    assert_eq!(provider.get_process_count(&context).unwrap(), BigInt::from(2));
+    assert_eq!(provider.get_process_id(&context).unwrap(), BigInt::from(1));
+
+    let mut missing = Context {
+        values: HashMap::from([(
+            "TPU_PROCESS_ADDRESSES_PATH".into(),
+            "/missing".into(),
+        )]),
+        metadata: Metadata::default(),
+    };
+    let error = provider.get_process_count(&missing).unwrap_err();
+    assert!(
+        error
+            .to_string()
+            .starts_with("Failed to read TPU process addresses file /missing")
+    );
+
+    missing
+        .metadata
+        .files
+        .insert("/missing".into(), "  \t".into());
+    let error = provider.get_process_count(&missing).unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "TPU process addresses file is empty: /missing"
+    );
+}
+
+#[test]
+fn gke_empty_path_falls_back_to_environment_values() {
+    let provider = GkeTpuCluster;
+    let mut context = Context {
+        values: HashMap::from([
+            ("JAX_RUNNING_IN_CLOUD_TPU_VM".into(), "1".into()),
+            ("TPU_PROCESS_ADDRESSES_PATH".into(), String::new()),
+            ("TPU_PROCESS_ADDRESSES".into(), "worker-a,worker-b".into()),
+            ("TPU_WORKER_ID".into(), "0".into()),
+        ]),
+        metadata: Metadata {
+            values: HashMap::from([(
+                "tpu-env".into(),
+                TpuMetadata {
+                    text: String::new(),
+                    status: 200,
+                },
+            )]),
+            ..Metadata::default()
+        },
+    };
+    assert!(provider.is_env_present(&context));
+    assert_eq!(provider.get_process_count(&context).unwrap(), BigInt::from(2));
+
+    context.values.remove("TPU_PROCESS_ADDRESSES");
+    context
+        .values
+        .insert("TPU_WORKER_HOSTNAMES".into(), "worker-only".into());
+    assert_eq!(provider.get_process_count(&context).unwrap(), BigInt::from(1));
+}
