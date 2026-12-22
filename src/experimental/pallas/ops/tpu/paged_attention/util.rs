@@ -6,6 +6,17 @@ use crate::_src::ops::special::softmax;
 pub const KERNEL_NAME: &str = "util";
 pub const MASK_VALUE: f32 = -0.7 * f32::MAX;
 
+#[derive(Debug, Clone, PartialEq)]
+pub struct GroupedQueryAttentionContract {
+    pub queries_shape: (usize, usize, usize),
+    pub k_pages_shape: (usize, usize, usize, usize),
+    pub v_pages_shape: (usize, usize, usize, usize),
+    pub seq_lens_shape: Vec<usize>,
+    pub num_groups: usize,
+    pub soft_cap: Option<f32>,
+    pub debug: bool,
+}
+
 fn assertion_error(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, msg))
 }
@@ -22,6 +33,48 @@ fn checked_product(values: &[usize], what: &str) -> Result<usize, CoreIrError> {
     values.iter().copied().try_fold(1_usize, |acc, dim| {
         acc.checked_mul(dim)
             .ok_or_else(|| overflow_error(format!("{what} exceeds host limits")))
+    })
+}
+
+/// Validates the source reference implementation's array-shape contract.
+pub fn validate_grouped_query_attention_contract(
+    queries_shape: (usize, usize, usize),
+    k_pages_shape: (usize, usize, usize, usize),
+    v_pages_shape: (usize, usize, usize, usize),
+    seq_lens_shape: &[usize],
+    soft_cap: Option<f32>,
+    debug: bool,
+) -> Result<GroupedQueryAttentionContract, CoreIrError> {
+    let (batch_size, num_q_heads, head_dim) = queries_shape;
+    let (batch_size2, num_kv_heads, _max_seq_len, head_dim2) = k_pages_shape;
+    if k_pages_shape != v_pages_shape {
+        return Err(assertion_error("k_pages and v_pages must have the same shape"));
+    }
+    if batch_size2 != batch_size {
+        return Err(assertion_error("k_pages batch size must match queries"));
+    }
+    if head_dim2 != head_dim {
+        return Err(assertion_error("k_pages head_dim must match queries"));
+    }
+    if num_kv_heads == 0 {
+        return Err(zero_division_error("integer division or modulo by zero"));
+    }
+    if !num_q_heads.is_multiple_of(num_kv_heads) {
+        return Err(assertion_error(
+            "num_q_heads must be divisible by num_kv_heads",
+        ));
+    }
+    if seq_lens_shape != [batch_size] {
+        return Err(assertion_error("seq_lens shape does not match batch_size"));
+    }
+    Ok(GroupedQueryAttentionContract {
+        queries_shape,
+        k_pages_shape,
+        v_pages_shape,
+        seq_lens_shape: seq_lens_shape.to_vec(),
+        num_groups: num_q_heads / num_kv_heads,
+        soft_cap,
+        debug,
     })
 }
 
@@ -46,12 +99,14 @@ pub fn grouped_query_attention_reference(
     head_dim: usize,
     soft_cap: Option<f32>,
 ) -> Result<Vec<f32>, CoreIrError> {
-    if num_kv_heads == 0 {
-        return Err(zero_division_error("integer division or modulo by zero"));
-    }
-    if !num_q_heads.is_multiple_of(num_kv_heads) {
-        return Err(assertion_error("num_q_heads must be divisible by num_kv_heads"));
-    }
+    let contract = validate_grouped_query_attention_contract(
+        (batch_size, num_q_heads, head_dim),
+        (batch_size, num_kv_heads, max_seq_len, head_dim),
+        (batch_size, num_kv_heads, max_seq_len, head_dim),
+        &[seq_lens.len()],
+        soft_cap,
+        false,
+    )?;
     let query_len = checked_product(&[batch_size, num_q_heads, head_dim], "query shape")?;
     let page_len = checked_product(
         &[batch_size, num_kv_heads, max_seq_len, head_dim],
@@ -70,7 +125,7 @@ pub fn grouped_query_attention_reference(
         return Err(assertion_error("seq_lens shape does not match batch_size"));
     }
 
-    let num_groups = num_q_heads / num_kv_heads;
+    let num_groups = contract.num_groups;
     let mut out = vec![0.0_f32; query_len];
 
     for b in 0..batch_size {

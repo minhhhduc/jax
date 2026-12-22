@@ -28,6 +28,40 @@ pub struct QuantizedTensor {
     pub shape: Vec<usize>,
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct QuantizationContract {
+    pub shape: Vec<usize>,
+    pub rows: usize,
+    pub last_dim: usize,
+}
+
+/// Validates the `QuantizedTensor(weight, scales)` shape contract.
+pub fn validate_quantized_tensor_contract(
+    weight_len: usize,
+    scales_len: usize,
+    shape: &[usize],
+) -> Result<QuantizationContract, CoreIrError> {
+    let last_dim = shape
+        .last()
+        .copied()
+        .ok_or_else(|| value_error("quantization requires a non-scalar shape"))?;
+    if shape_size(shape)? != weight_len {
+        return Err(value_error("weight buffer length does not match shape"));
+    }
+    if last_dim == 0 {
+        return Err(value_error("the trailing quantization dimension must be positive"));
+    }
+    let rows = weight_len / last_dim;
+    if scales_len != rows {
+        return Err(value_error("scale count does not match the input rows"));
+    }
+    Ok(QuantizationContract {
+        shape: shape.to_vec(),
+        rows,
+        last_dim,
+    })
+}
+
 /// Converts a float slice to `i8` with scale `h`.
 pub fn to_int8(x: &[f32], h: f32) -> Vec<i8> {
     if h == 0.0 {
@@ -84,20 +118,13 @@ pub fn quantize_to_int8(x: &[f32], shape: &[usize]) -> Result<QuantizedTensor, C
 
 /// Unquantizes an int8 [`QuantizedTensor`] back to `f32`.
 pub fn unquantize_from_int8(q: &QuantizedTensor) -> Result<Vec<f32>, CoreIrError> {
-    let last_dim = q
-        .shape
-        .last()
-        .copied()
-        .ok_or_else(|| value_error("quantization requires a non-scalar shape"))?;
-    if shape_size(&q.shape)? != q.weight.len() {
-        return Err(value_error("weight buffer length does not match shape"));
-    }
-    let rows = q.weight.len() / last_dim;
-    if q.scales.len() != rows {
-        return Err(value_error("scale count does not match the input rows"));
-    }
+    let contract = validate_quantized_tensor_contract(q.weight.len(), q.scales.len(), &q.shape)?;
     let mut out = Vec::with_capacity(q.weight.len());
-    for (row, &h) in q.weight.chunks(last_dim.max(1)).zip(q.scales.iter()) {
+    for (row, &h) in q
+        .weight
+        .chunks(contract.last_dim)
+        .zip(q.scales.iter())
+    {
         out.extend(from_int8(row, h));
     }
     Ok(out)
