@@ -315,6 +315,10 @@ name = "core_hijax_ref_loader_multiprocess_contract_batch_test"
 path = "tests/core_hijax_ref_loader_multiprocess_contract_batch_test.rs"
 
 [[test]]
+name = "interpreters_xla_contract_batch_test"
+path = "tests/interpreters_xla_contract_batch_test.rs"
+
+[[test]]
 name = "basearray_cache_jaxpr_contract_batch_test"
 path = "tests/basearray_cache_jaxpr_contract_batch_test.rs"
 
