@@ -3,4 +3,7 @@
 pub mod config;
 pub mod ffi;
 pub mod guard_lib;
+pub mod hlo_sharding_util;
+pub mod ifrt_programs;
+pub mod mlir;
 pub mod transfer_guard_lib;
