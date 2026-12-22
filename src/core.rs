@@ -1,7 +1,5 @@
 //! Public facade for `jax.core`.
 
-use crate::_src::core::CoreIrError;
-
 pub use crate::_src::core::*;
 
 pub const CORE_PUBLIC_EXPORTS: &[&str] = &[

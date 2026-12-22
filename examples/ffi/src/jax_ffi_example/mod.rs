@@ -4,7 +4,9 @@ use std::collections::BTreeMap;
 
 use jax::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use jax::_src::dtypes::DType;
-use jax::ffi::{register_ffi_target, FfiCallDescriptor, FfiCallOptions};
+use jax::ffi::{
+    register_ffi_target, register_ffi_target_default, FfiCallDescriptor, FfiCallOptions,
+};
 
 pub mod cpu_examples;
 pub mod cuda_examples;
@@ -40,7 +42,7 @@ pub enum Attribute {
 #[derive(Clone, Debug, PartialEq)]
 pub struct FfiExampleCall {
     pub descriptor: FfiCallDescriptor,
-    pub platform: &'static str,
+    pub platform: Option<&'static str>,
     pub attributes: BTreeMap<String, Attribute>,
     pub outputs: Vec<ArraySpec>,
 }
@@ -62,11 +64,32 @@ pub(crate) fn make_call(
     let mut options = FfiCallOptions::new(target);
     options.set_vmap_method(vmap_method)?;
     let descriptor = options.descriptor(input_count, output_count, None, None, aliases)?;
-    Ok(FfiExampleCall { descriptor, platform, attributes, outputs })
+    Ok(FfiExampleCall { descriptor, platform: Some(platform), attributes, outputs })
+}
+
+pub(crate) fn make_call_default(
+    target: &str,
+    input_count: usize,
+    output_count: usize,
+    vmap_method: Option<&str>,
+    aliases: Vec<(usize, usize)>,
+    attributes: BTreeMap<String, Attribute>,
+    outputs: Vec<ArraySpec>,
+) -> Result<FfiExampleCall, CoreIrError> {
+    let mut options = FfiCallOptions::new(target);
+    options.set_vmap_method(vmap_method)?;
+    let descriptor = options.descriptor(input_count, output_count, None, None, aliases)?;
+    Ok(FfiExampleCall { descriptor, platform: None, attributes, outputs })
 }
 
 pub(crate) fn register_targets(targets: &[&str], platform: &'static str) {
     for target in targets {
         register_ffi_target(*target, platform);
+    }
+}
+
+pub(crate) fn register_targets_default(targets: &[&str]) {
+    for target in targets {
+        register_ffi_target_default(*target);
     }
 }

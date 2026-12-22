@@ -9,6 +9,7 @@ pub mod fft;
 pub mod lax_numpy;
 pub mod linalg;
 
+#[allow(non_camel_case_types)]
 pub type ndarray = crate::_src::core::CoreIrValue;
 
 pub use lax_numpy::*;

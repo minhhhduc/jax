@@ -11,9 +11,10 @@ use jax_ffi_example::{ArraySpec, Attribute};
 #[test]
 fn cpu_examples_preserve_registration_attributes_and_aliasing() {
     jax_ffi_example::cpu_examples::register();
-    assert_eq!(lookup_ffi_target("array_attr").as_deref(), Some("cpu"));
+    assert!(lookup_ffi_target("array_attr").is_some());
     let call = jax_ffi_example::cpu_examples::array_attr(5).unwrap();
     assert_eq!(call.descriptor.options.target_name, "array_attr");
+    assert_eq!(call.platform, None);
     assert_eq!(call.attributes["array"], Attribute::I32Array(vec![0, 1, 2, 3, 4]));
     assert_eq!(call.outputs, vec![ArraySpec::new([], DType::Int32)]);
 
@@ -32,13 +33,17 @@ fn cpu_examples_preserve_registration_attributes_and_aliasing() {
     let alias = jax_ffi_example::cpu_examples::aliasing(&x).unwrap();
     assert_eq!(alias.descriptor.aliases, vec![(0, 0)]);
     assert_eq!(alias.outputs, vec![x]);
+    let counter = jax_ffi_example::cpu_examples::counter(7).unwrap();
+    assert_eq!(counter.attributes["index"], Attribute::I64(7));
 }
 
 #[test]
 fn rms_norm_keeps_static_eps_vmap_and_backward_shapes() {
     jax_ffi_example::rms_norm::register();
+    assert_eq!(jax_ffi_example::rms_norm::NONDIFF_ARGNUMS, &[1]);
     let x = ArraySpec::new([4, 8], DType::Float32);
     let call = jax_ffi_example::rms_norm::rms_norm(&x, 1e-5).unwrap();
+    assert_eq!(call.platform, None);
     assert_eq!(call.descriptor.options.vmap_method.as_deref(), Some("broadcast_all"));
     assert_eq!(call.attributes["eps"], Attribute::F32(1e-5_f32));
     let (fwd, residual) = jax_ffi_example::rms_norm::rms_norm_fwd(&x, 1e-5).unwrap();

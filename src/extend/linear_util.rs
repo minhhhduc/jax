@@ -2,7 +2,7 @@
 
 use indexmap::IndexMap;
 
-use crate::_src::core::{CoreIrError, CoreIrValue};
+use crate::_src::core::CoreIrValue;
 use crate::_src::tree_util::RustTreeAuxValue;
 
 pub use crate::_src::linear_util::WrappedCallable;

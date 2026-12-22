@@ -25,7 +25,7 @@ impl HloSharding {
 
 #[allow(non_snake_case)]
 pub fn PartiallyReplicateTiledShardingOnDims(
-    sharding: HloSharding,
+    _sharding: HloSharding,
     dims: &[i64],
 ) -> Result<HloSharding, NativeBoundaryError> {
     if dims.iter().any(|dimension| *dimension < 0) {

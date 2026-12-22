@@ -204,6 +204,7 @@ pub fn topological_sort<N: TopologicalNode>(end_nodes: impl IntoIterator<Item = 
     sorted
 }
 
+#[allow(dead_code)]
 enum HeldLock {
     Read(RwLockReadGuard<'static, ()>),
     Write(RwLockWriteGuard<'static, ()>),

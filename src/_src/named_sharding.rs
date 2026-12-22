@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
-use crate::_src::core::{CoreIrError, SourceError};
+use crate::_src::core::CoreIrError;
 use crate::_src::mesh::{Mesh, MeshDevice};
 use crate::_src::partition_spec::{Partition, PartitionInput, PartitionSpec};
 use crate::_src::sharding::Sharding;

@@ -49,6 +49,7 @@ pub const OPTIMIZE: PartitioningPhase = PartitioningPhase::OPTIMIZE;
 pub const PARTITION: PartitioningPhase = PartitioningPhase::PARTITION;
 pub const ALL: PartitioningPhase = PartitioningPhase::ALL;
 
+#[allow(non_camel_case_types)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Hash)]
 #[repr(i32)]
 pub enum SplitFragmentType {

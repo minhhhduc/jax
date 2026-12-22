@@ -143,11 +143,17 @@ pub struct FfiCallDescriptor {
 static REGISTERED_TARGETS: LazyLock<Mutex<HashMap<String, String>>> =
     LazyLock::new(|| Mutex::new(HashMap::new()));
 
+pub const DEFAULT_FFI_PLATFORM: &str = "cpu";
+
 pub fn register_ffi_target(name: impl Into<String>, platform: impl Into<String>) {
     REGISTERED_TARGETS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
         .insert(name.into(), platform.into());
+}
+
+pub fn register_ffi_target_default(name: impl Into<String>) {
+    register_ffi_target(name, DEFAULT_FFI_PLATFORM);
 }
 
 pub fn lookup_ffi_target(name: &str) -> Option<String> {

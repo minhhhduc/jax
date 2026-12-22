@@ -1066,6 +1066,7 @@ pub fn complex_plane_sample(
     }
 }
 
+#[allow(non_camel_case_types)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct vectorize_with_mpmath {
     pub extra_prec_multiplier: usize,
@@ -1086,6 +1087,7 @@ impl vectorize_with_mpmath {
     }
 }
 
+#[allow(non_camel_case_types)]
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct numpy_with_mpmath {
     pub extra_prec_multiplier: usize,
