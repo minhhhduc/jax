@@ -27,6 +27,8 @@ pub const FUSER_PUBLIC_EXPORTS: &[&str] = &[
     "get_fusion_values",
     "get_stateful_input_fusion_values",
     "get_stateful_output_fusion_values",
+    "get_stateful_input_fusion_values",
+    "get_stateful_output_fusion_values",
     "make_scalar_prefetch_handler",
     "pull_block_spec",
     "push_block_spec",
