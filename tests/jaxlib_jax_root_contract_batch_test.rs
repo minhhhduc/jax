@@ -90,3 +90,94 @@ fn jax_root_native_boundaries_validate_and_do_not_fake_execution() {
     assert!(root::tracebacks_enabled());
     root::set_tracebacks_enabled(false);
 }
+
+fn assert_unsupported<T>(result: Result<T, jaxlib::mlir::NativeBoundaryError>, operation: &str) {
+    match result {
+        Ok(_) => panic!("native operation unexpectedly succeeded: {operation}"),
+        Err(error) => assert_eq!(error.operation, operation),
+    }
+}
+
+#[test]
+fn multiprocess_runtime_and_transfer_boundaries_preserve_source_signatures() {
+    let runtime = root::DistributedRuntimeClient::default();
+    assert_unsupported(
+        runtime.blocking_key_value_get("key", 1000),
+        "jaxlib._jax.DistributedRuntimeClient.blocking_key_value_get",
+    );
+    assert_unsupported(
+        runtime.blocking_key_value_get_bytes("key", 1000),
+        "jaxlib._jax.DistributedRuntimeClient.blocking_key_value_get_bytes",
+    );
+    assert_unsupported(
+        runtime.key_value_try_get("key"),
+        "jaxlib._jax.DistributedRuntimeClient.key_value_try_get",
+    );
+    assert_unsupported(
+        runtime.key_value_try_get_bytes("key"),
+        "jaxlib._jax.DistributedRuntimeClient.key_value_try_get_bytes",
+    );
+    assert_unsupported(
+        runtime.key_value_increment("key", 1),
+        "jaxlib._jax.DistributedRuntimeClient.key_value_increment",
+    );
+    assert_unsupported(
+        runtime.wait_at_barrier("barrier", 1000, Some(&[0, 1])),
+        "jaxlib._jax.DistributedRuntimeClient.wait_at_barrier",
+    );
+    assert_unsupported(
+        runtime.key_value_set("key", "value", false),
+        "jaxlib._jax.DistributedRuntimeClient.key_value_set",
+    );
+    assert_unsupported(
+        runtime.key_value_set_bytes("key", b"value", false),
+        "jaxlib._jax.DistributedRuntimeClient.key_value_set_bytes",
+    );
+    assert_unsupported(
+        runtime.key_value_dir_get("prefix"),
+        "jaxlib._jax.DistributedRuntimeClient.key_value_dir_get",
+    );
+    assert_unsupported(
+        runtime.key_value_dir_get_bytes("prefix"),
+        "jaxlib._jax.DistributedRuntimeClient.key_value_dir_get_bytes",
+    );
+    assert_unsupported(
+        runtime.key_value_delete("key"),
+        "jaxlib._jax.DistributedRuntimeClient.key_value_delete",
+    );
+
+    let client = root::Client::new("cpu", 1);
+    assert_unsupported(
+        root::make_transfer_server_interface_factory(64, 1000, None, "127.0.0.1:1234", &[]),
+        "jaxlib._jax.make_transfer_server_interface_factory",
+    );
+    assert_unsupported(
+        root::start_transfer_server(&client, "127.0.0.1:1234", &[], 1, 64, false, false),
+        "jaxlib._jax.start_transfer_server",
+    );
+    assert_unsupported(
+        root::get_distributed_runtime_service("127.0.0.1:1234", 1),
+        "jaxlib._jax.get_distributed_runtime_service",
+    );
+    assert_unsupported(
+        root::get_distributed_runtime_client("127.0.0.1:1234", 0),
+        "jaxlib._jax.get_distributed_runtime_client",
+    );
+}
+
+#[test]
+fn multiprocess_device_and_callback_contracts_preserve_cpu_descriptors() {
+    let client = root::Client::new("cpu", 2);
+    assert_eq!(client.process_index(), 0);
+    for (id, device) in client.devices().into_iter().enumerate() {
+        assert_eq!(device.id(), id as i64);
+        assert_eq!(device.process_index(), 0);
+        assert_eq!(device.default_memory().kind(), "device");
+        assert_eq!(device.memory("pinned_host").kind(), "pinned_host");
+    }
+    assert!(jax::experimental::has_experimental_export("io_callback"));
+    let state = root::guard_lib::global_state();
+    state.set_explicit_device_put(true);
+    assert!(state.explicit_device_put());
+    state.set_explicit_device_put(false);
+}

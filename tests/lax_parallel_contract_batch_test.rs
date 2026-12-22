@@ -2,7 +2,8 @@
 
 use jax::_src::core::{CoreIrError, SourceError};
 use jax::_src::lax::parallel::{
-    all_gather_output_shape, reduce_scatter_output_shape, validate_all_gather_reduced_contract,
+    all_gather_output_shape, all_to_all_axes, reduce_scatter_output_shape,
+    validate_all_gather_reduced_contract,
     validate_all_gather_target, validate_equal_replica_groups, validate_pcast_contract,
     validate_ppermute_pairs, validate_pshuffle_permutation, validate_ragged_all_to_all_contract,
     validate_unreduced_collective_contract, AxisName,
@@ -95,5 +96,15 @@ fn pcast_and_manual_collective_state_contracts_match_source_checks() {
     )
     .unwrap_err();
     assert!(source_error(error).message().contains("does not accept integer"));
+}
+
+#[test]
+fn multiprocess_collective_shapes_and_permutations_match_source_contracts() {
+    assert_eq!(all_gather_output_shape(&[2, 3], 1, 4, false).unwrap(), vec![2, 4, 3]);
+    assert_eq!(all_gather_output_shape(&[2, 3], 1, 4, true).unwrap(), vec![2, 12]);
+    assert_eq!(all_to_all_axes(&[4, 8], 0, 1, 4, "i", false).unwrap(), (0, 2));
+    assert_eq!(all_to_all_axes(&[8, 4], 0, 1, 4, "i", true).unwrap(), (0, 1));
+    assert!(validate_ppermute_pairs(&[(0, 1), (1, 0)]).is_ok());
+    assert!(validate_ppermute_pairs(&[(0, 1), (0, 2)]).is_err());
 }
 
