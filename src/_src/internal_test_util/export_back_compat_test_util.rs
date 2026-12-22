@@ -38,6 +38,22 @@ pub struct CompatTestData {
     pub nr_devices: usize,
 }
 
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CompatSerializationFixture {
+    pub serialization_version: u32,
+    pub exported_serialized: Vec<u8>,
+}
+
+impl CompatSerializationFixture {
+    pub fn new(serialization_version: u32) -> Self {
+        Self {
+            serialization_version,
+            // The native serialized artifact is owned by the provider boundary.
+            exported_serialized: Vec::new(),
+        }
+    }
+}
+
 impl CompatTestData {
     pub fn validate(&self) -> Result<(), CoreIrError> {
         if self.testdata_version != CURRENT_TESTDATA_VERSION {

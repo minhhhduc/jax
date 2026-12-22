@@ -57,3 +57,7 @@ path = "ci/utilities/generate_invocation_id.rs"
 [[test]]
 name = "generate_invocation_id_test"
 path = "tests/ci/utilities/generate_invocation_id_test.rs"
+
+[[test]]
+name = "export_back_compat_annotation_serialization_batch_test"
+path = "tests/export_back_compat_annotation_serialization_batch_test.rs"
