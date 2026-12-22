@@ -5,6 +5,17 @@ pub struct JetOrder {
     pub order: usize,
 }
 
+/// Validates the source `jet` series shape before tracing the function.
+pub fn validate_series_lengths(lengths: &[usize]) -> Result<JetOrder, &'static str> {
+    let Some(&order) = lengths.first() else {
+        return Err("jet terms have inconsistent lengths for different arguments");
+    };
+    if lengths.iter().any(|&length| length != order) {
+        return Err("jet terms have inconsistent lengths for different arguments");
+    }
+    Ok(JetOrder { order })
+}
+
 /// Computes `x + y` for Taylor series `(primals, series)`.
 pub fn jet_add(x: (f64, &[f64]), y: (f64, &[f64])) -> (f64, Vec<f64>) {
     let series = x.1.iter().zip(y.1.iter()).map(|(a, b)| a + b).collect();

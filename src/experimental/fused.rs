@@ -47,4 +47,12 @@ impl FusedOptions {
     pub fn output_count(&self) -> usize {
         self.out_spaces.len()
     }
+
+    /// Validates the `out_spaces` parameter at the primitive boundary.
+    pub fn validate_for_outputs(&self, out_avals_len: usize) -> Result<Vec<String>, CoreIrError> {
+        self.validate().map_err(|message| {
+            CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+        })?;
+        fused_abstract_eval_spaces(out_avals_len, &self.out_spaces)
+    }
 }

@@ -1,5 +1,15 @@
 //! Port of `jax/experimental/thunky.py` (lazy thunk container).
 
+pub const THUNKY_EXPORTS: &[&str] = &[
+    "all_gather", "all_reduce", "all_to_all", "async_done", "async_start", "call_jax",
+    "collective_group", "collective_permute", "cond", "copy", "custom_call", "jit",
+    "memset", "memzero", "ptx_kernel", "reduce_scatter", "switch", "while_loop",
+];
+
+pub fn has_thunky_export(name: &str) -> bool {
+    THUNKY_EXPORTS.contains(&name)
+}
+
 pub struct Thunk<T> {
     pub value: Option<T>,
 }

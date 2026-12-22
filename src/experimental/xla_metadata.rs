@@ -5,6 +5,10 @@ use std::collections::BTreeMap;
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 pub use crate::_src::xla_metadata::*;
 
+pub const XLA_METADATA_EXPORTS: &[&str] = &[
+    "set_xla_metadata", "xla_metadata_call2", "xla_metadata_call", "fuse_limit", "must_fuse_call",
+];
+
 /// Scope the XLA fusion-boundary metadata used by the source `fuse_limit`.
 pub fn fuse_limit() -> XlaMetadataGuard {
     let mut updates = BTreeMap::new();

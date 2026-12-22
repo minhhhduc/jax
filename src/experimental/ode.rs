@@ -5,6 +5,7 @@ pub struct OdeOptions {
     pub rtol: f64,
     pub atol: f64,
     pub mxstep: usize,
+    pub hmax: f64,
 }
 
 impl Default for OdeOptions {
@@ -13,8 +14,31 @@ impl Default for OdeOptions {
             rtol: 1.4e-8,
             atol: 1.4e-8,
             mxstep: usize::MAX,
+            hmax: f64::INFINITY,
         }
     }
+}
+
+impl OdeOptions {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        if !self.rtol.is_finite() || self.rtol <= 0.0 {
+            return Err("rtol must be a positive finite number");
+        }
+        if !self.atol.is_finite() || self.atol <= 0.0 {
+            return Err("atol must be a positive finite number");
+        }
+        if self.mxstep == 0 || self.hmax <= 0.0 || self.hmax.is_nan() {
+            return Err("mxstep and hmax must be positive");
+        }
+        Ok(())
+    }
+}
+
+pub fn validate_time_grid(t_grid: &[f64]) -> Result<(), &'static str> {
+    if t_grid.windows(2).any(|pair| pair[1] <= pair[0]) {
+        return Err("t must be an array of strictly increasing times");
+    }
+    Ok(())
 }
 
 /// Integrates `dy/dt = f(y, t)` on `t_grid` using classic 4th-order Runge-Kutta.

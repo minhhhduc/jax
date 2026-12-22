@@ -2,6 +2,30 @@
 
 use crate::_src::distributed::current_state;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MultiHostContract {
+    pub is_source: Option<bool>,
+    pub tiled: bool,
+    pub barrier_name: String,
+    pub fail_message: String,
+}
+
+impl MultiHostContract {
+    pub fn new(
+        is_source: Option<bool>,
+        tiled: bool,
+        barrier_name: impl Into<String>,
+        fail_message: impl Into<String>,
+    ) -> Self {
+        Self {
+            is_source,
+            tiled,
+            barrier_name: barrier_name.into(),
+            fail_message: fail_message.into(),
+        }
+    }
+}
+
 /// Returns whether the current process is process 0.
 pub fn is_primary_process() -> bool {
     current_state().map_or(true, |s| s.process_id == 0)
