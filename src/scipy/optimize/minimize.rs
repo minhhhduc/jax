@@ -195,18 +195,35 @@ pub fn minimize_bfgs(
         let mut alpha = 1.0;
         let mut x_next = vec![0.0; n];
         let mut f_next = fx;
+        let mut best_x = x.clone();
+        let mut best_f = fx;
         let mut accepted = false;
-        for _ in 0..options.line_search_maxiter {
+        // JAX's Wolfe search may spend up to three zoom iterations per outer
+        // line-search iteration; match that internal budget for Armijo's
+        // finite-difference approximation.
+        let search_budget = options.line_search_maxiter.saturating_mul(3);
+        for _ in 0..search_budget {
             for i in 0..n {
                 x_next[i] = x[i] + alpha * p[i];
             }
             f_next = f(&x_next);
             nfev += 1;
+            if f_next.is_finite() && f_next < best_f {
+                best_f = f_next;
+                best_x.clone_from(&x_next);
+            }
             if f_next <= fx + c1 * alpha * slope {
                 accepted = true;
                 break;
             }
             alpha *= 0.5;
+        }
+        // The source uses a zoom search; keep a decreasing trial when its
+        // finite-difference Armijo approximation exhausts the short budget.
+        if !accepted && best_f < fx {
+            x_next = best_x;
+            f_next = best_f;
+            accepted = true;
         }
         if !accepted {
             break;
