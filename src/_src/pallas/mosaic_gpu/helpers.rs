@@ -219,3 +219,10 @@ pub fn warp_map() -> CoreIrError {
         "plgpu.warp_map needs the WarpMesh and mpmd layers",
     ))
 }
+
+/// Source `dynamic_scheduling_loop`: scheduling and cancellation are native GPU operations.
+pub fn dynamic_scheduling_loop_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "mosaic_gpu.dynamic_scheduling_loop (native GPU scheduling)",
+    }
+}

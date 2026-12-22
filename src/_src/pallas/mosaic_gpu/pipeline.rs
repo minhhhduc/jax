@@ -11,6 +11,44 @@ fn not_implemented(message: impl Into<String>) -> CoreIrError {
     ))
 }
 
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+/// Frontend checks performed by `emit_pipeline` before native lowering.
+pub fn validate_emit_pipeline(
+    grid: &[Option<usize>],
+    max_concurrent_steps: usize,
+    delay_release_levels: &[usize],
+    has_collective_axes: bool,
+) -> Result<(), CoreIrError> {
+    if grid.iter().any(|dim| *dim == Some(0)) {
+        return Err(value_error(format!(
+            "All elements in the grid must be strictly positive, but got grid={grid:?}"
+        )));
+    }
+    if has_collective_axes {
+        return Err(not_implemented(
+            "pl.BlockSpec with collective_axes= is not supported",
+        ));
+    }
+    if let Some(&delay) = delay_release_levels.iter().min()
+        && max_concurrent_steps <= delay
+    {
+        return Err(value_error(format!(
+            "max_concurrent_steps must be greater than all delay_release values, but max_concurrent_steps={max_concurrent_steps} and delay_release_levels={delay_release_levels:?}."
+        )));
+    }
+    Ok(())
+}
+
+/// The actual pipeline emitter is provided by the native Mosaic GPU backend.
+pub fn emit_pipeline_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "mosaic_gpu.emit_pipeline (native GPU lowering)",
+    }
+}
+
 /// Source `_get_block_size`.
 pub fn get_block_size(dim: BlockDim) -> Result<usize, CoreIrError> {
     match dim {
