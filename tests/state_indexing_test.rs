@@ -11,7 +11,9 @@ use jax::_src::core::{
 use jax::_src::indexing::{DimValue, Slice};
 use jax::_src::pretty_printer::OutputFormat;
 use jax::_src::pretty_printer::format_doc;
-use jax::_src::state::indexing::{DShapedArray, DimIndexerInput, IndexerValue, NDIndexer};
+use jax::_src::state::indexing::{
+    DShapedArray, DimIndexerInput, IndexerValue, NDIndexer, unpack_ndindexer,
+};
 use jax::_src::state::types::AbstractRef;
 
 fn dims(values: &[i64]) -> Vec<BigInt> {
@@ -208,6 +210,29 @@ fn indexer_shapes_follow_contiguity() {
     // A dynamic start with a static size keeps the output shape static.
     assert!(!dynamic.is_dynamic_size());
     assert_eq!(dynamic.get_indexer_shape_static().unwrap(), dims(&[2, 3]));
+}
+
+#[test]
+fn pallas_indexing_unpack_preserves_mixed_index_order() {
+    let indexer = NDIndexer::from_indices_shape(
+        &[
+            DimIndexerInput::Value(scalar(1)),
+            DimIndexerInput::Slice(PySliceSpec::new(
+                Some(BigInt::from(0)),
+                Some(BigInt::from(3)),
+                None,
+            )),
+            DimIndexerInput::Value(array_index(&[2])),
+        ],
+        &dims(&[4, 3, 5]),
+    )
+    .unwrap();
+
+    let (is_int, slices, ints) = unpack_ndindexer(&indexer);
+    assert_eq!(is_int, [true, false, true]);
+    assert_eq!(slices.len(), 1);
+    assert_eq!(ints.len(), 2);
+    assert_eq!(indexer.get_indexer_shape_static().unwrap(), dims(&[2, 3]));
 }
 
 #[test]
