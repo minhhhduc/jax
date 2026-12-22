@@ -243,5 +243,9 @@ name = "pallas_splash_attention_contract_batch_test"
 path = "tests/pallas_splash_attention_contract_batch_test.rs"
 
 [[test]]
+name = "pallas_tpu_megablox_contract_batch_test"
+path = "tests/pallas_tpu_megablox_contract_batch_test.rs"
+
+[[test]]
 name = "colocated_python_contract_batch_test"
 path = "tests/colocated_python_contract_batch_test.rs"

@@ -2,12 +2,222 @@
 //! (grouped matrix multiplication backed by `faer` via `linalg_adapter::matmul`).
 
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+use crate::_src::dtypes::DType;
 use crate::_src::linalg_adapter;
+
+use super::common;
 
 pub const KERNEL_NAME: &str = "gmm";
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+fn python_shape(shape: &[usize]) -> String {
+    match shape {
+        [] => "()".to_string(),
+        [one] => format!("({one},)"),
+        _ => format!(
+            "({})",
+            shape
+                .iter()
+                .map(usize::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
+/// Contract shared by the source `gmm` and `tgmm` entry points.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GmmContract {
+    pub lhs_shape: Vec<usize>,
+    pub rhs_shape: Vec<usize>,
+    pub m: usize,
+    pub k: usize,
+    pub n: usize,
+    pub num_groups: usize,
+    pub num_current_groups: usize,
+    pub input_dtype: DType,
+    pub preferred_element_type: DType,
+    pub tiling: (usize, usize, usize),
+    pub group_offset: usize,
+    pub transpose_rhs: bool,
+}
+
+/// Source `_validate_args`, kept independent of array storage and kernels.
+pub fn validate_args(
+    lhs_ndim: usize,
+    lhs_dtype: DType,
+    rhs_ndim: usize,
+    rhs_dtype: DType,
+    group_sizes_dtype: DType,
+    expected_rhs_dims: usize,
+    device_kind: &str,
+) -> Result<DType, CoreIrError> {
+    if lhs_ndim != 2 {
+        return Err(value_error(format!(
+            "Expected 2-tensor for 'lhs' but got {lhs_ndim}-tensor."
+        )));
+    }
+    common::assert_is_supported_dtype(lhs_dtype)?;
+    if rhs_ndim != expected_rhs_dims {
+        return Err(value_error(format!(
+            "Expected {expected_rhs_dims}-tensor for 'rhs' but got {rhs_ndim}-tensor."
+        )));
+    }
+    common::assert_is_supported_dtype(rhs_dtype)?;
+    if group_sizes_dtype != DType::Int32 {
+        return Err(value_error(format!(
+            "Expected 32-bit integer 'group_sizes' but got {group_sizes_dtype}."
+        )));
+    }
+    Ok(common::select_input_dtype(
+        lhs_dtype,
+        rhs_dtype,
+        common::supports_bfloat16_matmul_for_device(device_kind),
+    ))
+}
+
+/// Normalize the scalar `group_offset` accepted by source `gmm`.
+pub fn normalize_group_offset(shape: &[usize], value: usize) -> Result<usize, CoreIrError> {
+    if !shape.is_empty() {
+        return Err(value_error(format!(
+            "group_offset must be a ()-shaped array. Got: {}.",
+            python_shape(shape)
+        )));
+    }
+    Ok(value)
+}
+
+/// Resolve a fixed tile tuple, or reproduce the source no-tuned-tiling error.
+pub fn resolve_tiling(
+    tiling: Option<(usize, usize, usize)>,
+    m: usize,
+    k: usize,
+    n: usize,
+) -> Result<(usize, usize, usize), CoreIrError> {
+    let tiling = tiling.ok_or_else(|| {
+        value_error(format!(
+            "No tuned tiling found for (m, k, n) = ({m}, {k}, {n})"
+        ))
+    })?;
+    calculate_irregular_num_tiles(k, tiling.1)?;
+    calculate_irregular_num_tiles(n, tiling.2)?;
+    if tiling.0 == 0 {
+        return Err(value_error("tile size must be positive"));
+    }
+    Ok(tiling)
+}
+
+fn validate_existing_output(
+    preferred_element_type: DType,
+    existing_out_dtype: Option<DType>,
+) -> Result<(), CoreIrError> {
+    if let Some(existing) = existing_out_dtype {
+        if existing != preferred_element_type {
+            return Err(value_error(
+                "Existing output dtype must match preferred_element_type.",
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// Validate the frontend contract for source `gmm`; no Pallas kernel is run.
+pub fn validate_gmm_contract(
+    lhs_shape: &[usize],
+    lhs_dtype: DType,
+    rhs_shape: &[usize],
+    rhs_dtype: DType,
+    group_sizes_dtype: DType,
+    preferred_element_type: DType,
+    tiling: Option<(usize, usize, usize)>,
+    group_offset_shape: &[usize],
+    group_offset: usize,
+    existing_out_dtype: Option<DType>,
+    transpose_rhs: bool,
+    device_kind: &str,
+) -> Result<GmmContract, CoreIrError> {
+    let input_dtype = validate_args(
+        lhs_shape.len(),
+        lhs_dtype,
+        rhs_shape.len(),
+        rhs_dtype,
+        group_sizes_dtype,
+        3,
+        device_kind,
+    )?;
+    let tiling = resolve_tiling(
+        tiling,
+        *lhs_shape.first().unwrap_or(&0),
+        *lhs_shape.get(1).unwrap_or(&0),
+        if transpose_rhs {
+            *rhs_shape.get(1).unwrap_or(&0)
+        } else {
+            *rhs_shape.get(2).unwrap_or(&0)
+        },
+    )?;
+    let group_offset = normalize_group_offset(group_offset_shape, group_offset)?;
+    validate_existing_output(preferred_element_type, existing_out_dtype)?;
+    Ok(GmmContract {
+        lhs_shape: lhs_shape.to_vec(),
+        rhs_shape: rhs_shape.to_vec(),
+        m: lhs_shape[0],
+        k: lhs_shape[1],
+        n: if transpose_rhs { rhs_shape[1] } else { rhs_shape[2] },
+        num_groups: rhs_shape[0],
+        num_current_groups: rhs_shape[0],
+        input_dtype,
+        preferred_element_type,
+        tiling,
+        group_offset,
+        transpose_rhs,
+    })
+}
+
+/// Validate the frontend contract for source `tgmm`; no Pallas kernel is run.
+pub fn validate_tgmm_contract(
+    lhs_shape: &[usize],
+    lhs_dtype: DType,
+    rhs_shape: &[usize],
+    rhs_dtype: DType,
+    group_sizes_len: usize,
+    group_sizes_dtype: DType,
+    preferred_element_type: DType,
+    tiling: Option<(usize, usize, usize)>,
+    group_offset_shape: &[usize],
+    group_offset: usize,
+    num_actual_groups: Option<usize>,
+    existing_out_dtype: Option<DType>,
+    device_kind: &str,
+) -> Result<GmmContract, CoreIrError> {
+    let input_dtype = validate_args(
+        lhs_shape.len(),
+        lhs_dtype,
+        rhs_shape.len(),
+        rhs_dtype,
+        group_sizes_dtype,
+        2,
+        device_kind,
+    )?;
+    let tiling = resolve_tiling(tiling, lhs_shape[1], lhs_shape[0], rhs_shape[1])?;
+    let group_offset = normalize_group_offset(group_offset_shape, group_offset)?;
+    validate_existing_output(preferred_element_type, existing_out_dtype)?;
+    Ok(GmmContract {
+        lhs_shape: lhs_shape.to_vec(),
+        rhs_shape: rhs_shape.to_vec(),
+        m: lhs_shape[1],
+        k: lhs_shape[0],
+        n: rhs_shape[1],
+        num_groups: group_sizes_len,
+        num_current_groups: num_actual_groups.unwrap_or(group_sizes_len),
+        input_dtype,
+        preferred_element_type,
+        tiling,
+        group_offset,
+        transpose_rhs: false,
+    })
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -200,6 +410,25 @@ pub fn store_mask(
             vec![valid; tn]
         })
         .collect())
+}
+
+/// Source `_zero_uninitialized_memory` row mask for an output descriptor.
+pub fn zero_uninitialized_mask(
+    group_offsets: &[usize],
+    start_group: usize,
+    num_nonzero_groups: usize,
+    out_rows: usize,
+) -> Result<Vec<bool>, CoreIrError> {
+    let end_group = start_group
+        .checked_add(num_nonzero_groups)
+        .ok_or_else(|| value_error("GMM group range overflows usize"))?;
+    let start = *group_offsets
+        .get(start_group)
+        .ok_or_else(|| value_error("GMM start group is out of range"))?;
+    let end = *group_offsets
+        .get(end_group)
+        .ok_or_else(|| value_error("GMM end group is out of range"))?;
+    Ok((0..out_rows).map(|row| row >= start && row < end).collect())
 }
 
 /// Grouped matrix multiplication: multiplies consecutive row groups of `lhs` (`m x k`)
