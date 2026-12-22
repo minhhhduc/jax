@@ -21,6 +21,8 @@ fn wheel_build_and_metadata_contracts_match_source() {
     let versions = parse_wheel_metadata::parse_expected_wheel_versions(&root).unwrap();
     assert_eq!(versions.get("jax"), Some(&"0.12.1".to_owned()));
     assert_eq!(parse_wheel_metadata::render(&parse_wheel_metadata::Options { wheel_dir: root.clone(), pretty: false }).unwrap(), r#"{"jax":"0.12.1","jax-cuda12-plugin":"0.12.1","jaxlib":"0.12.1"}"#);
+    fs::write(root.join("jax--py3-none-any.whl"), "wheel").unwrap();
+    assert!(parse_wheel_metadata::parse_expected_wheel_versions(&root).is_err());
 
     let metadata = setup::setup_metadata("0.12.1", "0.12.1", false);
     assert_eq!(metadata.name, "jax");

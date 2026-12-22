@@ -42,6 +42,9 @@ pub fn parse_expected_wheel_versions(wheel_dir: &Path) -> Result<BTreeMap<String
         let Some(version) = extract_wheel_version(&name) else {
             return Err(format!("Could not extract a wheel version from {name}"));
         };
+        if version.is_empty() {
+            return Err(format!("Could not extract a wheel version from {name}"));
+        }
         if let Some(previous) = versions.get(&package).filter(|previous| previous.as_str() != version) {
             return Err(format!("Found conflicting versions for package {package}: {previous} vs {version}"));
         }
@@ -84,8 +87,12 @@ pub fn render(options: &Options) -> Result<String, String> {
 
 #[cfg(not(test))]
 fn main() {
-    match parse_args(std::env::args().skip(1)).and_then(|options| render(&options)) {
-        Ok(json) => println!("{json}"),
+    let options = match parse_args(std::env::args().skip(1)) {
+        Ok(options) => options,
         Err(error) => { eprintln!("{error}"); std::process::exit(2); }
+    };
+    match render(&options) {
+        Ok(json) => println!("{json}"),
+        Err(error) => { eprintln!("{error}"); std::process::exit(1); }
     }
 }
