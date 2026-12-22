@@ -1,15 +1,19 @@
 use jax::tools::{
     evaluate_sampler_bias::{
-        has_evaluate_sampler_bias_export, parse_extra_kwargs, parse_value_string, ParsedValue,
+        EvaluationResult, QuantileResult, evaluate_bias, format_table_output,
+        get_scipy_distribution, has_evaluate_sampler_bias_export, parse_extra_kwargs,
+        parse_value_string, ParsedValue,
     },
     jax_to_ir::{
         has_jax_to_ir_export, parse_ir_format, parse_shape_str, validate_input_constants,
         validate_output_destinations, IrFormat,
     },
     pgo_nsys_converter::{
-        has_pgo_nsys_converter_export, parse_kernel_name, report_name, PgoConverterOptions,
+        format_cost_lines, has_pgo_nsys_converter_export, parse_kernel_name, report_name,
+        PgoConverterOptions,
     },
 };
+use indexmap::IndexMap;
 
 #[test]
 fn sampler_bias_parser_contract_matches_source_tests() {
@@ -57,4 +61,42 @@ fn pgo_converter_contract_selects_report_and_extracts_kernel() {
     );
     assert_eq!(parse_kernel_name("unrelated"), None);
     assert!(has_pgo_nsys_converter_export("report_name"));
+}
+
+#[test]
+fn tools_frontend_descriptors_validate_before_native_boundaries() {
+    let kwargs = IndexMap::new();
+    let distribution = get_scipy_distribution("poisson", &kwargs).unwrap();
+    assert!(distribution.discrete);
+    assert!(evaluate_bias("poisson", &kwargs, 0, 0, "int32", &[0.5]).is_err());
+    assert!(evaluate_bias("poisson", &kwargs, 10, 0, "int32", &[1.5]).is_err());
+    assert!(evaluate_bias("poisson", &kwargs, 10, 0, "int32", &[0.5]).is_err());
+
+    let result = EvaluationResult {
+        sampler_name: "poisson".into(),
+        kwargs,
+        num_samples: 10,
+        seed: 0,
+        dtype: "int32".into(),
+        quantiles: vec![0.5],
+        results: vec![QuantileResult {
+            quantile: 0.5,
+            empirical: 1.0,
+            analytical: 1.0,
+            abs_error: 0.0,
+            rel_error: 0.0,
+            std_error: 0.1,
+            z_score: 0.0,
+        }],
+        max_abs_error: 0.0,
+        max_rel_error: 0.0,
+        max_z_score: 0.0,
+    };
+    assert!(format_table_output(&result).contains("Sampler Bias Evaluation: jax.random.poisson"));
+
+    let entries = vec![
+        jax::tools::pgo_nsys_converter::KernelProfileEntry { name: "gemm".into(), duration_ns: 100 },
+        jax::tools::pgo_nsys_converter::KernelProfileEntry { name: "gemm".into(), duration_ns: 50 },
+    ];
+    assert!(format_cost_lines(&entries).contains("cost_us: 0.1"));
 }
