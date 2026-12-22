@@ -126,3 +126,73 @@ fn optional_plugin_frontends_preserve_paths_metadata_and_version_checks() {
     assert_eq!(issue.len(), 1);
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn plugin_setup_contracts_preserve_source_metadata_and_dependency_order() {
+    assert_eq!(
+        jax::jax_plugins::cuda::setup::entry_point("12"),
+        "xla_cuda12 = jax_plugins.xla_cuda12"
+    );
+    assert_eq!(
+        jax::jax_plugins::rocm::setup::entry_point("7"),
+        "xla_rocm7 = jax_plugins.xla_rocm7"
+    );
+    assert_eq!(
+        jax::jax_plugins::oneapi::setup::ENTRY_POINT,
+        "xla_oneapi = jax_plugins.xla_oneapi"
+    );
+    assert_eq!(
+        jax::jax_plugins::cuda::plugin_setup::cuda_extra_requirements(
+            "13",
+            "-cu13",
+            &[("cublas", "==1"), ("cudnn", "==2")],
+        )
+        .last()
+        .map(String::as_str),
+        Some("nvidia-nvvm")
+    );
+    assert!(jax::jax_plugins::oneapi::plugin_setup::runtime_requirements()
+        .iter()
+        .any(|requirement| requirement == "mkl==2025.1.0"));
+    assert_eq!(
+        jax::jax_plugins::oneapi::plugin_setup::install_requires("0.12.1"),
+        "jax-oneapi-pjrt==0.12.1"
+    );
+    assert_eq!(
+        jax::jax_plugins::rocm::plugin_setup::install_requires(7, "0.12.1"),
+        "jax-rocm7-pjrt==0.12.1"
+    );
+    assert!(jax::jax_plugins::rocm::plugin_setup::extra_requirements(7)
+        .iter()
+        .any(|requirement| requirement == "rocm[device-gfx950]>=7.14,<8"));
+}
+
+#[test]
+fn cuda_validation_contract_preserves_alias_and_skip_policy() {
+    assert!(jax::jax_plugins::cuda::should_validate_cuda(None, false));
+    assert!(!jax::jax_plugins::cuda::should_validate_cuda(Some("cpu"), false));
+    assert!(jax::jax_plugins::cuda::should_validate_cuda(Some("gpu"), false));
+    assert!(!jax::jax_plugins::cuda::should_validate_cuda(Some("cuda"), true));
+    assert_eq!(jax::jax_plugins::cuda::_load_nvidia_libraries().len(), 18);
+}
+
+#[test]
+fn cuda_version_issue_contract_preserves_source_error_metadata() {
+    let issues = jax::jax_plugins::cuda::_check_cuda_versions(
+        &[jax::jax_plugins::cuda::CudaVersionComponent {
+            name: "cuBLAS".to_owned(),
+            runtime_version: Some(1200),
+            build_version: 120900,
+            scale_for_comparison: 100,
+            minimum_supported: None,
+        }],
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(issues[0].minimum_supported, Some(1209));
+    assert!(!issues[0].passed);
+    assert!(issues[0]
+        .message
+        .contains("The local installation version must be no lower than 1209."));
+}

@@ -27,3 +27,19 @@ pub const GFX_TARGETS: &[&str] = &[
 pub fn description(version: &str) -> String {
     format!("JAX Plugin for AMD GPUs (ROCm:{version})")
 }
+
+pub fn extra_requirements(rocm_version: u32) -> Vec<String> {
+    let requirement = rocm_requirement(rocm_version);
+    std::iter::once(format!("rocm[libraries]{requirement}"))
+        .chain(std::iter::once(format!("rocm[device-all]{requirement}")))
+        .chain(
+            GFX_TARGETS
+                .iter()
+                .map(|target| format!("rocm[device-{target}]{requirement}")),
+        )
+        .collect()
+}
+
+pub fn install_requires(rocm_version: u32, version: &str) -> String {
+    format!("jax-rocm{rocm_version}-pjrt=={version}")
+}
