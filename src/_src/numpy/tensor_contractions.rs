@@ -36,7 +36,10 @@ pub fn validate_tensordot_axes(
 
 pub fn validate_matmul_shapes(a_shape: &[usize], b_shape: &[usize]) -> Result<(), CoreIrError> {
     if a_shape.len() != 2 || b_shape.len() != 2 {
-        return Err(shape_error("matmul requires 2-D operands"));
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "jnp.matmul with batched operands requires the untranslated N-D contraction path",
+        )));
     }
     if a_shape[1] != b_shape[0] {
         return Err(shape_error(format!(
