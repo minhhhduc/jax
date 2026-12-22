@@ -54,7 +54,10 @@ impl CallbackSpec {
         if method.is_some_and(|value| !ALLOWED.contains(&value)) {
             return Err(CoreIrError::Source(SourceError::new(
                 SourceErrorClass::ValueError,
-                format!("vmap_method must be one of {ALLOWED:?}, but got: {method:?}"),
+                format!(
+                    "vmap_method must be on of the allowed methods ['sequential', 'sequential_unrolled', 'expand_dims', 'broadcast_all', 'legacy_vectorized', None], but got: {}",
+                    method.unwrap_or("None")
+                ),
             )));
         }
         Ok(())
@@ -74,12 +77,54 @@ pub struct CallbackDescriptor {
 
 impl CallbackDescriptor {
     pub fn invoke(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
-        (self.callback)(args)
+        let values = (self.callback)(args)?;
+        if values.len() != self.result_shape_dtypes.len() {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::RuntimeError,
+                format!(
+                    "Mismatched number of outputs from callback. Expected: {}, Actual: {}",
+                    self.result_shape_dtypes.len(),
+                    values.len()
+                ),
+            )));
+        }
+        Ok(values)
     }
 
     pub fn result_shape_dtypes(&self) -> &[ShapeDtypeStruct] {
         &self.result_shape_dtypes
     }
+}
+
+fn callback_value_error(message: &'static str) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+pub fn pure_callback_jvp_error() -> CoreIrError {
+    callback_value_error(
+        "Pure callbacks do not support JVP. Please use `jax.custom_jvp` to use callbacks while taking gradients.",
+    )
+}
+
+pub fn pure_callback_transpose_error() -> CoreIrError {
+    callback_value_error(
+        "Pure callbacks do not support transpose. Please use `jax.custom_vjp` to use callbacks while taking gradients.",
+    )
+}
+
+pub fn io_callback_jvp_error() -> CoreIrError {
+    callback_value_error("IO callbacks do not support JVP.")
+}
+
+pub fn io_callback_transpose_error() -> CoreIrError {
+    callback_value_error("IO callbacks do not support transpose.")
+}
+
+pub fn validate_io_callback_vmap(ordered: bool) -> Result<(), CoreIrError> {
+    if ordered {
+        return Err(callback_value_error("Cannot `vmap` ordered IO callback."));
+    }
+    Ok(())
 }
 
 pub fn pure_callback(
