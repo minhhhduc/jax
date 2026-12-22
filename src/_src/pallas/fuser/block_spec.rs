@@ -119,6 +119,20 @@ pub fn get_fusion_values_boundary() -> CoreIrError {
     }
 }
 
+/// Boundary for state discharge while extracting input fusion values.
+pub fn get_stateful_input_fusion_values_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "pallas.fuser.get_stateful_input_fusion_values (jaxpr tracing)",
+    }
+}
+
+/// Boundary for state discharge and output alias extraction.
+pub fn get_stateful_output_fusion_values_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "pallas.fuser.get_stateful_output_fusion_values (jaxpr tracing)",
+    }
+}
+
 /// Primitives considered stateful during block-spec propagation.
 pub const STATEFUL_PRIMITIVES: [&str; 1] = ["dynamic_update_slice"];
 
@@ -277,4 +291,12 @@ pub fn push_pull_block_spec() -> CoreIrError {
 
 pub fn get_fusion_values() -> CoreIrError {
     get_fusion_values_boundary()
+}
+
+pub fn get_stateful_input_fusion_values() -> CoreIrError {
+    get_stateful_input_fusion_values_boundary()
+}
+
+pub fn get_stateful_output_fusion_values() -> CoreIrError {
+    get_stateful_output_fusion_values_boundary()
 }

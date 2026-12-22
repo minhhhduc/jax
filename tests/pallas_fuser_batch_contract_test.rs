@@ -2,9 +2,10 @@ use jax::_src::core::{AbstractValueRef, CoreIrError, ShapedArray, SourceErrorCla
 use jax::_src::dtypes::DType;
 use jax::_src::pallas::fuser::{
     block_spec::{
-        RuleKind, get_fusion_values, pull_block_spec, push_block_spec, push_pull_block_spec,
-        register_eval_rule, register_pull_block_spec_rule, register_push_block_spec_rule,
-        register_usage_rule,
+        RuleKind, get_fusion_values, get_stateful_input_fusion_values,
+        get_stateful_output_fusion_values, pull_block_spec, push_block_spec,
+        push_pull_block_spec, register_eval_rule, register_pull_block_spec_rule,
+        register_push_block_spec_rule, register_usage_rule,
     },
     custom_fusion_lib::custom_fusion,
     discharge_state,
@@ -90,6 +91,8 @@ fn fuser_tracing_and_native_entrypoints_do_not_emulate_execution() {
         push_block_spec(),
         push_pull_block_spec(),
         get_fusion_values(),
+        get_stateful_input_fusion_values(),
+        get_stateful_output_fusion_values(),
         make_jaxpr(),
         discharge_state(),
         construct_input_fusion(),
@@ -100,5 +103,22 @@ fn fuser_tracing_and_native_entrypoints_do_not_emulate_execution() {
             error,
             CoreIrError::UnsupportedProvider { .. } | CoreIrError::Source(_)
         ));
+    }
+}
+
+#[test]
+fn stateful_fuser_exports_are_unique_and_explicit() {
+    for name in [
+        "get_stateful_input_fusion_values",
+        "get_stateful_output_fusion_values",
+    ] {
+        assert!(jax::pallas::fuser::has_fuser_export(name));
+        assert_eq!(
+            jax::pallas::fuser::FUSER_PUBLIC_EXPORTS
+                .iter()
+                .filter(|export| **export == name)
+                .count(),
+            1
+        );
     }
 }
