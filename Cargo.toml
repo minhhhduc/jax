@@ -93,3 +93,7 @@ path = "tests/export_back_compat_tpu_fixture_batch_test.rs"
 [[test]]
 name = "export_back_compat_stablehlo_dynamic_batch_test"
 path = "tests/export_back_compat_stablehlo_dynamic_batch_test.rs"
+
+[[test]]
+name = "export_back_compat_residual_fixture_batch_test"
+path = "tests/export_back_compat_residual_fixture_batch_test.rs"
