@@ -95,7 +95,10 @@ impl From<HarnessValue> for ArgDescriptor {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum HarnessError {
     InvalidDynamicArgumentCount { expected: usize, actual: usize },
-    NoMatchingHarness { needle: String },
+    NoMatchingHarness {
+        needle: String,
+        names: Vec<String>,
+    },
     UnsupportedProvider { operation: &'static str },
 }
 
@@ -105,8 +108,12 @@ impl fmt::Display for HarnessError {
             Self::InvalidDynamicArgumentCount { expected, actual } => {
                 write!(f, "expected {expected} dynamic arguments, got {actual}")
             }
-            Self::NoMatchingHarness { needle } => {
-                write!(f, "Cannot find test case with name containing {needle}.")
+            Self::NoMatchingHarness { needle, names } => {
+                write!(f, "Cannot find test case with name containing {needle}.Names are:")?;
+                for name in names {
+                    write!(f, "{name}")?;
+                }
+                Ok(())
             }
             Self::UnsupportedProvider { operation } => {
                 write!(f, "native provider required for {operation}")
@@ -189,6 +196,87 @@ pub struct Harness {
     pub params: BTreeMap<String, String>,
 }
 
+/// Source `define`'s frontend payload. Callable execution and RNG creation
+/// remain provider work, but their names, argument order, and metadata are
+/// retained for native-boundary consumers.
+#[derive(Clone, Debug, PartialEq)]
+pub struct HarnessContract {
+    pub factory_name: String,
+    pub group_name: Option<String>,
+    pub name: String,
+    pub callable_name: String,
+    pub arg_descriptors: Vec<ArgDescriptor>,
+    pub dtype: DType,
+    pub rng_factory: String,
+    pub jax_unimplemented: Vec<Limitation>,
+    pub params: BTreeMap<String, String>,
+}
+
+impl HarnessContract {
+    pub fn new(
+        factory_name: impl Into<String>,
+        group_name: Option<impl Into<String>>,
+        name: impl Into<String>,
+        callable_name: impl Into<String>,
+        arg_descriptors: impl Into<Vec<ArgDescriptor>>,
+        dtype: impl Into<String>,
+    ) -> Self {
+        let factory_name = factory_name.into();
+        let mut params = BTreeMap::new();
+        params.insert("factory".to_owned(), factory_name.clone());
+        Self {
+            factory_name,
+            group_name: group_name.map(Into::into),
+            name: name.into(),
+            callable_name: callable_name.into(),
+            arg_descriptors: arg_descriptors.into(),
+            dtype: dtype.into(),
+            rng_factory: "rand_default".to_owned(),
+            jax_unimplemented: Vec::new(),
+            params,
+        }
+    }
+
+    pub fn with_rng_factory(mut self, name: impl Into<String>) -> Self {
+        self.rng_factory = name.into();
+        self
+    }
+
+    pub fn with_limitation(mut self, limitation: Limitation) -> Self {
+        self.jax_unimplemented.push(limitation);
+        self
+    }
+
+    pub fn with_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
+        self.params.insert(key.into(), value.into());
+        self
+    }
+
+    pub fn build(self) -> Harness {
+        let group_name = self.group_name.unwrap_or_default();
+        let mut harness = if group_name.is_empty() {
+            Harness::new_without_group(
+                self.name,
+                self.callable_name,
+                self.arg_descriptors,
+                self.dtype,
+            )
+        } else {
+            Harness::new(
+                group_name,
+                self.name,
+                self.callable_name,
+                self.arg_descriptors,
+                self.dtype,
+            )
+        };
+        harness.rng_factory = self.rng_factory;
+        harness.jax_unimplemented = self.jax_unimplemented;
+        harness.params = self.params;
+        harness
+    }
+}
+
 impl Harness {
     pub fn new(
         group_name: impl Into<String>,
@@ -241,6 +329,11 @@ impl Harness {
 
     pub fn with_param(mut self, key: impl Into<String>, value: impl Into<String>) -> Self {
         self.params.insert(key.into(), value.into());
+        self
+    }
+
+    pub fn with_rng_factory(mut self, name: impl Into<String>) -> Self {
+        self.rng_factory = name.into();
         self
     }
 
@@ -388,6 +481,15 @@ pub fn define(
     harness
 }
 
+pub fn define_contract(contract: HarnessContract) -> Harness {
+    let harness = contract.build();
+    registry()
+        .lock()
+        .expect("harness registry poisoned")
+        .push(harness.clone());
+    harness
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct ParameterizedCase {
     pub testcase_name: String,
@@ -410,13 +512,14 @@ pub fn parameterized(
         .map(|harness| ParameterizedCase {
             testcase_name: needle
                 .as_ref()
-                .map_or_else(String::new, |_| harness.fullname.clone()),
+                .map_or_else(|| harness.fullname.clone(), |_| String::new()),
             harness: harness.clone(),
         })
         .collect();
     if needle.is_some() && cases.is_empty() {
         return Err(HarnessError::NoMatchingHarness {
             needle: needle.unwrap(),
+            names: harnesses.iter().map(|harness| harness.fullname.clone()).collect(),
         });
     }
     Ok(cases)
@@ -520,7 +623,14 @@ pub fn wrap_and_split() -> Result<Vec<u32>, HarnessError> {
 }
 
 fn placeholder_factory(helper: &'static str, name: impl Into<String>) -> Harness {
-    Harness::new(helper, name, helper, Vec::<ArgDescriptor>::new(), "opaque")
+    define_contract(HarnessContract::new(
+        helper,
+        Some(helper),
+        name,
+        helper,
+        Vec::<ArgDescriptor>::new(),
+        "opaque",
+    ))
 }
 
 macro_rules! harness_factory {
