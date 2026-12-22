@@ -99,6 +99,18 @@ name = "build_rocm_tools_contract_batch_test"
 path = "tests/build_rocm_tools_contract_batch_test.rs"
 
 [[bin]]
+name = "dev_build_rocm"
+path = "build/rocm/dev_build_rocm.rs"
+
+[[bin]]
+name = "run_single_gpu"
+path = "build/rocm/run_single_gpu.rs"
+
+[[test]]
+name = "rocm_runtime_contract_batch_test"
+path = "tests/rocm_runtime_contract_batch_test.rs"
+
+[[bin]]
 name = "generate_invocation_id"
 path = "ci/utilities/generate_invocation_id.rs"
 
