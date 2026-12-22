@@ -1,13 +1,15 @@
 use jax::_src::core::{CoreIrError, SourceError};
 use jax::_src::pallas::mosaic::interpret::{
     interpret_pallas_call::{
-        DMA, DmaState, MemoryAccess, PallasCallContract, current_tpu_interpret_mode,
-        force_tpu_interpret_mode, get, get_barrier_semaphore, ordering_barrier,
-        reset_tpu_interpret_mode_state, set_tpu_interpret_mode,
+        DMA, DmaRequest, DmaState, MemoryAccess, PallasCallContract, SemaphoreRequest,
+        current_tpu_interpret_mode, dma_start, dma_wait, force_tpu_interpret_mode, get,
+        get_barrier_semaphore, ordering_barrier, reset_tpu_interpret_mode_state,
+        semaphore_signal, semaphore_wait, set_tpu_interpret_mode, store, swap,
     },
-    params::InterpretParams,
+    params::{InterpretParams, SharedInterpretParams},
     shared_memory::{Buffer, Semaphore, SharedMemory},
-    utils::RangeEntry,
+    utils::{RangeEntry, TpuLoggingInfo, clip_range_to_shape, get_indices, get_next_indices,
+        is_range_out_of_bounds_for_shape},
     vector_clock::NpVectorClock,
 };
 
@@ -114,4 +116,103 @@ fn interpret_state_descriptors_and_native_boundaries_are_explicit() {
     assert_eq!(dma.data_size().unwrap(), 16);
     assert_eq!(dma.src_global_core_id(), 1);
     assert_eq!(dma.dst_global_core_id(), 2);
+}
+
+#[test]
+fn interpret_params_ranges_and_logging_match_source_contracts() {
+    let params = SharedInterpretParams::default();
+    assert_eq!(params.get_vector_clock_size(2).unwrap(), 4);
+    let mut invalid = params.clone();
+    invalid.num_cores_or_threads = 0;
+    assert!(invalid.validate().is_err());
+    invalid.num_cores_or_threads = 2;
+    invalid.vector_clock_size = Some(4);
+    assert!(invalid.get_vector_clock_size(2).is_err());
+    assert_eq!(InterpretParams::default().num_cores_per_device(), 1);
+
+    let range = [RangeEntry::Slice {
+        start: 1,
+        stop: 5,
+        step: None,
+    }];
+    assert!(is_range_out_of_bounds_for_shape(&range, &[4]));
+    assert_eq!(
+        clip_range_to_shape(&range, &[4]),
+        Some(vec![RangeEntry::Slice {
+            start: 1,
+            stop: 4,
+            step: None,
+        }])
+    );
+    assert_eq!(get_indices(&[2, 3], 4).unwrap(), vec![1, 1]);
+    assert_eq!(get_next_indices(&[2, 3], &[1, 2]), vec![0, 0]);
+
+    let info = TpuLoggingInfo {
+        device_id: 1,
+        local_core_id: 2,
+    };
+    assert_eq!(
+        info.format(" first \n second ", Some("trace")),
+        "Device 1, core 2: trace -- first\nDevice 1, core 2: trace -- second"
+    );
+}
+
+#[test]
+fn interpret_dma_and_semaphore_callbacks_remain_provider_boundaries() {
+    let access = MemoryAccess {
+        device_id: 0,
+        local_core_id: 0,
+        memory_space: 0,
+        buffer_id: 1,
+        transforms: Vec::new(),
+    };
+    let request = DmaRequest {
+        source: access.clone(),
+        destination: access.clone(),
+        dst_sem_id: 2,
+        src_sem_id: None,
+    };
+    assert!(matches!(
+        dma_start(0, &request),
+        Err(CoreIrError::UnsupportedProvider { .. })
+    ));
+    assert!(matches!(
+        dma_wait(0, 0, 0, 2, 16),
+        Err(CoreIrError::UnsupportedProvider { .. })
+    ));
+    let semaphore = SemaphoreRequest {
+        device_id: 0,
+        local_core_id: 0,
+        sem_id: 2,
+        value: 1,
+        target_device_id: None,
+        target_local_core_id: None,
+    };
+    assert!(matches!(
+        semaphore_signal(0, &semaphore),
+        Err(CoreIrError::UnsupportedProvider { .. })
+    ));
+    assert!(matches!(
+        semaphore_wait(0, &semaphore),
+        Err(CoreIrError::UnsupportedProvider { .. })
+    ));
+    assert!(matches!(
+        store(0, &access, &jax::_src::pallas::mosaic::interpret::interpret_pallas_call::MemoryValueDescriptor {
+            shape: vec![1],
+            dtype: "f32".to_owned(),
+        }),
+        Err(CoreIrError::UnsupportedProvider { .. })
+    ));
+    assert!(matches!(
+        swap(
+            0,
+            &access,
+            &jax::_src::pallas::mosaic::interpret::interpret_pallas_call::MemoryValueDescriptor {
+                shape: vec![1],
+                dtype: "f32".to_owned(),
+            },
+            None,
+        ),
+        Err(CoreIrError::UnsupportedProvider { .. })
+    ));
 }
