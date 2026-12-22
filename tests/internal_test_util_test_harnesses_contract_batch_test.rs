@@ -1,7 +1,7 @@
 use jax::_src::internal_test_util::test_harnesses::{
-    _can_bitcast, _get_max_identity, _get_min_identity, HARNESS_FACTORY_NAMES, Harness,
-    HarnessError, HarnessValue, Limitation, RandArg, StaticArg, dtypes_to_str, parameterized,
-    wrap_and_split,
+    _can_bitcast, _get_max_identity, _get_min_identity, define_contract, dtypes_to_str,
+    parameterized, wrap_and_split, ArgDescriptor, Harness, HarnessContract, HarnessError,
+    HarnessValue, Limitation, RandArg, StaticArg, HARNESS_FACTORY_NAMES,
 };
 
 #[test]
@@ -72,6 +72,15 @@ fn harness_parameterization_keeps_factory_names_and_native_boundary() {
     )
     .unwrap();
     assert_eq!(cases.len(), 1);
+    assert_eq!(cases[0].testcase_name, "conv_dtype");
+    let filtered = parameterized(
+        [cases[0].harness.clone()],
+        "cpu",
+        Some("conv_dtype"),
+        false,
+    )
+    .unwrap();
+    assert_eq!(filtered[0].testcase_name, "");
     assert!(matches!(
         wrap_and_split(),
         Err(HarnessError::UnsupportedProvider { .. })
@@ -88,4 +97,51 @@ fn harness_without_group_preserves_source_testcase_name_contract() {
     );
     assert_eq!(harness.fullname, "shape__2__3_");
     assert_eq!(harness.to_string(), "shape__2__3_");
+}
+
+#[test]
+fn harness_contract_retains_factory_metadata_and_argument_order() {
+    let harness = define_contract(
+        HarnessContract::new(
+            "_make_reshape_harness",
+            Some("reshape"),
+            "shape=(2,3)",
+            "lax.reshape",
+            vec![
+                RandArg::new([2, 3], "float32").into(),
+                StaticArg::new(HarnessValue::Shape(vec![3, 2])).into(),
+            ],
+            "float32",
+        )
+        .with_rng_factory("rand_default")
+        .with_param("new_sizes", "(3, 2)")
+        .with_limitation(Limitation::all("provider")),
+    );
+
+    assert_eq!(harness.params["factory"], "_make_reshape_harness");
+    assert_eq!(harness.params["new_sizes"], "(3, 2)");
+    assert_eq!(harness.rng_factory, "rand_default");
+    assert_eq!(harness.callable_name, "lax.reshape");
+    assert!(matches!(
+        harness.arg_descriptors[1],
+        ArgDescriptor::Static(StaticArg {
+            value: HarnessValue::Shape(_)
+        })
+    ));
+    assert_eq!(harness.jax_unimplemented.len(), 1);
+}
+
+#[test]
+fn parameterized_missing_filter_reports_source_case_names() {
+    let error = parameterized(
+        [Harness::new("lax", "reshape", "lax.reshape", Vec::new(), "float32")],
+        "cpu",
+        Some("missing"),
+        false,
+    )
+    .unwrap_err();
+    assert_eq!(
+        error.to_string(),
+        "Cannot find test case with name containing missing.Names are:lax_reshape"
+    );
 }
