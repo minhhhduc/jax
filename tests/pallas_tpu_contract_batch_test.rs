@@ -1,6 +1,6 @@
 use jax::_src::dtypes::DType;
 use jax::experimental::pallas::ops::tpu::{
-    all_gather::{get_neighbor, validate_all_gather_contract},
+    all_gather::{all_gather_ring, get_neighbor, validate_all_gather_contract},
     example_kernel::double,
     flash_attention::{below_or_on_diag, build_flash_attention_contract},
     matmul::{validate_matmul_contract, MatmulContract},
@@ -19,6 +19,11 @@ fn tpu_collective_and_example_contracts() {
     assert_eq!(get_neighbor(0, 4, "left").unwrap(), 3);
     assert_eq!(get_neighbor(3, 4, "right").unwrap(), 0);
     assert_eq!(double(&[1.5, -2.0]), vec![3.0, -4.0]);
+    let gathered = all_gather_ring(&[vec![1.0, 2.0], vec![3.0, 4.0]]).unwrap();
+    assert_eq!(gathered, vec![vec![1.0, 2.0, 3.0, 4.0], vec![1.0, 2.0, 3.0, 4.0]]);
+    assert!(all_gather_ring(&[vec![1.0], vec![2.0, 3.0]]).is_err());
+    assert!(get_neighbor(4, 4, "left").is_err());
+    assert!(get_neighbor(0, 4, "bad").is_err());
 }
 
 #[test]

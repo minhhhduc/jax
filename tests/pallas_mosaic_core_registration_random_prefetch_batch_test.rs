@@ -25,7 +25,10 @@ use jax::_src::pallas::mosaic::{
         validate_pack_elementwise, validate_request_p_state, validate_stochastic_round,
         validate_trace_value, validate_unpack_elementwise,
     },
-    random::{TPU_KEY_SHAPE, stateful_bits, validate_pallas_key_shape},
+    random::{
+        TPU_KEY_SHAPE, fold_in, seed_func, stateful_bits, validate_bit_width,
+        validate_pallas_key_shape, validate_sample_block_shapes,
+    },
     sc_core::{ScalarSubcoreMesh, VectorSubcoreMesh},
     sc_lowering::{lowering_boundary as sc_lowering_boundary, validate_aval_is_supported},
     sc_primitives::validate_fetch_and_add,
@@ -107,8 +110,14 @@ fn registration_resolves_aliases_and_source_constraints() {
 #[test]
 fn random_contract_keeps_key_shape_and_prng_boundary_explicit() {
     assert_eq!(TPU_KEY_SHAPE, [1, 2]);
+    assert_eq!(seed_func(7), [7, 7]);
+    assert_ne!(fold_in([1, 2], 3), [1, 2]);
+    assert!(validate_bit_width(32).is_ok());
+    assert!(validate_bit_width(64).is_err());
     assert!(validate_pallas_key_shape(&[1, 2]).is_ok());
     assert!(validate_pallas_key_shape(&[2, 1]).is_err());
+    assert!(validate_sample_block_shapes(&[8, 16], &[4, 4]).is_ok());
+    assert!(validate_sample_block_shapes(&[8, 16], &[4]).is_err());
     assert!(matches!(
         stateful_bits(),
         CoreIrError::UnsupportedProvider { .. }
@@ -165,13 +174,17 @@ fn lowering_and_pipeline_contracts_validate_before_native_boundary() {
 #[test]
 fn mosaic_primitives_and_sparse_core_contracts_match_source_checks() {
     assert!(validate_async_copy_descriptor(true, true, true).is_ok());
+    assert!(validate_async_copy_descriptor(false, false, false).is_ok());
     assert!(validate_async_copy_descriptor(true, false, true).is_err());
+    assert!(validate_async_wait_send(true).is_ok());
     assert!(validate_async_wait_send(false).is_err());
     assert!(validate_request_p_state(0).is_ok());
     assert!(validate_request_p_state(-1).is_err());
     assert!(validate_stochastic_round(&[2, 3], &[2, 3], DType::Uint32).is_ok());
     assert!(validate_trace_value(&[], DType::Float32).is_ok());
+    assert!(validate_trace_value(&[], DType::Int32).is_ok());
     assert!(validate_trace_value(&[1], DType::Float32).is_err());
+    assert!(validate_trace_value(&[], DType::Float16).is_err());
     let shape = [2, 3];
     assert_eq!(
         validate_pack_elementwise(&[&shape, &shape], &[DType::Int8, DType::Int8], DType::Int4)
