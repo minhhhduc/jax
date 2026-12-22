@@ -1,6 +1,6 @@
 use jaxlib::mlir::{
     Attribute, Context, DialectRegistry, DenseI32ArrayAttr, DenseI64ArrayAttr, Module, Operation,
-    Traceback, Type,
+    Traceback, Type, Value,
 };
 use jaxlib::mlir::_mlir_libs::{
     _jax_mlir_ext, _mosaic_gpu_ext, _thunky_ext, _tpu_ext, _triton_ext, normalize_stubs,
@@ -16,6 +16,28 @@ fn mlir_extension_contracts_preserve_descriptors() {
 
     let value = _jax_mlir_ext::arith_constant(7_i64, Type::new("i32"));
     assert_eq!(value.literal.as_deref(), Some("7"));
+    assert_eq!(
+        _jax_mlir_ext::arith_constant(true, Type::new("i1")).literal.as_deref(),
+        Some("true")
+    );
+    assert_eq!(
+        _jax_mlir_ext::arith_constant(3.14_f64, Type::new("f32")).literal.as_deref(),
+        Some("3.14")
+    );
+    let args = vec![
+        Value {
+            type_: Type::new("tensor<2x3xf32>"),
+            literal: None,
+        },
+        Value {
+            type_: Type::new("tensor<2x3xf32>"),
+            literal: None,
+        },
+    ];
+    assert_eq!(
+        _jax_mlir_ext::inlined_func_call(&Operation::default(), &args, None),
+        args
+    );
     let cache = _jax_mlir_ext::TracebackToLocationCache::new(
         |_traceback: &Traceback| "file.py".to_owned(),
         4,
