@@ -1,5 +1,7 @@
 //! Contract metadata from `jax/_src/numpy/array_methods.py`.
 
+use std::collections::BTreeSet;
+
 /// Operator names forwarded to JAX arrays and tracers.
 pub const ARRAY_OPERATOR_NAMES: &[&str] = &[
     "getitem", "setitem", "copy", "contains", "deepcopy", "neg", "pos", "abs", "invert",
@@ -43,6 +45,21 @@ pub const ARRAY_METHOD_REGISTRATION: ArrayMethodRegistration = ArrayMethodRegist
     properties: ARRAY_PROPERTY_NAMES,
     implementation_only_methods: ARRAY_IMPL_ONLY_METHOD_NAMES,
 };
+
+impl ArrayMethodRegistration {
+    pub fn validate(&self) -> Result<(), &'static str> {
+        for group in [self.operators, self.methods, self.properties, self.implementation_only_methods] {
+            let mut names = BTreeSet::new();
+            if !group.iter().all(|name| names.insert(*name)) {
+                return Err("array method registration contains duplicate names");
+            }
+        }
+        if !self.methods.contains(&"__array_namespace__") || !self.methods.contains(&"reshape") {
+            return Err("array method registration is incomplete");
+        }
+        Ok(())
+    }
+}
 
 /// Return the complete idempotent registration descriptor.
 pub fn register_jax_array_methods() -> ArrayMethodRegistration {

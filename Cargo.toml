@@ -265,3 +265,7 @@ path = "tests/colocated_python_contract_batch_test.rs"
 [[test]]
 name = "experimental_top_level_contract_batch_test"
 path = "tests/experimental_top_level_contract_batch_test.rs"
+
+[[test]]
+name = "numpy_array_methods_hijax_contract_batch_test"
+path = "tests/numpy_array_methods_hijax_contract_batch_test.rs"
