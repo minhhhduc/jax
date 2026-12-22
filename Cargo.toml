@@ -185,3 +185,7 @@ path = "tests/internal_test_util_test_harnesses_contract_batch_test.rs"
 [[test]]
 name = "test_util_contract_batch_test"
 path = "tests/test_util_contract_batch_test.rs"
+
+[[test]]
+name = "pallas_fuser_batch_contract_test"
+path = "tests/pallas_fuser_batch_contract_test.rs"

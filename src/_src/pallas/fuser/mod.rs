@@ -18,8 +18,15 @@ pub use block_spec::{
     push_pull_block_spec_boundary as push_pull_block_spec,
 };
 pub use custom_evaluate::evaluate_boundary as evaluate;
-pub use custom_fusion_lib::custom_fusion_boundary as custom_fusion;
+pub use custom_fusion_lib::custom_fusion;
 pub use fuser_utils::{block_spec_with_prefetch, filter_no_block_specs};
+pub use fuser_utils::{
+    discharge_state_boundary as discharge_state, make_jaxpr_boundary as make_jaxpr,
+};
 pub use fusible::fusible_boundary as fusible;
 pub use fusion::Fusion;
 pub use jaxpr_fusion::fuse_boundary as fuse;
+pub use jaxpr_fusion::{
+    construct_input_fusion_boundary as construct_input_fusion, fuse_jaxpr_boundary as fuse_jaxpr,
+};
+pub use shard_map_fusion::fuse_shard_map_jaxpr_boundary as fuse_shard_map_jaxpr;

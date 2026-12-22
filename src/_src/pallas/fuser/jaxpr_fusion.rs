@@ -117,3 +117,21 @@ pub fn fuse_boundary() -> CoreIrError {
         operation: "pallas.fuser.fuse (jaxpr tracing)",
     }
 }
+
+pub fn construct_input_fusion_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "pallas.fuser.construct_input_fusion (jaxpr tracing)",
+    }
+}
+
+pub fn fuse_jaxpr_boundary() -> CoreIrError {
+    fuse_boundary()
+}
+
+pub fn construct_input_fusion() -> CoreIrError {
+    construct_input_fusion_boundary()
+}
+
+pub fn fuse_jaxpr() -> CoreIrError {
+    fuse_jaxpr_boundary()
+}

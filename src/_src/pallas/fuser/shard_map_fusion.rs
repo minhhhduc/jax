@@ -69,3 +69,11 @@ pub fn fuse_shard_map_boundary() -> CoreIrError {
         operation: "pallas.fuser.fuse_shard_map_jaxpr (jaxpr tracing)",
     }
 }
+
+pub fn fuse_shard_map_jaxpr_boundary() -> CoreIrError {
+    fuse_shard_map_boundary()
+}
+
+pub fn fuse_shard_map_jaxpr() -> CoreIrError {
+    fuse_shard_map_jaxpr_boundary()
+}

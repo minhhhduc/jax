@@ -15,6 +15,10 @@ pub fn make_jaxpr_boundary() -> crate::_src::core::CoreIrError {
     }
 }
 
+pub fn make_jaxpr() -> crate::_src::core::CoreIrError {
+    make_jaxpr_boundary()
+}
+
 /// Validate the closed-over values accepted by `get_fusion_values`.
 pub fn validate_fusion_values(
     contains_refs: bool,
@@ -519,4 +523,8 @@ pub fn discharge_state_boundary() -> crate::_src::core::CoreIrError {
         crate::_src::core::SourceErrorClass::NotImplementedError,
         "fuser_utils.discharge_state needs the state-discharge jaxpr interpreter",
     ))
+}
+
+pub fn discharge_state() -> crate::_src::core::CoreIrError {
+    discharge_state_boundary()
 }

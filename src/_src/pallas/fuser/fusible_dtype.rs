@@ -6,6 +6,35 @@ use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 pub const PACK_DTYPE_PRIMITIVE_NAME: &str = "pack_dtype";
 pub const UNPACK_DTYPE_PRIMITIVE_NAME: &str = "unpack_dtype";
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FusibleElementDType {
+    pub name: String,
+    pub component_count: usize,
+}
+
+impl FusibleElementDType {
+    pub fn new(name: impl Into<String>, component_count: usize) -> Result<Self, CoreIrError> {
+        if component_count == 0 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                "Fusion dtype must have at least one component",
+            )));
+        }
+        Ok(Self {
+            name: name.into(),
+            component_count,
+        })
+    }
+
+    pub fn validate_pack(&self, actual: usize) -> Result<(), CoreIrError> {
+        validate_component_count("pack", &self.name, self.component_count, actual)
+    }
+
+    pub fn validate_unpack(&self, actual: usize) -> Result<(), CoreIrError> {
+        validate_component_count("unpack", &self.name, self.component_count, actual)
+    }
+}
+
 pub fn pack_non_fusion_dtype_error(dtype_name: &str) -> CoreIrError {
     CoreIrError::Source(SourceError::new(
         SourceErrorClass::ValueError,
@@ -159,6 +188,35 @@ pub fn unpack_dtype_abstract_eval(
     match dtype {
         Some(dtype) => dtype.abstract_unpack(x),
         None => Err(unpack_non_fusion_dtype_error(dtype_name)),
+    }
+}
+
+pub fn pack(
+    xs: &[AbstractValueRef],
+    dtype: Option<&dyn FusionDType>,
+    dtype_name: &str,
+) -> Result<AbstractValueRef, CoreIrError> {
+    pack_dtype_abstract_eval(xs, dtype, dtype_name)
+}
+
+pub fn unpack(
+    x: &AbstractValueRef,
+    dtype: Option<&dyn FusionDType>,
+    dtype_name: &str,
+) -> Result<Vec<AbstractValueRef>, CoreIrError> {
+    unpack_dtype_abstract_eval(x, dtype, dtype_name)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Context {
+    pub resolve_fusion_dtypes: bool,
+}
+
+impl Default for Context {
+    fn default() -> Self {
+        Self {
+            resolve_fusion_dtypes: true,
+        }
     }
 }
 
