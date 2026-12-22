@@ -1,4 +1,12 @@
 //! Internal modules following the upstream JAX layout.
+
+/// The baseline `jax._src.__init__` exports no names directly.
+pub const SRC_PUBLIC_EXPORTS: &[&str] = &[];
+
+pub fn has_src_export(name: &str) -> bool {
+    SRC_PUBLIC_EXPORTS.contains(&name)
+}
+
 pub mod abstract_arrays;
 pub mod ad_checkpoint;
 pub mod ad_util;
