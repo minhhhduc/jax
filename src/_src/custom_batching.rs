@@ -58,6 +58,7 @@ impl CustomVmapDescriptor {
         in_batched: &[bool],
         args: &[CoreIrValue],
     ) -> Result<(Vec<CoreIrValue>, Vec<bool>), CoreIrError> {
+        validate_vmap_inputs(axis_size, args.len(), in_batched.len())?;
         let rule = self.rule.as_ref().ok_or_else(|| {
             CoreIrError::Source(SourceError::new(
                 SourceErrorClass::AttributeError,
@@ -68,12 +69,40 @@ impl CustomVmapDescriptor {
             ))
         })?;
         let (outputs, out_batched) = rule(axis_size, in_batched, args)?;
-        if outputs.len() != out_batched.len() {
-            return Err(CoreIrError::Source(SourceError::new(
-                SourceErrorClass::ValueError,
-                "custom vmap rule output and batching specification have different structures",
-            )));
-        }
+        validate_vmap_rule_contract(outputs.len(), out_batched.len())?;
         Ok((outputs, out_batched))
     }
+}
+
+pub fn validate_vmap_rule_contract(
+    output_count: usize,
+    out_batched_count: usize,
+) -> Result<(), CoreIrError> {
+    if output_count != out_batched_count {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "custom vmap rule output and batching specification have different structures",
+        )));
+    }
+    Ok(())
+}
+
+fn validate_vmap_inputs(
+    axis_size: usize,
+    input_count: usize,
+    in_batched_count: usize,
+) -> Result<(), CoreIrError> {
+    if axis_size == 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "custom vmap rule requires a positive axis size",
+        )));
+    }
+    if input_count != in_batched_count {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "structure of input value and input batching specification do not match",
+        )));
+    }
+    Ok(())
 }

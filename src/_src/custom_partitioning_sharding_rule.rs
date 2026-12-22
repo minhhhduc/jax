@@ -5,12 +5,28 @@ use std::fmt;
 
 /// The internal marker used by JAX after replacing a leading `...`.
 pub const BATCHING: &str = "\u{2026}";
+pub const BATCHING_DIM_FACTOR_PREFIX: &str = "?";
 
 fn is_batching(factor: &str) -> bool {
     factor == BATCHING
         || factor
             .strip_prefix(BATCHING)
             .is_some_and(|suffix| !suffix.is_empty() && suffix.chars().all(|c| c.is_ascii_digit()))
+}
+
+pub fn is_batching_factor(factor: &str) -> bool {
+    is_batching(factor)
+}
+
+pub fn get_batching_group(factor: &str) -> Option<String> {
+    if !is_batching(factor) {
+        return None;
+    }
+    Some(factor.strip_prefix(BATCHING).unwrap_or_default().to_owned())
+}
+
+pub fn get_batching_dim_factor_name(batch_group: &str, batch_dim_order: usize) -> String {
+    format!("{BATCHING_DIM_FACTOR_PREFIX}{batch_group}_{batch_dim_order}")
 }
 
 /// Validates a factor name (starts with a letter, contains only letters, digits, or `_`).
