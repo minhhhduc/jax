@@ -9,6 +9,7 @@ pub mod cache;
 pub mod cpu_feature_guard;
 pub mod cuda;
 pub mod _jax;
+pub mod _sdy_mpmd;
 pub mod _ifrt_proxy;
 pub mod _pretty_printer;
 pub mod _pathways;

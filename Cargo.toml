@@ -167,5 +167,9 @@ name = "jaxlib_exception_cache_contract_batch_test"
 path = "tests/jaxlib_exception_cache_contract_batch_test.rs"
 
 [[test]]
+name = "jaxlib_sdy_mpmd_contract_batch_test"
+path = "tests/jaxlib_sdy_mpmd_contract_batch_test.rs"
+
+[[test]]
 name = "jaxlib_pretty_printer_contract_test"
 path = "tests/jaxlib_pretty_printer_contract_test.rs"
