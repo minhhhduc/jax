@@ -29,6 +29,23 @@ pub struct TuningConfig {
     pub grid_tile_width: usize,
 }
 
+impl TuningConfig {
+    pub fn validate(&self) -> Result<(), CoreIrError> {
+        if self.tile_m == 0 || self.tile_n == 0 || self.tile_k == 0 {
+            return Err(value_error("tile_m, tile_n, and tile_k must be positive"));
+        }
+        if self.max_concurrent_steps == 0 {
+            return Err(value_error("max_concurrent_steps must be greater than zero"));
+        }
+        if self.epilogue_tile_n == 0 || self.grid_tile_width == 0 {
+            return Err(value_error(
+                "epilogue_tile_n and grid_tile_width must be positive",
+            ));
+        }
+        Ok(())
+    }
+}
+
 impl Default for TuningConfig {
     fn default() -> Self {
         Self {
@@ -63,6 +80,7 @@ pub fn validate_matmul_config(
     b_dtype: DType,
     config: &TuningConfig,
 ) -> Result<BlackwellTilePlan, CoreIrError> {
+    config.validate()?;
     if a_dtype != b_dtype {
         return Err(value_error(format!(
             "Matmul LHS and RHS have incompatible dtypes {a_dtype:?} vs {b_dtype:?}"

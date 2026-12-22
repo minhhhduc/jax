@@ -89,6 +89,17 @@ impl GroupInfo {
     }
 }
 
+pub fn validate_group_lengths(group_lengths: &[i32]) -> Result<usize, CoreIrError> {
+    group_lengths.iter().try_fold(0usize, |total, &length| {
+        if length < 0 {
+            return Err(value_error("group lengths must be non-negative"));
+        }
+        total
+            .checked_add(length as usize)
+            .ok_or_else(|| value_error("group lengths exceed usize range"))
+    })
+}
+
 /// Validates `ragged_dot` shapes, dtypes, and block_k divisibility.
 pub fn validate_ragged_dot(
     lhs_shape: (usize, usize),

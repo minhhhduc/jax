@@ -17,6 +17,28 @@ pub struct TuningConfig {
     pub epilogue_tile_n: usize,
 }
 
+impl TuningConfig {
+    pub fn validate(&self) -> Result<(), crate::_src::core::CoreIrError> {
+        use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
+        if self.tile_m == 0 || self.tile_n == 0 || self.tile_k == 0 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                "tile_m, tile_n, and tile_k must be positive",
+            )));
+        }
+        if self.max_concurrent_steps == 0
+            || self.grid_tile_width == 0
+            || self.epilogue_tile_n == 0
+        {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                "max_concurrent_steps, grid_tile_width, and epilogue_tile_n must be positive",
+            )));
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct BlackwellRaggedTilePlan {
     pub block_tile_m: usize,
@@ -37,6 +59,7 @@ pub fn validate_ragged_dot_kernel(
     b_dtype: crate::_src::dtypes::DType,
     config: &TuningConfig,
 ) -> Result<BlackwellRaggedTilePlan, crate::_src::core::CoreIrError> {
+    config.validate()?;
     use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
     let value_error = |message: String| {
         CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
