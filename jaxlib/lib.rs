@@ -6,6 +6,7 @@
 //! or expose a fake/default backend.
 
 pub mod cache;
+pub mod cpu_feature_guard;
 pub mod cuda;
 pub mod _ifrt_proxy;
 pub mod _pathways;
@@ -22,6 +23,7 @@ pub mod gpu_solver;
 pub mod gpu_sparse;
 pub mod gpu_triton;
 pub mod guard;
+pub mod init;
 pub mod lapack;
 pub mod mlir;
 pub mod mosaic;
