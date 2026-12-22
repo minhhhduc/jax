@@ -9,6 +9,10 @@ pub enum CoreType {
 }
 
 impl CoreType {
+    pub const TC: Self = Self::Tc;
+    pub const SC_SCALAR_SUBCORE: Self = Self::ScScalarSubcore;
+    pub const SC_VECTOR_SUBCORE: Self = Self::ScVectorSubcore;
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Tc => "tc",
@@ -33,6 +37,11 @@ pub enum GridDimensionSemantics {
 }
 
 impl GridDimensionSemantics {
+    pub const PARALLEL: Self = Self::Parallel;
+    pub const CORE_PARALLEL: Self = Self::CoreParallel;
+    pub const SUBCORE_PARALLEL: Self = Self::SubcoreParallel;
+    pub const ARBITRARY: Self = Self::Arbitrary;
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Parallel => "parallel",
@@ -51,6 +60,10 @@ pub enum SideEffectType {
 }
 
 impl SideEffectType {
+    pub const PURE: Self = Self::Pure;
+    pub const DATAFLOW_SIDE_EFFECTING: Self = Self::DataflowSideEffecting;
+    pub const SIDE_EFFECTING: Self = Self::SideEffecting;
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Pure => "pure",
@@ -63,7 +76,6 @@ impl SideEffectType {
 // ---------------------------------------------------------------------------
 // Memory spaces, accumulators and semaphores
 // ---------------------------------------------------------------------------
-
 
 use crate::_src::core::{
     AbstractValueRef, CoreIrError, CoreIrValue, JaxprPpContext, ShapedArray, SourceError,
@@ -121,6 +133,11 @@ impl MemorySpace {
     /// Source `MemorySpace.from_type`.
     pub fn from_type(self, inner_aval: AbstractValueRef) -> pallas_core::MemoryRef<MemorySpace> {
         pallas_core::MemoryRef::new(inner_aval, Some(self))
+    }
+
+    /// Source `MemorySpace.like` for an already-resolved abstract value.
+    pub fn like(self, inner_aval: &AbstractValueRef) -> pallas_core::MemoryRef<MemorySpace> {
+        self.from_type(inner_aval.clone())
     }
 
     /// Source `MemorySpace.__call__`: a ref over a `ShapedArray`.
@@ -320,6 +337,30 @@ impl SemaphoreType {
     pub fn get_array_aval(self) -> Result<AbstractValueRef, CoreIrError> {
         memory_ref_array_aval(&self.array(&[]))
     }
+
+    /// Source `SemaphoreType.get_ref_aval`.
+    pub fn get_ref_aval(self) -> Result<crate::_src::state::types::AbstractRef, CoreIrError> {
+        let reference = self.array(&[]);
+        let memory_space = crate::_src::core::MemorySpace::Device;
+        crate::_src::state::types::AbstractRef::new(
+            reference.inner_aval().clone(),
+            Some(memory_space),
+            None,
+        )
+        .map_err(CoreIrError::Source)
+    }
+}
+
+/// Source `AbstractSemaphore`: the abstract value carrying a semaphore type.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AbstractSemaphore {
+    pub sem_type: SemaphoreType,
+}
+
+impl AbstractSemaphore {
+    pub const fn new(sem_type: SemaphoreType) -> Self {
+        Self { sem_type }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -412,7 +453,12 @@ impl Transform for AccessAssumptionTransform {
     }
 
     fn pretty_print(&self, _context: &JaxprPpContext) -> Doc {
-        pp::text(format!("{{annotate({})}}", self.assumption), None, None, None)
+        pp::text(
+            format!("{{annotate({})}}", self.assumption),
+            None,
+            None,
+            None,
+        )
     }
 }
 
@@ -461,9 +507,9 @@ pub fn memory_space_to_tpu_memory_space(
         }),
         MemorySpaceValue::Pallas(Pallas::Any)
         | MemorySpaceValue::Aval(crate::_src::core::MemorySpace::Host) => Ok(memory_space.clone()),
-        MemorySpaceValue::Pallas(
-            Pallas::Error | Pallas::Index | Pallas::Key,
-        ) => Ok(MemorySpaceValue::Mosaic(MemorySpace::Smem)),
+        MemorySpaceValue::Pallas(Pallas::Error | Pallas::Index | Pallas::Key) => {
+            Ok(MemorySpaceValue::Mosaic(MemorySpace::Smem))
+        }
         MemorySpaceValue::CoreWrapped {
             memory_space: inner,
             mesh_core_type,
@@ -534,10 +580,7 @@ impl TensorCoreMesh {
     }
 
     /// Source `check_is_compatible_with` for another TensorCore mesh.
-    pub fn check_is_compatible_with(
-        &self,
-        other: &TensorCoreMesh,
-    ) -> Result<bool, CoreIrError> {
+    pub fn check_is_compatible_with(&self, other: &TensorCoreMesh) -> Result<bool, CoreIrError> {
         if self != other {
             return Err(value_error("You can't use two different TensorCoreMeshes."));
         }
@@ -672,6 +715,48 @@ impl CompilerParams {
             self.opt_level = value.inner;
         }
         self
+    }
+}
+
+/// Minimal source-facing scalar-prefetch grid descriptor. Pipeline allocation
+/// and tracing stay in the native lowering provider.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PrefetchScalarGridSpec {
+    pub num_scalar_prefetch: usize,
+    pub grid: Vec<usize>,
+    pub scratch_shapes: Vec<Vec<usize>>,
+}
+
+impl PrefetchScalarGridSpec {
+    pub fn new(
+        num_scalar_prefetch: usize,
+        grid: Vec<usize>,
+        scratch_shapes: Vec<Vec<usize>>,
+    ) -> Self {
+        Self {
+            num_scalar_prefetch,
+            grid,
+            scratch_shapes,
+        }
+    }
+
+    pub fn scalar_ref_aval(
+        &self,
+        aval: &AbstractValueRef,
+    ) -> Result<crate::_src::state::types::AbstractRef, CoreIrError> {
+        let comparison = aval
+            .comparison()
+            .ok_or_else(|| value_error("scalar prefetch requires a shaped aval"))?;
+        crate::_src::state::types::AbstractRef::new(
+            AbstractValueRef::new(ShapedArray::new(
+                comparison.shape,
+                comparison.dtype,
+                comparison.weak_type,
+            )),
+            Some(crate::_src::core::MemorySpace::Device),
+            None,
+        )
+        .map_err(CoreIrError::Source)
     }
 }
 
