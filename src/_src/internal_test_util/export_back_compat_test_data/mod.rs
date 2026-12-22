@@ -16,6 +16,9 @@ pub mod cpu_svd_lapack_gesdd;
 pub mod cpu_triangular_solve_blas_trsm;
 pub mod cpu_tridiagonal_solve_lapack_gtsv;
 pub mod cuda_digamma;
+pub mod annotate_data_placement;
+pub mod export_with_memory_space;
+pub mod export_with_multiple_meshes;
 
 pub(super) fn dated_fixtures(
     platform: &str,
