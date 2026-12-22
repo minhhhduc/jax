@@ -16,3 +16,35 @@ pub mod tcgen05;
 pub mod test_util;
 pub mod utils;
 pub mod wgmma;
+
+// Public contract exports corresponding to `jax.experimental.mosaic.gpu`.
+pub use crate::_src::pallas::mosaic_gpu::lowering::LoweringSemantics;
+pub use core::{
+    Barrier, ClusterBarrier, CtaBarrier, KernelArgument, TMEM, Union,
+    artificial_shared_memory_limit, count_buffer_bytes, current_artificial_shared_memory_limit,
+    validate_kernel_arguments,
+};
+pub use dialect_lowering::{
+    memref_transforms_from_transforms_attr, swizzle_from_transforms_attr, tile_offset, tile_strides,
+};
+pub use fragmented_array::{
+    Rounding as FragmentedRounding, Tiling, Unreduced, WGSplatFragLayout, WGStridedFragLayout,
+    tma_indices_4_layout, tma_indices_layout, tmem_native_layout, tmem_native_layout_default,
+};
+pub use launch_context::{
+    AsyncCopyImplementation, CopyPartition, GlobalBroadcast, LaunchContext, MemRefTransform,
+    OOBFillMode, Rounding, TileTransform, TransposeTransform, get_collective_metadata_size,
+    is_tma_reduction_op_supported, tma_dma_type,
+};
+pub use layouts::{
+    FragmentedLayout, LayoutAttr, LayoutKind, Replicated, SwizzlingMode, TransformAttr,
+    TransformValue, WarpOrLaneDim, from_layout_attr, from_transform_attr, pprint_layout,
+    splat_is_compatible_with_tiled, to_layout_attr, to_transform_attr,
+};
+pub use mma::{MmaLayouts, MmaWarpConfig, ptx_dtype_str};
+pub use mma_utils::{Dim, SmemDescriptor, encode_addr, tiled_memref_shape};
+pub use tcgen05::{TMEMLayout, create_instr_descriptor, tmem_default_layout};
+pub use utils::{
+    GpuAddressSpace, PtxValueType, dump_to_file_or_stdout, get_contiguous_strides, ptx_constraint,
+    validate_debug_print,
+};
