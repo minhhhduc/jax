@@ -105,3 +105,7 @@ path = "tests/jaxlib_cpu_lapack_contract_test.rs"
 [[test]]
 name = "jaxlib_cpu_kernels_contract_test"
 path = "tests/jaxlib_cpu_kernels_contract_test.rs"
+
+[[test]]
+name = "jaxlib_cuda_contract_test"
+path = "tests/jaxlib_cuda_contract_test.rs"

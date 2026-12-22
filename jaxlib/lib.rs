@@ -6,6 +6,7 @@
 //! or expose a fake/default backend.
 
 pub mod cache;
+pub mod cuda;
 pub mod _ifrt_proxy;
 pub mod _pathways;
 pub mod _xla;
