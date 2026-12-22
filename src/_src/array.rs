@@ -82,6 +82,27 @@ pub fn pjrt_type_to_dtype(ty: PjrtBufferType) -> Option<DType> {
     })
 }
 
+/// Validate the per-device buffer metadata before assembling an `Array`.
+pub fn validate_per_device_array_contract(
+    arrays: &[(&[usize], DType)],
+    expected_shape: &[usize],
+    expected_dtype: DType,
+) -> Result<(), CoreIrError> {
+    for (index, (shape, dtype)) in arrays.iter().enumerate() {
+        if *dtype != expected_dtype {
+            return Err(value_error(format!(
+                "Input buffer {index} has dtype {dtype}, expected {expected_dtype}"
+            )));
+        }
+        if *shape != expected_shape {
+            return Err(value_error(format!(
+                "Expected shard shape {expected_shape:?} doesn't match input buffer {index} shape {shape:?}"
+            )));
+        }
+    }
+    Ok(())
+}
+
 enum ArrayStorage {
     Host(HostArray),
     Device(PjrtBuffer),

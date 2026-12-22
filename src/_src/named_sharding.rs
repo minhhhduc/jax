@@ -3,11 +3,32 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
+use crate::_src::core::{CoreIrError, SourceError};
 use crate::_src::mesh::{Mesh, MeshDevice};
 use crate::_src::partition_spec::{Partition, PartitionInput, PartitionSpec};
+use crate::_src::sharding::Sharding;
 
 pub use crate::_src::sharding::NamedSharding;
 pub use crate::_src::sharding_impls::{is_unspecified, UnspecifiedValue, UNSPECIFIED};
+
+/// Source `_named_shard_shape`: compute per-device shape at the array boundary.
+pub fn named_shard_shape<D: MeshDevice>(
+    sharding: &NamedSharding<D>,
+    shape: &[usize],
+) -> Result<Vec<usize>, CoreIrError> {
+    sharding.shard_shape(shape)
+}
+
+/// Validate a `NamedSharding` partition spec without constructing a runtime array.
+pub fn check_pspec<D: MeshDevice + Clone>(
+    mesh: &Mesh<D>,
+    spec: &PartitionSpec,
+) -> Result<(), CoreIrError> {
+    let (partitions, unreduced, reduced, unreduced_kind) = spec.new_args_ex();
+    let owned = PartitionSpec::create(partitions, unreduced, reduced, unreduced_kind)
+        .map_err(CoreIrError::Source)?;
+    NamedSharding::new(mesh.clone(), owned, None).map(|_| ())
+}
 
 pub fn strip_trailing_nones(spec: &PartitionSpec) -> Vec<Partition> {
     let mut partitions = spec.partitions().to_vec();

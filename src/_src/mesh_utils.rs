@@ -568,6 +568,25 @@ where
     Ok(Some(new_sizes))
 }
 
+/// Validate the source `create_device_mesh` shape/product contract before
+/// device ordering or topology handlers run.
+pub fn validate_mesh_shape_contract(
+    mesh_shape: &[usize],
+    device_count: usize,
+) -> Result<(), SourceError> {
+    let product = mesh_shape.iter().try_fold(1usize, |product, &size| {
+        product
+            .checked_mul(size)
+            .ok_or_else(|| overflow_error("mesh_shape product overflows usize"))
+    })?;
+    if product != device_count {
+        return Err(value_error(format!(
+            "Number of devices {device_count} must equal the product of mesh_shape {mesh_shape:?}"
+        )));
+    }
+    Ok(())
+}
+
 /// Fallible typed device sequence/provider used by the ring handlers.
 pub trait DeviceInput<D: Clone> {
     fn device_len(&self) -> Result<usize, SourceError>;

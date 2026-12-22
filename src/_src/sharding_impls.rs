@@ -5,6 +5,7 @@ use std::any::Any;
 use std::collections::BTreeMap;
 
 use crate::_src::core::{SourceError, SourceErrorClass};
+use crate::_src::mesh::{AbstractMesh, Mesh, MeshDevice};
 use crate::_src::partition_spec::{Partition, PartitionSpec};
 
 pub use crate::_src::sharding::{NamedSharding, Sharding, SingleDeviceSharding};
@@ -15,6 +16,66 @@ pub struct UnspecifiedValue;
 
 /// Canonical unspecified-sharding sentinel (source `UNSPECIFIED`).
 pub const UNSPECIFIED: UnspecifiedValue = UnspecifiedValue;
+
+/// Source `SPMDAxisContext`: mesh plus axes already lowered to manual mode.
+#[derive(Clone, Debug)]
+pub struct SPMDAxisContext<D> {
+    pub mesh: Mesh<D>,
+    pub manual_axes: std::collections::BTreeSet<String>,
+}
+
+impl<D> SPMDAxisContext<D> {
+    pub fn new(mesh: Mesh<D>, manual_axes: std::collections::BTreeSet<String>) -> Self {
+        Self { mesh, manual_axes }
+    }
+}
+
+/// Source `ShardingContext` topology metadata passed to GSPMD lowering.
+#[derive(Clone, Debug)]
+pub struct ShardingContext<D> {
+    pub num_devices: usize,
+    pub device_assignment: Option<Vec<D>>,
+    pub abstract_mesh: Option<AbstractMesh>,
+}
+
+impl<D> ShardingContext<D> {
+    pub fn new(
+        num_devices: usize,
+        device_assignment: Option<Vec<D>>,
+        abstract_mesh: Option<AbstractMesh>,
+    ) -> Result<Self, SourceError> {
+        if device_assignment
+            .as_ref()
+            .is_some_and(|assignment| assignment.len() != num_devices)
+        {
+            return Err(SourceError::new(
+                SourceErrorClass::AssertionError,
+                "device_assignment must contain exactly num_devices entries",
+            ));
+        }
+        Ok(Self {
+            num_devices,
+            device_assignment,
+            abstract_mesh,
+        })
+    }
+}
+
+/// Constructor kept separate from the concrete sharding type for source API parity.
+pub fn make_single_device_sharding<D>(
+    device: D,
+    memory_kind: Option<String>,
+) -> SingleDeviceSharding<D>
+where
+    D: MeshDevice,
+{
+    SingleDeviceSharding::new(device, memory_kind)
+}
+
+pub fn is_single_device_sharding<D>(sharding: &SingleDeviceSharding<D>) -> bool {
+    let _ = sharding;
+    true
+}
 
 /// Return whether a sharding specification is absent or the source sentinel.
 pub fn is_unspecified<T: Any>(sharding: Option<&T>) -> bool {
