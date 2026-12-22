@@ -7,11 +7,14 @@ use super::export_back_compat_test_util::{CompatArray, CompatTestData};
 pub mod cpu_digamma;
 pub mod cpu_cholesky_lapack_potrf;
 pub mod cpu_eigh_lapack_syev;
+pub mod cpu_hessenberg_lapack_gehrd;
 pub mod cpu_lgamma;
 pub mod cpu_lu_lapack_getrf;
 pub mod cpu_qr_lapack_geqrf;
+pub mod cpu_schur_lapack_gees;
 pub mod cpu_svd_lapack_gesdd;
 pub mod cpu_triangular_solve_blas_trsm;
+pub mod cpu_tridiagonal_solve_lapack_gtsv;
 pub mod cuda_digamma;
 
 pub(super) fn dated_fixtures(
