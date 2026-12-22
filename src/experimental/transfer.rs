@@ -7,6 +7,21 @@ pub enum TransferDirection {
     DeviceToDevice,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransferCall {
+    pub uuid: i64,
+    pub timeout_present: bool,
+}
+
+impl TransferCall {
+    pub const fn new(uuid: i64, timeout_present: bool) -> Self {
+        Self {
+            uuid,
+            timeout_present,
+        }
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TransferRequest {
     pub direction: TransferDirection,

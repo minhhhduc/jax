@@ -17,7 +17,7 @@ fn experimental_subdir_modules_are_exported() {
         jax::experimental::colocated_python::obj_backend::BACKEND_KIND,
         "obj"
     );
-    let _ = std::any::type_name::<jax::experimental::source_mapper::mlir::SourceMap>();
+    let _ = std::any::type_name::<jax::experimental::source_mapper::SourceMap>();
 }
 
 #[test]

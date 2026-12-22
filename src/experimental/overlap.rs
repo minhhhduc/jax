@@ -2,6 +2,22 @@
 
 use std::cell::Cell;
 
+pub use crate::_src::program_order::ProgramOrderOptions;
+
+/// Contract facade for `jax.experimental.overlap.program_order`.
+pub fn program_order_options(
+    enforce: bool,
+    strict_in_out: (bool, bool),
+    exclude_argnames: Vec<String>,
+) -> Result<ProgramOrderOptions, &'static str> {
+    ProgramOrderOptions::new(
+        enforce,
+        strict_in_out.0,
+        strict_in_out.1,
+        exclude_argnames,
+    )
+}
+
 thread_local! {
     static OVERLAP_ENABLED: Cell<bool> = const { Cell::new(false) };
 }

@@ -48,4 +48,32 @@ impl TopologyDescription {
     pub fn supports_sharding(&self, num_shards: usize) -> bool {
         num_shards > 0 && self.device_count >= num_shards && self.device_count % num_shards == 0
     }
+
+    pub fn validate_mesh_contract(
+        &self,
+        mesh_shape: &[usize],
+        axis_names: &[String],
+        _contiguous_submeshes: bool,
+    ) -> Result<(), CoreIrError> {
+        if mesh_shape.is_empty() || mesh_shape.iter().any(|&size| size == 0) {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                "mesh_shape must contain positive dimensions",
+            )));
+        }
+        if mesh_shape.len() != axis_names.len() {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                "mesh_shape and axis_names must have the same rank",
+            )));
+        }
+        let required = mesh_shape.iter().try_fold(1usize, |value, &size| value.checked_mul(size));
+        if required != Some(self.device_count) {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                "mesh_shape must use every topology device exactly once",
+            )));
+        }
+        Ok(())
+    }
 }

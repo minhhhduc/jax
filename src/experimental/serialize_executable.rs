@@ -8,6 +8,25 @@ use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 /// Upstream `_SERIALIZATION_VERSION`.
 pub const SERIALIZATION_VERSION: u32 = 3;
 
+pub fn validate_serializable_state(
+    has_unloaded_executable: bool,
+    has_mutable_ref: bool,
+) -> Result<(), CoreIrError> {
+    if !has_unloaded_executable {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "Compilation does not support serialization",
+        )));
+    }
+    if has_mutable_ref {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "can't serialize with a closed-over mutable array ref",
+        )));
+    }
+    Ok(())
+}
+
 /// Validates the serialized executable version matching `deserialize_and_load`.
 pub fn validate_serialization_version(version: u32) -> Result<(), CoreIrError> {
     if version != SERIALIZATION_VERSION {
