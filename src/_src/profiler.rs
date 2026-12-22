@@ -6,10 +6,17 @@ use std::sync::{LazyLock, Mutex};
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ProfileOptions {
+    pub include_dataset_ops: bool,
     pub host_tracer_level: u32,
     pub device_tracer_level: u32,
     pub python_tracer_level: u32,
+    pub enable_hlo_proto: bool,
+    pub start_timestamp_ns: u64,
+    pub duration_ms: u64,
+    pub repository_path: String,
+    pub raise_error_on_start_failure: bool,
     pub advanced_configuration: Vec<(String, String)>,
+    pub session_id: String,
 }
 
 impl ProfileOptions {
@@ -51,10 +58,19 @@ pub struct ProfileSession {
 
 impl ProfileSession {
     pub fn new(log_dir: Option<impl Into<PathBuf>>, profiler_options: Option<ProfileOptions>) -> Self {
+        Self::new_with_options(log_dir, false, false, profiler_options)
+    }
+
+    pub fn new_with_options(
+        log_dir: Option<impl Into<PathBuf>>,
+        create_perfetto_link: bool,
+        create_perfetto_trace: bool,
+        profiler_options: Option<ProfileOptions>,
+    ) -> Self {
         Self {
             log_dir: log_dir.map(Into::into),
-            create_perfetto_link: false,
-            create_perfetto_trace: false,
+            create_perfetto_link,
+            create_perfetto_trace: create_perfetto_trace || create_perfetto_link,
             profiler_options: profiler_options.unwrap_or_default(),
             running: false,
             profile_data: None,
@@ -117,7 +133,7 @@ pub fn start_trace(
     log_dir: impl Into<PathBuf>,
     profiler_options: Option<ProfileOptions>,
 ) -> Result<ProfileSession, &'static str> {
-    let mut session = ProfileSession::new(Some(log_dir), profiler_options);
+    let mut session = ProfileSession::new_with_options(Some(log_dir), false, false, profiler_options);
     session.start()?;
     Ok(session)
 }
@@ -137,4 +153,52 @@ pub fn stop_server() {
 
 pub fn active_server_port() -> Option<u16> {
     *ACTIVE_SERVER_PORT.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+pub type UnregisterSubprocess = Box<dyn FnOnce() + Send + 'static>;
+
+pub fn register_subprocess(_pid: u32, _port: u16) -> Result<UnregisterSubprocess, &'static str> {
+    Err("native profiler provider is not registered for register_subprocess")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TraceAnnotation {
+    pub name: String,
+    pub metadata: BTreeMap<String, String>,
+}
+
+impl TraceAnnotation {
+    pub fn new(name: impl Into<String>) -> Self {
+        Self {
+            name: name.into(),
+            metadata: BTreeMap::new(),
+        }
+    }
+
+    pub fn set_metadata(&mut self, key: impl Into<String>, value: impl Into<String>) {
+        self.metadata.insert(key.into(), value.into());
+    }
+
+    pub fn enter(self) -> Self {
+        self
+    }
+
+    pub fn exit(&mut self) {}
+
+    pub const fn is_enabled() -> bool {
+        false
+    }
+}
+
+pub type StepTraceAnnotation = TraceAnnotation;
+
+pub fn device_memory_profile(_backend: Option<&str>) -> Result<Vec<u8>, &'static str> {
+    Err("native profiler provider is not registered for device_memory_profile")
+}
+
+pub fn save_device_memory_profile(
+    _filename: impl Into<PathBuf>,
+    _backend: Option<&str>,
+) -> Result<(), &'static str> {
+    Err("native profiler provider is not registered for save_device_memory_profile")
 }

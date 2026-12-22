@@ -301,3 +301,7 @@ path = "tests/internal_test_util_complete_contract_batch_test.rs"
 [[test]]
 name = "runtime_callback_dlpack_cache_batch_test"
 path = "tests/runtime_callback_dlpack_cache_batch_test.rs"
+
+[[test]]
+name = "runtime_debug_profiler_batch_test"
+path = "tests/runtime_debug_profiler_batch_test.rs"
