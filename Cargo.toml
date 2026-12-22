@@ -209,3 +209,7 @@ path = "tests/experimental_mosaic_gpu_contract_batch_test.rs"
 [[test]]
 name = "pallas_root_contract_batch_test"
 path = "tests/pallas_root_contract_batch_test.rs"
+
+[[test]]
+name = "lax_parallel_contract_batch_test"
+path = "tests/lax_parallel_contract_batch_test.rs"
