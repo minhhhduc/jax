@@ -187,9 +187,9 @@ impl PortServerRequestHandler {
 pub fn parse_port_ranges(pool: &str) -> BTreeSet<u16> {
     pool.split(',').filter_map(|range| {
         let (start, end) = range.split_once('-')?;
-        let start = start.parse::<u16>().ok()?;
-        let end = end.parse::<u16>().ok()?;
-        (start >= 1 && end <= 65535).then(|| (start, end))
+        let start = start.parse::<u32>().ok()?;
+        let end = end.parse::<u32>().ok()?;
+        (start >= 1 && start <= end && end <= u32::from(u16::MAX)).then(|| (start as u16, end as u16))
     }).flat_map(|(start, end)| start..=end).collect()
 }
 
@@ -228,6 +228,7 @@ pub fn parse_command_line(args: impl IntoIterator<Item = String>) -> Result<Port
             "--pidfile" => config.pidfile = Some(next(value)?.into()),
             value if value.starts_with("--portserver_static_pool=") => config.portserver_static_pool = value.strip_prefix("--portserver_static_pool=").unwrap_or_default().into(),
             value if value.starts_with("--portserver_address=") => config.portserver_address = value.strip_prefix("--portserver_address=").unwrap_or_default().into(),
+            value if value.starts_with("--portserver_unix_socket_address=") => config.portserver_address = value.strip_prefix("--portserver_unix_socket_address=").unwrap_or_default().into(),
             value if value.starts_with("--pidfile=") => config.pidfile = Some(value.strip_prefix("--pidfile=").unwrap_or_default().into()),
             value => return Err(PortServerError::InvalidRequest(format!("unrecognized argument {value}"))),
         }
