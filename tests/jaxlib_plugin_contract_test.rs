@@ -51,3 +51,49 @@ fn plugin_version_contract_matches_rocm_bypass_and_exact_versions() {
         Err(PluginSupportError::UnableToParseVersion(_))
     ));
 }
+
+#[test]
+fn optional_plugin_frontends_preserve_paths_metadata_and_version_checks() {
+    let root = std::env::temp_dir().join(format!("rust-jax-plugins-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    std::fs::write(root.join("xla_cuda_plugin.so"), []).unwrap();
+    let cuda = jax::jax_plugins::cuda::initialize(&root, None).unwrap();
+    assert_eq!(cuda.name, "cuda");
+    assert_eq!(cuda.platform_name, "CUDA");
+    assert_eq!(
+        jax::jax_plugins::cuda::plugin_setup::package_name("12"),
+        "jax_cuda12_plugin"
+    );
+    assert_eq!(
+        jax::jax_plugins::oneapi::plugin_setup::RUNTIME_VERSIONS
+            .iter()
+            .find(|(name, _)| *name == "mkl")
+            .unwrap()
+            .1,
+        "==2025.1.0"
+    );
+    assert_eq!(
+        jax::jax_plugins::rocm::rocm_version::_rocm_version_from_wheel_suffix(
+            "0.12.1+devrocm7.14"
+        ),
+        Some("7.14".to_owned())
+    );
+    assert_eq!(
+        jax::jax_plugins::rocm::rocm_version::detect_rocm_version("/opt/rocm", Some("10")),
+        "10"
+    );
+    let issue = jax::jax_plugins::cuda::_check_cuda_versions(
+        &[jax::jax_plugins::cuda::CudaVersionComponent {
+            name: "CUDA".to_owned(),
+            runtime_version: Some(1200),
+            build_version: 12010,
+            scale_for_comparison: 10,
+            minimum_supported: None,
+        }],
+        false,
+        false,
+    )
+    .unwrap();
+    assert_eq!(issue.len(), 1);
+    std::fs::remove_dir_all(root).unwrap();
+}

@@ -22,6 +22,7 @@ pub mod extend;
 pub mod ffi;
 pub mod flatten_util;
 pub mod image;
+pub mod jax_plugins;
 pub mod interpreters;
 pub mod lax;
 pub mod lib {
