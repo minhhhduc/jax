@@ -77,3 +77,7 @@ path = "tests/export_back_compat_cuda_remaining_batch_test.rs"
 [[test]]
 name = "export_back_compat_rocm_solver_batch_test"
 path = "tests/export_back_compat_rocm_solver_batch_test.rs"
+
+[[test]]
+name = "export_back_compat_pallas_fixture_batch_test"
+path = "tests/export_back_compat_pallas_fixture_batch_test.rs"

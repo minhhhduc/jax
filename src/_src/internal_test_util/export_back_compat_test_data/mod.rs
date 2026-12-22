@@ -32,6 +32,7 @@ pub mod rocm_eigh_hipsolver_syev;
 pub mod rocm_lu_rocsolver_getrf;
 pub mod rocm_qr_hipsolver_geqrf;
 pub mod rocm_svd_hipsolver_gesvd;
+pub mod pallas;
 pub mod annotate_data_placement;
 pub mod export_with_memory_space;
 pub mod export_with_multiple_meshes;
