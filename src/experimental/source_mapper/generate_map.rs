@@ -29,13 +29,19 @@ impl SourceMapGenerator {
         function: &dyn Any,
         args: &dyn Any,
     ) -> Result<Vec<SourceMapDump>, SourceMapperError> {
-        self.passes
-            .iter()
-            .map(|pass| {
-                let result = (pass.compile_fn())(work_dir, function, args)?;
-                (pass.generate_dump())(result.as_ref())
-            })
-            .collect()
+        let mut compile_cache: Vec<(usize, Box<dyn Any>)> = Vec::new();
+        let mut dumps = Vec::with_capacity(self.passes.len());
+        for pass in &self.passes {
+            let key = pass.compile_identity();
+            if let Some(index) = compile_cache.iter().position(|(cached, _)| *cached == key) {
+                dumps.push((pass.generate_dump())(compile_cache[index].1.as_ref())?);
+                continue;
+            }
+            let result = (pass.compile_fn())(work_dir, function, args)?;
+            dumps.push((pass.generate_dump())(result.as_ref())?);
+            compile_cache.push((key, result));
+        }
+        Ok(dumps)
     }
 }
 

@@ -22,7 +22,7 @@ pub fn make_jaxpr_dump<'a>(
             format!("line:{generated_line}"),
             super::SourceMapEntry {
                 file: file.to_owned(),
-                line,
+                line: line.saturating_sub(1),
                 column,
             },
         );

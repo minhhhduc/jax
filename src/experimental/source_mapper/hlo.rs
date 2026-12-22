@@ -54,7 +54,7 @@ fn parse_hlo_old_format(lines: &[&str]) -> SourceMap {
             format!("line:{index}"),
             SourceMapEntry {
                 file,
-                line: source_line,
+                line: source_line.saturating_sub(1),
                 column: first_column(line),
             },
         );
@@ -128,7 +128,7 @@ fn parse_hlo_new_format(lines: &[&str]) -> Result<SourceMap, SourceMapperError> 
             format!("line:{index}"),
             SourceMapEntry {
                 file: file.clone(),
-                line: *source_line,
+                line: source_line.saturating_sub(1),
                 column: *column,
             },
         );
