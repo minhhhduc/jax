@@ -45,4 +45,5 @@ pub mod tools;
 pub mod thunky;
 pub mod triton;
 pub mod utils;
+pub mod weakref_lru_cache;
 pub mod xla_client;

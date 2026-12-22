@@ -5,5 +5,7 @@ pub mod ffi;
 pub mod guard_lib;
 pub mod hlo_sharding_util;
 pub mod ifrt_programs;
+pub mod jax_jit;
 pub mod mlir;
+pub mod pytree;
 pub mod transfer_guard_lib;

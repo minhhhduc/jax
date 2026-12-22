@@ -159,5 +159,9 @@ name = "jaxlib_jax_native_boundary_batch_test"
 path = "tests/jaxlib_jax_native_boundary_batch_test.rs"
 
 [[test]]
+name = "jaxlib_jit_pytree_cache_contract_batch_test"
+path = "tests/jaxlib_jit_pytree_cache_contract_batch_test.rs"
+
+[[test]]
 name = "jaxlib_pretty_printer_contract_test"
 path = "tests/jaxlib_pretty_printer_contract_test.rs"
