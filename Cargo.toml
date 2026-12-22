@@ -111,6 +111,14 @@ name = "rocm_runtime_contract_batch_test"
 path = "tests/rocm_runtime_contract_batch_test.rs"
 
 [[bin]]
+name = "jax_benchmarks"
+path = "benchmarks/main.rs"
+
+[[test]]
+name = "benchmarks_contract_batch_test"
+path = "tests/benchmarks_contract_batch_test.rs"
+
+[[bin]]
 name = "generate_invocation_id"
 path = "ci/utilities/generate_invocation_id.rs"
 
