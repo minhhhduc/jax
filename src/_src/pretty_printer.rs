@@ -135,6 +135,27 @@ impl Doc {
         concat(vec![self.clone(), other.clone()])
     }
 
+    /// Source `_pretty_printer.Doc._format`.
+    pub fn _format(
+        &self,
+        width: i64,
+        use_color: bool,
+        output_format: OutputFormat,
+        separable_lines: bool,
+        annotation_prefix: &str,
+        source_map: Option<&mut Vec<Vec<SourceMapRegion>>>,
+    ) -> String {
+        format_doc(
+            self,
+            width,
+            use_color,
+            output_format,
+            separable_lines,
+            annotation_prefix,
+            source_map,
+        )
+    }
+
     /// Source `Doc.__repr__`.
     pub fn repr(&self) -> String {
         match &*self.node {
