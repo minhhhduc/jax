@@ -7,6 +7,48 @@ pub const TENSORSTORE_BACKEND: &str = "rust-native";
 pub const DEFAULT_BASE_DRIVER: &str = "file";
 pub const FILE_SIZE_TARGET: usize = 2 * 1024 * 1024 * 1024;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LimitInFlightBytes {
+    max_bytes: usize,
+    available_bytes: usize,
+}
+
+impl LimitInFlightBytes {
+    pub fn new(limit: usize) -> Self {
+        Self { max_bytes: limit, available_bytes: limit }
+    }
+
+    pub fn acquire(&mut self, requested: usize) -> Result<(), String> {
+        if requested > self.max_bytes {
+            self.max_bytes = requested;
+            self.available_bytes = requested;
+        }
+        if requested > self.available_bytes {
+            return Err(format!(
+                "requested {requested} bytes exceeds available TensorStore scratch memory {}",
+                self.available_bytes
+            ));
+        }
+        self.available_bytes -= requested;
+        Ok(())
+    }
+
+    pub fn release(&mut self, released: usize) -> Result<(), String> {
+        self.available_bytes = self
+            .available_bytes
+            .checked_add(released)
+            .ok_or_else(|| "TensorStore scratch memory counter overflowed".to_owned())?;
+        if self.available_bytes > self.max_bytes {
+            return Err("released more TensorStore scratch memory than acquired".to_owned());
+        }
+        Ok(())
+    }
+
+    pub fn available_bytes(&self) -> usize {
+        self.available_bytes
+    }
+}
+
 /// Whether a value can be treated as a TensorStore spec leaf by the pytree
 /// helpers.
 pub fn is_tensorstore_spec_leaf(leaf: &Value) -> bool {
@@ -14,6 +56,105 @@ pub fn is_tensorstore_spec_leaf(leaf: &Value) -> bool {
         || leaf
             .as_object()
             .is_some_and(|object| object.contains_key("driver") || object.contains_key("kvstore"))
+}
+
+pub fn spec_has_metadata(tree: &Value) -> bool {
+    match tree {
+        Value::Object(object) => {
+            object.contains_key("metadata") || object.values().any(spec_has_metadata)
+        }
+        Value::Array(values) => values.iter().any(spec_has_metadata),
+        _ => false,
+    }
+}
+
+pub fn verify_tensorstore_spec(
+    spec: &Value,
+    shape: Option<&[usize]>,
+    dtype: Option<&str>,
+    expected_path: &str,
+    ocdbt: bool,
+    check_metadata: bool,
+) -> Result<(), String> {
+    let object = spec
+        .as_object()
+        .ok_or_else(|| format!("Expected TensorStore spec object, got {spec:?}"))?;
+    if ocdbt
+        && object
+            .get("kvstore")
+            .and_then(Value::as_object)
+            .and_then(|kv| kv.get("driver"))
+            != Some(&Value::String("ocdbt".to_owned()))
+    {
+        return Err(format!("Expected ocdbt driver, got spec={spec:?}"));
+    }
+    if check_metadata {
+        let Some(metadata) = object.get("metadata").and_then(Value::as_object) else {
+            return Err("Array is required for metadata verification.".to_owned());
+        };
+        if let (Some(dtype), Some(actual)) = (
+            dtype,
+            metadata.get("data_type").and_then(Value::as_str),
+        ) && actual != dtype
+        {
+            return Err(format!("Provided dtype ({actual}) doesn't match ({dtype})"));
+        }
+        if let (Some(shape), Some(actual)) = (
+            shape,
+            metadata.get("shape").and_then(Value::as_array),
+        ) {
+            let actual = actual
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|dimension| dimension as usize)
+                .collect::<Vec<_>>();
+            if actual != shape {
+                return Err(format!(
+                    "Provided shape ({actual:?}) doesn't match ({shape:?})"
+                ));
+            }
+        }
+        if let (Some(shape), Some(chunk)) = (
+            shape,
+            metadata
+                .get("chunk_grid")
+                .and_then(|grid| grid.get("configuration"))
+                .and_then(|config| config.get("chunk_shape"))
+                .and_then(Value::as_array),
+        ) {
+            let chunk = chunk
+                .iter()
+                .filter_map(Value::as_u64)
+                .map(|x| x as usize)
+                .collect::<Vec<_>>();
+            if chunk.len() == shape.len()
+                && shape.iter().zip(&chunk).any(|(&dimension, &chunk)| {
+                    chunk == 0 || dimension % chunk != 0
+                })
+            {
+                return Err(format!(
+                    "Provided chunk shape {chunk:?} does not divide the local shape of the array {shape:?}"
+                ));
+            }
+        }
+    }
+    let kvstore = object.get("kvstore").and_then(Value::as_object);
+    let path = if ocdbt {
+        kvstore
+            .and_then(|kv| kv.get("base"))
+            .and_then(Value::as_object)
+            .and_then(|base| base.get("path"))
+    } else {
+        kvstore.and_then(|kv| kv.get("path"))
+    }
+    .and_then(Value::as_str)
+    .ok_or_else(|| "TensorStore spec is missing its kvstore path".to_owned())?;
+    if path != expected_path {
+        return Err(format!(
+            "Provided path={expected_path} does not match the spec path: {kvstore:?}"
+        ));
+    }
+    Ok(())
 }
 
 /// Prime factors in ascending order, retaining multiplicity.
