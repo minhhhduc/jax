@@ -7,11 +7,76 @@
 
 use std::sync::Arc;
 
+use ndarray::{ArrayView1, ArrayView2};
+
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::host_array::{HostArray, Num, num_to_f64, nums_to_storage, storage_to_nums};
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+/// GMRES's source-level solver selection.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum GmresSolveMethod {
+    Incremental,
+    Batched,
+}
+
+impl Default for GmresSolveMethod {
+    fn default() -> Self {
+        Self::Batched
+    }
+}
+
+impl GmresSolveMethod {
+    pub fn parse(value: &str) -> Result<Self, CoreIrError> {
+        match value {
+            "incremental" => Ok(Self::Incremental),
+            "batched" => Ok(Self::Batched),
+            _ => Err(value_error(format!(
+                "invalid solve_method {value}, must be either 'incremental' or 'batched'"
+            ))),
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Incremental => "incremental",
+            Self::Batched => "batched",
+        }
+    }
+}
+
+/// Shared keyword defaults for `cg`, `bicgstab`, and `gmres`.
+#[derive(Clone, Copy, Debug)]
+pub struct IterativeSolveOptions {
+    pub tol: f64,
+    pub atol: f64,
+    pub maxiter: Option<usize>,
+    pub restart: usize,
+    pub solve_method: GmresSolveMethod,
+}
+
+impl Default for IterativeSolveOptions {
+    fn default() -> Self {
+        Self {
+            tol: 1e-5,
+            atol: 0.0,
+            maxiter: None,
+            restart: 20,
+            solve_method: GmresSolveMethod::default(),
+        }
+    }
+}
+
+impl IterativeSolveOptions {
+    pub fn restart_for(self, size: usize) -> Result<usize, CoreIrError> {
+        if self.restart == 0 {
+            return Err(value_error("gmres restart must be positive"));
+        }
+        Ok(self.restart.min(size))
+    }
 }
 
 fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
@@ -28,19 +93,14 @@ fn values(array: &HostArray) -> Vec<f64> {
 }
 
 fn matvec(matrix: &[f64], vector: &[f64], n: usize) -> Vec<f64> {
-    let mut out = vec![0.0; n];
-    for row in 0..n {
-        let mut sum = 0.0;
-        for column in 0..n {
-            sum += matrix[row * n + column] * vector[column];
-        }
-        out[row] = sum;
-    }
-    out
+    ArrayView2::from_shape((n, n), matrix)
+        .expect("validated square matrix storage")
+        .dot(&ArrayView1::from(vector))
+        .to_vec()
 }
 
 fn dot(left: &[f64], right: &[f64]) -> f64 {
-    left.iter().zip(right.iter()).map(|(a, b)| a * b).sum()
+    ArrayView1::from(left).dot(&ArrayView1::from(right))
 }
 
 fn norm(vector: &[f64]) -> f64 {
@@ -115,6 +175,15 @@ pub fn cg(
             .expect("cg result shape matches the buffer"),
     ) as CoreIrValue;
     Ok((x_array, None))
+}
+
+/// Contract-shaped `cg` entry point using the source keyword defaults.
+pub fn cg_with_options(
+    a: &CoreIrValue,
+    b: &CoreIrValue,
+    options: IterativeSolveOptions,
+) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
+    cg(a, b, options.tol, options.atol, options.maxiter)
 }
 
 /// `jax.scipy.sparse.linalg.bicgstab`: biconjugate gradient stabilized.
@@ -210,6 +279,15 @@ pub fn bicgstab(
             .expect("bicgstab result shape matches the buffer"),
     ) as CoreIrValue;
     Ok((x_array, None))
+}
+
+/// Contract-shaped `bicgstab` entry point using the source keyword defaults.
+pub fn bicgstab_with_options(
+    a: &CoreIrValue,
+    b: &CoreIrValue,
+    options: IterativeSolveOptions,
+) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
+    bicgstab(a, b, options.tol, options.atol, options.maxiter)
 }
 
 fn solve_upper_triangular(r: &[Vec<f64>], rhs: &[f64], k: usize) -> Vec<f64> {
@@ -358,6 +436,26 @@ pub fn gmres(
             .expect("gmres result shape matches the buffer"),
     ) as CoreIrValue;
     Ok((x_array, None))
+}
+
+/// Contract-shaped `gmres` entry point. The dense host seam uses the existing
+/// restarted implementation for both source solve-method descriptors.
+pub fn gmres_with_options(
+    a: &CoreIrValue,
+    b: &CoreIrValue,
+    options: IterativeSolveOptions,
+) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
+    let n = host(b)?.shape().iter().product();
+    let restart = options.restart_for(n)?;
+    let _ = options.solve_method;
+    gmres(
+        a,
+        b,
+        options.tol,
+        options.atol,
+        Some(restart),
+        options.maxiter,
+    )
 }
 
 /// Jacobi iterative solver for diagonally dominant dense row-major `[n, n]` system `A x = b`.
