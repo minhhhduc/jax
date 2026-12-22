@@ -17,6 +17,46 @@ fn value_error(msg: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, msg))
 }
 
+fn not_implemented_error(msg: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::NotImplementedError, msg))
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllGatherContract {
+    pub axis_name: String,
+    pub axis_size: usize,
+    pub shard_len: usize,
+    pub memory_space: String,
+    pub short_circuit: bool,
+}
+
+/// Validates the static arguments of source `all_gather` before the Pallas call.
+pub fn validate_all_gather_contract(
+    axis_names: &[&str],
+    axis_size: usize,
+    shard_len: usize,
+    memory_space: &str,
+) -> Result<AllGatherContract, CoreIrError> {
+    let axis_name = match axis_names {
+        [axis_name] => *axis_name,
+        [] => return Err(value_error("axis_name must contain one axis")),
+        _ => return Err(not_implemented_error("Only one axis supported.")),
+    };
+    if axis_name.is_empty() {
+        return Err(value_error("axis_name must not be empty"));
+    }
+    if axis_size == 0 {
+        return Err(assertion_error("axis_size must be positive"));
+    }
+    Ok(AllGatherContract {
+        axis_name: axis_name.to_string(),
+        axis_size,
+        shard_len,
+        memory_space: memory_space.to_string(),
+        short_circuit: axis_size == 1,
+    })
+}
+
 /// Exact translation of `get_neighbor`.
 pub fn get_neighbor(idx: usize, axis_size: usize, direction: &str) -> Result<usize, CoreIrError> {
     if axis_size == 0 {
