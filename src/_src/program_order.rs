@@ -9,6 +9,19 @@ pub struct ProgramOrderOptions {
 }
 
 impl ProgramOrderOptions {
+    pub fn from_strict_in_out(
+        enforce: bool,
+        strict_in_out: (bool, bool),
+        exclude_argnames: Option<Vec<String>>,
+    ) -> Result<Self, &'static str> {
+        Self::new(
+            enforce,
+            strict_in_out.0,
+            strict_in_out.1,
+            exclude_argnames.unwrap_or_default(),
+        )
+    }
+
     pub fn new(
         enforce: bool,
         strict_in: bool,

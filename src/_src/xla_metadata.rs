@@ -3,7 +3,43 @@
 use std::cell::RefCell;
 use std::collections::BTreeMap;
 
+use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::xla_metadata_lib::{update_metadata, XlaMetadata};
+
+#[derive(Debug, Clone, PartialEq)]
+pub enum MetadataValue {
+    String(String),
+    Bool(bool),
+    Int(i64),
+    Float(f64),
+}
+
+pub fn canonicalize_metadata(
+    entries: &[(String, MetadataValue)],
+) -> Result<Vec<(String, String)>, CoreIrError> {
+    let mut metadata = BTreeMap::new();
+    for (key, value) in entries {
+        let value = match value {
+            MetadataValue::String(value) => value.clone(),
+            MetadataValue::Bool(value) => value.to_string(),
+            MetadataValue::Int(value) => value.to_string(),
+            MetadataValue::Float(value) => value.to_string(),
+        };
+        metadata.insert(key.clone(), value);
+    }
+    Ok(metadata.into_iter().collect())
+}
+
+pub fn validate_ad_metadata(mode: &str) -> Result<(), CoreIrError> {
+    if matches!(mode, "same" | "drop" | "dict") {
+        Ok(())
+    } else {
+        Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!("ad_metadata must be 'same', 'drop', or a dict of metadata, got {mode:?}"),
+        )))
+    }
+}
 
 thread_local! {
     static CURRENT_METADATA: RefCell<Option<XlaMetadata>> = const { RefCell::new(None) };
