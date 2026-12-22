@@ -647,3 +647,29 @@ pub fn with_memory_space_constraint(
         .pop()
         .expect("with_memory_space_constraint returns one value"))
 }
+
+/// Validate the source `pin(..., to=...)` target before native lowering.
+pub fn validate_pin_target(to: Option<&str>) -> Result<(), CoreIrError> {
+    if matches!(to, None | Some("hbm") | Some("vmem")) {
+        Ok(())
+    } else {
+        Err(CoreIrError::Source(value_error("")))
+    }
+}
+
+/// Source `pin`: the Pin custom call remains provider-owned.
+pub fn pin(x: &CoreIrValue, to: Option<&str>) -> Result<CoreIrValue, CoreIrError> {
+    let _ = x;
+    validate_pin_target(to)?;
+    Err(CoreIrError::UnsupportedProvider {
+        operation: "state.pin (native lowering)",
+    })
+}
+
+/// Source `unpin`: the Unpin custom call remains provider-owned.
+pub fn unpin(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let _ = x;
+    Err(CoreIrError::UnsupportedProvider {
+        operation: "state.unpin (native lowering)",
+    })
+}

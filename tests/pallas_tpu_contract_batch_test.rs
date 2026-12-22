@@ -1,4 +1,6 @@
 use jax::_src::dtypes::DType;
+use jax::_src::pallas::mosaic::core::MemorySpace;
+use jax::_src::pallas::mosaic::primitives::validate_memory_space_constraint;
 use jax::experimental::pallas::ops::tpu::{
     all_gather::{all_gather_ring, get_neighbor, validate_all_gather_contract},
     example_kernel::double,
@@ -98,4 +100,26 @@ fn tpu_flash_attention_and_random_contracts() {
 
     assert_eq!(blocked_iota(&[2, 2], &[4, 8]).unwrap(), vec![0, 1, 8, 9]);
     assert_eq!(compute_scalar_offset(&[1, 2], &[4, 8], &[2, 2]).unwrap(), 20);
+}
+
+#[test]
+fn tpu_memory_space_contracts_match_frontend_limits() {
+    assert_eq!(jax::pallas::tpu::VMEM.value(), "vmem");
+    assert_eq!(jax::pallas::tpu::SMEM.value(), "smem");
+    assert_eq!(jax::pallas::tpu::HBM.value(), "hbm");
+    for space in [MemorySpace::Hbm, MemorySpace::Vmem, MemorySpace::Smem] {
+        assert!(validate_memory_space_constraint(Some(space)).is_ok());
+    }
+    for space in [
+        MemorySpace::VmemShared,
+        MemorySpace::Cmem,
+        MemorySpace::Semaphore,
+    ] {
+        let error = validate_memory_space_constraint(Some(space)).unwrap_err();
+        assert!(matches!(
+            error,
+            jax::_src::core::CoreIrError::Source(ref source)
+                if source.class() == jax::_src::core::SourceErrorClass::NotImplementedError
+        ));
+    }
 }
