@@ -69,3 +69,7 @@ path = "tests/export_back_compat_lapack_sharding_batch_test.rs"
 [[test]]
 name = "export_back_compat_cuda_solver_batch_test"
 path = "tests/export_back_compat_cuda_solver_batch_test.rs"
+
+[[test]]
+name = "export_back_compat_cuda_remaining_batch_test"
+path = "tests/export_back_compat_cuda_remaining_batch_test.rs"
