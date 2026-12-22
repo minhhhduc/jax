@@ -4,7 +4,8 @@ use crate::_src::core::CoreIrError;
 
 pub use crate::_src::debugger::*;
 pub use crate::_src::debugging::{
-    DebugEffect, OrderedDebugEffect, debug_callback as callback, debug_print as print,
+    DebugEffect, OrderedDebugEffect, debug_callback as callback, debug_log as log,
+    debug_print as print,
 };
 
 pub const DEBUG_PUBLIC_EXPORTS: &[&str] = &[

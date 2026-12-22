@@ -58,6 +58,8 @@ fn register_debug_effect_types() {
         crate::_src::effects::remat_allowed_effects.add_type::<DebugEffect>();
         crate::_src::effects::remat_allowed_effects.add_type::<OrderedDebugEffect>();
         crate::_src::effects::custom_derivatives_allowed_effects.add_type::<DebugEffect>();
+        crate::_src::effects::partial_eval_kept_effects.add_type::<DebugEffect>();
+        crate::_src::effects::partial_eval_kept_effects.add_type::<OrderedDebugEffect>();
     });
 }
 
@@ -67,7 +69,7 @@ pub fn register_debug_effects() {
 }
 
 /// The source's effect registries after [`register_debug_effects`].
-pub fn registered_debug_effect_sets() -> [&'static EffectTypeSet; 5] {
+pub fn registered_debug_effect_sets() -> [&'static EffectTypeSet; 6] {
     register_debug_effect_types();
     [
         &crate::_src::effects::ordered_effects,
@@ -75,6 +77,7 @@ pub fn registered_debug_effect_sets() -> [&'static EffectTypeSet; 5] {
         &crate::_src::effects::control_flow_allowed_effects,
         &crate::_src::effects::remat_allowed_effects,
         &crate::_src::effects::custom_derivatives_allowed_effects,
+        &crate::_src::effects::partial_eval_kept_effects,
     ]
 }
 
@@ -138,6 +141,16 @@ pub fn debug_print(
         partitioned,
         placeholder_count,
     })
+}
+
+/// Source `debug_log`, sharing the debug-print frontend contract.
+pub fn debug_log(
+    format: impl Into<String>,
+    arg_count: usize,
+    ordered: bool,
+    partitioned: bool,
+) -> Result<DebugPrintSpec, CoreIrError> {
+    debug_print(format, arg_count, ordered, partitioned)
 }
 
 fn count_format_placeholders(format: &str) -> Result<usize, CoreIrError> {
