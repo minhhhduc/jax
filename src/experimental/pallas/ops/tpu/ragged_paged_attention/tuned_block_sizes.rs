@@ -10,6 +10,13 @@ fn value_error(message: impl Into<String>) -> crate::_src::core::CoreIrError {
     ))
 }
 
+fn assertion_error(message: impl Into<String>) -> crate::_src::core::CoreIrError {
+    crate::_src::core::CoreIrError::Source(crate::_src::core::SourceError::new(
+        crate::_src::core::SourceErrorClass::AssertionError,
+        message,
+    ))
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct TunedBlockKey<'a> {
     pub q_dtype: &'a str,
@@ -50,11 +57,53 @@ pub fn lookup_tpu_v6(key: TunedBlockKey<'_>) -> Option<(usize, usize)> {
 /// Source `next_power_of_2`, with an explicit error for the invalid zero input.
 pub fn next_power_of_2(value: usize) -> Result<usize, crate::_src::core::CoreIrError> {
     if value == 0 {
-        return Err(value_error("x must be positive and fit in usize"));
+        return Err(assertion_error("x must be positive"));
     }
     value
         .checked_next_power_of_two()
-        .ok_or_else(|| value_error("x must be positive and fit in usize"))
+        .ok_or_else(|| assertion_error("x must be positive"))
+}
+
+/// Source `get_tpu_version` for a resolved device kind.
+pub fn get_tpu_version(device_kind: &str) -> Result<i32, crate::_src::core::CoreIrError> {
+    if !device_kind.contains("TPU") {
+        return Ok(-1);
+    }
+    if device_kind == "TPU7x" {
+        return Ok(7);
+    }
+    let digits: String = device_kind
+        .strip_prefix("TPU")
+        .unwrap_or_default()
+        .trim_start()
+        .strip_prefix('v')
+        .unwrap_or_else(|| {
+            device_kind
+                .strip_prefix("TPU")
+                .unwrap_or_default()
+                .trim_start()
+        })
+        .chars()
+        .take_while(char::is_ascii_digit)
+        .collect();
+    digits
+        .parse::<i32>()
+        .map_err(|_| assertion_error(device_kind))
+}
+
+/// Source `get_device_name` for a resolved device kind.
+pub fn get_device_name(
+    device_kind: &str,
+    num_devices: Option<usize>,
+) -> String {
+    let name = match get_tpu_version(device_kind) {
+        Ok(version) if version >= 0 => format!("TPU v{version}"),
+        _ => device_kind.split_whitespace().take(2).collect::<Vec<_>>().join(" "),
+    };
+    match num_devices {
+        Some(count) => format!("{name}-{count}"),
+        None => name,
+    }
 }
 
 /// Normalize the lookup key using the same power-of-two and 128-wide rounding
@@ -140,4 +189,11 @@ pub fn get_min_page_size(
     min_page_size: usize,
 ) -> Result<usize, crate::_src::core::CoreIrError> {
     Ok((next_power_of_2(max_model_len)? / MAX_PAGES_PER_SEQ).max(min_page_size))
+}
+
+/// Source default `min_page_size=16` convenience form.
+pub fn get_min_page_size_default(
+    max_model_len: usize,
+) -> Result<usize, crate::_src::core::CoreIrError> {
+    get_min_page_size(max_model_len, 16)
 }
