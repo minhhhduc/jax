@@ -7,6 +7,19 @@ pub struct DistributedState {
     pub coordinator_address: Option<String>,
     pub num_processes: usize,
     pub process_id: usize,
+    pub local_device_ids: Vec<usize>,
+    pub partition_index: Option<usize>,
+    pub coordinator_bind_address: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DistributedInitOptions {
+    pub coordinator_address: Option<String>,
+    pub num_processes: Option<usize>,
+    pub process_id: Option<usize>,
+    pub local_device_ids: Vec<usize>,
+    pub coordinator_bind_address: Option<String>,
+    pub partition_index: Option<usize>,
 }
 
 static STATE: LazyLock<Mutex<Option<DistributedState>>> = LazyLock::new(|| Mutex::new(None));
@@ -20,17 +33,31 @@ pub fn initialize(
     num_processes: usize,
     process_id: usize,
 ) -> Result<(), &'static str> {
+    initialize_with_options(DistributedInitOptions {
+        coordinator_address,
+        num_processes: Some(num_processes),
+        process_id: Some(process_id),
+        ..DistributedInitOptions::default()
+    })
+}
+
+pub fn initialize_with_options(options: DistributedInitOptions) -> Result<(), &'static str> {
+    let num_processes = options.num_processes.ok_or("Number of processes must be defined.")?;
+    let process_id = options.process_id.ok_or("The process id of the current process must be defined.")?;
     if num_processes == 0 || process_id >= num_processes {
-        return Err("Invalid num_processes or process_id.");
+        return Err("process_id and num_processes must be nonnegative, with process_id < num_processes.");
     }
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_some() {
         return Err("jax.distributed.initialize() has already been called.");
     }
     *guard = Some(DistributedState {
-        coordinator_address,
+        coordinator_address: options.coordinator_address,
         num_processes,
         process_id,
+        local_device_ids: options.local_device_ids,
+        partition_index: options.partition_index,
+        coordinator_bind_address: options.coordinator_bind_address,
     });
     Ok(())
 }
