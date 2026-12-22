@@ -309,3 +309,7 @@ path = "tests/runtime_debug_profiler_batch_test.rs"
 [[test]]
 name = "runtime_platform_contract_batch_test"
 path = "tests/runtime_platform_contract_batch_test.rs"
+
+[[test]]
+name = "basearray_cache_jaxpr_contract_batch_test"
+path = "tests/basearray_cache_jaxpr_contract_batch_test.rs"
