@@ -43,6 +43,13 @@ pub fn set_pickle_provider(value: Option<Arc<dyn PickleProvider>>) {
     *provider().write().expect("pickle provider lock poisoned") = value;
 }
 
+pub fn has_pickle_provider() -> bool {
+    provider()
+        .read()
+        .expect("pickle provider lock poisoned")
+        .is_some()
+}
+
 /// Serialize one host value through the installed cloudpickle provider.
 pub fn dumps(value: &CoreIrValue) -> Result<Vec<u8>, PickleError> {
     let provider = provider()

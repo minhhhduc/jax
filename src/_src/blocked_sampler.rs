@@ -67,8 +67,12 @@ impl KeyGrid {
         if index.len() != self.shape.len() {
             return None;
         }
-        let mut flat = 0usize;
-        for (&coordinate, &dim) in index.iter().zip(self.shape.iter()) {
+        let mut flat = *index.first()?;
+        if flat >= self.shape[0] {
+            return None;
+        }
+        for (axis, &coordinate) in index.iter().enumerate().skip(1) {
+            let dim = self.shape[axis];
             if coordinate >= dim {
                 return None;
             }
@@ -97,6 +101,20 @@ pub fn blocked_fold_in(
     if tile_size.contains(&0) {
         return Err(value_error("tile_size entries must be positive"));
     }
+    if block_size
+        .iter()
+        .zip(tile_size)
+        .any(|(block, tile)| block % tile != 0)
+    {
+        return Err(value_error("block_size entries must be divisible by tile_size entries"));
+    }
+    if block_index
+        .iter()
+        .zip(total_size.iter().zip(block_size))
+        .any(|(&index, (&total, &block))| index >= num_blocks(total, block))
+    {
+        return Err(value_error("block_index is outside total_size"));
+    }
     let block_size_in_tiles: Vec<usize> = block_size
         .iter()
         .zip(tile_size.iter())
@@ -107,7 +125,9 @@ pub fn blocked_fold_in(
         .zip(tile_size.iter())
         .map(|(&total, &tile)| total.div_ceil(tile))
         .collect();
-    let count: usize = block_size_in_tiles.iter().product();
+    let count = block_size_in_tiles.iter().try_fold(1usize, |count, &size| {
+        count.checked_mul(size)
+    }).ok_or_else(|| value_error("blocked sampler tile count overflows usize"))?;
     let mut keys = Vec::with_capacity(count);
     let mut prefix = vec![0usize; block_size_in_tiles.len()];
     for flat in 0..count {
@@ -124,7 +144,9 @@ pub fn blocked_fold_in(
             &total_size_in_tiles,
             &prefix,
         );
-        keys.push(global_key.fold_in(tile_index as u32));
+        let tile_index = u32::try_from(tile_index)
+            .map_err(|_| value_error("blocked sampler tile index overflows u32"))?;
+        keys.push(global_key.fold_in(tile_index));
     }
     Ok(KeyGrid {
         shape: block_size_in_tiles,
@@ -148,6 +170,9 @@ where
         return Err(value_error(
             "block_size, tile_size and the key grid must have equal rank",
         ));
+    }
+    if tile_size.contains(&0) || block_size.iter().zip(tile_size).any(|(block, tile)| block % tile != 0) {
+        return Err(value_error("block_size entries must be divisible by tile_size entries"));
     }
     let size_in_tiles: Vec<usize> = block_size
         .iter()

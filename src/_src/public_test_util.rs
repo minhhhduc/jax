@@ -11,12 +11,26 @@ pub const EPS: f64 = 1e-4;
 pub fn default_tolerance(dtype: &str) -> Result<f64, SourceError> {
     match dtype {
         "bool" | "int" | "uint" => Ok(0.0),
+        "float16" => Ok(1e-3),
+        "bfloat16" => Ok(1e-2),
         "float32" | "complex64" => Ok(1e-6),
         "float64" | "complex128" => Ok(1e-15),
         _ => Err(SourceError::new(
             SourceErrorClass::KeyError,
             format!("unknown dtype: {dtype}"),
         )),
+    }
+}
+
+pub fn default_gradient_tolerance(dtype: &str) -> Result<f64, SourceError> {
+    match dtype {
+        "float16" => Ok(1e-2),
+        "bfloat16" => Ok(1e-1),
+        "float32" => Ok(2e-3),
+        "float64" => Ok(1e-5),
+        "complex64" => Ok(1e-3),
+        "complex128" => Ok(1e-5),
+        _ => default_tolerance(dtype),
     }
 }
 
@@ -65,16 +79,37 @@ pub fn check_close(
     }
     let atol = atol.unwrap_or(EPS);
     let rtol = rtol.unwrap_or(EPS);
-    if x.iter()
-        .zip(y)
-        .any(|(left, right)| (left - right).abs() > atol + rtol * right.abs())
-    {
+    if x.iter().zip(y).any(|(left, right)| {
+        *left != *right
+            && (!left.is_finite()
+                || !right.is_finite()
+                || (left - right).abs() > atol + rtol * right.abs())
+    }) {
         return Err(SourceError::new(
             SourceErrorClass::AssertionError,
             "arrays are not close",
         ));
     }
     Ok(())
+}
+
+/// Check a scalar-vector JVP against the finite-difference contract.
+pub fn check_jvp_scalar<F, J>(
+    f: F,
+    f_jvp: J,
+    args: &[f64],
+    tangent: &[f64],
+    atol: Option<f64>,
+    rtol: Option<f64>,
+    eps: f64,
+) -> Result<(), SourceError>
+where
+    F: Fn(&[f64]) -> Vec<f64>,
+    J: Fn(&[f64], &[f64]) -> (Vec<f64>, Vec<f64>),
+{
+    let (value, tangent_value) = f_jvp(args, tangent);
+    check_close(&value, &f(args), atol, rtol)?;
+    check_close(&tangent_value, &numerical_jvp(&f, args, tangent, eps)?, atol, rtol)
 }
 
 pub fn numerical_jvp(
