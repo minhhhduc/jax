@@ -17,6 +17,18 @@ pub struct GridExecutionContract {
     pub num_threads: usize,
 }
 
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct AllocationKeyAndValue {
+    pub key: Vec<usize>,
+    pub value_shape: Vec<usize>,
+}
+
+impl AllocationKeyAndValue {
+    pub fn shape(&self) -> &[usize] {
+        &self.value_shape
+    }
+}
+
 fn checked_product(values: &[usize]) -> Result<usize, CoreIrError> {
     values.iter().try_fold(1usize, |product, value| {
         product.checked_mul(*value).ok_or_else(|| {
@@ -26,6 +38,48 @@ fn checked_product(values: &[usize]) -> Result<usize, CoreIrError> {
             ))
         })
     })
+}
+
+pub fn get_grid_bounds(
+    grid: &[Option<usize>],
+    num_dynamic_grid_bounds: usize,
+) -> Result<Vec<usize>, CoreIrError> {
+    if num_dynamic_grid_bounds > 0 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "Dynamic grid bounds not (yet) supported in GPU interpret mode.",
+        )));
+    }
+    grid.iter()
+        .map(|bound| {
+            bound.ok_or_else(|| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::ValueError,
+                    "GPU interpret grid bounds must be integers",
+                ))
+            })
+        })
+        .collect()
+}
+
+pub fn validate_input_output_aliases(
+    aliases: &[(usize, usize)],
+    input_count: usize,
+    output_count: usize,
+) -> Result<(), CoreIrError> {
+    for &(input, output) in aliases {
+        if input >= input_count || output >= output_count {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                format!("Invalid input/output alias ({input}, {output})"),
+            )));
+        }
+    }
+    Ok(())
+}
+
+pub fn grid_size(grid: &[usize]) -> Result<usize, CoreIrError> {
+    checked_product(grid)
 }
 
 /// Resolves the source grid/cluster/thread contract before allocation.

@@ -5,3 +5,9 @@ pub mod jaxpr_interpret;
 pub mod params;
 pub mod race_detection_state;
 pub mod shared_memory;
+
+pub use params::{
+    InterpretGPUParams, current_gpu_interpret_mode, force_gpu_interpret_mode,
+    get_interpret_effects, set_gpu_interpret_mode,
+};
+pub use shared_memory::{GpuLoggingInfo, HostAllocationKey, HostAllocationRequest};

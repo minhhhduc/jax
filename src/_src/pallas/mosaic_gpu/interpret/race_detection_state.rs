@@ -42,6 +42,10 @@ impl GPURaceDetectionState {
         self.lock.lock().unwrap().races_found
     }
 
+    pub fn reset(&self) {
+        *self.lock.lock().unwrap() = Inner::default();
+    }
+
     pub fn tag_ref_union_member(
         &self,
         key: impl Into<String>,
@@ -129,5 +133,25 @@ impl GPURaceDetectionState {
             return Ok(());
         }
         Ok(())
+    }
+
+    pub fn check_read(
+        &self,
+        thread: &str,
+        clock: &NpVectorClock,
+        buffer_key: &str,
+        source_info: Option<&str>,
+    ) -> Result<(), CoreIrError> {
+        self.check_ref_union(thread, clock, buffer_key, false, source_info)
+    }
+
+    pub fn check_write(
+        &self,
+        thread: &str,
+        clock: &NpVectorClock,
+        buffer_key: &str,
+        source_info: Option<&str>,
+    ) -> Result<(), CoreIrError> {
+        self.check_ref_union(thread, clock, buffer_key, true, source_info)
     }
 }
