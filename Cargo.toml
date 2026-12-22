@@ -293,3 +293,7 @@ path = "tests/experimental_source_mapper_roofline_batch_test.rs"
 [[test]]
 name = "experimental_key_reuse_cache_pallas_batch_test"
 path = "tests/experimental_key_reuse_cache_pallas_batch_test.rs"
+
+[[test]]
+name = "internal_test_util_complete_contract_batch_test"
+path = "tests/internal_test_util_complete_contract_batch_test.rs"
