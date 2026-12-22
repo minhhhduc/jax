@@ -229,3 +229,7 @@ path = "tests/sharding_array_mesh_contract_batch_test.rs"
 [[test]]
 name = "custom_frontend_contract_batch_test"
 path = "tests/custom_frontend_contract_batch_test.rs"
+
+[[test]]
+name = "experimental_array_serialization_contract_batch_test"
+path = "tests/experimental_array_serialization_contract_batch_test.rs"
