@@ -405,3 +405,23 @@ fn lowers_filecheck_padding_sort_and_top_k_contracts() {
     assert!(mlir.contains("stablehlo.sort"), "{mlir}");
     assert!(mlir.contains("chlo.top_k"), "{mlir}");
 }
+
+#[test]
+fn filecheck_module_names_are_preserved() {
+    let jaxpr = Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![],
+        vec![],
+        vec![],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    for name in ["jit_neg", "jit_foo"] {
+        let mlir = lower_jaxpr_to_stablehlo(name, &jaxpr).unwrap();
+        assert!(mlir.starts_with(&format!("module @{name} {{")), "{mlir}");
+    }
+}
