@@ -8,6 +8,25 @@ pub const DEFAULT_MASK_VALUE: f32 = -0.7 * f32::MAX;
 pub const NUM_LANES: usize = 128;
 pub const NUM_SUBLANES: usize = 8;
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SegmentIds {
+    pub q_shape: Vec<usize>,
+    pub kv_shape: Vec<usize>,
+}
+
+#[derive(Debug, Clone, PartialEq)]
+pub struct FlashAttentionContract {
+    pub q_shape: Vec<usize>,
+    pub k_shape: Vec<usize>,
+    pub v_shape: Vec<usize>,
+    pub bias_shape: Option<Vec<usize>>,
+    pub segment_ids: Option<SegmentIds>,
+    pub causal: bool,
+    pub sm_scale: f64,
+    pub block_sizes: BlockSizes,
+    pub debug: bool,
+}
+
 fn verify_major_minor(
     prefix: &str,
     suffix: &str,
@@ -174,6 +193,51 @@ pub fn validate_attention_contract(
     Ok((*batch_size, *num_heads, *q_seq_len, *kv_seq_len, *d_model))
 }
 
+/// Builds the public `flash_attention` descriptor without selecting a native kernel.
+#[allow(clippy::too_many_arguments)]
+pub fn build_flash_attention_contract(
+    q_shape: &[usize],
+    k_shape: &[usize],
+    v_shape: &[usize],
+    bias_shape: Option<&[usize]>,
+    segment_shapes: Option<(&[usize], &[usize])>,
+    causal: bool,
+    sm_scale: f64,
+    block_sizes: Option<BlockSizes>,
+    debug: bool,
+) -> Result<FlashAttentionContract, CoreIrError> {
+    let (batch_size, num_heads, q_seq_len, kv_seq_len, d_model) = validate_attention_contract(
+        q_shape,
+        k_shape,
+        v_shape,
+        bias_shape,
+        segment_shapes.map(|(q, _)| q),
+        segment_shapes.map(|(_, kv)| kv),
+    )?;
+    let block_sizes = block_sizes.unwrap_or(BlockSizes::get_default(
+        batch_size,
+        num_heads,
+        q_seq_len,
+        kv_seq_len,
+        d_model,
+    ));
+    block_sizes.validate()?;
+    Ok(FlashAttentionContract {
+        q_shape: q_shape.to_vec(),
+        k_shape: k_shape.to_vec(),
+        v_shape: v_shape.to_vec(),
+        bias_shape: bias_shape.map(<[usize]>::to_vec),
+        segment_ids: segment_shapes.map(|(q, kv)| SegmentIds {
+            q_shape: q.to_vec(),
+            kv_shape: kv.to_vec(),
+        }),
+        causal,
+        sm_scale,
+        block_sizes,
+        debug,
+    })
+}
+
 /// Source `_verify_block` helper.
 pub fn verify_block(
     block_name: &str,
@@ -193,6 +257,11 @@ pub fn verify_block(
         )));
     }
     Ok(())
+}
+
+/// Source `below_or_on_diag` helper used by the causal kernel planner.
+pub fn below_or_on_diag(r: usize, r_blk_size: usize, c: usize, c_blk_size: usize) -> bool {
+    (r + 1) * r_blk_size - 1 > c * c_blk_size
 }
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
