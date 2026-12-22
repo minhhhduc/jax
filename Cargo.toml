@@ -50,6 +50,10 @@ path = "ci/utilities/report_resultstore_link.rs"
 name = "report_resultstore_link_test"
 path = "tests/ci/utilities/report_resultstore_link_test.rs"
 
+[[test]]
+name = "build_tools_contract_batch_test"
+path = "tests/build_tools_contract_batch_test.rs"
+
 [[bin]]
 name = "generate_invocation_id"
 path = "ci/utilities/generate_invocation_id.rs"
