@@ -21,9 +21,9 @@ use jax::_src::pallas::mosaic::{
         needs_semaphore, should_await_prefetch,
     },
     primitives::{
-        primitive_boundary, validate_async_copy_descriptor, validate_async_wait_send,
-        validate_pack_elementwise, validate_request_p_state, validate_stochastic_round,
-        validate_trace_value, validate_unpack_elementwise,
+        bitcast_abstract_eval, canonicalize_bitcast_dim, primitive_boundary, validate_async_copy_descriptor,
+        validate_async_wait_send, validate_pack_elementwise, validate_request_p_state,
+        validate_roll, validate_stochastic_round, validate_trace_value, validate_unpack_elementwise,
     },
     random::{
         TPU_KEY_SHAPE, fold_in, seed_func, stateful_bits, validate_bit_width,
@@ -173,6 +173,15 @@ fn lowering_and_pipeline_contracts_validate_before_native_boundary() {
 
 #[test]
 fn mosaic_primitives_and_sparse_core_contracts_match_source_checks() {
+    assert_eq!(canonicalize_bitcast_dim(4, -1).unwrap(), 3);
+    assert_eq!(
+        bitcast_abstract_eval(&[8], DType::Int32, DType::Int8, 0).unwrap(),
+        vec![32]
+    );
+    assert!(canonicalize_bitcast_dim(1, -2).is_err());
+    assert!(validate_roll(2, Some(1), 0, Some(2), Some(1)).is_ok());
+    assert!(validate_roll(2, Some(-1), 0, None, None).is_err());
+    assert!(validate_roll(2, None, 0, Some(1), None).is_err());
     assert!(validate_async_copy_descriptor(true, true, true).is_ok());
     assert!(validate_async_copy_descriptor(false, false, false).is_ok());
     assert!(validate_async_copy_descriptor(true, false, true).is_err());
@@ -229,4 +238,19 @@ fn mosaic_primitives_and_sparse_core_contracts_match_source_checks() {
         &[],
     )
     .unwrap();
+
+    for export in [
+        "bitcast",
+        "conv",
+        "load",
+        "pack_elementwise",
+        "request_p_state",
+        "roll",
+        "stochastic_round",
+        "store",
+        "trace_value",
+        "unpack_elementwise",
+    ] {
+        assert!(jax::pallas::tpu::has_tpu_export(export), "missing {export}");
+    }
 }
