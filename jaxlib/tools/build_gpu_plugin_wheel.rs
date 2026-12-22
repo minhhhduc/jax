@@ -1,5 +1,7 @@
 //! Contract for jaxlib/tools/build_gpu_plugin_wheel.py.
 
+use std::path::{Path, PathBuf};
+
 use super::build_utils::{
     self, platform_tag, setup_cfg as render_setup_cfg, validate_cuda_versions,
     validate_required, BuildToolsError, WheelBuildPlan,
@@ -80,5 +82,20 @@ pub fn setup_cfg(options: &GpuPluginWheelOptions) -> Result<String, BuildToolsEr
         &platform_tag(&options.cpu, options.accelerator())?,
         true,
     ))
+}
+
+pub fn write_setup_cfg(
+    sources_path: &Path,
+    options: &GpuPluginWheelOptions,
+) -> Result<PathBuf, BuildToolsError> {
+    std::fs::create_dir_all(sources_path)
+        .map_err(|error| BuildToolsError::Io(error.to_string()))?;
+    let path = sources_path.join("setup.cfg");
+    std::fs::write(
+        &path,
+        render_setup_cfg(&platform_tag(&options.cpu, options.accelerator())?, true),
+    )
+    .map_err(|error| BuildToolsError::Io(error.to_string()))?;
+    Ok(path)
 }
 

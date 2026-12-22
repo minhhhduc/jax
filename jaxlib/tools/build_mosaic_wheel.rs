@@ -1,5 +1,7 @@
 //! Contract for jaxlib/tools/build_mosaic_wheel.py.
 
+use std::path::{Path, PathBuf};
+
 use super::build_utils::{
     self, platform_tag, setup_cfg as render_setup_cfg, validate_required, BuildToolsError,
     WheelBuildPlan,
@@ -56,5 +58,17 @@ pub fn assemble_sources(
 
 pub fn setup_cfg(options: &MosaicWheelOptions) -> Result<String, BuildToolsError> {
     Ok(render_setup_cfg(&platform_tag(&options.cpu, "none")?, true))
+}
+
+pub fn write_setup_cfg(
+    sources_path: &Path,
+    options: &MosaicWheelOptions,
+) -> Result<PathBuf, BuildToolsError> {
+    std::fs::create_dir_all(sources_path)
+        .map_err(|error| BuildToolsError::Io(error.to_string()))?;
+    let path = sources_path.join("setup.cfg");
+    std::fs::write(&path, render_setup_cfg(&platform_tag(&options.cpu, "none")?, true))
+        .map_err(|error| BuildToolsError::Io(error.to_string()))?;
+    Ok(path)
 }
 
