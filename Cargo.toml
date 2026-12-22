@@ -101,3 +101,7 @@ path = "tests/export_back_compat_residual_fixture_batch_test.rs"
 [[test]]
 name = "jaxlib_cpu_lapack_contract_test"
 path = "tests/jaxlib_cpu_lapack_contract_test.rs"
+
+[[test]]
+name = "jaxlib_cpu_kernels_contract_test"
+path = "tests/jaxlib_cpu_kernels_contract_test.rs"
