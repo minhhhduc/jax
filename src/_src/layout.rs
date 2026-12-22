@@ -138,4 +138,13 @@ impl<S> Format<S> {
     pub fn new(layout: Option<Layout>, sharding: Option<S>) -> Self {
         Self { layout, sharding }
     }
+
+    pub fn validate(&self) -> Result<(), CoreIrError> {
+        if self.layout.is_some() && self.sharding.is_none() {
+            return Err(value_error(
+                "Sharding has to be concrete when layout is of type Layout",
+            ));
+        }
+        Ok(())
+    }
 }
