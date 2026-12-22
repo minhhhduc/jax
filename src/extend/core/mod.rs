@@ -12,6 +12,8 @@ pub use crate::_src::core::{
     jaxprs_in_params, mapped_aval, new_jaxpr_eqn, nonempty_axis_env, primal_dtype_to_tangent_dtype,
     set_current_trace, subjaxprs, take_current_trace, unmapped_aval, valid_jaxtype,
 };
+#[allow(non_upper_case_globals)]
+pub const array_types: &[&str] = &["HostArray", "TypedNdArray"];
 pub use crate::_src::core::{
     unsafe_am_i_under_a_jit as unsafe_am_i_under_a_jit_DO_NOT_USE,
     unsafe_am_i_under_a_vmap as unsafe_am_i_under_a_vmap_DO_NOT_USE,
@@ -22,7 +24,9 @@ pub use crate::_src::linear_util::DebugInfo;
 
 /// Source `Jaxpr` is exported under both names.
 pub use crate::_src::core::Jaxpr as ClosedJaxpr;
-pub use crate::_src::lax::eval_jaxpr::{create_call_primitive, register_call_primitive_rules};
+pub use crate::_src::lax::eval_jaxpr::{
+    create_call_primitive, eval_jaxpr_transpose, register_call_primitive_rules,
+};
 
 /// Source `Token` is the abstract token aval in the Rust representation.
 pub type Token = AbstractToken;

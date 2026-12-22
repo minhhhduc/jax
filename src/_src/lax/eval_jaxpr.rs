@@ -190,7 +190,7 @@ fn eval_jaxpr_batch(
     Ok((bound, out_dims))
 }
 
-fn eval_jaxpr_transpose(
+pub fn eval_jaxpr_transpose(
     ct: CoreIrValue,
     args: &[CoreIrValue],
     params: &JaxprParams,
