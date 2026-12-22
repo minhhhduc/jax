@@ -64,6 +64,8 @@ pub const MOSAIC_GPU_PUBLIC_EXPORTS: &[&str] = &[
     "RefUnion",
     "Replicated",
     "SemaphoreType",
+    "SemaphoreSignal",
+    "ShapeDtypeStruct",
     "SMEM",
     "TMEM",
     "TMEMLayout",
