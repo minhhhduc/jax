@@ -9,6 +9,12 @@ pub mod mlir;
 pub mod mosaic_gpu;
 pub mod triton;
 
+pub const LIB_PUBLIC_EXPORTS: &[&str] = &["check_jaxlib_version", "cuda_path_from_environment"];
+
+pub fn has_lib_export(name: &str) -> bool {
+    LIB_PUBLIC_EXPORTS.contains(&name)
+}
+
 use std::error::Error;
 use std::fmt;
 use std::path::{Path, PathBuf};

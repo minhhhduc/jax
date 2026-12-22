@@ -273,3 +273,7 @@ path = "tests/numpy_array_methods_hijax_contract_batch_test.rs"
 [[test]]
 name = "runtime_frontend_contract_batch_test"
 path = "tests/runtime_frontend_contract_batch_test.rs"
+
+[[test]]
+name = "lib_frontend_contract_batch_test"
+path = "tests/lib_frontend_contract_batch_test.rs"
