@@ -7,6 +7,24 @@
 
 pub const EXPORTED_FLATBUFFER_FILE_IDENTIFIER: &str = "JXEX";
 
+pub const GENERATED_TABLES: &[&str] = &[
+    "PyTreeDef",
+    "AbstractDevice",
+    "AbstractMesh",
+    "PartitionSpecOneAxis",
+    "PartitionSpec",
+    "NamedSharding",
+    "AbstractValue",
+    "Sharding",
+    "Effect",
+    "DisabledSafetyCheck",
+    "Exported",
+];
+
+pub fn has_generated_table(name: &str) -> bool {
+    GENERATED_TABLES.contains(&name)
+}
+
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
 pub enum PyTreeDefKind {

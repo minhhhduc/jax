@@ -281,3 +281,7 @@ path = "tests/lib_frontend_contract_batch_test.rs"
 [[test]]
 name = "top_level_frontend_contract_batch_test"
 path = "tests/top_level_frontend_contract_batch_test.rs"
+
+[[test]]
+name = "export_generated_contract_batch_test"
+path = "tests/export_generated_contract_batch_test.rs"
