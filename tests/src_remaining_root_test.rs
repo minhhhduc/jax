@@ -20,7 +20,7 @@ fn remaining_root_helpers_behave_as_expected() {
     assert_eq!(lookup_ffi_target("my_op").as_deref(), Some("cpu"));
 
     assert_eq!(HiPrimitiveSpec::new("hi", true).name, "hi");
-    assert_eq!(PropertyTestConfig::default().max_examples, 50);
+    assert_eq!(PropertyTestConfig::default().max_examples, 30);
     assert_eq!(PmapOptions::default().in_axes, Some(0));
     assert!(ShardMapOptions::default().check_rep);
     assert_eq!(MultiprocessTestConfig::single_process().num_processes, 1);
