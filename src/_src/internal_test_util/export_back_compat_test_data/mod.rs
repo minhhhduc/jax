@@ -18,6 +18,10 @@ pub mod cpu_triangular_solve_blas_trsm;
 pub mod cpu_tridiagonal_solve_lapack_gtsv;
 pub mod cpu_tridiagonal_lapack_sytrd_hetrd;
 pub mod cuda_digamma;
+pub mod cuda_cholesky_solver_potrf;
+pub mod cuda_eigh_cusolver_syev;
+pub mod cuda_lu_cusolver_getrf;
+pub mod cuda_qr_cusolver_geqrf;
 pub mod annotate_data_placement;
 pub mod export_with_memory_space;
 pub mod export_with_multiple_meshes;
@@ -126,4 +130,29 @@ pub(super) fn fixture_descriptor(
         xla_call_module_version: version,
         nr_devices: 1,
     }
+}
+
+pub(super) fn platform_fixture_descriptor(
+    platform: &str,
+    date: &str,
+    version: u32,
+    operation: &str,
+    targets: &[&str],
+    input_shapes: &[&[usize]],
+    input_dtypes: &[&str],
+    output_shapes: &[&[usize]],
+    output_dtypes: &[&str],
+) -> CompatTestData {
+    let mut data = fixture_descriptor(
+        date,
+        version,
+        operation,
+        targets,
+        input_shapes,
+        input_dtypes,
+        output_shapes,
+        output_dtypes,
+    );
+    data.platform = platform.to_owned();
+    data
 }
