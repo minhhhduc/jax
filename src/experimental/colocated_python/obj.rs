@@ -2,7 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::{LazyLock, Mutex};
 
 use crate::_src::core::{SourceError, SourceErrorClass};
 
@@ -81,4 +81,28 @@ impl InstanceRegistry {
             .expect("colocated instance registry lock poisoned")
             .clear();
     }
+
+    pub fn devices(&self, uid: u64) -> Result<BTreeSet<u64>, SourceError> {
+        self.storage
+            .lock()
+            .expect("colocated instance registry lock poisoned")
+            .get(&uid)
+            .cloned()
+            .ok_or_else(|| {
+                SourceError::new(
+                    SourceErrorClass::KeyError,
+                    format!("unknown colocated Python instance {uid}"),
+                )
+            })
+    }
+}
+
+pub static SINGLETON_INSTANCE_REGISTRY: LazyLock<InstanceRegistry> =
+    LazyLock::new(InstanceRegistry::new);
+
+pub fn update_instance_devices(
+    uid: u64,
+    devices: impl IntoIterator<Item = u64>,
+) -> Result<(), SourceError> {
+    SINGLETON_INSTANCE_REGISTRY.update_devices(uid, devices)
 }

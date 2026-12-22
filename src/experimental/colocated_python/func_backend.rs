@@ -46,6 +46,20 @@ impl ResultStore {
             .expect("result store mutex poisoned")
             .clear();
     }
+
+    pub fn contains(&self, uid: u64) -> bool {
+        self.storage
+            .lock()
+            .expect("result store mutex poisoned")
+            .contains_key(&uid)
+    }
+
+    pub fn len(&self) -> usize {
+        self.storage
+            .lock()
+            .expect("result store mutex poisoned")
+            .len()
+    }
 }
 
 pub static SINGLETON_RESULT_STORE: LazyLock<ResultStore> = LazyLock::new(ResultStore::new);
