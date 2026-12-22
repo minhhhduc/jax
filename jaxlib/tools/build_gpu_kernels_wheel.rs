@@ -1,5 +1,7 @@
 //! Contract for jaxlib/tools/build_gpu_kernels_wheel.py.
 
+use std::path::{Path, PathBuf};
+
 use super::build_utils::{
     self, platform_tag, setup_cfg as render_setup_cfg, validate_cuda_versions,
     validate_required, BuildToolsError, WheelBuildPlan,
@@ -92,5 +94,21 @@ pub fn prepare_wheel_oneapi(
 pub fn setup_cfg(options: &GpuKernelWheelOptions) -> Result<String, BuildToolsError> {
     let accelerator = options.accelerator().unwrap_or("none");
     Ok(render_setup_cfg(&platform_tag(&options.cpu, accelerator)?, false))
+}
+
+pub fn write_setup_cfg(
+    sources_path: &Path,
+    options: &GpuKernelWheelOptions,
+) -> Result<PathBuf, BuildToolsError> {
+    std::fs::create_dir_all(sources_path)
+        .map_err(|error| BuildToolsError::Io(error.to_string()))?;
+    let path = sources_path.join("setup.cfg");
+    let accelerator = options.accelerator().unwrap_or("none");
+    std::fs::write(
+        &path,
+        render_setup_cfg(&platform_tag(&options.cpu, accelerator)?, false),
+    )
+    .map_err(|error| BuildToolsError::Io(error.to_string()))?;
+    Ok(path)
 }
 

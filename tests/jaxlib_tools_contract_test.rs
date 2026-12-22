@@ -5,7 +5,9 @@ use jaxlib::tools::{
     build_gpu_plugin_wheel::{prepare_plugin_wheel, GpuPluginWheelOptions},
     build_mosaic_wheel::MosaicWheelOptions,
     build_utils::{self, WheelMode},
-    build_wheel::{prepare_wheel, JaxlibWheelOptions},
+    build_wheel::{
+        get_file_path, patch_copy_mlir_import, prepare_wheel, write_setup_cfg, JaxlibWheelOptions,
+    },
     wheel_size_test::{verify_wheel_size, WheelSizeError},
 };
 
@@ -120,4 +122,40 @@ fn wheel_size_contract_uses_python_mib_floor_and_error() {
         }
     ));
     std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn build_file_and_setup_contracts_preserve_source_operations() {
+    let root = std::env::temp_dir().join(format!("rust-jax-tools-{}", std::process::id()));
+    std::fs::create_dir_all(&root).unwrap();
+    let source = root.join("source.py");
+    std::fs::write(
+        &source,
+        "cuda_version = 0  # placeholder\nrocm_version = 0  # placeholder\nfrom mlir import ir\n",
+    )
+    .unwrap();
+    let map = std::collections::BTreeMap::from([(
+        "source.py".to_owned(),
+        source.to_string_lossy().into_owned(),
+    )]);
+    let copied = build_utils::copy_file(&["source.py"], &root.join("copied"), None, Some(&map))
+        .unwrap();
+    assert_eq!(copied[0].file_name().unwrap(), "source.py");
+    let setup = root.join("setup");
+    std::fs::create_dir_all(&setup).unwrap();
+    std::fs::copy(&source, setup.join("setup.py")).unwrap();
+    build_utils::update_setup_with_cuda_and_nvidia_wheel_versions(&setup, "12", "versions")
+        .unwrap();
+    build_utils::update_setup_with_rocm_version(&setup, "6.2").unwrap();
+    let updated = std::fs::read_to_string(setup.join("setup.py")).unwrap();
+    assert!(updated.contains("cuda_version = 12"));
+    assert!(updated.contains("rocm_version = 6.2"));
+
+    let patched = patch_copy_mlir_import("source.py", &root.join("patched"), Some(&map)).unwrap();
+    assert!(std::fs::read_to_string(patched)
+        .unwrap()
+        .contains("from jaxlib.mlir import ir"));
+    assert_eq!(get_file_path("source.py", Some(&map)).unwrap(), source);
+    assert!(write_setup_cfg(&root.join("cfg"), "x86_64").unwrap().exists());
+    std::fs::remove_dir_all(root).unwrap();
 }

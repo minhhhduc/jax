@@ -1,6 +1,10 @@
 //! Shared source-map, platform-tag, and wheel-build contracts.
 
-use std::{collections::BTreeMap, fmt};
+use std::{
+    collections::BTreeMap,
+    fmt,
+    path::{Path, PathBuf},
+};
 
 pub const MAIN_RUNFILES_DIR: &str = "__main__/";
 
@@ -9,6 +13,9 @@ pub enum BuildToolsError {
     MissingArgument(&'static str),
     MissingCudaWheelVersions,
     UnexpectedExternalSource(String),
+    MissingSource(String),
+    Io(String),
+    Runtime(String),
     UnsupportedPlatform {
         platform: String,
         cpu: String,
@@ -26,6 +33,8 @@ impl fmt::Display for BuildToolsError {
             Self::UnexpectedExternalSource(source) => {
                 write!(f, "Unexpected external source format: {source}")
             }
+            Self::MissingSource(source) => write!(f, "Unable to find wheel source file {source}"),
+            Self::Io(error) | Self::Runtime(error) => f.write_str(error),
             Self::UnsupportedPlatform {
                 platform,
                 cpu,
@@ -93,6 +102,41 @@ pub fn get_source_file_prefix(wheel_sources: &[&str]) -> &'static str {
     } else {
         ""
     }
+}
+
+pub fn copy_file<S: AsRef<str>>(
+    src_files: &[S],
+    dst_dir: &Path,
+    dst_filename: Option<&str>,
+    wheel_sources_map: Option<&BTreeMap<String, String>>,
+) -> Result<Vec<PathBuf>, BuildToolsError> {
+    std::fs::create_dir_all(dst_dir).map_err(|error| BuildToolsError::Io(error.to_string()))?;
+    let mut copied = Vec::with_capacity(src_files.len());
+    for source in src_files {
+        let requested = source.as_ref();
+        let key = requested.strip_prefix(MAIN_RUNFILES_DIR).unwrap_or(requested);
+        let source_path = match wheel_sources_map {
+            Some(map) => map
+                .get(key)
+                .map(PathBuf::from)
+                .ok_or_else(|| BuildToolsError::MissingSource(key.to_owned()))?,
+            None => PathBuf::from(key),
+        };
+        let filename = dst_filename.map_or_else(
+            || {
+                source_path
+                    .file_name()
+                    .map(|name| name.to_owned())
+                    .ok_or_else(|| BuildToolsError::MissingSource(key.to_owned()))
+            },
+            |name| Ok(name.into()),
+        )?;
+        let destination = dst_dir.join(filename);
+        std::fs::copy(&source_path, &destination)
+            .map_err(|error| BuildToolsError::Io(error.to_string()))?;
+        copied.push(destination);
+    }
+    Ok(copied)
 }
 
 pub fn platform_tag(cpu: &str, accelerator: &str) -> Result<String, BuildToolsError> {
@@ -179,6 +223,41 @@ pub fn build_editable(
         git_hash: String::new(),
         mode: WheelMode::Editable,
     })
+}
+
+pub fn update_setup_with_cuda_and_nvidia_wheel_versions(
+    file_dir: &Path,
+    cuda_version: &str,
+    nvidia_wheel_versions_data: &str,
+) -> Result<(), BuildToolsError> {
+    validate_required(cuda_version, "cuda_version")?;
+    validate_required(
+        nvidia_wheel_versions_data,
+        "nvidia_wheel_versions_data",
+    )?;
+    let path = file_dir.join("setup.py");
+    let content = std::fs::read_to_string(&path)
+        .map_err(|error| BuildToolsError::Io(error.to_string()))?;
+    let updated = content.replace(
+        "cuda_version = 0  # placeholder",
+        &format!("cuda_version = {cuda_version}"),
+    );
+    std::fs::write(path, updated).map_err(|error| BuildToolsError::Io(error.to_string()))
+}
+
+pub fn update_setup_with_rocm_version(
+    file_dir: &Path,
+    rocm_version: &str,
+) -> Result<(), BuildToolsError> {
+    validate_required(rocm_version, "rocm_version")?;
+    let path = file_dir.join("setup.py");
+    let content = std::fs::read_to_string(&path)
+        .map_err(|error| BuildToolsError::Io(error.to_string()))?;
+    let updated = content.replace(
+        "rocm_version = 0  # placeholder",
+        &format!("rocm_version = {rocm_version}"),
+    );
+    std::fs::write(path, updated).map_err(|error| BuildToolsError::Io(error.to_string()))
 }
 
 pub fn validate_required(value: &str, name: &'static str) -> Result<(), BuildToolsError> {
