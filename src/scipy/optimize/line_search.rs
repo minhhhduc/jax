@@ -6,9 +6,30 @@ pub struct LineSearchResults {
     pub failed: bool,
     pub nit: usize,
     pub nfev: usize,
+    pub ngev: usize,
+    pub k: usize,
     pub a_k: f64,
     pub f_k: f64,
     pub g_k: Vec<f64>,
+    pub status: i32,
+}
+
+/// Strong-Wolfe parameters accepted by the source line-search contract.
+#[derive(Clone, Copy, Debug)]
+pub struct LineSearchOptions {
+    pub c1: f64,
+    pub c2: f64,
+    pub maxiter: usize,
+}
+
+impl Default for LineSearchOptions {
+    fn default() -> Self {
+        Self {
+            c1: 1e-4,
+            c2: 0.9,
+            maxiter: 20,
+        }
+    }
 }
 
 fn dot(a: &[f64], b: &[f64]) -> f64 {
@@ -32,9 +53,12 @@ pub fn line_search_armijo(
             failed: true,
             nit: 0,
             nfev: 0,
+            ngev: 0,
+            k: 0,
             a_k: 0.0,
             f_k: f_0,
             g_k: g_0.to_vec(),
+            status: 1,
         };
     }
     let mut alpha = 1.0;
@@ -50,9 +74,12 @@ pub fn line_search_armijo(
                 failed: false,
                 nit,
                 nfev: nit,
+                ngev: 1,
+                k: nit,
                 a_k: alpha,
                 f_k: f_trial,
                 g_k: g_trial,
+                status: 0,
             };
         }
         alpha *= 0.5;
@@ -61,9 +88,12 @@ pub fn line_search_armijo(
         failed: true,
         nit: maxiter,
         nfev: maxiter,
+        ngev: 0,
+        k: maxiter,
         a_k: alpha,
         f_k: f_0,
         g_k: g_0.to_vec(),
+        status: 3,
     }
 }
 
