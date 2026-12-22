@@ -55,6 +55,26 @@ name = "build_tools_contract_batch_test"
 path = "tests/build_tools_contract_batch_test.rs"
 
 [[bin]]
+name = "jax_build"
+path = "build/build.rs"
+
+[[bin]]
+name = "check_copyright"
+path = "build/check_copyright.rs"
+
+[[bin]]
+name = "portserver"
+path = "build/portserver.rs"
+
+[[bin]]
+name = "update_requirements_uv"
+path = "build/update_requirements_uv.rs"
+
+[[test]]
+name = "build_root_contract_batch_test"
+path = "tests/build_root_contract_batch_test.rs"
+
+[[bin]]
 name = "generate_invocation_id"
 path = "ci/utilities/generate_invocation_id.rs"
 
