@@ -6,9 +6,12 @@ use super::export_back_compat_test_util::{CompatArray, CompatTestData};
 
 pub mod cpu_digamma;
 pub mod cpu_cholesky_lapack_potrf;
+pub mod cpu_eigh_lapack_syev;
 pub mod cpu_lgamma;
 pub mod cpu_lu_lapack_getrf;
 pub mod cpu_qr_lapack_geqrf;
+pub mod cpu_svd_lapack_gesdd;
+pub mod cpu_triangular_solve_blas_trsm;
 pub mod cuda_digamma;
 
 pub(super) fn dated_fixtures(
@@ -76,4 +79,41 @@ pub(super) fn fixture_set(
             )
         })
         .collect()
+}
+
+pub(super) fn fixture_descriptor(
+    date: &str,
+    version: u32,
+    operation: &str,
+    targets: &[&str],
+    input_shapes: &[&[usize]],
+    input_dtypes: &[&str],
+    output_shapes: &[&[usize]],
+    output_dtypes: &[&str],
+) -> CompatTestData {
+    assert_eq!(input_shapes.len(), input_dtypes.len());
+    assert_eq!(output_shapes.len(), output_dtypes.len());
+    CompatTestData {
+        testdata_version: 1,
+        platform: "cpu".to_owned(),
+        custom_call_targets: targets.iter().map(|target| (*target).to_owned()).collect(),
+        serialized_date: date.to_owned(),
+        inputs: input_shapes
+            .iter()
+            .zip(input_dtypes)
+            .map(|(shape, dtype)| CompatArray::new((*shape).to_vec(), *dtype))
+            .collect(),
+        expected_outputs: output_shapes
+            .iter()
+            .zip(output_dtypes)
+            .map(|(shape, dtype)| CompatArray::new((*shape).to_vec(), *dtype))
+            .collect(),
+        mlir_module_text: format!(
+            "module @jit_{operation} {{ stablehlo.custom_call @{} }}",
+            targets.join(", @")
+        ),
+        mlir_module_serialized: Vec::new(),
+        xla_call_module_version: version,
+        nr_devices: 1,
+    }
 }
