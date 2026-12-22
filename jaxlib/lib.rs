@@ -39,4 +39,5 @@ pub mod python_compat;
 pub mod tools;
 pub mod thunky;
 pub mod triton;
+pub mod utils;
 pub mod xla_client;
