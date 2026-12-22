@@ -319,9 +319,7 @@ pub fn build_plan(args: &BuildArgs, platform: &BuildPlatform) -> Result<BuildPla
         None
     };
     let _ = clang_path;
-    let target_cpu = args.target_cpu.clone().map(|cpu| match cpu.as_str() {
-        "darwin_arm64" => Ok("arm64".into()), "darwin_x86_64" => Ok("x86_64".into()), "ppc" => Ok("ppc64le".into()), "aarch64" => Ok("aarch64".into()), value => Err(BuildError::InvalidTargetCpu(value.into()))
-    }).transpose()?.unwrap_or_else(|| platform.arch.clone());
+    let target_cpu = target_cpu_for(args, platform)?;
     if !args.disable_mkl_dnn {
         append_option(&mut wheel_base, if target_cpu == "aarch64" && platform.os_name == "linux" { "--config=mkl_aarch64_threadpool" } else { "--config=mkl_open_source_only" });
     }
@@ -423,17 +421,50 @@ impl BuildPlan {
 }
 
 fn wildcard_match(pattern: &str, value: &str) -> bool {
-    let mut parts = pattern.split('*');
-    let first = parts.next().unwrap_or_default();
-    if !value.starts_with(first) { return false; }
-    let mut rest = &value[first.len()..];
-    let suffix = pattern.rsplit('*').next().unwrap_or_default();
-    for part in parts {
+    let parts = pattern.split('*').collect::<Vec<_>>();
+    if parts.len() == 1 { return value == pattern; }
+    if !value.starts_with(parts[0]) { return false; }
+    let suffix = parts.last().copied().unwrap_or_default();
+    let mut offset = parts[0].len();
+    for part in &parts[1..parts.len() - 1] {
         if part.is_empty() { continue; }
-        let Some(index) = rest.find(part) else { return false; };
-        rest = &rest[index + part.len()..];
+        let Some(index) = value[offset..].find(part) else { return false; };
+        offset += index + part.len();
     }
-    rest.ends_with(suffix)
+    value.len() >= offset + suffix.len() && value.ends_with(suffix)
+}
+
+fn target_cpu_for(args: &BuildArgs, platform: &BuildPlatform) -> Result<String, BuildError> {
+    if let Some(cpu) = &args.target_cpu {
+        return match cpu.as_str() {
+            "darwin_arm64" => Ok("arm64".into()),
+            "darwin_x86_64" => Ok("x86_64".into()),
+            "ppc" => Ok("ppc64le".into()),
+            "aarch64" => Ok("aarch64".into()),
+            value => Err(BuildError::InvalidTargetCpu(value.into())),
+        };
+    }
+    if args.bazel_options.iter().any(|option| option.contains("darwin_arm64")) {
+        return Ok("arm64".into());
+    }
+    if args.bazel_options.iter().any(|option| option.contains("aarch64") || option.contains("arm64") || option == "--cpu=aarch64" || option == "--cpu=arm64") {
+        return Ok(if platform.os_name == "linux" { "aarch64" } else { "arm64" }.into());
+    }
+    if args.bazel_options.iter().any(|option| option.contains("x86_64") || option.contains("amd64") || option == "--cpu=x86_64" || option == "--cpu=amd64") {
+        return Ok("x86_64".into());
+    }
+    Ok(platform.arch.clone())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wildcard_match_supports_multiple_segments() {
+        assert!(wildcard_match("jaxlib*dev0+selfbuilt-cp*.whl", "jaxlib-0.1-dev0+selfbuilt-cp313.whl"));
+        assert!(!wildcard_match("jaxlib*dev0+selfbuilt-cp*.whl", "jaxlib-0.1-dev0+selfbuilt-py3.whl"));
+    }
 }
 
 fn copy_matching(src: &Path, dst: &Path, pattern: &str) -> Result<usize, BuildError> {

@@ -7,9 +7,12 @@ use std::path::{Path, PathBuf};
 pub fn check_copyright(path: impl AsRef<Path>) -> io::Result<bool> {
     let bytes = fs::read(path)?;
     let header = String::from_utf8_lossy(&bytes[..bytes.len().min(2048)]);
-    Ok(header.contains("Copyright ")
-        && header.contains(" The JAX Authors")
-        && header.contains("Licensed under the Apache License, Version 2.0"))
+    let Some(start) = header.find("Copyright ") else { return Ok(false); };
+    let rest = &header[start + "Copyright ".len()..];
+    let valid_year = rest.as_bytes().get(..4).is_some_and(|year| year.iter().all(u8::is_ascii_digit));
+    Ok(valid_year
+        && rest[4..].starts_with(" The JAX Authors")
+        && rest[4 + " The JAX Authors".len()..].contains("Licensed under the Apache License, Version 2.0"))
 }
 
 pub fn missing_copyright(paths: impl IntoIterator<Item = PathBuf>) -> io::Result<Vec<PathBuf>> {
@@ -31,14 +34,4 @@ pub fn main() -> io::Result<()> {
         println!("  {}", path.display());
     }
     std::process::exit(1)
-}
-
-#[cfg(not(test))]
-fn run() -> io::Result<()> {
-    main()
-}
-
-#[cfg(not(test))]
-fn main_entry() -> io::Result<()> {
-    run()
 }

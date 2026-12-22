@@ -22,12 +22,18 @@ pub const COMMON_SRCS: &[&str] = &[
     "build/nvidia-requirements.txt",
 ];
 
-#[derive(Clone, Debug, Default, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq)]
 pub struct UpdateOptions {
     pub nightly: bool,
     pub upgrade: bool,
     pub upgrade_package: Vec<String>,
     pub dry_run: bool,
+}
+
+impl Default for UpdateOptions {
+    fn default() -> Self {
+        Self { nightly: false, upgrade: true, upgrade_package: Vec::new(), dry_run: false }
+    }
 }
 
 #[derive(Debug)]
@@ -166,11 +172,13 @@ pub fn main() -> Result<(), RequirementsError> {
                 index += 1;
                 options.upgrade_package.push(args.get(index).cloned().ok_or_else(|| RequirementsError::UnsupportedPython("missing package".into()))?);
             }
+            value if value.starts_with("--upgrade-package=") => options.upgrade_package.push(value.strip_prefix("--upgrade-package=").unwrap_or_default().to_owned()),
             value if value == "--python_version" || value == "--python-version" => {
                 index += 1;
                 version = Some(args.get(index).cloned().ok_or_else(|| RequirementsError::UnsupportedPython("missing version".into()))?);
             }
             value if value.starts_with("--python_version=") => version = Some(value.strip_prefix("--python_version=").unwrap_or_default().to_owned()),
+            value if value.starts_with("--python-version=") => version = Some(value.strip_prefix("--python-version=").unwrap_or_default().to_owned()),
             value if value.starts_with("--") => return Err(RequirementsError::UnsupportedPython(value.to_owned())),
             _ => {}
         }
