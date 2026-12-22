@@ -13,6 +13,19 @@ Keep necessary machine verification receipts in the existing `.degraph` and
 and regressions. Repeat wider checks only when new evidence justifies them.
 This workflow takes precedence over documentation-heavy skill instructions.
 
+## Translation & execution policy
+
+- **Dependency priority order**: For non-JAX-specific internals (especially numerical kernels and parallelism), follow strictly: (1) reuse an existing crate/helper in `Cargo.toml` (`faer`, `ndarray`, `ndarray-einsum`, `nalgebra`, `rustfft`, `so-special`, `sprs`, `statrs`, `num-bigint`, `num-complex`) > (2) use a proven Rust library > (3) hand-write code ONLY as a last resort. Keep JAX's outer module/function signatures as thin wrappers delegating inside.
+- **Minimalism (ponytail style) & map-first reading**: Write the shortest working code with zero bloat to save tokens. Navigate via `.degraph` and `.gitnexus/rust-jax` first and read only the minimal needed slices of `.py` and `.rs` files. Reading `.py` for reference is required; modifying `.py` files or `/jax/` is forbidden.
+- **Frontend/contract scope & verification**: Translate only the Python frontend/contract layer passed to native boundaries (validation, parameter types/order/defaults, IR/descriptor/params, exact source error classes/messages). Do NOT rewrite native GPU/TPU/Triton/XLA/TF kernels and do NOT emulate GPU/TPU hardware. Verify `Rs -> native` against recorded Python-free golden expectations/fixtures matching `Py -> native`. Initial real backend target (Q-04) is Linux/WSL2 CPU (`pjrt_c_api_cpu_plugin.so`, optionally with `XLA_FLAGS=--xla_force_host_platform_device_count=4`); skip WSL2 e2e while `Wsl/E_ACCESSDENIED` blocks it, and keep `jax2tf.py` active if it requires TF.
+- **Whole-module / directory-batch workflow**: No micro-PRs and no mid-module test loops. Finish ALL files in a whole module or subdirectory (~1,000–2,500 lines when practical) before running ONE cycle:
+  1. `cargo test --offline --test <t1> --test <t2>` (all test binaries for that batch; no filtered single-function loops)
+  2. One branch/PR/merge into `work/jax-0.12.1-port`
+  3. Sequential `file:jax/jax/...` deactivation on `jax-v0-12-1-full-working-20261211`
+  4. One `depgraph info jax-v0-12-1-full-working-20261211`
+  Run `cargo clean` when `target/` exceeds 8–10 GiB. Refresh `.gitnexus/rust-jax` via `.agent\skills\review-rust-jax\scripts\analyze-rust.ps1` every few large batches.
+- **Depgraph MCP/CLI safety**: Use ONLY graph `jax-v0-12-1-full-working-20261211` (`DEPGRAPH_HOME=D:\work\projects\rust-jax\.degraph`). Never run parallel `depgraph` calls (causes lock errors). Resolve exact node IDs via `get_node_tree` instead of guessing IDs in `get_node`, and omit `expected_revision` when switching query types.
+
 ## Project-local skills
 
 Skills are stored in `./.agent/skills/`. When a task matches, read the corresponding `SKILL.md` and only its relevant references. These skills supplement the project requirements and the user's current instructions.
