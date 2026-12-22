@@ -33,11 +33,20 @@ fn shaped(dims: &[i64], dtype: DType) -> ShapedArray {
 }
 
 fn eqn(invars: Vec<Atom>, outvars: Vec<Var>, name: &str) -> JaxprEqn {
+    eqn_with_params(invars, outvars, name, JaxprParams::default())
+}
+
+fn eqn_with_params(
+    invars: Vec<Atom>,
+    outvars: Vec<Var>,
+    name: &str,
+    params: JaxprParams,
+) -> JaxprEqn {
     new_jaxpr_eqn(
         invars,
         outvars,
         primitive_ref(&primitive(name)),
-        JaxprParams::default(),
+        params,
         Effects::new(),
         Some(new_source_info()),
         JaxprEqnContext::new(&Ctx).unwrap(),
@@ -180,4 +189,219 @@ fn lowers_dot_general_and_iota_to_stablehlo() {
         iota_mlir.contains("stablehlo.iota dim = 0 : tensor<5xi32>"),
         "{iota_mlir}"
     );
+}
+
+#[test]
+fn lowers_filecheck_math_contracts_to_stablehlo() {
+    let float = AbstractValueRef::new(shaped(&[2], DType::Float32));
+    let complex = AbstractValueRef::new(shaped(&[2], DType::Complex64));
+    let uint = AbstractValueRef::new(shaped(&[2], DType::Uint32));
+    let boolean = AbstractValueRef::new(shaped(&[2], DType::Bool));
+    let x = Var::new(float.clone());
+    let y = Var::new(float.clone());
+    let c = Var::new(complex);
+    let u = Var::new(uint);
+    let acos = Var::new(float.clone());
+    let next = Var::new(float.clone());
+    let finite = Var::new(boolean);
+    let real = Var::new(float.clone());
+    let imag = Var::new(float.clone());
+    let bitcast = Var::new(float);
+    let eqns = vec![
+        eqn(vec![Atom::Var(x.clone())], vec![acos.clone()], "acos"),
+        eqn(
+            vec![Atom::Var(acos), Atom::Var(y.clone())],
+            vec![next.clone()],
+            "nextafter",
+        ),
+        eqn(vec![Atom::Var(next)], vec![finite.clone()], "is_finite"),
+        eqn(vec![Atom::Var(c.clone())], vec![real.clone()], "real"),
+        eqn(vec![Atom::Var(c.clone())], vec![imag.clone()], "imag"),
+        eqn(
+            vec![Atom::Var(u.clone())],
+            vec![bitcast.clone()],
+            "bitcast_convert_type",
+        ),
+    ];
+    let jaxpr = Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![x, y, c, u],
+        vec![
+            Atom::Var(finite),
+            Atom::Var(real),
+            Atom::Var(imag),
+            Atom::Var(bitcast),
+        ],
+        eqns,
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let mlir = lower_jaxpr_to_stablehlo("filecheck_math", &jaxpr).unwrap();
+    assert!(mlir.contains("chlo.acos"), "{mlir}");
+    assert!(mlir.contains("chlo.next_after"), "{mlir}");
+    assert!(mlir.contains("stablehlo.is_finite"), "{mlir}");
+    assert!(mlir.contains("stablehlo.real"), "{mlir}");
+    assert!(mlir.contains("stablehlo.imag"), "{mlir}");
+    assert!(mlir.contains("stablehlo.bitcast_convert"), "{mlir}");
+}
+
+#[test]
+fn lowers_filecheck_array_and_custom_call_contracts() {
+    let input = AbstractValueRef::new(shaped(&[2], DType::Float32));
+    let joined = AbstractValueRef::new(shaped(&[4], DType::Float32));
+    let x = Var::new(input.clone());
+    let y = Var::new(input.clone());
+    let concat = Var::new(joined.clone());
+    let reversed = Var::new(joined.clone());
+    let reduced = Var::new(AbstractValueRef::new(shaped(&[], DType::Float32)));
+    let custom = Var::new(joined);
+    let concat_params = JaxprParams::default();
+    concat_params
+        .write()
+        .unwrap()
+        .insert("dimension".to_owned(), std::sync::Arc::new(0i64));
+    let rev_params = JaxprParams::default();
+    rev_params.write().unwrap().insert(
+        "dimensions".to_owned(),
+        std::sync::Arc::new(vec![0i64]) as CoreIrValue,
+    );
+    let reduce_params = JaxprParams::default();
+    reduce_params.write().unwrap().insert(
+        "axes".to_owned(),
+        std::sync::Arc::new(vec![0i64]) as CoreIrValue,
+    );
+    let custom_params = JaxprParams::default();
+    custom_params.write().unwrap().insert(
+        "call_target_name".to_owned(),
+        std::sync::Arc::new("simple".to_owned()) as CoreIrValue,
+    );
+    custom_params.write().unwrap().insert(
+        "api_version".to_owned(),
+        std::sync::Arc::new(2i64) as CoreIrValue,
+    );
+    let jaxpr = Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![x.clone(), y.clone()],
+        vec![Atom::Var(custom.clone())],
+        vec![
+            eqn_with_params(
+                vec![Atom::Var(x.clone()), Atom::Var(y.clone())],
+                vec![concat.clone()],
+                "concatenate",
+                concat_params,
+            ),
+            eqn_with_params(
+                vec![Atom::Var(concat.clone())],
+                vec![reversed.clone()],
+                "rev",
+                rev_params,
+            ),
+            eqn_with_params(
+                vec![Atom::Var(reversed.clone())],
+                vec![reduced.clone()],
+                "reduce_sum",
+                reduce_params,
+            ),
+            eqn_with_params(
+                vec![Atom::Var(concat)],
+                vec![custom.clone()],
+                "custom_call",
+                custom_params,
+            ),
+        ],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let mlir = lower_jaxpr_to_stablehlo("filecheck_array", &jaxpr).unwrap();
+    assert!(mlir.contains("stablehlo.concatenate"), "{mlir}");
+    assert!(mlir.contains("stablehlo.reverse"), "{mlir}");
+    assert!(mlir.contains("stablehlo.reduce"), "{mlir}");
+    assert!(mlir.contains("stablehlo.custom_call @simple"), "{mlir}");
+}
+
+#[test]
+fn lowers_filecheck_padding_sort_and_top_k_contracts() {
+    let input_aval = AbstractValueRef::new(shaped(&[2], DType::Float32));
+    let scalar_aval = AbstractValueRef::new(shaped(&[], DType::Float32));
+    let padded_aval = AbstractValueRef::new(shaped(&[4], DType::Float32));
+    let index_aval = AbstractValueRef::new(shaped(&[1], DType::Int32));
+    let x = Var::new(input_aval);
+    let pad_value = Var::new(scalar_aval);
+    let padded = Var::new(padded_aval.clone());
+    let sorted = Var::new(padded_aval);
+    let top_values = Var::new(AbstractValueRef::new(shaped(&[1], DType::Float32)));
+    let top_indices = Var::new(index_aval);
+    let pad_params = JaxprParams::default();
+    for (key, value) in [
+        ("padding_low", vec![1i64]),
+        ("padding_high", vec![1i64]),
+        ("padding_interior", vec![0i64]),
+    ] {
+        pad_params
+            .write()
+            .unwrap()
+            .insert(key.to_owned(), std::sync::Arc::new(value) as CoreIrValue);
+    }
+    let sort_params = JaxprParams::default();
+    sort_params
+        .write()
+        .unwrap()
+        .insert("dimension".to_owned(), std::sync::Arc::new(0i64));
+    sort_params.write().unwrap().insert(
+        "is_stable".to_owned(),
+        std::sync::Arc::new(true) as CoreIrValue,
+    );
+    let top_k_params = JaxprParams::default();
+    top_k_params
+        .write()
+        .unwrap()
+        .insert("k".to_owned(), std::sync::Arc::new(1i64));
+    let jaxpr = Jaxpr::new_normal(
+        &Ctx,
+        vec![],
+        vec![x.clone(), pad_value.clone()],
+        vec![
+            Atom::Var(padded.clone()),
+            Atom::Var(sorted.clone()),
+            Atom::Var(top_values.clone()),
+            Atom::Var(top_indices.clone()),
+        ],
+        vec![
+            eqn_with_params(
+                vec![Atom::Var(x.clone()), Atom::Var(pad_value)],
+                vec![padded.clone()],
+                "pad",
+                pad_params,
+            ),
+            eqn_with_params(
+                vec![Atom::Var(padded.clone())],
+                vec![sorted.clone()],
+                "sort",
+                sort_params,
+            ),
+            eqn_with_params(
+                vec![Atom::Var(sorted)],
+                vec![top_values.clone(), top_indices.clone()],
+                "top_k",
+                top_k_params,
+            ),
+        ],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let mlir = lower_jaxpr_to_stablehlo("filecheck_shape", &jaxpr).unwrap();
+    assert!(mlir.contains("stablehlo.pad"), "{mlir}");
+    assert!(mlir.contains("stablehlo.sort"), "{mlir}");
+    assert!(mlir.contains("chlo.top_k"), "{mlir}");
 }
