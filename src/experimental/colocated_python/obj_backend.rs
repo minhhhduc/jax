@@ -34,6 +34,19 @@ impl<T: ?Sized> ConsumableRef<T> {
         }
     }
 
+    pub fn expired() -> Self {
+        Self {
+            state: Mutex::new(ConsumableState::Expired),
+        }
+    }
+
+    pub fn is_expired(&self) -> bool {
+        matches!(
+            &*self.state.lock().expect("consumable ref mutex poisoned"),
+            ConsumableState::Expired
+        )
+    }
+
     /// Consume the strong reference once, or upgrade the surviving weak ref.
     pub fn consume(&self) -> Option<Arc<T>> {
         let mut state = self.state.lock().expect("consumable ref mutex poisoned");
@@ -135,6 +148,20 @@ impl<T: ?Sized> ObjectStore<T> {
             .insert(uid, ObjectState::Ready(cached));
         self.ready.notify_all();
         result
+    }
+
+    pub fn contains(&self, uid: u64) -> bool {
+        self.lock
+            .lock()
+            .expect("object store mutex poisoned")
+            .contains_key(&uid)
+    }
+
+    pub fn clear(&self) {
+        self.lock
+            .lock()
+            .expect("object store mutex poisoned")
+            .clear();
     }
 }
 

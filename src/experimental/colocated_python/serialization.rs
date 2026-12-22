@@ -6,6 +6,7 @@ use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::{LazyLock, Mutex};
 
 use crate::_src::core::{SourceError, SourceErrorClass};
+use super::func::ArraySpec;
 
 pub use crate::experimental::array_serialization::SerializationMetadata;
 
@@ -111,4 +112,102 @@ pub fn lookup_cpu_device_id(
             ),
         )
     })
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SerializedSpecEnvelope {
+    pub treedef_nodes: usize,
+    pub specs: Vec<ArraySpec>,
+    pub device_ids: Vec<u64>,
+}
+
+/// Encode the ephemeral output-spec payload sent through the native boundary.
+/// This is a JSON contract, not a replacement for Python cloudpickle.
+pub fn serialize_specs_contract(
+    treedef_nodes: usize,
+    specs: &[ArraySpec],
+    device_ids: &[u64],
+) -> Result<Vec<u8>, SourceError> {
+    if device_ids.is_empty() {
+        return Err(value_error("serialized specs require at least one device"));
+    }
+    for spec in specs {
+        spec.validate()?;
+    }
+    serde_json::to_vec(&serde_json::json!({
+        "version": 1,
+        "treedef_nodes": treedef_nodes,
+        "specs": specs.iter().map(|spec| serde_json::json!({
+            "shape": spec.shape,
+            "dtype": spec.dtype,
+            "device_ids": spec.device_ids,
+        })).collect::<Vec<_>>(),
+        "device_ids": device_ids,
+    }))
+    .map_err(|error| value_error(format!("failed to serialize colocated specs: {error}")))
+}
+
+pub fn deserialize_specs_contract(bytes: &[u8]) -> Result<SerializedSpecEnvelope, SourceError> {
+    let value: serde_json::Value = serde_json::from_slice(bytes)
+        .map_err(|error| value_error(format!("invalid colocated specs payload: {error}")))?;
+    if value.get("version").and_then(serde_json::Value::as_u64) != Some(1) {
+        return Err(value_error("unsupported colocated specs payload version"));
+    }
+    let treedef_nodes = value
+        .get("treedef_nodes")
+        .and_then(serde_json::Value::as_u64)
+        .ok_or_else(|| value_error("colocated specs payload has no treedef_nodes"))?
+        as usize;
+    let device_ids = parse_u64_list(value.get("device_ids"), "device_ids")?;
+    if device_ids.is_empty() {
+        return Err(value_error("serialized specs require at least one device"));
+    }
+    let specs = value
+        .get("specs")
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| value_error("colocated specs payload has no specs"))?
+        .iter()
+        .map(|spec| {
+            let shape = spec
+                .get("shape")
+                .and_then(serde_json::Value::as_array)
+                .ok_or_else(|| value_error("serialized spec has no shape"))?
+                .iter()
+                .map(|dim| {
+                    dim.as_u64()
+                        .map(|dim| dim as usize)
+                        .ok_or_else(|| value_error("serialized spec shape must be integers"))
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let dtype = spec
+                .get("dtype")
+                .and_then(serde_json::Value::as_str)
+                .ok_or_else(|| value_error("serialized spec has no dtype"))?;
+            let spec_device_ids = parse_u64_list(spec.get("device_ids"), "device_ids")?;
+            let result = ArraySpec::new(shape, dtype, spec_device_ids);
+            result.validate()?;
+            Ok(result)
+        })
+        .collect::<Result<Vec<_>, SourceError>>()?;
+    Ok(SerializedSpecEnvelope {
+        treedef_nodes,
+        specs,
+        device_ids,
+    })
+}
+
+fn parse_u64_list(value: Option<&serde_json::Value>, name: &str) -> Result<Vec<u64>, SourceError> {
+    value
+        .and_then(serde_json::Value::as_array)
+        .ok_or_else(|| value_error(format!("serialized spec has no {name}")))?
+        .iter()
+        .map(|item| {
+            item.as_u64()
+                .ok_or_else(|| value_error(format!("serialized spec {name} must be integers")))
+        })
+        .collect()
+}
+
+fn value_error(message: impl Into<String>) -> SourceError {
+    SourceError::new(SourceErrorClass::ValueError, message)
 }

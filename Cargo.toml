@@ -233,3 +233,7 @@ path = "tests/custom_frontend_contract_batch_test.rs"
 [[test]]
 name = "experimental_array_serialization_contract_batch_test"
 path = "tests/experimental_array_serialization_contract_batch_test.rs"
+
+[[test]]
+name = "colocated_python_contract_batch_test"
+path = "tests/colocated_python_contract_batch_test.rs"
