@@ -68,6 +68,55 @@ pub struct AllGatherPlan {
     pub minor_tile: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AllGatherOptions {
+    pub num_blocks: usize,
+    pub tile_size: Option<usize>,
+    pub vec_size: Option<usize>,
+}
+
+impl AllGatherOptions {
+    pub fn validate(&self) -> Result<(), CoreIrError> {
+        if self.num_blocks == 0 {
+            return Err(value_error("num_blocks must be greater than zero"));
+        }
+        if self.tile_size == Some(0) {
+            return Err(value_error("tile_size must be greater than zero"));
+        }
+        if self.vec_size == Some(0) {
+            return Err(value_error("vec_size must be greater than zero"));
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AllGatherLaunchPlan {
+    pub num_blocks: usize,
+    pub plan: AllGatherPlan,
+}
+
+pub fn plan_all_gather_launch(
+    input_shape: &[usize],
+    dtype: DType,
+    num_devices: usize,
+    gather_dimension: isize,
+    options: AllGatherOptions,
+) -> Result<AllGatherLaunchPlan, CoreIrError> {
+    options.validate()?;
+    Ok(AllGatherLaunchPlan {
+        num_blocks: options.num_blocks,
+        plan: plan_all_gather(
+            input_shape,
+            dtype,
+            num_devices,
+            gather_dimension,
+            options.tile_size,
+            options.vec_size,
+        )?,
+    })
+}
+
 /// Validates and plans an `all_gather` Mosaic GPU kernel launch.
 pub fn plan_all_gather(
     input_shape: &[usize],

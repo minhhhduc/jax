@@ -21,6 +21,14 @@ pub fn is_nvshmem_used() -> bool {
         .unwrap_or(false)
 }
 
+pub fn min_kernel_time(kernels_ms: &[(&str, f64)]) -> Result<f64, CoreIrError> {
+    kernels_ms
+        .iter()
+        .map(|(_, milliseconds)| *milliseconds)
+        .reduce(f64::min)
+        .ok_or_else(|| value_error("no kernel timings were provided"))
+}
+
 /// Validates `all_gather_lhs_matmul` inputs and tuning config.
 pub fn validate_all_gather_lhs_matmul(
     lhs_shape: (usize, usize),

@@ -65,3 +65,15 @@ pub fn validate_mixed_matmul(
     let cta_tile_n = config.tile_n * (1 + usize::from(config.wg_dimension == MatmulDimension::N));
     Ok((cta_tile_m, cta_tile_n))
 }
+
+pub fn validate_mixed_matmul_output(
+    a_shape: (usize, usize),
+    b_shape: (usize, usize),
+    a_dtype: DType,
+    b_dtype: DType,
+    out_dtype: DType,
+    config: &TuningConfig,
+) -> Result<(usize, usize, DType), CoreIrError> {
+    let (cta_m, cta_n) = validate_mixed_matmul(a_shape, b_shape, a_dtype, b_dtype, config)?;
+    Ok((cta_m, cta_n, out_dtype))
+}

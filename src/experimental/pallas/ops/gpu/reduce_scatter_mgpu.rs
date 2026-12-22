@@ -55,6 +55,50 @@ pub struct ReduceScatterPlan {
     pub tile_size: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reduction {
+    Add,
+    Min,
+    Max,
+    And,
+    Or,
+    Xor,
+}
+
+pub fn parse_reduction(name: &str) -> Result<Reduction, CoreIrError> {
+    match name {
+        "add" => Ok(Reduction::Add),
+        "min" => Ok(Reduction::Min),
+        "max" => Ok(Reduction::Max),
+        "and" => Ok(Reduction::And),
+        "or" => Ok(Reduction::Or),
+        "xor" => Ok(Reduction::Xor),
+        _ => Err(value_error(format!(
+            "unsupported reduction {name:?}; expected add, min, max, and, or, xor"
+        ))),
+    }
+}
+
+pub fn plan_reduce_scatter_with_reduction(
+    input_shape: &[usize],
+    dtype: DType,
+    num_devices: usize,
+    scatter_dimension: Option<isize>,
+    reduction: &str,
+    tile_size: Option<usize>,
+    vec_size: Option<usize>,
+) -> Result<ReduceScatterPlan, CoreIrError> {
+    parse_reduction(reduction)?;
+    plan_reduce_scatter(
+        input_shape,
+        dtype,
+        num_devices,
+        scatter_dimension,
+        tile_size,
+        vec_size,
+    )
+}
+
 /// Validates and plans a `reduce_scatter` (or all-reduce when `scatter_dimension` is `None`).
 pub fn plan_reduce_scatter(
     input_shape: &[usize],

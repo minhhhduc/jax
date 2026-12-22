@@ -71,6 +71,17 @@ pub struct KernelTilePlan {
     pub num_out_slots: usize,
 }
 
+pub fn resolve_num_sms(
+    abstract_num_cores: Option<usize>,
+    default_core_count: usize,
+) -> Result<usize, CoreIrError> {
+    let num_sms = abstract_num_cores.unwrap_or(default_core_count);
+    if num_sms == 0 {
+        return Err(value_error("device must expose at least one core"));
+    }
+    Ok(num_sms)
+}
+
 /// Validates Hopper matmul inputs against `config` and computes CTA/cluster tile counts.
 pub fn validate_kernel_config(
     a_shape: (usize, usize),

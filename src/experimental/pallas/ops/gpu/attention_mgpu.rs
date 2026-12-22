@@ -73,6 +73,29 @@ pub struct AttentionPlan {
     pub max_concurrent_steps: usize,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AttentionCallOptions {
+    pub causal: bool,
+    pub save_residuals: bool,
+    pub cuda_runtime_version: Option<u32>,
+}
+
+pub fn validate_attention_call(
+    q_shape: &[usize],
+    k_shape: &[usize],
+    v_shape: &[usize],
+    q_dtype: DType,
+    k_dtype: DType,
+    v_dtype: DType,
+    config: &TuningConfig,
+    options: AttentionCallOptions,
+) -> Result<AttentionPlan, CoreIrError> {
+    if let Some(version) = options.cuda_runtime_version {
+        validate_causal_cuda_runtime(options.causal, version)?;
+    }
+    validate_attention_plan(q_shape, k_shape, v_shape, q_dtype, k_dtype, v_dtype, config)
+}
+
 /// Validates FlashAttention3 forward input shapes and dtypes.
 pub fn validate_attention_inputs(
     q_shape: &[usize],

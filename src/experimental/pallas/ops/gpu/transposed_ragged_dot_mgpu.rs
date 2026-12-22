@@ -23,6 +23,17 @@ pub struct GroupBlockBounds {
     pub group_num_blocks: Vec<i64>,
 }
 
+pub fn validate_group_sizes(group_sizes: &[i64]) -> Result<i64, CoreIrError> {
+    group_sizes.iter().try_fold(0i64, |total, &size| {
+        if size < 0 {
+            return Err(value_error("group sizes must be non-negative"));
+        }
+        total
+            .checked_add(size)
+            .ok_or_else(|| value_error("group sizes exceed i64 range"))
+    })
+}
+
 /// Computes aligned block start/end/count arrays matching `transposed_ragged_dot`.
 pub fn compute_group_block_bounds(
     group_sizes: &[i64],
@@ -31,6 +42,7 @@ pub fn compute_group_block_bounds(
     if block_k <= 0 {
         return Err(value_error("block_k must be greater than zero"));
     }
+    validate_group_sizes(group_sizes)?;
     let mut group_starts = Vec::with_capacity(group_sizes.len());
     let mut group_ends = Vec::with_capacity(group_sizes.len());
     let mut group_block_starts = Vec::with_capacity(group_sizes.len());
