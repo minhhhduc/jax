@@ -8,6 +8,10 @@ pub fn has_cpu_sparse_export(name: &str) -> bool {
     CPU_SPARSE_PUBLIC_EXPORTS.contains(&name)
 }
 
+pub fn registrations() -> &'static [crate::cpu::_lapack::Registration] {
+    crate::cpu::_sparse::registrations()
+}
+
 pub fn cpu_registration_platforms() -> &'static [&'static str] {
     &["cpu"]
 }
