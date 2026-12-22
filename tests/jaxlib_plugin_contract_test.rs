@@ -53,6 +53,35 @@ fn plugin_version_contract_matches_rocm_bypass_and_exact_versions() {
 }
 
 #[test]
+fn plugin_submodule_resolution_preserves_candidate_order_and_version_gate() {
+    let installed = [
+        plugin_support::PluginSubmodule {
+            plugin_module: "jax_cuda13_plugin".into(),
+            submodule_name: "_solver".into(),
+            version: Some("0.12.0".into()),
+        },
+        plugin_support::PluginSubmodule {
+            plugin_module: "jax_cuda12_plugin".into(),
+            submodule_name: "_solver".into(),
+            version: Some("0.12.1".into()),
+        },
+    ];
+    let resolved = plugin_support::import_from_plugin(
+        "cuda",
+        "_solver",
+        true,
+        "0.12.1",
+        &installed,
+    )
+    .unwrap()
+    .unwrap();
+    assert_eq!(resolved.plugin_module, "jax_cuda12_plugin");
+    assert!(plugin_support::import_from_plugin("cuda", "_missing", true, "0.12.1", &installed)
+        .unwrap()
+        .is_none());
+}
+
+#[test]
 fn optional_plugin_frontends_preserve_paths_metadata_and_version_checks() {
     let root = std::env::temp_dir().join(format!("rust-jax-plugins-{}", std::process::id()));
     std::fs::create_dir_all(&root).unwrap();

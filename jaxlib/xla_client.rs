@@ -4,10 +4,22 @@
 //! jaxlib.xla_client.generate_pjrt_gpu_plugin_options. Native PJRT value
 //! encoding and client construction remain separate operations.
 
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex, OnceLock};
+
 use indexmap::IndexMap;
 use num_bigint::BigInt;
 use unicode_general_category::{GeneralCategory, get_general_category};
 
+pub use crate::_jax::{
+    Array, ArrayCopySemantics, ArrayImpl, AutotuneCacheMode, Client, CompileOptions,
+    CpuCollectives, Device, DeviceAssignment, DeviceList, DeviceTopology, DistributedRuntimeClient,
+    Executable, GSPMDSharding, HostBufferSemantics, LoadedExecutable, Memory, NamedSharding,
+    PjRtLayout, PjitFunction, ScalarOption, Sharding, SingleDeviceSharding,
+    TransferServerInterfaceFactory, Traceback, TracebackScope,
+};
+use crate::_jax::ContractResult;
+use crate::mlir::NativeBoundaryError;
 use crate::python_compat::{IntegerParseError, parse_decimal_integer, python_repr};
 
 /// The xla_client compatibility version from the pinned JAX source.
@@ -23,6 +35,332 @@ macro_rules! generate_pjrt_gpu_plugin_options {
 }
 
 pub use crate::generate_pjrt_gpu_plugin_options;
+
+/// Names used by the Python facade before handing a request to native XLA.
+pub const XLA_PLATFORM_NAMES: &[(&str, &str)] = &[("cpu", "Host"), ("gpu", "CUDA")];
+
+fn xla_platform_name(platform: &str) -> String {
+    XLA_PLATFORM_NAMES
+        .iter()
+        .find_map(|(source, native)| (*source == platform).then_some((*native).to_owned()))
+        .unwrap_or_else(|| platform.to_owned())
+}
+
+fn invalid(operation: &'static str, message: impl Into<String>) -> NativeBoundaryError {
+    NativeBoundaryError::invalid(operation, message)
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct PjrtPluginHandle {
+    pub plugin_name: String,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+struct PjrtPluginState {
+    handle: PjrtPluginHandle,
+    initialized: bool,
+}
+
+fn plugin_states() -> &'static Mutex<BTreeMap<String, PjrtPluginState>> {
+    static STATES: OnceLock<Mutex<BTreeMap<String, PjrtPluginState>>> = OnceLock::new();
+    STATES.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+
+pub fn pjrt_plugin_loaded(plugin_name: &str) -> bool {
+    plugin_states().lock().unwrap().contains_key(plugin_name)
+}
+
+pub fn load_pjrt_plugin_dynamically(
+    plugin_name: &str,
+    library_path: &str,
+) -> ContractResult<PjrtPluginHandle> {
+    if plugin_name.is_empty() {
+        return Err(invalid(
+            "jaxlib.xla_client.load_pjrt_plugin_dynamically",
+            "plugin name must not be empty",
+        ));
+    }
+    if library_path.is_empty() {
+        return Err(invalid(
+            "jaxlib.xla_client.load_pjrt_plugin_dynamically",
+            "library path must not be empty",
+        ));
+    }
+    let handle = PjrtPluginHandle {
+        plugin_name: plugin_name.to_owned(),
+    };
+    plugin_states().lock().unwrap().insert(
+        plugin_name.to_owned(),
+        PjrtPluginState {
+            handle: handle.clone(),
+            initialized: false,
+        },
+    );
+    Ok(handle)
+}
+
+pub fn load_pjrt_plugin_with_c_api(plugin_name: &str, c_api: usize) -> ContractResult<()> {
+    if c_api == 0 {
+        return Err(invalid(
+            "jaxlib.xla_client.load_pjrt_plugin_with_c_api",
+            "c_api must be non-null",
+        ));
+    }
+    let handle = PjrtPluginHandle {
+        plugin_name: plugin_name.to_owned(),
+    };
+    plugin_states().lock().unwrap().insert(
+        plugin_name.to_owned(),
+        PjrtPluginState {
+            handle,
+            initialized: false,
+        },
+    );
+    Ok(())
+}
+
+pub fn pjrt_plugin_initialized(plugin_name: &str) -> bool {
+    plugin_states()
+        .lock()
+        .unwrap()
+        .get(plugin_name)
+        .is_some_and(|state| state.initialized)
+}
+
+pub fn initialize_pjrt_plugin(plugin_name: &str) -> ContractResult<()> {
+    let mut states = plugin_states().lock().unwrap();
+    let Some(state) = states.get_mut(plugin_name) else {
+        return Err(invalid(
+            "jaxlib.xla_client.initialize_pjrt_plugin",
+            "PJRT plugin must be loaded before initialization",
+        ));
+    };
+    state.initialized = true;
+    Ok(())
+}
+
+pub fn make_cpu_client(
+    asynchronous: bool,
+    distributed_client: Option<&DistributedRuntimeClient>,
+    node_id: i64,
+    num_nodes: i64,
+    collectives: Option<&CpuCollectives>,
+    num_devices: Option<usize>,
+    _get_local_topology_timeout_minutes: Option<i64>,
+    _get_global_topology_timeout_minutes: Option<i64>,
+    transfer_server_factory: Option<&TransferServerInterfaceFactory>,
+) -> ContractResult<Client> {
+    if num_nodes <= 0 || node_id < 0 || node_id >= num_nodes {
+        return Err(invalid(
+            "jaxlib.xla_client.make_cpu_client",
+            "node_id must be in [0, num_nodes)",
+        ));
+    }
+    crate::_jax::get_tfrt_cpu_client(
+        asynchronous,
+        distributed_client,
+        node_id,
+        num_nodes,
+        collectives,
+        num_devices,
+        transfer_server_factory,
+    )
+}
+
+pub fn make_tfrt_tpu_c_api_device_topology(
+    topology_name: &str,
+    options: &BTreeMap<String, ScalarOption>,
+) -> ContractResult<DeviceTopology> {
+    crate::_jax::get_default_c_api_topology("tpu", topology_name, options)
+}
+
+pub fn make_c_api_device_topology(
+    c_api: usize,
+    topology_name: &str,
+    options: &BTreeMap<String, ScalarOption>,
+) -> ContractResult<DeviceTopology> {
+    if c_api == 0 {
+        return Err(invalid(
+            "jaxlib.xla_client.make_c_api_device_topology",
+            "c_api must be non-null",
+        ));
+    }
+    crate::_jax::get_c_api_topology(c_api, topology_name, options)
+}
+
+pub fn make_c_api_client(
+    plugin_name: &str,
+    options: Option<&BTreeMap<String, ScalarOption>>,
+    distributed_client: Option<&DistributedRuntimeClient>,
+    transfer_server_factory: Option<&TransferServerInterfaceFactory>,
+    force_dcn_cross_host_transfers: bool,
+    sort_devices_by_process_index: bool,
+) -> ContractResult<Client> {
+    if !pjrt_plugin_loaded(plugin_name) {
+        return Err(invalid(
+            "jaxlib.xla_client.make_c_api_client",
+            "PJRT plugin must be loaded before creating a client",
+        ));
+    }
+    let empty = BTreeMap::new();
+    crate::_jax::get_c_api_client(
+        plugin_name,
+        options.unwrap_or(&empty),
+        distributed_client,
+        transfer_server_factory,
+        force_dcn_cross_host_transfers,
+        sort_devices_by_process_index,
+    )
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(u32)]
+pub enum CustomCallTargetTraits {
+    DEFAULT = 0,
+    COMMAND_BUFFER_COMPATIBLE = 1,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct CustomCallTarget {
+    pub name: String,
+    pub fn_ptr: usize,
+    pub platform: String,
+    pub api_version: i64,
+    pub traits: CustomCallTargetTraits,
+}
+
+type CustomCallHandler = Arc<dyn Fn(CustomCallTarget) + Send + Sync + 'static>;
+type CustomTypeHandler = Arc<dyn Fn(String, usize) + Send + Sync + 'static>;
+
+#[derive(Default)]
+struct CallbackRegistry {
+    call_handlers: BTreeMap<String, CustomCallHandler>,
+    calls: BTreeMap<String, Vec<CustomCallTarget>>,
+    type_handlers: BTreeMap<String, CustomTypeHandler>,
+    types: BTreeMap<String, Vec<(String, usize)>>,
+}
+
+fn callbacks() -> &'static Mutex<CallbackRegistry> {
+    static CALLBACKS: OnceLock<Mutex<CallbackRegistry>> = OnceLock::new();
+    CALLBACKS.get_or_init(|| Mutex::new(CallbackRegistry::default()))
+}
+
+pub fn register_custom_call_target(
+    name: &str,
+    fn_ptr: usize,
+    platform: &str,
+    api_version: i64,
+    traits: CustomCallTargetTraits,
+) {
+    let target = CustomCallTarget {
+        name: name.to_owned(),
+        fn_ptr,
+        platform: xla_platform_name(platform),
+        api_version,
+        traits,
+    };
+    let handler = {
+        let mut callbacks = callbacks().lock().unwrap();
+        if let Some(handler) = callbacks.call_handlers.get(&target.platform) {
+            Some(Arc::clone(handler))
+        } else {
+            callbacks
+                .calls
+                .entry(target.platform.clone())
+                .or_default()
+                .push(target.clone());
+            None
+        }
+    };
+    if let Some(handler) = handler {
+        handler(target);
+    }
+}
+
+pub fn register_custom_call_handler<F>(platform: &str, handler: F)
+where
+    F: Fn(CustomCallTarget) + Send + Sync + 'static,
+{
+    let platform = xla_platform_name(platform);
+    let handler: CustomCallHandler = Arc::new(handler);
+    let pending = {
+        let mut callbacks = callbacks().lock().unwrap();
+        if callbacks.call_handlers.contains_key(&platform) {
+            return;
+        }
+        callbacks.call_handlers.insert(platform.clone(), Arc::clone(&handler));
+        callbacks.calls.remove(&platform).unwrap_or_default()
+    };
+    for target in pending {
+        handler(target);
+    }
+}
+
+pub fn custom_call_targets(platform: &str) -> BTreeMap<String, usize> {
+    callbacks()
+        .lock()
+        .unwrap()
+        .calls
+        .get(&xla_platform_name(platform))
+        .into_iter()
+        .flat_map(|targets| targets.iter().map(|target| (target.name.clone(), target.fn_ptr)))
+        .collect()
+}
+
+pub fn register_custom_type(type_name: &str, type_id: usize, platform: &str) {
+    let platform = xla_platform_name(platform);
+    let handler = {
+        let mut callbacks = callbacks().lock().unwrap();
+        if let Some(handler) = callbacks.type_handlers.get(&platform) {
+            Some(Arc::clone(handler))
+        } else {
+            callbacks
+                .types
+                .entry(platform)
+                .or_default()
+                .push((type_name.to_owned(), type_id));
+            None
+        }
+    };
+    if let Some(handler) = handler {
+        handler(type_name.to_owned(), type_id);
+    }
+}
+
+pub fn register_custom_type_handler<F>(platform: &str, handler: F)
+where
+    F: Fn(String, usize) + Send + Sync + 'static,
+{
+    let platform = xla_platform_name(platform);
+    let handler: CustomTypeHandler = Arc::new(handler);
+    let pending = {
+        let mut callbacks = callbacks().lock().unwrap();
+        if callbacks.type_handlers.contains_key(&platform) {
+            return;
+        }
+        callbacks.type_handlers.insert(platform.clone(), Arc::clone(&handler));
+        callbacks.types.remove(&platform).unwrap_or_default()
+    };
+    for (name, type_id) in pending {
+        handler(name, type_id);
+    }
+}
+
+pub struct ExecutionStreamGuard {
+    saved: i64,
+}
+
+impl Drop for ExecutionStreamGuard {
+    fn drop(&mut self) {
+        crate::_jax::set_execution_stream_id(self.saved);
+    }
+}
+
+pub fn execution_stream_id(new_id: i64) -> ExecutionStreamGuard {
+    let saved = crate::_jax::get_execution_stream_id();
+    crate::_jax::set_execution_stream_id(new_id);
+    ExecutionStreamGuard { saved }
+}
 
 /// A deferred GPU plugin option. Integers remain arbitrary precision until a
 /// later native-boundary adapter explicitly chooses an ABI representation.

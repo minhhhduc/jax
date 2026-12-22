@@ -67,3 +67,33 @@ fn xla_transform_registry_preserves_stages_and_c_api_namespace() {
     _xla::register_xla_transform_c_api(api, "foo", 2, "callback");
     assert!(_xla::clear_xla_transform_c_api(api, "foo", 2));
 }
+
+#[test]
+fn xla_client_frontend_preserves_plugin_state_callbacks_and_stream_scope() {
+    let plugin = format!("contract-{}", std::process::id());
+    assert!(!jaxlib::xla_client::pjrt_plugin_loaded(&plugin));
+    jaxlib::xla_client::load_pjrt_plugin_dynamically(&plugin, "/tmp/plugin.so").unwrap();
+    assert!(jaxlib::xla_client::pjrt_plugin_loaded(&plugin));
+    assert!(!jaxlib::xla_client::pjrt_plugin_initialized(&plugin));
+    jaxlib::xla_client::initialize_pjrt_plugin(&plugin).unwrap();
+    assert!(jaxlib::xla_client::pjrt_plugin_initialized(&plugin));
+
+    jaxlib::_jax::set_execution_stream_id(4);
+    {
+        let _guard = jaxlib::xla_client::execution_stream_id(9);
+        assert_eq!(jaxlib::_jax::get_execution_stream_id(), 9);
+    }
+    assert_eq!(jaxlib::_jax::get_execution_stream_id(), 4);
+
+    jaxlib::xla_client::register_custom_call_target(
+        "contract_call",
+        17,
+        "gpu",
+        1,
+        jaxlib::xla_client::CustomCallTargetTraits::DEFAULT,
+    );
+    assert_eq!(
+        jaxlib::xla_client::custom_call_targets("CUDA").get("contract_call"),
+        Some(&17)
+    );
+}
