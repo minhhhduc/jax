@@ -82,6 +82,10 @@ impl Pass {
     pub fn generate_dump(&self) -> &GenerateDumpFn {
         &self.generate_dump
     }
+
+    pub(crate) fn compile_identity(&self) -> usize {
+        Arc::as_ptr(&self.compile_fn) as *const () as usize
+    }
 }
 
 static PASS_REGISTRY: LazyLock<RwLock<Vec<Pass>>> = LazyLock::new(|| RwLock::new(Vec::new()));

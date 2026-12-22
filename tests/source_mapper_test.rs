@@ -60,7 +60,7 @@ fn source_mapper_module_contracts() {
         r#"%x = f32[] parameter(0), metadata={op_name="f" source_file="model.py" source_line=9}"#;
     let old_map = parse_hlo_dump(old_hlo).unwrap();
     assert_eq!(old_map.get("line:0").unwrap().file, "model.py");
-    assert_eq!(old_map.get("line:0").unwrap().line, 9);
+    assert_eq!(old_map.get("line:0").unwrap().line, 8);
 
     let new_hlo = r#"FileNames
 1 "model.py"
@@ -71,7 +71,7 @@ StackFrames
 %x = f32[] parameter(0), metadata={stack_frame_id=1}"#;
     assert_eq!(
         parse_hlo_dump(new_hlo).unwrap().get("line:6").unwrap().line,
-        11
+        10
     );
 
     let mlir = "#loc1 = loc(\"model.py\":13:5)\n%0 = stablehlo.add %arg0, %arg1 loc(#loc1)";
@@ -87,7 +87,7 @@ StackFrames
     assert_eq!(HloPass::StableHlo.name(), "hlo:stable-hlo");
     let jaxpr_dump = make_jaxpr_dump("{ lambda; }", [(0, "model.py", 4, 2)]);
     assert_eq!(jaxpr_dump.pass_name, "jaxpr");
-    assert_eq!(jaxpr_dump.source_map.get("line:0").unwrap().line, 4);
+    assert_eq!(jaxpr_dump.source_map.get("line:0").unwrap().line, 3);
 
     let compile_fn: CompileFn = Arc::new(|_, _, _| Ok(Box::new("generated".to_owned())));
     let generate_dump: GenerateDumpFn = Arc::new(|result: &dyn Any| {

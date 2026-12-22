@@ -224,6 +224,14 @@ impl std::ops::Mul<f64> for RooflineResult {
     }
 }
 
+impl std::ops::Mul<RooflineResult> for f64 {
+    type Output = RooflineResult;
+
+    fn mul(self, result: RooflineResult) -> Self::Output {
+        result * self
+    }
+}
+
 static ROOFLINE_RULES: OnceLock<RwLock<BTreeMap<String, RooflineRule>>> = OnceLock::new();
 
 fn rules() -> &'static RwLock<BTreeMap<String, RooflineRule>> {

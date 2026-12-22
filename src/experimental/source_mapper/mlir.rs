@@ -71,7 +71,7 @@ pub fn create_mlir_sourcemap(mlir_dump: &str) -> Result<SourceMap, SourceMapperE
             let line_number = after_file
                 .split(':')
                 .next()
-                .and_then(|value| value.parse().ok())
+                .and_then(|value| value.parse::<usize>().ok())
                 .ok_or_else(|| {
                     SourceMapperError::Callback(format!("invalid MLIR location: {line}"))
                 })?;
@@ -91,7 +91,7 @@ pub fn create_mlir_sourcemap(mlir_dump: &str) -> Result<SourceMap, SourceMapperE
                 id,
                 LocationNode::Direct(SourceMapEntry {
                     file,
-                    line: line_number,
+                    line: line_number.saturating_sub(1),
                     column,
                 }),
             );
