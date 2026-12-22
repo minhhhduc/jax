@@ -5,6 +5,16 @@ use crate::_src::dtypes::DType;
 
 pub const KERNEL_NAME: &str = "common";
 
+/// Source `is_tpu` for an already-resolved JAX device kind.
+pub fn is_tpu(device_kind: &str) -> bool {
+    device_kind.contains("TPU")
+}
+
+/// Source `tpu_kind` at the native-boundary representation.
+pub fn tpu_kind(device_kind: &str) -> &str {
+    device_kind
+}
+
 /// Parses TPU generation from device kind (e.g. `"TPU v5p"` -> `5`, `"TPU7x"` -> `7`).
 pub fn parse_tpu_generation(device_kind: &str) -> Result<u32, CoreIrError> {
     let rest = device_kind
@@ -24,8 +34,13 @@ pub fn parse_tpu_generation(device_kind: &str) -> Result<u32, CoreIrError> {
 
 /// Exact translation of `supports_bfloat16_matmul` for a given device kind.
 pub fn supports_bfloat16_matmul_for_device(device_kind: &str) -> bool {
-    !device_kind.contains("TPU")
+    !is_tpu(device_kind)
         || parse_tpu_generation(device_kind).is_ok_and(|g| g >= 4)
+}
+
+/// Source `tpu_generation` for an already-resolved device kind.
+pub fn tpu_generation(device_kind: &str) -> Result<u32, CoreIrError> {
+    parse_tpu_generation(device_kind)
 }
 
 /// Exact translation of `assert_is_supported_dtype`.
