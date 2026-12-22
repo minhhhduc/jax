@@ -11,6 +11,7 @@ pub mod _pathways;
 pub mod _xla;
 pub mod backport_stubs;
 pub mod config;
+pub mod cpu;
 pub mod cpu_sparse;
 pub mod gpu_common_utils;
 pub mod gpu_linalg;

@@ -8,6 +8,12 @@ pub const LAPACK_PUBLIC_EXPORTS: &[&str] = &[
     "build_lapack_fn_target",
 ];
 
+pub use crate::cpu::_lapack::Registration;
+
+pub fn registrations() -> &'static [Registration] {
+    crate::cpu::_lapack::registrations()
+}
+
 pub fn has_lapack_export(name: &str) -> bool {
     LAPACK_PUBLIC_EXPORTS.contains(&name)
 }
@@ -21,7 +27,11 @@ pub fn lapack_registration_api_version() -> u32 {
 }
 
 pub fn batch_partitionable_targets() -> Vec<&'static str> {
-    Vec::new()
+    registrations()
+        .iter()
+        .filter(|registration| registration.target.ends_with("_ffi"))
+        .map(|registration| registration.target)
+        .collect()
 }
 
 pub fn build_lapack_fn_target(fn_base: &str, dtype: &str) -> Result<String, String> {
@@ -40,5 +50,6 @@ pub fn build_lapack_fn_target(fn_base: &str, dtype: &str) -> Result<String, Stri
 }
 
 pub fn prepare_lapack_call(fn_base: &str, dtype: &str) -> Result<String, String> {
+    crate::cpu::_lapack::initialize();
     build_lapack_fn_target(fn_base, dtype)
 }
