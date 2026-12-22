@@ -311,6 +311,10 @@ name = "lax_parallel_contract_batch_test"
 path = "tests/lax_parallel_contract_batch_test.rs"
 
 [[test]]
+name = "multiprocess_contract_batch_test"
+path = "tests/multiprocess_contract_batch_test.rs"
+
+[[test]]
 name = "core_contract_batch_test"
 path = "tests/core_contract_batch_test.rs"
 
