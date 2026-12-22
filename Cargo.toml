@@ -123,6 +123,26 @@ name = "rocm_gpu_benchmark_contract_batch_test"
 path = "tests/rocm_gpu_benchmark_contract_batch_test.rs"
 
 [[bin]]
+name = "build_wheel"
+path = "build_wheel.rs"
+
+[[bin]]
+name = "jax_setup"
+path = "setup.rs"
+
+[[bin]]
+name = "jax_conftest"
+path = "conftest.rs"
+
+[[bin]]
+name = "parse_wheel_metadata"
+path = "ci/parse_wheel_metadata.rs"
+
+[[test]]
+name = "build_ci_contract_batch_test"
+path = "tests/build_ci_contract_batch_test.rs"
+
+[[bin]]
 name = "generate_invocation_id"
 path = "ci/utilities/generate_invocation_id.rs"
 
