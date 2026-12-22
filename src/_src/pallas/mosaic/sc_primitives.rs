@@ -3,6 +3,7 @@
 
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
+use crate::_src::pallas::mosaic::core::MemorySpace;
 
 pub const LOAD_PRIMITIVE_NAME: &str = "load";
 
@@ -138,9 +139,8 @@ pub fn indexed_shape(
         }
         size = Some(*index_size);
     }
-    size.map(|size| vec![size]).ok_or_else(|| {
-        CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, ""))
-    })
+    size.map(|size| vec![size])
+        .ok_or_else(|| CoreIrError::Source(SourceError::new(SourceErrorClass::AssertionError, "")))
 }
 
 /// Source `_gather_abstract_eval` ref/mask checks.
@@ -311,4 +311,57 @@ pub fn masked_sort_checks(
         }
     }
     Ok(())
+}
+
+/// Source `_fetch_and_add_abstract_eval` contract.
+pub fn validate_fetch_and_add(
+    ref_dtype: DType,
+    ref_memory_space: MemorySpace,
+    ref_shape: &[usize],
+    value_dtype: DType,
+    value_shape: &[usize],
+    index_dtypes: &[DType],
+    index_shapes: &[&[usize]],
+    subcore_id_dtype: DType,
+    subcore_id_shape: &[usize],
+) -> Result<(), CoreIrError> {
+    if ref_shape.iter().product::<usize>() != 1 {
+        return Err(value_error(format!(
+            "Expected a scalar ref, but got x_ref.shape={ref_shape:?}."
+        )));
+    }
+    if ref_dtype != DType::Int32 {
+        return Err(not_implemented(format!(
+            "Only int32 refs are supported, but got {ref_dtype}"
+        )));
+    }
+    if ref_memory_space != MemorySpace::Smem {
+        return Err(value_error(format!(
+            "Only refs in SMEM memory space are supported, but got {ref_memory_space}"
+        )));
+    }
+    if value_dtype != ref_dtype || !value_shape.is_empty() {
+        return Err(value_error(format!(
+            "The value must be a scalar of the same type as the ref ({ref_dtype}), but got {value_dtype} {value_shape:?}."
+        )));
+    }
+    if index_dtypes.len() != index_shapes.len()
+        || index_dtypes
+            .iter()
+            .zip(index_shapes)
+            .any(|(dtype, shape)| *dtype != DType::Int32 || !shape.is_empty())
+    {
+        return Err(value_error("All indices must be scalars of type int32."));
+    }
+    if subcore_id_dtype != DType::Int32 || !subcore_id_shape.is_empty() {
+        return Err(value_error(
+            "subcore_id= must be a scalar of type int32, but got invalid value.",
+        ));
+    }
+    Ok(())
+}
+
+/// Native SparseCore primitive lowering remains a provider boundary.
+pub fn primitive_boundary(operation: &'static str) -> CoreIrError {
+    CoreIrError::UnsupportedProvider { operation }
 }

@@ -2,11 +2,12 @@
 
 use crate::_src::core::{CoreIrError, CoreIrValue, Jaxpr, SourceError, SourceErrorClass};
 use crate::_src::pallas::core::{BlockDim, BlockSpec, MemorySpace as PallasMemorySpace};
-use crate::_src::tpu_info::Tiling;
 use crate::_src::pallas::mosaic::core::{
-    CoreType, MemorySpace, MemorySpaceValue, memory_space_to_tpu_memory_space,
+    CoreType, GridDimensionSemantics, MemorySpace, MemorySpaceValue,
+    memory_space_to_tpu_memory_space,
 };
 use crate::_src::pallas::utils::{align_to, cdiv_signed};
+use crate::_src::tpu_info::Tiling;
 
 pub const MODULE_NAME: &str = "pipeline";
 
@@ -214,9 +215,7 @@ pub fn normalize_buffer_count(
         }
     };
     let (in_count, out_count) = counts;
-    if (buffer_type.is_input() && in_count < 1)
-        || (buffer_type.is_output() && out_count < 1)
-    {
+    if (buffer_type.is_input() && in_count < 1) || (buffer_type.is_output() && out_count < 1) {
         return Err(value_error(format!(
             "buffer_count must be at least 1, got {buffer_count}"
         )));
@@ -314,9 +313,9 @@ pub fn slices_differ(x: &SliceIndex, y: &SliceIndex) -> Option<bool> {
 
 /// Source `_tuples_differ`: dynamic index-tuple comparison.
 pub fn tuples_differ(xs: &[SliceIndex], ys: &[SliceIndex]) -> Option<bool> {
-    xs.iter().zip(ys).fold(Some(false), |acc, (x, y)| {
-        or(acc, slices_differ(x, y))
-    })
+    xs.iter()
+        .zip(ys)
+        .fold(Some(false), |acc, (x, y)| or(acc, slices_differ(x, y)))
 }
 
 /// Source `_tuple_all_binop` with `<`.
@@ -372,11 +371,7 @@ pub fn filter_indices(indices: &[GridDim], grid: &[GridDim]) -> Vec<GridDim> {
 }
 
 /// Source `_next_index`: increments the grid indices by one.
-pub fn next_index(
-    indices: &[GridDim],
-    grid: &[GridDim],
-    allow_overflow: bool,
-) -> Vec<GridDim> {
+pub fn next_index(indices: &[GridDim], grid: &[GridDim], allow_overflow: bool) -> Vec<GridDim> {
     let mut out = Vec::with_capacity(indices.len());
     let mut carry: Option<bool> = Some(true);
     for (position, (index, dim)) in indices.iter().zip(grid).rev().enumerate() {
@@ -533,23 +528,23 @@ pub fn partition_grid(
             "Cannot partition over multiple dynamic parallel dimensions: grid={grid:?}"
         )));
     }
-    let partition_dimension = if let (Some(&dynamic), true) = (dynamic_dims.first(), static_dims.is_empty())
-    {
-        dynamic
-    } else {
-        let largest = static_dims
-            .iter()
-            .map(|&index| match grid[index] {
-                GridDim::Static(size) => size,
-                GridDim::Dynamic => unreachable!("static dimensions are static"),
-            })
-            .max()
-            .expect("a static parallel dimension exists");
-        *static_dims
-            .iter()
-            .find(|&&index| grid[index] == GridDim::Static(largest))
-            .expect("the largest dimension is listed")
-    };
+    let partition_dimension =
+        if let (Some(&dynamic), true) = (dynamic_dims.first(), static_dims.is_empty()) {
+            dynamic
+        } else {
+            let largest = static_dims
+                .iter()
+                .map(|&index| match grid[index] {
+                    GridDim::Static(size) => size,
+                    GridDim::Dynamic => unreachable!("static dimensions are static"),
+                })
+                .max()
+                .expect("a static parallel dimension exists");
+            *static_dims
+                .iter()
+                .find(|&&index| grid[index] == GridDim::Static(largest))
+                .expect("the largest dimension is listed")
+        };
 
     let (base_num_iters, rem) = match grid[partition_dimension] {
         GridDim::Static(size) => (size / num_cores, size % num_cores),
@@ -661,8 +656,11 @@ pub trait BufferedRefBase {
 
     /// Source `has_indirect`: whether any block dimension is indirect.
     fn has_indirect(&self) -> bool {
-        self.block_shape()
-            .is_some_and(|block_shape| block_shape.iter().any(|dim| matches!(dim, BlockDim::Indirect(_))))
+        self.block_shape().is_some_and(|block_shape| {
+            block_shape
+                .iter()
+                .any(|dim| matches!(dim, BlockDim::Indirect(_)))
+        })
     }
 
     /// Source `compute_index`.
@@ -760,7 +758,9 @@ pub fn plan_buffered_ref(
         if buffer_memory_space == MemorySpaceValue::Mosaic(Hbm)
             && !matches!(
                 source_memory_space,
-                MemorySpaceValue::None | MemorySpaceValue::Pallas(PallasMemorySpace::Any) | MemorySpaceValue::Mosaic(Hbm)
+                MemorySpaceValue::None
+                    | MemorySpaceValue::Pallas(PallasMemorySpace::Any)
+                    | MemorySpaceValue::Mosaic(Hbm)
             )
         {
             return Err(value_error(format!(
@@ -809,7 +809,11 @@ pub fn plan_buffered_ref(
         in_buffer_count,
         out_buffer_count,
         grid_rank: if use_lookahead { grid_rank } else { None },
-        window_shape: if prefetched_count > 0 { None } else { window_shape },
+        window_shape: if prefetched_count > 0 {
+            None
+        } else {
+            window_shape
+        },
         needs_input_semaphores: buffer_type != BufferType::Output && !is_trivial_windowing,
         needs_output_semaphores: buffer_type != BufferType::Input && !is_trivial_windowing,
         tiling,
@@ -999,7 +1003,9 @@ impl BufferedRef {
     /// Source `next_fetch_indices`.
     pub fn next_fetch_indices(&self) -> Result<&[GridDim], CoreIrError> {
         if !self.use_lookahead() {
-            return Err(value_error("Can only get fetch indices if using lookahead."));
+            return Err(value_error(
+                "Can only get fetch indices if using lookahead.",
+            ));
         }
         self.next_fetch
             .as_deref()
@@ -1036,9 +1042,7 @@ impl BufferedRef {
         self.wait_in_slot = is_input.then_some(GridDim::Static(0));
         self.copy_out_slot = is_output.then_some(GridDim::Static(0));
         self.wait_out_slot = is_output.then_some(GridDim::Static(0));
-        self.next_fetch = self
-            .grid_rank
-            .map(|rank| vec![GridDim::Static(0); rank]);
+        self.next_fetch = self.grid_rank.map(|rank| vec![GridDim::Static(0); rank]);
         Ok(self)
     }
 
@@ -1225,8 +1229,7 @@ impl Scheduler {
         }
         match (self.step, self.num_steps) {
             (GridDim::Static(step), GridDim::Static(num_steps)) => Some(
-                step as isize
-                    >= num_steps as isize - buffered_ref.in_buffer_count() as isize + 1,
+                step as isize >= num_steps as isize - buffered_ref.in_buffer_count() as isize + 1,
             ),
             _ => None,
         }
@@ -1309,10 +1312,7 @@ pub fn zip_grid(dynamic_grid_spec: &[GridDim], static_grid_spec: &[GridDim]) -> 
 }
 
 /// Source `_jaxpr_has_primitive`, including nested subjaxprs.
-pub fn jaxpr_has_primitive(
-    jaxpr: &Jaxpr,
-    primitive: &crate::_src::core::PrimitiveRef,
-) -> bool {
+pub fn jaxpr_has_primitive(jaxpr: &Jaxpr, primitive: &crate::_src::core::PrimitiveRef) -> bool {
     if jaxpr
         .eqns()
         .read()
@@ -1322,9 +1322,8 @@ pub fn jaxpr_has_primitive(
     {
         return true;
     }
-    crate::_src::core::subjaxprs(jaxpr).any(|sub| {
-        sub.is_ok_and(|sub| jaxpr_has_primitive(&sub, primitive))
-    })
+    crate::_src::core::subjaxprs(jaxpr)
+        .any(|sub| sub.is_ok_and(|sub| jaxpr_has_primitive(&sub, primitive)))
 }
 
 /// Source `_spec_has_trivial_windowing`.
@@ -1353,9 +1352,7 @@ pub fn spec_has_trivial_windowing(
     if spec.index_map.is_none() {
         return Ok(true);
     }
-    let nontrivial = grid
-        .iter()
-        .any(|dim| !matches!(dim, GridDim::Static(1)));
+    let nontrivial = grid.iter().any(|dim| !matches!(dim, GridDim::Static(1)));
     if !nontrivial {
         return Ok(true);
     }
@@ -1464,17 +1461,13 @@ pub fn plan_pipeline_allocations(
         if let Some(mode) = spec.pipeline_mode {
             buffer_count = pipeline_buffer_count(mode.buffer_count);
             if mode.use_lookahead {
-                return Err(value_error(
-                    "Output buffering does not support lookahead.",
-                ));
+                return Err(value_error("Output buffering does not support lookahead."));
             }
             if mode.revisit.is_some() {
-                return Err(crate::_src::core::CoreIrError::Source(
-                    SourceError::new(
-                        SourceErrorClass::NotImplementedError,
-                        "emit_pipeline does not implement RevisitMode. A block may be revisited once the previous write back has landed: it is awaited out_buffer_count - 1 steps after the visit that wrote it, and an input_output block is re-fetched in_buffer_count - 1 steps before the revisit, so visits must be in_buffer_count + out_buffer_count - 1 grid steps apart.",
-                    ),
-                ));
+                return Err(crate::_src::core::CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::NotImplementedError,
+                    "emit_pipeline does not implement RevisitMode. A block may be revisited once the previous write back has landed: it is awaited out_buffer_count - 1 steps after the visit that wrote it, and an input_output block is re-fetched in_buffer_count - 1 steps before the revisit, so visits must be in_buffer_count + out_buffer_count - 1 grid steps apart.",
+                )));
             }
         }
         let is_trivial =
@@ -1507,7 +1500,6 @@ pub fn rebind_grid_mapping_consts(
     grid_mapping: &crate::_src::pallas::core::GridMapping,
     all_index_map_consts: &[CoreIrValue],
 ) -> Result<crate::_src::pallas::core::GridMapping, CoreIrError> {
-
     let counts: Vec<usize> = grid_mapping
         .block_mappings
         .iter()
@@ -1522,11 +1514,11 @@ pub fn rebind_grid_mapping_consts(
         .collect();
     let consts_per_mapping = crate::_src::util::split_list_checked(all_index_map_consts, &counts)
         .map_err(|error| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::AssertionError,
-                error.to_string(),
-            ))
-        })?;
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::AssertionError,
+            error.to_string(),
+        ))
+    })?;
     let mut updated = grid_mapping.clone();
     for (mapping, consts) in updated.block_mappings.iter_mut().zip(consts_per_mapping) {
         mapping.index_map_jaxpr = mapping
@@ -1540,4 +1532,69 @@ pub fn rebind_grid_mapping_consts(
             })?;
     }
     Ok(updated)
+}
+
+/// Source `EmitPipelinePrimitiveArgs` flattened argument descriptor.
+#[derive(Clone)]
+pub struct EmitPipelinePrimitiveArgs {
+    pub all_index_map_consts: Vec<CoreIrValue>,
+    pub dynamic_grid_spec: Vec<CoreIrValue>,
+    pub core_id: Option<CoreIrValue>,
+    pub body_consts: Vec<CoreIrValue>,
+    pub refs_flat: Vec<CoreIrValue>,
+    pub allocations: Option<CoreIrValue>,
+}
+
+impl EmitPipelinePrimitiveArgs {
+    /// Offset where body constants and refs begin.
+    pub fn body_offset(&self) -> usize {
+        self.all_index_map_consts.len()
+            + self.dynamic_grid_spec.len()
+            + usize::from(self.has_core_id())
+    }
+
+    /// Offset where flattened body refs begin.
+    pub fn refs_offset(&self) -> usize {
+        self.body_offset() + self.body_consts.len()
+    }
+
+    pub const fn has_core_id(&self) -> bool {
+        self.core_id.is_some()
+    }
+}
+
+/// Validates `emit_pipeline` arguments before tracing/lowering the body.
+pub fn validate_emit_pipeline(
+    grid: &[Option<usize>],
+    has_core_axis: bool,
+    has_core_axis_name: bool,
+    dimension_semantics: Option<&[GridDimensionSemantics]>,
+) -> Result<(), CoreIrError> {
+    if let Some(size) = grid.iter().flatten().find(|&&size| size == 0) {
+        return Err(value_error(format!(
+            "All elements in the grid must be strictly positive, but got grid={grid:?} (zero at {size})"
+        )));
+    }
+    if has_core_axis && has_core_axis_name {
+        return Err(value_error(
+            "Only one of `core_axis` or `core_axis_name` can be set.",
+        ));
+    }
+    if let Some(semantics) = dimension_semantics
+        && semantics.len() != grid.len()
+    {
+        return Err(value_error(format!(
+            "Length of grid does not match length of dimension semantics. len(grid)={}, dimension_semantics.len()={}",
+            grid.len(),
+            semantics.len()
+        )));
+    }
+    Ok(())
+}
+
+/// Native pipeline tracing/lowering remains a provider boundary.
+pub fn emit_pipeline_boundary() -> CoreIrError {
+    CoreIrError::UnsupportedProvider {
+        operation: "pallas.mosaic.pipeline.emit_pipeline (native lowering)",
+    }
 }

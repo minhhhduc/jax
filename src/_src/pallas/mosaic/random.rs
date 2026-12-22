@@ -87,6 +87,40 @@ pub fn to_pallas_key() -> CoreIrError {
     ))
 }
 
+/// Validates the physical shape of a Pallas key before the PRNG provider call.
+pub fn validate_pallas_key_shape(shape: &[usize]) -> Result<(), CoreIrError> {
+    if shape != TPU_KEY_SHAPE {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!(
+                "Pallas TPU keys must have shape {:?}, got {shape:?}",
+                TPU_KEY_SHAPE
+            ),
+        )));
+    }
+    Ok(())
+}
+
+fn stateful_sampler_boundary(name: &'static str) -> CoreIrError {
+    CoreIrError::UnsupportedProvider { operation: name }
+}
+
+pub fn stateful_bits() -> CoreIrError {
+    stateful_sampler_boundary("pallas.mosaic.random.stateful_bits (PRNG provider)")
+}
+
+pub fn stateful_uniform() -> CoreIrError {
+    stateful_sampler_boundary("pallas.mosaic.random.stateful_uniform (PRNG provider)")
+}
+
+pub fn stateful_normal() -> CoreIrError {
+    stateful_sampler_boundary("pallas.mosaic.random.stateful_normal (PRNG provider)")
+}
+
+pub fn stateful_bernoulli() -> CoreIrError {
+    stateful_sampler_boundary("pallas.mosaic.random.stateful_bernoulli (PRNG provider)")
+}
+
 /// Source `_pl_stateful_fold_in`: unsupported by design.
 pub fn stateful_fold_in_error() -> CoreIrError {
     CoreIrError::Source(SourceError::new(
@@ -107,10 +141,7 @@ pub fn sample_block<F>(
     block_index: Option<&[usize]>,
 ) -> Result<CoreIrValue, CoreIrError>
 where
-    F: Fn(
-        crate::_src::random::prng::PrngKey,
-        &[usize],
-    ) -> Result<CoreIrValue, CoreIrError>,
+    F: Fn(crate::_src::random::prng::PrngKey, &[usize]) -> Result<CoreIrValue, CoreIrError>,
 {
     if block_size.len() != tile_size.len() {
         return Err(CoreIrError::Source(SourceError::new(
@@ -144,11 +175,7 @@ where
     };
     let key = crate::_src::random::prng::PrngKey(global_key);
     let grid = crate::_src::blocked_sampler::blocked_fold_in(
-        key,
-        total_size,
-        block_size,
-        tile_size,
-        &resolved,
+        key, total_size, block_size, tile_size, &resolved,
     )?;
     crate::_src::blocked_sampler::sample_block(sampler, &grid, block_size, tile_size)
 }
