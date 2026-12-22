@@ -41,6 +41,7 @@ pub mod pjrt_plugin;
 pub mod plugin_support;
 pub mod python_compat;
 pub mod setup;
+pub mod test_exceptions;
 pub mod tools;
 pub mod thunky;
 pub mod triton;
