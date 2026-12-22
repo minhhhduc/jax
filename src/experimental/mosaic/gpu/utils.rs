@@ -43,6 +43,27 @@ pub fn ptx_constraint(ty: PtxValueType) -> Result<&'static str, CoreIrError> {
     }
 }
 
+/// Frontend checks performed by `debug_print` before emitting GPU IR.
+pub fn validate_debug_print(
+    uniform: bool,
+    scope_present: bool,
+    vector_rank: usize,
+) -> Result<(), CoreIrError> {
+    if !uniform && scope_present {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "Cannot specify scope to a non-uniform debug_print.",
+        )));
+    }
+    if vector_rank > 1 {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "2D+ vectors are not supported in debug_print",
+        )));
+    }
+    Ok(())
+}
+
 /// The `jaxlib.mosaic.dialect.gpu.AddressSpace` variants this port models.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GpuAddressSpace {

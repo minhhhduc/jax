@@ -234,6 +234,56 @@ pub fn count_buffer_bytes(shape: &[usize], dtype: DType) -> Result<usize, CoreIr
     Ok(bits / 8)
 }
 
+/// Shape/dtype facts used by the source `as_gpu_kernel` argument validator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct KernelArgument {
+    pub shape: Vec<usize>,
+    pub dtype: DType,
+}
+
+impl KernelArgument {
+    pub fn new(shape: impl Into<Vec<usize>>, dtype: DType) -> Self {
+        Self {
+            shape: shape.into(),
+            dtype,
+        }
+    }
+}
+
+/// Validate kernel arguments before dispatching to the native Mosaic GPU path.
+pub fn validate_kernel_arguments(
+    expected_structure: &str,
+    actual_structure: &str,
+    expected: &[KernelArgument],
+    actual: &[KernelArgument],
+) -> Result<(), CoreIrError> {
+    if expected_structure != actual_structure || expected.len() != actual.len() {
+        return Err(value_error(format!(
+            "Invalid argument structure: expected {expected_structure}, got {actual_structure}"
+        )));
+    }
+    for (expected, actual) in expected.iter().zip(actual) {
+        if actual.shape != expected.shape {
+            return Err(value_error(format!(
+                "Argument shape mismatch: expected {:?}, got {:?}",
+                expected.shape, actual.shape
+            )));
+        }
+        if actual.dtype != expected.dtype {
+            let hint = if actual.shape.is_empty() {
+                format!(". Hint: cast the scalar to {} explicitly.", expected.dtype)
+            } else {
+                String::new()
+            };
+            return Err(value_error(format!(
+                "Argument dtype mismatch: expected {}, got {}{hint}",
+                expected.dtype, actual.dtype
+            )));
+        }
+    }
+    Ok(())
+}
+
 /// Source `is_single_process_multi_device_topology`: device-dependent.
 pub fn is_single_process_multi_device_topology() -> CoreIrError {
     CoreIrError::UnsupportedProvider {
