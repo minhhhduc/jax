@@ -5,6 +5,12 @@ use std::collections::BTreeSet;
 use crate::_src::core::CoreIrError;
 use crate::_src::errors::key_reuse_error;
 
+/// Build the source-facing key-reuse error when traceback data is unavailable
+/// at the Rust/native boundary.
+pub fn key_reuse_error_with_source_traceback(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(key_reuse_error(message))
+}
+
 /// A scalar or element-wise mask attached to a key source/sink.
 #[derive(Clone, Debug, Eq, Hash, Ord, PartialEq, PartialOrd)]
 pub enum KeyMask {
@@ -245,6 +251,45 @@ impl KeyReuseTracker {
     pub fn consumed_count(&self) -> usize {
         self.consumed.len()
     }
+}
+
+/// Source `consume`: return the same key after marking it consumed.
+pub fn consume(tracker: &mut KeyReuseTracker, key_id: u64) -> Result<u64, CoreIrError> {
+    tracker.consume(key_id)?;
+    Ok(key_id)
+}
+
+/// Source `assert_unconsumed` contract for a concrete key token.
+pub fn assert_unconsumed(
+    tracker: &KeyReuseTracker,
+    key_id: u64,
+    function_name: &str,
+) -> Result<(), CoreIrError> {
+    if tracker.is_consumed(key_id) {
+        return Err(key_reuse_error_with_source_traceback(format!(
+            "Expected key to not be consumed in {function_name}"
+        )));
+    }
+    Ok(())
+}
+
+/// Source `assert_consumed` contract for a concrete key token.
+pub fn assert_consumed(
+    tracker: &KeyReuseTracker,
+    key_id: u64,
+    expected: bool,
+    function_name: &str,
+) -> Result<(), CoreIrError> {
+    let consumed = tracker.is_consumed(key_id);
+    if consumed != expected {
+        let message = if expected {
+            format!("Expected key to be consumed in {function_name}")
+        } else {
+            format!("Expected key to not be consumed in {function_name}")
+        };
+        return Err(key_reuse_error_with_source_traceback(message));
+    }
+    Ok(())
 }
 
 pub mod _core;
