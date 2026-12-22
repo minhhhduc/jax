@@ -202,6 +202,13 @@ fn debug_print_format_validation_matches_the_source() {
     assert!(check_debug_print_format("value: {} {}", 2).is_ok());
     assert!(check_debug_print_format("no placeholders", 0).is_ok());
     assert!(check_debug_print_format("escaped {{}}", 0).is_ok());
+    assert!(check_debug_print_format("{{ {} }}", 1).is_ok());
+    assert!(source_error(check_debug_print_format("{", 0).unwrap_err())
+        .message()
+        .contains("Single '{'"));
+    assert!(source_error(check_debug_print_format("}", 0).unwrap_err())
+        .message()
+        .contains("Single '}'"));
     let error = check_debug_print_format("{}", 0).unwrap_err();
     assert_eq!(
         source_error(error).class(),

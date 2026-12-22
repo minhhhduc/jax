@@ -6,13 +6,15 @@ use std::sync::Arc;
 use num_bigint::BigInt;
 
 use jax::_src::core::{
-    AbstractValueRef, CoreIrValue, PySliceSpec, ShapedArray, SourceErrorClass, abstract_token,
+    AbstractValueRef, CoreIrError, CoreIrValue, PySliceSpec, ShapedArray, SourceErrorClass,
+    abstract_token,
 };
 use jax::_src::dtypes::DType;
 use jax::_src::state::indexing::{DimIndexerInput, IndexerValue, NDIndexer};
 use jax::_src::state::primitives::{
     RefInput, addupdate_abstract_eval, addupdate_p, get_abstract_eval, get_p,
-    get_ref_and_transforms, swap_abstract_eval, swap_p, trivial_indexer,
+    get_ref_and_transforms, pin, swap_abstract_eval, swap_p, trivial_indexer, unpin,
+    validate_pin_target,
 };
 use jax::_src::state::types::{AbstractRef, AccumEffect, ReadEffect, Transform, WriteEffect};
 
@@ -206,4 +208,33 @@ fn get_ref_and_transforms_appends_indexers() {
 
     let indexer = trivial_indexer(&dims(&[2, 3])).unwrap();
     assert_eq!(indexer.get_indexer_shape_static().unwrap(), dims(&[2, 3]));
+}
+
+#[test]
+fn pin_and_unpin_validate_frontend_options_and_keep_native_boundaries() {
+    for target in [None, Some("hbm"), Some("vmem")] {
+        assert!(validate_pin_target(target).is_ok());
+    }
+    let invalid = validate_pin_target(Some("smem")).unwrap_err();
+    assert_eq!(
+        match invalid {
+            CoreIrError::Source(error) => error.class(),
+            other => panic!("expected source error, got {other:?}"),
+        },
+        SourceErrorClass::ValueError
+    );
+
+    let value: CoreIrValue = Arc::new(1.0_f32);
+    assert!(matches!(
+        pin(&value, Some("vmem")),
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "state.pin (native lowering)"
+        })
+    ));
+    assert!(matches!(
+        unpin(&value),
+        Err(CoreIrError::UnsupportedProvider {
+            operation: "state.unpin (native lowering)"
+        })
+    ));
 }
