@@ -3,6 +3,7 @@
 use crate::_src::core::CoreIrError;
 
 pub use crate::_src::api_util::*;
+pub use crate::_src::core::shaped_abstractify;
 
 pub const API_UTIL_PUBLIC_EXPORTS: &[&str] = &[
     "argnums_partial",
@@ -13,6 +14,7 @@ pub const API_UTIL_PUBLIC_EXPORTS: &[&str] = &[
     "flatten_fun_nokwargs",
     "rebase_donate_argnums",
     "safe_map",
+    "shaped_abstractify",
 ];
 
 pub fn has_api_util_export(name: &str) -> bool {
