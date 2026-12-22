@@ -139,6 +139,10 @@ name = "jaxlib_mosaic_gpu_wheel_contract_test"
 path = "tests/jaxlib_mosaic_gpu_wheel_contract_test.rs"
 
 [[test]]
+name = "jaxlib_mosaic_gpu_ext_contract_test"
+path = "tests/jaxlib_mosaic_gpu_ext_contract_test.rs"
+
+[[test]]
 name = "jaxlib_setup_contract_test"
 path = "tests/jaxlib_setup_contract_test.rs"
 
