@@ -125,3 +125,7 @@ path = "tests/export_back_compat_cuda_lgamma_contract_test.rs"
 [[test]]
 name = "lax_test_util_contract_test"
 path = "tests/lax_test_util_contract_test.rs"
+
+[[test]]
+name = "jaxlib_utils_contract_test"
+path = "tests/jaxlib_utils_contract_test.rs"
