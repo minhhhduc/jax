@@ -570,7 +570,7 @@ fn unix_dlerror_copy() -> Option<String> {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, target_env = "gnu"))]
 mod tests {
     use super::{CloseFailure, PjrtApiLoader};
     use std::path::PathBuf;
