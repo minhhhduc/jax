@@ -25,6 +25,15 @@ pub const PJRT_PLUGIN_PATH_ENV: &str = "JAX_PJRT_PLUGIN_PATH";
 /// Environment variable containing comma-separated PJRT plugin name/path pairs.
 pub const PJRT_NAMES_AND_LIBRARY_PATHS_ENV: &str = "PJRT_NAMES_AND_LIBRARY_PATHS";
 
+/// Environment variable matching upstream `jax_num_cpu_devices` (`JAX_NUM_CPU_DEVICES`).
+pub const JAX_NUM_CPU_DEVICES_ENV: &str = "JAX_NUM_CPU_DEVICES";
+
+/// Upstream default for `jax_num_cpu_devices` (`-1` delegates to `XLA_FLAGS` and XLA defaults).
+pub const DEFAULT_NUM_CPU_DEVICES: i64 = -1;
+
+/// PJRT CPU client creation option name for the host CPU device count.
+pub const CPU_DEVICE_COUNT_OPTION: &[u8] = b"cpu_device_count";
+
 /// Errors raised while loading, initializing, or querying a PJRT backend.
 #[derive(Debug)]
 pub enum XlaBridgeError {
@@ -32,6 +41,10 @@ pub enum XlaBridgeError {
     PluginInit(PjrtPluginInitializeError),
     Client(PjrtClientError),
     InvalidGpuTopology(String),
+    InvalidConfigValue {
+        flag: &'static str,
+        value: String,
+    },
     InvalidBackend {
         platform: String,
         available: Vec<String>,
@@ -59,6 +72,9 @@ impl fmt::Display for XlaBridgeError {
                 f,
                 "Mock topology must be of the form \"<number-of-slices> x <number-of-hosts-per-slice> x <number-of-devices-per-host>\""
             ),
+            Self::InvalidConfigValue { flag, value } => {
+                write!(f, "Invalid value \"{value}\" for JAX flag {flag}")
+            }
             Self::InvalidBackend {
                 platform,
                 available,
@@ -593,11 +609,17 @@ impl BackendRegistry {
     ) -> Result<Vec<String>, XlaBridgeError> {
         let mut names = Vec::new();
         for (name, config) in resolve_pjrt_plugin_configs_from_env(input)? {
-            let backend = unsafe { PjrtBackend::load_config(&config) }.map_err(|error| {
-                XlaBridgeError::BackendInitialization {
-                    platform: name.clone(),
-                    message: error.to_string(),
+            let backend = if name.eq_ignore_ascii_case("cpu") {
+                unsafe {
+                    PjrtBackend::load_cpu_with_options(&config.library_path, &config.create_options)
                 }
+            } else {
+                unsafe { load_pjrt_backend_raw(&config.library_path, &config.create_options) }
+                    .map(|(loader, client)| PjrtBackend { loader, client })
+            }
+            .map_err(|error| XlaBridgeError::BackendInitialization {
+                platform: name.clone(),
+                message: error.to_string(),
             })?;
             let experimental = !matches!(name.as_str(), "cuda" | "rocm");
             self.register_initialized_backend(
@@ -694,6 +716,32 @@ impl PjrtBackend {
         unsafe { Self::load_with_options(&config.library_path, &config.create_options) }
     }
 
+    /// Load a CPU PJRT plugin, resolving `JAX_NUM_CPU_DEVICES` via
+    /// [`resolve_cpu_client_options`].
+    ///
+    /// # Safety
+    ///
+    /// `path` must refer to a trusted PJRT C API plugin shared library whose
+    /// exported `GetPjrtApi` table matches the compiled header ABI.
+    pub unsafe fn load_cpu(path: impl AsRef<Path>) -> Result<Self, XlaBridgeError> {
+        unsafe { Self::load_cpu_with_options(path, &[]) }
+    }
+
+    /// Load a CPU PJRT plugin with explicit options, resolving
+    /// `JAX_NUM_CPU_DEVICES` via [`resolve_cpu_client_options`].
+    ///
+    /// # Safety
+    ///
+    /// `path` must refer to a trusted PJRT C API plugin shared library whose
+    /// exported `GetPjrtApi` table matches the compiled header ABI.
+    pub unsafe fn load_cpu_with_options(
+        path: impl AsRef<Path>,
+        options: &[PjrtNamedValueInput],
+    ) -> Result<Self, XlaBridgeError> {
+        let (loader, client) = unsafe { load_cpu_pjrt_backend(path, options)? };
+        Ok(Self { loader, client })
+    }
+
     /// Return the backend platform name reported by the client (e.g. `"cpu"`).
     pub fn platform(&self) -> Result<String, XlaBridgeError> {
         Ok(self.client.platform()?)
@@ -761,14 +809,87 @@ pub fn default_backend_plugin_path() -> Option<PathBuf> {
         .map(PathBuf::from)
 }
 
-/// Load a PJRT plugin library, pin it for the process lifetime, initialize it,
-/// and create a client with the supplied named options.
+/// Parse an optional `JAX_NUM_CPU_DEVICES` value, defaulting to `-1` when unset.
+pub fn parse_jax_num_cpu_devices(raw: Option<&str>) -> Result<i64, XlaBridgeError> {
+    match raw {
+        None => Ok(DEFAULT_NUM_CPU_DEVICES),
+        Some(value) => value.trim().parse::<i64>().map_err(|_| {
+            XlaBridgeError::InvalidConfigValue {
+                flag: "jax_num_cpu_devices",
+                value: value.to_owned(),
+            }
+        }),
+    }
+}
+
+/// Read and validate `JAX_NUM_CPU_DEVICES`, defaulting to `-1` when unset.
+pub fn jax_num_cpu_devices() -> Result<i64, XlaBridgeError> {
+    match std::env::var_os(JAX_NUM_CPU_DEVICES_ENV) {
+        None => Ok(DEFAULT_NUM_CPU_DEVICES),
+        Some(raw) => match raw.to_str() {
+            Some(value) => parse_jax_num_cpu_devices(Some(value)),
+            None => Err(XlaBridgeError::InvalidConfigValue {
+                flag: "jax_num_cpu_devices",
+                value: raw.to_string_lossy().into_owned(),
+            }),
+        },
+    }
+}
+
+fn apply_cpu_device_count_option(
+    options: &[PjrtNamedValueInput],
+    num_cpu_devices: i64,
+) -> Vec<PjrtNamedValueInput> {
+    let mut resolved = options.to_vec();
+    if num_cpu_devices >= 0
+        && !resolved
+            .iter()
+            .any(|option| option.name == CPU_DEVICE_COUNT_OPTION)
+    {
+        resolved.push(PjrtNamedValueInput::new(
+            CPU_DEVICE_COUNT_OPTION.to_vec(),
+            PjrtNamedValueValue::Int64(num_cpu_devices),
+        ));
+    }
+    resolved
+}
+
+/// Resolve CPU PJRT client options against an explicit `JAX_NUM_CPU_DEVICES` value.
 ///
-/// # Safety
-///
-/// `path` must refer to a trusted PJRT C API plugin shared library whose
-/// exported `GetPjrtApi` table matches the compiled header ABI.
-pub unsafe fn load_pjrt_backend(
+/// Mirrors upstream `jax._src.xla_bridge.make_cpu_client` and `num_cpu_devices`:
+/// - Caller-supplied `cpu_device_count` is preserved untouched.
+/// - Otherwise, a non-negative `JAX_NUM_CPU_DEVICES` appends `cpu_device_count`.
+/// - Negative values (including the default `-1`) omit `cpu_device_count` so
+///   XLA resolves `XLA_FLAGS=--xla_force_host_platform_device_count` and its
+///   native default.
+pub fn resolve_cpu_client_options_from_env(
+    options: &[PjrtNamedValueInput],
+    env_value: Option<&str>,
+) -> Result<Vec<PjrtNamedValueInput>, XlaBridgeError> {
+    let num_cpu_devices = parse_jax_num_cpu_devices(env_value)?;
+    Ok(apply_cpu_device_count_option(options, num_cpu_devices))
+}
+
+/// Resolve CPU PJRT client options using the process `JAX_NUM_CPU_DEVICES` env var.
+pub fn resolve_cpu_client_options(
+    options: &[PjrtNamedValueInput],
+) -> Result<Vec<PjrtNamedValueInput>, XlaBridgeError> {
+    let num_cpu_devices = jax_num_cpu_devices()?;
+    Ok(apply_cpu_device_count_option(options, num_cpu_devices))
+}
+
+/// Return whether a plugin library path names a CPU PJRT plugin.
+pub fn is_cpu_plugin_path(path: impl AsRef<Path>) -> bool {
+    let Some(stem) = path.as_ref().file_stem().and_then(|value| value.to_str()) else {
+        return false;
+    };
+    let stem = stem.to_ascii_lowercase();
+    let stem = stem.strip_prefix("lib").unwrap_or(&stem);
+    stem.split(|ch: char| !ch.is_ascii_alphanumeric())
+        .any(|token| token == "cpu")
+}
+
+unsafe fn load_pjrt_backend_raw(
     path: impl AsRef<Path>,
     options: &[PjrtNamedValueInput],
 ) -> Result<(PjrtApiLoader, PjrtClient), XlaBridgeError> {
@@ -778,6 +899,44 @@ pub unsafe fn load_pjrt_backend(
     unsafe { initialize_pjrt_plugin(&api)? };
     let client = unsafe { create_pjrt_client(&api, options, None)? };
     Ok((loader, client))
+}
+
+/// Load a PJRT plugin library, pin it for the process lifetime, initialize it,
+/// and create a client with the supplied named options.
+///
+/// When `path` identifies a CPU plugin, `JAX_NUM_CPU_DEVICES` is applied via
+/// [`resolve_cpu_client_options`]. Non-CPU plugins receive `options` untouched.
+///
+/// # Safety
+///
+/// `path` must refer to a trusted PJRT C API plugin shared library whose
+/// exported `GetPjrtApi` table matches the compiled header ABI.
+pub unsafe fn load_pjrt_backend(
+    path: impl AsRef<Path>,
+    options: &[PjrtNamedValueInput],
+) -> Result<(PjrtApiLoader, PjrtClient), XlaBridgeError> {
+    let path = path.as_ref();
+    if is_cpu_plugin_path(path) {
+        let resolved = resolve_cpu_client_options(options)?;
+        unsafe { load_pjrt_backend_raw(path, &resolved) }
+    } else {
+        unsafe { load_pjrt_backend_raw(path, options) }
+    }
+}
+
+/// Load a CPU PJRT plugin library, resolving `JAX_NUM_CPU_DEVICES` via
+/// [`resolve_cpu_client_options`].
+///
+/// # Safety
+///
+/// `path` must refer to a trusted PJRT C API plugin shared library whose
+/// exported `GetPjrtApi` table matches the compiled header ABI.
+pub unsafe fn load_cpu_pjrt_backend(
+    path: impl AsRef<Path>,
+    options: &[PjrtNamedValueInput],
+) -> Result<(PjrtApiLoader, PjrtClient), XlaBridgeError> {
+    let resolved = resolve_cpu_client_options(options)?;
+    unsafe { load_pjrt_backend_raw(path, &resolved) }
 }
 
 /// Return all devices known to `client`.

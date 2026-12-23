@@ -2392,6 +2392,90 @@ fn execute_with_outputs_queries_arity_and_allocates_owned_results() {
 }
 
 #[test]
+fn execute_with_outputs_caches_num_outputs_lazily_across_calls() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let mut loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let api = loader.api().unwrap();
+    let client = unsafe { PjrtClient::create(&api, &[], None) }.unwrap();
+    let (_code, _format, program) = compile_program();
+    let loaded = unsafe { client.compile_raw(&program, std::ptr::null(), 0) }.unwrap();
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_executable_destroy_calls\0") },
+        0
+    );
+    let argument_rows: Vec<*const *mut PJRT_Buffer> = vec![std::ptr::null()];
+    let mut options = execute_options();
+    let first = unsafe {
+        loaded.execute_with_outputs_raw(
+            &mut options,
+            argument_rows.as_ptr(),
+            1,
+            0,
+            true,
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap();
+    assert_eq!(first.outputs.len(), 1);
+    assert_eq!(first.outputs[0].len(), 4);
+    assert_eq!(first.device_complete_events.as_ref().unwrap().len(), 1);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_executable_metadata_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_executable_destroy_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_execute_calls\0") },
+        1
+    );
+
+    let second = unsafe {
+        loaded.execute_with_outputs_raw(
+            &mut options,
+            argument_rows.as_ptr(),
+            1,
+            0,
+            true,
+            std::ptr::null_mut(),
+        )
+    }
+    .unwrap();
+    assert_eq!(second.outputs.len(), 1);
+    assert_eq!(second.outputs[0].len(), 4);
+    assert_eq!(second.device_complete_events.as_ref().unwrap().len(), 1);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_executable_metadata_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_executable_destroy_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_execute_calls\0") },
+        2
+    );
+
+    drop(first);
+    drop(second);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_buffer_destroy_calls\0") },
+        8
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_client_fixture_event_destroy_calls\0") },
+        2
+    );
+    drop(loaded);
+    client.destroy();
+    loader.close().unwrap();
+}
+
+#[test]
 fn execute_with_outputs_supports_zero_outputs_and_eventless_execution() {
     for (mode, request_events, expected_outputs, expected_events) in
         [(54, true, 0, Some(1)), (55, false, 2, None)]

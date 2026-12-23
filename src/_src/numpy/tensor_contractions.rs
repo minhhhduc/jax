@@ -1,8 +1,36 @@
 //! Tensor contractions from jax/_src/numpy/tensor_contractions.py.
 
-use super::lax_numpy::{host_shape, reshape, shape_error};
+use std::sync::Arc;
+
+use super::lax_numpy::{
+    apply, host_shape, int_tuple, is_dynamic_tracer, parameter, params, reshape, shape_error,
+};
 use super::ufuncs::multiply;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::lax::lax::{self, DotDimensionNumbers};
+use crate::_src::tree_util::RustTreeTuple;
+
+fn bind_dot_general(
+    lhs: &CoreIrValue,
+    rhs: &CoreIrValue,
+    dims: &DotDimensionNumbers,
+) -> Result<CoreIrValue, CoreIrError> {
+    if !is_dynamic_tracer(lhs) && !is_dynamic_tracer(rhs) {
+        return lax::dot_general(lhs, rhs, dims);
+    }
+    let pair = |a: &[usize], b: &[usize]| -> CoreIrValue {
+        Arc::new(RustTreeTuple(vec![int_tuple(a), int_tuple(b)])) as CoreIrValue
+    };
+    let dim_nums = Arc::new(RustTreeTuple(vec![
+        pair(&dims.0.0, &dims.0.1),
+        pair(&dims.1.0, &dims.1.1),
+    ])) as CoreIrValue;
+    apply(
+        lax::dot_general_p(),
+        &[lhs.clone(), rhs.clone()],
+        params(vec![parameter("dimension_numbers", dim_nums)]),
+    )
+}
 
 pub fn validate_tensordot_axes(
     a_shape: &[usize],
@@ -80,14 +108,14 @@ pub fn dot(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError>
             )));
         }
     };
-    crate::_src::lax::lax::dot_general(x, y, &dims)
+    bind_dot_general(x, y, &dims)
 }
 
 pub fn matmul(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let x_shape = host_shape(x)?;
     let y_shape = host_shape(y)?;
     validate_matmul_shapes(&x_shape, &y_shape)?;
-    crate::_src::lax::lax::dot_general(x, y, &((vec![1], vec![0]), (vec![], vec![])))
+    bind_dot_general(x, y, &((vec![1], vec![0]), (vec![], vec![])))
 }
 
 pub fn outer(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
@@ -118,7 +146,7 @@ pub fn inner(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     let a_last = a_shape.len() - 1;
     let b_last = b_shape.len() - 1;
     validate_tensordot_axes(&a_shape, &b_shape, &[a_last], &[b_last])?;
-    crate::_src::lax::lax::dot_general(a, b, &((vec![a_last], vec![b_last]), (vec![], vec![])))
+    bind_dot_general(a, b, &((vec![a_last], vec![b_last]), (vec![], vec![])))
 }
 
 /// `jnp.kron`: Kronecker product of two 1-D or 2-D arrays.
@@ -152,7 +180,7 @@ pub fn tensordot(
     let a_shape = host_shape(a)?;
     let b_shape = host_shape(b)?;
     validate_tensordot_axes(&a_shape, &b_shape, axes_a, axes_b)?;
-    crate::_src::lax::lax::dot_general(
+    bind_dot_general(
         a,
         b,
         &((axes_a.to_vec(), axes_b.to_vec()), (vec![], vec![])),
