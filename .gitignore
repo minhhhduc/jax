@@ -1,6 +1,10 @@
 /jax/
 /.gitnexus/
 /.degraph/
+/.agent/
+/AGENTS.md
+/.gitnexusignore
+/docs/migration/
 /target/
 /jaxlib/target/
 /.worktrees/

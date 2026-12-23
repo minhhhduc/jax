@@ -626,13 +626,11 @@ fn emit_eqn(
                         fmt_dims(&rhs_batch)
                     ));
                 }
-                if !lhs_contract.is_empty() || !rhs_contract.is_empty() || clauses.is_empty() {
-                    clauses.push(format!(
-                        "contracting_dims = [{}] x [{}]",
-                        fmt_dims(&lhs_contract),
-                        fmt_dims(&rhs_contract)
-                    ));
-                }
+                clauses.push(format!(
+                    "contracting_dims = [{}] x [{}]",
+                    fmt_dims(&lhs_contract),
+                    fmt_dims(&rhs_contract)
+                ));
                 format!(
                     "    {out_name} = stablehlo.dot_general {lhs}, {rhs}, {} : ({lty}, {rty}) -> {out_ty}",
                     clauses.join(", ")
