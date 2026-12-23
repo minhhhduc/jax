@@ -186,4 +186,21 @@ fn cpu_pjrt_plugin_loads_and_exposes_addressable_devices() {
         .expect("await host copy event");
 
     assert_eq!(out, [11.0, 22.0, 33.0, 44.0]);
+
+    assert!(
+        exec_result.outputs[0][0]
+            .has_default_layout()
+            .expect("query memory layout")
+    );
+    let zc_view = exec_result.outputs[0][0]
+        .cpu_zero_copy_view()
+        .expect("acquire cpu_zero_copy_view")
+        .expect("default CPU f32 output buffer should support zero-copy view");
+    let zc_values: Vec<f32> = zc_view
+        .as_bytes()
+        .chunks_exact(4)
+        .map(|chunk| f32::from_ne_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]))
+        .collect();
+    assert_eq!(zc_values, [11.0, 22.0, 33.0, 44.0]);
+    drop(zc_view);
 }

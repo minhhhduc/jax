@@ -541,18 +541,6 @@ static PJRT_Error* buffer_get_memory_layout(
     case 6:
       args->layout.type = (PJRT_Buffer_MemoryLayout_Type)99;
       break;
-    case 7:
-      args->layout.struct_size = 16;
-      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Tiled;
-      break;
-    case 8:
-      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Tiled;
-      args->layout.tiled.struct_size = 16;
-      break;
-    case 9:
-      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Strides;
-      args->layout.strides.struct_size = 16;
-      break;
     case 10:
       args->layout.type = PJRT_Buffer_MemoryLayout_Type_Tiled;
       args->layout.tiled.struct_size =
@@ -568,6 +556,21 @@ static PJRT_Error* buffer_get_memory_layout(
       args->layout.tiled.minor_to_major = default_minor_to_major_2;
       args->layout.tiled.minor_to_major_size = 2;
       args->layout.tiled.num_tiles = 0;
+      break;
+    case 12:
+      args->layout.struct_size = 0;
+      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Tiled;
+      args->layout.tiled.struct_size = 1;
+      args->layout.tiled.minor_to_major = default_minor_to_major_3;
+      args->layout.tiled.minor_to_major_size = 3;
+      args->layout.tiled.num_tiles = 0;
+      break;
+    case 13:
+      args->layout.struct_size = 0;
+      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Strides;
+      args->layout.strides.struct_size = 1;
+      args->layout.strides.byte_strides = default_byte_strides_3;
+      args->layout.strides.num_byte_strides = 3;
       break;
     default:
       return make_error("unknown fixture layout kind");
