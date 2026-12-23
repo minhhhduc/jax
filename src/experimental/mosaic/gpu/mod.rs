@@ -20,8 +20,9 @@ pub mod wgmma;
 // Public contract exports corresponding to `jax.experimental.mosaic.gpu`.
 pub use crate::_src::pallas::mosaic_gpu::lowering::LoweringSemantics;
 pub use core::{
-    Barrier, ClusterBarrier, CtaBarrier, KernelArgument, TMEM, Union,
-    artificial_shared_memory_limit, count_buffer_bytes, current_artificial_shared_memory_limit,
+    Barrier, ClusterBarrier, CollectiveDim, CtaBarrier, FWD_COMPAT_IR_VERSION, KernelArgument,
+    TMEM, Union, artificial_shared_memory_limit, count_buffer_bytes,
+    current_artificial_shared_memory_limit, is_single_process_multi_device_topology, mosaic_gpu_p,
     validate_kernel_arguments,
 };
 pub use dialect_lowering::{
@@ -45,6 +46,8 @@ pub use mma::{MmaLayouts, MmaWarpConfig, ptx_dtype_str};
 pub use mma_utils::{Dim, SmemDescriptor, encode_addr, tiled_memref_shape};
 pub use tcgen05::{TMEMLayout, create_instr_descriptor, tmem_default_layout};
 pub use utils::{
-    GpuAddressSpace, PtxValueType, dump_to_file_or_stdout, get_contiguous_strides, ptx_constraint,
-    validate_debug_print,
+    Arch, BLACKWELL, DebugScalarType, DynamicSlice, GpuAddressSpace, HOPPER, MultimemReductionOp,
+    Partition, Partition1D, PtxValueType, RUBIN, ThreadSubset, ceil_div, ds,
+    dump_to_file_or_stdout, get_contiguous_strides, is_memref_transposed, is_signed,
+    ptx_constraint, reduce_shape, tile_shape, validate_debug_print,
 };
