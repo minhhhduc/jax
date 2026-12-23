@@ -1,4 +1,4 @@
-//! Rust translation of JAX. Translation coverage is tracked in docs/migration.
+//! Rust translation of JAX 0.12.1.
 pub extern crate inventory;
 extern crate self as jax;
 pub mod _src;

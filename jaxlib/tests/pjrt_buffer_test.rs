@@ -62,6 +62,42 @@ impl Fixture {
         unsafe { set(mask) };
     }
 
+    unsafe fn set_is_on_cpu(&self, enabled: bool) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set = unsafe { self.function(b"pjrt_buffer_fixture_set_is_on_cpu\0") };
+        unsafe { set(enabled as i32) };
+    }
+
+    unsafe fn set_element_type(&self, element_type: PjrtBufferType) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set = unsafe { self.function(b"pjrt_buffer_fixture_set_element_type\0") };
+        unsafe { set(element_type as i32) };
+    }
+
+    unsafe fn set_layout_kind(&self, kind: i32) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set = unsafe { self.function(b"pjrt_buffer_fixture_set_layout_kind\0") };
+        unsafe { set(kind) };
+    }
+
+    unsafe fn set_shape_and_size(&self, num_dims: usize, size: usize) {
+        type Set = unsafe extern "C" fn(usize, usize);
+        let set: Set = unsafe { self.function(b"pjrt_buffer_fixture_set_shape_and_size\0") };
+        unsafe { set(num_dims, size) };
+    }
+
+    unsafe fn set_bytes(&self, bytes: &[u8]) {
+        type Set = unsafe extern "C" fn(*const u8, usize);
+        let set: Set = unsafe { self.function(b"pjrt_buffer_fixture_set_bytes\0") };
+        unsafe { set(bytes.as_ptr(), bytes.len()) };
+    }
+
+    unsafe fn set_null_zerocopy_slots(&self, mask: i32) {
+        type Set = unsafe extern "C" fn(i32);
+        let set: Set = unsafe { self.function(b"pjrt_buffer_fixture_set_null_zerocopy_slots\0") };
+        unsafe { set(mask) };
+    }
+
     unsafe fn buffer(&self) -> *mut PJRT_Buffer {
         type Get = unsafe extern "C" fn() -> *mut PJRT_Buffer;
         let get: Get = unsafe { self.function(b"pjrt_buffer_fixture_buffer\0") };
@@ -116,6 +152,14 @@ fn buffer_probe_constants_match_pinned_header() {
     assert_eq!(PJRT_BUFFER_COPY_TO_MEMORY_ARGS_SIZE, 40);
     assert_eq!(PJRT_BUFFER_TO_HOST_BUFFER_ARGS_SIZE, 56);
     assert_eq!(PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_ARGS_SIZE, 120);
+    assert_eq!(PJRT_BUFFER_MEMORY_LAYOUT_TILED_STRUCT_SIZE, 56);
+    assert_eq!(PJRT_BUFFER_MEMORY_LAYOUT_STRIDES_STRUCT_SIZE, 32);
+    assert_eq!(PJRT_BUFFER_MEMORY_LAYOUT_STRUCT_SIZE, 76);
+    assert_eq!(core::mem::size_of::<PJRT_Buffer_MemoryLayout>(), 80);
+    assert_eq!(PJRT_BUFFER_GET_MEMORY_LAYOUT_ARGS_SIZE, 104);
+    assert_eq!(PJRT_BUFFER_INCREASE_EXTERNAL_REFERENCE_COUNT_ARGS_SIZE, 24);
+    assert_eq!(PJRT_BUFFER_DECREASE_EXTERNAL_REFERENCE_COUNT_ARGS_SIZE, 24);
+    assert_eq!(PJRT_BUFFER_OPAQUE_DEVICE_MEMORY_DATA_POINTER_ARGS_SIZE, 32);
     unsafe {
         type Size = unsafe extern "C" fn() -> usize;
         for (name, value) in [
@@ -194,6 +238,54 @@ fn buffer_probe_constants_match_pinned_header() {
         assert_eq!(
             fixture.size_symbol(b"pjrt_buffer_fixture_buffer_copy_to_memory_args_size\0"),
             PJRT_BUFFER_COPY_TO_MEMORY_ARGS_SIZE
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_memory_layout_tiled_struct_size\0"),
+            PJRT_BUFFER_MEMORY_LAYOUT_TILED_STRUCT_SIZE
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_memory_layout_strides_struct_size\0"),
+            PJRT_BUFFER_MEMORY_LAYOUT_STRIDES_STRUCT_SIZE
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_memory_layout_struct_size\0"),
+            PJRT_BUFFER_MEMORY_LAYOUT_STRUCT_SIZE
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_memory_layout_sizeof\0"),
+            core::mem::size_of::<PJRT_Buffer_MemoryLayout>()
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_get_memory_layout_args_size\0"),
+            PJRT_BUFFER_GET_MEMORY_LAYOUT_ARGS_SIZE
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_increase_external_ref_args_size\0"),
+            PJRT_BUFFER_INCREASE_EXTERNAL_REFERENCE_COUNT_ARGS_SIZE
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_decrease_external_ref_args_size\0"),
+            PJRT_BUFFER_DECREASE_EXTERNAL_REFERENCE_COUNT_ARGS_SIZE
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_opaque_data_ptr_args_size\0"),
+            PJRT_BUFFER_OPAQUE_DEVICE_MEMORY_DATA_POINTER_ARGS_SIZE
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_get_memory_layout_slot_offset\0"),
+            PJRT_BUFFER_GET_MEMORY_LAYOUT_SLOT_OFFSET
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_increase_external_ref_slot_offset\0"),
+            PJRT_BUFFER_INCREASE_EXTERNAL_REFERENCE_COUNT_SLOT_OFFSET
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_decrease_external_ref_slot_offset\0"),
+            PJRT_BUFFER_DECREASE_EXTERNAL_REFERENCE_COUNT_SLOT_OFFSET
+        );
+        assert_eq!(
+            fixture.size_symbol(b"pjrt_buffer_fixture_opaque_data_ptr_slot_offset\0"),
+            PJRT_BUFFER_OPAQUE_DEVICE_MEMORY_DATA_POINTER_SLOT_OFFSET
         );
     }
 }
@@ -1070,4 +1162,461 @@ fn covered_null_buffer_slot_is_rejected_before_adoption() {
             slot: PjrtBufferSlot::Destroy,
         })
     ));
+}
+
+#[test]
+fn external_reference_acquires_releases_and_retains_buffer_and_client_leases() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (mut loader, client) = client_and_loader(&fixture);
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+
+    let ext_ref = buffer.acquire_external_reference().unwrap();
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_external_ref_count\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_increase_external_ref_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_decrease_external_ref_calls\0") },
+        0
+    );
+    let ptr = ext_ref.opaque_device_memory_data_pointer().unwrap();
+    assert_eq!(
+        ptr,
+        unsafe { fixture.pointer_symbol::<core::ffi::c_void>(b"pjrt_buffer_fixture_bytes_ptr\0") }
+    );
+    assert_eq!(ext_ref.buffer().as_ptr(), buffer.as_ptr());
+
+    // Dropping the buffer and client handles must not destroy either native
+    // object while the external reference guard is still alive.
+    drop(buffer);
+    drop(client);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_destroy_calls\0") },
+        0
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_client_destroy_calls\0") },
+        0
+    );
+    assert!(matches!(
+        loader.close(),
+        Err(PjrtLoaderError::ActiveLeases { .. })
+    ));
+
+    drop(ext_ref);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_external_ref_count\0") },
+        0
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_decrease_external_ref_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_destroy_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_destroy_saw_zero_external_ref\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_client_destroy_calls\0") },
+        1
+    );
+    loader.close().unwrap();
+
+    // Explicit release() succeeds without double-decrement on drop, and
+    // propagates native decrease errors cleanly.
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (mut loader, client) = client_and_loader(&fixture);
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+    let ext_ref = buffer.acquire_external_reference().unwrap();
+    ext_ref.release().unwrap();
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_external_ref_count\0") },
+        0
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_decrease_external_ref_calls\0") },
+        1
+    );
+
+    let ext_ref = buffer.acquire_external_reference().unwrap();
+    unsafe { fixture.set_mode(23) };
+    assert!(matches!(
+        ext_ref.release(),
+        Err(PjrtBufferError::Client(_))
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_decrease_external_ref_calls\0") },
+        2
+    );
+
+    unsafe { fixture.set_mode(0) };
+    buffer.delete().unwrap();
+    assert!(matches!(
+        buffer.acquire_external_reference(),
+        Err(PjrtBufferError::Deleted {
+            operation: "buffer_increase_external_reference_count"
+        })
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_forbidden_after_delete_calls\0") },
+        0
+    );
+    drop(buffer);
+    drop(client);
+    loader.close().unwrap();
+}
+
+#[test]
+fn has_default_layout_distinguishes_tiled_transposed_and_strided_layouts() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let (mut loader, client) = client_and_loader(&fixture);
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+
+    // Default untiled row-major Tiled ([2, 1, 0], num_tiles = 0)
+    assert!(buffer.has_default_layout().unwrap());
+
+    // Tiled (num_tiles = 1) -> false
+    unsafe { fixture.set_layout_kind(1) };
+    assert!(!buffer.has_default_layout().unwrap());
+
+    // Transposed minor_to_major ([0, 1, 2]) -> false
+    unsafe { fixture.set_layout_kind(2) };
+    assert!(!buffer.has_default_layout().unwrap());
+
+    // Contiguous row-major Strides ([48, 16, 4] for [2, 3, 4] F32) -> true
+    unsafe { fixture.set_layout_kind(3) };
+    assert!(buffer.has_default_layout().unwrap());
+
+    // Non-contiguous padded Strides ([64, 16, 4]) -> false
+    unsafe { fixture.set_layout_kind(4) };
+    assert!(!buffer.has_default_layout().unwrap());
+
+    // Transposed Strides ([4, 8, 24]) -> false
+    unsafe { fixture.set_layout_kind(5) };
+    assert!(!buffer.has_default_layout().unwrap());
+
+    // Wrong rank minor_to_major ([1, 0] for 3D) -> false
+    unsafe { fixture.set_layout_kind(11) };
+    assert!(!buffer.has_default_layout().unwrap());
+
+    // Scalar 0-D untiled layout -> true
+    unsafe {
+        fixture.set_layout_kind(0);
+        fixture.set_shape_and_size(0, 4);
+    }
+    assert!(buffer.has_default_layout().unwrap());
+
+    // Malformed outputs fail closed with InvalidOutput.
+    unsafe { fixture.set_shape_and_size(3, 96) };
+    for invalid_kind in [6, 7, 8, 9, 10] {
+        unsafe { fixture.set_layout_kind(invalid_kind) };
+        assert!(
+            matches!(
+                buffer.has_default_layout(),
+                Err(PjrtBufferError::InvalidOutput {
+                    operation: "buffer_get_memory_layout",
+                    ..
+                })
+            ),
+            "expected InvalidOutput for layout kind {invalid_kind}"
+        );
+    }
+
+    // Native error and deleted buffer checks.
+    unsafe {
+        fixture.set_layout_kind(0);
+        fixture.set_mode(21);
+    }
+    assert!(matches!(
+        buffer.has_default_layout(),
+        Err(PjrtBufferError::Client(_))
+    ));
+    unsafe { fixture.set_mode(0) };
+    buffer.delete().unwrap();
+    assert!(matches!(
+        buffer.has_default_layout(),
+        Err(PjrtBufferError::Deleted {
+            operation: "buffer_get_memory_layout"
+        })
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_forbidden_after_delete_calls\0") },
+        0
+    );
+    drop(buffer);
+    drop(client);
+    loader.close().unwrap();
+}
+
+#[test]
+fn cpu_zero_copy_view_exposes_bytes_and_enforces_upstream_eligibility() {
+    let fixture = Fixture::new();
+    unsafe { fixture.reset() };
+    let expected: Vec<u8> = (0_u8..96).map(|i| i.wrapping_mul(3).wrapping_add(7)).collect();
+    unsafe { fixture.set_bytes(&expected) };
+    let (mut loader, client) = client_and_loader(&fixture);
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+
+    // Eligible CPU F32 untiled row-major buffer returns Some(view) after awaiting readiness.
+    let view = buffer.cpu_zero_copy_view().unwrap().unwrap();
+    assert_eq!(view.len(), 96);
+    assert!(!view.is_empty());
+    assert_eq!(view.as_bytes(), expected.as_slice());
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_ready_event_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_external_ref_count\0") },
+        1
+    );
+
+    // Dropping original buffer keeps view valid until view drops.
+    drop(buffer);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_destroy_calls\0") },
+        0
+    );
+    assert_eq!(view.as_bytes(), expected.as_slice());
+    drop(view);
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_external_ref_count\0") },
+        0
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_destroy_calls\0") },
+        1
+    );
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_destroy_saw_zero_external_ref\0") },
+        1
+    );
+
+    // Eligible Pred (1-byte boolean) and Strides default row-major both succeed.
+    unsafe { fixture.reset() };
+    unsafe {
+        fixture.set_bytes(&expected);
+        fixture.set_element_type(PjrtBufferType::Pred);
+    }
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+    let pred_view = buffer.cpu_zero_copy_view().unwrap().unwrap();
+    assert_eq!(pred_view.as_bytes(), expected.as_slice());
+    pred_view.release().unwrap();
+
+    unsafe {
+        fixture.set_element_type(PjrtBufferType::F32);
+        fixture.set_layout_kind(3);
+    }
+    let strides_view = buffer.cpu_zero_copy_view().unwrap().unwrap();
+    assert_eq!(strides_view.as_bytes(), expected.as_slice());
+    drop(strides_view);
+
+    // Empty 0-byte buffer permits null opaque data pointer and returns empty slice.
+    unsafe {
+        fixture.set_layout_kind(0);
+        fixture.set_shape_and_size(0, 0);
+        fixture.set_mode(25);
+    }
+    let empty_view = buffer.cpu_zero_copy_view().unwrap().unwrap();
+    assert!(empty_view.is_empty());
+    assert_eq!(empty_view.as_bytes(), &[]);
+    drop(empty_view);
+
+    // Non-empty buffer with null opaque data pointer fails closed and releases external ref.
+    unsafe { fixture.set_shape_and_size(3, 96) };
+    assert!(matches!(
+        buffer.cpu_zero_copy_view(),
+        Err(PjrtBufferError::InvalidOutput {
+            operation: "buffer_opaque_device_memory_data_pointer",
+            ..
+        })
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_external_ref_count\0") },
+        0
+    );
+
+    // Ineligible: !is_on_cpu() -> Ok(None) without acquiring external ref.
+    unsafe { fixture.reset() };
+    unsafe { fixture.set_is_on_cpu(false) };
+    assert!(buffer.cpu_zero_copy_view().unwrap().is_none());
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_increase_external_ref_calls\0") },
+        0
+    );
+
+    // Ineligible: sub-byte non-pred types + Token/Invalid -> Ok(None).
+    unsafe { fixture.set_is_on_cpu(true) };
+    for ineligible_ty in [
+        PjrtBufferType::S1,
+        PjrtBufferType::U1,
+        PjrtBufferType::S2,
+        PjrtBufferType::U2,
+        PjrtBufferType::S4,
+        PjrtBufferType::U4,
+        PjrtBufferType::F4e2m1fn,
+        PjrtBufferType::F6e2m3fn,
+        PjrtBufferType::F6e3m2fn,
+        PjrtBufferType::Token,
+        PjrtBufferType::Invalid,
+    ] {
+        unsafe { fixture.set_element_type(ineligible_ty) };
+        assert!(
+            buffer.cpu_zero_copy_view().unwrap().is_none(),
+            "expected None for element type {ineligible_ty:?}"
+        );
+    }
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_increase_external_ref_calls\0") },
+        0
+    );
+
+    // Ineligible: non-default layouts (tiled, transposed, padded/transposed strides) -> Ok(None).
+    unsafe { fixture.set_element_type(PjrtBufferType::F32) };
+    for non_default_kind in [1, 2, 4, 5] {
+        unsafe { fixture.set_layout_kind(non_default_kind) };
+        assert!(
+            buffer.cpu_zero_copy_view().unwrap().is_none(),
+            "expected None for non-default layout kind {non_default_kind}"
+        );
+    }
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_increase_external_ref_calls\0") },
+        0
+    );
+
+    drop(buffer);
+    drop(client);
+    loader.close().unwrap();
+}
+
+#[test]
+fn zerocopy_slots_fail_closed_when_missing_or_null_without_raising_minimum_api_size() {
+    // Table size ending right after IsDeleted still allows creating PjrtBuffer
+    // and fails closed on IncreaseExternalReferenceCount / cpu_zero_copy_view.
+    let fixture = Fixture::new();
+    let legacy_size = PJRT_BUFFER_IS_DELETED_SLOT_OFFSET + 8;
+    unsafe {
+        fixture.reset();
+        fixture.set_table_size(legacy_size);
+    }
+    let (mut loader, client) = client_and_loader(&fixture);
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+    assert!(buffer.has_default_layout().unwrap());
+    assert!(matches!(
+        buffer.acquire_external_reference(),
+        Err(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
+            slot: PjrtBufferSlot::IncreaseExternalReferenceCount,
+            reported,
+            required,
+        })) if reported == legacy_size
+            && required == PJRT_BUFFER_INCREASE_EXTERNAL_REFERENCE_COUNT_SLOT_OFFSET + 8
+    ));
+    drop(buffer);
+    drop(client);
+    loader.close().unwrap();
+
+    // Table covering Increase but not Decrease must reject before calling Increase.
+    let fixture = Fixture::new();
+    let without_decrease = PJRT_BUFFER_DECREASE_EXTERNAL_REFERENCE_COUNT_SLOT_OFFSET;
+    unsafe {
+        fixture.reset();
+        fixture.set_table_size(without_decrease);
+    }
+    let (mut loader, client) = client_and_loader(&fixture);
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+    assert!(matches!(
+        buffer.acquire_external_reference(),
+        Err(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
+            slot: PjrtBufferSlot::DecreaseExternalReferenceCount,
+            ..
+        }))
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_increase_external_ref_calls\0") },
+        0
+    );
+    drop(buffer);
+    drop(client);
+    loader.close().unwrap();
+
+    // Table covering Increase+Decrease but not OpaqueDeviceMemoryDataPointer.
+    let fixture = Fixture::new();
+    let without_opaque = PJRT_BUFFER_OPAQUE_DEVICE_MEMORY_DATA_POINTER_SLOT_OFFSET;
+    unsafe {
+        fixture.reset();
+        fixture.set_table_size(without_opaque);
+    }
+    let (mut loader, client) = client_and_loader(&fixture);
+    let buffer = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+    let ext_ref = buffer.acquire_external_reference().unwrap();
+    assert!(matches!(
+        ext_ref.opaque_device_memory_data_pointer(),
+        Err(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
+            slot: PjrtBufferSlot::OpaqueDeviceMemoryDataPointer,
+            ..
+        }))
+    ));
+    drop(ext_ref);
+    assert!(matches!(
+        buffer.cpu_zero_copy_view(),
+        Err(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
+            slot: PjrtBufferSlot::OpaqueDeviceMemoryDataPointer,
+            ..
+        }))
+    ));
+    assert_eq!(
+        unsafe { fixture.count(b"pjrt_buffer_fixture_external_ref_count\0") },
+        0
+    );
+    drop(buffer);
+    drop(client);
+    loader.close().unwrap();
+
+    // Null function pointers for each of the 4 slots fail closed with NullFunctionPointer.
+    for (mask, expected_slot) in [
+        (1, PjrtBufferSlot::GetMemoryLayout),
+        (2, PjrtBufferSlot::IncreaseExternalReferenceCount),
+        (4, PjrtBufferSlot::DecreaseExternalReferenceCount),
+        (8, PjrtBufferSlot::OpaqueDeviceMemoryDataPointer),
+    ] {
+        let fixture = Fixture::new();
+        unsafe {
+            fixture.reset();
+            fixture.set_null_zerocopy_slots(mask);
+        }
+        let (mut loader, client) = client_and_loader(&fixture);
+        let buffer = unsafe { PjrtBuffer::from_raw(&client, fixture.buffer()) }.unwrap();
+        let err = buffer.cpu_zero_copy_view().unwrap_err();
+        assert!(
+            matches!(
+                err,
+                PjrtBufferError::Api(PjrtBufferApiError::NullFunctionPointer { slot })
+                if slot == expected_slot
+            ),
+            "mask {mask}: expected NullFunctionPointer({expected_slot:?}), got {err:?}"
+        );
+        assert_eq!(
+            unsafe { fixture.count(b"pjrt_buffer_fixture_external_ref_count\0") },
+            0
+        );
+        assert_eq!(
+            unsafe { fixture.count(b"pjrt_buffer_fixture_increase_external_ref_calls\0") },
+            0
+        );
+        drop(buffer);
+        drop(client);
+        loader.close().unwrap();
+    }
 }

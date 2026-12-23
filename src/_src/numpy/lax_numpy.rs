@@ -9,7 +9,8 @@ use crate::_src::core::{
 };
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, HostScalar};
-use crate::_src::lax::eval::eval_primitive_host;
+use crate::_src::interpreters::partial_eval::DynamicJaxprTracer;
+use crate::_src::lax::eval::{aval_shape, eval_primitive_host};
 use crate::_src::lax::lax;
 use crate::_src::tree_util::{RustTreeTuple, RustTreeValue};
 use num_bigint::BigInt;
@@ -69,7 +70,31 @@ pub(crate) fn binary(
     x: &CoreIrValue,
     y: &CoreIrValue,
 ) -> Result<CoreIrValue, CoreIrError> {
+    if is_dynamic_tracer(x) || is_dynamic_tracer(y) {
+        let x_shape = host_shape(x)?;
+        let y_shape = host_shape(y)?;
+        if x_shape != y_shape {
+            let target = broadcast_shapes(&[x_shape.as_slice(), y_shape.as_slice()])?;
+            let x_b = if x_shape == target {
+                x.clone()
+            } else {
+                broadcast_to(x, &target)?
+            };
+            let y_b = if y_shape == target {
+                y.clone()
+            } else {
+                broadcast_to(y, &target)?
+            };
+            return apply(primitive, &[x_b, y_b], JaxprParams::default());
+        }
+    }
     apply(primitive, &[x.clone(), y.clone()], JaxprParams::default())
+}
+
+pub(crate) fn is_dynamic_tracer(value: &CoreIrValue) -> bool {
+    (&**value as &dyn std::any::Any)
+        .downcast_ref::<DynamicJaxprTracer>()
+        .is_some()
 }
 
 pub(crate) fn canonicalize_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {
@@ -104,15 +129,38 @@ fn canonicalize_permutation(axes: &[isize], rank: usize) -> Result<Vec<usize>, C
 }
 
 pub(crate) fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    (&**value as &dyn std::any::Any)
-        .downcast_ref::<HostArray>()
-        .map(|array| array.shape().to_vec())
-        .ok_or_else(|| {
-            CoreIrError::Source(SourceError::new(
-                SourceErrorClass::TypeError,
-                "numpy host operations require a host array operand",
-            ))
-        })
+    if let Some(array) = (&**value as &dyn std::any::Any).downcast_ref::<HostArray>() {
+        return Ok(array.shape().to_vec());
+    }
+    if let Some(tracer) = (&**value as &dyn std::any::Any).downcast_ref::<DynamicJaxprTracer>() {
+        return aval_shape(&tracer.aval());
+    }
+    Err(CoreIrError::Source(SourceError::new(
+        SourceErrorClass::TypeError,
+        "numpy host operations require a host array operand",
+    )))
+}
+
+pub(crate) fn value_dtype(value: &CoreIrValue) -> Result<DType, CoreIrError> {
+    if let Some(array) = (&**value as &dyn std::any::Any).downcast_ref::<HostArray>() {
+        return Ok(array.dtype());
+    }
+    if let Some(tracer) = (&**value as &dyn std::any::Any).downcast_ref::<DynamicJaxprTracer>() {
+        return tracer
+            .aval()
+            .comparison()
+            .map(|cmp| cmp.dtype)
+            .ok_or_else(|| {
+                CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::TypeError,
+                    "numpy operations require a shaped abstract value",
+                ))
+            });
+    }
+    Err(CoreIrError::Source(SourceError::new(
+        SourceErrorClass::TypeError,
+        "numpy host operations require a host array operand",
+    )))
 }
 
 pub(crate) fn host_array(value: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
@@ -360,7 +408,7 @@ pub fn clip(
     if min.is_none() && max.is_none() {
         return Err(shape_error("clip requires at least one of a_min or a_max"));
     }
-    let dtype = host_array(x)?.dtype();
+    let dtype = value_dtype(x)?;
     let min_owned;
     let min = match min {
         Some(min) => min,

@@ -5,18 +5,24 @@ use core::fmt;
 use core::marker::PhantomData;
 use core::ptr::{self, NonNull};
 use std::cell::Cell;
+use std::rc::Rc;
 
 use crate::pjrt_client::{PJRT_Device, PjrtClient, PjrtClientSlot, PjrtDevice};
 use crate::pjrt_event::PjrtEvent;
 
 use super::PjrtBufferError;
 use super::raw::*;
-/// A non-`Send`, non-`Sync` handle to a native PJRT buffer.
-pub struct PjrtBuffer {
+
+struct PjrtBufferInner {
     client: PjrtClient,
     operations: PjrtBufferOperations,
     buffer: Cell<Option<NonNull<PJRT_Buffer>>>,
     _not_send_sync: PhantomData<*mut ()>,
+}
+
+/// A non-`Send`, non-`Sync` handle to a native PJRT buffer.
+pub struct PjrtBuffer {
+    inner: Rc<PjrtBufferInner>,
 }
 
 impl fmt::Debug for PjrtBuffer {
@@ -61,11 +67,19 @@ impl PjrtBuffer {
     ) -> Result<Self, PjrtBufferError> {
         let buffer = NonNull::new(buffer).ok_or(PjrtBufferError::NullBuffer)?;
         Ok(Self {
-            client: client.clone_handle(),
-            operations,
-            buffer: Cell::new(Some(buffer)),
-            _not_send_sync: PhantomData,
+            inner: Rc::new(PjrtBufferInner {
+                client: client.clone_handle(),
+                operations,
+                buffer: Cell::new(Some(buffer)),
+                _not_send_sync: PhantomData,
+            }),
         })
+    }
+
+    fn clone_handle(&self) -> Self {
+        Self {
+            inner: Rc::clone(&self.inner),
+        }
     }
 
     /// Destroy a native buffer that could not be adopted into a Rust handle.
@@ -89,7 +103,10 @@ impl PjrtBuffer {
     }
 
     pub fn as_ptr(&self) -> *mut PJRT_Buffer {
-        self.buffer.get().map_or(ptr::null_mut(), NonNull::as_ptr)
+        self.inner
+            .buffer
+            .get()
+            .map_or(ptr::null_mut(), NonNull::as_ptr)
     }
 
     pub fn destroy(self) {
@@ -104,8 +121,8 @@ impl PjrtBuffer {
             buffer: self.as_ptr(),
             element_type: -1,
         };
-        self.client.call_operation(
-            self.operations.element_type,
+        self.inner.client.call_operation(
+            self.inner.operations.element_type,
             &mut args,
             "buffer_element_type",
         )?;
@@ -121,8 +138,11 @@ impl PjrtBuffer {
             dims: ptr::null(),
             num_dims: 0,
         };
-        self.client
-            .call_operation(self.operations.dimensions, &mut args, "buffer_dimensions")?;
+        self.inner.client.call_operation(
+            self.inner.operations.dimensions,
+            &mut args,
+            "buffer_dimensions",
+        )?;
         copy_i64_output(args.dims, args.num_dims, "buffer_dimensions")
     }
 
@@ -134,8 +154,8 @@ impl PjrtBuffer {
             buffer: self.as_ptr(),
             on_device_size_in_bytes: 0,
         };
-        self.client.call_operation(
-            self.operations.on_device_size_in_bytes,
+        self.inner.client.call_operation(
+            self.inner.operations.on_device_size_in_bytes,
             &mut args,
             "buffer_on_device_size_in_bytes",
         )?;
@@ -151,8 +171,11 @@ impl PjrtBuffer {
             extension_start: ptr::null_mut(),
             buffer: self.as_ptr(),
         };
-        self.client
-            .call_operation(self.operations.delete, &mut args, "buffer_delete")?;
+        self.inner.client.call_operation(
+            self.inner.operations.delete,
+            &mut args,
+            "buffer_delete",
+        )?;
         Ok(())
     }
 
@@ -161,23 +184,20 @@ impl PjrtBuffer {
     /// Unlike metadata access, the PJRT contract permits this operation after
     /// deletion; the returned event then reports the native terminal status.
     pub fn ready_event(&self) -> Result<PjrtEvent, PjrtBufferError> {
-        let event_operations = PjrtEvent::bind_operations(&self.client)?;
-        let operation = self
-            .operations
-            .ready_event
-            .map_err(PjrtBufferError::Api)?
-            .ok_or(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
-                slot: PjrtBufferSlot::ReadyEvent,
-                reported: 0,
-                required: PJRT_BUFFER_READY_EVENT_SLOT_OFFSET + size_of::<usize>(),
-            }))?;
+        let event_operations = PjrtEvent::bind_operations(&self.inner.client)?;
+        let operation = require_optional_slot(
+            self.inner.operations.ready_event,
+            PjrtBufferSlot::ReadyEvent,
+            PJRT_BUFFER_READY_EVENT_SLOT_OFFSET,
+        )?;
         let mut args = PJRT_Buffer_ReadyEvent_Args {
             struct_size: PJRT_BUFFER_READY_EVENT_ARGS_SIZE,
             extension_start: ptr::null_mut(),
             buffer: self.as_ptr(),
             event: ptr::null_mut(),
         };
-        self.client
+        self.inner
+            .client
             .call_operation(operation, &mut args, "buffer_ready_event")?;
         let event = NonNull::new(args.event).ok_or(PjrtBufferError::InvalidOutput {
             operation: "buffer_ready_event",
@@ -186,29 +206,30 @@ impl PjrtBuffer {
         // SAFETY: Event slots were validated before the native call, and the
         // returned pointer is transferred into the event handle on success.
         unsafe {
-            PjrtEvent::from_raw_with_operations(&self.client, event.as_ptr(), event_operations)
+            PjrtEvent::from_raw_with_operations(
+                &self.inner.client,
+                event.as_ptr(),
+                event_operations,
+            )
         }
         .map_err(Into::into)
     }
 
     pub fn is_on_cpu(&self) -> Result<bool, PjrtBufferError> {
         self.ensure_live("buffer_is_on_cpu")?;
-        let operation = self
-            .operations
-            .is_on_cpu
-            .map_err(PjrtBufferError::Api)?
-            .ok_or(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
-                slot: PjrtBufferSlot::IsOnCpu,
-                reported: 0,
-                required: PJRT_BUFFER_IS_ON_CPU_SLOT_OFFSET + size_of::<usize>(),
-            }))?;
+        let operation = require_optional_slot(
+            self.inner.operations.is_on_cpu,
+            PjrtBufferSlot::IsOnCpu,
+            PJRT_BUFFER_IS_ON_CPU_SLOT_OFFSET,
+        )?;
         let mut args = PJRT_Buffer_IsOnCpu_Args {
             struct_size: PJRT_BUFFER_IS_ON_CPU_ARGS_SIZE,
             extension_start: ptr::null_mut(),
             buffer: self.as_ptr(),
             is_on_cpu: 0,
         };
-        self.client
+        self.inner
+            .client
             .call_operation(operation, &mut args, "buffer_is_on_cpu")?;
         match args.is_on_cpu {
             0 => Ok(false),
@@ -222,24 +243,22 @@ impl PjrtBuffer {
 
     pub fn device(&self) -> Result<PjrtDevice, PjrtBufferError> {
         self.ensure_live("buffer_device")?;
-        let operation = self
-            .operations
-            .device
-            .map_err(PjrtBufferError::Api)?
-            .ok_or(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
-                slot: PjrtBufferSlot::Device,
-                reported: 0,
-                required: PJRT_BUFFER_DEVICE_SLOT_OFFSET + size_of::<usize>(),
-            }))?;
+        let operation = require_optional_slot(
+            self.inner.operations.device,
+            PjrtBufferSlot::Device,
+            PJRT_BUFFER_DEVICE_SLOT_OFFSET,
+        )?;
         let mut args = PJRT_Buffer_Device_Args {
             struct_size: PJRT_BUFFER_DEVICE_ARGS_SIZE,
             extension_start: ptr::null_mut(),
             buffer: self.as_ptr(),
             device: ptr::null_mut(),
         };
-        self.client
+        self.inner
+            .client
             .call_operation(operation, &mut args, "buffer_device")?;
-        self.client
+        self.inner
+            .client
             .device_from_raw_handle(args.device, "buffer_device")
             .map_err(PjrtBufferError::from)
     }
@@ -267,15 +286,11 @@ impl PjrtBuffer {
                 detail: "null destination device pointer",
             });
         }
-        let operation = self
-            .operations
-            .copy_to_device
-            .map_err(PjrtBufferError::Api)?
-            .ok_or(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
-                slot: PjrtBufferSlot::CopyToDevice,
-                reported: 0,
-                required: PJRT_BUFFER_COPY_TO_DEVICE_SLOT_OFFSET + size_of::<usize>(),
-            }))?;
+        let operation = require_optional_slot(
+            self.inner.operations.copy_to_device,
+            PjrtBufferSlot::CopyToDevice,
+            PJRT_BUFFER_COPY_TO_DEVICE_SLOT_OFFSET,
+        )?;
         let mut args = PJRT_Buffer_CopyToDevice_Args {
             struct_size: PJRT_BUFFER_COPY_TO_DEVICE_ARGS_SIZE,
             extension_start: ptr::null_mut(),
@@ -283,9 +298,10 @@ impl PjrtBuffer {
             dst_device,
             dst_buffer: ptr::null_mut(),
         };
-        let result = self
-            .client
-            .call_operation(operation, &mut args, "buffer_copy_to_device");
+        let result =
+            self.inner
+                .client
+                .call_operation(operation, &mut args, "buffer_copy_to_device");
         if let Err(error) = result {
             // PJRT does not transfer output ownership on native failure.
             return Err(PjrtBufferError::Client(error));
@@ -296,7 +312,13 @@ impl PjrtBuffer {
         })?;
         // SAFETY: The same-client contract and destroy slot were established
         // when this source buffer was adopted; success transfers the output.
-        unsafe { Self::from_raw_with_operations(&self.client, buffer.as_ptr(), self.operations) }
+        unsafe {
+            Self::from_raw_with_operations(
+                &self.inner.client,
+                buffer.as_ptr(),
+                self.inner.operations,
+            )
+        }
     }
 
     /// Copy this buffer to a memory space owned by the same PJRT client and
@@ -320,15 +342,11 @@ impl PjrtBuffer {
                 detail: "null destination memory pointer",
             });
         }
-        let operation = self
-            .operations
-            .copy_to_memory
-            .map_err(PjrtBufferError::Api)?
-            .ok_or(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
-                slot: PjrtBufferSlot::CopyToMemory,
-                reported: 0,
-                required: PJRT_BUFFER_COPY_TO_MEMORY_SLOT_OFFSET + size_of::<usize>(),
-            }))?;
+        let operation = require_optional_slot(
+            self.inner.operations.copy_to_memory,
+            PjrtBufferSlot::CopyToMemory,
+            PJRT_BUFFER_COPY_TO_MEMORY_SLOT_OFFSET,
+        )?;
         let mut args = PJRT_Buffer_CopyToMemory_Args {
             struct_size: PJRT_BUFFER_COPY_TO_MEMORY_ARGS_SIZE,
             extension_start: ptr::null_mut(),
@@ -336,9 +354,10 @@ impl PjrtBuffer {
             dst_memory,
             dst_buffer: ptr::null_mut(),
         };
-        let result = self
-            .client
-            .call_operation(operation, &mut args, "buffer_copy_to_memory");
+        let result =
+            self.inner
+                .client
+                .call_operation(operation, &mut args, "buffer_copy_to_memory");
         if let Err(error) = result {
             return Err(PjrtBufferError::Client(error));
         }
@@ -348,7 +367,195 @@ impl PjrtBuffer {
         })?;
         // SAFETY: The caller supplied the same-client memory and native
         // success transfers ownership of the returned buffer.
-        unsafe { Self::from_raw_with_operations(&self.client, buffer.as_ptr(), self.operations) }
+        unsafe {
+            Self::from_raw_with_operations(
+                &self.inner.client,
+                buffer.as_ptr(),
+                self.inner.operations,
+            )
+        }
+    }
+
+    /// Returns `true` only when `PJRT_Buffer_GetMemoryLayout` reports an
+    /// untiled default row-major layout (`Tiled` with `num_tiles == 0` and
+    /// `minor_to_major == [rank - 1, ..., 0]`, or `Strides` with contiguous
+    /// row-major byte strides matching element byte size and dimensions).
+    pub fn has_default_layout(&self) -> Result<bool, PjrtBufferError> {
+        self.ensure_live("buffer_get_memory_layout")?;
+        let operation = require_optional_slot(
+            self.inner.operations.get_memory_layout,
+            PjrtBufferSlot::GetMemoryLayout,
+            PJRT_BUFFER_GET_MEMORY_LAYOUT_SLOT_OFFSET,
+        )?;
+        let mut args = PJRT_Buffer_GetMemoryLayout_Args {
+            struct_size: PJRT_BUFFER_GET_MEMORY_LAYOUT_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: self.as_ptr(),
+            layout: PJRT_Buffer_MemoryLayout::zeroed_invalid(),
+        };
+        self.inner
+            .client
+            .call_operation(operation, &mut args, "buffer_get_memory_layout")?;
+        if args.layout.struct_size < PJRT_BUFFER_MEMORY_LAYOUT_STRUCT_SIZE {
+            return Err(PjrtBufferError::InvalidOutput {
+                operation: "buffer_get_memory_layout",
+                detail: "memory layout struct_size is too small",
+            });
+        }
+        let layout_type = PjrtBufferMemoryLayoutType::from_raw(args.layout.type_)?;
+        let dims = self.dimensions()?;
+        match layout_type {
+            PjrtBufferMemoryLayoutType::Tiled => {
+                // SAFETY: `layout.type_` was validated as `Tiled` and
+                // `layout.struct_size` covers the embedded union.
+                let tiled = unsafe { args.layout.layout.tiled };
+                if tiled.struct_size < PJRT_BUFFER_MEMORY_LAYOUT_TILED_STRUCT_SIZE {
+                    return Err(PjrtBufferError::InvalidOutput {
+                        operation: "buffer_get_memory_layout",
+                        detail: "tiled layout struct_size is too small",
+                    });
+                }
+                if tiled.num_tiles != 0 {
+                    return Ok(false);
+                }
+                let minor_to_major = copy_i64_output(
+                    tiled.minor_to_major,
+                    tiled.minor_to_major_size,
+                    "buffer_get_memory_layout",
+                )?;
+                let rank = dims.len();
+                if minor_to_major.len() != rank {
+                    return Ok(false);
+                }
+                Ok(minor_to_major
+                    .iter()
+                    .enumerate()
+                    .all(|(i, &dim)| dim == (rank - 1 - i) as i64))
+            }
+            PjrtBufferMemoryLayoutType::Strides => {
+                // SAFETY: `layout.type_` was validated as `Strides` and
+                // `layout.struct_size` covers the embedded union.
+                let strides = unsafe { args.layout.layout.strides };
+                if strides.struct_size < PJRT_BUFFER_MEMORY_LAYOUT_STRIDES_STRUCT_SIZE {
+                    return Err(PjrtBufferError::InvalidOutput {
+                        operation: "buffer_get_memory_layout",
+                        detail: "strides layout struct_size is too small",
+                    });
+                }
+                let byte_strides = copy_i64_output(
+                    strides.byte_strides,
+                    strides.num_byte_strides,
+                    "buffer_get_memory_layout",
+                )?;
+                if byte_strides.len() != dims.len() {
+                    return Ok(false);
+                }
+                let Some(elem_bytes) = self.element_type()?.byte_size() else {
+                    return Ok(false);
+                };
+                let mut expected_stride = elem_bytes as i64;
+                for (&dim, &actual_stride) in dims.iter().rev().zip(byte_strides.iter().rev()) {
+                    if dim < 0 || actual_stride != expected_stride {
+                        return Ok(false);
+                    }
+                    let Some(next) = expected_stride.checked_mul(dim) else {
+                        return Ok(false);
+                    };
+                    expected_stride = next;
+                }
+                Ok(true)
+            }
+        }
+    }
+
+    /// Acquire a PJRT external reference keeping this buffer's device memory
+    /// pinned until the returned guard is released or dropped.
+    pub fn acquire_external_reference(&self) -> Result<PjrtExternalReference, PjrtBufferError> {
+        self.ensure_live("buffer_increase_external_reference_count")?;
+        let increase = require_optional_slot(
+            self.inner.operations.increase_external_reference_count,
+            PjrtBufferSlot::IncreaseExternalReferenceCount,
+            PJRT_BUFFER_INCREASE_EXTERNAL_REFERENCE_COUNT_SLOT_OFFSET,
+        )?;
+        // Pre-validate the matching decrease slot so we can never increment a
+        // reference count that cannot be decremented on release/drop.
+        let decrease = require_optional_slot(
+            self.inner.operations.decrease_external_reference_count,
+            PjrtBufferSlot::DecreaseExternalReferenceCount,
+            PJRT_BUFFER_DECREASE_EXTERNAL_REFERENCE_COUNT_SLOT_OFFSET,
+        )?;
+        let mut args = PJRT_Buffer_IncreaseExternalReferenceCount_Args {
+            struct_size: PJRT_BUFFER_INCREASE_EXTERNAL_REFERENCE_COUNT_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: self.as_ptr(),
+        };
+        self.inner.client.call_operation(
+            increase,
+            &mut args,
+            "buffer_increase_external_reference_count",
+        )?;
+        Ok(PjrtExternalReference {
+            buffer: self.clone_handle(),
+            decrease,
+            active: true,
+        })
+    }
+
+    /// Return a read-only zero-copy byte view of this buffer when it resides
+    /// on CPU, has a byte-addressable (`>= 8` bit, non-sub-byte) element type,
+    /// and uses the default untiled row-major memory layout.
+    ///
+    /// Returns `Ok(None)` when any eligibility condition is not met so callers
+    /// can fall back to [`PjrtBuffer::to_host_buffer_raw`].
+    pub fn cpu_zero_copy_view(&self) -> Result<Option<PjrtCpuBufferView>, PjrtBufferError> {
+        if !self.is_on_cpu()? {
+            return Ok(None);
+        }
+        let element_type = self.element_type()?;
+        if element_type.is_sub_byte_non_pred() || element_type.byte_size().is_none() {
+            return Ok(None);
+        }
+        if !self.has_default_layout()? {
+            return Ok(None);
+        }
+        // Pre-validate the data-pointer slot before bumping the external refcount.
+        let _ = require_optional_slot(
+            self.inner.operations.opaque_device_memory_data_pointer,
+            PjrtBufferSlot::OpaqueDeviceMemoryDataPointer,
+            PJRT_BUFFER_OPAQUE_DEVICE_MEMORY_DATA_POINTER_SLOT_OFFSET,
+        )?;
+        let external_reference = self.acquire_external_reference()?;
+        self.ready_event()?.await_ready()?;
+        let len = self.on_device_size_in_bytes()?;
+        if len > isize::MAX as usize {
+            return Err(PjrtBufferError::InvalidOutput {
+                operation: "buffer_opaque_device_memory_data_pointer",
+                detail: "buffer size exceeds addressable range",
+            });
+        }
+        let raw_ptr = external_reference.opaque_device_memory_data_pointer()?;
+        let data = if len == 0 {
+            NonNull::dangling()
+        } else {
+            let non_null = NonNull::new(raw_ptr.cast::<u8>()).ok_or(
+                PjrtBufferError::InvalidOutput {
+                    operation: "buffer_opaque_device_memory_data_pointer",
+                    detail: "null device memory pointer for non-empty buffer",
+                },
+            )?;
+            (non_null.as_ptr() as usize)
+                .checked_add(len)
+                .ok_or(PjrtBufferError::InvalidOutput {
+                    operation: "buffer_opaque_device_memory_data_pointer",
+                    detail: "device memory pointer range overflows address space",
+                })?;
+            non_null
+        };
+        Ok(Some(PjrtCpuBufferView {
+            external_reference,
+            data,
+            len,
+        }))
     }
 
     fn ensure_live(&self, operation: &'static str) -> Result<(), PjrtBufferError> {
@@ -365,8 +572,11 @@ impl PjrtBuffer {
             buffer: self.as_ptr(),
             is_deleted: 0,
         };
-        self.client
-            .call_operation(self.operations.is_deleted, &mut args, "buffer_is_deleted")?;
+        self.inner.client.call_operation(
+            self.inner.operations.is_deleted,
+            &mut args,
+            "buffer_is_deleted",
+        )?;
         match args.is_deleted {
             0 => Ok(false),
             1 => Ok(true),
@@ -396,19 +606,15 @@ impl PjrtBuffer {
         dst_size: usize,
     ) -> Result<PjrtBufferToHostBufferResult, PjrtBufferError> {
         self.ensure_live("buffer_to_host_buffer")?;
-        let operation = self
-            .operations
-            .to_host_buffer
-            .map_err(PjrtBufferError::Api)?
-            .ok_or(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
-                slot: PjrtBufferSlot::ToHostBuffer,
-                reported: 0,
-                required: PJRT_BUFFER_TO_HOST_BUFFER_SLOT_OFFSET + size_of::<usize>(),
-            }))?;
+        let operation = require_optional_slot(
+            self.inner.operations.to_host_buffer,
+            PjrtBufferSlot::ToHostBuffer,
+            PJRT_BUFFER_TO_HOST_BUFFER_SLOT_OFFSET,
+        )?;
         let event_operations = if dst.is_null() {
             None
         } else {
-            Some(PjrtEvent::bind_operations(&self.client)?)
+            Some(PjrtEvent::bind_operations(&self.inner.client)?)
         };
         let mut args = PJRT_Buffer_ToHostBuffer_Args {
             struct_size: PJRT_BUFFER_TO_HOST_BUFFER_ARGS_SIZE,
@@ -419,9 +625,10 @@ impl PjrtBuffer {
             dst_size,
             event: ptr::null_mut(),
         };
-        let result = self
-            .client
-            .call_operation(operation, &mut args, "buffer_to_host_buffer");
+        let result =
+            self.inner
+                .client
+                .call_operation(operation, &mut args, "buffer_to_host_buffer");
         if let Err(error) = result {
             // PJRT transfers output ownership only on success.  Ignore any
             // partial event field on Err; it may be borrowed or stale.
@@ -448,7 +655,7 @@ impl PjrtBuffer {
         // successful output is transferred into this owner.
         let event = unsafe {
             PjrtEvent::from_raw_with_operations(
-                &self.client,
+                &self.inner.client,
                 event.as_ptr(),
                 event_operations.ok_or(PjrtBufferError::InvalidOutput {
                     operation: "buffer_to_host_buffer",
@@ -460,6 +667,160 @@ impl PjrtBuffer {
             required_size,
             event: Some(event),
         })
+    }
+}
+
+fn require_optional_slot<T: Copy>(
+    slot_result: Result<Option<T>, PjrtBufferApiError>,
+    slot: PjrtBufferSlot,
+    offset: usize,
+) -> Result<T, PjrtBufferError> {
+    slot_result
+        .map_err(PjrtBufferError::Api)?
+        .ok_or(PjrtBufferError::Api(PjrtBufferApiError::SlotNotCovered {
+            slot,
+            reported: 0,
+            required: offset + size_of::<usize>(),
+        }))
+}
+
+/// RAII guard for an active PJRT external reference acquired via
+/// `PJRT_Buffer_IncreaseExternalReferenceCount`.
+///
+/// Retains the [`PjrtBuffer`] (and its client/API lease) so the native buffer
+/// cannot be destroyed before `PJRT_Buffer_DecreaseExternalReferenceCount`
+/// executes on [`Self::release`] or [`Drop`].
+pub struct PjrtExternalReference {
+    buffer: PjrtBuffer,
+    decrease: PJRT_Buffer_DecreaseExternalReferenceCount,
+    active: bool,
+}
+
+impl fmt::Debug for PjrtExternalReference {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PjrtExternalReference")
+            .field("buffer", &self.buffer.as_ptr())
+            .field("active", &self.active)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PjrtExternalReference {
+    /// Return the pinned [`PjrtBuffer`] retained by this external reference.
+    pub fn buffer(&self) -> &PjrtBuffer {
+        &self.buffer
+    }
+
+    /// Query `PJRT_Buffer_OpaqueDeviceMemoryDataPointer` while this external
+    /// reference is actively held, honoring the `pjrt_c_api.h` contract.
+    pub fn opaque_device_memory_data_pointer(&self) -> Result<*mut c_void, PjrtBufferError> {
+        let operation = require_optional_slot(
+            self.buffer.inner.operations.opaque_device_memory_data_pointer,
+            PjrtBufferSlot::OpaqueDeviceMemoryDataPointer,
+            PJRT_BUFFER_OPAQUE_DEVICE_MEMORY_DATA_POINTER_SLOT_OFFSET,
+        )?;
+        let mut args = PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args {
+            struct_size: PJRT_BUFFER_OPAQUE_DEVICE_MEMORY_DATA_POINTER_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: self.buffer.as_ptr(),
+            device_memory_ptr: ptr::null_mut(),
+        };
+        self.buffer.inner.client.call_operation(
+            operation,
+            &mut args,
+            "buffer_opaque_device_memory_data_pointer",
+        )?;
+        Ok(args.device_memory_ptr)
+    }
+
+    /// Explicitly release the external reference via
+    /// `PJRT_Buffer_DecreaseExternalReferenceCount`, returning any native
+    /// error instead of aborting in [`Drop`].
+    pub fn release(mut self) -> Result<(), PjrtBufferError> {
+        if !self.active {
+            return Ok(());
+        }
+        self.active = false;
+        let mut args = PJRT_Buffer_DecreaseExternalReferenceCount_Args {
+            struct_size: PJRT_BUFFER_DECREASE_EXTERNAL_REFERENCE_COUNT_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: self.buffer.as_ptr(),
+        };
+        self.buffer
+            .inner
+            .client
+            .call_operation(
+                self.decrease,
+                &mut args,
+                "buffer_decrease_external_reference_count",
+            )
+            .map_err(PjrtBufferError::Client)
+    }
+}
+
+impl Drop for PjrtExternalReference {
+    fn drop(&mut self) {
+        if !self.active {
+            return;
+        }
+        self.active = false;
+        let mut args = PJRT_Buffer_DecreaseExternalReferenceCount_Args {
+            struct_size: PJRT_BUFFER_DECREASE_EXTERNAL_REFERENCE_COUNT_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            buffer: self.buffer.as_ptr(),
+        };
+        // SAFETY: `self.buffer` holds the live native buffer and client/API
+        // lease, and `self.decrease` was validated before increasing refcount.
+        let raw = unsafe { (self.decrease)(&mut args) };
+        if let Err(error) = self.buffer.inner.client.convert_operation_result(raw) {
+            fatal_external_reference_decrease(PjrtBufferError::Client(error));
+        }
+    }
+}
+
+/// Read-only zero-copy byte view of a ready CPU [`PjrtBuffer`].
+///
+/// Owns a [`PjrtExternalReference`] so the underlying CPU memory stays pinned
+/// and valid until the view is dropped or released.
+pub struct PjrtCpuBufferView {
+    external_reference: PjrtExternalReference,
+    data: NonNull<u8>,
+    len: usize,
+}
+
+impl fmt::Debug for PjrtCpuBufferView {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PjrtCpuBufferView")
+            .field("data", &self.data.as_ptr())
+            .field("len", &self.len)
+            .finish_non_exhaustive()
+    }
+}
+
+impl PjrtCpuBufferView {
+    /// Borrow the ready, untiled row-major buffer bytes without copying.
+    pub fn as_bytes(&self) -> &[u8] {
+        if self.len == 0 {
+            return &[];
+        }
+        // SAFETY: `self.external_reference` holds an active PJRT external
+        // reference on a ready CPU buffer with verified default row-major
+        // layout; `self.data` is non-null and `self.len <= isize::MAX` with
+        // no address-space wraparound.
+        unsafe { core::slice::from_raw_parts(self.data.as_ptr(), self.len) }
+    }
+
+    pub fn len(&self) -> usize {
+        self.len
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Explicitly release the underlying external reference.
+    pub fn release(self) -> Result<(), PjrtBufferError> {
+        self.external_reference.release()
     }
 }
 
@@ -717,7 +1078,7 @@ pub(crate) fn copy_i64_output(
     Ok(unsafe { std::slice::from_raw_parts(pointer, length) }.to_vec())
 }
 
-impl Drop for PjrtBuffer {
+impl Drop for PjrtBufferInner {
     fn drop(&mut self) {
         let Some(buffer) = self.buffer.take() else {
             return;
@@ -738,5 +1099,10 @@ impl Drop for PjrtBuffer {
 
 fn fatal_buffer_destroy(error: PjrtBufferError) -> ! {
     eprintln!("fatal PJRT_Buffer_Destroy error: {error}");
+    std::process::abort();
+}
+
+fn fatal_external_reference_decrease(error: PjrtBufferError) -> ! {
+    eprintln!("fatal PJRT_Buffer_DecreaseExternalReferenceCount error: {error}");
     std::process::abort();
 }

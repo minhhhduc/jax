@@ -24,11 +24,99 @@ pub struct PJRT_Memory {
     _private: [u8; 0],
 }
 
-/// Opaque device-memory layout.  The native producer owns the pointed-to
-/// layout; this raw adapter does not inspect or retain it.
+/// Memory layout discriminant from the pinned PJRT C ABI.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+#[repr(i32)]
+pub enum PjrtBufferMemoryLayoutType {
+    Tiled = 0,
+    Strides = 1,
+}
+
+impl PjrtBufferMemoryLayoutType {
+    pub(crate) fn from_raw(raw: i32) -> Result<Self, PjrtBufferError> {
+        match raw {
+            0 => Ok(Self::Tiled),
+            1 => Ok(Self::Strides),
+            _ => Err(PjrtBufferError::InvalidOutput {
+                operation: "buffer_get_memory_layout",
+                detail: "unknown memory layout type",
+            }),
+        }
+    }
+}
+
+/// Tiled memory layout from the pinned PJRT C ABI.
 #[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PJRT_Buffer_MemoryLayout_Tiled {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub minor_to_major: *const i64,
+    pub minor_to_major_size: usize,
+    pub tile_dims: *const i64,
+    pub tile_dim_sizes: *const usize,
+    pub num_tiles: usize,
+}
+
+/// Strided memory layout from the pinned PJRT C ABI.
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct PJRT_Buffer_MemoryLayout_Strides {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub byte_strides: *const i64,
+    pub num_byte_strides: usize,
+}
+
+/// Anonymous layout payload union inside [`PJRT_Buffer_MemoryLayout`].
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub union PJRT_Buffer_MemoryLayout_Union {
+    pub tiled: PJRT_Buffer_MemoryLayout_Tiled,
+    pub strides: PJRT_Buffer_MemoryLayout_Strides,
+}
+
+/// Device-memory layout from the pinned PJRT C ABI.
+///
+/// When returned by `PJRT_Buffer_GetMemoryLayout`, referenced slice pointers
+/// are owned by and have the lifetime of the buffer.
+#[repr(C)]
+#[derive(Clone, Copy)]
 pub struct PJRT_Buffer_MemoryLayout {
-    _private: [u8; 0],
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub layout: PJRT_Buffer_MemoryLayout_Union,
+    pub type_: i32,
+}
+
+impl PJRT_Buffer_MemoryLayout {
+    pub(crate) fn zeroed_invalid() -> Self {
+        Self {
+            struct_size: 0,
+            extension_start: ptr::null_mut(),
+            layout: PJRT_Buffer_MemoryLayout_Union {
+                tiled: PJRT_Buffer_MemoryLayout_Tiled {
+                    struct_size: 0,
+                    extension_start: ptr::null_mut(),
+                    minor_to_major: ptr::null(),
+                    minor_to_major_size: 0,
+                    tile_dims: ptr::null(),
+                    tile_dim_sizes: ptr::null(),
+                    num_tiles: 0,
+                },
+            },
+            type_: -1,
+        }
+    }
+}
+
+impl fmt::Debug for PJRT_Buffer_MemoryLayout {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("PJRT_Buffer_MemoryLayout")
+            .field("struct_size", &self.struct_size)
+            .field("type_", &self.type_)
+            .finish_non_exhaustive()
+    }
 }
 
 /// Host-buffer lifetime policy from the pinned PJRT C ABI.
@@ -122,6 +210,57 @@ impl PjrtBufferType {
             _ => return Err(PjrtBufferError::InvalidElementType { raw }),
         };
         Ok(value)
+    }
+
+    /// Returns `true` for sub-byte non-predicate element types (`< 8` bits),
+    /// matching `xla::primitive_util::IsSubByteNonPredType`.
+    pub const fn is_sub_byte_non_pred(self) -> bool {
+        matches!(
+            self,
+            Self::S1
+                | Self::U1
+                | Self::S2
+                | Self::U2
+                | Self::S4
+                | Self::U4
+                | Self::F4e2m1fn
+                | Self::F6e2m3fn
+                | Self::F6e3m2fn
+        )
+    }
+
+    /// Returns the element size in bytes for byte-addressable array element
+    /// types (`>= 8` bits, including `Pred` = 1 byte), or `None` for sub-byte,
+    /// `Token`, and `Invalid` types.
+    pub const fn byte_size(self) -> Option<usize> {
+        match self {
+            Self::Pred
+            | Self::S8
+            | Self::U8
+            | Self::F8e5m2
+            | Self::F8e4m3fn
+            | Self::F8e4m3b11fnuz
+            | Self::F8e5m2fnuz
+            | Self::F8e4m3fnuz
+            | Self::F8e4m3
+            | Self::F8e3m4
+            | Self::F8e8m0fn => Some(1),
+            Self::S16 | Self::U16 | Self::F16 | Self::Bf16 => Some(2),
+            Self::S32 | Self::U32 | Self::F32 => Some(4),
+            Self::S64 | Self::U64 | Self::F64 | Self::C64 => Some(8),
+            Self::C128 => Some(16),
+            Self::Invalid
+            | Self::Token
+            | Self::S1
+            | Self::U1
+            | Self::S2
+            | Self::U2
+            | Self::S4
+            | Self::U4
+            | Self::F4e2m1fn
+            | Self::F6e2m3fn
+            | Self::F6e3m2fn => None,
+        }
     }
 }
 
@@ -239,6 +378,40 @@ pub struct PJRT_Buffer_CopyToMemory_Args {
 
 #[repr(C)]
 #[derive(Debug)]
+pub struct PJRT_Buffer_GetMemoryLayout_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub buffer: *mut PJRT_Buffer,
+    pub layout: PJRT_Buffer_MemoryLayout,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Buffer_IncreaseExternalReferenceCount_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub buffer: *mut PJRT_Buffer,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Buffer_DecreaseExternalReferenceCount_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub buffer: *mut PJRT_Buffer,
+}
+
+#[repr(C)]
+#[derive(Debug)]
+pub struct PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args {
+    pub struct_size: usize,
+    pub extension_start: *mut PJRT_Extension_Base,
+    pub buffer: *mut PJRT_Buffer,
+    pub device_memory_ptr: *mut c_void,
+}
+
+#[repr(C)]
+#[derive(Debug)]
 pub struct PJRT_Client_BufferFromHostBuffer_Args {
     pub struct_size: usize,
     pub extension_start: *mut PJRT_Extension_Base,
@@ -296,6 +469,25 @@ pub(crate) type PJRT_Buffer_CopyToDevice =
 pub(crate) type PJRT_Buffer_CopyToMemory =
     unsafe extern "C" fn(*mut PJRT_Buffer_CopyToMemory_Args) -> *mut crate::pjrt_error::PJRT_Error;
 #[allow(non_camel_case_types)]
+pub(crate) type PJRT_Buffer_GetMemoryLayout = unsafe extern "C" fn(
+    *mut PJRT_Buffer_GetMemoryLayout_Args,
+) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
+pub(crate) type PJRT_Buffer_IncreaseExternalReferenceCount =
+    unsafe extern "C" fn(
+        *mut PJRT_Buffer_IncreaseExternalReferenceCount_Args,
+    ) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
+pub(crate) type PJRT_Buffer_DecreaseExternalReferenceCount =
+    unsafe extern "C" fn(
+        *mut PJRT_Buffer_DecreaseExternalReferenceCount_Args,
+    ) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
+pub(crate) type PJRT_Buffer_OpaqueDeviceMemoryDataPointer =
+    unsafe extern "C" fn(
+        *mut PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args,
+    ) -> *mut crate::pjrt_error::PJRT_Error;
+#[allow(non_camel_case_types)]
 pub(crate) type PJRT_Client_BufferFromHostBuffer =
     unsafe extern "C" fn(
         *mut PJRT_Client_BufferFromHostBuffer_Args,
@@ -327,6 +519,24 @@ pub const PJRT_BUFFER_COPY_TO_DEVICE_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_CopyToDevice_Args, dst_buffer) + size_of::<*mut PJRT_Buffer>();
 pub const PJRT_BUFFER_COPY_TO_MEMORY_ARGS_SIZE: usize =
     offset_of!(PJRT_Buffer_CopyToMemory_Args, dst_buffer) + size_of::<*mut PJRT_Buffer>();
+pub const PJRT_BUFFER_MEMORY_LAYOUT_TILED_STRUCT_SIZE: usize =
+    offset_of!(PJRT_Buffer_MemoryLayout_Tiled, num_tiles) + size_of::<usize>();
+pub const PJRT_BUFFER_MEMORY_LAYOUT_STRIDES_STRUCT_SIZE: usize =
+    offset_of!(PJRT_Buffer_MemoryLayout_Strides, num_byte_strides) + size_of::<usize>();
+pub const PJRT_BUFFER_MEMORY_LAYOUT_STRUCT_SIZE: usize =
+    offset_of!(PJRT_Buffer_MemoryLayout, type_) + size_of::<i32>();
+pub const PJRT_BUFFER_GET_MEMORY_LAYOUT_ARGS_SIZE: usize =
+    offset_of!(PJRT_Buffer_GetMemoryLayout_Args, layout) + size_of::<PJRT_Buffer_MemoryLayout>();
+pub const PJRT_BUFFER_INCREASE_EXTERNAL_REFERENCE_COUNT_ARGS_SIZE: usize =
+    offset_of!(PJRT_Buffer_IncreaseExternalReferenceCount_Args, buffer)
+        + size_of::<*mut PJRT_Buffer>();
+pub const PJRT_BUFFER_DECREASE_EXTERNAL_REFERENCE_COUNT_ARGS_SIZE: usize =
+    offset_of!(PJRT_Buffer_DecreaseExternalReferenceCount_Args, buffer)
+        + size_of::<*mut PJRT_Buffer>();
+pub const PJRT_BUFFER_OPAQUE_DEVICE_MEMORY_DATA_POINTER_ARGS_SIZE: usize = offset_of!(
+    PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args,
+    device_memory_ptr
+) + size_of::<*mut c_void>();
 pub const PJRT_CLIENT_BUFFER_FROM_HOST_BUFFER_ARGS_SIZE: usize =
     offset_of!(PJRT_Client_BufferFromHostBuffer_Args, buffer) + size_of::<*mut PJRT_Buffer>();
 
@@ -337,6 +547,8 @@ pub const PJRT_BUFFER_ELEMENT_TYPE_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + size_of::<usize>();
 pub const PJRT_BUFFER_DIMENSIONS_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 2 * size_of::<usize>();
+pub const PJRT_BUFFER_GET_MEMORY_LAYOUT_SLOT_OFFSET: usize =
+    PJRT_BUFFER_FIRST_SLOT_OFFSET + 5 * size_of::<usize>();
 pub const PJRT_BUFFER_ON_DEVICE_SIZE_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 6 * size_of::<usize>();
 pub const PJRT_BUFFER_DELETE_SLOT_OFFSET: usize =
@@ -345,6 +557,12 @@ pub const PJRT_BUFFER_IS_DELETED_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 10 * size_of::<usize>();
 pub const PJRT_BUFFER_READY_EVENT_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 14 * size_of::<usize>();
+pub const PJRT_BUFFER_INCREASE_EXTERNAL_REFERENCE_COUNT_SLOT_OFFSET: usize =
+    PJRT_BUFFER_FIRST_SLOT_OFFSET + 16 * size_of::<usize>();
+pub const PJRT_BUFFER_DECREASE_EXTERNAL_REFERENCE_COUNT_SLOT_OFFSET: usize =
+    PJRT_BUFFER_FIRST_SLOT_OFFSET + 17 * size_of::<usize>();
+pub const PJRT_BUFFER_OPAQUE_DEVICE_MEMORY_DATA_POINTER_SLOT_OFFSET: usize =
+    PJRT_BUFFER_FIRST_SLOT_OFFSET + 18 * size_of::<usize>();
 pub const PJRT_BUFFER_IS_ON_CPU_SLOT_OFFSET: usize =
     PJRT_BUFFER_FIRST_SLOT_OFFSET + 13 * size_of::<usize>();
 pub const PJRT_BUFFER_DEVICE_SLOT_OFFSET: usize =
@@ -374,6 +592,10 @@ pub enum PjrtBufferSlot {
     CopyToDevice,
     CopyToMemory,
     ToHostBuffer,
+    GetMemoryLayout,
+    IncreaseExternalReferenceCount,
+    DecreaseExternalReferenceCount,
+    OpaqueDeviceMemoryDataPointer,
 }
 
 impl fmt::Display for PjrtBufferSlot {
@@ -391,6 +613,10 @@ impl fmt::Display for PjrtBufferSlot {
             Self::CopyToDevice => "PJRT_Buffer_CopyToDevice",
             Self::CopyToMemory => "PJRT_Buffer_CopyToMemory",
             Self::ToHostBuffer => "PJRT_Buffer_ToHostBuffer",
+            Self::GetMemoryLayout => "PJRT_Buffer_GetMemoryLayout",
+            Self::IncreaseExternalReferenceCount => "PJRT_Buffer_IncreaseExternalReferenceCount",
+            Self::DecreaseExternalReferenceCount => "PJRT_Buffer_DecreaseExternalReferenceCount",
+            Self::OpaqueDeviceMemoryDataPointer => "PJRT_Buffer_OpaqueDeviceMemoryDataPointer",
         })
     }
 }
@@ -447,6 +673,13 @@ pub(crate) struct PjrtBufferOperations {
     pub(crate) copy_to_device: Result<Option<PJRT_Buffer_CopyToDevice>, PjrtBufferApiError>,
     pub(crate) copy_to_memory: Result<Option<PJRT_Buffer_CopyToMemory>, PjrtBufferApiError>,
     pub(crate) to_host_buffer: Result<Option<PJRT_Buffer_ToHostBuffer>, PjrtBufferApiError>,
+    pub(crate) get_memory_layout: Result<Option<PJRT_Buffer_GetMemoryLayout>, PjrtBufferApiError>,
+    pub(crate) increase_external_reference_count:
+        Result<Option<PJRT_Buffer_IncreaseExternalReferenceCount>, PjrtBufferApiError>,
+    pub(crate) decrease_external_reference_count:
+        Result<Option<PJRT_Buffer_DecreaseExternalReferenceCount>, PjrtBufferApiError>,
+    pub(crate) opaque_device_memory_data_pointer:
+        Result<Option<PJRT_Buffer_OpaqueDeviceMemoryDataPointer>, PjrtBufferApiError>,
 }
 
 fn read_optional_slot<T>(
@@ -547,6 +780,30 @@ pub(crate) fn bind_buffer_operations(
         PJRT_BUFFER_TO_HOST_BUFFER_SLOT_OFFSET,
         PjrtBufferSlot::ToHostBuffer,
     );
+    let get_memory_layout = read_optional_slot(
+        pointer,
+        reported,
+        PJRT_BUFFER_GET_MEMORY_LAYOUT_SLOT_OFFSET,
+        PjrtBufferSlot::GetMemoryLayout,
+    );
+    let increase_external_reference_count = read_optional_slot(
+        pointer,
+        reported,
+        PJRT_BUFFER_INCREASE_EXTERNAL_REFERENCE_COUNT_SLOT_OFFSET,
+        PjrtBufferSlot::IncreaseExternalReferenceCount,
+    );
+    let decrease_external_reference_count = read_optional_slot(
+        pointer,
+        reported,
+        PJRT_BUFFER_DECREASE_EXTERNAL_REFERENCE_COUNT_SLOT_OFFSET,
+        PjrtBufferSlot::DecreaseExternalReferenceCount,
+    );
+    let opaque_device_memory_data_pointer = read_optional_slot(
+        pointer,
+        reported,
+        PJRT_BUFFER_OPAQUE_DEVICE_MEMORY_DATA_POINTER_SLOT_OFFSET,
+        PjrtBufferSlot::OpaqueDeviceMemoryDataPointer,
+    );
     Ok(PjrtBufferOperations {
         destroy: read_slot!(
             PJRT_BUFFER_DESTROY_SLOT_OFFSET,
@@ -584,5 +841,9 @@ pub(crate) fn bind_buffer_operations(
         copy_to_device,
         copy_to_memory,
         to_host_buffer,
+        get_memory_layout,
+        increase_external_reference_count,
+        decrease_external_reference_count,
+        opaque_device_memory_data_pointer,
     })
 }

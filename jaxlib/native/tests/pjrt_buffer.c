@@ -50,6 +50,23 @@ static int buffer_from_host_buffer_calls;
 static int buffer_to_host_buffer_calls;
 static int buffer_copy_to_device_calls;
 static int buffer_copy_to_memory_calls;
+static int external_ref_count;
+static int increase_external_ref_calls;
+static int decrease_external_ref_calls;
+static int get_memory_layout_calls;
+static int opaque_data_ptr_calls;
+static int destroy_saw_zero_external_ref;
+static int is_on_cpu_value = 1;
+static int layout_kind;
+static int64_t default_minor_to_major_3[3] = {2, 1, 0};
+static int64_t default_minor_to_major_2[2] = {1, 0};
+static int64_t default_minor_to_major_1[1] = {0};
+static int64_t transposed_minor_to_major_3[3] = {0, 1, 2};
+static int64_t tile_dims_arr[2] = {2, 2};
+static size_t tile_dim_sizes_arr[1] = {2};
+static int64_t default_byte_strides_3[3] = {48, 16, 4};
+static int64_t padded_byte_strides_3[3] = {64, 16, 4};
+static int64_t transposed_byte_strides_3[3] = {4, 8, 24};
 static PJRT_Buffer* last_copy_source;
 static PJRT_Device* last_copy_device;
 static PJRT_Memory* last_copy_memory;
@@ -246,6 +263,7 @@ static PJRT_Error* buffer_destroy(PJRT_Buffer_Destroy_Args* args) {
   if (args == NULL || args->struct_size < PJRT_Buffer_Destroy_Args_STRUCT_SIZE)
     return make_error("short buffer destroy args");
   ++destroy_calls;
+  destroy_saw_zero_external_ref = (external_ref_count == 0) ? 1 : 0;
   return mode == 10 ? make_error("buffer destroy failed") : NULL;
 }
 static PJRT_Error* buffer_element_type(PJRT_Buffer_ElementType_Args* args) {
@@ -294,7 +312,7 @@ static PJRT_Error* buffer_is_on_cpu(PJRT_Buffer_IsOnCpu_Args* args) {
     return make_error("is-on-cpu after delete");
   }
   if (mode == 7) return make_error("is-on-cpu failed");
-  args->is_on_cpu = true;
+  args->is_on_cpu = (bool)is_on_cpu_value;
   if (mode == 8) *((unsigned char*)&args->is_on_cpu) = 2;
   return NULL;
 }
@@ -445,6 +463,162 @@ static PJRT_Error* buffer_copy_to_memory(PJRT_Buffer_CopyToMemory_Args* args) {
   return NULL;
 }
 
+static PJRT_Error* buffer_get_memory_layout(
+    PJRT_Buffer_GetMemoryLayout_Args* args) {
+  if (args == NULL ||
+      args->struct_size < PJRT_Buffer_GetMemoryLayout_Args_STRUCT_SIZE)
+    return make_error("short buffer get-memory-layout args");
+  if (buffer_state.deleted) {
+    ++forbidden_after_delete_calls;
+    return make_error("get-memory-layout after delete");
+  }
+  ++get_memory_layout_calls;
+  if (mode == 21) return make_error("get-memory-layout failed");
+
+  memset(&args->layout, 0, sizeof(args->layout));
+  args->layout.struct_size = PJRT_Buffer_MemoryLayout_STRUCT_SIZE;
+  args->layout.extension_start = NULL;
+
+  switch (layout_kind) {
+    case 0:
+      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Tiled;
+      args->layout.tiled.struct_size =
+          PJRT_Buffer_MemoryLayout_Tiled_STRUCT_SIZE;
+      if (buffer_state.num_dims == 0) {
+        args->layout.tiled.minor_to_major = NULL;
+        args->layout.tiled.minor_to_major_size = 0;
+      } else if (buffer_state.num_dims == 1) {
+        args->layout.tiled.minor_to_major = default_minor_to_major_1;
+        args->layout.tiled.minor_to_major_size = 1;
+      } else if (buffer_state.num_dims == 2) {
+        args->layout.tiled.minor_to_major = default_minor_to_major_2;
+        args->layout.tiled.minor_to_major_size = 2;
+      } else {
+        args->layout.tiled.minor_to_major = default_minor_to_major_3;
+        args->layout.tiled.minor_to_major_size = 3;
+      }
+      args->layout.tiled.num_tiles = 0;
+      break;
+    case 1:
+      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Tiled;
+      args->layout.tiled.struct_size =
+          PJRT_Buffer_MemoryLayout_Tiled_STRUCT_SIZE;
+      args->layout.tiled.minor_to_major = default_minor_to_major_3;
+      args->layout.tiled.minor_to_major_size = 3;
+      args->layout.tiled.tile_dims = tile_dims_arr;
+      args->layout.tiled.tile_dim_sizes = tile_dim_sizes_arr;
+      args->layout.tiled.num_tiles = 1;
+      break;
+    case 2:
+      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Tiled;
+      args->layout.tiled.struct_size =
+          PJRT_Buffer_MemoryLayout_Tiled_STRUCT_SIZE;
+      args->layout.tiled.minor_to_major = transposed_minor_to_major_3;
+      args->layout.tiled.minor_to_major_size = 3;
+      args->layout.tiled.num_tiles = 0;
+      break;
+    case 3:
+      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Strides;
+      args->layout.strides.struct_size =
+          PJRT_Buffer_MemoryLayout_Strides_STRUCT_SIZE;
+      args->layout.strides.byte_strides = default_byte_strides_3;
+      args->layout.strides.num_byte_strides = 3;
+      break;
+    case 4:
+      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Strides;
+      args->layout.strides.struct_size =
+          PJRT_Buffer_MemoryLayout_Strides_STRUCT_SIZE;
+      args->layout.strides.byte_strides = padded_byte_strides_3;
+      args->layout.strides.num_byte_strides = 3;
+      break;
+    case 5:
+      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Strides;
+      args->layout.strides.struct_size =
+          PJRT_Buffer_MemoryLayout_Strides_STRUCT_SIZE;
+      args->layout.strides.byte_strides = transposed_byte_strides_3;
+      args->layout.strides.num_byte_strides = 3;
+      break;
+    case 6:
+      args->layout.type = (PJRT_Buffer_MemoryLayout_Type)99;
+      break;
+    case 7:
+      args->layout.struct_size = 16;
+      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Tiled;
+      break;
+    case 8:
+      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Tiled;
+      args->layout.tiled.struct_size = 16;
+      break;
+    case 9:
+      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Strides;
+      args->layout.strides.struct_size = 16;
+      break;
+    case 10:
+      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Tiled;
+      args->layout.tiled.struct_size =
+          PJRT_Buffer_MemoryLayout_Tiled_STRUCT_SIZE;
+      args->layout.tiled.minor_to_major = NULL;
+      args->layout.tiled.minor_to_major_size = 3;
+      args->layout.tiled.num_tiles = 0;
+      break;
+    case 11:
+      args->layout.type = PJRT_Buffer_MemoryLayout_Type_Tiled;
+      args->layout.tiled.struct_size =
+          PJRT_Buffer_MemoryLayout_Tiled_STRUCT_SIZE;
+      args->layout.tiled.minor_to_major = default_minor_to_major_2;
+      args->layout.tiled.minor_to_major_size = 2;
+      args->layout.tiled.num_tiles = 0;
+      break;
+    default:
+      return make_error("unknown fixture layout kind");
+  }
+  return NULL;
+}
+
+static PJRT_Error* buffer_increase_external_reference_count(
+    PJRT_Buffer_IncreaseExternalReferenceCount_Args* args) {
+  if (args == NULL ||
+      args->struct_size <
+          PJRT_Buffer_IncreaseExternalReferenceCount_Args_STRUCT_SIZE)
+    return make_error("short buffer increase external ref args");
+  if (buffer_state.deleted) {
+    ++forbidden_after_delete_calls;
+    return make_error("increase external ref after delete");
+  }
+  ++increase_external_ref_calls;
+  if (mode == 22) return make_error("increase external ref failed");
+  ++external_ref_count;
+  return NULL;
+}
+
+static PJRT_Error* buffer_decrease_external_reference_count(
+    PJRT_Buffer_DecreaseExternalReferenceCount_Args* args) {
+  if (args == NULL ||
+      args->struct_size <
+          PJRT_Buffer_DecreaseExternalReferenceCount_Args_STRUCT_SIZE)
+    return make_error("short buffer decrease external ref args");
+  ++decrease_external_ref_calls;
+  if (mode == 23) return make_error("decrease external ref failed");
+  if (external_ref_count <= 0)
+    return make_error("decrease external ref underflow");
+  --external_ref_count;
+  return NULL;
+}
+
+static PJRT_Error* buffer_opaque_device_memory_data_pointer(
+    PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args* args) {
+  if (args == NULL ||
+      args->struct_size <
+          PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args_STRUCT_SIZE)
+    return make_error("short buffer opaque data pointer args");
+  ++opaque_data_ptr_calls;
+  if (external_ref_count <= 0)
+    return make_error("opaque data pointer requires external ref");
+  if (mode == 24) return make_error("opaque data pointer failed");
+  args->device_memory_ptr = mode == 25 ? NULL : (void*)buffer_state.bytes;
+  return NULL;
+}
+
 static PJRT_Api api = {
     .struct_size = PJRT_Api_STRUCT_SIZE,
     .pjrt_api_version = {
@@ -480,6 +654,7 @@ static PJRT_Api api = {
     .PJRT_Buffer_Destroy = buffer_destroy,
     .PJRT_Buffer_ElementType = buffer_element_type,
     .PJRT_Buffer_Dimensions = buffer_dimensions,
+    .PJRT_Buffer_GetMemoryLayout = buffer_get_memory_layout,
     .PJRT_Buffer_OnDeviceSizeInBytes = buffer_size,
     .PJRT_Buffer_IsOnCpu = buffer_is_on_cpu,
     .PJRT_Buffer_Device = buffer_device,
@@ -489,6 +664,12 @@ static PJRT_Api api = {
     .PJRT_Buffer_CopyToMemory = buffer_copy_to_memory,
     .PJRT_Buffer_ReadyEvent = buffer_ready_event,
     .PJRT_Buffer_ToHostBuffer = buffer_to_host_buffer,
+    .PJRT_Buffer_IncreaseExternalReferenceCount =
+        buffer_increase_external_reference_count,
+    .PJRT_Buffer_DecreaseExternalReferenceCount =
+        buffer_decrease_external_reference_count,
+    .PJRT_Buffer_OpaqueDeviceMemoryDataPointer =
+        buffer_opaque_device_memory_data_pointer,
 };
 
 EXPORT const PJRT_Api* GetPjrtApi(void) {
@@ -508,6 +689,21 @@ EXPORT void pjrt_buffer_fixture_reset(void) {
   buffer_to_host_buffer_calls = 0;
   buffer_copy_to_device_calls = 0;
   buffer_copy_to_memory_calls = 0;
+  external_ref_count = 0;
+  increase_external_ref_calls = 0;
+  decrease_external_ref_calls = 0;
+  get_memory_layout_calls = 0;
+  opaque_data_ptr_calls = 0;
+  destroy_saw_zero_external_ref = 0;
+  is_on_cpu_value = 1;
+  layout_kind = 0;
+  api.PJRT_Buffer_GetMemoryLayout = buffer_get_memory_layout;
+  api.PJRT_Buffer_IncreaseExternalReferenceCount =
+      buffer_increase_external_reference_count;
+  api.PJRT_Buffer_DecreaseExternalReferenceCount =
+      buffer_decrease_external_reference_count;
+  api.PJRT_Buffer_OpaqueDeviceMemoryDataPointer =
+      buffer_opaque_device_memory_data_pointer;
   last_copy_source = NULL;
   last_copy_device = NULL;
   last_copy_memory = NULL;
@@ -688,5 +884,93 @@ EXPORT size_t pjrt_buffer_fixture_delete_args_size(void) {
 }
 EXPORT size_t pjrt_buffer_fixture_is_deleted_args_size(void) {
   return PJRT_Buffer_IsDeleted_Args_STRUCT_SIZE;
+}
+EXPORT void pjrt_buffer_fixture_set_is_on_cpu(int value) {
+  is_on_cpu_value = value;
+}
+EXPORT void pjrt_buffer_fixture_set_element_type(int32_t value) {
+  buffer_state.type = (PJRT_Buffer_Type)value;
+}
+EXPORT void pjrt_buffer_fixture_set_layout_kind(int value) {
+  layout_kind = value;
+}
+EXPORT void pjrt_buffer_fixture_set_shape_and_size(size_t num_dims,
+                                                   size_t size) {
+  buffer_state.num_dims = num_dims <= 3 ? num_dims : 3;
+  buffer_state.size = size;
+}
+EXPORT void pjrt_buffer_fixture_set_bytes(const uint8_t* src, size_t len) {
+  size_t copy_len =
+      len <= sizeof(buffer_state.bytes) ? len : sizeof(buffer_state.bytes);
+  if (src != NULL && copy_len > 0) {
+    memcpy(buffer_state.bytes, src, copy_len);
+  }
+}
+EXPORT void pjrt_buffer_fixture_set_null_zerocopy_slots(int mask) {
+  api.PJRT_Buffer_GetMemoryLayout =
+      (mask & 1) ? NULL : buffer_get_memory_layout;
+  api.PJRT_Buffer_IncreaseExternalReferenceCount =
+      (mask & 2) ? NULL : buffer_increase_external_reference_count;
+  api.PJRT_Buffer_DecreaseExternalReferenceCount =
+      (mask & 4) ? NULL : buffer_decrease_external_reference_count;
+  api.PJRT_Buffer_OpaqueDeviceMemoryDataPointer =
+      (mask & 8) ? NULL : buffer_opaque_device_memory_data_pointer;
+}
+EXPORT const void* pjrt_buffer_fixture_bytes_ptr(void) {
+  return (const void*)buffer_state.bytes;
+}
+EXPORT int pjrt_buffer_fixture_external_ref_count(void) {
+  return external_ref_count;
+}
+EXPORT int pjrt_buffer_fixture_increase_external_ref_calls(void) {
+  return increase_external_ref_calls;
+}
+EXPORT int pjrt_buffer_fixture_decrease_external_ref_calls(void) {
+  return decrease_external_ref_calls;
+}
+EXPORT int pjrt_buffer_fixture_get_memory_layout_calls(void) {
+  return get_memory_layout_calls;
+}
+EXPORT int pjrt_buffer_fixture_opaque_data_ptr_calls(void) {
+  return opaque_data_ptr_calls;
+}
+EXPORT int pjrt_buffer_fixture_destroy_saw_zero_external_ref(void) {
+  return destroy_saw_zero_external_ref;
+}
+EXPORT size_t pjrt_buffer_fixture_memory_layout_tiled_struct_size(void) {
+  return PJRT_Buffer_MemoryLayout_Tiled_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_buffer_fixture_memory_layout_strides_struct_size(void) {
+  return PJRT_Buffer_MemoryLayout_Strides_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_buffer_fixture_memory_layout_struct_size(void) {
+  return PJRT_Buffer_MemoryLayout_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_buffer_fixture_memory_layout_sizeof(void) {
+  return sizeof(PJRT_Buffer_MemoryLayout);
+}
+EXPORT size_t pjrt_buffer_fixture_get_memory_layout_args_size(void) {
+  return PJRT_Buffer_GetMemoryLayout_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_buffer_fixture_increase_external_ref_args_size(void) {
+  return PJRT_Buffer_IncreaseExternalReferenceCount_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_buffer_fixture_decrease_external_ref_args_size(void) {
+  return PJRT_Buffer_DecreaseExternalReferenceCount_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_buffer_fixture_opaque_data_ptr_args_size(void) {
+  return PJRT_Buffer_OpaqueDeviceMemoryDataPointer_Args_STRUCT_SIZE;
+}
+EXPORT size_t pjrt_buffer_fixture_get_memory_layout_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Buffer_GetMemoryLayout);
+}
+EXPORT size_t pjrt_buffer_fixture_increase_external_ref_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Buffer_IncreaseExternalReferenceCount);
+}
+EXPORT size_t pjrt_buffer_fixture_decrease_external_ref_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Buffer_DecreaseExternalReferenceCount);
+}
+EXPORT size_t pjrt_buffer_fixture_opaque_data_ptr_slot_offset(void) {
+  return offsetof(PJRT_Api, PJRT_Buffer_OpaqueDeviceMemoryDataPointer);
 }
 

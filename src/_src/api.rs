@@ -11,10 +11,16 @@ use crate::_src::array::Array;
 use crate::_src::compiler::{
     CompileOptions, CompilerError, compile_jaxpr, compile_jaxpr_with_options,
 };
-use crate::_src::core::{CoreIrError, Jaxpr, SourceError, SourceErrorClass};
+use crate::_src::core::{
+    AbstractValueRef, CoreIrError, CoreIrValue, Jaxpr, JaxprError, ShapedArray, SourceError,
+    SourceErrorClass,
+};
 use crate::_src::dispatch::{device_to_host, execute_compiled, host_to_device};
 use crate::_src::dtypes::{DType, DTypeKind};
 use crate::_src::host_array::HostArray;
+use crate::_src::interpreters::partial_eval::trace_to_jaxpr_dynamic;
+use crate::_src::lax::eval::{HostPartialEvalRuntime, HostPartialEvalValueProvider};
+use crate::_src::linear_util::{DebugInfo, ResultPaths};
 use crate::_src::xla_bridge::{self, PjrtBackend, XlaBridgeError};
 
 /// A Jaxpr compiled to a real PJRT loaded executable.
@@ -51,6 +57,70 @@ impl JitCompiled {
     ) -> Result<Vec<Array>, CoreIrError> {
         execute_compiled(&self.executable, args, device)
     }
+}
+
+/// Trace a Rust closure operating on `CoreIrValue` handles into a [`Jaxpr`]
+/// and its hoisted closed-over constants (upstream `jax.make_jaxpr`).
+pub fn trace_to_jaxpr<F>(
+    fun: F,
+    in_avals: &[ShapedArray],
+) -> Result<(Jaxpr, Vec<CoreIrValue>), CoreIrError>
+where
+    F: FnOnce(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>,
+{
+    let aval_refs: Vec<AbstractValueRef> = in_avals
+        .iter()
+        .cloned()
+        .map(AbstractValueRef::new)
+        .collect();
+    let arg_names = (0..in_avals.len()).map(|i| format!("arg{i}")).collect();
+    let debug_info = DebugInfo::new(
+        "make_jaxpr",
+        "<closure>",
+        Some(arg_names),
+        ResultPaths::Unknown,
+    );
+    let (jaxpr, _out_avals, consts) = trace_to_jaxpr_dynamic(
+        |_trace, args| fun(args).map_err(JaxprError::Core),
+        &aval_refs,
+        None,
+        false,
+        true,
+        debug_info,
+        None,
+        &HostPartialEvalValueProvider,
+        &HostPartialEvalRuntime,
+    )
+    .map_err(|err| match err {
+        JaxprError::Core(core_err) => core_err,
+        JaxprError::Source(src_err) => CoreIrError::Source(src_err),
+        other => CoreIrError::Source(SourceError::new(
+            SourceErrorClass::RuntimeError,
+            other.to_string(),
+        )),
+    })?;
+    let jaxpr = if consts.is_empty() {
+        jaxpr
+    } else {
+        Jaxpr::from_legacy(&jaxpr, consts.clone()).map_err(|err| match err {
+            JaxprError::Core(core_err) => core_err,
+            JaxprError::Source(src_err) => CoreIrError::Source(src_err),
+            other => CoreIrError::Source(SourceError::new(
+                SourceErrorClass::RuntimeError,
+                other.to_string(),
+            )),
+        })?
+    };
+    Ok((jaxpr, consts))
+}
+
+/// Trace a Rust closure into a [`Jaxpr`] using [`DynamicJaxprTrace`]
+/// (upstream `jax.make_jaxpr`).
+pub fn make_jaxpr<F>(fun: F, in_avals: &[ShapedArray]) -> Result<Jaxpr, CoreIrError>
+where
+    F: FnOnce(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>,
+{
+    trace_to_jaxpr(fun, in_avals).map(|(jaxpr, _consts)| jaxpr)
 }
 
 /// Lower `jaxpr` to StableHLO and compile it on `client`, returning a callable

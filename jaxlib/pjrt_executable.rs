@@ -10,6 +10,7 @@ use core::mem::{offset_of, size_of};
 use core::ptr::{self, NonNull};
 use std::cell::Cell;
 use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use crate::pjrt_buffer::{
     PJRT_Buffer, PjrtBuffer, PjrtBufferError, PjrtBufferOperations, PjrtBufferType, copy_i64_output,
@@ -395,6 +396,7 @@ pub struct PjrtLoadedExecutable {
     client: PjrtClient,
     destroy: PJRT_LoadedExecutable_Destroy,
     executable: Cell<Option<NonNull<PJRT_LoadedExecutable>>>,
+    cached_num_outputs: OnceLock<usize>,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -935,6 +937,7 @@ impl PjrtLoadedExecutable {
             client: client.clone_handle(),
             destroy,
             executable: Cell::new(Some(executable)),
+            cached_num_outputs: OnceLock::new(),
             _not_send_sync: PhantomData,
         })
     }
@@ -1111,8 +1114,15 @@ impl PjrtLoadedExecutable {
             None
         };
         let execute = Self::bind_execute(&self.client)?;
-        let mut output_ptrs: Vec<*mut *mut PJRT_Buffer> =
-            output_lists.iter_mut().map(Vec::as_mut_ptr).collect();
+        let mut single_output_ptr = [ptr::null_mut()];
+        let mut output_ptrs_vec: Vec<*mut *mut PJRT_Buffer>;
+        let output_lists_ptr = if let [only_row] = output_lists {
+            single_output_ptr[0] = only_row.as_mut_ptr();
+            single_output_ptr.as_mut_ptr()
+        } else {
+            output_ptrs_vec = output_lists.iter_mut().map(Vec::as_mut_ptr).collect();
+            output_ptrs_vec.as_mut_ptr()
+        };
         let events_ptr = device_complete_events
             .as_deref_mut()
             .map_or(ptr::null_mut(), <[*mut PJRT_Event]>::as_mut_ptr);
@@ -1124,7 +1134,7 @@ impl PjrtLoadedExecutable {
             argument_lists,
             num_devices,
             num_args,
-            output_lists: output_ptrs.as_mut_ptr(),
+            output_lists: output_lists_ptr,
             device_complete_events: events_ptr,
             execute_device,
         };
@@ -1137,24 +1147,13 @@ impl PjrtLoadedExecutable {
         }
 
         let raw_events = device_complete_events.as_deref();
-        let mut seen_buffers = HashSet::new();
-        let mut seen_events = HashSet::new();
-        let malformed = output_lists
-            .iter()
-            .flat_map(|row| row.iter())
-            .any(|buffer| !buffer.is_null() && !seen_buffers.insert(*buffer as usize));
-        let malformed = malformed
-            || raw_events.is_some_and(|events| {
-                events
-                    .iter()
-                    .any(|event| !event.is_null() && !seen_events.insert(*event as usize))
-            });
-        let malformed = malformed
-            || output_lists
-                .iter()
-                .flat_map(|row| row.iter())
-                .any(|buffer| buffer.is_null())
-            || raw_events.is_some_and(|events| events.iter().any(|event| event.is_null()));
+        let total_outputs = num_devices.saturating_mul(num_outputs);
+        let malformed = has_null_or_duplicate_ptrs(
+            total_outputs,
+            output_lists.iter().flat_map(|row| row.iter()).copied(),
+        ) || raw_events.is_some_and(|events| {
+            has_null_or_duplicate_ptrs(events.len(), events.iter().copied())
+        });
         if malformed {
             destroy_raw_outputs(
                 &self.client,
@@ -1225,9 +1224,18 @@ impl PjrtLoadedExecutable {
         request_device_complete_events: bool,
         execute_device: *mut PJRT_Device,
     ) -> Result<PjrtExecuteResult, PjrtExecutableError> {
-        let num_outputs = {
-            let executable = self.get_executable()?;
-            executable.num_outputs()?
+        if self.as_ptr().is_null() {
+            return Err(PjrtExecutableError::InvalidInput {
+                operation: "loaded_executable_execute",
+                detail: "loaded executable has already been destroyed",
+            });
+        }
+        let num_outputs = if let Some(&n) = self.cached_num_outputs.get() {
+            n
+        } else {
+            let n = self.get_executable()?.num_outputs()?;
+            let _ = self.cached_num_outputs.set(n);
+            n
         };
         let mut output_lists = Vec::new();
         output_lists.try_reserve_exact(num_devices).map_err(|_| {
@@ -1274,6 +1282,36 @@ impl PjrtLoadedExecutable {
             )
         }
     }
+}
+
+fn has_null_or_duplicate_ptrs<T>(count: usize, mut ptrs: impl Iterator<Item = *mut T>) -> bool {
+    const STACK_CAP: usize = 16;
+    if count <= 1 {
+        return ptrs.any(|p| p.is_null());
+    }
+    if count <= STACK_CAP {
+        let mut seen = [0usize; STACK_CAP];
+        let mut len = 0usize;
+        for ptr in ptrs {
+            if ptr.is_null() {
+                return true;
+            }
+            let addr = ptr as usize;
+            if seen[..len].contains(&addr) {
+                return true;
+            }
+            seen[len] = addr;
+            len += 1;
+        }
+        return false;
+    }
+    let mut seen = HashSet::with_capacity(count);
+    for ptr in ptrs {
+        if ptr.is_null() || !seen.insert(ptr as usize) {
+            return true;
+        }
+    }
+    false
 }
 
 fn destroy_raw_outputs(
