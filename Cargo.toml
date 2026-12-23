@@ -2,6 +2,7 @@
 name = "rust-jax"
 version = "0.1.0"
 edition = "2024"
+rust-version = "1.100.1"
 license = "Apache-2.0"
 publish = false
 
@@ -14,25 +15,25 @@ name = "jax"
 path = "src/lib.rs"
 
 [dependencies]
-inventory = "0.3.25"
-indexmap = "2.14.2"
+inventory = "=0.3.25"
+indexmap = "=2.14.2"
 jax-macros = { path = "jax-macros" }
 jaxlib = { path = "jaxlib" }
-faer = "0.24"
-ndarray = "0.17.2"
-nalgebra = "0.35"
-num-bigint = "0.5.1"
-num-complex = "0.4.6"
-rustfft = "6.4"
-so-special = "0.4.0"
-sprs = "0.11"
-statrs = "0.19"
-ndarray-einsum = "0.9.0"
-serde_json = { version = "1.0.154", features = ["arbitrary_precision"] }
+faer = "=0.24.4"
+ndarray = "=0.17.2"
+nalgebra = "=0.35.0"
+num-bigint = "=0.5.1"
+num-complex = "=0.4.6"
+rustfft = "=6.4.1"
+so-special = "=0.4.0"
+sprs = "=0.11.6"
+statrs = "=0.19.1"
+ndarray-einsum = "=0.9.0"
+serde_json = { version = "=1.0.157", features = ["arbitrary_precision"] }
 unicode-general-category = "=0.6.0"
 
 [target.'cfg(unix)'.dependencies]
-libc = "0.2.191"
+libc = "=0.2.191"
 
 [[bin]]
 name = "convert_msys_paths_to_win_paths"
