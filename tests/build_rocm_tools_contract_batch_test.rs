@@ -1,3 +1,5 @@
+#![allow(dead_code)]
+
 #[path = "../build/rocm/tools/build_wheels.rs"]
 mod build_wheels;
 #[path = "../build/rocm/tools/fixwheel.rs"]

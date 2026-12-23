@@ -198,6 +198,3 @@ pub fn main() -> Result<(), RequirementsError> {
     }
     Ok(())
 }
-
-#[cfg(not(test))]
-fn main_entry() -> Result<(), RequirementsError> { main() }
