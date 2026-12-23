@@ -220,6 +220,7 @@ fn emit_eqn(
     let line = match name.as_str() {
         "add"
         | "sub"
+        | "subtract"
         | "mul"
         | "maximum"
         | "minimum"
@@ -242,7 +243,7 @@ fn emit_eqn(
             let (rhs, _) = resolve_atom(&invars[1], env)?;
             let op = match name.as_str() {
                 "mul" => "multiply",
-                "sub" => "subtract",
+                "sub" | "subtract" => "subtract",
                 "div" => "divide",
                 "rem" => "remainder",
                 "max" => "maximum",
@@ -602,7 +603,43 @@ fn emit_eqn(
             }
             let (lhs, lty) = resolve_atom(&invars[0], env)?;
             let (rhs, rty) = resolve_atom(&invars[1], env)?;
-            format!("    {out_name} = stablehlo.dot {lhs}, {rhs} : ({lty}, {rty}) -> {out_ty}")
+            let has_dim_nums = eqn
+                .params()
+                .read()
+                .expect("params lock poisoned")
+                .contains_key("dimension_numbers");
+            if has_dim_nums {
+                let ((lhs_contract, rhs_contract), (lhs_batch, rhs_batch)) =
+                    crate::_src::lax::lax::param_dimension_numbers(&eqn.params())
+                        .map_err(CoreIrError::Source)?;
+                let fmt_dims = |dims: &[usize]| {
+                    dims.iter()
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                };
+                let mut clauses = Vec::new();
+                if !lhs_batch.is_empty() || !rhs_batch.is_empty() {
+                    clauses.push(format!(
+                        "batching_dims = [{}] x [{}]",
+                        fmt_dims(&lhs_batch),
+                        fmt_dims(&rhs_batch)
+                    ));
+                }
+                if !lhs_contract.is_empty() || !rhs_contract.is_empty() || clauses.is_empty() {
+                    clauses.push(format!(
+                        "contracting_dims = [{}] x [{}]",
+                        fmt_dims(&lhs_contract),
+                        fmt_dims(&rhs_contract)
+                    ));
+                }
+                format!(
+                    "    {out_name} = stablehlo.dot_general {lhs}, {rhs}, {} : ({lty}, {rty}) -> {out_ty}",
+                    clauses.join(", ")
+                )
+            } else {
+                format!("    {out_name} = stablehlo.dot {lhs}, {rhs} : ({lty}, {rty}) -> {out_ty}")
+            }
         }
         "iota" => {
             if !invars.is_empty() {
@@ -661,6 +698,26 @@ fn extract_int_list(eqn: &JaxprEqn, key: &str) -> Result<Vec<i64>, CoreIrError> 
             .map(|n| {
                 i64::try_from(n)
                     .map_err(|_| value_error(format!("parameter '{key}' overflows i64")))
+            })
+            .collect();
+    }
+    if let Some(tuple) = (&**value as &dyn Any).downcast_ref::<crate::_src::tree_util::RustTreeTuple>()
+    {
+        return tuple
+            .0
+            .iter()
+            .map(|item| {
+                let any = &**item as &dyn Any;
+                if let Some(&n) = any.downcast_ref::<i64>() {
+                    Ok(n)
+                } else if let Some(n) = any.downcast_ref::<BigInt>() {
+                    i64::try_from(n)
+                        .map_err(|_| value_error(format!("parameter '{key}' overflows i64")))
+                } else {
+                    Err(value_error(format!(
+                        "mlir lowering: parameter '{key}' must be an integer sequence"
+                    )))
+                }
             })
             .collect();
     }

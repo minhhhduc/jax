@@ -12,12 +12,18 @@ use std::sync::Arc;
 
 use num_bigint::BigInt;
 
+use crate::_src::array::Array;
 use super::super::core::{
-    CoreIrError, CoreIrValue, EvalOutput, JaxprEqn, JaxprEvalProvider, JaxprParams, PrimitiveRef,
-    SourceError, SourceErrorClass,
+    AbstractValueRef, CoreIrError, CoreIrValue, EvalOutput, JaxprConstructionRuntime, JaxprEqn,
+    JaxprEqnContext, JaxprEqnContextProvider, JaxprEvalProvider, JaxprParams, PrimitiveRef,
+    ShapedArray, SourceError, SourceErrorClass, TraceRef,
 };
 use super::super::dtypes::DType;
 use super::super::host_array::{BinOp, HostArray, HostArrayError, HostScalar, UnOp};
+use super::super::interpreters::partial_eval::{
+    DynamicJaxprTrace, DynamicJaxprTracer, DynamicJaxprValue, DynamicPrimitiveEvalOutput,
+    PartialEvalRuntime, PartialEvalValueProvider, dynamic_default_process_primitive,
+};
 use super::super::lax_reference as reference;
 use super::super::source_info_util::{NameStack, SourceInfo};
 use super::lax::{
@@ -1223,15 +1229,157 @@ fn eval_lax_primitive(
     }
 }
 
-/// Bind one lax primitive application eagerly over host arrays.
+struct EmptyEqnContextProvider;
+
+impl JaxprEqnContextProvider for EmptyEqnContextProvider {
+    fn current_xla_metadata(&self) -> Result<Option<Vec<(String, CoreIrValue)>>, SourceError> {
+        Ok(None)
+    }
+
+    fn jaxpr_eqn_ctx_values(&self) -> Result<Vec<CoreIrValue>, SourceError> {
+        Ok(Vec::new())
+    }
+}
+
+/// Value provider for dynamic tracing over [`HostArray`], [`Array`], and
+/// [`DynamicJaxprTracer`] values.
+pub(crate) struct HostPartialEvalValueProvider;
+
+impl PartialEvalValueProvider for HostPartialEvalValueProvider {
+    fn typeof_val(&self, val: &CoreIrValue) -> Result<AbstractValueRef, CoreIrError> {
+        if let Some(tracer) = val.downcast_ref::<DynamicJaxprTracer>() {
+            return Ok(tracer.aval());
+        }
+        if let Some(array) = val.downcast_ref::<HostArray>() {
+            return Ok(AbstractValueRef::new(ShapedArray::new(
+                array.shape().iter().map(|&dim| BigInt::from(dim)).collect(),
+                array.dtype(),
+                false,
+            )));
+        }
+        if let Some(array) = val.downcast_ref::<Array>() {
+            return Ok(AbstractValueRef::new(ShapedArray::new(
+                array.shape().iter().map(|&dim| BigInt::from(dim)).collect(),
+                array.dtype(),
+                false,
+            )));
+        }
+        Err(provider_error(
+            "dynamic tracing received an unsupported non-array value",
+        ))
+    }
+
+    fn valid_jaxtype(&self, val: &CoreIrValue) -> bool {
+        val.downcast_ref::<DynamicJaxprTracer>().is_some()
+            || val.downcast_ref::<HostArray>().is_some()
+            || val.downcast_ref::<Array>().is_some()
+    }
+
+    fn is_literalable(&self, _val: &CoreIrValue) -> bool {
+        false
+    }
+}
+
+/// Ambient runtime used when staging primitives into a [`DynamicJaxprTrace`].
+pub(crate) struct HostPartialEvalRuntime;
+
+impl JaxprConstructionRuntime for HostPartialEvalRuntime {
+    fn enable_checks(&self) -> bool {
+        false
+    }
+}
+
+impl PartialEvalRuntime for HostPartialEvalRuntime {
+    fn current_jaxpr_eqn_context(&self) -> Result<JaxprEqnContext, SourceError> {
+        JaxprEqnContext::new(&EmptyEqnContextProvider)
+    }
+}
+
+pub(crate) fn aval_shape(aval: &AbstractValueRef) -> Result<Vec<usize>, CoreIrError> {
+    let cmp = aval
+        .comparison()
+        .ok_or_else(|| provider_error("expected a shaped abstract value"))?;
+    cmp.shape
+        .iter()
+        .map(|dim| to_usize(dim, "abstract shape dimension"))
+        .collect()
+}
+
+fn find_dynamic_trace(
+    args: &[CoreIrValue],
+) -> Result<Option<TraceRef<DynamicJaxprTrace>>, CoreIrError> {
+    let mut found: Option<TraceRef<DynamicJaxprTrace>> = None;
+    for arg in args {
+        let Some(tracer) = arg.downcast_ref::<DynamicJaxprTracer>() else {
+            continue;
+        };
+        let trace = tracer.trace().clone();
+        if !trace.is_valid() {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                "Encountered a tracer from an invalidated DynamicJaxprTrace",
+            )));
+        }
+        match &found {
+            None => found = Some(trace),
+            Some(existing) if existing.same_identity(&trace) => {}
+            Some(existing) => {
+                // Prefer the inner trace when one trace has the other as an ancestor.
+                if trace.owner().parent_trace().is_some() && existing.owner().parent_trace().is_none()
+                {
+                    found = Some(trace);
+                }
+            }
+        }
+    }
+    Ok(found)
+}
+
+/// Bind one lax primitive application eagerly over host arrays, or stage it
+/// into the active [`DynamicJaxprTrace`] when any operand is a
+/// [`DynamicJaxprTracer`].
 ///
-/// Port-specific seam used by the eager `jax.numpy` layer before lowering
-/// exists: argument conversion and result unpacking match the jaxpr evaluator.
+/// Port-specific seam used by the `jax.numpy` and `jax.lax` layers: eager
+/// concrete operands evaluate directly on [`HostArray`], while traced operands
+/// dispatch through [`dynamic_default_process_primitive`].
 pub fn eval_primitive_host(
     primitive: &PrimitiveRef,
     args: &[CoreIrValue],
     params: JaxprParams,
 ) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    if let Some(trace) = find_dynamic_trace(args)? {
+        let prim = primitive
+            .as_primitive()
+            .ok_or_else(|| provider_error("dynamic tracing requires a concrete Primitive"))?;
+        let inputs = args
+            .iter()
+            .map(|arg| {
+                if let Some(tracer) = arg.downcast_ref::<DynamicJaxprTracer>() {
+                    DynamicJaxprValue::Tracer(tracer.clone())
+                } else {
+                    DynamicJaxprValue::Known(Arc::clone(arg))
+                }
+            })
+            .collect();
+        let out = dynamic_default_process_primitive(
+            &trace,
+            &prim,
+            inputs,
+            params,
+            None,
+            &HostPartialEvalValueProvider,
+            &HostPartialEvalRuntime,
+        )?;
+        return Ok(match out {
+            DynamicPrimitiveEvalOutput::Single(tracer) => {
+                vec![Arc::new(tracer) as CoreIrValue]
+            }
+            DynamicPrimitiveEvalOutput::Multiple(tracers) => tracers
+                .into_iter()
+                .map(|tracer| Arc::new(tracer) as CoreIrValue)
+                .collect(),
+        });
+    }
     let name = primitive.name().map_err(CoreIrError::Source)?;
     let arrays: Vec<HostArray> = args.iter().map(as_array).collect::<Result<_, _>>()?;
     let out = eval_lax_primitive(&name, &arrays, &params)?;
@@ -1301,8 +1449,11 @@ fn host_select(which: &HostArray, cases: &[HostArray]) -> Result<HostArray, Core
     Ok(result)
 }
 
-/// Shape of a host-array value (binding helper for the public `lax` API).
+/// Shape of a host-array or traced value (binding helper for the public `lax` API).
 pub fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
+    if let Some(tracer) = (&**value as &dyn Any).downcast_ref::<DynamicJaxprTracer>() {
+        return aval_shape(&tracer.aval());
+    }
     Ok(as_array(value)?.shape().to_vec())
 }
 
