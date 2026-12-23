@@ -9,6 +9,8 @@ use std::fmt;
 use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::export::{DisabledSafetyCheck, Exported};
 
+pub mod examples;
+
 const SUPPORTED_PLATFORMS: [&str; 4] = ["cpu", "cuda", "rocm", "tpu"];
 
 fn source_error(class: SourceErrorClass, message: impl Into<String>) -> CoreIrError {
