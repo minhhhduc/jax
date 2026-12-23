@@ -248,9 +248,26 @@ fn jit_compositions_lower_to_stablehlo_and_respect_zero_fake_backend() {
     assert!(mlir.contains("stablehlo.multiply"), "{mlir}");
 
     // jit(vmap(grad(f))) composes all 3 transforms into one StableHLO module
+    // with explicitly broadcast operands (never size-1 [1, 3] vs [2, 3] mismatch).
     let jvg = jit(vmap(grad(sum_sq)));
     let mlir_vg = jvg.lower(&[shaped(&[3, 4], DType::Float32)]).unwrap();
     assert!(mlir_vg.contains("tensor<3x4xf32>"), "{mlir_vg}");
+    assert!(
+        !mlir_vg.contains("tensor<1x4xf32>"),
+        "batched MLIR must explicitly broadcast to batch size 3, not size 1:\n{mlir_vg}"
+    );
+
+    // Scalar-const case: jit(vmap(grad(square))) on [4] broadcasts 0-D scalar cotangent 1.0 to [4].
+    let square = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(vec![jnp::multiply(&args[0], &args[0])?])
+    };
+    let jvg_sq = jit(vmap(grad(square)));
+    let mlir_sq = jvg_sq.lower(&[shaped(&[4], DType::Float32)]).unwrap();
+    assert!(mlir_sq.contains("tensor<4xf32>"), "{mlir_sq}");
+    assert!(
+        !mlir_sq.contains("tensor<1xf32>"),
+        "scalar-const batched MLIR must broadcast to tensor<4xf32>:\n{mlir_sq}"
+    );
 
     // vmap(jit(f)) composes through active trace
     let add_one_mul = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
@@ -398,4 +415,15 @@ fn optional_live_pjrt_cpu_jit_cache_and_compositions() {
         &[2.0, -4.0, 6.0, 8.0, -10.0, 12.0],
         1e-4,
     );
+
+    // Scalar-const case on live PJRT CPU: jit(vmap(grad(square))) on [4]
+    let square = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(vec![jnp::multiply(&args[0], &args[0])?])
+    };
+    let jvg_sq = jit(vmap(grad(square)));
+    let vec_dev = device_put_default(&HostArray::from_vec_f32(vec![1.5, -2.0, 3.0, 4.5])).unwrap();
+    let sq_grad_out = jvg_sq.call1(&vec_dev).unwrap();
+    sq_grad_out.block_until_ready().unwrap();
+    assert_eq!(sq_grad_out.shape(), &[4]);
+    assert_close(&sq_grad_out.as_f32_vec().unwrap(), &[3.0, -4.0, 6.0, 9.0], 1e-4);
 }

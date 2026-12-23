@@ -2803,10 +2803,141 @@ fn dot_general_transpose_side(
     provider.eval_primitive(lax::transpose_p(), &[raw], &t_params)
 }
 
-fn register_standard_batching_rules() {
-    batching::defbroadcasting(ad_util::add_jaxvals_p());
+fn broadcast_unbatched_shapes(a: &[usize], b: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+    let rank = a.len().max(b.len());
+    let mut out = Vec::with_capacity(rank);
+    for i in 0..rank {
+        let da = if i + a.len() >= rank {
+            a[i + a.len() - rank]
+        } else {
+            1
+        };
+        let db = if i + b.len() >= rank {
+            b[i + b.len() - rank]
+        } else {
+            1
+        };
+        if da != db && da != 1 && db != 1 {
+            return Err(value_error(format!(
+                "incompatible shapes for broadcasting: {a:?} and {b:?}"
+            )));
+        }
+        out.push(da.max(db));
+    }
+    Ok(out)
+}
 
-    // Broadcasting binary primitives
+fn align_batched_operand(
+    parent: Option<&CoreIrValue>,
+    val: CoreIrValue,
+    mapped: bool,
+    cur_shape: &[usize],
+    target_shape: &[usize],
+    provider: &dyn BatchProvider,
+) -> Result<CoreIrValue, CoreIrError> {
+    if cur_shape == target_shape {
+        return Ok(val);
+    }
+    let unbatched_rank = if mapped {
+        cur_shape.len() - 1
+    } else {
+        cur_shape.len()
+    };
+    let target_rank = target_shape.len();
+    let mut bdims = Vec::with_capacity(cur_shape.len());
+    if mapped {
+        bdims.push(0);
+    }
+    let offset = target_rank - unbatched_rank;
+    for i in 0..unbatched_rank {
+        bdims.push(offset + i);
+    }
+    let b_params = make_params(vec![
+        ("shape", usizes_param(target_shape)),
+        ("broadcast_dimensions", usizes_param(&bdims)),
+    ]);
+    batching::bind_batch_primitive_with_parent(
+        parent,
+        lax::broadcast_in_dim_p(),
+        &[val],
+        &b_params,
+        provider,
+    )
+}
+
+/// Register a fancy batcher for binary elementwise primitives that emits
+/// explicit `lax::broadcast_in_dim_p` so both operands always share identical
+/// shapes in the resulting Jaxpr and StableHLO MLIR (never relying on implicit
+/// size-1 or 0-D scalar broadcasting).
+fn register_explicit_broadcast_batcher(prim: &core::Primitive) {
+    let prim_ref = PrimitiveRef::from(prim);
+    batching::register_fancy_batcher(
+        prim,
+        Arc::new(move |parent, axis_data, args, dims, params, provider| {
+            if args.len() != 2 || dims.len() != 2 {
+                return Err(value_error(
+                    "binary broadcast batcher expects exactly 2 operands",
+                ));
+            }
+            let x_mapped = !dims[0].is_not_mapped();
+            let y_mapped = !dims[1].is_not_mapped();
+            if !x_mapped && !y_mapped {
+                let sx = provider.shape(&args[0])?;
+                let sy = provider.shape(&args[1])?;
+                let (x_aligned, y_aligned) = if sx == sy {
+                    (Arc::clone(&args[0]), Arc::clone(&args[1]))
+                } else {
+                    let target = broadcast_unbatched_shapes(&sx, &sy)?;
+                    (
+                        align_batched_operand(parent, Arc::clone(&args[0]), false, &sx, &target, provider)?,
+                        align_batched_operand(parent, Arc::clone(&args[1]), false, &sy, &target, provider)?,
+                    )
+                };
+                let out = batching::bind_batch_primitive_with_parent(
+                    parent,
+                    &prim_ref,
+                    &[x_aligned, y_aligned],
+                    params,
+                    provider,
+                )?;
+                return Ok((out, vec![BatchDim::NotMapped]));
+            }
+
+            let x = match dims[0] {
+                BatchDim::Axis(ax) => provider.moveaxis(parent, Arc::clone(&args[0]), ax, 0)?,
+                _ => Arc::clone(&args[0]),
+            };
+            let y = match dims[1] {
+                BatchDim::Axis(ax) => provider.moveaxis(parent, Arc::clone(&args[1]), ax, 0)?,
+                _ => Arc::clone(&args[1]),
+            };
+            let sx = provider.shape(&x)?;
+            let sy = provider.shape(&y)?;
+            let x_unbatched = if x_mapped { &sx[1..] } else { &sx[..] };
+            let y_unbatched = if y_mapped { &sy[1..] } else { &sy[..] };
+            let target_unbatched = broadcast_unbatched_shapes(x_unbatched, y_unbatched)?;
+            let mut target = Vec::with_capacity(1 + target_unbatched.len());
+            target.push(axis_data.size);
+            target.extend(target_unbatched);
+
+            let x_aligned = align_batched_operand(parent, x, x_mapped, &sx, &target, provider)?;
+            let y_aligned = align_batched_operand(parent, y, y_mapped, &sy, &target, provider)?;
+            let out = batching::bind_batch_primitive_with_parent(
+                parent,
+                &prim_ref,
+                &[x_aligned, y_aligned],
+                params,
+                provider,
+            )?;
+            Ok((out, vec![BatchDim::Axis(0)]))
+        }),
+    );
+}
+
+fn register_standard_batching_rules() {
+    register_explicit_broadcast_batcher(ad_util::add_jaxvals_p());
+
+    // Broadcasting binary primitives (explicitly aligned for StableHLO MLIR)
     for prim in [
         lax::add_p(),
         lax::sub_p(),
@@ -2816,7 +2947,7 @@ fn register_standard_batching_rules() {
         lax::max_p(),
         lax::min_p(),
     ] {
-        batching::defbroadcasting(&prim.as_primitive().expect("binary prim"));
+        register_explicit_broadcast_batcher(&prim.as_primitive().expect("binary prim"));
     }
 
     // Vectorized unary primitives
