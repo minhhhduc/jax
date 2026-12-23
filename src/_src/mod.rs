@@ -43,6 +43,7 @@ pub mod dispatch;
 pub mod distributed;
 pub mod dlpack;
 pub mod dtypes;
+pub mod docs_conf;
 pub mod earray;
 pub mod effects;
 pub mod environment_info;
