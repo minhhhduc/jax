@@ -110,6 +110,7 @@ pub mod sharding;
 pub mod sharding_impls;
 pub mod source_info_util;
 pub mod sourcemap;
+pub mod sphinxext;
 pub mod stages;
 pub mod state;
 pub mod test_loader;
