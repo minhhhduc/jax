@@ -493,3 +493,7 @@ path = "tests/utility_frontend_contract_batch_test.rs"
 [[test]]
 name = "sphinxext_contract_batch_test"
 path = "tests/sphinxext_contract_batch_test.rs"
+
+[[test]]
+name = "fault_tolerance_contract_batch_test"
+path = "tests/fault_tolerance_contract_batch_test.rs"
