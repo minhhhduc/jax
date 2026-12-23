@@ -98,6 +98,10 @@ path = "tests/shard_map_notebook_contract_batch_test.rs"
 name = "docs_conf_contract_batch_test"
 path = "tests/docs_conf_contract_batch_test.rs"
 
+[[test]]
+name = "cute_dsl_jax_kernels_contract_batch_test"
+path = "tests/cute_dsl_jax_kernels_contract_batch_test.rs"
+
 [[bin]]
 name = "report_resultstore_link"
 path = "ci/utilities/report_resultstore_link.rs"
