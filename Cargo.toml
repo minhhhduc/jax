@@ -70,6 +70,10 @@ path = "tests/hijax_types_docs_contract_batch_test.rs"
 name = "hijax_custom_derivatives_docs_contract_batch_test"
 path = "tests/hijax_custom_derivatives_docs_contract_batch_test.rs"
 
+[[test]]
+name = "parallel_docs_contract_batch_test"
+path = "tests/parallel_docs_contract_batch_test.rs"
+
 [[bin]]
 name = "report_resultstore_link"
 path = "ci/utilities/report_resultstore_link.rs"

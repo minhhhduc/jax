@@ -88,6 +88,7 @@ pub mod path;
 pub mod pickle_util;
 pub mod pjit;
 pub mod pmap;
+pub mod parallel_examples;
 pub mod pretty_printer;
 pub mod prng;
 pub mod profiler;
