@@ -396,25 +396,15 @@ impl PjrtBuffer {
         self.inner
             .client
             .call_operation(operation, &mut args, "buffer_get_memory_layout")?;
-        if args.layout.struct_size < PJRT_BUFFER_MEMORY_LAYOUT_STRUCT_SIZE {
-            return Err(PjrtBufferError::InvalidOutput {
-                operation: "buffer_get_memory_layout",
-                detail: "memory layout struct_size is too small",
-            });
-        }
+        // OpenXLA's deprecated `PJRT_Buffer_GetMemoryLayout` leaves output
+        // `struct_size` fields uninitialized (e.g. `0` or `1`) and only
+        // populates `layout.type_` and the active union payload fields.
         let layout_type = PjrtBufferMemoryLayoutType::from_raw(args.layout.type_)?;
         let dims = self.dimensions()?;
         match layout_type {
             PjrtBufferMemoryLayoutType::Tiled => {
-                // SAFETY: `layout.type_` was validated as `Tiled` and
-                // `layout.struct_size` covers the embedded union.
+                // SAFETY: `layout.type_` was validated as `Tiled`.
                 let tiled = unsafe { args.layout.layout.tiled };
-                if tiled.struct_size < PJRT_BUFFER_MEMORY_LAYOUT_TILED_STRUCT_SIZE {
-                    return Err(PjrtBufferError::InvalidOutput {
-                        operation: "buffer_get_memory_layout",
-                        detail: "tiled layout struct_size is too small",
-                    });
-                }
                 if tiled.num_tiles != 0 {
                     return Ok(false);
                 }
@@ -433,15 +423,8 @@ impl PjrtBuffer {
                     .all(|(i, &dim)| dim == (rank - 1 - i) as i64))
             }
             PjrtBufferMemoryLayoutType::Strides => {
-                // SAFETY: `layout.type_` was validated as `Strides` and
-                // `layout.struct_size` covers the embedded union.
+                // SAFETY: `layout.type_` was validated as `Strides`.
                 let strides = unsafe { args.layout.layout.strides };
-                if strides.struct_size < PJRT_BUFFER_MEMORY_LAYOUT_STRIDES_STRUCT_SIZE {
-                    return Err(PjrtBufferError::InvalidOutput {
-                        operation: "buffer_get_memory_layout",
-                        detail: "strides layout struct_size is too small",
-                    });
-                }
                 let byte_strides = copy_i64_output(
                     strides.byte_strides,
                     strides.num_byte_strides,

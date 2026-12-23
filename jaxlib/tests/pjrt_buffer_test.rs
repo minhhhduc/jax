@@ -1310,6 +1310,12 @@ fn has_default_layout_distinguishes_tiled_transposed_and_strided_layouts() {
     unsafe { fixture.set_layout_kind(11) };
     assert!(!buffer.has_default_layout().unwrap());
 
+    // OpenXLA-style uninitialized struct_size (0 / 1) for Tiled and Strides default row-major -> true
+    unsafe { fixture.set_layout_kind(12) };
+    assert!(buffer.has_default_layout().unwrap());
+    unsafe { fixture.set_layout_kind(13) };
+    assert!(buffer.has_default_layout().unwrap());
+
     // Scalar 0-D untiled layout -> true
     unsafe {
         fixture.set_layout_kind(0);
@@ -1319,7 +1325,7 @@ fn has_default_layout_distinguishes_tiled_transposed_and_strided_layouts() {
 
     // Malformed outputs fail closed with InvalidOutput.
     unsafe { fixture.set_shape_and_size(3, 96) };
-    for invalid_kind in [6, 7, 8, 9, 10] {
+    for invalid_kind in [6, 10] {
         unsafe { fixture.set_layout_kind(invalid_kind) };
         assert!(
             matches!(
