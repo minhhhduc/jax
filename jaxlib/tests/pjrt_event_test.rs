@@ -1,80 +1,22 @@
-#![cfg(windows)]
-
-use std::ffi::c_void;
-use std::mem::transmute_copy;
-use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
-use std::process::Command;
-
 mod common;
 
 use jaxlib::pjrt_client::create_pjrt_client;
 use jaxlib::pjrt_event::*;
 use jaxlib::pjrt_loader::{PjrtApiLoader, PjrtLoaderError};
 
-type Hmodule = *mut c_void;
-
-unsafe extern "system" {
-    fn LoadLibraryW(name: *const u16) -> Hmodule;
-    fn GetProcAddress(module: Hmodule, name: *const u8) -> *mut c_void;
-    fn FreeLibrary(module: Hmodule) -> i32;
-}
-
-struct Fixture {
-    root: PathBuf,
-    output: PathBuf,
-    module: Hmodule,
-}
+struct Fixture(common::CFixture);
 
 impl Fixture {
     fn new() -> Self {
-        let compiler =
-            PathBuf::from(std::env::var_os("CC").expect("CC must name the MinGW fixture compiler"));
-        let probe = Command::new(&compiler)
-            .arg("-dumpmachine")
-            .output()
-            .expect("probe fixture compiler");
-        assert!(probe.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&probe.stdout).trim(),
-            "x86_64-w64-mingw32"
-        );
-        let root = common::unique_fixture_root("pjrt-event");
-        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("native/tests/pjrt_event.c");
-        let output = root.join("pjrt_event.dll");
-        let result = Command::new(&compiler)
-            .args(["-shared", "-O0"])
-            .arg(source)
-            .arg("-o")
-            .arg(&output)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let wide: Vec<u16> = output
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: The fixture path is a valid NUL-terminated Windows path.
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-        assert!(!module.is_null(), "LoadLibraryW failed");
-        Self {
-            root,
-            output,
-            module,
-        }
+        Self(common::CFixture::compile_and_open(
+            "pjrt-event",
+            "pjrt_event",
+            &["-O0"],
+        ))
     }
 
     unsafe fn function<T: Copy>(&self, name: &[u8]) -> T {
-        // SAFETY: The fixture exports each requested symbol with its declared ABI.
-        let pointer = unsafe { GetProcAddress(self.module, name.as_ptr()) };
-        assert!(!pointer.is_null(), "fixture symbol missing: {name:?}");
-        // SAFETY: The requested T is the exact exported function pointer ABI.
-        unsafe { transmute_copy(&pointer) }
+        unsafe { self.0.symbol(name) }
     }
 
     unsafe fn reset(&self) {
@@ -108,17 +50,8 @@ impl Fixture {
     }
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        // SAFETY: This is the module handle returned by LoadLibraryW.
-        assert_ne!(unsafe { FreeLibrary(self.module) }, 0);
-        let _ = std::fs::remove_file(&self.output);
-        let _ = std::fs::remove_dir(&self.root);
-    }
-}
-
 fn client_and_loader(fixture: &Fixture) -> (PjrtApiLoader, jaxlib::pjrt_client::PjrtClient) {
-    let loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+    let loader = unsafe { PjrtApiLoader::load(fixture.0.path()) }.unwrap();
     let api = loader.api().unwrap();
     let client = unsafe { create_pjrt_client(&api, &[], None) }.unwrap();
     (loader, client)

@@ -30,11 +30,11 @@ fn native_sources() -> PathBuf {
         .join("config")
 }
 
-fn library_file_name() -> &'static str {
+fn library_file_name() -> String {
     if cfg!(windows) {
-        "config_api.dll"
+        "config_api.dll".to_owned()
     } else {
-        "libconfig_api.so"
+        format!("libconfig_api.{}", common::shared_lib_ext())
     }
 }
 
@@ -49,19 +49,16 @@ fn build_fixture_library() -> (PathBuf, PathBuf) {
         core.display(),
         api.display()
     );
-    let compiler = std::env::var_os("CXX")
-        .or_else(|| std::env::var_os("CC"))
-        .expect("CXX or CC must name the fixture C++ compiler");
+    let compiler = common::cxx_compiler();
     let output_root = common::unique_fixture_root("config-api-fixture");
     let library = output_root.join(library_file_name());
 
     let mut command = Command::new(&compiler);
-    command
-        .arg("-std=c++17")
-        .arg("-shared")
-        .arg("-static-libgcc")
-        .arg("-static-libstdc++");
-    if !cfg!(windows) {
+    command.arg("-std=c++17").arg("-shared");
+    if cfg!(all(windows, target_env = "gnu")) {
+        command.arg("-static-libgcc").arg("-static-libstdc++");
+    }
+    if cfg!(unix) {
         command.arg("-fPIC");
     }
     command

@@ -1,11 +1,3 @@
-#![cfg(windows)]
-
-use std::ffi::c_void;
-use std::mem::transmute_copy;
-use std::os::windows::ffi::OsStrExt;
-use std::path::PathBuf;
-use std::process::Command;
-
 mod common;
 
 use jaxlib::pjrt_c_api::PJRT_API_PREFIX_SIZE;
@@ -17,81 +9,21 @@ use jaxlib::pjrt_plugin::{
     PjrtPluginAttributesApiError, PjrtPluginAttributesError, plugin_attributes_api,
 };
 
-type Hmodule = *mut c_void;
 type Reset = unsafe extern "C" fn();
 type SetInt = unsafe extern "C" fn(i32);
 type Count = unsafe extern "C" fn() -> i32;
 type Size = unsafe extern "C" fn() -> usize;
 
-unsafe extern "system" {
-    fn LoadLibraryW(name: *const u16) -> Hmodule;
-    fn GetProcAddress(module: Hmodule, name: *const u8) -> *mut c_void;
-    fn FreeLibrary(module: Hmodule) -> i32;
+fn fixture() -> common::CFixture {
+    common::CFixture::compile_and_open(
+        "pjrt-plugin-attributes-fixture",
+        "pjrt_plugin_attributes",
+        &["-std=c11", "-Wall", "-Wextra", "-Werror"],
+    )
 }
 
-struct Fixture {
-    root: PathBuf,
-    output: PathBuf,
-    module: Hmodule,
-}
-
-fn fixture() -> Fixture {
-    let compiler = PathBuf::from(std::env::var_os("CC").expect("CC must name fixture compiler"));
-    let target = Command::new(&compiler)
-        .arg("-dumpmachine")
-        .output()
-        .expect("probe configured fixture compiler");
-    assert!(target.status.success(), "CC -dumpmachine failed");
-    assert_eq!(
-        String::from_utf8_lossy(&target.stdout).trim(),
-        "x86_64-w64-mingw32"
-    );
-    let root = common::unique_fixture_root("pjrt-plugin-attributes-fixture");
-    let output = root.join("pjrt_plugin_attributes.dll");
-    let source =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("native/tests/pjrt_plugin_attributes.c");
-    let result = Command::new(&compiler)
-        .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-shared"])
-        .arg(source)
-        .arg("-o")
-        .arg(&output)
-        .output()
-        .expect("compile plugin fixture");
-    assert!(
-        result.status.success(),
-        "fixture failed: {}",
-        String::from_utf8_lossy(&result.stderr)
-    );
-    let wide: Vec<u16> = output.as_os_str().encode_wide().chain([0]).collect();
-    // SAFETY: The path is NUL terminated and the fixture was compiled above.
-    let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-    assert!(!module.is_null(), "LoadLibraryW failed");
-    Fixture {
-        root,
-        output,
-        module,
-    }
-}
-
-unsafe fn symbol<T>(module: Hmodule, name: &[u8]) -> T {
-    // SAFETY: Each requested fixture export has the exact function-pointer type
-    // used by its call site below.
-    let pointer = unsafe { GetProcAddress(module, name.as_ptr()) };
-    assert!(!pointer.is_null(), "missing fixture symbol: {name:?}");
-    // SAFETY: The fixture declaration matches T for every call site.
-    unsafe { transmute_copy(&pointer) }
-}
-
-fn cleanup(fixture: Fixture) {
-    // SAFETY: No fixture function pointer is used after this release.
-    let released = unsafe { FreeLibrary(fixture.module) };
-    assert_ne!(released, 0, "FreeLibrary failed");
-    std::fs::remove_file(&fixture.output).expect("unloaded fixture must be removable");
-    std::fs::remove_dir(&fixture.root).expect("fixture directory cleanup");
-}
-
-fn load_and_bind(fixture: &Fixture) -> PjrtApiLoader {
-    let loader = unsafe { PjrtApiLoader::load(&fixture.output) }.unwrap();
+fn load_and_bind(fixture: &common::CFixture) -> PjrtApiLoader {
+    let loader = unsafe { PjrtApiLoader::load(fixture.path()) }.unwrap();
     let api = loader.api().unwrap();
     // SAFETY: This is the trusted fixture and its covered table bytes and
     // callbacks remain readable/callable while the loader is borrowed.
@@ -102,30 +34,12 @@ fn load_and_bind(fixture: &Fixture) -> PjrtApiLoader {
 #[test]
 fn c_probe_matches_attributes_layout() {
     let fixture = fixture();
-    let c_offset: Size = unsafe {
-        symbol(
-            fixture.module,
-            b"pjrt_plugin_attributes_fixture_c_slot_offset\0",
-        )
-    };
-    let c_end: Size = unsafe {
-        symbol(
-            fixture.module,
-            b"pjrt_plugin_attributes_fixture_c_slot_end\0",
-        )
-    };
-    let c_args: Size = unsafe {
-        symbol(
-            fixture.module,
-            b"pjrt_plugin_attributes_fixture_c_args_size\0",
-        )
-    };
-    let c_named: Size = unsafe {
-        symbol(
-            fixture.module,
-            b"pjrt_plugin_attributes_fixture_c_named_size\0",
-        )
-    };
+    let c_offset: Size =
+        unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_c_slot_offset\0") };
+    let c_end: Size = unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_c_slot_end\0") };
+    let c_args: Size = unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_c_args_size\0") };
+    let c_named: Size =
+        unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_c_named_size\0") };
     assert_eq!(PJRT_PLUGIN_ATTRIBUTES_SLOT_OFFSET, unsafe { c_offset() });
     assert_eq!(PJRT_PLUGIN_ATTRIBUTES_API_END, unsafe { c_end() });
     assert_eq!(PJRT_PLUGIN_ATTRIBUTES_ARGS_SIZE, unsafe { c_args() });
@@ -136,14 +50,14 @@ fn c_probe_matches_attributes_layout() {
         PJRT_PLUGIN_ATTRIBUTES_SLOT_OFFSET,
         PJRT_API_PREFIX_SIZE + 32
     );
-    cleanup(fixture);
+    fixture.close();
 }
 
 #[test]
 fn successful_query_copies_all_five_kinds_and_survives_unload() {
     let fixture = fixture();
-    let reset: Reset = unsafe { symbol(fixture.module, b"pjrt_plugin_attributes_fixture_reset\0") };
-    let calls: Count = unsafe { symbol(fixture.module, b"pjrt_plugin_attributes_fixture_calls\0") };
+    let reset: Reset = unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_reset\0") };
+    let calls: Count = unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_calls\0") };
     unsafe { reset() };
     let mut loader = load_and_bind(&fixture);
     let values = {
@@ -168,22 +82,17 @@ fn successful_query_copies_all_five_kinds_and_survives_unload() {
     assert_eq!(values[4].value, PjrtNamedValueValue::Bool(true));
     loader.close().unwrap();
     assert_eq!(values[0].name, b"na\0m");
-    cleanup(fixture);
+    fixture.close();
 }
 
 #[test]
 fn native_error_is_owned_and_destroyed_once_without_retry() {
     let fixture = fixture();
-    let reset: Reset = unsafe { symbol(fixture.module, b"pjrt_plugin_attributes_fixture_reset\0") };
-    let set_mode: SetInt =
-        unsafe { symbol(fixture.module, b"pjrt_plugin_attributes_fixture_set_mode\0") };
-    let calls: Count = unsafe { symbol(fixture.module, b"pjrt_plugin_attributes_fixture_calls\0") };
-    let destroys: Count = unsafe {
-        symbol(
-            fixture.module,
-            b"pjrt_plugin_attributes_fixture_destroy_calls\0",
-        )
-    };
+    let reset: Reset = unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_reset\0") };
+    let set_mode: SetInt = unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_set_mode\0") };
+    let calls: Count = unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_calls\0") };
+    let destroys: Count =
+        unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_destroy_calls\0") };
     unsafe {
         reset();
         set_mode(1);
@@ -208,17 +117,16 @@ fn native_error_is_owned_and_destroyed_once_without_retry() {
     assert_eq!(unsafe { calls() }, 1);
     assert_eq!(unsafe { destroys() }, 1);
     loader.close().unwrap();
-    cleanup(fixture);
+    fixture.close();
 }
 
 #[test]
 fn malformed_records_are_rejected_without_union_ub() {
     for mode in 2..=7 {
         let fixture = fixture();
-        let reset: Reset =
-            unsafe { symbol(fixture.module, b"pjrt_plugin_attributes_fixture_reset\0") };
+        let reset: Reset = unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_reset\0") };
         let set_mode: SetInt =
-            unsafe { symbol(fixture.module, b"pjrt_plugin_attributes_fixture_set_mode\0") };
+            unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_set_mode\0") };
         unsafe {
             reset();
             set_mode(mode);
@@ -240,14 +148,13 @@ fn malformed_records_are_rejected_without_union_ub() {
             "mode {mode}: {error}"
         );
         loader.close().unwrap();
-        cleanup(fixture);
+        fixture.close();
     }
     for mode in 9..=10 {
         let fixture = fixture();
-        let reset: Reset =
-            unsafe { symbol(fixture.module, b"pjrt_plugin_attributes_fixture_reset\0") };
+        let reset: Reset = unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_reset\0") };
         let set_mode: SetInt =
-            unsafe { symbol(fixture.module, b"pjrt_plugin_attributes_fixture_set_mode\0") };
+            unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_set_mode\0") };
         unsafe {
             reset();
             set_mode(mode);
@@ -265,31 +172,17 @@ fn malformed_records_are_rejected_without_union_ub() {
             Err(PjrtPluginAttributesError::Malformed(_))
         ));
         loader.close().unwrap();
-        cleanup(fixture);
+        fixture.close();
     }
 }
 
 #[test]
 fn zero_count_accepts_null_and_short_or_null_slots_do_not_call() {
     let first_fixture = fixture();
-    let reset: Reset = unsafe {
-        symbol(
-            first_fixture.module,
-            b"pjrt_plugin_attributes_fixture_reset\0",
-        )
-    };
-    let set_mode: SetInt = unsafe {
-        symbol(
-            first_fixture.module,
-            b"pjrt_plugin_attributes_fixture_set_mode\0",
-        )
-    };
-    let calls: Count = unsafe {
-        symbol(
-            first_fixture.module,
-            b"pjrt_plugin_attributes_fixture_calls\0",
-        )
-    };
+    let reset: Reset = unsafe { first_fixture.symbol(b"pjrt_plugin_attributes_fixture_reset\0") };
+    let set_mode: SetInt =
+        unsafe { first_fixture.symbol(b"pjrt_plugin_attributes_fixture_set_mode\0") };
+    let calls: Count = unsafe { first_fixture.symbol(b"pjrt_plugin_attributes_fixture_calls\0") };
     unsafe {
         reset();
         set_mode(8);
@@ -303,17 +196,13 @@ fn zero_count_accepts_null_and_short_or_null_slots_do_not_call() {
     }
     assert_eq!(unsafe { calls() }, 1);
     loader.close().unwrap();
-    cleanup(first_fixture);
+    first_fixture.close();
 
     let second_fixture = fixture();
-    let set_size: unsafe extern "C" fn(usize) = unsafe {
-        symbol(
-            second_fixture.module,
-            b"pjrt_plugin_attributes_fixture_set_table_size\0",
-        )
-    };
+    let set_size: unsafe extern "C" fn(usize) =
+        unsafe { second_fixture.symbol(b"pjrt_plugin_attributes_fixture_set_table_size\0") };
     unsafe { set_size(PJRT_PLUGIN_ATTRIBUTES_SLOT_OFFSET) };
-    let mut loader = unsafe { PjrtApiLoader::load(&second_fixture.output) }.unwrap();
+    let mut loader = unsafe { PjrtApiLoader::load(second_fixture.path()) }.unwrap();
     {
         let api = loader.api().unwrap();
         let error = unsafe { plugin_attributes_api(&api) }.unwrap_err();
@@ -323,17 +212,13 @@ fn zero_count_accepts_null_and_short_or_null_slots_do_not_call() {
         ));
     }
     loader.close().unwrap();
-    cleanup(second_fixture);
+    second_fixture.close();
 
     let third_fixture = fixture();
-    let set_null: SetInt = unsafe {
-        symbol(
-            third_fixture.module,
-            b"pjrt_plugin_attributes_fixture_set_null_attributes\0",
-        )
-    };
+    let set_null: SetInt =
+        unsafe { third_fixture.symbol(b"pjrt_plugin_attributes_fixture_set_null_attributes\0") };
     unsafe { set_null(1) };
-    let mut loader = unsafe { PjrtApiLoader::load(&third_fixture.output) }.unwrap();
+    let mut loader = unsafe { PjrtApiLoader::load(third_fixture.path()) }.unwrap();
     {
         let api = loader.api().unwrap();
         let error = unsafe { plugin_attributes_api(&api) }.unwrap_err();
@@ -343,15 +228,14 @@ fn zero_count_accepts_null_and_short_or_null_slots_do_not_call() {
         ));
     }
     loader.close().unwrap();
-    cleanup(third_fixture);
+    third_fixture.close();
 }
 
 #[test]
 fn unknown_tag_is_retained_in_diagnostic_without_reading_union() {
     let fixture = fixture();
-    let reset: Reset = unsafe { symbol(fixture.module, b"pjrt_plugin_attributes_fixture_reset\0") };
-    let set_mode: SetInt =
-        unsafe { symbol(fixture.module, b"pjrt_plugin_attributes_fixture_set_mode\0") };
+    let reset: Reset = unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_reset\0") };
+    let set_mode: SetInt = unsafe { fixture.symbol(b"pjrt_plugin_attributes_fixture_set_mode\0") };
     unsafe {
         reset();
         set_mode(3);
@@ -370,5 +254,5 @@ fn unknown_tag_is_retained_in_diagnostic_without_reading_union() {
         ));
     }
     loader.close().unwrap();
-    cleanup(fixture);
+    fixture.close();
 }
