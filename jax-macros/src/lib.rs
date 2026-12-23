@@ -1067,3 +1067,988 @@ pub fn property(attr: TokenStream, item: TokenStream) -> TokenStream {
     }
     .into()
 }
+
+// ---------------------------------------------------------------------------
+// Public JAX transformation attribute macros (R-10, R-11)
+// ---------------------------------------------------------------------------
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TransformKind {
+    Jit,
+    Grad,
+    ValueAndGrad,
+    Vmap,
+    Remat,
+    Checkpoint,
+    CustomJvp,
+    CustomVjp,
+}
+
+impl TransformKind {
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Jit => "jit",
+            Self::Grad => "grad",
+            Self::ValueAndGrad => "value_and_grad",
+            Self::Vmap => "vmap",
+            Self::Remat => "remat",
+            Self::Checkpoint => "checkpoint",
+            Self::CustomJvp => "custom_jvp",
+            Self::CustomVjp => "custom_vjp",
+        }
+    }
+
+    fn from_name(name: &str) -> Option<Self> {
+        match name {
+            "jit" => Some(Self::Jit),
+            "grad" => Some(Self::Grad),
+            "value_and_grad" => Some(Self::ValueAndGrad),
+            "vmap" => Some(Self::Vmap),
+            "remat" => Some(Self::Remat),
+            "checkpoint" => Some(Self::Checkpoint),
+            "custom_jvp" => Some(Self::CustomJvp),
+            "custom_vjp" => Some(Self::CustomVjp),
+            _ => None,
+        }
+    }
+}
+
+struct TransformOption {
+    key: Ident,
+    value: Expr,
+}
+
+struct TransformSpec {
+    kind: TransformKind,
+    options: Vec<TransformOption>,
+}
+
+fn parse_key_value_options(
+    kind: TransformKind,
+    tokens: proc_macro2::TokenStream,
+) -> syn::Result<Vec<TransformOption>> {
+    let parser = |input: ParseStream<'_>| -> syn::Result<Vec<TransformOption>> {
+        let mut parsed = Vec::new();
+        let mut seen = Vec::<String>::new();
+        while !input.is_empty() {
+            let key: Ident = input.parse()?;
+            let key_str = key.to_string();
+            if seen.iter().any(|prev| prev == &key_str) {
+                return Err(syn::Error::new_spanned(
+                    &key,
+                    format!("duplicate `{}` option `{key_str}`", kind.as_str()),
+                ));
+            }
+            if !input.peek(Token![=]) {
+                return Err(syn::Error::new_spanned(
+                    &key,
+                    format!("`{}` option `{key_str}` requires `= <expr>`", kind.as_str()),
+                ));
+            }
+            input.parse::<Token![=]>()?;
+            let value: Expr = input.parse()?;
+            seen.push(key_str);
+            parsed.push(TransformOption { key, value });
+            if input.peek(Token![,]) {
+                input.parse::<Token![,]>()?;
+            } else if !input.is_empty() {
+                return Err(input.error("expected `,` between transformation options"));
+            }
+        }
+        Ok(parsed)
+    };
+    let options = parser.parse2(tokens)?;
+    validate_transform_options(kind, &options)?;
+    Ok(options)
+}
+
+fn validate_transform_options(
+    kind: TransformKind,
+    options: &[TransformOption],
+) -> syn::Result<()> {
+    let allowed: &[&str] = match kind {
+        TransformKind::Jit => &[
+            "options",
+            "module_name",
+            "compile_options",
+            "donate_argnums",
+            "static_argnums",
+        ],
+        TransformKind::Grad | TransformKind::ValueAndGrad => &[
+            "options",
+            "argnum",
+            "argnums",
+            "has_aux",
+            "holomorphic",
+            "allow_int",
+        ],
+        TransformKind::Vmap => &["options", "in_axes", "out_axes", "axis_name", "axis_size"],
+        TransformKind::Remat | TransformKind::Checkpoint => &["options", "prevent_cse", "policy"],
+        TransformKind::CustomJvp => &["nondiff_argnums", "jvp", "symbolic_zeros"],
+        TransformKind::CustomVjp => &["nondiff_argnums", "fwd", "bwd", "symbolic_zeros"],
+    };
+
+    for option in options {
+        let name = option.key.to_string();
+        if !allowed.contains(&name.as_str()) {
+            return Err(syn::Error::new_spanned(
+                &option.key,
+                format!("unknown `{}` option `{name}`", kind.as_str()),
+            ));
+        }
+    }
+
+    let has = |needle: &str| options.iter().any(|opt| opt.key == needle);
+    if has("options") && options.len() > 1 {
+        let opt_key = &options.iter().find(|opt| opt.key == "options").unwrap().key;
+        return Err(syn::Error::new_spanned(
+            opt_key,
+            format!(
+                "cannot combine `options` with individual `{}` option keys",
+                kind.as_str()
+            ),
+        ));
+    }
+
+    match kind {
+        TransformKind::Grad | TransformKind::ValueAndGrad => {
+            if has("argnum") && has("argnums") {
+                let key = &options.iter().find(|opt| opt.key == "argnum").unwrap().key;
+                return Err(syn::Error::new_spanned(
+                    key,
+                    "cannot specify both `argnum` and `argnums`",
+                ));
+            }
+        }
+        TransformKind::CustomJvp => {
+            if has("symbolic_zeros") && !has("jvp") {
+                let key = &options
+                    .iter()
+                    .find(|opt| opt.key == "symbolic_zeros")
+                    .unwrap()
+                    .key;
+                return Err(syn::Error::new_spanned(
+                    key,
+                    "custom_jvp option `symbolic_zeros` requires `jvp = ...`",
+                ));
+            }
+        }
+        TransformKind::CustomVjp => {
+            let has_fwd = has("fwd");
+            let has_bwd = has("bwd");
+            if has_fwd != has_bwd {
+                let key = &options
+                    .iter()
+                    .find(|opt| opt.key == "fwd" || opt.key == "bwd")
+                    .unwrap()
+                    .key;
+                return Err(syn::Error::new_spanned(
+                    key,
+                    "custom_vjp requires both `fwd` and `bwd` options together",
+                ));
+            }
+            if has("symbolic_zeros") && !(has_fwd && has_bwd) {
+                let key = &options
+                    .iter()
+                    .find(|opt| opt.key == "symbolic_zeros")
+                    .unwrap()
+                    .key;
+                return Err(syn::Error::new_spanned(
+                    key,
+                    "custom_vjp option `symbolic_zeros` requires both `fwd` and `bwd`",
+                ));
+            }
+        }
+        _ => {}
+    }
+
+    Ok(())
+}
+
+fn is_known_jax_prefix(prefix: &str) -> bool {
+    if matches!(prefix, "jax" | "jax_macros" | "rust_jax" | "crate") {
+        return true;
+    }
+    matches!(
+        crate_name("rust-jax"),
+        Ok(FoundCrate::Name(name)) if name == prefix
+    )
+}
+
+fn recognize_transform_attr(attr: &syn::Attribute) -> Option<TransformKind> {
+    let path = attr.path();
+    let segments: Vec<&syn::PathSegment> = path.segments.iter().collect();
+    match segments.as_slice() {
+        [only] if only.arguments.is_empty() => {
+            TransformKind::from_name(&only.ident.to_string())
+        }
+        [prefix, last]
+            if prefix.arguments.is_empty()
+                && last.arguments.is_empty()
+                && is_known_jax_prefix(&prefix.ident.to_string()) =>
+        {
+            TransformKind::from_name(&last.ident.to_string())
+        }
+        _ => None,
+    }
+}
+
+fn parse_stacked_transform_attr(
+    kind: TransformKind,
+    attr: &syn::Attribute,
+) -> syn::Result<TransformSpec> {
+    match &attr.meta {
+        Meta::Path(_) => Ok(TransformSpec {
+            kind,
+            options: Vec::new(),
+        }),
+        Meta::List(list) => Ok(TransformSpec {
+            kind,
+            options: parse_key_value_options(kind, list.tokens.clone())?,
+        }),
+        Meta::NameValue(nv) => Err(syn::Error::new_spanned(
+            nv,
+            format!(
+                "#[{}] does not accept `= value` syntax; use #[{}(...)]",
+                kind.as_str(),
+                kind.as_str()
+            ),
+        )),
+    }
+}
+
+fn is_signed_int_lit(expr: &Expr) -> bool {
+    match expr {
+        Expr::Lit(ExprLit {
+            lit: Lit::Int(_), ..
+        }) => true,
+        Expr::Unary(syn::ExprUnary {
+            op: syn::UnOp::Neg(_),
+            expr,
+            ..
+        }) => matches!(
+            expr.as_ref(),
+            Expr::Lit(ExprLit {
+                lit: Lit::Int(_), ..
+            })
+        ),
+        _ => false,
+    }
+}
+
+fn usize_list_expr(expr: &Expr) -> proc_macro2::TokenStream {
+    match expr {
+        Expr::Tuple(tuple) => {
+            let elems = &tuple.elems;
+            quote!([#elems])
+        }
+        other => quote!(#other),
+    }
+}
+
+fn vmap_axes_expr(expr: &Expr) -> proc_macro2::TokenStream {
+    if is_signed_int_lit(expr) {
+        quote!([::core::option::Option::Some(#expr)])
+    } else if let Expr::Tuple(tuple) = expr {
+        let elems = &tuple.elems;
+        quote!([#elems])
+    } else {
+        quote!(#expr)
+    }
+}
+
+fn wrap_with_transform(
+    root: &proc_macro2::TokenStream,
+    spec: &TransformSpec,
+    inner: proc_macro2::TokenStream,
+) -> proc_macro2::TokenStream {
+    let find_opt = |name: &str| {
+        spec.options
+            .iter()
+            .find(|opt| opt.key == name)
+            .map(|opt| &opt.value)
+    };
+
+    match spec.kind {
+        TransformKind::Jit => {
+            if spec.options.is_empty() {
+                quote!(#root::jit(#inner))
+            } else if let Some(opts) = find_opt("options") {
+                quote!(#root::jit_with_options(#inner, #opts))
+            } else {
+                let mut chain = quote!(#root::JitOptions::default());
+                for opt in &spec.options {
+                    let val = &opt.value;
+                    match opt.key.to_string().as_str() {
+                        "module_name" => chain = quote!(#chain.with_module_name(#val)),
+                        "compile_options" => chain = quote!(#chain.with_compile_options(#val)),
+                        "donate_argnums" => {
+                            let arg = usize_list_expr(val);
+                            chain = quote!(#chain.with_donate_argnums(#arg));
+                        }
+                        "static_argnums" => {
+                            let arg = usize_list_expr(val);
+                            chain = quote!(#chain.with_static_argnums(#arg));
+                        }
+                        _ => unreachable!("validated jit option"),
+                    }
+                }
+                quote!(#root::jit_with_options(#inner, #chain))
+            }
+        }
+        TransformKind::Grad | TransformKind::ValueAndGrad => {
+            let (base_fn, opts_fn) = match spec.kind {
+                TransformKind::Grad => (format_ident!("grad"), format_ident!("grad_with_options")),
+                TransformKind::ValueAndGrad => (
+                    format_ident!("value_and_grad"),
+                    format_ident!("value_and_grad_with_options"),
+                ),
+                _ => unreachable!(),
+            };
+            if spec.options.is_empty() {
+                quote!(#root::#base_fn(#inner))
+            } else if let Some(opts) = find_opt("options") {
+                quote!(#root::#opts_fn(#inner, #opts))
+            } else {
+                let mut chain = quote!(#root::GradOptions::default());
+                for opt in &spec.options {
+                    let val = &opt.value;
+                    match opt.key.to_string().as_str() {
+                        "argnum" => chain = quote!(#chain.with_argnum(#val)),
+                        "argnums" => {
+                            if matches!(
+                                val,
+                                Expr::Lit(ExprLit {
+                                    lit: Lit::Int(_), ..
+                                })
+                            ) {
+                                chain = quote!(#chain.with_argnum(#val));
+                            } else {
+                                let arg = usize_list_expr(val);
+                                chain = quote!(#chain.with_argnums(#arg));
+                            }
+                        }
+                        "has_aux" => chain = quote!(#chain.with_has_aux(#val)),
+                        "holomorphic" => chain = quote!(#chain.with_holomorphic(#val)),
+                        "allow_int" => chain = quote!(#chain.with_allow_int(#val)),
+                        _ => unreachable!("validated grad option"),
+                    }
+                }
+                quote!(#root::#opts_fn(#inner, #chain))
+            }
+        }
+        TransformKind::Vmap => {
+            if spec.options.is_empty() {
+                quote!(#root::vmap(#inner))
+            } else if let Some(opts) = find_opt("options") {
+                quote!(#root::vmap_with_options(#inner, #opts))
+            } else {
+                let mut chain = quote!(#root::VmapOptions::default());
+                for opt in &spec.options {
+                    let val = &opt.value;
+                    match opt.key.to_string().as_str() {
+                        "in_axes" => {
+                            let arg = vmap_axes_expr(val);
+                            chain = quote!(#chain.with_in_axes(#arg));
+                        }
+                        "out_axes" => {
+                            let arg = vmap_axes_expr(val);
+                            chain = quote!(#chain.with_out_axes(#arg));
+                        }
+                        "axis_name" => chain = quote!(#chain.with_axis_name(#val)),
+                        "axis_size" => chain = quote!(#chain.with_axis_size(#val)),
+                        _ => unreachable!("validated vmap option"),
+                    }
+                }
+                quote!(#root::vmap_with_options(#inner, #chain))
+            }
+        }
+        TransformKind::Remat | TransformKind::Checkpoint => {
+            let (base_fn, opts_fn) = match spec.kind {
+                TransformKind::Remat => {
+                    (format_ident!("remat"), format_ident!("remat_with_options"))
+                }
+                TransformKind::Checkpoint => (
+                    format_ident!("checkpoint"),
+                    format_ident!("checkpoint_with_options"),
+                ),
+                _ => unreachable!(),
+            };
+            if spec.options.is_empty() {
+                quote!(#root::#base_fn(#inner))
+            } else if let Some(opts) = find_opt("options") {
+                quote!(#root::#opts_fn(#inner, #opts))
+            } else {
+                let mut chain = quote!(#root::RematOptions::default());
+                for opt in &spec.options {
+                    let val = &opt.value;
+                    match opt.key.to_string().as_str() {
+                        "prevent_cse" => chain = quote!(#chain.with_prevent_cse(#val)),
+                        "policy" => chain = quote!(#chain.with_policy(#val)),
+                        _ => unreachable!("validated remat option"),
+                    }
+                }
+                quote!(#root::#opts_fn(#inner, #chain))
+            }
+        }
+        TransformKind::CustomJvp => {
+            let mut expr = quote!(#root::custom_jvp(#inner));
+            if let Some(nondiff) = find_opt("nondiff_argnums") {
+                let vec_expr = match nondiff {
+                    Expr::Tuple(tuple) => {
+                        let elems = &tuple.elems;
+                        quote!(::std::vec![#elems])
+                    }
+                    other => {
+                        quote!(::core::convert::Into::<::std::vec::Vec<usize>>::into(#other))
+                    }
+                };
+                expr = quote!(#expr.with_nondiff_argnums(#vec_expr));
+            }
+            if let Some(jvp) = find_opt("jvp") {
+                if let Some(sz) = find_opt("symbolic_zeros") {
+                    expr = quote!(#expr.defjvp_with_symbolic_zeros(#jvp, #sz));
+                } else {
+                    expr = quote!(#expr.defjvp(#jvp));
+                }
+            }
+            expr
+        }
+        TransformKind::CustomVjp => {
+            let mut expr = quote!(#root::custom_vjp(#inner));
+            if let Some(nondiff) = find_opt("nondiff_argnums") {
+                let vec_expr = match nondiff {
+                    Expr::Tuple(tuple) => {
+                        let elems = &tuple.elems;
+                        quote!(::std::vec![#elems])
+                    }
+                    other => {
+                        quote!(::core::convert::Into::<::std::vec::Vec<usize>>::into(#other))
+                    }
+                };
+                expr = quote!(#expr.with_nondiff_argnums(#vec_expr));
+            }
+            if let (Some(fwd), Some(bwd)) = (find_opt("fwd"), find_opt("bwd")) {
+                if let Some(sz) = find_opt("symbolic_zeros") {
+                    expr = quote!(#expr.defvjp_with_symbolic_zeros(#fwd, #bwd, #sz));
+                } else {
+                    expr = quote!(#expr.defvjp(#fwd, #bwd));
+                }
+            }
+            expr
+        }
+    }
+}
+
+fn expand_transform_attribute(
+    outer_kind: TransformKind,
+    attr: proc_macro2::TokenStream,
+    item: proc_macro2::TokenStream,
+    root: proc_macro2::TokenStream,
+) -> syn::Result<proc_macro2::TokenStream> {
+    let outer_options = parse_key_value_options(outer_kind, attr)?;
+    let mut item_fn = syn::parse2::<syn::ItemFn>(item).map_err(|err| {
+        syn::Error::new(
+            err.span(),
+            format!("#[{}] can only be applied to a function", outer_kind.as_str()),
+        )
+    })?;
+
+    let outer_name = outer_kind.as_str();
+    if item_fn.sig.constness.is_some()
+        || item_fn.sig.asyncness.is_some()
+        || !matches!(item_fn.sig.safety, Safety::Default)
+        || item_fn.sig.abi.is_some()
+    {
+        return Err(syn::Error::new_spanned(
+            &item_fn.sig,
+            format!("#[{outer_name}] requires a safe, synchronous Rust function"),
+        ));
+    }
+    if item_fn.sig.variadic.is_some() {
+        return Err(syn::Error::new_spanned(
+            &item_fn.sig,
+            format!("#[{outer_name}] does not support variadic functions"),
+        ));
+    }
+    if let Some(receiver) = item_fn.sig.receiver() {
+        return Err(syn::Error::new_spanned(
+            receiver,
+            format!("#[{outer_name}] cannot be applied to a method with a `self` receiver"),
+        ));
+    }
+    if item_fn.sig.inputs.len() != 1 {
+        return Err(syn::Error::new_spanned(
+            &item_fn.sig.inputs,
+            format!("#[{outer_name}] requires a function taking one `&[CoreIrValue]` argument"),
+        ));
+    }
+    if matches!(item_fn.sig.output, ReturnType::Default) {
+        return Err(syn::Error::new_spanned(
+            &item_fn.sig,
+            format!(
+                "#[{outer_name}] requires a function returning `Result<Vec<CoreIrValue>, CoreIrError>`"
+            ),
+        ));
+    }
+
+    let arg_ty = match item_fn.sig.inputs.first().expect("checked len == 1") {
+        syn::FnArg::Typed(pat_type) => {
+            if matches!(pat_type.ty.as_ref(), Type::ImplTrait(_)) {
+                return Err(syn::Error::new_spanned(
+                    &pat_type.ty,
+                    format!(
+                        "#[{outer_name}] argument type must be a concrete `&[CoreIrValue]` slice, not `impl Trait`"
+                    ),
+                ));
+            }
+            (*pat_type.ty).clone()
+        }
+        syn::FnArg::Receiver(receiver) => {
+            return Err(syn::Error::new_spanned(
+                receiver,
+                format!("#[{outer_name}] cannot be applied to a method with a `self` receiver"),
+            ));
+        }
+    };
+
+    // Collect stacked JAX transformation attributes in top-to-bottom order
+    // (outermost first, innermost last), preserving non-transform attributes.
+    let mut transforms = vec![TransformSpec {
+        kind: outer_kind,
+        options: outer_options,
+    }];
+    let mut retained_attrs = Vec::new();
+    for attr in item_fn.attrs.drain(..) {
+        if let Some(stacked_kind) = recognize_transform_attr(&attr) {
+            transforms.push(parse_stacked_transform_attr(stacked_kind, &attr)?);
+        } else {
+            retained_attrs.push(attr);
+        }
+    }
+
+    let vis = &item_fn.vis;
+    let block = &item_fn.block;
+
+    let mut inner_sig = item_fn.sig.clone();
+    inner_sig.ident = format_ident!("__jax_inner");
+
+    let mut outer_sig = item_fn.sig.clone();
+    if let Some(syn::FnArg::Typed(pat_type)) = outer_sig.inputs.first_mut() {
+        pat_type.pat = syn::parse_quote!(__jax_args);
+        pat_type.ty = Box::new(arg_ty);
+    }
+
+    let mut turbofish_args = Vec::new();
+    for param in &item_fn.sig.generics.params {
+        match param {
+            syn::GenericParam::Type(ty_param) => {
+                let ident = &ty_param.ident;
+                turbofish_args.push(quote!(#ident));
+            }
+            syn::GenericParam::Const(const_param) => {
+                let ident = &const_param.ident;
+                turbofish_args.push(quote!(#ident));
+            }
+            syn::GenericParam::Lifetime(_) => {}
+        }
+    }
+    let has_type_or_const_generics = !turbofish_args.is_empty();
+    let inner_ref = if has_type_or_const_generics {
+        quote!(__jax_inner::<#(#turbofish_args),*>)
+    } else {
+        quote!(__jax_inner)
+    };
+
+    // Fold innermost-to-outermost to preserve Python decorator order:
+    //   #[jax::jit]
+    //   #[jax::grad]
+    //   fn f(...)  ==>  ::jax::jit(::jax::grad(__jax_inner))
+    let mut composed = inner_ref;
+    for spec in transforms.iter().rev() {
+        composed = wrap_with_transform(&root, spec, composed);
+    }
+
+    let has_jit = transforms.iter().any(|spec| spec.kind == TransformKind::Jit);
+    let call_body = if has_jit && !has_type_or_const_generics {
+        quote! {
+            ::std::thread_local! {
+                static __JAX_CACHED: ::std::cell::OnceCell<::std::boxed::Box<dyn #root::JaxCallable>> =
+                    const { ::std::cell::OnceCell::new() };
+            }
+            __JAX_CACHED.with(|__jax_cell| {
+                let __jax_callable = __jax_cell.get_or_init(|| {
+                    ::std::boxed::Box::new(#composed)
+                });
+                #root::JaxCallable::call_values(__jax_callable.as_ref(), __jax_args)
+            })
+        }
+    } else {
+        quote! {
+            let __jax_callable = #composed;
+            #root::JaxCallable::call_values(&__jax_callable, __jax_args)
+        }
+    };
+
+    Ok(quote! {
+        #(#retained_attrs)*
+        #vis #outer_sig {
+            #inner_sig #block
+            #call_body
+        }
+    })
+}
+
+fn transform_attribute(kind: TransformKind, attr: TokenStream, item: TokenStream) -> TokenStream {
+    match expand_transform_attribute(kind, attr.into(), item.into(), jax_crate_path()) {
+        Ok(tokens) => tokens.into(),
+        Err(error) => error.into_compile_error().into(),
+    }
+}
+
+/// Apply `jax::jit` as a decorator attribute to a Rust function.
+#[proc_macro_attribute]
+pub fn jit(attr: TokenStream, item: TokenStream) -> TokenStream {
+    transform_attribute(TransformKind::Jit, attr, item)
+}
+
+/// Apply `jax::grad` as a decorator attribute to a Rust function.
+#[proc_macro_attribute]
+pub fn grad(attr: TokenStream, item: TokenStream) -> TokenStream {
+    transform_attribute(TransformKind::Grad, attr, item)
+}
+
+/// Apply `jax::value_and_grad` as a decorator attribute to a Rust function.
+#[proc_macro_attribute]
+pub fn value_and_grad(attr: TokenStream, item: TokenStream) -> TokenStream {
+    transform_attribute(TransformKind::ValueAndGrad, attr, item)
+}
+
+/// Apply `jax::vmap` as a decorator attribute to a Rust function.
+#[proc_macro_attribute]
+pub fn vmap(attr: TokenStream, item: TokenStream) -> TokenStream {
+    transform_attribute(TransformKind::Vmap, attr, item)
+}
+
+/// Apply `jax::remat` as a decorator attribute to a Rust function.
+#[proc_macro_attribute]
+pub fn remat(attr: TokenStream, item: TokenStream) -> TokenStream {
+    transform_attribute(TransformKind::Remat, attr, item)
+}
+
+/// Apply `jax::checkpoint` as a decorator attribute to a Rust function.
+#[proc_macro_attribute]
+pub fn checkpoint(attr: TokenStream, item: TokenStream) -> TokenStream {
+    transform_attribute(TransformKind::Checkpoint, attr, item)
+}
+
+/// Apply `jax::custom_jvp` as a decorator attribute to a Rust function.
+#[proc_macro_attribute]
+pub fn custom_jvp(attr: TokenStream, item: TokenStream) -> TokenStream {
+    transform_attribute(TransformKind::CustomJvp, attr, item)
+}
+
+/// Apply `jax::custom_vjp` as a decorator attribute to a Rust function.
+#[proc_macro_attribute]
+pub fn custom_vjp(attr: TokenStream, item: TokenStream) -> TokenStream {
+    transform_attribute(TransformKind::CustomVjp, attr, item)
+}
+
+#[cfg(test)]
+mod transform_tests {
+    use super::*;
+
+    fn expand_str(
+        kind: TransformKind,
+        attr: proc_macro2::TokenStream,
+        item: proc_macro2::TokenStream,
+    ) -> String {
+        expand_transform_attribute(kind, attr, item, quote!(::jax))
+            .expect("expected valid expansion")
+            .to_string()
+    }
+
+    fn expand_err(
+        kind: TransformKind,
+        attr: proc_macro2::TokenStream,
+        item: proc_macro2::TokenStream,
+    ) -> String {
+        expand_transform_attribute(kind, attr, item, quote!(::jax))
+            .expect_err("expected compile error")
+            .to_string()
+    }
+
+    #[test]
+    fn single_jit_uses_thread_local_cache_and_shared_core() {
+        let out = expand_str(
+            TransformKind::Jit,
+            quote!(),
+            quote! {
+                pub fn f(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+                    Ok(args.to_vec())
+                }
+            },
+        );
+        assert!(out.contains(":: std :: thread_local !"), "{out}");
+        assert!(out.contains(":: jax :: jit (__jax_inner)"), "{out}");
+        assert!(out.contains(":: jax :: JaxCallable :: call_values"), "{out}");
+    }
+
+    #[test]
+    fn stacked_jit_over_grad_preserves_python_decorator_order() {
+        let out = expand_str(
+            TransformKind::Jit,
+            quote!(),
+            quote! {
+                #[jax::grad]
+                fn f(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+                    Ok(args.to_vec())
+                }
+            },
+        );
+        assert!(
+            out.contains(":: jax :: jit (:: jax :: grad (__jax_inner))"),
+            "expected jit(grad(f)), got: {out}"
+        );
+        assert!(!out.contains("# [jax :: grad]"), "stacked attr should be consumed: {out}");
+    }
+
+    #[test]
+    fn stacked_three_decorators_and_options_compose_innermost_first() {
+        let out = expand_str(
+            TransformKind::Jit,
+            quote!(module_name = "m"),
+            quote! {
+                #[allow(dead_code)]
+                #[jax::vmap(in_axes = 0)]
+                #[grad(argnums = 1)]
+                fn f(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+                    Ok(args.to_vec())
+                }
+            },
+        );
+        assert!(out.contains("# [allow (dead_code)]"), "{out}");
+        assert!(
+            out.contains(":: jax :: jit_with_options (:: jax :: vmap_with_options (:: jax :: grad_with_options (__jax_inner , :: jax :: GradOptions :: default () . with_argnum (1)) , :: jax :: VmapOptions :: default () . with_in_axes ([:: core :: option :: Option :: Some (0)])) , :: jax :: JitOptions :: default () . with_module_name (\"m\"))"),
+            "{out}"
+        );
+    }
+
+    #[test]
+    fn stacked_grad_over_grad_and_non_jit_avoids_thread_local_box() {
+        let out = expand_str(
+            TransformKind::Grad,
+            quote!(),
+            quote! {
+                #[jax::grad]
+                fn d2f(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+                    Ok(args.to_vec())
+                }
+            },
+        );
+        assert!(
+            out.contains(":: jax :: grad (:: jax :: grad (__jax_inner))"),
+            "{out}"
+        );
+        assert!(!out.contains("thread_local"), "{out}");
+    }
+
+    #[test]
+    fn all_eight_transform_options_expand_to_shared_core() {
+        let sample = quote! {
+            fn f(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+                Ok(args.to_vec())
+            }
+        };
+
+        let vag = expand_str(
+            TransformKind::ValueAndGrad,
+            quote!(argnums = (0, 1), has_aux = true, holomorphic = false, allow_int = true),
+            sample.clone(),
+        );
+        assert!(
+            vag.contains(":: jax :: value_and_grad_with_options (__jax_inner , :: jax :: GradOptions :: default () . with_argnums ([0 , 1]) . with_has_aux (true) . with_holomorphic (false) . with_allow_int (true))"),
+            "{vag}"
+        );
+
+        let vmap_neg = expand_str(
+            TransformKind::Vmap,
+            quote!(in_axes = -1, out_axes = [Some(0)], axis_name = "batch", axis_size = 4),
+            sample.clone(),
+        );
+        assert!(
+            vmap_neg.contains(". with_in_axes ([:: core :: option :: Option :: Some (- 1)])"),
+            "{vmap_neg}"
+        );
+        assert!(vmap_neg.contains(". with_axis_name (\"batch\")"), "{vmap_neg}");
+        assert!(vmap_neg.contains(". with_axis_size (4)"), "{vmap_neg}");
+
+        let remat = expand_str(
+            TransformKind::Remat,
+            quote!(prevent_cse = false),
+            sample.clone(),
+        );
+        assert!(
+            remat.contains(":: jax :: remat_with_options (__jax_inner , :: jax :: RematOptions :: default () . with_prevent_cse (false))"),
+            "{remat}"
+        );
+
+        let ckpt = expand_str(TransformKind::Checkpoint, quote!(), sample.clone());
+        assert!(ckpt.contains(":: jax :: checkpoint (__jax_inner)"), "{ckpt}");
+
+        let cjvp = expand_str(
+            TransformKind::CustomJvp,
+            quote!(nondiff_argnums = (0,), jvp = my_jvp, symbolic_zeros = true),
+            sample.clone(),
+        );
+        assert!(
+            cjvp.contains(":: jax :: custom_jvp (__jax_inner) . with_nondiff_argnums (:: std :: vec ! [0 ,]) . defjvp_with_symbolic_zeros (my_jvp , true)"),
+            "{cjvp}"
+        );
+
+        let cvjp = expand_str(
+            TransformKind::CustomVjp,
+            quote!(nondiff_argnums = [1], fwd = my_fwd, bwd = my_bwd),
+            sample,
+        );
+        assert!(
+            cvjp.contains(":: jax :: custom_vjp (__jax_inner) . with_nondiff_argnums (:: core :: convert :: Into :: < :: std :: vec :: Vec < usize >> :: into ([1])) . defvjp (my_fwd , my_bwd)"),
+            "{cvjp}"
+        );
+    }
+
+    #[test]
+    fn lifetime_and_const_generic_functions_expand_cleanly() {
+        let with_lifetime = expand_str(
+            TransformKind::Jit,
+            quote!(),
+            quote! {
+                fn f<'a>(args: &'a [CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+                    Ok(args.to_vec())
+                }
+            },
+        );
+        assert!(with_lifetime.contains(":: std :: thread_local !"), "{with_lifetime}");
+        assert!(with_lifetime.contains(":: jax :: jit (__jax_inner)"), "{with_lifetime}");
+
+        let with_const_generic = expand_str(
+            TransformKind::Jit,
+            quote!(),
+            quote! {
+                fn f<const N: usize>(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+                    let _ = N;
+                    Ok(args.to_vec())
+                }
+            },
+        );
+        assert!(!with_const_generic.contains("thread_local"), "{with_const_generic}");
+        assert!(
+            with_const_generic.contains(":: jax :: jit (__jax_inner :: < N >)"),
+            "{with_const_generic}"
+        );
+    }
+
+    #[test]
+    fn invalid_syntax_and_signatures_emit_clear_diagnostics() {
+        let valid_fn = quote! {
+            fn f(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+                Ok(args.to_vec())
+            }
+        };
+
+        assert!(
+            expand_err(TransformKind::Jit, quote!(bogus = 1), valid_fn.clone())
+                .contains("unknown `jit` option `bogus`")
+        );
+        assert!(
+            expand_err(
+                TransformKind::Jit,
+                quote!(module_name = "a", module_name = "b"),
+                valid_fn.clone()
+            )
+            .contains("duplicate `jit` option `module_name`")
+        );
+        assert!(
+            expand_err(
+                TransformKind::Grad,
+                quote!(options = opts, argnum = 0),
+                valid_fn.clone()
+            )
+            .contains("cannot combine `options` with individual `grad` option keys")
+        );
+        assert!(
+            expand_err(
+                TransformKind::Grad,
+                quote!(argnum = 0, argnums = [0]),
+                valid_fn.clone()
+            )
+            .contains("cannot specify both `argnum` and `argnums`")
+        );
+        assert!(
+            expand_err(
+                TransformKind::CustomJvp,
+                quote!(symbolic_zeros = true),
+                valid_fn.clone()
+            )
+            .contains("requires `jvp = ...`")
+        );
+        assert!(
+            expand_err(TransformKind::CustomVjp, quote!(fwd = f), valid_fn.clone())
+                .contains("requires both `fwd` and `bwd`")
+        );
+        assert!(
+            expand_err(TransformKind::Jit, quote!(), quote!(struct NotAFn;))
+                .contains("can only be applied to a function")
+        );
+        assert!(
+            expand_err(
+                TransformKind::Jit,
+                quote!(),
+                quote!(async fn f(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> { Ok(vec![]) })
+            )
+            .contains("safe, synchronous Rust function")
+        );
+        assert!(
+            expand_err(
+                TransformKind::Grad,
+                quote!(),
+                quote!(fn f() -> Result<Vec<CoreIrValue>, CoreIrError> { Ok(vec![]) })
+            )
+            .contains("taking one `&[CoreIrValue]` argument")
+        );
+        assert!(
+            expand_err(
+                TransformKind::Vmap,
+                quote!(),
+                quote!(fn f(args: &[CoreIrValue]) {})
+            )
+            .contains("returning `Result<Vec<CoreIrValue>, CoreIrError>`")
+        );
+        assert!(
+            expand_err(
+                TransformKind::Jit,
+                quote!(),
+                quote! {
+                    #[jax::grad(unknown_inner = 1)]
+                    fn f(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+                        Ok(args.to_vec())
+                    }
+                }
+            )
+            .contains("unknown `grad` option `unknown_inner`")
+        );
+        assert!(
+            expand_err(
+                TransformKind::Jit,
+                quote!(),
+                quote! {
+                    #[jax::grad = 1]
+                    fn f(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+                        Ok(args.to_vec())
+                    }
+                }
+            )
+            .contains("does not accept `= value` syntax")
+        );
+    }
+}
