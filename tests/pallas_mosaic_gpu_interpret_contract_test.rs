@@ -213,3 +213,37 @@ fn gpu_logging_and_thread_descriptors_match_source() {
     assert!(info.format("trace", Some("event")).contains("event -- trace"));
     assert_eq!(Device::new(4).to_string(), "Device(4)");
 }
+
+#[test]
+fn gpu_distributed_interpret_modes_preserve_validation_and_race_contracts() {
+    let mut params = InterpretGPUParams::default();
+    params.shared.detect_races = true;
+    params.shared.num_cores_or_threads = 2;
+    assert!(params.validate().is_ok());
+    assert_eq!(params.num_tma_threads_per_device, 5);
+
+    params.shared.vector_clock_size = Some(8);
+    let error = source_error(params.validate().unwrap_err());
+    assert!(error.message().contains("vector_clock_size"));
+
+    assert!(validate_transforms(&[GpuTransform::Indexer { dynamic: false }]).is_ok());
+    assert!(source_error(
+        validate_transforms(&[GpuTransform::Unsupported("peer".to_owned())]).unwrap_err()
+    )
+    .message()
+    .contains("Unsupported transform: peer"));
+    assert!(source_error(
+        validate_tma_destination(&[GpuTransform::Transpose]).unwrap_err()
+    )
+    .message()
+    .contains("Transposed TMA destination not supported"));
+
+    let state = GPURaceDetectionState::new(OnRace::Warn);
+    state.tag_ref_union_member("writer", "union", 0);
+    state.tag_ref_union_member("reader", "union", 1);
+    let mut first = NpVectorClock::new(2);
+    first.inc(0).unwrap();
+    assert!(state.check_write("writer", &first, "writer", None).is_ok());
+    assert!(state.check_read("reader", &first, "reader", None).is_ok());
+    assert!(state.races_found());
+}
