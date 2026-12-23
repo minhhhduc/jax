@@ -613,3 +613,7 @@ path = "tests/jax2tf_test_support_contract_batch_test.rs"
 [[test]]
 name = "jax2tf_main_contract_batch_test"
 path = "tests/jax2tf_main_contract_batch_test.rs"
+
+[[test]]
+name = "jax2tf_shape_sharding_primitives_contract_batch_test"
+path = "tests/jax2tf_shape_sharding_primitives_contract_batch_test.rs"
