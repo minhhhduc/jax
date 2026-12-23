@@ -589,3 +589,7 @@ path = "tests/canonical_opaque_contract_batch_test.rs"
 [[test]]
 name = "jax2tf_core_contract_batch_test"
 path = "tests/jax2tf_core_contract_batch_test.rs"
+
+[[test]]
+name = "jax2tf_examples_contract_batch_test"
+path = "tests/jax2tf_examples_contract_batch_test.rs"
