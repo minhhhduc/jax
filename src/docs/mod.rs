@@ -19,3 +19,4 @@ pub mod docs_401;
 pub mod docs_501;
 pub mod docs_notebooks;
 pub mod docs_debugging;
+pub mod docs_fences_frontend;
