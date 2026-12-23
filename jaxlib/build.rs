@@ -218,8 +218,4 @@ fn main() {
         "cargo:rustc-env=JAXLIB_CONFIG_LIBRARY={}",
         library.display()
     );
-    println!(
-        "cargo:warning=using Python-free native config/cache ABI at {}",
-        library.display()
-    );
 }
