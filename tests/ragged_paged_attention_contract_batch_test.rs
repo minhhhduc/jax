@@ -1,8 +1,8 @@
 use jax::_src::dtypes::DType;
 use jax::experimental::pallas::ops::tpu::ragged_paged_attention::{
     kernel::{
-        build_ragged_attention_contract, get_dtype_packing, get_min_heads_per_blk,
-        MultiPageAsyncCopyDescriptor,
+        build_ragged_attention_contract, dynamic_validate_inputs, get_dtype_packing,
+        get_min_heads_per_blk, MultiPageAsyncCopyDescriptor,
     },
     tuned_block_sizes::{
         get_device_name, get_min_page_size_default, get_tpu_version, next_power_of_2,
@@ -61,4 +61,34 @@ fn ragged_tuning_device_contracts_match_source() {
     assert_eq!(next_power_of_2(17).unwrap(), 32);
     assert!(next_power_of_2(0).is_err());
     assert_eq!(get_min_page_size_default(1024).unwrap(), 64);
+}
+
+#[test]
+fn ragged_runtime_and_option_validation_match_source() {
+    assert!(dynamic_validate_inputs(16, 4, 2, 2, &[5, 8], &[0, 5, 13], 2).is_ok());
+    assert!(dynamic_validate_inputs(16, 4, 2, 2, &[3, 3], &[0, 4, 7], 2).is_err());
+    assert!(dynamic_validate_inputs(8, 4, 2, 1, &[8, 8], &[0, 4, 8], 2).is_err());
+
+    let build = |sliding_window, soft_cap| {
+        build_ragged_attention_contract(
+            (64, 8, 64),
+            (16, 16, 4, 64),
+            &[4],
+            DType::Int32,
+            (4, 8),
+            DType::Int32,
+            &[5],
+            DType::Int32,
+            &[1],
+            DType::Bfloat16,
+            DType::Bfloat16,
+            sliding_window,
+            soft_cap,
+            Some(4),
+            Some(8),
+            Some(1024),
+        )
+    };
+    assert!(build(Some(0), None).is_err());
+    assert!(build(None, Some(0.0)).is_err());
 }
