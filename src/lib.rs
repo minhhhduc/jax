@@ -73,6 +73,8 @@ pub use _src::api::{
     value_and_grad, value_and_grad_with_options, vjp, vmap, vmap_with_options,
 };
 pub use _src::array::Array;
+pub use _src::core_ops::{JaxExpr, JaxValue, jax_val};
+pub use jax_macros::{checkpoint, custom_jvp, custom_vjp, grad, jit, remat, value_and_grad, vmap};
 
 /// Names exported by the baseline `jax` package facade.
 pub const JAX_PUBLIC_EXPORTS: &[&str] = &[
