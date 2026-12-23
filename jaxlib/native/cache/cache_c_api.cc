@@ -28,13 +28,13 @@ void SetError(const char* message) { g_last_error = message == nullptr ? "" : me
 void SetError(const std::exception& error) { g_last_error = error.what(); }
 
 jax::cache::ObjectKeyView ConvertKey(const JaxCacheKeyView& key) {
-  return {.context = key.context,
-          .kwnames = key.kwnames,
-          .kwnames_len = key.kwnames_len,
-          .args = key.args,
-          .args_len = key.args_len,
-          .treedef = key.treedef,
-          .has_treedef = key.has_treedef != 0};
+  return jax::cache::ObjectKeyView{key.context,
+                                   key.kwnames,
+                                   key.kwnames_len,
+                                   key.args,
+                                   key.args_len,
+                                   key.treedef,
+                                   key.has_treedef != 0 ? 1 : 0};
 }
 
 struct WeakHandle {

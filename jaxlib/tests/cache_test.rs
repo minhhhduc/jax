@@ -320,14 +320,14 @@ fn structured_key_equality_checks_treedef_before_context() {
         Some(jaxlib::cache::CacheObject::new(b"tree-b".to_vec())),
     );
     assert!(cache.lookup_structured(&second).unwrap().is_none());
-    assert_eq!(
-        &*events.lock().unwrap(),
-        &[
-            "hash".to_owned(),
-            "equal:tree-a:tree-b".to_owned(),
-            "equal:tree-a:tree-b".to_owned(),
-        ]
-    );
+    let recorded = events.lock().unwrap();
+    assert_eq!(recorded.first().map(String::as_str), Some("hash"));
+    // GroupSse2 (kWidth=16) probes mirrored slot 0/8 twice when capacity=8;
+    // GroupScalar/GroupNeon (kWidth=8) probes it once. Either way only treedef
+    // equality may run before short-circuiting ahead of context/args.
+    let expected_comparisons = if cfg!(target_arch = "x86_64") { 2 } else { 1 };
+    assert_eq!(recorded.len(), 1 + expected_comparisons);
+    assert!(recorded[1..].iter().all(|event| event == "equal:tree-a:tree-b"));
 }
 
 #[test]
