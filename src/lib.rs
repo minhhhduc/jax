@@ -30,6 +30,7 @@ pub mod lib {
     use crate::_src::core::CoreIrError;
 
     /// Source `jax.lib.__version__`.
+    #[allow(non_upper_case_globals)]
     pub const __version__: &str = crate::version::VERSION;
 
     pub const LIB_PUBLIC_EXPORTS: &[&str] = &["__version__"];

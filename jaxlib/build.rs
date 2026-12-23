@@ -120,6 +120,31 @@ fn main() {
         }
     }
     println!("cargo:rerun-if-env-changed=CXX");
+    println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
+    println!("cargo:rerun-if-env-changed=RUSTFLAGS");
+    println!("cargo:rerun-if-env-changed=CXXFLAGS");
+    println!(
+        "cargo:rustc-check-cfg=cfg(jax_sanitizer, values(\"address\", \"memory\", \"thread\"))"
+    );
+    let sanitizer_flags = [
+        env::var("CARGO_ENCODED_RUSTFLAGS").unwrap_or_default(),
+        env::var("RUSTFLAGS").unwrap_or_default(),
+        env::var("CXXFLAGS").unwrap_or_default(),
+    ]
+    .join(" ");
+    for name in ["address", "memory", "thread"] {
+        let enabled = sanitizer_flags
+            .split(|c: char| c.is_ascii_whitespace() || c == '\x1f')
+            .any(|arg| {
+                arg.strip_prefix("-Zsanitizer=")
+                    .or_else(|| arg.strip_prefix("sanitizer="))
+                    .or_else(|| arg.strip_prefix("-fsanitize="))
+                    .is_some_and(|vals| vals.split(',').any(|v| v == name))
+            });
+        if enabled {
+            println!("cargo:rustc-cfg=jax_sanitizer=\"{name}\"");
+        }
+    }
 
     let compiler = env::var_os("CXX").unwrap_or_else(|| {
         OsString::from(

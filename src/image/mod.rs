@@ -81,11 +81,13 @@ pub fn resize_1d_with_options(
         method
     };
     if method == ResizeMethod::Nearest {
-        return Ok(resample_1d(input, out_len, |i| {
-            let scale = input.len() as f64 / out_len as f64;
-            let position = ((i as f64 + 0.5) * scale).floor();
-            input[(position as usize).min(input.len() - 1)]
-        }));
+        let scale = input.len() as f64 / out_len as f64;
+        return Ok((0..out_len)
+            .map(|i| {
+                let position = ((i as f64 + 0.5) * scale).floor();
+                input[(position as usize).min(input.len() - 1)]
+            })
+            .collect());
     }
     let scale = input.len() as f64 / out_len as f64;
     if method == ResizeMethod::Area {
@@ -203,13 +205,6 @@ pub fn scale_and_translate_1d(
             if weight_sum == 0.0 { 0.0 } else { total / weight_sum }
         })
         .collect())
-}
-
-fn resample_1d<F>(input: &[f64], out_len: usize, sample: F) -> Vec<f64>
-where
-    F: Fn(usize) -> f64,
-{
-    (0..out_len).map(sample).collect()
 }
 
 fn sinc(x: f64) -> f64 {

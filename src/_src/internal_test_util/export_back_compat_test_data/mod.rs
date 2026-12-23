@@ -37,10 +37,15 @@ pub mod rocm_svd_hipsolver_gesvd;
 pub mod rocm_threefry2x32;
 pub mod rocm_tridiagonal_hipsolver_sytrd;
 pub mod pallas;
+#[allow(non_snake_case)]
 pub mod tpu_ApproxTopK;
+#[allow(non_snake_case)]
 pub mod tpu_Eigh;
+#[allow(non_snake_case)]
 pub mod tpu_Lu;
+#[allow(non_snake_case)]
 pub mod tpu_Qr;
+#[allow(non_snake_case)]
 pub mod tpu_Sharding;
 pub mod stablehlo_dynamic_approx_top_k;
 pub mod stablehlo_dynamic_rng_bit_generator;

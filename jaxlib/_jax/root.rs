@@ -2177,13 +2177,13 @@ pub fn pprof_profile_to_json(_profile: &[u8]) -> ContractResult<String> {
     unsupported("jaxlib._jax.pprof_profile_to_json")
 }
 pub fn is_asan() -> bool {
-    false
+    cfg!(jax_sanitizer = "address")
 }
 pub fn is_msan() -> bool {
-    false
+    cfg!(jax_sanitizer = "memory")
 }
 pub fn is_tsan() -> bool {
-    false
+    cfg!(jax_sanitizer = "thread")
 }
 pub fn is_sanitized() -> bool {
     is_asan() || is_msan() || is_tsan()

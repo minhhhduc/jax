@@ -3,9 +3,11 @@ use std::collections::BTreeMap;
 use jax::_src::test_util::{
     _dims_of_shape, _get_device_tags, BufferDonationTestCase, JaxTestCase, MeshSpec, PromotionMode,
     ScalarShape, ShapeSpec, TestUtilError, complex_plane_sample, create_mesh, dtypes,
-    format_shape_dtype_string, join_tolerance, normalize_tolerance, num_float_bits,
-    is_sequence, parameterized_filterable, parse_version, rand_uniform, sanitize_test_name,
-    strict_promotion_if_dtypes_match, to_default_dtype, with_mesh, with_jax_dtype_defaults,
+    format_shape_dtype_string, is_asan, is_cuda_compute_capability_at_least,
+    is_cuda_compute_capability_equal, is_msan, is_sanitized, is_sequence, is_tsan, join_tolerance,
+    normalize_tolerance, num_float_bits, parameterized_filterable, parse_version, rand_uniform,
+    sanitize_test_name, strict_promotion_if_dtypes_match, to_default_dtype,
+    with_jax_dtype_defaults, with_mesh,
 };
 
 #[test]
@@ -90,4 +92,43 @@ fn test_util_dtype_defaults_and_tolerance_contracts_match_source() {
     let first = normalize_tolerance(Some(1e-6), None);
     let second = normalize_tolerance(Some(1e-5), None);
     assert_eq!(join_tolerance(&first, &second)["float32"], 1e-5);
+}
+
+#[test]
+fn test_util_cuda_capability_compares_numerically_and_sanitizers_delegate() {
+    struct EnvRestore(&'static str, Option<String>);
+    impl Drop for EnvRestore {
+        fn drop(&mut self) {
+            unsafe {
+                match &self.1 {
+                    Some(v) => std::env::set_var(self.0, v),
+                    None => std::env::remove_var(self.0),
+                }
+            }
+        }
+    }
+
+    let _platform = EnvRestore("JAX_PLATFORM_VERSION", std::env::var("JAX_PLATFORM_VERSION").ok());
+    let _cap = EnvRestore(
+        "CUDA_COMPUTE_CAPABILITY",
+        std::env::var("CUDA_COMPUTE_CAPABILITY").ok(),
+    );
+    unsafe {
+        std::env::set_var("JAX_PLATFORM_VERSION", "cuda");
+        std::env::set_var("CUDA_COMPUTE_CAPABILITY", "9.0");
+    }
+    assert!(!is_cuda_compute_capability_at_least("10.0"));
+    assert!(is_cuda_compute_capability_at_least("9.0"));
+    assert!(is_cuda_compute_capability_at_least("8.9"));
+    assert!(is_cuda_compute_capability_equal("9.0"));
+    assert!(!is_cuda_compute_capability_equal("10.0"));
+
+    unsafe {
+        std::env::set_var("CUDA_COMPUTE_CAPABILITY", "10.0");
+    }
+    assert!(is_cuda_compute_capability_at_least("9.0"));
+    assert!(is_cuda_compute_capability_at_least("10.0"));
+    assert!(!is_cuda_compute_capability_at_least("10.1"));
+
+    assert_eq!(is_sanitized(), is_asan() || is_msan() || is_tsan());
 }
