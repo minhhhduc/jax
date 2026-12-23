@@ -9,6 +9,11 @@ pub mod cross_compilation_check;
 pub mod jax2tf_limitations;
 pub mod jax_primitives_coverage_test;
 pub mod multiprocess;
+pub mod control_flow_ops_test;
+pub mod model_harness;
+pub mod models_test_main;
+pub mod savedmodel_test;
+pub mod tf_test_util;
 
 pub const TEST_MODULES: &[&str] = &["flax_models"];
 
