@@ -557,3 +557,7 @@ path = "tests/docs_401_contract_batch_test.rs"
 [[test]]
 name = "docs_501_contract_batch_test"
 path = "tests/docs_501_contract_batch_test.rs"
+
+[[test]]
+name = "docs_notebooks_directory_contract_batch_test"
+path = "tests/docs_notebooks_directory_contract_batch_test.rs"

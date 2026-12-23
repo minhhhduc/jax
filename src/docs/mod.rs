@@ -17,3 +17,4 @@ pub mod docs_101;
 pub mod docs_301;
 pub mod docs_401;
 pub mod docs_501;
+pub mod docs_notebooks;
