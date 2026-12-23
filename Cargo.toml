@@ -565,3 +565,7 @@ path = "tests/docs_notebooks_directory_contract_batch_test.rs"
 [[test]]
 name = "docs_debugging_directory_contract_batch_test"
 path = "tests/docs_debugging_directory_contract_batch_test.rs"
+
+[[test]]
+name = "docs_fences_frontend_contract_batch_test"
+path = "tests/docs_fences_frontend_contract_batch_test.rs"
