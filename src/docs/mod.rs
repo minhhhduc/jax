@@ -1,6 +1,7 @@
 //! Rust mappings for upstream `jax/docs` executable sources.
 
 pub mod _static;
+pub mod canonical_opaque;
 #[allow(non_snake_case)]
 pub mod cloud_tpu_colabs_JAX_NeurIPS_2020_demo;
 #[allow(non_snake_case)]

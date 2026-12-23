@@ -581,3 +581,7 @@ path = "tests/jax_example_libraries_docs_contract_batch_test.rs"
 [[test]]
 name = "remaining_notebooks_contract_batch_test"
 path = "tests/remaining_notebooks_contract_batch_test.rs"
+
+[[test]]
+name = "canonical_opaque_contract_batch_test"
+path = "tests/canonical_opaque_contract_batch_test.rs"
