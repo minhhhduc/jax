@@ -14,6 +14,17 @@ fn overlap_guard_restores_previous_state() {
 }
 
 #[test]
+fn overlap_guard_nests_and_restores_each_previous_value() {
+    let _outer = with_overlap(true);
+    assert!(is_overlap_enabled());
+    {
+        let _inner = with_overlap(false);
+        assert!(!is_overlap_enabled());
+    }
+    assert!(is_overlap_enabled());
+}
+
+#[test]
 fn program_order_contract_validates_options() {
     let options = program_order_options(true, (false, false), vec![]).unwrap();
     assert!(options.enforce);
