@@ -11,6 +11,7 @@ pub mod core;
 pub mod custom_batching;
 pub mod custom_derivatives;
 pub mod debug;
+pub mod docs;
 pub mod distributed;
 pub mod dlpack;
 pub mod dtypes;
