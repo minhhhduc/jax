@@ -4,9 +4,10 @@ use jax::experimental::pallas::ops::tpu::paged_attention::{
         build_paged_attention_contract, MegacoreMode, MultiPageAsyncCopyDescriptor,
     },
     quantization_utils::{
-        quantize_to_int8, validate_quantized_tensor_contract, QuantizedTensor,
+        get_quantization_scales, quantize_to_int8, unquantize_from_int8,
+        validate_quantized_tensor_contract, QuantizedTensor,
     },
-    util::validate_grouped_query_attention_contract,
+    util::{grouped_query_attention_reference, validate_grouped_query_attention_contract},
 };
 
 #[test]
@@ -83,4 +84,30 @@ fn paged_attention_quantization_and_util_contracts() {
         false,
     )
     .is_err());
+}
+
+#[test]
+fn paged_reference_and_quantization_roundtrip_match_source_contracts() {
+    let output = grouped_query_attention_reference(
+        &[1.2],
+        &[0.1, 0.2, 0.3, 0.4],
+        &[4.0, 3.0, 2.0, 1.0],
+        &[2],
+        1,
+        1,
+        1,
+        4,
+        1,
+        None,
+    )
+    .unwrap();
+    assert!((output[0] - 3.47).abs() < 0.01);
+
+    let values = [0.0, 1.0, -1.0, 2.0];
+    assert_eq!(get_quantization_scales(&values, 2).unwrap(), vec![1.0, 2.0]);
+    let quantized = quantize_to_int8(&values, &[2, 2]).unwrap();
+    let restored = unquantize_from_int8(&quantized).unwrap();
+    assert_eq!(restored.len(), values.len());
+    assert!((restored[1] - 1.0).abs() < 0.02);
+    assert!((restored[3] - 2.0).abs() < 0.02);
 }
