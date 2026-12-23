@@ -135,3 +135,89 @@ pub fn tuple_type(types: impl IntoIterator<Item = impl Into<String>>) -> TupleTy
 pub fn get_tuple_element(tuple: &HiTuple, index: usize) -> Result<&str, CoreIrError> {
     tuple.elements.get(index).map(String::as_str).ok_or_else(|| value_error(format!("tuple index {index} is out of bounds")))
 }
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct DerivativeRuleContract {
+    pub name: String,
+    pub input_count: usize,
+    pub has_vjp: bool,
+    pub has_jvp: bool,
+    pub has_batch: bool,
+    pub residual_count: usize,
+}
+
+impl DerivativeRuleContract {
+    pub fn new(
+        name: impl Into<String>,
+        input_count: usize,
+        has_vjp: bool,
+        has_jvp: bool,
+        has_batch: bool,
+        residual_count: usize,
+    ) -> Result<Self, CoreIrError> {
+        if input_count == 0 || (!has_vjp && !has_jvp && !has_batch) {
+            return Err(value_error("Hijax derivative rule must declare inputs and a transform rule"));
+        }
+        Ok(Self { name: name.into(), input_count, has_vjp, has_jvp, has_batch, residual_count })
+    }
+}
+
+pub fn sin_times_y(x: f64, y: f64) -> f64 {
+    x.sin() * y
+}
+
+pub fn sin_times_y_jvp(x: f64, y: f64, x_dot: f64, y_dot: f64) -> f64 {
+    x.cos() * x_dot * y + x.sin() * y_dot
+}
+
+pub fn sin_times_y_vjp(x: f64, y: f64, cotangent: f64) -> (f64, f64) {
+    (x.cos() * cotangent * y, x.sin() * cotangent)
+}
+
+pub fn stable_log1pexp(x: f64) -> f64 {
+    x.max(0.0) + (-x.abs()).exp().ln_1p()
+}
+
+pub fn stable_log1pexp_derivative(x: f64) -> f64 {
+    if x >= 0.0 {
+        1.0 / (1.0 + (-x).exp())
+    } else {
+        x.exp() / (1.0 + x.exp())
+    }
+}
+
+pub fn positive_function_derivative(x: f64) -> Result<f64, CoreIrError> {
+    if x < 0.0 {
+        return Err(value_error("positive-domain derivative received a negative value"));
+    }
+    let root = x.sqrt();
+    Ok((root + 2.0) / (2.0 * (root + 1.0).powi(2)))
+}
+
+pub fn clip_gradient(gradient: f64, lower: f64, upper: f64) -> Result<f64, CoreIrError> {
+    if lower > upper {
+        return Err(value_error("clip_gradient lower bound must not exceed upper bound"));
+    }
+    Ok(gradient.clamp(lower, upper))
+}
+
+pub fn fixed_point<F>(function: F, parameter: f64, mut guess: f64, max_steps: usize) -> Result<f64, CoreIrError>
+where
+    F: Fn(f64, f64) -> f64,
+{
+    for _ in 0..max_steps {
+        let next = function(parameter, guess);
+        if (guess - next).abs() <= 1e-6 {
+            return Ok(next);
+        }
+        guess = next;
+    }
+    Err(value_error("fixed_point did not converge"))
+}
+
+pub fn newton_sqrt(value: f64) -> Result<f64, CoreIrError> {
+    if value <= 0.0 {
+        return Err(value_error("newton_sqrt requires a positive value"));
+    }
+    fixed_point(|a, x| 0.5 * (x + a / x), value, value, 64)
+}
