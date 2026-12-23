@@ -65,6 +65,13 @@ fn test_loader_matches_source_search_and_exclusion_contracts() {
 fn multiprocess_options_and_tpu_descriptors_match_source() {
     let options = MultiprocessTestOptions { num_processes: Some(2), worker_id: 1, ..Default::default() };
     options.validate().unwrap();
+    assert_eq!(
+        MultiprocessTestOptions { num_processes: Some(0), ..Default::default() }
+            .validate()
+            .unwrap_err()
+            .message,
+        "num_processes must be set and greater than 0"
+    );
     assert_eq!(get_tpu_bounds(Some(TpuVersion::tpu8t), 2, 1).unwrap(), ("1,2,1".into(), "1,1,1".into()));
     assert_eq!(get_tpu_bounds(Some(TpuVersion::tpu8i), 4, 2).unwrap(), ("2,1,1".into(), "2,1,1".into()));
     assert!(get_tpu_bounds(None, 4, 3).is_err());

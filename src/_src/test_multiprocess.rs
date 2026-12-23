@@ -84,7 +84,7 @@ impl MultiprocessTestOptions {
         if self.num_processes == Some(0) {
             return Err(SourceError::new(
                 SourceErrorClass::ValueError,
-                "num_processes must be positive",
+                "num_processes must be set and greater than 0",
             ));
         }
         if self.worker_id < -1 {
