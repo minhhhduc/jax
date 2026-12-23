@@ -509,3 +509,7 @@ path = "tests/docs_notebook_foundations_contract_batch_test.rs"
 [[test]]
 name = "autodidax_notebook_contract_batch_test"
 path = "tests/autodidax_notebook_contract_batch_test.rs"
+
+[[test]]
+name = "cloud_tpu_notebooks_contract_batch_test"
+path = "tests/cloud_tpu_notebooks_contract_batch_test.rs"

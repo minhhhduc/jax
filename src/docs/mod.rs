@@ -1,5 +1,11 @@
 //! Rust mappings for upstream `jax/docs` executable sources.
 
 pub mod _static;
+#[allow(non_snake_case)]
+pub mod cloud_tpu_colabs_JAX_NeurIPS_2020_demo;
+#[allow(non_snake_case)]
+pub mod cloud_tpu_colabs_JAX_demo;
+#[allow(non_snake_case)]
+pub mod cloud_tpu_colabs_Pmap_Cookbook;
 pub mod hijax_custom_derivatives;
 pub mod hijax_types;
