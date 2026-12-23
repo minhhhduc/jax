@@ -4,9 +4,9 @@ use jax::_src::core::{CoreIrError, SourceError};
 use jax::_src::pallas::core::{BlockDim, BlockSpec};
 use jax::_src::pallas::mosaic::core::{GridDimensionSemantics, MemorySpace, MemorySpaceValue};
 use jax::_src::pallas::mosaic::pipeline::{
-    BufferCount, BufferType, GridDim, SliceIndex, filter_indices, get_block_shape, next_index, or,
-    partition_grid, prev_index, slices_differ, total_buffer_count, tuple_lt, tuples_differ,
-    window_aliases_source,
+    BufferCount, BufferType, GridDim, SliceIndex, create_blocked_slice, create_bounded_slice,
+    filter_indices, get_block_shape, next_index, or, partition_grid, prev_index, slices_differ,
+    to_window_slice, total_buffer_count, tuple_lt, tuples_differ, window_aliases_source,
 };
 
 fn source_error(error: CoreIrError) -> SourceError {
@@ -79,6 +79,42 @@ fn window_aliases_vmem_and_hbm() {
     assert!(window_aliases_source(None, &vmem).unwrap());
     assert!(!window_aliases_source(None, &hbm).unwrap());
     assert!(window_aliases_source(Some(&hbm), &vmem).unwrap());
+}
+
+#[test]
+fn dma_slice_contracts_round_and_preserve_squeezed_axes() {
+    assert_eq!(
+        create_blocked_slice(1, 8, 16, None).unwrap(),
+        jax::_src::pallas::mosaic::pipeline::DynamicSlice { start: 8, size: 8 }
+    );
+    assert_eq!(
+        create_blocked_slice(2, 8, 18, Some(8)).unwrap(),
+        jax::_src::pallas::mosaic::pipeline::DynamicSlice { start: 16, size: 8 }
+    );
+    assert!(source_error(create_blocked_slice(2, 8, 18, None).unwrap_err())
+        .message()
+        .contains("block_size must divide dim_size"));
+    assert_eq!(
+        create_bounded_slice(16, 4, 8, 18, Some(8)).unwrap(),
+        jax::_src::pallas::mosaic::pipeline::DynamicSlice { start: 16, size: 8 }
+    );
+    assert_eq!(
+        create_bounded_slice(3, 2, 4, 10, None).unwrap(),
+        jax::_src::pallas::mosaic::pipeline::DynamicSlice { start: 3, size: 2 }
+    );
+
+    let dma = [
+        jax::_src::pallas::mosaic::pipeline::DynamicSlice { start: 4, size: 8 },
+        jax::_src::pallas::mosaic::pipeline::DynamicSlice { start: 0, size: 1 },
+        jax::_src::pallas::mosaic::pipeline::DynamicSlice { start: 8, size: 2 },
+    ];
+    assert_eq!(
+        to_window_slice(&dma, &[BlockDim::Blocked(4), BlockDim::Squeezed, BlockDim::Blocked(2)]),
+        vec![
+            jax::_src::pallas::mosaic::pipeline::DynamicSlice { start: 0, size: 8 },
+            jax::_src::pallas::mosaic::pipeline::DynamicSlice { start: 0, size: 2 },
+        ]
+    );
 }
 
 #[test]

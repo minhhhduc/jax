@@ -3,7 +3,7 @@ use jax::_src::dtypes::DType;
 use jax::_src::pallas::core::{BlockDim, BlockSpec, MemorySpace};
 use jax::_src::pallas::cost_estimate::CostEstimate;
 use jax::_src::pallas::pallas_call::PallasCallOptions;
-use jax::_src::pallas::pallas_call::validate_grid_spec_exclusivity;
+use jax::_src::pallas::pallas_call::{validate_grid_spec_exclusivity, validate_mesh_grid_shape};
 use jax::_src::pallas::primitives::{load_p, program_id_p};
 use jax::_src::pallas::triton::TritonCompilerParams;
 use jax::_src::pallas::utils::{cdiv, next_power_of_2};
@@ -63,6 +63,12 @@ fn pallas_call_contract_validates_aliases_and_grid_spec_exclusivity() {
     assert!(validate_grid_spec_exclusivity(true, &[2], true, true, true).is_err());
     assert!(validate_grid_spec_exclusivity(true, &[], true, true, true).is_ok());
     assert!(validate_grid_spec_exclusivity(true, &[], false, true, true).is_err());
+    assert!(validate_grid_spec_exclusivity(true, &[], true, false, true).is_err());
+    assert!(validate_grid_spec_exclusivity(true, &[], true, true, false).is_err());
+    assert!(validate_mesh_grid_shape(&[2, 4], &[2, 4]).is_ok());
+    let error = validate_mesh_grid_shape(&[2, 4], &[4, 2]).unwrap_err();
+    assert_eq!(error.class(), jax::_src::core::SourceErrorClass::ValueError);
+    assert!(error.message().contains("does not match grid shape"));
 }
 
 #[test]
