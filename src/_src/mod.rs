@@ -56,6 +56,7 @@ pub mod gpu_info;
 pub mod hardware_utils;
 pub mod hashable_array;
 pub mod hijax;
+pub mod hijax_examples;
 pub mod host_array;
 pub mod hypothesis_test_util;
 pub mod image;
