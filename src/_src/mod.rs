@@ -11,6 +11,7 @@ pub mod abstract_arrays;
 pub mod ad_checkpoint;
 pub mod ad_util;
 pub mod autodidax;
+pub mod autodidax2_part1;
 pub mod api;
 pub mod api_util;
 pub mod array;

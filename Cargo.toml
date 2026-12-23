@@ -87,6 +87,10 @@ name = "autodidax_docs_contract_batch_test"
 path = "tests/autodidax_docs_contract_batch_test.rs"
 
 [[test]]
+name = "autodidax2_part1_contract_batch_test"
+path = "tests/autodidax2_part1_contract_batch_test.rs"
+
+[[test]]
 name = "shard_map_notebook_contract_batch_test"
 path = "tests/shard_map_notebook_contract_batch_test.rs"
 
