@@ -102,6 +102,7 @@ pub mod reduction_order;
 pub mod r#ref;
 pub mod scipy;
 pub mod shard_map;
+pub mod shard_map_notebook;
 pub mod sharding;
 pub mod sharding_impls;
 pub mod source_info_util;
