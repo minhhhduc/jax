@@ -1,6 +1,13 @@
 use jax::_src::dtypes::DType;
-use jax::_src::pallas::mosaic::core::MemorySpace;
-use jax::_src::pallas::mosaic::primitives::validate_memory_space_constraint;
+use jax::_src::pallas::mosaic::core::{
+    CompilerParams, CompilerParamsOverride, MemorySpace, PrefetchScalarGridSpec, SemaphoreType,
+};
+use jax::_src::pallas::mosaic::primitives::{
+    validate_async_copy_descriptor, validate_async_wait_send, validate_memory_space_constraint,
+};
+use jax::_src::pallas::primitives::{
+    canonicalize_device_id, semaphore_signal_abstract_eval, DeviceId, DeviceIdType,
+};
 use jax::experimental::pallas::ops::tpu::{
     all_gather::{all_gather_ring, get_neighbor, validate_all_gather_contract},
     example_kernel::double,
@@ -122,4 +129,54 @@ fn tpu_memory_space_contracts_match_frontend_limits() {
                 if source.class() == jax::_src::core::SourceErrorClass::NotImplementedError
         ));
     }
+}
+
+#[test]
+fn tpu_distributed_dma_contracts_match_frontend() {
+    assert!(validate_async_copy_descriptor(false, false, false).is_ok());
+    assert!(validate_async_copy_descriptor(true, true, true).is_ok());
+    assert!(validate_async_copy_descriptor(true, false, true).is_err());
+    assert!(validate_async_copy_descriptor(true, true, false).is_err());
+    assert!(validate_async_wait_send(true).is_ok());
+    let error = validate_async_wait_send(false).unwrap_err();
+    assert!(matches!(
+        error,
+        jax::_src::core::CoreIrError::Source(ref source)
+            if source.class() == jax::_src::core::SourceErrorClass::RuntimeError
+                && source.message().contains("wait_send")
+    ));
+
+    let device_id = DeviceId {
+        id_type: DeviceIdType::Mesh(vec![("x".to_owned(), 4)]),
+        id: 1,
+    };
+    assert_eq!(canonicalize_device_id(device_id.clone()).unwrap(), device_id);
+
+    let semaphore = SemaphoreType::Dma.get_array_aval().unwrap();
+    let effects = semaphore_signal_abstract_eval(
+        &semaphore,
+        &[],
+        DType::Int32,
+        &[DType::Int32],
+    )
+    .unwrap();
+    assert!(effects.contains(jax::_src::pallas::primitives::sem_effect()));
+    assert!(effects.contains(jax::_src::pallas::core::comms_effect()));
+}
+
+#[test]
+fn tpu_distributed_compiler_and_scratch_descriptors_match_frontend() {
+    let params = CompilerParams::default().replace(CompilerParamsOverride {
+        collective_id: Some(Some(13)),
+        ..CompilerParamsOverride::default()
+    });
+    assert_eq!(params.collective_id, Some(13));
+    let spec = PrefetchScalarGridSpec::new(
+        0,
+        vec![4],
+        vec![vec![1], vec![1]],
+    );
+    assert_eq!(spec.num_scalar_prefetch, 0);
+    assert_eq!(spec.grid, vec![4]);
+    assert_eq!(spec.scratch_shapes.len(), 2);
 }
