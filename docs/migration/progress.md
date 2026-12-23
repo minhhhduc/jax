@@ -2,19 +2,152 @@
 
 Baseline: JAX 0.12.1 / `f89b64d60e936e8612f15d8d5dd0c0003d5007fb`.
 
-Status snapshot: **2026-12-12**, resumed execution. Overall status: **IN PROGRESS**;
+Status snapshot: **2026-12-13**, resumed execution. Overall status: **IN PROGRESS**;
 there is no whole-project completion claim.
 
 ## Current state
 
-Latest verified canonical state (superseding the historical counts below):
-**119 deactive / 285,415 active nodes**, and **100 deactive / 355,047 active
+Current integrated source checkpoint: `bbec9417af2be452569486d9f992b62cbbcef527`.
+The workspace passes **653 tests across 72 result summaries**, strict workspace
+Clippy and formatting. All **156 hashed source paths** remained unchanged
+through verification. The isolated Rust index covers **140 Rust files**,
+495 indexed files and 9,343 nodes; bounded structural queries found zero
+cycles and excluded paths, with upstream evidence preserved. Receipt:
+`.gitnexus/rust-jax/leader-axis-macros-warning-integrated-gates-verified-20261213.json`.
+
+The canonical working graph currently has **332 deactive / 285,534 total
+nodes (0.116%)** and 311 deactive edges. The transpose helper and physical
+mesh subtrees were reopened after discovering integer-formatting error
+differences; their candidate fixes are not counted as verified completion.
+Receipt: `.degraph/mesh-physical-int-format-reopen-20261213-verified.json`.
+This ratio measures verified graph nodes, not effort or functional coverage.
+Hardware integration and independent checks of new Primitive callback and
+mesh-formatting commits are running in separate worktrees. A real CPU backend
+and the full translation remain incomplete.
+
+## Earlier checkpoint evidence
+
+Earlier integrated source checkpoint: `85436b3c9ee8a5e2479454a02ceadcc37b2ba7e5`.
+The workspace passes **643 tests across 70 result summaries**, formatting and
+strict workspace Clippy. All **153 hashed source paths** match before and
+after verification. Reviewed SourceMap generator state/error order, optional
+VLQ EOF and the shared dataclass mapping are integrated, along with the two
+mesh preference/generation helpers and their provider-order/diagnostic fixes.
+Direct PJRT client/device
+bindings, callbacks and loader leases are also integrated under the confirmed
+diagnostic-termination policy. Their Rust bindings and C fixtures are byte-identical to the
+previously reviewed `work/pjrt-native` candidate; C fixtures establish bounded
+ABI/ownership behavior, not a real CPU backend.
+Receipt:
+`.gitnexus/rust-jax/leader-workspace-mesh-json-integrated-summary-20261213.json`.
+
+The guarded Rust index contains all **137 Rust files**, 482 indexed files and
+9,233 nodes. Local MCP gates report zero cycles/excluded paths and thirty-nine
+exact helper/proc-macro contexts. GenericEffect incoming calls remain a lower
+bound across nine Effect implementations. Upstream index/reference checksums
+are preserved. Receipt:
+`.gitnexus/rust-jax/leader-mesh-json-integrated-gates-verified-20261213.json`.
+These structural checks do not establish absence of semantic findings.
+
+Reviewed JSON parser/formatter corrections, UTF-16 cross-view equality, hash
+invariants, split-axis torus orchestration and transpose are integrated. Unsplit
+torus metadata/traversal fixes and axis-size conversion remain in progress.
+Obsolete secondary Cargo outputs
+were removed: 27 directories totaling 27,563,627,598 bytes; source, refs and
+canonical evidence stores remain. See [cleanup receipt](reviews/cleanup-results-20261213.md).
+
+Further review of the earlier `d667560` snapshot found DeviceGrid axis-zero
+length, inferred reshape and exact error-boundary defects. Root reopened the
+two initial ring-function subtrees (17 nodes) to active, retaining the prime
+helper and constants. Receipt:
+`.degraph/mesh-compat-reopen-20261213-verified.json`. The provisional ten-root
+foundation request was cancelled and must not run. The compatibility fixes
+are now reviewed and integrated; any new closure requires its own frozen gate.
+
+Root then closed only eight independently verified roots: Store, EqualStore,
+`_original_func`, `pprint_bytes` and four literal v5 order tables. The exact
+35-node union excludes every affected ring function. All persisted node/edge
+states and the unchanged reference were checked against frozen prior IDs.
+Receipt: `.degraph/foundation-safe-20261213-verified.json`; scope:
+[foundation gate](reviews/foundation-safe-completion-20261213.review.md).
+
+After compatibility repair, independent reviews and the new combined gates,
+root closed only six mesh-function subtrees: the two initial ring handlers,
+v5e/v5p handlers, `_get_physical_tpu_mesh` and `_7x_create_device_mesh`.
+The 84-node union has 27 crossing edges. The controller self-test and all six
+MCP operations passed; every persisted node/edge and the immutable reference
+were verified. Receipt: `.degraph/mesh-topology-completion-20261213-verified.json`;
+scope: [mesh gate](reviews/mesh-topology-completion-20261213.review.md).
+
+Root subsequently closed only the two reviewed assignment helper subtrees,
+adding 24 nodes with six crossing edges. Both MCP mutations and the complete
+persisted node/edge verification passed, preserving the immutable reference.
+Receipt: `.degraph/mesh-assignment-completion-20261213-verified.json`;
+scope: [assignment gate](reviews/mesh-assignment-completion-20261213.review.md).
+
+Root then closed only the transpose table and helper: nine nodes and five
+crossing edges, with all persisted node/edge states and the immutable reference
+verified. Receipt: .degraph/mesh-transpose-completion-20261213-verified.json.
+
+Latest verified canonical state: **360 deactive / 285,174 active nodes** and
+**339 deactive / 354,808 active edges**, revision
+`24492c314a060e8e8feff93fb4e45fc40452ba11264bbdce277d5d69e16c2ad5`.
+Working SHA-256:
+`372be7a868a3810955d71f0c311cc185da8abaf21d75a1a1f39f3e331863c22f`.
+Public mesh dispatch, general assignment, hybrid/process/slice assembly,
+native providers and the broad source remainder stay active.
+
+Current workers fix unsplit torus live metadata/traversals and axis-size
+conversion, with independent reviews. The earlier unlocalized LRU incident
+remains unresolved despite passing reruns; its subtree stays active. Reviewed
+SourceMap JSON/value/hash and line-exhaustion slices are integrated; broader
+constructor/classmethod/provider/source-mapper semantics remain active. The
+shared warning-handler lock fix is integrated. See the recorded reviews rather
+than treating passing structural checks as semantic completion.
+R-21 still
+selects ndarray; external NumPy is not ported and `jax.numpy` remains required.
+Miri, real native backend execution and a Python-free clean-host build are
+not established by the current checks. The user has now resolved Q-04 to
+Windows CPU directly and Q-06 to diagnostic process termination. The user
+subsequently specified GCC/G++ (MSYS2 MinGW), no Visual Studio installation,
+and unchanged native C/C++/headers/build files. JAX remains clean at the pinned
+commit; selected cached PJRT C/C++/header/build/export files match the verified
+XLA archive byte-for-byte, and no native overlay was applied. Receipt:
+`.gitnexus/native-source-immutability-20261213.json`. A real Windows CPU artifact
+still has to be built and exercised without Python; unsupported GNU/native
+compatibility requires a concrete report before a workaround is chosen.
+
+The following checkpoint descriptions are historical evidence, not the current
+source or index status.
+
+Earlier live work included `PyArgs` implementation, NumPy host-array contract research,
+and independent review of the NumPy-free prime-factor helper; see `dispatch.md`.
+Primitive state, Jaxpr traversal, util names/axis, and generic abstract-effect
+wrappers are integrated through `14c2432`. The current source checkpoint passes
+**458 tests across 51 result summaries**, formatting, and strict workspace
+Clippy. The isolated index covers all 88 Rust files and 103 hashed source
+paths, with 336 files and 7,007 nodes. Eleven function contexts are exact;
+GenericEffect's type UID is resolved but dynamic incoming calls through the
+nine `Effect` implementations remain a documented analysis boundary.
+Receipts: `.gitnexus/rust-jax/leader-workspace-core-util-integrated-summary-20261212.json`
+and `.gitnexus/rust-jax/leader-core-util-integrated-gates-verified-20261212.json`.
+This does not imply native policy acceptance or a finished Primitive evaluator.
+
+Earlier verified canonical state before the mesh transaction:
+**200 deactive / 285,334 active nodes**, and **174 deactive / 354,973 active
 edges**, revision
-`89761568db5abe691d9e91dc3dfa9a86a609f15bb0adcb83e3cc581561c6376c`.
-Root added exactly 13 independently reviewed axis/name nodes, retained all
-prior 106, verified every persisted node/edge state and unchanged reference
-checksum, and kept all five crossing edges and the util file parent active.
-Receipt: `.degraph/util-axis-deactivation-20261212.json`.
+`157c235d6484cce3f9a81b56eac122ab7dfef973db445ec1f424ad3fe52d9c29`.
+The latest transaction adds 40 reviewed nodes under eleven Primitive-state,
+traversal, util-name/axis, and generic-wrapper roots, retaining all prior 160.
+Root verified every persisted node/edge state, eleven successful MCP mutations,
+the unchanged reference/upstream checksums, all 103 source hashes, and the
+source-current isolated Rust index. Whole Primitive and GenericEffect remain
+active; only the exact reviewed helper subtrees were changed.
+At that earlier checkpoint Store/EqualStore were active because their property
+macros were unimplemented; their later verified closure is recorded above.
+`NameStack` and its dataclass decorator, native source-info context,
+`OrderedSet`, callers, and other untranslated work also remain active.
+Receipt: `.degraph/primitive-traversal-deactivation-20261212.json`.
 
 The frozen CI snapshot passed **285 tests across 31 targets**, formatting,
 and strict Clippy for libraries/tests/binaries. The guarded index refresh
@@ -56,11 +189,21 @@ PJRT error transport now has independent bounded acceptance in
 focused Clippy, formatting, and warning-clean real C fixture compilation.
 This does not complete a Python wrapper or a real backend.
 
-Current assignments are the native initialization adapter (`pjrt_plugin_init`),
-the ordered-collection second-probe re-review (`review_ordered_protocol`), and
-central core IR contract research (`core_ir_contract`). Root rechecked the
-live registry on the user's continuation and found these three workers still
-running; their work was retained without restarting it. Nested build-cache
+The final ordered-set second-probe review has no remaining findings, including
+the decisive membership/list-divergence assertion (33 focused util tests).
+PJRT initialization also has bounded acceptance with five real fixture tests
+and the expected compile-fail lifetime diagnostic. The next root checkpoint
+passed 337 tests across 39 result summaries, workspace formatting, and strict
+workspace Clippy. Commit `94f1982` and both remote checkpoint branches were
+verified on private `minhhhduc/jax`; reference/analysis/build/worktree data is
+excluded from Git.
+
+The current handoff includes the technically reviewed native device branch,
+the completed Primitive contract, and the completed native/core ownership
+audit; see
+`dispatch.md` and `git-worktrees.md`. The primary checkout uses
+`work/jax-0.12.1-port` for reviewed integration. No branch implementation is
+counted as integrated or complete before review and root checks. Nested build-cache
 ignoring and the corrected plugin-initialization contract are complete as
 bounded preparation. The CI UUID and
 ResultStore fixes and the final MSYS DWORD/signal fix have independent
@@ -70,14 +213,96 @@ Unix runtime verification, and native locale decoding remain active.
 | State | Owner | Actual work |
 | --- | --- | --- |
 | In progress | Root leader | Triage, shared integration decisions, and dispatch. |
-| In progress | `pjrt_plugin_init` | Native initialization ABI adapter and real C fixtures, reusing accepted error transport. |
-| In progress | `review_ordered_protocol` | Re-review the delivered second equality/probe fix and stateful regressions; author reports 33 focused tests. |
-| In progress | `core_ir_contract` | Central IR/tracing contracts and the next concrete implementation slice. |
+| Pending user decision | Q-06 / native client | Device branch through `cdbf12f` has bounded technical acceptance; undefined callback-factory policy still prevents integration. |
+| Research complete | Primitive contract | Callback/trace/registration handoff is recorded; implementation is not claimed. |
+| Research complete | Native/core ownership audit | Source-backed thread/lifetime boundaries are recorded; no unsupported Send/Sync or array implementation was added. |
 | Bounded review complete | Axis and loader reviewers | Axis ordering/index diagnostics and loader closed-state/ownership fixes accepted; no full-module or backend completion. |
 | Bounded review complete | CI authors/reviewers | MSYS round 4, ResultStore round 3, and UUID NTSTATUS fixes accepted; remaining provider/Unix limits stay active. |
-| Bounded graph verified | Root leader | 119 completion IDs verified; full-scope remaining work stays active. |
+| Bounded graph verified | Root leader | 135 completion IDs verified; full-scope remaining work stays active. |
 
 ## Earlier checkpoints
+
+Ordered/shared equation parameter mappings are integrated through `48c34c1`.
+The latest workspace passed **428 tests across 46 result summaries**,
+formatting, and strict Clippy; receipt:
+`.gitnexus/rust-jax/leader-workspace-core-params-summary-20261212.json`.
+The guarded index at `4b7e574` retained **313 files and 6,640 nodes**. Local
+MCP verified all **83 Rust files**, five requested symbol identities, zero
+cycles/excluded paths, and unchanged upstream and canonical graph checksums.
+Receipt: `.gitnexus/rust-jax/leader-core-params-checkpoint-gates-verified-20261212.json`.
+Later documentation-only changes do not invalidate those scoped source hashes.
+
+The accepted eager/fallible effects projections, `last_used`, equation
+identity, and dead-variable cleanup are integrated through `e6dcbbf`. The
+combined checkpoint passed **426 tests across 46 result summaries**,
+workspace formatting, and strict workspace Clippy; 98 source paths are hashed
+in `.gitnexus/rust-jax/leader-workspace-effects-last-use-cleanup-summary-20261212.json`.
+The subsequent guarded index at `75ce458` retained **310 files and 6,610
+nodes**. Local MCP inspection verified all **83 Rust files**, no excluded
+paths or cycles, and five requested symbol identities; upstream checksums and
+the canonical graph/reference checksums stayed unchanged. Receipt:
+`.gitnexus/rust-jax/leader-latest-checkpoint-gates-verified-20261212.json`.
+The new helper/effects graph nodes remain active pending completion
+audits; no global completion claim follows from the passing workspace.
+
+The device contract is audited through byte 296 and requires shared client
+ownership matching native PyDevice keepalive. The device branch's technical
+fixes are under re-review; Q-06 is still pending. Primitive and native/core
+thread-safety contracts record the next source-defined work and unresolved
+integration boundaries without adding a fake execution path.
+
+The accepted auxiliary merge, Jaxpr constructor corrections, Store marker fix,
+and Frame slice are integrated through `bd20619`. The combined checkpoint
+passed **412 tests across 45 result summaries**, workspace formatting, and
+strict workspace Clippy; 97 source paths are hashed in
+`.gitnexus/rust-jax/leader-workspace-constructors-marker-frame-summary-20261212.json`.
+The new integrated source requires another guarded Rust index refresh before
+current structural/completion claims. The earlier Store sentinel finding is
+resolved by `8c2d74b` and its independent review `d293ad6`; its graph candidates
+are still active pending the next completion audit.
+
+The independently accepted NameStack slice is integrated through `e39bc4e`.
+Its checkpoint passed **384 tests across 43 result summaries**, workspace
+formatting, and strict workspace Clippy, with 95 source paths hashed in
+`.gitnexus/rust-jax/leader-workspace-name-stack-integrated-summary-20261212.json`.
+The subsequent guarded primary Rust refresh at `540672d` retained **285 files
+and 6,193 nodes**, with unchanged upstream checksums. Local MCP verified zero
+cycles/excluded paths, the three source-info source/test paths, and four exact
+symbol identities. The same source snapshot supports the bounded 14-node
+deactivation receipt above; inferred graph edges remain subject to source checks.
+NameStack's general dataclass decorator macro and all native traceback/context
+work remain active; bounded metadata behavior does not complete those gates.
+
+PJRT client fix `10ae143` passed technical re-review, but its undefined
+callback-error-factory abort policy remains an explicit user question under
+R-19. The client slice is not integrated or marked complete while that
+decision is pending. Independent work continues.
+
+The accepted core identity/provider, DebugInfo, and native attributes slices
+are integrated. Checkpoint `f66032b` passed **364 tests across 42 result
+summaries**, workspace formatting, and strict workspace Clippy. Receipt:
+`.gitnexus/rust-jax/leader-workspace-core-ir-integrated-summary-20261212.json`.
+The accepted Store/EqualStore implementation and suppressed-error-context fix
+are integrated as `5110f29`, `3c2341b`, and review commit `0f2eb43`. Their
+integrated checkpoint passed **372 tests across 42 result summaries**,
+workspace formatting, and strict workspace Clippy. Receipt:
+`.gitnexus/rust-jax/leader-workspace-stores-integrated-summary-20261212.json`.
+These bounded deliveries do not complete their parent modules or authorize
+graph deactivation. A later root source review identified an additional open
+Store sentinel-identity finding in `reviews/linear-util-marker.review.md`;
+the passing checkpoint did not exercise that case. All Store candidates
+remain active pending a fix and independent review.
+
+The subsequent guarded Rust refresh at `485ed6f` retained **277 files and
+6,072 nodes**, with upstream metadata/database checksums unchanged. Local MCP
+inspection found zero cycles, zero excluded reference/worktree/build paths,
+all seven requested source/test paths, and four exact symbol identities.
+Ambiguous names were resolved with UIDs; inferred edges and cross-language
+gaps remain subject to source inspection. Receipt:
+`.gitnexus/rust-jax/leader-stores-integrated-gates-verified-20261212.json`.
+Branch-only work is absent from this primary-checkout index by design.
+External NumPy is excluded from the port and runtime dependencies; **JAX's
+own `jax.numpy` remains fully required** under R-20.
 
 Historical bounded assignments (`full_scope_queue_luna`, `cache_interface_luna`,
 and `lru_review_luna`) and their prior artifacts are described below as
@@ -175,7 +400,7 @@ remains a separate adapter.
 Only behavior genuinely indeterminate from source/spec blocks a dependent
 slice; ordinary Rust syntax and a missing prior macro-map entry do not.
 
-## Current bounded integration/review handoff
+## Earlier bounded integration/review handoff
 
 - Version source `jax/jax/version.py` -> `src/version.rs`, exported by
   `src/lib.rs::version`; `tests/version_test.rs` has 8/8 focused tests passing.
@@ -207,10 +432,11 @@ slice; ordinary Rust syntax and a missing prior macro-map entry do not.
   working graphs `jax-v0-12-1-full-reference-20261211` and
   `jax-v0-12-1-full-working-20261211`, source `D:/work/projects/rust-jax`,
   pinned checkout revision `f89b64d60e936e8612f15d8d5dd0c0003d5007fb`.
-  Before the bounded mutation both were revision
+  Before the first bounded mutation both were revision
   `1b023c38462339b73882e2563159e44a09e4212176c07bad04a3925a7fbb9e00` with
-  285,534 nodes and 355,147 edges all active; the working graph now has only
-  the documented 11 nodes and 10 edges deactive. The reference graph and its
+  285,534 nodes and 355,147 edges all active. The latest verified working
+  state has 243 nodes and 223 edges deactive, as recorded at the top of this
+  ledger; the first 11-node/10-edge transaction is historical. The reference graph and its
   SHA-256 `536F5277DCFE59144E390088C2F7BFF69D5C20F7E8CCBC2ACDADC5C758F62C3A`
   are unchanged. The older inventory/failure records remain historical and
   are not treated as completion.
@@ -224,7 +450,7 @@ slice; ordinary Rust syntax and a missing prior macro-map entry do not.
 
 The 2026-12-10 refresh initially exposed a default-store versus nested-store
 mismatch. That incident is resolved for current review: the guarded script
-now writes only `.gitnexus/rust-jax`, and its latest receipt reports 123 files,
+now writes only `.gitnexus/rust-jax`. That historical receipt reported 123 files,
 2,344 nodes, and 4,847 edges with upstream metadata/lbug hashes unchanged.
 The index excludes `/jax/`, has full source retention, and reports no import
 cycles. Whole-index semantic freshness is still not claimed while concurrent

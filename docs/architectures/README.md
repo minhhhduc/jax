@@ -1,6 +1,6 @@
 ﻿# Architecture: JAX for Rust
 
-Status: Rust calls native code directly without using Python. Binding details, API representation, and the initial platform still require design and verification; see [requirements](../requirements.md).
+Status: Rust calls native code directly without using Python. Windows CPU directly is the selected initial platform; binding coverage, API representation and a real Python-free backend still require implementation and verification. See [requirements](../requirements.md).
 
 ## Contents
 
@@ -10,6 +10,7 @@ Status: Rust calls native code directly without using Python. Binding details, A
 | [Execution flows](execution-flows.md) | Cross-checked JIT, AD, and batching branches, plus core design rules. |
 | [APIs and macros](api-macros.md) | Functions, function-like macros, attribute macros, and Python compatibility. |
 | [Native code and FFI](native-ffi.md) | Rust bindings to C/C++, adapters, and CPython integration blockers. |
+| [Host device grids](host-device-grids.md) | Approved DeviceGrid/provider boundary for NumPy-dependent host mesh metadata. |
 | [Source layout](source-layout.md) | Upstream-to-Rust path mappings and the proposed directory tree. |
 | [Migration and validation](migration-validation.md) | Using upstream graphs for translation and a separate GitNexus index to inspect Rust. |
 | [Depgraph state and navigation](depgraph-navigation.md) | Persistent active/deactive states, subtree propagation, baseline preservation, and resumable translation slices. |

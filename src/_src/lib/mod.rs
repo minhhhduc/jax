@@ -4,8 +4,20 @@
 //! integration frontier. This module owns only the pure version gate and
 //! deliberately does not discover or invent a native version.
 
+pub mod _profiler;
+pub mod mlir;
+pub mod mosaic_gpu;
+pub mod triton;
+
+pub const LIB_PUBLIC_EXPORTS: &[&str] = &["check_jaxlib_version", "cuda_path_from_environment"];
+
+pub fn has_lib_export(name: &str) -> bool {
+    LIB_PUBLIC_EXPORTS.contains(&name)
+}
+
 use std::error::Error;
 use std::fmt;
+use std::path::{Path, PathBuf};
 
 use num_bigint::BigInt;
 
@@ -99,6 +111,33 @@ pub fn check_jaxlib_version(
     }
 
     Ok(jaxlib)
+}
+
+/// Source `_cuda_path`'s environment/runfiles portion.
+///
+/// CUDA package discovery remains native/provider-owned; this preserves the
+/// source precedence for explicit `CUDA_ROOT` and Bazel runfiles.
+pub fn cuda_path_from_environment(
+    cuda_root: Option<&str>,
+    python_runfiles: Option<&Path>,
+) -> Option<PathBuf> {
+    if let Some(path) = cuda_root {
+        return Some(PathBuf::from(path));
+    }
+    let runfiles = python_runfiles?;
+    std::fs::read_dir(runfiles)
+        .ok()?
+        .filter_map(Result::ok)
+        .map(|entry| entry.path())
+        .find(|path| {
+            path.is_dir()
+                && path
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.contains("cuda_nvcc"))
+                && (path.join("bin").join("ptxas").exists()
+                    || path.join("bin").join("nvdisasm").exists())
+        })
 }
 
 /// Parse the longest ASCII dotted-numeric prefix accepted by the source

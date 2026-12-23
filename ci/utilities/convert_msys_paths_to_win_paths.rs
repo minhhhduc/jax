@@ -193,8 +193,8 @@ pub fn format_signal(value: i32) -> String {
     known.extend([
         (libc::SIGSTKFLT, "SIGSTKFLT"),
         (libc::SIGPWR, "SIGPWR"),
-        (libc::SIGRTMIN, "SIGRTMIN"),
-        (libc::SIGRTMAX, "SIGRTMAX"),
+        (libc::SIGRTMIN(), "SIGRTMIN"),
+        (libc::SIGRTMAX(), "SIGRTMAX"),
     ]);
     #[cfg(target_os = "aix")]
     known.extend([

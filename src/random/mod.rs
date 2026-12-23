@@ -1,0 +1,219 @@
+//! Translation of `jax/_src/random`.
+//!
+//! # Key representation seam
+//!
+//! The source stores PRNG keys as `PRNGKeyArray` values with the extended
+//! dtype `key<fry>`; the physical buffer is `uint32` with a trailing axis of
+//! size 2 (`prng.KeyTyRules.base_arr_shape_to_keys_shape`). This crate has no
+//! abstract-value layer in the host-array execution path yet, so keys are
+//! carried as plain `uint32` host arrays of shape `keys_shape + [2]`.
+//! Every entry point here validates that physical layout, and
+//! [`key_shape`]/[`keys_shape`] expose the same shape rules the source applies.
+//! This is an explicit representation seam, not a silent fallback: values that
+//! are not `uint32[... , 2]` are rejected as invalid keys.
+
+pub mod core;
+pub mod philox;
+pub mod threefry2x32;
+
+pub use core::{
+    bernoulli, beta, bits, cauchy, chisquare, choice, dirichlet, exponential, gamma, gumbel,
+    key_data, laplace, loggamma, logistic, maxwell, multivariate_normal, normal, pareto,
+    permutation, poisson, rademacher, randint, shuffle, t, truncated_normal, uniform,
+    wrap_key_data,
+};
+
+use std::sync::Arc;
+
+use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::dtypes::DType;
+use crate::_src::host_array::{HostArray, HostStorage};
+
+use threefry2x32 as fry;
+
+/// Names exported by the baseline `jax.random` facade.
+pub const RANDOM_PUBLIC_EXPORTS: &[&str] = &[
+    "Key",
+    "PRNGKey",
+    "ball",
+    "bernoulli",
+    "binomial",
+    "beta",
+    "bits",
+    "categorical",
+    "cauchy",
+    "chisquare",
+    "choice",
+    "clone",
+    "dirichlet",
+    "double_sided_maxwell",
+    "exponential",
+    "f",
+    "fold_in",
+    "gamma",
+    "generalized_normal",
+    "geometric",
+    "gumbel",
+    "key",
+    "key_data",
+    "key_dtype",
+    "key_impl",
+    "laplace",
+    "logistic",
+    "loggamma",
+    "lognormal",
+    "maxwell",
+    "multinomial",
+    "multivariate_normal",
+    "normal",
+    "orthogonal",
+    "pareto",
+    "permutation",
+    "poisson",
+    "rademacher",
+    "randint",
+    "random_gamma_p",
+    "rayleigh",
+    "split",
+    "t",
+    "triangular",
+    "truncated_normal",
+    "uniform",
+    "wald",
+    "weibull_min",
+    "wrap_key_data",
+];
+
+pub fn has_random_export(name: &str) -> bool {
+    RANDOM_PUBLIC_EXPORTS.contains(&name)
+}
+
+pub fn native_boundary(operation: &'static str) -> CoreIrError {
+    CoreIrError::UnsupportedProvider { operation }
+}
+
+/// Physical shape of a single threefry key (`PRNGImpl.key_shape`).
+pub const KEY_SHAPE: [usize; 1] = [2];
+/// Implementation name (`PRNGImpl.name`).
+pub const IMPL_NAME: &str = "threefry2x32";
+/// Implementation tag (`PRNGImpl.tag`), as in `key<fry>`.
+pub const IMPL_TAG: &str = "fry";
+
+fn type_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
+}
+
+fn value_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
+}
+
+fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
+    (&**array as &dyn std::any::Any)
+        .downcast_ref::<HostArray>()
+        .ok_or_else(|| type_error("random arguments must be host arrays"))
+}
+
+fn host_array(array: HostArray) -> CoreIrValue {
+    Arc::new(array) as CoreIrValue
+}
+
+/// `keys_shaped_array`: logical shape of a key array.
+pub fn keys_shape(key: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
+    let array = host(key)?;
+    let shape = array.shape();
+    if shape.last() != Some(&2) {
+        return Err(type_error(format!(
+            "{} got invalid prng key shape {shape:?}",
+            IMPL_NAME
+        )));
+    }
+    Ok(shape[..shape.len() - 1].to_vec())
+}
+
+/// `PRNGImpl.key_shape`.
+pub fn key_shape() -> &'static [usize] {
+    &KEY_SHAPE
+}
+
+/// `base_arr_shape_to_keys_shape`: strip the physical key axis.
+pub fn base_arr_shape_to_keys_shape(base_arr_shape: &[usize]) -> Option<Vec<usize>> {
+    if base_arr_shape.last() == Some(&2) {
+        Some(base_arr_shape[..base_arr_shape.len() - 1].to_vec())
+    } else {
+        None
+    }
+}
+
+/// `random_seed`: map integer seeds to threefry keys of shape `seeds.shape + [2]`.
+pub fn random_seed(seeds: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let seeds_array = host(seeds)?;
+    let dtype = seeds_array.dtype();
+    if !matches!(
+        dtype,
+        DType::Int8
+            | DType::Int16
+            | DType::Int32
+            | DType::Int64
+            | DType::Uint8
+            | DType::Uint16
+            | DType::Uint32
+            | DType::Uint64
+    ) {
+        return Err(type_error(format!(
+            "PRNG key seed must be an integer; got dtype {dtype}"
+        )));
+    }
+    let mut keys = Vec::new();
+    macro_rules! push_seeds {
+        ($values:expr, $cast:expr) => {
+            for &value in $values {
+                let seed = $cast(value);
+                keys.extend_from_slice(&fry::threefry_seed(seed));
+            }
+        };
+    }
+    match seeds_array.storage() {
+        HostStorage::I8(values) => push_seeds!(values, |value: i8| value as u64),
+        HostStorage::I16(values) => push_seeds!(values, |value: i16| value as u64),
+        HostStorage::I32(values) => push_seeds!(values, |value: i32| value as u64),
+        HostStorage::I64(values) => push_seeds!(values, |value: i64| value as u64),
+        HostStorage::U8(values) => push_seeds!(values, |value: u8| value as u64),
+        HostStorage::U16(values) => push_seeds!(values, |value: u16| value as u64),
+        HostStorage::U32(values) => push_seeds!(values, |value: u32| value as u64),
+        HostStorage::U64(values) => push_seeds!(values, |value: u64| value),
+        other => {
+            return Err(type_error(format!(
+                "PRNG key seed must be an integer; got {other:?}"
+            )));
+        }
+    }
+    let mut key_shape = seeds_array.shape().to_vec();
+    key_shape.push(2);
+    let mut array = HostArray::from_vec_u32(keys);
+    if key_shape.len() > 1 {
+        let shape: Vec<isize> = key_shape.iter().map(|&dim| dim as isize).collect();
+        array = array
+            .reshape(&shape)
+            .map_err(|error| value_error(error.to_string()))?;
+    }
+    Ok(host_array(array))
+}
+
+/// `random_split` (`threefry_split`): shape `shape + [2]` of derived keys.
+pub fn split(key: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    fry::split(key, shape)
+}
+
+/// `random_fold_in`: fold a scalar `uint32` message into a key.
+pub fn fold_in(key: &CoreIrValue, data: u32) -> Result<CoreIrValue, CoreIrError> {
+    fry::fold_in(key, data)
+}
+
+/// `random_bits` (`_threefry_random_bits_original`).
+pub fn random_bits(
+    key: &CoreIrValue,
+    bit_width: u32,
+    shape: &[usize],
+) -> Result<CoreIrValue, CoreIrError> {
+    fry::random_bits(key, bit_width, shape)
+}

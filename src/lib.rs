@@ -2,6 +2,216 @@
 pub extern crate inventory;
 extern crate self as jax;
 pub mod _src;
+pub mod ad_checkpoint;
+pub mod api_util;
+pub mod avals;
+pub mod collect_profile;
+pub mod config;
+pub mod core;
+pub mod custom_batching;
+pub mod custom_derivatives;
+pub mod debug;
+pub mod docs;
+pub mod distributed;
+pub mod dlpack;
+pub mod dtypes;
+pub mod errors;
+pub mod example_libraries;
+pub mod experimental;
+pub mod export;
+pub mod extend;
+pub mod ffi;
+pub mod flatten_util;
+pub mod image;
+pub mod jax_plugins;
+pub mod interpreters;
+pub mod lax;
+pub mod lib {
+    use crate::_src::core::CoreIrError;
+
+    /// Source `jax.lib.__version__`.
+    #[allow(non_upper_case_globals)]
+    pub const __version__: &str = crate::version::VERSION;
+
+    pub const LIB_PUBLIC_EXPORTS: &[&str] = &["__version__"];
+
+    pub fn has_lib_export(name: &str) -> bool {
+        LIB_PUBLIC_EXPORTS.contains(&name)
+    }
+
+    pub fn native_boundary(operation: &'static str) -> CoreIrError {
+        CoreIrError::UnsupportedProvider { operation }
+    }
+}
 pub mod macros;
 pub mod monitoring;
+pub mod nn;
+pub mod numpy;
+pub mod ops;
+pub mod pallas;
+pub mod profiler;
+pub mod random;
+pub mod r#ref;
+pub mod scipy;
+pub mod sharding;
+pub mod stages;
+pub mod test_util;
+pub mod tools;
+pub mod tree;
+pub mod tree_util;
+pub mod typing;
 pub mod version;
+
+pub use _src::api::{
+    JitCompiled, block_until_ready, default_backend, device_count, device_get, device_put,
+    devices, jit_compile_jaxpr, local_device_count, local_devices, process_index,
+};
+pub use _src::array::Array;
+
+/// Names exported by the baseline `jax` package facade.
+pub const JAX_PUBLIC_EXPORTS: &[&str] = &[
+    "__version__",
+    "__version_info__",
+    "Array",
+    "tree",
+    "typing",
+    "config",
+    "enable_checks",
+    "enable_x64",
+    "debug_key_reuse",
+    "check_tracer_leaks",
+    "checking_leaks",
+    "enable_custom_prng",
+    "softmax_custom_jvp",
+    "debug_nans",
+    "debug_infs",
+    "log_compiles",
+    "no_tracing",
+    "no_execution",
+    "explain_cache_misses",
+    "default_device",
+    "default_matmul_precision",
+    "default_prng_impl",
+    "numpy_dtype_promotion",
+    "numpy_rank_promotion",
+    "allow_f16_reductions",
+    "jax2tf_associative_scan_reductions",
+    "legacy_prng_key",
+    "threefry_partitionable",
+    "array_garbage_collection_guard",
+    "transfer_guard",
+    "transfer_guard_host_to_device",
+    "transfer_guard_device_to_device",
+    "transfer_guard_device_to_host",
+    "make_user_context",
+    "remove_size_one_mesh_axis_from_type",
+    "thread_guard",
+    "auto_pcast",
+    "print_environment_info",
+    "Device",
+    "typeof",
+    "ensure_compile_time_eval",
+    "ShapeDtypeStruct",
+    "CompilerEffortLevel",
+    "effects_barrier",
+    "block_until_ready",
+    "clear_caches",
+    "copy_to_host_async",
+    "device_get",
+    "device_put",
+    "disable_jit",
+    "eval_shape",
+    "fwd_and_bwd",
+    "grad",
+    "hessian",
+    "jacobian",
+    "jacfwd",
+    "jacrev",
+    "jit",
+    "Inline",
+    "jvp",
+    "linearize",
+    "linear_transpose",
+    "live_arrays",
+    "make_jaxpr",
+    "named_call",
+    "named_scope",
+    "value_and_grad",
+    "vjp",
+    "vmap",
+    "checkpoint",
+    "checkpoint_policies",
+    "remat",
+    "closure_convert",
+    "custom_gradient",
+    "custom_jvp",
+    "custom_vjp",
+    "float0",
+    "default_backend",
+    "device_count",
+    "devices",
+    "host_count",
+    "host_id",
+    "host_ids",
+    "local_device_count",
+    "local_devices",
+    "process_count",
+    "process_index",
+    "process_indices",
+    "pmap",
+    "pure_callback",
+    "ds",
+    "NamedSharding",
+    "make_mesh",
+    "set_mesh",
+    "get_mesh",
+    "use_abstract_mesh",
+    "get_abstract_mesh",
+    "P",
+    "reshard",
+    "shard_map",
+    "smap",
+    "new_ref",
+    "empty_ref",
+    "free_ref",
+    "freeze",
+    "Ref",
+    "make_array_from_single_device_arrays",
+    "make_array_from_callback",
+    "make_array_from_process_local_data",
+    "custom_derivatives",
+    "custom_batching",
+    "api_util",
+    "avals",
+    "distributed",
+    "debug",
+    "dlpack",
+    "dtypes",
+    "errors",
+    "export",
+    "ffi",
+    "image",
+    "lax",
+    "lib",
+    "monitoring",
+    "nn",
+    "numpy",
+    "ops",
+    "profiler",
+    "random",
+    "scipy",
+    "sharding",
+    "stages",
+    "tree_util",
+    "Shard",
+    "ad",
+    "memory",
+];
+
+pub fn has_jax_export(name: &str) -> bool {
+    JAX_PUBLIC_EXPORTS.contains(&name)
+}
+
+pub fn native_boundary(operation: &'static str) -> crate::_src::core::CoreIrError {
+    crate::_src::core::CoreIrError::UnsupportedProvider { operation }
+}

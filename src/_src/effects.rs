@@ -16,6 +16,7 @@ use std::sync::{Arc, LazyLock, Mutex, OnceLock};
 
 use num_bigint::BigInt;
 
+use super::core::{GenericEffect, SourceError, SourceErrorClass, Var};
 use super::custom_api_util::ClassIdentity;
 
 /// A marker for a side effect.
@@ -46,6 +47,25 @@ pub trait Effect: Any + fmt::Debug + Send + Sync {
     /// Optional source hash projection. `None` uses the concrete type ID and
     /// value hash; marker effects fall back to object identity.
     fn source_hash(&self) -> Option<u64> {
+        None
+    }
+
+    /// Dynamic access for effects whose input is an integer invar position.
+    ///
+    /// The source models these as `JaxprInputEffect` subclasses whose `input`
+    /// is a position; this exposes such an effect as its existing
+    /// [`JaxprInputEffectClass`] so
+    /// [`crate::_src::core::resolve_input_effects`] can resolve it without
+    /// knowing the concrete type.
+    fn jaxpr_input_atom_effect(&self) -> Option<&dyn JaxprInputEffectClass<Input = usize>> {
+        None
+    }
+
+    /// Dynamic access for effects whose input is a Jaxpr variable.
+    ///
+    /// `positional_effects` and `subst_input_effects` rewrite variable inputs,
+    /// so they need the same object-safe access for `Input = Var`.
+    fn jaxpr_input_effect_var(&self) -> Option<&dyn JaxprInputEffectClass<Input = Var>> {
         None
     }
 
@@ -795,11 +815,34 @@ impl ErrorEffect {
         other: &Self,
         provider: &P,
     ) -> Result<Ordering, SourceCompareError> {
-        let error_order = self.error_type.display().cmp(&other.error_type.display());
+        // The Python `unpack` helper eagerly builds the complete left key and
+        // then the complete right key before tuple comparison. In particular,
+        // display hooks run even when an earlier tuple component differs.
+        let left = self.source_projection(provider)?;
+        let right = other.source_projection(provider)?;
+        let error_order = left.error_type.cmp(&right.error_type);
         if error_order != Ordering::Equal {
             return Ok(error_order);
         }
-        compare_shape_dtypes(&self.shape_dtypes, &other.shape_dtypes, provider)
+        compare_shape_dtypes(&left.shape_dtypes, &right.shape_dtypes, provider)
+    }
+
+    fn source_projection<P: ShapeComparisonProvider>(
+        &self,
+        provider: &P,
+    ) -> Result<ErrorEffectProjection<'_>, SourceCompareError> {
+        let error_type = provider.error_type_display(&self.error_type)?;
+        let mut shape_dtypes = Vec::with_capacity(self.shape_dtypes.len());
+        for shape_dtype in &self.shape_dtypes {
+            shape_dtypes.push(ShapeDtypeProjection {
+                shape: &shape_dtype.shape,
+                dtype: provider.dtype_display(&shape_dtype.dtype)?,
+            });
+        }
+        Ok(ErrorEffectProjection {
+            error_type,
+            shape_dtypes,
+        })
     }
 }
 
@@ -880,13 +923,63 @@ impl ErrorEffect {
 }
 
 /// A symbolic shape comparison needs a future owner-provided comparator.
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug)]
 pub enum SourceCompareError {
     SymbolicShapeComparisonUnavailable,
+    Source(Arc<SourceError>),
+}
+
+impl SourceCompareError {
+    pub fn source_class(&self) -> Option<SourceErrorClass> {
+        match self {
+            Self::SymbolicShapeComparisonUnavailable => None,
+            Self::Source(error) => Some(error.class),
+        }
+    }
+
+    pub fn cause(&self) -> Option<&(dyn std::error::Error + 'static)> {
+        match self {
+            Self::SymbolicShapeComparisonUnavailable => None,
+            Self::Source(error) => error.cause(),
+        }
+    }
+}
+
+impl PartialEq for SourceCompareError {
+    fn eq(&self, other: &Self) -> bool {
+        match (self, other) {
+            (
+                Self::SymbolicShapeComparisonUnavailable,
+                Self::SymbolicShapeComparisonUnavailable,
+            ) => true,
+            (Self::Source(left), Self::Source(right)) => Arc::ptr_eq(left, right),
+            _ => false,
+        }
+    }
+}
+
+impl Eq for SourceCompareError {}
+
+impl From<SourceError> for SourceCompareError {
+    fn from(error: SourceError) -> Self {
+        Self::Source(Arc::new(error))
+    }
 }
 
 /// Provider contract for symbolic/future shape comparison.
 pub trait ShapeComparisonProvider {
+    /// Fallible source `str(error_type)` projection. The default retains the
+    /// existing infallible Rust Display boundary.
+    fn error_type_display(&self, value: &ErrorType) -> Result<String, SourceCompareError> {
+        Ok(value.display())
+    }
+
+    /// Fallible source `str(dtype)` projection. The default retains the
+    /// existing infallible Rust Display boundary.
+    fn dtype_display(&self, value: &DtypeValue) -> Result<String, SourceCompareError> {
+        Ok(value.display())
+    }
+
     fn compare_shape(
         &self,
         left: &[ShapeDim],
@@ -922,21 +1015,31 @@ impl ShapeComparisonProvider for DefaultShapeComparisonProvider {
 }
 
 fn compare_shape_dtypes(
-    left: &[ShapeDtype],
-    right: &[ShapeDtype],
+    left: &[ShapeDtypeProjection<'_>],
+    right: &[ShapeDtypeProjection<'_>],
     provider: &impl ShapeComparisonProvider,
 ) -> Result<Ordering, SourceCompareError> {
     for (left, right) in left.iter().zip(right) {
-        let shape_order = provider.compare_shape(&left.shape, &right.shape)?;
+        let shape_order = provider.compare_shape(left.shape, right.shape)?;
         if shape_order != Ordering::Equal {
             return Ok(shape_order);
         }
-        let dtype_order = left.dtype.display().cmp(&right.dtype.display());
+        let dtype_order = left.dtype.cmp(&right.dtype);
         if dtype_order != Ordering::Equal {
             return Ok(dtype_order);
         }
     }
     Ok(left.len().cmp(&right.len()))
+}
+
+struct ErrorEffectProjection<'a> {
+    error_type: String,
+    shape_dtypes: Vec<ShapeDtypeProjection<'a>>,
+}
+
+struct ShapeDtypeProjection<'a> {
+    shape: &'a [ShapeDim],
+    dtype: String,
 }
 
 /// Sort with the default source shape comparator.
@@ -1059,6 +1162,25 @@ pub trait JaxprInputEffectClass: Effect {
     fn replace_input(&self, input: Self::Input) -> Self
     where
         Self: Sized;
+
+    /// Resolves an integer-positioned input to the equation variable, keeping
+    /// this effect's concrete source class, as `eff.replace(invar)` does.
+    ///
+    /// Inputs that are literals never reach this hook: the source drops those
+    /// effects because `Literal` is unhashable, so only `Var` inputs are
+    /// replaced. `None` means this class has no variable-input form, and
+    /// `resolve_input_effects` rejects the resolution instead of guessing.
+    fn with_input_var(&self, _var: &Var) -> Option<EffectValue> {
+        None
+    }
+
+    /// Resolves a variable input to its invar position, keeping this effect's
+    /// concrete source class, as `eff.replace(index)` does in `positional_effects`.
+    ///
+    /// `None` means this class cannot represent an integer input.
+    fn with_input_index(&self, _index: usize) -> Option<EffectValue> {
+        None
+    }
 }
 
 impl<I> JaxprInputEffectClass for JaxprInputEffect<I>
@@ -1239,8 +1361,18 @@ impl IntoIterator for Effects {
     }
 }
 
+impl PartialEq for Effects {
+    fn eq(&self, other: &Self) -> bool {
+        self.len() == other.len() && self.iter().all(|effect| other.contains(effect.clone()))
+    }
+}
+
+impl Eq for Effects {}
+
 const ERROR_EFFECT_TYPE: TypeId = TypeId::of::<ErrorEffect>();
 static ERROR_EFFECT_TYPES: &[TypeId] = &[ERROR_EFFECT_TYPE];
+const GENERIC_EFFECT_TYPE: TypeId = TypeId::of::<GenericEffect>();
+static ERROR_AND_GENERIC_EFFECT_TYPES: &[TypeId] = &[ERROR_EFFECT_TYPE, GENERIC_EFFECT_TYPE];
 
 /// Empty effect collection, corresponding to Python's `frozenset()`.
 #[allow(non_upper_case_globals)]
@@ -1256,17 +1388,18 @@ pub static shardable_ordered_effects: EffectTypeSet = EffectTypeSet::new();
 
 /// Effects with a lowering rule.
 #[allow(non_upper_case_globals)]
-pub static lowerable_effects: EffectTypeSet = EffectTypeSet::with_initial(ERROR_EFFECT_TYPES);
+pub static lowerable_effects: EffectTypeSet =
+    EffectTypeSet::with_initial(ERROR_AND_GENERIC_EFFECT_TYPES);
 
 /// Effects allowed through control-flow transformations.
 #[allow(non_upper_case_globals)]
 pub static control_flow_allowed_effects: EffectTypeSet =
-    EffectTypeSet::with_initial(ERROR_EFFECT_TYPES);
+    EffectTypeSet::with_initial(ERROR_AND_GENERIC_EFFECT_TYPES);
 
 /// Effects allowed through custom derivative transformations.
 #[allow(non_upper_case_globals)]
 pub static custom_derivatives_allowed_effects: EffectTypeSet =
-    EffectTypeSet::with_initial(ERROR_EFFECT_TYPES);
+    EffectTypeSet::with_initial(ERROR_AND_GENERIC_EFFECT_TYPES);
 
 /// Effects retained by partial evaluation.
 #[allow(non_upper_case_globals)]

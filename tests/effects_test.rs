@@ -1,9 +1,12 @@
 use std::any::{Any, TypeId};
 use std::collections::hash_map::DefaultHasher;
+use std::fmt;
 use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
 
 use num_bigint::BigInt;
 
+use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::effects::{
     Effect, EffectTypeSet, EffectValue, Effects, ErrorEffect, JaxprInputEffect,
     JaxprInputEffectAdapter, JaxprInputEffectClass, ShapeComparisonProvider, ShapeDim, ShapeDtype,
@@ -15,6 +18,74 @@ fn hash_of<T: Hash>(value: &T) -> u64 {
     let mut hasher = DefaultHasher::new();
     value.hash(&mut hasher);
     hasher.finish()
+}
+
+struct DisplayCounter {
+    output: &'static str,
+    event: &'static str,
+    log: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl fmt::Debug for DisplayCounter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(self.output)
+    }
+}
+
+impl fmt::Display for DisplayCounter {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.log.lock().unwrap().push(self.event);
+        formatter.write_str(self.output)
+    }
+}
+
+impl PartialEq for DisplayCounter {
+    fn eq(&self, other: &Self) -> bool {
+        self.output == other.output
+    }
+}
+
+impl Eq for DisplayCounter {}
+
+impl Hash for DisplayCounter {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.output.hash(state);
+    }
+}
+
+struct RecordingShapeProvider {
+    log: Arc<Mutex<Vec<&'static str>>>,
+}
+
+impl ShapeComparisonProvider for RecordingShapeProvider {
+    fn compare_shape(
+        &self,
+        left: &[ShapeDim],
+        right: &[ShapeDim],
+    ) -> Result<std::cmp::Ordering, SourceCompareError> {
+        self.log.lock().unwrap().push("shape-compare");
+        Ok(if left == right {
+            std::cmp::Ordering::Equal
+        } else {
+            std::cmp::Ordering::Less
+        })
+    }
+}
+
+fn counted_shape_dtype(
+    dimension: i32,
+    dtype_output: &'static str,
+    dtype_event: &'static str,
+    log: &Arc<Mutex<Vec<&'static str>>>,
+) -> ShapeDtype {
+    ShapeDtype {
+        shape: vec![dimension.into()],
+        dtype: jax::_src::effects::DtypeValue::new(DisplayCounter {
+            output: dtype_output,
+            event: dtype_event,
+            log: Arc::clone(log),
+        }),
+    }
 }
 
 #[derive(Debug)]
@@ -74,6 +145,194 @@ fn error_effect_equality_retains_typed_error_identity_beyond_ordering_display() 
     );
     assert!(!first.source_lt(&second).unwrap());
     assert!(first.source_gt(&second).unwrap());
+}
+
+#[test]
+fn source_projection_displays_left_then_right_before_error_comparison() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let first = ErrorEffect::new(
+        DisplayCounter {
+            output: "left-error",
+            event: "left-error",
+            log: Arc::clone(&log),
+        },
+        [
+            counted_shape_dtype(1, "f32", "left-dtype-1", &log),
+            counted_shape_dtype(2, "f64", "left-dtype-2", &log),
+        ],
+    );
+    let second = ErrorEffect::new(
+        DisplayCounter {
+            output: "right-error",
+            event: "right-error",
+            log: Arc::clone(&log),
+        },
+        [counted_shape_dtype(1, "f32", "right-dtype", &log)],
+    );
+
+    assert_eq!(first.source_cmp(&second).unwrap(), std::cmp::Ordering::Less);
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "left-error",
+            "left-dtype-1",
+            "left-dtype-2",
+            "right-error",
+            "right-dtype",
+        ]
+    );
+}
+
+#[test]
+fn source_projection_completes_dtype_displays_before_shape_comparison() {
+    let log = Arc::new(Mutex::new(Vec::new()));
+    let first = ErrorEffect::new(
+        DisplayCounter {
+            output: "same-error",
+            event: "left-error",
+            log: Arc::clone(&log),
+        },
+        [counted_shape_dtype(1, "f32", "left-dtype", &log)],
+    );
+    let second = ErrorEffect::new(
+        DisplayCounter {
+            output: "same-error",
+            event: "right-error",
+            log: Arc::clone(&log),
+        },
+        [counted_shape_dtype(2, "f32", "right-dtype", &log)],
+    );
+    let provider = RecordingShapeProvider {
+        log: Arc::clone(&log),
+    };
+
+    assert_eq!(
+        first.source_cmp_with(&second, &provider).unwrap(),
+        std::cmp::Ordering::Less
+    );
+    assert_eq!(
+        *log.lock().unwrap(),
+        vec![
+            "left-error",
+            "left-dtype",
+            "right-error",
+            "right-dtype",
+            "shape-compare",
+        ]
+    );
+}
+
+struct FallibleProjectionProvider {
+    events: Arc<Mutex<Vec<&'static str>>>,
+    fail_at: Option<usize>,
+    failure: Arc<SourceError>,
+}
+
+impl FallibleProjectionProvider {
+    fn project(&self, kind: &'static str) -> Result<String, SourceCompareError> {
+        let mut events = self.events.lock().unwrap();
+        let index = events.len();
+        let label = match index {
+            0 => "left-error",
+            1 => "left-dtype",
+            2 => "right-error",
+            3 => "right-dtype",
+            _ => kind,
+        };
+        events.push(label);
+        if self.fail_at == Some(index) {
+            return Err(SourceCompareError::Source(Arc::clone(&self.failure)));
+        }
+        Ok("same".to_owned())
+    }
+}
+
+impl ShapeComparisonProvider for FallibleProjectionProvider {
+    fn error_type_display(
+        &self,
+        _value: &jax::_src::effects::ErrorType,
+    ) -> Result<String, SourceCompareError> {
+        self.project("error")
+    }
+
+    fn dtype_display(
+        &self,
+        _value: &jax::_src::effects::DtypeValue,
+    ) -> Result<String, SourceCompareError> {
+        self.project("dtype")
+    }
+
+    fn compare_shape(
+        &self,
+        _left: &[ShapeDim],
+        _right: &[ShapeDim],
+    ) -> Result<std::cmp::Ordering, SourceCompareError> {
+        self.events.lock().unwrap().push("shape-compare");
+        Ok(std::cmp::Ordering::Equal)
+    }
+}
+
+#[test]
+fn fallible_projection_preserves_source_error_and_stops_at_each_stage() {
+    let first = ErrorEffect::new("ignored", [ShapeDtype::new([1], "ignored")]);
+    let second = ErrorEffect::new("ignored", [ShapeDtype::new([1], "ignored")]);
+    let expected_prefixes = [
+        vec!["left-error"],
+        vec!["left-error", "left-dtype"],
+        vec!["left-error", "left-dtype", "right-error"],
+        vec!["left-error", "left-dtype", "right-error", "right-dtype"],
+    ];
+
+    for (fail_at, expected) in expected_prefixes.into_iter().enumerate() {
+        let events = Arc::new(Mutex::new(Vec::new()));
+        let failure = Arc::new(SourceError::with_cause(
+            SourceErrorClass::ProviderError,
+            "display failed",
+            std::io::Error::other("display cause"),
+        ));
+        let provider = FallibleProjectionProvider {
+            events: Arc::clone(&events),
+            fail_at: Some(fail_at),
+            failure: Arc::clone(&failure),
+        };
+        let error = first.source_cmp_with(&second, &provider).unwrap_err();
+        match &error {
+            SourceCompareError::Source(actual) => {
+                assert!(Arc::ptr_eq(actual, &failure));
+            }
+            other => panic!("unexpected comparison error: {other:?}"),
+        }
+        assert_eq!(error.source_class(), Some(SourceErrorClass::ProviderError));
+        assert!(error.cause().is_some());
+        assert_eq!(*events.lock().unwrap(), expected);
+    }
+}
+
+#[test]
+fn fallible_projection_success_keeps_full_projection_before_shape_compare() {
+    let first = ErrorEffect::new("ignored", [ShapeDtype::new([1], "ignored")]);
+    let second = ErrorEffect::new("ignored", [ShapeDtype::new([1], "ignored")]);
+    let events = Arc::new(Mutex::new(Vec::new()));
+    let provider = FallibleProjectionProvider {
+        events: Arc::clone(&events),
+        fail_at: None,
+        failure: Arc::new(SourceError::new(SourceErrorClass::ProviderError, "unused")),
+    };
+
+    assert_eq!(
+        first.source_cmp_with(&second, &provider).unwrap(),
+        std::cmp::Ordering::Equal
+    );
+    assert_eq!(
+        *events.lock().unwrap(),
+        vec![
+            "left-error",
+            "left-dtype",
+            "right-error",
+            "right-dtype",
+            "shape-compare",
+        ]
+    );
 }
 
 #[test]

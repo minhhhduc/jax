@@ -57,4 +57,11 @@ two receipts and their revisions distinct.
 
 ## Review output
 
+Report findings and checks in a concise agent handoff or PR review. Do not
+create a review document for each task or repeat findings in progress docs.
+Review each change once; after fixes, check the affected behavior and relevant
+regressions instead of restarting the entire review. Existing machine receipts
+remain the verification record; permanent documentation is for lasting design
+or semantic decisions.
+
 Lead with actionable findings, including severity, file/line, triggering case, consequence, and suggested fix. Then state repositories/commits and graph coverage used, actual check results, and residual gaps. With no findings, say so without implying unperformed checks passed. Do not modify code during a review unless requested.

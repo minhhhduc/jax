@@ -1,21 +1,99 @@
-﻿[Index](README.md) | [Requirements](../requirements.md)
+[Index](README.md) | [Requirements](../requirements.md)
 
 # Native integration: confirmed direction
 
+The initial real backend target is **Windows CPU directly**, selected by the
+user on 2026-12-13 (Q-04), using **GCC/G++ from MSYS2 MinGW** as subsequently
+specified. WSL/Linux or Visual Studio/MSVC is not a substitute for this target.
+All original native C/C++, headers and build files remain immutable. Report
+compiler incompatibilities before proposing source changes or compatibility
+shims; no earlier export/build-overlay proposal is applied or accepted.
+For an absent/invalid native PJRT callback-error factory, the user selected
+**process termination with a diagnostic** (Q-06). This avoids reporting false
+success through a null error pointer. Neither decision establishes a working
+CPU DLL, a Python-free native build or the safety of a particular candidate.
+
 - Rust bindings/FFI call existing native components without embedding Python, calling Python APIs, or using Python bindings as a bridge.
-- Preserve native implementations and backend algorithms. Keep new Rust-facing integration separate from those implementations. Binding generators and dependencies have not been selected.
+- Preserve native source files and backend algorithms unchanged. Keep new Rust-facing integration separate from those implementations. Binding generators and dependencies have not been selected.
 - Prefer existing native interfaces where suitable. Do not assume the PJRT C API covers every capability JAX requires.
-- Where C++ access requires an adapter, limit it to interface, ownership, and error conversion. It must not replace or rewrite native logic. The specific ABI and adapter locations remain undecided.
+- If an existing native interface cannot provide required C++ access, report the concrete boundary before choosing an adapter or shim. Do not modify native code or treat earlier adapter proposals as authorization.
 - Inventory Python dependencies within native code as well. `jaxlib` contains nanobind-based Python bindings, and some native execution paths may be coupled to CPython. Preserving those binaries does not automatically yield execution without Python.
 - Interfaces that only work with CPython are blockers requiring an independent integration design that preserves native implementations. Do not fall back to Python or declare the corresponding functionality outside scope.
+
+## Approved Rust PyTree equivalent
+
+On 2026-12-14 the user authorized an equivalent Rust implementation of the
+Python-coupled PyTree layer (requirements R-23/Q-07). The pinned native
+PyTree surface uses `PyObject` and nanobind values; the Rust equivalent must
+preserve its tree definitions, registrations, flatten/unflatten behavior,
+identity, ordering and errors without a Python runtime. Original native
+PyTree files and XLA/PJRT algorithms remain unchanged. This approval is
+specific to PyTree and does not resolve other Python-coupled native boundaries.
+
+Keep the PyTree name while translating. After the entire baseline translation
+is finished, perform the final planned PyTree-to-RustTree naming migration
+across Rust-owned APIs, macros, callers, tests and documentation, then repeat
+final acceptance checks. Upstream reference and original native names remain
+unchanged (R-24).
+
+## Configuration boundary
+
+The nanobind-coupled configuration implementation is no longer a blocker. Under
+Q-08/R-25 the user authorized splitting `jax/jaxlib/config.{h,cc}`: the global
+plus thread-local algorithm is implemented in the tracked
+`jaxlib/native/config/config_core.{h,cc}`, a function-table C ABI in
+`config_c_api.{h,cc}` exposes it, and `jaxlib::config` binds that table for Rust.
+Upstream native files stay unmodified: `/jax/` is an ignored embedded checkout,
+so edits inside it cannot be versioned. The core cites and reproduces the
+pinned algorithm instead of rewriting backend behavior.
+
+Limits: the core and ABI are compiled and exercised here with the selected G++
+toolchain, including registration order, unset identity, thread-local overrides,
+snapshots and exact context-arity diagnostics. The upstream nanobind translation
+unit is unmodified and unbuilt here (no nanobind/absl toolchain); the Rust port
+replaces that layer rather than calling it, and `config_test.py` remains its
+upstream reference.
+
+`jax::_src::config::native::ConfigNativeProvider::open(path)` connects the
+existing Rust option registry to this ABI. Its value codec currently supports
+None, booleans, arbitrary-precision integers, binary64 floats, strings and the
+two initial dtype-policy enums; remaining
+option types and registrations stay in scope. Unset remains distinct from None.
+The loaded config module is pinned for the process lifetime: native global
+state and TLS have no shutdown protocol, so the Rust API offers no unload
+operation. Provider handles can cross threads while overrides remain local to
+the calling thread.
 
 ## Current bounded PJRT boundary
 
 The `jaxlib` workspace member uses the unchanged PJRT header from pinned XLA
 revision `97b8433b3ed82b78b742f751d2c7f510e5d78d25`. The ABI-prefix and OS
-loader have bounded independent acceptance; native error transport is under
-independent review. Refer to the implementation reports and reviews in
+loader and native error transport have bounded independent acceptance.
+Refer to the implementation reports and reviews in
 `docs/migration/` for the exact checks and current findings.
+
+## Linux/WSL2 real CPU PJRT plugin (2026-12-19)
+
+Under the updated Q-04 decision (Option 2: Linux/WSL2 CPU first), the unchanged
+upstream XLA target `//xla/pjrt/c:pjrt_c_api_cpu_plugin.so` was built in WSL2
+Ubuntu with Bazel 8.8.2 (`--config=linux_cpu --jobs=3 --local_ram_resources=4800
+--strip=always`), completing all 13,139 actions with zero edits to XLA sources.
+
+- Artifact: `/root/pjrt_c_api_cpu_plugin.so` (215 MB stripped ELF x86-64).
+- SHA-256: `e2a2fbdd3ba5a5a2319e959f1794452968f0a62befcab5bdcbede1a5fdf71243`.
+- Dynamic closure (`ldd`): `linux-vdso.so.1`, `librt.so.1`, `libm.so.6`,
+  `libdl.so.2`, `libpthread.so.0`, `libc.so.6`, `ld-linux-x86-64.so.2` (zero
+  `libpython` or `libstdc++`; `libc++` is statically linked).
+- Export table (`nm -D`): only `GetPjrtApi@@VERS_1.0`.
+- Smoke test (using `jaxlib/native/xla/pjrt/c/pjrt_c_api.h`):
+  `struct_size=1144` (matches header `1144`), PJRT version `0.118`,
+  `PJRT_Plugin_Initialize` ok, `PJRT_Client_Create` ok, platform `cpu`,
+  devices `4`, `PJRT_Client_Destroy` ok, exit code `0`.
+- Teardown note: calling `dlclose()` on the plugin triggered a segmentation
+  fault during static destructor teardown; keep the loaded CPU plugin pinned
+  for the process lifetime (matching JAX's plugin-lease model).
+- Cleanup: `/root/xla-build` and `/root/.cache/bazel` were removed immediately
+  after verification, reclaiming ~21 GB (WSL2 `/` back to 5.1 GB used).
 
 Loading is explicitly unsafe for a trusted native library. Prefix validation
 checks sizes and copies initialized scalar fields; it does not prove later
@@ -33,5 +111,35 @@ Those native behaviors must be preserved through an eventual thin binding;
 they are not authority to reimplement backend algorithms in Rust.
 
 Current Windows C fixtures prove bounded ABI, call, and cleanup paths. They
-do not prove real PJRT backend execution, Unix runtime behavior, clients,
+do not prove real PJRT backend execution, Unix runtime behavior, real CPU clients,
 buffers, compilation, or Python-free construction of a complete native backend.
+
+## Integrated client and device slice
+
+Source checkpoint `6acf2d6` integrates the reviewed direct client/device API
+prefix through byte 296 on the audited 64-bit layout. Client creation,
+destruction, key-value callbacks, platform/process/version metadata, device
+enumeration/lookup and device-description/addressability operations have
+header-based C fixtures and fresh workspace gates. Callback errors follow the
+confirmed diagnostic-termination policy when the native error factory is
+malformed; Rust must not return false success or use a foreign allocator.
+
+Client and device handles share an `Rc` owner. Devices retain the client,
+callback state and DLL lease until final destruction; metadata cache guards
+are released before foreign calls/destruction. This is not permission to add
+`Send`/`Sync` to native owners or weaken the core value bounds. Native buffers,
+events, executables, Python-wrapper orchestration and real backend execution
+remain active. Fixture results are not a substitute for the selected Windows
+CPU DLL and its dependency/build/runtime evidence.
+
+## Native cache boundary
+
+The nanobind-coupled cache boundary follows R-27: the tracked cache core is
+Python-free C++ and is connected to Rust through a thin C ABI. The upstream
+cache files and native algorithms remain unchanged; Rust does not reimplement
+the cache algorithm and no Python dependency is introduced. The current bounded
+extraction is the strong LRU engine with callback retention/release,
+hashing/equality, error-status, LRU operations, and source-shaped in-flight
+computation deduplication. Context/args/treedef object-key ownership and the
+weak reverse-index/liveness layers remain pending; no weak-liveness hook is
+currently exposed by this ABI.

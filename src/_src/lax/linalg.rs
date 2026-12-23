@@ -1,0 +1,207 @@
+//! Portable contracts from `jax/_src/lax/linalg.py`.
+//!
+//! Shape/rank validation and pivot bookkeeping stay in this layer. Matrix
+//! decompositions remain delegated to the existing `faer`-backed SciPy and
+//! NumPy providers below; GPU/TPU lowering is intentionally a provider seam.
+
+use num_bigint::BigInt;
+
+use super::super::core::{SourceError, SourceErrorClass};
+
+pub use crate::numpy::linalg::{det, inv, matrix_power, norm, solve};
+pub use crate::scipy::linalg::{cholesky, eigh, lu, qr, solve_triangular, svd};
+
+fn shape_error(message: impl Into<String>) -> SourceError {
+    SourceError::new(SourceErrorClass::ValueError, message)
+}
+
+fn type_error(message: impl Into<String>) -> SourceError {
+    SourceError::new(SourceErrorClass::TypeError, message)
+}
+
+/// Source `linalg_shape_rule`'s portable rank and batch validation.
+///
+/// Returns the common batch shape and each operand's non-batch dimensions.
+pub fn validate_linalg_shapes(
+    name: &str,
+    shapes: &[Vec<BigInt>],
+    ranks: &[usize],
+    supports_batching: bool,
+) -> Result<(Vec<BigInt>, Vec<Vec<BigInt>>), SourceError> {
+    if shapes.len() != ranks.len() {
+        return Err(type_error(format!(
+            "{name} expected {} inputs, got {}",
+            ranks.len(),
+            shapes.len()
+        )));
+    }
+    let mut batch_ranks = Vec::with_capacity(shapes.len());
+    let mut dims = Vec::with_capacity(shapes.len());
+    for (index, (shape, rank)) in shapes.iter().zip(ranks).enumerate() {
+        if shape.len() < *rank {
+            return Err(type_error(format!(
+                "Input {index} to {name} must have rank at least {rank}, but got shape={shape:?}"
+            )));
+        }
+        if !supports_batching && shape.len() != *rank {
+            return Err(type_error(format!(
+                "Input {index} to {name} must have a rank of exactly {rank}, but got shape={shape:?}"
+            )));
+        }
+        batch_ranks.push(shape.len() - rank);
+        dims.push(shape[shape.len() - rank..].to_vec());
+    }
+    if let Some(first) = batch_ranks.first()
+        && batch_ranks.iter().any(|rank| rank != first)
+    {
+        return Err(type_error(format!(
+            "All inputs to {name} must have the same number of batch dimensions, but got {batch_ranks:?} batch dimensions for the inputs."
+        )));
+    }
+    let batch_rank = batch_ranks.first().copied().unwrap_or(0);
+    Ok((
+        shapes
+            .first()
+            .map(|shape| shape[..batch_rank].to_vec())
+            .unwrap_or_default(),
+        dims,
+    ))
+}
+
+/// Source `_cholesky_shape_rule`.
+pub fn cholesky_shape_rule(shape: &[BigInt]) -> Result<Vec<BigInt>, SourceError> {
+    if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
+        return Err(shape_error(format!(
+            "The input to cholesky must be a square matrix. Got shape {shape:?}."
+        )));
+    }
+    Ok(shape.to_vec())
+}
+
+/// Source `_symmetric_product_shape_rule`.
+pub fn symmetric_product_shape_rule(
+    a_shape: &[BigInt],
+    c_shape: &[BigInt],
+) -> Result<Vec<BigInt>, SourceError> {
+    if a_shape.len() < 2
+        || c_shape.len() < 2
+        || a_shape[a_shape.len() - 1] != c_shape[c_shape.len() - 2]
+        || c_shape[c_shape.len() - 2] != c_shape[c_shape.len() - 1]
+    {
+        return Err(shape_error(format!(
+            "symmetric_update expects a rectangular matrix of shape {a_shape:?} and a square matrix of shape {c_shape:?}."
+        )));
+    }
+    Ok(c_shape.to_vec())
+}
+
+/// Source `_triangular_solve_shape_rule`.
+pub fn triangular_solve_shape_rule(
+    a_shape: &[BigInt],
+    b_shape: &[BigInt],
+    left_side: bool,
+) -> Result<Vec<BigInt>, SourceError> {
+    if a_shape.len() < 2 || a_shape[a_shape.len() - 2] != a_shape[a_shape.len() - 1] {
+        return Err(shape_error(format!(
+            "The first input to triangular_solve must be a square matrix. Got shape {a_shape:?}."
+        )));
+    }
+    let common_index = if left_side {
+        b_shape.len().checked_sub(2)
+    } else {
+        b_shape.len().checked_sub(1)
+    }
+    .ok_or_else(|| shape_error("Incompatible shapes for arguments to triangular_solve"))?;
+    if a_shape[a_shape.len() - 1] != b_shape[common_index] {
+        return Err(shape_error(format!(
+            "Incompatible shapes for arguments to triangular_solve: {a_shape:?} and {b_shape:?}."
+        )));
+    }
+    Ok(b_shape.to_vec())
+}
+
+/// Source `_tridiagonal_shape_rule`.
+pub fn tridiagonal_shape_rule(
+    shape: &[BigInt],
+) -> Result<(Vec<BigInt>, Vec<BigInt>, Vec<BigInt>, Vec<BigInt>), SourceError> {
+    if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
+        return Err(shape_error(format!(
+            "The input to tridiagonal must be a square matrix. Got shape {shape:?}."
+        )));
+    }
+    let n = shape[shape.len() - 1].clone();
+    if n == BigInt::from(0) {
+        return Err(shape_error(format!(
+            "The input to tridiagonal must be a square matrix. Got shape {shape:?}."
+        )));
+    }
+    Ok((
+        shape.to_vec(),
+        vec![n.clone()],
+        vec![n.clone() - 1],
+        vec![n - 1],
+    ))
+}
+
+/// Source `_tridiagonal_solve_shape_rule`.
+pub fn tridiagonal_solve_shape_rule(
+    dl_shape: &[BigInt],
+    d_shape: &[BigInt],
+    du_shape: &[BigInt],
+    b_shape: &[BigInt],
+) -> Result<Vec<BigInt>, SourceError> {
+    if dl_shape != d_shape || dl_shape != du_shape {
+        return Err(type_error(
+            "tridiagonal_solve requires that all diagonal arguments have the same shape.",
+        ));
+    }
+    if b_shape.len() < 1 || dl_shape != &b_shape[..b_shape.len() - 1] {
+        return Err(type_error(
+            "tridiagonal_solve requires that the leading ndim-1 dimensions of b equal the dimensions of the diagonal arguments.",
+        ));
+    }
+    Ok(b_shape.to_vec())
+}
+
+/// Source `_lu_pivots_to_permutation_shape_rule`.
+pub fn lu_pivots_to_permutation_shape(
+    pivots_shape: &[BigInt],
+    permutation_size: usize,
+) -> Result<Vec<BigInt>, SourceError> {
+    let pivots_size = pivots_shape.last().cloned().unwrap_or_default();
+    if BigInt::from(permutation_size) < pivots_size {
+        return Err(shape_error(format!(
+            "Output permutation size {permutation_size} has to exceed the trailing dimension of the pivots. Got pivots size {pivots_size}"
+        )));
+    }
+    let mut result = pivots_shape.to_vec();
+    if result.is_empty() {
+        result.push(BigInt::from(permutation_size));
+    } else {
+        *result.last_mut().expect("non-empty shape") = BigInt::from(permutation_size);
+    }
+    Ok(result)
+}
+
+/// Source `_generic_lu_pivots_to_permutation` for one concrete pivot vector.
+pub fn lu_pivots_to_permutation(
+    pivots: &[usize],
+    permutation_size: usize,
+) -> Result<Vec<usize>, SourceError> {
+    if permutation_size < pivots.len() {
+        return Err(shape_error(format!(
+            "Output permutation size {permutation_size} has to exceed the trailing dimension of the pivots. Got pivots size {}",
+            pivots.len()
+        )));
+    }
+    let mut permutation: Vec<usize> = (0..permutation_size).collect();
+    for (index, &pivot) in pivots.iter().enumerate() {
+        if pivot >= permutation_size {
+            return Err(shape_error(format!(
+                "pivot {pivot} is outside permutation size {permutation_size}"
+            )));
+        }
+        permutation.swap(index, pivot);
+    }
+    Ok(permutation)
+}

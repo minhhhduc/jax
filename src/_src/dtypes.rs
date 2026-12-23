@@ -7,10 +7,11 @@
 
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::fmt;
-use std::sync::{Mutex, OnceLock};
+use std::sync::{LazyLock, Mutex, OnceLock};
 
 use num_bigint::BigInt;
 
+use super::core::{SourceError, SourceErrorClass};
 use super::deprecations::{DeprecationError, python_repr};
 pub use super::effects::{DtypeValue, ShapeDim, ShapeDtype};
 
@@ -2023,4 +2024,187 @@ mod tests {
         }
         assert_eq!(cache.lock().unwrap().entries.len(), 1);
     }
+}
+
+// ---------------------------------------------------------------------------
+// Primal/tangent dtype helpers
+// ---------------------------------------------------------------------------
+
+/// A dtype that may be an extended dtype.
+#[derive(Clone, Debug, Eq, Hash, PartialEq)]
+pub enum DynDType {
+    Builtin(DType),
+    Extended(ExtendedDType),
+}
+
+/// Source `is_inexact`: floating-point (real or complex) dtypes.
+pub const fn is_inexact(dtype: DType) -> bool {
+    matches!(
+        dtype.kind(),
+        DTypeKind::RealFloating | DTypeKind::ComplexFloating
+    )
+}
+
+/// Source `primal_tangent_dtype`: build the extended dtype carrying both dtypes.
+pub fn primal_tangent_dtype(
+    primal_dtype: DType,
+    tangent_dtype: DType,
+    name: Option<&str>,
+) -> PrimalTangentDType {
+    let name = name.map(str::to_owned).unwrap_or_else(|| {
+        format!(
+            "PrimalTangentDType{{{}/{}}}",
+            short_dtype_name(primal_dtype),
+            short_dtype_name(tangent_dtype)
+        )
+    });
+    PrimalTangentDType::new(primal_dtype, tangent_dtype, name)
+}
+
+fn dtype_error_to_source(error: DtypeError) -> SourceError {
+    let class = match &error {
+        DtypeError::ExplicitX64Unavailable { .. } => SourceErrorClass::ValueError,
+        DtypeError::Warning(_) => SourceErrorClass::RuntimeWarning,
+        DtypeError::Finfo(_)
+        | DtypeError::InvalidDtype(_)
+        | DtypeError::InvalidScalarType
+        | DtypeError::IntegerOverflow { .. }
+        | DtypeError::UnsupportedPromotion(_) => SourceErrorClass::TypeError,
+    };
+    SourceError::new(class, error.to_string())
+}
+
+/// Source `check_and_canonicalize_user_dtype`.
+///
+/// The source also rejects array dtype arguments and resolves NumPy dtype
+/// specifiers; the port's typed [`DynDType`] input cannot express those, so the
+/// reachable source branches are "must be specified", extended passthrough, and
+/// explicit-x64 canonicalization.
+pub fn check_and_canonicalize_user_dtype(
+    config: &DtypeConfig,
+    dtype: Option<&DynDType>,
+    fun_name: Option<&str>,
+) -> Result<DynDType, SourceError> {
+    let Some(dtype) = dtype else {
+        return Err(SourceError::new(
+            SourceErrorClass::ValueError,
+            "dtype must be specified.",
+        ));
+    };
+    match dtype {
+        DynDType::Extended(extended) => Ok(DynDType::Extended(extended.clone())),
+        DynDType::Builtin(dtype) => {
+            let canonical = canonicalize_explicit_dtype_with_name(config, *dtype, fun_name)
+                .map_err(dtype_error_to_source)?;
+            Ok(DynDType::Builtin(canonical))
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Weak scalar types and dtype/weak-type projection
+// ---------------------------------------------------------------------------
+
+/// Source `_registered_weak_types`.
+static REGISTERED_WEAK_TYPES: LazyLock<Mutex<HashSet<std::any::TypeId>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Source `_types_whose_dtype_should_not_be_canonicalized`.
+static NON_CANONICALIZED_TYPES: LazyLock<Mutex<HashSet<std::any::TypeId>>> =
+    LazyLock::new(|| Mutex::new(HashSet::new()));
+
+/// Source `register_weak_scalar_type`.
+pub fn register_weak_scalar_type<T: 'static>() {
+    REGISTERED_WEAK_TYPES
+        .lock()
+        .expect("weak scalar type registry lock poisoned")
+        .insert(std::any::TypeId::of::<T>());
+}
+
+/// Source `register_type_whose_dtype_should_not_be_canonicalized`.
+pub fn register_type_whose_dtype_should_not_be_canonicalized<T: 'static>() {
+    NON_CANONICALIZED_TYPES
+        .lock()
+        .expect("non-canonicalized type registry lock poisoned")
+        .insert(std::any::TypeId::of::<T>());
+}
+
+/// Whether a type was registered through
+/// `register_type_whose_dtype_should_not_be_canonicalized`.
+pub fn dtype_should_not_be_canonicalized(type_id: std::any::TypeId) -> bool {
+    NON_CANONICALIZED_TYPES
+        .lock()
+        .expect("non-canonicalized type registry lock poisoned")
+        .contains(&type_id)
+}
+
+fn default_weak_scalar_type(type_id: std::any::TypeId) -> bool {
+    // Source `_weak_types = [int, float, complex]` mapped to the port's host
+    // scalar representations.
+    type_id == std::any::TypeId::of::<i64>()
+        || type_id == std::any::TypeId::of::<i32>()
+        || type_id == std::any::TypeId::of::<u64>()
+        || type_id == std::any::TypeId::of::<usize>()
+        || type_id == std::any::TypeId::of::<num_bigint::BigInt>()
+        || type_id == std::any::TypeId::of::<f64>()
+}
+
+/// Source `is_weakly_typed`.
+pub fn is_weakly_typed(value: &crate::_src::core::CoreIrValue) -> bool {
+    let type_id = (&**value as &dyn std::any::Any).type_id();
+    if default_weak_scalar_type(type_id)
+        || REGISTERED_WEAK_TYPES
+            .lock()
+            .expect("weak scalar type registry lock poisoned")
+            .contains(&type_id)
+    {
+        return true;
+    }
+    if let Some(aval) =
+        (&**value as &dyn std::any::Any).downcast_ref::<crate::_src::core::AbstractValueRef>()
+    {
+        return aval.weak_type().unwrap_or(false);
+    }
+    if let Some(reference) =
+        (&**value as &dyn std::any::Any).downcast_ref::<crate::_src::core::Ref>()
+    {
+        return reference.aval().weak_type().unwrap_or(false);
+    }
+    false
+}
+
+fn python_scalar_value_type(type_id: std::any::TypeId) -> bool {
+    // Source `python_scalar_types = {bool, int, float, complex}`.
+    type_id == std::any::TypeId::of::<bool>() || default_weak_scalar_type(type_id)
+}
+
+/// Source `is_weakly_typed_scalar`.
+pub fn is_weakly_typed_scalar(value: &crate::_src::core::CoreIrValue) -> bool {
+    if let Some(aval) =
+        (&**value as &dyn std::any::Any).downcast_ref::<crate::_src::core::AbstractValueRef>()
+    {
+        if let Some(comparison) = aval.comparison() {
+            return comparison.weak_type && comparison.shape.is_empty();
+        }
+        return aval.weak_type().unwrap_or(false);
+    }
+    python_scalar_value_type((&**value as &dyn std::any::Any).type_id())
+}
+
+/// Source `_dtype_and_weaktype`.
+pub fn dtype_and_weaktype(
+    value: &crate::_src::core::CoreIrValue,
+) -> Result<(DType, bool), crate::_src::core::SourceError> {
+    let aval = crate::_src::core::typeof_value(value)?;
+    let shaped = match aval.ref_parts() {
+        Some((inner, _)) => inner,
+        None => aval,
+    };
+    let comparison = shaped.comparison().ok_or_else(|| {
+        crate::_src::core::SourceError::new(
+            crate::_src::core::SourceErrorClass::TypeError,
+            "dtype_and_weaktype requires a shaped aval",
+        )
+    })?;
+    Ok((comparison.dtype, is_weakly_typed(value)))
 }

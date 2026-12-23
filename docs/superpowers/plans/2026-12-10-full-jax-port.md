@@ -22,7 +22,10 @@
 - All workers/reviewers use **GPT-5.6 Luna, high reasoning**, with a fresh focused prompt. Never silently substitute another model or reasoning setting.
 - Documentation and prompts are English. Store analysis at root `/.gitnexus/` and `/.degraph/`; preserve immutable upstream evidence.
 - A worker is not alone: exclusive file ownership, no reverting others, coordinator alone edits shared Cargo/module/export files and graph states. The connected `jax` depgraph is the graph authority once its source, revision, and coverage are validated; a failed or stale scan is a recovery concern, not a prerequisite for independent dispatch when an authoritative graph is available.
-- This workspace currently belongs to an ancestor Git repository. Do not stage/commit that repository or initialize/reconfigure it as an incidental step. Keep results reviewable as local files.
+- The user authorized a project-local Git repository, isolated worktrees,
+  and GitHub work tracking. Use the project `.git` and exact work-branch
+  checkpoints; leave the ancestor `D:/work/projects` repository untouched.
+  Do not merge or force-push `main`.
 - Use `active` for remaining/unverified behavior and `deactive` only after whole owned-subtree verification. A partial graph cannot establish project completion.
 
 ## Execution artifacts and authority
@@ -32,7 +35,7 @@
 | `docs/migration/source-inventory.json` | Baseline source-to-target coverage, including non-`.py` Python |
 | `docs/migration/work-queue.json` | One canonical task per inventory item, workstream, dependency readiness, owner and evidence |
 | `docs/migration/work-queue.md` | Coverage counts and dispatch rules |
-| `docs/migration/contracts/<task-id>.md` | Source symbols, exact Rust interface, dependency providers, error/ownership/macro behavior and named test assertions |
+| Git commits, labeled issues and PRs | Source symbols, interface decisions, findings, check results and handoffs; existing lasting architecture contracts may be referenced |
 | `docs/migration/prompts/coordinator.md` | Persistent execution protocol and restart procedure |
 | `docs/migration/prompts/translator.md` | Worker prompt, instantiated for each task |
 | `docs/migration/prompts/reviewer.md` | Independent review and completion verdict |
@@ -88,13 +91,18 @@ Do not introduce an all-purpose dynamic value container or type system without s
 - [ ] Inventory nanobind/CPython dependencies and distinguish existing C APIs from Python-only bindings. Do not assume PJRT C covers every required JAX operation.
 - [ ] Resolve Q-04 (first supported platform/backend) before claiming a working native build or native end-to-end gate. This decision does not gate independent Python-to-Rust translation; native C/C++ remains unchanged and native-only gaps stay explicit.
 - [ ] Specify exact library versions, target artifacts, exported symbols, struct/version checks, destruction order and error ownership before writing unsafe calls.
-- [ ] Use an existing independent native API where sufficient; otherwise plan a minimal C/C++ interface adapter preserving backend algorithms. Track every missing native capability.
+- [x] Use an existing independent native API where sufficient; otherwise plan a minimal C/C++ interface adapter preserving backend algorithms. Track every missing native capability. Configuration boundary (R-25/Q-08, PR #17): the algorithm lives in `jaxlib/native/config` behind a C ABI with Rust bindings in `jaxlib/config.rs`; upstream `jax/jaxlib/config.{h,cc}` is untouched because `/jax/` is an unversioned checkout. Track registry integration and remaining option coverage in issue #18.
 - [ ] Replace Python build orchestration with Rust/native build steps and verify dependency builds do not execute Python.
 - [ ] Test real native initialization, error propagation and resource release on the selected target. Mocks cannot satisfy this gate.
 
 ## Task 4: Implement core programs and transformations
 
 **Files:** `src/_src/core.rs`, upstream-corresponding tracing/linear utilities, `src/_src/interpreters/`, `src/_src/api.rs`, custom differentiation modules and tests; add files only as their queue contracts are ready.
+
+**Contract progress** (see `docs/migration/contracts/core-ir.md`):
+- Foundations / R-23 PyTree: `src/_src/traceback_util.rs` (`register_exclusion`, `filter_traceback`, `TracebackFilteringMode`, `api_boundary`), Rust PyTree layer in `src/_src/tree_util.rs` + `src/_src/tree.rs` + public `jax::{tree, tree_util}` (`PyTreeRegistry`, `PyTreeDef`, key-path traversal, `tree_map`, `tree_transpose`, `tree_broadcast`, `register_pytree_node`/`register_pytree_with_keys`/`register_static`, `PyTreeKeyPaths`), `src/_src/linear_util.rs` (`WrappedFun`, `wrap_init`, `annotate`, `transformation2`, `transformation_with_aux2`, `WrappedFunCache`), and `src/_src/ad_util.rs` (`Zero`, `SymbolicZero`, `add_jaxvals_p`, `stop_gradient_p`, `zeros_like_p`, `add_jaxvals`, `zeros_like_aval`, `zero_from_primal`) with macro facades and focused tests.
+- Core IR Slices A–C (`src/_src/core.rs`): `Var`/`DropVar`/`Literal`/`Atom`, `PrimitiveRef`, `AbstractValue`, `DebugInfo`, `Jaxpr`, `JaxprEqn`, `JaxprEqnContext` + provider and manager, `SourceInfo`/`new_source_info`, `resolve_input_effects`, `new_jaxpr_eqn`, `positional_effects`, `subst_input_effects`, `eqn_effects`, `Inline`, `shift_arg_names`, `join_effects`, `jaxpr_const_args`/`eqn_params_const_args`, and `eval_jaxpr`/`jaxpr_as_fun`.
+- Core IR Slice D (`src/_src/interpreters/partial_eval.rs` + `util::toposort`): `PartialVal`, `partition_pvals`, `JaxprTrace`, `JaxprTracer`, `new_eqn_recipe`, `tracers_to_jaxpr`, `make_jaxpr_effects`, `move_envvars`/`separate_consts`/`convert_constvars_jaxpr`, `trace_to_jaxpr_nounits`/`trace_to_subjaxpr_nounits_fwd`, `dce_jaxpr`/`dce_jaxpr_consts`/`dce_jaxpr_closed_call_rule`, and `DynamicJaxprTrace`/`DynamicJaxprTracer`/`JaxprStackFrame`/`TracingEqn`. Next: `interpreters/{ad,batching}.rs`, remaining `partial_eval` custom/remat rules, and `api_util.rs`.
 
 **Consumes:** verified foundation types and native contracts. **Produces:** Jaxpr/tracing/effects, AD, batching, partial evaluation, lowering and API behavior matching baseline semantics.
 
@@ -135,15 +143,15 @@ Do not introduce an all-purpose dynamic value container or type system without s
 - [ ] Build/run examples and compile documentation code in their real namespaces. Do not silently delete executable Python examples to clear the inventory.
 - [ ] Audit non-`.py` shell/Bazel/workflow/native source for hidden Python invocations and dependencies.
 
-## Task 8: Execute the continuous worker/reviewer loop
+## Task 8: Execute the continuous implementation loop
 
-**Files:** queue, per-task contracts, prompts, progress and evidence artifacts; coordinator-owned Cargo/module wiring.
+**Tracking:** commits, labeled issues and PRs; machine receipts in `.degraph` and `.gitnexus`; coordinator-owned Cargo/module wiring. Do not create per-task contracts, review reports or checkpoint documents. Update documentation only for lasting requirements, architecture or API decisions.
 
 - [ ] Fill available worker slots with disjoint ready tasks. Before dispatch, instantiate every placeholder in the translator prompt and reserve files/targets.
 - [ ] If a provider contract is missing, assign bounded contract discovery; do not tell a worker to invent shared APIs and continue blindly. Only semantic behavior genuinely indeterminate from source/spec is a coordinator-to-user question; source-defined work continues.
 - [ ] For every decorator-bearing task, perform the canonical decorator/macro-map lookup before translation. Verify shared implementation core, options/defaults, expression order/count, hygiene, and stacked transformation order. A planned macro or pending mapping never counts as support, but a missing entry does not block implementing a source-defined equivalent. Use `jax::macros::<upstream-relative>!` for bang forms whenever the matching source-facing function/attribute identifier is already exported; preserve `jax::<upstream-relative>` for functions and `#[jax::<upstream-relative>]` for attributes.
-- [ ] Integrate shared module/export/Cargo changes. Run the task's named behavior and macro tests, then request independent review.
-- [ ] On findings, return a concrete fix task to the owner and keep graph state active. Re-review corrected behavior.
+- [ ] Integrate shared module/export/Cargo changes. Review the affected source behavior once, consolidating findings before returning them to the owner. Batch meaningful behavior/macro checks with integration; use an independent reviewer only when the change needs one.
+- [ ] On findings, return one concrete fix task to the owner and keep graph state active. Check the affected fixes and regressions; repeat broader checks only when new evidence justifies them.
 - [ ] Refresh the Rust-only GitNexus index and verify source coverage/exclusion, query affected symbols/flows, and run structural checks. Record source hashes if Git freshness is unknown.
 - [ ] Only then update the exact owned working subtree, inspect parent/crossing-edge effects and record durable receipts. Keep baselines unchanged.
 - [ ] Select the next ready task and repeat; do not stop merely because the initial batch passes. If all remaining tasks are blocked, record exact blockers and continue independent contract discovery or ask the specific required decision.
@@ -155,7 +163,7 @@ Do not introduce an all-purpose dynamic value container or type system without s
 - [ ] Current Rust GitNexus coverage includes intended library, macros, FFI, tests, benchmarks, examples and tooling; excludes `/jax/` and artifacts; no unresolved structural or review findings remain.
 - [ ] Run formatting, Clippy, all applicable test targets, compile-fail/macro tests, documentation/examples, numerical and real native end-to-end suites on selected platforms/backends.
 - [ ] Build and run in a Python-free environment, including native dependency builds and CI entrypoints; verify no Python loader/runtime requirement.
-- [ ] Review requirements R-01 through R-20 and record evidence per requirement and accepted language differences. Verify that external NumPy is not ported or required at runtime, while `jax.numpy` is fully translated. Only after all gates pass declare the whole translation complete.
+- [ ] Review all confirmed requirements and record evidence per requirement and accepted language differences. Verify that external NumPy is not ported or required at runtime, while `jax.numpy` is fully translated. After these translation gates pass, execute Task 10 before declaring final delivery complete.
 
 ## Review focus
 
@@ -182,3 +190,17 @@ the central IR/tracing dependency investigation has a concrete
 as their actual dependencies and worker slots become available. Neither a
 low-level ABI fixture nor a data-type declaration substitutes for the required
 native execution or transformation behavior.
+
+## Task 10: Rename PyTree to RustTree after the full translation
+
+**User decision:** confirmed on 2026-12-14 (R-23/R-24, Q-07). Implement the
+equivalent PyTree layer in Rust during the translation; keep original native
+PyTree files and XLA/PJRT algorithms unchanged. Keep PyTree naming until all
+baseline translation work is finished. This naming migration is the final
+planned task, not an early implementation rename.
+
+- [ ] Verify that the entire baseline Python, stub, test, notebook, embedded and generated inventory has been translated and the full-scope translation gates in Task 9 pass.
+- [ ] Rename PyTree to RustTree consistently in Rust-owned implementation/API names, exports, macros, callers, tests and documentation, preserving the required module hierarchy and upstream/native reference attribution.
+- [ ] Leave original upstream/native files and their PyTree names unchanged; this task does not authorize native edits or backend algorithm rewrites.
+- [ ] Refresh Rust-only GitNexus and affected source mappings/receipts; verify full coverage and no unresolved findings while preserving the upstream graphs.
+- [ ] Repeat final behavior, macro, build, Python-free native and whole-project acceptance checks after the rename. Declare final delivery complete only after these checks pass.

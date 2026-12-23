@@ -10,6 +10,7 @@ use std::sync::Arc;
 
 use num_bigint::BigInt;
 
+use crate::_src::clusters::cloud_tpu_cluster::TpuMetadataProvider;
 use crate::_src::logging_config::{self, LogLevel};
 
 /// The source class-registration order after `clusters/__init__.py` imports
@@ -17,6 +18,17 @@ use crate::_src::logging_config::{self, LogLevel};
 /// GCE before GKE, while K8s inherits the base class's empty name.
 pub const DEFAULT_CLUSTER_IMPORT_ORDER: &[&str] =
     &["ompi", "slurm", "mpi4py", "tpu", "gcetpu", "gketpu", ""];
+
+/// Public names re-exported by the source `clusters/__init__.py`, in order.
+pub const DEFAULT_CLUSTER_EXPORT_ORDER: &[&str] = &[
+    "ClusterEnv",
+    "OmpiCluster",
+    "SlurmCluster",
+    "Mpi4pyCluster",
+    "GkeTpuCluster",
+    "GceTpuCluster",
+    "K8sCluster",
+];
 
 /// Cloud TPU status supplied by the owning cloud-TPU provider.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -31,12 +43,22 @@ pub enum CloudTpuStatus {
 pub trait ClusterContext {
     fn env(&self, name: &str) -> Option<String>;
 
+    /// Optional metadata/file seam used by the Cloud TPU providers.  The
+    /// default context deliberately has no HTTP, DNS, or filesystem adapter.
+    fn tpu_metadata_provider(&self) -> Option<&dyn TpuMetadataProvider> {
+        None
+    }
+
     fn cloud_tpu_status(&self) -> CloudTpuStatus {
         CloudTpuStatus::Unknown
     }
 
     /// Optional MPI4Py-equivalent dependency used by Open MPI 5+.
     fn mpi4py_provider(&self) -> Option<&dyn Mpi4pyProvider> {
+        None
+    }
+
+    fn k8s_api_provider(&self) -> Option<&dyn super::k8s_cluster::K8sApiProvider> {
         None
     }
 }
@@ -288,26 +310,14 @@ pub fn default_cluster_registry() -> ClusterRegistry {
     let mut registry = ClusterRegistry::new();
     registry.register(crate::_src::clusters::ompi_cluster::OmpiCluster);
     registry.register(crate::_src::clusters::slurm_cluster::SlurmCluster);
-    registry.register(UnsupportedClusterEnv {
-        name: "mpi4py",
-        source_class_name: "Mpi4pyCluster",
-    });
+    registry.register(crate::_src::clusters::mpi4py_cluster::Mpi4pyCluster);
     registry.register(UnsupportedClusterEnv {
         name: "tpu",
         source_class_name: "BaseTpuCluster",
     });
-    registry.register(UnsupportedClusterEnv {
-        name: "gcetpu",
-        source_class_name: "GceTpuCluster",
-    });
-    registry.register(UnsupportedClusterEnv {
-        name: "gketpu",
-        source_class_name: "GkeTpuCluster",
-    });
-    registry.register(UnsupportedClusterEnv {
-        name: "",
-        source_class_name: "K8sCluster",
-    });
+    registry.register(crate::_src::clusters::cloud_tpu_cluster::GceTpuCluster);
+    registry.register(crate::_src::clusters::cloud_tpu_cluster::GkeTpuCluster);
+    registry.register(crate::_src::clusters::k8s_cluster::K8sCluster);
     registry
 }
 

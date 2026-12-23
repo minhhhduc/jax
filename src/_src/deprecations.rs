@@ -22,6 +22,7 @@
 //! `@functools.cache`; failed attribute lookups are not cached.
 
 use std::cell::RefCell;
+use std::cmp::Ordering;
 use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::panic::Location;
@@ -29,6 +30,8 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use num_bigint::BigInt;
 use unicode_general_category::{GeneralCategory, get_general_category};
+
+pub use jax_macros::dataclass;
 
 const CPYTHON_UNICODE_VERSION: (u64, u64, u64) = (15, 0, 0);
 const _: () = assert!(
@@ -212,9 +215,11 @@ pub fn is_accelerated_attribute<T>(
 }
 
 /// State for one named deprecation.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy)]
+#[dataclass(slots, init = generated, eq = derive, repr = source_bool)]
 pub struct DeprecationState {
     /// Whether this deprecation has been accelerated from warning to error.
+    #[dataclass(default = false)]
     pub accelerated: bool,
 }
 
@@ -326,6 +331,55 @@ fn emit_warning(
     emit_warning_with_category(message, stacklevel, module, caller, "DeprecationWarning")
 }
 
+/// What a scoped warning interceptor wants done with a warning.
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+pub enum WarningAction {
+    /// The interceptor consumed the warning; nothing else is delivered.
+    Handled,
+    /// The interceptor turns the warning into an error.
+    Raise,
+}
+
+/// A thread-local warning interceptor.
+///
+/// Returning `None` declines the warning and lets lower interceptors (and the
+/// process-wide handler) see it. Interceptors run before the filter/dedup
+/// pipeline so a scoped capture observes every occurrence, which is what makes
+/// the source test-capture utilities thread-safe.
+pub type WarningInterceptor = Arc<dyn Fn(&Warning) -> Option<WarningAction> + Send + Sync>;
+
+thread_local! {
+    static INTERCEPTORS: RefCell<Vec<WarningInterceptor>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Pops its interceptor when dropped.
+pub struct WarningScope(());
+
+impl Drop for WarningScope {
+    fn drop(&mut self) {
+        INTERCEPTORS.with(|stack| {
+            stack.borrow_mut().pop();
+        });
+    }
+}
+
+/// Pushes a thread-local warning interceptor for the scope's lifetime.
+pub fn push_warning_interceptor(interceptor: WarningInterceptor) -> WarningScope {
+    INTERCEPTORS.with(|stack| stack.borrow_mut().push(interceptor));
+    WarningScope(())
+}
+
+/// Runs the thread-local interceptors from newest to oldest.
+fn run_warning_interceptors(warning: &Warning) -> Option<WarningAction> {
+    let stack: Vec<WarningInterceptor> = INTERCEPTORS.with(|stack| stack.borrow().clone());
+    for interceptor in stack.iter().rev() {
+        if let Some(action) = interceptor(warning) {
+            return Some(action);
+        }
+    }
+    None
+}
+
 fn emit_warning_with_category(
     message: &str,
     stacklevel: BigInt,
@@ -333,6 +387,24 @@ fn emit_warning_with_category(
     caller: &'static Location<'static>,
     category: &str,
 ) -> Result<(), DeprecationError> {
+    let intercepted = Warning {
+        message: message.to_owned(),
+        stacklevel: stacklevel.clone(),
+        category: category.to_owned(),
+        module: module.map(str::to_owned),
+        file: caller.file().to_owned(),
+        line: caller.line(),
+    };
+    match run_warning_interceptors(&intercepted) {
+        Some(WarningAction::Handled) => return Ok(()),
+        Some(WarningAction::Raise) => {
+            return Err(DeprecationError {
+                class: ErrorClass::Custom(category.to_owned()),
+                message: message.to_owned(),
+            });
+        }
+        None => {}
+    }
     let filter = *warning_filter()
         .lock()
         .expect("deprecation warning filter poisoned");
@@ -388,11 +460,11 @@ fn emit_warning_with_category(
         .lock()
         .expect("deprecation warning store poisoned")
         .push(warning.clone());
-    if let Some(handler) = warning_handler()
+    let handler = warning_handler()
         .lock()
         .expect("deprecation warning handler poisoned")
-        .clone()
-    {
+        .clone();
+    if let Some(handler) = handler {
         handler(&warning);
     } else {
         eprintln!(
@@ -572,6 +644,139 @@ pub fn python_repr(value: &str) -> String {
     }
     rendered.push(quote);
     rendered
+}
+
+/// Formats a binary64 with CPython's shortest-round-trip decimal style.
+///
+/// Rust's shortest formatter leaves exact decimal ties unspecified.  Compare
+/// those ties against the exact binary value and select the even decimal
+/// candidate, matching CPython's mode-0 dtoa path.
+pub(crate) fn python_float_repr(value: f64) -> String {
+    if value.is_nan() {
+        return "nan".to_owned();
+    }
+    if value == f64::INFINITY {
+        return "inf".to_owned();
+    }
+    if value == f64::NEG_INFINITY {
+        return "-inf".to_owned();
+    }
+    let negative = value.is_sign_negative();
+    if value == 0.0 {
+        return if negative { "-0.0" } else { "0.0" }.to_owned();
+    }
+
+    let magnitude = value.abs();
+    let rendered = format!("{magnitude:e}");
+    let (mantissa, exponent) = rendered.split_once('e').expect("Rust float exponent");
+    let exponent = exponent.parse::<i32>().expect("Rust float exponent");
+    let digits = mantissa.replace('.', "");
+    let mut coefficient = BigInt::parse_bytes(digits.as_bytes(), 10)
+        .expect("Rust float mantissa is a decimal integer");
+    let mut decimal_exponent = exponent - (digits.len() as i32 - 1);
+
+    while (&coefficient % 10_u8) == BigInt::from(0_u8) {
+        coefficient /= 10_u8;
+        decimal_exponent += 1;
+    }
+
+    if (&coefficient % 2_u8) != BigInt::from(0_u8) {
+        let lower = &coefficient - 1_u8;
+        let upper = &coefficient + 1_u8;
+        let lower_midpoint = (&coefficient * 2_u8) - 1_u8;
+        let upper_midpoint = (&coefficient * 2_u8) + 1_u8;
+        if compare_binary_to_decimal_midpoint(magnitude, &lower_midpoint, decimal_exponent)
+            == Ordering::Equal
+            && decimal_candidate_roundtrips(&lower, decimal_exponent, magnitude)
+        {
+            coefficient = lower;
+        } else if compare_binary_to_decimal_midpoint(magnitude, &upper_midpoint, decimal_exponent)
+            == Ordering::Equal
+            && decimal_candidate_roundtrips(&upper, decimal_exponent, magnitude)
+        {
+            coefficient = upper;
+        }
+    }
+
+    while (&coefficient % 10_u8) == BigInt::from(0_u8) {
+        coefficient /= 10_u8;
+        decimal_exponent += 1;
+    }
+
+    let digits = coefficient.to_string();
+    let decimal_point = decimal_exponent + digits.len() as i32;
+    let mut output = if decimal_point <= -4 || decimal_point > 16 {
+        let exponent = decimal_point - 1;
+        let mut scientific = String::with_capacity(digits.len() + 8);
+        scientific.push(digits.as_bytes()[0] as char);
+        if digits.len() > 1 {
+            scientific.push('.');
+            scientific.push_str(&digits[1..]);
+        }
+        scientific.push('e');
+        scientific.push(if exponent < 0 { '-' } else { '+' });
+        scientific.push_str(&format!("{:02}", exponent.unsigned_abs()));
+        scientific
+    } else if decimal_point <= 0 {
+        format!("0.{}{}", "0".repeat((-decimal_point) as usize), digits)
+    } else if decimal_point as usize >= digits.len() {
+        format!(
+            "{}{}.0",
+            digits,
+            "0".repeat(decimal_point as usize - digits.len())
+        )
+    } else {
+        let split = decimal_point as usize;
+        format!("{}.{}", &digits[..split], &digits[split..])
+    };
+
+    if negative {
+        output.insert(0, '-');
+    }
+    output
+}
+
+fn compare_binary_to_decimal_midpoint(
+    value: f64,
+    midpoint: &BigInt,
+    decimal_exponent: i32,
+) -> Ordering {
+    let bits = value.to_bits();
+    let exponent_bits = ((bits >> 52) & 0x7ff) as i32;
+    let significand = if exponent_bits == 0 {
+        bits & ((1_u64 << 52) - 1)
+    } else {
+        (1_u64 << 52) | (bits & ((1_u64 << 52) - 1))
+    };
+    let binary_exponent = if exponent_bits == 0 {
+        -1074
+    } else {
+        exponent_bits - 1023 - 52
+    } + 1;
+
+    let mut left_numerator = BigInt::from(significand);
+    let mut left_denominator = BigInt::from(1_u8);
+    if binary_exponent >= 0 {
+        left_numerator <<= binary_exponent as usize;
+    } else {
+        left_denominator <<= (-binary_exponent) as usize;
+    }
+
+    let mut right_numerator = midpoint.clone();
+    let mut right_denominator = BigInt::from(1_u8);
+    if decimal_exponent >= 0 {
+        right_numerator *= BigInt::from(10_u8).pow(decimal_exponent as u32);
+    } else {
+        right_denominator *= BigInt::from(10_u8).pow((-decimal_exponent) as u32);
+    }
+
+    (left_numerator * right_denominator).cmp(&(right_numerator * left_denominator))
+}
+
+fn decimal_candidate_roundtrips(coefficient: &BigInt, decimal_exponent: i32, value: f64) -> bool {
+    format!("{coefficient}e{decimal_exponent}")
+        .parse::<f64>()
+        .is_ok_and(|parsed| parsed.to_bits() == value.to_bits())
 }
 
 fn is_python_printable(character: char) -> bool {
@@ -760,4 +965,113 @@ macro_rules! warn_deprecation {
 #[macro_export]
 macro_rules! warn_deprecation_with_factory {
     ($id:expr, $message:expr, $stacklevel:expr, $factory:expr $(,)?) => {{ $crate::_src::deprecations::warn_with_error_factory($id, $message, $stacklevel, $factory) }};
+}
+
+/// Serialization for library tests that mutate the warning provider.
+///
+/// The provider state is process-global, mirroring CPython's process-wide
+/// `warnings` state, so parallel tests in one binary observe each other's
+/// filter, queue, and handler mutations. Serializing those tests and restoring
+/// the default state on drop keeps each test's observation deterministic
+/// without weakening the assertions, including after a panic.
+#[cfg(test)]
+pub(crate) mod test_support {
+    use std::sync::{Mutex, MutexGuard};
+
+    static WARNING_STATE_LOCK: Mutex<()> = Mutex::new(());
+
+    pub(crate) struct WarningStateGuard {
+        _lock: MutexGuard<'static, ()>,
+    }
+
+    impl WarningStateGuard {
+        pub(crate) fn new() -> Self {
+            let lock = WARNING_STATE_LOCK
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            super::reset_warning_filter();
+            super::clear_warning_handler();
+            super::clear_warnings();
+            Self { _lock: lock }
+        }
+    }
+
+    impl Drop for WarningStateGuard {
+        fn drop(&mut self) {
+            super::reset_warning_filter();
+            super::clear_warning_handler();
+            super::clear_warnings();
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+
+    #[test]
+    fn warning_handler_callback_runs_after_handler_lock_release() {
+        let _warning_state = test_support::WarningStateGuard::new();
+        let callback_reentered = Arc::new(AtomicBool::new(false));
+        let callback_reentered_for_handler = Arc::clone(&callback_reentered);
+        let replacement_calls = Arc::new(AtomicUsize::new(0));
+        let replacement_calls_for_handler = Arc::clone(&replacement_calls);
+        let replacement: WarningHandler = Arc::new(move |warning| {
+            // Count only this test's targeted follow-up warning. Unrelated
+            // warning traffic may use the replacement handler concurrently.
+            if warning.message == "handler-lock-regression-2" {
+                replacement_calls_for_handler.fetch_add(1, Ordering::SeqCst);
+            }
+        });
+        set_warning_filter(WarningFilter::Always);
+        install_warning_handler(Arc::new(move |warning| {
+            if warning.message != "handler-lock-regression" {
+                return;
+            }
+            // Re-enter the process-global handler registry from the callback.
+            // This is deterministic for this thread and proves the handler
+            // mutex is not held across user callback execution; a try_lock()
+            // probe could fail because an unrelated warning thread owns it.
+            install_warning_handler(Arc::clone(&replacement));
+            callback_reentered_for_handler.store(true, Ordering::SeqCst);
+        }));
+
+        warn_with_category("handler-lock-regression", "RuntimeWarning", 1_u8).unwrap();
+        warn_with_category("handler-lock-regression-2", "RuntimeWarning", 1_u8).unwrap();
+
+        assert!(callback_reentered.load(Ordering::SeqCst));
+        assert_eq!(replacement_calls.load(Ordering::SeqCst), 1);
+    }
+
+    #[test]
+    fn python_float_repr_matches_cpython_shortest_style_and_ties() {
+        let tie_down = 2_f64.powi(50) + 0.25;
+        let tie_up = 2_f64.powi(50) + 0.75;
+        assert_eq!(python_float_repr(tie_down), "1125899906842624.2");
+        assert_eq!(python_float_repr(tie_up), "1125899906842624.8");
+        assert_eq!(python_float_repr(-tie_down), "-1125899906842624.2");
+        assert_eq!(python_float_repr(-tie_up), "-1125899906842624.8");
+        assert_eq!(python_float_repr(2_f64.powi(-24)), "5.960464477539063e-08");
+        assert_eq!(
+            python_float_repr(-2_f64.powi(-24)),
+            "-5.960464477539063e-08"
+        );
+        assert_eq!(python_float_repr(2_f64.powi(-25)), "2.9802322387695312e-08");
+        assert_eq!(python_float_repr(1e-4), "0.0001");
+        assert_eq!(python_float_repr(1e-5), "1e-05");
+        assert_eq!(python_float_repr(1e15), "1000000000000000.0");
+        assert_eq!(python_float_repr(1e16), "1e+16");
+    }
+
+    #[test]
+    fn python_float_repr_handles_special_binary64_values() {
+        assert_eq!(python_float_repr(0.0), "0.0");
+        assert_eq!(python_float_repr(-0.0), "-0.0");
+        assert_eq!(python_float_repr(f64::from_bits(1)), "5e-324");
+        assert_eq!(python_float_repr(f64::MAX), "1.7976931348623157e+308");
+        assert_eq!(python_float_repr(f64::NAN), "nan");
+        assert_eq!(python_float_repr(f64::INFINITY), "inf");
+        assert_eq!(python_float_repr(f64::NEG_INFINITY), "-inf");
+    }
 }

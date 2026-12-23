@@ -35,6 +35,12 @@ coordinator confirm that it is complete.
 
 ## Source-scoped parallel worktrees
 
+Current reviewable branch checkpoint: `work/core-primitive-state` at
+`0f6f57b094d53b6b702371995b53ac68d45fae63`, saved remotely and tracked in
+[draft PR #1](https://github.com/minhhhduc/jax/pull/1) against
+`work/jax-0.12.1-port`. Independent review and integration remain pending;
+publishing this draft does not mark its source subtree complete.
+
 Use linked worktrees under the ignored project-local `.worktrees/` directory.
 Each worker receives a dedicated branch and a disjoint source/documentation
 ownership set. A worker must not edit another worker's owned files, and a

@@ -3,14 +3,16 @@
 //! This module owns only the platform loader boundary. It does not select a
 //! backend, call PJRT operations, or manufacture a fallback API table.
 
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 #[cfg(unix)]
 use std::ffi::{CStr, c_char, c_int};
 use std::fmt;
 use std::marker::PhantomData;
-use std::mem::transmute;
+use std::mem::{transmute, transmute_copy};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
+use std::rc::{Rc, Weak};
 
 use crate::pjrt_c_api::{PJRT_Api, PjrtAbiError, ValidatedApiPrefix, validate_api_ptr};
 
@@ -51,6 +53,8 @@ pub enum PjrtLoaderError {
     },
     /// An internal handle operation was attempted after explicit close.
     HandleClosed,
+    /// The library still has an owned PJRT client/API lease.
+    ActiveLeases { path: PathBuf },
 }
 
 impl fmt::Display for PjrtLoaderError {
@@ -95,6 +99,10 @@ impl fmt::Display for PjrtLoaderError {
                 Ok(())
             }
             Self::HandleClosed => f.write_str("PJRT library handle is already closed"),
+            Self::ActiveLeases { path } => write!(
+                f,
+                "cannot close PJRT library {path:?} while a native client lease is active"
+            ),
         }
     }
 }
@@ -118,9 +126,14 @@ impl From<PjrtAbiError> for PjrtLoaderError {
 ///
 /// The view contains a raw pointer only for future, explicitly mapped PJRT
 /// operations. It does not expose a Rust reference to the foreign vtable.
+/// The shared state also permits a successfully-created client to retain a
+/// strong DSO lease after this temporary view is dropped.
+#[derive(Clone)]
 pub struct PjrtApi<'owner> {
     pointer: NonNull<PJRT_Api>,
     metadata: ValidatedApiPrefix,
+    state: Weak<LibraryState>,
+    _lease: Option<Rc<LibraryState>>,
     _owner: PhantomData<&'owner PjrtApiLoader>,
     _not_send_sync: PhantomData<*mut ()>,
 }
@@ -136,6 +149,24 @@ impl<'owner> PjrtApi<'owner> {
     /// The pointer is valid only while this view's loader borrow remains live.
     pub fn as_ptr(&self) -> *const PJRT_Api {
         self.pointer.as_ptr()
+    }
+
+    /// Clone this API pointer together with its DSO lease for an owned native
+    /// operation. The shared state keeps the library mapped until the final
+    /// lease is dropped.
+    pub(crate) fn owned(&self) -> PjrtApi<'static> {
+        PjrtApi {
+            pointer: self.pointer,
+            metadata: self.metadata,
+            state: Weak::clone(&self.state),
+            _lease: Some(
+                self.state
+                    .upgrade()
+                    .expect("an API view can only be owned while its loader is open"),
+            ),
+            _owner: PhantomData,
+            _not_send_sync: PhantomData,
+        }
     }
 }
 
@@ -202,15 +233,36 @@ impl PjrtApiLoader {
     /// Copied [`Self::metadata`] remains available after close, but no raw API
     /// view can be created once the native library handle is closed.
     pub fn api(&self) -> Result<PjrtApi<'_>, PjrtLoaderError> {
-        if self.library.raw.is_none() {
+        if self.library.state.raw.borrow().is_none() {
             return Err(PjrtLoaderError::HandleClosed);
         }
         Ok(PjrtApi {
             pointer: self.api,
             metadata: self.metadata,
+            state: Rc::downgrade(&self.library.state),
+            _lease: None,
             _owner: PhantomData,
             _not_send_sync: PhantomData,
         })
+    }
+
+    /// Resolve a caller-declared function pointer from the still-open module.
+    ///
+    /// The returned pointer does not hold a loader lease. It remains callable
+    /// after this loader is dropped only when another owned PJRT object retains
+    /// the same library state. The symbol name must be NUL-terminated and the
+    /// caller must choose `T` with the exact exported C ABI.
+    ///
+    /// # Safety
+    ///
+    /// The caller must provide a trusted module and an exact function-pointer
+    /// type for the requested symbol. The returned pointer must not be called
+    /// after the final library lease is dropped.
+    pub unsafe fn symbol<T: Copy>(&self, symbol: &[u8]) -> Result<T, PjrtLoaderError> {
+        let address = self.library.symbol(symbol)?;
+        // SAFETY: The caller promises that `T` is the exact function-pointer
+        // ABI exported by this symbol. Copying the pointer does not invoke it.
+        Ok(unsafe { transmute_copy(&address) })
     }
 
     /// Explicitly close the library. On a close error ownership is retained
@@ -226,12 +278,44 @@ impl PjrtApiLoader {
     pub fn close(&mut self) -> Result<(), PjrtLoaderError> {
         self.library.close()
     }
+
+    /// Pin this loaded native library for the remainder of the process so
+    /// [`Self::close`] and [`Drop`] do not unload it via `dlclose`/`FreeLibrary`.
+    ///
+    /// Needed for real XLA PJRT plugins (such as `pjrt_c_api_cpu_plugin.so`)
+    /// whose static C++ destructors can fault during dynamic unload.
+    pub fn pin_for_process(&self) {
+        self.library.state.pinned.set(true);
+    }
+
+    /// Return whether this library is pinned for the process lifetime.
+    pub fn is_pinned(&self) -> bool {
+        self.library.state.pinned.get()
+    }
+}
+
+#[derive(Debug)]
+struct LibraryState {
+    raw: RefCell<Option<NonNull<c_void>>>,
+    path: PathBuf,
+    pinned: Cell<bool>,
+}
+
+impl Drop for LibraryState {
+    fn drop(&mut self) {
+        if self.pinned.get() {
+            return;
+        }
+        let raw = self.raw.get_mut().take();
+        if let Some(raw) = raw {
+            let _ = release_platform_handle(raw);
+        }
+    }
 }
 
 #[derive(Debug)]
 struct LibraryHandle {
-    raw: Option<NonNull<c_void>>,
-    path: PathBuf,
+    state: Rc<LibraryState>,
 }
 
 #[derive(Debug)]
@@ -263,8 +347,11 @@ impl LibraryHandle {
                 }
             })?;
             return Ok(Self {
-                raw: Some(raw),
-                path: path.to_path_buf(),
+                state: Rc::new(LibraryState {
+                    raw: RefCell::new(Some(raw)),
+                    path: path.to_path_buf(),
+                    pinned: Cell::new(false),
+                }),
             });
         }
 
@@ -287,8 +374,11 @@ impl LibraryHandle {
                 code: None,
             })?;
             return Ok(Self {
-                raw: Some(raw),
-                path: path.to_path_buf(),
+                state: Rc::new(LibraryState {
+                    raw: RefCell::new(Some(raw)),
+                    path: path.to_path_buf(),
+                    pinned: Cell::new(false),
+                }),
             });
         }
 
@@ -301,7 +391,7 @@ impl LibraryHandle {
 
     #[allow(clippy::needless_return)]
     fn symbol(&self, symbol: &[u8]) -> Result<*mut c_void, PjrtLoaderError> {
-        let Some(raw) = self.raw else {
+        let Some(raw) = *self.state.raw.borrow() else {
             return Err(PjrtLoaderError::HandleClosed);
         };
         #[cfg(windows)]
@@ -360,6 +450,14 @@ impl LibraryHandle {
 
     #[allow(clippy::needless_return)]
     fn close(&mut self) -> Result<(), PjrtLoaderError> {
+        if self.state.pinned.get() {
+            return Ok(());
+        }
+        if Rc::strong_count(&self.state) > 1 {
+            return Err(PjrtLoaderError::ActiveLeases {
+                path: self.state.path.clone(),
+            });
+        }
         self.close_with(release_platform_handle)
     }
 
@@ -367,24 +465,26 @@ impl LibraryHandle {
     where
         F: FnMut(NonNull<c_void>) -> Result<(), CloseFailure>,
     {
-        let Some(raw) = self.raw else {
+        let Some(raw) = *self.state.raw.borrow() else {
             return Ok(());
         };
         if let Err(error) = release(raw) {
             return Err(PjrtLoaderError::Close {
-                path: self.path.clone(),
+                path: self.state.path.clone(),
                 message: error.message,
                 code: error.code,
             });
         }
-        self.raw = None;
+        *self.state.raw.borrow_mut() = None;
         Ok(())
     }
 }
 
 impl Drop for LibraryHandle {
     fn drop(&mut self) {
-        let _ = self.close();
+        if Rc::strong_count(&self.state) == 1 {
+            let _ = self.close();
+        }
     }
 }
 
@@ -427,26 +527,30 @@ fn release_platform_handle(_raw: NonNull<c_void>) -> Result<(), CloseFailure> {
 }
 
 #[cfg(windows)]
-type Hmodule = *mut c_void;
+pub(crate) type Hmodule = *mut c_void;
 
+// Shared with the configuration loader so the crate declares each platform
+// symbol exactly once.
 #[cfg(windows)]
 unsafe extern "system" {
-    fn LoadLibraryW(name: *const u16) -> Hmodule;
-    fn GetProcAddress(module: Hmodule, name: *const u8) -> *mut c_void;
-    fn FreeLibrary(module: Hmodule) -> i32;
+    pub(crate) fn LoadLibraryW(name: *const u16) -> Hmodule;
+    pub(crate) fn GetProcAddress(module: Hmodule, name: *const u8) -> *mut c_void;
+    pub(crate) fn FreeLibrary(module: Hmodule) -> i32;
 }
 
 #[cfg(unix)]
-const RTLD_NOW: c_int = 2;
-#[cfg(unix)]
-const RTLD_LOCAL: c_int = 0;
+pub(crate) const RTLD_NOW: c_int = 2;
+#[cfg(all(unix, target_vendor = "apple"))]
+pub(crate) const RTLD_LOCAL: c_int = 4;
+#[cfg(all(unix, not(target_vendor = "apple")))]
+pub(crate) const RTLD_LOCAL: c_int = 0;
 
 #[cfg(unix)]
 unsafe extern "C" {
-    fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
-    fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
-    fn dlclose(handle: *mut c_void) -> c_int;
-    fn dlerror() -> *const c_char;
+    pub(crate) fn dlopen(filename: *const c_char, flags: c_int) -> *mut c_void;
+    pub(crate) fn dlsym(handle: *mut c_void, symbol: *const c_char) -> *mut c_void;
+    pub(crate) fn dlclose(handle: *mut c_void) -> c_int;
+    pub(crate) fn dlerror() -> *const c_char;
 }
 
 #[cfg(unix)]
@@ -466,7 +570,7 @@ fn unix_dlerror_copy() -> Option<String> {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, target_env = "gnu"))]
 mod tests {
     use super::{CloseFailure, PjrtApiLoader};
     use std::path::PathBuf;
@@ -532,7 +636,7 @@ mod tests {
             .expect_err("injected close must fail");
         assert_eq!(injected_calls, 1);
         assert!(
-            loader.library.raw.is_some(),
+            loader.library.state.raw.borrow().is_some(),
             "failed close must retain ownership"
         );
         assert!(error.to_string().contains("injected close failure"));
@@ -540,7 +644,7 @@ mod tests {
 
         loader.close().expect("real retry close must succeed");
         assert!(
-            loader.library.raw.is_none(),
+            loader.library.state.raw.borrow().is_none(),
             "successful close clears ownership"
         );
         assert!(matches!(

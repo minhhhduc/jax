@@ -1,0 +1,9 @@
+//! `cpu_lgamma.py` fixture descriptors.
+
+use std::collections::BTreeMap;
+
+use super::super::export_back_compat_test_util::CompatTestData;
+
+pub fn data_2026_10_26() -> BTreeMap<&'static str, CompatTestData> {
+    super::dated_fixtures("cpu", "cpu_lgamma_ffi", "lgamma")
+}
