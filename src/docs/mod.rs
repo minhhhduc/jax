@@ -9,3 +9,4 @@ pub mod cloud_tpu_colabs_JAX_demo;
 pub mod cloud_tpu_colabs_Pmap_Cookbook;
 pub mod hijax_custom_derivatives;
 pub mod hijax_types;
+pub mod notebooks;
