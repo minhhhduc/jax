@@ -3530,3 +3530,82 @@ fn pallas_package_markers_expose_mosaic_namespace() {
     let _ = std::any::type_name::<jax::_src::pallas::mosaic::TpuCompilerParams>();
     let _ = std::any::type_name::<jax::_src::pallas::core::GridMapping>();
 }
+
+#[test]
+fn pallas_ops_helper_and_native_boundary_contracts_match_source() {
+    use std::cell::RefCell;
+    use std::sync::Arc;
+
+    use jax::_src::core::{
+        AbstractValueRef, CoreIrError, CoreIrValue, ShapedArray, SourceError, SourceErrorClass,
+    };
+    use jax::_src::host_array::HostArray;
+    use jax::_src::pallas::helpers::{
+        align_down, align_up, empty_like_aval, empty_ref_like, loop_body, loop_with_carry,
+        when, when_array,
+    };
+    use jax::_src::pallas::primitives::{
+        check_debug_print_format, check_semaphore_device_id, check_semaphore_signal_value,
+        check_semaphore_wait_value, delay_abstract_eval,
+    };
+
+    fn source_error(error: CoreIrError) -> SourceError {
+        match error {
+            CoreIrError::Source(error) => error,
+            other => panic!("expected a source error, got {other:?}"),
+        }
+    }
+    fn shaped(shape: &[usize], dtype: DType) -> AbstractValueRef {
+        AbstractValueRef::new(ShapedArray::new(
+            shape.iter().map(|&dim| num_bigint::BigInt::from(dim)).collect(),
+            dtype,
+            false,
+        ))
+    }
+
+    assert_eq!(align_up(13, 8).unwrap(), 16);
+    assert_eq!(align_down(13, 8).unwrap(), 8);
+    assert_eq!(source_error(align_down(1, 0).unwrap_err()).class(), SourceErrorClass::ZeroDivisionError);
+    assert!(source_error(align_up(usize::MAX, 2).unwrap_err()).message().contains("aligned value"));
+
+    let seen = RefCell::new(Vec::new());
+    when(true, || seen.borrow_mut().push("true"));
+    when(false, || seen.borrow_mut().push("false"));
+    assert_eq!(&*seen.borrow(), &["true"]);
+    let mut indices = Vec::new();
+    loop_body(2, 8, 2, |index| indices.push(index)).unwrap();
+    assert_eq!(indices, vec![2, 4, 6]);
+    assert_eq!(loop_with_carry(0, 4, 1, 0, |index, carry| carry + index).unwrap(), 6);
+    assert_eq!(
+        source_error(loop_body(0, 1, 0, |_| {}).unwrap_err()).class(),
+        SourceErrorClass::ZeroDivisionError
+    );
+
+    assert!(check_debug_print_format("value={} {}", 2).is_ok());
+    assert!(source_error(check_debug_print_format("{}", 0).unwrap_err())
+        .message()
+        .contains("expects 1 argument, but got 0"));
+    assert!(source_error(check_debug_print_format("{0}", 1).unwrap_err())
+        .message()
+        .contains("reference arguments by position or name"));
+
+    let scalar = shaped(&[], DType::Int16);
+    assert!(delay_abstract_eval(&scalar).is_ok());
+    let error = delay_abstract_eval(&shaped(&[1], DType::Int16)).unwrap_err();
+    assert_eq!(error.class(), SourceErrorClass::TypeError);
+    assert!(error.message().contains("scalar operand"));
+    assert!(check_semaphore_signal_value(DType::Int32).is_ok());
+    assert!(check_semaphore_wait_value(DType::Int32).is_ok());
+    assert!(check_semaphore_device_id(DType::Int32).is_ok());
+    assert!(source_error(check_semaphore_signal_value(DType::Float32).unwrap_err())
+        .message()
+        .contains("Must signal an int32 value"));
+
+    let aval = shaped(&[2], DType::Float32);
+    assert!(empty_like_aval(&aval).is_ok());
+    let error = empty_ref_like(&aval).unwrap_err();
+    assert_eq!(source_error(error).class(), SourceErrorClass::NotImplementedError);
+    let value: CoreIrValue = Arc::new(HostArray::from_vec_f32(vec![1.0])) as CoreIrValue;
+    let error = when_array(&value).unwrap_err();
+    assert_eq!(source_error(error).class(), SourceErrorClass::NotImplementedError);
+}

@@ -117,3 +117,82 @@ fn interpreter_output_initialization_reuses_aliases() {
     assert!(matches!(host(&outputs[1]).storage(), HostStorage::I32(values) if values == &vec![i32::MIN; 3]));
 }
 
+#[test]
+fn pallas_test_block_grid_and_alias_contracts_match_source() {
+    use jax::_src::core::SourceErrorClass;
+    use jax::_src::pallas::core::{
+        block_shape, ref_block_shape, BlockDim, BlockSpec, GridMappingDim, GridSpec,
+        GridSpecInput, DYNAMIC_GRID_DIM, unzip_dynamic_grid_bounds,
+    };
+
+    let dims = vec![
+        BlockDim::Blocked(4),
+        BlockDim::Squeezed,
+        BlockDim::Element { block_size: 8, padding: (1, 2) },
+    ];
+    assert_eq!(block_shape(&dims), vec![4, 1, 8]);
+    assert_eq!(ref_block_shape(&dims), vec![4, 8]);
+    assert_eq!(BlockDim::Blocked(4).start_index(3).unwrap(), 12);
+    assert!(BlockDim::BoundedSlice(4).start_index(0).is_err());
+
+    let spec = BlockSpec::new(dims.clone(), None);
+    assert!(spec.check_rank("inputs[0]", &[4, 4, 8]).is_ok());
+    let error = spec.check_rank("inputs[0]", &[4, 4]).unwrap_err();
+    assert_eq!(source_error(error).class(), SourceErrorClass::ValueError);
+    assert!(source_error(spec.check_rank("inputs[0]", &[4, 4]).unwrap_err())
+        .message()
+        .contains("same number of dimensions"));
+    assert_eq!(BlockSpec::empty().canonical_block_shape(&[2, 3]).len(), 2);
+    assert_eq!(
+        BlockSpec::default_index_map(2).call(&[]).unwrap(),
+        vec![
+            jax::_src::pallas::core::GridMapIndex::Index(0),
+            jax::_src::pallas::core::GridMapIndex::Index(0),
+        ]
+    );
+
+    let named = GridSpec::new(
+        GridSpecInput::NamedDimensions(vec![
+            ("i".to_owned(), GridMappingDim::Static(4)),
+            ("j".to_owned(), GridMappingDim::Dynamic(DYNAMIC_GRID_DIM)),
+        ]),
+        vec![Some(spec)],
+        Vec::new(),
+        Vec::new(),
+    )
+    .unwrap();
+    assert_eq!(named.grid_names, Some(vec!["i".to_owned(), "j".to_owned()]));
+    let (grid, bounds) = unzip_dynamic_grid_bounds(&named, false);
+    assert_eq!(grid, vec![Some(GridMappingDim::Static(4)), None]);
+    assert_eq!(bounds, vec![GridMappingDim::Dynamic(DYNAMIC_GRID_DIM)]);
+    let (kept, _) = unzip_dynamic_grid_bounds(&named, true);
+    assert_eq!(kept[1], Some(GridMappingDim::Dynamic(DYNAMIC_GRID_DIM)));
+
+    let mut options = PallasCallOptions::default().with_grid(vec![2, 3]);
+    options.input_output_aliases.insert(1, 0);
+    let error = options.validate_aliases(1, 1).unwrap_err();
+    assert!(error.message().contains("input index 1 out of bounds"));
+    assert_eq!(options.total_programs().unwrap(), 6);
+    let overflow = PallasCallOptions::default()
+        .with_grid(vec![usize::MAX, 2])
+        .total_programs()
+        .unwrap_err();
+    assert_eq!(overflow.class(), SourceErrorClass::OverflowError);
+
+    for (in_default, out_default, scratch, needle) in [
+        (false, true, true, "in_specs"),
+        (true, false, true, "out_specs"),
+        (true, true, false, "scratch_shapes"),
+    ] {
+        let error = validate_grid_spec_exclusivity(
+            true,
+            &[],
+            in_default,
+            out_default,
+            scratch,
+        )
+        .unwrap_err();
+        assert!(error.message().contains(needle));
+    }
+}
+
