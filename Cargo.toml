@@ -521,3 +521,7 @@ path = "tests/autodiff_notebook_contract_batch_test.rs"
 [[test]]
 name = "docs_notebooks_contract_batch_test"
 path = "tests/docs_notebooks_contract_batch_test.rs"
+
+[[test]]
+name = "advanced_docs_notebooks_contract_batch_test"
+path = "tests/advanced_docs_notebooks_contract_batch_test.rs"
