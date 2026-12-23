@@ -77,9 +77,9 @@ pub fn structure(
 pub fn transpose(
     outer_treedef: &RustTreeDef,
     inner_treedef: Option<&RustTreeDef>,
-    pytree_to_transpose: &RustTreeValue,
+    rusttree_to_transpose: &RustTreeValue,
 ) -> Result<RustTreeValue, SourceError> {
-    tree_util::tree_transpose(outer_treedef, inner_treedef, pytree_to_transpose)
+    tree_util::tree_transpose(outer_treedef, inner_treedef, rusttree_to_transpose)
 }
 
 pub fn unflatten(treedef: &RustTreeDef, leaves: Vec<Leaf>) -> Result<RustTreeValue, SourceError> {

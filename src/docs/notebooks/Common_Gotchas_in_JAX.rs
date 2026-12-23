@@ -13,7 +13,7 @@ pub struct NotebookContract {
     pub tracing_and_cache_boundaries: bool,
     pub immutable_updates: bool,
     pub static_arguments: bool,
-    pub pytree_registration: bool,
+    pub rusttree_registration: bool,
     pub control_flow_tracing: bool,
     pub dtype_and_shape_rules: bool,
 }
@@ -23,7 +23,7 @@ pub const fn notebook_contract() -> NotebookContract {
         tracing_and_cache_boundaries: true,
         immutable_updates: true,
         static_arguments: true,
-        pytree_registration: true,
+        rusttree_registration: true,
         control_flow_tracing: true,
         dtype_and_shape_rules: true,
     }

@@ -6,7 +6,7 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
-/// Bounded functional stack. PyTree leaves are represented by one cloned Rust
+/// Bounded functional stack. RustTree leaves are represented by one cloned Rust
 /// value; tree registration remains outside the native numerical boundary.
 #[derive(Clone, Debug, PartialEq)]
 pub struct Stack<T> {

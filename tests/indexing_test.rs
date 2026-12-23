@@ -5,9 +5,9 @@ use num_bigint::BigInt;
 
 use jax::_src::core::{CoreIrValue, PySliceSpec, SourceErrorClass, canonicalize_slice};
 use jax::_src::indexing::{
-    DimValue, DsliceResult, Slice, SliceAux, ds, dslice, ensure_slice_pytree,
+    DimValue, DsliceResult, Slice, SliceAux, ds, dslice, ensure_slice_rusttree,
 };
-use jax::_src::tree_util::{self, PyTreeAuxValue, tracing_registry};
+use jax::_src::tree_util::{self, RustTreeAuxValue, tracing_registry};
 
 fn int(value: i64) -> BigInt {
     BigInt::from(value)
@@ -179,8 +179,8 @@ fn ds_alias_preserves_range_and_zero_stride_contracts() {
 }
 
 #[test]
-fn slice_is_a_pytree_with_dynamic_leaves_and_static_aux() {
-    ensure_slice_pytree();
+fn slice_is_a_rusttree_with_dynamic_leaves_and_static_aux() {
+    ensure_slice_rusttree();
     let dynamic_start: CoreIrValue = Arc::new(5_i64);
     let dynamic_size: CoreIrValue = Arc::new(6_i64);
     let slice = Slice::new(
@@ -221,7 +221,7 @@ fn slice_is_a_pytree_with_dynamic_leaves_and_static_aux() {
     let (leaves, _) = tree_util::tree_flatten(&(Arc::new(mixed) as CoreIrValue), None).unwrap();
     assert_eq!(leaves.len(), 1);
     assert_eq!(*leaves[0].downcast_ref::<i64>().unwrap(), 9);
-    let aux: PyTreeAuxValue = PyTreeAuxValue::new(SliceAux {
+    let aux: RustTreeAuxValue = RustTreeAuxValue::new(SliceAux {
         start: None,
         size: Some(int(4)),
         stride: int(1),

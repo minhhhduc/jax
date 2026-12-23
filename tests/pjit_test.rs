@@ -125,7 +125,7 @@ fn pjit_aval_sharding_contracts_validate_shape_and_unspecified_entries() {
     assert!(
         error
             .to_string()
-            .contains("pjit arguments with pytree key path arg0")
+            .contains("pjit arguments with rusttree key path arg0")
     );
     assert!(validate_aval_shardings(&[None], &[&[4]], &[], "pjit outputs").is_err());
 }

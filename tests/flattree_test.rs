@@ -9,7 +9,7 @@ use jax::_src::flattree::{
     flatten_static_argnums_argnames_and_return_various_trees, nones, pack, pack_args, statics_mask,
     treedef_args_to_ft, treedef_to_ft, zipstar,
 };
-use jax::_src::tree_util::{KeyPath, PyTreeDict, PyTreeTuple, pytree_none, tracing_registry};
+use jax::_src::tree_util::{KeyPath, RustTreeDict, RustTreeTuple, rusttree_none, tracing_registry};
 
 fn leaf(value: i64) -> CoreIrValue {
     Arc::new(value)
@@ -22,15 +22,15 @@ fn downcast<T: 'static>(value: &CoreIrValue) -> &T {
 }
 
 fn tuple_value(values: Vec<CoreIrValue>) -> CoreIrValue {
-    Arc::new(PyTreeTuple(values))
+    Arc::new(RustTreeTuple(values))
 }
 
 #[test]
-fn flatten_round_trips_pytrees() {
+fn flatten_round_trips_rusttrees() {
     let tree = tuple_value(vec![
         leaf(1),
         tuple_value(vec![leaf(2), leaf(3)]),
-        Arc::new(PyTreeDict(
+        Arc::new(RustTreeDict(
             [("k".to_owned(), leaf(4))].into_iter().collect(),
         )),
     ]);
@@ -40,7 +40,7 @@ fn flatten_round_trips_pytrees() {
     assert_eq!(
         flat.unflatten()
             .unwrap()
-            .downcast_ref::<PyTreeTuple>()
+            .downcast_ref::<RustTreeTuple>()
             .unwrap()
             .0
             .len(),
@@ -101,7 +101,7 @@ fn statics_have_no_leaves_but_keep_their_value() {
     assert_eq!(tree.vals().unwrap().len(), 1);
 
     let restored = tree.unflatten().unwrap();
-    let parts = restored.downcast_ref::<PyTreeTuple>().unwrap();
+    let parts = restored.downcast_ref::<RustTreeTuple>().unwrap();
     assert_eq!(parts.0.len(), 2);
     assert_eq!(*downcast::<i64>(&parts.0[0]), 11);
     assert_eq!(*downcast::<i64>(&parts.0[1]), 12);
@@ -154,12 +154,12 @@ fn map_update_void_and_enumerate_follow_kept_leaves() {
 
     let voided = tree.void().unwrap();
     for value in voided.vals().unwrap() {
-        let _: &jax::_src::tree_util::PyTreeNone = downcast(&value);
+        let _: &jax::_src::tree_util::RustTreeNone = downcast(&value);
     }
 
     let enumerated = tree.enumerate().unwrap();
     let pairs = enumerated.vals().unwrap();
-    let pair = downcast::<PyTreeTuple>(&pairs[1]);
+    let pair = downcast::<RustTreeTuple>(&pairs[1]);
     assert_eq!(*downcast::<usize>(&pair.0[0]), 1);
     assert_eq!(*downcast::<i64>(&pair.0[1]), 2);
 }
@@ -198,16 +198,16 @@ fn filtered_trees_keep_only_kept_leaves_and_restore_the_rest() {
 }
 
 #[test]
-fn unpack_splits_tuple_and_pytree_trees() {
-    let pytree_input = tuple_value(vec![leaf(1), leaf(2), leaf(3)]);
-    let flat = flatten(&pytree_input, None, tracing_registry()).unwrap();
+fn unpack_splits_tuple_and_rusttree_trees() {
+    let rusttree_input = tuple_value(vec![leaf(1), leaf(2), leaf(3)]);
+    let flat = flatten(&rusttree_input, None, tracing_registry()).unwrap();
     assert!(flat.unpackable());
     assert_eq!(flat.tree().unwrap().num_leaves(), 3);
     let parts = flat.unpack().unwrap();
     assert_eq!(parts.len(), 3);
     assert!(parts.iter().all(|part| part.len().unwrap() == 1));
 
-    // `tree` needs pytree leaves: singletons have no source `tree` property.
+    // `tree` needs rusttree leaves: singletons have no source `tree` property.
     let leaf_tree = flatten(&leaf(1), None, tracing_registry()).unwrap();
     let nested_tree = FlatTree::Tuple(vec![leaf_tree.clone(), leaf_tree.clone()]);
     assert_eq!(nested_tree.tree().unwrap().num_leaves(), 2);
@@ -294,7 +294,7 @@ fn various_tree_helper_returns_none_and_filtered_structures() {
     assert_ne!(tree_nones, tree_filtered);
     assert_eq!(
         tree_filtered.num_leaves(),
-        flatten(&pytree_none(), None, tracing_registry())
+        flatten(&rusttree_none(), None, tracing_registry())
             .unwrap()
             .tree()
             .unwrap()
@@ -347,13 +347,13 @@ fn zipstar_transposes_pairs_of_trees() {
 
 #[test]
 fn treedef_helpers_build_structured_trees() {
-    let pytree = flatten(
+    let rusttree = flatten(
         &tuple_value(vec![leaf(1), leaf(2)]),
         None,
         tracing_registry(),
     )
     .unwrap();
-    let treedef = pytree.tree().unwrap();
+    let treedef = rusttree.tree().unwrap();
     let ft = treedef_to_ft(&treedef);
     assert_eq!(ft.len().unwrap(), 2);
     let rebuilt = treedef_args_to_ft(&treedef, &[leaf(7), leaf(8)]).unwrap();
@@ -369,14 +369,14 @@ fn treedef_helpers_build_structured_trees() {
 }
 
 #[test]
-fn paths_use_key_paths_for_pytree_leaves() {
-    let pytree = flatten(
+fn paths_use_key_paths_for_rusttree_leaves() {
+    let rusttree = flatten(
         &tuple_value(vec![leaf(1), leaf(2)]),
         None,
         tracing_registry(),
     )
     .unwrap();
-    let with_paths = pytree.paths().unwrap();
+    let with_paths = rusttree.paths().unwrap();
     let paths = with_paths.vals().unwrap();
     let first = downcast::<KeyPath>(&paths[0]);
     assert_eq!(first.len(), 1);
@@ -412,15 +412,15 @@ fn flat_trees_render_python_reprs() {
     };
     assert_eq!(dict.to_string(), "{'a': 3}");
 
-    let pytree = flatten(
+    let rusttree = flatten(
         &tuple_value(vec![leaf(1), leaf(2)]),
         None,
         tracing_registry(),
     )
     .unwrap();
-    let rendered = pytree.to_string();
+    let rendered = rusttree.to_string();
     assert!(
-        rendered.starts_with("Pytree(vals=[1, 2], tree=RustTreeDef("),
+        rendered.starts_with("RustTree(vals=[1, 2], tree=RustTreeDef("),
         "{rendered}"
     );
 

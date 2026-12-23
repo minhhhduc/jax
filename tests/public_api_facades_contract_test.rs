@@ -18,7 +18,7 @@ fn public_tree_facades_expose_real_rust_tree_types() {
     assert!(tree_util::has_tree_util_export("tree_map"));
     assert!(tree_util::has_tree_util_export("Partial"));
 
-    let _: Option<tree_util::PyTreeDef> = None;
+    let _: Option<tree_util::RustTreeDef> = None;
     let _: Option<tree_util::KeyPath> = None;
 }
 

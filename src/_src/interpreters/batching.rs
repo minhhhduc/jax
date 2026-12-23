@@ -16,7 +16,7 @@ use super::super::core::{
 };
 use super::super::linear_util::{self, AuxOutThunk, WrappedCallable, WrappedFun, WrappedStore};
 use super::super::source_info_util::{NameStack, SourceInfo};
-use super::super::tree_util::{self, PyTreeAuxValue, PyTreeDef, PyTreeTuple};
+use super::super::tree_util::{self, RustTreeAuxValue, RustTreeDef, RustTreeTuple};
 use super::partial_eval::{
     self, DynamicJaxprTrace, DynamicJaxprValue, DynamicPrimitiveEvalOutput, PartialEvalRuntime,
     PartialEvalValueProvider,
@@ -612,13 +612,13 @@ pub fn from_elt(
 fn flatten_fun_for_vmap_transform(
     prev: WrappedCallable,
     store: Option<WrappedStore>,
-    static_args: &[PyTreeAuxValue],
+    static_args: &[RustTreeAuxValue],
     args_flat: &[CoreIrValue],
     _kwargs: &IndexMap<String, CoreIrValue>,
 ) -> Result<CoreIrValue, SourceError> {
     let in_tree = static_args
         .first()
-        .and_then(|a| a.downcast_ref::<PyTreeDef>())
+        .and_then(|a| a.downcast_ref::<RustTreeDef>())
         .ok_or_else(|| {
             SourceError::new(
                 SourceErrorClass::ValueError,
@@ -626,7 +626,7 @@ fn flatten_fun_for_vmap_transform(
             )
         })?;
     let unflat = tree_util::tree_unflatten(in_tree, args_flat.to_vec())?;
-    let pair = if let Some(t) = (&*unflat as &dyn Any).downcast_ref::<PyTreeTuple>() {
+    let pair = if let Some(t) = (&*unflat as &dyn Any).downcast_ref::<RustTreeTuple>() {
         t.0.clone()
     } else if let Some(t) = (&*unflat as &dyn Any).downcast_ref::<JaxprTuple>() {
         t.items().to_vec()
@@ -642,7 +642,7 @@ fn flatten_fun_for_vmap_transform(
             "flatten_fun_for_vmap expected 2-element (args, kwargs) tuple",
         ));
     }
-    let py_args = if let Some(t) = (&*pair[0] as &dyn Any).downcast_ref::<PyTreeTuple>() {
+    let py_args = if let Some(t) = (&*pair[0] as &dyn Any).downcast_ref::<RustTreeTuple>() {
         t.0.clone()
     } else if let Some(t) = (&*pair[0] as &dyn Any).downcast_ref::<JaxprTuple>() {
         t.items().to_vec()
@@ -652,7 +652,7 @@ fn flatten_fun_for_vmap_transform(
             "flatten_fun_for_vmap expected positional args tuple",
         ));
     };
-    let py_kwargs = if let Some(d) = (&*pair[1] as &dyn Any).downcast_ref::<tree_util::PyTreeDict>()
+    let py_kwargs = if let Some(d) = (&*pair[1] as &dyn Any).downcast_ref::<tree_util::RustTreeDict>()
     {
         d.0.iter()
             .map(|(k, v)| (k.clone(), Arc::clone(v)))
@@ -680,14 +680,14 @@ fn flatten_fun_for_vmap_transform(
     Ok(Arc::new(JaxprTuple::new(leaves)))
 }
 
-/// Flatten `WrappedFun` for `vmap`, treating registered vmappable types as PyTree leaves.
-pub fn flatten_fun_for_vmap(fun: &WrappedFun, in_tree: PyTreeDef) -> (WrappedFun, AuxOutThunk) {
+/// Flatten `WrappedFun` for `vmap`, treating registered vmappable types as RustTree leaves.
+pub fn flatten_fun_for_vmap(fun: &WrappedFun, in_tree: RustTreeDef) -> (WrappedFun, AuxOutThunk) {
     linear_util::transformation_with_aux2(
         transform_id(&FLATTEN_FUN_FOR_VMAP_ID),
         "flatten_fun_for_vmap",
         Arc::new(flatten_fun_for_vmap_transform),
         fun,
-        vec![PyTreeAuxValue::new(in_tree)],
+        vec![RustTreeAuxValue::new(in_tree)],
         false,
         true,
     )

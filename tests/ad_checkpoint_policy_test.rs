@@ -20,7 +20,7 @@ use jax::_src::core::{
 use jax::_src::dtypes::DType;
 use jax::_src::host_array::{HostArray, HostStorage};
 use jax::_src::interpreters::partial_eval::{RematCases, RematPolicyResult};
-use jax::_src::tree_util::PyTreeTuple;
+use jax::_src::tree_util::RustTreeTuple;
 
 fn params(entries: Vec<(&str, CoreIrValue)>) -> JaxprParams {
     let map: IndexMap<String, CoreIrValue> = entries
@@ -31,7 +31,7 @@ fn params(entries: Vec<(&str, CoreIrValue)>) -> JaxprParams {
 }
 
 fn ints(values: &[i64]) -> CoreIrValue {
-    Arc::new(PyTreeTuple(
+    Arc::new(RustTreeTuple(
         values
             .iter()
             .map(|value| Arc::new(BigInt::from(*value)) as CoreIrValue)
@@ -40,9 +40,9 @@ fn ints(values: &[i64]) -> CoreIrValue {
 }
 
 fn dimension_numbers(lhs_batch: &[i64], rhs_batch: &[i64]) -> CoreIrValue {
-    Arc::new(PyTreeTuple(vec![
-        Arc::new(PyTreeTuple(vec![ints(&[1]), ints(&[0])])) as CoreIrValue,
-        Arc::new(PyTreeTuple(vec![ints(lhs_batch), ints(rhs_batch)])) as CoreIrValue,
+    Arc::new(RustTreeTuple(vec![
+        Arc::new(RustTreeTuple(vec![ints(&[1]), ints(&[0])])) as CoreIrValue,
+        Arc::new(RustTreeTuple(vec![ints(lhs_batch), ints(rhs_batch)])) as CoreIrValue,
     ])) as CoreIrValue
 }
 
@@ -395,7 +395,7 @@ fn remat_primitive_exposes_jaxpr_avals_and_runs_the_jaxpr() {
 
 #[test]
 fn remat_params_updater_partitions_prevent_cse_and_marks_staged() {
-    let flags: CoreIrValue = Arc::new(PyTreeTuple(vec![
+    let flags: CoreIrValue = Arc::new(RustTreeTuple(vec![
         Arc::new(true) as CoreIrValue,
         Arc::new(false) as CoreIrValue,
         Arc::new(true) as CoreIrValue,
@@ -419,12 +419,12 @@ fn remat_params_updater_partitions_prevent_cse_and_marks_staged() {
     )
     .unwrap();
     let known_flags = known.read().unwrap().get("prevent_cse").unwrap().clone();
-    let known_flags = known_flags.downcast_ref::<PyTreeTuple>().unwrap();
+    let known_flags = known_flags.downcast_ref::<RustTreeTuple>().unwrap();
     assert_eq!(known_flags.0.len(), 2);
     assert_eq!(known_flags.0[0].downcast_ref::<bool>(), Some(&true));
     assert_eq!(known_flags.0[1].downcast_ref::<bool>(), Some(&true));
     let staged_flags = staged.read().unwrap().get("prevent_cse").unwrap().clone();
-    let staged_flags = staged_flags.downcast_ref::<PyTreeTuple>().unwrap();
+    let staged_flags = staged_flags.downcast_ref::<RustTreeTuple>().unwrap();
     assert_eq!(staged_flags.0.len(), 2);
     assert_eq!(staged_flags.0[0].downcast_ref::<bool>(), Some(&true));
     assert_eq!(staged_flags.0[1].downcast_ref::<bool>(), Some(&false));

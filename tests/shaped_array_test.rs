@@ -7,7 +7,7 @@ use jax::_src::core::{
     SourceErrorClass, mapped_aval, unmapped_aval,
 };
 use jax::_src::dtypes::DType;
-use jax::_src::tree_util::PyTreeTuple;
+use jax::_src::tree_util::RustTreeTuple;
 
 fn dims(values: &[i64]) -> Vec<BigInt> {
     values.iter().map(|value| BigInt::from(*value)).collect()
@@ -63,7 +63,7 @@ fn update_keeps_unspecified_components() {
             .update(&[
                 (
                     "shape".to_owned(),
-                    Arc::new(PyTreeTuple(vec![
+                    Arc::new(RustTreeTuple(vec![
                         Arc::new(BigInt::from(4)) as CoreIrValue,
                         Arc::new(BigInt::from(5)) as CoreIrValue,
                     ])) as CoreIrValue,

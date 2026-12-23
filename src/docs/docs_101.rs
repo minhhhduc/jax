@@ -15,7 +15,7 @@ pub use crate::_src::state::{
 };
 pub use crate::_src::tree_util::{
     RustTreeDef, RustTreeDict, RustTreeList, RustTreeNone, RustTreeTuple, RustTreeValue,
-    default_registry, keystr, pytree_none, tree_flatten, tree_leaves, tree_map, tree_structure,
+    default_registry, keystr, rusttree_none, tree_flatten, tree_leaves, tree_map, tree_structure,
     tree_unflatten,
 };
 pub use crate::r#ref::{Ref, addupdate, free_ref, freeze, get, new_ref, set, swap};
@@ -53,7 +53,7 @@ pub const DOCS_101_EXPORTS: &[&str] = &[
 pub struct Docs101Contract {
     pub arrays: bool,
     pub default_dtypes: bool,
-    pub pytrees: bool,
+    pub rusttrees: bool,
     pub random: bool,
     pub state: bool,
 }
@@ -62,7 +62,7 @@ pub const fn docs_101_contract() -> Docs101Contract {
     Docs101Contract {
         arrays: true,
         default_dtypes: true,
-        pytrees: true,
+        rusttrees: true,
         random: true,
         state: true,
     }

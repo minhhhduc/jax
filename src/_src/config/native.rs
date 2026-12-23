@@ -14,7 +14,7 @@ use jaxlib::config::{ConfigApiError, ConfigLibrary, ConfigValue, SnapshotKind};
 use num_bigint::{BigInt, BigUint};
 
 use crate::_src::core::CoreIrValue;
-use crate::_src::tree_util::{PyTreeNone, PyTreeTuple};
+use crate::_src::tree_util::{RustTreeNone, RustTreeTuple};
 
 use super::super::deprecations::{python_float_repr, python_repr};
 use super::{
@@ -53,7 +53,7 @@ fn legacy_member_repr(value: LegacyPrngKeyState) -> String {
 }
 fn tuple_element_repr(value: &CoreIrValue) -> Result<String, ConfigParseError> {
     let value = &**value as &dyn Any;
-    if value.is::<NativeNone>() || value.is::<PyTreeNone>() || value.is::<()>() {
+    if value.is::<NativeNone>() || value.is::<RustTreeNone>() || value.is::<()>() {
         return Ok("None".to_owned());
     }
     if let Some(value) = value.downcast_ref::<bool>() {
@@ -83,7 +83,7 @@ fn tuple_element_repr(value: &CoreIrValue) -> Result<String, ConfigParseError> {
         };
         return Ok(format!("<NumpyDtypePromotion.{name}: {text}>"));
     }
-    if let Some(value) = value.downcast_ref::<PyTreeTuple>() {
+    if let Some(value) = value.downcast_ref::<RustTreeTuple>() {
         return tuple_repr(value);
     }
     Err(ConfigParseError::with_class(
@@ -92,7 +92,7 @@ fn tuple_element_repr(value: &CoreIrValue) -> Result<String, ConfigParseError> {
     ))
 }
 
-fn tuple_repr(tuple: &PyTreeTuple) -> Result<String, ConfigParseError> {
+fn tuple_repr(tuple: &RustTreeTuple) -> Result<String, ConfigParseError> {
     if tuple.0.is_empty() {
         return Ok("()".to_owned());
     }
@@ -117,7 +117,7 @@ enum ValueKind {
     Integer(BigInt),
     Float(f64),
     EmptyTuple,
-    Tuple(PyTreeTuple),
+    Tuple(RustTreeTuple),
     String(String),
     Explicit(ExplicitX64Mode),
     Promotion(NumpyDtypePromotion),
@@ -153,7 +153,7 @@ impl NativeConfigValue {
         static EMPTY: OnceLock<NativeConfigValue> = OnceLock::new();
         EMPTY
             .get_or_init(|| Self {
-                value: ConfigValue::new(PyTreeTuple::default()),
+                value: ConfigValue::new(RustTreeTuple::default()),
                 kind: ValueKind::EmptyTuple,
             })
             .clone()
@@ -189,7 +189,7 @@ impl NativeConfigValue {
                 kind: ValueKind::Float(payload),
             });
         }
-        if let Some(payload) = value.payload::<PyTreeTuple>().cloned() {
+        if let Some(payload) = value.payload::<RustTreeTuple>().cloned() {
             if payload.0.is_empty() {
                 return Ok(Self {
                     value,
@@ -253,8 +253,8 @@ impl From<bool> for NativeConfigValue {
     }
 }
 
-impl From<PyTreeTuple> for NativeConfigValue {
-    fn from(value: PyTreeTuple) -> Self {
+impl From<RustTreeTuple> for NativeConfigValue {
+    fn from(value: RustTreeTuple) -> Self {
         if value.0.is_empty() {
             return Self::empty_tuple();
         }
@@ -391,13 +391,13 @@ impl TryFrom<NativeConfigValue> for String {
     }
 }
 
-impl TryFrom<NativeConfigValue> for PyTreeTuple {
+impl TryFrom<NativeConfigValue> for RustTreeTuple {
     type Error = NativeValueCodecError;
 
     fn try_from(value: NativeConfigValue) -> Result<Self, NativeValueCodecError> {
         value
             .value
-            .payload::<PyTreeTuple>()
+            .payload::<RustTreeTuple>()
             .cloned()
             .ok_or(NativeValueCodecError("native config value is not tuple"))
     }

@@ -18,7 +18,7 @@ pub struct NotebookContract {
     pub autodiff: bool,
     pub batching: bool,
     pub partitioning: bool,
-    pub tuple_pytree: bool,
+    pub tuple_rusttree: bool,
 }
 
 pub const fn notebook_contract() -> NotebookContract {
@@ -28,7 +28,7 @@ pub const fn notebook_contract() -> NotebookContract {
         autodiff: true,
         batching: true,
         partitioning: true,
-        tuple_pytree: true,
+        tuple_rusttree: true,
     }
 }
 

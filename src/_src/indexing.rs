@@ -2,7 +2,7 @@
 //!
 //! A `Slice` keeps a start and a size, each either a static Python integer or a
 //! dynamic array value. Static fields flatten to `None` placeholders and live in
-//! the auxiliary data, so the pytree leaves are exactly the dynamic fields.
+//! the auxiliary data, so the RustTree leaves are exactly the dynamic fields.
 
 use std::any::{Any, TypeId};
 use std::sync::{Arc, LazyLock, Once};
@@ -10,7 +10,7 @@ use std::sync::{Arc, LazyLock, Once};
 use num_bigint::BigInt;
 
 use super::core::{self, CoreIrValue, PySliceSpec, SourceError, SourceErrorClass};
-use super::tree_util::{self, RustTreeAuxValue, RustTreeValue, pytree_none};
+use super::tree_util::{self, RustTreeAuxValue, RustTreeValue, rusttree_none};
 
 /// One slice bound: a static integer or a dynamic array value.
 #[derive(Clone, Debug)]
@@ -46,7 +46,7 @@ pub struct Slice {
     pub stride: BigInt,
 }
 
-/// Source `Slice`'s auxiliary pytree data.
+/// Source `Slice`'s auxiliary RustTree data.
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 pub struct SliceAux {
     pub start: Option<BigInt>,
@@ -58,7 +58,7 @@ static REGISTER_SLICE: Once = Once::new();
 
 fn ensure_registered() {
     REGISTER_SLICE.call_once(|| {
-        tree_util::register_pytree_node(
+        tree_util::register_rusttree_node(
             TypeId::of::<Slice>(),
             "Slice",
             Arc::new(|value: &RustTreeValue| {
@@ -84,7 +84,7 @@ fn ensure_registered() {
             }),
             None,
         )
-        .expect("pytree registration must be unique");
+        .expect("rusttree registration must be unique");
     });
 }
 
@@ -123,14 +123,14 @@ impl Slice {
         match &self.start {
             DimValue::Dynamic(value) => xs.push(Arc::clone(value)),
             DimValue::Static(value) => {
-                xs.push(pytree_none());
+                xs.push(rusttree_none());
                 start_aux = Some(value.clone());
             }
         }
         match &self.size {
             DimValue::Dynamic(value) => xs.push(Arc::clone(value)),
             DimValue::Static(value) => {
-                xs.push(pytree_none());
+                xs.push(rusttree_none());
                 size_aux = Some(value.clone());
             }
         }
@@ -232,7 +232,7 @@ pub fn ds(
 
 static ENSURE_REGISTRATION: LazyLock<()> = LazyLock::new(ensure_registered);
 
-/// Register the `Slice` pytree node eagerly (the source registers it at import).
-pub fn ensure_slice_pytree() {
+/// Register the `Slice` RustTree node eagerly (the source registers it at import).
+pub fn ensure_slice_rusttree() {
     LazyLock::force(&ENSURE_REGISTRATION);
 }

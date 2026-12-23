@@ -7,8 +7,8 @@ use jax::_src::core::{
 use jax::_src::dtypes::DType;
 use jax::_src::pallas::core::{
     self, BlockDim, BlockSpec, GridMappingDim, GridSpec, GridSpecInput, MemorySpace,
-    PytreeMismatch, ScratchShape, get_memory_space_aval, get_sds,
-    pytreedef_mismatch_err_msg, unzip_dynamic_grid_bounds,
+    RustTreeMismatch, ScratchShape, get_memory_space_aval, get_sds,
+    rusttreedef_mismatch_err_msg, unzip_dynamic_grid_bounds,
 };
 use jax::_src::state::types::AbstractRef;
 use num_bigint::BigInt;
@@ -119,11 +119,11 @@ fn dynamic_bounds_unzip_and_clear() {
 }
 
 #[test]
-fn pytree_mismatch_messages_match_the_source() {
-    let message = pytreedef_mismatch_err_msg(
+fn rusttree_mismatch_messages_match_the_source() {
+    let message = rusttreedef_mismatch_err_msg(
         "in_avals",
         "in_specs",
-        &[PytreeMismatch {
+        &[RustTreeMismatch {
             path: "['x']".to_owned(),
             thing1: "ShapedArray".to_owned(),
             thing2: "BlockSpec".to_owned(),
@@ -132,11 +132,11 @@ fn pytree_mismatch_messages_match_the_source() {
     );
     assert_eq!(
         message,
-        "Pytree for in_avals and in_specs do not match. There are 1 mismatches, including:\n    \
+        "RustTree for in_avals and in_specs do not match. There are 1 mismatches, including:\n    \
          * at ['x'], in_avals is a ShapedArray but in_specs is a BlockSpec, so the tree \
          structures differ"
     );
-    assert!(pytreedef_mismatch_err_msg("a", "b", &[]).contains("There are 0 mismatches"));
+    assert!(rusttreedef_mismatch_err_msg("a", "b", &[]).contains("There are 0 mismatches"));
 }
 
 #[test]

@@ -468,8 +468,8 @@ pub fn unpack_optimizer_state(opt_state: &OptimizerState) -> Vec<JoinPoint> {
         .collect()
 }
 
-pub fn pack_optimizer_state(marked_pytree: &[JoinPoint]) -> OptimizerState {
-    let packed_state = marked_pytree
+pub fn pack_optimizer_state(marked_rusttree: &[JoinPoint]) -> OptimizerState {
+    let packed_state = marked_rusttree
         .iter()
         .map(|join_point| join_point.subtree.clone())
         .collect::<Vec<_>>();

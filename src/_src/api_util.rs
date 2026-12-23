@@ -1,4 +1,4 @@
-//! API argument, pytree, axis, and debug-info helpers from `jax._src.api_util`.
+//! API argument, RustTree, axis, and debug-info helpers from `jax._src.api_util`.
 
 use std::any::{Any, TypeId};
 use std::collections::BTreeSet;
@@ -48,11 +48,11 @@ fn transform_id(tag: &'static u8) -> usize {
 
 /// Marker leaf used when constructing dummy trees for `prefix_errors`.
 #[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
-pub struct PytreeLeaf;
+pub struct RustTreeLeaf;
 
-impl fmt::Display for PytreeLeaf {
+impl fmt::Display for RustTreeLeaf {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        formatter.write_str("pytree leaf")
+        formatter.write_str("rusttree leaf")
     }
 }
 
@@ -979,7 +979,7 @@ pub fn flatten_axes(
     let mut hint = String::new();
     if tupled_args {
         hint.push_str(&format!(
-            " Note that {name} that are non-trivial pytrees should always be \
+            " Note that {name} that are non-trivial rusttrees should always be \
              wrapped in a tuple representing the argument list."
         ));
         if eff_treedef.children().len() == 1 {
@@ -994,7 +994,7 @@ pub fn flatten_axes(
         }
     }
 
-    let dummy_leaves = vec![Arc::new(PytreeLeaf) as CoreIrValue; eff_treedef.num_leaves()];
+    let dummy_leaves = vec![Arc::new(RustTreeLeaf) as CoreIrValue; eff_treedef.num_leaves()];
     let dummy_tree = tree_util::tree_unflatten(&eff_treedef, dummy_leaves)?;
     let errors = tree_util::prefix_errors(&eff_axis_tree, &dummy_tree, None)?;
     if !errors.is_empty() {
@@ -1052,8 +1052,8 @@ pub fn flat_out_axes(
                     return Err(SourceError::new(
                         SourceErrorClass::ValueError,
                         format!(
-                            "{first}\n\nThe full pytree is the output of the pmapped function. Ensure \
-                             that the `out_axes` argument to `pmap` is a pytree prefix of the \
+                            "{first}\n\nThe full rusttree is the output of the pmapped function. Ensure \
+                             that the `out_axes` argument to `pmap` is a rusttree prefix of the \
                              pmapped function's output."
                         ),
                     ));

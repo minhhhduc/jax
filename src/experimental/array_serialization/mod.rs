@@ -81,7 +81,7 @@ impl SerializationMetadata {
     }
 }
 
-pub mod pytree_serialization;
-pub mod pytree_serialization_utils;
+pub mod rusttree_serialization;
+pub mod rusttree_serialization_utils;
 pub mod serialization;
 pub mod tensorstore_impl;

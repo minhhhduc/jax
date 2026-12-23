@@ -400,12 +400,12 @@ pub fn dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
         let name = field.ident.to_string();
         let init = field.init;
         let static_ = field.static_;
-        quote!(#root::_src::tree_util::PyTreeDataclassField::new(#name, #init, #static_))
+        quote!(#root::_src::tree_util::RustTreeDataclassField::new(#name, #init, #static_))
     });
     let descriptor = quote! {
         impl #impl_generics #ident #type_generics #where_clause {
             #[doc(hidden)]
-            pub const __PYTREE_DATACLASS_FIELDS: &'static [#root::_src::tree_util::PyTreeDataclassField] = &[
+            pub const __RUSTTREE_DATACLASS_FIELDS: &'static [#root::_src::tree_util::RustTreeDataclassField] = &[
                 #(#descriptor_fields),*
             ];
         }
@@ -421,11 +421,11 @@ pub fn dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
             }
             #[doc(hidden)]
             #[allow(non_snake_case)]
-            fn #fields_fn() -> &'static [#root::_src::tree_util::PyTreeDataclassField] {
-                #ident::__PYTREE_DATACLASS_FIELDS
+            fn #fields_fn() -> &'static [#root::_src::tree_util::RustTreeDataclassField] {
+                #ident::__RUSTTREE_DATACLASS_FIELDS
             }
             #root::inventory::submit! {
-                #root::_src::tree_util::PyTreeDataclassMetadataRegistration::new(
+                #root::_src::tree_util::RustTreeDataclassMetadataRegistration::new(
                     #type_id_fn,
                     #fields_fn,
                 )
@@ -820,7 +820,7 @@ fn parse_dataclass_registration_options(
     let drop = drop.unwrap_or_else(|| quote! { &[] });
     Ok(Some((data, meta, drop)))
 }
-fn register_pytree_class_attribute(
+fn register_rusttree_class_attribute(
     attr: TokenStream,
     item: TokenStream,
     keyed: bool,
@@ -835,7 +835,7 @@ fn register_pytree_class_attribute(
         if !attr.is_empty() {
             return syn::Error::new(
                 proc_macro2::Span::call_site(),
-                "pytree class registration attributes do not accept arguments",
+                "rusttree class registration attributes do not accept arguments",
             )
             .into_compile_error()
             .into();
@@ -851,7 +851,7 @@ fn register_pytree_class_attribute(
         _ => {
             return syn::Error::new_spanned(
                 item,
-                "pytree class registration requires a struct, enum, or union",
+                "rusttree class registration requires a struct, enum, or union",
             )
             .into_compile_error()
             .into();
@@ -860,7 +860,7 @@ fn register_pytree_class_attribute(
     if !generics.params.is_empty() {
         return syn::Error::new_spanned(
             generics,
-            "pytree class registration attributes require a concrete non-generic type; use the function form for each monomorphization",
+            "rusttree class registration attributes require a concrete non-generic type; use the function form for each monomorphization",
         )
         .into_compile_error()
         .into();
@@ -868,16 +868,16 @@ fn register_pytree_class_attribute(
     let method = if dataclass {
         format_ident!("__register_dataclass")
     } else if keyed {
-        format_ident!("__register_pytree_with_keys_class")
+        format_ident!("__register_rusttree_with_keys_class")
     } else {
-        format_ident!("__register_pytree_node_class")
+        format_ident!("__register_rusttree_node_class")
     };
     let auto_method = if dataclass {
         format_ident!("__register_dataclass_auto")
     } else if keyed {
-        format_ident!("__register_pytree_with_keys_class_auto")
+        format_ident!("__register_rusttree_with_keys_class_auto")
     } else {
-        format_ident!("__register_pytree_node_class_auto")
+        format_ident!("__register_rusttree_node_class_auto")
     };
     let register = if dataclass {
         match registration_options {
@@ -887,9 +887,9 @@ fn register_pytree_class_attribute(
             None => quote! { #root::_src::tree_util::register_dataclass::<Self>(class) },
         }
     } else if keyed {
-        quote! { #root::_src::tree_util::register_pytree_with_keys_class::<Self>(class) }
+        quote! { #root::_src::tree_util::register_rusttree_with_keys_class::<Self>(class) }
     } else {
-        quote! { #root::_src::tree_util::register_pytree_node_class::<Self>(class) }
+        quote! { #root::_src::tree_util::register_rusttree_node_class::<Self>(class) }
     };
     quote! {
         #item
@@ -915,26 +915,26 @@ fn register_pytree_class_attribute(
         }
 
         #root::inventory::submit! {
-            #root::_src::tree_util::PyTreeClassRegistration::new(#ident::#auto_method)
+            #root::_src::tree_util::RustTreeClassRegistration::new(#ident::#auto_method)
         }
     }
     .into()
 }
-/// Register a typed Rust PyTree class through the shared node registry.
+/// Register a typed Rust RustTree class through the shared node registry.
 #[proc_macro_attribute]
-pub fn register_pytree_node_class(attr: TokenStream, item: TokenStream) -> TokenStream {
-    register_pytree_class_attribute(attr, item, false, false)
+pub fn register_rusttree_node_class(attr: TokenStream, item: TokenStream) -> TokenStream {
+    register_rusttree_class_attribute(attr, item, false, false)
 }
 
-/// Register a typed Rust keyed PyTree class through the shared node registry.
+/// Register a typed Rust keyed RustTree class through the shared node registry.
 #[proc_macro_attribute]
-pub fn register_pytree_with_keys_class(attr: TokenStream, item: TokenStream) -> TokenStream {
-    register_pytree_class_attribute(attr, item, true, false)
+pub fn register_rusttree_with_keys_class(attr: TokenStream, item: TokenStream) -> TokenStream {
+    register_rusttree_class_attribute(attr, item, true, false)
 }
-/// Register a typed Rust dataclass PyTree node through the shared registry.
+/// Register a typed Rust dataclass RustTree node through the shared registry.
 #[proc_macro_attribute]
 pub fn register_dataclass(attr: TokenStream, item: TokenStream) -> TokenStream {
-    register_pytree_class_attribute(attr, item, false, true)
+    register_rusttree_class_attribute(attr, item, false, true)
 }
 /// Attach typed, read-only source property metadata to an inherent method.
 ///

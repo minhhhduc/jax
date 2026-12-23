@@ -25,7 +25,7 @@ use jax::_src::interpreters::batching::{
 use jax::_src::interpreters::partial_eval::{DynamicJaxprTrace, DynamicJaxprTracer};
 use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
 use jax::_src::source_info_util::{NameStack, SourceInfo, new_source_info};
-use jax::_src::tree_util::{PyTreeDict, PyTreeTuple, tree_flatten};
+use jax::_src::tree_util::{RustTreeDict, RustTreeTuple, tree_flatten};
 
 #[derive(Clone, Debug, PartialEq)]
 struct TensorAval {
@@ -1532,9 +1532,9 @@ fn vmappable_registry_and_batch_jaxpr_work() {
         None,
         DebugInfo::new("vmap", "id", None, ResultPaths::Unknown),
     );
-    let in_val = Arc::new(PyTreeTuple(vec![
-        Arc::new(PyTreeTuple(vec![cv.clone()])),
-        Arc::new(PyTreeDict::default()),
+    let in_val = Arc::new(RustTreeTuple(vec![
+        Arc::new(RustTreeTuple(vec![cv.clone()])),
+        Arc::new(RustTreeDict::default()),
     ])) as CoreIrValue;
     let (flat_in, in_tree) = tree_flatten(&in_val, Some(&is_vmappable)).unwrap();
     let (wf_vmap, out_tree_thunk) =

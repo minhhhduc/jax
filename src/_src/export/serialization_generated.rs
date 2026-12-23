@@ -27,7 +27,7 @@ pub fn has_generated_table(name: &str) -> bool {
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Eq, PartialEq)]
-pub enum PyTreeDefKind {
+pub enum RustTreeDefKind {
     Leaf = 0,
     None = 1,
     Tuple = 2,

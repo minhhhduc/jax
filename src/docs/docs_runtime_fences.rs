@@ -69,7 +69,7 @@ pub struct DocsRuntimeFencesContract {
     pub multi_process: bool,
     pub persistent_cache: bool,
     pub profiling: bool,
-    pub pytrees: bool,
+    pub rusttrees: bool,
     pub thunky: bool,
     pub xla_flags: bool,
 }
@@ -85,7 +85,7 @@ pub const fn docs_runtime_fences_contract() -> DocsRuntimeFencesContract {
         multi_process: true,
         persistent_cache: true,
         profiling: true,
-        pytrees: true,
+        rusttrees: true,
         thunky: true,
         xla_flags: true,
     }

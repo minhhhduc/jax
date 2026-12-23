@@ -1,40 +1,40 @@
 use std::collections::BTreeMap;
 
 use jaxlib::_jax::jax_jit::{_ArgSignatureOfValue, PyArgValue, parse_arguments};
-use jaxlib::_jax::pytree::{
-    DictKey, PyTreeKey, PyTreeValue, SequenceKey, all_leaves, default_registry,
+use jaxlib::_jax::rusttree::{
+    DictKey, RustTreeKey, RustTreeValue, SequenceKey, all_leaves, default_registry,
 };
 use jaxlib::weakref_lru_cache::{strong_lru_cache, weakref_lru_cache};
 
 #[test]
-fn pytree_contract_flattens_round_trips_and_formats_keys() {
+fn rusttree_contract_flattens_round_trips_and_formats_keys() {
     let registry = default_registry();
     let mut dict = BTreeMap::new();
-    dict.insert("b".to_owned(), PyTreeValue::leaf("2"));
-    dict.insert("a".to_owned(), PyTreeValue::leaf("1"));
-    let tree = PyTreeValue::Tuple(vec![
-        PyTreeValue::List(vec![PyTreeValue::leaf("x"), PyTreeValue::None]),
-        PyTreeValue::Dict(dict),
+    dict.insert("b".to_owned(), RustTreeValue::leaf("2"));
+    dict.insert("a".to_owned(), RustTreeValue::leaf("1"));
+    let tree = RustTreeValue::Tuple(vec![
+        RustTreeValue::List(vec![RustTreeValue::leaf("x"), RustTreeValue::None]),
+        RustTreeValue::Dict(dict),
     ]);
 
     let (leaves, treedef) = registry.flatten(&tree, None).unwrap();
     assert_eq!(leaves.len(), 3);
     assert_eq!(treedef.unflatten(&leaves).unwrap(), tree);
     assert_eq!(treedef.num_leaves(), 3);
-    assert!(all_leaves(&registry, &[PyTreeValue::leaf("x")]));
+    assert!(all_leaves(&registry, &[RustTreeValue::leaf("x")]));
     assert_eq!(SequenceKey::new(2).to_string(), "[2]");
     assert_eq!(DictKey::new("a").to_string(), "['a']");
     assert!(matches!(
-        PyTreeKey::Sequence(SequenceKey::new(0)),
-        PyTreeKey::Sequence(_)
+        RustTreeKey::Sequence(SequenceKey::new(0)),
+        RustTreeKey::Sequence(_)
     ));
 }
 
 #[test]
 fn jax_jit_contract_sorts_keywords_and_builds_argument_signature() {
     let registry = default_registry();
-    let positional = vec![PyTreeValue::leaf("dynamic"), PyTreeValue::leaf("static")];
-    let keywords = vec![PyTreeValue::leaf("z"), PyTreeValue::leaf("a")];
+    let positional = vec![RustTreeValue::leaf("dynamic"), RustTreeValue::leaf("static")];
+    let keywords = vec![RustTreeValue::leaf("z"), RustTreeValue::leaf("a")];
     let names = vec!["zeta".to_owned(), "alpha".to_owned()];
     let (signature, flat) = parse_arguments(
         &positional,
@@ -47,7 +47,7 @@ fn jax_jit_contract_sorts_keywords_and_builds_argument_signature() {
     .unwrap();
     assert_eq!(
         flat,
-        vec![PyTreeValue::leaf("dynamic"), PyTreeValue::leaf("a")]
+        vec![RustTreeValue::leaf("dynamic"), RustTreeValue::leaf("a")]
     );
     assert_eq!(signature.static_arg_names(), &["zeta"]);
     assert_eq!(signature.dynamic_arg_names(), &["alpha"]);

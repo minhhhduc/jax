@@ -6,17 +6,17 @@ use indexmap::IndexMap;
 use jax::_src::core::{JaxprTuple, SourceError, SourceErrorClass};
 use jax::_src::custom_api_util::ClassToken;
 use jax::_src::linear_util::{DebugInfo, ResultPaths};
-use jax::_src::tree_util::{EqualityError, equality_errors, equality_errors_pytreedef};
+use jax::_src::tree_util::{EqualityError, equality_errors, equality_errors_rusttreedef};
 use jax::tree;
 use jax::tree_util::{
     DictKey, FlattenedIndexKey, GetAttrKey, KeyEntry, KeyLeafPair, PlainFlattenMethod,
-    PyTreeAuxValue, PyTreeDataclass, PyTreeDataclassAux, PyTreeDataclassField,
-    PyTreeDataclassFieldValue, PyTreeDict, PyTreeKeyPaths, PyTreeList, PyTreeNodeClass,
-    PyTreeTuple, PyTreeValue, PyTreeWithKeysClass, SequenceKey, all_leaves,
+    RustTreeAuxValue, RustTreeDataclass, RustTreeDataclassAux, RustTreeDataclassField,
+    RustTreeDataclassFieldValue, RustTreeDict, RustTreeKeyPaths, RustTreeList, RustTreeNodeClass,
+    RustTreeTuple, RustTreeValue, RustTreeWithKeysClass, SequenceKey, all_leaves,
     broadcast_flattened_prefix_with_treedef, default_registry, flatten_one_level,
-    flatten_one_level_with_keys, is_tree_node, keystr, none_leaf_registry, pytree_none,
-    register_dataclass, register_dataclass_with_fields, register_pytree_node,
-    register_pytree_node_class, register_pytree_with_keys, register_pytree_with_keys_class,
+    flatten_one_level_with_keys, is_tree_node, keystr, none_leaf_registry, rusttree_none,
+    register_dataclass, register_dataclass_with_fields, register_rusttree_node,
+    register_rusttree_node_class, register_rusttree_with_keys, register_rusttree_with_keys_class,
     register_static, tracing_registry, tree_all, tree_broadcast, tree_flatten,
     tree_flatten_with_path, tree_leaves, tree_leaves_checked, tree_leaves_with_path, tree_map,
     tree_map_with_path, tree_reduce, tree_reduce_associative, tree_structure, tree_transpose,
@@ -26,11 +26,11 @@ use jax::tree_util::{
 static OPTION_DATACLASS_EVENTS: LazyLock<Mutex<Vec<&'static str>>> =
     LazyLock::new(|| Mutex::new(Vec::new()));
 
-fn val<T: Send + Sync + 'static>(v: T) -> PyTreeValue {
+fn val<T: Send + Sync + 'static>(v: T) -> RustTreeValue {
     Arc::new(v)
 }
 
-fn as_i32(v: &PyTreeValue) -> i32 {
+fn as_i32(v: &RustTreeValue) -> i32 {
     *(&**v as &dyn std::any::Any)
         .downcast_ref::<i32>()
         .expect("i32 leaf")
@@ -51,9 +51,9 @@ fn builtin_containers_flatten_unflatten_display_and_none_leaf_registry() {
     let mut dict_map = BTreeMap::new();
     dict_map.insert("b".to_owned(), val(2_i32));
     dict_map.insert("a".to_owned(), val(1_i32));
-    let nested = val(PyTreeList(vec![
-        val(PyTreeTuple(vec![val(10_i32), pytree_none()])),
-        val(PyTreeDict(dict_map)),
+    let nested = val(RustTreeList(vec![
+        val(RustTreeTuple(vec![val(10_i32), rusttree_none()])),
+        val(RustTreeDict(dict_map)),
     ]));
 
     let (leaves, treedef) = tree_flatten(&nested, None).unwrap();
@@ -81,7 +81,7 @@ fn builtin_containers_flatten_unflatten_display_and_none_leaf_registry() {
     let err = tree_unflatten(&treedef, vec![val(1_i32)]).unwrap_err();
     assert_eq!(err.class, SourceErrorClass::ValueError);
 
-    // IndexMap and JaxprTuple flatten identically to PyTreeDict / PyTreeTuple.
+    // IndexMap and JaxprTuple flatten identically to RustTreeDict / RustTreeTuple.
     let mut idx = IndexMap::new();
     idx.insert("z".to_owned(), val(9_i32));
     idx.insert("a".to_owned(), val(8_i32));
@@ -94,31 +94,31 @@ fn builtin_containers_flatten_unflatten_display_and_none_leaf_registry() {
     assert_eq!(idx_td.to_string(), "RustTreeDef(({'a': *, 'z': *}, None))");
 
     // none_leaf_registry treats None as a leaf with 1 leaf.
-    let (none_leaves, none_td) = none_leaf_registry().flatten(&pytree_none(), None).unwrap();
+    let (none_leaves, none_td) = none_leaf_registry().flatten(&rusttree_none(), None).unwrap();
     assert_eq!(none_leaves.len(), 1);
     assert!(treedef_is_strict_leaf(&none_td));
-    let (_, default_none_td) = tree_flatten(&pytree_none(), None).unwrap();
+    let (_, default_none_td) = tree_flatten(&rusttree_none(), None).unwrap();
     assert!(treedef_is_leaf(&default_none_td));
     assert!(!treedef_is_strict_leaf(&default_none_td));
 
     // is_leaf predicate can treat tuples as leaves.
-    let tuple_tree = val(PyTreeTuple(vec![val(1_i32), val(2_i32)]));
+    let tuple_tree = val(RustTreeTuple(vec![val(1_i32), val(2_i32)]));
     let (stopped, stopped_td) =
-        tree_flatten(&tuple_tree, Some(&|v| (**v).is::<PyTreeTuple>())).unwrap();
+        tree_flatten(&tuple_tree, Some(&|v| (**v).is::<RustTreeTuple>())).unwrap();
     assert_eq!(stopped.len(), 1);
     assert!(treedef_is_strict_leaf(&stopped_td));
 
     assert!(all_leaves(&[val(1_i32), val(2_i32)], None).unwrap());
     assert!(!all_leaves(&[tuple_tree], None).unwrap());
 
-    assert!(is_tree_node(TypeId::of::<PyTreeDict>()));
+    assert!(is_tree_node(TypeId::of::<RustTreeDict>()));
     assert!(!is_tree_node(TypeId::of::<i32>()));
 }
 
 #[test]
 fn treedef_children_compose_tuple_checked_and_walk_work() {
-    let t1 = val(PyTreeTuple(vec![val(1_i32), val(2_i32)]));
-    let t2 = val(PyTreeList(vec![val(3_i32)]));
+    let t1 = val(RustTreeTuple(vec![val(1_i32), val(2_i32)]));
+    let t2 = val(RustTreeList(vec![val(3_i32)]));
     let td1 = tree_structure(&t1, None).unwrap();
     let td2 = tree_structure(&t2, None).unwrap();
 
@@ -126,7 +126,7 @@ fn treedef_children_compose_tuple_checked_and_walk_work() {
     assert_eq!(treedef_children(&combined), vec![td1.clone(), td2]);
     assert_eq!(combined.num_leaves(), 3);
 
-    let outer = tree_structure(&val(PyTreeTuple(vec![val(0_i32), val(0_i32)])), None).unwrap();
+    let outer = tree_structure(&val(RustTreeTuple(vec![val(0_i32), val(0_i32)])), None).unwrap();
     let composed = outer.compose(&td1);
     assert_eq!(composed.num_leaves(), 4);
     assert_eq!(composed.to_string(), "RustTreeDef(((*, *), (*, *)))");
@@ -158,13 +158,13 @@ fn treedef_children_compose_tuple_checked_and_walk_work() {
 
 #[test]
 fn tree_map_transpose_reduce_all_and_broadcast_work() {
-    let a = val(PyTreeTuple(vec![
+    let a = val(RustTreeTuple(vec![
         val(1_i32),
-        val(PyTreeList(vec![val(2_i32), val(3_i32)])),
+        val(RustTreeList(vec![val(2_i32), val(3_i32)])),
     ]));
-    let b = val(PyTreeTuple(vec![
+    let b = val(RustTreeTuple(vec![
         val(10_i32),
-        val(PyTreeList(vec![val(20_i32), val(30_i32)])),
+        val(RustTreeList(vec![val(20_i32), val(30_i32)])),
     ]));
     let mapped = tree_map(
         |args| Ok(val(as_i32(&args[0]) + as_i32(&args[1]))),
@@ -184,12 +184,12 @@ fn tree_map_transpose_reduce_all_and_broadcast_work() {
 
     // tree_map prefix: prefix leaf broadcasts over subtree in `b`? Wait: in tree_map(prefix, full),
     // prefix is `a` and `b` has extra subtree!
-    let prefix = val(PyTreeTuple(vec![val(5_i32), val(6_i32)]));
+    let prefix = val(RustTreeTuple(vec![val(5_i32), val(6_i32)]));
     let prefix_mapped = tree_map(
         |args| {
             let x = as_i32(&args[0]);
-            // args[1] is either i32 or PyTreeList([20, 30])
-            if let Some(list) = (&*args[1] as &dyn std::any::Any).downcast_ref::<PyTreeList>() {
+            // args[1] is either i32 or RustTreeList([20, 30])
+            if let Some(list) = (&*args[1] as &dyn std::any::Any).downcast_ref::<RustTreeList>() {
                 Ok(val(x + as_i32(&list.0[0]) + as_i32(&list.0[1])))
             } else {
                 Ok(val(x + as_i32(&args[1])))
@@ -210,10 +210,10 @@ fn tree_map_transpose_reduce_all_and_broadcast_work() {
     );
 
     // Transpose [(1, 2, 3), (4, 5, 6)] -> ([1, 4], [2, 5], [3, 6])
-    let row0 = val(PyTreeTuple(vec![val(1_i32), val(2_i32), val(3_i32)]));
-    let row1 = val(PyTreeTuple(vec![val(4_i32), val(5_i32), val(6_i32)]));
-    let matrix = val(PyTreeList(vec![row0, row1]));
-    let outer_td = tree_structure(&val(PyTreeList(vec![val(0_i32), val(0_i32)])), None).unwrap();
+    let row0 = val(RustTreeTuple(vec![val(1_i32), val(2_i32), val(3_i32)]));
+    let row1 = val(RustTreeTuple(vec![val(4_i32), val(5_i32), val(6_i32)]));
+    let matrix = val(RustTreeList(vec![row0, row1]));
+    let outer_td = tree_structure(&val(RustTreeList(vec![val(0_i32), val(0_i32)])), None).unwrap();
     let transposed = tree_transpose(&outer_td, None, &matrix).unwrap();
     let cols_td = tree_structure(&transposed, None).unwrap();
     assert_eq!(cols_td.to_string(), "RustTreeDef(([*, *], [*, *], [*, *]))");
@@ -236,7 +236,7 @@ fn tree_map_transpose_reduce_all_and_broadcast_work() {
             .unwrap(),
         6
     );
-    let bool_tree = val(PyTreeList(vec![val(true), val(false)]));
+    let bool_tree = val(RustTreeList(vec![val(true), val(false)]));
     assert!(
         !tree_all(
             &bool_tree,
@@ -247,9 +247,9 @@ fn tree_map_transpose_reduce_all_and_broadcast_work() {
     );
 
     // Broadcast prefix onto full
-    let full = val(PyTreeTuple(vec![
+    let full = val(RustTreeTuple(vec![
         val(0_i32),
-        val(PyTreeList(vec![val(0_i32), val(0_i32)])),
+        val(RustTreeList(vec![val(0_i32), val(0_i32)])),
     ]));
     let broadcast = tree_broadcast(&prefix, &full, None).unwrap();
     assert_eq!(
@@ -271,7 +271,7 @@ fn tree_map_transpose_reduce_all_and_broadcast_work() {
 
 #[test]
 fn custom_registration_static_key_paths_debug_info_tree_module_and_macros() {
-    register_pytree_with_keys(
+    register_rusttree_with_keys(
         TypeId::of::<CustomPair>(),
         "CustomPair",
         Arc::new(|v| {
@@ -295,7 +295,7 @@ fn custom_registration_static_key_paths_debug_info_tree_module_and_macros() {
                         val(pair.y),
                     ),
                 ],
-                PyTreeAuxValue::new(pair.tag.clone()),
+                RustTreeAuxValue::new(pair.tag.clone()),
             ))
         }),
         Arc::new(|aux, children| {
@@ -321,7 +321,7 @@ fn custom_registration_static_key_paths_debug_info_tree_module_and_macros() {
         }),
     );
     dict.insert("meta".to_owned(), val(StaticLabel("static")));
-    let tree_val = val(PyTreeList(vec![val(PyTreeDict(dict))]));
+    let tree_val = val(RustTreeList(vec![val(RustTreeDict(dict))]));
 
     let (kp_leaves, kp_td) = tree_flatten_with_path(&tree_val, None).unwrap();
     assert_eq!(kp_leaves.len(), 2);
@@ -329,9 +329,9 @@ fn custom_registration_static_key_paths_debug_info_tree_module_and_macros() {
     assert_eq!(keystr(&kp_leaves[1].0, true, "/"), "0/item/y");
     assert_eq!(tree_leaves_with_path(&tree_val, None).unwrap().len(), 2);
 
-    // PyTreeKeyPaths integrates directly with DebugInfo::set_result_paths.
+    // RustTreeKeyPaths integrates directly with DebugInfo::set_result_paths.
     let dbg = DebugInfo::new("jit", "f", None, ResultPaths::Unknown)
-        .set_result_paths(&PyTreeKeyPaths(&tree_val))
+        .set_result_paths(&RustTreeKeyPaths(&tree_val))
         .unwrap();
     assert_eq!(
         dbg.safe_result_paths(2),
@@ -364,14 +364,14 @@ fn custom_registration_static_key_paths_debug_info_tree_module_and_macros() {
     // Custom registration without flatten_with_keys falls back to FlattenedIndexKey.
     #[derive(Clone, Debug)]
     struct IndexedBox(i32);
-    register_pytree_node(
+    register_rusttree_node(
         TypeId::of::<IndexedBox>(),
         "IndexedBox",
         Arc::new(|v| {
             let b = (&**v as &dyn std::any::Any)
                 .downcast_ref::<IndexedBox>()
                 .unwrap();
-            Ok((vec![val(b.0)], PyTreeAuxValue::none()))
+            Ok((vec![val(b.0)], RustTreeAuxValue::none()))
         }),
         Arc::new(|_, ch| Ok(val(IndexedBox(as_i32(&ch[0]))))),
         None,
@@ -399,7 +399,7 @@ fn custom_registration_static_key_paths_debug_info_tree_module_and_macros() {
     assert_eq!(kp_td.children().len(), 1);
 
     // jax::tree aliases & macro parity
-    let simple = val(PyTreeTuple(vec![val(1_i32), val(2_i32)]));
+    let simple = val(RustTreeTuple(vec![val(1_i32), val(2_i32)]));
     let (t_leaves, t_td) = tree::flatten(&simple, None).unwrap();
     let (m_leaves, m_td) = jax::macros::_src::tree::flatten!(&simple).unwrap();
     assert_eq!(t_td, m_td);
@@ -420,13 +420,13 @@ fn custom_registration_static_key_paths_debug_info_tree_module_and_macros() {
 
 #[test]
 fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
-    let left = val(PyTreeTuple(vec![
+    let left = val(RustTreeTuple(vec![
         val(1_i32),
-        val(PyTreeList(vec![val(2_i32)])),
+        val(RustTreeList(vec![val(2_i32)])),
     ]));
-    let right = val(PyTreeTuple(vec![
+    let right = val(RustTreeTuple(vec![
         val(1_i32),
-        val(PyTreeList(vec![val(2_i32), val(3_i32)])),
+        val(RustTreeList(vec![val(2_i32), val(3_i32)])),
     ]));
 
     let direct: Vec<EqualityError> = equality_errors(&left, &right, None)
@@ -447,8 +447,8 @@ fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
 
     // The source checks list length before the root flatten call and uses the
     // source-shaped length diagnostic.
-    let short = val(PyTreeList(vec![val(1_i32)]));
-    let long = val(PyTreeList(vec![val(1_i32), val(2_i32)]));
+    let short = val(RustTreeList(vec![val(1_i32)]));
+    let long = val(RustTreeList(vec![val(1_i32), val(2_i32)]));
     let length_error = equality_errors(&short, &long, None)
         .next()
         .unwrap()
@@ -461,31 +461,31 @@ fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
     // No tree2 structure callback is evaluated while tree1 has a non-leaf
     // structure and its raw type already differs.
     let calls = std::cell::Cell::new(0);
-    let callback = |value: &PyTreeValue| {
+    let callback = |value: &RustTreeValue| {
         calls.set(calls.get() + 1);
-        assert!(!(&**value as &dyn std::any::Any).is::<PyTreeTuple>());
+        assert!(!(&**value as &dyn std::any::Any).is::<RustTreeTuple>());
         false
     };
-    let mut lazy = equality_errors(&short, &val(PyTreeTuple(vec![val(1_i32)])), Some(&callback));
+    let mut lazy = equality_errors(&short, &val(RustTreeTuple(vec![val(1_i32)])), Some(&callback));
     assert_eq!(calls.get(), 0);
     let type_error = lazy.next().unwrap().unwrap();
     assert_eq!(type_error.3, "their Python types differ");
     assert!(calls.get() > 0);
 
     let leaf_td = tree_structure(&val(7_i32), None).unwrap();
-    let list_td = tree_structure(&val(PyTreeList(vec![val(7_i32)])), None).unwrap();
-    let leaf_vs_list = equality_errors_pytreedef(&leaf_td, &list_td)
+    let list_td = tree_structure(&val(RustTreeList(vec![val(7_i32)])), None).unwrap();
+    let leaf_vs_list = equality_errors_rusttreedef(&leaf_td, &list_td)
         .unwrap()
         .next()
         .unwrap()
         .unwrap();
-    assert_eq!(leaf_vs_list.1, "pytree leaf");
+    assert_eq!(leaf_vs_list.1, "rusttree leaf");
     assert_eq!(leaf_vs_list.2, "<class 'list'>");
     #[derive(Clone, Debug)]
     struct FailNode;
     let flatten_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
     let calls_for_flatten = Arc::clone(&flatten_calls);
-    register_pytree_node(
+    register_rusttree_node(
         TypeId::of::<FailNode>(),
         "FailNode",
         Arc::new(move |_| {
@@ -496,7 +496,7 @@ fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
                     "late failing flatten",
                 ))
             } else {
-                Ok((Vec::new(), PyTreeAuxValue::none()))
+                Ok((Vec::new(), RustTreeAuxValue::none()))
             }
         }),
         Arc::new(|_, _| Ok(val(FailNode))),
@@ -504,7 +504,7 @@ fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
     )
     .unwrap();
     let seen_fail_node = std::cell::Cell::new(0);
-    let late_callback = |value: &PyTreeValue| {
+    let late_callback = |value: &RustTreeValue| {
         if (&**value as &dyn std::any::Any).is::<FailNode>() {
             let seen = seen_fail_node.get();
             seen_fail_node.set(seen + 1);
@@ -512,12 +512,12 @@ fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
         }
         false
     };
-    let left_with_late_error = val(PyTreeTuple(vec![
-        val(PyTreeList(vec![val(1_i32)])),
+    let left_with_late_error = val(RustTreeTuple(vec![
+        val(RustTreeList(vec![val(1_i32)])),
         val(FailNode),
     ]));
-    let right_with_late_error = val(PyTreeTuple(vec![
-        val(PyTreeList(vec![val(1_i32), val(2_i32)])),
+    let right_with_late_error = val(RustTreeTuple(vec![
+        val(RustTreeList(vec![val(1_i32), val(2_i32)])),
         val(FailNode),
     ]));
     let mut late = equality_errors(
@@ -533,12 +533,12 @@ fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
     assert!(late.next().is_none());
     let left_td = tree_structure(&left, None).unwrap();
     let right_td = tree_structure(&right, None).unwrap();
-    let from_treedef = equality_errors_pytreedef(&left_td, &right_td)
+    let from_treedef = equality_errors_rusttreedef(&left_td, &right_td)
         .unwrap()
         .collect::<Result<Vec<_>, _>>()
         .unwrap();
     let from_treedef_macro =
-        jax::macros::_src::tree_util::equality_errors_pytreedef!(&left_td, &right_td)
+        jax::macros::_src::tree_util::equality_errors_rusttreedef!(&left_td, &right_td)
             .unwrap()
             .collect::<Result<Vec<_>, _>>()
             .unwrap();
@@ -550,7 +550,7 @@ fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
         key: String,
         value: i32,
     }
-    register_pytree_with_keys(
+    register_rusttree_with_keys(
         TypeId::of::<KeyedNode>(),
         "KeyedNode",
         Arc::new(|value| {
@@ -559,7 +559,7 @@ fn equality_errors_are_lazy_and_preserve_source_structural_branches() {
                 .unwrap();
             Ok((
                 vec![(KeyEntry::Custom(node.key.clone()), val(node.value))],
-                PyTreeAuxValue::none(),
+                RustTreeAuxValue::none(),
             ))
         }),
         Arc::new(|_, children| Ok(children.into_iter().next().unwrap())),
@@ -588,17 +588,17 @@ struct RegisteredClassNode {
     tag: String,
 }
 
-impl PyTreeNodeClass for RegisteredClassNode {
-    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+impl RustTreeNodeClass for RegisteredClassNode {
+    fn tree_flatten(&self) -> Result<(Vec<RustTreeValue>, RustTreeAuxValue), SourceError> {
         Ok((
             vec![val(self.left), val(self.right)],
-            PyTreeAuxValue::new(self.tag.clone()),
+            RustTreeAuxValue::new(self.tag.clone()),
         ))
     }
 
     fn tree_unflatten(
-        aux_data: &PyTreeAuxValue,
-        children: Vec<PyTreeValue>,
+        aux_data: &RustTreeAuxValue,
+        children: Vec<RustTreeValue>,
     ) -> Result<Self, SourceError> {
         if children.len() != 2 {
             return Err(SourceError::new(
@@ -621,8 +621,8 @@ struct RegisteredKeyedClass {
     right: i32,
 }
 
-impl PyTreeWithKeysClass for RegisteredKeyedClass {
-    fn tree_flatten_with_keys(&self) -> Result<(Vec<KeyLeafPair>, PyTreeAuxValue), SourceError> {
+impl RustTreeWithKeysClass for RegisteredKeyedClass {
+    fn tree_flatten_with_keys(&self) -> Result<(Vec<KeyLeafPair>, RustTreeAuxValue), SourceError> {
         Ok((
             vec![
                 (
@@ -638,22 +638,22 @@ impl PyTreeWithKeysClass for RegisteredKeyedClass {
                     val(self.right),
                 ),
             ],
-            PyTreeAuxValue::none(),
+            RustTreeAuxValue::none(),
         ))
     }
 
     const PLAIN_TREE_FLATTEN: Option<PlainFlattenMethod<Self>> = Some(Self::tree_flatten);
 
-    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+    fn tree_flatten(&self) -> Result<(Vec<RustTreeValue>, RustTreeAuxValue), SourceError> {
         Ok((
             vec![val(self.right), val(self.left)],
-            PyTreeAuxValue::none(),
+            RustTreeAuxValue::none(),
         ))
     }
 
     fn tree_unflatten(
-        _aux_data: &PyTreeAuxValue,
-        children: Vec<PyTreeValue>,
+        _aux_data: &RustTreeAuxValue,
+        children: Vec<RustTreeValue>,
     ) -> Result<Self, SourceError> {
         if children.len() != 2 {
             return Err(SourceError::new(
@@ -670,8 +670,8 @@ impl PyTreeWithKeysClass for RegisteredKeyedClass {
 
 struct FailingRegisteredNode;
 
-impl PyTreeNodeClass for FailingRegisteredNode {
-    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+impl RustTreeNodeClass for FailingRegisteredNode {
+    fn tree_flatten(&self) -> Result<(Vec<RustTreeValue>, RustTreeAuxValue), SourceError> {
         Err(SourceError::new(
             SourceErrorClass::RuntimeError,
             "registered flatten callback failed",
@@ -679,8 +679,8 @@ impl PyTreeNodeClass for FailingRegisteredNode {
     }
 
     fn tree_unflatten(
-        _aux_data: &PyTreeAuxValue,
-        _children: Vec<PyTreeValue>,
+        _aux_data: &RustTreeAuxValue,
+        _children: Vec<RustTreeValue>,
     ) -> Result<Self, SourceError> {
         Ok(Self)
     }
@@ -689,19 +689,19 @@ struct ErrorKeyedClass {
     keyed_calls: Arc<std::sync::atomic::AtomicUsize>,
 }
 
-impl PyTreeWithKeysClass for ErrorKeyedClass {
-    fn tree_flatten_with_keys(&self) -> Result<(Vec<KeyLeafPair>, PyTreeAuxValue), SourceError> {
+impl RustTreeWithKeysClass for ErrorKeyedClass {
+    fn tree_flatten_with_keys(&self) -> Result<(Vec<KeyLeafPair>, RustTreeAuxValue), SourceError> {
         self.keyed_calls
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         Ok((
             vec![(KeyEntry::Custom("fallback".to_owned()), val(99_i32))],
-            PyTreeAuxValue::none(),
+            RustTreeAuxValue::none(),
         ))
     }
 
     const PLAIN_TREE_FLATTEN: Option<PlainFlattenMethod<Self>> = Some(Self::tree_flatten);
 
-    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+    fn tree_flatten(&self) -> Result<(Vec<RustTreeValue>, RustTreeAuxValue), SourceError> {
         Err(SourceError::new(
             SourceErrorClass::RuntimeError,
             "plain keyed flatten failed",
@@ -709,8 +709,8 @@ impl PyTreeWithKeysClass for ErrorKeyedClass {
     }
 
     fn tree_unflatten(
-        _aux_data: &PyTreeAuxValue,
-        _children: Vec<PyTreeValue>,
+        _aux_data: &RustTreeAuxValue,
+        _children: Vec<RustTreeValue>,
     ) -> Result<Self, SourceError> {
         unreachable!()
     }
@@ -724,22 +724,22 @@ struct GeneratedDataclassMetadata {
     cache: i32,
 }
 struct RegisteredDataclass {
-    value: PyTreeValue,
+    value: RustTreeValue,
     meta: i32,
     dropped: bool,
 }
 
-impl PyTreeNodeClass for RegisteredDataclass {
-    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+impl RustTreeNodeClass for RegisteredDataclass {
+    fn tree_flatten(&self) -> Result<(Vec<RustTreeValue>, RustTreeAuxValue), SourceError> {
         Ok((
             vec![Arc::clone(&self.value)],
-            PyTreeAuxValue::new((self.meta, self.dropped)),
+            RustTreeAuxValue::new((self.meta, self.dropped)),
         ))
     }
 
     fn tree_unflatten(
-        aux_data: &PyTreeAuxValue,
-        children: Vec<PyTreeValue>,
+        aux_data: &RustTreeAuxValue,
+        children: Vec<RustTreeValue>,
     ) -> Result<Self, SourceError> {
         let (meta, dropped) = *aux_data.downcast_ref::<(i32, bool)>().ok_or_else(|| {
             SourceError::new(SourceErrorClass::TypeError, "dataclass metadata mismatch")
@@ -754,23 +754,23 @@ impl PyTreeNodeClass for RegisteredDataclass {
     }
 }
 
-impl PyTreeDataclass for RegisteredDataclass {
+impl RustTreeDataclass for RegisteredDataclass {
     const DATA_FIELDS: Option<&'static [&'static str]> = None;
     const META_FIELDS: Option<&'static [&'static str]> = None;
-    const DATACLASS_FIELDS: Option<&'static [PyTreeDataclassField]> = Some(&[
-        PyTreeDataclassField::new("value", true, false),
-        PyTreeDataclassField::new("meta", true, true),
-        PyTreeDataclassField::new("dropped", true, false),
+    const DATACLASS_FIELDS: Option<&'static [RustTreeDataclassField]> = Some(&[
+        RustTreeDataclassField::new("value", true, false),
+        RustTreeDataclassField::new("meta", true, true),
+        RustTreeDataclassField::new("dropped", true, false),
     ]);
     const DROP_FIELDS: &'static [&'static str] = &["dropped"];
 
-    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+    fn dataclass_get_field(&self, name: &str) -> Result<RustTreeDataclassFieldValue, SourceError> {
         match name {
-            "value" => Ok(PyTreeDataclassFieldValue::Data(Arc::clone(&self.value))),
-            "meta" => Ok(PyTreeDataclassFieldValue::Meta(PyTreeAuxValue::new(
+            "value" => Ok(RustTreeDataclassFieldValue::Data(Arc::clone(&self.value))),
+            "meta" => Ok(RustTreeDataclassFieldValue::Meta(RustTreeAuxValue::new(
                 self.meta,
             ))),
-            "dropped" => Ok(PyTreeDataclassFieldValue::Meta(PyTreeAuxValue::new(
+            "dropped" => Ok(RustTreeDataclassFieldValue::Meta(RustTreeAuxValue::new(
                 self.dropped,
             ))),
             _ => Err(SourceError::new(
@@ -781,7 +781,7 @@ impl PyTreeDataclass for RegisteredDataclass {
     }
 
     fn dataclass_construct(
-        fields: Vec<(String, PyTreeDataclassFieldValue)>,
+        fields: Vec<(String, RustTreeDataclassFieldValue)>,
     ) -> Result<Self, SourceError> {
         if fields.len() != 2 {
             return Err(SourceError::new(
@@ -792,7 +792,7 @@ impl PyTreeDataclass for RegisteredDataclass {
         let mut fields = fields.into_iter();
         let (meta_name, meta_value) = fields.next().unwrap();
         let meta = match (meta_name.as_str(), meta_value) {
-            ("meta", PyTreeDataclassFieldValue::Meta(value)) => {
+            ("meta", RustTreeDataclassFieldValue::Meta(value)) => {
                 *value.downcast_ref::<i32>().ok_or_else(|| {
                     SourceError::new(SourceErrorClass::TypeError, "meta type mismatch")
                 })?
@@ -806,7 +806,7 @@ impl PyTreeDataclass for RegisteredDataclass {
         };
         let (data_name, data_value) = fields.next().unwrap();
         let value = match (data_name.as_str(), data_value) {
-            ("value", PyTreeDataclassFieldValue::Data(value)) => value,
+            ("value", RustTreeDataclassFieldValue::Data(value)) => value,
             _ => {
                 return Err(SourceError::new(
                     SourceErrorClass::TypeError,
@@ -824,14 +824,14 @@ impl PyTreeDataclass for RegisteredDataclass {
 
 struct BangDataclass(RegisteredDataclass);
 
-impl PyTreeNodeClass for BangDataclass {
-    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+impl RustTreeNodeClass for BangDataclass {
+    fn tree_flatten(&self) -> Result<(Vec<RustTreeValue>, RustTreeAuxValue), SourceError> {
         self.0.tree_flatten()
     }
 
     fn tree_unflatten(
-        aux_data: &PyTreeAuxValue,
-        children: Vec<PyTreeValue>,
+        aux_data: &RustTreeAuxValue,
+        children: Vec<RustTreeValue>,
     ) -> Result<Self, SourceError> {
         Ok(Self(RegisteredDataclass::tree_unflatten(
             aux_data, children,
@@ -839,36 +839,36 @@ impl PyTreeNodeClass for BangDataclass {
     }
 }
 
-impl PyTreeDataclass for BangDataclass {
+impl RustTreeDataclass for BangDataclass {
     const DATA_FIELDS: Option<&'static [&'static str]> = None;
     const META_FIELDS: Option<&'static [&'static str]> = None;
-    const DATACLASS_FIELDS: Option<&'static [PyTreeDataclassField]> = Some(&[
-        PyTreeDataclassField::new("value", true, false),
-        PyTreeDataclassField::new("meta", true, true),
-        PyTreeDataclassField::new("dropped", true, false),
+    const DATACLASS_FIELDS: Option<&'static [RustTreeDataclassField]> = Some(&[
+        RustTreeDataclassField::new("value", true, false),
+        RustTreeDataclassField::new("meta", true, true),
+        RustTreeDataclassField::new("dropped", true, false),
     ]);
     const DROP_FIELDS: &'static [&'static str] = &["dropped"];
 
-    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+    fn dataclass_get_field(&self, name: &str) -> Result<RustTreeDataclassFieldValue, SourceError> {
         self.0.dataclass_get_field(name)
     }
 
     fn dataclass_construct(
-        fields: Vec<(String, PyTreeDataclassFieldValue)>,
+        fields: Vec<(String, RustTreeDataclassFieldValue)>,
     ) -> Result<Self, SourceError> {
         Ok(Self(RegisteredDataclass::dataclass_construct(fields)?))
     }
 }
 struct DescriptorDataclass;
 
-impl PyTreeDataclass for DescriptorDataclass {
-    const DATACLASS_FIELDS: Option<&'static [PyTreeDataclassField]> = Some(&[
-        PyTreeDataclassField::new("x", true, false),
-        PyTreeDataclassField::new("meta", true, true),
-        PyTreeDataclassField::new("drop", true, false),
+impl RustTreeDataclass for DescriptorDataclass {
+    const DATACLASS_FIELDS: Option<&'static [RustTreeDataclassField]> = Some(&[
+        RustTreeDataclassField::new("x", true, false),
+        RustTreeDataclassField::new("meta", true, true),
+        RustTreeDataclassField::new("drop", true, false),
     ]);
 
-    fn dataclass_get_field(&self, _name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+    fn dataclass_get_field(&self, _name: &str) -> Result<RustTreeDataclassFieldValue, SourceError> {
         Err(SourceError::new(
             SourceErrorClass::AttributeError,
             "descriptor test does not flatten",
@@ -876,7 +876,7 @@ impl PyTreeDataclass for DescriptorDataclass {
     }
 
     fn dataclass_construct(
-        _fields: Vec<(String, PyTreeDataclassFieldValue)>,
+        _fields: Vec<(String, RustTreeDataclassFieldValue)>,
     ) -> Result<Self, SourceError> {
         Err(SourceError::new(
             SourceErrorClass::TypeError,
@@ -887,8 +887,8 @@ impl PyTreeDataclass for DescriptorDataclass {
 
 struct BangOptionDataclass;
 
-impl PyTreeDataclass for BangOptionDataclass {
-    fn dataclass_get_field(&self, _name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+impl RustTreeDataclass for BangOptionDataclass {
+    fn dataclass_get_field(&self, _name: &str) -> Result<RustTreeDataclassFieldValue, SourceError> {
         Err(SourceError::new(
             SourceErrorClass::AttributeError,
             "not flattened",
@@ -896,7 +896,7 @@ impl PyTreeDataclass for BangOptionDataclass {
     }
 
     fn dataclass_construct(
-        _fields: Vec<(String, PyTreeDataclassFieldValue)>,
+        _fields: Vec<(String, RustTreeDataclassFieldValue)>,
     ) -> Result<Self, SourceError> {
         Err(SourceError::new(
             SourceErrorClass::TypeError,
@@ -909,20 +909,20 @@ impl PyTreeDataclass for BangOptionDataclass {
     meta_fields = ["meta"],
 )]
 struct OptionAttributedDataclass {
-    x: PyTreeValue,
+    x: RustTreeValue,
     meta: i32,
 }
 
-impl PyTreeDataclass for OptionAttributedDataclass {
-    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+impl RustTreeDataclass for OptionAttributedDataclass {
+    fn dataclass_get_field(&self, name: &str) -> Result<RustTreeDataclassFieldValue, SourceError> {
         match name {
             "x" => {
                 OPTION_DATACLASS_EVENTS.lock().unwrap().push("x");
-                Ok(PyTreeDataclassFieldValue::Data(Arc::clone(&self.x)))
+                Ok(RustTreeDataclassFieldValue::Data(Arc::clone(&self.x)))
             }
             "meta" => {
                 OPTION_DATACLASS_EVENTS.lock().unwrap().push("meta");
-                Ok(PyTreeDataclassFieldValue::Meta(PyTreeAuxValue::new(
+                Ok(RustTreeDataclassFieldValue::Meta(RustTreeAuxValue::new(
                     self.meta,
                 )))
             }
@@ -934,13 +934,13 @@ impl PyTreeDataclass for OptionAttributedDataclass {
     }
 
     fn dataclass_construct(
-        fields: Vec<(String, PyTreeDataclassFieldValue)>,
+        fields: Vec<(String, RustTreeDataclassFieldValue)>,
     ) -> Result<Self, SourceError> {
         let (meta_name, meta_value) = fields.first().ok_or_else(|| {
             SourceError::new(SourceErrorClass::TypeError, "missing option metadata")
         })?;
         let meta = if meta_name == "meta" {
-            let PyTreeDataclassFieldValue::Meta(value) = meta_value else {
+            let RustTreeDataclassFieldValue::Meta(value) = meta_value else {
                 return Err(SourceError::new(
                     SourceErrorClass::TypeError,
                     "bad option metadata",
@@ -965,8 +965,8 @@ impl PyTreeDataclass for OptionAttributedDataclass {
             ));
         }
         let x = match data_value {
-            PyTreeDataclassFieldValue::Data(value) => Arc::clone(value),
-            PyTreeDataclassFieldValue::Meta(_) => {
+            RustTreeDataclassFieldValue::Data(value) => Arc::clone(value),
+            RustTreeDataclassFieldValue::Meta(_) => {
                 return Err(SourceError::new(
                     SourceErrorClass::TypeError,
                     "bad option data",
@@ -978,8 +978,8 @@ impl PyTreeDataclass for OptionAttributedDataclass {
 }
 struct UndescribedDataclass;
 
-impl PyTreeDataclass for UndescribedDataclass {
-    fn dataclass_get_field(&self, _name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+impl RustTreeDataclass for UndescribedDataclass {
+    fn dataclass_get_field(&self, _name: &str) -> Result<RustTreeDataclassFieldValue, SourceError> {
         Err(SourceError::new(
             SourceErrorClass::AttributeError,
             "not used",
@@ -987,7 +987,7 @@ impl PyTreeDataclass for UndescribedDataclass {
     }
 
     fn dataclass_construct(
-        _fields: Vec<(String, PyTreeDataclassFieldValue)>,
+        _fields: Vec<(String, RustTreeDataclassFieldValue)>,
     ) -> Result<Self, SourceError> {
         Err(SourceError::new(SourceErrorClass::TypeError, "not used"))
     }
@@ -995,14 +995,14 @@ impl PyTreeDataclass for UndescribedDataclass {
 #[jax::_src::tree_util::register_dataclass]
 struct AttributedDataclass(RegisteredDataclass);
 
-impl PyTreeNodeClass for AttributedDataclass {
-    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
+impl RustTreeNodeClass for AttributedDataclass {
+    fn tree_flatten(&self) -> Result<(Vec<RustTreeValue>, RustTreeAuxValue), SourceError> {
         self.0.tree_flatten()
     }
 
     fn tree_unflatten(
-        aux_data: &PyTreeAuxValue,
-        children: Vec<PyTreeValue>,
+        aux_data: &RustTreeAuxValue,
+        children: Vec<RustTreeValue>,
     ) -> Result<Self, SourceError> {
         Ok(Self(RegisteredDataclass::tree_unflatten(
             aux_data, children,
@@ -1010,31 +1010,31 @@ impl PyTreeNodeClass for AttributedDataclass {
     }
 }
 
-impl PyTreeDataclass for AttributedDataclass {
+impl RustTreeDataclass for AttributedDataclass {
     const DATA_FIELDS: Option<&'static [&'static str]> = None;
     const META_FIELDS: Option<&'static [&'static str]> = None;
-    const DATACLASS_FIELDS: Option<&'static [PyTreeDataclassField]> = Some(&[
-        PyTreeDataclassField::new("value", true, false),
-        PyTreeDataclassField::new("meta", true, true),
-        PyTreeDataclassField::new("dropped", true, false),
+    const DATACLASS_FIELDS: Option<&'static [RustTreeDataclassField]> = Some(&[
+        RustTreeDataclassField::new("value", true, false),
+        RustTreeDataclassField::new("meta", true, true),
+        RustTreeDataclassField::new("dropped", true, false),
     ]);
     const DROP_FIELDS: &'static [&'static str] = &["dropped"];
 
-    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+    fn dataclass_get_field(&self, name: &str) -> Result<RustTreeDataclassFieldValue, SourceError> {
         self.0.dataclass_get_field(name)
     }
 
     fn dataclass_construct(
-        fields: Vec<(String, PyTreeDataclassFieldValue)>,
+        fields: Vec<(String, RustTreeDataclassFieldValue)>,
     ) -> Result<Self, SourceError> {
         Ok(Self(RegisteredDataclass::dataclass_construct(fields)?))
     }
 }
-#[jax::_src::tree_util::register_pytree_with_keys_class]
+#[jax::_src::tree_util::register_rusttree_with_keys_class]
 struct AttributedKeyedClass(i32);
 
-impl PyTreeWithKeysClass for AttributedKeyedClass {
-    fn tree_flatten_with_keys(&self) -> Result<(Vec<KeyLeafPair>, PyTreeAuxValue), SourceError> {
+impl RustTreeWithKeysClass for AttributedKeyedClass {
+    fn tree_flatten_with_keys(&self) -> Result<(Vec<KeyLeafPair>, RustTreeAuxValue), SourceError> {
         Ok((
             vec![(
                 KeyEntry::GetAttr(GetAttrKey {
@@ -1042,13 +1042,13 @@ impl PyTreeWithKeysClass for AttributedKeyedClass {
                 }),
                 val(self.0),
             )],
-            PyTreeAuxValue::none(),
+            RustTreeAuxValue::none(),
         ))
     }
 
     fn tree_unflatten(
-        _aux_data: &PyTreeAuxValue,
-        children: Vec<PyTreeValue>,
+        _aux_data: &RustTreeAuxValue,
+        children: Vec<RustTreeValue>,
     ) -> Result<Self, SourceError> {
         Ok(Self(as_i32(children.first().ok_or_else(|| {
             SourceError::new(
@@ -1058,17 +1058,17 @@ impl PyTreeWithKeysClass for AttributedKeyedClass {
         })?)))
     }
 }
-#[jax::_src::tree_util::register_pytree_node_class]
+#[jax::_src::tree_util::register_rusttree_node_class]
 struct AttributedClassNode(i32);
 
-impl PyTreeNodeClass for AttributedClassNode {
-    fn tree_flatten(&self) -> Result<(Vec<PyTreeValue>, PyTreeAuxValue), SourceError> {
-        Ok((vec![val(self.0)], PyTreeAuxValue::none()))
+impl RustTreeNodeClass for AttributedClassNode {
+    fn tree_flatten(&self) -> Result<(Vec<RustTreeValue>, RustTreeAuxValue), SourceError> {
+        Ok((vec![val(self.0)], RustTreeAuxValue::none()))
     }
 
     fn tree_unflatten(
-        _aux_data: &PyTreeAuxValue,
-        children: Vec<PyTreeValue>,
+        _aux_data: &RustTreeAuxValue,
+        children: Vec<RustTreeValue>,
     ) -> Result<Self, SourceError> {
         Ok(Self(as_i32(children.first().ok_or_else(|| {
             SourceError::new(SourceErrorClass::ValueError, "missing attributed child")
@@ -1079,11 +1079,11 @@ impl PyTreeNodeClass for AttributedClassNode {
 #[test]
 fn class_registration_function_macro_attribute_and_duplicate_semantics() {
     assert_eq!(
-        GeneratedDataclassMetadata::__PYTREE_DATACLASS_FIELDS,
+        GeneratedDataclassMetadata::__RUSTTREE_DATACLASS_FIELDS,
         &[
-            PyTreeDataclassField::new("value", true, false),
-            PyTreeDataclassField::new("tag", true, true),
-            PyTreeDataclassField::new("cache", false, false),
+            RustTreeDataclassField::new("value", true, false),
+            RustTreeDataclassField::new("tag", true, true),
+            RustTreeDataclassField::new("cache", false, false),
         ]
     );
     let one_missing = register_dataclass_with_fields::<DescriptorDataclass>(
@@ -1165,7 +1165,7 @@ fn class_registration_function_macro_attribute_and_duplicate_semantics() {
     assert_eq!(as_i32(&option_children[0]), 13);
     assert_eq!(
         option_aux
-            .downcast_ref::<PyTreeDataclassAux>()
+            .downcast_ref::<RustTreeDataclassAux>()
             .unwrap()
             .meta
             .len(),
@@ -1189,7 +1189,7 @@ fn class_registration_function_macro_attribute_and_duplicate_semantics() {
     assert_eq!(as_i32(&dataclass_children[0]), 7);
     assert_eq!(
         dataclass_aux
-            .downcast_ref::<PyTreeDataclassAux>()
+            .downcast_ref::<RustTreeDataclassAux>()
             .map(|aux| {
                 aux.meta.first().and_then(|(name, value)| {
                     value.downcast_ref::<i32>().map(|v| (name.as_str(), *v))
@@ -1231,13 +1231,13 @@ fn class_registration_function_macro_attribute_and_duplicate_semantics() {
     assert_eq!(
         duplicate_dataclass.message,
         format!(
-            "Duplicate custom dataclass PyTreeDef type registration for {}.",
+            "Duplicate custom dataclass RustTreeDef type registration for {}.",
             std::any::type_name::<RegisteredDataclass>()
         )
     );
     let node_token = ClassToken::native::<RegisteredClassNode>();
     assert_eq!(
-        register_pytree_node_class::<RegisteredClassNode>(node_token).unwrap(),
+        register_rusttree_node_class::<RegisteredClassNode>(node_token).unwrap(),
         node_token
     );
     let node = val(RegisteredClassNode {
@@ -1260,18 +1260,18 @@ fn class_registration_function_macro_attribute_and_duplicate_semantics() {
     );
     assert_eq!(node_aux.downcast_ref::<String>().unwrap(), "class");
 
-    let duplicate = register_pytree_node_class::<RegisteredClassNode>(node_token).unwrap_err();
+    let duplicate = register_rusttree_node_class::<RegisteredClassNode>(node_token).unwrap_err();
     assert_eq!(duplicate.class, SourceErrorClass::ValueError);
     assert_eq!(
         duplicate.message,
         format!(
-            "Duplicate custom PyTreeDef type registration for {}.",
+            "Duplicate custom RustTreeDef type registration for {}.",
             std::any::type_name::<RegisteredClassNode>()
         )
     );
 
     let keyed_token = ClassToken::native::<RegisteredKeyedClass>();
-    jax::macros::_src::tree_util::register_pytree_with_keys_class!(
+    jax::macros::_src::tree_util::register_rusttree_with_keys_class!(
         RegisteredKeyedClass,
         keyed_token,
     )
@@ -1291,7 +1291,7 @@ fn class_registration_function_macro_attribute_and_duplicate_semantics() {
     assert_eq!(keyed_pairs[1].0.to_string(), ".right");
 
     let keyed_error_calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-    register_pytree_with_keys_class::<ErrorKeyedClass>(ClassToken::native::<ErrorKeyedClass>())
+    register_rusttree_with_keys_class::<ErrorKeyedClass>(ClassToken::native::<ErrorKeyedClass>())
         .unwrap();
     let keyed_error = flatten_one_level(&val(ErrorKeyedClass {
         keyed_calls: Arc::clone(&keyed_error_calls),
@@ -1304,17 +1304,17 @@ fn class_registration_function_macro_attribute_and_duplicate_semantics() {
         0
     );
     let failing_token = ClassToken::native::<FailingRegisteredNode>();
-    register_pytree_node_class::<FailingRegisteredNode>(failing_token).unwrap();
+    register_rusttree_node_class::<FailingRegisteredNode>(failing_token).unwrap();
     let callback_error = flatten_one_level(&val(FailingRegisteredNode)).unwrap_err();
     assert_eq!(callback_error.class, SourceErrorClass::RuntimeError);
     assert_eq!(callback_error.message, "registered flatten callback failed");
     let attributed_token = ClassToken::native::<AttributedClassNode>();
     let attributed_duplicate =
-        AttributedClassNode::__register_pytree_node_class(attributed_token).unwrap_err();
+        AttributedClassNode::__register_rusttree_node_class(attributed_token).unwrap_err();
     assert_eq!(attributed_duplicate.class, SourceErrorClass::ValueError);
     let keyed_attribute_token = ClassToken::native::<AttributedKeyedClass>();
     let keyed_attribute_duplicate =
-        AttributedKeyedClass::__register_pytree_with_keys_class(keyed_attribute_token).unwrap_err();
+        AttributedKeyedClass::__register_rusttree_with_keys_class(keyed_attribute_token).unwrap_err();
     assert_eq!(
         keyed_attribute_duplicate.class,
         SourceErrorClass::ValueError
@@ -1338,7 +1338,7 @@ fn class_registration_function_macro_attribute_and_duplicate_semantics() {
 
 #[test]
 fn tree_module_contract_facade_round_trips_flattened_values() {
-    let value = val(PyTreeTuple(vec![val(3_i32), val(5_i32)]));
+    let value = val(RustTreeTuple(vec![val(3_i32), val(5_i32)]));
     let (leaves, treedef) = tree::flatten(&value, None).unwrap();
     assert_eq!(leaves.iter().map(as_i32).collect::<Vec<_>>(), vec![3, 5]);
     assert_eq!(tree::leaves(&value, None).unwrap().len(), 2);

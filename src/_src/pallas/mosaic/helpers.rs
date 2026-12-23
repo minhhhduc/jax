@@ -96,7 +96,7 @@ pub fn run_on_first_core<R>(num_cores: usize, core_id: usize, f: impl FnOnce() -
     }
 }
 
-/// Source `sync_copy`: a synchronous DMA copy over a PyTree of refs.
+/// Source `sync_copy`: a synchronous DMA copy over a RustTree of refs.
 ///
 /// Provider boundary: needs `run_scoped` and the async-copy descriptors.
 pub fn sync_copy(_add: bool) -> CoreIrError {

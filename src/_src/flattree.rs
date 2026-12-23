@@ -1,4 +1,4 @@
-//! Source `jax._src.flattree`: the `FlatTree` functor over flattened pytrees,
+//! Source `jax._src.flattree`: the `FlatTree` functor over flattened RustTrees,
 //! tuples, dicts, singletons, statics and filtered trees.
 //!
 //! Leaves are [`CoreIrValue`]s, the port's universal value representation.
@@ -23,7 +23,7 @@ use super::api_util::WrapHashably;
 use super::core::{CoreIrValue, SourceError, SourceErrorClass};
 use super::tree_util::{
     KeyEntry, RustTreeAuxValue, RustTreeDef, RustTreeDict, RustTreeNodeKind, RustTreeRegistry, RustTreeTuple,
-    pytree_none, tracing_registry, treedef_children, treedef_tuple_tracing_registry,
+    rusttree_none, tracing_registry, treedef_children, treedef_tuple_tracing_registry,
 };
 use super::util::{self, Either};
 
@@ -226,7 +226,7 @@ impl FlatTree {
 
     /// Source `void`.
     pub fn void(&self) -> Result<FlatTree, SourceError> {
-        self.map(&mut |_| Ok(pytree_none()))
+        self.map(&mut |_| Ok(rusttree_none()))
     }
 
     /// Source `unzip2`: split each 2-tuple leaf into two trees.
@@ -342,7 +342,7 @@ impl FlatTree {
             Self::Singleton(val) => Ok(Arc::clone(val)),
             Self::Filtered(_) => Err(SourceError::new(
                 SourceErrorClass::TypeError,
-                "Not a FlatTree pytree or tuple",
+                "Not a FlatTree rusttree or tuple",
             )),
         }
     }
@@ -598,7 +598,7 @@ pub fn flatten_static_argnums_argnames_and_return_various_trees(
     for value in args {
         let is_static = *mask_iter.next().expect("mask covers positional args");
         none_args.push(if is_static {
-            pytree_none()
+            rusttree_none()
         } else {
             Arc::clone(value)
         });
@@ -609,7 +609,7 @@ pub fn flatten_static_argnums_argnames_and_return_various_trees(
         none_kwargs.insert(
             key.clone(),
             if is_static {
-                pytree_none()
+                rusttree_none()
             } else {
                 Arc::clone(value)
             },
@@ -650,7 +650,7 @@ pub fn flatten_list(xs: Vec<CoreIrValue>) -> FlatTree {
 
 /// Source `nones`.
 pub fn nones(n: usize) -> FlatTree {
-    flatten_list(vec![pytree_none(); n])
+    flatten_list(vec![rusttree_none(); n])
 }
 
 /// Source `zipstar`.
@@ -694,7 +694,7 @@ pub fn ft_filtered(tree: FlatTree) -> FlatTree {
 /// Source `treedef_to_ft`.
 pub fn treedef_to_ft(treedef: &RustTreeDef) -> FlatTree {
     FlatTree::RustTree {
-        xs: vec![pytree_none(); treedef.num_leaves()],
+        xs: vec![rusttree_none(); treedef.num_leaves()],
         treedef: treedef.clone(),
     }
 }
@@ -931,7 +931,7 @@ impl fmt::Display for FlatTree {
                 let items: Vec<String> = xs.iter().map(value_repr).collect();
                 write!(
                     formatter,
-                    "Pytree(vals=[{}], tree={treedef})",
+                    "RustTree(vals=[{}], tree={treedef})",
                     items.join(", ")
                 )
             }

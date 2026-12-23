@@ -7,7 +7,7 @@ use jax::docs::hijax_types::{notebook_contract, qarray_mapping_spec, qarray_part
 fn notebook_contract_covers_hijax_type_transforms() {
     let contract = notebook_contract();
     assert!(contract.custom_types && contract.lowering && contract.autodiff);
-    assert!(contract.batching && contract.partitioning && contract.tuple_pytree);
+    assert!(contract.batching && contract.partitioning && contract.tuple_rusttree);
     assert!(NOTEBOOK_EXPORTS.contains(&"QArrayTy"));
     assert_eq!(qarray_partition("i").0, qarray_partition("i").1);
     assert_eq!(qarray_mapping_spec(), jax::_src::hijax::MappingSpec);

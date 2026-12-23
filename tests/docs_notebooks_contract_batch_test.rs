@@ -44,7 +44,7 @@ fn layout_notebook_facade_preserves_format_and_constraint_descriptors() {
 fn common_gotchas_facade_preserves_tracing_and_shape_validation() {
     let contract = gotchas::notebook_contract();
     assert!(contract.tracing_and_cache_boundaries && contract.immutable_updates);
-    assert!(contract.static_arguments && contract.pytree_registration);
+    assert!(contract.static_arguments && contract.rusttree_registration);
     assert!(contract.control_flow_tracing && contract.dtype_and_shape_rules);
     assert_eq!(gotchas::validate_vmap_axis_size(&[4, 4], None).unwrap(), 4);
     assert!(gotchas::validate_vmap_axis_size(&[4, 8], None).is_err());

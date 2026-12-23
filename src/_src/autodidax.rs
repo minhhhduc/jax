@@ -494,7 +494,7 @@ pub fn validate_jvp(primals: &[ShapedArray], tangents: &[ShapedArray]) -> Result
     if primals.len() != tangents.len() {
         return Err(error(
             SourceErrorClass::TypeError,
-            "primal and tangent pytree structures must match",
+            "primal and tangent rusttree structures must match",
         ));
     }
     if primals.iter().zip(tangents).any(|(primal, tangent)| primal != tangent) {
@@ -507,7 +507,7 @@ pub fn validate_vjp(outputs: &[ShapedArray], cotangents: &[ShapedArray]) -> Resu
     if outputs.len() != cotangents.len() {
         return Err(error(
             SourceErrorClass::TypeError,
-            "cotangent pytree structure must match function output",
+            "cotangent rusttree structure must match function output",
         ));
     }
     Ok(())

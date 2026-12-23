@@ -14,7 +14,7 @@ fn docs_notebooks_directory_contract_covers_all_active_children() {
 
 #[test]
 fn docs_notebooks_reuses_each_source_facade_contract() {
-    assert!(docs::Common_Gotchas_in_JAX::notebook_contract().pytree_registration);
+    assert!(docs::Common_Gotchas_in_JAX::notebook_contract().rusttree_registration);
     assert!(docs::Custom_derivative_rules_for_Python_code::notebook_contract().custom_jvp);
     assert!(docs::Writing_custom_interpreters_in_Jax::notebook_contract().primitive_registry);
     assert!(docs::autodiff_remat::notebook_contract().nested_checkpointing);

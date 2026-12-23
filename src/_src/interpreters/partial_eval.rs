@@ -1686,7 +1686,7 @@ pub fn partial_eval_jaxpr_nounits(
 /// Source `trace_to_jaxpr_nocache`: trace a flat callable into a closed jaxpr,
 /// returning `(closed_jaxpr, out_avals)`.
 ///
-/// `debug_info` must already carry the caller's result paths; pytree flattening
+/// `debug_info` must already carry the caller's result paths; RustTree flattening
 /// happens at the API layer above this seam.
 #[allow(clippy::too_many_arguments)]
 pub fn trace_to_jaxpr_nocache<F>(
