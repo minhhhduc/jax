@@ -501,3 +501,7 @@ path = "tests/fault_tolerance_contract_batch_test.rs"
 [[test]]
 name = "ffi_notebook_contract_batch_test"
 path = "tests/ffi_notebook_contract_batch_test.rs"
+
+[[test]]
+name = "docs_notebook_foundations_contract_batch_test"
+path = "tests/docs_notebook_foundations_contract_batch_test.rs"
