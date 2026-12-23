@@ -573,3 +573,7 @@ path = "tests/docs_fences_frontend_contract_batch_test.rs"
 [[test]]
 name = "docs_runtime_fences_contract_batch_test"
 path = "tests/docs_runtime_fences_contract_batch_test.rs"
+
+[[test]]
+name = "jax_example_libraries_docs_contract_batch_test"
+path = "tests/jax_example_libraries_docs_contract_batch_test.rs"

@@ -21,3 +21,4 @@ pub mod docs_notebooks;
 pub mod docs_debugging;
 pub mod docs_fences_frontend;
 pub mod docs_runtime_fences;
+pub mod jax_example_libraries;
