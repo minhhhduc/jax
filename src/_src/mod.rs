@@ -50,6 +50,7 @@ pub mod errors;
 pub mod export;
 pub mod extend;
 pub mod ffi;
+pub mod ffi_examples;
 pub mod flatten_util;
 pub mod flattree;
 pub mod frozen_dict;

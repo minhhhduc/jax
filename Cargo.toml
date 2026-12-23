@@ -78,6 +78,10 @@ path = "tests/parallel_docs_contract_batch_test.rs"
 name = "array_refs_docs_contract_batch_test"
 path = "tests/array_refs_docs_contract_batch_test.rs"
 
+[[test]]
+name = "ffi_docs_contract_batch_test"
+path = "tests/ffi_docs_contract_batch_test.rs"
+
 [[bin]]
 name = "report_resultstore_link"
 path = "ci/utilities/report_resultstore_link.rs"
