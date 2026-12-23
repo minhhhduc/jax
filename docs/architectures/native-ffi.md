@@ -20,21 +20,46 @@ CPU DLL, a Python-free native build or the safety of a particular candidate.
 - Inventory Python dependencies within native code as well. `jaxlib` contains nanobind-based Python bindings, and some native execution paths may be coupled to CPython. Preserving those binaries does not automatically yield execution without Python.
 - Interfaces that only work with CPython are blockers requiring an independent integration design that preserves native implementations. Do not fall back to Python or declare the corresponding functionality outside scope.
 
-## Approved Rust PyTree equivalent
+## RustTree layer (R-23 / R-24)
 
 On 2026-12-14 the user authorized an equivalent Rust implementation of the
 Python-coupled PyTree layer (requirements R-23/Q-07). The pinned native
-PyTree surface uses `PyObject` and nanobind values; the Rust equivalent must
-preserve its tree definitions, registrations, flatten/unflatten behavior,
+PyTree surface uses `PyObject` and nanobind values; the Rust equivalent
+preserves its tree definitions, registrations, flatten/unflatten behavior,
 identity, ordering and errors without a Python runtime. Original native
 PyTree files and XLA/PJRT algorithms remain unchanged. This approval is
-specific to PyTree and does not resolve other Python-coupled native boundaries.
+specific to the tree layer and does not resolve other Python-coupled native
+boundaries.
 
-Keep the PyTree name while translating. After the entire baseline translation
-is finished, perform the final planned PyTree-to-RustTree naming migration
-across Rust-owned APIs, macros, callers, tests and documentation, then repeat
-final acceptance checks. Upstream reference and original native names remain
-unchanged (R-24).
+The R-24 `PyTree`-to-`RustTree` naming migration has been completed across
+Rust-owned modules, exports, macros, callers, tests, and documentation:
+
+- `jaxlib::_jax::rusttree` (`jaxlib/_jax/rusttree.rs`, corresponding to
+  upstream `jaxlib/pytree.cc` / `_jax.pytree`) and `jaxlib::_jax::jax_jit`:
+  `RustTreeResult`, `RustTreeValue`, `RustTreeRegistry`, `RustTreeNodeKind`,
+  `RustTreeNodeData`, `RustTreeDef`, `RustTreeKey`.
+- `jax::tree_util` and `jax::_src::tree_util`: `RustTree`, `RustTreeAux`,
+  `RustTreeAuxValue`, `RustTreeClassRegistration`, `RustTreeDataclass`,
+  `RustTreeDataclassAux`, `RustTreeDataclassField`,
+  `RustTreeDataclassFieldValue`, `RustTreeDataclassMetadataRegistration`,
+  `RustTreeDef`, `RustTreeDict`, `RustTreeKeyPaths`, `RustTreeList`,
+  `RustTreeNodeClass`, `RustTreeNodeKind`, `RustTreeNodeSpec`, `RustTreeNone`,
+  `RustTreeRegistry`, `RustTreeTuple`, `RustTreeValue`,
+  `RustTreeWithKeysClass`; functions `rusttree_none`,
+  `register_rusttree_node`, `register_rusttree_node_class`,
+  `register_rusttree_with_keys`, `register_rusttree_with_keys_class`, and
+  `equality_errors_rusttreedef`; attribute macros
+  `#[register_rusttree_node_class]` and `#[register_rusttree_with_keys_class]`
+  plus `jax::macros::_src::tree_util::*!` bang facades.
+- `jax::experimental::array_serialization::{rusttree_serialization, rusttree_serialization_utils}`
+  (`RUSTTREEDEF_FILE`, `RustTreeFuture`, `serialize_rusttreedef`,
+  `deserialize_rusttreedef`) and other Rust-owned helpers (`register_zero_rusttree`,
+  `ensure_slice_rusttree`, `RustTreeLeaf`, `RustTreeMismatch`,
+  `rusttreedef_mismatch_err_msg`, `RustTreeDefKind`).
+- **Preserved unchanged**: original upstream `/jax/` and `jaxlib/pytree.cc`
+  reference attribution, unchanged `jaxlib/native/` C/C++ files and C ABI
+  symbols, and external wire/serialization literals (`"pytreedef.json"`,
+  `"__jax_pytreedef_repr"`, FlatBuffers `"PyTreeDef"`).
 
 ## Configuration boundary
 

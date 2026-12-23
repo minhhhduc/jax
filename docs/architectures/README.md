@@ -1,6 +1,6 @@
 ﻿# Architecture: JAX for Rust
 
-Status: Rust calls native code directly without using Python. Windows CPU directly is the selected initial platform; binding coverage, API representation and a real Python-free backend still require implementation and verification. See [requirements](../requirements.md).
+Status: Rust calls native code directly without using Python. Under Q-04 (2026-12-19), Linux/WSL2 CPU is the active initial real PJRT backend target (keeping Windows CPU in scope). The composable public API/operator/macro facade (R-08/R-10/R-11) and `PyTree`-to-`RustTree` naming migration (R-24) are implemented; remaining runtime/backend coverage continues to be tracked against [requirements](../requirements.md).
 
 ## Contents
 
@@ -8,8 +8,9 @@ Status: Rust calls native code directly without using Python. Windows CPU direct
 | --- | --- |
 | [Overview](overview.md) | Translation boundaries and subsystem responsibilities. |
 | [Execution flows](execution-flows.md) | Cross-checked JIT, AD, and batching branches, plus core design rules. |
-| [APIs and macros](api-macros.md) | Functions, function-like macros, attribute macros, and Python compatibility. |
-| [Native code and FFI](native-ffi.md) | Rust bindings to C/C++, adapters, and CPython integration blockers. |
+| [APIs and macros](api-macros.md) | Public Rust API facade, operator overloading, attribute/bang macros, and Python compatibility. |
+| [Native code and FFI](native-ffi.md) | Rust bindings to C/C++, `RustTree` layer, adapters, and CPython integration blockers. |
+| [Host arrays](host-arrays.md) | Approved dtype-erased host-array substrate for reference, numerical, and test layers. |
 | [Host device grids](host-device-grids.md) | Approved DeviceGrid/provider boundary for NumPy-dependent host mesh metadata. |
 | [Source layout](source-layout.md) | Upstream-to-Rust path mappings and the proposed directory tree. |
 | [Migration and validation](migration-validation.md) | Using upstream graphs for translation and a separate GitNexus index to inspect Rust. |

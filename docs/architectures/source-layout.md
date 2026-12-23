@@ -21,6 +21,10 @@ Upstream paths below are relative to the cloned repository root `./jax/`; Rust p
 | `jaxlib/<path>.py` | `jaxlib/<path>.rs` |
 | `jax_plugins/<path>.py` | `jax_plugins/<path>.rs` |
 | `jaxlib/<path>.cc` or `.h` | Preserve `jaxlib/<path>.cc` or `.h` and the native implementation |
+| `jaxlib/pytree.cc` / `_jax.pytree` (R-23/R-24) | `jaxlib/_jax/rusttree.rs` (Rust-owned `RustTree` implementation; original native file unchanged) |
+| `jax/experimental/array_serialization/pytree_serialization*.py` (R-24) | `src/experimental/array_serialization/rusttree_serialization*.rs` |
+| Python decorators & macro facades (R-10/R-11) | `jax-macros/src/lib.rs` (attribute proc-macros re-exported at `jax::*`) and `src/macros.rs` (`jax::macros::*!` bang facade) |
+| Operator overloading seam (R-08/R-26) | `src/_src/core_ops.rs` (`JaxValue`, `JaxExpr`, `jax_val` re-exported at `jax::*`) |
 
 The first native PJRT slice is the `jaxlib` Cargo workspace member. Its
 `native/xla/pjrt/c/pjrt_c_api.h` is an unchanged, hash-pinned XLA reference
@@ -78,7 +82,8 @@ changes to preserved native code.
   examples/     # proposed: corresponds to upstream examples/
   build/        # proposed: translate Python; preserve non-Python components
   ci/           # proposed: corresponds to upstream ci/
-  jaxlib/       # proposed: Rust wrappers and preserved native implementations
+  jax-macros/   # Rust procedural macro crate for #[jax::*] and #[register_rusttree_*] attributes
+  jaxlib/       # Rust wrappers (including _jax/rusttree.rs) and preserved native implementations
   jax_plugins/  # proposed: corresponds to upstream jax_plugins/
   jax/          # upstream reference clone; gitignored
   .gitnexus/    # local indexes, registry, and query results; gitignored
