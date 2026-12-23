@@ -7,6 +7,11 @@ use jax::_src::pallas::mosaic::sc_core::{
     Indices, MeshKind, ScalarSubcoreMesh, SharedMemRefSliceTransform, VectorSubcoreMesh,
     get_sparse_core_info, supported_shapes,
 };
+use jax::_src::pallas::mosaic::sc_primitives::{
+    bitcast_shape, indexed_shape, masked_cummax_checks, masked_sort_checks,
+    primitive_boundary, scan_count_checks, validate_fetch_and_add, validate_gather,
+    validate_load_mask, validate_mask_all_reduce, validate_scatter, validate_swap,
+};
 use jax::_src::state::types::Transform;
 use jax::_src::tpu_info::SparseCoreInfo;
 
@@ -175,4 +180,70 @@ fn indices_pretty_print_and_shared_mem_ref_slice() {
     assert!(source_error(transform.transform_type(&aval).unwrap_err())
         .message()
         .contains("The current TPU does not have SparseCores"));
+}
+
+#[test]
+fn sparse_core_primitive_contracts_match_source() {
+    assert_eq!(bitcast_shape(&[2, 4], DType::Float32, DType::Float64).unwrap(), vec![2, 2]);
+    assert!(validate_load_mask(&[8], &[8], DType::Bool).is_ok());
+    assert!(source_error(validate_load_mask(&[8], &[8], DType::Int32).unwrap_err())
+        .message()
+        .contains("Mask must be a boolean array"));
+    assert!(validate_swap(
+        DType::Float32,
+        &[4],
+        DType::Float32,
+        &[4],
+        Some((DType::Bool, &[4])),
+    )
+    .is_ok());
+    assert_eq!(indexed_shape(2, &[1, 1], &[4, 4]).unwrap(), vec![4]);
+    assert!(indexed_shape(2, &[1], &[4]).is_err());
+
+    assert!(validate_gather(DType::Int32, &[8], Some((DType::Bool, &[8]))).is_ok());
+    assert!(validate_scatter(
+        DType::Float32,
+        &[8],
+        DType::Float32,
+        &[8],
+        Some((DType::Bool, &[8])),
+    )
+    .is_ok());
+    assert!(scan_count_checks(DType::Uint32, DType::Bool, &[8], &[8]).is_ok());
+    assert!(masked_cummax_checks(DType::Float32, DType::Bool, &[8], &[8]).is_ok());
+    assert!(masked_sort_checks(
+        DType::Int32,
+        &[8],
+        DType::Float32,
+        &[8],
+        Some((DType::Bool, &[8])),
+        8,
+    )
+    .is_ok());
+    validate_fetch_and_add(
+        DType::Int32,
+        MemorySpace::Smem,
+        &[1],
+        DType::Int32,
+        &[],
+        &[DType::Int32],
+        &[&[]],
+        DType::Int32,
+        &[],
+    )
+    .unwrap();
+
+    assert_eq!(
+        validate_mask_all_reduce(DType::Bool, &[8], 2).unwrap(),
+        vec![4]
+    );
+    assert_eq!(
+        source_error(validate_mask_all_reduce(DType::Bool, &[8], 3).unwrap_err()).class(),
+        jax::_src::core::SourceErrorClass::ValueError
+    );
+    assert!(validate_mask_all_reduce(DType::Bool, &[2, 4], 1).is_err());
+    assert!(matches!(
+        primitive_boundary("sparsecore primitive"),
+        CoreIrError::UnsupportedProvider { .. }
+    ));
 }

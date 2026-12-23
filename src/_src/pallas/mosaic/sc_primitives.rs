@@ -313,6 +313,32 @@ pub fn masked_sort_checks(
     Ok(())
 }
 
+/// Source `_mask_all_reduce_abstract_eval`: validates a 1-D boolean mask and
+/// returns the reduced output shape. The reduction itself remains native.
+pub fn validate_mask_all_reduce(
+    x_dtype: DType,
+    x_shape: &[usize],
+    reduce: usize,
+) -> Result<Vec<usize>, CoreIrError> {
+    if x_dtype != DType::Bool {
+        return Err(type_error(format!(
+            "Mask all-reduce only supports bool arrays, got {x_dtype}"
+        )));
+    }
+    if reduce < 1 {
+        return Err(value_error(format!("reduce must be >=1, got {reduce}")));
+    }
+    let [minor_dim] = x_shape else {
+        return Err(value_error("Mask all-reduce only supports 1D arrays"));
+    };
+    if minor_dim % reduce != 0 {
+        return Err(value_error(format!(
+            "reduce={reduce} must divide the dimension size {minor_dim}"
+        )));
+    }
+    Ok(vec![minor_dim / reduce])
+}
+
 /// Source `_fetch_and_add_abstract_eval` contract.
 pub fn validate_fetch_and_add(
     ref_dtype: DType,

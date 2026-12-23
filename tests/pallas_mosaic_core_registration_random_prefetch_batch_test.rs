@@ -1,6 +1,7 @@
 use jax::_src::core::CoreIrError;
 use jax::_src::core::CoreIrValue;
 use jax::_src::dtypes::DType;
+use jax::_src::pallas::core::{debug_check, debug_checks_enabled, set_debug_checks};
 use jax::_src::pallas::mosaic::{
     core::{
         AbstractSemaphore, CompilerParams, CoreType, GridDimensionSemantics, MemorySpace,
@@ -253,4 +254,19 @@ fn mosaic_primitives_and_sparse_core_contracts_match_source_checks() {
     ] {
         assert!(jax::pallas::tpu::has_tpu_export(export), "missing {export}");
     }
+}
+
+#[test]
+fn sparsecore_debug_checks_keep_source_gate_and_native_boundary() {
+    set_debug_checks(false);
+    assert!(!debug_checks_enabled());
+    assert!(debug_check(false, "Check failure!").is_ok());
+
+    set_debug_checks(true);
+    assert!(debug_check(true, "Check success!").is_ok());
+    let error = debug_check(false, "Check failure!").unwrap_err();
+    assert!(matches!(error, CoreIrError::Source(ref source)
+        if source.class() == jax::_src::core::SourceErrorClass::NotImplementedError
+            && source.message().contains("Check failure!")));
+    set_debug_checks(false);
 }
