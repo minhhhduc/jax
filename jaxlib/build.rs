@@ -1,8 +1,14 @@
 use std::env;
 use std::ffi::OsString;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn prefixed_path(prefix: &str, path: &Path) -> OsString {
+    let mut arg = OsString::from(prefix);
+    arg.push(path.as_os_str());
+    arg
+}
 
 fn copy_dir(source: &std::path::Path, destination: &std::path::Path) {
     fs::create_dir_all(destination).expect("create dependency copy");
@@ -75,12 +81,7 @@ fn patch_abseil(copy: &std::path::Path, workspace: &std::path::Path) {
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));
     let source_dir = manifest.join("native").join("config");
-    let workspace = find_abseil_source(&manifest)
-        .parent()
-        .and_then(|p| p.parent())
-        .and_then(|p| p.parent())
-        .expect("workspace root")
-        .to_path_buf();
+    let workspace = manifest.parent().expect("workspace root").to_path_buf();
     let cache_dir = manifest.join("native").join("cache");
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("OUT_DIR"));
     let abseil_source = find_abseil_source(&manifest);
@@ -119,6 +120,7 @@ fn main() {
             }
         }
     }
+    println!("cargo:rerun-if-env-changed=JAXLIB_ABSEIL_SOURCE");
     println!("cargo:rerun-if-env-changed=CXX");
     println!("cargo:rerun-if-env-changed=CARGO_ENCODED_RUSTFLAGS");
     println!("cargo:rerun-if-env-changed=RUSTFLAGS");
@@ -146,16 +148,21 @@ fn main() {
         }
     }
 
-    let compiler = env::var_os("CXX").unwrap_or_else(|| {
-        OsString::from(
-            if env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
-                "g++"
-            } else {
-                "c++"
-            },
-        )
-    });
     let target_os = env::var("CARGO_CFG_TARGET_OS").expect("CARGO_CFG_TARGET_OS");
+    let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    let compiler = env::var_os("CXX").unwrap_or_else(|| {
+        OsString::from(if target_os == "windows" && target_env == "msvc" {
+            "cl.exe"
+        } else if target_os == "windows" {
+            "g++"
+        } else {
+            "c++"
+        })
+    });
+    let is_msvc_compiler = Path::new(&compiler)
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("cl") || name.eq_ignore_ascii_case("cl.exe"));
     let library_name = match target_os.as_str() {
         "windows" => "config_native.dll",
         "macos" => "libconfig_native.dylib",
@@ -164,31 +171,44 @@ fn main() {
     let library = out_dir.join(library_name);
 
     let mut command = Command::new(&compiler);
-    command
-        .arg("-std=c++17")
-        .arg("-shared")
-        .arg("-I")
-        .arg(&source_dir)
-        .arg("-I")
-        .arg(&cache_dir)
-        .arg("-I")
-        .arg(abseil_copy.to_str().expect("abseil path"))
-        .arg("-I")
-        .arg(&guard_dir);
-    if target_os != "windows" {
-        command.arg("-fPIC");
+    if is_msvc_compiler {
+        command
+            .current_dir(&out_dir)
+            .args(["/nologo", "/std:c++17", "/EHsc", "/LD"])
+            .arg(prefixed_path("/I", &source_dir))
+            .arg(prefixed_path("/I", &cache_dir))
+            .arg(prefixed_path("/I", &abseil_copy))
+            .arg(prefixed_path("/I", &guard_dir))
+            .args(&sources)
+            .arg(prefixed_path("/Fe:", &library));
     } else {
-        command.arg("-static-libgcc").arg("-static-libstdc++");
+        command
+            .arg("-std=c++17")
+            .arg("-shared")
+            .arg("-I")
+            .arg(&source_dir)
+            .arg("-I")
+            .arg(&cache_dir)
+            .arg("-I")
+            .arg(&abseil_copy)
+            .arg("-I")
+            .arg(&guard_dir);
+        if target_os != "windows" {
+            command.arg("-fPIC");
+        } else if target_env != "msvc" {
+            command.arg("-static-libgcc").arg("-static-libstdc++");
+        }
+        command.args(&sources).arg("-o").arg(&library);
     }
-    command.args(&sources).arg("-o").arg(&library);
     let output = command
         .output()
         .unwrap_or_else(|error| panic!("failed to run C++ compiler {:?}: {error}", compiler));
     if !output.status.success() {
         panic!(
-            "native config/cache C++ build failed with {:?} ({}):\n{}",
+            "native config/cache C++ build failed with {:?} ({}):\n{}{}",
             compiler,
             output.status,
+            String::from_utf8_lossy(&output.stdout),
             String::from_utf8_lossy(&output.stderr)
         );
     }

@@ -5,7 +5,7 @@ use std::fmt;
 use std::io;
 use std::net::{TcpListener, UdpSocket};
 use std::path::PathBuf;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::UNIX_EPOCH;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct PortInfo {
@@ -51,7 +51,7 @@ pub fn process_start_time(pid: u32) -> f64 {
             .map(|time| time.as_secs_f64()).unwrap_or_default();
     }
     #[cfg(not(unix))]
-    { let _ = pid; SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_secs_f64()).unwrap_or_default() }
+    { let _ = pid; std::time::SystemTime::now().duration_since(UNIX_EPOCH).map(|time| time.as_secs_f64()).unwrap_or_default() }
 }
 
 fn bind_port(port: u16, tcp: bool) -> Option<u16> {
