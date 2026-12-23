@@ -1,11 +1,50 @@
+use std::ffi::OsString;
+use std::sync::Mutex;
+
 use jax::_src::xla_bridge::{
-    BackendRegistration, BackendRegistry, PJRT_PLUGIN_PATH_ENV, PjrtBackend, XlaBridgeError,
+    BackendRegistration, BackendRegistry, CPU_DEVICE_COUNT_OPTION, DEFAULT_NUM_CPU_DEVICES,
+    JAX_NUM_CPU_DEVICES_ENV, PJRT_PLUGIN_PATH_ENV, PjrtBackend, XlaBridgeError,
     canonicalize_platform, default_backend_plugin_path, expand_platform_alias,
-    get_num_nodes_from_gpu_topology, get_pjrt_plugin_config, is_known_platform, known_platforms,
-    parse_pjrt_plugin_config, parse_pjrt_plugin_names_and_library_paths,
-    resolve_pjrt_plugin_config, resolve_pjrt_plugin_configs_from_env,
+    get_num_nodes_from_gpu_topology, get_pjrt_plugin_config, is_cpu_plugin_path, is_known_platform,
+    jax_num_cpu_devices, known_platforms, parse_jax_num_cpu_devices, parse_pjrt_plugin_config,
+    parse_pjrt_plugin_names_and_library_paths, resolve_cpu_client_options,
+    resolve_cpu_client_options_from_env, resolve_pjrt_plugin_config,
+    resolve_pjrt_plugin_configs_from_env,
 };
-use jaxlib::pjrt_plugin::PjrtNamedValueValue;
+use jaxlib::pjrt_plugin::{PjrtNamedValueInput, PjrtNamedValueValue};
+
+static ENV_LOCK: Mutex<()> = Mutex::new(());
+
+struct EnvVarGuard {
+    key: &'static str,
+    previous: Option<OsString>,
+}
+
+impl EnvVarGuard {
+    fn set(key: &'static str, value: Option<&str>) -> Self {
+        let previous = std::env::var_os(key);
+        // SAFETY: All tests touching `JAX_NUM_CPU_DEVICES` hold `ENV_LOCK`.
+        unsafe {
+            match value {
+                Some(value) => std::env::set_var(key, value),
+                None => std::env::remove_var(key),
+            }
+        }
+        Self { key, previous }
+    }
+}
+
+impl Drop for EnvVarGuard {
+    fn drop(&mut self) {
+        // SAFETY: All tests touching `JAX_NUM_CPU_DEVICES` hold `ENV_LOCK`.
+        unsafe {
+            match &self.previous {
+                Some(value) => std::env::set_var(self.key, value),
+                None => std::env::remove_var(self.key),
+            }
+        }
+    }
+}
 
 #[test]
 fn missing_plugin_path_returns_loader_error() {
@@ -171,7 +210,161 @@ fn backend_registry_preserves_source_registration_and_failure_contracts() {
 }
 
 #[test]
+fn cpu_client_options_follow_upstream_jax_num_cpu_devices_precedence() {
+    assert_eq!(DEFAULT_NUM_CPU_DEVICES, -1);
+    assert_eq!(parse_jax_num_cpu_devices(None).unwrap(), -1);
+    assert_eq!(parse_jax_num_cpu_devices(Some("-1")).unwrap(), -1);
+    assert_eq!(parse_jax_num_cpu_devices(Some("0")).unwrap(), 0);
+    assert_eq!(parse_jax_num_cpu_devices(Some(" 2 ")).unwrap(), 2);
+    assert_eq!(parse_jax_num_cpu_devices(Some("+4")).unwrap(), 4);
+
+    // Default (-1) and explicit negative values omit `cpu_device_count` so XLA
+    // resolves `XLA_FLAGS=--xla_force_host_platform_device_count` natively.
+    assert!(resolve_cpu_client_options_from_env(&[], None).unwrap().is_empty());
+    assert!(
+        resolve_cpu_client_options_from_env(&[], Some("-1"))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(
+        resolve_cpu_client_options_from_env(&[], Some("-3"))
+            .unwrap()
+            .is_empty()
+    );
+
+    // Non-negative `JAX_NUM_CPU_DEVICES` appends `cpu_device_count`.
+    let with_env = resolve_cpu_client_options_from_env(&[], Some("2")).unwrap();
+    assert_eq!(
+        with_env,
+        vec![PjrtNamedValueInput::new(
+            CPU_DEVICE_COUNT_OPTION.to_vec(),
+            PjrtNamedValueValue::Int64(2),
+        )]
+    );
+    let with_zero = resolve_cpu_client_options_from_env(&[], Some("0")).unwrap();
+    assert_eq!(
+        with_zero,
+        vec![PjrtNamedValueInput::new(
+            CPU_DEVICE_COUNT_OPTION.to_vec(),
+            PjrtNamedValueValue::Int64(0),
+        )]
+    );
+
+    // Existing unrelated options are preserved alongside `cpu_device_count`.
+    let extra = vec![PjrtNamedValueInput::new(
+        b"mode".to_vec(),
+        PjrtNamedValueValue::String(b"async".to_vec()),
+    )];
+    let with_extra = resolve_cpu_client_options_from_env(&extra, Some("2")).unwrap();
+    assert_eq!(with_extra.len(), 2);
+    assert_eq!(with_extra[0], extra[0]);
+    assert_eq!(
+        with_extra[1],
+        PjrtNamedValueInput::new(
+            CPU_DEVICE_COUNT_OPTION.to_vec(),
+            PjrtNamedValueValue::Int64(2),
+        )
+    );
+
+    // Caller-supplied `cpu_device_count` always wins untouched.
+    let caller_override = vec![PjrtNamedValueInput::new(
+        CPU_DEVICE_COUNT_OPTION.to_vec(),
+        PjrtNamedValueValue::Int64(8),
+    )];
+    assert_eq!(
+        resolve_cpu_client_options_from_env(&caller_override, Some("2")).unwrap(),
+        caller_override
+    );
+    assert_eq!(
+        resolve_cpu_client_options_from_env(&caller_override, None).unwrap(),
+        caller_override
+    );
+}
+
+#[test]
+fn invalid_jax_num_cpu_devices_returns_upstream_error() {
+    for invalid in ["", "   ", "abc", "2.5", "999999999999999999999999"] {
+        let error = resolve_cpu_client_options_from_env(&[], Some(invalid)).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            format!("Invalid value \"{invalid}\" for JAX flag jax_num_cpu_devices")
+        );
+    }
+}
+
+#[test]
+fn cpu_plugin_path_detection_excludes_non_cpu_plugins() {
+    assert!(is_cpu_plugin_path("/root/pjrt_c_api_cpu_plugin.so"));
+    assert!(is_cpu_plugin_path(r"C:\plugins\pjrt_c_api_cpu_plugin.dll"));
+    assert!(is_cpu_plugin_path("libpjrt_cpu.dylib"));
+    assert!(is_cpu_plugin_path("libcpu.so"));
+    assert!(is_cpu_plugin_path("cpu.so"));
+
+    assert!(!is_cpu_plugin_path("/root/pjrt_c_api_gpu_plugin.so"));
+    assert!(!is_cpu_plugin_path("/root/pjrt_c_api_cuda_plugin.so"));
+    assert!(!is_cpu_plugin_path("/root/pjrt_c_api_rocm_plugin.so"));
+    assert!(!is_cpu_plugin_path("/home/cpu_user/libtpu.so"));
+    assert!(!is_cpu_plugin_path("nonexistent_pjrt_plugin_12345.so"));
+}
+
+#[test]
+fn env_jax_num_cpu_devices_controls_cpu_option_resolution_without_polluting_non_cpu() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+
+    {
+        let _guard = EnvVarGuard::set(JAX_NUM_CPU_DEVICES_ENV, None);
+        assert_eq!(jax_num_cpu_devices().unwrap(), -1);
+        assert!(resolve_cpu_client_options(&[]).unwrap().is_empty());
+    }
+
+    {
+        let _guard = EnvVarGuard::set(JAX_NUM_CPU_DEVICES_ENV, Some("2"));
+        assert_eq!(jax_num_cpu_devices().unwrap(), 2);
+        assert_eq!(
+            resolve_cpu_client_options(&[]).unwrap(),
+            vec![PjrtNamedValueInput::new(
+                CPU_DEVICE_COUNT_OPTION.to_vec(),
+                PjrtNamedValueValue::Int64(2),
+            )]
+        );
+        let caller = vec![PjrtNamedValueInput::new(
+            CPU_DEVICE_COUNT_OPTION.to_vec(),
+            PjrtNamedValueValue::Int64(4),
+        )];
+        assert_eq!(resolve_cpu_client_options(&caller).unwrap(), caller);
+    }
+
+    {
+        let _guard = EnvVarGuard::set(JAX_NUM_CPU_DEVICES_ENV, Some("not-an-int"));
+        let err = jax_num_cpu_devices().unwrap_err();
+        assert_eq!(
+            err.to_string(),
+            "Invalid value \"not-an-int\" for JAX flag jax_num_cpu_devices"
+        );
+
+        // CPU plugin load validates `JAX_NUM_CPU_DEVICES` cleanly.
+        let cpu_err = unsafe { PjrtBackend::load("nonexistent_pjrt_c_api_cpu_plugin.so") }
+            .err()
+            .expect("invalid JAX_NUM_CPU_DEVICES must fail CPU load");
+        assert_eq!(
+            cpu_err.to_string(),
+            "Invalid value \"not-an-int\" for JAX flag jax_num_cpu_devices"
+        );
+
+        // Non-CPU plugin load is not polluted by `JAX_NUM_CPU_DEVICES`.
+        let cuda_err = unsafe { PjrtBackend::load("nonexistent_pjrt_c_api_cuda_plugin.so") }
+            .err()
+            .expect("missing non-CPU plugin must fail in loader");
+        assert!(
+            cuda_err.to_string().contains("xla_bridge loader error"),
+            "unexpected non-CPU error: {cuda_err}"
+        );
+    }
+}
+
+#[test]
 fn optional_live_plugin_initializes_and_reports_devices() {
+    let _lock = ENV_LOCK.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if std::env::var_os(PJRT_PLUGIN_PATH_ENV).is_none() {
         return;
     }
