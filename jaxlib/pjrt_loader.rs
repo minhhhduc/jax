@@ -540,7 +540,9 @@ unsafe extern "system" {
 
 #[cfg(unix)]
 pub(crate) const RTLD_NOW: c_int = 2;
-#[cfg(unix)]
+#[cfg(all(unix, target_vendor = "apple"))]
+pub(crate) const RTLD_LOCAL: c_int = 4;
+#[cfg(all(unix, not(target_vendor = "apple")))]
 pub(crate) const RTLD_LOCAL: c_int = 0;
 
 #[cfg(unix)]
@@ -568,7 +570,7 @@ fn unix_dlerror_copy() -> Option<String> {
     }
 }
 
-#[cfg(all(test, windows))]
+#[cfg(all(test, windows, target_env = "gnu"))]
 mod tests {
     use super::{CloseFailure, PjrtApiLoader};
     use std::path::PathBuf;

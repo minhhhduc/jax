@@ -1,8 +1,4 @@
-#![cfg(windows)]
-
-use std::ffi::c_void;
-use std::mem::{align_of, offset_of, size_of, transmute_copy};
-use std::os::windows::ffi::OsStrExt;
+use std::mem::{align_of, offset_of, size_of};
 use std::path::PathBuf;
 use std::process::Command;
 use std::sync::{Arc, Barrier};
@@ -16,73 +12,20 @@ use jaxlib::pjrt_executable::*;
 use jaxlib::pjrt_loader::{PjrtApiLoader, PjrtLoaderError};
 use jaxlib::pjrt_plugin::{PjrtNamedValueInput, PjrtNamedValueValue};
 
-#[cfg(windows)]
-type Hmodule = *mut c_void;
-
-#[cfg(windows)]
-unsafe extern "system" {
-    fn LoadLibraryW(name: *const u16) -> Hmodule;
-    fn GetProcAddress(module: Hmodule, name: *const u8) -> *mut c_void;
-    fn FreeLibrary(module: Hmodule) -> i32;
-}
-
 struct Fixture {
-    root: PathBuf,
+    inner: common::CFixture,
     output: PathBuf,
-    module: Hmodule,
 }
 
 impl Fixture {
     fn new() -> Self {
-        let compiler = std::env::var_os("CC").expect("CC must name the MinGW fixture compiler");
-        let compiler = PathBuf::from(compiler);
-        let probe = Command::new(&compiler)
-            .arg("-dumpmachine")
-            .output()
-            .expect("probe fixture compiler");
-        assert!(probe.status.success());
-        assert_eq!(
-            String::from_utf8_lossy(&probe.stdout).trim(),
-            "x86_64-w64-mingw32"
-        );
-        let root = common::unique_fixture_root("pjrt-client");
-        let source = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("native/tests/pjrt_client.c");
-        let output = root.join("pjrt_client.dll");
-        let result = Command::new(&compiler)
-            .args(["-shared", "-O0"])
-            .arg(source)
-            .arg("-o")
-            .arg(&output)
-            .output()
-            .unwrap();
-        assert!(
-            result.status.success(),
-            "{}",
-            String::from_utf8_lossy(&result.stderr)
-        );
-        let wide: Vec<u16> = output
-            .as_os_str()
-            .encode_wide()
-            .chain(std::iter::once(0))
-            .collect();
-        // SAFETY: The fixture is compiled from the pinned header and the path
-        // is NUL-terminated for this exact Windows loader call.
-        let module = unsafe { LoadLibraryW(wide.as_ptr()) };
-        assert!(!module.is_null(), "LoadLibraryW failed");
-        Self {
-            root,
-            output,
-            module,
-        }
+        let inner = common::CFixture::compile_and_open("pjrt-client", "pjrt_client", &["-O0"]);
+        let output = inner.path().to_path_buf();
+        Self { inner, output }
     }
 
     unsafe fn function<T: Copy>(&self, name: &[u8]) -> T {
-        // SAFETY: The fixture exports each requested symbol with the declared
-        // ABI; callers request only symbols defined in pjrt_client.c.
-        let pointer = unsafe { GetProcAddress(self.module, name.as_ptr()) };
-        assert!(!pointer.is_null(), "fixture symbol missing: {name:?}");
-        // SAFETY: The caller's T is the exact exported C function pointer ABI.
-        unsafe { transmute_copy(&pointer) }
+        unsafe { self.inner.symbol(name) }
     }
 
     unsafe fn reset(&self) {
@@ -181,16 +124,6 @@ impl Fixture {
     }
 }
 
-impl Drop for Fixture {
-    fn drop(&mut self) {
-        // SAFETY: This is the module handle returned by LoadLibraryW.
-        let released = unsafe { FreeLibrary(self.module) };
-        assert_ne!(released, 0);
-        let _ = std::fs::remove_file(&self.output);
-        let _ = std::fs::remove_dir(&self.root);
-    }
-}
-
 fn fixture_size(fixture: &Fixture, symbol: &str) -> usize {
     let mut name = symbol.as_bytes().to_vec();
     name.push(0);
@@ -260,8 +193,8 @@ fn concurrent_fixtures_keep_modes_and_counters_isolated() {
             let destroyed = unsafe { fixture.count(b"pjrt_client_fixture_client_destroy_calls\0") };
             loader.close().unwrap();
             (
-                fixture.root.clone(),
-                fixture.module as usize,
+                fixture.inner.root().to_path_buf(),
+                fixture.inner.raw_handle(),
                 created,
                 destroyed,
                 creation_succeeded,

@@ -67,6 +67,10 @@ limitations under the License.
 #define JAXLIB_HAVE_SSE2 1
 #endif
 
+#if defined(_MSC_VER)
+#include <intrin.h>
+#endif
+
 namespace jax {
 
 // Control byte states
@@ -85,6 +89,16 @@ inline bool IsEmptyOrDeleted(int8_t c) { return c < kSentinel; }
 inline size_t H1(size_t hash) { return hash >> 7; }
 inline int8_t H2(size_t hash) { return hash & 0x7F; }
 
+inline int CountTrailingZeros(uint32_t mask) {
+#if defined(_MSC_VER)
+  unsigned long index = 0;
+  _BitScanForward(&index, mask);
+  return static_cast<int>(index);
+#else
+  return __builtin_ctz(mask);
+#endif
+}
+
 // Bitmask is a helper class used to iterate over the bitmask that results from
 // a SIMD Group comparison.
 class BitMask {
@@ -92,7 +106,7 @@ class BitMask {
   class Iterator {
    public:
     explicit Iterator(uint32_t mask) : mask_(mask) {}
-    int operator*() const { return __builtin_ctz(mask_); }
+    int operator*() const { return CountTrailingZeros(mask_); }
     Iterator& operator++() {
       // mask_ - 1 flips all bits up to and including the lowest set bit.
       // E.g. 0b101100 - 1 = 0b101011
@@ -117,7 +131,7 @@ class BitMask {
   Iterator end() const { return Iterator(0); }
   bool operator!() const { return mask_ == 0; }
   explicit operator bool() const { return mask_ != 0; }
-  int LowestBitSet() const { return __builtin_ctz(mask_); }
+  int LowestBitSet() const { return CountTrailingZeros(mask_); }
 
  private:
   uint32_t mask_;

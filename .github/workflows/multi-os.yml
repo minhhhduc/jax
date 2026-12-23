@@ -1,0 +1,146 @@
+name: Multi-OS CI
+
+on:
+  push:
+    branches:
+      - main
+      - work/jax-0.12.1-port
+  pull_request:
+    branches:
+      - main
+      - work/jax-0.12.1-port
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: multi-os-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+env:
+  ABSEIL_VERSION: "20260526.0"
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_DEV_DEBUG: "0"
+  CARGO_PROFILE_TEST_DEBUG: "0"
+
+jobs:
+  check-and-test:
+    name: ${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-gnu
+            os: ubuntu-latest
+            toolchain: "1.100.1"
+            cc: cc
+            cxx: g++
+            c_toolchain: system
+            jaxlib_tests: full
+          - name: macos-arm64
+            os: macos-latest
+            toolchain: "1.100.1"
+            cc: cc
+            cxx: c++
+            c_toolchain: system
+            jaxlib_tests: full
+          - name: windows-gnu
+            os: windows-latest
+            toolchain: "1.100.1-x86_64-pc-windows-gnu"
+            cc: gcc
+            cxx: g++
+            c_toolchain: msys2
+            jaxlib_tests: full
+          - name: windows-msvc
+            os: windows-latest
+            toolchain: "1.100.1-x86_64-pc-windows-msvc"
+            cc: cl.exe
+            cxx: cl.exe
+            c_toolchain: msvc
+            jaxlib_tests: bundled
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Abseil source
+        id: abseil-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/abseil-cache/native-deps/abseil-cpp-${{ env.ABSEIL_VERSION }}
+          key: ${{ runner.os }}-abseil-cpp-${{ env.ABSEIL_VERSION }}-v1
+
+      - name: Fetch Abseil source
+        if: steps.abseil-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          runner_temp="$(printf '%s' "${RUNNER_TEMP}" | tr '\\' '/')"
+          dest="${runner_temp}/abseil-cache/native-deps"
+          mkdir -p "${dest}"
+          cd "${dest}"
+          curl -fsSL --retry 3 --retry-delay 2 -o abseil-cpp.tar.gz \
+            "https://github.com/abseil/abseil-cpp/releases/download/${ABSEIL_VERSION}/abseil-cpp-${ABSEIL_VERSION}.tar.gz"
+          tar -xzf abseil-cpp.tar.gz
+          rm -f abseil-cpp.tar.gz
+
+      - name: Export JAXLIB_ABSEIL_SOURCE
+        shell: bash
+        run: |
+          set -euo pipefail
+          runner_temp="$(printf '%s' "${RUNNER_TEMP}" | tr '\\' '/')"
+          abseil_dir="${runner_temp}/abseil-cache/native-deps/abseil-cpp-${ABSEIL_VERSION}"
+          test -f "${abseil_dir}/absl/container/internal/btree.h"
+          test -f "${abseil_dir}/absl/hash/internal/hash.cc"
+          echo "JAXLIB_ABSEIL_SOURCE=${abseil_dir}" >> "${GITHUB_ENV}"
+
+      - name: Set up MSYS2 MinGW64
+        id: msys2
+        if: matrix.c_toolchain == 'msys2'
+        uses: msys2/setup-msys2@v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: mingw-w64-x86_64-gcc
+
+      - name: Add MSYS2 MinGW64 to PATH
+        if: matrix.c_toolchain == 'msys2'
+        shell: pwsh
+        run: |
+          $mingwBin = Join-Path "${{ steps.msys2.outputs.msys2-location }}" "mingw64\bin"
+          Add-Content -Path $env:GITHUB_PATH -Value $mingwBin
+
+      - name: Set up MSVC environment
+        if: matrix.c_toolchain == 'msvc'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Check workspace libraries
+        run: cargo check --locked --workspace --lib
+
+      - name: Test jaxlib
+        if: matrix.jaxlib_tests == 'full'
+        run: cargo test --locked -p jaxlib -- --skip cpu_pjrt_plugin_loads_and_exposes_addressable_devices
+
+      - name: Test jaxlib (bundled MSVC ABI)
+        if: matrix.jaxlib_tests == 'bundled'
+        run: cargo test --locked -p jaxlib --lib --test cache_test --test config_bundled_test --test pjrt_abi_test --test wrappers_test
+
+      - name: Test ROCm tools contract batch
+        run: cargo test --locked --test build_rocm_tools_contract_batch_test

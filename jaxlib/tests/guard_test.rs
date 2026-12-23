@@ -1,8 +1,9 @@
 use std::path::PathBuf;
 use std::process::Command;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
-use std::time::{SystemTime, UNIX_EPOCH};
+
+mod common;
 
 use jaxlib::config::ConfigLibrary;
 use jaxlib::guard::{
@@ -10,37 +11,23 @@ use jaxlib::guard::{
     TransferGuardLevel,
 };
 
-static NEXT_FIXTURE: AtomicU64 = AtomicU64::new(0);
-
 fn build_guard_fixture() -> PathBuf {
     let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
     let config = manifest.join("native").join("config");
     let guard = manifest.join("native").join("guard");
-    let root = manifest.join("target").join(format!(
-        "guard-fixture-{}-{}-{}",
-        std::process::id(),
-        SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .unwrap()
-            .as_nanos(),
-        NEXT_FIXTURE.fetch_add(1, Ordering::Relaxed),
-    ));
-    std::fs::create_dir_all(&root).unwrap();
+    let root = common::unique_fixture_root("guard-fixture");
     let output = root.join(if cfg!(windows) {
-        "guard_fixture.dll"
+        "guard_fixture.dll".to_owned()
     } else {
-        "libguard_fixture.so"
+        format!("libguard_fixture.{}", common::shared_lib_ext())
     });
-    let compiler = std::env::var_os("CXX")
-        .or_else(|| std::env::var_os("CC"))
-        .expect("CXX or CC must name the fixture compiler");
-    let mut command = Command::new(compiler);
-    command
-        .arg("-std=c++17")
-        .arg("-shared")
-        .arg("-static-libgcc")
-        .arg("-static-libstdc++");
-    if !cfg!(windows) {
+    let compiler = common::cxx_compiler();
+    let mut command = Command::new(&compiler);
+    command.arg("-std=c++17").arg("-shared");
+    if cfg!(all(windows, target_env = "gnu")) {
+        command.arg("-static-libgcc").arg("-static-libstdc++");
+    }
+    if cfg!(unix) {
         command.arg("-fPIC");
     }
     let output_result = command
