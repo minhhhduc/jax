@@ -529,3 +529,7 @@ path = "tests/advanced_docs_notebooks_contract_batch_test.rs"
 [[test]]
 name = "neural_network_notebooks_contract_batch_test"
 path = "tests/neural_network_notebooks_contract_batch_test.rs"
+
+[[test]]
+name = "pallas_docs_contract_batch_test"
+path = "tests/pallas_docs_contract_batch_test.rs"
