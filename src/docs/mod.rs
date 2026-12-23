@@ -11,3 +11,4 @@ pub mod hijax_custom_derivatives;
 pub mod hijax_types;
 pub mod notebooks;
 pub mod pallas;
+pub mod jep;
