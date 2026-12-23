@@ -13,6 +13,7 @@ pub mod ad_util;
 pub mod api;
 pub mod api_util;
 pub mod array;
+pub mod array_refs;
 pub mod avals;
 pub mod basearray;
 pub mod blocked_sampler;
