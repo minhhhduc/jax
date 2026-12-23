@@ -63,8 +63,14 @@ pub mod typing;
 pub mod version;
 
 pub use _src::api::{
-    JitCompiled, block_until_ready, default_backend, device_count, device_get, device_put,
-    devices, jit_compile_jaxpr, local_device_count, local_devices, process_index,
+    CustomJvp, CustomVjp, GradFn, GradOptions, JaxCallable, JitCompiled, JitFn, JitOptions,
+    PJRT_CPU_PLUGIN_PATH_ENV, RematFn, RematOptions, ValueAndGradFn, VjpPullback, VmapFn,
+    VmapOptions, block_until_ready, checkpoint, checkpoint_with_options, clear_caches, custom_jvp,
+    custom_vjp, default_backend, default_cpu_backend, device_count, device_get, device_put,
+    device_put_default, devices, disable_jit, eval_shape, grad, grad_with_options, jit,
+    jit_compile_jaxpr, jit_compile_jaxpr_with_options, jit_with_options, jvp, local_device_count,
+    local_devices, make_jaxpr, process_index, remat, remat_with_options, trace_to_jaxpr,
+    value_and_grad, value_and_grad_with_options, vjp, vmap, vmap_with_options,
 };
 pub use _src::array::Array;
 
