@@ -1,5 +1,6 @@
 //! Port checks for the pure `jax/_src/pallas/mpmd.py` helpers.
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use indexmap::IndexMap;
@@ -15,7 +16,8 @@ use jax::_src::host_array::HostArray;
 use jax::_src::pallas::core::{MemorySpace, Mesh};
 use jax::_src::pallas::mpmd::{
     aval_to_ref_aval, dedup_consts_and_unify_jaxpr_signatures, default_memory_space,
-    error_if_non_ref_consts, get_unique_consts, jaxpr_has_unbatchable_dataflow,
+    error_if_non_ref_consts, get_super_mesh_shape, get_unique_consts,
+    jaxpr_has_unbatchable_dataflow, validate_mpmd_map_inputs,
 };
 use jax::_src::state::types::{AbstractRef, Transform};
 use num_bigint::BigInt;
@@ -104,6 +106,32 @@ fn default_memory_space_requires_agreement() {
     assert!(source_error(error)
         .message()
         .contains("Multiple meshes with different default memory spaces are not supported."));
+}
+
+#[test]
+fn mpmd_input_and_super_mesh_contracts_match_source() {
+    assert!(validate_mpmd_map_inputs(1).is_ok());
+    let error = source_error(validate_mpmd_map_inputs(0).unwrap_err());
+    assert_eq!(error.class(), jax::_src::core::SourceErrorClass::ValueError);
+    assert!(error.message().contains("At least one mesh/function pair is required"));
+
+    let merged = get_super_mesh_shape(&[
+        BTreeMap::from([(String::from("tc_core"), 1)]),
+        BTreeMap::from([(String::from("s_core"), 1), (String::from("tc_core"), 1)]),
+    ])
+    .unwrap();
+    assert_eq!(merged.get("tc_core"), Some(&1));
+    assert_eq!(merged.get("s_core"), Some(&1));
+
+    let error = source_error(
+        get_super_mesh_shape(&[
+            BTreeMap::from([(String::from("s_core"), 1)]),
+            BTreeMap::from([(String::from("s_core"), 2)]),
+        ])
+        .unwrap_err(),
+    );
+    assert_eq!(error.class(), jax::_src::core::SourceErrorClass::AssertionError);
+    assert!(error.message().contains("Conflicting size for axis s_core"));
 }
 
 #[test]

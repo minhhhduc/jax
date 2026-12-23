@@ -12,6 +12,11 @@ use jax::_src::pallas::mosaic::interpret::{
         is_range_out_of_bounds_for_shape},
     vector_clock::NpVectorClock,
 };
+use jax::_src::pallas::mosaic::interpret::thread_map::{
+    thread_map, NESTED_TOKEN_VALUE, TOP_LEVEL_TOKEN_VALUE,
+};
+use std::sync::atomic::{AtomicI32, Ordering};
+use std::sync::{Arc, Barrier};
 
 fn source_error(error: CoreIrError) -> SourceError {
     match error {
@@ -247,4 +252,37 @@ fn distributed_interpret_modes_preserve_dma_and_race_contracts() {
     assert!(source_error(error)
         .message
         .contains("must be greater than the total number of cores/threads"));
+}
+
+#[test]
+fn interpret_thread_map_waits_for_workers_and_preserves_token_contract() {
+    let barrier = Arc::new(Barrier::new(4));
+    let ids = Arc::new(AtomicI32::new(0));
+    let token = thread_map(4, TOP_LEVEL_TOKEN_VALUE, {
+        let barrier = Arc::clone(&barrier);
+        let ids = Arc::clone(&ids);
+        move |thread_id, token| -> Result<(), &'static str> {
+            assert_eq!(token, NESTED_TOKEN_VALUE);
+            ids.fetch_add(thread_id + 1, Ordering::SeqCst);
+            barrier.wait();
+            Ok(())
+        }
+    })
+    .unwrap();
+    assert_eq!(token, TOP_LEVEL_TOKEN_VALUE);
+    assert_eq!(ids.load(Ordering::SeqCst), 10);
+
+    let inline = thread_map(1, 7, |thread_id, token| {
+        assert_eq!((thread_id, token), (0, 7));
+        Ok::<_, &'static str>(())
+    })
+    .unwrap();
+    assert_eq!(inline, 7);
+
+    assert_eq!(
+        thread_map(3, 0, |thread_id, _| {
+            if thread_id == 1 { Err("worker failed") } else { Ok(()) }
+        }),
+        Err("worker failed")
+    );
 }
