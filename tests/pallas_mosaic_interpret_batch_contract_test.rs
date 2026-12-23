@@ -216,3 +216,35 @@ fn interpret_dma_and_semaphore_callbacks_remain_provider_boundaries() {
         Err(CoreIrError::UnsupportedProvider { .. })
     ));
 }
+
+#[test]
+fn distributed_interpret_modes_preserve_dma_and_race_contracts() {
+    for mode in [
+        jax::_src::pallas::mosaic::interpret::params::DmaExecutionMode::Eager,
+        jax::_src::pallas::mosaic::interpret::params::DmaExecutionMode::OnWait,
+    ] {
+        let params = InterpretParams {
+            shared: SharedInterpretParams {
+                detect_races: true,
+                num_cores_or_threads: 2,
+                ..SharedInterpretParams::default()
+            },
+            dma_execution_mode: mode,
+            ..InterpretParams::default()
+        };
+        assert!(params.shared.validate().is_ok());
+        assert_eq!(params.num_cores_per_device(), 2);
+        assert_eq!(params.shared.get_vector_clock_size(4).unwrap(), 16);
+        assert_eq!(params.dma_execution_mode, mode);
+    }
+
+    let mut params = SharedInterpretParams::default();
+    params.num_cores_or_threads = 2;
+    params.vector_clock_size = Some(9);
+    assert_eq!(params.get_vector_clock_size(4).unwrap(), 9);
+    params.vector_clock_size = Some(8);
+    let error = params.get_vector_clock_size(4).unwrap_err();
+    assert!(source_error(error)
+        .message
+        .contains("must be greater than the total number of cores/threads"));
+}
