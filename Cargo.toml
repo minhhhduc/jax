@@ -489,3 +489,7 @@ path = "tests/basearray_cache_jaxpr_contract_batch_test.rs"
 [[test]]
 name = "utility_frontend_contract_batch_test"
 path = "tests/utility_frontend_contract_batch_test.rs"
+
+[[test]]
+name = "sphinxext_contract_batch_test"
+path = "tests/sphinxext_contract_batch_test.rs"
