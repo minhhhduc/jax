@@ -86,6 +86,10 @@ path = "tests/ffi_docs_contract_batch_test.rs"
 name = "autodidax_docs_contract_batch_test"
 path = "tests/autodidax_docs_contract_batch_test.rs"
 
+[[test]]
+name = "shard_map_notebook_contract_batch_test"
+path = "tests/shard_map_notebook_contract_batch_test.rs"
+
 [[bin]]
 name = "report_resultstore_link"
 path = "ci/utilities/report_resultstore_link.rs"
