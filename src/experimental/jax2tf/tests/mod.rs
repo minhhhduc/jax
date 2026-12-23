@@ -1,6 +1,7 @@
 //! Frontend contracts for `jax2tf.tests` model fixtures.
 
 pub mod flax_models;
+pub mod call_tf_test;
 
 pub const TEST_MODULES: &[&str] = &["flax_models"];
 
