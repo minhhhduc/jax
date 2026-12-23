@@ -10,6 +10,7 @@ use crate::_src::core::{CoreIrError, SourceError, SourceErrorClass};
 use crate::export::{DisabledSafetyCheck, Exported};
 
 pub mod examples;
+pub mod tests;
 
 const SUPPORTED_PLATFORMS: [&str; 4] = ["cpu", "cuda", "rocm", "tpu"];
 
