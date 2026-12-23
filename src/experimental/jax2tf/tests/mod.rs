@@ -14,6 +14,7 @@ pub mod model_harness;
 pub mod models_test_main;
 pub mod savedmodel_test;
 pub mod tf_test_util;
+pub mod jax2tf_test;
 
 pub const TEST_MODULES: &[&str] = &["flax_models"];
 
