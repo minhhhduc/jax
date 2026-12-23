@@ -1,9 +1,16 @@
+use jax::_src::core::{CoreIrError, SourceErrorClass};
 use jax::experimental::pallas::ops::tpu::splash_attention::{
     splash_attention_kernel::{
         from_head_minor, get_kernel_name, BlockSizes, QKVLayout, SegmentIds,
     },
-    splash_attention_mask::{make_causal_mask, make_chunk_attention_mask, ComputableMask},
-    splash_attention_mask_info::{check_mask, downcast_to_small_type, SmallIntArray},
+    splash_attention_mask::{
+        make_causal_mask, make_chunk_attention_mask, make_local_attention_mask, mask_and,
+        mask_or, ComputableMask,
+    },
+    splash_attention_mask_info::{
+        check_mask, classify_block_mask, downcast_to_small_type, validate_dynamic_mask_contract,
+        SmallIntArray,
+    },
 };
 
 #[test]
@@ -53,4 +60,74 @@ fn splash_masks_and_mask_info_keep_frontend_safety_checks() {
         SmallIntArray::I8(_)
     ));
     assert!(downcast_to_small_type(&[-1]).is_err());
+}
+
+#[test]
+fn splash_lazy_windows_and_mask_composition_match_source() {
+    assert_eq!(
+        make_local_attention_mask((2, 4), (Some(1), Some(1)), 0).unwrap(),
+        vec![true, true, false, false, true, true, true, false]
+    );
+    assert_eq!(
+        make_chunk_attention_mask((4, 4), 2).unwrap(),
+        vec![
+            true, false, false, false, true, true, false, false, false, false, true, false,
+            false, false, true, true,
+        ]
+    );
+    assert_eq!(
+        mask_or(&[true, false, false], &[false, true, false]).unwrap(),
+        vec![true, true, false]
+    );
+    assert_eq!(
+        mask_and(&[true, false, true], &[false, true, true]).unwrap(),
+        vec![false, false, true]
+    );
+    assert!(mask_or(&[true], &[true, false]).is_err());
+
+    let lazy = ComputableMask::local((4, 4), (Some(1), Some(1)), 0, 1).unwrap();
+    assert_eq!(
+        lazy.slice(0..2, 0..3).unwrap(),
+        vec![true, true, false, true, true, true]
+    );
+    assert!(lazy.slice(0..5, 0..1).is_err());
+    assert!(ComputableMask::causal((4, 4), 0, 0).is_err());
+}
+
+#[test]
+fn splash_dynamic_mask_descriptors_and_kernel_errors_match_source() {
+    let shape = validate_dynamic_mask_contract(&[2, 8, 16], (4, 4), 1, 2).unwrap();
+    assert_eq!(
+        (
+            shape.head_count,
+            shape.q_blocks_count,
+            shape.kv_blocks_count,
+            shape.heads_per_shard,
+            shape.q_blocks_per_shard,
+        ),
+        (2, 2, 4, 2, 1)
+    );
+    let error = validate_dynamic_mask_contract(&[2, 7, 16], (4, 4), 1, 1).unwrap_err();
+    assert!(matches!(
+        error,
+        CoreIrError::Source(ref source)
+            if source.class() == SourceErrorClass::ValueError
+                && source.message().contains("q_block_size=4")
+    ));
+
+    assert_eq!(classify_block_mask(&[]), 0);
+    assert_eq!(classify_block_mask(&[false, false]), 0);
+    assert_eq!(classify_block_mask(&[true, false]), 1);
+    assert_eq!(classify_block_mask(&[true, true]), 2);
+    assert!(matches!(downcast_to_small_type(&[128]), Ok(SmallIntArray::I16(_))));
+    assert!(matches!(downcast_to_small_type(&[32_768]), Ok(SmallIntArray::I32(_))));
+
+    assert!(get_kernel_name(false, false, false, "fwd").is_ok());
+    let error = get_kernel_name(false, true, false, "dkv").unwrap_err();
+    assert!(matches!(
+        error,
+        CoreIrError::Source(ref source)
+            if source.class() == SourceErrorClass::AssertionError
+                && source.message().contains("Saving residuals")
+    ));
 }
