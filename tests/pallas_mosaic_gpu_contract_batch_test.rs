@@ -130,3 +130,51 @@ fn mosaic_gpu_distributed_descriptors_preserve_peer_and_barrier_contracts() {
     assert_eq!(barrier.num_barriers, 6);
     assert!(!barrier.orders_tensor_core);
 }
+
+#[test]
+fn mosaic_gpu_test_frontend_contracts_and_boundaries_match_source() {
+    use jax::_src::dtypes::DType;
+    use jax::_src::pallas::mosaic_gpu::core::{
+        Barrier, CompilerParams, MemorySpace, validate_gpu_block_spec,
+    };
+    use jax::_src::pallas::mosaic_gpu::primitives::{
+        CopyOperand, GmemToSmemOptions, copy_gmem_to_smem_checks, copy_smem_to_gmem_checks,
+    };
+
+    assert!(jax::pallas::mosaic_gpu::has_mosaic_gpu_export("Barrier"));
+    assert!(jax::pallas::mosaic_gpu::has_mosaic_gpu_export("copy_gmem_to_smem"));
+    assert!(matches!(
+        jax::pallas::mosaic_gpu::native_boundary("pallas_call"),
+        CoreIrError::UnsupportedProvider { .. }
+    ));
+
+    let params = CompilerParams {
+        approx_math: true,
+        collective_id: Some(7),
+        skip_device_barrier: true,
+        ..CompilerParams::default()
+    };
+    assert!(params.validate().is_ok());
+
+    let barrier = Barrier::new(2, vec![4], false).unwrap();
+    assert_eq!(barrier.num_arrivals, 2);
+    assert_eq!(barrier.num_barriers, vec![4]);
+    assert!(matches!(
+        barrier.get_ref_aval(),
+        CoreIrError::UnsupportedProvider { .. }
+    ));
+
+    let operand = |space, shape: &[usize]| CopyOperand {
+        memory_space: Some(space),
+        dtype: DType::Float32,
+        shape: shape.to_vec(),
+        aval_repr: "Ref".to_owned(),
+    };
+    let gmem = operand(MemorySpace::Gmem, &[4, 8]);
+    let smem = operand(MemorySpace::Smem, &[4, 8]);
+    assert!(copy_gmem_to_smem_checks(&gmem, &smem, &GmemToSmemOptions::default()).is_ok());
+    assert!(copy_smem_to_gmem_checks(&smem, &gmem).is_ok());
+    assert!(copy_smem_to_gmem_checks(&gmem, &gmem).is_err());
+    assert!(validate_gpu_block_spec(false, 0).is_ok());
+    assert!(validate_gpu_block_spec(true, 0).is_err());
+}

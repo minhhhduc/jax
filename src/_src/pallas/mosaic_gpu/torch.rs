@@ -31,6 +31,9 @@ pub fn mlir_to_torch_dtype_name(mlir_dtype: &str) -> Result<String, CoreIrError>
         _ if mlir_dtype.starts_with("ui") => {
             width_after("ui").map(|bits| format!("uint{bits}")).ok_or_else(unsupported)
         }
+        _ if mlir_dtype.starts_with('u') => {
+            width_after("u").map(|bits| format!("uint{bits}")).ok_or_else(unsupported)
+        }
         _ if mlir_dtype.starts_with('i') => {
             width_after("i").map(|bits| format!("int{bits}")).ok_or_else(unsupported)
         }

@@ -479,7 +479,11 @@ pub fn launch_checks(
             grid.iter().zip(cluster).enumerate()
         {
             if cluster_size == 0 {
-                return Err(value_error("Cluster dimensions must be positive"));
+                // Python's `% 0` raises ZeroDivisionError at this boundary.
+                return Err(CoreIrError::Source(SourceError::new(
+                    SourceErrorClass::ZeroDivisionError,
+                    "Cluster dimensions must be positive",
+                )));
             }
             if !grid_size.is_multiple_of(cluster_size) {
                 let axis = ["x", "y", "z"][index.min(2)];
