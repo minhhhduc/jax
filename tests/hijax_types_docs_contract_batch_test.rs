@@ -1,6 +1,17 @@
 use jax::_src::hijax_examples::{
     get_tuple_element, make_tuple, matmul_rank1, outer, quantize, tuple_type, QuantizedType,
 };
+use jax::docs::hijax_types::{notebook_contract, qarray_mapping_spec, qarray_partition, NOTEBOOK_EXPORTS};
+
+#[test]
+fn notebook_contract_covers_hijax_type_transforms() {
+    let contract = notebook_contract();
+    assert!(contract.custom_types && contract.lowering && contract.autodiff);
+    assert!(contract.batching && contract.partitioning && contract.tuple_pytree);
+    assert!(NOTEBOOK_EXPORTS.contains(&"QArrayTy"));
+    assert_eq!(qarray_partition("i").0, qarray_partition("i").1);
+    assert_eq!(qarray_mapping_spec(), jax::_src::hijax::MappingSpec);
+}
 
 #[test]
 fn qarray_contract_preserves_shape_lowering_and_roundtrip() {

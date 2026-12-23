@@ -3,6 +3,15 @@ use jax::_src::hijax_examples::{
     sin_times_y_jvp, sin_times_y_vjp, stable_log1pexp, stable_log1pexp_derivative,
     DerivativeRuleContract,
 };
+use jax::docs::hijax_custom_derivatives::{notebook_contract, NOTEBOOK_EXPORTS};
+
+#[test]
+fn notebook_contract_covers_custom_derivative_transforms() {
+    let contract = notebook_contract();
+    assert!(contract.custom_jvp && contract.custom_vjp && contract.batching);
+    assert!(contract.linearization && contract.residuals && contract.zero_cotangents);
+    assert!(NOTEBOOK_EXPORTS.contains(&"SinTimesY"));
+}
 
 #[test]
 fn derivative_rule_metadata_preserves_hijax_transform_contracts() {
