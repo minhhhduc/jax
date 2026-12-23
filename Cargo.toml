@@ -62,6 +62,10 @@ path = "ci/select_continuous_wheel_test_jobs.rs"
 name = "select_continuous_wheel_test_jobs_contract_batch_test"
 path = "tests/select_continuous_wheel_test_jobs_contract_batch_test.rs"
 
+[[test]]
+name = "hijax_types_docs_contract_batch_test"
+path = "tests/hijax_types_docs_contract_batch_test.rs"
+
 [[bin]]
 name = "report_resultstore_link"
 path = "ci/utilities/report_resultstore_link.rs"
