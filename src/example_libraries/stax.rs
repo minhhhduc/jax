@@ -565,8 +565,8 @@ pub fn ConvTranspose(
 pub fn BatchNorm(
     axis: &[isize],
     epsilon: f64,
-    center: bool,
-    scale: bool,
+    _center: bool,
+    _scale: bool,
 ) -> Result<LayerContract, CoreIrError> {
     if axis.is_empty() || epsilon < 0.0 {
         return Err(value_error(
@@ -651,6 +651,7 @@ pub fn AvgPool(
     pooling_layer("AvgPool", window_shape, strides, padding)
 }
 
+#[allow(non_snake_case)]
 pub fn MaxPoolWithSpec(
     window_shape: &[usize],
     strides: Option<&[usize]>,
@@ -660,6 +661,7 @@ pub fn MaxPoolWithSpec(
     pooling_layer_with_spec("MaxPool", window_shape, strides, padding, Some(spec))
 }
 
+#[allow(non_snake_case)]
 pub fn SumPoolWithSpec(
     window_shape: &[usize],
     strides: Option<&[usize]>,
@@ -669,6 +671,7 @@ pub fn SumPoolWithSpec(
     pooling_layer_with_spec("SumPool", window_shape, strides, padding, Some(spec))
 }
 
+#[allow(non_snake_case)]
 pub fn AvgPoolWithSpec(
     window_shape: &[usize],
     strides: Option<&[usize]>,
@@ -678,19 +681,11 @@ pub fn AvgPoolWithSpec(
     pooling_layer_with_spec("AvgPool", window_shape, strides, padding, Some(spec))
 }
 
-pub(crate) fn normalize_by_window_size(
-    dims: &[usize],
-    strides: &[usize],
-    padding: &str,
-) -> Result<LayerContract, CoreIrError> {
-    pooling_layer("AvgPoolRescaler", dims, Some(strides), padding)
-}
-
-#[allow(non_snake_case)]
+#[allow(non_upper_case_globals)]
 pub const Flatten: LayerContract = LayerContract::new("Flatten", true, true, false, Some(1));
-#[allow(non_snake_case)]
+#[allow(non_upper_case_globals)]
 pub const Identity: LayerContract = LayerContract::new("Identity", true, true, false, Some(1));
-#[allow(non_snake_case)]
+#[allow(non_upper_case_globals)]
 pub const FanInSum: LayerContract = LayerContract::new("FanInSum", true, true, false, None);
 #[allow(non_upper_case_globals)]
 pub const glorot: &str = "glorot_normal";

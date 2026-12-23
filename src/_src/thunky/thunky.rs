@@ -60,10 +60,6 @@ fn not_implemented(message: impl Into<String>) -> CoreIrError {
     ))
 }
 
-fn type_error(message: impl Into<String>) -> CoreIrError {
-    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
-}
-
 fn shape_nbytes(shape: &[usize], dtype: DType) -> Result<usize, CoreIrError> {
     let bits_per_element =
         itemsize_bits(dtype).map_err(|error| value_error(error.to_string()))? as usize;

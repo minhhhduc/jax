@@ -474,16 +474,16 @@ pub fn is_optimized_build() -> bool {
     !cfg!(debug_assertions)
 }
 pub fn is_asan() -> bool {
-    false
+    jaxlib::_jax::is_asan()
 }
 pub fn is_msan() -> bool {
-    false
+    jaxlib::_jax::is_msan()
 }
 pub fn is_tsan() -> bool {
-    false
+    jaxlib::_jax::is_tsan()
 }
 pub fn is_sanitized() -> bool {
-    is_asan() || is_msan() || is_tsan()
+    jaxlib::_jax::is_sanitized()
 }
 pub fn is_gil_disabled() -> bool {
     false
@@ -561,10 +561,16 @@ pub fn get_cuda_nonportable_max_cluster_size() -> u32 {
 }
 
 pub fn is_cuda_compute_capability_at_least(capability: &str) -> bool {
-    is_device_cuda() && cuda_capability().as_str() >= capability
+    is_device_cuda()
+        && parse_cuda_capability(&cuda_capability())
+            .zip(parse_cuda_capability(capability))
+            .is_some_and(|(current, target)| current >= target)
 }
 pub fn is_cuda_compute_capability_equal(capability: &str) -> bool {
-    is_device_cuda() && cuda_capability().as_str() == capability
+    is_device_cuda()
+        && parse_cuda_capability(&cuda_capability())
+            .zip(parse_cuda_capability(capability))
+            .is_some_and(|(current, target)| current == target)
 }
 pub fn is_sm107f() -> bool {
     is_cuda_compute_capability_at_least("10.7") && !is_cuda_compute_capability_at_least("11.0")
@@ -574,6 +580,13 @@ pub fn is_cuda_version_at_least(major: u32, minor: u32) -> bool {
         .ok()
         .and_then(|value| parse_version(&value).ok())
         .is_some_and(|version| version >= vec![major, minor])
+}
+
+fn parse_cuda_capability(value: &str) -> Option<(u32, u32)> {
+    let mut parts = value.split('.');
+    let major = parts.next()?.parse().ok()?;
+    let minor = parts.next().map_or(Ok(0), str::parse).ok()?;
+    parts.next().is_none().then_some((major, minor))
 }
 
 fn cuda_capability() -> String {

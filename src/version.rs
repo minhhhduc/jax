@@ -34,6 +34,7 @@ pub const VERSION: &str = "0.12.1";
 /// Minimum compatible jaxlib version from the pinned source tree.
 pub const MINIMUM_JAXLIB_VERSION: &str = "0.12.1";
 /// Public source spelling of `jax.__version__`.
+#[allow(non_upper_case_globals)]
 pub const __version__: &str = VERSION;
 
 // Build/release tooling replaces these two markers in copied source files.
