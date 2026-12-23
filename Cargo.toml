@@ -102,6 +102,10 @@ path = "tests/docs_conf_contract_batch_test.rs"
 name = "cute_dsl_jax_kernels_contract_batch_test"
 path = "tests/cute_dsl_jax_kernels_contract_batch_test.rs"
 
+[[test]]
+name = "training_cookbook_contract_batch_test"
+path = "tests/training_cookbook_contract_batch_test.rs"
+
 [[bin]]
 name = "report_resultstore_link"
 path = "ci/utilities/report_resultstore_link.rs"
