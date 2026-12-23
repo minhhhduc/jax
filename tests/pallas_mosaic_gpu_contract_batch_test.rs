@@ -74,3 +74,59 @@ fn mosaic_gpu_directory_helpers_keep_native_boundaries() {
     ));
     assert!(check_layout_mode(LayoutMode::Auto).is_ok());
 }
+
+#[test]
+fn mosaic_gpu_distributed_descriptors_preserve_peer_and_barrier_contracts() {
+    use std::sync::Arc;
+
+    use jax::_src::core::{AbstractValueRef, CoreIrValue, ShapedArray};
+    use jax::_src::dtypes::DType;
+    use jax::_src::pallas::mosaic_gpu::core::{
+        CompilerParams, MemorySpace, remote_ref,
+    };
+    use jax::_src::pallas::mosaic_gpu::lowering::get_barrier_spec;
+    use jax::_src::pallas::primitives::{DeviceId, DeviceIdType};
+    use jax::_src::state::types::{RefTarget, TransformedRef};
+
+    let params = CompilerParams {
+        collective_id: Some(0),
+        skip_device_barrier: true,
+        is_multi_process: true,
+        ..CompilerParams::default()
+    };
+    assert!(params.validate().is_ok());
+    assert!(CompilerParams {
+        collective_id: Some(32),
+        ..CompilerParams::default()
+    }
+    .validate()
+    .is_err());
+
+    let value: CoreIrValue = Arc::new(
+        jax::_src::host_array::HostArray::scalar(jax::_src::host_array::HostScalar::F32(0.0))
+            .unwrap(),
+    );
+    let reference = TransformedRef::new(RefTarget::Single(value), Vec::new()).unwrap();
+    let peer = remote_ref(
+        &reference,
+        DeviceId {
+            id_type: DeviceIdType::Logical,
+            id: 1,
+        },
+        None,
+    )
+    .unwrap();
+    assert!(peer.transforms()[0].is_peer_mem_ref());
+
+    let aval = AbstractValueRef::new(ShapedArray::new(
+        vec![num_bigint::BigInt::from(4)],
+        DType::Float32,
+        false,
+    ));
+    assert_eq!(MemorySpace::Gmem.as_str(), "gmem");
+    assert!(aval.comparison().is_some());
+    let barrier = get_barrier_spec(1, &[2, 3], false, 32);
+    assert_eq!(barrier.num_arrivals, 32);
+    assert_eq!(barrier.num_barriers, 6);
+    assert!(!barrier.orders_tensor_core);
+}
