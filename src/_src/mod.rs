@@ -122,6 +122,7 @@ pub mod tpu;
 pub mod tpu_custom_call;
 pub mod tpu_info;
 pub mod traceback_util;
+pub mod training_cookbook;
 pub mod tree;
 pub mod tree_util;
 pub mod typing;
