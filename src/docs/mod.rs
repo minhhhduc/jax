@@ -10,6 +10,7 @@ pub mod cloud_tpu_colabs_Pmap_Cookbook;
 pub mod hijax_custom_derivatives;
 pub mod hijax_types;
 pub mod notebooks;
+pub mod notebooks_remaining;
 pub mod pallas;
 pub mod jep;
 pub mod docs_201;
