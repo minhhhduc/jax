@@ -3,7 +3,9 @@ pub extern crate inventory;
 extern crate self as jax;
 pub mod _src;
 pub mod ad_checkpoint;
+pub mod api;
 pub mod api_util;
+mod array;
 pub mod avals;
 pub mod collect_profile;
 pub mod config;
@@ -11,9 +13,9 @@ pub mod core;
 pub mod custom_batching;
 pub mod custom_derivatives;
 pub mod debug;
-pub mod docs;
 pub mod distributed;
 pub mod dlpack;
+pub mod docs;
 pub mod dtypes;
 pub mod errors;
 pub mod example_libraries;
@@ -23,8 +25,8 @@ pub mod extend;
 pub mod ffi;
 pub mod flatten_util;
 pub mod image;
-pub mod jax_plugins;
 pub mod interpreters;
+pub mod jax_plugins;
 pub mod lax;
 pub mod lib {
     use crate::_src::core::CoreIrError;
@@ -65,15 +67,32 @@ pub mod version;
 pub use _src::api::{
     CustomJvp, CustomVjp, GradFn, GradOptions, JaxCallable, JitCompiled, JitFn, JitOptions,
     PJRT_CPU_PLUGIN_PATH_ENV, RematFn, RematOptions, ValueAndGradFn, VjpPullback, VmapFn,
-    VmapOptions, block_until_ready, checkpoint, checkpoint_with_options, clear_caches, custom_jvp,
-    custom_vjp, default_backend, default_cpu_backend, device_count, device_get, device_put,
-    device_put_default, devices, disable_jit, eval_shape, grad, grad_with_options, jit,
-    jit_compile_jaxpr, jit_compile_jaxpr_with_options, jit_with_options, jvp, local_device_count,
-    local_devices, make_jaxpr, process_index, remat, remat_with_options, trace_to_jaxpr,
-    value_and_grad, value_and_grad_with_options, vjp, vmap, vmap_with_options,
+    VmapOptions, block_until_ready, custom_jvp, custom_vjp, default_backend, default_cpu_backend,
+    device_count, device_get, devices, eval_shape, jit_compile_jaxpr,
+    jit_compile_jaxpr_with_options, jvp, local_device_count, local_devices, make_jaxpr,
+    process_index, trace_to_jaxpr, vjp,
 };
-pub use _src::array::Array;
 pub use _src::core_ops::{JaxExpr, JaxValue, jax_val};
+pub use api::{
+    checkpoint, checkpoint_with_options, clear_caches, disable_jit, grad, grad_with_options, jit,
+    jit_with_options, remat, remat_with_options, value_and_grad, value_and_grad_with_options, vmap,
+    vmap_with_options,
+};
+pub use array::Array;
+
+pub fn device_put(
+    client: &jaxlib::pjrt_client::PjrtClient,
+    device: &jaxlib::pjrt_client::PjrtDevice,
+    host: &_src::host_array::HostArray,
+) -> Result<Array, _src::core::CoreIrError> {
+    _src::api::device_put(client, device, host).map(Array::from_native)
+}
+
+pub fn device_put_default(
+    host: &_src::host_array::HostArray,
+) -> Result<Array, _src::core::CoreIrError> {
+    _src::api::device_put_default(host).map(Array::from_native)
+}
 pub use jax_macros::{checkpoint, custom_jvp, custom_vjp, grad, jit, remat, value_and_grad, vmap};
 
 /// Names exported by the baseline `jax` package facade.

@@ -1,0 +1,394 @@
+//! Array-facing wrappers over the existing NumPy and tracing implementations.
+use std::borrow::Borrow;
+
+use crate::_src::core::{CoreIrError, CoreIrValue};
+use crate::_src::dtypes::DType;
+use crate::_src::numpy::{array_creation, lax_numpy as core, tensor_contractions, ufuncs};
+use crate::Array;
+use crate::array::or_panic;
+
+/// Inputs accepted by the public array constructor.
+pub trait IntoPublicArray {
+    fn into_public_array(self) -> Result<CoreIrValue, CoreIrError>;
+}
+
+impl<T: core::IntoArray> IntoPublicArray for T {
+    fn into_public_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.into_jax_array()
+    }
+}
+
+macro_rules! matrices {
+    ($($scalar:ty),*) => {$ (
+        impl<const M: usize, const N: usize> IntoPublicArray for [[$scalar; N]; M] {
+            fn into_public_array(self) -> Result<CoreIrValue, CoreIrError> {
+                (&self[..]).into_public_array()
+            }
+        }
+        impl<const M: usize, const N: usize> IntoPublicArray for &[[$scalar; N]; M] {
+            fn into_public_array(self) -> Result<CoreIrValue, CoreIrError> {
+                (&self[..]).into_public_array()
+            }
+        }
+        impl<const N: usize> IntoPublicArray for &[[$scalar; N]] {
+            fn into_public_array(self) -> Result<CoreIrValue, CoreIrError> {
+                let flat: Vec<$scalar> = self.iter().flatten().copied().collect();
+                core::reshape(&core::asarray(flat)?, &[self.len() as isize, N as isize])
+            }
+        }
+        impl<const N: usize> IntoPublicArray for Vec<[$scalar; N]> {
+            fn into_public_array(self) -> Result<CoreIrValue, CoreIrError> {
+                self.as_slice().into_public_array()
+            }
+        }
+        impl IntoPublicArray for Vec<Vec<$scalar>> {
+            fn into_public_array(self) -> Result<CoreIrValue, CoreIrError> {
+                self.as_slice().into_public_array()
+            }
+        }
+        impl IntoPublicArray for &[Vec<$scalar>] {
+            fn into_public_array(self) -> Result<CoreIrValue, CoreIrError> {
+                let columns = self.first().map_or(0, Vec::len);
+                if self.iter().any(|row| row.len() != columns) {
+                    return Err(core::shape_error("setting an array element with a sequence. The requested array has an inhomogeneous shape"));
+                }
+                let flat: Vec<$scalar> = self.iter().flatten().copied().collect();
+                core::reshape(&core::asarray(flat)?, &[self.len() as isize, columns as isize])
+            }
+        }
+    )*};
+}
+matrices!(f32, f64, i32, i64, bool);
+
+pub fn try_array(value: impl IntoPublicArray) -> Result<Array, CoreIrError> {
+    let mut value = value.into_public_array()?;
+    if !crate::_src::abstract_arrays::dtype_config().enable_x64 {
+        let dtype = match Array::from_core(value.clone())?.dtype() {
+            DType::Float64 => Some(DType::Float32),
+            DType::Int64 => Some(DType::Int32),
+            _ => None,
+        };
+        if let Some(dtype) = dtype {
+            value = core::astype(&value, dtype)?;
+        }
+    }
+    Array::from_core(value)
+}
+
+pub fn array(value: impl IntoPublicArray) -> Array {
+    or_panic(try_array(value))
+}
+
+/// Legacy core operands retain their fallible return type at this fixed-arity seam.
+#[doc(hidden)]
+pub trait NumpyOperand {
+    type Output;
+    const PUBLIC: bool = false;
+    fn core_value(&self) -> Result<CoreIrValue, CoreIrError>;
+    fn finish(result: Result<CoreIrValue, CoreIrError>) -> Self::Output;
+}
+impl NumpyOperand for CoreIrValue {
+    type Output = Result<CoreIrValue, CoreIrError>;
+    fn core_value(&self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(self.clone())
+    }
+    fn finish(result: Self::Output) -> Self::Output {
+        result
+    }
+}
+impl NumpyOperand for &CoreIrValue {
+    type Output = Result<CoreIrValue, CoreIrError>;
+    fn core_value(&self) -> Result<CoreIrValue, CoreIrError> {
+        Ok((*self).clone())
+    }
+    fn finish(result: Self::Output) -> Self::Output {
+        result
+    }
+}
+impl NumpyOperand for crate::JaxValue {
+    type Output = Result<CoreIrValue, CoreIrError>;
+    fn core_value(&self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(self.as_core().clone())
+    }
+    fn finish(result: Self::Output) -> Self::Output {
+        result
+    }
+}
+impl NumpyOperand for &crate::JaxValue {
+    type Output = Result<CoreIrValue, CoreIrError>;
+    fn core_value(&self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(self.as_core().clone())
+    }
+    fn finish(result: Self::Output) -> Self::Output {
+        result
+    }
+}
+macro_rules! array_operand {
+    ($ty:ty) => {
+        impl NumpyOperand for $ty {
+            type Output = Array;
+            const PUBLIC: bool = true;
+            fn core_value(&self) -> Result<CoreIrValue, CoreIrError> {
+                self.to_core()
+            }
+            fn finish(result: Result<CoreIrValue, CoreIrError>) -> Array {
+                or_panic(result.and_then(Array::from_core))
+            }
+        }
+    };
+}
+array_operand!(Array);
+array_operand!(&Array);
+
+type BinaryOp = fn(&CoreIrValue, &CoreIrValue) -> Result<CoreIrValue, CoreIrError>;
+fn binary_result<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
+    a: &A,
+    b: &B,
+    op: BinaryOp,
+    divide: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    let a = a.core_value()?;
+    let b = b.core_value()?;
+    if A::PUBLIC {
+        let a = Array::from_core(a)?;
+        let b = Array::from_core(b)?;
+        let output = if divide {
+            a.try_div(&b)?
+        } else {
+            a.try_binary(&b, op)?
+        };
+        output.to_core()
+    } else {
+        op(&a, &b)
+    }
+}
+
+macro_rules! try_binary {
+    ($try_name:ident, $op:path) => {
+        pub fn $try_name(
+            a: impl Borrow<Array>,
+            b: impl Borrow<Array>,
+        ) -> Result<Array, CoreIrError> {
+            a.borrow().try_binary(b.borrow(), $op)
+        }
+    };
+}
+
+macro_rules! borrowed_binary {
+    ($name:ident, $try_name:ident) => {
+        pub fn $name<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
+            a: &A,
+            b: &B,
+        ) -> A::Output {
+            A::finish(binary_result(a, b, ufuncs::$name, false))
+        }
+        try_binary!($try_name, ufuncs::$name);
+    };
+}
+borrowed_binary!(add, try_add);
+borrowed_binary!(subtract, try_subtract);
+borrowed_binary!(multiply, try_multiply);
+pub fn divide<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(a: &A, b: &B) -> A::Output {
+    A::finish(binary_result(a, b, ufuncs::divide, true))
+}
+pub fn try_divide(a: impl Borrow<Array>, b: impl Borrow<Array>) -> Result<Array, CoreIrError> {
+    a.borrow().try_div(b.borrow())
+}
+
+macro_rules! binary {
+    ($name:ident, $try_name:ident, $module:ident) => {
+        pub fn $name<A: NumpyOperand, B: NumpyOperand>(a: A, b: B) -> A::Output {
+            A::finish(binary_result(&a, &b, $module::$name, false))
+        }
+        try_binary!($try_name, $module::$name);
+    };
+}
+binary!(maximum, try_maximum, ufuncs);
+binary!(minimum, try_minimum, ufuncs);
+binary!(matmul, try_matmul, tensor_contractions);
+binary!(dot, try_dot, tensor_contractions);
+
+fn unary_result(
+    a: &Array,
+    operation: fn(&CoreIrValue) -> Result<CoreIrValue, CoreIrError>,
+    inexact: bool,
+) -> Result<Array, CoreIrError> {
+    let a = if inexact && !crate::_src::dtypes::is_inexact(a.dtype()) {
+        a.cast(crate::_src::dtypes::default_float_dtype(
+            &crate::_src::abstract_arrays::dtype_config(),
+        ))?
+    } else {
+        a.clone()
+    };
+    Array::from_core(operation(&a.to_core()?)?)
+}
+
+macro_rules! unary {
+    ($name:ident, $try_name:ident, $inexact:expr) => {
+        pub fn $name<A: NumpyOperand>(a: A) -> A::Output {
+            A::finish((|| {
+                let value = a.core_value()?;
+                if A::PUBLIC {
+                    unary_result(&Array::from_core(value)?, ufuncs::$name, $inexact)?.to_core()
+                } else {
+                    ufuncs::$name(&value)
+                }
+            })())
+        }
+        pub fn $try_name(a: impl Borrow<Array>) -> Result<Array, CoreIrError> {
+            unary_result(a.borrow(), ufuncs::$name, $inexact)
+        }
+    };
+}
+pub fn negative<A: NumpyOperand + ?Sized>(a: &A) -> A::Output {
+    A::finish(a.core_value().and_then(|a| ufuncs::negative(&a)))
+}
+pub fn try_negative(a: impl Borrow<Array>) -> Result<Array, CoreIrError> {
+    a.borrow().try_neg()
+}
+unary!(exp, try_exp, true);
+unary!(log, try_log, true);
+unary!(sin, try_sin, true);
+unary!(cos, try_cos, true);
+unary!(sqrt, try_sqrt, true);
+unary!(abs, try_abs, false);
+
+pub fn try_sum(a: impl Borrow<Array>) -> Result<Array, CoreIrError> {
+    let a = a.borrow();
+    let axes: Vec<_> = (0..a.ndim()).collect();
+    let dtype = match a.dtype() {
+        DType::Bool | DType::Int1 | DType::Int2 | DType::Int4 | DType::Int8 | DType::Int16 => {
+            crate::_src::dtypes::default_int_dtype(&crate::_src::abstract_arrays::dtype_config())
+        }
+        DType::Uint1 | DType::Uint2 | DType::Uint4 | DType::Uint8 | DType::Uint16 => {
+            if crate::_src::abstract_arrays::dtype_config().enable_x64 {
+                DType::Uint64
+            } else {
+                DType::Uint32
+            }
+        }
+        dtype => dtype,
+    };
+    let input = a.to_core()?;
+    let input = if dtype == a.dtype() {
+        input
+    } else {
+        core::astype(&input, dtype)?
+    };
+    Array::from_core(crate::_src::lax::lax::reduce_sum(&input, &axes)?)
+}
+pub fn sum(a: impl Borrow<Array>) -> Array {
+    or_panic(try_sum(a))
+}
+pub fn try_mean(a: impl Borrow<Array>) -> Result<Array, CoreIrError> {
+    let a = a.borrow();
+    let input = if matches!(
+        a.dtype().kind(),
+        crate::_src::dtypes::DTypeKind::SignedInteger
+            | crate::_src::dtypes::DTypeKind::UnsignedInteger
+            | crate::_src::dtypes::DTypeKind::Bool
+    ) {
+        Array::from_core(core::astype(
+            &a.to_core()?,
+            crate::_src::dtypes::default_float_dtype(&crate::_src::abstract_arrays::dtype_config()),
+        )?)?
+    } else {
+        a.clone()
+    };
+    let total = try_sum(&input)?;
+    let count = core::astype(&core::asarray(a.size() as f64)?, total.dtype())?;
+    Array::from_core(ufuncs::divide(&total.to_core()?, &count)?)
+}
+pub fn mean(a: impl Borrow<Array>) -> Array {
+    or_panic(try_mean(a))
+}
+
+pub fn try_reshape(a: impl Borrow<Array>, shape: &[isize]) -> Result<Array, CoreIrError> {
+    let a = a.borrow();
+    let mut shape = shape.to_vec();
+    let mut inferred = None;
+    let mut known = 1usize;
+    for (index, &dim) in shape.iter().enumerate() {
+        if dim == -1 {
+            if inferred.replace(index).is_some() {
+                return Err(core::shape_error("can only specify one unknown dimension"));
+            }
+        } else if dim < 0 {
+            return Err(core::shape_error(format!(
+                "negative dimensions are not allowed: {shape:?}"
+            )));
+        } else {
+            known = known
+                .checked_mul(dim as usize)
+                .ok_or_else(|| core::shape_error("array size overflow"))?;
+        }
+    }
+    if let Some(index) = inferred {
+        if known == 0 || !a.size().is_multiple_of(known) {
+            return Err(core::shape_error(format!(
+                "cannot reshape array of size {} into shape {shape:?}",
+                a.size()
+            )));
+        }
+        shape[index] = isize::try_from(a.size() / known)
+            .map_err(|_| core::shape_error("array size overflow"))?;
+    } else if known != a.size() {
+        return Err(core::shape_error(format!(
+            "cannot reshape array of size {} into shape {shape:?}",
+            a.size()
+        )));
+    }
+    Array::from_core(core::reshape(&a.to_core()?, &shape)?)
+}
+pub fn reshape<A: NumpyOperand>(a: A, shape: &[isize]) -> A::Output {
+    A::finish((|| {
+        let value = a.core_value()?;
+        if A::PUBLIC {
+            try_reshape(Array::from_core(value)?, shape)?.to_core()
+        } else {
+            core::reshape(&value, shape)
+        }
+    })())
+}
+pub fn try_transpose(a: impl Borrow<Array>, axes: Option<&[isize]>) -> Result<Array, CoreIrError> {
+    Array::from_core(core::transpose(&a.borrow().to_core()?, axes)?)
+}
+pub fn transpose<A: NumpyOperand>(a: A, axes: Option<&[isize]>) -> A::Output {
+    A::finish(a.core_value().and_then(|a| core::transpose(&a, axes)))
+}
+pub fn try_where_(
+    condition: impl Borrow<Array>,
+    x: impl Borrow<Array>,
+    y: impl Borrow<Array>,
+) -> Result<Array, CoreIrError> {
+    let dtype = x.borrow().binary_dtype(y.borrow())?;
+    let condition = condition.borrow().cast(DType::Bool)?;
+    let x = x.borrow().cast(dtype)?;
+    let y = y.borrow().cast(dtype)?;
+    let shape = core::broadcast_shapes(&[condition.shape(), x.shape(), y.shape()])?;
+    Array::from_core(core::where_(
+        &core::broadcast_to(&condition.to_core()?, &shape)?,
+        &core::broadcast_to(&x.to_core()?, &shape)?,
+        &core::broadcast_to(&y.to_core()?, &shape)?,
+    )?)
+}
+pub fn where_(
+    condition: impl Borrow<Array>,
+    x: impl Borrow<Array>,
+    y: impl Borrow<Array>,
+) -> Array {
+    or_panic(try_where_(condition, x, y))
+}
+
+macro_rules! creation {
+    ($name:ident, $try_name:ident, ($($arg:ident: $ty:ty),*)) => {
+        pub fn $try_name($($arg: $ty),*) -> Result<Array, CoreIrError> {
+            Array::from_core(array_creation::$name($($arg),*)?)
+        }
+        pub fn $name($($arg: $ty),*) -> Array { or_panic($try_name($($arg),*)) }
+    };
+}
+creation!(zeros, try_zeros, (shape: &[usize], dtype: DType));
+creation!(ones, try_ones, (shape: &[usize], dtype: DType));
+creation!(arange, try_arange, (start: f32, stop: f32, step: f32));
+creation!(linspace, try_linspace, (start: f64, stop: f64, num: usize, endpoint: bool, dtype: DType));

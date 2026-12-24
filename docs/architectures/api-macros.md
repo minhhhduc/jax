@@ -9,6 +9,64 @@
 
 ## Public API facade (`src/_src/api.rs`, `src/lib.rs`)
 
+### Array-facing facade (R-08, R-10, R-11)
+
+`jax::Array` is the public handle in `src/array.rs`. It shares the existing
+host/device container through `Rc`, or carries a traced `CoreIrValue` internally.
+`src/_src/` remains unchanged. Cloning a device array shares its PJRT buffer;
+it does not copy device contents. Native resources keep their RAII destructors,
+so this type cannot implement `Copy`. Consequently `a + b` consumes both handles;
+use `&a + &b` or explicit clones when using them again.
+
+Array operators and the new NumPy wrappers return `Array` directly. They panic
+with the underlying error text, analogous to propagating a Python exception;
+`try_add`, `try_sub`, `try_mul`, `try_div`, `try_neg` and NumPy `try_*` functions
+expose the fallible alternative. Host inspection remains fallible
+(`as_f32_vec`, `to_host`, `block_until_ready`). Tracers reject host inspection.
+
+`src/api.rs` adapts natural functions with one to four `&Array` arguments to
+the existing tracing, AD, batching and JIT implementations. Function, bang and
+attribute forms share these adapters, including options and decorator order.
+JIT uses the existing tracer, compiler and dispatch path, retains device outputs
+and caches executables by shape/dtype/client/device. `PJRT_CPU_PLUGIN_PATH` selects the
+default CPU plugin; absence of a backend is an error, not eager JIT.
+
+The public adapter serializes legacy reduction descriptors into actual
+StableHLO reducer regions before handing them to the existing compiler. This
+repairs the native IR boundary without changing the core emitter or implementing
+a reduction kernel. Its cache follows the core invalidation contract through
+the public `clear_caches` function.
+
+Stable Rust cannot infer an unannotated closure parameter through the
+signature-dispatch trait. Natural function items need no annotation; closure
+arguments must currently be written `|x: &jax::Array|`. For example:
+
+```rust
+use jax::numpy as jnp;
+
+#[jax::grad]
+fn loss(x: &jax::Array) -> jax::Array { jnp::sum(x * x) }
+
+let x = jnp::array([1.0, 2.0, 3.0]);
+let g = jax::grad(|x: &jax::Array| jnp::sum(x * x))(&x);
+assert_eq!(g.as_f32_vec().unwrap(), vec![2.0, 4.0, 6.0]);
+```
+
+Legacy slice-callable transformations retain their original wrappers and
+fallible calls. Fixed-arity NumPy operations retain fallible results for legacy
+core operands. Legacy constructors and reductions with explicit axis/keepdims
+arguments remain at `jax::numpy::lax_numpy::*` and `jax::_src::numpy::*`; public
+`sum(array)` and `mean(array)` reduce all axes. Rust cannot overload ordinary
+functions by argument count. Creation/shape functions keep explicit dtype,
+axes and endpoint parameters where the existing signature supplies them.
+
+Five free functions (`add`, `subtract`, `multiply`, `divide`, `negative`) take
+borrowed operands so the unchanged core can still use them as higher-ranked
+function pointers. Other new wrappers, all `try_*` operations, and operators
+accept owned arrays as well. Stable Rust cannot coerce a by-value generic
+function to those legacy function pointers. This is an explicit compatibility
+limit of the wrapper-only boundary, not full owned-argument NumPy parity.
+
 Top-level transformations and helpers are re-exported from the crate root (`jax::*`):
 
 - **Transformations**: `jit`, `grad`, `value_and_grad`, `vmap`, `jvp`, `vjp`, `make_jaxpr`, `eval_shape`, `remat`, `checkpoint`, `custom_jvp`, `custom_vjp`, plus `*_with_options` variants and option builders (`JitOptions`, `GradOptions`, `VmapOptions`, `RematOptions`).
@@ -43,8 +101,8 @@ Because `CoreIrValue` is a type alias (`Arc<dyn Any + Send + Sync>`), Rust's orp
 
 ## Language differences from upstream Python (R-08)
 
-- **Fallible results**: transformations, array constructors, and operators return `Result<_, CoreIrError>` rather than raising Python exceptions.
+- **Fallible results**: legacy core transformations and constructors return `Result<_, CoreIrError>`; the Array facade uses panics and explicit `try_*` alternatives as described above.
 - **Keyword/default arguments**: function forms use explicit option structs (`JitOptions`, `GradOptions`, `VmapOptions`, `RematOptions`) via `*_with_options`; attribute macros accept `key = value` syntax (for example `#[jax::grad(argnums = (0, 1), has_aux = true)]`, `#[jax::vmap(in_axes = 0, out_axes = 0)]`, `#[jax::custom_vjp(fwd = f_fwd, bwd = f_bwd)]`).
-- **Dynamic value slices**: `JaxCallable` operates on `&[CoreIrValue] -> Result<Vec<CoreIrValue>, CoreIrError>` rather than arbitrary Python `*args`; `JaxValue`/`JaxExpr` bridge ergonomic infix arithmetic over `CoreIrValue`.
+- **Dynamic value slices**: legacy `JaxCallable` operates on `&[CoreIrValue] -> Result<Vec<CoreIrValue>, CoreIrError>`; the Array facade bridges ordinary functions to that representation internally.
 - **Macro namespace split**: bang forms live under `jax::macros::*!` to avoid Rust's attribute/bang re-export collision with `#[jax::*]`.
 - **`RustTree` naming (R-24)**: Rust-owned tree APIs and macros use `RustTree` naming (`RustTreeDef`, `RustTreeRegistry`, `RustTreeValue`, `RustTreeKeyPaths`, `rusttree_none`, `register_rusttree_node`, `register_rusttree_node_class`, `register_rusttree_with_keys`, `register_rusttree_with_keys_class`, `equality_errors_rusttreedef`) in place of upstream `PyTree` identifiers, while preserving upstream `/jax/` attribution, unchanged native C/C++ boundaries, and external wire literals (`"pytreedef.json"`, `"__jax_pytreedef_repr"`, FlatBuffers `"PyTreeDef"`).
