@@ -129,16 +129,17 @@ jobs:
           fi
           cp target/release/libjax.rlib "${sdk_dir}/lib/libjax.rlib"
 
-          # Copy compiled Rust dependency rlibs and proc-macro shared libraries only (skip duplicate libjax.rlib)
-          shopt -s nullglob
-          for f in target/release/deps/*.rlib target/release/deps/*.so target/release/deps/*.dylib target/release/deps/*.dll; do
+          # Copy compiled Rust dependency rlibs and proc-macro shared libraries from Cargo 1.100.1 build/*/out/
+          while IFS= read -r -d '' f; do
             base="$(basename "$f")"
-            if [ "${base}" = "libjax.rlib" ]; then
-              continue
-            fi
+            case "${base}" in
+              libjax.rlib|libjax-[0-9a-f]*.rlib|${{ matrix.native_lib }}) continue ;;
+            esac
             cp "$f" "${sdk_dir}/deps/"
-          done
-          shopt -u nullglob
+          done < <(find target/release/build -type f -path '*/out/*' \( -name '*.rlib' -o -name '*.so' -o -name '*.dylib' -o -name '*.dll' \) -print0)
+          dep_count="$(ls -1 "${sdk_dir}/deps" | wc -l)"
+          echo "Packaged ${dep_count} dependency artifacts into ${sdk_dir}/deps"
+          test "${dep_count}" -gt 0
 
           # Copy relocatable native config/cache shared library
           native_src="$(find target/release/build -path "*/out/${{ matrix.native_lib }}" -type f | head -n 1)"
@@ -255,14 +256,22 @@ jobs:
 
           t0="$(python3 -c 'import time; print(time.perf_counter())')"
           if [ "${{ matrix.archive_ext }}" = "zip" ]; then
-            pwsh -NoProfile -Command "& '${extracted}/rustc-jax.ps1' '${smoke_root}/smoke.rs' -o '${bin_path}'"
+            extracted_win="$(cygpath -w "${extracted}")"
+            smoke_rs_win="$(cygpath -w "${smoke_root}/smoke.rs")"
+            bin_win="$(cygpath -w "${bin_path}")"
+            pwsh -NoProfile -Command "& '${extracted_win}\\rustc-jax.ps1' '${smoke_rs_win}' -o '${bin_win}'"
           else
             "${extracted}/rustc-jax" "${smoke_root}/smoke.rs" -o "${bin_path}"
           fi
           t1="$(python3 -c 'import time; print(time.perf_counter())')"
           python3 -c "print(f'Standalone user compile time: {${t1} - ${t0}:.2f}s')"
 
-          JAXLIB_CONFIG_LIBRARY="${extracted}/native/${{ matrix.native_lib }}" "${bin_path}"
+          if [ "${{ matrix.archive_ext }}" = "zip" ]; then
+            native_win="$(cygpath -w "${extracted}/native/${{ matrix.native_lib }}")"
+            JAXLIB_CONFIG_LIBRARY="${native_win}" "${bin_path}"
+          else
+            JAXLIB_CONFIG_LIBRARY="${extracted}/native/${{ matrix.native_lib }}" "${bin_path}"
+          fi
 
       - name: Upload SDK artifact
         uses: actions/upload-artifact@v4
