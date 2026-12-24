@@ -18,7 +18,7 @@ use jax::_src::pallas::mosaic::{
     },
     pipeline::{EmitPipelinePrimitiveArgs, emit_pipeline_boundary, validate_emit_pipeline},
     prefetch::{
-        allocate_buffer_contract, compute_buffer_shape, emit_pipeline_with_async_prefetch,
+        allocate_buffer_contract, compute_buffer_shape,
         needs_semaphore, should_await_prefetch,
     },
     primitives::{

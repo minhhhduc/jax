@@ -1,7 +1,7 @@
 #[path = "../build_wheel.rs"] mod build_wheel;
-#[path = "../ci/parse_wheel_metadata.rs"] mod parse_wheel_metadata;
-#[path = "../conftest.rs"] mod conftest;
-#[path = "../setup.rs"] mod setup;
+#[path = "../ci/parse_wheel_metadata.rs"] #[allow(dead_code)] mod parse_wheel_metadata;
+#[path = "../conftest.rs"] #[allow(dead_code)] mod conftest;
+#[path = "../setup.rs"] #[allow(dead_code)] mod setup;
 
 use std::{collections::BTreeMap, fs};
 

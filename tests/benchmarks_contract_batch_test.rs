@@ -1,4 +1,5 @@
 #[path = "../benchmarks/main.rs"]
+#[allow(dead_code)]
 mod benchmarks;
 
 #[test]

@@ -1,8 +1,11 @@
 #[path = "../examples/differentially_private_sgd.rs"]
+#[allow(dead_code)]
 mod differentially_private_sgd;
 #[path = "../examples/onnx2xla.rs"]
+#[allow(dead_code)]
 mod onnx2xla;
 #[path = "../examples/spmd_mnist_classifier_fromscratch.rs"]
+#[allow(dead_code, unused_imports)]
 mod spmd_mnist_classifier_fromscratch;
 
 use jax::_src::random::prng::PrngKey;

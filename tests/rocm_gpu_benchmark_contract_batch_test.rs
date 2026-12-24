@@ -1,6 +1,7 @@
 #[path = "../benchmarks/mosaic/matmul_bench.rs"]
 mod matmul;
 #[path = "../benchmarks/pallas/mgpu_planar_snake_bench.rs"]
+#[allow(dead_code)]
 mod planar_snake;
 
 #[test]

@@ -1,12 +1,17 @@
 #[path = "../examples/advi.rs"]
+#[allow(dead_code)]
 mod advi;
 #[path = "../examples/datasets.rs"]
+#[allow(dead_code)]
 mod datasets;
 #[path = "../examples/mnist_classifier.rs"]
+#[allow(dead_code)]
 mod mnist_classifier;
 #[path = "../examples/mnist_classifier_fromscratch.rs"]
+#[allow(dead_code)]
 mod mnist_classifier_fromscratch;
 #[path = "../examples/mnist_vae.rs"]
+#[allow(dead_code)]
 mod mnist_vae;
 
 use jax::_src::random::prng::PrngKey;
