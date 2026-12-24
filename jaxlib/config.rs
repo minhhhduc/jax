@@ -656,8 +656,14 @@ impl ConfigLibrary {
         Path::new(env!("JAXLIB_CONFIG_LIBRARY"))
     }
 
-    /// Loads the shared library built for the current Cargo target.
+    /// Loads the shared library built for the current Cargo target, preferring
+    /// `JAXLIB_CONFIG_LIBRARY` at runtime so prebuilt SDK bundles remain relocatable.
     pub fn open_bundled() -> Result<Self, ConfigApiError> {
+        if let Some(path) = std::env::var_os("JAXLIB_CONFIG_LIBRARY")
+            && !path.is_empty()
+        {
+            return Self::open(Path::new(&path));
+        }
         Self::open(Self::bundled_path())
     }
 
