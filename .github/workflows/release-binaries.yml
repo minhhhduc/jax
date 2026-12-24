@@ -1,0 +1,305 @@
+name: Release Binaries
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Release tag to attach prebuilt rust-jax library SDK bundles to"
+        required: true
+        default: "v0.1.0"
+        type: string
+
+permissions:
+  contents: write
+
+env:
+  ABSEIL_VERSION: "20260526.0"
+  RUSTC_VERSION: "1.100.1"
+  CARGO_TERM_COLOR: always
+  CARGO_PROFILE_RELEASE_DEBUG: "0"
+
+jobs:
+  build:
+    name: sdk-${{ matrix.name }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: linux-x86_64
+            os: ubuntu-22.04
+            toolchain: "1.100.1"
+            cc: cc
+            cxx: g++
+            c_toolchain: system
+            native_lib: libconfig_native.so
+            archive_ext: tar.gz
+          - name: macos-arm64
+            os: macos-latest
+            toolchain: "1.100.1"
+            cc: cc
+            cxx: c++
+            c_toolchain: system
+            native_lib: libconfig_native.dylib
+            archive_ext: tar.gz
+          - name: windows-x86_64
+            os: windows-latest
+            toolchain: "1.100.1-x86_64-pc-windows-msvc"
+            cc: cl.exe
+            cxx: cl.exe
+            c_toolchain: msvc
+            native_lib: config_native.dll
+            archive_ext: zip
+    env:
+      CC: ${{ matrix.cc }}
+      CXX: ${{ matrix.cxx }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Cache Abseil source
+        id: abseil-cache
+        uses: actions/cache@v4
+        with:
+          path: ${{ runner.temp }}/abseil-cache/native-deps/abseil-cpp-${{ env.ABSEIL_VERSION }}
+          key: ${{ runner.os }}-abseil-cpp-${{ env.ABSEIL_VERSION }}-v1
+
+      - name: Fetch Abseil source
+        if: steps.abseil-cache.outputs.cache-hit != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          runner_temp="$(printf '%s' "${RUNNER_TEMP}" | tr '\\' '/')"
+          dest="${runner_temp}/abseil-cache/native-deps"
+          mkdir -p "${dest}"
+          cd "${dest}"
+          curl -fsSL --retry 3 --retry-delay 2 -o abseil-cpp.tar.gz \
+            "https://github.com/abseil/abseil-cpp/releases/download/${ABSEIL_VERSION}/abseil-cpp-${ABSEIL_VERSION}.tar.gz"
+          tar -xzf abseil-cpp.tar.gz
+          rm -f abseil-cpp.tar.gz
+
+      - name: Export JAXLIB_ABSEIL_SOURCE
+        shell: bash
+        run: |
+          set -euo pipefail
+          runner_temp="$(printf '%s' "${RUNNER_TEMP}" | tr '\\' '/')"
+          abseil_dir="${runner_temp}/abseil-cache/native-deps/abseil-cpp-${ABSEIL_VERSION}"
+          test -f "${abseil_dir}/absl/container/internal/btree.h"
+          test -f "${abseil_dir}/absl/hash/internal/hash.cc"
+          echo "JAXLIB_ABSEIL_SOURCE=${abseil_dir}" >> "${GITHUB_ENV}"
+
+      - name: Set up MSVC environment
+        if: matrix.c_toolchain == 'msvc'
+        uses: ilammy/msvc-dev-cmd@v1
+        with:
+          arch: x64
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@master
+        with:
+          toolchain: ${{ matrix.toolchain }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: sdk-release-${{ matrix.name }}
+
+      - name: Build workspace libraries (--release)
+        run: cargo build --locked --release --workspace --lib
+
+      - name: Package prebuilt rust-jax library SDK
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_name="rust-jax-${TAG}-${{ matrix.name }}"
+          sdk_dir="sdk/${sdk_name}"
+          mkdir -p "${sdk_dir}/deps" "${sdk_dir}/native" dist
+
+          # Copy compiled Rust rlibs and proc-macro shared libraries only (no benchmark/bin code)
+          shopt -s nullglob
+          for f in target/release/deps/*.rlib target/release/deps/*.so target/release/deps/*.dylib target/release/deps/*.dll; do
+            cp "$f" "${sdk_dir}/deps/"
+          done
+          shopt -u nullglob
+
+          # Locate the single libjax-<hash>.rlib (excluding libjaxlib-* and libjax_macros-*)
+          jax_rlib_path="$(ls "${sdk_dir}/deps"/libjax-[0-9a-f]*.rlib)"
+          jax_rlib_count="$(printf '%s\n' "${jax_rlib_path}" | grep -c .)"
+          if [ "${jax_rlib_count}" -ne 1 ]; then
+            echo "Expected exactly 1 libjax-<hash>.rlib, found ${jax_rlib_count}:" >&2
+            printf '%s\n' "${jax_rlib_path}" >&2
+            exit 1
+          fi
+          jax_rlib_name="$(basename "${jax_rlib_path}")"
+
+          # Copy relocatable native config/cache shared library
+          native_src="$(find target/release/build -path "*/out/${{ matrix.native_lib }}" -type f | head -n 1)"
+          if [ -z "${native_src}" ]; then
+            echo "Could not find built ${{ matrix.native_lib }} under target/release/build" >&2
+            exit 1
+          fi
+          cp "${native_src}" "${sdk_dir}/native/${{ matrix.native_lib }}"
+
+          # Apache-2.0 compliance files
+          cp LICENSE NOTICE "${sdk_dir}/"
+
+          # Bundle metadata
+          cat > "${sdk_dir}/manifest.json" <<EOF
+          {
+            "version": "${TAG#v}",
+            "tag": "${TAG}",
+            "rustc_version": "${RUSTC_VERSION}",
+            "platform": "${{ matrix.name }}",
+            "jax_rlib": "${jax_rlib_name}",
+            "native_lib": "${{ matrix.native_lib }}"
+          }
+          EOF
+
+          # Helper compiler wrappers so any user .rs file compiles in ~2-3s
+          cat > "${sdk_dir}/rustc-jax" <<'EOF'
+          #!/usr/bin/env bash
+          set -euo pipefail
+          SDK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
+          JAX_RLIB="$(ls "${SDK_DIR}/deps"/libjax-[0-9a-f]*.rlib | head -n 1)"
+          exec rustc --edition 2024 -O \
+            -L "dependency=${SDK_DIR}/deps" \
+            --extern "jax=${JAX_RLIB}" \
+            "$@"
+          EOF
+          chmod +x "${sdk_dir}/rustc-jax"
+
+          if [ "${{ matrix.archive_ext }}" = "zip" ]; then
+            cat > "${sdk_dir}/rustc-jax.ps1" <<'EOF'
+          param([Parameter(ValueFromRemainingArguments = $true)][string[]]$ArgsList)
+          $SdkDir = Split-Path -Parent $MyInvocation.MyCommand.Path
+          $JaxRlib = (Get-ChildItem -Path (Join-Path $SdkDir "deps") -Filter "libjax-*.rlib" | Where-Object { $_.Name -match '^libjax-[0-9a-f]+\.rlib$' } | Select-Object -First 1).FullName
+          & rustc --edition 2024 -O -L "dependency=$(Join-Path $SdkDir 'deps')" --extern "jax=$JaxRlib" @ArgsList
+          exit $LASTEXITCODE
+          EOF
+            cat > "${sdk_dir}/rustc-jax.cmd" <<'EOF'
+          @echo off
+          powershell -NoProfile -ExecutionPolicy Bypass -File "%~dp0rustc-jax.ps1" %*
+          EOF
+            archive_file="dist/${sdk_name}.zip"
+            python3 - "${sdk_dir}" "${archive_file}" <<'PY'
+          import sys, zipfile
+          from pathlib import Path
+          src = Path(sys.argv[1])
+          dst = Path(sys.argv[2])
+          with zipfile.ZipFile(dst, "w", compression=zipfile.ZIP_DEFLATED, compresslevel=6) as zf:
+              for p in sorted(src.rglob("*")):
+                  if p.is_file():
+                      zf.write(p, p.relative_to(src.parent).as_posix())
+          PY
+          else
+            tar -czf "dist/${sdk_name}.tar.gz" -C sdk "${sdk_name}"
+          fi
+          ls -lh dist/
+
+      - name: Standalone SDK smoke test (compile user .rs from scratch without repo/Cargo)
+        shell: bash
+        run: |
+          set -euo pipefail
+          sdk_name="rust-jax-${TAG}-${{ matrix.name }}"
+          smoke_root="$(mktemp -d)"
+          trap 'rm -rf "${smoke_root}"' EXIT
+
+          if [ "${{ matrix.archive_ext }}" = "zip" ]; then
+            python3 - "dist/${sdk_name}.zip" "${smoke_root}" <<'PY'
+          import sys, zipfile
+          with zipfile.ZipFile(sys.argv[1], "r") as zf:
+              zf.extractall(sys.argv[2])
+          PY
+            extracted="${smoke_root}/${sdk_name}"
+            bin_path="${smoke_root}/smoke.exe"
+          else
+            tar -xzf "dist/${sdk_name}.tar.gz" -C "${smoke_root}"
+            extracted="${smoke_root}/${sdk_name}"
+            bin_path="${smoke_root}/smoke"
+          fi
+
+          cat > "${smoke_root}/smoke.rs" <<'EOF'
+          use jax::numpy as jnp;
+
+          #[jax::jit]
+          fn f(a: &jax::Array, b: &jax::Array) -> jax::Array {
+              (a + b) * a + 2.0
+          }
+
+          #[jax::jit]
+          #[jax::vmap]
+          #[jax::grad]
+          fn batch_grad(x: &jax::Array) -> jax::Array {
+              jnp::sum(x * x)
+          }
+
+          fn main() {
+              let a = jnp::array([1.0, 2.0]);
+              let b = jnp::array([10.0, 20.0]);
+              let y = (a.clone() + b.clone()) * a.clone() + 2.0;
+              assert_eq!(y.as_f32_vec().unwrap(), [13.0, 46.0]);
+              let g = jax::grad(|x: &jax::Array| jnp::sum(x * x))(&a);
+              assert_eq!(g.as_f32_vec().unwrap(), [2.0, 4.0]);
+              let _ = f as fn(&jax::Array, &jax::Array) -> jax::Array;
+              let _ = batch_grad as fn(&jax::Array) -> jax::Array;
+              println!("[OK] smoke test passed");
+          }
+          EOF
+
+          t0="$(python3 -c 'import time; print(time.perf_counter())')"
+          if [ "${{ matrix.archive_ext }}" = "zip" ]; then
+            pwsh -NoProfile -Command "& '${extracted}/rustc-jax.ps1' '${smoke_root}/smoke.rs' -o '${bin_path}'"
+          else
+            "${extracted}/rustc-jax" "${smoke_root}/smoke.rs" -o "${bin_path}"
+          fi
+          t1="$(python3 -c 'import time; print(time.perf_counter())')"
+          python3 -c "print(f'Standalone user compile time: {${t1} - ${t0}:.2f}s')"
+
+          JAXLIB_CONFIG_LIBRARY="${extracted}/native/${{ matrix.native_lib }}" "${bin_path}"
+
+      - name: Upload SDK artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rust-jax-${{ env.TAG }}-${{ matrix.name }}
+          path: dist/rust-jax-${{ env.TAG }}-${{ matrix.name }}.${{ matrix.archive_ext }}
+          if-no-files-found: error
+
+  publish:
+    name: publish-release-sdks
+    needs: build
+    runs-on: ubuntu-latest
+    env:
+      GH_TOKEN: ${{ github.token }}
+      TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+
+    steps:
+      - name: Download built SDK archives
+        uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+
+      - name: Generate SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd dist
+          sha256sum rust-jax-* > SHA256SUMS.txt
+          ls -lh
+          cat SHA256SUMS.txt
+
+      - name: Upload SDK archives to GitHub Release
+        run: |
+          set -euo pipefail
+          if ! gh release view "${TAG}" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release create "${TAG}" --repo "${GITHUB_REPOSITORY}" --title "${TAG}" --generate-notes
+          fi
+          gh release upload "${TAG}" --repo "${GITHUB_REPOSITORY}" --clobber \
+            "dist/rust-jax-${TAG}-linux-x86_64.tar.gz" \
+            "dist/rust-jax-${TAG}-macos-arm64.tar.gz" \
+            "dist/rust-jax-${TAG}-windows-x86_64.zip" \
+            "dist/SHA256SUMS.txt"
