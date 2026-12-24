@@ -118,24 +118,27 @@ jobs:
           set -euo pipefail
           sdk_name="rust-jax-${TAG}-${{ matrix.name }}"
           sdk_dir="sdk/${sdk_name}"
-          mkdir -p "${sdk_dir}/deps" "${sdk_dir}/native" dist
+          mkdir -p "${sdk_dir}/lib" "${sdk_dir}/deps" "${sdk_dir}/native" dist
 
-          # Copy compiled Rust rlibs and proc-macro shared libraries only (no benchmark/bin code)
+          # Copy root crate libjax.rlib (Cargo omits the hash suffix for the workspace root lib)
+          if [ ! -f target/release/libjax.rlib ]; then
+            echo "Expected target/release/libjax.rlib; listing target/release/:" >&2
+            ls -la target/release/ >&2
+            ls -la target/release/deps/ | grep -i jax >&2 || true
+            exit 1
+          fi
+          cp target/release/libjax.rlib "${sdk_dir}/lib/libjax.rlib"
+
+          # Copy compiled Rust dependency rlibs and proc-macro shared libraries only (skip duplicate libjax.rlib)
           shopt -s nullglob
           for f in target/release/deps/*.rlib target/release/deps/*.so target/release/deps/*.dylib target/release/deps/*.dll; do
+            base="$(basename "$f")"
+            if [ "${base}" = "libjax.rlib" ]; then
+              continue
+            fi
             cp "$f" "${sdk_dir}/deps/"
           done
           shopt -u nullglob
-
-          # Locate the single libjax-<hash>.rlib (excluding libjaxlib-* and libjax_macros-*)
-          jax_rlib_path="$(ls "${sdk_dir}/deps"/libjax-[0-9a-f]*.rlib)"
-          jax_rlib_count="$(printf '%s\n' "${jax_rlib_path}" | grep -c .)"
-          if [ "${jax_rlib_count}" -ne 1 ]; then
-            echo "Expected exactly 1 libjax-<hash>.rlib, found ${jax_rlib_count}:" >&2
-            printf '%s\n' "${jax_rlib_path}" >&2
-            exit 1
-          fi
-          jax_rlib_name="$(basename "${jax_rlib_path}")"
 
           # Copy relocatable native config/cache shared library
           native_src="$(find target/release/build -path "*/out/${{ matrix.native_lib }}" -type f | head -n 1)"
@@ -155,7 +158,7 @@ jobs:
             "tag": "${TAG}",
             "rustc_version": "${RUSTC_VERSION}",
             "platform": "${{ matrix.name }}",
-            "jax_rlib": "${jax_rlib_name}",
+            "jax_rlib": "lib/libjax.rlib",
             "native_lib": "${{ matrix.native_lib }}"
           }
           EOF
@@ -165,10 +168,9 @@ jobs:
           #!/usr/bin/env bash
           set -euo pipefail
           SDK_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-          JAX_RLIB="$(ls "${SDK_DIR}/deps"/libjax-[0-9a-f]*.rlib | head -n 1)"
           exec rustc --edition 2024 -O \
             -L "dependency=${SDK_DIR}/deps" \
-            --extern "jax=${JAX_RLIB}" \
+            --extern "jax=${SDK_DIR}/lib/libjax.rlib" \
             "$@"
           EOF
           chmod +x "${sdk_dir}/rustc-jax"
@@ -177,7 +179,7 @@ jobs:
             cat > "${sdk_dir}/rustc-jax.ps1" <<'EOF'
           param([Parameter(ValueFromRemainingArguments = $true)][string[]]$ArgsList)
           $SdkDir = Split-Path -Parent $MyInvocation.MyCommand.Path
-          $JaxRlib = (Get-ChildItem -Path (Join-Path $SdkDir "deps") -Filter "libjax-*.rlib" | Where-Object { $_.Name -match '^libjax-[0-9a-f]+\.rlib$' } | Select-Object -First 1).FullName
+          $JaxRlib = Join-Path (Join-Path $SdkDir "lib") "libjax.rlib"
           & rustc --edition 2024 -O -L "dependency=$(Join-Path $SdkDir 'deps')" --extern "jax=$JaxRlib" @ArgsList
           exit $LASTEXITCODE
           EOF
