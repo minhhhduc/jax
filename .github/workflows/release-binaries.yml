@@ -203,7 +203,8 @@ jobs:
           fi
           ls -lh dist/
 
-      - name: Standalone SDK smoke test (compile user .rs from scratch without repo/Cargo)
+      - name: Standalone SDK smoke test (Unix)
+        if: matrix.archive_ext != 'zip'
         shell: bash
         run: |
           set -euo pipefail
@@ -211,19 +212,9 @@ jobs:
           smoke_root="$(mktemp -d)"
           trap 'rm -rf "${smoke_root}"' EXIT
 
-          if [ "${{ matrix.archive_ext }}" = "zip" ]; then
-            python3 - "dist/${sdk_name}.zip" "${smoke_root}" <<'PY'
-          import sys, zipfile
-          with zipfile.ZipFile(sys.argv[1], "r") as zf:
-              zf.extractall(sys.argv[2])
-          PY
-            extracted="${smoke_root}/${sdk_name}"
-            bin_path="${smoke_root}/smoke.exe"
-          else
-            tar -xzf "dist/${sdk_name}.tar.gz" -C "${smoke_root}"
-            extracted="${smoke_root}/${sdk_name}"
-            bin_path="${smoke_root}/smoke"
-          fi
+          tar -xzf "dist/${sdk_name}.tar.gz" -C "${smoke_root}"
+          extracted="${smoke_root}/${sdk_name}"
+          bin_path="${smoke_root}/smoke"
 
           cat > "${smoke_root}/smoke.rs" <<'EOF'
           use jax::numpy as jnp;
@@ -254,23 +245,63 @@ jobs:
           EOF
 
           t0="$(python3 -c 'import time; print(time.perf_counter())')"
-          if [ "${{ matrix.archive_ext }}" = "zip" ]; then
-            extracted_win="$(cygpath -w "${extracted}")"
-            smoke_rs_win="$(cygpath -w "${smoke_root}/smoke.rs")"
-            bin_win="$(cygpath -w "${bin_path}")"
-            pwsh -NoProfile -Command "& '${extracted_win}\\rustc-jax.ps1' '${smoke_rs_win}' -o '${bin_win}'"
-          else
-            "${extracted}/rustc-jax" "${smoke_root}/smoke.rs" -o "${bin_path}"
-          fi
+          "${extracted}/rustc-jax" "${smoke_root}/smoke.rs" -o "${bin_path}"
           t1="$(python3 -c 'import time; print(time.perf_counter())')"
           python3 -c "print(f'Standalone user compile time: {${t1} - ${t0}:.2f}s')"
 
-          if [ "${{ matrix.archive_ext }}" = "zip" ]; then
-            native_win="$(cygpath -w "${extracted}/native/${{ matrix.native_lib }}")"
-            JAXLIB_CONFIG_LIBRARY="${native_win}" "${bin_path}"
-          else
-            JAXLIB_CONFIG_LIBRARY="${extracted}/native/${{ matrix.native_lib }}" "${bin_path}"
-          fi
+          JAXLIB_CONFIG_LIBRARY="${extracted}/native/${{ matrix.native_lib }}" "${bin_path}"
+
+      - name: Standalone SDK smoke test (Windows)
+        if: matrix.archive_ext == 'zip'
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = "Stop"
+          $sdkName = "rust-jax-$($env:TAG)-${{ matrix.name }}"
+          $smokeRoot = Join-Path $env:RUNNER_TEMP ("sdk-smoke-" + [guid]::NewGuid().ToString("N"))
+          New-Item -ItemType Directory -Path $smokeRoot -Force | Out-Null
+          try {
+            Expand-Archive -Path "dist\$sdkName.zip" -DestinationPath $smokeRoot -Force
+            $extracted = Join-Path $smokeRoot $sdkName
+            $smokeRs = Join-Path $smokeRoot "smoke.rs"
+            $binPath = Join-Path $smokeRoot "smoke.exe"
+            @'
+          use jax::numpy as jnp;
+
+          #[jax::jit]
+          fn f(a: &jax::Array, b: &jax::Array) -> jax::Array {
+              (a + b) * a + 2.0
+          }
+
+          #[jax::jit]
+          #[jax::vmap]
+          #[jax::grad]
+          fn batch_grad(x: &jax::Array) -> jax::Array {
+              jnp::sum(x * x)
+          }
+
+          fn main() {
+              let a = jnp::array([1.0, 2.0]);
+              let b = jnp::array([10.0, 20.0]);
+              let y = (a.clone() + b.clone()) * a.clone() + 2.0_f32;
+              assert_eq!(y.as_f32_vec().unwrap(), [13.0, 46.0]);
+              let g = jax::grad(|x: &jax::Array| jnp::sum(x * x))(&a);
+              assert_eq!(g.as_f32_vec().unwrap(), [2.0, 4.0]);
+              let _ = f as fn(&jax::Array, &jax::Array) -> jax::Array;
+              let _ = batch_grad as fn(&jax::Array) -> jax::Array;
+              println!("[OK] smoke test passed");
+          }
+          '@ | Set-Content -Path $smokeRs -Encoding UTF8
+            $sw = [System.Diagnostics.Stopwatch]::StartNew()
+            & (Join-Path $extracted "rustc-jax.ps1") $smokeRs -o $binPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            $sw.Stop()
+            Write-Output ("Standalone user compile time: {0:F2}s" -f $sw.Elapsed.TotalSeconds)
+            $env:JAXLIB_CONFIG_LIBRARY = Join-Path (Join-Path $extracted "native") "${{ matrix.native_lib }}"
+            & $binPath
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          } finally {
+            Remove-Item -Path $smokeRoot -Recurse -Force -ErrorAction SilentlyContinue
+          }
 
       - name: Upload SDK artifact
         uses: actions/upload-artifact@v4
