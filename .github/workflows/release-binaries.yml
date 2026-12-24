@@ -178,10 +178,9 @@ jobs:
 
           if [ "${{ matrix.archive_ext }}" = "zip" ]; then
             cat > "${sdk_dir}/rustc-jax.ps1" <<'EOF'
-          param([Parameter(ValueFromRemainingArguments = $true)][string[]]$ArgsList)
           $SdkDir = Split-Path -Parent $MyInvocation.MyCommand.Path
           $JaxRlib = Join-Path (Join-Path $SdkDir "lib") "libjax.rlib"
-          & rustc --edition 2024 -O -L "dependency=$(Join-Path $SdkDir 'deps')" --extern "jax=$JaxRlib" @ArgsList
+          & rustc --edition 2024 -O -L "dependency=$(Join-Path $SdkDir 'deps')" --extern "jax=$JaxRlib" @args
           exit $LASTEXITCODE
           EOF
             cat > "${sdk_dir}/rustc-jax.cmd" <<'EOF'
@@ -244,7 +243,7 @@ jobs:
           fn main() {
               let a = jnp::array([1.0, 2.0]);
               let b = jnp::array([10.0, 20.0]);
-              let y = (a.clone() + b.clone()) * a.clone() + 2.0;
+              let y = (a.clone() + b.clone()) * a.clone() + 2.0_f32;
               assert_eq!(y.as_f32_vec().unwrap(), [13.0, 46.0]);
               let g = jax::grad(|x: &jax::Array| jnp::sum(x * x))(&a);
               assert_eq!(g.as_f32_vec().unwrap(), [2.0, 4.0]);
