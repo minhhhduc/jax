@@ -1540,6 +1540,131 @@ fn wrap_with_transform(
     }
 }
 
+fn is_array_type(ty: &Type) -> bool {
+    matches!(ty, Type::Path(path) if path.path.segments.last().is_some_and(|segment| segment.ident == "Array"))
+}
+
+fn expand_array_transform_attribute(
+    mut item_fn: syn::ItemFn,
+    outer_kind: TransformKind,
+    outer_options: Vec<TransformOption>,
+    root: &proc_macro2::TokenStream,
+) -> syn::Result<proc_macro2::TokenStream> {
+    if !(1..=4).contains(&item_fn.sig.inputs.len()) {
+        return Err(syn::Error::new_spanned(
+            &item_fn.sig.inputs,
+            "Array transformations require one to four `&Array` arguments",
+        ));
+    }
+    if !matches!(&item_fn.sig.output, ReturnType::Type(_, ty) if is_array_type(ty)) {
+        return Err(syn::Error::new_spanned(
+            &item_fn.sig.output,
+            "Array transformations require an `Array` return type",
+        ));
+    }
+    let mut transforms = vec![TransformSpec {
+        kind: outer_kind,
+        options: outer_options,
+    }];
+    let mut retained_attrs = Vec::new();
+    for attr in item_fn.attrs.drain(..) {
+        if let Some(kind) = recognize_transform_attr(&attr) {
+            transforms.push(parse_stacked_transform_attr(kind, &attr)?);
+        } else {
+            retained_attrs.push(attr);
+        }
+    }
+    if transforms.iter().any(|spec| {
+        matches!(
+            spec.kind,
+            TransformKind::CustomJvp | TransformKind::CustomVjp
+        )
+    }) {
+        return Err(syn::Error::new_spanned(
+            &item_fn.sig,
+            "custom derivative attributes require the CoreIrValue slice signature",
+        ));
+    }
+
+    let vis = &item_fn.vis;
+    let block = &item_fn.block;
+    let mut inner_sig = item_fn.sig.clone();
+    inner_sig.ident = format_ident!("__jax_inner");
+    let mut outer_sig = item_fn.sig.clone();
+    let args: Vec<_> = (0..outer_sig.inputs.len())
+        .map(|i| format_ident!("__jax_arg_{i}"))
+        .collect();
+    for (input, arg) in outer_sig.inputs.iter_mut().zip(&args) {
+        if let syn::FnArg::Typed(input) = input {
+            input.pat = Box::new(syn::parse_quote!(#arg));
+        }
+    }
+    if transforms
+        .iter()
+        .any(|spec| spec.kind == TransformKind::ValueAndGrad)
+    {
+        outer_sig.output = syn::parse_quote!(-> (#root::Array, #root::Array));
+    }
+    let generic_args: Vec<_> = item_fn
+        .sig
+        .generics
+        .params
+        .iter()
+        .filter_map(|param| match param {
+            syn::GenericParam::Type(param) => {
+                let ident = &param.ident;
+                Some(quote!(#ident))
+            }
+            syn::GenericParam::Const(param) => {
+                let ident = &param.ident;
+                Some(quote!(#ident))
+            }
+            syn::GenericParam::Lifetime(_) => None,
+        })
+        .collect();
+    let mut composed = if generic_args.is_empty() {
+        quote!(__jax_inner)
+    } else {
+        quote!(__jax_inner::<#(#generic_args),*>)
+    };
+    for spec in transforms.iter().rev() {
+        composed = wrap_with_transform(root, spec, composed);
+    }
+    let call_body = if transforms
+        .iter()
+        .any(|spec| spec.kind == TransformKind::Jit)
+        && generic_args.is_empty()
+    {
+        let arg_types = args.iter().map(|_| quote!(&#root::Array));
+        let ReturnType::Type(_, output) = &outer_sig.output else {
+            unreachable!()
+        };
+        quote! {
+            ::std::thread_local! {
+                static __JAX_CACHED: ::std::cell::OnceCell<
+                    ::std::boxed::Box<dyn ::core::ops::Fn(#(#arg_types),*) -> #output>
+                > = const { ::std::cell::OnceCell::new() };
+            }
+            __JAX_CACHED.with(|cell| {
+                let callable = cell.get_or_init(|| ::std::boxed::Box::new(#composed));
+                callable(#(#args),*)
+            })
+        }
+    } else {
+        quote! {
+            let callable = #composed;
+            callable(#(#args),*)
+        }
+    };
+    Ok(quote! {
+        #(#retained_attrs)*
+        #vis #outer_sig {
+            #inner_sig #block
+            #call_body
+        }
+    })
+}
+
 fn expand_transform_attribute(
     outer_kind: TransformKind,
     attr: proc_macro2::TokenStream,
@@ -1576,6 +1701,13 @@ fn expand_transform_attribute(
             receiver,
             format!("#[{outer_name}] cannot be applied to a method with a `self` receiver"),
         ));
+    }
+    if !item_fn.sig.inputs.is_empty()
+        && item_fn.sig.inputs.iter().all(|input| {
+            matches!(input, syn::FnArg::Typed(input) if matches!(input.ty.as_ref(), Type::Reference(reference) if reference.mutability.is_none() && is_array_type(&reference.elem)))
+        })
+    {
+        return expand_array_transform_attribute(item_fn, outer_kind, outer_options, &root);
     }
     if item_fn.sig.inputs.len() != 1 {
         return Err(syn::Error::new_spanned(
@@ -1776,6 +1908,82 @@ mod transform_tests {
         expand_transform_attribute(kind, attr, item, quote!(::jax))
             .expect_err("expected compile error")
             .to_string()
+    }
+
+    #[test]
+    fn array_signatures_accept_all_arities_and_transform_forms() {
+        for arity in 1..=4 {
+            let args: Vec<_> = (0..arity).map(|i| format_ident!("x{i}")).collect();
+            for kind in [
+                TransformKind::Jit,
+                TransformKind::Grad,
+                TransformKind::ValueAndGrad,
+                TransformKind::Vmap,
+                TransformKind::Remat,
+                TransformKind::Checkpoint,
+            ] {
+                let tokens = expand_transform_attribute(
+                    kind,
+                    quote!(),
+                    quote! {
+                        pub fn f(#(#args: &::jax::Array),*) -> ::jax::Array {
+                            x0.clone()
+                        }
+                    },
+                    quote!(::jax),
+                )
+                .unwrap();
+                syn::parse2::<syn::File>(tokens.clone()).expect("valid expanded Rust syntax");
+                let out = tokens.to_string();
+                assert!(out.contains("callable (__jax_arg_0"), "{out}");
+                assert!(!out.contains("call_values"), "{out}");
+                assert_eq!(
+                    out.contains("thread_local"),
+                    kind == TransformKind::Jit,
+                    "{out}"
+                );
+                if kind == TransformKind::ValueAndGrad {
+                    assert!(
+                        out.contains("-> (:: jax :: Array , :: jax :: Array)"),
+                        "{out}"
+                    );
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn array_stacked_transforms_preserve_order_and_validate_signature() {
+        let out = expand_str(
+            TransformKind::Jit,
+            quote!(),
+            quote! {
+                #[jax::vmap]
+                #[jax::grad]
+                fn loss(x: &jax::Array) -> jax::Array { x * x }
+            },
+        );
+        assert!(
+            out.contains(":: jax :: jit (:: jax :: vmap (:: jax :: grad (__jax_inner)))"),
+            "{out}"
+        );
+        assert!(
+            out.contains("dyn :: core :: ops :: Fn (& :: jax :: Array) -> jax :: Array"),
+            "{out}"
+        );
+        assert!(expand_err(TransformKind::Grad, quote!(), quote! {
+            fn f(a: &jax::Array, b: &jax::Array, c: &jax::Array, d: &jax::Array, e: &jax::Array) -> jax::Array { a.clone() }
+        }).contains("one to four"));
+        assert!(
+            expand_err(
+                TransformKind::Grad,
+                quote!(),
+                quote! {
+                    fn f(x: &jax::Array) -> f32 { 1.0 }
+                }
+            )
+            .contains("`Array` return type")
+        );
     }
 
     #[test]

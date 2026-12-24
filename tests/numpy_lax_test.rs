@@ -558,7 +558,7 @@ fn numpy_namespace_reexports_the_array_api() {
         &[1, 2]
     );
     close(
-        &f32_data(&jax::numpy::sum(&y, None, false).unwrap()),
+        &f32_data(&jax::numpy::lax_numpy::sum(&y, None, false).unwrap()),
         &[7.0],
     );
 }

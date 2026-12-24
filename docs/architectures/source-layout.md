@@ -25,6 +25,7 @@ Upstream paths below are relative to the cloned repository root `./jax/`; Rust p
 | `jax/experimental/array_serialization/pytree_serialization*.py` (R-24) | `src/experimental/array_serialization/rusttree_serialization*.rs` |
 | Python decorators & macro facades (R-10/R-11) | `jax-macros/src/lib.rs` (attribute proc-macros re-exported at `jax::*`) and `src/macros.rs` (`jax::macros::*!` bang facade) |
 | Operator overloading seam (R-08/R-26) | `src/_src/core_ops.rs` (`JaxValue`, `JaxExpr`, `jax_val` re-exported at `jax::*`) |
+| Public Array/callable adapters (R-08/R-26) | `src/array.rs`, `src/api.rs`, `src/numpy/array_api.rs` (Rust ownership/signature adapters over the unchanged `_src` implementation) |
 
 The first native PJRT slice is the `jaxlib` Cargo workspace member. Its
 `native/xla/pjrt/c/pjrt_c_api.h` is an unchanged, hash-pinned XLA reference

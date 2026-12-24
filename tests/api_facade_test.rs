@@ -43,7 +43,7 @@ fn assert_close(actual: &[f32], expected: &[f32], tol: f32) {
 
 #[test]
 fn array_ergonomics_and_numpy_constructors() {
-    let v = jnp::array(vec![1.5_f32, 2.5, 3.5]);
+    let v = jnp::lax_numpy::array(vec![1.5_f32, 2.5, 3.5]);
     assert_eq!(f32_vec(&v), vec![1.5, 2.5, 3.5]);
 
     let a1 = jnp::asarray([1.0_f32, 2.0, 3.0, 4.0]).unwrap();
