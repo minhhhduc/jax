@@ -1,0 +1,27 @@
+rust-jax
+Copyright 2026 rust-jax contributors
+
+This project is a Python-free Rust port derived from Google JAX (v0.12.1),
+licensed under the Apache License, Version 2.0 (see LICENSE).
+
+Third-Party & Upstream Attributions
+-----------------------------------
+
+Google JAX (v0.12.1)
+  Copyright The JAX Authors
+  License: Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+  Ported Rust modules under src/, jaxlib/, and jax-macros/, as well as the
+  tracked Python-free C++ core implementations under jaxlib/native/config,
+  jaxlib/native/cache, and jaxlib/native/guard, are derived from upstream JAX
+  source files and preserve upstream design and attribution comments.
+
+OpenXLA / PJRT C API
+  Copyright The OpenXLA Authors
+  License: Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+  PJRT C API headers under jaxlib/native/xla/pjrt/c are from OpenXLA.
+
+Abseil C++
+  Copyright The Abseil Authors
+  License: Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
+  Abseil C++ (20260526.0) is not vendored in this repository; it is supplied
+  externally at build time via JAXLIB_ABSEIL_SOURCE.
