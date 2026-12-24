@@ -83,13 +83,13 @@ pub fn initial_result_paths() -> InitialResultPaths {
     MARKER.get_or_init(InitialResultPaths::singleton).clone()
 }
 
-/// A source-backed provider for JAX pytree key paths.
+/// A source-backed provider for JAX RustTree key paths.
 ///
 /// Implementations must perform the actual `tree_util.generate_key_paths`
 /// operation.  The provider returns the upstream `keystr(path)` form; this
 /// module only applies linear-util's source-defined cleaning operation.
 pub trait KeyPathProvider {
-    /// Generate key strings in the source pytree leaf order.
+    /// Generate key strings in the source RustTree leaf order.
     fn generate_key_paths(&self) -> Result<Vec<String>, SourceError>;
 }
 

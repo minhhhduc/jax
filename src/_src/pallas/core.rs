@@ -1765,9 +1765,9 @@ pub fn unzip_dynamic_grid_bounds(
     (new_grid, dynamic_bounds)
 }
 
-/// One pytree mismatch: `(path, what1-shape/kind, what2-shape/kind, reason)`.
+/// One RustTree mismatch: `(path, what1-shape/kind, what2-shape/kind, reason)`.
 #[derive(Clone, Debug, PartialEq, Eq)]
-pub struct PytreeMismatch {
+pub struct RustTreeMismatch {
     /// The key path to the mismatching leaf (empty for the root).
     pub path: String,
     /// The first tree's node description.
@@ -1779,13 +1779,13 @@ pub struct PytreeMismatch {
 }
 
 /// Source `pytreedef_mismatch_err_msg`.
-pub fn pytreedef_mismatch_err_msg(
+pub fn rusttreedef_mismatch_err_msg(
     what1: &str,
     what2: &str,
-    mismatches: &[PytreeMismatch],
+    mismatches: &[RustTreeMismatch],
 ) -> String {
     let mut msg = vec![format!(
-        "Pytree for {what1} and {what2} do not match. There are {} mismatches, including:",
+        "RustTree for {what1} and {what2} do not match. There are {} mismatches, including:",
         mismatches.len()
     )];
     for mismatch in mismatches {

@@ -72,7 +72,7 @@ pub struct Fusible {
     pub jaxpr: Jaxpr,
     /// The flattened input avals (`consts + args`).
     pub in_avals: Vec<AbstractValueRef>,
-    /// The output aval (possibly a pytree).
+    /// The output aval (possibly a RustTree).
     pub out_aval: AbstractValueRef,
     /// Source `output_fusion_prefix`.
     pub output_fusion_prefix: bool,

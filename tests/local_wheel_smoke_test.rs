@@ -1,6 +1,7 @@
 //! Port of `jax/tests/local_wheel_smoke_test.py` (Python-free crate smoke test).
 
 #[path = "../ci/parse_wheel_metadata.rs"]
+#[allow(dead_code)]
 mod parse_wheel_metadata;
 
 use std::fs;

@@ -1,0 +1,555 @@
+//! Public array handle; the existing host, tracing, and PJRT implementations own execution.
+
+use std::borrow::Borrow;
+use std::fmt;
+use std::ops::{Add, Deref, Div, Mul, Neg, Sub};
+use std::rc::Rc;
+use std::sync::Arc;
+
+use crate::_src::array::Array as NativeArray;
+use crate::_src::core::{
+    AbstractValueRef, CoreIrError, CoreIrValue, ShapedArray, SourceError, SourceErrorClass,
+};
+use crate::_src::dtypes::{self, ArrayDType, DType, DTypeInput, DTypeKind, WeakScalar};
+use crate::_src::host_array::{HostArray, HostScalar};
+use crate::_src::interpreters::{ad, batching, partial_eval::DynamicJaxprTracer};
+use crate::_src::numpy::{lax_numpy, ufuncs};
+use jaxlib::pjrt_buffer::PjrtBuffer;
+use jaxlib::pjrt_client::PjrtDevice;
+use num_bigint::BigInt;
+
+#[derive(Clone)]
+enum Storage {
+    Concrete(Rc<NativeArray>),
+    Traced(CoreIrValue),
+}
+
+/// A cloneable JAX array backed by host data, a shared PJRT buffer, or an active trace.
+/// Cloning shares native ownership; owned arithmetic consumes its operands.
+#[derive(Clone)]
+pub struct Array {
+    storage: Storage,
+    shape: Vec<usize>,
+    dtype: DType,
+}
+
+fn error(class: SourceErrorClass, message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(class, message))
+}
+
+pub(crate) fn or_panic<T>(result: Result<T, CoreIrError>) -> T {
+    result.unwrap_or_else(|err| panic!("{err}"))
+}
+
+impl Array {
+    pub fn from_host(host: HostArray) -> Self {
+        Self::from_native(NativeArray::from_host(host))
+    }
+
+    pub fn from_buffer(buffer: PjrtBuffer) -> Result<Self, CoreIrError> {
+        NativeArray::from_buffer(buffer).map(Self::from_native)
+    }
+
+    pub(crate) fn from_native(array: NativeArray) -> Self {
+        Self {
+            shape: array.shape().to_vec(),
+            dtype: array.dtype(),
+            storage: Storage::Concrete(Rc::new(array)),
+        }
+    }
+
+    pub(crate) fn as_native(&self) -> Option<&NativeArray> {
+        match &self.storage {
+            Storage::Concrete(array) => Some(array),
+            Storage::Traced(_) => None,
+        }
+    }
+
+    pub(crate) fn from_core(value: CoreIrValue) -> Result<Self, CoreIrError> {
+        if let Some(host) = value.downcast_ref::<HostArray>() {
+            return Ok(Self::from_host(host.clone()));
+        }
+        let aval = if let Some(tracer) = value.downcast_ref::<DynamicJaxprTracer>() {
+            tracer.aval()
+        } else if let Some(tracer) = value.downcast_ref::<ad::JVPTracer>() {
+            tracer.aval().clone()
+        } else if let Some(tracer) = value.downcast_ref::<ad::LinearizeTracer>() {
+            tracer.aval().clone()
+        } else if let Some(tracer) = value.downcast_ref::<batching::BatchTracer>() {
+            tracer.aval().clone()
+        } else {
+            return Err(error(
+                SourceErrorClass::TypeError,
+                "expected a host array or traced JAX value",
+            ));
+        };
+        let comparison = aval.comparison().ok_or_else(|| {
+            error(
+                SourceErrorClass::TypeError,
+                "expected a shaped abstract value",
+            )
+        })?;
+        let shape = crate::_src::lax::eval::aval_shape(&aval)?;
+        Ok(Self {
+            storage: Storage::Traced(value),
+            shape,
+            dtype: comparison.dtype,
+        })
+    }
+
+    pub(crate) fn to_core(&self) -> Result<CoreIrValue, CoreIrError> {
+        match &self.storage {
+            Storage::Traced(value) => Ok(value.clone()),
+            Storage::Concrete(array) => Ok(Arc::new(array.to_host()?) as CoreIrValue),
+        }
+    }
+
+    pub fn shape(&self) -> &[usize] {
+        &self.shape
+    }
+    pub fn dtype(&self) -> DType {
+        self.dtype
+    }
+    pub fn ndim(&self) -> usize {
+        self.shape.len()
+    }
+    pub fn size(&self) -> usize {
+        self.shape.iter().product()
+    }
+    pub fn len(&self) -> Result<usize, CoreIrError> {
+        self.shape
+            .first()
+            .copied()
+            .ok_or_else(|| error(SourceErrorClass::ValueError, "len() of unsized object"))
+    }
+    pub fn is_empty(&self) -> bool {
+        self.shape.contains(&0)
+    }
+    pub fn is_on_device(&self) -> bool {
+        self.as_native().is_some_and(NativeArray::is_on_device)
+    }
+    pub fn committed(&self) -> bool {
+        self.is_on_device()
+    }
+    pub fn is_fully_replicated(&self) -> bool {
+        true
+    }
+    pub fn is_fully_addressable(&self) -> Result<bool, CoreIrError> {
+        self.native()?.is_fully_addressable()
+    }
+    pub fn nbytes(&self) -> Result<usize, CoreIrError> {
+        self.native()?.nbytes()
+    }
+    pub fn block_until_ready(&self) -> Result<(), CoreIrError> {
+        self.native()?.block_until_ready()
+    }
+    pub fn to_host(&self) -> Result<HostArray, CoreIrError> {
+        self.native()?.to_host()
+    }
+    pub fn as_f32_vec(&self) -> Result<Vec<f32>, CoreIrError> {
+        self.native()?.as_f32_vec()
+    }
+    pub fn as_host(&self) -> Option<&HostArray> {
+        self.as_native().and_then(NativeArray::as_host)
+    }
+    pub fn as_buffer(&self) -> Option<&PjrtBuffer> {
+        self.as_native().and_then(NativeArray::as_buffer)
+    }
+    pub fn device(&self) -> Result<Option<PjrtDevice>, CoreIrError> {
+        self.native()?.device()
+    }
+    pub fn is_deleted(&self) -> Result<bool, CoreIrError> {
+        self.native()?.is_deleted()
+    }
+    pub fn delete(&self) -> Result<(), CoreIrError> {
+        self.native()?.delete()
+    }
+    pub fn shaped_array(&self) -> ShapedArray {
+        ShapedArray::new(
+            self.shape.iter().map(|&d| BigInt::from(d)).collect(),
+            self.dtype,
+            false,
+        )
+    }
+    pub fn aval(&self) -> AbstractValueRef {
+        AbstractValueRef::new(self.shaped_array())
+    }
+
+    fn native(&self) -> Result<&NativeArray, CoreIrError> {
+        self.as_native().ok_or_else(|| {
+            error(
+                SourceErrorClass::ConcretizationTypeError,
+                "Abstract tracer value encountered where concrete value is expected",
+            )
+        })
+    }
+
+    pub fn try_add(&self, other: impl Borrow<Self>) -> Result<Self, CoreIrError> {
+        self.try_binary(other.borrow(), ufuncs::add)
+    }
+    pub fn try_sub(&self, other: impl Borrow<Self>) -> Result<Self, CoreIrError> {
+        self.try_binary(other.borrow(), ufuncs::subtract)
+    }
+    pub fn try_mul(&self, other: impl Borrow<Self>) -> Result<Self, CoreIrError> {
+        self.try_binary(other.borrow(), ufuncs::multiply)
+    }
+    pub fn try_div(&self, other: impl Borrow<Self>) -> Result<Self, CoreIrError> {
+        let other = other.borrow();
+        let dtype = self.binary_dtype(other)?;
+        if matches!(
+            dtype.kind(),
+            DTypeKind::Bool | DTypeKind::SignedInteger | DTypeKind::UnsignedInteger
+        ) {
+            let dtype = dtypes::canonicalize_dtype(
+                &crate::_src::abstract_arrays::dtype_config(),
+                dtypes::to_inexact_dtype(dtype),
+            );
+            self.cast(dtype)?
+                .try_binary(&other.cast(dtype)?, ufuncs::divide)
+        } else {
+            self.try_binary(other, ufuncs::divide)
+        }
+    }
+    pub fn try_neg(&self) -> Result<Self, CoreIrError> {
+        Self::from_core(ufuncs::negative(&self.to_core()?)?)
+    }
+
+    pub(crate) fn binary_dtype(&self, other: &Self) -> Result<DType, CoreIrError> {
+        public_result_type(&[
+            DTypeInput::Array(ArrayDType::strong(self.dtype)),
+            DTypeInput::Array(ArrayDType::strong(other.dtype)),
+        ])
+    }
+
+    pub(crate) fn cast(&self, dtype: DType) -> Result<Self, CoreIrError> {
+        if dtype == self.dtype {
+            Ok(self.clone())
+        } else {
+            Self::from_core(lax_numpy::astype(&self.to_core()?, dtype)?)
+        }
+    }
+
+    pub(crate) fn try_binary(
+        &self,
+        other: &Self,
+        op: fn(&CoreIrValue, &CoreIrValue) -> Result<CoreIrValue, CoreIrError>,
+    ) -> Result<Self, CoreIrError> {
+        let dtype = self.binary_dtype(other)?;
+        Self::from_core(op(
+            &self.cast(dtype)?.to_core()?,
+            &other.cast(dtype)?.to_core()?,
+        )?)
+    }
+
+    fn scalar_operand(&self, value: HostScalar) -> Self {
+        let scalar = or_panic(
+            HostArray::scalar(value)
+                .map_err(|e| error(SourceErrorClass::ValueError, e.to_string())),
+        );
+        let weak = match value {
+            HostScalar::F32(_) | HostScalar::F64(_) => WeakScalar::Float,
+            HostScalar::I64(_) | HostScalar::U64(_) => WeakScalar::Int,
+            _ => WeakScalar::Complex,
+        };
+        let dtype = or_panic(public_result_type(&[
+            DTypeInput::Array(ArrayDType::strong(self.dtype)),
+            DTypeInput::Weak(weak),
+        ]));
+        if let HostScalar::I64(value) = value {
+            let signed = dtype.kind() == DTypeKind::SignedInteger;
+            if signed || dtype.kind() == DTypeKind::UnsignedInteger {
+                let bits = dtype.bits().expect("integer dtype has a bit width");
+                let value = BigInt::from(value);
+                let min = if signed {
+                    -(BigInt::from(1) << (bits - 1))
+                } else {
+                    BigInt::from(0)
+                };
+                let max = (BigInt::from(1) << (bits - u16::from(signed))) - 1;
+                if value < min || value > max {
+                    panic!(
+                        "{}",
+                        error(
+                            SourceErrorClass::OverflowError,
+                            crate::_src::dtypes::DtypeError::IntegerOverflow { value, dtype }
+                                .to_string()
+                        )
+                    );
+                }
+            }
+        }
+        Self::from_host(or_panic(
+            scalar
+                .cast(dtype)
+                .map_err(|e| error(SourceErrorClass::ValueError, e.to_string())),
+        ))
+    }
+}
+
+fn public_result_type(inputs: &[DTypeInput]) -> Result<DType, CoreIrError> {
+    dtypes::result_type(&crate::_src::abstract_arrays::dtype_config(), inputs)
+        .map_err(|e| error(SourceErrorClass::TypeError, e.to_string()))?
+        .builtin()
+        .ok_or_else(|| {
+            error(
+                SourceErrorClass::TypeError,
+                "expected a built-in array dtype",
+            )
+        })
+}
+
+impl fmt::Debug for Array {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        let mut debug = f.debug_struct("Array");
+        debug
+            .field("shape", &self.shape)
+            .field("dtype", &self.dtype);
+        match &self.storage {
+            Storage::Concrete(array) => {
+                if let Some(host) = array.as_host() {
+                    debug.field("values", host.storage());
+                } else {
+                    debug.field("on_device", &true);
+                }
+            }
+            Storage::Traced(_) => {
+                debug.field("traced", &true);
+            }
+        }
+        debug.finish()
+    }
+}
+
+impl fmt::Display for Array {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Debug::fmt(self, f)
+    }
+}
+
+impl Deref for Array {
+    type Target = NativeArray;
+
+    fn deref(&self) -> &Self::Target {
+        or_panic(self.native())
+    }
+}
+
+impl crate::_src::numpy::lax_numpy::IntoArray for Array {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.to_core()
+    }
+}
+
+impl crate::_src::numpy::lax_numpy::IntoArray for &Array {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.to_core()
+    }
+}
+
+macro_rules! array_operator {
+    ($trait:ident, $op:ident, $try_op:ident) => {
+        impl $trait<&Array> for &Array {
+            type Output = Array;
+            fn $op(self, rhs: &Array) -> Array {
+                or_panic(self.$try_op(rhs))
+            }
+        }
+        impl $trait<Array> for &Array {
+            type Output = Array;
+            fn $op(self, rhs: Array) -> Array {
+                self.$op(&rhs)
+            }
+        }
+        impl $trait<&Array> for Array {
+            type Output = Array;
+            fn $op(self, rhs: &Array) -> Array {
+                (&self).$op(rhs)
+            }
+        }
+        impl $trait<Array> for Array {
+            type Output = Array;
+            fn $op(self, rhs: Array) -> Array {
+                (&self).$op(&rhs)
+            }
+        }
+    };
+}
+array_operator!(Add, add, try_add);
+array_operator!(Sub, sub, try_sub);
+array_operator!(Mul, mul, try_mul);
+array_operator!(Div, div, try_div);
+
+impl Neg for &Array {
+    type Output = Array;
+    fn neg(self) -> Array {
+        or_panic(self.try_neg())
+    }
+}
+impl Neg for Array {
+    type Output = Array;
+    fn neg(self) -> Array {
+        -&self
+    }
+}
+
+macro_rules! scalar_operator {
+    ($scalar:ty, $variant:ident, $trait:ident, $op:ident) => {
+        impl $trait<$scalar> for &Array {
+            type Output = Array;
+            fn $op(self, rhs: $scalar) -> Array {
+                self.$op(self.scalar_operand(HostScalar::$variant(rhs.into())))
+            }
+        }
+        impl $trait<$scalar> for Array {
+            type Output = Array;
+            fn $op(self, rhs: $scalar) -> Array {
+                (&self).$op(rhs)
+            }
+        }
+        impl $trait<&Array> for $scalar {
+            type Output = Array;
+            fn $op(self, rhs: &Array) -> Array {
+                rhs.scalar_operand(HostScalar::$variant(self.into()))
+                    .$op(rhs)
+            }
+        }
+        impl $trait<Array> for $scalar {
+            type Output = Array;
+            fn $op(self, rhs: Array) -> Array {
+                self.$op(&rhs)
+            }
+        }
+    };
+}
+macro_rules! scalar_operators {
+    ($scalar:ty, $variant:ident) => {
+        scalar_operator!($scalar, $variant, Add, add);
+        scalar_operator!($scalar, $variant, Sub, sub);
+        scalar_operator!($scalar, $variant, Mul, mul);
+        scalar_operator!($scalar, $variant, Div, div);
+    };
+}
+scalar_operators!(f32, F32);
+scalar_operators!(f64, F64);
+scalar_operators!(i32, I64);
+scalar_operators!(i64, I64);
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn array(values: &[f32]) -> Array {
+        Array::from_host(HostArray::from_vec_f32(values.to_vec()))
+    }
+
+    #[test]
+    fn borrowed_owned_and_scalar_arithmetic() {
+        let a = array(&[2., 4.]);
+        let b = array(&[1., 2.]);
+        for output in [
+            &a + &b,
+            a.clone() + &b,
+            &a + b.clone(),
+            a.clone() + b.clone(),
+        ] {
+            assert_eq!(output.as_f32_vec().unwrap(), [3., 6.]);
+        }
+        assert_eq!((&a - &b).as_f32_vec().unwrap(), [1., 2.]);
+        assert_eq!((&a * &b).as_f32_vec().unwrap(), [2., 8.]);
+        assert_eq!((&a / &b).as_f32_vec().unwrap(), [2., 2.]);
+        assert_eq!((-&a).as_f32_vec().unwrap(), [-2., -4.]);
+        assert_eq!((-a.clone()).as_f32_vec().unwrap(), [-2., -4.]);
+        assert_eq!((&a + 2.0_f64).as_f32_vec().unwrap(), [4., 6.]);
+        assert_eq!((2.0_f32 - &a).as_f32_vec().unwrap(), [0., -2.]);
+        assert_eq!((a.clone() * 2_i32).as_f32_vec().unwrap(), [4., 8.]);
+        assert_eq!((8_i64 / a.clone()).as_f32_vec().unwrap(), [4., 2.]);
+        assert_eq!(a.shape(), [2]);
+        assert_eq!(a.dtype(), DType::Float32);
+        assert!(std::ptr::eq(
+            a.as_native().unwrap(),
+            a.clone().as_native().unwrap()
+        ));
+        let native: &NativeArray = &a;
+        assert_eq!(native.shape(), a.shape());
+    }
+
+    #[test]
+    fn fallible_arithmetic_and_panic_preserve_same_error() {
+        let a = array(&[1., 2.]);
+        let b = array(&[1., 2., 3.]);
+        let expected = a.try_add(&b).unwrap_err().to_string();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| &a + &b)).unwrap_err();
+        assert_eq!(panic.downcast_ref::<String>(), Some(&expected));
+        assert!(a.try_sub(&b).is_err());
+        assert!(a.try_mul(&b).is_err());
+        assert!(a.try_div(&b).is_err());
+        assert_eq!(a.try_neg().unwrap().as_f32_vec().unwrap(), [-1., -2.]);
+    }
+
+    #[test]
+    fn traced_bridge_preserves_metadata_and_records_operations() {
+        let inputs = [array(&[1., 2.]).shaped_array()];
+        let (jaxpr, _) = crate::_src::api::trace_to_jaxpr(
+            |values: &[CoreIrValue]| {
+                let x = Array::from_core(values[0].clone())?;
+                assert_eq!(x.shape(), [2]);
+                assert_eq!(x.dtype(), DType::Float32);
+                assert!(x.as_native().is_none());
+                assert!(x.to_host().is_err());
+                Ok(vec![(&x * &x + 2.0_f64).to_core()?])
+            },
+            &inputs,
+        )
+        .unwrap();
+        assert!(!jaxpr.eqns().read().unwrap().is_empty());
+    }
+
+    #[test]
+    fn weak_integer_scalar_does_not_wrap_on_narrowing() {
+        let values = Array::from_host(HostArray::from_vec_i32(vec![1]));
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| &values + i64::MAX))
+            .unwrap_err();
+        let message = panic.downcast_ref::<String>().unwrap();
+        assert!(message.contains("too large to convert to int32"));
+        assert_eq!(
+            (values + 2_i64).to_host().unwrap().storage(),
+            &crate::_src::host_array::HostStorage::I32(vec![3])
+        );
+    }
+
+    #[test]
+    fn mixed_dtypes_and_integer_division_match_when_traced() {
+        let floats = array(&[1.5, 2.5]);
+        let ints = Array::from_host(HostArray::from_vec_i32(vec![1, 2]));
+        assert_eq!((&floats + &ints).as_f32_vec().unwrap(), [2.5, 4.5]);
+        assert_eq!((&ints / 2_i32).as_f32_vec().unwrap(), [0.5, 1.]);
+        let weak_float = &ints + 0.5_f64;
+        assert_eq!(
+            weak_float.dtype(),
+            dtypes::default_float_dtype(&crate::_src::abstract_arrays::dtype_config())
+        );
+        let inputs = [floats.shaped_array(), ints.shaped_array()];
+        let (_, _) = crate::_src::api::trace_to_jaxpr(
+            |values: &[CoreIrValue]| {
+                let float = Array::from_core(values[0].clone())?;
+                let int = Array::from_core(values[1].clone())?;
+                let result = float.try_add(&int)?;
+                assert_eq!(result.dtype(), DType::Float32);
+                let quotient = &int / 2_i32;
+                assert_eq!(quotient.dtype(), DType::Float32);
+                let weak_float = &int + 0.5_f64;
+                assert_eq!(
+                    weak_float.dtype(),
+                    dtypes::default_float_dtype(&crate::_src::abstract_arrays::dtype_config())
+                );
+                Ok(vec![
+                    result.to_core()?,
+                    quotient.to_core()?,
+                    weak_float.to_core()?,
+                ])
+            },
+            &inputs,
+        )
+        .unwrap();
+    }
+}

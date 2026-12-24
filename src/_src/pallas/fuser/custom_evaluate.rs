@@ -72,6 +72,6 @@ pub fn custom_evaluate_jaxpr(
 pub fn evaluate_boundary() -> CoreIrError {
     CoreIrError::Source(SourceError::new(
         SourceErrorClass::NotImplementedError,
-        "evaluate needs fuser_utils.make_jaxpr tracing and pytree flattening",
+        "evaluate needs fuser_utils.make_jaxpr tracing and rusttree flattening",
     ))
 }

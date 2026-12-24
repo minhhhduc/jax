@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 pub use super::SerializationMetadata;
 use super::tensorstore_impl::is_tensorstore_spec_leaf;
 
-pub const PYTREEDEF_FILE: &str = "pytreedef.json";
+pub const RUSTTREEDEF_FILE: &str = "pytreedef.json";
 pub const ARCHIVE_NAME: &str = "archive.zip";
 pub const ARRAY_STORE_DIRNAME: &str = "array_store";
 pub const MAX_PATH_LENGTH: usize = 4096;
@@ -113,7 +113,7 @@ pub fn validate_destination(
     overwrite: bool,
 ) -> Result<(), String> {
     if overwrite {
-        let allowed = [PYTREEDEF_FILE, ARCHIVE_NAME, ARRAY_STORE_DIRNAME];
+        let allowed = [RUSTTREEDEF_FILE, ARCHIVE_NAME, ARRAY_STORE_DIRNAME];
         let extras = existing_entries
             .iter()
             .filter(|entry| !allowed.contains(entry))

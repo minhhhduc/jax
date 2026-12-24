@@ -14,7 +14,7 @@ use super::traceback_util;
 use super::tree_util::{self, RustTreeAuxValue};
 
 static REGISTER_EXCLUSION_ONCE: Once = Once::new();
-static REGISTER_ZERO_PYTREE_ONCE: Once = Once::new();
+static REGISTER_ZERO_RUSTTREE_ONCE: Once = Once::new();
 
 pub type RawJaxvalAdder =
     Arc<dyn Fn(&CoreIrValue, &CoreIrValue) -> Result<CoreIrValue, CoreIrError> + Send + Sync>;
@@ -315,7 +315,7 @@ pub struct Zero {
 
 impl Zero {
     pub fn new(aval: AbstractValueRef) -> Self {
-        register_zero_pytree();
+        register_zero_rusttree();
         Self { aval }
     }
 
@@ -358,9 +358,9 @@ impl fmt::Debug for ZeroAuxKey {
 }
 
 /// Register `Zero` as a 0-child custom RustTree node in all RustTree registries.
-pub fn register_zero_pytree() {
-    REGISTER_ZERO_PYTREE_ONCE.call_once(|| {
-        tree_util::register_pytree_node(
+pub fn register_zero_rusttree() {
+    REGISTER_ZERO_RUSTTREE_ONCE.call_once(|| {
+        tree_util::register_rusttree_node(
             TypeId::of::<Zero>(),
             "Zero",
             Arc::new(|val| {
@@ -388,7 +388,7 @@ pub fn register_zero_pytree() {
             }),
             None,
         )
-        .expect("pytree registration must be unique");
+        .expect("rusttree registration must be unique");
     });
 }
 

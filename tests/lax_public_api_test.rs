@@ -138,18 +138,18 @@ fn dot_general_contracts_and_reports_shape_rules() {
         let mut map = indexmap::IndexMap::new();
         map.insert(
             "dimension_numbers".to_owned(),
-            std::sync::Arc::new(jax::_src::tree_util::PyTreeTuple(vec![
-                std::sync::Arc::new(jax::_src::tree_util::PyTreeTuple(vec![
-                    std::sync::Arc::new(jax::_src::tree_util::PyTreeTuple(vec![
+            std::sync::Arc::new(jax::_src::tree_util::RustTreeTuple(vec![
+                std::sync::Arc::new(jax::_src::tree_util::RustTreeTuple(vec![
+                    std::sync::Arc::new(jax::_src::tree_util::RustTreeTuple(vec![
                         std::sync::Arc::new(BigInt::from(1)) as CoreIrValue,
                     ])) as CoreIrValue,
-                    std::sync::Arc::new(jax::_src::tree_util::PyTreeTuple(vec![
+                    std::sync::Arc::new(jax::_src::tree_util::RustTreeTuple(vec![
                         std::sync::Arc::new(BigInt::from(0)) as CoreIrValue,
                     ])) as CoreIrValue,
                 ])) as CoreIrValue,
-                std::sync::Arc::new(jax::_src::tree_util::PyTreeTuple(vec![
-                    std::sync::Arc::new(jax::_src::tree_util::PyTreeTuple(vec![])) as CoreIrValue,
-                    std::sync::Arc::new(jax::_src::tree_util::PyTreeTuple(vec![])) as CoreIrValue,
+                std::sync::Arc::new(jax::_src::tree_util::RustTreeTuple(vec![
+                    std::sync::Arc::new(jax::_src::tree_util::RustTreeTuple(vec![])) as CoreIrValue,
+                    std::sync::Arc::new(jax::_src::tree_util::RustTreeTuple(vec![])) as CoreIrValue,
                 ])) as CoreIrValue,
             ])) as CoreIrValue,
         );

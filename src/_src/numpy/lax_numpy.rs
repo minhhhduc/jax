@@ -2224,3 +2224,347 @@ pub fn ix_(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
     }
     Ok(out)
 }
+
+/// Ergonomic conversion into a JAX [`CoreIrValue`] array handle used by
+/// [`asarray`] and [`asarray_with_shape`].
+pub trait IntoArray {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError>;
+}
+
+impl IntoArray for CoreIrValue {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(self)
+    }
+}
+
+impl IntoArray for &CoreIrValue {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(self.clone())
+    }
+}
+
+impl IntoArray for HostArray {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(std::sync::Arc::new(self) as CoreIrValue)
+    }
+}
+
+impl IntoArray for &HostArray {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(std::sync::Arc::new(self.clone()) as CoreIrValue)
+    }
+}
+
+impl IntoArray for crate::_src::array::Array {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(std::sync::Arc::new(self.to_host()?) as CoreIrValue)
+    }
+}
+
+impl IntoArray for &crate::_src::array::Array {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(std::sync::Arc::new(self.to_host()?) as CoreIrValue)
+    }
+}
+
+impl IntoArray for f32 {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(scalar_f32(self))
+    }
+}
+
+impl IntoArray for f64 {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(scalar_f64(self))
+    }
+}
+
+impl IntoArray for i32 {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(scalar_i32_val(self))
+    }
+}
+
+impl IntoArray for i64 {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(scalar_i64(self))
+    }
+}
+
+impl IntoArray for bool {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        let arr = HostArray::from_storage(
+            Vec::new(),
+            crate::_src::host_array::HostStorage::Bool(vec![self]),
+        )
+        .map_err(|e| shape_error(e.to_string()))?;
+        Ok(std::sync::Arc::new(arr) as CoreIrValue)
+    }
+}
+
+impl IntoArray for Vec<f32> {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(std::sync::Arc::new(HostArray::from_vec_f32(self)) as CoreIrValue)
+    }
+}
+
+impl IntoArray for &[f32] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(std::sync::Arc::new(HostArray::from_vec_f32(self.to_vec())) as CoreIrValue)
+    }
+}
+
+impl<const N: usize> IntoArray for [f32; N] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(std::sync::Arc::new(HostArray::from_vec_f32(self.to_vec())) as CoreIrValue)
+    }
+}
+
+impl<const N: usize> IntoArray for &[f32; N] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        Ok(std::sync::Arc::new(HostArray::from_vec_f32(self.to_vec())) as CoreIrValue)
+    }
+}
+
+impl IntoArray for Vec<f64> {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        let arr = HostArray::from_storage(
+            vec![self.len()],
+            crate::_src::host_array::HostStorage::F64(self),
+        )
+        .map_err(|e| shape_error(e.to_string()))?;
+        Ok(std::sync::Arc::new(arr) as CoreIrValue)
+    }
+}
+
+impl IntoArray for &[f64] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.to_vec().into_jax_array()
+    }
+}
+
+impl<const N: usize> IntoArray for [f64; N] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.to_vec().into_jax_array()
+    }
+}
+
+impl<const N: usize> IntoArray for &[f64; N] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.to_vec().into_jax_array()
+    }
+}
+
+impl IntoArray for Vec<i32> {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        let arr = HostArray::from_storage(
+            vec![self.len()],
+            crate::_src::host_array::HostStorage::I32(self),
+        )
+        .map_err(|e| shape_error(e.to_string()))?;
+        Ok(std::sync::Arc::new(arr) as CoreIrValue)
+    }
+}
+
+impl IntoArray for &[i32] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.to_vec().into_jax_array()
+    }
+}
+
+impl<const N: usize> IntoArray for [i32; N] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.to_vec().into_jax_array()
+    }
+}
+
+impl<const N: usize> IntoArray for &[i32; N] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.to_vec().into_jax_array()
+    }
+}
+
+impl IntoArray for Vec<i64> {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        let arr = HostArray::from_storage(
+            vec![self.len()],
+            crate::_src::host_array::HostStorage::I64(self),
+        )
+        .map_err(|e| shape_error(e.to_string()))?;
+        Ok(std::sync::Arc::new(arr) as CoreIrValue)
+    }
+}
+
+impl IntoArray for &[i64] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.to_vec().into_jax_array()
+    }
+}
+
+impl<const N: usize> IntoArray for [i64; N] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.to_vec().into_jax_array()
+    }
+}
+
+impl<const N: usize> IntoArray for &[i64; N] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.to_vec().into_jax_array()
+    }
+}
+
+impl IntoArray for Vec<bool> {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        let arr = HostArray::from_storage(
+            vec![self.len()],
+            crate::_src::host_array::HostStorage::Bool(self),
+        )
+        .map_err(|e| shape_error(e.to_string()))?;
+        Ok(std::sync::Arc::new(arr) as CoreIrValue)
+    }
+}
+
+impl IntoArray for &[bool] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.to_vec().into_jax_array()
+    }
+}
+
+impl<const N: usize> IntoArray for [bool; N] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.to_vec().into_jax_array()
+    }
+}
+
+impl<const N: usize> IntoArray for &[bool; N] {
+    fn into_jax_array(self) -> Result<CoreIrValue, CoreIrError> {
+        self.to_vec().into_jax_array()
+    }
+}
+
+/// `jnp.asarray`: convert Rust scalars, slices, arrays, `Vec`s, `HostArray`,
+/// or `Array` handles into a [`CoreIrValue`].
+pub fn asarray(value: impl IntoArray) -> Result<CoreIrValue, CoreIrError> {
+    value.into_jax_array()
+}
+
+/// Convert `value` via [`asarray`] and reshape it to `shape`.
+pub fn asarray_with_shape(
+    value: impl IntoArray,
+    shape: &[usize],
+) -> Result<CoreIrValue, CoreIrError> {
+    let arr = value.into_jax_array()?;
+    let signed: Vec<isize> = shape
+        .iter()
+        .map(|&d| isize::try_from(d).map_err(|_| shape_error("shape dimension overflows isize")))
+        .collect::<Result<_, _>>()?;
+    reshape(&arr, &signed)
+}
+
+/// Construct a shaped `Float32` array from a flat slice.
+pub fn array_from_f32(values: &[f32], shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    let expected = super::util::checked_shape_size(shape)?;
+    if expected != values.len() {
+        return Err(shape_error(format!(
+            "cannot reshape array of size {} into shape {shape:?}",
+            values.len()
+        )));
+    }
+    let arr = HostArray::from_storage(
+        shape.to_vec(),
+        crate::_src::host_array::HostStorage::F32(values.to_vec()),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// Construct a shaped `Float64` array from a flat slice.
+pub fn array_from_f64(values: &[f64], shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    let expected = super::util::checked_shape_size(shape)?;
+    if expected != values.len() {
+        return Err(shape_error(format!(
+            "cannot reshape array of size {} into shape {shape:?}",
+            values.len()
+        )));
+    }
+    let arr = HostArray::from_storage(
+        shape.to_vec(),
+        crate::_src::host_array::HostStorage::F64(values.to_vec()),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// Construct a shaped `Int32` array from a flat slice.
+pub fn array_from_i32(values: &[i32], shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    let expected = super::util::checked_shape_size(shape)?;
+    if expected != values.len() {
+        return Err(shape_error(format!(
+            "cannot reshape array of size {} into shape {shape:?}",
+            values.len()
+        )));
+    }
+    let arr = HostArray::from_storage(
+        shape.to_vec(),
+        crate::_src::host_array::HostStorage::I32(values.to_vec()),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// Construct a shaped `Int64` array from a flat slice.
+pub fn array_from_i64(values: &[i64], shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
+    let expected = super::util::checked_shape_size(shape)?;
+    if expected != values.len() {
+        return Err(shape_error(format!(
+            "cannot reshape array of size {} into shape {shape:?}",
+            values.len()
+        )));
+    }
+    let arr = HostArray::from_storage(
+        shape.to_vec(),
+        crate::_src::host_array::HostStorage::I64(values.to_vec()),
+    )
+    .map_err(|e| shape_error(e.to_string()))?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
+}
+
+/// Construct a 0-D `Float32` scalar [`CoreIrValue`].
+pub fn scalar_f32(value: f32) -> CoreIrValue {
+    let arr = HostArray::from_storage(
+        Vec::new(),
+        crate::_src::host_array::HostStorage::F32(vec![value]),
+    )
+    .expect("0-D scalar storage");
+    std::sync::Arc::new(arr) as CoreIrValue
+}
+
+/// Construct a 0-D `Float64` scalar [`CoreIrValue`].
+pub fn scalar_f64(value: f64) -> CoreIrValue {
+    let arr = HostArray::from_storage(
+        Vec::new(),
+        crate::_src::host_array::HostStorage::F64(vec![value]),
+    )
+    .expect("0-D scalar storage");
+    std::sync::Arc::new(arr) as CoreIrValue
+}
+
+/// Construct a 0-D `Int32` scalar [`CoreIrValue`].
+pub fn scalar_i32_val(value: i32) -> CoreIrValue {
+    let arr = HostArray::from_storage(
+        Vec::new(),
+        crate::_src::host_array::HostStorage::I32(vec![value]),
+    )
+    .expect("0-D scalar storage");
+    std::sync::Arc::new(arr) as CoreIrValue
+}
+
+/// Construct a 0-D `Int64` scalar [`CoreIrValue`].
+pub fn scalar_i64(value: i64) -> CoreIrValue {
+    let arr = HostArray::from_storage(
+        Vec::new(),
+        crate::_src::host_array::HostStorage::I64(vec![value]),
+    )
+    .expect("0-D scalar storage");
+    std::sync::Arc::new(arr) as CoreIrValue
+}

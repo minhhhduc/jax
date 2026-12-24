@@ -25,7 +25,7 @@ use jax::_src::core::{
 };
 use jax::_src::errors::TracerErrorInfo;
 use jax::_src::linear_util::{DebugInfo, ResultPaths, WrappedCallable, wrap_init};
-use jax::_src::tree_util::{PyTreeDef, PyTreeDict, PyTreeNone, PyTreeTuple, tree_flatten};
+use jax::_src::tree_util::{RustTreeDef, RustTreeDict, RustTreeNone, RustTreeTuple, tree_flatten};
 use jax::_src::util::{AxisError, AxisSequence, IndexProtocol, PyArgsMaskIter, SourceStrProtocol};
 use num_bigint::BigInt;
 
@@ -641,7 +641,7 @@ fn hashable_wrappers_enforce_type_and_identity() {
 fn flatten_fun_and_nokwargs_round_trip() {
     let f_cb: WrappedCallable = Arc::new(|args, kwargs| {
         let a_pair = (&*args[0] as &dyn Any)
-            .downcast_ref::<PyTreeTuple>()
+            .downcast_ref::<RustTreeTuple>()
             .unwrap();
         let x = leaf_i64(&a_pair.0[0]);
         let y = leaf_i64(&a_pair.0[1]);
@@ -649,20 +649,20 @@ fn flatten_fun_and_nokwargs_round_trip() {
         let mut out_map = BTreeMap::new();
         out_map.insert("sum".to_owned(), Arc::new((x + y) * scale) as CoreIrValue);
         out_map.insert("diff".to_owned(), Arc::new(x - y) as CoreIrValue);
-        Ok(Arc::new(PyTreeDict(out_map)) as CoreIrValue)
+        Ok(Arc::new(RustTreeDict(out_map)) as CoreIrValue)
     });
     let dbg = DebugInfo::new("jit", "f", None, ResultPaths::Unknown);
     let wf = wrap_init("f", f_cb, None, dbg);
 
     let mut kw_map = BTreeMap::new();
     kw_map.insert("scale".to_owned(), Arc::new(3_i64) as CoreIrValue);
-    let example_args = Arc::new(PyTreeTuple(vec![Arc::new(PyTreeTuple(vec![
+    let example_args = Arc::new(RustTreeTuple(vec![Arc::new(RustTreeTuple(vec![
         Arc::new(10_i64),
         Arc::new(4_i64),
     ]))])) as CoreIrValue;
-    let example_in = Arc::new(PyTreeTuple(vec![
+    let example_in = Arc::new(RustTreeTuple(vec![
         example_args,
-        Arc::new(PyTreeDict(kw_map)),
+        Arc::new(RustTreeDict(kw_map)),
     ])) as CoreIrValue;
     let (flat_in, in_tree) = tree_flatten(&example_in, None).unwrap();
 
@@ -676,14 +676,14 @@ fn flatten_fun_and_nokwargs_round_trip() {
     assert_eq!(leaf_i64(&out_leaves[0]), 6);
     assert_eq!(leaf_i64(&out_leaves[1]), 42);
     let out_tree_val = out_tree_thunk().unwrap();
-    let out_tree = out_tree_val.downcast_ref::<PyTreeDef>().unwrap();
+    let out_tree = out_tree_val.downcast_ref::<RustTreeDef>().unwrap();
     assert_eq!(out_tree.num_leaves(), 2);
 
     // No-kwargs variant
     let f_nokw_cb: WrappedCallable = Arc::new(|args, _kwargs| {
         let x = leaf_i64(&args[0]);
         let y = leaf_i64(&args[1]);
-        Ok(Arc::new(PyTreeTuple(vec![Arc::new(x + y), Arc::new(x * y)])) as CoreIrValue)
+        Ok(Arc::new(RustTreeTuple(vec![Arc::new(x + y), Arc::new(x * y)])) as CoreIrValue)
     });
     let wf_nokw = wrap_init(
         "g",
@@ -691,7 +691,7 @@ fn flatten_fun_and_nokwargs_round_trip() {
         None,
         DebugInfo::new("jit", "g", None, ResultPaths::Unknown),
     );
-    let example_nokw = Arc::new(PyTreeTuple(vec![Arc::new(5_i64), Arc::new(6_i64)])) as CoreIrValue;
+    let example_nokw = Arc::new(RustTreeTuple(vec![Arc::new(5_i64), Arc::new(6_i64)])) as CoreIrValue;
     let (flat_nokw, in_tree_nokw) = tree_flatten(&example_nokw, None).unwrap();
     let (wf_nokw_direct, _) = flatten_fun_nokwargs(&wf_nokw, in_tree_nokw.clone());
     assert!(
@@ -776,40 +776,40 @@ fn donation_and_axes_and_signature_helpers_work() {
     let mut kw = BTreeMap::new();
     kw.insert(
         "y".to_owned(),
-        Arc::new(PyTreeTuple(vec![Arc::new(1_i64), Arc::new(2_i64)])) as CoreIrValue,
+        Arc::new(RustTreeTuple(vec![Arc::new(1_i64), Arc::new(2_i64)])) as CoreIrValue,
     );
     kw.insert("z".to_owned(), Arc::new(3_i64) as CoreIrValue);
-    let args_tuple = Arc::new(PyTreeTuple(vec![
+    let args_tuple = Arc::new(RustTreeTuple(vec![
         Arc::new(10_i64),
-        Arc::new(PyTreeTuple(vec![Arc::new(20_i64), Arc::new(30_i64)])),
+        Arc::new(RustTreeTuple(vec![Arc::new(20_i64), Arc::new(30_i64)])),
     ])) as CoreIrValue;
-    let full = Arc::new(PyTreeTuple(vec![args_tuple, Arc::new(PyTreeDict(kw))])) as CoreIrValue;
+    let full = Arc::new(RustTreeTuple(vec![args_tuple, Arc::new(RustTreeDict(kw))])) as CoreIrValue;
     let (_, in_tree) = tree_flatten(&full, None).unwrap();
     let dv = donation_vector(&[1], &["y".to_owned()], &in_tree, true).unwrap();
     // args[0]=1 leaf (false), args[1]=2 leaves (true, true), kw['y']=2 leaves (true, true), kw['z']=1 leaf (false)
     assert_eq!(dv, vec![false, true, true, true, true, false]);
 
     // flatten_axes with none_leaf_registry and prefix mismatch diagnostics
-    let val_tree = Arc::new(PyTreeTuple(vec![
-        Arc::new(PyTreeTuple(vec![Arc::new(1_i64), Arc::new(2_i64)])),
+    let val_tree = Arc::new(RustTreeTuple(vec![
+        Arc::new(RustTreeTuple(vec![Arc::new(1_i64), Arc::new(2_i64)])),
         Arc::new(3_i64),
     ])) as CoreIrValue;
     let (_, val_td) = tree_flatten(&val_tree, None).unwrap();
     let axis_tree =
-        Arc::new(PyTreeTuple(vec![Arc::new(0_i64), Arc::new(PyTreeNone)])) as CoreIrValue;
+        Arc::new(RustTreeTuple(vec![Arc::new(0_i64), Arc::new(RustTreeNone)])) as CoreIrValue;
     let flat_axes = flatten_axes("vmap in_axes", &val_td, &axis_tree, false, false).unwrap();
     assert_eq!(flat_axes.len(), 3);
     assert_eq!(leaf_i64(&flat_axes[0]), 0);
     assert_eq!(leaf_i64(&flat_axes[1]), 0);
-    assert!(flat_axes[2].downcast_ref::<PyTreeNone>().is_some());
+    assert!(flat_axes[2].downcast_ref::<RustTreeNone>().is_some());
 
     // Single-arg tuple hint when unwrapped non-leaf prefix passed
-    let single_arg_tree = Arc::new(PyTreeTuple(vec![Arc::new(PyTreeTuple(vec![
+    let single_arg_tree = Arc::new(RustTreeTuple(vec![Arc::new(RustTreeTuple(vec![
         Arc::new(1_i64),
         Arc::new(2_i64),
     ]))])) as CoreIrValue;
     let (_, single_td) = tree_flatten(&single_arg_tree, None).unwrap();
-    let bad_axis = Arc::new(PyTreeTuple(vec![Arc::new(0_i64), Arc::new(0_i64)])) as CoreIrValue;
+    let bad_axis = Arc::new(RustTreeTuple(vec![Arc::new(0_i64), Arc::new(0_i64)])) as CoreIrValue;
     let axis_err = flatten_axes("in_axes", &single_td, &bad_axis, false, true).unwrap_err();
     assert_eq!(axis_err.class, SourceErrorClass::ValueError);
     assert!(axis_err.message.contains("singleton tuple"));
@@ -818,8 +818,8 @@ fn donation_and_axes_and_signature_helpers_work() {
     let wf_out = wrap_init(
         "out_fn",
         Arc::new(|args, _| {
-            Ok(Arc::new(PyTreeTuple(vec![
-                Arc::new(PyTreeTuple(vec![
+            Ok(Arc::new(RustTreeTuple(vec![
+                Arc::new(RustTreeTuple(vec![
                     Arc::clone(&args[0]),
                     Arc::clone(&args[0]),
                 ])),
@@ -830,17 +830,17 @@ fn donation_and_axes_and_signature_helpers_work() {
         DebugInfo::new("pmap", "out_fn", None, ResultPaths::Unknown),
     );
     let out_spec =
-        Arc::new(PyTreeTuple(vec![Arc::new(0_i64), Arc::new(PyTreeNone)])) as CoreIrValue;
+        Arc::new(RustTreeTuple(vec![Arc::new(0_i64), Arc::new(RustTreeNone)])) as CoreIrValue;
     let (wf_flat_out, out_spec_thunk) = flat_out_axes(&wf_out, &out_spec).unwrap();
     wf_flat_out
         .call_wrapped(&[Arc::new(9_i64)], &IndexMap::new())
         .unwrap();
     let stored = out_spec_thunk().unwrap();
-    let stored_tuple = stored.downcast_ref::<PyTreeTuple>().unwrap();
+    let stored_tuple = stored.downcast_ref::<RustTreeTuple>().unwrap();
     assert_eq!(stored_tuple.0.len(), 3);
     assert_eq!(leaf_i64(&stored_tuple.0[0]), 0);
     assert_eq!(leaf_i64(&stored_tuple.0[1]), 0);
-    assert!(stored_tuple.0[2].downcast_ref::<PyTreeNone>().is_some());
+    assert!(stored_tuple.0[2].downcast_ref::<RustTreeNone>().is_some());
 
     // infer_argnums_and_argnames & resolve_argnums
     let sig = FunctionSignature::new(vec![

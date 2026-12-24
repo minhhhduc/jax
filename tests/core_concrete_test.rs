@@ -67,7 +67,7 @@ fn concrete_branches_preserve_none_identity_and_force_order() {
     assert_eq!(plain_provider.to_concrete_calls.load(Ordering::SeqCst), 0);
     assert_eq!(plain_provider.info_calls.load(Ordering::SeqCst), 0);
 
-    let none = jax::_src::tree_util::pytree_none();
+    let none = jax::_src::tree_util::rusttree_none();
     let none_provider = provider(false, None);
     assert!(!is_concrete(&none, &none_provider).unwrap());
     let retained = concrete_or_error(

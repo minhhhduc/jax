@@ -11,8 +11,8 @@ fn public_numpy_facade_reexports_source_modules_and_contracts() {
     assert!(numpy::has_numpy_module("linalg"));
     assert!(!numpy::has_numpy_module("scipy"));
 
-    let values = numpy::array(vec![1.0, 2.0]);
-    let zeros = numpy::zeros(&[2], DType::Float32).unwrap();
+    let values = numpy::lax_numpy::array(vec![1.0, 2.0]);
+    let zeros = numpy::lax_numpy::zeros(&[2], DType::Float32).unwrap();
     let sum = numpy::add(&values, &zeros).unwrap();
     assert_eq!(numpy::shape(&sum).unwrap(), vec![2]);
 

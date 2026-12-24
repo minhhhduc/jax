@@ -176,7 +176,7 @@ pub fn validate_specs(
         Some(specs) => specs,
         None if error_type == SpecErrorType::Input => {
             return Err(type_error(
-                "shard_map in_specs argument must be a pytree of `jax.sharding.PartitionSpec` instances, but it was None.\nInstead of `in_specs=None`, did you mean `in_specs=P()`, where `P = jax.sharding.PartitionSpec`?",
+                "shard_map in_specs argument must be a rusttree of `jax.sharding.PartitionSpec` instances, but it was None.\nInstead of `in_specs=None`, did you mean `in_specs=P()`, where `P = jax.sharding.PartitionSpec`?",
             ));
         }
         None => {

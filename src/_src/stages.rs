@@ -56,7 +56,7 @@ impl ArgInfo {
 }
 
 /// Build flat stage argument metadata, matching `make_args_info` after the
-/// Rust boundary has already flattened the input pytree.
+/// Rust boundary has already flattened the input RustTree.
 pub fn make_args_info(
     avals: &[crate::_src::core::AbstractValueRef],
     donate_argnums: &[usize],

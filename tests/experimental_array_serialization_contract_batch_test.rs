@@ -1,9 +1,9 @@
-use jax::experimental::array_serialization::pytree_serialization::{
+use jax::experimental::array_serialization::rusttree_serialization::{
     build_save_plan, desc_to_leaf, leaf_to_desc, validate_destination,
     validate_remote_path_length,
 };
-use jax::experimental::array_serialization::pytree_serialization_utils::{
-    deserialize_pytreedef, serialize_pytreedef, PyTreeFuture,
+use jax::experimental::array_serialization::rusttree_serialization_utils::{
+    deserialize_rusttreedef, serialize_rusttreedef, RustTreeFuture,
 };
 use jax::experimental::array_serialization::serialization::{
     checkpoint_key, validate_distributed_state, AsyncManager, BarrierTimeoutError,
@@ -16,20 +16,20 @@ use jax::experimental::array_serialization::tensorstore_impl::{
 use serde_json::json;
 
 #[test]
-fn pytree_descriptor_and_future_contract_round_trip() {
+fn rusttree_descriptor_and_future_contract_round_trip() {
     let tree = json!({"kind": "tuple", "children": 2});
-    let encoded = serialize_pytreedef(&tree, 2).unwrap();
+    let encoded = serialize_rusttreedef(&tree, 2).unwrap();
     assert_eq!(encoded["__jax_leaf_ids"], json!([0, 1]));
-    assert_eq!(deserialize_pytreedef(&encoded).unwrap(), tree);
+    assert_eq!(deserialize_rusttreedef(&encoded).unwrap(), tree);
 
-    let future = PyTreeFuture::ready(Ok(7_u32), Some(json!({"shape": [2]})));
+    let future = RustTreeFuture::ready(Ok(7_u32), Some(json!({"shape": [2]})));
     assert!(future.done());
-    assert_eq!(future.pytree, Some(json!({"shape": [2]})));
+    assert_eq!(future.rusttree, Some(json!({"shape": [2]})));
     assert_eq!(future.result().unwrap(), 7);
 }
 
 #[test]
-fn pytree_save_contract_preserves_descriptions_and_safety_checks() {
+fn rusttree_save_contract_preserves_descriptions_and_safety_checks() {
     let array = json!({"dtype": "float32", "shape": [2, 3]});
     assert_eq!(leaf_to_desc(&array), "Array(float32[2, 3])");
     assert_eq!(desc_to_leaf("Array(float32[2, 3])").unwrap(), array);

@@ -17,7 +17,7 @@ use super::super::core::{
 };
 use super::super::linear_util::{DebugInfo, DebugInfoReplacement, ResultPaths};
 use super::super::source_info_util::{NameStack, SourceInfo};
-use super::super::tree_util::{self, PyTreeAuxValue};
+use super::super::tree_util::{self, RustTreeAuxValue};
 use super::super::util;
 use super::partial_eval::{
     self, BoolOrMask, DceProvider, DynamicJaxprTrace, DynamicJaxprValue,
@@ -86,7 +86,7 @@ pub struct UndefinedPrimal {
 
 impl UndefinedPrimal {
     pub fn new(aval: AbstractValueRef) -> Self {
-        register_undefined_primal_pytree();
+        register_undefined_primal_rusttree();
         Self { aval }
     }
 
@@ -127,9 +127,9 @@ impl fmt::Debug for UndefinedPrimalAuxKey {
     }
 }
 
-fn register_undefined_primal_pytree() {
+fn register_undefined_primal_rusttree() {
     REGISTER_UNDEFINED_PRIMAL_ONCE.call_once(|| {
-        tree_util::register_pytree_node(
+        tree_util::register_rusttree_node(
             std::any::TypeId::of::<UndefinedPrimal>(),
             "UndefinedPrimal",
             Arc::new(|val| {
@@ -140,14 +140,14 @@ fn register_undefined_primal_pytree() {
                     })?;
                 Ok((
                     Vec::new(),
-                    PyTreeAuxValue::new(UndefinedPrimalAuxKey(up.aval.clone())),
+                    RustTreeAuxValue::new(UndefinedPrimalAuxKey(up.aval.clone())),
                 ))
             }),
             Arc::new(|aux, children| {
                 if !children.is_empty() {
                     return Err(SourceError::new(
                         SourceErrorClass::ValueError,
-                        "UndefinedPrimal PyTree node expects zero children",
+                        "UndefinedPrimal RustTree node expects zero children",
                     ));
                 }
                 let key = aux.downcast_ref::<UndefinedPrimalAuxKey>().ok_or_else(|| {
@@ -159,7 +159,7 @@ fn register_undefined_primal_pytree() {
             }),
             None,
         )
-        .expect("pytree registration must be unique");
+        .expect("rusttree registration must be unique");
     });
 }
 

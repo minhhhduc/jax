@@ -15,7 +15,7 @@ use jax::_src::core::{
     JaxprTuple, MemorySpace, SourceError, SourceErrorClass,
 };
 use jax::_src::dtypes::DType;
-use jax::tree_util::{PyTreeTuple, tree_flatten, tree_unflatten};
+use jax::tree_util::{RustTreeTuple, tree_flatten, tree_unflatten};
 use num_bigint::BigInt;
 
 #[derive(Clone)]
@@ -293,7 +293,7 @@ fn zero_from_primal_preserves_nested_source_error_and_macro_parity() {
 }
 
 #[test]
-fn ad_util_primitives_zero_pytree_and_macros_work() {
+fn ad_util_primitives_zero_rusttree_and_macros_work() {
     ensure_test_ad_registrations();
     let provider = TestAdProvider;
 
@@ -324,7 +324,7 @@ fn ad_util_primitives_zero_pytree_and_macros_work() {
         .unwrap();
     assert!(sg_abs.downcast_ref::<JaxprTuple>().is_some());
 
-    // Zero & SymbolicZero + PyTree round-trip + instantiate + macros
+    // Zero & SymbolicZero + RustTree round-trip + instantiate + macros
     let z = p2tz(&x, &provider).unwrap();
     assert_eq!(z.try_repr().unwrap(), "Zero(f32[2])");
     let z_cz = p2cz(&x, &provider).unwrap();
@@ -337,12 +337,12 @@ fn ad_util_primitives_zero_pytree_and_macros_work() {
     let _ = jax::macros::_src::ad_util::p2tz!(&x, &provider).unwrap();
     let _ = jax::macros::_src::ad_util::p2cz!(&x, &provider).unwrap();
 
-    let wrapped: CoreIrValue = Arc::new(PyTreeTuple(vec![Arc::new(z.clone())]));
+    let wrapped: CoreIrValue = Arc::new(RustTreeTuple(vec![Arc::new(z.clone())]));
     let (leaves, td) = tree_flatten(&wrapped, None).unwrap();
     assert!(leaves.is_empty());
     let rebuilt = tree_unflatten(&td, leaves).unwrap();
     let tup = (&*rebuilt as &dyn Any)
-        .downcast_ref::<PyTreeTuple>()
+        .downcast_ref::<RustTreeTuple>()
         .unwrap();
     let rebuilt_z = (&*tup.0[0] as &dyn Any).downcast_ref::<Zero>().unwrap();
     assert!(rebuilt_z.aval.ptr_eq(&z.aval));
@@ -371,8 +371,8 @@ fn ad_util_primitives_zero_pytree_and_macros_work() {
         &HostF32Vec(vec![-1.0, -1.0])
     );
 
-    // zero_from_primal maps over PyTrees
-    let primal_tree: CoreIrValue = Arc::new(PyTreeTuple(vec![Arc::clone(&x), Arc::clone(&y)]));
+    // zero_from_primal maps over RustTrees
+    let primal_tree: CoreIrValue = Arc::new(RustTreeTuple(vec![Arc::clone(&x), Arc::clone(&y)]));
     let sym_tree = zero_from_primal(&primal_tree, true, &provider).unwrap();
     let (sym_leaves, _) = tree_flatten(&sym_tree, None).unwrap();
     assert_eq!(sym_leaves.len(), 2);

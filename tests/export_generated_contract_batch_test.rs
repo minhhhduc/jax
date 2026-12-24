@@ -1,6 +1,6 @@
 use jax::_src::export::serialization_generated::{
     AbstractValueKind, AxisTypeKind, DTypeKind, DisabledSafetyCheckKind, EXPORTED_FIELDS,
-    EXPORTED_FLATBUFFER_FILE_IDENTIFIER, GENERATED_TABLES, MemorySpaceKind, PyTreeDefKind,
+    EXPORTED_FLATBUFFER_FILE_IDENTIFIER, GENERATED_TABLES, MemorySpaceKind, RustTreeDefKind,
     ShardingKind, has_generated_table,
 };
 
@@ -11,7 +11,7 @@ fn generated_export_schema_names_and_discriminants_match_source() {
     for table in GENERATED_TABLES {
         assert!(has_generated_table(table));
     }
-    assert_eq!(PyTreeDefKind::Custom as u8, 5);
+    assert_eq!(RustTreeDefKind::Custom as u8, 5);
     assert_eq!(AbstractValueKind::AbstractToken as u8, 1);
     assert_eq!(DTypeKind::KeyUnsafeRbg as u8, 29);
     assert_eq!(MemorySpaceKind::Any as u8, 3);

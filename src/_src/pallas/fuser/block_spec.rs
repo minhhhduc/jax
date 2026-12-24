@@ -37,7 +37,7 @@ impl ScalarPrefetchHandler {
     pub fn select<T: Clone>(&self, values: &[T]) -> Result<T, CoreIrError> {
         if self.path.len() > 1 {
             return Err(CoreIrError::UnsupportedProvider {
-                operation: "nested scalar-prefetch PyTree selection",
+                operation: "nested scalar-prefetch RustTree selection",
             });
         }
         let index = self.path.first().copied().unwrap_or(0);

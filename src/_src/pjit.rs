@@ -38,7 +38,7 @@ pub fn validate_aval_shardings(
         let name_suffix = if name.is_empty() {
             String::new()
         } else {
-            format!(" with pytree key path {name}")
+            format!(" with rusttree key path {name}")
         };
         sharding.shard_shape(shape).map_err(|error| {
             value_error(format!(

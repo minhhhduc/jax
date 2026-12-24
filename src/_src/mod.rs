@@ -31,6 +31,7 @@ pub mod compiler;
 pub mod compute_on;
 pub mod config;
 pub mod core;
+pub mod core_ops;
 pub mod cute_dsl_jax_kernels;
 pub mod cudnn;
 pub mod custom_api_util;

@@ -69,8 +69,8 @@ macro_rules! tree_util_equality_errors {
 }
 
 #[macro_export]
-macro_rules! tree_util_equality_errors_pytreedef {
-    ($tree1:expr, $tree2:expr $(,)?) => {{ $crate::_src::tree_util::equality_errors_pytreedef($tree1, $tree2) }};
+macro_rules! tree_util_equality_errors_rusttreedef {
+    ($tree1:expr, $tree2:expr $(,)?) => {{ $crate::_src::tree_util::equality_errors_rusttreedef($tree1, $tree2) }};
 }
 
 #[macro_export]
@@ -84,20 +84,20 @@ macro_rules! tree_util_register_dataclass {
     }};
 }
 #[macro_export]
-macro_rules! tree_util_register_pytree_node_class {
-    ($ty:ty, $class:expr $(,)?) => {{ $crate::_src::tree_util::register_pytree_node_class::<$ty>($class) }};
+macro_rules! tree_util_register_rusttree_node_class {
+    ($ty:ty, $class:expr $(,)?) => {{ $crate::_src::tree_util::register_rusttree_node_class::<$ty>($class) }};
 }
 
 #[macro_export]
-macro_rules! tree_util_register_pytree_with_keys_class {
-    ($ty:ty, $class:expr $(,)?) => {{ $crate::_src::tree_util::register_pytree_with_keys_class::<$ty>($class) }};
+macro_rules! tree_util_register_rusttree_with_keys_class {
+    ($ty:ty, $class:expr $(,)?) => {{ $crate::_src::tree_util::register_rusttree_with_keys_class::<$ty>($class) }};
 }
 pub use crate::{
     tree_util_equality_errors as equality_errors,
-    tree_util_equality_errors_pytreedef as equality_errors_pytreedef, tree_util_keystr as keystr,
-    tree_util_register_dataclass as register_dataclass,
-    tree_util_register_pytree_node_class as register_pytree_node_class,
-    tree_util_register_pytree_with_keys_class as register_pytree_with_keys_class,
+    tree_util_equality_errors_rusttreedef as equality_errors_rusttreedef,
+    tree_util_keystr as keystr, tree_util_register_dataclass as register_dataclass,
+    tree_util_register_rusttree_node_class as register_rusttree_node_class,
+    tree_util_register_rusttree_with_keys_class as register_rusttree_with_keys_class,
     tree_util_tree_broadcast as tree_broadcast, tree_util_tree_flatten as tree_flatten,
     tree_util_tree_leaves as tree_leaves, tree_util_tree_map as tree_map,
     tree_util_tree_structure as tree_structure, tree_util_tree_transpose as tree_transpose,

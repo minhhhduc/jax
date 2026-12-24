@@ -6,7 +6,7 @@ fn docs_runtime_fences_contract_covers_all_selected_roots() {
     assert!(contract.readme_transformations && contract.autodidax && contract.debugging);
     assert!(contract.device_memory_profiling && contract.higher_order && contract.migrate_pmap);
     assert!(contract.multi_process && contract.persistent_cache && contract.profiling);
-    assert!(contract.pytrees && contract.thunky && contract.xla_flags);
+    assert!(contract.rusttrees && contract.thunky && contract.xla_flags);
     assert_eq!(docs::DOCS_RUNTIME_FENCES.len(), 12);
     assert!(docs::docs_runtime_exported("jax.experimental.thunky.jit"));
     assert!(docs::docs_runtime_exported("jax.distributed.initialize"));

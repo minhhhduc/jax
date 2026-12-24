@@ -243,13 +243,83 @@ impl Array {
         Ok(())
     }
 
-    /// Return the [`AbstractValueRef`] (`ShapedArray`) describing this array.
-    pub fn aval(&self) -> AbstractValueRef {
-        AbstractValueRef::new(ShapedArray::new(
+    /// Return the [`ShapedArray`] describing this array's shape and dtype.
+    pub fn shaped_array(&self) -> ShapedArray {
+        ShapedArray::new(
             self.shape.iter().map(|&d| BigInt::from(d)).collect(),
             self.dtype,
             false,
-        ))
+        )
+    }
+
+    /// Return the [`AbstractValueRef`] (`ShapedArray`) describing this array.
+    pub fn aval(&self) -> AbstractValueRef {
+        AbstractValueRef::new(self.shaped_array())
+    }
+
+    /// Materialize this array on the host as a [`HostArray`].
+    ///
+    /// For eligible CPU PJRT buffers with default row-major layout, reads
+    /// directly through [`PjrtBuffer::cpu_zero_copy_view`] before falling back
+    /// to [`crate::_src::dispatch::device_to_host`].
+    pub fn to_host(&self) -> Result<HostArray, CoreIrError> {
+        match &self.storage {
+            ArrayStorage::Host(host) => Ok(host.clone()),
+            ArrayStorage::Device(buffer) => {
+                if let Ok(Some(view)) = buffer.cpu_zero_copy_view() {
+                    let host = crate::_src::dispatch::bytes_to_host(
+                        view.as_bytes(),
+                        self.shape.clone(),
+                        self.dtype,
+                    )?;
+                    let _ = view.release();
+                    return Ok(host);
+                }
+                crate::_src::dispatch::device_to_host(self)
+            }
+        }
+    }
+
+    /// Copy `Float32` array contents into a flat `Vec<f32>`.
+    ///
+    /// Uses [`PjrtBuffer::cpu_zero_copy_view`] directly on eligible CPU
+    /// buffers, falling back to [`crate::_src::dispatch::device_to_host`].
+    pub fn as_f32_vec(&self) -> Result<Vec<f32>, CoreIrError> {
+        if self.dtype != DType::Float32 {
+            return Err(value_error(format!(
+                "as_f32_vec requires Float32 array, got {}",
+                self.dtype
+            )));
+        }
+        match &self.storage {
+            ArrayStorage::Host(host) => match host.storage() {
+                crate::_src::host_array::HostStorage::F32(values) => Ok(values.clone()),
+                _ => Err(value_error("host array storage mismatch for Float32")),
+            },
+            ArrayStorage::Device(buffer) => {
+                if let Ok(Some(view)) = buffer.cpu_zero_copy_view() {
+                    let bytes = view.as_bytes();
+                    let expected = self
+                        .size()
+                        .checked_mul(4)
+                        .ok_or_else(|| value_error("array byte size overflow"))?;
+                    if bytes.len() == expected {
+                        let out = bytes
+                            .chunks_exact(4)
+                            .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+                            .collect();
+                        let _ = view.release();
+                        return Ok(out);
+                    }
+                    let _ = view.release();
+                }
+                let host = crate::_src::dispatch::device_to_host(self)?;
+                match host.storage() {
+                    crate::_src::host_array::HostStorage::F32(values) => Ok(values.clone()),
+                    _ => Err(value_error("device_get storage mismatch for Float32")),
+                }
+            }
+        }
     }
 
     /// Return a reference to the backing [`HostArray`] if host-backed.

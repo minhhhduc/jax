@@ -16,7 +16,7 @@ use jax::_src::host_array::HostArray;
 use jax::_src::lax::eval::{HostArrayEvalProvider, value_as_host_array};
 use jax::_src::lax::eval_jaxpr::eval_jaxpr_p;
 use jax::_src::source_info_util::new_source_info;
-use jax::_src::tree_util::PyTreeTuple;
+use jax::_src::tree_util::RustTreeTuple;
 
 struct EmptyCtxProvider;
 
@@ -60,7 +60,7 @@ fn params(entries: Vec<(&str, CoreIrValue)>) -> JaxprParams {
 }
 
 fn tuple_value(values: &[i64]) -> CoreIrValue {
-    Arc::new(PyTreeTuple(
+    Arc::new(RustTreeTuple(
         values
             .iter()
             .map(|value| Arc::new(BigInt::from(*value)) as CoreIrValue)
@@ -371,7 +371,7 @@ fn conversions_and_shape_primitives_execute() {
                     ("new_sizes", tuple_value(&[1, 2])),
                     (
                         "dimensions",
-                        Arc::new(jax::_src::tree_util::PyTreeNone) as CoreIrValue,
+                        Arc::new(jax::_src::tree_util::RustTreeNone) as CoreIrValue,
                     ),
                 ]),
                 Effects::new(),

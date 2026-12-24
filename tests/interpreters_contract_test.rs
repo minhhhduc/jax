@@ -29,7 +29,7 @@ fn pxla_contracts_validate_before_native_handoff() {
 
 #[test]
 fn pxla_deprecations_keep_source_names_and_messages() {
-    let mut lookup = pxla::deprecation_lookup();
+    let lookup = pxla::deprecation_lookup();
     assert!(!lookup.is_accelerated("MeshComputation").unwrap());
     let value = lookup.get("MeshComputation").unwrap();
     assert_eq!(*value, "MeshComputation");

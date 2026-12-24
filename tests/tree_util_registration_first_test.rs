@@ -3,29 +3,29 @@ use std::sync::Arc;
 use jax::_src::core::{SourceError, SourceErrorClass};
 use jax::_src::custom_api_util::ClassToken;
 use jax::tree_util::{
-    GetAttrKey, KeyEntry, PyTreeAuxValue, PyTreeDataclass, PyTreeDataclassFieldValue,
-    PyTreeRegistry, PyTreeValue, RegistryConfig, default_registry, flatten_one_level_with_keys,
+    GetAttrKey, KeyEntry, RustTreeAuxValue, RustTreeDataclass, RustTreeDataclassFieldValue,
+    RustTreeRegistry, RustTreeValue, RegistryConfig, default_registry, flatten_one_level_with_keys,
     register_dataclass, register_dataclass_with_registry, tree_flatten, tree_flatten_with_path,
 };
-use jax::tree_util::{PyTreeNodeClass, flatten_one_level, register_pytree_node_class};
+use jax::tree_util::{RustTreeNodeClass, flatten_one_level, register_rusttree_node_class};
 
-fn value<T: Send + Sync + 'static>(value: T) -> PyTreeValue {
+fn value<T: Send + Sync + 'static>(value: T) -> RustTreeValue {
     Arc::new(value)
 }
 
-#[jax::_src::tree_util::register_pytree_node_class]
+#[jax::_src::tree_util::register_rusttree_node_class]
 struct EarlyAttributed(i32);
 
-impl PyTreeNodeClass for EarlyAttributed {
+impl RustTreeNodeClass for EarlyAttributed {
     fn tree_flatten(
         &self,
-    ) -> Result<(Vec<PyTreeValue>, jax::tree_util::PyTreeAuxValue), SourceError> {
-        Ok((vec![value(self.0)], jax::tree_util::PyTreeAuxValue::none()))
+    ) -> Result<(Vec<RustTreeValue>, jax::tree_util::RustTreeAuxValue), SourceError> {
+        Ok((vec![value(self.0)], jax::tree_util::RustTreeAuxValue::none()))
     }
 
     fn tree_unflatten(
-        _aux_data: &jax::tree_util::PyTreeAuxValue,
-        children: Vec<PyTreeValue>,
+        _aux_data: &jax::tree_util::RustTreeAuxValue,
+        children: Vec<RustTreeValue>,
     ) -> Result<Self, SourceError> {
         let child = children
             .first()
@@ -40,16 +40,16 @@ impl PyTreeNodeClass for EarlyAttributed {
 
 #[jax::_src::core::dataclass(init = preserve, eq = none)]
 struct EarlyAttributedDataclass {
-    value: PyTreeValue,
+    value: RustTreeValue,
     #[dataclass(static_field)]
     tag: i32,
 }
 
-impl PyTreeDataclass for EarlyAttributedDataclass {
-    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+impl RustTreeDataclass for EarlyAttributedDataclass {
+    fn dataclass_get_field(&self, name: &str) -> Result<RustTreeDataclassFieldValue, SourceError> {
         match name {
-            "value" => Ok(PyTreeDataclassFieldValue::Data(Arc::clone(&self.value))),
-            "tag" => Ok(PyTreeDataclassFieldValue::Meta(PyTreeAuxValue::new(
+            "value" => Ok(RustTreeDataclassFieldValue::Data(Arc::clone(&self.value))),
+            "tag" => Ok(RustTreeDataclassFieldValue::Meta(RustTreeAuxValue::new(
                 self.tag,
             ))),
             _ => Err(SourceError::new(
@@ -60,16 +60,16 @@ impl PyTreeDataclass for EarlyAttributedDataclass {
     }
 
     fn dataclass_construct(
-        fields: Vec<(String, PyTreeDataclassFieldValue)>,
+        fields: Vec<(String, RustTreeDataclassFieldValue)>,
     ) -> Result<Self, SourceError> {
         let tag = match fields.first() {
-            Some((name, PyTreeDataclassFieldValue::Meta(value))) if name == "tag" => *value
+            Some((name, RustTreeDataclassFieldValue::Meta(value))) if name == "tag" => *value
                 .downcast_ref::<i32>()
                 .ok_or_else(|| SourceError::new(SourceErrorClass::TypeError, "tag type"))?,
             _ => return Err(SourceError::new(SourceErrorClass::TypeError, "tag field")),
         };
         let value = match fields.get(1) {
-            Some((name, PyTreeDataclassFieldValue::Data(value))) if name == "value" => {
+            Some((name, RustTreeDataclassFieldValue::Data(value))) if name == "value" => {
                 Arc::clone(value)
             }
             _ => return Err(SourceError::new(SourceErrorClass::TypeError, "value field")),
@@ -81,16 +81,16 @@ impl PyTreeDataclass for EarlyAttributedDataclass {
 #[jax::_src::tree_util::register_dataclass]
 #[jax::_src::core::dataclass(init = preserve, eq = none)]
 struct StackedDataclass {
-    value: PyTreeValue,
+    value: RustTreeValue,
     #[dataclass(static_field)]
     tag: i32,
 }
 
-impl PyTreeDataclass for StackedDataclass {
-    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+impl RustTreeDataclass for StackedDataclass {
+    fn dataclass_get_field(&self, name: &str) -> Result<RustTreeDataclassFieldValue, SourceError> {
         match name {
-            "value" => Ok(PyTreeDataclassFieldValue::Data(Arc::clone(&self.value))),
-            "tag" => Ok(PyTreeDataclassFieldValue::Meta(PyTreeAuxValue::new(
+            "value" => Ok(RustTreeDataclassFieldValue::Data(Arc::clone(&self.value))),
+            "tag" => Ok(RustTreeDataclassFieldValue::Meta(RustTreeAuxValue::new(
                 self.tag,
             ))),
             _ => Err(SourceError::new(
@@ -101,16 +101,16 @@ impl PyTreeDataclass for StackedDataclass {
     }
 
     fn dataclass_construct(
-        fields: Vec<(String, PyTreeDataclassFieldValue)>,
+        fields: Vec<(String, RustTreeDataclassFieldValue)>,
     ) -> Result<Self, SourceError> {
         let tag = match fields.first() {
-            Some((name, PyTreeDataclassFieldValue::Meta(value))) if name == "tag" => *value
+            Some((name, RustTreeDataclassFieldValue::Meta(value))) if name == "tag" => *value
                 .downcast_ref::<i32>()
                 .ok_or_else(|| SourceError::new(SourceErrorClass::TypeError, "tag type"))?,
             _ => return Err(SourceError::new(SourceErrorClass::TypeError, "tag field")),
         };
         let value = match fields.get(1) {
-            Some((name, PyTreeDataclassFieldValue::Data(value))) if name == "value" => {
+            Some((name, RustTreeDataclassFieldValue::Data(value))) if name == "value" => {
                 Arc::clone(value)
             }
             _ => return Err(SourceError::new(SourceErrorClass::TypeError, "value field")),
@@ -121,15 +121,15 @@ impl PyTreeDataclass for StackedDataclass {
 
 #[jax::_src::core::dataclass(init = preserve, eq = none)]
 struct LaterGetterDataclass {
-    first: PyTreeValue,
+    first: RustTreeValue,
     #[allow(dead_code)]
-    later: PyTreeValue,
+    later: RustTreeValue,
 }
 
-impl PyTreeDataclass for LaterGetterDataclass {
-    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+impl RustTreeDataclass for LaterGetterDataclass {
+    fn dataclass_get_field(&self, name: &str) -> Result<RustTreeDataclassFieldValue, SourceError> {
         match name {
-            "first" => Ok(PyTreeDataclassFieldValue::Data(Arc::clone(&self.first))),
+            "first" => Ok(RustTreeDataclassFieldValue::Data(Arc::clone(&self.first))),
             "later" => Err(SourceError::new(
                 SourceErrorClass::AttributeError,
                 "later getter failed",
@@ -142,7 +142,7 @@ impl PyTreeDataclass for LaterGetterDataclass {
     }
 
     fn dataclass_construct(
-        _fields: Vec<(String, PyTreeDataclassFieldValue)>,
+        _fields: Vec<(String, RustTreeDataclassFieldValue)>,
     ) -> Result<Self, SourceError> {
         Err(SourceError::new(
             SourceErrorClass::TypeError,
@@ -153,16 +153,16 @@ impl PyTreeDataclass for LaterGetterDataclass {
 
 #[jax::_src::core::dataclass(init = preserve, eq = none)]
 struct SelectiveDataclass {
-    value: PyTreeValue,
+    value: RustTreeValue,
     #[dataclass(static_field)]
     tag: i32,
 }
 
-impl PyTreeDataclass for SelectiveDataclass {
-    fn dataclass_get_field(&self, name: &str) -> Result<PyTreeDataclassFieldValue, SourceError> {
+impl RustTreeDataclass for SelectiveDataclass {
+    fn dataclass_get_field(&self, name: &str) -> Result<RustTreeDataclassFieldValue, SourceError> {
         match name {
-            "value" => Ok(PyTreeDataclassFieldValue::Data(Arc::clone(&self.value))),
-            "tag" => Ok(PyTreeDataclassFieldValue::Meta(PyTreeAuxValue::new(
+            "value" => Ok(RustTreeDataclassFieldValue::Data(Arc::clone(&self.value))),
+            "tag" => Ok(RustTreeDataclassFieldValue::Meta(RustTreeAuxValue::new(
                 self.tag,
             ))),
             _ => Err(SourceError::new(
@@ -173,7 +173,7 @@ impl PyTreeDataclass for SelectiveDataclass {
     }
 
     fn dataclass_construct(
-        _fields: Vec<(String, PyTreeDataclassFieldValue)>,
+        _fields: Vec<(String, RustTreeDataclassFieldValue)>,
     ) -> Result<Self, SourceError> {
         Err(SourceError::new(
             SourceErrorClass::TypeError,
@@ -184,7 +184,7 @@ impl PyTreeDataclass for SelectiveDataclass {
 
 #[test]
 fn dataclass_explicit_registry_is_selective() {
-    let registry = PyTreeRegistry::new(RegistryConfig::default());
+    let registry = RustTreeRegistry::new(RegistryConfig::default());
     register_dataclass_with_registry::<SelectiveDataclass>(
         &registry,
         ClassToken::native::<SelectiveDataclass>(),
@@ -193,7 +193,7 @@ fn dataclass_explicit_registry_is_selective() {
         &[],
     )
     .unwrap();
-    let macro_registry = PyTreeRegistry::new(RegistryConfig::default());
+    let macro_registry = RustTreeRegistry::new(RegistryConfig::default());
     jax::macros::_src::tree_util::register_dataclass!(
         SelectiveDataclass,
         ClassToken::native::<SelectiveDataclass>(),
@@ -240,7 +240,7 @@ fn manual_dataclass_registration_consumes_attribute_metadata_first() {
     assert!(
         duplicate
             .message
-            .contains("Duplicate custom dataclass PyTreeDef")
+            .contains("Duplicate custom dataclass RustTreeDef")
     );
     let flattened = flatten_one_level(&value(EarlyAttributedDataclass {
         value: value(3_i32),
@@ -286,7 +286,7 @@ fn stacked_dataclass_registration_uses_generated_metadata_inventory() {
     assert_eq!(
         flattened
             .1
-            .downcast_ref::<jax::tree_util::PyTreeDataclassAux>()
+            .downcast_ref::<jax::tree_util::RustTreeDataclassAux>()
             .unwrap()
             .meta
             .len(),
@@ -297,12 +297,12 @@ fn stacked_dataclass_registration_uses_generated_metadata_inventory() {
 #[test]
 fn manual_registration_sees_attribute_before_first_flatten() {
     let token = ClassToken::native::<EarlyAttributed>();
-    let duplicate = register_pytree_node_class::<EarlyAttributed>(token).unwrap_err();
+    let duplicate = register_rusttree_node_class::<EarlyAttributed>(token).unwrap_err();
     assert_eq!(duplicate.class, SourceErrorClass::ValueError);
     assert!(
         duplicate
             .message
-            .contains("Duplicate custom PyTreeDef type registration")
+            .contains("Duplicate custom RustTreeDef type registration")
     );
 
     let flattened = flatten_one_level(&value(EarlyAttributed(3))).unwrap();

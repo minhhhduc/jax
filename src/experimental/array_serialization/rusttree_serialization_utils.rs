@@ -1,4 +1,4 @@
-//! Python-free PyTree serialization descriptors.
+//! Python-free RustTree serialization descriptors.
 
 use serde_json::{json, Value};
 
@@ -7,18 +7,18 @@ pub use super::SerializationMetadata;
 pub const TREE_REPR_KEY: &str = "__jax_pytreedef_repr";
 pub const LEAF_IDS_KEY: &str = "__jax_leaf_ids";
 pub const NOT_REGISTERED_MESSAGE: &str =
-    "  * If you want to register a custom leaf, register it via `register_pytree_leaf_serialization` first.\n  * If you want to register a custom node, register is via `register_pytree_node_serialization`";
+    "  * If you want to register a custom leaf, register it via `register_rusttree_leaf_serialization` first.\n  * If you want to register a custom node, register it via `register_rusttree_node_serialization`";
 
-/// A ready future with the same observable contract as JAX's PyTreeFuture.
+/// A ready future with the same observable contract as upstream JAX's `PyTreeFuture`.
 #[derive(Debug)]
-pub struct PyTreeFuture<T> {
+pub struct RustTreeFuture<T> {
     result: Option<Result<T, String>>,
-    pub pytree: Option<Value>,
+    pub rusttree: Option<Value>,
 }
 
-impl<T> PyTreeFuture<T> {
-    pub fn ready(result: Result<T, String>, pytree: Option<Value>) -> Self {
-        Self { result: Some(result), pytree }
+impl<T> RustTreeFuture<T> {
+    pub fn ready(result: Result<T, String>, rusttree: Option<Value>) -> Self {
+        Self { result: Some(result), rusttree }
     }
 
     pub fn done(&self) -> bool {
@@ -28,13 +28,13 @@ impl<T> PyTreeFuture<T> {
     pub fn result(mut self) -> Result<T, String> {
         self.result
             .take()
-            .expect("PyTreeFuture result was already consumed")
+            .expect("RustTreeFuture result was already consumed")
     }
 }
 
-/// Encode a Rust PyTree descriptor into the stable JSON envelope used by the
+/// Encode a RustTree descriptor into the stable JSON envelope used by the
 /// array-serialization frontend. Native flatbuffer handling remains downstream.
-pub fn serialize_pytreedef(node: &Value, leaf_count: usize) -> Result<Value, String> {
+pub fn serialize_rusttreedef(node: &Value, leaf_count: usize) -> Result<Value, String> {
     let encoded = serde_json::to_string(node).map_err(|error| error.to_string())?;
     Ok(json!({
         TREE_REPR_KEY: encoded,
@@ -42,7 +42,7 @@ pub fn serialize_pytreedef(node: &Value, leaf_count: usize) -> Result<Value, Str
     }))
 }
 
-pub fn deserialize_pytreedef(representation: &Value) -> Result<Value, String> {
+pub fn deserialize_rusttreedef(representation: &Value) -> Result<Value, String> {
     let encoded = representation
         .get(TREE_REPR_KEY)
         .and_then(Value::as_str)

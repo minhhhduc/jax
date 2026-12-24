@@ -8,7 +8,7 @@ use crate::_src::core::CoreIrError;
 /// Names exported by the baseline `jax.custom_derivatives` facade.
 pub const CUSTOM_DERIVATIVES_PUBLIC_EXPORTS: &[&str] = &[
     "_sum_tangents",
-    "_zeros_like_pytree",
+    "_zeros_like_rusttree",
     "closure_convert",
     "custom_gradient",
     "custom_jvp",

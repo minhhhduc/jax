@@ -12,7 +12,7 @@ use jax::_src::linear_util::{
     DebugInfo, ResultPaths, TransformGenerator, WrappedCallable, WrappedFunCache, annotate,
     transformation, transformation_with_aux, transformation_with_aux2, transformation2, wrap_init,
 };
-use jax::_src::tree_util::PyTreeAuxValue;
+use jax::_src::tree_util::RustTreeAuxValue;
 
 #[derive(Clone)]
 struct DummyAval;
@@ -47,7 +47,7 @@ fn wrapped_fun_stacking_aux_stores_cache_and_equality_work() {
     let mut params = IndexMap::new();
     params.insert(
         "bias".to_owned(),
-        (Arc::new(10_i32) as CoreIrValue, PyTreeAuxValue::new(10_i32)),
+        (Arc::new(10_i32) as CoreIrValue, RustTreeAuxValue::new(10_i32)),
     );
     let dbg = DebugInfo::new(
         "jit",
@@ -91,7 +91,7 @@ fn wrapped_fun_stacking_aux_stores_cache_and_equality_work() {
         "add_offset",
         Arc::clone(&gen_aux),
         &wf1,
-        vec![PyTreeAuxValue::new(3_i32)],
+        vec![RustTreeAuxValue::new(3_i32)],
         false,
         true,
     );
@@ -113,8 +113,8 @@ fn wrapped_fun_stacking_aux_stores_cache_and_equality_work() {
     let ans1 = cache
         .call_cached(
             &annotated,
-            vec![PyTreeAuxValue::new("shape")],
-            PyTreeAuxValue::none(),
+            vec![RustTreeAuxValue::new("shape")],
+            RustTreeAuxValue::none(),
             |f| f.call_wrapped(&[Arc::new(5_i32)], &IndexMap::new()),
         )
         .unwrap();
@@ -133,7 +133,7 @@ fn wrapped_fun_stacking_aux_stores_cache_and_equality_work() {
         "add_offset",
         gen_aux,
         &wf1,
-        vec![PyTreeAuxValue::new(3_i32)],
+        vec![RustTreeAuxValue::new(3_i32)],
         false,
         true,
     );
@@ -142,7 +142,7 @@ fn wrapped_fun_stacking_aux_stores_cache_and_equality_work() {
         "add_offset",
         Arc::new(|_, _, _, _, _| unreachable!()),
         &wf1,
-        vec![PyTreeAuxValue::new(3_i32)],
+        vec![RustTreeAuxValue::new(3_i32)],
         false,
         true,
     );
@@ -154,8 +154,8 @@ fn wrapped_fun_stacking_aux_stores_cache_and_equality_work() {
     let ans2 = cache
         .call_cached(
             &annotated2,
-            vec![PyTreeAuxValue::new("shape")],
-            PyTreeAuxValue::none(),
+            vec![RustTreeAuxValue::new("shape")],
+            RustTreeAuxValue::none(),
             |_| unreachable!("cache hit must not call compute"),
         )
         .unwrap();

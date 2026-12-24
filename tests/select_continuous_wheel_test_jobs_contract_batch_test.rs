@@ -1,4 +1,5 @@
 #[path = "../ci/select_continuous_wheel_test_jobs.rs"]
+#[allow(dead_code)]
 mod selector;
 
 #[test]

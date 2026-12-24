@@ -5,6 +5,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[path = "../src/version.rs"]
+#[allow(dead_code)]
 mod version;
 
 use version::{

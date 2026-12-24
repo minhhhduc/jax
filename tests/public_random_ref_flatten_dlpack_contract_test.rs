@@ -30,14 +30,14 @@ fn ref_facade_exposes_source_names_and_aval_type() {
 
 #[test]
 fn flatten_and_dlpack_facades_keep_explicit_boundaries() {
-    assert!(flatten_util::has_flatten_util_export("ravel_pytree"));
+    assert!(flatten_util::has_flatten_util_export("ravel_rusttree"));
     assert!(dlpack::has_dlpack_export("from_dlpack"));
     assert!(dlpack::has_dlpack_export("is_supported_dtype"));
     assert!(dlpack::is_supported_dtype(DType::Float32));
     assert!(matches!(
-        flatten_util::native_boundary("ravel_pytree"),
+        flatten_util::native_boundary("ravel_rusttree"),
         CoreIrError::UnsupportedProvider {
-            operation: "ravel_pytree"
+            operation: "ravel_rusttree"
         }
     ));
 }

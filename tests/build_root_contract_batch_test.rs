@@ -1,10 +1,14 @@
 #[path = "../build/build.rs"]
+#[allow(dead_code)]
 mod build;
 #[path = "../build/check_copyright.rs"]
+#[allow(dead_code)]
 mod check_copyright;
 #[path = "../build/portserver.rs"]
+#[allow(dead_code)]
 mod portserver;
 #[path = "../build/update_requirements_uv.rs"]
+#[allow(dead_code)]
 mod update_requirements_uv;
 
 #[test]

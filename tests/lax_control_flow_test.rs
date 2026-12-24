@@ -153,7 +153,7 @@ fn control_flow_runs_inside_a_larger_jaxpr() {
         false,
     )));
     let out = Var::new(aval(DType::Float32));
-    let branches_value: CoreIrValue = Arc::new(jax::_src::tree_util::PyTreeList(
+    let branches_value: CoreIrValue = Arc::new(jax::_src::tree_util::RustTreeList(
         branches
             .iter()
             .map(|jaxpr| Arc::new(jaxpr.clone()) as CoreIrValue)

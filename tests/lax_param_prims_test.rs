@@ -14,7 +14,7 @@ use jax::_src::lax::lax::{
     reshape_abstract_eval, reshape_p, rev_abstract_eval, rev_p, transpose_abstract_eval,
     transpose_p,
 };
-use jax::_src::tree_util::PyTreeTuple;
+use jax::_src::tree_util::RustTreeTuple;
 
 fn dims(values: &[i64]) -> Vec<BigInt> {
     values.iter().map(|value| BigInt::from(*value)).collect()
@@ -41,7 +41,7 @@ fn bool_param(flag: bool) -> CoreIrValue {
 }
 
 fn ints_param(values: &[i64]) -> CoreIrValue {
-    Arc::new(PyTreeTuple(
+    Arc::new(RustTreeTuple(
         values
             .iter()
             .map(|value| Arc::new(BigInt::from(*value)) as CoreIrValue)

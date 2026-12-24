@@ -5,7 +5,7 @@ use std::path::Path;
 use common::compile_fixtures::{build_library, compile_fixture};
 
 #[test]
-fn generic_pytree_attribute_emits_concrete_type_diagnostic() {
+fn generic_rusttree_attribute_emits_concrete_type_diagnostic() {
     let manifest_dir = Path::new(env!("CARGO_MANIFEST_DIR"));
     let build = build_library(manifest_dir, None);
     compile_fixture(

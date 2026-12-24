@@ -1,6 +1,8 @@
 #[path = "../build/tools/command.rs"]
+#[allow(dead_code)]
 mod command;
 #[path = "../build/tools/utils.rs"]
+#[allow(dead_code)]
 mod utils;
 
 use std::fs;

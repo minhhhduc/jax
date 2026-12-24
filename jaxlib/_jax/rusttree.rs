@@ -1,7 +1,7 @@
-//! Rust contract for the generated `jaxlib._jax.pytree` declarations.
+//! Rust RustTree contract corresponding to upstream `jaxlib._jax.pytree`.
 //!
-//! The native implementation remains the upstream C++ PyTree engine. This
-//! module keeps the public descriptor/key contract available to Rust callers.
+//! Preserves the upstream C++ PyTree engine files unchanged while providing
+//! the public descriptor/key contract to Rust callers under `RustTree` naming.
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -10,13 +10,13 @@ use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::mlir::NativeBoundaryError;
 
-pub type PyTreeResult<T> = Result<T, NativeBoundaryError>;
+pub type RustTreeResult<T> = Result<T, NativeBoundaryError>;
 
 #[allow(non_upper_case_globals)]
 pub const version: u32 = 0;
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum PyTreeValue {
+pub enum RustTreeValue {
     None,
     Leaf(String),
     Tuple(Vec<Self>),
@@ -29,7 +29,7 @@ pub enum PyTreeValue {
     },
 }
 
-impl PyTreeValue {
+impl RustTreeValue {
     pub fn leaf(value: impl Into<String>) -> Self {
         Self::Leaf(value.into())
     }
@@ -63,26 +63,26 @@ struct RegistryState {
 }
 
 #[derive(Clone)]
-pub struct PyTreeRegistry(Arc<RegistryState>);
+pub struct RustTreeRegistry(Arc<RegistryState>);
 
-impl PartialEq for PyTreeRegistry {
+impl PartialEq for RustTreeRegistry {
     fn eq(&self, other: &Self) -> bool {
         Arc::ptr_eq(&self.0, &other.0)
     }
 }
 
-impl Eq for PyTreeRegistry {}
+impl Eq for RustTreeRegistry {}
 
-impl fmt::Debug for PyTreeRegistry {
+impl fmt::Debug for RustTreeRegistry {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
-            .debug_struct("PyTreeRegistry")
+            .debug_struct("RustTreeRegistry")
             .field("config", &self.0.config)
             .finish()
     }
 }
 
-impl PyTreeRegistry {
+impl RustTreeRegistry {
     pub fn new(config: RegistryConfig) -> Self {
         Self(Arc::new(RegistryState {
             config,
@@ -94,13 +94,13 @@ impl PyTreeRegistry {
         self.0.config
     }
 
-    pub fn register_node(&self, type_name: impl Into<String>, arity: usize) -> PyTreeResult<()> {
+    pub fn register_node(&self, type_name: impl Into<String>, arity: usize) -> RustTreeResult<()> {
         let type_name = type_name.into();
         let mut types = self.0.custom_types.write().unwrap();
         if types.insert(type_name.clone(), arity).is_some() {
             return Err(NativeBoundaryError::invalid(
-                "jaxlib._jax.pytree.register_node",
-                format!("Duplicate custom PyTreeDef type registration for {type_name}"),
+                "jaxlib._jax.rusttree.register_node",
+                format!("Duplicate custom RustTreeDef type registration for {type_name}"),
             ));
         }
         Ok(())
@@ -111,41 +111,41 @@ impl PyTreeRegistry {
         type_name: impl Into<String>,
         data_fields: &[String],
         meta_fields: &[String],
-    ) -> PyTreeResult<()> {
+    ) -> RustTreeResult<()> {
         self.register_node(type_name, data_fields.len() + meta_fields.len())
     }
 
-    pub fn is_node(&self, value: &PyTreeValue) -> bool {
+    pub fn is_node(&self, value: &RustTreeValue) -> bool {
         match value {
-            PyTreeValue::None => self.0.config.enable_none,
-            PyTreeValue::Tuple(_) => self.0.config.enable_tuple,
-            PyTreeValue::List(_) => self.0.config.enable_list,
-            PyTreeValue::Dict(_) => self.0.config.enable_dict,
-            PyTreeValue::Custom { type_name, .. } => {
+            RustTreeValue::None => self.0.config.enable_none,
+            RustTreeValue::Tuple(_) => self.0.config.enable_tuple,
+            RustTreeValue::List(_) => self.0.config.enable_list,
+            RustTreeValue::Dict(_) => self.0.config.enable_dict,
+            RustTreeValue::Custom { type_name, .. } => {
                 self.0.custom_types.read().unwrap().contains_key(type_name)
             }
-            PyTreeValue::Leaf(_) => false,
+            RustTreeValue::Leaf(_) => false,
         }
     }
 
     pub fn flatten(
         &self,
-        tree: &PyTreeValue,
-        leaf_predicate: Option<&dyn Fn(&PyTreeValue) -> bool>,
-    ) -> PyTreeResult<(Vec<PyTreeValue>, PyTreeDef)> {
+        tree: &RustTreeValue,
+        leaf_predicate: Option<&dyn Fn(&RustTreeValue) -> bool>,
+    ) -> RustTreeResult<(Vec<RustTreeValue>, RustTreeDef)> {
         let mut leaves = Vec::new();
         let mut nodes = Vec::new();
         self.flatten_inner(tree, leaf_predicate, &mut leaves, &mut nodes)?;
-        Ok((leaves, PyTreeDef::new(nodes, self.clone())))
+        Ok((leaves, RustTreeDef::new(nodes, self.clone())))
     }
 
     fn flatten_inner(
         &self,
-        tree: &PyTreeValue,
-        leaf_predicate: Option<&dyn Fn(&PyTreeValue) -> bool>,
-        leaves: &mut Vec<PyTreeValue>,
+        tree: &RustTreeValue,
+        leaf_predicate: Option<&dyn Fn(&RustTreeValue) -> bool>,
+        leaves: &mut Vec<RustTreeValue>,
         nodes: &mut Vec<Node>,
-    ) -> PyTreeResult<()> {
+    ) -> RustTreeResult<()> {
         if leaf_predicate.is_some_and(|predicate| predicate(tree)) || !self.is_node(tree) {
             leaves.push(tree.clone());
             nodes.push(Node::leaf());
@@ -154,24 +154,24 @@ impl PyTreeRegistry {
         let start_nodes = nodes.len();
         let start_leaves = leaves.len();
         let (kind, children, aux_data) = match tree {
-            PyTreeValue::None => (PyTreeNodeKind::None, Vec::new(), None),
-            PyTreeValue::Tuple(children) => (PyTreeNodeKind::Tuple, children.clone(), None),
-            PyTreeValue::List(children) => (PyTreeNodeKind::List, children.clone(), None),
-            PyTreeValue::Dict(values) => (
-                PyTreeNodeKind::Dict,
+            RustTreeValue::None => (RustTreeNodeKind::None, Vec::new(), None),
+            RustTreeValue::Tuple(children) => (RustTreeNodeKind::Tuple, children.clone(), None),
+            RustTreeValue::List(children) => (RustTreeNodeKind::List, children.clone(), None),
+            RustTreeValue::Dict(values) => (
+                RustTreeNodeKind::Dict,
                 values.values().cloned().collect(),
                 Some(values.keys().cloned().collect()),
             ),
-            PyTreeValue::Custom {
+            RustTreeValue::Custom {
                 type_name,
                 children,
                 aux_data,
             } => (
-                PyTreeNodeKind::Custom(type_name.clone()),
+                RustTreeNodeKind::Custom(type_name.clone()),
                 children.clone(),
                 Some(vec![aux_data.clone()]),
             ),
-            PyTreeValue::Leaf(_) => unreachable!("leaf handled above"),
+            RustTreeValue::Leaf(_) => unreachable!("leaf handled above"),
         };
         for child in &children {
             self.flatten_inner(child, leaf_predicate, leaves, nodes)?;
@@ -188,64 +188,64 @@ impl PyTreeRegistry {
 
     pub fn flatten_one_level(
         &self,
-        tree: &PyTreeValue,
-    ) -> PyTreeResult<Option<(Vec<PyTreeValue>, Option<Vec<String>>)>> {
+        tree: &RustTreeValue,
+    ) -> RustTreeResult<Option<(Vec<RustTreeValue>, Option<Vec<String>>)>> {
         if !self.is_node(tree) {
             return Ok(None);
         }
         let result = match tree {
-            PyTreeValue::None => (Vec::new(), None),
-            PyTreeValue::Tuple(children) | PyTreeValue::List(children) => (children.clone(), None),
-            PyTreeValue::Dict(values) => (
+            RustTreeValue::None => (Vec::new(), None),
+            RustTreeValue::Tuple(children) | RustTreeValue::List(children) => (children.clone(), None),
+            RustTreeValue::Dict(values) => (
                 values.values().cloned().collect(),
                 Some(values.keys().cloned().collect()),
             ),
-            PyTreeValue::Custom {
+            RustTreeValue::Custom {
                 children, aux_data, ..
             } => (children.clone(), Some(vec![aux_data.clone()])),
-            PyTreeValue::Leaf(_) => unreachable!("leaf handled above"),
+            RustTreeValue::Leaf(_) => unreachable!("leaf handled above"),
         };
         Ok(Some(result))
     }
 
     pub fn flatten_one_level_with_keys(
         &self,
-        tree: &PyTreeValue,
-    ) -> PyTreeResult<Option<(Vec<(PyTreeKey, PyTreeValue)>, Option<Vec<String>>)>> {
+        tree: &RustTreeValue,
+    ) -> RustTreeResult<Option<(Vec<(RustTreeKey, RustTreeValue)>, Option<Vec<String>>)>> {
         let Some((children, aux_data)) = self.flatten_one_level(tree)? else {
             return Ok(None);
         };
         let pairs = match tree {
-            PyTreeValue::Tuple(_) | PyTreeValue::List(_) => children
+            RustTreeValue::Tuple(_) | RustTreeValue::List(_) => children
                 .into_iter()
                 .enumerate()
-                .map(|(idx, value)| (PyTreeKey::Sequence(SequenceKey::new(idx)), value))
+                .map(|(idx, value)| (RustTreeKey::Sequence(SequenceKey::new(idx)), value))
                 .collect(),
-            PyTreeValue::Dict(values) => values
+            RustTreeValue::Dict(values) => values
                 .iter()
-                .map(|(key, value)| (PyTreeKey::Dict(DictKey::new(key.clone())), value.clone()))
+                .map(|(key, value)| (RustTreeKey::Dict(DictKey::new(key.clone())), value.clone()))
                 .collect(),
-            PyTreeValue::Custom { children, .. } => children
+            RustTreeValue::Custom { children, .. } => children
                 .iter()
                 .cloned()
                 .enumerate()
                 .map(|(idx, value)| {
                     (
-                        PyTreeKey::FlattenedIndex(FlattenedIndexKey::new(idx)),
+                        RustTreeKey::FlattenedIndex(FlattenedIndexKey::new(idx)),
                         value,
                     )
                 })
                 .collect(),
-            PyTreeValue::None | PyTreeValue::Leaf(_) => Vec::new(),
+            RustTreeValue::None | RustTreeValue::Leaf(_) => Vec::new(),
         };
         Ok(Some((pairs, aux_data)))
     }
 
     pub fn flatten_with_path(
         &self,
-        tree: &PyTreeValue,
-        leaf_predicate: Option<&dyn Fn(&[PyTreeKey], &PyTreeValue) -> bool>,
-    ) -> PyTreeResult<(Vec<(Vec<PyTreeKey>, PyTreeValue)>, PyTreeDef)> {
+        tree: &RustTreeValue,
+        leaf_predicate: Option<&dyn Fn(&[RustTreeKey], &RustTreeValue) -> bool>,
+    ) -> RustTreeResult<(Vec<(Vec<RustTreeKey>, RustTreeValue)>, RustTreeDef)> {
         let mut leaves = Vec::new();
         let mut path = Vec::new();
         self.flatten_with_path_inner(tree, &mut path, leaf_predicate, &mut leaves)?;
@@ -255,66 +255,66 @@ impl PyTreeRegistry {
 
     fn flatten_with_path_inner(
         &self,
-        tree: &PyTreeValue,
-        path: &mut Vec<PyTreeKey>,
-        leaf_predicate: Option<&dyn Fn(&[PyTreeKey], &PyTreeValue) -> bool>,
-        leaves: &mut Vec<(Vec<PyTreeKey>, PyTreeValue)>,
-    ) -> PyTreeResult<()> {
+        tree: &RustTreeValue,
+        path: &mut Vec<RustTreeKey>,
+        leaf_predicate: Option<&dyn Fn(&[RustTreeKey], &RustTreeValue) -> bool>,
+        leaves: &mut Vec<(Vec<RustTreeKey>, RustTreeValue)>,
+    ) -> RustTreeResult<()> {
         if leaf_predicate.is_some_and(|predicate| predicate(path, tree)) || !self.is_node(tree) {
             leaves.push((path.clone(), tree.clone()));
             return Ok(());
         }
         match tree {
-            PyTreeValue::None => {}
-            PyTreeValue::Tuple(children) | PyTreeValue::List(children) => {
+            RustTreeValue::None => {}
+            RustTreeValue::Tuple(children) | RustTreeValue::List(children) => {
                 for (idx, child) in children.iter().enumerate() {
-                    path.push(PyTreeKey::Sequence(SequenceKey::new(idx)));
+                    path.push(RustTreeKey::Sequence(SequenceKey::new(idx)));
                     self.flatten_with_path_inner(child, path, leaf_predicate, leaves)?;
                     path.pop();
                 }
             }
-            PyTreeValue::Dict(values) => {
+            RustTreeValue::Dict(values) => {
                 for (key, child) in values {
-                    path.push(PyTreeKey::Dict(DictKey::new(key.clone())));
+                    path.push(RustTreeKey::Dict(DictKey::new(key.clone())));
                     self.flatten_with_path_inner(child, path, leaf_predicate, leaves)?;
                     path.pop();
                 }
             }
-            PyTreeValue::Custom { children, .. } => {
+            RustTreeValue::Custom { children, .. } => {
                 for (idx, child) in children.iter().enumerate() {
-                    path.push(PyTreeKey::FlattenedIndex(FlattenedIndexKey::new(idx)));
+                    path.push(RustTreeKey::FlattenedIndex(FlattenedIndexKey::new(idx)));
                     self.flatten_with_path_inner(child, path, leaf_predicate, leaves)?;
                     path.pop();
                 }
             }
-            PyTreeValue::Leaf(_) => unreachable!("leaf handled above"),
+            RustTreeValue::Leaf(_) => unreachable!("leaf handled above"),
         }
         Ok(())
     }
 
     pub fn reduce(&self) -> &'static str {
-        "jaxlib._jax.pytree.PyTreeRegistry"
+        "jaxlib._jax.rusttree.RustTreeRegistry"
     }
 }
 
-static DEFAULT_REGISTRY: OnceLock<PyTreeRegistry> = OnceLock::new();
+static DEFAULT_REGISTRY: OnceLock<RustTreeRegistry> = OnceLock::new();
 
-pub fn default_registry() -> PyTreeRegistry {
+pub fn default_registry() -> RustTreeRegistry {
     DEFAULT_REGISTRY
-        .get_or_init(|| PyTreeRegistry::new(RegistryConfig::default()))
+        .get_or_init(|| RustTreeRegistry::new(RegistryConfig::default()))
         .clone()
 }
 
-pub fn treedef_tuple(registry: &PyTreeRegistry, treedefs: &[PyTreeDef]) -> PyTreeDef {
-    PyTreeDef::tuple(registry, treedefs)
+pub fn treedef_tuple(registry: &RustTreeRegistry, treedefs: &[RustTreeDef]) -> RustTreeDef {
+    RustTreeDef::tuple(registry, treedefs)
 }
 
-pub fn all_leaves(registry: &PyTreeRegistry, values: &[PyTreeValue]) -> bool {
+pub fn all_leaves(registry: &RustTreeRegistry, values: &[RustTreeValue]) -> bool {
     values.iter().all(|value| !registry.is_node(value))
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum PyTreeNodeKind {
+pub enum RustTreeNodeKind {
     Leaf,
     None,
     Tuple,
@@ -325,7 +325,7 @@ pub enum PyTreeNodeKind {
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
 struct Node {
-    kind: PyTreeNodeKind,
+    kind: RustTreeNodeKind,
     arity: usize,
     aux_data: Option<Vec<String>>,
     num_leaves: usize,
@@ -335,7 +335,7 @@ struct Node {
 impl Node {
     fn leaf() -> Self {
         Self {
-            kind: PyTreeNodeKind::Leaf,
+            kind: RustTreeNodeKind::Leaf,
             arity: 0,
             aux_data: None,
             num_leaves: 1,
@@ -345,37 +345,37 @@ impl Node {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub struct PyTreeNodeData {
+pub struct RustTreeNodeData {
     pub type_name: String,
     pub aux_data: Option<String>,
 }
 
 #[derive(Clone, Eq, PartialEq)]
-pub struct PyTreeDef {
+pub struct RustTreeDef {
     nodes: Arc<[Node]>,
-    registry: PyTreeRegistry,
+    registry: RustTreeRegistry,
 }
 
-impl Hash for PyTreeDef {
+impl Hash for RustTreeDef {
     fn hash<H: Hasher>(&self, state: &mut H) {
         self.nodes.hash(state);
     }
 }
 
-impl fmt::Debug for PyTreeDef {
+impl fmt::Debug for RustTreeDef {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(formatter, "{self}")
     }
 }
 
-impl fmt::Display for PyTreeDef {
+impl fmt::Display for RustTreeDef {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "PyTreeDef({})", self.format_nodes(&self.nodes))
+        write!(formatter, "RustTreeDef({})", self.format_nodes(&self.nodes))
     }
 }
 
-impl PyTreeDef {
-    fn new(nodes: Vec<Node>, registry: PyTreeRegistry) -> Self {
+impl RustTreeDef {
+    fn new(nodes: Vec<Node>, registry: RustTreeRegistry) -> Self {
         Self {
             nodes: Arc::from(nodes),
             registry,
@@ -386,7 +386,7 @@ impl PyTreeDef {
         let Some(root) = nodes.last() else {
             return "*".to_owned();
         };
-        if root.kind == PyTreeNodeKind::Leaf {
+        if root.kind == RustTreeNodeKind::Leaf {
             return "*".to_owned();
         }
         let mut child_text = Vec::with_capacity(root.arity);
@@ -399,10 +399,10 @@ impl PyTreeDef {
         }
         child_text.reverse();
         match &root.kind {
-            PyTreeNodeKind::None => "None".to_owned(),
-            PyTreeNodeKind::Tuple => format!("({})", child_text.join(", ")),
-            PyTreeNodeKind::List => format!("[{}]", child_text.join(", ")),
-            PyTreeNodeKind::Dict => {
+            RustTreeNodeKind::None => "None".to_owned(),
+            RustTreeNodeKind::Tuple => format!("({})", child_text.join(", ")),
+            RustTreeNodeKind::List => format!("[{}]", child_text.join(", ")),
+            RustTreeNodeKind::Dict => {
                 let keys = root.aux_data.as_deref().unwrap_or(&[]);
                 let entries = keys
                     .iter()
@@ -411,21 +411,21 @@ impl PyTreeDef {
                     .collect::<Vec<_>>();
                 format!("{{{}}}", entries.join(", "))
             }
-            PyTreeNodeKind::Custom(name) => {
+            RustTreeNodeKind::Custom(name) => {
                 format!("CustomNode({name}[{}])", child_text.join(", "))
             }
-            PyTreeNodeKind::Leaf => "*".to_owned(),
+            RustTreeNodeKind::Leaf => "*".to_owned(),
         }
     }
 
-    pub fn registry(&self) -> &PyTreeRegistry {
+    pub fn registry(&self) -> &RustTreeRegistry {
         &self.registry
     }
 
-    pub fn unflatten(&self, leaves: &[PyTreeValue]) -> PyTreeResult<PyTreeValue> {
+    pub fn unflatten(&self, leaves: &[RustTreeValue]) -> RustTreeResult<RustTreeValue> {
         if leaves.len() != self.num_leaves() {
             return Err(NativeBoundaryError::invalid(
-                "jaxlib._jax.pytree.PyTreeDef.unflatten",
+                "jaxlib._jax.rusttree.RustTreeDef.unflatten",
                 format!(
                     "Expected {} leaves when unflattening, got {}",
                     self.num_leaves(),
@@ -437,28 +437,28 @@ impl PyTreeDef {
         let mut stack = Vec::new();
         for node in self.nodes.iter() {
             match &node.kind {
-                PyTreeNodeKind::Leaf => stack.push(leaf_iter.next().unwrap().clone()),
-                PyTreeNodeKind::None => stack.push(PyTreeValue::None),
-                PyTreeNodeKind::Tuple
-                | PyTreeNodeKind::List
-                | PyTreeNodeKind::Custom(_)
-                | PyTreeNodeKind::Dict => {
+                RustTreeNodeKind::Leaf => stack.push(leaf_iter.next().unwrap().clone()),
+                RustTreeNodeKind::None => stack.push(RustTreeValue::None),
+                RustTreeNodeKind::Tuple
+                | RustTreeNodeKind::List
+                | RustTreeNodeKind::Custom(_)
+                | RustTreeNodeKind::Dict => {
                     let start = stack.len() - node.arity;
                     let children = stack.split_off(start);
                     let value = match &node.kind {
-                        PyTreeNodeKind::Tuple => PyTreeValue::Tuple(children),
-                        PyTreeNodeKind::List => PyTreeValue::List(children),
-                        PyTreeNodeKind::Dict => {
+                        RustTreeNodeKind::Tuple => RustTreeValue::Tuple(children),
+                        RustTreeNodeKind::List => RustTreeValue::List(children),
+                        RustTreeNodeKind::Dict => {
                             let keys = node.aux_data.clone().unwrap_or_default();
                             if keys.len() != children.len() {
                                 return Err(NativeBoundaryError::invalid(
-                                    "jaxlib._jax.pytree.PyTreeDef.unflatten",
+                                    "jaxlib._jax.rusttree.RustTreeDef.unflatten",
                                     "dict node key count does not match arity",
                                 ));
                             }
-                            PyTreeValue::Dict(keys.into_iter().zip(children).collect())
+                            RustTreeValue::Dict(keys.into_iter().zip(children).collect())
                         }
-                        PyTreeNodeKind::Custom(name) => PyTreeValue::Custom {
+                        RustTreeNodeKind::Custom(name) => RustTreeValue::Custom {
                             type_name: name.clone(),
                             children,
                             aux_data: node
@@ -468,39 +468,39 @@ impl PyTreeDef {
                                 .cloned()
                                 .unwrap_or_default(),
                         },
-                        PyTreeNodeKind::Leaf | PyTreeNodeKind::None => unreachable!(),
+                        RustTreeNodeKind::Leaf | RustTreeNodeKind::None => unreachable!(),
                     };
                     stack.push(value);
                 }
             }
         }
-        Ok(stack.pop().unwrap_or(PyTreeValue::None))
+        Ok(stack.pop().unwrap_or(RustTreeValue::None))
     }
 
-    pub fn flatten_up_to(&self, tree: &PyTreeValue) -> PyTreeResult<Vec<PyTreeValue>> {
+    pub fn flatten_up_to(&self, tree: &RustTreeValue) -> RustTreeResult<Vec<RustTreeValue>> {
         let (leaves, actual) = self.registry.flatten(tree, None)?;
         if actual != *self {
             return Err(NativeBoundaryError::invalid(
-                "jaxlib._jax.pytree.PyTreeDef.flatten_up_to",
-                format!("PyTree structure mismatch: expected {self}, got {actual}"),
+                "jaxlib._jax.rusttree.RustTreeDef.flatten_up_to",
+                format!("RustTree structure mismatch: expected {self}, got {actual}"),
             ));
         }
         Ok(leaves)
     }
 
-    pub fn compose(&self, inner: &PyTreeDef) -> PyTreeDef {
+    pub fn compose(&self, inner: &RustTreeDef) -> RustTreeDef {
         let mut nodes = Vec::new();
         for node in self.nodes.iter() {
-            if node.kind == PyTreeNodeKind::Leaf {
+            if node.kind == RustTreeNodeKind::Leaf {
                 nodes.extend(inner.nodes.iter().cloned());
             } else {
                 nodes.push(node.clone());
             }
         }
-        PyTreeDef::new(nodes, self.registry.clone())
+        RustTreeDef::new(nodes, self.registry.clone())
     }
 
-    pub fn children(&self) -> Vec<PyTreeDef> {
+    pub fn children(&self) -> Vec<RustTreeDef> {
         let Some(root) = self.nodes.last() else {
             return Vec::new();
         };
@@ -509,7 +509,7 @@ impl PyTreeDef {
         for _ in 0..root.arity {
             let child_len = self.nodes[end - 1].num_nodes;
             let start = end - child_len;
-            result.push(PyTreeDef::new(
+            result.push(RustTreeDef::new(
                 self.nodes[start..end].to_vec(),
                 self.registry.clone(),
             ));
@@ -519,7 +519,7 @@ impl PyTreeDef {
         result
     }
 
-    pub fn tuple(registry: &PyTreeRegistry, treedefs: &[PyTreeDef]) -> Self {
+    pub fn tuple(registry: &RustTreeRegistry, treedefs: &[RustTreeDef]) -> Self {
         let mut nodes = Vec::new();
         let mut num_leaves = 0;
         for treedef in treedefs {
@@ -527,7 +527,7 @@ impl PyTreeDef {
             num_leaves += treedef.num_leaves();
         }
         nodes.push(Node {
-            kind: PyTreeNodeKind::Tuple,
+            kind: RustTreeNodeKind::Tuple,
             arity: treedefs.len(),
             aux_data: None,
             num_leaves,
@@ -544,19 +544,19 @@ impl PyTreeDef {
         self.nodes.len()
     }
 
-    pub fn node_data(&self) -> Option<PyTreeNodeData> {
+    pub fn node_data(&self) -> Option<RustTreeNodeData> {
         let node = self.nodes.last()?;
-        if node.kind == PyTreeNodeKind::Leaf {
+        if node.kind == RustTreeNodeKind::Leaf {
             return None;
         }
-        Some(PyTreeNodeData {
+        Some(RustTreeNodeData {
             type_name: match &node.kind {
-                PyTreeNodeKind::None => "NoneType".to_owned(),
-                PyTreeNodeKind::Tuple => "tuple".to_owned(),
-                PyTreeNodeKind::List => "list".to_owned(),
-                PyTreeNodeKind::Dict => "dict".to_owned(),
-                PyTreeNodeKind::Custom(name) => name.clone(),
-                PyTreeNodeKind::Leaf => unreachable!(),
+                RustTreeNodeKind::None => "NoneType".to_owned(),
+                RustTreeNodeKind::Tuple => "tuple".to_owned(),
+                RustTreeNodeKind::List => "list".to_owned(),
+                RustTreeNodeKind::Dict => "dict".to_owned(),
+                RustTreeNodeKind::Custom(name) => name.clone(),
+                RustTreeNodeKind::Leaf => unreachable!(),
             },
             aux_data: node
                 .aux_data
@@ -567,19 +567,19 @@ impl PyTreeDef {
     }
 
     pub fn from_node_data_and_children(
-        registry: &PyTreeRegistry,
-        node_data: Option<PyTreeNodeData>,
-        children: &[PyTreeDef],
-    ) -> PyTreeResult<Self> {
+        registry: &RustTreeRegistry,
+        node_data: Option<RustTreeNodeData>,
+        children: &[RustTreeDef],
+    ) -> RustTreeResult<Self> {
         let Some(node_data) = node_data else {
             return Ok(Self::new(vec![Node::leaf()], registry.clone()));
         };
         let kind = match node_data.type_name.as_str() {
-            "NoneType" => PyTreeNodeKind::None,
-            "tuple" => PyTreeNodeKind::Tuple,
-            "list" => PyTreeNodeKind::List,
-            "dict" => PyTreeNodeKind::Dict,
-            name => PyTreeNodeKind::Custom(name.to_owned()),
+            "NoneType" => RustTreeNodeKind::None,
+            "tuple" => RustTreeNodeKind::Tuple,
+            "list" => RustTreeNodeKind::List,
+            "dict" => RustTreeNodeKind::Dict,
+            name => RustTreeNodeKind::Custom(name.to_owned()),
         };
         let num_leaves = children.iter().map(Self::num_leaves).sum();
         let mut nodes = Vec::new();
@@ -596,26 +596,26 @@ impl PyTreeDef {
         Ok(Self::new(nodes, registry.clone()))
     }
 
-    pub fn serialize_using_proto(&self) -> PyTreeResult<Vec<u8>> {
+    pub fn serialize_using_proto(&self) -> RustTreeResult<Vec<u8>> {
         Err(NativeBoundaryError::unsupported(
-            "jaxlib._jax.pytree.PyTreeDef.serialize_using_proto",
+            "jaxlib._jax.rusttree.RustTreeDef.serialize_using_proto",
         ))
     }
 
-    pub fn deserialize_using_proto(_registry: &PyTreeRegistry, _data: &[u8]) -> PyTreeResult<Self> {
+    pub fn deserialize_using_proto(_registry: &RustTreeRegistry, _data: &[u8]) -> RustTreeResult<Self> {
         Err(NativeBoundaryError::unsupported(
-            "jaxlib._jax.pytree.PyTreeDef.deserialize_using_proto",
+            "jaxlib._jax.rusttree.RustTreeDef.deserialize_using_proto",
         ))
     }
 
-    pub fn walk<T, FN, FL>(&self, mut f_node: FN, mut f_leaf: FL, leaves: Vec<T>) -> PyTreeResult<T>
+    pub fn walk<T, FN, FL>(&self, mut f_node: FN, mut f_leaf: FL, leaves: Vec<T>) -> RustTreeResult<T>
     where
-        FN: FnMut(&PyTreeNodeKind, Option<&[String]>, Vec<T>) -> T,
+        FN: FnMut(&RustTreeNodeKind, Option<&[String]>, Vec<T>) -> T,
         FL: FnMut(T) -> T,
     {
         if leaves.len() != self.num_leaves() {
             return Err(NativeBoundaryError::invalid(
-                "jaxlib._jax.pytree.PyTreeDef.walk",
+                "jaxlib._jax.rusttree.RustTreeDef.walk",
                 format!(
                     "Expected {} leaves for walk, got {}",
                     self.num_leaves(),
@@ -626,7 +626,7 @@ impl PyTreeDef {
         let mut leaf_iter = leaves.into_iter();
         let mut stack = Vec::new();
         for node in self.nodes.iter() {
-            if node.kind == PyTreeNodeKind::Leaf {
+            if node.kind == RustTreeNodeKind::Leaf {
                 stack.push(f_leaf(leaf_iter.next().unwrap()));
             } else {
                 let start = stack.len() - node.arity;
@@ -635,7 +635,7 @@ impl PyTreeDef {
             }
         }
         stack.pop().ok_or_else(|| {
-            NativeBoundaryError::invalid("jaxlib._jax.pytree.PyTreeDef.walk", "empty PyTreeDef")
+            NativeBoundaryError::invalid("jaxlib._jax.rusttree.RustTreeDef.walk", "empty RustTreeDef")
         })
     }
 }
@@ -721,14 +721,14 @@ impl fmt::Display for FlattenedIndexKey {
 }
 
 #[derive(Clone, Debug, Eq, Hash, PartialEq)]
-pub enum PyTreeKey {
+pub enum RustTreeKey {
     Sequence(SequenceKey),
     Dict(DictKey),
     GetAttr(GetAttrKey),
     FlattenedIndex(FlattenedIndexKey),
 }
 
-impl fmt::Display for PyTreeKey {
+impl fmt::Display for RustTreeKey {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Sequence(key) => key.fmt(formatter),

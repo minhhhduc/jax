@@ -15,7 +15,7 @@ pub const EXPORT_PUBLIC_EXPORTS: &[&str] = &[
     "Exported",
     "export",
     "deserialize",
-    "register_pytree_node_serialization",
+    "register_rusttree_node_serialization",
     "register_namedtuple_serialization",
     "maximum_supported_calling_convention_version",
     "minimum_supported_calling_convention_version",

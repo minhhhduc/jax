@@ -30,7 +30,7 @@ use jax::_src::config::{
     register_prng_states_from, register_runtime_states_from, string_flag, string_state,
     string_state_parser,
 };
-use jax::_src::tree_util::{PyTreeNone, PyTreeTuple};
+use jax::_src::tree_util::{RustTreeNone, RustTreeTuple};
 use jaxlib::config::{ConfigApiError, STATUS_ARITY};
 
 fn native_sources() -> PathBuf {
@@ -1108,7 +1108,7 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
     );
     assert!(!parse_bool_value(&empty_tuple).unwrap());
     assert!(
-        PyTreeTuple::try_from(empty_tuple.clone())
+        RustTreeTuple::try_from(empty_tuple.clone())
             .unwrap()
             .0
             .is_empty()
@@ -1126,13 +1126,13 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         .expect("read empty tuple value");
     assert_eq!(empty_tuple_roundtrip.identity(), empty_tuple.identity());
     assert!(
-        PyTreeTuple::try_from(empty_tuple_roundtrip)
+        RustTreeTuple::try_from(empty_tuple_roundtrip)
             .unwrap()
             .0
             .is_empty()
     );
-    let nested_tuple = PyTreeTuple(vec![Arc::new(PyTreeNone)]);
-    let tuple = PyTreeTuple(vec![
+    let nested_tuple = RustTreeTuple(vec![Arc::new(RustTreeNone)]);
+    let tuple = RustTreeTuple(vec![
         Arc::new(BigInt::from(7_u8)),
         Arc::new("leaf".to_owned()),
         Arc::new(nested_tuple.clone()),
@@ -1143,7 +1143,7 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         tuple_value.source_numeric_diagnostic().unwrap().repr,
         "(7, 'leaf', (None,))"
     );
-    let tuple_roundtrip = PyTreeTuple::try_from(tuple_value.clone()).unwrap();
+    let tuple_roundtrip = RustTreeTuple::try_from(tuple_value.clone()).unwrap();
     assert_eq!(tuple_roundtrip.0.len(), 3);
     assert!(Arc::ptr_eq(&tuple.0[0], &tuple_roundtrip.0[0]));
     assert!(Arc::ptr_eq(&tuple.0[1], &tuple_roundtrip.0[1]));
@@ -1157,11 +1157,11 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         .expect("register nonempty tuple value");
     let tuple_abi_roundtrip = provider.get(tuple_id).expect("read nonempty tuple value");
     assert_eq!(tuple_abi_roundtrip.identity(), tuple_value.identity());
-    let tuple_abi_elements = PyTreeTuple::try_from(tuple_abi_roundtrip).unwrap();
+    let tuple_abi_elements = RustTreeTuple::try_from(tuple_abi_roundtrip).unwrap();
     assert!(Arc::ptr_eq(&tuple.0[0], &tuple_abi_elements.0[0]));
     assert!(Arc::ptr_eq(&tuple.0[1], &tuple_abi_elements.0[1]));
     assert!(Arc::ptr_eq(&tuple.0[2], &tuple_abi_elements.0[2]));
-    let enum_tuple = NativeConfigValue::from(PyTreeTuple(vec![
+    let enum_tuple = NativeConfigValue::from(RustTreeTuple(vec![
         Arc::new(ExplicitX64Mode::Warn),
         Arc::new(NumpyDtypePromotion::Standard),
     ]));
@@ -1169,7 +1169,7 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         enum_tuple.source_numeric_diagnostic().unwrap().repr,
         "(<ExplicitX64Mode.WARN: 1>, <NumpyDtypePromotion.STANDARD: 'standard'>)"
     );
-    let unit_tuple = NativeConfigValue::from(PyTreeTuple(vec![Arc::new(())]));
+    let unit_tuple = NativeConfigValue::from(RustTreeTuple(vec![Arc::new(())]));
     assert_eq!(
         unit_tuple.source_numeric_diagnostic().unwrap().repr,
         "(None,)"
@@ -1180,7 +1180,7 @@ fn native_provider_preserves_registry_tls_identity_and_lifecycle() {
         tuple_string_error.message,
         "new string config value must be of type str, got (7, 'leaf', (None,)) of type <class 'tuple'>."
     );
-    let opaque_tuple = NativeConfigValue::from(PyTreeTuple(vec![Arc::new(OpaqueTupleElement)]));
+    let opaque_tuple = NativeConfigValue::from(RustTreeTuple(vec![Arc::new(OpaqueTupleElement)]));
     assert!(parse_bool_value(&opaque_tuple).unwrap());
     let opaque_error = opaque_tuple
         .source_numeric_diagnostic()

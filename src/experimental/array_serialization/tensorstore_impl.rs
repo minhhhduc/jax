@@ -49,7 +49,7 @@ impl LimitInFlightBytes {
     }
 }
 
-/// Whether a value can be treated as a TensorStore spec leaf by the pytree
+/// Whether a value can be treated as a TensorStore spec leaf by the RustTree
 /// helpers.
 pub fn is_tensorstore_spec_leaf(leaf: &Value) -> bool {
     leaf.is_null()

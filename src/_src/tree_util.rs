@@ -18,7 +18,7 @@ use super::custom_api_util::ClassToken;
 use super::deprecations::python_repr;
 use super::linear_util::KeyPathProvider;
 pub use jax_macros::{
-    register_dataclass, register_pytree_node_class, register_pytree_with_keys_class,
+    register_dataclass, register_rusttree_node_class, register_rusttree_with_keys_class,
 };
 
 pub type Leaf = CoreIrValue;
@@ -45,7 +45,7 @@ pub struct RustTreeList(pub Vec<RustTreeValue>);
 pub struct RustTreeDict(pub BTreeMap<String, RustTreeValue>);
 
 /// Helper returning a canonical `RustTreeNone` value.
-pub fn pytree_none() -> RustTreeValue {
+pub fn rusttree_none() -> RustTreeValue {
     Arc::new(RustTreeNone)
 }
 
@@ -476,7 +476,7 @@ thread_local! {
     static RUSTTREE_REGISTERING_CLASSES: Cell<bool> = const { Cell::new(false) };
 }
 
-fn ensure_pytree_class_registrations() -> Result<(), SourceError> {
+fn ensure_rusttree_class_registrations() -> Result<(), SourceError> {
     if RUSTTREE_REGISTERING_CLASSES.with(Cell::get) {
         return Ok(());
     }
@@ -609,7 +609,7 @@ impl RustTreeRegistry {
             return Err(SourceError::new(
                 SourceErrorClass::ValueError,
                 format!(
-                    "Duplicate custom PyTreeDef type registration for {}.",
+                    "Duplicate custom RustTreeDef type registration for {}.",
                     reg.type_name
                 ),
             ));
@@ -632,7 +632,7 @@ impl RustTreeRegistry {
         with_keys: bool,
         full: bool,
     ) -> Result<Option<FlattenedLevel>, SourceError> {
-        ensure_pytree_class_registrations()?;
+        ensure_rusttree_class_registrations()?;
         let any_ref: &dyn Any = &**value;
         let type_id = any_ref.type_id();
 
@@ -910,7 +910,7 @@ impl RustTreeRegistry {
             return Ok((1, 1));
         }
 
-        ensure_pytree_class_registrations()?;
+        ensure_rusttree_class_registrations()?;
         let type_id = (&**tree as &dyn Any).type_id();
         if let Some(reg) = self.custom_registration(type_id)
             && reg.dataclass
@@ -1146,7 +1146,7 @@ impl RustTreeDef {
                     stack.push(leaf_iter.next().expect("leaf count validated"));
                 }
                 RustTreeNodeKind::None => {
-                    stack.push(pytree_none());
+                    stack.push(rusttree_none());
                 }
                 RustTreeNodeKind::Tuple => {
                     let start = stack.len() - node.arity;
@@ -1189,7 +1189,7 @@ impl RustTreeDef {
                 }
             }
         }
-        Ok(stack.pop().unwrap_or_else(pytree_none))
+        Ok(stack.pop().unwrap_or_else(rusttree_none))
     }
 
     pub fn flatten_up_to(&self, full_tree: &RustTreeValue) -> Result<Vec<RustTreeValue>, SourceError> {
@@ -1420,7 +1420,7 @@ pub fn is_tree_node(type_id: TypeId) -> bool {
 }
 
 #[allow(clippy::too_many_arguments)]
-fn register_pytree_node_kind(
+fn register_rusttree_node_kind(
     type_id: TypeId,
     type_name: String,
     flatten: FlattenFn,
@@ -1435,7 +1435,7 @@ fn register_pytree_node_kind(
     dataclass: bool,
     registry: Option<&RustTreeRegistry>,
 ) -> Result<(), SourceError> {
-    ensure_pytree_class_registrations()?;
+    ensure_rusttree_class_registrations()?;
     let _guard = RUSTTREE_REGISTRATION_LOCK
         .lock()
         .expect("RustTree registration lock poisoned");
@@ -1446,9 +1446,9 @@ fn register_pytree_node_kind(
         .any(|registry| registry.custom_registration(type_id).is_some())
     {
         let message = if dataclass {
-            format!("Duplicate custom dataclass PyTreeDef type registration for {type_name}.")
+            format!("Duplicate custom dataclass RustTreeDef type registration for {type_name}.")
         } else {
-            format!("Duplicate custom PyTreeDef type registration for {type_name}.")
+            format!("Duplicate custom RustTreeDef type registration for {type_name}.")
         };
         return Err(SourceError::new(SourceErrorClass::ValueError, message));
     }
@@ -1470,14 +1470,14 @@ fn register_pytree_node_kind(
     Ok(())
 }
 
-pub fn register_pytree_node(
+pub fn register_rusttree_node(
     type_id: TypeId,
     type_name: impl Into<String>,
     flatten: FlattenFn,
     unflatten: UnflattenFn,
     flatten_with_keys: Option<FlattenWithKeysFn>,
 ) -> Result<(), SourceError> {
-    register_pytree_node_kind(
+    register_rusttree_node_kind(
         type_id,
         type_name.into(),
         flatten,
@@ -1492,7 +1492,7 @@ pub fn register_pytree_node(
         None,
     )
 }
-pub fn register_pytree_with_keys(
+pub fn register_rusttree_with_keys(
     type_id: TypeId,
     type_name: impl Into<String>,
     flatten_with_keys: FlattenWithKeysFn,
@@ -1509,7 +1509,7 @@ pub fn register_pytree_with_keys(
             })
         }
     };
-    register_pytree_node(
+    register_rusttree_node(
         type_id,
         type_name,
         flatten_fn,
@@ -1732,7 +1732,7 @@ where
         let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
             SourceError::new(
                 SourceErrorClass::TypeError,
-                "pytree dataclass type mismatch",
+                "rusttree dataclass type mismatch",
             )
         })?;
         let mut children = Vec::with_capacity(flatten_data_fields.len());
@@ -1767,7 +1767,7 @@ where
         let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
             SourceError::new(
                 SourceErrorClass::TypeError,
-                "pytree dataclass type mismatch",
+                "rusttree dataclass type mismatch",
             )
         })?;
         let mut meta = Vec::with_capacity(full_meta_fields.len());
@@ -1801,7 +1801,7 @@ where
         let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
             SourceError::new(
                 SourceErrorClass::TypeError,
-                "pytree dataclass type mismatch",
+                "rusttree dataclass type mismatch",
             )
         })?;
         let mut meta = Vec::with_capacity(callback_meta_fields.len());
@@ -1821,7 +1821,7 @@ where
         let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
             SourceError::new(
                 SourceErrorClass::TypeError,
-                "pytree dataclass type mismatch",
+                "rusttree dataclass type mismatch",
             )
         })?;
         let field = callback_data_fields.get(index).ok_or_else(|| {
@@ -1844,7 +1844,7 @@ where
         let dataclass_aux = aux.downcast_ref::<RustTreeDataclassAux>().ok_or_else(|| {
             SourceError::new(
                 SourceErrorClass::TypeError,
-                "pytree dataclass metadata mismatch",
+                "rusttree dataclass metadata mismatch",
             )
         })?;
         if children.len() != unflatten_data_fields.len() {
@@ -1884,7 +1884,7 @@ where
         }
         Ok(Arc::new(T::dataclass_construct(fields)?) as RustTreeValue)
     });
-    register_pytree_node_kind(
+    register_rusttree_node_kind(
         TypeId::of::<T>(),
         class.descriptor().display_name().to_owned(),
         flatten,
@@ -1900,7 +1900,7 @@ where
     )?;
     Ok(class)
 }
-pub fn register_pytree_node_class<T>(class: ClassToken) -> Result<ClassToken, SourceError>
+pub fn register_rusttree_node_class<T>(class: ClassToken) -> Result<ClassToken, SourceError>
 where
     T: RustTreeNodeClass,
 {
@@ -1908,14 +1908,14 @@ where
         let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
             SourceError::new(
                 SourceErrorClass::TypeError,
-                "pytree node class type mismatch",
+                "rusttree node class type mismatch",
             )
         })?;
         typed.tree_flatten()
     });
     let unflatten: UnflattenFn =
         Arc::new(|aux, children| Ok(Arc::new(T::tree_unflatten(aux, children)?) as RustTreeValue));
-    register_pytree_node(
+    register_rusttree_node(
         TypeId::of::<T>(),
         class.descriptor().display_name().to_owned(),
         flatten,
@@ -1925,7 +1925,7 @@ where
     Ok(class)
 }
 
-pub fn register_pytree_with_keys_class<T>(class: ClassToken) -> Result<ClassToken, SourceError>
+pub fn register_rusttree_with_keys_class<T>(class: ClassToken) -> Result<ClassToken, SourceError>
 where
     T: RustTreeWithKeysClass,
 {
@@ -1933,7 +1933,7 @@ where
         let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
             SourceError::new(
                 SourceErrorClass::TypeError,
-                "keyed pytree node class type mismatch",
+                "keyed rusttree node class type mismatch",
             )
         })?;
         typed.tree_flatten_with_keys()
@@ -1944,7 +1944,7 @@ where
             let typed = (&**value as &dyn Any).downcast_ref::<T>().ok_or_else(|| {
                 SourceError::new(
                     SourceErrorClass::TypeError,
-                    "keyed pytree node class type mismatch",
+                    "keyed rusttree node class type mismatch",
                 )
             })?;
             method(typed)
@@ -1959,7 +1959,7 @@ where
     };
     let unflatten: UnflattenFn =
         Arc::new(|aux, children| Ok(Arc::new(T::tree_unflatten(aux, children)?) as RustTreeValue));
-    register_pytree_node(
+    register_rusttree_node(
         TypeId::of::<T>(),
         class.descriptor().display_name().to_owned(),
         flatten,
@@ -1992,7 +1992,7 @@ where
         })?;
         Ok(Arc::new(typed.clone()))
     });
-    register_pytree_with_keys(type_id, type_name, flatten_with_keys, unflatten, None)
+    register_rusttree_with_keys(type_id, type_name, flatten_with_keys, unflatten, None)
 }
 
 pub fn flatten_one_level(
@@ -2086,14 +2086,14 @@ where
 pub fn tree_transpose(
     outer_treedef: &RustTreeDef,
     inner_treedef: Option<&RustTreeDef>,
-    pytree_to_transpose: &RustTreeValue,
+    rusttree_to_transpose: &RustTreeValue,
 ) -> Result<RustTreeValue, SourceError> {
-    let (flat, treedef) = tree_flatten(pytree_to_transpose, None)?;
+    let (flat, treedef) = tree_flatten(rusttree_to_transpose, None)?;
     let inferred;
     let inner_treedef = match inner_treedef {
         Some(td) => td,
         None => {
-            let subtrees = outer_treedef.flatten_up_to(pytree_to_transpose)?;
+            let subtrees = outer_treedef.flatten_up_to(rusttree_to_transpose)?;
             let first = subtrees.first().ok_or_else(|| {
                 SourceError::new(
                     SourceErrorClass::ValueError,
@@ -2310,7 +2310,7 @@ pub fn prefix_errors(
         }
         if full_td.is_strict_leaf() {
             errors.push(format!(
-                "pytree at {path} is a leaf in the full tree, but the prefix has node {:?}",
+                "rusttree at {path} is a leaf in the full tree, but the prefix has node {:?}",
                 prefix_td.node_data().map(|(k, _)| k)
             ));
             return;
@@ -2319,7 +2319,7 @@ pub fn prefix_errors(
         let f_data = full_td.node_data();
         if p_data != f_data {
             errors.push(format!(
-                "pytree node mismatch at {path}: expected {f_data:?}, got {p_data:?}"
+                "rusttree node mismatch at {path}: expected {f_data:?}, got {p_data:?}"
             ));
             return;
         }
@@ -2327,7 +2327,7 @@ pub fn prefix_errors(
         let f_children = full_td.children();
         if p_children.len() != f_children.len() {
             errors.push(format!(
-                "pytree arity mismatch at {path}: expected {} children, got {}",
+                "rusttree arity mismatch at {path}: expected {} children, got {}",
                 f_children.len(),
                 p_children.len()
             ));
@@ -2477,15 +2477,15 @@ impl Iterator for EqualityErrors<'_> {
             if metadata1 != metadata2 {
                 return Some(Ok((
                     path,
-                    format!("{label1} with pytree metadata {}", metadata1.repr_str()),
-                    format!("{label2} with pytree metadata {}", metadata2.repr_str()),
-                    "the pytree node metadata does not match".to_owned(),
+                    format!("{label1} with rusttree metadata {}", metadata1.repr_str()),
+                    format!("{label2} with rusttree metadata {}", metadata2.repr_str()),
+                    "the rusttree node metadata does not match".to_owned(),
                 )));
             }
             if keys1 != keys2 {
                 return self.fail(SourceError::new(
                     SourceErrorClass::AssertionError,
-                    format!("equal pytree nodes gave different tree keys: {keys1:?} and {keys2:?}"),
+                    format!("equal rusttree nodes gave different tree keys: {keys1:?} and {keys2:?}"),
                 ));
             }
             for ((key, child1), child2) in keys1.into_iter().zip(children1).zip(children2).rev() {
@@ -2520,7 +2520,7 @@ fn equality_type_kind(value: &RustTreeValue) -> EqualityTypeKind {
 
 fn equality_type_label(value: &RustTreeValue, treedef: Option<&RustTreeDef>) -> String {
     if (&**value as &dyn Any).is::<EqualityLeaf>() {
-        return "pytree leaf".to_owned();
+        return "rusttree leaf".to_owned();
     }
     match equality_type_kind(value) {
         EqualityTypeKind::None => "<class 'NoneType'>".to_owned(),
@@ -2578,7 +2578,7 @@ fn equality_child_keys(value: &RustTreeValue) -> Result<Vec<KeyEntry>, SourceErr
     let (pairs, _) = flatten_one_level_with_keys(value)?;
     Ok(pairs.into_iter().map(|(key, _)| key).collect())
 }
-/// Lazily describe structural differences between two Rust PyTrees.
+/// Lazily describe structural differences between two RustTrees.
 pub fn equality_errors<'a>(
     tree1: &RustTreeValue,
     tree2: &RustTreeValue,
@@ -2595,7 +2595,7 @@ pub fn equality_errors<'a>(
 }
 
 /// Eagerly unflatten treedefs, then lazily describe their differences.
-pub fn equality_errors_pytreedef(
+pub fn equality_errors_rusttreedef(
     tree1: &RustTreeDef,
     tree2: &RustTreeDef,
 ) -> Result<EqualityErrors<'static>, SourceError> {
@@ -2632,27 +2632,3 @@ impl KeyPathProvider for RustTreeKeyPaths<'_> {
             .collect())
     }
 }
-
-// Compatibility aliases preserving upstream `PyTree*` names while `RustTree*` is canonical.
-// `pub use` re-exports both type and value (tuple struct constructor) namespaces.
-pub use self::RustTree as PyTree;
-pub use self::RustTreeAux as PyTreeAux;
-pub use self::RustTreeAuxValue as PyTreeAuxValue;
-pub use self::RustTreeClassRegistration as PyTreeClassRegistration;
-pub use self::RustTreeDataclass as PyTreeDataclass;
-pub use self::RustTreeDataclassAux as PyTreeDataclassAux;
-pub use self::RustTreeDataclassField as PyTreeDataclassField;
-pub use self::RustTreeDataclassFieldValue as PyTreeDataclassFieldValue;
-pub use self::RustTreeDataclassMetadataRegistration as PyTreeDataclassMetadataRegistration;
-pub use self::RustTreeDef as PyTreeDef;
-pub use self::RustTreeDict as PyTreeDict;
-pub use self::RustTreeKeyPaths as PyTreeKeyPaths;
-pub use self::RustTreeList as PyTreeList;
-pub use self::RustTreeNodeClass as PyTreeNodeClass;
-pub use self::RustTreeNodeKind as PyTreeNodeKind;
-pub use self::RustTreeNodeSpec as PyTreeNodeSpec;
-pub use self::RustTreeNone as PyTreeNone;
-pub use self::RustTreeRegistry as PyTreeRegistry;
-pub use self::RustTreeTuple as PyTreeTuple;
-pub use self::RustTreeValue as PyTreeValue;
-pub use self::RustTreeWithKeysClass as PyTreeWithKeysClass;

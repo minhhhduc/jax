@@ -913,7 +913,7 @@ fn custom_lin_fancy_transpose_logs_and_errors_work() {
     assert_eq!(f64_val(&acc_clin.freeze(&prov).unwrap()), 21.0);
     assert_eq!(f64_val(&clin_logs["custom"]), 3.0);
 
-    // UndefinedPrimal PyTree round-trip & vjp_node & CustomVJPException
+    // UndefinedPrimal RustTree round-trip & vjp_node & CustomVJPException
     let up = Arc::new(UndefinedPrimal::new(f64_aval())) as CoreIrValue;
     assert!(is_undefined_primal(&up));
     let (leaves, td) = tree_flatten(&up, None).unwrap();

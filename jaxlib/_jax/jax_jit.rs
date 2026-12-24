@@ -6,7 +6,7 @@ use std::hash::{Hash, Hasher};
 use std::sync::{Mutex, OnceLock};
 
 use super::config::Config;
-use super::pytree::{PyTreeDef, PyTreeRegistry, PyTreeResult, PyTreeValue};
+use super::rusttree::{RustTreeDef, RustTreeRegistry, RustTreeResult, RustTreeValue};
 
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct PyArgSignature {
@@ -46,7 +46,7 @@ pub enum PyArgValue {
         shape: Vec<i64>,
         weak_type: bool,
     },
-    Tree(PyTreeValue),
+    Tree(RustTreeValue),
 }
 
 #[allow(non_snake_case)]
@@ -70,7 +70,7 @@ pub struct ArgumentSignature {
     static_args: Vec<String>,
     static_arg_names: Vec<String>,
     dynamic_arg_names: Vec<String>,
-    dynamic_arg_treedefs: Vec<PyTreeDef>,
+    dynamic_arg_treedefs: Vec<RustTreeDef>,
 }
 
 impl ArgumentSignature {
@@ -83,7 +83,7 @@ impl ArgumentSignature {
     pub fn dynamic_arg_names(&self) -> &[String] {
         &self.dynamic_arg_names
     }
-    pub fn dynamic_arg_treedefs(&self) -> &[PyTreeDef] {
+    pub fn dynamic_arg_treedefs(&self) -> &[RustTreeDef] {
         &self.dynamic_arg_treedefs
     }
 }
@@ -167,13 +167,13 @@ pub fn state_name_post_hook() -> Option<String> {
 }
 
 pub fn parse_arguments(
-    positional_args: &[PyTreeValue],
-    keyword_args: &[PyTreeValue],
+    positional_args: &[RustTreeValue],
+    keyword_args: &[RustTreeValue],
     kwnames: &[String],
     static_argnums: &[isize],
     static_argnames: &[String],
-    pytree_registry: &PyTreeRegistry,
-) -> PyTreeResult<(ArgumentSignature, Vec<PyTreeValue>)> {
+    rusttree_registry: &RustTreeRegistry,
+) -> RustTreeResult<(ArgumentSignature, Vec<RustTreeValue>)> {
     if keyword_args.len() != kwnames.len() {
         return Err(crate::mlir::NativeBoundaryError::invalid(
             "jaxlib._jax.jax_jit.parse_arguments",
@@ -203,7 +203,7 @@ pub fn parse_arguments(
         if is_static_positional(index) {
             signature.static_args.push(format!("{value:?}"));
         } else {
-            let (leaves, treedef) = pytree_registry.flatten(value, None)?;
+            let (leaves, treedef) = rusttree_registry.flatten(value, None)?;
             signature.dynamic_arg_treedefs.push(treedef);
             flat_dynamic_args.extend(leaves);
         }
@@ -224,7 +224,7 @@ pub fn parse_arguments(
             signature.static_args.push(format!("{value:?}"));
         } else {
             signature.dynamic_arg_names.push(name);
-            let (leaves, treedef) = pytree_registry.flatten(&value, None)?;
+            let (leaves, treedef) = rusttree_registry.flatten(&value, None)?;
             signature.dynamic_arg_treedefs.push(treedef);
             flat_dynamic_args.extend(leaves);
         }

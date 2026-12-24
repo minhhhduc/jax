@@ -1,6 +1,8 @@
 #[path = "../build/rocm/dev_build_rocm.rs"]
+#[allow(dead_code)]
 mod dev_build_rocm;
 #[path = "../build/rocm/run_single_gpu.rs"]
+#[allow(dead_code)]
 mod run_single_gpu;
 
 #[test]

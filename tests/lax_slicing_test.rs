@@ -13,7 +13,7 @@ use jax::_src::lax::lax::{
     iota_abstract_eval, iota_p, pad_abstract_eval, pad_p, reduce_abstract_eval, reduce_p,
     slice_abstract_eval, slice_p, split_abstract_eval, split_p, squeeze_abstract_eval, squeeze_p,
 };
-use jax::_src::tree_util::PyTreeTuple;
+use jax::_src::tree_util::RustTreeTuple;
 
 fn dims(values: &[i64]) -> Vec<BigInt> {
     values.iter().map(|value| BigInt::from(*value)).collect()
@@ -32,7 +32,7 @@ fn params(entries: Vec<(&str, CoreIrValue)>) -> JaxprParams {
 }
 
 fn ints_param(values: &[i64]) -> CoreIrValue {
-    Arc::new(PyTreeTuple(
+    Arc::new(RustTreeTuple(
         values
             .iter()
             .map(|value| Arc::new(BigInt::from(*value)) as CoreIrValue)
@@ -48,14 +48,14 @@ fn config_param(values: &[(i64, i64, i64)]) -> CoreIrValue {
     let items: Vec<CoreIrValue> = values
         .iter()
         .map(|(low, high, interior)| {
-            Arc::new(PyTreeTuple(vec![
+            Arc::new(RustTreeTuple(vec![
                 Arc::new(BigInt::from(*low)) as CoreIrValue,
                 Arc::new(BigInt::from(*high)) as CoreIrValue,
                 Arc::new(BigInt::from(*interior)) as CoreIrValue,
             ])) as CoreIrValue
         })
         .collect();
-    Arc::new(PyTreeTuple(items)) as CoreIrValue
+    Arc::new(RustTreeTuple(items)) as CoreIrValue
 }
 
 #[test]

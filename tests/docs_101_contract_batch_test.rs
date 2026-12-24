@@ -5,7 +5,7 @@ use jax::docs::docs_101 as docs;
 #[test]
 fn docs_101_directory_contract_is_complete() {
     let contract = docs::docs_101_contract();
-    assert!(contract.arrays && contract.default_dtypes && contract.pytrees);
+    assert!(contract.arrays && contract.default_dtypes && contract.rusttrees);
     assert!(contract.random && contract.state);
     assert_eq!(docs::DOCS_101.len(), 5);
     assert!(docs::docs_101_exported("Array"));
@@ -14,7 +14,7 @@ fn docs_101_directory_contract_is_complete() {
 }
 
 #[test]
-fn docs_101_reuses_array_dtype_pytree_and_random_contracts() {
+fn docs_101_reuses_array_dtype_rusttree_and_random_contracts() {
     let host = docs::HostArray::from_vec_f32(vec![1.0, 2.0, 3.0]);
     let array = docs::Array::from_host(host);
     assert_eq!(array.shape(), &[3]);

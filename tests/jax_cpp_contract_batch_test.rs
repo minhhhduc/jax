@@ -1,4 +1,5 @@
 #[path = "../examples/jax_cpp/prog.rs"]
+#[allow(dead_code)]
 mod prog;
 
 #[test]
