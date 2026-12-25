@@ -50,6 +50,19 @@ impl Array {
         NativeArray::from_buffer(buffer).map(Self::from_native)
     }
 
+    pub(crate) fn from_buffer_with_spec(
+        buffer: PjrtBuffer,
+        shape: Vec<usize>,
+        dtype: DType,
+    ) -> Self {
+        let native = NativeArray::from_buffer_with_spec(buffer, shape.clone(), dtype);
+        Self {
+            shape,
+            dtype,
+            storage: Storage::Concrete(Rc::new(native)),
+        }
+    }
+
     pub(crate) fn from_native(array: NativeArray) -> Self {
         Self {
             shape: array.shape().to_vec(),
@@ -68,6 +81,9 @@ impl Array {
     pub(crate) fn from_core(value: CoreIrValue) -> Result<Self, CoreIrError> {
         if let Some(host) = value.downcast_ref::<HostArray>() {
             return Ok(Self::from_host(host.clone()));
+        }
+        if let Some(arr) = value.downcast_ref::<NativeArray>() {
+            return Ok(Self::from_native(arr.clone()));
         }
         let aval = if let Some(tracer) = value.downcast_ref::<DynamicJaxprTracer>() {
             tracer.aval()
@@ -100,7 +116,13 @@ impl Array {
     pub(crate) fn to_core(&self) -> Result<CoreIrValue, CoreIrError> {
         match &self.storage {
             Storage::Traced(value) => Ok(value.clone()),
-            Storage::Concrete(array) => Ok(Arc::new(array.to_host()?) as CoreIrValue),
+            Storage::Concrete(array) => {
+                if let Some(host) = array.as_host() {
+                    Ok(Arc::new(host.clone()) as CoreIrValue)
+                } else {
+                    Ok(Arc::new((**array).clone()) as CoreIrValue)
+                }
+            }
         }
     }
 

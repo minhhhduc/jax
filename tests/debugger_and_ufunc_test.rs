@@ -26,7 +26,7 @@ fn debugger_registry_ufunc_info_and_key_reuse_tracker() {
     assert_eq!(*seen.lock().unwrap(), vec!["hit"]);
 
     let add = UfuncInfo::new("add", 2, 1, Some("0"));
-    assert_eq!(add.nargs(), 3);
+    assert_eq!(add.nargs(), 2);
     assert_eq!(add.identity.as_deref(), Some("0"));
     assert!(add.is_binary() && !add.is_unary());
     assert_eq!(add.to_string(), "<jnp.ufunc 'add'>");

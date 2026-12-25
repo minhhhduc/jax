@@ -49,18 +49,18 @@ pub fn slice_range(start: f64, stop: f64, step: f64) -> Result<Vec<f64>, CoreIrE
     if !start.is_finite() || !stop.is_finite() || step == 0.0 || !step.is_finite() {
         return Err(value_error("slice bounds and step must be finite, with a non-zero step"));
     }
-    let mut out = Vec::new();
-    let mut cur = start;
-    if step > 0.0 {
-        while cur < stop {
-            out.push(cur);
-            cur += step;
+    let span = (stop - start) / step;
+    if !span.is_finite() || span <= 0.0 {
+        return Ok(Vec::new());
+    }
+    let count = span.ceil() as usize;
+    let mut out = Vec::with_capacity(count);
+    for i in 0..count {
+        let cur = start + (i as f64) * step;
+        if (step > 0.0 && cur >= stop) || (step < 0.0 && cur <= stop) {
+            break;
         }
-    } else {
-        while cur > stop {
-            out.push(cur);
-            cur += step;
-        }
+        out.push(cur);
     }
     Ok(out)
 }

@@ -247,7 +247,7 @@ fn traced_scalar_left_and_right_f32_f64_i64() {
     )
     .unwrap();
     assert_eq!(consts_f64.len(), 2);
-    assert_eq!(prim_names(&jaxpr_f64), vec!["add", "div"]);
+    assert_eq!(prim_names(&jaxpr_f64), vec!["add", "convert_element_type", "div"]);
     let mlir_f64 = lower_jaxpr_to_stablehlo("scalar_f64", &jaxpr_f64).unwrap();
     assert!(mlir_f64.contains("tensor<3xf64>"), "{mlir_f64}");
 

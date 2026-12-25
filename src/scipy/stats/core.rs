@@ -33,7 +33,7 @@ fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
 fn check_nan_policy(name: &str, nan_policy: &str) -> Result<(), CoreIrError> {
     if !matches!(nan_policy, "propagate" | "omit" | "raise") {
         return Err(value_error(format!(
-            "Illegal nan_policy value {nan_policy:?}; expected one of \
+            "Illegal nan_policy value '{nan_policy}'; expected one of \
              {{'propagate', 'omit', 'raise'}}"
         )));
     }
@@ -51,11 +51,15 @@ fn check_nan_policy(name: &str, nan_policy: &str) -> Result<(), CoreIrError> {
     Ok(())
 }
 
-fn canonical_axis(axis: isize, rank: usize) -> Result<usize, CoreIrError> {
-    let axis = if axis < 0 { rank as isize + axis } else { axis };
+fn canonical_axis(raw_axis: isize, rank: usize) -> Result<usize, CoreIrError> {
+    let axis = if raw_axis < 0 {
+        rank as isize + raw_axis
+    } else {
+        raw_axis
+    };
     if axis < 0 || axis >= rank as isize {
         return Err(value_error(format!(
-            "axis {axis} is out of bounds for array of dimension {rank}"
+            "axis {raw_axis} is out of bounds for array of dimension {rank}"
         )));
     }
     Ok(axis as usize)
@@ -93,7 +97,12 @@ fn lane_view(array: &HostArray, axis: usize) -> Result<LaneView, CoreIrError> {
     let shape = array.shape().to_vec();
     let rank = shape.len();
     let size = shape[axis];
-    let rest: usize = shape.iter().product::<usize>() / size.max(1);
+    let rest: usize = shape
+        .iter()
+        .enumerate()
+        .filter(|&(dim, _)| dim != axis)
+        .map(|(_, &dim)| dim)
+        .product();
     let mut order: Vec<usize> = vec![axis];
     order.extend((0..rank).filter(|&dim| dim != axis));
     let mut inverse = vec![0usize; rank];
@@ -183,6 +192,9 @@ pub fn rankdata(
         return Err(value_error(format!("unknown method '{method}'")));
     }
     let input = host(a)?;
+    if let Some(axis_val) = axis {
+        let _ = canonical_axis(axis_val, input.shape().len())?;
+    }
     let array = if input.shape().is_empty() {
         input
             .reshape(&[1])
@@ -325,20 +337,28 @@ pub fn mode(
     let mut modes = Vec::with_capacity(rest);
     let mut counts = Vec::with_capacity(rest);
     for column in 0..rest {
-        let values = lane_values(&front, column, size)?;
         if size == 0 {
             modes.push(f64::NAN);
             counts.push(0.0);
             continue;
         }
+        let values = lane_values(&front, column, size)?;
         let mut sorted = values.clone();
-        sorted.sort_by(|left, right| left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal));
+        sorted.sort_by(|left, right| match (left.is_nan(), right.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => left.partial_cmp(right).unwrap_or(std::cmp::Ordering::Equal),
+        });
         let mut best_value = sorted[0];
         let mut best_count = 0usize;
         let mut index = 0usize;
         while index < sorted.len() {
             let mut end = index + 1;
-            while end < sorted.len() && sorted[end] == sorted[index] {
+            while end < sorted.len()
+                && (sorted[end] == sorted[index]
+                    || (sorted[end].is_nan() && sorted[index].is_nan()))
+            {
                 end += 1;
             }
             if end - index > best_count {
@@ -361,7 +381,9 @@ pub fn mode(
             .map_err(|error| shape_error(error.to_string()))?;
     let mode_values = restore_lanes(mode_array, axis, &shape, &inverse, 1)?;
 
-    let count_array = if rest == 0 {
+    let count_array = if size == 0 {
+        HostArray::from_vec_f32(counts.iter().map(|&value| value as f32).collect())
+    } else if rest == 0 {
         HostArray::from_vec_i32(Vec::new())
     } else {
         HostArray::from_vec_i32(counts.iter().map(|&value| value as i32).collect())
@@ -458,7 +480,7 @@ pub fn sem(
     let mut results = Vec::with_capacity(out_size);
     for index in 0..out_size {
         let count = counts[index];
-        let variance = if count == 0.0 {
+        let variance = if count == 0.0 || count - ddof <= 0.0 {
             f64::NAN
         } else {
             squared[index] / (count - ddof)

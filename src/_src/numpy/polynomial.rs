@@ -8,6 +8,10 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn type_error(message: impl Into<String>) -> CoreIrError {
+    CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
+}
+
 fn trim_zeros(p: &[f64]) -> Vec<f64> {
     let start = p.iter().position(|&c| c != 0.0).unwrap_or(p.len());
     if start == p.len() {
@@ -49,7 +53,7 @@ pub fn polyadd(a1: &[f64], a2: &[f64]) -> Vec<f64> {
     for (i, &c) in a2.iter().enumerate() {
         out[n - a2.len() + i] += c;
     }
-    trim_zeros(&out)
+    out
 }
 
 /// Subtract two polynomials (`jax.numpy.polysub`).
@@ -61,7 +65,7 @@ pub fn polysub(a1: &[f64], a2: &[f64]) -> Vec<f64> {
 /// Multiply two polynomials (`jax.numpy.polymul`).
 pub fn polymul(a1: &[f64], a2: &[f64]) -> Vec<f64> {
     if a1.is_empty() || a2.is_empty() {
-        return vec![0.0];
+        return vec![0.0; a1.len().max(a2.len()).max(1)];
     }
     let mut out = vec![0.0; a1.len() + a2.len() - 1];
     for (i, &c1) in a1.iter().enumerate() {
@@ -69,7 +73,7 @@ pub fn polymul(a1: &[f64], a2: &[f64]) -> Vec<f64> {
             out[i + j] += c1 * c2;
         }
     }
-    trim_zeros(&out)
+    out
 }
 
 /// Differentiate polynomial `p` `m` times (`jax.numpy.polyder`).
@@ -77,7 +81,7 @@ pub fn polyder(p: &[f64], m: usize) -> Vec<f64> {
     let mut cur = p.to_vec();
     for _ in 0..m {
         if cur.len() <= 1 {
-            return vec![0.0];
+            return Vec::new();
         }
         let deg = cur.len() - 1;
         cur = cur
@@ -87,7 +91,7 @@ pub fn polyder(p: &[f64], m: usize) -> Vec<f64> {
             .map(|(i, &c)| c * (deg - i) as f64)
             .collect();
     }
-    trim_zeros(&cur)
+    cur
 }
 
 /// Integrate polynomial `p` `m` times with constant `k` (`jax.numpy.polyint`).
@@ -136,7 +140,7 @@ pub fn polydiv(u: &[f64], v: &[f64]) -> Result<(Vec<f64>, Vec<f64>), CoreIrError
     if v.len() == 1 && v[0] == 0.0 {
         return Err(value_error("division by zero polynomial"));
     }
-    let mut rem = trim_zeros(u);
+    let mut rem = u.to_vec();
     let v_deg = v.len() - 1;
     if rem.len() < v.len() {
         return Ok((vec![0.0], rem));
@@ -150,7 +154,7 @@ pub fn polydiv(u: &[f64], v: &[f64]) -> Result<(Vec<f64>, Vec<f64>), CoreIrError
             rem[i + j] -= coef * v[j];
         }
     }
-    Ok((trim_zeros(&q), trim_zeros(&rem)))
+    Ok((q, rem))
 }
 
 /// Evaluates polynomial `p` (descending powers) at every point in `xs`.
@@ -159,37 +163,37 @@ pub fn polyval_slice(p: &[f64], xs: &[f64]) -> Vec<f64> {
 }
 
 /// Ordinary least-squares polynomial fit of degree `deg` in descending-power order
-/// (matching `jax.numpy.polyfit`).
+/// (matching `jax.numpy.polyfit`, using `faer` thin SVD for rank-deficient/underdetermined fits).
 pub fn polyfit(x: &[f64], y: &[f64], deg: usize) -> Result<Vec<f64>, CoreIrError> {
-    if x.is_empty() || x.len() != y.len() {
-        return Err(value_error("x and y must be non-empty and equal length"));
+    if x.is_empty() {
+        return Err(type_error("expected non-empty vector for x"));
     }
+    if x.len() != y.len() {
+        return Err(type_error("expected x and y to have same length"));
+    }
+    let n = x.len();
     let m = deg + 1;
-    if x.len() < m {
-        return Err(value_error("polyfit requires at least deg + 1 data points"));
-    }
-    // Build normal equations (V^T V) c = V^T y in descending power order.
-    let mut ata = vec![0.0; m * m];
-    let mut atb = vec![0.0; m];
-    for (&xi, &yi) in x.iter().zip(y.iter()) {
-        let mut powers = vec![1.0; m];
-        for j in (0..m - 1).rev() {
-            powers[j] = powers[j + 1] * xi;
-        }
-        for r in 0..m {
-            atb[r] += powers[r] * yi;
-            for c in 0..m {
-                ata[r * m + c] += powers[r] * powers[c];
+    let v = faer::Mat::<f64>::from_fn(n, m, |r, c| x[r].powi((m - 1 - c) as i32));
+    let svd = v
+        .thin_svd()
+        .map_err(|e| value_error(format!("SVD failed in polyfit: {e:?}")))?;
+    let u = svd.U();
+    let s = svd.S().column_vector();
+    let vt = svd.V();
+    let k = s.nrows();
+    let max_s = (0..k).map(|i| s[i]).fold(0.0_f64, f64::max);
+    let rcond = (n.max(m) as f64) * f64::EPSILON * max_s;
+    let mut c = vec![0.0_f64; m];
+    for i in 0..k {
+        if s[i] > rcond {
+            let ut_y: f64 = (0..n).map(|r| u[(r, i)] * y[r]).sum();
+            let scale = ut_y / s[i];
+            for j in 0..m {
+                c[j] += vt[(j, i)] * scale;
             }
         }
     }
-    let mat = nalgebra::DMatrix::from_row_slice(m, m, &ata);
-    let rhs = nalgebra::DVector::from_column_slice(&atb);
-    let coeffs = mat
-        .lu()
-        .solve(&rhs)
-        .ok_or_else(|| value_error("singular Vandermonde system in polyfit"))?;
-    Ok(coeffs.as_slice().to_vec())
+    Ok(c)
 }
 
 /// Evaluates a Chebyshev series `sum_k c[k] * T_k(x)` using Clenshaw's recurrence.
@@ -279,77 +283,82 @@ pub fn lagval(x: f64, c: &[f64]) -> f64 {
 /// Finds the real/complex roots of polynomial `p` (highest degree first) via Durand-Kerner iteration.
 /// Returns `(re, im)` pairs sorted by real part.
 pub fn roots(p: &[f64], strip_zeros: bool) -> Vec<(f64, f64)> {
-    let start = if strip_zeros {
-        p.iter().position(|&c| c != 0.0).unwrap_or(p.len())
-    } else {
-        0
-    };
-    let coeffs = &p[start..];
-    if coeffs.len() <= 1 {
+    if p.len() <= 1 {
         return Vec::new();
     }
-    let lead = coeffs[0];
-    let deg = coeffs.len() - 1;
-    let monic: Vec<f64> = coeffs.iter().map(|&c| c / lead).collect();
-    if deg == 1 {
-        return vec![(-monic[1], 0.0)];
-    }
-    if deg == 2 {
-        let b = monic[1];
-        let c = monic[2];
-        let disc = b * b - 4.0 * c;
-        let mut out = if disc >= 0.0 {
-            let s = disc.sqrt();
-            vec![((-b - s) * 0.5, 0.0), ((-b + s) * 0.5, 0.0)]
+    let total_deg = p.len() - 1;
+    let start = p.iter().position(|&c| c != 0.0).unwrap_or(p.len());
+    let coeffs = &p[start..];
+    let mut result = if coeffs.len() <= 1 {
+        Vec::new()
+    } else {
+        let lead = coeffs[0];
+        let deg = coeffs.len() - 1;
+        let monic: Vec<f64> = coeffs.iter().map(|&c| c / lead).collect();
+        if deg == 1 {
+            vec![(-monic[1], 0.0)]
+        } else if deg == 2 {
+            let b = monic[1];
+            let c = monic[2];
+            let disc = b * b - 4.0 * c;
+            let mut out = if disc >= 0.0 {
+                let s = disc.sqrt();
+                vec![((-b - s) * 0.5, 0.0), ((-b + s) * 0.5, 0.0)]
+            } else {
+                let s = (-disc).sqrt();
+                vec![(-b * 0.5, -s * 0.5), (-b * 0.5, s * 0.5)]
+            };
+            out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            out
         } else {
-            let s = (-disc).sqrt();
-            vec![(-b * 0.5, -s * 0.5), (-b * 0.5, s * 0.5)]
-        };
-        out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-        return out;
-    }
-    let cmul = |a: (f64, f64), b: (f64, f64)| (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
-    let cdiv = |a: (f64, f64), b: (f64, f64)| {
-        let denom = b.0 * b.0 + b.1 * b.1;
-        ((a.0 * b.0 + a.1 * b.1) / denom, (a.1 * b.0 - a.0 * b.1) / denom)
-    };
-    let eval_poly = |z: (f64, f64)| {
-        let mut acc = (monic[0], 0.0);
-        for &c in &monic[1..] {
-            let p = cmul(acc, z);
-            acc = (p.0 + c, p.1);
-        }
-        acc
-    };
-    let radius = 1.0 + monic[1..].iter().map(|c| c.abs()).fold(0.0_f64, f64::max);
-    let mut z: Vec<(f64, f64)> = (0..deg)
-        .map(|k| {
-            let angle = 2.0 * std::f64::consts::PI * (k as f64) / (deg as f64) + 0.37;
-            (radius * angle.cos(), radius * angle.sin())
-        })
-        .collect();
-    for _ in 0..500 {
-        let mut max_step = 0.0_f64;
-        for i in 0..deg {
-            let mut denom = (1.0, 0.0);
-            for j in 0..deg {
-                if i != j {
-                    denom = cmul(denom, (z[i].0 - z[j].0, z[i].1 - z[j].1));
+            let cmul = |a: (f64, f64), b: (f64, f64)| (a.0 * b.0 - a.1 * b.1, a.0 * b.1 + a.1 * b.0);
+            let cdiv = |a: (f64, f64), b: (f64, f64)| {
+                let denom = b.0 * b.0 + b.1 * b.1;
+                ((a.0 * b.0 + a.1 * b.1) / denom, (a.1 * b.0 - a.0 * b.1) / denom)
+            };
+            let eval_poly = |z: (f64, f64)| {
+                let mut acc = (monic[0], 0.0);
+                for &c in &monic[1..] {
+                    let p = cmul(acc, z);
+                    acc = (p.0 + c, p.1);
+                }
+                acc
+            };
+            let radius = 1.0 + monic[1..].iter().map(|c| c.abs()).fold(0.0_f64, f64::max);
+            let mut z: Vec<(f64, f64)> = (0..deg)
+                .map(|k| {
+                    let angle = 2.0 * std::f64::consts::PI * (k as f64) / (deg as f64) + 0.37;
+                    (radius * angle.cos(), radius * angle.sin())
+                })
+                .collect();
+            for _ in 0..500 {
+                let mut max_step = 0.0_f64;
+                for i in 0..deg {
+                    let mut denom = (1.0, 0.0);
+                    for j in 0..deg {
+                        if i != j {
+                            denom = cmul(denom, (z[i].0 - z[j].0, z[i].1 - z[j].1));
+                        }
+                    }
+                    let delta = cdiv(eval_poly(z[i]), denom);
+                    z[i] = (z[i].0 - delta.0, z[i].1 - delta.1);
+                    max_step = max_step.max((delta.0 * delta.0 + delta.1 * delta.1).sqrt());
+                }
+                if max_step < 1e-12 {
+                    break;
                 }
             }
-            let delta = cdiv(eval_poly(z[i]), denom);
-            z[i] = (z[i].0 - delta.0, z[i].1 - delta.1);
-            max_step = max_step.max((delta.0 * delta.0 + delta.1 * delta.1).sqrt());
+            for root in &mut z {
+                if root.1.abs() < 1e-10 {
+                    root.1 = 0.0;
+                }
+            }
+            z.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+            z
         }
-        if max_step < 1e-12 {
-            break;
-        }
+    };
+    if !strip_zeros {
+        result.resize(total_deg, (f64::NAN, f64::NAN));
     }
-    for root in &mut z {
-        if root.1.abs() < 1e-10 {
-            root.1 = 0.0;
-        }
-    }
-    z.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
-    z
+    result
 }

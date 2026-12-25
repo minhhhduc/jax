@@ -18,8 +18,15 @@ impl NpVectorClock {
     }
 
     pub fn update(&mut self, other: &Self) {
-        for (a, &b) in self.clock.iter_mut().zip(other.clock.iter()) {
-            *a = (*a).max(b);
+        if other.clock.len() == 1 {
+            let b = other.clock[0];
+            for a in &mut self.clock {
+                *a = (*a).max(b);
+            }
+        } else {
+            for (a, &b) in self.clock.iter_mut().zip(other.clock.iter()) {
+                *a = (*a).max(b);
+            }
         }
     }
 

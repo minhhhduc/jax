@@ -49,7 +49,7 @@ fn stax_contracts_preserve_defaults_descriptors_and_validation() {
     assert!(BatchNorm(&[], 1e-5, true, true).is_err());
     assert_eq!(dropout_default(0.5).unwrap().name, "Dropout");
     assert_eq!(Dropout(0.5, "eval").unwrap().name, "Dropout");
-    assert!(Dropout(0.0, "train").is_err());
+    assert_eq!(Dropout(0.0, "train").unwrap().name, "Dropout");
     assert_eq!(fan_in_concat_default().name, "FanInConcat");
     assert_eq!(MaxPoolWithSpec(&[2, 2], None, "VALID", "NHWC").unwrap().name, "MaxPool");
     assert_eq!(AvgPoolWithSpec(&[2, 2], None, "VALID", "NCHW").unwrap().name, "AvgPool");

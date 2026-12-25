@@ -134,12 +134,11 @@ pub fn cg(
     let matrix = values(matrix_host);
     let b_values = values(rhs_host);
     let iterations = maxiter.unwrap_or(10 * n);
-    let residual_tolerance = tol * norm(&b_values).max(1.0);
+    let stop = (tol * norm(&b_values)).max(atol);
     let mut x = vec![0.0; n];
     let mut r = b_values.clone();
     let mut p = r.clone();
     let mut rs_old = dot(&r, &r);
-    let stop = if atol > 0.0 { atol } else { residual_tolerance };
     for _ in 0..iterations {
         if rs_old.sqrt() <= stop {
             break;

@@ -10,7 +10,9 @@ fn bcoo_fromdense_todense_and_matvec() {
     assert_eq!(sp.todense().unwrap(), dense);
     assert_eq!(sp.matvec(&[10.0, 20.0, 30.0]).unwrap(), vec![70.0, 60.0]);
     assert!(sp.matvec(&[1.0]).is_err());
-    assert!(BCOO::new(vec![1.0], vec![[5, 0]], [2, 3]).is_err());
+    // In JAX 0.12.1 BCOO allows OOB padding indices and drops them on materialization.
+    let padded = BCOO::new(vec![1.0], vec![[5, 0]], [2, 3]).unwrap();
+    assert_eq!(padded.todense().unwrap(), vec![0.0; 6]);
 }
 
 #[test]
@@ -33,8 +35,9 @@ fn csr_constructor_validates_structure() {
         indptr: vec![0],
         shape: [1, 1],
     };
-    assert!(malformed.matvec(&[1.0]).is_err());
-    assert!(malformed.todense().is_err());
+    // Unsorted / OOB coordinates are dropped/canonicalized on materialization in JAX 0.12.1.
+    assert_eq!(malformed.matvec(&[1.0]).unwrap(), vec![0.0]);
+    assert_eq!(malformed.todense().unwrap(), vec![0.0]);
     assert!(CSR::fromdense(&[], [usize::MAX, 2]).is_err());
 }
 
@@ -53,8 +56,9 @@ fn sparse_materialization_uses_validated_native_boundaries() {
         indices: vec![[2, 0]],
         shape: [1, 1],
     };
-    assert!(malformed.todense().is_err());
-    assert!(malformed.matvec(&[1.0]).is_err());
+    // JAX 0.12.1 drops out-of-bounds BCOO padding coordinates on materialization.
+    assert_eq!(malformed.todense().unwrap(), vec![0.0]);
+    assert_eq!(malformed.matvec(&[1.0]).unwrap(), vec![0.0]);
 }
 
 #[test]

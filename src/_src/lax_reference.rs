@@ -17,7 +17,7 @@
 use ndarray::ArrayD;
 use ndarray_einsum::einsum;
 use num_bigint::BigInt;
-use num_complex::Complex32;
+use num_complex::{Complex32, Complex64};
 
 use super::dtypes::DType;
 use super::host_array::{
@@ -88,36 +88,30 @@ pub fn ceil(x: &HostArray) -> Result<HostArray, HostArrayError> {
 
 /// Source `round`: round-half-away-from-zero via trunc(x + copysign(nextafter(.5, 0))).
 pub fn round(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    let dtype = x.dtype();
-    let half = x.zip_float(&fill_like(x, HostScalar::F64(0.0))?, |_, _| 0.0)?;
-    let _ = half;
-    let half_value: f64 = 0.5;
-    let nextafter_half = nextafter_constant(half_value, 0.0, dtype);
-    let zero = fill_like(x, HostScalar::F64(0.0))?;
-    let signed = zero.zip_float(x, |_, value| nextafter_half.copysign(value))?;
-    let shifted = x.binary(&signed, BinOp::Add)?;
-    let dtype = x.dtype();
-    let result = shifted.map_float(|value| value.trunc())?;
-    cast_like(&result, dtype)
+    let storage = match x.storage() {
+        HostStorage::F32(vals) => {
+            let half = nextafter_f32(0.5, 0.0);
+            HostStorage::F32(vals.iter().map(|&v| (v + half.copysign(v)).trunc()).collect())
+        }
+        HostStorage::F64(vals) => {
+            let half = nextafter_f64(0.5, 0.0);
+            HostStorage::F64(vals.iter().map(|&v| (v + half.copysign(v)).trunc()).collect())
+        }
+        _ => {
+            let dtype = x.dtype();
+            let half = nextafter_constant(0.5, 0.0, dtype);
+            let result = as_f64(x)?.map_float(|v| (v + half.copysign(v)).trunc())?;
+            return cast_like(&result, dtype);
+        }
+    };
+    HostArray::from_storage(x.shape().to_vec(), storage)
 }
 
 fn nextafter_constant(from: f64, to: f64, dtype: DType) -> f64 {
-    let from = if dtype == DType::Float32 {
-        f64::from(from as f32)
-    } else {
-        from
-    };
-    let mut candidate = from;
-    if from < to {
-        candidate = f64::from_bits(from.to_bits() + 1);
-    } else if from > to {
-        candidate = f64::from_bits(from.to_bits() - 1);
-    }
     if dtype == DType::Float32 {
-        f64::from(candidate as f32)
-    } else {
-        candidate
+        return f64::from(nextafter_f32(from as f32, to as f32));
     }
+    nextafter_f64(from, to)
 }
 
 pub fn nextafter(x: &HostArray, y: &HostArray) -> Result<HostArray, HostArrayError> {
@@ -184,8 +178,27 @@ pub fn is_finite(x: &HostArray) -> Result<HostArray, HostArrayError> {
     x.unary(UnOp::IsFinite)
 }
 
+fn map_float_or_complex(
+    x: &HostArray,
+    real_op: impl Fn(f64) -> f64,
+    c32_op: impl Fn(Complex32) -> Complex32,
+    c64_op: impl Fn(Complex64) -> Complex64,
+) -> Result<HostArray, HostArrayError> {
+    match x.storage() {
+        HostStorage::C64(values) => HostArray::from_storage(
+            x.shape().to_vec(),
+            HostStorage::C64(values.iter().copied().map(c32_op).collect()),
+        ),
+        HostStorage::C128(values) => HostArray::from_storage(
+            x.shape().to_vec(),
+            HostStorage::C128(values.iter().copied().map(c64_op).collect()),
+        ),
+        _ => x.map_float(real_op),
+    }
+}
+
 pub fn exp(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::exp)
+    map_float_or_complex(x, f64::exp, Complex32::exp, Complex64::exp)
 }
 
 pub fn exp2(x: &HostArray) -> Result<HostArray, HostArrayError> {
@@ -255,7 +268,7 @@ pub fn tanh(x: &HostArray) -> Result<HostArray, HostArrayError> {
 }
 
 pub fn sin(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::sin)
+    map_float_or_complex(x, f64::sin, Complex32::sin, Complex64::sin)
 }
 
 pub fn cos(x: &HostArray) -> Result<HostArray, HostArrayError> {
@@ -432,7 +445,7 @@ pub fn tanpi(x: &HostArray) -> Result<HostArray, HostArrayError> {
     };
     res = where_select(
         &at.binary(&scalar_f64(1.0)?, BinOp::Equal)?,
-        &copysign_like(&t, 0.0)?.map_float(|value| value.copysign(-0.0))?,
+        &copysign_like(&t, 0.0)?.map_float(|value| -value)?,
         &res,
     )?;
     res = where_select(
@@ -442,7 +455,7 @@ pub fn tanpi(x: &HostArray) -> Result<HostArray, HostArrayError> {
     )?;
     res = where_select(
         &at.binary(&scalar_f64(1.5)?, BinOp::Equal)?,
-        &copysign_like(&t, f64::INFINITY)?.map_float(|value| value.copysign(-0.0))?,
+        &copysign_like(&t, f64::INFINITY)?.map_float(|value| -value)?,
         &res,
     )?;
     let one_quarter = at.binary(&scalar_f64(0.25)?, BinOp::Equal)?.binary(
@@ -547,11 +560,30 @@ pub fn imag(x: &HostArray) -> Result<HostArray, HostArrayError> {
 
 /// Source `complex(x, y)`: `x + 1j * y`.
 pub fn complex(x: &HostArray, y: &HostArray) -> Result<HostArray, HostArrayError> {
-    let imaginary = y.binary(
-        &HostArray::scalar(HostScalar::C64(Complex32::new(0.0, 1.0)))?,
-        BinOp::Multiply,
-    )?;
-    x.binary(&imaginary, BinOp::Add)
+    let shape = broadcast_shapes(x.shape(), y.shape())?;
+    let re_dt = if x.dtype() == DType::Float64 || y.dtype() == DType::Float64 {
+        DType::Float64
+    } else {
+        DType::Float32
+    };
+    let x = x.cast(re_dt)?.broadcast_to(&shape)?;
+    let y = y.cast(re_dt)?.broadcast_to(&shape)?;
+    let storage = match (x.storage(), y.storage()) {
+        (HostStorage::F32(re), HostStorage::F32(im)) => HostStorage::C64(
+            re.iter()
+                .zip(im.iter())
+                .map(|(&r, &i)| Complex32::new(r, i))
+                .collect(),
+        ),
+        (HostStorage::F64(re), HostStorage::F64(im)) => HostStorage::C128(
+            re.iter()
+                .zip(im.iter())
+                .map(|(&r, &i)| num_complex::Complex64::new(r, i))
+                .collect(),
+        ),
+        _ => unreachable!("cast to float32/float64 yields F32/F64 storage"),
+    };
+    HostArray::from_storage(shape, storage)
 }
 
 /// Source `mul`.
@@ -903,15 +935,23 @@ pub fn population_count(x: &HostArray) -> Result<HostArray, HostArrayError> {
         ));
     }
     let bits = integer_bits(dtype);
+    let signed_narrow = matches!(dtype, DType::Int8 | DType::Int16);
     let mut out = Vec::with_capacity(x.size());
     for index in 0..x.size() {
-        let value = integer_at(x.storage(), index) as u128;
-        let value = if bits == 128 {
-            value
+        let raw = integer_at(x.storage(), index);
+        let count = if signed_narrow {
+            // Reference promotes signed inputs narrower than 32 bits to int32 before counting.
+            (raw as i32 as u32).count_ones()
         } else {
-            value % (1u128 << bits)
+            let value = raw as u128;
+            let value = if bits == 128 {
+                value
+            } else {
+                value % (1u128 << bits)
+            };
+            value.count_ones()
         };
-        out.push(value.count_ones());
+        out.push(count);
     }
     integers_from_u128(&out, x.shape(), dtype)
 }
@@ -1281,11 +1321,17 @@ pub fn dynamic_slice(
 ) -> Result<HostArray, HostArrayError> {
     let mut ranges = Vec::with_capacity(operand.ndim());
     for (dim, (start, size)) in start_indices.iter().zip(slice_sizes.iter()).enumerate() {
-        let start = usize::try_from(*start).map_err(|_| {
+        let dim_len = operand.shape()[dim];
+        let adjusted = if *start < 0 {
+            start + dim_len as i64
+        } else {
+            *start
+        };
+        let start = usize::try_from(adjusted).map_err(|_| {
             HostArrayError::Message("dynamic_slice: negative start index".to_owned())
         })?;
-        let stop = (start + size).min(operand.shape()[dim]);
-        let start = start.min(operand.shape()[dim]);
+        let stop = (start + size).min(dim_len);
+        let start = start.min(dim_len);
         ranges.push((start, stop));
     }
     let section = operand.slice_ranges(&ranges)?;
@@ -1304,8 +1350,14 @@ pub fn dynamic_update_slice(
 ) -> Result<HostArray, HostArrayError> {
     let starts: Vec<usize> = start_indices
         .iter()
-        .map(|start| {
-            usize::try_from(*start).map_err(|_| {
+        .enumerate()
+        .map(|(dim, start)| {
+            let adjusted = if *start < 0 {
+                start + operand.shape()[dim] as i64
+            } else {
+                *start
+            };
+            usize::try_from(adjusted).map_err(|_| {
                 HostArrayError::Message("dynamic_update_slice: negative start index".to_owned())
             })
         })
@@ -1423,7 +1475,16 @@ fn num_i(value: i128) -> super::host_array::Num {
 }
 
 fn compare_nums(left: Num, right: Num, dtype: DType) -> std::cmp::Ordering {
-    super::host_array::num_ordering(left, right, dtype).unwrap_or(std::cmp::Ordering::Equal)
+    match (left, right) {
+        (Num::F(a), Num::F(b)) => match (a.is_nan(), b.is_nan()) {
+            (true, true) => std::cmp::Ordering::Equal,
+            (true, false) => std::cmp::Ordering::Greater,
+            (false, true) => std::cmp::Ordering::Less,
+            (false, false) => a.total_cmp(&b),
+        },
+        _ => super::host_array::num_ordering(left, right, dtype)
+            .unwrap_or(std::cmp::Ordering::Equal),
+    }
 }
 
 fn gather_along_axis(
@@ -1974,7 +2035,7 @@ pub fn top_k(
     let sliced = indices.slice_ranges(&ranges)?;
     let values = gather_along_axis(operand, &sliced, axis as isize)?;
     let _ = is_stable;
-    Ok((values, sliced))
+    Ok((values, sliced.cast(DType::Int32)?))
 }
 
 fn do_flip_indices(

@@ -59,24 +59,22 @@ fn patch_abseil(copy: &std::path::Path, workspace: &std::path::Path) {
         raw_text = raw_text.replace(raw_old, raw_new);
         fs::write(&raw_hash, raw_text).expect("patch raw hash header");
     }
-    println!(
-        "cargo:rerun-if-changed={}",
+    for patch in [
         workspace
             .join("jax")
             .join("third_party")
             .join("absl")
-            .join("btree.patch")
-            .display()
-    );
-    println!(
-        "cargo:rerun-if-changed={}",
+            .join("btree.patch"),
         workspace
             .join("jax")
             .join("third_party")
             .join("absl")
-            .join("raw_hash_set.patch")
-            .display()
-    );
+            .join("raw_hash_set.patch"),
+    ] {
+        if patch.exists() {
+            println!("cargo:rerun-if-changed={}", patch.display());
+        }
+    }
 }
 fn main() {
     let manifest = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR").expect("CARGO_MANIFEST_DIR"));

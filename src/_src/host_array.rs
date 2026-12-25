@@ -270,7 +270,7 @@ impl HostArray {
 
     /// Source `np.ones`.
     pub fn ones(shape: Vec<usize>, dtype: DType) -> Result<Self, HostArrayError> {
-        Self::full(shape, scalar_one(dtype)?)
+        Self::full(shape, scalar_one(dtype)?)?.cast(dtype)
     }
 
     /// Source `np.full(shape, value)`; the result is materialized.
@@ -1362,22 +1362,107 @@ fn complex_values(storage: &HostStorage) -> Vec<Complex64> {
     }
 }
 
+fn complex_mul_f32(a: Complex32, b: Complex32) -> Complex32 {
+    if a.re.is_finite() && a.im.is_finite() && b.re.is_finite() && b.im.is_finite() {
+        Complex32::new(
+            a.re.mul_add(b.re, -(a.im * b.im)),
+            a.re.mul_add(b.im, a.im * b.re),
+        )
+    } else {
+        a * b
+    }
+}
+
+fn complex_mul_f64(a: Complex64, b: Complex64) -> Complex64 {
+    if a.re.is_finite() && a.im.is_finite() && b.re.is_finite() && b.im.is_finite() {
+        Complex64::new(
+            a.re.mul_add(b.re, -(a.im * b.im)),
+            a.re.mul_add(b.im, a.im * b.re),
+        )
+    } else {
+        a * b
+    }
+}
+
+fn complex_div_f32(a: Complex32, b: Complex32) -> Complex32 {
+    if a.re.is_finite() && a.im.is_finite() && b.re.is_finite() && b.im.is_finite() {
+        if b.re.abs() >= b.im.abs() {
+            if b.re != 0.0 {
+                let r = b.im / b.re;
+                let d = b.re + b.im * r;
+                if d.is_finite() && d != 0.0 {
+                    return Complex32::new((a.re + a.im * r) / d, (a.im - a.re * r) / d);
+                }
+            }
+        } else {
+            let r = b.re / b.im;
+            let d = b.im + b.re * r;
+            if d.is_finite() && d != 0.0 {
+                return Complex32::new((a.re * r + a.im) / d, (a.im * r - a.re) / d);
+            }
+        }
+    }
+    a / b
+}
+
+fn complex_div_f64(a: Complex64, b: Complex64) -> Complex64 {
+    if a.re.is_finite() && a.im.is_finite() && b.re.is_finite() && b.im.is_finite() {
+        if b.re.abs() >= b.im.abs() {
+            if b.re != 0.0 {
+                let r = b.im / b.re;
+                let d = b.re + b.im * r;
+                if d.is_finite() && d != 0.0 {
+                    return Complex64::new((a.re + a.im * r) / d, (a.im - a.re * r) / d);
+                }
+            }
+        } else {
+            let r = b.re / b.im;
+            let d = b.im + b.re * r;
+            if d.is_finite() && d != 0.0 {
+                return Complex64::new((a.re * r + a.im) / d, (a.im * r - a.re) / d);
+            }
+        }
+    }
+    a / b
+}
+
 fn binary_complex(
     left: &HostStorage,
     right: &HostStorage,
     operation: BinOp,
     dtype: DType,
 ) -> Result<HostStorage, HostArrayError> {
+    if dtype == DType::Complex64
+        && let (HostStorage::C64(left_values), HostStorage::C64(right_values)) = (left, right)
+    {
+        let mut out = Vec::with_capacity(left_values.len());
+        for (&left, &right) in left_values.iter().zip(right_values.iter()) {
+            out.push(match operation {
+                BinOp::Add => left + right,
+                BinOp::Subtract => left - right,
+                BinOp::Multiply => complex_mul_f32(left, right),
+                BinOp::TrueDivide => complex_div_f32(left, right),
+                BinOp::Power => left.powc(right),
+                other => {
+                    return Err(HostArrayError::UnsupportedOperation {
+                        operation: other.name(),
+                        dtype,
+                    });
+                }
+            });
+        }
+        return Ok(HostStorage::C64(out));
+    }
     let left_values = complex_values(left);
     let right_values = complex_values(right);
     let mut out = Vec::with_capacity(left_values.len());
-    for (left, right) in left_values.iter().zip(right_values.iter()) {
+    for (&left, &right) in left_values.iter().zip(right_values.iter()) {
         out.push(match operation {
             BinOp::Add => left + right,
             BinOp::Subtract => left - right,
-            BinOp::Multiply => left * right,
-            BinOp::TrueDivide => left / right,
-            BinOp::Power => left.powc(*right),
+            BinOp::Multiply => complex_mul_f64(left, right),
+            BinOp::TrueDivide => complex_div_f64(left, right),
+            BinOp::Power => left.powc(right),
             other => {
                 return Err(HostArrayError::UnsupportedOperation {
                     operation: other.name(),
@@ -2592,30 +2677,52 @@ impl HostArray {
                 left_cols, right_rows
             )));
         }
-        let left_values = storage_to_nums(left.storage());
-        let right_values = storage_to_nums(right.storage());
-        let mut out = Vec::with_capacity(left_rows * right_cols);
-        for row in 0..left_rows {
-            for col in 0..right_cols {
-                let mut accumulator = num_zero(dtype);
-                for inner in 0..left_cols {
-                    let product = num_mul(
-                        left_values[row * left_cols + inner],
-                        right_values[inner * right_cols + col],
-                        dtype,
-                    );
-                    accumulator = num_add(accumulator, product, dtype);
-                }
-                out.push(accumulator);
+        let out_storage = match (left.storage(), right.storage()) {
+            (HostStorage::F64(lv), HostStorage::F64(rv)) if dtype == DType::Float64 => {
+                HostStorage::F64(crate::_src::linalg_adapter::matmul(
+                    lv, left_rows, left_cols, rv, right_cols,
+                ))
             }
-        }
+            (HostStorage::F32(lv), HostStorage::F32(rv)) if dtype == DType::Float32 => {
+                let ma = faer::Mat::from_fn(left_rows, left_cols, |r, c| lv[r * left_cols + c]);
+                let mb = faer::Mat::from_fn(left_cols, right_cols, |r, c| rv[r * right_cols + c]);
+                let mc = &ma * &mb;
+                let mut out = Vec::with_capacity(left_rows * right_cols);
+                for r in 0..left_rows {
+                    for c in 0..right_cols {
+                        out.push(mc[(r, c)]);
+                    }
+                }
+                HostStorage::F32(out)
+            }
+            _ => {
+                let left_values = storage_to_nums(left.storage());
+                let right_values = storage_to_nums(right.storage());
+                let mut out = Vec::with_capacity(left_rows * right_cols);
+                for row in 0..left_rows {
+                    for col in 0..right_cols {
+                        let mut accumulator = num_zero(dtype);
+                        for inner in 0..left_cols {
+                            let product = num_mul(
+                                left_values[row * left_cols + inner],
+                                right_values[inner * right_cols + col],
+                                dtype,
+                            );
+                            accumulator = num_add(accumulator, product, dtype);
+                        }
+                        out.push(accumulator);
+                    }
+                }
+                nums_to_storage(&out, dtype)
+            }
+        };
         let out_shape = match (left_was_vector, right_was_vector) {
             (true, true) => Vec::new(),
             (true, false) => vec![right_cols],
             (false, true) => vec![left_rows],
             (false, false) => vec![left_rows, right_cols],
         };
-        Self::from_parts(out_shape, nums_to_storage(&out, dtype))
+        Self::from_parts(out_shape, out_storage)
     }
 }
 // __PART5__

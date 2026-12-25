@@ -14,8 +14,9 @@ pub fn zeros(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> 
 }
 
 pub fn ones(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> {
-    let array =
-        HostArray::ones(shape.to_vec(), dtype).map_err(|error| shape_error(error.to_string()))?;
+    let array = HostArray::ones(shape.to_vec(), dtype)
+        .and_then(|a| a.cast(dtype))
+        .map_err(|error| shape_error(error.to_string()))?;
     Ok(std::sync::Arc::new(array) as CoreIrValue)
 }
 
@@ -32,11 +33,20 @@ pub fn arange(start: f32, stop: f32, step: f32) -> Result<CoreIrValue, CoreIrErr
     if step == 0.0 {
         return Err(shape_error("arange step must not be zero"));
     }
+    let start64 = f64::from(start);
+    let stop64 = f64::from(stop);
+    let step64 = f64::from(step);
     let mut values = Vec::new();
-    let mut current = start;
-    while (step > 0.0 && current < stop) || (step < 0.0 && current > stop) {
-        values.push(current);
-        current += step;
+    if (step64 > 0.0 && start64 < stop64) || (step64 < 0.0 && start64 > stop64) {
+        let count = ((stop64 - start64) / step64).ceil().max(0.0) as usize;
+        values.reserve(count);
+        for i in 0..count {
+            let current = (start64 + (i as f64) * step64) as f32;
+            if (step > 0.0 && current >= stop) || (step < 0.0 && current <= stop) {
+                break;
+            }
+            values.push(current);
+        }
     }
     Ok(array(values))
 }
@@ -48,27 +58,37 @@ pub fn linspace(
     endpoint: bool,
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let values: Vec<f32> = if num == 0 {
+    let values: Vec<f64> = if num == 0 {
         Vec::new()
     } else if num == 1 {
-        vec![start as f32]
+        vec![start]
     } else {
         let divisor = if endpoint { num - 1 } else { num } as f64;
         let step = (stop - start) / divisor;
-        let mut values: Vec<f32> = (0..num)
-            .map(|index| (start + step * index as f64) as f32)
-            .collect();
+        let mut values: Vec<f64> = (0..num).map(|index| start + step * index as f64).collect();
         if endpoint {
-            values[num - 1] = stop as f32;
+            values[num - 1] = stop;
         }
         values
     };
-    let result = array(values);
-    if dtype == DType::Float32 {
-        Ok(result)
-    } else {
-        astype(&result, dtype)
+    if dtype == DType::Float64 {
+        return Ok(std::sync::Arc::new(HostArray::from_vec_f64(values)) as CoreIrValue);
     }
+    if dtype == DType::Float32 {
+        return Ok(array(values.into_iter().map(|v| v as f32).collect::<Vec<f32>>()));
+    }
+    let is_int = matches!(
+        dtype.kind(),
+        crate::_src::dtypes::DTypeKind::SignedInteger
+            | crate::_src::dtypes::DTypeKind::UnsignedInteger
+    );
+    let prepared: Vec<f64> = if is_int {
+        values.into_iter().map(f64::floor).collect()
+    } else {
+        values
+    };
+    let as_f64 = std::sync::Arc::new(HostArray::from_vec_f64(prepared)) as CoreIrValue;
+    astype(&as_f64, dtype)
 }
 
 pub fn logspace(
@@ -80,6 +100,14 @@ pub fn logspace(
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
     let exponents = linspace(start, stop, num, endpoint, DType::Float64)?;
+    if dtype == DType::Float64 {
+        let exp_arr = host_array(&exponents)?;
+        let crate::_src::host_array::HostStorage::F64(exps) = exp_arr.storage() else {
+            unreachable!("linspace Float64 returns Float64 storage");
+        };
+        let values: Vec<f64> = exps.iter().map(|&e| base.powf(e)).collect();
+        return Ok(std::sync::Arc::new(HostArray::from_vec_f64(values)) as CoreIrValue);
+    }
     let exponent_array = astype(&exponents, DType::Float32)?;
     let base_array = full(&[], HostScalar::F32(base as f32))?;
     let values = power(&base_array, &exponent_array)?;
@@ -102,10 +130,14 @@ pub fn ones_like(a: &CoreIrValue, dtype: Option<DType>) -> Result<CoreIrValue, C
     ones(arr.shape(), dtype.unwrap_or_else(|| arr.dtype()))
 }
 
-/// `jnp.full_like`: returns an array filled with `fill_value` matching `a`'s shape.
+/// `jnp.full_like`: returns an array filled with `fill_value` matching `a`'s shape and dtype.
 pub fn full_like(a: &CoreIrValue, fill_value: HostScalar) -> Result<CoreIrValue, CoreIrError> {
     let arr = host_array(a)?;
-    full(arr.shape(), fill_value)
+    let scalar = HostArray::scalar(fill_value)
+        .and_then(|s| s.cast(arr.dtype()))
+        .and_then(|s| s.broadcast_to(arr.shape()))
+        .map_err(|error| shape_error(error.to_string()))?;
+    Ok(std::sync::Arc::new(scalar) as CoreIrValue)
 }
 
 /// `jnp.geomspace`: numbers spaced evenly on a log scale (geometric progression).
@@ -120,9 +152,13 @@ pub fn geomspace(
         return Err(shape_error("Geometric sequence cannot include zero"));
     }
     if (start < 0.0) != (stop < 0.0) {
-        return Err(shape_error(
-            "geomspace requires start and stop to have the same sign for real dtypes",
-        ));
+        if matches!(dtype, DType::Complex64 | DType::Complex128) {
+            return Err(shape_error(
+                "geomspace requires start and stop to have the same sign for real dtypes",
+            ));
+        }
+        let nans = full(&[num], HostScalar::F64(f64::NAN))?;
+        return astype(&nans, dtype);
     }
     let sign = if start < 0.0 { -1.0 } else { 1.0 };
     let out = logspace(
@@ -154,4 +190,28 @@ pub fn empty(shape: &[usize], dtype: DType) -> Result<CoreIrValue, CoreIrError> 
 /// `jnp.empty_like`: host-backed equivalent matching `a`'s shape and optional `dtype`.
 pub fn empty_like(a: &CoreIrValue, dtype: Option<DType>) -> Result<CoreIrValue, CoreIrError> {
     zeros_like(a, dtype)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::_src::host_array::HostStorage;
+
+    #[test]
+    fn linspace_and_logspace_preserve_f64_and_arange_avoids_drift() {
+        let ls = linspace(0.0, 1.0, 3, true, DType::Float64).unwrap();
+        let ls_h = host_array(&ls).unwrap();
+        let HostStorage::F64(lv) = ls_h.storage() else { panic!() };
+        assert_eq!(lv, &[0.0, 0.5, 1.0]);
+
+        let lg = logspace(0.0, 10.0, 2, 10.0, true, DType::Float64).unwrap();
+        let lg_h = host_array(&lg).unwrap();
+        let HostStorage::F64(gv) = lg_h.storage() else { panic!() };
+        assert!((gv[1] - 1e10_f64).abs() < 1e-3);
+
+        let ar = arange(0.0, 1.0, 0.2).unwrap();
+        let ar_h = host_array(&ar).unwrap();
+        let HostStorage::F32(av) = ar_h.storage() else { panic!() };
+        assert_eq!(av.len(), 5);
+    }
 }

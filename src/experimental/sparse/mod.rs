@@ -34,17 +34,10 @@ impl BCOO {
         dense_len(shape)?;
         if data.len() != indices.len() {
             return Err(value_error(format!(
-                "BCOO data length {} does not match indices length {}",
+                "Invalid data.shape=({},) for nse={}, n_batch=0, n_dense=0",
                 data.len(),
                 indices.len()
             )));
-        }
-        for &[r, c] in &indices {
-            if r >= shape[0] || c >= shape[1] {
-                return Err(value_error(format!(
-                    "BCOO index [{r}, {c}] out of bounds for shape {shape:?}"
-                )));
-            }
         }
         Ok(Self {
             data,
@@ -104,20 +97,16 @@ impl BCOO {
         dense_len(self.shape)?;
         if self.data.len() != self.indices.len() {
             return Err(value_error(format!(
-                "BCOO data length {} does not match indices length {}",
+                "Invalid data.shape=({},) for nse={}, n_batch=0, n_dense=0",
                 self.data.len(),
                 self.indices.len()
             )));
         }
         let mut matrix = sprs::TriMat::with_capacity(self.shape.into(), self.data.len());
         for (&value, &[row, col]) in self.data.iter().zip(self.indices.iter()) {
-            if row >= self.shape[0] || col >= self.shape[1] {
-                return Err(value_error(format!(
-                    "BCOO index [{row}, {col}] out of bounds for shape {:?}",
-                    self.shape
-                )));
+            if row < self.shape[0] && col < self.shape[1] {
+                matrix.add_triplet(row, col, value);
             }
-            matrix.add_triplet(row, col, value);
         }
         Ok(matrix.to_csr())
     }
@@ -133,7 +122,9 @@ pub struct CSR {
 }
 
 impl CSR {
-    /// Construct a CSR matrix after validating its compressed structure.
+    /// Construct a CSR matrix after validating its row-pointer and index bounds.
+    /// Duplicate and unsorted column indices within a row are accepted and
+    /// summed/sorted on conversion via `sprs::TriMat::to_csr()`.
     pub fn new(
         data: Vec<f64>,
         indices: Vec<usize>,
@@ -141,16 +132,22 @@ impl CSR {
         shape: [usize; 2],
     ) -> Result<Self, CoreIrError> {
         dense_len(shape)?;
-        shape[0]
+        let expected_indptr = shape[0]
             .checked_add(1)
             .ok_or_else(|| overflow_error("CSR row pointer shape exceeds usize"))?;
-        sprs::CsMat::try_new(
-            (shape[0], shape[1]),
-            indptr.clone(),
-            indices.clone(),
-            data.clone(),
-        )
-        .map_err(|(_, _, _, error)| value_error(format!("invalid CSR structure: {error}")))?;
+        if indptr.len() != expected_indptr {
+            return Err(value_error(format!(
+                "invalid CSR structure: indptr length {} does not match {}",
+                indptr.len(),
+                expected_indptr
+            )));
+        }
+        if data.len() != indices.len() || indptr.first() != Some(&0) || indptr.last() != Some(&data.len()) {
+            return Err(value_error("invalid CSR structure: inconsistent data/indices/indptr lengths"));
+        }
+        if indptr.windows(2).any(|w| w[0] > w[1]) || indices.iter().any(|&c| c >= shape[1]) {
+            return Err(value_error("invalid CSR structure: out-of-bounds indices or non-monotonic indptr"));
+        }
         Ok(Self {
             data,
             indices,
@@ -206,13 +203,13 @@ impl CSR {
 
     fn as_csr(&self) -> Result<sprs::CsMat<f64>, CoreIrError> {
         dense_len(self.shape)?;
-        sprs::CsMat::try_new(
-            (self.shape[0], self.shape[1]),
-            self.indptr.clone(),
-            self.indices.clone(),
-            self.data.clone(),
-        )
-        .map_err(|(_, _, _, error)| value_error(format!("invalid CSR structure: {error}")))
+        let mut matrix = sprs::TriMat::with_capacity(self.shape.into(), self.data.len());
+        for (row, window) in self.indptr.windows(2).enumerate() {
+            for pos in window[0]..window[1] {
+                matrix.add_triplet(row, self.indices[pos], self.data[pos]);
+            }
+        }
+        Ok(matrix.to_csr())
     }
 
     /// Transpose this CSR matrix, returning a new `[cols, rows]` [`CSR`] matrix

@@ -255,7 +255,13 @@ pub fn align_to(x: i64, alignment: i64) -> Result<i64, CoreIrError> {
     if alignment == 0 {
         return Err(zero_division_error("integer modulo by zero"));
     }
-    let rem = x.rem_euclid(alignment);
+    // Python `%` has the sign of the divisor (`alignment`), unlike `rem_euclid`.
+    let raw = x % alignment;
+    let rem = if raw != 0 && (raw < 0) != (alignment < 0) {
+        raw + alignment
+    } else {
+        raw
+    };
     if rem == 0 {
         return Ok(x);
     }

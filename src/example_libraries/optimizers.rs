@@ -231,7 +231,7 @@ impl Optimizer {
                             / (leaf.slots[1][index] + eps);
                     }
                     OptimizerKind::Sm3 { momentum } => {
-                        leaf.slots[0][index] = leaf.slots[0][index].max(g * g);
+                        leaf.slots[0][index] += g * g;
                         let inverse = if leaf.slots[0][index] > 0.0 {
                             1.0 / leaf.slots[0][index].sqrt()
                         } else {
@@ -572,7 +572,7 @@ pub fn l2_norm(grads: &[f64]) -> f64 {
 /// Clip gradients by global L2 norm (`optimizers.clip_grads`).
 pub fn clip_grads(grads: &[f64], max_norm: f64) -> Vec<f64> {
     let norm = l2_norm(grads);
-    if norm <= max_norm || norm == 0.0 {
+    if norm < max_norm {
         grads.to_vec()
     } else {
         let scale = max_norm / norm;

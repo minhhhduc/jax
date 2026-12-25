@@ -20,8 +20,9 @@ impl LimitInFlightBytes {
 
     pub fn acquire(&mut self, requested: usize) -> Result<(), String> {
         if requested > self.max_bytes {
+            let used = self.max_bytes - self.available_bytes;
             self.max_bytes = requested;
-            self.available_bytes = requested;
+            self.available_bytes = self.max_bytes - used;
         }
         if requested > self.available_bytes {
             return Err(format!(
@@ -34,13 +35,14 @@ impl LimitInFlightBytes {
     }
 
     pub fn release(&mut self, released: usize) -> Result<(), String> {
-        self.available_bytes = self
+        let next = self
             .available_bytes
             .checked_add(released)
             .ok_or_else(|| "TensorStore scratch memory counter overflowed".to_owned())?;
-        if self.available_bytes > self.max_bytes {
+        if next > self.max_bytes {
             return Err("released more TensorStore scratch memory than acquired".to_owned());
         }
+        self.available_bytes = next;
         Ok(())
     }
 

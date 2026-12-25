@@ -124,15 +124,58 @@ pub fn betaln(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
     crate::_src::scipy::betaln::betaln(a, b)
 }
 
-/// `jax.scipy.special.beta` for real operands (`exp(betaln(a, b))`).
+fn is_complex_dtype(dtype: crate::_src::dtypes::DType) -> bool {
+    matches!(
+        dtype,
+        crate::_src::dtypes::DType::Complex32
+            | crate::_src::dtypes::DType::Complex64
+            | crate::_src::dtypes::DType::Complex128
+    )
+}
+
+fn gammasgn_f64(value: f64) -> f64 {
+    if value.is_nan() || (value.is_infinite() && value.is_sign_negative()) {
+        return f64::NAN;
+    }
+    if value == 0.0 {
+        return if value.is_sign_negative() { -1.0 } else { 1.0 };
+    }
+    if value < 0.0 && value.fract() == 0.0 {
+        return f64::NAN;
+    }
+    if value < 0.0 && value.floor().rem_euclid(2.0) == 1.0 {
+        -1.0
+    } else {
+        1.0
+    }
+}
+
+/// `jax.scipy.special.beta` for real operands (`gammasgn(a)*gammasgn(b)*gammasgn(a+b)*exp(betaln(a, b))`).
 pub fn beta(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let log = betaln(a, b)?;
-    let array = value_as_host_array(&log)?;
-    Ok(wrap(
-        array
-            .unary(crate::_src::host_array::UnOp::Exp)
-            .map_err(host_error)?,
-    ))
+    let lhs = value_as_host_array(a)?;
+    let rhs = value_as_host_array(b)?;
+    if is_complex_dtype(lhs.dtype()) || is_complex_dtype(rhs.dtype()) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "beta does not support complex-valued inputs.",
+        )));
+    }
+    let dtype = if lhs.dtype() == crate::_src::dtypes::DType::Float64
+        || rhs.dtype() == crate::_src::dtypes::DType::Float64
+    {
+        crate::_src::dtypes::DType::Float64
+    } else {
+        crate::_src::dtypes::DType::Float32
+    };
+    let lhs = lhs.cast(dtype).map_err(host_error)?;
+    let rhs = rhs.cast(dtype).map_err(host_error)?;
+    let result = lhs
+        .zip_float(&rhs, |av, bv| {
+            let sign = gammasgn_f64(av) * gammasgn_f64(bv) * gammasgn_f64(av + bv);
+            sign * crate::_src::scipy::betaln::scalar_betaln(av, bv).exp()
+        })
+        .map_err(host_error)?;
+    Ok(wrap(result))
 }
 
 /// `jax.scipy.special.bessel_i0e`.
@@ -172,6 +215,8 @@ fn inf_like(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 /// `jax.scipy.special.xlogy`: `x * log(y)` with `xlogy(0, y) = 0`, except that
 /// a NaN `y` still propagates.
 pub fn xlogy(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = crate::_src::scipy::stats::promote_args_inexact(&[x, y])?;
+    let (x, y) = (&promoted[0], &promoted[1]);
     let product = jnp::multiply(x, &jnp::log(y)?)?;
     let zero_x = jnp::equal(x, &const_like(x, 0.0)?)?;
     let nan_y = jnp::isnan(y)?;
@@ -181,6 +226,8 @@ pub fn xlogy(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
 
 /// `jax.scipy.special.xlog1py`: `x * log1p(y)` with `xlog1py(0, y) = 0`.
 pub fn xlog1py(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = crate::_src::scipy::stats::promote_args_inexact(&[x, y])?;
+    let (x, y) = (&promoted[0], &promoted[1]);
     let product = jnp::multiply(x, &jnp::log1p(y)?)?;
     let zero_x = jnp::equal(x, &const_like(x, 0.0)?)?;
     let nan_y = jnp::isnan(y)?;
@@ -196,6 +243,8 @@ pub fn factorial(n: &CoreIrValue, exact: bool) -> Result<CoreIrValue, CoreIrErro
             "factorial with exact=True",
         )));
     }
+    let promoted = crate::_src::scipy::stats::promote_args_inexact(&[n])?;
+    let n = &promoted[0];
     let negative = jnp::less(n, &const_like(n, 0.0)?)?;
     let zero = const_like(n, 0.0)?;
     let one = const_like(n, 1.0)?;
@@ -211,6 +260,8 @@ pub fn comb(
     k: &CoreIrValue,
     repetition: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
+    let promoted = crate::_src::scipy::stats::promote_args_inexact(&[n, k])?;
+    let (n, k) = (&promoted[0], &promoted[1]);
     if repetition {
         let k_zero = jnp::equal(k, &const_like(k, 0.0)?)?;
         let n_nonneg = jnp::greater_equal(n, &const_like(n, 0.0)?)?;
@@ -240,29 +291,60 @@ pub fn comb(
 
 /// `jax.scipy.special.entr`.
 pub fn entr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    if is_complex_dtype(value_as_host_array(x)?.dtype()) {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            "entr does not support complex-valued inputs.",
+        )));
+    }
+    let promoted = crate::_src::scipy::stats::promote_args_inexact(&[x])?;
+    let x = &promoted[0];
+    let is_nan = jnp::isnan(x)?;
     let zero = const_like(x, 0.0)?;
     let negative = jnp::less(x, &zero)?;
     let positive = jnp::greater(x, &zero)?;
     let neg_inf = jnp::negative(&inf_like(x)?)?;
     let entropy = jnp::negative(&jnp::multiply(x, &jnp::log(x)?)?)?;
     let zero_case = jnp::where_(&negative, &neg_inf, &zero)?;
-    jnp::where_(&positive, &entropy, &zero_case)
+    let res = jnp::where_(&positive, &entropy, &zero_case)?;
+    jnp::where_(&is_nan, &nan_like(x)?, &res)
 }
 
-/// Elementwise `x * ln(y)` returning `0.0` when `x == 0.0` (`scipy.special.xlogy`).
+/// Elementwise `x * ln(y)` returning `0.0` when `x == 0.0`, propagating NaN `y`
+/// (`scipy.special.xlogy`).
 pub fn xlogy_f64(x: f64, y: f64) -> f64 {
-    if x == 0.0 { 0.0 } else { x * y.ln() }
+    if y.is_nan() {
+        f64::NAN
+    } else if x == 0.0 {
+        0.0
+    } else {
+        x * y.ln()
+    }
 }
 
 /// Elementwise `x * ln(1 + y)` returning `0.0` when `x == 0.0` (`scipy.special.xlog1py`).
 pub fn xlog1py_f64(x: f64, y: f64) -> f64 {
-    if x == 0.0 { 0.0 } else { x * y.ln_1p() }
+    if y.is_nan() {
+        f64::NAN
+    } else if x == 0.0 {
+        0.0
+    } else {
+        x * y.ln_1p()
+    }
 }
 
 /// Relative entropy `x * ln(x / y) - x + y` (`scipy.special.kl_div`).
 pub fn kl_div_f64(x: f64, y: f64) -> f64 {
-    if x > 0.0 && y > 0.0 {
-        x * (x / y).ln() - x + y
+    if x.is_nan() || y.is_nan() {
+        f64::NAN
+    } else if x > 0.0 && y > 0.0 {
+        let d = x - y;
+        let u = d / y;
+        if u.abs() < 0.5 {
+            x * u.ln_1p() - d
+        } else {
+            x * (x / y).ln() - d
+        }
     } else if x == 0.0 && y >= 0.0 {
         y
     } else {
@@ -365,4 +447,25 @@ pub fn has_special_export(name: &str) -> bool {
 
 pub fn native_boundary(operation: &'static str) -> CoreIrError {
     CoreIrError::UnsupportedProvider { operation }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn entr_and_xlogy_f64_propagate_nan() {
+        let x = Arc::new(HostArray::from_vec_f64(vec![f64::NAN, 0.0])) as CoreIrValue;
+        let out = entr(&x).unwrap();
+        // With default x64 disabled, JAX 0.12.1 canonicalizes float64 input to float32.
+        let crate::_src::host_array::HostStorage::F32(vals) =
+            value_as_host_array(&out).unwrap().storage().clone()
+        else {
+            panic!("expected f32");
+        };
+        assert!(vals[0].is_nan());
+        assert_eq!(vals[1], 0.0);
+        assert!(xlogy_f64(0.0, f64::NAN).is_nan());
+        assert_eq!(xlogy_f64(0.0, 2.0), 0.0);
+    }
 }

@@ -17,7 +17,7 @@ pub fn check_api_version(api_version: Option<&str>) -> Result<(), CoreIrError> {
     {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
-            format!("{v:?} is not available; available versions are: [{ARRAY_API_VERSION:?}]"),
+            format!("api_version='{v}' is not available; available versions are: ['{ARRAY_API_VERSION}']"),
         )));
     }
     Ok(())
@@ -107,6 +107,8 @@ impl ArrayNamespaceInfo {
         for kind in selected {
             let predicate = match *kind {
                 "bool" => |dtype: DType| dtype.kind() == DTypeKind::Bool,
+                "signed integer" => |dtype: DType| dtype.kind() == DTypeKind::SignedInteger,
+                "unsigned integer" => |dtype: DType| dtype.kind() == DTypeKind::UnsignedInteger,
                 "integral" => |dtype: DType| {
                     matches!(
                         dtype.kind(),
@@ -119,7 +121,7 @@ impl ArrayNamespaceInfo {
                 unknown => {
                     return Err(CoreIrError::Source(SourceError::new(
                         SourceErrorClass::KeyError,
-                        format!("unknown Array API dtype kind {unknown:?}"),
+                        format!("'{unknown}'"),
                     )));
                 }
             };

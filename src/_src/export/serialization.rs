@@ -89,8 +89,16 @@ impl ExportedEnvelope {
         Ok(out)
     }
 
-    /// Decode an [`ExportedEnvelope`] from bytes produced by [`Self::serialize`].
+    /// Decode an [`ExportedEnvelope`] from bytes produced by [`Self::serialize`]
+    /// or from an upstream JAX FlatBuffers `Exported` payload.
     pub fn deserialize(bytes: &[u8]) -> Result<Self, CoreIrError> {
+        if bytes.len() >= 4 && &bytes[..4] == EXPORT_MAGIC {
+            return Self::deserialize_jxer(bytes);
+        }
+        Self::deserialize_flatbuffer(bytes)
+    }
+
+    fn deserialize_jxer(bytes: &[u8]) -> Result<Self, CoreIrError> {
         if bytes.len() < 12 || &bytes[..4] != EXPORT_MAGIC {
             return Err(value_error("invalid export envelope header"));
         }
@@ -127,4 +135,97 @@ impl ExportedEnvelope {
             mlir_module: bytes[mlir_start..mlir_end].to_vec(),
         })
     }
+
+    fn deserialize_flatbuffer(bytes: &[u8]) -> Result<Self, CoreIrError> {
+        let invalid = || value_error("invalid export envelope header");
+        let root = fb_u32(bytes, 0).ok_or_else(invalid)? as usize;
+        let vtable_rel = fb_i32(bytes, root).ok_or_else(invalid)?;
+        let vtable = (root as isize)
+            .checked_sub(vtable_rel as isize)
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(invalid)?;
+        let vtable_len = fb_u16(bytes, vtable).ok_or_else(invalid)? as usize;
+        let table_len = vtable
+            .checked_add(2)
+            .and_then(|off| fb_u16(bytes, off))
+            .ok_or_else(invalid)? as usize;
+        if vtable_len < 4
+            || vtable.checked_add(vtable_len).is_none_or(|end| end > bytes.len())
+            || table_len < 4
+            || root.checked_add(table_len).is_none_or(|end| end > bytes.len())
+        {
+            return Err(invalid());
+        }
+        let field = |idx: usize| -> Option<usize> {
+            let slot = 4usize.checked_add(idx.checked_mul(2)?)?;
+            if slot.checked_add(2)? > vtable_len {
+                return None;
+            }
+            let rel = fb_u16(bytes, vtable.checked_add(slot)?)? as usize;
+            (rel != 0 && rel < table_len)
+                .then(|| root.checked_add(rel))
+                .flatten()
+        };
+        let serialization_version = field(0)
+            .and_then(|off| fb_u16(bytes, off))
+            .ok_or_else(invalid)?;
+        if serialization_version == 0 || u32::from(serialization_version) > SERIALIZATION_VERSION {
+            return Err(value_error(expired_error_msg(
+                u32::from(serialization_version),
+                None,
+            )));
+        }
+        let calling_convention_version = field(14)
+            .and_then(|off| fb_u16(bytes, off))
+            .ok_or_else(invalid)?;
+        let version = u32::from(calling_convention_version);
+        if version < MIN_SUPPORTED_CALLING_CONVENTION_VERSION
+            || version > MAX_SUPPORTED_CALLING_CONVENTION_VERSION
+        {
+            return Err(value_error(format!(
+                "unsupported export calling convention version {version}"
+            )));
+        }
+        let name_bytes = field(1)
+            .and_then(|off| fb_vector_slice(bytes, off))
+            .ok_or_else(invalid)?;
+        let function_name = std::str::from_utf8(name_bytes)
+            .map_err(|_| value_error("invalid UTF-8 function name in export envelope"))?
+            .to_owned();
+        let mlir_module = field(13)
+            .and_then(|off| fb_vector_slice(bytes, off))
+            .ok_or_else(invalid)?
+            .to_vec();
+        Ok(Self {
+            version,
+            function_name,
+            mlir_module,
+        })
+    }
+}
+
+fn fb_u16(bytes: &[u8], off: usize) -> Option<u16> {
+    Some(u16::from_le_bytes(
+        bytes.get(off..off.checked_add(2)?)?.try_into().ok()?,
+    ))
+}
+
+fn fb_u32(bytes: &[u8], off: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        bytes.get(off..off.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+fn fb_i32(bytes: &[u8], off: usize) -> Option<i32> {
+    Some(i32::from_le_bytes(
+        bytes.get(off..off.checked_add(4)?)?.try_into().ok()?,
+    ))
+}
+
+fn fb_vector_slice(bytes: &[u8], field_off: usize) -> Option<&[u8]> {
+    let rel = fb_u32(bytes, field_off)? as usize;
+    let vec_off = field_off.checked_add(rel)?;
+    let len = fb_u32(bytes, vec_off)? as usize;
+    let start = vec_off.checked_add(4)?;
+    bytes.get(start..start.checked_add(len)?)
 }

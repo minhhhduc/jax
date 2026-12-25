@@ -221,6 +221,7 @@ make_getter!(
     true
 );
 make_getter!(abs_p, ABS_P, "abs", &[ANY], ResultKind::ComplexBase, true);
+make_getter!(relu_p, RELU_P, "relu", &[NUM], ResultKind::Input, true);
 make_getter!(neg_p, NEG_P, "neg", &[NUM], ResultKind::Input, true);
 make_getter!(sign_p, SIGN_P, "sign", &[NUM], ResultKind::Input, true);
 make_getter!(
@@ -2572,7 +2573,7 @@ pub fn select(
 ) -> Result<super::super::core::CoreIrValue, super::super::core::CoreIrError> {
     bind_host(
         select_p(),
-        &[pred.clone(), on_true.clone(), on_false.clone()],
+        &[pred.clone(), on_false.clone(), on_true.clone()],
         super::super::core::JaxprParams::default(),
     )
 }
@@ -3211,11 +3212,11 @@ pub fn sort_p() -> &'static PrimitiveRef {
                 }
                 let refs: Vec<&AbstractValueRef> = avals.iter().collect();
                 let outs = sort_abstract_eval(&refs, params).map_err(CoreIrError::Source)?;
-                let items: Vec<super::super::tree_util::RustTreeValue> = outs
+                let items: Vec<CoreIrValue> = outs
                     .into_iter()
-                    .map(|aval| std::sync::Arc::new(aval) as super::super::tree_util::RustTreeValue)
+                    .map(|aval| std::sync::Arc::new(aval) as CoreIrValue)
                     .collect();
-                Ok(std::sync::Arc::new(RustTreeTuple(items)) as CoreIrValue)
+                Ok(std::sync::Arc::new(super::super::core::JaxprTuple::new(items)) as CoreIrValue)
             },
         ));
         PrimitiveRef::new(primitive)

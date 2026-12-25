@@ -77,7 +77,9 @@ pub fn segment_max(
     for (&val, &id) in data.iter().zip(segment_ids.iter()) {
         if id >= 0 && (id as usize) < num_segments {
             let slot = &mut out[id as usize];
-            if val > *slot {
+            if val.is_nan() || slot.is_nan() {
+                *slot = f64::NAN;
+            } else if val > *slot {
                 *slot = val;
             }
         }
@@ -96,7 +98,9 @@ pub fn segment_min(
     for (&val, &id) in data.iter().zip(segment_ids.iter()) {
         if id >= 0 && (id as usize) < num_segments {
             let slot = &mut out[id as usize];
-            if val < *slot {
+            if val.is_nan() || slot.is_nan() {
+                *slot = f64::NAN;
+            } else if val < *slot {
                 *slot = val;
             }
         }

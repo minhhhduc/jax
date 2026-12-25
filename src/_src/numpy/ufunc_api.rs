@@ -29,9 +29,9 @@ impl UfuncInfo {
         }
     }
 
-    /// Total number of arguments (`nin + nout`).
+    /// Number of input arguments (`nargs or nin` in upstream `ufunc`).
     pub fn nargs(&self) -> usize {
-        self.nin + self.nout
+        self.nin
     }
 
     pub fn is_unary(&self) -> bool {

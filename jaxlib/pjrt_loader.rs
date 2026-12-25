@@ -3,7 +3,6 @@
 //! This module owns only the platform loader boundary. It does not select a
 //! backend, call PJRT operations, or manufacture a fallback API table.
 
-use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
 #[cfg(unix)]
 use std::ffi::{CStr, c_char, c_int};
@@ -12,7 +11,8 @@ use std::marker::PhantomData;
 use std::mem::{transmute, transmute_copy};
 use std::path::{Path, PathBuf};
 use std::ptr::NonNull;
-use std::rc::{Rc, Weak};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, Weak};
 
 use crate::pjrt_c_api::{PJRT_Api, PjrtAbiError, ValidatedApiPrefix, validate_api_ptr};
 
@@ -133,10 +133,15 @@ pub struct PjrtApi<'owner> {
     pointer: NonNull<PJRT_Api>,
     metadata: ValidatedApiPrefix,
     state: Weak<LibraryState>,
-    _lease: Option<Rc<LibraryState>>,
+    _lease: Option<Arc<LibraryState>>,
     _owner: PhantomData<&'owner PjrtApiLoader>,
-    _not_send_sync: PhantomData<*mut ()>,
 }
+
+// SAFETY: The pointed-to `PJRT_Api` table is immutable after `GetPjrtApi`
+// returns, and `state`/`_lease` use `Arc`/`Weak` over a `Send + Sync`
+// `LibraryState` keeping the library mapped while any owned lease exists.
+unsafe impl Send for PjrtApi<'_> {}
+unsafe impl Sync for PjrtApi<'_> {}
 
 impl<'owner> PjrtApi<'owner> {
     /// Return the copied version and size metadata.
@@ -165,7 +170,6 @@ impl<'owner> PjrtApi<'owner> {
                     .expect("an API view can only be owned while its loader is open"),
             ),
             _owner: PhantomData,
-            _not_send_sync: PhantomData,
         }
     }
 }
@@ -233,16 +237,22 @@ impl PjrtApiLoader {
     /// Copied [`Self::metadata`] remains available after close, but no raw API
     /// view can be created once the native library handle is closed.
     pub fn api(&self) -> Result<PjrtApi<'_>, PjrtLoaderError> {
-        if self.library.state.raw.borrow().is_none() {
+        if self
+            .library
+            .state
+            .raw
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .is_none()
+        {
             return Err(PjrtLoaderError::HandleClosed);
         }
         Ok(PjrtApi {
             pointer: self.api,
             metadata: self.metadata,
-            state: Rc::downgrade(&self.library.state),
+            state: Arc::downgrade(&self.library.state),
             _lease: None,
             _owner: PhantomData,
-            _not_send_sync: PhantomData,
         })
     }
 
@@ -285,28 +295,38 @@ impl PjrtApiLoader {
     /// Needed for real XLA PJRT plugins (such as `pjrt_c_api_cpu_plugin.so`)
     /// whose static C++ destructors can fault during dynamic unload.
     pub fn pin_for_process(&self) {
-        self.library.state.pinned.set(true);
+        self.library.state.pinned.store(true, Ordering::Release);
     }
 
     /// Return whether this library is pinned for the process lifetime.
     pub fn is_pinned(&self) -> bool {
-        self.library.state.pinned.get()
+        self.library.state.pinned.load(Ordering::Acquire)
     }
 }
 
 #[derive(Debug)]
 struct LibraryState {
-    raw: RefCell<Option<NonNull<c_void>>>,
+    raw: Mutex<Option<NonNull<c_void>>>,
     path: PathBuf,
-    pinned: Cell<bool>,
+    pinned: AtomicBool,
 }
+
+// SAFETY: `raw` is protected by `Mutex` and released only when the sole
+// `Arc<LibraryState>` owner closes or drops it; `pinned` is `AtomicBool`;
+// `path` is immutable.
+unsafe impl Send for LibraryState {}
+unsafe impl Sync for LibraryState {}
 
 impl Drop for LibraryState {
     fn drop(&mut self) {
-        if self.pinned.get() {
+        if self.pinned.load(Ordering::Acquire) {
             return;
         }
-        let raw = self.raw.get_mut().take();
+        let raw = self
+            .raw
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
         if let Some(raw) = raw {
             let _ = release_platform_handle(raw);
         }
@@ -315,7 +335,7 @@ impl Drop for LibraryState {
 
 #[derive(Debug)]
 struct LibraryHandle {
-    state: Rc<LibraryState>,
+    state: Arc<LibraryState>,
 }
 
 #[derive(Debug)]
@@ -347,10 +367,10 @@ impl LibraryHandle {
                 }
             })?;
             return Ok(Self {
-                state: Rc::new(LibraryState {
-                    raw: RefCell::new(Some(raw)),
+                state: Arc::new(LibraryState {
+                    raw: Mutex::new(Some(raw)),
                     path: path.to_path_buf(),
-                    pinned: Cell::new(false),
+                    pinned: AtomicBool::new(false),
                 }),
             });
         }
@@ -374,10 +394,10 @@ impl LibraryHandle {
                 code: None,
             })?;
             return Ok(Self {
-                state: Rc::new(LibraryState {
-                    raw: RefCell::new(Some(raw)),
+                state: Arc::new(LibraryState {
+                    raw: Mutex::new(Some(raw)),
                     path: path.to_path_buf(),
-                    pinned: Cell::new(false),
+                    pinned: AtomicBool::new(false),
                 }),
             });
         }
@@ -391,7 +411,12 @@ impl LibraryHandle {
 
     #[allow(clippy::needless_return)]
     fn symbol(&self, symbol: &[u8]) -> Result<*mut c_void, PjrtLoaderError> {
-        let Some(raw) = *self.state.raw.borrow() else {
+        let Some(raw) = *self
+            .state
+            .raw
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        else {
             return Err(PjrtLoaderError::HandleClosed);
         };
         #[cfg(windows)]
@@ -450,10 +475,10 @@ impl LibraryHandle {
 
     #[allow(clippy::needless_return)]
     fn close(&mut self) -> Result<(), PjrtLoaderError> {
-        if self.state.pinned.get() {
+        if self.state.pinned.load(Ordering::Acquire) {
             return Ok(());
         }
-        if Rc::strong_count(&self.state) > 1 {
+        if Arc::strong_count(&self.state) > 1 {
             return Err(PjrtLoaderError::ActiveLeases {
                 path: self.state.path.clone(),
             });
@@ -465,7 +490,12 @@ impl LibraryHandle {
     where
         F: FnMut(NonNull<c_void>) -> Result<(), CloseFailure>,
     {
-        let Some(raw) = *self.state.raw.borrow() else {
+        let Some(raw) = *self
+            .state
+            .raw
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+        else {
             return Ok(());
         };
         if let Err(error) = release(raw) {
@@ -475,14 +505,18 @@ impl LibraryHandle {
                 code: error.code,
             });
         }
-        *self.state.raw.borrow_mut() = None;
+        *self
+            .state
+            .raw
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = None;
         Ok(())
     }
 }
 
 impl Drop for LibraryHandle {
     fn drop(&mut self) {
-        if Rc::strong_count(&self.state) == 1 {
+        if Arc::strong_count(&self.state) == 1 {
             let _ = self.close();
         }
     }
@@ -636,7 +670,13 @@ mod tests {
             .expect_err("injected close must fail");
         assert_eq!(injected_calls, 1);
         assert!(
-            loader.library.state.raw.borrow().is_some(),
+            loader
+                .library
+                .state
+                .raw
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_some(),
             "failed close must retain ownership"
         );
         assert!(error.to_string().contains("injected close failure"));
@@ -644,7 +684,13 @@ mod tests {
 
         loader.close().expect("real retry close must succeed");
         assert!(
-            loader.library.state.raw.borrow().is_none(),
+            loader
+                .library
+                .state
+                .raw
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_none(),
             "successful close clears ownership"
         );
         assert!(matches!(

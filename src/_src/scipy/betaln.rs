@@ -18,8 +18,8 @@ fn host_error(error: HostArrayError) -> CoreIrError {
     ))
 }
 
-fn scalar_betaln(a: f64, b: f64) -> f64 {
-    if a.is_nan() || b.is_nan() {
+pub(crate) fn scalar_betaln(a: f64, b: f64) -> f64 {
+    if a.is_nan() || b.is_nan() || (a.is_infinite() && b.is_infinite()) {
         return f64::NAN;
     }
     if a == 0.0 || b == 0.0 {
@@ -39,11 +39,11 @@ fn scalar_betaln(a: f64, b: f64) -> f64 {
 pub fn betaln(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let lhs = value_as_host_array(a)?;
     let rhs = value_as_host_array(b)?;
-    if matches!(lhs.dtype(), DType::Complex32 | DType::Complex128)
-        || matches!(rhs.dtype(), DType::Complex32 | DType::Complex128)
+    if matches!(lhs.dtype(), DType::Complex32 | DType::Complex64 | DType::Complex128)
+        || matches!(rhs.dtype(), DType::Complex32 | DType::Complex64 | DType::Complex128)
     {
         return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::TypeError,
+            SourceErrorClass::ValueError,
             "betaln does not support complex-valued inputs.",
         )));
     }

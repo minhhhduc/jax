@@ -44,12 +44,15 @@ pub fn initialize(
 pub fn initialize_with_options(options: DistributedInitOptions) -> Result<(), &'static str> {
     let num_processes = options.num_processes.ok_or("Number of processes must be defined.")?;
     let process_id = options.process_id.ok_or("The process id of the current process must be defined.")?;
-    if num_processes == 0 || process_id >= num_processes {
-        return Err("process_id and num_processes must be nonnegative, with process_id < num_processes.");
-    }
     let mut guard = STATE.lock().unwrap_or_else(|e| e.into_inner());
     if guard.is_some() {
         return Err("jax.distributed.initialize() has already been called.");
+    }
+    if options.coordinator_address.is_none() {
+        return Err("coordinator_address should be defined.");
+    }
+    if num_processes == 0 || process_id >= num_processes {
+        return Err("process_id and num_processes must be nonnegative, with process_id < num_processes.");
     }
     *guard = Some(DistributedState {
         coordinator_address: options.coordinator_address,

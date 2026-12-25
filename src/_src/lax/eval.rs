@@ -69,10 +69,14 @@ fn require_args(args: &[HostArray], count: usize, name: &str) -> Result<(), Core
 }
 
 fn as_array(value: &CoreIrValue) -> Result<HostArray, CoreIrError> {
-    (&**value as &dyn Any)
-        .downcast_ref::<HostArray>()
-        .cloned()
-        .ok_or_else(|| provider_error("host evaluation received a non-host value"))
+    let any = &**value as &dyn Any;
+    if let Some(host) = any.downcast_ref::<HostArray>() {
+        return Ok(host.clone());
+    }
+    if let Some(arr) = any.downcast_ref::<Array>() {
+        return arr.to_host();
+    }
+    Err(provider_error("host evaluation received a non-host value"))
 }
 
 fn as_value(array: HostArray) -> CoreIrValue {
@@ -142,7 +146,7 @@ fn eval_lax_primitive(
         }
         "rem" => {
             require_args(arrays, 2, name)?;
-            single(binary(arrays, BinOp::Remainder)?)
+            single(reference::rem(&arrays[0], &arrays[1]).map_err(host_error)?)
         }
         "max" => {
             require_args(arrays, 2, name)?;
@@ -192,21 +196,26 @@ fn eval_lax_primitive(
             require_args(arrays, 2, name)?;
             single(reference::atan2(&arrays[0], &arrays[1]).map_err(host_error)?)
         }
-        "shift_left" | "shift_right_arithmetic" => {
-            use crate::_src::host_array::HostStorage;
+        "shift_left" | "shift_right_arithmetic" | "shift_right_logical" => {
+            use crate::_src::host_array::{HostStorage, broadcast_shapes};
             require_args(arrays, 2, name)?;
-            let shape = arrays[0].shape().to_vec();
-            let storage = match (arrays[0].storage(), arrays[1].storage()) {
+            let shape = broadcast_shapes(arrays[0].shape(), arrays[1].shape()).map_err(host_error)?;
+            let lhs_arr = arrays[0].broadcast_to(&shape).map_err(host_error)?;
+            let rhs_arr = arrays[1].broadcast_to(&shape).map_err(host_error)?;
+            let storage = match (lhs_arr.storage(), rhs_arr.storage()) {
                 (HostStorage::I32(lhs), HostStorage::I32(rhs)) => {
                     let out = lhs
                         .iter()
                         .zip(rhs.iter())
-                        .map(|(&x, &s)| {
-                            let sh = s.clamp(0, 31) as u32;
-                            if name == "shift_left" {
-                                x.wrapping_shl(sh)
-                            } else {
-                                x.wrapping_shr(sh)
+                        .map(|(&x, &s)| match name {
+                            "shift_left" => {
+                                if !(0..32).contains(&s) { 0 } else { x.wrapping_shl(s as u32) }
+                            }
+                            "shift_right_arithmetic" => {
+                                if s < 0 { 0 } else if s >= 32 { x >> 31 } else { x.wrapping_shr(s as u32) }
+                            }
+                            _ => {
+                                if !(0..32).contains(&s) { 0 } else { ((x as u32).wrapping_shr(s as u32)) as i32 }
                             }
                         })
                         .collect();
@@ -216,20 +225,43 @@ fn eval_lax_primitive(
                     let out = lhs
                         .iter()
                         .zip(rhs.iter())
-                        .map(|(&x, &s)| {
-                            let sh = s.clamp(0, 63) as u32;
-                            if name == "shift_left" {
-                                x.wrapping_shl(sh)
-                            } else {
-                                x.wrapping_shr(sh)
+                        .map(|(&x, &s)| match name {
+                            "shift_left" => {
+                                if !(0..64).contains(&s) { 0 } else { x.wrapping_shl(s as u32) }
+                            }
+                            "shift_right_arithmetic" => {
+                                if s < 0 { 0 } else if s >= 64 { x >> 63 } else { x.wrapping_shr(s as u32) }
+                            }
+                            _ => {
+                                if !(0..64).contains(&s) { 0 } else { ((x as u64).wrapping_shr(s as u32)) as i64 }
                             }
                         })
                         .collect();
                     HostStorage::I64(out)
                 }
+                (HostStorage::U32(lhs), HostStorage::U32(rhs)) => {
+                    let out = lhs
+                        .iter()
+                        .zip(rhs.iter())
+                        .map(|(&x, &s)| {
+                            if s >= 32 { 0 } else if name == "shift_left" { x.wrapping_shl(s) } else { x.wrapping_shr(s) }
+                        })
+                        .collect();
+                    HostStorage::U32(out)
+                }
+                (HostStorage::U64(lhs), HostStorage::U64(rhs)) => {
+                    let out = lhs
+                        .iter()
+                        .zip(rhs.iter())
+                        .map(|(&x, &s)| {
+                            if s >= 64 { 0 } else if name == "shift_left" { x.wrapping_shl(s as u32) } else { x.wrapping_shr(s as u32) }
+                        })
+                        .collect();
+                    HostStorage::U64(out)
+                }
                 _ => {
                     return Err(provider_error(format!(
-                        "{name} supports matching I32/I64 host arrays"
+                        "{name} supports matching I32/I64/U32/U64 host arrays"
                     )));
                 }
             };
@@ -238,6 +270,28 @@ fn eval_lax_primitive(
         "abs" => {
             require_args(arrays, 1, name)?;
             single(reference::abs(&arrays[0]).map_err(host_error)?)
+        }
+        "relu" => {
+            use crate::_src::host_array::HostStorage;
+            require_args(arrays, 1, name)?;
+            let zero = HostArray::from_storage(
+                vec![],
+                match arrays[0].dtype() {
+                    DType::Float64 => HostStorage::F64(vec![0.0]),
+                    DType::Float32 => HostStorage::F32(vec![0.0]),
+                    DType::Int64 => HostStorage::I64(vec![0]),
+                    DType::Int32 => HostStorage::I32(vec![0]),
+                    DType::Int16 => HostStorage::I16(vec![0]),
+                    DType::Int8 => HostStorage::I8(vec![0]),
+                    DType::Uint64 => HostStorage::U64(vec![0]),
+                    DType::Uint32 => HostStorage::U32(vec![0]),
+                    DType::Uint16 => HostStorage::U16(vec![0]),
+                    DType::Uint8 => HostStorage::U8(vec![0]),
+                    _ => HostStorage::F32(vec![0.0]),
+                },
+            )
+            .map_err(host_error)?;
+            single(reference::max(&arrays[0], &zero).map_err(host_error)?)
         }
         "neg" => {
             require_args(arrays, 1, name)?;
@@ -705,10 +759,14 @@ fn eval_lax_primitive(
         "dot_general" => {
             require_args(arrays, 2, name)?;
             let dimension_numbers = param_dimension_numbers(params).map_err(CoreIrError::Source)?;
-            single(
-                reference::dot_general(&arrays[0], &arrays[1], &dimension_numbers)
-                    .map_err(host_error)?,
-            )
+            if let Some(result) = fast_dot_general(&arrays[0], &arrays[1], &dimension_numbers) {
+                single(result?)
+            } else {
+                single(
+                    reference::dot_general(&arrays[0], &arrays[1], &dimension_numbers)
+                        .map_err(host_error)?,
+                )
+            }
         }
         "empty" => {
             if !arrays.is_empty() {
@@ -1186,7 +1244,7 @@ fn eval_lax_primitive(
             )?)
         }
         "reduce_sum" | "reduce_max" | "reduce_min" | "reduce_prod" | "reduce_and"
-        | "reduce_or" => {
+        | "reduce_or" | "reduce_xor" => {
             require_args(arrays, 1, name)?;
             let axes_bigint: Vec<num_bigint::BigInt> = param_ints(params, "axes")
                 .map_err(CoreIrError::Source)?
@@ -1211,10 +1269,20 @@ fn eval_lax_primitive(
                 "reduce_min" => reference::ReduceComputation::Min,
                 "reduce_prod" => reference::ReduceComputation::Mul,
                 "reduce_and" => reference::ReduceComputation::And,
-                _ => reference::ReduceComputation::Or,
+                "reduce_or" => reference::ReduceComputation::Or,
+                _ => reference::ReduceComputation::Xor,
             };
-            let init = reduce_identity_scalar(arrays[0].dtype(), computation);
-            single(reference::reduce(&arrays[0], init, computation, &axes).map_err(host_error)?)
+            if matches!(
+                computation,
+                reference::ReduceComputation::And
+                    | reference::ReduceComputation::Or
+                    | reference::ReduceComputation::Xor
+            ) {
+                single(host_reduce_bitwise(&arrays[0], computation, &axes)?)
+            } else {
+                let init = reduce_identity_scalar(arrays[0].dtype(), computation);
+                single(reference::reduce(&arrays[0], init, computation, &axes).map_err(host_error)?)
+            }
         }
         "reduce" => Err(provider_error(format!(
             "{name} has no host execution path; use the native backend"
@@ -1389,7 +1457,93 @@ pub fn eval_primitive_host(
     })
 }
 
+fn fast_dot_general(
+    lhs: &HostArray,
+    rhs: &HostArray,
+    dimension_numbers: &reference::DotDimensionNumbers,
+) -> Option<Result<HostArray, CoreIrError>> {
+    use super::super::host_array::HostStorage;
+    let dtype = lhs.dtype();
+    if dtype != rhs.dtype() || !matches!(dtype, DType::Float32 | DType::Float64) {
+        return None;
+    }
+    let ((lhs_contract, rhs_contract), (lhs_batch, rhs_batch)) = dimension_numbers;
+    if lhs_contract.len() != 1 || rhs_contract.len() != 1 || lhs_batch.len() != rhs_batch.len() {
+        return None;
+    }
+    let b = lhs_batch.len();
+    if lhs.ndim() != b + 2 || rhs.ndim() != b + 2 {
+        return None;
+    }
+    if !(0..b).all(|i| {
+        lhs_batch[i] == i && rhs_batch[i] == i && lhs.shape()[i] == rhs.shape()[i]
+    }) {
+        return None;
+    }
+    if lhs_contract[0] != b + 1 || rhs_contract[0] != b {
+        return None;
+    }
+    let m = lhs.shape()[b];
+    let k = lhs.shape()[b + 1];
+    let n = rhs.shape()[b + 1];
+    if rhs.shape()[b] != k {
+        return None;
+    }
+    if b == 0 {
+        return Some(lhs.matmul(rhs).map_err(host_error));
+    }
+    let batch_count: usize = lhs.shape()[..b].iter().product();
+    let mut out_shape = lhs.shape()[..b].to_vec();
+    out_shape.push(m);
+    out_shape.push(n);
+    let lhs_stride = m * k;
+    let rhs_stride = k * n;
+    let out_stride = m * n;
+    let storage = match (lhs.storage(), rhs.storage()) {
+        (HostStorage::F64(lv), HostStorage::F64(rv)) => {
+            if batch_count == 0 || m == 0 || n == 0 {
+                HostStorage::F64(Vec::new())
+            } else if k == 0 {
+                HostStorage::F64(vec![0.0; batch_count * out_stride])
+            } else {
+                let mut out = Vec::with_capacity(batch_count * out_stride);
+                for batch in 0..batch_count {
+                    let a = &lv[batch * lhs_stride..(batch + 1) * lhs_stride];
+                    let b_mat = &rv[batch * rhs_stride..(batch + 1) * rhs_stride];
+                    out.extend_from_slice(&crate::_src::linalg_adapter::matmul(a, m, k, b_mat, n));
+                }
+                HostStorage::F64(out)
+            }
+        }
+        (HostStorage::F32(lv), HostStorage::F32(rv)) => {
+            if batch_count == 0 || m == 0 || n == 0 {
+                HostStorage::F32(Vec::new())
+            } else if k == 0 {
+                HostStorage::F32(vec![0.0; batch_count * out_stride])
+            } else {
+                let mut out = Vec::with_capacity(batch_count * out_stride);
+                for batch in 0..batch_count {
+                    let a = &lv[batch * lhs_stride..(batch + 1) * lhs_stride];
+                    let b_mat = &rv[batch * rhs_stride..(batch + 1) * rhs_stride];
+                    let ma = faer::Mat::from_fn(m, k, |r, c| a[r * k + c]);
+                    let mb = faer::Mat::from_fn(k, n, |r, c| b_mat[r * n + c]);
+                    let mc = &ma * &mb;
+                    for r in 0..m {
+                        for c in 0..n {
+                            out.push(mc[(r, c)]);
+                        }
+                    }
+                }
+                HostStorage::F32(out)
+            }
+        }
+        _ => return None,
+    };
+    Some(HostArray::from_storage(out_shape, storage).map_err(host_error))
+}
+
 fn host_iota(shape: &[BigInt], dtype: DType, dimension: BigInt) -> Result<HostArray, CoreIrError> {
+    use super::super::host_array::HostStorage;
     let shape: Vec<usize> = shape
         .iter()
         .map(|dim| to_usize(dim, "iota shape dimension"))
@@ -1403,27 +1557,36 @@ fn host_iota(shape: &[BigInt], dtype: DType, dimension: BigInt) -> Result<HostAr
     }
     let size: usize = shape.iter().product();
     let strides = super::super::host_array::row_major_strides(&shape);
-    let mut values = Vec::with_capacity(size);
-    for flat in 0..size {
-        let coordinate = if *strides.get(dimension).unwrap_or(&0) == 0 {
+    let dim_stride = *strides.get(dimension).unwrap_or(&0);
+    let dim_len = shape[dimension].max(1);
+    let coord_at = |flat: usize| -> usize {
+        if dim_stride == 0 {
             0
         } else {
-            (flat / strides[dimension]) % shape[dimension].max(1)
-        };
-        values.push(super::super::host_array::Num::I(coordinate as i128));
-    }
-    HostArray::from_storage(
-        shape.clone(),
-        super::super::host_array::nums_to_storage(&values, dtype),
-    )
-    .map_err(host_error)
+            (flat / dim_stride) % dim_len
+        }
+    };
+    let storage = match dtype {
+        DType::Int32 => HostStorage::I32((0..size).map(|flat| coord_at(flat) as i32).collect()),
+        DType::Int64 => HostStorage::I64((0..size).map(|flat| coord_at(flat) as i64).collect()),
+        DType::Uint32 => HostStorage::U32((0..size).map(|flat| coord_at(flat) as u32).collect()),
+        DType::Uint64 => HostStorage::U64((0..size).map(|flat| coord_at(flat) as u64).collect()),
+        DType::Float32 => HostStorage::F32((0..size).map(|flat| coord_at(flat) as f32).collect()),
+        DType::Float64 => HostStorage::F64((0..size).map(|flat| coord_at(flat) as f64).collect()),
+        _ => {
+            let values: Vec<super::super::host_array::Num> = (0..size)
+                .map(|flat| super::super::host_array::Num::I(coord_at(flat) as i128))
+                .collect();
+            super::super::host_array::nums_to_storage(&values, dtype)
+        }
+    };
+    HostArray::from_storage(shape, storage).map_err(host_error)
 }
 
 fn host_select(which: &HostArray, cases: &[HostArray]) -> Result<HostArray, CoreIrError> {
     if cases.is_empty() {
         return Err(provider_error("select requires at least one case"));
     }
-    let mut result = cases[0].clone();
     let bool_predicate = which.dtype() == DType::Bool;
     if bool_predicate {
         if cases.len() > 2 {
@@ -1432,16 +1595,23 @@ fn host_select(which: &HostArray, cases: &[HostArray]) -> Result<HostArray, Core
             ));
         }
         if cases.len() == 2 {
-            result = HostArray::where_select(which, &cases[0], &cases[1]).map_err(host_error)?;
+            return HostArray::where_select(which, &cases[1], &cases[0]).map_err(host_error);
         }
-        return Ok(result);
+        return Ok(cases[0].clone());
     }
     let predicate = which.cast(DType::Int64).map_err(host_error)?;
-    for (index, case) in cases.iter().enumerate().skip(1) {
+    let last = cases.len() - 1;
+    let mut result = cases[last].clone();
+    for (index, case) in cases.iter().enumerate().take(last) {
+        let cmp = if index == 0 {
+            BinOp::LessEqual
+        } else {
+            BinOp::Equal
+        };
         let selected = predicate
             .binary(
                 &HostArray::scalar(HostScalar::I64(index as i64)).map_err(host_error)?,
-                BinOp::Equal,
+                cmp,
             )
             .map_err(host_error)?;
         result = HostArray::where_select(&selected, case, &result).map_err(host_error)?;
@@ -1451,8 +1621,12 @@ fn host_select(which: &HostArray, cases: &[HostArray]) -> Result<HostArray, Core
 
 /// Shape of a host-array or traced value (binding helper for the public `lax` API).
 pub fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
-    if let Some(tracer) = (&**value as &dyn Any).downcast_ref::<DynamicJaxprTracer>() {
+    let any = &**value as &dyn Any;
+    if let Some(tracer) = any.downcast_ref::<DynamicJaxprTracer>() {
         return aval_shape(&tracer.aval());
+    }
+    if let Some(arr) = any.downcast_ref::<Array>() {
+        return Ok(arr.shape().to_vec());
     }
     Ok(as_array(value)?.shape().to_vec())
 }
@@ -1626,7 +1800,7 @@ fn host_gather(
                 provider_error("gather offset_dims exceed the sliced operand rank")
             })?;
             output_shape.push(slice_sizes[operand_dim]);
-            offset_positions.push((position, operand_dim));
+            offset_positions.push((position, next_offset));
             next_offset += 1;
         } else {
             output_shape.push(index_space[next_index_dim]);
@@ -1665,18 +1839,21 @@ fn host_gather(
         .iter()
         .map(|&dim| slice_sizes[dim])
         .collect();
+    let slice_strides = super::super::host_array::row_major_strides(&slice_extents);
     let slice_size: usize = slice_extents.iter().product();
 
     let mut output = vec![fill_num.expect("fill default"); output_size];
+    let mut index_coords = vec![0usize; index_space.len()];
+    let mut offset_coords = vec![0usize; slice_extents.len()];
+    let mut base = vec![0i128; operand_rank];
     for index_flat in 0..index_count {
-        let mut index_coords = vec![0usize; index_space.len()];
         let mut remainder = index_flat;
         for dim in 0..index_space.len() {
             let stride = index_space_strides[dim];
             index_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
             remainder %= stride.max(1);
         }
-        let mut base = vec![0i128; operand_rank];
+        base.fill(0);
         let mut skip = false;
         for (position, &operand_dim) in numbers.start_index_map.iter().enumerate() {
             let value = index_values[index_flat * k + position];
@@ -1705,33 +1882,29 @@ fn host_gather(
         if skip {
             continue;
         }
+        // Every start index contributes its base coordinate, including
+        // collapsed dims (which take no offset).
+        let mut base_operand_flat = 0usize;
+        for (operand_dim, &coordinate) in base.iter().enumerate() {
+            base_operand_flat += coordinate as usize * operand_strides[operand_dim];
+        }
+        let mut base_output_flat = 0usize;
+        for &(position, index_dim) in &index_positions {
+            base_output_flat += index_coords[index_dim] * output_strides[position];
+        }
         for slice_flat in 0..slice_size {
-            let mut offset_coords = vec![0usize; slice_extents.len()];
             let mut remainder = slice_flat;
-            let slice_strides = super::super::host_array::row_major_strides(&slice_extents);
             for dim in 0..slice_extents.len() {
                 let stride = slice_strides[dim];
                 offset_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
                 remainder %= stride.max(1);
             }
-            let mut operand_flat = 0usize;
-            // Every start index contributes its base coordinate, including
-            // collapsed dims (which take no offset).
-            for (operand_dim, &coordinate) in base.iter().enumerate() {
-                operand_flat += coordinate as usize * operand_strides[operand_dim];
-            }
+            let mut operand_flat = base_operand_flat;
             for (offset_index, &operand_dim) in offset_operand_dims.iter().enumerate() {
                 operand_flat += offset_coords[offset_index] * operand_strides[operand_dim];
             }
-            let mut output_flat = 0usize;
-            for &(position, index_dim) in &index_positions {
-                output_flat += index_coords[index_dim] * output_strides[position];
-            }
-            for &(position, operand_dim) in &offset_positions {
-                let offset_index = offset_operand_dims
-                    .iter()
-                    .position(|&dim| dim == operand_dim)
-                    .expect("offset dim is sliced");
+            let mut output_flat = base_output_flat;
+            for &(position, offset_index) in &offset_positions {
                 output_flat += offset_coords[offset_index] * output_strides[position];
             }
             output[output_flat] = operand_values[operand_flat];
@@ -1884,17 +2057,23 @@ fn host_scatter(
         .map(num_to_i128)
         .collect();
     let update_values = storage_to_nums(updates.storage());
-    let mut output = operand_values.clone();
+    let mut output = operand_values;
+    let mut is_window_operand = vec![false; operand_rank];
+    for &operand_dim in &window_operand_dims {
+        is_window_operand[operand_dim] = true;
+    }
+    let mut index_coords = vec![0usize; index_space.len()];
+    let mut window_coords = vec![0usize; window_rank];
+    let mut base = vec![0i128; operand_rank];
 
     for index_flat in 0..index_count {
-        let mut index_coords = vec![0usize; index_space.len()];
         let mut remainder = index_flat;
         for dim in 0..index_space.len() {
             let stride = index_space_strides[dim];
             index_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
             remainder %= stride.max(1);
         }
-        let mut base = vec![0i128; operand_rank];
+        base.fill(0);
         let mut skip = false;
         for (position, &operand_dim) in numbers.scatter_dims_to_operand_dims.iter().enumerate() {
             if operand_dim >= operand_rank {
@@ -1941,32 +2120,28 @@ fn host_scatter(
         if skip {
             continue;
         }
+        let mut base_operand_flat = 0usize;
+        for (operand_dim, &start) in base.iter().enumerate() {
+            if !is_window_operand[operand_dim] {
+                base_operand_flat += start as usize * operand_strides[operand_dim];
+            }
+        }
+        let mut base_updates_flat = 0usize;
+        for (index_dim, &updates_dim) in index_positions.iter().enumerate() {
+            base_updates_flat += index_coords[index_dim] * updates_strides[updates_dim];
+        }
         for window_flat in 0..window_size {
-            let mut window_coords = vec![0usize; window_rank];
             let mut remainder = window_flat;
             for dim in 0..window_rank {
                 let stride = window_strides[dim];
                 window_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
                 remainder %= stride.max(1);
             }
-            let mut operand_flat = 0usize;
-            for &operand_dim in &window_operand_dims {
-                let window_index = window_operand_dims
-                    .iter()
-                    .position(|&dim| dim == operand_dim)
-                    .expect("window dim exists");
+            let mut operand_flat = base_operand_flat;
+            for (window_index, &operand_dim) in window_operand_dims.iter().enumerate() {
                 operand_flat += window_coords[window_index] * operand_strides[operand_dim];
             }
-            for (operand_dim, &start) in base.iter().enumerate() {
-                if window_operand_dims.contains(&operand_dim) {
-                    continue;
-                }
-                operand_flat += start as usize * operand_strides[operand_dim];
-            }
-            let mut updates_flat = 0usize;
-            for (index_dim, &updates_dim) in index_positions.iter().enumerate() {
-                updates_flat += index_coords[index_dim] * updates_strides[updates_dim];
-            }
+            let mut updates_flat = base_updates_flat;
             for (window_dim, &updates_dim) in window_positions.iter().enumerate() {
                 updates_flat += window_coords[window_dim] * updates_strides[updates_dim];
             }
@@ -2077,6 +2252,91 @@ enum WindowReducer<'a> {
 
 /// Identity scalar for the fixed reduction primitives (`lax._zero`,
 /// `lax._get_max_identity`, `lax._get_min_identity`, `lax._one`).
+fn host_reduce_bitwise(
+    operand: &HostArray,
+    computation: reference::ReduceComputation,
+    axes: &[isize],
+) -> Result<HostArray, CoreIrError> {
+    use crate::_src::host_array::{HostStorage, row_major_strides};
+    let in_shape = operand.shape();
+    let rank = in_shape.len();
+    let mut reduced = vec![false; rank];
+    for &axis in axes {
+        let idx = if axis < 0 {
+            axis + rank as isize
+        } else {
+            axis
+        };
+        if idx < 0 || idx as usize >= rank {
+            return Err(invalid_parameter(format!(
+                "reduction axis {axis} is out of bounds for rank {rank}"
+            )));
+        }
+        reduced[idx as usize] = true;
+    }
+    let out_shape: Vec<usize> = in_shape
+        .iter()
+        .enumerate()
+        .filter_map(|(i, &d)| (!reduced[i]).then_some(d))
+        .collect();
+    let out_size: usize = out_shape.iter().product();
+    let out_strides = row_major_strides(&out_shape);
+    let in_strides = row_major_strides(in_shape);
+    let out_index_of = |in_flat: usize| -> usize {
+        let mut rem = in_flat;
+        let mut out_flat = 0usize;
+        let mut out_dim = 0usize;
+        for d in 0..rank {
+            let coord = if in_strides[d] == 0 {
+                0
+            } else {
+                rem / in_strides[d]
+            };
+            rem -= coord * in_strides[d];
+            if !reduced[d] {
+                out_flat += coord * out_strides[out_dim];
+                out_dim += 1;
+            }
+        }
+        out_flat
+    };
+    let in_size = operand.size();
+    let op = computation;
+    macro_rules! fold_bits {
+        ($vals:expr, $init:expr, $variant:path) => {{
+            let mut acc = vec![$init; out_size];
+            for in_flat in 0..in_size {
+                let dst = out_index_of(in_flat);
+                let v = $vals[in_flat];
+                acc[dst] = match op {
+                    reference::ReduceComputation::And => acc[dst] & v,
+                    reference::ReduceComputation::Or => acc[dst] | v,
+                    _ => acc[dst] ^ v,
+                };
+            }
+            $variant(acc)
+        }};
+    }
+    let storage = match operand.storage() {
+        HostStorage::Bool(vs) => fold_bits!(vs, matches!(op, reference::ReduceComputation::And), HostStorage::Bool),
+        HostStorage::I8(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { -1 } else { 0 }, HostStorage::I8),
+        HostStorage::I16(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { -1 } else { 0 }, HostStorage::I16),
+        HostStorage::I32(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { -1 } else { 0 }, HostStorage::I32),
+        HostStorage::I64(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { -1 } else { 0 }, HostStorage::I64),
+        HostStorage::U8(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { u8::MAX } else { 0 }, HostStorage::U8),
+        HostStorage::U16(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { u16::MAX } else { 0 }, HostStorage::U16),
+        HostStorage::U32(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { u32::MAX } else { 0 }, HostStorage::U32),
+        HostStorage::U64(vs) => fold_bits!(vs, if matches!(op, reference::ReduceComputation::And) { u64::MAX } else { 0 }, HostStorage::U64),
+        other => {
+            return Err(provider_error(format!(
+                "bitwise reduction does not support dtype {:?}",
+                other.dtype()
+            )));
+        }
+    };
+    HostArray::from_storage(out_shape, storage).map_err(host_error)
+}
+
 fn reduce_identity_scalar(
     dtype: DType,
     computation: reference::ReduceComputation,
@@ -2095,7 +2355,9 @@ fn reduce_identity_scalar(
         Op::Add => {
             if unsigned {
                 HostScalar::U64(0)
-            } else if integer || boolean {
+            } else if boolean {
+                HostScalar::Bool(false)
+            } else if integer {
                 HostScalar::I64(0)
             } else {
                 HostScalar::F64(0.0)
@@ -2104,36 +2366,52 @@ fn reduce_identity_scalar(
         Op::Mul => {
             if unsigned {
                 HostScalar::U64(1)
-            } else if integer || boolean {
+            } else if boolean {
+                HostScalar::Bool(true)
+            } else if integer {
                 HostScalar::I64(1)
             } else {
                 HostScalar::F64(1.0)
             }
         }
-        Op::Max => {
+        Op::Max => match dtype {
+            DType::Uint8 | DType::Uint16 | DType::Uint32 | DType::Uint64 => HostScalar::U64(0),
+            DType::Int8 => HostScalar::I64(i8::MIN as i64),
+            DType::Int16 => HostScalar::I64(i16::MIN as i64),
+            DType::Int32 => HostScalar::I64(i32::MIN as i64),
+            DType::Int64 => HostScalar::I64(i64::MIN),
+            DType::Bool => HostScalar::Bool(false),
+            _ => HostScalar::F64(f64::NEG_INFINITY),
+        },
+        Op::Min => match dtype {
+            DType::Uint8 => HostScalar::U64(u8::MAX as u64),
+            DType::Uint16 => HostScalar::U64(u16::MAX as u64),
+            DType::Uint32 => HostScalar::U64(u32::MAX as u64),
+            DType::Uint64 => HostScalar::U64(u64::MAX),
+            DType::Int8 => HostScalar::I64(i8::MAX as i64),
+            DType::Int16 => HostScalar::I64(i16::MAX as i64),
+            DType::Int32 => HostScalar::I64(i32::MAX as i64),
+            DType::Int64 => HostScalar::I64(i64::MAX),
+            DType::Bool => HostScalar::Bool(true),
+            _ => HostScalar::F64(f64::INFINITY),
+        },
+        Op::And => match dtype {
+            DType::Uint8 => HostScalar::U64(u8::MAX as u64),
+            DType::Uint16 => HostScalar::U64(u16::MAX as u64),
+            DType::Uint32 => HostScalar::U64(u32::MAX as u64),
+            DType::Uint64 => HostScalar::U64(u64::MAX),
+            DType::Int8 | DType::Int16 | DType::Int32 | DType::Int64 => HostScalar::I64(-1),
+            _ => HostScalar::Bool(true),
+        },
+        Op::Or | Op::Xor => {
             if unsigned {
-                HostScalar::U64(u64::MIN)
+                HostScalar::U64(0)
             } else if integer {
-                HostScalar::I64(i64::MIN)
-            } else if boolean {
+                HostScalar::I64(0)
+            } else {
                 HostScalar::Bool(false)
-            } else {
-                HostScalar::F64(f64::NEG_INFINITY)
             }
         }
-        Op::Min => {
-            if unsigned {
-                HostScalar::U64(u64::MAX)
-            } else if integer {
-                HostScalar::I64(i64::MAX)
-            } else if boolean {
-                HostScalar::Bool(true)
-            } else {
-                HostScalar::F64(f64::INFINITY)
-            }
-        }
-        Op::And => HostScalar::Bool(true),
-        Op::Or | Op::Xor => HostScalar::Bool(false),
     }
 }
 
@@ -2194,6 +2472,152 @@ fn host_reduce_window(
     let operand_strides = super::super::host_array::row_major_strides(&operand_shape);
     let window_strides_flat = super::super::host_array::row_major_strides(dimensions);
     let window_size: usize = dimensions.iter().product();
+    if inits.len() != operands.len() {
+        return Err(provider_error(
+            "reduce_window requires one init_value per operand",
+        ));
+    }
+    let mut output_coords = vec![0usize; rank];
+    let mut window_coords = vec![0usize; rank];
+
+    // Fast path for single-operand monoid reductions: avoid boxing every window
+    // element into a HostArray and dispatching HostArray::binary in the inner loop.
+    if let WindowReducer::Monoid(op) = &reducer
+        && operands.len() == 1
+    {
+        use super::super::host_array::HostStorage;
+        let storage = match (operands[0].storage(), inits[0].storage(), *op) {
+            (
+                HostStorage::F32(src),
+                HostStorage::F32(init_slice),
+                BinOp::Add | BinOp::Maximum | BinOp::Minimum,
+            ) if inits[0].shape().is_empty() && init_slice.len() == 1 => {
+                let init_val = init_slice[0];
+                let mut out = Vec::with_capacity(output_size);
+                for output_flat in 0..output_size {
+                    let mut remainder = output_flat;
+                    for dim in 0..rank {
+                        let stride = output_strides[dim];
+                        output_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
+                        remainder %= stride.max(1);
+                    }
+                    let mut acc = init_val;
+                    for window_flat in 0..window_size {
+                        let mut remainder = window_flat;
+                        for dim in 0..rank {
+                            let stride = window_strides_flat[dim];
+                            window_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
+                            remainder %= stride.max(1);
+                        }
+                        let mut element_flat = 0usize;
+                        let mut inside = true;
+                        for dim in 0..rank {
+                            let effective = output_coords[dim] as i64 * strides[dim] as i64
+                                - pads[dim].0
+                                + window_coords[dim] as i64 * window_dilation[dim] as i64;
+                            let base = base_dilation[dim] as i64;
+                            if effective < 0
+                                || effective >= padded_sizes[dim] as i64
+                                || effective % base != 0
+                            {
+                                inside = false;
+                                break;
+                            }
+                            element_flat += (effective / base) as usize * operand_strides[dim];
+                        }
+                        let val = if inside { src[element_flat] } else { init_val };
+                        acc = match *op {
+                            BinOp::Add => acc + val,
+                            BinOp::Maximum => {
+                                if acc.is_nan() || val.is_nan() {
+                                    f32::NAN
+                                } else {
+                                    acc.max(val)
+                                }
+                            }
+                            _ => {
+                                if acc.is_nan() || val.is_nan() {
+                                    f32::NAN
+                                } else {
+                                    acc.min(val)
+                                }
+                            }
+                        };
+                    }
+                    out.push(acc);
+                }
+                Some(HostStorage::F32(out))
+            }
+            (
+                HostStorage::F64(src),
+                HostStorage::F64(init_slice),
+                BinOp::Add | BinOp::Maximum | BinOp::Minimum,
+            ) if inits[0].shape().is_empty() && init_slice.len() == 1 => {
+                let init_val = init_slice[0];
+                let mut out = Vec::with_capacity(output_size);
+                for output_flat in 0..output_size {
+                    let mut remainder = output_flat;
+                    for dim in 0..rank {
+                        let stride = output_strides[dim];
+                        output_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
+                        remainder %= stride.max(1);
+                    }
+                    let mut acc = init_val;
+                    for window_flat in 0..window_size {
+                        let mut remainder = window_flat;
+                        for dim in 0..rank {
+                            let stride = window_strides_flat[dim];
+                            window_coords[dim] = remainder.checked_div(stride).unwrap_or(0);
+                            remainder %= stride.max(1);
+                        }
+                        let mut element_flat = 0usize;
+                        let mut inside = true;
+                        for dim in 0..rank {
+                            let effective = output_coords[dim] as i64 * strides[dim] as i64
+                                - pads[dim].0
+                                + window_coords[dim] as i64 * window_dilation[dim] as i64;
+                            let base = base_dilation[dim] as i64;
+                            if effective < 0
+                                || effective >= padded_sizes[dim] as i64
+                                || effective % base != 0
+                            {
+                                inside = false;
+                                break;
+                            }
+                            element_flat += (effective / base) as usize * operand_strides[dim];
+                        }
+                        let val = if inside { src[element_flat] } else { init_val };
+                        acc = match *op {
+                            BinOp::Add => acc + val,
+                            BinOp::Maximum => {
+                                if acc.is_nan() || val.is_nan() {
+                                    f64::NAN
+                                } else {
+                                    acc.max(val)
+                                }
+                            }
+                            _ => {
+                                if acc.is_nan() || val.is_nan() {
+                                    f64::NAN
+                                } else {
+                                    acc.min(val)
+                                }
+                            }
+                        };
+                    }
+                    out.push(acc);
+                }
+                Some(HostStorage::F64(out))
+            }
+            _ => None,
+        };
+        if let Some(storage) = storage {
+            return Ok(vec![
+                HostArray::from_storage(output_shape, storage).map_err(host_error)?,
+            ]);
+        }
+    }
+
     let operand_values: Vec<Vec<super::super::host_array::Num>> = operands
         .iter()
         .map(|operand| storage_to_nums(operand.storage()))
@@ -2208,17 +2632,11 @@ fn host_reduce_window(
         })
         .collect::<Result<_, _>>()?;
 
-    if inits.len() != operands.len() {
-        return Err(provider_error(
-            "reduce_window requires one init_value per operand",
-        ));
-    }
     let mut result: Vec<Vec<super::super::host_array::Num>> = operands
         .iter()
         .map(|_| Vec::with_capacity(output_size))
         .collect();
     for output_flat in 0..output_size {
-        let mut output_coords = vec![0usize; rank];
         let mut remainder = output_flat;
         for dim in 0..rank {
             let stride = output_strides[dim];
@@ -2227,7 +2645,6 @@ fn host_reduce_window(
         }
         let mut accumulators: Vec<HostArray> = inits.to_vec();
         for window_flat in 0..window_size {
-            let mut window_coords = vec![0usize; rank];
             let mut remainder = window_flat;
             for dim in 0..rank {
                 let stride = window_strides_flat[dim];
@@ -2290,6 +2707,25 @@ fn host_reduce_window(
         .collect()
 }
 
+fn storage_to_f64_vec(storage: &super::super::host_array::HostStorage) -> Vec<f64> {
+    use super::super::host_array::HostStorage;
+    match storage {
+        HostStorage::Bool(v) => v.iter().map(|&x| if x { 1.0 } else { 0.0 }).collect(),
+        HostStorage::I8(v) => v.iter().map(|&x| x as f64).collect(),
+        HostStorage::I16(v) => v.iter().map(|&x| x as f64).collect(),
+        HostStorage::I32(v) => v.iter().map(|&x| x as f64).collect(),
+        HostStorage::I64(v) => v.iter().map(|&x| x as f64).collect(),
+        HostStorage::U8(v) => v.iter().map(|&x| x as f64).collect(),
+        HostStorage::U16(v) => v.iter().map(|&x| x as f64).collect(),
+        HostStorage::U32(v) => v.iter().map(|&x| x as f64).collect(),
+        HostStorage::U64(v) => v.iter().map(|&x| x as f64).collect(),
+        HostStorage::F32(v) => v.iter().map(|&x| x as f64).collect(),
+        HostStorage::F64(v) => v.clone(),
+        HostStorage::C64(v) => v.iter().map(|x| x.re as f64).collect(),
+        HostStorage::C128(v) => v.iter().map(|x| x.re).collect(),
+    }
+}
+
 /// Host `lax.conv_general_dilated` (batch_group_count == 1).
 #[allow(clippy::too_many_arguments)]
 fn host_conv(
@@ -2304,7 +2740,6 @@ fn host_conv(
     rhs_dilation: &[usize],
     feature_group_count: usize,
 ) -> Result<HostArray, CoreIrError> {
-    use super::super::host_array::{num_to_f64, storage_to_nums};
     let lhs_shape = lhs.shape().to_vec();
     let rhs_shape = rhs.shape().to_vec();
     let spatial_rank = out_spec.len().saturating_sub(2);
@@ -2363,14 +2798,8 @@ fn host_conv(
     let out_strides = super::super::host_array::row_major_strides(&out_shape);
     let lhs_strides = super::super::host_array::row_major_strides(&lhs_shape);
     let rhs_strides = super::super::host_array::row_major_strides(&rhs_shape);
-    let lhs_values: Vec<f64> = storage_to_nums(lhs.storage())
-        .into_iter()
-        .map(num_to_f64)
-        .collect();
-    let rhs_values: Vec<f64> = storage_to_nums(rhs.storage())
-        .into_iter()
-        .map(num_to_f64)
-        .collect();
+    let lhs_values = storage_to_f64_vec(lhs.storage());
+    let rhs_values = storage_to_f64_vec(rhs.storage());
     let in_channels_total = lhs_shape[lhs_channel_axis];
     let out_channels_total = rhs_shape[rhs_out_axis];
     if feature_group_count == 0
@@ -2393,60 +2822,175 @@ fn host_conv(
     let kernel_shape: Vec<usize> = rhs_spatial.iter().map(|&axis| rhs_shape[axis]).collect();
     let kernel_size: usize = kernel_shape.iter().product();
     let kernel_strides = super::super::host_array::row_major_strides(&kernel_shape);
+    let out_spatial_shape: Vec<usize> = out_spatial.iter().map(|&axis| out_shape[axis]).collect();
+    let out_spatial_size: usize = out_spatial_shape.iter().product();
+    let out_spatial_strides = super::super::host_array::row_major_strides(&out_spatial_shape);
+    let batch_size = out_shape[out_batch_axis];
+    let k_dim = kernel_size * in_per_group;
     let mut output = vec![0.0f64; out_size];
-    for (out_flat, accumulator_slot) in output.iter_mut().enumerate() {
-        let mut remainder = out_flat;
-        let mut coords = vec![0usize; out_shape.len()];
-        for dim in 0..out_shape.len() {
-            coords[dim] = remainder.checked_div(out_strides[dim]).unwrap_or(0);
-            remainder %= out_strides[dim].max(1);
-        }
-        let batch = coords[out_batch_axis];
-        let out_channel = coords[out_channel_axis];
-        let group = out_channel / out_per_group;
-        let mut accumulator = 0.0f64;
-        for kernel_flat in 0..kernel_size {
-            let mut kr = kernel_flat;
-            let mut spatial_coords = vec![0usize; spatial_rank];
+
+    if batch_size > 0 && out_spatial_size > 0 && k_dim > 0 && out_per_group > 0 {
+        let mut out_spatial_coords = vec![0usize; spatial_rank];
+        let mut spatial_coords = vec![0usize; spatial_rank];
+        let mut lhs_spatial_coords = vec![0usize; spatial_rank];
+        let mut out_spatial_base_offsets = Vec::with_capacity(out_spatial_size);
+        for m in 0..out_spatial_size {
+            let mut rem = m;
+            let mut offset = 0usize;
             for dim in 0..spatial_rank {
-                spatial_coords[dim] = kr.checked_div(kernel_strides[dim]).unwrap_or(0);
-                kr %= kernel_strides[dim].max(1);
+                let c = rem.checked_div(out_spatial_strides[dim]).unwrap_or(0);
+                rem %= out_spatial_strides[dim].max(1);
+                offset += c * out_strides[out_spatial[dim]];
             }
-            let mut lhs_spatial_coords = Vec::with_capacity(spatial_rank);
-            let mut inside = true;
-            for dim in 0..spatial_rank {
-                let (low, _) = padding.get(dim).copied().unwrap_or((0, 0));
-                let effective = coords[out_spatial[dim]] as i64 * strides[dim] as i64 - low
-                    + spatial_coords[dim] as i64 * rhs_dilation[dim] as i64;
-                let dilation = lhs_dilation[dim] as i64;
-                if effective < 0
-                    || effective % dilation != 0
-                    || effective / dilation >= lhs_shape[lhs_spatial[dim]] as i64
-                {
-                    inside = false;
-                    break;
-                }
-                lhs_spatial_coords.push((effective / dilation) as usize);
-            }
-            if !inside {
-                continue;
-            }
-            for in_local in 0..in_per_group {
-                let in_channel = group * in_per_group + in_local;
-                let mut lhs_flat = batch * lhs_strides[lhs_batch_axis]
-                    + in_channel * lhs_strides[lhs_channel_axis];
+            out_spatial_base_offsets.push(offset);
+        }
+        let mut col = vec![0.0f64; out_spatial_size * k_dim];
+        let mut weights = vec![0.0f64; k_dim * out_per_group];
+        for group in 0..feature_group_count {
+            let mut w_all_finite = true;
+            for kernel_flat in 0..kernel_size {
+                let mut kr = kernel_flat;
+                let mut rhs_spatial_base = 0usize;
                 for dim in 0..spatial_rank {
-                    lhs_flat += lhs_spatial_coords[dim] * lhs_strides[lhs_spatial[dim]];
+                    let c = kr.checked_div(kernel_strides[dim]).unwrap_or(0);
+                    kr %= kernel_strides[dim].max(1);
+                    rhs_spatial_base += c * rhs_strides[rhs_spatial[dim]];
                 }
-                let mut rhs_flat =
-                    in_local * rhs_strides[rhs_in_axis] + out_channel * rhs_strides[rhs_out_axis];
-                for dim in 0..spatial_rank {
-                    rhs_flat += spatial_coords[dim] * rhs_strides[rhs_spatial[dim]];
+                for in_local in 0..in_per_group {
+                    let row = kernel_flat * in_per_group + in_local;
+                    let rhs_in_base = rhs_spatial_base + in_local * rhs_strides[rhs_in_axis];
+                    for out_local in 0..out_per_group {
+                        let out_channel = group * out_per_group + out_local;
+                        let v = rhs_values[rhs_in_base + out_channel * rhs_strides[rhs_out_axis]];
+                        w_all_finite &= v.is_finite();
+                        weights[row * out_per_group + out_local] = v;
+                    }
                 }
-                accumulator += lhs_values[lhs_flat] * rhs_values[rhs_flat];
+            }
+            for batch in 0..batch_size {
+                let lhs_batch_base = batch * lhs_strides[lhs_batch_axis];
+                let out_batch_base = batch * out_strides[out_batch_axis];
+                if w_all_finite {
+                    col.fill(0.0);
+                    for m in 0..out_spatial_size {
+                        let mut rem = m;
+                        for dim in 0..spatial_rank {
+                            out_spatial_coords[dim] =
+                                rem.checked_div(out_spatial_strides[dim]).unwrap_or(0);
+                            rem %= out_spatial_strides[dim].max(1);
+                        }
+                        let col_row = &mut col[m * k_dim..(m + 1) * k_dim];
+                        for kernel_flat in 0..kernel_size {
+                            let mut kr = kernel_flat;
+                            let mut inside = true;
+                            for dim in 0..spatial_rank {
+                                let sc = kr.checked_div(kernel_strides[dim]).unwrap_or(0);
+                                kr %= kernel_strides[dim].max(1);
+                                let (low, _) = padding.get(dim).copied().unwrap_or((0, 0));
+                                let effective = out_spatial_coords[dim] as i64 * strides[dim] as i64
+                                    - low
+                                    + sc as i64 * rhs_dilation[dim] as i64;
+                                let dilation = lhs_dilation[dim] as i64;
+                                if effective < 0
+                                    || effective % dilation != 0
+                                    || effective / dilation >= lhs_shape[lhs_spatial[dim]] as i64
+                                {
+                                    inside = false;
+                                    break;
+                                }
+                                lhs_spatial_coords[dim] = (effective / dilation) as usize;
+                            }
+                            if !inside {
+                                continue;
+                            }
+                            let mut lhs_spatial_offset = lhs_batch_base;
+                            for dim in 0..spatial_rank {
+                                lhs_spatial_offset +=
+                                    lhs_spatial_coords[dim] * lhs_strides[lhs_spatial[dim]];
+                            }
+                            let col_slice = &mut col_row
+                                [kernel_flat * in_per_group..(kernel_flat + 1) * in_per_group];
+                            for in_local in 0..in_per_group {
+                                let in_channel = group * in_per_group + in_local;
+                                col_slice[in_local] = lhs_values
+                                    [lhs_spatial_offset + in_channel * lhs_strides[lhs_channel_axis]];
+                            }
+                        }
+                    }
+                    let gemm = crate::_src::linalg_adapter::matmul(
+                        &col,
+                        out_spatial_size,
+                        k_dim,
+                        &weights,
+                        out_per_group,
+                    );
+                    for (m, &out_spatial_off) in out_spatial_base_offsets.iter().enumerate() {
+                        let base = out_batch_base + out_spatial_off;
+                        let gemm_row = &gemm[m * out_per_group..(m + 1) * out_per_group];
+                        for out_local in 0..out_per_group {
+                            let out_channel = group * out_per_group + out_local;
+                            output[base + out_channel * out_strides[out_channel_axis]] =
+                                gemm_row[out_local];
+                        }
+                    }
+                } else {
+                    // Preserve exact skip semantics for padded taps when weights contain NaN/Inf.
+                    for m in 0..out_spatial_size {
+                        let mut rem = m;
+                        for dim in 0..spatial_rank {
+                            out_spatial_coords[dim] =
+                                rem.checked_div(out_spatial_strides[dim]).unwrap_or(0);
+                            rem %= out_spatial_strides[dim].max(1);
+                        }
+                        let base = out_batch_base + out_spatial_base_offsets[m];
+                        for out_local in 0..out_per_group {
+                            let out_channel = group * out_per_group + out_local;
+                            let mut acc = 0.0f64;
+                            for kernel_flat in 0..kernel_size {
+                                let mut kr = kernel_flat;
+                                let mut inside = true;
+                                for dim in 0..spatial_rank {
+                                    let sc = kr.checked_div(kernel_strides[dim]).unwrap_or(0);
+                                    kr %= kernel_strides[dim].max(1);
+                                    spatial_coords[dim] = sc;
+                                    let (low, _) = padding.get(dim).copied().unwrap_or((0, 0));
+                                    let effective =
+                                        out_spatial_coords[dim] as i64 * strides[dim] as i64 - low
+                                            + sc as i64 * rhs_dilation[dim] as i64;
+                                    let dilation = lhs_dilation[dim] as i64;
+                                    if effective < 0
+                                        || effective % dilation != 0
+                                        || effective / dilation
+                                            >= lhs_shape[lhs_spatial[dim]] as i64
+                                    {
+                                        inside = false;
+                                        break;
+                                    }
+                                    lhs_spatial_coords[dim] = (effective / dilation) as usize;
+                                }
+                                if !inside {
+                                    continue;
+                                }
+                                let mut lhs_off = lhs_batch_base;
+                                let mut rhs_off = out_channel * rhs_strides[rhs_out_axis];
+                                for dim in 0..spatial_rank {
+                                    lhs_off +=
+                                        lhs_spatial_coords[dim] * lhs_strides[lhs_spatial[dim]];
+                                    rhs_off += spatial_coords[dim] * rhs_strides[rhs_spatial[dim]];
+                                }
+                                for in_local in 0..in_per_group {
+                                    let in_channel = group * in_per_group + in_local;
+                                    acc += lhs_values
+                                        [lhs_off + in_channel * lhs_strides[lhs_channel_axis]]
+                                        * rhs_values[rhs_off + in_local * rhs_strides[rhs_in_axis]];
+                                }
+                            }
+                            output[base + out_channel * out_strides[out_channel_axis]] = acc;
+                        }
+                    }
+                }
             }
         }
-        *accumulator_slot = accumulator;
     }
     HostArray::from_storage(out_shape, nums_to_storage_from_f64(&output, lhs.dtype()))
         .map_err(host_error)

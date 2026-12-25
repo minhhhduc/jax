@@ -319,6 +319,9 @@ pub fn get_pjrt_plugin_config(path: impl AsRef<Path>) -> Result<PjrtPluginConfig
 /// Malformed entries are ignored, matching the source warning-and-continue
 /// behavior. The path separator is platform-native (`:` on Unix, `;` on Windows).
 pub fn parse_pjrt_plugin_names_and_library_paths(input: &str) -> Vec<(String, PathBuf)> {
+    if input.is_empty() {
+        return Vec::new();
+    }
     let separator = if cfg!(windows) { ';' } else { ':' };
     let mut plugins = Vec::new();
     for entry in input.split(',') {
@@ -326,9 +329,6 @@ pub fn parse_pjrt_plugin_names_and_library_paths(input: &str) -> Vec<(String, Pa
         let (Some(name), Some(path), None) = (fields.next(), fields.next(), fields.next()) else {
             continue;
         };
-        if name.is_empty() || path.is_empty() {
-            continue;
-        }
         let plugin = (name.to_owned(), PathBuf::from(path));
         if let Some(existing) = plugins
             .iter_mut()
@@ -924,8 +924,8 @@ pub unsafe fn load_pjrt_backend(
     }
 }
 
-/// Load a CPU PJRT plugin library, resolving `JAX_NUM_CPU_DEVICES` via
-/// [`resolve_cpu_client_options`].
+/// Load a CPU PJRT plugin library, resolving `JAX_NUM_CPU_DEVICES` only when
+/// `path` names a CPU plugin (matching [`load_pjrt_backend`]).
 ///
 /// # Safety
 ///
@@ -935,8 +935,7 @@ pub unsafe fn load_cpu_pjrt_backend(
     path: impl AsRef<Path>,
     options: &[PjrtNamedValueInput],
 ) -> Result<(PjrtApiLoader, PjrtClient), XlaBridgeError> {
-    let resolved = resolve_cpu_client_options(options)?;
-    unsafe { load_pjrt_backend_raw(path, &resolved) }
+    unsafe { load_pjrt_backend(path, options) }
 }
 
 /// Return all devices known to `client`.
@@ -1024,4 +1023,23 @@ pub const fn using_pjrt_c_api() -> bool {
 /// Return the canonical platform name reported by `client`.
 pub fn default_backend(client: &PjrtClient) -> Result<String, XlaBridgeError> {
     Ok(client.platform()?)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_pjrt_plugin_names_preserves_empty_fields_and_skips_empty_input() {
+        assert!(parse_pjrt_plugin_names_and_library_paths("").is_empty());
+        let sep = if cfg!(windows) { ';' } else { ':' };
+        let parsed = parse_pjrt_plugin_names_and_library_paths(&format!("{sep}/lib.so,cpu{sep}"));
+        assert_eq!(
+            parsed,
+            vec![
+                (String::new(), PathBuf::from("/lib.so")),
+                ("cpu".to_owned(), PathBuf::new()),
+            ]
+        );
+    }
 }

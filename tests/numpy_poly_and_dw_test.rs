@@ -7,10 +7,10 @@ fn polynomial_operations_match_numpy_conventions() {
     assert_eq!(poly(&[]), vec![1.0]);
     assert_eq!(polyval(&[1.0, -2.0, 1.0], 3.0), 4.0);
     assert_eq!(polyadd(&[1.0, 2.0], &[3.0, 4.0, 5.0]), vec![3.0, 5.0, 7.0]);
-    assert_eq!(polysub(&[1.0, 2.0, 3.0], &[1.0, 2.0, 1.0]), vec![2.0]);
+    assert_eq!(polysub(&[1.0, 2.0, 3.0], &[1.0, 2.0, 1.0]), vec![0.0, 0.0, 2.0]);
     assert_eq!(polymul(&[1.0, 1.0], &[1.0, -1.0]), vec![1.0, 0.0, -1.0]);
     assert_eq!(polyder(&[3.0, 2.0, 1.0], 1), vec![6.0, 2.0]);
-    assert_eq!(polyder(&[3.0, 2.0, 1.0], 3), vec![0.0]);
+    assert_eq!(polyder(&[3.0, 2.0, 1.0], 3), Vec::<f64>::new());
     assert_eq!(polyint(&[6.0, 2.0], 1, 1.0).unwrap(), vec![3.0, 2.0, 1.0]);
 }
 

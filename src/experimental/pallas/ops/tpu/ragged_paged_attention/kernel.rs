@@ -112,6 +112,20 @@ pub fn get_min_heads_per_blk(
     })
 }
 
+fn py_shape(shape: &[usize]) -> String {
+    match shape {
+        [] => "()".to_owned(),
+        [d] => format!("({d},)"),
+        dims => format!(
+            "({})",
+            dims.iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        ),
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn static_validate_inputs(
     q_shape: (usize, usize, usize),
@@ -134,15 +148,13 @@ pub fn static_validate_inputs(
     if !num_combined_kv_heads.is_multiple_of(2) {
         return Err(assertion_error("num_combined_kv_heads must be even"));
     }
-    if num_combined_kv_heads == 0 {
-        return Err(zero_division_error("integer division or modulo by zero"));
-    }
     let num_kv_heads = num_combined_kv_heads / 2;
     let (max_num_seqs, pages_per_seq) = page_indices_shape;
 
     if num_seqs_shape != [1] {
         return Err(value_error(format!(
-            "num_seqs.shape={num_seqs_shape:?} must be (1,)"
+            "num_seqs.shape={} must be (1,)",
+            py_shape(num_seqs_shape)
         )));
     }
     if head_dim_k != head_dim {
@@ -152,7 +164,8 @@ pub fn static_validate_inputs(
     }
     if kv_lens_shape != [max_num_seqs] {
         return Err(value_error(format!(
-            "Expected kv_lens.shape={kv_lens_shape:?} to be ({max_num_seqs},) where `max_num_seqs` is `page_indices.shape[0]`."
+            "Expected kv_lens.shape={} to be ({max_num_seqs},) where `max_num_seqs` is `page_indices.shape[0]`.",
+            py_shape(kv_lens_shape)
         )));
     }
     let expected_cu_q_lens_len = max_num_seqs
@@ -160,8 +173,8 @@ pub fn static_validate_inputs(
         .ok_or_else(|| value_error("cu_q_lens shape exceeds host limits"))?;
     if cu_q_lens_shape != [expected_cu_q_lens_len] {
         return Err(value_error(format!(
-            "Expected cu_q_lens.shape={cu_q_lens_shape:?} to be ({},)  where `max_num_seqs` is `page_indices.shape[0]`.",
-            expected_cu_q_lens_len
+            "Expected cu_q_lens.shape={} to be ({expected_cu_q_lens_len},)  where `max_num_seqs` is `page_indices.shape[0]`.",
+            py_shape(cu_q_lens_shape)
         )));
     }
     if kv_lens_dtype != DType::Int32
@@ -169,8 +182,14 @@ pub fn static_validate_inputs(
         || cu_q_lens_dtype != DType::Int32
     {
         return Err(value_error(format!(
-            "The dtype of `kv_lens`, `page_indices`, and `cu_q_lens` must be int32. Got kv_lens.dtype={kv_lens_dtype:?}, page_indices.dtype={page_indices_dtype:?}, cu_q_lens.dtype={cu_q_lens_dtype:?}."
+            "The dtype of `kv_lens`, `page_indices`, and `cu_q_lens` must be int32. Got kv_lens.dtype=dtype('{}'), page_indices.dtype=dtype('{}'), cu_q_lens.dtype=dtype('{}').",
+            kv_lens_dtype.name(),
+            page_indices_dtype.name(),
+            cu_q_lens_dtype.name(),
         )));
+    }
+    if num_kv_heads == 0 {
+        return Err(zero_division_error("integer division or modulo by zero"));
     }
     if !num_q_heads.is_multiple_of(num_kv_heads) {
         return Err(value_error(format!(
@@ -182,8 +201,11 @@ pub fn static_validate_inputs(
             return Err(value_error(format!("sliding_window={sw} must be positive.")));
         }
     }
-    if soft_cap == Some(0.0) {
-        return Err(value_error("soft_cap=0.0 must not be 0.0."));
+    if let Some(sc) = soft_cap {
+        if sc == 0.0 {
+            let repr = if sc.is_sign_negative() { "-0.0" } else { "0.0" };
+            return Err(value_error(format!("soft_cap={repr} must not be 0.0.")));
+        }
     }
     if let Some(np) = num_kv_pages_per_block {
         if np == 0 || np > pages_per_seq {

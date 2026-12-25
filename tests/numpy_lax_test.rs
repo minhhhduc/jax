@@ -318,15 +318,13 @@ fn dot_and_matmul_contract_one_and_two_dimension_operands() {
     assert_eq!(host(&inner).shape(), &[] as &[usize]);
     close(&f32_data(&inner), &[5.0]);
 
-    let err = jnp::matmul(
-        &arr(&[1, 2, 2], vec![0.0; 4]),
-        &arr(&[1, 2, 2], vec![0.0; 4]),
+    let batched = jnp::matmul(
+        &arr(&[1, 2, 2], vec![1.0, 2.0, 3.0, 4.0]),
+        &arr(&[1, 2, 2], vec![1.0, 0.0, 0.0, 1.0]),
     )
-    .unwrap_err();
-    assert_eq!(
-        err.source_class(),
-        Some(SourceErrorClass::NotImplementedError)
-    );
+    .unwrap();
+    assert_eq!(host(&batched).shape(), &[1, 2, 2]);
+    close(&f32_data(&batched), &[1.0, 2.0, 3.0, 4.0]);
 }
 
 #[test]
@@ -395,8 +393,9 @@ fn take_ravel_and_axis_moves_preserve_values() {
     assert_eq!(host(&moved).shape(), &[1, 2, 2]);
     assert_eq!(f32_data(&moved), vec![1.0, 3.0, 2.0, 4.0]);
 
-    let err = jnp::take(&vector, &[5], Some(0)).unwrap_err();
-    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+    let oob = f32_data(&jnp::take(&vector, &[5], Some(0)).unwrap());
+    assert_eq!(oob.len(), 1);
+    assert!(oob[0].is_nan());
 }
 
 #[test]
@@ -439,8 +438,8 @@ fn repeat_and_tile_interleave_values_like_numpy() {
         &[1.0, 2.0, 3.0, 4.0, 1.0, 2.0, 3.0, 4.0],
     );
 
-    let err = jnp::repeat(&vector, 0, Some(0)).unwrap_err();
-    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+    let empty_rep = jnp::repeat(&vector, 0, Some(0)).unwrap();
+    assert_eq!(host(&empty_rep).shape(), &[0]);
 }
 
 #[test]
@@ -668,8 +667,8 @@ fn clip_supports_single_sided_bounds() {
         other => panic!("expected i32 storage, got {other:?}"),
     }
 
-    let err = jnp::clip(&values, None, None).unwrap_err();
-    assert_eq!(err.source_class(), Some(SourceErrorClass::ValueError));
+    let clipped_none = jnp::clip(&values, None, None).unwrap();
+    assert_eq!(host(&clipped_none).storage(), host(&values).storage());
 }
 
 #[test]
@@ -697,7 +696,8 @@ fn creation_like_and_geomspace_helpers() {
     let gs_neg = jnp::geomspace(-1.0, -100.0, 3, true, DType::Float32).unwrap();
     close(&f32_data(&gs_neg), &[-1.0, -10.0, -100.0]);
     assert!(jnp::geomspace(0.0, 10.0, 3, true, DType::Float32).is_err());
-    assert!(jnp::geomspace(-1.0, 10.0, 3, true, DType::Float32).is_err());
+    let gs_opp = f32_data(&jnp::geomspace(-1.0, 10.0, 3, true, DType::Float32).unwrap());
+    assert!(gs_opp.iter().all(|v| v.is_nan()));
 
     let id = jnp::identity(2, DType::Float32).unwrap();
     assert_eq!(host(&id).shape(), &[2, 2]);
@@ -865,7 +865,13 @@ fn batch_ufuncs_lax_helpers_and_nan_reductions() {
     close(&f32_data(&dq), &[3.0]);
     close(&f32_data(&dr), &[1.0]);
     close(
-        &f32_data(&ufuncs::ldexp(&arr(&[2], vec![1.0, 3.0]), &arr(&[2], vec![2.0, 1.0])).unwrap()),
+        &f32_data(
+            &ufuncs::ldexp(
+                &arr(&[2], vec![1.0, 3.0]),
+                &(Arc::new(HostArray::from_vec_i32(vec![2, 1])) as CoreIrValue),
+            )
+            .unwrap(),
+        ),
         &[4.0, 6.0],
     );
     close(
@@ -987,11 +993,18 @@ fn batch_setops_stats_signal_and_grid() {
         &[0.0, 0.0, 1.0],
     );
     assert_eq!(
-        i32_data(&lax_numpy::bincount(&arr(&[4], vec![0.0, 1.0, 1.0, 3.0]), None, 0).unwrap()),
+        i32_data(
+            &lax_numpy::bincount(
+                &(Arc::new(HostArray::from_vec_i32(vec![0, 1, 1, 3])) as CoreIrValue),
+                None,
+                0,
+            )
+            .unwrap(),
+        ),
         vec![1, 2, 0, 1]
     );
     let (hist, edges) = lax_numpy::histogram(&arr(&[4], vec![0.0, 0.5, 1.5, 2.0]), 2, Some((0.0, 2.0))).unwrap();
-    assert_eq!(i32_data(&hist), vec![2, 2]);
+    close(&f32_data(&hist), &[2.0, 2.0]);
     close(&f32_data(&edges), &[0.0, 1.0, 2.0]);
     let rmi = lax_numpy::ravel_multi_index(
         &[arr(&[2], vec![0.0, 1.0]), arr(&[2], vec![2.0, 0.0])],
@@ -1150,10 +1163,20 @@ fn batch_shape_bits_and_partition() {
     let v = lax_numpy::vander(&arr(&[2], vec![2.0, 3.0]), Some(3), true).unwrap();
     assert_eq!(host(&v).shape(), &[2, 3]);
     close(&f32_data(&v), &[1.0, 2.0, 4.0, 1.0, 3.0, 9.0]);
-    let packed = lax_numpy::packbits(&arr(&[8], vec![1.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0]), "big").unwrap();
-    assert_eq!(i32_data(&packed), vec![0b1010_0001]);
+    let bits_in = Arc::new(HostArray::from_storage(
+        vec![8],
+        jax::_src::host_array::HostStorage::U8(vec![1, 0, 1, 0, 0, 0, 0, 1]),
+    ).unwrap()) as CoreIrValue;
+    let packed = lax_numpy::packbits(&bits_in, "big").unwrap();
+    assert_eq!(
+        host(&packed).storage(),
+        &jax::_src::host_array::HostStorage::U8(vec![0b1010_0001])
+    );
     let unpacked = lax_numpy::unpackbits(&packed, "big").unwrap();
-    assert_eq!(i32_data(&unpacked), vec![1, 0, 1, 0, 0, 0, 0, 1]);
+    assert_eq!(
+        host(&unpacked).storage(),
+        &jax::_src::host_array::HostStorage::U8(vec![1, 0, 1, 0, 0, 0, 0, 1])
+    );
     close(&f32_data(&lax_numpy::delete(&arr(&[4], vec![1.0, 2.0, 3.0, 4.0]), &[1, -1]).unwrap()), &[1.0, 3.0]);
     close(&f32_data(&lax_numpy::insert(&arr(&[3], vec![1.0, 2.0, 3.0]), 1, &arr(&[2], vec![9.0, 8.0])).unwrap()), &[1.0, 9.0, 8.0, 2.0, 3.0]);
     close(
@@ -1170,10 +1193,66 @@ fn batch_indexing_and_polynomial_roots() {
     use jax::_src::numpy::{indexing, polynomial};
 
     let a = arr(&[4], vec![1.0, 2.0, 3.0, 4.0]);
+    // Upstream `jnp.put` only accepts mode=None (""), "clip", or "wrap";
+    // "raise" -> NotImplementedError, anything else (including "drop") -> ValueError.
+    assert!(matches!(
+        indexing::put(&a, &[0, 3], &arr(&[2], vec![9.0, 8.0]), "raise"),
+        Err(jax::_src::core::CoreIrError::Source(err))
+            if err.class == jax::_src::core::SourceErrorClass::NotImplementedError
+    ));
+    assert!(matches!(
+        indexing::put(&a, &[0], &arr(&[1], vec![9.0]), "bogus"),
+        Err(jax::_src::core::CoreIrError::Source(err))
+            if err.class == jax::_src::core::SourceErrorClass::ValueError
+    ));
+    assert!(matches!(
+        indexing::put(&a, &[0], &arr(&[1], vec![9.0]), "drop"),
+        Err(jax::_src::core::CoreIrError::Source(err))
+            if err.class == jax::_src::core::SourceErrorClass::ValueError
+    ));
     close(
-        &f32_data(&indexing::put(&a, &[0, 3], &arr(&[2], vec![9.0, 8.0]), "raise").unwrap()),
+        &f32_data(&indexing::put(&a, &[0, 3, 99], &arr(&[3], vec![9.0, 8.0, 7.0]), "").unwrap()),
         &[9.0, 2.0, 3.0, 8.0],
     );
+
+    // Mixed complex / real true_divide splits real and imag (no NaN from complex division by inf).
+    let c_inf = Arc::new(
+        HostArray::from_storage(
+            vec![],
+            HostStorage::C64(vec![num_complex::Complex32::new(1.0, f32::INFINITY)]),
+        )
+        .unwrap(),
+    ) as CoreIrValue;
+    let r_two = Arc::new(HostArray::from_storage(vec![], HostStorage::F32(vec![2.0])).unwrap()) as CoreIrValue;
+    let c_div = jnp::true_divide(&c_inf, &r_two).unwrap();
+    assert_eq!(
+        host(&c_div).storage(),
+        &HostStorage::C64(vec![num_complex::Complex32::new(0.5, f32::INFINITY)])
+    );
+
+    // remainder / mod_ / divmod / true_divide / linspace int32 / quantile complex regressions
+    let i_neg7 = Arc::new(HostArray::from_storage(vec![], HostStorage::I32(vec![-7])).unwrap()) as CoreIrValue;
+    let i_3 = Arc::new(HostArray::from_storage(vec![], HostStorage::I32(vec![3])).unwrap()) as CoreIrValue;
+    let i_2 = Arc::new(HostArray::from_storage(vec![], HostStorage::I32(vec![2])).unwrap()) as CoreIrValue;
+    assert_eq!(host(&jnp::remainder(&i_neg7, &i_3).unwrap()).storage(), &HostStorage::I32(vec![2]));
+    assert_eq!(host(&jnp::mod_(&i_neg7, &i_3).unwrap()).storage(), &HostStorage::I32(vec![2]));
+    let (q_dm, r_dm) = jnp::divmod(&i_neg7, &i_3).unwrap();
+    assert_eq!(host(&q_dm).storage(), &HostStorage::I32(vec![-3]));
+    assert_eq!(host(&r_dm).storage(), &HostStorage::I32(vec![2]));
+    close(&f32_data(&jnp::true_divide(&i_3, &i_2).unwrap()), &[1.5]);
+    assert_eq!(
+        host(&jnp::linspace(-1.0, 0.0, 3, true, DType::Int32).unwrap()).storage(),
+        &HostStorage::I32(vec![-1, -1, 0])
+    );
+    let c_arr = Arc::new(
+        HostArray::from_storage(
+            vec![2],
+            HostStorage::C64(vec![num_complex::Complex32::new(1.0, 2.0), num_complex::Complex32::new(3.0, 4.0)]),
+        )
+        .unwrap(),
+    ) as CoreIrValue;
+    let q_err = jax::_src::numpy::reductions::quantile(&c_arr, 0.5, false).unwrap_err();
+    assert!(q_err.to_string().contains("quantile does not support complex input"));
     close(
         &f32_data(&indexing::place(&a, &arr(&[4], vec![0.0, 1.0, 0.0, 1.0]), &arr(&[2], vec![7.0, 6.0])).unwrap()),
         &[1.0, 7.0, 3.0, 6.0],

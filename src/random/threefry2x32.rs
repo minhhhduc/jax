@@ -71,7 +71,7 @@ fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
 
 fn reshaped(array: HostArray, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
     let mut array = array;
-    if shape.len() > 1 {
+    if array.shape() != shape {
         let shape: Vec<isize> = shape.iter().map(|&dim| dim as isize).collect();
         array = array
             .reshape(&shape)
@@ -121,31 +121,57 @@ pub fn threefry_2x32(key: [u32; 2], count: &[u32]) -> Vec<u32> {
     out
 }
 
-/// `_threefry_split_original`: `threefry_2x32(key, iota(num * 2))` reshaped
-/// to `shape + [2]`.
-///
-/// The source defaults to the partitionable implementation
-/// (`jax_threefry_partitionable`); that variant hashes `(0, iota)` instead of
-/// `iota(2 * num)` and therefore yields a different bit stream. This crate
-/// translates the original, non-partitionable stream, which is the one with
-/// recorded reference values.
+fn iota_2x32(size: usize) -> (Vec<u32>, Vec<u32>) {
+    let mut c1 = Vec::with_capacity(size);
+    let mut c2 = Vec::with_capacity(size);
+    for i in 0..size {
+        let idx = i as u64;
+        c1.push((idx >> 32) as u32);
+        c2.push(idx as u32);
+    }
+    (c1, c2)
+}
+
+fn fmt_key_shape(shape: &[usize]) -> String {
+    let inner = shape
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if shape.len() == 1 {
+        format!("({inner},)")
+    } else {
+        format!("({inner})")
+    }
+}
+
+/// `_threefry_split_foldlike`: default JAX 0.12.1 (`jax_threefry_partitionable=True`)
+/// split hashing `(hi(i), lo(i))` into pairs of uint32 streams.
 pub fn split(key: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
     let key_values = check_key(key)?;
-    if key_values.len() != 2 {
-        return Err(value_error(
-            "threefry_split requires a single key; batched keys are not supported yet",
-        ));
+    let key_shape = host(key)?.shape();
+    if key_shape != [2] {
+        return Err(value_error(format!(
+            "split accepts a single key, but was given a key array of shape {} != (). Use jax.vmap for batching.",
+            fmt_key_shape(key_shape)
+        )));
     }
-    let key = [key_values[0], key_values[1]];
     let size: usize = shape.iter().product();
-    let counts: Vec<u32> = (0..(size * 2) as u32).collect();
-    let out = threefry_2x32(key, &counts);
+    let (counts1, counts2) = iota_2x32(size);
+    let (bits1, bits2) = hash_pair(key_values[0], key_values[1], &counts1, &counts2);
+    let mut out = Vec::with_capacity(size * 2);
+    for (b1, b2) in bits1.into_iter().zip(bits2) {
+        out.push(b1);
+        out.push(b2);
+    }
     let mut key_shape = shape.to_vec();
     key_shape.push(2);
     reshaped(HostArray::from_vec_u32(out), &key_shape)
 }
 
-/// `_threefry_random_bits_original`.
+/// Partitionable `threefry_random_bits` (`jax_threefry_partitionable=True`):
+/// combines the two `hash_pair` output streams (`b1 ^ b2` for <=32 bits,
+/// `(b1 << 32) | b2` for 64 bits).
 pub fn random_bits(
     key: &CoreIrValue,
     bit_width: u32,
@@ -163,72 +189,77 @@ pub fn random_bits(
         ));
     }
     let size: usize = shape.iter().product();
-    let max_count = ((bit_width as usize * size).div_ceil(32)) as u32;
-    let counts: Vec<u32> = (0..max_count).collect();
-    let bits = threefry_2x32([key_values[0], key_values[1]], &counts);
+    let (counts1, counts2) = iota_2x32(size);
+    let (b1, b2) = hash_pair(key_values[0], key_values[1], &counts1, &counts2);
     let array = match bit_width {
-        32 => HostArray::from_vec_u32(bits),
-        64 => {
-            let half = bits.len() / 2;
-            HostArray::from_vec_u64(
-                bits[..half]
-                    .iter()
-                    .zip(bits[half..].iter())
-                    .map(|(&hi, &lo)| ((hi as u64) << 32) | lo as u64)
-                    .collect(),
-            )
-        }
-        width => {
-            // `lax.reshape(..., (max_count * 32 // bit_width,), (1, 0))`
-            // transposes the (per_word, max_count) view, so the bit position
-            // is the outer index and the word is inner.
-            let per_word = 32 / width as usize;
-            let mask = (1u32 << width) - 1;
-            let mut values = Vec::with_capacity(per_word * bits.len());
-            for shift in 0..per_word {
-                for &word in &bits {
-                    values.push((word >> (shift as u32 * width)) & mask);
-                }
-            }
-            values.truncate(size);
-            if width == 8 {
-                HostArray::from_vec_u8(values.into_iter().map(|value| value as u8).collect())
-            } else {
-                HostArray::from_vec_u16(values.into_iter().map(|value| value as u16).collect())
-            }
-        }
+        32 => HostArray::from_vec_u32(
+            b1.into_iter().zip(b2).map(|(x, y)| x ^ y).collect(),
+        ),
+        64 => HostArray::from_vec_u64(
+            b1.into_iter()
+                .zip(b2)
+                .map(|(hi, lo)| ((hi as u64) << 32) | lo as u64)
+                .collect(),
+        ),
+        8 => HostArray::from_vec_u8(
+            b1.into_iter()
+                .zip(b2)
+                .map(|(x, y)| (x ^ y) as u8)
+                .collect(),
+        ),
+        _ => HostArray::from_vec_u16(
+            b1.into_iter()
+                .zip(b2)
+                .map(|(x, y)| (x ^ y) as u16)
+                .collect(),
+        ),
     };
-    let _ = size;
     reshaped(array, shape)
 }
 
-/// `_threefry_raw_bits_original`: split the key in two and draw one 32-bit
-/// stream from each half.
+/// `_threefry_raw_bits_partitionable`: return the two 32-bit streams directly.
 pub fn raw_bits(
     key: &CoreIrValue,
     shape: &[usize],
 ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let keys = split(key, &[2])?;
-    let values = check_key(&keys)?;
-    let first =
-        std::sync::Arc::new(HostArray::from_vec_u32(vec![values[0], values[1]])) as CoreIrValue;
-    let second =
-        std::sync::Arc::new(HostArray::from_vec_u32(vec![values[2], values[3]])) as CoreIrValue;
+    let key_values = check_key(key)?;
+    if key_values.len() != 2 {
+        return Err(value_error(
+            "raw_bits requires a single key; batched keys are not supported yet",
+        ));
+    }
+    let size: usize = shape.iter().product();
+    let (counts1, counts2) = iota_2x32(size);
+    let (b1, b2) = hash_pair(key_values[0], key_values[1], &counts1, &counts2);
     Ok((
-        random_bits(&first, 32, shape)?,
-        random_bits(&second, 32, shape)?,
+        reshaped(HostArray::from_vec_u32(b1), shape)?,
+        reshaped(HostArray::from_vec_u32(b2), shape)?,
     ))
 }
 
 /// `threefry_fold_in`: `threefry_2x32(key, threefry_seed(data))`.
 pub fn fold_in(key: &CoreIrValue, data: u32) -> Result<CoreIrValue, CoreIrError> {
     let key_values = check_key(key)?;
-    if key_values.len() != 2 {
-        return Err(value_error(
-            "threefry_fold_in requires a single key; batched keys are not supported yet",
-        ));
+    let key_shape = host(key)?.shape();
+    if key_shape != [2] {
+        return Err(value_error(format!(
+            "fold_in accepts a single key, but was given a key array of shape {} != (). Use jax.vmap for batching.",
+            fmt_key_shape(key_shape)
+        )));
     }
     let count = threefry_seed(data as u64);
     let folded = threefry_2x32([key_values[0], key_values[1]], &count);
     reshaped(HostArray::from_vec_u32(folded), &[2])
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn random_bits_scalar_shape_returns_rank_0() {
+        let key = std::sync::Arc::new(HostArray::from_vec_u32(vec![0, 0])) as CoreIrValue;
+        let out = random_bits(&key, 32, &[]).unwrap();
+        assert_eq!(host(&out).unwrap().shape(), &[] as &[usize]);
+    }
 }

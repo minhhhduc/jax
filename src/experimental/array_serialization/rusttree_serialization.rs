@@ -41,41 +41,43 @@ pub fn leaf_to_desc(leaf: &Value) -> String {
 }
 
 pub fn desc_to_leaf(description: &str) -> Result<Value, String> {
-    if description == "null" {
-        return Ok(Value::Null);
-    }
     let Some(rest) = description.strip_prefix("Array(") else {
         return Ok(Value::String(description.to_owned()));
     };
-    let Some(rest) = rest.strip_suffix(")") else {
+    let Some((dtype, after_dtype)) = rest.split_once('[') else {
         return Ok(Value::String(description.to_owned()));
     };
-    let Some((dtype, shape)) = rest.split_once('[') else {
+    if dtype.is_empty()
+        || !dtype
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'_')
+    {
+        return Ok(Value::String(description.to_owned()));
+    }
+    let Some((shape_str, after_bracket)) = after_dtype.split_once(']') else {
         return Ok(Value::String(description.to_owned()));
     };
-    let Some(shape) = shape.strip_suffix(']') else {
+    if !after_bracket.starts_with(')')
+        || !shape_str
+            .bytes()
+            .all(|b| b.is_ascii_digit() || b == b',' || b == b' ')
+    {
         return Ok(Value::String(description.to_owned()));
-    };
-    let shape = if shape.trim().is_empty() {
-        Vec::new()
-    } else {
-        shape
-            .split(',')
-            .map(|dimension| {
-                dimension
-                    .trim()
-                    .parse::<usize>()
-                    .map_err(|_| format!("invalid array shape in {description}"))
-            })
-            .collect::<Result<Vec<_>, _>>()?
-    };
+    }
+    let shape: Vec<usize> = shape_str
+        .split(',')
+        .map(str::trim)
+        .filter(|dimension| !dimension.is_empty())
+        .map(|dimension| dimension.parse::<usize>().expect("digits validated"))
+        .collect();
     Ok(json!({"dtype": dtype, "shape": shape}))
 }
 
 fn leaf_type_name(leaf: &Value) -> &str {
     match leaf {
         Value::Bool(_) => "bool",
-        Value::Number(_) => "number",
+        Value::Number(n) if n.is_i64() || n.is_u64() => "int",
+        Value::Number(_) => "float",
         Value::String(_) => "str",
         Value::Array(_) => "list",
         Value::Object(_) => "dict",
@@ -84,7 +86,10 @@ fn leaf_type_name(leaf: &Value) -> &str {
 }
 
 pub fn is_remote_path(path: &str) -> bool {
-    REMOTE_URL_PREFIXES.iter().any(|prefix| path.starts_with(prefix))
+    // Truncate e.g. `gs://` -> `gs:/` because Path collapses `//`.
+    REMOTE_URL_PREFIXES
+        .iter()
+        .any(|prefix| path.starts_with(&prefix[..prefix.len() - 1]))
 }
 
 pub fn normalize_path(path: &str) -> PathBuf {
@@ -92,7 +97,16 @@ pub fn normalize_path(path: &str) -> PathBuf {
         return PathBuf::from(path);
     }
     let path = Path::new(path);
-    std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+    if let Ok(resolved) = std::fs::canonicalize(path) {
+        return resolved;
+    }
+    if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .map(|cwd| cwd.join(path))
+            .unwrap_or_else(|_| path.to_path_buf())
+    }
 }
 
 pub fn validate_save_leaves(leaves: &[Value]) -> Result<(), String> {

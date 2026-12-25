@@ -2,21 +2,30 @@ use super::device::{PjrtDevice, PjrtDeviceInner};
 use super::raw::*;
 use super::*;
 
-/// A cheap handle to a shared native client owner. Device handles clone the
-/// same owner, so dropping this handle does not invalidate them.
+/// A cheap, thread-safe handle to a shared native client owner. Device
+/// handles clone the same owner, so dropping this handle does not invalidate
+/// them.
 pub struct PjrtClient {
-    pub(super) inner: Rc<PjrtClientInner>,
+    pub(super) inner: Arc<PjrtClientInner>,
 }
 
 pub(super) struct PjrtClientInner {
     pub(super) api: PjrtApi<'static>,
     pub(super) destroy: PJRT_Client_Destroy,
-    pub(super) client: Cell<Option<NonNull<PJRT_Client>>>,
+    pub(super) client: RwLock<Option<NonNull<PJRT_Client>>>,
     callbacks: Option<Box<CallbackState>>,
     pub(super) operations: PjrtOperations,
-    pub(super) devices: std::cell::RefCell<HashMap<NonNull<PJRT_Device>, Weak<PjrtDeviceInner>>>,
-    pub(super) _not_send_sync: PhantomData<*mut ()>,
+    pub(super) event_ops: std::sync::OnceLock<crate::pjrt_event::PjrtEventOperations>,
+    pub(super) devices: Mutex<HashMap<NonNull<PJRT_Device>, Weak<PjrtDeviceInner>>>,
 }
+
+// SAFETY: `api` is an immutable pinned PJRT C vtable retaining its
+// `Arc<LibraryState>` lease; `callbacks` is immutable after client creation
+// and requires `PjrtKeyValueStore: Send + Sync`; `client` is guarded by
+// `RwLock` with destruction only in `Drop` when the final `Arc` is released;
+// `devices` is guarded by `Mutex`; XLA PJRT client operations are thread-safe.
+unsafe impl Send for PjrtClientInner {}
+unsafe impl Sync for PjrtClientInner {}
 
 #[derive(Clone, Copy)]
 pub(super) struct PjrtOperations {
@@ -72,10 +81,7 @@ impl PjrtClient {
     /// Return the opaque native client pointer for subsequent audited PJRT
     /// operations.
     pub fn as_ptr(&self) -> *mut PJRT_Client {
-        self.inner
-            .client
-            .get()
-            .map_or(ptr::null_mut(), NonNull::as_ptr)
+        self.inner.client_ptr()
     }
 
     pub(crate) fn api_view(&self) -> &PjrtApi<'static> {
@@ -84,8 +90,19 @@ impl PjrtClient {
 
     pub(crate) fn clone_handle(&self) -> Self {
         Self {
-            inner: Rc::clone(&self.inner),
+            inner: Arc::clone(&self.inner),
         }
+    }
+
+    pub(crate) fn event_operations(
+        &self,
+    ) -> Result<crate::pjrt_event::PjrtEventOperations, crate::pjrt_event::PjrtEventError> {
+        if let Some(&ops) = self.inner.event_ops.get() {
+            return Ok(ops);
+        }
+        let ops = crate::pjrt_event::PjrtEvent::bind_operations(self)?;
+        let _ = self.inner.event_ops.set(ops);
+        Ok(ops)
     }
 
     pub(crate) fn call_operation<A>(
@@ -108,6 +125,9 @@ impl PjrtClient {
         &self,
         raw: *mut PJRT_Error,
     ) -> Result<Option<Box<NativePjrtError>>, PjrtClientError> {
+        if raw.is_null() {
+            return Ok(None);
+        }
         let errors = unsafe { error_api(&self.inner.api) }.map_err(PjrtClientError::from)?;
         match unsafe { errors.convert_result(raw) }? {
             None => Ok(None),
@@ -261,7 +281,12 @@ impl PjrtClient {
 
 impl Drop for PjrtClientInner {
     fn drop(&mut self) {
-        let Some(client) = self.client.take() else {
+        let Some(client) = self
+            .client
+            .get_mut()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take()
+        else {
             return;
         };
         let mut args = PJRT_Client_Destroy_Args {
@@ -397,20 +422,27 @@ impl<'api, 'owner> PjrtClientApi<'api, 'owner> {
             device_local_hardware_id: self.device_local_hardware_id,
         };
         Ok(PjrtClient {
-            inner: Rc::new(PjrtClientInner {
+            inner: Arc::new(PjrtClientInner {
                 api: owned_api,
                 destroy: self.destroy,
-                client: Cell::new(Some(client)),
+                client: RwLock::new(Some(client)),
                 callbacks,
                 operations,
-                devices: std::cell::RefCell::new(HashMap::new()),
-                _not_send_sync: PhantomData,
+                event_ops: std::sync::OnceLock::new(),
+                devices: Mutex::new(HashMap::new()),
             }),
         })
     }
 }
 
 impl PjrtClientInner {
+    pub(super) fn client_ptr(&self) -> *mut PJRT_Client {
+        self.client
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .map_or(ptr::null_mut(), NonNull::as_ptr)
+    }
+
     pub(super) fn call<A>(
         &self,
         operation: unsafe extern "C" fn(*mut A) -> *mut PJRT_Error,
@@ -420,6 +452,9 @@ impl PjrtClientInner {
         // SAFETY: Each caller builds the exact pinned argument record and the
         // inner owner keeps the table and error callbacks leased.
         let raw = unsafe { operation(args) };
+        if raw.is_null() {
+            return Ok(());
+        }
         // SAFETY: `raw` belongs to this operation and exact API table.
         let errors = unsafe { error_api(&self.api) }.map_err(PjrtClientError::from)?;
         match unsafe { errors.convert_result(raw) }? {
@@ -436,7 +471,7 @@ impl PjrtClientInner {
         let mut args = PJRT_Client_PlatformName_Args {
             struct_size: PJRT_CLIENT_PLATFORM_NAME_ARGS_SIZE,
             extension_start: ptr::null_mut(),
-            client: self.client.get().map_or(ptr::null_mut(), NonNull::as_ptr),
+            client: self.client_ptr(),
             platform_name: ptr::null(),
             platform_name_size: 0,
         };
@@ -448,7 +483,7 @@ impl PjrtClientInner {
         let mut args = PJRT_Client_PlatformVersion_Args {
             struct_size: PJRT_CLIENT_PLATFORM_VERSION_ARGS_SIZE,
             extension_start: ptr::null_mut(),
-            client: self.client.get().map_or(ptr::null_mut(), NonNull::as_ptr),
+            client: self.client_ptr(),
             platform_version: ptr::null(),
             platform_version_size: 0,
         };
@@ -465,7 +500,7 @@ impl PjrtClientInner {
     }
 
     fn client_devices(
-        self: &Rc<Self>,
+        self: &Arc<Self>,
         kind: ClientDevicesOp,
     ) -> Result<Vec<PjrtDevice>, PjrtClientError> {
         let (pointers, count, operation) = match kind {
@@ -473,7 +508,7 @@ impl PjrtClientInner {
                 let mut args = PJRT_Client_Devices_Args {
                     struct_size: PJRT_CLIENT_DEVICES_ARGS_SIZE,
                     extension_start: ptr::null_mut(),
-                    client: self.client.get().map_or(ptr::null_mut(), NonNull::as_ptr),
+                    client: self.client_ptr(),
                     devices: ptr::null(),
                     num_devices: 0,
                 };
@@ -484,7 +519,7 @@ impl PjrtClientInner {
                 let mut args = PJRT_Client_AddressableDevices_Args {
                     struct_size: PJRT_CLIENT_ADDRESSABLE_DEVICES_ARGS_SIZE,
                     extension_start: ptr::null_mut(),
-                    client: self.client.get().map_or(ptr::null_mut(), NonNull::as_ptr),
+                    client: self.client_ptr(),
                     addressable_devices: ptr::null(),
                     num_addressable_devices: 0,
                 };
@@ -504,7 +539,7 @@ impl PjrtClientInner {
     }
 
     fn device_handles_from_raw(
-        self: &Rc<Self>,
+        self: &Arc<Self>,
         pointers: *const *mut PJRT_Device,
         count: usize,
         operation: &'static str,
@@ -549,7 +584,7 @@ impl PjrtClientInner {
     }
 
     fn device_from_raw(
-        self: &Rc<Self>,
+        self: &Arc<Self>,
         raw: *mut PJRT_Device,
         operation: &'static str,
     ) -> Result<PjrtDevice, PjrtClientError> {
@@ -559,21 +594,19 @@ impl PjrtClientInner {
                 detail: "null device output",
             });
         };
-        let existing = {
-            let cache = self.devices.borrow();
-            cache.get(&device).and_then(Weak::upgrade)
-        };
-        if let Some(existing) = existing {
+        let mut cache = self
+            .devices
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = cache.get(&device).and_then(Weak::upgrade) {
             return Ok(PjrtDevice { inner: existing });
         }
-        let inner = Rc::new(PjrtDeviceInner {
-            client: Rc::clone(self),
+        let inner = Arc::new(PjrtDeviceInner {
+            client: Arc::clone(self),
             device,
-            memories: std::cell::RefCell::new(HashMap::new()),
+            memories: Mutex::new(HashMap::new()),
         });
-        self.devices
-            .borrow_mut()
-            .insert(device, Rc::downgrade(&inner));
+        cache.insert(device, Arc::downgrade(&inner));
         Ok(PjrtDevice { inner })
     }
 }

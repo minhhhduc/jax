@@ -134,7 +134,7 @@ pub fn get_debugger(backend: Option<&str>) -> Result<DebuggerCallback, CoreIrErr
     }
     guard
         .values()
-        .max_by_key(|e| e.priority)
+        .reduce(|best, entry| if entry.priority > best.priority { entry } else { best })
         .map(|e| Arc::clone(&e.callback))
         .ok_or_else(|| {
             CoreIrError::Source(SourceError::new(
@@ -149,9 +149,9 @@ struct Entry {
     callback: DebuggerCallback,
 }
 
-fn registry() -> &'static Mutex<BTreeMap<String, Entry>> {
-    static REG: OnceLock<Mutex<BTreeMap<String, Entry>>> = OnceLock::new();
-    REG.get_or_init(|| Mutex::new(BTreeMap::new()))
+fn registry() -> &'static Mutex<indexmap::IndexMap<String, Entry>> {
+    static REG: OnceLock<Mutex<indexmap::IndexMap<String, Entry>>> = OnceLock::new();
+    REG.get_or_init(|| Mutex::new(indexmap::IndexMap::new()))
 }
 
 /// Register a named debugger callback with priority (higher runs first).
@@ -176,7 +176,7 @@ pub fn breakpoint(message: &str) -> bool {
         let guard = registry().lock().expect("debugger registry poisoned");
         guard
             .values()
-            .max_by_key(|e| e.priority)
+            .reduce(|best, entry| if entry.priority > best.priority { entry } else { best })
             .map(|e| Arc::clone(&e.callback))
     };
     if let Some(callback) = cb {

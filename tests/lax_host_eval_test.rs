@@ -491,3 +491,170 @@ fn unsupported_primitives_report_provider_errors() {
     let error = eval_jaxpr(&jaxpr, &[], &args, false, &mut provider).unwrap_err();
     assert!(error.to_string().contains("no host execution path"));
 }
+
+#[test]
+fn group_c_regressions_select_n_rem_reduce_bitwise_and_shifts() {
+    use jax::_src::host_array::HostStorage;
+
+    // select_n(true, 10.0, 20.0) == 20.0 (not inverted).
+    let pred = Var::new(aval(&[], DType::Bool));
+    let c0 = Var::new(aval(&[], DType::Float32));
+    let c1 = Var::new(aval(&[], DType::Float32));
+    let out = Var::new(aval(&[], DType::Float32));
+    let jaxpr = Jaxpr::new_normal(
+        &EmptyCtxProvider,
+        Vec::new(),
+        vec![pred.clone(), c0.clone(), c1.clone()],
+        vec![Atom::Var(out.clone())],
+        vec![new_jaxpr_eqn(
+            vec![Atom::Var(pred), Atom::Var(c0), Atom::Var(c1)],
+            vec![out],
+            primitive_ref("select_n"),
+            IndexMap::new(),
+            Effects::new(),
+            Some(new_source_info()),
+            ctx(),
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    let mut provider = HostArrayEvalProvider;
+    let res = eval_jaxpr(
+        &jaxpr,
+        &[],
+        &[
+            Arc::new(HostArray::from_storage(vec![], HostStorage::Bool(vec![true])).unwrap()),
+            Arc::new(HostArray::from_storage(vec![], HostStorage::F32(vec![10.0])).unwrap()),
+            Arc::new(HostArray::from_storage(vec![], HostStorage::F32(vec![20.0])).unwrap()),
+        ],
+        false,
+        &mut provider,
+    )
+    .unwrap();
+    assert_eq!(
+        value_as_host_array(&res[0]).unwrap().storage(),
+        &HostStorage::F32(vec![20.0])
+    );
+
+    // select_n(99, 10.0, 20.0, 30.0) clamps to last case 30.0; -5 clamps to 10.0.
+    let wi = Var::new(aval(&[], DType::Int32));
+    let c0 = Var::new(aval(&[], DType::Float32));
+    let c1 = Var::new(aval(&[], DType::Float32));
+    let c2 = Var::new(aval(&[], DType::Float32));
+    let out = Var::new(aval(&[], DType::Float32));
+    let jaxpr_i = Jaxpr::new_normal(
+        &EmptyCtxProvider,
+        Vec::new(),
+        vec![wi.clone(), c0.clone(), c1.clone(), c2.clone()],
+        vec![Atom::Var(out.clone())],
+        vec![new_jaxpr_eqn(
+            vec![Atom::Var(wi), Atom::Var(c0), Atom::Var(c1), Atom::Var(c2)],
+            vec![out],
+            primitive_ref("select_n"),
+            IndexMap::new(),
+            Effects::new(),
+            Some(new_source_info()),
+            ctx(),
+        )],
+        Effects::new(),
+        None,
+        false,
+        None,
+    )
+    .unwrap();
+    for (idx, expected) in [(-5_i32, 10.0_f32), (1, 20.0), (99, 30.0)] {
+        let res = eval_jaxpr(
+            &jaxpr_i,
+            &[],
+            &[
+                Arc::new(HostArray::from_storage(vec![], HostStorage::I32(vec![idx])).unwrap()),
+                Arc::new(HostArray::from_storage(vec![], HostStorage::F32(vec![10.0])).unwrap()),
+                Arc::new(HostArray::from_storage(vec![], HostStorage::F32(vec![20.0])).unwrap()),
+                Arc::new(HostArray::from_storage(vec![], HostStorage::F32(vec![30.0])).unwrap()),
+            ],
+            false,
+            &mut provider,
+        )
+        .unwrap();
+        assert_eq!(
+            value_as_host_array(&res[0]).unwrap().storage(),
+            &HostStorage::F32(vec![expected]),
+            "idx={idx}"
+        );
+    }
+
+    // lax.rem(-7, 3) == -1 (truncated C/XLA remainder).
+    let rem = run_binary_typed(
+        "rem",
+        DType::Int32,
+        [
+            Arc::new(HostArray::from_vec_i32(vec![-7])),
+            Arc::new(HostArray::from_vec_i32(vec![3])),
+        ],
+    );
+    assert_eq!(rem.storage(), &HostStorage::I32(vec![-1]));
+
+    // reduce_and(i32[3, 7]) == 3; reduce_xor(i32[3, 5]) == 6.
+    let run_red = |op: &str, vals: Vec<i32>| -> Vec<i32> {
+        let x = Var::new(aval(&[vals.len() as i64], DType::Int32));
+        let out = Var::new(aval(&[], DType::Int32));
+        let jaxpr = Jaxpr::new_normal(
+            &EmptyCtxProvider,
+            Vec::new(),
+            vec![x.clone()],
+            vec![Atom::Var(out.clone())],
+            vec![new_jaxpr_eqn(
+                vec![Atom::Var(x)],
+                vec![out],
+                primitive_ref(op),
+                params(vec![("axes", tuple_value(&[0]))]),
+                Effects::new(),
+                Some(new_source_info()),
+                ctx(),
+            )],
+            Effects::new(),
+            None,
+            false,
+            None,
+        )
+        .unwrap();
+        let mut provider = HostArrayEvalProvider;
+        let res = eval_jaxpr(
+            &jaxpr,
+            &[],
+            &[Arc::new(HostArray::from_vec_i32(vals))],
+            false,
+            &mut provider,
+        )
+        .unwrap();
+        match value_as_host_array(&res[0]).unwrap().storage() {
+            HostStorage::I32(v) => v.clone(),
+            other => panic!("unexpected {other:?}"),
+        }
+    };
+    assert_eq!(run_red("reduce_and", vec![3, 7]), vec![3]);
+    assert_eq!(run_red("reduce_xor", vec![3, 5]), vec![6]);
+
+    // shift_left(1, 32) == 0; shift_right_logical(-1, 28) == 15.
+    let shl = run_binary_typed(
+        "shift_left",
+        DType::Int32,
+        [
+            Arc::new(HostArray::from_vec_i32(vec![1])),
+            Arc::new(HostArray::from_vec_i32(vec![32])),
+        ],
+    );
+    assert_eq!(shl.storage(), &HostStorage::I32(vec![0]));
+    let srl = run_binary_typed(
+        "shift_right_logical",
+        DType::Int32,
+        [
+            Arc::new(HostArray::from_vec_i32(vec![-1])),
+            Arc::new(HostArray::from_vec_i32(vec![28])),
+        ],
+    );
+    assert_eq!(srl.storage(), &HostStorage::I32(vec![15]));
+}

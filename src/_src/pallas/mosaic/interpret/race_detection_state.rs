@@ -31,17 +31,12 @@ pub fn slices_overlap(a: RangeEntry, b: RangeEntry) -> bool {
 }
 
 pub fn ranges_overlap(r1: &[RangeEntry], r2: &[RangeEntry]) -> bool {
-    let full_range = RangeEntry::Slice {
-        start: 0,
-        stop: isize::MAX,
-        step: None,
-    };
     let dimensions = r1.len().max(r2.len());
-    (0..dimensions).all(|axis| {
-        slices_overlap(
-            r1.get(axis).copied().unwrap_or(full_range),
-            r2.get(axis).copied().unwrap_or(full_range),
-        )
+    (0..dimensions).all(|axis| match (r1.get(axis).copied(), r2.get(axis).copied()) {
+        (Some(a), Some(b)) => slices_overlap(a, b),
+        (Some(RangeEntry::Slice { start, stop, .. }), None)
+        | (None, Some(RangeEntry::Slice { start, stop, .. })) => start < stop,
+        _ => false,
     })
 }
 

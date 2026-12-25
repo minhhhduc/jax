@@ -3,6 +3,7 @@
 use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
+use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use jaxlib::pjrt_executable::PjrtLoadedExecutable;
@@ -114,20 +115,36 @@ type CacheKey = (usize, usize, Signature);
 struct CachedExecutable {
     executable: PjrtLoadedExecutable,
     constants: Vec<crate::_src::array::Array>,
+    output_specs: Vec<(Vec<usize>, crate::_src::dtypes::DType)>,
 }
 
 struct NaturalJit<C> {
     fun: core::JitFn<C>,
-    cache: RefCell<(u64, HashMap<CacheKey, CachedExecutable>)>,
+    cache: RefCell<(u64, Option<CacheKey>, HashMap<CacheKey, Rc<CachedExecutable>>)>,
 }
 
 impl<C> NaturalJit<C> {
     fn new(fun: core::JitFn<C>) -> Self {
         Self {
             fun,
-            cache: RefCell::new((CACHE_GENERATION.load(Ordering::Acquire), HashMap::new())),
+            cache: RefCell::new((
+                CACHE_GENERATION.load(Ordering::Acquire),
+                None,
+                HashMap::new(),
+            )),
         }
     }
+}
+
+fn cache_key_matches(key: &CacheKey, client_ptr: usize, device_ptr: usize, args: &[&Array]) -> bool {
+    key.0 == client_ptr
+        && key.1 == device_ptr
+        && key.2.len() == args.len()
+        && key
+            .2
+            .iter()
+            .zip(args)
+            .all(|((shape, dtype), arg)| *dtype == arg.dtype() && shape.as_slice() == arg.shape())
 }
 
 fn call_jit<C: JaxCallable>(
@@ -159,74 +176,154 @@ fn call_jit<C: JaxCallable>(
             })?,
     };
     let client = device.client();
-    let key = (
-        client.as_ptr() as usize,
-        device.as_ptr() as usize,
-        args.iter()
-            .map(|arg| (arg.shape().to_vec(), arg.dtype()))
-            .collect(),
-    );
-    let mut cache = fun.cache.borrow_mut();
-    let generation = CACHE_GENERATION.load(Ordering::Acquire);
-    if cache.0 != generation {
-        cache.0 = generation;
-        cache.1.clear();
-    }
-    if !cache.1.contains_key(&key) {
-        let avals = args
-            .iter()
-            .map(|arg| arg.shaped_array())
-            .collect::<Vec<_>>();
-        let (jaxpr, constants) = fun.fun.trace(&avals)?;
-        let options = fun.fun.options();
-        let text = crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo(
-            options.module_name.as_deref().unwrap_or("jit_fn"),
-            &jaxpr,
-        )?;
-        let text = normalize_reductions(&text)?;
-        let serialized = options
-            .compile_options
-            .map(|options| options.serialize())
-            .unwrap_or_default();
-        let executable = crate::_src::compiler::compile_stablehlo(&client, &text, &serialized)
-            .map_err(|err| runtime_error(format!("PJRT compile error: {err}")))?;
-        let constants = constants
-            .iter()
-            .map(|value| {
-                let host = crate::_src::lax::eval::value_as_host_array(value)?;
-                core::device_put(&client, &device, &host)
-            })
-            .collect::<Result<Vec<_>, CoreIrError>>()?;
-        cache.1.insert(
-            key.clone(),
-            CachedExecutable {
+    let client_ptr = client.as_ptr() as usize;
+    let device_ptr = device.as_ptr() as usize;
+    let entry = {
+        let mut cache = fun.cache.borrow_mut();
+        let generation = CACHE_GENERATION.load(Ordering::Acquire);
+        if cache.0 != generation {
+            cache.0 = generation;
+            cache.1 = None;
+            cache.2.clear();
+        }
+        if cache
+            .1
+            .as_ref()
+            .is_some_and(|k| cache_key_matches(k, client_ptr, device_ptr, args))
+        {
+            let last_key = cache.1.as_ref().expect("checked last_key");
+            Some(Rc::clone(
+                cache.2.get(last_key).expect("cached last executable"),
+            ))
+        } else {
+            let key: CacheKey = (
+                client_ptr,
+                device_ptr,
+                args.iter()
+                    .map(|arg| (arg.shape().to_vec(), arg.dtype()))
+                    .collect(),
+            );
+            if let Some(existing) = cache.2.get(&key) {
+                let entry = Rc::clone(existing);
+                cache.1 = Some(key);
+                Some(entry)
+            } else {
+                None
+            }
+        }
+    };
+    let entry = match entry {
+        Some(entry) => entry,
+        None => {
+            let key: CacheKey = (
+                client_ptr,
+                device_ptr,
+                args.iter()
+                    .map(|arg| (arg.shape().to_vec(), arg.dtype()))
+                    .collect(),
+            );
+            let trace_generation = CACHE_GENERATION.load(Ordering::Acquire);
+            let avals = args
+                .iter()
+                .map(|arg| arg.shaped_array())
+                .collect::<Vec<_>>();
+            let (jaxpr, constants) = fun.fun.trace(&avals)?;
+            let options = fun.fun.options();
+            let (text, remaining_const_indices) =
+                crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo_with_consts(
+                    options.module_name.as_deref().unwrap_or("jit_fn"),
+                    &jaxpr,
+                    &constants,
+                )?;
+            let text = normalize_reductions(&text)?;
+            let serialized = options
+                .compile_options
+                .map(|options| options.serialize())
+                .unwrap_or_default();
+            let executable = crate::_src::compiler::compile_stablehlo(&client, &text, &serialized)
+                .map_err(|err| runtime_error(format!("PJRT compile error: {err}")))?;
+            let output_specs = jaxpr
+                .outvars()
+                .read()
+                .expect("jaxpr outvars lock poisoned")
+                .iter()
+                .map(|var| {
+                    let aval = var.aval();
+                    let cmp = aval.comparison().ok_or_else(|| {
+                        runtime_error("jit output must be a shaped abstract value")
+                    })?;
+                    let shape = crate::_src::lax::eval::aval_shape(&aval)?;
+                    Ok((shape, cmp.dtype))
+                })
+                .collect::<Result<Vec<_>, CoreIrError>>()?;
+            let constants = remaining_const_indices
+                .into_iter()
+                .map(|i| {
+                    let value = constants.get(i).ok_or_else(|| {
+                        runtime_error(format!("missing const value for index {i}"))
+                    })?;
+                    let host = crate::_src::lax::eval::value_as_host_array(value)?;
+                    core::device_put(&client, &device, &host)
+                })
+                .collect::<Result<Vec<_>, CoreIrError>>()?;
+            let entry = Rc::new(CachedExecutable {
                 executable,
                 constants,
-            },
-        );
-    }
-    let entry = cache.1.get(&key).expect("inserted compiled executable");
-    let staged = args
-        .iter()
-        .map(|arg| {
-            if arg.is_on_device() {
-                Ok(None)
-            } else {
-                core::device_put(&client, &device, &arg.to_host()?).map(Some)
+                output_specs,
+            });
+            let mut cache = fun.cache.borrow_mut();
+            let generation = CACHE_GENERATION.load(Ordering::Acquire);
+            if cache.0 != generation {
+                cache.0 = generation;
+                cache.1 = None;
+                cache.2.clear();
             }
-        })
-        .collect::<Result<Vec<_>, CoreIrError>>()?;
-    let mut native = entry.constants.iter().collect::<Vec<_>>();
-    for (arg, staged) in args.iter().zip(&staged) {
-        native.push(
-            staged
-                .as_ref()
-                .or_else(|| arg.as_native())
-                .expect("concrete input"),
-        );
+            if cache.0 == trace_generation {
+                cache.2.insert(key.clone(), Rc::clone(&entry));
+                cache.1 = Some(key);
+            }
+            entry
+        }
+    };
+    let mut staged = Vec::new();
+    let mut native = Vec::with_capacity(entry.constants.len() + args.len());
+    native.extend(entry.constants.iter());
+    if args.iter().all(|arg| arg.is_on_device()) {
+        for arg in args {
+            native.push(arg.as_native().expect("concrete input"));
+        }
+    } else {
+        staged.reserve(args.len());
+        for arg in args {
+            if arg.is_on_device() {
+                staged.push(None);
+            } else if let Some(host) = arg.as_host() {
+                staged.push(Some(core::device_put(&client, &device, host)?));
+            } else {
+                staged.push(Some(core::device_put(&client, &device, &arg.to_host()?)?));
+            }
+        }
+        for (arg, staged) in args.iter().zip(&staged) {
+            native.push(
+                staged
+                    .as_ref()
+                    .or_else(|| arg.as_native())
+                    .expect("concrete input"),
+            );
+        }
     }
-    crate::_src::dispatch::execute_compiled(&entry.executable, &native, Some(&device))
-        .map(|arrays| arrays.into_iter().map(Array::from_native).collect())
+    let buffers =
+        crate::_src::dispatch::execute_compiled_raw(&entry.executable, &native, Some(&device))?;
+    if buffers.len() != entry.output_specs.len() {
+        return Err(output_error(entry.output_specs.len(), buffers.len()));
+    }
+    Ok(buffers
+        .into_iter()
+        .zip(&entry.output_specs)
+        .map(|(buffer, (shape, dtype))| {
+            Array::from_buffer_with_spec(buffer, shape.clone(), *dtype)
+        })
+        .collect())
 }
 
 // The legacy frontend records a reducer name; PJRT requires its StableHLO region.
@@ -260,9 +357,56 @@ fn normalize_reductions(text: &str) -> Result<String, CoreIrError> {
         let (operation, identity) = match reducer {
             "sum" => ("add", if floating { "0.0" } else { "0" }),
             "prod" => ("multiply", if floating { "1.0" } else { "1" }),
-            "and" => ("and", "-1"),
-            "or" => ("or", "0"),
-            "xor" => ("xor", "0"),
+            "max" => (
+                "maximum",
+                match dtype {
+                    "f16" => "0xFC00",
+                    "bf16" => "0xFF80",
+                    "f32" => "0xFF800000",
+                    "f64" => "0xFFF0000000000000",
+                    "i1" => "false",
+                    "i8" => "-128",
+                    "i16" => "-32768",
+                    "i32" => "-2147483648",
+                    "i64" => "-9223372036854775808",
+                    _ => "0",
+                },
+            ),
+            "min" => (
+                "minimum",
+                match dtype {
+                    "f16" => "0x7C00",
+                    "bf16" => "0x7F80",
+                    "f32" => "0x7F800000",
+                    "f64" => "0x7FF0000000000000",
+                    "i1" => "true",
+                    "i8" => "127",
+                    "i16" => "32767",
+                    "i32" => "2147483647",
+                    "i64" => "9223372036854775807",
+                    "ui8" => "255",
+                    "ui16" => "65535",
+                    "ui32" => "4294967295",
+                    "ui64" => "18446744073709551615",
+                    _ => "0",
+                },
+            ),
+            "and" => (
+                "and",
+                match dtype {
+                    "i1" => "true",
+                    "ui1" => "1",
+                    "ui2" => "3",
+                    "ui4" => "15",
+                    "ui8" => "255",
+                    "ui16" => "65535",
+                    "ui32" => "4294967295",
+                    "ui64" => "18446744073709551615",
+                    _ => "-1",
+                },
+            ),
+            "or" => ("or", if dtype == "i1" { "false" } else { "0" }),
+            "xor" => ("xor", if dtype == "i1" { "false" } else { "0" }),
             _ => {
                 return Err(runtime_error(format!(
                     "unsupported public JIT reduction descriptor: {reducer}"
@@ -424,5 +568,186 @@ mod tests {
         assert!(normalized.contains("dimensions = array<i64: 0, 1>"));
         assert!(!normalized.contains("reducer ="));
         assert!(normalize_reductions("%v = stablehlo.reduce broken").is_err());
+    }
+
+    #[test]
+    fn valid_stablehlo_reduce_passes_through_unchanged() {
+        let valid = "    %init = stablehlo.constant dense<0.0> : tensor<f32>\n    %v1 = \"stablehlo.reduce\"(%arg0, %init) ({\n    ^bb0(%lhs: tensor<f32>, %rhs: tensor<f32>):\n      %reduced = stablehlo.add %lhs, %rhs : tensor<f32>\n      stablehlo.return %reduced : tensor<f32>\n    }) {dimensions = array<i64: 0>} : (tensor<3xf32>, tensor<f32>) -> tensor<f32>\n";
+        assert_eq!(normalize_reductions(valid).unwrap(), valid);
+    }
+
+    #[test]
+    fn legacy_bool_bitwise_reductions_use_boolean_identities() {
+        for (reducer, identity) in [("and", "true"), ("or", "false"), ("xor", "false")] {
+            let text = format!(
+                "    %v1 = stablehlo.reduce %arg0 {{dimensions = dense<[0]> : tensor<1xi64>, reducer = \"{reducer}\"}} : tensor<4xi1> -> tensor<i1>"
+            );
+            let normalized = normalize_reductions(&text).unwrap();
+            let expected = format!("stablehlo.constant dense<{identity}> : tensor<i1>");
+            assert!(normalized.contains(&expected), "{normalized}");
+            assert!(
+                normalized.contains(&format!("stablehlo.{reducer} %lhs, %rhs : tensor<i1>")),
+                "{normalized}"
+            );
+        }
+    }
+
+    #[test]
+    fn legacy_unsigned_and_reduction_uses_unsigned_max_identity() {
+        let text = "    %v1 = stablehlo.reduce %arg0 {dimensions = dense<[0]> : tensor<1xi64>, reducer = \"and\"} : tensor<4xui8> -> tensor<ui8>";
+        let normalized = normalize_reductions(text).unwrap();
+        assert!(
+            normalized.contains("stablehlo.constant dense<255> : tensor<ui8>"),
+            "{normalized}"
+        );
+        assert!(!normalized.contains("dense<-1>"), "{normalized}");
+    }
+
+    #[test]
+    fn phase2_ad_and_batching_regressions() {
+        use crate::_src::api::{
+            GradOptions, JaxCallable, grad, jvp, value_and_grad_with_options, vmap,
+        };
+        use crate::_src::core::{CoreIrError, CoreIrValue, JaxprParams};
+        use crate::_src::host_array::{HostArray, HostStorage};
+        use crate::_src::lax::eval::eval_primitive_host;
+        use crate::_src::lax::lax;
+        use std::sync::Arc;
+
+        let f32_scalar = |v: f32| -> CoreIrValue {
+            Arc::new(HostArray::from_storage(vec![], HostStorage::F32(vec![v])).unwrap())
+        };
+        let to_f32 = |v: &CoreIrValue| -> Vec<f32> {
+            match v.downcast_ref::<HostArray>().unwrap().storage() {
+                HostStorage::F32(xs) => xs.clone(),
+                other => panic!("expected F32, got {other:?}"),
+            }
+        };
+
+        // 1. jvp(abs, [0.0], [1.0]) == 1.0 (not 0.0)
+        let abs_fn = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+            eval_primitive_host(lax::abs_p(), args, JaxprParams::default())
+        };
+        let (_, tangents) = jvp(abs_fn, &[f32_scalar(0.0)], &[f32_scalar(1.0)]).unwrap();
+        assert_eq!(to_f32(&tangents[0]), vec![1.0]);
+
+        // 2. jvp(|y| 0.0^y, [2.0], [1.0]) == 0.0 and jvp(|x| x^0.0, [0.0], [1.0]) == 0.0
+        let pow_zero_base = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+            eval_primitive_host(
+                lax::pow_p(),
+                &[f32_scalar(0.0), Arc::clone(&args[0])],
+                JaxprParams::default(),
+            )
+        };
+        let (_, tangents) = jvp(pow_zero_base, &[f32_scalar(2.0)], &[f32_scalar(1.0)]).unwrap();
+        assert_eq!(to_f32(&tangents[0]), vec![0.0]);
+        let pow_zero_exp = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+            eval_primitive_host(
+                lax::pow_p(),
+                &[Arc::clone(&args[0]), f32_scalar(0.0)],
+                JaxprParams::default(),
+            )
+        };
+        let (_, tangents) = jvp(pow_zero_exp, &[f32_scalar(0.0)], &[f32_scalar(1.0)]).unwrap();
+        assert_eq!(to_f32(&tangents[0]), vec![0.0]);
+
+        // 2b. clamp JVP matches lax.py:8724-8732 (strict bounds on x, min < max on lo)
+        let clamp_fn = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+            eval_primitive_host(lax::clamp_p(), args, JaxprParams::default())
+        };
+        let (_, t) = jvp(
+            clamp_fn,
+            &[f32_scalar(1.0), f32_scalar(1.0), f32_scalar(3.0)],
+            &[f32_scalar(0.0), f32_scalar(1.0), f32_scalar(0.0)],
+        )
+        .unwrap();
+        assert_eq!(to_f32(&t[0]), vec![0.0]);
+        let (_, t) = jvp(
+            clamp_fn,
+            &[f32_scalar(5.0), f32_scalar(2.0), f32_scalar(3.0)],
+            &[f32_scalar(1.0), f32_scalar(0.0), f32_scalar(0.0)],
+        )
+        .unwrap();
+        assert_eq!(to_f32(&t[0]), vec![0.0]);
+
+        // 3. grad(max(x, 0.0)) matches JAX 0.12.1 `_balanced_cmp` (0.5 at tie, 0.0 at NaN)
+        let max_zero = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+            eval_primitive_host(
+                lax::max_p(),
+                &[Arc::clone(&args[0]), f32_scalar(0.0)],
+                JaxprParams::default(),
+            )
+        };
+        assert_eq!(to_f32(&grad(max_zero).call1(&f32_scalar(2.0)).unwrap()), vec![1.0]);
+        assert_eq!(to_f32(&grad(max_zero).call1(&f32_scalar(-2.0)).unwrap()), vec![0.0]);
+        assert_eq!(to_f32(&grad(max_zero).call1(&f32_scalar(0.0)).unwrap()), vec![0.5]);
+        assert_eq!(to_f32(&grad(max_zero).call1(&f32_scalar(f32::NAN)).unwrap()), vec![0.0]);
+
+        // 3b. grad(nn::relu) matches jax/_src/nn/functions.py:105 (0.0 at 0.0 and NaN)
+        let nn_relu = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+            Ok(vec![
+                crate::_src::nn::functions::relu(&args[0]).map_err(CoreIrError::Source)?,
+            ])
+        };
+        assert_eq!(to_f32(&grad(nn_relu).call1(&f32_scalar(2.0)).unwrap()), vec![1.0]);
+        assert_eq!(to_f32(&grad(nn_relu).call1(&f32_scalar(-2.0)).unwrap()), vec![0.0]);
+        assert_eq!(to_f32(&grad(nn_relu).call1(&f32_scalar(0.0)).unwrap()), vec![0.0]);
+        assert_eq!(to_f32(&grad(nn_relu).call1(&f32_scalar(f32::NAN)).unwrap()), vec![0.0]);
+
+        // 4. value_and_grad(has_aux=true) preserves aux and skips Zero cotangent in backward_pass3
+        let with_aux = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+            let x = Arc::clone(&args[0]);
+            let y = eval_primitive_host(
+                lax::mul_p(),
+                &[Arc::clone(&x), Arc::clone(&x)],
+                JaxprParams::default(),
+            )?
+            .pop()
+            .unwrap();
+            let aux = eval_primitive_host(
+                lax::add_p(),
+                &[x, f32_scalar(10.0)],
+                JaxprParams::default(),
+            )?
+            .pop()
+            .unwrap();
+            Ok(vec![y, aux])
+        };
+        let vag = value_and_grad_with_options(with_aux, GradOptions::new().with_has_aux(true));
+        let (val, aux, grads) = vag.call_with_aux(&[f32_scalar(3.0)]).unwrap();
+        assert_eq!(to_f32(&val), vec![9.0]);
+        assert_eq!(aux.len(), 1);
+        assert_eq!(to_f32(&aux[0]), vec![13.0]);
+        assert_eq!(to_f32(&grads[0]), vec![6.0]);
+        let packed = vag.call_values(&[f32_scalar(3.0)]).unwrap();
+        assert_eq!(packed.len(), 3);
+        assert_eq!(to_f32(&packed[0]), vec![9.0]);
+        assert_eq!(to_f32(&packed[1]), vec![13.0]);
+        assert_eq!(to_f32(&packed[2]), vec![6.0]);
+
+        // 5. vmap over reduce_max and rev
+        let mat: CoreIrValue = Arc::new(
+            HostArray::from_storage(vec![2, 3], HostStorage::F32(vec![1.0, 5.0, 2.0, 9.0, 3.0, 4.0]))
+                .unwrap(),
+        );
+        let row_max = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+            Ok(vec![lax::reduce_max(&args[0], &[0])?])
+        };
+        assert_eq!(to_f32(&vmap(row_max).call1(&mat).unwrap()), vec![5.0, 9.0]);
+
+        let row_rev = |args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+            let params = JaxprParams::default();
+            params.write().expect("params lock").insert(
+                "dimensions".to_owned(),
+                Arc::new(crate::_src::tree_util::RustTreeTuple(vec![Arc::new(
+                    num_bigint::BigInt::from(0),
+                ) as crate::_src::tree_util::RustTreeValue])) as CoreIrValue,
+            );
+            eval_primitive_host(lax::rev_p(), args, params)
+        };
+        assert_eq!(
+            to_f32(&vmap(row_rev).call1(&mat).unwrap()),
+            vec![2.0, 5.0, 1.0, 4.0, 3.0, 9.0]
+        );
     }
 }

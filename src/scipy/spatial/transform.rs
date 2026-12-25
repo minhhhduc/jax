@@ -34,7 +34,9 @@ impl Rotation {
     pub fn from_quat(q: [f64; 4]) -> Result<Self, String> {
         let raw = Quaternion::new(q[3], q[0], q[1], q[2]);
         if raw.norm() == 0.0 {
-            return Err("zero-norm quaternion".to_string());
+            return Ok(Self {
+                quat: [f64::NAN; 4],
+            });
         }
         Ok(Self::from_nalgebra(UnitQuaternion::new_normalize(raw)))
     }
@@ -283,7 +285,7 @@ impl Rotation {
             angles[angle_first] = half_sum - half_diff;
             angles[angle_third] = half_sum + half_diff;
         }
-        if symmetric {
+        if !symmetric {
             angles[angle_third] *= sign;
         }
         if !symmetric {

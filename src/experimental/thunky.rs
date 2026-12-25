@@ -1,9 +1,12 @@
 //! Port of `jax/experimental/thunky.py` (lazy thunk container).
 
 pub const THUNKY_EXPORTS: &[&str] = &[
-    "all_gather", "all_reduce", "all_to_all", "async_done", "async_start", "call_jax",
-    "collective_group", "collective_permute", "cond", "copy", "custom_call", "jit",
-    "memset", "memzero", "ptx_kernel", "reduce_scatter", "switch", "while_loop",
+    "all_gather", "all_gather_p", "all_reduce", "all_reduce_p", "all_to_all", "all_to_all_p",
+    "async_done", "async_done_p", "async_start", "async_start_p", "call_jax", "call_jax_p",
+    "call_thunky_p", "collective_group", "collective_group_p", "collective_permute",
+    "collective_permute_p", "cond", "cond_p", "copy", "copy_p", "custom_call", "custom_call_p",
+    "jit", "memset", "memset_p", "memzero", "memzero_p", "ptx_kernel", "ptx_kernel_p",
+    "reduce_scatter", "reduce_scatter_p", "switch", "while_loop", "while_p",
 ];
 
 pub fn has_thunky_export(name: &str) -> bool {

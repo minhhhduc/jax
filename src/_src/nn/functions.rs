@@ -60,9 +60,21 @@ fn map_f64(x: &CoreIrValue, f: impl Fn(f64) -> f64) -> Result<CoreIrValue, Sourc
     Ok(std::sync::Arc::new(out) as CoreIrValue)
 }
 
-/// Rectified linear unit: `max(x, 0)`.
+/// Rectified linear unit: `max(x, 0)` (propagates NaN; traced with custom JVP
+/// `select(x > 0, g, 0)` matching `jax/_src/nn/functions.py:103-105`).
 pub fn relu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    map_f64(x, |v| v.max(0.0))
+    let mut out = crate::_src::lax::eval::eval_primitive_host(
+        crate::_src::lax::lax::relu_p(),
+        std::slice::from_ref(x),
+        crate::_src::core::JaxprParams::default(),
+    )
+    .map_err(source_error)?;
+    out.pop().ok_or_else(|| {
+        SourceError::new(
+            crate::_src::core::SourceErrorClass::RuntimeError,
+            "relu returned no outputs",
+        )
+    })
 }
 
 /// Leaky ReLU: `x` if `x >= 0`, else `negative_slope * x`.
@@ -164,10 +176,16 @@ pub fn log_softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let mut out = vec![0.0; vals.len()];
     if last > 0 {
         for (in_row, out_row) in vals.chunks_exact(last).zip(out.chunks_exact_mut(last)) {
-            let max_v = in_row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            let log_sum = in_row.iter().map(|v| (v - max_v).exp()).sum::<f64>().ln() + max_v;
+            let max_v = in_row.iter().copied().fold(f64::NEG_INFINITY, |a, b| {
+                if a.is_nan() || b.is_nan() {
+                    f64::NAN
+                } else {
+                    a.max(b)
+                }
+            });
+            let log_sum_exp = in_row.iter().map(|v| (v - max_v).exp()).sum::<f64>().ln();
             for (o, &v) in out_row.iter_mut().zip(in_row.iter()) {
-                *o = v - log_sum;
+                *o = (v - max_v) - log_sum_exp;
             }
         }
     }
@@ -199,7 +217,11 @@ pub fn softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 /// Continuously differentiable ELU: `max(x, 0) + min(0, alpha * (exp(x / alpha) - 1))`.
 pub fn celu(x: &CoreIrValue, alpha: f64) -> Result<CoreIrValue, SourceError> {
     map_f64(x, |v| {
-        v.max(0.0) + (alpha * (v / alpha).exp_m1()).min(0.0)
+        if v.is_nan() {
+            v
+        } else {
+            v.max(0.0) + (alpha * (v / alpha).exp_m1()).min(0.0)
+        }
     })
 }
 
@@ -224,7 +246,7 @@ pub fn mish(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     })
 }
 
-/// Stable `logsumexp` along the last axis.
+/// Stable `logsumexp` over all axes (upstream default `axis=None`).
 pub fn logsumexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let host = (&**x as &dyn std::any::Any)
         .downcast_ref::<crate::_src::host_array::HostArray>()
@@ -234,37 +256,38 @@ pub fn logsumexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
                 "expected a host array",
             )
         })?;
-    let mut shape = host.shape().to_vec();
-    if shape.is_empty() {
-        return Err(SourceError::new(
-            crate::_src::core::SourceErrorClass::ValueError,
-            "logsumexp requires rank >= 1",
-        ));
-    }
-    let last = shape.pop().unwrap();
     let vals: Vec<f64> = crate::_src::host_array::storage_to_nums(host.storage())
         .into_iter()
         .map(crate::_src::host_array::num_to_f64)
         .collect();
-    let mut out = Vec::with_capacity(vals.len() / last.max(1));
-    if last == 0 {
-        let count: usize = shape.iter().product::<usize>().max(1);
-        out.resize(count, f64::NEG_INFINITY);
+    let result = if vals.is_empty() {
+        f64::NEG_INFINITY
     } else {
-        for row in vals.chunks_exact(last) {
-            let max_v = row.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-            out.push(row.iter().map(|v| (v - max_v).exp()).sum::<f64>().ln() + max_v);
+        let max_v = vals.iter().copied().fold(f64::NEG_INFINITY, |a, b| {
+            if a.is_nan() || b.is_nan() {
+                f64::NAN
+            } else {
+                a.max(b)
+            }
+        });
+        if max_v == f64::NEG_INFINITY {
+            f64::NEG_INFINITY
+        } else if max_v == f64::INFINITY {
+            f64::INFINITY
+        } else {
+            vals.iter().map(|v| (v - max_v).exp()).sum::<f64>().ln() + max_v
         }
-    }
+    };
     let dtype = match host.dtype() {
         crate::_src::dtypes::DType::Float64 => crate::_src::dtypes::DType::Float64,
         _ => crate::_src::dtypes::DType::Float32,
     };
-    let nums: Vec<crate::_src::host_array::Num> =
-        out.into_iter().map(crate::_src::host_array::Num::F).collect();
     let arr = crate::_src::host_array::HostArray::from_storage(
-        shape,
-        crate::_src::host_array::nums_to_storage(&nums, dtype),
+        vec![],
+        crate::_src::host_array::nums_to_storage(
+            &[crate::_src::host_array::Num::F(result)],
+            dtype,
+        ),
     )
     .map_err(|e| {
         SourceError::new(
@@ -287,14 +310,34 @@ pub fn one_hot(x: &CoreIrValue, num_classes: usize) -> Result<CoreIrValue, Sourc
         })?;
     let mut shape = host.shape().to_vec();
     shape.push(num_classes);
-    let indices: Vec<i64> = crate::_src::host_array::storage_to_nums(host.storage())
+    let indices: Vec<Option<usize>> = crate::_src::host_array::storage_to_nums(host.storage())
         .into_iter()
-        .map(|n| crate::_src::host_array::num_to_f64(n) as i64)
+        .map(|n| match n {
+            crate::_src::host_array::Num::I(v) if v >= 0 && v < num_classes as i128 => {
+                Some(v as usize)
+            }
+            crate::_src::host_array::Num::U(v) if v < num_classes as u128 => Some(v as usize),
+            crate::_src::host_array::Num::F(v)
+                if v.is_finite() && v.fract() == 0.0 && v >= 0.0 && v < num_classes as f64 =>
+            {
+                Some(v as usize)
+            }
+            crate::_src::host_array::Num::C(r, i)
+                if i == 0.0
+                    && r.is_finite()
+                    && r.fract() == 0.0
+                    && r >= 0.0
+                    && r < num_classes as f64 =>
+            {
+                Some(r as usize)
+            }
+            _ => None,
+        })
         .collect();
     let mut out = vec![0.0f32; indices.len() * num_classes];
-    for (row, &idx) in indices.iter().enumerate() {
-        if idx >= 0 && (idx as usize) < num_classes {
-            out[row * num_classes + idx as usize] = 1.0;
+    for (row, idx) in indices.into_iter().enumerate() {
+        if let Some(idx) = idx {
+            out[row * num_classes + idx] = 1.0;
         }
     }
     let arr = crate::_src::host_array::HostArray::from_storage(
@@ -317,7 +360,20 @@ pub fn identity(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// `jax.nn.squareplus`: `0.5 * (x + sqrt(x^2 + b))`.
 pub fn squareplus(x: &CoreIrValue, b: f64) -> Result<CoreIrValue, SourceError> {
-    map_f64(x, |v| 0.5 * (v + (v * v + b).sqrt()))
+    map_f64(x, |v| {
+        if v.is_nan() {
+            v
+        } else if v.is_infinite() && v.is_sign_negative() {
+            0.0
+        } else {
+            let sqz = v.hypot(b.sqrt());
+            if v < 0.0 {
+                0.5 * b / (sqz - v)
+            } else {
+                0.5 * (v + sqz)
+            }
+        }
+    })
 }
 
 /// `jax.nn.sparse_plus`: piecewise smooth sparse ReLU approximation.
@@ -333,34 +389,58 @@ pub fn sparse_plus(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     })
 }
 
-/// `jax.nn.soft_sign`: `x / (|x| + 1)`.
+/// `jax.nn.soft_sign`: `x / (|x| + 1)` (returns `±1` for `±inf`).
 pub fn soft_sign(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    map_f64(x, |v| v / (v.abs() + 1.0))
+    map_f64(x, |v| {
+        if v.is_infinite() {
+            v.signum()
+        } else {
+            v / (v.abs() + 1.0)
+        }
+    })
 }
 
 /// `jax.nn.sparse_sigmoid`: piecewise linear sigmoid clamped to `[0, 1]`.
 pub fn sparse_sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    map_f64(x, |v| (0.5 * (v + 1.0)).clamp(0.0, 1.0))
+    map_f64(x, |v| {
+        if v.is_nan() {
+            v
+        } else {
+            (0.5 * (v + 1.0)).clamp(0.0, 1.0)
+        }
+    })
 }
 
 /// `jax.nn.hard_tanh`: clamp to `[-1, 1]`.
 pub fn hard_tanh(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    map_f64(x, |v| v.clamp(-1.0, 1.0))
+    map_f64(x, |v| if v.is_nan() { v } else { v.clamp(-1.0, 1.0) })
 }
 
 /// `jax.nn.relu6`: clamp to `[0, 6]`.
 pub fn relu6(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    map_f64(x, |v| v.clamp(0.0, 6.0))
+    map_f64(x, |v| if v.is_nan() { v } else { v.clamp(0.0, 6.0) })
 }
 
 /// `jax.nn.hard_sigmoid`: `relu6(x + 3) / 6`.
 pub fn hard_sigmoid(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    map_f64(x, |v| (v + 3.0).clamp(0.0, 6.0) / 6.0)
+    map_f64(x, |v| {
+        if v.is_nan() {
+            v
+        } else {
+            (v + 3.0).clamp(0.0, 6.0) / 6.0
+        }
+    })
 }
 
 /// `jax.nn.hard_silu`: `x * hard_sigmoid(x)`.
 pub fn hard_silu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    map_f64(x, |v| v * (v + 3.0).clamp(0.0, 6.0) / 6.0)
+    map_f64(x, |v| {
+        if v.is_nan() {
+            v
+        } else {
+            v * (v + 3.0).clamp(0.0, 6.0) / 6.0
+        }
+    })
 }
 
 /// `jax.nn.glu`: Gated Linear Unit splitting along the last axis.
@@ -376,14 +456,14 @@ pub fn glu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let mut shape = host.shape().to_vec();
     let last = shape.pop().ok_or_else(|| {
         SourceError::new(
-            crate::_src::core::SourceErrorClass::ValueError,
-            "glu requires rank >= 1",
+            crate::_src::core::SourceErrorClass::IndexError,
+            "tuple index out of range",
         )
     })?;
     if !last.is_multiple_of(2) {
         return Err(SourceError::new(
-            crate::_src::core::SourceErrorClass::ValueError,
-            format!("glu last dimension must be even, got {last}"),
+            crate::_src::core::SourceErrorClass::AssertionError,
+            "axis size must be divisible by 2",
         ));
     }
     let half = last / 2;
@@ -393,11 +473,13 @@ pub fn glu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
         .map(crate::_src::host_array::num_to_f64)
         .collect();
     let mut out = Vec::with_capacity(vals.len() / 2);
-    for row in vals.chunks_exact(last) {
-        for i in 0..half {
-            let a = row[i];
-            let b = row[half + i];
-            out.push(a / (1.0 + (-b).exp()));
+    if last > 0 {
+        for row in vals.chunks_exact(last) {
+            for i in 0..half {
+                let a = row[i];
+                let b = row[half + i];
+                out.push(a / (1.0 + (-b).exp()));
+            }
         }
     }
     let dtype = match host.dtype() {
@@ -419,7 +501,7 @@ pub fn glu(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     Ok(std::sync::Arc::new(arr) as CoreIrValue)
 }
 
-/// `jax.nn.logmeanexp`: `logsumexp(x) - log(n)` along the last axis.
+/// `jax.nn.logmeanexp`: `logsumexp(x) - log(size)` over all axes (upstream default `axis=None`).
 pub fn logmeanexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
     let host = (&**x as &dyn std::any::Any)
         .downcast_ref::<crate::_src::host_array::HostArray>()
@@ -429,14 +511,9 @@ pub fn logmeanexp(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
                 "expected a host array",
             )
         })?;
-    let last = *host.shape().last().ok_or_else(|| {
-        SourceError::new(
-            crate::_src::core::SourceErrorClass::ValueError,
-            "logmeanexp requires rank >= 1",
-        )
-    })?;
+    let n: usize = host.shape().iter().product();
     let lse = logsumexp(x)?;
-    let log_n = (last as f64).ln();
+    let log_n = (n as f64).ln();
     map_f64(&lse, |v| v - log_n)
 }
 
@@ -615,5 +692,43 @@ fn source_error(error: crate::_src::core::CoreIrError) -> SourceError {
             crate::_src::core::SourceErrorClass::TypeError,
             other.to_string(),
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::_src::host_array::{HostArray, HostStorage};
+    use std::sync::Arc;
+
+    #[test]
+    fn nan_propagation_and_inf_stability() {
+        let x = Arc::new(HostArray::from_vec_f32(vec![f32::NAN])) as CoreIrValue;
+        for f in [relu, sparse_sigmoid, hard_tanh, relu6, hard_sigmoid, hard_silu] {
+            let out = f(&x).unwrap();
+            let HostStorage::F32(v) = out.downcast_ref::<HostArray>().unwrap().storage() else { panic!() };
+            assert!(v[0].is_nan());
+        }
+        let c_out = celu(&x, 1.0).unwrap();
+        let HostStorage::F32(cv) = c_out.downcast_ref::<HostArray>().unwrap().storage() else { panic!() };
+        assert!(cv[0].is_nan());
+
+        let infs = Arc::new(HostArray::from_vec_f32(vec![f32::NEG_INFINITY, f32::INFINITY])) as CoreIrValue;
+        let ss_out = soft_sign(&infs).unwrap();
+        let HostStorage::F32(ss) = ss_out.downcast_ref::<HostArray>().unwrap().storage() else { panic!() };
+        assert_eq!(ss, &[-1.0, 1.0]);
+        let sp_out = squareplus(&infs, 4.0).unwrap();
+        let HostStorage::F32(sp) = sp_out.downcast_ref::<HostArray>().unwrap().storage() else { panic!() };
+        assert_eq!(sp[0], 0.0);
+        assert!(sp[1].is_infinite() && sp[1].is_sign_positive());
+
+        let neginf = Arc::new(HostArray::from_vec_f32(vec![f32::NEG_INFINITY, f32::NEG_INFINITY])) as CoreIrValue;
+        let lse_out = logsumexp(&neginf).unwrap();
+        let HostStorage::F32(lse) = lse_out.downcast_ref::<HostArray>().unwrap().storage() else { panic!() };
+        assert_eq!(lse, &[f32::NEG_INFINITY]);
+        // JAX 0.12.1 log_softmax([-inf, -inf]) produces [NaN, NaN] from (-inf) - (-inf).
+        let lsm_out = log_softmax(&neginf).unwrap();
+        let HostStorage::F32(lsm) = lsm_out.downcast_ref::<HostArray>().unwrap().storage() else { panic!() };
+        assert!(lsm.iter().all(|v| v.is_nan()));
     }
 }

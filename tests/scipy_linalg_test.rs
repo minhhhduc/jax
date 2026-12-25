@@ -168,10 +168,11 @@ fn eigh_and_qr_factorizations() {
     let product = matmul(&data(&q), &data(&r), 3, 2, 2);
     close(&product, &data(&tall));
 
-    // mode="r" returns only R; pivoting is not translated.
+    // mode="r" returns only R; pivoting moves the largest-norm column first.
     let (q, _r) = linalg::qr(&a, "r", false).unwrap();
     assert!(q.is_none());
-    assert!(linalg::qr(&a, "economic", true).is_err());
+    let (q_piv, _r_piv) = linalg::qr(&a, "economic", true).unwrap();
+    assert!(q_piv.is_some());
 }
 
 fn transpose(values: &[f64], rows: usize, columns: usize) -> Vec<f64> {
@@ -200,10 +201,11 @@ fn svd_expm_and_sqrtm() {
     // Orthonormal factors.
     let gram = matmul(&transpose(&u, 2, 2), &u, 2, 2, 2);
     close(&gram, &[1.0, 0.0, 0.0, 1.0]);
-    // values-only form.
+    // values-only form and full_matrices=true.
     let (u, _s, vh) = linalg::svd(&a, false, false).unwrap();
     assert!(u.is_none() && vh.is_none());
-    assert!(linalg::svd(&a, true, true).is_err());
+    let (u_full, _s_full, vh_full) = linalg::svd(&a, true, true).unwrap();
+    assert!(u_full.is_some() && vh_full.is_some());
 
     // expm(diag(a, b)) = diag(e^a, e^b); expm(0) = I.
     let diagonal_matrix = f64_arr(&[2, 2], vec![1.0, 0.0, 0.0, 2.0]);
@@ -220,9 +222,18 @@ fn svd_expm_and_sqrtm() {
     assert!((exponentiated[0] - 10f64.exp()).abs() / 10f64.exp() < 1e-12);
     close1(exponentiated[1], 0.0);
 
-    // sqrtm squares back to the input for a positive definite matrix.
+    // sqrtm returns complex storage and squares back to the input for a positive definite matrix.
     let positive = f64_arr(&[2, 2], vec![4.0, 1.0, 1.0, 3.0]);
-    let root = data(&linalg::sqrtm(&positive).unwrap());
+    let root_val = linalg::sqrtm(&positive).unwrap();
+    let root_host = (&*root_val as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    let root: Vec<f64> = match root_host.storage() {
+        HostStorage::C128(values) => {
+            assert!(values.iter().all(|c| c.im.abs() <= 1e-9));
+            values.iter().map(|c| c.re).collect()
+        }
+        HostStorage::F64(values) => values.clone(),
+        other => panic!("unexpected sqrtm storage: {other:?}"),
+    };
     close(&matmul(&root, &root, 2, 2, 2), &data(&positive));
 }
 
