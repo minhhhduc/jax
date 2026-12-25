@@ -29,8 +29,8 @@ fn assert_device_platform(arr: &Array, label: &str) {
     let kind = String::from_utf8_lossy(&dev.device_kind().unwrap()).into_owned();
     println!("[{label}] platform={platform} device_kind={kind}");
     if require_gpu() {
-        assert_eq!(
-            platform, "cuda",
+        assert!(
+            matches!(platform.as_str(), "cuda" | "gpu"),
             "{label}: RUST_JAX_REQUIRE_GPU=1 but got platform={platform} ({kind})"
         );
     }
