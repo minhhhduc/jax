@@ -3,7 +3,7 @@
 use core::ffi::c_void;
 use core::fmt;
 use core::ptr::{self, NonNull};
-use std::sync::{Arc, RwLock};
+use std::sync::{Arc, OnceLock, RwLock};
 
 use crate::pjrt_client::{PJRT_Device, PjrtClient, PjrtClientSlot, PjrtDevice};
 use crate::pjrt_event::PjrtEvent;
@@ -15,6 +15,7 @@ struct PjrtBufferInner {
     client: PjrtClient,
     operations: PjrtBufferOperations,
     buffer: RwLock<Option<NonNull<PJRT_Buffer>>>,
+    cached_device: OnceLock<PjrtDevice>,
 }
 
 // SAFETY: `client` is `Send + Sync`; `operations` is an immutable table of C
@@ -77,6 +78,7 @@ impl PjrtBuffer {
                 client: client.clone_handle(),
                 operations,
                 buffer: RwLock::new(Some(buffer)),
+                cached_device: OnceLock::new(),
             }),
         })
     }
@@ -305,6 +307,9 @@ impl PjrtBuffer {
 
     pub fn device(&self) -> Result<PjrtDevice, PjrtBufferError> {
         self.ensure_live("buffer_device")?;
+        if let Some(device) = self.inner.cached_device.get() {
+            return Ok(device.clone());
+        }
         let operation = require_optional_slot(
             self.inner.operations.device,
             PjrtBufferSlot::Device,
@@ -325,10 +330,13 @@ impl PjrtBuffer {
             .client
             .call_operation(operation, &mut args, "buffer_device")?;
         drop(guard);
-        self.inner
+        let device = self
+            .inner
             .client
             .device_from_raw_handle(args.device, "buffer_device")
-            .map_err(PjrtBufferError::from)
+            .map_err(PjrtBufferError::from)?;
+        let _ = self.inner.cached_device.set(device.clone());
+        Ok(device)
     }
 
     /// Asynchronously copy this buffer to a device owned by the same PJRT

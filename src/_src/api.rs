@@ -360,6 +360,25 @@ impl JitCompiled {
         Ok(self.executable.get_executable()?.output_dimensions()?)
     }
 
+    /// Fast path for single-output compiled execution without allocating an
+    /// output `Vec<Array>`.
+    pub fn call_single(
+        &self,
+        args: &[&Array],
+        device: Option<&PjrtDevice>,
+    ) -> Result<Array, CoreIrError> {
+        if self.output_specs.len() != 1 {
+            return Err(value_error(format!(
+                "jit single-output call expected 1 output, got {}",
+                self.output_specs.len()
+            )));
+        }
+        let buffer =
+            crate::_src::dispatch::execute_compiled_single_raw(&self.executable, args, device)?;
+        let (shape, dtype) = &self.output_specs[0];
+        Ok(Array::from_buffer_with_spec(buffer, shape.clone(), *dtype))
+    }
+
     /// Execute the compiled program on device-backed [`Array`] arguments.
     pub fn call(
         &self,
@@ -799,14 +818,12 @@ impl<F: JaxCallable> JitFn<F> {
         }
     }
 
-    /// Execute on an explicit [`PjrtClient`] and optional [`PjrtDevice`],
-    /// caching compiled executables by input `(shape, dtype)`.
-    pub fn call_on(
+    fn resolve_entry_and_exec_args(
         &self,
         client: &PjrtClient,
         device: Option<&PjrtDevice>,
         args: &[&Array],
-    ) -> Result<Vec<Array>, CoreIrError> {
+    ) -> Result<(PjrtDevice, Rc<CachedJitEntry>), CoreIrError> {
         let resolved_device = match device {
             Some(d) => Some(d.clone()),
             None => {
@@ -826,10 +843,9 @@ impl<F: JaxCallable> JitFn<F> {
                 }
             }
         };
-        let target_device = resolved_device.as_ref().ok_or_else(|| {
+        let target_device = resolved_device.ok_or_else(|| {
             runtime_error("PJRT client exposes no addressable device for jit execution")
         })?;
-
         let client_ptr = client.as_ptr() as usize;
         let device_ptr = target_device.as_ptr() as usize;
 
@@ -900,7 +916,7 @@ impl<F: JaxCallable> JitFn<F> {
                         runtime_error(format!("missing const value for index {i}"))
                     })?;
                     let host = value_to_host_array(c)?;
-                    const_buffers.push(device_put(client, target_device, &host)?);
+                    const_buffers.push(device_put(client, &target_device, &host)?);
                 }
                 let entry = Rc::new(CachedJitEntry {
                     compiled,
@@ -915,9 +931,36 @@ impl<F: JaxCallable> JitFn<F> {
                 entry
             }
         };
+        Ok((target_device, entry))
+    }
 
-        // Stage any host-backed inputs onto `target_device` without allocating
-        // when all inputs already reside on device.
+    fn call_on_single(
+        &self,
+        client: &PjrtClient,
+        device: Option<&PjrtDevice>,
+        args: &[&Array],
+    ) -> Result<Array, CoreIrError> {
+        let (target_device, entry) = self.resolve_entry_and_exec_args(client, device, args)?;
+        if entry.const_buffers.is_empty() && args.iter().all(|arg| arg.is_on_device()) {
+            return entry.compiled.call_single(args, Some(&target_device));
+        }
+        let mut out = self.exec_entry(client, &target_device, &entry, args)?;
+        if out.len() != 1 {
+            return Err(value_error(format!(
+                "jit single-output call expected 1 output, got {}",
+                out.len()
+            )));
+        }
+        Ok(out.pop().expect("checked length 1"))
+    }
+
+    fn exec_entry(
+        &self,
+        client: &PjrtClient,
+        target_device: &PjrtDevice,
+        entry: &CachedJitEntry,
+        args: &[&Array],
+    ) -> Result<Vec<Array>, CoreIrError> {
         let mut owned_device_args: Vec<Option<Array>> = Vec::new();
         let mut exec_args: Vec<&Array> =
             Vec::with_capacity(entry.const_buffers.len() + args.len());
@@ -946,6 +989,18 @@ impl<F: JaxCallable> JitFn<F> {
         entry.compiled.call(&exec_args, Some(target_device))
     }
 
+    /// Execute on an explicit [`PjrtClient`] and optional [`PjrtDevice`],
+    /// caching compiled executables by input `(shape, dtype)`.
+    pub fn call_on(
+        &self,
+        client: &PjrtClient,
+        device: Option<&PjrtDevice>,
+        args: &[&Array],
+    ) -> Result<Vec<Array>, CoreIrError> {
+        let (target_device, entry) = self.resolve_entry_and_exec_args(client, device, args)?;
+        self.exec_entry(client, &target_device, &entry, args)
+    }
+
     /// Execute on device-backed [`Array`] inputs (using their owning PJRT
     /// client) or host-backed [`Array`] inputs (using [`default_cpu_backend`]).
     pub fn call(&self, args: &[&Array]) -> Result<Vec<Array>, CoreIrError> {
@@ -963,28 +1018,36 @@ impl<F: JaxCallable> JitFn<F> {
         self.call_on(&backend.client, None, args)
     }
 
-    /// Single-argument convenience wrapper around [`JitFn::call`].
+    /// Single-argument convenience wrapper around [`JitFn::call`] using the
+    /// zero-output-vec fast path when all inputs reside on device.
     pub fn call1(&self, x: &Array) -> Result<Array, CoreIrError> {
-        let mut out = self.call(&[x])?;
-        if out.len() != 1 {
-            return Err(value_error(format!(
-                "jit call1 expected 1 output, got {}",
-                out.len()
-            )));
+        if let Some(dev) = x.device()? {
+            let client = dev.client();
+            return self.call_on_single(&client, Some(&dev), &[x]);
         }
-        Ok(out.pop().expect("checked length 1"))
+        let backend = default_cpu_backend().map_err(|err| {
+            runtime_error(format!(
+                "jit requires a PJRT client or {PJRT_CPU_PLUGIN_PATH_ENV}: {err}"
+            ))
+        })?;
+        self.call_on_single(&backend.client, None, &[x])
     }
 
-    /// Two-argument convenience wrapper around [`JitFn::call`].
+    /// Two-argument convenience wrapper around [`JitFn::call`] using the
+    /// zero-output-vec fast path when all inputs reside on device.
     pub fn call2(&self, x: &Array, y: &Array) -> Result<Array, CoreIrError> {
-        let mut out = self.call(&[x, y])?;
-        if out.len() != 1 {
-            return Err(value_error(format!(
-                "jit call2 expected 1 output, got {}",
-                out.len()
-            )));
+        for arg in [x, y] {
+            if let Some(dev) = arg.device()? {
+                let client = dev.client();
+                return self.call_on_single(&client, Some(&dev), &[x, y]);
+            }
         }
-        Ok(out.pop().expect("checked length 1"))
+        let backend = default_cpu_backend().map_err(|err| {
+            runtime_error(format!(
+                "jit requires a PJRT client or {PJRT_CPU_PLUGIN_PATH_ENV}: {err}"
+            ))
+        })?;
+        self.call_on_single(&backend.client, None, &[x, y])
     }
 }
 

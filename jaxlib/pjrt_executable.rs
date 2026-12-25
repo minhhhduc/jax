@@ -1252,6 +1252,64 @@ impl PjrtLoadedExecutable {
     /// asynchronous execution completes, as required by [`Self::execute_raw`].
     /// `num_devices` and `num_args` must describe the caller-owned matrices;
     /// `execute_device` must remain valid for the native call.
+    /// Fast path for single-device, single-output execution without allocating
+    /// nested output vectors.
+    ///
+    /// # Safety
+    /// Same requirements as [`Self::execute_with_outputs_raw`].
+    pub unsafe fn execute_single_output_raw(
+        &self,
+        options: *mut PJRT_ExecuteOptions,
+        argument_lists: *const *const *mut PJRT_Buffer,
+        num_args: usize,
+        execute_device: *mut PJRT_Device,
+    ) -> Result<PjrtBuffer, PjrtExecutableError> {
+        if self.as_ptr().is_null() {
+            return Err(PjrtExecutableError::InvalidInput {
+                operation: "loaded_executable_execute",
+                detail: "loaded executable has already been destroyed",
+            });
+        }
+        if argument_lists.is_null() {
+            return Err(PjrtExecutableError::InvalidInput {
+                operation: "loaded_executable_execute",
+                detail: "nonzero num_devices with null argument_lists",
+            });
+        }
+        let buffer_operations = self.cached_buffer_operations()?;
+        let execute = self.cached_execute_fn()?;
+        let mut output_row: [*mut PJRT_Buffer; 1] = [ptr::null_mut()];
+        let mut output_lists_ptrs: [*mut *mut PJRT_Buffer; 1] = [output_row.as_mut_ptr()];
+        let mut args = PJRT_LoadedExecutable_Execute_Args {
+            struct_size: PJRT_LOADED_EXECUTABLE_EXECUTE_ARGS_SIZE,
+            extension_start: ptr::null_mut(),
+            executable: self.as_ptr(),
+            options,
+            argument_lists,
+            num_devices: 1,
+            num_args,
+            output_lists: output_lists_ptrs.as_mut_ptr(),
+            device_complete_events: ptr::null_mut(),
+            execute_device,
+        };
+        self.client
+            .call_operation(execute, &mut args, "loaded_executable_execute")
+            .map_err(PjrtExecutableError::Client)?;
+        if output_row[0].is_null() {
+            return Err(PjrtExecutableError::InvalidOutput {
+                operation: "loaded_executable_execute",
+                detail: "successful execution returned null or duplicate output handles",
+            });
+        }
+        // SAFETY: `output_row[0]` is a non-null uniquely owned buffer
+        // returned by a successful native execute call, and
+        // `buffer_operations` was validated against this client's API table.
+        unsafe {
+            PjrtBuffer::from_raw_with_operations(&self.client, output_row[0], buffer_operations)
+                .map_err(PjrtExecutableError::from)
+        }
+    }
+
     pub unsafe fn execute_with_outputs_raw(
         &self,
         options: *mut PJRT_ExecuteOptions,
@@ -1275,44 +1333,9 @@ impl PjrtLoadedExecutable {
             n
         };
         if num_devices == 1 && num_outputs == 1 && !request_device_complete_events {
-            if argument_lists.is_null() {
-                return Err(PjrtExecutableError::InvalidInput {
-                    operation: "loaded_executable_execute",
-                    detail: "nonzero num_devices with null argument_lists",
-                });
-            }
-            // Validate output destructor and cache bindings before allowing
-            // the plugin to allocate an execution result.
-            let buffer_operations = self.cached_buffer_operations()?;
-            let execute = self.cached_execute_fn()?;
-            let mut output_row: [*mut PJRT_Buffer; 1] = [ptr::null_mut()];
-            let mut output_lists_ptrs: [*mut *mut PJRT_Buffer; 1] = [output_row.as_mut_ptr()];
-            let mut args = PJRT_LoadedExecutable_Execute_Args {
-                struct_size: PJRT_LOADED_EXECUTABLE_EXECUTE_ARGS_SIZE,
-                extension_start: ptr::null_mut(),
-                executable: self.as_ptr(),
-                options,
-                argument_lists,
-                num_devices: 1,
-                num_args,
-                output_lists: output_lists_ptrs.as_mut_ptr(),
-                device_complete_events: ptr::null_mut(),
-                execute_device,
-            };
-            self.client
-                .call_operation(execute, &mut args, "loaded_executable_execute")
-                .map_err(PjrtExecutableError::Client)?;
-            if output_row[0].is_null() {
-                return Err(PjrtExecutableError::InvalidOutput {
-                    operation: "loaded_executable_execute",
-                    detail: "successful execution returned null or duplicate output handles",
-                });
-            }
-            // SAFETY: `output_row[0]` is a non-null uniquely owned buffer
-            // returned by a successful native execute call, and
-            // `buffer_operations` was validated against this client's API table.
+            // SAFETY: forwarded from caller's `execute_with_outputs_raw` contract.
             let buffer = unsafe {
-                PjrtBuffer::from_raw_with_operations(&self.client, output_row[0], buffer_operations)?
+                self.execute_single_output_raw(options, argument_lists, num_args, execute_device)?
             };
             return Ok(PjrtExecuteResult {
                 outputs: vec![vec![buffer]],

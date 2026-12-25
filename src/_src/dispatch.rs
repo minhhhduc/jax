@@ -525,11 +525,20 @@ pub fn device_to_host(array: &Array) -> Result<HostArray, CoreIrError> {
 /// device and return raw device [`PjrtBuffer`] outputs without requesting
 /// `device_complete_events`. Callers synchronize via `block_until_ready()` or
 /// `device_to_host()`.
-pub fn execute_compiled_raw(
-    loaded: &PjrtLoadedExecutable,
+fn with_arg_ptrs<R>(
     args: &[&Array],
-    execute_device: Option<&PjrtDevice>,
-) -> Result<Vec<PjrtBuffer>, CoreIrError> {
+    f: impl FnOnce(&[*mut PJRT_Buffer]) -> Result<R, CoreIrError>,
+) -> Result<R, CoreIrError> {
+    if args.len() <= 8 {
+        let mut stack = [ptr::null_mut(); 8];
+        for (slot, arg) in stack.iter_mut().zip(args) {
+            let buffer = arg.as_buffer().ok_or_else(|| {
+                value_error("execute_compiled requires device-backed Array arguments")
+            })?;
+            *slot = buffer.as_ptr();
+        }
+        return f(&stack[..args.len()]);
+    }
     let mut arg_ptrs: Vec<*mut PJRT_Buffer> = Vec::with_capacity(args.len());
     for arg in args {
         let buffer = arg.as_buffer().ok_or_else(|| {
@@ -537,35 +546,72 @@ pub fn execute_compiled_raw(
         })?;
         arg_ptrs.push(buffer.as_ptr());
     }
-    let device_arg_list: *const *mut PJRT_Buffer = arg_ptrs.as_ptr();
-    let argument_lists: [*const *mut PJRT_Buffer; 1] = [device_arg_list];
+    f(&arg_ptrs)
+}
 
-    // SAFETY: `PJRT_ExecuteOptions` is a C ABI struct where all-zero pointers
-    // and counts mean "default / none".
-    let mut options: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
-    options.struct_size = PJRT_EXECUTE_OPTIONS_SIZE;
-    let device_ptr = execute_device.map_or(ptr::null_mut(), PjrtDevice::as_ptr);
+/// Fast path for single-device, single-output compiled execution without heap
+/// allocation for argument pointers (<= 8 args) or output vectors.
+pub fn execute_compiled_single_raw(
+    loaded: &PjrtLoadedExecutable,
+    args: &[&Array],
+    execute_device: Option<&PjrtDevice>,
+) -> Result<PjrtBuffer, CoreIrError> {
+    with_arg_ptrs(args, |arg_ptrs| {
+        let argument_lists: [*const *mut PJRT_Buffer; 1] = [arg_ptrs.as_ptr()];
+        // SAFETY: `PJRT_ExecuteOptions` is a C ABI struct where all-zero
+        // pointers and counts mean "default / none".
+        let mut options: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
+        options.struct_size = PJRT_EXECUTE_OPTIONS_SIZE;
+        let device_ptr = execute_device.map_or(ptr::null_mut(), PjrtDevice::as_ptr);
+        // SAFETY: `argument_lists`, `options`, and `device_ptr` remain valid
+        // for the synchronous call.
+        unsafe {
+            loaded
+                .execute_single_output_raw(
+                    &mut options,
+                    argument_lists.as_ptr(),
+                    arg_ptrs.len(),
+                    device_ptr,
+                )
+                .map_err(exec_err)
+        }
+    })
+}
 
-    // SAFETY: `argument_lists`, `options`, and the device pointer remain valid
-    // for the synchronous call. Output readiness is tracked by each buffer's
-    // own `ready_event()` so we do not allocate or block on extra events here.
-    let result = unsafe {
-        loaded
-            .execute_with_outputs_raw(
-                &mut options,
-                argument_lists.as_ptr(),
-                1,
-                arg_ptrs.len(),
-                false,
-                device_ptr,
-            )
-            .map_err(exec_err)?
-    };
-    let mut out = Vec::with_capacity(result.outputs.iter().map(Vec::len).sum());
-    for buffers in result.outputs {
-        out.extend(buffers);
-    }
-    Ok(out)
+pub fn execute_compiled_raw(
+    loaded: &PjrtLoadedExecutable,
+    args: &[&Array],
+    execute_device: Option<&PjrtDevice>,
+) -> Result<Vec<PjrtBuffer>, CoreIrError> {
+    with_arg_ptrs(args, |arg_ptrs| {
+        let argument_lists: [*const *mut PJRT_Buffer; 1] = [arg_ptrs.as_ptr()];
+        // SAFETY: `PJRT_ExecuteOptions` is a C ABI struct where all-zero pointers
+        // and counts mean "default / none".
+        let mut options: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
+        options.struct_size = PJRT_EXECUTE_OPTIONS_SIZE;
+        let device_ptr = execute_device.map_or(ptr::null_mut(), PjrtDevice::as_ptr);
+
+        // SAFETY: `argument_lists`, `options`, and the device pointer remain valid
+        // for the synchronous call. Output readiness is tracked by each buffer's
+        // own `ready_event()` so we do not allocate or block on extra events here.
+        let result = unsafe {
+            loaded
+                .execute_with_outputs_raw(
+                    &mut options,
+                    argument_lists.as_ptr(),
+                    1,
+                    arg_ptrs.len(),
+                    false,
+                    device_ptr,
+                )
+                .map_err(exec_err)?
+        };
+        let mut out = Vec::with_capacity(result.outputs.iter().map(Vec::len).sum());
+        for buffers in result.outputs {
+            out.extend(buffers);
+        }
+        Ok(out)
+    })
 }
 
 /// Execute a compiled [`PjrtLoadedExecutable`] on a single device with
