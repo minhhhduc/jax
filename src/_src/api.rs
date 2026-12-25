@@ -964,12 +964,27 @@ impl<F: JaxCallable> JitFn<F> {
         args: &[&Array],
     ) -> Result<Array, CoreIrError> {
         let (target_device, entry) = self.resolve_entry_and_exec_args(client, device, args)?;
-        if entry.const_buffers.is_empty() && args.iter().all(|arg| arg.is_on_device()) {
+        if args.iter().all(|arg| arg.is_on_device()) {
             // Pass `None` for `execute_device`, matching upstream
             // `jaxlib/pjit.cc:862` (`/*devices=*/std::nullopt`) for compiled
             // non-portable executables. Forcing a non-null `execute_device`
             // triggers a ~38-55 us slow path per call on `libtpu.so`.
-            return entry.compiled.call_single(args, None);
+            if entry.const_buffers.is_empty() {
+                return entry.compiled.call_single(args, None);
+            }
+            let total = entry.const_buffers.len() + args.len();
+            if total <= 8 && entry.compiled.output_specs.len() == 1 {
+                if let Some(first) = entry.const_buffers.first().or_else(|| args.first().copied()) {
+                    let mut stack = [first; 8];
+                    for (slot, arg) in stack
+                        .iter_mut()
+                        .zip(entry.const_buffers.iter().chain(args.iter().copied()))
+                    {
+                        *slot = arg;
+                    }
+                    return entry.compiled.call_single(&stack[..total], None);
+                }
+            }
         }
         let mut out = self.exec_entry(client, &target_device, &entry, args)?;
         if out.len() != 1 {
