@@ -7,7 +7,7 @@
 //!   plus the 2048x2048 random matmul and [2048, 1024] vmap(grad) stress tests live on the PJRT device
 //!   and checks exact parity with Python JAX 0.12.1. Set `RUST_JAX_REQUIRE_GPU=1` to assert `gpu`/`cuda`.
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 
 use jax::_src::array::Array;
 use jax::_src::core::{CoreIrError, CoreIrValue, ShapedArray};
@@ -85,7 +85,49 @@ fn assert_device_if_required(arr: &Array, label: &str) {
     );
 }
 
+fn dump_store() -> Option<&'static Mutex<serde_json::Map<String, Value>>> {
+    static DUMP: OnceLock<Option<Mutex<serde_json::Map<String, Value>>>> = OnceLock::new();
+    DUMP.get_or_init(|| {
+        std::env::var_os("RUST_ORACLE_DUMP_PATH")
+            .filter(|p| !p.is_empty())
+            .map(|_| Mutex::new(serde_json::Map::new()))
+    })
+    .as_ref()
+}
+
+fn record_dump(label: &str, h: &HostArray) {
+    let Some(store) = dump_store() else { return };
+    let (dtype, data) = match h.storage() {
+        HostStorage::F32(v) => (
+            "f32",
+            Value::Array(v.iter().map(|&x| serde_json::json!(x)).collect()),
+        ),
+        HostStorage::I32(v) => (
+            "i32",
+            Value::Array(v.iter().map(|&x| serde_json::json!(x)).collect()),
+        ),
+        HostStorage::Bool(v) => (
+            "bool",
+            Value::Array(v.iter().map(|&x| serde_json::json!(x)).collect()),
+        ),
+        _ => return,
+    };
+    let entry = serde_json::json!({ "shape": h.shape(), "dtype": dtype, "data": data });
+    store.lock().unwrap().insert(label.to_owned(), entry);
+}
+
+fn flush_dump() {
+    let (Some(store), Some(path)) = (dump_store(), std::env::var_os("RUST_ORACLE_DUMP_PATH"))
+    else {
+        return;
+    };
+    let map = store.lock().unwrap().clone();
+    std::fs::write(&path, serde_json::to_string(&Value::Object(map)).unwrap())
+        .unwrap_or_else(|e| panic!("failed to write {}: {e}", path.to_string_lossy()));
+}
+
 fn assert_host_matches(actual: &HostArray, expected: &HostArray, tol: f32, label: &str) {
+    record_dump(label, actual);
     assert_eq!(
         actual.shape(),
         expected.shape(),
@@ -341,6 +383,7 @@ fn random_oracle_56_cases_match_python_jax_0_12_1() {
             Ok(vec![lax::reduce_sum(&sq, &[0, 1])?])
         }),
     );
+    flush_dump();
 }
 
 #[test]
