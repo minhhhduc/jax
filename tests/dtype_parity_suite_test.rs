@@ -116,6 +116,78 @@ fn decode(v: &Value) -> HostArray {
     HostArray::from_storage(shape, storage).unwrap()
 }
 
+fn encode_f64_json(x: f64) -> Value {
+    if x.is_nan() {
+        Value::Null
+    } else if x.is_infinite() {
+        Value::String(if x.is_sign_positive() { "inf" } else { "-inf" }.to_owned())
+    } else {
+        serde_json::Number::from_f64(x)
+            .map(Value::Number)
+            .unwrap_or(Value::Null)
+    }
+}
+
+fn encode_host(h: &HostArray) -> Value {
+    let (dt, data): (&str, Vec<Value>) = match h.storage() {
+        HostStorage::Bool(v) => ("bool", v.iter().map(|&x| Value::Bool(x)).collect()),
+        HostStorage::I8(v) => ("i8", v.iter().map(|&x| Value::from(x as i64)).collect()),
+        HostStorage::I16(v) => ("i16", v.iter().map(|&x| Value::from(x as i64)).collect()),
+        HostStorage::I32(v) => ("i32", v.iter().map(|&x| Value::from(x as i64)).collect()),
+        HostStorage::I64(v) => ("i64", v.iter().map(|&x| Value::String(x.to_string())).collect()),
+        HostStorage::U8(v) => ("u8", v.iter().map(|&x| Value::from(x as u64)).collect()),
+        HostStorage::U16(v) => ("u16", v.iter().map(|&x| Value::from(x as u64)).collect()),
+        HostStorage::U32(v) => ("u32", v.iter().map(|&x| Value::from(x as u64)).collect()),
+        HostStorage::U64(v) => ("u64", v.iter().map(|&x| Value::String(x.to_string())).collect()),
+        HostStorage::F32(v) => ("f32", v.iter().map(|&x| encode_f64_json(x as f64)).collect()),
+        HostStorage::F64(v) => ("f64", v.iter().map(|&x| encode_f64_json(x)).collect()),
+        HostStorage::C64(v) => (
+            "c64",
+            v.iter()
+                .map(|c| Value::Array(vec![encode_f64_json(c.re as f64), encode_f64_json(c.im as f64)]))
+                .collect(),
+        ),
+        HostStorage::C128(v) => (
+            "c128",
+            v.iter()
+                .map(|c| Value::Array(vec![encode_f64_json(c.re), encode_f64_json(c.im)]))
+                .collect(),
+        ),
+    };
+    serde_json::json!({
+        "dtype": dt,
+        "shape": h.shape(),
+        "data": data,
+    })
+}
+
+fn dump_store() -> Option<&'static Mutex<serde_json::Map<String, Value>>> {
+    static DUMP: OnceLock<Option<Mutex<serde_json::Map<String, Value>>>> = OnceLock::new();
+    DUMP.get_or_init(|| {
+        std::env::var_os("DTYPE_REF_DUMP_PATH")
+            .filter(|p| !p.is_empty())
+            .map(|_| Mutex::new(serde_json::Map::new()))
+    })
+    .as_ref()
+}
+
+fn record_and_flush_dump(idx: usize, actual: &HostArray) {
+    if let Some(m) = dump_store() {
+        m.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .insert(idx.to_string(), encode_host(actual));
+    }
+}
+
+fn flush_dump() {
+    let (Some(m), Some(path)) = (dump_store(), std::env::var_os("DTYPE_REF_DUMP_PATH")) else {
+        return;
+    };
+    let guard = m.lock().unwrap_or_else(|e| e.into_inner());
+    let json = serde_json::to_string(&*guard).expect("serialize dtype dump");
+    std::fs::write(&path, json).unwrap_or_else(|e| panic!("failed to write {path:?}: {e}"));
+}
+
 fn err_str(e: impl std::fmt::Display) -> String {
     format!("{e}")
 }
@@ -646,6 +718,7 @@ fn run_dtype_suite(target_dtype: &str) {
         });
         match eval_res {
             Ok(actual) => {
+                record_and_flush_dump(idx, &actual);
                 let cmp = if is_float {
                     check_float_case(&actual, &expected, tol, &mut fm)
                 } else if is_bool {
@@ -662,6 +735,7 @@ fn run_dtype_suite(target_dtype: &str) {
         }
     }
 
+    flush_dump();
     if is_float {
         fm.report(target_dtype, eps, tol, passed, total, failures.len());
     } else if is_bool {
