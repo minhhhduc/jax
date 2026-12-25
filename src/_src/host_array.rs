@@ -1362,22 +1362,107 @@ fn complex_values(storage: &HostStorage) -> Vec<Complex64> {
     }
 }
 
+fn complex_mul_f32(a: Complex32, b: Complex32) -> Complex32 {
+    if a.re.is_finite() && a.im.is_finite() && b.re.is_finite() && b.im.is_finite() {
+        Complex32::new(
+            a.re.mul_add(b.re, -(a.im * b.im)),
+            a.re.mul_add(b.im, a.im * b.re),
+        )
+    } else {
+        a * b
+    }
+}
+
+fn complex_mul_f64(a: Complex64, b: Complex64) -> Complex64 {
+    if a.re.is_finite() && a.im.is_finite() && b.re.is_finite() && b.im.is_finite() {
+        Complex64::new(
+            a.re.mul_add(b.re, -(a.im * b.im)),
+            a.re.mul_add(b.im, a.im * b.re),
+        )
+    } else {
+        a * b
+    }
+}
+
+fn complex_div_f32(a: Complex32, b: Complex32) -> Complex32 {
+    if a.re.is_finite() && a.im.is_finite() && b.re.is_finite() && b.im.is_finite() {
+        if b.re.abs() >= b.im.abs() {
+            if b.re != 0.0 {
+                let r = b.im / b.re;
+                let d = b.re + b.im * r;
+                if d.is_finite() && d != 0.0 {
+                    return Complex32::new((a.re + a.im * r) / d, (a.im - a.re * r) / d);
+                }
+            }
+        } else {
+            let r = b.re / b.im;
+            let d = b.im + b.re * r;
+            if d.is_finite() && d != 0.0 {
+                return Complex32::new((a.re * r + a.im) / d, (a.im * r - a.re) / d);
+            }
+        }
+    }
+    a / b
+}
+
+fn complex_div_f64(a: Complex64, b: Complex64) -> Complex64 {
+    if a.re.is_finite() && a.im.is_finite() && b.re.is_finite() && b.im.is_finite() {
+        if b.re.abs() >= b.im.abs() {
+            if b.re != 0.0 {
+                let r = b.im / b.re;
+                let d = b.re + b.im * r;
+                if d.is_finite() && d != 0.0 {
+                    return Complex64::new((a.re + a.im * r) / d, (a.im - a.re * r) / d);
+                }
+            }
+        } else {
+            let r = b.re / b.im;
+            let d = b.im + b.re * r;
+            if d.is_finite() && d != 0.0 {
+                return Complex64::new((a.re * r + a.im) / d, (a.im * r - a.re) / d);
+            }
+        }
+    }
+    a / b
+}
+
 fn binary_complex(
     left: &HostStorage,
     right: &HostStorage,
     operation: BinOp,
     dtype: DType,
 ) -> Result<HostStorage, HostArrayError> {
+    if dtype == DType::Complex64
+        && let (HostStorage::C64(left_values), HostStorage::C64(right_values)) = (left, right)
+    {
+        let mut out = Vec::with_capacity(left_values.len());
+        for (&left, &right) in left_values.iter().zip(right_values.iter()) {
+            out.push(match operation {
+                BinOp::Add => left + right,
+                BinOp::Subtract => left - right,
+                BinOp::Multiply => complex_mul_f32(left, right),
+                BinOp::TrueDivide => complex_div_f32(left, right),
+                BinOp::Power => left.powc(right),
+                other => {
+                    return Err(HostArrayError::UnsupportedOperation {
+                        operation: other.name(),
+                        dtype,
+                    });
+                }
+            });
+        }
+        return Ok(HostStorage::C64(out));
+    }
     let left_values = complex_values(left);
     let right_values = complex_values(right);
     let mut out = Vec::with_capacity(left_values.len());
-    for (left, right) in left_values.iter().zip(right_values.iter()) {
+    for (&left, &right) in left_values.iter().zip(right_values.iter()) {
         out.push(match operation {
             BinOp::Add => left + right,
             BinOp::Subtract => left - right,
-            BinOp::Multiply => left * right,
-            BinOp::TrueDivide => left / right,
-            BinOp::Power => left.powc(*right),
+            BinOp::Multiply => complex_mul_f64(left, right),
+            BinOp::TrueDivide => complex_div_f64(left, right),
+            BinOp::Power => left.powc(right),
             other => {
                 return Err(HostArrayError::UnsupportedOperation {
                     operation: other.name(),
