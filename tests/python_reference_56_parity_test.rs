@@ -453,7 +453,7 @@ fn python_reference_big_gpu_stress_matches_python_jax_0_12_1() {
         (mean - exp_mean).abs() <= mm_mean_tol,
         "big_matmul mean: actual={mean} expected={exp_mean}"
     );
-    println!("[big_matmul {n}x{n}] oracle matched Python JAX 0.12.1 (first_call={compile_s:.2}s, mean={mean:.6e})");
+    println!("[big_matmul {n}x{n}] matched Python JAX 0.12.1 (first_call={compile_s:.2}s, mean={mean:.6e})");
     drop(vals);
 
     // Repeat loop so GPU load is clearly visible
@@ -500,5 +500,5 @@ fn python_reference_big_gpu_stress_matches_python_jax_0_12_1() {
         (gsum - exp_gsum).abs() <= vg_sum_tol,
         "big_vmap_grad sum: actual={gsum} expected={exp_gsum}"
     );
-    println!("[big_vmap_grad {bm}x{bk}] oracle matched Python JAX 0.12.1 (sum={gsum:.4})");
+    println!("[big_vmap_grad {bm}x{bk}] matched Python JAX 0.12.1 (sum={gsum:.4})");
 }
