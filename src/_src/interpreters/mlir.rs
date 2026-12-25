@@ -900,6 +900,22 @@ fn emit_eqn(
                 emit_broadcast_if_needed(zero_name, &scalar_ty, &shape, body, next_ssa)?;
             format!("    {out_name} = stablehlo.maximum {arg}, {zero_bcast} : {aty}")
         }
+        "reciprocal" => {
+            if invars.len() != 1 {
+                return Err(value_error("reciprocal expects 1 operand"));
+            }
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (shape, elem_ty) = parse_tensor_type(&aty)?;
+            let scalar_ty = format!("tensor<{elem_ty}>");
+            let one_name = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            body.push(format!(
+                "    {one_name} = stablehlo.constant dense<1.0> : {scalar_ty}"
+            ));
+            let (one_bcast, _) =
+                emit_broadcast_if_needed(one_name, &scalar_ty, &shape, body, next_ssa)?;
+            format!("    {out_name} = stablehlo.divide {one_bcast}, {arg} : {aty}")
+        }
         "neg"
         | "abs"
         | "exp"
@@ -1199,7 +1215,7 @@ fn emit_eqn(
                 .collect::<Result<_, _>>()?;
             let dimension = extract_int(eqn, "dimension")?;
             format!(
-                "    {out_name} = stablehlo.concatenate {} {{dimension = {dimension} : i64}} : ({}) -> {out_ty}",
+                "    {out_name} = \"stablehlo.concatenate\"({}) {{dimension = {dimension} : i64}} : ({}) -> {out_ty}",
                 operands
                     .iter()
                     .map(|(name, _)| name.as_str())

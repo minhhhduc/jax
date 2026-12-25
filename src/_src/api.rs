@@ -2840,22 +2840,6 @@ fn register_standard_ad_rules() {
                 provider,
             )?;
             let zero_g = scalar_like_value(parent, &g, 0.0, provider)?;
-            let g_shape = shaped_usize_dims(&aval_to_shaped(&ad::typeof_core(provider, &g)?)?)?;
-            let zero_g = if g_shape.is_empty() {
-                zero_g
-            } else {
-                let b_params = make_params(vec![
-                    ("shape", usizes_param(&g_shape)),
-                    ("broadcast_dimensions", usizes_param(&[])),
-                ]);
-                ad::bind_primitive_with_parent(
-                    parent,
-                    lax::broadcast_in_dim_p(),
-                    &[zero_g],
-                    &b_params,
-                    provider,
-                )?
-            };
             ad::bind_primitive_with_parent(
                 parent,
                 lax::select_p(),
