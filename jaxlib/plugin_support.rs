@@ -53,29 +53,43 @@ pub fn has_plugin_support_export(name: &str) -> bool {
 
 pub fn plugin_module_names(plugin_name: &str) -> Result<&'static [&'static str], PluginSupportError> {
     match plugin_name {
-        "cuda" => Ok(CUDA_PLUGIN_MODULES),
-        "rocm" => Ok(ROCM_PLUGIN_MODULES),
-        "oneapi" => Ok(ONEAPI_PLUGIN_MODULES),
+        "cuda" => Ok(&[".cuda", "jax_cuda13_plugin", "jax_cuda12_plugin"]),
+        "rocm" => Ok(&[
+            ".rocm",
+            "jax_rocm10_plugin",
+            "jax_rocm7_plugin",
+            "jax_rocm60_plugin",
+        ]),
+        "oneapi" => Ok(&[".oneapi", "jax_oneapi_plugin"]),
         other => Err(PluginSupportError::UnknownPlugin(other.to_owned())),
     }
 }
 
-fn parse_version_prefix(version: &str) -> Result<Vec<u64>, PluginSupportError> {
-    let prefix: String = version
-        .chars()
-        .take_while(|c| c.is_ascii_digit() || *c == '.')
-        .collect();
-    let prefix = prefix.trim_end_matches('.');
-    if prefix.is_empty() {
+fn parse_version_prefix(version: &str) -> Result<Vec<String>, PluginSupportError> {
+    // Matches upstream regex `^\d+(\.\d+)*`: stop at the first incomplete/non-digit component.
+    let mut parts = Vec::new();
+    for segment in version.split('.') {
+        let digits: String = segment
+            .chars()
+            .take_while(|c| c.is_ascii_digit())
+            .collect();
+        if digits.is_empty() {
+            break;
+        }
+        let normalized = digits.trim_start_matches('0');
+        parts.push(if normalized.is_empty() {
+            "0".to_owned()
+        } else {
+            normalized.to_owned()
+        });
+        if digits.len() != segment.len() {
+            break;
+        }
+    }
+    if parts.is_empty() {
         return Err(PluginSupportError::UnableToParseVersion(version.to_owned()));
     }
-    prefix
-        .split('.')
-        .map(|part| {
-            part.parse::<u64>()
-                .map_err(|_| PluginSupportError::UnableToParseVersion(version.to_owned()))
-        })
-        .collect()
+    Ok(parts)
 }
 
 pub fn check_plugin_version(

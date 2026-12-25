@@ -2375,7 +2375,12 @@ pub fn backward_pass3(
             };
             cts_in.push(val);
         }
+        let all_zero = cts_in.iter().all(is_zero);
         let ct_in = pack_multi_values(prim.multiple_results(), cts_in);
+
+        if all_zero && get_fancy_transpose(&prim).is_none() {
+            continue;
+        }
 
         let mut primals = Vec::with_capacity(eqn_invars.len());
         for atom in &eqn_invars {

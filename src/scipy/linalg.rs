@@ -167,17 +167,20 @@ pub fn solve_triangular(
         return Err(value_error("Input must be square"));
     }
     let rhs_shape = rhs_array.shape().to_vec();
-    if rhs_shape.len() != 2 || rhs_shape[0] != n {
-        return Err(value_error(format!(
-            "solve_triangular shapes are incompatible: a is {n}x{n}, b has shape {rhs_shape:?}"
-        )));
-    }
+    let (columns, out_shape): (usize, Vec<usize>) = match rhs_shape.as_slice() {
+        [rows] if *rows == n => (1, vec![n]),
+        [rows, cols] if *rows == n => (*cols, vec![n, *cols]),
+        _ => {
+            return Err(value_error(format!(
+                "solve_triangular shapes are incompatible: a is {n}x{n}, b has shape {rhs_shape:?}"
+            )));
+        }
+    };
     let data = float_data(matrix);
     let rhs = float_data(rhs_array);
-    let columns = rhs_shape[1];
     let output =
         linalg_adapter::solve_triangular(&data, n, &rhs, columns, lower, transposed, unit_diagonal);
-    Ok(build(output, &[n, columns], rhs_array.dtype()))
+    Ok(build(output, &out_shape, rhs_array.dtype()))
 }
 
 /// `jax.scipy.linalg.solve`.
@@ -193,14 +196,17 @@ pub fn solve(
         return Err(value_error("Input must be square"));
     }
     let rhs_shape = rhs_array.shape().to_vec();
-    if rhs_shape.len() != 2 || rhs_shape[0] != n {
-        return Err(value_error(format!(
-            "solve shapes are incompatible: a is {n}x{n}, b has shape {rhs_shape:?}"
-        )));
-    }
+    let (columns, out_shape): (usize, Vec<usize>) = match rhs_shape.as_slice() {
+        [rows] if *rows == n => (1, vec![n]),
+        [rows, cols] if *rows == n => (*cols, vec![n, *cols]),
+        _ => {
+            return Err(value_error(format!(
+                "solve shapes are incompatible: a is {n}x{n}, b has shape {rhs_shape:?}"
+            )));
+        }
+    };
     let data = float_data(matrix);
     let rhs = float_data(rhs_array);
-    let columns = rhs_shape[1];
     let output = if transposed {
         let data_ref = &data;
         let transposed_data: Vec<f64> = (0..n)
@@ -210,7 +216,7 @@ pub fn solve(
     } else {
         linalg_adapter::solve_lu(&data, n, &rhs, columns)
     };
-    Ok(build(output, &[n, columns], rhs_array.dtype()))
+    Ok(build(output, &out_shape, rhs_array.dtype()))
 }
 
 /// `jax.scipy.linalg.inv` backed by `faer` via `linalg_adapter`.
@@ -244,6 +250,42 @@ pub fn det(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let (batch, n, m) = matrix_shape(matrix)?;
     if n != m {
         return Err(value_error("Input must be square"));
+    }
+    if matches!(matrix.dtype(), DType::Complex64 | DType::Complex128) {
+        let nums = crate::_src::host_array::storage_to_nums(matrix.storage());
+        let data: Vec<num_complex::Complex64> = nums
+            .into_iter()
+            .map(|v| match v {
+                Num::C(re, im) => num_complex::Complex64::new(re, im),
+                other => num_complex::Complex64::new(num_to_f64(other), 0.0),
+            })
+            .collect();
+        let block_size = n * n;
+        let blocks = if block_size == 0 {
+            batch.iter().product()
+        } else {
+            data.len() / block_size
+        };
+        let mut determinants = Vec::with_capacity(blocks);
+        for block in 0..blocks {
+            let block_data = &data[block * block_size..(block + 1) * block_size];
+            let mat =
+                faer::Mat::<num_complex::Complex64>::from_fn(n, n, |r, c| block_data[r * n + c]);
+            determinants.push(mat.determinant());
+        }
+        let storage = if matrix.dtype() == DType::Complex128 {
+            crate::_src::host_array::HostStorage::C128(determinants)
+        } else {
+            crate::_src::host_array::HostStorage::C64(
+                determinants
+                    .into_iter()
+                    .map(|c| num_complex::Complex32::new(c.re as f32, c.im as f32))
+                    .collect(),
+            )
+        };
+        return Ok(Arc::new(
+            HostArray::from_storage(batch, storage).expect("det result shape matches buffer"),
+        ) as CoreIrValue);
     }
     let data = float_data(matrix);
     let block_size = n * n;
@@ -286,7 +328,7 @@ fn lu_parts(a: &CoreIrValue) -> Result<LuParts, CoreIrError> {
     let (batch, m, n) = matrix_shape(matrix)?;
     let data = float_data(matrix);
     let k = m.min(n);
-    let batch_count: usize = batch.iter().product::<usize>().max(1);
+    let batch_count: usize = batch.iter().product();
     let mut permutations = Vec::with_capacity(batch_count * m * m);
     let mut lowers = Vec::with_capacity(batch_count * m * k);
     let mut uppers = Vec::with_capacity(batch_count * k * n);
@@ -382,7 +424,7 @@ pub fn eigh(
         return Err(value_error("Input must be square"));
     }
     let data = float_data(matrix);
-    let batch_count: usize = batch.iter().product::<usize>().max(1);
+    let batch_count: usize = batch.iter().product();
     let mut eigenvalues = Vec::with_capacity(batch_count * n);
     let mut eigenvectors = Vec::with_capacity(data.len());
     let chol = match b {
@@ -465,12 +507,6 @@ pub fn qr(
     mode: &str,
     pivoting: bool,
 ) -> Result<(Option<CoreIrValue>, CoreIrValue), CoreIrError> {
-    if pivoting {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            "qr pivoting is not translated",
-        )));
-    }
     let mode = QrMode::parse(mode)?;
     let matrix = host(a)?;
     let shape = matrix.shape().to_vec();
@@ -481,14 +517,33 @@ pub fn qr(
     let k = m.min(n);
     let data = float_data(matrix);
     let mat = linalg_adapter::mat_from_row_major(&data, m, n);
-    let fact = mat.qr();
     let full = mode == QrMode::Full;
+    let r_rows = if full { m } else { k };
+    let q_cols = if full { m } else { k };
+    if pivoting {
+        let fact = mat.col_piv_qr();
+        let r_values = if full {
+            linalg_adapter::mat_to_row_major(fact.R())
+        } else {
+            linalg_adapter::mat_to_row_major(fact.thin_R())
+        };
+        let r_array = build(r_values, &[r_rows, n], matrix.dtype());
+        if mode == QrMode::R {
+            return Ok((None, r_array));
+        }
+        let q_values = if full {
+            linalg_adapter::mat_to_row_major(fact.compute_Q().as_ref())
+        } else {
+            linalg_adapter::mat_to_row_major(fact.compute_thin_Q().as_ref())
+        };
+        return Ok((Some(build(q_values, &[m, q_cols], matrix.dtype())), r_array));
+    }
+    let fact = mat.qr();
     let r_values = if full {
         linalg_adapter::mat_to_row_major(fact.R())
     } else {
         linalg_adapter::mat_to_row_major(fact.thin_R())
     };
-    let r_rows = if full { m } else { k };
     let r_array = build(r_values, &[r_rows, n], matrix.dtype());
     if mode == QrMode::R {
         return Ok((None, r_array));
@@ -498,21 +553,29 @@ pub fn qr(
     } else {
         linalg_adapter::mat_to_row_major(fact.compute_thin_Q().as_ref())
     };
-    let q_cols = if full { m } else { k };
     Ok((Some(build(q_values, &[m, q_cols], matrix.dtype())), r_array))
 }
 
-/// Thin SVD delegated to `faer::Mat::thin_svd` (SIMD + library-managed parallelism).
-fn thin_svd(matrix: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+/// SVD delegated to `faer::Mat::svd` / `thin_svd` (SIMD + library-managed parallelism).
+fn compute_svd(
+    matrix: &[f64],
+    m: usize,
+    n: usize,
+    full_matrices: bool,
+) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
     let mat = linalg_adapter::mat_from_row_major(matrix, m, n);
-    let svd = mat.thin_svd().expect("faer thin_svd converges");
+    let svd = if full_matrices {
+        mat.svd().expect("faer svd converges")
+    } else {
+        mat.thin_svd().expect("faer thin_svd converges")
+    };
     let u = linalg_adapter::mat_to_row_major(svd.U());
     let s_diag = svd.S().column_vector();
     let s: Vec<f64> = (0..s_diag.nrows()).map(|i| s_diag[i]).collect();
     let v = svd.V();
-    let k = s.len();
-    let mut vh = Vec::with_capacity(k * n);
-    for row in 0..k {
+    let vh_rows = if full_matrices { n } else { s.len() };
+    let mut vh = Vec::with_capacity(vh_rows * n);
+    for row in 0..vh_rows {
         for col in 0..n {
             vh.push(v[(col, row)]);
         }
@@ -520,18 +583,12 @@ fn thin_svd(matrix: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<f64>, Vec<f64>
     (u, s, vh)
 }
 
-/// `jax.scipy.linalg.svd` (economic shapes; `full_matrices` is rejected).
+/// `jax.scipy.linalg.svd`.
 pub fn svd(
     a: &CoreIrValue,
     full_matrices: bool,
     compute_uv: bool,
 ) -> Result<(Option<CoreIrValue>, CoreIrValue, Option<CoreIrValue>), CoreIrError> {
-    if full_matrices {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            "svd with full_matrices=True is not translated",
-        )));
-    }
     let matrix = host(a)?;
     let shape = matrix.shape().to_vec();
     if shape.len() != 2 {
@@ -540,15 +597,17 @@ pub fn svd(
     let (m, n) = (shape[0], shape[1]);
     let k = m.min(n);
     let data = float_data(matrix);
-    let (u, s, vh) = thin_svd(&data, m, n);
+    let (u, s, vh) = compute_svd(&data, m, n, full_matrices);
     let s_array = build(s, &[k], matrix.dtype());
     if !compute_uv {
         return Ok((None, s_array, None));
     }
+    let u_cols = if full_matrices { m } else { k };
+    let vh_rows = if full_matrices { n } else { k };
     Ok((
-        Some(build(u, &[m, k], matrix.dtype())),
+        Some(build(u, &[m, u_cols], matrix.dtype())),
         s_array,
-        Some(build(vh, &[k, n], matrix.dtype())),
+        Some(build(vh, &[vh_rows, n], matrix.dtype())),
     ))
 }
 
@@ -580,7 +639,7 @@ pub fn expm(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         return Err(value_error("Input must be square"));
     }
     let data = float_data(matrix);
-    let batch_count: usize = batch.iter().product::<usize>().max(1);
+    let batch_count: usize = batch.iter().product();
     let mut output = Vec::with_capacity(data.len());
     let coefficients = [
         64764752532480000.0,
@@ -668,41 +727,87 @@ pub fn expm(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 fn solve_square(denominator: &[f64], numerator: &[f64], n: usize) -> Result<Vec<f64>, CoreIrError> {
     Ok(linalg_adapter::solve_lu(denominator, n, numerator, n))
 }
-/// `jax.scipy.linalg.sqrtm` through the Denman-Beavers iteration.
+/// `jax.scipy.linalg.sqrtm` returning complex matrix square root (matching
+/// upstream `jax.scipy.linalg.sqrtm`, which uses complex Schur decomposition).
 pub fn sqrtm(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    use faer::linalg::solvers::Solve;
+    use num_complex::{Complex32, Complex64};
+
     let matrix = host(a)?;
-    let (batch, n, m) = matrix_shape(matrix)?;
+    let shape = matrix.shape().to_vec();
+    if shape.len() != 2 {
+        return Err(value_error("sqrtm requires a 2-dimensional square matrix"));
+    }
+    let (n, m) = (shape[0], shape[1]);
     if n != m {
         return Err(value_error("Input must be square"));
     }
     let data = float_data(matrix);
-    let batch_count: usize = batch.iter().product::<usize>().max(1);
-    let mut output = Vec::with_capacity(data.len());
-    for block in 0..batch_count {
-        let mut y = data[block * n * n..(block + 1) * n * n].to_vec();
-        let mut z = identity(n);
-        for _ in 0..30 {
-            let y_inverse = solve_square(&y, &identity(n), n)?;
-            let z_inverse = solve_square(&z, &identity(n), n)?;
-            let next_y = scale(&add_scaled(&y, &z_inverse, 1.0), 0.5);
-            let next_z = scale(&add_scaled(&z, &y_inverse, 1.0), 0.5);
-            let delta: f64 = next_y
-                .iter()
-                .zip(y.iter())
-                .map(|(a, b)| (a - b).abs())
-                .fold(0.0, f64::max);
-            y = next_y;
-            z = next_z;
-            if delta <= 1e-15 {
-                break;
+    let result: Vec<Complex64> = if n == 0 || data.iter().all(|&v| v == 0.0) {
+        vec![Complex64::new(0.0, 0.0); n * n]
+    } else if n == 1 {
+        vec![Complex64::new(data[0], 0.0).sqrt()]
+    } else {
+        let mat = linalg_adapter::mat_from_row_major(&data, n, n);
+        let eig_out = mat.eigen().ok().and_then(|eig| {
+            let u = eig.U();
+            let s = eig.S().column_vector();
+            let sqrt_s: Vec<Complex64> = (0..n).map(|i| s[i].sqrt()).collect();
+            let u_c = faer::Mat::<Complex64>::from_fn(n, n, |r, c| u[(r, c)]);
+            let det_norm = u_c.determinant().norm();
+            if !det_norm.is_finite() || det_norm <= 1e-12 {
+                return None;
             }
+            // Solve U^T X^T = (U diag(sqrt(s)))^T so X = U diag(sqrt(s)) U^{-1}.
+            let u_t = faer::Mat::<Complex64>::from_fn(n, n, |r, c| u[(c, r)]);
+            let rhs_t = faer::Mat::<Complex64>::from_fn(n, n, |r, c| u[(c, r)] * sqrt_s[r]);
+            let x_t = u_t.partial_piv_lu().solve(&rhs_t);
+            let mut out = Vec::with_capacity(n * n);
+            for r in 0..n {
+                for c in 0..n {
+                    out.push(x_t[(c, r)]);
+                }
+            }
+            Some(out)
+        });
+        if let Some(out) = eig_out {
+            out
+        } else {
+            // Fallback for defective matrices via Denman-Beavers iteration.
+            let mut y = data;
+            let mut z = identity(n);
+            for _ in 0..30 {
+                let y_inverse = solve_square(&y, &identity(n), n)?;
+                let z_inverse = solve_square(&z, &identity(n), n)?;
+                let next_y = scale(&add_scaled(&y, &z_inverse, 1.0), 0.5);
+                let next_z = scale(&add_scaled(&z, &y_inverse, 1.0), 0.5);
+                let delta: f64 = next_y
+                    .iter()
+                    .zip(y.iter())
+                    .map(|(a, b)| (a - b).abs())
+                    .fold(0.0, f64::max);
+                y = next_y;
+                z = next_z;
+                if delta <= 1e-15 {
+                    break;
+                }
+            }
+            y.into_iter().map(|v| Complex64::new(v, 0.0)).collect()
         }
-        output.extend_from_slice(&y);
-    }
-    let mut shape = batch;
-    shape.push(n);
-    shape.push(n);
-    Ok(build(output, &shape, matrix.dtype()))
+    };
+    let storage = if matches!(matrix.dtype(), DType::Float64 | DType::Complex128) {
+        crate::_src::host_array::HostStorage::C128(result)
+    } else {
+        crate::_src::host_array::HostStorage::C64(
+            result
+                .into_iter()
+                .map(|c| Complex32::new(c.re as f32, c.im as f32))
+                .collect(),
+        )
+    };
+    Ok(Arc::new(
+        HostArray::from_storage(vec![n, n], storage).expect("sqrtm result shape matches buffer"),
+    ) as CoreIrValue)
 }
 
 /// Trace of a square row-major `[n, n]` matrix.
@@ -805,4 +910,32 @@ pub fn cholesky_solve(a: &[f64], b: &[f64]) -> Result<Vec<f64>, CoreIrError> {
         .map_err(|_| value_error("matrix is not positive definite"))?;
     let sol = chol.solve(&rhs);
     Ok((0..n).map(|r| sol[(r, 0)]).collect())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn solve_and_solve_triangular_accept_1d_rhs() {
+        let a = Arc::new(
+            HostArray::from_storage(
+                vec![2, 2],
+                crate::_src::host_array::HostStorage::F64(vec![2.0, 0.0, 1.0, 4.0]),
+            )
+            .unwrap(),
+        ) as CoreIrValue;
+        let b = Arc::new(HostArray::from_vec_f64(vec![4.0, 10.0])) as CoreIrValue;
+        let x1 = solve(&a, &b, false).unwrap();
+        let h1 = host(&x1).unwrap();
+        assert_eq!(h1.shape(), &[2]);
+        let crate::_src::host_array::HostStorage::F64(v1) = h1.storage() else { panic!() };
+        assert!((v1[0] - 2.0).abs() < 1e-12 && (v1[1] - 2.0).abs() < 1e-12);
+
+        let x2 = solve_triangular(&a, &b, true, false, false).unwrap();
+        let h2 = host(&x2).unwrap();
+        assert_eq!(h2.shape(), &[2]);
+        let crate::_src::host_array::HostStorage::F64(v2) = h2.storage() else { panic!() };
+        assert!((v2[0] - 2.0).abs() < 1e-12 && (v2[1] - 2.0).abs() < 1e-12);
+    }
 }

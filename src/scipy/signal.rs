@@ -5,7 +5,8 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{
-    HostArray, Num, num_to_f64, nums_to_storage, numpy_promote, storage_to_nums,
+    HostArray, Num, num_to_f64, nums_to_storage, numpy_promote, python_shape, row_major_strides,
+    storage_to_nums,
 };
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
@@ -25,12 +26,9 @@ fn to_f64_vec(array: &HostArray) -> Vec<f64> {
         .collect()
 }
 
-fn convolve_1d(a: &[f64], v: &[f64], mode: &str) -> Result<Vec<f64>, CoreIrError> {
-    if a.is_empty() || v.is_empty() {
-        return Err(value_error("inputs to convolve/correlate must be non-empty"));
-    }
+fn convolve_1d_full(a: &[f64], v: &[f64]) -> Vec<f64> {
     let full_len = a.len() + v.len() - 1;
-    let full = if a.len() * v.len() >= 1024 {
+    if a.len() * v.len() >= 1024 {
         use num_complex::Complex64;
         use rustfft::FftPlanner;
 
@@ -61,79 +59,149 @@ fn convolve_1d(a: &[f64], v: &[f64], mode: &str) -> Result<Vec<f64>, CoreIrError
             }
         }
         buf
-    };
-    match mode {
-        "full" => Ok(full),
-        "same" => {
-            let target = a.len().max(v.len());
-            let start = (full_len - target) / 2;
-            Ok(full[start..start + target].to_vec())
-        }
-        "valid" => {
-            let target = a.len().max(v.len()) - a.len().min(v.len()) + 1;
-            let start = a.len().min(v.len()) - 1;
-            Ok(full[start..start + target].to_vec())
-        }
-        other => Err(value_error(format!(
-            "unsupported mode {other:?}; expected 'full', 'same', or 'valid'"
-        ))),
     }
 }
 
-/// `jax.scipy.signal.convolve` (1-D host arrays).
+fn convolve_nd(
+    in1: &CoreIrValue,
+    in2: &CoreIrValue,
+    mode: &str,
+    flip_in2: bool,
+) -> Result<CoreIrValue, CoreIrError> {
+    if !matches!(mode, "full" | "same" | "valid") {
+        return Err(value_error("mode must be one of ['full', 'same', 'valid']"));
+    }
+    let a_host = host(in1)?;
+    let b_host = host(in2)?;
+    let a_shape = a_host.shape();
+    let b_shape = b_host.shape();
+    if a_shape.len() != b_shape.len() {
+        return Err(value_error(
+            "in1 and in2 must have the same number of dimensions",
+        ));
+    }
+    if a_host.size() == 0 || b_host.size() == 0 {
+        return Err(value_error(format!(
+            "zero-size arrays not supported in convolutions, got shapes {} and {}.",
+            python_shape(a_shape),
+            python_shape(b_shape),
+        )));
+    }
+    let no_swap = a_shape.iter().zip(b_shape).all(|(&s1, &s2)| s1 >= s2);
+    let swap = a_shape.iter().zip(b_shape).all(|(&s1, &s2)| s1 <= s2);
+    if mode == "valid" && !(no_swap || swap) {
+        return Err(value_error(
+            "One input must be smaller than the other in every dimension.",
+        ));
+    }
+    let out_dtype =
+        numpy_promote(a_host.dtype(), b_host.dtype()).map_err(|e| value_error(e.to_string()))?;
+    let dtype = if matches!(out_dtype, DType::Float64) {
+        DType::Float64
+    } else {
+        DType::Float32
+    };
+    let a_vals = to_f64_vec(a_host);
+    let mut b_vals = to_f64_vec(b_host);
+    if flip_in2 {
+        b_vals.reverse();
+    }
+    let ndim = a_shape.len();
+    let full_shape: Vec<usize> = a_shape
+        .iter()
+        .zip(b_shape)
+        .map(|(&s1, &s2)| s1 + s2 - 1)
+        .collect();
+    let full = if ndim == 1 {
+        convolve_1d_full(&a_vals, &b_vals)
+    } else {
+        let a_strides = row_major_strides(a_shape);
+        let b_strides = row_major_strides(b_shape);
+        let f_strides = row_major_strides(&full_shape);
+        let mut buf = vec![0.0; full_shape.iter().product()];
+        let mut a_coord = vec![0usize; ndim];
+        let mut b_coord = vec![0usize; ndim];
+        for (ai, &av) in a_vals.iter().enumerate() {
+            let mut rem = ai;
+            for d in 0..ndim {
+                a_coord[d] = rem / a_strides[d];
+                rem %= a_strides[d];
+            }
+            for (bi, &bv) in b_vals.iter().enumerate() {
+                let mut rem = bi;
+                let mut fi = 0usize;
+                for d in 0..ndim {
+                    b_coord[d] = rem / b_strides[d];
+                    rem %= b_strides[d];
+                    fi += (a_coord[d] + b_coord[d]) * f_strides[d];
+                }
+                buf[fi] += av * bv;
+            }
+        }
+        buf
+    };
+    let (out_shape, start): (Vec<usize>, Vec<usize>) = match mode {
+        "full" => (full_shape.clone(), vec![0; ndim]),
+        "same" => (
+            a_shape.to_vec(),
+            b_shape.iter().map(|&s2| (s2 - 1) / 2).collect(),
+        ),
+        "valid" => (
+            a_shape
+                .iter()
+                .zip(b_shape)
+                .map(|(&s1, &s2)| s1.max(s2) - s1.min(s2) + 1)
+                .collect(),
+            a_shape
+                .iter()
+                .zip(b_shape)
+                .map(|(&s1, &s2)| s1.min(s2) - 1)
+                .collect(),
+        ),
+        _ => unreachable!("mode validated above"),
+    };
+    let values = if mode == "full" {
+        full
+    } else {
+        let f_strides = row_major_strides(&full_shape);
+        let o_strides = row_major_strides(&out_shape);
+        let out_size: usize = out_shape.iter().product();
+        let mut out = Vec::with_capacity(out_size);
+        for oi in 0..out_size {
+            let mut rem = oi;
+            let mut fi = 0usize;
+            for d in 0..ndim {
+                let c = rem / o_strides[d];
+                rem %= o_strides[d];
+                fi += (start[d] + c) * f_strides[d];
+            }
+            out.push(full[fi]);
+        }
+        out
+    };
+    let nums: Vec<Num> = values.into_iter().map(Num::F).collect();
+    Ok(Arc::new(
+        HostArray::from_storage(out_shape, nums_to_storage(&nums, dtype))
+            .expect("convolve result shape matches buffer"),
+    ) as CoreIrValue)
+}
+
+/// `jax.scipy.signal.convolve` (N-D host arrays).
 pub fn convolve(
     in1: &CoreIrValue,
     in2: &CoreIrValue,
     mode: &str,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let a_host = host(in1)?;
-    let b_host = host(in2)?;
-    if a_host.shape().len() != 1 || b_host.shape().len() != 1 {
-        return Err(value_error("scipy.signal.convolve currently supports 1-D arrays"));
-    }
-    let out_dtype = numpy_promote(a_host.dtype(), b_host.dtype())
-        .map_err(|e| value_error(e.to_string()))?;
-    let dtype = if matches!(out_dtype, DType::Float64) {
-        DType::Float64
-    } else {
-        DType::Float32
-    };
-    let values = convolve_1d(&to_f64_vec(a_host), &to_f64_vec(b_host), mode)?;
-    let nums: Vec<Num> = values.into_iter().map(Num::F).collect();
-    let len = nums.len();
-    Ok(Arc::new(
-        HostArray::from_storage(vec![len], nums_to_storage(&nums, dtype))
-            .expect("convolve result shape matches buffer"),
-    ) as CoreIrValue)
+    convolve_nd(in1, in2, mode, false)
 }
 
-/// `jax.scipy.signal.correlate` (1-D host arrays).
+/// `jax.scipy.signal.correlate` (N-D host arrays).
 pub fn correlate(
     in1: &CoreIrValue,
     in2: &CoreIrValue,
     mode: &str,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let a_host = host(in1)?;
-    let b_host = host(in2)?;
-    if a_host.shape().len() != 1 || b_host.shape().len() != 1 {
-        return Err(value_error("scipy.signal.correlate currently supports 1-D arrays"));
-    }
-    let out_dtype = numpy_promote(a_host.dtype(), b_host.dtype())
-        .map_err(|e| value_error(e.to_string()))?;
-    let dtype = if matches!(out_dtype, DType::Float64) {
-        DType::Float64
-    } else {
-        DType::Float32
-    };
-    let mut b_rev = to_f64_vec(b_host);
-    b_rev.reverse();
-    let values = convolve_1d(&to_f64_vec(a_host), &b_rev, mode)?;
-    let nums: Vec<Num> = values.into_iter().map(Num::F).collect();
-    let len = nums.len();
-    Ok(Arc::new(
-        HostArray::from_storage(vec![len], nums_to_storage(&nums, dtype))
-            .expect("correlate result shape matches buffer"),
-    ) as CoreIrValue)
+    convolve_nd(in1, in2, mode, true)
 }
 
 /// Linearly detrends a 1-D slice by subtracting its ordinary least-squares line.

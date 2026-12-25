@@ -10,9 +10,12 @@ use std::any::Any;
 use num_bigint::BigInt;
 
 use crate::_src::core::{
-    AbstractValueRef, Atom, CoreIrError, Jaxpr, JaxprEqn, SourceError, SourceErrorClass, Var,
+    AbstractValueRef, Atom, CoreIrError, CoreIrValue, Jaxpr, JaxprEqn, SourceError,
+    SourceErrorClass, Var,
 };
 use crate::_src::dtypes::DType;
+use crate::_src::host_array::{HostArray, HostStorage};
+use crate::_src::literals::{TypedFloat, TypedInt, TypedNdArray};
 
 fn not_implemented(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(
@@ -28,12 +31,15 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
 /// Convert a JAX [`DType`] to its StableHLO MLIR element type spelling.
 pub fn dtype_to_ir_type(dtype: DType) -> Result<&'static str, CoreIrError> {
     Ok(match dtype {
-        DType::Bool => "i1",
+        DType::Bool | DType::Int1 => "i1",
+        DType::Int2 => "i2",
         DType::Int4 => "i4",
         DType::Int8 => "i8",
         DType::Int16 => "i16",
         DType::Int32 => "i32",
         DType::Int64 => "i64",
+        DType::Uint1 => "ui1",
+        DType::Uint2 => "ui2",
         DType::Uint4 => "ui4",
         DType::Uint8 => "ui8",
         DType::Uint16 => "ui16",
@@ -73,18 +79,528 @@ fn lookup_var(env: &[(Var, String)], target: &Var) -> Option<String> {
         .map(|(_, name)| name.clone())
 }
 
-fn resolve_atom(atom: &Atom, env: &[(Var, String)]) -> Result<(String, String), CoreIrError> {
-    let ty = aval_to_ir_type(&atom.aval())?;
+const MAX_INLINE_LITERAL_ELEMENTS: usize = 64;
+
+fn format_f32_mlir(value: f32) -> String {
+    if !value.is_finite() {
+        return format!("0x{:08X}", value.to_bits());
+    }
+    let s = value.to_string();
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+fn format_f64_mlir(value: f64) -> String {
+    if !value.is_finite() {
+        return format!("0x{:016X}", value.to_bits());
+    }
+    let s = value.to_string();
+    if s.contains('.') || s.contains('e') || s.contains('E') {
+        s
+    } else {
+        format!("{s}.0")
+    }
+}
+
+fn format_float_for_dtype(value: f64, dtype: DType) -> Result<String, CoreIrError> {
+    match dtype {
+        DType::Float32 => Ok(format_f32_mlir(value as f32)),
+        DType::Float64 => Ok(format_f64_mlir(value)),
+        DType::Float16 | DType::Bfloat16 => {
+            if value.is_nan() {
+                Ok(if dtype == DType::Float16 {
+                    "0x7E00".to_owned()
+                } else {
+                    "0x7FC0".to_owned()
+                })
+            } else if value.is_infinite()
+                || (dtype == DType::Float16 && value.abs() >= 65520.0)
+                || (dtype == DType::Bfloat16
+                    && value.abs() >= f64::from(f32::from_bits(0x7F7F_8000)))
+            {
+                Ok(match (dtype, value.is_sign_negative()) {
+                    (DType::Float16, false) => "0x7C00".to_owned(),
+                    (DType::Float16, true) => "0xFC00".to_owned(),
+                    (DType::Bfloat16, false) => "0x7F80".to_owned(),
+                    (DType::Bfloat16, true) => "0xFF80".to_owned(),
+                    _ => unreachable!(),
+                })
+            } else {
+                Ok(format_f64_mlir(value))
+            }
+        }
+        other if matches!(other, DType::Complex64 | DType::Complex128) => Err(not_implemented(
+            format!("mlir lowering: literal constants for dtype {other:?} are not yet implemented"),
+        )),
+        other => Err(value_error(format!(
+            "mlir lowering: floating literal does not match abstract dtype {other:?}"
+        ))),
+    }
+}
+
+fn format_int_for_dtype(value: &BigInt, dtype: DType) -> Result<String, CoreIrError> {
+    if dtype == DType::Int1 {
+        return match i128::try_from(value) {
+            Ok(0) => Ok("false".to_owned()),
+            Ok(1 | -1) => Ok("true".to_owned()),
+            _ => Err(value_error(format!(
+                "mlir lowering: integer literal {value} is out of range for dtype {dtype:?}"
+            ))),
+        };
+    }
+    let (signed, bits): (bool, u32) = match dtype {
+        DType::Int1 => (true, 1),
+        DType::Int2 => (true, 2),
+        DType::Int4 => (true, 4),
+        DType::Int8 => (true, 8),
+        DType::Int16 => (true, 16),
+        DType::Int32 => (true, 32),
+        DType::Int64 => (true, 64),
+        DType::Uint1 => (false, 1),
+        DType::Uint2 => (false, 2),
+        DType::Uint4 => (false, 4),
+        DType::Uint8 => (false, 8),
+        DType::Uint16 => (false, 16),
+        DType::Uint32 => (false, 32),
+        DType::Uint64 => (false, 64),
+        _ => {
+            return Err(value_error(format!(
+                "mlir lowering: integer literal does not match abstract dtype {dtype:?}"
+            )));
+        }
+    };
+    if signed {
+        let min = -(1i128 << (bits - 1));
+        let max = (1i128 << (bits - 1)) - 1;
+        let in_range = i128::try_from(value).is_ok_and(|n| (min..=max).contains(&n));
+        if !in_range {
+            return Err(value_error(format!(
+                "mlir lowering: integer literal {value} is out of range for dtype {dtype:?}"
+            )));
+        }
+    } else {
+        if value.sign() == num_bigint::Sign::Minus {
+            return Err(value_error(format!(
+                "mlir lowering: negative integer literal {value} is invalid for unsigned dtype {dtype:?}"
+            )));
+        }
+        let max = (1u128 << bits) - 1;
+        let in_range = u128::try_from(value).is_ok_and(|n| n <= max);
+        if !in_range {
+            return Err(value_error(format!(
+                "mlir lowering: integer literal {value} is out of range for dtype {dtype:?}"
+            )));
+        }
+    }
+    Ok(value.to_string())
+}
+
+fn format_host_splat(storage: &HostStorage) -> Result<Option<String>, CoreIrError> {
+    fn all_same<T: Copy>(slice: &[T], eq: impl Fn(T, T) -> bool) -> bool {
+        let first = slice[0];
+        slice[1..].iter().all(|&v| eq(first, v))
+    }
+    Ok(match storage {
+        HostStorage::Bool(vs) => all_same(vs, |a, b| a == b)
+            .then(|| if vs[0] { "true" } else { "false" }.to_owned()),
+        HostStorage::I8(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
+        HostStorage::I16(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
+        HostStorage::I32(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
+        HostStorage::I64(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
+        HostStorage::U8(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
+        HostStorage::U16(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
+        HostStorage::U32(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
+        HostStorage::U64(vs) => all_same(vs, |a, b| a == b).then(|| vs[0].to_string()),
+        HostStorage::F32(vs) => {
+            all_same(vs, |a, b| a.to_bits() == b.to_bits()).then(|| format_f32_mlir(vs[0]))
+        }
+        HostStorage::F64(vs) => {
+            all_same(vs, |a, b| a.to_bits() == b.to_bits()).then(|| format_f64_mlir(vs[0]))
+        }
+        HostStorage::C64(_) | HostStorage::C128(_) => {
+            return Err(not_implemented(format!(
+                "mlir lowering: literal constants for dtype {:?} are not yet implemented",
+                storage.dtype()
+            )));
+        }
+    })
+}
+
+fn format_host_storage_elements(storage: &HostStorage) -> Result<Vec<String>, CoreIrError> {
+    Ok(match storage {
+        HostStorage::Bool(vs) => vs
+            .iter()
+            .map(|&v| if v { "true" } else { "false" }.to_owned())
+            .collect(),
+        HostStorage::I8(vs) => vs.iter().map(ToString::to_string).collect(),
+        HostStorage::I16(vs) => vs.iter().map(ToString::to_string).collect(),
+        HostStorage::I32(vs) => vs.iter().map(ToString::to_string).collect(),
+        HostStorage::I64(vs) => vs.iter().map(ToString::to_string).collect(),
+        HostStorage::U8(vs) => vs.iter().map(ToString::to_string).collect(),
+        HostStorage::U16(vs) => vs.iter().map(ToString::to_string).collect(),
+        HostStorage::U32(vs) => vs.iter().map(ToString::to_string).collect(),
+        HostStorage::U64(vs) => vs.iter().map(ToString::to_string).collect(),
+        HostStorage::F32(vs) => vs.iter().map(|&v| format_f32_mlir(v)).collect(),
+        HostStorage::F64(vs) => vs.iter().map(|&v| format_f64_mlir(v)).collect(),
+        HostStorage::C64(_) | HostStorage::C128(_) => {
+            return Err(not_implemented(format!(
+                "mlir lowering: literal constants for dtype {:?} are not yet implemented",
+                storage.dtype()
+            )));
+        }
+    })
+}
+
+fn format_nested(elems: &[String], shape: &[usize]) -> String {
+    if shape.is_empty() {
+        return elems[0].clone();
+    }
+    let chunk = shape[1..].iter().product::<usize>();
+    let items: Vec<String> = (0..shape[0])
+        .map(|i| format_nested(&elems[i * chunk..(i + 1) * chunk], &shape[1..]))
+        .collect();
+    format!("[{}]", items.join(", "))
+}
+
+fn host_array_to_dense(
+    array: &HostArray,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<String, CoreIrError> {
+    if array.dtype() != dtype {
+        return Err(value_error(format!(
+            "mlir lowering: literal dtype {:?} does not match abstract dtype {dtype:?}",
+            array.dtype()
+        )));
+    }
+    if matches!(dtype, DType::Complex64 | DType::Complex128) {
+        return Err(not_implemented(format!(
+            "mlir lowering: literal constants for dtype {dtype:?} are not yet implemented"
+        )));
+    }
+    if !array.is_scalar() && array.shape() != shape {
+        return Err(value_error(format!(
+            "mlir lowering: literal shape {:?} does not match abstract shape {shape:?}",
+            array.shape()
+        )));
+    }
+    let storage = array.storage();
+    if storage.is_empty() || shape.contains(&0) {
+        return Ok("dense<>".to_owned());
+    }
+    if let Some(splat) = format_host_splat(storage)? {
+        return Ok(format!("dense<{splat}>"));
+    }
+    if storage.len() > MAX_INLINE_LITERAL_ELEMENTS {
+        return Err(not_implemented(format!(
+            "mlir lowering: literal tensor with {} elements exceeds inline constant limit ({MAX_INLINE_LITERAL_ELEMENTS})",
+            storage.len()
+        )));
+    }
+    let elems = format_host_storage_elements(storage)?;
+    Ok(format!("dense<{}>", format_nested(&elems, array.shape())))
+}
+
+fn format_literal_dense(value: &CoreIrValue, aval: &AbstractValueRef) -> Result<String, CoreIrError> {
+    let cmp = aval
+        .comparison()
+        .ok_or_else(|| value_error("mlir lowering requires shaped abstract values"))?;
+    let dtype = cmp.dtype;
+    let shape: Vec<usize> = cmp
+        .shape
+        .iter()
+        .map(|d| {
+            usize::try_from(d)
+                .map_err(|_| value_error("mlir lowering: literal dimension overflows usize"))
+        })
+        .collect::<Result<_, _>>()?;
+
+    let any = &**value as &dyn Any;
+    if let Some(array) = any.downcast_ref::<HostArray>() {
+        return host_array_to_dense(array, &shape, dtype);
+    }
+    if let Some(typed) = any.downcast_ref::<TypedNdArray>() {
+        return host_array_to_dense(typed.val(), &shape, dtype);
+    }
+
+    let scalar = if let Some(&v) = any.downcast_ref::<bool>() {
+        if dtype != DType::Bool {
+            return Err(value_error(format!(
+                "mlir lowering: bool literal does not match abstract dtype {dtype:?}"
+            )));
+        }
+        if v { "true" } else { "false" }.to_owned()
+    } else if let Some(&v) = any.downcast_ref::<f32>() {
+        if dtype == DType::Float32 {
+            format_f32_mlir(v)
+        } else {
+            format_float_for_dtype(f64::from(v), dtype)?
+        }
+    } else if let Some(&v) = any.downcast_ref::<f64>() {
+        format_float_for_dtype(v, dtype)?
+    } else if let Some(v) = any.downcast_ref::<TypedFloat>() {
+        format_float_for_dtype(v.value(), dtype)?
+    } else if let Some(&v) = any.downcast_ref::<i32>() {
+        format_int_for_dtype(&BigInt::from(v), dtype)?
+    } else if let Some(&v) = any.downcast_ref::<i64>() {
+        format_int_for_dtype(&BigInt::from(v), dtype)?
+    } else if let Some(&v) = any.downcast_ref::<u64>() {
+        format_int_for_dtype(&BigInt::from(v), dtype)?
+    } else if let Some(&v) = any.downcast_ref::<usize>() {
+        format_int_for_dtype(&BigInt::from(v), dtype)?
+    } else if let Some(v) = any.downcast_ref::<BigInt>() {
+        format_int_for_dtype(v, dtype)?
+    } else if let Some(v) = any.downcast_ref::<TypedInt>() {
+        format_int_for_dtype(v.value(), dtype)?
+    } else {
+        return Err(not_implemented(
+            "mlir lowering: literal constant kind is not yet implemented",
+        ));
+    };
+
+    if shape.contains(&0) {
+        return Ok("dense<>".to_owned());
+    }
+    Ok(format!("dense<{scalar}>"))
+}
+
+fn resolve_atom(
+    atom: &Atom,
+    env: &[(Var, String)],
+    body: &mut Vec<String>,
+    next_ssa: &mut usize,
+) -> Result<(String, String), CoreIrError> {
+    let aval = atom.aval();
+    let ty = aval_to_ir_type(&aval)?;
     match atom {
         Atom::Var(var) => {
             let name = lookup_var(env, var)
                 .ok_or_else(|| value_error("mlir lowering: unbound variable in Jaxpr equation"))?;
             Ok((name, ty))
         }
-        Atom::Literal(_) => Err(not_implemented(
-            "mlir lowering: literal constants are not yet implemented",
-        )),
+        Atom::Literal(lit) => {
+            let dense = format_literal_dense(&lit.val(), &aval)?;
+            let name = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            body.push(format!("    {name} = stablehlo.constant {dense} : {ty}"));
+            Ok((name, ty))
+        }
     }
+}
+
+fn parse_tensor_type(ty: &str) -> Result<(Vec<i64>, &str), CoreIrError> {
+    let inner = ty
+        .strip_prefix("tensor<")
+        .and_then(|s| s.strip_suffix('>'))
+        .ok_or_else(|| value_error(format!("mlir lowering: invalid tensor type {ty}")))?;
+    let mut dims = Vec::new();
+    let mut rest = inner;
+    while let Some((head, tail)) = rest.split_once('x') {
+        let Ok(dim) = head.parse::<i64>() else {
+            break;
+        };
+        dims.push(dim);
+        rest = tail;
+    }
+    Ok((dims, rest))
+}
+
+fn broadcast_shape(lhs: &[i64], rhs: &[i64]) -> Result<Vec<i64>, CoreIrError> {
+    let out_rank = lhs.len().max(rhs.len());
+    let mut out = Vec::with_capacity(out_rank);
+    for i in 0..out_rank {
+        let l = i
+            .checked_sub(out_rank - lhs.len())
+            .map_or(1, |idx| lhs[idx]);
+        let r = i
+            .checked_sub(out_rank - rhs.len())
+            .map_or(1, |idx| rhs[idx]);
+        if l == r {
+            out.push(l);
+        } else if l == 1 {
+            out.push(r);
+        } else if r == 1 {
+            out.push(l);
+        } else {
+            return Err(value_error(format!(
+                "mlir lowering: incompatible broadcast shapes {lhs:?} and {rhs:?}"
+            )));
+        }
+    }
+    Ok(out)
+}
+
+fn emit_broadcast_if_needed(
+    name: String,
+    in_ty: &str,
+    target_shape: &[i64],
+    body: &mut Vec<String>,
+    next_ssa: &mut usize,
+) -> Result<(String, String), CoreIrError> {
+    let (in_shape, elem) = parse_tensor_type(in_ty)?;
+    if in_shape == target_shape {
+        return Ok((name, in_ty.to_owned()));
+    }
+    if in_shape.len() > target_shape.len() {
+        return Err(value_error(format!(
+            "mlir lowering: cannot broadcast shape {in_shape:?} to {target_shape:?}"
+        )));
+    }
+    let offset = target_shape.len() - in_shape.len();
+    let mut dims = Vec::with_capacity(in_shape.len());
+    for (i, &in_dim) in in_shape.iter().enumerate() {
+        let out_dim = target_shape[offset + i];
+        if in_dim != out_dim && in_dim != 1 {
+            return Err(value_error(format!(
+                "mlir lowering: cannot broadcast shape {in_shape:?} to {target_shape:?}"
+            )));
+        }
+        dims.push((offset + i).to_string());
+    }
+    let target_ty = if target_shape.is_empty() {
+        format!("tensor<{elem}>")
+    } else {
+        let shape_str = target_shape
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("x");
+        format!("tensor<{shape_str}x{elem}>")
+    };
+    let bcast_name = format!("%v{}", *next_ssa);
+    *next_ssa += 1;
+    body.push(format!(
+        "    {bcast_name} = stablehlo.broadcast_in_dim {name}, dims = [{}] : ({in_ty}) -> {target_ty}",
+        dims.join(", ")
+    ));
+    Ok((bcast_name, target_ty))
+}
+
+fn multi_broadcast_in_dim(
+    lhs: String,
+    lty: String,
+    rhs: String,
+    rty: String,
+    body: &mut Vec<String>,
+    next_ssa: &mut usize,
+) -> Result<(String, String, String), CoreIrError> {
+    let (lshape, _) = parse_tensor_type(&lty)?;
+    let (rshape, _) = parse_tensor_type(&rty)?;
+    if lshape == rshape {
+        return Ok((lhs, rhs, lty));
+    }
+    let target = broadcast_shape(&lshape, &rshape)?;
+    let (lhs, lty) = emit_broadcast_if_needed(lhs, &lty, &target, body, next_ssa)?;
+    let (rhs, _) = emit_broadcast_if_needed(rhs, &rty, &target, body, next_ssa)?;
+    Ok((lhs, rhs, lty))
+}
+
+fn format_i64_array(values: &[i64]) -> String {
+    if values.is_empty() {
+        "array<i64>".to_owned()
+    } else {
+        format!(
+            "array<i64: {}>",
+            values
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    }
+}
+
+fn emit_select_tree(
+    which: &str,
+    pty: &str,
+    wshape: &[i64],
+    welem: &str,
+    cmp_type: &str,
+    offset: usize,
+    cases: &[(String, String)],
+    body: &mut Vec<String>,
+    next_ssa: &mut usize,
+    final_out: Option<&str>,
+) -> String {
+    if cases.len() == 1 {
+        return cases[0].0.clone();
+    }
+    let mid = cases.len() / 2;
+    let threshold = offset + mid;
+    let scalar_ty = format!("tensor<{welem}>");
+    let thresh_scalar = format!("%v{}", *next_ssa);
+    *next_ssa += 1;
+    body.push(format!(
+        "    {thresh_scalar} = stablehlo.constant dense<{threshold}> : {scalar_ty}"
+    ));
+    let thresh = if wshape.is_empty() {
+        thresh_scalar
+    } else {
+        let thresh_b = format!("%v{}", *next_ssa);
+        *next_ssa += 1;
+        body.push(format!(
+            "    {thresh_b} = stablehlo.broadcast_in_dim {thresh_scalar}, dims = [] : ({scalar_ty}) -> {pty}"
+        ));
+        thresh_b
+    };
+    let pred_ty = if wshape.is_empty() {
+        "tensor<i1>".to_owned()
+    } else {
+        let shape_str = wshape
+            .iter()
+            .map(ToString::to_string)
+            .collect::<Vec<_>>()
+            .join("x");
+        format!("tensor<{shape_str}xi1>")
+    };
+    let pred = format!("%v{}", *next_ssa);
+    *next_ssa += 1;
+    body.push(format!(
+        "    {pred} = stablehlo.compare LT, {which}, {thresh}, {cmp_type} : ({pty}, {pty}) -> {pred_ty}"
+    ));
+    let left = emit_select_tree(
+        which,
+        pty,
+        wshape,
+        welem,
+        cmp_type,
+        offset,
+        &cases[..mid],
+        body,
+        next_ssa,
+        None,
+    );
+    let right = emit_select_tree(
+        which,
+        pty,
+        wshape,
+        welem,
+        cmp_type,
+        offset + mid,
+        &cases[mid..],
+        body,
+        next_ssa,
+        None,
+    );
+    let case_ty = &cases[0].1;
+    let out = match final_out {
+        Some(name) => name.to_owned(),
+        None => {
+            let name = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            name
+        }
+    };
+    let line = if pred_ty == *case_ty {
+        format!("    {out} = stablehlo.select {pred}, {left}, {right} : {case_ty}")
+    } else {
+        format!("    {out} = stablehlo.select {pred}, {left}, {right} : {pred_ty}, {case_ty}")
+    };
+    body.push(line);
+    out
 }
 
 fn emit_binary_same_type(
@@ -144,8 +660,9 @@ fn complex_component_type(ty: &str) -> String {
 fn emit_eqn(
     eqn: &JaxprEqn,
     env: &mut Vec<(Var, String)>,
+    body: &mut Vec<String>,
     next_ssa: &mut usize,
-) -> Result<String, CoreIrError> {
+) -> Result<(), CoreIrError> {
     let name = eqn.primitive().name().map_err(CoreIrError::Source)?;
     let invars = eqn.invars().read().expect("invars lock poisoned").clone();
     let outvars = eqn.outvars().read().expect("outvars lock poisoned").clone();
@@ -163,7 +680,7 @@ fn emit_eqn(
         }
         let operands: Vec<(String, String)> = invars
             .iter()
-            .map(|atom| resolve_atom(atom, env))
+            .map(|atom| resolve_atom(atom, env, body, next_ssa))
             .collect::<Result<_, _>>()?;
         let out_types: Vec<String> = outvars
             .iter()
@@ -184,26 +701,87 @@ fn emit_eqn(
         } else {
             let dimension = extract_int(eqn, "dimension")?;
             let is_stable = extract_bool(eqn, "is_stable", true)?;
+            let num_keys = extract_int(eqn, "num_keys")
+                .map(|n| usize::try_from(n).unwrap_or(1))
+                .unwrap_or(1)
+                .clamp(1, operands.len());
+            let mut block_args = Vec::with_capacity(operands.len() * 2);
+            let mut key_info = Vec::with_capacity(num_keys);
+            for (idx, (_, ty)) in operands.iter().enumerate() {
+                let (_, elem) = parse_tensor_type(ty)?;
+                let scalar_ty = format!("tensor<{elem}>");
+                if idx < num_keys {
+                    let cmp_type = if elem == "i1" || elem.starts_with("ui") {
+                        "UNSIGNED"
+                    } else if elem.starts_with('i') {
+                        "SIGNED"
+                    } else {
+                        "FLOAT"
+                    };
+                    key_info.push((idx, scalar_ty.clone(), cmp_type));
+                }
+                block_args.push(format!("%sort_lhs{idx}: {scalar_ty}"));
+                block_args.push(format!("%sort_rhs{idx}: {scalar_ty}"));
+            }
+            // Lexicographic comparator over the first `num_keys` operands (lax.py:11058).
+            let mut cmp_lines = Vec::new();
+            let mut pred_var = String::new();
+            for (idx, scalar_ty, cmp_type) in key_info.into_iter().rev() {
+                let lhs = format!("%sort_lhs{idx}");
+                let rhs = format!("%sort_rhs{idx}");
+                let lt = if num_keys == 1 {
+                    "%sort_cmp".to_owned()
+                } else {
+                    format!("%sort_lt{idx}")
+                };
+                cmp_lines.push(format!(
+                    "      {lt} = stablehlo.compare LT, {lhs}, {rhs}, {cmp_type} : ({scalar_ty}, {scalar_ty}) -> tensor<i1>"
+                ));
+                if pred_var.is_empty() {
+                    pred_var = lt;
+                } else {
+                    let eq = format!("%sort_eq{idx}");
+                    let tie = format!("%sort_tie{idx}");
+                    let next = format!("%sort_cmp{idx}");
+                    cmp_lines.push(format!(
+                        "      {eq} = stablehlo.compare EQ, {lhs}, {rhs}, {cmp_type} : ({scalar_ty}, {scalar_ty}) -> tensor<i1>"
+                    ));
+                    cmp_lines.push(format!(
+                        "      {tie} = stablehlo.and {eq}, {pred_var} : tensor<i1>"
+                    ));
+                    cmp_lines.push(format!(
+                        "      {next} = stablehlo.or {lt}, {tie} : tensor<i1>"
+                    ));
+                    pred_var = next;
+                }
+            }
+            let out_sig = if out_types.len() == 1 {
+                out_types[0].clone()
+            } else {
+                format!("({})", out_types.join(", "))
+            };
             format!(
-                "    {} = stablehlo.sort {} {{dimension = {dimension} : i64, is_stable = {is_stable}}} : ({}) -> ({})",
+                "    {} = \"stablehlo.sort\"({}) ({{\n    ^bb0({}):\n{}\n      stablehlo.return {pred_var} : tensor<i1>\n    }}) {{dimension = {dimension} : i64, is_stable = {is_stable}}} : ({}) -> {out_sig}",
                 out_names.join(", "),
                 operands
                     .iter()
                     .map(|(name, _)| name.as_str())
                     .collect::<Vec<_>>()
                     .join(", "),
+                block_args.join(", "),
+                cmp_lines.join("\n"),
                 operands
                     .iter()
                     .map(|(_, ty)| ty.as_str())
                     .collect::<Vec<_>>()
                     .join(", "),
-                out_types.join(", ")
             )
         };
         for (var, name) in outvars.into_iter().zip(out_names) {
             env.push((var, name));
         }
-        return Ok(line);
+        body.push(line);
+        return Ok(());
     }
 
     if outvars.len() != 1 {
@@ -239,8 +817,9 @@ fn emit_eqn(
             if invars.len() != 2 {
                 return Err(value_error(format!("{name} expects 2 operands")));
             }
-            let (lhs, lty) = resolve_atom(&invars[0], env)?;
-            let (rhs, _) = resolve_atom(&invars[1], env)?;
+            let (lhs, lty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (rhs, rty) = resolve_atom(&invars[1], env, body, next_ssa)?;
+            let (lhs, rhs, lty) = multi_broadcast_in_dim(lhs, lty, rhs, rty, body, next_ssa)?;
             let op = match name.as_str() {
                 "mul" => "multiply",
                 "sub" | "subtract" => "subtract",
@@ -263,15 +842,16 @@ fn emit_eqn(
             if invars.len() != 2 {
                 return Err(value_error("div expects 2 operands"));
             }
-            let (lhs, lty) = resolve_atom(&invars[0], env)?;
-            let (rhs, _) = resolve_atom(&invars[1], env)?;
+            let (lhs, lty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (rhs, rty) = resolve_atom(&invars[1], env, body, next_ssa)?;
+            let (lhs, rhs, lty) = multi_broadcast_in_dim(lhs, lty, rhs, rty, body, next_ssa)?;
             emit_binary_same_type("divide", &out_name, &lhs, &rhs, &lty)
         }
         "is_finite" | "real" | "imag" | "bitcast_convert_type" => {
             if invars.len() != 1 {
                 return Err(value_error(format!("{name} expects 1 operand")));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let op = match name.as_str() {
                 "bitcast_convert_type" => "bitcast_convert",
                 other => other,
@@ -282,15 +862,15 @@ fn emit_eqn(
             if invars.len() != 2 {
                 return Err(value_error("complex expects 2 operands"));
             }
-            let (lhs, lty) = resolve_atom(&invars[0], env)?;
-            let (rhs, rty) = resolve_atom(&invars[1], env)?;
+            let (lhs, lty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (rhs, rty) = resolve_atom(&invars[1], env, body, next_ssa)?;
             format!("    {out_name} = stablehlo.complex {lhs}, {rhs} : ({lty}, {rty}) -> {out_ty}")
         }
         "conj" => {
             if invars.len() != 1 {
                 return Err(value_error("conj expects 1 operand"));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let component_ty = complex_component_type(&aty);
             let real_name = format!("%v{}", *next_ssa);
             *next_ssa += 1;
@@ -301,6 +881,24 @@ fn emit_eqn(
             format!(
                 "    {real_name} = stablehlo.real {arg} : ({aty}) -> {component_ty}\n    {imag_name} = stablehlo.imag {arg} : ({aty}) -> {component_ty}\n    {neg_name} = stablehlo.negate {imag_name} : {component_ty}\n    {out_name} = stablehlo.complex {real_name}, {neg_name} : ({component_ty}, {component_ty}) -> {out_ty}"
             )
+        }
+        "relu" => {
+            if invars.len() != 1 {
+                return Err(value_error("relu expects 1 operand"));
+            }
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (shape, elem_ty) = parse_tensor_type(&aty)?;
+            let floating = matches!(elem_ty, "f16" | "bf16" | "f32" | "f64");
+            let zero_lit = if floating { "0.0" } else { "0" };
+            let scalar_ty = format!("tensor<{elem_ty}>");
+            let zero_name = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            body.push(format!(
+                "    {zero_name} = stablehlo.constant dense<{zero_lit}> : {scalar_ty}"
+            ));
+            let (zero_bcast, _) =
+                emit_broadcast_if_needed(zero_name, &scalar_ty, &shape, body, next_ssa)?;
+            format!("    {out_name} = stablehlo.maximum {arg}, {zero_bcast} : {aty}")
         }
         "neg"
         | "abs"
@@ -332,7 +930,7 @@ fn emit_eqn(
             if invars.len() != 1 {
                 return Err(value_error(format!("{name} expects 1 operand")));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let op = match name.as_str() {
                 "neg" => "negate",
                 "exp" => "exponential",
@@ -361,15 +959,41 @@ fn emit_eqn(
             if invars.len() != 1 {
                 return Err(value_error("integer_pow expects 1 operand"));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (_, elem) = parse_tensor_type(&aty)?;
+            let floating = matches!(elem, "f16" | "bf16" | "f32" | "f64");
             let power = extract_int(eqn, "y")?;
-            if power < 1 {
-                return Err(not_implemented(
-                    "mlir lowering: integer_pow requires a positive exponent",
-                ));
-            }
-            if power == 1 {
+            if power == 0 {
+                let one = if floating { "1.0" } else { "1" };
+                format!("    {out_name} = stablehlo.constant dense<{one}> : {aty}")
+            } else if power == 1 {
                 format!("    {out_name} = stablehlo.copy {arg} : {aty}")
+            } else if power < 0 {
+                if !floating {
+                    return Err(not_implemented(
+                        "mlir lowering: integer_pow with negative exponent requires a floating operand",
+                    ));
+                }
+                let abs_pow = power.unsigned_abs();
+                let mut current = arg.clone();
+                let mut lines = Vec::new();
+                for _ in 1..abs_pow {
+                    let next = format!("%v{}", *next_ssa);
+                    *next_ssa += 1;
+                    lines.push(format!(
+                        "    {next} = stablehlo.multiply {current}, {arg} : {aty}"
+                    ));
+                    current = next;
+                }
+                let one_name = format!("%v{}", *next_ssa);
+                *next_ssa += 1;
+                lines.push(format!(
+                    "    {one_name} = stablehlo.constant dense<1.0> : {aty}"
+                ));
+                lines.push(format!(
+                    "    {out_name} = stablehlo.divide {one_name}, {current} : {aty}"
+                ));
+                lines.join("\n")
             } else {
                 let mut current = arg.clone();
                 let mut lines = Vec::new();
@@ -393,35 +1017,35 @@ fn emit_eqn(
             if invars.len() != 1 {
                 return Err(value_error("sinh expects 1 operand"));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             emit_unary_dialect("chlo", "sinh", &out_name, &arg, &aty)
         }
         "tan" => {
             if invars.len() != 1 {
                 return Err(value_error("tan expects 1 operand"));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             emit_unary_same_type("tan", &out_name, &arg, &aty)
         }
         "clz" => {
             if invars.len() != 1 {
                 return Err(value_error("clz expects 1 operand"));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             emit_unary_same_type("count_leading_zeros", &out_name, &arg, &aty)
         }
         "round" => {
             if invars.len() != 1 {
                 return Err(value_error("round expects 1 operand"));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             emit_unary_same_type("round_nearest_even", &out_name, &arg, &aty)
         }
         "reduce_precision" => {
             if invars.len() != 1 {
                 return Err(value_error("reduce_precision expects 1 operand"));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let exponent_bits = extract_int(eqn, "exponent_bits")?;
             let mantissa_bits = extract_int(eqn, "mantissa_bits")?;
             format!(
@@ -432,8 +1056,9 @@ fn emit_eqn(
             if invars.len() != 2 {
                 return Err(value_error(format!("{name} expects 2 operands")));
             }
-            let (lhs, lty) = resolve_atom(&invars[0], env)?;
-            let (rhs, _) = resolve_atom(&invars[1], env)?;
+            let (lhs, lty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (rhs, rty) = resolve_atom(&invars[1], env, body, next_ssa)?;
+            let (lhs, rhs, lty) = multi_broadcast_in_dim(lhs, lty, rhs, rty, body, next_ssa)?;
             let dir = match name.as_str() {
                 "eq" => "EQ",
                 "ne" => "NE",
@@ -446,42 +1071,84 @@ fn emit_eqn(
             format!("    {out_name} = stablehlo.compare {dir}, {lhs}, {rhs} : ({lty}, {lty}) -> {out_ty}")
         }
         "select_n" => {
-            if invars.len() != 3 {
-                return Err(value_error("select_n expects 3 operands"));
+            if invars.len() < 2 {
+                return Err(value_error("select_n expects a predicate and at least one case"));
             }
-            let (pred, pty) = resolve_atom(&invars[0], env)?;
-            let (on_false, fty) = resolve_atom(&invars[1], env)?;
-            let (on_true, tty) = resolve_atom(&invars[2], env)?;
-            format!("    {out_name} = stablehlo.select {pred}, {on_true}, {on_false} : {pty}, {tty} -> {fty}")
+            let (which, pty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let cases: Vec<(String, String)> = invars[1..]
+                .iter()
+                .map(|atom| resolve_atom(atom, env, body, next_ssa))
+                .collect::<Result<_, _>>()?;
+            if cases.len() == 1 {
+                format!("    {out_name} = stablehlo.copy {} : {}", cases[0].0, cases[0].1)
+            } else {
+                let (wshape, welem) = parse_tensor_type(&pty)?;
+                if welem == "i1" {
+                    if cases.len() > 2 {
+                        return Err(value_error(
+                            "select with boolean `which` cannot have > 2 cases.",
+                        ));
+                    }
+                    let (on_false, _) = &cases[0];
+                    let (on_true, tty) = &cases[1];
+                    if pty == *tty {
+                        format!("    {out_name} = stablehlo.select {which}, {on_true}, {on_false} : {tty}")
+                    } else {
+                        format!(
+                            "    {out_name} = stablehlo.select {which}, {on_true}, {on_false} : {pty}, {tty}"
+                        )
+                    }
+                } else {
+                    let cmp_type = if welem.starts_with("ui") {
+                        "UNSIGNED"
+                    } else {
+                        "SIGNED"
+                    };
+                    emit_select_tree(
+                        &which,
+                        &pty,
+                        &wshape,
+                        welem,
+                        cmp_type,
+                        0,
+                        &cases,
+                        body,
+                        next_ssa,
+                        Some(&out_name),
+                    );
+                    env.push((outvars[0].clone(), out_name));
+                    return Ok(());
+                }
+            }
         }
         "clamp" => {
             if invars.len() != 3 {
                 return Err(value_error("clamp expects 3 operands (min, x, max)"));
             }
-            let (min_v, _) = resolve_atom(&invars[0], env)?;
-            let (x_v, xty) = resolve_atom(&invars[1], env)?;
-            let (max_v, _) = resolve_atom(&invars[2], env)?;
+            let (min_v, _) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (x_v, xty) = resolve_atom(&invars[1], env, body, next_ssa)?;
+            let (max_v, _) = resolve_atom(&invars[2], env, body, next_ssa)?;
             format!("    {out_name} = stablehlo.clamp {min_v}, {x_v}, {max_v} : {xty}")
         }
         "convert_element_type" => {
             if invars.len() != 1 {
                 return Err(value_error("convert_element_type expects 1 operand"));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             format!("    {out_name} = stablehlo.convert {arg} : ({aty}) -> {out_ty}")
         }
         "reshape" => {
             if invars.len() != 1 {
                 return Err(value_error("reshape expects 1 operand"));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             format!("    {out_name} = stablehlo.reshape {arg} : ({aty}) -> {out_ty}")
         }
         "transpose" => {
             if invars.len() != 1 {
                 return Err(value_error("transpose expects 1 operand"));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let perm = extract_int_list(eqn, "permutation")?;
             let perm_str = perm
                 .iter()
@@ -496,7 +1163,7 @@ fn emit_eqn(
             if invars.len() != 1 {
                 return Err(value_error("broadcast_in_dim expects 1 operand"));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let dims = extract_int_list(eqn, "broadcast_dimensions")?;
             let dims_str = dims
                 .iter()
@@ -513,7 +1180,7 @@ fn emit_eqn(
             }
             let operands: Vec<(String, String)> = invars
                 .iter()
-                .map(|atom| resolve_atom(atom, env))
+                .map(|atom| resolve_atom(atom, env, body, next_ssa))
                 .collect::<Result<_, _>>()?;
             let dimension = extract_int(eqn, "dimension")?;
             format!(
@@ -534,31 +1201,57 @@ fn emit_eqn(
             if invars.len() != 2 {
                 return Err(value_error("pad expects operand and padding value"));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
-            let (padding, pty) = resolve_atom(&invars[1], env)?;
-            let low = extract_int_list(eqn, "padding_low")?;
-            let high = extract_int_list(eqn, "padding_high")?;
-            let interior = extract_int_list(eqn, "padding_interior")?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (padding, pty) = resolve_atom(&invars[1], env, body, next_ssa)?;
+            let (low, high, interior) =
+                if let Some(cfg) = crate::_src::lax::lax::param_padding_config(
+                    &eqn.params(),
+                    "padding_config",
+                )
+                .map_err(CoreIrError::Source)?
+                {
+                    let mut low = Vec::with_capacity(cfg.len());
+                    let mut high = Vec::with_capacity(cfg.len());
+                    let mut interior = Vec::with_capacity(cfg.len());
+                    for (l, h, i) in cfg {
+                        low.push(
+                            i64::try_from(&l)
+                                .map_err(|_| value_error("padding_config low overflows i64"))?,
+                        );
+                        high.push(
+                            i64::try_from(&h)
+                                .map_err(|_| value_error("padding_config high overflows i64"))?,
+                        );
+                        interior.push(
+                            i64::try_from(&i).map_err(|_| {
+                                value_error("padding_config interior overflows i64")
+                            })?,
+                        );
+                    }
+                    (low, high, interior)
+                } else {
+                    (
+                        extract_int_list(eqn, "padding_low")?,
+                        extract_int_list(eqn, "padding_high")?,
+                        extract_int_list(eqn, "padding_interior")?,
+                    )
+                };
             format!(
-                "    {out_name} = stablehlo.pad {arg}, {padding} {{edge_padding_low = dense<[{}]> : tensor<{}xi64>, edge_padding_high = dense<[{}]> : tensor<{}xi64>, interior_padding = dense<[{}]> : tensor<{}xi64>}} : ({aty}, {pty}) -> {out_ty}",
-                low.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
-                low.len(),
-                high.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
-                high.len(),
-                interior.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
-                interior.len()
+                "    {out_name} = stablehlo.pad {arg}, {padding} {{edge_padding_low = {}, edge_padding_high = {}, interior_padding = {}}} : ({aty}, {pty}) -> {out_ty}",
+                format_i64_array(&low),
+                format_i64_array(&high),
+                format_i64_array(&interior),
             )
         }
         "rev" => {
             if invars.len() != 1 {
                 return Err(value_error("rev expects 1 operand"));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let dimensions = extract_int_list(eqn, "dimensions")?;
             format!(
-                "    {out_name} = stablehlo.reverse {arg} {{dimensions = dense<[{}]> : tensor<{}xi64>}} : {aty}",
-                dimensions.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
-                dimensions.len()
+                "    {out_name} = stablehlo.reverse {arg} {{dimensions = {}}} : {aty}",
+                format_i64_array(&dimensions)
             )
         }
         "reduce_sum" | "reduce_max" | "reduce_min" | "reduce_prod" | "reduce_and"
@@ -566,13 +1259,17 @@ fn emit_eqn(
             if invars.is_empty() {
                 return Err(value_error(format!("{name} expects an operand")));
             }
-            let (arg, aty) = resolve_atom(&invars[0], env)?;
+            let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let dimensions = extract_int_list(eqn, "axes")?;
-            let op = name.strip_prefix("reduce_").unwrap_or("add");
+            let reducer = name.strip_prefix("reduce_").unwrap_or("sum");
+            let (_, elem_ty) = parse_tensor_type(&aty)?;
+            let (op, init) = reduction_op_and_init(reducer, elem_ty)?;
+            let init_name = format!("%v{}", *next_ssa);
+            *next_ssa += 1;
+            let axes_str = format_i64_array(&dimensions);
+            let scalar_ty = format!("tensor<{elem_ty}>");
             format!(
-                "    {out_name} = stablehlo.reduce {arg} {{dimensions = dense<[{}]> : tensor<{}xi64>, reducer = \"{op}\"}} : {aty} -> {out_ty}",
-                dimensions.iter().map(ToString::to_string).collect::<Vec<_>>().join(", "),
-                dimensions.len()
+                "    {init_name} = stablehlo.constant dense<{init}> : {scalar_ty}\n    {out_name} = \"stablehlo.reduce\"({arg}, {init_name}) ({{\n    ^bb0(%lhs: {scalar_ty}, %rhs: {scalar_ty}):\n      %reduced = stablehlo.{op} %lhs, %rhs : {scalar_ty}\n      stablehlo.return %reduced : {scalar_ty}\n    }}) {{dimensions = {axes_str}}} : ({aty}, {scalar_ty}) -> {out_ty}"
             )
         }
         "custom_call" => {
@@ -581,7 +1278,7 @@ fn emit_eqn(
             let has_side_effect = extract_bool(eqn, "has_side_effect", false)?;
             let operands: Vec<(String, String)> = invars
                 .iter()
-                .map(|atom| resolve_atom(atom, env))
+                .map(|atom| resolve_atom(atom, env, body, next_ssa))
                 .collect::<Result<_, _>>()?;
             format!(
                 "    {out_name} = stablehlo.custom_call @{target}({}) {{api_version = {api_version} : i32, backend_config = \"\", has_side_effect = {has_side_effect}}} : ({}) -> {out_ty}",
@@ -601,8 +1298,8 @@ fn emit_eqn(
             if invars.len() != 2 {
                 return Err(value_error("dot_general expects 2 operands"));
             }
-            let (lhs, lty) = resolve_atom(&invars[0], env)?;
-            let (rhs, rty) = resolve_atom(&invars[1], env)?;
+            let (lhs, lty) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (rhs, rty) = resolve_atom(&invars[1], env, body, next_ssa)?;
             let has_dim_nums = eqn
                 .params()
                 .read()
@@ -654,7 +1351,120 @@ fn emit_eqn(
     };
 
     env.push((outvars[0].clone(), out_name));
-    Ok(line)
+    body.push(line);
+    Ok(())
+}
+
+fn reduction_op_and_init(reducer: &str, elem_ty: &str) -> Result<(&'static str, &'static str), CoreIrError> {
+    let floating = matches!(elem_ty, "f16" | "bf16" | "f32" | "f64");
+    let signed_int = matches!(elem_ty, "i2" | "i4" | "i8" | "i16" | "i32" | "i64");
+    let unsigned_int = matches!(elem_ty, "ui1" | "ui2" | "ui4" | "ui8" | "ui16" | "ui32" | "ui64");
+    let is_int = signed_int || unsigned_int;
+    match reducer {
+        "sum" => {
+            if floating {
+                Ok(("add", "0.0"))
+            } else if elem_ty == "i1" {
+                Ok(("add", "false"))
+            } else if is_int {
+                Ok(("add", "0"))
+            } else {
+                Err(not_implemented(format!(
+                    "mlir lowering: reduce_sum unsupported dtype {elem_ty}"
+                )))
+            }
+        }
+        "prod" => {
+            if floating {
+                Ok(("multiply", "1.0"))
+            } else if elem_ty == "i1" {
+                Ok(("multiply", "true"))
+            } else if is_int {
+                Ok(("multiply", "1"))
+            } else {
+                Err(not_implemented(format!(
+                    "mlir lowering: reduce_prod unsupported dtype {elem_ty}"
+                )))
+            }
+        }
+        "and" => {
+            let init = match elem_ty {
+                "i1" => "true",
+                "i2" | "i4" | "i8" | "i16" | "i32" | "i64" => "-1",
+                "ui1" => "1",
+                "ui2" => "3",
+                "ui4" => "15",
+                "ui8" => "255",
+                "ui16" => "65535",
+                "ui32" => "4294967295",
+                "ui64" => "18446744073709551615",
+                _ => {
+                    return Err(not_implemented(format!(
+                        "mlir lowering: reduce_and unsupported dtype {elem_ty}"
+                    )));
+                }
+            };
+            Ok(("and", init))
+        }
+        "or" | "xor" => {
+            let op = if reducer == "or" { "or" } else { "xor" };
+            if elem_ty == "i1" {
+                Ok((op, "false"))
+            } else if is_int {
+                Ok((op, "0"))
+            } else {
+                Err(not_implemented(format!(
+                    "mlir lowering: reduce_{reducer} unsupported dtype {elem_ty}"
+                )))
+            }
+        }
+        "max" => {
+            let init = match elem_ty {
+                "f16" => "0xFC00",
+                "bf16" => "0xFF80",
+                "f32" => "0xFF800000",
+                "f64" => "0xFFF0000000000000",
+                "i1" => "false",
+                "i8" => "-128",
+                "i16" => "-32768",
+                "i32" => "-2147483648",
+                "i64" => "-9223372036854775808",
+                "ui8" | "ui16" | "ui32" | "ui64" => "0",
+                _ => {
+                    return Err(not_implemented(format!(
+                        "mlir lowering: reduce_max unsupported dtype {elem_ty}"
+                    )));
+                }
+            };
+            Ok(("maximum", init))
+        }
+        "min" => {
+            let init = match elem_ty {
+                "f16" => "0x7C00",
+                "bf16" => "0x7F80",
+                "f32" => "0x7F800000",
+                "f64" => "0x7FF0000000000000",
+                "i1" => "true",
+                "i8" => "127",
+                "i16" => "32767",
+                "i32" => "2147483647",
+                "i64" => "9223372036854775807",
+                "ui8" => "255",
+                "ui16" => "65535",
+                "ui32" => "4294967295",
+                "ui64" => "18446744073709551615",
+                _ => {
+                    return Err(not_implemented(format!(
+                        "mlir lowering: reduce_min unsupported dtype {elem_ty}"
+                    )));
+                }
+            };
+            Ok(("minimum", init))
+        }
+        other => Err(not_implemented(format!(
+            "mlir lowering: unsupported reducer '{other}'"
+        ))),
+    }
 }
 
 fn extract_int(eqn: &JaxprEqn, key: &str) -> Result<i64, CoreIrError> {
@@ -726,11 +1536,26 @@ fn extract_int_list(eqn: &JaxprEqn, key: &str) -> Result<Vec<i64>, CoreIrError> 
 
 /// Lower a [`Jaxpr`] to a textual StableHLO MLIR module string.
 pub fn lower_jaxpr_to_stablehlo(module_name: &str, jaxpr: &Jaxpr) -> Result<String, CoreIrError> {
+    lower_jaxpr_to_stablehlo_with_consts(module_name, jaxpr, &[]).map(|(mlir, _)| mlir)
+}
+
+/// Lower a [`Jaxpr`] to StableHLO MLIR, inlining literalable `constvars` when
+/// `consts.len() == jaxpr.constvars().len()`.
+///
+/// Returns `(mlir, remaining_const_indices)` where `remaining_const_indices`
+/// lists the `constvars` indices that stayed as runtime `%arg` parameters.
+pub fn lower_jaxpr_to_stablehlo_with_consts(
+    module_name: &str,
+    jaxpr: &Jaxpr,
+    consts: &[CoreIrValue],
+) -> Result<(String, Vec<usize>), CoreIrError> {
     if module_name.is_empty() {
         return Err(value_error("StableHLO module name must not be empty"));
     }
     let mut env: Vec<(Var, String)> = Vec::new();
     let mut args: Vec<String> = Vec::new();
+    let mut body: Vec<String> = Vec::new();
+    let mut remaining_const_indices: Vec<usize> = Vec::new();
     let mut next_arg = 0usize;
 
     let constvars = jaxpr
@@ -738,8 +1563,27 @@ pub fn lower_jaxpr_to_stablehlo(module_name: &str, jaxpr: &Jaxpr) -> Result<Stri
         .read()
         .expect("constvars lock poisoned")
         .clone();
+    let inline_consts = consts.len() == constvars.len();
+    for (i, var) in constvars.into_iter().enumerate() {
+        let aval = var.aval();
+        let ty = aval_to_ir_type(&aval)?;
+        if inline_consts {
+            if let Ok(dense) = format_literal_dense(&consts[i], &aval) {
+                let name = format!("%c{i}");
+                body.push(format!("    {name} = stablehlo.constant {dense} : {ty}"));
+                env.push((var, name));
+                continue;
+            }
+        }
+        let name = format!("%arg{next_arg}");
+        next_arg += 1;
+        env.push((var, name.clone()));
+        args.push(format!("{name}: {ty}"));
+        remaining_const_indices.push(i);
+    }
+
     let invars = jaxpr.invars().read().expect("invars lock poisoned").clone();
-    for var in constvars.into_iter().chain(invars) {
+    for var in invars {
         let ty = aval_to_ir_type(&var.aval())?;
         let name = format!("%arg{next_arg}");
         next_arg += 1;
@@ -747,11 +1591,10 @@ pub fn lower_jaxpr_to_stablehlo(module_name: &str, jaxpr: &Jaxpr) -> Result<Stri
         args.push(format!("{name}: {ty}"));
     }
 
-    let mut body: Vec<String> = Vec::new();
     let mut next_ssa = 0usize;
     let eqns = jaxpr.eqns().read().expect("eqns lock poisoned").clone();
     for eqn in eqns {
-        body.push(emit_eqn(&eqn, &mut env, &mut next_ssa)?);
+        emit_eqn(&eqn, &mut env, &mut body, &mut next_ssa)?;
     }
 
     let mut ret_vals: Vec<String> = Vec::new();
@@ -762,7 +1605,7 @@ pub fn lower_jaxpr_to_stablehlo(module_name: &str, jaxpr: &Jaxpr) -> Result<Stri
         .expect("outvars lock poisoned")
         .clone();
     for atom in outvars {
-        let (name, ty) = resolve_atom(&atom, &env)?;
+        let (name, ty) = resolve_atom(&atom, &env, &mut body, &mut next_ssa)?;
         ret_vals.push(name);
         ret_tys.push(ty);
     }
@@ -792,5 +1635,5 @@ pub fn lower_jaxpr_to_stablehlo(module_name: &str, jaxpr: &Jaxpr) -> Result<Stri
     lines.push(ret_line);
     lines.push("  }".to_owned());
     lines.push("}".to_owned());
-    Ok(lines.join("\n"))
+    Ok((lines.join("\n"), remaining_const_indices))
 }

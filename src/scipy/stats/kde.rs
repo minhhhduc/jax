@@ -274,7 +274,7 @@ impl GaussianKde {
         if self.dimensions != 1 {
             return Err(value_error("integrate_box_1d() only handles 1D pdfs"));
         }
-        if !low.is_finite() || !high.is_finite() || low > high {
+        if low.is_nan() || high.is_nan() || low > high {
             return Err(value_error("integration limits must be finite and ordered"));
         }
         let sigma = self.variance.sqrt();

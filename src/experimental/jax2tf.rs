@@ -173,8 +173,13 @@ impl ConvertOptions {
         if platforms.iter().all(|platform| SUPPORTED_PLATFORMS.contains(&platform.as_str())) {
             Ok(())
         } else {
+            let shown = platforms
+                .iter()
+                .map(|p| format!("'{p}'"))
+                .collect::<Vec<_>>()
+                .join(", ");
             Err(value_error(format!(
-                "native_serialization_platforms must be a sequence containing a subset of {{'cpu', 'cuda', 'rocm', 'tpu'}}. Got: {platforms:?}"
+                "native_serialization_platforms must be a sequence containing a subset of {{'cpu', 'cuda', 'rocm', 'tpu'}}. Got: [{shown}]"
             )))
         }
     }
@@ -235,17 +240,36 @@ pub fn to_tf_dtype(jax_dtype: &str) -> String {
 }
 
 pub fn to_jax_dtype(tf_dtype: &str) -> Result<String, CoreIrError> {
-    const NUMERIC_DTYPES: [&str; 13] = [
-        "bool", "int8", "int16", "int32", "int64", "uint8", "uint16", "uint32", "uint64", "bfloat16",
-        "float16", "float32", "float64",
+    const NUMERIC_DTYPES: [&str; 15] = [
+        "bool",
+        "int8",
+        "int16",
+        "int32",
+        "int64",
+        "uint8",
+        "uint16",
+        "uint32",
+        "uint64",
+        "bfloat16",
+        "float16",
+        "float32",
+        "float64",
+        "complex64",
+        "complex128",
     ];
-    if NUMERIC_DTYPES.contains(&tf_dtype) {
-        Ok(tf_dtype.to_owned())
-    } else {
-        Err(type_error(format!(
+    if !NUMERIC_DTYPES.contains(&tf_dtype) {
+        return Err(type_error(format!(
             "dtype {tf_dtype} is not a valid JAX array type. Only arrays of numeric types are supported by JAX."
-        )))
+        )));
     }
+    let canonical = match tf_dtype {
+        "float64" => "float32",
+        "int64" => "int32",
+        "uint64" => "uint32",
+        "complex128" => "complex64",
+        other => other,
+    };
+    Ok(canonical.to_owned())
 }
 
 pub fn aval_to_tf_shape(shape: &[Option<usize>]) -> Vec<Option<usize>> {

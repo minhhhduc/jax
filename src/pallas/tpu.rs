@@ -60,6 +60,7 @@ pub const TPU_PUBLIC_EXPORTS: &[&str] = &[
     "BufferedRef",
     "BufferType",
     "CMEM",
+    "ChipVersion",
     "CORE_PARALLEL",
     "CompilerParams",
     "CoreType",

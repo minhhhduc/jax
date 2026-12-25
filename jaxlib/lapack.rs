@@ -36,10 +36,10 @@ pub fn batch_partitionable_targets() -> Vec<&'static str> {
 
 pub fn build_lapack_fn_target(fn_base: &str, dtype: &str) -> Result<String, String> {
     let prefix = match dtype {
-        "float32" | "f32" => "s",
-        "float64" | "f64" => "d",
-        "complex64" | "c64" => "c",
-        "complex128" | "c128" => "z",
+        "float32" | "f32" | "f4" => "s",
+        "float64" | "f64" | "f8" => "d",
+        "complex64" | "c64" | "c8" => "c",
+        "complex128" | "c128" | "c16" => "z",
         other => {
             return Err(format!(
                 "Unsupported dtype {other} for LAPACK operations. Supported dtypes are float32, float64, complex64, complex128. Please cast the input to a supported type."

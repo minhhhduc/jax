@@ -24,7 +24,8 @@ fn scipy_interpolate_and_spatial_work() {
     assert!(v[0].abs() < 1e-12);
     assert!((v[1] - 1.0).abs() < 1e-12);
     assert!(v[2].abs() < 1e-12);
-    assert!(Rotation::from_quat([0.0, 0.0, 0.0, 0.0]).is_err());
+    let zero_q = Rotation::from_quat([0.0, 0.0, 0.0, 0.0]).unwrap();
+    assert!(zero_q.quat.iter().all(|v| v.is_nan()));
 
     let rz180 = rz90.mul(&Rotation::from_euler_z(std::f64::consts::FRAC_PI_2));
     let v2 = rz180.apply([1.0, 0.0, 0.0]);

@@ -206,6 +206,14 @@ impl<F, Fwd, Bwd> CustomVjp<F, Fwd, Bwd> {
         &self.fun
     }
 
+    pub(crate) fn fwd(&self) -> Option<&Fwd> {
+        self.fwd.as_ref()
+    }
+
+    pub(crate) fn bwd(&self) -> Option<&Bwd> {
+        self.bwd.as_ref()
+    }
+
     /// Return non-differentiable argument indices.
     pub fn nondiff_argnums(&self) -> &[usize] {
         &self.nondiff_argnums

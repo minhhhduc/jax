@@ -17,12 +17,14 @@ use indexmap::IndexMap;
 use jaxlib::pjrt_client::{PjrtClient, PjrtDevice};
 use jaxlib::pjrt_executable::PjrtLoadedExecutable;
 use num_bigint::BigInt;
+use num_complex::{Complex32, Complex64};
 
 use crate::_src::ad_checkpoint::{self, RematPolicy};
 use crate::_src::ad_util::{self, AdUtilProvider, Zero};
 use crate::_src::array::Array;
 use crate::_src::compiler::{
-    CompileOptions, CompilerError, compile_jaxpr, compile_jaxpr_with_options,
+    CompileOptions, CompilerError, compile_jaxpr, compile_jaxpr_with_options, compile_stablehlo,
+    compile_stablehlo_with_options,
 };
 use crate::_src::core::{
     self, AbstractValue, AbstractValueRef, AvalComparison, CoreIrError, CoreIrValue,
@@ -31,7 +33,7 @@ use crate::_src::core::{
     ShapedArray, SourceError, SourceErrorClass, TraceRef,
 };
 use crate::_src::dispatch::{
-    device_to_host, execute_compiled, host_to_device, jaxpr_has_primitive_name,
+    device_to_host, execute_compiled_raw, host_to_device, jaxpr_has_primitive_name,
 };
 use crate::_src::dtypes::{DType, DTypeKind};
 use crate::_src::host_array::{HostArray, HostStorage};
@@ -39,7 +41,7 @@ use crate::_src::interpreters::ad::{self, AdProvider, UndefinedPrimal};
 use crate::_src::interpreters::batching::{
     self, AxisData, BatchDim, BatchProvider, OutAxisDest,
 };
-use crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
+use crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo_with_consts;
 use crate::_src::interpreters::partial_eval::{
     self, DceProvider, DynamicJaxprTrace, DynamicJaxprTracer, PartialEvalRuntime,
     PartialEvalValueProvider, trace_to_jaxpr_dynamic,
@@ -147,6 +149,24 @@ pub fn device_put_default(host: &HostArray) -> Result<Array, CoreIrError> {
 pub trait JaxCallable {
     fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>;
 
+    /// Optional custom JVP override invoked by [`jvp`].
+    fn custom_jvp_override(
+        &self,
+        _primals: &[CoreIrValue],
+        _tangents: &[CoreIrValue],
+    ) -> Option<Result<(Vec<CoreIrValue>, Vec<CoreIrValue>), CoreIrError>> {
+        None
+    }
+
+    /// Optional custom VJP override invoked by [`grad`] / [`value_and_grad`].
+    fn custom_vjp_value_and_grad(
+        &self,
+        _args: &[CoreIrValue],
+        _options: &GradOptions,
+    ) -> Option<Result<(CoreIrValue, Vec<CoreIrValue>, Vec<CoreIrValue>), CoreIrError>> {
+        None
+    }
+
     /// Invoke a single-input, single-output callable.
     fn call1(&self, x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         let mut out = self.call_values(std::slice::from_ref(x))?;
@@ -181,27 +201,142 @@ where
     }
 }
 
-impl<F, J> JaxCallable for CustomJvp<F, J>
+impl<F, J> CustomJvp<F, J>
 where
     F: Fn(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>,
 {
+    /// Invoke a single-input, single-output wrapped primal callable even when
+    /// the registered JVP rule uses a typed scalar signature.
+    pub fn call1(&self, x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+        let mut out = (self.fun())(std::slice::from_ref(x))?;
+        if out.len() != 1 {
+            return Err(value_error(format!(
+                "call1 expected 1 output, got {}",
+                out.len()
+            )));
+        }
+        Ok(out.pop().expect("checked length 1"))
+    }
+}
+
+impl<F, J> JaxCallable for CustomJvp<F, J>
+where
+    F: Fn(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>,
+    J: Fn(&[CoreIrValue], &[CoreIrValue]) -> Result<(Vec<CoreIrValue>, Vec<CoreIrValue>), CoreIrError>,
+{
     fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
         (self.fun())(args)
+    }
+
+    fn custom_jvp_override(
+        &self,
+        primals: &[CoreIrValue],
+        tangents: &[CoreIrValue],
+    ) -> Option<Result<(Vec<CoreIrValue>, Vec<CoreIrValue>), CoreIrError>> {
+        if !self.has_jvp() {
+            return None;
+        }
+        Some(self.call_jvp(primals, tangents).and_then(|res| res))
+    }
+}
+
+#[doc(hidden)]
+pub trait CustomVjpFwd {
+    type Res;
+    fn run_fwd(&self, args: &[CoreIrValue]) -> (Vec<CoreIrValue>, Self::Res);
+}
+
+impl<T, R> CustomVjpFwd for T
+where
+    T: Fn(&[CoreIrValue]) -> (Vec<CoreIrValue>, R),
+{
+    type Res = R;
+    fn run_fwd(&self, args: &[CoreIrValue]) -> (Vec<CoreIrValue>, R) {
+        self(args)
     }
 }
 
 impl<F, Fwd, Bwd> JaxCallable for CustomVjp<F, Fwd, Bwd>
 where
     F: Fn(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>,
+    Fwd: CustomVjpFwd,
+    Bwd: Fn(Fwd::Res, &[CoreIrValue]) -> Vec<CoreIrValue>,
 {
     fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
         (self.fun())(args)
+    }
+
+    fn custom_vjp_value_and_grad(
+        &self,
+        args: &[CoreIrValue],
+        options: &GradOptions,
+    ) -> Option<Result<(CoreIrValue, Vec<CoreIrValue>, Vec<CoreIrValue>), CoreIrError>> {
+        let (fwd, bwd) = match (self.fwd(), self.bwd()) {
+            (Some(fwd), Some(bwd)) => (fwd, bwd),
+            _ => return None,
+        };
+        let run = || -> Result<(CoreIrValue, Vec<CoreIrValue>, Vec<CoreIrValue>), CoreIrError> {
+            let arg_dtypes: Vec<DType> = args
+                .iter()
+                .map(|a| Ok(shaped_array_of_value(a)?.dtype()))
+                .collect::<Result<_, CoreIrError>>()?;
+            let (outs, res) = fwd.run_fwd(args);
+            if outs.is_empty() {
+                return Err(type_error(
+                    "grad requires a function returning at least one output",
+                ));
+            }
+            if options.has_aux && outs.len() < 2 {
+                return Err(type_error(format!(
+                    "grad with has_aux=True requires fun to return at least 2 outputs (value, aux), got {}",
+                    outs.len()
+                )));
+            }
+            if !options.has_aux && outs.len() != 1 {
+                return Err(type_error(format!(
+                    "grad requires a scalar-output function returning 1 output, got {}",
+                    outs.len()
+                )));
+            }
+            let primary_aval = shaped_array_of_value(&outs[0])?;
+            let out_shape = shaped_usize_dims(&primary_aval)?;
+            validate_grad_contract(
+                &options.argnums,
+                &arg_dtypes,
+                &out_shape,
+                primary_aval.dtype(),
+                options.holomorphic,
+                options.allow_int,
+            )?;
+            let one = ones_scalar_of_dtype(primary_aval.dtype())?;
+            let raw_grads = bwd(res, &[one]);
+            let ordered_grads = options
+                .argnums
+                .iter()
+                .map(|&idx| {
+                    raw_grads.get(idx).cloned().ok_or_else(|| {
+                        value_error(format!(
+                            "custom_vjp backward returned {} gradients, missing argnum {idx}",
+                            raw_grads.len()
+                        ))
+                    })
+                })
+                .collect::<Result<Vec<_>, _>>()?;
+            let aux = if options.has_aux {
+                outs[1..].to_vec()
+            } else {
+                Vec::new()
+            };
+            Ok((Arc::clone(&outs[0]), aux, ordered_grads))
+        };
+        Some(run())
     }
 }
 
 /// A Jaxpr compiled to a real PJRT loaded executable.
 pub struct JitCompiled {
     executable: PjrtLoadedExecutable,
+    output_specs: Vec<(Vec<usize>, DType)>,
 }
 
 impl JitCompiled {
@@ -231,8 +366,36 @@ impl JitCompiled {
         args: &[&Array],
         device: Option<&PjrtDevice>,
     ) -> Result<Vec<Array>, CoreIrError> {
-        execute_compiled(&self.executable, args, device)
+        let buffers = execute_compiled_raw(&self.executable, args, device)?;
+        if buffers.len() == self.output_specs.len() {
+            Ok(buffers
+                .into_iter()
+                .zip(&self.output_specs)
+                .map(|(buffer, (shape, dtype))| {
+                    Array::from_buffer_with_spec(buffer, shape.clone(), *dtype)
+                })
+                .collect())
+        } else {
+            buffers.into_iter().map(Array::from_buffer).collect()
+        }
     }
+}
+
+fn jaxpr_output_specs(jaxpr: &Jaxpr) -> Result<Vec<(Vec<usize>, DType)>, CoreIrError> {
+    jaxpr
+        .outvars()
+        .read()
+        .expect("jaxpr outvars lock poisoned")
+        .iter()
+        .map(|var| {
+            let aval = var.aval();
+            let cmp = aval
+                .comparison()
+                .ok_or_else(|| runtime_error("jit output must be a shaped abstract value"))?;
+            let shape = crate::_src::lax::eval::aval_shape(&aval)?;
+            Ok((shape, cmp.dtype))
+        })
+        .collect()
 }
 
 /// Trace a Rust closure operating on `CoreIrValue` handles into a [`Jaxpr`]
@@ -308,7 +471,11 @@ pub fn jit_compile_jaxpr(
     compile_options: &[u8],
 ) -> Result<JitCompiled, CompilerError> {
     let executable = compile_jaxpr(client, module_name, jaxpr, compile_options)?;
-    Ok(JitCompiled { executable })
+    let output_specs = jaxpr_output_specs(jaxpr).unwrap_or_default();
+    Ok(JitCompiled {
+        executable,
+        output_specs,
+    })
 }
 
 /// Lower `jaxpr` and compile it with front-end topology options on `client`.
@@ -319,7 +486,11 @@ pub fn jit_compile_jaxpr_with_options(
     options: CompileOptions,
 ) -> Result<JitCompiled, CompilerError> {
     let executable = compile_jaxpr_with_options(client, module_name, jaxpr, options)?;
-    Ok(JitCompiled { executable })
+    let output_specs = jaxpr_output_specs(jaxpr).unwrap_or_default();
+    Ok(JitCompiled {
+        executable,
+        output_specs,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -503,13 +674,15 @@ struct CachedJitEntry {
 
 struct JitCacheState {
     generation: u64,
-    entries: HashMap<JitCacheKey, CachedJitEntry>,
+    last_key: Option<JitCacheKey>,
+    entries: HashMap<JitCacheKey, Rc<CachedJitEntry>>,
 }
 
 impl JitCacheState {
     fn new() -> Self {
         Self {
             generation: CACHE_GENERATION.load(Ordering::Acquire),
+            last_key: None,
             entries: HashMap::new(),
         }
     }
@@ -517,10 +690,27 @@ impl JitCacheState {
     fn sync_generation(&mut self) {
         let current = CACHE_GENERATION.load(Ordering::Acquire);
         if self.generation != current {
+            self.last_key = None;
             self.entries.clear();
             self.generation = current;
         }
     }
+}
+
+fn jit_key_matches(
+    key: &JitCacheKey,
+    client_ptr: usize,
+    device_ptr: usize,
+    args: &[&Array],
+) -> bool {
+    key.client_ptr == client_ptr
+        && key.device_ptr == device_ptr
+        && key.signature.len() == args.len()
+        && key
+            .signature
+            .iter()
+            .zip(args)
+            .all(|((shape, dtype), arg)| *dtype == arg.dtype() && shape.as_slice() == arg.shape())
 }
 
 /// Callable returned by [`jit`] and [`jit_with_options`].
@@ -577,6 +767,7 @@ impl<F: JaxCallable> JitFn<F> {
     /// nested `remat` / `add_any` equations so the returned Jaxpr is ready for
     /// StableHLO lowering.
     pub fn trace(&self, in_avals: &[ShapedArray]) -> Result<(Jaxpr, Vec<CoreIrValue>), CoreIrError> {
+        validate_jit_options(&self.options, in_avals.len())?;
         let (jaxpr, consts) = trace_to_jaxpr(|args| self.fun.call_values(args), in_avals)?;
         if jaxpr_has_primitive_name(&jaxpr, "remat")
             || jaxpr_has_primitive_name(&jaxpr, "add_any")
@@ -589,9 +780,9 @@ impl<F: JaxCallable> JitFn<F> {
 
     /// Trace `self` for `in_avals` and lower it to textual StableHLO MLIR.
     pub fn lower(&self, in_avals: &[ShapedArray]) -> Result<String, CoreIrError> {
-        let (jaxpr, _consts) = self.trace(in_avals)?;
+        let (jaxpr, consts) = self.trace(in_avals)?;
         let module_name = self.options.module_name.as_deref().unwrap_or("jit_fn");
-        lower_jaxpr_to_stablehlo(module_name, &jaxpr)
+        lower_jaxpr_to_stablehlo_with_consts(module_name, &jaxpr, &consts).map(|(mlir, _)| mlir)
     }
 
     /// Trace, lower, and compile `self` on an explicit [`PjrtClient`].
@@ -639,67 +830,117 @@ impl<F: JaxCallable> JitFn<F> {
             runtime_error("PJRT client exposes no addressable device for jit execution")
         })?;
 
-        let signature: Vec<(Vec<usize>, DType)> = args
-            .iter()
-            .map(|arr| (arr.shape().to_vec(), arr.dtype()))
-            .collect();
-        let key = JitCacheKey {
-            signature,
-            client_ptr: client.as_ptr() as usize,
-            device_ptr: target_device.as_ptr() as usize,
-        };
+        let client_ptr = client.as_ptr() as usize;
+        let device_ptr = target_device.as_ptr() as usize;
 
-        // Ensure executable is compiled and cached.
-        {
+        let entry = {
             let mut state = self.cache.borrow_mut();
             state.sync_generation();
-            if !state.entries.contains_key(&key) {
+            if state
+                .last_key
+                .as_ref()
+                .is_some_and(|k| jit_key_matches(k, client_ptr, device_ptr, args))
+            {
+                let last_key = state.last_key.as_ref().expect("checked last_key");
+                Some(Rc::clone(
+                    state.entries.get(last_key).expect("cached last entry"),
+                ))
+            } else {
+                let signature: Vec<(Vec<usize>, DType)> = args
+                    .iter()
+                    .map(|arr| (arr.shape().to_vec(), arr.dtype()))
+                    .collect();
+                let key = JitCacheKey {
+                    signature,
+                    client_ptr,
+                    device_ptr,
+                };
+                if let Some(existing) = state.entries.get(&key) {
+                    let entry = Rc::clone(existing);
+                    state.last_key = Some(key);
+                    Some(entry)
+                } else {
+                    None
+                }
+            }
+        };
+
+        let entry = match entry {
+            Some(entry) => entry,
+            None => {
+                let signature: Vec<(Vec<usize>, DType)> = args
+                    .iter()
+                    .map(|arr| (arr.shape().to_vec(), arr.dtype()))
+                    .collect();
+                let key = JitCacheKey {
+                    signature,
+                    client_ptr,
+                    device_ptr,
+                };
+                let trace_generation = CACHE_GENERATION.load(Ordering::Acquire);
                 let in_avals: Vec<ShapedArray> = args.iter().map(|a| a.shaped_array()).collect();
                 let (jaxpr, consts) = self.trace(&in_avals)?;
                 let module_name = self.options.module_name.as_deref().unwrap_or("jit_fn");
-                let compiled = match self.options.compile_options {
-                    Some(opts) => jit_compile_jaxpr_with_options(client, module_name, &jaxpr, opts),
-                    None => jit_compile_jaxpr(client, module_name, &jaxpr, &[]),
+                let (mlir_text, remaining_const_indices) =
+                    lower_jaxpr_to_stablehlo_with_consts(module_name, &jaxpr, &consts)?;
+                let executable = match self.options.compile_options {
+                    Some(opts) => compile_stablehlo_with_options(client, &mlir_text, opts),
+                    None => compile_stablehlo(client, &mlir_text, &[]),
                 }
                 .map_err(|e| runtime_error(format!("PJRT compile error: {e}")))?;
+                let output_specs = jaxpr_output_specs(&jaxpr)?;
+                let compiled = JitCompiled {
+                    executable,
+                    output_specs,
+                };
 
-                let mut const_buffers = Vec::with_capacity(consts.len());
-                for c in &consts {
+                let mut const_buffers = Vec::with_capacity(remaining_const_indices.len());
+                for i in remaining_const_indices {
+                    let c = consts.get(i).ok_or_else(|| {
+                        runtime_error(format!("missing const value for index {i}"))
+                    })?;
                     let host = value_to_host_array(c)?;
                     const_buffers.push(device_put(client, target_device, &host)?);
                 }
-                state.entries.insert(
-                    key.clone(),
-                    CachedJitEntry {
-                        compiled,
-                        const_buffers,
-                    },
-                );
+                let entry = Rc::new(CachedJitEntry {
+                    compiled,
+                    const_buffers,
+                });
+                let mut state = self.cache.borrow_mut();
+                state.sync_generation();
+                if state.generation == trace_generation {
+                    state.entries.insert(key.clone(), Rc::clone(&entry));
+                    state.last_key = Some(key);
+                }
+                entry
             }
-        }
+        };
 
-        // Stage any host-backed inputs onto `target_device`.
-        let mut owned_device_args: Vec<Option<Array>> = Vec::with_capacity(args.len());
-        for arg in args {
-            if arg.is_on_device() {
-                owned_device_args.push(None);
-            } else {
-                let host = arg.to_host()?;
-                owned_device_args.push(Some(device_put(client, target_device, &host)?));
-            }
-        }
-
-        let state = self.cache.borrow();
-        let entry = state.entries.get(&key).expect("entry inserted above");
+        // Stage any host-backed inputs onto `target_device` without allocating
+        // when all inputs already reside on device.
+        let mut owned_device_args: Vec<Option<Array>> = Vec::new();
         let mut exec_args: Vec<&Array> =
             Vec::with_capacity(entry.const_buffers.len() + args.len());
-        for c in &entry.const_buffers {
-            exec_args.push(c);
-        }
-        for (orig, staged) in args.iter().zip(owned_device_args.iter()) {
-            match staged {
-                Some(dev_arr) => exec_args.push(dev_arr),
-                None => exec_args.push(orig),
+        exec_args.extend(entry.const_buffers.iter());
+        if args.iter().all(|arg| arg.is_on_device()) {
+            exec_args.extend(args.iter().copied());
+        } else {
+            owned_device_args.reserve(args.len());
+            for arg in args {
+                if arg.is_on_device() {
+                    owned_device_args.push(None);
+                } else if let Some(host) = arg.as_host() {
+                    owned_device_args.push(Some(device_put(client, target_device, host)?));
+                } else {
+                    let host = arg.to_host()?;
+                    owned_device_args.push(Some(device_put(client, target_device, &host)?));
+                }
+            }
+            for (orig, staged) in args.iter().zip(owned_device_args.iter()) {
+                match staged {
+                    Some(dev_arr) => exec_args.push(dev_arr),
+                    None => exec_args.push(orig),
+                }
             }
         }
         entry.compiled.call(&exec_args, Some(target_device))
@@ -763,7 +1004,7 @@ impl<F: JaxCallable> JaxCallable for JitFn<F> {
         let outputs = self.call(&refs)?;
         outputs
             .into_iter()
-            .map(|arr| Ok(Arc::new(arr.to_host()?) as CoreIrValue))
+            .map(|arr| Ok(Arc::new(arr) as CoreIrValue))
             .collect()
     }
 }
@@ -797,7 +1038,10 @@ impl<F: JaxCallable> GradFn<F> {
     }
 
     pub fn call(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
-        let (_val, grads) = eval_value_and_grad(&self.fun, &self.options, args)?;
+        let (_val, aux, mut grads) = eval_value_and_grad_with_aux(&self.fun, &self.options, args)?;
+        if self.options.has_aux {
+            grads.extend(aux);
+        }
         Ok(grads)
     }
 
@@ -847,7 +1091,15 @@ impl<F: JaxCallable> ValueAndGradFn<F> {
         &self,
         args: &[CoreIrValue],
     ) -> Result<(CoreIrValue, Vec<CoreIrValue>), CoreIrError> {
-        eval_value_and_grad(&self.fun, &self.options, args)
+        let (val, _aux, grads) = eval_value_and_grad_with_aux(&self.fun, &self.options, args)?;
+        Ok((val, grads))
+    }
+
+    pub fn call_with_aux(
+        &self,
+        args: &[CoreIrValue],
+    ) -> Result<(CoreIrValue, Vec<CoreIrValue>, Vec<CoreIrValue>), CoreIrError> {
+        eval_value_and_grad_with_aux(&self.fun, &self.options, args)
     }
 
     pub fn call1(&self, x: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
@@ -864,9 +1116,10 @@ impl<F: JaxCallable> ValueAndGradFn<F> {
 
 impl<F: JaxCallable> JaxCallable for ValueAndGradFn<F> {
     fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
-        let (val, grads) = self.call(args)?;
-        let mut out = Vec::with_capacity(1 + grads.len());
+        let (val, aux, grads) = self.call_with_aux(args)?;
+        let mut out = Vec::with_capacity(1 + aux.len() + grads.len());
         out.push(val);
+        out.extend(aux);
         out.extend(grads);
         Ok(out)
     }
@@ -913,6 +1166,10 @@ pub fn jvp<F: JaxCallable>(
                 t_aval.dtype()
             )));
         }
+    }
+
+    if let Some(res) = fun.custom_jvp_override(primals, tangents) {
+        return res;
     }
 
     let (jaxpr, _consts) = trace_to_jaxpr(|args| fun.call_values(args), &in_avals)?;
@@ -1069,12 +1326,15 @@ pub fn vjp<F: JaxCallable>(
     Ok((out_primals, pullback))
 }
 
-fn eval_value_and_grad<F: JaxCallable>(
+fn eval_value_and_grad_with_aux<F: JaxCallable>(
     fun: &F,
     options: &GradOptions,
     args: &[CoreIrValue],
-) -> Result<(CoreIrValue, Vec<CoreIrValue>), CoreIrError> {
+) -> Result<(CoreIrValue, Vec<CoreIrValue>, Vec<CoreIrValue>), CoreIrError> {
     ensure_api_rules();
+    if let Some(res) = fun.custom_vjp_value_and_grad(args, options) {
+        return res;
+    }
     let in_avals: Vec<ShapedArray> = args
         .iter()
         .map(shaped_array_of_value)
@@ -1085,6 +1345,12 @@ fn eval_value_and_grad<F: JaxCallable>(
     let out_avals = jaxpr.out_avals();
     if out_avals.is_empty() {
         return Err(type_error("grad requires a function returning at least one output"));
+    }
+    if options.has_aux && out_avals.len() < 2 {
+        return Err(type_error(format!(
+            "grad with has_aux=True requires fun to return at least 2 outputs (value, aux), got {}",
+            out_avals.len()
+        )));
     }
     if !options.has_aux && out_avals.len() != 1 {
         return Err(type_error(format!(
@@ -1137,6 +1403,11 @@ fn eval_value_and_grad<F: JaxCallable>(
         .map_err(jaxpr_err_to_core)?;
     let (out_primals_slice, residuals_slice) = fwd_out.split_at(out_count);
     let primary_value = Arc::clone(&out_primals_slice[0]);
+    let aux_values = if options.has_aux && out_primals_slice.len() > 1 {
+        out_primals_slice[1..].to_vec()
+    } else {
+        Vec::new()
+    };
     let residuals = residuals_slice.to_vec();
 
     upgrade_jaxpr_vars_for_ct(&lin.tangent_jaxpr);
@@ -1188,7 +1459,7 @@ fn eval_value_and_grad<F: JaxCallable>(
         .iter()
         .map(|idx| Arc::clone(&grad_by_idx[idx]))
         .collect();
-    Ok((primary_value, ordered_grads))
+    Ok((primary_value, aux_values, ordered_grads))
 }
 
 // ---------------------------------------------------------------------------
@@ -1263,7 +1534,7 @@ impl<F: JaxCallable> VmapFn<F> {
         let out_count = jaxpr.out_avals().len();
 
         let out_dests: Vec<OutAxisDest> = if self.options.out_axes.is_empty() {
-            vec![OutAxisDest::ZeroIfMapped; out_count]
+            vec![OutAxisDest::Axis(0); out_count]
         } else if self.options.out_axes.len() == out_count {
             let mut dests = Vec::with_capacity(out_count);
             for (out_aval, &spec) in jaxpr.out_avals().iter().zip(self.options.out_axes.iter()) {
@@ -1297,6 +1568,7 @@ impl<F: JaxCallable> VmapFn<F> {
             .expect("batched jaxpr consts lock")
             .clone();
         let mut eval_bridge = ApiJaxprEvalBridge;
+        let _trace_guard = push_active_dynamic_trace(find_active_dynamic_trace(args));
         core::eval_jaxpr(&batched_jaxpr, &batched_consts, args, false, &mut eval_bridge)
             .map_err(jaxpr_err_to_core)
     }
@@ -1730,6 +2002,11 @@ fn run_backward_pass(
     cts_in: &[CoreIrValue],
     provider: &dyn AdProvider,
 ) -> Result<(Vec<CoreIrValue>, IndexMap<String, CoreIrValue>), CoreIrError> {
+    let active_trace = find_active_dynamic_trace(primals_in)
+        .or_else(|| find_active_dynamic_trace(cts_in))
+        .or_else(|| find_active_dynamic_trace(consts));
+    let _trace_guard = push_active_dynamic_trace(active_trace);
+
     let mut wrapped_primals = Vec::with_capacity(primals_in.len());
     let mut is_accum = Vec::with_capacity(primals_in.len());
     for x in primals_in {
@@ -1827,10 +2104,24 @@ impl JaxprEvalProvider for ApiJaxprEvalBridge {
                 .and_then(|v| v.downcast_ref::<Jaxpr>().cloned())
                 .ok_or_else(|| type_error("remat requires a jaxpr parameter"))?;
             let sub_consts = sub.consts().read().expect("sub jaxpr consts lock").clone();
+            let _sub_guard = push_active_dynamic_trace(find_active_dynamic_trace(args));
             let outs = core::eval_jaxpr(&sub, &sub_consts, args, false, self)
                 .map_err(jaxpr_err_to_core)?;
             return Ok(EvalOutput::Multiple(outs));
         }
+        if let Some(staged) = try_stage_host_broadcast(&prim, args, &bind_params)? {
+            return Ok(if prim.multiple_results() {
+                EvalOutput::Multiple(staged)
+            } else {
+                EvalOutput::Single(
+                    staged
+                        .into_iter()
+                        .next()
+                        .ok_or_else(|| runtime_error("single-result primitive returned no output"))?,
+                )
+            });
+        }
+        let _clear_guard = push_active_dynamic_trace(None);
         let mut outs = eval_primitive_host(&prim, args, bind_params)?;
         if prim.multiple_results() {
             Ok(EvalOutput::Multiple(outs))
@@ -1841,6 +2132,71 @@ impl JaxprEvalProvider for ApiJaxprEvalBridge {
             ))
         }
     }
+}
+
+thread_local! {
+    static ACTIVE_BACKWARD_DYNAMIC_TRACE: RefCell<Option<TraceRef<DynamicJaxprTrace>>> =
+        const { RefCell::new(None) };
+}
+
+struct BackwardTraceGuard(Option<TraceRef<DynamicJaxprTrace>>);
+impl Drop for BackwardTraceGuard {
+    fn drop(&mut self) {
+        let prev = self.0.take();
+        ACTIVE_BACKWARD_DYNAMIC_TRACE.with(|slot| *slot.borrow_mut() = prev);
+    }
+}
+
+fn push_active_dynamic_trace(trace: Option<TraceRef<DynamicJaxprTrace>>) -> BackwardTraceGuard {
+    let prev = ACTIVE_BACKWARD_DYNAMIC_TRACE.with(|slot| {
+        let mut slot = slot.borrow_mut();
+        let prev = slot.clone();
+        *slot = trace;
+        prev
+    });
+    BackwardTraceGuard(prev)
+}
+
+fn active_backward_dynamic_trace() -> Option<TraceRef<DynamicJaxprTrace>> {
+    ACTIVE_BACKWARD_DYNAMIC_TRACE.with(|slot| slot.borrow().clone())
+}
+
+fn try_stage_host_broadcast(
+    primitive: &PrimitiveRef,
+    args: &[CoreIrValue],
+    params: &JaxprParams,
+) -> Result<Option<Vec<CoreIrValue>>, CoreIrError> {
+    if primitive.name().as_deref().ok() != Some("broadcast_in_dim") || args.len() != 1 {
+        return Ok(None);
+    }
+    if args[0].downcast_ref::<HostArray>().is_none() && args[0].downcast_ref::<Array>().is_none() {
+        return Ok(None);
+    }
+    let Some(trace) = active_backward_dynamic_trace() else {
+        return Ok(None);
+    };
+    let Some(prim) = primitive.as_primitive() else {
+        return Ok(None);
+    };
+    let inputs = vec![partial_eval::DynamicJaxprValue::Known(Arc::clone(&args[0]))];
+    let out = match partial_eval::dynamic_default_process_primitive(
+        &trace,
+        &prim,
+        inputs,
+        params.clone(),
+        None,
+        &HostPartialEvalValueProvider,
+        &HostPartialEvalRuntime,
+    )? {
+        partial_eval::DynamicPrimitiveEvalOutput::Single(tracer) => {
+            vec![Arc::new(tracer) as CoreIrValue]
+        }
+        partial_eval::DynamicPrimitiveEvalOutput::Multiple(tracers) => tracers
+            .into_iter()
+            .map(|t| Arc::new(t) as CoreIrValue)
+            .collect(),
+    };
+    Ok(Some(out))
 }
 
 struct ApiAdProvider;
@@ -1923,11 +2279,22 @@ impl AdProvider for ApiAdProvider {
                 .and_then(|v| v.downcast_ref::<Jaxpr>().cloned())
                 .ok_or_else(|| type_error("remat requires a jaxpr parameter"))?;
             let sub_consts = sub.consts().read().expect("sub jaxpr consts lock").clone();
+            let _sub_guard = push_active_dynamic_trace(find_active_dynamic_trace(args));
             let mut bridge = ApiJaxprEvalBridge;
             let outs = core::eval_jaxpr(&sub, &sub_consts, args, false, &mut bridge)
                 .map_err(jaxpr_err_to_core)?;
             return Ok(Arc::new(JaxprTuple::new(outs)) as CoreIrValue);
         }
+        if let Some(mut staged) = try_stage_host_broadcast(primitive, args, params)? {
+            return if primitive.multiple_results() {
+                Ok(Arc::new(JaxprTuple::new(staged)) as CoreIrValue)
+            } else {
+                Ok(staged
+                    .pop()
+                    .ok_or_else(|| runtime_error("single-result primitive returned no output"))?)
+            };
+        }
+        let _clear_guard = push_active_dynamic_trace(None);
         let mut out = eval_primitive_host(primitive, args, params.clone())?;
         if primitive.multiple_results() {
             Ok(Arc::new(JaxprTuple::new(out)) as CoreIrValue)
@@ -2153,6 +2520,7 @@ fn ensure_api_rules() {
             Ok(out.pop().expect("add returns 1 output"))
         });
         ad_util::register_raw_jaxval_adder(TypeId::of::<HostArray>(), Arc::clone(&adder));
+        ad_util::register_raw_jaxval_adder(TypeId::of::<Array>(), Arc::clone(&adder));
         ad_util::register_raw_jaxval_adder(TypeId::of::<DynamicJaxprTracer>(), adder);
 
         register_standard_ad_rules();
@@ -2191,14 +2559,16 @@ fn register_standard_ad_rules() {
         }),
     );
 
-    // Bilinear: mul
+    // Bilinear: mul (conjugate non-cotangent operand for complex reverse-mode AD)
     ad::defbilinear(
         &lax::mul_p().as_primitive().expect("mul"),
         Arc::new(|ct, _x, y, _params, provider| {
-            provider.eval_primitive(lax::mul_p(), &[ct, Arc::clone(y)], &JaxprParams::default())
+            let y_c = maybe_conj(Arc::clone(y), provider)?;
+            provider.eval_primitive(lax::mul_p(), &[ct, y_c], &JaxprParams::default())
         }),
         Arc::new(|ct, x, _y, _params, provider| {
-            provider.eval_primitive(lax::mul_p(), &[Arc::clone(x), ct], &JaxprParams::default())
+            let x_c = maybe_conj(Arc::clone(x), provider)?;
+            provider.eval_primitive(lax::mul_p(), &[x_c, ct], &JaxprParams::default())
         }),
     );
 
@@ -2432,23 +2802,314 @@ fn register_standard_ad_rules() {
     ad::defjvp(
         &lax::abs_p().as_primitive().expect("abs"),
         vec![Some(Arc::new(|parent, g, primals, _params, provider| {
-            let s = ad::bind_primitive_with_parent(
+            // Upstream lax._abs_jvp (real): select_n(x >= 0, -g, g) so d|0| = +1.
+            let zero = scalar_like_value(parent, &primals[0], 0.0, provider)?;
+            let ge = ad::bind_primitive_with_parent(
                 parent,
-                lax::sign_p(),
-                &[Arc::clone(&primals[0])],
+                lax::ge_p(),
+                &[Arc::clone(&primals[0]), zero],
+                &JaxprParams::default(),
+                provider,
+            )?;
+            let neg_g = ad::bind_primitive_with_parent(
+                parent,
+                lax::neg_p(),
+                std::slice::from_ref(&g),
                 &JaxprParams::default(),
                 provider,
             )?;
             ad::bind_primitive_with_parent(
                 parent,
-                lax::mul_p(),
-                &[g, s],
+                lax::select_p(),
+                &[ge, neg_g, g],
+                &JaxprParams::default(),
+                provider,
+            )
+        }))],
+    );
+    ad::defjvp(
+        &lax::relu_p().as_primitive().expect("relu"),
+        vec![Some(Arc::new(|parent, g, primals, _params, provider| {
+            // Upstream `jax/_src/nn/functions.py:105`: select(x > 0, g, 0).
+            let zero = scalar_like_value(parent, &primals[0], 0.0, provider)?;
+            let gt = ad::bind_primitive_with_parent(
+                parent,
+                lax::gt_p(),
+                &[Arc::clone(&primals[0]), Arc::clone(&zero)],
+                &JaxprParams::default(),
+                provider,
+            )?;
+            let zero_g = scalar_like_value(parent, &g, 0.0, provider)?;
+            let g_shape = shaped_usize_dims(&aval_to_shaped(&ad::typeof_core(provider, &g)?)?)?;
+            let zero_g = if g_shape.is_empty() {
+                zero_g
+            } else {
+                let b_params = make_params(vec![
+                    ("shape", usizes_param(&g_shape)),
+                    ("broadcast_dimensions", usizes_param(&[])),
+                ]);
+                ad::bind_primitive_with_parent(
+                    parent,
+                    lax::broadcast_in_dim_p(),
+                    &[zero_g],
+                    &b_params,
+                    provider,
+                )?
+            };
+            ad::bind_primitive_with_parent(
+                parent,
+                lax::select_p(),
+                &[gt, zero_g, g],
                 &JaxprParams::default(),
                 provider,
             )
         }))],
     );
     ad::defjvp_zero(&lax::sign_p().as_primitive().expect("sign"));
+
+    // Non-differentiable comparison and bitwise primitives
+    for prim in [
+        lax::eq_p(),
+        lax::ne_p(),
+        lax::lt_p(),
+        lax::le_p(),
+        lax::gt_p(),
+        lax::ge_p(),
+        lax::and_p(),
+        lax::or_p(),
+        lax::xor_p(),
+    ] {
+        ad::defjvp_zero(&prim.as_primitive().expect("cmp/bitwise prim"));
+    }
+
+    // max / min JVP matching upstream `jax/_src/lax/lax.py:6259-6270,12038-12045`
+    // (`_balanced_cmp`: 1.0 if a > b, 0.5 if a == b, 0.0 if a < b or NaN).
+    for (prim, is_max) in [(lax::max_p(), true), (lax::min_p(), false)] {
+        ad::register_jvp(
+            &prim.as_primitive().expect("max/min prim"),
+            Arc::new(move |parent, primals, tangents, _params, provider| {
+                let x = &primals[0];
+                let y = &primals[1];
+                let dx = &tangents[0];
+                let dy = &tangents[1];
+                let op = if is_max { lax::max_p() } else { lax::min_p() };
+                let out = ad::bind_primitive_with_parent(
+                    parent,
+                    op,
+                    &[Arc::clone(x), Arc::clone(y)],
+                    &JaxprParams::default(),
+                    provider,
+                )?;
+                if ad::is_zero(dx) && ad::is_zero(dy) {
+                    let zero = ad::p2tz_core(&out, provider)?;
+                    return Ok((out, zero));
+                }
+                let balanced_cmp = |a: &CoreIrValue, b: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+                    let gt_mask = ad::bind_primitive_with_parent(
+                        parent,
+                        lax::gt_p(),
+                        &[Arc::clone(a), Arc::clone(b)],
+                        &JaxprParams::default(),
+                        provider,
+                    )?;
+                    let eq_mask = ad::bind_primitive_with_parent(
+                        parent,
+                        lax::eq_p(),
+                        &[Arc::clone(a), Arc::clone(b)],
+                        &JaxprParams::default(),
+                        provider,
+                    )?;
+                    let zero = scalar_like_value(parent, a, 0.0, provider)?;
+                    let half = scalar_like_value(parent, a, 0.5, provider)?;
+                    let one = scalar_like_value(parent, a, 1.0, provider)?;
+                    let eq_branch = ad::bind_primitive_with_parent(
+                        parent,
+                        lax::select_p(),
+                        &[eq_mask, zero, half],
+                        &JaxprParams::default(),
+                        provider,
+                    )?;
+                    ad::bind_primitive_with_parent(
+                        parent,
+                        lax::select_p(),
+                        &[gt_mask, eq_branch, one],
+                        &JaxprParams::default(),
+                        provider,
+                    )
+                };
+                let lhs_term = if ad::is_zero(dx) {
+                    None
+                } else {
+                    let w = if is_max {
+                        balanced_cmp(x, y)?
+                    } else {
+                        balanced_cmp(y, x)?
+                    };
+                    Some(ad::bind_primitive_with_parent(
+                        parent,
+                        lax::mul_p(),
+                        &[Arc::clone(dx), w],
+                        &JaxprParams::default(),
+                        provider,
+                    )?)
+                };
+                let rhs_term = if ad::is_zero(dy) {
+                    None
+                } else {
+                    let w = if is_max {
+                        balanced_cmp(y, x)?
+                    } else {
+                        balanced_cmp(x, y)?
+                    };
+                    Some(ad::bind_primitive_with_parent(
+                        parent,
+                        lax::mul_p(),
+                        &[Arc::clone(dy), w],
+                        &JaxprParams::default(),
+                        provider,
+                    )?)
+                };
+                let tangent = match (lhs_term, rhs_term) {
+                    (Some(l), Some(r)) => ad::bind_primitive_with_parent(
+                        parent,
+                        lax::add_p(),
+                        &[l, r],
+                        &JaxprParams::default(),
+                        provider,
+                    )?,
+                    (Some(l), None) => l,
+                    (None, Some(r)) => r,
+                    (None, None) => unreachable!(),
+                };
+                Ok((out, tangent))
+            }),
+        );
+    }
+
+    // select_n JVP + transpose (2-case bool selector)
+    let select_prim = lax::select_p().as_primitive().expect("select_n");
+    ad::register_jvp(
+        &select_prim,
+        Arc::new(|parent, primals, tangents, _params, provider| {
+            let out = ad::bind_primitive_with_parent(
+                parent,
+                lax::select_p(),
+                primals,
+                &JaxprParams::default(),
+                provider,
+            )?;
+            if primals.len() != 3 || (ad::is_zero(&tangents[1]) && ad::is_zero(&tangents[2])) {
+                let zero = ad::p2tz_core(&out, provider)?;
+                return Ok((out, zero));
+            }
+            let df = if ad::is_zero(&tangents[1]) {
+                ad::instantiate_zeros(Arc::clone(&tangents[1]), provider)?
+            } else {
+                Arc::clone(&tangents[1])
+            };
+            let dt = if ad::is_zero(&tangents[2]) {
+                ad::instantiate_zeros(Arc::clone(&tangents[2]), provider)?
+            } else {
+                Arc::clone(&tangents[2])
+            };
+            let tangent = ad::bind_primitive_with_parent(
+                parent,
+                lax::select_p(),
+                &[Arc::clone(&primals[0]), df, dt],
+                &JaxprParams::default(),
+                provider,
+            )?;
+            Ok((out, tangent))
+        }),
+    );
+    ad::register_transpose(
+        &select_prim,
+        Arc::new(|ct, primals, _params, provider| {
+            if primals.len() != 3 || ad::is_undefined_primal(&primals[0]) {
+                return Err(type_error("select_n transpose expects 2-case bool selector with concrete predicate"));
+            }
+            if ad::is_zero(&ct) {
+                return Ok(vec![None; primals.len()]);
+            }
+            let zero = scalar_like_value(None, &ct, 0.0, provider)?;
+            let ct_false = if ad::is_undefined_primal(&primals[1]) {
+                Some(provider.eval_primitive(
+                    lax::select_p(),
+                    &[Arc::clone(&primals[0]), Arc::clone(&ct), Arc::clone(&zero)],
+                    &JaxprParams::default(),
+                )?)
+            } else {
+                None
+            };
+            let ct_true = if ad::is_undefined_primal(&primals[2]) {
+                Some(provider.eval_primitive(
+                    lax::select_p(),
+                    &[Arc::clone(&primals[0]), zero, ct],
+                    &JaxprParams::default(),
+                )?)
+            } else {
+                None
+            };
+            Ok(vec![None, ct_false, ct_true])
+        }),
+    );
+
+    // clamp(min, x, max) JVP
+    ad::register_jvp(
+        &lax::clamp_p().as_primitive().expect("clamp"),
+        Arc::new(|parent, primals, tangents, _params, provider| {
+            let (lo, x, hi) = (&primals[0], &primals[1], &primals[2]);
+            let (dlo, dx, dhi) = (&tangents[0], &tangents[1], &tangents[2]);
+            let out = ad::bind_primitive_with_parent(
+                parent,
+                lax::clamp_p(),
+                primals,
+                &JaxprParams::default(),
+                provider,
+            )?;
+            if ad::is_zero(dlo) && ad::is_zero(dx) && ad::is_zero(dhi) {
+                let zero = ad::p2tz_core(&out, provider)?;
+                return Ok((out, zero));
+            }
+            let zero = scalar_like_value(parent, &out, 0.0, provider)?;
+            let mut acc: Option<CoreIrValue> = None;
+            let mut add_term = |term: CoreIrValue| -> Result<(), CoreIrError> {
+                acc = Some(match acc.take() {
+                    None => term,
+                    Some(prev) => ad::bind_primitive_with_parent(
+                        parent,
+                        lax::add_p(),
+                        &[prev, term],
+                        &JaxprParams::default(),
+                        provider,
+                    )?,
+                });
+                Ok(())
+            };
+            // Upstream `jax/_src/lax/lax.py:8724-8732`: strict inequalities on operand,
+            // and `gt(lo, x) & lt(lo, hi)` on min (so min >= max selects max).
+            if !ad::is_zero(dx) {
+                let gt_lo = ad::bind_primitive_with_parent(parent, lax::gt_p(), &[Arc::clone(x), Arc::clone(lo)], &JaxprParams::default(), provider)?;
+                let lt_hi = ad::bind_primitive_with_parent(parent, lax::lt_p(), &[Arc::clone(x), Arc::clone(hi)], &JaxprParams::default(), provider)?;
+                let in_range = ad::bind_primitive_with_parent(parent, lax::and_p(), &[gt_lo, lt_hi], &JaxprParams::default(), provider)?;
+                let t = ad::bind_primitive_with_parent(parent, lax::select_p(), &[in_range, Arc::clone(&zero), Arc::clone(dx)], &JaxprParams::default(), provider)?;
+                add_term(t)?;
+            }
+            if !ad::is_zero(dlo) {
+                let gt_x = ad::bind_primitive_with_parent(parent, lax::gt_p(), &[Arc::clone(lo), Arc::clone(x)], &JaxprParams::default(), provider)?;
+                let lt_hi = ad::bind_primitive_with_parent(parent, lax::lt_p(), &[Arc::clone(lo), Arc::clone(hi)], &JaxprParams::default(), provider)?;
+                let use_lo = ad::bind_primitive_with_parent(parent, lax::and_p(), &[gt_x, lt_hi], &JaxprParams::default(), provider)?;
+                let t = ad::bind_primitive_with_parent(parent, lax::select_p(), &[use_lo, Arc::clone(&zero), Arc::clone(dlo)], &JaxprParams::default(), provider)?;
+                add_term(t)?;
+            }
+            if !ad::is_zero(dhi) {
+                let gt_hi = ad::bind_primitive_with_parent(parent, lax::gt_p(), &[Arc::clone(x), Arc::clone(hi)], &JaxprParams::default(), provider)?;
+                let t = ad::bind_primitive_with_parent(parent, lax::select_p(), &[gt_hi, zero, Arc::clone(dhi)], &JaxprParams::default(), provider)?;
+                add_term(t)?;
+            }
+            Ok((out, acc.expect("at least one nonzero tangent")))
+        }),
+    );
 
     // Power: pow
     ad::register_jvp(
@@ -2468,7 +3129,24 @@ fn register_standard_ad_rules() {
             let t_x = if ad::is_zero(dx) {
                 None
             } else {
+                // Upstream `jax/_src/lax/lax.py:5758-5762` (`_pow_jvp_lhs`):
+                // select(y == 0, 0, replace_zero(y) * x^(y - 1)) so d(0^0)/dx = 0.
+                let zero = scalar_like_value(parent, y, 0.0, provider)?;
                 let one = scalar_like_value(parent, y, 1.0, provider)?;
+                let is_zero_y = ad::bind_primitive_with_parent(
+                    parent,
+                    lax::eq_p(),
+                    &[Arc::clone(y), Arc::clone(&zero)],
+                    &JaxprParams::default(),
+                    provider,
+                )?;
+                let y_safe = ad::bind_primitive_with_parent(
+                    parent,
+                    lax::select_p(),
+                    &[Arc::clone(&is_zero_y), Arc::clone(y), Arc::clone(&one)],
+                    &JaxprParams::default(),
+                    provider,
+                )?;
                 let ym1 = ad::bind_primitive_with_parent(
                     parent,
                     lax::sub_p(),
@@ -2483,10 +3161,17 @@ fn register_standard_ad_rules() {
                     &JaxprParams::default(),
                     provider,
                 )?;
-                let coeff = ad::bind_primitive_with_parent(
+                let raw_coeff = ad::bind_primitive_with_parent(
                     parent,
                     lax::mul_p(),
-                    &[Arc::clone(y), x_ym1],
+                    &[y_safe, x_ym1],
+                    &JaxprParams::default(),
+                    provider,
+                )?;
+                let coeff = ad::bind_primitive_with_parent(
+                    parent,
+                    lax::select_p(),
+                    &[is_zero_y, raw_coeff, zero],
                     &JaxprParams::default(),
                     provider,
                 )?;
@@ -2501,10 +3186,28 @@ fn register_standard_ad_rules() {
             let t_y = if ad::is_zero(dy) {
                 None
             } else {
+                // Upstream lax._pow_jvp_rhs: replace x == 0 with 1 before log so
+                // d(0^y)/dy = 0 * log(1) = 0 instead of 0 * (-inf) = NaN.
+                let zero = scalar_like_value(parent, x, 0.0, provider)?;
+                let one = scalar_like_value(parent, x, 1.0, provider)?;
+                let is_zero_x = ad::bind_primitive_with_parent(
+                    parent,
+                    lax::eq_p(),
+                    &[Arc::clone(x), zero],
+                    &JaxprParams::default(),
+                    provider,
+                )?;
+                let x_safe = ad::bind_primitive_with_parent(
+                    parent,
+                    lax::select_p(),
+                    &[is_zero_x, Arc::clone(x), one],
+                    &JaxprParams::default(),
+                    provider,
+                )?;
                 let log_x = ad::bind_primitive_with_parent(
                     parent,
                     lax::log_p(),
-                    &[Arc::clone(x)],
+                    &[x_safe],
                     &JaxprParams::default(),
                     provider,
                 )?;
@@ -2759,6 +3462,7 @@ fn dot_general_transpose_side(
         (b_len..b_len + other_free.len()).collect()
     };
     let ct_batch: Vec<usize> = (0..b_len).collect();
+    let other_conj = maybe_conj(Arc::clone(other), provider)?;
     let raw = if ct_other_free.is_empty() && other_free.is_empty() && ct_batch.is_empty() && target_free.is_empty() {
         // Scalar cotangent times `other` (e.g. transpose of 1-D inner product).
         let ct_bcast = if other_shape.is_empty() {
@@ -2772,7 +3476,7 @@ fn dot_general_transpose_side(
         };
         provider.eval_primitive(
             lax::mul_p(),
-            &[ct_bcast, Arc::clone(other)],
+            &[ct_bcast, other_conj],
             &JaxprParams::default(),
         )?
     } else {
@@ -2781,7 +3485,7 @@ fn dot_general_transpose_side(
         let dot_params = make_params(vec![("dimension_numbers", dot_dims_param(&new_dims))]);
         provider.eval_primitive(
             lax::dot_general_p(),
-            &[ct, Arc::clone(other)],
+            &[ct, other_conj],
             &dot_params,
         )?
     };
@@ -2869,7 +3573,36 @@ fn align_batched_operand(
 /// explicit `lax::broadcast_in_dim_p` so both operands always share identical
 /// shapes in the resulting Jaxpr and StableHLO MLIR (never relying on implicit
 /// size-1 or 0-D scalar broadcasting).
-fn register_explicit_broadcast_batcher(prim: &core::Primitive) {
+fn align_unmapped_host_or_batch(
+    parent: Option<&CoreIrValue>,
+    val: CoreIrValue,
+    mapped: bool,
+    cur_shape: &[usize],
+    target_shape: &[usize],
+    allow_implicit_host_broadcast: bool,
+    provider: &dyn BatchProvider,
+) -> Result<CoreIrValue, CoreIrError> {
+    if allow_implicit_host_broadcast
+        && !mapped
+        && let Some(host) = val.downcast_ref::<HostArray>()
+    {
+        if cur_shape.is_empty() || cur_shape.len() == target_shape.len() {
+            return Ok(val);
+        }
+        let mut padded = vec![1isize; target_shape.len() - cur_shape.len()];
+        padded.extend(cur_shape.iter().map(|&d| d as isize));
+        let reshaped = host
+            .reshape(&padded)
+            .map_err(|e| value_error(e.to_string()))?;
+        return Ok(Arc::new(reshaped) as CoreIrValue);
+    }
+    align_batched_operand(parent, val, mapped, cur_shape, target_shape, provider)
+}
+
+fn register_explicit_broadcast_batcher(
+    prim: &core::Primitive,
+    allow_implicit_host_broadcast: bool,
+) {
     let prim_ref = PrimitiveRef::from(prim);
     batching::register_fancy_batcher(
         prim,
@@ -2889,8 +3622,24 @@ fn register_explicit_broadcast_batcher(prim: &core::Primitive) {
                 } else {
                     let target = broadcast_unbatched_shapes(&sx, &sy)?;
                     (
-                        align_batched_operand(parent, Arc::clone(&args[0]), false, &sx, &target, provider)?,
-                        align_batched_operand(parent, Arc::clone(&args[1]), false, &sy, &target, provider)?,
+                        align_unmapped_host_or_batch(
+                            parent,
+                            Arc::clone(&args[0]),
+                            false,
+                            &sx,
+                            &target,
+                            allow_implicit_host_broadcast,
+                            provider,
+                        )?,
+                        align_unmapped_host_or_batch(
+                            parent,
+                            Arc::clone(&args[1]),
+                            false,
+                            &sy,
+                            &target,
+                            allow_implicit_host_broadcast,
+                            provider,
+                        )?,
                     )
                 };
                 let out = batching::bind_batch_primitive_with_parent(
@@ -2920,8 +3669,24 @@ fn register_explicit_broadcast_batcher(prim: &core::Primitive) {
             target.push(axis_data.size);
             target.extend(target_unbatched);
 
-            let x_aligned = align_batched_operand(parent, x, x_mapped, &sx, &target, provider)?;
-            let y_aligned = align_batched_operand(parent, y, y_mapped, &sy, &target, provider)?;
+            let x_aligned = align_unmapped_host_or_batch(
+                parent,
+                x,
+                x_mapped,
+                &sx,
+                &target,
+                allow_implicit_host_broadcast,
+                provider,
+            )?;
+            let y_aligned = align_unmapped_host_or_batch(
+                parent,
+                y,
+                y_mapped,
+                &sy,
+                &target,
+                allow_implicit_host_broadcast,
+                provider,
+            )?;
             let out = batching::bind_batch_primitive_with_parent(
                 parent,
                 &prim_ref,
@@ -2935,9 +3700,10 @@ fn register_explicit_broadcast_batcher(prim: &core::Primitive) {
 }
 
 fn register_standard_batching_rules() {
-    register_explicit_broadcast_batcher(ad_util::add_jaxvals_p());
+    register_explicit_broadcast_batcher(ad_util::add_jaxvals_p(), false);
 
-    // Broadcasting binary primitives (explicitly aligned for StableHLO MLIR)
+    // Broadcasting binary primitives (keep concrete unmapped HostArrays compact
+    // so StableHLO lowering emits broadcast_in_dim instead of materializing on host)
     for prim in [
         lax::add_p(),
         lax::sub_p(),
@@ -2946,14 +3712,26 @@ fn register_standard_batching_rules() {
         lax::pow_p(),
         lax::max_p(),
         lax::min_p(),
+        lax::eq_p(),
+        lax::ne_p(),
+        lax::lt_p(),
+        lax::le_p(),
+        lax::gt_p(),
+        lax::ge_p(),
+        lax::and_p(),
+        lax::or_p(),
+        lax::xor_p(),
+        lax::atan2_p(),
+        lax::rem_p(),
     ] {
-        register_explicit_broadcast_batcher(&prim.as_primitive().expect("binary prim"));
+        register_explicit_broadcast_batcher(&prim.as_primitive().expect("binary prim"), true);
     }
 
     // Vectorized unary primitives
     for prim in [
         lax::neg_p(),
         lax::abs_p(),
+        lax::relu_p(),
         lax::sign_p(),
         lax::exp_p(),
         lax::log_p(),
@@ -2966,37 +3744,181 @@ fn register_standard_batching_rules() {
         batching::defvectorized(&prim.as_primitive().expect("unary prim"));
     }
 
-    // reduce_sum batching
-    batching::register_primitive_batcher(
-        &lax::reduce_sum_p().as_primitive().expect("reduce_sum"),
-        Arc::new(|parent, vals, dims, params, provider| {
-            let x = &vals[0];
-            let BatchDim::Axis(bdim) = dims[0] else {
+    // reduce_sum / reduce_max / reduce_min / reduce_prod batching
+    for prim in [
+        lax::reduce_sum_p(),
+        lax::reduce_max_p(),
+        lax::reduce_min_p(),
+        lax::reduce_prod_p(),
+    ] {
+        let prim_ref = prim.clone();
+        batching::register_primitive_batcher(
+            &prim.as_primitive().expect("reduce prim"),
+            Arc::new(move |parent, vals, dims, params, provider| {
+                let x = &vals[0];
+                let BatchDim::Axis(bdim) = dims[0] else {
+                    let out = batching::bind_batch_primitive_with_parent(
+                        parent,
+                        &prim_ref,
+                        vals,
+                        params,
+                        provider,
+                    )?;
+                    return Ok((out, vec![BatchDim::NotMapped]));
+                };
+                let axes = read_usize_tuple_param(params, "axes")?;
+                let shifted: Vec<usize> = axes
+                    .iter()
+                    .map(|&a| if a >= bdim { a + 1 } else { a })
+                    .collect();
+                let before = axes.iter().filter(|&&a| a < bdim).count();
+                let out_bdim = bdim - before;
+                let new_params = make_params(vec![("axes", usizes_param(&shifted))]);
                 let out = batching::bind_batch_primitive_with_parent(
                     parent,
-                    lax::reduce_sum_p(),
-                    vals,
-                    params,
+                    &prim_ref,
+                    &[Arc::clone(x)],
+                    &new_params,
                     provider,
                 )?;
+                Ok((out, vec![BatchDim::Axis(out_bdim)]))
+            }),
+        );
+    }
+
+    // select_n batching
+    batching::register_primitive_batcher(
+        &lax::select_p().as_primitive().expect("select_n"),
+        Arc::new(|parent, vals, dims, params, provider| {
+            if dims.iter().all(BatchDim::is_not_mapped) {
+                let out = batching::bind_batch_primitive_with_parent(parent, lax::select_p(), vals, params, provider)?;
+                return Ok((out, vec![BatchDim::NotMapped]));
+            }
+            let mut moved = Vec::with_capacity(vals.len());
+            let mut batch_size = None;
+            for (v, d) in vals.iter().zip(dims.iter()) {
+                if let BatchDim::Axis(ax) = *d {
+                    let vf = batching::bdim_at_front(parent, Arc::clone(v), &BatchDim::Axis(ax), 0, None, provider)?;
+                    batch_size.get_or_insert(provider.shape(&vf)?[0]);
+                    moved.push((vf, true));
+                } else {
+                    moved.push((Arc::clone(v), false));
+                }
+            }
+            let b = batch_size.expect("at least one mapped operand");
+            let mut target_unbatched = Vec::new();
+            for (v, mapped) in &moved {
+                let s = provider.shape(v)?;
+                let u = if *mapped { &s[1..] } else { &s[..] };
+                target_unbatched = broadcast_unbatched_shapes(&target_unbatched, u)?;
+            }
+            let mut target = Vec::with_capacity(1 + target_unbatched.len());
+            target.push(b);
+            target.extend(target_unbatched);
+            let mut aligned = Vec::with_capacity(moved.len());
+            for (v, mapped) in moved {
+                let s = provider.shape(&v)?;
+                aligned.push(align_batched_operand(parent, v, mapped, &s, &target, provider)?);
+            }
+            let out = batching::bind_batch_primitive_with_parent(parent, lax::select_p(), &aligned, params, provider)?;
+            Ok((out, vec![BatchDim::Axis(0)]))
+        }),
+    );
+
+    // clamp batching
+    batching::register_primitive_batcher(
+        &lax::clamp_p().as_primitive().expect("clamp"),
+        Arc::new(|parent, vals, dims, params, provider| {
+            if dims.iter().all(BatchDim::is_not_mapped) {
+                let out = batching::bind_batch_primitive_with_parent(parent, lax::clamp_p(), vals, params, provider)?;
+                return Ok((out, vec![BatchDim::NotMapped]));
+            }
+            let mut moved = Vec::with_capacity(vals.len());
+            let mut batch_size = None;
+            for (v, d) in vals.iter().zip(dims.iter()) {
+                if let BatchDim::Axis(ax) = *d {
+                    let vf = batching::bdim_at_front(parent, Arc::clone(v), &BatchDim::Axis(ax), 0, None, provider)?;
+                    batch_size.get_or_insert(provider.shape(&vf)?[0]);
+                    moved.push((vf, true));
+                } else {
+                    moved.push((Arc::clone(v), false));
+                }
+            }
+            let b = batch_size.expect("at least one mapped operand");
+            let mut target_unbatched = Vec::new();
+            for (v, mapped) in &moved {
+                let s = provider.shape(v)?;
+                let u = if *mapped { &s[1..] } else { &s[..] };
+                target_unbatched = broadcast_unbatched_shapes(&target_unbatched, u)?;
+            }
+            let mut target = Vec::with_capacity(1 + target_unbatched.len());
+            target.push(b);
+            target.extend(target_unbatched);
+            let mut aligned = Vec::with_capacity(moved.len());
+            for (v, mapped) in moved {
+                let s = provider.shape(&v)?;
+                aligned.push(align_batched_operand(parent, v, mapped, &s, &target, provider)?);
+            }
+            let out = batching::bind_batch_primitive_with_parent(parent, lax::clamp_p(), &aligned, params, provider)?;
+            Ok((out, vec![BatchDim::Axis(0)]))
+        }),
+    );
+
+    // concatenate batching
+    batching::register_primitive_batcher(
+        &lax::concatenate_p().as_primitive().expect("concatenate"),
+        Arc::new(|parent, vals, dims, params, provider| {
+            if dims.iter().all(BatchDim::is_not_mapped) {
+                let out = batching::bind_batch_primitive_with_parent(parent, lax::concatenate_p(), vals, params, provider)?;
+                return Ok((out, vec![BatchDim::NotMapped]));
+            }
+            let mut moved = Vec::with_capacity(vals.len());
+            let mut batch_size = None;
+            for (v, d) in vals.iter().zip(dims.iter()) {
+                if let BatchDim::Axis(ax) = *d {
+                    let vf = batching::bdim_at_front(parent, Arc::clone(v), &BatchDim::Axis(ax), 0, None, provider)?;
+                    batch_size.get_or_insert(provider.shape(&vf)?[0]);
+                    moved.push((vf, true));
+                } else {
+                    moved.push((Arc::clone(v), false));
+                }
+            }
+            let b = batch_size.expect("at least one mapped operand");
+            let mut aligned = Vec::with_capacity(moved.len());
+            for (v, mapped) in moved {
+                if mapped {
+                    aligned.push(v);
+                } else {
+                    let s = provider.shape(&v)?;
+                    let mut target = Vec::with_capacity(1 + s.len());
+                    target.push(b);
+                    target.extend(&s);
+                    aligned.push(align_batched_operand(parent, v, false, &s, &target, provider)?);
+                }
+            }
+            let dim = read_usize_param_or_zero(params, "dimension")?;
+            let new_params = make_params(vec![("dimension", Arc::new(BigInt::from(dim + 1)) as CoreIrValue)]);
+            let out = batching::bind_batch_primitive_with_parent(parent, lax::concatenate_p(), &aligned, &new_params, provider)?;
+            Ok((out, vec![BatchDim::Axis(0)]))
+        }),
+    );
+
+    // rev batching
+    batching::register_primitive_batcher(
+        &lax::rev_p().as_primitive().expect("rev"),
+        Arc::new(|parent, vals, dims, params, provider| {
+            let BatchDim::Axis(bdim) = dims[0] else {
+                let out = batching::bind_batch_primitive_with_parent(parent, lax::rev_p(), vals, params, provider)?;
                 return Ok((out, vec![BatchDim::NotMapped]));
             };
-            let axes = read_usize_tuple_param(params, "axes")?;
-            let shifted: Vec<usize> = axes
+            let rev_dims = read_usize_tuple_param(params, "dimensions")?;
+            let shifted: Vec<usize> = rev_dims
                 .iter()
-                .map(|&a| if a >= bdim { a + 1 } else { a })
+                .map(|&d| if d >= bdim { d + 1 } else { d })
                 .collect();
-            let before = axes.iter().filter(|&&a| a < bdim).count();
-            let out_bdim = bdim - before;
-            let new_params = make_params(vec![("axes", usizes_param(&shifted))]);
-            let out = batching::bind_batch_primitive_with_parent(
-                parent,
-                lax::reduce_sum_p(),
-                &[Arc::clone(x)],
-                &new_params,
-                provider,
-            )?;
-            Ok((out, vec![BatchDim::Axis(out_bdim)]))
+            let new_params = make_params(vec![("dimensions", usizes_param(&shifted))]);
+            let out = batching::bind_batch_primitive_with_parent(parent, lax::rev_p(), vals, &new_params, provider)?;
+            Ok((out, vec![BatchDim::Axis(bdim)]))
         }),
     );
 
@@ -3229,6 +4151,31 @@ fn register_standard_batching_rules() {
 // Small internal helpers
 // ---------------------------------------------------------------------------
 
+fn validate_jit_options(options: &JitOptions, num_args: usize) -> Result<(), CoreIrError> {
+    for &pos in &options.static_argnums {
+        if pos >= num_args {
+            return Err(value_error(format!(
+                "static_argnums position {pos} out of range for {num_args} arguments"
+            )));
+        }
+    }
+    for &pos in &options.donate_argnums {
+        if pos >= num_args {
+            return Err(value_error(format!(
+                "donate_argnums position {pos} out of range for {num_args} arguments"
+            )));
+        }
+    }
+    for &pos in &options.static_argnums {
+        if options.donate_argnums.contains(&pos) {
+            return Err(value_error(format!(
+                "Argument position {pos} cannot be both static and donated"
+            )));
+        }
+    }
+    Ok(())
+}
+
 fn inline_remat_jaxpr(
     jaxpr: &Jaxpr,
     consts: &[CoreIrValue],
@@ -3325,17 +4272,49 @@ fn core_value_to_array(val: &CoreIrValue) -> Result<Array, CoreIrError> {
         return Ok(Array::from_host(host.clone()));
     }
     if let Some(arr) = val.downcast_ref::<Array>() {
-        return Ok(Array::from_host(arr.to_host()?));
+        return Ok(arr.clone());
     }
     Err(type_error(
         "jit expects Array or HostArray concrete operands",
     ))
 }
 
+fn maybe_conj(val: CoreIrValue, provider: &dyn AdProvider) -> Result<CoreIrValue, CoreIrError> {
+    let aval = ad::typeof_core(provider, &val)?;
+    if aval
+        .comparison()
+        .is_some_and(|cmp| cmp.dtype.kind() == DTypeKind::ComplexFloating)
+    {
+        provider.eval_primitive(lax::conj_p(), &[val], &JaxprParams::default())
+    } else {
+        Ok(val)
+    }
+}
+
+fn read_usize_param_or_zero(params: &JaxprParams, key: &str) -> Result<usize, CoreIrError> {
+    let guard = params.read().expect("params lock poisoned");
+    let Some(val) = guard.get(key) else {
+        return Ok(0);
+    };
+    if let Some(n) = val.downcast_ref::<usize>() {
+        return Ok(*n);
+    }
+    if let Some(n) = val.downcast_ref::<i64>() {
+        return usize::try_from(*n).map_err(|_| value_error(format!("{key} must be non-negative")));
+    }
+    if let Some(n) = val.downcast_ref::<BigInt>() {
+        return usize::try_from(n.clone())
+            .map_err(|_| value_error(format!("{key} must be non-negative")));
+    }
+    Err(type_error(format!("parameter {key} must be an integer")))
+}
+
 fn ones_scalar_of_dtype(dtype: DType) -> Result<CoreIrValue, CoreIrError> {
     let storage = match dtype {
         DType::Float32 => HostStorage::F32(vec![1.0]),
         DType::Float64 => HostStorage::F64(vec![1.0]),
+        DType::Complex64 => HostStorage::C64(vec![Complex32::new(1.0, 0.0)]),
+        DType::Complex128 => HostStorage::C128(vec![Complex64::new(1.0, 0.0)]),
         other => {
             return Err(type_error(format!(
                 "unsupported scalar cotangent dtype: {other}"
@@ -3359,6 +4338,8 @@ fn scalar_like_value(
     let storage = match shaped.dtype() {
         DType::Float32 => HostStorage::F32(vec![value as f32]),
         DType::Float64 => HostStorage::F64(vec![value]),
+        DType::Complex64 => HostStorage::C64(vec![Complex32::new(value as f32, 0.0)]),
+        DType::Complex128 => HostStorage::C128(vec![Complex64::new(value, 0.0)]),
         other => {
             return Err(type_error(format!(
                 "cannot construct floating scalar constant for dtype {other}"

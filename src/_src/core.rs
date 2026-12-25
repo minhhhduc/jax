@@ -971,6 +971,7 @@ pub enum SourceErrorClass {
     OverflowError,
     ZeroDivisionError,
     MemoryError,
+    BufferError,
     KeyError,
     NameError,
     NotImplementedError,
@@ -8873,8 +8874,12 @@ pub fn typematch(t1: &AbstractValueRef, t2: &AbstractValueRef, no_dtype_check: b
         return false;
     };
     if no_dtype_check {
-        let shape = |text: &str| text.find('[').map(|index| text[index..].to_owned());
-        return shape(&left) == shape(&right);
+        fn shape(text: &str) -> Option<&str> {
+            text.find('[').map(|index| &text[index..])
+        }
+        if let (Some(lshape), Some(rshape)) = (shape(&left), shape(&right)) {
+            return lshape == rshape;
+        }
     }
     left == right
 }

@@ -239,7 +239,7 @@ pub fn compute_fans(shape: &[usize], in_axis: isize, out_axis: isize) -> (usize,
     (fan_in * receptive, fan_out * receptive)
 }
 
-/// `jax.nn.initializers.truncated_normal`: normal samples clamped to `[lower * stddev, upper * stddev]`.
+/// `jax.nn.initializers.truncated_normal`: normal samples strictly inside `(lower * stddev, upper * stddev)`.
 pub fn truncated_normal(
     key: PrngKey,
     n: usize,
@@ -247,8 +247,25 @@ pub fn truncated_normal(
     lower: f64,
     upper: f64,
 ) -> Vec<f64> {
-    let lo = lower * stddev;
-    let hi = upper * stddev;
+    use crate::_src::core::CoreIrValue;
+    use crate::_src::dtypes::DType;
+    use crate::_src::host_array::{HostArray, HostStorage};
+    use std::sync::Arc;
+    let key_val = Arc::new(HostArray::from_vec_u32(key.0.to_vec())) as CoreIrValue;
+    if let Ok(samples) = crate::random::core::truncated_normal(
+        &key_val,
+        lower,
+        upper,
+        &[n],
+        DType::Float64,
+        "low",
+    ) && let Some(h) = samples.downcast_ref::<HostArray>()
+        && let HostStorage::F64(vs) = h.storage()
+    {
+        return vs.iter().map(|&v| v * stddev).collect();
+    }
+    let lo = (lower * stddev).next_up();
+    let hi = (upper * stddev).next_down();
     normal(key, n, stddev)
         .into_iter()
         .map(|v| v.clamp(lo, hi))

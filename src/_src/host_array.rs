@@ -270,7 +270,7 @@ impl HostArray {
 
     /// Source `np.ones`.
     pub fn ones(shape: Vec<usize>, dtype: DType) -> Result<Self, HostArrayError> {
-        Self::full(shape, scalar_one(dtype)?)
+        Self::full(shape, scalar_one(dtype)?)?.cast(dtype)
     }
 
     /// Source `np.full(shape, value)`; the result is materialized.
@@ -2592,30 +2592,52 @@ impl HostArray {
                 left_cols, right_rows
             )));
         }
-        let left_values = storage_to_nums(left.storage());
-        let right_values = storage_to_nums(right.storage());
-        let mut out = Vec::with_capacity(left_rows * right_cols);
-        for row in 0..left_rows {
-            for col in 0..right_cols {
-                let mut accumulator = num_zero(dtype);
-                for inner in 0..left_cols {
-                    let product = num_mul(
-                        left_values[row * left_cols + inner],
-                        right_values[inner * right_cols + col],
-                        dtype,
-                    );
-                    accumulator = num_add(accumulator, product, dtype);
-                }
-                out.push(accumulator);
+        let out_storage = match (left.storage(), right.storage()) {
+            (HostStorage::F64(lv), HostStorage::F64(rv)) if dtype == DType::Float64 => {
+                HostStorage::F64(crate::_src::linalg_adapter::matmul(
+                    lv, left_rows, left_cols, rv, right_cols,
+                ))
             }
-        }
+            (HostStorage::F32(lv), HostStorage::F32(rv)) if dtype == DType::Float32 => {
+                let ma = faer::Mat::from_fn(left_rows, left_cols, |r, c| lv[r * left_cols + c]);
+                let mb = faer::Mat::from_fn(left_cols, right_cols, |r, c| rv[r * right_cols + c]);
+                let mc = &ma * &mb;
+                let mut out = Vec::with_capacity(left_rows * right_cols);
+                for r in 0..left_rows {
+                    for c in 0..right_cols {
+                        out.push(mc[(r, c)]);
+                    }
+                }
+                HostStorage::F32(out)
+            }
+            _ => {
+                let left_values = storage_to_nums(left.storage());
+                let right_values = storage_to_nums(right.storage());
+                let mut out = Vec::with_capacity(left_rows * right_cols);
+                for row in 0..left_rows {
+                    for col in 0..right_cols {
+                        let mut accumulator = num_zero(dtype);
+                        for inner in 0..left_cols {
+                            let product = num_mul(
+                                left_values[row * left_cols + inner],
+                                right_values[inner * right_cols + col],
+                                dtype,
+                            );
+                            accumulator = num_add(accumulator, product, dtype);
+                        }
+                        out.push(accumulator);
+                    }
+                }
+                nums_to_storage(&out, dtype)
+            }
+        };
         let out_shape = match (left_was_vector, right_was_vector) {
             (true, true) => Vec::new(),
             (true, false) => vec![right_cols],
             (false, true) => vec![left_rows],
             (false, false) => vec![left_rows, right_cols],
         };
-        Self::from_parts(out_shape, nums_to_storage(&out, dtype))
+        Self::from_parts(out_shape, out_storage)
     }
 }
 // __PART5__

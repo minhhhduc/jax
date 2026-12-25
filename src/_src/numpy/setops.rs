@@ -49,7 +49,12 @@ fn unique_sorted(
     let shape = ar.shape().to_vec();
     let rank = shape.len();
     let size = shape[axis];
-    let rest: usize = shape.iter().product::<usize>() / size.max(1);
+    let rest: usize = shape
+        .iter()
+        .enumerate()
+        .filter(|(dim, _)| *dim != axis)
+        .map(|(_, &dim)| dim)
+        .product();
 
     let mut order: Vec<usize> = vec![axis];
     order.extend((0..rank).filter(|&dim| dim != axis));
@@ -106,7 +111,7 @@ fn unique_sorted(
         );
     }
     let aux = if rest == 0 {
-        HostArray::zeros(vec![0], ar.dtype()).map_err(|error| shape_error(error.to_string()))?
+        HostArray::zeros(vec![size, 0], ar.dtype()).map_err(|error| shape_error(error.to_string()))?
     } else {
         HostArray::concatenate(&columns, 1).map_err(|error| shape_error(error.to_string()))?
     };
@@ -232,7 +237,12 @@ pub fn unique(
     let limit = size
         .unwrap_or(unique_positions.len())
         .min(unique_positions.len());
-    let chosen = &unique_positions[..limit];
+    let chosen: Vec<usize> = match (size, fill_value) {
+        (Some(size), None) if size_axis > 0 => (0..size)
+            .map(|i| unique_positions.get(i).copied().unwrap_or(0))
+            .collect(),
+        _ => unique_positions[..limit].to_vec(),
+    };
 
     let take_rows = |rows: &[i64]| -> Result<HostArray, CoreIrError> {
         aux.take(rows, 0)
@@ -312,32 +322,36 @@ pub fn unique(
     };
 
     let counts = if return_counts {
-        match size {
-            None => {
-                let mut idx: Vec<i64> =
-                    unique_positions.iter().map(|&index| index as i64).collect();
-                idx.push(mask.len() as i64);
-                let mut counts = Vec::with_capacity(idx.len().saturating_sub(1));
-                for window in idx.windows(2) {
-                    counts.push((window[1] - window[0]) as i32);
-                }
-                Some(i32_array(counts))
-            }
-            Some(size) => {
-                let mut idx: Vec<i64> = Vec::with_capacity(size + 1);
-                for index in 0..=size {
-                    idx.push(unique_positions.get(index).map(|&p| p as i64).unwrap_or(0));
-                }
-                for slot in idx.iter_mut().skip(1) {
-                    if *slot == 0 {
-                        *slot = mask.len() as i64;
+        if size_axis == 0 {
+            Some(i32_array(Vec::new()))
+        } else {
+            match size {
+                None => {
+                    let mut idx: Vec<i64> =
+                        unique_positions.iter().map(|&index| index as i64).collect();
+                    idx.push(mask.len() as i64);
+                    let mut counts = Vec::with_capacity(idx.len().saturating_sub(1));
+                    for window in idx.windows(2) {
+                        counts.push((window[1] - window[0]) as i32);
                     }
+                    Some(i32_array(counts))
                 }
-                let mut counts = Vec::with_capacity(size);
-                for window in idx.windows(2) {
-                    counts.push((window[1] - window[0]).max(0) as i32);
+                Some(size) => {
+                    let mut idx: Vec<i64> = Vec::with_capacity(size + 1);
+                    for index in 0..=size {
+                        idx.push(unique_positions.get(index).map(|&p| p as i64).unwrap_or(0));
+                    }
+                    for slot in idx.iter_mut().skip(1) {
+                        if *slot == 0 {
+                            *slot = mask.len() as i64;
+                        }
+                    }
+                    let mut counts = Vec::with_capacity(size);
+                    for window in idx.windows(2) {
+                        counts.push((window[1] - window[0]).max(0) as i32);
+                    }
+                    Some(i32_array(counts))
                 }
-                Some(i32_array(counts))
             }
         }
     } else {
@@ -369,11 +383,36 @@ fn sorted_unique_f64(v: &CoreIrValue) -> Result<Vec<f64>, CoreIrError> {
     Ok(vals)
 }
 
+fn sorted_unique_c64(v: &CoreIrValue) -> Result<Vec<(f64, f64)>, CoreIrError> {
+    let arr = host_array_from_value(v)?;
+    let mut vals: Vec<(f64, f64)> = storage_to_nums(arr.storage())
+        .into_iter()
+        .map(|n| match n {
+            Num::C(re, im) => (re, im),
+            other => (crate::_src::host_array::num_to_f64(other), 0.0),
+        })
+        .collect();
+    vals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+    vals.dedup_by(|a, b| {
+        (a.0.to_bits() == b.0.to_bits() || a.0 == b.0)
+            && (a.1.to_bits() == b.1.to_bits() || a.1 == b.1)
+    });
+    Ok(vals)
+}
+
 fn setop_dtype(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<DType, CoreIrError> {
     let left = host_array_from_value(ar1)?.dtype();
     let right = host_array_from_value(ar2)?.dtype();
     if left == right {
         Ok(left)
+    } else if matches!(left, DType::Complex128) || matches!(right, DType::Complex128) {
+        Ok(DType::Complex128)
+    } else if matches!(left, DType::Complex64) || matches!(right, DType::Complex64) {
+        if matches!(left, DType::Float64) || matches!(right, DType::Float64) {
+            Ok(DType::Complex128)
+        } else {
+            Ok(DType::Complex64)
+        }
     } else if matches!(left, DType::Float64) || matches!(right, DType::Float64) {
         Ok(DType::Float64)
     } else {
@@ -389,9 +428,27 @@ fn numeric_array(values: Vec<f64>, dtype: DType) -> Result<CoreIrValue, CoreIrEr
     Ok(Arc::new(array) as CoreIrValue)
 }
 
+fn complex_array(values: Vec<(f64, f64)>, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
+    let len = values.len();
+    let nums: Vec<Num> = values.into_iter().map(|(r, i)| Num::C(r, i)).collect();
+    let array = HostArray::from_storage(vec![len], nums_to_storage(&nums, dtype))
+        .map_err(|error| shape_error(error.to_string()))?;
+    Ok(Arc::new(array) as CoreIrValue)
+}
+
 /// `jnp.union1d`: return the unique, sorted array of values that are in either input array.
 pub fn union1d(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let dtype = setop_dtype(ar1, ar2)?;
+    if matches!(dtype, DType::Complex64 | DType::Complex128) {
+        let mut vals = sorted_unique_c64(ar1)?;
+        vals.extend(sorted_unique_c64(ar2)?);
+        vals.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        vals.dedup_by(|a, b| {
+            (a.0.to_bits() == b.0.to_bits() || a.0 == b.0)
+                && (a.1.to_bits() == b.1.to_bits() || a.1 == b.1)
+        });
+        return complex_array(vals, dtype);
+    }
     let mut vals = sorted_unique_f64(ar1)?;
     vals.extend(sorted_unique_f64(ar2)?);
     vals.sort_by(|a, b| a.total_cmp(b));
@@ -402,23 +459,46 @@ pub fn union1d(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<CoreIrValue, Core
 /// `jnp.intersect1d`: return the sorted, unique values that are in both input arrays.
 pub fn intersect1d(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let dtype = setop_dtype(ar1, ar2)?;
+    if matches!(dtype, DType::Complex64 | DType::Complex128) {
+        let a = sorted_unique_c64(ar1)?;
+        let b = sorted_unique_c64(ar2)?;
+        let out: Vec<(f64, f64)> = a
+            .into_iter()
+            .filter(|x| b.iter().any(|y| x.0 == y.0 && x.1 == y.1))
+            .collect();
+        return complex_array(out, dtype);
+    }
     let a = sorted_unique_f64(ar1)?;
     let b = sorted_unique_f64(ar2)?;
     let out: Vec<f64> = a
         .into_iter()
-        .filter(|x| b.iter().any(|y| x.to_bits() == y.to_bits() || *x == *y))
+        .filter(|x| b.iter().any(|y| *x == *y))
         .collect();
     numeric_array(out, dtype)
 }
 
 /// `jnp.setdiff1d`: return the unique values in `ar1` that are not in `ar2`.
 pub fn setdiff1d(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let dtype = setop_dtype(ar1, ar2)?;
+    let dtype = host_array_from_value(ar1)?.dtype();
+    if matches!(dtype, DType::Complex64 | DType::Complex128)
+        || matches!(
+            host_array_from_value(ar2)?.dtype(),
+            DType::Complex64 | DType::Complex128
+        )
+    {
+        let a = sorted_unique_c64(ar1)?;
+        let b = sorted_unique_c64(ar2)?;
+        let out: Vec<(f64, f64)> = a
+            .into_iter()
+            .filter(|x| !b.iter().any(|y| x.0 == y.0 && x.1 == y.1))
+            .collect();
+        return complex_array(out, dtype);
+    }
     let a = sorted_unique_f64(ar1)?;
     let b = sorted_unique_f64(ar2)?;
     let out: Vec<f64> = a
         .into_iter()
-        .filter(|x| !b.iter().any(|y| x.to_bits() == y.to_bits() || *x == *y))
+        .filter(|x| !b.iter().any(|y| *x == *y))
         .collect();
     numeric_array(out, dtype)
 }
@@ -426,16 +506,33 @@ pub fn setdiff1d(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<CoreIrValue, Co
 /// `jnp.setxor1d`: return the sorted, unique values that are in only one of the input arrays.
 pub fn setxor1d(ar1: &CoreIrValue, ar2: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let dtype = setop_dtype(ar1, ar2)?;
+    if matches!(dtype, DType::Complex64 | DType::Complex128) {
+        let a = sorted_unique_c64(ar1)?;
+        let b = sorted_unique_c64(ar2)?;
+        let mut out = Vec::new();
+        for &x in &a {
+            if !b.iter().any(|y| x.0 == y.0 && x.1 == y.1) {
+                out.push(x);
+            }
+        }
+        for &y in &b {
+            if !a.iter().any(|x| x.0 == y.0 && x.1 == y.1) {
+                out.push(y);
+            }
+        }
+        out.sort_by(|a, b| a.0.total_cmp(&b.0).then_with(|| a.1.total_cmp(&b.1)));
+        return complex_array(out, dtype);
+    }
     let a = sorted_unique_f64(ar1)?;
     let b = sorted_unique_f64(ar2)?;
     let mut out = Vec::new();
     for &x in &a {
-        if !b.iter().any(|y| x.to_bits() == y.to_bits() || x == *y) {
+        if !b.iter().any(|y| x == *y) {
             out.push(x);
         }
     }
     for &y in &b {
-        if !a.iter().any(|x| x.to_bits() == y.to_bits() || *x == y) {
+        if !a.iter().any(|x| *x == y) {
             out.push(y);
         }
     }
@@ -451,18 +548,41 @@ pub fn isin(
 ) -> Result<CoreIrValue, CoreIrError> {
     let el = host_array_from_value(element)?;
     let shape = el.shape().to_vec();
-    let el_vals: Vec<f64> = storage_to_nums(el.storage())
-        .into_iter()
-        .map(crate::_src::host_array::num_to_f64)
-        .collect();
-    let test_vals = sorted_unique_f64(test_elements)?;
-    let flags: Vec<bool> = el_vals
-        .into_iter()
-        .map(|x| {
-            let found = test_vals.iter().any(|y| x.to_bits() == y.to_bits() || x == *y);
-            if invert { !found } else { found }
-        })
-        .collect();
+    let is_complex = matches!(el.dtype(), DType::Complex64 | DType::Complex128)
+        || matches!(
+            host_array_from_value(test_elements)?.dtype(),
+            DType::Complex64 | DType::Complex128
+        );
+    let flags: Vec<bool> = if is_complex {
+        let el_vals: Vec<(f64, f64)> = storage_to_nums(el.storage())
+            .into_iter()
+            .map(|n| match n {
+                Num::C(re, im) => (re, im),
+                other => (crate::_src::host_array::num_to_f64(other), 0.0),
+            })
+            .collect();
+        let test_vals = sorted_unique_c64(test_elements)?;
+        el_vals
+            .into_iter()
+            .map(|x| {
+                let found = test_vals.iter().any(|y| x.0 == y.0 && x.1 == y.1);
+                if invert { !found } else { found }
+            })
+            .collect()
+    } else {
+        let el_vals: Vec<f64> = storage_to_nums(el.storage())
+            .into_iter()
+            .map(crate::_src::host_array::num_to_f64)
+            .collect();
+        let test_vals = sorted_unique_f64(test_elements)?;
+        el_vals
+            .into_iter()
+            .map(|x| {
+                let found = test_vals.iter().any(|y| x == *y);
+                if invert { !found } else { found }
+            })
+            .collect()
+    };
     let out = HostArray::from_storage(shape, HostStorage::Bool(flags))
         .map_err(|e| shape_error(e.to_string()))?;
     Ok(Arc::new(out) as CoreIrValue)

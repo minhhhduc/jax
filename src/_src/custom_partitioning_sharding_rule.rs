@@ -55,7 +55,7 @@ pub struct CompoundFactor(pub Vec<String>);
 impl CompoundFactor {
     pub fn new(factors: Vec<String>) -> Result<Self, String> {
         if factors.len() < 2 {
-            return Err("A compound factor should contain at least two factors".to_owned());
+            return Err("Brackets should contain at least two factors".to_owned());
         }
         for factor in &factors {
             if is_batching(factor) {

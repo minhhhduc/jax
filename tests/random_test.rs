@@ -23,8 +23,10 @@ fn shape_of(value: &CoreIrValue) -> Vec<usize> {
 }
 
 fn key(seed: i32) -> CoreIrValue {
-    jax::random::random_seed(&(Arc::new(HostArray::from_vec_i32(vec![seed])) as CoreIrValue))
-        .unwrap()
+    jax::random::random_seed(
+        &(Arc::new(HostArray::from_vec_i32(vec![seed]).reshape(&[]).unwrap()) as CoreIrValue),
+    )
+    .unwrap()
 }
 
 #[test]
@@ -77,14 +79,14 @@ fn random_seed_lays_out_keys_as_seed_plus_trailing_pair() {
 
 #[test]
 fn threefry_split_matches_recorded_reference_values() {
-    // jax/tests/random_test.py::testPRNGValues (threefry_partitionable=False).
+    // jax/tests/random_test.py (JAX 0.12.1 default threefry_partitionable=True).
     let derived = jax::random::split(&key(0), &[4]).unwrap();
     assert_eq!(shape_of(&derived), vec![4, 2]);
     assert_eq!(
         u32_data(&derived),
         vec![
-            2285895361, 1501764800, 1518642379, 4090693311, 433833334, 4221794875, 839183663,
-            3740430601
+            1797259609, 2579123966, 928981903, 3453687069, 4146024105, 2718843009, 2467461003,
+            3840466878
         ]
     );
 
@@ -120,10 +122,10 @@ fn random_bits_shapes_and_widths() {
     let bits8 = jax::random::random_bits(&k, 8, &[5]).unwrap();
     assert_eq!(shape_of(&bits8), vec![5]);
 
-    // Different widths consume different streams but stay deterministic.
+    // Partitionable threefry produces identical prefixes regardless of trailing length.
     let again = jax::random::random_bits(&k, 32, &[3]).unwrap();
     assert_eq!(u32_data(&bits32), u32_data(&again));
-    assert_ne!(
+    assert_eq!(
         u32_data(&bits32),
         u32_data(&jax::random::random_bits(&k, 32, &[4]).unwrap())[..3]
     );
@@ -156,13 +158,13 @@ fn invalid_keys_are_rejected() {
 
 #[test]
 fn randint_matches_recorded_reference_values() {
-    // jax/tests/random_test.py::testPRNGValues (threefry_partitionable=False),
+    // JAX 0.12.1 default threefry_partitionable=True:
     // random.randint(key(0), (3, 3), 0, 8, dtype='int32').
     let values =
         jax::random::randint(&key(0), 0, 8, &[3, 3], jax::_src::dtypes::DType::Int32).unwrap();
     let host = (&*values as &dyn Any).downcast_ref::<HostArray>().unwrap();
     match host.storage() {
-        HostStorage::I32(values) => assert_eq!(values.as_slice(), &[2_i32, 1, 3, 6, 1, 5, 6, 3, 4]),
+        HostStorage::I32(values) => assert_eq!(values.as_slice(), &[5_i32, 0, 0, 5, 3, 3, 0, 7, 5]),
         other => panic!("expected i32 storage, got {other:?}"),
     }
 
@@ -225,7 +227,7 @@ fn uniform_uses_legacy_mantissa_scaling() {
     let error =
         jax::random::uniform(&key(0), 0.0, 1.0, &[1], jax::_src::dtypes::DType::Int32).unwrap_err();
     match error {
-        CoreIrError::Source(error) => assert_eq!(error.class(), SourceErrorClass::TypeError),
+        CoreIrError::Source(error) => assert_eq!(error.class(), SourceErrorClass::ValueError),
         other => panic!("unexpected error {other:?}"),
     }
 }
@@ -435,11 +437,13 @@ fn truncated_normal_stays_inside_its_bounds() {
         mean(&values)
     );
 
-    // Unsupported modes are rejected, not silently downgraded.
-    let error = jax::random::truncated_normal(&key(0), 0.0, 1.0, &[1], dtype, "high").unwrap_err();
+    // mode="high" is implemented in JAX 0.12.1; unsupported mode strings are rejected.
+    let high = jax::random::truncated_normal(&key(0), 0.0, 1.0, &[1], dtype, "high").unwrap();
+    assert!(f64_values(&high).iter().all(|&v| (0.0..=1.0).contains(&v)));
+    let error = jax::random::truncated_normal(&key(0), 0.0, 1.0, &[1], dtype, "bogus").unwrap_err();
     match error {
         CoreIrError::Source(error) => {
-            assert_eq!(error.class(), SourceErrorClass::NotImplementedError)
+            assert_eq!(error.class(), SourceErrorClass::ValueError)
         }
         other => panic!("unexpected error {other:?}"),
     }
@@ -455,22 +459,13 @@ fn bits_streams_and_key_data_round_trip() {
         u32_data(&jax::random::random_bits(&key(0), 32, &shape).unwrap())
     );
 
-    // Multiple streams draw from per-stream subkeys.
+    // For num_streams=2 (== threefry num_streams), upstream prng.py returns the two raw streams.
     let streams = jax::random::bits(&key(0), &shape, dtype, Some(2)).unwrap();
     assert_eq!(streams.len(), 2);
     assert_ne!(u32_data(&streams[0]), u32_data(&streams[1]));
-    let subkeys = jax::random::split(&key(0), &[2]).unwrap();
-    let subkey_values = u32_data(&subkeys);
-    for (index, stream) in streams.iter().enumerate() {
-        let subkey: CoreIrValue = Arc::new(HostArray::from_vec_u32(vec![
-            subkey_values[2 * index],
-            subkey_values[2 * index + 1],
-        ]));
-        assert_eq!(
-            u32_data(stream),
-            u32_data(&jax::random::random_bits(&subkey, 32, &shape).unwrap())
-        );
-    }
+    let (raw0, raw1) = jax::random::threefry2x32::raw_bits(&key(0), &shape).unwrap();
+    assert_eq!(u32_data(&streams[0]), u32_data(&raw0));
+    assert_eq!(u32_data(&streams[1]), u32_data(&raw1));
     let four = jax::random::bits(&key(0), &shape, dtype, Some(4)).unwrap();
     assert_eq!(four.len(), 4);
     assert!(
@@ -897,15 +892,10 @@ fn multivariate_normal_matches_covariance() {
         jax::random::multivariate_normal(&key(0), &mean_vector, &bad_cov, None, dtype, "cholesky")
             .is_err()
     );
-    let error =
+    let svd_sample =
         jax::random::multivariate_normal(&key(0), &mean_vector, &cov, Some(&[1]), dtype, "svd")
-            .unwrap_err();
-    match error {
-        CoreIrError::Source(error) => {
-            assert_eq!(error.class(), SourceErrorClass::NotImplementedError)
-        }
-        other => panic!("unexpected error {other:?}"),
-    }
+            .unwrap();
+    assert_eq!(shape_of(&svd_sample), vec![1, 2]);
 }
 
 #[test]

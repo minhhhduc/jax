@@ -200,8 +200,8 @@ impl DType {
             Self::Int2 | Self::Uint2 => 2,
             Self::Int4 | Self::Uint4 | Self::Float4E2M1Fn => 4,
             Self::Int8 | Self::Uint8 => 8,
-            Self::Int16 | Self::Uint16 | Self::Float16 => 16,
-            Self::Int32 | Self::Uint32 | Self::Float32 | Self::Bfloat16 => 32,
+            Self::Int16 | Self::Uint16 | Self::Float16 | Self::Bfloat16 => 16,
+            Self::Int32 | Self::Uint32 | Self::Float32 => 32,
             Self::Int64 | Self::Uint64 | Self::Float64 => 64,
             Self::Float6E2M3Fn | Self::Float6E3M2Fn => 6,
             Self::Float8E3M4

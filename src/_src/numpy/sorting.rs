@@ -119,17 +119,17 @@ pub fn searchsorted(
     side: &str,
     sorter: Option<&CoreIrValue>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    if !matches!(side, "left" | "right") {
-        return Err(CoreIrError::Source(SourceError::new(
-            crate::_src::core::SourceErrorClass::ValueError,
-            format!("searchsorted: side must be 'left' or 'right', got {side:?}"),
-        )));
-    }
     let array = host_array(a)?;
     if array.shape().len() != 1 {
         return Err(CoreIrError::Source(SourceError::new(
             crate::_src::core::SourceErrorClass::ValueError,
-            "searchsorted: a must be one-dimensional".to_string(),
+            "a should be 1-dimensional".to_string(),
+        )));
+    }
+    if !matches!(side, "left" | "right") {
+        return Err(CoreIrError::Source(SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            format!("invalid argument side='{side}', expected 'left' or 'right'"),
         )));
     }
     let sorter_array = sorter.map(host_array).transpose()?;
@@ -193,16 +193,7 @@ pub fn searchsorted(
             }
             position += 1;
         }
-        results.push(match sorter {
-            Some(_) => {
-                if position == order.len() {
-                    array.shape()[0]
-                } else {
-                    order[position]
-                }
-            }
-            None => position,
-        });
+        results.push(position);
     }
     let output = HostArray::from_vec_i32(results.iter().map(|&value| value as i32).collect());
     let out_shape = host_shape(v)?;
@@ -218,11 +209,35 @@ pub fn searchsorted(
 }
 
 /// `jnp.partition`: return a partitioned copy of an array along `axis` (reuses `sort`).
-pub fn partition(a: &CoreIrValue, _kth: isize, axis: isize) -> Result<CoreIrValue, CoreIrError> {
+pub fn partition(a: &CoreIrValue, kth: isize, axis: isize) -> Result<CoreIrValue, CoreIrError> {
+    if matches!(
+        host_array(a)?.dtype(),
+        DType::Complex64 | DType::Complex128
+    ) {
+        return Err(CoreIrError::Source(SourceError::new(
+            crate::_src::core::SourceErrorClass::NotImplementedError,
+            "jnp.partition for complex dtype is not implemented.".to_string(),
+        )));
+    }
+    let shape = host_shape(a)?;
+    let axis_idx = canonicalize_axis(axis, shape.len())?;
+    canonicalize_axis(kth, shape[axis_idx])?;
     sort(a, Some(axis), true, false)
 }
 
 /// `jnp.argpartition`: return indices that would partition an array along `axis` (reuses `argsort`).
-pub fn argpartition(a: &CoreIrValue, _kth: isize, axis: isize) -> Result<CoreIrValue, CoreIrError> {
+pub fn argpartition(a: &CoreIrValue, kth: isize, axis: isize) -> Result<CoreIrValue, CoreIrError> {
+    if matches!(
+        host_array(a)?.dtype(),
+        DType::Complex64 | DType::Complex128
+    ) {
+        return Err(CoreIrError::Source(SourceError::new(
+            crate::_src::core::SourceErrorClass::NotImplementedError,
+            "jnp.argpartition for complex dtype is not implemented.".to_string(),
+        )));
+    }
+    let shape = host_shape(a)?;
+    let axis_idx = canonicalize_axis(axis, shape.len())?;
+    canonicalize_axis(kth, shape[axis_idx])?;
     argsort(a, Some(axis), true, false)
 }

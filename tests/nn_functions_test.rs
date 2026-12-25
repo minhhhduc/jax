@@ -64,6 +64,20 @@ fn core_nn_activations_match_expected_values() {
     assert_eq!(m, vec![0.0]);
     let lse = data(&nn::logsumexp(&arr(vec![0.0, 0.0])).unwrap());
     assert!((lse[0] - std::f32::consts::LN_2).abs() < 1e-6);
+    let z2x2 = Arc::new(
+        HostArray::from_storage(vec![2, 2], HostStorage::F32(vec![0.0, 0.0, 0.0, 0.0])).unwrap(),
+    ) as CoreIrValue;
+    let lse_2x2 = nn::logsumexp(&z2x2).unwrap();
+    let lse_2x2_h = (&*lse_2x2 as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    assert_eq!(lse_2x2_h.shape(), &[] as &[usize]);
+    assert!((data(&lse_2x2)[0] - 4.0_f32.ln()).abs() < 1e-5);
+    let lme_2x2 = nn::logmeanexp(&z2x2).unwrap();
+    let lme_2x2_h = (&*lme_2x2 as &dyn Any).downcast_ref::<HostArray>().unwrap();
+    assert_eq!(lme_2x2_h.shape(), &[] as &[usize]);
+    assert!(data(&lme_2x2)[0].abs() < 1e-5);
+    let scalar0 = Arc::new(HostArray::from_storage(vec![], HostStorage::F32(vec![2.5])).unwrap()) as CoreIrValue;
+    assert_eq!(data(&nn::logsumexp(&scalar0).unwrap()), vec![2.5]);
+    assert_eq!(data(&nn::logmeanexp(&scalar0).unwrap()), vec![2.5]);
 
     let oh = nn::one_hot(&arr(vec![0.0, 2.0, -1.0]), 3).unwrap();
     let oh_h = (&*oh as &dyn Any).downcast_ref::<HostArray>().unwrap();

@@ -57,7 +57,7 @@ pub const NN_PUBLIC_SIGNATURES: &[&str] = &[
     "celu(x, alpha=)",
     "dot_product_attention(query, key, value, bias=None, mask=None, scale=None, is_causal=False, query_seq_lengths=None, key_value_seq_lengths=None, local_window_size=None, implementation=None, return_residual=False|True)",
     "elu(x, alpha=)",
-    "gelu(x, approximate=False)",
+    "gelu(x, approximate=True)",
     "get_scaled_dot_general_config(mode, global_scale=None)",
     "glu(x, axis=-1)",
     "hard_sigmoid(x)",
@@ -67,7 +67,7 @@ pub const NN_PUBLIC_SIGNATURES: &[&str] = &[
     "identity(x)",
     "leaky_relu(x, negative_slope=)",
     "log_sigmoid(x)",
-    "log_softmax(x, axis=None, where=None)",
+    "log_softmax(x, axis=-1, where=None)",
     "logmeanexp(x, axis=None, where=None, keepdims=False)",
     "logsumexp(a, axis=None, b=None, keepdims=False, return_sign=False, where=None)",
     "mish(x)",
@@ -80,7 +80,7 @@ pub const NN_PUBLIC_SIGNATURES: &[&str] = &[
     "sigmoid(x)",
     "silu(x)",
     "soft_sign(x)",
-    "softmax(x, axis=None, where=None)",
+    "softmax(x, axis=-1, where=None)",
     "softplus(x)",
     "sparse_plus(x)",
     "sparse_sigmoid(x)",
@@ -150,6 +150,19 @@ fn host_shape(value: &CoreIrValue) -> Result<Vec<usize>, CoreIrError> {
         .ok_or_else(|| CoreIrError::Source(source_error("expected a host array")))
 }
 
+fn fmt_shape(shape: &[usize]) -> String {
+    let inner = shape
+        .iter()
+        .map(usize::to_string)
+        .collect::<Vec<_>>()
+        .join(", ");
+    if shape.len() == 1 {
+        format!("({inner},)")
+    } else {
+        format!("({inner})")
+    }
+}
+
 /// Validate the source contract and leave numerical execution to the native provider.
 pub fn scaled_dot_general(
     lhs: &CoreIrValue,
@@ -164,16 +177,23 @@ pub fn scaled_dot_general(
     crate::_src::cudnn::scaled_matmul_stablehlo::scaled_dot_general_descriptor(
         &lhs_shape,
         &rhs_shape,
-        dimension_numbers,
+        dimension_numbers.clone(),
         preferred_element_type,
-        configs,
+        configs.clone(),
     )?;
+    if configs.is_none() {
+        let dims = (
+            (dimension_numbers.lhs_contracting, dimension_numbers.rhs_contracting),
+            (dimension_numbers.lhs_batch, dimension_numbers.rhs_batch),
+        );
+        return crate::_src::lax::lax::dot_general(lhs, rhs, &dims);
+    }
     Err(CoreIrError::UnsupportedProvider {
         operation: "jax.nn.scaled_dot_general native provider",
     })
 }
 
-/// Validate scaled-matmul inputs; the quantized native implementation remains a provider.
+/// Validate scaled-matmul inputs; compute block-scaled matmul on CPU host arrays.
 pub fn scaled_matmul(
     lhs: &CoreIrValue,
     rhs: &CoreIrValue,
@@ -181,20 +201,79 @@ pub fn scaled_matmul(
     rhs_scales: &CoreIrValue,
     _preferred_element_type: Option<&str>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let lhs_shape = host_shape(lhs)?;
-    let rhs_shape = host_shape(rhs)?;
-    let lhs_scale_shape = host_shape(lhs_scales)?;
-    let rhs_scale_shape = host_shape(rhs_scales)?;
-    if lhs_shape.len() < 2
-        || rhs_shape.len() < 2
-        || lhs_scale_shape.is_empty()
-        || rhs_scale_shape.is_empty()
-    {
+    let a = host_shape(lhs)?;
+    let b = host_shape(rhs)?;
+    let sa = host_shape(lhs_scales)?;
+    let sb = host_shape(rhs_scales)?;
+    if a.len() != 3 || b.len() != 3 || sa.len() != 3 || sb.len() != 3 {
         return Err(CoreIrError::Source(source_error(
-            "scaled_matmul expects rank-2 operands and non-empty scale arrays",
+            "scaled_matmul requires all inputs to be 3-dimensional arrays",
         )));
     }
-    Err(CoreIrError::UnsupportedProvider {
-        operation: "jax.nn.scaled_matmul native provider",
-    })
+    if a[0] != b[0] || a[2] != b[2] {
+        return Err(CoreIrError::Source(source_error(format!(
+            "scaled_matmul requires inputs a and b to have matching batch (B) and contract (K) dimensions, but got shapes {} and {}",
+            fmt_shape(&a),
+            fmt_shape(&b)
+        ))));
+    }
+    if sa[0] != sb[0] || sa[2] != sb[2] {
+        return Err(CoreIrError::Source(source_error(format!(
+            "scaled_matmul requires scales to have matching batch (B) and contract (K) dimensions, but got shapes {} and {}",
+            fmt_shape(&sa),
+            fmt_shape(&sb)
+        ))));
+    }
+    if sa[1] != a[1] || sb[1] != b[1] {
+        return Err(CoreIrError::Source(source_error(format!(
+            "scaled_matmul requires scales to match non-contract dimensions of inputs, but got shapes a: {}, b: {}, a_scales: {}, b_scales: {}",
+            fmt_shape(&a),
+            fmt_shape(&b),
+            fmt_shape(&sa),
+            fmt_shape(&sb)
+        ))));
+    }
+    let (batch, m, k) = (a[0], a[1], a[2]);
+    let n = b[1];
+    let k_blk = sa[2];
+    if k_blk == 0 || !k.is_multiple_of(k_blk) {
+        return Err(CoreIrError::Source(source_error(format!(
+            "scaled_matmul contract dimension {k} must be divisible by scale blocks {k_blk}"
+        ))));
+    }
+    let block = k / k_blk;
+    let as_f64 = |v: &CoreIrValue| -> Result<Vec<f64>, CoreIrError> {
+        let h = (&**v as &dyn std::any::Any)
+            .downcast_ref::<crate::_src::host_array::HostArray>()
+            .ok_or_else(|| CoreIrError::Source(source_error("expected a host array")))?;
+        Ok(crate::_src::host_array::storage_to_nums(h.storage())
+            .into_iter()
+            .map(crate::_src::host_array::num_to_f64)
+            .collect())
+    };
+    let av = as_f64(lhs)?;
+    let bv = as_f64(rhs)?;
+    let sav = as_f64(lhs_scales)?;
+    let sbv = as_f64(rhs_scales)?;
+    let mut out = vec![0.0f32; batch * m * n];
+    for bi in 0..batch {
+        let a_mat = faer::Mat::<f64>::from_fn(m, k, |mi, ki| {
+            av[(bi * m + mi) * k + ki] * sav[(bi * m + mi) * k_blk + ki / block]
+        });
+        let b_mat = faer::Mat::<f64>::from_fn(k, n, |ki, ni| {
+            bv[(bi * n + ni) * k + ki] * sbv[(bi * n + ni) * k_blk + ki / block]
+        });
+        let c_mat = &a_mat * &b_mat;
+        for mi in 0..m {
+            for ni in 0..n {
+                out[(bi * m + mi) * n + ni] = c_mat[(mi, ni)] as f32;
+            }
+        }
+    }
+    let arr = crate::_src::host_array::HostArray::from_storage(
+        vec![batch, m, n],
+        crate::_src::host_array::HostStorage::F32(out),
+    )
+    .map_err(|e| CoreIrError::Source(source_error(e.to_string())))?;
+    Ok(Arc::new(arr) as CoreIrValue)
 }

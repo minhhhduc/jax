@@ -64,7 +64,7 @@ pub fn trapezoid(
 
     let mut out_shape = shape.clone();
     out_shape.remove(ax);
-    let out_count: usize = out_shape.iter().product::<usize>().max(1);
+    let out_count: usize = out_shape.iter().product();
     let strides = crate::_src::host_array::row_major_strides(&shape);
     let kept_dims: Vec<usize> = (0..rank).filter(|&d| d != ax).collect();
     let kept_shape: Vec<usize> = kept_dims.iter().map(|&d| shape[d]).collect();

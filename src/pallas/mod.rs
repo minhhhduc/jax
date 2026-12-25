@@ -108,6 +108,7 @@ pub const PALLAS_PUBLIC_EXPORTS: &[&str] = &[
     "run_scoped",
     "run_state",
     "select_ref",
+    "semaphore",
     "semaphore_read",
     "semaphore_signal",
     "semaphore_wait",

@@ -8,11 +8,12 @@ use jaxlib::pjrt_executable::PjrtLoadedExecutable;
 
 use crate::_src::array::Array;
 use crate::_src::compiler::{
-    CompileOptions, CompilerError, compile_stablehlo, compile_stablehlo_with_options,
+    CompileOptions, CompilerError, CompilerOptionsContract, compile_stablehlo,
+    compile_stablehlo_with_options,
 };
-use crate::_src::core::{CoreIrError, Jaxpr, SourceError, SourceErrorClass};
-use crate::_src::dispatch::execute_compiled;
-use crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo;
+use crate::_src::core::{CoreIrError, CoreIrValue, Jaxpr, SourceError, SourceErrorClass};
+use crate::_src::dispatch::execute_compiled_raw;
+use crate::_src::interpreters::mlir::lower_jaxpr_to_stablehlo_with_consts;
 
 fn type_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, message))
@@ -127,6 +128,20 @@ pub fn validate_stage_call_args(
     Ok(())
 }
 
+fn validate_stage_args_with_arity(
+    known_arity: bool,
+    args_info: &[ArgInfo],
+    args: &[&Array],
+) -> Result<(), CoreIrError> {
+    if known_arity && args_info.is_empty() && !args.is_empty() {
+        return Err(type_error(format!(
+            "compiled function expected 0 arguments, got {}",
+            args.len()
+        )));
+    }
+    validate_stage_call_args(args_info, args)
+}
+
 /// A lowered StableHLO computation ready to be inspected or compiled.
 #[derive(Clone, Debug)]
 pub struct Lowered {
@@ -134,13 +149,20 @@ pub struct Lowered {
     mlir_text: String,
     args_info: Vec<ArgInfo>,
     out_avals: Vec<crate::_src::core::AbstractValueRef>,
+    known_arity: bool,
 }
 
 impl Lowered {
-    /// Lower `jaxpr` to a [`Lowered`] StableHLO stage.
-    pub fn from_jaxpr(module_name: impl Into<String>, jaxpr: &Jaxpr) -> Result<Self, CoreIrError> {
+    /// Lower `jaxpr` with inlineable `consts` to a [`Lowered`] StableHLO stage,
+    /// returning the remaining runtime const indices.
+    pub fn from_jaxpr_with_consts(
+        module_name: impl Into<String>,
+        jaxpr: &Jaxpr,
+        consts: &[CoreIrValue],
+    ) -> Result<(Self, Vec<usize>), CoreIrError> {
         let name = module_name.into();
-        let mlir_text = lower_jaxpr_to_stablehlo(&name, jaxpr)?;
+        let (mlir_text, remaining_consts) =
+            lower_jaxpr_to_stablehlo_with_consts(&name, jaxpr, consts)?;
         let in_avals = jaxpr
             .invars()
             .read()
@@ -155,12 +177,21 @@ impl Lowered {
             .iter()
             .map(|atom| atom.aval())
             .collect::<Vec<_>>();
-        Ok(Self {
-            module_name: name,
-            mlir_text,
-            args_info: make_args_info(&in_avals, &[]),
-            out_avals,
-        })
+        Ok((
+            Self {
+                module_name: name,
+                mlir_text,
+                args_info: make_args_info(&in_avals, &[]),
+                out_avals,
+                known_arity: true,
+            },
+            remaining_consts,
+        ))
+    }
+
+    /// Lower `jaxpr` to a [`Lowered`] StableHLO stage.
+    pub fn from_jaxpr(module_name: impl Into<String>, jaxpr: &Jaxpr) -> Result<Self, CoreIrError> {
+        Self::from_jaxpr_with_consts(module_name, jaxpr, &[]).map(|(lowered, _)| lowered)
     }
 
     /// Construct a [`Lowered`] stage directly from textual StableHLO MLIR.
@@ -170,6 +201,7 @@ impl Lowered {
             mlir_text: mlir_text.into(),
             args_info: Vec::new(),
             out_avals: Vec::new(),
+            known_arity: false,
         }
     }
 
@@ -228,6 +260,7 @@ impl Lowered {
             executable,
             args_info: self.args_info.clone(),
             out_avals: self.out_avals.clone(),
+            known_arity: self.known_arity,
         })
     }
 
@@ -242,7 +275,19 @@ impl Lowered {
             executable,
             args_info: self.args_info.clone(),
             out_avals: self.out_avals.clone(),
+            known_arity: self.known_arity,
         })
+    }
+
+    /// Compile this lowered module with serialized [`CompilerOptionsContract`]
+    /// metadata (`executable_build_options`, `debug_options`, `profile_version`).
+    pub fn compile_with_contract(
+        &self,
+        client: &PjrtClient,
+        contract: &CompilerOptionsContract,
+    ) -> Result<Compiled, CompilerError> {
+        let serialized = contract.serialize_compile_options();
+        self.compile(client, &serialized)
     }
 }
 
@@ -257,6 +302,7 @@ pub struct Compiled {
     executable: PjrtLoadedExecutable,
     args_info: Vec<ArgInfo>,
     out_avals: Vec<crate::_src::core::AbstractValueRef>,
+    known_arity: bool,
 }
 
 impl Compiled {
@@ -274,7 +320,7 @@ impl Compiled {
     }
 
     pub fn validate_call_args(&self, args: &[&Array]) -> Result<(), CoreIrError> {
-        validate_stage_call_args(&self.args_info, args)
+        validate_stage_args_with_arity(self.known_arity, &self.args_info, args)
     }
 
     /// Return the replica count reported by the native executable.
@@ -299,7 +345,21 @@ impl Compiled {
         device: Option<&PjrtDevice>,
     ) -> Result<Vec<Array>, CoreIrError> {
         self.validate_call_args(args)?;
-        execute_compiled(&self.executable, args, device)
+        let buffers = execute_compiled_raw(&self.executable, args, device)?;
+        if buffers.len() == self.out_avals.len() {
+            let mut out = Vec::with_capacity(buffers.len());
+            for (buffer, aval) in buffers.into_iter().zip(&self.out_avals) {
+                if let Some(cmp) = aval.comparison()
+                    && let Ok(shape) = crate::_src::lax::eval::aval_shape(aval)
+                {
+                    out.push(Array::from_buffer_with_spec(buffer, shape, cmp.dtype));
+                } else {
+                    out.push(Array::from_buffer(buffer)?);
+                }
+            }
+            return Ok(out);
+        }
+        buffers.into_iter().map(Array::from_buffer).collect()
     }
 }
 
@@ -333,5 +393,35 @@ impl Wrapped {
     /// Lower the wrapped `Jaxpr` to StableHLO.
     pub fn lower(&self) -> Result<Lowered, CoreIrError> {
         Lowered::from_jaxpr(self.module_name.clone(), &self.jaxpr)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::_src::host_array::HostArray;
+
+    #[test]
+    fn lowered_distinguishes_zero_arg_jaxpr_from_raw_mlir() {
+        let arg = Array::from_host(HostArray::from_vec_f32(vec![1.0]));
+        let raw = Lowered::from_mlir_text("raw", "module {}");
+        assert!(!raw.known_arity);
+        assert!(validate_stage_args_with_arity(raw.known_arity, &raw.args_info, &[&arg]).is_ok());
+
+        let zero = Lowered {
+            module_name: "zero".to_owned(),
+            mlir_text: "module {}".to_owned(),
+            args_info: Vec::new(),
+            out_avals: Vec::new(),
+            known_arity: true,
+        };
+        assert!(zero.known_arity);
+        assert!(validate_stage_args_with_arity(zero.known_arity, &zero.args_info, &[]).is_ok());
+        assert_eq!(
+            validate_stage_args_with_arity(zero.known_arity, &zero.args_info, &[&arg])
+                .unwrap_err()
+                .to_string(),
+            "compiled function expected 0 arguments, got 1"
+        );
     }
 }

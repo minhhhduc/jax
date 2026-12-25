@@ -397,6 +397,9 @@ pub struct PjrtLoadedExecutable {
     destroy: PJRT_LoadedExecutable_Destroy,
     executable: Cell<Option<NonNull<PJRT_LoadedExecutable>>>,
     cached_num_outputs: OnceLock<usize>,
+    cached_execute: OnceLock<PJRT_LoadedExecutable_Execute>,
+    cached_buffer_ops: OnceLock<PjrtBufferOperations>,
+    cached_event_ops: OnceLock<PjrtEventOperations>,
     _not_send_sync: PhantomData<*mut ()>,
 }
 
@@ -938,6 +941,9 @@ impl PjrtLoadedExecutable {
             destroy,
             executable: Cell::new(Some(executable)),
             cached_num_outputs: OnceLock::new(),
+            cached_execute: OnceLock::new(),
+            cached_buffer_ops: OnceLock::new(),
+            cached_event_ops: OnceLock::new(),
             _not_send_sync: PhantomData,
         })
     }
@@ -1025,6 +1031,36 @@ impl PjrtLoadedExecutable {
             .map_err(PjrtExecutableError::Client)
     }
 
+    fn cached_buffer_operations(&self) -> Result<PjrtBufferOperations, PjrtExecutableError> {
+        if let Some(&ops) = self.cached_buffer_ops.get() {
+            Ok(ops)
+        } else {
+            let ops = PjrtBuffer::bind_operations(&self.client)?;
+            let _ = self.cached_buffer_ops.set(ops);
+            Ok(ops)
+        }
+    }
+
+    fn cached_event_operations(&self) -> Result<PjrtEventOperations, PjrtExecutableError> {
+        if let Some(&ops) = self.cached_event_ops.get() {
+            Ok(ops)
+        } else {
+            let ops = PjrtEvent::bind_operations(&self.client)?;
+            let _ = self.cached_event_ops.set(ops);
+            Ok(ops)
+        }
+    }
+
+    fn cached_execute_fn(&self) -> Result<PJRT_LoadedExecutable_Execute, PjrtExecutableError> {
+        if let Some(&fn_ptr) = self.cached_execute.get() {
+            Ok(fn_ptr)
+        } else {
+            let fn_ptr = Self::bind_execute(&self.client)?;
+            let _ = self.cached_execute.set(fn_ptr);
+            Ok(fn_ptr)
+        }
+    }
+
     /// Execute with caller-owned pointer matrices and adopt successful outputs.
     ///
     /// `output_lists` contains one caller-owned row per device. Each row must
@@ -1106,14 +1142,15 @@ impl PjrtLoadedExecutable {
         }
 
         // Validate every output destructor before allowing the plugin to
-        // allocate execution results.
-        let buffer_operations = PjrtBuffer::bind_operations(&self.client)?;
+        // allocate execution results. Cache immutable per-client bindings once
+        // on this executable to avoid re-reading API slots every call.
+        let buffer_operations = self.cached_buffer_operations()?;
         let event_operations = if device_complete_events.is_some() {
-            Some(PjrtEvent::bind_operations(&self.client)?)
+            Some(self.cached_event_operations()?)
         } else {
             None
         };
-        let execute = Self::bind_execute(&self.client)?;
+        let execute = self.cached_execute_fn()?;
         let mut single_output_ptr = [ptr::null_mut()];
         let mut output_ptrs_vec: Vec<*mut *mut PJRT_Buffer>;
         let output_lists_ptr = if let [only_row] = output_lists {
@@ -1237,6 +1274,51 @@ impl PjrtLoadedExecutable {
             let _ = self.cached_num_outputs.set(n);
             n
         };
+        if num_devices == 1 && num_outputs == 1 && !request_device_complete_events {
+            if argument_lists.is_null() {
+                return Err(PjrtExecutableError::InvalidInput {
+                    operation: "loaded_executable_execute",
+                    detail: "nonzero num_devices with null argument_lists",
+                });
+            }
+            // Validate output destructor and cache bindings before allowing
+            // the plugin to allocate an execution result.
+            let buffer_operations = self.cached_buffer_operations()?;
+            let execute = self.cached_execute_fn()?;
+            let mut output_row: [*mut PJRT_Buffer; 1] = [ptr::null_mut()];
+            let mut output_lists_ptrs: [*mut *mut PJRT_Buffer; 1] = [output_row.as_mut_ptr()];
+            let mut args = PJRT_LoadedExecutable_Execute_Args {
+                struct_size: PJRT_LOADED_EXECUTABLE_EXECUTE_ARGS_SIZE,
+                extension_start: ptr::null_mut(),
+                executable: self.as_ptr(),
+                options,
+                argument_lists,
+                num_devices: 1,
+                num_args,
+                output_lists: output_lists_ptrs.as_mut_ptr(),
+                device_complete_events: ptr::null_mut(),
+                execute_device,
+            };
+            self.client
+                .call_operation(execute, &mut args, "loaded_executable_execute")
+                .map_err(PjrtExecutableError::Client)?;
+            if output_row[0].is_null() {
+                return Err(PjrtExecutableError::InvalidOutput {
+                    operation: "loaded_executable_execute",
+                    detail: "successful execution returned null or duplicate output handles",
+                });
+            }
+            // SAFETY: `output_row[0]` is a non-null uniquely owned buffer
+            // returned by a successful native execute call, and
+            // `buffer_operations` was validated against this client's API table.
+            let buffer = unsafe {
+                PjrtBuffer::from_raw_with_operations(&self.client, output_row[0], buffer_operations)?
+            };
+            return Ok(PjrtExecuteResult {
+                outputs: vec![vec![buffer]],
+                device_complete_events: None,
+            });
+        }
         let mut output_lists = Vec::new();
         output_lists.try_reserve_exact(num_devices).map_err(|_| {
             PjrtExecutableError::InvalidInput {

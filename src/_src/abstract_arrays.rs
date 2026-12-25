@@ -33,9 +33,9 @@ static INSTALLED_CONFIG: LazyLock<RwLock<DtypeConfig>> =
 static REGISTERED: LazyLock<()> = LazyLock::new(|| {
     register_pytype_aval_mapping::<bool>("bool", aval_fn_bool());
     register_pytype_aval_mapping::<i64>("int", aval_fn_int());
-    register_pytype_aval_mapping::<i32>("int", aval_fn_int());
-    register_pytype_aval_mapping::<u64>("int", aval_fn_int());
-    register_pytype_aval_mapping::<usize>("int", aval_fn_int());
+    register_pytype_aval_mapping::<i32>("int32", aval_fn_i32());
+    register_pytype_aval_mapping::<u64>("uint64", aval_fn_u64());
+    register_pytype_aval_mapping::<usize>("uintp", aval_fn_usize());
     register_pytype_aval_mapping::<BigInt>("int", aval_fn_int());
     register_pytype_aval_mapping::<f64>("float", aval_fn_float());
     register_pytype_aval_mapping::<String>("str", aval_fn_str());
@@ -52,7 +52,6 @@ static REGISTERED: LazyLock<()> = LazyLock::new(|| {
     register_literalable_scalar_type::<usize>();
     register_literalable_scalar_type::<BigInt>();
     register_literalable_scalar_type::<f64>();
-    register_literalable_scalar_type::<String>();
     register_literalable_scalar_type::<TypedInt>();
     register_literalable_scalar_type::<TypedFloat>();
     register_literalable_scalar_type::<TypedComplex>();
@@ -82,16 +81,45 @@ fn aval_fn_bool() -> PyTypeAvalFn {
     Arc::new(|_value: &CoreIrValue| Ok(AbstractValueRef::new(python_bool_aval())))
 }
 
+fn aval_fn_i32() -> PyTypeAvalFn {
+    Arc::new(|_value: &CoreIrValue| {
+        Ok(AbstractValueRef::new(ShapedArray::new(
+            Vec::new(),
+            DType::Int32,
+            false,
+        )))
+    })
+}
+
+fn aval_fn_u64() -> PyTypeAvalFn {
+    Arc::new(|_value: &CoreIrValue| {
+        Ok(AbstractValueRef::new(ShapedArray::new(
+            Vec::new(),
+            canonicalize_dtype(&runtime_config(), DType::Uint64),
+            false,
+        )))
+    })
+}
+
+fn aval_fn_usize() -> PyTypeAvalFn {
+    Arc::new(|_value: &CoreIrValue| {
+        let base = if usize::BITS >= 64 {
+            DType::Uint64
+        } else {
+            DType::Uint32
+        };
+        Ok(AbstractValueRef::new(ShapedArray::new(
+            Vec::new(),
+            canonicalize_dtype(&runtime_config(), base),
+            false,
+        )))
+    })
+}
+
 fn aval_fn_int() -> PyTypeAvalFn {
     Arc::new(|value: &CoreIrValue| {
         let any = &**value as &dyn Any;
         let big = if let Some(number) = any.downcast_ref::<i64>() {
-            BigInt::from(*number)
-        } else if let Some(number) = any.downcast_ref::<i32>() {
-            BigInt::from(*number)
-        } else if let Some(number) = any.downcast_ref::<u64>() {
-            BigInt::from(*number)
-        } else if let Some(number) = any.downcast_ref::<usize>() {
             BigInt::from(*number)
         } else if let Some(number) = any.downcast_ref::<BigInt>() {
             number.clone()

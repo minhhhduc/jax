@@ -16,7 +16,8 @@ fn scalar(value: &CoreIrValue) -> f64 {
     let host = (&**value as &dyn Any).downcast_ref::<HostArray>().unwrap();
     match host.storage() {
         HostStorage::F64(v) => v[0],
-        other => panic!("expected f64, got {other:?}"),
+        HostStorage::F32(v) => v[0] as f64,
+        other => panic!("expected float storage, got {other:?}"),
     }
 }
 

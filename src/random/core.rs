@@ -54,11 +54,7 @@ pub fn uniform(
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
     let _ = single_key(key)?;
-    let (nbits, nmant) = match dtype {
-        DType::Float32 => (32u32, 23u32),
-        DType::Float64 => (64u32, 52u32),
-        _ => return Err(type_error("uniform only accepts floating point dtypes.")),
-    };
+    let (nbits, nmant, _, _) = check_float("uniform", dtype)?;
     let size: usize = shape.iter().product();
     let bits = fry::random_bits(key, nbits, shape)?;
     let bits = host(&bits)?;
@@ -128,6 +124,18 @@ pub fn randint(
         return Err(type_error(format!(
             "randint only accepts 8-, 16-, 32-, or 64-bit dtypes, got {dtype}"
         )));
+    }
+    if nbits < 32 {
+        let min_rep: i128 = if signed { -(1i128 << (nbits - 1)) } else { 0 };
+        let max_rep: i128 = if signed {
+            (1i128 << (nbits - 1)) - 1
+        } else {
+            (1i128 << nbits) - 1
+        };
+        let lo = (minval as i128).clamp(min_rep, max_rep) as i64;
+        let hi = (maxval as i128).clamp(min_rep, max_rep + 1) as i64;
+        let wide = randint(key, lo, hi, shape, DType::Int32)?;
+        return crate::numpy::lax_numpy::astype(&wide, dtype);
     }
     let mask: u64 = if nbits == 64 {
         u64::MAX
@@ -301,11 +309,7 @@ pub fn cauchy(
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let eps = match dtype {
-        DType::Float32 => f32::EPSILON as f64,
-        DType::Float64 => f64::EPSILON,
-        _ => return Err(type_error("cauchy only accepts floating point dtypes.")),
-    };
+    let (_, _, _, eps) = check_float("cauchy", dtype)?;
     let values = uniform_values(key, eps, 1.0, shape, dtype)?
         .into_iter()
         .map(|value| (std::f64::consts::PI * (value - 0.5)).tan())
@@ -428,13 +432,61 @@ pub fn rademacher(
 }
 
 /// `random.normal` in the default `mode="low"`:
-/// `sqrt(2) * erfinv(u)` with `u ~ U(nextafter(-1, 0), 1)`.
+/// `sqrt(2) * erfinv(u)` with `u ~ U(nextafter(-1, 0), 1)`, and
+/// `(_re + 1j * _im) / sqrt(2)` for complex dtypes (`complex64`/`complex128`).
 pub fn normal(
     key: &CoreIrValue,
     shape: &[usize],
     dtype: DType,
 ) -> Result<CoreIrValue, CoreIrError> {
-    check_float("normal", dtype)?;
+    if matches!(dtype, DType::Complex64 | DType::Complex128) {
+        let real_dtype = if dtype == DType::Complex64 {
+            DType::Float32
+        } else {
+            DType::Float64
+        };
+        let keys = super::split(key, &[2])?;
+        let keys = host(&keys)?;
+        let kv: Vec<u32> = match keys.storage() {
+            HostStorage::U32(values) => values.clone(),
+            other => panic!("split returned non-u32 storage {other:?}"),
+        };
+        let key_re = Arc::new(HostArray::from_vec_u32(vec![kv[0], kv[1]])) as CoreIrValue;
+        let key_im = Arc::new(HostArray::from_vec_u32(vec![kv[2], kv[3]])) as CoreIrValue;
+        let re = normal(&key_re, shape, real_dtype)?;
+        let im = normal(&key_im, shape, real_dtype)?;
+        let re_vals = f64_values_of(&re);
+        let im_vals = f64_values_of(&im);
+        let inv_sqrt2 = std::f64::consts::FRAC_1_SQRT_2;
+        let storage = if dtype == DType::Complex64 {
+            HostStorage::C64(
+                re_vals
+                    .into_iter()
+                    .zip(im_vals)
+                    .map(|(r, i)| {
+                        num_complex::Complex32::new((r * inv_sqrt2) as f32, (i * inv_sqrt2) as f32)
+                    })
+                    .collect(),
+            )
+        } else {
+            HostStorage::C128(
+                re_vals
+                    .into_iter()
+                    .zip(im_vals)
+                    .map(|(r, i)| num_complex::Complex64::new(r * inv_sqrt2, i * inv_sqrt2))
+                    .collect(),
+            )
+        };
+        let array = HostArray::from_storage(shape.to_vec(), storage)
+            .map_err(|error| value_error(error.to_string()))?;
+        return Ok(Arc::new(array) as CoreIrValue);
+    }
+    float_storage_bits(dtype).ok_or_else(|| {
+        CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!("dtype argument to `normal` must be a float or complex dtype, got {dtype}"),
+        ))
+    })?;
     let lo = match dtype {
         DType::Float32 => (-1.0f32).next_up() as f64,
         _ => (-1.0f64).next_up(),
@@ -496,17 +548,130 @@ pub fn truncated_normal(
     dtype: DType,
     mode: &str,
 ) -> Result<CoreIrValue, CoreIrError> {
+    if !matches!(mode, "low" | "high" | "highest") {
+        return Err(value_error(format!(
+            "Must provide valid mode for truncated_normal, got: {mode}"
+        )));
+    }
     check_float("truncated_normal", dtype)?;
-    if mode != "low" {
+    if mode == "highest" {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::NotImplementedError,
-            format!(
-                "truncated_normal mode {mode:?} needs the fixed-point tail path; \
-                 only the low mode is translated"
-            ),
+            "truncated_normal mode \"highest\" needs the two-word fixed-point tail path",
         )));
     }
     let sqrt2 = std::f64::consts::SQRT_2;
+    let (min_out, max_out) = match dtype {
+        DType::Float32 => {
+            let lower = lower as f32;
+            let upper = upper as f32;
+            (lower.next_up() as f64, upper.next_down() as f64)
+        }
+        _ => (lower.next_up(), upper.next_down()),
+    };
+    if mode == "high" {
+        let bits = fry::random_bits(key, if dtype == DType::Float64 { 64 } else { 32 }, shape)?;
+        let bits_h = host(&bits)?;
+        let (lo_raw, hi_raw) = if dtype == DType::Float64 {
+            (lower, upper)
+        } else {
+            (lower as f32 as f64, upper as f32 as f64)
+        };
+        let flip = lo_raw > -hi_raw;
+        let (a, b) = if flip { (-hi_raw, -lo_raw) } else { (lo_raw, hi_raw) };
+        let ea = so_special::erf(a / sqrt2);
+        let eb = so_special::erf(b / sqrt2);
+        let qa_l = so_special::erfc(-a / sqrt2);
+        let qb_l = so_special::erfc(-b / sqrt2);
+        let qa_r = so_special::erfc(a / sqrt2);
+        let qb_r = so_special::erfc(b / sqrt2);
+        let delta_q = if b <= -1.0 { qb_l - qa_l } else { eb - ea };
+        let tiny = if dtype == DType::Float64 {
+            f64::MIN_POSITIVE
+        } else {
+            f32::MIN_POSITIVE as f64
+        };
+        let mut x_erfs = Vec::with_capacity(bits_h.size());
+        match bits_h.storage() {
+            HostStorage::U32(ws) => {
+                let scale = 2.0f32.powi(-32);
+                for &w in ws {
+                    let sign_bit = w & 0x8000_0000;
+                    let two_k = w << 1;
+                    let abs_x = ((two_k | 1) as f32) * scale;
+                    let q_s = ((!two_k) as f32) * scale;
+                    let s = if sign_bit != 0 { -abs_x } else { abs_x } as f64;
+                    let q_sd = q_s as f64;
+                    let neg = s < 0.0;
+                    let step = (0.5 * q_sd) * delta_q;
+                    let q_l = (if neg { qa_l + step } else { qb_l - step }).clamp(tiny, 2.0);
+                    let q_r = (if neg { qa_r - step } else { qb_r + step }).clamp(tiny, 2.0);
+                    let x_end = if neg { ea + step } else { eb - step };
+                    let x_mid = if q_sd < 0.5 {
+                        x_end
+                    } else {
+                        0.5 * (ea + eb) + 0.5 * s * delta_q
+                    };
+                    let x_erf = if q_l < 0.5 {
+                        q_l - 1.0
+                    } else if q_r < 0.5 {
+                        1.0 - q_r
+                    } else {
+                        x_mid
+                    };
+                    x_erfs.push(x_erf);
+                }
+            }
+            HostStorage::U64(ws) => {
+                let scale = 2.0f64.powi(-64);
+                for &w in ws {
+                    let sign_bit = w & 0x8000_0000_0000_0000;
+                    let two_k = w << 1;
+                    let abs_x = ((two_k | 1) as f64) * scale;
+                    let q_sd = ((!two_k) as f64) * scale;
+                    let s = if sign_bit != 0 { -abs_x } else { abs_x };
+                    let neg = s < 0.0;
+                    let step = (0.5 * q_sd) * delta_q;
+                    let q_l = (if neg { qa_l + step } else { qb_l - step }).clamp(tiny, 2.0);
+                    let q_r = (if neg { qa_r - step } else { qb_r + step }).clamp(tiny, 2.0);
+                    let x_end = if neg { ea + step } else { eb - step };
+                    let x_mid = if q_sd < 0.5 {
+                        x_end
+                    } else {
+                        0.5 * (ea + eb) + 0.5 * s * delta_q
+                    };
+                    let x_erf = if q_l < 0.5 {
+                        q_l - 1.0
+                    } else if q_r < 0.5 {
+                        1.0 - q_r
+                    } else {
+                        x_mid
+                    };
+                    x_erfs.push(x_erf);
+                }
+            }
+            other => {
+                return Err(type_error(format!(
+                    "random_bits returned unexpected storage {other:?}"
+                )));
+            }
+        }
+        let inputs = std::sync::Arc::new(float_array(x_erfs, dtype)) as CoreIrValue;
+        let inverse = crate::scipy::special::erfinv(&inputs)?;
+        let host_inverse = host(&inverse)?;
+        let mut values: Vec<f64> = match host_inverse.storage() {
+            HostStorage::F32(values) => values.iter().map(|&v| sqrt2 * v as f64).collect(),
+            HostStorage::F64(values) => values.iter().map(|&v| sqrt2 * v).collect(),
+            other => panic!("erfinv returned unexpected storage {other:?}"),
+        };
+        for v in &mut values {
+            if flip {
+                *v = -*v;
+            }
+            *v = v.clamp(min_out, max_out);
+        }
+        return reshape(float_array(values, dtype), shape);
+    }
     let lower_std = std::sync::Arc::new(float_array(vec![lower / sqrt2], dtype)) as CoreIrValue;
     let upper_std = std::sync::Arc::new(float_array(vec![upper / sqrt2], dtype)) as CoreIrValue;
     let a = crate::scipy::special::erf(&lower_std)?;
@@ -524,14 +689,6 @@ pub fn truncated_normal(
     let inputs = std::sync::Arc::new(float_array(uniforms, dtype)) as CoreIrValue;
     let inverse = crate::scipy::special::erfinv(&inputs)?;
     let host_inverse = host(&inverse)?;
-    let (min_out, max_out) = match dtype {
-        DType::Float32 => {
-            let lower = lower as f32;
-            let upper = upper as f32;
-            (lower.next_up() as f64, upper.next_down() as f64)
-        }
-        _ => (lower.next_up(), upper.next_down()),
-    };
     let mut values: Vec<f64> = match host_inverse.storage() {
         HostStorage::F32(values) => values.iter().map(|&value| sqrt2 * value as f64).collect(),
         HostStorage::F64(values) => values.iter().map(|&value| sqrt2 * value).collect(),
@@ -1194,6 +1351,17 @@ pub fn choice(
     let dtype = jax_numpy_int();
     let n_draws: usize = shape.iter().product();
     if n_draws == 0 {
+        if let Some(pop) = population {
+            let pop_h = host(pop)?;
+            let mut out_shape = shape.to_vec();
+            if !pop_h.shape().is_empty() {
+                out_shape.extend_from_slice(&pop_h.shape()[1..]);
+            }
+            let empty_storage = crate::_src::host_array::nums_to_storage(&[], pop_h.dtype());
+            let arr = HostArray::from_storage(out_shape, empty_storage)
+                .map_err(|error| value_error(error.to_string()))?;
+            return Ok(Arc::new(arr) as CoreIrValue);
+        }
         return reshape(HostArray::from_vec_i32(Vec::new()), shape);
     }
     if n_inputs == 0 {
@@ -1348,10 +1516,7 @@ fn cholesky(matrix: &[f64], n: usize) -> Vec<f64> {
     lower
 }
 
-/// `random.multivariate_normal` with the default `cholesky` factorization.
-///
-/// The `svd`/`eigh` methods would need `jax.lax.linalg.svd`/`eigh`; they are
-/// rejected explicitly instead of being silently mapped onto Cholesky.
+/// `random.multivariate_normal` supporting `cholesky`, `svd`, and `eigh`.
 pub fn multivariate_normal(
     key: &CoreIrValue,
     mean: &CoreIrValue,
@@ -1361,14 +1526,10 @@ pub fn multivariate_normal(
     method: &str,
 ) -> Result<CoreIrValue, CoreIrError> {
     check_float("multivariate_normal", dtype)?;
-    if method != "cholesky" {
-        return Err(CoreIrError::Source(SourceError::new(
-            SourceErrorClass::NotImplementedError,
-            format!(
-                "multivariate_normal method {method:?} needs lax.linalg factorization; \
-                 only 'cholesky' is translated"
-            ),
-        )));
+    if !matches!(method, "svd" | "eigh" | "cholesky") {
+        return Err(value_error(
+            "method must be one of {'svd', 'eigh', 'cholesky'}",
+        ));
     }
     let mean_host = host(mean)?;
     let cov_host = host(cov)?;
@@ -1443,12 +1604,43 @@ pub fn multivariate_normal(
         let cov_index = broadcast_index(index, &batch_shape, &cov_batch);
         let mu = &mean_values[mean_index * n..mean_index * n + n];
         let matrix = &cov_values[cov_index * n * n..cov_index * n * n + n * n];
-        let lower = cholesky(matrix, n);
+        let factor = match method {
+            "svd" => {
+                let mat = faer::Mat::from_fn(n, n, |r, c| matrix[r * n + c]);
+                let svd = mat.thin_svd().expect("faer thin_svd converges");
+                let u = svd.U();
+                let s = svd.S().column_vector();
+                let mut f = vec![0.0; n * n];
+                for r in 0..n {
+                    for c in 0..n {
+                        f[r * n + c] = u[(r, c)] * s[c].max(0.0).sqrt();
+                    }
+                }
+                f
+            }
+            "eigh" => {
+                let mat = faer::Mat::from_fn(n, n, |r, c| matrix[r * n + c]);
+                let eig = mat
+                    .self_adjoint_eigen(faer::Side::Lower)
+                    .expect("faer self_adjoint_eigen converges");
+                let v = eig.U();
+                let w = eig.S().column_vector();
+                let mut f = vec![0.0; n * n];
+                for r in 0..n {
+                    for c in 0..n {
+                        f[r * n + c] = v[(r, c)] * w[c].max(0.0).sqrt();
+                    }
+                }
+                f
+            }
+            _ => cholesky(matrix, n),
+        };
         let z = &normal_values[index * n..index * n + n];
         for row in 0..n {
             let mut value = mu[row];
-            for column in 0..=row {
-                value += lower[row * n + column] * z[column];
+            let cols = if method == "cholesky" { row + 1 } else { n };
+            for column in 0..cols {
+                value += factor[row * n + column] * z[column];
             }
             samples.push(value);
         }

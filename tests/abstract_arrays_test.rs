@@ -82,6 +82,31 @@ fn text_is_not_a_valid_jax_type() {
         "Argument 'hello' of type str is not a valid JAX type"
     );
     assert!(!valid_jaxtype(&value_of("hello".to_owned())));
+    assert!(!is_literalable(&value_of("hello".to_owned())));
+}
+
+#[test]
+fn fixed_width_rust_ints_abstractify_as_strong_dtypes() {
+    let _lock = config_lock();
+    ensure_registered();
+    set_dtype_config(DtypeConfig {
+        enable_x64: true,
+        ..DtypeConfig::default()
+    });
+    let i32_aval = typeof_value(&value_of(5_i32)).unwrap();
+    assert_eq!(i32_aval.str_short(true, false).unwrap(), "i32[]");
+    assert!(!i32_aval.comparison().unwrap().weak_type);
+
+    let u64_aval = typeof_value(&value_of(u64::MAX)).unwrap();
+    assert_eq!(u64_aval.str_short(true, false).unwrap(), "u64[]");
+    assert!(!u64_aval.comparison().unwrap().weak_type);
+
+    let usize_aval = typeof_value(&value_of(7_usize)).unwrap();
+    assert!(!usize_aval.comparison().unwrap().weak_type);
+
+    set_dtype_config(DtypeConfig::default());
+    let u64_32 = typeof_value(&value_of(u64::MAX)).unwrap();
+    assert_eq!(u64_32.str_short(true, false).unwrap(), "u32[]");
 }
 
 #[test]

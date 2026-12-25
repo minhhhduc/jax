@@ -14,7 +14,9 @@ fn runtime_helpers_behave_as_expected() {
     clear_flag_prefixes();
     let k2 = compute_cache_key("mod", "cpu", "h");
     assert_ne!(k1, k2);
-    assert_eq!(k1.len(), 16);
+    let digest = k1.strip_prefix("module-").expect("expected module name prefix");
+    assert_eq!(digest.len(), 64);
+    assert!(digest.bytes().all(|b| b.is_ascii_hexdigit()));
 
     assert!(check_valid_compute_type("device_host").is_ok());
     assert!(check_valid_compute_type("gpu_stream:1").is_ok());

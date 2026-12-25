@@ -57,12 +57,14 @@ fn fft_ifft_and_rfft_irfft_round_trip() {
 }
 
 #[test]
-fn fft_shift_contract_rejects_scalar_inputs_without_panicking() {
+fn fft_shift_contract_returns_scalar_unchanged() {
     let scalar = Arc::new(
         HostArray::from_vec_f32(vec![1.0])
             .reshape(&[])
             .unwrap(),
     ) as CoreIrValue;
-    assert!(fft::fftshift(&scalar).is_err());
-    assert!(fft::ifftshift(&scalar).is_err());
+    let out = fft::fftshift(&scalar).unwrap();
+    let iout = fft::ifftshift(&scalar).unwrap();
+    assert_eq!(data_f32(&out), vec![1.0]);
+    assert_eq!(data_f32(&iout), vec![1.0]);
 }

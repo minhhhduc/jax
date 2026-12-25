@@ -13,6 +13,23 @@ fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
 }
 
+fn take_fill_default(dtype: DType) -> Num {
+    match dtype {
+        DType::Float32 | DType::Float64 => Num::F(f64::NAN),
+        DType::Complex64 | DType::Complex128 => Num::C(f64::NAN, f64::NAN),
+        DType::Int8 => Num::I(i8::MIN as i128),
+        DType::Int16 => Num::I(i16::MIN as i128),
+        DType::Int32 => Num::I(i32::MIN as i128),
+        DType::Int64 => Num::I(i64::MIN as i128),
+        DType::Uint8 => Num::U(u8::MAX as u128),
+        DType::Uint16 => Num::U(u16::MAX as u128),
+        DType::Uint32 => Num::U(u32::MAX as u128),
+        DType::Uint64 => Num::U(u64::MAX as u128),
+        DType::Bool => Num::I(1),
+        _ => Num::I(0),
+    }
+}
+
 pub fn take(
     x: &CoreIrValue,
     indices: &[i64],
@@ -22,22 +39,67 @@ pub fn take(
         Some(_) => x.clone(),
         None => ravel(x)?,
     };
-    let rank = host_shape(&source)?.len();
+    let arr = host_array(&source)?;
+    let in_shape = arr.shape().to_vec();
+    let rank = in_shape.len();
     let axis = match axis {
         Some(axis) => canonicalize_axis(axis, rank)?,
         None => 0,
     };
-    let array = host_array(&source)?
-        .take(indices, axis)
+    let axis_size = in_shape[axis] as i128;
+    let in_values = storage_to_nums(arr.storage());
+    let in_strides = row_major_strides(&in_shape);
+    let mut out_shape = in_shape.clone();
+    out_shape[axis] = indices.len();
+    let out_size: usize = out_shape.iter().product();
+    let fill = take_fill_default(arr.dtype());
+    let normalized: Vec<Option<usize>> = indices
+        .iter()
+        .map(|&idx| {
+            let mut v = i128::from(idx);
+            if v < 0 {
+                v += axis_size;
+            }
+            if v >= 0 && v < axis_size {
+                Some(v as usize)
+            } else {
+                None
+            }
+        })
+        .collect();
+    let mut out = Vec::with_capacity(out_size);
+    for flat in 0..out_size {
+        let mut remainder = flat;
+        let mut src = 0usize;
+        let mut missing = false;
+        for dim in (0..out_shape.len()).rev() {
+            let size = out_shape[dim];
+            let coord = if size == 0 { 0 } else { remainder % size };
+            remainder /= size.max(1);
+            if dim == axis {
+                match normalized[coord] {
+                    Some(c) => src += c * in_strides[dim],
+                    None => {
+                        missing = true;
+                        break;
+                    }
+                }
+            } else {
+                src += coord * in_strides[dim];
+            }
+        }
+        out.push(if missing { fill } else { in_values[src] });
+    }
+    let result = HostArray::from_storage(out_shape, nums_to_storage(&out, arr.dtype()))
         .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(array) as CoreIrValue)
+    Ok(std::sync::Arc::new(result) as CoreIrValue)
 }
 
 /// `jnp.take_along_axis`.
 ///
 /// `mode` is `"fill"` (default; out-of-bounds reads produce the fill value,
-/// NaN for inexact dtypes and zero otherwise) or `"clip"`. Negative indices
-/// wrap when `wrap_negative` is set, matching the source.
+/// NaN for inexact dtypes and zero otherwise), `"clip"`, or `"one_hot"`. Negative
+/// indices wrap when `wrap_negative` is set, matching the source.
 pub fn take_along_axis(
     arr: &CoreIrValue,
     indices: &CoreIrValue,
@@ -46,7 +108,7 @@ pub fn take_along_axis(
     mode: &str,
     fill_value: Option<&CoreIrValue>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    if !matches!(mode, "fill" | "clip") {
+    if !matches!(mode, "fill" | "clip" | "one_hot") {
         return Err(value_error(format!(
             "take_along_axis mode must be 'fill' or 'clip', got {mode:?}"
         )));
@@ -102,10 +164,27 @@ pub fn take_along_axis(
         .map_err(|error| value_error(error.to_string()))?;
     let axis_size = arr_shape[axis];
     if axis_size == 0 {
-        return Ok(std::sync::Arc::new(
-            HostArray::zeros(out_shape, array_host.dtype())
+        let out_size: usize = out_shape.iter().product();
+        let fill = match fill_value {
+            Some(value) => storage_to_nums(host_array(value)?.storage())
+                .first()
+                .copied()
+                .unwrap_or(fill_default(array_host.dtype())),
+            None => match mode {
+                "clip" => Num::I(0),
+                _ => fill_default(array_host.dtype()),
+            },
+        };
+        let storage = match mode {
+            "clip" => HostArray::zeros(out_shape, array_host.dtype())
                 .map_err(|error| shape_error(error.to_string()))?,
-        ) as CoreIrValue);
+            _ => HostArray::from_storage(
+                out_shape,
+                nums_to_storage(&vec![fill; out_size], array_host.dtype()),
+            )
+            .map_err(|error| shape_error(error.to_string()))?,
+        };
+        return Ok(std::sync::Arc::new(storage) as CoreIrValue);
     }
     let fill = match fill_value {
         Some(value) => storage_to_nums(host_array(value)?.storage())
@@ -194,6 +273,11 @@ pub fn nonzero(
     let array = host_array(a)?;
     let shape = array.shape().to_vec();
     let rank = shape.len();
+    if rank == 0 {
+        return Err(value_error(
+            "Calling nonzero on 0d arrays is not allowed. Use jnp.atleast_1d(scalar).nonzero() instead.",
+        ));
+    }
     let strides = row_major_strides(&shape);
     let values = storage_to_nums(array.storage());
     let truthy: Vec<bool> = values
@@ -235,15 +319,25 @@ pub fn nonzero(
 
 /// `jnp.argwhere`: the non-zero indices stacked as rows.
 pub fn argwhere(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let columns = nonzero(a, None, None)?;
-    let rank = columns.len();
-    if rank == 0 {
+    let array = host_array(a)?;
+    if array.shape().is_empty() {
+        let truthy = storage_to_nums(array.storage())
+            .first()
+            .is_some_and(|&value| match value {
+                Num::I(value) => value != 0,
+                Num::U(value) => value != 0,
+                Num::F(value) => value != 0.0,
+                Num::C(re, im) => re != 0.0 || im != 0.0,
+            });
+        let rows = if truthy { 1isize } else { 0isize };
         return Ok(Arc::new(
             HostArray::from_vec_i32(Vec::new())
-                .reshape(&[0, 0])
+                .reshape(&[rows, 0])
                 .map_err(|error| shape_error(error.to_string()))?,
         ) as CoreIrValue);
     }
+    let columns = nonzero(a, None, None)?;
+    let rank = columns.len();
     let count = host_array(&columns[0])?.shape()[0];
     let mut stacked = Vec::with_capacity(rank * count);
     let datas: Vec<Vec<i64>> = columns
@@ -275,18 +369,35 @@ pub fn diff(
     prepend: Option<&CoreIrValue>,
     append: Option<&CoreIrValue>,
 ) -> Result<CoreIrValue, CoreIrError> {
+    if n == 0 {
+        return Ok(Arc::clone(a));
+    }
     let mut current = match (prepend, append) {
         (None, None) => Arc::clone(a) as CoreIrValue,
         _ => {
-            let rank = host_shape(a)?.len();
+            let a_shape = host_shape(a)?;
+            let rank = a_shape.len();
             let axis = canonicalize_axis(axis, rank)?;
+            let align_ext = |ext: &CoreIrValue| -> Result<CoreIrValue, CoreIrError> {
+                let ext_host = host_array(ext)?;
+                if ext_host.shape().is_empty() {
+                    let mut target = a_shape.clone();
+                    target[axis] = 1;
+                    let b = ext_host
+                        .broadcast_to(&target)
+                        .map_err(|e| shape_error(e.to_string()))?;
+                    Ok(Arc::new(b) as CoreIrValue)
+                } else {
+                    Ok(Arc::clone(ext))
+                }
+            };
             let mut parts: Vec<CoreIrValue> = Vec::new();
             if let Some(prepend) = prepend {
-                parts.push(Arc::clone(prepend));
+                parts.push(align_ext(prepend)?);
             }
             parts.push(Arc::clone(a));
             if let Some(append) = append {
-                parts.push(Arc::clone(append));
+                parts.push(align_ext(append)?);
             }
             crate::_src::lax::lax::concatenate(&parts, axis)?
         }
@@ -297,9 +408,12 @@ pub fn diff(
         let rank = shape.len();
         let axis = canonicalize_axis(axis, rank)?;
         if shape[axis] < 2 {
-            return Err(value_error(
-                "diff requires at least 2 elements along the axis",
-            ));
+            let mut out_shape = shape;
+            out_shape[axis] = 0;
+            return Ok(Arc::new(
+                HostArray::zeros(out_shape, array.dtype())
+                    .map_err(|error| shape_error(error.to_string()))?,
+            ) as CoreIrValue);
         }
         let strides = row_major_strides(&shape);
         let values = storage_to_nums(array.storage());
@@ -352,25 +466,44 @@ pub fn roll(
     shifts: &[isize],
     axes: Option<&[isize]>,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let array = host_array(a)?.clone();
-    let mut current = array;
-    let rank = current.shape().len();
-    let axes: Vec<usize> = match axes {
-        None => (0..rank).collect(),
-        Some(axes) => axes
-            .iter()
-            .map(|&axis| canonicalize_axis(axis, rank))
-            .collect::<Result<Vec<_>, _>>()?,
+    let orig = host_array(a)?.into_owned();
+    let orig_shape = orig.shape().to_vec();
+    if orig_shape.is_empty() || orig.size() == 0 {
+        return Ok(Arc::new(orig) as CoreIrValue);
+    }
+    let (mut current, ops, restore_shape) = match axes {
+        None => {
+            let flat = orig
+                .reshape(&[-1])
+                .map_err(|error| shape_error(error.to_string()))?;
+            let total: isize = shifts.iter().copied().sum();
+            (flat, vec![(0usize, total)], Some(orig_shape))
+        }
+        Some(axes) => {
+            let rank = orig_shape.len();
+            let norm_axes: Vec<usize> = axes
+                .iter()
+                .map(|&axis| canonicalize_axis(axis, rank))
+                .collect::<Result<Vec<_>, _>>()?;
+            let pairs: Vec<(usize, isize)> = if norm_axes.is_empty() || shifts.is_empty() {
+                Vec::new()
+            } else if shifts.len() == 1 {
+                norm_axes.iter().map(|&ax| (ax, shifts[0])).collect()
+            } else if norm_axes.len() == 1 {
+                shifts.iter().map(|&sh| (norm_axes[0], sh)).collect()
+            } else if shifts.len() == norm_axes.len() {
+                norm_axes.into_iter().zip(shifts.iter().copied()).collect()
+            } else {
+                return Err(value_error("shift and axis must have the same length"));
+            };
+            (orig, pairs, None)
+        }
     };
-    for (position, &shift) in shifts.iter().enumerate() {
-        let axis = if axes.is_empty() {
-            0
-        } else {
-            axes[position % axes.len()]
-        };
+    let rank = current.shape().len();
+    for (axis, shift) in ops {
         let shape = current.shape().to_vec();
         let length = shape[axis];
-        if length == 0 {
+        if length == 0 || current.size() == 0 {
             continue;
         }
         let mut out_shape = shape.clone();
@@ -378,6 +511,9 @@ pub fn roll(
         let strides = row_major_strides(&shape);
         let out_strides = row_major_strides(&out_shape);
         let values = storage_to_nums(current.storage());
+        if values.is_empty() {
+            continue;
+        }
         let mut output = vec![values[0]; values.len()];
         let shift = ((shift % length as isize) + length as isize) as usize % length;
         let out_size: usize = out_shape.iter().product();
@@ -398,6 +534,12 @@ pub fn roll(
             *slot = values[base + source * strides[axis]];
         }
         current = HostArray::from_storage(out_shape, nums_to_storage(&output, current.dtype()))
+            .map_err(|error| shape_error(error.to_string()))?;
+    }
+    if let Some(shape) = restore_shape {
+        let signed: Vec<isize> = shape.into_iter().map(|d| d as isize).collect();
+        current = current
+            .reshape(&signed)
             .map_err(|error| shape_error(error.to_string()))?;
     }
     Ok(Arc::new(current) as CoreIrValue)
@@ -423,14 +565,28 @@ pub fn put(
     v: &CoreIrValue,
     mode: &str,
 ) -> Result<CoreIrValue, CoreIrError> {
-    let arr = host_array(a)?;
-    let shape = arr.shape().to_vec();
-    let mut values = storage_to_nums(arr.storage());
-    let repl = storage_to_nums(host_array(v)?.storage());
-    let n = values.len();
-    if n == 0 || repl.is_empty() {
+    if ind.is_empty() {
         return Ok(Arc::clone(a));
     }
+    let arr = host_array(a)?;
+    let repl = storage_to_nums(host_array(v)?.storage());
+    if arr.size() == 0 || repl.is_empty() {
+        return Ok(Arc::clone(a));
+    }
+    if mode == "raise" {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::NotImplementedError,
+            "The 'raise' mode to jnp.put is not supported.",
+        )));
+    }
+    if !matches!(mode, "" | "wrap" | "clip") {
+        return Err(value_error(format!(
+            "mode should be one of 'wrap' or 'clip'; got mode='{mode}'"
+        )));
+    }
+    let shape = arr.shape().to_vec();
+    let mut values = storage_to_nums(arr.storage());
+    let n = values.len();
     for (k, &idx) in ind.iter().enumerate() {
         let pos = match mode {
             "wrap" => idx.rem_euclid(n as isize) as usize,
@@ -438,7 +594,7 @@ pub fn put(
             _ => {
                 let p = if idx < 0 { idx + n as isize } else { idx };
                 if p < 0 || p >= n as isize {
-                    return Err(value_error(format!("index {idx} is out of bounds for size {n}")));
+                    continue;
                 }
                 p as usize
             }
@@ -462,10 +618,10 @@ pub fn place(
     let masks = storage_to_nums(host_array(mask)?.storage());
     let repl = storage_to_nums(host_array(vals)?.storage());
     if values.len() != masks.len() {
-        return Err(value_error("place: arr and mask must have the same number of elements"));
+        return Err(value_error("place: arr and mask must be the same size"));
     }
     if repl.is_empty() {
-        return Ok(Arc::clone(arr));
+        return Err(value_error("Cannot place values from an empty array"));
     }
     let mut ri = 0usize;
     for (slot, m) in values.iter_mut().zip(masks.iter()) {
@@ -520,10 +676,28 @@ pub fn put_along_axis(
     }
     let mut out_nums = storage_to_nums(a.storage());
     let idx_nums = storage_to_nums(idx_arr.storage());
-    let val_nums = storage_to_nums(host_array(values)?.storage());
-    if val_nums.is_empty() {
-        return Err(value_error("put_along_axis values must not be empty"));
+    let val_host = host_array(values)?;
+    let val_shape = val_host.shape().to_vec();
+    let format_shape = |s: &[usize]| match s {
+        [] => "()".to_owned(),
+        [d] => format!("({d},)"),
+        many => format!(
+            "({})",
+            many.iter().map(usize::to_string).collect::<Vec<_>>().join(", ")
+        ),
+    };
+    let val_broadcast = crate::_src::host_array::broadcast_shapes(&val_shape, &idx_shape);
+    if !matches!(val_broadcast.as_deref(), Ok(shape) if shape == idx_shape.as_slice()) {
+        return Err(value_error(format!(
+            "put_along_axis argument 'values' must be broadcastable to 'indices'. Got values.shape={} and indices.shape={}.",
+            format_shape(&val_shape),
+            format_shape(&idx_shape),
+        )));
     }
+    let val_b = val_host
+        .broadcast_to(&idx_shape)
+        .map_err(|e| shape_error(e.to_string()))?;
+    let val_nums = storage_to_nums(val_b.storage());
     let out_strides = row_major_strides(&shape);
     let idx_strides = row_major_strides(&idx_shape);
     for (flat, &idx_num) in idx_nums.iter().enumerate() {
@@ -540,9 +714,32 @@ pub fn put_along_axis(
             };
             target_flat += mapped * out_strides[dim];
         }
-        out_nums[target_flat] = val_nums[flat % val_nums.len()];
+        out_nums[target_flat] = val_nums[flat];
     }
     let out = HostArray::from_storage(shape, nums_to_storage(&out_nums, a.dtype()))
         .map_err(|e| shape_error(e.to_string()))?;
     Ok(Arc::new(out) as CoreIrValue)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn roll_empty_and_take_along_axis_zero_size_fill() {
+        let empty = Arc::new(HostArray::zeros(vec![0, 3], DType::Float32).unwrap()) as CoreIrValue;
+        let rolled = roll(&empty, &[1], Some(&[1])).unwrap();
+        assert_eq!(host_array(&rolled).unwrap().shape(), &[0, 3]);
+
+        let idx = Arc::new(
+            HostArray::from_storage(vec![2, 3], HostStorage::I32(vec![0, 1, 0, 0, 1, 0])).unwrap(),
+        ) as CoreIrValue;
+        let taken = take_along_axis(&empty, &idx, Some(0), false, "fill", None).unwrap();
+        let taken_h = host_array(&taken).unwrap();
+        let HostStorage::F32(vals) = taken_h.storage() else {
+            panic!("expected f32");
+        };
+        assert_eq!(vals.len(), 6);
+        assert!(vals.iter().all(|v| v.is_nan()));
+    }
 }

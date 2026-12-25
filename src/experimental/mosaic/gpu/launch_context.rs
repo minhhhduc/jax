@@ -304,6 +304,11 @@ impl TileTransform {
         self.validate_tiling(shape.len())?;
         let tiling_rank = self.tiling.len();
         let suffix = &shape[shape.len() - tiling_rank..];
+        if tiling_rank == 0 && !shape.is_empty() {
+            return Err(value_error(
+                "zip() argument 1 is longer than argument 2",
+            ));
+        }
         match self.rounding {
             None => {
                 for (&size, &tile) in suffix.iter().zip(&self.tiling) {
@@ -374,31 +379,36 @@ impl TransposeTransform {
         if unique.len() != permutation.len() {
             return Err(value_error("All elements of `permutation` must be unique"));
         }
-        if unique != (0..permutation.len()).collect::<Vec<_>>() {
-            return Err(value_error(format!(
-                "Permutation must contain each dimension exactly once, got {permutation:?}"
-            )));
-        }
         Ok(Self { permutation })
+    }
+
+    fn gather(&self, values: &[usize]) -> Result<Vec<usize>, CoreIrError> {
+        self.permutation
+            .iter()
+            .map(|&index| {
+                values.get(index).copied().ok_or_else(|| {
+                    CoreIrError::Source(SourceError::new(
+                        SourceErrorClass::IndexError,
+                        "tuple index out of range",
+                    ))
+                })
+            })
+            .collect()
     }
 
     /// Source `transform_shape`.
     pub fn transform_shape(&self, shape: &[usize]) -> Result<Vec<usize>, CoreIrError> {
-        Ok(self.permutation.iter().map(|&index| shape[index]).collect())
+        self.gather(shape)
     }
 
     /// Source `transform_strides`.
     pub fn transform_strides(&self, strides: &[usize]) -> Result<Vec<usize>, CoreIrError> {
-        Ok(self
-            .permutation
-            .iter()
-            .map(|&index| strides[index])
-            .collect())
+        self.gather(strides)
     }
 
     /// Source `transform_index`.
     pub fn transform_index(&self, idx: &[usize]) -> Result<Vec<usize>, CoreIrError> {
-        Ok(self.permutation.iter().map(|&index| idx[index]).collect())
+        self.gather(idx)
     }
 
     /// Source `batch`.

@@ -160,6 +160,7 @@ fn host_int_range_is_checked_without_narrowing_python_ints() {
 #[test]
 fn catalog_categories_and_item_sizes_preserve_subbyte_types() {
     assert_eq!(itemsize_bits(DType::Bool).unwrap(), 8);
+    assert_eq!(itemsize_bits(DType::Bfloat16).unwrap(), 16);
     assert_eq!(itemsize_bits(DType::Int4).unwrap(), 4);
     assert_eq!(itemsize_bits(DType::Float6E2M3Fn).unwrap(), 6);
     assert!(issubdtype(DType::Int4, DTypeKind::SignedInteger));

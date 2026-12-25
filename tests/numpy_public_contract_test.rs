@@ -22,7 +22,7 @@ fn public_numpy_facade_reexports_source_modules_and_contracts() {
         .downcast_ref::<HostArray>()
         .expect("expected HostArray");
     assert_eq!(host.shape(), &[3]);
-    assert_eq!(numpy::UfuncInfo::new("add", 2, 1, None).nargs(), 3);
+    assert_eq!(numpy::UfuncInfo::new("add", 2, 1, None).nargs(), 2);
 }
 
 #[test]

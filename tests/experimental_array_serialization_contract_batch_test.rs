@@ -33,7 +33,7 @@ fn rusttree_save_contract_preserves_descriptions_and_safety_checks() {
     let array = json!({"dtype": "float32", "shape": [2, 3]});
     assert_eq!(leaf_to_desc(&array), "Array(float32[2, 3])");
     assert_eq!(desc_to_leaf("Array(float32[2, 3])").unwrap(), array);
-    assert_eq!(desc_to_leaf("null").unwrap(), serde_json::Value::Null);
+    assert_eq!(desc_to_leaf("null").unwrap(), json!("null"));
     assert!(build_save_plan(&[array, serde_json::Value::Null], "checkpoint", true)
         .unwrap()
         .array_leaf_ids

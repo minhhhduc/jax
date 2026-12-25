@@ -9,11 +9,9 @@ use core::marker::PhantomData;
 use core::mem::{align_of, offset_of, size_of};
 use core::ptr::{self, NonNull};
 use std::alloc::{Layout, alloc, dealloc};
-use std::cell::Cell;
 use std::collections::HashMap;
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::rc::{Rc, Weak};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, RwLock, Weak};
 
 use crate::pjrt_c_api::{PJRT_API_PREFIX_SIZE, PJRT_Api};
 use crate::pjrt_error::{

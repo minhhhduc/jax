@@ -73,7 +73,10 @@ pub fn dense_apply(
 
 /// Elementwise ReLU layer (`stax.Relu`).
 pub fn relu(inputs: &[f64]) -> Vec<f64> {
-    inputs.iter().map(|&v| v.max(0.0)).collect()
+    inputs
+        .iter()
+        .map(|&v| if v.is_nan() { v } else { v.max(0.0) })
+        .collect()
 }
 
 /// Elementwise sigmoid layer (`stax.Sigmoid`).
@@ -102,8 +105,8 @@ pub fn log_softmax(inputs: &[f64]) -> Vec<f64> {
         return Vec::new();
     }
     let max_v = inputs.iter().copied().fold(f64::NEG_INFINITY, f64::max);
-    let lse = inputs.iter().map(|&v| (v - max_v).exp()).sum::<f64>().ln() + max_v;
-    inputs.iter().map(|&v| v - lse).collect()
+    let log_sum = inputs.iter().map(|&v| (v - max_v).exp()).sum::<f64>().ln();
+    inputs.iter().map(|&v| (v - max_v) - log_sum).collect()
 }
 
 /// Stable `softmax` over a 1-D slice (`stax.Softmax`).
@@ -445,10 +448,7 @@ pub fn convolution_transpose_descriptor(
     )
 }
 
-pub fn dense(out_dim: usize) -> Result<LayerContract, CoreIrError> {
-    if out_dim == 0 {
-        return Err(value_error("out_dim must be positive"));
-    }
+pub fn dense(_out_dim: usize) -> Result<LayerContract, CoreIrError> {
     Ok(layer("Dense"))
 }
 
@@ -565,15 +565,27 @@ pub fn ConvTranspose(
 pub fn BatchNorm(
     axis: &[isize],
     epsilon: f64,
-    _center: bool,
-    _scale: bool,
+    center: bool,
+    scale: bool,
 ) -> Result<LayerContract, CoreIrError> {
     if axis.is_empty() || epsilon < 0.0 {
         return Err(value_error(
             "axis must be non-empty and epsilon non-negative",
         ));
     }
-    Ok(LayerContract::new("BatchNorm", true, true, false, Some(1)))
+    let name = match (center, scale) {
+        (true, true) => "BatchNorm",
+        (true, false) => "BatchNorm(center)",
+        (false, true) => "BatchNorm(scale)",
+        (false, false) => "BatchNorm(standardize)",
+    };
+    Ok(LayerContract::new(
+        name,
+        center || scale,
+        true,
+        false,
+        Some(1),
+    ))
 }
 
 pub fn batch_norm_default(center: bool, scale: bool) -> Result<LayerContract, CoreIrError> {
@@ -717,10 +729,7 @@ pub const Selu: LayerContract = LayerContract::new("Selu", true, true, false, So
 #[allow(non_upper_case_globals)]
 pub const Gelu: LayerContract = LayerContract::new("Gelu", true, true, false, Some(1));
 
-pub fn fan_out(num: usize) -> Result<LayerContract, CoreIrError> {
-    if num == 0 {
-        return Err(value_error("num must be positive"));
-    }
+pub fn fan_out(_num: usize) -> Result<LayerContract, CoreIrError> {
     Ok(LayerContract::new("FanOut", true, true, false, Some(1)))
 }
 
@@ -738,10 +747,7 @@ pub fn fan_in_concat_default() -> LayerContract {
 }
 
 pub fn dropout(rate: f64, mode: &str) -> Result<LayerContract, CoreIrError> {
-    if !(0.0 < rate && rate <= 1.0) {
-        return Err(value_error("dropout rate must be in (0, 1]"));
-    }
-    let _ = mode;
+    let _ = (rate, mode);
     Ok(LayerContract::new("Dropout", true, true, false, Some(1)))
 }
 

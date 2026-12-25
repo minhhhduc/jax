@@ -103,12 +103,14 @@ pub fn validate_per_device_array_contract(
     Ok(())
 }
 
+#[derive(Clone)]
 enum ArrayStorage {
     Host(HostArray),
     Device(PjrtBuffer),
 }
 
 /// A JAX array backed by either host storage or an owned PJRT device buffer.
+#[derive(Clone)]
 pub struct Array {
     storage: ArrayStorage,
     shape: Vec<usize>,
@@ -132,6 +134,16 @@ impl Array {
         let dtype = host.dtype();
         Self {
             storage: ArrayStorage::Host(host),
+            shape,
+            dtype,
+        }
+    }
+
+    /// Wrap an owned [`PjrtBuffer`] with already-known shape and dtype,
+    /// avoiding redundant PJRT metadata calls on steady-state execution.
+    pub fn from_buffer_with_spec(buffer: PjrtBuffer, shape: Vec<usize>, dtype: DType) -> Self {
+        Self {
+            storage: ArrayStorage::Device(buffer),
             shape,
             dtype,
         }

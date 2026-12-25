@@ -15,8 +15,8 @@ where
     F: Fn(T) -> T,
 {
     if branches.is_empty() {
-        return Err("switch requires at least one branch");
+        return Err("Empty branch sequence");
     }
-    let idx = index.clamp(0, (branches.len() - 1) as isize) as usize;
+    let idx = (index as i32).clamp(0, (branches.len() - 1) as i32) as usize;
     Ok(branches[idx](operand))
 }

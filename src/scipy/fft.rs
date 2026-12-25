@@ -203,7 +203,7 @@ fn transform_axis(
 fn check_norm(name: &str, norm: &str) -> Result<(), CoreIrError> {
     if !matches!(norm, "backward" | "ortho" | "none") {
         return Err(value_error(format!(
-            "jax.scipy.fft.{name}: norm={norm:?} is not implemented"
+            "jax.scipy.fft.{name}: norm='{norm}' is not implemented"
         )));
     }
     Ok(())
@@ -214,7 +214,7 @@ fn normalize_norm<'a>(name: &str, norm: Option<&'a str>) -> Result<&'a str, Core
         None => Ok("none"),
         Some(value @ ("backward" | "ortho")) => Ok(value),
         Some(other) => Err(value_error(format!(
-            "jax.scipy.fft.{name}: norm={other:?} is not implemented"
+            "jax.scipy.fft.{name}: norm='{other}' is not implemented"
         ))),
     }
 }
@@ -230,7 +230,7 @@ pub fn dct(
     if type_ != 2 {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::NotImplementedError,
-            format!("jax.scipy.fft.dct: type {type_} is not implemented"),
+            "Only DCT type 2 is implemented.",
         )));
     }
     let norm = normalize_norm("dct", norm)?;
@@ -248,7 +248,7 @@ pub fn idct(
     if type_ != 2 {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::NotImplementedError,
-            format!("jax.scipy.fft.idct: type {type_} is not implemented"),
+            "Only DCT type 2 is implemented.",
         )));
     }
     let norm = normalize_norm("idct", norm)?;
@@ -289,11 +289,19 @@ fn transform_nd(
     if type_ != 2 {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::NotImplementedError,
-            format!("jax.scipy.fft.dctn: type {type_} is not implemented"),
+            "Only DCT type 2 is implemented.",
         )));
     }
     let array = host(x)?;
     let rank = array.shape().len();
+    if let Some(sizes) = s
+        && sizes.len() > rank
+    {
+        return Err(value_error(format!(
+            "s must have at most x.ndim ({rank}) elements, got {}",
+            sizes.len()
+        )));
+    }
     let axes: Vec<isize> = match axes {
         None => (0..rank as isize).collect(),
         Some(axes) => axes.to_vec(),

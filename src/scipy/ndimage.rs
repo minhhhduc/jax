@@ -131,12 +131,6 @@ pub fn map_coordinates_nd(
     mode: &str,
     cval: f64,
 ) -> Result<CoreIrValue, CoreIrError> {
-    validate_mode(mode)?;
-    if order != 0 && order != 1 {
-        return Err(not_implemented(format!(
-            "scipy.ndimage.map_coordinates currently requires order<=1, got {order}"
-        )));
-    }
     let in_h = host(input)?;
     if coordinates.len() != in_h.shape().len() {
         return Err(value_error(format!(
@@ -145,6 +139,12 @@ pub fn map_coordinates_nd(
             in_h.shape().len()
         )));
     }
+    validate_mode(mode)?;
+    if order != 0 && order != 1 {
+        return Err(not_implemented(
+            "jax.scipy.ndimage.map_coordinates currently requires order<=1",
+        ));
+    }
     if in_h.shape().contains(&0) {
         return Err(value_error("map_coordinates cannot sample an empty input"));
     }
@@ -152,21 +152,42 @@ pub fn map_coordinates_nd(
         .iter()
         .map(host)
         .collect::<Result<Vec<_>, _>>()?;
-    let coordinate_shape = coordinate_arrays
-        .first()
-        .map(|array| array.shape().to_vec())
-        .unwrap_or_default();
-    if coordinate_arrays
-        .iter()
-        .any(|array| array.shape() != coordinate_shape)
-    {
-        return Err(value_error("coordinate arrays must have matching shapes"));
+    let mut coordinate_shape = Vec::new();
+    for array in &coordinate_arrays {
+        coordinate_shape = crate::_src::host_array::broadcast_shapes(&coordinate_shape, array.shape())
+            .map_err(|e| value_error(e.to_string()))?;
     }
+    let is_int = matches!(
+        in_h.dtype(),
+        DType::Int8
+            | DType::Int16
+            | DType::Int32
+            | DType::Int64
+            | DType::Uint8
+            | DType::Uint16
+            | DType::Uint32
+            | DType::Uint64
+            | DType::Bool
+    );
+    let effective_cval = if is_int && mode == "constant" {
+        if matches!(in_h.dtype(), DType::Bool) {
+            if cval != 0.0 { 1.0 } else { 0.0 }
+        } else {
+            cval.trunc()
+        }
+    } else {
+        cval
+    };
     let data = to_f64_vec(in_h);
     let coordinate_values: Vec<Vec<f64>> = coordinate_arrays
         .iter()
-        .map(|array| to_f64_vec(array))
-        .collect();
+        .map(|array| {
+            let bcast = array
+                .broadcast_to(&coordinate_shape)
+                .map_err(|e| value_error(e.to_string()))?;
+            Ok(to_f64_vec(&bcast))
+        })
+        .collect::<Result<Vec<_>, CoreIrError>>()?;
     let strides = row_major_strides(in_h.shape());
     let output_size = coordinate_shape.iter().product::<usize>();
     let mut output = Vec::with_capacity(output_size);
@@ -195,28 +216,14 @@ pub fn map_coordinates_nd(
             in_h.shape(),
             &strides,
             mode,
-            cval,
+            effective_cval,
         )?);
     }
-    let mut output_dtype = in_h.dtype();
-    if matches!(
-        in_h.dtype(),
-        DType::Int8
-            | DType::Int16
-            | DType::Int32
-            | DType::Int64
-            | DType::Uint8
-            | DType::Uint16
-            | DType::Uint32
-            | DType::Uint64
-            | DType::Bool
-    ) {
+    let output_dtype = in_h.dtype();
+    if is_int {
         for value in &mut output {
             *value = value.round();
         }
-    }
-    if !matches!(output_dtype, DType::Float64 | DType::Float32) {
-        output_dtype = in_h.dtype();
     }
     let nums: Vec<Num> = output.into_iter().map(Num::F).collect();
     Ok(Arc::new(

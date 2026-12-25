@@ -3,15 +3,21 @@ use super::raw::*;
 use super::*;
 
 pub(super) struct PjrtDeviceInner {
-    pub(super) client: Rc<PjrtClientInner>,
+    pub(super) client: Arc<PjrtClientInner>,
     pub(super) device: NonNull<PJRT_Device>,
-    pub(super) memories: std::cell::RefCell<HashMap<NonNull<PJRT_Memory>, Weak<PjrtMemoryInner>>>,
+    pub(super) memories: Mutex<HashMap<NonNull<PJRT_Memory>, Weak<PjrtMemoryInner>>>,
 }
+
+// SAFETY: `device` is an immutable non-owning pointer whose lifetime is tied
+// to `client: Arc<PjrtClientInner>`; PJRT device operations are thread-safe;
+// `memories` cache is guarded by `Mutex`.
+unsafe impl Send for PjrtDeviceInner {}
+unsafe impl Sync for PjrtDeviceInner {}
 
 /// A device pointer owned by its shared [`PjrtClient`] owner.
 #[derive(Clone)]
 pub struct PjrtDevice {
-    pub(super) inner: Rc<PjrtDeviceInner>,
+    pub(super) inner: Arc<PjrtDeviceInner>,
 }
 
 impl fmt::Debug for PjrtDevice {
@@ -58,11 +64,11 @@ impl PjrtDevice {
     }
     pub fn client(&self) -> PjrtClient {
         PjrtClient {
-            inner: Rc::clone(&self.inner.client),
+            inner: Arc::clone(&self.inner.client),
         }
     }
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.inner, &other.inner)
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     fn description(&self) -> Result<NonNull<PJRT_DeviceDescription>, PjrtClientError> {
@@ -304,23 +310,19 @@ impl PjrtDevice {
                 detail: "null memory output",
             });
         };
-        if let Some(existing) = self
+        let mut cache = self
             .inner
             .memories
-            .borrow()
-            .get(&memory)
-            .and_then(Weak::upgrade)
-        {
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(existing) = cache.get(&memory).and_then(Weak::upgrade) {
             return Ok(PjrtMemory { inner: existing });
         }
-        let inner = Rc::new(PjrtMemoryInner {
+        let inner = Arc::new(PjrtMemoryInner {
             device: self.clone(),
             memory,
         });
-        self.inner
-            .memories
-            .borrow_mut()
-            .insert(memory, Rc::downgrade(&inner));
+        cache.insert(memory, Arc::downgrade(&inner));
         Ok(PjrtMemory { inner })
     }
 }

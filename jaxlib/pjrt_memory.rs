@@ -8,7 +8,7 @@ use core::ffi::c_char;
 use core::fmt;
 use core::mem::{offset_of, size_of};
 use core::ptr::{self, NonNull};
-use std::rc::Rc;
+use std::sync::Arc;
 
 use crate::pjrt_client::{
     PJRT_Device, PJRT_MEMORY_ADDRESSABLE_DEVICES_SLOT_OFFSET, PJRT_MEMORY_DEBUG_STRING_SLOT_OFFSET,
@@ -130,10 +130,16 @@ pub(crate) struct PjrtMemoryInner {
     pub(crate) memory: NonNull<PJRT_Memory>,
 }
 
+// SAFETY: `memory` is an immutable non-owning PJRT memory-space pointer whose
+// lifetime is tied to `device`'s live `PjrtClient` lease; PJRT memory metadata
+// operations are thread-safe.
+unsafe impl Send for PjrtMemoryInner {}
+unsafe impl Sync for PjrtMemoryInner {}
+
 /// A cached, non-owning PJRT memory-space handle.
 #[derive(Clone)]
 pub struct PjrtMemory {
-    pub(crate) inner: Rc<PjrtMemoryInner>,
+    pub(crate) inner: Arc<PjrtMemoryInner>,
 }
 
 impl fmt::Debug for PjrtMemory {
@@ -158,7 +164,7 @@ impl PjrtMemory {
     }
 
     pub fn ptr_eq(&self, other: &Self) -> bool {
-        Rc::ptr_eq(&self.inner, &other.inner)
+        Arc::ptr_eq(&self.inner, &other.inner)
     }
 
     pub fn id(&self) -> Result<i32, PjrtClientError> {

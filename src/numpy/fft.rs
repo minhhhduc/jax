@@ -29,47 +29,64 @@ fn to_complex_vec(array: &HostArray) -> Vec<Complex64> {
         .collect()
 }
 
-fn complex_array(values: Vec<Complex64>, dtype: DType) -> CoreIrValue {
+fn complex_array_shaped(values: Vec<Complex64>, shape: Vec<usize>, dtype: DType) -> CoreIrValue {
     let out_dtype = match dtype {
         DType::Float64 | DType::Complex128 => DType::Complex128,
         _ => DType::Complex64,
     };
     let nums: Vec<Num> = values.into_iter().map(|c| Num::C(c.re, c.im)).collect();
-    let len = nums.len();
     Arc::new(
-        HostArray::from_storage(vec![len], nums_to_storage(&nums, out_dtype))
+        HostArray::from_storage(shape, nums_to_storage(&nums, out_dtype))
             .expect("fft result shape matches buffer"),
     ) as CoreIrValue
 }
 
-fn real_array(values: Vec<f64>, dtype: DType) -> CoreIrValue {
+fn real_array_shaped(values: Vec<f64>, shape: Vec<usize>, dtype: DType) -> CoreIrValue {
     let out_dtype = match dtype {
         DType::Float64 | DType::Complex128 => DType::Float64,
         _ => DType::Float32,
     };
     let nums: Vec<Num> = values.into_iter().map(Num::F).collect();
-    let len = nums.len();
     Arc::new(
-        HostArray::from_storage(vec![len], nums_to_storage(&nums, out_dtype))
+        HostArray::from_storage(shape, nums_to_storage(&nums, out_dtype))
             .expect("irfft result shape matches buffer"),
     ) as CoreIrValue
 }
 
+fn check_length(n: Option<usize>) -> Result<(), CoreIrError> {
+    if n == Some(0) {
+        return Err(value_error("Shape should be positive."));
+    }
+    Ok(())
+}
+
 fn dft(input: &[Complex64], inverse: bool, norm: &str) -> Result<Vec<Complex64>, CoreIrError> {
     let n = input.len();
-    if n == 0 {
-        return Ok(Vec::new());
-    }
     let scale = match (norm, inverse) {
         ("backward", false) | ("forward", true) => 1.0,
-        ("backward", true) | ("forward", false) => 1.0 / n as f64,
-        ("ortho", _) => 1.0 / (n as f64).sqrt(),
+        ("backward", true) | ("forward", false) => {
+            if n == 0 {
+                1.0
+            } else {
+                1.0 / n as f64
+            }
+        }
+        ("ortho", _) => {
+            if n == 0 {
+                1.0
+            } else {
+                1.0 / (n as f64).sqrt()
+            }
+        }
         (other, _) => {
             return Err(value_error(format!(
-                "invalid norm {other:?}; expected 'backward', 'ortho', or 'forward'"
+                "Invalid norm value {other}; should be \"backward\",\"ortho\" or \"forward\"."
             )));
         }
     };
+    if n == 0 {
+        return Ok(Vec::new());
+    }
     let mut buf = input.to_vec();
     let mut planner = FftPlanner::<f64>::new();
     let fft = if inverse {
@@ -93,63 +110,121 @@ fn resize_complex(mut input: Vec<Complex64>, n: Option<usize>) -> Vec<Complex64>
     input
 }
 
-/// `jax.numpy.fft.fft` (1-D host array).
+fn fft_batched(
+    h: &HostArray,
+    n: Option<usize>,
+    inverse: bool,
+    norm: &str,
+) -> Result<CoreIrValue, CoreIrError> {
+    check_length(n)?;
+    let shape = h.shape();
+    if shape.is_empty() {
+        return Err(value_error("FFT requires at least 1-D input"));
+    }
+    let last = shape[shape.len() - 1];
+    let target = n.unwrap_or(last);
+    if target == 0 {
+        return Err(value_error("Shape should be positive."));
+    }
+    let batch: usize = shape[..shape.len() - 1].iter().product();
+    let data = to_complex_vec(h);
+    let mut out = Vec::with_capacity(batch * target);
+    for row in 0..batch {
+        let slice = data[row * last..(row + 1) * last].to_vec();
+        let resized = resize_complex(slice, Some(target));
+        out.extend(dft(&resized, inverse, norm)?);
+    }
+    let mut out_shape = shape[..shape.len() - 1].to_vec();
+    out_shape.push(target);
+    Ok(complex_array_shaped(out, out_shape, h.dtype()))
+}
+
+/// `jax.numpy.fft.fft` (along the last axis).
 pub fn fft(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
-    let h = host(a)?;
-    if h.shape().len() != 1 {
-        return Err(value_error("jnp.fft.fft currently supports 1-D arrays"));
-    }
-    let data = resize_complex(to_complex_vec(h), n);
-    Ok(complex_array(dft(&data, false, norm)?, h.dtype()))
+    fft_batched(host(a)?, n, false, norm)
 }
 
-/// `jax.numpy.fft.ifft` (1-D host array).
+/// `jax.numpy.fft.ifft` (along the last axis).
 pub fn ifft(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
-    let h = host(a)?;
-    if h.shape().len() != 1 {
-        return Err(value_error("jnp.fft.ifft currently supports 1-D arrays"));
-    }
-    let data = resize_complex(to_complex_vec(h), n);
-    Ok(complex_array(dft(&data, true, norm)?, h.dtype()))
+    fft_batched(host(a)?, n, true, norm)
 }
 
-/// `jax.numpy.fft.rfft` (1-D real host array).
+/// `jax.numpy.fft.rfft` (along the last axis of a real array).
 pub fn rfft(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
+    check_length(n)?;
     let h = host(a)?;
-    if h.shape().len() != 1 {
-        return Err(value_error("jnp.fft.rfft currently supports 1-D arrays"));
+    if matches!(h.dtype(), DType::Complex64 | DType::Complex128) {
+        return Err(value_error("only real valued inputs supported for rfft"));
     }
-    let data = resize_complex(to_complex_vec(h), n);
-    let len = data.len();
-    let full = dft(&data, false, norm)?;
-    let kept = if len == 0 { 0 } else { len / 2 + 1 };
-    Ok(complex_array(full[..kept].to_vec(), h.dtype()))
+    let shape = h.shape();
+    if shape.is_empty() {
+        return Err(value_error("FFT requires at least 1-D input"));
+    }
+    let last = shape[shape.len() - 1];
+    let target = n.unwrap_or(last);
+    if target == 0 {
+        return Err(value_error("Shape should be positive."));
+    }
+    let kept = target / 2 + 1;
+    let batch: usize = shape[..shape.len() - 1].iter().product();
+    let data = to_complex_vec(h);
+    let mut out = Vec::with_capacity(batch * kept);
+    for row in 0..batch {
+        let slice = data[row * last..(row + 1) * last].to_vec();
+        let resized = resize_complex(slice, Some(target));
+        let full = dft(&resized, false, norm)?;
+        out.extend_from_slice(&full[..kept]);
+    }
+    let mut out_shape = shape[..shape.len() - 1].to_vec();
+    out_shape.push(kept);
+    Ok(complex_array_shaped(out, out_shape, h.dtype()))
 }
 
-/// `jax.numpy.fft.irfft` (1-D Hermitian-symmetric spectrum).
+/// `jax.numpy.fft.irfft` (Hermitian-symmetric inverse transform along the last axis).
 pub fn irfft(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
+    check_length(n)?;
     let h = host(a)?;
-    if h.shape().len() != 1 {
-        return Err(value_error("jnp.fft.irfft currently supports 1-D arrays"));
+    let shape = h.shape();
+    if shape.is_empty() {
+        return Err(value_error("FFT requires at least 1-D input"));
     }
-    let half = to_complex_vec(h);
-    if half.is_empty() {
-        return Ok(real_array(Vec::new(), h.dtype()));
+    let last = shape[shape.len() - 1];
+    let out_len = match (last, n) {
+        (_, Some(target)) => target,
+        (0, None) => 0,
+        (m, None) => 2 * (m - 1),
+    };
+    let batch: usize = shape[..shape.len() - 1].iter().product();
+    let mut out_shape = shape[..shape.len() - 1].to_vec();
+    out_shape.push(out_len);
+    if last == 0 {
+        // Validate norm before returning zeros.
+        dft(&[], true, norm)?;
+        return Ok(real_array_shaped(
+            vec![0.0; batch * out_len],
+            out_shape,
+            h.dtype(),
+        ));
     }
-    let out_len = n.unwrap_or(2 * (half.len() - 1));
     if out_len == 0 {
-        return Ok(real_array(Vec::new(), h.dtype()));
+        return Ok(real_array_shaped(Vec::new(), out_shape, h.dtype()));
     }
-    let mut full = vec![Complex64::new(0.0, 0.0); out_len];
-    let copy_len = half.len().min(out_len / 2 + 1);
-    full[..copy_len].copy_from_slice(&half[..copy_len]);
-    for k in 1..(out_len + 1) / 2 {
-        if k < copy_len {
-            full[out_len - k] = full[k].conj();
+    let data = to_complex_vec(h);
+    let copy_len = last.min(out_len / 2 + 1);
+    let mut out = Vec::with_capacity(batch * out_len);
+    for row in 0..batch {
+        let half = &data[row * last..(row + 1) * last];
+        let mut full = vec![Complex64::new(0.0, 0.0); out_len];
+        full[..copy_len].copy_from_slice(&half[..copy_len]);
+        for k in 1..(out_len + 1) / 2 {
+            if k < copy_len {
+                full[out_len - k] = full[k].conj();
+            }
         }
+        let time = dft(&full, true, norm)?;
+        out.extend(time.into_iter().map(|c| c.re));
     }
-    let time = dft(&full, true, norm)?;
-    Ok(real_array(time.into_iter().map(|c| c.re).collect(), h.dtype()))
+    Ok(real_array_shaped(out, out_shape, h.dtype()))
 }
 
 /// `jax.numpy.fft.fftfreq`.
@@ -173,39 +248,43 @@ pub fn rfftfreq(n: usize, d: f64) -> Vec<f64> {
     (0..=(n / 2)).map(|k| k as f64 * val).collect()
 }
 
-fn rotate_1d(a: &CoreIrValue, shift: usize) -> Result<CoreIrValue, CoreIrError> {
+fn shift_all_axes(a: &CoreIrValue, inverse: bool) -> Result<CoreIrValue, CoreIrError> {
     let h = host(a)?;
-    if h.shape().len() != 1 {
-        return Err(value_error("fftshift/ifftshift currently support 1-D arrays"));
+    let shape = h.shape();
+    let nums = storage_to_nums(h.storage());
+    let total = nums.len();
+    if shape.is_empty() || total == 0 {
+        return Ok(Arc::new(h.clone()) as CoreIrValue);
     }
-    let mut nums = storage_to_nums(h.storage());
-    let len = nums.len();
-    if len > 0 {
-        let s = shift % len;
-        nums.rotate_right(s);
+    let strides = crate::_src::host_array::row_major_strides(shape);
+    let shifts: Vec<usize> = shape
+        .iter()
+        .map(|&dim| if inverse { (dim + 1) / 2 } else { dim / 2 })
+        .collect();
+    let mut out = vec![Num::I(0); total];
+    for (flat, &val) in nums.iter().enumerate() {
+        let mut rem = flat;
+        let mut dst = 0usize;
+        for d in 0..shape.len() {
+            let coord = rem / strides[d];
+            rem %= strides[d];
+            let shifted = (coord + shifts[d]) % shape[d];
+            dst += shifted * strides[d];
+        }
+        out[dst] = val;
     }
     Ok(Arc::new(
-        HostArray::from_storage(vec![len], nums_to_storage(&nums, h.dtype()))
+        HostArray::from_storage(shape.to_vec(), nums_to_storage(&out, h.dtype()))
             .expect("shift result shape matches buffer"),
     ) as CoreIrValue)
 }
 
-/// `jax.numpy.fft.fftshift` (1-D host array).
+/// `jax.numpy.fft.fftshift` (shifts all axes).
 pub fn fftshift(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let h = host(a)?;
-    if h.shape().len() != 1 {
-        return Err(value_error("fftshift currently supports 1-D arrays"));
-    }
-    let len = h.shape()[0];
-    rotate_1d(a, len / 2)
+    shift_all_axes(a, false)
 }
 
-/// `jax.numpy.fft.ifftshift` (1-D host array).
+/// `jax.numpy.fft.ifftshift` (inverse shift on all axes).
 pub fn ifftshift(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let h = host(a)?;
-    if h.shape().len() != 1 {
-        return Err(value_error("ifftshift currently supports 1-D arrays"));
-    }
-    let len = h.shape()[0];
-    rotate_1d(a, (len + 1) / 2)
+    shift_all_axes(a, true)
 }

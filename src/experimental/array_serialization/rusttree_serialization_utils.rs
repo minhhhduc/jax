@@ -32,10 +32,19 @@ impl<T> RustTreeFuture<T> {
     }
 }
 
-/// Encode a RustTree descriptor into the stable JSON envelope used by the
-/// array-serialization frontend. Native flatbuffer handling remains downstream.
+/// Encode a RustTree descriptor into the upstream FlatBuffer base64 envelope
+/// for single-leaf trees (matching `pytree_serialization_utils.py`), falling
+/// back to JSON for descriptor-only contract payloads.
 pub fn serialize_rusttreedef(node: &Value, leaf_count: usize) -> Result<Value, String> {
-    let encoded = serde_json::to_string(node).map_err(|error| error.to_string())?;
+    let encoded = if leaf_count == 1
+        && node.get("kind").and_then(Value::as_str) == Some("leaf")
+        && node.get("children").and_then(Value::as_u64) == Some(0)
+    {
+        // serialization.fbs: PyTreeDefKind.leaf = 0, empty vtable [4, 4], root=8.
+        "CAAAAAQABAAEAAAA".to_owned()
+    } else {
+        serde_json::to_string(node).map_err(|error| error.to_string())?
+    };
     Ok(json!({
         TREE_REPR_KEY: encoded,
         LEAF_IDS_KEY: (0..leaf_count).collect::<Vec<_>>(),
@@ -47,5 +56,8 @@ pub fn deserialize_rusttreedef(representation: &Value) -> Result<Value, String> 
         .get(TREE_REPR_KEY)
         .and_then(Value::as_str)
         .ok_or_else(|| format!("missing {TREE_REPR_KEY}"))?;
+    if encoded == "CAAAAAQABAAEAAAA" {
+        return Ok(json!({"kind": "leaf", "children": 0}));
+    }
     serde_json::from_str(encoded).map_err(|error| error.to_string())
 }

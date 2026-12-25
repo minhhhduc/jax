@@ -142,15 +142,78 @@ pub fn get_non_one_sized_mesh_spec<D: MeshDevice + Clone>(
         .enumerate()
         .filter_map(|(index, (name, size))| (*size != 1).then_some((index, name.clone())))
         .collect::<Vec<_>>();
-    let devices_shape = keep.iter().map(|(index, _)| mesh.axis_sizes()[*index]).collect();
-    let devices = mesh
-        .devices()
-        .devices()
-        .to_vec();
+    let devices_shape = keep
+        .iter()
+        .map(|(index, _)| mesh.axis_sizes()[*index])
+        .collect();
+    let axis_types = keep
+        .iter()
+        .map(|(index, _)| mesh.axis_types()[*index])
+        .collect::<Vec<_>>();
+    let devices = mesh.devices().devices().to_vec();
     let new_mesh = Mesh::new(
         crate::_src::mesh::MeshDevices::new(devices_shape, devices)?,
         keep.into_iter().map(|(_, name)| name).collect(),
-        None,
+        Some(&axis_types),
     )?;
     Ok((new_mesh, remove_size_one_mesh_axis_from_spec(spec, mesh)?))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::_src::mesh::{AxisType, MeshDevices};
+    use num_bigint::BigInt;
+
+    #[derive(Clone, Debug)]
+    struct TestDev(i64);
+
+    impl MeshDevice for TestDev {
+        fn id(&self) -> BigInt {
+            BigInt::from(self.0)
+        }
+        fn platform(&self) -> String {
+            "cpu".to_owned()
+        }
+        fn process_index(&self) -> BigInt {
+            BigInt::from(0)
+        }
+        fn is_local(&self) -> bool {
+            true
+        }
+        fn device_kind(&self) -> String {
+            "cpu".to_owned()
+        }
+        fn num_cores(&self) -> Option<BigInt> {
+            None
+        }
+    }
+
+    #[test]
+    fn get_non_one_sized_mesh_spec_preserves_axis_types() {
+        let mesh = Mesh::new(
+            MeshDevices::new(vec![1, 2], vec![TestDev(0), TestDev(1)]).unwrap(),
+            vec!["a".to_owned(), "b".to_owned()],
+            Some(&[AxisType::Explicit, AxisType::Manual]),
+        )
+        .unwrap();
+        let spec = PartitionSpec::new(
+            vec![
+                PartitionInput::Axis("a".to_owned()),
+                PartitionInput::Axis("b".to_owned()),
+            ],
+            BTreeSet::new(),
+            BTreeSet::new(),
+            None,
+        )
+        .unwrap();
+        let (new_mesh, new_spec) = get_non_one_sized_mesh_spec(&mesh, &spec).unwrap();
+        assert_eq!(new_mesh.axis_names(), &["b".to_owned()]);
+        assert_eq!(new_mesh.axis_sizes(), &[2]);
+        assert_eq!(new_mesh.axis_types(), &[AxisType::Manual]);
+        assert_eq!(
+            new_spec.partitions(),
+            &[Partition::None, Partition::Axis("b".to_owned())]
+        );
+    }
 }
