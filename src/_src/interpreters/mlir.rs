@@ -1156,9 +1156,12 @@ fn emit_eqn(
             if invars.len() != 3 {
                 return Err(value_error("clamp expects 3 operands (min, x, max)"));
             }
-            let (min_v, _) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            let (min_v, mty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let (x_v, xty) = resolve_atom(&invars[1], env, body, next_ssa)?;
-            let (max_v, _) = resolve_atom(&invars[2], env, body, next_ssa)?;
+            let (max_v, hty) = resolve_atom(&invars[2], env, body, next_ssa)?;
+            let (xshape, _) = parse_tensor_type(&xty)?;
+            let (min_v, _) = emit_broadcast_if_needed(min_v, &mty, &xshape, body, next_ssa)?;
+            let (max_v, _) = emit_broadcast_if_needed(max_v, &hty, &xshape, body, next_ssa)?;
             format!("    {out_name} = stablehlo.clamp {min_v}, {x_v}, {max_v} : {xty}")
         }
         "convert_element_type" => {
