@@ -1089,9 +1089,24 @@ fn emit_eqn(
                             "select with boolean `which` cannot have > 2 cases.",
                         ));
                     }
-                    let (on_false, _) = &cases[0];
-                    let (on_true, tty) = &cases[1];
-                    if pty == *tty {
+                    let (on_false, fty) = cases[0].clone();
+                    let (on_true, tty) = cases[1].clone();
+                    let (fshape, _) = parse_tensor_type(&fty)?;
+                    let (tshape, _) = parse_tensor_type(&tty)?;
+                    let mut target = broadcast_shape(&fshape, &tshape)?;
+                    if !wshape.is_empty() {
+                        target = broadcast_shape(&target, &wshape)?;
+                    }
+                    let (on_false, _) =
+                        emit_broadcast_if_needed(on_false, &fty, &target, body, next_ssa)?;
+                    let (on_true, tty) =
+                        emit_broadcast_if_needed(on_true, &tty, &target, body, next_ssa)?;
+                    let (which, pty) = if wshape.is_empty() {
+                        (which, pty)
+                    } else {
+                        emit_broadcast_if_needed(which, &pty, &target, body, next_ssa)?
+                    };
+                    if pty == tty {
                         format!("    {out_name} = stablehlo.select {which}, {on_true}, {on_false} : {tty}")
                     } else {
                         format!(

@@ -234,3 +234,135 @@ fn gpu_jit_numpy_ufuncs_parity() {
     assert_device_platform(&la, "logical_and_i32");
     assert_eq!(la.to_host().unwrap().storage(), &HostStorage::Bool(vec![true, false, false]));
 }
+
+#[test]
+fn gpu_jit_kernels_lower_to_valid_stablehlo() {
+    use jax::_src::core::ShapedArray;
+    use jax::_src::dtypes::DType;
+    use num_bigint::BigInt;
+
+    let shaped = |dims: &[usize], dt: DType| {
+        ShapedArray::new(dims.iter().map(|&d| BigInt::from(d)).collect(), dt, false)
+    };
+    let s4_f32 = shaped(&[4], DType::Float32);
+    let s3_f32 = shaped(&[3], DType::Float32);
+    let s4_i32 = shaped(&[4], DType::Int32);
+
+    let cases = [
+        (
+            "poly",
+            jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+                let x = &args[0];
+                let x2 = jnp::multiply(x, x)?;
+                let two_x = jnp::multiply(&jnp::scalar_f32(2.0), x)?;
+                let sum = jnp::add(&jnp::add(&x2, &two_x)?, &jnp::scalar_f32(1.0))?;
+                Ok(vec![jnp::multiply(&sum, &jnp::scalar_f32(0.5))?])
+            })
+            .lower(std::slice::from_ref(&s4_f32))
+            .unwrap(),
+        ),
+        (
+            "where",
+            jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+                let cond = jnp::greater(&args[0], &jnp::scalar_f32(0.0))?;
+                Ok(vec![jnp::where_(&cond, &args[0], &args[1])?])
+            })
+            .lower(&[s4_f32.clone(), s4_f32.clone()])
+            .unwrap(),
+        ),
+        (
+            "pad_rev",
+            jit(|args: &[CoreIrValue]| -> Result<Vec<CoreIrValue>, CoreIrError> {
+                let padded = lax::pad(&args[0], &jnp::scalar_f32(-1.0), &[(1, 1, 0)])?;
+                Ok(vec![lax::rev(&padded, &[0])?])
+            })
+            .lower(std::slice::from_ref(&s3_f32))
+            .unwrap(),
+        ),
+        (
+            "sort",
+            jit(|args: &[CoreIrValue]| lax::sort(args, 0, true, 1))
+                .lower(std::slice::from_ref(&s4_f32))
+                .unwrap(),
+        ),
+        (
+            "vmap_grad_relu",
+            jit(vmap(grad(|args: &[CoreIrValue]| {
+                let out = jax::_src::nn::functions::relu(&args[0]).map_err(CoreIrError::Source)?;
+                Ok(vec![out])
+            })))
+            .lower(std::slice::from_ref(&s3_f32))
+            .unwrap(),
+        ),
+        (
+            "true_divide_i32",
+            jit(|args: &[CoreIrValue]| Ok(vec![jnp::true_divide(&args[0], &args[1])?]))
+                .lower(&[s4_i32.clone(), s4_i32.clone()])
+                .unwrap(),
+        ),
+        (
+            "remainder_i32",
+            jit(|args: &[CoreIrValue]| Ok(vec![jnp::remainder(&args[0], &args[1])?]))
+                .lower(&[s4_i32.clone(), s4_i32.clone()])
+                .unwrap(),
+        ),
+        (
+            "fmod_i32",
+            jit(|args: &[CoreIrValue]| Ok(vec![jnp::fmod(&args[0], &args[1])?]))
+                .lower(&[s4_i32.clone(), s4_i32.clone()])
+                .unwrap(),
+        ),
+        (
+            "logical_and_i32",
+            jit(|args: &[CoreIrValue]| Ok(vec![jnp::logical_and(&args[0], &args[1])?]))
+                .lower(&[s4_i32.clone(), s4_i32.clone()])
+                .unwrap(),
+        ),
+    ];
+
+    for (name, mlir) in &cases {
+        // Verify every stablehlo.select operand has a matching tensor shape
+        let mut types = std::collections::HashMap::new();
+        for line in mlir.lines() {
+            let t = line.trim();
+            if let Some(params) = t
+                .strip_prefix("func.func public @main(")
+                .and_then(|s| s.split_once(") -> ").map(|(p, _)| p))
+            {
+                for param in params.split(", ") {
+                    if let Some((arg, ty)) = param.split_once(": ") {
+                        types.insert(arg.trim().to_owned(), ty.trim().to_owned());
+                    }
+                }
+            }
+            if let Some((lhs, rhs)) = t.split_once(" = ") {
+                if let Some((_, ty)) = rhs.rsplit_once(" : ") {
+                    let res_ty = ty
+                        .split(" -> ")
+                        .last()
+                        .unwrap()
+                        .split(", ")
+                        .last()
+                        .unwrap()
+                        .trim();
+                    types.insert(lhs.trim().to_owned(), res_ty.to_owned());
+                }
+            }
+            if let Some(rest) = t.split_once(" = stablehlo.select ").map(|(_, r)| r) {
+                let (ops, _) = rest.split_once(" : ").unwrap();
+                let ops: Vec<&str> = ops.split(", ").map(str::trim).collect();
+                assert_eq!(ops.len(), 3, "{name}: bad select line: {t}");
+                let t_true = types.get(ops[1]).unwrap_or_else(|| panic!("{name}: unknown {}: {t}", ops[1]));
+                let t_false = types.get(ops[2]).unwrap_or_else(|| panic!("{name}: unknown {}: {t}", ops[2]));
+                assert_eq!(
+                    t_true, t_false,
+                    "{name}: stablehlo.select operand mismatch ({t_true} vs {t_false}):\n{mlir}"
+                );
+            }
+        }
+        assert!(
+            !mlir.contains(": tensor<4xi1>, tensor<i32>"),
+            "{name} emitted mismatched stablehlo.select operand types:\n{mlir}"
+        );
+    }
+}
