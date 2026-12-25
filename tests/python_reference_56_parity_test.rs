@@ -1,5 +1,5 @@
-//! Random-input parity oracle recorded directly from Python JAX 0.12.1 (`jaxlib 0.12.1`, x64 disabled).
-//! Fixture: `tests/fixtures/random_oracle_v12.json` (56 ops/compositions + 2 large LCG GPU stress cases).
+//! Random-input parity reference recorded directly from Python JAX 0.12.1 (`jaxlib 0.12.1`, x64 disabled).
+//! Fixture: `tests/fixtures/python_reference_56_v12.json` (56 ops/compositions + 2 large LCG GPU stress cases).
 //!
 //! - Without a PJRT plugin: verifies all 56 ops lower cleanly to StableHLO AND checks host-eager parity
 //!   against the Python JAX 0.12.1 recorded outputs.
@@ -33,10 +33,10 @@ fn require_gpu() -> bool {
 
 fn load_fixture() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/random_oracle_v12.json");
+        .join("tests/fixtures/python_reference_56_v12.json");
     let text = std::fs::read_to_string(&path)
         .unwrap_or_else(|e| panic!("failed to read {}: {e}", path.display()));
-    serde_json::from_str(&text).expect("valid random_oracle_v12.json")
+    serde_json::from_str(&text).expect("valid python_reference_56_v12.json")
 }
 
 fn decode_host(v: &Value) -> HostArray {
@@ -88,7 +88,7 @@ fn assert_device_if_required(arr: &Array, label: &str) {
 fn dump_store() -> Option<&'static Mutex<serde_json::Map<String, Value>>> {
     static DUMP: OnceLock<Option<Mutex<serde_json::Map<String, Value>>>> = OnceLock::new();
     DUMP.get_or_init(|| {
-        std::env::var_os("RUST_ORACLE_DUMP_PATH")
+        std::env::var_os("RUST_REF_DUMP_PATH")
             .filter(|p| !p.is_empty())
             .map(|_| Mutex::new(serde_json::Map::new()))
     })
@@ -117,7 +117,7 @@ fn record_dump(label: &str, h: &HostArray) {
 }
 
 fn flush_dump() {
-    let (Some(store), Some(path)) = (dump_store(), std::env::var_os("RUST_ORACLE_DUMP_PATH"))
+    let (Some(store), Some(path)) = (dump_store(), std::env::var_os("RUST_REF_DUMP_PATH"))
     else {
         return;
     };
@@ -239,7 +239,7 @@ fn lcg_f32(shape: &[usize], seed: u32, scale: f32) -> HostArray {
 }
 
 #[test]
-fn random_oracle_56_cases_match_python_jax_0_12_1() {
+fn python_reference_56_cases_match_python_jax_0_12_1() {
     let fx = load_fixture();
     let inp = |k: &str| decode_host(&fx["inputs"][k]);
     let out = |k: &str| decode_host(&fx["outputs"][k]);
@@ -387,7 +387,7 @@ fn random_oracle_56_cases_match_python_jax_0_12_1() {
 }
 
 #[test]
-fn random_oracle_big_gpu_stress_matches_python_jax_0_12_1() {
+fn python_reference_big_gpu_stress_matches_python_jax_0_12_1() {
     if !has_plugin() {
         return;
     }

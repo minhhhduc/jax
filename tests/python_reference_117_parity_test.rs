@@ -1,5 +1,5 @@
-//! Full random-input parity oracle recorded ONCE from Python JAX 0.12.1 (`jaxlib 0.12.1`, x64 disabled).
-//! Fixture: `tests/fixtures/full_random_oracle_v12.json` (1 fixed seeded dataset, seed=20261225, 117 outputs).
+//! Full random-input parity reference recorded ONCE from Python JAX 0.12.1 (`jaxlib 0.12.1`, x64 disabled).
+//! Fixture: `tests/fixtures/python_reference_117_v12.json` (1 fixed seeded dataset, seed=20261225, 117 outputs).
 
 use std::sync::Arc;
 
@@ -15,9 +15,9 @@ use serde_json::Value;
 
 fn fixture() -> Value {
     let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-        .join("tests/fixtures/full_random_oracle_v12.json");
-    let text = std::fs::read_to_string(&path).expect("read full_random_oracle_v12.json");
-    serde_json::from_str(&text).expect("parse full_random_oracle_v12.json")
+        .join("tests/fixtures/python_reference_117_v12.json");
+    let text = std::fs::read_to_string(&path).expect("read python_reference_117_v12.json");
+    serde_json::from_str(&text).expect("parse python_reference_117_v12.json")
 }
 
 fn decode(v: &Value) -> HostArray {
@@ -141,14 +141,14 @@ fn check(
 fn finish(errors: Vec<String>) {
     assert!(
         errors.is_empty(),
-        "{} oracle mismatch(es):\n  - {}",
+        "{} reference mismatch(es):\n  - {}",
         errors.len(),
         errors.join("\n  - ")
     );
 }
 
 #[test]
-fn full_oracle_nn_27_functions() {
+fn python_reference_117_nn_27_functions() {
     let fx = fixture();
     let x = val(&fx, "x2d");
     let labels = val(&fx, "labels");
@@ -186,7 +186,7 @@ fn full_oracle_nn_27_functions() {
 }
 
 #[test]
-fn full_oracle_fft_8_functions() {
+fn python_reference_117_fft_8_functions() {
     let fx = fixture();
     let v1d = val(&fx, "v1d");
     let c1d = val(&fx, "c1d");
@@ -211,7 +211,7 @@ fn full_oracle_fft_8_functions() {
 }
 
 #[test]
-fn full_oracle_numpy_linalg_19_functions() {
+fn python_reference_117_numpy_linalg_19_functions() {
     let fx = fixture();
     let mat = val(&fx, "mat");
     let sym = val(&fx, "sym");
@@ -260,7 +260,7 @@ fn full_oracle_numpy_linalg_19_functions() {
 }
 
 #[test]
-fn full_oracle_scipy_special_21_functions() {
+fn python_reference_117_scipy_special_21_functions() {
     let fx = fixture();
     let x = val(&fx, "x2d");
     let pos = val(&fx, "x_pos");
@@ -296,7 +296,7 @@ fn full_oracle_scipy_special_21_functions() {
 }
 
 #[test]
-fn full_oracle_scipy_linalg_and_stats_12_functions() {
+fn python_reference_117_scipy_linalg_and_stats_12_functions() {
     let fx = fixture();
     let mat = val(&fx, "mat");
     let spd = val(&fx, "spd");
@@ -336,7 +336,7 @@ fn full_oracle_scipy_linalg_and_stats_12_functions() {
 }
 
 #[test]
-fn full_oracle_reductions_19_functions() {
+fn python_reference_117_reductions_19_functions() {
     let fx = fixture();
     let x = val(&fx, "x2d");
     let sm = val(&fx, "x_small");
@@ -368,7 +368,7 @@ fn full_oracle_reductions_19_functions() {
 }
 
 #[test]
-fn full_oracle_sorting_and_setops_11_functions() {
+fn python_reference_117_sorting_and_setops_11_functions() {
     let fx = fixture();
     let sort_in = val(&fx, "sort_in");
     let sorted_1d = val(&fx, "sorted_1d");
