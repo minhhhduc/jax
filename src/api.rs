@@ -80,6 +80,32 @@ impl ArrayOutput for (Array, Array) {
     }
 }
 
+impl ArrayOutput for (Array, Array, Array, Array, Array) {
+    fn into_values(self) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(vec![
+            self.0.to_core()?,
+            self.1.to_core()?,
+            self.2.to_core()?,
+            self.3.to_core()?,
+            self.4.to_core()?,
+        ])
+    }
+
+    fn from_arrays(arrays: Vec<Array>) -> Result<Self, CoreIrError> {
+        if arrays.len() != 5 {
+            return Err(output_error(5, arrays.len()));
+        }
+        let mut it = arrays.into_iter();
+        Ok((
+            it.next().unwrap(),
+            it.next().unwrap(),
+            it.next().unwrap(),
+            it.next().unwrap(),
+            it.next().unwrap(),
+        ))
+    }
+}
+
 struct Adapter<F, Signature> {
     fun: F,
     signature: PhantomData<fn() -> Signature>,
@@ -312,8 +338,10 @@ fn call_jit<C: JaxCallable>(
             );
         }
     }
+    // Pass `None` for `execute_device`, matching upstream `jaxlib/pjit.cc:862`
+    // (`/*devices=*/std::nullopt`) for compiled non-portable executables.
     let buffers =
-        crate::_src::dispatch::execute_compiled_raw(&entry.executable, &native, Some(&device))?;
+        crate::_src::dispatch::execute_compiled_raw(&entry.executable, &native, None)?;
     if buffers.len() != entry.output_specs.len() {
         return Err(output_error(entry.output_specs.len(), buffers.len()));
     }
@@ -553,6 +581,8 @@ natural_arity!(1; a);
 natural_arity!(2; a, b);
 natural_arity!(3; a, b, c);
 natural_arity!(4; a, b, c, d);
+natural_arity!(5; a, b, c, d, e);
+natural_arity!(6; a, b, c, d, e, f);
 
 #[cfg(test)]
 mod tests {
