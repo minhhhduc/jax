@@ -1264,6 +1264,42 @@ impl PjrtLoadedExecutable {
         num_args: usize,
         execute_device: *mut PJRT_Device,
     ) -> Result<PjrtBuffer, PjrtExecutableError> {
+        let (buffer, _) = unsafe {
+            self.execute_single_output_impl(options, argument_lists, num_args, execute_device, false)?
+        };
+        Ok(buffer)
+    }
+
+    /// Synchronous single-device, single-output execution that awaits
+    /// `device_complete_events` directly, avoiding a separate
+    /// `PJRT_Buffer_ReadyEvent` call.
+    ///
+    /// # Safety
+    /// Same requirements as [`Self::execute_with_outputs_raw`].
+    pub unsafe fn execute_single_output_sync_raw(
+        &self,
+        options: *mut PJRT_ExecuteOptions,
+        argument_lists: *const *const *mut PJRT_Buffer,
+        num_args: usize,
+        execute_device: *mut PJRT_Device,
+    ) -> Result<PjrtBuffer, PjrtExecutableError> {
+        let (buffer, event) = unsafe {
+            self.execute_single_output_impl(options, argument_lists, num_args, execute_device, true)?
+        };
+        if let Some(event) = event {
+            event.await_ready().map_err(PjrtExecutableError::from)?;
+        }
+        Ok(buffer)
+    }
+
+    unsafe fn execute_single_output_impl(
+        &self,
+        options: *mut PJRT_ExecuteOptions,
+        argument_lists: *const *const *mut PJRT_Buffer,
+        num_args: usize,
+        execute_device: *mut PJRT_Device,
+        request_event: bool,
+    ) -> Result<(PjrtBuffer, Option<PjrtEvent>), PjrtExecutableError> {
         if self.as_ptr().is_null() {
             return Err(PjrtExecutableError::InvalidInput {
                 operation: "loaded_executable_execute",
@@ -1277,9 +1313,20 @@ impl PjrtLoadedExecutable {
             });
         }
         let buffer_operations = self.cached_buffer_operations()?;
+        let event_operations = if request_event {
+            Some(self.cached_event_operations()?)
+        } else {
+            None
+        };
         let execute = self.cached_execute_fn()?;
         let mut output_row: [*mut PJRT_Buffer; 1] = [ptr::null_mut()];
         let mut output_lists_ptrs: [*mut *mut PJRT_Buffer; 1] = [output_row.as_mut_ptr()];
+        let mut event_slot: [*mut PJRT_Event; 1] = [ptr::null_mut()];
+        let events_ptr = if request_event {
+            event_slot.as_mut_ptr()
+        } else {
+            ptr::null_mut()
+        };
         let mut args = PJRT_LoadedExecutable_Execute_Args {
             struct_size: PJRT_LOADED_EXECUTABLE_EXECUTE_ARGS_SIZE,
             extension_start: ptr::null_mut(),
@@ -1289,12 +1336,32 @@ impl PjrtLoadedExecutable {
             num_devices: 1,
             num_args,
             output_lists: output_lists_ptrs.as_mut_ptr(),
-            device_complete_events: ptr::null_mut(),
+            device_complete_events: events_ptr,
             execute_device,
         };
         self.client
             .call_operation(execute, &mut args, "loaded_executable_execute")
             .map_err(PjrtExecutableError::Client)?;
+        let event = if let Some(ops) = event_operations {
+            if event_slot[0].is_null() {
+                if !output_row[0].is_null() {
+                    unsafe {
+                        PjrtBuffer::destroy_raw_with_operations(
+                            &self.client,
+                            output_row[0],
+                            buffer_operations,
+                        );
+                    }
+                }
+                return Err(PjrtExecutableError::InvalidOutput {
+                    operation: "loaded_executable_execute",
+                    detail: "successful execution returned null completion event",
+                });
+            }
+            Some(unsafe { PjrtEvent::from_raw_with_operations(&self.client, event_slot[0], ops)? })
+        } else {
+            None
+        };
         if output_row[0].is_null() {
             return Err(PjrtExecutableError::InvalidOutput {
                 operation: "loaded_executable_execute",
@@ -1304,10 +1371,11 @@ impl PjrtLoadedExecutable {
         // SAFETY: `output_row[0]` is a non-null uniquely owned buffer
         // returned by a successful native execute call, and
         // `buffer_operations` was validated against this client's API table.
-        unsafe {
+        let buffer = unsafe {
             PjrtBuffer::from_raw_with_operations(&self.client, output_row[0], buffer_operations)
-                .map_err(PjrtExecutableError::from)
-        }
+                .map_err(PjrtExecutableError::from)?
+        };
+        Ok((buffer, event))
     }
 
     pub unsafe fn execute_with_outputs_raw(
