@@ -379,6 +379,29 @@ impl JitCompiled {
         Ok(Array::from_buffer_with_spec(buffer, shape.clone(), *dtype))
     }
 
+    /// Synchronous single-output fast path awaiting `device_complete_events`
+    /// directly instead of calling `PJRT_Buffer_ReadyEvent` via
+    /// `block_until_ready()`.
+    pub fn call_single_sync(
+        &self,
+        args: &[&Array],
+        device: Option<&PjrtDevice>,
+    ) -> Result<Array, CoreIrError> {
+        if self.output_specs.len() != 1 {
+            return Err(value_error(format!(
+                "jit single-output call expected 1 output, got {}",
+                self.output_specs.len()
+            )));
+        }
+        let buffer = crate::_src::dispatch::execute_compiled_single_sync_raw(
+            &self.executable,
+            args,
+            device,
+        )?;
+        let (shape, dtype) = &self.output_specs[0];
+        Ok(Array::from_buffer_with_spec(buffer, shape.clone(), *dtype))
+    }
+
     /// Execute the compiled program on device-backed [`Array`] arguments.
     pub fn call(
         &self,
@@ -942,7 +965,11 @@ impl<F: JaxCallable> JitFn<F> {
     ) -> Result<Array, CoreIrError> {
         let (target_device, entry) = self.resolve_entry_and_exec_args(client, device, args)?;
         if entry.const_buffers.is_empty() && args.iter().all(|arg| arg.is_on_device()) {
-            return entry.compiled.call_single(args, Some(&target_device));
+            // Pass `None` for `execute_device`, matching upstream
+            // `jaxlib/pjit.cc:862` (`/*devices=*/std::nullopt`) for compiled
+            // non-portable executables. Forcing a non-null `execute_device`
+            // triggers a ~38-55 us slow path per call on `libtpu.so`.
+            return entry.compiled.call_single(args, None);
         }
         let mut out = self.exec_entry(client, &target_device, &entry, args)?;
         if out.len() != 1 {
@@ -986,7 +1013,9 @@ impl<F: JaxCallable> JitFn<F> {
                 }
             }
         }
-        entry.compiled.call(&exec_args, Some(target_device))
+        // Match upstream `jaxlib/pjit.cc:862` (`/*devices=*/std::nullopt`) for
+        // compiled non-portable executables.
+        entry.compiled.call(&exec_args, None)
     }
 
     /// Execute on an explicit [`PjrtClient`] and optional [`PjrtDevice`],

@@ -578,6 +578,31 @@ pub fn execute_compiled_single_raw(
     })
 }
 
+/// Synchronous fast path for single-device, single-output compiled execution
+/// awaiting `device_complete_events` directly (no `PJRT_Buffer_ReadyEvent`).
+pub fn execute_compiled_single_sync_raw(
+    loaded: &PjrtLoadedExecutable,
+    args: &[&Array],
+    execute_device: Option<&PjrtDevice>,
+) -> Result<PjrtBuffer, CoreIrError> {
+    with_arg_ptrs(args, |arg_ptrs| {
+        let argument_lists: [*const *mut PJRT_Buffer; 1] = [arg_ptrs.as_ptr()];
+        let mut options: PJRT_ExecuteOptions = unsafe { std::mem::zeroed() };
+        options.struct_size = PJRT_EXECUTE_OPTIONS_SIZE;
+        let device_ptr = execute_device.map_or(ptr::null_mut(), PjrtDevice::as_ptr);
+        unsafe {
+            loaded
+                .execute_single_output_sync_raw(
+                    &mut options,
+                    argument_lists.as_ptr(),
+                    arg_ptrs.len(),
+                    device_ptr,
+                )
+                .map_err(exec_err)
+        }
+    })
+}
+
 pub fn execute_compiled_raw(
     loaded: &PjrtLoadedExecutable,
     args: &[&Array],
