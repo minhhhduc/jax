@@ -71,7 +71,12 @@ fn shaped_of(h: &HostArray) -> ShapedArray {
 }
 
 fn assert_device_if_required(arr: &Array, label: &str) {
-    if !require_gpu() {
+    let req_gpu = require_gpu();
+    let req_plat = std::env::var("RUST_JAX_REQUIRE_PLATFORM")
+        .ok()
+        .filter(|v| !v.is_empty());
+    let should_print = label == "add" || label.starts_with("big_");
+    if !req_gpu && req_plat.is_none() && !should_print {
         return;
     }
     let dev = arr
@@ -79,10 +84,22 @@ fn assert_device_if_required(arr: &Array, label: &str) {
         .unwrap_or_else(|e| panic!("{label}: device() failed: {e}"))
         .unwrap_or_else(|| panic!("{label}: array not on PJRT device"));
     let platform = dev.platform().unwrap();
-    assert!(
-        matches!(platform.as_str(), "cuda" | "gpu"),
-        "{label}: expected cuda/gpu, got {platform}"
-    );
+    let kind = String::from_utf8_lossy(&dev.device_kind().unwrap()).into_owned();
+    if should_print {
+        println!("[device] {label}: platform={platform} device_kind={kind}");
+    }
+    if req_gpu {
+        assert!(
+            matches!(platform.as_str(), "cuda" | "gpu"),
+            "{label}: expected cuda/gpu, got {platform} ({kind})"
+        );
+    }
+    if let Some(expected) = req_plat {
+        assert!(
+            platform.eq_ignore_ascii_case(&expected),
+            "{label}: RUST_JAX_REQUIRE_PLATFORM={expected} but got platform={platform} ({kind})"
+        );
+    }
 }
 
 fn dump_store() -> Option<&'static Mutex<serde_json::Map<String, Value>>> {
