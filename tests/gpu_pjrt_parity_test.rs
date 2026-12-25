@@ -364,5 +364,9 @@ fn gpu_jit_kernels_lower_to_valid_stablehlo() {
             !mlir.contains(": tensor<4xi1>, tensor<i32>"),
             "{name} emitted mismatched stablehlo.select operand types:\n{mlir}"
         );
+        assert!(
+            !mlir.contains("stablehlo.pad ") && !mlir.contains("stablehlo.reverse "),
+            "{name} emitted invalid unquoted stablehlo.pad/reverse syntax:\n{mlir}"
+        );
     }
 }

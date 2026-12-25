@@ -1252,7 +1252,7 @@ fn emit_eqn(
                     )
                 };
             format!(
-                "    {out_name} = stablehlo.pad {arg}, {padding} {{edge_padding_low = {}, edge_padding_high = {}, interior_padding = {}}} : ({aty}, {pty}) -> {out_ty}",
+                "    {out_name} = \"stablehlo.pad\"({arg}, {padding}) {{edge_padding_low = {}, edge_padding_high = {}, interior_padding = {}}} : ({aty}, {pty}) -> {out_ty}",
                 format_i64_array(&low),
                 format_i64_array(&high),
                 format_i64_array(&interior),
@@ -1265,7 +1265,7 @@ fn emit_eqn(
             let (arg, aty) = resolve_atom(&invars[0], env, body, next_ssa)?;
             let dimensions = extract_int_list(eqn, "dimensions")?;
             format!(
-                "    {out_name} = stablehlo.reverse {arg} {{dimensions = {}}} : {aty}",
+                "    {out_name} = \"stablehlo.reverse\"({arg}) {{dimensions = {}}} : ({aty}) -> {out_ty}",
                 format_i64_array(&dimensions)
             )
         }
