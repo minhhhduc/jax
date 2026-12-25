@@ -17,7 +17,7 @@
 use ndarray::ArrayD;
 use ndarray_einsum::einsum;
 use num_bigint::BigInt;
-use num_complex::Complex32;
+use num_complex::{Complex32, Complex64};
 
 use super::dtypes::DType;
 use super::host_array::{
@@ -178,8 +178,27 @@ pub fn is_finite(x: &HostArray) -> Result<HostArray, HostArrayError> {
     x.unary(UnOp::IsFinite)
 }
 
+fn map_float_or_complex(
+    x: &HostArray,
+    real_op: impl Fn(f64) -> f64,
+    c32_op: impl Fn(Complex32) -> Complex32,
+    c64_op: impl Fn(Complex64) -> Complex64,
+) -> Result<HostArray, HostArrayError> {
+    match x.storage() {
+        HostStorage::C64(values) => HostArray::from_storage(
+            x.shape().to_vec(),
+            HostStorage::C64(values.iter().copied().map(c32_op).collect()),
+        ),
+        HostStorage::C128(values) => HostArray::from_storage(
+            x.shape().to_vec(),
+            HostStorage::C128(values.iter().copied().map(c64_op).collect()),
+        ),
+        _ => x.map_float(real_op),
+    }
+}
+
 pub fn exp(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::exp)
+    map_float_or_complex(x, f64::exp, Complex32::exp, Complex64::exp)
 }
 
 pub fn exp2(x: &HostArray) -> Result<HostArray, HostArrayError> {
@@ -249,7 +268,7 @@ pub fn tanh(x: &HostArray) -> Result<HostArray, HostArrayError> {
 }
 
 pub fn sin(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::sin)
+    map_float_or_complex(x, f64::sin, Complex32::sin, Complex64::sin)
 }
 
 pub fn cos(x: &HostArray) -> Result<HostArray, HostArrayError> {
