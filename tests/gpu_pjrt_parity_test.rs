@@ -370,3 +370,85 @@ fn gpu_jit_kernels_lower_to_valid_stablehlo() {
         );
     }
 }
+
+#[test]
+fn gpu_heavy_matmul_and_batched_compute() {
+    if !has_plugin() {
+        return;
+    }
+    const N: usize = 4096;
+    const ITERS: usize = 150;
+    let elems = N * N;
+
+    let a_host = HostArray::from_storage(vec![N, N], HostStorage::F32(vec![1.0; elems])).unwrap();
+    let b_host = HostArray::from_storage(vec![N, N], HostStorage::F32(vec![0.5; elems])).unwrap();
+    let a = device_put_default(&a_host).unwrap();
+    let b = device_put_default(&b_host).unwrap();
+    assert_device_platform(&a, "heavy_matmul_lhs");
+
+    let f_mm = jit(|args: &[CoreIrValue]| Ok(vec![jnp::matmul(&args[0], &args[1])?]));
+
+    // Warmup + correctness check
+    let warm = f_mm.call2(&a, &b).unwrap();
+    warm.block_until_ready().unwrap();
+    assert_device_platform(&warm, "heavy_matmul_out");
+    let expected = (N as f32) * 0.5;
+    let vals = warm.as_f32_vec().unwrap();
+    assert_eq!(vals.len(), elems);
+    for &idx in &[0, elems / 2, elems - 1] {
+        assert!(
+            (vals[idx] - expected).abs() <= 1e-2,
+            "heavy_matmul[{idx}]: actual={} expected={expected}",
+            vals[idx]
+        );
+    }
+    drop(vals);
+    drop(warm);
+
+    // Sustained GPU compute loop (4096x4096 matmul x ITERS)
+    let flops_per_iter = 2.0_f64 * (N as f64) * (N as f64) * (N as f64);
+    let t0 = std::time::Instant::now();
+    for _ in 0..ITERS {
+        let out = f_mm.call2(&a, &b).unwrap();
+        out.block_until_ready().unwrap();
+    }
+    let elapsed_s = t0.elapsed().as_secs_f64();
+    let ms_per_iter = (elapsed_s / ITERS as f64) * 1000.0;
+    let tflops = (flops_per_iter * ITERS as f64) / (elapsed_s * 1e12);
+    println!(
+        "[heavy_matmul {N}x{N} x{ITERS}] total={elapsed_s:.2}s | {ms_per_iter:.2} ms/iter | {tflops:.2} TFLOP/s"
+    );
+
+    // Large batched autodiff: vmap(grad(sum(x * x))) on [4096, 4096]
+    let f_vg = jit(vmap(grad(|args: &[CoreIrValue]| {
+        let sq = jnp::multiply(&args[0], &args[0])?;
+        Ok(vec![lax::reduce_sum(&sq, &[0])?])
+    })));
+    let x_host = HostArray::from_storage(vec![N, N], HostStorage::F32(vec![3.0; elems])).unwrap();
+    let x = device_put_default(&x_host).unwrap();
+    let g_warm = f_vg.call1(&x).unwrap();
+    g_warm.block_until_ready().unwrap();
+    assert_device_platform(&g_warm, "heavy_vmap_grad_out");
+    let g_vals = g_warm.as_f32_vec().unwrap();
+    assert_eq!(g_vals.len(), elems);
+    for &idx in &[0, elems / 2, elems - 1] {
+        assert!(
+            (g_vals[idx] - 6.0).abs() <= 1e-3,
+            "heavy_vmap_grad[{idx}]: actual={} expected=6.0",
+            g_vals[idx]
+        );
+    }
+    drop(g_vals);
+    drop(g_warm);
+
+    let tv = std::time::Instant::now();
+    for _ in 0..30 {
+        let g = f_vg.call1(&x).unwrap();
+        g.block_until_ready().unwrap();
+    }
+    let vg_s = tv.elapsed().as_secs_f64();
+    println!(
+        "[heavy_vmap_grad {N}x{N} x30] total={vg_s:.2}s | {:.2} ms/iter",
+        (vg_s / 30.0) * 1000.0
+    );
+}
