@@ -9,7 +9,9 @@ use core::ffi::c_void;
 use std::ptr;
 
 use jaxlib::pjrt_buffer::{
-    PJRT_Buffer, PjrtBuffer, PjrtBufferError, PjrtHostBufferSemantics,
+    PJRT_BUFFER_MEMORY_LAYOUT_STRUCT_SIZE, PJRT_BUFFER_MEMORY_LAYOUT_TILED_STRUCT_SIZE,
+    PJRT_Buffer, PJRT_Buffer_MemoryLayout, PJRT_Buffer_MemoryLayout_Tiled,
+    PJRT_Buffer_MemoryLayout_Union, PjrtBuffer, PjrtBufferError, PjrtHostBufferSemantics,
 };
 use jaxlib::pjrt_client::{PjrtClient, PjrtDevice};
 use jaxlib::pjrt_executable::{
@@ -343,6 +345,32 @@ fn copy_device_to_typed_vec<T: Copy + Default>(
     // native writes stay strictly in bounds. Empty buffers pass
     // `ptr::null_mut()`, and `dst` stays alive and unread until
     // `result.event.await_ready()` finishes.
+    let m2m: Vec<i64> = if shape.len() >= 2 {
+        (0..shape.len() as i64).rev().collect()
+    } else {
+        Vec::new()
+    };
+    let mut host_layout = PJRT_Buffer_MemoryLayout {
+        struct_size: PJRT_BUFFER_MEMORY_LAYOUT_STRUCT_SIZE,
+        extension_start: ptr::null_mut(),
+        layout: PJRT_Buffer_MemoryLayout_Union {
+            tiled: PJRT_Buffer_MemoryLayout_Tiled {
+                struct_size: PJRT_BUFFER_MEMORY_LAYOUT_TILED_STRUCT_SIZE,
+                extension_start: ptr::null_mut(),
+                minor_to_major: m2m.as_ptr(),
+                minor_to_major_size: m2m.len(),
+                tile_dims: ptr::null(),
+                tile_dim_sizes: ptr::null(),
+                num_tiles: 0,
+            },
+        },
+        type_: 0, // PJRT_Buffer_MemoryLayout_Type_Tiled
+    };
+    let layout_ptr = if m2m.is_empty() {
+        ptr::null_mut()
+    } else {
+        &mut host_layout
+    };
     let dst_ptr = if size == 0 {
         ptr::null_mut()
     } else {
@@ -350,7 +378,7 @@ fn copy_device_to_typed_vec<T: Copy + Default>(
     };
     let result = unsafe {
         buffer
-            .to_host_buffer_raw(ptr::null_mut(), dst_ptr, size)
+            .to_host_buffer_raw(layout_ptr, dst_ptr, size)
             .map_err(buf_err)?
     };
     if let Some(event) = result.event {
@@ -361,6 +389,30 @@ fn copy_device_to_typed_vec<T: Copy + Default>(
     Ok(Some(dst))
 }
 
+fn dtype_byte_width(dtype: DType) -> Result<usize, CoreIrError> {
+    match dtype {
+        DType::Bool | DType::Int8 | DType::Uint8 => Ok(1),
+        DType::Int16 | DType::Uint16 => Ok(2),
+        DType::Int32 | DType::Uint32 | DType::Float32 => Ok(4),
+        DType::Int64 | DType::Uint64 | DType::Float64 | DType::Complex64 => Ok(8),
+        DType::Complex128 => Ok(16),
+        other => Err(value_error(format!(
+            "unsupported dtype for PJRT host transfer: {other:?}"
+        ))),
+    }
+}
+
+fn logical_byte_size(shape: &[usize], dtype: DType) -> Result<usize, CoreIrError> {
+    let count = shape.iter().try_fold(1usize, |acc, &d| {
+        acc.checked_mul(d)
+            .ok_or_else(|| value_error("array size overflow"))
+    })?;
+    let width = dtype_byte_width(dtype)?;
+    count
+        .checked_mul(width)
+        .ok_or_else(|| value_error("array byte size overflow"))
+}
+
 /// Copy an [`Array`] back to host storage as a [`HostArray`].
 pub fn device_to_host(array: &Array) -> Result<HostArray, CoreIrError> {
     if let Some(host) = array.as_host() {
@@ -369,9 +421,12 @@ pub fn device_to_host(array: &Array) -> Result<HostArray, CoreIrError> {
     let buffer = array
         .as_buffer()
         .ok_or_else(|| runtime_error("array has neither host nor device storage"))?;
-    let size = buffer.on_device_size_in_bytes().map_err(buf_err)?;
     let shape = array.shape();
     let dtype = array.dtype();
+    // Use unpadded logical host byte size, NOT `on_device_size_in_bytes()`:
+    // TPU buffers are padded to tile alignment (e.g. 512 logical -> 4096 HBM bytes),
+    // while `PJRT_Buffer_ToHostBuffer` transfers row-major unpadded host bytes.
+    let size = logical_byte_size(shape, dtype)?;
     if cfg!(target_endian = "little") {
         let storage = match dtype {
             DType::Uint8 => {
@@ -417,12 +472,38 @@ pub fn device_to_host(array: &Array) -> Result<HostArray, CoreIrError> {
                 .map_err(|e| value_error(e.to_string()));
         }
     }
+    let m2m: Vec<i64> = if shape.len() >= 2 {
+        (0..shape.len() as i64).rev().collect()
+    } else {
+        Vec::new()
+    };
+    let mut host_layout = PJRT_Buffer_MemoryLayout {
+        struct_size: PJRT_BUFFER_MEMORY_LAYOUT_STRUCT_SIZE,
+        extension_start: ptr::null_mut(),
+        layout: PJRT_Buffer_MemoryLayout_Union {
+            tiled: PJRT_Buffer_MemoryLayout_Tiled {
+                struct_size: PJRT_BUFFER_MEMORY_LAYOUT_TILED_STRUCT_SIZE,
+                extension_start: ptr::null_mut(),
+                minor_to_major: m2m.as_ptr(),
+                minor_to_major_size: m2m.len(),
+                tile_dims: ptr::null(),
+                tile_dim_sizes: ptr::null(),
+                num_tiles: 0,
+            },
+        },
+        type_: 0, // PJRT_Buffer_MemoryLayout_Type_Tiled
+    };
+    let layout_ptr = if m2m.is_empty() {
+        ptr::null_mut()
+    } else {
+        &mut host_layout
+    };
     let mut dst = vec![0u8; size];
-    // SAFETY: `dst` stays alive until `result.event` completes.
+    // SAFETY: `dst`, `m2m`, and `host_layout` stay alive until `result.event` completes.
     let result = unsafe {
         buffer
             .to_host_buffer_raw(
-                ptr::null_mut(),
+                layout_ptr,
                 if dst.is_empty() {
                     ptr::null_mut()
                 } else {

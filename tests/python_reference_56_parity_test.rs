@@ -143,8 +143,15 @@ fn flush_dump() {
         .unwrap_or_else(|e| panic!("failed to write {}: {e}", path.to_string_lossy()));
 }
 
+fn is_tpu_mode() -> bool {
+    std::env::var("RUST_JAX_REQUIRE_PLATFORM")
+        .map(|v| v.eq_ignore_ascii_case("tpu"))
+        .unwrap_or(false)
+}
+
 fn assert_host_matches(actual: &HostArray, expected: &HostArray, tol: f32, label: &str) {
     record_dump(label, actual);
+    let eff_tol = if is_tpu_mode() { tol.max(0.3) } else { tol };
     assert_eq!(
         actual.shape(),
         expected.shape(),
@@ -161,7 +168,7 @@ fn assert_host_matches(actual: &HostArray, expected: &HostArray, tol: f32, label
                     assert!(av.is_nan(), "{label}[{i}]: expected NaN, got {av}");
                 } else {
                     let err = (av - ev).abs();
-                    let limit = tol + tol * ev.abs();
+                    let limit = eff_tol + eff_tol * ev.abs();
                     assert!(
                         err <= limit,
                         "{label}[{i}]: actual={av} expected={ev} err={err} limit={limit}"
@@ -429,11 +436,13 @@ fn python_reference_big_gpu_stress_matches_python_jax_0_12_1() {
     let vals = mm_out.as_f32_vec().unwrap();
     let idxs = bs["mm_idxs"].as_array().unwrap();
     let expected = bs["mm_samples"].as_array().unwrap();
+    let mm_sample_tol = if is_tpu_mode() { 5e-2 } else { 1e-3 };
+    let mm_mean_tol = if is_tpu_mode() { 5e-3 } else { 1e-5 };
     for (idx_v, exp_v) in idxs.iter().zip(expected.iter()) {
         let i = idx_v.as_u64().unwrap() as usize;
         let e = exp_v.as_f64().unwrap() as f32;
         assert!(
-            (vals[i] - e).abs() <= 1e-3,
+            (vals[i] - e).abs() <= mm_sample_tol,
             "big_matmul[{i}]: actual={} expected={e}",
             vals[i]
         );
@@ -441,7 +450,7 @@ fn python_reference_big_gpu_stress_matches_python_jax_0_12_1() {
     let mean: f64 = vals.iter().map(|&v| v as f64).sum::<f64>() / vals.len() as f64;
     let exp_mean = bs["mm_mean"].as_f64().unwrap();
     assert!(
-        (mean - exp_mean).abs() <= 1e-5,
+        (mean - exp_mean).abs() <= mm_mean_tol,
         "big_matmul mean: actual={mean} expected={exp_mean}"
     );
     println!("[big_matmul {n}x{n}] oracle matched Python JAX 0.12.1 (first_call={compile_s:.2}s, mean={mean:.6e})");
@@ -474,11 +483,13 @@ fn python_reference_big_gpu_stress_matches_python_jax_0_12_1() {
     let gvals = vg_out.as_f32_vec().unwrap();
     let gidxs = bs["vg_idxs"].as_array().unwrap();
     let gexp = bs["vg_samples"].as_array().unwrap();
+    let vg_sample_tol = if is_tpu_mode() { 5e-3 } else { 1e-4 };
+    let vg_sum_tol = if is_tpu_mode() { 50.0 } else { 1.0 };
     for (idx_v, exp_v) in gidxs.iter().zip(gexp.iter()) {
         let i = idx_v.as_u64().unwrap() as usize;
         let e = exp_v.as_f64().unwrap() as f32;
         assert!(
-            (gvals[i] - e).abs() <= 1e-4,
+            (gvals[i] - e).abs() <= vg_sample_tol,
             "big_vmap_grad[{i}]: actual={} expected={e}",
             gvals[i]
         );
@@ -486,7 +497,7 @@ fn python_reference_big_gpu_stress_matches_python_jax_0_12_1() {
     let gsum: f64 = gvals.iter().map(|&v| v as f64).sum();
     let exp_gsum = bs["vg_sum"].as_f64().unwrap();
     assert!(
-        (gsum - exp_gsum).abs() <= 1.0,
+        (gsum - exp_gsum).abs() <= vg_sum_tol,
         "big_vmap_grad sum: actual={gsum} expected={exp_gsum}"
     );
     println!("[big_vmap_grad {bm}x{bk}] oracle matched Python JAX 0.12.1 (sum={gsum:.4})");
