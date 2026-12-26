@@ -675,7 +675,12 @@ pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         HostStorage::C64(data) => {
             let mut out = Vec::with_capacity(data.len());
             for b in 0..batch {
-                let mat = faer::Mat::<Complex32>::from_fn(n, n, |r, c| data[b * n * n + r * n + c]);
+                let mat = faer::MatRef::from_column_major_slice(
+                    &data[b * n * n..(b + 1) * n * n],
+                    n,
+                    n,
+                )
+                .transpose();
                 let inv_m = mat.partial_piv_lu().inverse();
                 for r in 0..n {
                     for c in 0..n {
@@ -691,7 +696,12 @@ pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         HostStorage::C128(data) => {
             let mut out = Vec::with_capacity(data.len());
             for b in 0..batch {
-                let mat = faer::Mat::<Complex64>::from_fn(n, n, |r, c| data[b * n * n + r * n + c]);
+                let mat = faer::MatRef::from_column_major_slice(
+                    &data[b * n * n..(b + 1) * n * n],
+                    n,
+                    n,
+                )
+                .transpose();
                 let inv_m = mat.partial_piv_lu().inverse();
                 for r in 0..n {
                     for c in 0..n {
@@ -707,7 +717,12 @@ pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
         HostStorage::F32(data) => {
             let mut out = Vec::with_capacity(data.len());
             for b in 0..batch {
-                let mat = faer::Mat::<f32>::from_fn(n, n, |r, c| data[b * n * n + r * n + c]);
+                let mat = faer::MatRef::from_column_major_slice(
+                    &data[b * n * n..(b + 1) * n * n],
+                    n,
+                    n,
+                )
+                .transpose();
                 let inv_m = mat.partial_piv_lu().inverse();
                 for r in 0..n {
                     for c in 0..n {

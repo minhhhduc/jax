@@ -329,6 +329,43 @@ fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrErro
     if n != m {
         return Err(value_error("Input must be square"));
     }
+    if let crate::_src::host_array::HostStorage::F32(data) = array.storage() {
+        let mut output = Vec::with_capacity(data.len());
+        let block_size = n * n;
+        for block in 0..data.len() / block_size.max(1) {
+            let mat = linalg_adapter::mat_ref_from_row_major_f32(
+                &data[block * block_size..(block + 1) * block_size],
+                n,
+                n,
+            );
+            match mat.llt(faer::Side::Lower) {
+                Ok(chol) => {
+                    let l = chol.L();
+                    if lower {
+                        for row in 0..n {
+                            for column in 0..n {
+                                output.push(l[(row, column)]);
+                            }
+                        }
+                    } else {
+                        for row in 0..n {
+                            for column in 0..n {
+                                output.push(l[(column, row)]);
+                            }
+                        }
+                    }
+                }
+                Err(_) => output.extend(std::iter::repeat_n(f32::NAN, block_size)),
+            }
+        }
+        let mut shape = batch;
+        shape.push(n);
+        shape.push(n);
+        return Ok(Arc::new(
+            HostArray::from_storage(shape, crate::_src::host_array::HostStorage::F32(output))
+                .expect("cholesky f32 shape matches"),
+        ) as CoreIrValue);
+    }
     let data = float_data(array);
     let mut output = Vec::with_capacity(data.len());
     for block in 0..data.len() / (n * n).max(1) {
@@ -427,6 +464,32 @@ fn inv_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let (batch, n, m) = matrix_shape(matrix)?;
     if n != m {
         return Err(value_error("Input must be square"));
+    }
+    if let crate::_src::host_array::HostStorage::F32(data) = matrix.storage() {
+        use faer::linalg::solvers::DenseSolveCore;
+        let block_size = n * n;
+        let blocks = if block_size == 0 { 0 } else { data.len() / block_size };
+        let mut output = Vec::with_capacity(data.len());
+        for block in 0..blocks {
+            let mat = linalg_adapter::mat_ref_from_row_major_f32(
+                &data[block * block_size..(block + 1) * block_size],
+                n,
+                n,
+            );
+            let inv_m = mat.partial_piv_lu().inverse();
+            for row in 0..n {
+                for col in 0..n {
+                    output.push(inv_m[(row, col)]);
+                }
+            }
+        }
+        let mut shape = batch;
+        shape.push(n);
+        shape.push(n);
+        return Ok(Arc::new(
+            HostArray::from_storage(shape, crate::_src::host_array::HostStorage::F32(output))
+                .expect("inv f32 shape matches"),
+        ) as CoreIrValue);
     }
     let data = float_data(matrix);
     let block_size = n * n;
