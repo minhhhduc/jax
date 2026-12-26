@@ -13,40 +13,15 @@ use std::sync::LazyLock;
 use std::time::Instant;
 
 use jax::_src::host_array::{HostArray, HostStorage};
+use jax::dtypes::DType;
 use jax::numpy as jnp;
+use jax::numpy::{fft as nfft, linalg as nla};
 use jax::Array;
 use num_complex::Complex64;
 use serde_json::Value;
 
 const FIXTURE: &str = "tests/fixtures/array_parity_v12.json";
 
-/// `op/dtype` pairs whose Rust result still differs from Python JAX 0.12.1.
-/// Closing them needs `_src` kernel work (outside the wrapper-layer scope), so they are
-/// reported as known gaps: a *new* failing pair fails the suite, and a fixed pair is
-/// reported so the entry can be dropped.
-const KNOWN_PARITY_GAPS: &[&str] = &[
-    "floor_divide/i16",
-    "floor_divide/i8",
-    "floor_divide/u16",
-    "floor_divide/u32",
-    "floor_divide/u8",
-    "greater/c128",
-    "greater/c64",
-    "greater_equal/c128",
-    "greater_equal/c64",
-    "less/c128",
-    "less/c64",
-    "less_equal/c128",
-    "less_equal/c64",
-    "logaddexp/c64",
-    "logaddexp2/c64",
-    "power/c64",
-    "power/i16",
-    "power/i32",
-    "power/i64",
-    "power/i8",
-    "sinh/i32",
-];
 const CASES_PER_GROUP: usize = 10;
 
 fn load_fixture() -> Value {
@@ -264,7 +239,41 @@ fn metrics(actual: &HostArray, expected: &HostArray, dtype: &str) -> Result<Metr
     Ok(m)
 }
 
-fn call(op: &str, a: &[Array]) -> Result<Array, String> {
+fn p_i64(params: &Value, key: &str) -> i64 {
+    params[key].as_i64().unwrap_or_else(|| panic!("param {key}"))
+}
+
+fn p_isize(params: &Value, key: &str) -> isize {
+    p_i64(params, key) as isize
+}
+
+fn p_usize(params: &Value, key: &str) -> usize {
+    params[key].as_u64().unwrap_or_else(|| panic!("param {key}")) as usize
+}
+
+fn p_isize_vec(params: &Value, key: &str) -> Vec<isize> {
+    params[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("param {key}"))
+        .iter()
+        .map(|v| v.as_i64().unwrap_or_else(|| panic!("param {key} elem")) as isize)
+        .collect()
+}
+
+fn p_usize_vec(params: &Value, key: &str) -> Vec<usize> {
+    p_isize_vec(params, key).into_iter().map(|v| v as usize).collect()
+}
+
+fn p_i64_vec(params: &Value, key: &str) -> Vec<i64> {
+    params[key]
+        .as_array()
+        .unwrap_or_else(|| panic!("param {key}"))
+        .iter()
+        .map(|v| v.as_i64().unwrap_or_else(|| panic!("param {key} elem")))
+        .collect()
+}
+
+fn call(op: &str, a: &[Array], params: &Value) -> Result<Array, String> {
     let r = match op {
         // unary
         "negative" => jnp::negative(&a[0]),
@@ -327,6 +336,59 @@ fn call(op: &str, a: &[Array]) -> Result<Array, String> {
         "logical_or" => jnp::logical_or(&a[0], &a[1]),
         "logical_xor" => jnp::logical_xor(&a[0], &a[1]),
         "matmul" => jnp::matmul(&a[0], &a[1]),
+        // reductions
+        "prod" => jnp::prod(&a[0], Some(&[p_isize(params, "axis")]), false),
+        "max" => jnp::max(&a[0], Some(&[p_isize(params, "axis")]), false),
+        "min" => jnp::min(&a[0], Some(&[p_isize(params, "axis")]), false),
+        "var" => jnp::var(&a[0], Some(&[p_isize(params, "axis")]), 0.0, false),
+        "std" => jnp::std(&a[0], Some(&[p_isize(params, "axis")]), 0.0, false),
+        "ptp" => jnp::ptp(&a[0], Some(&[p_isize(params, "axis")]), false),
+        "all" => jnp::all(&a[0], Some(&[p_isize(params, "axis")]), false),
+        "any" => jnp::any(&a[0], Some(&[p_isize(params, "axis")]), false),
+        "cumsum" => jnp::cumsum(&a[0], Some(p_isize(params, "axis")), None),
+        "cumprod" => jnp::cumprod(&a[0], Some(p_isize(params, "axis")), None),
+        "argmax" => jnp::argmax(&a[0], Some(p_isize(params, "axis")), DType::Int32),
+        "argmin" => jnp::argmin(&a[0], Some(p_isize(params, "axis")), DType::Int32),
+        // shape / layout
+        "reshape" => jnp::reshape(&a[0], &p_isize_vec(params, "shape")),
+        "transpose" => jnp::transpose(&a[0], None),
+        "broadcast_to" => jnp::broadcast_to(&a[0], &p_usize_vec(params, "shape")),
+        "tile" => jnp::tile(&a[0], &p_usize_vec(params, "reps")),
+        "diag" => jnp::diag(&a[0], p_isize(params, "k")),
+        "tril" => jnp::tril(&a[0], p_isize(params, "k")),
+        "triu" => jnp::triu(&a[0], p_isize(params, "k")),
+        "roll" => jnp::roll(&a[0], &p_isize_vec(params, "shifts"), Some(&p_isize_vec(params, "axes"))),
+        "flip" => jnp::flip(&a[0], Some(&p_isize_vec(params, "axes"))),
+        "repeat" => jnp::repeat(&a[0], p_usize(params, "repeats"), Some(p_isize(params, "axis"))),
+        "squeeze" => jnp::squeeze(&a[0], Some(&[p_isize(params, "axis")])),
+        "expand_dims" => jnp::expand_dims(&a[0], p_isize(params, "axis")),
+        "swapaxes" => jnp::swapaxes(&a[0], p_isize(params, "axis1"), p_isize(params, "axis2")),
+        "moveaxis" => jnp::moveaxis(&a[0], p_isize(params, "source"), p_isize(params, "destination")),
+        "atleast_1d" => jnp::atleast_1d(&a[0]),
+        "take" => jnp::take(&a[0], &p_i64_vec(params, "indices"), None),
+        "concat" => jnp::concat(&[&a[0], &a[1]], 0),
+        "where" => jnp::where_(&a[0], &a[1], &a[2]),
+        // numpy.linalg
+        "inv" => nla::inv(&a[0]),
+        "det" => nla::det(&a[0]),
+        "solve" => nla::solve(&a[0], &a[1]),
+        "norm" => nla::norm(&a[0], None, None, false),
+        "cholesky" => nla::cholesky(&a[0]),
+        "pinv" => nla::pinv(&a[0], None),
+        "matrix_rank" => nla::matrix_rank(&a[0], None),
+        "cond" => nla::cond(&a[0], None),
+        "matrix_power" => nla::matrix_power(&a[0], 2),
+        "trace" => nla::trace(&a[0]),
+        "diagonal" => nla::diagonal(&a[0], 0),
+        "outer" => nla::outer(&a[0], &a[0]),
+        // numpy.fft
+        "fft" => nfft::fft(&a[0], None, "backward"),
+        "ifft" => nfft::ifft(&a[0], None, "backward"),
+        "rfft" => nfft::rfft(&a[0], None, "backward"),
+        "irfft" => nfft::irfft(&a[0], None, "backward"),
+        "fftshift" => nfft::fftshift(&a[0]),
+        "ifftshift" => nfft::ifftshift(&a[0]),
+
         other => return Err(format!("unregistered op {other}")),
     };
     Ok(r)
@@ -401,7 +463,8 @@ fn array_public_parity_per_op_per_dtype() {
             let expected = decode(&case["output"]);
 
             let t0 = Instant::now();
-            let out = catch_unwind(AssertUnwindSafe(|| call(op, &inputs))).unwrap_or_else(|payload| {
+            let params = case.get("params").unwrap_or(&Value::Null);
+            let out = catch_unwind(AssertUnwindSafe(|| call(op, &inputs, params))).unwrap_or_else(|payload| {
                 let msg = payload
                     .downcast_ref::<String>()
                     .cloned()
@@ -539,38 +602,11 @@ fn array_public_parity_per_op_per_dtype() {
         }
     }
 
-    let mut known_hit: BTreeMap<&str, usize> = BTreeMap::new();
-    let mut unexpected: Vec<&String> = Vec::new();
-    for fail in &failures {
-        let key = fail.split(':').next().unwrap_or("").trim();
-        match KNOWN_PARITY_GAPS.iter().find(|k| **k == key) {
-            Some(k) => *known_hit.entry(k).or_default() += 1,
-            None => unexpected.push(fail),
-        }
-    }
-    let fixed: Vec<&&str> = KNOWN_PARITY_GAPS
-        .iter()
-        .filter(|k| !known_hit.contains_key(**k))
-        .collect();
-
-    if !known_hit.is_empty() {
-        println!("\nknown parity gaps (still failing, needs `_src` fixes):");
-        for (pair, n) in &known_hit {
-            println!("  - {pair}: {n} case(s)");
-        }
-    }
-    if !fixed.is_empty() {
-        println!("\nknown-gap entries now passing (drop them from KNOWN_PARITY_GAPS): {fixed:?}");
-    }
-
     assert!(
-        unexpected.is_empty(),
-        "{} unexpected parity failure(s):\n  - {}",
-        unexpected.len(),
-        unexpected
-            .iter()
-            .map(|s| s.as_str())
-            .collect::<Vec<_>>()
-            .join("\n  - ")
+        failures.is_empty(),
+        "{} parity failure(s):\n  - {}",
+        failures.len(),
+        failures.join("\n  - ")
     );
+
 }
