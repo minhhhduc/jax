@@ -55,6 +55,39 @@ macro_rules! inexact_binary_op {
     };
 }
 
+fn to_numeric_dtype(dt: DType) -> DType {
+    if dt == DType::Bool {
+        DType::Int32
+    } else {
+        dt
+    }
+}
+
+fn promote_to_numeric(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let dt = value_dtype(x)?;
+    let target = to_numeric_dtype(dt);
+    if dt == target {
+        Ok(Arc::clone(x))
+    } else {
+        super::lax_numpy::astype(x, target)
+    }
+}
+
+fn promote_pair_numeric(
+    x: &CoreIrValue,
+    y: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let x_dt = value_dtype(x)?;
+    let y_dt = value_dtype(y)?;
+    if x_dt == DType::Bool && y_dt == DType::Bool {
+        return Ok((
+            super::lax_numpy::astype(x, DType::Int32)?,
+            super::lax_numpy::astype(y, DType::Int32)?,
+        ));
+    }
+    Ok((Arc::clone(x), Arc::clone(y)))
+}
+
 fn promote_to_inexact(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let dt = value_dtype(x)?;
     let cfg = dtype_config();
@@ -150,7 +183,6 @@ binary_op!(
     add => add_p,
     subtract => sub_p,
     multiply => mul_p,
-    power => pow_p,
     maximum => max_p,
     minimum => min_p,
     equal => eq_p,
@@ -165,6 +197,11 @@ binary_op!(
     left_shift => shift_left_p,
     right_shift => shift_right_arithmetic_p,
 );
+
+pub fn power(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let (x, y) = promote_pair_numeric(x, y)?;
+    binary(lax::pow_p(), &x, &y)
+}
 
 inexact_binary_op!(
     float_power => pow_p,
@@ -234,7 +271,7 @@ pub fn remainder(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIr
     ];
     let (target, _) = dtypes::lattice_builtin_result_type(&cfg, &inputs)
         .map_err(|e| type_error(e.to_string()))?;
-    let target = dtypes::canonicalize_dtype(&cfg, target);
+    let target = dtypes::canonicalize_dtype(&cfg, to_numeric_dtype(target));
     let lhs = if x_dt == target {
         Arc::clone(x)
     } else {
@@ -317,7 +354,8 @@ pub fn logaddexp(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIr
 }
 
 pub fn square(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(lax::square_p(), x)
+    let x = promote_to_numeric(x)?;
+    unary(lax::square_p(), &x)
 }
 
 pub fn positive(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
@@ -419,6 +457,62 @@ pub fn hypot(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     Ok(std::sync::Arc::new(result) as CoreIrValue)
 }
 
+fn wrap_between_f32(x: f32, half_period: f32) -> f32 {
+    if !x.is_finite() {
+        return x;
+    }
+    let period = 2.0 * half_period;
+    let mut m = (x + half_period) % period;
+    if m < 0.0 {
+        m += period;
+    }
+    m - half_period
+}
+
+fn wrap_between_f64(x: f64, half_period: f64) -> f64 {
+    if !x.is_finite() {
+        return x;
+    }
+    let period = 2.0 * half_period;
+    let mut m = (x + half_period) % period;
+    if m < 0.0 {
+        m += period;
+    }
+    m - half_period
+}
+
+fn complex_logaddexp2_f32(
+    a: num_complex::Complex32,
+    b: num_complex::Complex32,
+) -> num_complex::Complex32 {
+    use num_complex::Complex32;
+    if a.re.is_nan() || a.im.is_nan() || b.re.is_nan() || b.im.is_nan() {
+        return Complex32::new(f32::NAN, f32::NAN);
+    }
+    let amax = if (a.re, a.im) >= (b.re, b.im) { a } else { b };
+    let delta = (a + b) - amax * Complex32::new(2.0, 0.0);
+    let ln2 = std::f32::consts::LN_2;
+    let exp2_delta = (delta * Complex32::new(ln2, 0.0)).exp();
+    let res = amax + (Complex32::new(1.0, 0.0) + exp2_delta).ln() / ln2;
+    Complex32::new(res.re, wrap_between_f32(res.im, std::f32::consts::PI / ln2))
+}
+
+fn complex_logaddexp2_f64(
+    a: num_complex::Complex64,
+    b: num_complex::Complex64,
+) -> num_complex::Complex64 {
+    use num_complex::Complex64;
+    if a.re.is_nan() || a.im.is_nan() || b.re.is_nan() || b.im.is_nan() {
+        return Complex64::new(f64::NAN, f64::NAN);
+    }
+    let amax = if (a.re, a.im) >= (b.re, b.im) { a } else { b };
+    let delta = (a + b) - amax * Complex64::new(2.0, 0.0);
+    let ln2 = std::f64::consts::LN_2;
+    let exp2_delta = (delta * Complex64::new(ln2, 0.0)).exp();
+    let res = amax + (Complex64::new(1.0, 0.0) + exp2_delta).ln() / ln2;
+    Complex64::new(res.re, wrap_between_f64(res.im, std::f64::consts::PI / ln2))
+}
+
 /// `jnp.logaddexp2`: numerically stable `log2(2^x + 2^y)`.
 pub fn logaddexp2(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     if super::lax_numpy::is_dynamic_tracer(x) || super::lax_numpy::is_dynamic_tracer(y) {
@@ -451,25 +545,42 @@ pub fn logaddexp2(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreI
         .map_err(|error| shape_error(error.to_string()))?
         .broadcast_to(&shape)
         .map_err(|error| shape_error(error.to_string()))?;
-    let values: Vec<Num> = storage_to_nums(left.storage())
-        .into_iter()
-        .zip(storage_to_nums(right.storage()))
-        .map(|(a, b)| {
-            let af = num_to_f64(a);
-            let bf = num_to_f64(b);
-            let out = if af.is_nan() || bf.is_nan() {
-                f64::NAN
-            } else if af == bf && af.is_infinite() {
-                af
-            } else {
-                let m = af.max(bf);
-                let d = af.min(bf) - m;
-                m + d.exp2().ln_1p() / std::f64::consts::LN_2
-            };
-            Num::F(out)
-        })
-        .collect();
-    let result = HostArray::from_storage(shape, nums_to_storage(&values, dtype))
+    let storage = match (left.storage(), right.storage()) {
+        (HostStorage::C64(lv), HostStorage::C64(rv)) => HostStorage::C64(
+            lv.iter()
+                .zip(rv.iter())
+                .map(|(&a, &b)| complex_logaddexp2_f32(a, b))
+                .collect(),
+        ),
+        (HostStorage::C128(lv), HostStorage::C128(rv)) => HostStorage::C128(
+            lv.iter()
+                .zip(rv.iter())
+                .map(|(&a, &b)| complex_logaddexp2_f64(a, b))
+                .collect(),
+        ),
+        _ => {
+            let values: Vec<Num> = storage_to_nums(left.storage())
+                .into_iter()
+                .zip(storage_to_nums(right.storage()))
+                .map(|(a, b)| {
+                    let af = num_to_f64(a);
+                    let bf = num_to_f64(b);
+                    let out = if af.is_nan() || bf.is_nan() {
+                        f64::NAN
+                    } else if af == bf && af.is_infinite() {
+                        af
+                    } else {
+                        let m = af.max(bf);
+                        let d = af.min(bf) - m;
+                        m + d.exp2().ln_1p() / std::f64::consts::LN_2
+                    };
+                    Num::F(out)
+                })
+                .collect();
+            nums_to_storage(&values, dtype)
+        }
+    };
+    let result = HostArray::from_storage(shape, storage)
         .map_err(|error| shape_error(error.to_string()))?;
     Ok(std::sync::Arc::new(result) as CoreIrValue)
 }
@@ -729,9 +840,10 @@ pub fn fmod(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError
         DTypeInput::Array(ArrayDType::strong(x_dt)),
         DTypeInput::Array(ArrayDType::strong(y_dt)),
     ];
-    let (target, _) = dtypes::lattice_builtin_result_type(&cfg, &inputs)
+    let (raw_target, _) = dtypes::lattice_builtin_result_type(&cfg, &inputs)
         .map_err(|e| type_error(e.to_string()))?;
-    let target = dtypes::canonicalize_dtype(&cfg, target);
+    let is_bool_pair = raw_target == DType::Bool;
+    let target = dtypes::canonicalize_dtype(&cfg, to_numeric_dtype(raw_target));
     let lhs = if x_dt == target {
         Arc::clone(x)
     } else {
@@ -742,6 +854,17 @@ pub fn fmod(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError
     } else {
         super::lax_numpy::astype(y, target)?
     };
+    if is_bool_pair {
+        // Upstream JAX `fmod` checks `issubdtype(result_type(x1, x2), integer)`
+        // before `promote_args_numeric`, so bool pairs bypass the `x2 == 0 -> 1`
+        // guard and evaluate XLA `srem(lhs, 0) == lhs` on promoted `int32`.
+        let zero = scalar_of_dtype(target, 0.0)?;
+        let one = scalar_of_dtype(target, 1.0)?;
+        let is_zero = equal(&rhs_raw, &zero)?;
+        let safe_rhs = super::lax_numpy::where_(&is_zero, &one, &rhs_raw)?;
+        let rem = binary(lax::rem_p(), &lhs, &safe_rhs)?;
+        return super::lax_numpy::where_(&is_zero, &lhs, &rem);
+    }
     let rhs = if matches!(
         target.kind(),
         dtypes::DTypeKind::SignedInteger | dtypes::DTypeKind::UnsignedInteger
@@ -956,5 +1079,41 @@ mod tests {
         let rad_h = host_array(&rad_out).unwrap();
         let HostStorage::F64(rad) = rad_h.storage() else { panic!() };
         assert!((rad[0] - std::f64::consts::PI).abs() < 1e-15);
+    }
+
+    #[test]
+    fn bool_numeric_promotion_and_complex_logaddexp2() {
+        let a = Arc::new(HostArray::from_vec_bool(vec![false, true, false, true])) as CoreIrValue;
+        let b = Arc::new(HostArray::from_vec_bool(vec![false, false, true, true])) as CoreIrValue;
+
+        let sq_out = square(&a).unwrap();
+        let sq_h = host_array(&sq_out).unwrap();
+        assert_eq!(sq_h.storage(), &HostStorage::I32(vec![0, 1, 0, 1]));
+
+        let pow_out = power(&a, &b).unwrap();
+        let pow_h = host_array(&pow_out).unwrap();
+        assert_eq!(pow_h.storage(), &HostStorage::I32(vec![1, 1, 0, 1]));
+
+        let rem_out = remainder(&a, &b).unwrap();
+        let rem_h = host_array(&rem_out).unwrap();
+        assert_eq!(rem_h.storage(), &HostStorage::I32(vec![0, 0, 0, 0]));
+
+        let fmod_out = fmod(&a, &b).unwrap();
+        let fmod_h = host_array(&fmod_out).unwrap();
+        assert_eq!(fmod_h.storage(), &HostStorage::I32(vec![0, 1, 0, 0]));
+
+        let c1 = Arc::new(HostArray::from_vec_c64(vec![num_complex::Complex32::new(
+            -0.5882836, -0.11578881,
+        )])) as CoreIrValue;
+        let c2 = Arc::new(HostArray::from_vec_c64(vec![num_complex::Complex32::new(
+            -0.7944583, 0.35446978,
+        )])) as CoreIrValue;
+        let lae2_out = logaddexp2(&c1, &c2).unwrap();
+        let lae2_h = host_array(&lae2_out).unwrap();
+        let HostStorage::C64(lae2) = lae2_h.storage() else {
+            panic!("expected c64")
+        };
+        assert!((lae2[0].re - 0.2931621).abs() < 1e-5, "re={}", lae2[0].re);
+        assert!((lae2[0].im - 0.10241842).abs() < 1e-5, "im={}", lae2[0].im);
     }
 }

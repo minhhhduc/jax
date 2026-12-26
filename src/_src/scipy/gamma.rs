@@ -7,11 +7,27 @@
 
 use std::sync::Arc;
 
+use num_complex::{Complex32, Complex64};
+
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::host_array::HostArrayError;
+use crate::_src::dtypes::DType;
+use crate::_src::host_array::{HostArray, HostArrayError, HostStorage};
 use crate::_src::lax::eval::value_as_host_array;
 
 pub use crate::scipy::special::{beta, betainc, betaln, gammainc, gammaincc, gammaln};
+
+const LANCZOS_G: f64 = 7.0;
+const LANCZOS_COEFFS: [f64; 9] = [
+    0.9999999999998099,
+    676.5203681218851,
+    -1259.1392167224028,
+    771.3234287776531,
+    -176.6150291621406,
+    12.507343278686905,
+    -0.13857109526572012,
+    9.984369578019572e-6,
+    1.5056327351493116e-7,
+];
 
 fn host_error(error: HostArrayError) -> CoreIrError {
     CoreIrError::Source(SourceError::new(
@@ -42,22 +58,54 @@ fn real_gamma(value: f64) -> f64 {
     }
 }
 
+fn complex_loggamma_c128(z: Complex64) -> Complex64 {
+    let needs_reflection = z.re < 0.5;
+    let z_lanczos = if needs_reflection {
+        Complex64::new(1.0, 0.0) - z
+    } else {
+        z
+    };
+    let zz = z_lanczos - Complex64::new(1.0, 0.0);
+    let mut ag = Complex64::new(LANCZOS_COEFFS[0], 0.0);
+    for (idx, &coeff) in LANCZOS_COEFFS.iter().enumerate().skip(1) {
+        ag += Complex64::new(coeff, 0.0) / (zz + Complex64::new(idx as f64, 0.0));
+    }
+    let t = zz + Complex64::new(LANCZOS_G + 0.5, 0.0);
+    let half_log2pi = Complex64::new(0.5 * (2.0 * std::f64::consts::PI).ln(), 0.0);
+    let log_gamma_lanczos =
+        half_log2pi + (zz + Complex64::new(0.5, 0.0)) * t.ln() - t + ag.ln();
+    if needs_reflection {
+        let pi = Complex64::new(std::f64::consts::PI, 0.0);
+        pi.ln() - (pi * z).sin().ln() - log_gamma_lanczos
+    } else {
+        log_gamma_lanczos
+    }
+}
+
+fn complex_gamma_c128(z: Complex64) -> Complex64 {
+    let is_nan = z.re.is_nan() || z.im.is_nan();
+    let is_pole = z.im == 0.0 && z.re == z.re.floor() && z.re <= 0.0;
+    if is_nan || is_pole {
+        return Complex64::new(f64::NAN, f64::NAN);
+    }
+    complex_loggamma_c128(z).exp()
+}
+
 /// Source `gamma_real`: real gamma with integer promotion and signed poles.
 pub fn gamma_real(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let input = value_as_host_array(x)?;
     if matches!(
         input.dtype(),
-        crate::_src::dtypes::DType::Complex32 | crate::_src::dtypes::DType::Complex128
+        DType::Complex32 | DType::Complex64 | DType::Complex128
     ) {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::TypeError,
             "gamma_real does not support complex-valued inputs.",
         )));
     }
-    let dtype = if input.dtype() == crate::_src::dtypes::DType::Float64 {
-        crate::_src::dtypes::DType::Float64
-    } else {
-        crate::_src::dtypes::DType::Float32
+    let dtype = match input.dtype() {
+        DType::Float64 | DType::Int64 | DType::Uint64 => DType::Float64,
+        _ => DType::Float32,
     };
     let result = input
         .cast(dtype)
@@ -67,7 +115,28 @@ pub fn gamma_real(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     Ok(Arc::new(result) as CoreIrValue)
 }
 
-/// Compatibility entry point matching `jax.scipy.special.gamma`.
+/// Compatibility entry point matching `jax.scipy.special.gamma` (real and complex).
 pub fn gamma(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    gamma_real(x)
+    let input = value_as_host_array(x)?;
+    match input.storage() {
+        HostStorage::C64(values) => {
+            let out: Vec<Complex32> = values
+                .iter()
+                .map(|&z| {
+                    let res = complex_gamma_c128(Complex64::new(f64::from(z.re), f64::from(z.im)));
+                    Complex32::new(res.re as f32, res.im as f32)
+                })
+                .collect();
+            let arr = HostArray::from_storage(input.shape().to_vec(), HostStorage::C64(out))
+                .map_err(host_error)?;
+            Ok(Arc::new(arr) as CoreIrValue)
+        }
+        HostStorage::C128(values) => {
+            let out: Vec<Complex64> = values.iter().map(|&z| complex_gamma_c128(z)).collect();
+            let arr = HostArray::from_storage(input.shape().to_vec(), HostStorage::C128(out))
+                .map_err(host_error)?;
+            Ok(Arc::new(arr) as CoreIrValue)
+        }
+        _ => gamma_real(x),
+    }
 }
