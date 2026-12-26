@@ -5,6 +5,7 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, Num, num_to_f64, nums_to_storage, storage_to_nums};
+use crate::numpy::NumpyOperand;
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
@@ -24,7 +25,20 @@ fn to_f64_vec(array: &HostArray) -> Vec<f64> {
 }
 
 /// `jax.scipy.integrate.trapezoid` (composite trapezoidal rule along `axis`).
-pub fn trapezoid(
+pub fn trapezoid<Y: NumpyOperand + ?Sized>(
+    y: &Y,
+    x: Option<&Y>,
+    dx: f64,
+    axis: isize,
+) -> Y::Output {
+    Y::finish((|| {
+        let yv = y.core_value()?;
+        let xv = x.map(NumpyOperand::core_value).transpose()?;
+        trapezoid_core(&yv, xv.as_ref(), dx, axis)
+    })())
+}
+
+fn trapezoid_core(
     y: &CoreIrValue,
     x: Option<&CoreIrValue>,
     dx: f64,

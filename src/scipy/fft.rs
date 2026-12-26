@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, Num, nums_to_storage, storage_to_nums};
+use crate::numpy::NumpyOperand;
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
@@ -220,7 +221,17 @@ fn normalize_norm<'a>(name: &str, norm: Option<&'a str>) -> Result<&'a str, Core
 }
 
 /// `jax.scipy.fft.dct` (type 2 only, as in the source).
-pub fn dct(
+pub fn dct<X: NumpyOperand + ?Sized>(
+    x: &X,
+    type_: i32,
+    n: Option<usize>,
+    axis: isize,
+    norm: Option<&str>,
+) -> X::Output {
+    X::finish(x.core_value().and_then(|v| dct_core(&v, type_, n, axis, norm)))
+}
+
+fn dct_core(
     x: &CoreIrValue,
     type_: i32,
     n: Option<usize>,
@@ -238,7 +249,17 @@ pub fn dct(
 }
 
 /// `jax.scipy.fft.idct` (type 2 only, as in the source).
-pub fn idct(
+pub fn idct<X: NumpyOperand + ?Sized>(
+    x: &X,
+    type_: i32,
+    n: Option<usize>,
+    axis: isize,
+    norm: Option<&str>,
+) -> X::Output {
+    X::finish(x.core_value().and_then(|v| idct_core(&v, type_, n, axis, norm)))
+}
+
+fn idct_core(
     x: &CoreIrValue,
     type_: i32,
     n: Option<usize>,
@@ -256,7 +277,17 @@ pub fn idct(
 }
 
 /// `jax.scipy.fft.dctn`: compose 1-D DCTs over `axes` (default all axes).
-pub fn dctn(
+pub fn dctn<X: NumpyOperand + ?Sized>(
+    x: &X,
+    type_: i32,
+    s: Option<&[usize]>,
+    axes: Option<&[isize]>,
+    norm: Option<&str>,
+) -> X::Output {
+    X::finish(x.core_value().and_then(|v| dctn_core(&v, type_, s, axes, norm)))
+}
+
+fn dctn_core(
     x: &CoreIrValue,
     type_: i32,
     s: Option<&[usize]>,
@@ -267,7 +298,17 @@ pub fn dctn(
 }
 
 /// `jax.scipy.fft.idctn`.
-pub fn idctn(
+pub fn idctn<X: NumpyOperand + ?Sized>(
+    x: &X,
+    type_: i32,
+    s: Option<&[usize]>,
+    axes: Option<&[isize]>,
+    norm: Option<&str>,
+) -> X::Output {
+    X::finish(x.core_value().and_then(|v| idctn_core(&v, type_, s, axes, norm)))
+}
+
+fn idctn_core(
     x: &CoreIrValue,
     type_: i32,
     s: Option<&[usize]>,
@@ -435,7 +476,17 @@ fn transform_dst_axis(
 }
 
 /// `jax.scipy.fft.dst` (type 2 only).
-pub fn dst(
+pub fn dst<X: NumpyOperand + ?Sized>(
+    x: &X,
+    type_: i32,
+    n: Option<usize>,
+    axis: isize,
+    norm: Option<&str>,
+) -> X::Output {
+    X::finish(x.core_value().and_then(|v| dst_core(&v, type_, n, axis, norm)))
+}
+
+fn dst_core(
     x: &CoreIrValue,
     type_: i32,
     n: Option<usize>,
@@ -454,7 +505,17 @@ pub fn dst(
 }
 
 /// `jax.scipy.fft.idst` (type 2 only).
-pub fn idst(
+pub fn idst<X: NumpyOperand + ?Sized>(
+    x: &X,
+    type_: i32,
+    n: Option<usize>,
+    axis: isize,
+    norm: Option<&str>,
+) -> X::Output {
+    X::finish(x.core_value().and_then(|v| idst_core(&v, type_, n, axis, norm)))
+}
+
+fn idst_core(
     x: &CoreIrValue,
     type_: i32,
     n: Option<usize>,
@@ -473,7 +534,17 @@ pub fn idst(
 }
 
 /// `jax.scipy.fft.dstn`: compose 1-D type-2 DSTs over `axes` (default all axes).
-pub fn dstn(
+pub fn dstn<X: NumpyOperand + ?Sized>(
+    x: &X,
+    type_: i32,
+    s: Option<&[usize]>,
+    axes: Option<&[isize]>,
+    norm: Option<&str>,
+) -> X::Output {
+    X::finish(x.core_value().and_then(|v| dstn_core(&v, type_, s, axes, norm)))
+}
+
+fn dstn_core(
     x: &CoreIrValue,
     type_: i32,
     s: Option<&[usize]>,
@@ -484,7 +555,17 @@ pub fn dstn(
 }
 
 /// `jax.scipy.fft.idstn`.
-pub fn idstn(
+pub fn idstn<X: NumpyOperand + ?Sized>(
+    x: &X,
+    type_: i32,
+    s: Option<&[usize]>,
+    axes: Option<&[isize]>,
+    norm: Option<&str>,
+) -> X::Output {
+    X::finish(x.core_value().and_then(|v| idstn_core(&v, type_, s, axes, norm)))
+}
+
+fn idstn_core(
     x: &CoreIrValue,
     type_: i32,
     s: Option<&[usize]>,

@@ -7,6 +7,7 @@ use crate::_src::dtypes::DType;
 use crate::_src::host_array::{
     num_to_f64, nums_to_storage, row_major_strides, storage_to_nums, HostArray, Num,
 };
+use crate::numpy::NumpyOperand;
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
@@ -124,7 +125,24 @@ fn interpolate_nd(
 }
 
 /// `jax.scipy.ndimage.map_coordinates` for an N-D coordinate sequence.
-pub fn map_coordinates_nd(
+pub fn map_coordinates_nd<A: NumpyOperand>(
+    input: &A,
+    coordinates: &[A],
+    order: i32,
+    mode: &str,
+    cval: f64,
+) -> A::Output {
+    A::finish((|| {
+        let input_v = input.core_value()?;
+        let coord_vs = coordinates
+            .iter()
+            .map(NumpyOperand::core_value)
+            .collect::<Result<Vec<_>, _>>()?;
+        map_coordinates_nd_core(&input_v, &coord_vs, order, mode, cval)
+    })())
+}
+
+fn map_coordinates_nd_core(
     input: &CoreIrValue,
     coordinates: &[CoreIrValue],
     order: i32,
@@ -233,14 +251,22 @@ pub fn map_coordinates_nd(
 }
 
 /// `jax.scipy.ndimage.map_coordinates` compatibility wrapper for 1-D callers.
-pub fn map_coordinates(
-    input: &CoreIrValue,
-    coordinates: &CoreIrValue,
+pub fn map_coordinates<A: NumpyOperand + ?Sized, C: NumpyOperand + ?Sized>(
+    input: &A,
+    coordinates: &C,
     order: i32,
     mode: &str,
     cval: f64,
-) -> Result<CoreIrValue, CoreIrError> {
-    map_coordinates_nd(input, &[coordinates.clone()], order, mode, cval)
+) -> A::Output {
+    A::finish((|| {
+        map_coordinates_nd_core(
+            &input.core_value()?,
+            &[coordinates.core_value()?],
+            order,
+            mode,
+            cval,
+        )
+    })())
 }
 
 /// 1-D Gaussian filter on `input` with standard deviation `sigma` and boundary `mode`.

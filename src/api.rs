@@ -4,12 +4,16 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use jaxlib::pjrt_executable::PjrtLoadedExecutable;
 
 use crate::_src::api::{self as core, JaxCallable};
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::dtypes::DType;
+use crate::_src::host_array::{HostArray, HostStorage};
+use crate::_src::numpy::lax_numpy;
 use crate::Array;
 use crate::array::or_panic;
 
@@ -817,6 +821,184 @@ natural_arity!(4; a, b, c, d);
 natural_arity!(5; a, b, c, d, e);
 natural_arity!(6; a, b, c, d, e, f);
 
+struct RcUnaryCallable<F>(Rc<F>);
+
+impl<F: Fn(&Array) -> Array> JaxCallable for RcUnaryCallable<F> {
+    fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        if args.len() != 1 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("expected 1 array argument, got {}", args.len()),
+            )));
+        }
+        let x = Array::from_core(args[0].clone())?;
+        (self.0)(&x).into_values()
+    }
+}
+
+fn basis_array(
+    shape: &[usize],
+    dtype: DType,
+    index: Option<usize>,
+) -> Result<CoreIrValue, CoreIrError> {
+    let size: usize = shape.iter().product();
+    let storage = match dtype {
+        DType::Float64 => {
+            let mut data = vec![0.0_f64; size];
+            if let Some(i) = index {
+                data[i] = 1.0;
+            }
+            HostStorage::F64(data)
+        }
+        DType::Float32 => {
+            let mut data = vec![0.0_f32; size];
+            if let Some(i) = index {
+                data[i] = 1.0;
+            }
+            HostStorage::F32(data)
+        }
+        DType::Complex64 => {
+            let mut data = vec![num_complex::Complex32::new(0.0, 0.0); size];
+            if let Some(i) = index {
+                data[i] = num_complex::Complex32::new(1.0, 0.0);
+            }
+            HostStorage::C64(data)
+        }
+        DType::Complex128 => {
+            let mut data = vec![num_complex::Complex64::new(0.0, 0.0); size];
+            if let Some(i) = index {
+                data[i] = num_complex::Complex64::new(1.0, 0.0);
+            }
+            HostStorage::C128(data)
+        }
+        other => {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("jacobian requires floating or complex dtype, got {other}"),
+            )));
+        }
+    };
+    Ok(Arc::new(
+        HostArray::from_storage(shape.to_vec(), storage)
+            .map_err(|e| runtime_error(e.to_string()))?,
+    ) as CoreIrValue)
+}
+
+/// Jacobian of `fun` evaluated via reverse-mode AD (`core::vjp`), returning an
+/// `Array` with shape `[...out_shape, ...in_shape]`.
+pub fn jacrev<'a, F>(fun: F) -> Box<dyn Fn(&Array) -> Array + 'a>
+where
+    F: Fn(&Array) -> Array + 'a,
+{
+    let fun = Rc::new(fun);
+    Box::new(move |x: &Array| {
+        or_panic((|| {
+            let x_val = x.to_core()?;
+            let in_shape = x.shape().to_vec();
+            let (out_primals, pullback) = core::vjp(RcUnaryCallable(Rc::clone(&fun)), &[x_val])?;
+            let y = Array::from_core(
+                out_primals
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| output_error(1, 0))?,
+            )?;
+            let out_shape = y.shape().to_vec();
+            let out_dtype = y.dtype();
+            let out_size = y.size();
+            let jac_shape: Vec<usize> = out_shape.iter().chain(&in_shape).copied().collect();
+            if out_size == 0 {
+                return Array::from_core(basis_array(&jac_shape, x.dtype(), None)?);
+            }
+            if out_shape.is_empty() {
+                let one = basis_array(&[], out_dtype, Some(0))?;
+                let mut grads = pullback.call1(&one)?;
+                return Array::from_core(grads.pop().ok_or_else(|| output_error(1, 0))?);
+            }
+            let mut rows = Vec::with_capacity(out_size);
+            for i in 0..out_size {
+                let ct = basis_array(&out_shape, out_dtype, Some(i))?;
+                let mut grads = pullback.call1(&ct)?;
+                rows.push(grads.pop().ok_or_else(|| output_error(1, 0))?);
+            }
+            let stacked = lax_numpy::stack(&rows, 0)?;
+            let jac_isize: Vec<isize> = jac_shape.iter().map(|&d| d as isize).collect();
+            Array::from_core(lax_numpy::reshape(&stacked, &jac_isize)?)
+        })())
+    })
+}
+
+/// Jacobian of `fun` evaluated via forward-mode AD (`core::jvp`), returning an
+/// `Array` with shape `[...out_shape, ...in_shape]`.
+pub fn jacfwd<'a, F>(fun: F) -> Box<dyn Fn(&Array) -> Array + 'a>
+where
+    F: Fn(&Array) -> Array + 'a,
+{
+    let fun = Rc::new(fun);
+    Box::new(move |x: &Array| {
+        or_panic((|| {
+            let x_val = x.to_core()?;
+            let in_shape = x.shape().to_vec();
+            let in_dtype = x.dtype();
+            let in_size = x.size();
+            if in_size == 0 {
+                let y = fun(x);
+                let jac_shape: Vec<usize> = y.shape().iter().chain(&in_shape).copied().collect();
+                return Array::from_core(basis_array(&jac_shape, y.dtype(), None)?);
+            }
+            if in_shape.is_empty() {
+                let one = basis_array(&[], in_dtype, Some(0))?;
+                let (_, mut tangents) =
+                    core::jvp(RcUnaryCallable(Rc::clone(&fun)), &[x_val], &[one])?;
+                return Array::from_core(tangents.pop().ok_or_else(|| output_error(1, 0))?);
+            }
+            let mut cols = Vec::with_capacity(in_size);
+            let mut out_shape = Vec::new();
+            for j in 0..in_size {
+                let tangent = basis_array(&in_shape, in_dtype, Some(j))?;
+                let (primals_out, mut tangents_out) = core::jvp(
+                    RcUnaryCallable(Rc::clone(&fun)),
+                    std::slice::from_ref(&x_val),
+                    &[tangent],
+                )?;
+                if j == 0 {
+                    let y = Array::from_core(
+                        primals_out
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| output_error(1, 0))?,
+                    )?;
+                    out_shape = y.shape().to_vec();
+                }
+                cols.push(tangents_out.pop().ok_or_else(|| output_error(1, 0))?);
+            }
+            let stacked = lax_numpy::stack(&cols, -1)?;
+            let jac_isize: Vec<isize> = out_shape
+                .iter()
+                .chain(&in_shape)
+                .map(|&d| d as isize)
+                .collect();
+            Array::from_core(lax_numpy::reshape(&stacked, &jac_isize)?)
+        })())
+    })
+}
+
+/// Alias of [`jacrev`] matching `jax.jacobian`.
+pub fn jacobian<'a, F>(fun: F) -> Box<dyn Fn(&Array) -> Array + 'a>
+where
+    F: Fn(&Array) -> Array + 'a,
+{
+    jacrev(fun)
+}
+
+/// Hessian of `fun` via forward-over-reverse AD (`jacfwd(jacrev(fun))`).
+pub fn hessian<'a, F>(fun: F) -> Box<dyn Fn(&Array) -> Array + 'a>
+where
+    F: Fn(&Array) -> Array + 'a,
+{
+    let rev = jacrev(fun);
+    jacfwd(move |x| rev(x))
+}
+
 #[cfg(test)]
 mod tests {
     use super::normalize_reductions;
@@ -1012,5 +1194,117 @@ mod tests {
             to_f32(&vmap(row_rev).call1(&mat).unwrap()),
             vec![2.0, 5.0, 1.0, 4.0, 3.0, 9.0]
         );
+    }
+
+    #[test]
+    fn jacobian_and_hessian_array_api() {
+        use crate::numpy as jnp;
+        use crate::{hessian, jacfwd, jacobian, jacrev};
+
+        let close = |actual: &[f32], expected: &[f32], tol: f32| {
+            assert_eq!(actual.len(), expected.len());
+            for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+                assert!((a - e).abs() <= tol, "idx {i}: actual={a} expected={e}");
+            }
+        };
+
+        // Vector -> Vector: f(x) = [x0^2 + x0*x1, 3*x0 + x1^2]
+        // J(x) = [[2*x0 + x1, x0], [3, 2*x1]]; at x = [2, 5]: [[9, 2], [3, 10]]
+        let f = |x: &crate::Array| {
+            let w = jnp::array([[2.0_f32, 0.0], [0.0, 1.0]]);
+            let lin = jnp::matmul(&w, x);
+            jnp::add(&jnp::multiply(x, x), &lin)
+        };
+        let x = jnp::array([2.0_f32, 5.0]);
+        // f(x) = [x0^2 + 2*x0, x1^2 + x1] => J = [[2*x0 + 2, 0], [0, 2*x1 + 1]] = [[6, 0], [0, 11]]
+        let jr = jacrev(f)(&x);
+        let jf = jacfwd(f)(&x);
+        let jb = jacobian(f)(&x);
+        assert_eq!(jr.shape(), &[2, 2]);
+        assert_eq!(jf.shape(), &[2, 2]);
+        assert_eq!(jb.shape(), &[2, 2]);
+        close(&jr.as_f32_vec().unwrap(), &[6.0, 0.0, 0.0, 11.0], 1e-4);
+        close(&jf.as_f32_vec().unwrap(), &[6.0, 0.0, 0.0, 11.0], 1e-4);
+        close(&jb.as_f32_vec().unwrap(), &[6.0, 0.0, 0.0, 11.0], 1e-4);
+
+        // Non-diagonal vector -> vector: f(x) = A @ (x * x)
+        let a_mat = jnp::array([[1.0_f32, 2.0], [3.0, 4.0], [5.0, 6.0]]);
+        let g = move |x: &crate::Array| jnp::matmul(&a_mat, &jnp::multiply(x, x));
+        // J[i, j] = A[i, j] * 2 * x[j]; at x = [2, 3]: [[4, 12], [12, 24], [20, 36]]
+        let xv = jnp::array([2.0_f32, 3.0]);
+        let g_jr = jacrev(&g)(&xv);
+        let g_jf = jacfwd(&g)(&xv);
+        assert_eq!(g_jr.shape(), &[3, 2]);
+        assert_eq!(g_jf.shape(), &[3, 2]);
+        let expected_g = [4.0, 12.0, 12.0, 24.0, 20.0, 36.0];
+        close(&g_jr.as_f32_vec().unwrap(), &expected_g, 1e-4);
+        close(&g_jf.as_f32_vec().unwrap(), &expected_g, 1e-4);
+
+        // Scalar -> Scalar: f(x) = x^3 => f'(3) = 27, f''(3) = 18
+        let cube = |x: &crate::Array| jnp::multiply(&jnp::multiply(x, x), x);
+        let s = jnp::array(3.0_f32);
+        assert_eq!(jacrev(cube)(&s).shape(), &[] as &[usize]);
+        close(&jacrev(cube)(&s).as_f32_vec().unwrap(), &[27.0], 1e-4);
+        close(&jacfwd(cube)(&s).as_f32_vec().unwrap(), &[27.0], 1e-4);
+        assert_eq!(hessian(cube)(&s).shape(), &[] as &[usize]);
+        close(&hessian(cube)(&s).as_f32_vec().unwrap(), &[18.0], 1e-4);
+
+        // Hessian of non-diagonal quadratic: f(x) = x^T Q x with Q = [[2, 1], [1, 3]]
+        // H = Q + Q^T = [[4, 2], [2, 6]]
+        let q = jnp::array([[2.0_f32, 1.0], [1.0, 3.0]]);
+        let quad = move |x: &crate::Array| jnp::dot(x, &jnp::matmul(&q, x));
+        let h = hessian(quad)(&jnp::array([1.0_f32, -2.0]));
+        assert_eq!(h.shape(), &[2, 2]);
+        close(&h.as_f32_vec().unwrap(), &[4.0, 2.0, 2.0, 6.0], 1e-4);
+    }
+
+    #[test]
+    fn scipy_array_wrappers_smoke() {
+        use crate::numpy as jnp;
+        use crate::scipy::{fft, integrate, linalg, ndimage, signal};
+
+        let v = jnp::array([1.0_f32, 2.0, 3.0, 4.0]);
+        let d = fft::dct(&v, 2, None, -1, Some("ortho"));
+        let r = fft::idct(&d, 2, None, -1, Some("ortho"));
+        assert_eq!(r.shape(), &[4]);
+        let ds = fft::dst(&v, 2, None, -1, Some("ortho"));
+        let rs = fft::idst(&ds, 2, None, -1, Some("ortho"));
+        assert_eq!(rs.shape(), &[4]);
+
+        let m2 = jnp::array([[1.0_f32, 2.0], [3.0, 4.0]]);
+        assert_eq!(fft::idctn(&fft::dctn(&m2, 2, None, None, Some("ortho")), 2, None, None, Some("ortho")).shape(), &[2, 2]);
+        assert_eq!(fft::idstn(&fft::dstn(&m2, 2, None, None, Some("ortho")), 2, None, None, Some("ortho")).shape(), &[2, 2]);
+
+        let k = jnp::array([1.0_f32, 2.0]);
+        assert_eq!(signal::convolve(&v, &k, "same").shape(), &[4]);
+        assert_eq!(signal::correlate(&v, &k, "same").shape(), &[4]);
+
+        let trap1 = integrate::trapezoid(&v, None, 1.0, -1);
+        assert_eq!(trap1.shape(), &[] as &[usize]);
+        let xs = jnp::array([0.0_f32, 1.0, 2.0, 3.0]);
+        let trap2 = integrate::trapezoid(&v, Some(&xs), 1.0, -1);
+        assert_eq!(trap2.shape(), &[] as &[usize]);
+
+        let tri = jnp::array([[2.0_f32, 0.0], [1.0, 4.0]]);
+        let rhs = jnp::array([4.0_f32, 10.0]);
+        assert_eq!(linalg::solve_triangular(&tri, &rhs, true, false, false).shape(), &[2]);
+
+        let spd = jnp::array([[4.0_f32, 1.0], [1.0, 3.0]]);
+        let (p, l, u) = linalg::lu(&spd);
+        assert_eq!((p.shape(), l.shape(), u.shape()), (&[2, 2][..], &[2, 2][..], &[2, 2][..]));
+        let (pl, u2) = linalg::lu_permute_l(&spd);
+        assert_eq!((pl.shape(), u2.shape()), (&[2, 2][..], &[2, 2][..]));
+        let (q, r_qr) = linalg::qr(&spd, "full", false);
+        assert_eq!((q.unwrap().shape(), r_qr.shape()), (&[2, 2][..], &[2, 2][..]));
+        let (w, vecs) = linalg::eigh(&spd, None, true, false);
+        assert_eq!((w.shape(), vecs.unwrap().shape()), (&[2][..], &[2, 2][..]));
+        let (su, ss, svh) = linalg::svd(&spd, true, true);
+        assert_eq!((su.unwrap().shape(), ss.shape(), svh.unwrap().shape()), (&[2, 2][..], &[2][..], &[2, 2][..]));
+
+        let coords = jnp::array([0.5_f32, 1.5]);
+        assert_eq!(ndimage::map_coordinates(&v, &coords, 1, "nearest", 0.0).shape(), &[2]);
+        let cy = jnp::array([0.0_f32, 1.0]);
+        let cx = jnp::array([0.0_f32, 1.0]);
+        assert_eq!(ndimage::map_coordinates_nd(&m2, &[cy, cx], 1, "nearest", 0.0).shape(), &[2]);
     }
 }

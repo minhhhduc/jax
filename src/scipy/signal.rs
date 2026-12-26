@@ -8,6 +8,7 @@ use crate::_src::host_array::{
     HostArray, Num, num_to_f64, nums_to_storage, numpy_promote, python_shape, row_major_strides,
     storage_to_nums,
 };
+use crate::numpy::NumpyOperand;
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
     CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, message))
@@ -187,21 +188,21 @@ fn convolve_nd(
 }
 
 /// `jax.scipy.signal.convolve` (N-D host arrays).
-pub fn convolve(
-    in1: &CoreIrValue,
-    in2: &CoreIrValue,
+pub fn convolve<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
+    in1: &A,
+    in2: &B,
     mode: &str,
-) -> Result<CoreIrValue, CoreIrError> {
-    convolve_nd(in1, in2, mode, false)
+) -> A::Output {
+    A::finish((|| convolve_nd(&in1.core_value()?, &in2.core_value()?, mode, false))())
 }
 
 /// `jax.scipy.signal.correlate` (N-D host arrays).
-pub fn correlate(
-    in1: &CoreIrValue,
-    in2: &CoreIrValue,
+pub fn correlate<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
+    in1: &A,
+    in2: &B,
     mode: &str,
-) -> Result<CoreIrValue, CoreIrError> {
-    convolve_nd(in1, in2, mode, true)
+) -> A::Output {
+    A::finish((|| convolve_nd(&in1.core_value()?, &in2.core_value()?, mode, true))())
 }
 
 /// Linearly detrends a 1-D slice by subtracting its ordinary least-squares line.
