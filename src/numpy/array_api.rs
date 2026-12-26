@@ -4,7 +4,8 @@ use std::borrow::Borrow;
 use crate::_src::core::{CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
 use crate::_src::numpy::{
-    array_creation, lax_numpy as core, reductions, tensor_contractions, ufuncs,
+    array_creation, einsum, indexing, lax_numpy as core, reductions, setops, sorting,
+    tensor_contractions, ufuncs,
 };
 use crate::Array;
 use crate::array::or_panic;
@@ -217,18 +218,30 @@ macro_rules! try_binary {
 
 macro_rules! borrowed_binary {
     ($name:ident, $try_name:ident) => {
+        borrowed_binary!($name, $try_name, ufuncs);
+    };
+    ($name:ident, $try_name:ident, $module:ident) => {
         pub fn $name<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
             a: &A,
             b: &B,
         ) -> A::Output {
-            A::finish(binary_result(a, b, ufuncs::$name, false))
+            A::finish(binary_result(a, b, $module::$name, false))
         }
-        try_binary!($try_name, ufuncs::$name);
+        try_binary!($try_name, $module::$name);
     };
 }
 borrowed_binary!(add, try_add);
 borrowed_binary!(subtract, try_subtract);
 borrowed_binary!(multiply, try_multiply);
+borrowed_binary!(mod_, try_mod_);
+borrowed_binary!(bitwise_and, try_bitwise_and);
+borrowed_binary!(bitwise_or, try_bitwise_or);
+borrowed_binary!(bitwise_xor, try_bitwise_xor);
+borrowed_binary!(left_shift, try_left_shift);
+borrowed_binary!(right_shift, try_right_shift);
+borrowed_binary!(vdot, try_vdot, tensor_contractions);
+borrowed_binary!(inner, try_inner, tensor_contractions);
+borrowed_binary!(outer, try_outer, tensor_contractions);
 pub fn divide<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(a: &A, b: &B) -> A::Output {
     A::finish(binary_result(a, b, ufuncs::divide, true))
 }
@@ -300,6 +313,30 @@ macro_rules! unary {
         }
     };
 }
+macro_rules! borrowed_unary {
+    ($name:ident, $try_name:ident, $inexact:expr) => {
+        pub fn $name<A: NumpyOperand + ?Sized>(a: &A) -> A::Output {
+            A::finish((|| {
+                let value = a.core_value()?;
+                if A::PUBLIC {
+                    unary_result(&Array::from_core(value)?, ufuncs::$name, $inexact)?.to_core()
+                } else {
+                    ufuncs::$name(&value)
+                }
+            })())
+        }
+        pub fn $try_name(a: impl Borrow<Array>) -> Result<Array, CoreIrError> {
+            unary_result(a.borrow(), ufuncs::$name, $inexact)
+        }
+    };
+}
+borrowed_unary!(log10, try_log10, true);
+borrowed_unary!(invert, try_invert, false);
+borrowed_unary!(rint, try_rint, true);
+borrowed_unary!(isnan, try_isnan, false);
+borrowed_unary!(isinf, try_isinf, false);
+borrowed_unary!(isfinite, try_isfinite, false);
+
 pub fn negative<A: NumpyOperand + ?Sized>(a: &A) -> A::Output {
     A::finish(a.core_value().and_then(|a| ufuncs::negative(&a)))
 }
@@ -503,6 +540,31 @@ op_unary_borrowed!(
     flipud => core,
     fliplr => core,
     matrix_transpose => core,
+    trunc => core,
+    fix => core,
+    corrcoef => core,
+    argwhere => indexing,
+    median => reductions,
+);
+
+macro_rules! op_binary_borrowed {
+    ($($name:ident => $module:ident),+ $(,)?) => {
+        $(
+            pub fn $name<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
+                a: &A,
+                b: &B,
+            ) -> A::Output {
+                A::finish((|| $module::$name(&a.core_value()?, &b.core_value()?))())
+            }
+        )+
+    };
+}
+
+op_binary_borrowed!(
+    union1d => setops,
+    intersect1d => setops,
+    setdiff1d => setops,
+    setxor1d => setops,
 );
 
 op_with_args!(
@@ -518,9 +580,21 @@ op_with_args!(
     diagflat(k: isize) => core,
     argmax(axis: Option<isize>, index_dtype: DType) => core,
     argmin(axis: Option<isize>, index_dtype: DType) => core,
+    round(decimals: i32) => core,
+    gradient(spacing: f64) => core,
+    resize(new_shape: &[usize]) => core,
+    moveaxis(source: isize, destination: isize) => core,
+    rollaxis(axis: isize, start: isize) => core,
+    repeat(repeats: usize, axis: Option<isize>) => core,
+    cov(ddof: f64) => core,
+    roll(shifts: &[isize], axes: Option<&[isize]>) => indexing,
+    flip(axes: Option<&[isize]>) => indexing,
+    take(indices: &[i64], axis: Option<isize>) => indexing,
     zeros_like(dtype: Option<DType>) => array_creation,
     ones_like(dtype: Option<DType>) => array_creation,
+    empty_like(dtype: Option<DType>) => array_creation,
     full_like(fill_value: crate::_src::host_array::HostScalar) => array_creation,
+    nan_to_num(nan: f32, posinf: f32, neginf: f32) => ufuncs,
     prod(axis: Option<&[isize]>, keepdims: bool) => reductions,
     max(axis: Option<&[isize]>, keepdims: bool) => reductions,
     min(axis: Option<&[isize]>, keepdims: bool) => reductions,
@@ -528,7 +602,148 @@ op_with_args!(
     all(axis: Option<&[isize]>, keepdims: bool) => reductions,
     var(axis: Option<&[isize]>, ddof: f64, keepdims: bool) => reductions,
     std(axis: Option<&[isize]>, ddof: f64, keepdims: bool) => reductions,
+    quantile(q: f64, skip_nan: bool) => reductions,
+    percentile(q: f64, skip_nan: bool) => reductions,
+    cumsum(axis: Option<isize>, dtype: Option<DType>) => reductions,
+    cumprod(axis: Option<isize>, dtype: Option<DType>) => reductions,
+    nancumsum(axis: Option<isize>) => reductions,
+    nancumprod(axis: Option<isize>) => reductions,
+    count_nonzero(axis: Option<&[isize]>, keepdims: bool) => reductions,
+    sort(axis: Option<isize>, stable: bool, descending: bool) => sorting,
+    argsort(axis: Option<isize>, stable: bool, descending: bool) => sorting,
+    partition(kth: isize, axis: isize) => sorting,
+    argpartition(kth: isize, axis: isize) => sorting,
 );
+
+pub fn diff<A: NumpyOperand + ?Sized>(
+    a: &A,
+    n: usize,
+    axis: isize,
+    prepend: Option<&A>,
+    append: Option<&A>,
+) -> A::Output {
+    A::finish((|| {
+        let av = a.core_value()?;
+        let pre = prepend.map(NumpyOperand::core_value).transpose()?;
+        let app = append.map(NumpyOperand::core_value).transpose()?;
+        indexing::diff(&av, n, axis, pre.as_ref(), app.as_ref())
+    })())
+}
+
+pub fn interp<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized, C: NumpyOperand + ?Sized>(
+    x: &A,
+    xp: &B,
+    fp: &C,
+    left: Option<f64>,
+    right: Option<f64>,
+) -> A::Output {
+    A::finish((|| {
+        core::interp(
+            &x.core_value()?,
+            &xp.core_value()?,
+            &fp.core_value()?,
+            left,
+            right,
+        )
+    })())
+}
+
+pub fn pad<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
+    x: &A,
+    pad_width: &[(isize, isize)],
+    constant_value: &B,
+) -> A::Output {
+    A::finish((|| core::pad(&x.core_value()?, pad_width, &constant_value.core_value()?))())
+}
+
+pub fn take_along_axis<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
+    arr: &A,
+    indices: &B,
+    axis: Option<isize>,
+    wrap_negative: bool,
+    mode: &str,
+    fill_value: Option<&A>,
+) -> A::Output {
+    A::finish((|| {
+        let fill = fill_value.map(NumpyOperand::core_value).transpose()?;
+        indexing::take_along_axis(
+            &arr.core_value()?,
+            &indices.core_value()?,
+            axis,
+            wrap_negative,
+            mode,
+            fill.as_ref(),
+        )
+    })())
+}
+
+pub fn bincount<A: NumpyOperand + ?Sized>(
+    x: &A,
+    weights: Option<&A>,
+    minlength: usize,
+) -> A::Output {
+    A::finish((|| {
+        let w = weights.map(NumpyOperand::core_value).transpose()?;
+        core::bincount(&x.core_value()?, w.as_ref(), minlength)
+    })())
+}
+
+pub fn average<A: NumpyOperand + ?Sized>(
+    a: &A,
+    axis: Option<&[isize]>,
+    weights: Option<&A>,
+    keepdims: bool,
+) -> A::Output {
+    A::finish((|| {
+        let w = weights.map(NumpyOperand::core_value).transpose()?;
+        core::average(&a.core_value()?, axis, w.as_ref(), keepdims)
+    })())
+}
+
+pub fn searchsorted<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
+    a: &A,
+    v: &B,
+    side: &str,
+    sorter: Option<&A>,
+) -> A::Output {
+    A::finish((|| {
+        let s = sorter.map(NumpyOperand::core_value).transpose()?;
+        sorting::searchsorted(&a.core_value()?, &v.core_value()?, side, s.as_ref())
+    })())
+}
+
+pub fn tensordot<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
+    a: &A,
+    b: &B,
+    axes_a: &[usize],
+    axes_b: &[usize],
+) -> A::Output {
+    A::finish((|| {
+        let av = a.core_value()?;
+        let bv = b.core_value()?;
+        if A::PUBLIC {
+            let a = Array::from_core(av)?;
+            let b = Array::from_core(bv)?;
+            let dtype = a.binary_dtype(&b)?;
+            tensor_contractions::tensordot(
+                &a.cast(dtype)?.to_core()?,
+                &b.cast(dtype)?.to_core()?,
+                axes_a,
+                axes_b,
+            )
+        } else {
+            tensor_contractions::tensordot(&av, &bv, axes_a, axes_b)
+        }
+    })())
+}
+
+pub fn isin<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
+    element: &A,
+    test_elements: &B,
+    invert: bool,
+) -> A::Output {
+    A::finish((|| setops::isin(&element.core_value()?, &test_elements.core_value()?, invert))())
+}
 
 pub fn clip<A: NumpyOperand + ?Sized>(
     x: &A,
@@ -598,4 +813,370 @@ pub fn try_full_array(
 }
 pub fn full_array(shape: &[usize], value: crate::_src::host_array::HostScalar) -> Array {
     or_panic(try_full_array(shape, value))
+}
+
+fn arrays_to_cores(arrays: &[&Array]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    arrays.iter().map(|a| a.to_core()).collect()
+}
+
+fn cores_to_arrays(values: Vec<CoreIrValue>) -> Result<Vec<Array>, CoreIrError> {
+    values.into_iter().map(Array::from_core).collect()
+}
+
+macro_rules! creation_alias {
+    ($name:ident, $try_name:ident, $target:path, ($($arg:ident: $ty:ty),*)) => {
+        pub fn $try_name($($arg: $ty),*) -> Result<Array, CoreIrError> {
+            Array::from_core($target($($arg),*)?)
+        }
+        pub fn $name($($arg: $ty),*) -> Array {
+            or_panic($try_name($($arg),*))
+        }
+    };
+}
+
+creation_alias!(empty_array, try_empty_array, array_creation::empty, (shape: &[usize], dtype: DType));
+creation_alias!(logspace_array, try_logspace_array, array_creation::logspace, (start: f64, stop: f64, num: usize, base: f64, endpoint: bool, dtype: DType));
+creation_alias!(geomspace_array, try_geomspace_array, array_creation::geomspace, (start: f64, stop: f64, num: usize, endpoint: bool, dtype: DType));
+creation_alias!(identity_array, try_identity_array, array_creation::identity, (n: usize, dtype: DType));
+creation_alias!(tri_array, try_tri_array, core::tri, (n: usize, m: Option<usize>, k: isize, dtype: DType));
+
+macro_rules! slice_to_array {
+    ($($name:ident, $try_name:ident => $target:path),+ $(,)?) => {
+        $(
+            pub fn $try_name(arrays: &[&Array]) -> Result<Array, CoreIrError> {
+                Array::from_core($target(&arrays_to_cores(arrays)?)?)
+            }
+            pub fn $name(arrays: &[&Array]) -> Array {
+                or_panic($try_name(arrays))
+            }
+        )+
+    };
+}
+
+slice_to_array!(
+    vstack_arrays, try_vstack_arrays => core::vstack,
+    hstack_arrays, try_hstack_arrays => core::hstack,
+    dstack_arrays, try_dstack_arrays => core::dstack,
+    column_stack_arrays, try_column_stack_arrays => core::column_stack,
+);
+
+macro_rules! split_helper {
+    ($($name:ident, $try_name:ident($($arg:ident: $ty:ty),*) => $target:path),+ $(,)?) => {
+        $(
+            pub fn $try_name(ary: impl Borrow<Array>, $($arg: $ty),*) -> Result<Vec<Array>, CoreIrError> {
+                cores_to_arrays($target(&ary.borrow().to_core()?, $($arg),*)?)
+            }
+            pub fn $name(ary: impl Borrow<Array>, $($arg: $ty),*) -> Vec<Array> {
+                or_panic($try_name(ary, $($arg),*))
+            }
+        )+
+    };
+}
+
+split_helper!(
+    split_arrays, try_split_arrays(sections: usize, axis: isize) => core::split,
+    array_split_arrays, try_array_split_arrays(sections: usize, axis: isize) => core::array_split,
+    hsplit_arrays, try_hsplit_arrays(sections: usize) => core::hsplit,
+    vsplit_arrays, try_vsplit_arrays(sections: usize) => core::vsplit,
+    dsplit_arrays, try_dsplit_arrays(sections: usize) => core::dsplit,
+    nonzero_arrays, try_nonzero_arrays(size: Option<usize>, fill_value: Option<i64>) => indexing::nonzero,
+);
+
+pub fn try_broadcast_arrays_vec(args: &[&Array]) -> Result<Vec<Array>, CoreIrError> {
+    cores_to_arrays(core::broadcast_arrays(&arrays_to_cores(args)?)?)
+}
+pub fn broadcast_arrays_vec(args: &[&Array]) -> Vec<Array> {
+    or_panic(try_broadcast_arrays_vec(args))
+}
+
+pub fn try_meshgrid_arrays(xi: &[&Array], indexing: &str) -> Result<Vec<Array>, CoreIrError> {
+    cores_to_arrays(core::meshgrid(&arrays_to_cores(xi)?, indexing)?)
+}
+pub fn meshgrid_arrays(xi: &[&Array], indexing: &str) -> Vec<Array> {
+    or_panic(try_meshgrid_arrays(xi, indexing))
+}
+
+pub fn try_choose_arrays(a: impl Borrow<Array>, choices: &[&Array]) -> Result<Array, CoreIrError> {
+    Array::from_core(core::choose(
+        &a.borrow().to_core()?,
+        &arrays_to_cores(choices)?,
+    )?)
+}
+pub fn choose_arrays(a: impl Borrow<Array>, choices: &[&Array]) -> Array {
+    or_panic(try_choose_arrays(a, choices))
+}
+
+pub fn try_select_arrays(
+    condlist: &[&Array],
+    choicelist: &[&Array],
+    default: impl Borrow<Array>,
+) -> Result<Array, CoreIrError> {
+    Array::from_core(core::select(
+        &arrays_to_cores(condlist)?,
+        &arrays_to_cores(choicelist)?,
+        &default.borrow().to_core()?,
+    )?)
+}
+pub fn select_arrays(
+    condlist: &[&Array],
+    choicelist: &[&Array],
+    default: impl Borrow<Array>,
+) -> Array {
+    or_panic(try_select_arrays(condlist, choicelist, default))
+}
+
+pub fn try_lexsort_arrays(
+    keys: &[&Array],
+    axis: isize,
+    batch_size: usize,
+) -> Result<Array, CoreIrError> {
+    Array::from_core(sorting::lexsort(&arrays_to_cores(keys)?, axis, batch_size)?)
+}
+pub fn lexsort_arrays(keys: &[&Array], axis: isize, batch_size: usize) -> Array {
+    or_panic(try_lexsort_arrays(keys, axis, batch_size))
+}
+
+pub fn try_histogram_array(
+    a: impl Borrow<Array>,
+    bins: usize,
+    range: Option<(f64, f64)>,
+) -> Result<(Array, Array), CoreIrError> {
+    let (hist, edges) = core::histogram(&a.borrow().to_core()?, bins, range)?;
+    Ok((Array::from_core(hist)?, Array::from_core(edges)?))
+}
+pub fn histogram_array(
+    a: impl Borrow<Array>,
+    bins: usize,
+    range: Option<(f64, f64)>,
+) -> (Array, Array) {
+    or_panic(try_histogram_array(a, bins, range))
+}
+
+/// Array-facing result of [`unique_array`].
+pub struct UniqueArrayResult {
+    pub values: Array,
+    pub indices: Option<Array>,
+    pub inverse: Option<Array>,
+    pub counts: Option<Array>,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn try_unique_array(
+    ar: impl Borrow<Array>,
+    return_index: bool,
+    return_inverse: bool,
+    return_counts: bool,
+    axis: Option<isize>,
+    equal_nan: bool,
+    size: Option<usize>,
+    fill_value: Option<&Array>,
+) -> Result<UniqueArrayResult, CoreIrError> {
+    let fill = fill_value.map(Array::to_core).transpose()?;
+    let res = setops::unique(
+        &ar.borrow().to_core()?,
+        return_index,
+        return_inverse,
+        return_counts,
+        axis,
+        equal_nan,
+        size,
+        fill.as_ref(),
+    )?;
+    Ok(UniqueArrayResult {
+        values: Array::from_core(res.values)?,
+        indices: res.indices.map(Array::from_core).transpose()?,
+        inverse: res.inverse.map(Array::from_core).transpose()?,
+        counts: res.counts.map(Array::from_core).transpose()?,
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn unique_array(
+    ar: impl Borrow<Array>,
+    return_index: bool,
+    return_inverse: bool,
+    return_counts: bool,
+    axis: Option<isize>,
+    equal_nan: bool,
+    size: Option<usize>,
+    fill_value: Option<&Array>,
+) -> UniqueArrayResult {
+    or_panic(try_unique_array(
+        ar,
+        return_index,
+        return_inverse,
+        return_counts,
+        axis,
+        equal_nan,
+        size,
+        fill_value,
+    ))
+}
+
+pub fn try_einsum_arrays(subscripts: &str, operands: &[&Array]) -> Result<Array, CoreIrError> {
+    use crate::_src::core::{SourceError, SourceErrorClass};
+    use crate::_src::dtypes::{
+        ArrayDType, DTypeInput, canonicalize_dtype, lattice_builtin_result_type,
+    };
+    use crate::_src::host_array::{HostArray, Num, num_to_f64, nums_to_storage, storage_to_nums};
+
+    let mut prepared: Vec<(Vec<usize>, Vec<f64>)> = Vec::with_capacity(operands.len());
+    let mut dtypes_in = Vec::with_capacity(operands.len());
+    for &op in operands {
+        let host = op.to_host()?;
+        dtypes_in.push(DTypeInput::Array(ArrayDType::strong(host.dtype())));
+        let data: Vec<f64> = storage_to_nums(host.storage())
+            .into_iter()
+            .map(num_to_f64)
+            .collect();
+        prepared.push((host.shape().to_vec(), data));
+    }
+    let refs: Vec<(&[usize], &[f64])> = prepared
+        .iter()
+        .map(|(s, d)| (s.as_slice(), d.as_slice()))
+        .collect();
+    let (shape, data) = einsum::einsum(subscripts, &refs)?;
+    let cfg = crate::_src::abstract_arrays::dtype_config();
+    let out_dtype = if dtypes_in.is_empty() {
+        DType::Float32
+    } else {
+        let (dt, _) = lattice_builtin_result_type(&cfg, &dtypes_in)
+            .map_err(|e| CoreIrError::Source(SourceError::new(SourceErrorClass::TypeError, e.to_string())))?;
+        canonicalize_dtype(&cfg, dt)
+    };
+    let nums: Vec<Num> = data.into_iter().map(Num::F).collect();
+    let host = HostArray::from_storage(shape, nums_to_storage(&nums, out_dtype))
+        .map_err(|e| core::shape_error(e.to_string()))?;
+    Ok(Array::from_host(host))
+}
+
+pub fn einsum_arrays(subscripts: &str, operands: &[&Array]) -> Array {
+    or_panic(try_einsum_arrays(subscripts, operands))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn array_wrappers_cover_all_new_numpy_ops() {
+        // Higher-ranked fn-pointer checks for both CoreIrValue and Array
+        let _u_core: fn(&CoreIrValue) -> Result<CoreIrValue, CoreIrError> = log10;
+        let _u_arr: fn(&Array) -> Array = log10;
+        let _b_core: fn(&CoreIrValue, &CoreIrValue) -> Result<CoreIrValue, CoreIrError> =
+            bitwise_and;
+        let _b_arr: fn(&Array, &Array) -> Array = bitwise_and;
+
+        // Ufuncs
+        let a = array([7_i32, 8, 9]);
+        let b = array([3_i32, 3, 4]);
+        assert_eq!(mod_(&a, &b).as_i32_vec().unwrap(), vec![1, 2, 1]);
+        assert_eq!(bitwise_and(&a, &b).as_i32_vec().unwrap(), vec![3, 0, 0]);
+        assert_eq!(bitwise_or(&a, &b).as_i32_vec().unwrap(), vec![7, 11, 13]);
+        assert_eq!(bitwise_xor(&a, &b).as_i32_vec().unwrap(), vec![4, 11, 13]);
+        assert_eq!(invert(&array([0_i32, -1])).as_i32_vec().unwrap(), vec![-1, 0]);
+        assert_eq!(left_shift(&array([1_i32, 2]), &array([2_i32, 3])).as_i32_vec().unwrap(), vec![4, 16]);
+        assert_eq!(right_shift(&array([8_i32, 16]), &array([1_i32, 2])).as_i32_vec().unwrap(), vec![4, 4]);
+        assert_eq!(log10(&array([1.0_f32, 100.0])).as_f32_vec().unwrap(), vec![0.0, 2.0]);
+        assert_eq!(rint(&array([1.5_f32, 2.5])).as_f32_vec().unwrap(), vec![2.0, 2.0]);
+        let special = array([1.0_f32, f32::NAN, f32::INFINITY]);
+        assert_eq!(isnan(&special).shape(), &[3]);
+        assert_eq!(isinf(&special).shape(), &[3]);
+        assert_eq!(isfinite(&special).shape(), &[3]);
+        assert_eq!(nan_to_num(&special, 0.0, 9.0, -9.0).as_f32_vec().unwrap(), vec![1.0, 0.0, 9.0]);
+
+        // Creation
+        assert_eq!(empty_like(&a, None).shape(), &[3]);
+        assert_eq!(empty_array(&[2, 3], DType::Float32).shape(), &[2, 3]);
+        assert_eq!(logspace_array(0.0, 2.0, 3, 10.0, true, DType::Float32).shape(), &[3]);
+        assert_eq!(geomspace_array(1.0, 100.0, 3, true, DType::Float32).shape(), &[3]);
+        assert_eq!(identity_array(3, DType::Float32).shape(), &[3, 3]);
+        assert_eq!(tri_array(3, None, 0, DType::Float32).shape(), &[3, 3]);
+
+        // Rounding / math / indexing
+        let f = array([1.25_f32, -2.75, 3.5]);
+        assert_eq!(round(&f, 0).as_f32_vec().unwrap(), vec![1.0, -3.0, 4.0]);
+        assert_eq!(trunc(&f).as_f32_vec().unwrap(), vec![1.0, -2.0, 3.0]);
+        assert_eq!(fix(&f).as_f32_vec().unwrap(), vec![1.0, -2.0, 3.0]);
+        assert_eq!(diff(&array([1.0_f32, 4.0, 9.0]), 1, -1, None, None).as_f32_vec().unwrap(), vec![3.0, 5.0]);
+        assert_eq!(gradient(&array([1.0_f32, 2.0, 4.0]), 1.0).shape(), &[3]);
+        assert_eq!(interp(&array([1.5_f32]), &array([1.0_f32, 2.0]), &array([10.0_f32, 20.0]), None, None).as_f32_vec().unwrap(), vec![15.0]);
+        assert_eq!(roll(&a, &[1], None).as_i32_vec().unwrap(), vec![9, 7, 8]);
+        assert_eq!(flip(&a, None).as_i32_vec().unwrap(), vec![9, 8, 7]);
+        assert_eq!(pad(&array([1.0_f32, 2.0]), &[(1, 1)], &array(0.0_f32)).as_f32_vec().unwrap(), vec![0.0, 1.0, 2.0, 0.0]);
+        assert_eq!(take(&a, &[2, 0], Some(0)).as_i32_vec().unwrap(), vec![9, 7]);
+        let m = array([[1.0_f32, 2.0], [3.0, 4.0]]);
+        assert_eq!(take_along_axis(&m, &array([[1_i32], [0]]), Some(1), true, "fill", None).as_f32_vec().unwrap(), vec![2.0, 3.0]);
+        assert_eq!(argwhere(&array([0_i32, 5, 0, 2])).shape(), &[2, 1]);
+        assert_eq!(bincount(&array([0_i32, 1, 1, 2]), None, 0).shape(), &[3]);
+        assert_eq!(resize(&array([1_i32, 2]), &[2, 2]).as_i32_vec().unwrap(), vec![1, 2, 1, 2]);
+        let t3 = zeros(&[2, 3, 4], DType::Float32);
+        assert_eq!(moveaxis(&t3, 0, 2).shape(), &[3, 4, 2]);
+        assert_eq!(rollaxis(&t3, 2, 0).shape(), &[4, 2, 3]);
+        assert_eq!(repeat(&array([1_i32, 2]), 2, Some(0)).as_i32_vec().unwrap(), vec![1, 1, 2, 2]);
+        assert_eq!(cov(&array([1.0_f32, 2.0, 3.0]), 1.0).shape(), &[] as &[usize]);
+        assert_eq!(corrcoef(&array([1.0_f32, 2.0, 3.0])).shape(), &[] as &[usize]);
+        assert_eq!(average(&array([1.0_f32, 3.0]), None, None, false).as_f32_vec().unwrap(), vec![2.0]);
+        assert_eq!(nonzero_arrays(&array([0_i32, 2, 0, 4]), None, None)[0].as_i32_vec().unwrap(), vec![1, 3]);
+        let (hist, edges) = histogram_array(&array([0.5_f32, 1.5, 2.5]), 3, Some((0.0, 3.0)));
+        assert_eq!(hist.shape(), &[3]);
+        assert_eq!(edges.shape(), &[4]);
+
+        // Stats & cumulative
+        let s = array([1.0_f32, 2.0, 3.0, 4.0]);
+        assert_eq!(median(&s).as_f32_vec().unwrap(), vec![2.5]);
+        assert_eq!(quantile(&s, 0.5, false).as_f32_vec().unwrap(), vec![2.5]);
+        assert_eq!(percentile(&s, 50.0, false).as_f32_vec().unwrap(), vec![2.5]);
+        assert_eq!(cumsum(&s, Some(0), None).as_f32_vec().unwrap(), vec![1.0, 3.0, 6.0, 10.0]);
+        assert_eq!(cumprod(&s, Some(0), None).as_f32_vec().unwrap(), vec![1.0, 2.0, 6.0, 24.0]);
+        assert_eq!(nancumsum(&array([1.0_f32, f32::NAN, 2.0]), Some(0)).as_f32_vec().unwrap(), vec![1.0, 1.0, 3.0]);
+        assert_eq!(nancumprod(&array([2.0_f32, f32::NAN, 3.0]), Some(0)).as_f32_vec().unwrap(), vec![2.0, 2.0, 6.0]);
+        assert_eq!(count_nonzero(&array([0_i32, 1, 2, 0]), None, false).as_i32_vec().unwrap(), vec![2]);
+
+        // Sorting
+        let u = array([3_i32, 1, 2]);
+        assert_eq!(sort(&u, Some(0), true, false).as_i32_vec().unwrap(), vec![1, 2, 3]);
+        assert_eq!(argsort(&u, Some(0), true, false).as_i32_vec().unwrap(), vec![1, 2, 0]);
+        assert_eq!(partition(&u, 1, 0).shape(), &[3]);
+        assert_eq!(argpartition(&u, 1, 0).shape(), &[3]);
+        assert_eq!(searchsorted(&array([1_i32, 2, 4]), &array([3_i32]), "left", None).as_i32_vec().unwrap(), vec![2]);
+        assert_eq!(lexsort_arrays(&[&array([1_i32, 0]), &array([2_i32, 2])], -1, 100).as_i32_vec().unwrap(), vec![1, 0]);
+
+        // Contractions & einsum
+        let v1 = array([1.0_f32, 2.0]);
+        let v2 = array([3.0_f32, 4.0]);
+        assert_eq!(vdot(&v1, &v2).as_f32_vec().unwrap(), vec![11.0]);
+        assert_eq!(inner(&v1, &v2).as_f32_vec().unwrap(), vec![11.0]);
+        assert_eq!(outer(&v1, &v2).as_f32_vec().unwrap(), vec![3.0, 4.0, 6.0, 8.0]);
+        assert_eq!(tensordot(&v1, &v2, &[0], &[0]).as_f32_vec().unwrap(), vec![11.0]);
+        assert_eq!(einsum_arrays("i,i->", &[&v1, &v2]).as_f32_vec().unwrap(), vec![11.0]);
+
+        // Setops
+        let s1 = array([1_i32, 2, 3]);
+        let s2 = array([2_i32, 3, 4]);
+        assert_eq!(union1d(&s1, &s2).as_i32_vec().unwrap(), vec![1, 2, 3, 4]);
+        assert_eq!(intersect1d(&s1, &s2).as_i32_vec().unwrap(), vec![2, 3]);
+        assert_eq!(setdiff1d(&s1, &s2).as_i32_vec().unwrap(), vec![1]);
+        assert_eq!(setxor1d(&s1, &s2).as_i32_vec().unwrap(), vec![1, 4]);
+        assert_eq!(isin(&s1, &s2, false).shape(), &[3]);
+        let uniq = unique_array(&array([3_i32, 1, 2, 1]), true, true, true, None, false, None, None);
+        assert_eq!(uniq.values.as_i32_vec().unwrap(), vec![1, 2, 3]);
+        assert!(uniq.indices.is_some() && uniq.inverse.is_some() && uniq.counts.is_some());
+
+        // Slice / multi-array helpers
+        assert_eq!(vstack_arrays(&[&v1, &v2]).shape(), &[2, 2]);
+        assert_eq!(hstack_arrays(&[&v1, &v2]).shape(), &[4]);
+        assert_eq!(dstack_arrays(&[&v1, &v2]).shape(), &[1, 2, 2]);
+        assert_eq!(column_stack_arrays(&[&v1, &v2]).shape(), &[2, 2]);
+        assert_eq!(broadcast_arrays_vec(&[&v1, &array(1.0_f32)])[1].shape(), &[2]);
+        assert_eq!(split_arrays(&s, 2, 0).len(), 2);
+        assert_eq!(array_split_arrays(&u, 2, 0).len(), 2);
+        assert_eq!(hsplit_arrays(&m, 2).len(), 2);
+        assert_eq!(vsplit_arrays(&m, 2).len(), 2);
+        assert_eq!(dsplit_arrays(&zeros(&[1, 1, 2], DType::Float32), 2).len(), 2);
+        assert_eq!(meshgrid_arrays(&[&v1, &v2], "xy").len(), 2);
+        assert_eq!(choose_arrays(&array([0_i32, 1]), &[&v1, &v2]).as_f32_vec().unwrap(), vec![1.0, 4.0]);
+        let cond = array([true, false]);
+        assert_eq!(select_arrays(&[&cond], &[&v1], &array(0.0_f32)).as_f32_vec().unwrap(), vec![1.0, 0.0]);
+    }
 }
