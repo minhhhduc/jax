@@ -28,6 +28,13 @@ fn find_abseil_source(manifest: &std::path::Path) -> PathBuf {
     if let Some(path) = env::var_os("JAXLIB_ABSEIL_SOURCE") {
         return PathBuf::from(path);
     }
+    let vendored = manifest
+        .join("native")
+        .join("third_party")
+        .join("abseil-cpp-20260526.0");
+    if vendored.join("absl").is_dir() {
+        return vendored;
+    }
     let mut current = manifest;
     loop {
         let candidate = current
@@ -37,27 +44,33 @@ fn find_abseil_source(manifest: &std::path::Path) -> PathBuf {
         if candidate.join("absl").is_dir() {
             return candidate;
         }
-        current = current.parent().expect("find workspace root");
+        current = current
+            .parent()
+            .expect("Abseil 20260526.0 source not found; set JAXLIB_ABSEIL_SOURCE");
     }
 }
 
 fn patch_abseil(copy: &std::path::Path, workspace: &std::path::Path) {
     let btree = copy.join("absl/container/internal/btree.h");
-    let mut btree_text = fs::read_to_string(&btree).expect("read btree header");
-    let btree_old = "using iterator = std::conditional_t<\n      is_map_container::value,\n      btree_iterator<normal_node, normal_reference, normal_pointer>,\n      btree_iterator<normal_node, const_reference, const_pointer>>;";
-    let btree_new =
-        "using iterator =\n      btree_iterator<normal_node, normal_reference, normal_pointer>;";
-    if btree_text.contains(btree_old) {
-        btree_text = btree_text.replace(btree_old, btree_new);
-        fs::write(&btree, btree_text).expect("patch btree header");
+    if btree.exists() {
+        let mut btree_text = fs::read_to_string(&btree).expect("read btree header");
+        let btree_old = "using iterator = std::conditional_t<\n      is_map_container::value,\n      btree_iterator<normal_node, normal_reference, normal_pointer>,\n      btree_iterator<normal_node, const_reference, const_pointer>>;";
+        let btree_new =
+            "using iterator =\n      btree_iterator<normal_node, normal_reference, normal_pointer>;";
+        if btree_text.contains(btree_old) {
+            btree_text = btree_text.replace(btree_old, btree_new);
+            fs::write(&btree, btree_text).expect("patch btree header");
+        }
     }
     let raw_hash = copy.join("absl/container/internal/raw_hash_set.h");
-    let mut raw_text = fs::read_to_string(&raw_hash).expect("read raw hash header");
-    let raw_old = "#ifdef __BMI2__\n#include <bmi2intrin.h>\n#endif  // __BMI2__";
-    let raw_new = "#if defined(__i386__) || defined(__x86_64__)\n#include <immintrin.h>\n#endif";
-    if raw_text.contains(raw_old) {
-        raw_text = raw_text.replace(raw_old, raw_new);
-        fs::write(&raw_hash, raw_text).expect("patch raw hash header");
+    if raw_hash.exists() {
+        let mut raw_text = fs::read_to_string(&raw_hash).expect("read raw hash header");
+        let raw_old = "#ifdef __BMI2__\n#include <bmi2intrin.h>\n#endif  // __BMI2__";
+        let raw_new = "#if defined(__i386__) || defined(__x86_64__)\n#include <immintrin.h>\n#endif";
+        if raw_text.contains(raw_old) {
+            raw_text = raw_text.replace(raw_old, raw_new);
+            fs::write(&raw_hash, raw_text).expect("patch raw hash header");
+        }
     }
     for patch in [
         workspace
