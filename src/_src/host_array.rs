@@ -12,6 +12,7 @@
 //! widening, truncating or silently reinterpreting values.
 
 use std::any::Any;
+use std::borrow::Cow;
 use std::fmt;
 
 use num_bigint::BigInt;
@@ -538,10 +539,44 @@ fn broadcast_storage(storage: &HostStorage, from: &[usize], to: &[usize]) -> Hos
     if from == to {
         return storage.clone();
     }
+    let size: usize = to.iter().product();
+    if size == 0 {
+        return match storage {
+            HostStorage::Bool(_) => HostStorage::Bool(Vec::new()),
+            HostStorage::I8(_) => HostStorage::I8(Vec::new()),
+            HostStorage::I16(_) => HostStorage::I16(Vec::new()),
+            HostStorage::I32(_) => HostStorage::I32(Vec::new()),
+            HostStorage::I64(_) => HostStorage::I64(Vec::new()),
+            HostStorage::U8(_) => HostStorage::U8(Vec::new()),
+            HostStorage::U16(_) => HostStorage::U16(Vec::new()),
+            HostStorage::U32(_) => HostStorage::U32(Vec::new()),
+            HostStorage::U64(_) => HostStorage::U64(Vec::new()),
+            HostStorage::F32(_) => HostStorage::F32(Vec::new()),
+            HostStorage::F64(_) => HostStorage::F64(Vec::new()),
+            HostStorage::C64(_) => HostStorage::C64(Vec::new()),
+            HostStorage::C128(_) => HostStorage::C128(Vec::new()),
+        };
+    }
+    if storage.len() == 1 {
+        return match storage {
+            HostStorage::Bool(v) => HostStorage::Bool(vec![v[0]; size]),
+            HostStorage::I8(v) => HostStorage::I8(vec![v[0]; size]),
+            HostStorage::I16(v) => HostStorage::I16(vec![v[0]; size]),
+            HostStorage::I32(v) => HostStorage::I32(vec![v[0]; size]),
+            HostStorage::I64(v) => HostStorage::I64(vec![v[0]; size]),
+            HostStorage::U8(v) => HostStorage::U8(vec![v[0]; size]),
+            HostStorage::U16(v) => HostStorage::U16(vec![v[0]; size]),
+            HostStorage::U32(v) => HostStorage::U32(vec![v[0]; size]),
+            HostStorage::U64(v) => HostStorage::U64(vec![v[0]; size]),
+            HostStorage::F32(v) => HostStorage::F32(vec![v[0]; size]),
+            HostStorage::F64(v) => HostStorage::F64(vec![v[0]; size]),
+            HostStorage::C64(v) => HostStorage::C64(vec![v[0]; size]),
+            HostStorage::C128(v) => HostStorage::C128(vec![v[0]; size]),
+        };
+    }
     let rank = to.len();
     let offset = rank - from.len();
     let from_strides = row_major_strides(from);
-    let size: usize = to.iter().product();
     let mut indices = Vec::with_capacity(size);
     for flat in 0..size {
         let mut remainder = flat;
@@ -719,10 +754,76 @@ pub(crate) fn nums_to_storage(values: &[Num], dtype: DType) -> HostStorage {
 }
 
 fn cast_storage(storage: &HostStorage, dtype: DType) -> HostStorage {
-    if storage.dtype() == DType::Bool && dtype == DType::Bool {
+    if storage.dtype() == dtype {
         return storage.clone();
     }
-    nums_to_storage(&storage_to_nums(storage), dtype)
+    match (storage, dtype) {
+        (HostStorage::F32(v), DType::Float64) => {
+            HostStorage::F64(v.iter().map(|&x| f64::from(x)).collect())
+        }
+        (HostStorage::F64(v), DType::Float32) => {
+            HostStorage::F32(v.iter().map(|&x| x as f32).collect())
+        }
+        (HostStorage::I32(v), DType::Int64) => {
+            HostStorage::I64(v.iter().map(|&x| i64::from(x)).collect())
+        }
+        (HostStorage::I64(v), DType::Int32) => {
+            HostStorage::I32(v.iter().map(|&x| x as i32).collect())
+        }
+        (HostStorage::I32(v), DType::Float64) => {
+            HostStorage::F64(v.iter().map(|&x| f64::from(x)).collect())
+        }
+        (HostStorage::I32(v), DType::Float32) => {
+            HostStorage::F32(v.iter().map(|&x| x as f32).collect())
+        }
+        (HostStorage::I64(v), DType::Float64) => {
+            HostStorage::F64(v.iter().map(|&x| x as f64).collect())
+        }
+        (HostStorage::I64(v), DType::Float32) => {
+            HostStorage::F32(v.iter().map(|&x| (x as f64) as f32).collect())
+        }
+        (HostStorage::Bool(v), DType::Float64) => {
+            HostStorage::F64(v.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect())
+        }
+        (HostStorage::Bool(v), DType::Float32) => {
+            HostStorage::F32(v.iter().map(|&b| if b { 1.0 } else { 0.0 }).collect())
+        }
+        (HostStorage::Bool(v), DType::Int64) => {
+            HostStorage::I64(v.iter().map(|&b| i64::from(b)).collect())
+        }
+        (HostStorage::Bool(v), DType::Int32) => {
+            HostStorage::I32(v.iter().map(|&b| i32::from(b)).collect())
+        }
+        (HostStorage::F64(v), DType::Bool) => {
+            HostStorage::Bool(v.iter().map(|&x| x != 0.0).collect())
+        }
+        (HostStorage::F32(v), DType::Bool) => {
+            HostStorage::Bool(v.iter().map(|&x| x != 0.0).collect())
+        }
+        (HostStorage::I64(v), DType::Bool) => {
+            HostStorage::Bool(v.iter().map(|&x| x != 0).collect())
+        }
+        (HostStorage::I32(v), DType::Bool) => {
+            HostStorage::Bool(v.iter().map(|&x| x != 0).collect())
+        }
+        (HostStorage::F64(v), DType::Complex128) => {
+            HostStorage::C128(v.iter().map(|&x| Complex64::new(x, 0.0)).collect())
+        }
+        (HostStorage::F32(v), DType::Complex64) => {
+            HostStorage::C64(v.iter().map(|&x| Complex32::new(x, 0.0)).collect())
+        }
+        (HostStorage::C64(v), DType::Complex128) => HostStorage::C128(
+            v.iter()
+                .map(|&z| Complex64::new(f64::from(z.re), f64::from(z.im)))
+                .collect(),
+        ),
+        (HostStorage::C128(v), DType::Complex64) => HostStorage::C64(
+            v.iter()
+                .map(|&z| Complex32::new(z.re as f32, z.im as f32))
+                .collect(),
+        ),
+        _ => nums_to_storage(&storage_to_nums(storage), dtype),
+    }
 }
 
 fn is_integer_dtype(dtype: DType) -> bool {
@@ -1048,13 +1149,6 @@ impl BinOp {
         )
     }
 
-    fn is_ordering(self) -> bool {
-        matches!(
-            self,
-            Self::Less | Self::LessEqual | Self::Greater | Self::GreaterEqual
-        )
-    }
-
     fn is_logical(self) -> bool {
         matches!(self, Self::LogicalAnd | Self::LogicalOr)
     }
@@ -1181,12 +1275,146 @@ fn bits_to_int(bits: &HostStorage) -> Vec<u128> {
     }
 }
 
+fn wrapping_pow_i64(mut base: i64, mut exponent: u64) -> i64 {
+    let mut result: i64 = 1;
+    while exponent > 0 {
+        if exponent & 1 == 1 {
+            result = result.wrapping_mul(base);
+        }
+        exponent >>= 1;
+        if exponent > 0 {
+            base = base.wrapping_mul(base);
+        }
+    }
+    result
+}
+
 fn binary_ints(
     left: &HostStorage,
     right: &HostStorage,
     operation: BinOp,
     dtype: DType,
 ) -> Result<HostStorage, HostArrayError> {
+    if let (HostStorage::I64(lv), HostStorage::I64(rv)) = (left, right)
+        && dtype == DType::Int64
+    {
+        let mut out = Vec::with_capacity(lv.len());
+        for (&a, &b) in lv.iter().zip(rv.iter()) {
+            let v = match operation {
+                BinOp::Add => a.wrapping_add(b),
+                BinOp::Subtract => a.wrapping_sub(b),
+                BinOp::Multiply => a.wrapping_mul(b),
+                BinOp::Maximum => a.max(b),
+                BinOp::Minimum => a.min(b),
+                BinOp::BitwiseAnd => a & b,
+                BinOp::BitwiseOr => a | b,
+                BinOp::BitwiseXor => a ^ b,
+                BinOp::FloorDivide => {
+                    if b == 0 {
+                        return Err(HostArrayError::Message(
+                            "integer division or modulo by zero".to_owned(),
+                        ));
+                    }
+                    let q = a.wrapping_div(b);
+                    let r = a.wrapping_rem(b);
+                    if r != 0 && ((r < 0) != (b < 0)) {
+                        q.wrapping_sub(1)
+                    } else {
+                        q
+                    }
+                }
+                BinOp::Remainder => {
+                    if b == 0 {
+                        return Err(HostArrayError::Message(
+                            "integer division or modulo by zero".to_owned(),
+                        ));
+                    }
+                    let r = a.wrapping_rem(b);
+                    if r != 0 && ((r < 0) != (b < 0)) {
+                        r.wrapping_add(b)
+                    } else {
+                        r
+                    }
+                }
+                BinOp::Power => {
+                    if b < 0 {
+                        return Err(HostArrayError::Message(
+                            "Integers to negative integer powers are not allowed.".to_owned(),
+                        ));
+                    }
+                    wrapping_pow_i64(a, b as u64)
+                }
+                other => {
+                    return Err(HostArrayError::UnsupportedOperation {
+                        operation: other.name(),
+                        dtype,
+                    });
+                }
+            };
+            out.push(v);
+        }
+        return Ok(HostStorage::I64(out));
+    }
+    if let (HostStorage::I32(lv), HostStorage::I32(rv)) = (left, right)
+        && dtype == DType::Int32
+    {
+        let mut out = Vec::with_capacity(lv.len());
+        for (&a, &b) in lv.iter().zip(rv.iter()) {
+            let v = match operation {
+                BinOp::Add => a.wrapping_add(b),
+                BinOp::Subtract => a.wrapping_sub(b),
+                BinOp::Multiply => a.wrapping_mul(b),
+                BinOp::Maximum => a.max(b),
+                BinOp::Minimum => a.min(b),
+                BinOp::BitwiseAnd => a & b,
+                BinOp::BitwiseOr => a | b,
+                BinOp::BitwiseXor => a ^ b,
+                BinOp::FloorDivide => {
+                    if b == 0 {
+                        return Err(HostArrayError::Message(
+                            "integer division or modulo by zero".to_owned(),
+                        ));
+                    }
+                    let q = a.wrapping_div(b);
+                    let r = a.wrapping_rem(b);
+                    if r != 0 && ((r < 0) != (b < 0)) {
+                        q.wrapping_sub(1)
+                    } else {
+                        q
+                    }
+                }
+                BinOp::Remainder => {
+                    if b == 0 {
+                        return Err(HostArrayError::Message(
+                            "integer division or modulo by zero".to_owned(),
+                        ));
+                    }
+                    let r = a.wrapping_rem(b);
+                    if r != 0 && ((r < 0) != (b < 0)) {
+                        r.wrapping_add(b)
+                    } else {
+                        r
+                    }
+                }
+                BinOp::Power => {
+                    if b < 0 {
+                        return Err(HostArrayError::Message(
+                            "Integers to negative integer powers are not allowed.".to_owned(),
+                        ));
+                    }
+                    a.wrapping_pow(b as u32)
+                }
+                other => {
+                    return Err(HostArrayError::UnsupportedOperation {
+                        operation: other.name(),
+                        dtype,
+                    });
+                }
+            };
+            out.push(v);
+        }
+        return Ok(HostStorage::I32(out));
+    }
     let left_values = bits_to_int(left);
     let right_values = bits_to_int(right);
     let signed = is_signed_dtype(dtype);
@@ -1295,6 +1523,88 @@ fn binary_floats(
     operation: BinOp,
     dtype: DType,
 ) -> Result<HostStorage, HostArrayError> {
+    if dtype == DType::Float64
+        && let (HostStorage::F64(lv), HostStorage::F64(rv)) = (left, right)
+    {
+        let mut out = Vec::with_capacity(lv.len());
+        match operation {
+            BinOp::Add => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a + b)),
+            BinOp::Subtract => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a - b)),
+            BinOp::Multiply => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a * b)),
+            BinOp::TrueDivide => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a / b)),
+            BinOp::FloorDivide => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| (a / b).floor())),
+            BinOp::Remainder => out.extend(
+                lv.iter()
+                    .zip(rv.iter())
+                    .map(|(&a, &b)| numpy_float_remainder(a, b)),
+            ),
+            BinOp::Power => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a.powf(b))),
+            BinOp::Maximum => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| {
+                if a.is_nan() || b.is_nan() {
+                    f64::NAN
+                } else {
+                    a.max(b)
+                }
+            })),
+            BinOp::Minimum => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| {
+                if a.is_nan() || b.is_nan() {
+                    f64::NAN
+                } else {
+                    a.min(b)
+                }
+            })),
+            other => {
+                return Err(HostArrayError::UnsupportedOperation {
+                    operation: other.name(),
+                    dtype,
+                });
+            }
+        }
+        return Ok(HostStorage::F64(out));
+    }
+    if dtype == DType::Float32
+        && let (HostStorage::F32(lv), HostStorage::F32(rv)) = (left, right)
+    {
+        let mut out = Vec::with_capacity(lv.len());
+        match operation {
+            BinOp::Add => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a + b)),
+            BinOp::Subtract => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a - b)),
+            BinOp::Multiply => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a * b)),
+            BinOp::TrueDivide => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| a / b)),
+            BinOp::FloorDivide => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| (a / b).floor())),
+            BinOp::Remainder => out.extend(
+                lv.iter()
+                    .zip(rv.iter())
+                    .map(|(&a, &b)| numpy_float_remainder(f64::from(a), f64::from(b)) as f32),
+            ),
+            BinOp::Power => out.extend(
+                lv.iter()
+                    .zip(rv.iter())
+                    .map(|(&a, &b)| f64::from(a).powf(f64::from(b)) as f32),
+            ),
+            BinOp::Maximum => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| {
+                if a.is_nan() || b.is_nan() {
+                    f32::NAN
+                } else {
+                    a.max(b)
+                }
+            })),
+            BinOp::Minimum => out.extend(lv.iter().zip(rv.iter()).map(|(&a, &b)| {
+                if a.is_nan() || b.is_nan() {
+                    f32::NAN
+                } else {
+                    a.min(b)
+                }
+            })),
+            other => {
+                return Err(HostArrayError::UnsupportedOperation {
+                    operation: other.name(),
+                    dtype,
+                });
+            }
+        }
+        return Ok(HostStorage::F32(out));
+    }
     let left_values = float_values(left);
     let right_values = float_values(right);
     let mut out = Vec::with_capacity(left_values.len());
@@ -1443,6 +1753,28 @@ fn binary_complex(
                 BinOp::Multiply => complex_mul_f32(left, right),
                 BinOp::TrueDivide => complex_div_f32(left, right),
                 BinOp::Power => left.powc(right),
+                BinOp::Maximum => {
+                    if if left.re == right.re {
+                        left.im > right.im
+                    } else {
+                        left.re > right.re
+                    } {
+                        left
+                    } else {
+                        right
+                    }
+                }
+                BinOp::Minimum => {
+                    if if left.re == right.re {
+                        left.im < right.im
+                    } else {
+                        left.re < right.re
+                    } {
+                        left
+                    } else {
+                        right
+                    }
+                }
                 other => {
                     return Err(HostArrayError::UnsupportedOperation {
                         operation: other.name(),
@@ -1452,6 +1784,49 @@ fn binary_complex(
             });
         }
         return Ok(HostStorage::C64(out));
+    }
+    if dtype == DType::Complex128
+        && let (HostStorage::C128(left_values), HostStorage::C128(right_values)) = (left, right)
+    {
+        let mut out = Vec::with_capacity(left_values.len());
+        for (&left, &right) in left_values.iter().zip(right_values.iter()) {
+            out.push(match operation {
+                BinOp::Add => left + right,
+                BinOp::Subtract => left - right,
+                BinOp::Multiply => complex_mul_f64(left, right),
+                BinOp::TrueDivide => complex_div_f64(left, right),
+                BinOp::Power => left.powc(right),
+                BinOp::Maximum => {
+                    if if left.re == right.re {
+                        left.im > right.im
+                    } else {
+                        left.re > right.re
+                    } {
+                        left
+                    } else {
+                        right
+                    }
+                }
+                BinOp::Minimum => {
+                    if if left.re == right.re {
+                        left.im < right.im
+                    } else {
+                        left.re < right.re
+                    } {
+                        left
+                    } else {
+                        right
+                    }
+                }
+                other => {
+                    return Err(HostArrayError::UnsupportedOperation {
+                        operation: other.name(),
+                        dtype,
+                    });
+                }
+            });
+        }
+        return Ok(HostStorage::C128(out));
     }
     let left_values = complex_values(left);
     let right_values = complex_values(right);
@@ -1463,6 +1838,28 @@ fn binary_complex(
             BinOp::Multiply => complex_mul_f64(left, right),
             BinOp::TrueDivide => complex_div_f64(left, right),
             BinOp::Power => left.powc(right),
+            BinOp::Maximum => {
+                if if left.re == right.re {
+                    left.im > right.im
+                } else {
+                    left.re > right.re
+                } {
+                    left
+                } else {
+                    right
+                }
+            }
+            BinOp::Minimum => {
+                if if left.re == right.re {
+                    left.im < right.im
+                } else {
+                    left.re < right.re
+                } {
+                    left
+                } else {
+                    right
+                }
+            }
             other => {
                 return Err(HostArrayError::UnsupportedOperation {
                     operation: other.name(),
@@ -1488,6 +1885,94 @@ fn compare_storage(
     operation: BinOp,
     dtype: DType,
 ) -> Result<Vec<bool>, HostArrayError> {
+    match (left, right) {
+        (HostStorage::F64(lv), HostStorage::F64(rv)) => {
+            return Ok(match operation {
+                BinOp::Equal => lv.iter().zip(rv.iter()).map(|(&a, &b)| a == b).collect(),
+                BinOp::NotEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a != b).collect(),
+                BinOp::Less => lv.iter().zip(rv.iter()).map(|(&a, &b)| a < b).collect(),
+                BinOp::LessEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a <= b).collect(),
+                BinOp::Greater => lv.iter().zip(rv.iter()).map(|(&a, &b)| a > b).collect(),
+                BinOp::GreaterEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a >= b).collect(),
+                _ => unreachable!(),
+            });
+        }
+        (HostStorage::F32(lv), HostStorage::F32(rv)) => {
+            return Ok(match operation {
+                BinOp::Equal => lv.iter().zip(rv.iter()).map(|(&a, &b)| a == b).collect(),
+                BinOp::NotEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a != b).collect(),
+                BinOp::Less => lv.iter().zip(rv.iter()).map(|(&a, &b)| a < b).collect(),
+                BinOp::LessEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a <= b).collect(),
+                BinOp::Greater => lv.iter().zip(rv.iter()).map(|(&a, &b)| a > b).collect(),
+                BinOp::GreaterEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a >= b).collect(),
+                _ => unreachable!(),
+            });
+        }
+        (HostStorage::I64(lv), HostStorage::I64(rv)) => {
+            return Ok(match operation {
+                BinOp::Equal => lv.iter().zip(rv.iter()).map(|(&a, &b)| a == b).collect(),
+                BinOp::NotEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a != b).collect(),
+                BinOp::Less => lv.iter().zip(rv.iter()).map(|(&a, &b)| a < b).collect(),
+                BinOp::LessEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a <= b).collect(),
+                BinOp::Greater => lv.iter().zip(rv.iter()).map(|(&a, &b)| a > b).collect(),
+                BinOp::GreaterEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a >= b).collect(),
+                _ => unreachable!(),
+            });
+        }
+        (HostStorage::I32(lv), HostStorage::I32(rv)) => {
+            return Ok(match operation {
+                BinOp::Equal => lv.iter().zip(rv.iter()).map(|(&a, &b)| a == b).collect(),
+                BinOp::NotEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a != b).collect(),
+                BinOp::Less => lv.iter().zip(rv.iter()).map(|(&a, &b)| a < b).collect(),
+                BinOp::LessEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a <= b).collect(),
+                BinOp::Greater => lv.iter().zip(rv.iter()).map(|(&a, &b)| a > b).collect(),
+                BinOp::GreaterEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a >= b).collect(),
+                _ => unreachable!(),
+            });
+        }
+        (HostStorage::Bool(lv), HostStorage::Bool(rv)) => {
+            return Ok(match operation {
+                BinOp::Equal => lv.iter().zip(rv.iter()).map(|(&a, &b)| a == b).collect(),
+                BinOp::NotEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a != b).collect(),
+                BinOp::Less => lv.iter().zip(rv.iter()).map(|(&a, &b)| !a && b).collect(),
+                BinOp::LessEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a <= b).collect(),
+                BinOp::Greater => lv.iter().zip(rv.iter()).map(|(&a, &b)| a && !b).collect(),
+                BinOp::GreaterEqual => lv.iter().zip(rv.iter()).map(|(&a, &b)| a >= b).collect(),
+                _ => unreachable!(),
+            });
+        }
+        (HostStorage::C64(lv), HostStorage::C64(rv)) => {
+            return Ok(lv
+                .iter()
+                .zip(rv.iter())
+                .map(|(&a, &b)| match operation {
+                    BinOp::Equal => a.re == b.re && a.im == b.im,
+                    BinOp::NotEqual => a.re != b.re || a.im != b.im,
+                    BinOp::Less => if a.re == b.re { a.im < b.im } else { a.re < b.re },
+                    BinOp::LessEqual => if a.re == b.re { a.im <= b.im } else { a.re <= b.re },
+                    BinOp::Greater => if a.re == b.re { a.im > b.im } else { a.re > b.re },
+                    BinOp::GreaterEqual => if a.re == b.re { a.im >= b.im } else { a.re >= b.re },
+                    _ => unreachable!(),
+                })
+                .collect());
+        }
+        (HostStorage::C128(lv), HostStorage::C128(rv)) => {
+            return Ok(lv
+                .iter()
+                .zip(rv.iter())
+                .map(|(&a, &b)| match operation {
+                    BinOp::Equal => a.re == b.re && a.im == b.im,
+                    BinOp::NotEqual => a.re != b.re || a.im != b.im,
+                    BinOp::Less => if a.re == b.re { a.im < b.im } else { a.re < b.re },
+                    BinOp::LessEqual => if a.re == b.re { a.im <= b.im } else { a.re <= b.re },
+                    BinOp::Greater => if a.re == b.re { a.im > b.im } else { a.re > b.re },
+                    BinOp::GreaterEqual => if a.re == b.re { a.im >= b.im } else { a.re >= b.re },
+                    _ => unreachable!(),
+                })
+                .collect());
+        }
+        _ => {}
+    }
     let same = |left: f64, right: f64| match operation {
         BinOp::Equal => left == right,
         BinOp::NotEqual => left != right,
@@ -1503,10 +1988,14 @@ fn compare_storage(
         return Ok(left_values
             .iter()
             .zip(right_values.iter())
-            .map(|(left, right)| match operation {
-                BinOp::Equal => left == right,
-                BinOp::NotEqual => left != right,
-                _ => false,
+            .map(|(a, b)| match operation {
+                BinOp::Equal => a.re == b.re && a.im == b.im,
+                BinOp::NotEqual => a.re != b.re || a.im != b.im,
+                BinOp::Less => if a.re == b.re { a.im < b.im } else { a.re < b.re },
+                BinOp::LessEqual => if a.re == b.re { a.im <= b.im } else { a.re <= b.re },
+                BinOp::Greater => if a.re == b.re { a.im > b.im } else { a.re > b.re },
+                BinOp::GreaterEqual => if a.re == b.re { a.im >= b.im } else { a.re >= b.re },
+                _ => unreachable!(),
             })
             .collect());
     }
@@ -1547,33 +2036,58 @@ impl HostArray {
     /// Source ufuncs over two arrays: promote, broadcast, then apply.
     pub fn binary(&self, other: &HostArray, operation: BinOp) -> Result<Self, HostArrayError> {
         let shape = broadcast_shapes(&self.shape, &other.shape)?;
-        let left = self.broadcast_owned(&shape)?;
-        let right = other.broadcast_owned(&shape)?;
+        let left = self.broadcast_cow(&shape)?;
+        let right = other.broadcast_cow(&shape)?;
         let promoted = numpy_promote(left.dtype(), right.dtype())?;
         if operation.is_logical() {
-            let left_values = storage_to_nums(left.storage());
-            let right_values = storage_to_nums(right.storage());
-            let values = left_values
-                .iter()
-                .zip(right_values.iter())
-                .map(|(left, right)| {
-                    if operation == BinOp::LogicalAnd {
-                        bool_value(*left) && bool_value(*right)
-                    } else {
-                        bool_value(*left) || bool_value(*right)
-                    }
-                })
-                .collect();
+            let is_and = operation == BinOp::LogicalAnd;
+            let values: Vec<bool> = match (left.storage(), right.storage()) {
+                (HostStorage::Bool(lv), HostStorage::Bool(rv)) => lv
+                    .iter()
+                    .zip(rv.iter())
+                    .map(|(&a, &b)| if is_and { a && b } else { a || b })
+                    .collect(),
+                (HostStorage::F64(lv), HostStorage::F64(rv)) => lv
+                    .iter()
+                    .zip(rv.iter())
+                    .map(|(&a, &b)| if is_and { (a != 0.0) && (b != 0.0) } else { (a != 0.0) || (b != 0.0) })
+                    .collect(),
+                (HostStorage::F32(lv), HostStorage::F32(rv)) => lv
+                    .iter()
+                    .zip(rv.iter())
+                    .map(|(&a, &b)| if is_and { (a != 0.0) && (b != 0.0) } else { (a != 0.0) || (b != 0.0) })
+                    .collect(),
+                (HostStorage::I64(lv), HostStorage::I64(rv)) => lv
+                    .iter()
+                    .zip(rv.iter())
+                    .map(|(&a, &b)| if is_and { (a != 0) && (b != 0) } else { (a != 0) || (b != 0) })
+                    .collect(),
+                (HostStorage::I32(lv), HostStorage::I32(rv)) => lv
+                    .iter()
+                    .zip(rv.iter())
+                    .map(|(&a, &b)| if is_and { (a != 0) && (b != 0) } else { (a != 0) || (b != 0) })
+                    .collect(),
+                _ => {
+                    let left_values = storage_to_nums(left.storage());
+                    let right_values = storage_to_nums(right.storage());
+                    left_values
+                        .iter()
+                        .zip(right_values.iter())
+                        .map(|(left, right)| {
+                            if is_and {
+                                bool_value(*left) && bool_value(*right)
+                            } else {
+                                bool_value(*left) || bool_value(*right)
+                            }
+                        })
+                        .collect()
+                }
+            };
             return Self::from_parts(shape, HostStorage::Bool(values));
         }
         if operation.is_comparison() {
-            if is_complex_dtype(promoted) && operation.is_ordering() {
-                return Err(HostArrayError::Message(
-                    "ordering comparison is not supported for complex values".to_owned(),
-                ));
-            }
-            let left = left.cast(promoted)?;
-            let right = right.cast(promoted)?;
+            let left = left.cast_cow(promoted)?;
+            let right = right.cast_cow(promoted)?;
             let values = compare_storage(left.storage(), right.storage(), operation, promoted)?;
             return Self::from_parts(shape, HostStorage::Bool(values));
         }
@@ -1581,16 +2095,18 @@ impl HostArray {
             let left_values = left.storage.bools();
             let right_values = right.storage.bools();
             let values: Vec<bool> = match operation {
-                BinOp::Add | BinOp::LogicalOr | BinOp::BitwiseOr => left_values
+                BinOp::Add | BinOp::LogicalOr | BinOp::BitwiseOr | BinOp::Maximum => left_values
                     .iter()
                     .zip(right_values.iter())
                     .map(|(a, b)| *a || *b)
                     .collect(),
-                BinOp::Multiply | BinOp::LogicalAnd | BinOp::BitwiseAnd => left_values
-                    .iter()
-                    .zip(right_values.iter())
-                    .map(|(a, b)| *a && *b)
-                    .collect(),
+                BinOp::Multiply | BinOp::LogicalAnd | BinOp::BitwiseAnd | BinOp::Minimum => {
+                    left_values
+                        .iter()
+                        .zip(right_values.iter())
+                        .map(|(a, b)| *a && *b)
+                        .collect()
+                }
                 BinOp::BitwiseXor => left_values
                     .iter()
                     .zip(right_values.iter())
@@ -1624,8 +2140,8 @@ impl HostArray {
             } else {
                 DType::Float64
             };
-            let left = left.cast(target)?;
-            let right = right.cast(target)?;
+            let left = left.cast_cow(target)?;
+            let right = right.cast_cow(target)?;
             let storage = if is_complex_dtype(target) {
                 binary_complex(left.storage(), right.storage(), operation, target)?
             } else {
@@ -1633,8 +2149,8 @@ impl HostArray {
             };
             return Self::from_parts(shape, storage);
         }
-        let left = left.cast(promoted)?;
-        let right = right.cast(promoted)?;
+        let left = left.cast_cow(promoted)?;
+        let right = right.cast_cow(promoted)?;
         let storage = if promoted == DType::Float32 || promoted == DType::Float64 {
             binary_floats(left.storage(), right.storage(), operation, promoted)?
         } else if is_complex_dtype(promoted) {
@@ -1645,12 +2161,21 @@ impl HostArray {
         Self::from_parts(shape, storage)
     }
 
-    fn broadcast_owned(&self, shape: &[usize]) -> Result<Self, HostArrayError> {
+    fn broadcast_cow(&self, shape: &[usize]) -> Result<Cow<'_, Self>, HostArrayError> {
         if self.shape == shape {
-            return Ok(self.clone());
+            return Ok(Cow::Borrowed(self));
         }
         let storage = broadcast_storage(&self.storage, &self.shape, shape);
-        Self::from_parts(shape.to_vec(), storage)
+        Ok(Cow::Owned(Self::from_parts(shape.to_vec(), storage)?))
+    }
+
+    fn cast_cow(&self, dtype: DType) -> Result<Cow<'_, Self>, HostArrayError> {
+        check_supported(dtype)?;
+        if dtype == self.dtype() {
+            return Ok(Cow::Borrowed(self));
+        }
+        let out = cast_storage(&self.storage, dtype);
+        Ok(Cow::Owned(Self::from_parts(self.shape.clone(), out)?))
     }
 
     /// Source unary ufuncs.
@@ -1658,34 +2183,47 @@ impl HostArray {
         let dtype = self.dtype();
         let shape = self.shape.clone();
         if operation == UnOp::LogicalNot {
-            let values: Vec<bool> = storage_to_nums(&self.storage)
-                .into_iter()
-                .map(|value| !bool_value(value))
-                .collect();
+            let values: Vec<bool> = match &self.storage {
+                HostStorage::Bool(v) => v.iter().map(|&b| !b).collect(),
+                HostStorage::F64(v) => v.iter().map(|&x| x == 0.0).collect(),
+                HostStorage::F32(v) => v.iter().map(|&x| x == 0.0).collect(),
+                HostStorage::I64(v) => v.iter().map(|&x| x == 0).collect(),
+                HostStorage::I32(v) => v.iter().map(|&x| x == 0).collect(),
+                other => storage_to_nums(other)
+                    .into_iter()
+                    .map(|value| !bool_value(value))
+                    .collect(),
+            };
             return Self::from_parts(shape, HostStorage::Bool(values));
         }
         if matches!(operation, UnOp::IsFinite | UnOp::IsInf | UnOp::IsNan) {
-            let values: Vec<bool> = storage_to_nums(&self.storage)
-                .into_iter()
-                .map(|value| match operation {
-                    UnOp::IsFinite => match value {
-                        Num::F(inner) => inner.is_finite(),
-                        Num::C(re, im) => re.is_finite() && im.is_finite(),
-                        _ => true,
-                    },
-                    UnOp::IsInf => match value {
-                        Num::F(inner) => inner.is_infinite(),
-                        Num::C(re, im) => re.is_infinite() || im.is_infinite(),
-                        _ => false,
-                    },
-                    UnOp::IsNan => match value {
-                        Num::F(inner) => inner.is_nan(),
-                        Num::C(re, im) => re.is_nan() || im.is_nan(),
-                        _ => false,
-                    },
+            let values: Vec<bool> = match &self.storage {
+                HostStorage::F64(v) => match operation {
+                    UnOp::IsFinite => v.iter().map(|x| x.is_finite()).collect(),
+                    UnOp::IsInf => v.iter().map(|x| x.is_infinite()).collect(),
+                    UnOp::IsNan => v.iter().map(|x| x.is_nan()).collect(),
                     _ => unreachable!(),
-                })
-                .collect();
+                },
+                HostStorage::F32(v) => match operation {
+                    UnOp::IsFinite => v.iter().map(|x| x.is_finite()).collect(),
+                    UnOp::IsInf => v.iter().map(|x| x.is_infinite()).collect(),
+                    UnOp::IsNan => v.iter().map(|x| x.is_nan()).collect(),
+                    _ => unreachable!(),
+                },
+                HostStorage::C64(v) => match operation {
+                    UnOp::IsFinite => v.iter().map(|z| z.re.is_finite() && z.im.is_finite()).collect(),
+                    UnOp::IsInf => v.iter().map(|z| z.re.is_infinite() || z.im.is_infinite()).collect(),
+                    UnOp::IsNan => v.iter().map(|z| z.re.is_nan() || z.im.is_nan()).collect(),
+                    _ => unreachable!(),
+                },
+                HostStorage::C128(v) => match operation {
+                    UnOp::IsFinite => v.iter().map(|z| z.re.is_finite() && z.im.is_finite()).collect(),
+                    UnOp::IsInf => v.iter().map(|z| z.re.is_infinite() || z.im.is_infinite()).collect(),
+                    UnOp::IsNan => v.iter().map(|z| z.re.is_nan() || z.im.is_nan()).collect(),
+                    _ => unreachable!(),
+                },
+                other => vec![operation == UnOp::IsFinite; other.len()],
+            };
             return Self::from_parts(shape, HostStorage::Bool(values));
         }
         if dtype == DType::Bool {
@@ -1695,7 +2233,7 @@ impl HostArray {
                         self.storage.bools().iter().map(|value| !*value).collect();
                     Self::from_parts(shape, HostStorage::Bool(values))
                 }
-                UnOp::Conjugate => Ok(self.clone()),
+                UnOp::Conjugate | UnOp::Abs => Ok(self.clone()),
                 UnOp::Negative => Err(HostArrayError::Message(
                     "numpy boolean negative, the `-` operator, is not supported, use the \
                      bitwise_xor, the `^` operator, or the logical_xor function instead."
@@ -1724,6 +2262,49 @@ impl HostArray {
 
     fn unary_int(&self, operation: UnOp) -> Result<Self, HostArrayError> {
         let dtype = self.dtype();
+        match &self.storage {
+            HostStorage::I64(values) => {
+                let out: Vec<i64> = match operation {
+                    UnOp::Negative => values.iter().map(|&v| v.wrapping_neg()).collect(),
+                    UnOp::Abs => values.iter().map(|&v| v.wrapping_abs()).collect(),
+                    UnOp::Sign => values
+                        .iter()
+                        .map(|&v| if v < 0 { -1 } else if v > 0 { 1 } else { 0 })
+                        .collect(),
+                    UnOp::Square => values.iter().map(|&v| v.wrapping_mul(v)).collect(),
+                    UnOp::BitwiseNot => values.iter().map(|&v| !v).collect(),
+                    UnOp::Conjugate => values.clone(),
+                    other => {
+                        return Err(HostArrayError::UnsupportedOperation {
+                            operation: other.name(),
+                            dtype,
+                        });
+                    }
+                };
+                return Self::from_parts(self.shape.clone(), HostStorage::I64(out));
+            }
+            HostStorage::I32(values) => {
+                let out: Vec<i32> = match operation {
+                    UnOp::Negative => values.iter().map(|&v| v.wrapping_neg()).collect(),
+                    UnOp::Abs => values.iter().map(|&v| v.wrapping_abs()).collect(),
+                    UnOp::Sign => values
+                        .iter()
+                        .map(|&v| if v < 0 { -1 } else if v > 0 { 1 } else { 0 })
+                        .collect(),
+                    UnOp::Square => values.iter().map(|&v| v.wrapping_mul(v)).collect(),
+                    UnOp::BitwiseNot => values.iter().map(|&v| !v).collect(),
+                    UnOp::Conjugate => values.clone(),
+                    other => {
+                        return Err(HostArrayError::UnsupportedOperation {
+                            operation: other.name(),
+                            dtype,
+                        });
+                    }
+                };
+                return Self::from_parts(self.shape.clone(), HostStorage::I32(out));
+            }
+            _ => {}
+        }
         let signed = is_signed_dtype(dtype);
         let bits = int_bits(dtype);
         let modulus = 1u128 << bits;
@@ -1787,36 +2368,70 @@ impl HostArray {
 
     fn unary_float(&self, operation: UnOp) -> Result<Self, HostArrayError> {
         let dtype = self.dtype();
-        let values = float_values(&self.storage);
-        let mut out = Vec::with_capacity(values.len());
-        for value in values {
-            out.push(match operation {
-                UnOp::Negative => -value,
-                UnOp::Abs => value.abs(),
-                UnOp::Sign => numpy_float_sign(value),
-                UnOp::Square => value * value,
-                UnOp::Sqrt => value.sqrt(),
-                UnOp::Exp => value.exp(),
-                UnOp::Log => value.ln(),
-                UnOp::Sin => value.sin(),
-                UnOp::Cos => value.cos(),
-                UnOp::Tan => value.tan(),
-                UnOp::Floor => value.floor(),
-                UnOp::Ceil => value.ceil(),
-                UnOp::Reciprocal => 1.0 / value,
-                UnOp::Conjugate => value,
-                other => {
-                    return Err(HostArrayError::UnsupportedOperation {
-                        operation: other.name(),
-                        dtype,
-                    });
+        let storage = match &self.storage {
+            HostStorage::F64(values) => {
+                let mut out = Vec::with_capacity(values.len());
+                match operation {
+                    UnOp::Negative => out.extend(values.iter().map(|&v| -v)),
+                    UnOp::Abs => out.extend(values.iter().map(|&v| v.abs())),
+                    UnOp::Sign => out.extend(values.iter().map(|&v| numpy_float_sign(v))),
+                    UnOp::Square => out.extend(values.iter().map(|&v| v * v)),
+                    UnOp::Sqrt => out.extend(values.iter().map(|&v| v.sqrt())),
+                    UnOp::Exp => out.extend(values.iter().map(|&v| v.exp())),
+                    UnOp::Log => out.extend(values.iter().map(|&v| v.ln())),
+                    UnOp::Sin => out.extend(values.iter().map(|&v| v.sin())),
+                    UnOp::Cos => out.extend(values.iter().map(|&v| v.cos())),
+                    UnOp::Tan => out.extend(values.iter().map(|&v| v.tan())),
+                    UnOp::Floor => out.extend(values.iter().map(|&v| v.floor())),
+                    UnOp::Ceil => out.extend(values.iter().map(|&v| v.ceil())),
+                    UnOp::Reciprocal => out.extend(values.iter().map(|&v| 1.0 / v)),
+                    UnOp::Conjugate => out.extend_from_slice(values),
+                    other => {
+                        return Err(HostArrayError::UnsupportedOperation {
+                            operation: other.name(),
+                            dtype,
+                        });
+                    }
                 }
-            });
-        }
-        let storage = if dtype == DType::Float32 {
-            HostStorage::F32(out.into_iter().map(|value| value as f32).collect())
-        } else {
-            HostStorage::F64(out)
+                HostStorage::F64(out)
+            }
+            HostStorage::F32(values) => {
+                let mut out = Vec::with_capacity(values.len());
+                match operation {
+                    UnOp::Negative => out.extend(values.iter().map(|&v| -v)),
+                    UnOp::Abs => out.extend(values.iter().map(|&v| v.abs())),
+                    UnOp::Sign => out.extend(values.iter().map(|&v| {
+                        if v.is_nan() {
+                            f32::NAN
+                        } else if v > 0.0 {
+                            1.0
+                        } else if v < 0.0 {
+                            -1.0
+                        } else {
+                            0.0
+                        }
+                    })),
+                    UnOp::Square => out.extend(values.iter().map(|&v| v * v)),
+                    UnOp::Sqrt => out.extend(values.iter().map(|&v| f64::from(v).sqrt() as f32)),
+                    UnOp::Exp => out.extend(values.iter().map(|&v| f64::from(v).exp() as f32)),
+                    UnOp::Log => out.extend(values.iter().map(|&v| f64::from(v).ln() as f32)),
+                    UnOp::Sin => out.extend(values.iter().map(|&v| f64::from(v).sin() as f32)),
+                    UnOp::Cos => out.extend(values.iter().map(|&v| f64::from(v).cos() as f32)),
+                    UnOp::Tan => out.extend(values.iter().map(|&v| f64::from(v).tan() as f32)),
+                    UnOp::Floor => out.extend(values.iter().map(|&v| v.floor())),
+                    UnOp::Ceil => out.extend(values.iter().map(|&v| v.ceil())),
+                    UnOp::Reciprocal => out.extend(values.iter().map(|&v| (1.0 / f64::from(v)) as f32)),
+                    UnOp::Conjugate => out.extend_from_slice(values),
+                    other => {
+                        return Err(HostArrayError::UnsupportedOperation {
+                            operation: other.name(),
+                            dtype,
+                        });
+                    }
+                }
+                HostStorage::F32(out)
+            }
+            other => unreachable!("expected float storage, found {}", other.dtype()),
         };
         Self::from_parts(self.shape.clone(), storage)
     }
@@ -2197,18 +2812,21 @@ impl HostArray {
         }
         let out_size: usize = out_shape.iter().product();
         let out_strides = row_major_strides(&out_shape);
-        let out_axis_of: Vec<Option<usize>> = {
+        let dim_out_stride: Vec<usize> = {
             let mut position = 0usize;
             in_shape
                 .iter()
                 .enumerate()
                 .map(|(dim, _size)| {
-                    if axes.contains(&dim) && !keepdims {
-                        None
+                    if axes.contains(&dim) {
+                        if keepdims {
+                            position += 1;
+                        }
+                        0
                     } else {
-                        let current = position;
+                        let stride = out_strides[position];
                         position += 1;
-                        Some(current)
+                        stride
                     }
                 })
                 .collect()
@@ -2220,18 +2838,471 @@ impl HostArray {
                 let size = in_shape[dim];
                 let coordinate = if size == 0 { 0 } else { remainder % size };
                 remainder /= size.max(1);
-                if let Some(out_axis) = out_axis_of[dim] {
-                    // Reduced dimensions contribute a zero output coordinate
-                    // (their kept length is one).
-                    if !axes.contains(&dim) {
-                        offset += coordinate * out_strides[out_axis];
-                    }
+                let stride = dim_out_stride[dim];
+                if stride != 0 {
+                    offset += coordinate * stride;
                 }
             }
             offset
         };
+        // Fast typed paths avoiding `Vec<Num>` allocations for hot dtypes.
+        match op {
+            ReduceOp::Any | ReduceOp::All => {
+                let is_all = op == ReduceOp::All;
+                if out_size == 0 {
+                    return Self::from_parts(out_shape, HostStorage::Bool(Vec::new()));
+                }
+                if out_size == 1 {
+                    let result = match &self.storage {
+                        HostStorage::Bool(v) => Some(if is_all {
+                            v.iter().all(|&x| x)
+                        } else {
+                            v.iter().any(|&x| x)
+                        }),
+                        HostStorage::F64(v) => Some(if is_all {
+                            v.iter().all(|&x| x != 0.0)
+                        } else {
+                            v.iter().any(|&x| x != 0.0)
+                        }),
+                        HostStorage::F32(v) => Some(if is_all {
+                            v.iter().all(|&x| x != 0.0)
+                        } else {
+                            v.iter().any(|&x| x != 0.0)
+                        }),
+                        HostStorage::I64(v) => Some(if is_all {
+                            v.iter().all(|&x| x != 0)
+                        } else {
+                            v.iter().any(|&x| x != 0)
+                        }),
+                        HostStorage::I32(v) => Some(if is_all {
+                            v.iter().all(|&x| x != 0)
+                        } else {
+                            v.iter().any(|&x| x != 0)
+                        }),
+                        _ => None,
+                    };
+                    if let Some(flag) = result {
+                        return Self::from_parts(out_shape, HostStorage::Bool(vec![flag]));
+                    }
+                } else {
+                    let mut out = vec![is_all; out_size];
+                    let handled = match &self.storage {
+                        HostStorage::Bool(v) => {
+                            for (flat, &x) in v.iter().enumerate() {
+                                let slot = output_index(flat);
+                                if is_all {
+                                    out[slot] &= x;
+                                } else {
+                                    out[slot] |= x;
+                                }
+                            }
+                            true
+                        }
+                        HostStorage::F64(v) => {
+                            for (flat, &x) in v.iter().enumerate() {
+                                let slot = output_index(flat);
+                                let t = x != 0.0;
+                                if is_all {
+                                    out[slot] &= t;
+                                } else {
+                                    out[slot] |= t;
+                                }
+                            }
+                            true
+                        }
+                        HostStorage::F32(v) => {
+                            for (flat, &x) in v.iter().enumerate() {
+                                let slot = output_index(flat);
+                                let t = x != 0.0;
+                                if is_all {
+                                    out[slot] &= t;
+                                } else {
+                                    out[slot] |= t;
+                                }
+                            }
+                            true
+                        }
+                        HostStorage::I64(v) => {
+                            for (flat, &x) in v.iter().enumerate() {
+                                let slot = output_index(flat);
+                                let t = x != 0;
+                                if is_all {
+                                    out[slot] &= t;
+                                } else {
+                                    out[slot] |= t;
+                                }
+                            }
+                            true
+                        }
+                        HostStorage::I32(v) => {
+                            for (flat, &x) in v.iter().enumerate() {
+                                let slot = output_index(flat);
+                                let t = x != 0;
+                                if is_all {
+                                    out[slot] &= t;
+                                } else {
+                                    out[slot] |= t;
+                                }
+                            }
+                            true
+                        }
+                        _ => false,
+                    };
+                    if handled {
+                        return Self::from_parts(out_shape, HostStorage::Bool(out));
+                    }
+                }
+            }
+            ReduceOp::Sum | ReduceOp::Prod | ReduceOp::Mean if self.size() > 0 && out_size > 0 => {
+                let fast: Option<HostStorage> = if out_size == 1 {
+                    match (&self.storage, op) {
+                        (HostStorage::F64(v), ReduceOp::Sum) => {
+                            Some(HostStorage::F64(vec![v.iter().copied().sum()]))
+                        }
+                        (HostStorage::F64(v), ReduceOp::Prod) => {
+                            Some(HostStorage::F64(vec![v.iter().copied().product()]))
+                        }
+                        (HostStorage::F64(v), ReduceOp::Mean) => {
+                            let s: f64 = v.iter().copied().sum();
+                            Some(HostStorage::F64(vec![s / v.len() as f64]))
+                        }
+                        (HostStorage::F32(v), ReduceOp::Sum) => {
+                            let s: f64 = v.iter().map(|&x| f64::from(x)).sum();
+                            Some(HostStorage::F32(vec![s as f32]))
+                        }
+                        (HostStorage::F32(v), ReduceOp::Prod) => {
+                            let p: f64 = v.iter().map(|&x| f64::from(x)).product();
+                            Some(HostStorage::F32(vec![p as f32]))
+                        }
+                        (HostStorage::F32(v), ReduceOp::Mean) => {
+                            let s: f64 = v.iter().map(|&x| f64::from(x)).sum();
+                            Some(HostStorage::F32(vec![(s / v.len() as f64) as f32]))
+                        }
+                        (HostStorage::I64(v), ReduceOp::Sum) => {
+                            let s = v.iter().fold(0i64, |a, &b| a.wrapping_add(b));
+                            Some(HostStorage::I64(vec![s]))
+                        }
+                        (HostStorage::I64(v), ReduceOp::Prod) => {
+                            let p = v.iter().fold(1i64, |a, &b| a.wrapping_mul(b));
+                            Some(HostStorage::I64(vec![p]))
+                        }
+                        (HostStorage::I64(v), ReduceOp::Mean) => {
+                            let s: f64 = v.iter().map(|&x| x as f64).sum();
+                            Some(HostStorage::F64(vec![s / v.len() as f64]))
+                        }
+                        (HostStorage::I32(v), ReduceOp::Sum) => {
+                            let s = v.iter().fold(0i64, |a, &b| a.wrapping_add(i64::from(b)));
+                            Some(HostStorage::I64(vec![s]))
+                        }
+                        (HostStorage::I32(v), ReduceOp::Prod) => {
+                            let p = v.iter().fold(1i64, |a, &b| a.wrapping_mul(i64::from(b)));
+                            Some(HostStorage::I64(vec![p]))
+                        }
+                        (HostStorage::I32(v), ReduceOp::Mean) => {
+                            let s: f64 = v.iter().map(|&x| f64::from(x)).sum();
+                            Some(HostStorage::F64(vec![s / v.len() as f64]))
+                        }
+                        (HostStorage::Bool(v), ReduceOp::Sum) => {
+                            let s = v.iter().filter(|&&b| b).count() as i64;
+                            Some(HostStorage::I64(vec![s]))
+                        }
+                        (HostStorage::Bool(v), ReduceOp::Prod) => {
+                            let p = i64::from(v.iter().all(|&b| b));
+                            Some(HostStorage::I64(vec![p]))
+                        }
+                        (HostStorage::Bool(v), ReduceOp::Mean) => {
+                            let s = v.iter().filter(|&&b| b).count() as f64;
+                            Some(HostStorage::F64(vec![s / v.len() as f64]))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    let count_per_slot = self.size() / out_size;
+                    match (&self.storage, op) {
+                        (HostStorage::F64(v), ReduceOp::Sum | ReduceOp::Mean) => {
+                            let mut out = vec![0.0f64; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                out[output_index(flat)] += x;
+                            }
+                            if op == ReduceOp::Mean {
+                                let denom = count_per_slot as f64;
+                                for val in &mut out {
+                                    *val /= denom;
+                                }
+                            }
+                            Some(HostStorage::F64(out))
+                        }
+                        (HostStorage::F64(v), ReduceOp::Prod) => {
+                            let mut out = vec![1.0f64; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                out[output_index(flat)] *= x;
+                            }
+                            Some(HostStorage::F64(out))
+                        }
+                        (HostStorage::F32(v), ReduceOp::Sum | ReduceOp::Mean) => {
+                            let mut out = vec![0.0f64; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                out[output_index(flat)] += f64::from(x);
+                            }
+                            if op == ReduceOp::Mean {
+                                let denom = count_per_slot as f64;
+                                Some(HostStorage::F32(
+                                    out.into_iter().map(|val| (val / denom) as f32).collect(),
+                                ))
+                            } else {
+                                Some(HostStorage::F32(
+                                    out.into_iter().map(|val| val as f32).collect(),
+                                ))
+                            }
+                        }
+                        (HostStorage::F32(v), ReduceOp::Prod) => {
+                            let mut out = vec![1.0f64; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                out[output_index(flat)] *= f64::from(x);
+                            }
+                            Some(HostStorage::F32(
+                                out.into_iter().map(|val| val as f32).collect(),
+                            ))
+                        }
+                        (HostStorage::I64(v), ReduceOp::Sum) => {
+                            let mut out = vec![0i64; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                let slot = output_index(flat);
+                                out[slot] = out[slot].wrapping_add(x);
+                            }
+                            Some(HostStorage::I64(out))
+                        }
+                        (HostStorage::I64(v), ReduceOp::Prod) => {
+                            let mut out = vec![1i64; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                let slot = output_index(flat);
+                                out[slot] = out[slot].wrapping_mul(x);
+                            }
+                            Some(HostStorage::I64(out))
+                        }
+                        (HostStorage::I64(v), ReduceOp::Mean) => {
+                            let mut out = vec![0.0f64; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                out[output_index(flat)] += x as f64;
+                            }
+                            let denom = count_per_slot as f64;
+                            for val in &mut out {
+                                *val /= denom;
+                            }
+                            Some(HostStorage::F64(out))
+                        }
+                        (HostStorage::I32(v), ReduceOp::Sum) => {
+                            let mut out = vec![0i64; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                let slot = output_index(flat);
+                                out[slot] = out[slot].wrapping_add(i64::from(x));
+                            }
+                            Some(HostStorage::I64(out))
+                        }
+                        (HostStorage::I32(v), ReduceOp::Prod) => {
+                            let mut out = vec![1i64; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                let slot = output_index(flat);
+                                out[slot] = out[slot].wrapping_mul(i64::from(x));
+                            }
+                            Some(HostStorage::I64(out))
+                        }
+                        (HostStorage::I32(v), ReduceOp::Mean) => {
+                            let mut out = vec![0.0f64; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                out[output_index(flat)] += f64::from(x);
+                            }
+                            let denom = count_per_slot as f64;
+                            for val in &mut out {
+                                *val /= denom;
+                            }
+                            Some(HostStorage::F64(out))
+                        }
+                        (HostStorage::Bool(v), ReduceOp::Sum) => {
+                            let mut out = vec![0i64; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                out[output_index(flat)] += i64::from(x);
+                            }
+                            Some(HostStorage::I64(out))
+                        }
+                        (HostStorage::Bool(v), ReduceOp::Prod) => {
+                            let mut out = vec![1i64; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                if !x {
+                                    out[output_index(flat)] = 0;
+                                }
+                            }
+                            Some(HostStorage::I64(out))
+                        }
+                        (HostStorage::Bool(v), ReduceOp::Mean) => {
+                            let mut out = vec![0.0f64; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                if x {
+                                    out[output_index(flat)] += 1.0;
+                                }
+                            }
+                            let denom = count_per_slot as f64;
+                            for val in &mut out {
+                                *val /= denom;
+                            }
+                            Some(HostStorage::F64(out))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(storage) = fast {
+                    return Self::from_parts(out_shape, storage);
+                }
+            }
+            ReduceOp::Max | ReduceOp::Min if self.size() > 0 && out_size > 0 => {
+                let is_max = op == ReduceOp::Max;
+                let fast: Option<HostStorage> = if out_size == 1 {
+                    match &self.storage {
+                        HostStorage::F64(v) => {
+                            let mut best = v[0];
+                            for &x in &v[1..] {
+                                if x.is_nan()
+                                    || (!best.is_nan()
+                                        && if is_max { x > best } else { x < best })
+                                {
+                                    best = x;
+                                }
+                            }
+                            Some(HostStorage::F64(vec![best]))
+                        }
+                        HostStorage::F32(v) => {
+                            let mut best = v[0];
+                            for &x in &v[1..] {
+                                if x.is_nan()
+                                    || (!best.is_nan()
+                                        && if is_max { x > best } else { x < best })
+                                {
+                                    best = x;
+                                }
+                            }
+                            Some(HostStorage::F32(vec![best]))
+                        }
+                        HostStorage::I64(v) => {
+                            let best = if is_max {
+                                *v.iter().max().unwrap()
+                            } else {
+                                *v.iter().min().unwrap()
+                            };
+                            Some(HostStorage::I64(vec![best]))
+                        }
+                        HostStorage::I32(v) => {
+                            let best = if is_max {
+                                *v.iter().max().unwrap()
+                            } else {
+                                *v.iter().min().unwrap()
+                            };
+                            Some(HostStorage::I32(vec![best]))
+                        }
+                        HostStorage::Bool(v) => {
+                            let best = if is_max {
+                                v.iter().any(|&b| b)
+                            } else {
+                                v.iter().all(|&b| b)
+                            };
+                            Some(HostStorage::Bool(vec![best]))
+                        }
+                        _ => None,
+                    }
+                } else {
+                    match &self.storage {
+                        HostStorage::F64(v) => {
+                            let mut best: Vec<Option<f64>> = vec![None; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                let slot = output_index(flat);
+                                best[slot] = Some(match best[slot] {
+                                    None => x,
+                                    Some(cur) => {
+                                        if x.is_nan()
+                                            || (!cur.is_nan()
+                                                && if is_max { x > cur } else { x < cur })
+                                        {
+                                            x
+                                        } else {
+                                            cur
+                                        }
+                                    }
+                                });
+                            }
+                            Some(HostStorage::F64(
+                                best.into_iter().map(Option::unwrap).collect(),
+                            ))
+                        }
+                        HostStorage::F32(v) => {
+                            let mut best: Vec<Option<f32>> = vec![None; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                let slot = output_index(flat);
+                                best[slot] = Some(match best[slot] {
+                                    None => x,
+                                    Some(cur) => {
+                                        if x.is_nan()
+                                            || (!cur.is_nan()
+                                                && if is_max { x > cur } else { x < cur })
+                                        {
+                                            x
+                                        } else {
+                                            cur
+                                        }
+                                    }
+                                });
+                            }
+                            Some(HostStorage::F32(
+                                best.into_iter().map(Option::unwrap).collect(),
+                            ))
+                        }
+                        HostStorage::I64(v) => {
+                            let mut best: Vec<Option<i64>> = vec![None; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                let slot = output_index(flat);
+                                best[slot] = Some(match best[slot] {
+                                    None => x,
+                                    Some(cur) => if is_max { cur.max(x) } else { cur.min(x) },
+                                });
+                            }
+                            Some(HostStorage::I64(
+                                best.into_iter().map(Option::unwrap).collect(),
+                            ))
+                        }
+                        HostStorage::I32(v) => {
+                            let mut best: Vec<Option<i32>> = vec![None; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                let slot = output_index(flat);
+                                best[slot] = Some(match best[slot] {
+                                    None => x,
+                                    Some(cur) => if is_max { cur.max(x) } else { cur.min(x) },
+                                });
+                            }
+                            Some(HostStorage::I32(
+                                best.into_iter().map(Option::unwrap).collect(),
+                            ))
+                        }
+                        HostStorage::Bool(v) => {
+                            let mut out = vec![!is_max; out_size];
+                            for (flat, &x) in v.iter().enumerate() {
+                                let slot = output_index(flat);
+                                if is_max {
+                                    out[slot] |= x;
+                                } else {
+                                    out[slot] &= x;
+                                }
+                            }
+                            Some(HostStorage::Bool(out))
+                        }
+                        _ => None,
+                    }
+                };
+                if let Some(storage) = fast {
+                    return Self::from_parts(out_shape, storage);
+                }
+            }
+            _ => {}
+        }
         let acc_dtype = accumulation_dtype(op, self.dtype());
-        let accumulated = self.cast(acc_dtype)?;
+        let accumulated = self.cast_cow(acc_dtype)?;
         let values = storage_to_nums(accumulated.storage());
         match op {
             ReduceOp::Any | ReduceOp::All => {
@@ -2395,22 +3466,42 @@ impl HostArray {
     ) -> Result<Self, HostArrayError> {
         let shape = broadcast_shapes(&cond.shape, &x.shape)?;
         let shape = broadcast_shapes(&shape, &y.shape)?;
-        let cond = cond.broadcast_owned(&shape)?;
-        let x = x.broadcast_owned(&shape)?;
-        let y = y.broadcast_owned(&shape)?;
+        let cond = cond.broadcast_cow(&shape)?;
+        let x = x.broadcast_cow(&shape)?;
+        let y = y.broadcast_cow(&shape)?;
         let promoted = numpy_promote(x.dtype(), y.dtype())?;
-        let x = x.cast(promoted)?;
-        let y = y.cast(promoted)?;
-        let cond_values = storage_to_nums(cond.storage());
-        let x_values = storage_to_nums(x.storage());
-        let y_values = storage_to_nums(y.storage());
-        let values: Vec<Num> = cond_values
-            .iter()
-            .zip(x_values.iter())
-            .zip(y_values.iter())
-            .map(|((cond, x), y)| if bool_value(*cond) { *x } else { *y })
-            .collect();
-        Self::from_parts(shape, nums_to_storage(&values, promoted))
+        let x = x.cast_cow(promoted)?;
+        let y = y.cast_cow(promoted)?;
+        let out_storage = match (cond.storage(), x.storage(), y.storage()) {
+            (HostStorage::Bool(c), HostStorage::F64(xv), HostStorage::F64(yv)) => HostStorage::F64(
+                c.iter().zip(xv.iter()).zip(yv.iter()).map(|((&k, &a), &b)| if k { a } else { b }).collect(),
+            ),
+            (HostStorage::Bool(c), HostStorage::F32(xv), HostStorage::F32(yv)) => HostStorage::F32(
+                c.iter().zip(xv.iter()).zip(yv.iter()).map(|((&k, &a), &b)| if k { a } else { b }).collect(),
+            ),
+            (HostStorage::Bool(c), HostStorage::I64(xv), HostStorage::I64(yv)) => HostStorage::I64(
+                c.iter().zip(xv.iter()).zip(yv.iter()).map(|((&k, &a), &b)| if k { a } else { b }).collect(),
+            ),
+            (HostStorage::Bool(c), HostStorage::I32(xv), HostStorage::I32(yv)) => HostStorage::I32(
+                c.iter().zip(xv.iter()).zip(yv.iter()).map(|((&k, &a), &b)| if k { a } else { b }).collect(),
+            ),
+            (HostStorage::Bool(c), HostStorage::Bool(xv), HostStorage::Bool(yv)) => HostStorage::Bool(
+                c.iter().zip(xv.iter()).zip(yv.iter()).map(|((&k, &a), &b)| if k { a } else { b }).collect(),
+            ),
+            _ => {
+                let cond_values = storage_to_nums(cond.storage());
+                let x_values = storage_to_nums(x.storage());
+                let y_values = storage_to_nums(y.storage());
+                let values: Vec<Num> = cond_values
+                    .iter()
+                    .zip(x_values.iter())
+                    .zip(y_values.iter())
+                    .map(|((cond, x), y)| if bool_value(*cond) { *x } else { *y })
+                    .collect();
+                nums_to_storage(&values, promoted)
+            }
+        };
+        Self::from_parts(shape, out_storage)
     }
 
     /// Source `np.take(array, indices, axis)` for a 1-D index array.
@@ -2594,22 +3685,99 @@ impl HostArray {
         let out_size: usize = out_shape.iter().product();
         let inner_size: usize = out_shape[axis + 1..].iter().product();
         let outer_size: usize = out_shape[..axis].iter().product();
-        let mut storage_values: Vec<Num> = vec![num_zero(dtype); out_size];
-        for outer in 0..outer_size {
-            let mut axis_cursor = 0usize;
-            for array in arrays {
-                let axis_size = array.shape[axis];
-                let cast = array.cast(dtype)?;
-                let values = storage_to_nums(cast.storage());
-                let destination = (outer * out_shape[axis] + axis_cursor) * inner_size;
-                let source_base = outer * axis_size * inner_size;
-                let chunk = axis_size * inner_size;
-                storage_values[destination..destination + chunk]
-                    .copy_from_slice(&values[source_base..source_base + chunk]);
-                axis_cursor += axis_size;
+        let casted: Vec<Cow<'_, HostArray>> = arrays
+            .iter()
+            .map(|array| array.cast_cow(dtype))
+            .collect::<Result<_, _>>()?;
+        let out_storage = match dtype {
+            DType::Float64 => {
+                let mut out = Vec::with_capacity(out_size);
+                for outer in 0..outer_size {
+                    for array in &casted {
+                        let HostStorage::F64(values) = array.storage() else {
+                            unreachable!()
+                        };
+                        let chunk = array.shape[axis] * inner_size;
+                        let src = outer * chunk;
+                        out.extend_from_slice(&values[src..src + chunk]);
+                    }
+                }
+                HostStorage::F64(out)
             }
-        }
-        Self::from_parts(out_shape, nums_to_storage(&storage_values, dtype))
+            DType::Float32 => {
+                let mut out = Vec::with_capacity(out_size);
+                for outer in 0..outer_size {
+                    for array in &casted {
+                        let HostStorage::F32(values) = array.storage() else {
+                            unreachable!()
+                        };
+                        let chunk = array.shape[axis] * inner_size;
+                        let src = outer * chunk;
+                        out.extend_from_slice(&values[src..src + chunk]);
+                    }
+                }
+                HostStorage::F32(out)
+            }
+            DType::Int64 => {
+                let mut out = Vec::with_capacity(out_size);
+                for outer in 0..outer_size {
+                    for array in &casted {
+                        let HostStorage::I64(values) = array.storage() else {
+                            unreachable!()
+                        };
+                        let chunk = array.shape[axis] * inner_size;
+                        let src = outer * chunk;
+                        out.extend_from_slice(&values[src..src + chunk]);
+                    }
+                }
+                HostStorage::I64(out)
+            }
+            DType::Int32 => {
+                let mut out = Vec::with_capacity(out_size);
+                for outer in 0..outer_size {
+                    for array in &casted {
+                        let HostStorage::I32(values) = array.storage() else {
+                            unreachable!()
+                        };
+                        let chunk = array.shape[axis] * inner_size;
+                        let src = outer * chunk;
+                        out.extend_from_slice(&values[src..src + chunk]);
+                    }
+                }
+                HostStorage::I32(out)
+            }
+            DType::Bool => {
+                let mut out = Vec::with_capacity(out_size);
+                for outer in 0..outer_size {
+                    for array in &casted {
+                        let HostStorage::Bool(values) = array.storage() else {
+                            unreachable!()
+                        };
+                        let chunk = array.shape[axis] * inner_size;
+                        let src = outer * chunk;
+                        out.extend_from_slice(&values[src..src + chunk]);
+                    }
+                }
+                HostStorage::Bool(out)
+            }
+            _ => {
+                let num_slices: Vec<Vec<Num>> = casted
+                    .iter()
+                    .map(|array| storage_to_nums(array.storage()))
+                    .collect();
+                let mut storage_values: Vec<Num> = Vec::with_capacity(out_size);
+                for outer in 0..outer_size {
+                    for (array, values) in casted.iter().zip(num_slices.iter()) {
+                        let chunk = array.shape[axis] * inner_size;
+                        let source_base = outer * chunk;
+                        storage_values
+                            .extend_from_slice(&values[source_base..source_base + chunk]);
+                    }
+                }
+                nums_to_storage(&storage_values, dtype)
+            }
+        };
+        Self::from_parts(out_shape, out_storage)
     }
 
     /// Source `np.stack(arrays, axis)`.
@@ -2633,18 +3801,95 @@ impl HostArray {
         let dtype = numpy_result_type(&arrays.iter().map(HostArray::dtype).collect::<Vec<_>>())?;
         let mut out_shape = first.shape.clone();
         out_shape.insert(axis, arrays.len());
+        let out_size: usize = out_shape.iter().product();
         let inner_size: usize = first.shape[axis..].iter().product();
         let outer_size: usize = first.shape[..axis].iter().product();
-        let mut storage_values: Vec<Num> = Vec::with_capacity(out_shape.iter().product());
-        for outer in 0..outer_size {
-            for array in arrays {
-                let cast = array.cast(dtype)?;
-                let values = storage_to_nums(cast.storage());
-                let base = outer * inner_size;
-                storage_values.extend(values[base..base + inner_size].iter().copied());
+        let casted: Vec<Cow<'_, HostArray>> = arrays
+            .iter()
+            .map(|array| array.cast_cow(dtype))
+            .collect::<Result<_, _>>()?;
+        let out_storage = match dtype {
+            DType::Float64 => {
+                let mut out = Vec::with_capacity(out_size);
+                for outer in 0..outer_size {
+                    let base = outer * inner_size;
+                    for array in &casted {
+                        let HostStorage::F64(values) = array.storage() else {
+                            unreachable!()
+                        };
+                        out.extend_from_slice(&values[base..base + inner_size]);
+                    }
+                }
+                HostStorage::F64(out)
             }
-        }
-        Self::from_parts(out_shape, nums_to_storage(&storage_values, dtype))
+            DType::Float32 => {
+                let mut out = Vec::with_capacity(out_size);
+                for outer in 0..outer_size {
+                    let base = outer * inner_size;
+                    for array in &casted {
+                        let HostStorage::F32(values) = array.storage() else {
+                            unreachable!()
+                        };
+                        out.extend_from_slice(&values[base..base + inner_size]);
+                    }
+                }
+                HostStorage::F32(out)
+            }
+            DType::Int64 => {
+                let mut out = Vec::with_capacity(out_size);
+                for outer in 0..outer_size {
+                    let base = outer * inner_size;
+                    for array in &casted {
+                        let HostStorage::I64(values) = array.storage() else {
+                            unreachable!()
+                        };
+                        out.extend_from_slice(&values[base..base + inner_size]);
+                    }
+                }
+                HostStorage::I64(out)
+            }
+            DType::Int32 => {
+                let mut out = Vec::with_capacity(out_size);
+                for outer in 0..outer_size {
+                    let base = outer * inner_size;
+                    for array in &casted {
+                        let HostStorage::I32(values) = array.storage() else {
+                            unreachable!()
+                        };
+                        out.extend_from_slice(&values[base..base + inner_size]);
+                    }
+                }
+                HostStorage::I32(out)
+            }
+            DType::Bool => {
+                let mut out = Vec::with_capacity(out_size);
+                for outer in 0..outer_size {
+                    let base = outer * inner_size;
+                    for array in &casted {
+                        let HostStorage::Bool(values) = array.storage() else {
+                            unreachable!()
+                        };
+                        out.extend_from_slice(&values[base..base + inner_size]);
+                    }
+                }
+                HostStorage::Bool(out)
+            }
+            _ => {
+                let num_slices: Vec<Vec<Num>> = casted
+                    .iter()
+                    .map(|array| storage_to_nums(array.storage()))
+                    .collect();
+                let mut storage_values: Vec<Num> = Vec::with_capacity(out_size);
+                for outer in 0..outer_size {
+                    let base = outer * inner_size;
+                    for values in &num_slices {
+                        storage_values.extend_from_slice(&values[base..base + inner_size]);
+                    }
+                }
+                nums_to_storage(&storage_values, dtype)
+            }
+        };
+        Self::from_parts(out_shape, out_storage)
     }
 
     /// Source `np.matmul` for 1-D and 2-D operands.
@@ -3011,22 +4256,19 @@ impl HostArray {
     /// Inputs must be floating point; values are computed in `f64` and cast
     /// back to the array dtype, matching the reference layer's accuracy goals.
     pub fn map_float(&self, operation: impl Fn(f64) -> f64) -> Result<Self, HostArrayError> {
-        let dtype = self.dtype();
-        if dtype != DType::Float32 && dtype != DType::Float64 {
-            return Err(HostArrayError::UnsupportedOperation {
-                operation: "map_float",
-                dtype,
-            });
-        }
-        let values = float_values(&self.storage);
-        let mut out = Vec::with_capacity(values.len());
-        for value in values {
-            out.push(operation(value));
-        }
-        let storage = if dtype == DType::Float32 {
-            HostStorage::F32(out.into_iter().map(|value| value as f32).collect())
-        } else {
-            HostStorage::F64(out)
+        let storage = match &self.storage {
+            HostStorage::F64(values) => {
+                HostStorage::F64(values.iter().map(|&v| operation(v)).collect())
+            }
+            HostStorage::F32(values) => {
+                HostStorage::F32(values.iter().map(|&v| operation(f64::from(v)) as f32).collect())
+            }
+            other => {
+                return Err(HostArrayError::UnsupportedOperation {
+                    operation: "map_float",
+                    dtype: other.dtype(),
+                });
+            }
         };
         Self::from_parts(self.shape.clone(), storage)
     }
@@ -3045,18 +4287,24 @@ impl HostArray {
             });
         }
         let shape = broadcast_shapes(&self.shape, &other.shape)?;
-        let left = self.broadcast_owned(&shape)?.cast(dtype)?;
-        let right = other.broadcast_owned(&shape)?.cast(dtype)?;
-        let left_values = float_values(&left.storage);
-        let right_values = float_values(&right.storage);
-        let mut out = Vec::with_capacity(shape.iter().product());
-        for (left, right) in left_values.iter().zip(right_values.iter()) {
-            out.push(operation(*left, *right));
-        }
-        let storage = if dtype == DType::Float32 {
-            HostStorage::F32(out.into_iter().map(|value| value as f32).collect())
-        } else {
-            HostStorage::F64(out)
+        let left = self.broadcast_cow(&shape)?;
+        let right = other.broadcast_cow(&shape)?;
+        let left = left.cast_cow(dtype)?;
+        let right = right.cast_cow(dtype)?;
+        let storage = match (left.storage(), right.storage()) {
+            (HostStorage::F64(lv), HostStorage::F64(rv)) => HostStorage::F64(
+                lv.iter()
+                    .zip(rv.iter())
+                    .map(|(&a, &b)| operation(a, b))
+                    .collect(),
+            ),
+            (HostStorage::F32(lv), HostStorage::F32(rv)) => HostStorage::F32(
+                lv.iter()
+                    .zip(rv.iter())
+                    .map(|(&a, &b)| operation(f64::from(a), f64::from(b)) as f32)
+                    .collect(),
+            ),
+            _ => unreachable!("cast_cow guarantees matching float storage"),
         };
         Self::from_parts(shape, storage)
     }

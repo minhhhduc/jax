@@ -1,11 +1,15 @@
 //! Reduction helpers from jax/_src/numpy/reductions.py.
 
-use super::lax_numpy::{astype, canonicalize_axis, host_array, host_shape, ravel, shape_error};
+use super::lax_numpy::{
+    astype, canonicalize_axis, host_array, host_shape, is_dynamic_tracer, ravel, reshape,
+    shape_error, value_dtype,
+};
 use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{CoreIrError, CoreIrValue};
 use crate::_src::dtypes::{self, DType};
 use crate::_src::host_array::{HostArray, HostArrayError};
 use crate::_src::host_array::{num_to_f64, row_major_strides, storage_to_nums};
+use crate::_src::lax::lax;
 
 type HostReduceFn = fn(&HostArray, Option<&[isize]>, bool) -> Result<HostArray, HostArrayError>;
 
@@ -43,6 +47,48 @@ fn validate_reduction_axes(
     Ok(())
 }
 
+fn canonical_reduction_axes(
+    shape: &[usize],
+    axis: Option<&[isize]>,
+) -> Result<Vec<usize>, CoreIrError> {
+    validate_reduction_axes(shape, axis)?;
+    match axis {
+        None => Ok((0..shape.len()).collect()),
+        Some(axes) => {
+            let mut out = Vec::with_capacity(axes.len());
+            for &ax in axes {
+                out.push(canonicalize_axis(ax, shape.len())?);
+            }
+            out.sort_unstable();
+            Ok(out)
+        }
+    }
+}
+
+fn trace_reduce(
+    x: &CoreIrValue,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+    op: fn(&CoreIrValue, &[usize]) -> Result<CoreIrValue, CoreIrError>,
+) -> Result<CoreIrValue, CoreIrError> {
+    let shape = host_shape(x)?;
+    let axes = canonical_reduction_axes(&shape, axis)?;
+    if axes.is_empty() {
+        return Ok(std::sync::Arc::clone(x));
+    }
+    let reduced = op(x, &axes)?;
+    if keepdims {
+        let keep_shape: Vec<isize> = shape
+            .iter()
+            .enumerate()
+            .map(|(dim, &size)| if axes.contains(&dim) { 1 } else { size as isize })
+            .collect();
+        reshape(&reduced, &keep_shape)
+    } else {
+        Ok(reduced)
+    }
+}
+
 fn reduce_with(
     x: &CoreIrValue,
     axis: Option<&[isize]>,
@@ -52,7 +98,11 @@ fn reduce_with(
     let input = host_array(x)?;
     validate_reduction_axes(input.shape(), axis)?;
     let array = reduce(&input, axis, keepdims).map_err(|error| shape_error(error.to_string()))?;
-    let target = canonical_dtype(array.dtype());
+    let target = if input.dtype().is_x64() {
+        array.dtype()
+    } else {
+        canonical_dtype(array.dtype())
+    };
     let array = if target != array.dtype() {
         array
             .cast(target)
@@ -68,6 +118,9 @@ pub fn sum(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
+    if is_dynamic_tracer(x) {
+        return trace_reduce(x, axis, keepdims, lax::reduce_sum);
+    }
     reduce_with(x, axis, keepdims, HostArray::sum)
 }
 
@@ -76,6 +129,9 @@ pub fn prod(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
+    if is_dynamic_tracer(x) {
+        return trace_reduce(x, axis, keepdims, lax::reduce_prod);
+    }
     reduce_with(x, axis, keepdims, HostArray::prod)
 }
 
@@ -84,6 +140,9 @@ pub fn max(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
+    if is_dynamic_tracer(x) {
+        return trace_reduce(x, axis, keepdims, lax::reduce_max);
+    }
     reduce_with(x, axis, keepdims, HostArray::max)
 }
 
@@ -92,6 +151,9 @@ pub fn min(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
+    if is_dynamic_tracer(x) {
+        return trace_reduce(x, axis, keepdims, lax::reduce_min);
+    }
     reduce_with(x, axis, keepdims, HostArray::min)
 }
 
@@ -100,6 +162,19 @@ pub fn mean(
     axis: Option<&[isize]>,
     keepdims: bool,
 ) -> Result<CoreIrValue, CoreIrError> {
+    if is_dynamic_tracer(x) {
+        let shape = host_shape(x)?;
+        let axes = canonical_reduction_axes(&shape, axis)?;
+        let count: usize = axes.iter().map(|&d| shape[d]).product();
+        let total = trace_reduce(x, axis, keepdims, lax::reduce_sum)?;
+        let dt = value_dtype(&total)?;
+        let scalar = match dt {
+            DType::Float64 => crate::_src::host_array::HostScalar::F64(1.0 / count as f64),
+            _ => crate::_src::host_array::HostScalar::F32((1.0 / count as f64) as f32),
+        };
+        let inv = super::array_creation::full(&[], scalar)?;
+        return super::ufuncs::multiply(&total, &inv);
+    }
     reduce_with(x, axis, keepdims, HostArray::mean)
 }
 
@@ -310,8 +385,8 @@ pub fn var(
     let array = host_array(x)?;
     let dtype = match array.dtype() {
         DType::Float32 | DType::Complex64 => DType::Float32,
-        DType::Float64 | DType::Complex128 => DType::Float64,
-        _ => canonical_dtype(DType::Float64),
+        DType::Float64 | DType::Complex128 | DType::Int64 | DType::Uint64 => DType::Float64,
+        _ => DType::Float32,
     };
     let output = if dtype == DType::Float32 {
         HostArray::from_vec_f32(variances.into_iter().map(|value| value as f32).collect())
@@ -614,8 +689,8 @@ pub fn nanvar(
         .collect();
     let dtype = match array.dtype() {
         DType::Float32 | DType::Complex64 => DType::Float32,
-        DType::Float64 | DType::Complex128 => DType::Float64,
-        _ => canonical_dtype(DType::Float64),
+        DType::Float64 | DType::Complex128 | DType::Int64 | DType::Uint64 => DType::Float64,
+        _ => DType::Float32,
     };
     let output = if dtype == DType::Float32 {
         HostArray::from_vec_f32(variances.into_iter().map(|v| v as f32).collect())
@@ -668,7 +743,7 @@ pub fn quantile(x: &CoreIrValue, q: f64, skip_nan: bool) -> Result<CoreIrValue, 
         ));
     }
     let out_dtype = match in_dtype {
-        DType::Float64 => DType::Float64,
+        DType::Float64 | DType::Int64 | DType::Uint64 => DType::Float64,
         _ => DType::Float32,
     };
     let make_scalar = |v: f64| -> Result<CoreIrValue, CoreIrError> {

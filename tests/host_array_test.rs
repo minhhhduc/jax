@@ -260,13 +260,16 @@ fn float_and_comparison_semantics_match_numpy() {
         .unwrap();
     assert_eq!(f64_values(&remainder), vec![-0.5]);
 
-    let ordering = HostArray::from_vec_c64(vec![Complex32::new(1.0, 0.0)])
+    let ordering = HostArray::from_vec_c64(vec![Complex32::new(1.0, 2.0), Complex32::new(1.0, 2.0)])
         .binary(
-            &HostArray::from_vec_c64(vec![Complex32::new(2.0, 0.0)]),
+            &HostArray::from_vec_c64(vec![Complex32::new(2.0, 0.0), Complex32::new(1.0, 1.0)]),
             BinOp::Less,
         )
-        .unwrap_err();
-    assert!(ordering.to_string().contains("complex"));
+        .unwrap();
+    match ordering.storage() {
+        HostStorage::Bool(values) => assert_eq!(values, &vec![true, false]),
+        other => panic!("unexpected storage {:?}", other.dtype()),
+    }
 }
 
 #[test]
