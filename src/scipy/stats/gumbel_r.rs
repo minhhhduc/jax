@@ -27,8 +27,24 @@ fn dtype_of(x: &CoreIrValue) -> Result<crate::_src::dtypes::DType, CoreIrError> 
     Ok(crate::_src::lax::eval::value_as_host_array(x)?.dtype())
 }
 
-/// `gumbel_r.logpdf`.
-pub fn logpdf(
+super::wrap_stats_ops! {
+    /// `gumbel_r.logpdf`.
+    logpdf => logpdf_core(x: X, loc: L, scale: S),
+    /// `gumbel_r.pdf`.
+    pdf => pdf_core(x: X, loc: L, scale: S),
+    /// `gumbel_r.logcdf`.
+    logcdf => logcdf_core(x: X, loc: L, scale: S),
+    /// `gumbel_r.cdf`.
+    cdf => cdf_core(x: X, loc: L, scale: S),
+    /// `gumbel_r.ppf`.
+    ppf => ppf_core(p: P, loc: L, scale: S),
+    /// `gumbel_r.sf`.
+    sf => sf_core(x: X, loc: L, scale: S),
+    /// `gumbel_r.logsf`.
+    logsf => logsf_core(x: X, loc: L, scale: S),
+}
+
+fn logpdf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -47,8 +63,7 @@ pub fn logpdf(
     jnp::where_(&ok, &log_pdf, &nan)
 }
 
-/// `gumbel_r.pdf`.
-pub fn pdf(
+fn pdf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -56,8 +71,7 @@ pub fn pdf(
     jnp::exp(&logpdf(x, loc, scale)?)
 }
 
-/// `gumbel_r.logcdf`.
-pub fn logcdf(
+fn logcdf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -74,8 +88,7 @@ pub fn logcdf(
     jnp::where_(&ok, &log_cdf, &nan)
 }
 
-/// `gumbel_r.cdf`.
-pub fn cdf(
+fn cdf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -83,8 +96,7 @@ pub fn cdf(
     jnp::exp(&logcdf(x, loc, scale)?)
 }
 
-/// `gumbel_r.ppf`.
-pub fn ppf(
+fn ppf_core(
     p: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -104,8 +116,7 @@ pub fn ppf(
     jnp::where_(&ok, &quantile, &nan)
 }
 
-/// `gumbel_r.sf`.
-pub fn sf(
+fn sf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -123,8 +134,7 @@ pub fn sf(
     jnp::where_(&ok, &surv, &nan)
 }
 
-/// `gumbel_r.logsf`.
-pub fn logsf(
+fn logsf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,

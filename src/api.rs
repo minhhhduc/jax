@@ -4,14 +4,88 @@ use std::cell::{Cell, RefCell};
 use std::collections::HashMap;
 use std::marker::PhantomData;
 use std::rc::Rc;
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use jaxlib::pjrt_client::PjrtDevice;
 use jaxlib::pjrt_executable::PjrtLoadedExecutable;
 
 use crate::_src::api::{self as core, JaxCallable};
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{
+    CoreIrError, CoreIrValue, Jaxpr, ShapedArray, SourceError, SourceErrorClass,
+};
+use crate::_src::dtypes::DType;
+use crate::_src::host_array::{HostArray, HostStorage};
+use crate::_src::numpy::lax_numpy;
 use crate::Array;
 use crate::array::or_panic;
+
+/// Concrete array reference accepted by [`device_get`] and [`block_until_ready`].
+pub trait DeviceArrayRef {
+    fn to_host_array(&self) -> Result<HostArray, CoreIrError>;
+    fn await_ready(&self) -> Result<(), CoreIrError>;
+}
+
+impl DeviceArrayRef for Array {
+    fn to_host_array(&self) -> Result<HostArray, CoreIrError> {
+        match self.as_native() {
+            Some(native) => core::device_get(native),
+            None => self.to_host(),
+        }
+    }
+
+    fn await_ready(&self) -> Result<(), CoreIrError> {
+        match self.as_native() {
+            Some(native) => core::block_until_ready(native),
+            None => self.block_until_ready(),
+        }
+    }
+}
+
+impl DeviceArrayRef for crate::_src::array::Array {
+    fn to_host_array(&self) -> Result<HostArray, CoreIrError> {
+        core::device_get(self)
+    }
+
+    fn await_ready(&self) -> Result<(), CoreIrError> {
+        core::block_until_ready(self)
+    }
+}
+
+/// Copy a [`jax::Array`](Array) or native [`_src::array::Array`](crate::_src::array::Array)
+/// back to host storage as a [`HostArray`].
+pub fn device_get<A: DeviceArrayRef + ?Sized>(array: &A) -> Result<HostArray, CoreIrError> {
+    array.to_host_array()
+}
+
+/// Block until a [`jax::Array`](Array) or native
+/// [`_src::array::Array`](crate::_src::array::Array)'s ready event completes.
+pub fn block_until_ready<A: DeviceArrayRef + ?Sized>(array: &A) -> Result<(), CoreIrError> {
+    array.await_ready()
+}
+
+/// Input shape/dtype specification accepted by [`eval_shape_array`] and [`make_jaxpr_array`].
+pub trait IntoShapedAval {
+    fn to_shaped_array(&self) -> ShapedArray;
+}
+
+impl IntoShapedAval for ShapedArray {
+    fn to_shaped_array(&self) -> ShapedArray {
+        self.clone()
+    }
+}
+
+impl IntoShapedAval for Array {
+    fn to_shaped_array(&self) -> ShapedArray {
+        self.shaped_array()
+    }
+}
+
+impl<T: IntoShapedAval + ?Sized> IntoShapedAval for &T {
+    fn to_shaped_array(&self) -> ShapedArray {
+        (**self).to_shaped_array()
+    }
+}
 
 static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -23,6 +97,26 @@ pub fn clear_caches() {
 
 thread_local! {
     static DISABLE_JIT_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static DEFAULT_DEVICE: RefCell<Option<PjrtDevice>> = const { RefCell::new(None) };
+}
+
+/// Return the thread-local default PJRT device installed by [`default_device`], if any.
+pub fn current_default_device() -> Option<PjrtDevice> {
+    DEFAULT_DEVICE.with(|cell| cell.borrow().clone())
+}
+
+/// Run `fun` with `device` installed as the thread-local default PJRT device
+/// (upstream `jax.default_device`). Pass `None` to clear an outer override.
+pub fn default_device<R>(device: impl Into<Option<PjrtDevice>>, fun: impl FnOnce() -> R) -> R {
+    struct Guard(Option<PjrtDevice>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DEFAULT_DEVICE.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = DEFAULT_DEVICE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), device.into()));
+    let _guard = Guard(prev);
+    fun()
 }
 
 /// Run a closure with JIT disabled for both public and legacy callables.
@@ -80,30 +174,342 @@ impl ArrayOutput for (Array, Array) {
     }
 }
 
-impl ArrayOutput for (Array, Array, Array, Array, Array) {
+macro_rules! tuple_array_output {
+    ($count:expr; $($idx:tt : $var:ident),+) => {
+        impl ArrayOutput for ($(tuple_array_output!(@ty $var)),+) {
+            fn into_values(self) -> Result<Vec<CoreIrValue>, CoreIrError> {
+                Ok(vec![$(self.$idx.to_core()?),+])
+            }
+
+            fn from_arrays(arrays: Vec<Array>) -> Result<Self, CoreIrError> {
+                if arrays.len() != $count {
+                    return Err(output_error($count, arrays.len()));
+                }
+                let mut it = arrays.into_iter();
+                Ok(($({ let _ = stringify!($var); it.next().expect("checked output count") }),+))
+            }
+        }
+    };
+    (@ty $var:ident) => { Array };
+}
+
+tuple_array_output!(3; 0: a, 1: b, 2: c);
+tuple_array_output!(4; 0: a, 1: b, 2: c, 3: d);
+tuple_array_output!(5; 0: a, 1: b, 2: c, 3: d, 4: e);
+tuple_array_output!(6; 0: a, 1: b, 2: c, 3: d, 4: e, 5: f);
+
+impl ArrayOutput for Vec<Array> {
     fn into_values(self) -> Result<Vec<CoreIrValue>, CoreIrError> {
-        Ok(vec![
-            self.0.to_core()?,
-            self.1.to_core()?,
-            self.2.to_core()?,
-            self.3.to_core()?,
-            self.4.to_core()?,
-        ])
+        self.iter().map(Array::to_core).collect()
     }
 
     fn from_arrays(arrays: Vec<Array>) -> Result<Self, CoreIrError> {
-        if arrays.len() != 5 {
-            return Err(output_error(5, arrays.len()));
-        }
-        let mut it = arrays.into_iter();
-        Ok((
-            it.next().unwrap(),
-            it.next().unwrap(),
-            it.next().unwrap(),
-            it.next().unwrap(),
-            it.next().unwrap(),
-        ))
+        Ok(arrays)
     }
+}
+
+/// Tree of `Array` leaves supported by `grad_tree` / `value_and_grad_tree`.
+pub trait ArrayTree: Clone {
+    fn flatten_arrays(&self, out: &mut Vec<Array>);
+    fn unflatten_arrays(
+        &self,
+        iter: &mut impl Iterator<Item = Array>,
+    ) -> Result<Self, CoreIrError>;
+}
+
+impl ArrayTree for Array {
+    fn flatten_arrays(&self, out: &mut Vec<Array>) {
+        out.push(self.clone());
+    }
+
+    fn unflatten_arrays(
+        &self,
+        iter: &mut impl Iterator<Item = Array>,
+    ) -> Result<Self, CoreIrError> {
+        iter.next().ok_or_else(|| output_error(1, 0))
+    }
+}
+
+impl<T: ArrayTree> ArrayTree for Vec<T> {
+    fn flatten_arrays(&self, out: &mut Vec<Array>) {
+        for item in self {
+            item.flatten_arrays(out);
+        }
+    }
+
+    fn unflatten_arrays(
+        &self,
+        iter: &mut impl Iterator<Item = Array>,
+    ) -> Result<Self, CoreIrError> {
+        self.iter()
+            .map(|item| item.unflatten_arrays(iter))
+            .collect()
+    }
+}
+
+impl<T: ArrayTree, const N: usize> ArrayTree for [T; N] {
+    fn flatten_arrays(&self, out: &mut Vec<Array>) {
+        for item in self {
+            item.flatten_arrays(out);
+        }
+    }
+
+    fn unflatten_arrays(
+        &self,
+        iter: &mut impl Iterator<Item = Array>,
+    ) -> Result<Self, CoreIrError> {
+        let items = self
+            .iter()
+            .map(|item| item.unflatten_arrays(iter))
+            .collect::<Result<Vec<_>, _>>()?;
+        items
+            .try_into()
+            .map_err(|_| runtime_error("array tree length mismatch"))
+    }
+}
+
+macro_rules! tuple_array_tree {
+    ($($idx:tt : $ty:ident),+) => {
+        impl<$($ty: ArrayTree),+> ArrayTree for ($($ty),+) {
+            fn flatten_arrays(&self, out: &mut Vec<Array>) {
+                $(self.$idx.flatten_arrays(out);)+
+            }
+
+            fn unflatten_arrays(
+                &self,
+                iter: &mut impl Iterator<Item = Array>,
+            ) -> Result<Self, CoreIrError> {
+                Ok(($(self.$idx.unflatten_arrays(iter)?),+))
+            }
+        }
+    };
+}
+
+tuple_array_tree!(0: T0, 1: T1);
+tuple_array_tree!(0: T0, 1: T1, 2: T2);
+tuple_array_tree!(0: T0, 1: T1, 2: T2, 3: T3);
+tuple_array_tree!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4);
+tuple_array_tree!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5);
+
+struct SliceCallable<F> {
+    fun: F,
+}
+
+impl<F, R> JaxCallable for SliceCallable<F>
+where
+    F: Fn(&[Array]) -> R,
+    R: ArrayOutput,
+{
+    fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let arrays = args
+            .iter()
+            .cloned()
+            .map(Array::from_core)
+            .collect::<Result<Vec<_>, _>>()?;
+        (self.fun)(&arrays).into_values()
+    }
+}
+
+fn arrays_to_core(arrays: &[&Array]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    arrays.iter().map(|a| a.to_core()).collect()
+}
+
+fn core_to_arrays(values: Vec<CoreIrValue>) -> Result<Vec<Array>, CoreIrError> {
+    values.into_iter().map(Array::from_core).collect()
+}
+
+/// Forward-mode JVP for `Array`-facing callables, delegating to [`core::jvp`].
+pub fn jvp_array<F, R>(
+    fun: F,
+    primals: &[&Array],
+    tangents: &[&Array],
+) -> Result<(R, R), CoreIrError>
+where
+    F: Fn(&[Array]) -> R,
+    R: ArrayOutput,
+{
+    let (out_primals, out_tangents) = core::jvp(
+        SliceCallable { fun },
+        &arrays_to_core(primals)?,
+        &arrays_to_core(tangents)?,
+    )?;
+    Ok((
+        R::from_arrays(core_to_arrays(out_primals)?)?,
+        R::from_arrays(core_to_arrays(out_tangents)?)?,
+    ))
+}
+
+/// Reverse-mode VJP for `Array`-facing callables, delegating to [`core::vjp`].
+#[allow(clippy::type_complexity)]
+pub fn vjp_array<F, R>(
+    fun: F,
+    primals: &[&Array],
+) -> Result<(R, Box<dyn Fn(&[&Array]) -> Result<Vec<Array>, CoreIrError>>), CoreIrError>
+where
+    F: Fn(&[Array]) -> R,
+    R: ArrayOutput,
+{
+    let (out_primals, pullback) = core::vjp(SliceCallable { fun }, &arrays_to_core(primals)?)?;
+    let primals_out = R::from_arrays(core_to_arrays(out_primals)?)?;
+    let vjp_fn = Box::new(move |cotangents: &[&Array]| {
+        core_to_arrays(pullback.call(&arrays_to_core(cotangents)?)?)
+    });
+    Ok((primals_out, vjp_fn))
+}
+
+/// Compute output [`ShapedArray`] specs for an `Array`-facing callable without execution.
+pub fn eval_shape_array<F, R, A>(fun: F, inputs: &[A]) -> Result<Vec<ShapedArray>, CoreIrError>
+where
+    F: FnOnce(&[Array]) -> R,
+    R: ArrayOutput,
+    A: IntoShapedAval,
+{
+    let avals: Vec<_> = inputs.iter().map(IntoShapedAval::to_shaped_array).collect();
+    core::eval_shape(
+        |args| fun(&core_to_arrays(args.to_vec())?).into_values(),
+        &avals,
+    )
+}
+
+/// Trace an `Array`-facing callable into a [`Jaxpr`].
+pub fn make_jaxpr_array<F, R, A>(fun: F, inputs: &[A]) -> Result<Jaxpr, CoreIrError>
+where
+    F: FnOnce(&[Array]) -> R,
+    R: ArrayOutput,
+    A: IntoShapedAval,
+{
+    let avals: Vec<_> = inputs.iter().map(IntoShapedAval::to_shaped_array).collect();
+    core::make_jaxpr(
+        |args| fun(&core_to_arrays(args.to_vec())?).into_values(),
+        &avals,
+    )
+}
+
+struct TreeCallable<F, P> {
+    fun: Rc<F>,
+    template: P,
+}
+
+impl<P: ArrayTree, F: Fn(&P) -> Array> JaxCallable for TreeCallable<F, P> {
+    fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let arrays = args
+            .iter()
+            .cloned()
+            .map(Array::from_core)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut iter = arrays.into_iter();
+        let params = self.template.unflatten_arrays(&mut iter)?;
+        if iter.next().is_some() {
+            return Err(runtime_error("unexpected extra leaves in array tree"));
+        }
+        (self.fun)(&params).into_values()
+    }
+}
+
+/// Differentiate a scalar-output function taking `&[Array]` with respect to `options.argnums` in one AD pass.
+pub fn grad_many<'a, F>(fun: F, options: core::GradOptions) -> Box<dyn Fn(&[&Array]) -> Vec<Array> + 'a>
+where
+    F: Fn(&[Array]) -> Array + 'a,
+{
+    let transformed = core::grad_with_options(SliceCallable { fun }, options);
+    Box::new(move |args: &[&Array]| or_panic(call_values(&transformed, args)))
+}
+
+/// Return `(value, grads)` for a scalar-output function taking `&[Array]` in one AD pass.
+pub fn value_and_grad_many<'a, F>(
+    fun: F,
+    options: core::GradOptions,
+) -> Box<dyn Fn(&[&Array]) -> (Array, Vec<Array>) + 'a>
+where
+    F: Fn(&[Array]) -> Array + 'a,
+{
+    let transformed = core::value_and_grad_with_options(SliceCallable { fun }, options);
+    Box::new(move |args: &[&Array]| {
+        or_panic((|| {
+            let values = args
+                .iter()
+                .map(|arg| arg.to_core())
+                .collect::<Result<Vec<_>, _>>()?;
+            let (value, grads) = transformed.call(&values)?;
+            let value = Array::from_core(value)?;
+            let grads = grads
+                .into_iter()
+                .map(Array::from_core)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((value, grads))
+        })())
+    })
+}
+
+/// Differentiate a scalar-output function with respect to every leaf of an `ArrayTree` in one AD pass.
+pub fn grad_tree<'a, P, F>(fun: F) -> Box<dyn Fn(&P) -> P + 'a>
+where
+    P: ArrayTree + 'a,
+    F: Fn(&P) -> Array + 'a,
+{
+    let fun = Rc::new(fun);
+    Box::new(move |params: &P| {
+        or_panic((|| {
+            let mut leaves = Vec::new();
+            params.flatten_arrays(&mut leaves);
+            let options = core::GradOptions::new().with_argnums((0..leaves.len()).collect::<Vec<_>>());
+            let values = leaves
+                .iter()
+                .map(Array::to_core)
+                .collect::<Result<Vec<_>, _>>()?;
+            let callable = TreeCallable {
+                fun: Rc::clone(&fun),
+                template: params.clone(),
+            };
+            let grads = core::grad_with_options(callable, options)
+                .call(&values)?
+                .into_iter()
+                .map(Array::from_core)
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut iter = grads.into_iter();
+            let result = params.unflatten_arrays(&mut iter)?;
+            if iter.next().is_some() {
+                return Err(runtime_error("unexpected extra gradient leaves in array tree"));
+            }
+            Ok(result)
+        })())
+    })
+}
+
+/// Return `(value, grad_tree)` for a scalar-output function over any `ArrayTree` in one AD pass.
+pub fn value_and_grad_tree<'a, P, F>(fun: F) -> Box<dyn Fn(&P) -> (Array, P) + 'a>
+where
+    P: ArrayTree + 'a,
+    F: Fn(&P) -> Array + 'a,
+{
+    let fun = Rc::new(fun);
+    Box::new(move |params: &P| {
+        or_panic((|| {
+            let mut leaves = Vec::new();
+            params.flatten_arrays(&mut leaves);
+            let options = core::GradOptions::new().with_argnums((0..leaves.len()).collect::<Vec<_>>());
+            let values = leaves
+                .iter()
+                .map(Array::to_core)
+                .collect::<Result<Vec<_>, _>>()?;
+            let callable = TreeCallable {
+                fun: Rc::clone(&fun),
+                template: params.clone(),
+            };
+            let (value, grads) = core::value_and_grad_with_options(callable, options).call(&values)?;
+            let value = Array::from_core(value)?;
+            let grads = grads
+                .into_iter()
+                .map(Array::from_core)
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut iter = grads.into_iter();
+            let grad_tree = params.unflatten_arrays(&mut iter)?;
+            if iter.next().is_some() {
+                return Err(runtime_error("unexpected extra gradient leaves in array tree"));
+            }
+            Ok((value, grad_tree))
+        })())
+    })
 }
 
 struct Adapter<F, Signature> {
@@ -189,7 +595,7 @@ fn call_jit<C: JaxCallable>(
             break;
         }
     }
-    let device = match selected_device {
+    let device = match selected_device.or_else(current_default_device) {
         Some(device) => device,
         None => core::default_cpu_backend()
             .map_err(|err| runtime_error(format!("default PJRT CPU backend unavailable: {err}")))?
@@ -584,6 +990,305 @@ natural_arity!(4; a, b, c, d);
 natural_arity!(5; a, b, c, d, e);
 natural_arity!(6; a, b, c, d, e, f);
 
+/// Wrapper pairing a single function returning `(primal_out, vjp_fn)` with
+/// `grad` / `value_and_grad` via [`core::custom_vjp`] (upstream `jax.custom_gradient`).
+pub struct CustomGradient<F> {
+    fun: F,
+}
+
+/// Construct a [`CustomGradient`] wrapper (upstream `jax.custom_gradient`).
+pub fn custom_gradient<F>(fun: F) -> CustomGradient<F> {
+    CustomGradient { fun }
+}
+
+impl<F> CustomGradient<F> {
+    /// Invoke the primal output of the wrapped function, discarding its VJP pullback.
+    pub fn call<Args, Out, Vjp>(&self, args: Args) -> Out
+    where
+        F: Fn(Args) -> (Out, Vjp),
+    {
+        (self.fun)(args).0
+    }
+
+    /// Invoke the wrapped function returning `(primal_out, vjp_fn)`.
+    pub fn call_with_vjp<Args, Out, Vjp>(&self, args: Args) -> (Out, Vjp)
+    where
+        F: Fn(Args) -> (Out, Vjp),
+    {
+        (self.fun)(args)
+    }
+}
+
+impl<F, Vjp> JaxCallable for CustomGradient<F>
+where
+    F: Fn(&[CoreIrValue]) -> (Vec<CoreIrValue>, Vjp),
+    Vjp: FnOnce(&[CoreIrValue]) -> Vec<CoreIrValue>,
+{
+    fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok((self.fun)(args).0)
+    }
+
+    fn custom_vjp_value_and_grad(
+        &self,
+        args: &[CoreIrValue],
+        options: &core::GradOptions,
+    ) -> Option<Result<(CoreIrValue, Vec<CoreIrValue>, Vec<CoreIrValue>), CoreIrError>> {
+        let cv = core::custom_vjp(|xs: &[CoreIrValue]| Ok((self.fun)(xs).0)).defvjp(
+            |xs: &[CoreIrValue]| (self.fun)(xs),
+            |vjp: Vjp, cts: &[CoreIrValue]| vjp(cts),
+        );
+        cv.custom_vjp_value_and_grad(args, options)
+    }
+}
+
+fn custom_gradient_array_vjp<'a, F, Vjp>(
+    fun: F,
+) -> core::CustomVjp<
+    impl Fn(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> + 'a,
+    impl Fn(&[CoreIrValue]) -> (Vec<CoreIrValue>, Vjp) + 'a,
+    impl Fn(Vjp, &[CoreIrValue]) -> Vec<CoreIrValue> + 'a,
+>
+where
+    F: Fn(&Array) -> (Array, Vjp) + 'a,
+    Vjp: FnOnce(&Array) -> Array + 'a,
+{
+    let fun = Rc::new(fun);
+    let fun_primal = Rc::clone(&fun);
+    core::custom_vjp(move |args: &[CoreIrValue]| {
+        if args.len() != 1 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("expected 1 array argument, got {}", args.len()),
+            )));
+        }
+        let x = Array::from_core(args[0].clone())?;
+        (fun_primal)(&x).0.into_values()
+    })
+    .defvjp(
+        move |args: &[CoreIrValue]| {
+            let x = or_panic(Array::from_core(args[0].clone()));
+            let (y, vjp) = (fun)(&x);
+            (or_panic(y.into_values()), vjp)
+        },
+        |vjp: Vjp, cts: &[CoreIrValue]| {
+            let g = or_panic(Array::from_core(cts[0].clone()));
+            or_panic(vjp(&g).into_values())
+        },
+    )
+}
+
+impl<'a, F, Vjp> GradTransform<'a, fn(&Array) -> Array> for CustomGradient<F>
+where
+    F: Fn(&Array) -> (Array, Vjp) + 'a,
+    Vjp: FnOnce(&Array) -> Array + 'a,
+{
+    type Output = Box<dyn Fn(&Array) -> Array + 'a>;
+
+    fn transform(self, options: core::GradOptions) -> Self::Output {
+        let transformed = core::grad_with_options(custom_gradient_array_vjp(self.fun), options);
+        Box::new(move |x: &Array| {
+            or_panic(Array::from_arrays(or_panic(call_values(&transformed, &[x]))))
+        })
+    }
+}
+
+impl<'a, F, Vjp> ValueAndGradTransform<'a, fn(&Array) -> Array> for CustomGradient<F>
+where
+    F: Fn(&Array) -> (Array, Vjp) + 'a,
+    Vjp: FnOnce(&Array) -> Array + 'a,
+{
+    type Output = Box<dyn Fn(&Array) -> (Array, Array) + 'a>;
+
+    fn transform(self, options: core::GradOptions) -> Self::Output {
+        let transformed =
+            core::value_and_grad_with_options(custom_gradient_array_vjp(self.fun), options);
+        Box::new(move |x: &Array| {
+            or_panic(<(Array, Array)>::from_arrays(or_panic(call_values(
+                &transformed,
+                &[x],
+            ))))
+        })
+    }
+}
+
+struct RcUnaryCallable<F>(Rc<F>);
+
+impl<F: Fn(&Array) -> Array> JaxCallable for RcUnaryCallable<F> {
+    fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        if args.len() != 1 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("expected 1 array argument, got {}", args.len()),
+            )));
+        }
+        let x = Array::from_core(args[0].clone())?;
+        (self.0)(&x).into_values()
+    }
+}
+
+fn basis_array(
+    shape: &[usize],
+    dtype: DType,
+    index: Option<usize>,
+) -> Result<CoreIrValue, CoreIrError> {
+    let size: usize = shape.iter().product();
+    let storage = match dtype {
+        DType::Float64 => {
+            let mut data = vec![0.0_f64; size];
+            if let Some(i) = index {
+                data[i] = 1.0;
+            }
+            HostStorage::F64(data)
+        }
+        DType::Float32 => {
+            let mut data = vec![0.0_f32; size];
+            if let Some(i) = index {
+                data[i] = 1.0;
+            }
+            HostStorage::F32(data)
+        }
+        DType::Complex64 => {
+            let mut data = vec![num_complex::Complex32::new(0.0, 0.0); size];
+            if let Some(i) = index {
+                data[i] = num_complex::Complex32::new(1.0, 0.0);
+            }
+            HostStorage::C64(data)
+        }
+        DType::Complex128 => {
+            let mut data = vec![num_complex::Complex64::new(0.0, 0.0); size];
+            if let Some(i) = index {
+                data[i] = num_complex::Complex64::new(1.0, 0.0);
+            }
+            HostStorage::C128(data)
+        }
+        other => {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("jacobian requires floating or complex dtype, got {other}"),
+            )));
+        }
+    };
+    Ok(Arc::new(
+        HostArray::from_storage(shape.to_vec(), storage)
+            .map_err(|e| runtime_error(e.to_string()))?,
+    ) as CoreIrValue)
+}
+
+/// Jacobian of `fun` evaluated via reverse-mode AD (`core::vjp`), returning an
+/// `Array` with shape `[...out_shape, ...in_shape]`.
+pub fn jacrev<'a, F>(fun: F) -> Box<dyn Fn(&Array) -> Array + 'a>
+where
+    F: Fn(&Array) -> Array + 'a,
+{
+    let fun = Rc::new(fun);
+    Box::new(move |x: &Array| {
+        or_panic((|| {
+            let x_val = x.to_core()?;
+            let in_shape = x.shape().to_vec();
+            let (out_primals, pullback) = core::vjp(RcUnaryCallable(Rc::clone(&fun)), &[x_val])?;
+            let y = Array::from_core(
+                out_primals
+                    .into_iter()
+                    .next()
+                    .ok_or_else(|| output_error(1, 0))?,
+            )?;
+            let out_shape = y.shape().to_vec();
+            let out_dtype = y.dtype();
+            let out_size = y.size();
+            let jac_shape: Vec<usize> = out_shape.iter().chain(&in_shape).copied().collect();
+            if out_size == 0 {
+                return Array::from_core(basis_array(&jac_shape, x.dtype(), None)?);
+            }
+            if out_shape.is_empty() {
+                let one = basis_array(&[], out_dtype, Some(0))?;
+                let mut grads = pullback.call1(&one)?;
+                return Array::from_core(grads.pop().ok_or_else(|| output_error(1, 0))?);
+            }
+            let mut rows = Vec::with_capacity(out_size);
+            for i in 0..out_size {
+                let ct = basis_array(&out_shape, out_dtype, Some(i))?;
+                let mut grads = pullback.call1(&ct)?;
+                rows.push(grads.pop().ok_or_else(|| output_error(1, 0))?);
+            }
+            let stacked = lax_numpy::stack(&rows, 0)?;
+            let jac_isize: Vec<isize> = jac_shape.iter().map(|&d| d as isize).collect();
+            Array::from_core(lax_numpy::reshape(&stacked, &jac_isize)?)
+        })())
+    })
+}
+
+/// Jacobian of `fun` evaluated via forward-mode AD (`core::jvp`), returning an
+/// `Array` with shape `[...out_shape, ...in_shape]`.
+pub fn jacfwd<'a, F>(fun: F) -> Box<dyn Fn(&Array) -> Array + 'a>
+where
+    F: Fn(&Array) -> Array + 'a,
+{
+    let fun = Rc::new(fun);
+    Box::new(move |x: &Array| {
+        or_panic((|| {
+            let x_val = x.to_core()?;
+            let in_shape = x.shape().to_vec();
+            let in_dtype = x.dtype();
+            let in_size = x.size();
+            if in_size == 0 {
+                let y = fun(x);
+                let jac_shape: Vec<usize> = y.shape().iter().chain(&in_shape).copied().collect();
+                return Array::from_core(basis_array(&jac_shape, y.dtype(), None)?);
+            }
+            if in_shape.is_empty() {
+                let one = basis_array(&[], in_dtype, Some(0))?;
+                let (_, mut tangents) =
+                    core::jvp(RcUnaryCallable(Rc::clone(&fun)), &[x_val], &[one])?;
+                return Array::from_core(tangents.pop().ok_or_else(|| output_error(1, 0))?);
+            }
+            let mut cols = Vec::with_capacity(in_size);
+            let mut out_shape = Vec::new();
+            for j in 0..in_size {
+                let tangent = basis_array(&in_shape, in_dtype, Some(j))?;
+                let (primals_out, mut tangents_out) = core::jvp(
+                    RcUnaryCallable(Rc::clone(&fun)),
+                    std::slice::from_ref(&x_val),
+                    &[tangent],
+                )?;
+                if j == 0 {
+                    let y = Array::from_core(
+                        primals_out
+                            .into_iter()
+                            .next()
+                            .ok_or_else(|| output_error(1, 0))?,
+                    )?;
+                    out_shape = y.shape().to_vec();
+                }
+                cols.push(tangents_out.pop().ok_or_else(|| output_error(1, 0))?);
+            }
+            let stacked = lax_numpy::stack(&cols, -1)?;
+            let jac_isize: Vec<isize> = out_shape
+                .iter()
+                .chain(&in_shape)
+                .map(|&d| d as isize)
+                .collect();
+            Array::from_core(lax_numpy::reshape(&stacked, &jac_isize)?)
+        })())
+    })
+}
+
+/// Alias of [`jacrev`] matching `jax.jacobian`.
+pub fn jacobian<'a, F>(fun: F) -> Box<dyn Fn(&Array) -> Array + 'a>
+where
+    F: Fn(&Array) -> Array + 'a,
+{
+    jacrev(fun)
+}
+
+/// Hessian of `fun` via forward-over-reverse AD (`jacfwd(jacrev(fun))`).
+pub fn hessian<'a, F>(fun: F) -> Box<dyn Fn(&Array) -> Array + 'a>
+where
+    F: Fn(&Array) -> Array + 'a,
+{
+    let rev = jacrev(fun);
+    jacfwd(move |x| rev(x))
+}
+
 #[cfg(test)]
 mod tests {
     use super::normalize_reductions;
@@ -779,5 +1484,262 @@ mod tests {
             to_f32(&vmap(row_rev).call1(&mat).unwrap()),
             vec![2.0, 5.0, 1.0, 4.0, 3.0, 9.0]
         );
+    }
+
+    #[test]
+    fn jacobian_and_hessian_array_api() {
+        use crate::numpy as jnp;
+        use crate::{hessian, jacfwd, jacobian, jacrev};
+
+        let close = |actual: &[f32], expected: &[f32], tol: f32| {
+            assert_eq!(actual.len(), expected.len());
+            for (i, (&a, &e)) in actual.iter().zip(expected).enumerate() {
+                assert!((a - e).abs() <= tol, "idx {i}: actual={a} expected={e}");
+            }
+        };
+
+        // Vector -> Vector: f(x) = [x0^2 + x0*x1, 3*x0 + x1^2]
+        // J(x) = [[2*x0 + x1, x0], [3, 2*x1]]; at x = [2, 5]: [[9, 2], [3, 10]]
+        let f = |x: &crate::Array| {
+            let w = jnp::array([[2.0_f32, 0.0], [0.0, 1.0]]);
+            let lin = jnp::matmul(&w, x);
+            jnp::add(&jnp::multiply(x, x), &lin)
+        };
+        let x = jnp::array([2.0_f32, 5.0]);
+        // f(x) = [x0^2 + 2*x0, x1^2 + x1] => J = [[2*x0 + 2, 0], [0, 2*x1 + 1]] = [[6, 0], [0, 11]]
+        let jr = jacrev(f)(&x);
+        let jf = jacfwd(f)(&x);
+        let jb = jacobian(f)(&x);
+        assert_eq!(jr.shape(), &[2, 2]);
+        assert_eq!(jf.shape(), &[2, 2]);
+        assert_eq!(jb.shape(), &[2, 2]);
+        close(&jr.as_f32_vec().unwrap(), &[6.0, 0.0, 0.0, 11.0], 1e-4);
+        close(&jf.as_f32_vec().unwrap(), &[6.0, 0.0, 0.0, 11.0], 1e-4);
+        close(&jb.as_f32_vec().unwrap(), &[6.0, 0.0, 0.0, 11.0], 1e-4);
+
+        // Non-diagonal vector -> vector: f(x) = A @ (x * x)
+        let a_mat = jnp::array([[1.0_f32, 2.0], [3.0, 4.0], [5.0, 6.0]]);
+        let g = move |x: &crate::Array| jnp::matmul(&a_mat, &jnp::multiply(x, x));
+        // J[i, j] = A[i, j] * 2 * x[j]; at x = [2, 3]: [[4, 12], [12, 24], [20, 36]]
+        let xv = jnp::array([2.0_f32, 3.0]);
+        let g_jr = jacrev(&g)(&xv);
+        let g_jf = jacfwd(&g)(&xv);
+        assert_eq!(g_jr.shape(), &[3, 2]);
+        assert_eq!(g_jf.shape(), &[3, 2]);
+        let expected_g = [4.0, 12.0, 12.0, 24.0, 20.0, 36.0];
+        close(&g_jr.as_f32_vec().unwrap(), &expected_g, 1e-4);
+        close(&g_jf.as_f32_vec().unwrap(), &expected_g, 1e-4);
+
+        // Scalar -> Scalar: f(x) = x^3 => f'(3) = 27, f''(3) = 18
+        let cube = |x: &crate::Array| jnp::multiply(&jnp::multiply(x, x), x);
+        let s = jnp::array(3.0_f32);
+        assert_eq!(jacrev(cube)(&s).shape(), &[] as &[usize]);
+        close(&jacrev(cube)(&s).as_f32_vec().unwrap(), &[27.0], 1e-4);
+        close(&jacfwd(cube)(&s).as_f32_vec().unwrap(), &[27.0], 1e-4);
+        assert_eq!(hessian(cube)(&s).shape(), &[] as &[usize]);
+        close(&hessian(cube)(&s).as_f32_vec().unwrap(), &[18.0], 1e-4);
+
+        // Hessian of non-diagonal quadratic: f(x) = x^T Q x with Q = [[2, 1], [1, 3]]
+        // H = Q + Q^T = [[4, 2], [2, 6]]
+        let q = jnp::array([[2.0_f32, 1.0], [1.0, 3.0]]);
+        let quad = move |x: &crate::Array| jnp::dot(x, &jnp::matmul(&q, x));
+        let h = hessian(quad)(&jnp::array([1.0_f32, -2.0]));
+        assert_eq!(h.shape(), &[2, 2]);
+        close(&h.as_f32_vec().unwrap(), &[4.0, 2.0, 2.0, 6.0], 1e-4);
+    }
+
+    #[test]
+    fn scipy_array_wrappers_smoke() {
+        use crate::numpy as jnp;
+        use crate::scipy::{fft, integrate, linalg, ndimage, signal};
+
+        let v = jnp::array([1.0_f32, 2.0, 3.0, 4.0]);
+        let d = fft::dct(&v, 2, None, -1, Some("ortho"));
+        let r = fft::idct(&d, 2, None, -1, Some("ortho"));
+        assert_eq!(r.shape(), &[4]);
+        let ds = fft::dst(&v, 2, None, -1, Some("ortho"));
+        let rs = fft::idst(&ds, 2, None, -1, Some("ortho"));
+        assert_eq!(rs.shape(), &[4]);
+
+        let m2 = jnp::array([[1.0_f32, 2.0], [3.0, 4.0]]);
+        assert_eq!(fft::idctn(&fft::dctn(&m2, 2, None, None, Some("ortho")), 2, None, None, Some("ortho")).shape(), &[2, 2]);
+        assert_eq!(fft::idstn(&fft::dstn(&m2, 2, None, None, Some("ortho")), 2, None, None, Some("ortho")).shape(), &[2, 2]);
+
+        let k = jnp::array([1.0_f32, 2.0]);
+        assert_eq!(signal::convolve(&v, &k, "same").shape(), &[4]);
+        assert_eq!(signal::correlate(&v, &k, "same").shape(), &[4]);
+
+        let trap1 = integrate::trapezoid(&v, None, 1.0, -1);
+        assert_eq!(trap1.shape(), &[] as &[usize]);
+        let xs = jnp::array([0.0_f32, 1.0, 2.0, 3.0]);
+        let trap2 = integrate::trapezoid(&v, Some(&xs), 1.0, -1);
+        assert_eq!(trap2.shape(), &[] as &[usize]);
+
+        let tri = jnp::array([[2.0_f32, 0.0], [1.0, 4.0]]);
+        let rhs = jnp::array([4.0_f32, 10.0]);
+        assert_eq!(linalg::solve_triangular(&tri, &rhs, true, false, false).shape(), &[2]);
+
+        let spd = jnp::array([[4.0_f32, 1.0], [1.0, 3.0]]);
+        let (p, l, u) = linalg::lu(&spd);
+        assert_eq!((p.shape(), l.shape(), u.shape()), (&[2, 2][..], &[2, 2][..], &[2, 2][..]));
+        let (pl, u2) = linalg::lu_permute_l(&spd);
+        assert_eq!((pl.shape(), u2.shape()), (&[2, 2][..], &[2, 2][..]));
+        let (q, r_qr) = linalg::qr(&spd, "full", false);
+        assert_eq!((q.unwrap().shape(), r_qr.shape()), (&[2, 2][..], &[2, 2][..]));
+        let (w, vecs) = linalg::eigh(&spd, None, true, false);
+        assert_eq!((w.shape(), vecs.unwrap().shape()), (&[2][..], &[2, 2][..]));
+        let (su, ss, svh) = linalg::svd(&spd, true, true);
+        assert_eq!((su.unwrap().shape(), ss.shape(), svh.unwrap().shape()), (&[2, 2][..], &[2][..], &[2, 2][..]));
+
+        let coords = jnp::array([0.5_f32, 1.5]);
+        assert_eq!(ndimage::map_coordinates(&v, &coords, 1, "nearest", 0.0).shape(), &[2]);
+        let cy = jnp::array([0.0_f32, 1.0]);
+        let cx = jnp::array([0.0_f32, 1.0]);
+        assert_eq!(ndimage::map_coordinates_nd(&m2, &[cy, cx], 1, "nearest", 0.0).shape(), &[2]);
+    }
+
+    #[test]
+    fn device_get_block_until_ready_and_array_trace_ad_helpers() {
+        use crate::_src::array::Array as NativeArray;
+        use crate::_src::dtypes::DType;
+        use crate::_src::host_array::{HostArray, HostStorage};
+        use crate::numpy as jnp;
+        use crate::{
+            Array, block_until_ready, device_get, eval_shape_array, jvp_array, make_jaxpr_array,
+            vjp_array,
+        };
+
+        // 1. Both `&jax::Array` and `&jax::_src::array::Array` work with identical return types.
+        let host = HostArray::from_vec_f32(vec![1.0, 2.0, 3.0]);
+        let pub_arr = Array::from_host(host.clone());
+        let native_arr = NativeArray::from_host(host);
+        block_until_ready(&pub_arr).unwrap();
+        block_until_ready(&native_arr).unwrap();
+        assert_eq!(
+            device_get(&pub_arr).unwrap().storage(),
+            &HostStorage::F32(vec![1.0, 2.0, 3.0])
+        );
+        assert_eq!(
+            device_get(&native_arr).unwrap().storage(),
+            &HostStorage::F32(vec![1.0, 2.0, 3.0])
+        );
+        let f_pub: fn(&Array) -> Result<HostArray, crate::_src::core::CoreIrError> = device_get;
+        let f_nat: fn(&NativeArray) -> Result<HostArray, crate::_src::core::CoreIrError> =
+            device_get;
+        assert_eq!(f_pub(&pub_arr).unwrap().shape(), f_nat(&native_arr).unwrap().shape());
+
+        // 2. jvp_array: f(x) = x^2 at x=[2, 3], t=[1, 4] => y=[4, 9], dy=[4, 24]
+        let x = jnp::array([2.0_f32, 3.0]);
+        let t = jnp::array([1.0_f32, 4.0]);
+        let (y, dy): (Array, Array) = jvp_array(|xs| &xs[0] * &xs[0], &[&x], &[&t]).unwrap();
+        assert_eq!(y.as_f32_vec().unwrap(), vec![4.0, 9.0]);
+        assert_eq!(dy.as_f32_vec().unwrap(), vec![4.0, 24.0]);
+
+        // 3. vjp_array: f(x, y) = x * y + x at x=[2, 3], y=[4, 5], ct=[1, 1] => dx=[5, 6], dy=[2, 3]
+        let y_in = jnp::array([4.0_f32, 5.0]);
+        let (out, vjp_fn): (Array, _) =
+            vjp_array(|xs| &xs[0] * &xs[1] + &xs[0], &[&x, &y_in]).unwrap();
+        assert_eq!(out.as_f32_vec().unwrap(), vec![10.0, 18.0]);
+        let ct = jnp::array([1.0_f32, 1.0]);
+        let grads = vjp_fn(&[&ct]).unwrap();
+        assert_eq!(grads.len(), 2);
+        assert_eq!(grads[0].as_f32_vec().unwrap(), vec![5.0, 6.0]);
+        assert_eq!(grads[1].as_f32_vec().unwrap(), vec![2.0, 3.0]);
+
+        // 4. eval_shape_array & make_jaxpr_array accept both `&Array` and `ShapedArray`.
+        let a = jnp::array([[1.0_f32, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+        let b = jnp::array([[1.0_f32, 2.0], [3.0, 4.0], [5.0, 6.0]]);
+        let shapes = eval_shape_array(|xs| jnp::matmul(&xs[0], &xs[1]), &[&a, &b]).unwrap();
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].dtype(), DType::Float32);
+        assert_eq!(shapes[0].shape().len(), 2);
+
+        let jaxpr = make_jaxpr_array(
+            |xs| {
+                // Traced Array returns ConcretizationTypeError instead of panicking via Deref.
+                assert!(device_get(&xs[0]).is_err());
+                assert!(block_until_ready(&xs[0]).is_err());
+                &xs[0] + &xs[1]
+            },
+            &[x.shaped_array(), y_in.shaped_array()],
+        )
+        .unwrap();
+        assert_eq!(jaxpr.eqns().read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shard_map_default_device_and_custom_gradient_top_level() {
+        use crate::numpy as jnp;
+        use crate::{
+            Array, ShardMapOptions, current_default_device, custom_gradient, default_device, grad,
+            shard_map, value_and_grad,
+        };
+
+        // 1. Top-level jax::shard_map re-export
+        let sm = shard_map(|x: &Array| x * 2.0f32, ShardMapOptions::default());
+        let x = jnp::array([1.0f32, 2.0, 3.0]);
+        assert_eq!(sm.apply(&x).as_f32_vec().unwrap(), vec![2.0, 4.0, 6.0]);
+
+        // 2. jax::default_device thread-local scope
+        assert!(current_default_device().is_none());
+        let inner = default_device(None, || {
+            assert!(current_default_device().is_none());
+            42
+        });
+        assert_eq!(inner, 42);
+        if let Ok(backend) = crate::default_cpu_backend() {
+            if let Ok(devs) = crate::local_devices(&backend) {
+                if let Some(dev) = devs.into_iter().next() {
+                    let expected_ptr = dev.as_ptr();
+                    default_device(dev, || {
+                        assert_eq!(
+                            current_default_device().expect("installed default device").as_ptr(),
+                            expected_ptr
+                        );
+                        default_device(None, || {
+                            assert!(current_default_device().is_none());
+                        });
+                        assert_eq!(
+                            current_default_device().expect("restored default device").as_ptr(),
+                            expected_ptr
+                        );
+                    });
+                    assert!(current_default_device().is_none());
+                }
+            }
+        }
+
+        // 3. jax::custom_gradient with Array-facing grad & value_and_grad
+        let f = custom_gradient(|a: &Array| {
+            let y = a * a;
+            let saved = a.clone();
+            (y, move |g: &Array| g * (&saved * 10.0f32))
+        });
+        let s = jnp::array(3.0f32);
+        assert_eq!(f.call(&s).as_f32_vec().unwrap(), vec![9.0]);
+        let g = grad(f)(&s);
+        assert_eq!(g.as_f32_vec().unwrap(), vec![30.0]);
+
+        let f2 = custom_gradient(|a: &Array| {
+            let y = a + 5.0f32;
+            (y, |g: &Array| g * 7.0f32)
+        });
+        let (val, gr) = value_and_grad(f2)(&s);
+        assert_eq!(val.as_f32_vec().unwrap(), vec![8.0]);
+        assert_eq!(gr.as_f32_vec().unwrap(), vec![7.0]);
+
+        // 4. jax::custom_gradient with CoreIrValue-facing grad
+        let f_core = custom_gradient(|args: &[crate::_src::core::CoreIrValue]| {
+            let y = crate::_src::lax::lax::mul(&args[0], &args[0]).unwrap();
+            let saved = args[0].clone();
+            (vec![y], move |cts: &[crate::_src::core::CoreIrValue]| {
+                let scale = jnp::array(5.0f32).to_core().unwrap();
+                let prod = crate::_src::lax::lax::mul(&saved, &scale).unwrap();
+                vec![crate::_src::lax::lax::mul(&cts[0], &prod).unwrap()]
+            })
+        });
+        let sc = s.to_core().unwrap();
+        let gc = grad(f_core).call1(&sc).unwrap();
+        assert_eq!(Array::from_core(gc).unwrap().as_f32_vec().unwrap(), vec![15.0]);
     }
 }

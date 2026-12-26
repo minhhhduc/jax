@@ -23,11 +23,21 @@ fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, C
     jnp::astype(&scalar(value)?, dtype)
 }
 
-/// `poisson.logpmf`.
-///
-/// The source's integrality test uses `round(x) != x`; here `floor(x) == x`
-/// is the equivalent support predicate for the same values.
-pub fn logpmf(
+super::wrap_stats_ops! {
+    /// `poisson.logpmf`.
+    ///
+    /// The source's integrality test uses `round(x) != x`; here `floor(x) == x`
+    /// is the equivalent support predicate for the same values.
+    logpmf => logpmf_core(k: K, mu: M, loc: L),
+    /// `poisson.pmf`.
+    pmf => pmf_core(k: K, mu: M, loc: L),
+    /// `poisson.cdf`.
+    cdf => cdf_core(k: K, mu: M, loc: L),
+    /// `poisson.entropy`, with the source's small/medium/large regimes.
+    entropy => entropy_core(mu: M, loc: L),
+}
+
+fn logpmf_core(
     k: &CoreIrValue,
     mu: &CoreIrValue,
     loc: &CoreIrValue,
@@ -53,8 +63,7 @@ pub fn logpmf(
     jnp::where_(&in_support, &log_probs, &neg_inf)
 }
 
-/// `poisson.pmf`.
-pub fn pmf(
+fn pmf_core(
     k: &CoreIrValue,
     mu: &CoreIrValue,
     loc: &CoreIrValue,
@@ -62,8 +71,7 @@ pub fn pmf(
     jnp::exp(&logpmf(k, mu, loc)?)
 }
 
-/// `poisson.cdf`.
-pub fn cdf(
+fn cdf_core(
     k: &CoreIrValue,
     mu: &CoreIrValue,
     loc: &CoreIrValue,
@@ -97,8 +105,7 @@ fn entropy_sum(
     crate::_src::numpy::reductions::sum(&terms, Some(&[0]), false)
 }
 
-/// `poisson.entropy`, with the source's small/medium/large regimes.
-pub fn entropy(mu: &CoreIrValue, loc: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn entropy_core(mu: &CoreIrValue, loc: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_args_inexact(&[mu, loc])?;
     let mu = &promoted[0];
     let loc = &promoted[1];

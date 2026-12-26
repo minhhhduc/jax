@@ -1647,3 +1647,451 @@ pub fn multivariate_normal(
     }
     reshape(float_array(samples, dtype), &out_shape)
 }
+
+fn int_or_float_array(values: Vec<f64>, dtype: DType, name: &str) -> Result<HostArray, CoreIrError> {
+    Ok(match dtype {
+        DType::Float32 => HostArray::from_vec_f32(values.into_iter().map(|v| v as f32).collect()),
+        DType::Float64 => HostArray::from_vec_f64(values),
+        DType::Int8 => HostArray::from_vec_i8(values.into_iter().map(|v| v as i8).collect()),
+        DType::Int16 => HostArray::from_vec_i16(values.into_iter().map(|v| v as i16).collect()),
+        DType::Int32 => HostArray::from_vec_i32(values.into_iter().map(|v| v as i32).collect()),
+        DType::Int64 => HostArray::from_vec_i64(values.into_iter().map(|v| v as i64).collect()),
+        other => {
+            return Err(value_error(format!(
+                "dtype argument to `{name}` must be a float or signed int dtype, got {other}"
+            )));
+        }
+    })
+}
+
+/// `random.categorical`: Gumbel-max sampling along `axis` of `logits`.
+pub fn categorical(
+    key: &CoreIrValue,
+    logits: &CoreIrValue,
+    axis: isize,
+    shape: Option<&[usize]>,
+) -> Result<CoreIrValue, CoreIrError> {
+    let logits_host = host(logits)?;
+    let logits_shape = logits_host.shape();
+    let ndim = logits_shape.len();
+    if ndim == 0 {
+        return Err(value_error("categorical requires logits.ndim >= 1"));
+    }
+    let ax_signed = if axis < 0 { ndim as isize + axis } else { axis };
+    if ax_signed < 0 || ax_signed >= ndim as isize {
+        return Err(value_error(format!(
+            "axis {axis} is out of bounds for logits of dimension {ndim}"
+        )));
+    }
+    let ax = ax_signed as usize;
+    let num_categories = logits_shape[ax];
+    if num_categories == 0 {
+        return Err(value_error(
+            "categorical requires a non-empty category axis",
+        ));
+    }
+    let mut batch_shape: Vec<usize> = logits_shape
+        .iter()
+        .enumerate()
+        .filter(|&(dim, _)| dim != ax)
+        .map(|(_, &size)| size)
+        .collect();
+    let out_shape = match shape {
+        None => batch_shape.clone(),
+        Some(requested) => {
+            let combined = crate::_src::host_array::broadcast_shapes(requested, &batch_shape)
+                .map_err(|e| value_error(e.to_string()))?;
+            if combined != requested {
+                return Err(value_error(format!(
+                    "categorical got logits batch shape {batch_shape:?}, which cannot broadcast to requested shape {requested:?}"
+                )));
+            }
+            requested.to_vec()
+        }
+    };
+    let mut perm: Vec<usize> = (0..ndim).filter(|&dim| dim != ax).collect();
+    perm.push(ax);
+    let moved = logits_host
+        .transpose(Some(&perm))
+        .map_err(|e| value_error(e.to_string()))?;
+    let logits_vals: Vec<f64> = crate::_src::host_array::storage_to_nums(moved.storage())
+        .into_iter()
+        .map(crate::_src::host_array::num_to_f64)
+        .collect();
+    let mut gumbel_shape = out_shape.clone();
+    gumbel_shape.push(num_categories);
+    let g = gumbel(key, &gumbel_shape, DType::Float64, "low")?;
+    let g_vals = f64_values_of(&g);
+    let out_size: usize = out_shape.iter().product();
+    let mut indices = Vec::with_capacity(out_size);
+    if batch_shape.is_empty() {
+        batch_shape.push(1);
+    }
+    for flat in 0..out_size {
+        let b_idx = if logits_shape.len() == 1 {
+            0
+        } else {
+            broadcast_index(flat, &out_shape, &batch_shape)
+        };
+        let l_slice = &logits_vals[b_idx * num_categories..(b_idx + 1) * num_categories];
+        let g_slice = &g_vals[flat * num_categories..(flat + 1) * num_categories];
+        let mut best_idx = 0usize;
+        let mut best_val = f64::NEG_INFINITY;
+        for c in 0..num_categories {
+            let score = l_slice[c] + g_slice[c];
+            if score > best_val {
+                best_val = score;
+                best_idx = c;
+            }
+        }
+        indices.push(best_idx as i32);
+    }
+    reshape(HostArray::from_vec_i32(indices), &out_shape)
+}
+
+/// `random.weibull_min`: `scale * (-ln(1 - U))^(1 / concentration)`.
+pub fn weibull_min(
+    key: &CoreIrValue,
+    scale: f64,
+    concentration: f64,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    check_float("weibull_min", dtype)?;
+    let inv_c = 1.0 / concentration;
+    let values = uniform_values(key, 0.0, 1.0, shape, dtype)?
+        .into_iter()
+        .map(|u| scale * (-f64::ln_1p(-u)).powf(inv_c))
+        .collect();
+    reshape(float_array(values, dtype), shape)
+}
+
+/// `random.rayleigh`: `scale * sqrt(-2 * ln(1 - U))`.
+pub fn rayleigh(
+    key: &CoreIrValue,
+    scale: f64,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    check_float("rayleigh", dtype)?;
+    let values = uniform_values(key, 0.0, 1.0, shape, dtype)?
+        .into_iter()
+        .map(|u| scale * (-2.0 * f64::ln_1p(-u)).sqrt())
+        .collect();
+    reshape(float_array(values, dtype), shape)
+}
+
+/// `random.lognormal`: `exp(sigma * normal(key, shape, dtype))`.
+pub fn lognormal(
+    key: &CoreIrValue,
+    sigma: f64,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    check_float("lognormal", dtype)?;
+    let z = normal(key, shape, dtype)?;
+    let values = f64_values_of(&z)
+        .into_iter()
+        .map(|v| (sigma * v).exp())
+        .collect();
+    reshape(float_array(values, dtype), shape)
+}
+
+/// `random.geometric`: 1-based geometric trials via inverse CDF `floor(ln(1 - U) / ln(1 - p)) + 1`.
+pub fn geometric(
+    key: &CoreIrValue,
+    p: f64,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    let bits = dtype_bits(dtype).ok_or_else(|| {
+        type_error(format!(
+            "dtype argument to `geometric` must be an integer dtype, got {dtype}"
+        ))
+    })?;
+    if !bits.1 {
+        return Err(type_error(format!(
+            "dtype argument to `geometric` must be a signed integer dtype, got {dtype}"
+        )));
+    }
+    if !(p > 0.0 && p <= 1.0) {
+        return Err(value_error(format!(
+            "geometric requires 0 < p <= 1, got p={p}"
+        )));
+    }
+    let size: usize = shape.iter().product();
+    let samples: Vec<i64> = if p == 1.0 {
+        let _ = single_key(key)?;
+        vec![1i64; size]
+    } else {
+        let denom = f64::ln_1p(-p);
+        uniform_values(key, 0.0, 1.0, shape, DType::Float64)?
+            .into_iter()
+            .map(|u| (f64::ln_1p(-u) / denom).floor() as i64 + 1)
+            .collect()
+    };
+    let array = match dtype {
+        DType::Int8 => HostArray::from_vec_i8(samples.iter().map(|&v| v as i8).collect()),
+        DType::Int16 => HostArray::from_vec_i16(samples.iter().map(|&v| v as i16).collect()),
+        DType::Int32 => HostArray::from_vec_i32(samples.iter().map(|&v| v as i32).collect()),
+        _ => HostArray::from_vec_i64(samples),
+    };
+    reshape(array, shape)
+}
+
+/// Exact single Binomial(n, p) draw: BINV for `n * p < 10`, Hormann BTRS for `n * p >= 10`.
+fn binomial_one(key: [u32; 2], n: f64, p: f64) -> f64 {
+    let n = n.floor();
+    if n <= 0.0 || p <= 0.0 {
+        return 0.0;
+    }
+    if p >= 1.0 {
+        return n;
+    }
+    let flipped = p > 0.5;
+    let p_eff = if flipped { 1.0 - p } else { p };
+    let draw = if n * p_eff < 10.0 {
+        let q = 1.0 - p_eff;
+        let r = p_eff / q;
+        let g = (n + 1.0) * r;
+        let mut u = uniform_scalar(key, DType::Float64);
+        let mut f = q.powf(n);
+        let mut k = 0.0_f64;
+        while u > f && k < n {
+            u -= f;
+            k += 1.0;
+            f *= g / k - r;
+            if f <= 0.0 {
+                break;
+            }
+        }
+        k
+    } else {
+        use statrs::function::gamma::ln_gamma;
+        let spq = (n * p_eff * (1.0 - p_eff)).sqrt();
+        let b = 1.15 + 2.53 * spq;
+        let a = -0.0873 + 0.0248 * b + 0.01 * p_eff;
+        let c = n * p_eff + 0.5;
+        let v_r = 0.92 - 4.2 / b;
+        let alpha = (2.83 + 5.1 / b) * spq;
+        let lpq = (p_eff / (1.0 - p_eff)).ln();
+        let m = ((n + 1.0) * p_eff).floor();
+        let h = ln_gamma(m + 1.0) + ln_gamma(n - m + 1.0);
+        let mut rng = key;
+        loop {
+            let (next_rng, k_u, k_v) = split_triple(rng);
+            rng = next_rng;
+            let u = uniform_scalar(k_u, DType::Float64) - 0.5;
+            let v = uniform_scalar(k_v, DType::Float64);
+            let us = 0.5 - u.abs();
+            let k = ((2.0 * a / us + b) * u + c).floor();
+            if k < 0.0 || k > n {
+                continue;
+            }
+            if us >= 0.07 && v <= v_r {
+                break k;
+            }
+            let lhs = (v * alpha / (a / (us * us) + b)).ln();
+            let rhs = h - ln_gamma(k + 1.0) - ln_gamma(n - k + 1.0) + (k - m) * lpq;
+            if lhs <= rhs {
+                break k;
+            }
+        }
+    };
+    if flipped { n - draw } else { draw }
+}
+
+/// `random.binomial`: exact Binomial(n, p) sampler (BINV + Hormann BTRS).
+pub fn binomial(
+    key: &CoreIrValue,
+    n: f64,
+    p: f64,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    if !(0.0..=1.0).contains(&p) || n < 0.0 || !n.is_finite() {
+        return Err(value_error(format!(
+            "binomial requires finite n >= 0 and 0 <= p <= 1, got n={n}, p={p}"
+        )));
+    }
+    let size: usize = shape.iter().product();
+    let keys = super::split(key, &[size])?;
+    let key_values = fry::check_key(&keys)?;
+    let mut samples = Vec::with_capacity(size);
+    for index in 0..size {
+        let sk = [key_values[2 * index], key_values[2 * index + 1]];
+        samples.push(binomial_one(sk, n, p));
+    }
+    let array = int_or_float_array(samples, dtype, "binomial")?;
+    reshape(array, shape)
+}
+
+/// `random.multinomial`: conditional binomial stick-breaking sampler.
+/// `shape` specifies the optional batch shape; output shape is `batch_shape + [k]`.
+pub fn multinomial(
+    key: &CoreIrValue,
+    n: i64,
+    p: &CoreIrValue,
+    shape: Option<&[usize]>,
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    if n < 0 {
+        return Err(value_error(format!(
+            "multinomial requires n >= 0, got n={n}"
+        )));
+    }
+    let p_host = host(p)?;
+    let p_shape = p_host.shape();
+    if p_shape.is_empty() {
+        return Err(value_error("multinomial requires p.ndim >= 1"));
+    }
+    let k = *p_shape.last().expect("non-empty p shape");
+    if k == 0 {
+        return Err(value_error(
+            "multinomial requires a non-empty probability vector",
+        ));
+    }
+    let p_batch = &p_shape[..p_shape.len() - 1];
+    let batch_shape = match shape {
+        None => p_batch.to_vec(),
+        Some(requested) => {
+            let combined = crate::_src::host_array::broadcast_shapes(requested, p_batch)
+                .map_err(|e| value_error(e.to_string()))?;
+            if combined != requested {
+                return Err(value_error(format!(
+                    "multinomial got p batch shape {p_batch:?}, which cannot broadcast to requested shape {requested:?}"
+                )));
+            }
+            requested.to_vec()
+        }
+    };
+    let p_vals: Vec<f64> = crate::_src::host_array::storage_to_nums(p_host.storage())
+        .into_iter()
+        .map(crate::_src::host_array::num_to_f64)
+        .collect();
+    let batch: usize = batch_shape.iter().product();
+    let mut out_shape = batch_shape.clone();
+    out_shape.push(k);
+    let keys = super::split(key, &[batch])?;
+    let key_values = fry::check_key(&keys)?;
+    let mut out = Vec::with_capacity(batch * k);
+    for b in 0..batch {
+        let p_idx = broadcast_index(b, &batch_shape, p_batch);
+        let probs = &p_vals[p_idx * k..(p_idx + 1) * k];
+        let mut rng = [key_values[2 * b], key_values[2 * b + 1]];
+        let mut rem_n = n as f64;
+        for j in 0..k - 1 {
+            let rem_p: f64 = probs[j..].iter().sum();
+            let count = if rem_n <= 0.0 || rem_p <= 0.0 {
+                0.0
+            } else {
+                let (next_rng, sk) = split_pair(rng);
+                rng = next_rng;
+                let cond_p = (probs[j] / rem_p).clamp(0.0, 1.0);
+                binomial_one(sk, rem_n, cond_p)
+            };
+            out.push(count);
+            rem_n -= count;
+        }
+        out.push(rem_n.max(0.0));
+    }
+    let array = int_or_float_array(out, dtype, "multinomial")?;
+    reshape(array, &out_shape)
+}
+
+/// `random.orthogonal`: Haar-uniform orthogonal matrices via Mezzadri (2007) QR sign correction.
+pub fn orthogonal(
+    key: &CoreIrValue,
+    n: usize,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    check_float("orthogonal", dtype)?;
+    let mut out_shape = shape.to_vec();
+    out_shape.push(n);
+    out_shape.push(n);
+    let batch: usize = shape.iter().product();
+    if batch == 0 || n == 0 {
+        let _ = single_key(key)?;
+        return reshape(float_array(Vec::new(), dtype), &out_shape);
+    }
+    let z = normal(key, &out_shape, dtype)?;
+    let z_vals = f64_values_of(&z);
+    let mut out = Vec::with_capacity(batch * n * n);
+    for b in 0..batch {
+        let base = b * n * n;
+        let mat = faer::Mat::<f64>::from_fn(n, n, |r, c| z_vals[base + r * n + c]);
+        let qr = mat.qr();
+        let q = qr.compute_Q();
+        let r_mat = qr.R();
+        let signs: Vec<f64> = (0..n)
+            .map(|i| if r_mat[(i, i)] >= 0.0 { 1.0 } else { -1.0 })
+            .collect();
+        for row in 0..n {
+            for col in 0..n {
+                out.push(q[(row, col)] * signs[col]);
+            }
+        }
+    }
+    reshape(float_array(out, dtype), &out_shape)
+}
+
+/// `random.ball`: uniform samples in the `L_p` unit ball in `R^d` (Barthe et al. 2005).
+pub fn ball(
+    key: &CoreIrValue,
+    d: usize,
+    p: f64,
+    shape: &[usize],
+    dtype: DType,
+) -> Result<CoreIrValue, CoreIrError> {
+    check_float("ball", dtype)?;
+    if !(p > 0.0) {
+        return Err(value_error(format!("ball requires p > 0, got p={p}")));
+    }
+    let mut out_shape = shape.to_vec();
+    out_shape.push(d);
+    let batch: usize = shape.iter().product();
+    if batch == 0 || d == 0 {
+        let _ = single_key(key)?;
+        return reshape(float_array(Vec::new(), dtype), &out_shape);
+    }
+    if p.is_infinite() {
+        return uniform(key, -1.0, 1.0, &out_shape, dtype);
+    }
+    let k_pair = single_key(key)?;
+    let (key_g, key_r, key_s) = split_triple(k_pair);
+    let radii: Vec<f64> = uniform_values(&key_value(key_r), 0.0, 1.0, shape, DType::Float64)?
+        .into_iter()
+        .map(|u| u.powf(1.0 / d as f64))
+        .collect();
+    let mut out = Vec::with_capacity(batch * d);
+    if (p - 2.0).abs() <= f64::EPSILON {
+        let g = normal(&key_value(key_g), &out_shape, DType::Float64)?;
+        let g_vals = f64_values_of(&g);
+        for b in 0..batch {
+            let slice = &g_vals[b * d..(b + 1) * d];
+            let norm: f64 = slice.iter().map(|&v| v * v).sum::<f64>().sqrt();
+            let scale = if norm == 0.0 { 0.0 } else { radii[b] / norm };
+            for &v in slice {
+                out.push(v * scale);
+            }
+        }
+    } else {
+        let inv_p = 1.0 / p;
+        let alpha = Arc::new(float_array(vec![inv_p], DType::Float64)) as CoreIrValue;
+        let g_gamma = gamma(&key_value(key_g), &alpha, &out_shape, DType::Float64)?;
+        let g_vals = f64_values_of(&g_gamma);
+        let signs_arr = rademacher(&key_value(key_s), &out_shape, DType::Int32)?;
+        let signs = i32_data(host(&signs_arr)?);
+        for b in 0..batch {
+            let slice = &g_vals[b * d..(b + 1) * d];
+            let sign_slice = &signs[b * d..(b + 1) * d];
+            let norm_p = slice.iter().sum::<f64>().powf(inv_p);
+            let scale = if norm_p == 0.0 { 0.0 } else { radii[b] / norm_p };
+            for (&gv, &sv) in slice.iter().zip(sign_slice.iter()) {
+                out.push((sv as f64) * gv.powf(inv_p) * scale);
+            }
+        }
+    }
+    reshape(float_array(out, dtype), &out_shape)
+}

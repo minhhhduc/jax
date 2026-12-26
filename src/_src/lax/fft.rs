@@ -136,12 +136,18 @@ fn axis_transform(values: &mut [Complex64], shape: &[usize], axis: usize, invers
     let inner: usize = shape[axis + 1..].iter().product();
     let stride = inner.max(1);
     let outer = values.len() / (axis_len * stride);
-    let mut planner = FftPlanner::<f64>::new();
-    let transform = if inverse {
-        planner.plan_fft_inverse(axis_len)
-    } else {
-        planner.plan_fft_forward(axis_len)
-    };
+    thread_local! {
+        static PLANNER: std::cell::RefCell<FftPlanner<f64>> =
+            std::cell::RefCell::new(FftPlanner::<f64>::new());
+    }
+    let transform = PLANNER.with(|planner| {
+        let mut planner = planner.borrow_mut();
+        if inverse {
+            planner.plan_fft_inverse(axis_len)
+        } else {
+            planner.plan_fft_forward(axis_len)
+        }
+    });
     let mut line = vec![Complex64::new(0.0, 0.0); axis_len];
     for block in 0..outer {
         for lane in 0..stride {

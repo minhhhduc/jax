@@ -219,6 +219,24 @@ where
     }
 }
 
+impl<F> JaxCallable for CustomJvp<F, ()>
+where
+    F: Fn(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>,
+{
+    fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        (self.fun())(args)
+    }
+}
+
+impl<F> JaxCallable for CustomVjp<F, (), ()>
+where
+    F: Fn(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>,
+{
+    fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        (self.fun())(args)
+    }
+}
+
 impl<F, J> JaxCallable for CustomJvp<F, J>
 where
     F: Fn(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>,

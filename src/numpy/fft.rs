@@ -140,17 +140,17 @@ fn fft_batched(
 }
 
 /// `jax.numpy.fft.fft` (along the last axis).
-pub fn fft(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
+fn fft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
     fft_batched(host(a)?, n, false, norm)
 }
 
 /// `jax.numpy.fft.ifft` (along the last axis).
-pub fn ifft(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
+fn ifft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
     fft_batched(host(a)?, n, true, norm)
 }
 
 /// `jax.numpy.fft.rfft` (along the last axis of a real array).
-pub fn rfft(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
+fn rfft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
     check_length(n)?;
     let h = host(a)?;
     if matches!(h.dtype(), DType::Complex64 | DType::Complex128) {
@@ -181,7 +181,7 @@ pub fn rfft(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue
 }
 
 /// `jax.numpy.fft.irfft` (Hermitian-symmetric inverse transform along the last axis).
-pub fn irfft(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
+fn irfft_core(a: &CoreIrValue, n: Option<usize>, norm: &str) -> Result<CoreIrValue, CoreIrError> {
     check_length(n)?;
     let h = host(a)?;
     let shape = h.shape();
@@ -248,6 +248,16 @@ pub fn rfftfreq(n: usize, d: f64) -> Vec<f64> {
     (0..=(n / 2)).map(|k| k as f64 * val).collect()
 }
 
+/// `jax.numpy.fft.fftfreq` returning a `jax::Array`.
+pub fn fftfreq_array(n: usize, d: f64) -> crate::Array {
+    crate::numpy::array(fftfreq(n, d))
+}
+
+/// `jax.numpy.fft.rfftfreq` returning a `jax::Array`.
+pub fn rfftfreq_array(n: usize, d: f64) -> crate::Array {
+    crate::numpy::array(rfftfreq(n, d))
+}
+
 fn shift_all_axes(a: &CoreIrValue, inverse: bool) -> Result<CoreIrValue, CoreIrError> {
     let h = host(a)?;
     let shape = h.shape();
@@ -280,11 +290,43 @@ fn shift_all_axes(a: &CoreIrValue, inverse: bool) -> Result<CoreIrValue, CoreIrE
 }
 
 /// `jax.numpy.fft.fftshift` (shifts all axes).
-pub fn fftshift(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    shift_all_axes(a, false)
+pub fn fftshift<A: crate::numpy::NumpyOperand + ?Sized>(a: &A) -> A::Output {
+    A::finish(a.core_value().and_then(|v| shift_all_axes(&v, false)))
 }
 
 /// `jax.numpy.fft.ifftshift` (inverse shift on all axes).
-pub fn ifftshift(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    shift_all_axes(a, true)
+pub fn ifftshift<A: crate::numpy::NumpyOperand + ?Sized>(a: &A) -> A::Output {
+    A::finish(a.core_value().and_then(|v| shift_all_axes(&v, true)))
+}
+
+pub fn fft<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, n: Option<usize>, norm: &str) -> A::Output {
+    A::finish(a.core_value().and_then(|v| fft_core(&v, n, norm)))
+}
+pub fn ifft<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, n: Option<usize>, norm: &str) -> A::Output {
+    A::finish(a.core_value().and_then(|v| ifft_core(&v, n, norm)))
+}
+pub fn rfft<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, n: Option<usize>, norm: &str) -> A::Output {
+    A::finish(a.core_value().and_then(|v| rfft_core(&v, n, norm)))
+}
+pub fn irfft<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, n: Option<usize>, norm: &str) -> A::Output {
+    A::finish(a.core_value().and_then(|v| irfft_core(&v, n, norm)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fftfreq_array_and_rfftfreq_array_match_vec_helpers() {
+        let f = fftfreq_array(4, 0.25);
+        assert_eq!(f.shape(), &[4]);
+        assert_eq!(f.as_f32_vec().unwrap(), vec![0.0, 1.0, -2.0, -1.0]);
+
+        let rf = rfftfreq_array(4, 0.25);
+        assert_eq!(rf.shape(), &[3]);
+        assert_eq!(rf.as_f32_vec().unwrap(), vec![0.0, 1.0, 2.0]);
+
+        assert_eq!(fftfreq(4, 0.25), vec![0.0, 1.0, -2.0, -1.0]);
+        assert_eq!(rfftfreq(4, 0.25), vec![0.0, 1.0, 2.0]);
+    }
 }

@@ -31,8 +31,22 @@ fn scaled_unit(
     jnp::divide(&jnp::subtract(x, loc)?, scale)
 }
 
-/// `beta.logpdf`.
-pub fn logpdf(
+super::wrap_stats_ops! {
+    /// `beta.logpdf`.
+    logpdf => logpdf_core(x: X, a: A, b: B, loc: L, scale: S),
+    /// `beta.pdf`.
+    pdf => pdf_core(x: X, a: A, b: B, loc: L, scale: S),
+    /// `beta.cdf`.
+    cdf => cdf_core(x: X, a: A, b: B, loc: L, scale: S),
+    /// `beta.logcdf`.
+    logcdf => logcdf_core(x: X, a: A, b: B, loc: L, scale: S),
+    /// `beta.sf` (source swaps `a`/`b` and uses `1 - clamp`).
+    sf => sf_core(x: X, a: A, b: B, loc: L, scale: S),
+    /// `beta.logsf`.
+    logsf => logsf_core(x: X, a: A, b: B, loc: L, scale: S),
+}
+
+fn logpdf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     b: &CoreIrValue,
@@ -67,8 +81,7 @@ pub fn logpdf(
     jnp::where_(&invalid_constants, &nan, &result)
 }
 
-/// `beta.pdf`.
-pub fn pdf(
+fn pdf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     b: &CoreIrValue,
@@ -78,8 +91,7 @@ pub fn pdf(
     jnp::exp(&logpdf(x, a, b, loc, scale)?)
 }
 
-/// `beta.cdf`.
-pub fn cdf(
+fn cdf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     b: &CoreIrValue,
@@ -98,8 +110,7 @@ pub fn cdf(
     special::betainc(a, b, &clamped)
 }
 
-/// `beta.logcdf`.
-pub fn logcdf(
+fn logcdf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     b: &CoreIrValue,
@@ -109,8 +120,7 @@ pub fn logcdf(
     jnp::log(&cdf(x, a, b, loc, scale)?)
 }
 
-/// `beta.sf` (source swaps `a`/`b` and uses `1 - clamp`).
-pub fn sf(
+fn sf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     b: &CoreIrValue,
@@ -130,8 +140,7 @@ pub fn sf(
     special::betainc(b, a, &complement)
 }
 
-/// `beta.logsf`.
-pub fn logsf(
+fn logsf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     b: &CoreIrValue,

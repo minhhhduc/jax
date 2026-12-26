@@ -27,8 +27,16 @@ fn dtype_of(x: &CoreIrValue) -> Result<crate::_src::dtypes::DType, CoreIrError> 
     Ok(crate::_src::lax::eval::value_as_host_array(x)?.dtype())
 }
 
-/// `gennorm.logpdf`: `log(beta/2) - lgamma(1/beta) - |x|**beta`.
-pub fn logpdf(x: &CoreIrValue, beta: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+super::wrap_stats_ops! {
+    /// `gennorm.logpdf`: `log(beta/2) - lgamma(1/beta) - |x|**beta`.
+    logpdf => logpdf_core(x: X, beta: B),
+    /// `gennorm.cdf`: `0.5 * (1 + sign(x) * igamma(1/beta, |x|**beta))`.
+    cdf => cdf_core(x: X, beta: B),
+    /// `gennorm.pdf`.
+    pdf => pdf_core(x: X, beta: B),
+}
+
+fn logpdf_core(x: &CoreIrValue, beta: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_args_inexact(&[x, beta])?;
     let x = &promoted[0];
     let beta = &promoted[1];
@@ -42,8 +50,7 @@ pub fn logpdf(x: &CoreIrValue, beta: &CoreIrValue) -> Result<CoreIrValue, CoreIr
     )
 }
 
-/// `gennorm.cdf`: `0.5 * (1 + sign(x) * igamma(1/beta, |x|**beta))`.
-pub fn cdf(x: &CoreIrValue, beta: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn cdf_core(x: &CoreIrValue, beta: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_args_inexact(&[x, beta])?;
     let x = &promoted[0];
     let beta = &promoted[1];
@@ -57,7 +64,6 @@ pub fn cdf(x: &CoreIrValue, beta: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
     jnp::multiply(&typed(0.5, dtype)?, &jnp::add(&typed(1.0, dtype)?, &tail)?)
 }
 
-/// `gennorm.pdf`.
-pub fn pdf(x: &CoreIrValue, beta: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn pdf_core(x: &CoreIrValue, beta: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     jnp::exp(&logpdf(x, beta)?)
 }

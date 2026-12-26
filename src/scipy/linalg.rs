@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, Num, num_to_f64, nums_to_storage};
+use crate::_src::host_array::{HostArray, Num, num_to_f64};
 use crate::_src::linalg_adapter;
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
@@ -19,6 +19,203 @@ fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
     (&**array as &dyn std::any::Any)
         .downcast_ref::<HostArray>()
         .ok_or_else(|| value_error("expected a host array"))
+}
+
+pub fn cholesky<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, lower: bool) -> A::Output {
+    A::finish(a.core_value().and_then(|v| cholesky_core(&v, lower)))
+}
+pub fn solve<A: crate::numpy::NumpyOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
+    a: &A,
+    b: &B,
+    transposed: bool,
+) -> A::Output {
+    A::finish((|| solve_core(&a.core_value()?, &b.core_value()?, transposed))())
+}
+pub fn inv<A: crate::numpy::NumpyOperand + ?Sized>(a: &A) -> A::Output {
+    A::finish(a.core_value().and_then(|v| inv_core(&v)))
+}
+pub fn det<A: crate::numpy::NumpyOperand + ?Sized>(a: &A) -> A::Output {
+    A::finish(a.core_value().and_then(|v| det_core(&v)))
+}
+pub fn expm<A: crate::numpy::NumpyOperand + ?Sized>(a: &A) -> A::Output {
+    A::finish(a.core_value().and_then(|v| expm_core(&v)))
+}
+pub fn sqrtm<A: crate::numpy::NumpyOperand + ?Sized>(a: &A) -> A::Output {
+    A::finish(a.core_value().and_then(|v| sqrtm_core(&v)))
+}
+pub fn solve_triangular<
+    A: crate::numpy::NumpyOperand + ?Sized,
+    B: crate::numpy::NumpyOperand + ?Sized,
+>(
+    a: &A,
+    b: &B,
+    lower: bool,
+    transposed: bool,
+    unit_diagonal: bool,
+) -> A::Output {
+    A::finish((|| {
+        solve_triangular_core(
+            &a.core_value()?,
+            &b.core_value()?,
+            lower,
+            transposed,
+            unit_diagonal,
+        )
+    })())
+}
+
+#[doc(hidden)]
+pub trait ScipyLinalgOperand: crate::numpy::NumpyOperand {
+    type Tuple2;
+    type Tuple3;
+    type OptFirst2;
+    type OptSecond2;
+    type OptOuter3;
+    fn finish_tuple2(r: Result<(CoreIrValue, CoreIrValue), CoreIrError>) -> Self::Tuple2;
+    fn finish_tuple3(
+        r: Result<(CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError>,
+    ) -> Self::Tuple3;
+    fn finish_opt_first2(
+        r: Result<(Option<CoreIrValue>, CoreIrValue), CoreIrError>,
+    ) -> Self::OptFirst2;
+    fn finish_opt_second2(
+        r: Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError>,
+    ) -> Self::OptSecond2;
+    fn finish_opt_outer3(
+        r: Result<(Option<CoreIrValue>, CoreIrValue, Option<CoreIrValue>), CoreIrError>,
+    ) -> Self::OptOuter3;
+}
+
+macro_rules! impl_core_linalg_operand {
+    ($($ty:ty),*) => {
+        $(
+            impl ScipyLinalgOperand for $ty {
+                type Tuple2 = Result<(CoreIrValue, CoreIrValue), CoreIrError>;
+                type Tuple3 = Result<(CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError>;
+                type OptFirst2 = Result<(Option<CoreIrValue>, CoreIrValue), CoreIrError>;
+                type OptSecond2 = Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError>;
+                type OptOuter3 =
+                    Result<(Option<CoreIrValue>, CoreIrValue, Option<CoreIrValue>), CoreIrError>;
+                fn finish_tuple2(r: Self::Tuple2) -> Self::Tuple2 { r }
+                fn finish_tuple3(r: Self::Tuple3) -> Self::Tuple3 { r }
+                fn finish_opt_first2(r: Self::OptFirst2) -> Self::OptFirst2 { r }
+                fn finish_opt_second2(r: Self::OptSecond2) -> Self::OptSecond2 { r }
+                fn finish_opt_outer3(r: Self::OptOuter3) -> Self::OptOuter3 { r }
+            }
+        )*
+    };
+}
+impl_core_linalg_operand!(CoreIrValue, &CoreIrValue, crate::JaxValue, &crate::JaxValue);
+
+macro_rules! impl_array_linalg_operand {
+    ($($ty:ty),*) => {
+        $(
+            impl ScipyLinalgOperand for $ty {
+                type Tuple2 = (crate::Array, crate::Array);
+                type Tuple3 = (crate::Array, crate::Array, crate::Array);
+                type OptFirst2 = (Option<crate::Array>, crate::Array);
+                type OptSecond2 = (crate::Array, Option<crate::Array>);
+                type OptOuter3 = (Option<crate::Array>, crate::Array, Option<crate::Array>);
+                fn finish_tuple2(
+                    r: Result<(CoreIrValue, CoreIrValue), CoreIrError>,
+                ) -> Self::Tuple2 {
+                    crate::array::or_panic(r.and_then(|(a, b)| {
+                        Ok((crate::Array::from_core(a)?, crate::Array::from_core(b)?))
+                    }))
+                }
+                fn finish_tuple3(
+                    r: Result<(CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError>,
+                ) -> Self::Tuple3 {
+                    crate::array::or_panic(r.and_then(|(a, b, c)| {
+                        Ok((
+                            crate::Array::from_core(a)?,
+                            crate::Array::from_core(b)?,
+                            crate::Array::from_core(c)?,
+                        ))
+                    }))
+                }
+                fn finish_opt_first2(
+                    r: Result<(Option<CoreIrValue>, CoreIrValue), CoreIrError>,
+                ) -> Self::OptFirst2 {
+                    crate::array::or_panic(r.and_then(|(a, b)| {
+                        Ok((
+                            a.map(crate::Array::from_core).transpose()?,
+                            crate::Array::from_core(b)?,
+                        ))
+                    }))
+                }
+                fn finish_opt_second2(
+                    r: Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError>,
+                ) -> Self::OptSecond2 {
+                    crate::array::or_panic(r.and_then(|(a, b)| {
+                        Ok((
+                            crate::Array::from_core(a)?,
+                            b.map(crate::Array::from_core).transpose()?,
+                        ))
+                    }))
+                }
+                fn finish_opt_outer3(
+                    r: Result<(Option<CoreIrValue>, CoreIrValue, Option<CoreIrValue>), CoreIrError>,
+                ) -> Self::OptOuter3 {
+                    crate::array::or_panic(r.and_then(|(a, b, c)| {
+                        Ok((
+                            a.map(crate::Array::from_core).transpose()?,
+                            crate::Array::from_core(b)?,
+                            c.map(crate::Array::from_core).transpose()?,
+                        ))
+                    }))
+                }
+            }
+        )*
+    };
+}
+impl_array_linalg_operand!(crate::Array, &crate::Array);
+
+/// `jax.scipy.linalg.lu` (`A = P @ L @ U`).
+pub fn lu<A: ScipyLinalgOperand + ?Sized>(a: &A) -> A::Tuple3 {
+    A::finish_tuple3(a.core_value().and_then(|v| lu_core(&v)))
+}
+
+/// `jax.scipy.linalg.lu(..., permute_l=True)`: returns `(P @ L, U)`.
+pub fn lu_permute_l<A: ScipyLinalgOperand + ?Sized>(a: &A) -> A::Tuple2 {
+    A::finish_tuple2(a.core_value().and_then(|v| lu_permute_l_core(&v)))
+}
+
+/// `jax.scipy.linalg.qr` (Householder reflections).
+///
+/// `mode` is `"full"`, `"economic"` or `"r"`; the returned `q`/`r` follow the
+/// source shapes (`q` is `m x m`/`m x k`, `r` is `m x n`/`k x n`, `k = min`).
+pub fn qr<A: ScipyLinalgOperand + ?Sized>(a: &A, mode: &str, pivoting: bool) -> A::OptFirst2 {
+    A::finish_opt_first2(a.core_value().and_then(|v| qr_core(&v, mode, pivoting)))
+}
+
+/// `jax.scipy.linalg.eigh`.
+///
+/// `b` enables the generalized problem `a v = w b v` via the Cholesky
+/// reduction `C = L^-1 A L^-T`; `eigvals_only` returns just the eigenvalues.
+pub fn eigh<A: ScipyLinalgOperand + ?Sized>(
+    a: &A,
+    b: Option<&A>,
+    lower: bool,
+    eigvals_only: bool,
+) -> A::OptSecond2 {
+    A::finish_opt_second2((|| {
+        let av = a.core_value()?;
+        let bv = b.map(crate::numpy::NumpyOperand::core_value).transpose()?;
+        eigh_core(&av, bv.as_ref(), lower, eigvals_only)
+    })())
+}
+
+/// `jax.scipy.linalg.svd`.
+pub fn svd<A: ScipyLinalgOperand + ?Sized>(
+    a: &A,
+    full_matrices: bool,
+    compute_uv: bool,
+) -> A::OptOuter3 {
+    A::finish_opt_outer3(
+        a.core_value()
+            .and_then(|v| svd_core(&v, full_matrices, compute_uv)),
+    )
 }
 
 /// Source-compatible modes accepted by `jax.scipy.linalg.qr`.
@@ -43,20 +240,25 @@ impl QrMode {
 }
 
 fn float_data(array: &HostArray) -> Vec<f64> {
-    crate::_src::host_array::storage_to_nums(array.storage())
-        .into_iter()
-        .map(num_to_f64)
-        .collect()
+    match array.storage() {
+        crate::_src::host_array::HostStorage::F64(values) => values.clone(),
+        crate::_src::host_array::HostStorage::F32(values) => {
+            values.iter().map(|&v| f64::from(v)).collect()
+        }
+        other => crate::_src::host_array::storage_to_nums(other)
+            .into_iter()
+            .map(num_to_f64)
+            .collect(),
+    }
 }
 
 fn build(values: Vec<f64>, shape: &[usize], dtype: DType) -> CoreIrValue {
-    let dtype = match dtype {
-        DType::Float64 | DType::Complex128 => DType::Float64,
-        _ => DType::Float32,
+    let storage = match dtype {
+        DType::Float64 | DType::Complex128 => crate::_src::host_array::HostStorage::F64(values),
+        _ => crate::_src::host_array::HostStorage::F32(values.into_iter().map(|v| v as f32).collect()),
     };
-    let nums: Vec<Num> = values.iter().map(|&value| Num::F(value)).collect();
     Arc::new(
-        HostArray::from_storage(shape.to_vec(), nums_to_storage(&nums, dtype))
+        HostArray::from_storage(shape.to_vec(), storage)
             .expect("linalg result shape matches the buffer"),
     ) as CoreIrValue
 }
@@ -121,7 +323,7 @@ fn lu_decompose(matrix: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<usize>, f6
 }
 
 /// `jax.scipy.linalg.cholesky`.
-pub fn cholesky(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrError> {
+fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrError> {
     let array = host(a)?;
     let (batch, n, m) = matrix_shape(array)?;
     if n != m {
@@ -153,7 +355,7 @@ pub fn cholesky(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrError
 }
 
 /// `jax.scipy.linalg.solve_triangular`.
-pub fn solve_triangular(
+fn solve_triangular_core(
     a: &CoreIrValue,
     b: &CoreIrValue,
     lower: bool,
@@ -184,7 +386,7 @@ pub fn solve_triangular(
 }
 
 /// `jax.scipy.linalg.solve`.
-pub fn solve(
+fn solve_core(
     a: &CoreIrValue,
     b: &CoreIrValue,
     transposed: bool,
@@ -220,7 +422,7 @@ pub fn solve(
 }
 
 /// `jax.scipy.linalg.inv` backed by `faer` via `linalg_adapter`.
-pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn inv_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let matrix = host(a)?;
     let (batch, n, m) = matrix_shape(matrix)?;
     if n != m {
@@ -245,7 +447,7 @@ pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 }
 
 /// `jax.scipy.linalg.det` backed by `faer` (SIMD + library-managed parallelism).
-pub fn det(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn det_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let matrix = host(a)?;
     let (batch, n, m) = matrix_shape(matrix)?;
     if n != m {
@@ -302,14 +504,12 @@ pub fn det(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     Ok(build(determinants, &batch, matrix.dtype()))
 }
 
-/// `jax.scipy.linalg.lu` (`A = P @ L @ U`).
-pub fn lu(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError> {
+fn lu_core(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue, CoreIrValue), CoreIrError> {
     let parts = lu_parts(a)?;
     Ok((parts.p, parts.l, parts.u))
 }
 
-/// `jax.scipy.linalg.lu(..., permute_l=True)`: returns `(P @ L, U)`.
-pub fn lu_permute_l(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+fn lu_permute_l_core(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
     let parts = lu_parts(a)?;
     let (product, product_shape, dtype) = parts.product;
     Ok((build(product, &product_shape, dtype), parts.u))
@@ -408,11 +608,7 @@ fn symmetric_eigen(matrix: &[f64], n: usize) -> (Vec<f64>, Vec<f64>) {
     (eigenvalues, eigenvectors)
 }
 
-/// `jax.scipy.linalg.eigh`.
-///
-/// `b` enables the generalized problem `a v = w b v` via the Cholesky
-/// reduction `C = L^-1 A L^-T`; `eigvals_only` returns just the eigenvalues.
-pub fn eigh(
+fn eigh_core(
     a: &CoreIrValue,
     b: Option<&CoreIrValue>,
     lower: bool,
@@ -498,11 +694,7 @@ pub fn eigh(
     Ok((w, Some(build(eigenvectors, &v_shape, matrix.dtype()))))
 }
 
-/// `jax.scipy.linalg.qr` (Householder reflections).
-///
-/// `mode` is `"full"`, `"economic"` or `"r"`; the returned `q`/`r` follow the
-/// source shapes (`q` is `m x m`/`m x k`, `r` is `m x n`/`k x n`, `k = min`).
-pub fn qr(
+fn qr_core(
     a: &CoreIrValue,
     mode: &str,
     pivoting: bool,
@@ -583,8 +775,7 @@ fn compute_svd(
     (u, s, vh)
 }
 
-/// `jax.scipy.linalg.svd`.
-pub fn svd(
+fn svd_core(
     a: &CoreIrValue,
     full_matrices: bool,
     compute_uv: bool,
@@ -632,7 +823,7 @@ fn scale(values: &[f64], factor: f64) -> Vec<f64> {
 
 /// `jax.scipy.linalg.expm` (scaling and squaring with a degree-13 PadÃ©
 /// approximant).
-pub fn expm(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn expm_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let matrix = host(a)?;
     let (batch, n, m) = matrix_shape(matrix)?;
     if n != m {
@@ -729,7 +920,7 @@ fn solve_square(denominator: &[f64], numerator: &[f64], n: usize) -> Result<Vec<
 }
 /// `jax.scipy.linalg.sqrtm` returning complex matrix square root (matching
 /// upstream `jax.scipy.linalg.sqrtm`, which uses complex Schur decomposition).
-pub fn sqrtm(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn sqrtm_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     use faer::linalg::solvers::Solve;
     use num_complex::{Complex32, Complex64};
 

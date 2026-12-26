@@ -14,17 +14,17 @@ use jax::scipy::stats::{
 
 #[test]
 fn scipy_stats_public_facade_preserves_distribution_modules() {
-    let _ = bernoulli::pmf;
-    let _ = beta::pdf;
-    let _ = norm::cdf;
-    let _ = poisson::pmf;
+    let _ = bernoulli::pmf::<jax::Array, jax::Array, jax::Array>;
+    let _ = beta::pdf::<jax::Array, jax::Array, jax::Array, jax::Array, jax::Array>;
+    let _ = norm::cdf::<jax::Array, jax::Array, jax::Array>;
+    let _ = poisson::pmf::<jax::Array, jax::Array, jax::Array>;
 }
 
 #[test]
 fn scipy_stats_namespace_reexports_core_helpers() {
-    let _ = jax::scipy::stats::mode;
-    let _ = jax::scipy::stats::rankdata;
-    let _ = jax::scipy::stats::sem;
+    let _ = jax::scipy::stats::mode::<jax::Array>;
+    let _ = jax::scipy::stats::rankdata::<jax::Array>;
+    let _ = jax::scipy::stats::sem::<jax::Array>;
     assert!(std::mem::size_of::<jax::scipy::stats::gaussian_kde>() > 0);
 }
 

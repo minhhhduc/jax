@@ -65,8 +65,16 @@ fn canonical_axis(raw_axis: isize, rank: usize) -> Result<usize, CoreIrError> {
     Ok(axis as usize)
 }
 
-/// `_core.invert_permutation`.
-pub fn invert_permutation(indices: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+super::wrap_stats_ops! {
+    /// `_core.invert_permutation`.
+    invert_permutation => invert_permutation_core(indices: A),
+    /// `jax.scipy.stats.rankdata`.
+    rankdata => rankdata_core(a: A; method: &str, axis: Option<isize>),
+    /// `jax.scipy.stats.sem`.
+    sem => sem_core(a: A; axis: Option<isize>, ddof: f64, nan_policy: &str, keepdims: bool),
+}
+
+fn invert_permutation_core(indices: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let array = host(indices)?;
     match array.storage() {
         HostStorage::I32(values) => {
@@ -182,8 +190,7 @@ fn lane_values(front: &HostArray, column: usize, size: usize) -> Result<Vec<f64>
         .collect())
 }
 
-/// `jax.scipy.stats.rankdata`.
-pub fn rankdata(
+fn rankdata_core(
     a: &CoreIrValue,
     method: &str,
     axis: Option<isize>,
@@ -297,13 +304,66 @@ pub fn rankdata(
 }
 
 /// `ModeResult`.
-pub struct ModeResult {
-    pub mode: CoreIrValue,
-    pub count: CoreIrValue,
+pub struct ModeResult<T = CoreIrValue> {
+    pub mode: T,
+    pub count: T,
 }
 
+#[doc(hidden)]
+pub trait ModeOperand: crate::numpy::NumpyOperand {
+    type ModeOutput;
+    fn finish_mode(r: Result<ModeResult<CoreIrValue>, CoreIrError>) -> Self::ModeOutput;
+}
+
+macro_rules! impl_core_mode_operand {
+    ($($ty:ty),*) => {
+        $(
+            impl ModeOperand for $ty {
+                type ModeOutput = Result<ModeResult<CoreIrValue>, CoreIrError>;
+                fn finish_mode(r: Self::ModeOutput) -> Self::ModeOutput {
+                    r
+                }
+            }
+        )*
+    };
+}
+impl_core_mode_operand!(CoreIrValue, &CoreIrValue, crate::JaxValue, &crate::JaxValue);
+
+macro_rules! impl_array_mode_operand {
+    ($($ty:ty),*) => {
+        $(
+            impl ModeOperand for $ty {
+                type ModeOutput = ModeResult<crate::Array>;
+                fn finish_mode(
+                    r: Result<ModeResult<CoreIrValue>, CoreIrError>,
+                ) -> Self::ModeOutput {
+                    crate::array::or_panic(r.and_then(|m| {
+                        Ok(ModeResult {
+                            mode: crate::Array::from_core(m.mode)?,
+                            count: crate::Array::from_core(m.count)?,
+                        })
+                    }))
+                }
+            }
+        )*
+    };
+}
+impl_array_mode_operand!(crate::Array, &crate::Array);
+
 /// `jax.scipy.stats.mode`.
-pub fn mode(
+pub fn mode<A: ModeOperand + ?Sized>(
+    a: &A,
+    axis: Option<isize>,
+    nan_policy: &str,
+    keepdims: bool,
+) -> A::ModeOutput {
+    A::finish_mode(
+        a.core_value()
+            .and_then(|v| mode_core(&v, axis, nan_policy, keepdims)),
+    )
+}
+
+fn mode_core(
     a: &CoreIrValue,
     axis: Option<isize>,
     nan_policy: &str,
@@ -417,8 +477,7 @@ pub fn mode(
     })
 }
 
-/// `jax.scipy.stats.sem`.
-pub fn sem(
+fn sem_core(
     a: &CoreIrValue,
     axis: Option<isize>,
     ddof: f64,

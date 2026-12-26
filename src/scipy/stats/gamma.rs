@@ -27,8 +27,22 @@ fn dtype_of(x: &CoreIrValue) -> Result<crate::_src::dtypes::DType, CoreIrError> 
     Ok(crate::_src::lax::eval::value_as_host_array(x)?.dtype())
 }
 
-/// `gamma.logpdf`.
-pub fn logpdf(
+super::wrap_stats_ops! {
+    /// `gamma.logpdf`.
+    logpdf => logpdf_core(x: X, a: A, loc: L, scale: S),
+    /// `gamma.pdf`.
+    pdf => pdf_core(x: X, a: A, loc: L, scale: S),
+    /// `gamma.cdf`.
+    cdf => cdf_core(x: X, a: A, loc: L, scale: S),
+    /// `gamma.logcdf`.
+    logcdf => logcdf_core(x: X, a: A, loc: L, scale: S),
+    /// `gamma.sf`.
+    sf => sf_core(x: X, a: A, loc: L, scale: S),
+    /// `gamma.logsf`.
+    logsf => logsf_core(x: X, a: A, loc: L, scale: S),
+}
+
+fn logpdf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     loc: &CoreIrValue,
@@ -51,8 +65,7 @@ pub fn logpdf(
     jnp::where_(&ok, &log_probs, &neg_inf)
 }
 
-/// `gamma.pdf`.
-pub fn pdf(
+fn pdf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     loc: &CoreIrValue,
@@ -61,8 +74,7 @@ pub fn pdf(
     jnp::exp(&logpdf(x, a, loc, scale)?)
 }
 
-/// `gamma.cdf`.
-pub fn cdf(
+fn cdf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     loc: &CoreIrValue,
@@ -83,8 +95,7 @@ pub fn cdf(
     special::gammainc(a, &bounded)
 }
 
-/// `gamma.logcdf`.
-pub fn logcdf(
+fn logcdf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     loc: &CoreIrValue,
@@ -93,8 +104,7 @@ pub fn logcdf(
     jnp::log(&cdf(x, a, loc, scale)?)
 }
 
-/// `gamma.sf`.
-pub fn sf(
+fn sf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     loc: &CoreIrValue,
@@ -113,8 +123,7 @@ pub fn sf(
     jnp::where_(&jnp::less(&y, &zero)?, &one, &tail)
 }
 
-/// `gamma.logsf`.
-pub fn logsf(
+fn logsf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     loc: &CoreIrValue,

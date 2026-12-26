@@ -48,6 +48,8 @@ pub mod lib {
 pub mod macros;
 pub mod monitoring;
 pub mod nn;
+pub mod pmap;
+pub mod thunky;
 pub mod numpy;
 pub mod ops;
 pub mod pallas;
@@ -67,16 +69,19 @@ pub mod version;
 pub use _src::api::{
     CustomJvp, CustomVjp, GradFn, GradOptions, JaxCallable, JitCompiled, JitFn, JitOptions,
     PJRT_CPU_PLUGIN_PATH_ENV, RematFn, RematOptions, ValueAndGradFn, VjpPullback, VmapFn,
-    VmapOptions, block_until_ready, custom_jvp, custom_vjp, default_backend, default_cpu_backend,
-    device_count, device_get, devices, eval_shape, jit_compile_jaxpr,
-    jit_compile_jaxpr_with_options, jvp, local_device_count, local_devices, make_jaxpr,
-    process_index, trace_to_jaxpr, vjp,
+    VmapOptions, custom_jvp, custom_vjp, default_backend, default_cpu_backend, device_count,
+    devices, eval_shape, jit_compile_jaxpr, jit_compile_jaxpr_with_options, jvp,
+    local_device_count, local_devices, make_jaxpr, process_index, trace_to_jaxpr, vjp,
 };
 pub use _src::core_ops::{JaxExpr, JaxValue, jax_val};
+pub use _src::shard_map::{ShardMap, ShardMapOptions, shard_map};
 pub use api::{
-    checkpoint, checkpoint_with_options, clear_caches, disable_jit, grad, grad_with_options, jit,
-    jit_with_options, remat, remat_with_options, value_and_grad, value_and_grad_with_options, vmap,
-    vmap_with_options,
+    ArrayTree, CustomGradient, DeviceArrayRef, IntoShapedAval, block_until_ready, checkpoint,
+    checkpoint_with_options, clear_caches, current_default_device, custom_gradient,
+    default_device, device_get, disable_jit, eval_shape_array, grad, grad_many, grad_tree,
+    grad_with_options, hessian, jacfwd, jacobian, jacrev, jit, jit_with_options, jvp_array,
+    make_jaxpr_array, remat, remat_with_options, value_and_grad, value_and_grad_many,
+    value_and_grad_tree, value_and_grad_with_options, vjp_array, vmap, vmap_with_options,
 };
 pub use array::Array;
 
@@ -91,6 +96,9 @@ pub fn device_put(
 pub fn device_put_default(
     host: &_src::host_array::HostArray,
 ) -> Result<Array, _src::core::CoreIrError> {
+    if let Some(device) = api::current_default_device() {
+        return device_put(&device.client(), &device, host);
+    }
     _src::api::device_put_default(host).map(Array::from_native)
 }
 pub use jax_macros::{checkpoint, custom_jvp, custom_vjp, grad, jit, remat, value_and_grad, vmap};

@@ -38,25 +38,30 @@ fn map_f64(x: &CoreIrValue, f: impl Fn(f64) -> f64) -> Result<CoreIrValue, Sourc
                 "expected a host array",
             )
         })?;
-    let dtype = match host.dtype() {
-        crate::_src::dtypes::DType::Float64 => crate::_src::dtypes::DType::Float64,
-        _ => crate::_src::dtypes::DType::Float32,
+    let storage = match host.storage() {
+        crate::_src::host_array::HostStorage::F64(values) => {
+            crate::_src::host_array::HostStorage::F64(values.iter().map(|&v| f(v)).collect())
+        }
+        crate::_src::host_array::HostStorage::F32(values) => {
+            crate::_src::host_array::HostStorage::F32(
+                values.iter().map(|&v| f(f64::from(v)) as f32).collect(),
+            )
+        }
+        other => {
+            let out: Vec<f32> = crate::_src::host_array::storage_to_nums(other)
+                .into_iter()
+                .map(|n| f(crate::_src::host_array::num_to_f64(n)) as f32)
+                .collect();
+            crate::_src::host_array::HostStorage::F32(out)
+        }
     };
-    let nums: Vec<crate::_src::host_array::Num> =
-        crate::_src::host_array::storage_to_nums(host.storage())
-            .into_iter()
-            .map(|n| crate::_src::host_array::Num::F(f(crate::_src::host_array::num_to_f64(n))))
-            .collect();
-    let out = crate::_src::host_array::HostArray::from_storage(
-        host.shape().to_vec(),
-        crate::_src::host_array::nums_to_storage(&nums, dtype),
-    )
-    .map_err(|e| {
-        SourceError::new(
-            crate::_src::core::SourceErrorClass::ValueError,
-            e.to_string(),
-        )
-    })?;
+    let out = crate::_src::host_array::HostArray::from_storage(host.shape().to_vec(), storage)
+        .map_err(|e| {
+            SourceError::new(
+                crate::_src::core::SourceErrorClass::ValueError,
+                e.to_string(),
+            )
+        })?;
     Ok(std::sync::Arc::new(out) as CoreIrValue)
 }
 
@@ -169,37 +174,62 @@ pub fn log_softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
         ));
     }
     let last = *shape.last().unwrap();
-    let vals: Vec<f64> = crate::_src::host_array::storage_to_nums(host.storage())
-        .into_iter()
-        .map(crate::_src::host_array::num_to_f64)
-        .collect();
-    let mut out = vec![0.0; vals.len()];
-    if last > 0 {
-        for (in_row, out_row) in vals.chunks_exact(last).zip(out.chunks_exact_mut(last)) {
-            let max_v = in_row.iter().copied().fold(f64::NEG_INFINITY, |a, b| {
-                if a.is_nan() || b.is_nan() {
-                    f64::NAN
-                } else {
-                    a.max(b)
+    let storage = match host.storage() {
+        crate::_src::host_array::HostStorage::F64(vals) => {
+            let mut out = vec![0.0_f64; vals.len()];
+            if last > 0 {
+                for (in_row, out_row) in vals.chunks_exact(last).zip(out.chunks_exact_mut(last)) {
+                    let max_v = in_row.iter().copied().fold(f64::NEG_INFINITY, |a, b| {
+                        if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) }
+                    });
+                    let log_sum_exp = in_row.iter().map(|v| (v - max_v).exp()).sum::<f64>().ln();
+                    for (o, &v) in out_row.iter_mut().zip(in_row.iter()) {
+                        *o = (v - max_v) - log_sum_exp;
+                    }
                 }
-            });
-            let log_sum_exp = in_row.iter().map(|v| (v - max_v).exp()).sum::<f64>().ln();
-            for (o, &v) in out_row.iter_mut().zip(in_row.iter()) {
-                *o = (v - max_v) - log_sum_exp;
             }
+            crate::_src::host_array::HostStorage::F64(out)
         }
-    }
-    let dtype = match host.dtype() {
-        crate::_src::dtypes::DType::Float64 => crate::_src::dtypes::DType::Float64,
-        _ => crate::_src::dtypes::DType::Float32,
+        crate::_src::host_array::HostStorage::F32(vals) => {
+            let mut out = vec![0.0_f32; vals.len()];
+            if last > 0 {
+                for (in_row, out_row) in vals.chunks_exact(last).zip(out.chunks_exact_mut(last)) {
+                    let max_v = in_row.iter().copied().fold(f32::NEG_INFINITY, |a, b| {
+                        if a.is_nan() || b.is_nan() { f32::NAN } else { a.max(b) }
+                    });
+                    let log_sum_exp = in_row
+                        .iter()
+                        .map(|&v| f64::from(v - max_v).exp())
+                        .sum::<f64>()
+                        .ln();
+                    for (o, &v) in out_row.iter_mut().zip(in_row.iter()) {
+                        *o = (f64::from(v - max_v) - log_sum_exp) as f32;
+                    }
+                }
+            }
+            crate::_src::host_array::HostStorage::F32(out)
+        }
+        other => {
+            let vals: Vec<f64> = crate::_src::host_array::storage_to_nums(other)
+                .into_iter()
+                .map(crate::_src::host_array::num_to_f64)
+                .collect();
+            let mut out = vec![0.0_f32; vals.len()];
+            if last > 0 {
+                for (in_row, out_row) in vals.chunks_exact(last).zip(out.chunks_exact_mut(last)) {
+                    let max_v = in_row.iter().copied().fold(f64::NEG_INFINITY, |a, b| {
+                        if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) }
+                    });
+                    let log_sum_exp = in_row.iter().map(|v| (v - max_v).exp()).sum::<f64>().ln();
+                    for (o, &v) in out_row.iter_mut().zip(in_row.iter()) {
+                        *o = ((v - max_v) - log_sum_exp) as f32;
+                    }
+                }
+            }
+            crate::_src::host_array::HostStorage::F32(out)
+        }
     };
-    let nums: Vec<crate::_src::host_array::Num> =
-        out.into_iter().map(crate::_src::host_array::Num::F).collect();
-    let arr = crate::_src::host_array::HostArray::from_storage(
-        shape,
-        crate::_src::host_array::nums_to_storage(&nums, dtype),
-    )
-    .map_err(|e| {
+    let arr = crate::_src::host_array::HostArray::from_storage(shape, storage).map_err(|e| {
         SourceError::new(
             crate::_src::core::SourceErrorClass::ValueError,
             e.to_string(),
@@ -210,8 +240,77 @@ pub fn log_softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
 
 /// Stable `softmax` along the last axis.
 pub fn softmax(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let lsm = log_softmax(x)?;
-    map_f64(&lsm, f64::exp)
+    let host = (&**x as &dyn std::any::Any)
+        .downcast_ref::<crate::_src::host_array::HostArray>()
+        .ok_or_else(|| {
+            SourceError::new(
+                crate::_src::core::SourceErrorClass::TypeError,
+                "expected a host array",
+            )
+        })?;
+    let shape = host.shape().to_vec();
+    if shape.is_empty() {
+        return Err(SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            "softmax requires rank >= 1",
+        ));
+    }
+    let last = *shape.last().unwrap();
+    let storage = match host.storage() {
+        crate::_src::host_array::HostStorage::F64(vals) => {
+            let mut out = vec![0.0_f64; vals.len()];
+            if last > 0 {
+                for (in_row, out_row) in vals.chunks_exact(last).zip(out.chunks_exact_mut(last)) {
+                    let max_v = in_row.iter().copied().fold(f64::NEG_INFINITY, |a, b| {
+                        if a.is_nan() || b.is_nan() { f64::NAN } else { a.max(b) }
+                    });
+                    let mut sum = 0.0_f64;
+                    for (o, &v) in out_row.iter_mut().zip(in_row.iter()) {
+                        let e = (v - max_v).exp();
+                        *o = e;
+                        sum += e;
+                    }
+                    let inv = 1.0 / sum;
+                    for o in out_row.iter_mut() {
+                        *o *= inv;
+                    }
+                }
+            }
+            crate::_src::host_array::HostStorage::F64(out)
+        }
+        crate::_src::host_array::HostStorage::F32(vals) => {
+            let mut out = vec![0.0_f32; vals.len()];
+            if last > 0 {
+                for (in_row, out_row) in vals.chunks_exact(last).zip(out.chunks_exact_mut(last)) {
+                    let max_v = in_row.iter().copied().fold(f32::NEG_INFINITY, |a, b| {
+                        if a.is_nan() || b.is_nan() { f32::NAN } else { a.max(b) }
+                    });
+                    let mut sum = 0.0_f64;
+                    for (o, &v) in out_row.iter_mut().zip(in_row.iter()) {
+                        let e = f64::from(v - max_v).exp();
+                        *o = e as f32;
+                        sum += e;
+                    }
+                    let inv = (1.0 / sum) as f32;
+                    for o in out_row.iter_mut() {
+                        *o *= inv;
+                    }
+                }
+            }
+            crate::_src::host_array::HostStorage::F32(out)
+        }
+        _ => {
+            let lsm = log_softmax(x)?;
+            return map_f64(&lsm, f64::exp);
+        }
+    };
+    let arr = crate::_src::host_array::HostArray::from_storage(shape, storage).map_err(|e| {
+        SourceError::new(
+            crate::_src::core::SourceErrorClass::ValueError,
+            e.to_string(),
+        )
+    })?;
+    Ok(std::sync::Arc::new(arr) as CoreIrValue)
 }
 
 /// Continuously differentiable ELU: `max(x, 0) + min(0, alpha * (exp(x / alpha) - 1))`.

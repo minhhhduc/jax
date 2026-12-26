@@ -27,8 +27,22 @@ fn dtype_of(x: &CoreIrValue) -> Result<crate::_src::dtypes::DType, CoreIrError> 
     Ok(crate::_src::lax::eval::value_as_host_array(x)?.dtype())
 }
 
-/// `chi2.logpdf`.
-pub fn logpdf(
+super::wrap_stats_ops! {
+    /// `chi2.logpdf`.
+    logpdf => logpdf_core(x: X, df: D, loc: L, scale: S),
+    /// `chi2.pdf`.
+    pdf => pdf_core(x: X, df: D, loc: L, scale: S),
+    /// `chi2.cdf`.
+    cdf => cdf_core(x: X, df: D, loc: L, scale: S),
+    /// `chi2.logcdf`.
+    logcdf => logcdf_core(x: X, df: D, loc: L, scale: S),
+    /// `chi2.sf`.
+    sf => sf_core(x: X, df: D, loc: L, scale: S),
+    /// `chi2.logsf`.
+    logsf => logsf_core(x: X, df: D, loc: L, scale: S),
+}
+
+fn logpdf_core(
     x: &CoreIrValue,
     df: &CoreIrValue,
     loc: &CoreIrValue,
@@ -57,8 +71,7 @@ pub fn logpdf(
     jnp::where_(&jnp::less(x, loc)?, &neg_inf, &log_probs)
 }
 
-/// `chi2.pdf`.
-pub fn pdf(
+fn pdf_core(
     x: &CoreIrValue,
     df: &CoreIrValue,
     loc: &CoreIrValue,
@@ -67,8 +80,7 @@ pub fn pdf(
     jnp::exp(&logpdf(x, df, loc, scale)?)
 }
 
-/// `chi2.cdf`.
-pub fn cdf(
+fn cdf_core(
     x: &CoreIrValue,
     df: &CoreIrValue,
     loc: &CoreIrValue,
@@ -90,8 +102,7 @@ pub fn cdf(
     special::gammainc(&jnp::divide(df, &two)?, &bounded)
 }
 
-/// `chi2.logcdf`.
-pub fn logcdf(
+fn logcdf_core(
     x: &CoreIrValue,
     df: &CoreIrValue,
     loc: &CoreIrValue,
@@ -100,8 +111,7 @@ pub fn logcdf(
     jnp::log(&cdf(x, df, loc, scale)?)
 }
 
-/// `chi2.sf`.
-pub fn sf(
+fn sf_core(
     x: &CoreIrValue,
     df: &CoreIrValue,
     loc: &CoreIrValue,
@@ -123,8 +133,7 @@ pub fn sf(
     special::gammaincc(&jnp::divide(df, &two)?, &bounded)
 }
 
-/// `chi2.logsf`.
-pub fn logsf(
+fn logsf_core(
     x: &CoreIrValue,
     df: &CoreIrValue,
     loc: &CoreIrValue,

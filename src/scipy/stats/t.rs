@@ -23,8 +23,14 @@ fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, C
     jnp::astype(&scalar(value)?, dtype)
 }
 
-/// `t.logpdf`.
-pub fn logpdf(
+super::wrap_stats_ops! {
+    /// `t.logpdf`.
+    logpdf => logpdf_core(x: X, df: D, loc: L, scale: S),
+    /// `t.pdf`.
+    pdf => pdf_core(x: X, df: D, loc: L, scale: S),
+}
+
+fn logpdf_core(
     x: &CoreIrValue,
     df: &CoreIrValue,
     loc: &CoreIrValue,
@@ -57,8 +63,7 @@ pub fn logpdf(
     )?)
 }
 
-/// `t.pdf`.
-pub fn pdf(
+fn pdf_core(
     x: &CoreIrValue,
     df: &CoreIrValue,
     loc: &CoreIrValue,

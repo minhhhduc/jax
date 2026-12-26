@@ -59,8 +59,14 @@ fn array_output(values: Vec<f64>, shape: &[usize], dtype: DType) -> CoreIrValue 
     ) as CoreIrValue
 }
 
-/// `jax.scipy.stats.multivariate_normal.logpdf`.
-pub fn logpdf(
+super::wrap_stats_ops! {
+    /// `jax.scipy.stats.multivariate_normal.logpdf`.
+    logpdf => logpdf_core(x: X, mean: M, cov: C; allow_singular: bool),
+    /// `jax.scipy.stats.multivariate_normal.pdf`.
+    pdf => pdf_core(x: X, mean: M, cov: C),
+}
+
+fn logpdf_core(
     x: &CoreIrValue,
     mean: &CoreIrValue,
     cov: &CoreIrValue,
@@ -166,8 +172,7 @@ pub fn logpdf(
     Ok(array_output(outputs, &output_shape, dtype))
 }
 
-/// `jax.scipy.stats.multivariate_normal.pdf`.
-pub fn pdf(
+fn pdf_core(
     x: &CoreIrValue,
     mean: &CoreIrValue,
     cov: &CoreIrValue,

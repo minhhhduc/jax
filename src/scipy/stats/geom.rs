@@ -23,8 +23,14 @@ fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, C
     jnp::astype(&scalar(value)?, dtype)
 }
 
-/// `geom.logpmf`.
-pub fn logpmf(
+super::wrap_stats_ops! {
+    /// `geom.logpmf`.
+    logpmf => logpmf_core(k: K, p: P, loc: L),
+    /// `geom.pmf`.
+    pmf => pmf_core(k: K, p: P, loc: L),
+}
+
+fn logpmf_core(
     k: &CoreIrValue,
     p: &CoreIrValue,
     loc: &CoreIrValue,
@@ -49,8 +55,7 @@ pub fn logpmf(
     jnp::where_(&invalid, &neg_inf, &log_probs)
 }
 
-/// `geom.pmf`.
-pub fn pmf(
+fn pmf_core(
     k: &CoreIrValue,
     p: &CoreIrValue,
     loc: &CoreIrValue,

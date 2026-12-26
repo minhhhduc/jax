@@ -171,6 +171,46 @@ impl Array {
     pub fn as_f32_vec(&self) -> Result<Vec<f32>, CoreIrError> {
         self.native()?.as_f32_vec()
     }
+    pub fn as_f64_vec(&self) -> Result<Vec<f64>, CoreIrError> {
+        let host = self.to_host()?;
+        match host.storage() {
+            crate::_src::host_array::HostStorage::F64(values) => Ok(values.clone()),
+            other => Err(error(
+                SourceErrorClass::ValueError,
+                format!("as_f64_vec requires Float64 array, got {other:?}"),
+            )),
+        }
+    }
+    pub fn as_i32_vec(&self) -> Result<Vec<i32>, CoreIrError> {
+        let host = self.to_host()?;
+        match host.storage() {
+            crate::_src::host_array::HostStorage::I32(values) => Ok(values.clone()),
+            other => Err(error(
+                SourceErrorClass::ValueError,
+                format!("as_i32_vec requires Int32 array, got {other:?}"),
+            )),
+        }
+    }
+    pub fn as_i64_vec(&self) -> Result<Vec<i64>, CoreIrError> {
+        let host = self.to_host()?;
+        match host.storage() {
+            crate::_src::host_array::HostStorage::I64(values) => Ok(values.clone()),
+            other => Err(error(
+                SourceErrorClass::ValueError,
+                format!("as_i64_vec requires Int64 array, got {other:?}"),
+            )),
+        }
+    }
+    pub fn as_bool_vec(&self) -> Result<Vec<bool>, CoreIrError> {
+        let host = self.to_host()?;
+        match host.storage() {
+            crate::_src::host_array::HostStorage::Bool(values) => Ok(values.clone()),
+            other => Err(error(
+                SourceErrorClass::ValueError,
+                format!("as_bool_vec requires Bool array, got {other:?}"),
+            )),
+        }
+    }
     pub fn as_host(&self) -> Option<&HostArray> {
         self.as_native().and_then(NativeArray::as_host)
     }

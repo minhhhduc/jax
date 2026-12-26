@@ -23,8 +23,14 @@ fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, C
     jnp::astype(&scalar(value)?, dtype)
 }
 
-/// `betabinom.logpmf`.
-pub fn logpmf(
+super::wrap_stats_ops! {
+    /// `betabinom.logpmf`.
+    logpmf => logpmf_core(k: K, n: N, a: A, b: B, loc: L),
+    /// `betabinom.pmf`.
+    pmf => pmf_core(k: K, n: N, a: A, b: B, loc: L),
+}
+
+fn logpmf_core(
     k: &CoreIrValue,
     n: &CoreIrValue,
     a: &CoreIrValue,
@@ -69,8 +75,7 @@ pub fn logpmf(
     jnp::where_(&invalid, &typed(f32::NAN, dtype)?, &log_probs)
 }
 
-/// `betabinom.pmf`.
-pub fn pmf(
+fn pmf_core(
     k: &CoreIrValue,
     n: &CoreIrValue,
     a: &CoreIrValue,

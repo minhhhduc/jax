@@ -25,17 +25,65 @@ fn to_f64_vec(array: &HostArray) -> Vec<f64> {
         .collect()
 }
 
+#[doc(hidden)]
+pub trait VqOperand: crate::numpy::NumpyOperand {
+    type Tuple2;
+    fn finish_tuple2(r: Result<(CoreIrValue, CoreIrValue), CoreIrError>) -> Self::Tuple2;
+}
+
+macro_rules! impl_core_vq_operand {
+    ($($ty:ty),*) => {
+        $(
+            impl VqOperand for $ty {
+                type Tuple2 = Result<(CoreIrValue, CoreIrValue), CoreIrError>;
+                fn finish_tuple2(r: Self::Tuple2) -> Self::Tuple2 {
+                    r
+                }
+            }
+        )*
+    };
+}
+impl_core_vq_operand!(CoreIrValue, &CoreIrValue, crate::JaxValue, &crate::JaxValue);
+
+macro_rules! impl_array_vq_operand {
+    ($($ty:ty),*) => {
+        $(
+            impl VqOperand for $ty {
+                type Tuple2 = (crate::Array, crate::Array);
+                fn finish_tuple2(
+                    r: Result<(CoreIrValue, CoreIrValue), CoreIrError>,
+                ) -> Self::Tuple2 {
+                    crate::array::or_panic(r.and_then(|(a, b)| {
+                        Ok((crate::Array::from_core(a)?, crate::Array::from_core(b)?))
+                    }))
+                }
+            }
+        )*
+    };
+}
+impl_array_vq_operand!(crate::Array, &crate::Array);
+
 /// `jax.scipy.cluster.vq.vq`: assign each observation to its nearest code book
 /// entry by Euclidean distance. Returns `(codes, distances)`.
-pub fn vq(
-    obs: &CoreIrValue,
-    code_book: &CoreIrValue,
-) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    vq_with_options(obs, code_book, true)
+pub fn vq<A: VqOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
+    obs: &A,
+    code_book: &B,
+) -> A::Tuple2 {
+    A::finish_tuple2((|| vq_with_options_core(&obs.core_value()?, &code_book.core_value()?, true))())
 }
 
 /// Source-compatible `check_finite` option; JAX intentionally ignores it.
-pub fn vq_with_options(
+pub fn vq_with_options<A: VqOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
+    obs: &A,
+    code_book: &B,
+    check_finite: bool,
+) -> A::Tuple2 {
+    A::finish_tuple2((|| {
+        vq_with_options_core(&obs.core_value()?, &code_book.core_value()?, check_finite)
+    })())
+}
+
+fn vq_with_options_core(
     obs: &CoreIrValue,
     code_book: &CoreIrValue,
     _check_finite: bool,
@@ -186,4 +234,38 @@ pub fn kmeans_lloyd(
         }
     }
     Ok((centroids, distortion / n_obs as f64))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::numpy as jnp;
+
+    #[test]
+    fn vq_array_api_and_core_compat() {
+        let obs = jnp::array([[1.1f32, 2.1, 3.1], [5.9, 4.8, 6.2]]);
+        let cb = jnp::array([
+            [1.0f32, 2.0, 3.0],
+            [2.0, 3.0, 4.0],
+            [3.0, 4.0, 5.0],
+            [4.0, 5.0, 6.0],
+        ]);
+        let (codes, dists): (crate::Array, crate::Array) = vq(&obs, &cb);
+        assert_eq!(codes.shape(), vec![2]);
+        assert_eq!(dists.shape(), vec![2]);
+        let (codes2, dists2): (crate::Array, crate::Array) = vq_with_options(&obs, &cb, false);
+        assert_eq!(codes2.shape(), vec![2]);
+        assert_eq!(dists2.shape(), vec![2]);
+
+        // Higher-ranked fn-pointer backwards compatibility for &CoreIrValue.
+        let _f1: for<'a, 'b> fn(
+            &'a CoreIrValue,
+            &'b CoreIrValue,
+        ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> = vq;
+        let _f2: for<'a, 'b> fn(
+            &'a CoreIrValue,
+            &'b CoreIrValue,
+            bool,
+        ) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> = vq_with_options;
+    }
 }

@@ -34,8 +34,24 @@ fn scaled(
     jnp::divide(&jnp::subtract(x, loc)?, scale)
 }
 
-/// `pareto.logpdf`.
-pub fn logpdf(
+super::wrap_stats_ops! {
+    /// `pareto.logpdf`.
+    logpdf => logpdf_core(x: X, b: B, loc: L, scale: S),
+    /// `pareto.pdf`.
+    pdf => pdf_core(x: X, b: B, loc: L, scale: S),
+    /// `pareto.cdf`.
+    cdf => cdf_core(x: X, b: B, loc: L, scale: S),
+    /// `pareto.logcdf`.
+    logcdf => logcdf_core(x: X, b: B, loc: L, scale: S),
+    /// `pareto.logsf`.
+    logsf => logsf_core(x: X, b: B, loc: L, scale: S),
+    /// `pareto.sf`.
+    sf => sf_core(x: X, b: B, loc: L, scale: S),
+    /// `pareto.ppf`.
+    ppf => ppf_core(q: Q, b: B, loc: L, scale: S),
+}
+
+fn logpdf_core(
     x: &CoreIrValue,
     b: &CoreIrValue,
     loc: &CoreIrValue,
@@ -59,8 +75,7 @@ pub fn logpdf(
     jnp::where_(&jnp::less(&scaled_x, &one)?, &neg_inf, &log_probs)
 }
 
-/// `pareto.pdf`.
-pub fn pdf(
+fn pdf_core(
     x: &CoreIrValue,
     b: &CoreIrValue,
     loc: &CoreIrValue,
@@ -69,8 +84,7 @@ pub fn pdf(
     jnp::exp(&logpdf(x, b, loc, scale)?)
 }
 
-/// `pareto.cdf`.
-pub fn cdf(
+fn cdf_core(
     x: &CoreIrValue,
     b: &CoreIrValue,
     loc: &CoreIrValue,
@@ -89,8 +103,7 @@ pub fn cdf(
     jnp::where_(&jnp::less(&scaled_x, &one)?, &typed(0.0, dtype)?, &cdf)
 }
 
-/// `pareto.logcdf`.
-pub fn logcdf(
+fn logcdf_core(
     x: &CoreIrValue,
     b: &CoreIrValue,
     loc: &CoreIrValue,
@@ -117,8 +130,7 @@ pub fn logcdf(
     )
 }
 
-/// `pareto.logsf`.
-pub fn logsf(
+fn logsf_core(
     x: &CoreIrValue,
     b: &CoreIrValue,
     loc: &CoreIrValue,
@@ -137,8 +149,7 @@ pub fn logsf(
     jnp::where_(&jnp::less(&scaled_x, &one)?, &typed(0.0, dtype)?, &logsf)
 }
 
-/// `pareto.sf`.
-pub fn sf(
+fn sf_core(
     x: &CoreIrValue,
     b: &CoreIrValue,
     loc: &CoreIrValue,
@@ -147,8 +158,7 @@ pub fn sf(
     jnp::exp(&logsf(x, b, loc, scale)?)
 }
 
-/// `pareto.ppf`.
-pub fn ppf(
+fn ppf_core(
     q: &CoreIrValue,
     b: &CoreIrValue,
     loc: &CoreIrValue,

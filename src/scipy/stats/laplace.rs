@@ -22,8 +22,16 @@ fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, C
     jnp::astype(&scalar(value)?, dtype)
 }
 
-/// `laplace.logpdf`.
-pub fn logpdf(
+super::wrap_stats_ops! {
+    /// `laplace.logpdf`.
+    logpdf => logpdf_core(x: X, loc: L, scale: S),
+    /// `laplace.pdf`.
+    pdf => pdf_core(x: X, loc: L, scale: S),
+    /// `laplace.cdf`.
+    cdf => cdf_core(x: X, loc: L, scale: S),
+}
+
+fn logpdf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -38,8 +46,7 @@ pub fn logpdf(
     jnp::negative(&jnp::add(&linear_term, &normalizer)?)
 }
 
-/// `laplace.pdf`.
-pub fn pdf(
+fn pdf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -47,8 +54,7 @@ pub fn pdf(
     jnp::exp(&logpdf(x, loc, scale)?)
 }
 
-/// `laplace.cdf`.
-pub fn cdf(
+fn cdf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
