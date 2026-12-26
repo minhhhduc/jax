@@ -2401,16 +2401,36 @@ impl HostArray {
         let promoted = numpy_promote(x.dtype(), y.dtype())?;
         let x = x.cast(promoted)?;
         let y = y.cast(promoted)?;
-        let cond_values = storage_to_nums(cond.storage());
-        let x_values = storage_to_nums(x.storage());
-        let y_values = storage_to_nums(y.storage());
-        let values: Vec<Num> = cond_values
-            .iter()
-            .zip(x_values.iter())
-            .zip(y_values.iter())
-            .map(|((cond, x), y)| if bool_value(*cond) { *x } else { *y })
-            .collect();
-        Self::from_parts(shape, nums_to_storage(&values, promoted))
+        let out_storage = match (cond.storage(), x.storage(), y.storage()) {
+            (HostStorage::Bool(c), HostStorage::F64(xv), HostStorage::F64(yv)) => HostStorage::F64(
+                c.iter().zip(xv.iter()).zip(yv.iter()).map(|((&k, &a), &b)| if k { a } else { b }).collect(),
+            ),
+            (HostStorage::Bool(c), HostStorage::F32(xv), HostStorage::F32(yv)) => HostStorage::F32(
+                c.iter().zip(xv.iter()).zip(yv.iter()).map(|((&k, &a), &b)| if k { a } else { b }).collect(),
+            ),
+            (HostStorage::Bool(c), HostStorage::I64(xv), HostStorage::I64(yv)) => HostStorage::I64(
+                c.iter().zip(xv.iter()).zip(yv.iter()).map(|((&k, &a), &b)| if k { a } else { b }).collect(),
+            ),
+            (HostStorage::Bool(c), HostStorage::I32(xv), HostStorage::I32(yv)) => HostStorage::I32(
+                c.iter().zip(xv.iter()).zip(yv.iter()).map(|((&k, &a), &b)| if k { a } else { b }).collect(),
+            ),
+            (HostStorage::Bool(c), HostStorage::Bool(xv), HostStorage::Bool(yv)) => HostStorage::Bool(
+                c.iter().zip(xv.iter()).zip(yv.iter()).map(|((&k, &a), &b)| if k { a } else { b }).collect(),
+            ),
+            _ => {
+                let cond_values = storage_to_nums(cond.storage());
+                let x_values = storage_to_nums(x.storage());
+                let y_values = storage_to_nums(y.storage());
+                let values: Vec<Num> = cond_values
+                    .iter()
+                    .zip(x_values.iter())
+                    .zip(y_values.iter())
+                    .map(|((cond, x), y)| if bool_value(*cond) { *x } else { *y })
+                    .collect();
+                nums_to_storage(&values, promoted)
+            }
+        };
+        Self::from_parts(shape, out_storage)
     }
 
     /// Source `np.take(array, indices, axis)` for a 1-D index array.
