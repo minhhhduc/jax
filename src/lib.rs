@@ -74,8 +74,9 @@ pub use _src::api::{
 };
 pub use _src::core_ops::{JaxExpr, JaxValue, jax_val};
 pub use api::{
-    checkpoint, checkpoint_with_options, clear_caches, disable_jit, grad, grad_with_options, jit,
-    jit_with_options, remat, remat_with_options, value_and_grad, value_and_grad_with_options, vmap,
+    ArrayTree, checkpoint, checkpoint_with_options, clear_caches, disable_jit, grad, grad_many,
+    grad_tree, grad_with_options, jit, jit_with_options, remat, remat_with_options,
+    value_and_grad, value_and_grad_many, value_and_grad_tree, value_and_grad_with_options, vmap,
     vmap_with_options,
 };
 pub use array::Array;

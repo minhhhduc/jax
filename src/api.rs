@@ -80,30 +80,263 @@ impl ArrayOutput for (Array, Array) {
     }
 }
 
-impl ArrayOutput for (Array, Array, Array, Array, Array) {
+macro_rules! tuple_array_output {
+    ($count:expr; $($idx:tt : $var:ident),+) => {
+        impl ArrayOutput for ($(tuple_array_output!(@ty $var)),+) {
+            fn into_values(self) -> Result<Vec<CoreIrValue>, CoreIrError> {
+                Ok(vec![$(self.$idx.to_core()?),+])
+            }
+
+            fn from_arrays(arrays: Vec<Array>) -> Result<Self, CoreIrError> {
+                if arrays.len() != $count {
+                    return Err(output_error($count, arrays.len()));
+                }
+                let mut it = arrays.into_iter();
+                Ok(($({ let _ = stringify!($var); it.next().expect("checked output count") }),+))
+            }
+        }
+    };
+    (@ty $var:ident) => { Array };
+}
+
+tuple_array_output!(3; 0: a, 1: b, 2: c);
+tuple_array_output!(4; 0: a, 1: b, 2: c, 3: d);
+tuple_array_output!(5; 0: a, 1: b, 2: c, 3: d, 4: e);
+tuple_array_output!(6; 0: a, 1: b, 2: c, 3: d, 4: e, 5: f);
+
+impl ArrayOutput for Vec<Array> {
     fn into_values(self) -> Result<Vec<CoreIrValue>, CoreIrError> {
-        Ok(vec![
-            self.0.to_core()?,
-            self.1.to_core()?,
-            self.2.to_core()?,
-            self.3.to_core()?,
-            self.4.to_core()?,
-        ])
+        self.iter().map(Array::to_core).collect()
     }
 
     fn from_arrays(arrays: Vec<Array>) -> Result<Self, CoreIrError> {
-        if arrays.len() != 5 {
-            return Err(output_error(5, arrays.len()));
-        }
-        let mut it = arrays.into_iter();
-        Ok((
-            it.next().unwrap(),
-            it.next().unwrap(),
-            it.next().unwrap(),
-            it.next().unwrap(),
-            it.next().unwrap(),
-        ))
+        Ok(arrays)
     }
+}
+
+/// Tree of `Array` leaves supported by `grad_tree` / `value_and_grad_tree`.
+pub trait ArrayTree: Clone {
+    fn flatten_arrays(&self, out: &mut Vec<Array>);
+    fn unflatten_arrays(
+        &self,
+        iter: &mut impl Iterator<Item = Array>,
+    ) -> Result<Self, CoreIrError>;
+}
+
+impl ArrayTree for Array {
+    fn flatten_arrays(&self, out: &mut Vec<Array>) {
+        out.push(self.clone());
+    }
+
+    fn unflatten_arrays(
+        &self,
+        iter: &mut impl Iterator<Item = Array>,
+    ) -> Result<Self, CoreIrError> {
+        iter.next().ok_or_else(|| output_error(1, 0))
+    }
+}
+
+impl<T: ArrayTree> ArrayTree for Vec<T> {
+    fn flatten_arrays(&self, out: &mut Vec<Array>) {
+        for item in self {
+            item.flatten_arrays(out);
+        }
+    }
+
+    fn unflatten_arrays(
+        &self,
+        iter: &mut impl Iterator<Item = Array>,
+    ) -> Result<Self, CoreIrError> {
+        self.iter()
+            .map(|item| item.unflatten_arrays(iter))
+            .collect()
+    }
+}
+
+impl<T: ArrayTree, const N: usize> ArrayTree for [T; N] {
+    fn flatten_arrays(&self, out: &mut Vec<Array>) {
+        for item in self {
+            item.flatten_arrays(out);
+        }
+    }
+
+    fn unflatten_arrays(
+        &self,
+        iter: &mut impl Iterator<Item = Array>,
+    ) -> Result<Self, CoreIrError> {
+        let items = self
+            .iter()
+            .map(|item| item.unflatten_arrays(iter))
+            .collect::<Result<Vec<_>, _>>()?;
+        items
+            .try_into()
+            .map_err(|_| runtime_error("array tree length mismatch"))
+    }
+}
+
+macro_rules! tuple_array_tree {
+    ($($idx:tt : $ty:ident),+) => {
+        impl<$($ty: ArrayTree),+> ArrayTree for ($($ty),+) {
+            fn flatten_arrays(&self, out: &mut Vec<Array>) {
+                $(self.$idx.flatten_arrays(out);)+
+            }
+
+            fn unflatten_arrays(
+                &self,
+                iter: &mut impl Iterator<Item = Array>,
+            ) -> Result<Self, CoreIrError> {
+                Ok(($(self.$idx.unflatten_arrays(iter)?),+))
+            }
+        }
+    };
+}
+
+tuple_array_tree!(0: T0, 1: T1);
+tuple_array_tree!(0: T0, 1: T1, 2: T2);
+tuple_array_tree!(0: T0, 1: T1, 2: T2, 3: T3);
+tuple_array_tree!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4);
+tuple_array_tree!(0: T0, 1: T1, 2: T2, 3: T3, 4: T4, 5: T5);
+
+struct SliceCallable<F> {
+    fun: F,
+}
+
+impl<F: Fn(&[Array]) -> Array> JaxCallable for SliceCallable<F> {
+    fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let arrays = args
+            .iter()
+            .cloned()
+            .map(Array::from_core)
+            .collect::<Result<Vec<_>, _>>()?;
+        (self.fun)(&arrays).into_values()
+    }
+}
+
+struct TreeCallable<F, P> {
+    fun: Rc<F>,
+    template: P,
+}
+
+impl<P: ArrayTree, F: Fn(&P) -> Array> JaxCallable for TreeCallable<F, P> {
+    fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        let arrays = args
+            .iter()
+            .cloned()
+            .map(Array::from_core)
+            .collect::<Result<Vec<_>, _>>()?;
+        let mut iter = arrays.into_iter();
+        let params = self.template.unflatten_arrays(&mut iter)?;
+        if iter.next().is_some() {
+            return Err(runtime_error("unexpected extra leaves in array tree"));
+        }
+        (self.fun)(&params).into_values()
+    }
+}
+
+/// Differentiate a scalar-output function taking `&[Array]` with respect to `options.argnums` in one AD pass.
+pub fn grad_many<'a, F>(fun: F, options: core::GradOptions) -> Box<dyn Fn(&[&Array]) -> Vec<Array> + 'a>
+where
+    F: Fn(&[Array]) -> Array + 'a,
+{
+    let transformed = core::grad_with_options(SliceCallable { fun }, options);
+    Box::new(move |args: &[&Array]| or_panic(call_values(&transformed, args)))
+}
+
+/// Return `(value, grads)` for a scalar-output function taking `&[Array]` in one AD pass.
+pub fn value_and_grad_many<'a, F>(
+    fun: F,
+    options: core::GradOptions,
+) -> Box<dyn Fn(&[&Array]) -> (Array, Vec<Array>) + 'a>
+where
+    F: Fn(&[Array]) -> Array + 'a,
+{
+    let transformed = core::value_and_grad_with_options(SliceCallable { fun }, options);
+    Box::new(move |args: &[&Array]| {
+        or_panic((|| {
+            let values = args
+                .iter()
+                .map(|arg| arg.to_core())
+                .collect::<Result<Vec<_>, _>>()?;
+            let (value, grads) = transformed.call(&values)?;
+            let value = Array::from_core(value)?;
+            let grads = grads
+                .into_iter()
+                .map(Array::from_core)
+                .collect::<Result<Vec<_>, _>>()?;
+            Ok((value, grads))
+        })())
+    })
+}
+
+/// Differentiate a scalar-output function with respect to every leaf of an `ArrayTree` in one AD pass.
+pub fn grad_tree<'a, P, F>(fun: F) -> Box<dyn Fn(&P) -> P + 'a>
+where
+    P: ArrayTree + 'a,
+    F: Fn(&P) -> Array + 'a,
+{
+    let fun = Rc::new(fun);
+    Box::new(move |params: &P| {
+        or_panic((|| {
+            let mut leaves = Vec::new();
+            params.flatten_arrays(&mut leaves);
+            let options = core::GradOptions::new().with_argnums((0..leaves.len()).collect::<Vec<_>>());
+            let values = leaves
+                .iter()
+                .map(Array::to_core)
+                .collect::<Result<Vec<_>, _>>()?;
+            let callable = TreeCallable {
+                fun: Rc::clone(&fun),
+                template: params.clone(),
+            };
+            let grads = core::grad_with_options(callable, options)
+                .call(&values)?
+                .into_iter()
+                .map(Array::from_core)
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut iter = grads.into_iter();
+            let result = params.unflatten_arrays(&mut iter)?;
+            if iter.next().is_some() {
+                return Err(runtime_error("unexpected extra gradient leaves in array tree"));
+            }
+            Ok(result)
+        })())
+    })
+}
+
+/// Return `(value, grad_tree)` for a scalar-output function over any `ArrayTree` in one AD pass.
+pub fn value_and_grad_tree<'a, P, F>(fun: F) -> Box<dyn Fn(&P) -> (Array, P) + 'a>
+where
+    P: ArrayTree + 'a,
+    F: Fn(&P) -> Array + 'a,
+{
+    let fun = Rc::new(fun);
+    Box::new(move |params: &P| {
+        or_panic((|| {
+            let mut leaves = Vec::new();
+            params.flatten_arrays(&mut leaves);
+            let options = core::GradOptions::new().with_argnums((0..leaves.len()).collect::<Vec<_>>());
+            let values = leaves
+                .iter()
+                .map(Array::to_core)
+                .collect::<Result<Vec<_>, _>>()?;
+            let callable = TreeCallable {
+                fun: Rc::clone(&fun),
+                template: params.clone(),
+            };
+            let (value, grads) = core::value_and_grad_with_options(callable, options).call(&values)?;
+            let value = Array::from_core(value)?;
+            let grads = grads
+                .into_iter()
+                .map(Array::from_core)
+                .collect::<Result<Vec<_>, _>>()?;
+            let mut iter = grads.into_iter();
+            let grad_tree = params.unflatten_arrays(&mut iter)?;
+            if iter.next().is_some() {
+                return Err(runtime_error("unexpected extra gradient leaves in array tree"));
+            }
+            Ok((value, grad_tree))
+        })())
+    })
 }
 
 struct Adapter<F, Signature> {

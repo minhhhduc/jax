@@ -3,7 +3,9 @@ use std::borrow::Borrow;
 
 use crate::_src::core::{CoreIrError, CoreIrValue};
 use crate::_src::dtypes::DType;
-use crate::_src::numpy::{array_creation, lax_numpy as core, tensor_contractions, ufuncs};
+use crate::_src::numpy::{
+    array_creation, lax_numpy as core, reductions, tensor_contractions, ufuncs,
+};
 use crate::Array;
 use crate::array::or_panic;
 
@@ -59,6 +61,45 @@ macro_rules! matrices {
     )*};
 }
 matrices!(f32, f64, i32, i64, bool);
+
+trait NdarrayScalar: Copy {
+    fn into_core_vec(flat: Vec<Self>) -> Result<CoreIrValue, CoreIrError>;
+}
+macro_rules! impl_ndarray_scalar {
+    ($($ty:ty),*) => {
+        $(
+            impl NdarrayScalar for $ty {
+                fn into_core_vec(flat: Vec<Self>) -> Result<CoreIrValue, CoreIrError> {
+                    core::asarray(flat)
+                }
+            }
+        )*
+    };
+}
+impl_ndarray_scalar!(f32, f64, i32, i64, bool);
+
+impl<S, D, T> IntoPublicArray for &ndarray::ArrayBase<S, D>
+where
+    S: ndarray::Data<Elem = T>,
+    D: ndarray::Dimension,
+    T: NdarrayScalar,
+{
+    fn into_public_array(self) -> Result<CoreIrValue, CoreIrError> {
+        let shape: Vec<isize> = self.shape().iter().map(|&d| d as isize).collect();
+        let flat: Vec<T> = self.iter().copied().collect();
+        core::reshape(&T::into_core_vec(flat)?, &shape)
+    }
+}
+impl<S, D, T> IntoPublicArray for ndarray::ArrayBase<S, D>
+where
+    S: ndarray::DataOwned<Elem = T>,
+    D: ndarray::Dimension,
+    T: NdarrayScalar,
+{
+    fn into_public_array(self) -> Result<CoreIrValue, CoreIrError> {
+        (&self).into_public_array()
+    }
+}
 
 pub fn try_array(value: impl IntoPublicArray) -> Result<Array, CoreIrError> {
     let mut value = value.into_public_array()?;
@@ -207,6 +248,25 @@ binary!(maximum, try_maximum, ufuncs);
 binary!(minimum, try_minimum, ufuncs);
 binary!(matmul, try_matmul, tensor_contractions);
 binary!(dot, try_dot, tensor_contractions);
+binary!(power, try_power, ufuncs);
+binary!(equal, try_equal, ufuncs);
+binary!(not_equal, try_not_equal, ufuncs);
+binary!(less, try_less, ufuncs);
+binary!(less_equal, try_less_equal, ufuncs);
+binary!(greater, try_greater, ufuncs);
+binary!(greater_equal, try_greater_equal, ufuncs);
+binary!(logical_and, try_logical_and, ufuncs);
+binary!(logical_or, try_logical_or, ufuncs);
+binary!(logical_xor, try_logical_xor, ufuncs);
+binary!(fmax, try_fmax, ufuncs);
+binary!(fmin, try_fmin, ufuncs);
+binary!(floor_divide, try_floor_divide, ufuncs);
+binary!(remainder, try_remainder, ufuncs);
+binary!(fmod, try_fmod, ufuncs);
+binary!(logaddexp, try_logaddexp, ufuncs);
+binary!(logaddexp2, try_logaddexp2, ufuncs);
+binary!(hypot, try_hypot, ufuncs);
+binary!(arctan2, try_arctan2, ufuncs);
 
 fn unary_result(
     a: &Array,
@@ -252,6 +312,27 @@ unary!(sin, try_sin, true);
 unary!(cos, try_cos, true);
 unary!(sqrt, try_sqrt, true);
 unary!(abs, try_abs, false);
+unary!(tan, try_tan, true);
+unary!(arcsin, try_arcsin, true);
+unary!(arccos, try_arccos, true);
+unary!(arctan, try_arctan, true);
+unary!(sinh, try_sinh, true);
+unary!(cosh, try_cosh, true);
+unary!(tanh, try_tanh, true);
+unary!(exp2, try_exp2, true);
+unary!(expm1, try_expm1, true);
+unary!(log1p, try_log1p, true);
+unary!(log2, try_log2, true);
+unary!(cbrt, try_cbrt, true);
+unary!(reciprocal, try_reciprocal, true);
+unary!(arcsinh, try_arcsinh, true);
+unary!(arccosh, try_arccosh, true);
+unary!(arctanh, try_arctanh, true);
+unary!(floor, try_floor, false);
+unary!(ceil, try_ceil, false);
+unary!(sign, try_sign, false);
+unary!(square, try_square, false);
+unary!(logical_not, try_logical_not, false);
 
 pub fn try_sum(a: impl Borrow<Array>) -> Result<Array, CoreIrError> {
     let a = a.borrow();
@@ -392,3 +473,129 @@ creation!(zeros, try_zeros, (shape: &[usize], dtype: DType));
 creation!(ones, try_ones, (shape: &[usize], dtype: DType));
 creation!(arange, try_arange, (start: f32, stop: f32, step: f32));
 creation!(linspace, try_linspace, (start: f64, stop: f64, num: usize, endpoint: bool, dtype: DType));
+
+macro_rules! op_unary_borrowed {
+    ($($name:ident => $module:ident),+ $(,)?) => {
+        $(
+            pub fn $name<A: NumpyOperand + ?Sized>(a: &A) -> A::Output {
+                A::finish(a.core_value().and_then(|v| $module::$name(&v)))
+            }
+        )+
+    };
+}
+
+macro_rules! op_with_args {
+    ($($name:ident($($arg:ident: $ty:ty),*) => $module:ident),+ $(,)?) => {
+        $(
+            pub fn $name<A: NumpyOperand + ?Sized>(a: &A, $($arg: $ty),*) -> A::Output {
+                A::finish(a.core_value().and_then(|v| $module::$name(&v, $($arg),*)))
+            }
+        )+
+    };
+}
+
+op_unary_borrowed!(
+    ravel => core,
+    atleast_1d => core,
+    atleast_2d => core,
+    atleast_3d => core,
+    trace => core,
+    flipud => core,
+    fliplr => core,
+    matrix_transpose => core,
+);
+
+op_with_args!(
+    squeeze(axis: Option<&[isize]>) => core,
+    expand_dims(axis: isize) => core,
+    broadcast_to(shape: &[usize]) => core,
+    astype(dtype: DType) => core,
+    swapaxes(axis1: isize, axis2: isize) => core,
+    tile(reps: &[usize]) => core,
+    triu(k: isize) => core,
+    tril(k: isize) => core,
+    diag(k: isize) => core,
+    diagflat(k: isize) => core,
+    argmax(axis: Option<isize>, index_dtype: DType) => core,
+    argmin(axis: Option<isize>, index_dtype: DType) => core,
+    zeros_like(dtype: Option<DType>) => array_creation,
+    ones_like(dtype: Option<DType>) => array_creation,
+    full_like(fill_value: crate::_src::host_array::HostScalar) => array_creation,
+    prod(axis: Option<&[isize]>, keepdims: bool) => reductions,
+    max(axis: Option<&[isize]>, keepdims: bool) => reductions,
+    min(axis: Option<&[isize]>, keepdims: bool) => reductions,
+    any(axis: Option<&[isize]>, keepdims: bool) => reductions,
+    all(axis: Option<&[isize]>, keepdims: bool) => reductions,
+    var(axis: Option<&[isize]>, ddof: f64, keepdims: bool) => reductions,
+    std(axis: Option<&[isize]>, ddof: f64, keepdims: bool) => reductions,
+);
+
+pub fn clip<A: NumpyOperand + ?Sized>(
+    x: &A,
+    min: Option<&A>,
+    max: Option<&A>,
+) -> A::Output {
+    A::finish((|| {
+        let xv = x.core_value()?;
+        let min_v = min.map(NumpyOperand::core_value).transpose()?;
+        let max_v = max.map(NumpyOperand::core_value).transpose()?;
+        core::clip(&xv, min_v.as_ref(), max_v.as_ref())
+    })())
+}
+
+pub fn try_sum_axis(
+    a: impl Borrow<Array>,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<Array, CoreIrError> {
+    Array::from_core(reductions::sum(&a.borrow().to_core()?, axis, keepdims)?)
+}
+pub fn sum_axis(a: impl Borrow<Array>, axis: Option<&[isize]>, keepdims: bool) -> Array {
+    or_panic(try_sum_axis(a, axis, keepdims))
+}
+pub fn try_mean_axis(
+    a: impl Borrow<Array>,
+    axis: Option<&[isize]>,
+    keepdims: bool,
+) -> Result<Array, CoreIrError> {
+    Array::from_core(reductions::mean(&a.borrow().to_core()?, axis, keepdims)?)
+}
+pub fn mean_axis(a: impl Borrow<Array>, axis: Option<&[isize]>, keepdims: bool) -> Array {
+    or_panic(try_mean_axis(a, axis, keepdims))
+}
+
+pub fn try_concat(arrays: &[&Array], axis: isize) -> Result<Array, CoreIrError> {
+    let vals = arrays
+        .iter()
+        .map(|a| a.to_core())
+        .collect::<Result<Vec<_>, _>>()?;
+    Array::from_core(core::concatenate(&vals, axis)?)
+}
+pub fn concat(arrays: &[&Array], axis: isize) -> Array {
+    or_panic(try_concat(arrays, axis))
+}
+pub fn try_stack_arrays(arrays: &[&Array], axis: isize) -> Result<Array, CoreIrError> {
+    let vals = arrays
+        .iter()
+        .map(|a| a.to_core())
+        .collect::<Result<Vec<_>, _>>()?;
+    Array::from_core(core::stack(&vals, axis)?)
+}
+pub fn stack_arrays(arrays: &[&Array], axis: isize) -> Array {
+    or_panic(try_stack_arrays(arrays, axis))
+}
+pub fn try_eye_array(size: usize, dtype: DType) -> Result<Array, CoreIrError> {
+    Array::from_core(core::eye(size, dtype)?)
+}
+pub fn eye_array(size: usize, dtype: DType) -> Array {
+    or_panic(try_eye_array(size, dtype))
+}
+pub fn try_full_array(
+    shape: &[usize],
+    value: crate::_src::host_array::HostScalar,
+) -> Result<Array, CoreIrError> {
+    Array::from_core(array_creation::full(shape, value)?)
+}
+pub fn full_array(shape: &[usize], value: crate::_src::host_array::HostScalar) -> Array {
+    or_panic(try_full_array(shape, value))
+}

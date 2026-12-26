@@ -38,90 +38,103 @@ fn binary(
     ))
 }
 
+use crate::numpy::NumpyOperand;
+
 /// `jax.scipy.special.gammaln`.
-pub fn gammaln(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn gammaln_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     unary(x, reference::lgamma)
+}
+pub fn gammaln<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| gammaln_core(&v)))
 }
 
 /// `jax.scipy.special.digamma`.
-pub fn digamma(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(x, reference::digamma)
+pub fn digamma<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| unary(&v, reference::digamma)))
 }
 
 /// `jax.scipy.special.expit`.
-pub fn expit(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(x, reference::expit)
+pub fn expit<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| unary(&v, reference::expit)))
 }
 
 /// `jax.scipy.special.logit`.
-pub fn logit(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(x, reference::logit)
+pub fn logit<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| unary(&v, reference::logit)))
 }
 
 /// `jax.scipy.special.ndtr`.
-pub fn ndtr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(x, reference::ndtr)
+pub fn ndtr<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| unary(&v, reference::ndtr)))
 }
 
 /// `jax.scipy.special.log_ndtr`.
-pub fn log_ndtr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(x, reference::log_ndtr)
+pub fn log_ndtr<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| unary(&v, reference::log_ndtr)))
 }
 
 /// `jax.scipy.special.ndtri`.
-pub fn ndtri(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(x, reference::ndtri)
+pub fn ndtri<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| unary(&v, reference::ndtri)))
 }
 
 /// `jax.scipy.special.erf`.
-pub fn erf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(x, reference::erf)
+pub fn erf<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| unary(&v, reference::erf)))
 }
 
 /// `jax.scipy.special.erfc`.
-pub fn erfc(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(x, reference::erfc)
+pub fn erfc<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| unary(&v, reference::erfc)))
 }
 
 /// `jax.scipy.special.erfinv`.
-pub fn erfinv(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(x, reference::erf_inv)
+pub fn erfinv<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| unary(&v, reference::erf_inv)))
 }
 
 /// `jax.scipy.special.betainc`.
-pub fn betainc(
-    a: &CoreIrValue,
-    b: &CoreIrValue,
-    x: &CoreIrValue,
-) -> Result<CoreIrValue, CoreIrError> {
-    Ok(wrap(
-        reference::betainc(
-            &value_as_host_array(a)?,
-            &value_as_host_array(b)?,
-            &value_as_host_array(x)?,
-        )
-        .map_err(host_error)?,
-    ))
+pub fn betainc<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized, X: NumpyOperand + ?Sized>(
+    a: &A,
+    b: &B,
+    x: &X,
+) -> A::Output {
+    A::finish((|| {
+        let av = a.core_value()?;
+        let bv = b.core_value()?;
+        let xv = x.core_value()?;
+        Ok(wrap(
+            reference::betainc(
+                &value_as_host_array(&av)?,
+                &value_as_host_array(&bv)?,
+                &value_as_host_array(&xv)?,
+            )
+            .map_err(host_error)?,
+        ))
+    })())
 }
 
 /// `jax.scipy.special.gammainc`.
-pub fn gammainc(a: &CoreIrValue, x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    binary(a, x, reference::igamma)
+pub fn gammainc<A: NumpyOperand + ?Sized, X: NumpyOperand + ?Sized>(a: &A, x: &X) -> A::Output {
+    A::finish((|| binary(&a.core_value()?, &x.core_value()?, reference::igamma))())
 }
 
 /// `jax.scipy.special.gammaincc`.
-pub fn gammaincc(a: &CoreIrValue, x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    binary(a, x, reference::igammac)
+pub fn gammaincc<A: NumpyOperand + ?Sized, X: NumpyOperand + ?Sized>(a: &A, x: &X) -> A::Output {
+    A::finish((|| binary(&a.core_value()?, &x.core_value()?, reference::igammac))())
 }
 
 /// `jax.scipy.special.gamma` for real operands.
-pub fn gamma(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn gamma_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     crate::_src::scipy::gamma::gamma_real(x)
+}
+pub fn gamma<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| gamma_core(&v)))
 }
 
 /// `jax.scipy.special.betaln`.
-pub fn betaln(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    crate::_src::scipy::betaln::betaln(a, b)
+pub fn betaln<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(a: &A, b: &B) -> A::Output {
+    A::finish((|| crate::_src::scipy::betaln::betaln(&a.core_value()?, &b.core_value()?))())
 }
 
 fn is_complex_dtype(dtype: crate::_src::dtypes::DType) -> bool {
@@ -151,7 +164,7 @@ fn gammasgn_f64(value: f64) -> f64 {
 }
 
 /// `jax.scipy.special.beta` for real operands (`gammasgn(a)*gammasgn(b)*gammasgn(a+b)*exp(betaln(a, b))`).
-pub fn beta(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn beta_core(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let lhs = value_as_host_array(a)?;
     let rhs = value_as_host_array(b)?;
     if is_complex_dtype(lhs.dtype()) || is_complex_dtype(rhs.dtype()) {
@@ -177,15 +190,18 @@ pub fn beta(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError
         .map_err(host_error)?;
     Ok(wrap(result))
 }
+pub fn beta<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(a: &A, b: &B) -> A::Output {
+    A::finish((|| beta_core(&a.core_value()?, &b.core_value()?))())
+}
 
 /// `jax.scipy.special.bessel_i0e`.
-pub fn bessel_i0e(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(x, reference::bessel_i0e)
+pub fn bessel_i0e<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| unary(&v, reference::bessel_i0e)))
 }
 
 /// `jax.scipy.special.bessel_i1e`.
-pub fn bessel_i1e(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    unary(x, reference::bessel_i1e)
+pub fn bessel_i1e<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| unary(&v, reference::bessel_i1e)))
 }
 
 // ---------------------------------------------------------------------------
@@ -214,7 +230,7 @@ fn inf_like(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 
 /// `jax.scipy.special.xlogy`: `x * log(y)` with `xlogy(0, y) = 0`, except that
 /// a NaN `y` still propagates.
-pub fn xlogy(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn xlogy_core(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let promoted = crate::_src::scipy::stats::promote_args_inexact(&[x, y])?;
     let (x, y) = (&promoted[0], &promoted[1]);
     let product = jnp::multiply(x, &jnp::log(y)?)?;
@@ -223,9 +239,12 @@ pub fn xlogy(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     let nan_case = jnp::where_(&nan_y, &nan_like(x)?, &const_like(x, 0.0)?)?;
     jnp::where_(&zero_x, &nan_case, &product)
 }
+pub fn xlogy<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(x: &A, y: &B) -> A::Output {
+    A::finish((|| xlogy_core(&x.core_value()?, &y.core_value()?))())
+}
 
 /// `jax.scipy.special.xlog1py`: `x * log1p(y)` with `xlog1py(0, y) = 0`.
-pub fn xlog1py(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn xlog1py_core(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let promoted = crate::_src::scipy::stats::promote_args_inexact(&[x, y])?;
     let (x, y) = (&promoted[0], &promoted[1]);
     let product = jnp::multiply(x, &jnp::log1p(y)?)?;
@@ -234,9 +253,12 @@ pub fn xlog1py(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrEr
     let nan_case = jnp::where_(&nan_y, &nan_like(x)?, &const_like(x, 0.0)?)?;
     jnp::where_(&zero_x, &nan_case, &product)
 }
+pub fn xlog1py<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(x: &A, y: &B) -> A::Output {
+    A::finish((|| xlog1py_core(&x.core_value()?, &y.core_value()?))())
+}
 
 /// `jax.scipy.special.factorial` (`exact=True` is a `NotImplementedError`).
-pub fn factorial(n: &CoreIrValue, exact: bool) -> Result<CoreIrValue, CoreIrError> {
+fn factorial_core(n: &CoreIrValue, exact: bool) -> Result<CoreIrValue, CoreIrError> {
     if exact {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::NotImplementedError,
@@ -250,12 +272,15 @@ pub fn factorial(n: &CoreIrValue, exact: bool) -> Result<CoreIrValue, CoreIrErro
     let one = const_like(n, 1.0)?;
     let safe = jnp::where_(&negative, &zero, n)?;
     let shifted = jnp::add(&safe, &one)?;
-    let result = gamma(&shifted)?;
+    let result = gamma_core(&shifted)?;
     jnp::where_(&negative, &zero, &result)
+}
+pub fn factorial<X: NumpyOperand + ?Sized>(n: &X, exact: bool) -> X::Output {
+    X::finish(n.core_value().and_then(|v| factorial_core(&v, exact)))
 }
 
 /// `jax.scipy.special.comb` (`exact` is not a JAX parameter).
-pub fn comb(
+fn comb_core(
     n: &CoreIrValue,
     k: &CoreIrValue,
     repetition: bool,
@@ -267,7 +292,7 @@ pub fn comb(
         let n_nonneg = jnp::greater_equal(n, &const_like(n, 0.0)?)?;
         let cond = jnp::logical_and(&k_zero, &n_nonneg)?;
         let shifted = jnp::subtract(&jnp::add(n, k)?, &const_like(n, 1.0)?)?;
-        let result = comb(&shifted, k, false)?;
+        let result = comb_core(&shifted, k, false)?;
         return jnp::where_(&cond, &const_like(n, 1.0)?, &result);
     }
     let zero = const_like(n, 0.0)?;
@@ -280,17 +305,24 @@ pub fn comb(
     let safe_k = jnp::where_(&cond, k, &zero)?;
     let log_result = jnp::subtract(
         &jnp::subtract(
-            &gammaln(&jnp::add(&safe_n, &one)?)?,
-            &gammaln(&jnp::add(&safe_k, &one)?)?,
+            &gammaln_core(&jnp::add(&safe_n, &one)?)?,
+            &gammaln_core(&jnp::add(&safe_k, &one)?)?,
         )?,
-        &gammaln(&jnp::add(&jnp::subtract(&safe_n, &safe_k)?, &one)?)?,
+        &gammaln_core(&jnp::add(&jnp::subtract(&safe_n, &safe_k)?, &one)?)?,
     )?;
     let result = jnp::exp(&log_result)?;
     jnp::where_(&cond, &result, &zero)
 }
+pub fn comb<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
+    n: &A,
+    k: &B,
+    repetition: bool,
+) -> A::Output {
+    A::finish((|| comb_core(&n.core_value()?, &k.core_value()?, repetition))())
+}
 
 /// `jax.scipy.special.entr`.
-pub fn entr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn entr_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     if is_complex_dtype(value_as_host_array(x)?.dtype()) {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
@@ -308,6 +340,9 @@ pub fn entr(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let zero_case = jnp::where_(&negative, &neg_inf, &zero)?;
     let res = jnp::where_(&positive, &entropy, &zero_case)?;
     jnp::where_(&is_nan, &nan_like(x)?, &res)
+}
+pub fn entr<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| entr_core(&v)))
 }
 
 /// Elementwise `x * ln(y)` returning `0.0` when `x == 0.0`, propagating NaN `y`

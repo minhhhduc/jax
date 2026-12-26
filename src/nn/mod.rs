@@ -95,19 +95,132 @@ pub fn has_nn_export(name: &str) -> bool {
     NN_PUBLIC_EXPORTS.contains(&name)
 }
 
+/// Operand accepted by `jax::nn` functions (`Array` returns `Array`; `&CoreIrValue` keeps `Result`).
+#[doc(hidden)]
+pub trait NnOperand {
+    type Output;
+    fn core_value(&self) -> Result<CoreIrValue, SourceError>;
+    fn finish(result: Result<CoreIrValue, SourceError>) -> Self::Output;
+}
+
+impl NnOperand for CoreIrValue {
+    type Output = Result<CoreIrValue, SourceError>;
+    fn core_value(&self) -> Result<CoreIrValue, SourceError> {
+        Ok(self.clone())
+    }
+    fn finish(result: Self::Output) -> Self::Output {
+        result
+    }
+}
+impl NnOperand for &CoreIrValue {
+    type Output = Result<CoreIrValue, SourceError>;
+    fn core_value(&self) -> Result<CoreIrValue, SourceError> {
+        Ok((*self).clone())
+    }
+    fn finish(result: Self::Output) -> Self::Output {
+        result
+    }
+}
+impl NnOperand for crate::Array {
+    type Output = crate::Array;
+    fn core_value(&self) -> Result<CoreIrValue, SourceError> {
+        self.to_core().map_err(|err| source_error(err.to_string()))
+    }
+    fn finish(result: Result<CoreIrValue, SourceError>) -> Self::Output {
+        crate::array::or_panic(
+            result
+                .map_err(CoreIrError::Source)
+                .and_then(crate::Array::from_core),
+        )
+    }
+}
+impl NnOperand for &crate::Array {
+    type Output = crate::Array;
+    fn core_value(&self) -> Result<CoreIrValue, SourceError> {
+        self.to_core().map_err(|err| source_error(err.to_string()))
+    }
+    fn finish(result: Result<CoreIrValue, SourceError>) -> Self::Output {
+        crate::array::or_panic(
+            result
+                .map_err(CoreIrError::Source)
+                .and_then(crate::Array::from_core),
+        )
+    }
+}
+
+macro_rules! nn_unary {
+    ($($name:ident),+ $(,)?) => {
+        $(
+            pub fn $name<X: NnOperand + ?Sized>(x: &X) -> X::Output {
+                X::finish(x.core_value().and_then(|v| crate::_src::nn::functions::$name(&v)))
+            }
+        )+
+    };
+}
+
+macro_rules! nn_binary {
+    ($($name:ident($arg:ident: $ty:ty)),+ $(,)?) => {
+        $(
+            pub fn $name<X: NnOperand + ?Sized>(x: &X, $arg: $ty) -> X::Output {
+                X::finish(x.core_value().and_then(|v| crate::_src::nn::functions::$name(&v, $arg)))
+            }
+        )+
+    };
+}
+
+nn_unary!(
+    log1mexp,
+    relu,
+    sigmoid,
+    log_sigmoid,
+    softplus,
+    silu,
+    swish,
+    log_softmax,
+    softmax,
+    selu,
+    mish,
+    logsumexp,
+    identity,
+    sparse_plus,
+    soft_sign,
+    sparse_sigmoid,
+    hard_tanh,
+    relu6,
+    hard_sigmoid,
+    hard_silu,
+    glu,
+    logmeanexp,
+);
+
+nn_binary!(
+    leaky_relu(negative_slope: f64),
+    elu(alpha: f64),
+    gelu(approximate: bool),
+    celu(alpha: f64),
+    squareplus(b: f64),
+    standardize(epsilon: f64),
+    one_hot(num_classes: usize),
+);
+
 /// Public alias required by `jax.nn.__init__.py`.
-pub fn hard_swish(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    crate::_src::nn::functions::hard_silu(x)
+pub fn hard_swish<X: NnOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(
+        x.core_value()
+            .and_then(|v| crate::_src::nn::functions::hard_silu(&v)),
+    )
 }
 
 /// Public `jax.numpy.tanh` alias used by the source `jax.nn` facade.
-pub fn tanh(x: &CoreIrValue) -> Result<CoreIrValue, SourceError> {
-    let host = (&**x as &dyn std::any::Any)
-        .downcast_ref::<crate::_src::host_array::HostArray>()
-        .ok_or_else(|| source_error("expected a host array"))?;
-    let result =
-        crate::_src::lax_reference::tanh(host).map_err(|error| source_error(error.to_string()))?;
-    Ok(Arc::new(result) as CoreIrValue)
+pub fn tanh<X: NnOperand + ?Sized>(x: &X) -> X::Output {
+    X::finish(x.core_value().and_then(|v| {
+        let host = (&*v as &dyn std::any::Any)
+            .downcast_ref::<crate::_src::host_array::HostArray>()
+            .ok_or_else(|| source_error("expected a host array"))?;
+        let result = crate::_src::lax_reference::tanh(host)
+            .map_err(|error| source_error(error.to_string()))?;
+        Ok(Arc::new(result) as CoreIrValue)
+    }))
 }
 
 /// Build the source scaled-dot quantization descriptor without touching a native kernel.

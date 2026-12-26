@@ -427,3 +427,417 @@ fn optional_live_pjrt_cpu_jit_cache_and_compositions() {
     assert_eq!(sq_grad_out.shape(), &[4]);
     assert_close(&sq_grad_out.as_f32_vec().unwrap(), &[3.0, -4.0, 6.0, 9.0], 1e-4);
 }
+
+#[test]
+fn grad_many_and_tree_single_pass_wrappers() {
+    let w1 = jnp::array(2.0_f32);
+    let b1 = jnp::array(3.0_f32);
+    let w2 = jnp::array(4.0_f32);
+    let b2 = jnp::array(5.0_f32);
+
+    // f(w1, b1, w2, b2) = w1*b1 + w2*b2^2
+    let (val, grads) = jax::value_and_grad_many(
+        |p: &[Array]| &p[0] * &p[1] + &p[2] * &p[3] * &p[3],
+        GradOptions::new().with_argnums([0, 1, 2, 3]),
+    )(&[&w1, &b1, &w2, &b2]);
+    assert_close(&val.as_f32_vec().unwrap(), &[106.0], 1e-4);
+    assert_eq!(grads.len(), 4);
+    assert_close(&grads[0].as_f32_vec().unwrap(), &[3.0], 1e-4);
+    assert_close(&grads[1].as_f32_vec().unwrap(), &[2.0], 1e-4);
+    assert_close(&grads[2].as_f32_vec().unwrap(), &[25.0], 1e-4);
+    assert_close(&grads[3].as_f32_vec().unwrap(), &[40.0], 1e-4);
+
+    let g_only = jax::grad_many(
+        |p: &[Array]| &p[0] * &p[1] + &p[2] * &p[3] * &p[3],
+        GradOptions::new().with_argnums([1, 3]),
+    )(&[&w1, &b1, &w2, &b2]);
+    assert_eq!(g_only.len(), 2);
+    assert_close(&g_only[0].as_f32_vec().unwrap(), &[2.0], 1e-4);
+    assert_close(&g_only[1].as_f32_vec().unwrap(), &[40.0], 1e-4);
+
+    // Nested tuple ArrayTree: ((w1, b1), (w2, b2))
+    let params = ((w1.clone(), b1.clone()), (w2.clone(), b2.clone()));
+    let (tval, ((gw1, gb1), (gw2, gb2))) = jax::value_and_grad_tree(
+        |((w1, b1), (w2, b2)): &((Array, Array), (Array, Array))| w1 * b1 + w2 * b2 * b2,
+    )(&params);
+    assert_close(&tval.as_f32_vec().unwrap(), &[106.0], 1e-4);
+    assert_close(&gw1.as_f32_vec().unwrap(), &[3.0], 1e-4);
+    assert_close(&gb1.as_f32_vec().unwrap(), &[2.0], 1e-4);
+    assert_close(&gw2.as_f32_vec().unwrap(), &[25.0], 1e-4);
+    assert_close(&gb2.as_f32_vec().unwrap(), &[40.0], 1e-4);
+
+    // Vec<Array> ArrayTree
+    let vec_params = vec![w1, b1, w2, b2];
+    let vec_grads = jax::grad_tree(|p: &Vec<Array>| &p[0] * &p[1] + &p[2] * &p[3] * &p[3])(&vec_params);
+    assert_eq!(vec_grads.len(), 4);
+    assert_close(&vec_grads[0].as_f32_vec().unwrap(), &[3.0], 1e-4);
+    assert_close(&vec_grads[3].as_f32_vec().unwrap(), &[40.0], 1e-4);
+
+    // 3-, 4-, 6-tuple and Vec<Array> ArrayOutput under disable_jit
+    disable_jit(|| {
+        let a = jnp::array(2.0_f32);
+        let (x3, y3, z3) = jit(|x: &Array| (x + 1.0, x * 2.0, x - 1.0))(&a);
+        assert_close(&x3.as_f32_vec().unwrap(), &[3.0], 1e-4);
+        assert_close(&y3.as_f32_vec().unwrap(), &[4.0], 1e-4);
+        assert_close(&z3.as_f32_vec().unwrap(), &[1.0], 1e-4);
+
+        let (o0, o1, o2, o3) = jit(|x: &Array| (x + 1.0, x + 2.0, x + 3.0, x + 4.0))(&a);
+        assert_close(
+            &[
+                o0.as_f32_vec().unwrap()[0],
+                o1.as_f32_vec().unwrap()[0],
+                o2.as_f32_vec().unwrap()[0],
+                o3.as_f32_vec().unwrap()[0],
+            ],
+            &[3.0, 4.0, 5.0, 6.0],
+            1e-4,
+        );
+
+        let (s0, s1, s2, s3, s4, s5) =
+            jit(|x: &Array| (x + 1.0, x + 2.0, x + 3.0, x + 4.0, x + 5.0, x + 6.0))(&a);
+        assert_close(&s0.as_f32_vec().unwrap(), &[3.0], 1e-4);
+        assert_close(&s5.as_f32_vec().unwrap(), &[8.0], 1e-4);
+
+        let vo: Vec<Array> = jit(|x: &Array| vec![x + 1.0, x * 3.0])(&a);
+        assert_eq!(vo.len(), 2);
+        assert_close(&vo[0].as_f32_vec().unwrap(), &[3.0], 1e-4);
+        assert_close(&vo[1].as_f32_vec().unwrap(), &[6.0], 1e-4);
+        let _ = (s1, s2, s3, s4);
+    });
+}
+
+#[test]
+fn numpy_ndarray_ufunc_nn_and_array_readout_wrappers() {
+    // Direct ndarray -> jax::Array conversion (owned, borrowed, and non-contiguous transpose view)
+    let mat = ndarray::array![[1.0_f32, 2.0, 3.0], [4.0, 5.0, 6.0]];
+    let a = jnp::array(&mat);
+    assert_eq!(a.shape(), &[2, 3]);
+    assert_close(&a.as_f32_vec().unwrap(), &[1.0, 2.0, 3.0, 4.0, 5.0, 6.0], 1e-6);
+
+    let transposed = jnp::array(&mat.t());
+    assert_eq!(transposed.shape(), &[3, 2]);
+    assert_close(
+        &transposed.as_f32_vec().unwrap(),
+        &[1.0, 4.0, 2.0, 5.0, 3.0, 6.0],
+        1e-6,
+    );
+
+    let owned = jnp::array(ndarray::array![10_i32, 20, 30]);
+    assert_eq!(owned.as_i32_vec().unwrap(), vec![10, 20, 30]);
+
+    let bools = jnp::array([true, false, true]);
+    assert_eq!(bools.as_bool_vec().unwrap(), vec![true, false, true]);
+
+    // Missing ufunc Array wrappers
+    let x = jnp::array([-1.5_f32, 0.0, 2.25]);
+    assert_close(&jnp::square(&x).as_f32_vec().unwrap(), &[2.25, 0.0, 5.0625], 1e-5);
+    assert_close(&jnp::floor(&x).as_f32_vec().unwrap(), &[-2.0, 0.0, 2.0], 1e-5);
+    assert_close(&jnp::ceil(&x).as_f32_vec().unwrap(), &[-1.0, 0.0, 3.0], 1e-5);
+    assert_close(&jnp::sign(&x).as_f32_vec().unwrap(), &[-1.0, 0.0, 1.0], 1e-5);
+    assert_close(&jnp::tanh(&x).as_f32_vec().unwrap(), &[(-1.5_f32).tanh(), 0.0, 2.25_f32.tanh()], 1e-5);
+    assert_close(&jnp::expm1(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-6);
+    assert_close(&jnp::log1p(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-6);
+    assert_close(&jnp::power(jnp::array(2.0_f32), jnp::array(3.0_f32)).as_f32_vec().unwrap(), &[8.0], 1e-5);
+    assert_eq!(jnp::logical_not(&bools).as_bool_vec().unwrap(), vec![false, true, false]);
+    assert_eq!(
+        jnp::greater(&x, jnp::array(0.0_f32)).as_bool_vec().unwrap(),
+        vec![false, false, true]
+    );
+    assert_eq!(
+        jnp::logical_and(jnp::array([true, false]), jnp::array([true, true]))
+            .as_bool_vec()
+            .unwrap(),
+        vec![true, false]
+    );
+
+    // jax::nn Array wrappers
+    let z = jnp::array([-1.0_f32, 0.0, 2.0]);
+    assert_close(&jax::nn::relu(&z).as_f32_vec().unwrap(), &[0.0, 0.0, 2.0], 1e-6);
+    assert_close(&jax::nn::sigmoid(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.5], 1e-6);
+    assert_close(&jax::nn::tanh(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-6);
+    assert_close(&jax::nn::hard_swish(&z).as_f32_vec().unwrap(), &jax::nn::hard_silu(&z).as_f32_vec().unwrap(), 1e-6);
+    let probs = jax::nn::softmax(&jnp::array([1.0_f32, 2.0, 3.0])).as_f32_vec().unwrap();
+    let prob_sum: f32 = probs.iter().sum();
+    assert!((prob_sum - 1.0).abs() < 1e-5);
+    let oh = jax::nn::one_hot(&jnp::array([0_i32, 2, 1]), 3);
+    assert_eq!(oh.shape(), &[3, 3]);
+    assert_close(
+        &oh.as_f32_vec().unwrap(),
+        &[1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 1.0, 0.0],
+        1e-6,
+    );
+
+    // Exhaustive check: remaining Array readout helpers & error checks
+    let f64_arr = Array::from_host(HostArray::from_storage(vec![2], HostStorage::F64(vec![1.25, -2.5])).unwrap());
+    assert_eq!(f64_arr.as_f64_vec().unwrap(), vec![1.25, -2.5]);
+    assert!(f64_arr.as_i64_vec().is_err());
+    let i64_arr = Array::from_host(HostArray::from_storage(vec![2], HostStorage::I64(vec![7, -9])).unwrap());
+    assert_eq!(i64_arr.as_i64_vec().unwrap(), vec![7, -9]);
+    assert!(i64_arr.as_f64_vec().is_err());
+
+    // Exhaustive check: ArrayTree fixed-size array [Array; 2]
+    let arr_params = [jnp::array(3.0_f32), jnp::array(4.0_f32)];
+    let (aval, agrads) = jax::value_and_grad_tree(|p: &[Array; 2]| &p[0] * &p[0] + &p[1] * 2.0)(&arr_params);
+    assert_close(&aval.as_f32_vec().unwrap(), &[17.0], 1e-4);
+    assert_close(&agrads[0].as_f32_vec().unwrap(), &[6.0], 1e-4);
+    assert_close(&agrads[1].as_f32_vec().unwrap(), &[2.0], 1e-4);
+
+    // Exhaustive check: remaining 29 ufunc Array + try_* wrappers
+    let half = jnp::array(0.5_f32);
+    let two = jnp::array(2.0_f32);
+    let three = jnp::array(3.0_f32);
+    let neg_half = jnp::array(-0.5_f32);
+    let one = jnp::array(1.0_f32);
+    assert_close(&jnp::tan(&half).as_f32_vec().unwrap(), &[0.5_f32.tan()], 1e-5);
+    assert_close(&jnp::try_tan(&half).unwrap().as_f32_vec().unwrap(), &[0.5_f32.tan()], 1e-5);
+    assert_close(&jnp::arcsin(&half).as_f32_vec().unwrap(), &[0.5_f32.asin()], 1e-5);
+    assert_close(&jnp::arccos(&half).as_f32_vec().unwrap(), &[0.5_f32.acos()], 1e-5);
+    assert_close(&jnp::arctan(&half).as_f32_vec().unwrap(), &[0.5_f32.atan()], 1e-5);
+    assert_close(&jnp::arctan2(&one, &one).as_f32_vec().unwrap(), &[1.0_f32.atan2(1.0)], 1e-5);
+    assert_close(&jnp::try_arctan2(&one, &one).unwrap().as_f32_vec().unwrap(), &[1.0_f32.atan2(1.0)], 1e-5);
+    assert_close(&jnp::sinh(&half).as_f32_vec().unwrap(), &[0.5_f32.sinh()], 1e-5);
+    assert_close(&jnp::cosh(&half).as_f32_vec().unwrap(), &[0.5_f32.cosh()], 1e-5);
+    assert_close(&jnp::exp2(&three).as_f32_vec().unwrap(), &[8.0], 1e-5);
+    assert_close(&jnp::log2(&jnp::array(8.0_f32)).as_f32_vec().unwrap(), &[3.0], 1e-5);
+    assert_close(&jnp::cbrt(&jnp::array(27.0_f32)).as_f32_vec().unwrap(), &[3.0], 1e-5);
+    assert_close(&jnp::reciprocal(&two).as_f32_vec().unwrap(), &[0.5], 1e-6);
+    assert_close(&jnp::arcsinh(&half).as_f32_vec().unwrap(), &[0.5_f32.asinh()], 1e-5);
+    assert_close(&jnp::arccosh(&two).as_f32_vec().unwrap(), &[2.0_f32.acosh()], 1e-5);
+    assert_close(&jnp::arctanh(&half).as_f32_vec().unwrap(), &[0.5_f32.atanh()], 1e-5);
+    assert_eq!(jnp::equal(&two, &two).as_bool_vec().unwrap(), vec![true]);
+    assert_eq!(jnp::not_equal(&two, &three).as_bool_vec().unwrap(), vec![true]);
+    assert_eq!(jnp::less(&two, &three).as_bool_vec().unwrap(), vec![true]);
+    assert_eq!(jnp::less_equal(&two, &two).as_bool_vec().unwrap(), vec![true]);
+    assert_eq!(jnp::greater_equal(&two, &two).as_bool_vec().unwrap(), vec![true]);
+    assert_eq!(
+        jnp::logical_or(jnp::array([true, false]), jnp::array([false, false]))
+            .as_bool_vec()
+            .unwrap(),
+        vec![true, false]
+    );
+    assert_eq!(
+        jnp::logical_xor(jnp::array([true, true]), jnp::array([true, false]))
+            .as_bool_vec()
+            .unwrap(),
+        vec![false, true]
+    );
+    assert_close(&jnp::fmax(&neg_half, &half).as_f32_vec().unwrap(), &[0.5], 1e-6);
+    assert_close(&jnp::fmin(&neg_half, &half).as_f32_vec().unwrap(), &[-0.5], 1e-6);
+    assert_close(&jnp::floor_divide(&jnp::array(7.0_f32), &two).as_f32_vec().unwrap(), &[3.0], 1e-5);
+    assert_close(&jnp::remainder(&jnp::array(7.0_f32), &three).as_f32_vec().unwrap(), &[1.0], 1e-5);
+    assert_close(&jnp::fmod(&jnp::array(-7.0_f32), &three).as_f32_vec().unwrap(), &[-1.0], 1e-5);
+    assert_close(&jnp::logaddexp(&jnp::array(0.0_f32), &jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[2.0_f32.ln()], 1e-5);
+    assert_close(&jnp::logaddexp2(&jnp::array(0.0_f32), &jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[1.0], 1e-5);
+    assert_close(&jnp::hypot(&three, &jnp::array(4.0_f32)).as_f32_vec().unwrap(), &[5.0], 1e-5);
+
+    // Exhaustive check: remaining 24 jax::nn &Array wrappers
+    let v = jnp::array([-1.0_f32, 0.5, 2.0]);
+    assert_eq!(jax::nn::log1mexp(&jnp::array(2.0_f32.ln())).shape(), &[] as &[usize]);
+    assert_eq!(jax::nn::leaky_relu(&v, 0.1).shape(), &[3]);
+    assert_eq!(jax::nn::elu(&v, 1.0).shape(), &[3]);
+    assert_eq!(jax::nn::celu(&v, 1.0).shape(), &[3]);
+    assert_eq!(jax::nn::selu(&v).shape(), &[3]);
+    assert_eq!(jax::nn::gelu(&v, false).shape(), &[3]);
+    assert_eq!(jax::nn::silu(&v).shape(), &[3]);
+    assert_eq!(jax::nn::swish(&v).shape(), &[3]);
+    assert_eq!(jax::nn::mish(&v).shape(), &[3]);
+    assert_eq!(jax::nn::softplus(&v).shape(), &[3]);
+    assert_eq!(jax::nn::log_sigmoid(&v).shape(), &[3]);
+    assert_eq!(jax::nn::log_softmax(&v).shape(), &[3]);
+    assert_eq!(jax::nn::logsumexp(&v).shape(), &[] as &[usize]);
+    assert_eq!(jax::nn::logmeanexp(&v).shape(), &[] as &[usize]);
+    assert_close(&jax::nn::identity(&v).as_f32_vec().unwrap(), &[-1.0, 0.5, 2.0], 1e-6);
+    assert_eq!(jax::nn::sparse_plus(&v).shape(), &[3]);
+    assert_eq!(jax::nn::soft_sign(&v).shape(), &[3]);
+    assert_eq!(jax::nn::sparse_sigmoid(&v).shape(), &[3]);
+    assert_eq!(jax::nn::hard_tanh(&v).shape(), &[3]);
+    assert_close(&jax::nn::relu6(&jnp::array([-1.0_f32, 3.0, 9.0])).as_f32_vec().unwrap(), &[0.0, 3.0, 6.0], 1e-6);
+    assert_eq!(jax::nn::hard_sigmoid(&v).shape(), &[3]);
+    assert_eq!(jax::nn::glu(&jnp::array([1.0_f32, 2.0, 3.0, 4.0])).shape(), &[2]);
+    assert_eq!(jax::nn::standardize(&v, 1e-5).shape(), &[3]);
+    assert_eq!(jax::nn::squareplus(&v, 4.0).shape(), &[3]);
+
+    // Check jax::nn::relu works directly inside jax::value_and_grad_tree!
+    let (rval, rgrad) = jax::value_and_grad_tree(|p: &Array| jnp::sum(jax::nn::relu(p)))(&z);
+    assert_close(&rval.as_f32_vec().unwrap(), &[2.0], 1e-5);
+    assert_close(&rgrad.as_f32_vec().unwrap(), &[0.0, 0.0, 1.0], 1e-5);
+}
+
+#[test]
+fn wrapped_numpy_linalg_fft_random_scipy_and_nn_values() {
+    // Numeric value assertions for jax::nn wrappers
+    let v = jnp::array([-1.0_f32, 0.5, 2.0]);
+    assert_close(&jax::nn::log1mexp(&jnp::array(2.0_f32.ln())).as_f32_vec().unwrap(), &[0.5_f32.ln()], 1e-5);
+    assert_close(&jax::nn::leaky_relu(&v, 0.1).as_f32_vec().unwrap(), &[-0.1, 0.5, 2.0], 1e-5);
+    assert_close(&jax::nn::elu(&jnp::array([0.0_f32, 2.0]), 1.0).as_f32_vec().unwrap(), &[0.0, 2.0], 1e-5);
+    assert_close(&jax::nn::celu(&jnp::array([0.0_f32, 2.0]), 1.0).as_f32_vec().unwrap(), &[0.0, 2.0], 1e-5);
+    assert_close(&jax::nn::selu(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::nn::gelu(&jnp::array(0.0_f32), false).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::nn::silu(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::nn::swish(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::nn::mish(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::nn::softplus(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[2.0_f32.ln()], 1e-5);
+    assert_close(&jax::nn::log_sigmoid(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.5_f32.ln()], 1e-5);
+    let ls = jax::nn::log_softmax(&jnp::array([1.0_f32, 2.0, 3.0])).as_f32_vec().unwrap();
+    let ls_sum: f32 = ls.iter().map(|x| x.exp()).sum();
+    assert!((ls_sum - 1.0).abs() < 1e-5);
+    assert_close(&jax::nn::logsumexp(&jnp::array([0.0_f32, 0.0])).as_f32_vec().unwrap(), &[2.0_f32.ln()], 1e-5);
+    assert_close(&jax::nn::logmeanexp(&jnp::array([1.0_f32, 1.0])).as_f32_vec().unwrap(), &[1.0], 1e-5);
+    assert_close(&jax::nn::sparse_plus(&jnp::array(-2.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::nn::soft_sign(&jnp::array(1.0_f32)).as_f32_vec().unwrap(), &[0.5], 1e-5);
+    assert_close(&jax::nn::sparse_sigmoid(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.5], 1e-5);
+    assert_close(&jax::nn::hard_tanh(&jnp::array([-2.0_f32, 0.5, 2.0])).as_f32_vec().unwrap(), &[-1.0, 0.5, 1.0], 1e-5);
+    assert_close(&jax::nn::hard_sigmoid(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.5], 1e-5);
+    assert_close(&jax::nn::glu(&jnp::array([2.0_f32, 0.0])).as_f32_vec().unwrap(), &[1.0], 1e-5);
+    let std_v = jax::nn::standardize(&jnp::array([1.0_f32, 3.0]), 0.0).as_f32_vec().unwrap();
+    assert_close(&std_v, &[-1.0, 1.0], 1e-4);
+    assert_close(&jax::nn::squareplus(&jnp::array(0.0_f32), 4.0).as_f32_vec().unwrap(), &[1.0], 1e-5);
+
+    // Remaining jax::numpy shape / creation / reduction / clip / argmax / argmin
+    let m = jnp::array([[1.0_f32, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+    assert_eq!(jnp::ravel(&m).as_f32_vec().unwrap().len(), 6);
+    assert_eq!(jnp::expand_dims(&jnp::array([1.0_f32, 2.0]), 0).shape(), &[1, 2]);
+    assert_eq!(jnp::squeeze(&jnp::array([[1.0_f32, 2.0]]), Some(&[0])).shape(), &[2]);
+    assert_eq!(jnp::broadcast_to(&jnp::array(3.0_f32), &[2, 2]).as_f32_vec().unwrap(), vec![3.0; 4]);
+    assert_eq!(jnp::astype(&jnp::array([1.0_f32, 2.0]), DType::Int32).as_i32_vec().unwrap(), vec![1, 2]);
+    assert_eq!(jnp::swapaxes(&m, 0, 1).shape(), &[3, 2]);
+    assert_eq!(jnp::tile(&jnp::array([1.0_f32, 2.0]), &[2]).as_f32_vec().unwrap(), vec![1.0, 2.0, 1.0, 2.0]);
+    assert_eq!(jnp::atleast_1d(&jnp::array(1.0_f32)).shape(), &[1]);
+    assert_eq!(jnp::atleast_2d(&jnp::array(1.0_f32)).shape(), &[1, 1]);
+    assert_eq!(jnp::atleast_3d(&jnp::array(1.0_f32)).shape(), &[1, 1, 1]);
+    let sq = jnp::array([[1.0_f32, 2.0], [3.0, 4.0]]);
+    assert_close(&jnp::trace(&sq).as_f32_vec().unwrap(), &[5.0], 1e-6);
+    assert_close(&jnp::diag(&sq, 0).as_f32_vec().unwrap(), &[1.0, 4.0], 1e-6);
+    assert_close(&jnp::diagflat(&jnp::array([1.0_f32, 2.0]), 0).as_f32_vec().unwrap(), &[1.0, 0.0, 0.0, 2.0], 1e-6);
+    assert_close(&jnp::triu(&sq, 0).as_f32_vec().unwrap(), &[1.0, 2.0, 0.0, 4.0], 1e-6);
+    assert_close(&jnp::tril(&sq, 0).as_f32_vec().unwrap(), &[1.0, 0.0, 3.0, 4.0], 1e-6);
+    assert_close(&jnp::flipud(&sq).as_f32_vec().unwrap(), &[3.0, 4.0, 1.0, 2.0], 1e-6);
+    assert_close(&jnp::fliplr(&sq).as_f32_vec().unwrap(), &[2.0, 1.0, 4.0, 3.0], 1e-6);
+    assert_close(&jnp::matrix_transpose(&sq).as_f32_vec().unwrap(), &[1.0, 3.0, 2.0, 4.0], 1e-6);
+    assert_close(&jnp::zeros_like(&sq, None).as_f32_vec().unwrap(), &[0.0; 4], 1e-6);
+    assert_close(&jnp::ones_like(&sq, None).as_f32_vec().unwrap(), &[1.0; 4], 1e-6);
+    assert_close(
+        &jnp::full_like(&sq, jax::_src::host_array::HostScalar::F32(7.0)).as_f32_vec().unwrap(),
+        &[7.0; 4],
+        1e-6,
+    );
+    assert_close(
+        &jnp::full_array(&[2, 2], jax::_src::host_array::HostScalar::F32(9.0)).as_f32_vec().unwrap(),
+        &[9.0; 4],
+        1e-6,
+    );
+    assert_close(&jnp::eye_array(2, DType::Float32).as_f32_vec().unwrap(), &[1.0, 0.0, 0.0, 1.0], 1e-6);
+    assert_close(&jnp::concat(&[&jnp::array([1.0_f32, 2.0]), &jnp::array([3.0_f32])], 0).as_f32_vec().unwrap(), &[1.0, 2.0, 3.0], 1e-6);
+    assert_eq!(jnp::stack_arrays(&[&jnp::array([1.0_f32, 2.0]), &jnp::array([3.0_f32, 4.0])], 0).shape(), &[2, 2]);
+    let lo = jnp::array(0.0_f32);
+    let hi = jnp::array(5.0_f32);
+    assert_close(&jnp::clip(&jnp::array([-2.0_f32, 3.0, 9.0]), Some(&lo), Some(&hi)).as_f32_vec().unwrap(), &[0.0, 3.0, 5.0], 1e-6);
+    assert_close(&jnp::sum_axis(&m, Some(&[1]), false).as_f32_vec().unwrap(), &[6.0, 15.0], 1e-5);
+    assert_close(&jnp::mean_axis(&m, Some(&[0]), false).as_f32_vec().unwrap(), &[2.5, 3.5, 4.5], 1e-5);
+    assert_close(&jnp::prod(&jnp::array([2.0_f32, 3.0, 4.0]), None, false).as_f32_vec().unwrap(), &[24.0], 1e-5);
+    assert_close(&jnp::max(&m, None, false).as_f32_vec().unwrap(), &[6.0], 1e-5);
+    assert_close(&jnp::min(&m, None, false).as_f32_vec().unwrap(), &[1.0], 1e-5);
+    assert_eq!(jnp::any(&jnp::array([false, true]), None, false).as_bool_vec().unwrap(), vec![true]);
+    assert_eq!(jnp::all(&jnp::array([true, false]), None, false).as_bool_vec().unwrap(), vec![false]);
+    assert_close(&jnp::var(&jnp::array([1.0_f32, 3.0]), None, 0.0, false).as_f32_vec().unwrap(), &[1.0], 1e-5);
+    assert_close(&jnp::std(&jnp::array([1.0_f32, 3.0]), None, 0.0, false).as_f32_vec().unwrap(), &[1.0], 1e-5);
+    assert_eq!(jnp::argmax(&jnp::array([1.0_f32, 5.0, 2.0]), None, DType::Int32).as_i32_vec().unwrap(), vec![1]);
+    assert_eq!(jnp::argmin(&jnp::array([1.0_f32, -5.0, 2.0]), None, DType::Int32).as_i32_vec().unwrap(), vec![1]);
+
+    // jax::numpy::linalg
+    let spd = jnp::array([[4.0_f32, 0.0], [0.0, 9.0]]);
+    assert_close(&jnp::linalg::det(&spd).as_f32_vec().unwrap(), &[36.0], 1e-4);
+    assert_close(&jnp::linalg::inv(&spd).as_f32_vec().unwrap(), &[0.25, 0.0, 0.0, 1.0 / 9.0], 1e-4);
+    assert_close(&jnp::linalg::solve(&spd, &jnp::array([8.0_f32, 18.0])).as_f32_vec().unwrap(), &[2.0, 2.0], 1e-4);
+    assert_close(&jnp::linalg::cholesky(&spd).as_f32_vec().unwrap(), &[2.0, 0.0, 0.0, 3.0], 1e-4);
+    assert_close(&jnp::linalg::eigvalsh(&spd).as_f32_vec().unwrap(), &[4.0, 9.0], 1e-4);
+    assert_close(&jnp::linalg::trace(&spd).as_f32_vec().unwrap(), &[13.0], 1e-5);
+    assert_close(&jnp::linalg::diagonal(&spd, 0).as_f32_vec().unwrap(), &[4.0, 9.0], 1e-5);
+    assert_close(&jnp::linalg::matrix_transpose(&sq).as_f32_vec().unwrap(), &[1.0, 3.0, 2.0, 4.0], 1e-5);
+    assert_close(&jnp::linalg::matrix_power(&spd, 2).as_f32_vec().unwrap(), &[16.0, 0.0, 0.0, 81.0], 1e-4);
+    assert_close(&jnp::linalg::norm(&jnp::array([3.0_f32, 4.0]), None, None, false).as_f32_vec().unwrap(), &[5.0], 1e-5);
+    assert_close(&jnp::linalg::cross(&jnp::array([1.0_f32, 0.0, 0.0]), &jnp::array([0.0_f32, 1.0, 0.0])).as_f32_vec().unwrap(), &[0.0, 0.0, 1.0], 1e-5);
+    assert_close(&jnp::linalg::outer(&jnp::array([1.0_f32, 2.0]), &jnp::array([3.0_f32, 4.0])).as_f32_vec().unwrap(), &[3.0, 4.0, 6.0, 8.0], 1e-5);
+    assert_close(&jnp::linalg::vecdot(&jnp::array([1.0_f32, 2.0]), &jnp::array([3.0_f32, 4.0])).as_f32_vec().unwrap(), &[11.0], 1e-5);
+    assert_close(&jnp::linalg::matmul(&jnp::eye_array(2, DType::Float32), &sq).as_f32_vec().unwrap(), &[1.0, 2.0, 3.0, 4.0], 1e-5);
+
+    // jax::numpy::fft
+    let sig = jnp::array([1.0_f32, 0.0, 0.0, 0.0]);
+    let spec = jnp::fft::fft(&sig, None, "backward");
+    assert_eq!(spec.shape(), &[4]);
+    let roundtrip = jnp::fft::ifft(&spec, None, "backward");
+    assert_eq!(roundtrip.shape(), &[4]);
+    let rs = jnp::fft::rfft(&sig, None, "backward");
+    assert_eq!(rs.shape(), &[3]);
+    let rt = jnp::fft::irfft(&rs, Some(4), "backward");
+    assert_close(&rt.as_f32_vec().unwrap(), &[1.0, 0.0, 0.0, 0.0], 1e-5);
+    let sh = jnp::fft::fftshift(&jnp::array([0.0_f32, 1.0, 2.0, 3.0]));
+    assert_close(&sh.as_f32_vec().unwrap(), &[2.0, 3.0, 0.0, 1.0], 1e-6);
+    assert_close(&jnp::fft::ifftshift(&sh).as_f32_vec().unwrap(), &[0.0, 1.0, 2.0, 3.0], 1e-6);
+
+    // jax::random
+    let k = jax::random::key(42);
+    assert_eq!(k.shape(), &[2]);
+    let ks = jax::random::split(&k, &[3]);
+    assert_eq!(ks.shape(), &[3, 2]);
+    let kf = jax::random::fold_in(&k, 7);
+    assert_eq!(kf.shape(), &[2]);
+    let u = jax::random::uniform(&k, 0.0, 1.0, &[8], DType::Float32).as_f32_vec().unwrap();
+    assert!(u.iter().all(|&x| (0.0..1.0).contains(&x)));
+    let ri = jax::random::randint(&k, 0, 10, &[8], DType::Int32).as_i32_vec().unwrap();
+    assert!(ri.iter().all(|&x| (0..10).contains(&x)));
+    assert_eq!(jax::random::normal(&k, &[6], DType::Float32).shape(), &[6]);
+    assert_eq!(jax::random::exponential(&k, &[4], DType::Float32).shape(), &[4]);
+    assert_eq!(jax::random::laplace(&k, &[4], DType::Float32).shape(), &[4]);
+    assert_eq!(jax::random::logistic(&k, &[4], DType::Float32).shape(), &[4]);
+    assert_eq!(jax::random::cauchy(&k, &[4], DType::Float32).shape(), &[4]);
+    assert_eq!(jax::random::gumbel(&k, &[4], DType::Float32, "high").shape(), &[4]);
+    assert_eq!(jax::random::pareto(&k, 2.0, &[4], DType::Float32).shape(), &[4]);
+    assert_eq!(jax::random::bernoulli(&k, 0.5, &[4], DType::Float32).as_bool_vec().unwrap().len(), 4);
+    assert_eq!(jax::random::rademacher(&k, &[4], DType::Int32).shape(), &[4]);
+    let tn = jax::random::truncated_normal(&k, -1.0, 1.0, &[8], DType::Float32, "high").as_f32_vec().unwrap();
+    assert!(tn.iter().all(|&x| (-1.0..=1.0).contains(&x)));
+    let base = jnp::array([1_i32, 2, 3, 4, 5]);
+    assert_eq!(jax::random::shuffle(&k, &base, 0).shape(), &[5]);
+    assert_eq!(jax::random::permutation(&k, &base, 0, false).shape(), &[5]);
+
+    // jax::scipy::special
+    assert_close(&jax::scipy::special::gammaln(&jnp::array(1.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::scipy::special::gamma(&jnp::array(4.0_f32)).as_f32_vec().unwrap(), &[6.0], 1e-4);
+    assert_close(&jax::scipy::special::expit(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.5], 1e-5);
+    assert_close(&jax::scipy::special::logit(&jnp::array(0.5_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::scipy::special::ndtr(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.5], 1e-5);
+    assert_close(&jax::scipy::special::log_ndtr(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.5_f32.ln()], 1e-5);
+    assert_close(&jax::scipy::special::ndtri(&jnp::array(0.5_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::scipy::special::erf(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::scipy::special::erfc(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[1.0], 1e-5);
+    assert_close(&jax::scipy::special::erfinv(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::scipy::special::beta(&jnp::array(1.0_f32), &jnp::array(1.0_f32)).as_f32_vec().unwrap(), &[1.0], 1e-5);
+    assert_close(&jax::scipy::special::betaln(&jnp::array(1.0_f32), &jnp::array(1.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::scipy::special::bessel_i0e(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[1.0], 1e-5);
+    assert_close(&jax::scipy::special::bessel_i1e(&jnp::array(0.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::scipy::special::xlogy(&jnp::array(0.0_f32), &jnp::array(2.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::scipy::special::xlog1py(&jnp::array(0.0_f32), &jnp::array(2.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::scipy::special::factorial(&jnp::array(4.0_f32), false).as_f32_vec().unwrap(), &[24.0], 1e-4);
+    assert_close(&jax::scipy::special::comb(&jnp::array(5.0_f32), &jnp::array(2.0_f32), false).as_f32_vec().unwrap(), &[10.0], 1e-4);
+    assert_close(&jax::scipy::special::entr(&jnp::array(1.0_f32)).as_f32_vec().unwrap(), &[0.0], 1e-5);
+    assert_close(&jax::scipy::special::gammainc(&jnp::array(1.0_f32), &jnp::array(1.0_f32)).as_f32_vec().unwrap(), &[1.0 - (-1.0_f32).exp()], 1e-5);
+    assert_close(&jax::scipy::special::gammaincc(&jnp::array(1.0_f32), &jnp::array(1.0_f32)).as_f32_vec().unwrap(), &[(-1.0_f32).exp()], 1e-5);
+    assert_close(&jax::scipy::special::betainc(&jnp::array(1.0_f32), &jnp::array(1.0_f32), &jnp::array(0.25_f32)).as_f32_vec().unwrap(), &[0.25], 1e-5);
+    assert_eq!(jax::scipy::special::digamma(&jnp::array(1.0_f32)).shape(), &[] as &[usize]);
+
+    // jax::scipy::linalg
+    assert_close(&jax::scipy::linalg::cholesky(&spd, true).as_f32_vec().unwrap(), &[2.0, 0.0, 0.0, 3.0], 1e-4);
+    assert_close(&jax::scipy::linalg::det(&spd).as_f32_vec().unwrap(), &[36.0], 1e-4);
+    assert_close(&jax::scipy::linalg::inv(&spd).as_f32_vec().unwrap(), &[0.25, 0.0, 0.0, 1.0 / 9.0], 1e-4);
+    assert_close(&jax::scipy::linalg::solve(&spd, &jnp::array([8.0_f32, 18.0]), false).as_f32_vec().unwrap(), &[2.0, 2.0], 1e-4);
+    assert_close(&jax::scipy::linalg::expm(&jnp::array([[0.0_f32, 0.0], [0.0, 0.0]])).as_f32_vec().unwrap(), &[1.0, 0.0, 0.0, 1.0], 1e-5);
+    let sm = jax::scipy::linalg::sqrtm(&spd).to_host().unwrap();
+    match sm.storage() {
+        HostStorage::C64(v) => {
+            assert_close(&v.iter().map(|c| c.re).collect::<Vec<_>>(), &[2.0, 0.0, 0.0, 3.0], 1e-4);
+            assert_close(&v.iter().map(|c| c.im).collect::<Vec<_>>(), &[0.0, 0.0, 0.0, 0.0], 1e-4);
+        }
+        other => panic!("expected C64 sqrtm output, got {other:?}"),
+    }
+}

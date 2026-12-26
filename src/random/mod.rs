@@ -17,10 +17,8 @@ pub mod philox;
 pub mod threefry2x32;
 
 pub use core::{
-    bernoulli, beta, bits, cauchy, chisquare, choice, dirichlet, exponential, gamma, gumbel,
-    key_data, laplace, loggamma, logistic, maxwell, multivariate_normal, normal, pareto,
-    permutation, poisson, rademacher, randint, shuffle, t, truncated_normal, uniform,
-    wrap_key_data,
+    beta, bits, chisquare, choice, dirichlet, gamma, key_data, loggamma, maxwell,
+    multivariate_normal, poisson, t, wrap_key_data,
 };
 
 use std::sync::Arc;
@@ -200,13 +198,72 @@ pub fn random_seed(seeds: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 }
 
 /// `random_split` (`threefry_split`): shape `shape + [2]` of derived keys.
-pub fn split(key: &CoreIrValue, shape: &[usize]) -> Result<CoreIrValue, CoreIrError> {
-    fry::split(key, shape)
+pub fn split<A: crate::numpy::NumpyOperand + ?Sized>(key: &A, shape: &[usize]) -> A::Output {
+    A::finish(key.core_value().and_then(|v| fry::split(&v, shape)))
 }
 
 /// `random_fold_in`: fold a scalar `uint32` message into a key.
-pub fn fold_in(key: &CoreIrValue, data: u32) -> Result<CoreIrValue, CoreIrError> {
-    fry::fold_in(key, data)
+pub fn fold_in<A: crate::numpy::NumpyOperand + ?Sized>(key: &A, data: u32) -> A::Output {
+    A::finish(key.core_value().and_then(|v| fry::fold_in(&v, data)))
+}
+
+/// Build a `jax::Array` PRNG key from a `u64` seed (convenience wrapper over `threefry_seed`).
+pub fn key(seed: u64) -> crate::Array {
+    let pair = fry::threefry_seed(seed);
+    crate::Array::from_host(HostArray::from_vec_u32(vec![pair[0], pair[1]]))
+}
+
+macro_rules! random_with_args {
+    ($($name:ident($($arg:ident: $ty:ty),*)),+ $(,)?) => {
+        $(
+            pub fn $name<A: crate::numpy::NumpyOperand + ?Sized>(key: &A, $($arg: $ty),*) -> A::Output {
+                A::finish(key.core_value().and_then(|v| core::$name(&v, $($arg),*)))
+            }
+        )+
+    };
+}
+
+random_with_args!(
+    uniform(minval: f64, maxval: f64, shape: &[usize], dtype: DType),
+    randint(minval: i64, maxval: i64, shape: &[usize], dtype: DType),
+    normal(shape: &[usize], dtype: DType),
+    exponential(shape: &[usize], dtype: DType),
+    laplace(shape: &[usize], dtype: DType),
+    logistic(shape: &[usize], dtype: DType),
+    cauchy(shape: &[usize], dtype: DType),
+    gumbel(shape: &[usize], dtype: DType, mode: &str),
+    pareto(b: f64, shape: &[usize], dtype: DType),
+    bernoulli(p: f64, shape: &[usize], dtype: DType),
+    rademacher(shape: &[usize], dtype: DType),
+    truncated_normal(lower: f64, upper: f64, shape: &[usize], dtype: DType, mode: &str),
+);
+
+pub fn shuffle<A: crate::numpy::NumpyOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
+    key: &A,
+    x: &B,
+    axis: usize,
+) -> A::Output {
+    A::finish((|| {
+        let kv = key.core_value()?;
+        let xv = x.core_value()?;
+        core::shuffle(&kv, &xv, axis)
+    })())
+}
+
+pub fn permutation<
+    A: crate::numpy::NumpyOperand + ?Sized,
+    B: crate::numpy::NumpyOperand + ?Sized,
+>(
+    key: &A,
+    x: &B,
+    axis: usize,
+    independent: bool,
+) -> A::Output {
+    A::finish((|| {
+        let kv = key.core_value()?;
+        let xv = x.core_value()?;
+        core::permutation(&kv, &xv, axis, independent)
+    })())
 }
 
 /// `random_bits` (`_threefry_random_bits_original`).

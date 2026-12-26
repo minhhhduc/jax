@@ -21,6 +21,29 @@ fn host(array: &CoreIrValue) -> Result<&HostArray, CoreIrError> {
         .ok_or_else(|| value_error("expected a host array"))
 }
 
+pub fn cholesky<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, lower: bool) -> A::Output {
+    A::finish(a.core_value().and_then(|v| cholesky_core(&v, lower)))
+}
+pub fn solve<A: crate::numpy::NumpyOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
+    a: &A,
+    b: &B,
+    transposed: bool,
+) -> A::Output {
+    A::finish((|| solve_core(&a.core_value()?, &b.core_value()?, transposed))())
+}
+pub fn inv<A: crate::numpy::NumpyOperand + ?Sized>(a: &A) -> A::Output {
+    A::finish(a.core_value().and_then(|v| inv_core(&v)))
+}
+pub fn det<A: crate::numpy::NumpyOperand + ?Sized>(a: &A) -> A::Output {
+    A::finish(a.core_value().and_then(|v| det_core(&v)))
+}
+pub fn expm<A: crate::numpy::NumpyOperand + ?Sized>(a: &A) -> A::Output {
+    A::finish(a.core_value().and_then(|v| expm_core(&v)))
+}
+pub fn sqrtm<A: crate::numpy::NumpyOperand + ?Sized>(a: &A) -> A::Output {
+    A::finish(a.core_value().and_then(|v| sqrtm_core(&v)))
+}
+
 /// Source-compatible modes accepted by `jax.scipy.linalg.qr`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum QrMode {
@@ -121,7 +144,7 @@ fn lu_decompose(matrix: &[f64], m: usize, n: usize) -> (Vec<f64>, Vec<usize>, f6
 }
 
 /// `jax.scipy.linalg.cholesky`.
-pub fn cholesky(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrError> {
+fn cholesky_core(a: &CoreIrValue, lower: bool) -> Result<CoreIrValue, CoreIrError> {
     let array = host(a)?;
     let (batch, n, m) = matrix_shape(array)?;
     if n != m {
@@ -184,7 +207,7 @@ pub fn solve_triangular(
 }
 
 /// `jax.scipy.linalg.solve`.
-pub fn solve(
+fn solve_core(
     a: &CoreIrValue,
     b: &CoreIrValue,
     transposed: bool,
@@ -220,7 +243,7 @@ pub fn solve(
 }
 
 /// `jax.scipy.linalg.inv` backed by `faer` via `linalg_adapter`.
-pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn inv_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let matrix = host(a)?;
     let (batch, n, m) = matrix_shape(matrix)?;
     if n != m {
@@ -245,7 +268,7 @@ pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
 }
 
 /// `jax.scipy.linalg.det` backed by `faer` (SIMD + library-managed parallelism).
-pub fn det(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn det_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let matrix = host(a)?;
     let (batch, n, m) = matrix_shape(matrix)?;
     if n != m {
@@ -632,7 +655,7 @@ fn scale(values: &[f64], factor: f64) -> Vec<f64> {
 
 /// `jax.scipy.linalg.expm` (scaling and squaring with a degree-13 PadÃ©
 /// approximant).
-pub fn expm(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn expm_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let matrix = host(a)?;
     let (batch, n, m) = matrix_shape(matrix)?;
     if n != m {
@@ -729,7 +752,7 @@ fn solve_square(denominator: &[f64], numerator: &[f64], n: usize) -> Result<Vec<
 }
 /// `jax.scipy.linalg.sqrtm` returning complex matrix square root (matching
 /// upstream `jax.scipy.linalg.sqrtm`, which uses complex Schur decomposition).
-pub fn sqrtm(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn sqrtm_core(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     use faer::linalg::solvers::Solve;
     use num_complex::{Complex32, Complex64};
 
