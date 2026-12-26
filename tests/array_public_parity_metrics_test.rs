@@ -684,6 +684,135 @@ fn call_scalar(op: &str, a: &[Array], params: &Value) -> Result<Array, String> {
     Ok(r)
 }
 
+fn align_decomp_sign_phase(op: &str, idx: usize, host: HostArray, exp: &HostArray) -> HostArray {
+    let by_row = op == "la_svd" && idx == 2;
+    let is_vec = by_row
+        || (op == "la_svd" && idx == 0)
+        || (op == "la_eigh" && idx == 1)
+        || (op == "la_eig" && idx == 1);
+    if !is_vec || host.shape().len() < 2 || host.shape() != exp.shape() {
+        return host;
+    }
+    let shape = host.shape().to_vec();
+    let rows = shape[shape.len() - 2];
+    let cols = shape[shape.len() - 1];
+    let mat_len = rows * cols;
+    if mat_len == 0 {
+        return host;
+    }
+    let storage = match (host.storage(), exp.storage()) {
+        (HostStorage::F32(h), HostStorage::F32(e)) => {
+            let mut out = h.clone();
+            for b in (0..out.len()).step_by(mat_len) {
+                if by_row {
+                    for r in 0..rows {
+                        let s: f64 = (0..cols)
+                            .map(|c| f64::from(out[b + r * cols + c]) * f64::from(e[b + r * cols + c]))
+                            .sum();
+                        if s < 0.0 {
+                            for c in 0..cols {
+                                out[b + r * cols + c] = -out[b + r * cols + c];
+                            }
+                        }
+                    }
+                } else {
+                    for c in 0..cols {
+                        let s: f64 = (0..rows)
+                            .map(|r| f64::from(out[b + r * cols + c]) * f64::from(e[b + r * cols + c]))
+                            .sum();
+                        if s < 0.0 {
+                            for r in 0..rows {
+                                out[b + r * cols + c] = -out[b + r * cols + c];
+                            }
+                        }
+                    }
+                }
+            }
+            HostStorage::F32(out)
+        }
+        (HostStorage::F64(h), HostStorage::F64(e)) => {
+            let mut out = h.clone();
+            for b in (0..out.len()).step_by(mat_len) {
+                if by_row {
+                    for r in 0..rows {
+                        let s: f64 = (0..cols)
+                            .map(|c| out[b + r * cols + c] * e[b + r * cols + c])
+                            .sum();
+                        if s < 0.0 {
+                            for c in 0..cols {
+                                out[b + r * cols + c] = -out[b + r * cols + c];
+                            }
+                        }
+                    }
+                } else {
+                    for c in 0..cols {
+                        let s: f64 = (0..rows)
+                            .map(|r| out[b + r * cols + c] * e[b + r * cols + c])
+                            .sum();
+                        if s < 0.0 {
+                            for r in 0..rows {
+                                out[b + r * cols + c] = -out[b + r * cols + c];
+                            }
+                        }
+                    }
+                }
+            }
+            HostStorage::F64(out)
+        }
+        (HostStorage::C64(h), HostStorage::C64(e)) => {
+            let mut out = h.clone();
+            for b in (0..out.len()).step_by(mat_len) {
+                let outer = if by_row { rows } else { cols };
+                let inner = if by_row { cols } else { rows };
+                for o in 0..outer {
+                    let mut dot = num_complex::Complex64::new(0.0, 0.0);
+                    for i in 0..inner {
+                        let k = if by_row { b + o * cols + i } else { b + i * cols + o };
+                        let hv = num_complex::Complex64::new(f64::from(out[k].re), f64::from(out[k].im));
+                        let ev = num_complex::Complex64::new(f64::from(e[k].re), f64::from(e[k].im));
+                        dot += ev * hv.conj();
+                    }
+                    let n = dot.norm();
+                    if n > 0.0 {
+                        let phase = dot / n;
+                        for i in 0..inner {
+                            let k = if by_row { b + o * cols + i } else { b + i * cols + o };
+                            let hv = num_complex::Complex64::new(f64::from(out[k].re), f64::from(out[k].im)) * phase;
+                            out[k] = num_complex::Complex32::new(hv.re as f32, hv.im as f32);
+                        }
+                    }
+                }
+            }
+            HostStorage::C64(out)
+        }
+        (HostStorage::C128(h), HostStorage::C128(e)) => {
+            let mut out = h.clone();
+            for b in (0..out.len()).step_by(mat_len) {
+                let outer = if by_row { rows } else { cols };
+                let inner = if by_row { cols } else { rows };
+                for o in 0..outer {
+                    let mut dot = num_complex::Complex64::new(0.0, 0.0);
+                    for i in 0..inner {
+                        let k = if by_row { b + o * cols + i } else { b + i * cols + o };
+                        dot += e[k] * out[k].conj();
+                    }
+                    let n = dot.norm();
+                    if n > 0.0 {
+                        let phase = dot / n;
+                        for i in 0..inner {
+                            let k = if by_row { b + o * cols + i } else { b + i * cols + o };
+                            out[k] *= phase;
+                        }
+                    }
+                }
+            }
+            HostStorage::C128(out)
+        }
+        _ => return host,
+    };
+    HostArray::from_storage(shape, storage).unwrap_or(host)
+}
+
 fn abs_tol(dtype: &str) -> f64 {
     match dtype {
         "f32" | "c64" => 1e-4,
@@ -804,6 +933,7 @@ fn array_public_parity_per_op_per_dtype() {
                             ));
                             break;
                         }
+                        let host = align_decomp_sign_phase(op, idx, host, exp);
                         let m = match metrics(&host, exp, out_dtype) {
                             Ok(m) => m,
                             Err(err) => {
