@@ -23,5 +23,6 @@ OpenXLA / PJRT C API
 Abseil C++
   Copyright The Abseil Authors
   License: Apache License, Version 2.0 (https://www.apache.org/licenses/LICENSE-2.0)
-  Abseil C++ (20260526.0) is not vendored in this repository; it is supplied
-  externally at build time via JAXLIB_ABSEIL_SOURCE.
+  A minimal unmodified subset of Abseil C++ (20260526.0) required by jaxlib
+  is vendored under jaxlib/native/third_party/abseil-cpp-20260526.0 (including
+  its LICENSE), and can be overridden via JAXLIB_ABSEIL_SOURCE.

@@ -53,7 +53,7 @@ See [docs/architectures/api-macros.md](docs/architectures/api-macros.md) for API
   - Windows GNU: MinGW-w64 `gcc` / `g++`
   - Windows MSVC: `cl.exe` (via Visual Studio Developer Command Prompt)
 - **Abseil source** (`20260526.0`):
-  - Provide via `JAXLIB_ABSEIL_SOURCE=/path/to/abseil-cpp-20260526.0`, or place under `.gitnexus/native-deps/abseil-cpp-20260526.0`.
+  - Minimal subset required by `jaxlib` is vendored under `jaxlib/native/third_party/abseil-cpp-20260526.0` (Apache-2.0). Override with `JAXLIB_ABSEIL_SOURCE=/path/to/abseil-cpp-20260526.0` if needed.
 
 ## Build & Verify
 
