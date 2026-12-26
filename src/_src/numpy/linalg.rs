@@ -6,16 +6,15 @@
 
 use std::sync::Arc;
 
-use faer::linalg::solvers::DenseSolveCore;
+use faer::linalg::solvers::{DenseSolveCore, Solve};
 use num_complex::{Complex32, Complex64};
 
 use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
-use crate::_src::dtypes::{self, DType};
+use crate::_src::dtypes::DType;
 use crate::_src::host_array::{
     HostArray, HostStorage, Num, num_to_f64, nums_to_storage, row_major_strides, storage_to_nums,
 };
-use crate::_src::linalg_adapter;
 use crate::scipy::linalg as scipy_linalg;
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
@@ -41,11 +40,63 @@ fn is_complex_dtype(dtype: DType) -> bool {
     matches!(dtype, DType::Complex64 | DType::Complex128)
 }
 
+fn inexact_dtype(dtype: DType) -> DType {
+    match dtype {
+        DType::Float32 | DType::Float64 | DType::Complex64 | DType::Complex128 => dtype,
+        DType::Int64 | DType::Uint64 => DType::Float64,
+        _ => DType::Float32,
+    }
+}
+
+fn promote_inexact(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    let array = host(a)?;
+    let target = inexact_dtype(array.dtype());
+    if array.dtype() == target {
+        return Ok(Arc::clone(a));
+    }
+    let cast = array
+        .cast(target)
+        .map_err(|e| value_error(e.to_string()))?;
+    Ok(Arc::new(cast) as CoreIrValue)
+}
+
+fn common_inexact_dtype(lhs: DType, rhs: DType) -> DType {
+    let a = inexact_dtype(lhs);
+    let b = inexact_dtype(rhs);
+    match (a, b) {
+        (DType::Complex128, _)
+        | (_, DType::Complex128)
+        | (DType::Complex64, DType::Float64)
+        | (DType::Float64, DType::Complex64) => DType::Complex128,
+        (DType::Complex64, _) | (_, DType::Complex64) => DType::Complex64,
+        (DType::Float64, _) | (_, DType::Float64) => DType::Float64,
+        _ => DType::Float32,
+    }
+}
+
+fn promote_pair_inexact(
+    a: &CoreIrValue,
+    b: &CoreIrValue,
+) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
+    let ha = host(a)?;
+    let hb = host(b)?;
+    let target = common_inexact_dtype(ha.dtype(), hb.dtype());
+    let pa = if ha.dtype() == target {
+        Arc::clone(a)
+    } else {
+        Arc::new(ha.cast(target).map_err(|e| value_error(e.to_string()))?) as CoreIrValue
+    };
+    let pb = if hb.dtype() == target {
+        Arc::clone(b)
+    } else {
+        Arc::new(hb.cast(target).map_err(|e| value_error(e.to_string()))?) as CoreIrValue
+    };
+    Ok((pa, pb))
+}
+
 fn real_norm_dtype(dtype: DType) -> DType {
     match dtype {
-        DType::Float64 | DType::Complex128 => {
-            dtypes::canonicalize_dtype(&dtype_config(), DType::Float64)
-        }
+        DType::Float64 | DType::Complex128 | DType::Int64 | DType::Uint64 => DType::Float64,
         _ => DType::Float32,
     }
 }
@@ -503,48 +554,186 @@ fn matrix_extreme_sum(
 
 /// `jnp.linalg.det`.
 pub fn det(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    scipy_linalg::det(a)
+    let promoted = promote_inexact(a)?;
+    let array = host(&promoted)?;
+    let shape = array.shape();
+    if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
+        return Err(value_error("Input must be square"));
+    }
+    let n = shape[shape.len() - 1];
+    let batch_shape = &shape[..shape.len() - 2];
+    let batch: usize = batch_shape.iter().product();
+    let block_size = n * n;
+    match array.storage() {
+        HostStorage::F32(data) => {
+            let mut out = Vec::with_capacity(batch);
+            for b in 0..batch {
+                if n == 0 {
+                    out.push(1.0_f32);
+                    continue;
+                }
+                let blk = &data[b * block_size..(b + 1) * block_size];
+                let mat = faer::Mat::<f32>::from_fn(n, n, |r, c| blk[r * n + c]);
+                let d = mat.determinant();
+                if d.is_nan() && blk.iter().all(|v| v.is_finite()) {
+                    out.push(0.0_f32);
+                } else {
+                    out.push(d);
+                }
+            }
+            Ok(Arc::new(
+                HostArray::from_storage(batch_shape.to_vec(), HostStorage::F32(out))
+                    .expect("det f32 shape matches"),
+            ) as CoreIrValue)
+        }
+        HostStorage::F64(data) => {
+            let mut out = Vec::with_capacity(batch);
+            for b in 0..batch {
+                if n == 0 {
+                    out.push(1.0_f64);
+                    continue;
+                }
+                let blk = &data[b * block_size..(b + 1) * block_size];
+                let mat = faer::Mat::<f64>::from_fn(n, n, |r, c| blk[r * n + c]);
+                let d = mat.determinant();
+                if d.is_nan() && blk.iter().all(|v| v.is_finite()) {
+                    out.push(0.0_f64);
+                } else {
+                    out.push(d);
+                }
+            }
+            Ok(Arc::new(
+                HostArray::from_storage(batch_shape.to_vec(), HostStorage::F64(out))
+                    .expect("det f64 shape matches"),
+            ) as CoreIrValue)
+        }
+        HostStorage::C64(data) => {
+            let mut out = Vec::with_capacity(batch);
+            for b in 0..batch {
+                if n == 0 {
+                    out.push(Complex32::new(1.0, 0.0));
+                    continue;
+                }
+                let blk = &data[b * block_size..(b + 1) * block_size];
+                let mat = faer::Mat::<Complex32>::from_fn(n, n, |r, c| blk[r * n + c]);
+                let d = mat.determinant();
+                if (d.re.is_nan() || d.im.is_nan())
+                    && blk.iter().all(|v| v.re.is_finite() && v.im.is_finite())
+                {
+                    out.push(Complex32::new(0.0, 0.0));
+                } else {
+                    out.push(d);
+                }
+            }
+            Ok(Arc::new(
+                HostArray::from_storage(batch_shape.to_vec(), HostStorage::C64(out))
+                    .expect("det c64 shape matches"),
+            ) as CoreIrValue)
+        }
+        HostStorage::C128(data) => {
+            let mut out = Vec::with_capacity(batch);
+            for b in 0..batch {
+                if n == 0 {
+                    out.push(Complex64::new(1.0, 0.0));
+                    continue;
+                }
+                let blk = &data[b * block_size..(b + 1) * block_size];
+                let mat = faer::Mat::<Complex64>::from_fn(n, n, |r, c| blk[r * n + c]);
+                let d = mat.determinant();
+                if (d.re.is_nan() || d.im.is_nan())
+                    && blk.iter().all(|v| v.re.is_finite() && v.im.is_finite())
+                {
+                    out.push(Complex64::new(0.0, 0.0));
+                } else {
+                    out.push(d);
+                }
+            }
+            Ok(Arc::new(
+                HostArray::from_storage(batch_shape.to_vec(), HostStorage::C128(out))
+                    .expect("det c128 shape matches"),
+            ) as CoreIrValue)
+        }
+        _ => scipy_linalg::det(&promoted),
+    }
 }
 
 /// `jnp.linalg.inv`.
 pub fn inv(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(a)?;
-    let shape = array.shape();
+    let raw = host(a)?;
+    let shape = raw.shape().to_vec();
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to inv must have shape [..., n, n], got {}.",
-            py_shape(shape)
+            py_shape(&shape)
         )));
     }
-    if is_complex_dtype(array.dtype()) {
-        let n = shape[shape.len() - 1];
-        let batch: usize = shape[..shape.len() - 2].iter().product();
-        let data = complex_values(array);
-        let mut out = Vec::with_capacity(data.len());
-        for b in 0..batch {
-            let mat = faer::Mat::<Complex64>::from_fn(n, n, |r, c| data[b * n * n + r * n + c]);
-            let inv_m = mat.partial_piv_lu().inverse();
-            for r in 0..n {
-                for c in 0..n {
-                    out.push(inv_m[(r, c)]);
+    let promoted = promote_inexact(a)?;
+    let array = host(&promoted)?;
+    let n = shape[shape.len() - 1];
+    let batch: usize = shape[..shape.len() - 2].iter().product();
+    match array.storage() {
+        HostStorage::C64(data) => {
+            let mut out = Vec::with_capacity(data.len());
+            for b in 0..batch {
+                let mat = faer::Mat::<Complex32>::from_fn(n, n, |r, c| data[b * n * n + r * n + c]);
+                let inv_m = mat.partial_piv_lu().inverse();
+                for r in 0..n {
+                    for c in 0..n {
+                        out.push(inv_m[(r, c)]);
+                    }
                 }
             }
+            Ok(Arc::new(
+                HostArray::from_storage(shape, HostStorage::C64(out))
+                    .expect("inv c64 shape matches"),
+            ) as CoreIrValue)
         }
-        return Ok(build_complex(&out, shape, array.dtype()));
+        HostStorage::C128(data) => {
+            let mut out = Vec::with_capacity(data.len());
+            for b in 0..batch {
+                let mat = faer::Mat::<Complex64>::from_fn(n, n, |r, c| data[b * n * n + r * n + c]);
+                let inv_m = mat.partial_piv_lu().inverse();
+                for r in 0..n {
+                    for c in 0..n {
+                        out.push(inv_m[(r, c)]);
+                    }
+                }
+            }
+            Ok(Arc::new(
+                HostArray::from_storage(shape, HostStorage::C128(out))
+                    .expect("inv c128 shape matches"),
+            ) as CoreIrValue)
+        }
+        HostStorage::F32(data) => {
+            let mut out = Vec::with_capacity(data.len());
+            for b in 0..batch {
+                let mat = faer::Mat::<f32>::from_fn(n, n, |r, c| data[b * n * n + r * n + c]);
+                let inv_m = mat.partial_piv_lu().inverse();
+                for r in 0..n {
+                    for c in 0..n {
+                        out.push(inv_m[(r, c)]);
+                    }
+                }
+            }
+            Ok(Arc::new(
+                HostArray::from_storage(shape, HostStorage::F32(out))
+                    .expect("inv f32 shape matches"),
+            ) as CoreIrValue)
+        }
+        _ => scipy_linalg::inv(&promoted),
     }
-    scipy_linalg::inv(a)
 }
 
 /// `jnp.linalg.solve`.
 pub fn solve(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let a_arr = host(a)?;
-    let b_arr = host(b)?;
-    let a_shape = a_arr.shape();
-    let b_shape = b_arr.shape();
+    let a_raw = host(a)?;
+    let b_raw = host(b)?;
+    let a_shape = a_raw.shape().to_vec();
+    let b_shape = b_raw.shape().to_vec();
     if a_shape.len() < 2 {
         return Err(value_error(format!(
             "left hand array must be at least two dimensional; got a.shape={}",
-            py_shape(a_shape)
+            py_shape(&a_shape)
         )));
     }
     if a_shape.len() >= 3
@@ -554,40 +743,66 @@ pub fn solve(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrErro
     {
         return Err(value_error(format!(
             "Invalid shapes for solve: {}, {}. Prior to JAX v0.5.0, this would have been treated as a batched 1-dimensional solve. To recover this behavior, use solve(a, b[..., None]).squeeze(-1).",
-            py_shape(a_shape),
-            py_shape(b_shape)
+            py_shape(&a_shape),
+            py_shape(&b_shape)
         )));
     }
-    if a_shape.len() >= 3 && b_shape.len() == 1 {
-        let n = a_shape[a_shape.len() - 1];
-        if a_shape[a_shape.len() - 2] != n || b_shape[0] != n {
-            return Err(value_error(format!(
-                "solve shapes are incompatible: {} and {}",
-                py_shape(a_shape),
-                py_shape(b_shape)
-            )));
-        }
-        let batch_shape = &a_shape[..a_shape.len() - 2];
-        let batch: usize = batch_shape.iter().product();
-        let a_data = float_values(a_arr);
-        let b_data = float_values(b_arr);
-        let mut out = Vec::with_capacity(batch * n);
-        for blk in 0..batch {
-            let block = &a_data[blk * n * n..(blk + 1) * n * n];
-            out.extend_from_slice(&linalg_adapter::solve_lu(block, n, &b_data, 1));
-        }
-        let mut out_shape = batch_shape.to_vec();
-        out_shape.push(n);
-        let out_dt = if matches!(a_arr.dtype(), DType::Float64 | DType::Complex128)
-            || matches!(b_arr.dtype(), DType::Float64 | DType::Complex128)
-        {
-            DType::Float64
-        } else {
-            DType::Float32
-        };
-        return Ok(build(&out, &out_shape, out_dt));
+    let n = a_shape[a_shape.len() - 1];
+    if a_shape[a_shape.len() - 2] != n {
+        return Err(value_error("Input must be square"));
     }
-    scipy_linalg::solve(a, b, false)
+    let batch_shape = &a_shape[..a_shape.len() - 2];
+    let batch: usize = batch_shape.iter().product();
+    let (shared_rhs, nrhs, out_shape) = if b_shape.len() == 1 && b_shape[0] == n {
+        let mut s = batch_shape.to_vec();
+        s.push(n);
+        (true, 1usize, s)
+    } else if b_shape.len() == a_shape.len()
+        && b_shape[..b_shape.len() - 2] == *batch_shape
+        && b_shape[b_shape.len() - 2] == n
+    {
+        (false, b_shape[b_shape.len() - 1], b_shape.clone())
+    } else {
+        return Err(value_error(format!(
+            "solve shapes are incompatible: {} and {}",
+            py_shape(&a_shape),
+            py_shape(&b_shape)
+        )));
+    };
+
+    let (pa, pb) = promote_pair_inexact(a, b)?;
+    let a_arr = host(&pa)?;
+    let b_arr = host(&pb)?;
+
+    macro_rules! solve_typed {
+        ($ty:ty, $variant:ident, $adata:expr, $bdata:expr) => {{
+            let mut out = Vec::with_capacity(batch * n * nrhs);
+            for blk in 0..batch {
+                let a_base = blk * n * n;
+                let b_base = if shared_rhs { 0 } else { blk * n * nrhs };
+                let ma = faer::Mat::<$ty>::from_fn(n, n, |r, c| $adata[a_base + r * n + c]);
+                let mb = faer::Mat::<$ty>::from_fn(n, nrhs, |r, c| $bdata[b_base + r * nrhs + c]);
+                let sol = ma.partial_piv_lu().solve(&mb);
+                for r in 0..n {
+                    for c in 0..nrhs {
+                        out.push(sol[(r, c)]);
+                    }
+                }
+            }
+            Ok(Arc::new(
+                HostArray::from_storage(out_shape, HostStorage::$variant(out))
+                    .expect("solve output shape matches"),
+            ) as CoreIrValue)
+        }};
+    }
+
+    match (a_arr.storage(), b_arr.storage()) {
+        (HostStorage::F32(ad), HostStorage::F32(bd)) => solve_typed!(f32, F32, ad, bd),
+        (HostStorage::F64(ad), HostStorage::F64(bd)) => solve_typed!(f64, F64, ad, bd),
+        (HostStorage::C64(ad), HostStorage::C64(bd)) => solve_typed!(Complex32, C64, ad, bd),
+        (HostStorage::C128(ad), HostStorage::C128(bd)) => solve_typed!(Complex64, C128, ad, bd),
+        _ => scipy_linalg::solve(&pa, &pb, false),
+    }
 }
 
 /// `jnp.linalg.matrix_power`.
@@ -706,22 +921,168 @@ fn matmul(lhs: &CoreIrValue, rhs: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
     Ok(build(&product, &out_shape, left.dtype()))
 }
 
-/// `jnp.linalg.cholesky`: Cholesky decomposition delegating to `jax.scipy.linalg.cholesky`.
+/// `jnp.linalg.cholesky`: Cholesky decomposition with inexact promotion and
+/// Hermitian/symmetric averaging (`symmetrize_if_hermitian=True` default).
 pub fn cholesky(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(a)?;
-    let shape = array.shape();
+    let raw = host(a)?;
+    let shape = raw.shape().to_vec();
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to linalg.cholesky must have shape [..., n, n], got {}.",
-            py_shape(shape)
+            py_shape(&shape)
         )));
     }
-    let sym = symmetrize_last2(array)?;
-    scipy_linalg::cholesky(&sym, true)
+    let promoted = promote_inexact(a)?;
+    let array = host(&promoted)?;
+    let n = shape[shape.len() - 1];
+    let batch: usize = shape[..shape.len() - 2].iter().product();
+    match array.storage() {
+        HostStorage::F32(data) => {
+            let mut out = Vec::with_capacity(data.len());
+            for b in 0..batch {
+                let base = b * n * n;
+                let mat = faer::Mat::<f32>::from_fn(n, n, |r, c| {
+                    0.5_f32 * (data[base + r * n + c] + data[base + c * n + r])
+                });
+                match mat.llt(faer::Side::Lower) {
+                    Ok(chol) => {
+                        let l = chol.L();
+                        for r in 0..n {
+                            for c in 0..n {
+                                out.push(if r >= c { l[(r, c)] } else { 0.0_f32 });
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        for r in 0..n {
+                            for c in 0..n {
+                                out.push(if r >= c { f32::NAN } else { 0.0_f32 });
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Arc::new(
+                HostArray::from_storage(shape, HostStorage::F32(out))
+                    .expect("cholesky f32 shape matches"),
+            ) as CoreIrValue)
+        }
+        HostStorage::F64(data) => {
+            let mut out = Vec::with_capacity(data.len());
+            for b in 0..batch {
+                let base = b * n * n;
+                let mat = faer::Mat::<f64>::from_fn(n, n, |r, c| {
+                    0.5_f64 * (data[base + r * n + c] + data[base + c * n + r])
+                });
+                match mat.llt(faer::Side::Lower) {
+                    Ok(chol) => {
+                        let l = chol.L();
+                        for r in 0..n {
+                            for c in 0..n {
+                                out.push(if r >= c { l[(r, c)] } else { 0.0_f64 });
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        for r in 0..n {
+                            for c in 0..n {
+                                out.push(if r >= c { f64::NAN } else { 0.0_f64 });
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Arc::new(
+                HostArray::from_storage(shape, HostStorage::F64(out))
+                    .expect("cholesky f64 shape matches"),
+            ) as CoreIrValue)
+        }
+        HostStorage::C64(data) => {
+            let mut out = Vec::with_capacity(data.len());
+            for b in 0..batch {
+                let base = b * n * n;
+                let mat = faer::Mat::<Complex32>::from_fn(n, n, |r, c| {
+                    (data[base + r * n + c] + data[base + c * n + r].conj()) * 0.5_f32
+                });
+                match mat.llt(faer::Side::Lower) {
+                    Ok(chol) => {
+                        let l = chol.L();
+                        for r in 0..n {
+                            for c in 0..n {
+                                out.push(if r >= c {
+                                    l[(r, c)]
+                                } else {
+                                    Complex32::new(0.0, 0.0)
+                                });
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        for r in 0..n {
+                            for c in 0..n {
+                                out.push(if r >= c {
+                                    Complex32::new(f32::NAN, f32::NAN)
+                                } else {
+                                    Complex32::new(0.0, 0.0)
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Arc::new(
+                HostArray::from_storage(shape, HostStorage::C64(out))
+                    .expect("cholesky c64 shape matches"),
+            ) as CoreIrValue)
+        }
+        HostStorage::C128(data) => {
+            let mut out = Vec::with_capacity(data.len());
+            for b in 0..batch {
+                let base = b * n * n;
+                let mat = faer::Mat::<Complex64>::from_fn(n, n, |r, c| {
+                    (data[base + r * n + c] + data[base + c * n + r].conj()) * 0.5_f64
+                });
+                match mat.llt(faer::Side::Lower) {
+                    Ok(chol) => {
+                        let l = chol.L();
+                        for r in 0..n {
+                            for c in 0..n {
+                                out.push(if r >= c {
+                                    l[(r, c)]
+                                } else {
+                                    Complex64::new(0.0, 0.0)
+                                });
+                            }
+                        }
+                    }
+                    Err(_) => {
+                        for r in 0..n {
+                            for c in 0..n {
+                                out.push(if r >= c {
+                                    Complex64::new(f64::NAN, f64::NAN)
+                                } else {
+                                    Complex64::new(0.0, 0.0)
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+            Ok(Arc::new(
+                HostArray::from_storage(shape, HostStorage::C128(out))
+                    .expect("cholesky c128 shape matches"),
+            ) as CoreIrValue)
+        }
+        _ => {
+            let sym = symmetrize_last2(array)?;
+            scipy_linalg::cholesky(&sym, true)
+        }
+    }
 }
 
 /// `jnp.linalg.qr`: QR factorization.
 pub fn qr(a: &CoreIrValue, mode: &str) -> Result<(Option<CoreIrValue>, CoreIrValue), CoreIrError> {
+    let a = &promote_inexact(a)?;
     match mode {
         "reduced" | "full" => scipy_linalg::qr(a, "economic", false),
         "r" => scipy_linalg::qr(a, "r", false),
@@ -790,34 +1151,37 @@ pub fn svd(
     full_matrices: bool,
     compute_uv: bool,
 ) -> Result<(Option<CoreIrValue>, CoreIrValue, Option<CoreIrValue>), CoreIrError> {
-    scipy_linalg::svd(a, full_matrices, compute_uv)
+    let promoted = promote_inexact(a)?;
+    scipy_linalg::svd(&promoted, full_matrices, compute_uv)
 }
 
 /// `jnp.linalg.eigh`: Eigenvalues and eigenvectors of a symmetric/Hermitian matrix.
 pub fn eigh(a: &CoreIrValue) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
-    let array = host(a)?;
-    let shape = array.shape();
+    let raw = host(a)?;
+    let shape = raw.shape();
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to linalg.eigh must have shape [..., n, n], got {}.",
             py_shape(shape)
         )));
     }
-    let sym = symmetrize_last2(array)?;
+    let promoted = promote_inexact(a)?;
+    let sym = symmetrize_last2(host(&promoted)?)?;
     scipy_linalg::eigh(&sym, None, true, false)
 }
 
 /// `jnp.linalg.eigvalsh`: Eigenvalues of a symmetric/Hermitian matrix.
 pub fn eigvalsh(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(a)?;
-    let shape = array.shape();
+    let raw = host(a)?;
+    let shape = raw.shape();
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to linalg.eigh must have shape [..., n, n], got {}.",
             py_shape(shape)
         )));
     }
-    let sym = symmetrize_last2(array)?;
+    let promoted = promote_inexact(a)?;
+    let sym = symmetrize_last2(host(&promoted)?)?;
     let (w, _) = scipy_linalg::eigh(&sym, None, true, true)?;
     Ok(w)
 }
@@ -1010,7 +1374,7 @@ pub fn matmul_(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreIrEr
 
 fn complex_result_dtype(dtype: DType) -> DType {
     match dtype {
-        DType::Float64 | DType::Complex128 => DType::Complex128,
+        DType::Float64 | DType::Complex128 | DType::Int64 | DType::Uint64 => DType::Complex128,
         _ => DType::Complex64,
     }
 }
@@ -1019,7 +1383,7 @@ fn float_or_complex_dtype(dtype: DType) -> DType {
     match dtype {
         DType::Complex128 => DType::Complex128,
         DType::Complex64 => DType::Complex64,
-        DType::Float64 => dtypes::canonicalize_dtype(&dtype_config(), DType::Float64),
+        DType::Float64 | DType::Int64 | DType::Uint64 => DType::Float64,
         _ => DType::Float32,
     }
 }
@@ -1033,14 +1397,17 @@ fn dtype_eps(dtype: DType) -> f64 {
 
 /// `jnp.linalg.eig`: eigenvalues and right eigenvectors of general square matrices via `faer`.
 pub fn eig(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
-    let array = host(a)?;
-    let shape = array.shape();
+    let raw = host(a)?;
+    let shape = raw.shape().to_vec();
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to eig must have shape [..., n, n], got {}.",
-            py_shape(shape)
+            py_shape(&shape)
         )));
     }
+    let promoted = promote_inexact(a)?;
+    let array = host(&promoted)?;
+    let shape = array.shape();
     let n = shape[shape.len() - 1];
     let batch_shape = &shape[..shape.len() - 2];
     let batch: usize = batch_shape.iter().product();
@@ -1102,14 +1469,17 @@ pub fn eig(a: &CoreIrValue) -> Result<(CoreIrValue, CoreIrValue), CoreIrError> {
 
 /// `jnp.linalg.eigvals`: eigenvalues of general square matrices via `faer`.
 pub fn eigvals(a: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(a)?;
-    let shape = array.shape();
+    let raw = host(a)?;
+    let shape = raw.shape().to_vec();
     if shape.len() < 2 || shape[shape.len() - 2] != shape[shape.len() - 1] {
         return Err(value_error(format!(
             "Argument to eigvals must have shape [..., n, n], got {}.",
-            py_shape(shape)
+            py_shape(&shape)
         )));
     }
+    let promoted = promote_inexact(a)?;
+    let array = host(&promoted)?;
+    let shape = array.shape();
     let n = shape[shape.len() - 1];
     let batch_shape = &shape[..shape.len() - 2];
     let batch: usize = batch_shape.iter().product();
@@ -1266,8 +1636,13 @@ pub fn lstsq(
     let nrhs = if b_is_1d { 1 } else { b_shape[1] };
     let k = m.min(n);
     let is_complex = is_complex_dtype(a_arr.dtype()) || is_complex_dtype(b_arr.dtype());
-    let is_wide = matches!(a_arr.dtype(), DType::Float64 | DType::Complex128)
-        || matches!(b_arr.dtype(), DType::Float64 | DType::Complex128);
+    let is_wide = matches!(
+        a_arr.dtype(),
+        DType::Float64 | DType::Complex128 | DType::Int64 | DType::Uint64
+    ) || matches!(
+        b_arr.dtype(),
+        DType::Float64 | DType::Complex128 | DType::Int64 | DType::Uint64
+    );
     let out_dtype = if is_complex {
         if is_wide {
             DType::Complex128
@@ -1275,7 +1650,7 @@ pub fn lstsq(
             DType::Complex64
         }
     } else if is_wide {
-        dtypes::canonicalize_dtype(&dtype_config(), DType::Float64)
+        DType::Float64
     } else {
         DType::Float32
     };
@@ -1455,27 +1830,51 @@ fn batch_singular_values(array: &HostArray) -> Result<Vec<Vec<f64>>, CoreIrError
         }
         return Ok(all);
     }
-    if is_complex_dtype(array.dtype()) {
-        let data = complex_values(array);
-        for b in 0..batch {
-            let base = b * m * n;
-            let mat = faer::Mat::<Complex64>::from_fn(m, n, |r, c| data[base + r * n + c]);
-            let svd = mat
-                .thin_svd()
-                .map_err(|_| value_error("SVD did not converge"))?;
-            let s_col = svd.S().column_vector();
-            all.push((0..k).map(|i| s_col[i].re).collect());
+    match array.storage() {
+        HostStorage::F32(data) => {
+            for b in 0..batch {
+                let base = b * m * n;
+                let mat = faer::Mat::<f32>::from_fn(m, n, |r, c| data[base + r * n + c]);
+                let svd = mat
+                    .thin_svd()
+                    .map_err(|_| value_error("SVD did not converge"))?;
+                let s_col = svd.S().column_vector();
+                all.push((0..k).map(|i| f64::from(s_col[i])).collect());
+            }
         }
-    } else {
-        let data = float_values(array);
-        for b in 0..batch {
-            let base = b * m * n;
-            let mat = faer::Mat::<f64>::from_fn(m, n, |r, c| data[base + r * n + c]);
-            let svd = mat
-                .thin_svd()
-                .map_err(|_| value_error("SVD did not converge"))?;
-            let s_col = svd.S().column_vector();
-            all.push((0..k).map(|i| s_col[i]).collect());
+        HostStorage::C64(data) => {
+            for b in 0..batch {
+                let base = b * m * n;
+                let mat = faer::Mat::<Complex32>::from_fn(m, n, |r, c| data[base + r * n + c]);
+                let svd = mat
+                    .thin_svd()
+                    .map_err(|_| value_error("SVD did not converge"))?;
+                let s_col = svd.S().column_vector();
+                all.push((0..k).map(|i| f64::from(s_col[i].re)).collect());
+            }
+        }
+        HostStorage::C128(data) => {
+            for b in 0..batch {
+                let base = b * m * n;
+                let mat = faer::Mat::<Complex64>::from_fn(m, n, |r, c| data[base + r * n + c]);
+                let svd = mat
+                    .thin_svd()
+                    .map_err(|_| value_error("SVD did not converge"))?;
+                let s_col = svd.S().column_vector();
+                all.push((0..k).map(|i| s_col[i].re).collect());
+            }
+        }
+        _ => {
+            let data = float_values(array);
+            for b in 0..batch {
+                let base = b * m * n;
+                let mat = faer::Mat::<f64>::from_fn(m, n, |r, c| data[base + r * n + c]);
+                let svd = mat
+                    .thin_svd()
+                    .map_err(|_| value_error("SVD did not converge"))?;
+                let s_col = svd.S().column_vector();
+                all.push((0..k).map(|i| s_col[i]).collect());
+            }
         }
     }
     Ok(all)
@@ -1485,15 +1884,20 @@ fn batch_singular_values(array: &HostArray) -> Result<Vec<Vec<f64>>, CoreIrError
 pub fn matrix_rank(m: &CoreIrValue, rtol: Option<f64>) -> Result<CoreIrValue, CoreIrError> {
     let array = host(m)?;
     let shape = array.shape();
+    let x64 = dtype_config().enable_x64;
     if shape.len() < 2 {
         let any_nz = if is_complex_dtype(array.dtype()) {
             complex_values(array).iter().any(|c| c.norm() != 0.0)
         } else {
             float_values(array).iter().any(|&v| v != 0.0)
         };
+        let storage = if x64 {
+            HostStorage::I64(vec![i64::from(any_nz)])
+        } else {
+            HostStorage::I32(vec![i32::from(any_nz)])
+        };
         return Ok(Arc::new(
-            HostArray::from_storage(vec![], HostStorage::I32(vec![i32::from(any_nz)]))
-                .expect("scalar matrix_rank"),
+            HostArray::from_storage(vec![], storage).expect("scalar matrix_rank"),
         ) as CoreIrValue);
     }
     let rows = shape[shape.len() - 2];
@@ -1501,31 +1905,47 @@ pub fn matrix_rank(m: &CoreIrValue, rtol: Option<f64>) -> Result<CoreIrValue, Co
     let batch_shape = &shape[..shape.len() - 2];
     let eps = dtype_eps(float_or_complex_dtype(array.dtype()));
     let rtol_val = rtol.unwrap_or(rows.max(cols) as f64 * eps);
-    let svs = batch_singular_values(array)?;
-    let ranks: Vec<i32> = svs
-        .into_iter()
-        .map(|s| {
-            let s_max = s.iter().copied().fold(0.0_f64, f64::max);
-            let cutoff = s_max * rtol_val;
-            s.into_iter().filter(|&sv| sv > cutoff).count() as i32
-        })
-        .collect();
+    let promoted = promote_inexact(m)?;
+    let svs = batch_singular_values(host(&promoted)?)?;
+    let storage = if x64 {
+        let ranks: Vec<i64> = svs
+            .into_iter()
+            .map(|s| {
+                let s_max = s.iter().copied().fold(0.0_f64, f64::max);
+                let cutoff = s_max * rtol_val;
+                s.into_iter().filter(|&sv| sv > cutoff).count() as i64
+            })
+            .collect();
+        HostStorage::I64(ranks)
+    } else {
+        let ranks: Vec<i32> = svs
+            .into_iter()
+            .map(|s| {
+                let s_max = s.iter().copied().fold(0.0_f64, f64::max);
+                let cutoff = s_max * rtol_val;
+                s.into_iter().filter(|&sv| sv > cutoff).count() as i32
+            })
+            .collect();
+        HostStorage::I32(ranks)
+    };
     Ok(Arc::new(
-        HostArray::from_storage(batch_shape.to_vec(), HostStorage::I32(ranks))
-            .expect("matrix_rank shape matches"),
+        HostArray::from_storage(batch_shape.to_vec(), storage).expect("matrix_rank shape matches"),
     ) as CoreIrValue)
 }
 
 /// `jnp.linalg.cond`: condition number of a matrix (or batch of matrices).
 pub fn cond(x: &CoreIrValue, p: Option<&str>) -> Result<CoreIrValue, CoreIrError> {
-    let array = host(x)?;
-    let shape = array.shape();
+    let raw = host(x)?;
+    let shape = raw.shape().to_vec();
     if shape.len() < 2 {
         return Err(value_error(format!(
             "cond requires at least 2 dimensions; got {}",
-            py_shape(shape)
+            py_shape(&shape)
         )));
     }
+    let promoted = promote_inexact(x)?;
+    let array = host(&promoted)?;
+    let shape = array.shape();
     let batch_shape = &shape[..shape.len() - 2];
     let out_dtype = real_norm_dtype(array.dtype());
     match p {
@@ -1553,8 +1973,8 @@ pub fn cond(x: &CoreIrValue, p: Option<&str>) -> Result<CoreIrValue, CoreIrError
         }
         Some(ord @ ("1" | "-1" | "inf" | "-inf" | "fro" | "f")) => {
             validate_square_matrix_shape(shape, "cond")?;
-            let n_x = norm(x, Some(ord), Some(&[-2, -1]), false)?;
-            let x_inv = inv(x)?;
+            let n_x = norm(&promoted, Some(ord), Some(&[-2, -1]), false)?;
+            let x_inv = inv(&promoted)?;
             let n_inv = norm(&x_inv, Some(ord), Some(&[-2, -1]), false)?;
             let v_x = float_values(host(&n_x)?);
             let v_inv = float_values(host(&n_inv)?);
