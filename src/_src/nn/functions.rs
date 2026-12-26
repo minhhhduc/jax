@@ -313,10 +313,10 @@ pub fn celu(x: &CoreIrValue, alpha: f64) -> Result<CoreIrValue, SourceError> {
     let zero = scalar_of(dt, 0.0)?;
     let alpha_v = scalar_of(dt, alpha)?;
     let pos = jnp::maximum(&x, &zero).map_err(source_error)?;
-    let scaled = div_exact(&x, &alpha_v)?;
-    let neg_raw = jnp::multiply(&alpha_v, &lax::expm1(&scaled).map_err(source_error)?)
+    let clamped = jnp::minimum(&x, &zero).map_err(source_error)?;
+    let scaled = div_exact(&clamped, &alpha_v)?;
+    let neg = jnp::multiply(&alpha_v, &lax::expm1(&scaled).map_err(source_error)?)
         .map_err(source_error)?;
-    let neg = jnp::minimum(&neg_raw, &zero).map_err(source_error)?;
     jnp::add(&pos, &neg).map_err(source_error)
 }
 
