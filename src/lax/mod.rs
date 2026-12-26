@@ -8,7 +8,8 @@
 use std::sync::{Arc, LazyLock, RwLock};
 
 use crate::_src::core::{
-    CoreIrError, CoreIrValue, JaxprParams, Primitive, PrimitiveRef, SourceError, SourceErrorClass,
+    CoreIrError, CoreIrValue, Jaxpr, JaxprParams, Primitive, PrimitiveRef, SourceError,
+    SourceErrorClass,
 };
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, HostScalar};
@@ -17,7 +18,10 @@ use crate::_src::lax::convolution as core_conv;
 use crate::_src::lax::eval as core_eval;
 use crate::_src::lax::lax as core_lax;
 use crate::_src::lax::other as core_other;
+use crate::_src::lax::parallel as core_parallel;
 use crate::_src::lax::windowed_reductions as core_win;
+use crate::Array;
+use crate::array::or_panic;
 use crate::numpy::NumpyOperand;
 
 pub use crate::_src::lax::*;
@@ -38,7 +42,7 @@ pub use crate::_src::lax::convolution::{
 };
 
 pub use crate::_src::lax::windowed_reductions::{
-    ReduceComputation, common_reduce_window_shape_rule, reduce_window, reduce_window_max_p,
+    ReduceComputation, common_reduce_window_shape_rule, reduce_window_max_p,
     reduce_window_min_p, reduce_window_shape_tuple, reduce_window_sum_p, select_and_gather_add_p,
     select_and_scatter_add_p, select_and_scatter_p,
 };
@@ -153,6 +157,24 @@ wrap_unary_args!(
         base_dilation: Option<&[usize]>,
         window_dilation: Option<&[usize]>
     ) => core_win,
+    psum(
+        axes: &[AxisName],
+        axis_index_groups: Option<&[Vec<usize>]>,
+        axis_sizes: &AxisSizes
+    ) => core_parallel,
+    pmean(
+        axes: &[AxisName],
+        axis_index_groups: Option<&[Vec<usize>]>,
+        axis_sizes: &AxisSizes
+    ) => core_parallel,
+    pmax(
+        axes: &[AxisName],
+        axis_index_groups: Option<&[Vec<usize>]>
+    ) => core_parallel,
+    pmin(
+        axes: &[AxisName],
+        axis_index_groups: Option<&[Vec<usize>]>
+    ) => core_parallel,
 );
 
 wrap_scatter!(scatter, scatter_add, scatter_mul);
@@ -431,6 +453,270 @@ pub fn stop_gradient<A: NumpyOperand + ?Sized>(operand: &A) -> A::Output {
     }))
 }
 
+/// Single operand or operand sequence accepted by [`reduce_window`], [`cond`], and [`while_loop`].
+pub trait LaxOperands {
+    type Output;
+    fn core_values(&self) -> Result<Vec<CoreIrValue>, CoreIrError>;
+    fn finish_outputs(result: Result<Vec<CoreIrValue>, CoreIrError>, name: &str) -> Self::Output;
+}
+
+fn finish_array_vec(result: Result<Vec<CoreIrValue>, CoreIrError>) -> Vec<Array> {
+    or_panic(result.and_then(|vs| vs.into_iter().map(Array::from_core).collect()))
+}
+
+impl LaxOperands for Array {
+    type Output = Array;
+    fn core_values(&self) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(vec![self.to_core()?])
+    }
+    fn finish_outputs(result: Result<Vec<CoreIrValue>, CoreIrError>, name: &str) -> Self::Output {
+        or_panic(
+            result
+                .and_then(|v| single_result(v, name))
+                .and_then(Array::from_core),
+        )
+    }
+}
+
+impl LaxOperands for CoreIrValue {
+    type Output = Result<CoreIrValue, CoreIrError>;
+    fn core_values(&self) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(vec![self.clone()])
+    }
+    fn finish_outputs(result: Result<Vec<CoreIrValue>, CoreIrError>, name: &str) -> Self::Output {
+        result.and_then(|v| single_result(v, name))
+    }
+}
+
+impl LaxOperands for [Array] {
+    type Output = Vec<Array>;
+    fn core_values(&self) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        self.iter().map(Array::to_core).collect()
+    }
+    fn finish_outputs(result: Result<Vec<CoreIrValue>, CoreIrError>, _name: &str) -> Self::Output {
+        finish_array_vec(result)
+    }
+}
+
+impl LaxOperands for [&Array] {
+    type Output = Vec<Array>;
+    fn core_values(&self) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        self.iter().map(|a| a.to_core()).collect()
+    }
+    fn finish_outputs(result: Result<Vec<CoreIrValue>, CoreIrError>, _name: &str) -> Self::Output {
+        finish_array_vec(result)
+    }
+}
+
+impl LaxOperands for [CoreIrValue] {
+    type Output = Result<Vec<CoreIrValue>, CoreIrError>;
+    fn core_values(&self) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(self.to_vec())
+    }
+    fn finish_outputs(result: Result<Vec<CoreIrValue>, CoreIrError>, _name: &str) -> Self::Output {
+        result
+    }
+}
+
+impl LaxOperands for [&CoreIrValue] {
+    type Output = Result<Vec<CoreIrValue>, CoreIrError>;
+    fn core_values(&self) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok(self.iter().map(|v| (*v).clone()).collect())
+    }
+    fn finish_outputs(result: Result<Vec<CoreIrValue>, CoreIrError>, _name: &str) -> Self::Output {
+        result
+    }
+}
+
+macro_rules! impl_lax_operands_seq {
+    ($($($lt:lifetime)? : $ty:ty),+ $(,)?) => {
+        $(
+            impl<$($lt)?> LaxOperands for Vec<$ty> {
+                type Output = <[$ty] as LaxOperands>::Output;
+                fn core_values(&self) -> Result<Vec<CoreIrValue>, CoreIrError> {
+                    self.as_slice().core_values()
+                }
+                fn finish_outputs(
+                    result: Result<Vec<CoreIrValue>, CoreIrError>,
+                    name: &str,
+                ) -> Self::Output {
+                    <[$ty] as LaxOperands>::finish_outputs(result, name)
+                }
+            }
+            impl<$($lt,)? const N: usize> LaxOperands for [$ty; N] {
+                type Output = <[$ty] as LaxOperands>::Output;
+                fn core_values(&self) -> Result<Vec<CoreIrValue>, CoreIrError> {
+                    self.as_slice().core_values()
+                }
+                fn finish_outputs(
+                    result: Result<Vec<CoreIrValue>, CoreIrError>,
+                    name: &str,
+                ) -> Self::Output {
+                    <[$ty] as LaxOperands>::finish_outputs(result, name)
+                }
+            }
+        )+
+    };
+}
+
+impl_lax_operands_seq!(: Array, 'a: &'a Array, : CoreIrValue, 'a: &'a CoreIrValue);
+
+#[allow(clippy::too_many_arguments)]
+pub fn reduce_window<A: LaxOperands + ?Sized, I: LaxOperands + ?Sized>(
+    operands: &A,
+    init_values: &I,
+    computation: &ReduceComputation,
+    window_dimensions: &[usize],
+    window_strides: Option<&[usize]>,
+    padding: &PaddingSpec<'_>,
+    base_dilation: Option<&[usize]>,
+    window_dilation: Option<&[usize]>,
+) -> A::Output {
+    A::finish_outputs(
+        (|| {
+            let ops = operands.core_values()?;
+            let inits = init_values.core_values()?;
+            core_win::reduce_window(
+                &ops,
+                &inits,
+                computation,
+                window_dimensions,
+                window_strides,
+                padding,
+                base_dilation,
+                window_dilation,
+            )
+        })(),
+        "reduce_window",
+    )
+}
+
+pub fn cond<A: LaxOperands + ?Sized>(
+    index: usize,
+    operands: &A,
+    branches: &[Jaxpr],
+) -> A::Output {
+    A::finish_outputs(
+        operands
+            .core_values()
+            .and_then(|ops| core_lax::cond(index, &ops, branches)),
+        "cond",
+    )
+}
+
+pub fn while_loop<A: LaxOperands + ?Sized>(
+    cond_jaxpr: &Jaxpr,
+    body_jaxpr: &Jaxpr,
+    cond_nconsts: usize,
+    body_nconsts: usize,
+    operands: &A,
+) -> A::Output {
+    A::finish_outputs(
+        operands.core_values().and_then(|ops| {
+            core_lax::while_loop(cond_jaxpr, body_jaxpr, cond_nconsts, body_nconsts, &ops)
+        }),
+        "while_loop",
+    )
+}
+
+/// Scalar boolean predicate accepted by [`cond_array`] and [`while_loop_array`].
+pub trait CondPred {
+    fn as_concrete_bool(&self) -> Result<Option<bool>, CoreIrError>;
+    fn as_traced_array(&self) -> Option<&Array> {
+        None
+    }
+}
+
+fn scalar_array_bool(array: &Array) -> Result<Option<bool>, CoreIrError> {
+    if array.as_native().is_none() {
+        return Ok(None);
+    }
+    let host = array.to_host()?;
+    if !host.shape().is_empty() {
+        return Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::ValueError,
+            format!("predicate must be a scalar, got shape {:?}", host.shape()),
+        )));
+    }
+    match host.scalar_value().map_err(|e| {
+        CoreIrError::Source(SourceError::new(SourceErrorClass::ValueError, e.to_string()))
+    })? {
+        HostScalar::Bool(b) => Ok(Some(b)),
+        other => Err(CoreIrError::Source(SourceError::new(
+            SourceErrorClass::TypeError,
+            format!("predicate must have bool dtype, got {other:?}"),
+        ))),
+    }
+}
+
+impl CondPred for bool {
+    fn as_concrete_bool(&self) -> Result<Option<bool>, CoreIrError> {
+        Ok(Some(*self))
+    }
+}
+
+impl CondPred for Array {
+    fn as_concrete_bool(&self) -> Result<Option<bool>, CoreIrError> {
+        scalar_array_bool(self)
+    }
+    fn as_traced_array(&self) -> Option<&Array> {
+        Some(self)
+    }
+}
+
+impl<T: CondPred + ?Sized> CondPred for &T {
+    fn as_concrete_bool(&self) -> Result<Option<bool>, CoreIrError> {
+        (**self).as_concrete_bool()
+    }
+    fn as_traced_array(&self) -> Option<&Array> {
+        (**self).as_traced_array()
+    }
+}
+
+/// Conditional execution over [`Array`] closures (`jax.lax.cond(pred, true_fun, false_fun, operand)`).
+pub fn cond_array<P, F1, F2>(pred: P, true_fun: F1, false_fun: F2, operand: &Array) -> Array
+where
+    P: CondPred,
+    F1: FnOnce(&Array) -> Array,
+    F2: FnOnce(&Array) -> Array,
+{
+    match or_panic(pred.as_concrete_bool()) {
+        Some(true) => true_fun(operand),
+        Some(false) => false_fun(operand),
+        None => {
+            let p = pred.as_traced_array().expect("traced predicate array");
+            let t = true_fun(operand);
+            let f = false_fun(operand);
+            if t.ndim() == 0 {
+                select(p, &t, &f)
+            } else {
+                let p_bcast = broadcast_in_dim(p, t.shape(), &[]);
+                select(&p_bcast, &t, &f)
+            }
+        }
+    }
+}
+
+/// Loop over [`Array`] carry state (`jax.lax.while_loop(cond_fun, body_fun, init_val)`).
+pub fn while_loop_array<C, P, B>(cond_fun: C, body_fun: B, init_val: &Array) -> Array
+where
+    C: Fn(&Array) -> P,
+    P: CondPred,
+    B: Fn(&Array) -> Array,
+{
+    let mut carry = init_val.clone();
+    loop {
+        match or_panic(cond_fun(&carry).as_concrete_bool()) {
+            Some(true) => carry = body_fun(&carry),
+            Some(false) => return carry,
+            None => or_panic::<()>(Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ConcretizationTypeError,
+                "while_loop_array condition must evaluate to a concrete scalar bool",
+            )))),
+        }
+    }
+}
+
 /// Direct names owned by the pinned `jax.lax.__init__` facade rather than by
 /// one of the already translated internal modules.
 pub const LAX_PUBLIC_EXPORTS: &[&str] = &[
@@ -623,5 +909,113 @@ mod tests {
         // Verify `stop_gradient` zeros tangents under `grad`.
         let g = crate::grad(|x: &Array| mul(x, &stop_gradient(x)))(&jnp::array(3.0f32));
         assert!((f32s(&g)[0] - 3.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn reduce_window_collectives_and_control_flow_array_wrappers() {
+        let v = jnp::array([1.0f32, 3.0, 2.0, 4.0]);
+        let zero = jnp::array(0.0f32);
+        let rw = reduce_window(
+            &v,
+            &zero,
+            &ReduceComputation::Add,
+            &[2],
+            Some(&[1]),
+            &PaddingSpec::Explicit(&[(0, 0)]),
+            None,
+            None,
+        );
+        assert_eq!(f32s(&rw), vec![4.0, 5.0, 6.0]);
+        let rw_vec = reduce_window(
+            &[&v],
+            &[&zero],
+            &ReduceComputation::Add,
+            &[2],
+            Some(&[1]),
+            &PaddingSpec::Explicit(&[(0, 0)]),
+            None,
+            None,
+        );
+        assert_eq!(f32s(&rw_vec[0]), vec![4.0, 5.0, 6.0]);
+        // Backwards-compatible `&[CoreIrValue]` + fn-pointer coercion
+        let rw_fn: fn(
+            &[CoreIrValue],
+            &[CoreIrValue],
+            &ReduceComputation,
+            &[usize],
+            Option<&[usize]>,
+            &PaddingSpec<'_>,
+            Option<&[usize]>,
+            Option<&[usize]>,
+        ) -> Result<Vec<CoreIrValue>, CoreIrError> = reduce_window;
+        let vc = v.to_core().unwrap();
+        let zc = zero.to_core().unwrap();
+        assert!(
+            rw_fn(
+                &[vc],
+                &[zc],
+                &ReduceComputation::Add,
+                &[2],
+                Some(&[1]),
+                &PaddingSpec::Explicit(&[(0, 0)]),
+                None,
+                None,
+            )
+            .is_ok()
+        );
+
+        // Collectives: psum, pmean, pmax, pmin
+        let sizes = AxisSizes::new().with("i", 4);
+        let m = jnp::array([[1.0f32, 4.0], [3.0, 2.0]]);
+        assert_eq!(f32s(&psum(&jnp::array([1.0f32, 2.0]), &[AxisName::named("i")], None, &sizes)), vec![4.0, 8.0]);
+        assert_eq!(f32s(&pmean(&jnp::array([2.0f32, 6.0]), &[AxisName::named("i")], None, &sizes)), vec![2.0, 6.0]);
+        assert_eq!(f32s(&pmax(&m, &[AxisName::Positional(0)], None)), vec![3.0, 4.0]);
+        assert_eq!(f32s(&pmin(&m, &[AxisName::Positional(1)], None)), vec![1.0, 2.0]);
+        let psum_fn: fn(
+            &CoreIrValue,
+            &[AxisName],
+            Option<&[Vec<usize>]>,
+            &AxisSizes,
+        ) -> Result<CoreIrValue, CoreIrError> = psum;
+        assert!(psum_fn(&m.to_core().unwrap(), &[AxisName::Positional(0)], None, &AxisSizes::new()).is_ok());
+
+        // cond_array (bool, concrete scalar Array, and traced predicate under grad)
+        let x = jnp::array(3.0f32);
+        assert_eq!(f32s(&cond_array(true, |a| a + 2.0f32, |a| a - 2.0f32, &x)), vec![5.0]);
+        assert_eq!(f32s(&cond_array(&jnp::array(false), |a| a + 2.0f32, |a| a - 2.0f32, &x)), vec![1.0]);
+        let g = crate::grad(|a: &Array| {
+            cond_array(gt(a, &jnp::array(0.0f32)), |z| z * z, |z| z * 3.0f32, a)
+        })(&jnp::array(4.0f32));
+        assert!((f32s(&g)[0] - 8.0).abs() < 1e-5);
+
+        // while_loop_array (both Array-returning and bool-returning cond_fun)
+        let limit = jnp::array(5.0f32);
+        let out = while_loop_array(|a| lt(a, &limit), |a| a + 1.0f32, &jnp::array(1.0f32));
+        assert_eq!(f32s(&out), vec![5.0]);
+        let out2 = while_loop_array(
+            |a| a.as_f32_vec().unwrap()[0] < 4.0,
+            |a| a + 1.0f32,
+            &jnp::array(0.0f32),
+        );
+        assert_eq!(f32s(&out2), vec![4.0]);
+
+        // Generic jaxpr-level `cond` and `while_loop` accept `&Array` and `&[CoreIrValue]`
+        let inc = crate::make_jaxpr_array(|xs| &xs[0] + 1.0f32, &[&x]).unwrap();
+        let dbl = crate::make_jaxpr_array(|xs| &xs[0] * 2.0f32, &[&x]).unwrap();
+        assert_eq!(f32s(&cond(0, &x, &[inc.clone(), dbl.clone()])), vec![4.0]);
+        assert_eq!(f32s(&cond(1, &x, &[inc.clone(), dbl])), vec![6.0]);
+        let cond_j = crate::make_jaxpr_array(|xs| lt(&xs[0], &limit), &[&x]).unwrap();
+        assert_eq!(f32s(&while_loop(&cond_j, &inc, 0, 0, &jnp::array(1.0f32))), vec![5.0]);
+        let cond_fn: fn(usize, &[CoreIrValue], &[Jaxpr]) -> Result<Vec<CoreIrValue>, CoreIrError> =
+            cond;
+        let while_fn: fn(
+            &Jaxpr,
+            &Jaxpr,
+            usize,
+            usize,
+            &[CoreIrValue],
+        ) -> Result<Vec<CoreIrValue>, CoreIrError> = while_loop;
+        assert!(cond_fn(0, &[x.to_core().unwrap()], &[inc.clone()]).is_ok());
+        assert!(while_fn(&cond_j, &inc, 0, 0, &[jnp::array(5.0f32).to_core().unwrap()]).is_ok());
     }
 }

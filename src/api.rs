@@ -10,12 +10,81 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use jaxlib::pjrt_executable::PjrtLoadedExecutable;
 
 use crate::_src::api::{self as core, JaxCallable};
-use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
+use crate::_src::core::{
+    CoreIrError, CoreIrValue, Jaxpr, ShapedArray, SourceError, SourceErrorClass,
+};
 use crate::_src::dtypes::DType;
 use crate::_src::host_array::{HostArray, HostStorage};
 use crate::_src::numpy::lax_numpy;
 use crate::Array;
 use crate::array::or_panic;
+
+/// Concrete array reference accepted by [`device_get`] and [`block_until_ready`].
+pub trait DeviceArrayRef {
+    fn to_host_array(&self) -> Result<HostArray, CoreIrError>;
+    fn await_ready(&self) -> Result<(), CoreIrError>;
+}
+
+impl DeviceArrayRef for Array {
+    fn to_host_array(&self) -> Result<HostArray, CoreIrError> {
+        match self.as_native() {
+            Some(native) => core::device_get(native),
+            None => self.to_host(),
+        }
+    }
+
+    fn await_ready(&self) -> Result<(), CoreIrError> {
+        match self.as_native() {
+            Some(native) => core::block_until_ready(native),
+            None => self.block_until_ready(),
+        }
+    }
+}
+
+impl DeviceArrayRef for crate::_src::array::Array {
+    fn to_host_array(&self) -> Result<HostArray, CoreIrError> {
+        core::device_get(self)
+    }
+
+    fn await_ready(&self) -> Result<(), CoreIrError> {
+        core::block_until_ready(self)
+    }
+}
+
+/// Copy a [`jax::Array`](Array) or native [`_src::array::Array`](crate::_src::array::Array)
+/// back to host storage as a [`HostArray`].
+pub fn device_get<A: DeviceArrayRef + ?Sized>(array: &A) -> Result<HostArray, CoreIrError> {
+    array.to_host_array()
+}
+
+/// Block until a [`jax::Array`](Array) or native
+/// [`_src::array::Array`](crate::_src::array::Array)'s ready event completes.
+pub fn block_until_ready<A: DeviceArrayRef + ?Sized>(array: &A) -> Result<(), CoreIrError> {
+    array.await_ready()
+}
+
+/// Input shape/dtype specification accepted by [`eval_shape_array`] and [`make_jaxpr_array`].
+pub trait IntoShapedAval {
+    fn to_shaped_array(&self) -> ShapedArray;
+}
+
+impl IntoShapedAval for ShapedArray {
+    fn to_shaped_array(&self) -> ShapedArray {
+        self.clone()
+    }
+}
+
+impl IntoShapedAval for Array {
+    fn to_shaped_array(&self) -> ShapedArray {
+        self.shaped_array()
+    }
+}
+
+impl<T: IntoShapedAval + ?Sized> IntoShapedAval for &T {
+    fn to_shaped_array(&self) -> ShapedArray {
+        (**self).to_shaped_array()
+    }
+}
 
 static CACHE_GENERATION: AtomicU64 = AtomicU64::new(0);
 
@@ -205,7 +274,11 @@ struct SliceCallable<F> {
     fun: F,
 }
 
-impl<F: Fn(&[Array]) -> Array> JaxCallable for SliceCallable<F> {
+impl<F, R> JaxCallable for SliceCallable<F>
+where
+    F: Fn(&[Array]) -> R,
+    R: ArrayOutput,
+{
     fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
         let arrays = args
             .iter()
@@ -214,6 +287,81 @@ impl<F: Fn(&[Array]) -> Array> JaxCallable for SliceCallable<F> {
             .collect::<Result<Vec<_>, _>>()?;
         (self.fun)(&arrays).into_values()
     }
+}
+
+fn arrays_to_core(arrays: &[&Array]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    arrays.iter().map(|a| a.to_core()).collect()
+}
+
+fn core_to_arrays(values: Vec<CoreIrValue>) -> Result<Vec<Array>, CoreIrError> {
+    values.into_iter().map(Array::from_core).collect()
+}
+
+/// Forward-mode JVP for `Array`-facing callables, delegating to [`core::jvp`].
+pub fn jvp_array<F, R>(
+    fun: F,
+    primals: &[&Array],
+    tangents: &[&Array],
+) -> Result<(R, R), CoreIrError>
+where
+    F: Fn(&[Array]) -> R,
+    R: ArrayOutput,
+{
+    let (out_primals, out_tangents) = core::jvp(
+        SliceCallable { fun },
+        &arrays_to_core(primals)?,
+        &arrays_to_core(tangents)?,
+    )?;
+    Ok((
+        R::from_arrays(core_to_arrays(out_primals)?)?,
+        R::from_arrays(core_to_arrays(out_tangents)?)?,
+    ))
+}
+
+/// Reverse-mode VJP for `Array`-facing callables, delegating to [`core::vjp`].
+#[allow(clippy::type_complexity)]
+pub fn vjp_array<F, R>(
+    fun: F,
+    primals: &[&Array],
+) -> Result<(R, Box<dyn Fn(&[&Array]) -> Result<Vec<Array>, CoreIrError>>), CoreIrError>
+where
+    F: Fn(&[Array]) -> R,
+    R: ArrayOutput,
+{
+    let (out_primals, pullback) = core::vjp(SliceCallable { fun }, &arrays_to_core(primals)?)?;
+    let primals_out = R::from_arrays(core_to_arrays(out_primals)?)?;
+    let vjp_fn = Box::new(move |cotangents: &[&Array]| {
+        core_to_arrays(pullback.call(&arrays_to_core(cotangents)?)?)
+    });
+    Ok((primals_out, vjp_fn))
+}
+
+/// Compute output [`ShapedArray`] specs for an `Array`-facing callable without execution.
+pub fn eval_shape_array<F, R, A>(fun: F, inputs: &[A]) -> Result<Vec<ShapedArray>, CoreIrError>
+where
+    F: FnOnce(&[Array]) -> R,
+    R: ArrayOutput,
+    A: IntoShapedAval,
+{
+    let avals: Vec<_> = inputs.iter().map(IntoShapedAval::to_shaped_array).collect();
+    core::eval_shape(
+        |args| fun(&core_to_arrays(args.to_vec())?).into_values(),
+        &avals,
+    )
+}
+
+/// Trace an `Array`-facing callable into a [`Jaxpr`].
+pub fn make_jaxpr_array<F, R, A>(fun: F, inputs: &[A]) -> Result<Jaxpr, CoreIrError>
+where
+    F: FnOnce(&[Array]) -> R,
+    R: ArrayOutput,
+    A: IntoShapedAval,
+{
+    let avals: Vec<_> = inputs.iter().map(IntoShapedAval::to_shaped_array).collect();
+    core::make_jaxpr(
+        |args| fun(&core_to_arrays(args.to_vec())?).into_values(),
+        &avals,
+    )
 }
 
 struct TreeCallable<F, P> {
@@ -1306,5 +1454,74 @@ mod tests {
         let cy = jnp::array([0.0_f32, 1.0]);
         let cx = jnp::array([0.0_f32, 1.0]);
         assert_eq!(ndimage::map_coordinates_nd(&m2, &[cy, cx], 1, "nearest", 0.0).shape(), &[2]);
+    }
+
+    #[test]
+    fn device_get_block_until_ready_and_array_trace_ad_helpers() {
+        use crate::_src::array::Array as NativeArray;
+        use crate::_src::dtypes::DType;
+        use crate::_src::host_array::{HostArray, HostStorage};
+        use crate::numpy as jnp;
+        use crate::{
+            Array, block_until_ready, device_get, eval_shape_array, jvp_array, make_jaxpr_array,
+            vjp_array,
+        };
+
+        // 1. Both `&jax::Array` and `&jax::_src::array::Array` work with identical return types.
+        let host = HostArray::from_vec_f32(vec![1.0, 2.0, 3.0]);
+        let pub_arr = Array::from_host(host.clone());
+        let native_arr = NativeArray::from_host(host);
+        block_until_ready(&pub_arr).unwrap();
+        block_until_ready(&native_arr).unwrap();
+        assert_eq!(
+            device_get(&pub_arr).unwrap().storage(),
+            &HostStorage::F32(vec![1.0, 2.0, 3.0])
+        );
+        assert_eq!(
+            device_get(&native_arr).unwrap().storage(),
+            &HostStorage::F32(vec![1.0, 2.0, 3.0])
+        );
+        let f_pub: fn(&Array) -> Result<HostArray, crate::_src::core::CoreIrError> = device_get;
+        let f_nat: fn(&NativeArray) -> Result<HostArray, crate::_src::core::CoreIrError> =
+            device_get;
+        assert_eq!(f_pub(&pub_arr).unwrap().shape(), f_nat(&native_arr).unwrap().shape());
+
+        // 2. jvp_array: f(x) = x^2 at x=[2, 3], t=[1, 4] => y=[4, 9], dy=[4, 24]
+        let x = jnp::array([2.0_f32, 3.0]);
+        let t = jnp::array([1.0_f32, 4.0]);
+        let (y, dy): (Array, Array) = jvp_array(|xs| &xs[0] * &xs[0], &[&x], &[&t]).unwrap();
+        assert_eq!(y.as_f32_vec().unwrap(), vec![4.0, 9.0]);
+        assert_eq!(dy.as_f32_vec().unwrap(), vec![4.0, 24.0]);
+
+        // 3. vjp_array: f(x, y) = x * y + x at x=[2, 3], y=[4, 5], ct=[1, 1] => dx=[5, 6], dy=[2, 3]
+        let y_in = jnp::array([4.0_f32, 5.0]);
+        let (out, vjp_fn): (Array, _) =
+            vjp_array(|xs| &xs[0] * &xs[1] + &xs[0], &[&x, &y_in]).unwrap();
+        assert_eq!(out.as_f32_vec().unwrap(), vec![10.0, 18.0]);
+        let ct = jnp::array([1.0_f32, 1.0]);
+        let grads = vjp_fn(&[&ct]).unwrap();
+        assert_eq!(grads.len(), 2);
+        assert_eq!(grads[0].as_f32_vec().unwrap(), vec![5.0, 6.0]);
+        assert_eq!(grads[1].as_f32_vec().unwrap(), vec![2.0, 3.0]);
+
+        // 4. eval_shape_array & make_jaxpr_array accept both `&Array` and `ShapedArray`.
+        let a = jnp::array([[1.0_f32, 2.0, 3.0], [4.0, 5.0, 6.0]]);
+        let b = jnp::array([[1.0_f32, 2.0], [3.0, 4.0], [5.0, 6.0]]);
+        let shapes = eval_shape_array(|xs| jnp::matmul(&xs[0], &xs[1]), &[&a, &b]).unwrap();
+        assert_eq!(shapes.len(), 1);
+        assert_eq!(shapes[0].dtype(), DType::Float32);
+        assert_eq!(shapes[0].shape().len(), 2);
+
+        let jaxpr = make_jaxpr_array(
+            |xs| {
+                // Traced Array returns ConcretizationTypeError instead of panicking via Deref.
+                assert!(device_get(&xs[0]).is_err());
+                assert!(block_until_ready(&xs[0]).is_err());
+                &xs[0] + &xs[1]
+            },
+            &[x.shaped_array(), y_in.shaped_array()],
+        )
+        .unwrap();
+        assert_eq!(jaxpr.eqns().read().unwrap().len(), 1);
     }
 }
