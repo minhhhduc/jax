@@ -6,10 +6,23 @@
 use faer::linalg::solvers::{DenseSolveCore, Solve};
 use faer::{Mat, Side};
 
+/// Zero-copy `faer::MatRef<'_, f64>` view over a row-major slice `[rows, cols]`.
+#[inline]
+pub fn mat_ref_from_row_major(data: &[f64], rows: usize, cols: usize) -> faer::MatRef<'_, f64> {
+    assert_eq!(data.len(), rows * cols, "buffer length must equal rows * cols");
+    faer::MatRef::from_column_major_slice(data, cols, rows).transpose()
+}
+
+/// Zero-copy `faer::MatRef<'_, f32>` view over a row-major slice `[rows, cols]`.
+#[inline]
+pub fn mat_ref_from_row_major_f32(data: &[f32], rows: usize, cols: usize) -> faer::MatRef<'_, f32> {
+    assert_eq!(data.len(), rows * cols, "buffer length must equal rows * cols");
+    faer::MatRef::from_column_major_slice(data, cols, rows).transpose()
+}
+
 /// Construct a `faer::Mat<f64>` from a row-major slice of shape `[rows, cols]`.
 pub fn mat_from_row_major(data: &[f64], rows: usize, cols: usize) -> Mat<f64> {
-    assert_eq!(data.len(), rows * cols, "buffer length must equal rows * cols");
-    Mat::from_fn(rows, cols, |r, c| data[r * cols + c])
+    mat_ref_from_row_major(data, rows, cols).to_owned()
 }
 
 /// Flatten a `faer::MatRef<f64>` into a row-major `Vec<f64>`.
@@ -25,17 +38,17 @@ pub fn mat_to_row_major(mat: faer::MatRef<'_, f64>) -> Vec<f64> {
 
 /// Dense matrix-matrix product `A * B` for row-major `[m, k]` and `[k, n]`.
 pub fn matmul(a: &[f64], m: usize, k: usize, b: &[f64], n: usize) -> Vec<f64> {
-    let ma = mat_from_row_major(a, m, k);
-    let mb = mat_from_row_major(b, k, n);
-    let mc = &ma * &mb;
+    let ma = mat_ref_from_row_major(a, m, k);
+    let mb = mat_ref_from_row_major(b, k, n);
+    let mc = ma * mb;
     mat_to_row_major(mc.as_ref())
 }
 
 /// Matrix multiply `A (m x k) * B (k x n)` natively in `f32` via `faer`.
 pub fn matmul_f32(a: &[f32], m: usize, k: usize, b: &[f32], n: usize) -> Vec<f32> {
-    let ma = Mat::from_fn(m, k, |i, j| a[i * k + j]);
-    let mb = Mat::from_fn(k, n, |i, j| b[i * n + j]);
-    let mc = &ma * &mb;
+    let ma = mat_ref_from_row_major_f32(a, m, k);
+    let mb = mat_ref_from_row_major_f32(b, k, n);
+    let mc = ma * mb;
     let mut out = Vec::with_capacity(m * n);
     for i in 0..m {
         for j in 0..n {
@@ -47,7 +60,7 @@ pub fn matmul_f32(a: &[f32], m: usize, k: usize, b: &[f32], n: usize) -> Vec<f32
 
 /// Lower Cholesky factor `L` of SPD row-major `[n, n]`, or `None` if not SPD.
 pub fn cholesky_lower(a: &[f64], n: usize) -> Option<Vec<f64>> {
-    let mat = mat_from_row_major(a, n, n);
+    let mat = mat_ref_from_row_major(a, n, n);
     let chol = mat.llt(Side::Lower).ok()?;
     let l = chol.L();
     Some(mat_to_row_major(l))
@@ -55,9 +68,9 @@ pub fn cholesky_lower(a: &[f64], n: usize) -> Option<Vec<f64>> {
 
 /// Solve `A * X = B` for row-major `[n, n]` and `[n, rhs_cols]` using partial-pivot LU.
 pub fn solve_lu(a: &[f64], n: usize, b: &[f64], rhs_cols: usize) -> Vec<f64> {
-    let ma = mat_from_row_major(a, n, n);
-    let mb = mat_from_row_major(b, n, rhs_cols);
-    let sol = ma.partial_piv_lu().solve(&mb);
+    let ma = mat_ref_from_row_major(a, n, n);
+    let mb = mat_ref_from_row_major(b, n, rhs_cols);
+    let sol = ma.partial_piv_lu().solve(mb);
     mat_to_row_major(sol.as_ref())
 }
 
@@ -81,14 +94,14 @@ pub fn inverse_lu(a: &[f64], n: usize) -> Vec<f64> {
         4 => nalgebra_inv!(nalgebra::Matrix4<f64>, 4),
         _ => {}
     }
-    let ma = mat_from_row_major(a, n, n);
+    let ma = mat_ref_from_row_major(a, n, n);
     let inv = ma.partial_piv_lu().inverse();
     mat_to_row_major(inv.as_ref())
 }
 
 /// Determinant of a square row-major `[n, n]` matrix.
 pub fn det(a: &[f64], n: usize) -> f64 {
-    mat_from_row_major(a, n, n).determinant()
+    mat_ref_from_row_major(a, n, n).determinant()
 }
 
 /// Solve triangular `A x = B` for row-major square `A` (`n x n`) and `B`
