@@ -31,6 +31,20 @@ pub fn matmul(a: &[f64], m: usize, k: usize, b: &[f64], n: usize) -> Vec<f64> {
     mat_to_row_major(mc.as_ref())
 }
 
+/// Matrix multiply `A (m x k) * B (k x n)` natively in `f32` via `faer`.
+pub fn matmul_f32(a: &[f32], m: usize, k: usize, b: &[f32], n: usize) -> Vec<f32> {
+    let ma = Mat::from_fn(m, k, |i, j| a[i * k + j]);
+    let mb = Mat::from_fn(k, n, |i, j| b[i * n + j]);
+    let mc = &ma * &mb;
+    let mut out = Vec::with_capacity(m * n);
+    for i in 0..m {
+        for j in 0..n {
+            out.push(mc[(i, j)]);
+        }
+    }
+    out
+}
+
 /// Lower Cholesky factor `L` of SPD row-major `[n, n]`, or `None` if not SPD.
 pub fn cholesky_lower(a: &[f64], n: usize) -> Option<Vec<f64>> {
     let mat = mat_from_row_major(a, n, n);
@@ -47,8 +61,26 @@ pub fn solve_lu(a: &[f64], n: usize, b: &[f64], rhs_cols: usize) -> Vec<f64> {
     mat_to_row_major(sol.as_ref())
 }
 
-/// Inverse of a square row-major `[n, n]` matrix using partial-pivot LU.
+/// Inverse of a square row-major `[n, n]` matrix.
+/// Uses stack-allocated `nalgebra` for `n <= 4` and `faer` partial-pivot LU for `n >= 5`.
 pub fn inverse_lu(a: &[f64], n: usize) -> Vec<f64> {
+    macro_rules! nalgebra_inv {
+        ($mat:ty, $n:expr) => {
+            if let Some(inv) = <$mat>::from_row_slice(a).try_inverse() {
+                return (0..$n)
+                    .flat_map(|r| (0..$n).map(move |c| inv[(r, c)]))
+                    .collect();
+            }
+        };
+    }
+    match n {
+        0 => return Vec::new(),
+        1 => return vec![1.0 / a[0]],
+        2 => nalgebra_inv!(nalgebra::Matrix2<f64>, 2),
+        3 => nalgebra_inv!(nalgebra::Matrix3<f64>, 3),
+        4 => nalgebra_inv!(nalgebra::Matrix4<f64>, 4),
+        _ => {}
+    }
     let ma = mat_from_row_major(a, n, n);
     let inv = ma.partial_piv_lu().inverse();
     mat_to_row_major(inv.as_ref())

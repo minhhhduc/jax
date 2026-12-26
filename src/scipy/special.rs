@@ -224,13 +224,45 @@ fn nan_like(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     const_like(x, f32::NAN)
 }
 
-fn inf_like(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    const_like(x, f32::INFINITY)
+fn xlog_same_shape(
+    x: &CoreIrValue,
+    y: &CoreIrValue,
+    f: fn(f64, f64) -> f64,
+) -> Option<Result<CoreIrValue, CoreIrError>> {
+    let hx = value_as_host_array(x).ok()?;
+    let hy = value_as_host_array(y).ok()?;
+    if hx.shape() != hy.shape() {
+        return None;
+    }
+    let storage = match (hx.storage(), hy.storage()) {
+        (
+            crate::_src::host_array::HostStorage::F64(xs),
+            crate::_src::host_array::HostStorage::F64(ys),
+        ) => crate::_src::host_array::HostStorage::F64(
+            xs.iter().zip(ys.iter()).map(|(&a, &b)| f(a, b)).collect(),
+        ),
+        (
+            crate::_src::host_array::HostStorage::F32(xs),
+            crate::_src::host_array::HostStorage::F32(ys),
+        ) => crate::_src::host_array::HostStorage::F32(
+            xs.iter()
+                .zip(ys.iter())
+                .map(|(&a, &b)| f(f64::from(a), f64::from(b)) as f32)
+                .collect(),
+        ),
+        _ => return None,
+    };
+    Some(Ok(wrap(
+        HostArray::from_storage(hx.shape().to_vec(), storage).ok()?,
+    )))
 }
 
 /// `jax.scipy.special.xlogy`: `x * log(y)` with `xlogy(0, y) = 0`, except that
 /// a NaN `y` still propagates.
 fn xlogy_core(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    if let Some(res) = xlog_same_shape(x, y, xlogy_f64) {
+        return res;
+    }
     let promoted = crate::_src::scipy::stats::promote_args_inexact(&[x, y])?;
     let (x, y) = (&promoted[0], &promoted[1]);
     let product = jnp::multiply(x, &jnp::log(y)?)?;
@@ -245,6 +277,9 @@ pub fn xlogy<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(x: &A, y: &B) -
 
 /// `jax.scipy.special.xlog1py`: `x * log1p(y)` with `xlog1py(0, y) = 0`.
 fn xlog1py_core(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+    if let Some(res) = xlog_same_shape(x, y, xlog1py_f64) {
+        return res;
+    }
     let promoted = crate::_src::scipy::stats::promote_args_inexact(&[x, y])?;
     let (x, y) = (&promoted[0], &promoted[1]);
     let product = jnp::multiply(x, &jnp::log1p(y)?)?;
@@ -323,23 +358,60 @@ pub fn comb<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
 
 /// `jax.scipy.special.entr`.
 fn entr_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    if is_complex_dtype(value_as_host_array(x)?.dtype()) {
+    let host = value_as_host_array(x)?;
+    if is_complex_dtype(host.dtype()) {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
             "entr does not support complex-valued inputs.",
         )));
     }
-    let promoted = crate::_src::scipy::stats::promote_args_inexact(&[x])?;
-    let x = &promoted[0];
-    let is_nan = jnp::isnan(x)?;
-    let zero = const_like(x, 0.0)?;
-    let negative = jnp::less(x, &zero)?;
-    let positive = jnp::greater(x, &zero)?;
-    let neg_inf = jnp::negative(&inf_like(x)?)?;
-    let entropy = jnp::negative(&jnp::multiply(x, &jnp::log(x)?)?)?;
-    let zero_case = jnp::where_(&negative, &neg_inf, &zero)?;
-    let res = jnp::where_(&positive, &entropy, &zero_case)?;
-    jnp::where_(&is_nan, &nan_like(x)?, &res)
+    let entr_f64 = |v: f64| {
+        if v.is_nan() {
+            f64::NAN
+        } else if v < 0.0 {
+            f64::NEG_INFINITY
+        } else if v == 0.0 {
+            0.0
+        } else {
+            -v * v.ln()
+        }
+    };
+    let storage = match host.storage() {
+        crate::_src::host_array::HostStorage::F64(values) => {
+            crate::_src::host_array::HostStorage::F64(values.iter().map(|&v| entr_f64(v)).collect())
+        }
+        crate::_src::host_array::HostStorage::F32(values) => {
+            crate::_src::host_array::HostStorage::F32(
+                values.iter().map(|&v| entr_f64(f64::from(v)) as f32).collect(),
+            )
+        }
+        other => {
+            let promoted = crate::_src::scipy::stats::promote_args_inexact(&[x])?;
+            let ph = value_as_host_array(&promoted[0])?;
+            let _ = other;
+            match ph.storage() {
+                crate::_src::host_array::HostStorage::F64(values) => {
+                    crate::_src::host_array::HostStorage::F64(
+                        values.iter().map(|&v| entr_f64(v)).collect(),
+                    )
+                }
+                crate::_src::host_array::HostStorage::F32(values) => {
+                    crate::_src::host_array::HostStorage::F32(
+                        values.iter().map(|&v| entr_f64(f64::from(v)) as f32).collect(),
+                    )
+                }
+                _ => {
+                    return Err(CoreIrError::Source(SourceError::new(
+                        SourceErrorClass::ValueError,
+                        "entr expected inexact host array",
+                    )));
+                }
+            }
+        }
+    };
+    Ok(wrap(
+        HostArray::from_storage(host.shape().to_vec(), storage).map_err(host_error)?,
+    ))
 }
 pub fn entr<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
     X::finish(x.core_value().and_then(|v| entr_core(&v)))

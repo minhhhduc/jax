@@ -654,6 +654,28 @@ fn call_scalar(op: &str, a: &[Array], params: &Value) -> Result<Array, String> {
         ),
         "lax_select" => jl::select(&a[0], &a[1], &a[2]),
         "lax_clamp" => jl::clamp(&jnp::scalar_f32(p_f64(params, "min") as f32), &a[0], &jnp::scalar_f32(p_f64(params, "max") as f32)),
+        "lax_pad" => {
+            let cfg: Vec<(isize, isize, isize)> = params["config"]
+                .as_array()
+                .expect("config array")
+                .iter()
+                .map(|t| {
+                    let s = t.as_array().expect("pad triple");
+                    (
+                        s[0].as_i64().unwrap() as isize,
+                        s[1].as_i64().unwrap() as isize,
+                        s[2].as_i64().unwrap() as isize,
+                    )
+                })
+                .collect();
+            let zero = match a[0].dtype() {
+                DType::Float64 => jnp::array(0.0_f64),
+                DType::Int32 => jnp::array(0_i32),
+                DType::Int64 => jnp::array(0_i64),
+                _ => jnp::array(0.0_f32),
+            };
+            jl::pad(&a[0], &zero, &cfg)
+        }
 
 
 

@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::DType;
-use crate::_src::host_array::{HostArray, Num, num_to_f64, nums_to_storage};
+use crate::_src::host_array::{HostArray, Num, num_to_f64};
 use crate::_src::linalg_adapter;
 
 fn value_error(message: impl Into<String>) -> CoreIrError {
@@ -240,20 +240,25 @@ impl QrMode {
 }
 
 fn float_data(array: &HostArray) -> Vec<f64> {
-    crate::_src::host_array::storage_to_nums(array.storage())
-        .into_iter()
-        .map(num_to_f64)
-        .collect()
+    match array.storage() {
+        crate::_src::host_array::HostStorage::F64(values) => values.clone(),
+        crate::_src::host_array::HostStorage::F32(values) => {
+            values.iter().map(|&v| f64::from(v)).collect()
+        }
+        other => crate::_src::host_array::storage_to_nums(other)
+            .into_iter()
+            .map(num_to_f64)
+            .collect(),
+    }
 }
 
 fn build(values: Vec<f64>, shape: &[usize], dtype: DType) -> CoreIrValue {
-    let dtype = match dtype {
-        DType::Float64 | DType::Complex128 => DType::Float64,
-        _ => DType::Float32,
+    let storage = match dtype {
+        DType::Float64 | DType::Complex128 => crate::_src::host_array::HostStorage::F64(values),
+        _ => crate::_src::host_array::HostStorage::F32(values.into_iter().map(|v| v as f32).collect()),
     };
-    let nums: Vec<Num> = values.iter().map(|&value| Num::F(value)).collect();
     Arc::new(
-        HostArray::from_storage(shape.to_vec(), nums_to_storage(&nums, dtype))
+        HostArray::from_storage(shape.to_vec(), storage)
             .expect("linalg result shape matches the buffer"),
     ) as CoreIrValue
 }

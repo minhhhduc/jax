@@ -1570,6 +1570,80 @@ pub fn dot_general(
     let (contract, batch) = dimension_numbers;
     let (lhs_contract, rhs_contract) = contract;
     let (lhs_batch, rhs_batch) = batch;
+    // Fast-path standard 2D matmul and 3D batched matmul via faer/gemm.
+    let to_f64_slice = |arr: &HostArray| -> Vec<f64> {
+        match arr.storage() {
+            HostStorage::F64(v) => v.clone(),
+            HostStorage::F32(v) => v.iter().map(|&x| f64::from(x)).collect(),
+            _ => storage_nums(arr.storage())
+                .into_iter()
+                .map(super::host_array::num_to_f64)
+                .collect(),
+        }
+    };
+    let finish_f64 = |out: Vec<f64>, shape: Vec<usize>| -> Result<HostArray, HostArrayError> {
+        let dtype = super::host_array::numpy_promote(lhs.dtype(), rhs.dtype())?;
+        let storage = match dtype {
+            DType::Float64 => HostStorage::F64(out),
+            DType::Float32 => HostStorage::F32(out.into_iter().map(|v| v as f32).collect()),
+            other => {
+                let nums: Vec<Num> = out.into_iter().map(Num::F).collect();
+                numeric_storage(&nums, other)
+            }
+        };
+        HostArray::from_storage(shape, storage)
+    };
+    if lhs_batch.is_empty()
+        && rhs_batch.is_empty()
+        && lhs.ndim() == 2
+        && rhs.ndim() == 2
+        && lhs_contract.as_slice() == [1]
+        && rhs_contract.as_slice() == [0]
+    {
+        let (m, k) = (lhs.shape()[0], lhs.shape()[1]);
+        let n = rhs.shape()[1];
+        if let (HostStorage::F32(la), HostStorage::F32(rb)) = (lhs.storage(), rhs.storage()) {
+            let out = super::linalg_adapter::matmul_f32(la, m, k, rb, n);
+            return HostArray::from_storage(vec![m, n], HostStorage::F32(out));
+        }
+        let a = to_f64_slice(lhs);
+        let b = to_f64_slice(rhs);
+        let out = super::linalg_adapter::matmul(&a, m, k, &b, n);
+        return finish_f64(out, vec![m, n]);
+    }
+    if lhs.ndim() == 3
+        && rhs.ndim() == 3
+        && lhs_batch.as_slice() == [0]
+        && rhs_batch.as_slice() == [0]
+        && lhs_contract.as_slice() == [2]
+        && rhs_contract.as_slice() == [1]
+        && lhs.shape()[0] == rhs.shape()[0]
+    {
+        let (bs, m, k) = (lhs.shape()[0], lhs.shape()[1], lhs.shape()[2]);
+        let n = rhs.shape()[2];
+        if let (HostStorage::F32(la), HostStorage::F32(rb)) = (lhs.storage(), rhs.storage()) {
+            let mut out = Vec::with_capacity(bs * m * n);
+            for bi in 0..bs {
+                out.extend_from_slice(&super::linalg_adapter::matmul_f32(
+                    &la[bi * m * k..(bi + 1) * m * k],
+                    m,
+                    k,
+                    &rb[bi * k * n..(bi + 1) * k * n],
+                    n,
+                ));
+            }
+            return HostArray::from_storage(vec![bs, m, n], HostStorage::F32(out));
+        }
+        let a = to_f64_slice(lhs);
+        let b = to_f64_slice(rhs);
+        let mut out = Vec::with_capacity(bs * m * n);
+        for bi in 0..bs {
+            let la = &a[bi * m * k..(bi + 1) * m * k];
+            let rb = &b[bi * k * n..(bi + 1) * k * n];
+            out.extend_from_slice(&super::linalg_adapter::matmul(la, m, k, rb, n));
+        }
+        return finish_f64(out, vec![bs, m, n]);
+    }
     let mut labels: Vec<char> = ('a'..='z').collect();
     labels.extend('A'..='Z');
     if labels.len() < lhs.ndim() + rhs.ndim() {
