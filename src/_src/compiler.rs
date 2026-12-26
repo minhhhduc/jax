@@ -539,6 +539,9 @@ pub fn compile_stablehlo(
     compile_options: &[u8],
 ) -> Result<PjrtLoadedExecutable, CompilerError> {
     validate_stablehlo_text(mlir_text)?;
+    if std::env::var_os("RUST_JAX_DUMP_STABLEHLO").is_some() {
+        eprintln!("--- stablehlo ---\n{mlir_text}\n--- end stablehlo ---");
+    }
     let program = PJRT_Program {
         struct_size: PJRT_PROGRAM_STRUCT_SIZE,
         extension_start: ptr::null_mut(),

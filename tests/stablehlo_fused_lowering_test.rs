@@ -117,3 +117,13 @@ fn fused_path_reports_identity_when_no_plugin() {
     }
     let _: Option<&CoreIrValue> = None;
 }
+
+#[test]
+#[ignore]
+fn dump_softmax_module_64k() {
+    let x = f32_array(vec![0.37f32; 65_536], vec![65_536]);
+    let jaxpr = jax::make_jaxpr_array(|args: &[Array]| nn::softmax(&args[0]), &[x]).expect("trace");
+    let lowered = Lowered::from_jaxpr("softmax", &jaxpr).expect("lower");
+    std::fs::write(r"D:\tmp\agyread\softmax64k.mlir", lowered.as_text()).expect("write");
+    println!("{}", lowered.as_text());
+}

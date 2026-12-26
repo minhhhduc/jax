@@ -1120,3 +1120,92 @@ fn latency_report() {
         println!("{op},{ms:.6}");
     }
 }
+
+/// Same latency report, but inputs live on a PJRT device so `jit`/fused ops compile and
+/// execute through StableHLO on XLA. Requires a plugin:
+/// `PJRT_CPU_PLUGIN_PATH=/opt/jax-pjrt/pjrt_c_api_cpu_plugin.so`.
+#[test]
+#[ignore]
+fn latency_report_xla() {
+    if std::env::var_os(jax::PJRT_CPU_PLUGIN_PATH_ENV).is_none() {
+        println!("SKIP: {}{} is not set", "PJRT plugin env ", jax::PJRT_CPU_PLUGIN_PATH_ENV);
+        return;
+    }
+
+    fn put(data: Vec<f32>, shape: Vec<usize>) -> Array {
+        let host = HostArray::from_storage(shape, HostStorage::F32(data)).expect("host");
+        jax::device_put_default(&host).expect("device_put")
+    }
+
+    fn timed<F: FnMut() -> Array>(mut run: F) -> (f64, f64, f64, f64) {
+        for _ in 0..3 {
+            let out = run();
+            out.block_until_ready().expect("ready");
+        }
+        let mut best = f64::INFINITY;
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            let out = run();
+            out.block_until_ready().expect("ready");
+            best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        let out = run();
+        out.block_until_ready().expect("ready");
+        let host = out.to_host().expect("to_host");
+        let values: Vec<f32> = match host.storage() {
+            HostStorage::F32(v) => v.clone(),
+            HostStorage::C64(v) => v.iter().map(|c| c.re).collect(),
+            other => panic!("unexpected dtype {:?}", other.dtype()),
+        };
+        let sum: f64 = values.iter().map(|v| *v as f64).sum();
+        let min = values.iter().cloned().fold(f32::INFINITY, f32::min) as f64;
+        let max = values.iter().cloned().fold(f32::NEG_INFINITY, f32::max) as f64;
+        (best, sum, min, max)
+    }
+
+    let n = 65_536usize;
+    let x = put(vec![0.37f32; n], vec![n]);
+    let y = put(vec![1.11f32; n], vec![n]);
+    let m = 256usize;
+    let mut a = vec![0.0f32; m * m];
+    for r in 0..m {
+        for c in 0..m {
+            a[r * m + c] = if r == c { m as f32 } else { 0.25 };
+        }
+    }
+    let sq = put(a.clone(), vec![m, m]);
+    let sq2 = put(a, vec![m, m]);
+    let fft_in = put(vec![0.5f32; 4096], vec![4096]);
+
+    let mut rows: Vec<(&str, (f64, f64, f64, f64))> = Vec::new();
+    let mut host_only: Vec<&str> = Vec::new();
+    macro_rules! bench {
+        ($name:expr, $run:expr) => {
+            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| timed($run))) {
+                Ok(result) => rows.push(($name, result)),
+                Err(_) => host_only.push($name),
+            }
+        };
+    }
+    bench!("softmax", || nn::softmax(&x));
+    bench!("log_softmax", || nn::log_softmax(&x));
+    bench!("log_sigmoid", || nn::log_sigmoid(&x));
+    bench!("logsumexp", || nn::logsumexp(&x));
+    bench!("scp_entr", || scsp::entr(&x));
+    bench!("scp_xlogy", || scsp::xlogy(&x, &y));
+    bench!("scp_xlog1py", || scsp::xlog1py(&x, &y));
+    bench!("matmul_256", || jnp::matmul(&sq, &sq2));
+    bench!("rfft_4096", || nfft::rfft(&fft_in, None, "backward"));
+    bench!("irfft_4096", || nfft::irfft(&fft_in, None, "backward"));
+    bench!("inv_256", || nla::inv(&sq));
+    bench!("det_256", || nla::det(&sq));
+
+    println!("\nRUST_XLA_MS,sum,min,max");
+    for (op, (ms, sum, min, max)) in rows {
+        println!("{op},{ms:.6},{sum:.6},{min:.6},{max:.6}");
+    }
+    println!("\nHOST_ONLY (wrapper still requires host arrays)");
+    for op in host_only {
+        println!("{op}");
+    }
+}

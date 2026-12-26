@@ -265,9 +265,13 @@ fn f32_scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
     Ok(Arc::new(HostArray::scalar(Scalar::F32(value)).map_err(host_error)?) as CoreIrValue)
 }
 
+/// Broadcast a scalar constant to `x`'s shape: `lax.select` (used by `where_`) requires
+/// equal operand shapes, so a bare 0-D scalar is not enough.
 fn const_like(x: &CoreIrValue, value: f32) -> Result<CoreIrValue, CoreIrError> {
     let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
-    jnp::astype(&f32_scalar(value)?, dtype)
+    let scalar = jnp::astype(&f32_scalar(value)?, dtype)?;
+    let shape = crate::_src::lax::eval::host_shape(x)?;
+    crate::_src::numpy::lax_numpy::broadcast_to(&scalar, &shape)
 }
 
 fn nan_like(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
