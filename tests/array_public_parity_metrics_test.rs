@@ -17,6 +17,7 @@ use jax::dtypes::DType;
 use jax::numpy as jnp;
 use jax::numpy::{fft as nfft, linalg as nla};
 use jax::random as jr;
+use jax::{grad, hessian, jacfwd, jacrev, jit, value_and_grad, vmap};
 use jax::scipy::{integrate as scint, linalg as scla, ndimage as scnd, signal as scsig, special as scsp};
 use jax::lax as jl;
 use jax::nn;
@@ -322,7 +323,86 @@ fn p_i64_vec(params: &Value, key: &str) -> Vec<i64> {
         .collect()
 }
 
-fn call(op: &str, a: &[Array], params: &Value) -> Result<Array, String> {
+fn f_sum_cube(a: &Array) -> Array {
+    jnp::sum(&jnp::multiply(&jnp::multiply(a, a), a))
+}
+
+fn f_sum_sq(a: &Array) -> Array {
+    jnp::sum(&jnp::multiply(a, a))
+}
+
+fn f_trig(a: &Array) -> Array {
+    jnp::sum(&jnp::add(&jnp::multiply(&jnp::sin(a), a), &jnp::exp(a)))
+}
+
+fn f_vec(a: &Array) -> Array {
+    jnp::stack_arrays(&[&jnp::sin(a), &jnp::multiply(a, a)], 0)
+}
+
+fn f_sin_add(a: &Array) -> Array {
+    jnp::add(&jnp::sin(a), a)
+}
+
+fn call(op: &str, a: &[Array], params: &Value) -> Result<Vec<Array>, String> {
+    match op {
+        "tr_jit_sin" => Ok(vec![jit(f_sin_add)(&a[0])]),
+        "tr_grad_poly" => Ok(vec![grad(f_sum_cube)(&a[0])]),
+        "tr_value_and_grad_sq" => {
+            let (val, g) = value_and_grad(f_sum_sq)(&a[0]);
+            Ok(vec![val, g])
+        }
+        "tr_grad_trig" => Ok(vec![grad(f_trig)(&a[0])]),
+        "tr_jit_grad" => Ok(vec![jit(grad(f_sum_cube))(&a[0])]),
+        "tr_vmap_grad" => Ok(vec![vmap(grad(f_sum_cube))(&a[0])]),
+        "tr_jacfwd" => Ok(vec![jacfwd(f_vec)(&a[0])]),
+        "tr_jacrev" => Ok(vec![jacrev(f_vec)(&a[0])]),
+        "tr_hessian" => Ok(vec![hessian(f_sum_sq)(&a[0])]),
+        "la_svd" => {
+            let (u, s, vh) = nla::svd(&a[0], true, true);
+            let mut out = Vec::new();
+            if let Some(u) = u {
+                out.push(u);
+            }
+            out.push(s);
+            if let Some(vh) = vh {
+                out.push(vh);
+            }
+            Ok(out)
+        }
+        "la_eigh" => {
+            let (w, v) = nla::eigh(&a[0]);
+            let mut out = vec![w];
+            if let Some(v) = v {
+                out.push(v);
+            }
+            Ok(out)
+        }
+        "la_qr" => {
+            let (q, r) = nla::qr(&a[0], "reduced");
+            let mut out = Vec::new();
+            if let Some(q) = q {
+                out.push(q);
+            }
+            out.push(r);
+            Ok(out)
+        }
+        "la_eig" => {
+            let (w, v) = nla::eig(&a[0]);
+            Ok(vec![w, v])
+        }
+        "la_slogdet" => {
+            let (sign, logabs) = nla::slogdet(&a[0]);
+            Ok(vec![sign, logabs])
+        }
+        "la_lstsq" => {
+            let (sol, _res, _rank, _sv) = nla::lstsq(&a[0], &a[1], None);
+            Ok(vec![sol])
+        }
+        _ => Ok(vec![call_scalar(op, a, params)?]),
+    }
+}
+
+fn call_scalar(op: &str, a: &[Array], params: &Value) -> Result<Array, String> {
     let r = match op {
         // unary
         "negative" => jnp::negative(&a[0]),
@@ -627,9 +707,9 @@ fn array_public_parity_per_op_per_dtype() {
             "{op}/{dtype} has {} cases (< {CASES_PER_GROUP})",
             group.len()
         );
-        let out_dtype = group[0]["output"]["dtype"]
-            .as_str()
-            .expect("output dtype");
+        let out_val = &group[0]["output"];
+        let out_first = if out_val.is_array() { &out_val[0] } else { out_val };
+        let out_dtype = out_first["dtype"].as_str().expect("output dtype");
         let discrete = is_discrete(out_dtype);
         let mut worst = Metrics::default();
         let mut rust_ms: Vec<f64> = Vec::new();
@@ -648,7 +728,10 @@ fn array_public_parity_per_op_per_dtype() {
                 .iter()
                 .map(|v| Array::from_host(decode(v)))
                 .collect();
-            let expected = decode(&case["output"]);
+            let expected: Vec<HostArray> = match &case["output"] {
+                Value::Array(items) => items.iter().map(decode).collect(),
+                other => vec![decode(other)],
+            };
 
             let t0 = Instant::now();
             let params = case.get("params").unwrap_or(&Value::Null);
@@ -660,8 +743,10 @@ fn array_public_parity_per_op_per_dtype() {
                     .unwrap_or_else(|| "unknown panic".to_owned());
                 Err(format!("PANIC {msg}"))
             });
-            if let Ok(arr) = &out {
-                arr.block_until_ready().expect("block_until_ready");
+            if let Ok(outs) = &out {
+                for arr in outs {
+                    arr.block_until_ready().expect("block_until_ready");
+                }
             }
             rust_ms.push(t0.elapsed().as_secs_f64() * 1e3);
             py_ms = case["py_ms"].as_f64().unwrap_or(py_ms);
@@ -671,59 +756,74 @@ fn array_public_parity_per_op_per_dtype() {
                     unsupported += 1;
                 }
                 Err(err) => group_fail.push(format!("{op}/{dtype}: ERR {err}")),
-                Ok(arr) => match arr.to_host().map_err(|e| e.to_string()) {
-                    Err(err) => group_fail.push(format!("{op}/{dtype}: {err}")),
-                    Ok(h) => {
-                        if std::mem::discriminant(h.storage())
-                            != std::mem::discriminant(expected.storage())
+                Ok(outs) => {
+                    if outs.len() != expected.len() {
+                        group_fail.push(format!(
+                            "{op}/{dtype}: {} output(s) != {} expected",
+                            outs.len(),
+                            expected.len()
+                        ));
+                    }
+                    for (idx, (arr, exp)) in outs.iter().zip(expected.iter()).enumerate() {
+                        let host = match arr.to_host().map_err(|e| e.to_string()) {
+                            Ok(host) => host,
+                            Err(err) => {
+                                group_fail.push(format!("{op}/{dtype} out{idx}: {err}"));
+                                continue;
+                            }
+                        };
+                        if std::mem::discriminant(host.storage())
+                            != std::mem::discriminant(exp.storage())
                         {
                             dtype_gap = Some(format!(
                                 "{} != {}",
-                                h.storage().dtype(),
-                                expected.storage().dtype()
+                                host.storage().dtype(),
+                                exp.storage().dtype()
                             ));
-                            continue;
+                            break;
                         }
-                        match metrics(&h, &expected, out_dtype) {
-                            Err(err) => group_fail.push(format!("{op}/{dtype}: {err}")),
-                            Ok(m) => {
-                                worst.max_abs = worst.max_abs.max(m.max_abs);
-                                worst.mae = worst.mae.max(m.mae);
-                                worst.rmse = worst.rmse.max(m.rmse);
-                                worst.rel_frob = worst.rel_frob.max(m.rel_frob);
-                                worst.ulp = worst.ulp.max(m.ulp);
-                                worst.scale = worst.scale.max(m.scale);
-                                worst.nonfinite += m.nonfinite;
-                                worst.cos_sim = if worst.n == 0 { m.cos_sim } else { worst.cos_sim.min(m.cos_sim) };
-                                worst.exact = if worst.n == 0 { m.exact } else { worst.exact.min(m.exact) };
-                                worst.precision = if worst.n == 0 { m.precision } else { worst.precision.min(m.precision) };
-                                worst.recall = if worst.n == 0 { m.recall } else { worst.recall.min(m.recall) };
-                                worst.f1 = if worst.n == 0 { m.f1 } else { worst.f1.min(m.f1) };
-                                worst.n = worst.n.max(m.n);
-                                checked += 1;
-
-                                if discrete {
-                                    if m.exact < 1.0 {
-                                        group_fail.push(format!("{op}/{dtype}: exact {:.4} (< 1)", m.exact));
-                                    }
-                                } else if m.nonfinite > 0 {
-                                    group_fail.push(format!(
-                                        "{op}/{dtype}: {} non-finite mismatch(es)",
-                                        m.nonfinite
-                                    ));
-                                } else if m.max_abs
-                                    > abs_tol(out_dtype) + rel_tol(out_dtype) * m.scale.max(1.0)
-                                    || m.rel_frob > rel_tol(out_dtype)
-                                {
-                                    group_fail.push(format!(
-                                        "{op}/{dtype}: MaxAbs {:.3e} / RelFrob {:.3e} over tol",
-                                        m.max_abs, m.rel_frob
-                                    ));
-                                }
+                        let m = match metrics(&host, exp, out_dtype) {
+                            Ok(m) => m,
+                            Err(err) => {
+                                group_fail.push(format!("{op}/{dtype} out{idx}: {err}"));
+                                continue;
                             }
+                        };
+                        worst.max_abs = worst.max_abs.max(m.max_abs);
+                        worst.mae = worst.mae.max(m.mae);
+                        worst.rmse = worst.rmse.max(m.rmse);
+                        worst.rel_frob = worst.rel_frob.max(m.rel_frob);
+                        worst.ulp = worst.ulp.max(m.ulp);
+                        worst.scale = worst.scale.max(m.scale);
+                        worst.nonfinite += m.nonfinite;
+                        worst.cos_sim = if worst.n == 0 { m.cos_sim } else { worst.cos_sim.min(m.cos_sim) };
+                        worst.exact = if worst.n == 0 { m.exact } else { worst.exact.min(m.exact) };
+                        worst.precision = if worst.n == 0 { m.precision } else { worst.precision.min(m.precision) };
+                        worst.recall = if worst.n == 0 { m.recall } else { worst.recall.min(m.recall) };
+                        worst.f1 = if worst.n == 0 { m.f1 } else { worst.f1.min(m.f1) };
+                        worst.n = worst.n.max(m.n);
+                        checked += 1;
+
+                        if discrete {
+                            if m.exact < 1.0 {
+                                group_fail.push(format!("{op}/{dtype} out{idx}: exact {:.4} (< 1)", m.exact));
+                            }
+                        } else if m.nonfinite > 0 {
+                            group_fail.push(format!(
+                                "{op}/{dtype} out{idx}: {} non-finite mismatch(es)",
+                                m.nonfinite
+                            ));
+                        } else if m.max_abs
+                            > abs_tol(out_dtype) + rel_tol(out_dtype) * m.scale.max(1.0)
+                            || m.rel_frob > rel_tol(out_dtype)
+                        {
+                            group_fail.push(format!(
+                                "{op}/{dtype} out{idx}: MaxAbs {:.3e} / RelFrob {:.3e} over tol",
+                                m.max_abs, m.rel_frob
+                            ));
                         }
                     }
-                },
+                }
             }
         }
 

@@ -48,6 +48,8 @@ pub mod lib {
 pub mod macros;
 pub mod monitoring;
 pub mod nn;
+pub mod pmap;
+pub mod thunky;
 pub mod numpy;
 pub mod ops;
 pub mod pallas;
