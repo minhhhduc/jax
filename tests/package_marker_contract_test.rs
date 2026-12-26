@@ -23,9 +23,9 @@ fn src_package_markers_keep_rust_facades() {
     assert!(jax::_src::pallas::mosaic_gpu::interpret::gpu_callbacks::is_gmem_memory_space(
         Some("gmem")
     ));
-    let _ = jax::_src::scipy::cluster::vq::vq;
+    let _ = jax::_src::scipy::cluster::vq::vq::<jax::Array, jax::Array>;
     assert!(std::mem::size_of::<jax::_src::scipy::optimize::minimize::BfgsOptions>() > 0);
-    let _ = jax::_src::scipy::sparse::linalg::cg;
+    let _ = jax::_src::scipy::sparse::linalg::cg::<jax::Array, jax::Array>;
     assert!(std::mem::size_of::<jax::_src::scipy::spatial::transform::Rotation>() > 0);
     assert!(std::mem::size_of::<jax::_src::lib::mlir::ir::MlirModule>() > 0);
     assert_eq!(
@@ -34,6 +34,6 @@ fn src_package_markers_keep_rust_facades() {
     );
     assert_eq!(jax::extend::mlir::dialects::arith::DIALECT_NAMESPACE, "arith");
     assert!(std::mem::size_of::<jax::scipy::spatial::transform::Rotation>() > 0);
-    let _ = jax::scipy::cluster::vq::vq;
-    let _ = jax::scipy::sparse::linalg::cg;
+    let _ = jax::scipy::cluster::vq::vq::<jax::Array, jax::Array>;
+    let _ = jax::scipy::sparse::linalg::cg::<jax::Array, jax::Array>;
 }
