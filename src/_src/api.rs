@@ -827,6 +827,12 @@ pub fn fused_values(
     body: FusedBody,
     args: &[CoreIrValue],
 ) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    // Tracing only pays off when XLA can compile the module. Without a PJRT plugin we stay
+    // on the direct eager path so no trace/cache overhead is added; inside an outer trace we
+    // delegate to the body so the primitives bind into that trace.
+    if args.iter().any(is_traced_value) || default_cpu_backend().is_err() {
+        return body(args);
+    }
     let entry = FUSED_JITS.with(|jits| {
         let mut jits = jits.borrow_mut();
         match jits.get(name) {
