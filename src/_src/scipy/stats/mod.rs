@@ -7,7 +7,6 @@ use crate::_src::abstract_arrays::dtype_config;
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
 use crate::_src::dtypes::{self, ArrayDType, DTypeInput, WeakScalar};
 use crate::_src::host_array::{HostArray, HostScalar};
-use crate::_src::lax::eval::value_as_host_array;
 use crate::numpy::lax_numpy as jnp;
 
 fn source_error(message: impl Into<String>) -> CoreIrError {
@@ -29,7 +28,7 @@ pub(crate) fn promote_args_inexact(
                 Ok(DTypeInput::Weak(WeakScalar::Int))
             } else {
                 Ok(DTypeInput::Array(ArrayDType::strong(
-                    value_as_host_array(value)?.dtype(),
+                    crate::_src::numpy::lax_numpy::value_dtype(value)?,
                 )))
             }
         })

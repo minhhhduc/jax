@@ -266,7 +266,7 @@ fn f32_scalar(value: f32) -> Result<CoreIrValue, CoreIrError> {
 }
 
 fn const_like(x: &CoreIrValue, value: f32) -> Result<CoreIrValue, CoreIrError> {
-    let dtype = value_as_host_array(x)?.dtype();
+    let dtype = crate::_src::numpy::lax_numpy::value_dtype(x)?;
     jnp::astype(&f32_scalar(value)?, dtype)
 }
 
@@ -289,8 +289,17 @@ fn xlogy_core(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
     let nan_case = jnp::where_(&nan_y, &nan_like(x)?, &const_like(x, 0.0)?)?;
     jnp::where_(&zero_x, &nan_case, &product)
 }
+fn xlogy_body(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    xlogy_core(&args[0], &args[1]).map(|value| vec![value])
+}
+
+/// `scipy.special.xlogy`: traced as one program so StableHLO/XLA fuses the whole chain.
 pub fn xlogy<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(x: &A, y: &B) -> A::Output {
-    A::finish((|| xlogy_core(&x.core_value()?, &y.core_value()?))())
+    A::finish((|| {
+        let values = [x.core_value()?, y.core_value()?];
+        crate::_src::api::fused_values("xlogy", xlogy_body, &values)
+            .map(|mut out| out.remove(0))
+    })())
 }
 
 /// `jax.scipy.special.xlog1py`: `x * log1p(y)` with `xlog1py(0, y) = 0`.
@@ -303,8 +312,17 @@ fn xlog1py_core(x: &CoreIrValue, y: &CoreIrValue) -> Result<CoreIrValue, CoreIrE
     let nan_case = jnp::where_(&nan_y, &nan_like(x)?, &const_like(x, 0.0)?)?;
     jnp::where_(&zero_x, &nan_case, &product)
 }
+fn xlog1py_body(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    xlog1py_core(&args[0], &args[1]).map(|value| vec![value])
+}
+
+/// `scipy.special.xlog1py`: traced as one program so StableHLO/XLA fuses the whole chain.
 pub fn xlog1py<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(x: &A, y: &B) -> A::Output {
-    A::finish((|| xlog1py_core(&x.core_value()?, &y.core_value()?))())
+    A::finish((|| {
+        let values = [x.core_value()?, y.core_value()?];
+        crate::_src::api::fused_values("xlog1py", xlog1py_body, &values)
+            .map(|mut out| out.remove(0))
+    })())
 }
 
 /// `jax.scipy.special.factorial` (`exact=True` is a `NotImplementedError`).
@@ -373,7 +391,7 @@ pub fn comb<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized>(
 
 /// `jax.scipy.special.entr`.
 fn entr_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    if is_complex_dtype(value_as_host_array(x)?.dtype()) {
+    if is_complex_dtype(crate::_src::numpy::lax_numpy::value_dtype(x)?) {
         return Err(CoreIrError::Source(SourceError::new(
             SourceErrorClass::ValueError,
             "entr does not support complex-valued inputs.",
@@ -391,8 +409,16 @@ fn entr_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let res = jnp::where_(&positive, &entropy, &zero_case)?;
     jnp::where_(&is_nan, &nan_like(x)?, &res)
 }
+fn entr_body(args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    entr_core(&args[0]).map(|value| vec![value])
+}
+
+/// `scipy.special.entr`: traced as one program so StableHLO/XLA fuses the whole chain.
 pub fn entr<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
-    X::finish(x.core_value().and_then(|v| entr_core(&v)))
+    X::finish(x.core_value().and_then(|v| {
+        crate::_src::api::fused_values("entr", entr_body, std::slice::from_ref(&v))
+            .map(|mut values| values.remove(0))
+    }))
 }
 
 /// Elementwise `x * ln(y)` returning `0.0` when `x == 0.0`, propagating NaN `y`

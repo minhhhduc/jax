@@ -1377,6 +1377,13 @@ fn emit_eqn(
             let dim = extract_int(eqn, "dimension")?;
             format!("    {out_name} = stablehlo.iota dim = {dim} : {out_ty}")
         }
+        "name" => {
+            if invars.len() != 1 {
+                return Err(value_error("name expects 1 operand"));
+            }
+            let (src, _) = resolve_atom(&invars[0], env, body, next_ssa)?;
+            format!("    {out_name} = stablehlo.optimization_barrier {src} : {out_ty}")
+        }
         other => {
             return Err(not_implemented(format!(
                 "mlir lowering: primitive '{other}' is not yet implemented"

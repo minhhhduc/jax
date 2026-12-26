@@ -809,6 +809,38 @@ pub fn jit_with_options<F: JaxCallable>(fun: F, options: JitOptions) -> JitFn<F>
     }
 }
 
+/// A composite frontend body: traced arguments in, outputs out.
+pub type FusedBody = fn(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError>;
+
+thread_local! {
+    static FUSED_JITS: RefCell<HashMap<&'static str, JitFn<FusedBody>>> =
+        RefCell::new(HashMap::new());
+}
+
+/// Run a composite op as ONE traced program so its StableHLO module (and therefore
+/// XLA) contains the whole chain instead of eager per-primitive host evaluation.
+///
+/// Without a PJRT plugin the underlying `JitFn` falls back to eager evaluation, so
+/// results stay byte-identical to the per-primitive path.
+pub fn fused_values(
+    name: &'static str,
+    body: FusedBody,
+    args: &[CoreIrValue],
+) -> Result<Vec<CoreIrValue>, CoreIrError> {
+    let entry = FUSED_JITS.with(|jits| {
+        let mut jits = jits.borrow_mut();
+        match jits.get(name) {
+            Some(existing) => existing.clone(),
+            None => {
+                let created = jit(body);
+                jits.insert(name, created.clone());
+                created
+            }
+        }
+    });
+    entry.call_values(args)
+}
+
 impl<F: JaxCallable> JitFn<F> {
     /// Return the configured [`JitOptions`].
     pub fn options(&self) -> &JitOptions {
@@ -1125,6 +1157,13 @@ impl<F: JaxCallable> JaxCallable for JitFn<F> {
             .iter()
             .map(core_value_to_array)
             .collect::<Result<_, _>>()?;
+        // No PJRT plugin means there is no XLA to compile on: evaluate the body eagerly so
+        // callers keep the exact per-primitive numbers instead of failing on a missing backend.
+        if !arrays.iter().any(|array| matches!(array.device(), Ok(Some(_))))
+            && default_cpu_backend().is_err()
+        {
+            return self.fun.call_values(args);
+        }
         let refs: Vec<&Array> = arrays.iter().collect();
         let outputs = self.call(&refs)?;
         outputs

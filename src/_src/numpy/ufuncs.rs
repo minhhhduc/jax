@@ -366,22 +366,27 @@ pub fn isfinite(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     unary(lax::is_finite_p(), x)
 }
 
-fn host_predicate(
-    x: &CoreIrValue,
-    op: crate::_src::host_array::UnOp,
-) -> Result<CoreIrValue, CoreIrError> {
-    let array = host_array(x)?
-        .unary(op)
-        .map_err(|error| shape_error(error.to_string()))?;
-    Ok(std::sync::Arc::new(array) as CoreIrValue)
-}
-
+/// `jnp.isnan`: `x != x` per component (tracable, so it can be fused by XLA).
 pub fn isnan(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    host_predicate(x, crate::_src::host_array::UnOp::IsNan)
+    match value_dtype(x)? {
+        DType::Complex64 | DType::Complex128 => {
+            let re = unary(lax::real_p(), x)?;
+            let im = unary(lax::imag_p(), x)?;
+            binary(lax::or_p(), &isnan(&re)?, &isnan(&im)?)
+        }
+        dtype => {
+            let eq = binary(lax::eq_p(), x, x)?;
+            let _ = dtype;
+            unary(lax::not_p(), &eq)
+        }
+    }
 }
 
+/// `jnp.isinf`: finite test negated while excluding NaN (tracable).
 pub fn isinf(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    host_predicate(x, crate::_src::host_array::UnOp::IsInf)
+    let not_finite = unary(lax::not_p(), &unary(lax::is_finite_p(), x)?)?;
+    let not_nan = unary(lax::not_p(), &isnan(x)?)?;
+    binary(lax::and_p(), &not_finite, &not_nan)
 }
 
 fn float_scalar_for(x: &CoreIrValue, value: f64) -> Result<CoreIrValue, CoreIrError> {
