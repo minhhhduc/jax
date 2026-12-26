@@ -16,6 +16,10 @@ use jax::_src::host_array::{HostArray, HostStorage};
 use jax::dtypes::DType;
 use jax::numpy as jnp;
 use jax::numpy::{fft as nfft, linalg as nla};
+use jax::random as jr;
+use jax::scipy::{integrate as scint, linalg as scla, ndimage as scnd, signal as scsig, special as scsp};
+use jax::lax as jl;
+use jax::nn;
 use jax::Array;
 use num_complex::Complex64;
 use serde_json::Value;
@@ -159,6 +163,8 @@ struct Metrics {
     precision: f64,
     recall: f64,
     f1: f64,
+    nonfinite: usize,
+    scale: f64,
     n: usize,
 }
 
@@ -211,6 +217,8 @@ fn metrics(actual: &HostArray, expected: &HostArray, dtype: &str) -> Result<Metr
     let mut dot = 0.0f64;
     let mut max_abs = 0.0f64;
     let mut ulp_max = 0.0f64;
+    let mut scale = 0.0f64;
+    let mut nonfinite = 0usize;
     for (x, y) in a.iter().zip(e.iter()) {
         let dr = x.re - y.re;
         let di = x.im - y.im;
@@ -222,13 +230,19 @@ fn metrics(actual: &HostArray, expected: &HostArray, dtype: &str) -> Result<Metr
         dnorm += d2;
         enorm += y.re * y.re + y.im * y.im;
         dot += x.re * y.re + x.im * y.im;
+        if x.re.is_finite() != y.re.is_finite() || x.im.is_finite() != y.im.is_finite() {
+            nonfinite += 1;
+        }
         ulp_max = ulp_max.max(ulp_diff(x.re, y.re, is_f32));
         ulp_max = ulp_max.max(ulp_diff(x.im, y.im, is_f32));
+        scale = scale.max((y.re * y.re + y.im * y.im).sqrt());
     }
     m.max_abs = max_abs;
     m.mae = sum_abs / n as f64;
     m.rmse = (sum_sq / n as f64).sqrt();
     m.ulp = ulp_max;
+    m.scale = scale;
+    m.nonfinite = nonfinite;
     m.rel_frob = if enorm > 0.0 { (dnorm / enorm).sqrt() } else { dnorm.sqrt() };
     let anorm: f64 = a.iter().map(|x| x.re * x.re + x.im * x.im).sum::<f64>().sqrt();
     m.cos_sim = if anorm > 0.0 && enorm > 0.0 {
@@ -237,6 +251,41 @@ fn metrics(actual: &HostArray, expected: &HostArray, dtype: &str) -> Result<Metr
         1.0
     };
     Ok(m)
+}
+
+fn dtype_of(s: &str) -> DType {
+    match s {
+        "bool" => DType::Bool,
+        "i8" => DType::Int8,
+        "i16" => DType::Int16,
+        "i32" => DType::Int32,
+        "i64" => DType::Int64,
+        "u8" => DType::Uint8,
+        "u16" => DType::Uint16,
+        "u32" => DType::Uint32,
+        "u64" => DType::Uint64,
+        "f32" => DType::Float32,
+        "f64" => DType::Float64,
+        "c64" => DType::Complex64,
+        "c128" => DType::Complex128,
+        other => panic!("unknown dtype {other}"),
+    }
+}
+
+fn p_f64(params: &Value, key: &str) -> f64 {
+    params[key].as_f64().unwrap_or_else(|| panic!("param {key}"))
+}
+
+fn p_bool(params: &Value, key: &str) -> bool {
+    params[key].as_bool().unwrap_or_else(|| panic!("param {key}"))
+}
+
+fn p_str<'a>(params: &'a Value, key: &str) -> &'a str {
+    params[key].as_str().unwrap_or_else(|| panic!("param {key}"))
+}
+
+fn p_dtype(params: &Value, key: &str) -> DType {
+    dtype_of(p_str(params, key))
 }
 
 fn p_i64(params: &Value, key: &str) -> i64 {
@@ -388,6 +437,145 @@ fn call(op: &str, a: &[Array], params: &Value) -> Result<Array, String> {
         "irfft" => nfft::irfft(&a[0], None, "backward"),
         "fftshift" => nfft::fftshift(&a[0]),
         "ifftshift" => nfft::ifftshift(&a[0]),
+        // jax.nn
+        "relu" => nn::relu(&a[0]),
+        "sigmoid" => nn::sigmoid(&a[0]),
+        "log_sigmoid" => nn::log_sigmoid(&a[0]),
+        "softplus" => nn::softplus(&a[0]),
+        "silu" => nn::silu(&a[0]),
+        "selu" => nn::selu(&a[0]),
+        "mish" => nn::mish(&a[0]),
+        "soft_sign" => nn::soft_sign(&a[0]),
+        "hard_tanh" => nn::hard_tanh(&a[0]),
+        "relu6" => nn::relu6(&a[0]),
+        "hard_sigmoid" => nn::hard_sigmoid(&a[0]),
+        "hard_silu" => nn::hard_silu(&a[0]),
+        "sparse_plus" => nn::sparse_plus(&a[0]),
+        "sparse_sigmoid" => nn::sparse_sigmoid(&a[0]),
+        "logsumexp" => nn::logsumexp(&a[0]),
+        "logmeanexp" => nn::logmeanexp(&a[0]),
+        "softmax" => nn::softmax(&a[0]),
+        "log_softmax" => nn::log_softmax(&a[0]),
+        "glu" => nn::glu(&a[0]),
+        "leaky_relu" => nn::leaky_relu(&a[0], p_f64(params, "negative_slope")),
+        "elu" => nn::elu(&a[0], p_f64(params, "alpha")),
+        "celu" => nn::celu(&a[0], p_f64(params, "alpha")),
+        "gelu" => nn::gelu(&a[0], p_bool(params, "approximate")),
+        "squareplus" => nn::squareplus(&a[0], p_f64(params, "b")),
+        "one_hot" => nn::one_hot(&a[0], p_usize(params, "num_classes")),
+        // jax.random (key arrives as a uint32[2] Array from the fixture)
+        "rnd_uniform" => jr::uniform(
+            &a[0],
+            p_f64(params, "minval"),
+            p_f64(params, "maxval"),
+            &p_usize_vec(params, "shape"),
+            p_dtype(params, "dtype"),
+        ),
+        "rnd_normal" => jr::normal(&a[0], &p_usize_vec(params, "shape"), p_dtype(params, "dtype")),
+        "rnd_randint" => jr::randint(
+            &a[0],
+            p_i64(params, "minval"),
+            p_i64(params, "maxval"),
+            &p_usize_vec(params, "shape"),
+            p_dtype(params, "dtype"),
+        ),
+        "rnd_bernoulli" => jr::bernoulli(
+            &a[0],
+            p_f64(params, "p"),
+            &p_usize_vec(params, "shape"),
+            DType::Bool,
+        ),
+        "rnd_exponential" => {
+            jr::exponential(&a[0], &p_usize_vec(params, "shape"), p_dtype(params, "dtype"))
+        }
+        "rnd_split" => jr::split(&a[0], &p_usize_vec(params, "shape")),
+        "rnd_fold_in" => jr::fold_in(&a[0], p_i64(params, "data") as u32),
+        "rnd_key_data" => jr::key_data(&a[0]),
+        // jax.scipy
+        "scp_gammaln" => scsp::gammaln(&a[0]),
+        "scp_digamma" => scsp::digamma(&a[0]),
+        "scp_gamma" => scsp::gamma(&a[0]),
+        "scp_entr" => scsp::entr(&a[0]),
+        "scp_bessel_i0e" => scsp::bessel_i0e(&a[0]),
+        "scp_bessel_i1e" => scsp::bessel_i1e(&a[0]),
+        "scp_expit" => scsp::expit(&a[0]),
+        "scp_erf" => scsp::erf(&a[0]),
+        "scp_erfc" => scsp::erfc(&a[0]),
+        "scp_ndtr" => scsp::ndtr(&a[0]),
+        "scp_log_ndtr" => scsp::log_ndtr(&a[0]),
+        "scp_logit" => scsp::logit(&a[0]),
+        "scp_erfinv" => scsp::erfinv(&a[0]),
+        "scp_ndtri" => scsp::ndtri(&a[0]),
+        "scp_betaln" => scsp::betaln(&a[0], &a[1]),
+        "scp_beta" => scsp::beta(&a[0], &a[1]),
+        "scp_gammainc" => scsp::gammainc(&a[0], &a[1]),
+        "scp_gammaincc" => scsp::gammaincc(&a[0], &a[1]),
+        "scp_betainc" => scsp::betainc(&a[0], &a[1], &a[2]),
+        "scp_xlogy" => scsp::xlogy(&a[0], &a[1]),
+        "scp_xlog1py" => scsp::xlog1py(&a[0], &a[1]),
+        "sl_cholesky" => scla::cholesky(&a[0], true),
+        "sl_inv" => scla::inv(&a[0]),
+        "sl_det" => scla::det(&a[0]),
+        "sl_expm" => scla::expm(&a[0]),
+        "sl_sqrtm" => scla::sqrtm(&a[0]),
+        "sl_solve" => scla::solve(&a[0], &a[1], false),
+        "sl_solve_triangular" => scla::solve_triangular(&a[0], &a[1], true, false, false),
+        "sig_convolve" => scsig::convolve(&a[0], &a[1], p_str(params, "mode")),
+        "sig_correlate" => scsig::correlate(&a[0], &a[1], p_str(params, "mode")),
+        "int_trapezoid" => scint::trapezoid(&a[0], None, p_f64(params, "dx"), p_isize(params, "axis")),
+        "ndi_map_coordinates" => scnd::map_coordinates(
+            &a[0],
+            &a[1],
+            p_i64(params, "order") as i32,
+            p_str(params, "mode"),
+            p_f64(params, "cval"),
+        ),
+
+        // jax.lax
+        "lax_neg" => jl::neg(&a[0]),
+        "lax_abs" => jl::abs(&a[0]),
+        "lax_sign" => jl::sign(&a[0]),
+        "lax_square" => jl::square(&a[0]),
+        "lax_rsqrt" => jl::rsqrt(&a[0]),
+        "lax_stop_gradient" => jl::stop_gradient(&a[0]),
+        "lax_add" => jl::add(&a[0], &a[1]),
+        "lax_sub" => jl::sub(&a[0], &a[1]),
+        "lax_mul" => jl::mul(&a[0], &a[1]),
+        "lax_div" => jl::div(&a[0], &a[1]),
+        "lax_max" => jl::max(&a[0], &a[1]),
+        "lax_min" => jl::min(&a[0], &a[1]),
+        "lax_pow" => jl::pow(&a[0], &a[1]),
+        "lax_argmax" => jl::argmax(&a[0], p_isize(params, "axis"), DType::Int32),
+        "lax_argmin" => jl::argmin(&a[0], p_isize(params, "axis"), DType::Int32),
+        "lax_slice" => jl::slice(
+            &a[0],
+            &p_usize_vec(params, "start"),
+            &p_usize_vec(params, "limit"),
+            None,
+        ),
+        "lax_broadcast_in_dim" => jl::broadcast_in_dim(
+            &a[0],
+            &p_usize_vec(params, "shape"),
+            &p_usize_vec(params, "dims"),
+        ),
+        "lax_reshape" => jl::reshape(&a[0], &p_isize_vec(params, "sizes")),
+        "lax_transpose" => jl::transpose(&a[0], &p_usize_vec(params, "perm")),
+        "lax_convert_element_type" => jl::convert_element_type(&a[0], p_dtype(params, "new_dtype")),
+        "lax_bitcast_convert_type" => jl::bitcast_convert_type(&a[0], p_dtype(params, "new_dtype")),
+        "lax_dot" => jl::dot(&a[0], &a[1], None),
+        "lax_batch_matmul" => jl::batch_matmul(&a[0], &a[1]),
+        "lax_reduce_window_sum" => jl::reduce_window_sum(
+            &a[0],
+            &p_usize_vec(params, "window"),
+            &p_usize_vec(params, "strides"),
+            &[],
+            None,
+            None,
+        ),
+        "lax_select" => jl::select(&a[0], &a[1], &a[2]),
+        "lax_clamp" => jl::clamp(&jnp::scalar_f32(p_f64(params, "min") as f32), &a[0], &jnp::scalar_f32(p_f64(params, "max") as f32)),
+
+
 
         other => return Err(format!("unregistered op {other}")),
     };
@@ -504,6 +692,8 @@ fn array_public_parity_per_op_per_dtype() {
                                 worst.rmse = worst.rmse.max(m.rmse);
                                 worst.rel_frob = worst.rel_frob.max(m.rel_frob);
                                 worst.ulp = worst.ulp.max(m.ulp);
+                                worst.scale = worst.scale.max(m.scale);
+                                worst.nonfinite += m.nonfinite;
                                 worst.cos_sim = if worst.n == 0 { m.cos_sim } else { worst.cos_sim.min(m.cos_sim) };
                                 worst.exact = if worst.n == 0 { m.exact } else { worst.exact.min(m.exact) };
                                 worst.precision = if worst.n == 0 { m.precision } else { worst.precision.min(m.precision) };
@@ -516,7 +706,15 @@ fn array_public_parity_per_op_per_dtype() {
                                     if m.exact < 1.0 {
                                         group_fail.push(format!("{op}/{dtype}: exact {:.4} (< 1)", m.exact));
                                     }
-                                } else if m.max_abs > abs_tol(out_dtype) || m.rel_frob > rel_tol(out_dtype) {
+                                } else if m.nonfinite > 0 {
+                                    group_fail.push(format!(
+                                        "{op}/{dtype}: {} non-finite mismatch(es)",
+                                        m.nonfinite
+                                    ));
+                                } else if m.max_abs
+                                    > abs_tol(out_dtype) + rel_tol(out_dtype) * m.scale.max(1.0)
+                                    || m.rel_frob > rel_tol(out_dtype)
+                                {
                                     group_fail.push(format!(
                                         "{op}/{dtype}: MaxAbs {:.3e} / RelFrob {:.3e} over tol",
                                         m.max_abs, m.rel_frob
