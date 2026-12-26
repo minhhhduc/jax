@@ -57,16 +57,6 @@ fn unary(
     Ok(wrap(apply(&hx).map_err(host_error)?))
 }
 
-fn binary(
-    a: &CoreIrValue,
-    b: &CoreIrValue,
-    apply: fn(&HostArray, &HostArray) -> Result<HostArray, HostArrayError>,
-) -> Result<CoreIrValue, CoreIrError> {
-    let ha = to_inexact_host(value_as_host_array(a)?).map_err(host_error)?;
-    let hb = to_inexact_host(value_as_host_array(b)?).map_err(host_error)?;
-    Ok(wrap(apply(&ha, &hb).map_err(host_error)?))
-}
-
 use crate::numpy::NumpyOperand;
 
 /// `jax.scipy.special.gammaln`.
@@ -122,6 +112,17 @@ pub fn erfinv<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
     X::finish(x.core_value().and_then(|v| unary(&v, reference::erf_inv)))
 }
 
+fn promote_real_inexact_dtype(dtypes: &[crate::_src::dtypes::DType]) -> crate::_src::dtypes::DType {
+    if dtypes
+        .iter()
+        .any(|d| *d == crate::_src::dtypes::DType::Float64)
+    {
+        crate::_src::dtypes::DType::Float64
+    } else {
+        crate::_src::dtypes::DType::Float32
+    }
+}
+
 /// `jax.scipy.special.betainc`.
 pub fn betainc<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized, X: NumpyOperand + ?Sized>(
     a: &A,
@@ -129,33 +130,53 @@ pub fn betainc<A: NumpyOperand + ?Sized, B: NumpyOperand + ?Sized, X: NumpyOpera
     x: &X,
 ) -> A::Output {
     A::finish((|| {
-        let av = a.core_value()?;
-        let bv = b.core_value()?;
-        let xv = x.core_value()?;
-        Ok(wrap(
-            reference::betainc(
-                &to_inexact_host(value_as_host_array(&av)?).map_err(host_error)?,
-                &to_inexact_host(value_as_host_array(&bv)?).map_err(host_error)?,
-                &to_inexact_host(value_as_host_array(&xv)?).map_err(host_error)?,
-            )
-            .map_err(host_error)?,
-        ))
+        let ha = to_inexact_host(value_as_host_array(&a.core_value()?)?).map_err(host_error)?;
+        let hb = to_inexact_host(value_as_host_array(&b.core_value()?)?).map_err(host_error)?;
+        let hx = to_inexact_host(value_as_host_array(&x.core_value()?)?).map_err(host_error)?;
+        if is_complex_dtype(ha.dtype())
+            || is_complex_dtype(hb.dtype())
+            || is_complex_dtype(hx.dtype())
+        {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::ValueError,
+                "betainc does not support complex-valued inputs.",
+            )));
+        }
+        let dtype = promote_real_inexact_dtype(&[ha.dtype(), hb.dtype(), hx.dtype()]);
+        let ha = ha.cast(dtype).map_err(host_error)?;
+        let hb = hb.cast(dtype).map_err(host_error)?;
+        let hx = hx.cast(dtype).map_err(host_error)?;
+        Ok(wrap(reference::betainc(&ha, &hb, &hx).map_err(host_error)?))
     })())
 }
 
 /// `jax.scipy.special.gammainc`.
 pub fn gammainc<A: NumpyOperand + ?Sized, X: NumpyOperand + ?Sized>(a: &A, x: &X) -> A::Output {
-    A::finish((|| binary(&a.core_value()?, &x.core_value()?, reference::igamma))())
+    A::finish((|| {
+        let ha = to_inexact_host(value_as_host_array(&a.core_value()?)?).map_err(host_error)?;
+        let hx = to_inexact_host(value_as_host_array(&x.core_value()?)?).map_err(host_error)?;
+        let dtype = promote_real_inexact_dtype(&[ha.dtype(), hx.dtype()]);
+        let ha = ha.cast(dtype).map_err(host_error)?;
+        let hx = hx.cast(dtype).map_err(host_error)?;
+        Ok(wrap(reference::igamma(&ha, &hx).map_err(host_error)?))
+    })())
 }
 
 /// `jax.scipy.special.gammaincc`.
 pub fn gammaincc<A: NumpyOperand + ?Sized, X: NumpyOperand + ?Sized>(a: &A, x: &X) -> A::Output {
-    A::finish((|| binary(&a.core_value()?, &x.core_value()?, reference::igammac))())
+    A::finish((|| {
+        let ha = to_inexact_host(value_as_host_array(&a.core_value()?)?).map_err(host_error)?;
+        let hx = to_inexact_host(value_as_host_array(&x.core_value()?)?).map_err(host_error)?;
+        let dtype = promote_real_inexact_dtype(&[ha.dtype(), hx.dtype()]);
+        let ha = ha.cast(dtype).map_err(host_error)?;
+        let hx = hx.cast(dtype).map_err(host_error)?;
+        Ok(wrap(reference::igammac(&ha, &hx).map_err(host_error)?))
+    })())
 }
 
-/// `jax.scipy.special.gamma` for real operands.
+/// `jax.scipy.special.gamma` for real and complex operands.
 fn gamma_core(x: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
-    crate::_src::scipy::gamma::gamma_real(x)
+    crate::_src::scipy::gamma::gamma(x)
 }
 pub fn gamma<X: NumpyOperand + ?Sized>(x: &X) -> X::Output {
     X::finish(x.core_value().and_then(|v| gamma_core(&v)))
@@ -531,5 +552,112 @@ mod tests {
         assert_eq!(vals[1], 0.0);
         assert!(xlogy_f64(0.0, f64::NAN).is_nan());
         assert_eq!(xlogy_f64(0.0, 2.0), 0.0);
+    }
+
+    #[test]
+    fn betainc_gammainc_gammaincc_domain_boundaries_match_jax() {
+        let a = Arc::new(HostArray::from_vec_f64(vec![0.0, 0.0, 1.0, 1.0, 0.0, -1.0])) as CoreIrValue;
+        let b = Arc::new(HostArray::from_vec_f64(vec![0.0, 1.0, 0.0, 0.0, 1.0, 1.0])) as CoreIrValue;
+        let x = Arc::new(HostArray::from_vec_f64(vec![0.0, 0.0, 0.0, 1.0, 0.5, 0.5])) as CoreIrValue;
+        let out = betainc(&a, &b, &x).unwrap();
+        let crate::_src::host_array::HostStorage::F64(vals) =
+            value_as_host_array(&out).unwrap().storage().clone()
+        else {
+            panic!("expected f64");
+        };
+        assert!(vals[0].is_nan());
+        assert_eq!(vals[1], 0.0);
+        assert_eq!(vals[2], 0.0);
+        assert_eq!(vals[3], 1.0);
+        assert_eq!(vals[4], 1.0);
+        assert!(vals[5].is_nan());
+
+        let ga = Arc::new(HostArray::from_vec_f64(vec![0.0, 0.0, 0.0, 1.0, f64::INFINITY, -1.0]))
+            as CoreIrValue;
+        let gx = Arc::new(HostArray::from_vec_f64(vec![0.0, 0.5, 1.0, 0.0, 1.0, 1.0]))
+            as CoreIrValue;
+        let inc = gammainc(&ga, &gx).unwrap();
+        let incc = gammaincc(&ga, &gx).unwrap();
+        let crate::_src::host_array::HostStorage::F64(inc_v) =
+            value_as_host_array(&inc).unwrap().storage().clone()
+        else {
+            panic!("expected f64");
+        };
+        let crate::_src::host_array::HostStorage::F64(incc_v) =
+            value_as_host_array(&incc).unwrap().storage().clone()
+        else {
+            panic!("expected f64");
+        };
+        assert!(inc_v[0].is_nan());
+        assert!(inc_v[1].is_nan());
+        assert_eq!(inc_v[2], 1.0);
+        assert_eq!(inc_v[3], 0.0);
+        assert_eq!(inc_v[4], 0.0);
+        assert!(inc_v[5].is_nan());
+
+        assert!(incc_v[0].is_nan());
+        assert_eq!(incc_v[1], 0.0);
+        assert_eq!(incc_v[2], 0.0);
+        assert_eq!(incc_v[3], 1.0);
+        assert_eq!(incc_v[4], 1.0);
+        assert!(incc_v[5].is_nan());
+    }
+
+    #[test]
+    fn gamma_supports_complex_and_int64_promotion() {
+        use num_complex::{Complex32, Complex64};
+
+        let c128 = Arc::new(HostArray::from_vec_c128(vec![
+            Complex64::new(0.0, 0.0),
+            Complex64::new(-2.0, 0.0),
+            Complex64::new(0.25, 0.0),
+            Complex64::new(0.5, 1.0),
+            Complex64::new(-1.5, 2.0),
+        ])) as CoreIrValue;
+        let out = gamma(&c128).unwrap();
+        let crate::_src::host_array::HostStorage::C128(vals) =
+            value_as_host_array(&out).unwrap().storage().clone()
+        else {
+            panic!("expected c128");
+        };
+        assert!(vals[0].re.is_nan() && vals[0].im.is_nan());
+        assert!(vals[1].re.is_nan() && vals[1].im.is_nan());
+        assert!((vals[2].re - 3.6256099082219064).abs() < 1e-12 && vals[2].im.abs() < 1e-12);
+        assert!(
+            (vals[3].re - 0.30069461726065616).abs() < 1e-12
+                && (vals[3].im - (-0.42496787943312353)).abs() < 1e-12
+        );
+        assert!(
+            (vals[4].re - (-0.0018843965411520854)).abs() < 1e-12
+                && (vals[4].im - 0.02093272198692182).abs() < 1e-12
+        );
+
+        let c64 = Arc::new(HostArray::from_vec_c64(vec![
+            Complex32::new(0.5, 1.0),
+            Complex32::new(0.0, 0.0),
+        ])) as CoreIrValue;
+        let out64 = gamma(&c64).unwrap();
+        let crate::_src::host_array::HostStorage::C64(vals64) =
+            value_as_host_array(&out64).unwrap().storage().clone()
+        else {
+            panic!("expected c64");
+        };
+        assert!(
+            (vals64[0].re - 0.3006947).abs() < 1e-6 && (vals64[0].im - (-0.42496786)).abs() < 1e-6
+        );
+        assert!(vals64[1].re.is_nan() && vals64[1].im.is_nan());
+
+        let i64_in = Arc::new(HostArray::from_storage(
+            vec![2],
+            crate::_src::host_array::HostStorage::I64(vec![0, 5]),
+        ).unwrap()) as CoreIrValue;
+        let i64_out = gamma(&i64_in).unwrap();
+        let crate::_src::host_array::HostStorage::F64(i64_vals) =
+            value_as_host_array(&i64_out).unwrap().storage().clone()
+        else {
+            panic!("expected f64");
+        };
+        assert!(i64_vals[0].is_infinite() && i64_vals[0].is_sign_positive());
+        assert!((i64_vals[1] - 24.0).abs() < 1e-12);
     }
 }

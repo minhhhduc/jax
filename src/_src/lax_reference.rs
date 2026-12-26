@@ -2380,6 +2380,89 @@ fn special_binary(
     )
 }
 
+fn scalar_betainc(a: f64, b: f64, x: f64) -> f64 {
+    let a_is_zero = a == 0.0 || b == f64::INFINITY;
+    let b_is_zero = b == 0.0 || a == f64::INFINITY;
+    let x_is_zero = x == 0.0;
+    let x_is_one = x == 1.0;
+
+    if a.is_nan()
+        || b.is_nan()
+        || x.is_nan()
+        || a < 0.0
+        || b < 0.0
+        || x < 0.0
+        || x > 1.0
+        || (a_is_zero && b_is_zero)
+    {
+        return f64::NAN;
+    }
+    if (a_is_zero && !x_is_zero) || (b_is_zero && x_is_one) {
+        return 1.0;
+    }
+    if (b_is_zero && !x_is_one) || (a_is_zero && x_is_zero) {
+        return 0.0;
+    }
+    if x_is_zero {
+        return 0.0;
+    }
+    if x_is_one {
+        return 1.0;
+    }
+    so_special::betainc(a, b, x)
+}
+
+fn scalar_igamma(a: f64, x: f64) -> f64 {
+    let a_is_zero = a == 0.0;
+    let x_is_zero = x == 0.0;
+    let a_is_inf = a == f64::INFINITY;
+    let x_is_inf = x == f64::INFINITY;
+
+    if a.is_nan()
+        || x.is_nan()
+        || a < 0.0
+        || x < 0.0
+        || (a_is_zero && x_is_zero)
+        || (a_is_inf && x_is_inf)
+    {
+        return f64::NAN;
+    }
+    if x_is_inf {
+        return 1.0;
+    }
+    if x_is_zero || a_is_inf {
+        return 0.0;
+    }
+    if a_is_zero {
+        return if x >= 1.0 { 1.0 } else { f64::NAN };
+    }
+    so_special::gammainc(a, x)
+}
+
+fn scalar_igammac(a: f64, x: f64) -> f64 {
+    let a_is_zero = a == 0.0;
+    let x_is_zero = x == 0.0;
+    let a_is_inf = a == f64::INFINITY;
+    let x_is_inf = x == f64::INFINITY;
+
+    if a.is_nan()
+        || x.is_nan()
+        || a < 0.0
+        || x < 0.0
+        || (a_is_zero && x_is_zero)
+        || (a_is_inf && x_is_inf)
+    {
+        return f64::NAN;
+    }
+    if x_is_inf || a_is_zero {
+        return 0.0;
+    }
+    if a_is_inf || x_is_zero {
+        return 1.0;
+    }
+    so_special::gammaincc(a, x)
+}
+
 /// Source `betainc`.
 pub fn betainc(a: &HostArray, b: &HostArray, x: &HostArray) -> Result<HostArray, HostArrayError> {
     let dtype = x.dtype();
@@ -2394,7 +2477,7 @@ pub fn betainc(a: &HostArray, b: &HostArray, x: &HostArray) -> Result<HostArray,
         .iter()
         .zip(b_values.iter())
         .zip(x_values.iter())
-        .map(|((a, b), x)| so_special::betainc(*a, *b, *x))
+        .map(|((a, b), x)| scalar_betainc(*a, *b, *x))
         .collect();
     cast_like(
         &HostArray::from_storage(shape, HostStorage::F64(values))?,
@@ -2414,12 +2497,12 @@ pub fn digamma(x: &HostArray) -> Result<HostArray, HostArrayError> {
 
 /// Source `igamma` (`scipy.special.gammainc`).
 pub fn igamma(a: &HostArray, x: &HostArray) -> Result<HostArray, HostArrayError> {
-    special_binary(x.dtype(), a, x, so_special::gammainc)
+    special_binary(x.dtype(), a, x, scalar_igamma)
 }
 
 /// Source `igammac` (`scipy.special.gammaincc`).
 pub fn igammac(a: &HostArray, x: &HostArray) -> Result<HostArray, HostArrayError> {
-    special_binary(x.dtype(), a, x, so_special::gammaincc)
+    special_binary(x.dtype(), a, x, scalar_igammac)
 }
 
 /// Source `erf`.
