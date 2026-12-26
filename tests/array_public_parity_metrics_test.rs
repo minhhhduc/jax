@@ -1060,3 +1060,63 @@ fn array_public_parity_per_op_per_dtype() {
     );
 
 }
+
+/// Latency report against Python JAX numbers collected by `scratch/bench_final.py`.
+///
+/// Run explicitly: `cargo test --release --offline --test array_public_parity_metrics_test \
+///   -- --ignored --nocapture latency_report`.
+/// Uses min-of-N (N = 20) after 3 warmups so Windows scheduler noise does not dominate.
+#[test]
+#[ignore]
+fn latency_report() {
+    fn min_ms<F: FnMut()>(mut run: F) -> f64 {
+        for _ in 0..3 {
+            run();
+        }
+        let mut best = f64::INFINITY;
+        for _ in 0..20 {
+            let t0 = Instant::now();
+            run();
+            best = best.min(t0.elapsed().as_secs_f64() * 1e3);
+        }
+        best
+    }
+
+    fn f32_array_of(data: Vec<f32>, shape: Vec<usize>) -> Array {
+        Array::from_host(HostArray::from_storage(shape, HostStorage::F32(data)).expect("host"))
+    }
+
+    let n = 65_536usize;
+    let x = f32_array_of(vec![0.37f32; n], vec![n]);
+    let y = f32_array_of(vec![1.11f32; n], vec![n]);
+    let m = 256usize;
+    let mut a = vec![0.0f32; m * m];
+    for r in 0..m {
+        for c in 0..m {
+            a[r * m + c] = if r == c { m as f32 } else { 0.25 };
+        }
+    }
+    let sq = f32_array_of(a.clone(), vec![m, m]);
+    let sq2 = f32_array_of(a, vec![m, m]);
+    let fft_in = f32_array_of(vec![0.5f32; 4096], vec![4096]);
+
+    let mut rows: Vec<(&str, f64)> = Vec::new();
+    rows.push(("softmax", min_ms(|| { nn::softmax(&x); })));
+    rows.push(("log_softmax", min_ms(|| { nn::log_softmax(&x); })));
+    rows.push(("log_sigmoid", min_ms(|| { nn::log_sigmoid(&x); })));
+    rows.push(("logsumexp", min_ms(|| { nn::logsumexp(&x); })));
+    rows.push(("scp_entr", min_ms(|| { scsp::entr(&x); })));
+    rows.push(("scp_xlogy", min_ms(|| { scsp::xlogy(&x, &y); })));
+    rows.push(("scp_xlog1py", min_ms(|| { scsp::xlog1py(&x, &y); })));
+    rows.push(("matmul_256", min_ms(|| { jnp::matmul(&sq, &sq2); })));
+    rows.push(("rfft_4096", min_ms(|| { nfft::rfft(&fft_in, None, "backward"); })));
+    let spectra = nfft::rfft(&fft_in, None, "backward");
+    rows.push(("irfft_4096", min_ms(|| { nfft::irfft(&spectra, None, "backward"); })));
+    rows.push(("inv_256", min_ms(|| { nla::inv(&sq); })));
+    rows.push(("det_256", min_ms(|| { nla::det(&sq); })));
+
+    println!("\nRUST_MS");
+    for (op, ms) in rows {
+        println!("{op},{ms:.6}");
+    }
+}

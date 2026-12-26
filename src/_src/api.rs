@@ -4353,7 +4353,7 @@ fn find_active_dynamic_trace(args: &[CoreIrValue]) -> Option<TraceRef<DynamicJax
     None
 }
 
-fn is_traced_value(val: &CoreIrValue) -> bool {
+pub(crate) fn is_traced_value(val: &CoreIrValue) -> bool {
     let any = &**val as &dyn Any;
     any.downcast_ref::<DynamicJaxprTracer>().is_some()
         || any.downcast_ref::<ad::JVPTracer>().is_some()
