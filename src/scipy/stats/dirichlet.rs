@@ -27,8 +27,14 @@ fn dtype_of(x: &CoreIrValue) -> Result<crate::_src::dtypes::DType, CoreIrError> 
     Ok(crate::_src::lax::eval::value_as_host_array(x)?.dtype())
 }
 
-/// `dirichlet.logpdf`.
-pub fn logpdf(x: &CoreIrValue, alpha: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+super::wrap_stats_ops! {
+    /// `dirichlet.logpdf`.
+    logpdf => logpdf_core(x: X, alpha: A),
+    /// `dirichlet.pdf`.
+    pdf => pdf_core(x: X, alpha: A),
+}
+
+fn logpdf_core(x: &CoreIrValue, alpha: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_args_inexact(&[x, alpha])?;
     let x = &promoted[0];
     let alpha = &promoted[1];
@@ -80,7 +86,6 @@ pub fn logpdf(x: &CoreIrValue, alpha: &CoreIrValue) -> Result<CoreIrValue, CoreI
     jnp::where_(&simplex, &log_probs, &typed(f32::NEG_INFINITY, dtype)?)
 }
 
-/// `dirichlet.pdf`.
-pub fn pdf(x: &CoreIrValue, alpha: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn pdf_core(x: &CoreIrValue, alpha: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     jnp::exp(&logpdf(x, alpha)?)
 }

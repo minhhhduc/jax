@@ -22,8 +22,18 @@ fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, C
     jnp::astype(&scalar(value)?, dtype)
 }
 
-/// `uniform.logpdf`.
-pub fn logpdf(
+super::wrap_stats_ops! {
+    /// `uniform.logpdf`.
+    logpdf => logpdf_core(x: X, loc: L, scale: S),
+    /// `uniform.pdf`.
+    pdf => pdf_core(x: X, loc: L, scale: S),
+    /// `uniform.cdf`.
+    cdf => cdf_core(x: X, loc: L, scale: S),
+    /// `uniform.ppf`.
+    ppf => ppf_core(q: Q, loc: L, scale: S),
+}
+
+fn logpdf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -45,8 +55,7 @@ pub fn logpdf(
     jnp::select(&[outside, inside], &[neg_inf, log_probs], &nan)
 }
 
-/// `uniform.pdf`.
-pub fn pdf(
+fn pdf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -54,8 +63,7 @@ pub fn pdf(
     jnp::exp(&logpdf(x, loc, scale)?)
 }
 
-/// `uniform.cdf`.
-pub fn cdf(
+fn cdf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -66,8 +74,7 @@ pub fn cdf(
     jnp::clip(&z, Some(&typed(0.0, dtype)?), Some(&typed(1.0, dtype)?))
 }
 
-/// `uniform.ppf`.
-pub fn ppf(
+fn ppf_core(
     q: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,

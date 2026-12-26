@@ -90,8 +90,22 @@ fn standardized(
     jnp::divide(&jnp::subtract(x, loc)?, scale)
 }
 
-/// `logistic.logpdf`.
-pub fn logpdf(
+crate::scipy::stats::wrap_stats_ops! {
+    /// `logistic.logpdf`.
+    logpdf => logpdf_core(x: X, loc: L, scale: S),
+    /// `logistic.pdf`.
+    pdf => pdf_core(x: X, loc: L, scale: S),
+    /// `logistic.cdf`.
+    cdf => cdf_core(x: X, loc: L, scale: S),
+    /// `logistic.sf`.
+    sf => sf_core(x: X, loc: L, scale: S),
+    /// `logistic.ppf`.
+    ppf => ppf_core(q: Q, loc: L, scale: S),
+    /// `logistic.isf`.
+    isf => isf_core(q: Q, loc: L, scale: S),
+}
+
+fn logpdf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -108,8 +122,7 @@ pub fn logpdf(
     )
 }
 
-/// `logistic.pdf`.
-pub fn pdf(
+fn pdf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -117,8 +130,7 @@ pub fn pdf(
     jnp::exp(&logpdf(x, loc, scale)?)
 }
 
-/// `logistic.cdf`.
-pub fn cdf(
+fn cdf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -127,8 +139,7 @@ pub fn cdf(
     special::expit(&standardized(&x, &loc, &scale)?)
 }
 
-/// `logistic.sf`.
-pub fn sf(
+fn sf_core(
     x: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -137,8 +148,7 @@ pub fn sf(
     special::expit(&jnp::negative(&standardized(&x, &loc, &scale)?)?)
 }
 
-/// `logistic.ppf`.
-pub fn ppf(
+fn ppf_core(
     q: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,
@@ -147,8 +157,7 @@ pub fn ppf(
     jnp::add(&jnp::multiply(&special::logit(&q)?, &scale)?, &loc)
 }
 
-/// `logistic.isf`.
-pub fn isf(
+fn isf_core(
     q: &CoreIrValue,
     loc: &CoreIrValue,
     scale: &CoreIrValue,

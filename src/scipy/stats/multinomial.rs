@@ -28,8 +28,14 @@ fn dtype_of(x: &CoreIrValue) -> Result<crate::_src::dtypes::DType, CoreIrError> 
     Ok(crate::_src::lax::eval::value_as_host_array(x)?.dtype())
 }
 
-/// `multinomial.logpmf` over the last axis.
-pub fn logpmf(
+super::wrap_stats_ops! {
+    /// `multinomial.logpmf` over the last axis.
+    logpmf => logpmf_core(x: X, n: N, p: P),
+    /// `multinomial.pmf`.
+    pmf => pmf_core(x: X, n: N, p: P),
+}
+
+fn logpmf_core(
     x: &CoreIrValue,
     n: &CoreIrValue,
     p: &CoreIrValue,
@@ -81,7 +87,6 @@ pub fn logpmf(
     jnp::where_(&support, &logprobs, &typed(f32::NEG_INFINITY, dtype)?)
 }
 
-/// `multinomial.pmf`.
-pub fn pmf(x: &CoreIrValue, n: &CoreIrValue, p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn pmf_core(x: &CoreIrValue, n: &CoreIrValue, p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     jnp::exp(&logpmf(x, n, p)?)
 }

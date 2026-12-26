@@ -73,8 +73,18 @@ fn typed(value: f32, dtype: DType) -> Result<CoreIrValue, CoreIrError> {
     jnp::astype(&scalar(value)?, dtype)
 }
 
-/// `bernoulli.logpmf`.
-pub fn logpmf(
+super::wrap_stats_ops! {
+    /// `bernoulli.logpmf`.
+    logpmf => logpmf_core(k: K, p: P, loc: L),
+    /// `bernoulli.pmf`.
+    pmf => pmf_core(k: K, p: P, loc: L),
+    /// `bernoulli.cdf`.
+    cdf => cdf_core(k: K, p: P),
+    /// `bernoulli.ppf`.
+    ppf => ppf_core(q: Q, p: P),
+}
+
+fn logpmf_core(
     k: &CoreIrValue,
     p: &CoreIrValue,
     loc: &CoreIrValue,
@@ -96,8 +106,7 @@ pub fn logpmf(
     jnp::where_(&condition, &neg_inf, &log_probs)
 }
 
-/// `bernoulli.pmf`.
-pub fn pmf(
+fn pmf_core(
     k: &CoreIrValue,
     p: &CoreIrValue,
     loc: &CoreIrValue,
@@ -105,8 +114,7 @@ pub fn pmf(
     jnp::exp(&logpmf(k, p, loc)?)
 }
 
-/// `bernoulli.cdf`.
-pub fn cdf(k: &CoreIrValue, p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn cdf_core(k: &CoreIrValue, p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_args_inexact("bernoulli.cdf", &[k, p])?;
     let dtype = promoted_dtype(&[&promoted[0], &promoted[1]])?;
     let zero = typed(0.0, dtype)?;
@@ -137,8 +145,7 @@ pub fn cdf(k: &CoreIrValue, p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError>
     jnp::select(&conds, &vals, &zero)
 }
 
-/// `bernoulli.ppf`.
-pub fn ppf(q: &CoreIrValue, p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn ppf_core(q: &CoreIrValue, p: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_args_inexact("bernoulli.ppf", &[q, p])?;
     let dtype = promoted_dtype(&[&promoted[0], &promoted[1]])?;
     let nan = typed(f32::NAN, dtype)?;

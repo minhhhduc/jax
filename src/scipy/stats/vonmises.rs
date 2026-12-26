@@ -27,8 +27,14 @@ fn typed(value: f32, dtype: crate::_src::dtypes::DType) -> Result<CoreIrValue, C
     jnp::astype(&scalar(value)?, dtype)
 }
 
-/// `vonmises.logpdf`.
-pub fn logpdf(x: &CoreIrValue, kappa: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+super::wrap_stats_ops! {
+    /// `vonmises.logpdf`.
+    logpdf => logpdf_core(x: X, kappa: K),
+    /// `vonmises.pdf`.
+    pdf => pdf_core(x: X, kappa: K),
+}
+
+fn logpdf_core(x: &CoreIrValue, kappa: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_args_inexact(&[x, kappa])?;
     let x = &promoted[0];
     let kappa = &promoted[1];
@@ -44,7 +50,6 @@ pub fn logpdf(x: &CoreIrValue, kappa: &CoreIrValue) -> Result<CoreIrValue, CoreI
     jnp::where_(&valid, &log_probs, &typed(f32::NAN, dtype)?)
 }
 
-/// `vonmises.pdf`.
-pub fn pdf(x: &CoreIrValue, kappa: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn pdf_core(x: &CoreIrValue, kappa: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     jnp::exp(&logpdf(x, kappa)?)
 }

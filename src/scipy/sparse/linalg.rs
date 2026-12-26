@@ -107,10 +107,63 @@ fn norm(vector: &[f64]) -> f64 {
     dot(vector, vector).sqrt()
 }
 
+#[doc(hidden)]
+pub trait SparseLinalgOperand: crate::numpy::NumpyOperand {
+    type SolveOutput;
+    fn finish_solve(
+        r: Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError>,
+    ) -> Self::SolveOutput;
+}
+
+macro_rules! impl_core_sparse_linalg_operand {
+    ($($ty:ty),*) => {
+        $(
+            impl SparseLinalgOperand for $ty {
+                type SolveOutput = Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError>;
+                fn finish_solve(r: Self::SolveOutput) -> Self::SolveOutput {
+                    r
+                }
+            }
+        )*
+    };
+}
+impl_core_sparse_linalg_operand!(CoreIrValue, &CoreIrValue, crate::JaxValue, &crate::JaxValue);
+
+macro_rules! impl_array_sparse_linalg_operand {
+    ($($ty:ty),*) => {
+        $(
+            impl SparseLinalgOperand for $ty {
+                type SolveOutput = (crate::Array, Option<crate::Array>);
+                fn finish_solve(
+                    r: Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError>,
+                ) -> Self::SolveOutput {
+                    crate::array::or_panic(r.and_then(|(x, info)| {
+                        Ok((
+                            crate::Array::from_core(x)?,
+                            info.map(crate::Array::from_core).transpose()?,
+                        ))
+                    }))
+                }
+            }
+        )*
+    };
+}
+impl_array_sparse_linalg_operand!(crate::Array, &crate::Array);
+
 /// `jax.scipy.sparse.linalg.cg`: conjugate gradient for `A x = b`.
 ///
 /// Returns `(x, info)` with `info = None`, matching the source's placeholder.
-pub fn cg(
+pub fn cg<A: SparseLinalgOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
+    a: &A,
+    b: &B,
+    tol: f64,
+    atol: f64,
+    maxiter: Option<usize>,
+) -> A::SolveOutput {
+    A::finish_solve((|| cg_core(&a.core_value()?, &b.core_value()?, tol, atol, maxiter))())
+}
+
+fn cg_core(
     a: &CoreIrValue,
     b: &CoreIrValue,
     tol: f64,
@@ -177,16 +230,26 @@ pub fn cg(
 }
 
 /// Contract-shaped `cg` entry point using the source keyword defaults.
-pub fn cg_with_options(
-    a: &CoreIrValue,
-    b: &CoreIrValue,
+pub fn cg_with_options<A: SparseLinalgOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
+    a: &A,
+    b: &B,
     options: IterativeSolveOptions,
-) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
+) -> A::SolveOutput {
     cg(a, b, options.tol, options.atol, options.maxiter)
 }
 
 /// `jax.scipy.sparse.linalg.bicgstab`: biconjugate gradient stabilized.
-pub fn bicgstab(
+pub fn bicgstab<A: SparseLinalgOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
+    a: &A,
+    b: &B,
+    tol: f64,
+    atol: f64,
+    maxiter: Option<usize>,
+) -> A::SolveOutput {
+    A::finish_solve((|| bicgstab_core(&a.core_value()?, &b.core_value()?, tol, atol, maxiter))())
+}
+
+fn bicgstab_core(
     a: &CoreIrValue,
     b: &CoreIrValue,
     tol: f64,
@@ -281,11 +344,14 @@ pub fn bicgstab(
 }
 
 /// Contract-shaped `bicgstab` entry point using the source keyword defaults.
-pub fn bicgstab_with_options(
-    a: &CoreIrValue,
-    b: &CoreIrValue,
+pub fn bicgstab_with_options<
+    A: SparseLinalgOperand + ?Sized,
+    B: crate::numpy::NumpyOperand + ?Sized,
+>(
+    a: &A,
+    b: &B,
     options: IterativeSolveOptions,
-) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
+) -> A::SolveOutput {
     bicgstab(a, b, options.tol, options.atol, options.maxiter)
 }
 
@@ -306,7 +372,18 @@ fn solve_upper_triangular(r: &[Vec<f64>], rhs: &[f64], k: usize) -> Vec<f64> {
 ///
 /// Matches the dense host-matrix operator seam used by [`cg`] and [`bicgstab`].
 /// Returns `(x, info)` with `info = None`.
-pub fn gmres(
+pub fn gmres<A: SparseLinalgOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
+    a: &A,
+    b: &B,
+    tol: f64,
+    atol: f64,
+    restart: Option<usize>,
+    maxiter: Option<usize>,
+) -> A::SolveOutput {
+    A::finish_solve((|| gmres_core(&a.core_value()?, &b.core_value()?, tol, atol, restart, maxiter))())
+}
+
+fn gmres_core(
     a: &CoreIrValue,
     b: &CoreIrValue,
     tol: f64,
@@ -439,22 +516,29 @@ pub fn gmres(
 
 /// Contract-shaped `gmres` entry point. The dense host seam uses the existing
 /// restarted implementation for both source solve-method descriptors.
-pub fn gmres_with_options(
-    a: &CoreIrValue,
-    b: &CoreIrValue,
+pub fn gmres_with_options<
+    A: SparseLinalgOperand + ?Sized,
+    B: crate::numpy::NumpyOperand + ?Sized,
+>(
+    a: &A,
+    b: &B,
     options: IterativeSolveOptions,
-) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> {
-    let n = host(b)?.shape().iter().product();
-    let restart = options.restart_for(n)?;
-    let _ = options.solve_method;
-    gmres(
-        a,
-        b,
-        options.tol,
-        options.atol,
-        Some(restart),
-        options.maxiter,
-    )
+) -> A::SolveOutput {
+    A::finish_solve((|| {
+        let a_core = a.core_value()?;
+        let b_core = b.core_value()?;
+        let n = host(&b_core)?.shape().iter().product();
+        let restart = options.restart_for(n)?;
+        let _ = options.solve_method;
+        gmres_core(
+            &a_core,
+            &b_core,
+            options.tol,
+            options.atol,
+            Some(restart),
+            options.maxiter,
+        )
+    })())
 }
 
 /// Jacobi iterative solver for diagonally dominant dense row-major `[n, n]` system `A x = b`.
@@ -529,4 +613,65 @@ pub fn gauss_seidel_solve(
         }
     }
     Ok((x, false))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::numpy as jnp;
+
+    #[test]
+    fn sparse_linalg_array_api_and_core_compat() {
+        let a_spd = jnp::array([[4.0f32, 1.0], [1.0, 3.0]]);
+        let b_spd = jnp::array([1.0f32, 2.0]);
+        let (x_cg, info_cg): (crate::Array, Option<crate::Array>) =
+            cg(&a_spd, &b_spd, 1e-6, 0.0, None);
+        assert!(info_cg.is_none());
+        assert_eq!(x_cg.shape(), vec![2]);
+
+        let opts = IterativeSolveOptions::default();
+        let (x_cg_opt, info_cg_opt) = cg_with_options(&a_spd, &b_spd, opts);
+        assert!(info_cg_opt.is_none());
+        assert_eq!(x_cg_opt.shape(), vec![2]);
+
+        let a_ns = jnp::array([[3.0f32, 2.0], [0.0, 1.0]]);
+        let b_ns = jnp::array([7.0f32, 2.0]);
+        let (x_bi, info_bi) = bicgstab(&a_ns, &b_ns, 1e-6, 0.0, None);
+        assert!(info_bi.is_none());
+        assert_eq!(x_bi.shape(), vec![2]);
+
+        let (x_bi_opt, info_bi_opt) = bicgstab_with_options(&a_ns, &b_ns, opts);
+        assert!(info_bi_opt.is_none());
+        assert_eq!(x_bi_opt.shape(), vec![2]);
+
+        let (x_gm, info_gm) = gmres(&a_ns, &b_ns, 1e-6, 0.0, Some(2), None);
+        assert!(info_gm.is_none());
+        assert_eq!(x_gm.shape(), vec![2]);
+
+        let (x_gm_opt, info_gm_opt) = gmres_with_options(&a_ns, &b_ns, opts);
+        assert!(info_gm_opt.is_none());
+        assert_eq!(x_gm_opt.shape(), vec![2]);
+
+        // Higher-ranked fn-pointer backwards compatibility for &CoreIrValue.
+        let _f_cg: for<'a, 'b> fn(
+            &'a CoreIrValue,
+            &'b CoreIrValue,
+            f64,
+            f64,
+            Option<usize>,
+        ) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> = cg;
+        let _f_bi: for<'a, 'b> fn(
+            &'a CoreIrValue,
+            &'b CoreIrValue,
+            IterativeSolveOptions,
+        ) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> = bicgstab_with_options;
+        let _f_gm: for<'a, 'b> fn(
+            &'a CoreIrValue,
+            &'b CoreIrValue,
+            f64,
+            f64,
+            Option<usize>,
+            Option<usize>,
+        ) -> Result<(CoreIrValue, Option<CoreIrValue>), CoreIrError> = gmres;
+    }
 }

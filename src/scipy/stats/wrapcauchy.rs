@@ -26,8 +26,14 @@ fn dtype_of(x: &CoreIrValue) -> Result<crate::_src::dtypes::DType, CoreIrError> 
     Ok(crate::_src::lax::eval::value_as_host_array(x)?.dtype())
 }
 
-/// `wrapcauchy.logpdf`.
-pub fn logpdf(x: &CoreIrValue, c: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+super::wrap_stats_ops! {
+    /// `wrapcauchy.logpdf`.
+    logpdf => logpdf_core(x: X, c: C),
+    /// `wrapcauchy.pdf`.
+    pdf => pdf_core(x: X, c: C),
+}
+
+fn logpdf_core(x: &CoreIrValue, c: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let promoted = promote_args_inexact(&[x, c])?;
     let x = &promoted[0];
     let c = &promoted[1];
@@ -56,7 +62,6 @@ pub fn logpdf(x: &CoreIrValue, c: &CoreIrValue) -> Result<CoreIrValue, CoreIrErr
     jnp::where_(&valid_c, &in_domain, &typed(f32::NAN, dtype)?)
 }
 
-/// `wrapcauchy.pdf`.
-pub fn pdf(x: &CoreIrValue, c: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn pdf_core(x: &CoreIrValue, c: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     jnp::exp(&logpdf(x, c)?)
 }

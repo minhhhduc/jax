@@ -55,8 +55,22 @@ fn log_gauss_mass(a: &CoreIrValue, b: &CoreIrValue) -> Result<CoreIrValue, CoreI
     jnp::where_(&case_central, &mass_central, &mass_tail)
 }
 
-/// `truncnorm.logpdf`.
-pub fn logpdf(
+super::wrap_stats_ops! {
+    /// `truncnorm.logpdf`.
+    logpdf => logpdf_core(x: X, a: A, b: B, loc: L, scale: S),
+    /// `truncnorm.pdf`.
+    pdf => pdf_core(x: X, a: A, b: B, loc: L, scale: S),
+    /// `truncnorm.logcdf`.
+    logcdf => logcdf_core(x: X, a: A, b: B, loc: L, scale: S),
+    /// `truncnorm.cdf`.
+    cdf => cdf_core(x: X, a: A, b: B, loc: L, scale: S),
+    /// `truncnorm.logsf` (source `logcdf(-x, -b, -a, -loc, scale)`).
+    logsf => logsf_core(x: X, a: A, b: B, loc: L, scale: S),
+    /// `truncnorm.sf`.
+    sf => sf_core(x: X, a: A, b: B, loc: L, scale: S),
+}
+
+fn logpdf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     b: &CoreIrValue,
@@ -78,8 +92,7 @@ pub fn logpdf(
     jnp::where_(&invalid, &typed(f32::NAN, dtype)?, &val)
 }
 
-/// `truncnorm.pdf`.
-pub fn pdf(
+fn pdf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     b: &CoreIrValue,
@@ -89,8 +102,7 @@ pub fn pdf(
     jnp::exp(&logpdf(x, a, b, loc, scale)?)
 }
 
-/// `truncnorm.logcdf`.
-pub fn logcdf(
+fn logcdf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     b: &CoreIrValue,
@@ -126,8 +138,7 @@ pub fn logcdf(
     jnp::where_(&invalid, &nan, &logcdf)
 }
 
-/// `truncnorm.cdf`.
-pub fn cdf(
+fn cdf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     b: &CoreIrValue,
@@ -137,8 +148,7 @@ pub fn cdf(
     jnp::exp(&logcdf(x, a, b, loc, scale)?)
 }
 
-/// `truncnorm.logsf` (source `logcdf(-x, -b, -a, -loc, scale)`).
-pub fn logsf(
+fn logsf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     b: &CoreIrValue,
@@ -160,8 +170,7 @@ pub fn logsf(
     )
 }
 
-/// `truncnorm.sf`.
-pub fn sf(
+fn sf_core(
     x: &CoreIrValue,
     a: &CoreIrValue,
     b: &CoreIrValue,
