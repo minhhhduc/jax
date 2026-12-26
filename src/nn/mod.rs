@@ -211,6 +211,26 @@ pub fn hard_swish<X: NnOperand + ?Sized>(x: &X) -> X::Output {
     )
 }
 
+/// `jax.nn.dot_product_attention`: scaled dot-product attention for 2-D `[T, D]` / `[S, D]` arrays.
+pub fn dot_product_attention<
+    Q: NnOperand + ?Sized,
+    K: NnOperand + ?Sized,
+    V: NnOperand + ?Sized,
+>(
+    query: &Q,
+    key: &K,
+    value: &V,
+    is_causal: bool,
+    scale: Option<f64>,
+) -> Q::Output {
+    Q::finish((|| {
+        let qv = query.core_value()?;
+        let kv = key.core_value()?;
+        let vv = value.core_value()?;
+        crate::_src::nn::functions::dot_product_attention(&qv, &kv, &vv, is_causal, scale)
+    })())
+}
+
 /// Public `jax.numpy.tanh` alias used by the source `jax.nn` facade.
 pub fn tanh<X: NnOperand + ?Sized>(x: &X) -> X::Output {
     X::finish(x.core_value().and_then(|v| {
@@ -276,8 +296,7 @@ fn fmt_shape(shape: &[usize]) -> String {
     }
 }
 
-/// Validate the source contract and leave numerical execution to the native provider.
-pub fn scaled_dot_general(
+fn scaled_dot_general_core(
     lhs: &CoreIrValue,
     rhs: &CoreIrValue,
     dimension_numbers: DotDimensionNumbers,
@@ -306,8 +325,33 @@ pub fn scaled_dot_general(
     })
 }
 
-/// Validate scaled-matmul inputs; compute block-scaled matmul on CPU host arrays.
-pub fn scaled_matmul(
+/// Validate the source contract and leave numerical execution to the native provider.
+pub fn scaled_dot_general<
+    A: crate::numpy::NumpyOperand + ?Sized,
+    B: crate::numpy::NumpyOperand + ?Sized,
+>(
+    lhs: &A,
+    rhs: &B,
+    dimension_numbers: DotDimensionNumbers,
+    preferred_element_type: Option<&str>,
+    configs: Option<[BlockScaleConfig; 3]>,
+    implementation: Option<&str>,
+) -> A::Output {
+    A::finish((|| {
+        let lv = lhs.core_value()?;
+        let rv = rhs.core_value()?;
+        scaled_dot_general_core(
+            &lv,
+            &rv,
+            dimension_numbers,
+            preferred_element_type,
+            configs,
+            implementation,
+        )
+    })())
+}
+
+fn scaled_matmul_core(
     lhs: &CoreIrValue,
     rhs: &CoreIrValue,
     lhs_scales: &CoreIrValue,
@@ -389,4 +433,81 @@ pub fn scaled_matmul(
     )
     .map_err(|e| CoreIrError::Source(source_error(e.to_string())))?;
     Ok(Arc::new(arr) as CoreIrValue)
+}
+
+/// Validate scaled-matmul inputs; compute block-scaled matmul on CPU host arrays.
+pub fn scaled_matmul<
+    A: crate::numpy::NumpyOperand + ?Sized,
+    B: crate::numpy::NumpyOperand + ?Sized,
+    SA: crate::numpy::NumpyOperand + ?Sized,
+    SB: crate::numpy::NumpyOperand + ?Sized,
+>(
+    lhs: &A,
+    rhs: &B,
+    lhs_scales: &SA,
+    rhs_scales: &SB,
+    preferred_element_type: Option<&str>,
+) -> A::Output {
+    A::finish((|| {
+        let lv = lhs.core_value()?;
+        let rv = rhs.core_value()?;
+        let sav = lhs_scales.core_value()?;
+        let sbv = rhs_scales.core_value()?;
+        scaled_matmul_core(&lv, &rv, &sav, &sbv, preferred_element_type)
+    })())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::_src::host_array::{HostArray, HostStorage};
+
+    #[test]
+    fn attention_and_scaled_ops_work_for_array_and_core_value() {
+        let q = crate::numpy::array([[1.0_f32, 0.0], [0.0, 1.0]]);
+        let k = q.clone();
+        let v = crate::numpy::array([[10.0_f32, 0.0], [0.0, 20.0]]);
+        let attn = dot_product_attention(&q, &k, &v, true, Some(1.0));
+        assert_eq!(attn.shape(), &[2, 2]);
+        let vals = attn.as_f32_vec().unwrap();
+        assert!((vals[0] - 10.0).abs() < 1e-5 && vals[1].abs() < 1e-5);
+        assert!(vals[3] > vals[2]);
+
+        let q_core: CoreIrValue = Arc::new(
+            HostArray::from_storage(vec![2, 2], HostStorage::F32(vec![1.0, 0.0, 0.0, 1.0])).unwrap(),
+        );
+        let v_core: CoreIrValue = Arc::new(
+            HostArray::from_storage(vec![2, 2], HostStorage::F32(vec![10.0, 0.0, 0.0, 20.0])).unwrap(),
+        );
+        let attn_core: Result<CoreIrValue, SourceError> =
+            dot_product_attention(&q_core, &q_core, &v_core, true, Some(1.0));
+        assert!(attn_core.is_ok());
+
+        // scaled_dot_general with Array and CoreIrValue
+        let lhs = crate::numpy::array([[1.0_f32, 2.0], [3.0, 4.0]]);
+        let rhs = crate::numpy::array([[5.0_f32, 6.0], [7.0, 8.0]]);
+        let dims = DotDimensionNumbers::new(vec![1], vec![0], vec![], vec![]);
+        let sdg = scaled_dot_general(&lhs, &rhs, dims.clone(), None, None, None);
+        assert_eq!(sdg.shape(), &[2, 2]);
+        assert_eq!(sdg.as_f32_vec().unwrap(), vec![19.0, 22.0, 43.0, 50.0]);
+        let sdg_core = scaled_dot_general(&q_core, &v_core, dims, None, None, None);
+        assert!(sdg_core.is_ok());
+
+        // scaled_matmul with Array and CoreIrValue
+        let a = crate::Array::from_host(
+            HostArray::from_storage(vec![1, 2, 2], HostStorage::F32(vec![1.0, 2.0, 3.0, 4.0])).unwrap(),
+        );
+        let b = crate::Array::from_host(
+            HostArray::from_storage(vec![1, 2, 2], HostStorage::F32(vec![1.0, 0.0, 0.0, 1.0])).unwrap(),
+        );
+        let sa = crate::Array::from_host(
+            HostArray::from_storage(vec![1, 2, 1], HostStorage::F32(vec![2.0, 2.0])).unwrap(),
+        );
+        let sb = crate::Array::from_host(
+            HostArray::from_storage(vec![1, 2, 1], HostStorage::F32(vec![1.0, 1.0])).unwrap(),
+        );
+        let sm = scaled_matmul(&a, &b, &sa, &sb, None);
+        assert_eq!(sm.shape(), &[1, 2, 2]);
+        assert_eq!(sm.as_f32_vec().unwrap(), vec![2.0, 4.0, 6.0, 8.0]);
+    }
 }

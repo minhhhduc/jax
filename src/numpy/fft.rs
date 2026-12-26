@@ -248,6 +248,16 @@ pub fn rfftfreq(n: usize, d: f64) -> Vec<f64> {
     (0..=(n / 2)).map(|k| k as f64 * val).collect()
 }
 
+/// `jax.numpy.fft.fftfreq` returning a `jax::Array`.
+pub fn fftfreq_array(n: usize, d: f64) -> crate::Array {
+    crate::numpy::array(fftfreq(n, d))
+}
+
+/// `jax.numpy.fft.rfftfreq` returning a `jax::Array`.
+pub fn rfftfreq_array(n: usize, d: f64) -> crate::Array {
+    crate::numpy::array(rfftfreq(n, d))
+}
+
 fn shift_all_axes(a: &CoreIrValue, inverse: bool) -> Result<CoreIrValue, CoreIrError> {
     let h = host(a)?;
     let shape = h.shape();
@@ -300,4 +310,23 @@ pub fn rfft<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, n: Option<usize>, nor
 }
 pub fn irfft<A: crate::numpy::NumpyOperand + ?Sized>(a: &A, n: Option<usize>, norm: &str) -> A::Output {
     A::finish(a.core_value().and_then(|v| irfft_core(&v, n, norm)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn fftfreq_array_and_rfftfreq_array_match_vec_helpers() {
+        let f = fftfreq_array(4, 0.25);
+        assert_eq!(f.shape(), &[4]);
+        assert_eq!(f.as_f32_vec().unwrap(), vec![0.0, 1.0, -2.0, -1.0]);
+
+        let rf = rfftfreq_array(4, 0.25);
+        assert_eq!(rf.shape(), &[3]);
+        assert_eq!(rf.as_f32_vec().unwrap(), vec![0.0, 1.0, 2.0]);
+
+        assert_eq!(fftfreq(4, 0.25), vec![0.0, 1.0, -2.0, -1.0]);
+        assert_eq!(rfftfreq(4, 0.25), vec![0.0, 1.0, 2.0]);
+    }
 }

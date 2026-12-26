@@ -16,11 +16,6 @@ pub mod core;
 pub mod philox;
 pub mod threefry2x32;
 
-pub use core::{
-    beta, bits, chisquare, choice, dirichlet, gamma, key_data, loggamma, maxwell,
-    multivariate_normal, poisson, t, wrap_key_data,
-};
-
 use std::sync::Arc;
 
 use crate::_src::core::{CoreIrError, CoreIrValue, SourceError, SourceErrorClass};
@@ -142,8 +137,7 @@ pub fn base_arr_shape_to_keys_shape(base_arr_shape: &[usize]) -> Option<Vec<usiz
     }
 }
 
-/// `random_seed`: map integer seeds to threefry keys of shape `seeds.shape + [2]`.
-pub fn random_seed(seeds: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
+fn random_seed_core(seeds: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     let seeds_array = host(seeds)?;
     let dtype = seeds_array.dtype();
     if !matches!(
@@ -197,6 +191,11 @@ pub fn random_seed(seeds: &CoreIrValue) -> Result<CoreIrValue, CoreIrError> {
     Ok(host_array(array))
 }
 
+/// `random_seed`: map integer seeds to threefry keys of shape `seeds.shape + [2]`.
+pub fn random_seed<A: crate::numpy::NumpyOperand + ?Sized>(seeds: &A) -> A::Output {
+    A::finish(seeds.core_value().and_then(|v| random_seed_core(&v)))
+}
+
 /// `random_split` (`threefry_split`): shape `shape + [2]` of derived keys.
 pub fn split<A: crate::numpy::NumpyOperand + ?Sized>(key: &A, shape: &[usize]) -> A::Output {
     A::finish(key.core_value().and_then(|v| fry::split(&v, shape)))
@@ -212,6 +211,50 @@ pub fn key(seed: u64) -> crate::Array {
     let pair = fry::threefry_seed(seed);
     crate::Array::from_host(HostArray::from_vec_u32(vec![pair[0], pair[1]]))
 }
+
+/// Build a `jax::Array` PRNG key from a `u64` seed (compatibility alias for [`key`]).
+#[allow(non_snake_case)]
+pub fn PRNGKey(seed: u64) -> crate::Array {
+    key(seed)
+}
+
+/// Operand trait for `jax::random::bits` returning `Vec<Array>` or `Result<Vec<CoreIrValue>, CoreIrError>`.
+#[doc(hidden)]
+pub trait RandomBitsOperand: crate::numpy::NumpyOperand {
+    type BitsOutput;
+    fn finish_bits(result: Result<Vec<CoreIrValue>, CoreIrError>) -> Self::BitsOutput;
+}
+
+macro_rules! impl_random_bits_core {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl RandomBitsOperand for $ty {
+                type BitsOutput = Result<Vec<CoreIrValue>, CoreIrError>;
+                fn finish_bits(result: Self::BitsOutput) -> Self::BitsOutput {
+                    result
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! impl_random_bits_array {
+    ($($ty:ty),+ $(,)?) => {
+        $(
+            impl RandomBitsOperand for $ty {
+                type BitsOutput = Vec<crate::Array>;
+                fn finish_bits(result: Result<Vec<CoreIrValue>, CoreIrError>) -> Self::BitsOutput {
+                    crate::array::or_panic(
+                        result.and_then(|vals| vals.into_iter().map(crate::Array::from_core).collect()),
+                    )
+                }
+            }
+        )+
+    };
+}
+
+impl_random_bits_core!(CoreIrValue, &CoreIrValue, crate::JaxValue, &crate::JaxValue);
+impl_random_bits_array!(crate::Array, &crate::Array);
 
 macro_rules! random_with_args {
     ($($name:ident($($arg:ident: $ty:ty),*)),+ $(,)?) => {
@@ -236,7 +279,101 @@ random_with_args!(
     bernoulli(p: f64, shape: &[usize], dtype: DType),
     rademacher(shape: &[usize], dtype: DType),
     truncated_normal(lower: f64, upper: f64, shape: &[usize], dtype: DType, mode: &str),
+    beta(a: f64, b: f64, shape: &[usize], dtype: DType),
+    chisquare(df: f64, shape: &[usize], dtype: DType),
+    t(df: f64, shape: &[usize], dtype: DType),
+    maxwell(shape: &[usize], dtype: DType),
+    poisson(lam: f64, shape: &[usize], dtype: DType),
+    key_data(),
+    wrap_key_data(),
 );
+
+pub fn gamma<A: crate::numpy::NumpyOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
+    key: &A,
+    alpha: &B,
+    shape: &[usize],
+    dtype: DType,
+) -> A::Output {
+    A::finish((|| {
+        let kv = key.core_value()?;
+        let av = alpha.core_value()?;
+        core::gamma(&kv, &av, shape, dtype)
+    })())
+}
+
+pub fn loggamma<A: crate::numpy::NumpyOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
+    key: &A,
+    alpha: &B,
+    shape: &[usize],
+    dtype: DType,
+) -> A::Output {
+    A::finish((|| {
+        let kv = key.core_value()?;
+        let av = alpha.core_value()?;
+        core::loggamma(&kv, &av, shape, dtype)
+    })())
+}
+
+pub fn dirichlet<A: crate::numpy::NumpyOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
+    key: &A,
+    alpha: &B,
+    shape: &[usize],
+    dtype: DType,
+) -> A::Output {
+    A::finish((|| {
+        let kv = key.core_value()?;
+        let av = alpha.core_value()?;
+        core::dirichlet(&kv, &av, shape, dtype)
+    })())
+}
+
+pub fn multivariate_normal<
+    A: crate::numpy::NumpyOperand + ?Sized,
+    M: crate::numpy::NumpyOperand + ?Sized,
+    C: crate::numpy::NumpyOperand + ?Sized,
+>(
+    key: &A,
+    mean: &M,
+    cov: &C,
+    shape: Option<&[usize]>,
+    dtype: DType,
+    method: &str,
+) -> A::Output {
+    A::finish((|| {
+        let kv = key.core_value()?;
+        let mv = mean.core_value()?;
+        let cv = cov.core_value()?;
+        core::multivariate_normal(&kv, &mv, &cv, shape, dtype, method)
+    })())
+}
+
+pub fn choice<A: crate::numpy::NumpyOperand + ?Sized>(
+    key: &A,
+    population: Option<&A>,
+    n_inputs: usize,
+    shape: &[usize],
+    replace: bool,
+    p: Option<&[f64]>,
+    mode: &str,
+) -> A::Output {
+    A::finish((|| {
+        let kv = key.core_value()?;
+        let pv = population.map(|pop| pop.core_value()).transpose()?;
+        core::choice(&kv, pv.as_ref(), n_inputs, shape, replace, p, mode)
+    })())
+}
+
+pub fn bits<A: RandomBitsOperand + ?Sized>(
+    key: &A,
+    shape: &[usize],
+    dtype: DType,
+    num_streams: Option<usize>,
+) -> A::BitsOutput {
+    A::finish_bits(
+        key.core_value()
+            .and_then(|v| core::bits(&v, shape, dtype, num_streams)),
+    )
+}
 
 pub fn shuffle<A: crate::numpy::NumpyOperand + ?Sized, B: crate::numpy::NumpyOperand + ?Sized>(
     key: &A,
@@ -267,10 +404,65 @@ pub fn permutation<
 }
 
 /// `random_bits` (`_threefry_random_bits_original`).
-pub fn random_bits(
-    key: &CoreIrValue,
+pub fn random_bits<A: crate::numpy::NumpyOperand + ?Sized>(
+    key: &A,
     bit_width: u32,
     shape: &[usize],
-) -> Result<CoreIrValue, CoreIrError> {
-    fry::random_bits(key, bit_width, shape)
+) -> A::Output {
+    A::finish(key.core_value().and_then(|v| fry::random_bits(&v, bit_width, shape)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn prng_key_and_all_wrapped_samplers_accept_array_and_core_value() {
+        let k = PRNGKey(42);
+        assert_eq!(k.shape(), &[2]);
+        assert_eq!(key_data(&k).shape(), &[2]);
+        assert_eq!(wrap_key_data(&k).shape(), &[2]);
+
+        let seed_arr = crate::numpy::array([0_i32, 1]);
+        assert_eq!(random_seed(&seed_arr).shape(), &[2, 2]);
+        assert_eq!(random_bits(&k, 32, &[4]).shape(), &[4]);
+
+        let alpha = crate::numpy::array([2.0_f32, 3.0]);
+        assert_eq!(beta(&k, 2.0, 5.0, &[4], DType::Float32).shape(), &[4]);
+        assert_eq!(gamma(&k, &alpha, &[4], DType::Float32).shape(), &[4]);
+        assert_eq!(loggamma(&k, &alpha, &[4], DType::Float32).shape(), &[4]);
+        assert_eq!(poisson(&k, 3.0, &[4], DType::Int32).shape(), &[4]);
+        assert_eq!(chisquare(&k, 4.0, &[4], DType::Float32).shape(), &[4]);
+        assert_eq!(t(&k, 5.0, &[4], DType::Float32).shape(), &[4]);
+        assert_eq!(maxwell(&k, &[4], DType::Float32).shape(), &[4]);
+        assert_eq!(dirichlet(&k, &alpha, &[3], DType::Float32).shape(), &[3, 2]);
+
+        let mean = crate::numpy::array([0.0_f32, 1.0]);
+        let cov = crate::numpy::array([[1.0_f32, 0.0], [0.0, 1.0]]);
+        assert_eq!(
+            multivariate_normal(&k, &mean, &cov, Some(&[4]), DType::Float32, "cholesky").shape(),
+            &[4, 2]
+        );
+
+        let pop = crate::numpy::array([10.0_f32, 20.0, 30.0]);
+        assert_eq!(choice(&k, None, 5, &[4], true, None, "low").shape(), &[4]);
+        assert_eq!(
+            choice(&k, Some(&pop), 3, &[4], true, None, "low").shape(),
+            &[4]
+        );
+
+        let b1 = bits(&k, &[4], DType::Uint32, None);
+        assert_eq!(b1.len(), 1);
+        assert_eq!(b1[0].shape(), &[4]);
+        let b2 = bits(&k, &[4], DType::Uint32, Some(2));
+        assert_eq!(b2.len(), 2);
+        assert_eq!(b2[1].shape(), &[4]);
+
+        // Backwards-compatibility with &CoreIrValue
+        let kc: CoreIrValue = Arc::new(HostArray::from_vec_u32(vec![0, 42]));
+        let bc: Result<Vec<CoreIrValue>, CoreIrError> = bits(&kc, &[3], DType::Uint32, Some(2));
+        assert_eq!(bc.unwrap().len(), 2);
+        let cc: Result<CoreIrValue, CoreIrError> = choice(&kc, None, 5, &[3], true, None, "low");
+        assert!(cc.is_ok());
+    }
 }
