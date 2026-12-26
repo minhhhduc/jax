@@ -197,29 +197,32 @@ fn map_float_or_complex(
     }
 }
 
-pub fn exp(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    map_float_or_complex(x, f64::exp, Complex32::exp, Complex64::exp)
+macro_rules! complex_unary_fns {
+    ($($name:ident => $real_op:expr, $c32_op:expr, $c64_op:expr);* $(;)?) => {
+        $(
+            pub fn $name(x: &HostArray) -> Result<HostArray, HostArrayError> {
+                map_float_or_complex(x, $real_op, $c32_op, $c64_op)
+            }
+        )*
+    };
 }
 
-pub fn exp2(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::exp2)
-}
-
-pub fn expm1(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::exp_m1)
-}
-
-pub fn log(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::ln)
-}
-
-pub fn log2(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::log2)
-}
-
-pub fn log1p(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::ln_1p)
-}
+complex_unary_fns!(
+    exp => f64::exp, Complex32::exp, Complex64::exp;
+    exp2 => f64::exp2,
+        |z: Complex32| (z * std::f32::consts::LN_2).exp(),
+        |z: Complex64| (z * std::f64::consts::LN_2).exp();
+    expm1 => f64::exp_m1,
+        |z: Complex32| z.exp() - Complex32::new(1.0, 0.0),
+        |z: Complex64| z.exp() - Complex64::new(1.0, 0.0);
+    log => f64::ln, Complex32::ln, Complex64::ln;
+    log2 => f64::log2,
+        |z: Complex32| z.ln() / std::f32::consts::LN_2,
+        |z: Complex64| z.ln() / std::f64::consts::LN_2;
+    log1p => f64::ln_1p,
+        |z: Complex32| (z + Complex32::new(1.0, 0.0)).ln(),
+        |z: Complex64| (z + Complex64::new(1.0, 0.0)).ln();
+);
 
 /// Source `exp2m1` (float64 split for accuracy near zero).
 pub fn exp2m1(x: &HostArray) -> Result<HostArray, HostArrayError> {
@@ -263,72 +266,89 @@ pub fn log2p1(x: &HostArray) -> Result<HostArray, HostArrayError> {
     cast_like(&result, dtype)
 }
 
-pub fn tanh(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::tanh)
-}
+complex_unary_fns!(
+    tanh => f64::tanh, Complex32::tanh, Complex64::tanh;
+    sin => f64::sin, Complex32::sin, Complex64::sin;
+    cos => f64::cos, Complex32::cos, Complex64::cos;
+    tan => f64::tan, Complex32::tan, Complex64::tan;
+    asin => f64::asin, Complex32::asin, Complex64::asin;
+    acos => f64::acos, Complex32::acos, Complex64::acos;
+    atan => f64::atan, Complex32::atan, Complex64::atan;
+    sinh => f64::sinh, Complex32::sinh, Complex64::sinh;
+    cosh => f64::cosh, Complex32::cosh, Complex64::cosh;
+    asinh => f64::asinh, Complex32::asinh, Complex64::asinh;
+    acosh => f64::acosh, Complex32::acosh, Complex64::acosh;
+    atanh => f64::atanh, Complex32::atanh, Complex64::atanh;
+    sqrt => f64::sqrt, Complex32::sqrt, Complex64::sqrt;
+    rsqrt => |value| 1.0 / value.sqrt(),
+        |z: Complex32| Complex32::new(1.0, 0.0) / z.sqrt(),
+        |z: Complex64| Complex64::new(1.0, 0.0) / z.sqrt();
+);
 
-pub fn sin(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    map_float_or_complex(x, f64::sin, Complex32::sin, Complex64::sin)
-}
-
-pub fn cos(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::cos)
-}
-
-pub fn tan(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::tan)
-}
-
-pub fn asin(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::asin)
-}
-
-pub fn acos(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::acos)
-}
-
-pub fn atan(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::atan)
-}
-
-pub fn sinh(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::sinh)
-}
-
-pub fn cosh(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::cosh)
-}
-
-pub fn asinh(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::asinh)
-}
-
-pub fn acosh(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::acosh)
-}
-
-pub fn atanh(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::atanh)
+fn zip_complex(
+    x: &HostArray,
+    y: &HostArray,
+    c32_op: impl Fn(Complex32, Complex32) -> Complex32,
+    c64_op: impl Fn(Complex64, Complex64) -> Complex64,
+) -> Result<HostArray, HostArrayError> {
+    let shape = broadcast_shapes(x.shape(), y.shape())?;
+    let dtype = super::host_array::numpy_promote(x.dtype(), y.dtype())?;
+    let left = x.broadcast_to(&shape)?.cast(dtype)?;
+    let right = y.broadcast_to(&shape)?.cast(dtype)?;
+    let storage = match (left.storage(), right.storage()) {
+        (HostStorage::C64(lv), HostStorage::C64(rv)) => HostStorage::C64(
+            lv.iter()
+                .zip(rv.iter())
+                .map(|(&a, &b)| c32_op(a, b))
+                .collect(),
+        ),
+        (HostStorage::C128(lv), HostStorage::C128(rv)) => HostStorage::C128(
+            lv.iter()
+                .zip(rv.iter())
+                .map(|(&a, &b)| c64_op(a, b))
+                .collect(),
+        ),
+        _ => unreachable!("cast to Complex64/Complex128 yields C64/C128 storage"),
+    };
+    HostArray::from_storage(shape, storage)
 }
 
 pub fn atan2(x: &HostArray, y: &HostArray) -> Result<HostArray, HostArrayError> {
+    if matches!(x.dtype(), DType::Complex64 | DType::Complex128)
+        || matches!(y.dtype(), DType::Complex64 | DType::Complex128)
+    {
+        return zip_complex(
+            x,
+            y,
+            |lhs, rhs| {
+                let i = Complex32::i();
+                -i * ((rhs + i * lhs) / (rhs * rhs + lhs * lhs).sqrt()).ln()
+            },
+            |lhs, rhs| {
+                let i = Complex64::i();
+                -i * ((rhs + i * lhs) / (rhs * rhs + lhs * lhs).sqrt()).ln()
+            },
+        );
+    }
     x.zip_float(y, |left, right| left.atan2(right))
-}
-
-pub fn sqrt(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(f64::sqrt)
 }
 
 pub fn cbrt(x: &HostArray) -> Result<HostArray, HostArrayError> {
     x.map_float(f64::cbrt)
 }
 
-pub fn rsqrt(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.map_float(|value| 1.0 / value.sqrt())
-}
-
 pub fn square(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.unary(UnOp::Square)
+    match x.storage() {
+        HostStorage::C64(values) => HostArray::from_storage(
+            x.shape().to_vec(),
+            HostStorage::C64(values.iter().map(|&z| z * z).collect()),
+        ),
+        HostStorage::C128(values) => HostArray::from_storage(
+            x.shape().to_vec(),
+            HostStorage::C128(values.iter().map(|&z| z * z).collect()),
+        ),
+        _ => x.unary(UnOp::Square),
+    }
 }
 
 pub fn reciprocal(x: &HostArray) -> Result<HostArray, HostArrayError> {
@@ -337,7 +357,17 @@ pub fn reciprocal(x: &HostArray) -> Result<HostArray, HostArrayError> {
 
 /// Source `absolute`/`np.abs`.
 pub fn abs(x: &HostArray) -> Result<HostArray, HostArrayError> {
-    x.unary(UnOp::Abs)
+    match x.storage() {
+        HostStorage::C64(values) => HostArray::from_storage(
+            x.shape().to_vec(),
+            HostStorage::F32(values.iter().map(|z| z.norm()).collect()),
+        ),
+        HostStorage::C128(values) => HostArray::from_storage(
+            x.shape().to_vec(),
+            HostStorage::F64(values.iter().map(|z| z.norm()).collect()),
+        ),
+        _ => x.unary(UnOp::Abs),
+    }
 }
 
 /// Source `_pi_trig_reduce`.
@@ -505,6 +535,14 @@ pub fn atan2pi(x: &HostArray, y: &HostArray) -> Result<HostArray, HostArrayError
 
 /// Source `logistic`.
 pub fn logistic(x: &HostArray) -> Result<HostArray, HostArrayError> {
+    if matches!(x.dtype(), DType::Complex64 | DType::Complex128) {
+        return map_float_or_complex(
+            x,
+            |v| 1.0 / (1.0 + (-v).exp()),
+            |z| Complex32::new(1.0, 0.0) / (Complex32::new(1.0, 0.0) + (-z).exp()),
+            |z| Complex64::new(1.0, 0.0) / (Complex64::new(1.0, 0.0) + (-z).exp()),
+        );
+    }
     let dtype = x.dtype();
     let denom = neg(x)?
         .map_float(f64::exp)?
@@ -1546,13 +1584,237 @@ pub fn sort_key_val(
 // Contraction (`opt_einsum` -> `ndarray-einsum`)
 // ---------------------------------------------------------------------------
 
-/// Source `dot_general` for float32/float64 operands.
+/// Source `dot_general` for float32/float64/complex64/complex128 operands.
 ///
 /// Integer operands are computed in `float64` and cast back, matching the
-/// reference layer's accuracy goals; complex operands report the provider
-/// boundary until a verified complex einsum path exists.
+/// reference layer's accuracy goals; complex 2D and batched matmuls use `faer`
+/// directly and general complex contractions fall back to `ndarray-einsum`.
 /// `((lhs_contracting, rhs_contracting), (lhs_batch, rhs_batch))`.
 pub type DotDimensionNumbers = ((Vec<usize>, Vec<usize>), (Vec<usize>, Vec<usize>));
+
+fn matmul_c32(a: &[Complex32], m: usize, k: usize, b: &[Complex32], n: usize) -> Vec<Complex32> {
+    if m == 0 || n == 0 {
+        return Vec::new();
+    }
+    if k == 0 {
+        return vec![Complex32::new(0.0, 0.0); m * n];
+    }
+    let ma = faer::Mat::<Complex32>::from_fn(m, k, |i, j| a[i * k + j]);
+    let mb = faer::Mat::<Complex32>::from_fn(k, n, |i, j| b[i * n + j]);
+    let mc = &ma * &mb;
+    let mut out = Vec::with_capacity(m * n);
+    for i in 0..m {
+        for j in 0..n {
+            out.push(mc[(i, j)]);
+        }
+    }
+    out
+}
+
+fn matmul_c64(a: &[Complex64], m: usize, k: usize, b: &[Complex64], n: usize) -> Vec<Complex64> {
+    if m == 0 || n == 0 {
+        return Vec::new();
+    }
+    if k == 0 {
+        return vec![Complex64::new(0.0, 0.0); m * n];
+    }
+    let ma = faer::Mat::<Complex64>::from_fn(m, k, |i, j| a[i * k + j]);
+    let mb = faer::Mat::<Complex64>::from_fn(k, n, |i, j| b[i * n + j]);
+    let mc = &ma * &mb;
+    let mut out = Vec::with_capacity(m * n);
+    for i in 0..m {
+        for j in 0..n {
+            out.push(mc[(i, j)]);
+        }
+    }
+    out
+}
+
+fn dot_general_complex(
+    lhs: &HostArray,
+    rhs: &HostArray,
+    dimension_numbers: &DotDimensionNumbers,
+) -> Result<HostArray, HostArrayError> {
+    let dtype = super::host_array::numpy_promote(lhs.dtype(), rhs.dtype())?;
+    let lhs_cast = if lhs.dtype() == dtype {
+        None
+    } else {
+        Some(lhs.cast(dtype)?)
+    };
+    let rhs_cast = if rhs.dtype() == dtype {
+        None
+    } else {
+        Some(rhs.cast(dtype)?)
+    };
+    let lhs = lhs_cast.as_ref().unwrap_or(lhs);
+    let rhs = rhs_cast.as_ref().unwrap_or(rhs);
+
+    let ((lhs_contract, rhs_contract), (lhs_batch, rhs_batch)) = dimension_numbers;
+    // Fast-path standard 2D matmul via faer.
+    if lhs_batch.is_empty()
+        && rhs_batch.is_empty()
+        && lhs.ndim() == 2
+        && rhs.ndim() == 2
+        && lhs_contract.as_slice() == [1]
+        && rhs_contract.as_slice() == [0]
+        && lhs.shape()[1] == rhs.shape()[0]
+    {
+        let (m, k) = (lhs.shape()[0], lhs.shape()[1]);
+        let n = rhs.shape()[1];
+        let storage = match (lhs.storage(), rhs.storage()) {
+            (HostStorage::C64(la), HostStorage::C64(rb)) => {
+                HostStorage::C64(matmul_c32(la, m, k, rb, n))
+            }
+            (HostStorage::C128(la), HostStorage::C128(rb)) => {
+                HostStorage::C128(matmul_c64(la, m, k, rb, n))
+            }
+            _ => unreachable!("operands promoted to matching complex dtype"),
+        };
+        return HostArray::from_storage(vec![m, n], storage);
+    }
+
+    // Fast-path 3D and general N-D batched matmul via faer.
+    let b_rank = lhs_batch.len();
+    if b_rank >= 1
+        && b_rank == rhs_batch.len()
+        && lhs.ndim() == b_rank + 2
+        && rhs.ndim() == b_rank + 2
+        && lhs_contract.as_slice() == [b_rank + 1]
+        && rhs_contract.as_slice() == [b_rank]
+        && (0..b_rank).all(|i| {
+            lhs_batch[i] == i && rhs_batch[i] == i && lhs.shape()[i] == rhs.shape()[i]
+        })
+        && lhs.shape()[b_rank + 1] == rhs.shape()[b_rank]
+    {
+        let batch_count: usize = lhs.shape()[..b_rank].iter().product();
+        let (m, k) = (lhs.shape()[b_rank], lhs.shape()[b_rank + 1]);
+        let n = rhs.shape()[b_rank + 1];
+        let mut out_shape = lhs.shape()[..b_rank].to_vec();
+        out_shape.push(m);
+        out_shape.push(n);
+        let storage = match (lhs.storage(), rhs.storage()) {
+            (HostStorage::C64(la), HostStorage::C64(rb)) => {
+                let mut out = Vec::with_capacity(batch_count * m * n);
+                for bi in 0..batch_count {
+                    out.extend_from_slice(&matmul_c32(
+                        &la[bi * m * k..(bi + 1) * m * k],
+                        m,
+                        k,
+                        &rb[bi * k * n..(bi + 1) * k * n],
+                        n,
+                    ));
+                }
+                HostStorage::C64(out)
+            }
+            (HostStorage::C128(la), HostStorage::C128(rb)) => {
+                let mut out = Vec::with_capacity(batch_count * m * n);
+                for bi in 0..batch_count {
+                    out.extend_from_slice(&matmul_c64(
+                        &la[bi * m * k..(bi + 1) * m * k],
+                        m,
+                        k,
+                        &rb[bi * k * n..(bi + 1) * k * n],
+                        n,
+                    ));
+                }
+                HostStorage::C128(out)
+            }
+            _ => unreachable!("operands promoted to matching complex dtype"),
+        };
+        return HostArray::from_storage(out_shape, storage);
+    }
+
+    // General complex contraction via ndarray-einsum.
+    let subscripts = build_dot_general_subscripts(lhs.ndim(), rhs.ndim(), dimension_numbers)?;
+    match (lhs.storage(), rhs.storage()) {
+        (HostStorage::C64(la), HostStorage::C64(rb)) => {
+            let l_arr = ArrayD::from_shape_vec(ndarray::IxDyn(lhs.shape()), la.clone())
+                .map_err(|e| HostArrayError::Message(format!("array conversion failed: {e}")))?;
+            let r_arr = ArrayD::from_shape_vec(ndarray::IxDyn(rhs.shape()), rb.clone())
+                .map_err(|e| HostArrayError::Message(format!("array conversion failed: {e}")))?;
+            let result = einsum(&subscripts, &[&l_arr, &r_arr]).map_err(|error| {
+                HostArrayError::Message(format!("dot_general einsum failed: {error:?}"))
+            })?;
+            let shape = result.shape().to_vec();
+            let values: Vec<Complex32> = result.iter().copied().collect();
+            HostArray::from_storage(shape, HostStorage::C64(values))
+        }
+        (HostStorage::C128(la), HostStorage::C128(rb)) => {
+            let l_arr = ArrayD::from_shape_vec(ndarray::IxDyn(lhs.shape()), la.clone())
+                .map_err(|e| HostArrayError::Message(format!("array conversion failed: {e}")))?;
+            let r_arr = ArrayD::from_shape_vec(ndarray::IxDyn(rhs.shape()), rb.clone())
+                .map_err(|e| HostArrayError::Message(format!("array conversion failed: {e}")))?;
+            let result = einsum(&subscripts, &[&l_arr, &r_arr]).map_err(|error| {
+                HostArrayError::Message(format!("dot_general einsum failed: {error:?}"))
+            })?;
+            let shape = result.shape().to_vec();
+            let values: Vec<Complex64> = result.iter().copied().collect();
+            HostArray::from_storage(shape, HostStorage::C128(values))
+        }
+        _ => unreachable!("operands promoted to matching complex dtype"),
+    }
+}
+
+fn build_dot_general_subscripts(
+    lhs_ndim: usize,
+    rhs_ndim: usize,
+    dimension_numbers: &DotDimensionNumbers,
+) -> Result<String, HostArrayError> {
+    let ((lhs_contract, rhs_contract), (lhs_batch, rhs_batch)) = dimension_numbers;
+    let mut labels: Vec<char> = ('a'..='z').collect();
+    labels.extend('A'..='Z');
+    if labels.len() < lhs_ndim + rhs_ndim {
+        return Err(HostArrayError::Message(
+            "dot_general: too many dimensions for einsum labels".to_owned(),
+        ));
+    }
+    let mut counter = 0usize;
+    let mut next = || {
+        let label = labels[counter];
+        counter += 1;
+        label
+    };
+    let mut lhs_labels: Vec<char> = vec![' '; lhs_ndim];
+    let mut rhs_labels: Vec<char> = vec![' '; rhs_ndim];
+    let mut batch_labels = Vec::with_capacity(lhs_batch.len());
+    for (left_dim, right_dim) in lhs_batch.iter().zip(rhs_batch.iter()) {
+        let label = next();
+        batch_labels.push(label);
+        lhs_labels[*left_dim] = label;
+        rhs_labels[*right_dim] = label;
+    }
+    for (left_dim, right_dim) in lhs_contract.iter().zip(rhs_contract.iter()) {
+        let label = next();
+        lhs_labels[*left_dim] = label;
+        rhs_labels[*right_dim] = label;
+    }
+    let mut lhs_free = Vec::new();
+    for label in lhs_labels.iter_mut() {
+        if *label == ' ' {
+            let fresh = next();
+            *label = fresh;
+            lhs_free.push(fresh);
+        }
+    }
+    let mut rhs_free = Vec::new();
+    for label in rhs_labels.iter_mut() {
+        if *label == ' ' {
+            let fresh = next();
+            *label = fresh;
+            rhs_free.push(fresh);
+        }
+    }
+    let output: Vec<char> = batch_labels
+        .iter()
+        .chain(lhs_free.iter())
+        .chain(rhs_free.iter())
+        .copied()
+        .collect();
+    let lhs_index = lhs_labels.iter().collect::<String>();
+    let rhs_index = rhs_labels.iter().collect::<String>();
+    let out_index: String = output.iter().collect();
+    Ok(format!("{lhs_index},{rhs_index}->{out_index}"))
+}
 
 pub fn dot_general(
     lhs: &HostArray,
@@ -1562,10 +1824,7 @@ pub fn dot_general(
     if matches!(lhs.dtype(), DType::Complex64 | DType::Complex128)
         || matches!(rhs.dtype(), DType::Complex64 | DType::Complex128)
     {
-        return Err(HostArrayError::UnsupportedOperation {
-            operation: "dot_general:complex",
-            dtype: lhs.dtype(),
-        });
+        return dot_general_complex(lhs, rhs, dimension_numbers);
     }
     let (contract, batch) = dimension_numbers;
     let (lhs_contract, rhs_contract) = contract;
@@ -1644,59 +1903,7 @@ pub fn dot_general(
         }
         return finish_f64(out, vec![bs, m, n]);
     }
-    let mut labels: Vec<char> = ('a'..='z').collect();
-    labels.extend('A'..='Z');
-    if labels.len() < lhs.ndim() + rhs.ndim() {
-        return Err(HostArrayError::Message(
-            "dot_general: too many dimensions for einsum labels".to_owned(),
-        ));
-    }
-    let mut counter = 0usize;
-    let mut next = || {
-        let label = labels[counter];
-        counter += 1;
-        label
-    };
-    let mut lhs_labels: Vec<char> = vec![' '; lhs.ndim()];
-    let mut rhs_labels: Vec<char> = vec![' '; rhs.ndim()];
-    let mut batch_labels = Vec::with_capacity(lhs_batch.len());
-    for (left_dim, right_dim) in lhs_batch.iter().zip(rhs_batch.iter()) {
-        let label = next();
-        batch_labels.push(label);
-        lhs_labels[*left_dim] = label;
-        rhs_labels[*right_dim] = label;
-    }
-    for (left_dim, right_dim) in lhs_contract.iter().zip(rhs_contract.iter()) {
-        let label = next();
-        lhs_labels[*left_dim] = label;
-        rhs_labels[*right_dim] = label;
-    }
-    let mut lhs_free = Vec::new();
-    for label in lhs_labels.iter_mut() {
-        if *label == ' ' {
-            let fresh = next();
-            *label = fresh;
-            lhs_free.push(fresh);
-        }
-    }
-    let mut rhs_free = Vec::new();
-    for label in rhs_labels.iter_mut() {
-        if *label == ' ' {
-            let fresh = next();
-            *label = fresh;
-            rhs_free.push(fresh);
-        }
-    }
-    let output: Vec<char> = batch_labels
-        .iter()
-        .chain(lhs_free.iter())
-        .chain(rhs_free.iter())
-        .copied()
-        .collect();
-    let lhs_index = lhs_labels.iter().collect::<String>();
-    let rhs_index = rhs_labels.iter().collect::<String>();
-    let out_index: String = output.iter().collect();
-    let subscripts = format!("{lhs_index},{rhs_index}->{out_index}");
+    let subscripts = build_dot_general_subscripts(lhs.ndim(), rhs.ndim(), dimension_numbers)?;
     let lhs_array = host_to_arrayd(lhs)?;
     let rhs_array = host_to_arrayd(rhs)?;
     let result = einsum(&subscripts, &[&lhs_array, &rhs_array]).map_err(|error| {
@@ -2322,10 +2529,59 @@ pub fn ndtri(x: &HostArray) -> Result<HostArray, HostArrayError> {
     special_unary(x, so_special::norm_ppf)
 }
 
+fn wrap_imag_f32(im: f32) -> f32 {
+    if !im.is_finite() {
+        return im;
+    }
+    let pi = std::f32::consts::PI;
+    let tau = std::f32::consts::TAU;
+    let mut m = (im + pi) % tau;
+    if m < 0.0 {
+        m += tau;
+    }
+    m - pi
+}
+
+fn wrap_imag_f64(im: f64) -> f64 {
+    if !im.is_finite() {
+        return im;
+    }
+    let pi = std::f64::consts::PI;
+    let tau = std::f64::consts::TAU;
+    let mut m = (im + pi) % tau;
+    if m < 0.0 {
+        m += tau;
+    }
+    m - pi
+}
+
+fn complex_logaddexp_f32(a: Complex32, b: Complex32) -> Complex32 {
+    if a.re.is_nan() || a.im.is_nan() || b.re.is_nan() || b.im.is_nan() {
+        return Complex32::new(f32::NAN, f32::NAN);
+    }
+    let c = if (a.re, a.im) >= (b.re, b.im) { a } else { b };
+    let delta = (a + b) - c * Complex32::new(2.0, 0.0);
+    let res = c + (Complex32::new(1.0, 0.0) + delta.exp()).ln();
+    Complex32::new(res.re, wrap_imag_f32(res.im))
+}
+
+fn complex_logaddexp_f64(a: Complex64, b: Complex64) -> Complex64 {
+    if a.re.is_nan() || a.im.is_nan() || b.re.is_nan() || b.im.is_nan() {
+        return Complex64::new(f64::NAN, f64::NAN);
+    }
+    let c = if (a.re, a.im) >= (b.re, b.im) { a } else { b };
+    let delta = (a + b) - c * Complex64::new(2.0, 0.0);
+    let res = c + (Complex64::new(1.0, 0.0) + delta.exp()).ln();
+    Complex64::new(res.re, wrap_imag_f64(res.im))
+}
+
 /// Source `logaddexp`.
 pub fn logaddexp(x: &HostArray, y: &HostArray) -> Result<HostArray, HostArrayError> {
-    let shape = broadcast_shapes(x.shape(), y.shape())?;
     let dtype = crate::_src::host_array::numpy_result_type(&[x.dtype(), y.dtype()])?;
+    if matches!(dtype, DType::Complex64 | DType::Complex128) {
+        return zip_complex(x, y, complex_logaddexp_f32, complex_logaddexp_f64);
+    }
+    let shape = broadcast_shapes(x.shape(), y.shape())?;
     let x_values = f64_values(&x.broadcast_to(&shape)?.cast(DType::Float64)?)?;
     let y_values = f64_values(&y.broadcast_to(&shape)?.cast(DType::Float64)?)?;
     let values: Vec<f64> = x_values
