@@ -7,6 +7,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
+use jaxlib::pjrt_client::PjrtDevice;
 use jaxlib::pjrt_executable::PjrtLoadedExecutable;
 
 use crate::_src::api::{self as core, JaxCallable};
@@ -96,6 +97,26 @@ pub fn clear_caches() {
 
 thread_local! {
     static DISABLE_JIT_DEPTH: Cell<usize> = const { Cell::new(0) };
+    static DEFAULT_DEVICE: RefCell<Option<PjrtDevice>> = const { RefCell::new(None) };
+}
+
+/// Return the thread-local default PJRT device installed by [`default_device`], if any.
+pub fn current_default_device() -> Option<PjrtDevice> {
+    DEFAULT_DEVICE.with(|cell| cell.borrow().clone())
+}
+
+/// Run `fun` with `device` installed as the thread-local default PJRT device
+/// (upstream `jax.default_device`). Pass `None` to clear an outer override.
+pub fn default_device<R>(device: impl Into<Option<PjrtDevice>>, fun: impl FnOnce() -> R) -> R {
+    struct Guard(Option<PjrtDevice>);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            DEFAULT_DEVICE.with(|cell| *cell.borrow_mut() = self.0.take());
+        }
+    }
+    let prev = DEFAULT_DEVICE.with(|cell| std::mem::replace(&mut *cell.borrow_mut(), device.into()));
+    let _guard = Guard(prev);
+    fun()
 }
 
 /// Run a closure with JIT disabled for both public and legacy callables.
@@ -574,7 +595,7 @@ fn call_jit<C: JaxCallable>(
             break;
         }
     }
-    let device = match selected_device {
+    let device = match selected_device.or_else(current_default_device) {
         Some(device) => device,
         None => core::default_cpu_backend()
             .map_err(|err| runtime_error(format!("default PJRT CPU backend unavailable: {err}")))?
@@ -968,6 +989,127 @@ natural_arity!(3; a, b, c);
 natural_arity!(4; a, b, c, d);
 natural_arity!(5; a, b, c, d, e);
 natural_arity!(6; a, b, c, d, e, f);
+
+/// Wrapper pairing a single function returning `(primal_out, vjp_fn)` with
+/// `grad` / `value_and_grad` via [`core::custom_vjp`] (upstream `jax.custom_gradient`).
+pub struct CustomGradient<F> {
+    fun: F,
+}
+
+/// Construct a [`CustomGradient`] wrapper (upstream `jax.custom_gradient`).
+pub fn custom_gradient<F>(fun: F) -> CustomGradient<F> {
+    CustomGradient { fun }
+}
+
+impl<F> CustomGradient<F> {
+    /// Invoke the primal output of the wrapped function, discarding its VJP pullback.
+    pub fn call<Args, Out, Vjp>(&self, args: Args) -> Out
+    where
+        F: Fn(Args) -> (Out, Vjp),
+    {
+        (self.fun)(args).0
+    }
+
+    /// Invoke the wrapped function returning `(primal_out, vjp_fn)`.
+    pub fn call_with_vjp<Args, Out, Vjp>(&self, args: Args) -> (Out, Vjp)
+    where
+        F: Fn(Args) -> (Out, Vjp),
+    {
+        (self.fun)(args)
+    }
+}
+
+impl<F, Vjp> JaxCallable for CustomGradient<F>
+where
+    F: Fn(&[CoreIrValue]) -> (Vec<CoreIrValue>, Vjp),
+    Vjp: FnOnce(&[CoreIrValue]) -> Vec<CoreIrValue>,
+{
+    fn call_values(&self, args: &[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> {
+        Ok((self.fun)(args).0)
+    }
+
+    fn custom_vjp_value_and_grad(
+        &self,
+        args: &[CoreIrValue],
+        options: &core::GradOptions,
+    ) -> Option<Result<(CoreIrValue, Vec<CoreIrValue>, Vec<CoreIrValue>), CoreIrError>> {
+        let cv = core::custom_vjp(|xs: &[CoreIrValue]| Ok((self.fun)(xs).0)).defvjp(
+            |xs: &[CoreIrValue]| (self.fun)(xs),
+            |vjp: Vjp, cts: &[CoreIrValue]| vjp(cts),
+        );
+        cv.custom_vjp_value_and_grad(args, options)
+    }
+}
+
+fn custom_gradient_array_vjp<'a, F, Vjp>(
+    fun: F,
+) -> core::CustomVjp<
+    impl Fn(&[CoreIrValue]) -> Result<Vec<CoreIrValue>, CoreIrError> + 'a,
+    impl Fn(&[CoreIrValue]) -> (Vec<CoreIrValue>, Vjp) + 'a,
+    impl Fn(Vjp, &[CoreIrValue]) -> Vec<CoreIrValue> + 'a,
+>
+where
+    F: Fn(&Array) -> (Array, Vjp) + 'a,
+    Vjp: FnOnce(&Array) -> Array + 'a,
+{
+    let fun = Rc::new(fun);
+    let fun_primal = Rc::clone(&fun);
+    core::custom_vjp(move |args: &[CoreIrValue]| {
+        if args.len() != 1 {
+            return Err(CoreIrError::Source(SourceError::new(
+                SourceErrorClass::TypeError,
+                format!("expected 1 array argument, got {}", args.len()),
+            )));
+        }
+        let x = Array::from_core(args[0].clone())?;
+        (fun_primal)(&x).0.into_values()
+    })
+    .defvjp(
+        move |args: &[CoreIrValue]| {
+            let x = or_panic(Array::from_core(args[0].clone()));
+            let (y, vjp) = (fun)(&x);
+            (or_panic(y.into_values()), vjp)
+        },
+        |vjp: Vjp, cts: &[CoreIrValue]| {
+            let g = or_panic(Array::from_core(cts[0].clone()));
+            or_panic(vjp(&g).into_values())
+        },
+    )
+}
+
+impl<'a, F, Vjp> GradTransform<'a, fn(&Array) -> Array> for CustomGradient<F>
+where
+    F: Fn(&Array) -> (Array, Vjp) + 'a,
+    Vjp: FnOnce(&Array) -> Array + 'a,
+{
+    type Output = Box<dyn Fn(&Array) -> Array + 'a>;
+
+    fn transform(self, options: core::GradOptions) -> Self::Output {
+        let transformed = core::grad_with_options(custom_gradient_array_vjp(self.fun), options);
+        Box::new(move |x: &Array| {
+            or_panic(Array::from_arrays(or_panic(call_values(&transformed, &[x]))))
+        })
+    }
+}
+
+impl<'a, F, Vjp> ValueAndGradTransform<'a, fn(&Array) -> Array> for CustomGradient<F>
+where
+    F: Fn(&Array) -> (Array, Vjp) + 'a,
+    Vjp: FnOnce(&Array) -> Array + 'a,
+{
+    type Output = Box<dyn Fn(&Array) -> (Array, Array) + 'a>;
+
+    fn transform(self, options: core::GradOptions) -> Self::Output {
+        let transformed =
+            core::value_and_grad_with_options(custom_gradient_array_vjp(self.fun), options);
+        Box::new(move |x: &Array| {
+            or_panic(<(Array, Array)>::from_arrays(or_panic(call_values(
+                &transformed,
+                &[x],
+            ))))
+        })
+    }
+}
 
 struct RcUnaryCallable<F>(Rc<F>);
 
@@ -1523,5 +1665,81 @@ mod tests {
         )
         .unwrap();
         assert_eq!(jaxpr.eqns().read().unwrap().len(), 1);
+    }
+
+    #[test]
+    fn shard_map_default_device_and_custom_gradient_top_level() {
+        use crate::numpy as jnp;
+        use crate::{
+            Array, ShardMapOptions, current_default_device, custom_gradient, default_device, grad,
+            shard_map, value_and_grad,
+        };
+
+        // 1. Top-level jax::shard_map re-export
+        let sm = shard_map(|x: &Array| x * 2.0f32, ShardMapOptions::default());
+        let x = jnp::array([1.0f32, 2.0, 3.0]);
+        assert_eq!(sm.apply(&x).as_f32_vec().unwrap(), vec![2.0, 4.0, 6.0]);
+
+        // 2. jax::default_device thread-local scope
+        assert!(current_default_device().is_none());
+        let inner = default_device(None, || {
+            assert!(current_default_device().is_none());
+            42
+        });
+        assert_eq!(inner, 42);
+        if let Ok(backend) = crate::default_cpu_backend() {
+            if let Ok(devs) = crate::local_devices(&backend) {
+                if let Some(dev) = devs.into_iter().next() {
+                    let expected_ptr = dev.as_ptr();
+                    default_device(dev, || {
+                        assert_eq!(
+                            current_default_device().expect("installed default device").as_ptr(),
+                            expected_ptr
+                        );
+                        default_device(None, || {
+                            assert!(current_default_device().is_none());
+                        });
+                        assert_eq!(
+                            current_default_device().expect("restored default device").as_ptr(),
+                            expected_ptr
+                        );
+                    });
+                    assert!(current_default_device().is_none());
+                }
+            }
+        }
+
+        // 3. jax::custom_gradient with Array-facing grad & value_and_grad
+        let f = custom_gradient(|a: &Array| {
+            let y = a * a;
+            let saved = a.clone();
+            (y, move |g: &Array| g * (&saved * 10.0f32))
+        });
+        let s = jnp::array(3.0f32);
+        assert_eq!(f.call(&s).as_f32_vec().unwrap(), vec![9.0]);
+        let g = grad(f)(&s);
+        assert_eq!(g.as_f32_vec().unwrap(), vec![30.0]);
+
+        let f2 = custom_gradient(|a: &Array| {
+            let y = a + 5.0f32;
+            (y, |g: &Array| g * 7.0f32)
+        });
+        let (val, gr) = value_and_grad(f2)(&s);
+        assert_eq!(val.as_f32_vec().unwrap(), vec![8.0]);
+        assert_eq!(gr.as_f32_vec().unwrap(), vec![7.0]);
+
+        // 4. jax::custom_gradient with CoreIrValue-facing grad
+        let f_core = custom_gradient(|args: &[crate::_src::core::CoreIrValue]| {
+            let y = crate::_src::lax::lax::mul(&args[0], &args[0]).unwrap();
+            let saved = args[0].clone();
+            (vec![y], move |cts: &[crate::_src::core::CoreIrValue]| {
+                let scale = jnp::array(5.0f32).to_core().unwrap();
+                let prod = crate::_src::lax::lax::mul(&saved, &scale).unwrap();
+                vec![crate::_src::lax::lax::mul(&cts[0], &prod).unwrap()]
+            })
+        });
+        let sc = s.to_core().unwrap();
+        let gc = grad(f_core).call1(&sc).unwrap();
+        assert_eq!(Array::from_core(gc).unwrap().as_f32_vec().unwrap(), vec![15.0]);
     }
 }

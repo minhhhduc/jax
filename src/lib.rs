@@ -72,13 +72,14 @@ pub use _src::api::{
     local_device_count, local_devices, make_jaxpr, process_index, trace_to_jaxpr, vjp,
 };
 pub use _src::core_ops::{JaxExpr, JaxValue, jax_val};
+pub use _src::shard_map::{ShardMap, ShardMapOptions, shard_map};
 pub use api::{
-    ArrayTree, DeviceArrayRef, IntoShapedAval, block_until_ready, checkpoint,
-    checkpoint_with_options, clear_caches, device_get, disable_jit, eval_shape_array, grad,
-    grad_many, grad_tree, grad_with_options, hessian, jacfwd, jacobian, jacrev, jit,
-    jit_with_options, jvp_array, make_jaxpr_array, remat, remat_with_options, value_and_grad,
-    value_and_grad_many, value_and_grad_tree, value_and_grad_with_options, vjp_array, vmap,
-    vmap_with_options,
+    ArrayTree, CustomGradient, DeviceArrayRef, IntoShapedAval, block_until_ready, checkpoint,
+    checkpoint_with_options, clear_caches, current_default_device, custom_gradient,
+    default_device, device_get, disable_jit, eval_shape_array, grad, grad_many, grad_tree,
+    grad_with_options, hessian, jacfwd, jacobian, jacrev, jit, jit_with_options, jvp_array,
+    make_jaxpr_array, remat, remat_with_options, value_and_grad, value_and_grad_many,
+    value_and_grad_tree, value_and_grad_with_options, vjp_array, vmap, vmap_with_options,
 };
 pub use array::Array;
 
@@ -93,6 +94,9 @@ pub fn device_put(
 pub fn device_put_default(
     host: &_src::host_array::HostArray,
 ) -> Result<Array, _src::core::CoreIrError> {
+    if let Some(device) = api::current_default_device() {
+        return device_put(&device.client(), &device, host);
+    }
     _src::api::device_put_default(host).map(Array::from_native)
 }
 pub use jax_macros::{checkpoint, custom_jvp, custom_vjp, grad, jit, remat, value_and_grad, vmap};
