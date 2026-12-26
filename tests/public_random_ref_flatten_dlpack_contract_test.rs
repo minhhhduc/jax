@@ -9,7 +9,7 @@ fn random_facade_matches_the_source_export_inventory() {
     assert!(random::has_random_export("multivariate_normal"));
     assert!(random::has_random_export("weibull_min"));
     assert!(random::has_random_export("uniform"));
-    let _ = random::uniform;
+    let _ = random::uniform::<jax::Array>;
     assert!(matches!(
         random::native_boundary("PRNGKey"),
         CoreIrError::UnsupportedProvider { operation: "PRNGKey" }
